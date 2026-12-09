@@ -1,5 +1,4 @@
 use super::DnsController;
-use crate::dns::projection::QueryScope;
 use crate::dns::query::{DnsRequestMeta, IngressProfile, ValidatedDnsQuery, is_exact_dns_query};
 use crate::dns::response::build_dns_refused;
 use crate::dns::transport::{read_length_prefixed_into, write_length_prefixed};
@@ -25,7 +24,7 @@ impl DnsDatagramSession<'_> {
         self,
         dns: &DnsController,
         admission: &super::AdmittedDnsQuery,
-        retired: impl Fn() -> bool,
+        retired: &(dyn Fn() -> bool + Sync),
         send: impl AsyncFnOnce(&[u8]) -> std::io::Result<usize>,
     ) {
         let query = DnsTelemetry::new(
@@ -35,16 +34,22 @@ impl DnsDatagramSession<'_> {
         );
         let metadata = DnsRequestMeta::new(Some(self.client.ip()), self.original_dst);
         let operation = std::pin::pin!(async {
-            let response = dns.answer_query(admission, &query, metadata).await;
-            if retired() {
+            let Ok(response) = dns.answer_query(admission, &query, metadata, retired).await else {
+                crate::observe::flows::dns::delivery("cancelled", Some("intentional_retirement"));
+                return;
+            };
+            if retired_delivery(retired) {
                 return;
             }
             let wire = response.wire();
             if let Some(audit) = self.audit {
                 audit.finish(wire, response.outcome());
             }
+            if retired_delivery(retired) {
+                return;
+            }
             let delivery = admission.run_reply(send(wire)).await;
-            if !matches!(delivery, Ok(Ok(_))) && retired() {
+            if !matches!(delivery, Ok(Ok(_))) && retired_delivery(retired) {
                 return;
             }
             if let Ok(Err(error)) = &delivery {
@@ -67,27 +72,24 @@ impl DnsDatagramSession<'_> {
 #[error("packet DNS scope retired")]
 pub(in crate::control) struct PacketDnsScopeRetired;
 
-impl DnsController {
-    fn dns_delivery_is_current(&self, scope: QueryScope) -> bool {
-        scope.is_host_listener() || self.routing_projection.query_scope_is_current(scope)
-    }
-
-    fn retired_dns_delivery(&self, scope: QueryScope) -> bool {
-        if self.dns_delivery_is_current(scope) {
-            return false;
-        }
+fn retired_delivery(retired: &(dyn Fn() -> bool + Sync)) -> bool {
+    if retired() {
         crate::observe::flows::dns::delivery("cancelled", Some("intentional_retirement"));
         true
+    } else {
+        false
     }
+}
 
+impl DnsController {
     pub(in crate::control) async fn handle_udp_dns_admitted(
         &self,
         admission: &super::AdmittedDnsQuery,
         data: &[u8],
         (client_addr, original_dst): (SocketAddr, SocketAddr),
-        validated: ValidatedDnsQuery,
+        (validated, audit): (ValidatedDnsQuery, Option<crate::audit::DnsAuditQuery>),
         send: impl AsyncFnOnce(&[u8], SocketAddr, SocketAddr) -> std::io::Result<usize>,
-        audit: Option<crate::audit::DnsAuditQuery>,
+        retired: &(dyn Fn() -> bool + Sync),
     ) {
         debug!(%client_addr, "DNS controller (UDP): forwarding query");
         DnsDatagramSession {
@@ -98,12 +100,9 @@ impl DnsController {
             started: Instant::now(),
             audit,
         }
-        .complete(
-            self,
-            admission,
-            || self.retired_dns_delivery(admission.projection_scope),
-            async |wire| send(wire, client_addr, original_dst).await,
-        )
+        .complete(self, admission, retired, async |wire| {
+            send(wire, client_addr, original_dst).await
+        })
         .await;
     }
 
@@ -118,7 +117,7 @@ impl DnsController {
             return Ok(false);
         }
         stream.set_nodelay(true)?;
-        self.serve_tcp_frames(stream, client_addr, Some(original_dst), QueryScope::HOST)
+        self.serve_tcp_frames(stream, client_addr, Some(original_dst), true, &|| false)
             .await
     }
 
@@ -127,20 +126,17 @@ impl DnsController {
         stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
         client_addr: SocketAddr,
         original_dst: SocketAddr,
-        scope: honk_datapath::ScopeId,
+        project_dns: bool,
+        retired: &(dyn Fn() -> bool + Sync),
     ) -> anyhow::Result<bool> {
-        let scope = self
-            .routing_projection
-            .packet_query_scope(scope)
-            .ok_or_else(|| {
-                if self.routing_projection.owns_packet_scope(scope) {
-                    PacketDnsScopeRetired.into()
-                } else {
-                    anyhow::anyhow!("packet DNS scope is unavailable")
-                }
-            })?;
-        self.serve_tcp_frames(stream, client_addr, Some(original_dst), scope)
-            .await
+        self.serve_tcp_frames(
+            stream,
+            client_addr,
+            Some(original_dst),
+            project_dns,
+            retired,
+        )
+        .await
     }
 
     /// Serve a standalone DNS-over-TCP connection in the host namespace.
@@ -148,16 +144,10 @@ impl DnsController {
         &self,
         stream: &mut TcpStream,
         client_addr: SocketAddr,
-        fact_scope: QueryScope,
     ) -> anyhow::Result<()> {
         stream.set_nodelay(true)?;
-        if let Err(error) = self
-            .serve_tcp_frames(stream, client_addr, None, fact_scope)
-            .await
-            && !error.is::<PacketDnsScopeRetired>()
-        {
-            return Err(error);
-        }
+        self.serve_tcp_frames(stream, client_addr, None, true, &|| false)
+            .await?;
         Ok(())
     }
 
@@ -169,17 +159,18 @@ impl DnsController {
         stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
         client_addr: SocketAddr,
         original_dst: Option<SocketAddr>,
-        scope: QueryScope,
+        project_dns: bool,
+        retired: &(dyn Fn() -> bool + Sync),
     ) -> anyhow::Result<bool> {
         let metadata = DnsRequestMeta::new(Some(client_addr.ip()), original_dst);
         let mut query = Vec::new();
         let mut served = false;
         loop {
-            if !self.dns_delivery_is_current(scope) {
+            if retired_delivery(retired) {
                 return Err(PacketDnsScopeRetired.into());
             }
             if !read_tcp_dns_query(stream, &mut query, Some(TCP_DNS_IO_TIMEOUT)).await {
-                if !self.dns_delivery_is_current(scope) {
+                if retired_delivery(retired) {
                     return Err(PacketDnsScopeRetired.into());
                 }
                 return Ok(served || original_dst.is_some());
@@ -187,8 +178,7 @@ impl DnsController {
             if !served {
                 debug!(%client_addr, "DNS controller (TCP): forwarding query");
             }
-            let query_scope = self.routing_projection.refresh_listener_query_scope(scope);
-            self.process_tcp_query(stream, &query, client_addr, metadata, query_scope)
+            self.process_tcp_query(stream, &query, client_addr, metadata, project_dns, retired)
                 .await?;
             served = true;
         }
@@ -200,7 +190,8 @@ impl DnsController {
         query: &[u8],
         client_addr: SocketAddr,
         metadata: DnsRequestMeta,
-        scope: QueryScope,
+        project_dns: bool,
+        retired: &(dyn Fn() -> bool + Sync),
     ) -> anyhow::Result<()> {
         let query = DnsTelemetry::new(
             query,
@@ -212,7 +203,8 @@ impl DnsController {
             &query,
             client_addr,
             metadata,
-            scope
+            project_dns,
+            retired
         ));
         crate::observe::flows::dns::client_scope(&query, metadata, operation).await
     }
@@ -223,7 +215,8 @@ impl DnsController {
         query: &DnsTelemetry<'_>,
         client_addr: SocketAddr,
         metadata: DnsRequestMeta,
-        scope: QueryScope,
+        project_dns: bool,
+        retired: &(dyn Fn() -> bool + Sync),
     ) -> anyhow::Result<()> {
         let started = std::time::Instant::now();
         let audit = self
@@ -231,10 +224,10 @@ impl DnsController {
             .audit
             .begin(query.wire, query.ingress, client_addr);
         // Each persistent frame gets the current generation independently.
-        let admission = match self.try_admit_bound_query(false, Some(scope)) {
+        let admission = match self.admit_query_in(false, project_dns) {
             Ok(admission) => admission,
             Err(_) => {
-                if self.retired_dns_delivery(scope) {
+                if retired_delivery(retired) {
                     return Err(PacketDnsScopeRetired.into());
                 }
                 crate::observe::flows::dns::decision("rejected", Some("admission_refused"));
@@ -242,8 +235,11 @@ impl DnsController {
                 if let Some(audit) = audit {
                     audit.finish(&response, None);
                 }
+                if retired_delivery(retired) {
+                    return Err(PacketDnsScopeRetired.into());
+                }
                 let result = write_tcp_dns_response(stream, &response, TCP_DNS_IO_TIMEOUT).await;
-                if result.is_err() && self.retired_dns_delivery(scope) {
+                if result.is_err() && retired_delivery(retired) {
                     return Err(PacketDnsScopeRetired.into());
                 }
                 crate::observe::flows::dns::delivery(
@@ -268,12 +264,20 @@ impl DnsController {
                 return result;
             }
         };
-        let response = self.answer_query(&admission, query, metadata).await;
-        if self.retired_dns_delivery(scope) {
+        let response = self
+            .answer_query(&admission, query, metadata, retired)
+            .await
+            .inspect_err(|_| {
+                crate::observe::flows::dns::delivery("cancelled", Some("intentional_retirement"));
+            })?;
+        if retired_delivery(retired) {
             return Err(PacketDnsScopeRetired.into());
         }
         if let Some(audit) = audit {
             audit.finish(response.wire(), response.outcome());
+        }
+        if retired_delivery(retired) {
+            return Err(PacketDnsScopeRetired.into());
         }
         let result = admission
             .run_reply(write_tcp_dns_response(
@@ -283,7 +287,7 @@ impl DnsController {
             ))
             .await
             .map_err(|_| anyhow::anyhow!("DNS runtime retired during TCP response write"));
-        if !matches!(result, Ok(Ok(()))) && self.retired_dns_delivery(scope) {
+        if !matches!(result, Ok(Ok(()))) && retired_delivery(retired) {
             return Err(PacketDnsScopeRetired.into());
         }
         crate::observe::flows::dns::reply_delivery(&result, (), "client_write_failed");

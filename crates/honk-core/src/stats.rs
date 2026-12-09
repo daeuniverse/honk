@@ -521,7 +521,6 @@ pub(crate) mod xdp {
         pub(super) queues: Box<[QueueObservation]>,
         pub(super) dns: DnsObservation,
         pub(super) dns_decisions: Option<[Option<u64>; DNS_DECISIONS.len()]>,
-        pub(super) dns_bank: std::sync::Weak<crate::xdp::gateway::dns::GatewayDnsBank>,
     }
 
     #[derive(Debug, Default)]
@@ -580,7 +579,6 @@ pub(crate) mod xdp {
                     queues: storage.into_boxed_slice(),
                     dns: DnsObservation::default(),
                     dns_decisions: None,
-                    dns_bank: std::sync::Weak::new(),
                 }),
                 handoffs: (0..workers).map(|_| Default::default()).collect(),
                 worker_pressure: Default::default(),
@@ -607,7 +605,6 @@ pub(crate) mod xdp {
                     state: status,
                     ..Default::default()
                 };
-                state.dns_bank = std::sync::Weak::new();
                 if let DnsProjectionState::Fallback(reason) = status {
                     tracing::warn!(
                         reason,
@@ -626,9 +623,6 @@ pub(crate) mod xdp {
             let mut state = self.state.lock();
             if state.dns.state == DnsProjectionState::Active {
                 state.dns.counters = Some(counters);
-                if !std::ptr::eq(state.dns_bank.as_ptr(), Arc::as_ptr(bank)) {
-                    state.dns_bank = Arc::downgrade(bank);
-                }
                 state.dns.would_pass = would_pass;
             }
         }

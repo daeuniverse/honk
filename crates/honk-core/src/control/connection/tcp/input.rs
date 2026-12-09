@@ -162,6 +162,7 @@ impl TcpFlow {
         controller: &crate::control::dns_control::DnsController,
         client: SocketAddr,
         destination: SocketAddr,
+        auxiliary: Option<&AuxiliaryWork>,
     ) -> anyhow::Result<bool> {
         match self {
             Self::Kernel(flow) => {
@@ -174,9 +175,15 @@ impl TcpFlow {
                 if flow.stream.local().is_some() {
                     flow.stream.attach_remote().await?;
                 }
-                let scope = flow.stream.scope();
+                let project_dns = flow.stream.packet_scope().project_dns();
                 controller
-                    .handle_packet_tcp_dns(&mut flow.stream, client, destination, scope)
+                    .handle_packet_tcp_dns(
+                        &mut flow.stream,
+                        client,
+                        destination,
+                        project_dns,
+                        &|| auxiliary.is_some_and(|w| !w.is_active()),
+                    )
                     .await
             }
         }

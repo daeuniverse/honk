@@ -9,6 +9,12 @@ pub(crate) enum InterfaceRole {
     Lan,
     Wan,
 }
+
+impl InterfaceRole {
+    pub(crate) fn project_dns(self) -> bool {
+        self == Self::Lan
+    }
+}
 use honk_ebpf_common::xdp_gateway::CaptureRealmKey;
 use honk_netstack::MemoryBudget;
 use honk_xsk::{

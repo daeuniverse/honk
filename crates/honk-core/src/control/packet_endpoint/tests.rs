@@ -204,7 +204,7 @@ async fn tcp_routing_binds_receive_incarnation_not_accept_queue_order() {
     };
     let first_snapshot = handle
         .prepare_packet_routing_snapshot(
-            scope.scope(),
+            Some(&scope),
             first,
             destination,
             "tcp",
@@ -238,7 +238,7 @@ async fn tcp_routing_binds_receive_incarnation_not_accept_queue_order() {
         .update_for_test(|g| g.config = Arc::new(next));
     let second_snapshot = handle
         .prepare_packet_routing_snapshot(
-            scope.scope(),
+            Some(&scope),
             second,
             destination,
             "tcp",

@@ -631,14 +631,6 @@ pub(super) async fn prepare(
     } else {
         None
     };
-    let host_scope = has_host
-        .then(|| ScopeId::allocate().context("Host DNS scope exhausted"))
-        .transpose()?;
-    let standalone_dns_scope = if has_host {
-        ScopeId::allocate().context("standalone DNS scope exhausted")?
-    } else {
-        ScopeId::HOST
-    };
     #[cfg(feature = "packet-ebpf")]
     let (host_resources, source_support) = if has_host {
         let needs_pname = plane.active_routing_plan_handle().read().plan.features
@@ -697,6 +689,7 @@ pub(super) async fn prepare(
                         .context("missing physical conntrack authority")?,
                 ),
                 dns: None,
+                dns_candidate: false,
                 arbitration: None,
             },
         )?;
@@ -823,6 +816,7 @@ pub(super) async fn prepare(
             worker_count,
             members.len(),
             local,
+            logical.role,
             caps,
             &budget,
         )?;
@@ -883,61 +877,30 @@ pub(super) async fn prepare(
         .set(Arc::clone(&diagnostics))
         .expect("one diagnostics owner per capture");
     tracing::debug!(used = budget.used(), "XDP prepare: after diagnostics");
-    let gateway =
-        {
-            let lan =
-                plan.realms()
-                    .iter()
-                    .filter(|realm| dns_projection && realm.role == InterfaceRole::Lan)
-                    .map(|realm| (realm_scopes[&realm.realm_id], realm.realm_id))
-                    .chain(
-                        auxiliary
-                            .iter()
-                            .filter(|aux| dns_projection && !aux.is_host())
-                            .map(|aux| (aux.scope(), aux.realm())),
-                    )
-                    .chain(host_scope.filter(|_| dns_projection).map(|scope| {
-                        (scope, honk_ebpf_common::xdp_gateway::GATEWAY_REALM_CAPACITY)
-                    }));
-            let shadow = gateway::GatewayShadow::new(
-                lan,
-                plane,
-                Arc::clone(&diagnostics),
-                Arc::clone(&admission),
-                &budget,
-            );
-            let mut publisher = GatewayPublisher::new(
-                (policy, policy_memory),
-                Arc::clone(&maps),
-                conntrack,
-                Arc::clone(&budget),
-                shadow,
-                plane.active_routing_plan_handle(),
-            );
-            if lan_count != 0 {
-                publisher.prepare_auxiliary(lan_count)?;
-            }
-            #[cfg(feature = "packet-ebpf")]
-            if let Some(resources) = host_resources {
-                publisher.prepare_host(resources)?;
-            }
-            Arc::new(publisher)
-        };
-    let projection = plane.packet_routing_projection();
-    if lan_count != 0 {
-        let mut scopes = [ScopeId::HOST; honk_config::datapath::MAX_L3_LANS];
-        for (scope, aux) in scopes.iter_mut().zip(&auxiliary[..lan_count]) {
-            *scope = aux.scope();
+    let gateway = {
+        let shadow = gateway::GatewayShadow::new(
+            dns_projection,
+            plane,
+            Arc::clone(&diagnostics),
+            Arc::clone(&admission),
+        );
+        let mut publisher = GatewayPublisher::new(
+            (policy, policy_memory),
+            Arc::clone(&maps),
+            conntrack,
+            Arc::clone(&budget),
+            shadow,
+            plane.active_routing_plan_handle(),
+        );
+        if lan_count != 0 {
+            publisher.prepare_auxiliary(lan_count)?;
         }
-        projection.register_aux_scopes(&scopes[..lan_count], &budget)?;
-    }
-    if let Some(shared) = host_scope {
-        let mut ports = Vec::with_capacity(host_ports.len());
-        for (realm, _) in &scope_pairs[realm_count + lan_count..] {
-            ports.push(realm.owners()[0].clone());
+        #[cfg(feature = "packet-ebpf")]
+        if let Some(resources) = host_resources {
+            publisher.prepare_host(resources)?;
         }
-        projection.register_host_scopes(shared, standalone_dns_scope, &ports, &budget)?;
-    }
+        Arc::new(publisher)
+    };
     // Reload commands can run before the gateway publisher is installed.
     register_gateway_auxiliary(backend.read().await.as_ref(), lan_count)?;
     Ok(PreparedRuntime {
@@ -954,7 +917,6 @@ pub(super) async fn prepare(
         realm_scopes,
         auxiliary,
         dns_bind,
-        standalone_dns_scope,
         source_support,
         realms,
         scope_pairs,

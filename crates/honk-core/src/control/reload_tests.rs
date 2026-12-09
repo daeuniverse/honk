@@ -2607,7 +2607,7 @@ async fn reload_timeout_keeps_runtime_and_restores_admission() {
 }
 
 #[cfg(target_os = "linux")]
-async fn preregistered_packet_plane(config: Config, has_l3_lan: bool) -> ControlPlane {
+pub(crate) async fn preregistered_packet_plane(config: Config, has_l3_lan: bool) -> ControlPlane {
     use crate::ebpf::userspace::UserspaceBackend;
 
     let backend = UserspaceBackend::new(

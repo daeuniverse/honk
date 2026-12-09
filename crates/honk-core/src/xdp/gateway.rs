@@ -8,6 +8,7 @@ pub(crate) use hold::HoldCollector;
 pub(crate) use policy::GatewayPolicy;
 pub(crate) use zones::ZoneAdmission;
 
+use super::InterfaceRole;
 #[cfg(feature = "packet-ebpf")]
 use super::host_identity::HostIdentity;
 use crate::control::routing_matcher::RoutingPushPlan;
@@ -18,7 +19,7 @@ use dns::GatewayDnsBank;
 use generation::Arbitration;
 use honk_datapath::ScopeId;
 #[cfg(feature = "packet-ebpf")]
-use honk_ebpf_common::xdp_gateway::{GATEWAY_REALM_CAPACITY, HostFlowMeta};
+use honk_ebpf_common::xdp_gateway::HostFlowMeta;
 use honk_ebpf_common::xdp_gateway::{GatewayKey, GatewayReason};
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_xsk::{
@@ -60,6 +61,7 @@ pub(crate) struct GatewayReload {
 
 struct Member {
     ifindex: u32,
+    role: InterfaceRole,
     programs: Programs,
     reload: GatewayReload,
 }
@@ -74,25 +76,9 @@ enum AuxDirection {
     LanIngress,
     #[cfg(feature = "packet-ebpf")]
     HostEgress {
-        stamp: u64,
         binding: u64,
         framing: HostFraming,
     },
-}
-
-impl AuxDirection {
-    fn matches_dns_scope(self, scope: ScopeId, realm: u32, realms: &[(ScopeId, u32)]) -> bool {
-        match self {
-            Self::LanIngress => !realms
-                .iter()
-                .any(|&(s, r)| (s == scope || r == realm) && (s, r) != (scope, realm)),
-            #[cfg(feature = "packet-ebpf")]
-            Self::HostEgress { .. } => {
-                realm != GATEWAY_REALM_CAPACITY
-                    && !realms.iter().any(|&(s, r)| s == scope || r == realm)
-            }
-        }
-    }
 }
 
 struct AuxMember {
@@ -105,7 +91,6 @@ struct AuxMember {
     link: Option<(AuxTcxLink, MemoryReservation)>,
     program: Option<AuxProgram>,
     key_bound: bool,
-    dns_active: bool,
     #[cfg(feature = "packet-ebpf")]
     host_bound: bool,
     #[cfg(feature = "packet-ebpf")]
@@ -140,24 +125,11 @@ impl AuxMember {
             link: None,
             program: None,
             key_bound: false,
-            dns_active: false,
             #[cfg(feature = "packet-ebpf")]
             host_bound: false,
             #[cfg(feature = "packet-ebpf")]
             retiring: false,
         })
-    }
-
-    fn set_dns_binding(&mut self, projection: &RoutingProjection, active: bool) -> io::Result<()> {
-        match self.direction {
-            AuxDirection::LanIngress => projection.set_aux_binding(self.scope, active)?,
-            #[cfg(feature = "packet-ebpf")]
-            AuxDirection::HostEgress { stamp, .. } => {
-                projection.set_host_binding(self.scope, stamp, active)?;
-            }
-        }
-        self.dns_active = active;
-        Ok(())
     }
 }
 
@@ -391,38 +363,21 @@ pub(super) struct GatewayShadow {
     healthy: Arc<AtomicBool>,
     shutdown: Arc<ShutdownIntent>,
     stopped: AtomicBool,
-    realms: Box<[(ScopeId, u32)]>,
-    base_status: DnsProjectionState,
-    _bindings_memory: Option<MemoryReservation>,
+    enabled: bool,
 }
 
 impl GatewayShadow {
     pub(super) fn new(
-        realms: impl Iterator<Item = (ScopeId, u32)> + Clone,
+        enabled: bool,
         plane: &ControlPlane,
         diagnostics: Arc<Diagnostics>,
         admission: Arc<AtomicBool>,
-        budget: &Arc<MemoryBudget>,
     ) -> Self {
-        let count = realms.clone().count();
-        let (realms, base_status, memory) = if count == 0 {
-            (Box::default(), DnsProjectionState::Disabled, None)
-        } else if let Some(charge) = budget.reserve(count * size_of::<(ScopeId, u32)>()) {
-            let mut bound = Vec::with_capacity(count);
-            bound.extend(realms);
-            (
-                bound.into_boxed_slice(),
-                DnsProjectionState::NoDomainRules,
-                Some(charge),
-            )
+        diagnostics.dns_state(if enabled {
+            DnsProjectionState::NoDomainRules
         } else {
-            (
-                Box::default(),
-                DnsProjectionState::Fallback("memory_budget"),
-                None,
-            )
-        };
-        diagnostics.dns_state(base_status);
+            DnsProjectionState::Disabled
+        });
         Self {
             projection: Arc::downgrade(&plane.packet_routing_projection()),
             diagnostics,
@@ -430,14 +385,16 @@ impl GatewayShadow {
             healthy: plane.datapath_health_handle(),
             shutdown: plane.shutdown_intent(),
             stopped: AtomicBool::new(false),
-            realms,
-            base_status,
-            _bindings_memory: memory,
+            enabled,
         }
     }
 
     fn inactive_dns_status(&self, has_domain_rules: bool) -> Option<DnsProjectionState> {
-        (self.realms.is_empty() || !has_domain_rules).then_some(self.base_status)
+        if !self.enabled {
+            Some(DnsProjectionState::Disabled)
+        } else {
+            (!has_domain_rules).then_some(DnsProjectionState::NoDomainRules)
+        }
     }
 
     fn capture_ready(&self) -> bool {
@@ -513,7 +470,7 @@ impl GatewayPublisher {
                         policy,
                         bank: None,
                         arbitration: None,
-                        status: shadow.base_status,
+                        status: shadow.inactive_dns_status(false).unwrap(),
                         memory: vec![initial_memory],
                     },
                     previous: None,
@@ -643,6 +600,7 @@ impl GatewayPublisher {
                 maps: &self.maps,
                 conntrack: self.conntrack.as_deref(),
                 dns: Some(bank.maps()),
+                dns_candidate: true,
                 arbitration: Some(&arb.kernel),
             },
         )?;
@@ -654,6 +612,7 @@ impl GatewayPublisher {
     pub(crate) fn register(
         &self,
         ifindex: u32,
+        role: InterfaceRole,
         link: OwnedXdpLink,
         programs: (Programs, MemoryReservation),
         reload: GatewayReload,
@@ -665,6 +624,7 @@ impl GatewayPublisher {
         inner.current.memory.push(charge);
         inner.members.push(Member {
             ifindex,
+            role,
             programs,
             reload,
         });
@@ -783,15 +743,21 @@ impl GatewayPublisher {
         Ok(())
     }
 
-    fn gateway_load<'a>(&'a self, generation: &'a Generation) -> GatewayLoad<'a> {
+    fn gateway_load_for_member<'a>(
+        &'a self,
+        generation: &'a Generation,
+        role: InterfaceRole,
+    ) -> GatewayLoad<'a> {
+        let dns_candidate = generation.bank.is_some() && generation.arbitration.is_some();
         GatewayLoad {
             routing: &generation.policy.bytecode.insns,
             maps: &self.maps,
             conntrack: self.conntrack.as_deref(),
+            dns_candidate,
             dns: generation
                 .bank
                 .as_ref()
-                .filter(|_| generation.arbitration.is_some())
+                .filter(|_| role == InterfaceRole::Lan && dns_candidate)
                 .map(|bank| bank.maps()),
             arbitration: generation.arbitration.as_ref().map(|arb| &arb.kernel),
         }
@@ -805,7 +771,7 @@ impl GatewayPublisher {
     ) -> io::Result<AuxProgram> {
         let load = GatewayLoad {
             conntrack: None,
-            ..self.gateway_load(generation)
+            ..self.gateway_load_for_member(generation, InterfaceRole::Lan)
         };
         let broadcasts = &member.broadcasts[..member.broadcast_count];
         let program = match member.direction {
@@ -842,7 +808,6 @@ impl GatewayPublisher {
                         honk_pid: host.identity.self_pid(),
                         identity: host.identity.identity_fd(),
                         decision: host.identity.decision_fd(),
-                        dns_realm: GATEWAY_REALM_CAPACITY,
                         ct: &host.conntrack,
                     },
                 )?
@@ -879,18 +844,13 @@ impl GatewayPublisher {
         &self,
         realm: u32,
         scope: ScopeId,
-        stamp: u64,
         binding: u64,
         outer: u32,
         framing: HostFraming,
         pair: Arc<AuxDevicePair>,
         broadcasts: &[Ipv4Addr],
     ) -> io::Result<()> {
-        let direction = AuxDirection::HostEgress {
-            stamp,
-            binding,
-            framing,
-        };
+        let direction = AuxDirection::HostEgress { binding, framing };
         self.bind_member(realm, scope, direction, outer, pair, broadcasts)
     }
 
@@ -924,11 +884,10 @@ impl GatewayPublisher {
         if pair.outer_ifindex() != outer
             || scope == ScopeId::HOST
             || host_realm == matches!(direction, AuxDirection::LanIngress)
-            || !direction.matches_dns_scope(scope, realm, &self.shadow.realms)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "auxiliary device or DNS realm mismatch",
+                "auxiliary device or execution realm mismatch",
             ));
         }
         let aux = inner
@@ -963,7 +922,6 @@ impl GatewayPublisher {
         if !self.shadow.capture_ready() {
             return Err(publisher_busy());
         }
-        let projection = self.shadow.projection.upgrade().ok_or_else(lost_capture)?;
         if member.pair.unavailable()? {
             member.pair.verify()?;
             return Err(publisher_busy());
@@ -990,7 +948,6 @@ impl GatewayPublisher {
                 self.maps.bind_host_realm(realm, binding)?;
                 member.host_bound = true;
             }
-            member.set_dns_binding(&projection, true)?;
             member.pair.set_open(true)
         })();
         if let Err(error) = opened {
@@ -1019,16 +976,6 @@ impl GatewayPublisher {
 
     fn revoke_member(&self, member: &mut AuxMember) -> io::Result<()> {
         let gate = member.pair.set_open(false);
-        let dns = if member.dns_active {
-            if let Some(projection) = self.shadow.projection.upgrade() {
-                member.set_dns_binding(&projection, false)
-            } else {
-                member.dns_active = false;
-                Ok(())
-            }
-        } else {
-            Ok(())
-        };
         let detached = member
             .link
             .as_ref()
@@ -1043,7 +990,7 @@ impl GatewayPublisher {
         } else {
             Ok(())
         };
-        gate.and(dns).and(detached).and(key)
+        gate.and(detached).and(key)
     }
 
     pub(crate) fn verify_auxiliary(&self, realm: u32, pair: &Arc<AuxDevicePair>) -> io::Result<()> {
@@ -1103,7 +1050,7 @@ impl GatewayPublisher {
             return Ok(());
         };
         let member = &mut aux.members[index];
-        if member.key_bound || member.link.is_some() || member.dns_active {
+        if member.key_bound || member.link.is_some() {
             return Err(io::Error::other(
                 "gateway auxiliary binding has not been closed",
             ));
@@ -1250,7 +1197,7 @@ impl GatewayPublisher {
         let mut inner = self.state.inner.lock();
         inner.final_publication = None;
         let _custody = self.state.links.lock();
-        if !self.shadow.realms.is_empty() && !self.shadow.stopped.load(Ordering::Acquire) {
+        if self.shadow.enabled && !self.shadow.stopped.load(Ordering::Acquire) {
             self.shadow.suspend();
             self.shadow
                 .diagnostics
@@ -1426,30 +1373,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "packet-ebpf")]
-    #[test]
-    fn host_execution_scopes_are_distinct_from_the_shared_dns_scope() {
-        let host_scope = ScopeId::allocate().unwrap();
-        let first = ScopeId::allocate().unwrap();
-        let second = ScopeId::allocate().unwrap();
-        let lan = ScopeId::allocate().unwrap();
-        let bindings = [(lan, 1), (host_scope, GATEWAY_REALM_CAPACITY)];
-        let egress = AuxDirection::HostEgress {
-            stamp: 2,
-            binding: 1,
-            framing: HostFraming::Ethernet,
-        };
-
-        assert!(egress.matches_dns_scope(first, 2, &bindings));
-        assert!(egress.matches_dns_scope(second, 3, &bindings));
-        assert!(egress.matches_dns_scope(first, 2, &[]));
-        assert!(!egress.matches_dns_scope(host_scope, 2, &bindings));
-        assert!(!egress.matches_dns_scope(first, GATEWAY_REALM_CAPACITY, &[]));
-        assert!(!egress.matches_dns_scope(first, 1, &bindings));
-        assert!(!egress.matches_dns_scope(lan, 2, &bindings));
-        assert!(AuxDirection::LanIngress.matches_dns_scope(lan, 1, &bindings));
-    }
-
     #[test]
     fn optional_candidate_fd_pressure_keeps_authority_error_fatal() {
         for errno in [libc::EMFILE, libc::ENFILE] {
@@ -1475,11 +1398,10 @@ mod tests {
         let diagnostics = Diagnostics::new(&budget, 1, 0, std::iter::empty()).unwrap();
         zones.report_notrack(&diagnostics);
         let shadow = GatewayShadow::new(
-            std::iter::once((ScopeId::allocate().unwrap(), 1)),
+            true,
             &plane,
             diagnostics.clone(),
             Arc::new(AtomicBool::new(true)),
-            &budget,
         );
         let mut activated = false;
         if shadow.inactive_dns_status(true).is_none() {

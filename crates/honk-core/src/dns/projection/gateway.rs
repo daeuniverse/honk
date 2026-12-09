@@ -1,101 +1,109 @@
-use std::net::IpAddr;
-use std::sync::Arc;
-
-use honk_ebpf_common::DomainRouting;
+use super::{DesiredState, GatewayDnsBank, PacketDomainBitmap, RoutingProjection};
+use crate::{control::netstack::AuxiliaryWork, xdp::gateway::dns::InsertOutcome};
+use honk_ebpf_common::{
+    DomainRouting,
+    xdp_gateway::{LocalAddressKey, gateway_dns_epoch_shard},
+};
 use honk_outbound::alive::IpVersion;
+use std::{net::IpAddr, sync::Arc};
 use tokio::time::Instant;
-
-use super::{DesiredState, GatewayDnsBank, PacketDomainBitmap, QueryScope, RoutingProjection};
 
 #[derive(Clone, Copy)]
 pub(crate) struct GatewayDnsFill {
-    pub(crate) query: QueryScope,
-    pub(crate) realm: u32,
+    pub(crate) shard: u32,
     pub(crate) epoch: u64,
     ip: IpAddr,
     bitmap: DomainRouting,
     expires_at: Instant,
 }
 
-impl DesiredState {
-    fn gateway_fill(
-        &self,
-        query: QueryScope,
-        (realm, epoch): (u32, u64),
+#[expect(
+    clippy::large_enum_variant,
+    reason = "answer rows stay inline on the synchronous DNS path"
+)]
+pub(super) enum GatewayFillPlan {
+    NoBank,
+    Unavailable,
+    Ready {
+        bank: Arc<GatewayDnsBank>,
+        rows: [Option<GatewayDnsFill>; 16],
+        truncated: bool,
+    },
+}
+
+impl GatewayDnsFill {
+    fn new(
+        bank: &GatewayDnsBank,
         ip: IpAddr,
-        now: Instant,
-    ) -> Option<GatewayDnsFill> {
-        let (bitmap, expires_at) = self.gateway_fact(query.fact_scope, ip, now)?;
-        Some(GatewayDnsFill {
-            query,
-            realm,
-            epoch,
+        bitmap: DomainRouting,
+        expires_at: Instant,
+    ) -> Option<Self> {
+        let shard = gateway_dns_epoch_shard(&LocalAddressKey::from(ip).address);
+        Some(Self {
+            shard,
+            epoch: bank.ticket_for_shard(shard)?,
             ip,
             bitmap,
             expires_at,
         })
     }
+    fn write(self, bank: &GatewayDnsBank) -> InsertOutcome {
+        bank.insert(
+            self.shard,
+            self.epoch,
+            self.ip,
+            self.bitmap,
+            self.expires_at,
+        )
+    }
+}
 
+impl DesiredState {
     pub(super) fn gateway_packet_fill(
         &self,
-        query: QueryScope,
         ip: IpAddr,
         bitmap: Option<DomainRouting>,
     ) -> Option<(Arc<GatewayDnsBank>, GatewayDnsFill)> {
-        let bank = self.gateway_bank()?;
-        let scope = query.fact_scope;
-        let (realm, epoch) = bank.ticket(scope)?;
-        let key = super::state::ProjectionIp::new(scope, ip);
-        let fact = bitmap.and_then(|bitmap| {
-            self.gateway_expiry(key, bitmap, Instant::now())
-                .map(|expires_at| GatewayDnsFill {
-                    query,
-                    realm,
-                    epoch,
-                    ip,
-                    bitmap,
-                    expires_at,
-                })
-        });
-        match fact {
-            Some(fill) => Some((Arc::clone(bank), fill)),
-            None => {
-                bank.skip(1);
-                None
-            }
-        }
+        let bank = self.gateway_bank.as_ref()?;
+        let bitmap = bitmap?;
+        let until = self.gateway_expiry(ip, bitmap, Instant::now())?;
+        Some((
+            Arc::clone(bank),
+            GatewayDnsFill::new(bank, ip, bitmap, until)?,
+        ))
     }
 
     pub(super) fn gateway_answer_fills(
         &self,
-        query: QueryScope,
         domain: &str,
         family: IpVersion,
         now: Instant,
-    ) -> Option<(Arc<GatewayDnsBank>, [Option<GatewayDnsFill>; 16])> {
-        let bank = self.gateway_bank()?;
-        let scope = query.fact_scope;
-        let ticket = bank.ticket(scope)?;
-        let owner = self.owners[family as usize]
-            .get(&scope.as_u64())?
-            .get(domain)?;
-        let mut ips = owner.ips.iter();
-        let mut accepted = 0;
-        let rows = std::array::from_fn(|_| {
-            let fill = self.gateway_fill(query, ticket, *ips.next()?, now)?;
-            accepted += 1;
-            Some(fill)
-        });
-        if owner.ips.len() > accepted {
-            bank.skip(owner.ips.len() - accepted);
+    ) -> GatewayFillPlan {
+        let Some(bank) = &self.gateway_bank else {
+            return GatewayFillPlan::NoBank;
+        };
+        let Some(owner) = self.owners[family as usize].get(domain) else {
+            return GatewayFillPlan::Unavailable;
+        };
+        if !bank.is_open_and_available() {
+            return GatewayFillPlan::Unavailable;
         }
-        (accepted != 0).then(|| (Arc::clone(bank), rows))
-    }
-
-    fn gateway_query_is_current(&self, bank: &Arc<GatewayDnsBank>, query: QueryScope) -> bool {
-        self.gateway_bank()
-            .is_some_and(|active| Arc::ptr_eq(active, bank))
-            && self.query_scope_is_current(query)
+        let mut rows = [None; 16];
+        for (row, &ip) in rows.iter_mut().zip(&owner.ips) {
+            if let Some((bitmap, until)) = self.gateway_fact(ip, now) {
+                let Some(fill) = GatewayDnsFill::new(bank, ip, bitmap, until) else {
+                    return GatewayFillPlan::Unavailable;
+                };
+                *row = Some(fill);
+            }
+        }
+        let truncated = owner.ips.len() > rows.len();
+        bank.skip(owner.ips.len() - rows.iter().flatten().count());
+        GatewayFillPlan::Ready {
+            bank: Arc::clone(bank),
+            rows,
+            truncated,
+        }
     }
 }
 
@@ -111,80 +119,109 @@ impl RoutingProjection {
             return false;
         }
         let retired = state.close_gateway_dns();
-        let bound = state.bind_gateway_dns(bank.as_ref(), allowed);
+        state.gateway_bank = bank.filter(|bank| {
+            if allowed() && bank.activate() {
+                true
+            } else {
+                bank.close();
+                false
+            }
+        });
+        let bound = state.gateway_bank.is_some();
         drop(state);
         drop(retired);
         self.notify_worker();
         bound
     }
-
     pub(crate) fn close_gateway_dns(&self) -> Option<(Arc<GatewayDnsBank>, u64)> {
         let mut state = self.state.lock();
         let generation = state.snapshot.generation();
         state.close_gateway_dns().map(|bank| (bank, generation))
     }
-
-    pub(crate) fn hot_fill_packet_domain(&self, facts: PacketDomainBitmap) {
-        let Some((bank, fill)) = facts.fill else {
-            return;
-        };
-        let queued = if fill.query.is_shared_host() {
-            self.state.try_lock().is_some_and(|state| {
-                state.gateway_query_is_current(&bank, fill.query) && bank.queue_fill(fill)
-            })
-        } else {
-            bank.queue_fill(fill)
-        };
-        if queued {
-            self.notify_worker();
-        } else {
-            bank.skip(1);
+    pub(crate) fn hot_fill_packet_domain(
+        &self,
+        facts: PacketDomainBitmap,
+        work: Option<AuxiliaryWork>,
+    ) {
+        if let Some((bank, fill)) = facts.fill {
+            if bank.queue_fill(fill, work) {
+                self.notify_worker();
+            } else {
+                bank.skip(1);
+            }
         }
     }
 
-    pub(super) fn write_gateway_dns(&self, bank: &Arc<GatewayDnsBank>, fill: GatewayDnsFill) {
-        // A surviving port keeps the bank epoch, so Host writes need the source
-        // fence through the actual insertion as well as through queue admission.
-        let host_state = if fill.query.is_shared_host() {
-            let state = self.state.lock();
-            if !state.gateway_query_is_current(bank, fill.query) {
-                bank.skip(1);
-                return;
+    pub(super) fn write_gateway_dns_batch(
+        &self,
+        bank: &Arc<GatewayDnsBank>,
+        rows: &mut [Option<GatewayDnsFill>],
+        retired: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
+        use InsertOutcome::*;
+        let mut all_ok = true;
+        for i in 0..rows.len() {
+            let Some(row) = rows[i] else {
+                continue;
+            };
+            if retired() {
+                return false;
             }
-            Some(state)
-        } else {
-            None
-        };
-        if bank.insert(
-            fill.realm,
-            fill.epoch,
-            fill.ip,
-            fill.bitmap,
-            fill.expires_at,
-        ) {
-            let renew = |state: &DesiredState| {
-                state
-                    .gateway_bank()
-                    .filter(|active| Arc::ptr_eq(bank, active))
-                    .and_then(|_| {
-                        state.gateway_fact(fill.query.fact_scope, fill.ip, Instant::now())
-                    })
-                    .and_then(|(bitmap, until)| {
-                        bank.renew(fill.realm, fill.epoch)
-                            .map(|epoch| (epoch, bitmap, until))
-                    })
-            };
-            let renewed = match host_state.as_deref() {
-                Some(state) => renew(state),
-                None => renew(&self.state.lock()),
-            };
-            if let Some((epoch, bitmap, until)) = renewed {
-                bank.insert(fill.realm, epoch, fill.ip, bitmap, until);
+            match row.write(bank) {
+                Inserted | Present => (),
+                SkippedOrSaturated => all_ok = false,
+                NeedsRenew => {
+                    let state = self.state.lock();
+                    let now = Instant::now();
+                    if retired()
+                        || !state
+                            .gateway_bank
+                            .as_ref()
+                            .is_some_and(|b| Arc::ptr_eq(b, bank))
+                        || state.gateway_fact(row.ip, now).is_none()
+                    {
+                        all_ok = false;
+                        continue;
+                    }
+                    let Some(epoch) = bank.renew(row.shard, row.epoch) else {
+                        all_ok = false;
+                        continue;
+                    };
+                    // Re-ticket only still-authorized rows while holding the same fact snapshot.
+                    for slot in rows.iter_mut() {
+                        if let Some(other) = *slot
+                            && other.shard == row.shard
+                        {
+                            *slot =
+                                state
+                                    .gateway_fact(other.ip, now)
+                                    .map(|(bitmap, expires_at)| GatewayDnsFill {
+                                        epoch,
+                                        bitmap,
+                                        expires_at,
+                                        ..other
+                                    });
+                            all_ok &= slot.is_some();
+                        }
+                    }
+                    drop(state);
+                    for other in rows[i..=i]
+                        .iter()
+                        .chain(&rows[..i])
+                        .flatten()
+                        .filter(|r| r.shard == row.shard)
+                    {
+                        if retired() {
+                            return false;
+                        }
+                        all_ok &= matches!(other.write(bank), Inserted | Present);
+                    }
+                }
             }
         }
-        drop(host_state);
         if bank.needs_reclaim() {
             self.notify_worker();
         }
+        all_ok
     }
 }

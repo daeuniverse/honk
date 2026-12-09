@@ -658,9 +658,9 @@ impl UdpLoopState {
                             &admission,
                             &data,
                             (src_addr, original_dst),
-                            validated,
+                            (validated, audit),
                             send_udp_reply_from_orig_dst,
-                            audit,
+                            &|| false,
                         )
                         .await;
                 };

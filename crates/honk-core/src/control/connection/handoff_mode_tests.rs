@@ -48,7 +48,6 @@ async fn packet_direct_mark_clears_on_named_direct_override_and_rule_direct_skip
     use crate::observe::{Observation, test_support::attach};
     use honk_ebpf_common::OutboundIndex;
 
-    let scope = honk_datapath::ScopeId::allocate().unwrap();
     let client: SocketAddr = "192.0.2.10:45000".parse().unwrap();
     let destination: SocketAddr = "198.51.100.10:443".parse().unwrap();
 
@@ -82,7 +81,7 @@ async fn packet_direct_mark_clears_on_named_direct_override_and_rule_direct_skip
         for protocol in ["tcp", "udp"] {
             let mut snapshot = handle
                 .prepare_packet_routing_snapshot(
-                    scope,
+                    None,
                     client,
                     destination,
                     protocol,

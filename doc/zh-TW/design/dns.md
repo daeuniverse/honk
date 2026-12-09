@@ -320,13 +320,15 @@ DNS ID 和 question 的錯誤引用才能結束對應請求，並保留原始的
 
 每個 policy generation 內的網域 association 仍是全域的，與來源無關。帶來源的請求路由只隔離 DNS 交換的 scope 和應答，不劃分 eBPF 的 domain observation，也不影響一般流量路由。投影會獨立於其他條件，逐一計算全部網域謂詞，包括用於否定的謂詞；已知網域沒有匹配項時，可以投影成一個存在的零 bitmap。
 
+LAN、輔助 L3 LAN、Host、TUN、TC 與獨立的 `dns.bind` 監聽器共用同一控制面的 DNS 路由事實。實體 XDP WAN 可以回應 53 埠，但不寫入、不讀取這些事實，也不觸發回填。VLAN 繼承根介面角色。 原生轉送要求 1 至 32 個未過期的擁有者提供相同的完整位元圖（含已知全零），以最早的到期時間為準。只有純 TCP SYN 或完整 UDP 資料報可在確認唯一歸屬後獲准，目的埠 53 除外。 閘道的 4,096 筆事實表以匯出世代和正規化目的位址為鍵（24 位元組）。目的位址雜湊選擇 64 個分片之一，世代陣列的值區共 4,096 位元組。權限縮減只撤銷受影響的分片；表滿時可輪替所有使用中的分片並回收舊項目。 輔助繫結關閉時取消尚未完成的查詢。已准入工作排空後，舊繫結不能更新擁有者、寫閘道表或回覆；其他入口已學到的事實不受影響。
+
 投影最多保留 10,000 個 owner，同一名稱的 A 和 AAAA owner 分別計數。它向容量 65,536 的 domain map admission 最多提交 49,152 個唯一 IP key。選入 desired 或 reload 集合的零 bitmap 另有 32,768 個 key 的上限，給後續命中規則的 DNS 事實留出空間；等待成功刪除的過時零值 key 可以暫時超過這個子上限，但仍受 applied 總上限約束。剩下的 16,384 個 map 槽位不供 DNS 投影使用，留給 sniff 寫入。IPv4 和 mapped-IPv6 owner 共用一個 key，事實按 OR 合併。增量協調和 reload 用同一套 admission 策略：先淘汰零 bitmap，同一優先順序內淘汰位址最大的 IP。被省略的 owner 仍可以在後續的 policy generation 重新參與投影；一般重新整理也能在空間可用時，讓被省略的 IP 重新通過 admission。容量壓力會產生 warning。
 
 在同一個 generation 內，每個 owner 快取自己的謂詞 bitmap，每個 IP 按名稱和位址族成員記錄各 bitmap 的貢獻次數。改一個 owner 時只合併不同的 bitmap，不再重新匹配共享這個 IP 的所有名稱。reload 投影在候選快照下，對每個保留名稱只計算一次；發布時重建快取的貢獻，不改變 admission 策略。
 
 延長 TTL 和更新 LRU 時，重用已經在堆（heap）裡的條目。過期喚醒和淘汰候選先重新驗證目前 owner，再重排或刪除；縮短 TTL 則立即安排更早的 deadline。獨立的入隊 sequence 標記用來隔離清除後的重建和位址族變化，並保留原有的有界堆壓縮。
 
-由 DNS 快取傳回的正應答使用該快取項的精確剩餘壽命。位址集合沒變時，重新提交只重新整理 TTL 和 LRU 新近度，不重建集合。快取命中還可以跳過投影的 publication fence 和 state lock，前提是：距上次加鎖提交不到一秒，policy generation、owner 結構和規範化位址集合都相同，報告的到期時間不晚於已套用值，且最多早一秒。被合併的命中會跳過最多一秒的壽命縮短，也不會安排後續更新，所以路由到期時間最多比快取報告的到期時間晚一秒；LRU 新近度也可能落後同樣的視窗。新增、刪除、重建 key，因容量被省略的 owner，更新的 generation，以及新鮮、過期或上游應答，始終走加鎖路徑。
+快取命中僅在快取版本非空且相同、路由世代、擁有者結構與正規化位址集相同、期限仍有效且最多提前一秒時，才能在一秒內合併。截斷、飽和或僅完成部分回填的回應不會建立提示；分片輪替會使舊提示失效。
 
 每個正應答 observation 都在首次提交前固定好絕對到期時間。等待發布和重試都會消耗原有壽命，不會重新計時；reload 被拒絕後也是這樣。如果實際套用時已經到期，只清除所查詢位址族的 owner，不插入一個能被後續 reload 預填的過期 owner。
 
@@ -334,7 +336,7 @@ DNS ID 和 question 的錯誤引用才能結束對應請求，並保留原始的
 
 worker 每批最多處理 256 個 set/remove，協調帶 generation 的 desired state，然後自己排程剩餘已就緒的工作，不必等下一次 DNS observation。過時的 key 優先於新增項進入批次；已經寫入的投影達到 IP 上限後，新增的 DNS key 必須等刪除確認，刪除失敗期間也不釋放額度。失敗的寫入保持 dirty，並按有界退避重試。修改 backend 之前，worker 先取得 backend lock，並在持有 publication fence 時重新檢查 generation。reload 在同一個 backend lock 下安裝替換的投影快照。所以舊批次在替換 generation 發布之後，既進不來，也改不動 map。
 
-同一 generation 的 DNS observation 和 worker 批次共享 publication fence；desired-state mutex 仍序列化 observation 和寫入確認。只有攜帶更新快照的 observation 才獨佔 fence。查詢和 reload 爭用時，查詢在應答前非同步等待，並受自己捕獲的 runtime 取消約束。取消和發布釋放同時就緒時優先取消，於是這個等待者不發布 observation，而是經既有應答路徑傳回終態 SERVFAIL。只有爭用時的等待會被裝箱，未爭用應答的 future 大小不變。這不會把快取 flush 的取消範圍擴充到解析之後，也不改變獨立 listener 的 reload admission。
+所有入口共用發布讀取屏障。未來世代等待對應快照提交，舊世代不能修改狀態。使用者態後端不寫 TC 網域表，重新載入不預填該表；仍發布路由計畫、處理到期並維護閘道表。
 
 重試喚醒和批次 admission 共用同一個帶容量判斷的逐 IP deadline；投影已滿時，一個已經過期但過不了 admission 的新增項不會在刪除退避期間空轉。成功 reload 會先把實際寫入新 map 的完整 IP 集合記為 applied，再協調目前 owner，包括載入期間已經到期的 owner。worker 的 map 寫入和確認保持在同一個 generation fence 內，舊的完成事件覆蓋不了新發布的記帳。保留實體 map 的 reload 也保留原有的 applied 狀態。
 

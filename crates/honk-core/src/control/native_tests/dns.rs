@@ -9,7 +9,6 @@ use crate::control::{
     },
 };
 use honk_config::dns::DnsBindEndpoint;
-use honk_datapath::ScopeId;
 use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -112,7 +111,6 @@ async fn native_bound_dns_records_each_udp_query_and_tcp_frame_without_dns_log()
             Arc::clone(&drain),
             Some(Arc::clone(&native.core)),
             plane.published(),
-            ScopeId::HOST,
         )
         .unwrap();
     let response = udp_exchange(address, &query("udp.flow.test", 1)).await;
@@ -145,7 +143,6 @@ async fn native_bound_dns_records_each_udp_query_and_tcp_frame_without_dns_log()
             Arc::clone(&drain),
             Some(Arc::clone(&native.core)),
             plane.published(),
-            ScopeId::HOST,
         )
         .unwrap();
     let refused = udp_exchange(address, &query("refused.flow.test", 4)).await;

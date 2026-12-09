@@ -37,6 +37,14 @@ impl Wire {
         destination: SocketAddr,
         send_limit: usize,
     ) -> anyhow::Result<(Self, FlowIo)> {
+        Self::connect_on(destination, send_limit, None)
+    }
+
+    fn connect_on(
+        destination: SocketAddr,
+        send_limit: usize,
+        owned: Option<(PacketScope, PacketOwner)>,
+    ) -> anyhow::Result<(Self, FlowIo)> {
         let now = std::time::Instant::now();
         let budget = MemoryBudget::new(64 << 20);
         let mut cfg = honk_netstack::Config::new([31; 32]);
@@ -48,17 +56,20 @@ impl Wire {
         cfg.mode = Mode::Transparent {
             exclude: ExcludeSet::default(),
         };
-        let (scope, owner) = PacketScope::new(
-            cfg,
-            Arc::clone(&budget),
-            RuntimeLimits {
-                max_slots: 8,
-                control_frames: 2,
-                bulk_frames: 2,
-                max_waiters: 8,
-            },
-            now,
-        )?;
+        let (scope, owner) = match owned {
+            Some(pair) => pair,
+            None => PacketScope::new(
+                cfg,
+                Arc::clone(&budget),
+                RuntimeLimits {
+                    max_slots: 8,
+                    control_frames: 2,
+                    bulk_frames: 2,
+                    max_waiters: 8,
+                },
+                now,
+            )?,
+        };
         let mut cfg = honk_netstack::Config::new([47; 32]);
         cfg.local_v4 = Some("10.0.0.2".parse()?);
         cfg.local_v6 = Some("fd00::2".parse()?);
@@ -1049,7 +1060,7 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
         let handle = plane.spawn_handle();
         let mut snapshot = handle
             .prepare_packet_routing_snapshot(
-                flow.scope(),
+                Some(flow.packet_scope()),
                 flow.peer_addr(),
                 flow.local_addr(),
                 "tcp",
@@ -1293,9 +1304,7 @@ async fn packet_tcp_dns_policy_precedes_framed_controller_and_must_uses_real_pro
                 });
             }
             let plane = plane(config)?;
-            plane
-                .dns_controller
-                .register_packet_scopes(std::slice::from_ref(&wire.scope))?;
+
             let handle = plane.spawn_handle();
             let worker = handle.clone();
             let serving =
@@ -1400,9 +1409,55 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
         });
         let (mut wire, flow) = Wire::connect("198.51.100.53:53".parse()?)?;
         let plane = plane(config)?;
-        plane
-            .dns_controller
-            .register_packet_scopes(std::slice::from_ref(&wire.scope))?;
+        #[cfg(target_os = "linux")]
+        {
+            let budget = MemoryBudget::new(64 << 20);
+            let (realm, mut owners) = crate::control::netstack::capture_realm_for_workers(
+                1500,
+                2,
+                8,
+                1,
+                2,
+                false,
+                crate::xdp::InterfaceRole::Wan,
+                honk_netstack::TxCaps::NONE,
+                &budget,
+            )?;
+            let (mut wan, stream) = Wire::connect_on(
+                "198.51.100.53:53".parse()?,
+                64 << 10,
+                Some((realm.owner(0).unwrap().clone(), owners.pop().unwrap())),
+            )?;
+            let handle = plane.spawn_handle();
+            let serving =
+                tokio::spawn(async move { handle.serve_packet_connection(stream, None).await });
+            let mut request = dns_query_payload();
+            request[13] = b'w';
+            wan.send(&[&(request.len() as u16).to_be_bytes()[..], &request].concat());
+            let mut response = [0; 1024];
+            let (n, peer) = dns.recv_from(&mut response).await?;
+            response[2..4].copy_from_slice(&[0x81, 0x80]);
+            response[6..8].copy_from_slice(&1u16.to_be_bytes());
+            let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 2];
+            response[n..n + rr.len()].copy_from_slice(&rr);
+            dns.send_to(&response[..n + rr.len()], peer).await?;
+            wan.until(|w| w.received.len() >= n + rr.len() + 2).await?;
+            assert_eq!(
+                crate::dns::forwarder::extract_answer_ips(&wan.received[2..]),
+                [std::net::IpAddr::from([127, 0, 0, 2])]
+            );
+            let current = plane.dns_controller.runtime_provider().current();
+            assert!(
+                plane
+                    .dns_controller
+                    .project_routes(current.routing_projection())
+                    .is_empty()
+            );
+            serving.abort();
+            assert!(serving.await.unwrap_err().is_cancelled());
+            wan.finish().await;
+        }
+
         let handle = plane.spawn_handle();
         let worker = handle.clone();
         let serving = tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
@@ -1481,7 +1536,18 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
         }
         accepting.abort();
         assert!(accepting.await.unwrap_err().is_cancelled());
-        assert!(plane.ebpf.read().await.projection_map_snapshot().is_empty());
+        assert!(
+            plane
+                .ebpf
+                .read()
+                .await
+                .projection_map_snapshot()
+                .iter()
+                .any(|(key, _)| *key
+                    == crate::ebpf::maps::lpm_key_bytes(&crate::ebpf::maps::ip_addr_to_lpm_key(
+                        destination.ip()
+                    )))
+        );
         plane.dns_controller.shutdown(Duration::from_secs(1)).await;
         drop(handle);
         drop(plane);

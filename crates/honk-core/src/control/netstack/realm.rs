@@ -184,6 +184,7 @@ impl PacketScope {
             1,
             Some(resources),
             true,
+            true,
             None,
         )
         .unwrap();
@@ -332,6 +333,7 @@ pub(crate) fn capture_realm(
         workers,
         members,
         members == 1,
+        crate::xdp::InterfaceRole::Lan,
         TxCaps::NONE,
         budget,
     )
@@ -349,6 +351,7 @@ pub(crate) fn capture_realm_for_workers(
     workers: usize,
     members: usize,
     local: bool,
+    role: crate::xdp::InterfaceRole,
     caps: TxCaps,
     budget: &Arc<MemoryBudget>,
 ) -> anyhow::Result<(PacketRealm, Vec<PacketOwner>)> {
@@ -362,6 +365,7 @@ pub(crate) fn capture_realm_for_workers(
         budget,
         members,
         local,
+        role.project_dns(),
     )?;
     Ok((
         PacketRealm::from_owners(scopes, workers > 1 && members == 1)?,
@@ -386,6 +390,7 @@ pub(crate) fn capture_tun_realm(
         budget,
         0,
         false,
+        true,
     )?;
     Ok((PacketRealm::from_owners(scopes, false)?, owners))
 }
@@ -412,6 +417,7 @@ pub(super) fn capture_partition(
     budget: &Arc<MemoryBudget>,
     members: usize,
     local: bool,
+    project_dns: bool,
 ) -> anyhow::Result<(Vec<PacketScope>, Vec<PacketOwner>)> {
     #[cfg(not(target_os = "linux"))]
     anyhow::ensure!(members == 0 && !local, "physical capture requires Linux");
@@ -514,6 +520,7 @@ pub(super) fn capture_partition(
             workers,
             resources.clone(),
             physical,
+            project_dns,
             None,
         )?;
         scopes.push(owner_scope);

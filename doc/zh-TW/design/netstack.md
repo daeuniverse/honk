@@ -53,6 +53,6 @@ XDP 傳送完整 MSS 的 TCP 新資料時，依約 1 ms 的速率額度選擇最
 
 實體 XDP 與多佇列 TUN 都按用戶端的標準化 IP 位址和 UDP 來源埠選擇擁有者。同一用戶端來源埠送往不同目的地時，封包和回覆都由同一擁有者處理。
 
-單佇列可選用獨立 HostFacts scope，且維持單一來源讀取者。獨立 DNS 在 plain scope 學習，多佇列分片共用同一個 plain DNS 範圍。請參閱 [TUN 資料路徑](./datapath.md#linux-tun-endpoint)。
+單佇列可選用獨立 HostFacts scope，且維持單一來源讀取者。執行範圍仍決定佇列與緩衝區歸屬，獨立或透明 DNS 都使用控制面共用的路由事實。請參閱 [TUN 資料路徑](./datapath.md#linux-tun-endpoint)。
 
 完整的協定、記憶體與排程設計請參閱[英文版](../../en/design/netstack.md)。

@@ -8,10 +8,8 @@ use std::time::Duration;
 
 fn dns_key(tuple: GatewayKey, export_epoch: u64) -> GatewayDnsKey {
     GatewayDnsKey {
-        realm_id: tuple.realm_id,
         canonical_dst: tuple.dst,
         export_epoch,
-        reserved: 0,
     }
 }
 
@@ -23,7 +21,10 @@ fn permit(dns: &GatewayDnsMaps, tuple: GatewayKey, export_epoch: u64) {
     };
     value.bitmap.bitmap[7] = 1;
     dns.insert(&key, &value).unwrap();
-    dns.set_epoch(key.realm_id, key.export_epoch);
+    dns.set_epoch(
+        gateway_dns_epoch_shard(&key.canonical_dst),
+        key.export_epoch,
+    );
 }
 
 #[test]
@@ -32,7 +33,7 @@ fn kernel_gateway_tcp_dns_ownership() {
     let fixture = Fixture::new();
     let arb = GatewayArbitration::new(0).unwrap();
     let (key, syn) = tcp(46100, 2);
-    let dns = GatewayDnsMaps::new(9).unwrap();
+    let dns = GatewayDnsMaps::new().unwrap();
     permit(&dns, key, 1);
     let programs = load_dns_fixture(&fixture, &dns, Some(&arb));
     let send = |frame: &[u8]| run(&programs.data, frame, 0).0;
@@ -62,7 +63,7 @@ fn kernel_gateway_tcp_dns_ownership() {
 
     let (_, ack) = tcp(46100, 0x10);
     assert_eq!(send(&ack), XDP_DROP as u32);
-    dns.set_epoch(key.realm_id, 2);
+    dns.set_epoch(gateway_dns_epoch_shard(&key.dst), 2);
     assert_eq!(send(&syn), XDP_DROP as u32);
     assert_eq!(fixture.stat(GatewayReason::DropNativePendingConflict), 2);
     assert_eq!(programs.counters().unwrap().per_queue[0], 0);
@@ -89,6 +90,7 @@ fn kernel_gateway_tcp_dns_ownership() {
             maps: &fixture.maps,
             conntrack: Some(&fixture.ct),
             dns: None,
+            dns_candidate: false,
             arbitration: Some(&arb),
         })
         .unwrap();
@@ -178,7 +180,7 @@ fn kernel_gateway_tcp_dns_two_producers() {
     let fixture = Fixture::new();
     let arb = GatewayArbitration::new(0).unwrap();
     let (key, syn) = tcp(47000, 2);
-    let dns = GatewayDnsMaps::new(9).unwrap();
+    let dns = GatewayDnsMaps::new().unwrap();
     permit(&dns, key, 1);
     let programs = load_dns_fixture(&fixture, &dns, Some(&arb));
     let both = two_senders(&programs.data, [syn.as_slice(); 2]);
@@ -401,7 +403,7 @@ fn assert_udp_publication_failures() {
     // A non-LRU hash gives a deterministic publication failure at capacity.
     fixture.maps.fragments = one_entry_hash::<FragmentKey, FragmentVerdict>(b"honk_gw_full_f");
     let arb = GatewayArbitration::new(0).unwrap();
-    let dns = GatewayDnsMaps::new(9).unwrap();
+    let dns = GatewayDnsMaps::new().unwrap();
     let occupying = udp_test_key(48200, false);
     let candidate = udp_test_key(48201, false);
     permit(&dns, candidate, 1);
@@ -451,7 +453,7 @@ fn kernel_gateway_udp_dns_ownership() {
 
     let fixture = Fixture::new();
     let arb = GatewayArbitration::new(0).unwrap();
-    let dns = GatewayDnsMaps::new(9).unwrap();
+    let dns = GatewayDnsMaps::new().unwrap();
     let programs = load_dns_fixture(&fixture, &dns, Some(&arb));
     let expect = |frame: &[u8], action, reason| {
         expect_gateway_action(&fixture, &programs.data, frame, action, reason);
@@ -462,7 +464,7 @@ fn kernel_gateway_udp_dns_ownership() {
 
     let missing = udp_test_key(48000, false);
     let zero = udp_test_key(48001, false);
-    dns.set_epoch(missing.realm_id, 1);
+    dns.set_epoch(gateway_dns_epoch_shard(&missing.dst), 1);
     expect(
         &udp_with_payload(missing),
         XDP_DROP,
@@ -478,7 +480,7 @@ fn kernel_gateway_udp_dns_ownership() {
         },
     )
     .unwrap();
-    dns.set_epoch(zero.realm_id, 2);
+    dns.set_epoch(gateway_dns_epoch_shard(&zero.dst), 2);
     expect(&udp_with_payload(zero), XDP_DROP, GatewayReason::XskNewFlow);
     assert_eq!(stamp(&zero), Some(HOLD_MANAGED | 2));
     assert_eq!(state(), (0, 2));
@@ -597,7 +599,7 @@ fn kernel_gateway_udp_dns_ownership() {
     assert_eq!(state(), (pending + 1, last_issued + 1));
     assert_eq!(fixture.stat(GatewayReason::PassDnsD1), 7);
 
-    dns.set_epoch(key.realm_id, 4);
+    dns.set_epoch(gateway_dns_epoch_shard(&key.dst), 4);
     expect(&frame, XDP_DROP, GatewayReason::DropNativePendingConflict);
     assert_eq!(stamp(&key), native_stamp);
     assert_eq!(state(), (pending + 1, last_issued + 1));
@@ -630,6 +632,7 @@ fn kernel_gateway_udp_dns_ownership() {
             maps: &fixture.maps,
             conntrack: Some(&fixture.ct),
             dns: Some(&dns),
+            dns_candidate: true,
             arbitration: Some(&arb),
         })
         .unwrap();
@@ -672,7 +675,7 @@ fn kernel_gateway_udp_dns_ownership() {
 fn kernel_gateway_udp_dns_quota() {
     let fixture = Fixture::new();
     let arb = GatewayArbitration::new(0).unwrap();
-    let dns = GatewayDnsMaps::new(9).unwrap();
+    let dns = GatewayDnsMaps::new().unwrap();
     let mut key = udp_test_key(10000, false);
     permit(&dns, key, 1);
     let programs = load_dns_fixture(&fixture, &dns, Some(&arb));

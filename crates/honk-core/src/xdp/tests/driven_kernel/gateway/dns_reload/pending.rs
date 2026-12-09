@@ -101,7 +101,7 @@ pub(super) async fn downshift() -> anyhow::Result<()> {
     let bank = active.bank.context("active DNS bank")?;
     let (guards, control_id) = active.arbitration.context("active arbitration")?;
     let control = Array::<_, [u64; 8]>::try_from(Map::Array(MapData::from_id(control_id)?))?;
-    assert_fact(&mut fixture, bank, lan, OLD_IP).await?;
+    assert_fact(&mut fixture, bank, OLD_IP).await?;
     assert_eq!(control.get(&0, 0)?[0], 0);
     let maps = fixture.runtime.gateway_maps.clone();
     let key = GatewayKey {

@@ -168,6 +168,7 @@ impl ControlPlane {
         let snapshot = initial_route_connectivity(&initial_routing_plan, &group_manager);
         publish_group_connectivity(ebpf.as_mut(), &snapshot)?;
         let initial_generation = ebpf.routing_policy_generation();
+        let projects_tc_domain_map = ebpf.projects_tc_domain_map();
         let (ebpf_arc, tc_kernel) = TcKernelController::share(ebpf);
         let connection_tracker = host.tracker();
         #[cfg(target_os = "linux")]
@@ -204,6 +205,7 @@ impl ControlPlane {
             crate::control::dns_control::DnsController::new_with_service(
                 dns_service,
                 ebpf_arc.clone(),
+                projects_tc_domain_map,
                 resource_budget.dns_udp_queries,
             ),
         );

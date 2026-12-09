@@ -400,12 +400,6 @@ def realm(maps, index):
     return struct.unpack('=I', value)[0] if value is not None else None
 
 
-def epoch(maps, realm_id):
-    value = dns.map_value(maps['dns_epochs'], struct.pack('=I', realm_id), 64)
-    assert value is not None, ('missing DNS epoch', realm_id)
-    return struct.unpack_from('=Q', value)[0]
-
-
 def counters(maps, name, reasons):
     details = maps[name]
     length = 8 * (dns.possible_cpus() if name == 'honk_gw_stats' else 1)
@@ -1145,7 +1139,7 @@ def matrix(daemon, core, xsk, workers, artifacts, pins):
             wg_outer(keys, peer_keys)
             classifier_control(daemon, config, pins, artifacts, state)
             exact_kernel_case(core, ROLLBACK, artifacts / 'rollback', pins)
-            dns_case = 'control::dns_control::tests::packet::kernel_gateway_host_dns_fences_queued_fills'
+            dns_case = 'control::dns_control::tests::packet::kernel_gateway_auxiliary_drain_fences_queued_fills'
             exact_kernel_case(core, dns_case, artifacts / dns_case.rsplit('::', 1)[1], pins)
             for test in ('gateway::tests::kernel_aux_registry_and_retirement_preserve_other_realms',
                          'gateway::tests::kernel_aux_tun_guard_requires_its_fd_and_outlives_return_link',
@@ -1216,42 +1210,37 @@ def matrix(daemon, core, xsk, workers, artifacts, pins):
             for wg_target, physical_target in zip(*TARGETS, strict=True):
                 trial('wg-ordinary-empty-udp', 'wgpeer', wg_target, socket.SOCK_DGRAM, 'endpoint', empty=True)
                 udp_offload(artifacts, state, wg_target, 'endpoint')
+                trial('physical-uncached-queue-control', 'client', physical_target, socket.SOCK_STREAM, 'endpoint', priority=workers - 1)
                 assert len(learn('wgpeer', wg_target)) == 1
                 assert len(learn('client', physical_target)) == 1
-                for authorized, other, address in [(current['realm'], physical_realm, wg_target),
-                                                    (physical_realm, current['realm'], physical_target)]:
-                    own = dict(maps=maps, realm=authorized, epoch=epoch(maps, authorized))
-                    foreign = dict(maps=maps, realm=other, epoch=epoch(maps, other))
-                    assert own['epoch'] > 0 and foreign['epoch'] > 0
-                    witness = dns.live_dns_fact(own, address, True)
-                    assert dns.dns_fact(foreign, address) is None, (address, other)
-                    record('dns-fact-isolation', address=address, authorized_realm=authorized,
-                           other_realm=other, **witness)
+                for address in (wg_target, physical_target):
+                    witness = dns.live_dns_fact({'maps': maps}, address, True)
+                    record('shared-dns-fact', address=address, **witness)
                 udp_offload(artifacts, state, wg_target, 'dns')
                 for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
                     trial('wg-learned-native', 'wgpeer', wg_target, kind, 'dns')
-                    trial('physical-does-not-inherit-wg-fact', 'client', wg_target, kind, 'endpoint', priority=workers - 1)
+                    trial('physical-shares-wg-fact', 'client', wg_target, kind, 'dns', priority=workers - 1)
                     trial('physical-learned-native', 'client', physical_target, kind, 'dns')
-                    trial('wg-does-not-inherit-physical-fact', 'wgpeer', physical_target, kind, 'endpoint')
+                    trial('wg-shares-physical-fact', 'wgpeer', physical_target, kind, 'dns')
             queue_after = counters(maps, 'honk_xdp_count', range(workers))
             assert all(b > a for a, b in zip(queue_before, queue_after, strict=True)), (queue_before, queue_after)
             record('observed-physical-queues', before=queue_before, after=queue_after)
 
-            old_epoch, physical_epoch = epoch(maps, current['realm']), epoch(maps, physical_realm)
+            old_epoch, physical_epoch = dns.dns_epoch(maps, TARGETS[0][0]), dns.dns_epoch(maps, TARGETS[1][1])
             assert old_epoch and physical_epoch
             progress('physical-before-wg-down')
-            dns.live_dns_fact(dict(maps=maps, realm=physical_realm, epoch=physical_epoch), TARGETS[1][1], True)
+            dns.live_dns_fact(dict(maps=maps), TARGETS[1][1], True)
             ip('dut', 'link', 'set', OUTER, 'down')
             require_offline(current, check_existing=True)
-            assert epoch(maps, current['realm']) == 0 and epoch(maps, physical_realm) == physical_epoch
+            assert dns.dns_epoch(maps, TARGETS[0][0]) == old_epoch and dns.dns_epoch(maps, TARGETS[1][1]) == physical_epoch
             progress('physical-while-wg-down')
             trial('physical-fact-survives-aux-down', 'client', TARGETS[1][1], socket.SOCK_STREAM, 'dns')
             offset = log_cursor(log)
             ip('dut', 'link', 'set', OUTER, 'up')
             current = binding(process, log, offset, 1420, previous=current)
-            assert epoch(maps, current['realm']) > old_epoch
+            assert dns.dns_epoch(maps, TARGETS[0][0]) == old_epoch
             wg_reset_peer(keys)
-            trial('wg-old-fact-cleared-on-down-up', 'wgpeer', TARGETS[0][0], socket.SOCK_STREAM, 'endpoint')
+            trial('wg-live-fact-survives-rebind', 'wgpeer', TARGETS[0][0], socket.SOCK_STREAM, 'dns')
             current, keys = delete_reload_reuse(artifacts, state, process, log, config, workers, keys, peer_keys, current, hold, progress)
 
             with contextlib.ExitStack() as move:

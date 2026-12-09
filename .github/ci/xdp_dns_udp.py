@@ -122,8 +122,8 @@ def wire(f, profile, pid, log):
             return aaa, 60
         return f.answer_ip(name, qtype)
 
-    def snapshot(device):
-        state = f.snapshot(device, enabled)
+    def snapshot(device, ip=f.TARGET4):
+        state = f.snapshot(device, enabled, ip)
         identity = (state['program'], state['maps'], state['realm'])
         assert identities.setdefault(device, identity) == identity, (device, state)
         return state
@@ -131,6 +131,9 @@ def wire(f, profile, pid, log):
     devices = {device: snapshot(device) for device in members}
     stats_ids = {state['maps']['honk_gw_stats'][0] for state in devices.values()}
     [stats_id] = stats_ids
+    if enabled:
+        for key in f.SHADOW_MAPS:
+            assert len({s['maps'][key][0] for dev, s in devices.items() if dev != 'dut1'}) == 1
     assert len({state['realm'] for state in devices.values()}) == len(members), devices
     print(json.dumps({'profile': profile, **owners(pid, log, members, workers), 'stats_map_id': stats_id,
                       'program_ids': {device: state['program'] for device, state in devices.items()}}), flush=True)
@@ -169,7 +172,7 @@ def wire(f, profile, pid, log):
             dns = enabled and eligible
             native = static or dns
             fragmented = shape == 'ipv4-fragmented'
-            before = snapshot(device)
+            before = snapshot(device, target[0])
             local_lease = lease(before, target[0], fact)
             lan_lease = lease(snapshot('dut0'), target[0], 'live') if other_lease else None
             set_forward_tuple(device, origin, target)
@@ -201,7 +204,7 @@ def wire(f, profile, pid, log):
                     if fragmented and index == 0:
                         deadline = time.monotonic() + 2
                         while True:
-                            first = snapshot(device)
+                            first = snapshot(device, target[0])
                             if first['counters']['capture'] > before['counters']['capture']:
                                 break
                             assert time.monotonic() < deadline, ('first fragment never captured', case, first)
@@ -221,14 +224,14 @@ def wire(f, profile, pid, log):
                 assert not select.select([client, *peers], [], [], 0.1)[0], ('duplicate UDP delivery', case)
                 assert len(upstream) - upstream_count == int(question is not None), ('unexpected DNS upstream traffic', case)
 
-            after = snapshot(device)
+            after = snapshot(device, target[0])
             expired_lease = None
             if fact == 'expired':
                 if enabled:
                     assert 0 < before['epoch'] <= after['epoch'], (case, before, after)
                     expired_lease = lease(after, target[0], 'expired')
                 else:
-                    assert before['epoch'] == after['epoch'] == 0, (case, before, after)
+                    assert before['epoch'] is after['epoch'] is None, (case, before, after)
             elif question is None:
                 assert after['epoch'] == before['epoch'], (case, before, after)
             delta = assert_reasons(case, before, after, dns=dns, static=static, fragments=int(fragmented))
@@ -279,7 +282,7 @@ def wire(f, profile, pid, log):
         packet('lan-empty', f.TARGET4, empty=True, fact='live', eligible=True)
         packet('lan-fragmented', f.TARGET4, fact='live', shape='ipv4-fragmented')
         if workers == 1:
-            packet('other-lan', f.TARGET4, realm='shadow-lan', fact='absent', other_lease=True)
+            packet('other-lan', f.TARGET4, realm='shadow-lan', fact='live', eligible=True, other_lease=True)
         learn('learn-aaaa', 'learn.pass-shadow.test', 28)
         ipv6 = packet('lan-aaaa', f.TARGET6, fact='live', eligible=True)
         packet('lan-ipv6-atomic', f.TARGET6, fact='live', eligible=True, shape='ipv6-atomic')
@@ -290,9 +293,11 @@ def wire(f, profile, pid, log):
             assert time.monotonic_ns() < ipv6['value']['valid_before_mono_ns'], ipv6
         packet('lan-withdrawn', f.TARGET6, fact='absent')
         if workers == 1:
-            learn('learn-lan-wan-target', 'wan.pass-shadow.test', 1)
             learn('learn-wan', 'wan.pass-shadow.test', 1, realm='shadow-wan')
-            packet('wan', WAN_TARGET, realm='shadow-wan', fact='absent', other_lease=True)
+            if enabled:
+                assert f.dns_fact(snapshot('dut0'), WAN_TARGET) is None, 'WAN answer entered the LAN bank'
+            learn('learn-lan-wan-target', 'wan.pass-shadow.test', 1)
+            packet('wan', WAN_TARGET, realm='shadow-wan', other_lease=True)
         packet('static-port-53', f.STATIC, port=53, static=True)
         learn('learn-a-again', 'learn.pass-shadow.test', 1)
         a = lease(snapshot('dut0'), f.TARGET4, 'live')
@@ -346,7 +351,7 @@ def compare(baseline, enabled):
             assert (a['peer']['namespace'], a['peer']['interface'], a['peer']['source'][0], a['delta']) == (
                 b['peer']['namespace'], b['peer']['interface'], b['peer']['source'][0], b['delta']), (a, b)
     assert tuple(case for case in changed if case in legacy) == LEGACY_NATIVE, changed
-    assert set(changed) - set(legacy) == {'lan-empty', 'lan-ipv6-atomic'}, changed
+    assert set(changed) - set(legacy) == ({'lan-empty', 'lan-ipv6-atomic'} | ({'other-lan'} if has_wan else set())), changed
     print(json.dumps({'gateway_dns_udp_wire': {'cases': cases, 'legacy_cases': legacy, 'legacy_changed_peer': LEGACY_NATIVE,
                                               'changed_peer': changed, 'bound_queues': left[0]['bound_queues'],
                                               'enabled_capture_queues_observed': right[-1]['captured_queues_observed'],

@@ -78,7 +78,7 @@ mod auxiliary;
 #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
 mod host;
 use auxiliary::Auxiliary;
-pub(in crate::control) use auxiliary::AuxiliaryWork;
+pub(crate) use auxiliary::AuxiliaryWork;
 mod source;
 pub use source::HostIngress;
 pub(in crate::control) use source::ProcessMeta;
@@ -241,6 +241,7 @@ impl DirectRelayFence {
 
 struct Shared {
     scope: ScopeId,
+    project_dns: bool,
     worker: usize,
     workers: usize,
     #[cfg(packet_datapath)]
@@ -650,7 +651,7 @@ impl PacketScope {
     ) -> io::Result<(Self, PacketOwner)> {
         let scope = ScopeId::allocate().ok_or_else(|| invalid("scope identities exhausted"))?;
         Self::new_partition(
-            cfg, budget, limits, now, caps, frame_size, scope, 0, 1, None, false, None,
+            cfg, budget, limits, now, caps, frame_size, scope, 0, 1, None, false, true, None,
         )
     }
 
@@ -667,6 +668,7 @@ impl PacketScope {
         workers: usize,
         resources: Option<Arc<RealmResources>>,
         capture: bool,
+        project_dns: bool,
         auxiliary: Option<Arc<Auxiliary>>,
     ) -> io::Result<(Self, PacketOwner)> {
         if !matches!(cfg.mode, Mode::Transparent { .. }) {
@@ -737,6 +739,7 @@ impl PacketScope {
             .collect();
         let shared = Arc::new(Shared {
             scope,
+            project_dns,
             worker,
             workers,
             #[cfg(packet_datapath)]
@@ -853,6 +856,10 @@ impl PacketScope {
             let _ = entered.send(());
             let _ = release.await;
         }
+    }
+
+    pub(in crate::control) fn project_dns(&self) -> bool {
+        self.0.project_dns
     }
 
     pub fn scope(&self) -> ScopeId {

@@ -10,39 +10,30 @@ async fn udp_client_limit_cannot_consume_the_combined_query_ceiling() {
         }),
         usize::MAX,
     );
-    let (scope, _scope_owner) = packet_scope(&controller);
     let udp: Vec<_> = (0..super::super::MAX_UDP_CLIENT_QUERIES)
         .map(|index| {
             if index % 2 == 0 {
                 controller.try_admit_query(true)
             } else {
-                controller.try_admit_packet_query(true, scope.scope())
+                controller.admit_query_in(true, false)
             }
             .unwrap()
         })
         .collect();
     assert!(controller.try_admit_query(true).is_err());
-    assert!(
-        controller
-            .try_admit_packet_query(true, scope.scope())
-            .is_err()
-    );
+    assert!(controller.admit_query_in(true, false).is_err());
     let tcp: Vec<_> = (0..2048 - super::super::MAX_UDP_CLIENT_QUERIES)
         .map(|index| {
             if index % 2 == 0 {
                 controller.try_admit_query(false)
             } else {
-                controller.try_admit_packet_query(false, scope.scope())
+                controller.admit_query_in(false, false)
             }
             .unwrap()
         })
         .collect();
     assert!(controller.try_admit_query(false).is_err());
-    assert!(
-        controller
-            .try_admit_packet_query(false, scope.scope())
-            .is_err()
-    );
+    assert!(controller.admit_query_in(false, false).is_err());
     drop((udp, tcp));
 }
 
@@ -63,9 +54,12 @@ async fn native_log_captures_transparent_udp_completion_with_full_source() {
             &admission,
             &query,
             (source, "[::1]:53".parse().unwrap()),
-            crate::dns::query::validate_exact_dns_query(&query).unwrap(),
+            (
+                crate::dns::query::validate_exact_dns_query(&query).unwrap(),
+                None,
+            ),
             crate::control::send_udp_reply_from_orig_dst,
-            None,
+            &|| false,
         )
         .await;
     let log = api.view();
@@ -96,15 +90,10 @@ async fn bound_datagram_reports_only_full_writes_as_delivered() {
             audit: None,
         };
         observer
-            .scope(session.complete(
-                &dns,
-                &admission,
-                || false,
-                async |wire| {
-                    assert!(wire.ends_with(&[192, 0, 2, 7]));
-                    Ok(wire.len() - usize::from(short))
-                },
-            ))
+            .scope(session.complete(&dns, &admission, &|| false, async |wire| {
+                assert!(wire.ends_with(&[192, 0, 2, 7]));
+                Ok(wire.len() - usize::from(short))
+            }))
             .await;
         let rows = rows.lock();
         let root = rows
@@ -143,7 +132,7 @@ async fn retired_datagram_cancellation_is_not_a_client_send_failure() {
         .scope(session.complete(
             &dns,
             &admission,
-            || retired.load(Ordering::Relaxed),
+            &|| retired.load(Ordering::Relaxed),
             async |_| {
                 retired.store(true, Ordering::Relaxed);
                 provider.begin_pause();
@@ -178,9 +167,9 @@ async fn transparent_udp_completion_is_exported_to_dns_syslog() {
             &admission,
             &query,
             (source, "127.0.0.1:53".parse().unwrap()),
-            validated,
+            (validated, pending),
             crate::control::send_udp_reply_from_orig_dst,
-            pending,
+            &|| false,
         )
         .await;
     let event = crate::audit::tests::receive(&mut receiver).await;
@@ -237,9 +226,9 @@ async fn admitted_transparent_udp_routes_by_client_source() {
                 &admission,
                 &query,
                 (client_addr.parse().expect("client"), original_dst),
-                validated,
+                (validated, None),
                 crate::control::send_udp_reply_from_orig_dst,
-                None,
+                &|| false,
             )
             .await;
     }
@@ -280,7 +269,6 @@ async fn truncated_upstream_response_is_not_cached_or_projected() {
     let snapshot = Arc::clone(runtime.runtime().routing_projection());
     let learned_ip = "192.0.2.10".parse().expect("learned IP");
     controller.routing_projection.submit(
-        honk_datapath::ScopeId::HOST,
         Arc::clone(&snapshot),
         crate::dns::projection::ProjectionObservation::Positive {
             domain: "example.com",
@@ -313,7 +301,7 @@ async fn truncated_upstream_response_is_not_cached_or_projected() {
     assert!(!outcome.expiry().is_cacheable());
     controller.try_submit_projection(
         runtime.runtime(),
-        crate::dns::projection::QueryScope::HOST,
+        &|| false,
         &outcome,
         tokio::time::Instant::now(),
     );
@@ -385,7 +373,6 @@ async fn alias_failures_preserve_routing_projection() {
             (honk_outbound::alive::IpVersion::V6, v6),
         ] {
             controller.routing_projection.submit(
-                honk_datapath::ScopeId::HOST,
                 Arc::clone(&snapshot),
                 crate::dns::projection::ProjectionObservation::Positive {
                     domain: "example.com",
@@ -462,7 +449,6 @@ async fn projection_follows_query_family_until_nxdomain() {
     let v4 = std::net::IpAddr::from([192, 0, 2, 10]);
     let v6 = std::net::IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10]);
     controller.routing_projection.submit(
-        honk_datapath::ScopeId::HOST,
         Arc::clone(&snapshot),
         crate::dns::projection::ProjectionObservation::Positive {
             domain: "example.com",

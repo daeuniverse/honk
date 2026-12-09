@@ -81,8 +81,8 @@ def wire(f, profile, pid, log):
             return f.EXPIRING, 10
         return f.answer_ip(name, qtype)
 
-    def snapshot(device):
-        state = f.snapshot(device, enabled, tcp=True)
+    def snapshot(device, ip=f.TARGET4):
+        state = f.snapshot(device, enabled, ip, tcp=True)
         identity = (state['program'], state['maps'], state['realm'])
         assert identities.setdefault(device, identity) == identity, (device, state)
         return state
@@ -108,7 +108,7 @@ def wire(f, profile, pid, log):
 
         def trial(case, ip, *, port=f.PORT, fact='absent', dns=False, static=False, wan=False):
             device = 'dut1' if wan else 'dut0'
-            before = snapshot(device)
+            before = snapshot(device, ip)
             lease = None
             if enabled and (fact == 'live' or wan):
                 lease = f.live_dns_fact(snapshot('dut0') if wan else before, ip, True)
@@ -172,7 +172,7 @@ def wire(f, profile, pid, log):
                 assert read_exact(conn, len(reply)) == reply
                 assert not select.select(list(listeners), [], [], 0)[0], (case, 'additional TCP accept')
             forward_after = forward_counts()
-            after = snapshot(device)
+            after = snapshot(device, ip)
             assert before['epoch'] == after['epoch'], (case, before, after)
             delta = {k: v - before['counters'][k] for k, v in after['counters'].items()}
             assert delta['pass_d1'] == int(static) and delta['pass_dns_d1'] == int(enabled and dns), (case, delta)
@@ -224,8 +224,10 @@ def wire(f, profile, pid, log):
         time.sleep(max(0, (until - time.monotonic_ns()) / 1e9) + 0.05)
         trial('expired', f.EXPIRING, fact='expired')
         if 'dut1' in members:
-            learn('wan.pass-shadow.test', 1, f.DNS[0])
             learn('wan.pass-shadow.test', 1, f.DNS[0], wan=True)
+            if enabled:
+                assert f.dns_fact(snapshot('dut0'), f.DNS[0]) is None, 'WAN answer entered the LAN bank'
+            learn('wan.pass-shadow.test', 1, f.DNS[0])
             trial('wan', f.DNS[0], wan=True)
         assert observed_queues == {(member, i) for member in members for i in range(workers)}, observed_queues
         if enabled:

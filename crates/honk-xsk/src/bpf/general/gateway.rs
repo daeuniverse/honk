@@ -923,6 +923,38 @@ fn skip_incomplete_udp(b: &mut GatewayBuilder, miss: Target) {
     b.bind(eligible);
 }
 
+fn emit_dns_epoch_index(b: &mut GatewayBuilder) {
+    b.load(LDX_W, 0, 10, KEY + 24);
+    for offset in [28, 32, 36] {
+        b.load(LDX_W, 1, 10, KEY + offset);
+        b.emit(XOR32_X, 0, 1, 0, 0);
+    }
+    for shift in [16, 8, 6] {
+        b.emit(MOV32_X, 1, 0, 0, 0);
+        b.emit(RSH32_K, 1, 0, 0, shift);
+        b.emit(XOR32_X, 0, 1, 0, 0);
+    }
+    b.emit(AND32_K, 0, 0, 0, 63);
+    b.store(STX_W, 10, INDEX, 0);
+}
+
+fn classify_route(
+    b: &mut GatewayBuilder,
+    replay: Option<Target>,
+    d1_pass: Target,
+    new_flow: Target,
+    classify_bad: Target,
+) {
+    if let Some(replay) = replay {
+        b.jump(JEQ_K, 0, 0, GATEWAY_ROUTE_NEED_DNS, replay);
+    }
+    b.emit(ST_DW, 8, 0, 0, 0);
+    b.jump(JEQ_K, 0, 0, 1, d1_pass);
+    b.jump(JEQ_K, 0, 0, 0, new_flow);
+    b.jump(JEQ_K, 0, 0, GATEWAY_ROUTE_NEED_DNS, new_flow);
+    b.goto(classify_bad);
+}
+
 fn dns_shadow(
     b: &mut GatewayBuilder,
     dns: &crate::GatewayDnsMaps,
@@ -937,15 +969,13 @@ fn dns_shadow(
     if qualified.is_some() {
         skip_incomplete_udp(b, miss);
     }
-    b.lookup(dns.epochs.as_raw_fd(), KEY);
+    emit_dns_epoch_index(b);
+    b.lookup(dns.epochs.as_raw_fd(), INDEX);
     b.jump(JEQ_K, 0, 0, 0, miss);
     b.load(LDX_DW, 1, 0, 0);
     b.jump(JEQ_K, 1, 0, 0, miss);
     b.store(STX_DW, 10, TUPLE, 1);
-    b.load(LDX_W, 0, 10, KEY);
-    b.store(STX_W, 10, TUPLE + 8, 0);
-    b.word(TUPLE + 12, 0);
-    b.copy(10, TUPLE + 16, 10, KEY + 24, 16);
+    b.copy(10, TUPLE + 8, 10, KEY + 24, 16);
     b.lookup(dns.facts.as_raw_fd(), TUPLE);
     b.jump(JEQ_K, 0, 0, 0, miss);
     b.mov(1, 0);
@@ -971,7 +1001,8 @@ fn dns_shadow(
     b.jump(JEQ_K, 0, 0, 0, new_flow);
     b.jump(JNE_K, 0, 0, 1, bad);
     // After the barrier only the invocation's stack, copied deadline, and independent epoch are live.
-    b.lookup(dns.epochs.as_raw_fd(), KEY);
+    emit_dns_epoch_index(b);
+    b.lookup(dns.epochs.as_raw_fd(), INDEX);
     b.jump(JEQ_K, 0, 0, 0, new_flow);
     b.load(LDX_DW, 0, 0, 0);
     b.load(LDX_DW, 1, 10, TUPLE);
@@ -1514,22 +1545,15 @@ fn build_ingress(
         b.goto(classify_stale);
         b.bind(active);
     }
-    let dns_path = gateway.dns.map(|dns| {
-        let target = b.target();
-        b.jump(JEQ_K, 0, 0, GATEWAY_ROUTE_NEED_DNS, target);
-        (dns, target)
-    });
-    b.emit(ST_DW, 8, 0, 0, 0);
-    b.jump(JEQ_K, 0, 0, 1, d1_pass);
-    b.jump(JNE_K, 0, 0, 0, classify_bad);
-    b.goto(new_flow);
+    let replay = gateway.dns.map(|_| b.target());
+    classify_route(&mut b, replay, d1_pass, new_flow, classify_bad);
     b.bind(d1_pass);
     if let Some(owner) = &owner {
         owner.static_pass(&mut b);
     } else {
         b.reason(GatewayReason::PassD1, pass);
     }
-    let dns_call = dns_path.map(|(dns, target)| {
+    let dns_call = gateway.dns.zip(replay).map(|(dns, target)| {
         b.bind(target);
         let qualified = owner.as_ref().filter(|_| data).map(|owner| owner.qualified);
         dns_shadow(
@@ -1699,7 +1723,7 @@ fn build_ingress(
         std::iter::once(routing_call).chain(dns_call),
     )
     .map_err(|error| {
-        if gateway.dns.is_some() {
+        if gateway.dns.is_some() || gateway.dns_candidate {
             crate::bpf::gateway::dns_load_error("verifier_budget", error)
         } else {
             error
@@ -1710,6 +1734,77 @@ fn build_ingress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn epoch_index_matches_all_canonical_address_words() {
+        use honk_ebpf_common::xdp_gateway::{LocalAddressKey, gateway_dns_epoch_shard};
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let mut b = GatewayBuilder::new();
+        emit_dns_epoch_index(&mut b);
+        assert_eq!(b.program.insns.len(), 18);
+        assert!(b.program.insns.iter().all(|i| matches!(
+            i.code,
+            LDX_W | XOR32_X | MOV32_X | RSH32_K | AND32_K | STX_W
+        )));
+        b.emit(EXIT, 0, 0, 0, 0);
+        for i in 0..128u8 {
+            let v4 = Ipv4Addr::new(198, 51, i, i.wrapping_mul(53));
+            let v6 = Ipv6Addr::from(std::array::from_fn::<_, 16, _>(|j| {
+                i.rotate_left((j % 8) as u32).wrapping_add((17 * j) as u8)
+            }));
+            for ip in [IpAddr::V4(v4), v4.to_ipv6_mapped().into(), v6.into()] {
+                let addr = LocalAddressKey::from(ip).address;
+                let mut frame = [0xa5; 512];
+                let pos = |offset: i16| (512 + i32::from(offset)) as usize;
+                frame[pos(KEY + 24)..pos(KEY + 40)].copy_from_slice(&addr);
+                let mut expected = frame;
+                expected[pos(INDEX)..pos(INDEX) + 4]
+                    .copy_from_slice(&gateway_dns_epoch_shard(&addr).to_le_bytes());
+                let mut regs = std::array::from_fn(|r| u64::MAX - r as u64);
+                regs[10] = 512;
+                let saved = regs;
+                auxiliary::tests::execute(&b, &mut regs, &mut frame, (&[], 0, false, 0, None, 0));
+                assert_eq!(frame, expected);
+                assert_eq!(regs[2..], saved[2..]);
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn wan_need_dns_reaches_new_flow() {
+        for with_maps in [false, true] {
+            let mut b = GatewayBuilder::new();
+            let [endpoint, direct, bad, replay] = std::array::from_fn(|_| b.target());
+            classify_route(&mut b, with_maps.then_some(replay), direct, endpoint, bad);
+            for (v, t) in [endpoint, direct, bad, replay].into_iter().enumerate() {
+                b.bind(t);
+                b.imm(0, v as i32);
+                b.emit(EXIT, 0, 0, 0, 0);
+            }
+            for (decision, expected) in [
+                (0, 0),
+                (1, 1),
+                (2, if with_maps { 3 } else { 0 }),
+                (3, 2),
+                (-1, 2),
+            ] {
+                let mut regs = [0; 11];
+                regs[0] = decision as u64;
+                regs[10] = 512;
+                let mut frame = [0xa5; 512];
+                let (action, _) = auxiliary::tests::execute(
+                    &b,
+                    &mut regs,
+                    &mut frame,
+                    (&[], 0, false, 0, None, 0),
+                );
+                assert_eq!(action, expected, "with_maps={with_maps}, route={decision}");
+                assert_eq!(frame[..8], if expected == 3 { [0xa5; 8] } else { [0; 8] });
+            }
+        }
+    }
 
     #[test]
     #[cfg(target_endian = "little")]

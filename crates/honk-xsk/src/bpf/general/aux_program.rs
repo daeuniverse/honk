@@ -9,7 +9,6 @@ pub struct HostGatewayLoad<'a> {
     pub honk_pid: Option<u32>,
     pub identity: BorrowedFd<'a>,
     pub decision: BorrowedFd<'a>,
-    pub dns_realm: u32,
     pub ct: &'a crate::HostConntrack,
 }
 
@@ -56,8 +55,6 @@ impl AuxGatewayProgram {
             || host.bypass_mark == 0
             || host.bypass_mark & 0xc800_0000 != 0
             || host.honk_pid == Some(0)
-            || !(1..=GATEWAY_REALM_CAPACITY).contains(&host.dns_realm)
-            || host.dns_realm == realm
             || !gateway.maps.host_realms().contains(&realm)
         {
             return Err(invalid_data("invalid Host gateway authority"));

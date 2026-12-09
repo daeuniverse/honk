@@ -374,7 +374,7 @@ impl ControlPlaneHandle {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::control) async fn prepare_packet_routing_snapshot(
         &self,
-        scope: honk_datapath::ScopeId,
+        scope: Option<&crate::control::netstack::PacketScope>,
         client: SocketAddr,
         destination: SocketAddr,
         protocol: &'static str,
@@ -407,12 +407,12 @@ impl ControlPlaneHandle {
             );
             let router = &published.router;
             let generation = published.generation;
-            let facts = self.dns_controller.packet_domain_bitmap(
-                scope,
-                destination.ip(),
-                router,
-                generation,
-            )?;
+            let facts = if scope.is_some_and(|s| s.project_dns()) {
+                self.dns_controller
+                    .packet_domain_bitmap(destination.ip(), router, generation)?
+            } else {
+                Default::default()
+            };
             let decision = RoutingDecision::from_router(
                 router,
                 &input,
@@ -432,7 +432,9 @@ impl ControlPlaneHandle {
             }
             (decision, memory)
         };
-        self.dns_controller.hot_fill_packet_domain(facts);
+        if let Some(owner) = scope.filter(|s| s.project_dns()) {
+            self.dns_controller.hot_fill_packet_domain(facts, owner);
+        }
         anyhow::ensure!(
             published.same_routing_identity(&self.published.load()),
             "packet routing generation changed"
@@ -843,7 +845,7 @@ mod packet_mac_tests {
         ] {
             let gate = pause.write().await;
             let mut request = std::pin::pin!(handle.prepare_packet_routing_snapshot(
-                honk_datapath::ScopeId::HOST,
+                None,
                 "192.0.2.1:1234".parse().unwrap(),
                 "198.51.100.2:443".parse().unwrap(),
                 "udp",
@@ -905,7 +907,7 @@ mod packet_mac_tests {
         for protocol in ["tcp", "udp"] {
             let mut snapshot = handle
                 .prepare_packet_routing_snapshot(
-                    scope.scope(),
+                    Some(&scope),
                     client,
                     destination,
                     protocol,

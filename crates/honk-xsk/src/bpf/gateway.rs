@@ -3,8 +3,9 @@ use super::*;
 #[cfg(test)]
 use honk_ebpf_common::xdp_gateway::HOLD_MANAGED;
 use honk_ebpf_common::xdp_gateway::{
-    CaptureRealmKey, FragmentKey, FragmentVerdict, GATEWAY_REALM_CAPACITY, GATEWAY_REASON_COUNT,
-    GatewayDnsKey, GatewayDnsValue, GatewayHold, GatewayKey, GatewayReason, LocalAddressKey,
+    CaptureRealmKey, FragmentKey, FragmentVerdict, GATEWAY_DNS_EPOCH_SHARDS,
+    GATEWAY_REALM_CAPACITY, GATEWAY_REASON_COUNT, GatewayDnsKey, GatewayDnsValue, GatewayHold,
+    GatewayKey, GatewayReason, LocalAddressKey,
 };
 use honk_netstack::MemoryBudget;
 use std::ptr::NonNull;
@@ -28,6 +29,7 @@ pub struct GatewayLoad<'a> {
     pub maps: &'a GatewayMaps,
     pub conntrack: Option<&'a ConntrackKfuncs>,
     pub dns: Option<&'a GatewayDnsMaps>,
+    pub dns_candidate: bool,
     pub arbitration: Option<&'a GatewayArbitration>,
 }
 
@@ -193,7 +195,6 @@ pub struct GatewayDnsMaps {
     pub(super) epochs: OwnedFd,
     ids: [u32; 2],
     slots: NonNull<EpochSlot>,
-    capacity: u32,
     cursor: Mutex<Option<GatewayDnsKey>>,
 }
 
@@ -207,20 +208,14 @@ impl Drop for GatewayDnsMaps {
         unsafe {
             libc::munmap(
                 self.slots.as_ptr().cast(),
-                self.capacity as usize * size_of::<EpochSlot>(),
+                GATEWAY_DNS_EPOCH_SHARDS as usize * size_of::<EpochSlot>(),
             )
         };
     }
 }
 
 impl GatewayDnsMaps {
-    pub fn new(realm_capacity: u32) -> io::Result<Self> {
-        if !(2..=GATEWAY_REALM_CAPACITY + 1).contains(&realm_capacity) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid gateway DNS realm capacity",
-            ));
-        }
+    pub fn new() -> io::Result<Self> {
         if !cfg!(all(
             target_endian = "little",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -233,20 +228,20 @@ impl GatewayDnsMaps {
         let facts = create::<GatewayDnsKey, GatewayDnsValue>(1, DNS_FACTS, b"dns_facts", -1)?;
         let epochs = create_with_flags::<u32, EpochSlot>(
             2,
-            realm_capacity,
+            GATEWAY_DNS_EPOCH_SHARDS,
             b"dns_epochs",
             -1,
             BPF_F_MMAPABLE,
         )?;
         let mut ids = [0; 2];
         for (id, (fd, kind, key_size, value_size, entries, flags, name)) in ids.iter_mut().zip([
-            (&facts, 1, 32, 40, DNS_FACTS, 0, &b"dns_facts"[..]),
+            (&facts, 1, 24, 40, DNS_FACTS, 0, &b"dns_facts"[..]),
             (
                 &epochs,
                 2,
                 4,
                 64,
-                realm_capacity,
+                GATEWAY_DNS_EPOCH_SHARDS,
                 BPF_F_MMAPABLE,
                 &b"dns_epochs"[..],
             ),
@@ -265,13 +260,12 @@ impl GatewayDnsMaps {
             }
             *id = info.id;
         }
-        let slots = mmap_slots::<EpochSlot>(epochs.as_fd(), realm_capacity)?;
+        let slots = mmap_slots::<EpochSlot>(epochs.as_fd(), GATEWAY_DNS_EPOCH_SHARDS)?;
         Ok(Self {
             facts,
             epochs,
             ids,
             slots,
-            capacity: realm_capacity,
             cursor: Mutex::new(None),
         })
     }
@@ -348,21 +342,25 @@ impl GatewayDnsMaps {
         size_of::<Self>()
     }
 
-    pub fn set_epoch(&self, realm: u32, epoch: u64) {
+    fn epoch_slot(&self, shard: u32) -> &AtomicU64 {
         assert!(
-            realm != 0 && realm < self.capacity,
+            shard < GATEWAY_DNS_EPOCH_SHARDS,
             "invalid gateway DNS epoch index"
         );
-        // SAFETY: this in-bounds cache-line aligned slot remains mapped for the borrow.
-        unsafe { &(*self.slots.as_ptr().add(realm as usize)).epoch }.store(epoch, Ordering::SeqCst);
+        // SAFETY: the checked, cache-line aligned slot remains mapped for this borrow.
+        unsafe { &(*self.slots.as_ptr().add(shard as usize)).epoch }
+    }
+
+    pub fn set_epoch(&self, shard: u32, epoch: u64) {
+        self.epoch_slot(shard).store(epoch, Ordering::SeqCst);
+    }
+
+    pub fn epoch(&self, shard: u32) -> u64 {
+        self.epoch_slot(shard).load(Ordering::Acquire)
     }
 
     pub fn insert(&self, key: &GatewayDnsKey, value: &GatewayDnsValue) -> io::Result<()> {
-        if key.realm_id == 0
-            || key.realm_id >= self.capacity
-            || key.reserved != 0
-            || key.export_epoch == 0
-        {
+        if key.export_epoch == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid gateway DNS fact key",
@@ -1174,33 +1172,24 @@ pub(super) mod tests {
     use honk_ebpf_common::xdp_gateway::HOLD_IDLE_NS;
 
     #[test]
-    fn dns_capacity_rejects_out_of_range_before_map_creation() {
-        for capacity in [0, 1, 4098, u32::MAX] {
-            let error = GatewayDnsMaps::new(capacity)
-                .err()
-                .expect("invalid capacity admitted");
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        }
-    }
-
-    #[test]
     #[ignore = "requires disposable VM root and private network namespace"]
     fn kernel_gateway_dns_maps_pressure_epoch_stride_and_reclaim_lookahead() {
         require_vm();
-        let dns = GatewayDnsMaps::new(3).unwrap();
+        let dns = GatewayDnsMaps::new().unwrap();
         let epoch_slot =
             |realm: u32| -> [u64; 8] { lookup(dns.epochs.as_fd(), &realm).unwrap().unwrap() };
         assert_eq!(epoch_slot(0), [0; 8]);
         assert_eq!(epoch_slot(1), [0; 8]);
+        dns.set_epoch(0, 5);
+        assert_eq!(epoch_slot(0)[0], 5);
+        assert!(std::panic::catch_unwind(|| dns.epoch(GATEWAY_DNS_EPOCH_SHARDS)).is_err());
         dns.set_epoch(1, 7);
         dns.set_epoch(2, 3);
         assert_eq!(epoch_slot(1), [7, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(epoch_slot(2), [3, 0, 0, 0, 0, 0, 0, 0]);
         let key = |i: u32| GatewayDnsKey {
-            realm_id: if i == 0 { 2 } else { 1 },
             export_epoch: if i == 0 { 3 } else { 7 },
             canonical_dst: std::net::Ipv4Addr::from(i).to_ipv6_mapped().octets(),
-            reserved: 0,
         };
         let value = GatewayDnsValue {
             valid_before_mono_ns: u64::MAX,
@@ -1225,9 +1214,7 @@ pub(super) mod tests {
         dns.set_epoch(1, 8);
         let mut deleted = 0;
         for batch in 1..=DNS_FACTS / 256 {
-            let (scanned, removed, end) = dns
-                .reclaim(|k| k.realm_id == 1 && k.export_epoch < 8)
-                .unwrap();
+            let (scanned, removed, end) = dns.reclaim(|k| k.export_epoch == 7).unwrap();
             assert_eq!(scanned, 256);
             assert_eq!(end, batch == DNS_FACTS / 256);
             deleted += removed;

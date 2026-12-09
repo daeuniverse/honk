@@ -314,7 +314,7 @@ impl Programs {
                 .and_then(|ct| ct.btf.as_ref())
                 .map(OwnedFd::try_clone)
                 .transpose()?;
-            program.dns_shadow = gateway.dns.is_some();
+            program.dns_shadow = gateway.dns.is_some() || gateway.dns_candidate;
             let (fd, id) = load_program(
                 &program,
                 if data {
@@ -971,6 +971,10 @@ const STX_W: u8 = 0x63;
 const ATOMIC_ADD_DW: u8 = 0xdb;
 const MOV_K: u8 = 0xb7;
 const MOV_X: u8 = 0xbf;
+const MOV32_X: u8 = 0xbc;
+const XOR32_X: u8 = 0xac;
+const RSH32_K: u8 = 0x74;
+const AND32_K: u8 = 0x54;
 const ADD_K: u8 = 0x07;
 const ADD_X: u8 = 0x0f;
 const AND_K: u8 = 0x57;

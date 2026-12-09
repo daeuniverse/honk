@@ -2,7 +2,7 @@
 
 `routing { ... }` 按順序匹配流量，再把命中的流量交給指定的出站。
 
-XDP 閘道命中同一 LAN 的 DNS 事實後，Rule 模式的一般無 mark `direct` 在 `ip`、`domain`、`domain+`、`domain++` 下均可將純 TCP SYN 或完整 UDP 資料包交給核心路由。目的埠 53 不接受這種放行；可靜態判定的 `direct(must)` 不變。
+XDP 閘道命中可信入口共用的 DNS 事實後，Rule 模式的一般無 mark `direct` 在 `ip`、`domain`、`domain+`、`domain++` 下均可將純 TCP SYN 或完整 UDP 資料包交給核心路由。目的埠 53 不接受這種放行；可靜態判定的 `direct(must)` 不變。
 
 ## 完整範例
 

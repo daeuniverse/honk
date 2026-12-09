@@ -74,7 +74,7 @@ fn generated_dns_shadow_policy_verifies_and_jits() -> anyhow::Result<()> {
         )],
         &[],
     )?;
-    let dns = GatewayDnsMaps::new(2)?;
+    let dns = GatewayDnsMaps::new()?;
     let arbitration = GatewayArbitration::new(0)?;
     let conntrack = ConntrackKfuncs::read()?;
     let capture = GeneralCapture {
@@ -100,6 +100,7 @@ fn generated_dns_shadow_policy_verifies_and_jits() -> anyhow::Result<()> {
                 maps: &maps,
                 conntrack: Some(&conntrack),
                 dns: enabled.then_some(&dns),
+                dns_candidate: enabled,
                 arbitration: enabled.then_some(&arbitration),
             },
         )?;

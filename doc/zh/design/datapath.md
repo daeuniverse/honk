@@ -36,7 +36,7 @@ HostFacts 与辅助私有 TUN 保持单队列。honk 拒绝不支持的设置，
    32760）和五条 rule；此时不安装 unicast capture，Endpoint 未 ready 期间所选
    prefix 由 guard 拒绝，不能原生漏过。
 4. 将已计费 scope 与原 owner 交给 driven packet supervisor，传入保留的 DNS
-   bind 候选和明确的 plain 独立 DNS scope。就绪和失败清理期间服务所有 driver；
+   bind 候选和plain TUN 执行域。就绪和失败清理期间服务所有 driver；
    DNS、软件 flags 与订阅 authorization 均须 ready。true 模式在捕获激活前将
    source owner 绑定到真实 FD 与 attachment。
    多队列模式等待全部队列工作任务就绪，并完成最终 FD 和队列回读，才发布捕获路由。
@@ -214,6 +214,8 @@ Linux 以 `NLM_F_DUMP_INTR` 标记拓扑转储时，honk 丢弃本次不完整�
 IPv4 和 IPv6 的原方向初始 TCP SYN 在匹配连接已进入 `TIME_WAIT` 或 `CLOSE` 时重新判定策略。回复流量、引用报文和进行中的连接保留原归属。
 
 仅支持 zone 0。启动和运行期检查发现 nft 或 legacy zone 非零或无法确认时均会失败。协调器每秒检查 IPv4 与 IPv6 的 legacy raw 表，已观测到 `notrack` 也不跳过；这是周期采样，不是防火墙事务屏障。先在线程自身的网络命名空间读取表名，能确认表不存在时不打开 raw socket，也不请求加载模块。`notrack` 本身只告警一次并设置 `notrack_observed`，不关闭 DNS 投影。
+
+网关的 4,096 项事实表以导出代号和规范化目的地址为键（24 字节）。目的地址哈希选择 64 个分片之一，代号数组的值区共 4,096 字节。权限变弱时只撤销受影响的分片；表满时可轮转所有活动分片并回收旧行。 辅助绑定关闭时取消尚未完成的查询。已准入工作排空后，旧绑定不能更新所有者、写网关表或回包；其他入口已经学到的事实不受影响。
 
 与 TC 一样，命中 DNS 事实后，Rule 模式下普通无 mark 的 Direct 在四种拨号模式中都能放行。通过外部 DoH 解析的域名可能与 honk 已知的直连域名共享 CDN 地址；未观测到的域名无法否决这条 IP 事实。honk 已观测到的域名若有冲突，或 owner 超过 32 个，仍不放行。
 

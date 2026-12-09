@@ -62,7 +62,7 @@ const BROADCAST_INNER: u64 = 102;
 fn run_skb(
     b: &GatewayBuilder,
     packet: &[u8],
-    mut linear: usize,
+    linear: usize,
     extend: bool,
     gso_size: u32,
     broadcasts: Option<&[Ipv4Addr]>,
@@ -70,11 +70,27 @@ fn run_skb(
 ) -> (i32, Vec<usize>) {
     let mut frame = [0; 512];
     let mut registers = [0; 11];
-    const SK_BUFF: u64 = 100;
-    const AUTH_WORD: u64 = 103;
     registers[0] = SK_BUFF;
     registers[10] = frame.len() as u64;
     registers[9] = 9;
+    execute(
+        b,
+        &mut registers,
+        &mut frame,
+        (packet, linear, extend, gso_size, broadcasts, network_header),
+    )
+}
+
+const SK_BUFF: u64 = 100;
+const AUTH_WORD: u64 = 103;
+type Skb<'a> = (&'a [u8], usize, bool, u32, Option<&'a [Ipv4Addr]>, u16);
+
+pub(in crate::bpf::general::gateway) fn execute(
+    b: &GatewayBuilder,
+    registers: &mut [u64; 11],
+    frame: &mut [u8; 512],
+    (packet, mut linear, extend, gso_size, broadcasts, network_header): Skb<'_>,
+) -> (i32, Vec<usize>) {
     let mut base = 1024;
     let mut pulls = Vec::new();
     let mut pc = 0;
@@ -125,7 +141,7 @@ fn run_skb(
                 false
             }
             ST_DW => {
-                assert_eq!(dst, 10);
+                assert!(matches!(dst, 8 | 10));
                 let at = x.checked_add_signed(i64::from(i.off)).unwrap() as usize;
                 frame[at..at + 8].copy_from_slice(&k.to_le_bytes());
                 false
@@ -197,6 +213,10 @@ fn run_skb(
                 registers[dst] = match i.code {
                     MOV_K => k,
                     MOV_X => y,
+                    MOV32_X => u64::from(y as u32),
+                    XOR32_X => u64::from(x as u32 ^ y as u32),
+                    RSH32_K => u64::from(x as u32 >> k),
+                    AND32_K => u64::from(x as u32 & k as u32),
                     ADD_K => x.wrapping_add(k),
                     AND_K => x & k,
                     LSH_K => x << k,

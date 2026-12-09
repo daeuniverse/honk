@@ -153,7 +153,7 @@ async fn quota(fixture: &mut Fixture, attached: &Attached, lan: u32) -> anyhow::
     let ifindex = nix::net::if_::if_nametoindex("dut0")?;
     let live = attached.programs[0];
     let bank = attached.bank.context("attached LAN DNS bank")?;
-    let epoch = bank.epoch(lan)?;
+    let epoch = bank.epoch(OLD_IP)?;
     ensure!(epoch != 0, "LAN DNS epoch is closed");
     let publisher = &fixture.runtime.gateway;
     let probe = publisher.unbound_quota_programs(ifindex, live)?;
@@ -170,7 +170,7 @@ async fn quota(fixture: &mut Fixture, attached: &Attached, lan: u32) -> anyhow::
     fill(probe.0.data_fd(), ifindex)?;
     drop(probe);
     ensure!(
-        Attached::read(fixture)? == *attached && bank.epoch(lan)? == epoch,
+        Attached::read(fixture)? == *attached && bank.epoch(OLD_IP)? == epoch,
         "gateway attachment or DNS epoch changed during the non-live quota fill"
     );
     let full = native + NATIVE_PENDING_CAP;
@@ -209,7 +209,7 @@ async fn quota(fixture: &mut Fixture, attached: &Attached, lan: u32) -> anyhow::
         pending()? == NATIVE_PENDING_CAP
             && maps.reason_count(GatewayReason::PassDnsD1)? == full
             && after == capped + 1
-            && bank.epoch(lan)? == epoch,
+            && bank.epoch(OLD_IP)? == epoch,
         "overflow did not preserve native capacity and charge exactly one cap refusal"
     );
     println!(
@@ -233,7 +233,7 @@ async fn observation(at_capacity: bool) -> anyhow::Result<()> {
         let attached = Attached::read(&fixture)?;
         let lan = realm(&fixture, "dut0")?;
         let bank = attached.bank.context("attached DNS bank")?;
-        assert_fact(&mut fixture, bank, lan, OLD_IP).await?;
+        assert_fact(&mut fixture, bank, OLD_IP).await?;
         if at_capacity {
             quota(&mut fixture, &attached, lan).await?;
         } else {

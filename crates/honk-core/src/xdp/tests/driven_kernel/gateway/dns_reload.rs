@@ -51,18 +51,19 @@ struct BankMaps {
 }
 
 impl BankMaps {
-    fn epoch(self, realm: u32) -> anyhow::Result<u64> {
+    fn epoch(self, ip: Ipv4Addr) -> anyhow::Result<u64> {
         let epochs = Array::<_, [u64; 8]>::try_from(Map::Array(MapData::from_id(self.epochs)?))?;
-        Ok(epochs.get(&realm, 0)?[0])
+        Ok(epochs.get(
+            &honk_ebpf_common::xdp_gateway::gateway_dns_epoch_shard(&ip.to_ipv6_mapped().octets()),
+            0,
+        )?[0])
     }
 
-    fn fact(self, realm: u32, epoch: u64, ip: Ipv4Addr) -> anyhow::Result<Option<GatewayDnsValue>> {
+    fn fact(self, epoch: u64, ip: Ipv4Addr) -> anyhow::Result<Option<GatewayDnsValue>> {
         let map = Map::HashMap(MapData::from_id(self.facts)?);
         let facts = BpfHashMap::<_, FactKey, FactValue>::try_from(map)?;
         let key = FactKey(GatewayDnsKey {
             export_epoch: epoch,
-            realm_id: realm,
-            reserved: 0,
             canonical_dst: ip.to_ipv6_mapped().octets(),
         });
         match facts.get(&key, 0) {
@@ -145,11 +146,12 @@ impl Attached {
                 .map(|(epochs, facts)| BankMaps { epochs, facts });
             *maps = (bank, guards.zip(control), mode.context("gateway mode map")?);
         }
-        assert_eq!(
-            members[0], members[1],
-            "gateway members disagree on map identity"
-        );
         let (bank, arbitration, mode) = members[0];
+        assert_eq!(
+            members[1],
+            (None, arbitration, mode),
+            "WAN must share mode/arbitration but must not reference DNS maps"
+        );
         Ok(Self {
             programs,
             bank,
@@ -261,20 +263,15 @@ async fn reload(fixture: &mut Fixture, config: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn assert_fact(
-    fixture: &mut Fixture,
-    bank: BankMaps,
-    lan: u32,
-    ip: Ipv4Addr,
-) -> anyhow::Result<u64> {
+async fn assert_fact(fixture: &mut Fixture, bank: BankMaps, ip: Ipv4Addr) -> anyhow::Result<u64> {
     query(fixture, ip).await?;
-    let epoch = bank.epoch(lan)?;
+    let epoch = bank.epoch(ip)?;
     ensure!(
         epoch != 0,
         "LAN bank is closed after an accepted DNS answer"
     );
     let fact = bank
-        .fact(lan, epoch, ip)?
+        .fact(epoch, ip)?
         .context("accepted DNS answer missing from the live kernel epoch")?;
     assert_ne!(fact.bitmap, Default::default());
     Ok(epoch)
@@ -287,8 +284,7 @@ async fn shadow_hosts_reload_keeps_kernel_bank_and_rebinds_generation() -> anyho
         let hosts = tempfile::NamedTempFile::new()?;
         write_hosts(&hosts, OLD_IP)?;
         let mut fixture = Fixture::start_config(config(&hosts)?).await?;
-        let lan = realm(&fixture, "dut0")?;
-        let wan = realm(&fixture, "dut1")?;
+
         let before = Attached::read(&fixture)?;
         let bank = before.bank.context("startup must attach a shadow bank")?;
         let publisher = fixture.runtime.gateway.clone();
@@ -297,8 +293,8 @@ async fn shadow_hosts_reload_keeps_kernel_bank_and_rebinds_generation() -> anyho
             &Router::from_config(&fixture.config.routing)?,
         )?;
         assert_eq!(publisher.fingerprint(), plan.fingerprint);
-        assert_eq!(bank.epoch(wan)?, 0);
-        let epoch = assert_fact(&mut fixture, bank, lan, OLD_IP).await?;
+
+        let epoch = assert_fact(&mut fixture, bank, OLD_IP).await?;
 
         // The only changed input is the content of the already configured hosts source.
         write_hosts(&hosts, NEW_IP)?;
@@ -306,13 +302,12 @@ async fn shadow_hosts_reload_keeps_kernel_bank_and_rebinds_generation() -> anyho
         reload(&mut fixture, same_config).await?;
         assert_eq!(Attached::read(&fixture)?, before);
         assert_eq!(publisher.fingerprint(), plan.fingerprint);
-        let reloaded = bank.epoch(lan)?;
+        let reloaded = bank.epoch(OLD_IP)?;
         assert!(reloaded > epoch);
-        assert_eq!(bank.epoch(wan)?, 0);
-        assert_eq!(bank.fact(lan, reloaded, OLD_IP)?, None);
-        let written = assert_fact(&mut fixture, bank, lan, NEW_IP).await?;
-        assert!(written >= reloaded);
-        assert_eq!(bank.fact(lan, written, OLD_IP)?, None);
+
+        assert_eq!(bank.fact(reloaded, OLD_IP)?, None);
+        assert_fact(&mut fixture, bank, NEW_IP).await?;
+        assert_eq!(bank.fact(bank.epoch(OLD_IP)?, OLD_IP)?, None);
 
         fixture.finish().await
     })
@@ -331,8 +326,8 @@ async fn shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch() -> anyh
         static_config.routing.rules.clear();
         let mut fixture = Fixture::start_config(static_config).await?;
         let baseline = fixture.config.clone();
-        let lan = realm(&fixture, "dut0")?;
-        let wan = realm(&fixture, "dut1")?;
+
+
         let budget = fixture.runtime.polling_budget.clone();
         let pristine = Attached::read(&fixture)?;
         assert_eq!((pristine.bank, pristine.arbitration), (None, None));
@@ -346,7 +341,7 @@ async fn shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch() -> anyh
         let old_bank = old
             .bank
             .context("domain reload must attach a shadow bank")?;
-        let old_epoch = assert_fact(&mut fixture, old_bank, lan, OLD_IP).await?;
+        let old_epoch = assert_fact(&mut fixture, old_bank, OLD_IP).await?;
         let old_generation = fixture.published.load().generation;
         let old_fingerprint = publisher.fingerprint();
         let old_plan = ControlPlane::compile_routing_plan(
@@ -382,9 +377,9 @@ async fn shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch() -> anyh
         assert_ne!(staged_bank.facts, old_bank.facts);
         assert_eq!(publisher.fingerprint(), next.fingerprint);
         assert_eq!(fixture.published.load().generation, old_generation);
-        assert_eq!(old_bank.epoch(lan)?, 0);
-        assert_eq!(staged_bank.epoch(lan)?, 0);
-        assert_eq!(staged_bank.epoch(wan)?, 0);
+        assert_eq!(old_bank.epoch(OLD_IP)?, 0);
+        assert_eq!(staged_bank.epoch(OLD_IP)?, 0);
+
         assert!(
             budget.used() > old_used,
             "overlapping generations must both be charged"
@@ -399,11 +394,11 @@ async fn shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch() -> anyh
             old_used,
             "discarded candidate retained capture memory"
         );
-        let restored = old_bank.epoch(lan)?;
+        let restored = old_bank.epoch(OLD_IP)?;
         assert!(restored > old_epoch, "rollback resurrected an old epoch");
-        assert_eq!(old_bank.fact(lan, restored, OLD_IP)?, None);
+        assert_eq!(old_bank.fact(restored, OLD_IP)?, None);
         drop(backend);
-        assert!(assert_fact(&mut fixture, old_bank, lan, OLD_IP).await? >= restored);
+        assert!(assert_fact(&mut fixture, old_bank, OLD_IP).await? >= restored);
 
         reload(&mut fixture, candidate).await?;
         let committed = Attached::read(&fixture)?;
@@ -414,8 +409,8 @@ async fn shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch() -> anyh
         assert_ne!(new_bank.epochs, old_bank.epochs);
         assert_ne!(new_bank.facts, old_bank.facts);
         assert_eq!(publisher.fingerprint(), next.fingerprint);
-        assert_eq!(new_bank.epoch(wan)?, 0);
-        assert_fact(&mut fixture, new_bank, lan, OLD_IP).await?;
+
+        assert_fact(&mut fixture, new_bank, OLD_IP).await?;
         assert_eq!(committed.arbitration, old.arbitration);
         let last_issued = committed.last_issued()?;
         ensure!(last_issued > 0, "DNS query did not establish a managed Endpoint hold");
@@ -447,7 +442,7 @@ async fn shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch() -> anyh
             let staged = Attached::read(&fixture)?;
             assert_ne!(staged.arbitration, committed.arbitration);
             assert!(staged.last_issued()? >= last_issued);
-            assert_eq!(staged.bank.context("restaged bank")?.epoch(lan)?, 0);
+            assert_eq!(staged.bank.context("restaged bank")?.epoch(OLD_IP)?, 0);
             publisher.rollback()?;
             assert_eq!(Attached::read(&fixture)?, pristine);
             assert_eq!(budget.used(), static_used);
@@ -525,11 +520,10 @@ async fn shadow_committed_degraded_closes_kernel_bank() -> anyhow::Result<()> {
         let hosts = tempfile::NamedTempFile::new()?;
         write_hosts(&hosts, OLD_IP)?;
         let mut fixture = Fixture::start_config(config(&hosts)?).await?;
-        let lan = realm(&fixture, "dut0")?;
-        let wan = realm(&fixture, "dut1")?;
+
         let before = Attached::read(&fixture)?;
         let bank = before.bank.context("startup must attach a shadow bank")?;
-        assert_fact(&mut fixture, bank, lan, OLD_IP).await?;
+        assert_fact(&mut fixture, bank, OLD_IP).await?;
         let generation = fixture.published.load().generation;
 
         // Freezing before the queued router writer would reject preflight.
@@ -555,7 +549,7 @@ async fn shadow_committed_degraded_closes_kernel_bank() -> anyhow::Result<()> {
                 drop(precommit);
                 let postcommit = postcommit.await;
                 assert_eq!(diagnostics.load().generation, generation + 1);
-                assert_eq!(bank.epoch(lan)?, 0);
+                assert_eq!(bank.epoch(OLD_IP)?, 0);
                 drop(postcommit);
                 Ok(reply.await?.outcome)
             })
@@ -568,8 +562,8 @@ async fn shadow_committed_degraded_closes_kernel_bank() -> anyhow::Result<()> {
         );
         assert_eq!(fixture.published.load().generation, generation + 1);
         assert_eq!(Attached::read(&fixture)?, before);
-        assert_eq!(bank.epoch(lan)?, 0);
-        assert_eq!(bank.epoch(wan)?, 0);
+        assert_eq!(bank.epoch(OLD_IP)?, 0);
+
         fixture.finish().await
     })
     .await
@@ -609,8 +603,7 @@ async fn shadow_late_gateway_registration_waits_for_final_flags() -> anyhow::Res
             let hosts = tempfile::NamedTempFile::new()?;
             write_hosts(&hosts, OLD_IP)?;
             let fixture = Fixture::start_config_inner(config(&hosts)?, true).await?;
-            let lan = realm(&fixture, "dut0")?;
-            let wan = realm(&fixture, "dut1")?;
+
             let publisher = &fixture.runtime.gateway;
             let plan = compile(&fixture.config)?;
             let generation = fixture.published.load().generation + 1;
@@ -640,13 +633,13 @@ async fn shadow_late_gateway_registration_waits_for_final_flags() -> anyhow::Res
             let bank = attached
                 .bank
                 .context("late startup must attach a shadow bank")?;
-            assert_eq!(bank.epoch(lan)?, 0);
+            assert_eq!(bank.epoch(OLD_IP)?, 0);
             if flags_fail {
                 freeze_mode_map(attached.mode)?;
             }
             if capture_first {
                 activate_capture(&fixture, writer.as_mut(), &plan, generation)?;
-                assert_eq!(bank.epoch(lan)?, 0, "startup preceded final flags");
+                assert_eq!(bank.epoch(OLD_IP)?, 0, "startup preceded final flags");
             }
             if stop_before_flags {
                 fixture.shutdown.request();
@@ -657,7 +650,7 @@ async fn shadow_late_gateway_registration_waits_for_final_flags() -> anyhow::Res
             let outcome = reply.await?.outcome;
             if flags_fail {
                 assert_eq!(outcome, ReloadOutcome::CommittedDegraded { generation });
-                assert_eq!(bank.epoch(lan)?, 0);
+                assert_eq!(bank.epoch(OLD_IP)?, 0);
                 assert_eq!(
                     serde_json::json!(crate::stats::read::XdpWire(
                         fixture.runtime.diagnostics.clone(),
@@ -668,13 +661,13 @@ async fn shadow_late_gateway_registration_waits_for_final_flags() -> anyhow::Res
             } else {
                 assert_eq!(outcome, ReloadOutcome::Committed { generation });
                 if !capture_first {
-                    assert_eq!(bank.epoch(lan)?, 0, "final flags preceded capture");
+                    assert_eq!(bank.epoch(OLD_IP)?, 0, "final flags preceded capture");
                     let mut writer = fixture.backend.write().await;
                     activate_capture(&fixture, writer.as_mut(), &plan, generation)?;
                 }
-                assert_eq!(bank.epoch(lan)? != 0, !stop_before_flags);
+                assert_eq!(bank.epoch(OLD_IP)? != 0, !stop_before_flags);
             }
-            let epoch = bank.epoch(lan)?;
+            let epoch = bank.epoch(OLD_IP)?;
             {
                 let mut writer = fixture.backend.write().await;
                 let backend = writer.userspace_mut()?;
@@ -682,8 +675,8 @@ async fn shadow_late_gateway_registration_waits_for_final_flags() -> anyhow::Res
                 backend.finish_gateway_dns_reload(generation, plan.fingerprint)?;
                 writer.activate_gateway_start(publisher, plan.fingerprint, generation)?;
             }
-            assert_eq!(bank.epoch(lan)?, epoch, "settled generation reopened");
-            assert_eq!(bank.epoch(wan)?, 0);
+            assert_eq!(bank.epoch(OLD_IP)?, epoch, "settled generation reopened");
+
             fixture.finish().await
         })
         .await

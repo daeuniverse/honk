@@ -54,7 +54,6 @@ impl Serialize for XdpWire {
         let (lifecycle, changed_at, count) =
             (state.lifecycle, state.changed_at, state.queues.len());
         let (dns, decisions) = (state.dns, state.dns_decisions);
-        let bank = full.then(|| state.dns_bank.upgrade()).flatten();
         drop(state);
         let number = |v: &AtomicU64| Decimal(v.load(Ordering::Relaxed));
         let mut total = 0u64;
@@ -87,16 +86,7 @@ impl Serialize for XdpWire {
             dns_projection_reason: match dns.state { DnsProjectionState::Fallback(reason) => Some(reason), _ => None },
             dns_projection_state: dns.state.label(),
         }
-        let reserve = if bank.is_some() || decisions.is_some() {
-            5120
-        } else {
-            2048
-        };
-        if let Some(bank) = bank {
-            let mut realms = [(0, 0); 64];
-            let (_, n) = bank.sample_stats(&mut realms);
-            fields! { out; dns_realm_revocations: realms[..n] }
-        }
+        let reserve = if decisions.is_some() { 5120 } else { 2048 };
         fields! { out; handoffs: handoffs, notrack_observed: d.notrack_observed(), ownership_dir_full: number(&d.worker_pressure[0]), queue_count: count }
         let queues = Queues {
             diagnostics: d,

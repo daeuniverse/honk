@@ -713,10 +713,6 @@ impl PacketEndpoints {
         let memory = budget
             .reserve(bytes)
             .ok_or_else(|| anyhow::anyhow!("packet ingress memory capacity"))?;
-        let logical_scopes: Vec<_> = realms
-            .iter()
-            .map(|realm| realm.owners()[0].clone())
-            .collect();
         let scopes: Arc<[PacketScope]> = scopes.iter().map(|(scope, _)| scope.clone()).collect();
         let realms: Arc<[PacketRealm]> = realms.into();
         let udp_pool = Arc::new(
@@ -785,18 +781,7 @@ impl PacketEndpoints {
             Ok(tokio::spawn(create()?))
         }
         let task = spawn_supervisor(&shared, || {
-            owner_plane
-                .as_ref()
-                .unwrap()
-                .dns_controller
-                .register_packet_scopes(&logical_scopes)?;
             let mut plane = owner_plane.take().unwrap();
-            #[cfg(all(feature = "embedded", packet_datapath))]
-            if reversible {
-                plane
-                    .packet_routing_projection()
-                    .bind_bare_scope(standalone_dns_scope);
-            }
             plane.udp_pool = udp_pool;
             plane.install_node_death_callback();
             let mut runtime = EndpointRuntime {
@@ -1724,7 +1709,6 @@ impl EndpointRuntime {
             } else {
                 (false, None, None, Ok(None))
             };
-        let fact_scope = self.standalone_dns_scope;
         if failure.is_none() && !self.shared.is_closing() {
             failure = match self.plane.ensure_datapath_flags_coordinator() {
                 Ok(flags) => flags.ensure_initialized(false, false).await.err(),
@@ -1767,7 +1751,6 @@ impl EndpointRuntime {
                     Arc::clone(&self.plane.drain_tracker),
                     self.plane.native.clone(),
                     self.plane.published(),
-                    fact_scope,
                 ) {
                     Ok(listener) => dns_listener = Some(listener),
                     Err(error) => failure = Some(error.into()),
@@ -2060,9 +2043,6 @@ impl EndpointRuntime {
             }
             self.plane.udp_pool = Arc::clone(&session.standby_udp);
             self.plane.install_node_death_callback();
-            self.plane
-                .packet_routing_projection()
-                .retire_bare_scope(self.standalone_dns_scope);
             self.plane.drain_tracker.stop_rejecting();
             if !shutdown.graceful {
                 failure.get_or_insert_with(|| anyhow::anyhow!("packet UDP cleanup failed"));
@@ -2175,7 +2155,7 @@ impl EndpointRuntime {
                 Some(snapshot) => snapshot,
                 None => {
                     let prepare = handle.prepare_packet_routing_snapshot(
-                        scope,
+                        Some(source_work.owner()),
                         source,
                         destination,
                         "udp",
@@ -2240,10 +2220,11 @@ impl EndpointRuntime {
                     }
                     return;
                 };
-                let admission = dns.try_admit_packet_query(true, scope);
-                if auxiliary.as_ref().is_some_and(|binding| {
-                    !binding.is_active() || (admission.is_err() && dns.query_scope(scope).is_none())
-                }) {
+                let admission = dns.admit_query_in(true, source_work.owner().project_dns());
+                if auxiliary
+                    .as_ref()
+                    .is_some_and(|binding| !binding.is_active())
+                {
                     finish_packet_dns(flow.as_ref(), None);
                     return;
                 }
@@ -2280,13 +2261,14 @@ impl EndpointRuntime {
                         let _query = query;
                         match admission {
                             Ok(admission) => {
+                                let retired = || binding.is_some_and(|work| !work.is_active());
                                 let reply = dns.handle_udp_dns_admitted(
                                     &admission,
                                     &bytes,
                                     (source, destination),
-                                    validated,
+                                    (validated, audit),
                                     async |wire, client, _| sender.send_to(wire, client).await,
-                                    audit,
+                                    &retired,
                                 );
                                 match observer {
                                     Some(o) => o.scope(reply).await,
@@ -2305,6 +2287,13 @@ impl EndpointRuntime {
                                         "rejected",
                                         Some("admission_refused"),
                                     );
+                                    if binding.is_some_and(|w| !w.is_active()) {
+                                        crate::observe::flows::dns::delivery(
+                                            "cancelled",
+                                            Some("intentional_retirement"),
+                                        );
+                                        return;
+                                    }
                                     let delivery =
                                         runtime.run_reply(sender.send_to(&response, source)).await;
                                     if binding.is_some_and(|binding| !binding.is_active()) {

@@ -924,6 +924,7 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 (plane, handle)
             };
             let backend = Arc::clone(&plane.ebpf);
+            let projection = plane.dns_controller.routing_projection();
             let stats = Arc::clone(&plane.stats);
             let drain = Arc::clone(&plane.drain_tracker);
             let dns_api = {
@@ -965,7 +966,7 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 let packet = packet(source, destination, 0, &query);
                 let admission = if let Some(handle) = &recorded {
                     let held = budget.reserve(budget.limit() - budget.used() - 64).unwrap();
-                    let snapshot = handle.prepare_packet_routing_snapshot(scope.scope(), source, destination, "udp", 0, None, None, (true, Some(&budget))).await.unwrap();
+                    let snapshot = handle.prepare_packet_routing_snapshot(Some(&scope), source, destination, "udp", 0, None, None, (true, Some(&budget))).await.unwrap();
                     assert!(snapshot.decision.trace_overflow);
                     drop(held);
                     Some(EndpointAdmission::new(snapshot, &budget).unwrap())
@@ -1028,7 +1029,15 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 );
             }
             assert!(dns.try_recv_from(&mut [0; 1024]).is_err());
-            assert!(backend.read().await.projection_map_snapshot().is_empty());
+            crate::dns::projection::flush_for_test(&projection, &backend).await;
+            let rows = backend.read().await.projection_map_snapshot();
+            if disposition == "controller" {
+                let answer = "203.0.113.99".parse().unwrap();
+                let key = crate::ebpf::maps::lpm_key_bytes(&crate::ebpf::maps::ip_addr_to_lpm_key(answer));
+                assert!(matches!(rows.as_slice(), [(ip, bits)] if *ip == key && bits.bitmap[0] != 0));
+            } else {
+                assert!(rows.is_empty(), "unexpected domain projection for {disposition}");
+            }
             assert_eq!(
                 stats.udp_snapshot().slow_permit_accepted,
                 u64::from(matches!(
@@ -1080,11 +1089,9 @@ async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
         config.dns.routing.fallback = "loopback".into();
         config.routing.default_outbound = "direct".into();
         let (plane, _health) = plane(config).await;
-        let projection = plane.dns_controller.routing_projection();
         let budget = MemoryBudget::new(32 << 20);
         let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &budget).unwrap();
         let id = scope.scope();
-        projection.register_aux_scopes(&[id], &budget).unwrap();
         let (endpoints, mut supervisor, mut drivers) =
             PacketEndpoints::start_driven(plane, vec![(scope, owner)], 2, None, ScopeId::HOST)
                 .await
@@ -1097,7 +1104,6 @@ async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
         .await
         .unwrap();
         endpoints.resume_auxiliary(driver, 1500).unwrap();
-        projection.set_aux_binding(id, true).unwrap();
 
         let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
         let destination = "198.51.100.53:53".parse().unwrap();
@@ -1113,7 +1119,6 @@ async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
             wire::PROTO_UDP
         ));
 
-        projection.set_aux_binding(id, false).unwrap();
         tokio::time::timeout(Duration::from_secs(1), endpoints.pause_auxiliary(driver))
             .await
             .expect("the old DNS application must exit before the unanswered exchange times out")
@@ -1134,8 +1139,9 @@ async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
     .expect("the upstream must receive the real auxiliary DNS query");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn packet_dns_learned_domain_blocks_new_numeric_udp_only_in_its_scope() {
+async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let destination = upstream.local_addr().unwrap();
@@ -1175,10 +1181,39 @@ async fn packet_dns_learned_domain_blocks_new_numeric_udp_only_in_its_scope() {
             },
         ];
         let (plane, _health) = plane(config).await;
-        let backend = Arc::clone(&plane.ebpf);
+        let projection = plane.packet_routing_projection();
+        let current = Arc::clone(
+            plane
+                .dns_controller
+                .runtime_provider()
+                .current()
+                .routing_projection(),
+        );
+        let bank =
+            crate::xdp::gateway::dns::GatewayDnsBank::in_memory([0; 32], projection.structure());
+        assert!(projection.activate_gateway_dns(
+            Some(Arc::clone(&bank)),
+            current.generation(),
+            || true
+        ));
         let budget = MemoryBudget::new(64 << 20);
-        let first = scope(&budget);
-        let second = scope(&budget);
+        let physical = |role| {
+            let (realm, mut owners) = crate::control::netstack::capture_realm_for_workers(
+                1280,
+                2,
+                8,
+                1,
+                2,
+                false,
+                role,
+                honk_netstack::TxCaps::NONE,
+                &budget,
+            )
+            .unwrap();
+            (realm.owner(0).unwrap().clone(), owners.pop().unwrap())
+        };
+        let first = physical(crate::xdp::InterfaceRole::Lan);
+        let second = physical(crate::xdp::InterfaceRole::Wan);
         let learned = first.0.clone();
         let unrelated = second.0.clone();
         let (endpoints, owner) = PacketEndpoints::new(plane, vec![first, second], 8)
@@ -1200,6 +1235,38 @@ async fn packet_dns_learned_domain_blocks_new_numeric_udp_only_in_its_scope() {
 
         let dns_destination = "198.51.100.53:53".parse().unwrap();
         let query = dns_query_payload();
+        let sentinel = std::net::IpAddr::from([127, 0, 0, 2]);
+        let mut wan_query = query.clone();
+        wan_query[13] = b'w';
+        endpoints
+            .receive(
+                unrelated.scope(),
+                &packet(source, dns_destination, 0, &wan_query),
+                Instant::now(),
+            )
+            .unwrap();
+        let (n, sender) = dns.recv_from(&mut received).await.unwrap();
+        received[2..4].copy_from_slice(&[0x81, 0x80]);
+        received[6..8].copy_from_slice(&1u16.to_be_bytes());
+        let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 2];
+        received[n..n + rr.len()].copy_from_slice(&rr);
+        dns.send_to(&received[..n + rr.len()], sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::dns::forwarder::extract_answer_ips(
+                &reply_payload(&unrelated, source, dns_destination).await
+            ),
+            [sentinel]
+        );
+        assert!(
+            !projection
+                .project(&current)
+                .iter()
+                .any(|(ip, _)| *ip == sentinel),
+            "physical WAN DNS created a routing fact"
+        );
+        assert!(bank.live_fact(sentinel).is_none());
         endpoints
             .receive(
                 learned.scope(),
@@ -1286,11 +1353,11 @@ async fn packet_dns_learned_domain_blocks_new_numeric_udp_only_in_its_scope() {
         );
         assert!(
             dns.try_recv_from(&mut received).is_err(),
-            "the second scope learns from a real cache hit"
+            "WAN answers a real cache hit without learning"
         );
         let cached_fresh = SocketAddr::new(source.ip(), source.port() + 3);
         for (client, payload) in [
-            (cached_fresh, b"cached-must-block".as_slice()),
+            (cached_fresh, b"wan-direct".as_slice()),
             (fresh, b"retained-after-cache".as_slice()),
         ] {
             endpoints
@@ -1301,19 +1368,34 @@ async fn packet_dns_learned_domain_blocks_new_numeric_udp_only_in_its_scope() {
                 )
                 .unwrap();
         }
-        let (length, sender) = upstream.recv_from(&mut received).await.unwrap();
-        assert_eq!(&received[..length], b"retained-after-cache");
-        upstream.send_to(&received[..length], sender).await.unwrap();
-        reply(&unrelated, fresh, destination, b"retained-after-cache").await;
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(100),
-                upstream.recv_from(&mut received)
-            )
-            .await
-            .is_err()
+        let mut delivered = Vec::new();
+        for _ in 0..2 {
+            let (length, _) = upstream.recv_from(&mut received).await.unwrap();
+            delivered.push(received[..length].to_vec());
+        }
+        delivered.sort();
+        assert_eq!(
+            delivered,
+            [b"retained-after-cache".to_vec(), b"wan-direct".to_vec()]
         );
-        assert!(backend.read().await.projection_map_snapshot().is_empty());
+        assert!(bank.live_fact(destination.ip()).is_some());
+        let shard = honk_ebpf_common::xdp_gateway::gateway_dns_epoch_shard(
+            &honk_ebpf_common::xdp_gateway::LocalAddressKey::from(destination.ip()).address,
+        );
+        bank.renew(shard, bank.ticket_for_shard(shard).unwrap())
+            .unwrap();
+        let fresh = SocketAddr::new(source.ip(), source.port() + 4);
+        endpoints
+            .receive(
+                unrelated.scope(),
+                &packet(fresh, destination, 0, b"no-hot-fill"),
+                Instant::now(),
+            )
+            .unwrap();
+        let (n, _) = upstream.recv_from(&mut received).await.unwrap();
+        assert_eq!(&received[..n], b"no-hot-fill");
+        assert!(!bank.has_fills());
+        assert!(bank.live_fact(destination.ip()).is_none());
         endpoints.shutdown().await.unwrap();
         owner.run().await.unwrap();
     })
@@ -1508,7 +1590,7 @@ async fn admitted_udp_keeps_route_and_mode_after_publication() {
         let destination = upstream.local_addr().unwrap();
         let mut snapshot = handle
             .prepare_packet_routing_snapshot(
-                scope.scope(),
+                Some(&scope),
                 source,
                 destination,
                 "udp",
@@ -1654,7 +1736,6 @@ async fn admitted_udp_keeps_route_after_fact_withdrawal() {
         let source = "192.0.2.10:41000".parse().unwrap();
         let destination = upstream.local_addr().unwrap();
         projection.submit(
-            scope.scope(),
             Arc::clone(&current),
             ProjectionObservation::Positive {
                 domain: "admitted.test",
@@ -1666,7 +1747,7 @@ async fn admitted_udp_keeps_route_after_fact_withdrawal() {
         );
         let mut snapshot = handle
             .prepare_packet_routing_snapshot(
-                scope.scope(),
+                Some(&scope),
                 source,
                 destination,
                 "udp",
@@ -1681,7 +1762,6 @@ async fn admitted_udp_keeps_route_after_fact_withdrawal() {
         snapshot.admission_final = true;
         let admission = EndpointAdmission::new(snapshot, &budget).unwrap();
         projection.submit(
-            scope.scope(),
             current,
             ProjectionObservation::Clear {
                 domain: "admitted.test",
@@ -1690,7 +1770,7 @@ async fn admitted_udp_keeps_route_after_fact_withdrawal() {
         );
         let fresh = handle
             .prepare_packet_routing_snapshot(
-                scope.scope(),
+                Some(&scope),
                 source,
                 destination,
                 "udp",

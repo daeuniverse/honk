@@ -628,7 +628,7 @@ if [[ -n ${HONK_XDP_CORE_TEST_BIN:-} ]]; then
     generated_test=generated_dns_shadow_policy_verifies_and_jits
     run_dns_shadow_tests "$HONK_XDP_CORE_TEST_BIN" core \
         "xdp::tests::driven_kernel::gateway::dns::$generated_test" \
-        dns::projection::tests::scoped::kernel_gateway_dns_canonical_publication \
+        dns::projection::tests::scoped::kernel_gateway_global_dns_publication \
         xdp::tests::driven_kernel::gateway::dns_reload::shadow_hosts_reload_keeps_kernel_bank_and_rebinds_generation \
         xdp::tests::driven_kernel::gateway::dns_reload::shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch \
         xdp::tests::driven_kernel::gateway::dns_reload::native_pending_survives_static_downshift_until_idle_retirement \

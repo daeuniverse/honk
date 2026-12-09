@@ -314,7 +314,6 @@ async fn start_runtime(
         realm_scopes,
         auxiliary,
         dns_bind,
-        standalone_dns_scope,
         source_support,
         plan_memory,
         realms: plans,
@@ -335,7 +334,7 @@ async fn start_runtime(
     );
     plane.stats_handle().install_xdp(Arc::clone(&diagnostics));
     let (endpoints, mut owner, mut drivers) =
-        PacketEndpoints::start_driven(plane, scopes, 64, dns_bind, standalone_dns_scope).await?;
+        PacketEndpoints::start_driven(plane, scopes, 64, dns_bind, ScopeId::HOST).await?;
     let mut realm_sets: Vec<Vec<Realm>> = (0..workers.workers)
         .map(|_| Vec::with_capacity(plans.len()))
         .collect();

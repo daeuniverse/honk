@@ -357,21 +357,13 @@ pub(super) fn emit(
     let stale = b.target();
     hook.after_policy(b, stale);
     let replay = gateway.dns.map(|_| b.target());
-    if let Some(replay) = replay {
-        b.jump(JEQ_K, 0, 0, GATEWAY_ROUTE_NEED_DNS, replay);
-    }
-    b.emit(ST_DW, 8, 0, 0, 0);
-    b.jump(JEQ_K, 0, 0, 1, native);
-    b.jump(JEQ_K, 0, 0, 0, endpoint);
-    b.jump(JEQ_K, 0, 0, GATEWAY_ROUTE_NEED_DNS, endpoint);
-    b.goto(conflict);
+    classify_route(b, replay, native, endpoint, conflict);
     b.bind(stale);
     b.emit(ST_DW, 8, 0, 0, 0);
     b.goto(conflict);
     let dns_call = gateway.dns.zip(replay).map(|(dns, replay)| {
         let proved = b.target();
         b.bind(replay);
-        b.word(KEY, host.dns_realm as i32);
         let call = dns_shadow(b, dns, None, Some(proved), endpoint, conflict, conflict);
         b.bind(proved);
         b.word(VERDICT, VERDICT_PASS);

@@ -790,6 +790,7 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
             count,
             members,
             queues == [workers],
+            crate::xdp::InterfaceRole::Lan,
             honk_netstack::TxCaps::NONE,
             &budget,
         )

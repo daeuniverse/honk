@@ -1432,6 +1432,8 @@ XDP 的 `x-honk.xdp.cross_worker_handoffs` 統計成功排入其他工作執行�
 
 Native `GET /api/v1/datapath` 的摘要與完整檢視均傳回布林值 `x-honk.xdp.notrack_observed`；Clash `GET /stats` 對應 `xdp.notrack_observed`。它表示本次擷取曾觀測到規則，不表示流量命中或投影已退回；一旦為 `true`，重新載入也不會清除。
 
+`revocations` 僅統計策略撤銷；`renewals` 和 `saturation_rotations` 分別統計續期與滿表輪替。
+
 | 欄位 | 取值 |
 | --- | --- |
 | `kind` | `ebpf`、`userspace`、`mock`、`unknown` |

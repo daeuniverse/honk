@@ -66,20 +66,29 @@ async fn flush<S: DomainProjectionSink + ?Sized>(
         state.expire(now);
         #[cfg(target_os = "linux")]
         {
-            gateway = state.gateway_bank().cloned();
+            gateway = state.gateway_bank.clone();
         }
-        state.batch(now)
+        state.projects_tc_domain_map.then(|| state.batch(now))
     };
     after_snapshot();
     #[cfg(target_os = "linux")]
     if let Some(bank) = gateway {
-        if let Some(fill) = bank.take_fill() {
-            projection.write_gateway_dns(&bank, fill);
+        for _ in 0..32 {
+            let Some((fill, work)) = bank.take_fill() else {
+                break;
+            };
+            projection.write_gateway_dns_batch(&bank, &mut [Some(fill)], &|| {
+                work.as_ref().is_some_and(|w| !w.is_active())
+            });
         }
-        if bank.reclaim_due(now) {
-            bank.reclaim();
+        bank.reclaim();
+        if bank.has_fills() {
+            projection.notify_worker();
         }
     }
+    let Some(batch) = batch else {
+        return;
+    };
     if batch.sets.is_empty() && batch.removes.is_empty() {
         return;
     }
@@ -158,10 +167,17 @@ async fn flush<S: DomainProjectionSink + ?Sized>(
 }
 
 #[cfg(test)]
-pub(super) async fn flush_for_test<S: DomainProjectionSink + ?Sized>(
+pub(crate) async fn flush_for_test<S: DomainProjectionSink + ?Sized>(
     projection: &RoutingProjection,
     ebpf: &RwLock<Box<S>>,
 ) {
+    {
+        let state = projection.state.lock();
+        assert!(
+            state.projects_tc_domain_map || state.dirty_ips.is_empty(),
+            "userspace backend accumulated TC writes"
+        );
+    }
     flush(projection, ebpf, &mut None, || {}).await;
 }
 

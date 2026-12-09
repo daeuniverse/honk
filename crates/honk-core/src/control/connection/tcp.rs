@@ -386,7 +386,7 @@ impl ControlPlaneHandle {
                         Some(snapshot) => snapshot,
                         None => {
                             self.prepare_packet_routing_snapshot(
-                                stream.scope(),
+                                Some(stream.packet_scope()),
                                 client_addr,
                                 original_dst,
                                 "tcp",
@@ -432,7 +432,7 @@ impl ControlPlaneHandle {
                     if let Some(worker) = worker.as_deref_mut() {
                         worker.release_copy_credit();
                     }
-                    flow.serve_dns(&self.dns_controller, client_addr, original_dst)
+                    flow.serve_dns(&self.dns_controller, client_addr, original_dst, auxiliary)
                         .await?;
                     terminal = Some(TcpTerminal::DnsInterceptCompleted);
                     anyhow::ensure!(

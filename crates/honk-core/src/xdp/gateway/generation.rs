@@ -34,10 +34,11 @@ fn optional_map_failure(error: io::Error) -> (&'static str, io::Error) {
     (reason, error)
 }
 
-fn needs_lan_arbitration(realms: &[(ScopeId, u32)], host_enabled: bool) -> bool {
-    realms.iter().any(|&(_, realm)| {
-        !host_enabled || realm != honk_ebpf_common::xdp_gateway::GATEWAY_REALM_CAPACITY
-    })
+fn needs_lan_arbitration(
+    members: impl Iterator<Item = InterfaceRole>,
+    auxiliary_lan: bool,
+) -> bool {
+    auxiliary_lan || members.into_iter().any(|role| role == InterfaceRole::Lan)
 }
 
 impl GatewayPublisher {
@@ -72,7 +73,7 @@ impl GatewayPublisher {
             drop(self.state.open_links().map_err(PrepareError::Authority)?);
             let program = member
                 .programs
-                .reload_general_gateway(self.gateway_load(&generation))
+                .reload_general_gateway(self.gateway_load_for_member(&generation, member.role))
                 .map_err(PrepareError::Candidate)?;
             generation.memory.push(
                 reserve_objects(&self.budget, program.object_fds().into_iter().skip(2))
@@ -129,11 +130,20 @@ impl GatewayPublisher {
         if let Some(status) = self.shadow.inactive_dns_status(plan.has_domain_rules) {
             return Ok(Some(status));
         }
-        let candidate = GatewayDnsBank::new(&self.budget, plan.fingerprint, &self.shadow.realms)
-            .and_then(|bank| {
+        let structure = self
+            .shadow
+            .projection
+            .upgrade()
+            .ok_or_else(lost_capture)?
+            .structure();
+        let candidate =
+            GatewayDnsBank::new(&self.budget, plan.fingerprint, structure).and_then(|bank| {
                 let arb = if needs_lan_arbitration(
-                    &self.shadow.realms,
-                    !self.maps.host_realms().is_empty(),
+                    inner.members.iter().map(|m| m.role),
+                    inner
+                        .auxiliary
+                        .as_ref()
+                        .is_some_and(|aux| aux.conntrack.is_some()),
                 ) {
                     Some(match &inner.current.arbitration {
                         Some(arb) => Arc::clone(arb),
@@ -667,15 +677,13 @@ impl GatewayPublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use honk_ebpf_common::xdp_gateway::GATEWAY_REALM_CAPACITY;
 
     #[test]
-    fn host_only_dns_allocates_no_lan_arbitration() {
-        let first = (ScopeId::allocate().unwrap(), 1);
-        let last = (ScopeId::allocate().unwrap(), GATEWAY_REALM_CAPACITY);
-        assert!(!needs_lan_arbitration(&[], true));
-        assert!(!needs_lan_arbitration(&[last], true));
-        assert!(needs_lan_arbitration(&[first, last], true));
-        assert!(needs_lan_arbitration(&[last], false));
+    fn auxiliary_lan_requires_arbitration_even_with_only_a_physical_wan() {
+        use InterfaceRole::{Lan, Wan};
+        assert!(!needs_lan_arbitration([Wan].into_iter(), false));
+        assert!(needs_lan_arbitration([Wan].into_iter(), true));
+        assert!(needs_lan_arbitration([Lan, Wan].into_iter(), false));
+        assert!(!needs_lan_arbitration([].into_iter(), false));
     }
 }

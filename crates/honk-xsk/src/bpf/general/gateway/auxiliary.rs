@@ -123,4 +123,4 @@ pub(super) fn special_ipv6(b: &mut GatewayBuilder, pass: Target) {
 }
 
 #[cfg(all(test, target_endian = "little"))]
-mod tests;
+pub(super) mod tests;

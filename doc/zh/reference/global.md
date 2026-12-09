@@ -501,7 +501,7 @@ datapath:
     xsk: auto
 ```
 
-域名谓词使用 packet 入口 scope 内学到的事实。物理入口提供源 MAC，但没有经认证的进程事实。未启用 Host 时 pname 使用 Missing 语义，并通过现有 `pname_routing` 报告降级；路由器本机发起的流留在内核。Endpoint 接受带地址的以太网和 bond 接口，启动时检查所有默认路由不能从捕获口输出；运行期由操作者保持。物理 link 由 FD 持有，进程退出时 detach；honk 修改的 VLAN RX stripping 位在正常停止或启动失败时恢复，SIGKILL 后保持关闭。参阅[完整 XDP 启动与限制](../design/datapath.md)。
+可信入口的域名谓词使用共享投影。物理入口提供源 MAC，但没有经认证的进程事实。未启用 Host 时 pname 使用 Missing 语义，并通过现有 `pname_routing` 报告降级；路由器本机发起的流留在内核。Endpoint 接受带地址的以太网和 bond 接口，启动时检查所有默认路由不能从捕获口输出；运行期由操作者保持。物理 link 由 FD 持有，进程退出时 detach；honk 修改的 VLAN RX stripping 位在正常停止或启动失败时恢复，SIGKILL 后保持关闭。参阅[完整 XDP 启动与限制](../design/datapath.md)。
 
 ### 辅助 L3 LAN
 
@@ -530,7 +530,7 @@ TUN 和没有合格接口的 XDP Endpoint 必须省略该字段，显式写任�
 布尔值均会被拒绝。跨合并分段或 include 重复声明，以及结构化输入中的显式
 `null` 也会被拒绝。
 
-只有在同一逻辑 LAN realm 接受的透明 DNS 应答才能提供事实。bond 成员共用 bond 的 realm；每个 VLAN 使用自己的 realm 并继承配置根接口的角色。每个辅助 LAN 的 scope 独立，绑定失效时撤回该域的事实。WAN、Host 和独立 `dns.bind` 均不为 LAN 提供事实。
+LAN、辅助 L3 LAN、Host、TUN、TC 和独立 `dns.bind` 监听共用同一控制面的 DNS 路由事实。物理 XDP WAN 可以应答 53 端口，但不写入、不读取这些事实，也不触发回填。VLAN 继承根接口角色。
 
 对于目的端口非 53 的纯 TCP SYN 或完整 UDP 数据报，有序策略选中无 mark 的 `direct(must)`，或在 Rule 模式下选中普通无 mark 的 `direct`，即可交内核路由；四种 `dial_mode` 均适用。事实缺失、过期或冲突不能授权新的原生流；既有静态 D1（含 `:53 direct(must)`）不变。
 
@@ -665,8 +665,7 @@ canonical Router → 新建 direct/proxy outbound → 生成回复 → 所属分
 `host_facts: true` 时，经认证的应用 socket 记录携带原始来源事实进入独立 Host
 scope；见证过但无归属的记录仍走 plain，不代表已证明 Transit。进程名仅在经认证
 Host 来源且存在时可用；Missing 不匹配正向谓词，但匹配其否定。两个 scope 共用
-384 MiB capture 预算。独立 DNS 只在 plain scope 学习，透明 DNS 使用对应 packet
-scope；均不借用 HOST DNS 事实。来源准入要求真实支持，来源错误不能回退 plain；
+384 MiB capture 预算。独立 DNS 与透明 DNS 共用路由事实。来源准入要求真实支持，来源错误不能回退 plain；
 读取延迟不刷新原始来源有效期。生成回复不提供原 operation 或 pre-NAT/TTL 等价。
 
 整个规范 TUN setup（含 `queues` 与 `host_facts`）、backend 与 Direct profile 变更均需重启。

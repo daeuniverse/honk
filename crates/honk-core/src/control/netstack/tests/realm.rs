@@ -89,8 +89,18 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
     }
     for workers in [0, 5, 8] {
         assert!(
-            capture_realm_for_workers(1280, 1, 128, workers, 1, true, TxCaps::NONE, &budget)
-                .is_err()
+            capture_realm_for_workers(
+                1280,
+                1,
+                128,
+                workers,
+                1,
+                true,
+                crate::xdp::InterfaceRole::Lan,
+                TxCaps::NONE,
+                &budget
+            )
+            .is_err()
         );
     }
     assert_eq!(budget.used(), 0);
@@ -1082,8 +1092,18 @@ async fn simultaneous_syn_dispatch_holds_one_owner_until_the_last_handoff_return
 async fn four_rx_queues_arbitrate_one_cold_tcp_owner() {
     for directory in [true, false] {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
-        let (realm, owners) =
-            capture_realm_for_workers(1280, 1, 16, 4, 1, directory, TxCaps::NONE, &budget).unwrap();
+        let (realm, owners) = capture_realm_for_workers(
+            1280,
+            1,
+            16,
+            4,
+            1,
+            directory,
+            crate::xdp::InterfaceRole::Lan,
+            TxCaps::NONE,
+            &budget,
+        )
+        .unwrap();
         let client = client_for(&realm, 0);
         let packet = segment(client, 100, 0, tcp::SYN, &[]);
         let view = wire::PacketView::from_slice(&packet);
@@ -1142,9 +1162,18 @@ async fn four_rx_queues_arbitrate_one_cold_tcp_owner() {
 async fn migrated_fin_and_syn_keep_the_compact_time_wait_and_exported_ack_owner() {
     for (workers, directory) in [(2, true), (3, true), (4, true), (3, false), (4, false)] {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
-        let (realm, owners) =
-            capture_realm_for_workers(1280, 1, 16, workers, 1, directory, TxCaps::NONE, &budget)
-                .unwrap();
+        let (realm, owners) = capture_realm_for_workers(
+            1280,
+            1,
+            16,
+            workers,
+            1,
+            directory,
+            crate::xdp::InterfaceRole::Lan,
+            TxCaps::NONE,
+            &budget,
+        )
+        .unwrap();
         let client = client_for(&realm, 0);
         let now = Instant::now();
         let last = workers - 1;
@@ -1712,9 +1741,18 @@ async fn wide_local_directory_accepts_claims_beyond_narrow_capacity() {
 async fn shared_physical_realms_keep_their_original_dispatch_without_a_local_directory() {
     for (workers, members) in [(1, 1), (2, 1), (2, 2), (3, 1), (4, 1), (4, 2)] {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
-        let (realm, owners) =
-            capture_realm_for_workers(1280, 64, 16, workers, members, false, TxCaps::NONE, &budget)
-                .unwrap();
+        let (realm, owners) = capture_realm_for_workers(
+            1280,
+            64,
+            16,
+            workers,
+            members,
+            false,
+            crate::xdp::InterfaceRole::Lan,
+            TxCaps::NONE,
+            &budget,
+        )
+        .unwrap();
         assert!(!realm.tracks_tcp());
         assert_eq!(realm.queue_affine(), workers > 1 && members == 1);
         let client = client_for(&realm, 0);

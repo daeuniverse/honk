@@ -35,7 +35,6 @@ SELECTIONS = {
 STATE, CGROUP, PINS = map(Path, ('/run/honk-host-state', '/run/honk-host-cgroup', '/run/honk-host-bpf'))
 TCX_EGRESS = 47
 HOOKS = {2: 'host_create', 10: 'host_connect4', 11: 'host_connect6', 14: 'host_sendmsg4', 15: 'host_sendmsg6'}
-HOST_DNS_REALM = 4096
 PERSISTENT_HOST_MAPS = ('HOST_HOLD', 'honk_gw_stats', 'HOST_FLOW_META', 'HOST_DIRECT_TCP',
                         'HOST_SK_IDENTIT', 'HOST_SK_DECISIO')
 HOSTS = ('up', 'hvlan.100', 'wwan0')
@@ -1504,14 +1503,14 @@ def offload(fixture, lane):
     return dict(wire=wire, offloads={direction: max(rows, key=lambda item: item['len']) for direction, rows in phases.items()})
 
 
-def epoch(fixture):
-    return wg.epoch(fixture.maps, HOST_DNS_REALM)
+def epoch(fixture, address):
+    return wg.dns.dns_epoch(fixture.maps, address)
 
 
-def fact(fixture, address, realm=HOST_DNS_REALM):
-    generation = wg.epoch(fixture.maps, realm)
+def fact(fixture, address):
+    generation = epoch(fixture, address)
     if generation:
-        return map_read(fixture.maps['dns_facts'], struct.pack('=QII', generation, realm, 0) + canonical(address))
+        return map_read(fixture.maps['dns_facts'], struct.pack('=Q', generation) + canonical(address))
 
 
 def pending_dns(owned, upstream, ns, source, target, name, address, *, tcp=False):
@@ -1552,7 +1551,7 @@ def offline(binding):
 
 
 def dns_scopes(fixture):
-    active = epoch(fixture)
+    active = epoch(fixture, TARGET[0])
     assert active > 0
     target = '198.51.100.40'
     before = fixture.counters('dns_direct')
@@ -1572,21 +1571,22 @@ def dns_scopes(fixture):
         for kind in ('udp', 'tcp'):
             dns_exchange(owned, upstream, 'server', VLAN_PEER[0], (VLAN[0], 53), kind + '-remote.host-ci.test', foreign,
                          tcp=kind == 'tcp')
-        assert fact(fixture, foreign) is None, 'nonloopback bound peer published a Host fact'
+        assert fact(fixture, foreign) is not None, 'configured listener did not publish the remote answer'
         physical, maps, index = wg.physical()
         assert physical and maps['dns_facts'] == fixture.maps['dns_facts']
-        assert fact(fixture, target, wg.realm(maps, index)) is None
+        assert maps['dns_epochs'] == fixture.maps['dns_epochs'] and wg.realm(maps, index)
+        wg.dns.live_dns_fact({'maps': maps}, target, True)
         delayed = '198.51.100.43'
         pending, remote, response, _ = pending_dns(owned, upstream, 'dut', VLAN[0], ('198.51.100.44', 53),
                                                   'withheld.host-ci.test', delayed)
         old_policy = binding_udp(fixture, fixture.secondary, VLAN[0], (VLAN_PEER[0], 18110), 'native')
         mtu = fixture.secondary['mtu']
-        before_down = epoch(fixture)
+        before_down = epoch(fixture, TARGET[0])
         before_fact = fact(fixture, '198.51.100.41')
         assert before_down >= active and before_fact is not None
         wg.ip('dut', 'link', 'set', HOSTS[1], 'down')
         offline(fixture.secondary)
-        assert epoch(fixture) == before_down and fact(fixture, '198.51.100.41') == before_fact, (
+        assert epoch(fixture, TARGET[0]) == before_down and fact(fixture, '198.51.100.41') == before_fact, (
             'single binding loss withdrew shared active facts'
         )
         wg.late_reply(upstream, remote, local(upstream), payload=response)
@@ -1600,7 +1600,7 @@ def dns_scopes(fixture):
         assert fact(fixture, delayed) is None, 'retired binding published a delayed DNS response'
         fixture.progress('physical-flow-while-host-vlan-down')
         fixture.reload('dport(18110) -> block(must)')
-        assert epoch(fixture) > 0 and fixture.binding(0)['incarnation'] == fixture.primary['incarnation']
+        assert epoch(fixture, TARGET[0]) > 0 and fixture.binding(0)['incarnation'] == fixture.primary['incarnation']
         dns_exchange(owned, upstream, 'dut', UPLINK[0], (TARGET[0], 53), 'fresh.host-ci.test', delayed)
         wg.until(lambda: fact(fixture, delayed), 'fresh surviving Host binding DNS projection')
         start = wg.log_cursor(fixture.log)
@@ -1615,7 +1615,7 @@ def dns_scopes(fixture):
         assert fixture.packets(returned)[0] > tun_before[0]
         assert not select.select([listener], [], [], 0)[0], 'rebound egress used the old native policy'
     return dict(active_epoch=active, cross_link=cross_link, retired_query_ip=delayed, foreign_ip=foreign,
-                old_vlan_policy=old_policy, surviving_epoch=epoch(fixture), gateway=fixture.delta(before))
+                old_vlan_policy=old_policy, surviving_epoch=epoch(fixture, TARGET[0]), gateway=fixture.delta(before))
 
 
 def broadcast_member(root, address):
@@ -2259,14 +2259,15 @@ def tunnel_host_egress(fixture):
 
 
 def last_link(fixture):
-    active = epoch(fixture)
+    active = epoch(fixture, TARGET[0])
+    before = fact(fixture, TARGET[0])
     assert active > 0
     for binding in (fixture.secondary, fixture.primary, fixture.wan):
         wg.ip('dut', 'link', 'set', 'dev', binding['device'], 'down')
         offline(binding)
         if binding != fixture.wan:
-            assert epoch(fixture) == active
-    wg.until(lambda: epoch(fixture) == 0, 'last Host egress did not withdraw shared DNS epoch')
+            assert epoch(fixture, TARGET[0]) == active
+    assert epoch(fixture, TARGET[0]) == active and fact(fixture, TARGET[0]) == before
     start = wg.log_cursor(fixture.log)
     for device in HOSTS:
         wg.ip('dut', 'link', 'set', 'dev', device, 'up')
@@ -2274,8 +2275,8 @@ def last_link(fixture):
     wg.ip('dut', '-6', 'addr', 'replace', f'{UPLINK[1]}/64', 'dev', HOSTS[0], 'nodad')
     wg.ip('dut', '-6', 'route', 'replace', 'default', 'via', 'fd00:77::2', 'dev', HOSTS[0])
     fixture.primary, fixture.secondary, fixture.wan = (fixture.binding(index, after=start) for index in range(len(HOSTS)))
-    rebound = wg.until(lambda: epoch(fixture), 'new Host authority was not published')
-    assert rebound != active and fact(fixture, TARGET[0]) is None
+    rebound = epoch(fixture, TARGET[0])
+    assert rebound == active and fact(fixture, TARGET[0]) == before
     return dict(previous_epoch=active, active_epoch=rebound)
 
 

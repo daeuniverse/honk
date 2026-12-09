@@ -3,6 +3,20 @@
 use crate::{DomainRouting, KernelRouteOutput};
 
 pub const GATEWAY_REALM_CAPACITY: u32 = 4096;
+pub const GATEWAY_DNS_EPOCH_SHARDS: u32 = 64;
+
+pub const fn gateway_dns_epoch_shard(canonical_dst: &[u8; 16]) -> u32 {
+    let words = canonical_dst.as_chunks::<4>().0;
+    let mut h = u32::from_le_bytes(words[0])
+        ^ u32::from_le_bytes(words[1])
+        ^ u32::from_le_bytes(words[2])
+        ^ u32::from_le_bytes(words[3]);
+    h ^= h >> 16;
+    h ^= h >> 8;
+    h ^= h >> 6;
+    h & 63
+}
+
 pub const GATEWAY_DNS_READY: i32 = 8;
 pub const GATEWAY_ROUTE_NEED_DNS: i32 = 2;
 /// Domain bitmap relative to the routing output, in the compiler's map-backed frame.
@@ -13,8 +27,6 @@ pub const GATEWAY_DNS_BITMAP_OFFSET: usize =
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct GatewayDnsKey {
     pub export_epoch: u64,
-    pub realm_id: u32,
-    pub reserved: u32,
     pub canonical_dst: [u8; 16],
 }
 
@@ -214,10 +226,9 @@ pub const GATEWAY_REASON_COUNT: u32 = GatewayReason::HostQueueCapacity as u32 + 
 
 const _: () = {
     use core::mem::{offset_of, size_of};
-    assert!(size_of::<GatewayDnsKey>() == 32);
-    assert!(offset_of!(GatewayDnsKey, realm_id) == 8);
-    assert!(offset_of!(GatewayDnsKey, reserved) == 12);
-    assert!(offset_of!(GatewayDnsKey, canonical_dst) == 16);
+    assert!(size_of::<GatewayDnsKey>() == 24);
+    assert!(offset_of!(GatewayDnsKey, export_epoch) == 0);
+    assert!(offset_of!(GatewayDnsKey, canonical_dst) == 8);
     assert!(size_of::<GatewayDnsValue>() == 40);
     assert!(offset_of!(GatewayDnsValue, bitmap) == 8);
     assert!(size_of::<CaptureRealmKey>() == 16);

@@ -321,7 +321,8 @@ impl<'a> Owner<'a> {
             // EEXIST changes the owner. Recheck the same copied proof before a pending retry.
             b.load(LDX_DW, 6, 10, DNS_EPOCH);
             b.jump(JEQ_K, 6, 0, 0, self.conflict);
-            b.lookup(dns.epochs.as_raw_fd(), KEY);
+            emit_dns_epoch_index(b);
+            b.lookup(dns.epochs.as_raw_fd(), INDEX);
             b.jump(JEQ_K, 0, 0, 0, self.conflict);
             b.load(LDX_DW, 0, 0, 0);
             b.jump(JNE_X, 0, 6, 0, self.conflict);

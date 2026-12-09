@@ -508,6 +508,8 @@ datapath {
 
 `xsk` 可設為 `copy`、`zerocopy`（預設）或 `auto`；Auto 依成員能力選擇，不會在繫結失敗後改用 Copy。至少有一個 LAN 或 Host 時，`dns_projection` 預設為 `true`；只有 WAN 時不能設定。清單順序、`?` 或生效的 `xsk`、`workers`、`dns_projection` 改變都須重新啟動。`poll_mode`（`event` 或預設的 `adaptive`）及 `busy_poll` 子區塊可重新載入；沒有相符校準時仍使用 Event。
 
+LAN、輔助 L3 LAN、Host、TUN、TC 與獨立的 `dns.bind` 監聽器共用同一控制面的 DNS 路由事實。實體 XDP WAN 可以回應 53 埠，但不寫入、不讀取這些事實，也不觸發回填。VLAN 繼承根介面角色。
+
 啟用 DNS 投影時，偵測到 `notrack` 只在本次擷取中警告一次並設定 `notrack_observed`，不關閉投影。不可達或僅套用於回送介面的規則以及 Host 出口不受影響。若受擷取的 LAN 或輔助 L3 LAN 流量因此無法建立 conntrack，非 SYN TCP 封包可能被丟棄，不同的未確認流可能累積至 8,192 個名額。此時請設 `datapath.xdp.dns_projection: false` 並重新啟動。非零或無法確認的 zone 仍會使啟動或執行期間的檢查失敗。
 
 JSON、TOML 和 YAML 都在 `datapath` 下放一個非 null 的後端物件。空的 `datapath` 物件或多個後端鍵都會被拒絕；明確選擇 TC 寫作 `{"datapath":{"tc":{}}}`。介面清單是字串陣列。以下三例選擇相同的裝置：

@@ -44,7 +44,7 @@ setup and accepts only its own newly created device and FDs.
    (static, metric 32760) and the five rules. Do not install unicast capture yet:
    selected prefixes are contained while Endpoint startup is incomplete.
 4. Pass the funded scopes and original owners to the driven packet supervisor,
-   with retained prepared DNS candidates and explicit plain standalone DNS scope.
+   with retained prepared DNS candidates and the plain TUN execution scope.
    Service every driver during readiness and failed-startup cleanup. DNS bind,
    software flags and subscription authorizations must be ready. Bind the true-mode
    source owner to the actual FD and attachment before capture becomes active.
@@ -252,6 +252,8 @@ On stop, honk freezes physical workers and withdraws the XSK map entries. Once w
 With no VLAN upper, honk disables the two RX VLAN stripping features it changes and restores them on normal stop or startup failure. SIGKILL leaves them off; the kernel handles VLAN in software. An identity-loss failure abandons restoration because the device may have been replaced. Veth still requires VLAN metadata.
 
 Local non-53 traffic goes to the kernel before the hold lookup; local port 53 still follows policy. Endpoint hold takes precedence over zone-0 conntrack. For a DNS-native pending hold, confirmed CT takes over; without CT, a repeated SYN or complete UDP datagram must qualify again. The pending hold alone cannot authorize delivery. Without a hold or CT match, TCP reaches D1 only on a pure SYN; a non-SYN miss goes to the kernel. A true UDP first fragment cannot acquire or renew DNS-native ownership. Non-TCP/UDP normally passes; ICMP errors inspect the quoted flow. Unclassifiable transport headers drop. A later fragment follows a cached first-fragment verdict for up to 30 seconds; if no verdict is available it drops. See [gateway DNS routing](../reference/global.md#xdp-endpoint-dns-projection).
+
+The gateway indexes 4,096 facts by export epoch and canonical destination (24 bytes). Its 64 destination-hashed epochs occupy 4,096 bytes of array values. Shortening or withdrawing a permission invalidates its shard; a full bank can rotate all active shards and reclaim stale rows. Closing an auxiliary binding cancels its pending queries. Once its admitted work drains, no owner update, gateway write or reply from that binding can follow. Facts already learned by other inputs remain valid.
 
 For both IP families, an original-direction opening TCP SYN re-enters policy when the matching connection has reached `TIME_WAIT` or `CLOSE`. Reply traffic, quoted packets and ongoing connections retain their existing owner.
 

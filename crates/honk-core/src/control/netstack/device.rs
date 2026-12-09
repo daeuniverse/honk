@@ -22,6 +22,7 @@ pub fn capture_scope_with_output(
         budget,
         0,
         false,
+        true,
     )?;
     Ok((
         scopes.pop().expect("singleton realm scope"),

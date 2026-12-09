@@ -507,6 +507,10 @@ pub trait DomainProjectionSink: Send + Sync {
 /// Policy publication shared by kernel and software execution owners.
 #[async_trait]
 pub trait PolicyBackend: DomainProjectionSink {
+    fn projects_tc_domain_map(&self) -> bool {
+        true
+    }
+
     fn tc(&self) -> anyhow::Result<&(dyn EbpfBackend + 'static)>;
     fn tc_mut(&mut self) -> anyhow::Result<&mut (dyn EbpfBackend + 'static)>;
 

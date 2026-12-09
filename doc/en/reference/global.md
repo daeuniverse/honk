@@ -502,7 +502,7 @@ datapath:
     xsk: auto
 ```
 
-Domain predicates use facts learned in the packet ingress scope. Physical ingress supplies the source MAC but no authenticated process fact. Without Host capture, pname uses Missing semantics and reports the existing `pname_routing` degradation; router-originated flows remain in the kernel. Endpoint permits numbered Ethernet and bond interfaces and checks all default routes for captured outputs at startup; the operator must maintain that condition at runtime. Physical FD-owned links detach on process exit; VLAN RX stripping bits changed by honk are restored on normal stop or startup failure, but remain off after SIGKILL. See [Full-XDP startup and limitations](../design/datapath.md).
+Domain predicates use the shared projection on trusted ingress. Physical ingress supplies the source MAC but no authenticated process fact. Without Host capture, pname uses Missing semantics and reports the existing `pname_routing` degradation; router-originated flows remain in the kernel. Endpoint permits numbered Ethernet and bond interfaces and checks all default routes for captured outputs at startup; the operator must maintain that condition at runtime. Physical FD-owned links detach on process exit; VLAN RX stripping bits changed by honk are restored on normal stop or startup failure, but remain off after SIGKILL. See [Full-XDP startup and limitations](../design/datapath.md).
 
 ### Auxiliary L3 LAN
 
@@ -537,7 +537,7 @@ Endpoint without an eligible interface require omission. Either explicit boolean
 rejected in those configurations. Duplicate declarations across merged sections
 or includes and explicit null in structured input are also rejected.
 
-Only transparent DNS answers accepted on the same logical LAN realm supply facts. A bond's members share its realm; each VLAN has its own realm and inherits its configured root's role. Each auxiliary LAN has its own scope; losing the binding withdraws its facts. Neither WAN, Host nor standalone `dns.bind` supplies LAN facts.
+LAN, auxiliary L3 LAN, Host, TUN, TC and the configured `dns.bind` listener share DNS routing facts within one control plane. Physical XDP WAN can answer port 53 but neither publishes nor consults these facts; a VLAN inherits its root role.
 
 A pure TCP SYN or complete UDP datagram to a port other than 53 can take the kernel route when the ordered policy selects unmarked `direct(must)`, or ordinary unmarked `direct` in Rule mode in any `dial_mode`. Missing, expired or conflicting facts do not authorize a new native flow; static D1 rules, including `:53 direct(must)`, are unchanged.
 
@@ -681,9 +681,7 @@ With `host_facts: true`, authenticated application-socket records carry their
 original source facts into a separate Host scope; witnessed unattributed records
 remain plain, not proven Transit. Process names are available only for authenticated
 Host sources when present: Missing does not match a positive predicate but matches
-its negation. Both scopes share one 384 MiB capture budget. Standalone DNS learns
-only in the plain scope; transparent DNS learns in its packet's own scope. Neither
-scope borrows HOST DNS facts. Source admission requires real support and fails closed;
+its negation. Both scopes share one 384 MiB capture budget. Standalone and transparent DNS share routing facts. Source admission requires real support and fails closed;
 it does not fall back to plain on source errors. The original source expiry is not
 refreshed by read delay. Generated replies provide no original operation or
 pre-NAT/TTL equivalence.

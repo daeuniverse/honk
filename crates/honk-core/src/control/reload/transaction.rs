@@ -1291,17 +1291,14 @@ impl DatapathReloadTx<'_> {
                 return Err(Vec::new());
             }
         };
-        let old_projection = projection.project(old_snapshot);
-        let new_projection = projection.project(new_snapshot);
-        let routing_publication_needed = requires_new_routing()
-            || !old_projection
-                .iter()
-                .map(|(ip, bitmap)| (ip, &bitmap.bitmap))
-                .eq(new_projection
-                    .iter()
-                    .map(|(ip, bitmap)| (ip, &bitmap.bitmap)));
-        drop(old_projection);
-
+        let projections = self.backend.projects_tc_domain_map().then(|| {
+            (
+                projection.project(old_snapshot),
+                projection.project(new_snapshot),
+            )
+        });
+        let routing_publication_needed =
+            requires_new_routing() || projections.as_ref().is_some_and(|(old, new)| old != new);
         #[cfg(target_os = "linux")]
         if _gateway.auxiliary
             && let Some(gateway) = self.backend.gateway_reload()
@@ -1316,11 +1313,15 @@ impl DatapathReloadTx<'_> {
             return Ok(None);
         }
 
-        let mut new_domain_routes = new_projection
-            .iter()
-            .map(|(ip, bitmap)| (crate::ebpf::maps::ip_addr_to_lpm_key(*ip), *bitmap))
-            .collect::<Vec<_>>();
-        new_domain_routes.sort_unstable_by_key(|(key, _)| crate::ebpf::maps::lpm_key_bytes(key));
+        let (new_projection, new_domain_routes) =
+            projections.map_or_else(Default::default, |(_, new)| {
+                let mut routes: Vec<_> = new
+                    .iter()
+                    .map(|(ip, bitmap)| (crate::ebpf::maps::ip_addr_to_lpm_key(*ip), *bitmap))
+                    .collect();
+                routes.sort_unstable_by_key(|(key, _)| crate::ebpf::maps::lpm_key_bytes(key));
+                (new, routes)
+            });
         if let Err(error) = self.backend.publish_routing_plan(plan, &new_domain_routes) {
             error!(%error, "Compiled routing publication failed; active generation retained");
             return Err(old_connectivity);

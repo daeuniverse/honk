@@ -822,7 +822,6 @@ impl PreparedAux {
             Some(binding) => owner.gateway.bind_host(
                 self.realm,
                 self.scope,
-                b.resumed.expect("resumed Host execution"),
                 binding,
                 outer.ifindex,
                 watch.host_framing()?,

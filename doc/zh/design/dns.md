@@ -27,7 +27,7 @@ flowchart LR
 
 非 `must` 的透明入口和独立的 `dns.bind`，这两个 adapter 共用同一个 `DnsController`、当前 `DnsServiceProvider`、forwarder、缓存、singleflight 集合、上游池和路由投影。adapter 从 admission 开始持有所有权，一直到应答 I/O 完成；它不会直接写 domain route。终局的 `group(must)` 走原始 TCP relay 或 UDP `PacketTransport`，不进入这条 DNS 管线，也就跳过 hosts、缓存、请求和响应策略，以及投影。
 
-健康与 URLTest resolver hook 只保留已有 `DnsService` handle，而不是整个 controller。当前 generation 查询、runtime 取消与缓存 flush 语义不变，但不再因此持有可变路由投影和 packet scope 注册预算。
+健康与 URLTest resolver hook 只保留已有 `DnsService` handle，而不是整个 controller。当前 generation 查询、runtime 取消与缓存 flush 语义不变，但不再因此持有可变路由投影。
 
 独立 UDP listener 在同一个 socket 上运行 `min(runtime worker 数, 4)` 个接收 supervisor。每个 supervisor 每批最多收八个报文，各自保留目的地元数据、独立 admission，并复用自己的 512 KiB payload 缓冲，每个 listener 最多 2 MiB。socket 请求 4 MiB 的内核接收缓冲区，Linux 会静默截断到 `net.core.rmem_max`。每个查询先在 supervisor 上 poll 一次，再决定要不要 spawn，所以已经就绪的缓存应答不需要任务。未完成的查询在停止和排空期间仍被持有并 join，查询 panic 会让 teardown 失败。批处理不会绕过容量或 generation 检查。接收错误的 warning 按 supervisor 计，同一个 socket 故障最多记四次 warning。
 
@@ -74,7 +74,7 @@ flowchart LR
 
 TUN 和启用 XDP Host 时，先解析 `dns.bind` 地址，再开放捕获。DNS、Clash 和原生 API socket 在 bind/listen 前严格设置并回读有效 bypass mark；accepted TCP 继承该 mark，UDP 保留 packet-info 源选择。其他嵌入和 TC 的独立监听仍不打 mark。
 
-TUN 的独立监听始终在已注册的 plain 域学习。XDP Host 的独立监听按真实客户端对端选择：回环（含映射成 IPv6 的 IPv4 回环地址）使用活动 Host 出口共享域，非回环使用独立监听域。所有 Host 口离线时，回环查询仍可获得应答，但不能写入 Host 事实。透明查询保留原执行绑定直到结果提交；单口掉线撤销该口待决查询，最后一口掉线才撤回共享事实和 epoch。Host 不能为 LAN 授权。其他嵌入仍沿用各自的来源与注册规则。
+辅助绑定关闭时取消尚未完成的查询。已准入工作排空后，旧绑定不能更新所有者、写网关表或回包；其他入口已经学到的事实不受影响。
 
 独立 listener 具有以下生命周期与 admission 不变量：
 
@@ -314,23 +314,23 @@ DNS ID 和 question 的错误引用才能结束对应请求，并保留原始的
 
 同一名称的 A 与 AAAA owner 相互独立，各用自己的 TTL。所以一个已经学到 IPv4 地址的名称，收到空的 AAAA 或 HTTPS 应答时，IPv4 事实仍然保留。
 
-每个 policy generation 内，HOST 域名关联仍与客户端来源无关。Packet endpoint 注册自己拥有的非 HOST `ScopeId`，每个 scope 分别保留学到的 owner 与 IP 事实；packet observation 不会成为 HOST domain-map 条目，也不借用其他 scope 的事实。DNS 交换/缓存 scope 仍不会在同一个 packet scope 或 HOST 内按客户端划分流量路由。投影独立于其他条件逐一计算全部域名谓词，包括用于否定的谓词；已知域名没有匹配项时可投影为存在的零 bitmap。
+LAN、辅助 L3 LAN、Host、TUN、TC 和独立 `dns.bind` 监听共用同一控制面的 DNS 路由事实。物理 XDP WAN 可以应答 53 端口，但不写入、不读取这些事实，也不触发回填。VLAN 继承根接口角色。 DNS 交换和缓存的隔离、域名谓词匹配及 A/AAAA 的独立寿命不变。
 
-符合条件的物理 LAN、辅助 LAN 和共享 Host 事实域只导出已准入的 IP：1–32 个未过期 owner 须贡献相同的完整位图（含已知全零），以最早到期时间为准。WAN 和 HOST 不授予导出权；辅助绑定离线时无许可，旧绑定准入的查询结果不能填入新绑定。DNS 永不授权端口 53。符合条件的 TCP SYN 或完整 UDP 数据报须先[确定唯一归属](../reference/global.md#xdp-endpoint-dns-投影)才可走原生路由。两者按原有序策略求值，不另建 DNS 缓存。
+原生转发要求 1 至 32 个未过期的所有者提供相同的完整位图（含已知全零），按最早到期时间失效。仅纯 TCP SYN 或完整 UDP 数据报可在确定唯一归属后获准，目的端口 53 除外。
 
 每代 bank 的 epoch 初始关闭。重载在换链或重建事实前撤销旧许可；启动或最终 flags 发布成功后，只有匹配已提交代才开门。降级提交保持关闭。同一缓存 revision 与地址集的命中不改变原截止时间。容量、JIT 或 verifier 拒绝时退回静态 D1 加 Endpoint。关闭 bank 不会将仍待 conntrack 接管的原生流改归 Endpoint。
 
-Packet scope 注册由嵌入方的同一共享预算计费，一次性原子提交；重复、HOST 或外部预算的 scope 不会部分注册。注册表及计费保留到最后一个真实 projection/authority owner 释放，与 projection worker 关闭相互独立。每个注册 scope 使用不回绕的撤销 revision；耗尽后永久拒绝其 fact 权威，不回绕重用。
+网关的 4,096 项事实表以导出代号和规范化目的地址为键（24 字节）。目的地址哈希选择 64 个分片之一，代号数组的值区共 4,096 字节。权限变弱时只撤销受影响的分片；表满时可轮转所有活动分片并回收旧行。
 
-新建数值目标的 packet TCP/UDP 路由通过 canonical Router 消费同一 scope 尚未过期的 bitmap，不虚构 hostname，并保留规则顺序、mode 与终态 `must`/`block` 语义。已接纳的 transport 保留原有路由所有权；配置允许的真实嗅探名称重路由仍使用既有语义。软件查询要求已提交的 routing generation 与 policy fingerprint 同时匹配，不匹配时失败，而不是当作缺失域名事实回退。
+新建数值目标的 packet TCP/UDP 路由通过 canonical Router 消费可信入口共享的未过期位图，不虚构 hostname，并保留规则顺序、mode 与终态 `must`/`block` 语义。已接纳的 transport 保留原有路由所有权；配置允许的真实嗅探名称重路由仍使用既有语义。软件查询要求已提交的 routing generation 与 policy fingerprint 同时匹配，不匹配时失败，而不是当作缺失域名事实回退。
 
-共享投影最多保留 10,000 个 `(scope, name, family)` owner 和 49,152 个 `(scope, canonical IP)` desired key，零 bitmap 另有 32,768 个 key 的上限。这些限制由全部 scope 共享，不按 scope 倍增。只有 HOST key 进入容量为 65,536 的 domain map，仍为 sniff 写入保留不供 DNS 投影使用的 16,384 个槽位；等待成功删除的过时零值 key 可暂时突破零值子上限，但仍受 applied 总上限约束。同一 scope 内 IPv4 与 mapped-IPv6 owner 共用一个 key，并按 OR 合并事实。增量协调与 reload 使用同一准入策略：先淘汰零 bitmap，同一优先级内淘汰最大的 IP/scope key。被省略的 owner 仍可在后续策略 generation 重新参与投影；普通刷新也可在空间可用时重新准入被省略的 key。容量压力会产生警告。全局回收 HOST owner 时仍经正常 worker 删除与 publication fence。
+共享投影最多保留 10,000 个 `(name, family)` owner 和 49,152 个 `canonical IP` desired key，零 bitmap 另有 32,768 个 key 的上限。这些限制由全部 scope 共享，不按 scope 倍增。在 TC 后端，这些 key 进入容量为 65,536 的 domain map，仍为 sniff 写入保留不供 DNS 投影使用的 16,384 个槽位；等待成功删除的过时零值 key 可暂时突破零值子上限，但仍受 applied 总上限约束。IPv4 与 mapped-IPv6 owner 共用一个 key，并按 OR 合并事实。增量协调与 reload 使用同一准入策略：先淘汰零 bitmap，同一优先级内淘汰最大的 IP key。被省略的 owner 仍可在后续策略 generation 重新参与投影；普通刷新也可在空间可用时重新准入被省略的 key。容量压力会产生警告。全局回收 HOST owner 时仍经正常 worker 删除与 publication fence。
 
 在同一个 generation 内，每个 owner 缓存自己的谓词 bitmap，每个 IP 按名称和地址族成员记录各 bitmap 的贡献次数。改一个 owner 时只合并不同的 bitmap，不再重新匹配共享这个 IP 的所有名称。reload 投影在候选快照下，对每个保留名称只计算一次；发布时重建缓存的贡献，不改变 admission 策略。
 
 延长 TTL 和更新 LRU 时，复用已经在堆里的条目。过期唤醒和淘汰候选先重新校验当前 owner，再重排或删除；缩短 TTL 则立即安排更早的 deadline。独立的入队 sequence 标记用来隔离清除后的重建和地址族变化，并保留原有的有界堆压缩。
 
-由 DNS 缓存返回的正应答使用该缓存项的精确剩余寿命。地址集合未变时重新提交只刷新 TTL 与 LRU 新近度，不重建集合。HOST 缓存命中还可跳过投影的 publication fence 与 state lock：前提是距上次加锁提交不到一秒，且 policy generation、owner 结构和规范化地址集合都相同，报告的到期时间不晚于已应用值、最多早一秒。被合并的 HOST 命中会跳过最多一秒的寿命缩短，且不会安排后续更新，因此路由到期时间最多可比缓存报告的到期时间晚一秒；LRU 新近度也可能滞后同样的窗口。Packet scope 的缓存命中不合并缩短的 expiry，而是精确应用，并按需撤销此前准备中的权威。新增、删除、重建键或因容量被省略的 owner、更新的 generation，以及新鲜、过期或上游应答始终走加锁路径。
+缓存命中仅在缓存版本非空且相同、路由代、所有者结构和规范化地址集相同、截止时间仍有效且最多提前一秒时，才能在一秒内合并。截断、饱和或只完成部分回填的应答不能建立提示；分片轮转会使旧提示失效。
 
 每个正应答在首次提交前固定绝对到期时间。等待发布与重试都会消耗原有寿命；reload 被拒绝也不会重新计时。权威应答到期时只清除所查询的地址族。未命中缓存的 singleflight 等待者仍向客户端交付已发布的应答，但模板到期后既不再发布路由事实，也不撤销后来建立的 owner。
 
@@ -338,7 +338,7 @@ Packet scope 注册由嵌入方的同一共享预算计费，一次性原子提�
 
 worker 每批最多处理 256 个 set/remove，协调带 generation 的 desired state，然后自己调度剩余已就绪的工作，不必等下一次 DNS observation。过时的 key 优先于新增项进入批次；已经写入的投影达到 IP 上限后，新增的 DNS key 必须等删除确认，删除失败期间也不释放额度。失败的写入保持 dirty，并按有界退避重试。修改 backend 之前，worker 先获取 backend lock，并在持有 publication fence 时重新检查 generation。reload 在同一个 backend lock 下安装替换的投影快照。所以旧批次在替换 generation 发布之后，既进不来，也改不动 map。
 
-同代 HOST observation 与 worker 批次共享 publication fence；desired-state mutex 仍串行化 observation 与写入确认。只有携带更新快照的 HOST observation 才独占 fence。Packet observation 在同一 state mutex 下使用已提交的快照，不获取 HOST fence；未来代 observation 等待提交而不能推进快照，旧代 observation 不能引入事实。查询等待匹配的发布时，在应答前异步等待，并受其已捕获 runtime 的取消约束。取消与发布释放同时就绪时优先取消，因此该等待者不发布 observation，而是经现有应答路径返回终态 SERVFAIL。只有争用等待被装箱，未争用应答的 future 大小不变。这不把缓存 flush 的取消范围扩展到解析之后，也不改变独立监听器的 reload 准入。
+所有入口共用发布读栅栏。未来代等待对应快照提交，旧代不能修改状态。用户态后端不写 TC 域名表，重载不预填该表；仍发布路由计划、处理过期并维护网关表。
 
 重试唤醒和批次 admission 共用同一个带容量判断的逐 IP deadline；投影已满时，一个已经过期但过不了 admission 的新增项不会在删除退避期间空转。成功 reload 会先把实际写入新 map 的完整 IP 集合记为 applied，再协调当前 owner，包括加载期间已经到期的 owner。worker 的 map 写入和确认保持在同一个 generation fence 内，旧的完成事件覆盖不了新发布的记账。保留物理 map 的 reload 也保留原有的 applied 状态。
 

@@ -420,6 +420,7 @@ fn kernel_gateway_full_program_adaptive_endpoint_verifies_and_preserves_packets(
                 maps: &maps,
                 conntrack: Some(&conntrack),
                 dns: None,
+                dns_candidate: false,
                 arbitration: None,
             },
         )?;
@@ -440,6 +441,7 @@ fn kernel_gateway_full_program_adaptive_endpoint_verifies_and_preserves_packets(
                 maps: &maps,
                 conntrack: Some(&conntrack),
                 dns: None,
+                dns_candidate: false,
                 arbitration: None,
             },
         )?;

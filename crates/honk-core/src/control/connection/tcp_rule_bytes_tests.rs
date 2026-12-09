@@ -75,16 +75,7 @@ async fn udp_admit(
     };
     if let Some(slot) = initial_slot {
         let snapshot = handle
-            .prepare_packet_routing_snapshot(
-                ScopeId::HOST,
-                src,
-                dst,
-                "udp",
-                0,
-                None,
-                None,
-                (false, None),
-            )
+            .prepare_packet_routing_snapshot(None, src, dst, "udp", 0, None, None, (false, None))
             .await?;
         assert_eq!(
             snapshot

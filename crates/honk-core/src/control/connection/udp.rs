@@ -174,7 +174,7 @@ impl ControlPlaneHandle {
                 Some(snapshot) => *snapshot,
                 None => {
                     self.prepare_packet_routing_snapshot(
-                        lease.scope(),
+                        lease.packet_source().map(|source| source.owner()),
                         client_addr,
                         original_dst,
                         "udp",

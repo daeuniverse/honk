@@ -21,7 +21,9 @@ fn audited_controller(
     let mut service = base.dns_service();
     service.audit = audit;
     (
-        Arc::new(DnsController::new_with_service(service, backend, limit)),
+        Arc::new(DnsController::new_with_service(
+            service, backend, true, limit,
+        )),
         calls,
     )
 }

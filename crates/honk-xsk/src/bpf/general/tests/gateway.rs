@@ -3,7 +3,7 @@ use aya_obj::generated::bpf_insn;
 use honk_ebpf_common::xdp_gateway::{
     CaptureRealmKey, FRAGMENT_TTL_NS, FragmentKey, FragmentVerdict, GATEWAY_DNS_BITMAP_OFFSET,
     GATEWAY_DNS_READY, GATEWAY_ROUTE_NEED_DNS, GatewayDnsKey, GatewayDnsValue, GatewayHold,
-    GatewayKey, GatewayReason, HOLD_REFRESH_NS, LocalAddressKey,
+    GatewayKey, GatewayReason, HOLD_REFRESH_NS, LocalAddressKey, gateway_dns_epoch_shard,
 };
 use honk_ebpf_common::{DATAPATH_FLAG_OFFLOAD_ALL, DATAPATH_FLAG_OFFLOAD_RULE_DIRECT};
 use honk_ebpf_common::{IpVersionType, L4ProtoType, RoutingInput};
@@ -71,6 +71,7 @@ impl Fixture {
                 maps: &self.maps,
                 conntrack: Some(&self.ct),
                 dns: None,
+                dns_candidate: false,
                 arbitration: None,
             },
         )
@@ -889,6 +890,7 @@ fn load_dns_fixture(
             maps: &fixture.maps,
             conntrack: Some(&fixture.ct),
             dns: Some(dns),
+            dns_candidate: true,
             arbitration,
         },
     )
@@ -899,9 +901,9 @@ fn load_dns_fixture(
 #[ignore = "requires root in a disposable virtme guest private netns"]
 fn kernel_gateway_dns_shadow_counts_only_authorized_data_and_keeps_xsk_fragment() {
     let fixture = Fixture::new();
-    let dns = crate::GatewayDnsMaps::new(9).unwrap();
+    let dns = crate::GatewayDnsMaps::new().unwrap();
     let programs = load_dns_fixture(&fixture, &dns, None);
-    let other = crate::GatewayDnsMaps::new(9).unwrap();
+    let other = crate::GatewayDnsMaps::new().unwrap();
     for (fd, id) in [
         (&programs.discover, programs.discover_id),
         (&programs.data, programs.data_id),
@@ -914,18 +916,22 @@ fn kernel_gateway_dns_shadow_counts_only_authorized_data_and_keeps_xsk_fragment(
     }
     let key = GatewayDnsKey {
         canonical_dst: udp(43080).0.dst,
-        realm_id: 7,
         export_epoch: 1,
-        reserved: 0,
     };
     let mut live = GatewayDnsValue {
         valid_before_mono_ns: u64::MAX,
         ..Default::default()
     };
     live.bitmap.bitmap[7] = 1;
-    dns.set_epoch(7, 1);
-    dns.insert(&GatewayDnsKey { realm_id: 8, ..key }, &live)
-        .unwrap();
+    dns.set_epoch(gateway_dns_epoch_shard(&key.canonical_dst), 1);
+    dns.insert(
+        &GatewayDnsKey {
+            canonical_dst: [0xab; 16],
+            ..key
+        },
+        &live,
+    )
+    .unwrap();
     let check = |port, count| {
         let (tuple, frame) = udp(port);
         assert_eq!(run(&programs.data, &frame, 0).0, XDP_DROP as u32); // empty XSK
@@ -938,11 +944,11 @@ fn kernel_gateway_dns_shadow_counts_only_authorized_data_and_keeps_xsk_fragment(
             count
         );
     };
-    check(43080, 0); // same IP exported in a different realm
+    check(43080, 0); // only a different IP was exported
     dns.insert(&key, &live).unwrap();
-    dns.set_epoch(7, 0);
+    dns.set_epoch(gateway_dns_epoch_shard(&key.canonical_dst), 0);
     check(43081, 0);
-    dns.set_epoch(7, 2);
+    dns.set_epoch(gateway_dns_epoch_shard(&key.canonical_dst), 2);
     check(43082, 0); // old epoch still resident
     dns.insert(
         &GatewayDnsKey {
@@ -956,7 +962,7 @@ fn kernel_gateway_dns_shadow_counts_only_authorized_data_and_keeps_xsk_fragment(
     )
     .unwrap();
     check(43083, 0); // matching epoch but expired permit
-    dns.set_epoch(7, 3);
+    dns.set_epoch(gateway_dns_epoch_shard(&key.canonical_dst), 3);
     dns.insert(
         &GatewayDnsKey {
             export_epoch: 3,
@@ -969,7 +975,7 @@ fn kernel_gateway_dns_shadow_counts_only_authorized_data_and_keeps_xsk_fragment(
     )
     .unwrap();
     check(43084, 0); // known zero is evaluated and returns Endpoint
-    dns.set_epoch(7, 4);
+    dns.set_epoch(gateway_dns_epoch_shard(&key.canonical_dst), 4);
     dns.insert(
         &GatewayDnsKey {
             export_epoch: 4,
@@ -999,13 +1005,11 @@ fn kernel_gateway_dns_shadow_counts_only_authorized_data_and_keeps_xsk_fragment(
 #[ignore = "requires root in a disposable virtme guest private netns"]
 fn kernel_gateway_dns_shadow_concurrent_epoch_reuse() {
     let fixture = Fixture::new();
-    let dns = crate::GatewayDnsMaps::new(9).unwrap();
+    let dns = crate::GatewayDnsMaps::new().unwrap();
     let programs = load_dns_fixture(&fixture, &dns, None);
     let mut key = GatewayDnsKey {
-        realm_id: 7,
         export_epoch: 1,
         canonical_dst: udp(45000).0.dst,
-        reserved: 0,
     };
     // The only reusable slot alternates between a live zero bitmap and an expired one bitmap.
     // Neither complete value authorizes the packet. A torn copy could combine the two authorities.
@@ -1018,7 +1022,6 @@ fn kernel_gateway_dns_shadow_concurrent_epoch_reuse() {
     for i in 0..4095u32 {
         dns.insert(
             &GatewayDnsKey {
-                realm_id: 8,
                 canonical_dst: std::net::Ipv4Addr::from(i).to_ipv6_mapped().octets(),
                 ..key
             },
@@ -1031,7 +1034,7 @@ fn kernel_gateway_dns_shadow_concurrent_epoch_reuse() {
         ..expired
     };
     dns.insert(&key, &live).unwrap();
-    dns.set_epoch(7, 1);
+    dns.set_epoch(gateway_dns_epoch_shard(&key.canonical_dst), 1);
     assert_eq!(run(&programs.data, &udp(44999).1, 0).0, XDP_DROP as u32);
     assert_eq!(fixture.stat(GatewayReason::WouldPassDns), 1);
     std::thread::scope(|scope| {
@@ -1040,7 +1043,7 @@ fn kernel_gateway_dns_shadow_concurrent_epoch_reuse() {
         scope.spawn(move || {
             let facts = dns.object_fds()[0];
             for next in 2..=4097 {
-                dns.set_epoch(7, next);
+                dns.set_epoch(gateway_dns_epoch_shard(&key.canonical_dst), next);
                 remove(facts, &key);
                 key.export_epoch = next;
                 dns.insert(&key, if next % 2 == 0 { &expired } else { &zero })
@@ -1084,6 +1087,7 @@ fn kernel_gateway_reload_preserves_xsk_and_counter_map_identity() {
             maps: &fixture.maps,
             conntrack: Some(&fixture.ct),
             dns: None,
+            dns_candidate: false,
             arbitration: None,
         },
     )
@@ -1096,6 +1100,7 @@ fn kernel_gateway_reload_preserves_xsk_and_counter_map_identity() {
             maps: &fixture.maps,
             conntrack: Some(&fixture.ct),
             dns: None,
+            dns_candidate: false,
             arbitration: None,
         })
         .unwrap();

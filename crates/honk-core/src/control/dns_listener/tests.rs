@@ -113,7 +113,6 @@ fn start_listener_with_connection_limit(
             Arc::clone(&drain),
             None,
             crate::control::PublishedGenerationHandle::for_config(Default::default()),
-            ScopeId::HOST,
         )
         .expect("spawn standalone DNS");
     (listener, address, drain)
@@ -396,7 +395,6 @@ async fn listener_start_is_not_logged_when_socket_adoption_fails() {
             Arc::new(DrainTracker::new()),
             None,
             crate::control::PublishedGenerationHandle::for_config(Default::default()),
-            ScopeId::HOST,
         )
     });
 
@@ -760,8 +758,7 @@ async fn query_start_spawns_only_unfinished_work_and_retains_panics() {
 }
 
 #[tokio::test]
-async fn packet_scoped_bound_dns_keeps_udp_and_each_tcp_frame_current() {
-    use crate::control::netstack::{PacketScope, RuntimeLimits};
+async fn bound_dns_projects_udp_and_each_current_tcp_frame() {
     use crate::dns::runtime::{
         DnsRuntime, DnsRuntimeParts, DnsServiceProvider, RoutingProjectionSnapshot,
         RuntimeGeneration,
@@ -802,32 +799,6 @@ async fn packet_scoped_bound_dns_keeps_udp_and_each_tcp_frame_current() {
             ))),
             16,
         ));
-        let budget = honk_netstack::MemoryBudget::new(16 << 20);
-        let pairs: Vec<_> = (0..2)
-            .map(|_| {
-                let mut config = honk_netstack::Config::new([61; 32]);
-                config.mode = honk_netstack::Mode::Transparent {
-                    exclude: Default::default(),
-                };
-                config.max_flows = 1;
-                config.memory_limit = 2 << 20;
-                PacketScope::new(
-                    config,
-                    Arc::clone(&budget),
-                    RuntimeLimits {
-                        max_slots: 1,
-                        control_frames: 1,
-                        bulk_frames: 1,
-                        max_waiters: 1,
-                    },
-                    std::time::Instant::now(),
-                )
-                .unwrap()
-            })
-            .collect();
-        let scopes: Vec<_> = pairs.iter().map(|pair| pair.0.clone()).collect();
-        controller.register_packet_scopes(&scopes).unwrap();
-        let fact_scope = scopes[0].scope();
         let bound = BoundDnsListener::bind(
             &DnsBindEndpoint::parse("tcp+udp://127.0.0.1:0").unwrap(),
             None,
@@ -843,7 +814,6 @@ async fn packet_scoped_bound_dns_keeps_udp_and_each_tcp_frame_current() {
                 Arc::clone(&drain),
                 None,
                 crate::control::PublishedGenerationHandle::for_config(Default::default()),
-                fact_scope,
             )
             .unwrap();
         let mut tcp = TcpStream::connect(address).await.unwrap();
@@ -870,23 +840,17 @@ async fn packet_scoped_bound_dns_keeps_udp_and_each_tcp_frame_current() {
             assert!(read_tcp_frame(&mut tcp).await.ends_with(&expected));
             let ip = IpAddr::V4(Ipv4Addr::from(expected));
             let bitmap = controller
-                .packet_domain_bitmap(fact_scope, ip, &router, 1)
+                .packet_domain_bitmap(ip, &router, 1)
                 .unwrap()
                 .bitmap
                 .unwrap();
             assert_ne!(bitmap.bitmap[0], 0);
             assert!(
                 controller
-                    .packet_domain_bitmap(scopes[1].scope(), ip, &router, 1)
-                    .unwrap()
-                    .bitmap
-                    .is_none()
-            );
-            assert!(
-                controller
                     .routing_projection()
                     .project(&projection)
-                    .is_empty()
+                    .iter()
+                    .any(|&(key, value)| key == ip && value == bitmap)
             );
         }
         provider.begin_pause();
@@ -904,12 +868,12 @@ async fn packet_scoped_bound_dns_keeps_udp_and_each_tcp_frame_current() {
         controller.shutdown(Duration::from_secs(1)).await;
     })
     .await
-    .expect("bound DNS must use its registered scope and current per-frame admission");
+    .expect("bound DNS must use current per-frame admission");
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn host_bound_dns_serves_offline_and_learns_live_loopback_queries() {
+async fn bound_dns_facts_survive_host_pause_and_rebind() {
     use crate::control::netstack::auxiliary_scope;
     use crate::dns::runtime::{
         DnsRuntime, DnsRuntimeParts, DnsServiceProvider, RoutingProjectionSnapshot,
@@ -942,28 +906,7 @@ async fn host_bound_dns_serves_offline_and_learns_live_loopback_queries() {
         16,
     ));
     let budget = honk_netstack::MemoryBudget::new(8 << 20);
-    let (port, owner) = auxiliary_scope(1500, &budget).unwrap();
-    let shared = ScopeId::allocate().unwrap();
-    let standalone = ScopeId::allocate().unwrap();
-    let ports = std::slice::from_ref(&port);
-    let projection = controller.routing_projection();
-    projection
-        .register_host_scopes(shared, standalone, ports, &budget)
-        .unwrap();
-    controller.register_packet_scopes(ports).unwrap();
-
-    let scopes = controller.listener_query_scopes(standalone);
-    for peer in ["127.0.0.2:1234", "[::1]:1234", "[::ffff:127.0.0.1]:1234"] {
-        assert_eq!(peer_query_scope(peer.parse().unwrap(), scopes), scopes.1);
-    }
-    for peer in [
-        "192.0.2.1:1234",
-        "[::ffff:192.0.2.1]:1234",
-        "[::127.0.0.1]:1234",
-    ] {
-        assert_eq!(peer_query_scope(peer.parse().unwrap(), scopes), scopes.0);
-    }
-
+    let (_port, owner) = auxiliary_scope(1500, &budget).unwrap();
     let bound = BoundDnsListener::bind(
         &DnsBindEndpoint::parse("tcp+udp://127.0.0.1:0").unwrap(),
         None,
@@ -979,12 +922,11 @@ async fn host_bound_dns_serves_offline_and_learns_live_loopback_queries() {
             Arc::clone(&drain),
             None,
             crate::control::PublishedGenerationHandle::for_config(Default::default()),
-            standalone,
         )
         .unwrap();
-    let learned = |scope| {
+    let learned = || {
         controller
-            .packet_domain_bitmap(scope, expected.into(), &router, 1)
+            .packet_domain_bitmap(expected.into(), &router, 1)
             .unwrap()
             .bitmap
             .is_some()
@@ -1002,41 +944,28 @@ async fn host_bound_dns_serves_offline_and_learns_live_loopback_queries() {
             .await
             .ends_with(&expected)
     );
-    assert!(!learned(standalone));
+    assert!(learned());
 
     let mut driver = owner.hand_off();
     driver.resume_auxiliary(1500, || true).unwrap();
-    projection
-        .set_host_binding(port.scope(), port.binding(), true)
-        .unwrap();
-    assert!(!learned(shared));
+    assert!(learned());
     assert!(
         udp_exchange(address, &query("udp.example.com", 3))
             .await
             .ends_with(&expected)
     );
-    assert!(learned(port.scope()));
-    projection
-        .set_host_binding(port.scope(), port.binding(), false)
-        .unwrap();
+    assert!(learned());
     assert!(exchange_tcp(&mut tcp, 4).await.ends_with(&expected));
 
     driver.begin_auxiliary_pause().unwrap();
     driver.drain_auxiliary().await.unwrap();
     driver.resume_auxiliary(1500, || true).unwrap();
-    projection
-        .set_host_binding(port.scope(), port.binding(), true)
-        .unwrap();
-    assert!(!learned(shared));
+    assert!(learned());
     assert!(exchange_tcp(&mut tcp, 5).await.ends_with(&expected));
-    assert!(learned(shared));
-    assert!(!learned(standalone));
+    assert!(learned());
 
     drop(tcp);
     stop_listener(&mut listener, &drain).await;
-    projection
-        .set_host_binding(port.scope(), port.binding(), false)
-        .unwrap();
     drop(driver);
     owner.shutdown().await;
     controller.shutdown(Duration::from_secs(1)).await;

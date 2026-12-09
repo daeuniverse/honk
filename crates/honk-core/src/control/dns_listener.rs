@@ -5,11 +5,9 @@
 use super::ConnectionGuard;
 use crate::control::dns_control::{DnsController, DnsDatagramSession};
 use crate::control::drain::DrainTracker;
-use crate::dns::projection::QueryScope;
 use crate::dns::query::{DnsRequestMeta, validate_exact_dns_query};
 use crate::stats::StatsManager;
 use honk_config::dns::DnsBindEndpoint;
-use honk_datapath::ScopeId;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
@@ -55,17 +53,6 @@ fn udp_response_source(meta: &super::sockets::UdpRecvMeta) -> Option<(IpAddr, u3
         .filter(|ip| !ip.is_unspecified())
         .map(|ip| (ip, meta.packet_ifindex.unwrap_or(0)))
         .or_else(|| (!meta.local_addr.ip().is_unspecified()).then_some((meta.local_addr.ip(), 0)))
-}
-
-fn peer_query_scope(
-    peer: SocketAddr,
-    (standalone, host): (Option<QueryScope>, Option<QueryScope>),
-) -> Option<QueryScope> {
-    if host.is_some() && peer.ip().to_canonical().is_loopback() {
-        host
-    } else {
-        standalone
-    }
 }
 
 async fn send_bound_udp_response(
@@ -174,7 +161,6 @@ impl BoundDnsListener {
         drain: Arc<DrainTracker>,
         native: Option<Arc<crate::observe::Observation>>,
         diagnostics: crate::control::PublishedGenerationHandle,
-        fact_scope: ScopeId,
     ) -> io::Result<DnsListener> {
         let Self { tcp, udp, .. } = self;
         let address = match (&tcp, &udp) {
@@ -215,7 +201,6 @@ impl BoundDnsListener {
                     phase_rx.clone(),
                     native.clone(),
                     diagnostics.clone(),
-                    fact_scope,
                 ));
             }
         }
@@ -229,7 +214,6 @@ impl BoundDnsListener {
                 phase_rx,
                 native,
                 diagnostics,
-                fact_scope,
             ));
         }
 
@@ -442,7 +426,6 @@ async fn run_udp_supervisor(
     mut phase: watch::Receiver<ListenerPhase>,
     native: Option<Arc<crate::observe::Observation>>,
     diagnostics: crate::control::PublishedGenerationHandle,
-    fact_scope: ScopeId,
 ) -> anyhow::Result<()> {
     let mut batch = super::sockets::UdpRecvBatch::new()?;
     let mut children = JoinSet::new();
@@ -478,8 +461,6 @@ async fn run_udp_supervisor(
                     continue;
                 }
                 let received = batch.len();
-                // Pin the receive's Host activity before any reply in it can yield.
-                let batch_scopes = controller.listener_query_scopes(fact_scope);
                 for index in 0..received {
                     let (query, client_addr, meta) = match batch.packet(index) {
                         Ok(packet) => packet,
@@ -523,8 +504,7 @@ async fn run_udp_supervisor(
                         continue;
                     }
 
-                    let query_scope = peer_query_scope(client_addr, batch_scopes);
-                    let admission = match controller.try_admit_bound_query(true, query_scope) {
+                    let admission = match controller.try_admit_query(true) {
                         Ok(admission) => {
                             stats.record_udp_slow_permit_accepted();
                             admission
@@ -571,8 +551,7 @@ async fn run_udp_supervisor(
                         let session = DnsDatagramSession {
                             data: &query, validated, client: client_addr, original_dst: None, started, audit,
                         };
-                        // A bound socket can still reply after losing its projection authority.
-                        let operation = session.complete(&child_controller, &admission, || false,
+                        let operation = session.complete(&child_controller, &admission, &|| false,
                             async |wire| send_bound_udp_response(&child_socket, wire, response_source, client_addr).await,
                         );
                         match observer {
@@ -685,7 +664,6 @@ async fn run_tcp_supervisor(
     mut phase: watch::Receiver<ListenerPhase>,
     native: Option<Arc<crate::observe::Observation>>,
     diagnostics: crate::control::PublishedGenerationHandle,
-    fact_scope: ScopeId,
 ) -> anyhow::Result<()> {
     let mut children = JoinSet::new();
     let mut failure = None;
@@ -721,8 +699,6 @@ async fn run_tcp_supervisor(
                 if *phase.borrow() != ListenerPhase::Running || drain.should_reject() {
                     continue;
                 }
-                let scopes = controller.listener_query_scopes(fact_scope);
-                let Some(connection_scope) = peer_query_scope(client_addr, scopes) else { continue };
                 let standalone_permit = match Arc::clone(&standalone_tcp_limit).try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
@@ -749,7 +725,7 @@ async fn run_tcp_supervisor(
                     let _permit = permit;
                     let _standalone_permit = standalone_permit;
                     let _guard = guard;
-                    let operation = child_controller.serve_bound_tcp_dns(&mut stream, client_addr, connection_scope);
+                    let operation = child_controller.serve_bound_tcp_dns(&mut stream, client_addr);
                     let result = match observer {
                         Some(observer) => observer.scope(operation).await,
                         None => operation.await,

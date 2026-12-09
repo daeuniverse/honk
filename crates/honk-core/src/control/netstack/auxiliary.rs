@@ -26,13 +26,13 @@ impl Auxiliary {
 
 /// A queued or executing application operation from one binding. The last owner wakes drain.
 #[derive(Debug)]
-pub(in crate::control) struct AuxiliaryWork {
+pub(crate) struct AuxiliaryWork {
     scope: PacketScope,
     stamp: u64,
 }
 
 impl AuxiliaryWork {
-    pub(in crate::control) fn is_active(&self) -> bool {
+    pub(crate) fn is_active(&self) -> bool {
         self.scope.binding() == self.stamp
     }
 
@@ -183,6 +183,7 @@ pub(crate) fn auxiliary_scope(
         1,
         None,
         false,
+        true,
         Some(auxiliary),
     )?)
 }

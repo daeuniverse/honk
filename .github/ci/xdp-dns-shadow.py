@@ -233,13 +233,14 @@ def possible_cpus():
     return count
 
 
-def snapshot(device, enabled, *, tcp=False):
+def snapshot(device, enabled, ip, *, tcp=False):
     with namespace('dut'):
         program = probe.program_fd(device, 'data')
         try:
             identity = probe.program_identity(program, device, 'data')
             maps = program_maps(program)
-            assert SHADOW_MAPS.intersection(maps) == (SHADOW_MAPS if enabled else set()), maps
+            has_bank = enabled and device != 'dut1'
+            assert SHADOW_MAPS.intersection(maps) == (SHADOW_MAPS if has_bank else set()), maps
             stats = maps['honk_gw_stats']
             assert stats[1:5] == (6, 4, 8, 32), stats
             counter = maps['honk_xdp_count']
@@ -260,15 +261,12 @@ def snapshot(device, enabled, *, tcp=False):
             realm = struct.unpack('=I', map_value(maps['honk_gw_realms'],
                                                  struct.pack('=I12x', socket.if_nametoindex(device)), 4))[0]
             assert 0 < realm <= 64, (device, realm)
-            epoch = 0
-            if enabled:
-                assert maps['dns_facts'][1:] == (1, 32, 40, 4096, 0), maps
-                epochs = maps['dns_epochs']
-                assert epochs[1:] == (2, 4, 64, maps['honk_gw_realms'][4] + 1, 1024), epochs
-                value = map_value(epochs, struct.pack('=I', realm), 64)
-                assert value is not None, ('missing captured realm slot', device, realm)
-                epoch = struct.unpack_from('=Q', value)[0]
-                assert (epoch > 0) == (device in ('dut0', 'dut2')), (device, realm, epoch)
+            epoch = None
+            if has_bank:
+                assert maps['dns_facts'][1:] == (1, 24, 40, 4096, 0), maps
+                assert maps['dns_epochs'][1:] == (2, 4, 64, 64, 1024), maps
+                epoch = dns_epoch(maps, ip)
+                assert epoch > 0, (device, ip, epoch)
             return {'program': identity, 'maps': maps, 'realm': realm, 'epoch': epoch, 'counters': counters,
                     'queues': queues, 'dns_by_cpu': per_cpu['pass_dns_d1']}
         finally:
@@ -294,13 +292,26 @@ def address_bytes(address):
     return socket.inet_pton(family(address), address)
 
 
+def canonical_dns_address(ip):
+    raw = address_bytes(ip)
+    return b'\0' * 10 + b'\xff\xff' + raw if len(raw) == 4 else raw
+
+
+def dns_epoch(maps, ip):
+    a, b, c, d = struct.unpack('<4I', canonical_dns_address(ip))
+    h = a ^ b ^ c ^ d
+    for shift in (16, 8, 6):
+        h ^= h >> shift
+    value = map_value(maps['dns_epochs'], struct.pack('=I', h & 63), 64)
+    assert value is not None, ('missing DNS epoch shard', ip)
+    return struct.unpack_from('=Q', value)[0]
+
+
 def dns_fact(state, ip):
-    canonical = address_bytes(ip)
-    if family(ip) == socket.AF_INET:
-        canonical = b'\0' * 10 + b'\xff\xff' + canonical
-    key = struct.pack('=QII', state['epoch'], state['realm'], 0) + canonical
     with namespace('dut'):
-        return map_value(state['maps']['dns_facts'], key, 40)
+        maps = state['maps']
+        key = struct.pack('=Q', dns_epoch(maps, ip)) + canonical_dns_address(ip)
+        return map_value(maps['dns_facts'], key, 40)
 
 
 def live_dns_fact(state, ip, nonzero):

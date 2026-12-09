@@ -280,10 +280,10 @@ async fn revoke(
     let same_policy = fixture.config.clone();
     reload(fixture, same_policy).await?;
     ensure!(Attached::read(fixture)? == attached);
-    let withdrawn = bank.epoch(lan)?;
-    ensure!(withdrawn > epoch && bank.fact(lan, withdrawn, OLD_IP)?.is_none());
-    let published = assert_fact(fixture, bank, lan, NEW_IP).await?;
-    ensure!(published >= withdrawn && bank.fact(lan, published, OLD_IP)?.is_none());
+    let withdrawn = bank.epoch(OLD_IP)?;
+    ensure!(withdrawn > epoch && bank.fact(withdrawn, OLD_IP)?.is_none());
+    let replacement = assert_fact(fixture, bank, NEW_IP).await?;
+    ensure!(bank.fact(bank.epoch(OLD_IP)?, OLD_IP)?.is_none());
     ensure!(maps.lookup_hold(&key)? == Some(pending));
 
     let before = Decisions::read(&maps)?;
@@ -317,7 +317,7 @@ async fn revoke(
     );
     report(&flight, "quic_0rtt_revoked", key);
     println!(
-        "quic_0rtt_revoked result=PASS dns_epoch={epoch}->{published} pending_stamp={} pre_ct_packets=1->1 forwarded=0 drop_native_pending_conflict_delta=1 ct_delta=0 endpoint_redirect_delta=0",
+        "quic_0rtt_revoked result=PASS old_ip_epoch={epoch}->{withdrawn} new_ip_epoch={replacement} pending_stamp={} pre_ct_packets=1->1 forwarded=0 drop_native_pending_conflict_delta=1 ct_delta=0 endpoint_redirect_delta=0",
         pending.stamp,
     );
     Ok(())
@@ -375,7 +375,7 @@ async fn exercise(
     let result = timeout(LIMIT, async {
         let lan = realm(fixture, "dut0")?;
         let bank = Attached::read(fixture)?.bank.context("live DNS bank")?;
-        let epoch = assert_fact(fixture, bank, lan, OLD_IP).await?;
+        let epoch = assert_fact(fixture, bank, OLD_IP).await?;
         let maps = Arc::clone(&fixture.runtime.gateway_maps);
         let ticket = fixture
             .drive(server.warm(warm_socket))

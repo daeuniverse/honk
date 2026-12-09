@@ -80,7 +80,8 @@ use std::{
 };
 #[cfg(test)]
 use tokio::io::unix::AsyncFd;
-use topology::{CapturePlan, CaptureTopology, InterfaceRole, TopologyEvent};
+pub(crate) use topology::InterfaceRole;
+use topology::{CapturePlan, CaptureTopology, TopologyEvent};
 use worker::epoll::{self, WorkerEpoll};
 
 const PEERS: usize = 4096;
@@ -863,6 +864,7 @@ impl Device {
             .context("XDP queue overflow")?;
         publisher.register(
             self.info.ifindex,
+            self.role,
             self.attachment
                 .take()
                 .context("XDP link already detached")?,
@@ -1136,7 +1138,6 @@ async fn run_capture(
         realm_scopes,
         auxiliary,
         dns_bind,
-        standalone_dns_scope,
         source_support,
         realms,
         scope_pairs,
@@ -1159,7 +1160,7 @@ async fn run_capture(
             scope_pairs,
             udp_capacity,
             dns_bind,
-            standalone_dns_scope,
+            ScopeId::HOST,
         ))
         .await
     {
@@ -1543,7 +1544,6 @@ struct PreparedRuntime {
     realm_scopes: std::collections::HashMap<u32, ScopeId>,
     auxiliary: Vec<tcx_aux::PreparedAux>,
     dns_bind: Option<crate::control::dns_listener::PreparedDnsBind>,
-    standalone_dns_scope: ScopeId,
     source_support: crate::ebpf::PnameSupport,
     realms: Vec<RealmPlan>,
     workers: Arc<worker::Shared>,

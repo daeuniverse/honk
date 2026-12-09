@@ -133,12 +133,11 @@ async fn trace_pressure_preserves_the_initial_and_sniffed_packet_decisions() {
     .await;
     let _native = crate::observe::test_support::attach(&mut plane).await;
     let handle = plane.spawn_handle();
-    let scope = ScopeId::allocate().unwrap();
     let source = "192.0.2.10:41000".parse().unwrap();
     let dst = "198.51.100.9:443".parse().unwrap();
     let prepare = |budget| {
         handle.prepare_packet_routing_snapshot(
-            scope,
+            None,
             source,
             dst,
             "tcp",
@@ -199,7 +198,7 @@ async fn trace_pressure_preserves_the_initial_and_sniffed_packet_decisions() {
     assert!(prepare(&exhausted).await.unwrap().decision.trace_overflow);
     let plain = handle
         .prepare_packet_routing_snapshot(
-            scope,
+            None,
             source,
             dst,
             "tcp",
@@ -228,7 +227,7 @@ async fn admitted_udp_transfers_the_funded_snapshot_without_allocating() {
     let snapshot = plane
         .spawn_handle()
         .prepare_packet_routing_snapshot(
-            ScopeId::allocate().unwrap(),
+            None,
             "192.0.2.10:41000".parse().unwrap(),
             "198.51.100.9:443".parse().unwrap(),
             "udp",
@@ -261,10 +260,9 @@ async fn observed_routing_admission_funds_its_real_route_and_transfers_the_charg
     let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
     let destination: SocketAddr = "198.51.100.9:443".parse().unwrap();
     let budget = MemoryBudget::new(1 << 20);
-    let scope = ScopeId::allocate().unwrap();
     let prepare = |record| {
         handle.prepare_packet_routing_snapshot(
-            scope,
+            None,
             source,
             destination,
             "tcp",
@@ -320,7 +318,7 @@ async fn observed_routing_admission_funds_its_real_route_and_transfers_the_charg
     let exact = MemoryBudget::new(charged);
     let prepaid = handle
         .prepare_packet_routing_snapshot(
-            scope,
+            None,
             source,
             destination,
             "tcp",
@@ -826,7 +824,7 @@ async fn host_dns_rejects_routing_captured_before_source_cell_reuse() {
         let context = original.context();
         let snapshot = handle
             .prepare_packet_routing_snapshot(
-                scope.scope(),
+                Some(&scope),
                 source,
                 destination,
                 "udp",

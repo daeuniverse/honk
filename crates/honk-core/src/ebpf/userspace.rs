@@ -58,6 +58,10 @@ impl DomainProjectionSink for UserspaceBackend {
 
 #[async_trait]
 impl PolicyBackend for UserspaceBackend {
+    fn projects_tc_domain_map(&self) -> bool {
+        false
+    }
+
     fn has_gateway_auxiliary(&self) -> bool {
         self.has_l3_lan_auxiliary.load(Ordering::Acquire)
     }
@@ -281,6 +285,91 @@ mod tests {
             honk_config::types::DialMode::Domain,
         )
         .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dns_projection_skips_tc_rows_and_reloads_the_plan() {
+        use crate::dns::projection::{
+            ProjectionObservation, RoutingProjectionSnapshot, flush_for_test,
+        };
+        let cfg = honk_config::parser::parse_dae_config(
+            "global { nfqueue_enable: false }
+datapath { xdp { lan: dut0 } }
+routing { domain(suffix: sample.test) -> block
+ fallback: direct }",
+        )
+        .unwrap();
+        let cp = crate::control::reload_tests::preregistered_packet_plane(cfg, false).await;
+        let projection = cp.packet_routing_projection();
+        let current = cp.published().load();
+        let snapshot = Arc::new(RoutingProjectionSnapshot::new(
+            current.generation,
+            Arc::clone(&current.router),
+        ));
+        let ip = "192.0.2.4".parse().unwrap();
+        let backend = cp.policy_backend_handle();
+        let mut held = backend.write().await;
+        let before = held.routing_policy_generation();
+        projection.submit(
+            Arc::clone(&snapshot),
+            ProjectionObservation::Positive {
+                domain: "sample.test",
+                family: honk_outbound::alive::IpVersion::V4,
+                ips: &[ip],
+                expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                source: Default::default(),
+            },
+        );
+        assert!(
+            projection
+                .packet_domain_bitmap(ip, &current.router, current.generation)
+                .unwrap()
+                .bitmap
+                .is_some()
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            flush_for_test(&projection, &backend),
+        )
+        .await
+        .expect("userspace DNS worker waited for the TC backend lock");
+        assert!(
+            held.userspace_mut()
+                .unwrap()
+                .policy
+                .routing_generation
+                .as_ref()
+                .unwrap()
+                .domain
+                .is_empty()
+        );
+        drop(held);
+        let mut next = (*current.config).clone();
+        next.routing.default_outbound = "block".into();
+        assert!(cp.reload_runtime_config(next, Default::default()).await);
+        let mut held = backend.write().await;
+        assert!(held.routing_policy_generation() > before);
+        assert!(
+            held.userspace_mut()
+                .unwrap()
+                .policy
+                .routing_generation
+                .as_ref()
+                .unwrap()
+                .domain
+                .is_empty()
+        );
+        assert!(cp.published().load().generation > current.generation);
+        assert_eq!(
+            projection
+                .project(&RoutingProjectionSnapshot::new(
+                    cp.published().load().generation,
+                    cp.published().load().router.clone()
+                ))
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]

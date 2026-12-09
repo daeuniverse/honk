@@ -133,7 +133,6 @@ async fn expired_singleflight_waiter_keeps_successor_route() {
     );
     tokio::time::advance(Duration::from_secs(20)).await;
     controller.routing_projection.submit(
-        ScopeId::HOST,
         Arc::clone(&snapshot),
         crate::dns::projection::ProjectionObservation::Retain,
     );

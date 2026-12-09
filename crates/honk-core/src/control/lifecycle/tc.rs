@@ -158,7 +158,6 @@ impl ControlPlane {
                     self.drain_tracker.clone(),
                     self.native.clone(),
                     self.published.clone(),
-                    honk_datapath::ScopeId::HOST,
                 )?);
             }
             #[cfg(all(feature = "legacy-tc", target_os = "linux"))]

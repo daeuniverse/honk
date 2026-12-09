@@ -83,6 +83,10 @@ impl FlowIo {
         self
     }
 
+    pub(in crate::control) fn packet_scope(&self) -> &PacketScope {
+        &self.scope
+    }
+
     pub fn scope(&self) -> ScopeId {
         self.scope.scope()
     }
