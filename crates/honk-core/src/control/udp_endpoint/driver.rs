@@ -94,6 +94,15 @@ fn duplicate_send_error(error: &mut io::Error) -> io::Error {
     if is_auxiliary_retirement(error) {
         return io::Error::new(error.kind(), AuxiliaryBindingRetired);
     }
+    if let Some(local) = error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<LocalSendClosed>())
+    {
+        return io::Error::new(error.kind(), *local);
+    }
+    if let Some(errno) = error.raw_os_error() {
+        return io::Error::from_raw_os_error(errno);
+    }
     let kind = error.kind();
     let original = std::mem::replace(error, io::Error::from(io::ErrorKind::Other));
     let shared = honk_outbound::SharedError::new(original.into());
@@ -290,7 +299,11 @@ impl UdpDriverHandle {
             .take()
             .ok_or_else(|| io::Error::other("UDP endpoint driver first ack already consumed"))?
             .await
-            .map_err(|_| io::Error::other("UDP endpoint driver exited before first send"))?
+            .map_err(|_| {
+                io::Error::other(LocalSendClosed(
+                    "UDP endpoint driver exited before first send",
+                ))
+            })?
     }
 
     /// False means the auxiliary binding retired before the driver acknowledged the first flight.
@@ -302,7 +315,16 @@ impl UdpDriverHandle {
             Ok(()) => Ok(true),
             Err(error) if is_auxiliary_retirement(&error) => Ok(false),
             Err(error) => {
-                outbound.increment_errors();
+                use honk_outbound::proxy::{PacketErrorClass, packet_error_class};
+                if !matches!(
+                    packet_error_class(&error),
+                    PacketErrorClass::Rejected | PacketErrorClass::Congestion
+                ) && !error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<LocalSendClosed>())
+                {
+                    outbound.increment_errors();
+                }
                 Err(error)
             }
         }
@@ -964,7 +986,7 @@ pub(super) fn finish_attempt<T>(
     let result = if endpoint_retired && packet_binding_active(endpoint.packet_source()) {
         Err(PacketSendFailure::Transport(io::Error::new(
             io::ErrorKind::ConnectionAborted,
-            "UDP endpoint retired while sending",
+            LocalSendClosed("UDP endpoint retired while sending"),
         )))
     } else {
         match sent {

@@ -99,6 +99,26 @@ fn context_encoding_keeps_lengths_and_field_order() {
 }
 
 #[test]
+fn polling_context_changes_once_per_reason() {
+    let mut state = AdaptivePoll::new(
+        PollingPublication::new(&configuration(PollMode::Event)),
+        None,
+    );
+    assert!(std::mem::take(&mut state.metadata_dirty));
+    for (value, changed) in std::iter::once((Err("no_link"), true))
+        .chain(std::iter::repeat_n((Err("no_link"), false), 9))
+        .chain([
+            (Err("no_owner"), true),
+            (Ok("digest".into()), true),
+            (Err("no_owner"), true),
+        ])
+    {
+        state.context(value);
+        assert_eq!(std::mem::take(&mut state.metadata_dirty), changed);
+    }
+}
+
+#[test]
 fn event_and_unproven_embeddings_never_acquire_a_private_allowance() {
     let event = configuration(PollMode::Event);
     let publication = PollingPublication::new(&event);

@@ -597,6 +597,7 @@ async fn raw_udp53_dscp_change_cannot_reuse_the_previous_outbound() {
             mark: None,
         });
         let (plane, _health) = plane(config).await;
+        let stats = Arc::clone(&plane.stats);
         let budget = MemoryBudget::new(32 << 20);
         let (scope, scope_owner) = scope(&budget);
         let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 4)
@@ -629,6 +630,70 @@ async fn raw_udp53_dscp_change_cannot_reuse_the_previous_outbound() {
             .unwrap();
         assert_eq!(alpha.seen.recv().await.unwrap(), b"same-owner");
         reply(&scope, source, destination, b"same-owner").await;
+        let counts = stats.udp_snapshot();
+        assert_eq!(
+            (counts.endpoint_hits, counts.endpoint_misses),
+            (1, 1),
+            "raw :53 first lookup; mismatched route is neutral"
+        );
+        let ordinary: SocketAddr = "198.51.100.53:5353".parse().unwrap();
+        for data in [b"cold".as_slice(), b"warm"] {
+            endpoints
+                .receive(
+                    scope.scope(),
+                    &packet(source, ordinary, 0, data),
+                    Instant::now(),
+                )
+                .unwrap();
+            reply(&scope, source, ordinary, data).await;
+        }
+        let counts = stats.udp_snapshot();
+        assert_eq!((counts.endpoint_hits, counts.endpoint_misses), (2, 2));
+        let refused = endpoints
+            .queue_datagram(&scope, source, ordinary, 0, None, None, None, |_| None)
+            .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+        let counts = stats.udp_snapshot();
+        assert_eq!((counts.endpoint_hits, counts.endpoint_misses), (2, 2));
+        let slots = &endpoints.shared.udp_slots;
+        let held = slots
+            .clone()
+            .try_acquire_many_owned(slots.available_permits().try_into().unwrap())
+            .unwrap();
+        let cold = SocketAddr::new(ordinary.ip(), ordinary.port() + 1);
+        let queue = |dst| {
+            endpoints
+                .queue_datagram(&scope, source, dst, 0, None, None, None, |budget| {
+                    FundedDatagram::copy_from(b"q", budget)
+                })
+                .unwrap()
+        };
+        assert_eq!(queue(cold), (false, false));
+        drop(held);
+        let counts = stats.udp_snapshot();
+        assert_eq!((counts.endpoint_hits, counts.endpoint_misses), (2, 3));
+        let mut accepted = 0;
+        while queue(ordinary) == (true, true) {
+            accepted += 1;
+            assert!(accepted < 1024);
+        }
+        let full = stats.udp_snapshot();
+        assert!(accepted > 0);
+        assert_eq!(
+            (full.endpoint_hits, full.endpoint_misses, full.queue_full),
+            (3 + accepted, 3, counts.queue_full + 1)
+        );
+        endpoints.shared.udp_pool.close_packet_admission();
+        assert_eq!(queue(ordinary), (false, false));
+        let closed = stats.udp_snapshot();
+        assert_eq!(
+            (
+                closed.endpoint_hits,
+                closed.endpoint_misses,
+                closed.queue_closed
+            ),
+            (full.endpoint_hits, 3, full.queue_closed + 1)
+        );
         endpoints.shutdown().await.unwrap();
         owner.run().await.unwrap();
         alpha.close().await;
@@ -1049,6 +1114,8 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 stats.udp_snapshot().slow_permit_rejected,
                 u64::from(disposition == "quota")
             );
+            let counts = stats.udp_snapshot();
+            assert_eq!((counts.endpoint_hits, counts.endpoint_misses), (0, u64::from(matches!(disposition, "must" | "pname_raw"))));
             drop(held_queries);
             endpoints.shutdown().await.unwrap();
             owner.run().await.unwrap();

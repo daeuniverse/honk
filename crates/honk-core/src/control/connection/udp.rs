@@ -832,7 +832,6 @@ impl ControlPlaneHandle {
                 outcome(UdpTerminal::ReplySocketFailed);
                 self.stats
                     .record_udp_reply_ready_latency(reply_ready_started.elapsed());
-                outbound_tracker.increment_errors();
                 cancel_score();
                 return Err(error.into());
             }

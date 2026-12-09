@@ -539,6 +539,100 @@ async fn socks5_connect_reply_alone_neither_counts_as_payload_nor_warms_on_close
 }
 
 #[tokio::test]
+async fn worker_silent_client_retires_direct_and_remote_without_outbound_error()
+-> anyhow::Result<()> {
+    tokio::time::timeout(RELAY_WAIT * 3, async {
+        for (plain, path) in [
+            (true, Path::Single),
+            (false, Path::Single),
+            (false, Path::Custom),
+        ] {
+            let mut f = Fixture::new(plain, path).await?;
+            let mut connection = f.open().await?;
+            assert_eq!(
+                f.wire.attached(connection.source, f.destination),
+                path == Path::Single
+            );
+            let base = Instant::now() + Duration::from_millis(100);
+            for _ in 0..3 {
+                f.wire.pump_at(base, true)?;
+            }
+            assert_eq!(f.handle.stats.tcp_snapshot().active_flows, 1);
+            for (at, count) in [
+                (3599, 0),
+                (3600, 1),
+                (3615, 1),
+                (3630, 1),
+                (3645, 1),
+                (3660, 0),
+            ] {
+                assert_eq!(
+                    f.wire.pump_at(base + Duration::from_secs(at), false)?,
+                    count,
+                    "plain={plain} at {at}s"
+                );
+            }
+            while f.handle.stats.tcp_snapshot().active_flows != 0 {
+                f.wire.pump_at(base + Duration::from_secs(3660), true)?;
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(connection.peer.read(&mut [0]).await?, 0);
+            assert!(f.handle.connection_tracker.snapshot().is_empty());
+            let stats = f
+                .handle
+                .stats
+                .outbound_tracker(MEASURED_SELECTOR, crate::stats::OutboundKind::Group)
+                .snapshot();
+            assert_eq!(
+                (stats.total_conns, stats.active_conns, stats.errors),
+                (1, 0, 0)
+            );
+            f.finish().await?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn upstream_reset_before_socks_payload_counts_unless_original_generation_stopped()
+-> anyhow::Result<()> {
+    tokio::time::timeout(RELAY_WAIT * 2, async {
+        for shutdown in [false, true] {
+            let mut f = Fixture::new(true, Path::Single).await?;
+            let id = f.start_client().await?;
+            let (mut peer, _) = f.wire.driving(f.listener.accept()).await??;
+            f.wire
+                .driving(handshake(&mut peer, f.destination, None, false))
+                .await??;
+            f.until(|f| f.wire.driver.tun_direct_attached()).await?;
+            f.wire.client.tcp_shutdown(id).unwrap();
+            assert_eq!(f.wire.driving(peer.read(&mut [0])).await??, 0);
+            if shutdown {
+                f.handle
+                    .published
+                    .load()
+                    .runtime_registry
+                    .begin_retirement();
+            }
+            socket2::SockRef::from(&peer).set_linger(Some(Duration::ZERO))?;
+            drop(peer);
+            f.until(|f| f.handle.connection_tracker.snapshot().is_empty())
+                .await?;
+            let stats = f
+                .handle
+                .stats
+                .outbound_tracker(MEASURED_SELECTOR, crate::stats::OutboundKind::Group)
+                .snapshot();
+            assert_eq!((stats.rx_bytes, stats.errors), (0, u32::from(!shutdown)));
+            f.finish().await?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn cancelled_reset_and_failed_socks5_do_not_warm_the_target() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(12), async {
         for (cancel, failed_handshake) in [(false, false), (true, false), (false, true)] {
@@ -593,6 +687,7 @@ async fn cancelled_reset_and_failed_socks5_do_not_warm_the_target() -> anyhow::R
                         .expect("live packet controller");
                     f.until(|f| !f.wire.driver.tun_direct_attached()).await?;
                     assert_eq!(f.handle.connection_tracker.snapshot().len(), 1);
+                    assert_eq!(f.handle.stats.tcp_snapshot().active_flows, 1);
                     f.wire.held.take().unwrap().release();
                     assert_eq!(f.wire.driving(close.wait()).await?, CloseOutcome::Closed);
                     assert!(matches!(
@@ -617,7 +712,7 @@ async fn cancelled_reset_and_failed_socks5_do_not_warm_the_target() -> anyhow::R
                             .outbound_tracker(MEASURED_SELECTOR, crate::stats::OutboundKind::Group)
                             .snapshot()
                             .errors,
-                        1
+                        0
                     );
                 }
             }

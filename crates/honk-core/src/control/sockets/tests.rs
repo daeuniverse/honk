@@ -831,10 +831,13 @@ fn accepted_client_sockets_detect_a_vanished_peer() {
 
     let socket = socket2::SockRef::from(&accepted);
     assert!(socket.keepalive().unwrap(), "probes must be enabled");
-    let silence = socket.tcp_keepalive_time().unwrap()
-        + socket.tcp_keepalive_interval().unwrap() * socket.tcp_keepalive_retries().unwrap();
-    assert!(
-        silence <= std::time::Duration::from_secs(2 * 3600),
-        "a dead peer must be detected within 2 hours, got {silence:?}"
+    assert_eq!(
+        socket.tcp_keepalive_time().unwrap(),
+        Duration::from_secs(3600)
     );
+    assert_eq!(
+        socket.tcp_keepalive_interval().unwrap(),
+        Duration::from_secs(15)
+    );
+    assert_eq!(socket.tcp_keepalive_retries().unwrap(), 4);
 }

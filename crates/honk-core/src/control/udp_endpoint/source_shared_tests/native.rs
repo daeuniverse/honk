@@ -108,6 +108,29 @@ impl Wire {
 }
 
 #[tokio::test]
+async fn last_sender_includes_native_batch() {
+    let w = Wire::new(None).await;
+    let (c, group) = w.f.install_group(2, "group-c").await;
+    assert_eq!(w.next().await.1, b"first");
+    let node = &w.f.node.name;
+    let foreign = w.f.target(3);
+    w.f.enqueue(w.f.client(), w.f.target(0), b"native");
+    assert_eq!(w.next().await.1, b"native");
+    w.return_packets(&[(foreign, 1)]);
+    assert_eq!(received(&w.f.client).await, (vec![1], foreign));
+    assert_eq!(group.snapshot().rx_bytes, 0);
+    assert_eq!(w.f.stats.snapshot()[node].rx_bytes, 1);
+    w.f.enqueue(w.f.client(), w.f.target(2), b"next");
+    assert_eq!(w.next().await.1, b"next");
+    w.return_packets(&[(foreign, 2)]);
+    assert_eq!(received(&w.f.client).await, (vec![2], foreign));
+    assert_eq!(group.snapshot().rx_bytes, 1);
+    assert_eq!(w.f.stats.snapshot()[node].rx_bytes, 1);
+    drop((w.a, w.b, w.owner, w.control, c));
+    w.f.shutdown().await;
+}
+
+#[tokio::test]
 async fn native_ready_prefix_has_no_replay_and_keeps_the_unsubmitted_tail() {
     let w = Wire::new(None).await;
     let port = w.f.target(0).port();

@@ -127,11 +127,9 @@ fn build_tproxy_tcp(addr: SocketAddr, transparent: bool) -> io::Result<std::net:
 }
 
 // A dead client is reaped after IDLE + INTERVAL * RETRIES = about an hour of silence.
-const CLIENT_KEEPALIVE_IDLE: Duration = Duration::from_secs(3600);
-#[cfg(target_os = "linux")]
-const CLIENT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
-#[cfg(target_os = "linux")]
-const CLIENT_KEEPALIVE_RETRIES: u32 = 4;
+pub(in crate::control) const CLIENT_KEEPALIVE_IDLE: Duration = Duration::from_secs(3600);
+pub(in crate::control) const CLIENT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub(in crate::control) const CLIENT_KEEPALIVE_RETRIES: u8 = 4;
 
 /// Accepted sockets inherit these. A client that vanishes without FIN/RST
 /// otherwise pins its relay and both sockets until the upstream closes; a
@@ -141,7 +139,7 @@ fn set_client_keepalive(socket: &Socket) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let keepalive = keepalive
         .with_interval(CLIENT_KEEPALIVE_INTERVAL)
-        .with_retries(CLIENT_KEEPALIVE_RETRIES);
+        .with_retries(u32::from(CLIENT_KEEPALIVE_RETRIES));
     socket.set_tcp_keepalive(&keepalive)
 }
 

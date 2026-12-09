@@ -425,10 +425,12 @@ impl AdaptivePoll {
                 }
             }
             Err(reason) => {
-                self.context_sha256 = None;
-                self.context_error = Some(reason);
-                self.metadata_dirty = true;
-                self.reset();
+                if self.context_sha256.is_some() || self.context_error != Some(reason) {
+                    self.context_sha256 = None;
+                    self.context_error = Some(reason);
+                    self.metadata_dirty = true;
+                    self.reset();
+                }
             }
         }
     }

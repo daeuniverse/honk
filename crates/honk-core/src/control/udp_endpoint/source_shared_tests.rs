@@ -16,6 +16,7 @@ use honk_outbound::proxy::{MultiTargetTransport, PacketTransport, PreparedUdpTra
 use honk_outbound::runtime::{NodeRuntime, OutboundRuntimeRegistry};
 use std::sync::Weak;
 
+mod attribution;
 mod composed;
 mod native;
 
@@ -316,7 +317,6 @@ impl Fixture {
             alive_set: Arc::clone(&self.alive),
             stats: Arc::clone(&self.stats),
             node_id: self.node.id,
-            node_name: self.node.name.clone(),
             health_family: self.family,
             evidence: None,
         }

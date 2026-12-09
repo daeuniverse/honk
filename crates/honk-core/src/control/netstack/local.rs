@@ -164,6 +164,7 @@ pub(super) enum LocalTurn {
 
 pub(crate) struct LocalOwner {
     pub(super) inner: Inner,
+    tcp_capacity_saturated: AtomicBool,
     pub(super) turn: LocalTurn,
     generated_udp: bool,
     direct: DirectReactor,
@@ -651,6 +652,7 @@ impl PacketDriver {
         ));
         self.local = Some(Box::new(LocalOwner {
             inner,
+            tcp_capacity_saturated: AtomicBool::new(false),
             turn: LocalTurn::Idle,
             generated_udp: false,
             direct,
@@ -1020,6 +1022,12 @@ impl PacketScope {
 }
 
 impl PacketDriver {
+    pub(in crate::control) fn local_accept_saturation(&self) -> Option<&AtomicBool> {
+        self.local
+            .as_ref()
+            .map(|owner| &owner.tcp_capacity_saturated)
+    }
+
     pub(crate) fn has_pending_accept_local(&self) -> bool {
         self.local.as_ref().is_some_and(|owner| {
             !owner.inner.custody.closing

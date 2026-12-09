@@ -22,6 +22,7 @@ use honk_outbound::runtime::{NodeRuntime, OutboundRuntimeRegistry};
 use honk_outbound::{AmbiguousKind, FaultOrigin, FaultPhase};
 
 const MAX_RETIRED_REPLY_PEERS: usize = 64;
+const MAX_ACTIVE_TRACKERS: usize = 16;
 const NO_REPLY_TIMEOUT: FaultOrigin = FaultOrigin::Ambiguous {
     phase: FaultPhase::PostSetupNoReply,
     kind: AmbiguousKind::Timeout,
@@ -94,10 +95,18 @@ pub(super) enum SourceRetirement {
     Failure(ScoreOutcome, DialFailureScope),
 }
 
+enum BindingTracker {
+    Tracked,
+    Overflow,
+}
+
 struct SourceState {
     retirement: Option<SourceRetirement>,
     attachments: usize,
     bindings: usize,
+    active_trackers: Vec<(Arc<OutboundTracker>, usize)>,
+    overflow_trackers: usize,
+    last_sender_tracker: Option<Arc<OutboundTracker>>,
     active_sender: u64,
     intentional_sender: u64,
     retired_reply_peers: std::collections::VecDeque<SocketAddr>,
@@ -108,6 +117,73 @@ struct SourceState {
 }
 
 impl SourceState {
+    fn track(&mut self, tracker: &Arc<OutboundTracker>) -> BindingTracker {
+        if let Some((_, count)) = self
+            .active_trackers
+            .iter_mut()
+            .find(|(active, _)| Arc::ptr_eq(active, tracker))
+        {
+            *count += 1;
+        } else if self.active_trackers.len() < MAX_ACTIVE_TRACKERS {
+            self.active_trackers.push((Arc::clone(tracker), 1));
+        } else {
+            self.overflow_trackers += 1;
+            return BindingTracker::Overflow;
+        }
+        if self.overflow_trackers == 0 {
+            self.note_sender(tracker);
+        }
+        BindingTracker::Tracked
+    }
+
+    fn note_sender(&mut self, tracker: &Arc<OutboundTracker>) {
+        if self
+            .last_sender_tracker
+            .as_ref()
+            .is_none_or(|last| !Arc::ptr_eq(last, tracker))
+        {
+            self.last_sender_tracker = Some(Arc::clone(tracker));
+        }
+    }
+
+    fn untrack(&mut self, tracker: &Arc<OutboundTracker>, binding: BindingTracker) {
+        match binding {
+            BindingTracker::Overflow => self.overflow_trackers -= 1,
+            BindingTracker::Tracked => {
+                let index = self
+                    .active_trackers
+                    .iter()
+                    .position(|(active, _)| Arc::ptr_eq(active, tracker))
+                    .expect("committed tracker");
+                self.active_trackers[index].1 -= 1;
+                if self.active_trackers[index].1 == 0 {
+                    self.active_trackers.remove(index);
+                    if self
+                        .last_sender_tracker
+                        .as_ref()
+                        .is_some_and(|last| Arc::ptr_eq(last, tracker))
+                    {
+                        self.last_sender_tracker = self
+                            .active_trackers
+                            .first()
+                            .map(|(active, _)| Arc::clone(active));
+                    }
+                }
+            }
+        }
+    }
+
+    fn foreign_tracker(&self) -> Option<&OutboundTracker> {
+        if self.overflow_trackers != 0 {
+            return None;
+        }
+        match self.active_trackers.as_slice() {
+            [] => None,
+            [(only, _)] => Some(only),
+            _ => self.last_sender_tracker.as_deref(),
+        }
+    }
+
     fn mark_intentional_sender(&mut self, view: u64) {
         if self.active_sender == view {
             self.intentional_sender = view;
@@ -147,7 +223,6 @@ pub(super) struct SourceOwner {
     node_id: uuid::Uuid,
     health_family: honk_outbound::alive::IpVersion,
     evidence: Option<Arc<UdpTrafficEvidence>>,
-    node_tracker: Arc<OutboundTracker>,
     stats: Arc<StatsManager>,
     _source_permit: OwnedSemaphorePermit,
     #[cfg(test)]
@@ -192,7 +267,6 @@ impl SourceOwner {
         alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
         node_id: uuid::Uuid,
         health_family: honk_outbound::alive::IpVersion,
-        node_tracker: Arc<OutboundTracker>,
         stats: Arc<StatsManager>,
         source_permit: OwnedSemaphorePermit,
         packet_source: Option<SourceWork>,
@@ -204,6 +278,7 @@ impl SourceOwner {
                     .reserve(
                         size_of::<Self>()
                             + 2 * size_of::<usize>()
+                            + MAX_ACTIVE_TRACKERS * size_of::<(Arc<OutboundTracker>, usize)>()
                             + 2 * MAX_RETIRED_REPLY_PEERS * size_of::<SocketAddr>(),
                     )
                     .ok_or(honk_outbound::proxy::PacketRejection::Capacity)?,
@@ -220,6 +295,9 @@ impl SourceOwner {
                 retirement: None,
                 attachments: 1,
                 bindings: 0,
+                active_trackers: Vec::with_capacity(MAX_ACTIVE_TRACKERS),
+                overflow_trackers: 0,
+                last_sender_tracker: None,
                 active_sender: 0,
                 intentional_sender: 0,
                 retired_reply_peers: std::collections::VecDeque::new(),
@@ -241,7 +319,6 @@ impl SourceOwner {
             node_id,
             health_family,
             evidence,
-            node_tracker,
             stats,
             _source_permit: source_permit,
             #[cfg(test)]
@@ -267,11 +344,15 @@ impl SourceOwner {
         })
     }
 
-    fn commit_attachment(&self, target: SocketAddr) -> bool {
+    fn commit_attachment(
+        &self,
+        target: SocketAddr,
+        tracker: &Arc<OutboundTracker>,
+    ) -> Option<BindingTracker> {
         let target = normalize_socket_addr(target);
         let mut state = self.state.lock();
         if state.retirement.is_some() || state.active_foreign_reply == Some(target) {
-            return false;
+            return None;
         }
         debug_assert_ne!(state.attachments, 0);
         state.attachments -= 1;
@@ -281,7 +362,7 @@ impl SourceOwner {
             .expect("source binding count overflow");
         state.retired_reply_peers.retain(|peer| *peer != target);
         state.retained_endpoint_permit = None;
-        true
+        Some(state.track(tracker))
     }
 
     fn drop_attachment(&self) {
@@ -301,27 +382,20 @@ impl SourceOwner {
         }
     }
 
-    fn release_binding(&self, endpoint_permit: OwnedSemaphorePermit) {
-        let retire = {
-            let mut state = self.state.lock();
-            debug_assert_ne!(state.bindings, 0);
-            state.bindings -= 1;
-            let retire =
-                state.retirement.is_none() && state.bindings == 0 && state.attachments == 0;
-            if retire {
-                state.retirement = Some(SourceRetirement::Neutral(ScoreOutcome::Cancelled));
-            }
-            // Covers the source's descriptors while no view is bound, including a
-            // pending attachment that may still be cancelled: the next bound view
-            // brings its own permit.
-            if state.bindings == 0 {
-                state.retained_endpoint_permit = Some(endpoint_permit);
-            }
-            retire
-        };
+    fn release_binding(state: &mut SourceState, endpoint_permit: OwnedSemaphorePermit) -> bool {
+        debug_assert_ne!(state.bindings, 0);
+        state.bindings -= 1;
+        let retire = state.retirement.is_none() && state.bindings == 0 && state.attachments == 0;
         if retire {
-            self.signal_retiring();
+            state.retirement = Some(SourceRetirement::Neutral(ScoreOutcome::Cancelled));
         }
+        // Covers the source's descriptors while no view is bound, including a
+        // pending attachment that may still be cancelled: the next bound view
+        // brings its own permit.
+        if state.bindings == 0 {
+            state.retained_endpoint_permit = Some(endpoint_permit);
+        }
+        retire
     }
 
     fn signal_retiring(&self) {
@@ -376,11 +450,6 @@ impl SourceOwner {
         if !self.receive_started.swap(true, Ordering::AcqRel) {
             self.receive_notify.notify_waiters();
         }
-    }
-
-    fn note_sent(&self) {
-        self.sent.store(true, Ordering::Release);
-        self.uplink_stall.admitted();
     }
 
     pub(super) fn fail(&self, error: &io::Error) {
@@ -508,12 +577,14 @@ pub(in crate::control) struct SourceAttachment {
 }
 
 impl SourceAttachment {
-    fn commit(&mut self, target: SocketAddr) -> bool {
-        if self.committed || !self.owner.commit_attachment(target) {
-            return false;
-        }
+    fn commit(
+        &mut self,
+        target: SocketAddr,
+        tracker: &Arc<OutboundTracker>,
+    ) -> Option<BindingTracker> {
+        let binding = self.owner.commit_attachment(target, tracker)?;
         self.committed = true;
-        true
+        Some(binding)
     }
 
     #[cfg(test)]
@@ -544,7 +615,7 @@ pub(super) struct SourceEndpoint {
 struct SourceEndpointBinding {
     attachment: Option<SourceAttachment>,
     retirement: Option<SourceRetirement>,
-    endpoint_permit: Option<OwnedSemaphorePermit>,
+    endpoint_permit: Option<(OwnedSemaphorePermit, BindingTracker)>,
 }
 
 impl SourceEndpoint {
@@ -609,34 +680,41 @@ impl SourceEndpoint {
         let Some(attachment) = binding.attachment.as_mut() else {
             return false;
         };
-        if !attachment.commit(self.target) {
+        let Some(tracker) = attachment.commit(self.target, &self.flow_tracker) else {
             return false;
-        }
+        };
         binding.attachment.take();
-        binding.endpoint_permit = Some(endpoint_permit);
+        binding.endpoint_permit = Some((endpoint_permit, tracker));
         true
     }
 
     /// `fence_peer` drops the target's later replies instead of delivering them
     /// as foreign: set for an explicit close, not for idle expiry or failure.
     pub(super) fn retire(&self, dead: &AtomicBool, fence_peer: bool) {
+        self.release(Some(dead), fence_peer);
+    }
+
+    fn release(&self, dead: Option<&AtomicBool>, fence_peer: bool) {
         let mut binding = self.binding.lock();
         binding.attachment.take();
-        {
-            let mut state = self.owner.state.lock();
-            if fence_peer && matches!(self.owner.scope.reply, ReplyProjection::ActualPeer) {
-                state.note_retired_peer(normalize_socket_addr(self.target));
-            }
-            if binding.endpoint_permit.is_some() {
-                state.mark_intentional_sender(self.view);
-                binding.retirement = state.retirement;
-            }
-            // Publish intent before a sender can observe retirement and drop its send.
-            self.retired.store(true, Ordering::Release);
+        let mut state = self.owner.state.lock();
+        if fence_peer && matches!(self.owner.scope.reply, ReplyProjection::ActualPeer) {
+            state.note_retired_peer(normalize_socket_addr(self.target));
+        }
+        // Publish intent before a sender can observe retirement and drop its send.
+        self.retired.store(true, Ordering::Release);
+        if let Some(dead) = dead {
             dead.store(true, Ordering::Release);
         }
-        if let Some(permit) = binding.endpoint_permit.take() {
-            self.owner.release_binding(permit);
+        if let Some((permit, tracker)) = binding.endpoint_permit.take() {
+            state.mark_intentional_sender(self.view);
+            binding.retirement = state.retirement;
+            state.untrack(&self.flow_tracker, tracker);
+            let retire = SourceOwner::release_binding(&mut state, permit);
+            drop(state);
+            if retire {
+                self.owner.signal_retiring();
+            }
         }
     }
 
@@ -660,6 +738,15 @@ impl SourceEndpoint {
     }
     pub(super) async fn lock_sender(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.owner.send_gate.lock().await
+    }
+
+    fn note_sent(&self) {
+        let binding = self.binding.lock();
+        if matches!(binding.endpoint_permit, Some((_, BindingTracker::Tracked))) {
+            self.owner.state.lock().note_sender(&self.flow_tracker);
+        }
+        self.owner.sent.store(true, Ordering::Release);
+        self.owner.uplink_stall.admitted();
     }
 
     pub(super) async fn send<'a>(
@@ -743,7 +830,7 @@ impl SourceEndpoint {
         };
         if result.is_ok() {
             active.clear_intent = true;
-            self.owner.note_sent();
+            self.note_sent();
         } else if let Err(error) = &result {
             active.clear_intent = !self.owner.handle_transport_error(error);
         }
@@ -798,12 +885,7 @@ impl Drop for ActiveSourceSend<'_> {
 
 impl Drop for SourceEndpoint {
     fn drop(&mut self) {
-        let binding = self.binding.get_mut();
-        binding.attachment.take();
-        if let Some(permit) = binding.endpoint_permit.take() {
-            self.owner.state.lock().mark_intentional_sender(self.view);
-            self.owner.release_binding(permit);
-        }
+        self.release(None, false);
     }
 }
 
@@ -1039,7 +1121,6 @@ impl UdpEndpointPool {
                 alive_set,
                 stats,
                 node_id: runtime.node.id,
-                node_name: runtime.node.name.clone(),
                 health_family,
                 evidence: None,
             });

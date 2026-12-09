@@ -96,7 +96,7 @@ impl<'a> SourceBurst<'a> {
             (1..=len).contains(&n),
             "native send returned an invalid prefix"
         );
-        self.view.owner.note_sent();
+        self.view.note_sent();
         Poll::Ready(Ok(Submitted::Sent(n, started)))
     }
     async fn attempt(

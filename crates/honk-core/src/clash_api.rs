@@ -360,7 +360,7 @@ async fn get_configs(State(s): State<Arc<ClashState>>) -> Json<serde_json::Value
         "socks-port": 0,
         "mixed-port": 0,
         "allow-lan": false,
-        "ipv6": tun.is_some_and(|tun| tun.address6.is_some()),
+        "ipv6": tun.is_none_or(|tun| tun.address6.is_some()),
         "bind-address": "*",
         "log-level": config.global.log_level,
         "tun": tun_config,

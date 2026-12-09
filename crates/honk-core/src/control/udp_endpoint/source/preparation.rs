@@ -15,7 +15,6 @@ pub(in crate::control) enum SourcePreparation {
         alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
         stats: Arc<StatsManager>,
         node_id: uuid::Uuid,
-        node_name: String,
         health_family: honk_outbound::alive::IpVersion,
         evidence: Option<Arc<UdpTrafficEvidence>>,
     },
@@ -64,7 +63,6 @@ impl SourcePreparation {
                 alive_set,
                 stats,
                 node_id,
-                node_name,
                 health_family,
                 evidence,
             } => {
@@ -137,10 +135,6 @@ impl SourcePreparation {
                                     alive_set,
                                     node_id,
                                     health_family,
-                                    stats.outbound_tracker(
-                                        &node_name,
-                                        crate::stats::OutboundKind::Node,
-                                    ),
                                     stats,
                                     source_permit,
                                     packet_source,

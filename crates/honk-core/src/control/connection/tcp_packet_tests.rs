@@ -214,6 +214,139 @@ impl Wire {
     }
 }
 
+fn probe_sequence(output: &OutputLease) -> u32 {
+    use honk_netstack::wire::{parse_ip, tcp};
+    let packet = output.packet();
+    let segment = &packet[parse_ip(packet).unwrap().payload];
+    let (header, len) = tcp::parse(segment).unwrap();
+    assert_eq!((header.flags, segment.len()), (tcp::ACK, len));
+    header.seq
+}
+
+#[tokio::test]
+async fn silent_packet_client_times_out_without_outbound_fault() -> anyhow::Result<()> {
+    tokio::time::timeout(RELAY_WAIT, async {
+        for (relay, answer) in [(false, false), (false, true), (true, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let (mut wire, flow) = Wire::connect(listener.local_addr()?)?;
+            let mut reader = Some(flow);
+            let mut config = config();
+            select_leaf(&mut config, honk_config::config::DIRECT_NODE_ID);
+            let plane = plane(config)?;
+            let outbound = plane
+                .stats
+                .outbound_tracker(MEASURED_SELECTOR, crate::stats::OutboundKind::Group);
+            let serving = if relay {
+                let handle = plane.spawn_handle();
+                let flow = reader.take().unwrap();
+                let task =
+                    tokio::spawn(async move { handle.serve_packet_connection(flow, None).await });
+                let (peer, _) = listener.accept().await?;
+                while outbound.snapshot().active_conns != 1 {
+                    tokio::task::yield_now().await;
+                }
+                Some((task, peer))
+            } else {
+                None
+            };
+            let base = wire.now;
+            let mut previous = None;
+            let mut sample = |wire: &mut Wire, at, respond| {
+                wire.now = base + Duration::from_secs(at);
+                wire.scope.drive(wire.now);
+                let mut count = 0;
+                while let Poll::Ready(Some(output)) = wire
+                    .scope
+                    .poll_output(&mut Context::from_waker(futures::task::noop_waker_ref()))
+                {
+                    let seq = probe_sequence(&output);
+                    assert_eq!(*previous.get_or_insert(seq), seq);
+                    if respond {
+                        let _ = wire.client.receive(wire.now, output.packet());
+                    }
+                    output.release();
+                    count += 1;
+                }
+                if respond {
+                    wire.pump();
+                }
+                count
+            };
+            assert_eq!(sample(&mut wire, 3599, false), 0);
+            assert_eq!(
+                sample(&mut wire, 3600, answer),
+                1,
+                "first silent-client probe"
+            );
+            let reset = if answer { 3600 } else { 0 };
+            if answer {
+                for at in [3615, 3630, 3645, 3660, 7199] {
+                    assert_eq!(sample(&mut wire, at, false), 0);
+                }
+                assert_eq!(sample(&mut wire, 7200, false), 1);
+            }
+            for at in [3615, 3630, 3645] {
+                assert_eq!(sample(&mut wire, reset + at, false), 1);
+            }
+            assert_eq!(sample(&mut wire, reset + 3660, false), 0);
+            if let Some(mut reader) = reader {
+                let error = reader.read_u8().await.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                assert_eq!(
+                    error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<StreamError>()),
+                    Some(&StreamError::TimedOut)
+                );
+                drop(reader);
+            }
+            if let Some((serving, mut peer)) = serving {
+                wire.until(|_| serving.is_finished()).await?;
+                serving.await??;
+                assert_eq!(peer.read(&mut [0]).await?, 0);
+                let stats = outbound.snapshot();
+                assert_eq!(
+                    (stats.total_conns, stats.active_conns, stats.errors),
+                    (1, 0, 0)
+                );
+            }
+            wire.finish().await;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[test]
+fn relay_errors_distinguish_reply_shutdown_and_remote_timeout() {
+    use io::ErrorKind::*;
+    let stats = StatsManager::new();
+    for (kind, replied, shutdown, expected) in [
+        (ConnectionReset, false, false, 1),
+        (ConnectionReset, true, false, 0),
+        (BrokenPipe, true, false, 0),
+        (UnexpectedEof, true, false, 0),
+        (NotConnected, true, false, 0),
+        (TimedOut, true, false, 1),
+        (ConnectionAborted, true, false, 1),
+        (ConnectionReset, false, true, 0),
+    ] {
+        let key = format!("{kind:?}/{replied}/{shutdown}");
+        let tracker = stats.outbound_tracker(&key, crate::stats::OutboundKind::Group);
+        if should_record_outbound_relay_error(&io::Error::from(kind).into(), shutdown, replied) {
+            stats.record_error(&key, crate::stats::OutboundKind::Group);
+        }
+        assert_eq!(tracker.snapshot().errors, expected, "{key}");
+    }
+    for error in [
+        anyhow::Error::new(io::Error::from(TimedOut)).context(relay::ClientIoError),
+        honk_outbound::proxy::PacketRejection::Capacity.into(),
+        honk_outbound::proxy::PacketRejection::Cancelled.into(),
+    ] {
+        assert!(!should_record_outbound_relay_error(&error, false, false));
+    }
+}
+
 const RELAY_WAIT: Duration = Duration::from_secs(5);
 const MEASURED_SELECTOR: &str = "measured_direct";
 const RELAY_MEMORY: usize = crate::relay::COPY_BUFFER_MEMORY + crate::sniffing::SNIFF_MEMORY;
@@ -648,11 +781,7 @@ fn owned_packet_direct_completed_reset_survives_logical_abort() -> anyhow::Resul
     shared.block_on(async {
         tokio::time::timeout(RELAY_WAIT, &mut serving).await??;
         drop(serving);
-        assert_eq!(
-            outbound.snapshot().errors,
-            1,
-            "completed owner reset must count once"
-        );
+        assert_eq!(outbound.snapshot().errors, 0, "peer reset after a reply");
         wire.pump();
         assert_eq!(outbound.snapshot().active_conns, 1);
         {
@@ -670,7 +799,7 @@ fn owned_packet_direct_completed_reset_survives_logical_abort() -> anyhow::Resul
         let stats = outbound.snapshot();
         assert_eq!(
             (stats.total_conns, stats.active_conns, stats.errors),
-            (1, 0, 1)
+            (1, 0, 0)
         );
         assert_eq!((stats.tx_bytes, stats.rx_bytes), (1, 1));
         Ok(())
@@ -975,6 +1104,97 @@ async fn packet_tcp_refuses_reserved_mark_before_legacy_socket_dial() -> anyhow:
     );
     wire.finish().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn upstream_read_deadline_after_payload_counts_as_an_outbound_error() -> anyhow::Result<()> {
+    use crate::proxy::{ProtocolEntry, ProxyStream, TcpOutbound};
+    use std::pin::Pin;
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    #[derive(Debug)]
+    struct IdleReader {
+        upstream: tokio::net::tcp::OwnedReadHalf,
+        deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    }
+    impl AsyncRead for IdleReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match Pin::new(&mut self.upstream).poll_read(cx, buf) {
+                Poll::Ready(Ok(())) => {
+                    self.deadline = Some(Box::pin(tokio::time::sleep(Duration::from_millis(100))));
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Pending
+                    if self
+                        .deadline
+                        .as_mut()
+                        .is_some_and(|d| d.as_mut().poll(cx).is_ready()) =>
+                {
+                    Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
+                }
+                result => result,
+            }
+        }
+    }
+    struct TimedUpstream;
+    #[async_trait::async_trait]
+    impl TcpOutbound for TimedUpstream {
+        async fn dial(
+            &self,
+            _: &Node,
+            dst: SocketAddr,
+            domain: Option<&str>,
+            _: Duration,
+        ) -> anyhow::Result<ProxyStream> {
+            let (upstream, writer) = TcpStream::connect(dst).await?.into_split();
+            Ok(ProxyStream::new(
+                Box::new(tokio::io::join(
+                    IdleReader {
+                        upstream,
+                        deadline: None,
+                    },
+                    writer,
+                )),
+                dst,
+                domain,
+            ))
+        }
+    }
+    tokio::time::timeout(RELAY_WAIT, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let dst = listener.local_addr()?;
+        let node = canonical_socks5("timed", "127.0.0.1", dst.port(), None);
+        let mut config = config();
+        select_leaf(&mut config, node.id);
+        config.nodes.push(node);
+        let mut registry = ProxyRegistry::new();
+        registry.register(ProtocolEntry::new(
+            NodeProtocol::Socks5,
+            Arc::new(TimedUpstream),
+        ));
+        let plane = plane_with_registry(config, registry)?;
+        let handle = plane.spawn_handle();
+        let tracker = handle
+            .stats
+            .outbound_tracker(MEASURED_SELECTOR, crate::stats::OutboundKind::Group);
+        let (mut wire, flow) = Wire::connect(dst)?;
+        let task = tokio::spawn(async move { handle.serve_packet_connection(flow, None).await });
+        let (mut peer, _) = listener.accept().await?;
+        peer.write_all(b"y").await?;
+        wire.until(|wire| wire.received == b"y").await?;
+        wire.client.tcp_shutdown(wire.id).unwrap();
+        wire.until(|_| task.is_finished()).await?;
+        task.await??;
+        let stats = tracker.snapshot();
+        assert_eq!((stats.rx_bytes, stats.errors), (1, 1));
+        wire.finish().await;
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test]

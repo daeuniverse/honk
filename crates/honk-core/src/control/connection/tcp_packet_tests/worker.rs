@@ -70,12 +70,16 @@ impl WorkerWire {
     }
 
     fn pump(&mut self) -> anyhow::Result<()> {
-        let now = Instant::now();
+        self.pump_at(Instant::now(), true).map(drop)
+    }
+
+    fn pump_at(&mut self, now: Instant, respond: bool) -> anyhow::Result<usize> {
+        let mut probes = 0;
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         if self.endpoints.is_closing() {
             self.driver.close_tun_direct();
             self.driver.service_closing(&mut cx, now);
-            return Ok(());
+            return Ok(0);
         }
         let scope = self.driver.scope();
         let path = ReturnPath {
@@ -113,7 +117,12 @@ impl WorkerWire {
                 self.driver.poll_outputs_class(&mut cx, class, &mut batch)
             {
                 let output = batch[0].take().unwrap();
-                let _ = self.client.receive(now, output.packet());
+                if respond {
+                    let _ = self.client.receive(now, output.packet());
+                } else {
+                    probe_sequence(&output);
+                    probes += 1;
+                }
                 if self.hold_bulk && class == TxClass::Bulk {
                     self.hold_bulk = false;
                     self.held = Some(output);
@@ -123,7 +132,7 @@ impl WorkerWire {
             }
         }
         while self.client.poll_event().is_some() {}
-        Ok(())
+        Ok(probes)
     }
 
     async fn driving<T>(&mut self, future: impl Future<Output = T>) -> anyhow::Result<T> {
@@ -329,6 +338,7 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
         }
     }
     assert_eq!(&received, b"r");
+    assert_eq!(handle.stats.tcp_snapshot().active_flows, 1);
     assert_eq!(wire.attached(source, destination), direct_attached);
     let tracker = handle
         .stats
@@ -352,6 +362,7 @@ async fn worker_route(route: WorkerRoute<'_>, plain: bool, prefix: &[u8]) -> any
     wire.endpoints.close();
     wire.driving(owner.run()).await??;
     assert!(handle.connection_tracker.snapshot().is_empty());
+    assert_eq!(handle.stats.tcp_snapshot().active_flows, 0);
     {
         let detail = native.flows.test_detail(&flow_id);
         assert_eq!(

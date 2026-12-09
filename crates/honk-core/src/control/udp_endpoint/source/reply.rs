@@ -631,7 +631,9 @@ pub(super) async fn deliver_source_reply_batch(
             let disposition = send_reply(&socket, data, owner.scope.client).await;
             match disposition {
                 SourceReplyDisposition::Delivered => {
-                    owner.node_tracker.add_bytes(0, data.len() as u64);
+                    if let Some(tracker) = owner.state.lock().foreign_tracker() {
+                        tracker.add_bytes(0, data.len() as u64);
+                    }
                 }
                 SourceReplyDisposition::Observed => debug!("UDP foreign reply delivery failed"),
                 _ => {}

@@ -375,6 +375,10 @@ TUN smoke 通过原始客户端 socket 成功 `SHUT_WR`、完整保留尾部的�
 
 `Keepalive { idle, interval, probes }` 通过 `AcceptOpts::keepalive` 按流设置，默认关闭；主动打开的流没有相应 API。它在握手完成时启动。对端每一个被接受的段都会重启空闲计时和探测计数。静默 `idle` 之后，栈每隔 `interval` 发送一个序号为 `snd_una - 1` 的空 ACK；连续 `probes`（至少 1）个探测无应答、并再过一个 `interval` 之后，流以 `TimedOut` 失败。它在 `SYN_RECEIVED`、`TIME_WAIT`、`CLOSED` 状态下不启用，失败或 abort 后停止。
 
+库的 `AcceptOpts::default()` 不启用保活。守护进程接受透明 XDP/TUN 连接时使用与 Linux TPROXY 相同的设置：客户端静默 3600 秒后开始探测，每 15 秒一次，共 4 次。若均无应答且定时器按时运行，连接在第 3660 秒超时。这是客户端超时，不计为出站错误。
+
+`tcp.activeFlows` 从中继成功准入计到退休。每个有待接受连接的队列在一次持续饱和期间只计一次容量拒绝，不按包累加。Packet UDP 只在首次查找端点时记录命中或未命中，端点已关闭或身份不符均不计。共享 UDP 源成功投递陌生对端的回包后，只给最近发送的活跃路由记一次下行；超过 16 个不同的路由计数器时仍然投递，但不分摊该字节数，直到溢出的绑定退出。收到业务回复后的连接重置不计出站错误；首个回复前的重置和真实上游超时仍计错。
+
 ### 校验和信任
 
 `receive(now, packet)` 在所有模式下都是仅验证的入口。`receive_reported` 只在 `Mode::Transparent` 下接受拥有本地设备的 driver 提供的 `RxMeta { csum, gso }`。在 `Mode::Endpoint` 下，`RxMeta::VERIFY` 以外的元数据在处理报文之前就以 `Unsupported` 丢弃：WireGuard 无法选择受信任的校验和或 super-packet，因为它的内层包来自网络。

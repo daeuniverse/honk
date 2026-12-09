@@ -655,7 +655,7 @@ async fn a_reset_after_a_routed_reply_does_not_invalidate_the_selected_leaf() ->
             bridge.await??;
             assert_eq!(*land.requests.lock(), [dst]);
             assert_eq!(manager.score_state().root_business_starts(), before + 1);
-            assert_eq!(handle.stats.snapshot()["scored"].errors, 1);
+            assert_eq!(handle.stats.snapshot()["scored"].errors, 0);
             let budget = manager.score_budget_counters("scored", SelectionNetwork::Tcp);
             assert_eq!(budget.trial_starts, 0);
             assert_eq!(budget.spent, 0);

@@ -1657,7 +1657,8 @@ fn direct_blocked_turn_keeps_the_shared_budget_deadline_until_serviced() {
         Poll::Ready(Ok(1))
     ));
     driver.finish_turn(&mut cx, due);
-    assert_eq!(driver.deadline(), None);
+    assert_eq!(driver.fallback, None);
+    assert_eq!(driver.deadline(), Some(now + Duration::from_secs(3600)));
     scope
         .0
         .protocol()

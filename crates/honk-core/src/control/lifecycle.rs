@@ -504,10 +504,9 @@ impl ControlPlane {
                             warn!(%error, "failed to clear accepted socket bypass mark");
                         }
                         let handle = self.spawn_handle();
-                        let guard = ConnectionGuard::new(self.drain_tracker.clone());
-                        let flow = self.stats.track_tcp_flow();
+                        let admission = TcpAdmissionGuard::new(permit, self);
                         active.tcp.spawn(async move {
-                            let (_permit, _guard, _flow) = (permit, guard, flow);
+                            let _admission = admission;
                             if let Err(error) = handle.serve_connection(stream, address).await {
                                 debug!(%error, family, "TCP connection ended");
                             }

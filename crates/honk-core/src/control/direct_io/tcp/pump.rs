@@ -29,6 +29,10 @@ fn client(error: StreamError) -> anyhow::Error {
     RelayError::new(stream_error(error), true).into_anyhow()
 }
 
+fn consume_client(error: honk_netstack::TcpConsumeError) -> anyhow::Error {
+    anyhow::Error::new(error).context(crate::relay::ClientIoError)
+}
+
 impl Pump {
     pub(super) fn new(
         id: FlowId,
@@ -151,7 +155,11 @@ impl Pump {
             };
             if count == 0 {
                 if eof {
-                    self.socket.shutdown(Shutdown::Write)?;
+                    if let Err(error) = self.socket.shutdown(Shutdown::Write)
+                        && error.kind() != io::ErrorKind::NotConnected
+                    {
+                        return Err(error.into());
+                    }
                     self.upload_done = true;
                 }
                 return Ok(false);
@@ -162,7 +170,7 @@ impl Pump {
             match self.socket.write_vectored(&slices[..count]) {
                 Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
                 Ok(n) => {
-                    stack.tcp_consume_rx(self.id, n)?;
+                    stack.tcp_consume_rx(self.id, n).map_err(consume_client)?;
                     self.progress.add(true, n, now);
                     left -= n;
                     if left == 0 {
@@ -251,5 +259,40 @@ impl Pump {
             Err(error) => return Err(client(error)),
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_half_close_accepts_a_disconnected_write_half() {
+        use super::super::tests::{attach_with_live_observation, connected, transfer};
+        let (mut client, client_id, mut stack, id, now) = connected();
+        client.tcp_shutdown(client_id).unwrap();
+        transfer(&mut client, &mut stack, now);
+        let (attach, _observer, _peer, _) =
+            attach_with_live_observation(&honk_netstack::MemoryBudget::new(1 << 20), false);
+        let (mut pump, _) = Pump::new(id, attach, now);
+        pump.socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .unwrap()
+            .into();
+        assert_eq!(
+            pump.socket.shutdown(Shutdown::Write).unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        pump.upload(&mut stack, now).unwrap();
+        assert!(pump.upload_done);
+    }
+
+    #[test]
+    fn consume_failure_retains_local_provenance() {
+        use honk_netstack::TcpConsumeError::{OutOfRange, Stale};
+        for cause in [Stale, OutOfRange] {
+            let error = consume_client(cause);
+            assert!(error.is::<crate::relay::ClientIoError>());
+            assert_eq!(error.downcast_ref(), Some(&cause));
+        }
     }
 }

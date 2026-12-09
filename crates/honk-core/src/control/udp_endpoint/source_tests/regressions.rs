@@ -706,7 +706,6 @@ async fn post_admission_view_cancel_is_health_neutral() {
             alive_set,
             stats: prepared_stats,
             node_id,
-            node_name,
             health_family,
             evidence,
         } = prepared_a
@@ -723,7 +722,6 @@ async fn post_admission_view_cancel_is_health_neutral() {
             alive_set,
             stats: prepared_stats,
             node_id,
-            node_name,
             health_family,
             evidence,
         }

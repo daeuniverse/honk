@@ -1079,7 +1079,7 @@ async fn test_configs_reports_no_tun_on_other_backends() {
             .await
             .unwrap();
         assert_eq!(body["tun"], serde_json::json!({"enable": false}));
-        assert_eq!(body["ipv6"], false);
+        assert_eq!(body["ipv6"], true);
     }
 }
 

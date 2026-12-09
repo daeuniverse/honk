@@ -13,9 +13,9 @@ use honk_netstack::MemoryReservation;
 use honk_outbound::ProxyStream;
 use std::future::poll_fn;
 use std::io;
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::mpsc;
 
-type Admission = (OwnedSemaphorePermit, super::super::ConnectionGuard);
+type Admission = crate::control::TcpAdmissionGuard;
 
 pub(super) struct WorkerTcp<'a> {
     pub(super) completion_credit: Option<MemoryReservation>,
@@ -75,7 +75,7 @@ impl ControlPlaneHandle {
         (completion_credit, copy_credit): (MemoryReservation, MemoryReservation),
         cancel: AbortRegistration,
         completions: mpsc::UnboundedSender<DirectCompletion>,
-        admission: (OwnedSemaphorePermit, super::super::ConnectionGuard),
+        admission: Admission,
     ) -> anyhow::Result<()> {
         let client = stream.peer_addr();
         let destination = stream.local_addr();
@@ -212,6 +212,7 @@ fn reserve_job<F: Future<Output = ()>>(
 }
 
 pub(super) struct WorkerDirect {
+    pub(super) runtime_generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     pub(super) refill: Option<(dial::TcpPoolRefill, Arc<Node>)>,
     pub(super) tun_lease: Option<DirectRelayLease>,
     pub(super) tun_copy: Option<MemoryReservation>,
@@ -327,7 +328,13 @@ impl WorkerDirect {
             RelayCompletion::Relayed(Err(error)) => {
                 let (client, destination) = self.endpoints;
                 debug!(%error, %client, %destination, "packet Direct relay ended");
-                self.stats.record_error(&self.outbound.0, self.outbound.1);
+                if should_record_outbound_relay_error(
+                    &error,
+                    closing || self.runtime_generation.is_shutdown(),
+                    self.observer.received_reply(),
+                ) {
+                    self.stats.record_error(&self.outbound.0, self.outbound.1);
+                }
                 tcp_relay_score_outcome(&error)
             }
             RelayCompletion::PrefixFailed(_) => unreachable!("local sniff leaves bytes in Stack"),
@@ -593,6 +600,7 @@ mod tests {
                     panic!("Direct refusal must return the original socket");
                 };
                 let mut job = WorkerDirect {
+                    runtime_generation: Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap()),
                     refill: None,
                     tun_lease:None,tun_copy:None,
                     flow: TcpFlow::packet(flow, Arc::new(ConnectionTracker::new())),

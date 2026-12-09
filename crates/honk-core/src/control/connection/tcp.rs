@@ -39,6 +39,37 @@ use score::{
 use terminal::TcpTerminal;
 use terminal::{wait_for_close, write_sniff_prefix};
 
+pub(super) fn should_record_outbound_relay_error(
+    error: &anyhow::Error,
+    shutting_down: bool,
+    had_reply: bool,
+) -> bool {
+    use crate::group::ScoreOutcome;
+    if shutting_down || error.is::<relay::ClientIoError>() {
+        return false;
+    }
+    if matches!(
+        tcp_relay_score_outcome(error),
+        ScoreOutcome::Cancelled | ScoreOutcome::Shutdown | ScoreOutcome::Rejected
+    ) {
+        return false;
+    }
+    !(had_reply
+        && error
+            .downcast_ref::<io::Error>()
+            .is_some_and(is_normal_post_reply_teardown))
+}
+
+fn is_normal_post_reply_teardown(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NotConnected
+    )
+}
+
 enum TcpOwner<'a, 'b> {
     Task,
     Auxiliary(&'a AuxiliaryWork, AbortRegistration),
@@ -991,6 +1022,7 @@ impl ControlPlaneHandle {
                             tun_lease,
                         )) => {
                             let job = worker::WorkerDirect {
+                                runtime_generation: Arc::clone(&runtime_generation),
                                 refill: proxy_relay_node
                                     .filter(|_| replenishes_pool(&outbound_name, &target))
                                     .cloned()
@@ -1077,6 +1109,7 @@ impl ControlPlaneHandle {
                         && !flow.is_local()
                         && packet_scope.is_some_and(|s| Some(s) == self.buffered_tun_scope),
                 );
+                let download = Arc::clone(&conn_progress.download);
                 let Some((flow, relay_result)) = flow
                     .relay(
                         direct,
@@ -1126,7 +1159,9 @@ impl ControlPlaneHandle {
                     }
                     RelayCompletion::PrefixFailed(error) => {
                         debug!(%error, "Failed to write sniffed bytes to proxy");
-                        self.stats.record_error(&outbound_name, outbound_kind);
+                        if !runtime_generation.is_shutdown() {
+                            self.stats.record_error(&outbound_name, outbound_kind);
+                        }
                         if let Some(traffic) = route_traffic
                             && !runtime_generation.is_shutdown()
                         {
@@ -1167,7 +1202,13 @@ impl ControlPlaneHandle {
                         } else {
                             debug!("Relay error for {} -> {}: {}", client_addr, original_dst, e);
                         }
-                        self.stats.record_error(&outbound_name, outbound_kind);
+                        if should_record_outbound_relay_error(
+                            &e,
+                            runtime_generation.is_shutdown(),
+                            download.load(std::sync::atomic::Ordering::Relaxed) != 0,
+                        ) {
+                            self.stats.record_error(&outbound_name, outbound_kind);
+                        }
                         if let Some(traffic) = route_traffic
                             && !runtime_generation.is_shutdown()
                             && !e.is::<relay::ClientIoError>()

@@ -670,6 +670,45 @@ impl UdpReplySocketFactory for InjectedReplySocketFactory {
     }
 }
 
+#[tokio::test]
+async fn local_reply_socket_failure_is_not_outbound() -> anyhow::Result<()> {
+    let mut config = honk_config::Config::default();
+    config.ensure_builtin_nodes();
+    config.global.dial_mode = "ip".into();
+    config.routing.default_outbound = "direct".into();
+    let mut handle = crate::control::tests::support::control_plane(config).spawn_handle();
+    let scope = ScopeId::allocate().unwrap();
+    let target = test_reply_socket().await.local_addr()?;
+    handle.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
+        1,
+        Arc::new(InjectedReplySocketFactory::new(scope, [])),
+    ));
+    let pool = &handle.udp_pool;
+    let EndpointReservation::Initializing(mut lease) = pool.reserve_or_enqueue_at(
+        scope,
+        make_addr("127.0.0.1", 40001),
+        target,
+        b"request",
+        None,
+        UdpFlowOwner::packet(),
+        pool.initialization_epoch(),
+        Arc::new(Semaphore::new(1)).try_acquire_owned()?,
+        queue_now(),
+        &handle.stats,
+    ) else {
+        panic!("fresh packet lease")
+    };
+    lease.packet_dscp = Some(0);
+    let error = handle.serve_udp_connection(lease).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::AddrNotAvailable
+    );
+    assert_eq!(handle.stats.udp_snapshot().reply_ready_latency.count, 1);
+    assert_eq!(handle.stats.snapshot()["direct"].errors, 0);
+    Ok(())
+}
+
 #[test]
 fn kernel_reply_factory_rejects_non_host_scope_and_refunds_credit() {
     let slots = Arc::new(Semaphore::new(1));

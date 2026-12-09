@@ -849,6 +849,47 @@ async fn idle_udp_task_credit_is_returned_by_periodic_maintenance() {
 }
 
 #[tokio::test]
+async fn tcp_saturation_is_per_accept_queue() {
+    let budget = MemoryBudget::new(64 << 20);
+    let (a, oa) = scope(&budget);
+    let (b, ob) = scope(&budget);
+    let (plane, _health) = local_plane().await;
+    let (ep, supervisor) = PacketEndpoints::new(plane, vec![(a.clone(), oa), (b.clone(), ob)], 2)
+        .await
+        .unwrap();
+    let slots = &ep.shared.tcp_slots;
+    let block = || {
+        slots
+            .clone()
+            .try_acquire_many_owned(slots.available_permits().try_into().unwrap())
+            .unwrap()
+    };
+    let held = block();
+    let mut packet = [0; 128];
+    let len = syn_packet("203.0.113.9:443".parse().unwrap(), &mut packet);
+    for _ in 0..100 {
+        ep.receive(a.scope(), &packet[..len], Instant::now())
+            .unwrap();
+        ep.accept_ready(&b, None);
+    }
+    assert_eq!(ep.shared.stats.tcp_snapshot().capacity_rejections, 1);
+    ep.receive(b.scope(), &packet[..len], Instant::now())
+        .unwrap();
+    assert_eq!(ep.shared.stats.tcp_snapshot().capacity_rejections, 2);
+    drop(held);
+    ep.accept_ready(&a, None);
+    let held = block();
+    let len = syn_packet("203.0.113.9:444".parse().unwrap(), &mut packet);
+    ep.receive(a.scope(), &packet[..len], Instant::now())
+        .unwrap();
+    ep.accept_ready(&b, None);
+    assert_eq!(ep.shared.stats.tcp_snapshot().capacity_rejections, 3);
+    drop(held);
+    ep.shutdown().await.unwrap();
+    supervisor.run().await.unwrap();
+}
+
+#[tokio::test]
 async fn refused_tcp_task_resets_instead_of_gracefully_closing() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let budget = MemoryBudget::new(32 << 20);
@@ -872,6 +913,8 @@ async fn refused_tcp_task_resets_instead_of_gracefully_closing() {
         let (header, _) = wire::tcp::parse(&reply.packet()[ip.payload]).unwrap();
         assert_ne!(header.flags & wire::tcp::RST, 0);
         reply.release();
+        let stats = endpoints.shared.stats.tcp_snapshot();
+        assert_eq!((stats.active_flows, stats.capacity_rejections), (0, 1));
         drop(ceiling);
         endpoints.shutdown().await.unwrap();
         owner.run().await.unwrap();

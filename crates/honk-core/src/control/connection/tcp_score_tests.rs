@@ -104,10 +104,7 @@ async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::R
                 let counters = manager.score_budget_counters("score", SelectionNetwork::Tcp);
                 assert_eq!(counters.business_starts, 2);
                 assert_eq!(counters.trial_starts, 0);
-                assert_eq!(
-                    handle.stats.snapshot()["score"].errors,
-                    u32::from(relay_fails)
-                );
+                assert_eq!(handle.stats.snapshot()["score"].errors, 0);
                 if retirement_fails {
                     assert!(
                         tokio::time::timeout(Duration::from_millis(20), async {

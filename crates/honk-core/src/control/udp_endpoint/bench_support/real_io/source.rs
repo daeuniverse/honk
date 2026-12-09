@@ -232,7 +232,6 @@ impl IoHarness {
                 alive_set: Arc::clone(&self.alive),
                 stats: Arc::clone(&self.stats),
                 node_id: source.node.id,
-                node_name: source.node.name.clone(),
                 health_family: IpVersion::V4,
                 evidence: None,
             }

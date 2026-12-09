@@ -31,6 +31,8 @@ use honk_netstack::{
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 
+use super::sockets;
+
 #[cfg(target_os = "linux")]
 mod burst;
 #[cfg(packet_datapath)]
@@ -251,6 +253,7 @@ struct Shared {
     inner: Mutex<ScopeState>,
     // Mirrors only the stack in this mutex, not a physical worker's private Stack.
     stack_present: AtomicBool,
+    tcp_capacity_saturated: AtomicBool,
     #[cfg(target_os = "linux")]
     local: OnceLock<Box<local::LocalShared>>,
     owner_wake: Notify,
@@ -747,6 +750,7 @@ impl PacketScope {
             budget,
             auxiliary,
             stack_present: AtomicBool::new(true),
+            tcp_capacity_saturated: AtomicBool::new(false),
             inner: Mutex::new(ScopeState::Shared(Inner {
                 custody: Custody {
                     worker,
@@ -1064,6 +1068,10 @@ impl PacketScope {
                 .expect("gateway Host binding")
                 .process(self.binding(), source.src, source.dst, source.protocol)
         })
+    }
+
+    pub(in crate::control) fn tcp_capacity_saturated(&self) -> &AtomicBool {
+        &self.0.tcp_capacity_saturated
     }
 
     pub(in crate::control) fn has_pending_accept(&self) -> bool {
@@ -1493,7 +1501,19 @@ impl ProtocolCore {
     }
 
     fn accept(stack: &mut Stack, id: FlowId) -> bool {
-        stack.tcp_accept(id, AcceptOpts::default()).is_ok()
+        stack
+            .tcp_accept(
+                id,
+                AcceptOpts {
+                    keepalive: Some(honk_netstack::Keepalive {
+                        idle: sockets::CLIENT_KEEPALIVE_IDLE,
+                        interval: sockets::CLIENT_KEEPALIVE_INTERVAL,
+                        probes: sockets::CLIENT_KEEPALIVE_RETRIES,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .is_ok()
     }
 
     fn reserve_output(&mut self, class: TxClass) -> io::Result<Option<FrameLease>> {

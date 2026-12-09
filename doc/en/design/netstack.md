@@ -387,6 +387,10 @@ Errors are generated only by transparent-mode paths: `Refuse::IcmpUnreachable`/`
 
 `Keepalive { idle, interval, probes }` is set per flow through `AcceptOpts::keepalive` and is off by default; active-open flows have no API for it. It arms when the handshake completes. Every accepted segment from the peer restarts the idle period and the probe count. After `idle` of silence the stack sends an empty ACK at `snd_una - 1` every `interval`; when `probes` (at least 1) probes in a row go unanswered, one `interval` after the last, the flow fails with `TimedOut`. It is disarmed in `SYN_RECEIVED`, `TIME_WAIT` and `CLOSED` and by failure or abort.
 
+The library leaves keepalive off in `AcceptOpts::default()`. The daemon enables it on transparent XDP/TUN accepts, matching Linux TPROXY: the first probe follows 3600 seconds of silence, with four probes 15 seconds apart. An unanswered fourth probe times out at 3660 seconds if the owner services its timers on time. This is a client timeout, not an outbound error.
+
+`tcp.activeFlows` counts funded relay admissions until retirement. A pending accept queue reports one capacity rejection per saturation episode, not per packet. Packet UDP counts hits and misses on the first endpoint lookup only; closed or mismatched endpoints are neutral. A shared UDP source charges a delivered foreign reply once to the most recent active route tracker. If more than 16 distinct trackers share it, delivery continues without per-route attribution until the overflow bindings retire. A peer reset after application data is not an outbound error; a reset before any reply or a real upstream timeout still is.
+
 ### Checksum trust
 
 `receive(now, packet)` is the verification-only entry point in every mode. `receive_reported` accepts `RxMeta { csum, gso }` from a driver that owns a local device only in `Mode::Transparent`. In `Mode::Endpoint`, any metadata other than `RxMeta::VERIFY` is dropped as `Unsupported` before processing the packet: WireGuard cannot select a trusted checksum or a super-packet, because its inner packets come from the network.

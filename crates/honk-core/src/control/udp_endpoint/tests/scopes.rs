@@ -6,7 +6,7 @@ fn slow_permit() -> OwnedSemaphorePermit {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn first_send_accounts_unexpected_exit_but_not_auxiliary_pause() {
+async fn first_send_channel_exit_is_an_error_but_only_auxiliary_pause_returns_false() {
     for pause in [true, false] {
         let root = honk_netstack::MemoryBudget::new(4 << 20);
         let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &root).unwrap();
@@ -63,7 +63,7 @@ async fn first_send_accounts_unexpected_exit_but_not_auxiliary_pause() {
         } else {
             udp.abort();
             assert!(udp.confirm_first_send(&outbound).await.is_err());
-            assert_eq!(outbound.snapshot().errors, 1);
+            assert_eq!(outbound.snapshot().errors, 0);
         }
         assert_eq!(outbound.snapshot().tx_bytes, 0);
         drop(lease);

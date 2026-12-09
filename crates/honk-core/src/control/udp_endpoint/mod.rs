@@ -145,7 +145,7 @@ pub mod bench_support;
 #[cfg(feature = "legacy-tc")]
 pub(in crate::control) use admission::OwnedEnqueueError;
 pub(in crate::control) use admission::{
-    DatagramPayload, EndpointReservation, FundedDatagram, QueuedDatagram, RawDnsRoute,
+    BoundPacket, DatagramPayload, EndpointReservation, FundedDatagram, QueuedDatagram, RawDnsRoute,
     UdpInitLease, queue_now,
 };
 use admission::{EndpointEntry, EndpointKey, FLOW_QUEUE_CAPACITY, GLOBAL_PAYLOAD_CAPACITY};
@@ -163,9 +163,13 @@ fn is_auxiliary_retirement(error: &io::Error) -> bool {
         .is_some_and(|cause| cause.is::<AuxiliaryBindingRetired>())
 }
 
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("{0}")]
+struct LocalSendClosed(&'static str);
+
 fn retired_send(source: Option<&SourceWork>, reason: &'static str) -> io::Error {
     if packet_binding_active(source) {
-        io::Error::new(io::ErrorKind::ConnectionAborted, reason)
+        io::Error::new(io::ErrorKind::ConnectionAborted, LocalSendClosed(reason))
     } else {
         io::Error::new(io::ErrorKind::ConnectionAborted, AuxiliaryBindingRetired)
     }
