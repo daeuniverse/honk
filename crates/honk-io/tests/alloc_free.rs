@@ -52,7 +52,10 @@ fn warmed_direct_batch_borrows_the_original_receive_slab_without_allocating() {
     io.enable_gro(&b).unwrap();
     let peer = b.local_addr().unwrap().into();
     let credit = MemoryBudget::new(1 << 20);
-    let (mut cells, owner) = BatchGrant::reserve(&credit, 2, 1024, 0).unwrap().allocate();
+    let (mut cells, owner) =
+        BatchGrant::reserve(|n| credit.reserve(n).map(|r| (r, None)), 2, 1024, 0)
+            .unwrap()
+            .allocate();
     let packets: &[&[u8]] = &[b"0123", b"4567", b"8"];
     let mut gso = true;
     let mut turn = || {
@@ -90,7 +93,12 @@ fn warmed_io_uring_batch_round_trips_without_allocating() {
     };
 
     let budget = MemoryBudget::new(2 << 20);
-    let mut ring = match UdpRing::<UdpSocket, Box<[u8]>>::new(&budget, 2, 4, 1024) {
+    let mut ring = match UdpRing::<UdpSocket, Box<[u8]>>::new(
+        |n| budget.reserve(n).map(|r| (r, None)),
+        2,
+        4,
+        1024,
+    ) {
         Ok(r) => r,
         Err(e) if support::host_unavailable(&e) => {
             assert_eq!(budget.used(), 0);

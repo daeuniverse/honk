@@ -42,11 +42,20 @@ pub(super) struct Buffers {
 }
 
 impl Buffers {
-    fn reserve(budget: &Arc<MemoryBudget>, slots: usize) -> Option<BatchGrant> {
+    fn reserve(
+        budget: &Arc<MemoryBudget>,
+        cap: Option<&Arc<MemoryBudget>>,
+        slots: usize,
+    ) -> Option<BatchGrant> {
         let waiters = slots.checked_mul(size_of::<Waker>())?;
-        [BUFFERS, 4, 1]
-            .into_iter()
-            .find_map(|count| BatchGrant::reserve(budget, count, budget::RECEIVE_BYTES, waiters))
+        [BUFFERS, 4, 1].into_iter().find_map(|count| {
+            BatchGrant::reserve(
+                |n| reserve_with_cap(budget, cap, n),
+                count,
+                budget::RECEIVE_BYTES,
+                waiters,
+            )
+        })
     }
 
     pub fn recycle(&mut self, buffer: Buffer) {
@@ -73,7 +82,7 @@ struct Table {
     free: Vec<usize>,
     ready: VecDeque<usize>,
     closed: bool,
-    buffer_credit: Option<Arc<MemoryReservation>>,
+    buffer_credit: Option<Arc<MemoryCharge>>,
     buffers: Option<Buffers>,
 }
 
@@ -89,7 +98,7 @@ pub(crate) struct Queue {
     wake: AtomicWaker,
     table: Mutex<Table>,
     occupied: AtomicUsize,
-    _memory: MemoryReservation,
+    _memory: MemoryCharge,
 }
 
 pub(super) struct Drive<'a> {
@@ -149,7 +158,7 @@ impl Wake for Signal {
 struct Watch {
     queue: Arc<Queue>,
     signal: Arc<Signal>,
-    _memory: MemoryReservation,
+    _memory: MemoryCharge,
 }
 
 impl Drop for Watch {
@@ -192,7 +201,9 @@ impl Queue {
         let Some(fence) = self.fence.try_join_lease() else {
             return Err(candidate);
         };
-        let Some(memory) = self.budget.reserve(
+        let Some(memory) = reserve_with_cap(
+            &self.budget,
+            pool.live_cap.as_ref(),
             DirectUdpFlow::memory_bytes()
                 + (usize::from(self.rx_buffers) - BUFFERS) * size_of::<Buffer>()
                 + size_of::<Socket>()
@@ -218,7 +229,9 @@ impl Queue {
             return Err(candidate);
         };
         let buffer_credit = if self.backend == BackendKind::Epoll && table.buffer_credit.is_none() {
-            let Some(grant) = Buffers::reserve(&self.budget, table.slots.len()) else {
+            let Some(grant) =
+                Buffers::reserve(&self.budget, pool.live_cap.as_ref(), table.slots.len())
+            else {
                 return Err(candidate);
             };
             Some(grant)
@@ -407,6 +420,7 @@ impl DirectUdpReactor {
         owner: OwnerKind,
         slots: usize,
         fence: Arc<DirectRelayFence>,
+        live_cap: Option<&Arc<MemoryBudget>>,
     ) -> Option<Self> {
         let budget = scope.budget();
         let n = slots.min(256);
@@ -416,12 +430,12 @@ impl DirectUdpReactor {
         let bytes = n
             .checked_mul(size_of::<Slot>() + 2 * size_of::<usize>())?
             .checked_add(size_of::<Queue>() + 2 * size_of::<usize>() + saved_handle_bytes)?;
-        let memory = budget.reserve(bytes)?;
+        let memory = reserve_with_cap(&budget, live_cap, bytes)?;
         #[cfg(all(test, target_os = "linux"))]
         let mut probe_errno = None;
         #[cfg(target_os = "linux")]
         let native = BackendKind::open_native(owner, || {
-            let result = ring::Owner::open(&budget, &epoll, tag, n);
+            let result = ring::Owner::open(&budget, live_cap, &epoll, tag, n);
             #[cfg(test)]
             if let Err(error) = &result {
                 probe_errno = error.raw_os_error();

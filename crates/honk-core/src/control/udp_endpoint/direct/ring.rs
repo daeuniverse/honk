@@ -33,6 +33,7 @@ pub(super) struct Owner(pub Place);
 impl Owner {
     pub fn open(
         budget: &Arc<MemoryBudget>,
+        live_cap: Option<&Arc<MemoryBudget>>,
         epoll: &Arc<BudgetedEpollFd>,
         tag: u64,
         slots: usize,
@@ -48,13 +49,13 @@ impl Owner {
                 + slots * size_of::<Entry>()
                 + WATCH_BYTES;
             let (credit, io) = loop {
-                let attempt = budget
-                    .reserve(fixed + buffers * size_of::<Buffer>())
+                let reserve = |bytes| reserve_with_cap(budget, live_cap, bytes);
+                let attempt = reserve(fixed + buffers * size_of::<Buffer>())
                     .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
                     .and_then(|credit| {
                         Ok((
                             credit,
-                            UdpRing::new(budget, slots, buffers, budget::RECEIVE_BYTES)?,
+                            UdpRing::new(reserve, slots, buffers, budget::RECEIVE_BYTES)?,
                         ))
                     });
                 match attempt {
@@ -162,7 +163,7 @@ pub(in crate::control::udp_endpoint) struct Native {
     pub(super) readable: bool,
     failed: bool,
     drive_status: DriveStatus,
-    _credit: MemoryReservation,
+    _credit: MemoryCharge,
 }
 
 impl Native {

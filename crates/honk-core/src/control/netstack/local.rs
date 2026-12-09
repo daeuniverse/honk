@@ -568,7 +568,7 @@ impl PacketDriver {
             || custody
                 .resources
                 .as_ref()
-                .is_none_or(|resources| !resources.tracks_tcp())
+                .is_none_or(|resources| !resources.local_eligible)
             || custody.source_work.is_host()
             || guard.queued != 0
             || guard.slots.iter().any(Option::is_some)
@@ -855,7 +855,9 @@ impl PacketDriver {
             if owner.generated_udp
                 && let Ok(fence) = DirectRelayFence::new(&self.scope.0.budget)
             {
-                owner.direct.enable_udp(&self.scope, fence);
+                owner
+                    .direct
+                    .enable_udp(&self.scope, fence, self.udp_live_cap.as_ref());
             }
         }
         Ok(())

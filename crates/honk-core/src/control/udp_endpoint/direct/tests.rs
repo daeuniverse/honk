@@ -13,7 +13,7 @@ pub(in crate::control) mod meter;
 fn a_tight_queue_funds_fewer_complete_receive_buffers() {
     for (kib, expected) in [(600, Some(8)), (400, Some(4)), (100, Some(1)), (64, None)] {
         let budget = MemoryBudget::new(kib << 10);
-        let grant = Buffers::reserve(&budget, 32).map(BatchGrant::allocate);
+        let grant = Buffers::reserve(&budget, None, 32).map(BatchGrant::allocate);
         assert_eq!(grant.as_ref().map(|(buffers, _)| buffers.len()), expected);
         if let Some((buffers, _)) = &grant {
             assert!(budget.used() > buffers.len() * budget::RECEIVE_BYTES);
@@ -85,7 +85,7 @@ fn provided_buffers_step_down_only_as_far_as_the_budget_requires() {
     let mut limit = CAPTURE_MEMORY;
     for expected in [64, 32, 16, 8] {
         let budget = MemoryBudget::new(limit);
-        let owner = match ring::Owner::open(&budget, &epoll.fd, 0, 64) {
+        let owner = match ring::Owner::open(&budget, None, &epoll.fd, 0, 64) {
             Ok(owner) => owner,
             Err(e) if expected == 64 && host_unavailable(e.raw_os_error()) => {
                 assert_eq!(budget.used(), 0);
@@ -102,7 +102,7 @@ fn provided_buffers_step_down_only_as_far_as_the_budget_requires() {
     }
     let budget = MemoryBudget::new(limit);
     assert!(
-        matches!(ring::Owner::open(&budget,&epoll.fd,0,64),Err(e) if e.kind()==io::ErrorKind::OutOfMemory)
+        matches!(ring::Owner::open(&budget,None,&epoll.fd,0,64),Err(e) if e.kind()==io::ErrorKind::OutOfMemory)
     );
     assert_eq!(budget.used(), 0);
     drop(epoll);
@@ -280,11 +280,7 @@ impl Device {
 mod native;
 pub(in crate::control) mod turns;
 
-async fn direct_endpoint(
-    scope: &PacketScope,
-    pool: &Arc<UdpEndpointPool>,
-    dst: SocketAddr,
-) -> (Arc<Socket>, Arc<UdpEndpoint>) {
+async fn direct_candidate(dst: SocketAddr) -> (DirectUdpCandidate, uuid::Uuid) {
     let mut config = honk_config::Config::default();
     config.ensure_builtin_nodes();
     let generation =
@@ -302,6 +298,15 @@ async fn direct_endpoint(
         .await
         .unwrap()
         .unwrap();
+    (candidate, direct.node.id)
+}
+
+async fn direct_endpoint(
+    scope: &PacketScope,
+    pool: &Arc<UdpEndpointPool>,
+    dst: SocketAddr,
+) -> (Arc<Socket>, Arc<UdpEndpoint>) {
+    let (candidate, node) = direct_candidate(dst).await;
     let socket = scope
         .direct_udp_queue()
         .unwrap()
@@ -310,11 +315,45 @@ async fn direct_endpoint(
         .expect("funded Direct watch");
     let endpoint = Arc::new(UdpEndpoint::new_direct(
         socket.clone(),
-        direct.node.id,
+        node,
         honk_outbound::alive::IpVersion::V4,
         None,
     ));
     (socket, endpoint)
+}
+
+#[tokio::test]
+async fn direct_watch_and_buffer_credit_follow_the_live_pool() {
+    let dst = "127.0.0.1:12345".parse().unwrap();
+    let (device, sender) = Device::new(1, "192.0.2.1:41234".parse().unwrap(), dst, false);
+    let scope = &device.scopes[device.index];
+    let root = scope.budget();
+    let pool = Arc::new(
+        UdpEndpointPool::with_packet_reply_factory(2, Arc::new(Reply(sender, dst)), root.clone())
+            .unwrap(),
+    );
+    let cap = pool.live_cap.as_ref().unwrap().clone();
+    let queue = scope.direct_udp_queue().unwrap();
+    let (candidate, _) = direct_candidate(dst).await;
+    let baseline = root.used();
+    let full = cap.reserve(cap.limit()).unwrap();
+    let candidate = queue
+        .register(candidate, &pool, None)
+        .err()
+        .expect("unfunded UDP watch");
+    assert_eq!(root.used(), baseline);
+    assert_eq!(queue.occupied.load(Ordering::Acquire), 0);
+    drop(full);
+    let socket = queue.register(candidate, &pool, None).ok().unwrap();
+    assert_eq!(root.used() - baseline, cap.used());
+    assert!(cap.used() > budget::RECEIVE_BYTES);
+    drop(socket);
+    drop(queue);
+    assert!(pool.shutdown().await.joined);
+    drop(pool);
+    device.stop().await;
+    assert_eq!(cap.used(), 0);
+    assert_eq!(root.used(), 0);
 }
 
 async fn exchange(queues: usize, uso: bool, check: Option<turns::Check>) {

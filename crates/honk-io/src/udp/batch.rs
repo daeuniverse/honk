@@ -1,5 +1,5 @@
 use super::{BackendKind, UdpRxMeta, UdpTxMeta, sys};
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_netstack::MemoryReservation;
 use socket2::SockAddr;
 use std::io;
 use std::net::SocketAddr;
@@ -11,17 +11,20 @@ use std::time::Instant;
 pub const MAX_SEND: usize = honk_netstack::MAX_TX_BURST;
 pub const MAX_RECEIVE: usize = 8;
 
+/// Root charge and optional simultaneous ceiling; shared cells retain both until last release.
+pub type BufferCharge = (MemoryReservation, Option<MemoryReservation>);
+
 /// Reserve before registration, allocate only after registration succeeds. The owner and
 /// every outstanding receive cell keep this one reservation until their storage is gone.
 pub struct BatchGrant {
     count: usize,
     capacity: usize,
-    credit: MemoryReservation,
+    credit: BufferCharge,
 }
 
 impl BatchGrant {
     pub fn reserve(
-        budget: &Arc<MemoryBudget>,
+        reserve: impl FnOnce(usize) -> Option<BufferCharge>,
         count: usize,
         capacity: usize,
         owner_bytes: usize,
@@ -33,16 +36,17 @@ impl BatchGrant {
             .checked_add(size_of::<Buffer>())?
             .checked_mul(count)?
             .checked_add(sys::BATCH_OVERHEAD)?
+            .checked_add(size_of::<BufferCharge>() + 2 * size_of::<usize>())?
             .checked_add(owner_bytes)?;
         Some(Self {
             count,
             capacity,
-            credit: budget.reserve(bytes)?,
+            credit: reserve(bytes)?,
         })
     }
 
     /// Keep the returned owner credit with the pool's slots, waiters and syscall scratch.
-    pub fn allocate(self) -> (Vec<Buffer>, Arc<MemoryReservation>) {
+    pub fn allocate(self) -> (Vec<Buffer>, Arc<BufferCharge>) {
         let credit = Arc::new(self.credit);
         let cells = (0..self.count)
             .map(|_| Buffer {
@@ -65,7 +69,7 @@ pub struct Buffer {
     pub(super) control: sys::Control<32>,
     #[cfg(target_os = "linux")]
     pub(super) provided: Option<NonZeroU16>,
-    pub(super) _credit: Option<Arc<MemoryReservation>>,
+    pub(super) _credit: Option<Arc<BufferCharge>>,
 }
 
 impl Buffer {

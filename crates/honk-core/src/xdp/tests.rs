@@ -228,6 +228,58 @@ fn eight_queue_single_gateway_keeps_wide_rx_with_all_auxiliary_fifos() -> anyhow
     Ok(())
 }
 
+#[tokio::test]
+async fn stacked_host_auxiliary_and_bond_owners_leave_room_for_live_udp() -> anyhow::Result<()> {
+    use crate::control::netstack::{PacketRealmPlan, auxiliary_scope};
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (_shared, _inboxes) = worker::Shared::new(4, 1554, 8, &budget, Arc::new(false.into()))?;
+    let (realm, owners) = capture_realm_for_workers(
+        1500,
+        1,
+        256,
+        4,
+        2,
+        false,
+        InterfaceRole::Lan,
+        honk_netstack::TxCaps::NONE,
+        &budget,
+    )?;
+    assert!(realm.tracks_tcp() && !realm.local_eligible());
+    let mut scopes = vec![PacketRealmPlan::from((realm, owners))];
+    for _ in 0..12 {
+        scopes.push(auxiliary_scope(1500, &budget)?.into());
+    }
+    let _fifos = ["up0", "up1", "up2", "up3"]
+        .map(|name| tcx_aux::reserve_host_fifo_budget(&budget, 4, name).unwrap());
+    let plane = crate::control::tests::support::control_plane(Config::default());
+    assert_eq!(
+        plane.packet_udp_capacity(CAPTURE_MEMORY, CAPTURE_MEMORY - budget.used()),
+        1024
+    );
+    let (endpoints, mut supervisor, mut drivers) =
+        PacketEndpoints::start_driven(plane, scopes, 1024, None, ScopeId::HOST).await?;
+    poll_fn(|cx| {
+        for d in &mut drivers {
+            d.service(cx, Instant::now());
+        }
+        supervisor.poll_ready(cx)
+    })
+    .await?;
+    let used = budget.used();
+    println!("PACKET_STACKED_STATIC_BYTES={used}");
+    assert!(used <= 175 << 20);
+    assert!(CAPTURE_MEMORY - used > 96 << 20);
+    endpoints.close();
+    let (_, joined) = poll_fn(|cx| {
+        for d in &mut drivers {
+            d.service(cx, Instant::now());
+        }
+        supervisor.poll_join_plane(cx)
+    })
+    .await?;
+    joined
+}
+
 #[test]
 fn readonly_admission_reports_nonzero_gateway_time_offset() {
     assert!(gateway_time_namespace_issue(Ok(None)).is_none());

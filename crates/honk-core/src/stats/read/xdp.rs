@@ -81,6 +81,7 @@ impl Serialize for XdpWire {
             cross_worker_handoffs: Decimal(total),
             direct_attach_fallback: number(&d.direct_attach_fallback),
             direct_attach_fallback_failed: number(&d.direct_attach_fallback_failed),
+            dispatch_dropped: number(&d.dispatch_dropped),
             dns_decisions: decisions.map(|v| Fields::<_, { DNS_DECISIONS.len() }>(std::array::from_fn(|i| (DNS_DECISIONS[i].0, v[i].map(Decimal))))),
             dns_projection_counters: dns.counters,
             dns_projection_reason: match dns.state { DnsProjectionState::Fallback(reason) => Some(reason), _ => None },

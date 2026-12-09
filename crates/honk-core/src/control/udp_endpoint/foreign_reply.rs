@@ -100,7 +100,7 @@ impl ForeignReplySockets {
             source,
             reply_source,
         )?));
-        let (socket, displaced, overflow) = {
+        let (socket, overflow) = {
             let mut cache = self.cache.lock();
             if !packet_binding_active(packet_source) {
                 return Err(io::Error::new(
@@ -108,21 +108,24 @@ impl ForeignReplySockets {
                     AuxiliaryBindingRetired,
                 ));
             }
-            let (socket, displaced) = if let Some((socket, used)) = cache.get_mut(&key) {
+            if let Some((socket, used)) = cache.get_mut(&key) {
                 *used = now;
                 (Arc::clone(socket), None)
             } else {
                 let socket = created.take().expect("new reply socket");
-                let displaced = cache.push(key, (Arc::clone(&socket), now));
-                (socket, displaced)
-            };
-            let overflow = (cache.len() > self.limit)
-                .then(|| cache.pop_lru())
-                .flatten();
-            (socket, displaced, overflow)
+                let overflow = if self.limit == 0 {
+                    None
+                } else {
+                    let overflow = (cache.len() >= self.limit)
+                        .then(|| cache.pop_lru())
+                        .flatten();
+                    cache.push(key, (Arc::clone(&socket), now));
+                    overflow
+                };
+                (socket, overflow)
+            }
         };
         drop(created);
-        drop(displaced);
         if overflow.is_some() {
             crate::logging::warn_throttled!(
                 limit = self.limit,

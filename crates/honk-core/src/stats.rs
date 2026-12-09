@@ -536,6 +536,7 @@ pub(crate) mod xdp {
         pub(super) state: Mutex<State>,
         pub(super) handoffs: Box<[[HandoffCounts; 2]]>,
         pub(super) worker_pressure: [AtomicU64; 3],
+        pub(super) dispatch_dropped: AtomicU64,
         pub(super) direct_attach_fallback: AtomicU64,
         pub(super) direct_attach_fallback_failed: AtomicU64,
         notrack_observed: AtomicBool,
@@ -582,6 +583,7 @@ pub(crate) mod xdp {
                 }),
                 handoffs: (0..workers).map(|_| Default::default()).collect(),
                 worker_pressure: Default::default(),
+                dispatch_dropped: AtomicU64::new(0),
                 direct_attach_fallback: AtomicU64::new(0),
                 direct_attach_fallback_failed: AtomicU64::new(0),
                 notrack_observed: AtomicBool::new(false),
@@ -663,6 +665,10 @@ pub(crate) mod xdp {
             for (counter, value) in self.worker_pressure.iter().zip(counters) {
                 counter.store(value, Ordering::Relaxed);
             }
+        }
+
+        pub(crate) fn record_dispatch_drop(&self) {
+            self.dispatch_dropped.fetch_add(1, Ordering::Relaxed);
         }
 
         pub(crate) fn record_worker_handoff(

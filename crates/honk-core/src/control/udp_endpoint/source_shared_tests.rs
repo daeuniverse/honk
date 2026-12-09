@@ -226,6 +226,40 @@ struct Fixture {
     built: Mutex<Vec<Weak<MemoryTransport>>>,
 }
 
+#[tokio::test]
+async fn source_owner_and_receiver_need_live_credit_before_publication() {
+    let root = honk_netstack::MemoryBudget::new(384 << 20);
+    let fixture = Fixture::at(false, 2, "127.0.0.1:1080".parse().unwrap(), Some(&root)).await;
+    let pool = &fixture.pool;
+    let cap = pool.live_cap.as_ref().unwrap();
+    let before = root.used();
+    for free in [0, super::budget::RECEIVE_BYTES] {
+        let hold = cap.reserve(cap.limit() - free).unwrap();
+        assert!(
+            fixture
+                .fresh(fixture.client(), None)
+                .commit(pool)
+                .await
+                .is_err()
+        );
+        assert!(pool.sources.is_empty() && pool.source_tasks.lock().is_empty());
+        assert_eq!(pool.source_slots.available_permits(), 2);
+        assert_eq!(root.used(), before);
+        assert_eq!(cap.used(), hold.bytes());
+        drop(hold);
+    }
+    let attachment = fixture
+        .fresh(fixture.client(), None)
+        .commit(pool)
+        .await
+        .unwrap();
+    assert!(cap.used() > super::budget::RECEIVE_BYTES);
+    assert_eq!(root.used() - before, cap.used());
+    drop(attachment);
+    assert!(pool.shutdown().await.joined);
+    assert_eq!(cap.used(), 0);
+}
+
 impl Fixture {
     async fn new(ipv6: bool, capacity: usize) -> Self {
         Self::at(ipv6, capacity, "127.0.0.1:1080".parse().unwrap(), None).await

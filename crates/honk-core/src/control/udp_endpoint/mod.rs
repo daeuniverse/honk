@@ -10,7 +10,7 @@
 #[cfg(test)]
 use self::driver::TRANSPORT_SEND_TIMEOUT;
 use crate::control::netstack::{AuxiliaryBindingRetired, AuxiliaryWork, SourceWork};
-use crate::control::task_registry::TaskRegistry;
+use crate::control::task_registry::{MemoryCharge, TaskRegistry, reserve_with_cap};
 use crate::ebpf::UdpFlowOwner;
 use crate::observe::meter::CoreFlowMeter;
 use crate::stats::{ActiveConnectionGuard, OutboundTracker, StatsManager};
@@ -118,7 +118,7 @@ impl UdpTerminal {
 }
 
 mod admission;
-mod budget;
+pub(super) mod budget;
 #[cfg(packet_datapath)]
 pub(crate) mod direct;
 mod evidence;
@@ -1031,6 +1031,7 @@ pub struct UdpEndpointPool {
     #[cfg(test)]
     reservation_gate_hook: Mutex<Option<Arc<ReservationGateHook>>>,
     memory_budget: Option<Arc<honk_netstack::MemoryBudget>>,
+    pub(in crate::control) live_cap: Option<Arc<honk_netstack::MemoryBudget>>,
     metadata_slots: Option<Arc<Semaphore>>,
     completed_tasks: Option<Arc<AtomicUsize>>,
     _map_memory: Option<honk_netstack::MemoryReservation>,
@@ -1067,6 +1068,7 @@ impl UdpEndpointPool {
         let accounted = memory.is_some();
         let (
             memory_budget,
+            live_cap,
             metadata_slots,
             completed_tasks,
             map_memory,
@@ -1076,6 +1078,7 @@ impl UdpEndpointPool {
         ) = match memory {
             Some(memory) => (
                 Some(memory.budget),
+                Some(memory.live_cap),
                 Some(memory.slots),
                 Some(memory.completed_tasks),
                 Some(memory.maps),
@@ -1084,6 +1087,7 @@ impl UdpEndpointPool {
                 memory.slow_tasks,
             ),
             None => (
+                None,
                 None,
                 None,
                 None,
@@ -1133,6 +1137,7 @@ impl UdpEndpointPool {
             #[cfg(test)]
             reservation_gate_hook: Mutex::new(None),
             memory_budget,
+            live_cap,
             metadata_slots,
             completed_tasks,
             _map_memory: map_memory,

@@ -829,6 +829,30 @@ async fn driven_task_admission_failure_keeps_unspawned_owner_until_output_return
 }
 
 #[tokio::test]
+async fn unfunded_first_udp_slot_rejects_startup_and_releases_owners() {
+    use crate::control::udp_endpoint::budget::PoolMemory;
+    let first = PoolMemory::static_bytes_for(1).unwrap();
+    for remaining in [0, 4 * first - 1] {
+        let budget = MemoryBudget::new(384 << 20);
+        let pair = scope(&budget);
+        let held = budget
+            .reserve(budget.limit() - budget.used() - remaining)
+            .unwrap();
+        let (plane, _health) = local_plane().await;
+        let slots = plane.packet_udp_capacity(budget.limit(), budget.limit() - budget.used());
+        assert_eq!(slots, 0);
+        assert!(
+            PacketEndpoints::new(plane, vec![pair], slots)
+                .await
+                .is_err()
+        );
+        assert_eq!(budget.used(), held.bytes());
+        drop(held);
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
 async fn embedded_packet_reload_authorizes_only_current_subscription_revision() {
     use crate::control::{
         ControlCommand, EnginePhase, ReloadOutcome, tests::support::canonical_socks5,
@@ -1052,7 +1076,7 @@ async fn tun_dual_capture_cold_start_fits_with_retained_producer_charge() {
                 .update_for_test(|g| g.config = Arc::new(config));
         }
         let projection = plane.dns_controller.routing_projection();
-        let capacity = plane.packet_udp_capacity();
+        let capacity = plane.packet_udp_capacity(budget.limit(), budget.limit() - budget.used());
         let (endpoints, mut owner, mut drivers) =
             PacketEndpoints::start_driven(plane, vec![plain, host], capacity, None, dns_scope)
                 .await
@@ -1084,11 +1108,11 @@ async fn xdp_sharded_startup_funds_required_owners_before_optional_output() {
     use crate::control::netstack::{CAPTURE_MEMORY, DirectRelayFence, capture_realm};
 
     tokio::time::timeout(Duration::from_secs(10), async {
+        let capacity = 1;
         let mut required = None;
         for widened in [true, false] {
             let budget = MemoryBudget::new(CAPTURE_MEMORY);
-            let pressure = required.map(|bytes| budget.reserve(CAPTURE_MEMORY - bytes).unwrap());
-            let producer_bytes = pressure.as_ref().map_or(0, |grant| grant.bytes());
+            let producer = required.map(|bytes| budget.reserve(CAPTURE_MEMORY - bytes).unwrap());
             let (realm, owners) = capture_realm(1500, 1, 256, 2, 1, &budget).unwrap();
             let admission = Arc::new(AtomicBool::new(false));
             realm
@@ -1096,7 +1120,6 @@ async fn xdp_sharded_startup_funds_required_owners_before_optional_output() {
                 .unwrap();
             let (plane, _health) = packet_plane(false, "Rule", "block").await;
             let projection = plane.dns_controller.routing_projection();
-            let capacity = plane.packet_udp_capacity();
             let (endpoints, mut owner, mut drivers) = PacketEndpoints::start_driven(
                 plane,
                 vec![(realm.clone(), owners)],
@@ -1118,9 +1141,16 @@ async fn xdp_sharded_startup_funds_required_owners_before_optional_output() {
                 DirectRelayFence::new(&budget).unwrap(),
                 DirectRelayFence::new(&budget).unwrap(),
             ];
+            let pressure =
+                (!widened).then(|| budget.reserve(CAPTURE_MEMORY - budget.used()).unwrap());
+            let producer_bytes = producer.as_ref().map_or(0, |r| r.bytes())
+                + pressure.as_ref().map_or(0, |r| r.bytes());
             let before = budget.used();
             if widened {
-                required = Some(before);
+                let pool =
+                    crate::control::udp_endpoint::budget::PoolMemory::static_bytes_for(capacity)
+                        .unwrap();
+                required = Some(before + 4 * pool);
             } else {
                 assert_eq!(before, CAPTURE_MEMORY);
             }
@@ -1132,7 +1162,7 @@ async fn xdp_sharded_startup_funds_required_owners_before_optional_output() {
             projection.shutdown(Duration::from_secs(1)).await;
             drop((projection, realm, fences));
             assert_eq!(budget.used(), producer_bytes);
-            drop(pressure);
+            drop((pressure, producer));
             assert_eq!(budget.used(), 0);
         }
     })

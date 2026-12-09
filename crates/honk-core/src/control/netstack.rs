@@ -2169,6 +2169,8 @@ impl PacketOwner {
             local: None,
             #[cfg(packet_datapath)]
             tun_pump: None,
+            #[cfg(packet_datapath)]
+            udp_live_cap: None,
             scope: self.scope.clone(),
             fallback: None,
             deadline: None,
@@ -2299,6 +2301,8 @@ pub struct PacketDriver {
     local: Option<Box<local::LocalOwner>>,
     #[cfg(packet_datapath)]
     tun_pump: Option<Box<crate::control::direct_io::tcp::DirectReactor>>,
+    #[cfg(packet_datapath)]
+    pub(in crate::control) udp_live_cap: Option<Arc<MemoryBudget>>,
     scope: PacketScope,
     // Kept until serviced so frequent unrelated device polls cannot postpone it.
     fallback: Option<Instant>,

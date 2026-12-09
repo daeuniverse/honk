@@ -593,7 +593,7 @@ async fn physical_tcp_batch_preserves_exported_output() {
     for (workers, members) in [(1, 1), (2, 1), (2, 2)] {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let (realm, owners) = capture_realm(1280, 1, 16, workers, members, &budget).unwrap();
-        assert_eq!(realm.queue_affine(), workers == 2 && members == 1);
+        assert_eq!(realm.queue_affine(), workers > 1);
         let scope = realm.owner(0).unwrap();
         assert_eq!(scope.0.workers, workers);
         let now = Instant::now();
@@ -1090,7 +1090,7 @@ async fn simultaneous_syn_dispatch_holds_one_owner_until_the_last_handoff_return
 
 #[tokio::test]
 async fn four_rx_queues_arbitrate_one_cold_tcp_owner() {
-    for directory in [true, false] {
+    for local in [true, false] {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let (realm, owners) = capture_realm_for_workers(
             1280,
@@ -1098,7 +1098,7 @@ async fn four_rx_queues_arbitrate_one_cold_tcp_owner() {
             16,
             4,
             1,
-            directory,
+            local,
             crate::xdp::InterfaceRole::Lan,
             TxCaps::NONE,
             &budget,
@@ -1134,21 +1134,19 @@ async fn four_rx_queues_arbitrate_one_cold_tcp_owner() {
         for rx in 0..4 {
             assert_eq!(realm.dispatch_owner(rx, view).unwrap().0.worker(), 3);
         }
-        if directory {
-            let dst = flow.local_addr();
-            let mut held = Vec::new();
-            for port in 1..client.port() {
-                match realm.tcp_dispatch(2, SocketAddr::new(client.ip(), port), dst, true) {
-                    Ok((2, Some(claim))) => held.push(claim),
-                    Err(error) if error.kind() == io::ErrorKind::OutOfMemory => break,
-                    _ => panic!("foreign or missing TCP claim"),
-                }
+        let dst = flow.local_addr();
+        let mut held = Vec::new();
+        for port in 1..client.port() {
+            match realm.tcp_dispatch(2, SocketAddr::new(client.ip(), port), dst, true) {
+                Ok((2, Some(claim))) => held.push(claim),
+                Err(error) if error.kind() == io::ErrorKind::OutOfMemory => break,
+                _ => panic!("foreign or missing TCP claim"),
             }
-            assert!(held.len() >= 1024);
-            assert_eq!(realm.ownership_dir_full(), 1);
-            assert_eq!(realm.dispatch_owner(0, view).unwrap().0.worker(), 3);
-            drop(held);
         }
+        assert!(held.len() >= 1024);
+        assert_eq!(realm.ownership_dir_full(), 1);
+        assert_eq!(realm.dispatch_owner(0, view).unwrap().0.worker(), 3);
+        drop(held);
         drop(flow);
         for owner in owners {
             owner.shutdown().await;
@@ -1160,7 +1158,7 @@ async fn four_rx_queues_arbitrate_one_cold_tcp_owner() {
 
 #[tokio::test]
 async fn migrated_fin_and_syn_keep_the_compact_time_wait_and_exported_ack_owner() {
-    for (workers, directory) in [(2, true), (3, true), (4, true), (3, false), (4, false)] {
+    for (workers, local) in [(2, true), (3, true), (4, true), (3, false), (4, false)] {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let (realm, owners) = capture_realm_for_workers(
             1280,
@@ -1168,7 +1166,7 @@ async fn migrated_fin_and_syn_keep_the_compact_time_wait_and_exported_ack_owner(
             16,
             workers,
             1,
-            directory,
+            local,
             crate::xdp::InterfaceRole::Lan,
             TxCaps::NONE,
             &budget,
@@ -1213,7 +1211,7 @@ async fn migrated_fin_and_syn_keep_the_compact_time_wait_and_exported_ack_owner(
         .unwrap();
         let quote = wire::PacketView::from_slice(&ptb[..size]);
         assert_eq!(realm.dispatch_owner(0, quote).unwrap().0.worker(), last);
-        assert_eq!(realm.tcp_directory_retains_source(client.ip()), directory);
+        assert!(realm.tcp_directory_retains_source(client.ip()));
         scope.shutdown(true);
         let view = wire::PacketView::from_slice(&late_fin);
         assert_eq!(realm.dispatch_owner(0, view).unwrap().0.worker(), last);
@@ -1570,7 +1568,7 @@ async fn local_group_exact_replacement_peak_and_one_byte_short() {
             if workers == 2 {
                 wide_dir
             } else {
-                (1024 + 72 * workers + 64 + workers).next_multiple_of(2)
+                (1024 + 72 * workers + crate::xdp::worker::CELLS + workers).next_multiple_of(2)
             }
         );
         let mut peak = if workers == 2 { 0 } else { wide_dir * stride };
@@ -1700,7 +1698,9 @@ async fn local_group_exact_replacement_peak_and_one_byte_short() {
 async fn wide_local_directory_accepts_claims_beyond_narrow_capacity() {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let (realm, owners, mut drivers) = local_group(4, &budget);
-    assert_eq!(realm.local_directory_cost().0, 1380);
+    let narrow = 1024 + 4 * 72 + crate::xdp::worker::CELLS + 4;
+    let wide = 1024 + 4 * 288 + crate::xdp::worker::CELLS + 4;
+    assert_eq!(realm.local_directory_cost().0, narrow);
     assert!(widen(&mut drivers));
     assert!(drivers.iter().all(|d| {
         d.local
@@ -1714,7 +1714,7 @@ async fn wide_local_directory_accepts_claims_beyond_narrow_capacity() {
     }));
     let dst = "203.0.113.9:443".parse().unwrap();
     let mut claims = Vec::new();
-    for i in 0..2244 {
+    for i in 0..wide {
         let src = SocketAddr::from(([192, 0, 2, 1], 1000 + i as u16));
         let (owner, claim) = realm
             .tcp_dispatch(i % 4, src, dst, true)
@@ -1734,11 +1734,43 @@ async fn wide_local_directory_accepts_claims_beyond_narrow_capacity() {
     finish_group(owners, drivers).await;
     drop(realm);
     assert_eq!(budget.used(), 0);
-    println!("WAVE2_DIRECTORY_EXECUTED narrow=1380 accepted=2244");
+    println!("WAVE2_DIRECTORY_EXECUTED narrow={narrow} accepted={wide}");
 }
 
 #[tokio::test]
-async fn shared_physical_realms_keep_their_original_dispatch_without_a_local_directory() {
+async fn local_custody_requires_one_eligible_member_not_just_a_directory() {
+    for (workers, members, local) in [(1, 1, true), (2, 1, true), (2, 2, false)] {
+        let budget = MemoryBudget::new(CAPTURE_MEMORY);
+        let (realm, owners) = capture_realm_for_workers(
+            1500,
+            1,
+            16,
+            workers,
+            members,
+            local,
+            crate::xdp::InterfaceRole::Lan,
+            TxCaps::NONE,
+            &budget,
+        )
+        .unwrap();
+        assert!(realm.tracks_tcp());
+        assert_eq!(realm.local_eligible(), local);
+        let mut drivers: Vec<_> = owners.iter().map(PacketOwner::hand_off).collect();
+        for driver in &mut drivers {
+            assert_eq!(
+                driver.make_local(workers).is_ok(),
+                local,
+                "{workers} workers, {members} members"
+            );
+        }
+        finish_group(owners, drivers).await;
+        drop(realm);
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
+async fn shared_physical_realms_keep_tcp_on_the_receiving_owner_without_local_custody() {
     for (workers, members) in [(1, 1), (2, 1), (2, 2), (3, 1), (4, 1), (4, 2)] {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let (realm, owners) = capture_realm_for_workers(
@@ -1753,8 +1785,9 @@ async fn shared_physical_realms_keep_their_original_dispatch_without_a_local_dir
             &budget,
         )
         .unwrap();
-        assert!(!realm.tracks_tcp());
-        assert_eq!(realm.queue_affine(), workers > 1 && members == 1);
+        assert_eq!(realm.tracks_tcp(), workers > 1);
+        assert_eq!(realm.queue_affine(), workers > 1);
+        assert!(!realm.local_eligible());
         let client = client_for(&realm, 0);
         let destination = "203.0.113.9:443".parse().unwrap();
         let syn = segment(client, 100, 0, tcp::SYN, &[]);
@@ -1762,7 +1795,7 @@ async fn shared_physical_realms_keep_their_original_dispatch_without_a_local_dir
         let (scope, claim) = realm
             .dispatch_owner(workers - 1, wire::PacketView::from_slice(&syn))
             .unwrap();
-        let worker = if members == 1 { workers - 1 } else { 0 };
+        let worker = workers - 1;
         assert_eq!(scope.worker(), worker);
         assert_eq!(scope.receive(&syn, Instant::now()), Rx::Consumed);
         drop(claim);

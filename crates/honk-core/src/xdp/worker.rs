@@ -12,9 +12,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::{mpsc, oneshot};
 
-pub(crate) const CELLS: usize = 64;
+pub(crate) const CELLS: usize = 512;
 pub(super) const THREAD_STACK: usize = 2 << 20;
-const DESTINATION: usize = 32;
+const DESTINATION: usize = 256;
 
 #[derive(Debug)]
 struct PeerSlot {
@@ -1385,15 +1385,16 @@ impl Shared {
             if realm.owners().len() == 1 || locally_retained_tcp(owner, view) {
                 Some((&realm.owners()[local], None))
             } else {
-                Some(realm.dispatch_owner(local, view)?)
+                Some(self.dispatch_owner(realm, local, view)?)
             }
         } else if realm.queue_affine() {
             None
         } else {
-            Some(realm.dispatch_owner(local, view)?)
+            Some(self.dispatch_owner(realm, local, view)?)
         };
         let tentative = fixed.as_ref().map_or(local, |(owner, _)| owner.worker());
         if driver.is_none()
+            && local < realm.owners().len()
             && tentative == local
             && let [packet] = segments
         {
@@ -1413,7 +1414,7 @@ impl Shared {
         batch.take();
         let (owner, claim) = match fixed {
             Some(route) => route,
-            None => realm.dispatch_owner(local, view)?,
+            None => self.dispatch_owner(realm, local, view)?,
         };
         if owner.worker() != local {
             let payload = if matches!(view.parse_ip(), Err(wire::ParseError::Fragment)) {
@@ -1528,7 +1529,8 @@ impl Shared {
         };
         let path = peer.as_ref().map(PeerHold::original_path).unwrap_or(path);
         let ingress_at = packet.completion_ingress();
-        let (owner, claim) = realm.dispatch_owner(0, PacketView::from_slice(packet.as_ref()))?;
+        let (owner, claim) =
+            self.dispatch_owner(realm, 0, PacketView::from_slice(packet.as_ref()))?;
         if owner.worker() == 0 {
             return self.receive_with_output_check(
                 endpoints,
@@ -2080,7 +2082,8 @@ impl Shared {
         let realm = endpoints
             .realm(envelope.scope)
             .ok_or_else(|| io::Error::other("unregistered physical realm"))?;
-        let (owner, claim) = realm.dispatch_owner(0, PacketView::from_slice(envelope.ip()))?;
+        let (owner, claim) =
+            self.dispatch_owner(realm, 0, PacketView::from_slice(envelope.ip()))?;
         if owner.worker() == 0 {
             return self.receive_with_output_check(
                 endpoints,

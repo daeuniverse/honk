@@ -2,8 +2,7 @@ use super::{
     kernel::{GROUP, Kernel, Map, page},
     ledger::Cqe,
 };
-use crate::udp::{Buffer, UdpRxMeta, sys};
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use crate::udp::{Buffer, BufferCharge, UdpRxMeta, sys};
 use linux_raw_sys::io_uring as u;
 use rustix::io_uring as r;
 use std::{
@@ -39,7 +38,7 @@ pub(super) struct Pool {
     capacity: usize,
     tail: u16,
     pub available: usize,
-    credit: Arc<MemoryReservation>,
+    credit: Arc<BufferCharge>,
 }
 
 impl Pool {
@@ -47,15 +46,15 @@ impl Pool {
         k: &Kernel,
         count: usize,
         capacity: usize,
-        budget: &Arc<MemoryBudget>,
+        reserve: impl FnOnce(usize) -> Option<BufferCharge>,
     ) -> io::Result<Self> {
         let ring_bytes = page(count * size_of::<u::io_uring_buf>());
         let slab = HEADER + NAME + sys::FULL_CONTROL + capacity;
         let bytes = ring_bytes
             + count * (slab + size_of::<Option<Buffer>>())
-            + size_of::<MemoryReservation>()
+            + size_of::<BufferCharge>()
             + 2 * size_of::<usize>();
-        let credit = Arc::new(budget.reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?);
+        let credit = Arc::new(reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?);
         let desc = Map::new(-1, ring_bytes, 0)?;
         let cells = (0..count)
             .map(|id| {
@@ -269,7 +268,10 @@ mod tests {
             capacity: 1,
             tail: 0,
             available: 0,
-            credit: Arc::new(MemoryBudget::new(1).reserve(1).unwrap()),
+            credit: Arc::new((
+                honk_netstack::MemoryBudget::new(1).reserve(1).unwrap(),
+                None,
+            )),
         };
         pool.recycle(Buffer::new(1));
     }

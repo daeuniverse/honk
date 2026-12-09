@@ -1,12 +1,12 @@
 use super::reply::{ReplyNotifications, SourceReplyPipeline};
 use super::*;
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_netstack::MemoryBudget;
 use honk_outbound::proxy::MAX_NATIVE_DATAGRAMS;
 
 pub(super) struct ReceiveSlots {
     slots: Vec<DatagramSlot>,
     // Drop wire storage before refunding either tier's grant.
-    grants: [Option<MemoryReservation>; 2],
+    grants: [Option<MemoryCharge>; 2],
 }
 impl ReceiveSlots {
     pub(super) fn new() -> Self {
@@ -23,6 +23,7 @@ impl ReceiveSlots {
         count: usize,
         backlog: impl FnOnce() -> bool,
         budget: Option<&Arc<MemoryBudget>>,
+        live_cap: Option<&Arc<MemoryBudget>>,
     ) {
         let old = self.slots.len();
         let (next, tier) = match old {
@@ -37,9 +38,11 @@ impl ReceiveSlots {
         if count != old || !backlog() {
             return;
         }
-        let Some(credit) =
-            budget.reserve((next - old) * (budget::RECEIVE_BYTES + size_of::<DatagramSlot>()))
-        else {
+        let Some(credit) = reserve_with_cap(
+            budget,
+            live_cap,
+            (next - old) * (budget::RECEIVE_BYTES + size_of::<DatagramSlot>()),
+        ) else {
             return;
         };
         self.slots.reserve_exact(next - old);
@@ -162,6 +165,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn receive_tiers_require_both_budgets_and_refund_together() {
+        let root = MemoryBudget::new(384 << 20);
+        let cap = MemoryBudget::new(root.limit() / 4);
+        let mut slots = ReceiveSlots::new();
+        for (old, next, limiting) in [(1, 4, &cap), (4, MAX_NATIVE_DATAGRAMS, &root)] {
+            let hold = limiting
+                .reserve(limiting.limit() - limiting.used())
+                .unwrap();
+            let before = (root.used(), cap.used());
+            slots.grow(old, || true, Some(&root), Some(&cap));
+            assert_eq!(slots.buffers().len(), old);
+            assert_eq!((root.used(), cap.used()), before);
+            drop(hold);
+            slots.grow(old, || true, Some(&root), Some(&cap));
+            assert_eq!(slots.buffers().len(), next);
+            assert_eq!(root.used(), cap.used());
+        }
+        drop(slots);
+        assert_eq!((root.used(), cap.used()), (0, 0));
+    }
+
     async fn turn(
         transport: &dyn PacketTransport,
         slots: &mut ReceiveSlots,
@@ -178,7 +203,7 @@ mod tests {
                 Some((std::slice::from_ref(byte), peer))
             );
         }
-        slots.grow(count, || transport.receive_backlog(), Some(memory));
+        slots.grow(count, || transport.receive_backlog(), Some(memory), None);
         assert_eq!(
             slots.buffers().len(),
             next_capacity,

@@ -450,7 +450,7 @@ async fn run_owned(
     let prepared = (|| -> anyhow::Result<_> {
         validate_config(&config)?;
         let dns = PacketEndpoints::prepare_dns_bind(&config)?;
-        let capacity = plane.packet_udp_capacity();
+        let capacity = plane.packet_udp_capacity(budget.limit(), budget.limit() - budget.used());
         ensure!(capacity != 0, "TUN requires a funded UDP endpoint capacity");
         Ok((dns, capacity))
     })();

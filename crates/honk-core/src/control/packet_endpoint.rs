@@ -747,6 +747,8 @@ impl PacketEndpoints {
             .ok_or_else(|| anyhow::anyhow!("packet ingress memory capacity"))?;
         let scopes: Arc<[PacketScope]> = scopes.iter().map(|(scope, _)| scope.clone()).collect();
         let realms: Arc<[PacketRealm]> = realms.into();
+        let udp_capacity = udp_capacity
+            .min(plane.packet_udp_capacity(budget.limit(), budget.limit() - budget.used()));
         let udp_pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(
                 udp_capacity,
@@ -838,6 +840,10 @@ impl PacketEndpoints {
                 .collect();
             if driven {
                 drivers = runtime.owners.iter().map(PacketOwner::hand_off).collect();
+                #[cfg(packet_datapath)]
+                for driver in &mut drivers {
+                    driver.udp_live_cap = shared.udp_pool.live_cap.clone();
+                }
             }
             let completed = Arc::clone(&shared.closed);
             let commands_closed = Arc::clone(&shared.commands_closed);

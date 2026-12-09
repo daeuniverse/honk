@@ -277,10 +277,66 @@ fn non_unicast_sources_do_not_acquire_a_peer_slot() {
     }
 }
 
-fn envelope(shared: &Shared, number: u8, scope: ScopeId, at: Instant) -> Envelope {
-    let first = [number; 4];
-    let last = [number + 1; 3];
-    let metadata = [number + 2; 8];
+#[test]
+fn udp_burst_and_directory_exhaustion_have_distinct_drop_counts() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (realm, _owners) = capture_realm(1500, 64, 16, 2, 2, &budget).unwrap();
+    let (shared, mut inboxes) = Shared::new(2, 1600, 4, &budget, Arc::new(true.into())).unwrap();
+    let diagnostics = Diagnostics::new(&budget, 2, 0, std::iter::empty()).unwrap();
+    shared.diagnostics.set(diagnostics.clone()).unwrap();
+    let client = (10000..20000)
+        .map(|port| SocketAddr::from(([192, 0, 2, 1], port)))
+        .find(|c| realm.worker_for_udp(*c) == 1)
+        .unwrap();
+    let dst = SocketAddr::from(([198, 51, 100, 1], 443));
+    for i in 0..200u16 {
+        let mut bytes = [0; 64];
+        let n = wire::udp::emit_packet(&mut bytes, client, dst, &i.to_be_bytes()).unwrap();
+        let bytes = &bytes[..n];
+        let (owner, claim) = shared
+            .dispatch_owner(&realm, 0, PacketView::from_slice(bytes))
+            .unwrap();
+        shared
+            .handoff_segments(
+                owner.worker(),
+                realm.scope(),
+                &[bytes],
+                Instant::now(),
+                path(),
+                Payload::Endpoint {
+                    owner: owner.clone(),
+                    check_output: false,
+                },
+                claim,
+            )
+            .expect("200 packet UDP burst");
+    }
+    for i in 0..200u16 {
+        let packet = inboxes[1].try_recv().unwrap();
+        assert!(packet.ip().ends_with(&i.to_be_bytes()));
+    }
+    let mut claims = vec![];
+    for port in 10000..20000 {
+        let packet = syn(SocketAddr::from(([192, 0, 2, 2], port)), dst);
+        match shared.dispatch_owner(&realm, 1, PacketView::from_slice(&packet)) {
+            Ok((_, claim)) => claims.push(claim.unwrap()),
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+                break;
+            }
+        }
+    }
+    let full = serde_json::json!(crate::stats::read::XdpWire(diagnostics, true));
+    assert_eq!(full["handoffs"][1][1]["packets"], "200");
+    assert_eq!(full["handoffs"][1][1]["refused"], "0");
+    assert_eq!(full["dispatch_dropped"], "1");
+    assert_eq!(realm.ownership_dir_full(), 1);
+}
+
+fn envelope(shared: &Shared, number: u32, scope: ScopeId, at: Instant) -> Envelope {
+    let first = number.to_le_bytes();
+    let last = [(number as u8).wrapping_add(1); 3];
+    let metadata = [(number as u8).wrapping_add(2); 8];
     let mut cell = shared.pool.take().unwrap();
     cell.copy(&[&first, &last], &metadata).unwrap();
     Envelope {
@@ -321,11 +377,11 @@ fn whole_scatter_handoff_is_fifo_and_processing_keeps_the_global_cell() {
         );
         let scope = ScopeId::allocate().unwrap();
         let at = Instant::now();
-        for number in 0..64 {
+        for number in 0..512 {
             assert!(
                 shared
                     .send(
-                        if number < 32 { 0 } else { dest },
+                        if number < 256 { 0 } else { dest },
                         envelope(&shared, number, scope, at)
                     )
                     .is_ok()
@@ -333,7 +389,7 @@ fn whole_scatter_handoff_is_fifo_and_processing_keeps_the_global_cell() {
         }
         assert!(
             matches!(shared.handoff_cell(dest, true, || 23), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
-            "queued and processing storage share the same 64 cells"
+            "queued and processing storage share the same 512 cells"
         );
         let processing = first.try_recv().unwrap();
         assert!(
@@ -347,36 +403,38 @@ fn whole_scatter_handoff_is_fifo_and_processing_keeps_the_global_cell() {
         let returned = shared.pool.take().unwrap();
         assert!(shared.pool.take().is_none());
         drop(returned);
-        for number in 1..32 {
+        let sequence = |packet: &Envelope| u32::from_le_bytes(packet.ip()[..4].try_into().unwrap());
+        for number in 1..256 {
             let packet = first.try_recv().unwrap();
-            assert_eq!(packet.ip()[0], number);
+            assert_eq!(sequence(&packet), number);
             assert_eq!(packet.path, path());
         }
-        for number in 32..64 {
-            assert_eq!(last.try_recv().unwrap().ip()[0], number);
+        for number in 256..512 {
+            assert_eq!(sequence(&last.try_recv().unwrap()), number);
         }
         assert_eq!(shared.pool.free.lock().len(), CELLS);
-        for number in 0..32 {
+        for number in 0..256 {
             assert!(shared.send(0, envelope(&shared, number, scope, at)).is_ok());
         }
         let refused = shared
-            .send(0, envelope(&shared, 32, scope, at))
+            .send(0, envelope(&shared, 256, scope, at))
             .err()
             .unwrap();
         assert_eq!(
-            refused.ip()[0],
-            32,
+            sequence(&refused),
+            256,
             "a full destination returns the actual owned envelope"
         );
         drop(refused);
         let full = serde_json::json!(crate::stats::read::XdpWire(diagnostics.clone(), true));
-        assert_eq!(full["cross_worker_handoffs"], "96");
+        assert_eq!(full["cross_worker_handoffs"], "768");
         assert_eq!(
             full["handoffs"][0][0],
-            serde_json::json!({"packets":"64", "l3_bytes":"448", "refused":"1", "refused_l3_bytes":"7"})
+            serde_json::json!({"packets":"512", "l3_bytes":"3584", "refused":"1", "refused_l3_bytes":"7"})
         );
-        assert_eq!(full["handoffs"][dest][0]["l3_bytes"], "224");
+        assert_eq!(full["handoffs"][dest][0]["l3_bytes"], "1792");
         assert_eq!(full["handoffs"][dest][1]["refused_l3_bytes"], "23");
+        assert_eq!(full["dispatch_dropped"], "0");
     }
 }
 
@@ -760,13 +818,15 @@ fn ipv4_halves(packet: &[u8]) -> [Vec<u8>; 2] {
 #[tokio::test]
 async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_and_fragments() {
     use futures::FutureExt as _;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     for (w, queues, syn_queue, owner) in [
         (2u8, &[2][..], 1, 1),
-        (2, &[2, 2], 1, 0),
+        (2, &[2, 2], 1, 1),
         (3, &[6], 5, 2),
         (4, &[4], 2, 2),
         (4, &[4, 1], 3, 0),
+        (4, &[4, 2], 3, 1),
+        (4, &[4, 4], 3, 3),
     ] {
         let workers = usize::from(w);
         let members = queues.len();
@@ -774,9 +834,10 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
         let incoming = queue_owner(syn_queue, workers);
         let migrated = if owner == 0 { last_rx } else { 0 };
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
+        let mtu = if members > 1 { 9000 } else { 1500 };
         let (shared, mut inboxes) = Shared::new(
             w,
-            1600,
+            mtu + 100,
             queues.iter().sum(),
             &budget,
             Arc::new(AtomicBool::new(true)),
@@ -784,7 +845,7 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
         .unwrap();
         let count = realm_worker_count(workers, queues.iter().copied());
         let (realm, owners) = capture_realm_for_workers(
-            1500,
+            mtu as u32,
             1,
             16,
             count,
@@ -820,7 +881,7 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
             realm_id: path.realm,
             device: path.device,
             link: LogicalLink {
-                mtu: 1500,
+                mtu: mtu as _,
                 mac: [4; 6],
                 path: LinkPath {
                     physical_ifindex: 2,
@@ -836,7 +897,7 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
             .map(|port| SocketAddr::from(([192, 0, 2, 1], port)))
             .filter(|client| realm.worker_for_tcp(*client, destination) == 0);
         let client = clients.next().unwrap();
-        let input = |local, segments: &[&[u8]]| {
+        let input_on = |local, segments: &[&[u8]], path| {
             shared
                 .physical_endpoint(
                     &mut None,
@@ -845,7 +906,7 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
                     local,
                     segments,
                     PacketView::new(segments).unwrap(),
-                    &mut [0; 1500],
+                    &mut [0; 9000],
                     (at, at),
                     path,
                     None,
@@ -853,6 +914,7 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
                 )
                 .unwrap()
         };
+        let input = |local, segments: &[&[u8]]| input_on(local, segments, path);
         let deliver = |inboxes: &mut [mpsc::Receiver<Envelope>], worker: usize, original: &[u8]| {
             let queued = inboxes[worker].try_recv().unwrap();
             if queued.body.is_some() {
@@ -911,7 +973,6 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
             reply.packet(),
         )
         .unwrap();
-        reply.release();
         let quoted = [&ptb[..21], &ptb[21..n]];
         input(migrated, &quoted);
         deliver(&mut inboxes, owner, &ptb[..n]);
@@ -944,6 +1005,41 @@ async fn physical_tcp_placement_follows_rx_and_recovers_migrated_scatter_quotes_
                     .is_pending()
             );
         }
+
+        if members > 1 {
+            flow.write_all(b"pending").now_or_never().unwrap().unwrap();
+            let payload = vec![0x35; 8960];
+            let jumbo = tcp_segment(client, destination, 114, server, tcp::ACK, &payload);
+            assert_eq!(jumbo.len(), 9000);
+            let moved = ReturnPath { device: 1, ..path };
+            input_on(
+                owner,
+                &[&jumbo[..4000], &jumbo[4000..8000], &jumbo[8000..]],
+                moved,
+            );
+            let mut received = vec![0; payload.len()];
+            flow.read_exact(&mut received)
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!(received, payload);
+            assert!(inboxes.iter_mut().all(|inbox| inbox.try_recv().is_err()));
+            actual.drive(at);
+            let mut sent = false;
+            while let Poll::Ready(Some(output)) =
+                actual.poll_output(&mut Context::from_waker(std::task::Waker::noop()))
+            {
+                if output.packet().ends_with(b"pending") {
+                    assert_eq!(output.flow_id(), Some(flow.flow_id()));
+                    assert_eq!(output.peer_hold().unwrap().original_path(), path);
+                    sent = true;
+                }
+                output.release();
+            }
+            assert!(sent, "pending reply must use its original bond member");
+        }
+        assert_eq!(reply.peer_hold().unwrap().original_path(), path);
+        reply.release();
 
         let next_client = clients.next().unwrap();
         let next = syn(next_client, destination);

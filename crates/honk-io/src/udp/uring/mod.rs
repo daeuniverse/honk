@@ -8,9 +8,8 @@ mod send;
 #[cfg(feature = "uring-test-support")]
 mod test_support;
 
-use super::{Buffer, MAX_SEND, UdpRxMeta, UdpTxMeta};
+use super::{Buffer, BufferCharge, MAX_SEND, UdpRxMeta, UdpTxMeta};
 use buffers::Pool;
-use honk_netstack::{MemoryBudget, MemoryReservation};
 use kernel::Kernel;
 use ledger::{CANCEL, Cqe, Operation};
 use linux_raw_sys::io_uring as u;
@@ -21,7 +20,6 @@ use std::{
     mem::ManuallyDrop,
     num::NonZeroI32,
     os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd},
-    sync::Arc,
 };
 
 thread_local! { static ISSUER: NonZeroI32 = rustix::thread::gettid().as_raw_nonzero(); }
@@ -74,7 +72,7 @@ struct State<S, P> {
     templates: Box<[libc::msghdr; 2]>,
     pool: Pool,
     k: Kernel,
-    _credit: MemoryReservation,
+    _credit: BufferCharge,
 }
 
 /// A single OS thread owns the entire ring. `drive` submits staged operations across all
@@ -89,7 +87,7 @@ pub struct UdpRing<S: AsFd + 'static, P: AsRef<[u8]> + 'static> {
 
 impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
     pub fn new(
-        budget: &Arc<MemoryBudget>,
+        reserve: impl Fn(usize) -> Option<BufferCharge>,
         slots: usize,
         buffers: usize,
         capacity: usize,
@@ -113,8 +111,11 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
             .checked_mul(slot_bytes)
             .and_then(|n| n.checked_add(size_of::<State<S, P>>() + 2 * size_of::<libc::msghdr>()))
             .ok_or(io::ErrorKind::OutOfMemory)?;
-        let credit = budget.reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?;
-        let k = Kernel::new((4 * slots + buffers + 4).next_power_of_two() as u32, budget)?;
+        let credit = reserve(bytes).ok_or(io::ErrorKind::OutOfMemory)?;
+        let k = Kernel::new(
+            (4 * slots + buffers + 4).next_power_of_two() as u32,
+            &reserve,
+        )?;
         let templates = Box::new([buffers::template(false), buffers::template(true)]);
         let starved = Vec::with_capacity(slots);
         let slots = (0..slots)
@@ -132,7 +133,7 @@ impl<S: AsFd + 'static, P: AsRef<[u8]> + 'static> UdpRing<S, P> {
                 send: Box::new(SendMsg::new()),
             })
             .collect();
-        let pool = Pool::new(&k, buffers, capacity, budget)?;
+        let pool = Pool::new(&k, buffers, capacity, &reserve)?;
         Ok(Self {
             issuer: rustix::thread::gettid().as_raw_nonzero(),
             abandoned: false,

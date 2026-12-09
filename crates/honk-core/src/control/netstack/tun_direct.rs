@@ -97,11 +97,11 @@ impl PacketDriver {
         match prepare() {
             Ok(fence) => {
                 for driver in drivers {
-                    driver
-                        .tun_pump
-                        .as_mut()
-                        .unwrap()
-                        .enable_udp(&driver.scope, fence.clone());
+                    driver.tun_pump.as_mut().unwrap().enable_udp(
+                        &driver.scope,
+                        fence.clone(),
+                        driver.udp_live_cap.as_ref(),
+                    );
                 }
                 Ok(Some(fence))
             }

@@ -246,7 +246,8 @@ impl OwnershipDir {
                 0,
                 TcpClaim {
                     resources: Arc::clone(resources),
-                    location: ClaimLocation::Directory { which: 0, bucket },
+                    which: 0,
+                    bucket,
                     index,
                 },
             ));
@@ -294,7 +295,8 @@ impl OwnershipDir {
             owner,
             TcpClaim {
                 resources: Arc::clone(resources),
-                location: ClaimLocation::Directory { which, bucket },
+                which,
+                bucket,
                 index,
             },
         ))
@@ -321,24 +323,17 @@ impl OwnershipDir {
     }
 }
 
-enum ClaimLocation {
-    Directory { which: usize, bucket: usize },
-    Shared,
-}
-
 pub(crate) struct TcpClaim {
     resources: Arc<RealmResources>,
-    location: ClaimLocation,
+    which: usize,
+    bucket: usize,
     index: usize,
 }
 
 impl TcpClaim {
     pub(in crate::control::netstack) fn publish(self, id: FlowId) {
-        let ClaimLocation::Directory { which, .. } = self.location else {
-            unreachable!("only local admissions publish")
-        };
         let dir = self.resources.directory.as_ref().unwrap();
-        let mut shard = dir.shards[which].write();
+        let mut shard = dir.shards[self.which].write();
         let entry = shard.buckets[self.index]
             .cell
             .entry
@@ -350,25 +345,15 @@ impl TcpClaim {
 
 impl Drop for TcpClaim {
     fn drop(&mut self) {
-        let ClaimLocation::Directory { which, bucket } = self.location else {
-            let mut state = self.resources.half_open.lock();
-            let cell = &mut state.claims[self.index];
-            let claim = cell.as_mut().expect("live shared dispatch claim");
-            claim.users -= 1;
-            if claim.users == 0 {
-                *cell = None;
-            }
-            return;
-        };
         let dir = self.resources.directory.as_ref().unwrap();
-        let mut shard = dir.shards[which].write();
+        let mut shard = dir.shards[self.which].write();
         let entry = shard.buckets[self.index]
             .cell
             .entry
             .as_mut()
             .expect("live TCP reservation");
         entry.claims -= 1;
-        shard.remove_if_unused(bucket, self.index);
+        shard.remove_if_unused(self.bucket, self.index);
     }
 }
 
@@ -447,50 +432,6 @@ impl PacketRealm {
         }
     }
 
-    fn shared_dispatch(
-        &self,
-        resources: &Arc<RealmResources>,
-        local: usize,
-        tuple: Tuple,
-    ) -> io::Result<(usize, Option<TcpClaim>)> {
-        let mut state = resources.half_open.lock();
-        let index = state
-            .claims
-            .iter()
-            .position(|cell| cell.as_ref().is_some_and(|entry| entry.tuple == tuple))
-            .or_else(|| state.claims.iter().position(Option::is_none))
-            .ok_or_else(capacity)?;
-        let entry = state.claims[index].get_or_insert(SharedClaim {
-            tuple,
-            preferred: local,
-            worker: None,
-            users: 0,
-        });
-        entry.users += 1;
-        let claim = TcpClaim {
-            resources: Arc::clone(resources),
-            location: ClaimLocation::Shared,
-            index,
-        };
-        if let Some(worker) = entry.worker {
-            return Ok((worker, Some(claim)));
-        }
-        let preferred = entry.preferred;
-        drop(state);
-        // Shared embeddings receive under the scope mutex and then take half_open.
-        // This temporary dispatch pin keeps the cell stable across the reverse lookup.
-        let (before, from_preferred) = self.owners().split_at(preferred);
-        let worker = from_preferred
-            .iter()
-            .chain(before)
-            .find(|owner| owner.retains_tcp(tuple.0, tuple.1))
-            .map_or(preferred, PacketScope::worker);
-        let mut state = resources.half_open.lock();
-        let entry = state.claims[index]
-            .as_mut()
-            .expect("live shared dispatch claim");
-        Ok((*entry.worker.get_or_insert(worker), Some(claim)))
-    }
     pub(crate) fn tcp_directory_owner(
         &self,
         source: SocketAddr,
@@ -536,14 +477,16 @@ impl PacketRealm {
             return Ok((self.worker_for_tcp(source, destination), None));
         };
         let tuple = canonical(source, destination);
-        let Some(dir) = &resources.directory else {
-            return self.shared_dispatch(resources, local, tuple);
-        };
+        let dir = resources
+            .directory
+            .as_ref()
+            .expect("queue-affine physical realm");
+        let preferred = local % self.owners().len();
         if syn {
-            dir.claim(resources, local, tuple, false)
+            dir.claim(resources, preferred, tuple, false)
                 .map(|(worker, claim)| (worker, Some(claim)))
         } else {
-            Ok((dir.owner(tuple, false).unwrap_or(local), None))
+            Ok((dir.owner(tuple, false).unwrap_or(preferred), None))
         }
     }
 }

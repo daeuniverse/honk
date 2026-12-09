@@ -446,14 +446,22 @@ async fn dropped_join_waiter_keeps_supervisor_until_exported_output_returns() {
 #[tokio::test]
 async fn xdp_and_packet_udp_admit_their_funded_endpoint_limits() {
     let (mut plane, _health) = local_plane().await;
+    plane.resource_budget.udp_endpoints = 2048;
+    assert_eq!(plane.packet_udp_capacity(384 << 20, 224 << 20), 1024);
+    assert_eq!(plane.packet_udp_capacity(384 << 20, 0), 0);
+    let first = crate::control::udp_endpoint::budget::PoolMemory::static_bytes_for(1).unwrap();
+    assert_eq!(plane.packet_udp_capacity(384 << 20, 4 * first - 1), 0);
+    assert_eq!(plane.packet_udp_capacity(384 << 20, 4 * first), 1);
+    let embedded = plane.packet_udp_capacity(24 << 20, 24 << 20);
+    assert!((64..1024).contains(&embedded));
     plane.resource_budget.udp_endpoints = 512;
     let budget = MemoryBudget::new(384 << 20);
     let (scope, owner) = scope(&budget);
     let baseline = budget.used();
     let target = "198.51.100.1:443".parse().unwrap();
     for (capacity, expected) in [
-        (plane.packet_udp_capacity(), 64),
-        (plane.xdp_udp_capacity(), 256),
+        (plane.packet_udp_capacity(384 << 20, 224 << 20), 512),
+        (plane.packet_udp_capacity(384 << 20, 224 << 20).min(64), 64),
     ] {
         let pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(
@@ -506,10 +514,7 @@ async fn xdp_and_packet_udp_admit_their_funded_endpoint_limits() {
         assert_eq!(budget.used(), baseline);
     }
     plane.resource_budget.udp_endpoints = 23;
-    assert_eq!(
-        (plane.xdp_udp_capacity(), plane.packet_udp_capacity()),
-        (23, 23)
-    );
+    assert_eq!(plane.packet_udp_capacity(384 << 20, 224 << 20), 23);
     drop((owner, scope));
     assert_eq!(budget.used(), 0);
 }

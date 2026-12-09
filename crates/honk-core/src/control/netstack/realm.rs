@@ -138,6 +138,16 @@ impl PacketRealm {
         self.0.owners.len() > 1 && self.0.affinity.is_some()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn local_eligible(&self) -> bool {
+        self.0.affinity.as_ref().is_some_and(|r| r.local_eligible)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn single_member(&self) -> bool {
+        self.0.affinity.as_ref().is_some_and(|r| r.single_member)
+    }
+
     pub(crate) fn datagram_sender(&self, source: SocketAddr) -> DatagramSender {
         DatagramSender {
             scope: self.0.owners[0].clone(),
@@ -159,7 +169,7 @@ impl PacketScope {
     ) -> (PacketScope, PacketOwner, PacketDriver, DatagramSender) {
         let now = Instant::now();
         let budget = MemoryBudget::new(32 << 20);
-        let resources = RealmResources::new(&budget, now, 128, 1, 0).unwrap();
+        let resources = RealmResources::new(&budget, now, 128, 1, true, true).unwrap();
         let mut cfg = Config::new([37; 32]);
         cfg.mode = Mode::Transparent {
             exclude: Default::default(),
@@ -220,20 +230,14 @@ pub(super) struct RealmResources {
     directory: Option<OwnershipDir>,
     pub(super) icmp: Mutex<(honk_netstack::IcmpState, Instant)>,
     pub(super) udp_pending: Arc<MemoryBudget>,
+    pub(super) local_eligible: bool,
+    single_member: bool,
     _memory: MemoryReservation,
 }
 
 struct HalfOpen {
     total: usize,
     sources: Box<[Option<(IpAddr, usize)>]>,
-    claims: Box<[Option<SharedClaim>]>,
-}
-
-struct SharedClaim {
-    tuple: (SocketAddr, SocketAddr),
-    preferred: usize,
-    worker: Option<usize>,
-    users: usize,
 }
 
 pub(super) struct HalfOpenHold {
@@ -247,7 +251,8 @@ impl RealmResources {
         now: Instant,
         directory_slots: usize,
         stripes: usize,
-        shared_claims: usize,
+        local_eligible: bool,
+        single_member: bool,
     ) -> io::Result<Arc<Self>> {
         let limits = honk_netstack::IcmpLimits::default();
         let bytes = honk_netstack::IcmpState::overhead_bound(limits)
@@ -258,20 +263,18 @@ impl RealmResources {
             })
             .and_then(|n| n.checked_add(1024 * size_of::<Option<(IpAddr, usize)>>()))
             .and_then(|n| n.checked_add(OwnershipDir::bytes(directory_slots)?))
-            .and_then(|n| {
-                n.checked_add(shared_claims.checked_mul(size_of::<Option<SharedClaim>>())?)
-            })
             .ok_or_else(capacity)?;
         let memory = budget.reserve(bytes).ok_or_else(capacity)?;
         Ok(Arc::new(Self {
             half_open: Mutex::new(HalfOpen {
                 total: 0,
                 sources: (0..1024).map(|_| None).collect(),
-                claims: (0..shared_claims).map(|_| None).collect(),
             }),
             directory: (directory_slots != 0).then(|| OwnershipDir::new(directory_slots, stripes)),
             icmp: Mutex::new((honk_netstack::IcmpState::new(limits), now)),
             udp_pending: MemoryBudget::new(512 * 1024),
+            local_eligible,
+            single_member,
             _memory: memory,
         }))
     }
@@ -368,7 +371,7 @@ pub(crate) fn capture_realm_for_workers(
         role.project_dns(),
     )?;
     Ok((
-        PacketRealm::from_owners(scopes, workers > 1 && members == 1)?,
+        PacketRealm::from_owners(scopes, workers > 1 && members != 0)?,
         owners,
     ))
 }
@@ -454,10 +457,12 @@ pub(super) fn capture_partition(
     let resources = if shared_realm {
         let stripes = workers.min(2);
         #[cfg(target_os = "linux")]
-        let directory_slots = if local {
-            // Only the pair prepays its wide directory; larger local groups grow it
-            // with their windows. Dispatch claims need separate slots in either case.
-            let windows = if workers == 2 { 2 } else { 1 };
+        let directory_slots = if local || (physical && workers > 1) {
+            let windows = if workers == 2 && (local || members == 1) {
+                2
+            } else {
+                1
+            };
             let claims = if workers > 1 {
                 crate::xdp::worker::CELLS + workers
             } else {
@@ -473,20 +478,15 @@ pub(super) fn capture_partition(
         } else {
             0
         };
-        #[cfg(target_os = "linux")]
-        let shared_claims = if !local && members == 1 && workers > 1 {
-            crate::xdp::worker::CELLS + workers
-        } else {
-            0
-        };
         #[cfg(not(target_os = "linux"))]
-        let (directory_slots, shared_claims) = (0, 0);
+        let directory_slots = 0;
         Some(RealmResources::new(
             budget,
             now,
             directory_slots,
             stripes,
-            shared_claims,
+            local && members == 1,
+            members == 1,
         )?)
     } else {
         None

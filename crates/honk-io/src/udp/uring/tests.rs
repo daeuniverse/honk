@@ -1,5 +1,7 @@
 use super::*;
 use crate::udp::BackendKind;
+use honk_netstack::MemoryBudget;
+use std::sync::Arc;
 use std::{
     net::UdpSocket,
     time::{Duration, Instant},
@@ -11,7 +13,7 @@ mod support;
 type Ring = UdpRing<Arc<UdpSocket>, Box<[u8]>>;
 
 fn open(b: &Arc<MemoryBudget>, n: usize, p: usize) -> Option<Ring> {
-    match Ring::new(b, n, p, 2048) {
+    match Ring::new(|bytes| b.reserve(bytes).map(|r| (r, None)), n, p, 2048) {
         Ok(r) => Some(r),
         Err(e) if support::host_unavailable(&e) => {
             eprintln!("SKIPPED_HOST_UNAVAILABLE: {e}");
@@ -91,7 +93,9 @@ fn retiring_before_or_after_tx_completion_requires_collecting_the_send() {
 #[test]
 fn unfunded_ring_does_not_consume_any_credit() {
     let b = MemoryBudget::new(1024);
-    assert!(matches!(Ring::new(&b,4,4,2048),Err(e) if e.kind()==io::ErrorKind::OutOfMemory));
+    assert!(
+        matches!(Ring::new(|n| b.reserve(n).map(|r| (r, None)),4,4,2048),Err(e) if e.kind()==io::ErrorKind::OutOfMemory)
+    );
     assert_eq!(b.used(), 0);
 }
 

@@ -4,6 +4,23 @@ use crate::control::direct_io::epoll::TOKEN_DIRECT_BIT;
 use honk_xsk::TxBatchWake;
 use std::task::Waker;
 
+impl Shared {
+    pub(super) fn dispatch_owner<'a>(
+        &self,
+        realm: &'a PacketRealm,
+        local: usize,
+        view: PacketView<'_>,
+    ) -> io::Result<(&'a PacketScope, Option<TcpClaim>)> {
+        realm.dispatch_owner(local, view).inspect_err(|error| {
+            if error.kind() == io::ErrorKind::OutOfMemory
+                && let Some(diag) = self.diagnostics.get()
+            {
+                diag.record_dispatch_drop();
+            }
+        })
+    }
+}
+
 #[derive(Default)]
 struct SecondaryRx(Option<io::Error>);
 

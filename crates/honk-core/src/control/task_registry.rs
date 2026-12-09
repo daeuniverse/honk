@@ -16,6 +16,20 @@ pub(crate) const TASK_BOOKKEEPING: usize = 512;
 // The abort pair shares an Arc allocation for the waker and flag, including header and padding.
 const ABORT_PAIR_MEMORY: usize = size_of::<AtomicWaker>() + 5 * size_of::<usize>();
 
+pub(super) type MemoryCharge = (MemoryReservation, Option<MemoryReservation>);
+
+pub(super) fn reserve_with_cap(
+    budget: &Arc<MemoryBudget>,
+    cap: Option<&Arc<MemoryBudget>>,
+    bytes: usize,
+) -> Option<MemoryCharge> {
+    let cap = match cap {
+        Some(cap) => Some(cap.reserve(bytes)?),
+        None => None,
+    };
+    Some((budget.reserve(bytes)?, cap))
+}
+
 #[derive(Default)]
 pub(super) struct TaskRegistry {
     pub(super) closed: bool,
@@ -25,7 +39,7 @@ pub(super) struct TaskRegistry {
 
 struct TaskCharge {
     state: TaskState,
-    _memory: MemoryReservation,
+    _memory: MemoryCharge,
 }
 
 enum TaskState {
@@ -55,6 +69,7 @@ fn joined_id(result: &Result<(tokio::task::Id, ()), tokio::task::JoinError>) -> 
 struct TaskCharges {
     entries: Box<[Option<TaskCharge>]>,
     budget: Arc<MemoryBudget>,
+    live_cap: Option<Arc<MemoryBudget>>,
     completed: Arc<AtomicUsize>,
     runtime: Option<tokio::runtime::Handle>,
     _bytes: MemoryReservation,
@@ -127,24 +142,26 @@ impl TaskRegistry {
     }
 
     pub(super) fn accounted(capacity: usize, budget: &Arc<MemoryBudget>) -> io::Result<Self> {
-        Self::with_completions(capacity, budget, None)
+        Self::with_completions(capacity, budget, None, None)
+    }
+
+    pub(super) fn fixed_bytes(capacity: usize, shared_counter: bool) -> Option<usize> {
+        capacity
+            .checked_mul(size_of::<Option<TaskCharge>>())?
+            .checked_add(
+                TASK_BOOKKEEPING
+                    + size_of::<TaskReaper>()
+                    + usize::from(!shared_counter) * 3 * size_of::<usize>(),
+            )
     }
 
     pub(super) fn with_completions(
         capacity: usize,
         budget: &Arc<MemoryBudget>,
         completed: Option<Arc<AtomicUsize>>,
+        live_cap: Option<&Arc<MemoryBudget>>,
     ) -> io::Result<Self> {
-        let extra = if completed.is_none() {
-            3 * size_of::<usize>()
-        } else {
-            0
-        };
-        let bytes = capacity
-            .checked_mul(size_of::<Option<TaskCharge>>())
-            .and_then(|n| n.checked_add(extra))
-            .and_then(|n| n.checked_add(TASK_BOOKKEEPING + size_of::<TaskReaper>()))
-            .ok_or_else(capacity_error)?;
+        let bytes = Self::fixed_bytes(capacity, completed.is_some()).ok_or_else(capacity_error)?;
         let reservation = budget.reserve(bytes).ok_or_else(capacity_error)?;
         Ok(Self {
             closed: false,
@@ -152,6 +169,7 @@ impl TaskRegistry {
             charges: Some(TaskCharges {
                 entries: (0..capacity).map(|_| None).collect(),
                 budget: Arc::clone(budget),
+                live_cap: live_cap.cloned(),
                 completed: completed.unwrap_or_else(|| Arc::new(AtomicUsize::new(0))),
                 runtime: None,
                 _bytes: reservation,
@@ -287,7 +305,8 @@ impl TaskRegistry {
             .checked_add(TASK_BOOKKEEPING)
             .and_then(|n| n.checked_add(buffers))
             .ok_or_else(capacity_error)?;
-        let memory = charges.budget.reserve(bytes).ok_or_else(capacity_error)?;
+        let memory = reserve_with_cap(&charges.budget, charges.live_cap.as_ref(), bytes)
+            .ok_or_else(capacity_error)?;
         let runtime = charges
             .runtime
             .get_or_insert_with(tokio::runtime::Handle::current);
@@ -541,9 +560,11 @@ mod tests {
             .build()
             .unwrap();
         let budget = MemoryBudget::new(256 << 10);
+        let cap = MemoryBudget::new(128 << 10);
         let completed = Arc::new(AtomicUsize::new(0));
         let mut tasks =
-            TaskRegistry::with_completions(2, &budget, Some(Arc::clone(&completed))).unwrap();
+            TaskRegistry::with_completions(2, &budget, Some(Arc::clone(&completed)), Some(&cap))
+                .unwrap();
         let (entered, dropping) = oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
         let release = ReleaseOnDrop(release);
@@ -586,6 +607,8 @@ mod tests {
             }
         });
         let retained = budget.used();
+        let live = cap.used();
+        assert!(live >= 65536);
         let contested = budget.limit() - retained;
         let competitor = budget.reserve(contested).unwrap();
         task.abort();
@@ -619,6 +642,7 @@ mod tests {
         });
         assert_eq!(payload_dropped.load(Ordering::SeqCst), 0);
         assert_eq!(budget.used(), budget.limit());
+        assert_eq!(cap.used(), live);
 
         drop(release);
         runtime.block_on(async {
@@ -631,6 +655,7 @@ mod tests {
             .unwrap();
         });
         assert_eq!(completed.load(Ordering::Acquire), 0);
+        assert_eq!(cap.used(), 0);
         assert_eq!(
             payload_dropped.load(Ordering::SeqCst),
             usize::from(panicking_payload)

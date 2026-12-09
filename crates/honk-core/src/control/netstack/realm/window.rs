@@ -3,7 +3,7 @@ use super::*;
 impl PacketRealm {
     /// Try the wider window while the physical capture fence is still closed.
     pub(crate) fn widen_startup_output(&self, base_bulk_frames: usize) -> bool {
-        if !self.queue_affine() || base_bulk_frames != CAPTURE_WIDE_BULK_FRAMES {
+        if !self.single_member() || base_bulk_frames != CAPTURE_WIDE_BULK_FRAMES {
             return false;
         }
         let [first, second] = self.owners() else {

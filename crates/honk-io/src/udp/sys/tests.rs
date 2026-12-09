@@ -27,10 +27,15 @@ fn standalone_credit_keeps_the_direct_queue_cell_layout() {
 const IO: BackendKind = BackendKind::Epoll;
 
 fn buffers(n: usize, cap: usize) -> Vec<Buffer> {
-    BatchGrant::reserve(&MemoryBudget::new(1 << 20), n, cap, 0)
-        .unwrap()
-        .allocate()
-        .0
+    BatchGrant::reserve(
+        |bytes| MemoryBudget::new(1 << 20).reserve(bytes).map(|r| (r, None)),
+        n,
+        cap,
+        0,
+    )
+    .unwrap()
+    .allocate()
+    .0
 }
 
 #[test]
@@ -475,20 +480,28 @@ fn packet_info_ecn_and_gro_round_trip_and_reset_on_reuse() {
 #[test]
 fn outstanding_receive_cell_keeps_its_budget_after_pool_drop() {
     let budget = MemoryBudget::new(1 << 20);
-    let (cells, owner) = BatchGrant::reserve(&budget, 2, 4096, 64)
-        .unwrap()
-        .allocate();
-    let bytes = owner.bytes();
+    let cap = MemoryBudget::new(1 << 18);
+    let (cells, owner) = BatchGrant::reserve(
+        |n| Some((budget.reserve(n)?, Some(cap.reserve(n)?))),
+        2,
+        4096,
+        64,
+    )
+    .unwrap()
+    .allocate();
+    let bytes = owner.0.bytes();
     assert!(bytes >= 2 * (4096 + size_of::<Buffer>()) + SCRATCH_BYTES + 64);
     let tight = MemoryBudget::new(bytes - 1);
-    assert!(BatchGrant::reserve(&tight, 2, 4096, 64).is_none());
+    assert!(BatchGrant::reserve(|n| tight.reserve(n).map(|r| (r, None)), 2, 4096, 64).is_none());
     assert_eq!(tight.used(), 0);
     let mut cells = cells;
     let last = cells.pop().unwrap();
     drop((cells, owner));
     assert_eq!(budget.used(), bytes);
+    assert_eq!(cap.used(), bytes);
     drop(last);
     assert_eq!(budget.used(), 0);
+    assert_eq!(cap.used(), 0);
 }
 
 #[cfg(target_os = "linux")]

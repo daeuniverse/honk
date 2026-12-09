@@ -3,10 +3,12 @@ use super::*;
 use crate::control::task_registry::capacity_error;
 use honk_netstack::{MemoryBudget, MemoryReservation};
 
-pub(super) const MAP_SHARDS: usize = 16;
+pub(super) const MAP_SHARDS: usize = 8;
 pub(super) const RECEIVE_BYTES: usize = 65_536;
-pub(super) struct PoolMemory {
+
+pub(in crate::control) struct PoolMemory {
     pub(super) budget: Arc<MemoryBudget>,
+    pub(super) live_cap: Arc<MemoryBudget>,
     pub(super) slots: Arc<Semaphore>,
     pub(super) completed_tasks: Arc<AtomicUsize>,
     pub(super) source_tasks: TaskRegistry,
@@ -15,26 +17,93 @@ pub(super) struct PoolMemory {
     pub(super) maps: MemoryReservation,
 }
 
+fn hashbrown_churn_buckets(max_entries: usize) -> Option<usize> {
+    let mut buckets: usize = 4;
+    loop {
+        let full = if buckets < 8 {
+            buckets - 1
+        } else {
+            (buckets / 8).checked_mul(7)?
+        };
+        if max_entries <= full / 2 {
+            return Some(buckets);
+        }
+        buckets = buckets.checked_mul(2)?;
+    }
+}
+
+fn hashbrown_table_bytes(buckets: usize, elem_size: usize, elem_align: usize) -> Option<usize> {
+    buckets
+        .checked_mul(elem_size)?
+        .checked_next_multiple_of(elem_align.max(16))?
+        .checked_add(buckets)?
+        .checked_add(16)
+}
+
+fn table_peak<T>(entries: usize) -> Option<usize> {
+    let table = |b| hashbrown_table_bytes(b, size_of::<T>(), align_of::<T>());
+    let buckets = hashbrown_churn_buckets(entries)?;
+    table(buckets)?.checked_add(table((buckets / 2).max(4))?)
+}
+
 impl PoolMemory {
+    fn registries(capacity: usize) -> Option<usize> {
+        TaskRegistry::fixed_bytes(capacity, true)?
+            .checked_mul(2)?
+            .checked_add(TaskRegistry::fixed_bytes(capacity.checked_add(512)?, true)?)
+    }
+
+    pub(in crate::control) fn static_bytes_for(capacity: usize) -> Option<usize> {
+        // DashMap entry reserves one insertion even for an occupied key or a discarded vacancy.
+        let probe = capacity.checked_add(1)?;
+        let shards = table_peak::<(EndpointKey, EndpointEntry)>(probe)?
+            .checked_add(table_peak::<(SourceScope, Arc<SourceOwner>)>(probe)?)?
+            .checked_mul(MAP_SHARDS)?;
+        let replies = capacity.checked_mul(MAX_REPLY_SOCKETS_PER_ENDPOINT - 1)?;
+        type Node = (
+            foreign_reply::ReplyKey,
+            Arc<ReplySocket>,
+            tokio::time::Instant,
+            [usize; 2],
+        );
+        let cached = replies
+            .checked_add(2)?
+            .checked_mul(size_of::<Node>())?
+            .checked_add(replies.checked_mul(size_of::<ReplySocket>() + 2 * size_of::<usize>())?)?;
+        shards
+            .checked_add(cached)?
+            .checked_add(table_peak::<[usize; 2]>(replies)?)?
+            .checked_add(table_peak::<EndpointRemoval>(capacity)?)?
+            .checked_add(Self::registries(capacity)?)?
+            .checked_add(
+                2 * MAP_SHARDS * 256
+                    + size_of::<UdpEndpointPool>()
+                    + size_of::<ForeignReplySockets>()
+                    + size_of::<MemoryBudget>()
+                    + 5 * size_of::<Semaphore>()
+                    + 32 * size_of::<usize>(),
+            )
+    }
+
+    pub(in crate::control) fn capacity_for_budget(bytes: usize) -> usize {
+        let (mut low, mut high) = (0usize, 1024usize);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if Self::static_bytes_for(mid).is_some_and(|price| price <= bytes) {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        low
+    }
+
     pub(super) fn new(capacity: usize, budget: Arc<MemoryBudget>) -> io::Result<Self> {
         if capacity == 0 || capacity > MAX_ENDPOINTS {
             return Err(capacity_error());
         }
-        // Every shard can retain its independent high-water capacity after churn.
-        let keyed = MAP_SHARDS
-            * (size_of::<EndpointKey>()
-                + size_of::<EndpointEntry>()
-                + size_of::<SourceScope>()
-                + size_of::<Arc<SourceOwner>>());
-        let cached = (MAX_REPLY_SOCKETS_PER_ENDPOINT + 2)
-            * (size_of::<ReplySocket>()
-                + size_of::<foreign_reply::ReplyKey>()
-                + size_of::<[usize; 8]>());
-        let bytes = capacity
-            .checked_mul(16 * (keyed + cached + size_of::<EndpointRemoval>() + 8))
-            .and_then(|bytes| {
-                bytes.checked_add(2 * MAP_SHARDS * 256 + size_of::<UdpEndpointPool>())
-            })
+        let bytes = Self::static_bytes_for(capacity)
+            .and_then(|total| total.checked_sub(Self::registries(capacity)?))
             .ok_or_else(capacity_error)?;
         tracing::debug!(
             bytes,
@@ -45,18 +114,22 @@ impl PoolMemory {
         );
         let maps = budget.reserve(bytes).ok_or_else(capacity_error)?;
         let completed_tasks = Arc::new(AtomicUsize::new(0));
-        let source_tasks =
-            TaskRegistry::with_completions(capacity, &budget, Some(Arc::clone(&completed_tasks)))?;
-        let drivers =
-            TaskRegistry::with_completions(capacity, &budget, Some(Arc::clone(&completed_tasks)))?;
-        let slow_tasks = TaskRegistry::with_completions(
-            capacity + 512,
-            &budget,
-            Some(Arc::clone(&completed_tasks)),
-        )?;
+        let live_cap = MemoryBudget::new(budget.limit() / 4);
+        let registry = |slots| {
+            TaskRegistry::with_completions(
+                slots,
+                &budget,
+                Some(Arc::clone(&completed_tasks)),
+                Some(&live_cap),
+            )
+        };
+        let source_tasks = registry(capacity)?;
+        let drivers = registry(capacity)?;
+        let slow_tasks = registry(capacity + 512)?;
         Ok(Self {
             slots: Arc::new(Semaphore::new(capacity)),
             budget,
+            live_cap,
             completed_tasks,
             source_tasks,
             drivers,
@@ -68,7 +141,7 @@ impl PoolMemory {
 
 pub(super) struct EntryMemory {
     _slot: OwnedSemaphorePermit,
-    _bytes: MemoryReservation,
+    _bytes: MemoryCharge,
 }
 
 impl UdpEndpointPool {
@@ -92,7 +165,8 @@ impl UdpEndpointPool {
         let bytes = bytes
             .checked_add(name_bytes.checked_mul(8).ok_or_else(capacity_error)?)
             .ok_or_else(capacity_error)?;
-        let reservation = budget.reserve(bytes).ok_or_else(capacity_error)?;
+        let reservation =
+            reserve_with_cap(budget, self.live_cap.as_ref(), bytes).ok_or_else(capacity_error)?;
         Ok(Some(Arc::new(EntryMemory {
             _slot: slot,
             _bytes: reservation,
@@ -121,3 +195,6 @@ impl UdpEndpointPool {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

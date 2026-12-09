@@ -27,9 +27,14 @@ pub(super) async fn exercise(
 ) {
     let q = &socket.watch.queue;
     let count = if check == Check::Gro { 3 } else { 2 };
-    let (mut cells, _credit) = BatchGrant::reserve(&q.budget, count, budget::RECEIVE_BYTES, 0)
-        .unwrap()
-        .allocate();
+    let (mut cells, _credit) = BatchGrant::reserve(
+        |n| reserve_with_cap(&q.budget, None, n),
+        count,
+        budget::RECEIVE_BYTES,
+        0,
+    )
+    .unwrap()
+    .allocate();
     if check == Check::Allocations {
         let mut reactor = DirectUdpReactor {
             native: None,

@@ -17,7 +17,7 @@ pub(in crate::control::udp_endpoint) struct SourceBurst<'a> {
     io: &'a dyn AtomicDatagrams,
     quic: bool,
     packets: VecDeque<QueuedDatagram>,
-    _credit: Option<honk_netstack::MemoryReservation>,
+    _credit: Option<MemoryCharge>,
 }
 impl<'a> SourceBurst<'a> {
     pub(in crate::control::udp_endpoint) fn new(
@@ -29,7 +29,11 @@ impl<'a> SourceBurst<'a> {
         };
         let pool = view.owner.pool.upgrade()?;
         let credit = match &pool.memory_budget {
-            Some(b) => Some(b.reserve(CAP * size_of::<QueuedDatagram>())?),
+            Some(b) => Some(reserve_with_cap(
+                b,
+                pool.live_cap.as_ref(),
+                CAP * size_of::<QueuedDatagram>(),
+            )?),
             None => None,
         };
         Some(Self {

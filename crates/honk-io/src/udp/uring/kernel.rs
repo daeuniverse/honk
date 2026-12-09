@@ -1,10 +1,9 @@
 //! Single-issuer SQ/CQ mappings. Pointers never leave the owning thread.
 
 use super::ledger::Cqe;
-use honk_netstack::{MemoryBudget, MemoryReservation};
+use crate::udp::BufferCharge;
 use linux_raw_sys::io_uring as u;
 use rustix::io_uring as r;
-use std::sync::Arc;
 use std::{
     io,
     os::fd::{AsRawFd, OwnedFd, RawFd},
@@ -120,15 +119,15 @@ pub(super) struct Kernel {
     #[cfg(test)]
     pub(super) enter_errors: std::collections::VecDeque<rustix::io::Errno>,
     pub fd: OwnedFd,
-    _memory: MemoryReservation,
+    _memory: BufferCharge,
 }
 
 impl Kernel {
-    pub fn new(n: u32, budget: &Arc<MemoryBudget>) -> io::Result<Self> {
+    pub fn new(n: u32, reserve: impl Fn(usize) -> Option<BufferCharge>) -> io::Result<Self> {
         let nbytes = n as usize;
         let entries = page(nbytes * 64);
         let upper = entries + page(4 * nbytes) + page(32 * nbytes) + 2 * page(1);
-        let mut credit = budget.reserve(upper).ok_or(io::ErrorKind::OutOfMemory)?;
+        let mut credit = reserve(upper).ok_or(io::ErrorKind::OutOfMemory)?;
         let mut p = r::io_uring_params::default();
         // External epoll needs normal task work to publish RX completions and wake the ring FD.
         p.flags = r::IoringSetupFlags::SINGLE_ISSUER;
@@ -145,10 +144,14 @@ impl Kernel {
         let q = page(p.cq_off.cqes as usize + 16 * p.cq_entries as usize);
         let one = p.features.bits() & u::IORING_FEAT_SINGLE_MMAP != 0;
         let actual = entries + if one { s.max(q) } else { s + q };
-        if !credit.try_grow(actual.saturating_sub(upper)) {
+        let extra = actual.saturating_sub(upper);
+        if !credit.0.try_grow(extra) || credit.1.as_mut().is_some_and(|cap| !cap.try_grow(extra)) {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
-        credit.shrink_to(actual);
+        credit.0.shrink_to(actual);
+        if let Some(cap) = &mut credit.1 {
+            cap.shrink_to(actual);
+        }
         let sq = Map::new(
             fd.as_raw_fd(),
             if one { s.max(q) } else { s },

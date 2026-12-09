@@ -157,7 +157,10 @@ impl Live {
             .await;
         let (stop_probes, rx) = watch::channel(false);
         let probes = observation.probes.start(state.clone(), rx);
-        let udp_capacity = options.max_udp_endpoints.min(plane.packet_udp_capacity());
+        let limit = options.tun_memory_budget_bytes;
+        let udp_capacity = options
+            .max_udp_endpoints
+            .min(plane.packet_udp_capacity(limit, limit));
         let router = crate::native_api::router_in_process(state.clone());
         Ok(Self {
             state,
@@ -173,7 +176,7 @@ impl Live {
             probes,
             stop_probes,
             udp_capacity,
-            limit: options.tun_memory_budget_bytes,
+            limit,
         })
     }
     pub(super) fn phase(&self) -> &'static str {

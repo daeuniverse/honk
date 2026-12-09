@@ -160,9 +160,8 @@ CPU 与直接生成输出共用 `Retained`（`OutputOwner` 的别名），在同
 物理 XDP 关停时，driver 可丢弃仍在 CPU 队列、尚未发布的输出，不再向设备补包。已发布的描述符保留原 owner，只有真实 CQ 才能归还；停止 worker 不能代替完成。
 
 物理 XDP 的每个逻辑入口在同一 `PacketRealm` 下使用 1–4 个独立 Stack owner。
-队列固定归 `queue_id % workers`。单物理成员、多个 owner 时，新 TCP 流优先归收包队列。队列变化不会迁移活跃流、`TIME_WAIT` 或已导出的输出：逐包回退在把报文交给任一 Stack 前先查实际持有者。同时分派的同一四元组共用一个临时、有界的归属记录。本地 TCP 目录保存实际执行 owner：单 owner 使用一条锁带，多 owner 使用两条锁带，溢出时按 0、1 顺序加锁。无目录时，分派先固定归属记录，释放半开连接锁，再检查各 Stack 是否仍持有该流。多成员 realm 仍按 TCP 四元组哈希；UDP 按规范化的客户端 IP 和源端口哈希。同一客户端套接字访问不同目的地时使用同一 worker。peer、DNS 和 UDP source 身份仍属于逻辑 realm，应用、退休与
-CQ 则保留精确 owner 和 FlowId。跨 worker 交接共用 64 个已计费 cell，每个目的
-队列最多等待 32 项，借用 RX 不会逃出 callback。Host 协调留在 worker 0；
+队列固定归 `queue_id % workers`。物理 realm 有多个 owner 时，新 TCP 流优先归收包 worker 编号对 owner 数量取余后的分片；成员队列数不同的 bond 也遵循此规则。同时到达的 SYN 共用有界归属记录。目录保存实际 owner，直到 `TIME_WAIT` 结束；收包队列变化时交给原 owner，已导出的回包保留原成员接口。UDP 按客户端 IP 和源端口分片，与目的地无关。peer、DNS 和 UDP source 身份仍归逻辑 realm，应用、退休与 CQ 保留精确 owner 和 FlowId。
+跨 worker 交接共用 512 个 cell，每个目的队列最多 256 项。`dispatch_dropped` 只计归属选择因内存不足而丢弃的包，不计邮箱已满。借用的 RX 缓冲区不会逃出回调。Host 协调留在 worker 0；
 drain 确认绑定该轮开始前观察到的 epoch，不能借用后来发布的 barrier。
 
 物理 Endpoint RX 可在同一个 scope 锁下处理队列本轮剩余额度内的报文，上限为 32 个。每个已建立连接的 TCP 报文仍须通过报头、校验和、来源准入及 Stack 对原始 FlowId 的判定。对于已持有的同一 peer，完整返回路径和 ingress 时间相同时，首个通过校验的报文执行 `last_seen = max(last_seen, ingress_at)`。同时间的后续报文重复更新会得到相同结果，因此每包在来源校验后读取 peer 权威的版本，版本相同即可复用。路径或冲突变化后必须加锁复查，版本饱和后始终加锁。批末不写回路径，因而保留其他 worker 更新的成员设备和 VLAN 优先级。
@@ -205,6 +204,8 @@ Capture 退役以 `PacketEndpoints::retains` 为准，包括控制器 DNS 查询
 plain TUN scope 仍用于队列和输出缓冲区布局。单队列 HostFacts 保留独立的执行域，不另设 DNS 表。
 
 `control::netstack::capture_scope(mtu, realms, bulk_frames, &budget)` 与 `CAPTURE_MEMORY` 让 XDP 或 TUN 的 scope 和设备/runtime 存储共用一个 384 MiB capture 预算。准入 `R` 个 realm 时，每个 Stack 的 limit 为 `192 MiB / R`，flow/slot 上限为 `min(4096 / R, 1024)`；每个 scope 保留 32 个 control frame 和 256 个 waiter。bulk 容量由调用方选择。默认 CPU backing 在分配前按每 scope `(32 + bulk_frames) * mtu.max(1280)` 字节计费：bulk 128 对应 160 个 frame，bulk 256 对应 288 个 frame。内部 `capture_scope_with_output` 可以选择单独计费的输出容量和能力，不改变逻辑 MTU。metadata 和 Stack 存储仍在同一共享预算内计费。两个 helper 都选择 `Mode::Transparent { exclude: Default::default() }`；Direct 的 **Endpoint 执行 profile** 不等于 WireGuard 的 `Mode::Endpoint`。原手工嵌入及 WireGuard 默认值不变，进展 floor 也不是 accepted-flow 总承诺。
+
+Packet UDP 池最多准入 1,024 个端点，同时受配置资源上限和内存约束。静态预算取捕获上限的十六分之一与剩余预算的四分之一中的较小值，包含哈希表扩容峰值和任务注册表；连一个槽也付不起则启动失败。池内活跃端点、任务与接收缓冲另受捕获上限四分之一的总约束（384 MiB 对应 96 MiB），闲置额度不预扣。已排队的负载（8 MiB）和 Packet 入口仍有独立上限；TCP 上限不是可与满额 UDP 同时兑现的保底。
 
 XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢出且不超过 4096 字节时，TX 可用单帧（Ethernet 加最多两层 VLAN 标签）。这不代表 RX 也一定是单帧；仍须校验分散聚集（SG）能力和实际绑定。
 

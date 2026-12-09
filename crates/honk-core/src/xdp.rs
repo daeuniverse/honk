@@ -354,7 +354,7 @@ impl Runtime {
             self.endpoints
                 .realm(realm.driver.scope())
                 .expect("prepared physical realm")
-                .tracks_tcp()
+                .local_eligible()
         };
         let total_pools = self
             .realms
@@ -1153,7 +1153,10 @@ async fn run_capture(
     } = prepared;
     let mut devices = StartupDevices(devices);
     plane.stats_handle().install_xdp(Arc::clone(&diagnostics));
-    let udp_capacity = plane.xdp_udp_capacity();
+    let udp_capacity = plane.packet_udp_capacity(
+        polling_budget.limit(),
+        polling_budget.limit() - polling_budget.used(),
+    );
     let (mut plane, started) = match shared_runtime
         .spawn(PacketEndpoints::start_driven_reclaim(
             plane,

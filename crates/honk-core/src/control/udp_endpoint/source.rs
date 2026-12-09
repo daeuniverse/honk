@@ -229,7 +229,7 @@ pub(super) struct SourceOwner {
     send_timeout_nanos: AtomicU64,
     #[cfg(test)]
     pub(super) foreign_reply_hook: Mutex<Option<Arc<ReplyAdmissionHook>>>,
-    _memory: Option<honk_netstack::MemoryReservation>,
+    _memory: Option<MemoryCharge>,
 }
 
 impl SourceOwner {
@@ -274,14 +274,15 @@ impl SourceOwner {
     ) -> Result<Arc<Self>, honk_outbound::proxy::PacketRejection> {
         let memory = match &pool.memory_budget {
             Some(budget) => Some(
-                budget
-                    .reserve(
-                        size_of::<Self>()
-                            + 2 * size_of::<usize>()
-                            + MAX_ACTIVE_TRACKERS * size_of::<(Arc<OutboundTracker>, usize)>()
-                            + 2 * MAX_RETIRED_REPLY_PEERS * size_of::<SocketAddr>(),
-                    )
-                    .ok_or(honk_outbound::proxy::PacketRejection::Capacity)?,
+                reserve_with_cap(
+                    budget,
+                    pool.live_cap.as_ref(),
+                    size_of::<Self>()
+                        + 2 * size_of::<usize>()
+                        + MAX_ACTIVE_TRACKERS * size_of::<(Arc<OutboundTracker>, usize)>()
+                        + 2 * MAX_RETIRED_REPLY_PEERS * size_of::<SocketAddr>(),
+                )
+                .ok_or(honk_outbound::proxy::PacketRejection::Capacity)?,
             ),
             None => None,
         };
@@ -999,6 +1000,7 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
                 n,
                 || owner.transport.receive_backlog(),
                 pool.memory_budget.as_ref(),
+                pool.live_cap.as_ref(),
             ),
             Err(error) => {
                 pipe.flush_all().await;

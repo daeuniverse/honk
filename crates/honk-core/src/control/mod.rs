@@ -498,14 +498,10 @@ impl ControlPlane {
         }
     }
 
-    #[cfg(any(target_os = "linux", all(feature = "embedded", packet_datapath)))]
-    pub(crate) fn packet_udp_capacity(&self) -> usize {
-        self.resource_budget.udp_endpoints.min(64)
-    }
-
-    #[cfg(all(target_os = "linux", packet_datapath))]
-    pub(crate) fn xdp_udp_capacity(&self) -> usize {
-        self.resource_budget.udp_endpoints.min(256)
+    pub(crate) fn packet_udp_capacity(&self, limit_bytes: usize, remaining_bytes: usize) -> usize {
+        let map_budget = (limit_bytes / 16).min(remaining_bytes / 4);
+        udp_endpoint::budget::PoolMemory::capacity_for_budget(map_budget)
+            .min(self.resource_budget.udp_endpoints)
     }
 
     pub(crate) fn startup_downgrades(&self) -> StartupDowngrades {

@@ -6,9 +6,9 @@ use std::sync::{Arc, OnceLock, Weak};
 #[cfg(packet_datapath)]
 use std::time::{Instant, SystemTime};
 
+use crate::control::task_registry::{MemoryCharge, reserve_with_cap};
 #[cfg(packet_datapath)]
 use honk_netstack::MemoryBudget;
-use honk_netstack::MemoryReservation;
 use honk_outbound::runtime::flow_observation::FlowObserver;
 use parking_lot::Mutex;
 #[cfg(packet_datapath)]
@@ -25,7 +25,7 @@ pub(in crate::control) struct NativeUdpTerminal {
     received_reply: AtomicBool,
     #[cfg(packet_datapath)]
     packet_drops: PacketDropSink,
-    _memory: Option<MemoryReservation>,
+    _memory: Option<MemoryCharge>,
 }
 
 struct NativeUdpState {
@@ -55,7 +55,7 @@ struct PacketDropBuffer {
     batch: Mutex<PacketDropBatch>,
     lost: AtomicBool,
     ready: Notify,
-    _memory: MemoryReservation,
+    _memory: MemoryCharge,
 }
 
 #[cfg(packet_datapath)]
@@ -67,11 +67,11 @@ enum PacketDropSink {
 
 #[cfg(packet_datapath)]
 impl PacketDropSink {
-    fn new(budget: Option<&Arc<MemoryBudget>>) -> Self {
+    fn new(budget: Option<&Arc<MemoryBudget>>, live_cap: Option<&Arc<MemoryBudget>>) -> Self {
         let Some(budget) = budget else {
             return Self::Inline;
         };
-        let Some(memory) = budget.reserve(size_of::<PacketDropBuffer>()) else {
+        let Some(memory) = reserve_with_cap(budget, live_cap, size_of::<PacketDropBuffer>()) else {
             return Self::Unfunded(AtomicBool::new(false));
         };
         Self::Deferred(Box::new(PacketDropBuffer {
@@ -236,7 +236,7 @@ impl NativeUdpTerminal {
         let memory = pool
             .memory_budget
             .as_ref()
-            .and_then(|b| b.reserve(Self::BYTES));
+            .and_then(|b| reserve_with_cap(b, pool.live_cap.as_ref(), Self::BYTES));
         if pool.memory_budget.is_some() && memory.is_none() {
             flow.mark_overflow();
             flow.finish(
@@ -252,7 +252,7 @@ impl NativeUdpTerminal {
             _memory: memory,
             flow,
             #[cfg(packet_datapath)]
-            packet_drops: PacketDropSink::new(packet_budget),
+            packet_drops: PacketDropSink::new(packet_budget, pool.live_cap.as_ref()),
             state: Mutex::new(NativeUdpState {
                 outcome: None,
                 cleaned: None,

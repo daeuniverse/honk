@@ -339,7 +339,7 @@ fn worker() -> Arc<worker::Shared> {
         1,
         2048,
         1,
-        &MemoryBudget::new(4 << 20),
+        &MemoryBudget::new(8 << 20),
         Arc::new(true.into()),
     )
     .unwrap()
