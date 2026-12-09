@@ -1567,6 +1567,8 @@ XDP additionally publishes `x-honk.xdp` from the capture owner's latest observat
 
 `dns_projection_state` distinguishes `disabled_by_config`, `inactive_no_domain_rules`, `staged_closed`, `active_tcp_udp`, `degraded_fallback` (with `dns_projection_reason`), and `closed`. `would_pass_dns` counts shadow decisions, not native traffic. `dns_projection_counters` describes the sampled bank; the full view can also include `dns_realm_revocations` as numeric realm ID/count pairs. No domain or IP is exposed.
 
+`notrack_observed` is a boolean in both views. Once true, it stays true for the capture lifetime, including reloads; it records an observed rule, not a rule hit or a projection fallback.
+
 `dns_decisions` is a low-frequency sample of cumulative counters for this capture. `pass_dns_d1` counts first native authorizations; `pass_dns_d1_pending_retry` counts reauthorized packets before a conntrack match. Neither includes CT hits or proves delivery. `drop_native_pending_conflict` counts packets whose pending owner could not be reauthorized. `dns_native_pending_capped` is a refusal of a native slot, not a drop. `drop_hold_contention`, `drop_hold_unavailable`, and `hold_guard_release_failed` distinguish an unresolved same-key race, unavailable coordination resources, and failure to release an owned guard. Counter values are decimal strings; null means no reading, not zero.
 `hold_retire_failed` records failed pending cleanup or accounting independently of the current packet's CT verdict. A confirmed CT pass is not evidence that native credit was returned.
 
@@ -1801,7 +1803,7 @@ Download or extraction failures are logged and do not stop the engine.
 ```text
 {
   outbounds: [{ name, totalConns, activeConns, upload, download, errors }],
-  xdp: null | { state, state_changed_at_unix_ms, queue_count, cross_worker_handoffs, handoffs, ownership_dir_full, udp_reply_queue_full, remote_backpressure, direct_attach_fallback, direct_attach_fallback_failed, dns_projection_state, dns_projection_reason, would_pass_dns, dns_decisions, dns_projection_counters, dns_realm_revocations?, truncated, queues },
+  xdp: null | { state, state_changed_at_unix_ms, queue_count, cross_worker_handoffs, handoffs, notrack_observed, ownership_dir_full, udp_reply_queue_full, remote_backpressure, direct_attach_fallback, direct_attach_fallback_failed, dns_projection_state, dns_projection_reason, would_pass_dns, dns_decisions, dns_projection_counters, dns_realm_revocations?, truncated, queues },
   pool: { readyHits, readyMisses, entries },
   dns: {
     socketAdmission: { refused, timeouts },

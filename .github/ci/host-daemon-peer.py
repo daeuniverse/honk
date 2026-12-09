@@ -598,7 +598,7 @@ routing {{
             assert last_seen and incarnation == binding['incarnation']
             return dict(stamp=stamp, last_seen=last_seen, cookie=cookie, binding=incarnation)
 
-    def reload(self, rules, *, expect_dns=True):
+    def reload(self, rules):
         pending = self.config.with_suffix('.pending')
         pending.write_text(self.text(rules))
         pending.replace(self.config)
@@ -619,16 +619,11 @@ routing {{
         finally:
             os.close(fd)
         dns_names = wg.dns.SHADOW_MAPS
-        if expect_dns:
-            assert dns_names <= referenced.keys(), (program, dns_names - referenced.keys())
-            for name in dns_names:
-                previous, observed = self.maps[name], referenced[name]
-                assert observed[1:] == previous[1:], (name, previous, observed)
-            self.maps.update((name, referenced[name]) for name in dns_names)
-        else:
-            assert dns_names.isdisjoint(referenced), (program, dns_names.intersection(referenced))
-            for name in dns_names:
-                self.maps.pop(name, None)
+        assert dns_names <= referenced.keys(), (program, dns_names - referenced.keys())
+        for name in dns_names:
+            previous, observed = self.maps[name], referenced[name]
+            assert observed[1:] == previous[1:], (name, previous, observed)
+            self.maps[name] = observed
         self.primary = current
 
     def mode(self, value):
@@ -1366,7 +1361,7 @@ def capacity(fixture):
         udp_trial(fixture, UPLINK[0], cached_proxy, 'proxy', sock=original)
         assert fixture.hold(fixture.primary, local(original), cached_proxy, socket.IPPROTO_UDP)['stamp'] == held
 
-        fixture.reload(f'dip({new_target[0]}/32) && dport({DIRECT}) -> block(must)', expect_dns=False)
+        fixture.reload(f'dip({new_target[0]}/32) && dport({DIRECT}) -> block(must)')
         assert occupancy(hold) == hold[4], 'hold pressure changed before reclassification'
         reclassified_at = fixture.counters('direct_unrecorded', 'hold_full')
         denied = os.urandom(37)

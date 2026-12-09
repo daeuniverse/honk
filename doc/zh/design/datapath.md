@@ -213,7 +213,9 @@ Linux 以 `NLM_F_DUMP_INTR` 标记拓扑转储时，honk 丢弃本次不完整�
 
 IPv4 和 IPv6 的原方向初始 TCP SYN 在匹配连接已进入 `TIME_WAIT` 或 `CLOSE` 时重新判定策略。回复流量、引用报文和进行中的连接保留原归属。
 
-仅支持 zone 0。启动拒绝非零或无法证明安全的 nft 和 legacy zone。运行期不安全的 nft zone 或 CT 查询合同错误仍是致命错误。legacy raw 表的周期采样可以关闭 DNS 原生转发，但不是完整的运行期 legacy zone 准入；修改 legacy zone 前应停止 honk，修改后重启。
+仅支持 zone 0。启动和运行期检查发现 nft 或 legacy zone 非零或无法确认时均会失败。协调器每秒检查 IPv4 与 IPv6 的 legacy raw 表，已观测到 `notrack` 也不跳过；这是周期采样，不是防火墙事务屏障。先在线程自身的网络命名空间读取表名，能确认表不存在时不打开 raw socket，也不请求加载模块。`notrack` 本身只告警一次并设置 `notrack_observed`，不关闭 DNS 投影。
+
+与 TC 一样，命中 DNS 事实后，Rule 模式下普通无 mark 的 Direct 在四种拨号模式中都能放行。通过外部 DoH 解析的域名可能与 honk 已知的直连域名共享 CDN 地址；未观测到的域名无法否决这条 IP 事实。honk 已观测到的域名若有冲突，或 owner 超过 32 个，仍不放行。
 
 准入的 802.3ad bond 是一个逻辑 realm，XDP 挂在物理以太网或 veth 成员上；其他 bond 模式或不支持的哈希策略被拒绝。同 realm 的 peer 可以换成员，已导出输出保持原成员。多成员 realm 使用 CPU 输出而不使用 generated output，有性能代价；单成员 bond 可以使用 generated output。realm 的 Stack owner 数为 `min(W, 成员最小队列数)`。例如配置 4 个 worker，bond 成员分别有 4 和 1 个队列，4 个 RX worker 都能收包，但只有 owner 0 驱动该 realm 的 Stack。捕获身份变化、新成员加入 bond、ENOBUFS 或 `Desynchronized` 为致命错误；carrier、LACP 状态、统计及其他设备变化忽略。地址更新刷新本机集合；成功重同步前保持已发布 map，重同步失败为致命错误。地址 dump 中断在三轮同步内重试。
 

@@ -877,6 +877,7 @@ pub(super) async fn prepare(
     // Every queue owner takes this immutable reference before registering its watches.
     assert!(workers.placements.set(Arc::new(placements)).is_ok());
     let diagnostics = diagnostics(&devices, workers.workers, &budget)?;
+    zones.report_notrack(&diagnostics);
     workers
         .diagnostics
         .set(Arc::clone(&diagnostics))
@@ -904,7 +905,6 @@ pub(super) async fn prepare(
                 Arc::clone(&diagnostics),
                 Arc::clone(&admission),
                 &budget,
-                zones.notrack_seen(),
             );
             let mut publisher = GatewayPublisher::new(
                 (policy, policy_memory),

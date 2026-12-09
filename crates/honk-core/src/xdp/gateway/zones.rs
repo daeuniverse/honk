@@ -281,77 +281,116 @@ fn nft_set_elements(bytes: &[u8]) -> io::Result<()> {
     })
 }
 
+fn no_legacy_raw(names: io::Result<impl io::Read>, net_dev_exists: impl FnOnce() -> bool) -> bool {
+    match names {
+        Ok(mut file) => {
+            let mut names = String::new();
+            file.read_to_string(&mut names).is_ok() && !names.lines().any(|line| line == "raw")
+        }
+        Err(error) => error.kind() == io::ErrorKind::NotFound && net_dev_exists(),
+    }
+}
+
 fn legacy_table(ipv6: bool, budget: ScanBudget<'_>) -> io::Result<bool> {
+    // Avoid requesting a legacy module for an absent table in the socket thread's netns.
+    let names = if ipv6 {
+        "/proc/thread-self/net/ip6_tables_names"
+    } else {
+        "/proc/thread-self/net/ip_tables_names"
+    };
+    if no_legacy_raw(std::fs::File::open(names), || {
+        std::fs::metadata("/proc/thread-self/net/dev").is_ok()
+    }) {
+        return Ok(false);
+    }
     let family = if ipv6 { libc::AF_INET6 } else { libc::AF_INET };
     let level = if ipv6 {
         libc::IPPROTO_IPV6
     } else {
         libc::IPPROTO_IP
     };
-    // SAFETY: socket takes integer arguments and returns a new descriptor.
-    let raw = unsafe {
-        libc::socket(
-            family,
-            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-            libc::IPPROTO_RAW,
-        )
-    };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: raw is a newly created, valid descriptor owned only here.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mut info = [0u8; 84];
-    info[..4].copy_from_slice(b"raw\0");
-    let mut len = info.len() as libc::socklen_t;
-    // SAFETY: info and len are writable for the exact lengths passed.
+    let socket = socket2::Socket::new(
+        family.into(),
+        socket2::Type::RAW,
+        Some(libc::IPPROTO_RAW.into()),
+    );
+    legacy_table_with(ipv6, budget, socket, |fd, option, bytes| {
+        legacy_get(fd, level, option, bytes)
+    })
+}
+
+fn legacy_get(fd: &socket2::Socket, level: i32, option: i32, bytes: &mut [u8]) -> io::Result<()> {
+    let mut len = bytes.len() as libc::socklen_t;
+    // SAFETY: both legacy queries use a writable buffer of exactly the supplied length.
     let result = unsafe {
         libc::getsockopt(
             fd.as_raw_fd(),
             level,
-            64,
-            info.as_mut_ptr().cast(),
+            option,
+            bytes.as_mut_ptr().cast(),
             &mut len,
         )
     };
     if result < 0 {
-        let error = io::Error::last_os_error();
-        // ENOPROTOOPT is nf_sockopt_find's result when no legacy handler exists.
-        if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOPROTOOPT)) {
+        Err(io::Error::last_os_error())
+    } else if len as usize != bytes.len() {
+        Err(invalid("invalid legacy table reply length"))
+    } else {
+        Ok(())
+    }
+}
+
+fn legacy_table_with<S>(
+    ipv6: bool,
+    budget: ScanBudget<'_>,
+    socket: io::Result<S>,
+    mut get: impl FnMut(&S, i32, &mut [u8]) -> io::Result<()>,
+) -> io::Result<bool> {
+    let fd = match socket {
+        Err(error)
+            if ipv6
+                && matches!(
+                    error.raw_os_error(),
+                    Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+                ) =>
+        {
             return Ok(false);
         }
-        return Err(error);
-    }
-    if len as usize != info.len() {
-        return Err(invalid("invalid legacy table info"));
-    }
-    let count = u32::from_ne_bytes([info[76], info[77], info[78], info[79]]);
-    let size = u32::from_ne_bytes([info[80], info[81], info[82], info[83]]) as usize;
-    if size > 32 * 1024 * 1024 {
-        return Err(invalid("legacy table too large"));
-    }
-    let _memory = budget.reserve(40 + size)?;
-    let mut entries = vec![0u8; 40 + size];
-    entries[..4].copy_from_slice(b"raw\0");
-    entries[32..36].copy_from_slice(&(size as u32).to_ne_bytes());
-    let mut len = entries.len() as libc::socklen_t;
-    // SAFETY: entries and len are writable for the exact lengths passed.
-    let result = unsafe {
-        libc::getsockopt(
-            fd.as_raw_fd(),
-            level,
-            65,
-            entries.as_mut_ptr().cast(),
-            &mut len,
-        )
+        other => other?,
     };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
+    let mut read_pair = || {
+        let mut info = [0u8; 84];
+        info[..4].copy_from_slice(b"raw\0");
+        get(&fd, 64, &mut info)?;
+        let count = u32::from_ne_bytes([info[76], info[77], info[78], info[79]]);
+        let size = u32::from_ne_bytes([info[80], info[81], info[82], info[83]]) as usize;
+        if size > 32 * 1024 * 1024 {
+            return Err(invalid("legacy table too large"));
+        }
+        let _memory = budget.reserve(40 + size)?;
+        let mut entries = vec![0u8; 40 + size];
+        entries[..4].copy_from_slice(b"raw\0");
+        entries[32..36].copy_from_slice(&(size as u32).to_ne_bytes());
+        get(&fd, 65, &mut entries)?;
+        legacy_entries(&entries[40..], ipv6, count)
+    };
+    let mut retries = 2;
+    loop {
+        match read_pair() {
+            Err(error)
+                if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOPROTOOPT)) =>
+            {
+                return Ok(false);
+            }
+            Err(error)
+                if retries != 0
+                    && matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) =>
+            {
+                retries -= 1
+            }
+            result => return result,
+        }
     }
-    if len as usize != entries.len() {
-        return Err(invalid("truncated legacy table"));
-    }
-    legacy_entries(&entries[40..], ipv6, count)
 }
 
 fn netfilter_socket(groups: u32, nonblocking: bool) -> io::Result<OwnedFd> {
@@ -751,8 +790,19 @@ impl ZoneAdmission {
         }
         let notrack_seen =
             legacy_table(false, scan)? | legacy_table(true, scan)? | nft_inventory(&mut net)?;
-        admission.notrack_seen = observe_notrack && notrack_seen;
+        if observe_notrack && notrack_seen {
+            admission.record_notrack();
+        }
         Ok(admission)
+    }
+
+    fn record_notrack(&mut self) {
+        if !self.notrack_seen {
+            self.notrack_seen = true;
+            tracing::warn!(
+                "Observed notrack; XDP DNS projection remains enabled. Unreachable trailing or loopback-only rules and Host egress are unaffected. If captured LAN or auxiliary L3 LAN traffic actually bypasses conntrack, non-SYN TCP can drop (DropNativePendingConflict) and distinct unconfirmed tuples can accumulate toward the 8192 pending limit until idle expiry. Set datapath.xdp.dns_projection: false on such a gateway."
+            );
+        }
     }
 
     fn drain_notifications(&mut self) -> io::Result<()> {
@@ -762,7 +812,8 @@ impl ZoneAdmission {
             if total > 32 * 1024 * 1024 {
                 return Err(invalid("nft notification backlog too large"));
             }
-            messages(&self.receive_buf[..n], |kind, _, _, payload| {
+            let mut saw_notrack = false;
+            let result = messages(&self.receive_buf[..n], |kind, _, _, payload| {
                 if kind >> 8 != 10 || payload.len() < 4 {
                     return Err(invalid("invalid nft notification"));
                 }
@@ -771,33 +822,53 @@ impl ZoneAdmission {
                 if self.observe_notrack && !self.notrack_seen && kind == (10 << 8) | 6 {
                     // A committed new rule may have been removed before the inventory dump.
                     // Only the current inventory can reject the gateway on its zone checks.
-                    self.notrack_seen = nft_rule(attributes, |_| Ok(())).unwrap_or(true);
+                    saw_notrack |= matches!(nft_rule(attributes, |_| Ok(())), Ok(true));
                 }
                 Ok(())
-            })?;
+            });
+            if saw_notrack {
+                self.record_notrack();
+            }
+            result?;
         }
         Ok(())
     }
 
     pub(crate) fn revalidate(&mut self, budget: &Arc<MemoryBudget>) -> io::Result<()> {
+        self.revalidate_with(
+            budget,
+            |scan, buf| nft_inventory(&mut Netfilter::open(scan, buf)?),
+            legacy_table,
+        )
+    }
+
+    fn revalidate_with(
+        &mut self,
+        budget: &Arc<MemoryBudget>,
+        nft: impl FnOnce(ScanBudget<'_>, &mut [u8]) -> io::Result<bool>,
+        mut legacy: impl FnMut(bool, ScanBudget<'_>) -> io::Result<bool>,
+    ) -> io::Result<()> {
         self.drain_notifications()?;
         let scan = ScanBudget {
             reserved: &self.budget,
             overflow: budget,
         };
-        let nft_notrack = nft_inventory(&mut Netfilter::open(scan, &mut self.receive_buf)?)?;
-        if self.observe_notrack && !self.notrack_seen {
-            // Legacy tables have no nft notifications. Runtime failures here leave DNS
-            // without an absence proof. Legacy zone validation is mandatory at startup.
-            self.notrack_seen = nft_notrack
-                || legacy_table(false, scan).unwrap_or(true)
-                || legacy_table(true, scan).unwrap_or(true);
+        let nft_notrack = nft(scan, &mut self.receive_buf)?;
+        let legacy_notrack = legacy(false, scan)? | legacy(true, scan)?;
+        if self.observe_notrack && (nft_notrack || legacy_notrack) {
+            self.record_notrack();
         }
         Ok(())
     }
 
     pub(crate) fn notrack_seen(&self) -> bool {
         self.notrack_seen
+    }
+
+    pub(in crate::xdp) fn report_notrack(&self, diagnostics: &super::Diagnostics) {
+        if self.notrack_seen() {
+            diagnostics.set_notrack_observed();
+        }
     }
 }
 
@@ -808,7 +879,7 @@ impl AsFd for ZoneAdmission {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -1061,17 +1132,170 @@ mod tests {
     }
 
     #[test]
+    fn proc_names_must_prove_the_raw_table_absent() {
+        for (bytes, absent) in [
+            (b"filter\nmangle\nmyraw\nraw2\n".as_slice(), true),
+            (b"", true),
+            (b"filter\nraw", false),
+            (b"raw\nfilter\n", false),
+            (b"filter\n\xff", false),
+        ] {
+            assert_eq!(no_legacy_raw(Ok(bytes), || unreachable!()), absent);
+        }
+        for (errno, dev, absent) in [
+            (libc::ENOENT, true, true),
+            (libc::ENOENT, false, false),
+            (libc::EACCES, true, false),
+            (libc::EIO, true, false),
+        ] {
+            assert_eq!(
+                no_legacy_raw(Err::<&[u8], _>(io::Error::from_raw_os_error(errno)), || dev),
+                absent
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_scan_retries_the_complete_pair_and_only_accepts_absent_tables() {
+        let root = MemoryBudget::new(40);
+        let scan = ScanBudget {
+            reserved: &root,
+            overflow: &root,
+        };
+        for ipv6 in [false, true] {
+            for errno in [libc::EAFNOSUPPORT, libc::EPROTONOSUPPORT, libc::EPERM] {
+                let result = legacy_table_with(
+                    ipv6,
+                    scan,
+                    Err::<(), _>(io::Error::from_raw_os_error(errno)),
+                    |_, _, _| unreachable!(),
+                );
+                if ipv6 && errno != libc::EPERM {
+                    assert!(!result.unwrap());
+                } else {
+                    assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+                }
+            }
+        }
+        for stage in [64, 65] {
+            for errno in [
+                libc::ENOENT,
+                libc::ENOPROTOOPT,
+                libc::EPERM,
+                libc::EINTR,
+                libc::EAGAIN,
+            ] {
+                for failures in [2, 3] {
+                    let mut attempts = 0;
+                    let result = legacy_table_with(false, scan, Ok(()), |_, option, _| {
+                        if option == 64 {
+                            attempts += 1;
+                            assert_eq!(root.used(), 0);
+                        } else {
+                            assert_eq!(root.used(), 40);
+                        }
+                        if option == stage && attempts <= failures {
+                            Err(io::Error::from_raw_os_error(errno))
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    let retry = matches!(errno, libc::EINTR | libc::EAGAIN);
+                    assert_eq!(attempts, if retry { 3 } else { 1 });
+                    if errno == libc::EPERM || (retry && failures == 3) {
+                        assert_eq!(result.unwrap_err().raw_os_error(), Some(errno));
+                    } else {
+                        assert!(!result.unwrap());
+                    }
+                    assert_eq!(root.used(), 0);
+                }
+            }
+        }
+    }
+
+    pub(in crate::xdp::gateway) fn observed_notrack(budget: &Arc<MemoryBudget>) -> ZoneAdmission {
+        let (tx, rx) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let mut zones = ZoneAdmission::subscribe(budget, true, || Ok(rx.into())).unwrap();
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(Arc::new(log.reopen().unwrap()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let valid = attr(4, &attr(1, &attr(1, b"notrack\0")));
+            for (attributes, seen) in [(rule(7), false), (valid.clone(), true), (valid, true)] {
+                let mut message = vec![0; 20];
+                message.extend(attributes);
+                let len = message.len() as u32;
+                message[..4].copy_from_slice(&len.to_ne_bytes());
+                message[4..6].copy_from_slice(&((10u16 << 8) | 6).to_ne_bytes());
+                tx.send(&message).unwrap();
+                zones.drain_notifications().unwrap();
+                assert_eq!(zones.notrack_seen(), seen);
+            }
+        });
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(
+            output.matches("datapath.xdp.dns_projection: false").count(),
+            1,
+            "{output}"
+        );
+        zones
+    }
+
+    #[test]
+    fn seen_notrack_still_rejects_legacy_zone() {
+        let root = MemoryBudget::new(ZONE_SCAN_RESERVED);
+        let mut zones = observed_notrack(&root);
+        for observe in [false, true] {
+            zones.observe_notrack = observe;
+            for nft in [false, true] {
+                let mut families = Vec::new();
+                let error = zones
+                    .revalidate_with(
+                        &root,
+                        |_, _| Ok(nft),
+                        |ipv6, _| {
+                            families.push(ipv6);
+                            if !ipv6 {
+                                return Ok(true);
+                            }
+                            let mut ct = legacy_entry(140, 168, 104, 2, b"CT");
+                            ct[202..204].copy_from_slice(&7u16.to_ne_bytes());
+                            legacy_entries(&ct, true, 1)
+                        },
+                    )
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "nonzero or dynamic xt CT target zone");
+                assert_eq!(families, [false, true]);
+            }
+        }
+    }
+
+    fn legacy_entry(
+        field: usize,
+        size: usize,
+        target_size: u16,
+        revision: u8,
+        name: &[u8],
+    ) -> Vec<u8> {
+        let next = (size as u16 + target_size).to_ne_bytes();
+        let mut entry = vec![0; size + usize::from(target_size)];
+        entry[field..field + 2].copy_from_slice(&(size as u16).to_ne_bytes());
+        entry[field + 2..field + 4].copy_from_slice(&next);
+        entry[size..size + 2].copy_from_slice(&target_size.to_ne_bytes());
+        entry[size + 2..size + 2 + name.len()].copy_from_slice(name);
+        entry[size + 31] = revision;
+        entry
+    }
+
+    #[test]
     fn legacy_ct_zone_and_mark_are_rejected() {
         for (ipv6, field, size) in [(false, 88, 112), (true, 140, 168)] {
-            let entry = |target_size: u16, revision, name: &[u8]| {
-                let next = (size as u16 + target_size).to_ne_bytes();
-                let mut entry = vec![0; size + usize::from(target_size)];
-                entry[field..field + 2].copy_from_slice(&(size as u16).to_ne_bytes());
-                entry[field + 2..field + 4].copy_from_slice(&next);
-                entry[size..size + 2].copy_from_slice(&target_size.to_ne_bytes());
-                entry[size + 2..size + 2 + name.len()].copy_from_slice(name);
-                entry[size + 31] = revision;
-                entry
+            let entry = |target_size, revision, name: &[u8]| {
+                legacy_entry(field, size, target_size, revision, name)
             };
             let notrack = entry(32, 0, b"NOTRACK");
             assert!(legacy_entries(&notrack, ipv6, 1).unwrap());
@@ -1312,16 +1536,16 @@ mod tests {
                 ZoneAdmission::read(&budget, true).is_err(),
                 "startup admitted legacy zone 7"
             );
-            admission
-                .revalidate(&budget)
-                .expect("legacy runtime edits must not trigger nft rejection");
-            assert!(admission.notrack_seen());
+            assert!(
+                admission.revalidate(&budget).is_err(),
+                "runtime admitted legacy zone 7"
+            );
             fixture_command(
                 "iptables-legacy",
                 &["-w", "2", "-t", "raw", "-F", "HONK_ZONE_TEST"],
             )?;
             admission.revalidate(&budget)?;
-            assert!(admission.notrack_seen());
+            assert!(!admission.notrack_seen());
             let mut admission = ZoneAdmission::read(&budget, true)?;
             assert!(!admission.notrack_seen());
             fixture_command(

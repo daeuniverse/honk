@@ -38,8 +38,6 @@ use std::{
     },
 };
 
-const NOTRACK_FALLBACK: DnsProjectionState = DnsProjectionState::Fallback("notrack");
-
 pub(super) fn reserve_objects<'a>(
     budget: &Arc<MemoryBudget>,
     fds: impl IntoIterator<Item = std::os::fd::BorrowedFd<'a>>,
@@ -393,7 +391,6 @@ pub(super) struct GatewayShadow {
     healthy: Arc<AtomicBool>,
     shutdown: Arc<ShutdownIntent>,
     stopped: AtomicBool,
-    notrack: AtomicBool,
     realms: Box<[(ScopeId, u32)]>,
     base_status: DnsProjectionState,
     _bindings_memory: Option<MemoryReservation>,
@@ -406,14 +403,10 @@ impl GatewayShadow {
         diagnostics: Arc<Diagnostics>,
         admission: Arc<AtomicBool>,
         budget: &Arc<MemoryBudget>,
-        notrack_seen: bool,
     ) -> Self {
         let count = realms.clone().count();
-        let notrack = count != 0 && notrack_seen;
         let (realms, base_status, memory) = if count == 0 {
             (Box::default(), DnsProjectionState::Disabled, None)
-        } else if notrack {
-            (Box::default(), NOTRACK_FALLBACK, None)
         } else if let Some(charge) = budget.reserve(count * size_of::<(ScopeId, u32)>()) {
             let mut bound = Vec::with_capacity(count);
             bound.extend(realms);
@@ -437,35 +430,14 @@ impl GatewayShadow {
             healthy: plane.datapath_health_handle(),
             shutdown: plane.shutdown_intent(),
             stopped: AtomicBool::new(false),
-            notrack: AtomicBool::new(notrack),
             realms,
             base_status,
             _bindings_memory: memory,
         }
     }
 
-    fn notrack_latched(&self) -> bool {
-        self.notrack.load(Ordering::Acquire)
-    }
-
-    fn report_status(&self, status: DnsProjectionState) {
-        self.diagnostics.dns_state(if self.notrack_latched() {
-            NOTRACK_FALLBACK
-        } else {
-            status
-        });
-    }
-
-    fn latch_notrack(&self) {
-        if self.base_status == DnsProjectionState::Disabled
-            || self.stopped.load(Ordering::Acquire)
-            || self.notrack_latched()
-        {
-            return;
-        }
-        self.notrack.store(true, Ordering::Release);
-        self.suspend();
-        self.diagnostics.dns_state(NOTRACK_FALLBACK);
+    fn inactive_dns_status(&self, has_domain_rules: bool) -> Option<DnsProjectionState> {
+        (self.realms.is_empty() || !has_domain_rules).then_some(self.base_status)
     }
 
     fn capture_ready(&self) -> bool {
@@ -475,27 +447,23 @@ impl GatewayShadow {
             && self.healthy.load(Ordering::Acquire)
     }
 
-    fn allowed(&self) -> bool {
-        self.capture_ready() && !self.notrack_latched()
-    }
-
     fn suspend(&self) -> Option<(Arc<GatewayDnsBank>, u64)> {
         self.projection.upgrade()?.close_gateway_dns()
     }
 
-    fn lock_activation(&self) -> Option<MutexGuard<'_, ()>> {
-        let start = self.shutdown.lock_capture_start().ok()?;
-        self.allowed().then_some(start)
+    fn activate(&self, bank: Arc<GatewayDnsBank>, generation: u64) {
+        self.activate_with(|projection| {
+            projection.activate_gateway_dns(Some(bank), generation, || self.capture_ready())
+        });
     }
 
-    fn activate(&self, bank: Arc<GatewayDnsBank>, generation: u64) {
-        let Some(_start) = self.lock_activation() else {
-            return;
-        };
-        if let Some(projection) = self.projection.upgrade()
-            && projection.activate_gateway_dns(Some(bank), generation, || self.allowed())
+    fn activate_with(&self, activate: impl FnOnce(&RoutingProjection) -> bool) {
+        if let Ok(_start) = self.shutdown.lock_capture_start()
+            && self.capture_ready()
+            && let Some(projection) = self.projection.upgrade()
+            && activate(&projection)
         {
-            self.report_status(DnsProjectionState::Active);
+            self.diagnostics.dns_state(DnsProjectionState::Active);
         }
     }
 
@@ -521,7 +489,6 @@ pub struct GatewayPublisher {
     failure: std::sync::OnceLock<Arc<io::Error>>,
     #[cfg(all(test, feature = "packet-ebpf"))]
     pub(super) replace_tcx_before_final: AtomicBool,
-    // Link custody orders the notrack latch against DNS activation and status publication.
     shadow: GatewayShadow,
 }
 
@@ -1275,7 +1242,7 @@ impl GatewayPublisher {
         let mut inner = self.state.inner.lock();
         inner.final_publication = None;
         if let Ok(_links) = self.state.open_links() {
-            self.shadow.report_status(inner.current.status);
+            self.shadow.diagnostics.dns_state(inner.current.status);
         }
     }
 
@@ -1283,20 +1250,12 @@ impl GatewayPublisher {
         let mut inner = self.state.inner.lock();
         inner.final_publication = None;
         let _custody = self.state.links.lock();
-        if !self.shadow.realms.is_empty()
-            && !self.shadow.stopped.load(Ordering::Acquire)
-            && !self.shadow.notrack_latched()
-        {
+        if !self.shadow.realms.is_empty() && !self.shadow.stopped.load(Ordering::Acquire) {
             self.shadow.suspend();
             self.shadow
                 .diagnostics
                 .dns_state(DnsProjectionState::Fallback("committed_degraded"));
         }
-    }
-
-    pub(super) fn latch_notrack(&self) {
-        let _custody = self.state.links.lock();
-        self.shadow.latch_notrack();
     }
 
     pub(super) fn maintain_holds(
@@ -1340,16 +1299,12 @@ impl GatewayPublisher {
                     error
                 }
             })?;
-        if let Some(bank) = &inner.current.bank
-            && !self.shadow.notrack_latched()
-        {
+        if let Some(bank) = &inner.current.bank {
             self.shadow.diagnostics.sample_dns(
                 bank,
                 self.maps.reason_count(GatewayReason::WouldPassDns).ok(),
             );
-        } else if inner.previous.is_none()
-            && (inner.current.bank.is_some() || lan.is_some_and(|arb| arb.pending() == 0))
-        {
+        } else if inner.previous.is_none() && lan.is_some_and(|arb| arb.pending() == 0) {
             self.compact_static(&mut inner)?;
         }
         Ok(())
@@ -1512,31 +1467,37 @@ mod tests {
         }
     }
 
-    #[test]
-    fn notrack_latch_refuses_late_dns_activation() {
-        let budget = MemoryBudget::new(4096);
-        let shadow = GatewayShadow {
-            projection: Weak::new(),
-            diagnostics: Diagnostics::new(&budget, 1, 0, std::iter::empty()).unwrap(),
-            admission: Arc::new(AtomicBool::new(true)),
-            healthy: Arc::new(AtomicBool::new(true)),
-            shutdown: Arc::new(ShutdownIntent::default()),
-            stopped: AtomicBool::new(false),
-            notrack: AtomicBool::new(false),
-            realms: Box::new([(ScopeId::allocate().unwrap(), 1)]),
-            base_status: DnsProjectionState::NoDomainRules,
-            _bindings_memory: None,
-        };
-        assert!(shadow.lock_activation().is_some());
-        shadow.latch_notrack();
-        assert!(shadow.lock_activation().is_none());
-        shadow.report_status(DnsProjectionState::Staged);
-        let status = serde_json::json!(crate::stats::read::XdpWire(
-            shadow.diagnostics.clone(),
-            false
-        ));
-        assert_eq!(status["dns_projection_state"], "degraded_fallback");
-        assert_eq!(status["dns_projection_reason"], "notrack");
+    #[tokio::test]
+    async fn notrack_observed_keeps_dns_activation() {
+        let plane = crate::control::tests::support::control_plane(Default::default());
+        let budget = MemoryBudget::new(8 << 20);
+        let zones = zones::tests::observed_notrack(&budget);
+        let diagnostics = Diagnostics::new(&budget, 1, 0, std::iter::empty()).unwrap();
+        zones.report_notrack(&diagnostics);
+        let shadow = GatewayShadow::new(
+            std::iter::once((ScopeId::allocate().unwrap(), 1)),
+            &plane,
+            diagnostics.clone(),
+            Arc::new(AtomicBool::new(true)),
+            &budget,
+        );
+        let mut activated = false;
+        if shadow.inactive_dns_status(true).is_none() {
+            shadow.activate_with(|_| {
+                activated = true;
+                true
+            });
+        }
+        assert!(activated, "observed notrack prevented DNS activation");
+        for full in [false, true] {
+            let status = serde_json::json!(crate::stats::read::XdpWire(diagnostics.clone(), full));
+            assert_eq!(status["dns_projection_state"], "active_tcp_udp");
+            assert_eq!(
+                status.get("dns_projection_reason"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(status["notrack_observed"], true);
+        }
     }
 
     #[test]

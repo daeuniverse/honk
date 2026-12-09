@@ -11,7 +11,6 @@ use aya_obj::generated::{
     BPF_JGT, BPF_JMP, BPF_JNE, BPF_JSET, BPF_K, BPF_LD, BPF_LDX, BPF_MEM, BPF_MOV, BPF_OR, BPF_ST,
     BPF_STX, BPF_W, BPF_X, bpf_insn,
 };
-use honk_config::types::DialMode;
 use honk_ebpf_common::xdp_gateway::{
     GATEWAY_DNS_BITMAP_OFFSET, GATEWAY_DNS_READY, GATEWAY_ROUTE_NEED_DNS,
 };
@@ -357,7 +356,6 @@ pub fn emit_gateway_routing_program(
 fn emit_gateway_terminal(
     asm: &mut Assembler,
     action: KernelAction,
-    dial_mode: DialMode,
     dns_shadow: bool,
 ) -> anyhow::Result<()> {
     let direct = action.outbound == honk_ebpf_common::OutboundIndex::Direct as u8
@@ -379,14 +377,9 @@ fn emit_gateway_terminal(
         asm.ldx_w(R0, R6, INPUT_FLAGS)?;
         asm.and_imm(R0, ROUTING_INPUT_ALLOW_DIRECT_FINALITY as i32)?;
         asm.jump(BPF_JEQ, R0, 0, denied)?;
-        let skip_domain_final = (dns_shadow && dial_mode == DialMode::Ip).then(|| asm.label());
-        if dns_shadow {
-            asm.jump(
-                BPF_JSET,
-                READY,
-                GATEWAY_DNS_READY,
-                skip_domain_final.unwrap_or(denied),
-            )?;
+        let skip_domain_final = dns_shadow.then(|| asm.label());
+        if let Some(skip) = skip_domain_final {
+            asm.jump(BPF_JSET, READY, GATEWAY_DNS_READY, skip)?;
         }
         asm.ldx_w(R0, R7, DOMAIN_FINAL)?;
         asm.jump(BPF_JEQ, R0, 0, denied)?;
@@ -577,7 +570,7 @@ fn emit_routing_program_inner(
             )?;
             emit_trace_or(&mut asm, TRACE_FLAGS, ROUTE_TRACE_COMPLETE)?;
             if gateway {
-                emit_gateway_terminal(&mut asm, rule.action, plan.dial_mode, dns_shadow)?;
+                emit_gateway_terminal(&mut asm, rule.action, dns_shadow)?;
             } else {
                 asm.mov_imm(R0, 0)?;
                 asm.exit()?;
@@ -601,7 +594,7 @@ fn emit_routing_program_inner(
     )?;
     emit_trace_or(&mut asm, TRACE_FLAGS, ROUTE_TRACE_COMPLETE)?;
     if gateway {
-        emit_gateway_terminal(&mut asm, plan.fallback, plan.dial_mode, dns_shadow)?;
+        emit_gateway_terminal(&mut asm, plan.fallback, dns_shadow)?;
     } else {
         asm.mov_imm(R0, 0)?;
         asm.exit()?;

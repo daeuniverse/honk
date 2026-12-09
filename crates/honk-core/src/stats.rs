@@ -424,7 +424,7 @@ pub(crate) mod xdp {
     use honk_xsk::{GatewayMaps, RingSnapshot, SocketStats};
     use parking_lot::Mutex;
     pub(crate) mod wire;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::{io, sync::Arc, time::SystemTime};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -539,6 +539,7 @@ pub(crate) mod xdp {
         pub(super) worker_pressure: [AtomicU64; 3],
         pub(super) direct_attach_fallback: AtomicU64,
         pub(super) direct_attach_fallback_failed: AtomicU64,
+        notrack_observed: AtomicBool,
         _memory: MemoryReservation,
     }
 
@@ -585,8 +586,18 @@ pub(crate) mod xdp {
                 worker_pressure: Default::default(),
                 direct_attach_fallback: AtomicU64::new(0),
                 direct_attach_fallback_failed: AtomicU64::new(0),
+                notrack_observed: AtomicBool::new(false),
                 _memory: memory,
             }))
+        }
+
+        pub(crate) fn set_notrack_observed(&self) {
+            self.notrack_observed.store(true, Ordering::Relaxed);
+        }
+
+        #[cfg(any(test, feature = "native-api", feature = "clash-api"))]
+        pub(crate) fn notrack_observed(&self) -> bool {
+            self.notrack_observed.load(Ordering::Relaxed)
         }
 
         pub(crate) fn dns_state(&self, status: DnsProjectionState) {
@@ -716,6 +727,96 @@ pub(crate) mod xdp {
                 read_errors: 0,
                 rings: None,
             }
+        }
+
+        #[cfg(all(feature = "clash-api", feature = "native-api"))]
+        #[tokio::test]
+        async fn notrack_observation_reaches_clash_and_both_native_views() -> anyhow::Result<()> {
+            use crate::{
+                clash_api,
+                native_api::{NativeServer, NativeState},
+            };
+            use tokio::net::TcpListener;
+
+            let mut config = honk_config::Config::default();
+            config.global.nfqueue_enable = false;
+            config.experimental.native_api.enabled = true;
+            config.experimental.native_api.secret = "local-test-token".into();
+            config.ensure_builtin_nodes();
+            let mut plane = crate::control::tests::support::control_plane(config);
+            let mode = Arc::new(parking_lot::RwLock::new(crate::mode::ModeState::new(
+                "Rule", "Proxy",
+            )));
+            plane.set_mode_state(mode.clone());
+            let flags = plane.ensure_datapath_flags_coordinator()?;
+            let diagnostics =
+                Diagnostics::new(&MemoryBudget::new(1 << 20), 1, 1, [queue()].into_iter())?;
+            plane.stats_handle().install_xdp(diagnostics.clone());
+            let clash = clash_api::router(Arc::new(clash_api::ClashState {
+                published: plane.published(),
+                stats: plane.stats_handle(),
+                alive_set: plane.alive_set(),
+                cache_db: None,
+                connection_tracker: plane.connection_tracker(),
+                proxy_registry: plane.proxy_registry(),
+                mode_state: mode,
+                datapath_flags: flags,
+                control: None,
+                ui_download: plane.ui_download_handle(),
+                secret: String::new(),
+                connection_pool: plane.connection_pool(),
+                external_ui: String::new(),
+                log_handle: clash_api::logs::layer::<tracing_subscriber::Registry>().1,
+                dns_service: plane.dns_service(),
+                stream_samplers: Default::default(),
+            }));
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let clash_addr = listener.local_addr()?;
+            let clash_server = tokio::spawn(async move { axum::serve(listener, clash).await });
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let native_addr = listener.local_addr()?;
+            let state = NativeState::new(
+                &mut plane,
+                native_addr,
+                SystemTime::now(),
+                std::time::Instant::now(),
+            )
+            .await?;
+            let native_server = NativeServer::start(listener, Arc::new(state));
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()?;
+            for seen in [false, true] {
+                if seen {
+                    diagnostics.set_notrack_observed();
+                    diagnostics.dns_state(DnsProjectionState::Staged);
+                }
+                for (addr, path, pointer, full) in [
+                    (clash_addr, "/stats", "/xdp", true),
+                    (native_addr, "/api/v1/datapath", "/x-honk/xdp", false),
+                    (
+                        native_addr,
+                        "/api/v1/datapath?detail=full",
+                        "/x-honk/xdp",
+                        true,
+                    ),
+                ] {
+                    let mut request = client.get(format!("http://{addr}{path}"));
+                    if addr == native_addr {
+                        request = request.bearer_auth("local-test-token");
+                    }
+                    let body: serde_json::Value =
+                        request.send().await?.error_for_status()?.json().await?;
+                    let xdp = body.pointer(pointer).expect("installed XDP diagnostics");
+                    assert_eq!(xdp["notrack_observed"].as_bool(), Some(seen), "{path}");
+                    assert_eq!(xdp.get("queues").is_some(), full, "{path}");
+                }
+            }
+            native_server.shutdown().await;
+            clash_server.abort();
+            assert!(clash_server.await.unwrap_err().is_cancelled());
+            Ok(())
         }
 
         #[test]

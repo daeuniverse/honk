@@ -97,7 +97,7 @@ impl Serialize for XdpWire {
             let (_, n) = bank.sample_stats(&mut realms);
             fields! { out; dns_realm_revocations: realms[..n] }
         }
-        fields! { out; handoffs: handoffs, ownership_dir_full: number(&d.worker_pressure[0]), queue_count: count }
+        fields! { out; handoffs: handoffs, notrack_observed: d.notrack_observed(), ownership_dir_full: number(&d.worker_pressure[0]), queue_count: count }
         let queues = Queues {
             diagnostics: d,
             count,

@@ -754,7 +754,7 @@ fn gateway_dns_shadow_terminal_matches_canonical_action_with_mode_and_port_gates
                             let would_pass = endpoint.outbound == "direct"
                                 && endpoint.mark.unwrap_or(0) == 0
                                 && port != 53
-                                && (endpoint.must || (dial == DialMode::Ip && mode == "Rule"));
+                                && (endpoint.must || mode == "Rule");
                             assert_eq!(
                                 result,
                                 i64::from(would_pass),
@@ -1024,7 +1024,7 @@ fn host_gateway_process_can_exclude_an_unresolved_domain_before_dns() {
                             let action = assert_router_action(&router, &conn, &ids, decision);
                             let offload = action.outbound == "direct"
                                 && (!needs_dns || port != 53)
-                                && (action.must || (allow && dial == DialMode::Ip));
+                                && (action.must || allow);
                             assert_eq!(
                                 verdict,
                                 i64::from(offload),

@@ -20,7 +20,7 @@ LEGACY_CASES = (
     'learn-wan', 'wan', 'static-port-53', 'learn-conflict', 'lan-conflict', 'learn-zero',
     'lan-known-zero', 'learn-expiry', 'lan-before-expiry', 'lan-expired',
 )
-LEGACY_NATIVE = ('lan-a', 'lan-aaaa', 'lan-before-expiry')
+LEGACY_NATIVE = ('lan-a', 'lan-aaaa', 'lan-known-zero', 'lan-before-expiry')
 TABLE = 'inet honk_dns_udp_wire'
 
 
@@ -301,7 +301,7 @@ def wire(f, profile, pid, log):
             assert time.monotonic_ns() < a['value']['valid_before_mono_ns'], a
         packet('lan-conflict', f.TARGET4, fact='absent')
         learn('learn-zero', 'zero.test', 1)
-        packet('lan-known-zero', f.STATIC, fact='zero')
+        packet('lan-known-zero', f.STATIC, fact='zero', eligible=True)
         deadline = learn('learn-expiry', 'expire.pass-shadow.test', 1)
         expiring = packet('lan-before-expiry', f.EXPIRING, fact='live', eligible=True)
         if enabled:

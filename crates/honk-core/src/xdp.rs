@@ -484,9 +484,7 @@ impl Runtime {
     fn revalidate_gateway_zones(&mut self) -> io::Result<()> {
         let result = self.zones.revalidate(&self.polling_budget);
         // A notification can supply evidence before a hard inventory failure.
-        if self.zones.notrack_seen() {
-            self.gateway.latch_notrack();
-        }
+        self.zones.report_notrack(&self.diagnostics);
         result
     }
 

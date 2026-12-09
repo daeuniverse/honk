@@ -126,11 +126,8 @@ impl GatewayPublisher {
         inner: &mut PublisherInner,
         plan: &RoutingPushPlan,
     ) -> io::Result<Option<DnsProjectionState>> {
-        if self.shadow.notrack_latched() {
-            return Ok(Some(NOTRACK_FALLBACK));
-        }
-        if self.shadow.realms.is_empty() || !plan.has_domain_rules {
-            return Ok(Some(self.shadow.base_status));
+        if let Some(status) = self.shadow.inactive_dns_status(plan.has_domain_rules) {
+            return Ok(Some(status));
         }
         let candidate = GatewayDnsBank::new(&self.budget, plan.fingerprint, &self.shadow.realms)
             .and_then(|bank| {
@@ -298,7 +295,7 @@ impl GatewayPublisher {
             }
             let _links = self.state.open_links()?;
             inner.current.status = status;
-            self.shadow.report_status(status);
+            self.shadow.diagnostics.dns_state(status);
             return Ok(());
         }
         let suspended = inner
@@ -377,7 +374,7 @@ impl GatewayPublisher {
         self.finish_transition(inner, true)?;
         let _links = self.state.open_links()?;
         Self::exchange(inner);
-        self.shadow.report_status(inner.current.status);
+        self.shadow.diagnostics.dns_state(inner.current.status);
         Ok(())
     }
 
@@ -620,7 +617,7 @@ impl GatewayPublisher {
         self.finish_transition(&mut inner, true)?;
         let _links = self.state.open_links()?;
         Self::exchange(&mut inner);
-        self.shadow.report_status(inner.current.status);
+        self.shadow.diagnostics.dns_state(inner.current.status);
         let suspended = inner.previous.take().unwrap().suspended;
         self.shadow.resume(&inner, suspended);
         Ok(())
@@ -638,11 +635,7 @@ impl GatewayPublisher {
         if inner.current.policy.bytecode.fingerprint != plan.fingerprint {
             return Ok(());
         }
-        let status = if self.shadow.notrack_latched() {
-            NOTRACK_FALLBACK
-        } else {
-            inner.current.status
-        };
+        let status = inner.current.status;
         let arb = self.static_arbitration(inner)?;
         let (generation, programs) = match self.build_generation(inner, &plan, None, arb, status) {
             Ok(candidate) => candidate,
