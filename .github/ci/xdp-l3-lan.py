@@ -31,7 +31,7 @@ STATIC, NEXT_STATIC = dns.STATIC, '198.51.100.8'
 ROLLBACK = 'xdp::tests::driven_kernel::gateway::kernel_gateway_auxiliary_mixed_rollback'
 SOCKET_TIMEOUT = 8
 UDP_SEGMENT, UDP_SEGMENT_SIZE, UDP_SEGMENTS = 103, 1181, 24
-TCX_INGRESS, TCX_LINK, SCHED_CLS = 46, 11, 3
+TCX_INGRESS, TCX_EGRESS, TCX_LINK, SCHED_CLS = 46, 47, 11, 3
 OBSERVER_NAME = 'smoke_wg_rx'
 OBSERVATIONS = 1024
 INGRESS_RECORD = struct.Struct('=4I44si')
@@ -172,9 +172,9 @@ def wg_peer(keys, peer):
         ip('wgpeer', 'route', 'add', subnet, 'dev', 'wpeer0')
 
 
-def wg_reset_peer(keys):
+def wg_reset_peer(keys, previous=None):
     # A recreated DUT has no session for packets encrypted by the surviving peer.
-    inside('wgpeer', 'wg', 'set', 'wpeer0', 'peer', keys[1], 'remove')
+    inside('wgpeer', 'wg', 'set', 'wpeer0', 'peer', previous or keys[1], 'remove')
     inside('wgpeer', 'wg', 'set', 'wpeer0', 'peer', keys[1],
            'allowed-ips', WG_PEER_ALLOWED_IPS, 'endpoint', WG_PEER_ENDPOINT)
 
@@ -368,6 +368,31 @@ def physical():
         finally:
             os.close(fd)
     return program, maps, index
+
+
+def physical_owner(pid):
+    program, maps, index = physical()
+    owners = set()
+    for path in Path(f'/proc/{pid}/fdinfo').iterdir():
+        try:
+            match = re.search(r'^link_id:\s+(\d+)$', path.read_text(), re.M)
+        except FileNotFoundError:
+            continue
+        if match:
+            identity = int(match[1])
+            with dns.namespace('dut'):
+                fd = dns.probe.bpf(30, dns.probe.Id(id=identity))
+                try:
+                    kind, link, target, ifindex = struct.unpack_from('=III4xI', dns.info(fd, 24))
+                    if kind == 6 and target == program:  # BPF_LINK_TYPE_XDP
+                        assert (link, ifindex) == (identity, index)
+                        owners.add(link)
+                finally:
+                    os.close(fd)
+    link, = owners
+    return program, dict(link=link, ifindex=index, realm=realm(maps, index),
+                         xsks=named_map(program, 'honk_xdp_xsks')[0], counters=maps['honk_xdp_count'][0],
+                         hold=named_map(program, 'honk_gw_hold')[0])
 
 
 def realm(maps, index):
@@ -719,7 +744,7 @@ def udp_offload(artifacts, state, address, route):
            internal_tun_ordinary_packets=tun_segments)
 
 
-def config_file(state, workers, static=STATIC, project=True, *, dns_projection=True, optional=False):
+def config_file(state, workers, static=STATIC, project=True, *, dns_projection=True, optional=False, outer=OUTER):
     rule = 'domain(suffix: pass-shadow.test) -> direct(must)' if project else ''
     return f'''global {{
     dial_mode: domain+
@@ -739,7 +764,7 @@ datapath {{
         dns_projection: {str(dns_projection).lower()}
         xsk: copy
         workers: {workers}
-        lan: dut0, {OUTER}{'?' if optional else ''}
+        lan: dut0, {outer}{'?' if optional else ''}
     }}
 }}
 group {{ endpoint_relay {{
@@ -795,11 +820,17 @@ def reload_policy(process, log, config, source, request, *, rejected=False):
     pending.replace(config)
     process.send_signal(signal.SIGHUP)
     outcome = 'rejected' if rejected else 'applied'
-    text = wait_log(process, log, f'SIGHUP reload request {request} {outcome}', offset=offset)
-    assert 'degraded' not in text.lower(), text
+    marker = f'SIGHUP reload request {request} {outcome}'
+    text = wait_log(process, log, marker, offset=offset)
+    generation = None
     if rejected:
         assert 'datapath backend and device setup require restart' in text, text
-    record('config-reload', request=request, outcome=outcome, physical_program=physical()[0])
+    else:
+        row, = (line for line in text.splitlines() if marker in line)
+        committed = re.search(r'\boutcome=Committed \{ generation: (\d+) \}', row)
+        assert committed and int(committed[1]) > 0, row
+        generation = int(committed[1])
+    record('config-reload', request=request, outcome=outcome, generation=generation, physical_program=physical()[0])
 
 
 def binding(process, log, offset, mtu, *, previous=None):
@@ -846,6 +877,82 @@ def no_live_links():
         assert tcx('dut', OUTER) == [], 'external TCX chain was not released'
 
 
+def refused_lans(daemon, artifacts, state, pins):
+    devices = {name: link['ifindex'] for name, link in links().items()}
+    def routes():
+        return [json.loads(ip('dut', family, '-j', *query)) for family in ('-4', '-6')
+                for query in [('rule', 'show'), ('route', 'show', 'table', 'all')]]
+    before = routes()
+    assert OUTER not in devices and links()['dut1']['linkinfo']['info_kind'] == 'veth'
+    for name, optional, reason in [('dut1', True, "Ethernet capture does not support optional '?'"),
+                                   (OUTER, False, 'configured capture link is absent')]:
+        config = artifacts / f'refused-{name}.dae'
+        log = config.with_suffix('.log')
+        config.write_text(config_file(state, 1, outer=name, optional=optional))
+        with contextlib.ExitStack() as owned:
+            result = start_daemon(owned, daemon, config, pins, log).wait(timeout=20)
+        text = log.read_text()
+        assert result == 1 and f'reason=capture_layout device={name}: {reason}' in text, (result, log)
+        assert 'XDP datapath ready' not in text and 'XDP queue bound' not in text, log
+        no_live_links()
+        assert not any(path.is_file() for path in pins.rglob('*')) and routes() == before
+        assert {n: link['ifindex'] for n, link in links().items()} == devices
+        with dns.namespace('dut'):
+            for dev in devices:
+                dns.probe.require_xdp_absent(dns.probe.kernel_xdp_state(dev))
+        for dev in devices:
+            assert all(not tcx('dut', dev, attach_type=hook) for hook in (TCX_INGRESS, TCX_EGRESS)), dev
+        record('lan-admission-refused', name=name, optional=optional, reason=reason, exit=result)
+
+
+def waiting_reload(process, log, config, state, workers, progress):
+    assert OUTER not in links()
+    original, owner = physical_owner(process.pid)
+    trial('waiting-before-policy', 'client', NEXT_STATIC, socket.SOCK_STREAM, 'endpoint')
+    committed = config_file(state, workers, NEXT_STATIC, optional=True)
+    reload_policy(process, log, config, committed, 1)
+    current, observed = physical_owner(process.pid)
+    assert current != original and observed == owner and OUTER not in links(), (original, current, owner, observed)
+    progress('waiting-applied-old-flow')
+    trial('waiting-applied-new-rule', 'client', NEXT_STATIC, socket.SOCK_STREAM, 'static')
+    reload_policy(process, log, config, config_file(state, workers, NEXT_STATIC), 2, rejected=True)
+    assert physical_owner(process.pid) == (current, owner) and OUTER not in links()
+    progress('waiting-rejected-old-flow')
+    trial('waiting-rejected-keeps-rule', 'client', NEXT_STATIC, socket.SOCK_DGRAM, 'static')
+    config.write_text(committed)
+    record('waiting-policy-generation', original=original, committed=current, owner=owner, pid=process.pid)
+
+
+def late_ethernet(process, log, progress):
+    offset = log_cursor(log)
+    private = links()[INNER]['ifindex']
+    ip('dut', 'link', 'add', OUTER, 'type', 'veth', 'peer', 'name', 'wg-eth-peer', 'netns', 'wgmoved')
+    try:
+        ip('wgmoved', 'link', 'set', 'wg-eth-peer', 'up')
+        ip('dut', 'link', 'set', OUTER, 'addrgenmode', 'none', 'up')
+        link = links()[OUTER]
+        assert link['linkinfo']['info_kind'] == 'veth' and 'UP' in link['flags']
+        assert inside('dut', 'cat', f'/sys/class/net/{OUTER}/type').strip() == '1'
+        progress('waiting-ethernet-old-flow')
+        trial('waiting-ethernet-physical-rule', 'client', NEXT_STATIC, socket.SOCK_STREAM, 'static')
+        # Admission warnings are per waiting episode, not per refused incarnation.
+        deadline = time.monotonic() + 1
+        while True:
+            assert process.poll() is None and all(not tcx('dut', OUTER, attach_type=h) for h in (TCX_INGRESS, TCX_EGRESS))
+            assert realm(physical()[1], link['ifindex']) is None
+            inner = links()[INNER]
+            assert inner['ifindex'] == private
+            check_inner(inner, False)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+        assert 'L3 LAN active' not in read_log_tail(log, offset)
+        progress('waiting-ethernet-remains-offline')
+        record('waiting-ethernet-refused', interface=OUTER, ifindex=link['ifindex'], private=private, pid=process.pid)
+    finally:
+        ip('dut', 'link', 'del', OUTER)
+
+
 def exact_kernel_case(binary, test, output, pins):
     output.mkdir()
     env = dict(os.environ, HONK_XDP_ARTIFACT_ROOT=str(output), HONK_XDP_PIN_ROOT=str(pins))
@@ -882,10 +989,25 @@ def classifier_control(daemon, config, pins, artifacts, state):
         log = artifacts / 'static.log'
         process = start_daemon(owned, daemon, static, pins, log)
         wait_log(process, log, 'XDP datapath ready')
-        binding(process, log, 0, 1420)
+        bound = binding(process, log, 0, 1420)
         assert not dns.SHADOW_MAPS.intersection(physical()[1])
         trial('static-only-native', 'wgpeer', STATIC, socket.SOCK_STREAM, 'static')
         trial('static-only-fallback-relay', 'wgpeer', TARGETS[0][0], socket.SOCK_STREAM, 'endpoint')
+        published = config_file(state, 1, NEXT_STATIC, project=False, dns_projection=False)
+        reload_policy(process, log, static, published, 1)
+        current = binding(process, log, 0, 1420)
+        assert all(current[k] == bound[k] for k in ('index', 'inner', 'realm', 'pair', 'inner_chain'))
+        assert current['outer_chain'][0][0] == bound['outer_chain'][0][0] and current['outer_chain'][0][1] != bound['outer_chain'][0][1]
+        program, maps, _ = physical()
+        assert not dns.SHADOW_MAPS.intersection(maps)
+        trial('static-only-reload-new-rule', 'wgpeer', NEXT_STATIC, socket.SOCK_STREAM, 'static')
+        trial('static-only-reload-old-rule', 'wgpeer', STATIC, socket.SOCK_STREAM, 'endpoint')
+        reload_policy(process, log, static, config_file(state, 1, NEXT_STATIC, project=False), 2, rejected=True)
+        after, maps, _ = physical()
+        assert after == program and not dns.SHADOW_MAPS.intersection(maps)
+        assert binding(process, log, 0, 1420) == current
+        trial('static-only-rejection-keeps-rule', 'wgpeer', NEXT_STATIC, socket.SOCK_DGRAM, 'static')
+        record('required-auxiliary-without-dns-reload', before=bound, committed=current, physical=program)
         process.terminate()
         assert process.wait(timeout=20) == 0, log
         no_live_links()
@@ -932,6 +1054,12 @@ def held_udp(owned, hold, current):
 
 def delete_reload_reuse(artifacts, state, process, log, config, workers, keys, peer_keys, current, hold, progress):
     with contextlib.ExitStack() as owned:
+        old_public = inside('dut', 'wg', 'show', OUTER, 'public-key').strip()
+        assert old_public == keys[1]
+        replacement = keypair() if workers == 2 else keys
+        if workers == 2:
+            assert any(line.strip() == f'lan: dut0, {OUTER}' for line in config.read_text().splitlines())
+            assert replacement[1] != old_public
         server, client, peer, origin, target, stamp = held_udp(owned, hold, current)
         devices = current['pair']
         owned.callback(os.close, dns.probe.bpf(14, dns.probe.Id(id=devices[0])))
@@ -957,10 +1085,11 @@ def delete_reload_reuse(artifacts, state, process, log, config, workers, keys, p
                 config.write_text(committed)
                 progress('delete-offline-second-progress')
                 offset = log_cursor(log)
-                wg_outer(keys, peer_keys)
-                wg_reset_peer(keys)
+                wg_outer(replacement, peer_keys)
+                wg_reset_peer(replacement, previous=old_public)
                 rebound = binding(process, log, offset, 1420, previous=current)
                 assert rebound['index'] != reused['ifindex']
+                assert inside('dut', 'wg', 'show', OUTER, 'public-key').strip() == replacement[1]
                 payload = os.urandom(53)
                 assert client.send(payload) == len(payload)
                 received, new_peer = server.recvfrom(2048)
@@ -980,7 +1109,12 @@ def delete_reload_reuse(artifacts, state, process, log, config, workers, keys, p
         record('explicit-ifindex-reuse', removed=current, unrelated=reused['ifindex'], rebound=rebound,
                previous_hold=stamp, new_hold=new_stamp, late_reply='arrived', unrelated_egress_events=len(rows))
         ip('dut', 'link', 'del', REUSED)
-        return rebound
+        if workers == 2:
+            assert process.poll() is None and rebound['index'] != current['index']
+            record('required-wg-rebound-with-new-key', pid=process.pid, before=current, after=rebound,
+                   old_public_sha256=hashlib.sha256(old_public.encode()).hexdigest(),
+                   new_public_sha256=hashlib.sha256(replacement[1].encode()).hexdigest())
+        return rebound, replacement
 
 
 def native_after_crash(ns, source):
@@ -1007,6 +1141,7 @@ def matrix(daemon, core, xsk, workers, artifacts, pins):
         keys, peer_keys = keypair(), keypair()
         wg_peer(keys, peer_keys)
         if workers == 1:
+            refused_lans(daemon, artifacts, state, pins)
             wg_outer(keys, peer_keys)
             classifier_control(daemon, config, pins, artifacts, state)
             exact_kernel_case(core, ROLLBACK, artifacts / 'rollback', pins)
@@ -1036,10 +1171,15 @@ def matrix(daemon, core, xsk, workers, artifacts, pins):
                 probe_program, probe_maps, probe_index = physical()
                 with physical_progress(named_map(probe_program, 'honk_gw_hold'), realm(probe_maps, probe_index)) as progress:
                     progress('physical-up-with-required-wg-still-missing')
+                    waiting_reload(probe, probe_log, config, state, workers, progress)
+                    late_ethernet(probe, probe_log, progress)
+                    offset = log_cursor(probe_log)
+                    wg_outer(keys, peer_keys)
+                    binding(probe, probe_log, offset, 1420)
+                    trial('waiting-real-wg-after-ethernet', 'wgpeer', NEXT_STATIC, socket.SOCK_STREAM, 'static')
                 probe.terminate()
                 assert probe.wait(timeout=20) == 0
             no_live_links()
-            wg_outer(keys, peer_keys)
             initial = config_file(state, workers)
             config.write_text(initial)
         rules = [ip('dut', family, '-j', 'rule', 'show') for family in ('-4', '-6')]
@@ -1112,7 +1252,7 @@ def matrix(daemon, core, xsk, workers, artifacts, pins):
             assert epoch(maps, current['realm']) > old_epoch
             wg_reset_peer(keys)
             trial('wg-old-fact-cleared-on-down-up', 'wgpeer', TARGETS[0][0], socket.SOCK_STREAM, 'endpoint')
-            current = delete_reload_reuse(artifacts, state, process, log, config, workers, keys, peer_keys, current, hold, progress)
+            current, keys = delete_reload_reuse(artifacts, state, process, log, config, workers, keys, peer_keys, current, hold, progress)
 
             with contextlib.ExitStack() as move:
                 devices = current['pair']
@@ -1158,7 +1298,9 @@ def matrix(daemon, core, xsk, workers, artifacts, pins):
 
 def main():
     dns.probe.require_live_namespace()
-    assert __debug__ and os.environ['HONK_CI_VM_LANE'] in ('floor', 'recent')
+    if not __debug__:
+        raise RuntimeError('optimized Python disables required fixture checks')
+    assert os.environ['HONK_CI_VM_LANE'] in ('floor', 'recent')
     assert os.uname().release == os.environ['HONK_CI_EXPECTED_KERNEL']
     assert not os.path.samefile('/proc/self/ns/mnt', '/proc/1/ns/mnt')
     assert command('stat', '-f', '-c', '%T', '/run').strip() == 'tmpfs'

@@ -913,14 +913,14 @@ class Fixture:
         self.handles.append(handle)
         return handle
 
-    def config_text(self):
+    def config_text(self, *, nfqueue=False, state=None):
         api = self.api_address if self.number == 4 else '[' + self.api_address + ']'
         bind = self.bind_address if self.number == 4 else '[' + self.bind_address + ']'
         return f'''global {{
- nfqueue_enable: false
+ {'nfqueue_enable: ' + str(nfqueue).lower() if nfqueue is not None else ''}
  so_mark_from_dae: 0x100
  dial_mode: ip
- data_dir: '{self.state}'
+ data_dir: '{state or self.state}'
  log_level: debug
  tcp_check_url: 'http://10.77.0.2:18090/health'
  udp_check_dns: '10.77.0.2:15353'
@@ -1479,7 +1479,24 @@ def tcp_capture(fixture, origin, enabled):
 def matrix_row(daemon, root, row, diagnostic_tcp=False):
     origin, number, transport = row[2], int(row[3]), row[5:]
     with Fixture(daemon, root, row, number) as fixture, tcp_capture(fixture, origin, diagnostic_tcp and transport == 'T'):
+        if row == 'A-T4-Uc':
+            unused = fixture.state / 'nfqueue-refused'
+            fixture.config.write_text(fixture.config_text(nfqueue=True, state=unused))
+            failed = fixture.launch(log='nfqueue-refused.log')
+            assert failed.wait(timeout=15) == 1
+            refused = (fixture.directory / 'nfqueue-refused.log').read_text()
+            assert 'TUN requires global.nfqueue_enable: false' in refused and 'TUN datapath ready' not in refused
+            assert not unused.exists() and fixture.resources() == fixture.before
+            assert not any(link['ifname'] == 'honk0' for link in json_ip(fixture.names['dut'], 'link', 'show'))
+            assert not any(path.is_file() for path in Path(os.environ['HONK_TUN_BPF_PIN_ROOT']).rglob('*'))
+            fixture.text = fixture.config_text(nfqueue=None)
+            fixture.config.write_text(fixture.text)
         fixture.start()
+        if row == 'A-T4-Uc':
+            startup = fixture.log.read_text().split('TUN datapath ready', 1)[0].splitlines()
+            notes = [line for line in startup if 'datapath-nfqueue-auto-disabled' in line]
+            assert len(notes) == 1 and 'INFO' in notes[0] and 'NFQUEUE is disabled for this packet backend' in notes[0], notes
+            assert not any(re.search(r'\b(WARN|ERROR)\b', line) and 'nfqueue' in line.lower() for line in startup)
         if transport == 'T':
             namespace = fixture.names['dut' if origin == 'H' else 'source']
             if origin == 'T':

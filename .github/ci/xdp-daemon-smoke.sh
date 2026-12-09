@@ -13,6 +13,8 @@ for tool in ip tc nft ethtool python3 unshare mount mountpoint stat timeout; do
 done
 python3 - <<'PY'
 import os, re
+if not __debug__:
+    raise SystemExit('optimized Python disables required fixture checks')
 version = tuple(map(int, re.match(r'(\d+)\.(\d+)', os.uname().release).groups()))
 assert version >= (6, 12), 'requires Linux >= 6.12'
 assert os.path.exists('/proc/self/ns/net'), 'requires network namespaces'
@@ -1166,7 +1168,13 @@ if two_queue:
         path.write_text(mask)
 PY
 write_config() {
-    local file=$1 profile=${2:-} backend=${4:-xdp} workers= binding= packet_policy= polling= log_level=info dns="dns { bind: '' }"
+    local file=$1 profile=${2:-} binding= workers= packet_policy= polling= log_level=info dns="dns { bind: '' }"
+    local intent=${4:-false} state=${5:-/run/honk-xdp-state} nfqueue=
+    case $intent in
+        true|false) nfqueue="nfqueue_enable: $intent" ;;
+        omit|legacy) ;;
+        *) fail "unexpected NFQUEUE fixture intent: $intent" ;;
+    esac
     if [[ $profile == endpoint-2q ]]; then workers='workers: 2'; fi
     if [[ -n ${3:-} ]]; then binding="xsk: $3"; fi
     if [[ $profile == endpoint ]]; then
@@ -1205,16 +1213,16 @@ write_config() {
     cat >"$file" <<EOF
 global {
     dial_mode: ip
-    nfqueue_enable: false
+    $nfqueue
     so_mark_from_dae: 0x100
-    data_dir: '/run/honk-xdp-state'
+    data_dir: '$state'
     tcp_check_url: 'http://127.0.0.1:1/'
     udp_check_dns: '127.0.0.1:9'
     log_level: $log_level
 }
 $dns
 datapath {
-    $backend {
+    xdp {
         $workers
         $binding
         $polling
@@ -1227,6 +1235,7 @@ routing {
     fallback: direct
 }
 EOF
+    if [[ $intent == legacy ]]; then printf 'experimental { udp_nfqueue { enabled: true } }\n' >>"$file"; fi
 }
 write_config "$work/asymmetric.dae" '' 'copy'
 mark_phase admission begin
@@ -1283,14 +1292,32 @@ for spec in 'client c0' 'server s0' 'server su'; do
     ip -n "$ns" link set lo up
     ip -n "$ns" link set "$dev" up
 done
-for missing in removed mixed; do
-    write_config "$work/missing-$missing.dae"
-    if [[ $missing == removed ]]; then printf '\ndatapath { backend: xdp }\n'; else printf '\ndatapath { tc {} }\n'; fi >>"$work/missing-$missing.dae"
+refusal_routes() {
+    local family
+    for family in -4 -6; do
+        ip -n dut "$family" -j rule show || return
+        ip -n dut "$family" -j route show table all || return
+    done
+}
+refusal_routes >"$work/pre-refusal-routing.jsonl"
+for missing in removed mixed nfqueue-true nfqueue-legacy; do
+    file="$work/missing-$missing.dae"
+    case $missing in
+        removed|mixed)
+            write_config "$file"
+            if [[ $missing == removed ]]; then printf '\ndatapath { backend: xdp }\n'; else printf '\ndatapath { tc {} }\n'; fi >>"$file" ;;
+        nfqueue-*) write_config "$file" '' copy "${missing#nfqueue-}" "$work/$missing-unused" ;;
+    esac
     set +e
     ip netns exec dut timeout 15s "$daemon" -c "$work/missing-$missing.dae" --bpf-pin-root "$work/bpf" >"$work/missing-$missing.log" 2>&1
     status=$?
     set -e
     [[ $status != 0 && $status != 124 && $status != 137 ]] || fail "missing $missing did not reject startup"
+    if [[ $missing == nfqueue-* ]]; then
+        [[ $status == 1 && ! -e $work/$missing-unused ]] || fail "$missing did not reject before runtime setup"
+        grep -Fq 'XDP requires global.nfqueue_enable: false; NFQUEUE is not an XDP fallback' "$work/missing-$missing.log" || fail "$missing lacked its refusal reason"
+        refusal_routes | cmp - "$work/pre-refusal-routing.jsonl" || fail "$missing changed RPDB or routes"
+    fi
     if grep -q 'XDP datapath ready\|XDP queue bound' "$work/missing-$missing.log"; then fail 'invalid config reached device startup'; fi
     ip netns exec dut python3 "$work/check.py" absent
     [[ -z $(find "$work/bpf" -type f -print -quit) ]] || fail 'invalid config left pinned kernel objects'
@@ -1319,7 +1346,7 @@ status=$?
 set -e
 [[ $status != 0 && $status != 124 && $status != 137 ]] || fail 'low logical MTU did not reject startup'
 # The gateway's capture_layout admission now refuses MTU <1280 before the logical-MTU check runs.
-grep -qE 'capture realm requires unicast MAC and MTU >=1280|XDP logical MTU must be at least 1280' "$work/low-mtu-endpoint.log" || fail 'low-MTU rejection missed its contract'
+grep -Fq 'capture realm requires unicast MAC and MTU >=1280' "$work/low-mtu-endpoint.log" || fail 'low-MTU rejection missed its contract'
 if grep -q 'XDP queue bound' "$work/low-mtu-endpoint.log"; then fail 'low MTU reached device startup'; fi
 ip netns exec dut python3 "$work/check.py" absent
 [[ -z $(find "$work/bpf" -type f -print -quit) ]] || fail 'low MTU left pinned kernel objects'
@@ -1375,7 +1402,9 @@ for profile in "${profiles[@]}"; do
     ip netns exec dut nft add rule inet honk_smoke_native forward counter drop
     check_mode=data
     native_fence_expected=0
-    write_config "$work/$profile.dae" "$profile" 'copy'
+    nfqueue=false
+    if [[ $profile == endpoint-2q ]]; then nfqueue=omit; fi
+    write_config "$work/$profile.dae" "$profile" 'copy' "$nfqueue"
     polling_args=()
     if [[ $profile == endpoint ]]; then
         polling_args=(--busy-poll-calibration-experiment)
@@ -1397,10 +1426,14 @@ for profile in "${profiles[@]}"; do
     done
     [[ $ready == true ]] || fail "$profile readiness deadline"
     mark_phase "$profile" ready
-    python3 - "$work/$profile.daemon.log" <<'PY'
+    python3 - "$work/$profile.daemon.log" "$profile" <<'PY'
 import pathlib, re, sys
 log = re.sub(r'\x1b\[[0-9;]*m', '', pathlib.Path(sys.argv[1]).read_text())
 before_ready = log.split('XDP datapath ready', 1)[0]
+if sys.argv[2] == 'endpoint-2q':
+    notes = [line for line in before_ready.splitlines() if 'datapath-nfqueue-auto-disabled' in line]
+    assert len(notes) == 1 and 'INFO' in notes[0] and 'NFQUEUE is disabled for this packet backend' in notes[0], notes
+    assert not any(re.search(r'\b(WARN|ERROR)\b', line) and 'nfqueue' in line.lower() for line in before_ready.splitlines())
 for interface in ('dut0', 'dut1'):
     for queue in (0, 1):
         assert any('XDP queue bound' in line
