@@ -111,7 +111,7 @@ impl Inner {
         let flow = self.protocol.slots[target.slot]
             .as_mut()
             .expect("original local bulk flow");
-        let peer = self.protocol.peers[target.peer]
+        let peer = self.protocol.physical.tables.sources[target.peer]
             .as_ref()
             .expect("retained local bulk peer");
         if scope.scope() != target.scope

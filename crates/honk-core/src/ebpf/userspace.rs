@@ -8,33 +8,9 @@ use std::sync::{
 };
 
 #[cfg(target_os = "linux")]
-#[derive(PartialEq, Eq)]
-enum GatewayDnsReload {
-    Initial,
-    Pending(u64),
-    Ready(u64),
-    Degraded,
-    Closed,
-}
-
-/// Reload operations for software policy, including before a gateway publisher is installed.
+mod gateway;
 #[cfg(target_os = "linux")]
-pub trait GatewayReload {
-    fn pause_gateway_auxiliary(&mut self);
-    fn restore_gateway_auxiliary(&mut self) -> std::io::Result<()>;
-    fn verify_gateway_auxiliary(
-        &self,
-        fingerprint: [u8; 32],
-        generation: u64,
-    ) -> std::io::Result<()>;
-    fn stage_gateway_dns_reload(&mut self, generation: u64);
-    fn finish_gateway_dns_reload(
-        &mut self,
-        generation: u64,
-        fingerprint: [u8; 32],
-    ) -> std::io::Result<bool>;
-    fn degrade_gateway_dns(&mut self);
-}
+pub use gateway::GatewayReload;
 
 pub struct UserspaceBackend {
     policy: PolicyState,
@@ -42,13 +18,7 @@ pub struct UserspaceBackend {
     pname_support: PnameSupportCell,
     mode_flags: u32,
     #[cfg(target_os = "linux")]
-    gateway: Option<Arc<GatewayPublisher>>,
-    #[cfg(target_os = "linux")]
-    gateway_capture_started: bool,
-    #[cfg(target_os = "linux")]
-    gateway_dns_reload: GatewayDnsReload,
-    #[cfg(target_os = "linux")]
-    auxiliary_fenced: bool,
+    gateway: gateway::GatewayState,
 }
 
 impl UserspaceBackend {
@@ -61,99 +31,13 @@ impl UserspaceBackend {
             pname_support,
             mode_flags: 0,
             #[cfg(target_os = "linux")]
-            gateway: None,
-            #[cfg(target_os = "linux")]
-            gateway_capture_started: false,
-            #[cfg(target_os = "linux")]
-            gateway_dns_reload: GatewayDnsReload::Initial,
-            #[cfg(target_os = "linux")]
-            auxiliary_fenced: false,
+            gateway: Default::default(),
         }
     }
 
     #[cfg(all(target_os = "linux", test, feature = "packet-ebpf"))]
     pub(crate) fn gateway(&self) -> Option<&Arc<GatewayPublisher>> {
-        self.gateway.as_ref()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl GatewayReload for UserspaceBackend {
-    fn pause_gateway_auxiliary(&mut self) {
-        self.auxiliary_fenced = true;
-        if let Some(publisher) = &self.gateway {
-            publisher.pause_auxiliary();
-        }
-    }
-
-    fn restore_gateway_auxiliary(&mut self) -> std::io::Result<()> {
-        if self.auxiliary_fenced
-            && let Some(publisher) = &self.gateway
-        {
-            publisher.restore_auxiliary()?;
-        }
-        self.auxiliary_fenced = false;
-        Ok(())
-    }
-
-    fn verify_gateway_auxiliary(
-        &self,
-        fingerprint: [u8; 32],
-        generation: u64,
-    ) -> std::io::Result<()> {
-        if self.auxiliary_fenced
-            || matches!(
-                self.gateway_dns_reload,
-                GatewayDnsReload::Pending(_)
-                    | GatewayDnsReload::Degraded
-                    | GatewayDnsReload::Closed
-            )
-        {
-            return Err(std::io::Error::other("gateway publication is not ready"));
-        }
-        if self.gateway_capture_started
-            && let Some(publisher) = &self.gateway
-        {
-            publisher.verify_committed(fingerprint, generation)?;
-        }
-        Ok(())
-    }
-
-    fn stage_gateway_dns_reload(&mut self, generation: u64) {
-        // Capture can register after canonical commit releases the backend lock.
-        if self.gateway_dns_reload != GatewayDnsReload::Closed {
-            self.gateway_dns_reload = GatewayDnsReload::Pending(generation);
-            if let Some(publisher) = &self.gateway {
-                publisher.stage_dns_reload();
-            }
-        }
-    }
-
-    fn finish_gateway_dns_reload(
-        &mut self,
-        generation: u64,
-        fingerprint: [u8; 32],
-    ) -> std::io::Result<bool> {
-        if self.gateway_dns_reload != GatewayDnsReload::Pending(generation) {
-            return Ok(false);
-        }
-        self.restore_gateway_auxiliary()?;
-        if self.gateway_capture_started
-            && let Some(publisher) = &self.gateway
-        {
-            publisher.activate_dns(fingerprint, generation, true)?;
-        }
-        self.gateway_dns_reload = GatewayDnsReload::Ready(generation);
-        Ok(true)
-    }
-
-    fn degrade_gateway_dns(&mut self) {
-        if self.gateway_dns_reload != GatewayDnsReload::Closed {
-            self.gateway_dns_reload = GatewayDnsReload::Degraded;
-            if let Some(publisher) = &self.gateway {
-                publisher.degrade_dns();
-            }
-        }
+        self.gateway.publisher.as_ref()
     }
 }
 
@@ -186,28 +70,28 @@ impl PolicyBackend for UserspaceBackend {
     fn install_gateway(&mut self, gateway: Option<Arc<GatewayPublisher>>) -> anyhow::Result<()> {
         if let Some(publisher) = &gateway {
             anyhow::ensure!(
-                self.gateway_dns_reload != GatewayDnsReload::Closed,
+                self.gateway.dns_reload != gateway::GatewayDnsReload::Closed,
                 "userspace backend is closed"
             );
             publisher.set_mode_flags(self.mode_flags)?;
-            if self.auxiliary_fenced {
+            if self.gateway.auxiliary_fenced {
                 publisher.pause_auxiliary();
             }
         }
-        if let Some(previous) = &self.gateway
+        if let Some(previous) = &self.gateway.publisher
             && gateway
                 .as_ref()
                 .is_none_or(|next| !Arc::ptr_eq(previous, next))
         {
             previous.stop_dns();
-            self.gateway_capture_started = false;
+            self.gateway.started = false;
         }
-        if self.gateway_dns_reload == GatewayDnsReload::Degraded
+        if self.gateway.dns_reload == gateway::GatewayDnsReload::Degraded
             && let Some(publisher) = &gateway
         {
             publisher.degrade_dns();
         }
-        self.gateway = gateway;
+        self.gateway.publisher = gateway;
         Ok(())
     }
 
@@ -218,29 +102,31 @@ impl PolicyBackend for UserspaceBackend {
         fingerprint: [u8; 32],
         generation: u64,
     ) -> std::io::Result<()> {
-        if self.gateway_capture_started
+        if self.gateway.started
             || self
                 .gateway
+                .publisher
                 .as_ref()
                 .is_none_or(|current| !Arc::ptr_eq(current, publisher))
         {
             return Ok(());
         }
-        match self.gateway_dns_reload {
-            GatewayDnsReload::Pending(current) | GatewayDnsReload::Ready(current)
+        match self.gateway.dns_reload {
+            gateway::GatewayDnsReload::Pending(current)
+            | gateway::GatewayDnsReload::Ready(current)
                 if current != generation =>
             {
                 return Ok(());
             }
-            GatewayDnsReload::Closed => return Ok(()),
+            gateway::GatewayDnsReload::Closed => return Ok(()),
             _ => {}
         }
-        if matches!(self.gateway_dns_reload, GatewayDnsReload::Initial)
-            || self.gateway_dns_reload == GatewayDnsReload::Ready(generation)
+        if matches!(self.gateway.dns_reload, gateway::GatewayDnsReload::Initial)
+            || self.gateway.dns_reload == gateway::GatewayDnsReload::Ready(generation)
         {
             publisher.activate_dns(fingerprint, generation, false)?;
         }
-        self.gateway_capture_started = true;
+        self.gateway.started = true;
         Ok(())
     }
 
@@ -286,25 +172,20 @@ impl PolicyBackend for UserspaceBackend {
         learned_domains: &[(LpmKey, DomainRouting)],
     ) -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
-        if let Some(gateway) = &self.gateway {
+        if let Some(gateway) = &self.gateway.publisher {
             gateway.publish(plan)?;
-        }
-        if let Err(error) = self.policy.publish(plan, learned_domains, |_, _| Ok(())) {
-            #[cfg(target_os = "linux")]
-            if let Some(gateway) = &self.gateway
-                && let Err(rollback_error) = gateway.rollback()
-            {
-                return Err(anyhow::anyhow!(
-                    "software policy publication failed: {error}; gateway rollback failed: {rollback_error}"
-                ));
+            if let Err(error) = self.policy.publish(plan, learned_domains, |_, _| Ok(())) {
+                if let Err(rollback_error) = gateway.rollback() {
+                    return Err(anyhow::anyhow!(
+                        "software policy publication failed: {error}; gateway rollback failed: {rollback_error}"
+                    ));
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(gateway) = &self.gateway {
             gateway.commit();
+            return Ok(());
         }
-        Ok(())
+        self.policy.publish(plan, learned_domains, |_, _| Ok(()))
     }
 
     fn routing_policy_generation(&self) -> u64 {
@@ -345,7 +226,7 @@ impl PolicyBackend for UserspaceBackend {
             "packet software policy cannot enable NFQUEUE or kernel route witnesses"
         );
         #[cfg(target_os = "linux")]
-        if let Some(gateway) = &self.gateway {
+        if let Some(gateway) = &self.gateway.publisher {
             gateway.set_mode_flags(flags)?;
         }
         self.mode_flags = flags;
@@ -365,9 +246,9 @@ impl PolicyBackend for UserspaceBackend {
         self.admission.store(false, Ordering::Release);
         #[cfg(target_os = "linux")]
         {
-            self.gateway_dns_reload = GatewayDnsReload::Closed;
-            self.gateway_capture_started = false;
-            if let Some(gateway) = self.gateway.take() {
+            self.gateway.dns_reload = gateway::GatewayDnsReload::Closed;
+            self.gateway.started = false;
+            if let Some(gateway) = self.gateway.publisher.take() {
                 gateway.stop_dns();
             }
         }

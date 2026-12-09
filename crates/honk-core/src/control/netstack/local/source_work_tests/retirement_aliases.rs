@@ -87,7 +87,7 @@ async fn time_wait_and_output_return_fence_reused_flow_slots() {
         assert_ne!(id, replacement);
         {
             let local = driver.local.as_ref().unwrap();
-            let slots = local.inner.local_slots.as_ref().unwrap();
+            let slots = local.inner.physical.local_slots.as_ref().unwrap();
             assert!(slots.active(&id).is_none());
             assert!(slots.active(&replacement).is_some());
             assert_eq!(slots.retiring_aliases.contains_key(&id), !cq_first);

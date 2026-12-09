@@ -7,12 +7,8 @@
 //! is a CPU-packet capability; both CPU and direct output retain their original scope credit
 //! until actual I/O completion or explicit local disposal, never a fabricated NIC CQ.
 
-#[cfg(target_os = "linux")]
-use std::collections::HashMap;
 use std::fmt;
 use std::future::poll_fn;
-#[cfg(target_os = "linux")]
-use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -25,8 +21,6 @@ use std::time::Instant;
 
 use honk_datapath::ScopeId;
 use honk_datapath::buffer::{FrameConfig, FrameLease, FrameLedger, TxClass};
-#[cfg(packet_datapath)]
-use honk_netstack::IovTransmit;
 #[cfg(target_os = "linux")]
 use honk_netstack::wire::icmp::Quote;
 use honk_netstack::{
@@ -35,18 +29,24 @@ use honk_netstack::{
     UdpError,
 };
 use parking_lot::{Mutex, MutexGuard};
-#[cfg(target_os = "linux")]
-pub(in crate::control) use source::GatewayDnsQuery;
 use tokio::sync::Notify;
 
 #[cfg(target_os = "linux")]
 mod burst;
+#[cfg(packet_datapath)]
+mod device;
+#[cfg(packet_datapath)]
+use device::CAPTURE_CONTROL_FRAMES;
+#[cfg(packet_datapath)]
+pub use device::capture_scope_with_output;
 #[cfg(packet_datapath)]
 pub(in crate::control) mod direct_reply;
 #[cfg(target_os = "linux")]
 mod fragment_peer;
 #[cfg(target_os = "linux")]
 pub(crate) mod local;
+#[cfg(target_os = "linux")]
+mod physical;
 mod realm;
 mod realm_receive;
 #[cfg(packet_datapath)]
@@ -54,27 +54,31 @@ pub(in crate::control) mod remote;
 #[cfg(packet_datapath)]
 mod tun_direct;
 #[cfg(target_os = "linux")]
-use fragment_peer::FragmentPeer;
+pub(crate) use self::{
+    auxiliary::auxiliary_scope,
+    physical::{CAPTURE_WIDE_BULK_FRAMES, FlowIdMap, RealmRxBatch},
+    realm::{capture_realm_for_workers, capture_tun_realm},
+};
+#[cfg(target_os = "linux")]
+use self::{
+    fragment_peer::FragmentPeer,
+    physical::{PeerCapacity, PeerTables, PhysicalState, Reassembled, output_obligation},
+};
+#[cfg(target_os = "linux")]
+pub(in crate::control) use self::{
+    remote::{RemoteCounters, RemoteProgress},
+    source::gateway::GatewayDnsQuery,
+};
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use realm::capture_realm;
 use realm::{HalfOpenHold, RealmResources};
 pub(crate) use realm::{PacketRealm, PacketRealmPlan, TcpClaim};
-#[cfg(target_os = "linux")]
-pub(crate) use realm::{capture_realm_for_workers, capture_tun_realm};
-#[cfg(target_os = "linux")]
-pub(crate) use realm_receive::RealmRxBatch;
-#[cfg(target_os = "linux")]
-pub(in crate::control) use remote::RemoteCounters;
-#[cfg(packet_datapath)]
-pub(in crate::control) use remote::RemoteProgress;
 
 mod auxiliary;
 #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
 mod host;
 use auxiliary::Auxiliary;
 pub(in crate::control) use auxiliary::AuxiliaryWork;
-#[cfg(target_os = "linux")]
-pub(crate) use auxiliary::auxiliary_scope;
 mod source;
 pub use source::HostIngress;
 pub(in crate::control) use source::ProcessMeta;
@@ -83,7 +87,10 @@ use source::Sources;
 
 mod stream;
 #[cfg(packet_datapath)]
-pub(crate) use stream::stream_error;
+pub(crate) use self::{
+    device::{CAPTURE_MEMORY, TunOutput},
+    stream::stream_error,
+};
 pub use stream::{FlowIo, FlowRetirement};
 
 #[cfg(test)]
@@ -94,22 +101,10 @@ type Received = (
     super::packet_endpoint::PacketReceive,
     Option<SourceWork>,
 );
-#[cfg(target_os = "linux")]
-type Reassembled = Option<(
-    honk_netstack::OwnedPacket,
-    Option<crate::xdp::worker::PeerHold>,
-)>;
 
 const BATCH: usize = 64;
 // Budget refunds in another scope have no protocol event in this Stack.
 const READINESS_FALLBACK: std::time::Duration = std::time::Duration::from_millis(100);
-
-#[cfg(packet_datapath)]
-pub(crate) const CAPTURE_MEMORY: usize = 384 << 20;
-#[cfg(packet_datapath)]
-const CAPTURE_CONTROL_FRAMES: usize = 32;
-#[cfg(target_os = "linux")]
-pub(crate) const CAPTURE_WIDE_BULK_FRAMES: usize = 256;
 
 #[cfg(all(target_os = "linux", test))]
 pub(crate) fn capture_scope(
@@ -126,32 +121,6 @@ pub(crate) fn capture_scope(
         TxCaps::NONE,
         budget,
     )
-}
-
-#[cfg(packet_datapath)]
-pub fn capture_scope_with_output(
-    mtu: u32,
-    realms: usize,
-    bulk_frames: usize,
-    output_capacity: usize,
-    caps: TxCaps,
-    budget: &Arc<MemoryBudget>,
-) -> anyhow::Result<(PacketScope, PacketOwner)> {
-    let (mut scopes, mut owners) = realm::capture_partition(
-        mtu,
-        realms,
-        bulk_frames,
-        1,
-        output_capacity,
-        caps,
-        budget,
-        0,
-        false,
-    )?;
-    Ok((
-        scopes.pop().expect("singleton realm scope"),
-        owners.pop().expect("singleton realm owner"),
-    ))
 }
 
 /// Fixed metadata and frame ceilings for one scope, all funded by the supplied shared budget.
@@ -215,8 +184,8 @@ impl Drop for DirectRelayLease {
     }
 }
 
+#[cfg(any(packet_datapath, test))]
 impl DirectRelayFence {
-    #[cfg(any(packet_datapath, test))]
     pub(crate) fn new(budget: &Arc<MemoryBudget>) -> io::Result<Arc<Self>> {
         let memory = budget
             .reserve(size_of::<Self>() + 2 * size_of::<usize>())
@@ -228,6 +197,30 @@ impl DirectRelayFence {
         }))
     }
 
+    pub(crate) fn close(&self) {
+        let previous = self.state.fetch_or(RELAY_CLOSED, Ordering::AcqRel);
+        if previous != 0 && previous & RELAY_CLOSED == 0 {
+            self.changed.notify_waiters();
+        }
+    }
+
+    pub(crate) async fn join_closed(&self) {
+        loop {
+            let notified = self.changed.notified();
+            if self.state.load(Ordering::Acquire) == RELAY_CLOSED {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) async fn close_and_join(&self) {
+        self.close();
+        self.join_closed().await;
+    }
+}
+
+impl DirectRelayFence {
     pub(in crate::control) fn try_join_lease(self: &Arc<Self>) -> Option<DirectRelayLease> {
         self.state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
@@ -244,31 +237,6 @@ impl DirectRelayFence {
             notified.await;
         }
     }
-
-    #[cfg(any(packet_datapath, test))]
-    pub(crate) fn close(&self) {
-        let previous = self.state.fetch_or(RELAY_CLOSED, Ordering::AcqRel);
-        if previous != 0 && previous & RELAY_CLOSED == 0 {
-            self.changed.notify_waiters();
-        }
-    }
-
-    #[cfg(any(packet_datapath, test))]
-    pub(crate) async fn join_closed(&self) {
-        loop {
-            let notified = self.changed.notified();
-            if self.state.load(Ordering::Acquire) == RELAY_CLOSED {
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    #[cfg(any(packet_datapath, test))]
-    pub(crate) async fn close_and_join(&self) {
-        self.close();
-        self.join_closed().await;
-    }
 }
 
 struct Shared {
@@ -276,7 +244,7 @@ struct Shared {
     worker: usize,
     workers: usize,
     #[cfg(packet_datapath)]
-    configured_slots: usize,
+    device: device::DeviceBindings,
     budget: Arc<MemoryBudget>,
     auxiliary: Option<Arc<Auxiliary>>,
     inner: Mutex<ScopeState>,
@@ -285,10 +253,6 @@ struct Shared {
     #[cfg(target_os = "linux")]
     local: OnceLock<Box<local::LocalShared>>,
     owner_wake: Notify,
-    #[cfg(packet_datapath)]
-    direct_relay_runtime: OnceLock<DirectRelayOwner>,
-    #[cfg(packet_datapath)]
-    udp_queue: Mutex<std::sync::Weak<super::udp_endpoint::direct::Queue>>,
     #[cfg(test)]
     startup_pause: Mutex<
         Option<(
@@ -298,32 +262,6 @@ struct Shared {
     >,
     // Includes the Arc allocation, shared state and the frame-independent arrays.
     _metadata: MemoryReservation,
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) type FlowIdMap<V> = HashMap<FlowId, V, BuildHasherDefault<FlowIdHasher>>;
-
-// Stack-issued FlowIds hash their slot index and generation as two u32s.
-#[cfg(target_os = "linux")]
-#[derive(Default)]
-pub(crate) struct FlowIdHasher(u64);
-
-#[cfg(target_os = "linux")]
-impl Hasher for FlowIdHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 = (self.0 << 8) | u64::from(byte);
-        }
-    }
-
-    fn write_u32(&mut self, word: u32) {
-        self.0 = (self.0 << 32) | u64::from(word);
-    }
-
-    fn finish(&self) -> u64 {
-        let mixed = self.0.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        mixed ^ (mixed >> 32)
-    }
 }
 
 struct FlowSlot {
@@ -379,53 +317,6 @@ struct RetirementCallback {
 struct OutputTarget {
     slot: Option<usize>,
     address: IpAddr,
-}
-
-#[cfg(target_os = "linux")]
-fn output_obligation(
-    packet: &[u8],
-    fragment: Option<honk_netstack::FragmentInfo>,
-) -> Option<Quote> {
-    use honk_netstack::wire;
-    if let Some(reply) = wire::icmp::parse_quoted(packet) {
-        return Some(Quote {
-            source: reply.dst,
-            destination: reply.src,
-            protocol: reply.proto,
-            ports: Some((reply.dst_port, reply.src_port)),
-        });
-    }
-    if let Ok(ip) = wire::parse_ip(packet) {
-        if matches!(ip.proto, wire::PROTO_ICMP | wire::PROTO_ICMPV6)
-            && let Some(quote) = packet[ip.payload]
-                .get(8..)
-                .and_then(wire::icmp::parse_quoted)
-        {
-            return Some(Quote {
-                source: quote.src,
-                destination: quote.dst,
-                protocol: quote.proto,
-                ports: Some((quote.src_port, quote.dst_port)),
-            });
-        }
-        return fragment.map(|f| Quote {
-            source: f.identity.src,
-            destination: f.identity.dst,
-            protocol: f.identity.proto,
-            ports: None,
-        });
-    }
-    // Only generated UDP replies fragment. Noninitial fragments have no ports.
-    let (destination, source) = wire::packet_addresses(packet).ok()?;
-    let ports = wire::icmp::quote_metadata(packet)
-        .and_then(|q| q.ports)
-        .map(|(s, d)| (d, s));
-    Some(Quote {
-        source,
-        destination,
-        protocol: wire::PROTO_UDP,
-        ports,
-    })
 }
 
 #[derive(Clone, Copy)]
@@ -565,17 +456,11 @@ impl std::ops::DerefMut for Inner {
 
 struct ProtocolCore {
     #[cfg(target_os = "linux")]
-    local_slots: Option<local::SlotIndex>,
-    #[cfg(target_os = "linux")]
-    local_pending: Vec<FlowId>,
+    physical: PhysicalState,
     stack: Option<Stack>,
     ledger: FrameLedger<Option<FlowId>>,
     frames: Box<[Option<Box<[u8]>>]>,
     output_peers: Box<[Option<IpAddr>]>,
-    #[cfg(target_os = "linux")]
-    gateway_outputs: Box<[Option<Quote>]>,
-    #[cfg(target_os = "linux")]
-    output_peer_holds: Box<[Option<crate::xdp::worker::PeerHold>]>,
     queue: Box<[Option<Queued>]>,
     head: usize,
     queued: usize,
@@ -585,15 +470,6 @@ struct ProtocolCore {
     next_tx: TxClass,
     slots: Box<[Option<FlowSlot>]>,
     half_open: Box<[Option<(FlowId, HalfOpenHold)>]>,
-    #[cfg(target_os = "linux")]
-    peers: Box<[Option<crate::xdp::worker::PeerHold>]>,
-    // All slots at or beyond this bound are vacant; holes inside it retain their indices.
-    #[cfg(target_os = "linux")]
-    peer_end: usize,
-    #[cfg(target_os = "linux")]
-    fragment_peers: Box<[Option<FragmentPeer>]>,
-    #[cfg(target_os = "linux")]
-    fragment_peer_count: usize,
     pending_closes: usize,
     closed_apps: usize,
     reap_pending: bool,
@@ -613,9 +489,7 @@ struct ScopeFrameLayout {
     config: FrameConfig,
     aliases: usize,
     #[cfg(target_os = "linux")]
-    peer_capacity: usize,
-    #[cfg(target_os = "linux")]
-    output_peer_capacity: usize,
+    peer_capacity: PeerCapacity,
     metadata_bytes: usize,
     storage_bytes: usize,
 }
@@ -624,9 +498,9 @@ impl ScopeFrameLayout {
     fn new(
         limits: RuntimeLimits,
         frame_size: usize,
-        worker: usize,
-        workers: usize,
-        capture: bool,
+        _worker: usize,
+        _workers: usize,
+        _capture: bool,
     ) -> io::Result<Self> {
         let frames = limits
             .control_frames
@@ -636,18 +510,8 @@ impl ScopeFrameLayout {
             .max_slots
             .checked_add(frames)
             .ok_or_else(|| invalid("flow retention capacity overflow"))?;
-        let peer_capacity = if capture {
-            aliases
-                .checked_mul(2)
-                .and_then(|n| n.checked_add(frames))
-                .and_then(|n| n.checked_add(128 / workers + usize::from(worker < 128 % workers)))
-                .and_then(|n| n.checked_add(if worker == 0 { 64 } else { 0 }))
-                .ok_or_else(|| invalid("peer retention capacity overflow"))?
-                .min(4096)
-        } else {
-            0
-        };
-        let output_peer_capacity = if capture { frames } else { 0 };
+        #[cfg(target_os = "linux")]
+        let peer_capacity = PeerCapacity::new(aliases, frames, _worker, _workers, _capture)?;
         let config = FrameConfig {
             base_address: 0,
             frame_size,
@@ -667,22 +531,13 @@ impl ScopeFrameLayout {
             .checked_mul(frames)
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| invalid("frame storage overflow"))?;
-        let metadata_bytes = aliases
-            .checked_mul(size_of::<Option<FlowSlot>>())
-            .and_then(|n| {
-                n.checked_add(PacketScope::peer_bytes(
-                    peer_capacity.checked_add(output_peer_capacity)?,
-                )?)
-            })
+        let metadata_bytes = aliases.checked_mul(size_of::<Option<FlowSlot>>());
+        #[cfg(target_os = "linux")]
+        let metadata_bytes =
+            metadata_bytes.and_then(|n| n.checked_add(peer_capacity.bytes(frames)?));
+        let metadata_bytes = metadata_bytes
             .and_then(|n| n.checked_add(frames.checked_mul(size_of::<Option<Box<[u8]>>>())?))
             .and_then(|n| n.checked_add(frames.checked_mul(size_of::<Option<IpAddr>>())?))
-            .and_then(|n| {
-                n.checked_add(frames.checked_mul(if cfg!(target_os = "linux") {
-                    size_of::<Option<honk_netstack::wire::icmp::Quote>>()
-                } else {
-                    0
-                })?)
-            })
             .and_then(|n| n.checked_add(Sources::bytes(aliases)?))
             .and_then(|n| n.checked_add(frames.checked_mul(size_of::<Option<Queued>>())?))
             .filter(|&n| n <= isize::MAX as usize)
@@ -692,8 +547,6 @@ impl ScopeFrameLayout {
             aliases,
             #[cfg(target_os = "linux")]
             peer_capacity,
-            #[cfg(target_os = "linux")]
-            output_peer_capacity,
             metadata_bytes,
             storage_bytes,
         })
@@ -712,14 +565,10 @@ impl ScopeFrameLayout {
                 .collect(),
             output_peers: (0..frame_count).map(|_| None).collect(),
             #[cfg(target_os = "linux")]
-            gateway_outputs: vec![None; frame_count].into_boxed_slice(),
-            #[cfg(target_os = "linux")]
-            output_peer_holds: (0..self.output_peer_capacity).map(|_| None).collect(),
+            physical: PeerTables::new(self),
             source_work: Sources::new(self.aliases),
             queue: (0..frame_count).map(|_| None).collect(),
             slots: (0..self.aliases).map(|_| None).collect(),
-            #[cfg(target_os = "linux")]
-            peers: (0..self.peer_capacity).map(|_| None).collect(),
         }
     }
 }
@@ -728,14 +577,10 @@ struct ScopeFrames {
     frames: Box<[Option<Box<[u8]>>]>,
     output_peers: Box<[Option<IpAddr>]>,
     #[cfg(target_os = "linux")]
-    gateway_outputs: Box<[Option<Quote>]>,
-    #[cfg(target_os = "linux")]
-    output_peer_holds: Box<[Option<crate::xdp::worker::PeerHold>]>,
+    physical: PeerTables,
     source_work: Sources,
     queue: Box<[Option<Queued>]>,
     slots: Box<[Option<FlowSlot>]>,
-    #[cfg(target_os = "linux")]
-    peers: Box<[Option<crate::xdp::worker::PeerHold>]>,
 }
 
 #[cfg(target_os = "linux")]
@@ -746,15 +591,18 @@ impl ScopeFrames {
         std::mem::swap(&mut self.frames, &mut inner.frames);
         std::mem::swap(&mut self.output_peers, &mut inner.output_peers);
         if let Some(local) = &inner.local_peers {
-            local.exchange_gateway_outputs(&mut self.gateway_outputs);
+            local.exchange_gateway_outputs(&mut self.physical.quotes);
         } else {
-            std::mem::swap(&mut self.gateway_outputs, &mut inner.gateway_outputs);
+            std::mem::swap(&mut self.physical.quotes, &mut inner.physical.tables.quotes);
         }
-        std::mem::swap(&mut self.output_peer_holds, &mut inner.output_peer_holds);
+        std::mem::swap(&mut self.physical.holds, &mut inner.physical.tables.holds);
         std::mem::swap(&mut self.source_work, &mut inner.custody.source_work);
         std::mem::swap(&mut self.queue, &mut inner.queue);
         std::mem::swap(&mut self.slots, &mut inner.slots);
-        std::mem::swap(&mut self.peers, &mut inner.peers);
+        std::mem::swap(
+            &mut self.physical.sources,
+            &mut inner.physical.tables.sources,
+        );
         self
     }
 }
@@ -829,6 +677,8 @@ impl PacketScope {
             return Err(invalid("output capacity is below logical MTU"));
         }
         let layout = ScopeFrameLayout::new(limits, frame_size, worker, workers, capture)?;
+        #[cfg(target_os = "linux")]
+        let fragment_slots = if capture && worker == 0 { 80 } else { 0 };
         let metadata_bytes = size_of::<Shared>()
             .checked_add(2 * size_of::<usize>())
             .and_then(|n| {
@@ -838,8 +688,11 @@ impl PacketScope {
                         .map_or(0, |_| limits.max_slots)
                         .checked_mul(size_of::<Option<(FlowId, HalfOpenHold)>>())?,
                 )
-            })
-            .and_then(|n| n.checked_add(Self::fragment_peer_bytes(capture && worker == 0)))
+            });
+        #[cfg(target_os = "linux")]
+        let metadata_bytes = metadata_bytes
+            .and_then(|n| n.checked_add(fragment_slots * size_of::<Option<FragmentPeer>>()));
+        let metadata_bytes = metadata_bytes
             .and_then(|n| {
                 n.checked_add(
                     limits
@@ -883,7 +736,7 @@ impl PacketScope {
             worker,
             workers,
             #[cfg(packet_datapath)]
-            configured_slots: limits.max_slots,
+            device: device::DeviceBindings::new(limits.max_slots),
             budget,
             auxiliary,
             stack_present: AtomicBool::new(true),
@@ -900,17 +753,11 @@ impl PacketScope {
                 },
                 protocol: ProtocolCore {
                     #[cfg(target_os = "linux")]
-                    local_slots: None,
-                    #[cfg(target_os = "linux")]
-                    local_pending: Vec::new(),
+                    physical: PhysicalState::new(frames.physical, fragment_slots),
                     stack: Some(stack),
                     ledger,
                     frames: frames.frames,
                     output_peers: frames.output_peers,
-                    #[cfg(target_os = "linux")]
-                    gateway_outputs: frames.gateway_outputs,
-                    #[cfg(target_os = "linux")]
-                    output_peer_holds: frames.output_peer_holds,
                     queue: frames.queue,
                     head: 0,
                     queued: 0,
@@ -920,16 +767,6 @@ impl PacketScope {
                     next_tx: TxClass::Control,
                     slots: frames.slots,
                     half_open,
-                    #[cfg(target_os = "linux")]
-                    peers: frames.peers,
-                    #[cfg(target_os = "linux")]
-                    peer_end: 0,
-                    #[cfg(target_os = "linux")]
-                    fragment_peers: (0..if capture && worker == 0 { 80 } else { 0 })
-                        .map(|_| None)
-                        .collect(),
-                    #[cfg(target_os = "linux")]
-                    fragment_peer_count: 0,
                     pending_closes: 0,
                     closed_apps: 0,
                     reap_pending: false,
@@ -953,10 +790,6 @@ impl PacketScope {
             owner_wake: Notify::new(),
             #[cfg(target_os = "linux")]
             local: OnceLock::new(),
-            #[cfg(packet_datapath)]
-            direct_relay_runtime: OnceLock::new(),
-            #[cfg(packet_datapath)]
-            udp_queue: Mutex::default(),
             #[cfg(test)]
             startup_pause: Mutex::new(None),
             _metadata: metadata,
@@ -1030,71 +863,6 @@ impl PacketScope {
 
     pub(crate) fn same_owner(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
-    }
-
-    #[cfg(packet_datapath)]
-    pub(crate) fn install_udp_queue(
-        &self,
-        queue: &Arc<super::udp_endpoint::direct::Queue>,
-    ) -> bool {
-        let mut slot = self.0.udp_queue.lock();
-        if slot.strong_count() != 0 {
-            return false;
-        }
-        *slot = Arc::downgrade(queue);
-        true
-    }
-
-    #[cfg(packet_datapath)]
-    pub(in crate::control) fn direct_udp_queue(
-        &self,
-    ) -> Option<Arc<super::udp_endpoint::direct::Queue>> {
-        self.0.udp_queue.lock().upgrade()
-    }
-
-    #[cfg(packet_datapath)]
-    pub(crate) fn direct_relay_published(&self) -> bool {
-        self.0.direct_relay_runtime.get().is_some()
-    }
-
-    #[cfg(packet_datapath)]
-    pub(crate) fn publish_direct_relay_runtime(
-        &self,
-        runtime: tokio::runtime::Handle,
-        fence: Arc<DirectRelayFence>,
-    ) -> io::Result<()> {
-        self.0
-            .direct_relay_runtime
-            .set(DirectRelayOwner { runtime, fence })
-            .map_err(|_| invalid("direct relay runtime already published"))
-    }
-
-    fn peer_bytes(aliases: usize) -> Option<usize> {
-        #[cfg(target_os = "linux")]
-        {
-            aliases.checked_mul(size_of::<Option<crate::xdp::worker::PeerHold>>())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = aliases;
-            Some(0)
-        }
-    }
-
-    fn fragment_peer_bytes(physical_owner_zero: bool) -> usize {
-        #[cfg(target_os = "linux")]
-        {
-            if physical_owner_zero {
-                80 * size_of::<Option<FragmentPeer>>()
-            } else {
-                0
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = physical_owner_zero;
-            0
-        }
     }
 
     pub fn budget(&self) -> Arc<MemoryBudget> {
@@ -1189,47 +957,6 @@ impl PacketScope {
 
     pub(crate) fn retains_tcp(&self, source: SocketAddr, destination: SocketAddr) -> bool {
         self.retains_tcp_with_lineage(source, destination, None)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn retains_gateway_work(
-        &self,
-        client: SocketAddr,
-        destination: SocketAddr,
-        protocol: u8,
-    ) -> bool {
-        use honk_netstack::wire::PROTO_TCP;
-        let local_work = |local: &local::LocalShared| {
-            (protocol == PROTO_TCP && self.retains_tcp(client, destination))
-                || local.retains_gateway_work(client, destination, protocol)
-        };
-        if let Some(local) = self.0.local.get() {
-            return local_work(local);
-        }
-        let state = self.0.inner.lock();
-        let Some(inner) = state.active() else {
-            drop(state);
-            return local_work(self.0.local.get().expect("local protocol owner"));
-        };
-        #[cfg(feature = "packet-ebpf")]
-        if protocol == honk_netstack::wire::PROTO_UDP
-            && inner
-                .host_process
-                .as_ref()
-                .is_some_and(|host| host.udp.find(client, destination).is_some())
-        {
-            return true;
-        }
-        (protocol == PROTO_TCP && state.retains_tcp(client, destination, None))
-            || inner
-                .stack
-                .as_ref()
-                .is_some_and(|s| s.retains_packet_obligation(client, destination, protocol))
-            || inner
-                .gateway_outputs
-                .iter()
-                .flatten()
-                .any(|q| q.retains(client, destination, protocol))
     }
 
     pub(crate) fn retains_source(&self, address: IpAddr) -> bool {
@@ -1802,7 +1529,7 @@ impl ProtocolCore {
     // ponytail: bounded linear owner lookup; use a fixed index if measured flow counts need it.
     fn slot_index(&self, id: FlowId) -> Option<usize> {
         #[cfg(target_os = "linux")]
-        if let Some(indexes) = &self.local_slots {
+        if let Some(indexes) = &self.physical.local_slots {
             return indexes.get(&id).copied();
         }
         self.slots
@@ -1906,28 +1633,6 @@ impl Inner {
         Ok(payload.len())
     }
 
-    #[cfg(packet_datapath)]
-    fn send_reserved_udp_gso(
-        &mut self,
-        lease: FrameLease,
-        source: SocketAddr,
-        client: SocketAddr,
-        segments: &[&[u8]],
-    ) -> io::Result<()> {
-        let index = self.index(lease);
-        let stack = self.protocol.stack.as_mut().expect("open scope stack");
-        let out = self.protocol.frames[index]
-            .as_mut()
-            .expect("reserved frame storage");
-        let result = stack.udp_send_gso_slices_from(
-            (source, client),
-            segments,
-            self.protocol.cpu_tx_caps,
-            out,
-        );
-        self.finish_reserved_udp(lease, result)
-    }
-
     fn finish_reserved_udp(
         &mut self,
         lease: FrameLease,
@@ -1963,7 +1668,7 @@ impl Inner {
         let owner = match report.outcome {
             TcpAccepted(id) | TcpNew(id) if !self.custody.closing && !self.custody.finished => {
                 #[cfg(target_os = "linux")]
-                if let Some(indexes) = &core.local_slots {
+                if let Some(indexes) = &core.physical.local_slots {
                     return ProtocolCore::receive_from_slot(
                         report,
                         indexes.get(&id).and_then(|&i| core.slots[i].as_ref()),
@@ -2012,7 +1717,7 @@ impl Inner {
                     .0
                     .local
                     .get()
-                    .and_then(|_| self.output_peer_holds.get_mut(index)?.take()),
+                    .and_then(|_| self.physical.tables.holds.get_mut(index)?.take()),
                 tx: queued.tx,
                 owner: OutputOwner {
                     #[cfg(target_os = "linux")]
@@ -2101,39 +1806,13 @@ impl Inner {
         tx: Transmit,
         class: TxClass,
         target: OutputTarget,
-        fragment: Option<honk_netstack::FragmentInfo>,
+        _fragment: Option<honk_netstack::FragmentInfo>,
     ) -> io::Result<Queued> {
-        #[cfg(not(target_os = "linux"))]
-        let _ = fragment;
         let index = self.index(lease);
         let queued = self.submit_output(lease, tx, class, target.slot)?;
         self.output_peers[index] = Some(target.address);
         #[cfg(target_os = "linux")]
-        if target.slot.is_none() {
-            self.pin_gateway_output(index, target.address, obligation);
-        }
-        #[cfg(target_os = "linux")]
-        let held = if fragment.is_none() && index < self.output_peer_holds.len() {
-            self.output_peer(target).cloned()
-        } else {
-            None
-        };
-        #[cfg(target_os = "linux")]
-        if let Some(output) = self.protocol.output_peer_holds.get_mut(index) {
-            *output = match fragment {
-                Some(info) if self.protocol.fragment_peer_count != 0 => self
-                    .protocol
-                    .fragment_peers
-                    .iter()
-                    .flatten()
-                    .find(|peer| {
-                        info.incarnation.is_some() && peer.info.incarnation == info.incarnation
-                    })
-                    .and_then(|peer| peer.peer.clone()),
-                Some(_) => None,
-                None => held,
-            };
-        }
+        self.retain_output(index, target, obligation, _fragment);
         Ok(queued)
     }
 
@@ -2190,14 +1869,13 @@ impl Inner {
 
     fn release(&mut self, queued: QueuedOwner) {
         let index = self.index(queued.lease);
-        let destination = self.output_peers[index].take();
+        let _destination = self.output_peers[index].take();
         #[cfg(target_os = "linux")]
-        self.unpin_gateway_output(index, queued.flow, destination);
-        #[cfg(not(target_os = "linux"))]
-        let _ = destination;
-        #[cfg(target_os = "linux")]
-        if let Some(peer) = self.output_peer_holds.get_mut(index) {
-            peer.take();
+        {
+            self.unpin_gateway_output(index, queued.flow, _destination);
+            if let Some(peer) = self.physical.tables.holds.get_mut(index) {
+                peer.take();
+            }
         }
         let owner = self
             .ledger
@@ -2229,19 +1907,6 @@ impl Inner {
             assert!(self.frames[index].is_some(), "funded direct output storage");
         }
         self.release(queued);
-    }
-
-    #[cfg(packet_datapath)]
-    fn tun_idle(&mut self, class_index: usize) -> TunOutput {
-        let core = &mut self.protocol;
-        if core.pending_closes == 0
-            && !self.custody.closing
-            && let Some(rescan) = &mut core.turn_needs_scan
-        {
-            // Credit returns, external lease releases and new work all wake the driver.
-            rescan[class_index] = false;
-        }
-        TunOutput::Idle
     }
 
     fn pull(&mut self, now: Instant, class: TxClass) -> bool {
@@ -2559,15 +2224,6 @@ impl Drop for PacketOwner {
     }
 }
 
-#[cfg(packet_datapath)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TunOutput {
-    Idle,
-    Closed,
-    Progress,
-    Packet(usize),
-}
-
 #[allow(
     clippy::large_enum_variant,
     reason = "boxing the original frame owner would allocate for every generated packet"
@@ -2605,28 +2261,6 @@ pub struct PacketDriver {
 }
 
 impl PacketDriver {
-    #[cfg(packet_datapath)]
-    pub(crate) fn owner_scope(&self) -> &PacketScope {
-        &self.scope
-    }
-
-    #[cfg(packet_datapath)]
-    pub(crate) fn bare_tun_budget(&self, budget: &Arc<MemoryBudget>) -> bool {
-        Arc::ptr_eq(&self.scope.0.budget, budget)
-            && self
-                .scope
-                .0
-                .inner
-                .lock()
-                .active()
-                .is_some_and(|s| s.cpu_tx_caps == TxCaps::NONE)
-    }
-
-    #[cfg(packet_datapath)]
-    pub(crate) fn tun_direct_udp_ready(&self) -> bool {
-        self.tun_pump.is_some() && self.scope.direct_udp_queue().is_some()
-    }
-
     pub(crate) fn scope(&self) -> ScopeId {
         self.scope.scope()
     }
@@ -2762,40 +2396,6 @@ impl PacketDriver {
         resume_wake_panic(wakes);
     }
 
-    /// A failed synchronous device round can enter asynchronous teardown before service resumes.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn interrupt_turn(&mut self, cx: &Context<'_>) {
-        if let Some(owner) = &mut self.local {
-            owner.turn = local::LocalTurn::Idle;
-            owner.inner.turn_needs_scan = None;
-            cx.waker().wake_by_ref();
-            return;
-        }
-        let mut inner = self.scope.0.inner.lock();
-        if let Some(active) = inner.active_mut()
-            && active.turn_needs_scan.take().is_some()
-        {
-            register(&mut active.output_waker, cx.waker());
-            drop(inner);
-            // Even a clean output scan may have advanced a protocol deadline since the last arm.
-            cx.waker().wake_by_ref();
-        }
-    }
-
-    /// Discard only locally queued packets. Exported owners still need their actual CQ.
-    #[cfg(packet_datapath)]
-    pub(crate) fn service_closing(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
-        let more = self.begin(now, Some(cx), |inner| {
-            for _ in 0..BATCH {
-                let Some(queued) = inner.pop(None) else { break };
-                inner.release(queued.into());
-            }
-            inner.queued != 0
-        });
-        self.finish_turn(cx, now);
-        more
-    }
-
     /// Emit into an already-reserved L3 frame, only after older CPU work of this class.
     pub(crate) fn materialize_into(
         &mut self,
@@ -2871,8 +2471,6 @@ impl PacketDriver {
             .output_target(tx.flow, &packet[..tx.len])
             .map_err(io::Error::other)?;
         #[cfg(target_os = "linux")]
-        let index = reservation.inner.index(lease);
-        #[cfg(target_os = "linux")]
         let obligation = if target.slot.is_none() {
             output_obligation(&packet[..tx.len], fragment)
         } else {
@@ -2889,26 +2487,32 @@ impl PacketDriver {
         )?;
         reservation.lease = None;
         #[cfg(target_os = "linux")]
-        if target.slot.is_none() {
-            reservation.inner.refresh_local_pending();
-        }
-        #[cfg(target_os = "linux")]
-        let path = reservation
-            .inner
-            .output_peer_holds
-            .get(index)
-            .and_then(Option::as_ref)
-            .filter(|hold| hold.learned())
-            .map(|hold| hold.original_path());
-        #[cfg(target_os = "linux")]
-        let local_peer = if reservation.inner.local_slots.is_some() {
-            reservation
+        let (path, local_peer) = {
+            let index = reservation.inner.index(lease);
+            if target.slot.is_none() {
+                reservation.inner.refresh_local_pending();
+            }
+            let path = reservation
                 .inner
-                .output_peer_holds
-                .get_mut(index)
-                .and_then(Option::take)
-        } else {
-            None
+                .physical
+                .tables
+                .holds
+                .get(index)
+                .and_then(Option::as_ref)
+                .filter(|hold| hold.learned())
+                .map(|hold| hold.original_path());
+            let local_peer = if reservation.inner.physical.local_slots.is_some() {
+                reservation
+                    .inner
+                    .physical
+                    .tables
+                    .holds
+                    .get_mut(index)
+                    .and_then(Option::take)
+            } else {
+                None
+            };
+            (path, local_peer)
         };
         drop(reservation);
         drop(shared);
@@ -2929,110 +2533,6 @@ impl PacketDriver {
             #[cfg(all(target_os = "linux", test))]
             destination: target.address,
         }))
-    }
-
-    /// Write a single standalone TUN record with the exclusive scope lock held. The sink
-    /// can only do synchronous device I/O and reports success after accepting the whole record.
-    #[cfg(packet_datapath)]
-    pub(crate) fn write_tun(
-        &mut self,
-        now: Instant,
-        class: TxClass,
-        mut emit: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
-    ) -> io::Result<TunOutput> {
-        let mut state = self.scope.0.inner.lock();
-        let Some(inner) = state.active_mut() else {
-            return Ok(TunOutput::Closed);
-        };
-        if inner.custody.rights != Rights::Driven
-            || inner.custody.aborted
-            || inner.custody.finished
-            || inner.stack.is_none()
-        {
-            return Ok(TunOutput::Closed);
-        }
-        debug_assert!(self.scope.0.auxiliary.is_none());
-        let class_index = usize::from(class == TxClass::Bulk);
-        if inner.exported_cpu[class_index] != 0 {
-            return Ok(inner.tun_idle(class_index));
-        }
-        if let Some(at) = inner.queue_offset(Some(class)) {
-            let queued =
-                inner.queue[(inner.head + at) % inner.queue.len()].expect("selected queued output");
-            let packet = inner.frames[inner.index(queued.lease)]
-                .as_ref()
-                .expect("queued frame owns storage");
-            emit(&packet[..queued.tx.len], &[], queued.tx)?;
-            let queued = inner.pop_at(at);
-            inner.release(queued.into());
-            inner.wake_credit_waiters();
-            return Ok(TunOutput::Packet(queued.tx.len));
-        }
-
-        let Some(lease) = inner.reserve_output(class)? else {
-            return Ok(inner.tun_idle(class_index));
-        };
-        let mut reservation = OutputReservation {
-            inner,
-            lease: Some(lease),
-        };
-        let state = &mut *reservation.inner;
-        let max_len = state.protocol.frame_size;
-        let caps = state.protocol.cpu_tx_caps;
-        let control = class == TxClass::Control;
-        let mut emit = |header: &[u8], parts: &[&[u8]], tx: Transmit| {
-            if tx.len == 0 || tx.len > max_len {
-                return Err(invalid("invalid scatter output extent"));
-            }
-            emit(header, parts, tx)
-        };
-        let stack = state.protocol.stack.as_mut().expect("live driven stack");
-        let mut tx = IovTransmit::Idle;
-        let mut service_at = now;
-        for _ in 0..3 {
-            tx = stack.poll_transmit_iov(service_at, max_len, caps, control, None, &mut emit)?;
-            if !matches!(tx, IovTransmit::NeedsIcmp) {
-                break;
-            }
-            let resources = state
-                .custody
-                .resources
-                .as_ref()
-                .expect("shared ICMP limiter");
-            // Retain scope-first lock ordering through the shared limiter transaction.
-            let mut icmp = resources.icmp.lock();
-            service_at = Instant::now().max(icmp.1);
-            icmp.1 = service_at;
-            tx = stack.poll_transmit_iov(
-                service_at,
-                max_len,
-                caps,
-                control,
-                Some(&mut icmp.0),
-                &mut emit,
-            )?;
-            if !matches!(tx, IovTransmit::Idle) {
-                break;
-            }
-        }
-        match tx {
-            IovTransmit::Packet(tx) => {
-                // The protocol owner stayed live under this lock through the write. Record
-                // its exact identity and return the credit before any stream/source reap.
-                let slot = tx.flow.and_then(|id| state.slot_index(id));
-                let queued = state
-                    .submit_output(lease, tx, class, slot)
-                    .expect("complete reserved TUN output");
-                reservation.lease = None;
-                reservation.inner.release(queued.into());
-                reservation.inner.wake_credit_waiters();
-                Ok(TunOutput::Packet(tx.len))
-            }
-            IovTransmit::Progress => Ok(TunOutput::Progress),
-            IovTransmit::Idle | IovTransmit::Deferred => Ok(state.tun_idle(class_index)),
-            IovTransmit::BufferTooSmall => Err(invalid("TUN output exceeds funded frame extent")),
-            IovTransmit::NeedsIcmp => unreachable!("ICMP limiter supplied"),
-        }
     }
 
     /// `PacketScope::poll_outputs_class` for the driving device, without `Shared::with`.
@@ -3124,7 +2624,9 @@ impl OutputLease {
         let state = self.owner.scope.0.inner.lock();
         let inner = state.active()?;
         inner
-            .output_peer_holds
+            .physical
+            .tables
+            .holds
             .get(inner.index(queued.lease))
             .and_then(Clone::clone)
     }
@@ -3317,13 +2819,11 @@ impl DatagramSender {
         &self,
         client: SocketAddr,
     ) -> io::Result<Option<PacketScope>> {
-        let scope = self.output_scope(client)?;
+        let _scope = self.output_scope(client)?;
         #[cfg(target_os = "linux")]
-        if scope.0.local.get().is_some() {
-            return Ok(Some(scope.clone()));
+        if _scope.is_local() {
+            return Ok(Some(_scope.clone()));
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = scope;
         Ok(None)
     }
 

@@ -99,7 +99,7 @@ fn assert_plain_frame_charge(inner: &Inner, budget: &MemoryBudget, expected_payl
         + size_of_val(inner.slots.as_ref())
         + Sources::bytes(inner.slots.len()).unwrap();
     #[cfg(target_os = "linux")]
-    let arrays = arrays + size_of_val(inner.gateway_outputs.as_ref());
+    let arrays = arrays + size_of_val(inner.physical.tables.quotes.as_ref());
     assert_eq!(inner._storage.bytes(), payload + arrays);
     assert!(budget.used() >= inner._storage.bytes());
 }
@@ -1755,7 +1755,7 @@ async fn mobile_budget_funds_the_configured_stack_share() {
         let budget = MemoryBudget::new(mib << 20);
         let (scope, owner) = capture_scope_with_output(1500, 1, 64, 1500, TxCaps::NONE, &budget)
             .expect("mobile capture must fit without a desktop-sized reservation");
-        let slots = scope.0.configured_slots;
+        let slots = scope.0.device.configured_slots;
         assert_eq!(
             (slots, scope.0.protocol().unwrap().waiters.len()),
             (expected_slots, waiters)

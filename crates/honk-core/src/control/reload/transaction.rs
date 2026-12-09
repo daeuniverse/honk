@@ -30,34 +30,55 @@ use honk_outbound::group::{
 use honk_outbound::runtime::OutboundRuntimeRegistry;
 use std::sync::atomic::Ordering::Release;
 
+#[derive(Clone, Copy)]
+struct GatewayFacts {
+    auxiliary: bool,
+    #[cfg(target_os = "linux")]
+    dns: bool,
+}
+
+impl GatewayFacts {
+    fn from_config(config: &Config) -> Self {
+        let datapath = config.datapath.as_ref();
+        let auxiliary = cfg!(target_os = "linux")
+            && datapath.is_some_and(|dp| {
+                dp.interfaces
+                    .iter()
+                    .any(|iface| iface.role == honk_config::datapath::InterfaceRole::L3Lan)
+            });
+        Self {
+            auxiliary,
+            #[cfg(target_os = "linux")]
+            dns: auxiliary || datapath.is_some_and(|dp| dp.effective_dns_projection()),
+        }
+    }
+}
+
 // After the first real flags write, cancellation must force the next reload through full
 // publication. Only that writer may restore flags and reopen the previous or committed generation.
 struct AuxiliaryReload<'a> {
     plane: &'a ControlPlane,
     drain: &'a DrainTracker,
     flags: &'a DatapathFlagsHandle,
-    gateway_auxiliary: bool,
-    #[cfg(target_os = "linux")]
-    gateway_dns_enabled: bool,
+    gateway: GatewayFacts,
 }
 
 impl AuxiliaryReload<'_> {
     fn finish(mut self, outcome: ReloadOutcome) -> ReloadOutcome {
-        self.gateway_auxiliary = false;
+        self.gateway.auxiliary = false;
         outcome
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for AuxiliaryReload<'_> {
     fn drop(&mut self) {
-        if self.gateway_auxiliary {
+        if self.gateway.auxiliary {
             let (plane, request) = (self.plane, self.drain);
             // The publisher checks health and replaces its neutral TCX program under this
             // same gate. If shutdown has already started, no future bind can acquire it.
-            #[cfg(target_os = "linux")]
             let _start = plane.shutdown_requested.lock_capture_start().ok();
             plane.datapath_healthy.store(false, Release);
-            #[cfg(target_os = "linux")]
             plane.packet_routing_projection().close_gateway_dns();
             plane.reject_reload(request);
         }
@@ -161,9 +182,7 @@ struct Prepared<'a> {
     sources: Option<PreparedAcceptance>,
     replaces_sources: bool,
     authorizations: Option<&'a mut SubscriptionAuthorizations>,
-    gateway_auxiliary: bool,
-    #[cfg(target_os = "linux")]
-    gateway_dns_enabled: bool,
+    gateway: GatewayFacts,
 }
 
 struct Fenced<'a> {
@@ -441,21 +460,7 @@ impl<'a> Candidate<'a> {
         let current = plane.published.load();
         let router = &current.router;
         let active = &current.config;
-        #[cfg(target_os = "linux")]
-        let gateway_auxiliary = active.datapath.as_ref().is_some_and(|datapath| {
-            datapath
-                .interfaces
-                .iter()
-                .any(|interface| interface.role == honk_config::datapath::InterfaceRole::L3Lan)
-        });
-        #[cfg(not(target_os = "linux"))]
-        let gateway_auxiliary = false;
-        #[cfg(target_os = "linux")]
-        let gateway_dns_enabled = gateway_auxiliary
-            || active
-                .datapath
-                .as_ref()
-                .is_some_and(|datapath| datapath.effective_dns_projection());
+        let gateway = GatewayFacts::from_config(active);
         let same_datapath_setup = match (&active.datapath, &config.datapath) {
             (None, None) => true,
             (Some(current), Some(candidate)) => current.same_device_setup(candidate),
@@ -575,7 +580,7 @@ impl<'a> Candidate<'a> {
                 }
                 let generation = current.generation;
                 let reset = plane.datapath_flags.get().filter(|_| replaces_sources);
-                if reset.is_some() || gateway_auxiliary {
+                if reset.is_some() || gateway.auxiliary {
                     let mut mode = match reset {
                         Some(flags) => Some(flags.publication().await),
                         None => None,
@@ -585,8 +590,7 @@ impl<'a> Candidate<'a> {
                         backend: backend.as_mut(),
                     };
                     let verified = datapath.verify_unchanged(
-                        #[cfg(target_os = "linux")]
-                        gateway_auxiliary.then(|| {
+                        gateway.auxiliary.then(|| {
                             (
                                 plane.active_routing_plan.read().plan.fingerprint,
                                 generation,
@@ -597,7 +601,7 @@ impl<'a> Candidate<'a> {
                     if let Err(error) = verified {
                         warn!(%error, "unchanged reload failed gateway verification or mode reset");
                         #[cfg(target_os = "linux")]
-                        if gateway_auxiliary {
+                        if gateway.auxiliary {
                             datapath.degrade_gateway_dns();
                             plane.datapath_healthy.store(false, Release);
                             plane.stop_reload_rejection_if_healthy(drain);
@@ -846,9 +850,7 @@ impl<'a> Candidate<'a> {
             sources: acceptance,
             replaces_sources,
             authorizations,
-            gateway_auxiliary,
-            #[cfg(target_os = "linux")]
-            gateway_dns_enabled,
+            gateway,
         })
     }
 }
@@ -873,9 +875,7 @@ impl<'a> Prepared<'a> {
             plane,
             drain,
             flags,
-            gateway_auxiliary: self.gateway_auxiliary,
-            #[cfg(target_os = "linux")]
-            gateway_dns_enabled: self.gateway_dns_enabled,
+            gateway: self.gateway,
         };
         if let Err(error) = result {
             error!(error = %format_args!("{error:#}"), "failed to fence NFQUEUE before reload");
@@ -938,8 +938,7 @@ impl<'a> Fenced<'a> {
                     || plan.needs_udp_publication(composition)
                     || p.routing_changed
             },
-            #[cfg(target_os = "linux")]
-            p.gateway_auxiliary,
+            p.gateway,
         ) {
             Ok(published) => published,
             Err(installed) => return Err(self.rollback(Some((datapath.backend, installed)))),
@@ -954,9 +953,7 @@ impl<'a> Fenced<'a> {
         } else {
             CommittedDatapath::Activate {
                 #[cfg(target_os = "linux")]
-                generation,
-                #[cfg(target_os = "linux")]
-                fingerprint: p.plan.fingerprint,
+                publication: (generation, p.plan.fingerprint),
             }
         };
         let provider = plane.dns_controller.runtime_provider();
@@ -1030,14 +1027,7 @@ impl<'a> Fenced<'a> {
         );
         plane.published.publish(p.next);
         publication.commit();
-        datapath.commit_projection(
-            projection,
-            snapshot,
-            published,
-            p.dictionary,
-            #[cfg(target_os = "linux")]
-            p.gateway_dns_enabled,
-        );
+        datapath.commit_projection(projection, snapshot, published, p.dictionary, p.gateway);
         Ok(Published {
             admission,
             next,
@@ -1166,7 +1156,7 @@ impl AuxiliaryReload<'_> {
             return self.finish(ReloadOutcome::Rejected);
         }
         #[cfg(target_os = "linux")]
-        if self.gateway_auxiliary {
+        if self.gateway.auxiliary {
             let mut ebpf = plane.ebpf.write().await;
             let generation = plane.published.load().generation;
             let fingerprint = plane.active_routing_plan.read().plan.fingerprint;
@@ -1213,7 +1203,7 @@ impl ControlPlane {
 impl AuxiliaryReload<'_> {
     async fn settle(&self, verdict: CommittedDatapath) -> bool {
         #[cfg(target_os = "linux")]
-        let mut backend = if self.gateway_dns_enabled {
+        let mut backend = if self.gateway.dns {
             Some(self.plane.ebpf.write().await)
         } else {
             None
@@ -1223,7 +1213,7 @@ impl AuxiliaryReload<'_> {
             let mut datapath = DatapathReloadTx {
                 backend: backend.as_mut(),
             };
-            if !datapath.settle_committed_gateway(&verdict, self.gateway_auxiliary) {
+            if !datapath.settle_committed_gateway(&verdict, self.gateway.auxiliary) {
                 self.plane.datapath_healthy.store(false, Release);
                 return false;
             }
@@ -1235,7 +1225,7 @@ impl AuxiliaryReload<'_> {
 
     #[cfg(target_os = "linux")]
     async fn close_degraded_gateway_dns(&self) {
-        if self.gateway_dns_enabled {
+        if self.gateway.dns {
             let mut backend = self.plane.ebpf.write().await;
             DatapathReloadTx {
                 backend: backend.as_mut(),
@@ -1288,9 +1278,7 @@ impl ControlPlane {
 enum CommittedDatapath {
     Activate {
         #[cfg(target_os = "linux")]
-        generation: u64,
-        #[cfg(target_os = "linux")]
-        fingerprint: [u8; 32],
+        publication: (u64, [u8; 32]),
     },
     Degrade,
 }
@@ -1308,7 +1296,7 @@ impl DatapathReloadTx<'_> {
         projection: &PreparedProjectionPublication<'_>,
         [old_snapshot, new_snapshot]: [&RoutingProjectionSnapshot; 2],
         requires_new_routing: impl FnOnce() -> bool,
-        #[cfg(target_os = "linux")] gateway_auxiliary: bool,
+        _gateway: GatewayFacts,
     ) -> Result<Option<BTreeMap<IpAddr, DomainRouting>>, Vec<GroupConnectivity>> {
         // A manager-only rebind can change liveness without writing the slots.
         // Restore the installed values on rejection, even when names match.
@@ -1331,7 +1319,9 @@ impl DatapathReloadTx<'_> {
         drop(old_projection);
 
         #[cfg(target_os = "linux")]
-        if gateway_auxiliary && let Some(gateway) = self.backend.gateway_reload() {
+        if _gateway.auxiliary
+            && let Some(gateway) = self.backend.gateway_reload()
+        {
             gateway.pause_gateway_auxiliary();
         }
         if let Err(error) = open_group_connectivity(self.backend, group_count) {
@@ -1375,7 +1365,7 @@ impl DatapathReloadTx<'_> {
         snapshot: Arc<RoutingProjectionSnapshot>,
         published: Option<BTreeMap<IpAddr, DomainRouting>>,
         dictionary: Option<KernelTraceDictionary>,
-        #[cfg(target_os = "linux")] gateway_dns_enabled: bool,
+        _gateway: GatewayFacts,
     ) {
         if published.is_some()
             && let Some(dictionary) = dictionary
@@ -1388,18 +1378,20 @@ impl DatapathReloadTx<'_> {
         // under both locks before staging DNS for the final flags verdict.
         projection.commit(snapshot, published);
         #[cfg(target_os = "linux")]
-        if gateway_dns_enabled && let Some(gateway) = self.backend.gateway_reload() {
+        if _gateway.dns
+            && let Some(gateway) = self.backend.gateway_reload()
+        {
             gateway.stage_gateway_dns_reload(generation);
         }
     }
 
     fn verify_unchanged(
         &mut self,
-        #[cfg(target_os = "linux")] auxiliary: Option<([u8; 32], u64)>,
+        _auxiliary: Option<([u8; 32], u64)>,
         mode: Option<&mut DatapathFlagsPublication<'_>>,
     ) -> anyhow::Result<()> {
         #[cfg(target_os = "linux")]
-        if let Some((fingerprint, generation)) = auxiliary {
+        if let Some((fingerprint, generation)) = _auxiliary {
             self.require_gateway_auxiliary()?
                 .verify_gateway_auxiliary(fingerprint, generation)?;
         }
@@ -1408,15 +1400,16 @@ impl DatapathReloadTx<'_> {
         }
         Ok(())
     }
+}
 
-    #[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
+impl DatapathReloadTx<'_> {
     fn require_gateway_auxiliary(&mut self) -> anyhow::Result<&mut dyn GatewayReload> {
         self.backend
             .gateway_reload()
             .ok_or_else(|| anyhow::anyhow!("policy backend is not the userspace backend"))
     }
 
-    #[cfg(target_os = "linux")]
     fn restore_rejected_auxiliary(&mut self, fingerprint: [u8; 32], generation: u64) -> bool {
         let restored = self.require_gateway_auxiliary().and_then(|gateway| {
             gateway.restore_gateway_auxiliary()?;
@@ -1432,7 +1425,6 @@ impl DatapathReloadTx<'_> {
         true
     }
 
-    #[cfg(target_os = "linux")]
     fn settle_committed_gateway(
         &mut self,
         verdict: &CommittedDatapath,
@@ -1441,8 +1433,7 @@ impl DatapathReloadTx<'_> {
         let result = match self.backend.gateway_reload() {
             Some(gateway) => match *verdict {
                 CommittedDatapath::Activate {
-                    generation,
-                    fingerprint,
+                    publication: (generation, fingerprint),
                 } => gateway
                     .finish_gateway_dns_reload(generation, fingerprint)
                     .map_err(anyhow::Error::from)
@@ -1471,7 +1462,6 @@ impl DatapathReloadTx<'_> {
         true
     }
 
-    #[cfg(target_os = "linux")]
     fn degrade_gateway_dns(&mut self) {
         if let Some(gateway) = self.backend.gateway_reload() {
             gateway.degrade_gateway_dns();

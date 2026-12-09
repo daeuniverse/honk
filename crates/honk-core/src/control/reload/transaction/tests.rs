@@ -10,8 +10,7 @@ fn missing_gateway_reload_capability_fails_required_auxiliary() {
     };
     let fingerprint = [0; 32];
     let verdict = CommittedDatapath::Activate {
-        generation: 1,
-        fingerprint,
+        publication: (1, fingerprint),
     };
 
     assert!(datapath.settle_committed_gateway(&verdict, false));

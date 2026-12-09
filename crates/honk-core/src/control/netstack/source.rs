@@ -7,6 +7,9 @@ use honk_netstack::SourceContext;
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+pub(super) mod gateway;
+
 /// Copied, authenticated capture facts; expiry is consumed at scope admission.
 #[derive(Clone, Copy, Debug)]
 pub struct HostIngress {
@@ -76,9 +79,7 @@ enum SourceStorage {
 pub(super) struct Sources {
     storage: SourceStorage,
     #[cfg(target_os = "linux")]
-    dns_queries: Vec<Option<(SocketAddr, IpAddr)>>,
-    #[cfg(target_os = "linux")]
-    dns_slots_memory: Option<MemoryReservation>,
+    gateway: gateway::Queries,
 }
 
 impl Sources {
@@ -90,9 +91,7 @@ impl Sources {
         Self {
             storage: SourceStorage::Plain((0..count).map(|_| None).collect()),
             #[cfg(target_os = "linux")]
-            dns_queries: Vec::new(),
-            #[cfg(target_os = "linux")]
-            dns_slots_memory: None,
+            gateway: Default::default(),
         }
     }
 
@@ -247,7 +246,7 @@ impl Sources {
 
     pub(super) fn is_empty(&self) -> bool {
         #[cfg(target_os = "linux")]
-        if !self.dns_queries.is_empty() {
+        if !self.gateway.slots.is_empty() {
             return false;
         }
         match &self.storage {
@@ -482,68 +481,14 @@ impl PacketScope {
         SourceWork::retained(self, &mut inner.source_work, context)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(in crate::control) fn hold_gateway_dns(
-        &self,
-        client: SocketAddr,
-        destination: SocketAddr,
-    ) -> io::Result<Option<GatewayDnsQuery>> {
-        let mut inner = self.0.inner.lock();
-        // Only physical XDP owns a peer table (moved out of Inner for a local worker).
-        // Gateway Host and L3 LAN use auxiliary scopes; standalone TUN HostFacts does not.
-        if !self.is_auxiliary() && inner.active().is_some_and(|s| s.peers.is_empty()) {
-            return Ok(None);
-        }
-        let sources = &mut inner.source_work;
-        let key = Some((client, destination.ip()));
-        let slots = &mut sources.dns_queries;
-        let index = slots
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or(slots.len());
-        if index == slots.len() {
-            if index == slots.capacity() {
-                let next = index.max(1).checked_mul(2).ok_or_else(capacity)?;
-                let memory = self
-                    .0
-                    .budget
-                    .reserve(
-                        next.checked_mul(size_of::<Option<(SocketAddr, IpAddr)>>())
-                            .ok_or_else(capacity)?,
-                    )
-                    .ok_or_else(capacity)?;
-                let mut new = Vec::with_capacity(next);
-                new.append(slots);
-                *slots = new;
-                sources.dns_slots_memory = Some(memory);
-            }
-            slots.push(key);
-        } else {
-            slots[index] = key;
-        }
-        Ok(Some(GatewayDnsQuery(self.clone(), index)))
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(in crate::control) fn retains_gateway_dns(
-        &self,
-        client: SocketAddr,
-        destination: SocketAddr,
-    ) -> bool {
-        self.0
-            .inner
-            .lock()
-            .source_work
-            .dns_queries
-            .contains(&Some((client, destination.ip())))
-    }
-
     pub(in crate::control) fn hold_udp_source(&self, client: SocketAddr) -> io::Result<SourceWork> {
         let mut state = self.0.inner.lock();
         let work = SourceWork::plain(self, &mut state, client)?;
         #[cfg(target_os = "linux")]
         let work = match state.active().and_then(|s| {
-            s.peers
+            s.physical
+                .tables
+                .sources
                 .iter()
                 .flatten()
                 .find(|p| p.address() == client.ip())
@@ -660,28 +605,6 @@ enum SourceOrigin {
     },
 }
 
-// Controller DNS has no UDP transport entry. Keep only the admitted query's tuple, not the client's other flows.
-#[cfg(target_os = "linux")]
-pub(in crate::control) struct GatewayDnsQuery(PacketScope, usize);
-
-#[cfg(target_os = "linux")]
-impl Drop for GatewayDnsQuery {
-    fn drop(&mut self) {
-        let shared = &self.0.0;
-        let mut inner = shared.inner.lock();
-        let slots = &mut inner.source_work.dns_queries;
-        slots[self.1] = None;
-        while slots.last() == Some(&None) {
-            slots.pop();
-        }
-        if slots.is_empty() {
-            let wake = inner.device_wake();
-            drop(inner);
-            shared.wake_owner(wake);
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(in crate::control) struct SourceWork {
     scope: PacketScope,
@@ -715,14 +638,6 @@ impl SourceWork {
         None
     }
 
-    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
-    fn host_udp_slot(&self) -> Option<u16> {
-        match &self.origin {
-            SourceOrigin::Gateway { slot, .. } => *slot,
-            _ => None,
-        }
-    }
-
     /// Shared reply delivery owns the binding and address. Only views own a Host flow's process.
     pub(in crate::control) fn into_shared_reply_source(mut self) -> Self {
         if !self.has_gateway_process() {
@@ -744,48 +659,6 @@ impl SourceWork {
         }
         self.origin = SourceOrigin::Plain;
         self
-    }
-
-    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
-    pub(in crate::control) fn admit_udp_process(
-        &mut self,
-        client: SocketAddr,
-        destination: SocketAddr,
-    ) -> io::Result<()> {
-        if !self.scope.is_auxiliary() {
-            return Ok(());
-        }
-        let mut inner = self.scope.0.inner.lock();
-        let closed_binding = inner.aborted || inner.closing;
-        let Some(binding) = inner.active_mut().and_then(|s| s.host_process.as_mut()) else {
-            return Ok(());
-        };
-        if closed_binding {
-            return Err(closed());
-        }
-        if let Some(index) = self.host_udp_slot() {
-            return if binding.udp.owns(index, client, destination) {
-                Ok(())
-            } else {
-                Err(invalid("gateway Host UDP input belongs to another tuple"))
-            };
-        }
-        if !matches!(self.origin, SourceOrigin::Plain) || self.context.is_some() {
-            return Err(invalid(
-                "gateway Host cannot replace an admitted packet source",
-            ));
-        }
-        let (index, process) = binding.udp_input(
-            self.scope.binding(),
-            client,
-            destination,
-            &self.scope.0.budget,
-        )?;
-        self.origin = SourceOrigin::Gateway {
-            process,
-            slot: Some(index),
-        };
-        Ok(())
     }
 
     pub(super) fn plain(
@@ -826,51 +699,6 @@ impl SourceWork {
     pub(in crate::control) fn owner(&self) -> &PacketScope {
         &self.scope
     }
-    #[cfg(packet_datapath)]
-    pub(in crate::control) fn direct_udp_owner(&self, client: SocketAddr) -> bool {
-        if self.context.is_some()
-            || self.scope.0.auxiliary.is_some()
-            || self.plain_client() != Some(client)
-        {
-            return false;
-        }
-        let inner = self.scope.0.inner.lock();
-        if inner.closing
-            || inner.aborted
-            || inner.finished
-            || inner.rights != Rights::Driven
-            || inner
-                .capture_admission
-                .as_ref()
-                .is_some_and(|gate| !gate.load(Ordering::Acquire))
-        {
-            return false;
-        }
-        match self.origin {
-            SourceOrigin::Plain => inner.active().is_some_and(|s| s.tun_direct.is_some()),
-            #[cfg(target_os = "linux")]
-            SourceOrigin::Physical(_) => self.scope.0.local.get().is_some(),
-            #[cfg(any(test, feature = "packet-ebpf"))]
-            SourceOrigin::Gateway { .. } => false,
-        }
-    }
-    #[cfg(packet_datapath)]
-    pub(in crate::control) fn udp_queue(
-        &self,
-        client: SocketAddr,
-    ) -> Option<Arc<crate::control::udp_endpoint::direct::Queue>> {
-        if !self.direct_udp_owner(client) {
-            return None;
-        }
-        #[cfg(target_os = "linux")]
-        if self
-            .peer()
-            .is_some_and(|peer| peer.current_reply_path(self.scope(), client.ip()).is_none())
-        {
-            return None;
-        }
-        self.scope.direct_udp_queue()
-    }
     pub(in crate::control) fn memory_budget(&self) -> &Arc<MemoryBudget> {
         &self.scope.0.budget
     }
@@ -878,13 +706,10 @@ impl SourceWork {
         self.context
     }
     pub(in crate::control) fn source_mac(&self) -> Option<[u8; 6]> {
-        #[cfg(target_os = "linux")]
-        {
-            self.peer().map(|peer| peer.original_path().mac)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
+        match &self.origin {
+            #[cfg(target_os = "linux")]
+            SourceOrigin::Physical(peer) => Some(peer.original_path().mac),
+            _ => None,
         }
     }
     pub(in crate::control) fn plain_client(&self) -> Option<SocketAddr> {
@@ -923,21 +748,6 @@ impl SourceWork {
             self.plain_port,
         )
     }
-    #[cfg(target_os = "linux")]
-    pub(in crate::control) fn with_peer(mut self, peer: crate::xdp::worker::PeerHold) -> Self {
-        // A peer observation never supersedes previously admitted process or return authority.
-        if self.context.is_none() && matches!(self.origin, SourceOrigin::Plain) {
-            self.origin = SourceOrigin::Physical(peer);
-        }
-        self
-    }
-    #[cfg(target_os = "linux")]
-    pub(super) fn peer(&self) -> Option<&crate::xdp::worker::PeerHold> {
-        match &self.origin {
-            SourceOrigin::Physical(peer) => Some(peer),
-            _ => None,
-        }
-    }
     pub(in crate::control) fn context(&self) -> SourceContext {
         self.context.expect("Host source context")
     }
@@ -950,6 +760,120 @@ impl SourceWork {
             .source_work
             .facts(self.context())
             .expect("owned Host facts")
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+impl SourceWork {
+    fn host_udp_slot(&self) -> Option<u16> {
+        match &self.origin {
+            SourceOrigin::Gateway { slot, .. } => *slot,
+            _ => None,
+        }
+    }
+
+    pub(in crate::control) fn admit_udp_process(
+        &mut self,
+        client: SocketAddr,
+        destination: SocketAddr,
+    ) -> io::Result<()> {
+        if !self.scope.is_auxiliary() {
+            return Ok(());
+        }
+        let mut inner = self.scope.0.inner.lock();
+        let closed_binding = inner.aborted || inner.closing;
+        let Some(binding) = inner.active_mut().and_then(|s| s.host_process.as_mut()) else {
+            return Ok(());
+        };
+        if closed_binding {
+            return Err(closed());
+        }
+        if let Some(index) = self.host_udp_slot() {
+            return if binding.udp.owns(index, client, destination) {
+                Ok(())
+            } else {
+                Err(invalid("gateway Host UDP input belongs to another tuple"))
+            };
+        }
+        if !matches!(self.origin, SourceOrigin::Plain) || self.context.is_some() {
+            return Err(invalid(
+                "gateway Host cannot replace an admitted packet source",
+            ));
+        }
+        let (index, process) = binding.udp_input(
+            self.scope.binding(),
+            client,
+            destination,
+            &self.scope.0.budget,
+        )?;
+        self.origin = SourceOrigin::Gateway {
+            process,
+            slot: Some(index),
+        };
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SourceWork {
+    pub(in crate::control) fn with_peer(mut self, peer: crate::xdp::worker::PeerHold) -> Self {
+        // A peer observation never supersedes previously admitted process or return authority.
+        if self.context.is_none() && matches!(self.origin, SourceOrigin::Plain) {
+            self.origin = SourceOrigin::Physical(peer);
+        }
+        self
+    }
+    pub(super) fn peer(&self) -> Option<&crate::xdp::worker::PeerHold> {
+        match &self.origin {
+            SourceOrigin::Physical(peer) => Some(peer),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(packet_datapath)]
+impl SourceWork {
+    pub(in crate::control) fn direct_udp_owner(&self, client: SocketAddr) -> bool {
+        if self.context.is_some()
+            || self.scope.0.auxiliary.is_some()
+            || self.plain_client() != Some(client)
+        {
+            return false;
+        }
+        let inner = self.scope.0.inner.lock();
+        if inner.closing
+            || inner.aborted
+            || inner.finished
+            || inner.rights != Rights::Driven
+            || inner
+                .capture_admission
+                .as_ref()
+                .is_some_and(|gate| !gate.load(Ordering::Acquire))
+        {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        if matches!(self.origin, SourceOrigin::Physical(_)) {
+            return self.scope.0.local.get().is_some();
+        }
+        matches!(self.origin, SourceOrigin::Plain)
+            && inner.active().is_some_and(|s| s.tun_direct.is_some())
+    }
+    pub(in crate::control) fn udp_queue(
+        &self,
+        client: SocketAddr,
+    ) -> Option<Arc<crate::control::udp_endpoint::direct::Queue>> {
+        if !self.direct_udp_owner(client) {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        if self
+            .peer()
+            .is_some_and(|peer| peer.current_reply_path(self.scope(), client.ip()).is_none())
+        {
+            return None;
+        }
+        self.scope.direct_udp_queue()
     }
 }
 

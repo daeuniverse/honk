@@ -56,8 +56,8 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
             );
             assert_eq!(inner.frame_size, u16::MAX as usize);
             assert_eq!(inner.cpu_tx_caps, caps);
-            assert!(inner.peers.is_empty());
-            assert!(inner.fragment_peers.is_empty());
+            assert!(inner.physical.tables.sources.is_empty());
+            assert!(inner.physical.fragment_peers.is_empty());
             if let Some(shared) = &first {
                 let resources = inner.custody.resources.as_ref().unwrap();
                 assert!(Arc::ptr_eq(shared, resources));
@@ -1568,12 +1568,13 @@ async fn local_group_exact_replacement_peak_and_one_byte_short() {
             let old_local = local::window_bytes(
                 inner.slots.len(),
                 inner.frames.len(),
-                inner.peers.len(),
+                inner.physical.tables.sources.len(),
                 ancillary,
             )
             .unwrap();
             let new_local =
-                local::window_bytes(wide.aliases, 288, wide.peer_capacity, ancillary).unwrap();
+                local::window_bytes(wide.aliases, 288, wide.peer_capacity.sources, ancillary)
+                    .unwrap();
             let new = wide.storage_bytes + wide.metadata_bytes + ledger + new_local;
             peak += new - inner.frames.len() * inner.frame_size;
             steady += new - inner._storage.bytes() - inner.ledger.charged_bytes() - old_local;

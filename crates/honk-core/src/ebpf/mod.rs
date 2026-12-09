@@ -13,6 +13,8 @@ pub mod mock;
 mod policy_state;
 pub mod probe;
 mod retirement;
+mod startup;
+pub(crate) use startup::start_backend;
 pub mod userspace;
 #[cfg(target_os = "linux")]
 pub use crate::xdp::gateway::GatewayPublisher;

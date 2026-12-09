@@ -54,9 +54,10 @@ impl ControlPlaneHandle {
             ))
         };
         #[cfg(not(feature = "legacy-tc"))]
-        if lease.decision_token() != 0 {
-            anyhow::bail!("staged UDP lease requires the ebpf feature");
-        }
+        anyhow::ensure!(
+            lease.decision_token() == 0,
+            "staged UDP lease requires the ebpf feature"
+        );
         let data = lease.first_payload();
         let mut observation = lease.packet_observation.take().unwrap_or_else(|| {
             super::super::udp_ingress::IngressDatagram {
@@ -83,45 +84,36 @@ impl ControlPlaneHandle {
         let cancellation = lease.wait_cancellation();
         let observer = observation.observer(|| self.published.load().generation, "dial_target");
         let operation = async {
-            tokio::select! {
-                _ = cancellation => {
-                    #[cfg(feature = "legacy-tc")]
-                    if let Some((verdicts, identity)) = &pending_cleanup
-                        && let Err(error) = verdicts.cancel(*identity).await
-                    {
-                            if let Some(terminal) = &native_terminal { terminal.outcome(UdpTerminal::CleanupFailed); }
-                            return Err(error.into());
-                        }
-                    if let Some(terminal) = &native_terminal { terminal.outcome(UdpTerminal::InitializerCancelled); }
-                    Ok(())
-                }
+            let error = tokio::select! {
+                _ = cancellation => None,
                 result = self.initialize_udp_connection(
-                    lease, data,
-                    &mut observation,
-                    #[cfg(feature="legacy-tc")] pending_cleanup,
-                ) => {
-                    let Err(error) = result else {
-                        return Ok(());
-                    };
-                    #[cfg(feature = "legacy-tc")]
-                    if let Some((verdicts, identity)) = &pending_cleanup
-                        && let Err(cancel_error) = verdicts.cancel(*identity).await
-                    {
-                        if let Some(terminal) = &native_terminal { terminal.outcome(UdpTerminal::CleanupFailed); }
-                        return Err(error.context(format!(
-                            "staged UDP cleanup also failed: {cancel_error}"
-                        )));
-                    }
-                    if let Some(terminal) = &native_terminal {
-                        terminal.outcome(if honk_outbound::proxy::is_packet_rejection(&error) {
-                            UdpTerminal::LocalRefusal
-                        } else {
-                            UdpTerminal::SetupFailed
-                        });
-                    }
-                    Err(error)
+                    lease, data, &mut observation, #[cfg(feature="legacy-tc")] pending_cleanup,
+                ) => match result { Ok(()) => return Ok(()), Err(error) => Some(error) },
+            };
+            #[cfg(feature = "legacy-tc")]
+            if let Some((verdicts, identity)) = pending_cleanup
+                && let Err(cancel) = verdicts.cancel(identity).await
+            {
+                if let Some(terminal) = &native_terminal {
+                    terminal.outcome(UdpTerminal::CleanupFailed);
                 }
+                return Err(match error {
+                    Some(error) => {
+                        error.context(format!("staged UDP cleanup also failed: {cancel}"))
+                    }
+                    None => cancel.into(),
+                });
             }
+            if let Some(terminal) = &native_terminal {
+                terminal.outcome(match &error {
+                    None => UdpTerminal::InitializerCancelled,
+                    Some(error) if honk_outbound::proxy::is_packet_rejection(error) => {
+                        UdpTerminal::LocalRefusal
+                    }
+                    Some(_) => UdpTerminal::SetupFailed,
+                });
+            }
+            error.map_or(Ok(()), Err)
         };
         let result = match observer {
             Some(observer) => observer.scope(operation).await,

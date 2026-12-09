@@ -22,6 +22,8 @@ use super::observation::{ConnectionObservation, RouteTraceSlot};
 mod dial;
 mod direct_relay;
 mod input;
+#[cfg(target_os = "linux")]
+mod physical;
 mod score;
 mod terminal;
 #[cfg(packet_datapath)]
@@ -976,7 +978,7 @@ impl ControlPlaneHandle {
                         |_local| {
                             #[cfg(target_os = "linux")]
                             if _local {
-                                direct_fallback = Some(input::DirectFallback::new(&self.stats));
+                                direct_fallback = Some(physical::DirectFallback::new(&self.stats));
                             } else {
                                 self.stats.record_direct_attach_fallback(true);
                             }
@@ -1067,13 +1069,14 @@ impl ControlPlaneHandle {
                 conn_progress.on_transfer = accepted_transfer(flow_meter.as_ref());
                 let direct = direct.filter(|_| handoff_direct);
                 #[cfg(target_os = "linux")]
-                let remote = worker
-                    .filter(|_| flow.local().is_some())
-                    .map(|worker| worker.remote(flow_meter.as_ref(), direct_fallback));
-                #[cfg(target_os = "linux")]
-                let buffered_tun = auxiliary.is_none()
-                    && !flow.is_local()
-                    && packet_scope.is_some_and(|s| Some(s) == self.buffered_tun_scope);
+                let physical = (
+                    worker
+                        .filter(|_| flow.local().is_some())
+                        .map(|worker| worker.remote(flow_meter.as_ref(), direct_fallback)),
+                    auxiliary.is_none()
+                        && !flow.is_local()
+                        && packet_scope.is_some_and(|s| Some(s) == self.buffered_tun_scope),
+                );
                 let Some((flow, relay_result)) = flow
                     .relay(
                         direct,
@@ -1084,9 +1087,7 @@ impl ControlPlaneHandle {
                         prefix,
                         close_signal.as_ref(),
                         #[cfg(target_os = "linux")]
-                        remote,
-                        #[cfg(target_os = "linux")]
-                        buffered_tun,
+                        physical,
                         winner_observer.as_ref(),
                     )
                     .await
@@ -1283,9 +1284,7 @@ pub(crate) async fn relay_kernel_fixture(
             },
             None,
             #[cfg(target_os = "linux")]
-            None,
-            #[cfg(target_os = "linux")]
-            false,
+            (None, false),
             None,
         )
         .await

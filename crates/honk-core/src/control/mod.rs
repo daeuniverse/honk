@@ -49,8 +49,6 @@ pub use poll_budget::{PollBudgetBinding, PollBudgetPublisher, ProcessPollBudget}
 mod runtime;
 mod shutdown;
 mod task_registry;
-#[cfg(target_os = "linux")]
-pub(crate) use task_registry::TASK_BOOKKEEPING;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
@@ -116,6 +114,8 @@ pub use uid::UidResolver;
 
 mod commands;
 
+#[cfg(target_os = "linux")]
+pub(crate) use self::{sockets::probe_socket_marks, task_registry::TASK_BOOKKEEPING};
 pub use client::ControlClient;
 pub(crate) use commands::{ControlCommand, ReloadOutcome, ReloadReply};
 use connection::*;
@@ -123,8 +123,6 @@ use probers::*;
 use reload::*;
 pub(crate) use reload::{LogFiles, StartupDowngrades};
 pub(crate) use resource_budget::{MAX_EFFECTIVE_NOFILE, ResourceBudget};
-#[cfg(target_os = "linux")]
-pub(crate) use sockets::probe_socket_marks;
 use sockets::*;
 
 /// Re-send `NetworkChanged` with bounded backoff after a rejected refresh.
@@ -222,7 +220,17 @@ impl ShutdownIntent {
         self.changed.notify_waiters();
     }
 
-    #[cfg(packet_datapath)]
+    pub(crate) async fn wait(&self) {
+        let notified = self.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.requested() {
+            notified.await;
+        }
+    }
+}
+#[cfg(packet_datapath)]
+impl ShutdownIntent {
     pub(crate) fn lock_capture_start(&self) -> std::io::Result<parking_lot::MutexGuard<'_, ()>> {
         let start = self.capture_start.lock();
         if self.requested() {
@@ -233,7 +241,6 @@ impl ShutdownIntent {
         Ok(start)
     }
 
-    #[cfg(packet_datapath)]
     pub(crate) fn open_capture(
         &self,
         admission: &std::sync::atomic::AtomicBool,
@@ -241,15 +248,6 @@ impl ShutdownIntent {
         let _start = self.lock_capture_start()?;
         admission.store(true, std::sync::atomic::Ordering::Release);
         Ok(())
-    }
-
-    pub(crate) async fn wait(&self) {
-        let notified = self.changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.requested() {
-            notified.await;
-        }
     }
 }
 
@@ -261,11 +259,7 @@ pub(crate) enum PlaneHost {
 
 impl PlaneHost {
     fn embedded(&self) -> bool {
-        match self {
-            Self::Daemon => false,
-            #[cfg(all(feature = "embedded", packet_datapath))]
-            Self::Embedded(_) => true,
-        }
+        !matches!(self, Self::Daemon)
     }
     fn tracker(self) -> Arc<ConnectionTracker> {
         match self {

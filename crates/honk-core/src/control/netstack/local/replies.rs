@@ -668,7 +668,7 @@ impl LocalOwner {
             None,
         )?;
         grant.lease = None;
-        let pin = grant.inner.output_peer_holds[index]
+        let pin = grant.inner.physical.tables.holds[index]
             .take()
             .expect("validated physical reply peer")
             .into_pin();

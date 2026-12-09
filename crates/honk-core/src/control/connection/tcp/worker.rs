@@ -1,5 +1,5 @@
 #[cfg(target_os = "linux")]
-use super::input::{DirectFallback, RemoteAccounting, WorkerRemote};
+use super::physical::{DirectFallback, RemoteAccounting, WorkerRemote};
 use super::*;
 use crate::control::direct_io::tcp::{DirectAttach, DirectObserver, DirectOutcome, DirectSnapshot};
 #[cfg(target_os = "linux")]

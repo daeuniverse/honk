@@ -152,9 +152,6 @@ impl ControlPlane {
                 );
                 queue.abort_tasks().await;
                 self.pending_udp_verdicts = None;
-            }
-            #[cfg(feature = "legacy-tc")]
-            {
                 epoch.queue.take();
             }
             while let Ok(fatal) = epoch.removal_errors.try_recv() {

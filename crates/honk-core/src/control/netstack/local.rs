@@ -587,7 +587,7 @@ impl PacketDriver {
         let slots = guard.slots.len();
         let max_slots = guard.half_open.len();
         let frames = guard.frames.len();
-        let peers = guard.peers.len();
+        let peers = guard.physical.tables.sources.len();
         let ancillary = guard
             .stack
             .as_ref()
@@ -620,7 +620,7 @@ impl PacketDriver {
             retained: Arc::new(Mutex::new(SourceView::new(
                 ancillary,
                 frames,
-                std::mem::take(&mut guard.gateway_outputs),
+                std::mem::take(&mut guard.physical.tables.quotes),
             ))),
             window_growth: OnceLock::new(),
             _memory: memory,
@@ -641,8 +641,8 @@ impl PacketDriver {
             unreachable!()
         };
         shared.stack_present.store(false, Ordering::Release);
-        inner.local_slots = Some(SlotIndex::new(max_slots, frames));
-        inner.local_pending = Vec::with_capacity(inner.half_open.len());
+        inner.physical.local_slots = Some(SlotIndex::new(max_slots, frames));
+        inner.physical.local_pending = Vec::with_capacity(inner.half_open.len());
         inner.local_peers = Some(LocalPeers::new(
             peers,
             slots,
@@ -797,11 +797,12 @@ impl PacketDriver {
         inner.protocol.pending_routing -= 1;
         if let Some(i) = inner
             .protocol
+            .physical
             .local_pending
             .iter()
             .position(|&id| id == syn.id)
         {
-            inner.protocol.local_pending.swap_remove(i);
+            inner.protocol.physical.local_pending.swap_remove(i);
         }
         let mut flow = FlowIo::new_local(self.scope.clone(), syn, handle.clone(), process);
         flow.set_routing(routing);
@@ -1255,7 +1256,12 @@ impl LocalOwner {
     }
 
     fn active_slot(&self, id: FlowId) -> Option<usize> {
-        self.inner.local_slots.as_ref()?.active(&id).copied()
+        self.inner
+            .physical
+            .local_slots
+            .as_ref()?
+            .active(&id)
+            .copied()
     }
     fn dispatch(&mut self, scope: &PacketScope, now: Instant) -> bool {
         let shared = scope.0.local.get().expect("local owner");
@@ -1569,8 +1575,8 @@ impl LocalOwner {
             self.inner.refresh_local_pending();
         }
         let mut pending = 0;
-        while pending < self.inner.local_pending.len() {
-            let id = self.inner.local_pending[pending];
+        while pending < self.inner.physical.local_pending.len() {
+            let id = self.inner.physical.local_pending[pending];
             if self
                 .inner
                 .stack
@@ -1580,7 +1586,7 @@ impl LocalOwner {
                 pending += 1;
                 continue;
             }
-            self.inner.local_pending.swap_remove(pending);
+            self.inner.physical.local_pending.swap_remove(pending);
             let slot = self.inner.slot(id).expect("original unaccepted admission");
             slot.app_open = false;
             slot.routing.take();
@@ -1600,6 +1606,7 @@ impl LocalOwner {
         let slots = self
             .inner
             .protocol
+            .physical
             .local_slots
             .as_mut()
             .expect("physical aliases");
@@ -1719,6 +1726,7 @@ impl LocalOwner {
         }
         let empty = self
             .inner
+            .physical
             .local_slots
             .as_ref()
             .is_none_or(SlotIndex::is_empty)
@@ -1906,6 +1914,7 @@ impl PacketDriver {
         };
         let Some(index) = state
             .protocol
+            .physical
             .local_slots
             .as_ref()
             .and_then(|slots| slots.active(&id))
@@ -1926,7 +1935,7 @@ impl PacketDriver {
         else {
             return Ok(None);
         };
-        let Some(held) = state.protocol.peers[peer]
+        let Some(held) = state.protocol.physical.tables.sources[peer]
             .as_ref()
             .filter(|peer| peer.original_path() == path)
         else {
@@ -1976,6 +1985,7 @@ impl LocalOwner {
         if scope.0.local.get()?.window_growth.get().is_some()
             || self
                 .inner
+                .physical
                 .local_slots
                 .as_ref()
                 .is_some_and(|index| !index.is_empty())
@@ -1988,7 +1998,7 @@ impl LocalOwner {
         let old = window_bytes(
             self.inner.slots.len(),
             self.inner.frames.len(),
-            self.inner.peers.len(),
+            self.inner.physical.tables.sources.len(),
             ancillary,
         )?;
         let new = window_bytes(slots, frames, peers, ancillary)?;
@@ -2011,7 +2021,7 @@ impl LocalOwner {
 impl LocalWindowGrowth {
     pub(super) fn install(mut self, owner: &mut LocalOwner, scope: &PacketScope) {
         let shared = scope.0.local.get().expect("local owner startup");
-        owner.inner.local_slots = Some(self.slots);
+        owner.inner.physical.local_slots = Some(self.slots);
         owner.bindings = self.bindings;
         owner.tuples = self.tuples;
         owner.retiring = self.retiring;
@@ -2158,7 +2168,9 @@ impl Inner {
             .peer_cell;
         let matching = |index: usize| {
             self.protocol
-                .peers
+                .physical
+                .tables
+                .sources
                 .get(index)?
                 .as_ref()
                 .filter(|p| p.learned() && p.address() == target.address)
@@ -2172,9 +2184,9 @@ impl Inner {
 
     pub(super) fn peer_hold_at(&self, address: IpAddr) -> Option<&PeerHold> {
         if let Some(local) = &self.local_peers {
-            return self.peers[local.existing(address)?].as_ref();
+            return self.physical.tables.sources[local.existing(address)?].as_ref();
         }
-        self.peers[..self.peer_end]
+        self.physical.tables.sources[..self.physical.peer_end]
             .iter()
             .flatten()
             .find(|peer| peer.address() == address)
@@ -2185,10 +2197,18 @@ impl Inner {
                 .existing(address)
                 .or_else(|| local.free.last().copied());
         }
-        self.peers
+        self.physical
+            .tables
+            .sources
             .iter()
             .position(|cell| cell.as_ref().is_some_and(|peer| peer.address() == address))
-            .or_else(|| self.peers.iter().position(Option::is_none))
+            .or_else(|| {
+                self.physical
+                    .tables
+                    .sources
+                    .iter()
+                    .position(Option::is_none)
+            })
     }
     pub(super) fn pin_local_tcp(&mut self, address: IpAddr) {
         if let Some(local) = &mut self.local_peers {
@@ -2202,7 +2222,8 @@ impl Inner {
     }
     pub(super) fn local_flow_accounts_output(&self, flow: Option<FlowId>) -> bool {
         flow.is_some_and(|id| {
-            self.local_slots
+            self.physical
+                .local_slots
                 .as_ref()
                 .is_some_and(|slots| slots.get(&id).is_some())
         })
@@ -2218,7 +2239,7 @@ impl Inner {
             *view.outputs.entry(address.to_canonical()).or_default() += 1;
             view.gateway_outputs[index] = obligation;
         } else {
-            self.gateway_outputs[index] = obligation;
+            self.physical.tables.quotes[index] = obligation;
         }
     }
     pub(super) fn unpin_gateway_output(
@@ -2238,14 +2259,14 @@ impl Inner {
                 self.release_unused_local_peer(address);
             }
         } else {
-            self.gateway_outputs[index] = None;
+            self.physical.tables.quotes[index] = None;
         }
     }
     fn release_unused_local_peer(&mut self, address: IpAddr) {
         let Some(local) = &mut self.local_peers else {
             return;
         };
-        release_peer(local, &mut self.protocol.peers, address);
+        release_peer(local, &mut self.protocol.physical.tables.sources, address);
     }
     pub(super) fn refresh_local_pending(&mut self) {
         let core = &mut self.protocol;
@@ -2277,7 +2298,7 @@ impl Inner {
         // Move the allocation out while releasing old holds, then reuse it next refresh.
         let old = std::mem::take(&mut local.pending_scratch);
         for &address in &old {
-            release_peer(local, &mut core.peers, address);
+            release_peer(local, &mut core.physical.tables.sources, address);
         }
         local.pending_scratch = old;
     }

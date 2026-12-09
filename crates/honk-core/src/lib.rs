@@ -1252,8 +1252,6 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         .datapath
         .as_ref()
         .map_or(Backend::Tc, |datapath| datapath.backend);
-    #[cfg(target_os = "linux")]
-    let xdp_mode = backend == Backend::Xdp;
     let packet_mode = matches!(backend, Backend::Xdp | Backend::Tun);
     if !PACKET_ONLY {
         validate_runtime_backend(&config, &cli)?;
@@ -1332,7 +1330,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         ),
     }
     #[cfg(target_os = "linux")]
-    let process_polling = if xdp_mode {
+    let process_polling = if backend == Backend::Xdp {
         Some(control::ProcessPollBudget::initialize_process(
             cli.busy_poll_calibration_experiment,
         )?)
@@ -1418,8 +1416,6 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     let nfqueue_unavailable =
         backend == Backend::Tc && prepare_nfqueue_startup(&mut config, mock_mode);
 
-    #[cfg(feature = "legacy-tc")]
-    let _dae0_guard;
     if tc_mode {
         // QUIC socket headroom: the default 208 KiB rmem/wmem caps a
         // ~1ms-RTT QUIC path at ~2 Gbps (setsockopt is clamped to 2×max).
@@ -1436,141 +1432,22 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         }
     }
 
+    let started = ebpf::start_backend(
+        backend,
+        &cli,
+        &config,
+        &degradations,
+        &packet_admission,
+        &pname_support,
+    )
+    .await?;
     #[cfg(feature = "legacy-tc")]
-    let mut interface_handoff = None;
-    let ebpf_backend: Box<dyn crate::ebpf::PolicyBackend> = match backend {
-        Backend::Xdp | Backend::Tun => {
-            #[cfg(feature = "legacy-tc")]
-            {
-                _dae0_guard = None;
-            }
-            Box::new(ebpf::userspace::UserspaceBackend::new(
-                Arc::clone(&packet_admission),
-                Arc::clone(&pname_support),
-            ))
-        }
-        #[cfg(any(feature = "legacy-tc", not(feature = "packet-ebpf")))]
-        Backend::Tc if cli.mock_ebpf => {
-            #[cfg(feature = "legacy-tc")]
-            {
-                _dae0_guard = None;
-            }
-            info!("Using mock eBPF backend");
-            Box::new(ebpf::mock::MockEbpfBackend::new())
-        }
-        Backend::Tc => {
-            #[cfg(feature = "legacy-tc")]
-            {
-                // PARAM.dae0_ifindex must describe the pair before eBPF load.
-                let (guard, dae0_setup) = daens::create_dae0_link()?;
-                info!(
-                    "dae0 link created before eBPF load (ifindex={})",
-                    dae0_setup.ifindex()
-                );
-                _dae0_guard = Some(guard);
-                let bpf_object_bytes = match &cli.bpf_object {
-                    Some(path) => {
-                        info!("Loading real eBPF backend from {}", path.display());
-                        std::fs::read(path).map_err(|e| {
-                            anyhow::anyhow!(
-                                "failed to read eBPF object file {}: {}",
-                                path.display(),
-                                e
-                            )
-                        })?
-                    }
-                    None => {
-                        info!("Loading real eBPF backend from built-in object");
-                        DEFAULT_BPF_OBJECT.to_vec()
-                    }
-                };
-                let (backend, handoff) = ebpf::real::start_interfaces(
-                    &bpf_object_bytes,
-                    &cli.bpf_pin_root,
-                    config.global.tproxy_port,
-                    &dae0_setup,
-                    &config.global.lan_interface,
-                    &config.global.wan_interface,
-                    &degradations,
-                    ebpf::interface::read_topology,
-                )
-                .await?;
-                interface_handoff = Some(handoff);
-
-                Box::new(backend)
-            }
-            #[cfg(all(feature = "packet-ebpf", not(feature = "legacy-tc")))]
-            anyhow::bail!(TC_BUILD_ERROR);
-            #[cfg(not(feature = "packet-ebpf"))]
-            {
-                info!("eBPF feature not compiled in, using mock backend");
-                Box::new(ebpf::mock::MockEbpfBackend::new())
-            }
-        }
-    };
-    #[cfg(feature = "legacy-tc")]
-    let mut ebpf_backend = ebpf_backend;
-
-    if tc_mode {
-        #[cfg(feature = "legacy-tc")]
-        {
-            // Attach dae0_ingress on dae0 (host namespace) first, while
-            // dae0peer is still in the host namespace as well.
-            ebpf_backend.tc_mut()?.attach_dae0_programs()?;
-            info!("dae0 programs attached");
-
-            // Move dae0peer into daens and install the daens policy routing.
-            // The process itself never leaves the host netns; daens exists
-            // only as (a) the delivery environment for redirected packets
-            // (policy routing + sk_lookup + bpf_sk_assign), (b) the place
-            // where the dae0peer TC filter must be attached, and (c) the
-            // home of the TPROXY listener sockets and the DNS/UDP reply
-            // sockets (Go dae "listen and serve in dae netns" / "anyfrom"
-            // semantics).  Listener bind and reply-socket creation enter
-            // daens through scoped `with_daens_netns` switches; accepted
-            // connections are then handled — and upstream dials made — from
-            // ordinary host-netns worker threads.
-            daens::setup_daens_namespace(config.global.tproxy_mark, config.global.tproxy_port)?;
-            info!("dae0peer moved to daens netns");
-
-            // Attach the sk_lookup program in daens (scoped switch inside
-            // the backend).  It overrides socket selection for proxy-bound
-            // packets arriving on dae0peer and delivers them to the TPROXY
-            // listener while keeping the original destination intact.
-            ebpf_backend.tc_mut()?.attach_sk_lookup()?;
-            info!("tproxy_sk_lookup attached in daens");
-
-            // Attach the dae0peer TC ingress program (scoped switch inside
-            // the backend).  It uses bpf_sk_assign() to hand proxy-bound
-            // packets to the transparent listener socket while preserving
-            // the original destination.
-            ebpf_backend.tc_mut()?.attach_dae0peer_ingress()?;
-            info!("dae0peer_ingress attached in daens");
-        }
-    } else if backend == Backend::Tc {
-        info!("Skipping real interface binding (mock mode)");
-    }
-
-    // We follow Go dae-core: no global iptables PREROUTING rules. Proxy-bound
-    // traffic is selected by the LAN ingress TC eBPF program and redirected to
-    // the dae0 link; dae0peer_ingress / tproxy_sk_lookup in daens then assign
-    // it (bpf_sk_assign) to the TPROXY listener sockets bound inside daens.
-    // Accepted connections are handled on host-netns worker threads, and
-    // replies to the client egress dae0peer and take the host dae0_ingress
-    // rewrite path. Direct traffic bypasses userspace.
-    if tc_mode {
-        info!(
-            "Using eBPF TC redirect datapath (tproxy_mark=0x{:x})",
-            config.global.tproxy_mark
-        );
-    } else if backend == Backend::Tc {
-        info!("Skipping eBPF datapath setup (mock mode)");
-    }
+    let (_dae0_guard, interface_handoff) = started.interfaces.unzip();
 
     let native_enabled = config.experimental.native_api.enabled;
     let (mut control_plane, dns_upstream_pool) = build_policy_plane(
         config,
-        ebpf_backend,
+        started.policy,
         resource_budget,
         Arc::clone(&degradations),
         backend == Backend::Tc,
@@ -1865,28 +1742,20 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             let result = control_plane.run().await;
             (Some(control_plane), result)
         }
-        Backend::Xdp => {
-            #[cfg(target_os = "linux")]
-            {
-                xdp::run(control_plane, packet_admission, pname_support).await
-            }
-            #[cfg(not(target_os = "linux"))]
-            unreachable!("XDP admission requires Linux")
-        }
+        #[cfg(target_os = "linux")]
+        Backend::Xdp => xdp::run(control_plane, packet_admission, pname_support).await,
+        #[cfg(target_os = "linux")]
         Backend::Tun => {
-            #[cfg(target_os = "linux")]
-            {
-                tun::run(
-                    control_plane,
-                    &cli.bpf_pin_root,
-                    packet_admission,
-                    pname_support,
-                )
-                .await
-            }
-            #[cfg(not(target_os = "linux"))]
-            unreachable!("TUN admission requires Linux")
+            tun::run(
+                control_plane,
+                &cli.bpf_pin_root,
+                packet_admission,
+                pname_support,
+            )
+            .await
         }
+        #[cfg(not(target_os = "linux"))]
+        Backend::Xdp | Backend::Tun => unreachable!("packet device admission requires Linux"),
     };
     finish_daemon_run(
         backend_name,

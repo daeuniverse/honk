@@ -8,13 +8,11 @@ use honk_datapath::ScopeId;
 use honk_netstack::{FlowId, MemoryReservation, StreamError, SynInfo};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-#[cfg(target_os = "linux")]
-use super::local::LocalFlow;
 use super::{PacketScope, RetirementCallback, WaitFor, Waiter, capacity, closed, register};
-#[cfg(packet_datapath)]
+#[cfg(target_os = "linux")]
 use super::{
-    RemoteProgress,
-    remote::{RemoteEndpoint, RemoteReadHalf, RemoteWriteHalf},
+    local::LocalFlow,
+    remote::{RemoteEndpoint, RemoteProgress, RemoteReadHalf, RemoteWriteHalf},
 };
 
 /// Application ownership of an original, Stack-local TCP incarnation.
@@ -24,7 +22,7 @@ pub struct FlowIo {
     pub(super) binding: u64,
     #[cfg(target_os = "linux")]
     physical: Option<LocalFlow>,
-    #[cfg(packet_datapath)]
+    #[cfg(target_os = "linux")]
     remote: Option<RemoteEndpoint>,
     id: FlowId,
     local: SocketAddr,
@@ -48,7 +46,7 @@ impl FlowIo {
             scope,
             #[cfg(target_os = "linux")]
             physical: None,
-            #[cfg(packet_datapath)]
+            #[cfg(target_os = "linux")]
             remote: None,
             id: syn.id,
             local: syn.original_dst,
@@ -62,7 +60,6 @@ impl FlowIo {
         }
     }
 
-    #[cfg(packet_datapath)]
     pub(in crate::control) fn is_local(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -84,66 +81,6 @@ impl FlowIo {
         self
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn new_local(
-        scope: PacketScope,
-        syn: SynInfo,
-        local: LocalFlow,
-        process: Option<super::ProcessMeta>,
-    ) -> Self {
-        let mut io = Self::new(scope, syn, process);
-        io.physical = Some(local);
-        io
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(in crate::control) fn local(&self) -> Option<&LocalFlow> {
-        self.physical.as_ref()
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(in crate::control) async fn attach_remote(&mut self) -> io::Result<()> {
-        self.attach_remote_with(None).await
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(in crate::control) async fn attach_remote_with(
-        &mut self,
-        counters: Option<super::RemoteCounters>,
-    ) -> io::Result<()> {
-        if !self.open || self.remote.is_some() {
-            return Err(super::invalid(
-                "remote attachment requires an open unbound stream",
-            ));
-        }
-        self.remote = Some(
-            self.physical
-                .as_ref()
-                .ok_or_else(closed)?
-                .attach_remote(counters)
-                .await?,
-        );
-        Ok(())
-    }
-
-    #[cfg(packet_datapath)]
-    pub(in crate::control) fn remote_progress(&self) -> Option<RemoteProgress> {
-        self.remote.as_ref().map(RemoteEndpoint::progress)
-    }
-
-    #[cfg(packet_datapath)]
-    pub(in crate::control) fn split_remote_mut(
-        &mut self,
-    ) -> io::Result<(RemoteReadHalf<'_>, RemoteWriteHalf<'_>)> {
-        if !self.open {
-            return Err(closed());
-        }
-        self.remote
-            .as_mut()
-            .map(RemoteEndpoint::split_mut)
-            .ok_or_else(|| stream_error(StreamError::Stale))
-    }
-
     pub fn scope(&self) -> ScopeId {
         self.scope.scope()
     }
@@ -162,17 +99,10 @@ impl FlowIo {
 
     pub(in crate::control) fn direct_relay_runtime(&self) -> Option<&super::DirectRelayOwner> {
         #[cfg(packet_datapath)]
-        {
-            #[cfg(target_os = "linux")]
-            if self.physical.is_some() {
-                return None;
-            }
-            self.scope.0.direct_relay_runtime.get()
+        if !self.is_local() {
+            return self.scope.0.device.direct_relay_runtime.get();
         }
-        #[cfg(not(packet_datapath))]
-        {
-            None
-        }
+        None
     }
 
     pub(in crate::control) fn packet_source(&self) -> Option<&super::SourceWork> {
@@ -331,6 +261,63 @@ impl FlowIo {
         wait(&self.scope, self.id, self.binding).await?;
         self.abort_on_drop = false;
         Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl FlowIo {
+    pub(super) fn new_local(
+        scope: PacketScope,
+        syn: SynInfo,
+        local: LocalFlow,
+        process: Option<super::ProcessMeta>,
+    ) -> Self {
+        let mut io = Self::new(scope, syn, process);
+        io.physical = Some(local);
+        io
+    }
+
+    pub(in crate::control) fn local(&self) -> Option<&LocalFlow> {
+        self.physical.as_ref()
+    }
+
+    pub(in crate::control) async fn attach_remote(&mut self) -> io::Result<()> {
+        self.attach_remote_with(None).await
+    }
+
+    pub(in crate::control) async fn attach_remote_with(
+        &mut self,
+        counters: Option<super::RemoteCounters>,
+    ) -> io::Result<()> {
+        if !self.open || self.remote.is_some() {
+            return Err(super::invalid(
+                "remote attachment requires an open unbound stream",
+            ));
+        }
+        self.remote = Some(
+            self.physical
+                .as_ref()
+                .ok_or_else(closed)?
+                .attach_remote(counters)
+                .await?,
+        );
+        Ok(())
+    }
+
+    pub(in crate::control) fn remote_progress(&self) -> Option<RemoteProgress> {
+        self.remote.as_ref().map(RemoteEndpoint::progress)
+    }
+
+    pub(in crate::control) fn split_remote_mut(
+        &mut self,
+    ) -> io::Result<(RemoteReadHalf<'_>, RemoteWriteHalf<'_>)> {
+        if !self.open {
+            return Err(closed());
+        }
+        self.remote
+            .as_mut()
+            .map(RemoteEndpoint::split_mut)
+            .ok_or_else(|| stream_error(StreamError::Stale))
     }
 }
 
@@ -582,21 +569,16 @@ impl AsyncWrite for FlowIo {
     }
 
     /// Accepted bytes belong to the stack's retransmission queue until acknowledged.
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        #[cfg(target_os = "linux")]
-        if self.physical.is_some() {
-            if !self.open {
-                return Poll::Ready(Err(closed()));
-            }
-            return match &mut self.get_mut().remote {
-                Some(remote) => Pin::new(remote).poll_flush(cx),
-                None => Poll::Ready(Err(stream_error(StreamError::Stale))),
-            };
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = cx;
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.open {
             return Poll::Ready(Err(closed()));
+        }
+        #[cfg(target_os = "linux")]
+        if self.physical.is_some() {
+            return match &mut self.get_mut().remote {
+                Some(remote) => Pin::new(remote).poll_flush(_cx),
+                None => Poll::Ready(Err(stream_error(StreamError::Stale))),
+            };
         }
         let shared = &self.scope.0;
         let present = if shared.auxiliary.is_some() {

@@ -71,7 +71,7 @@ impl PacketDriver {
         let mut prepare = || -> io::Result<Arc<DirectRelayFence>> {
             let fence = DirectRelayFence::new(budget)?;
             for driver in &mut *drivers {
-                let n = driver.scope.0.configured_slots;
+                let n = driver.scope.0.device.configured_slots;
                 let bytes = n
                     .checked_mul(size_of::<Entry>() + size_of::<FlowId>())
                     .and_then(|n| n.checked_add(size_of::<Bindings>()))

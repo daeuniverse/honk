@@ -35,6 +35,36 @@ fn socks5_registry(shared: bool) -> ProxyRegistry {
     registry
 }
 
+#[cfg(not(feature = "legacy-tc"))]
+#[tokio::test]
+async fn staged_lease_without_tc_is_rejected_before_routing() -> anyhow::Result<()> {
+    use crate::control::tests::support::control_plane;
+    use crate::control::udp_endpoint::{EndpointReservation, queue_now};
+    let plane = control_plane(Config::default());
+    let handle = plane.spawn_handle();
+    let pool = &handle.udp_pool;
+    let EndpointReservation::Initializing(lease) = pool.reserve_or_enqueue_at(
+        honk_datapath::ScopeId::HOST,
+        "127.0.0.1:10001".parse()?,
+        "127.0.0.1:10002".parse()?,
+        b"first",
+        None,
+        crate::ebpf::UdpFlowOwner::new(1, Some(1))?,
+        pool.initialization_epoch(),
+        Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned()?,
+        queue_now(),
+        &handle.stats,
+    ) else {
+        panic!("expected a fresh lease")
+    };
+    let error = handle.serve_udp_connection(lease).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "staged UDP lease requires the ebpf feature"
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn only_stock_direct_can_prepare_an_owned_udp_socket() {
