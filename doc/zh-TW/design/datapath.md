@@ -4,7 +4,7 @@
 
 ## Linux TUN Endpoint
 
-`backend: tun` 和 `direct: endpoint` 選用 honk 自行建立的 Linux TUN。`queues` 接受 1 到 8，預設 1，變更須重新啟動。HostFacts 與輔助私有 TUN 維持單佇列。請參閱[全域設定](../reference/global.md#linux-tun-endpoint)。
+`datapath.tun` 選用 honk 自行建立的 Linux TUN。`queues` 接受 1 到 8，預設 1，變更須重新啟動。HostFacts 與輔助私有 TUN 維持單佇列。請參閱[全域設定](../reference/global.md#linux-tun-endpoint)。
 
 單佇列以 `IFF_TUN|IFF_NO_PI|IFF_VNET_HDR|IFF_TUN_EXCL` 建立非持久化介面。多佇列的第一個 FD 加上 `IFF_MULTI_QUEUE`，其餘 FD 以該位元附加到同一介面，且省略 `IFF_TUN_EXCL`。核對每個 FD 的名稱空間、介面名稱、ifindex、附加旗標與 10 位元組小端序 vnet 標頭。所有介面都需要 `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`。一般獨立 TUN 在啟動時一併要求 USO4/6；核心以 `EINVAL` 拒絕時，只重試一次基本遮罩。收據記錄實際接受的遮罩，UDP L4 分段保留原資料報及較短的末段。所有工作任務就緒且最終 FD 與 netlink 回讀通過（符合設定的佇列數且無停用佇列）後，才發布擷取路由。收據分別記錄建立、附加與佇列數回讀。
 
@@ -14,6 +14,14 @@
 任何工作任務或 FD 發生致命錯誤時，關閉整個裝置的准入。停止時先撤下精確的擷取路由，等待工作任務結束並關閉所有 FD，確認介面消失後才移除防護與收據。清理未經確認時保留防護與收據。
 
 第一階段以原生測試檢查所有權、啟動與回復。實際 Linux 多佇列行為和 1/2/4/8 佇列的擴展性另由第二階段的最低與近期核心拋棄式 VM 驗證。請參閱[完整 TUN 設計](../../en/design/datapath.md#linux-tun-endpoint)。
+
+## XDP 介面選擇與重新載入
+
+`datapath.xdp` 透過 Endpoint 終止並中繼需要中繼的 TCP/UDP，不可同時設定 TC 的 `global.lan_interface` 或 `global.wan_interface`。每個實體介面都須開啟所有 RX 佇列。`host` 指定本機出口，不提供實體 RX 佇列，可以獨立運作。`datapath.tun` 使用獨立的 Linux TUN，不是 XDP 的備用路徑。
+
+啟動時使用**同一份 RTNL 快照**分類 `LanSpec`（名稱與選用位元）並建立實體配置。合格的乙太網路 LAN 和僅限實體擷取的 WAN 使用 AF_XDP；不合格的乙太網路根介面不會退回 TCX。合格的 `ARPHRD_NONE` LAN 使用 TCX ingress 加私有 TUN，至少需要一個實體根介面。`?` 只允許等待尚不存在的裸 IP LAN，不適用於乙太網路。就緒前 `tcx_aux` 會再次檢查：必要的 `wg0` 在查詢時消失，或掛載時傳回 `ENODEV`，都會拒絕啟動；合格但未啟用的介面可以等待。`wg0?` 可在介面不存在時啟動。就緒後兩種寫法都能在合格裝置重建時重新繫結。
+
+開放 Endpoint 命令迴圈前，後端依通過檢查的輔助 LAN 數量設定 `has_l3_lan_auxiliary`，不以線上鏈路或 Host 繫結數量判斷。即使介面仍在等待或 `dns_projection` 為 `false`，重新載入仍需要閘道的重新載入控制代碼；純 Host 不會設定此位元。`same_device_setup` 將省略後端和明確指定 TC 視為相同。切換後端、修改 TUN 裝置設定、變更有序的 XDP LAN/WAN/Host 清單（含 `?`），或變更 `xsk`、`workers`、`dns_projection` 的生效值都須重新啟動。`poll_mode` 和 `busy_poll` 可以重新載入。
 
 ## XDP 閘道的 TCP 連線歸屬
 

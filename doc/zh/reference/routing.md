@@ -284,8 +284,7 @@ LAN 入站和 WAN 出站的 TCP、UDP 目的端口 `53` 豁免健康检查丢包
 - 让 `fallback:` 指向至少包含两个节点的 [`fallback` 代理组](./groups.md)，而不是单个节点。
 - 至少保留一个走直连路径的 DNS 上游。
 
-`routing` 的 `direct` 目标使用
-[`datapath.direct`](./global.md#捕获后端选择) 选定的执行方式。
+在 [`datapath.xdp` 或 `datapath.tun`](./global.md#捕获后端选择) 下，交给 Endpoint 的 `direct` 流用新套接字中继；这与 XDP 准入后交给内核原生转发的包不同。
 
 ## 相关文档
 

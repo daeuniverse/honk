@@ -286,8 +286,7 @@ For an outage-tolerant gateway:
 - Point `fallback:` at a [`fallback`-policy group](./groups.md) containing at least two nodes, not at one node.
 - Keep at least one DNS upstream on a direct path.
 
-The `routing` target `direct` uses the execution profile selected by
-[`datapath.direct`](./global.md#capture-backend-selection).
+For [`datapath.xdp` and `datapath.tun`](./global.md#capture-backend-selection), a `direct` flow sent to Endpoint is relayed over a new socket. This is distinct from an XDP packet admitted for native forwarding.
 
 ## Related docs
 

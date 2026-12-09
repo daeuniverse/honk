@@ -60,7 +60,7 @@ Key 欄以破折號開頭的五列，是 dae 語法無法設定的內部欄位�
 | `lan_interface` | `lan_interface` | `[]` | 逗號分隔的 LAN 網卡，其 hook 會攔截轉發流量；見[網卡語義](#網卡語義)。 |
 | `wan_interface` | `wan_interface` | `[]` | 逗號分隔的 WAN 網卡，其 hook 會攔截本機發起的 TCP/UDP；見[網卡語義](#網卡語義)。 |
 | `auto_config_kernel_parameter` | `auto_config_kernel_parameter` | `false` | sysctl 自動設定的相容開關；見 [`auto_config_kernel_parameter`](#auto_config_kernel_parameter)。 |
-| `nfqueue_enable` | `nfqueue_enable` | `true` | 把有歧義的 LAN 轉發 UDP 留在 NFQUEUE；見 [`nfqueue_enable`](#nfqueue_enable)。 |
+| `nfqueue_enable` | `nfqueue_enable` | TC: `true`; XDP/TUN: `false` | 把有歧義的 LAN 轉發 UDP 留在 NFQUEUE；見 [`nfqueue_enable`](#nfqueue_enable)。 |
 | `data_dir` | `data_dir` | `"/var/lib/honk"` | 生成狀態和相對執行期資源的根目錄；見[資料目錄與資源路徑](#資料目錄與資源路徑)。 |
 | `store_subscribe` | `store_subscribe` | `true` | 將每個訂閱最近一次有效的正文持久化到 `data_dir/state/honk.db`，僅供啟動恢復；reload 沿用作用中的節點，不讀取已儲存的正文。 |
 | `tcp_check_url` | `tcp_check_url` | `["https://www.gstatic.com/generate_204"]` | TCP/HTTP 健康檢查 URL；見 [`tcp_check_url`](#tcp_check_url)。 |
@@ -164,13 +164,15 @@ TCP syslog 接收端：數字 IP 加連接埠，例如 `192.0.2.10:514` 或 `[20
 
 把有歧義的 LAN 轉發 UDP 原始封包留在 NFQUEUE，直到使用者空間做出最終決策。此功能需要真實 eBPF 後端。
 
-啟動降級會記錄 `NFQUEUE is unavailable at startup; continuing with NFQUEUE staging disabled`，並帶 `reason` 欄位：`the mock eBPF backend was selected`、`honk-core was built without the ebpf feature`，或固定佇列前置檢查的錯誤。honk 不改寫設定檔，在本行程內保持關閉。
+XDP/TUN 省略 `global.nfqueue_enable` 時會自動關閉 NFQUEUE，並產生一則 `datapath-nfqueue-auto-disabled` Info；明確設為 `false` 不會產生這則提示。全域鍵或已棄用的實驗鍵任一明確設為 `true`，即使另一處為 `false`，也會被拒絕。
+
+在 TC 上，啟動降級會記錄 `NFQUEUE is unavailable at startup; continuing with NFQUEUE staging disabled`，並帶 `reason` 欄位：`the mock eBPF backend was selected`、`honk-core was built without the ebpf feature`，或固定佇列前置檢查的錯誤。honk 不改寫設定檔，在本行程內保持關閉。
 
 單一執行個體交接後，固定佇列不可用，或資料路徑 admission 之前佇列、規則、健康檢查失敗時，honk 會記一條 warning，並在本行程內關閉該功能，不改寫設定。安裝階段會回收保留的 nftables table。
 
 持久化 token generation 恢復失敗，以及 [admission 後的失敗](../design/nfqueue.md#啟用與範圍)，仍然是 fatal。
 
-`experimental.udp_nfqueue.enabled` 已棄用，改用 `nfqueue_enable`。舊寫法仍被接受，並產生遷移 warning；兩者同時存在時以 `nfqueue_enable` 為準。
+`experimental.udp_nfqueue.enabled` 已棄用，改用 `nfqueue_enable`。舊寫法仍被接受，並產生遷移 warning；TC 後端兩者同時存在時以 `nfqueue_enable` 為準。
 
 只有確實發生過降級時，寫入和 reload 才能繼續請求 `nfqueue_enable: true`，而 NFQUEUE 的生效值保持關閉。省略該 key、採用預設值 `true`，也算這種請求。降級分兩種：啟動早期的降級（mock、不帶 `ebpf` feature，或固定佇列的前置檢查失敗），以及資料路徑 admission 之前較晚發生的佇列、規則或健康檢查降級。請求的來源文字保持原樣，生效值在本行程的整個生命週期內都是 `false`。honk 不會自動重試啟用，只有重啟才會重試。沒有發生降級時，開關的變更仍需重啟。[通用 reload 流程](../design/control-plane.md#reload-與執行時-generation) 會在指紋/no-op 檢查之前正規化生效設定；原生 API 的寫入前檢查與完整驗證使用同一套重啟策略。
 
@@ -371,17 +373,14 @@ honk 不提供 `mixed-port`、`redir-port`、HTTP 或 SOCKS 代理監聽。Clash
 
 ## Linux TUN Endpoint
 
-以 `backend: tun` 和 `direct: endpoint` 選用 honk 建立的非持久化 Linux TUN。以下資源由操作者選擇。
+以 `datapath.tun` 選用 honk 建立的非持久化 Linux TUN。以下資源由操作者選擇。
 
 ```dae
 global {
-    nfqueue_enable: false
     so_mark_from_dae: 0x100
     dial_mode: ip
 }
 datapath {
-    backend: tun
-    direct: endpoint
     tun {
         name: honk0
         mtu: 1500
@@ -404,18 +403,18 @@ routing {
 
 | `tun` 欄位 | 設定 |
 | --- | --- |
-| `name` | 必填。1–15 個 ASCII 位元組，僅限 `[A-Za-z0-9_.-]`。拒絕 `lo`、`auto` 及同名介面。 |
+| `name` | 必填。1–15 個 ASCII 位元組，僅限 `[A-Za-z0-9_.-]`。拒絕 `.`、`..`、`lo`、不分大小寫的 `auto` 及同名介面。 |
 | `mtu` | 選填，預設 `1500`。接受 `1280..=65535` 的整數。 |
 | `queues` | 選填，預設 `1`。接受 1 到 8 的整數，包括非 2 的冪。大於 1 時須設定 `host_facts: false`。變更須重新啟動。 |
-| `host_facts` | 選填的嚴格布林值，預設 `false`。`true` 須搭配 `queues: 1`、包含 `ebpf` 的建置及實際來源擷取。參閱 [pname](./routing.md#pname)。 |
+| `host_facts` | 選填的嚴格布林值，預設 `false`。`true` 須搭配 `queues: 1`、包含 `packet-ebpf` 的建置及實際來源擷取。參閱 [pname](./routing.md#pname)。 |
 | `address4` / `address6` | 至少一個。使用 `/32` 或 `/128` 的單播主機位址。 |
 | `table` | 必填。須為未使用的專用路由表，範圍 `1..=0xfffffffe`，排除 `253..=255`。 |
 | `rule_priority` | 必填。五個連續優先順序均須空閒，第一個大於等於 1，最後一個小於 32766。 |
 | `capture { ... }` | 必填。1–64 筆已設定的位址家族 CIDR 網路前綴。拒絕含主機位元及互相包含的前綴。 |
 
-TUN 須有一個 `tun` 區塊，TC/XDP 拒絕該區塊。合併區段和 include 後仍會拒絕重複欄位及區塊。變更裝置設定須重新啟動。省略 MTU、`queues` 或 `host_facts` 分別等同於設定 `1500`、`1` 或 `false`。策略重新載入沿用現有 FD 與分片。
+結構化設定使用單一 `tun` 物件。dae 可跨區段或 include 補充同一 `tun` 後端的不同設定，不可重複欄位或 `capture` 區塊。變更裝置設定須重新啟動。省略 MTU、`queues` 或 `host_facts` 分別等同於設定 `1500`、`1` 或 `false`。策略重新載入沿用現有 FD 與分片。
 
-執行時須能存取 `/dev/net/tun`、設定 TUN 和路由，並設定 `SO_MARK`。關閉 NFQUEUE，清空 `global.lan_interface` 和 `global.wan_interface`，並使用實際後端。Direct 會建立新的對外連線。請參閱 [TUN 設計](../design/datapath.md#linux-tun-endpoint)與[完整 Linux TUN 資源規則](../../en/reference/global.md#linux-tun-endpoint)。
+執行時須能存取 `/dev/net/tun`、設定 TUN 和路由，並設定 `SO_MARK`。省略 NFQUEUE 或設為 `false`，清空 `global.lan_interface` 和 `global.wan_interface`，並使用實際後端。Direct 會建立新的對外連線。請參閱 [TUN 設計](../design/datapath.md#linux-tun-endpoint)與[完整 Linux TUN 資源規則](../../en/reference/global.md#linux-tun-endpoint)。
 
 ## 網卡語義
 
@@ -492,9 +491,43 @@ IP6GRE 如果只有單播 remote、沒有明確的 local 位址，可能不帶 `
 
 ## XDP 端點與舊路由器設定
 
-XDP 與 TUN 只接受明確的 `direct: endpoint`。省略 `datapath` 仍使用 TC。舊的 `direct: core`、`firewall` 及 `nat` 會被拒絕，不會自動改用端點或忽略安全規則。重新匯入舊版產生的結構化設定前，請移除空的 `nat` 和 `firewall: null`。詳見[遷移說明](../../migration/zh/xdp-core.md)。
+省略 `datapath` 時，常駐程式使用 TC；`datapath {}` 或 `datapath { tc {} }` 明確選擇 TC。`datapath.xdp` 和 `datapath.tun` 對需要中繼的流量使用 Endpoint，不提供路由器的轉送、防火牆或 NAT。舊版設定請參閱[遷移說明](../../migration/zh/datapath-v2.md)。
 
-`datapath.workers` 僅適用於 XDP，可設為 `1`（預設）、`2`、`3` 或 `4`，變更有效值須重新啟動。設定 `W > 1` 時，至少一個實體成員須有 `W` 個雙向佇列，繼承的 CPU 親和性集合也須包含至少 `W` 個 CPU。不同成員的佇列不可相加；Host 與 `l3_lan` 不提供實體佇列。每個工作執行緒持有自己的佇列和堆疊分片；執行緒 0 協調 Host 擷取。所有執行緒共用記憶體、連線上限與一份可選的 Busy 配額，校準涵蓋各執行緒的佇列與 CPU。
+```dae
+datapath {
+    xdp {
+        lan: eth1, wg0?
+        wan: eth2
+        host: eth0.100
+        xsk: auto
+    }
+}
+```
+
+`lan` 接受實體介面與輔助裸 IP 介面；後者需要至少一個實體根介面。`wg0?` 允許啟動時等待，不帶 `?` 而缺少介面則拒絕啟動。已存在的乙太網路介面不能加 `?`。就緒後兩種裸 IP 寫法都能在介面重建後重新繫結。`wan` 僅限實體介面；`host` 可獨立使用 1–4 個名稱，原本就能等待出口。兩者都不接受 `?`。
+
+`xsk` 可設為 `copy`、`zerocopy`（預設）或 `auto`；Auto 依成員能力選擇，不會在繫結失敗後改用 Copy。至少有一個 LAN 或 Host 時，`dns_projection` 預設為 `true`；只有 WAN 時不能設定。清單順序、`?` 或生效的 `xsk`、`workers`、`dns_projection` 改變都須重新啟動。`poll_mode`（`event` 或預設的 `adaptive`）及 `busy_poll` 子區塊可重新載入；沒有相符校準時仍使用 Event。
+
+JSON、TOML 和 YAML 都在 `datapath` 下放一個非 null 的後端物件。空的 `datapath` 物件或多個後端鍵都會被拒絕；明確選擇 TC 寫作 `{"datapath":{"tc":{}}}`。介面清單是字串陣列。以下三例選擇相同的裝置：
+
+```json
+{"datapath":{"xdp":{"lan":["eth1","wg0?"],"xsk":"auto"}}}
+```
+
+```toml
+[datapath.xdp]
+lan = ["eth1", "wg0?"]
+xsk = "auto"
+```
+
+```yaml
+datapath:
+  xdp:
+    lan: [eth1, "wg0?"]
+    xsk: auto
+```
+
+`datapath.xdp.workers` 僅適用於 XDP，可設為 `1`（預設）、`2`、`3` 或 `4`，變更有效值須重新啟動。設定 `W > 1` 時，至少一個實體成員須有 `W` 個雙向佇列，繼承的 CPU 親和性集合也須包含至少 `W` 個 CPU。不同成員的佇列不可相加；Host 與 輔助 LAN 不提供實體佇列。每個工作執行緒持有自己的佇列和堆疊分片；執行緒 0 協調 Host 擷取。所有執行緒共用記憶體、連線上限與一份可選的 Busy 配額，校準涵蓋各執行緒的佇列與 CPU。
 
 ### XDP Host 的 PPP 出口
 
@@ -502,7 +535,7 @@ XDP 與 TUN 只接受明確的 `direct: endpoint`。省略 `datapath` 仍使用 
 
 ### XDP Host 的 RAWIP 與固定隧道出口
 
-`ARPHRD_RAWIP` 接受未提供、空白或 6 位元組的鏈路位址。傳送時逐一核對封包：僅接受裸 IP 或帶有 14 位元組乙太網路標頭的 IP；回注一律使用裸 IP。底層承載介面（包括裝置未回報者）不得與擷取拓樸重疊。點對點 `ipip`、`ip6tnl`、`sit` 及 IPv4 `gre` 必須有固定單播端點，並明確指定同一網路命名空間內不重疊的承載介面。MTU 必須為 1280–65535，且不得啟用 BIG TCP。不接受 `ip6gre`、多點或中繼資料 GRE、GRE tap/ERSPAN、自動 SIT、`vti`/`vti6`/`bareudp`。這些規則不擴大 `l3_lan` 的准入範圍。
+`ARPHRD_RAWIP` 接受未提供、空白或 6 位元組的鏈路位址。傳送時逐一核對封包：僅接受裸 IP 或帶有 14 位元組乙太網路標頭的 IP；回注一律使用裸 IP。底層承載介面（包括裝置未回報者）不得與擷取拓樸重疊。點對點 `ipip`、`ip6tnl`、`sit` 及 IPv4 `gre` 必須有固定單播端點，並明確指定同一網路命名空間內不重疊的承載介面。MTU 必須為 1280–65535，且不得啟用 BIG TCP。不接受 `ip6gre`、多點或中繼資料 GRE、GRE tap/ERSPAN、自動 SIT、`vti`/`vti6`/`bareudp`。這些規則不擴大 輔助裸 IP LAN 的准入範圍。
 
 固定隧道不支援 FOU/GUE。承載介面不得是迴路介面、無法驗證的裝置（包含私有 TUN）或另一個已設定的 Host 介面；同層 VLAN 可以共用未受擷取的底層介面。
 

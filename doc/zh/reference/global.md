@@ -60,7 +60,7 @@ Key 栏为 `—（dae 语法中不可配置）` 的五行是 dae 语法无法设
 | `lan_interface` | `lan_interface` | `[]` | 逗号分隔的 LAN 网卡，其 hook 拦截转发流量；见[网卡语义](#网卡语义)。 |
 | `wan_interface` | `wan_interface` | `[]` | 逗号分隔的 WAN 网卡，其 hook 拦截本机发起的 TCP/UDP；见[网卡语义](#网卡语义)。 |
 | `auto_config_kernel_parameter` | `auto_config_kernel_parameter` | `false` | sysctl 自动设置的兼容开关；见 [`auto_config_kernel_parameter`](#auto_config_kernel_parameter)。 |
-| `nfqueue_enable` | `nfqueue_enable` | `true` | 把有歧义的 LAN 转发 UDP 留在 NFQUEUE；见 [`nfqueue_enable`](#nfqueue_enable)。 |
+| `nfqueue_enable` | `nfqueue_enable` | TC: `true`; XDP/TUN: `false` | 把有歧义的 LAN 转发 UDP 留在 NFQUEUE；见 [`nfqueue_enable`](#nfqueue_enable)。 |
 | `data_dir` | `data_dir` | `"/var/lib/honk"` | 生成状态和相对运行时资源的根目录；见[数据目录与资源路径](#数据目录与资源路径)。 |
 | `store_subscribe` | `store_subscribe` | `true` | 将每个订阅最近一次有效正文持久化到 `data_dir/state/honk.db`，仅供启动恢复；reload 沿用活动节点，不读取已存正文。 |
 | `tcp_check_url` | `tcp_check_url` | `["https://www.gstatic.com/generate_204"]` | TCP/HTTP 健康检查 URL；见 [`tcp_check_url`](#tcp_check_url)。 |
@@ -164,13 +164,15 @@ TCP syslog 接收端：数字 IP 加端口，例如 `192.0.2.10:514` 或 `[2001:
 
 把有歧义的 LAN 转发 UDP 原始包留在 NFQUEUE，直到用户态给出终态决策。此功能需要真实 eBPF 后端。
 
-启动降级会记录 `NFQUEUE is unavailable at startup; continuing with NFQUEUE staging disabled`，并带 `reason` 字段：`the mock eBPF backend was selected`、`honk-core was built without the ebpf feature`，或固定队列前置检查的错误。honk 不改写配置文件，在本进程内保持关闭。
+XDP/TUN 省略 `global.nfqueue_enable` 时自动关闭 NFQUEUE，并产生一条 `datapath-nfqueue-auto-disabled` Info；显式 `false` 不产生这条提示。全局键或已弃用的实验键任一显式为 `true`，即使另一处为 `false`，也会被拒绝。
+
+在 TC 上，启动降级会记录 `NFQUEUE is unavailable at startup; continuing with NFQUEUE staging disabled`，并带 `reason` 字段：`the mock eBPF backend was selected`、`honk-core was built without the ebpf feature`，或固定队列前置检查的错误。honk 不改写配置文件，在本进程内保持关闭。
 
 单实例交接后，固定队列不可用，或数据路径 admission 之前队列、规则、健康检查失败时，honk 会记一条 warning，并在本进程内关闭该功能，不改写配置。安装阶段会回收保留的 nftables table。
 
 持久化 token generation 恢复失败，以及 [admission 后的失败](../design/nfqueue.md#启用与范围)，仍然是 fatal。
 
-`experimental.udp_nfqueue.enabled` 已弃用，改用 `nfqueue_enable`。旧写法仍被接受，并产生迁移 warning；两者同时存在时以 `nfqueue_enable` 为准。
+`experimental.udp_nfqueue.enabled` 已弃用，改用 `nfqueue_enable`。旧写法仍被接受，并产生迁移 warning；TC 后端两者同时存在时以 `nfqueue_enable` 为准。
 
 只有确实发生过降级时，写入和 reload 才能继续请求 `nfqueue_enable: true`，而 NFQUEUE 的生效值保持关闭。省略该 key、采用默认值 `true`，也算这种请求。降级分两种：启动早期的降级（mock、不带 `ebpf` feature，或固定队列的前置检查失败），以及数据路径 admission 之前较晚发生的队列、规则或健康检查降级。此时请求的源文本保持原样，生效值在本进程整个生命周期内都是 `false`。honk 不会自动重试启用，只有重启才会重试。没有发生降级时，开关的变更仍需重启。[公共 reload 流程](../design/control-plane.md#reload-与运行时-generation) 在指纹/no-op 检查之前归一化生效配置；原生 API 的写入检查沿用同一规则。
 
@@ -451,42 +453,53 @@ IP6GRE 如果只有单播 remote、没有显式 local 地址，可能不带 `IFF
 
 ## 捕获后端选择
 
-省略 `datapath` 会保持现有 TC 后端。XDP 是 Linux 上的显式选择：
+守护进程省略 `datapath` 时保持 TC，也可用 `datapath { tc {} }` 显式选择 TC。Linux XDP 使用 `xdp` 子块：
 
 ```dae
 global {
-    nfqueue_enable: false
     dial_mode: ip
 }
 datapath {
-    backend: xdp
-    direct: endpoint
-    interface {
-        lan0: lan
-        wan0: wan
+    xdp {
+        lan: lan0
+        wan: wan0
     }
 }
 ```
 
-`direct` 必须显式设为 `endpoint`；Direct TCP/UDP 终止后由新套接字中继。 旧配置见[路由器迁移说明](../../migration/zh/xdp-core.md)。
+需要中继的 Direct TCP/UDP 由 Endpoint 在本机终止，再用新套接字转发。选择 XDP 不意味着每个包都要中继。旧版平铺配置见[迁移说明](../../migration/zh/datapath-v2.md)。
 
 接口角色是可信的 LAN/WAN 入站分区，不是执行方式；必须绑定发现的全部 RX 队列。
 XDP 不可同时配置
 `global.lan_interface` 或 `global.wan_interface`。
-后端、有效绑定模式及接口/角色变更需重启。未知字段和不支持的标记续送请求会被拒绝。
-物理接口声明为 `名称: lan` 或 `名称: wan`。XDP Endpoint 还可用 `名称: l3_lan`
-声明[辅助 IP 接口](#辅助-l3-lan)。接口条目不接受子块，包括空子块。
+切换后端、改变 LAN/WAN/Host 各自的顺序、LAN 的 `?` 或生效的设备设置都需要重启。未知字段和不支持的流量标记均拒绝。`wan` 只接收物理接口，`lan` 也接收[辅助裸 IP 接口](#辅助-l3-lan)。
 
-物理捕获的 `datapath.xsk_mode` 接受 `copy`、`zerocopy` 或 `auto`。省略仍强制 ZeroCopy；Auto 按每个成员的能力与所需 segment 选择。每次 bind 均回读验证，选定模式失败不会重试其他模式。省略与显式 `zerocopy` 在重载时等价，模式变更需重启。TC 和 TUN 拒绝显式模式；Host 不使用 AF_XDP 队列。
+物理捕获的 `datapath.xdp.xsk` 接受 `copy`、`zerocopy` 或 `auto`。省略仍强制 ZeroCopy；Auto 按每个成员的能力与所需 segment 选择。每次 bind 均回读验证，选定模式失败不会重试其他模式。省略与显式 `zerocopy` 在重载时等价，模式变更需重启。TC 和 TUN 拒绝显式模式；Host 不使用 AF_XDP 队列。
 
-`datapath.workers` 仅用于 XDP，接受 `1`（默认）、`2`、`3` 或 `4`，修改有效值需要重启。
-配置 `W > 1` 时，至少一个物理成员要有 `W` 个双向队列，进程继承的 CPU 亲和集合也至少要有 `W` 个 CPU。不同成员的队列不能相加；Host 和 `l3_lan` 不提供物理队列。
+`datapath.xdp.workers` 仅用于 XDP，接受 `1`（默认）、`2`、`3` 或 `4`，修改有效值需要重启。
+配置 `W > 1` 时，至少一个物理成员要有 `W` 个双向队列，进程继承的 CPU 亲和集合也至少要有 `W` 个 CPU。不同成员的队列不能相加；Host 和 辅助 LAN 不提供物理队列。
 每个 worker 在独立线程上持有自己的队列和 Stack 分片，worker 0 协调 Host 捕获。所有 worker 共用原有内存和流数上限以及一份可选的 Busy 配额；校准覆盖每个 worker 的队列和 CPU。
 
-**从原 Copy 默认值迁移：**已有 XDP 配置若省略 `xsk_mode`，现在要求全部选中
-队列实际支持 ZeroCopy。若要保留 Copy 行为，请在升级前向原有 `datapath` 块加入
-`xsk_mode: copy`。否则，不支持 ZeroCopy 会拒绝启动，不会静默降级。省略
-`datapath` 的配置仍使用 TC，不受影响。
+旧部署若依赖 Copy，在新 `xdp` 子块中指定 `xsk: copy`。省略 `xsk` 不会自动回退到 Copy。
+
+JSON、TOML 和 YAML 都在 `datapath` 下放一个非空值的后端对象。空的 `datapath` 对象或多个后端键会被拒绝；显式 TC 写作 `{"datapath":{"tc":{}}}`。接口列表是字符串数组。下面三例选择相同的设备：
+
+```json
+{"datapath":{"xdp":{"lan":["eth1","wg0?"],"xsk":"auto"}}}
+```
+
+```toml
+[datapath.xdp]
+lan = ["eth1", "wg0?"]
+xsk = "auto"
+```
+
+```yaml
+datapath:
+  xdp:
+    lan: [eth1, "wg0?"]
+    xsk: auto
+```
 
 域名谓词使用 packet 入口 scope 内学到的事实。物理入口提供源 MAC，但没有经认证的进程事实。未启用 Host 时 pname 使用 Missing 语义，并通过现有 `pname_routing` 报告降级；路由器本机发起的流留在内核。Endpoint 接受带地址的以太网和 bond 接口，启动时检查所有默认路由不能从捕获口输出；运行期由操作者保持。物理 link 由 FD 持有，进程退出时 detach；honk 修改的 VLAN RX stripping 位在正常停止或启动失败时恢复，SIGKILL 后保持关闭。参阅[完整 XDP 启动与限制](../design/datapath.md)。
 
@@ -494,22 +507,17 @@ XDP 不可同时配置
 
 ```dae
 datapath {
-    backend: xdp
-    direct: endpoint
-    interface {
-        eth1: lan
-        wg0: l3_lan
-    }
+    xdp { lan: eth1, wg0? }
 }
 ```
 
 至少配置一个物理 XDP `lan` 或 `wan` 后，可额外声明最多八个名称不同的
-`l3_lan`。辅助口不算物理 worker 或 RX 队列。按实际链路判断：只接收裸 IP
+辅助裸 IP 接口，放在 `xdp.lan` 中。辅助口不提供物理 worker 或 RX 队列。按实际链路判断：只接收裸 IP
 设备（`ARPHRD_NONE`），MTU 至少 1280，且不得作为默认路由的出口。以太网、
 PPP、GRE 不会因接口名而获准。TC 和 TUN 不能与该角色组合。Host 出口必须与该接口分开。物理口 XDP 准入失败不会降级成 TCX。
 
-尚不存在的辅助口可进入 `waiting_link`；启动时已存在却不合规的接口会拒绝
-启动。在役绑定使用 TCX ingress 与专有、无地址、非持久的 `honk-l3-<n>` TUN。
+`wg0?` 缺失可进入 `waiting_link`；`wg0` 缺失或已存在的以太网口带 `?` 均拒绝启动。合规但尚未启用的接口两种写法都可等待。就绪后两者均支持删除重建后的热重绑，不挂载不合规的替代接口。
+在役绑定使用 TCX ingress 与专有、无地址、非持久的 `honk-l3-<n>` TUN。
 不要把这些生成名用作配置的接口名。honk 不为内口添加地址、路由或策略规则，
 也不删除既有入向过滤器：若 Endpoint 重定向会跳过传统 ingress 分类器，则不
 绑定该口。若 WireGuard 服务在**被物理捕获的接口**上监听 UDP 53，须为该监听
@@ -517,9 +525,7 @@ PPP、GRE 不会因接口名而获准。TC 和 TUN 不能与该角色组合。Ho
 
 ### XDP Endpoint DNS 投影
 
-`datapath.dns_projection` 是可选布尔值，仅适用于 `backend: xdp`、
-`direct: endpoint` 且至少有一个 `lan`、`l3_lan` 或 Host 出口的配置。省略或显式写
-`true` 都会启用 DNS 投影，写 `false` 可关闭。有效值变更需要重启。TC、
+`datapath.xdp.dns_projection` 为可选布尔值，仅适用于至少有一个 `lan` 或 `host` 接口的 XDP 配置。省略或设为 `true` 均启用 DNS 投影，设为 `false` 可关闭。有效值变更需要重启。TC、
 TUN 和没有合格接口的 XDP Endpoint 必须省略该字段，显式写任一
 布尔值均会被拒绝。跨合并分段或 include 重复声明，以及结构化输入中的显式
 `null` 也会被拒绝。
@@ -536,43 +542,37 @@ TCP 与 UDP 共享 8,192 个等待对应 conntrack 证据的 DNS 原生名额。
 
 ### XDP Host Endpoint
 
-使用启用了 `ebpf` 的构建，可在指定出口对本机发起的 TCP/UDP 分流：
+使用带 `packet-ebpf` 的构建（`ebpf` 也包含该特性），可在指定出口对本机发起的 TCP/UDP 分流：
 
 ```dae
-global { nfqueue_enable: false }
 datapath {
-    backend: xdp
-    direct: endpoint
-    host { interface { eth0 } }
+    xdp { host: eth0 }
 }
 ```
 
-配置 1–4 个不同接口名。不接受 `lo`、`auto`、与物理捕获口（包括 bond 成员与 VLAN）或辅助 LAN 重叠的接口，也不再接受 `host.xsk_mode`。见[迁移说明](../../migration/zh/gateway-host.md)。纯 Host 配置不需要物理队列，因此只支持默认的单 worker。更改出口列表需重启。
+配置 1–4 个不同接口名。不接受 `lo`、`auto`、与物理捕获口（包括 bond 成员与 VLAN）或辅助 LAN 重叠的接口。见[迁移说明](../../migration/zh/gateway-host.md)。纯 Host 配置不需要物理队列，因此只支持默认的单 worker。更改出口列表需重启。
 
 支持的以太网、VLAN、网桥或裸 IP 出口（例如 WireGuard）要求 MTU 为 1280–65535，且不启用 BIG TCP。尚未出现的接口可等待上线；不合规的设备不能挂载。每个活动出口独占一个无地址、非持久的 `honk-host-<n>` TUN。不要给这些私有设备添加地址、路由或改写报文的程序。honk 不修改主路由，也不要求清空防火墙。
 
-`ARPHRD_RAWIP` 接受缺失、空或 6 字节的链路地址。发送时逐包核验：只接收裸 IP 或带 14 字节以太网头的 IP；回注始终使用裸 IP。底层承载口（包括设备未报告的承载口）不得与捕获树重叠。点对点 `ipip`、`ip6tnl`、`sit` 和 IPv4 `gre` 要求固定单播端点，并显式指定同一网络命名空间内不重叠的承载口。不接受 `ip6gre`、多点或元数据 GRE、GRE tap/ERSPAN、自动 SIT、`vti`/`vti6`/`bareudp`。这些规则不扩大 `l3_lan` 的准入范围。
+`ARPHRD_RAWIP` 接受缺失、空或 6 字节的链路地址。发送时逐包核验：只接收裸 IP 或带 14 字节以太网头的 IP；回注始终使用裸 IP。底层承载口（包括设备未报告的承载口）不得与捕获树重叠。点对点 `ipip`、`ip6tnl`、`sit` 和 IPv4 `gre` 要求固定单播端点，并显式指定同一网络命名空间内不重叠的承载口。不接受 `ip6gre`、多点或元数据 GRE、GRE tap/ERSPAN、自动 SIT、`vti`/`vti6`/`bareudp`。这些规则不扩大 辅助裸 IP LAN 的准入范围。
 
 固定隧道不支持 FOU/GUE。承载口不能是回环口、无法核验的设备（包括私有 TUN）或另一个已配置的 Host 接口；同级 VLAN 可以共用未被捕获的底层接口。
 
 `pppoe0` 等 PPP 出口必须为 `ARPHRD_PPP`、kind `ppp`，带 `POINTOPOINT` 而不带 `BROADCAST`，无硬件地址或独立父接口，MTU 为 1280–65535，且不启用 BIG TCP。RTNL 不暴露 PPP 通道的承载设备：不得将底层物理口、其 VLAN 或主接口同时纳入物理或辅助捕获。删除重建接口，或改变 ifindex、管理状态、MTU，会触发重绑；仅更换 IP 地址不会重绑。已有 TCP 连接不迁移到新绑定。
 
-已证明的 Direct 保留原 socket，Endpoint 流固定在原出口，回复从该出口注入 Linux。进程名称来自 socket，不能证明每次 `sendmsg` 的调用者。honk 自发 socket、管理和 DNS 监听必须使用有效 bypass mark。容量与延迟包见 [Host 来源托管](../design/datapath.md#host-来源托管)。`backend: tun` 的 `host_facts` 契约独立。
+已证明的 Direct 保留原 socket，Endpoint 流固定在原出口，回复从该出口注入 Linux。进程名称来自 socket，不能证明每次 `sendmsg` 的调用者。honk 自发 socket、管理和 DNS 监听必须使用有效 bypass mark。容量与延迟包见 [Host 来源托管](../design/datapath.md#host-来源托管)。`datapath.tun` 的 `host_facts` 契约独立。
 
 ### Linux TUN Endpoint
 
-通过 `backend: tun` 和 `direct: endpoint` 显式选择 TUN。honk 新建并独占一个
+通过 `datapath.tun` 显式选择 TUN。honk 新建并独占一个
 非持久化 Linux TUN。下列资源由操作者选择。
 
 ```dae
 global {
-    nfqueue_enable: false
     so_mark_from_dae: 0x100
     dial_mode: ip
 }
 datapath {
-    backend: tun
-    direct: endpoint
     tun {
         name: honk0
         mtu: 1500
@@ -595,19 +595,19 @@ routing {
 
 | `tun` 字段 | 必需值与准入 |
 | --- | --- |
-| `name` | 必填；1–15 个 ASCII 字节，仅限 `[A-Za-z0-9_.-]`，拒绝 `lo` 和 `auto`。该 netns 内必须尚无同名链路，绝不接管或替换已有链路。 |
+| `name` | 必填；1–15 个 ASCII 字节，仅限 `[A-Za-z0-9_.-]`，拒绝 `.`、`..`、`lo` 和不区分大小写的 `auto`。该 netns 内必须尚无同名链路，绝不接管或替换已有链路。 |
 | `mtu` | 可省略，默认 `1500`；整数 `1280..=65535`。 |
 | `queues` | 可省略，默认 `1`。接受 1 到 8 的整数，包括非 2 的幂。大于 1 时要求 `host_facts: false`。变更需重启。 |
 | `address4` / `address6` | 至少配置一个，严格使用 `/32`、`/128` 主机前缀。拒绝 unspecified、multicast、broadcast、mapped IPv6、link-local 及重复的本地地址。 |
 | `table` | 必填；`1..=0xfffffffe`，排除 `253..=255`。任何现存 route/rule 都不得使用此专用表。 |
 | `rule_priority` | 必填，首优先级 P；`P >= 1` 且 checked `P+4 < 32766`。五个优先级 `[P,P+4]` 必须全部空闲。 |
-| `host_facts` | 可选严格布尔值，默认 `false`。`true` 要求 `queues: 1`、`ebpf` 构建与真实来源捕获。变更需重启。 |
+| `host_facts` | 可选严格布尔值，默认 `false`。`true` 要求 `queues: 1`、`packet-ebpf` 构建与真实来源捕获。变更需重启。 |
 | `capture { ... }` | 必填，1–64 条已配置地址族内的规范 CIDR 网络。拒绝 host bits 及互相包含的冗余前缀；排序并去重。仅接受裸前缀，不接受键值条目或嵌套块。 |
 
-TUN 必须恰有一个 `tun` 块；TC/XDP 拒绝该块。TUN 不接受 XDP 接口、绑定或轮询设置。结构化输入、合并段及 include 同样执行严格校验。
+TUN 不接受 XDP 接口、绑定或轮询设置。dae 的多个分段或 include 可补充同一 `tun` 后端的不同设置，不可重复字段或 `capture` 块。结构化输入只接受一个 `tun` 对象。
 
 要求 Linux、`/dev/net/tun`、创建/配置 TUN 和应用 `SO_MARK` 的权限，不能传
-`--mock-ebpf`。必须显式关闭 NFQUEUE，并保持 `global.lan_interface`/
+`--mock-ebpf`。NFQUEUE 可省略或设为 `false`，并保持 `global.lan_interface`/
 `wan_interface` 为空。拒绝非零 traffic rule/default mark、MAC 谓词及其否定；
 进程名谓词要求单队列 HostFacts。既有四种 dial mode 均可使用。参见 [pname](./routing.md#pname)。
 
@@ -682,13 +682,13 @@ IPv6 投影由 `address6` 决定；这些字段不是就绪证明。就绪由 `c
 
 ### 有界自适应轮询
 
-XDP 的 `datapath.poll_mode` 接受 `event` 或 `adaptive`。省略表示选择 adaptive **策略**，
+XDP 的 `datapath.xdp.poll_mode` 接受 `event` 或 `adaptive`。省略表示选择 adaptive **策略**，
 不是立即进入 Busy：owner 从 Event 开始。显式 `event` 禁止主动轮询，但允许保留
 完全相同的调参与校准块，用于 Event/adaptive 对照。TC/TUN 拒绝任何显式模式（包括
 `event`）及任何 `busy_poll` 块。轮询与校准可重载而不重建设备；变更清除本地
 资格累计，但不重置进程配额或债务。
 
-`datapath.busy_poll` 是可选单例块；出现时下列九个整数全部必填，不提供已校准的
+`datapath.xdp.busy_poll` 是可选单例块；出现时下列九个整数全部必填，不提供已校准的
 PPS 默认值。值采用无符号十进制整数，不接受 duration 字符串或浮点数。
 
 | 字段 | 类型 | 接受的安全/表示边界 |
@@ -703,7 +703,7 @@ PPS 默认值。值采用无符号十进制整数，不接受 duration 字符串
 | `budget_window_us` | `u32` | `1..=60000000` 微秒（W） |
 | `budget_us` | `u32` | `0 < budget_us < budget_window_us`（B） |
 
-唯一可选子块是单例 `datapath.busy_poll.calibration`。出现时全部字段必填：正整数
+唯一可选子块是单例 `datapath.xdp.busy_poll.calibration`。出现时全部字段必填：正整数
 `schema: u16`、正整数 `counting_revision: u32`、`executable_sha256`、
 `context_sha256`、`parameter_sha256`、`status: candidate | qualified` 和
 `evidence_manifest_sha256`。四个摘要各为恰好 64 个小写十六进制字符。消费方要求
@@ -717,9 +717,7 @@ schema 1/counting revision 1；格式正确的其他版本保持 Event 并报告
 或收益证明；配置不提供清单路径或 URL。
 
 未知键/块、重复字段/块（包括合并 section/include）、不完整块、正负号、小数、
-溢出及非法边界均拒绝准入。类型化适配器沿用相同准入规则；新增可选字段的显式
-`null` 被拒绝，原有类型化适配器的 `xsk_mode: null` 行为不变。不提供 global/顶层
-calibration 别名或逐接口配额。
+溢出及非法边界均拒绝准入。类型化适配器拒绝 XDP 可选字段（包括 `xsk`）的显式 `null`。不提供全局校准别名或逐接口配额。
 
 缺少调参/校准、证据不匹配、必要上下文不可用或无法证明共享进程记账时，仍可
 使用正常 Event 网络处理，并保留资格原因。Busy 还要求独立 RX 或 TX PPS 持续

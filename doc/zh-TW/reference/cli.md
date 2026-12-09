@@ -167,6 +167,8 @@ honk-core config export --out PATH [--without-secrets]
 
 建置時需要包含 `native-api`。把設定資料庫目前的修訂版本寫成一份 `.dae` 檔案；沒給 `--without-secrets` 時，把 listener secret 補回去。
 
+匯出讀取已驗證摘要的原始檔，不要求這些檔案通過目前的設定驗證。若升級後 `--store db` 無法啟動，請先[匯出並手動遷移](../../migration/zh/datapath-v2.md)，再匯入或以檔案模式啟動。`InvalidConfig` 不代表資料庫毀損。
+
 不論常駐程式是否正在執行，都會透過一個以讀寫方式開啟的 query-only 連線讀取資料庫。關閉這個連線不會執行檢查點，也不會刪除 `honk.db-wal`；除了 SQLite 可能建立的 `-shm` 索引，唯一可能的寫入是回滾崩潰遺留的日誌。
 
 檔案寫完後才會發布。以 0600 權限新建 `PATH`，已存在的檔案會被拒絕。
@@ -274,7 +276,7 @@ HONK_VMLINUX_BTF=/path/to/vmlinux.btf honk-core
 
 ### UDP NFQUEUE
 
-UDP NFQUEUE 沒有環境變數開關，由 `global.nfqueue_enable` 控制，預設開啟；設為 `false` 即可關閉。見[全域設定參考](./global.md)和 [NFQUEUE 設計](../design/nfqueue.md)。
+UDP NFQUEUE 沒有環境變數開關，由 `global.nfqueue_enable` 控制，在 TC 上預設開啟；設為 `false` 即可關閉。見[全域設定參考](./global.md)和 [NFQUEUE 設計](../design/nfqueue.md)。
 
 ## eBPF 與執行期路徑
 
@@ -290,7 +292,7 @@ UDP NFQUEUE 沒有環境變數開關，由 `global.nfqueue_enable` 控制，預�
 
 啟用 `ebpf` feature 時，`build.rs` 透過 `include_bytes!` 內嵌物件檔。`--bpf-object` 會在執行期替換這些位元組。
 
-`packet-ebpf` 建置支援 XDP/TUN，須明確設定 XDP 或 TUN 並設 `global.nfqueue_enable: false`。此建置拒絕 `--bpf-object`（`-b`）。`legacy-tc` 與相容入口 `ebpf` 均包含三個物件。
+`packet-ebpf` 建置支援 XDP/TUN，須明確設定 XDP 或 TUN （可省略 `global.nfqueue_enable`，明確設為 `true` 則拒絕）。此建置拒絕 `--bpf-object`（`-b`）。`legacy-tc` 與相容入口 `ebpf` 均包含三個物件。
 
 honk 在 probe/loading 之前就拒絕物件宣告的 `ByName` pinning：要用未 pin 的 map 重新建置，把 pin 路徑交給 core 管理。沒有啟用 `ebpf` 的建置使用 mock 後端。
 

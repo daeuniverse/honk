@@ -369,7 +369,9 @@ dns {
 
 默认情况下，Selector 选择和延迟样本保存在 `<data_dir>/state/honk.db`。设置 `experimental.cache_file.enabled: true` 后，如果原生 API 没启用，还会保存 Clash 模式和 GLOBAL 选择；原生 API 启用时这两项只是临时状态，不持久化。再设置 `store_dns: true`，符合条件 DNS 应答也会持久化；设成 `false` 则这些状态都不保存。`path`、`cache_id` 和 `store_fakeip` 已不起作用；首次启动时 honk 会导入并删除旧的 `cache.db`，见[升级说明](./reference/experimental.md#从-cachedb-升级)。
 
-`global.nfqueue_enable` 默认是 `true`，设成 `false` 会关闭有歧义 LAN 转发 UDP 的 NFQUEUE 暂存。修改这项设置要重启。用 mock eBPF、构建里没有 `ebpf` feature，或固定队列的前置检查失败时，honk 会记一条 warning，只在当前进程关闭 NFQUEUE，不会改写配置文件。真实实例取得锁后，启动会绑定队列 `320`，并在发布 `inet honk_nfqueue` / `udp_decision` 之前回收残留的自有 nftables table；honk 运行期间，防火墙管理器不能改这些保留对象。
+TC 后端的 `global.nfqueue_enable` 默认是 `true`，设成 `false` 会关闭有歧义 LAN 转发 UDP 的 NFQUEUE 暂存。修改这项设置要重启。用 mock eBPF、构建里没有 `ebpf` feature，或固定队列的前置检查失败时，honk 会记一条 warning，只在当前进程关闭 NFQUEUE，不会改写配置文件。真实实例取得锁后，启动会绑定队列 `320`，并在发布 `inet honk_nfqueue` / `udp_decision` 之前回收残留的自有 nftables table；honk 运行期间，防火墙管理器不能改这些保留对象。
+
+XDP/TUN 省略 `global.nfqueue_enable` 时自动关闭 NFQUEUE，并产生一条 `datapath-nfqueue-auto-disabled` Info；显式 `false` 不产生这条提示。全局键或已弃用的实验键任一显式为 `true`，即使另一处为 `false`，也会被拒绝。
 
 详见 [Global 参考](./reference/global.md)、[Experimental 参考](./reference/experimental.md)与 [UDP NFQUEUE 设计](./design/nfqueue.md)。
 

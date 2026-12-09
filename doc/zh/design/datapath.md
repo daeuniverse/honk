@@ -4,11 +4,11 @@ Linux capture 向共享用户态策略和出站路径交付流量。用户态路
 
 ## Linux TUN Endpoint
 
-`backend: tun; direct: endpoint` 选择 daemon-owned Linux TUN 路径。
+`datapath.tun` 选择 daemon-owned Linux TUN 路径。
 [全局参考](../reference/global.md#linux-tun-endpoint)列出完整语法、必填资源值、
 准入及精确五条 RPDB rule。TUN 通过真实 FD 消费已有 scoped Stack、canonical
 Router、DNS projector 与出站流初始化器，不创建 TC hook、NFQUEUE、`dae0` 或
-`daens`。仅 `host_facts: true` 要求 `ebpf` feature；拒绝 `--mock-ebpf`。
+`daens`。仅 `host_facts: true` 要求 `packet-ebpf` feature；拒绝 `--mock-ebpf`。
 
 每个队列独占一个非持久化 `TunDevice` FD，以 `O_RDWR|O_NONBLOCK|O_CLOEXEC` 打开。
 单队列用 `IFF_TUN|IFF_NO_PI|IFF_VNET_HDR|IFF_TUN_EXCL` 创建。配置 2–8 个队列时，
@@ -142,15 +142,12 @@ main 路由；之后进行软件 policy cleanup 和已有 API/订阅 shutdown。
 ```dae
 global {
     dial_mode: ip
-    nfqueue_enable: false
     so_mark_from_dae: 0x100
 }
 datapath {
-    backend: xdp
-    direct: endpoint
-    interface {
-        dut0: lan
-        dut1: wan
+    xdp {
+        lan: dut0
+        wan: dut1
     }
 }
 routing {
@@ -158,7 +155,11 @@ routing {
 }
 ```
 
-`direct: endpoint` 通过现有 packet Endpoint 终止 Direct TCP/UDP，再使用 outbound relay。`lan`/`wan`（模型中的 `Lan`/`Wan`）是物理接口角色，不是执行模式。选择 XDP 必须指定 `backend: xdp` 与显式 Direct profile；无效配置在内核挂载前拒绝。不要同时使用 TC 的 `global.lan_interface`/`wan_interface`。所有选中物理接口的全部 RX 队列均打开，每队列一个 ring owner。后端、profile 与设备变化要求重启。
+`datapath.xdp` 通过 Endpoint 终止并中继需要中继的 TCP/UDP，不可同时配置 TC 的 `global.lan_interface` 或 `global.wan_interface`。每个选中的物理接口打开全部 RX 队列，每队列一个 ring owner。`host` 指定本机出口，不提供物理 RX 队列，可独立运行。`datapath.tun` 独占另一套 Linux TUN，不是 XDP 的后备路径。
+
+启动时用**同一份 RTNL 快照**分拣 `LanSpec`（名称及可选位）并构造物理布局。合规的以太网 LAN 和仅限物理捕获的 WAN 走 AF_XDP；不合规的以太网根接口不会回退到 TCX。合规的 `ARPHRD_NONE` LAN 走 TCX ingress 和私有 TUN，至少需要一个物理根接口。`?` 仅允许等待缺失的裸 IP LAN，不能用于以太网。就绪前 `tcx_aux` 会再次检查：必需的 `wg0` 在查询时消失，或挂载时返回 `ENODEV`，均拒绝启动；合规但未启用的接口可等待。`wg0?` 可以从缺失状态启动。就绪后两种写法都可在合规设备重建后热重绑。
+
+在 Endpoint 命令循环开放前，后端按准入的辅助 LAN 数量设置 `has_l3_lan_auxiliary`，不按在线链路或 Host 绑定计数。因此即使接口在等待或 `dns_projection` 为 `false`，重载仍要求持有网关重载句柄；纯 Host 不设置此位。`same_device_setup` 将省略后端和显式 TC 视为等价。切换后端、修改 TUN 设备配置、改变 XDP 有序 LAN/WAN/Host 列表（包括 `?`）或 `xsk`、`workers`、`dns_projection` 的生效值都须重启。`poll_mode` 和 `busy_poll` 可热重载。
 
 每个 Port 为 retained RX slot 预留 `R * 1024` 字节，其中 `R = min(rx_frames, ring_size)`。这些内存与 UMEM 及其他 capture 资源共用 384 MiB `CAPTURE_MEMORY` 预算（见 `honk-xsk/src/port.rs::RetainedRxSlots::{layout,new}` 与 `honk-core/src/xdp.rs::prepare`）。
 
@@ -196,7 +197,7 @@ device-bound 程序必须以真实入站验证，不能使用 `BPF_PROG_TEST_RUN
 L2 group 地址不能让单播 IP 获得原生 socket 豁免。原生 ARP/ND 和 IP 特殊地址
 处理保留；定向广播取自最多 64 条精确的本地表 `RTN_BROADCAST` 路由，不猜后缀。
 
-物理捕获默认强制 ZeroCopy；`xsk_mode: copy` 指定 Copy，`xsk_mode: auto` 根据每个成员的能力与所需 segment 数选择模式。Auto 选择 ZeroCopy 后 bind 失败不会重试 Copy。每次 bind 均回读验证；模式变更需重启。Host 不使用 AF_XDP 队列。
+物理捕获默认强制 ZeroCopy；`xsk: copy` 指定 Copy，`xsk: auto` 根据每个成员的能力与所需 segment 数选择模式。Auto 选择 ZeroCopy 后 bind 失败不会重试 Copy。每次 bind 均回读验证；模式变更需重启。Host 不使用 AF_XDP 队列。
 
 只读启动准入最多汇总 256 条问题，额外问题计入 omitted，前置条件失败导致无法检查的项目标为 `NOT_CHECKED`。检查包含捕获布局、队列、设备能力、外来 XDP、拓扑、内存，以及 Endpoint 的 zone-0 CT 和上联条件。通过后才准备 VLAN feature、加载程序、创建 FD 持有的 link 并绑定队列；supervisor 就绪和拓扑验证之后激活。后续队列失败也会撤销已创建 link。物理 Endpoint link 和程序不 pin；外来 XDP 会被拒绝。进程退出或 SIGKILL 关闭 link FD，内核恢复转发，但已有代理会话可能需要重连。Host 出口独立使用 FD 持有的 TCX 绑定。
 
@@ -249,7 +250,7 @@ starting/active/closing/closed/failed-retained 生命周期。各 ring/队列顺
 
 ### Event 与有限 adaptive 服务
 
-`datapath.poll_mode` 选择 Event 或 adaptive 策略，两者都从 Event 开始。Adaptive 要求精确匹配可执行文件、计数位置、设备/offload 和参数的校准，RX 或 TX 独立在至少两个完整非重叠窗口内持续高 PPS，真实可轮询设备义务以及共享进程配额。未知 source receipt、异步 SYN/Initializing/DNS 准入、队列拒绝、descriptor、CQ 和空探测都不计资格。TX 按完整 producer publication 计包，包括 generated 与 SG，不按发送函数的成功返回或 descriptor 数。边界与 candidate/qualified 记录见[全局参考](../reference/global.md)。
+`datapath.xdp.poll_mode` 选择 Event 或 adaptive 策略，两者都从 Event 开始。Adaptive 要求精确匹配可执行文件、计数位置、设备/offload 和参数的校准，RX 或 TX 独立在至少两个完整非重叠窗口内持续高 PPS，真实可轮询设备义务以及共享进程配额。未知 source receipt、异步 SYN/Initializing/DNS 准入、队列拒绝、descriptor、CQ 和空探测都不计资格。TX 按完整 producer publication 计包，包括 generated 与 SG，不按发送函数的成功返回或 descriptor 数。边界与 candidate/qualified 记录见[全局参考](../reference/global.md)。
 
 同一 capture Runtime 服务 driver、timer、completion/FILL、control、有限 RX/TX 和 close。每个活动区间都结算并执行 Event 重评估/协作 yield。只有真实 owner 边界观察到时间经过时才补充配额，不设空闲配额/采样 timer；真实设备可见性与 completion 义务所需的 Event 后备 deadline 仍保留。
 
@@ -286,7 +287,7 @@ profile 仍作为独立结果。
 
 Host TCX egress 位于原路由选择与 POSTROUTING 之后。转发包和恰好携带 honk bypass mark 的包原样继续。豁免本机服务回包需要**此 skb** 已跟踪的回复标识及同一个 zone 0 conntrack 对象；仅查到反向元组或 ORIGINAL 条目都不能豁免。非适配帧、非 TCP/UDP、DHCP、特殊地址及本机非 53 流量沿用内核路径。
 
-新流按有序网关策略分类。五个 FD 持有的 cgroup hook 将第一次取得的 argv0（不可用时取线程名）存入不随 clone 复制的 socket storage。只有 TCP 使用第二张 socket storage 保存本次连接的决策；断开后在同一 socket 上重连是新决策。UDP 始终按元组分流。Endpoint 的执行、回复和待释放工作都归最初出口及其绑定代。新流的进程信息需与 hold 核对，不是逐包来源凭据，也不恢复原系统调用。`backend: tun` 的 HostFacts 保持独立。 共享 UDP 接收者保留绑定和地址，不继承首个目标的进程事实；物理回复路径与经认证的 TUN 来源不因此被清除。
+新流按有序网关策略分类。五个 FD 持有的 cgroup hook 将第一次取得的 argv0（不可用时取线程名）存入不随 clone 复制的 socket storage。只有 TCP 使用第二张 socket storage 保存本次连接的决策；断开后在同一 socket 上重连是新决策。UDP 始终按元组分流。Endpoint 的执行、回复和待释放工作都归最初出口及其绑定代。新流的进程信息需与 hold 核对，不是逐包来源凭据，也不恢复原系统调用。`datapath.tun` 的 HostFacts 保持独立。 共享 UDP 接收者保留绑定和地址，不继承首个目标的进程事实；物理回复路径与经认证的 TUN 来源不因此被清除。
 
 已证明的 Direct 走原生路径。只有 hold 表确实已满时，**当前策略已经明确判为 Direct** 的新 UDP 包可以不记归属而放行；下一包重新判决。同键争用、未知结果或 Endpoint 容量不足均不能变为 Direct。8,192 行进程元数据表不限制 Direct；LAN 的 8,192 个 native-pending 名额另算。 原生 TCP 另有 8,192 个可按元组查询的归属槽，为没有完整 socket 的控制包保留依据。65,536 行 Host UDP/Endpoint 表满不挤占 TCP Direct 或物理、辅助 LAN 的 hold；TCP 专用表也满时拒绝新 SYN，不作无记录的 TCP 放行。
 

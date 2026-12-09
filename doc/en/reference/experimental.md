@@ -41,9 +41,11 @@ Every effective key in `native_api`, `clash_api` and `cache_file` is startup-own
 
 ### `udp_nfqueue`
 
-`udp_nfqueue { enabled: ... }` is deprecated; set `global.nfqueue_enable` instead. Dae and structured loaders still accept the section and print a migration warning. They read its `enabled` value for `global.nfqueue_enable` only when the global key is absent. `enabled` takes a boolean and defaults to `false`, so an empty `udp_nfqueue {}` disables NFQUEUE. Delete the section to keep the global setting, which defaults to `true`.
+`experimental.udp_nfqueue.enabled` is deprecated and emits a migration warning. On TC, the global key wins; without it the old `enabled` value applies (false for an empty legacy block). Omit both to keep the TC default of true.
 
-The global key wins in this example, so NFQUEUE stays off:
+On XDP/TUN, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`.
+
+With TC (no `datapath` here), the global key wins, so NFQUEUE stays off:
 
 ```dae
 global {

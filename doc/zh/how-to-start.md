@@ -4,7 +4,7 @@
 
 > 注意
 >
-> honk 仍处于 alpha 阶段。真实模式会加载 eBPF、挂接 TC/cgroup hook、创建 `dae0`/`daens`、调整 sysctl，默认还占用 NFQUEUE 320。首次部署时请保留一条带外管理通道。
+> honk 仍处于 alpha 阶段。默认的真实 TC 后端会加载 eBPF、挂接 TC/cgroup hook、创建 `dae0`/`daens`、调整 sysctl，默认还占用 NFQUEUE 320。首次部署时请保留一条带外管理通道。
 
 ## Linux 内核要求
 
@@ -48,7 +48,7 @@ CONFIG_NET_NS=y
 
 TCX 后端需要 `CONFIG_NET_XGRESS`。这个选项是隐藏的，由 `CONFIG_NET_CLS_ACT` 选中；旧的 `CONFIG_NET_CLS_BPF` 和 `CONFIG_NET_SCH_INGRESS` 都不需要。参见 [hook 与 qdisc 所有权](./design/datapath.md#接口-hook-集合)。
 
-默认启用首包保留的 UDP 还需要：
+XDP/TUN 省略 `global.nfqueue_enable` 时自动关闭 NFQUEUE，并产生一条 `datapath-nfqueue-auto-disabled` Info；显式 `false` 不产生这条提示。全局键或已弃用的实验键任一显式为 `true`，即使另一处为 `false`，也会被拒绝。 TC 默认启用 UDP 首包暂存，还需要：
 
 ```text
 CONFIG_NF_TABLES=y|m
@@ -709,7 +709,7 @@ cargo run --release -p honk-core -- \
 - 组支持 Selector、URLTest、LoadBalance、Fallback 和 Score。
 - DNS 上游支持 UDP、TCP、DoT、DoH、DoH3 和 DoQ，也可经 node/group 出站。
 - `direct` 和 `block` 是内置节点，不要在配置中重复声明。
-- `nfqueue_enable` 默认开启，固定使用队列 320，并独占 `inet honk_nfqueue` / `udp_decision`。同一网络命名空间中的防火墙管理器不能改动这些对象。
+- 在 TC 上，`nfqueue_enable` 默认开启，固定使用队列 320，并独占 `inet honk_nfqueue` / `udp_decision`。同一网络命名空间中的防火墙管理器不能改动这些对象。
 - mock 构建，以及没有启用 Cargo `ebpf` feature 的构建，都不提供透明代理。普通 `cargo build --release` 不含真实数据路径，必须加 `--features ebpf`。
 - 当前没有 VMess UDP 和无 root 数据路径，也不支持非 Linux 系统。
 

@@ -98,7 +98,7 @@ flowchart TB
 1. [資料路徑](./datapath.md)在 LAN TC 分類轉送的 LAN 流量，在 WAN TC 分類本機發起的 TCP/UDP。既有的入口規則和控制面排除規則先執行。一般 LAN 埠 53 的流量不能借本機 socket 跳過策略；非 DNS 的本機探測行為不變。LAN `direct(must)` 和路由時已判定安全的非 DNS direct 決策走 Linux 原生路徑。非零 mark 的 WAN 直連改用使用者態 socket，並重新執行帶 mark 的路由查詢。
 2. [流量規則所有權](../reference/routing.md#出站目標與-must)決定哪些埠 53 查詢進入[DNS 管線](./dns.md)。已通過 admission 的透明查詢、可選的 host-netns `dns.bind`，以及流關聯的 reality/目標查詢，共用按 generation 固定的 DNS 策略、快取與 singleflight、上游池和路由投影。
 3. [資料路徑](./datapath.md)把一般 proxy 和使用者態決策經 `dae0` 重新導向。進入 `daens` 後，`sk_lookup` 把它們交給[控制面](./control-plane.md)的透明 TCP 或 UDP listener。
-4. [NFQUEUE 暫存](./nfqueue.md)由 `global.nfqueue_enable` 控制，預設開啟，但只有啟動前置條件通過時才真正啟用。它只在 LAN TC 之後、conntrack/NAT 之前攔住仍有歧義的 LAN 轉送 UDP。每個暫存流分配一個持久化的唯一 decision token，並在進入固定佇列 `320` 之前釋出繫結該 token 的 Pending 狀態。本機發起的 WAN 流量繼續走規範 TPROXY 路徑。Direct/proxy/block 的終態由 `honk-core` 的 `control/nfqueue/` 執行。direct 不建立使用者態 socket，不複製或重傳封包，也不建立 `Ready` endpoint 或連線條目。
+4. [NFQUEUE 暫存](./nfqueue.md)由 `global.nfqueue_enable` 控制，在 TC 上預設開啟，但只有啟動前置條件通過時才真正啟用。它只在 LAN TC 之後、conntrack/NAT 之前攔住仍有歧義的 LAN 轉送 UDP。每個暫存流分配一個持久化的唯一 decision token，並在進入固定佇列 `320` 之前釋出繫結該 token 的 Pending 狀態。本機發起的 WAN 流量繼續走規範 TPROXY 路徑。Direct/proxy/block 的終態由 `honk-core` 的 `control/nfqueue/` 執行。direct 不建立使用者態 socket，不複製或重傳封包，也不建立 `Ready` endpoint 或連線條目。
 5. [控制面](./control-plane.md)還原原始目的位址。TCP 用 `SO_ORIGINAL_DST` 或 `IP6T_SO_ORIGINAL_DST`，兩者都失敗時退回透明 socket 的 `local_addr`；UDP 用 IPv4 `IP_ORIGDSTADDR` 或 IPv6 `IPV6_ORIGDSTADDR` cmsg。TCP 先確認 accepted FD 的 SYN 所有權，再用不可變的 handoff；UDP 以非破壞性方式讀取經過身分驗證的 tuple 後設資料。所有權已確認但尚未終結的決策可以進入 `Router::route_action`。埠 53 另有一套 [TCP handoff 與 UDP 逐封包 admission 規則](./control-plane.md#透明代理入口)。
 6. [路由路徑](./routing.md)會嗅探 TLS SNI、HTTP Host 或 QUIC Initial SNI，在核心結果尚未終結時執行使用者態 `Router`。命中 must 規則、設定了 `dial_mode: ip` 或命中負快取時跳過嗅探。`dial_mode: domain` 會執行 DNS reality check。
 7. [群組層](./groups.md)套用 Clash 模式覆蓋，但不改寫最終的 `must`/`block` 結果。然後 `SharedGroupManager` 把策略選擇解析成一個葉節點。Score 使用該網路中合格的熱池成員。TCP/UDP 通常只使用一個葉節點。只有冷啟動的頂層 URLTest 會錯開各候選的啟動時間，且只有勝出的候選提交 endpoint 或 source transport。
@@ -137,7 +137,7 @@ flowchart TB
 | `jemalloc` | 是 | 引入 `tikv-jemallocator`，把 jemalloc 安裝為 `honk-core` 二進位檔的 allocator；該 crate 從 C 原始碼建置 jemalloc。在 Linux 上，程式會在啟動 Tokio 之前對當前行程停用透明大頁。執行期選項使用 `_RJEM_MALLOC_CONF`，不用 `MALLOC_CONF`：crate 以 `_rjem_` 字首建置 jemalloc，環境變數名也被加上該字首。 |
 | `rprx` | 是 | 啟用 `honk-outbound/rprx`，註冊 VLESS 與 VMess handler，包括受支援的 VLESS Encryption 和 `xtls-rprx-vision` 路徑。 |
 
-`mock-ebpf` 不是 Cargo feature。不帶 `ebpf` 的建置使用 `MockEbpfBackend`，`--mock-ebpf` 則明確選擇無特權開發路徑。若請求 `global.nfqueue_enable = true`，啟動會記錄 warning，僅在本行程關閉 NFQUEUE 暫存，設定檔保持不變。
+`mock-ebpf` 不是 Cargo feature。預設 TC 在不帶 `ebpf` 的建置中使用 `MockEbpfBackend`，`--mock-ebpf` 則明確選擇無特權開發路徑。若請求 `global.nfqueue_enable = true`，啟動會記錄 warning，僅在本行程關閉 NFQUEUE 暫存，設定檔保持不變。
 
 嵌入 eBPF 時，`build.rs` 使用核心 crate 固定的編譯器和獨立的 release 策略重建，不繼承 host 的 `RUSTFLAGS`、`CARGO_ENCODED_RUSTFLAGS` 或 `CARGO_PROFILE_*` 效能分析覆蓋。編譯器 sidecar 不能早於嵌入建置腳本，所以修改嵌入策略會使既有物件失效。明確的 `--bpf-object` 資產和手動核心建置仍由呼叫端負責。
 

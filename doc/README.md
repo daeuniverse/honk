@@ -35,12 +35,13 @@ Field-by-field configuration and API reference. / 逐字段的配置与 API 参�
 
 ## Migration / 迁移
 
-Per-release configuration changes that affect an existing configuration. One file per release tag, named after the tag. / 每个发行版中会影响已有配置的变更；每个发行 tag 一个文件，以 tag 命名。
+Migrate an existing configuration by release tag or by feature. / 按发行标签或功能查找已有配置的迁移说明。
 
-| Release | English | 简体中文 | 正體中文 |
+| Release or feature | English | 简体中文 | 正體中文 |
 | --------- | --------- | ------ | ------ |
 | `v0.1.0-beta.1` | [en/v0.1.0-beta.1.md](./migration/en/v0.1.0-beta.1.md) | [zh/v0.1.0-beta.1.md](./migration/zh/v0.1.0-beta.1.md) | — |
 | `v0.1.0-beta.3` | [en/v0.1.0-beta.3.md](./migration/en/v0.1.0-beta.3.md) | [zh/v0.1.0-beta.3.md](./migration/zh/v0.1.0-beta.3.md) | — |
+| Datapath backend blocks / 数据路径后端子块 | [English](./migration/en/datapath-v2.md) | [简体中文](./migration/zh/datapath-v2.md) | — |
 
 ## Operations / 运维
 

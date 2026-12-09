@@ -41,9 +41,11 @@ assets {
 
 ### `udp_nfqueue`
 
-`udp_nfqueue { enabled: ... }` 已棄用，改用 `global.nfqueue_enable`。dae 載入器和結構化設定載入器仍接受這一段，並輸出遷移 warning。只有沒設定全域鍵時，載入器才把這裡的 `enabled` 值當作 `global.nfqueue_enable`。`enabled` 取布林值，預設 `false`，所以空段 `udp_nfqueue {}` 會關掉 NFQUEUE；想保留預設開啟的全域設定，就把整段刪掉。
+`experimental.udp_nfqueue.enabled` 已棄用，會產生遷移警告。在 TC 上，全域鍵優先；未設全域鍵時採用舊 `enabled` 值（舊空區塊為 `false`）。兩者皆省略才會保留 TC 預設的 `true`。
 
-下例中全域鍵優先，NFQUEUE 保持關閉：
+XDP/TUN 省略 `global.nfqueue_enable` 時會自動關閉 NFQUEUE，並產生一則 `datapath-nfqueue-auto-disabled` Info；明確設為 `false` 不會產生這則提示。全域鍵或已棄用的實驗鍵任一明確設為 `true`，即使另一處為 `false`，也會被拒絕。
+
+下例使用 TC（未指定 `datapath`），全域鍵優先，NFQUEUE 保持關閉：
 
 ```dae
 global {

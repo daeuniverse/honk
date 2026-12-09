@@ -4,12 +4,12 @@ Linux capture delivers traffic to the shared userspace policy and outbound path.
 
 ## Linux TUN Endpoint
 
-`backend: tun; direct: endpoint` selects the daemon-owned Linux TUN path. The
+`datapath.tun` selects the daemon-owned Linux TUN path. The
 [global reference](../reference/global.md#linux-tun-endpoint) gives the full syntax,
 required resource values, validation and exact five RPDB rules. TUN is a real FD
 consumer of the existing scoped Stack, canonical Router, DNS projector and
 outbound flow initializers. It creates no TC hooks, NFQUEUE, `dae0` or `daens`.
-Only `host_facts: true` requires the `ebpf` feature. It rejects `--mock-ebpf`.
+Only `host_facts: true` requires the `packet-ebpf` feature. It rejects `--mock-ebpf`.
 
 Each queue owns one nonpersistent `TunDevice` FD opened `O_RDWR|O_NONBLOCK|O_CLOEXEC`.
 Single-queue creation requests `IFF_TUN|IFF_NO_PI|IFF_VNET_HDR|IFF_TUN_EXCL`.
@@ -177,15 +177,12 @@ The default remains TC when `datapath` is absent. Full-XDP is an explicit daemon
 ```dae
 global {
     dial_mode: ip
-    nfqueue_enable: false
     so_mark_from_dae: 0x100
 }
 datapath {
-    backend: xdp
-    direct: endpoint
-    interface {
-        dut0: lan
-        dut1: wan
+    xdp {
+        lan: dut0
+        wan: dut1
     }
 }
 routing {
@@ -193,7 +190,11 @@ routing {
 }
 ```
 
-Use `direct: endpoint` to terminate Direct TCP/UDP through the existing packet Endpoint and outbound relay. `lan`/`wan` (`Lan`/`Wan` in the model) describe physical interface roles, not execution profiles. XDP selection requires `backend: xdp` and an explicit Direct profile; invalid admission is rejected before kernel attachment. Do not combine this selection with the TC `global.lan_interface`/`wan_interface` settings. All RX queues of every selected physical interface are opened, with one ring owner per queue. Backend, profile and device changes require restart.
+`datapath.xdp` terminates relayed TCP/UDP through Endpoint. It cannot be combined with the TC `global.lan_interface` or `global.wan_interface` settings. Each selected physical interface opens all RX queues, one ring owner per queue. `host` names local egresses, not physical RX queues; Host may run alone. `datapath.tun` owns a separate Linux TUN, not an XDP fallback.
+
+Startup classifies each `LanSpec` (name and optional bit) and builds the physical layout from **one RTNL snapshot**. Eligible Ethernet LANs and physical-only WANs go to AF_XDP; an ineligible Ethernet root never falls back to TCX. Eligible `ARPHRD_NONE` LANs go to TCX ingress plus a private TUN and require a physical root. `?` is only for a missing raw-IP LAN, never Ethernet. Before readiness, `tcx_aux` rechecks the link: a required `wg0` missing at lookup or lost with `ENODEV` during attachment fails startup; eligible but down may wait. `wg0?` may start absent. After readiness, either spelling can rebind a recreated eligible link.
+
+Before the endpoint command loop opens, the backend records `has_l3_lan_auxiliary` from the admitted auxiliary LAN count, not from live links or Host bindings. Reload therefore requires the gateway reload handle even while a LAN waits or `dns_projection` is false; Host alone does not set this flag. `same_device_setup` treats omitted and explicit TC alike. A backend change, any TUN device change, or a change to an ordered XDP LAN/WAN/Host list (including `?`) or effective `xsk`, `workers` or `dns_projection` requires restart. `poll_mode` and `busy_poll` can change on reload.
 
 Each Port reserves `R * 1024` bytes for retained RX slots, where `R = min(rx_frames, ring_size)`. These share the 384 MiB `CAPTURE_MEMORY` budget with UMEM and other capture resources (see `honk-xsk/src/port.rs::RetainedRxSlots::{layout,new}` and `honk-core/src/xdp.rs::prepare`).
 
@@ -238,7 +239,7 @@ L2 group addresses cannot grant unicast IP a native socket exemption. Existing
 native ARP/ND and IP special-address handling remains; directed broadcasts come
 from at most 64 exact local-table `RTN_BROADCAST` routes, never suffix guesses.
 
-Physical capture defaults to forced ZeroCopy; `xsk_mode: copy` requests Copy and `xsk_mode: auto` selects per member using advertised capabilities and required segments. Auto does not retry Copy after a selected ZeroCopy bind fails. Every bind is read back; mode changes require restart. Host has no AF_XDP queue.
+Physical capture defaults to forced ZeroCopy; `xsk: copy` requests Copy and `xsk: auto` selects per member using advertised capabilities and required segments. Auto does not retry Copy after a selected ZeroCopy bind fails. Every bind is read back; mode changes require restart. Host has no AF_XDP queue.
 
 Read-only startup admission collects up to 256 issues, reporting omitted counts and `NOT_CHECKED` for checks whose prerequisites failed. It checks capture layout, queues, device capabilities, foreign XDP, topology, memory, and, for Endpoint, zone-0 CT and uplink prerequisites. Only after admission does it prepare VLAN features, load programs, create FD-owned links and bind queues; supervisor readiness and topology validation precede activation. Failure unwinds previously created links, including failure on a later queue. Physical Endpoint links and programs are not pinned; foreign XDP is refused. Process exit or SIGKILL closes link FDs and restores kernel forwarding, although existing proxy sessions may need to reconnect. Host egress has its own FD-owned TCX binding.
 
@@ -299,7 +300,7 @@ ring cannot disprove earlier starvation. See the [API semantics](../reference/ap
 
 ### Event and bounded adaptive service
 
-`datapath.poll_mode` selects Event or adaptive policy; both start in Event. Adaptive requires a matching exact-executable/counting/device/offload/parameter calibration, sustained separate RX or TX PPS across at least two complete nonoverlapping windows, real pollable device obligations and shared process quota. Unknown source receipts, asynchronous SYN/Initializing/DNS admission, queue refusals, descriptors, CQ and empty probes are not qualification. TX counts complete producer publications, including generated and SG packets, not a send method's returned success or descriptor count. Parameter bounds and the candidate/qualified record are in the [global reference](../reference/global.md).
+`datapath.xdp.poll_mode` selects Event or adaptive policy; both start in Event. Adaptive requires a matching exact-executable/counting/device/offload/parameter calibration, sustained separate RX or TX PPS across at least two complete nonoverlapping windows, real pollable device obligations and shared process quota. Unknown source receipts, asynchronous SYN/Initializing/DNS admission, queue refusals, descriptors, CQ and empty probes are not qualification. TX counts complete producer publications, including generated and SG packets, not a send method's returned success or descriptor count. Parameter bounds and the candidate/qualified record are in the [global reference](../reference/global.md).
 
 The same capture Runtime services drivers, timers, completion/FILL, control, bounded RX/TX and close. Each active interval ends with settlement and cooperative Event re-evaluation/yield. Quota replenishes only when an actual owner boundary observes elapsed time; there is no idle quota/sample timer. Required Event fallback deadlines for real device visibility/completion obligations remain.
 
@@ -341,7 +342,7 @@ DMA-release result. Existing Copy and virtio Event profiles remain separate.
 
 Host TCX egress applies after normal route selection and POSTROUTING. Forwarded packets and honk's exact bypass mark pass untouched. A service reply exemption requires tracked **reply** information from this skb and the same zone-zero conntrack object: finding a reverse tuple, or an existing ORIGINAL entry, cannot grant the exemption. Unsupported link frames, non-transport traffic, DHCP, special destinations and local non-53 traffic keep their kernel paths.
 
-New local flows use the ordered gateway policy. Five FD-owned cgroup hooks record the first available process identity in non-cloned socket storage (argv0, or thread name when unavailable). Only TCP uses a second socket-storage value for its connection decision; disconnect/reconnect is a new decision. UDP ownership is per tuple, never socket-wide. Endpoints keep their original egress, binding incarnation and flow ownership through retirement. New-flow process metadata is checked against the hold; it is not a per-packet source receipt and cannot resume a past syscall. `backend: tun` HostFacts remain separate. A shared UDP receiver keeps the binding and address, not the first target’s process. This does not erase a physical reply path or authenticated TUN source facts.
+New local flows use the ordered gateway policy. Five FD-owned cgroup hooks record the first available process identity in non-cloned socket storage (argv0, or thread name when unavailable). Only TCP uses a second socket-storage value for its connection decision; disconnect/reconnect is a new decision. UDP ownership is per tuple, never socket-wide. Endpoints keep their original egress, binding incarnation and flow ownership through retirement. New-flow process metadata is checked against the hold; it is not a per-packet source receipt and cannot resume a past syscall. `datapath.tun` HostFacts remain separate. A shared UDP receiver keeps the binding and address, not the first target’s process. This does not erase a physical reply path or authenticated TUN source facts.
 
 Proved Direct stays native. Only if the hold table is actually full may a new UDP packet **already proved Direct** pass unrecorded; its next packet is evaluated again. Same-key contention, an unknown decision, and missing Endpoint capacity do not authorize Direct. The 8,192-entry process metadata table is not a quota on Direct. The LAN's 8,192 native-pending credits are separate. A separate 8,192-row table records native TCP ownership, including control packets without a full socket. Exhausting the 65,536-row Host UDP/Endpoint table does not exhaust TCP Direct or physical/L3 LAN holds. Exhausting the TCP Direct table can refuse a new native SYN; it cannot send an unrecorded SYN.
 

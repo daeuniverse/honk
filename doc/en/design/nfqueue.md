@@ -4,7 +4,7 @@ The NFQUEUE path holds ambiguous LAN-forwarded UDP originals until userspace ret
 
 ## Activation and scope
 
-The path is enabled by default through `global.nfqueue_enable`. Set it to `false` to disable it:
+On XDP/TUN, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`. The path below is TC only: `global.nfqueue_enable` defaults to `true`; set it to `false` to disable staging:
 
 ```dae
 global {

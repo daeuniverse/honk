@@ -4,7 +4,7 @@ NFQUEUE 以 fail-closed 方式保留語意尚未明確的 LAN 轉送 UDP 原始�
 
 ## 啟用與範圍
 
-這條路徑由 `global.nfqueue_enable` 控制，預設開啟。設為 `false` 即關閉：
+XDP/TUN 省略 `global.nfqueue_enable` 時會自動關閉 NFQUEUE，並產生一則 `datapath-nfqueue-auto-disabled` Info；明確設為 `false` 不會產生這則提示。全域鍵或已棄用的實驗鍵任一明確設為 `true`，即使另一處為 `false`，也會被拒絕。 以下僅討論 TC：`global.nfqueue_enable` 預設開啟，設為 `false` 可關閉暫存：
 
 ```dae
 global {

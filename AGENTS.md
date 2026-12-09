@@ -17,7 +17,7 @@ A rule is in force only while it is in context: re-read this file and the routed
 | kernel/userspace ABI, marks, netns, NFQUEUE, token states, or any item under Runtime invariants | `.agents/rules/datapath.md` |
 | real-kernel or eBPF work, `crates/honk-ebpf*`, `crates/honk-core/src/ebpf/`, mock-eBPF development | `.agents/rules/real-ebpf.md`; skill [`honk-real-ebpf-tests`](.agents/skills/honk-real-ebpf-tests/SKILL.md) |
 | `crates/honk-netstack`, `crates/honk-outbound/src/proxy/wireguard/`, WireGuard node runtime or tunnel behavior | `.agents/rules/netstack.md`; `doc/en/design/netstack.md`; `just outbound-ci` |
-| XDP gateway, TUN Endpoint, Host egress capture, `l3_lan` auxiliary TCX/TUN capture or hot rebind | `.agents/rules/netstack.md`; `.agents/rules/real-ebpf.md`; `doc/en/design/datapath.md` |
+| XDP gateway, TUN Endpoint, Host egress capture, `datapath.xdp.lan` raw-IP auxiliary TCX/TUN capture or hot rebind | `.agents/rules/netstack.md`; `.agents/rules/real-ebpf.md`; `doc/en/design/datapath.md` |
 | `honk-io`, Direct UDP completion ownership or backend selection | `.agents/rules/netstack.md`; `.agents/rules/test-locations.md` |
 | placing or finding tests, benchmarks | `.agents/rules/test-locations.md` |
 | releases, CI workflows | `.agents/rules/release.md`; skill [`honk-release`](.agents/skills/honk-release/SKILL.md) |
@@ -32,7 +32,7 @@ Maintaining this guide: a rule that binds every change goes in this file; a subs
 
 `honk` is a Rust transparent-proxy engine for Linux, **inspired by** [dae](https://github.com/daeuniverse/dae) (eBPF datapath and configuration surface) and [sing-box](https://github.com/SagerNet/sing-box) (outbound groups, multi-protocol dialers, Clash-compatible API). It is not a line-for-line port of either: the kernel path uses TC hooks with a restricted native-BPF routing policy compiled from userspace, while the userspace outbound/control stack follows sing-box-oriented designs.
 
-- `honk-core` intercepts via TC redirect and userspace proxy relay. Ambiguous LAN UDP uses default-on NFQUEUE 320 when prerequisites pass (`global.nfqueue_enable: false` disables; see `.agents/rules/configuration.md`). Its owned nftables table/chain installs no global `iptables` TPROXY rules.
+- Omitted `datapath` or `datapath { tc {} }` selects TC: redirect and userspace relay, with NFQUEUE 320 for ambiguous LAN UDP when prerequisites pass. Its owned nftables table/chain installs no global `iptables` TPROXY rules. `datapath.xdp` and `datapath.tun` disable omitted NFQUEUE with `datapath-nfqueue-auto-disabled` Info and reject explicit enablement. See [configuration rules](.agents/rules/configuration.md).
 - `honk-config` provides shared types/parsers for original dae `{ section { ... } }`, the primary and only documented config syntax.
 - Status: **experimental alpha**. Expect breaking changes.
 - License: **GPL-3.0-only**. Repository: <https://github.com/daeuniverse/honk>

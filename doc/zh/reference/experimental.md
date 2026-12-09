@@ -41,9 +41,11 @@ assets {
 
 ### `udp_nfqueue`
 
-`udp_nfqueue { enabled: ... }` 已弃用，改用 `global.nfqueue_enable`。dae 加载器和结构化配置加载器仍接受这一段，并输出迁移 warning。只有没设置全局键时，加载器才把这里的 `enabled` 值当作 `global.nfqueue_enable`。`enabled` 取布尔值，默认 `false`，所以空段 `udp_nfqueue {}` 会关掉 NFQUEUE；想保留默认开启的全局设置，就把整段删掉。
+`experimental.udp_nfqueue.enabled` 已弃用，会产生迁移警告。在 TC 上，全局键优先；未设全局键时采用旧 `enabled` 值（旧空块为 `false`）。两处均省略才保留 TC 默认的 `true`。
 
-下例中全局键优先，NFQUEUE 保持关闭：
+XDP/TUN 省略 `global.nfqueue_enable` 时自动关闭 NFQUEUE，并产生一条 `datapath-nfqueue-auto-disabled` Info；显式 `false` 不产生这条提示。全局键或已弃用的实验键任一显式为 `true`，即使另一处为 `false`，也会被拒绝。
+
+下例使用 TC（未指定 `datapath`），全局键优先，NFQUEUE 保持关闭：
 
 ```dae
 global {

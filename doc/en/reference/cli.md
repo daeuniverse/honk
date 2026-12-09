@@ -168,6 +168,8 @@ honk-core config export --out PATH [--without-secrets]
 
 Needs a `native-api` build. Writes the active revision of the configuration db as one `.dae` file, with listener secrets restored unless `--without-secrets`.
 
+Export reads the hash-checked stored sources, not a configuration decoded with the current schema. If a schema upgrade prevents `--store db` startup, [export and migrate the file](../../migration/en/datapath-v2.md) before importing it or starting in file mode. `InvalidConfig` does not mean the database is corrupt.
+
 The command reads the db through a query-only connection that opens read-write, whether or not a daemon runs. Closing the connection never checkpoints or deletes `honk.db-wal`. Apart from the `-shm` index SQLite may create, the only write it can cause is rolling back a journal a crash left.
 
 It publishes the file only once it is complete. It creates `PATH` with mode 0600 and refuses an existing file.
@@ -275,7 +277,7 @@ An explicit unreadable or invalid override refuses real-backend startup rather t
 
 ### UDP NFQUEUE
 
-UDP NFQUEUE has no environment-variable switch. It is enabled by default through `global.nfqueue_enable`; set that key to `false` to disable it. See the [global configuration reference](./global.md) and [NFQUEUE design](../design/nfqueue.md).
+UDP NFQUEUE has no environment-variable switch. It is enabled by default on TC through `global.nfqueue_enable`; set that key to `false` to disable it. See the [global configuration reference](./global.md) and [NFQUEUE design](../design/nfqueue.md).
 
 ## eBPF and runtime paths
 
@@ -291,7 +293,7 @@ UDP NFQUEUE has no environment-variable switch. It is enabled by default through
 
 With the `ebpf` feature, `build.rs` supplies the object embedded by `include_bytes!`. The `--bpf-object` option replaces those bytes at runtime.
 
-`packet-ebpf` selects XDP/TUN without the traditional TC loader. This build requires an explicit XDP or TUN configuration with `global.nfqueue_enable: false` and rejects `--bpf-object` (`-b`). `legacy-tc` and the compatible `ebpf` feature include all three objects.
+`packet-ebpf` selects XDP/TUN without the traditional TC loader. This build requires an explicit XDP or TUN configuration (`global.nfqueue_enable` may be omitted; explicit `true` is rejected) and rejects `--bpf-object` (`-b`). `legacy-tc` and the compatible `ebpf` feature include all three objects.
 
 Object-declared `ByName` pinning is refused before probe/loading: rebuild with unpinned maps, leaving pin paths to core. Builds without `ebpf` use the mock backend.
 

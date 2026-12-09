@@ -184,7 +184,7 @@ AF_XDP TX 在同步批次内暂存完整报文的描述符，在批末检查 NEE
 
 `control::packet_endpoint::PacketEndpoints` 消费未启动的控制面及共享同一预算的显式 scopes。supervisor 会 join scope、TCP、UDP 和退休工作；取消 shutdown 等待者不会取消已接纳清理。TCP 复用既有路由/dial/Score 路径，采用 copy relay，不伪造内核接纳或 splice。UDP 复用同一个 endpoint/source pool 和捕获的 packet reply sender，不占 reply FD。endpoint/source/foreign-reply/sniffer 键均包含 scope；packet 退休不能修改碰巧相同的内核状态。DNS 仍先执行流量策略，must/Block 保持终端性。
 
-物理 XDP 的 `direct: endpoint` 在单设备且每个 worker 恰有一个队列（1–4 个 worker）时，由各队列 owner 驱动自己的 Stack。路由、拨号、Score 和记账继续使用共享 runtime。队列可接管没有代理路由的内建 Direct 连接，也可在没有路由证据的内建单跳 SOCKS5 完成 CONNECT 后接管原 socket。代理链、折叠的 SOCKS5 出口及自定义代理处理器不满足条件。reactor 只发送一次嗅探前缀。读 socket 仅将实收字节提交给 Stack 的发送环，写 socket 仅消费对端已接受的接收前缀。
+物理 XDP Endpoint 在单设备且每个 worker 恰有一个队列（1–4 个 worker）时，由各队列 owner 驱动自己的 Stack。路由、拨号、Score 和记账继续使用共享 runtime。队列可接管没有代理路由的内建 Direct 连接，也可在没有路由证据的内建单跳 SOCKS5 完成 CONNECT 后接管原 socket。代理链、折叠的 SOCKS5 出口及自定义代理处理器不满足条件。reactor 只发送一次嗅探前缀。读 socket 仅将实收字节提交给 Stack 的发送环，写 socket 仅消费对端已接受的接收前缀。
 
 Remote TCP 每个方向各有一个单生产者、单消费者环，最多容纳 32 个块。每个分片的所有流共享一个缓存，只接纳已足额扣账的 16 KiB 或 64 KiB 块。每个分片最多保留 64 个块，所有分片共同分配捕获根预算的十六分之一用于缓存载荷。普通 4 KiB 小块消费完即归还额度，但用于接替借出预读块的那一块仍按实际容量计费。预留失败时，owner 先归还缓存，再重试一次。分片关闭时清空缓存，晚到的归还也释放额度。
 
@@ -218,11 +218,11 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 非本地的共享路径仍仅允许单成员的两个 owner 成对扩窗。三个或四个共享 owner 每人最多保留 8 个 control 帧和 64 个 bulk 帧，较小的 bulk 预算仍然分摊。这些额度不保证硬件吞吐。
 
-较大 RX 档用于 `direct: endpoint` 网关：一个物理成员、一个逻辑 realm、1–8 个队列，且显式指定或由 Auto 选中 ZeroCopy。Auto 在仅支持 Copy 的设备上保留较小档位。先扣除 Host 预留，再从 384 MiB 捕获预算中为协议栈留出一半，每队列还须至少有 8 MiB 余量。各 Port 按实际 UMEM、元数据和 ring 计费。打开设备前重新选择档位，运行中不调整。UMEM 保留至进程退出，不改变网卡硬件 ring。单帧 scope 的 256 个 bulk owner 留下 224 个 Port bulk 帧供其他 realm 使用，不承诺吞吐或公平性。
+较大 RX 档用于 XDP Endpoint 网关：一个物理成员、一个逻辑 realm、1–8 个队列，且显式指定或由 Auto 选中 ZeroCopy。Auto 在仅支持 Copy 的设备上保留较小档位。先扣除 Host 预留，再从 384 MiB 捕获预算中为协议栈留出一半，每队列还须至少有 8 MiB 余量。各 Port 按实际 UMEM、元数据和 ring 计费。打开设备前重新选择档位，运行中不调整。UMEM 保留至进程退出，不改变网卡硬件 ring。单帧 scope 的 256 个 bulk owner 留下 224 个 Port bulk 帧供其他 realm 使用，不承诺吞吐或公平性。
 
 优化后的 Port 与 scope 预留更大，因此在 384 MiB 预算下，大量所选 queue/realm 的启动余量会降低。成功映射的 UMEM 会持续计费直到进程退出，即使后续启动步骤失败也不归还，并继续占用原有进程级 512 MiB retained-UMEM 上限。在同一进程中重启 capture 不会回收它。
 
-每个已配置的 `l3_lan` 从同一 384 MiB 预算独立预留 4 MiB，等待设备时也保留。其 Stack 有 16 个 TCP 槽（包括保留的 TIME_WAIT）、512 KiB TCP 池、2 个 control 和 6 个 bulk CPU 帧，以及 32 个等待者。完整 TUN 接收记录与待写输出数组也在该份额内。设备 map、link 与程序各代另计入共享根预算。这些是容量界限，不是吞吐或内核 RSS 的实测值。
+每个`datapath.xdp.lan` 中的辅助裸 IP 接口 从同一 384 MiB 预算独立预留 4 MiB，等待设备时也保留。其 Stack 有 16 个 TCP 槽（包括保留的 TIME_WAIT）、512 KiB TCP 池、2 个 control 和 6 个 bulk CPU 帧，以及 32 个等待者。完整 TUN 接收记录与待写输出数组也在该份额内。设备 map、link 与程序各代另计入共享根预算。这些是容量界限，不是吞吐或内核 RSS 的实测值。
 
 单队列 TUN 预留 128 个 bulk 帧，使用配置的逻辑 MTU（默认 1500）和一个 plain realm。启用 HostFacts 时另设独立 Host realm。每个 scope 的 160 个 CPU 帧各计费 65,535 字节（共 10,485,600 字节）。2–8 个队列共用一个非物理 realm，各自驱动 Stack 分片，每队列预留 64 个 bulk 帧（总计 `64 * queues`）。半开 TCP、待处理 UDP 和 ICMP 限额在 realm 内共享。每个任务的 RX buffer 与有界 FIFO 均向同一个 384 MiB 捕获预算预先计费。FIFO 槽按最大 IP 记录加元数据计费。MSS/PMTU 和普通 UDP MTU 保持原值。
 
