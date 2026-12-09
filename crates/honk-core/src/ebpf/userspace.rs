@@ -24,7 +24,7 @@ pub struct UserspaceBackend {
 
 impl UserspaceBackend {
     pub fn new(admission: Arc<AtomicBool>, pname_support: PnameSupportCell) -> Self {
-        admission.store(false, Ordering::Release);
+        admission.store(false, Ordering::SeqCst);
         *pname_support.write() = PnameSupport::Unavailable;
         Self {
             policy: PolicyState::default(),
@@ -253,12 +253,12 @@ impl PolicyBackend for UserspaceBackend {
             !ready || self.policy.routing_generation.is_some(),
             "no published software policy"
         );
-        self.admission.store(ready, Ordering::Release);
+        self.admission.store(ready, Ordering::SeqCst);
         Ok(())
     }
 
     async fn cleanup(&mut self) -> anyhow::Result<()> {
-        self.admission.store(false, Ordering::Release);
+        self.admission.store(false, Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         {
             self.gateway.dns_reload = gateway::GatewayDnsReload::Closed;

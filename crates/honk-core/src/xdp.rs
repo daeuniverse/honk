@@ -190,20 +190,24 @@ impl Pressure {
         (self.active || self.counters.refused).then_some(self.checked + Duration::from_secs(1))
     }
 
-    fn sample(&mut self, now: Instant, peers: usize) -> bool {
+    fn sample(&mut self, now: Instant, worker: usize, peers: impl FnOnce() -> usize) -> bool {
         if now.saturating_duration_since(self.checked) < Duration::from_secs(1) {
             return false;
         }
         self.checked = now;
         let diagnostics_changed = self.counters != self.previous;
         let active = self.counters.refused;
+        let peers = peers();
         if active && !self.active {
-            tracing::warn!(counters = ?self.counters, peers, "XDP packet pressure entered");
+            tracing::warn!(worker, counters = ?self.counters, peers, "XDP packet pressure entered");
         } else if !active && self.active {
-            tracing::info!("XDP pressure refusals quiet in the latest sampling interval");
+            tracing::info!(
+                worker,
+                "XDP pressure refusals quiet in the latest sampling interval"
+            );
         }
         if diagnostics_changed || active || self.active {
-            tracing::debug!(counters = ?self.counters, peers, "XDP aggregate packet pressure");
+            tracing::debug!(worker, counters = ?self.counters, peers, "XDP aggregate packet pressure");
         }
         self.active = active;
         self.previous = self.counters;
@@ -332,6 +336,7 @@ struct Runtime {
     gateway_maintenance_checked: Instant,
     polling: AdaptivePoll,
     polling_prefix: Result<ContextDigest, &'static str>,
+    tokio_workers: usize,
     polling_budget: Arc<MemoryBudget>,
     polling_affinity: Option<[u8; libc::CPU_SETSIZE as usize / 8]>,
     qualified_rx: u64,
@@ -536,7 +541,11 @@ impl Runtime {
             }
         }
         self.diagnostics.sample_worker_pressure(pressure);
-        sample_queues(&self.devices, &self.diagnostics);
+        sample_queues(
+            0,
+            self.devices.iter().map(|d| (&*d.info, d.queues.as_slice())),
+            &self.diagnostics,
+        );
     }
 
     fn ports_ready_for_backend_teardown(&mut self) -> bool {
@@ -809,7 +818,7 @@ impl Drop for Runtime {
         if let Some(tasks) = self.workers.auxiliary.get() {
             failure_step(unwind, "stop auxiliary", || tasks.stop());
         }
-        self.admission.store(false, Ordering::Release);
+        self.admission.store(false, Ordering::SeqCst);
         failure_step(unwind, "close workers", || self.workers.close());
         failure_step(unwind, "withdraw process-name support", || {
             *self.pname_support.write() = crate::ebpf::PnameSupport::Unavailable;
@@ -1146,6 +1155,7 @@ async fn run_capture(
         staging,
         links,
         polling_prefix,
+        tokio_workers,
         polling_budget,
         diagnostics,
         ..
@@ -1262,6 +1272,7 @@ async fn run_capture(
         link_check_at: Instant::now() + LINK_CHECK_INTERVAL,
         polling: AdaptivePoll::new(polling_publication, process_polling),
         polling_prefix,
+        tokio_workers,
         polling_budget,
         polling_affinity: None,
         qualified_rx: 0,
@@ -1555,6 +1566,7 @@ struct PreparedRuntime {
     staging: Vec<u8>,
     links: AddressObserver,
     polling_prefix: Result<ContextDigest, &'static str>,
+    tokio_workers: usize,
     polling_budget: Arc<MemoryBudget>,
     diagnostics: Arc<Diagnostics>,
 }

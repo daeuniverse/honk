@@ -96,6 +96,8 @@ impl Capture {
             startup,
             polling,
             budget.clone(),
+            tokio::runtime::Handle::current().metrics().num_workers(),
+            false,
             shutdown.clone(),
         )
         .unwrap();
@@ -177,7 +179,7 @@ impl Capture {
                 );
                 std::thread::yield_now();
             }
-            failure = Some(self.shared.check_failure().unwrap_err());
+            failure = self.shared.lifecycle.lock().failure();
             None
         }));
         let opening = self

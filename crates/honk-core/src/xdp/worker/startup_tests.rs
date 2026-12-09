@@ -340,6 +340,84 @@ fn four_relay_bindings_wait_for_the_last_runtime() {
     futures::executor::block_on(workers.close_and_join_relays());
 }
 
+#[tokio::test]
+async fn activation_and_external_failure_wake_distinct_waiters() {
+    use std::task::{Wake, Waker};
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let plane = crate::control::tests::support::control_plane(Config::default());
+    let shutdown = plane.shutdown_intent();
+    let workers = shared(1, &budget);
+    let gate = &workers.admission;
+    let shadow = gateway::GatewayShadow::new(
+        false,
+        &plane,
+        Diagnostics::new(&budget, 1, 0, std::iter::empty()).unwrap(),
+        gate.clone(),
+        workers.coordinator_wake.clone(),
+    );
+    let (endpoints, owner) =
+        PacketEndpoints::new(plane, vec![capture_scope(1500, 1, 16, &budget).unwrap()], 1)
+            .await
+            .unwrap();
+    workers.ready(0);
+    let packet = Arc::new(Count::default());
+    let coordinator = Arc::new(Count::default());
+    let cw = Waker::from(coordinator.clone());
+    let mut cx = Context::from_waker(&cw);
+    workers.slots[0].wake.register(&Waker::from(packet.clone()));
+    assert!(workers.poll_worker_failure(&mut cx).is_pending());
+    workers
+        .activate(&shutdown, &endpoints, std::iter::empty())
+        .unwrap();
+    assert_eq!(
+        packet.0.load(Ordering::SeqCst),
+        1,
+        "activation did not wake owner zero"
+    );
+    assert_eq!(coordinator.0.load(Ordering::SeqCst), 0);
+    let hold = workers
+        .peers
+        .retain(
+            ScopeId::allocate().unwrap(),
+            tests::source(4000, None),
+            tests::path(),
+            Instant::now(),
+            false,
+        )
+        .unwrap();
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _hold = hold;
+        panic!("peer unwind");
+    }));
+    assert!(unwind.is_err());
+    assert!(!gate.load(Ordering::SeqCst));
+    assert_eq!(
+        coordinator.0.load(Ordering::SeqCst),
+        1,
+        "peer failure did not wake coordinator"
+    );
+    assert!(workers.poll_worker_failure(&mut cx).is_pending());
+    let first = OnceLock::new();
+    shadow.publish_failure(&first, io::Error::from_raw_os_error(libc::EIO));
+    assert_eq!(
+        coordinator.0.load(Ordering::SeqCst),
+        2,
+        "gateway failure did not wake coordinator"
+    );
+    shadow.publish_failure(&first, io::Error::from_raw_os_error(libc::EPERM));
+    assert_eq!(first.get().unwrap().raw_os_error(), Some(libc::EIO));
+    assert_eq!(packet.0.load(Ordering::SeqCst), 1);
+    endpoints.close();
+    owner.run().await.unwrap();
+}
+
 #[test]
 fn failed_worker_wake_cannot_skip_later_workers_or_relay_fences() {
     struct FailedWake;
@@ -352,6 +430,9 @@ fn failed_worker_wake_cannot_skip_later_workers_or_relay_fences() {
     let workers = shared(2, &budget);
     let _primary = workers.prepare_relays(&budget).unwrap().unwrap();
     let peer = WorkerEpoll::new(&budget, 0).unwrap();
+    workers
+        .coordinator_wake
+        .register(&std::task::Waker::from(Arc::new(FailedWake)));
     workers.slots[0]
         .wake
         .register(&std::task::Waker::from(Arc::new(FailedWake)));
@@ -364,7 +445,7 @@ fn failed_worker_wake_cannot_skip_later_workers_or_relay_fences() {
         assert!(futures::FutureExt::now_or_never(relay.fence.join_closed()).is_some());
     }
     assert_eq!(
-        workers.check_failure().unwrap_err().to_string(),
+        workers.lifecycle.lock().failure().unwrap().to_string(),
         "issuer failed"
     );
 }
@@ -600,6 +681,8 @@ async fn partial_startup_failure_joins_registered_worker() {
             startup,
             polling.participant(),
             budget.clone(),
+            tokio::runtime::Handle::current().metrics().num_workers(),
+            false,
             shutdown.clone(),
         )
         .unwrap(),
@@ -608,7 +691,7 @@ async fn partial_startup_failure_joins_registered_worker() {
     tokio::time::timeout(
         limit,
         poll_fn(|cx| {
-            shared.slots[0].wake.register(cx.waker());
+            shared.coordinator_wake.register(cx.waker());
             if shared.lifecycle.lock().owners[1].queues_registered {
                 Poll::Ready(())
             } else {
@@ -630,6 +713,8 @@ async fn partial_startup_failure_joins_registered_worker() {
             startup,
             polling,
             MemoryBudget::new(0),
+            tokio::runtime::Handle::current().metrics().num_workers(),
+            false,
             shutdown.clone(),
         )
         .unwrap(),
@@ -692,7 +777,9 @@ fn one_detach_deadline_requires_every_secondary_ack() {
             assert!(shared.poll_quiesced(&mut cx).is_pending());
             shared.acknowledge_quiescence(id);
             assert_eq!(shared.unquiesced_workers(), (1..id).collect::<Vec<_>>());
-            assert!(!shared.can_kick_outstanding(id));
+            shared
+                .with_kick_gate(id, false, || panic!("quiesced kick"))
+                .unwrap();
         }
         assert!(matches!(shared.poll_quiesced(&mut cx), Poll::Ready(Ok(()))));
     }
@@ -702,7 +789,9 @@ fn one_detach_deadline_requires_every_secondary_ack() {
     expired.quiesce(Instant::now() + DETACH_BUDGET);
     for id in 1..4 {
         expired.acknowledge_quiescence(id);
-        assert!(!expired.can_kick_outstanding(id));
+        expired
+            .with_kick_gate(id, false, || panic!("expired kick"))
+            .unwrap();
     }
     assert!(
         expired

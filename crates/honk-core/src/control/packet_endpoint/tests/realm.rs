@@ -288,8 +288,7 @@ async fn physical_syn_admission_reclaims_completed_udp_task_credit() {
     }));
     completed.await.unwrap();
     assert!(!endpoints.can_batch_tcp());
-    let peers =
-        PeerAuthority::new(Arc::new(std::sync::atomic::AtomicBool::new(true)), &budget).unwrap();
+    let peers = PeerAuthority::test_open(&budget);
     let ceiling = budget.reserve(budget.limit() - budget.used()).unwrap();
     let path = ReturnPath {
         realm: 1,

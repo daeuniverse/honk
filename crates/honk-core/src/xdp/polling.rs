@@ -183,7 +183,10 @@ pub(crate) fn parameter_digest(config: &BusyPollConfig) -> String {
 pub(crate) struct ContextDigest(Sha256);
 
 impl ContextDigest {
-    pub(crate) fn platform(budget: &Arc<MemoryBudget>) -> Result<Self, &'static str> {
+    pub(crate) fn platform(
+        budget: &Arc<MemoryBudget>,
+        tokio_workers: usize,
+    ) -> Result<Self, &'static str> {
         const MAX_CPU_INFO: usize = 1 << 20;
         let charge = budget
             .reserve(MAX_CPU_INFO + 1)
@@ -244,8 +247,7 @@ impl ContextDigest {
             }
             result.0.update([0]);
         }
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| "context_unavailable")?;
-        result.number(runtime.metrics().num_workers() as u64);
+        result.number(tokio_workers as u64);
         result.number(u64::from(COUNTING_REVISION));
         drop(bytes);
         drop(charge);
@@ -268,6 +270,73 @@ impl ContextDigest {
         self.number(config.control_frames as u64);
         self.number(config.bulk_frames as u64);
         self.number(u64::from(config.ring_size));
+    }
+
+    pub(super) fn local<'a>(
+        mut self,
+        owner: usize,
+        host: bool,
+        affinity: &mut Option<[u8; libc::CPU_SETSIZE as usize / 8]>,
+        devices: impl ExactSizeIterator<
+            Item = (
+                usize,
+                &'a super::DeviceInfo,
+                bool,
+                super::InterfaceRole,
+                Option<&'a [u8]>,
+                &'a [super::Queue],
+            ),
+        >,
+        realms: &[super::Realm],
+    ) -> Result<String, &'static str> {
+        if devices.len() == 0 || host {
+            return Err("context_unavailable");
+        }
+        let mask = owner_affinity()?;
+        self.bytes(&mask);
+        for value in [
+            owner,
+            devices.len(),
+            realms.len(),
+            0,
+            honk_xsk::FRAME_SIZE,
+            super::BATCH,
+        ] {
+            self.number(value as u64);
+        }
+        for (index, info, vlan, role, features, queues) in devices {
+            self.number(index as u64);
+            self.bytes(info.name.as_bytes());
+            self.bytes(&info.mac);
+            self.number(u64::from(info.mtu));
+            self.number(info.xdp_features);
+            self.number(u64::from(info.zerocopy_max_segments));
+            self.number(u64::from(vlan));
+            self.number(match role {
+                super::InterfaceRole::Lan => 1,
+                super::InterfaceRole::Wan => 2,
+            });
+            self.bytes(features.ok_or("context_unavailable")?);
+            self.number(queues.len() as u64);
+            for queue in queues {
+                let port = queue.io.get_ref();
+                self.queue(queue.id, port.zerocopy(), port.config());
+            }
+        }
+        for realm in realms {
+            self.number(realm.device as u64);
+            self.number(realm.driver.worker() as u64);
+            self.number(u64::from(realm.link.mtu));
+            self.bytes(&realm.link.mac);
+            let path = &realm.link.path;
+            self.number(u64::from(path.vlan_count));
+            for tag in path.vlan_proto.into_iter().chain(path.vlan_tci) {
+                self.number(u64::from(tag));
+            }
+            self.number(u64::from(realm.generated.is_some()));
+        }
+        *affinity = Some(mask);
+        Ok(self.finish())
     }
 
     pub(crate) fn finish(self) -> String {
@@ -304,7 +373,7 @@ pub(crate) struct AdaptivePoll {
     status: WindowStatus,
     process_revision: u64,
     pub(crate) last_clock: Option<ClockObservation>,
-    context_sha256: Option<String>,
+    pub(super) context_sha256: Option<String>,
     context_error: Option<&'static str>,
     parameter_sha256: Option<String>,
     quota: Result<Option<QuotaPolicy>, &'static str>,

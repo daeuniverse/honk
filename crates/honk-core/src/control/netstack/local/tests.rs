@@ -215,7 +215,7 @@ async fn remote_drain_expiry_aborts_full_tx_after_zero_window_fin() {
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
     let budget = scope.budget();
-    let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
+    let authority = PeerAuthority::test_open(&budget);
     let path = ReturnPath {
         realm: 1,
         device: 0,

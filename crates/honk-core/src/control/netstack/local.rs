@@ -487,7 +487,7 @@ impl PacketDriver {
             return;
         }
         if let Some(gate) = &owner.inner.custody.capture_admission {
-            gate.store(false, Ordering::Release);
+            gate.store(false, Ordering::SeqCst);
         }
         {
             let mut parked = self.scope.0.inner.lock();
@@ -1785,7 +1785,7 @@ impl LocalOwner {
                 return;
             }
             if let Some(gate) = &self.inner.custody.capture_admission {
-                gate.store(false, Ordering::Release);
+                gate.store(false, Ordering::SeqCst);
             }
             self.inner.custody.closing = true;
             local.shutdown(true);

@@ -5,6 +5,156 @@ use std::sync::{Barrier, mpsc as sync_channel};
 
 mod direct_relay;
 
+#[test]
+fn kick_gate_serializes_inflight_kick_against_close_and_does_not_block_lifecycle() {
+    let (shared, _) = Shared::new(
+        2,
+        128,
+        2,
+        &MemoryBudget::new(32 << 20),
+        Arc::new(true.into()),
+    )
+    .unwrap();
+    let entered = Barrier::new(2);
+    let release = Barrier::new(2);
+    let (done, closed) = sync_channel::channel();
+    std::thread::scope(|threads| {
+        let worker = threads.spawn(|| {
+            shared
+                .with_kick_gate(1, true, || {
+                    entered.wait();
+                    release.wait();
+                    Ok(())
+                })
+                .unwrap()
+        });
+        entered.wait();
+        let lifecycle_free = shared.lifecycle.try_lock().is_some();
+        let gate_held = shared.slots[1].kick_gate.try_lock().is_none();
+        let closing = threads.spawn(|| {
+            shared.close();
+            done.send(()).unwrap();
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while !shared.is_closing() && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        let waiting =
+            shared.is_closing() && closed.try_recv() == Err(sync_channel::TryRecvError::Empty);
+        release.wait();
+        worker.join().unwrap();
+        closing.join().unwrap();
+        assert!(
+            lifecycle_free && gate_held && waiting,
+            "revocation must wait only on the owner kick"
+        );
+        closed.try_recv().unwrap();
+    });
+    shared.quiesce(Instant::now() + Duration::from_secs(10));
+    for active in [true, false] {
+        shared
+            .with_kick_gate(1, active, || panic!("revoked kick"))
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn bare_thread_context_survives_single_owner_first_turn() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (shared, mut inboxes) = Shared::new(1, 128, 1, &budget, Arc::new(true.into())).unwrap();
+    let config = Config::default();
+    let polling = AdaptivePoll::new(polling::PollingPublication::new(&config), None);
+    let plane = crate::control::tests::support::control_plane(config);
+    let shutdown = plane.shutdown_intent();
+    let (endpoints, owner) =
+        PacketEndpoints::new(plane, vec![capture_scope(1500, 1, 16, &budget).unwrap()], 1)
+            .await
+            .unwrap();
+    let count = tokio::runtime::Handle::current().metrics().num_workers();
+    std::thread::scope(|threads| {
+        threads
+            .spawn(|| {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                let platform = ContextDigest::platform(&budget, count)
+                    .expect("bare packet thread must retain platform context");
+                assert_ne!(
+                    platform.clone().finish(),
+                    ContextDigest::platform(&budget, count + 1)
+                        .unwrap()
+                        .finish()
+                );
+                // A fixed device observation avoids making this byte-format test depend on a particular NIC.
+                let info = crate::xdp::tests::member(1500, vec![]);
+                let mut affinity = None;
+                let local = platform
+                    .clone()
+                    .local(
+                        0,
+                        false,
+                        &mut affinity,
+                        std::iter::once((
+                            0,
+                            &info,
+                            false,
+                            InterfaceRole::Lan,
+                            Some(&b"device-features"[..]),
+                            &[][..],
+                        )),
+                        &[],
+                    )
+                    .unwrap();
+                let mut worker = WorkerRuntime {
+                    owner_id: 0,
+                    shared,
+                    devices: vec![],
+                    realms: vec![],
+                    endpoints: endpoints.clone(),
+                    receiver: inboxes.pop().unwrap(),
+                    staging: vec![],
+                    pressure: Pressure::new(Instant::now()),
+                    closing: false,
+                    context_revision: polling.revision(),
+                    polling,
+                    polling_budget: budget,
+                    polling_prefix: Ok(platform),
+                    tokio_workers: count,
+                    host_realms_present: false,
+                    polling_affinity: affinity,
+                    context_recheck: false,
+                    qualified_rx: 0,
+                    qualification_unavailable: false,
+                    shutdown,
+                    rx_device: 0,
+                    rx_queue: 0,
+                    tx_realm: 0,
+                    tx_class: 0,
+                    round_cut_short: false,
+                };
+                worker.install_local_context(Ok(local.clone()));
+                assert_eq!(
+                    worker.polling.context_sha256.as_ref(),
+                    Some(&local),
+                    "singleton build replaced local digest"
+                );
+                worker
+                    .poll_service(
+                        &mut Context::from_waker(std::task::Waker::noop()),
+                        &mut TurnBudget::native(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    worker.polling.context_sha256.as_ref(),
+                    Some(&local),
+                    "first turn replaced local digest"
+                );
+            })
+            .join()
+            .unwrap()
+    });
+    endpoints.close();
+    owner.run().await.unwrap();
+}
+
 #[tokio::test]
 async fn secondary_queue_fault_survives_the_admission_fence_and_quiescence() {
     use crate::xdp::tests::RX_LEDGER_DIAGNOSTIC;
@@ -39,7 +189,7 @@ async fn secondary_queue_fault_survives_the_admission_fence_and_quiescence() {
     }
 }
 
-fn path() -> ReturnPath {
+pub(super) fn path() -> ReturnPath {
     ReturnPath {
         realm: 1,
         device: 0,
@@ -60,7 +210,7 @@ async fn physical_udp_close_during_source_validation_retires_cleanly() {
         PacketEndpoints::new(plane, vec![(scope.clone(), owners.pop().unwrap())], 4)
             .await
             .unwrap();
-    let peers = PeerAuthority::new(Arc::new(true.into()), &budget).unwrap();
+    let peers = PeerAuthority::test_open(&budget);
     let tuple = source(41000, None);
     let mut packet = [0; 128];
     let len = wire::udp::emit_packet(&mut packet, tuple.src, tuple.dst, b"in flight").unwrap();
@@ -100,7 +250,7 @@ async fn physical_peer_slots_reap_across_a_hole_and_relearn() {
         PacketEndpoints::new(plane, vec![(scope.clone(), owners.pop().unwrap())], 1)
             .await
             .unwrap();
-    let peers = PeerAuthority::new(Arc::new(true.into()), &budget).unwrap();
+    let peers = PeerAuthority::test_open(&budget);
     let now = Instant::now();
     let destination = source(41000, None).dst;
     let sender = scope.datagram_sender(destination);
@@ -206,7 +356,7 @@ fn peer_identity_uses_logical_realm_not_member_or_priority() {
     assert!(!first.same_identity(next));
 }
 
-fn source(port: u16, flags: Option<u8>) -> honk_netstack::ValidatedSource {
+pub(super) fn source(port: u16, flags: Option<u8>) -> honk_netstack::ValidatedSource {
     honk_netstack::ValidatedSource {
         src: SocketAddr::from(([192, 0, 2, 1], port)),
         dst: SocketAddr::from(([198, 51, 100, 1], 443)),
@@ -251,7 +401,7 @@ impl Shared {
 #[test]
 fn non_unicast_sources_do_not_acquire_a_peer_slot() {
     let budget = MemoryBudget::new(PeerAuthority::STORAGE);
-    let peers = PeerAuthority::new(Arc::new(true.into()), &budget).unwrap();
+    let peers = PeerAuthority::test_open(&budget);
     for (address, mac) in [
         ("0.0.0.0", [2; 6]),
         ("::", [2; 6]),
@@ -570,7 +720,7 @@ fn peer_holds_keep_original_qos_and_prevent_identity_replacement() {
 #[test]
 fn exported_peer_can_finish_during_topology_work_and_holds_its_charge() {
     let budget = MemoryBudget::new(1 << 20);
-    let peers = PeerAuthority::new(Arc::new(true.into()), &budget).unwrap();
+    let peers = PeerAuthority::test_open(&budget);
     let scope = ScopeId::allocate().unwrap();
     let original = peers
         .retain(
@@ -763,7 +913,7 @@ fn syn(client: SocketAddr, destination: SocketAddr) -> Vec<u8> {
     tcp_segment(client, destination, 100, 0, tcp::SYN, &[])
 }
 
-fn tcp_segment(
+pub(super) fn tcp_segment(
     client: SocketAddr,
     destination: SocketAddr,
     seq: u32,
@@ -1207,7 +1357,7 @@ fn peer_unwind_closes_common_admission_before_refunding_identity() {
         panic!("injected protocol owner unwind");
     }));
     assert!(result.is_err());
-    assert!(!admission.load(Ordering::Acquire));
+    assert!(!admission.load(Ordering::SeqCst));
     assert_eq!(peers.pin_count(0), 0);
 }
 
@@ -1269,6 +1419,8 @@ async fn quiesce_mailbox(close_before_start: bool) {
         startup,
         polling,
         budget,
+        tokio::runtime::Handle::current().metrics().num_workers(),
+        false,
         shutdown,
     )
     .unwrap();
@@ -1325,11 +1477,20 @@ fn emergency_close_revokes_worker_drain_permission() {
     let (shared, _) = Shared::new(2, 128, 2, &budget, Arc::new(AtomicBool::new(true))).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     shared.quiesce(deadline);
-    assert!(shared.can_kick_outstanding(1));
+    let mut kicks = 0;
+    shared
+        .with_kick_gate(1, false, || {
+            kicks += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(kicks, 1);
 
     shared.close();
     shared.quiesce(deadline);
-    assert!(!shared.can_kick_outstanding(1));
+    shared
+        .with_kick_gate(1, false, || panic!("revoked kick"))
+        .unwrap();
     shared.acknowledge_quiescence(1);
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(shared.poll_quiesced(&mut cx).is_pending());
@@ -1340,7 +1501,9 @@ fn elapsed_quiesce_deadline_prevents_a_late_acknowledgement() {
     let budget = MemoryBudget::new(32 << 20);
     let (shared, _) = Shared::new(2, 128, 2, &budget, Arc::new(AtomicBool::new(true))).unwrap();
     shared.quiesce(Instant::now());
-    assert!(!shared.can_kick_outstanding(1));
+    shared
+        .with_kick_gate(1, false, || panic!("expired kick"))
+        .unwrap();
     shared.acknowledge_quiescence(1);
     let mut cx = Context::from_waker(std::task::Waker::noop());
     assert!(shared.poll_quiesced(&mut cx).is_pending());
@@ -1359,7 +1522,7 @@ async fn failed_retained_worker_reports_before_joining_its_live_thread() {
         thread_shared.failed(1, anyhow::anyhow!("injected retained worker failure"));
         let _ = retained.recv();
         thread_shared.lifecycle.lock().owners[1].exited = true;
-        thread_shared.wake_worker(0);
+        thread_shared.wake_coordinator();
         let _ = finished.send(());
         Vec::new()
     });
@@ -1474,6 +1637,8 @@ async fn worker_one_panic_rejects_readiness_and_join_while_retained() {
         startup,
         polling,
         budget,
+        tokio::runtime::Handle::current().metrics().num_workers(),
+        false,
         shutdown,
     )
     .unwrap();

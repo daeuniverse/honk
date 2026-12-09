@@ -9,7 +9,7 @@ async fn local_tcp_admission_reclaims_idle_chunks_once() {
         let (scope, owner, mut driver) = super::super::tests::physical();
         let shared = scope.0.local.get().unwrap();
         let budget = &scope.0.budget;
-        let authority = PeerAuthority::new(Arc::new(true.into()), budget).unwrap();
+        let authority = PeerAuthority::test_open(budget);
         let now = Instant::now();
         let client = "192.0.2.1:45001".parse().unwrap();
         let next = "192.0.2.2:45002".parse().unwrap();
@@ -90,7 +90,7 @@ async fn udp_first_fragment_retries_after_idle_chunk_refund() {
     let shared = scope.0.local.get().unwrap();
     let budget = scope.budget();
     let now = Instant::now();
-    let authority = PeerAuthority::new(Arc::new(true.into()), &budget).unwrap();
+    let authority = PeerAuthority::test_open(&budget);
     let (flow, _) = accept(&mut driver, &authority, client, destination, now);
     let (mut writer, mut reader) = remote::pair(
         flow.flow_id(),

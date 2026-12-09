@@ -260,23 +260,23 @@ enum OutputBatch {
 fn service_output_batches(
     mut next: impl FnMut(usize) -> anyhow::Result<OutputBatch>,
 ) -> anyhow::Result<(usize, bool)> {
-    let mut serviced = 0;
-    while serviced < BATCH {
-        match next(BATCH - serviced)? {
-            OutputBatch::Blocked(count) => return Ok((serviced + count, true)),
+    let mut considered = 0;
+    while considered < BATCH {
+        match next(BATCH - considered)? {
+            OutputBatch::Blocked(count) => return Ok((considered + count, true)),
             OutputBatch::Ready(0, _) => break,
             OutputBatch::Ready(count, more) => {
-                serviced += count;
+                considered += count;
                 if !more {
                     break;
                 }
             }
         }
     }
-    Ok((serviced, false))
+    Ok((considered, false))
 }
 
-pub(super) fn service_generated_output(
+pub(super) fn service_class_output(
     realm: &mut Realm,
     port: &mut Port<Retained>,
     cx: &mut Context<'_>,
@@ -286,11 +286,12 @@ pub(super) fn service_generated_output(
     endpoints: &PacketEndpoints,
 ) -> anyhow::Result<(usize, bool)> {
     let class_index = usize::from(class == TxClass::Bulk);
-    let (_, max_length) = realm.generated.expect("eligible generated Endpoint output");
     let mut outputs = None;
     service_output_batches(|remaining| {
         let mut no_credit = false;
-        if realm.pending[class_index].is_none() {
+        if let Some((_, max_length)) = realm.generated
+            && realm.pending[class_index].is_none()
+        {
             if class == TxClass::Bulk {
                 let (sent, blocked) = realm.transmit_udp_replies(port, ifindex, remaining)?;
                 if blocked {
@@ -394,35 +395,30 @@ pub(super) fn service_member_output(
     realm: &mut Realm,
     cx: &mut Context<'_>,
     endpoints: &PacketEndpoints,
+    class: TxClass,
     mut submit: impl FnMut(&Realm, TxClass, ReturnPath, OutputLease) -> io::Result<Option<OutputLease>>,
-) -> anyhow::Result<usize> {
-    let mut serviced = 0;
-    for (index, class) in [TxClass::Control, TxClass::Bulk].into_iter().enumerate() {
-        for _ in 0..BATCH {
-            let mut outputs = [None];
-            let (selected, retained_path) = realm.poll_outputs(cx, class, 1, &mut outputs);
-            match selected {
-                Poll::Ready(Some(1)) => {}
-                Poll::Ready(None) if !endpoints.is_closing() => {
-                    anyhow::bail!("XDP packet scope ended before endpoint close")
-                }
-                _ => break,
+) -> anyhow::Result<(usize, bool)> {
+    let index = usize::from(class == TxClass::Bulk);
+    service_output_batches(|_| {
+        let mut outputs = [None];
+        let (selected, retained_path) = realm.poll_outputs(cx, class, 1, &mut outputs);
+        match selected {
+            Poll::Ready(Some(1)) => {}
+            Poll::Ready(None) if !endpoints.is_closing() => {
+                anyhow::bail!("XDP packet scope ended before endpoint close")
             }
-            let output = outputs[0].take().expect("one selected Endpoint output");
-            let Some(path) =
-                retained_path.or_else(|| output.peer_hold().and_then(|hold| hold.path()))
-            else {
-                serviced += 1;
-                continue;
-            };
-            if let Some(output) = submit(realm, class, path, output)? {
-                realm.pending[index] = Some((output, path));
-                break;
-            }
-            serviced += 1;
+            _ => return Ok(OutputBatch::Ready(0, false)),
         }
-    }
-    Ok(serviced)
+        let output = outputs[0].take().expect("one selected Endpoint output");
+        if let Some(path) =
+            retained_path.or_else(|| output.peer_hold().and_then(|hold| hold.path()))
+            && let Some(output) = submit(realm, class, path, output)?
+        {
+            realm.pending[index] = Some((output, path));
+            return Ok(OutputBatch::Blocked(0));
+        }
+        Ok(OutputBatch::Ready(1, true))
+    })
 }
 
 pub(super) fn submit_member_output(

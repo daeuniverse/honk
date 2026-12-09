@@ -20,7 +20,7 @@ async fn time_wait_and_output_return_fence_reused_flow_slots() {
     for cq_first in [false, true] {
         let (scope, owner, mut driver) = super::super::tests::physical();
         let shared = scope.0.local.get().unwrap();
-        let authority = PeerAuthority::new(Arc::new(true.into()), &scope.0.budget).unwrap();
+        let authority = PeerAuthority::test_open(&scope.0.budget);
         let client = "192.0.2.1:45001".parse().unwrap();
         let destination = "203.0.113.2:443".parse().unwrap();
         let now = Instant::now();

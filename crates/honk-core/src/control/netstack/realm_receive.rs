@@ -313,7 +313,7 @@ impl Drop for AdmissionUnwind<'_> {
         if std::thread::panicking()
             && let Some(admission) = self.0
         {
-            admission.store(false, std::sync::atomic::Ordering::Release);
+            admission.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }

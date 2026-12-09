@@ -360,6 +360,7 @@ pub(super) struct GatewayShadow {
     projection: Weak<RoutingProjection>,
     diagnostics: Arc<Diagnostics>,
     admission: Arc<AtomicBool>,
+    coordinator_wake: Arc<futures::task::AtomicWaker>,
     healthy: Arc<AtomicBool>,
     shutdown: Arc<ShutdownIntent>,
     stopped: AtomicBool,
@@ -372,6 +373,7 @@ impl GatewayShadow {
         plane: &ControlPlane,
         diagnostics: Arc<Diagnostics>,
         admission: Arc<AtomicBool>,
+        coordinator_wake: Arc<futures::task::AtomicWaker>,
     ) -> Self {
         diagnostics.dns_state(if enabled {
             DnsProjectionState::NoDomainRules
@@ -382,11 +384,22 @@ impl GatewayShadow {
             projection: Arc::downgrade(&plane.packet_routing_projection()),
             diagnostics,
             admission,
+            coordinator_wake,
             healthy: plane.datapath_health_handle(),
             shutdown: plane.shutdown_intent(),
             stopped: AtomicBool::new(false),
             enabled,
         }
+    }
+
+    pub(super) fn publish_failure(
+        &self,
+        first: &std::sync::OnceLock<Arc<io::Error>>,
+        error: io::Error,
+    ) {
+        first.get_or_init(|| Arc::new(error));
+        self.admission.store(false, Ordering::SeqCst);
+        self.coordinator_wake.wake();
     }
 
     fn inactive_dns_status(&self, has_domain_rules: bool) -> Option<DnsProjectionState> {
@@ -1402,6 +1415,7 @@ mod tests {
             &plane,
             diagnostics.clone(),
             Arc::new(AtomicBool::new(true)),
+            Default::default(),
         );
         let mut activated = false;
         if shadow.inactive_dns_status(true).is_none() {

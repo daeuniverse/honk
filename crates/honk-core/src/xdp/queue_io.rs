@@ -162,26 +162,29 @@ pub(super) fn diagnostics<'a>(
     )
 }
 
-pub(super) fn sample_queues(devices: &[Device], diagnostics: &Diagnostics) {
+pub(super) fn sample_queues<'a>(
+    worker: usize,
+    devices: impl Iterator<Item = (&'a DeviceInfo, &'a [Queue])>,
+    diagnostics: &Diagnostics,
+) {
     let at = SystemTime::now();
     let mut index = 0;
-    for device in devices {
-        for queue in &device.queues {
+    for (info, queues) in devices {
+        for queue in queues {
             let port = queue.io.get_ref();
             let socket = port.stats();
             let rings = port.rings();
-            tracing::debug!(interface = %device.info.name, queue = queue.id,
+            tracing::debug!(worker, interface = %info.name, queue = queue.id,
                 socket = ?socket, rings = ?rings, counters = ?port.counters(),
                 "XDP queue pressure");
-            let queue_index = device
-                .info
+            let queue_index = info
                 .queues
                 .iter()
                 .position(|id| *id == queue.id)
                 .expect("original queue identity");
             diagnostics.sample(index + queue_index, at, socket, rings);
         }
-        index += device.info.queues.len();
+        index += info.queues.len();
     }
 }
 
@@ -253,6 +256,174 @@ pub(super) fn fill_output(
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct RxBatchResult(Option<io::Error>);
+
+impl RxBatchResult {
+    pub(super) fn packet<'a>(
+        &mut self,
+        batch: &mut Option<crate::control::netstack::RealmRxBatch<'a>>,
+        segments: &[&[u8]],
+        rejected: &mut u64,
+        decode: impl FnOnce() -> Option<DecodedPacket>,
+        deliver: impl FnOnce(
+            &mut Option<crate::control::netstack::RealmRxBatch<'a>>,
+            DecodedPacket,
+            &[&[u8]],
+            PacketView<'_>,
+        ) -> io::Result<()>,
+    ) {
+        if self.0.is_some() {
+            return;
+        }
+        let Some(decoded) = decode() else {
+            *rejected = rejected.saturating_add(1);
+            batch.take();
+            return;
+        };
+        let mut l3 = [&[][..]; 18];
+        let Some(count) = l3_segments(segments, decoded, &mut l3) else {
+            batch.take();
+            return;
+        };
+        let Ok(view) = PacketView::new(&l3[..count]) else {
+            batch.take();
+            return;
+        };
+        if let Err(error) = deliver(batch, decoded, &l3[..count], view) {
+            batch.take();
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
+            ) {
+                self.0 = Some(error);
+            }
+        }
+    }
+
+    pub(super) fn finish(
+        self,
+        read: io::Result<usize>,
+        worker: usize,
+        dev: &str,
+        ifindex: u32,
+        qid: u32,
+    ) -> anyhow::Result<usize> {
+        match read {
+            Ok(n) => self.0.map_or(Ok(n), |e| Err(e.into())),
+            Err(e) => Err(queue_error(
+                "RX",
+                worker,
+                dev,
+                ifindex,
+                qid,
+                e,
+                self.0.map(Into::into),
+            )),
+        }
+    }
+}
+
+pub(super) struct PhysicalRx<'a> {
+    pub shared: &'a worker::Shared,
+    pub endpoints: &'a PacketEndpoints,
+    pub realms: &'a mut [Realm],
+    pub staging: &'a mut [u8],
+    pub pressure: &'a mut PressureCounters,
+    pub qualified: &'a mut u64,
+    pub unavailable: &'a mut bool,
+}
+
+impl PhysicalRx<'_> {
+    pub(super) fn receive(
+        &mut self,
+        port: &mut Port<Retained>,
+        owner: (usize, usize),
+        info: &DeviceInfo,
+        capture: &GeneralCapture,
+        qid: u32,
+        now: Instant,
+    ) -> anyhow::Result<usize> {
+        let (worker, index) = owner;
+        let mut result = RxBatchResult::default();
+        let mut local_peer = None;
+        let placements = self.shared.placements();
+        let count = worker::receive_batch(
+            port,
+            BATCH,
+            if capture.vlan_metadata {
+                METADATA_LEN
+            } else {
+                0
+            },
+            |batch, segments, metadata, _| {
+                result.packet(
+                    batch,
+                    segments,
+                    &mut self.pressure.capture_rejected,
+                    || capture.decode(segments, metadata, qid).ok(),
+                    |batch, decoded, l3, view| {
+                        let Some(p) = placements.iter().find(|p| {
+                            p.device == index
+                                && p.link.mac == decoded.destination_mac
+                                && p.link.path.vlan_count == decoded.vlan_count
+                                && p.link.path.vlan_proto == decoded.vlan_proto
+                                && p.link
+                                    .path
+                                    .vlan_tci
+                                    .iter()
+                                    .zip(decoded.vlan_tci)
+                                    .all(|(a, b)| a & 0xfff == b & 0xfff)
+                        }) else {
+                            batch.take();
+                            return Ok(());
+                        };
+                        let path = ReturnPath {
+                            realm: p.realm_id,
+                            device: index,
+                            mac: decoded.source_mac,
+                            vlan_tci: decoded.vlan_tci,
+                            vlan_proto: decoded.vlan_proto,
+                            vlan_count: decoded.vlan_count,
+                        };
+                        let local = self
+                            .realms
+                            .iter_mut()
+                            .find(|r| r.realm_id == path.realm && r.driver.is_local())
+                            .map(|r| &mut r.driver);
+                        let at = if worker == 0 && local.is_none() {
+                            Instant::now()
+                        } else {
+                            now
+                        };
+                        if self
+                            .shared
+                            .physical_endpoint(
+                                batch,
+                                self.endpoints,
+                                &p.realm,
+                                worker,
+                                l3,
+                                view,
+                                self.staging,
+                                (now, at),
+                                path,
+                                local,
+                                &mut local_peer,
+                            )?
+                            .qualified_rx
+                        {
+                            qualify_packet(self.qualified, self.unavailable);
+                        }
+                        Ok(())
+                    },
+                );
+            },
+        );
+        result.finish(count, worker, &info.name, info.ifindex, qid)
+    }
+}
+
 fn check_metadata(
     checked: &mut Instant,
     now: Instant,
@@ -313,13 +484,17 @@ impl Runtime {
         shutdown: &crate::control::ShutdownIntent,
         debt: &mut Option<(usize, usize)>,
     ) -> Poll<anyhow::Result<()>> {
+        self.workers.arm_primary(cx);
         if polling_segment_stop(&self.polling, interval, shutdown, None).is_some() {
             self.round_cut_short = true;
             return Poll::Pending;
         }
         let mut now = Instant::now();
         if !self.closing {
-            if !self.admission.load(Ordering::Acquire) {
+            if !self.admission.load(Ordering::SeqCst) {
+                if !self.workers.was_activated() {
+                    return Poll::Pending;
+                }
                 if let Some(error) = self.gateway.capture_error() {
                     return Poll::Ready(Err(error.into()));
                 }
@@ -446,177 +621,23 @@ impl Runtime {
                     TxBatchWake::Immediate
                 };
                 let (received, kick, deferred) = port.transmit_batch_with(wake, |port| {
-                    let capture = &device.capture;
-                    let workers = &self.workers;
-                    let staging = &mut self.staging;
-                    let endpoints = &self.endpoints;
-                    let pressure = &mut self.pressure.counters;
-                    let realms = &mut self.realms;
-                    let qualified_rx = &mut self.qualified_rx;
-                    let qualification_unavailable = &mut self.qualification_unavailable;
-                    let mut failure: Option<anyhow::Error> = None;
-                    let metadata_len = if capture.vlan_metadata {
-                        METADATA_LEN
-                    } else {
-                        0
-                    };
-                    let mut local_peer = None;
-                    let received = worker::receive_batch(
-                        port,
-                        BATCH,
-                        metadata_len,
-                        |batch, segments, metadata, _| {
-                            if failure.is_some() {
-                                return;
-                            }
-                            let capture_metadata = if capture.vlan_metadata {
-                                &metadata[..METADATA_LEN.min(metadata.len())]
-                            } else {
-                                &[]
-                            };
-                            let Ok(decoded) = capture.decode(segments, capture_metadata, queue.id)
-                            else {
-                                pressure.capture_rejected =
-                                    pressure.capture_rejected.saturating_add(1);
-                                batch.take();
-                                return;
-                            };
-                            if decoded.destination_mac[0] & 1 != 0 {
-                                batch.take();
-                                return;
-                            }
-                            let Some(realm_index) = realms.iter().position(|realm| {
-                                realm.members.contains(&device_index)
-                                    && realm.link.path.vlan_count == decoded.vlan_count
-                                    && realm.link.path.vlan_proto == decoded.vlan_proto
-                                    && realm.link.path.vlan_tci.iter().zip(decoded.vlan_tci).all(
-                                        |(configured, captured)| {
-                                            configured & 0x0fff == captured & 0x0fff
-                                        },
-                                    )
-                            }) else {
-                                batch.take();
-                                return;
-                            };
-                            let realm = &realms[realm_index];
-                            if decoded.destination_mac != realm.link.mac {
-                                batch.take();
-                                return;
-                            }
-                            let scope = realm.driver.scope();
-                            let path = ReturnPath {
-                                realm: realm.realm_id,
-                                device: device_index,
-                                mac: decoded.source_mac,
-                                vlan_tci: decoded.vlan_tci,
-                                vlan_proto: decoded.vlan_proto,
-                                vlan_count: decoded.vlan_count,
-                            };
-                            let mut l3 = [&[][..]; 18];
-                            let Some(count) = l3_segments(segments, decoded, &mut l3) else {
-                                batch.take();
-                                return;
-                            };
-                            let Ok(view) = PacketView::new(&l3[..count]) else {
-                                batch.take();
-                                return;
-                            };
-                            let result = (|| {
-                                let physical = endpoints.realm(scope).ok_or_else(|| {
-                                    io::Error::other("unregistered physical realm")
-                                })?;
-                                let driver = &mut realms[realm_index].driver;
-                                if driver.is_local() || physical.owners().len() != 1 {
-                                    let service_at = if driver.is_local() {
-                                        now
-                                    } else {
-                                        Instant::now()
-                                    };
-                                    let local = driver.is_local().then_some(driver);
-                                    return workers.physical_endpoint(
-                                        batch,
-                                        endpoints,
-                                        physical,
-                                        0,
-                                        &l3[..count],
-                                        view,
-                                        staging,
-                                        (now, service_at),
-                                        path,
-                                        local,
-                                        &mut local_peer,
-                                    );
-                                }
-                                let owner = &physical.owners()[0];
-                                let bytes = if count == 1 {
-                                    l3[0]
-                                } else {
-                                    batch.take();
-                                    if decoded.l3_len > staging.len()
-                                        || view
-                                            .copy_to(
-                                                0..decoded.l3_len,
-                                                &mut staging[..decoded.l3_len],
-                                            )
-                                            .is_none()
-                                    {
-                                        return Ok(PacketReceive::default());
-                                    }
-                                    &staging[..decoded.l3_len]
-                                };
-                                if matches!(wire::parse_ip(bytes), Err(wire::ParseError::Fragment))
-                                {
-                                    batch.take();
-                                    return workers.endpoint_fragment(
-                                        endpoints, scope, bytes, now, path, None,
-                                    );
-                                }
-                                // Keep the scalar pre-lock timestamp even when batch admission falls back.
-                                let service_at = Instant::now();
-                                if count == 1
-                                    && let Some(report) = workers.established(
-                                        batch,
-                                        owner,
-                                        bytes,
-                                        (now, service_at),
-                                        path,
-                                        endpoints,
-                                    )
-                                {
-                                    return Ok(report);
-                                }
-                                batch.take();
-                                workers.receive(endpoints, owner, bytes, now, service_at, path)
-                            })();
-                            match result {
-                                Ok(report) if report.qualified_rx => {
-                                    qualify_packet(qualified_rx, qualification_unavailable)
-                                }
-                                Ok(_) => {}
-                                Err(error)
-                                    if matches!(
-                                        error.kind(),
-                                        io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
-                                    ) => {}
-                                Err(error) => {
-                                    batch.take();
-                                    failure = Some(error.into());
-                                }
-                            }
-                        },
-                    );
-                    match received {
-                        Ok(n) => failure.map_or(Ok(n), Err),
-                        Err(e) => Err(queue_error(
-                            "RX",
-                            0,
-                            &device.info.name,
-                            device.info.ifindex,
-                            queue.id,
-                            e,
-                            failure,
-                        )),
+                    PhysicalRx {
+                        shared: &self.workers,
+                        endpoints: &self.endpoints,
+                        realms: &mut self.realms,
+                        staging: &mut self.staging,
+                        pressure: &mut self.pressure.counters,
+                        qualified: &mut self.qualified_rx,
+                        unavailable: &mut self.qualification_unavailable,
                     }
+                    .receive(
+                        port,
+                        (0, device_index),
+                        &device.info,
+                        &device.capture,
+                        queue.id,
+                        now,
+                    )
                 });
                 if deferred {
                     *debt = Some((device_index, queue_index));
@@ -635,7 +656,6 @@ impl Runtime {
                 progress += 1;
             }
         }
-        let mut outputs: [Option<OutputLease>; BATCH] = std::array::from_fn(|_| None);
         let start_realm = self.tx_realm.min(self.realms.len().saturating_sub(1));
         for realm_offset in 0..self.realms.len() {
             let realm_index = (start_realm + realm_offset) % self.realms.len();
@@ -661,28 +681,32 @@ impl Runtime {
             }
             if realm.members.len() > 1 {
                 let devices = &mut self.devices;
-                progress += service_member_output(
-                    realm,
-                    cx,
-                    &self.endpoints,
-                    |realm, class, path, output| {
-                        let device = devices
-                            .get_mut(path.device)
-                            .ok_or_else(|| io::Error::other("retained output member missing"))?;
-                        let queue = device
-                            .queues
-                            .first_mut()
-                            .ok_or_else(|| io::Error::other("retained output queue missing"))?;
-                        submit_member_output(
-                            realm,
-                            queue.io.get_mut(),
-                            device.info.ifindex,
-                            class,
-                            path,
-                            output,
-                        )
-                    },
-                )?;
+                for class in [TxClass::Control, TxClass::Bulk] {
+                    progress += service_member_output(
+                        realm,
+                        cx,
+                        &self.endpoints,
+                        class,
+                        |realm, class, path, output| {
+                            let device = devices.get_mut(path.device).ok_or_else(|| {
+                                io::Error::other("retained output member missing")
+                            })?;
+                            let queue = device
+                                .queues
+                                .first_mut()
+                                .ok_or_else(|| io::Error::other("retained output queue missing"))?;
+                            submit_member_output(
+                                realm,
+                                queue.io.get_mut(),
+                                device.info.ifindex,
+                                class,
+                                path,
+                                output,
+                            )
+                        },
+                    )?
+                    .0;
+                }
                 self.tx_realm = (realm_index + 1) % realm_count;
                 continue;
             }
@@ -720,55 +744,17 @@ impl Runtime {
                             realm_index
                         };
                         serviced_classes += 1;
-                        if realm.generated.is_some() {
-                            let (count, blocked) = service_generated_output(
-                                realm,
-                                port,
-                                cx,
-                                now,
-                                class,
-                                ifindex,
-                                &self.endpoints,
-                            )?;
-                            serviced += count;
-                            if blocked {
-                                self.pressure.counters.tx_credit =
-                                    self.pressure.counters.tx_credit.saturating_add(1);
-                                self.pressure.counters.refused = true;
-                            }
-                            continue;
-                        }
-                        let mut considered = 0;
-                        while considered < BATCH {
-                            let capacity = port.tx_packet_capacity(class)?;
-                            let (selected, pending_path) = realm.poll_outputs(
-                                cx,
-                                class,
-                                capacity,
-                                &mut outputs[..BATCH - considered],
-                            );
-                            let count = match selected {
-                                Poll::Ready(Some(count)) => count,
-                                Poll::Ready(None) if !self.endpoints.is_closing() => {
-                                    anyhow::bail!("XDP packet scope ended before endpoint close");
-                                }
-                                _ => break,
-                            };
-                            considered += count;
-                            if !realm.transmit_cpu_outputs(
-                                port,
-                                class,
-                                ifindex,
-                                pending_path,
-                                &mut outputs[..count],
-                            )? {
-                                self.pressure.counters.tx_credit =
-                                    self.pressure.counters.tx_credit.saturating_add(1);
-                                self.pressure.counters.refused = true;
-                                break;
-                            }
-                            serviced += count;
-                        }
+                        let (count, blocked) = service_class_output(
+                            realm,
+                            port,
+                            cx,
+                            now,
+                            class,
+                            ifindex,
+                            &self.endpoints,
+                        )?;
+                        serviced += count;
+                        self.pressure.counters.note_tx_blocked(blocked);
                     }
                     if serviced_classes == 2 {
                         self.tx_class = 0;

@@ -43,7 +43,11 @@ impl WorkerWire {
             None
         } else {
             driver.make_local(1)?;
-            Some(PeerAuthority::new(Arc::clone(&admission), &budget)?)
+            Some(PeerAuthority::new(
+                Arc::clone(&admission),
+                Default::default(),
+                &budget,
+            )?)
         };
         let mut client_config = honk_netstack::Config::new([61; 32]);
         client_config.local_v4 = Some("10.0.0.2".parse()?);

@@ -217,7 +217,7 @@ impl Drop for RealmRxBatch<'_> {
         let mut inner = self.inner.take().expect("locked receive batch");
         if std::thread::panicking() {
             if let Some(gate) = &inner.capture_admission {
-                gate.store(false, std::sync::atomic::Ordering::Release);
+                gate.store(false, std::sync::atomic::Ordering::SeqCst);
             }
         } else if self.last.is_some() {
             inner

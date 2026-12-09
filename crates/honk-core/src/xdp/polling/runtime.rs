@@ -3,9 +3,8 @@ use crate::control::{
     ShutdownIntent,
     poll_budget::{BusyInterval, PollSettlement},
 };
-use crate::xdp::InterfaceRole;
 use crate::xdp::{Runtime, TurnBudget, poll_deadline};
-use honk_xsk::{FRAME_SIZE, device::FeatureQuery};
+use honk_xsk::device::FeatureQuery;
 use std::{
     pin::Pin,
     task::{Context, Poll},
@@ -112,67 +111,39 @@ impl Runtime {
     }
 
     pub(in crate::xdp) fn refresh_polling_context(&mut self) {
-        if self.devices.is_empty() || !self.gateway_maps.host_realms().is_empty() {
-            self.polling_affinity = None;
-            self.workers.polling_context(0, Err("context_unavailable"));
-            self.polling.context(Err("context_unavailable"));
-            return;
-        }
-        let context = (|| {
-            let mut context = self.polling_prefix.clone()?;
-            let affinity = owner_affinity()?;
-            context.bytes(&affinity);
-            context.number(self.devices.len() as u64);
-            context.number(self.realms.len() as u64);
-            context.number(0); // Endpoint profile in the calibration digest.
-            context.number(FRAME_SIZE as u64);
-            context.number(crate::xdp::BATCH as u64);
-            for device in &self.devices {
-                let features = device.features.as_ref().ok_or("context_unavailable")?;
-                context.bytes(device.info.name.as_bytes());
-                context.bytes(&device.info.mac);
-                context.number(u64::from(device.info.mtu));
-                context.number(device.info.xdp_features);
-                context.number(u64::from(device.info.zerocopy_max_segments));
-                context.number(u64::from(device.capture.vlan_metadata));
-                context.number(match device.role {
-                    InterfaceRole::Lan => 1,
-                    InterfaceRole::Wan => 2,
-                });
-                context.bytes(features.context());
-                context.number(device.queues.len() as u64);
-                for queue in &device.queues {
-                    let port = queue.io.get_ref();
-                    context.queue(queue.id, port.zerocopy(), port.config());
-                }
-            }
-            for realm in &self.realms {
-                context.number(realm.device as u64);
-                context.number(u64::from(realm.link.mtu));
-                context.bytes(&realm.link.mac);
-                context.number(u64::from(realm.link.path.vlan_count));
-                for value in realm.link.path.vlan_proto {
-                    context.number(u64::from(value));
-                }
-                for value in realm.link.path.vlan_tci {
-                    context.number(u64::from(value));
-                }
-                context.number(u64::from(realm.generated.is_some()));
-            }
-            self.polling_affinity = Some(affinity);
-            Ok(context.finish())
-        })();
-        self.workers.polling_context(0, context.clone());
-        self.polling.context(if self.workers.workers == 1 {
-            context
-        } else {
-            self.workers.combined_polling_context()
+        self.polling_affinity = None;
+        let devices = self.devices.iter().enumerate().map(|(i, d)| {
+            (
+                i,
+                &*d.info,
+                d.capture.vlan_metadata,
+                d.role,
+                d.features.as_ref().map(FeatureQuery::context),
+                d.queues.as_slice(),
+            )
         });
+        let context = self.polling_prefix.clone().and_then(|p| {
+            p.local(
+                0,
+                !self.gateway_maps.host_realms().is_empty(),
+                &mut self.polling_affinity,
+                devices,
+                &self.realms,
+            )
+        });
+        if self.workers.workers > 1 {
+            self.workers.polling_context(0, context);
+            self.polling
+                .context(self.workers.combined_polling_context());
+        } else {
+            self.polling.context(context);
+        }
     }
 
     pub(in crate::xdp) fn rebuild_polling_context(&mut self) {
         if self.context_recheck {
-            self.polling_prefix = super::ContextDigest::platform(&self.polling_budget);
+            self.polling_prefix =
+                super::ContextDigest::platform(&self.polling_budget, self.tokio_workers);
         }
         for device in &mut self.devices {
             device.features = FeatureQuery::new(&device.info, &self.polling_budget).ok();
@@ -270,20 +241,27 @@ impl Runtime {
         }
         Ok(())
     }
+}
 
-    fn log_polling_ledger(&mut self, record: &PollSettlement, reason: &'static str) {
-        if !self.polling.report_ledger_due() {
+impl AdaptivePoll {
+    pub(in crate::xdp) fn log_polling_ledger(
+        &mut self,
+        worker: usize,
+        record: &PollSettlement,
+        reason: &'static str,
+    ) {
+        if !self.report_ledger_due() {
             return;
         }
-        let Some(budget) = &self.polling.budget else {
+        let Some(budget) = &self.budget else {
             return;
         };
         let state = budget.snapshot();
-        tracing::debug!(reason, elapsed_ns = record.elapsed_ns, charged_ns = record.charged_ns,
+        tracing::debug!(worker, reason, elapsed_ns = record.elapsed_ns, charged_ns = record.charged_ns,
             reserved_ns = record.reserved_ns, overrun_ns = record.overrun_ns,
             forfeited_grants = record.forfeited_grants, forfeited_ns = %record.forfeited_ns,
             net_ns = %record.net_ns, "XDP polling interval settled");
-        tracing::debug!(desired = ?state.desired_policy, effective = ?state.effective_policy,
+        tracing::debug!(worker, desired = ?state.desired_policy, effective = ?state.effective_policy,
             staged = ?state.staged_policy, process_revision = state.process_revision, publisher_closed = state.publisher_closed,
             disabled = state.disabled_reason, net_ns = %state.net_ns, debt_ns = %state.debt_ns,
             capacity_ns = state.capacity_ns, next_refill_ns = ?state.next_refill_ns,
@@ -293,7 +271,9 @@ impl Runtime {
             forfeited_grants = state.forfeited_grants, forfeited_ns = %state.forfeited_ns,
             "XDP process polling ledger");
     }
+}
 
+impl Runtime {
     pub(in crate::xdp) fn poll_service(
         &mut self,
         cx: &mut Context<'_>,
@@ -446,7 +426,7 @@ impl Runtime {
                     {
                         settlement = Some(record);
                     }
-                    self.log_polling_ledger(&record, reason);
+                    self.polling.log_polling_ledger(0, &record, reason);
                     reason
                 }
                 Err(_) => {

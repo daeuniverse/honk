@@ -324,6 +324,7 @@ async fn start_runtime(
         staging,
         links,
         polling_prefix,
+        tokio_workers,
         polling_budget,
         diagnostics,
         ..
@@ -408,6 +409,7 @@ async fn start_runtime(
         link_check_at: Instant::now() + LINK_CHECK_INTERVAL,
         polling: AdaptivePoll::new(polling_publication, process_polling),
         polling_prefix,
+        tokio_workers,
         polling_budget,
         polling_affinity: None,
         qualified_rx: 0,

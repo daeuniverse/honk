@@ -627,7 +627,8 @@ pub(super) async fn prepare(
     let (namespace, links) = fib?;
     let topology = topology.context("capture topology was not checked")?;
     let topology = mode.wrap(topology)?;
-    let polling_prefix = ContextDigest::platform(&budget);
+    let tokio_workers = tokio::runtime::Handle::current().metrics().num_workers();
+    let polling_prefix = ContextDigest::platform(&budget, tokio_workers);
     tracing::debug!(
         used = budget.used(),
         limit = budget.limit(),
@@ -1004,6 +1005,7 @@ pub(super) async fn prepare(
             plane,
             Arc::clone(&diagnostics),
             Arc::clone(&admission),
+            Arc::clone(&workers.coordinator_wake),
         );
         let mut publisher = GatewayPublisher::new(
             (policy, policy_memory),
@@ -1047,6 +1049,7 @@ pub(super) async fn prepare(
         staging: vec![0; max_mtu.max(65536)],
         links,
         polling_prefix,
+        tokio_workers,
         polling_budget: budget,
         diagnostics,
     })

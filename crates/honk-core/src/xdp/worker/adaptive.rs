@@ -49,7 +49,7 @@ impl Shared {
 impl WorkerRuntime {
     pub(super) fn rebuild_polling_context(&mut self) {
         if self.context_recheck {
-            self.polling_prefix = ContextDigest::platform(&self.polling_budget);
+            self.polling_prefix = ContextDigest::platform(&self.polling_budget, self.tokio_workers);
         }
         for device in &mut self.devices {
             if self.shared.is_closing() {
@@ -60,49 +60,38 @@ impl WorkerRuntime {
         if self.shared.is_closing() {
             return;
         }
-        let context = (|| {
-            let mut context = self.polling_prefix.clone()?;
-            let affinity = polling::owner_affinity()?;
-            context.bytes(&affinity);
-            context.number(self.owner_id as u64);
-            context.number(self.devices.len() as u64);
-            context.number(self.realms.len() as u64);
-            context.number(FRAME_SIZE as u64);
-            context.number(BATCH as u64);
-            for device in &self.devices {
-                let features = device.features.as_ref().ok_or("context_unavailable")?;
-                context.number(device.index as u64);
-                context.bytes(device.info.name.as_bytes());
-                context.bytes(&device.info.mac);
-                context.number(u64::from(device.info.mtu));
-                context.number(device.info.xdp_features);
-                context.number(u64::from(device.info.zerocopy_max_segments));
-                context.bytes(features.context());
-                for queue in &device.queues {
-                    let port = queue.io.get_ref();
-                    context.queue(queue.id, port.zerocopy(), port.config());
-                }
-            }
-            for realm in &self.realms {
-                context.number(realm.device as u64);
-                context.number(realm.driver.worker() as u64);
-                context.number(u64::from(realm.link.mtu));
-                context.bytes(&realm.link.mac);
-                context.number(u64::from(realm.link.path.vlan_count));
-                for value in realm.link.path.vlan_tci {
-                    context.number(u64::from(value));
-                }
-                for value in realm.link.path.vlan_proto {
-                    context.number(u64::from(value));
-                }
-            }
-            self.polling_affinity = Some(affinity);
-            Ok(context.finish())
-        })();
-        self.shared.polling_context(self.owner_id, context);
-        self.polling.context(self.shared.combined_polling_context());
+        self.polling_affinity = None;
+        let devices = self.devices.iter().map(|d| {
+            (
+                d.index,
+                &*d.info,
+                d.capture.vlan_metadata,
+                d.role,
+                d.features.as_ref().map(FeatureQuery::context),
+                d.queues.as_slice(),
+            )
+        });
+        let context = self.polling_prefix.clone().and_then(|p| {
+            p.local(
+                self.owner_id,
+                self.host_realms_present,
+                &mut self.polling_affinity,
+                devices,
+                &self.realms,
+            )
+        });
+        self.install_local_context(context);
         self.context_revision = self.polling.revision();
         self.context_recheck = false;
+    }
+
+    pub(super) fn install_local_context(&mut self, context: Result<String, &'static str>) {
+        if self.shared.workers > 1 {
+            self.shared.polling_context(self.owner_id, context);
+            self.polling.context(self.shared.combined_polling_context());
+        } else {
+            self.polling.context(context);
+        }
     }
 
     fn observe_round(&mut self) -> bool {
@@ -131,6 +120,11 @@ impl WorkerRuntime {
             .iter()
             .filter_map(|realm| realm.driver.deadline())
             .chain(retry.then(|| now + Duration::from_millis(1)))
+            .chain(
+                (!self.closing)
+                    .then(|| self.pressure.next_deadline())
+                    .flatten(),
+            )
             .min()
     }
 
@@ -146,8 +140,10 @@ impl WorkerRuntime {
         if self.context_revision != self.polling.revision() || self.context_recheck {
             self.rebuild_polling_context();
         }
-        self.shared
-            .apply_polling_context(self.owner_id, &mut self.polling);
+        if self.shared.workers > 1 {
+            self.shared
+                .apply_polling_context(self.owner_id, &mut self.polling);
+        }
         if self.polling.adaptive() {
             let had_clock = self.polling.last_clock.is_some();
             self.polling.boundary(0, 0);
@@ -168,7 +164,7 @@ impl WorkerRuntime {
             self.polling.leave("closing_or_clock_change");
             return Ok(initial);
         }
-        if !self.polling.adaptive() || turns.poll_due(&self.realms) {
+        if self.host_realms_present || !self.polling.adaptive() || turns.poll_due(&self.realms) {
             return Ok(initial);
         }
         let now = Instant::now();
@@ -198,37 +194,37 @@ impl WorkerRuntime {
                 self.context_recheck = true;
                 break "calibration_context_mismatch";
             }
-            let mut changed = None;
             for device in &mut self.devices {
-                if self.shared.is_closing() {
-                    break 'busy "closing";
-                }
-                if let Some(reason) =
-                    polling_segment_stop(&self.polling, Some(&interval), &self.shutdown, deadline)
-                {
-                    changed = Some(reason);
-                    break;
-                }
-                match device
-                    .features
-                    .as_mut()
-                    .ok_or("context_unavailable")
-                    .and_then(|features| features.check().map_err(|_| "offload_query_failed"))
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        changed = Some("calibration_context_mismatch");
-                        break;
+                let stop = || {
+                    if self.shared.is_closing() {
+                        Some("closing")
+                    } else {
+                        polling_segment_stop(
+                            &self.polling,
+                            Some(&interval),
+                            &self.shutdown,
+                            deadline,
+                        )
                     }
-                    Err(reason) => {
-                        changed = Some(reason);
-                        break;
-                    }
+                };
+                if let Some(reason) = stop() {
+                    break 'busy reason;
                 }
-            }
-            if let Some(reason) = changed {
+                let checked = device.features.as_mut().map(|features| features.check());
+                if matches!(checked, Some(Err(_))) {
+                    device.features = None;
+                }
+                if let Some(reason) = stop() {
+                    break 'busy reason;
+                }
+                let reason = match checked {
+                    Some(Ok(true)) => continue,
+                    Some(Ok(false)) => "calibration_context_mismatch",
+                    Some(Err(_)) => "offload_query_failed",
+                    None => "context_unavailable",
+                };
                 self.context_recheck = true;
-                break reason;
+                break 'busy reason;
             }
             if self.shared.is_closing() {
                 break "closing";
@@ -246,6 +242,9 @@ impl WorkerRuntime {
             if self.context_recheck {
                 break "resume_or_clock_discontinuity";
             }
+            if self.round_cut_short {
+                break "bounded_segment_limit";
+            }
             if let Some(reason) = self.polling.probed(progressed) {
                 break reason;
             }
@@ -256,16 +255,17 @@ impl WorkerRuntime {
                 break "bounded_segment_limit";
             }
         };
-        match interval.finish() {
-            Ok(record) => tracing::debug!(
-                worker = self.owner_id,
-                reason,
-                elapsed_ns = record.elapsed_ns,
-                charged_ns = record.charged_ns,
-                "XDP polling interval settled"
-            ),
-            Err(_) => self.polling.counter_unavailable(),
-        }
+        let reason = match interval.finish() {
+            Ok(record) => {
+                self.polling
+                    .log_polling_ledger(self.owner_id, &record, reason);
+                reason
+            }
+            Err(_) => {
+                self.polling.counter_unavailable();
+                "accounting_unknown"
+            }
+        };
         self.polling.leave(reason);
         failure.map_or(Ok(true), Err)
     }

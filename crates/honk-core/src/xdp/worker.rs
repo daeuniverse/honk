@@ -7,6 +7,7 @@ mod runtime;
 mod startup_tests;
 #[cfg(test)]
 mod tests;
+use futures::task::AtomicWaker;
 use parking_lot::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicUsize;
@@ -72,6 +73,7 @@ pub(crate) struct PeerAuthority {
     pins: Box<[AtomicUsize]>,
     _memory: MemoryReservation,
     admission: Arc<AtomicBool>,
+    coordinator_wake: Arc<AtomicWaker>,
     revision: std::sync::atomic::AtomicU64,
 }
 
@@ -232,7 +234,10 @@ impl Clone for PeerPin {
 impl PeerPin {
     fn release(&mut self, count: usize) {
         if std::thread::panicking() {
-            self.authority.admission.store(false, Ordering::Release);
+            self.authority.admission.store(false, Ordering::SeqCst);
+            failure_step(true, "wake coordinator on peer unwind", || {
+                self.authority.coordinator_wake.wake()
+            });
         }
         let slot = std::mem::replace(&mut self.slot, usize::MAX);
         if slot != usize::MAX {
@@ -312,6 +317,7 @@ impl PeerAuthority {
 
     pub(crate) fn new(
         admission: Arc<AtomicBool>,
+        coordinator_wake: Arc<AtomicWaker>,
         budget: &Arc<MemoryBudget>,
     ) -> io::Result<Arc<Self>> {
         let memory = budget
@@ -322,13 +328,24 @@ impl PeerAuthority {
             pins: (0..PEERS).map(|_| AtomicUsize::new(0)).collect(),
             _memory: memory,
             admission,
+            coordinator_wake,
             revision: 0.into(),
         }))
     }
 
     #[cfg(test)]
     pub(crate) fn isolated(admission: Arc<AtomicBool>) -> Arc<Self> {
-        Self::new(admission, &MemoryBudget::new(Self::STORAGE)).unwrap()
+        Self::new(
+            admission,
+            Default::default(),
+            &MemoryBudget::new(Self::STORAGE),
+        )
+        .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_open(budget: &Arc<MemoryBudget>) -> Arc<Self> {
+        Self::new(Arc::new(true.into()), Default::default(), budget).unwrap()
     }
 
     fn pin_count(&self, slot: usize) -> usize {
@@ -743,11 +760,28 @@ struct LifecycleState {
     startup_error: Option<anyhow::Error>,
 }
 
+impl LifecycleState {
+    fn failure(&self) -> Option<anyhow::Error> {
+        self.owners
+            .iter()
+            .find_map(|s| s.failure.as_ref())
+            .map(|e| anyhow::anyhow!("{e:#}"))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum KickGate {
+    Active,
+    Until(Instant),
+    Revoked,
+}
+
 type OwnerContext = Option<Result<String, &'static str>>;
 
 struct OwnerSlot {
     sender: mpsc::Sender<Envelope>,
     wake: futures::task::AtomicWaker,
+    kick_gate: Mutex<KickGate>,
     context_changed: AtomicBool,
     #[cfg(test)]
     control: OnceLock<Arc<polling::testing::Control>>,
@@ -790,6 +824,7 @@ impl RelayOwner {
 pub(super) struct Shared {
     pool: Arc<CellPool>,
     slots: Box<[OwnerSlot]>,
+    pub(super) coordinator_wake: Arc<AtomicWaker>,
     lifecycle: Mutex<LifecycleState>,
     admission: Arc<AtomicBool>,
     relays: OnceLock<Box<[RelayOwner]>>,
@@ -814,7 +849,12 @@ impl Shared {
             return Err(io::Error::other("XDP capture requires an owner"));
         }
         let pool = CellPool::new(extent, workers, ports, budget)?;
-        let peers = PeerAuthority::new(Arc::clone(&admission), budget)?;
+        let coordinator_wake = Arc::<AtomicWaker>::default();
+        let peers = PeerAuthority::new(
+            Arc::clone(&admission),
+            Arc::clone(&coordinator_wake),
+            budget,
+        )?;
         let mut inboxes = Vec::with_capacity(usize::from(workers));
         let slots = (0..workers)
             .map(|_| {
@@ -823,6 +863,7 @@ impl Shared {
                 OwnerSlot {
                     sender,
                     wake: Default::default(),
+                    kick_gate: Mutex::new(KickGate::Active),
                     context_changed: AtomicBool::new(true),
                     #[cfg(test)]
                     control: OnceLock::new(),
@@ -836,6 +877,7 @@ impl Shared {
                 pool,
                 peers,
                 slots,
+                coordinator_wake,
                 lifecycle: Mutex::new(LifecycleState {
                     owners: (0..workers).map(|_| State::default()).collect(),
                     activated: false,
@@ -964,6 +1006,21 @@ impl Shared {
         })
     }
 
+    fn wake_coordinator(&self) {
+        self.coordinator_wake.wake();
+    }
+
+    pub(super) fn wake_all(&self) {
+        for id in 0..self.slots.len() {
+            self.wake_worker(id);
+        }
+    }
+
+    pub(super) fn arm_primary(&self, cx: &Context<'_>) {
+        self.slots[0].wake.register(cx.waker());
+        self.coordinator_wake.register(cx.waker());
+    }
+
     pub(super) fn wake_worker(&self, worker: usize) {
         self.slots[worker].wake.wake();
     }
@@ -986,7 +1043,6 @@ impl Shared {
         self.closing.load(Ordering::Acquire)
     }
 
-    #[cfg(test)]
     pub(super) fn was_activated(&self) -> bool {
         self.lifecycle.lock().activated
     }
@@ -1034,18 +1090,43 @@ impl Shared {
             return Err(error.into());
         }
         // An RX edge can arrive while admission is closed. Recheck those same rings on open.
-        self.wake_others(0);
+        self.wake_all();
         Ok(())
     }
 
     pub(super) fn begin_close(&self) {
-        self.fence_admission(self.lifecycle.lock(), false);
+        self.fence_admission(self.lifecycle.lock(), KickGate::Active, false);
     }
 
-    fn fence_admission(&self, state: parking_lot::MutexGuard<'_, LifecycleState>, isolate: bool) {
+    fn fence_admission(
+        &self,
+        state: parking_lot::MutexGuard<'_, LifecycleState>,
+        next: KickGate,
+        isolate: bool,
+    ) {
         self.closing.store(true, Ordering::Release);
-        self.admission.store(false, Ordering::Release);
+        self.admission.store(false, Ordering::SeqCst);
         drop(state);
+        // No lifecycle guard nests with a kick. Revocation waits out the actual syscall.
+        match next {
+            KickGate::Active => {}
+            KickGate::Until(_) => {
+                for slot in &self.slots[1..] {
+                    let mut gate = slot.kick_gate.lock();
+                    if matches!(*gate, KickGate::Active) {
+                        *gate = next;
+                    }
+                }
+            }
+            KickGate::Revoked => {
+                for slot in &self.slots {
+                    *slot.kick_gate.lock() = next;
+                }
+            }
+        }
+        failure_step(isolate, "wake fenced coordinator", || {
+            self.wake_coordinator()
+        });
         for slot in &self.slots {
             failure_step(isolate, "wake fenced worker", || slot.wake.wake());
         }
@@ -1057,7 +1138,7 @@ impl Shared {
         for owner in &mut state.owners {
             owner.drain = Drain::Revoked;
         }
-        self.fence_admission(state, std::thread::panicking());
+        self.fence_admission(state, KickGate::Revoked, std::thread::panicking());
     }
 
     pub(super) fn quiesce(&self, deadline: Instant) {
@@ -1067,20 +1148,31 @@ impl Shared {
                 owner.drain = Drain::Until(deadline);
             }
         }
-        self.fence_admission(state, false);
+        self.fence_admission(state, KickGate::Until(deadline), false);
     }
 
-    fn can_kick_outstanding(&self, id: usize) -> bool {
-        let lifecycle = self.lifecycle.lock();
-        let state = &lifecycle.owners[id];
-        state.failure.is_none()
-            && state
-                .drain
-                .deadline()
-                .is_some_and(|deadline| Instant::now() < deadline)
+    fn with_kick_gate(
+        &self,
+        id: usize,
+        allow_active: bool,
+        kick: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let gate = self.slots[id].kick_gate.lock();
+        match *gate {
+            KickGate::Active if allow_active => kick(),
+            KickGate::Until(at) if Instant::now() < at => kick(),
+            _ => Ok(()),
+        }
     }
 
     fn acknowledge_quiescence(&self, id: usize) {
+        {
+            let mut gate = self.slots[id].kick_gate.lock();
+            if !matches!(*gate, KickGate::Until(at) if Instant::now() < at) {
+                return;
+            }
+            *gate = KickGate::Revoked;
+        }
         let mut lifecycle = self.lifecycle.lock();
         let state = &mut lifecycle.owners[id];
         if state.failure.is_none()
@@ -1091,7 +1183,7 @@ impl Shared {
         {
             state.drain = Drain::Quiesced;
             drop(lifecycle);
-            self.wake_worker(0);
+            self.wake_coordinator();
         }
     }
 
@@ -1111,7 +1203,7 @@ impl Shared {
         if self.workers == 1 {
             return Poll::Ready(Ok(()));
         }
-        self.slots[0].wake.register(cx.waker());
+        self.coordinator_wake.register(cx.waker());
         let state = self.lifecycle.lock();
         let mut complete = true;
         for (id, owner) in state.owners.iter().enumerate().skip(1) {
@@ -1140,13 +1232,13 @@ impl Shared {
         for owner in &mut state.owners {
             owner.drain = Drain::Revoked;
         }
-        self.fence_admission(state, true);
+        self.fence_admission(state, KickGate::Revoked, true);
     }
 
     pub(super) fn reject_startup(&self, error: anyhow::Error) {
         let mut state = self.lifecycle.lock();
         state.startup_error.get_or_insert(error);
-        self.fence_admission(state, false);
+        self.fence_admission(state, KickGate::Active, false);
     }
 }
 
@@ -1236,6 +1328,13 @@ pub(super) fn receive_batch<'a>(
             packet(&mut batch, segments, metadata, sink);
         },
     )
+}
+
+#[inline(never)]
+fn linearize<'a>(view: PacketView<'_>, staging: &'a mut [u8]) -> Option<&'a [u8]> {
+    let bytes = staging.get_mut(..view.len())?;
+    view.copy_to(0..view.len(), bytes)?;
+    Some(bytes)
 }
 
 impl Shared {
@@ -1370,6 +1469,36 @@ impl Shared {
         mut driver: Option<&mut PacketDriver>,
         checked: &mut Option<PeerObservation<'a>>,
     ) -> io::Result<PacketReceive> {
+        if driver.is_none() && self.workers == 1 && realm.owners().len() == 1 {
+            let owner = &realm.owners()[0];
+            let packet = if let [packet] = segments {
+                *packet
+            } else {
+                batch.take();
+                let Some(packet) = linearize(view, staging) else {
+                    return Ok(PacketReceive::default());
+                };
+                packet
+            };
+            if matches!(wire::parse_ip(packet), Err(wire::ParseError::Fragment)) {
+                batch.take();
+                return self.endpoint_fragment(
+                    endpoints,
+                    realm.scope(),
+                    packet,
+                    times.0,
+                    path,
+                    None,
+                );
+            }
+            if segments.len() == 1
+                && let Some(report) = self.established(batch, owner, packet, times, path, endpoints)
+            {
+                return Ok(report);
+            }
+            batch.take();
+            return self.receive(endpoints, owner, packet, times.0, times.1, path);
+        }
         let mut check_output = false;
         if let Some(owner) = driver.as_deref_mut()
             && endpoints.can_batch_tcp()
@@ -1437,13 +1566,10 @@ impl Shared {
         }
         let packet = if let [packet] = segments {
             *packet
+        } else if let Some(packet) = linearize(view, staging) {
+            packet
         } else {
-            let bytes = staging
-                .get_mut(..view.len())
-                .ok_or(io::ErrorKind::InvalidData)?;
-            view.copy_to(0..view.len(), bytes)
-                .ok_or(io::ErrorKind::InvalidData)?;
-            bytes
+            return Ok(PacketReceive::default());
         };
         if matches!(wire::parse_ip(packet), Err(wire::ParseError::Fragment)) {
             return self.endpoint_fragment(endpoints, realm.scope(), packet, times.0, path, driver);
@@ -1460,6 +1586,7 @@ impl Shared {
         )
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn handoff_segments(
         &self,
@@ -1498,6 +1625,7 @@ impl Shared {
         Ok(PacketReceive::default())
     }
 
+    #[inline(never)]
     pub(super) fn endpoint_fragment(
         &self,
         endpoints: &PacketEndpoints,
@@ -1565,7 +1693,7 @@ impl Shared {
 
     pub(super) fn ready(&self, worker: usize) {
         self.lifecycle.lock().owners[worker].ready = true;
-        self.wake_worker(0);
+        self.wake_coordinator();
     }
 
     pub(super) fn all_ready(&self, cx: &mut Context<'_>) -> Poll<anyhow::Result<()>> {
@@ -1577,7 +1705,7 @@ impl Shared {
         cx: &mut Context<'_>,
         queues_only: bool,
     ) -> Poll<anyhow::Result<()>> {
-        self.slots[0].wake.register(cx.waker());
+        self.coordinator_wake.register(cx.waker());
         let mut ready = true;
         let mut exited = false;
         let lifecycle = self.lifecycle.lock();
@@ -1600,13 +1728,18 @@ impl Shared {
         }
     }
 
-    pub(super) fn check_failure(&self) -> anyhow::Result<()> {
-        for state in &self.lifecycle.lock().owners {
-            if let Some(error) = &state.failure {
-                return Err(anyhow::anyhow!("{error:#}"));
-            }
+    pub(super) fn poll_worker_failure(&self, cx: &mut Context<'_>) -> Poll<anyhow::Error> {
+        self.coordinator_wake.register(cx.waker());
+        let state = self.lifecycle.lock();
+        if let Some(error) = state.failure() {
+            return Poll::Ready(error);
         }
-        Ok(())
+        if !self.is_closing()
+            && let Some(id) = state.owners.iter().position(|o| o.exited)
+        {
+            return Poll::Ready(anyhow::anyhow!("XDP worker {id} exited before close"));
+        }
+        Poll::Pending
     }
 }
 
@@ -1635,6 +1768,7 @@ struct WorkerDevice {
     index: usize,
     info: Arc<DeviceInfo>,
     capture: GeneralCapture,
+    role: InterfaceRole,
     queues: Vec<Queue>,
     features: Option<FeatureQuery>,
 }
@@ -1654,11 +1788,8 @@ impl WorkerDevice {
                 group.push(Self {
                     index,
                     info: Arc::clone(&device.info),
-                    capture: GeneralCapture {
-                        authority: device.capture.authority,
-                        bypass_mark: device.capture.bypass_mark,
-                        vlan_metadata: device.capture.vlan_metadata,
-                    },
+                    capture: device.capture.clone(),
+                    role: device.role,
                     queues: Vec::with_capacity(count / workers + usize::from(id < count % workers)),
                     features: None,
                 });
@@ -1791,17 +1922,18 @@ pub(super) struct Worker {
 struct WorkerRuntime {
     owner_id: usize,
     shared: Arc<Shared>,
-    placements: Arc<Placements>,
     devices: Vec<WorkerDevice>,
     realms: Vec<Realm>,
     endpoints: PacketEndpoints,
     receiver: mpsc::Receiver<Envelope>,
     staging: Vec<u8>,
-    sampled: Instant,
+    pressure: Pressure,
     closing: bool,
     polling: AdaptivePoll,
     polling_budget: Arc<MemoryBudget>,
     polling_prefix: Result<ContextDigest, &'static str>,
+    tokio_workers: usize,
+    host_realms_present: bool,
     polling_affinity: Option<[u8; libc::CPU_SETSIZE as usize / 8]>,
     context_revision: u64,
     context_recheck: bool,
@@ -1811,6 +1943,8 @@ struct WorkerRuntime {
     rx_device: usize,
     rx_queue: usize,
     tx_realm: usize,
+    tx_class: usize,
+    round_cut_short: bool,
 }
 
 impl Worker {
@@ -1824,14 +1958,10 @@ impl Worker {
         startup: oneshot::Receiver<StartupGrant>,
         polling: AdaptivePoll,
         polling_budget: Arc<MemoryBudget>,
+        tokio_workers: usize,
+        host_realms_present: bool,
         shutdown: Arc<crate::control::ShutdownIntent>,
     ) -> io::Result<Self> {
-        let placements = Arc::clone(
-            shared
-                .placements
-                .get()
-                .expect("published physical placements"),
-        );
         #[cfg(test)]
         assert!(
             shared.slots[owner_id]
@@ -1851,16 +1981,17 @@ impl Worker {
                 let mut worker = WorkerRuntime {
                     owner_id,
                     shared: Arc::clone(&thread_shared),
-                    placements,
                     devices: owned,
                     realms: Vec::new(),
                     endpoints,
                     receiver,
                     staging: vec![0; 65536],
-                    sampled: Instant::now(),
+                    pressure: Pressure::new(Instant::now()),
                     closing: false,
                     polling,
-                    polling_prefix: ContextDigest::platform(&polling_budget),
+                    polling_prefix: Err("context_unavailable"),
+                    tokio_workers,
+                    host_realms_present,
                     polling_budget,
                     polling_affinity: None,
                     context_revision: 0,
@@ -1871,6 +2002,8 @@ impl Worker {
                     rx_device: 0,
                     rx_queue: 0,
                     tx_realm: 0,
+                    tx_class: 0,
+                    round_cut_short: false,
                 };
                 let mut relay_runtime = None;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1907,7 +2040,7 @@ impl Worker {
                 }
                 drop(relay_runtime);
                 thread_shared.lifecycle.lock().owners[owner_id].exited = true;
-                thread_shared.wake_worker(0);
+                thread_shared.wake_coordinator();
                 worker.devices
             });
         let thread = match thread {
@@ -1934,17 +2067,17 @@ impl Worker {
             let mut lifecycle = self.shared.lifecycle.lock();
             if !lifecycle.owners[self.owner_id].stop {
                 lifecycle.owners[self.owner_id].stop = true;
-                self.shared.fence_admission(lifecycle, false);
+                self.shared
+                    .fence_admission(lifecycle, KickGate::Active, false);
             }
         }
         poll_fn(|cx| {
-            self.shared.slots[0].wake.register(cx.waker());
+            self.shared.coordinator_wake.register(cx.waker());
             let lifecycle = self.shared.lifecycle.lock();
-            let state = &lifecycle.owners[self.owner_id];
-            if let Some(error) = &state.failure {
-                return Poll::Ready(Err(anyhow::anyhow!("{error:#}")));
+            if let Some(error) = lifecycle.failure() {
+                return Poll::Ready(Err(error));
             }
-            if state.exited {
+            if lifecycle.owners[self.owner_id].exited {
                 Poll::Ready(Ok(()))
             } else {
                 Poll::Pending
@@ -1976,7 +2109,7 @@ impl Worker {
             for owner in &mut state.owners[1..] {
                 owner.stop = true;
             }
-            shared.fence_admission(state, false);
+            shared.fence_admission(state, KickGate::Active, false);
         }
         let mut failure = None;
         for worker in threads.iter_mut() {
@@ -2017,6 +2150,8 @@ impl Runtime {
                     startup,
                     self.polling.participant(),
                     Arc::clone(&self.polling_budget),
+                    self.tokio_workers,
+                    !self.gateway_maps.host_realms().is_empty(),
                     Arc::clone(shutdown),
                 )
             };
@@ -2113,8 +2248,9 @@ impl Runtime {
         cx: &mut Context<'_>,
         now: Instant,
     ) -> anyhow::Result<usize> {
-        self.workers.slots[0].wake.register(cx.waker());
-        self.workers.check_failure()?;
+        if let Poll::Ready(error) = self.workers.poll_worker_failure(cx) {
+            return Err(error);
+        }
         let mut progress = 0;
         for _ in 0..BATCH {
             let envelope = match self.inbox.poll_recv(cx) {
@@ -2169,7 +2305,7 @@ impl Drop for CoordinatorJoin {
     fn drop(&mut self) {
         if let Some(thread) = self.thread.take() {
             self.shutdown.request();
-            self.admission.store(false, Ordering::Release);
+            self.admission.store(false, Ordering::SeqCst);
             if let Some(completion) = self.completion.take() {
                 self.shared_runtime.spawn(async move {
                     match completion.await {

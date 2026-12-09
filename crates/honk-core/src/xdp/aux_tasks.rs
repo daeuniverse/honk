@@ -180,7 +180,7 @@ impl Runtime {
         }
         let _start = shutdown.lock_capture_start()?;
         ensure!(
-            self.admission.load(Ordering::Acquire),
+            self.admission.load(Ordering::SeqCst),
             "XDP capture closed during auxiliary activation"
         );
         self.endpoints.capture_ready()?;

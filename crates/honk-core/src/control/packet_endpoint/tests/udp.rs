@@ -435,7 +435,7 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
         let (realm, owners) = capture_realm(1280, 1, 1, 1, 1, &budget).unwrap();
         let gate = Arc::new(AtomicBool::new(false));
         realm.install_admission_fence(Arc::clone(&gate)).unwrap();
-        let peers = PeerAuthority::new(Arc::clone(&gate), &budget).unwrap();
+        let peers = PeerAuthority::new(Arc::clone(&gate), Default::default(), &budget).unwrap();
         let (endpoints, mut owner, mut drivers) =
             PacketEndpoints::start_driven(plane, vec![(realm, owners)], 2, None, ScopeId::HOST)
                 .await

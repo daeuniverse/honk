@@ -55,8 +55,7 @@ impl Fixture {
     ) -> (Device, DatagramSender) {
         let scope = driver.owner_scope().clone();
         let src = client(41000);
-        let peer = crate::xdp::worker::PeerAuthority::new(Arc::new(true.into()), &scope.budget())
-            .unwrap()
+        let peer = crate::xdp::worker::PeerAuthority::test_open(&scope.budget())
             .retain(
                 scope.scope(),
                 honk_netstack::ValidatedSource {

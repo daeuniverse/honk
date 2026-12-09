@@ -91,7 +91,7 @@ impl Runtime {
     }
 
     pub(super) fn sample_owner_pressure(&mut self, now: Instant) {
-        if self.pressure.sample(now, self.workers.peer_count()) {
+        if self.pressure.sample(now, 0, || self.workers.peer_count()) {
             self.sample_queues();
             self.polling.event_diagnostics();
         }

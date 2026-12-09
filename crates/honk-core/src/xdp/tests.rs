@@ -264,7 +264,7 @@ pub(super) fn port_geometry() -> honk_xsk::PortBudget {
     .unwrap()
 }
 
-fn member(mtu: u32, queues: Vec<u32>) -> DeviceInfo {
+pub(super) fn member(mtu: u32, queues: Vec<u32>) -> DeviceInfo {
     DeviceInfo {
         name: "member".into(),
         ifindex: 2,
@@ -697,17 +697,21 @@ fn pressure_deadline_ends_after_the_recovery_sample() {
         pressure.next_deadline(),
         Some(start + Duration::from_secs(1))
     );
-    assert!(!pressure.sample(start + Duration::from_secs(1) - Duration::from_nanos(1), 0,));
+    assert!(!pressure.sample(
+        start + Duration::from_secs(1) - Duration::from_nanos(1),
+        0,
+        || 0
+    ));
     assert_eq!(pressure.checked, start);
     assert!(pressure.counters.refused);
-    assert!(pressure.sample(start + Duration::from_secs(1), 0));
-    assert!(!pressure.sample(start + Duration::from_secs(1), 0));
+    assert!(pressure.sample(start + Duration::from_secs(1), 0, || 0));
+    assert!(!pressure.sample(start + Duration::from_secs(1), 0, || 0));
     assert!(pressure.active);
     assert_eq!(
         pressure.next_deadline(),
         Some(start + Duration::from_secs(2))
     );
-    assert!(pressure.sample(start + Duration::from_secs(2), 0));
+    assert!(pressure.sample(start + Duration::from_secs(2), 0, || 0));
     assert!(!pressure.active);
     assert_eq!(pressure.next_deadline(), None);
 }

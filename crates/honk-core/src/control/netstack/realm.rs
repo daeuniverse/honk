@@ -200,8 +200,7 @@ impl PacketScope {
         .unwrap();
         let mut driver = owner.hand_off();
         driver.make_local(1).unwrap();
-        let peer = crate::xdp::worker::PeerAuthority::new(Arc::new(true.into()), &budget)
-            .unwrap()
+        let peer = crate::xdp::worker::PeerAuthority::test_open(&budget)
             .retain(
                 scope.scope(),
                 honk_netstack::ValidatedSource {

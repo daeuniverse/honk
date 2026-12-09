@@ -16,7 +16,7 @@ impl Wake for Reenqueue {
 async fn ready_batch_services_outside_lock_and_preserves_reenqueue() {
     let (scope, owner, mut driver) = super::super::tests::physical();
     let shared = scope.0.local.get().unwrap();
-    let authority = PeerAuthority::new(Arc::new(true.into()), &scope.0.budget).unwrap();
+    let authority = PeerAuthority::test_open(&scope.0.budget);
     let destination = "203.0.113.2:443".parse().unwrap();
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());
@@ -80,7 +80,7 @@ async fn ready_batch_rearms_for_last_waiting_flow() {
     let mut driver = owner.hand_off();
     driver.make_local(1).unwrap();
     let shared = scope.0.local.get().unwrap();
-    let authority = PeerAuthority::new(Arc::new(true.into()), &budget).unwrap();
+    let authority = PeerAuthority::test_open(&budget);
     let destination = "203.0.113.2:443".parse().unwrap();
     let now = Instant::now();
     let mut cx = Context::from_waker(Waker::noop());

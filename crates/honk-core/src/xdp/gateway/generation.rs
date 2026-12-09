@@ -218,8 +218,7 @@ impl GatewayPublisher {
 
     pub(super) fn fail_capture(&self, error: io::Error) -> io::Error {
         // Keep both generations charged until terminal withdrawal has taken the physical links.
-        self.failure.get_or_init(|| Arc::new(error));
-        self.shadow.admission.store(false, Ordering::Release);
+        self.shadow.publish_failure(&self.failure, error);
         self.stop_dns();
         self.capture_error().unwrap()
     }

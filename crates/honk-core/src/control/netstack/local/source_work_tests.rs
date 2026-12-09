@@ -103,7 +103,7 @@ async fn funded_bulk_prefix_keeps_each_original_output_through_independent_retur
     let scope = realm.owners()[0].clone();
     let mut driver = owner.hand_off();
     driver.make_local(1).unwrap();
-    let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
+    let authority = PeerAuthority::test_open(&budget);
     let client = "192.0.2.3:44000".parse().unwrap();
     let dst = "198.51.100.7:443".parse().unwrap();
     let (flow, ack) = accept(&mut driver, &authority, client, dst, now);
@@ -174,7 +174,7 @@ async fn competing_generated_bursts_size_and_rotate_original_flow_owners() {
     let scope = realm.owners()[0].clone();
     let mut driver = owner.hand_off();
     driver.make_local(1).unwrap();
-    let peers = PeerAuthority::new(Arc::new(true.into()), &budget).unwrap();
+    let peers = PeerAuthority::test_open(&budget);
     let mut flows = Vec::new();
     for (client, dst) in [
         ("192.0.2.3:44000", "198.51.100.7:443"),
@@ -247,7 +247,7 @@ async fn cached_output_cell_never_selects_another_clients_path() {
     let scope = realm.owners()[0].clone();
     let mut driver = owner.hand_off();
     driver.make_local(1).unwrap();
-    let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
+    let authority = PeerAuthority::test_open(&budget);
     let mut flows = Vec::new();
     for (client, destination) in [
         ("192.0.2.3:44000", "198.51.100.7:443"),
@@ -306,7 +306,7 @@ async fn eight_active_sources_do_not_probe_a_thousand_idle_peers() {
     driver.make_local(1).unwrap();
     let now = Instant::now();
     let destination = "203.0.113.2:443".parse().unwrap();
-    let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
+    let authority = PeerAuthority::test_open(&budget);
     let mut flow_peers = Vec::new();
     let mut cx = Context::from_waker(Waker::noop());
     for n in 0..1008 {
@@ -411,7 +411,7 @@ async fn udp_validated_during_close_reports_source_without_taking_over() {
     let mut driver = owner.hand_off();
     driver.make_local(1).unwrap();
     let now = Instant::now();
-    let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
+    let authority = PeerAuthority::test_open(&budget);
     let client = "192.0.2.1:45000".parse().unwrap();
     let destination = "203.0.113.2:53".parse().unwrap();
     let mut packet = [0; 128];
@@ -480,7 +480,7 @@ async fn submit_direct_finishes_and_retires_without_duplicate_close_wake() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let (scope, owner, mut driver) = super::tests::physical();
-    let authority = PeerAuthority::new(Arc::new(true.into()), &scope.0.budget).unwrap();
+    let authority = PeerAuthority::test_open(&scope.0.budget);
     let now = Instant::now();
     let client = "192.0.2.1:45000".parse().unwrap();
     let dst = "203.0.113.2:443".parse().unwrap();
@@ -589,7 +589,7 @@ async fn direct_cancel_after_flag_snapshot_prevents_first_upload() {
 
     let (scope, owner, mut driver) = super::tests::physical();
     let budget = &scope.0.budget;
-    let authority = PeerAuthority::new(Arc::new(true.into()), budget).unwrap();
+    let authority = PeerAuthority::test_open(budget);
     let now = Instant::now();
     let client = "192.0.2.1:45000".parse().unwrap();
     let dst = "203.0.113.2:443".parse().unwrap();
@@ -668,7 +668,7 @@ async fn busy_submit_and_withdrawn_attach_return_their_original_sockets() {
 
     let (scope, owner, mut driver) = super::tests::physical();
     let budget = &scope.0.budget;
-    let authority = PeerAuthority::new(Arc::new(true.into()), budget).unwrap();
+    let authority = PeerAuthority::test_open(budget);
     let now = Instant::now();
     let client = "192.0.2.1:45000".parse().unwrap();
     let dst = "203.0.113.2:443".parse().unwrap();
@@ -718,7 +718,7 @@ async fn shutdown_during_open_turn_refuses_queued_direct_and_remote_attaches() {
         for post_rx in [false, true] {
             let (scope, owner, mut driver) = super::tests::physical();
             let budget = &scope.0.budget;
-            let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), budget).unwrap();
+            let authority = PeerAuthority::test_open(budget);
             let now = Instant::now();
             let dst = "203.0.113.2:443".parse().unwrap();
             let clients = ["192.0.2.1:45000", "192.0.2.2:45000"].map(|s| s.parse().unwrap());
@@ -791,7 +791,7 @@ async fn failed_worker_wakes_live_apps_without_returning_device_debt() {
     let mut driver = owner.hand_off();
     driver.make_local(1).unwrap();
     let now = Instant::now();
-    let authority = PeerAuthority::new(Arc::new(AtomicBool::new(true)), &budget).unwrap();
+    let authority = PeerAuthority::test_open(&budget);
     let client = "192.0.2.1:45000".parse().unwrap();
     let destination = "203.0.113.2:443".parse().unwrap();
     let (mut flow, ack) = accept(&mut driver, &authority, client, destination, now);
