@@ -52,7 +52,7 @@ impl HostLinkChange {
 }
 
 impl AuxLinkInfo {
-    fn from_link(link: &Link) -> io::Result<Self> {
+    pub(super) fn from_link(link: &Link) -> io::Result<Self> {
         if link.arphrd == libc::ARPHRD_ETHER {
             return Err(unsupported(
                 "configure Ethernet as lan or wan instead of l3_lan",
@@ -760,7 +760,7 @@ impl Link {
 }
 
 impl Snapshot {
-    fn aux_link(&self, name: InterfaceName) -> io::Result<Option<&Link>> {
+    pub(super) fn aux_link(&self, name: InterfaceName) -> io::Result<Option<&Link>> {
         let mut named = self.links.iter().filter(|link| link.name == Some(name));
         let Some(link) = named.next() else {
             return Ok(None);
@@ -888,7 +888,7 @@ impl Snapshot {
         Ok(())
     }
 
-    fn check_aux_defaults(&self, index: u32) -> io::Result<()> {
+    pub(super) fn check_aux_defaults(&self, index: u32) -> io::Result<()> {
         for route in self.routes.iter().filter(|route| route.is_ip_default()) {
             if self.route_uses(route, index)? {
                 return Err(unsupported("default route traverses l3_lan"));

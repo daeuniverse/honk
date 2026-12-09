@@ -27,6 +27,42 @@ fn link_name(link: &Link) -> io::Result<String> {
         .map_err(|_| malformed("invalid capture link name"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LanSpec<'a> {
+    pub name: &'a str,
+    pub optional: bool,
+}
+
+#[derive(Debug)]
+pub struct L3Lan<'a> {
+    pub spec: LanSpec<'a>,
+    /// None means waiting for the link; a present link can be administratively down.
+    pub initial: Option<AuxLinkInfo>,
+}
+
+#[derive(Debug)]
+pub struct CapturePartition<'a> {
+    pub physical_lan: Vec<CaptureRealm>,
+    pub physical_wan: Vec<CaptureRealm>,
+    pub l3_lan: Vec<L3Lan<'a>>,
+}
+
+#[derive(Debug)]
+pub struct CaptureIssue<'a> {
+    pub device: &'a str,
+    pub reason: io::Error,
+}
+
+pub type CaptureAdmission<'a> = Result<CapturePartition<'a>, Vec<CaptureIssue<'a>>>;
+
+/// Only a complete dump can admit or refuse individual interfaces.
+pub fn partition_capture<'a>(
+    lan: &[LanSpec<'a>],
+    wan: &'a [String],
+) -> io::Result<CaptureAdmission<'a>> {
+    with_capture_snapshot(|snapshot| Ok(partition_snapshot(snapshot, lan, wan)))
+}
+
 pub fn capture_layout(names: &[String]) -> io::Result<Vec<CaptureRealm>> {
     if names.len() > 16 {
         return Err(unsupported("capture exceeds 16 configured roots"));
@@ -34,10 +70,15 @@ pub fn capture_layout(names: &[String]) -> io::Result<Vec<CaptureRealm>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    with_capture_snapshot(|snapshot| {
-        snapshot.links.sort_unstable_by_key(|link| link.index);
-        capture_layout_snapshot(snapshot, names)
-    })
+    partition_capture(&[], names)?
+        .map(|layout| layout.physical_wan)
+        .map_err(|issues| {
+            issues
+                .into_iter()
+                .next()
+                .expect("rejected capture has an issue")
+                .reason
+        })
 }
 
 pub fn check_gateway_defaults(captured: &[u32]) -> io::Result<()> {
@@ -54,134 +95,215 @@ fn with_capture_snapshot<T>(
     })
 }
 
-fn capture_layout_snapshot(snapshot: &Snapshot, names: &[String]) -> io::Result<Vec<CaptureRealm>> {
-    let veth_kind = interface_name(b"veth")?;
-    let mut realms = Vec::new();
-    let mut captured = Vec::new();
-    for name in names {
-        let key = interface_name(name.as_bytes())?;
-        let root = snapshot
-            .links
-            .iter()
-            .find(|link| link.name == Some(key))
-            .ok_or_else(|| unsupported("configured capture link is absent"))?;
-        if root.master != 0 || root.arphrd != 1 {
-            return Err(unsupported("capture root is not independent Ethernet"));
-        }
-        let members: Vec<_> = if root.kind == Some(interface_name(b"bond")?) {
-            if root
-                .bond
-                .is_none_or(|(mode, hash)| mode != 4 || !matches!(hash, 0..=4))
-            {
-                return Err(unsupported(
-                    "bond capture requires 802.3ad and a supported transmit hash policy",
-                ));
-            }
-            snapshot
-                .links
-                .iter()
-                .filter(|link| link.master == root.index)
-                .collect()
-        } else {
-            if root.kind.is_some() && root.kind != Some(interface_name(b"veth")?) {
-                return Err(unsupported("unsupported capture root kind"));
-            }
-            vec![root]
-        };
-        if members.is_empty() || members.len() > 64 {
-            return Err(unsupported(
-                "bond has no admitted members or exceeds 64 members",
-            ));
-        }
-        for member in &members {
-            if member.arphrd != 1
-                || (member.kind.is_some() && member.kind != Some(interface_name(b"veth")?))
-            {
-                return Err(unsupported("bond member is not physical Ethernet or veth"));
-            }
-            if captured.contains(&member.index) {
-                return Err(unsupported("capture roots overlap"));
-            }
-            captured.push(member.index);
-        }
-        if realms.len() == 64 {
-            return Err(unsupported("capture exceeds 64 logical realms"));
-        }
-        let member_names: Vec<_> = members
-            .iter()
-            .map(|link| link_name(link))
-            .collect::<io::Result<_>>()?;
-        let start = realms.len();
-        realms.push(CaptureRealm {
-            realm_id: (realms.len() + 1) as u32,
-            name: name.clone(),
-            logical_ifindex: root.index,
-            root_ifindex: root.index,
-            mtu: root.mtu.ok_or_else(|| malformed("missing capture MTU"))?,
-            mac: root.mac,
-            vlan_count: 0,
-            tpid: [0; 2],
-            vid: [0; 2],
-            members: member_names.clone(),
+fn partition_snapshot<'a>(
+    snapshot: &mut Snapshot,
+    lan: &[LanSpec<'a>],
+    wan: &'a [String],
+) -> CaptureAdmission<'a> {
+    snapshot.links.sort_unstable_by_key(|link| link.index);
+    let named = |name: &str| snapshot.aux_link(interface_name(name.as_bytes())?);
+    let absent = || unsupported("configured capture link is absent");
+    let mut l3_lan = Vec::new();
+    let mut roots = Vec::new();
+    for &spec in lan {
+        let physical = named(spec.name).and_then(|link| {
+            let initial = match link {
+                Some(link) if spec.optional && link.arphrd == libc::ARPHRD_ETHER => {
+                    return Err(unsupported(
+                        "Ethernet capture does not support optional '?'",
+                    ));
+                }
+                Some(link) if link.arphrd == libc::ARPHRD_ETHER => return Ok(Some(link)),
+                Some(link) => {
+                    let info = AuxLinkInfo::from_link(link)?;
+                    snapshot.check_aux_defaults(info.ifindex)?;
+                    Some(info)
+                }
+                None if spec.optional => None,
+                None => return Err(absent()),
+            };
+            l3_lan.push(L3Lan { spec, initial });
+            Ok(None)
         });
-        let mut cursor = start;
-        while cursor < realms.len() {
-            let parent = realms[cursor].clone();
-            for link in snapshot.links.iter().filter(|link| {
-                link.parent == parent.logical_ifindex
-                    && link.index != parent.logical_ifindex
-                    && link.kind != Some(veth_kind)
-            }) {
-                if link.master != 0 || parent.vlan_count == 2 || link.vlan.is_none() {
-                    return Err(unsupported("unsupported capture upper or VLAN depth"));
-                }
-                if realms
-                    .iter()
-                    .any(|realm| realm.logical_ifindex == link.index)
-                {
-                    return Err(unsupported("cyclic or overlapping capture upper"));
-                }
-                if realms.len() == 64 {
-                    return Err(unsupported("capture exceeds 64 logical realms"));
-                }
-                let (protocol, id) = link
-                    .vlan
-                    .ok_or_else(|| unsupported("invalid capture VLAN"))?;
-                let mut realm = CaptureRealm {
-                    realm_id: (realms.len() + 1) as u32,
-                    name: link_name(link)?,
-                    logical_ifindex: link.index,
-                    root_ifindex: root.index,
-                    mtu: parent
-                        .mtu
-                        .min(link.mtu.ok_or_else(|| malformed("missing VLAN MTU"))?),
-                    mac: link.mac,
-                    vlan_count: parent.vlan_count + 1,
-                    tpid: parent.tpid,
-                    vid: parent.vid,
-                    members: member_names.clone(),
-                };
-                realm.tpid[parent.vlan_count as usize] = protocol;
-                realm.vid[parent.vlan_count as usize] = id;
-                realms.push(realm);
-            }
-            cursor += 1;
+        if let Some(root) = physical.transpose() {
+            roots.push((spec.name, root));
         }
     }
+    let lan_end = roots.len();
+    roots.extend(wan.iter().map(|name| {
+        (
+            name.as_str(),
+            named(name).and_then(|link| link.ok_or_else(absent)),
+        )
+    }));
+
+    let mut realms = Vec::new();
+    let mut captured = Vec::new();
+    let mut lan_realms = 0;
+    let mut admitted = 0;
+    for (port, (name, result)) in roots.iter_mut().enumerate() {
+        let Ok(root) = *result else { continue };
+        let start = realms.len();
+        let members = captured.len();
+        let layout = if admitted == 16 {
+            Err(unsupported("capture exceeds 16 configured roots"))
+        } else {
+            capture_layout_snapshot(snapshot, name, root, port, &mut realms, &mut captured)
+        };
+        match layout {
+            Ok(()) => {
+                admitted += 1;
+                if port < lan_end {
+                    lan_realms = realms.len();
+                }
+            }
+            Err(reason) => {
+                realms.truncate(start);
+                captured.truncate(members);
+                *result = Err(reason);
+            }
+        }
+    }
+    let veth = interface_name(b"veth").ok();
     for link in &snapshot.links {
-        if captured.contains(&link.parent)
-            && link.index != link.parent
-            && link.kind != Some(veth_kind)
+        if link.index != link.parent
+            && link.kind != veth
+            && let Some(&(_, port)) = captured.iter().find(|(index, _)| *index == link.parent)
             && !realms
                 .iter()
                 .any(|realm| realm.logical_ifindex == link.index)
         {
-            return Err(unsupported(
+            roots[port].1 = Err(unsupported(
                 "physical capture member has an unadmitted upper",
             ));
         }
     }
-    if realms
+    let issues: Vec<_> = roots
+        .into_iter()
+        .filter_map(|(device, result)| result.err().map(|reason| CaptureIssue { device, reason }))
+        .collect();
+    if !issues.is_empty() {
+        return Err(issues);
+    }
+    let physical_wan = if lan_realms == 0 {
+        std::mem::take(&mut realms)
+    } else {
+        realms.split_off(lan_realms)
+    };
+    Ok(CapturePartition {
+        physical_lan: realms,
+        physical_wan,
+        l3_lan,
+    })
+}
+
+fn capture_layout_snapshot(
+    snapshot: &Snapshot,
+    name: &str,
+    root: &Link,
+    port: usize,
+    realms: &mut Vec<CaptureRealm>,
+    captured: &mut Vec<(u32, usize)>,
+) -> io::Result<()> {
+    let veth = Some(interface_name(b"veth")?);
+    if root.master != 0 || root.arphrd != libc::ARPHRD_ETHER || root.loopback {
+        return Err(unsupported("capture root is not independent Ethernet"));
+    }
+    let members: Vec<_> = if root.kind == Some(interface_name(b"bond")?) {
+        if root
+            .bond
+            .is_none_or(|(mode, hash)| mode != 4 || !matches!(hash, 0..=4))
+        {
+            return Err(unsupported(
+                "bond capture requires 802.3ad and a supported transmit hash policy",
+            ));
+        }
+        snapshot
+            .links
+            .iter()
+            .filter(|link| link.master == root.index)
+            .collect()
+    } else {
+        if root.kind.is_some() && root.kind != veth {
+            return Err(unsupported("unsupported capture root kind"));
+        }
+        vec![root]
+    };
+    if members.is_empty() || members.len() > 64 {
+        return Err(unsupported(
+            "bond has no admitted members or exceeds 64 members",
+        ));
+    }
+    let mut member_names = Vec::with_capacity(members.len());
+    for member in members {
+        if member.arphrd != libc::ARPHRD_ETHER || (member.kind.is_some() && member.kind != veth) {
+            return Err(unsupported("bond member is not physical Ethernet or veth"));
+        }
+        if captured.iter().any(|(index, _)| *index == member.index) {
+            return Err(unsupported("capture roots overlap"));
+        }
+        captured.push((member.index, port));
+        member_names.push(link_name(member)?);
+    }
+    if realms.len() == 64 {
+        return Err(unsupported("capture exceeds 64 logical realms"));
+    }
+    let start = realms.len();
+    realms.push(CaptureRealm {
+        realm_id: (start + 1) as u32,
+        name: name.to_owned(),
+        logical_ifindex: root.index,
+        root_ifindex: root.index,
+        mtu: root.mtu.ok_or_else(|| malformed("missing capture MTU"))?,
+        mac: root.mac,
+        vlan_count: 0,
+        tpid: [0; 2],
+        vid: [0; 2],
+        members: member_names,
+    });
+    let mut cursor = start;
+    while cursor < realms.len() {
+        let parent_index = realms[cursor].logical_ifindex;
+        for link in snapshot.links.iter().filter(|link| {
+            link.parent == parent_index && link.index != parent_index && link.kind != veth
+        }) {
+            let parent = &realms[cursor];
+            let Some((protocol, id)) = link
+                .vlan
+                .filter(|_| link.master == 0 && parent.vlan_count < 2)
+            else {
+                return Err(unsupported("unsupported capture upper or VLAN depth"));
+            };
+            if realms
+                .iter()
+                .any(|realm| realm.logical_ifindex == link.index)
+            {
+                return Err(unsupported("cyclic or overlapping capture upper"));
+            }
+            if realms.len() == 64 {
+                return Err(unsupported("capture exceeds 64 logical realms"));
+            }
+            let mut realm = CaptureRealm {
+                realm_id: (realms.len() + 1) as u32,
+                name: link_name(link)?,
+                logical_ifindex: link.index,
+                root_ifindex: root.index,
+                mtu: parent
+                    .mtu
+                    .min(link.mtu.ok_or_else(|| malformed("missing VLAN MTU"))?),
+                mac: link.mac,
+                vlan_count: parent.vlan_count + 1,
+                tpid: parent.tpid,
+                vid: parent.vid,
+                members: parent.members.clone(),
+            };
+            realm.tpid[parent.vlan_count as usize] = protocol;
+            realm.vid[parent.vlan_count as usize] = id;
+            realms.push(realm);
+        }
+        cursor += 1;
+    }
+    if realms[start..]
         .iter()
         .any(|realm| realm.mtu < 1280 || realm.mac == [0; 6] || realm.mac[0] & 1 != 0)
     {
@@ -189,7 +311,7 @@ fn capture_layout_snapshot(snapshot: &Snapshot, names: &[String]) -> io::Result<
             "capture realm requires unicast MAC and MTU >=1280",
         ));
     }
-    Ok(realms)
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,6 +627,219 @@ mod tests {
     };
     use super::*;
 
+    fn lan(name: &str, optional: bool) -> LanSpec<'_> {
+        LanSpec { name, optional }
+    }
+
+    fn named_link<'a>(
+        snapshot: &'a mut Snapshot,
+        name: &str,
+        arphrd: u16,
+        kind: Option<&str>,
+    ) -> &'a mut Link {
+        let index = snapshot.links.len() as u32 + 1;
+        let mut body = capture_link_body(index, 1500, 1);
+        attribute(&mut body, 3, format!("{name}\0").as_bytes());
+        snapshot.push(libc::RTM_NEWLINK, &body).unwrap();
+        let link = snapshot.links.last_mut().unwrap();
+        link.arphrd = arphrd;
+        link.kind = kind.map(|k| interface_name(k.as_bytes()).unwrap());
+        link
+    }
+
+    #[test]
+    fn optional_ethernet_is_refused_before_physical_layout() {
+        let mut s = Snapshot::default();
+        named_link(&mut s, "eth1", libc::ARPHRD_ETHER, Some("veth"));
+        named_link(&mut s, "br0", libc::ARPHRD_ETHER, Some("bridge"));
+        let waiting = lan("wg0", true);
+        let admitted = partition_snapshot(&mut s, &[lan("eth1", false), waiting], &[]).unwrap();
+        assert_eq!(admitted.physical_lan.len(), 1);
+        assert_eq!(admitted.physical_lan[0].members, ["eth1"]);
+        assert!(admitted.physical_wan.is_empty());
+        assert_eq!(admitted.l3_lan.len(), 1);
+        assert_eq!(admitted.l3_lan[0].spec, waiting);
+        assert_eq!(admitted.l3_lan[0].initial, None);
+
+        let issues = partition_snapshot(
+            &mut s,
+            &[
+                lan("eth1", true),
+                lan("br0", false),
+                lan("absent", false),
+                waiting,
+            ],
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(
+            issues.iter().map(|i| i.device).collect::<Vec<_>>(),
+            ["eth1", "br0", "absent"]
+        );
+        assert!(issues[0].reason.to_string().contains("optional"));
+        assert!(issues[1].reason.to_string().contains("root kind"));
+        assert!(issues[2].reason.to_string().contains("absent"));
+    }
+
+    #[test]
+    fn bare_ip_preserves_presence_and_role_in_declaration_order() {
+        let mut s = Snapshot::default();
+        named_link(&mut s, "wan", libc::ARPHRD_ETHER, None);
+        named_link(&mut s, "up", libc::ARPHRD_NONE, Some("wireguard"));
+        named_link(&mut s, "down", libc::ARPHRD_NONE, Some("tun")).flags = 0;
+        named_link(&mut s, "eth1", libc::ARPHRD_ETHER, None);
+        named_link(&mut s, "eth2", libc::ARPHRD_ETHER, Some("veth"));
+        let wan = [String::from("wan")];
+        for optional in [true, false] {
+            let ports = [
+                lan("eth2", false),
+                lan("down", optional),
+                lan("eth1", false),
+                lan("up", optional),
+            ];
+            let layout = partition_snapshot(&mut s, &ports, &wan).unwrap();
+            let order = |realm: &CaptureRealm| (realm.realm_id, realm.logical_ifindex);
+            assert_eq!(
+                layout.physical_lan.iter().map(order).collect::<Vec<_>>(),
+                [(1, 5), (2, 4)]
+            );
+            assert_eq!(
+                layout.physical_wan.iter().map(order).collect::<Vec<_>>(),
+                [(3, 1)]
+            );
+            let initial: Vec<_> = layout
+                .l3_lan
+                .iter()
+                .map(|l| {
+                    let info = l.initial.unwrap();
+                    (l.spec, info.ifindex, info.up)
+                })
+                .collect();
+            assert_eq!(initial, [(ports[1], 3, false), (ports[3], 2, true)]);
+        }
+    }
+
+    #[test]
+    fn unsupported_ports_are_reported_independently_for_lan_and_wan() {
+        let mut s = Snapshot::default();
+        let l2 = [
+            "vlan", "bridge", "macvlan", "ipvlan", "dummy", "team", "gretap", "erspan",
+        ];
+        for kind in l2 {
+            named_link(&mut s, kind, libc::ARPHRD_ETHER, Some(kind));
+        }
+        named_link(&mut s, "member", libc::ARPHRD_ETHER, None).master = 99;
+        named_link(&mut s, "bond", libc::ARPHRD_ETHER, Some("bond")).bond = Some((1, 0));
+        for (name, arphrd) in [
+            ("ppp", libc::ARPHRD_PPP),
+            ("gre", libc::ARPHRD_IPGRE),
+            ("ip6gre", 823),
+            ("lo", libc::ARPHRD_LOOPBACK),
+            ("rawip", ARPHRD_RAWIP),
+        ] {
+            named_link(&mut s, name, arphrd, None);
+        }
+        named_link(&mut s, "local", libc::ARPHRD_NONE, None).loopback = true;
+        named_link(&mut s, "mac", libc::ARPHRD_NONE, None).has_hardware_address = true;
+        named_link(&mut s, "small", libc::ARPHRD_NONE, None).mtu = Some(1279);
+        named_link(&mut s, "big", libc::ARPHRD_NONE, None).big_tcp = true;
+        let invalid: Vec<_> = l2
+            .into_iter()
+            .chain([
+                "member", "bond", "ppp", "gre", "ip6gre", "lo", "rawip", "local", "mac", "small",
+                "big",
+            ])
+            .collect();
+        for optional in [false, true] {
+            let ports: Vec<_> = invalid.iter().map(|name| lan(name, optional)).collect();
+            let issues = partition_snapshot(&mut s, &ports, &[]).unwrap_err();
+            assert_eq!(issues.iter().map(|i| i.device).collect::<Vec<_>>(), invalid);
+            if optional {
+                assert!(
+                    issues[..l2.len() + 2]
+                        .iter()
+                        .all(|i| i.reason.to_string().contains("optional"))
+                );
+            }
+        }
+        named_link(&mut s, "wg", libc::ARPHRD_NONE, None);
+        let wan: Vec<_> = invalid
+            .into_iter()
+            .chain(["wg", "missing"])
+            .map(String::from)
+            .collect();
+        let issues = partition_snapshot(&mut s, &[], &wan).unwrap_err();
+        assert_eq!(issues.iter().map(|i| i.device).collect::<Vec<_>>(), wan);
+    }
+
+    #[test]
+    fn failed_roots_do_not_hide_later_member_upper_or_geometry_errors() {
+        let mut s = Snapshot::default();
+        let bond = named_link(&mut s, "bond", libc::ARPHRD_ETHER, Some("bond"));
+        bond.bond = Some((4, 2));
+        let root = bond.index;
+        let member = named_link(&mut s, "member", libc::ARPHRD_ETHER, None);
+        member.master = root;
+        let lower = member.index;
+        named_link(&mut s, "upper", libc::ARPHRD_ETHER, Some("vlan")).parent = lower;
+        named_link(&mut s, "small", libc::ARPHRD_ETHER, None).mtu = Some(1279);
+        let aux = named_link(&mut s, "wg", libc::ARPHRD_NONE, None).index;
+        s.routes.push(xdp_route(2, 254, aux, true, 1));
+        let issues = partition_snapshot(
+            &mut s,
+            &[lan("bond", false), lan("small", false), lan("wg", false)],
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(
+            issues.iter().map(|i| i.device).collect::<Vec<_>>(),
+            ["bond", "small", "wg"]
+        );
+        assert!(issues[0].reason.to_string().contains("unadmitted upper"));
+        assert!(issues[1].reason.to_string().contains("MTU"));
+        assert!(issues[2].reason.to_string().contains("default route"));
+    }
+
+    #[test]
+    fn eighth_dump_partitions_only_the_completed_snapshot() {
+        use super::super::tests::dump_message;
+
+        let mut attempts = 0;
+        let layout = with_topology_dump_socket(
+            None,
+            Instant::now() + DUMP_TIMEOUT,
+            &mut [],
+            || Ok((std::fs::File::open("/dev/null")?.into(), 42)),
+            |_| {
+                attempts += 1;
+                let mut s = Snapshot::default();
+                let mut body = capture_link_body(attempts, 1500, 1);
+                let interrupted = attempts < 8;
+                attribute(&mut body, 3, if interrupted { b"wg0\0" } else { b"eth1\0" });
+                let mut bytes = dump_message(1, libc::RTM_NEWLINK, 2, &body);
+                bytes.extend(dump_message(
+                    1,
+                    3,
+                    if interrupted { NLM_F_DUMP_INTR } else { 0 },
+                    &[],
+                ));
+                dump_datagram(&bytes, 1, libc::RTM_GETLINK, |kind, body| {
+                    s.push(kind, body)
+                })?;
+                Ok(partition_snapshot(
+                    &mut s,
+                    &[lan("eth1", false), lan("wg0", true)],
+                    &[],
+                ))
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(attempts, 8);
+        assert_eq!(layout.physical_lan[0].logical_ifindex, 8);
+        assert_eq!(layout.l3_lan[0].initial, None);
+    }
+
     #[test]
     fn numbered_bond_members_share_logical_vlan_realms() {
         let mut snapshot = topology();
@@ -524,7 +859,11 @@ mod tests {
             attribute(&mut member, 10, &10u32.to_ne_bytes());
             snapshot.push(16, &member).unwrap();
         }
-        assert!(capture_layout_snapshot(&snapshot, &["bond0".into(), "bond0".into()]).is_err());
+        let wan = [String::from("bond0")];
+        let optional = partition_snapshot(&mut snapshot, &[lan("bond0", true)], &[]).unwrap_err();
+        assert!(optional[0].reason.to_string().contains("optional"));
+        let issues = partition_snapshot(&mut snapshot, &[lan("bond0", false)], &wan).unwrap_err();
+        assert_eq!(issues[0].reason.to_string(), "capture roots overlap");
         let mut vlan = capture_link_body(13, 1400, 1);
         attribute(&mut vlan, 3, b"bond0.7\0");
         attribute(&mut vlan, 5, &10u32.to_ne_bytes());
@@ -536,7 +875,17 @@ mod tests {
         attribute(&mut vlan, 18, &vlan_info);
         snapshot.push(16, &vlan).unwrap();
         snapshot.addresses.push(xdp_address(2, 10));
-        let realms = capture_layout_snapshot(&snapshot, &["bond0".into()]).unwrap();
+        let member = partition_snapshot(
+            &mut snapshot,
+            &[lan("bond0", false), lan("member1", false)],
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(member.len(), 1);
+        assert_eq!(member[0].device, "member1");
+        let realms = partition_snapshot(&mut snapshot, &[], &["bond0".into()])
+            .unwrap()
+            .physical_wan;
         assert_eq!(realms.len(), 2);
         assert_eq!(realms[0].logical_ifindex, 10);
         assert_eq!(realms[0].root_ifindex, 10);
@@ -553,7 +902,7 @@ mod tests {
             .find(|link| link.index == 10)
             .unwrap()
             .bond = Some((4, 5));
-        assert!(capture_layout_snapshot(&snapshot, &["bond0".into()]).is_err());
+        assert!(partition_snapshot(&mut snapshot, &[], &["bond0".into()]).is_err());
     }
 
     #[test]
