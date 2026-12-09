@@ -226,15 +226,13 @@ impl ValidatedConfig {
 mod tests {
     use super::*;
     use crate::tun::admission::validate_embedded_tun_config as validate;
-    use honk_config::{datapath::Backend, diagnostic::DiagnosticSources};
+    use honk_config::{datapath::DatapathConfig, diagnostic::DiagnosticSources};
 
     fn config() -> Config {
         honk_config::parser::parse_dae_config(
             r#"
         global { nfqueue_enable: false }
-        datapath { backend: tun
-            direct: endpoint
-            tun { name: honk0
+        datapath { tun { name: honk0
                 address4: 198.18.0.1/32
                 table: 202
                 rule_priority: 10000
@@ -275,24 +273,21 @@ mod tests {
             assert_eq!(e.diagnostic.setting.to_string(), path);
             assert!(e.diagnostic.source.same_source(&source));
         };
-        for backend in [Backend::Tc, Backend::Xdp] {
+        for backend in [
+            DatapathConfig::Tc(Default::default()),
+            DatapathConfig::Xdp(Default::default()),
+        ] {
             let mut c = config();
-            c.datapath.as_mut().unwrap().backend = backend;
-            rejected(&c, "datapath.backend");
+            c.datapath = Some(backend);
+            rejected(&c, "datapath");
         }
         for queues in [0, 2, 8] {
             let mut c = config();
-            c.datapath.as_mut().unwrap().tun.as_mut().unwrap().queues = queues;
+            c.datapath.as_mut().unwrap().tun_mut().unwrap().queues = queues;
             rejected(&c, "datapath.tun.queues");
         }
         let mut c = config();
-        c.datapath
-            .as_mut()
-            .unwrap()
-            .tun
-            .as_mut()
-            .unwrap()
-            .host_facts = true;
+        c.datapath.as_mut().unwrap().tun_mut().unwrap().host_facts = true;
         rejected(&c, "datapath.tun.host_facts");
         let mut c = config();
         c.global.nfqueue_enable = true;

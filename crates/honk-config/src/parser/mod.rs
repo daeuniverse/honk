@@ -677,7 +677,9 @@ fn parse_documents(
             Some(Root::Global) => config.global = parse_global_section(segments, diagnostics)?,
             Some(Root::Dns) => config.dns = dns::parse_section(segments, diagnostics)?,
             Some(Root::Routing) => config.routing = routing::parse_section(segments, diagnostics)?,
-            Some(Root::Datapath) => config.datapath = Some(datapath::parse_section(segments)?),
+            Some(Root::Datapath) => {
+                config.datapath = Some(datapath::parse_section(segments, diagnostics)?)
+            }
             Some(Root::Node) => config.nodes = parse_node_section(segments, diagnostics)?,
             Some(Root::Group) => {}
             Some(Root::Subscription) => {
@@ -694,7 +696,11 @@ fn parse_documents(
         }
     }
     assets::apply(assets, &mut config)?;
-    config.apply_legacy_nfqueue(canonical_nfqueue_present);
+    config.normalize_nfqueue(
+        canonical_nfqueue_present,
+        &documents[0].source().reference(),
+        diagnostics.output,
+    );
 
     if let Some((_, segments)) = sections.iter().find(|(name, _)| *name == "group") {
         config.groups =

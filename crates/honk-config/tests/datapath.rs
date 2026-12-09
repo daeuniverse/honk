@@ -1,117 +1,101 @@
 use honk_config::{
     Config,
-    datapath::{Backend, DirectProfile, InterfaceRole, XskMode},
+    datapath::{DatapathConfig, XskMode},
+    parser::parse_dae_config,
 };
+use serde_json::json;
+
+fn xdp_source(settings: &str) -> String {
+    format!("datapath {{ xdp {{\n{settings}\n}} }}")
+}
+fn xdp(settings: &str) -> DatapathConfig {
+    parse_dae_config(&xdp_source(settings))
+        .unwrap()
+        .datapath
+        .unwrap()
+}
 
 #[test]
 fn explicit_xdp_profile_and_zone_survive_both_adapters() {
-    let config = honk_config::parser::parse_dae_config(
-        r#"
-        datapath {
-            backend: xdp
-            direct: endpoint
-            interface {
-                lan0: lan
-                wan0: wan
-            }
-        }
-        routing { fallback: direct }
-    "#,
-    )
-    .unwrap();
-    let datapath = config.datapath.as_ref().unwrap();
-    assert_eq!(datapath.backend, Backend::Xdp);
-    assert_eq!(datapath.direct, Some(DirectProfile::Endpoint));
-    assert_eq!(datapath.interfaces[0].role, InterfaceRole::Lan);
-    assert_eq!(datapath.interfaces[1].role, InterfaceRole::Wan);
-    let decoded: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-    assert_eq!(decoded.datapath, config.datapath);
-    assert!(Config::default().datapath.is_none());
+    let config = parse_dae_config(&xdp_source("lan: lan0, 'wg0'?\nwan: wan0")).unwrap();
+    let encoded = serde_json::to_value(&config).unwrap();
+    assert_eq!(
+        encoded["datapath"],
+        json!({"xdp":{"lan":["lan0","wg0?"],"wan":["wan0"],"host":[]}})
+    );
+    assert_eq!(
+        serde_json::from_value::<Config>(encoded).unwrap().datapath,
+        config.datapath
+    );
+    assert_eq!(Config::default().datapath, None);
+    for src in [
+        "datapath {}",
+        "datapath { tc {} }",
+        "datapath { tc {} }\ndatapath {}",
+    ] {
+        assert!(matches!(
+            parse_dae_config(src).unwrap().datapath,
+            Some(DatapathConfig::Tc(_))
+        ));
+    }
 }
 
 #[test]
 fn bond_interface_with_auto_round_trips_and_requires_restart() {
-    let source = "datapath {\n backend: xdp\n direct: endpoint\n xsk_mode: auto\n interface { bond0: lan }\n}";
-    let config = honk_config::parser::parse_dae_config(source).unwrap();
-    let datapath = config.datapath.as_ref().unwrap();
-    assert_eq!(datapath.effective_xsk_mode(), XskMode::Auto);
-    assert_eq!(datapath.interfaces[0].name, "bond0");
-    let decoded: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
-    assert_eq!(decoded.datapath, config.datapath);
-    let mut changed = datapath.clone();
-    changed.xsk_mode = Some(XskMode::ZeroCopy);
-    assert!(!datapath.same_device_setup(&changed));
+    let active = xdp("lan: bond0\nxsk: auto");
+    let fields = active.xdp().unwrap();
+    assert_eq!(fields.effective_xsk(), XskMode::Auto);
+    assert_eq!(fields.lan[0].name, "bond0");
+    assert_eq!(
+        serde_json::from_value::<DatapathConfig>(serde_json::to_value(&active).unwrap()).unwrap(),
+        active
+    );
+    assert!(!active.same_device_setup(&xdp("lan: bond0\nxsk: zerocopy")));
 }
 
 #[test]
 fn dns_projection_is_strict_and_compares_effective_restart_identity() {
-    use honk_config::parser::parse_dae_config;
-    for (settings, supported) in [
-        (
-            "backend: xdp\ndirect: endpoint\ninterface { lan0: lan }",
-            true,
-        ),
-        (
-            "backend: xdp\ndirect: endpoint\ninterface {\nlan0: lan\nwan0: wan\n}\nhost {\ninterface { host0 }\n}",
-            true,
-        ),
-        ("backend: tc", false),
-        (
-            "backend: tun\ndirect: endpoint\ntun {\nname: honk0\naddress4: 198.18.0.1/32\ntable: 202\nrule_priority: 10000\ncapture { 0.0.0.0/0 }\n}",
-            false,
-        ),
-        (
-            "backend: xdp\ndirect: endpoint\ninterface { wan0: wan }",
-            false,
-        ),
-        (
-            "backend: xdp\ndirect: endpoint\ninterface { wan0: wan\nwg0: l3_lan }",
-            true,
-        ),
-        (
-            "backend: xdp\ndirect: endpoint\nhost {\ninterface { host0 }\n}",
-            true,
-        ),
+    for (ports, supported) in [
+        ("lan: lan0", true),
+        ("wan: wan0\nlan: lan0\nhost: host0", true),
+        ("wan: wan0", false),
+        ("wan: wan0\nlan: wg0?", true),
+        ("host: host0", true),
     ] {
-        let source = |claim: &str| format!("datapath {{\n{settings}\n{claim}\n}}");
-        let config = parse_dae_config(&source("")).unwrap();
-        let omitted = config.datapath.as_ref().unwrap();
-        assert_eq!(omitted.dns_projection, None);
-        assert_eq!(omitted.effective_dns_projection(), supported, "{settings}");
-        let serialized = serde_json::to_value(&config).unwrap();
-        assert!(serialized["datapath"].get("dns_projection").is_none());
-        let round_trip = Config::from_json_str(&serialized.to_string()).unwrap();
-        round_trip.validate().unwrap();
-        assert_eq!(round_trip.datapath, config.datapath);
-
+        let omitted = xdp(ports);
+        assert_eq!(omitted.xdp().unwrap().effective_dns_projection(), supported);
+        let serialized = serde_json::to_value(&omitted).unwrap();
+        assert!(serialized["xdp"].get("dns_projection").is_none());
         for enabled in [true, false] {
-            let mut structured = serialized.clone();
-            structured["datapath"]["dns_projection"] = enabled.into();
-            let decoded = Config::from_json_str(&structured.to_string()).unwrap();
-            let dae = parse_dae_config(&source(&format!("dns_projection: {enabled}")));
-            assert_eq!(dae.is_ok(), supported, "{settings}");
-            assert_eq!(decoded.validate().is_ok(), supported, "{settings}");
-            let configured = decoded.datapath.as_ref().unwrap();
-            assert_eq!(configured.dns_projection, Some(enabled));
-            assert_eq!(configured.effective_dns_projection(), supported && enabled);
+            let mut v = serialized.clone();
+            v["xdp"]["dns_projection"] = enabled.into();
+            let decoded = serde_json::from_value::<DatapathConfig>(v).unwrap();
+            let dae = parse_dae_config(&xdp_source(&format!("{ports}\ndns_projection: {enabled}")));
+            assert_eq!(dae.is_ok(), supported);
+            assert_eq!(decoded.validate().is_ok(), supported);
             if supported {
-                assert_eq!(dae.unwrap().datapath, decoded.datapath);
-                assert_eq!(omitted.same_device_setup(configured), enabled);
-                assert_eq!(configured.same_device_setup(omitted), enabled);
+                assert_eq!(dae.unwrap().datapath, Some(decoded.clone()));
+                assert_eq!(omitted.same_device_setup(&decoded), enabled);
+                assert_eq!(decoded.same_device_setup(&omitted), enabled);
                 assert_eq!(
-                    serde_json::to_value(configured).unwrap()["dns_projection"],
+                    serde_json::to_value(decoded).unwrap()["xdp"]["dns_projection"],
                     enabled
                 );
             }
         }
-        assert!(parse_dae_config(&source("dns_projection: null")).is_err());
-        let mut with_null = serialized;
-        with_null["datapath"]["dns_projection"] = serde_json::Value::Null;
-        assert!(Config::from_json_str(&with_null.to_string()).is_err());
+        let mut v = serialized;
+        v["xdp"]["dns_projection"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<DatapathConfig>(v).is_err());
+        assert!(parse_dae_config(&xdp_source(&format!("{ports}\ndns_projection: null"))).is_err());
+    }
+    for k in ["tc", "tun"] {
+        assert!(
+            serde_json::from_value::<DatapathConfig>(json!({k:{"dns_projection":true}})).is_err()
+        );
     }
     assert!(
-        Config::from_json_str(
-            r#"{"datapath":{"backend":"xdp","direct":"endpoint","interfaces":[{"name":"lan0","role":"lan"}],"dns_projection":true,"dns_projection":false}}"#,
+        serde_json::from_str::<DatapathConfig>(
+            r#"{"xdp":{"lan":["lan0"],"dns_projection":true,"dns_projection":false}}"#
         )
         .is_err()
     );
@@ -119,29 +103,28 @@ fn dns_projection_is_strict_and_compares_effective_restart_identity() {
 
 #[test]
 fn dns_projection_rejections_point_to_the_included_claim() {
-    use honk_config::parser::parse_dae_config_file_with_detailed_diagnostics;
-
-    let directory = tempfile::tempdir().unwrap();
-    let entry = directory.path().join("main.dae");
-    let child = directory.path().join("child.dae");
-    std::fs::write(&child, "datapath {\n dns_projection: false\n}").unwrap();
-    for settings in [
-        "backend: xdp\ndirect: endpoint\ninterface { lan0: lan }\ndns_projection: true",
-        "backend: xdp\ndirect: endpoint\ninterface { wan0: wan }",
-    ] {
+    let d = tempfile::tempdir().unwrap();
+    let main = d.path().join("main.dae");
+    let child = d.path().join("child.dae");
+    std::fs::write(&child, xdp_source("dns_projection: false")).unwrap();
+    for settings in ["lan: lan0\ndns_projection: true", "wan: wan0"] {
         std::fs::write(
-            &entry,
-            format!("include {{ child.dae }}\ndatapath {{\n{settings}\n}}"),
+            &main,
+            format!("include {{ child.dae }}\n{}", xdp_source(settings)),
         )
         .unwrap();
-        let error =
-            parse_dae_config_file_with_detailed_diagnostics(&entry, &mut Vec::new()).unwrap_err();
-        let diagnostic = error.diagnostic;
-        assert_eq!(diagnostic.setting.to_string(), "datapath.dns_projection");
-        assert_eq!(diagnostic.line, Some(2));
-        let sources = diagnostic.source.sources().metadata();
+        let e = honk_config::parser::parse_dae_config_file_with_detailed_diagnostics(
+            &main,
+            &mut Vec::new(),
+        )
+        .unwrap_err()
+        .diagnostic;
+        assert_eq!(e.setting.to_string(), "datapath.xdp.dns_projection");
+        assert_eq!(e.line, Some(2));
         assert_eq!(
-            sources[diagnostic.source.index()].path.as_deref(),
+            e.source.sources().metadata()[e.source.index()]
+                .path
+                .as_deref(),
             Some(child.canonicalize().unwrap().as_path())
         );
     }
@@ -149,310 +132,386 @@ fn dns_projection_rejections_point_to_the_included_claim() {
 
 #[test]
 fn workers_are_strict_xdp_presence_and_restart_identity() {
-    let source = |setting: &str| {
-        format!(
-            "datapath {{ backend: xdp\n direct: endpoint\n {setting}\n interface {{ dut0: lan }} }}"
-        )
-    };
-    let parse = |setting: &str| {
-        honk_config::parser::parse_dae_config(&source(setting))
-            .unwrap()
-            .datapath
-            .unwrap()
-    };
-    let omitted = parse("");
-    assert_eq!(omitted.effective_workers(), 1);
-    assert!(omitted.same_device_setup(&parse("workers: 1")));
-    assert!(!omitted.same_device_setup(&parse("workers: 2")));
-    let two = parse("workers: 2");
-    let encoded = serde_json::to_string(&two).unwrap();
-    let decoded: honk_config::datapath::DatapathConfig = serde_json::from_str(&encoded).unwrap();
-    assert_eq!(decoded.workers, Some(2));
-    decoded.validate().unwrap();
-    for setting in [
-        "workers: 0",
-        "workers: 5",
-        "workers: 8",
-        "workers: +1",
-        "workers: 01",
-        "workers: null",
-        "workers: 1\n workers: 2",
-    ] {
+    let one = xdp("lan: dut0");
+    assert_eq!(one.xdp().unwrap().effective_workers(), 1);
+    assert!(one.same_device_setup(&xdp("lan: dut0\nworkers: 1")));
+    assert!(!one.same_device_setup(&xdp("lan: dut0\nworkers: 2")));
+    for v in ["0", "5", "8", "+1", "01", "null", "1\nworkers: 2"] {
         assert!(
-            honk_config::parser::parse_dae_config(&source(setting)).is_err(),
-            "{setting}"
+            parse_dae_config(&xdp_source(&format!("lan: dut0\nworkers: {v}"))).is_err(),
+            "{v}"
         );
     }
-    assert!(
-        honk_config::parser::parse_dae_config(&format!(
-            "{}\n datapath {{ workers: 2 }}",
-            source("workers: 1")
-        ))
-        .is_err()
-    );
-    for backend in ["tc", "tun"] {
-        let value = serde_json::json!({"backend": backend, "workers": 1});
-        let config: honk_config::datapath::DatapathConfig = serde_json::from_value(value).unwrap();
-        assert!(config.validate().is_err());
+    for raw in [
+        r#"{"xdp":{"workers":null}}"#,
+        r#"{"xdp":{"workers":1,"workers":2}}"#,
+        r#"{"tc":{"workers":1}}"#,
+        r#"{"tun":{"workers":1}}"#,
+    ] {
+        assert!(serde_json::from_str::<DatapathConfig>(raw).is_err());
     }
-    assert!(
-        serde_json::from_str::<honk_config::datapath::DatapathConfig>(
-            r#"{"backend":"xdp","workers":null}"#
-        )
-        .is_err()
-    );
-    assert!(
-        serde_json::from_str::<honk_config::datapath::DatapathConfig>(
-            r#"{"backend":"xdp","workers":1,"workers":2}"#
-        )
-        .is_err()
-    );
 }
 
 #[test]
 fn three_and_four_workers_round_trip_and_require_restart() {
-    use honk_config::datapath::DatapathConfig;
-    let dae = |w: u8| {
-        let src = format!(
-            "datapath {{ backend: xdp\n direct: endpoint\n workers: {w}\n interface {{ lan0: lan }} }}"
-        );
-        honk_config::parser::parse_dae_config(&src)
-            .unwrap_or_else(|e| panic!("physical workers: {w} must parse: {e}"))
-            .datapath
-            .unwrap()
-    };
-    let active = dae(2);
+    let active = xdp("lan: eth1\nworkers: 2");
     for w in [3, 4] {
-        let candidate = dae(w);
-        let json = serde_json::to_string(&candidate).unwrap();
-        let yaml = serde_yaml::to_string(&candidate).unwrap();
-        let toml = toml::to_string(&candidate).unwrap();
-        for parsed in [
-            serde_json::from_str::<DatapathConfig>(&json).unwrap(),
-            serde_yaml::from_str(&yaml).unwrap(),
-            toml::from_str(&toml).unwrap(),
+        let candidate = xdp(&format!("lan: eth1\nworkers: {w}"));
+        for decoded in [
+            serde_json::from_str::<DatapathConfig>(&serde_json::to_string(&candidate).unwrap())
+                .unwrap(),
+            serde_yaml::from_str(&serde_yaml::to_string(&candidate).unwrap()).unwrap(),
+            toml::from_str(&toml::to_string(&candidate).unwrap()).unwrap(),
         ] {
-            parsed.validate().unwrap();
-            assert_eq!(parsed.effective_workers(), w);
-            assert!(candidate.same_device_setup(&parsed));
-            assert!(!active.same_device_setup(&parsed));
+            decoded.validate().unwrap();
+            assert_eq!(decoded.xdp().unwrap().effective_workers(), w);
+            assert!(candidate.same_device_setup(&decoded));
+            assert!(!active.same_device_setup(&decoded));
         }
     }
-    let mut value = serde_json::to_value(&active).unwrap();
-    for w in [0, 5, 8] {
-        value["workers"] = w.into();
+    for w in [0, 5, 8, 256] {
         assert!(
-            serde_json::from_value::<DatapathConfig>(value.clone())
-                .unwrap()
-                .validate()
-                .is_err()
+            !serde_json::from_value::<DatapathConfig>(json!({"xdp":{"lan":["eth1"],"workers":w}}))
+                .is_ok_and(|v| v.validate().is_ok())
         );
     }
-    value["workers"] = 256.into();
-    assert!(serde_json::from_value::<DatapathConfig>(value).is_err());
 }
 
 #[test]
 fn removed_router_settings_reject_dae_includes_json_and_toml() {
-    use honk_config::datapath::DatapathConfig;
-    let directory = tempfile::tempdir().unwrap();
-    let main = directory.path().join("main.dae");
-    let part = directory.path().join("profile.dae");
+    let d = tempfile::tempdir().unwrap();
+    let main = d.path().join("main.dae");
     std::fs::write(
         &main,
-        "include { profile.dae }\ndatapath { backend: xdp\ninterface { lan0: lan } }",
+        "include { child.dae }\ndatapath { xdp { lan: eth1 } }",
     )
     .unwrap();
-    for (dae, json, toml) in [
-        (
-            "direct: core",
-            serde_json::json!({"direct":"core"}),
-            "direct='core'",
-        ),
-        (
-            "direct: endpoint\nfirewall {}",
-            serde_json::json!({"direct":"endpoint","firewall":{}}),
-            "direct='endpoint'\n[firewall]",
-        ),
-        (
-            "direct: endpoint\nnat {}",
-            serde_json::json!({"direct":"endpoint","nat":{}}),
-            "direct='endpoint'\n[nat]",
-        ),
+    for key in [
+        "backend",
+        "direct",
+        "interface",
+        "interfaces",
+        "host",
+        "xsk_mode",
+        "workers",
+        "poll_mode",
+        "dns_projection",
+        "busy_poll",
+        "firewall",
+        "nat",
     ] {
-        std::fs::write(&part, format!("datapath {{ {dae} }}")).unwrap();
-        assert!(Config::from_file(main.to_str().unwrap()).is_err(), "{dae}");
-        let mut valid =
-            serde_json::json!({"backend":"xdp","interfaces":[{"name":"lan0","role":"lan"}]});
-        valid
-            .as_object_mut()
-            .unwrap()
-            .extend(json.as_object().unwrap().clone());
-        assert!(
-            serde_json::from_value::<DatapathConfig>(valid).is_err(),
-            "{json}"
-        );
-        let input = format!("backend='xdp'\ninterfaces=[{{ name='lan0', role='lan' }}]\n{toml}");
-        assert!(toml::from_str::<DatapathConfig>(&input).is_err(), "{input}");
-    }
-    for removed in ["nat", "firewall"] {
-        let mut v = serde_json::json!({"backend":"xdp","direct":"endpoint","interfaces":[{"name":"lan0","role":"lan"}]});
-        v[removed] = serde_json::Value::Null;
-        assert!(serde_json::from_value::<DatapathConfig>(v).is_err());
+        let claim = if matches!(key, "interface" | "host" | "busy_poll" | "firewall" | "nat") {
+            format!("{key} {{}} ")
+        } else {
+            format!("{key}: private-payload")
+        };
+        std::fs::write(
+            d.path().join("child.dae"),
+            format!("datapath {{ {claim} }}"),
+        )
+        .unwrap();
+        let json = json!({"datapath":{key:null}}).to_string();
+        for (file, body) in [
+            ("legacy.json", json.as_str()),
+            (
+                "legacy.toml",
+                &format!("[datapath]\n{key}='private-payload'"),
+            ),
+            ("legacy.yaml", &format!("datapath:\n  {key}: null")),
+        ] {
+            let path = d.path().join(file);
+            std::fs::write(&path, body).unwrap();
+            let e = Config::from_file_with_detailed_diagnostics(
+                path.to_str().unwrap(),
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+            assert_eq!(e.diagnostic.code, "removed-datapath-setting", "{key}");
+            assert!(!e.to_string().contains("private-payload"));
+        }
+        let e =
+            Config::from_file_with_detailed_diagnostics(main.to_str().unwrap(), &mut Vec::new())
+                .unwrap_err();
+        assert_eq!(e.diagnostic.code, "removed-datapath-setting");
+        assert_eq!(e.diagnostic.setting.to_string(), format!("datapath.{key}"));
     }
 }
 
 #[test]
 fn native_direct_profile_is_rejected_by_both_adapters() {
-    let source = |direct: &str| {
-        format!("datapath {{\n backend: xdp\n direct: {direct}\n interface {{\n eth0: lan\n }}\n}}")
-    };
-    honk_config::parser::parse_dae_config(&source("endpoint")).unwrap();
-    assert!(honk_config::parser::parse_dae_config(&source("native")).is_err());
-    assert!(serde_json::from_value::<honk_config::datapath::DatapathConfig>(
-        serde_json::json!({"backend": "xdp", "direct": "native", "interfaces": [{"name": "eth0", "role": "lan"}]})
-    )
-    .is_err());
+    for v in ["core", "native", "endpoint"] {
+        let s = format!("datapath {{ backend: xdp\n direct: {v} }}");
+        let e = parse_dae_config(&s).unwrap_err().to_string();
+        let structured =
+            serde_json::from_value::<Config>(json!({"datapath":{"backend":"xdp","direct":v}}))
+                .unwrap_err()
+                .to_string();
+        if v == "core" {
+            for txt in [e, structured] {
+                assert!(txt.contains("xdp-core.md"), "{txt}");
+            }
+        }
+    }
 }
 
 #[test]
 fn xdp_requires_explicit_supported_execution_and_interfaces() {
-    for body in [
-        "backend: xdp\n interface {\n eth0: lan\n }",
-        "backend: xdp\n direct: endpoint\n interface {\n eth0: lan\n eth0: wan\n }",
-        "backend: tc\n direct: endpoint",
-        "backend: xdp\n direct: endpoint\n interface {\n eth0: lan\n }\n firewall {\n original {\n default: allow\n }\n }",
-        "backend: xdp\n direct: endpoint\n interface {\n auto: lan\n }",
-        "backend: xdp\n direct: endpoint\n queue: 0\n interface {\n eth0: lan\n }",
+    for s in [
+        "xdp {}",
+        "xdp { lan: eth0\nwan: eth0 }",
+        "tc { direct: endpoint }",
+        "tc { xdp {} }",
+        "xdp { lan: auto }",
+        "xdp { lan: eth0\nqueue: 0 }",
+        "tun {}\nxdp {}",
     ] {
         assert!(
-            honk_config::parser::parse_dae_config(&format!("datapath {{\n {body}\n }}")).is_err(),
-            "accepted {body}"
+            parse_dae_config(&format!("datapath {{ {s} }}")).is_err(),
+            "{s}"
+        );
+    }
+    for raw in [
+        "{}",
+        r#"{"tc":null}"#,
+        r#"{"xdp":null}"#,
+        r#"{"tun":null}"#,
+        r#"{"tc":{},"xdp":{}}"#,
+        r#"{"tc":{},"tc":{}}"#,
+        r#"{"unknown":{}}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<DatapathConfig>(raw).is_err(),
+            "{raw}"
         );
     }
 }
 
 #[test]
 fn interface_entries_reject_nested_settings_and_empty_blocks() {
-    for entry in [
-        "lan0: lan {\n xsk_mode: zerocopy\n }",
-        "lan0: lan {}",
-        "lan0: lan {\n }",
+    for s in [
+        "lan {}",
+        "lan: eth1 {}",
+        "lan: eth1 { xsk: copy }",
+        "lan:",
+        "lan: eth0,",
+        "lan: eth0, , eth1",
+        "lan: 'wg0?'",
+        "lan: 'wg0' ?",
+        "lan: wg0 ?",
+        "lan: wg0??",
+        "lan: ?",
+        "lan: 'eth0,eth1'",
+        "wan: eth1?",
+        "host: eth1?",
     ] {
-        let source = format!(
-            "datapath {{\n backend: xdp\n direct: endpoint\n interface {{\n {entry}\n }}\n }}"
+        assert!(
+            parse_dae_config(&xdp_source(&format!("wan: wan0\n{s}"))).is_err(),
+            "{s}"
         );
-        let error = honk_config::parser::parse_dae_config_with_detailed_diagnostics(
-            &source,
-            &mut Vec::new(),
-        )
-        .unwrap_err();
-        assert_eq!(error.diagnostic.code, "nested-interface-block", "{source}");
-        assert_eq!(error.category, honk_config::error::ErrorCategory::Parse);
     }
+    let mut notes = Vec::new();
+    assert!(
+        honk_config::parser::parse_dae_config_with_detailed_diagnostics(
+            &xdp_source("wan: wan0\nlan: wg0?#note"),
+            &mut notes
+        )
+        .is_err()
+    );
+    assert!(notes.iter().any(|d| d.code == "legacy-glued-hash"));
 }
 
 #[test]
 fn xdp_binding_adapters_preserve_copy_opt_in_and_effective_restart_identity() {
-    let source = |setting: &str| {
-        format!(
-            "datapath {{\n backend: xdp\n direct: endpoint\n {setting}\n interface {{ dut0: lan }}\n}}"
-        )
-    };
-    let omitted = honk_config::parser::parse_dae_config(&source(""))
-        .unwrap()
-        .datapath
-        .unwrap();
-    for (mode, expected) in [
+    let omitted = xdp("lan: dut0");
+    for (v, expected) in [
         (None, XskMode::ZeroCopy),
         (Some("auto"), XskMode::Auto),
         (Some("copy"), XskMode::Copy),
         (Some("zerocopy"), XskMode::ZeroCopy),
     ] {
-        let setting = mode
-            .map(|mode| format!("xsk_mode: {mode}"))
-            .unwrap_or_default();
-        let dae = honk_config::parser::parse_dae_config(&source(&setting))
-            .unwrap()
-            .datapath
-            .unwrap();
-        let mut value = serde_json::json!({
-            "datapath": {
-                "backend": "xdp",
-                "direct": "endpoint",
-                "interfaces": [{"name": "dut0", "role": "lan"}]
-            }
-        });
-        if let Some(mode) = mode {
-            value["datapath"]["xsk_mode"] = mode.into();
+        let mut raw = json!({"xdp":{"lan":["dut0"]}});
+        let mut fields = String::from("lan: dut0");
+        if let Some(v) = v {
+            fields += &format!("\nxsk: {v}");
+            raw["xdp"]["xsk"] = v.into();
         }
-        let json = Config::from_json_str(&value.to_string()).unwrap();
-        json.validate().unwrap();
-        let json = json.datapath.unwrap();
-        assert_eq!(dae, json);
-        assert_eq!(dae.xsk_mode, mode.map(|_| expected));
-        assert_eq!(dae.effective_xsk_mode(), expected);
+        let dae = xdp(&fields);
+        assert_eq!(serde_json::from_value::<DatapathConfig>(raw).unwrap(), dae);
+        assert_eq!(dae.xdp().unwrap().xsk, v.map(|_| expected));
+        assert_eq!(dae.xdp().unwrap().effective_xsk(), expected);
         assert_eq!(
             omitted.same_device_setup(&dae),
             expected == XskMode::ZeroCopy
         );
-        assert_eq!(
-            dae.same_device_setup(&omitted),
-            expected == XskMode::ZeroCopy
-        );
-        let decoded: honk_config::datapath::DatapathConfig =
-            serde_json::from_str(&serde_json::to_string(&dae).unwrap()).unwrap();
-        assert_eq!(decoded, dae);
-        if mode.is_none() {
-            value["datapath"]["xsk_mode"] = serde_json::Value::Null;
-            let null = Config::from_json_str(&value.to_string()).unwrap();
-            null.validate().unwrap();
-            assert_eq!(null.datapath.unwrap(), omitted);
-        }
     }
-    assert!(
-        honk_config::parser::parse_dae_config(&source("xsk_mode: copy\n xsk_mode: zerocopy"))
-            .is_err()
-    );
-    for mode in ["auto", "copy", "zerocopy"] {
-        assert!(
-            honk_config::parser::parse_dae_config(&format!(
-                "datapath {{\n backend: tc\n xsk_mode: {mode}\n}}"
-            ))
-            .is_err()
-        );
-        assert!(
-            Config::from_json_str(&format!(
-                r#"{{"datapath":{{"backend":"tc","xsk_mode":"{mode}"}}}}"#
-            ))
-            .unwrap()
-            .validate()
-            .is_err()
-        );
+    assert!(serde_json::from_value::<DatapathConfig>(json!({"xdp":{"xsk":null}})).is_err());
+    assert!(parse_dae_config(&xdp_source("lan: dut0\nxsk: copy\nxsk: zerocopy")).is_err());
+    for v in ["auto", "copy", "zerocopy"] {
+        assert!(parse_dae_config(&format!("datapath {{ tc {{ xsk: {v} }} }}")).is_err());
+        assert!(serde_json::from_value::<DatapathConfig>(json!({"tc":{"xsk":v}})).is_err());
     }
 }
 
 #[test]
 fn included_xsk_mode_preserves_explicit_copy_and_rejects_duplicate_claims() {
-    let directory = tempfile::tempdir().unwrap();
-    let entry = directory.path().join("main.dae");
-    let child = directory.path().join("child.dae");
-    let source = "include { child.dae }\ndatapath {\n backend: xdp\n direct: endpoint\n interface { dut0: lan }\n}";
-    std::fs::write(&entry, source).unwrap();
-    for (setting, expected) in [
-        ("xsk_mode: auto", XskMode::Auto),
+    let d = tempfile::tempdir().unwrap();
+    let main = d.path().join("main.dae");
+    let child = d.path().join("child.dae");
+    let load = || Config::from_file(main.to_str().unwrap());
+    let write = |first: &str, last: &str| {
+        std::fs::write(&main, format!("include {{ child.dae }}\n{first}")).unwrap();
+        std::fs::write(&child, last).unwrap();
+    };
+    for (v, expected) in [
         ("", XskMode::ZeroCopy),
-        ("xsk_mode: copy", XskMode::Copy),
-        ("xsk_mode: zerocopy", XskMode::ZeroCopy),
+        ("xsk: auto", XskMode::Auto),
+        ("xsk: copy", XskMode::Copy),
+        ("xsk: zerocopy", XskMode::ZeroCopy),
     ] {
-        std::fs::write(&child, format!("datapath {{ {setting} }}")).unwrap();
-        let config = Config::from_file(entry.to_str().unwrap()).unwrap();
-        let datapath = config.datapath.unwrap();
-        assert_eq!(datapath.effective_xsk_mode(), expected);
-        assert_eq!(datapath.xsk_mode, (!setting.is_empty()).then_some(expected));
+        write(
+            &xdp_source("lan: dut0"),
+            &xdp_source(&format!("lan: wg0?\n{v}")),
+        );
+        let parsed = load().unwrap().datapath.unwrap();
+        let dp = parsed.xdp().unwrap();
+        assert_eq!(dp.effective_xsk(), expected);
+        assert_eq!(dp.lan[1].name, "wg0");
+        assert!(dp.lan[1].optional);
     }
-    std::fs::write(&entry, format!("{source}\ndatapath {{ xsk_mode: copy }}")).unwrap();
-    assert!(Config::from_file(entry.to_str().unwrap()).is_err());
+    for (a, b) in [
+        (xdp_source("lan: dut0\nxsk: copy"), xdp_source("xsk: copy")),
+        (xdp_source("lan: dut0, wg0"), xdp_source("lan: wg0?")),
+        ("datapath {}".into(), xdp_source("lan: dut0")),
+        ("datapath {}".into(), "datapath { tun {} }".into()),
+        (xdp_source("lan: dut0"), "datapath { tc {} }".into()),
+    ] {
+        write(&a, &b);
+        assert!(load().is_err());
+        write(&b, &a);
+        assert!(load().is_err());
+    }
+}
+
+#[test]
+fn seed_auto_disables_packet_nfqueue_once() {
+    use honk_config::{
+        config::ConfigSeed,
+        diagnostic::{DiagnosticSources, Severity},
+    };
+    use serde::de::DeserializeSeed;
+    for dp in [
+        json!({"xdp":{"lan":["eth0"]}}),
+        json!({"tun":{"name":"t0","address4":"192.0.2.1/32","table":202,"rule_priority":10000,"capture":["0.0.0.0/0"]}}),
+    ] {
+        for body in [
+            json!({"datapath":dp}).to_string(),
+            format!(r#"{{"datapath":{dp},"global":{{}}}}"#),
+            json!([{}, {}, {}, [], [], [], {}, {}, dp]).to_string(),
+            json!([[], {}, {}, [], [], [], {}, {}, dp]).to_string(),
+            json!({"global":[], "datapath":dp}).to_string(),
+        ] {
+            let decoded = serde_json::from_str::<Config>(&body).unwrap();
+            assert!(!decoded.global.nfqueue_enable);
+            let mut notes = Vec::new();
+            let decoded = ConfigSeed {
+                diagnostics: &mut notes,
+                source: DiagnosticSources::new(None).root(),
+            }
+            .deserialize(&mut serde_json::Deserializer::from_str(&body))
+            .unwrap();
+            assert!(!decoded.global.nfqueue_enable);
+            assert_eq!(notes.len(), 1);
+            assert_eq!(
+                (notes[0].code, notes[0].severity, notes[0].terminal),
+                ("datapath-nfqueue-auto-disabled", Severity::Info, false)
+            );
+        }
+        for legacy in [json!({}), json!({"enabled":false})] {
+            let mut notes = Vec::new();
+            let body = json!({"datapath":dp,"experimental":{"udp_nfqueue":legacy}}).to_string();
+            assert!(
+                !Config::from_json_str_with_detailed_diagnostics(&body, &mut notes)
+                    .unwrap()
+                    .global
+                    .nfqueue_enable
+            );
+            assert_eq!(
+                notes
+                    .iter()
+                    .filter(|d| d.severity == Severity::Info)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                notes
+                    .iter()
+                    .filter(|d| d.severity == Severity::Warning)
+                    .count(),
+                1
+            );
+        }
+        let explicit = json!({"datapath":dp,"global":{"nfqueue_enable":false}});
+        let mut notes = Vec::new();
+        Config::from_json_str_with_detailed_diagnostics(&explicit.to_string(), &mut notes).unwrap();
+        assert!(notes.is_empty());
+        for bad in [
+            json!({"datapath":dp,"global":{"nfqueue_enable":true}}),
+            json!({"datapath":dp,"global":{"nfqueue_enable":false},"experimental":{"udp_nfqueue":{"enabled":true}}}),
+        ] {
+            assert!(serde_json::from_value::<Config>(bad).is_err());
+        }
+    }
+}
+
+#[test]
+fn packet_nfqueue_is_normalized_only_after_includes_merge() {
+    let d = tempfile::tempdir().unwrap();
+    let entry = d.path().join("main.dae");
+    let child = d.path().join("child.dae");
+    std::fs::write(
+        &entry,
+        format!("include {{ child.dae }}\n{}", xdp_source("lan: eth1")),
+    )
+    .unwrap();
+    for (body, enabled, infos, warnings) in [
+        ("datapath { xdp { host: eth2 } }", false, 1, 0),
+        ("global { nfqueue_enable: false }", false, 0, 0),
+        ("experimental { udp_nfqueue {} }", false, 1, 1),
+        (
+            "experimental { udp_nfqueue { enabled: false } }",
+            false,
+            1,
+            1,
+        ),
+        ("global { nfqueue_enable: true }", true, 0, 0),
+        (
+            "global { nfqueue_enable: false }\nexperimental { udp_nfqueue { enabled: true } }",
+            true,
+            0,
+            1,
+        ),
+    ] {
+        std::fs::write(&child, body).unwrap();
+        let mut notes = Vec::new();
+        let c = Config::from_file_with_detailed_diagnostics(entry.to_str().unwrap(), &mut notes)
+            .unwrap();
+        assert_eq!(c.global.nfqueue_enable, enabled);
+        assert_eq!(c.validate().is_err(), enabled);
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|d| d.code == "datapath-nfqueue-auto-disabled")
+                .count(),
+            infos
+        );
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|d| d.severity == honk_config::diagnostic::Severity::Warning)
+                .count(),
+            warnings
+        );
+    }
 }
 
 fn polling_parameters() -> serde_json::Value {
@@ -494,19 +553,15 @@ fn dae_fields(value: &serde_json::Value) -> String {
 }
 
 fn polling_source(settings: &str) -> String {
-    format!(
-        "datapath {{\nbackend: xdp\ndirect: endpoint\ninterface {{ dut0: lan }}\n{settings}\n}}"
-    )
+    xdp_source(&format!("lan: dut0\n{settings}"))
 }
 
 fn admit_polling_json(busy: &serde_json::Value) -> bool {
-    let value = serde_json::json!({"datapath": {
-        "backend": "xdp", "direct": "endpoint", "interfaces": [{"name": "dut0", "role": "lan"}],
-        "busy_poll": busy
-    }});
-    Config::from_json_str(&value.to_string())
-        .and_then(|config| config.validate())
-        .is_ok()
+    Config::from_json_str(
+        &json!({"datapath":{"xdp":{"lan":["dut0"],"busy_poll":busy}}}).to_string(),
+    )
+    .and_then(|c| c.validate())
+    .is_ok()
 }
 
 fn assert_polling_admission(busy: &serde_json::Value, accepted: bool) {
@@ -526,8 +581,11 @@ fn polling_modes_preserve_presence_and_reload_identity() {
         .unwrap()
         .datapath
         .unwrap();
-    assert_eq!(omitted.poll_mode, None);
-    assert_eq!(omitted.effective_poll_mode(), PollMode::Adaptive);
+    assert_eq!(omitted.xdp().unwrap().poll_mode, None);
+    assert_eq!(
+        omitted.xdp().unwrap().effective_poll_mode(),
+        PollMode::Adaptive
+    );
     for (mode, expected) in [("event", PollMode::Event), ("adaptive", PollMode::Adaptive)] {
         let settings = format!(
             "poll_mode: {mode}\nbusy_poll {{\n{}\n}}",
@@ -537,8 +595,8 @@ fn polling_modes_preserve_presence_and_reload_identity() {
             .unwrap()
             .datapath
             .unwrap();
-        assert_eq!(configured.poll_mode, Some(expected));
-        assert_eq!(configured.effective_poll_mode(), expected);
+        assert_eq!(configured.xdp().unwrap().poll_mode, Some(expected));
+        assert_eq!(configured.xdp().unwrap().effective_poll_mode(), expected);
         assert_ne!(configured, omitted);
         assert!(configured.same_device_setup(&omitted));
         assert!(omitted.same_device_setup(&configured));
@@ -547,13 +605,13 @@ fn polling_modes_preserve_presence_and_reload_identity() {
         assert_eq!(decoded, configured);
         assert!(
             honk_config::parser::parse_dae_config(&format!(
-                "datapath {{ backend: tc\npoll_mode: {mode}\n}}"
+                "datapath {{ tc {{\npoll_mode: {mode}\n}} }}"
             ))
             .is_err()
         );
-        let typed =
-            Config::from_json_str(&format!(r#"{{"datapath":{{"poll_mode":"{mode}"}}}}"#)).unwrap();
-        assert!(typed.validate().is_err());
+        assert!(
+            serde_json::from_value::<DatapathConfig>(json!({"tc":{"poll_mode":mode}})).is_err()
+        );
     }
     let encoded = serde_json::to_string(&omitted).unwrap();
     assert_eq!(
@@ -561,13 +619,15 @@ fn polling_modes_preserve_presence_and_reload_identity() {
         omitted
     );
     for key in ["poll_mode", "busy_poll"] {
-        assert!(Config::from_json_str(&format!(r#"{{"datapath":{{"{key}":null}}}}"#)).is_err());
+        assert!(
+            Config::from_json_str(&format!(r#"{{"datapath":{{"xdp":{{"{key}":null}}}}}}"#))
+                .is_err()
+        );
     }
-    let tc = honk_config::datapath::DatapathConfig {
-        busy_poll: Some(serde_json::from_value(polling_parameters()).unwrap()),
-        ..Default::default()
-    };
-    assert!(tc.validate().is_err());
+    assert!(
+        serde_json::from_value::<DatapathConfig>(json!({"tc":{"busy_poll":polling_parameters()}}))
+            .is_err()
+    );
     assert!(
         honk_config::parser::parse_dae_config(&format!(
             "datapath {{ busy_poll {{\n{}\n}} }}",
@@ -772,14 +832,14 @@ fn polling_unknown_duplicate_and_misplaced_claims_reject() {
     ] {
         assert!(honk_config::parser::parse_dae_config(&polling_source(&settings)).is_err());
     }
-    for json in [
-        r#"{"poll_mode":"event","poll_mode":"adaptive"}"#.to_owned(),
-        format!(
-            r#"{{"busy_poll":{busy},"busy_poll":{busy}}}"), format!(r#"{{"calibration":{}}}"#,
-            calibration_record()
-        ),
+    for fields in [
+        r#""poll_mode":"event","poll_mode":"adaptive""#.into(),
+        format!(r#""busy_poll":{busy},"busy_poll":{busy}"#),
+        format!(r#""calibration":{}"#, calibration_record()),
     ] {
-        assert!(serde_json::from_str::<honk_config::datapath::DatapathConfig>(&json).is_err());
+        assert!(
+            serde_json::from_str::<DatapathConfig>(&format!(r#"{{"xdp":{{{fields}}}}}"#)).is_err()
+        );
     }
     let mut unknown = busy;
     unknown["unknown"] = 1.into();
@@ -799,21 +859,25 @@ fn polling_include_merges_preserve_one_strict_presence_boundary() {
         polling_source("poll_mode: event")
     );
     std::fs::write(&entry, &main).unwrap();
-    std::fs::write(&child, format!("datapath {{\n{block}\n}}")).unwrap();
+    std::fs::write(&child, xdp_source(&block)).unwrap();
     let loaded = Config::from_file(entry.to_str().unwrap()).unwrap();
     assert_eq!(
-        loaded.datapath.unwrap().busy_poll.unwrap(),
+        loaded
+            .datapath
+            .unwrap()
+            .xdp_mut()
+            .unwrap()
+            .busy_poll
+            .take()
+            .unwrap(),
         serde_json::from_value::<honk_config::datapath::BusyPollConfig>(busy).unwrap()
     );
-    for duplicate in [
-        "poll_mode: event".to_owned(),
-        format!("{block}\n}}\ndatapath {{\n{block}"),
-    ] {
-        std::fs::write(&child, format!("datapath {{\n{duplicate}\n}}")).unwrap();
+    for duplicate in ["poll_mode: event".to_owned(), format!("{block}\n{block}")] {
+        std::fs::write(&child, xdp_source(&duplicate)).unwrap();
         assert!(Config::from_file(entry.to_str().unwrap()).is_err());
     }
-    std::fs::write(&entry, format!("{main}\ndatapath {{\n{block}\n}}")).unwrap();
-    std::fs::write(&child, format!("datapath {{\n{block}\n}}")).unwrap();
+    std::fs::write(&entry, format!("{main}\n{}", xdp_source(&block))).unwrap();
+    std::fs::write(&child, xdp_source(&block)).unwrap();
     assert!(Config::from_file(entry.to_str().unwrap()).is_err());
 }
 
@@ -825,8 +889,8 @@ fn programmatic_polling_admission_and_calibration_identity_match_parser_contract
     ));
     let mut config = honk_config::parser::parse_dae_config(&source).unwrap();
     config.validate().unwrap();
-    let original = config.datapath.clone().unwrap();
-    let datapath = config.datapath.as_mut().unwrap();
+    let original = config.datapath.as_ref().unwrap().xdp().unwrap().clone();
+    let datapath = config.datapath.as_mut().unwrap().xdp_mut().unwrap();
     let busy = datapath.busy_poll.as_mut().unwrap();
     busy.calibration = Some(serde_json::from_value(calibration_record()).unwrap());
     assert_ne!(*datapath, original);
@@ -847,6 +911,8 @@ fn programmatic_polling_admission_and_calibration_identity_match_parser_contract
         .datapath
         .as_mut()
         .unwrap()
+        .xdp_mut()
+        .unwrap()
         .busy_poll
         .as_mut()
         .unwrap()
@@ -855,6 +921,8 @@ fn programmatic_polling_admission_and_calibration_identity_match_parser_contract
     let busy = config
         .datapath
         .as_mut()
+        .unwrap()
+        .xdp_mut()
         .unwrap()
         .busy_poll
         .as_mut()

@@ -49,10 +49,12 @@ impl PollingConfig {
             mode: config
                 .datapath
                 .as_ref()
+                .and_then(|d| d.xdp())
                 .map_or(PollMode::Adaptive, |value| value.effective_poll_mode()),
             busy: config
                 .datapath
                 .as_ref()
+                .and_then(|d| d.xdp())
                 .and_then(|value| value.busy_poll.clone()),
             publication_error,
         }
@@ -95,11 +97,13 @@ impl PollingPublication {
             != config
                 .datapath
                 .as_ref()
+                .and_then(|d| d.xdp())
                 .map_or(PollMode::Adaptive, |value| value.effective_poll_mode())
             || current.busy.as_ref()
                 != config
                     .datapath
                     .as_ref()
+                    .and_then(|d| d.xdp())
                     .and_then(|value| value.busy_poll.as_ref())
     }
 
@@ -146,7 +150,7 @@ impl PollingPublication {
 }
 
 pub(crate) fn quota_policy(config: &Config) -> Result<Option<QuotaPolicy>, &'static str> {
-    let Some(datapath) = &config.datapath else {
+    let Some(datapath) = config.datapath.as_ref().and_then(|d| d.xdp()) else {
         return Ok(None);
     };
     if datapath.effective_poll_mode() == PollMode::Event {

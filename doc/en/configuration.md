@@ -54,17 +54,16 @@ Every relative include, including one in a nested included file, resolves agains
 
 The entry file's own sections merge first regardless of where its `include` block appears, followed by each included file and its descendants. Later scalar keys override earlier values. Collection entries such as nodes, subscriptions, groups, DNS upstreams, fixed TTLs, and routing rules append in merge order.
 
-The strict `datapath` section is an exception to scalar override merging. Each setting or nested block, including `dns_projection`, may occur at most once across all merged sections and included files.
+Choose one backend in `datapath`: `tc {}`, `xdp { ... }` or `tun { ... }`. Omitting `datapath` or writing `datapath {}` selects TC. Includes may extend the same backend. LAN, WAN and Host lists append in declaration order; duplicate names, repeated scalar settings and mixed backends are rejected. XDP and TUN disable NFQUEUE when omitted and reject an explicit request to enable it. Only a raw-IP LAN may use `?` to wait for a missing interface; an existing Ethernet port with `?` is rejected.
 
 For an XDP Endpoint gateway, configure the logical LAN interface (a numbered Ethernet interface or bond is allowed) and optionally select Auto per member:
 
 ```dae
-global { nfqueue_enable: false }
 datapath {
-    backend: xdp
-    direct: endpoint
-    xsk_mode: auto
-    interface { bond0: lan }
+    xdp {
+        lan: bond0, wg0?
+        xsk: auto
+    }
 }
 routing {
     dip(10.10.10.1) && dport(53) -> direct(must)
@@ -74,7 +73,7 @@ routing {
 
 The DNS rule is only needed when that address and local listener should receive port 53; put it before domain rules. See [gateway admission and limits](./design/datapath.md#full-xdp-startup).
 
-On an XDP Endpoint LAN, an eligible TCP SYN or complete UDP datagram can follow the kernel route using DNS answers learned on that LAN. IP fragments requiring reassembly cannot establish a DNS-native UDP flow. Alongside a physical interface you can declare, for example, `wg0: l3_lan` as a separate [auxiliary LAN](./reference/global.md#auxiliary-l3-lan). Set `datapath.dns_projection: false` and restart to disable [DNS-derived routing](./reference/global.md#xdp-endpoint-dns-projection) for both protocols. An optional [Host egress](./reference/global.md#xdp-host-endpoint) uses a separate shared DNS scope; it does not supply LAN facts.
+On an XDP Endpoint LAN, an eligible TCP SYN or complete UDP datagram can follow the kernel route using DNS answers learned on that LAN. IP fragments requiring reassembly cannot establish a DNS-native UDP flow. Alongside a physical interface you can declare, for example, `lan: bond0, wg0?` as a separate [auxiliary LAN](./reference/global.md#auxiliary-l3-lan). Set `datapath.xdp.dns_projection: false` and restart to disable [DNS-derived routing](./reference/global.md#xdp-endpoint-dns-projection) for both protocols. An optional [Host egress](./reference/global.md#xdp-host-endpoint) uses a separate shared DNS scope; it does not supply LAN facts.
 
 ## Runtime data directory
 

@@ -1155,7 +1155,7 @@ fn legacy_ingress(
     })?;
     Ok((
         Some(ingress),
-        has_filter.then_some("l3_lan has a conflicting legacy ingress filter"),
+        has_filter.then_some("auxiliary LAN has a conflicting legacy ingress filter"),
     ))
 }
 

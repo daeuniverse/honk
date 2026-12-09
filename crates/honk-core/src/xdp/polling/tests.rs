@@ -1,5 +1,5 @@
 use super::*;
-use honk_config::datapath::{Backend, DatapathConfig, DirectProfile, PollCalibration};
+use honk_config::datapath::{DatapathConfig, PollCalibration, XdpConfig};
 
 fn parameters() -> BusyPollConfig {
     BusyPollConfig {
@@ -18,13 +18,11 @@ fn parameters() -> BusyPollConfig {
 
 fn configuration(mode: PollMode) -> Config {
     Config {
-        datapath: Some(DatapathConfig {
-            backend: Backend::Xdp,
-            direct: Some(DirectProfile::Endpoint),
+        datapath: Some(DatapathConfig::Xdp(XdpConfig {
             poll_mode: Some(mode),
             busy_poll: Some(parameters()),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     }
 }
@@ -113,12 +111,20 @@ fn event_and_unproven_embeddings_never_acquire_a_private_allowance() {
             .datapath
             .as_ref()
             .unwrap()
+            .xdp()
+            .unwrap()
             .busy_poll
             .as_ref()
             .map(parameter_digest)
     );
     let mut adaptive = event.clone();
-    adaptive.datapath.as_mut().unwrap().poll_mode = Some(PollMode::Adaptive);
+    adaptive
+        .datapath
+        .as_mut()
+        .unwrap()
+        .xdp_mut()
+        .unwrap()
+        .poll_mode = Some(PollMode::Adaptive);
     publication.publish(&adaptive, None);
     state.synchronize();
     assert!(state.begin(true, None).is_none());
@@ -135,6 +141,8 @@ fn local_revision_and_counter_failure_clear_qualification() {
     let mut next = config.clone();
     next.datapath
         .as_mut()
+        .unwrap()
+        .xdp_mut()
         .unwrap()
         .busy_poll
         .as_mut()
@@ -166,6 +174,8 @@ fn reserved_consumer() -> (
     let busy = config
         .datapath
         .as_mut()
+        .unwrap()
+        .xdp_mut()
         .unwrap()
         .busy_poll
         .as_mut()
@@ -210,7 +220,13 @@ fn applying_new_local_snapshot_cannot_erase_the_active_event_fence() {
     let (_binding, handle, publication, mut consumer, interval) = reserved_consumer();
     assert!(consumer.segment_current(&interval));
     let mut event = configuration(PollMode::Event);
-    event.datapath.as_mut().unwrap().busy_poll = consumer.config.busy.clone();
+    event
+        .datapath
+        .as_mut()
+        .unwrap()
+        .xdp_mut()
+        .unwrap()
+        .busy_poll = consumer.config.busy.clone();
     publication.publish(&event, None);
     consumer.synchronize();
     assert!(
@@ -309,7 +325,13 @@ fn stable_optional_clock_error_invalidates_a_reader_only_on_error_entry() {
 #[test]
 fn event_totals_need_no_default_pps_window_and_survive_parameter_publication() {
     let mut config = configuration(PollMode::Event);
-    config.datapath.as_mut().unwrap().busy_poll = None;
+    config
+        .datapath
+        .as_mut()
+        .unwrap()
+        .xdp_mut()
+        .unwrap()
+        .busy_poll = None;
     let publication = PollingPublication::new(&config);
     let mut consumer = AdaptivePoll::new(Arc::clone(&publication), None);
     consumer.boundary(7, 11);
@@ -318,7 +340,13 @@ fn event_totals_need_no_default_pps_window_and_survive_parameter_publication() {
         (7, 11)
     );
     assert!(!consumer.status.high);
-    config.datapath.as_mut().unwrap().busy_poll = Some(parameters());
+    config
+        .datapath
+        .as_mut()
+        .unwrap()
+        .xdp_mut()
+        .unwrap()
+        .busy_poll = Some(parameters());
     publication.publish(&config, None);
     consumer.boundary(5, 13);
     assert_eq!(
@@ -352,7 +380,13 @@ fn event_observes_delivery_without_clock_or_ring_reads_and_rearms_on_reload() {
         (state.qualified_rx_total, state.published_tx_total),
         (12, 7)
     );
-    config.datapath.as_mut().unwrap().poll_mode = Some(PollMode::Adaptive);
+    config
+        .datapath
+        .as_mut()
+        .unwrap()
+        .xdp_mut()
+        .unwrap()
+        .poll_mode = Some(PollMode::Adaptive);
     publication.publish(&config, None);
     state.synchronize();
     assert!(state.ring_progress(&mut rings, || honk_xsk::RingSnapshot {
@@ -374,6 +408,8 @@ fn capture_worker_participants_share_one_actual_process_grant() {
         config
             .datapath
             .as_ref()
+            .unwrap()
+            .xdp()
             .unwrap()
             .busy_poll
             .as_ref()

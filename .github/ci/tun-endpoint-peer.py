@@ -928,8 +928,6 @@ class Fixture:
  check_interval: 3600s
 }}
 datapath {{
- backend: tun
- direct: endpoint
  tun {{
   name: honk0
   mtu: 1500

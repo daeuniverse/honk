@@ -469,7 +469,7 @@ impl Owner {
         let diagnostic = serde_json::json!({
             "owner": self.label, "last_state": last_state.as_ref().map(State::diagnostic),
             "missing_state_reason": last_state.is_none().then_some("owner has not acknowledged any State request"),
-            "queue_coverage": if self.config.datapath.as_ref().is_some_and(|datapath| datapath.effective_workers() > 1) {
+            "queue_coverage": if self.config.datapath.as_ref().and_then(|d|d.xdp()).is_some_and(|datapath| datapath.effective_workers() > 1) {
                 "polling_test_snapshot exposes only this owner; worker 1 queue RX/TX/rings are unavailable"
             } else { "all queue observations exported by polling_test_snapshot" },
             "state_request": request_timing, "pump": pump, "failure": format!("{error:#}"),
@@ -552,7 +552,7 @@ impl Owner {
             "executable_sha256": executable,
             "context_sha256": context,
             "parameter_sha256": parameter,
-            "parameters": self.config.datapath.as_ref().unwrap().busy_poll,
+            "parameters": self.config.datapath.as_ref().unwrap().xdp().unwrap().busy_poll,
         });
         let bytes = serde_json::to_vec(&declaration)?;
         std::fs::write(
@@ -565,6 +565,8 @@ impl Owner {
         config
             .datapath
             .as_mut()
+            .unwrap()
+            .xdp_mut()
             .unwrap()
             .busy_poll
             .as_mut()
@@ -750,8 +752,9 @@ fn record_bindings(
     let xsk_mode = config
         .datapath
         .as_ref()
+        .and_then(|d| d.xdp())
         .context("XDP configuration missing")?
-        .effective_xsk_mode();
+        .effective_xsk();
     let startup_id = runtime
         .devices
         .first()
@@ -1087,14 +1090,14 @@ async fn serve(
 
 fn configuration(primary: bool, xsk_mode: XskMode) -> anyhow::Result<Config> {
     let interfaces = if primary {
-        "dut0: lan\n dut1: wan"
+        "lan: dut0\n wan: dut1"
     } else {
-        "dut2: lan"
+        "lan: dut2"
     };
     let mut config = honk_config::parser::parse_dae_config(&format!(
         "global {{ dial_mode: ip\n nfqueue_enable: false\n so_mark_from_dae: 0x100 }}\n\
          dns {{ bind: '' }}\n\
-         datapath {{ backend: xdp\n direct: endpoint\n interface {{ {interfaces} }} }}\n\
+         datapath {{ xdp {{ {interfaces} }} }}\n\
          routing {{ dport(18084) -> packet-proof\n dport(18085,18086) -> packet-proof\n fallback: direct }}"
     ))?;
     config.ensure_builtin_nodes();
@@ -1109,8 +1112,14 @@ fn configuration(primary: bool, xsk_mode: XskMode) -> anyhow::Result<Config> {
         nodes: vec![honk_config::config::DIRECT_NODE_ID],
         ..Default::default()
     });
-    config.datapath.as_mut().unwrap().xsk_mode = Some(xsk_mode);
-    config.datapath.as_mut().unwrap().busy_poll = Some(BusyPollConfig {
+    config.datapath.as_mut().unwrap().xdp_mut().unwrap().xsk = Some(xsk_mode);
+    config
+        .datapath
+        .as_mut()
+        .unwrap()
+        .xdp_mut()
+        .unwrap()
+        .busy_poll = Some(BusyPollConfig {
         // Same small correctness-fixture parameters as the real daemon candidate profile.
         pps_enter: 1,
         pps_exit: 0,

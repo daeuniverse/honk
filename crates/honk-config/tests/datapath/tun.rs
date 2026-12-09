@@ -1,4 +1,4 @@
-use super::{Backend, Config, DirectProfile, dae_fields, polling_parameters};
+use super::{Config, DatapathConfig, dae_fields, polling_parameters};
 
 fn tun_parameters() -> serde_json::Value {
     serde_json::json!({
@@ -24,14 +24,11 @@ fn tun_block(value: &serde_json::Value) -> String {
 }
 
 fn tun_source(value: &serde_json::Value) -> String {
-    format!(
-        "datapath {{\nbackend: tun\ndirect: endpoint\n{}\n}}",
-        tun_block(value)
-    )
+    format!("datapath {{\n{}\n}}", tun_block(value))
 }
 
 fn tun_json(value: &serde_json::Value) -> serde_json::Value {
-    serde_json::json!({"datapath": {"backend": "tun", "direct": "endpoint", "tun": value}})
+    serde_json::json!({"datapath": {"tun": value}})
 }
 
 fn assert_tun_admission(value: &serde_json::Value, accepted: bool) {
@@ -55,9 +52,7 @@ fn tun_documented_endpoint_example_survives_both_adapters() {
 global { nfqueue_enable: false
     so_mark_from_dae: 0x100
     dial_mode: ip }
-datapath { backend: tun
-    direct: endpoint
-    tun { name: honk0
+datapath { tun { name: honk0
         mtu: 1500
         queues: 1
         host_facts: true
@@ -74,9 +69,7 @@ routing { fallback: direct }
     config.validate_assembled().unwrap();
     assert_eq!(config.required_socket_mark(), Some(0x100));
     let datapath = config.datapath.as_ref().unwrap();
-    assert_eq!(datapath.backend, Backend::Tun);
-    assert_eq!(datapath.direct, Some(DirectProfile::Endpoint));
-    let tun = datapath.tun.as_ref().unwrap();
+    let tun = datapath.tun().unwrap();
     assert_eq!(tun.name, "honk0");
     assert_eq!(tun.mtu, 1500);
     assert_eq!(tun.queues, 1);
@@ -99,16 +92,7 @@ routing { fallback: direct }
 fn tun_host_facts_strict_boolean_and_round_trip() {
     let omitted = tun_parameters();
     let default = honk_config::parser::parse_dae_config(&tun_source(&omitted)).unwrap();
-    assert!(
-        !default
-            .datapath
-            .as_ref()
-            .unwrap()
-            .tun
-            .as_ref()
-            .unwrap()
-            .host_facts
-    );
+    assert!(!default.datapath.as_ref().unwrap().tun().unwrap().host_facts);
     let structured_default = Config::from_json_str(&tun_json(&omitted).to_string()).unwrap();
     assert_eq!(default.datapath, structured_default.datapath);
     for enabled in [false, true] {
@@ -119,13 +103,7 @@ fn tun_host_facts_strict_boolean_and_round_trip() {
         let structured = Config::from_json_str(&tun_json(&value).to_string()).unwrap();
         assert_eq!(dae.datapath, structured.datapath);
         assert_eq!(
-            dae.datapath
-                .as_ref()
-                .unwrap()
-                .tun
-                .as_ref()
-                .unwrap()
-                .host_facts,
+            dae.datapath.as_ref().unwrap().tun().unwrap().host_facts,
             enabled
         );
         let encoded = serde_json::to_string(&dae).unwrap();
@@ -266,12 +244,7 @@ fn tun_required_fields_unknown_settings_and_duplicate_claims_reject() {
         );
     }
     for backend in ["tc", "xdp", "tun"] {
-        assert!(
-            Config::from_json_str(&format!(
-                r#"{{"datapath":{{"backend":"{backend}","tun":null}}}}"#
-            ))
-            .is_err()
-        );
+        assert!(Config::from_json_str(&format!(r#"{{"datapath":{{"{backend}":null}}}}"#)).is_err());
     }
 }
 
@@ -280,6 +253,9 @@ fn tun_names_and_host_addresses_are_strict_in_both_adapters() {
     for name in [
         "",
         "lo",
+        ".",
+        "..",
+        "AuTo",
         "auto",
         "a/b",
         "a%b",
@@ -343,7 +319,7 @@ fn tun_capture_prefixes_are_canonical_bounded_and_family_checked() {
     let json = Config::from_json_str(&tun_json(&value).to_string()).unwrap();
     json.validate().unwrap();
     assert_eq!(dae.datapath, json.datapath);
-    let prefixes = &dae.datapath.as_ref().unwrap().tun.as_ref().unwrap().capture;
+    let prefixes = &dae.datapath.as_ref().unwrap().tun().unwrap().capture;
     assert_eq!(
         prefixes.iter().map(ToString::to_string).collect::<Vec<_>>(),
         ["10.0.0.0/16", "10.1.0.0/16", "2001:db8::/32"]
@@ -436,46 +412,25 @@ fn tun_backend_compositions_preserve_tc_and_xdp_contracts() {
             "{source}"
         );
     }
-    for direct in ["core", "native"] {
+    for direct in ["endpoint", "core", "native"] {
         assert!(
             honk_config::parser::parse_dae_config(
-                &source.replace("direct: endpoint", &format!("direct: {direct}"))
+                &source.replace("datapath {", &format!("datapath {{\n direct: {direct}"))
             )
             .is_err()
         );
     }
-    assert!(
-        honk_config::parser::parse_dae_config(&source.replace("direct: endpoint\n", "")).is_err()
-    );
-    assert!(
-        honk_config::parser::parse_dae_config("datapath { backend: tun\ndirect: endpoint }")
-            .is_err()
-    );
-    for backend in ["tc", "xdp"] {
+    assert!(honk_config::parser::parse_dae_config("datapath { tun {} }").is_err());
+    for other in ["tc", "xdp"] {
         assert!(
-            honk_config::parser::parse_dae_config(
-                &source.replace("backend: tun", &format!("backend: {backend}"))
-            )
+            honk_config::parser::parse_dae_config(&format!(
+                "{source}\ndatapath {{ {other} {{}} }}"
+            ))
             .is_err()
         );
-        let mut json = tun_json(&value);
-        json["datapath"]["backend"] = backend.into();
-        json["datapath"]["direct"] = if backend == "tc" {
-            serde_json::Value::Null
-        } else {
-            "endpoint".into()
-        };
-        json["datapath"]["interfaces"] = if backend == "tc" {
-            serde_json::json!([])
-        } else {
-            serde_json::json!([{"name": "dut0", "role": "lan"}])
-        };
-        assert!(
-            Config::from_json_str(&json.to_string())
-                .unwrap()
-                .validate()
-                .is_err()
-        );
+        let mut raw = tun_json(&value);
+        raw["datapath"][other] = serde_json::json!({});
+        assert!(Config::from_json_str(&raw.to_string()).is_err());
     }
     for (key, setting) in [
         ("direct", serde_json::json!("core")),
@@ -502,8 +457,8 @@ fn tun_backend_compositions_preserve_tc_and_xdp_contracts() {
         );
     }
     assert!(
-        honk_config::datapath::DatapathConfig::default()
-            .same_device_setup(&serde_json::from_str(r#"{"backend":"tc"}"#).unwrap())
+        DatapathConfig::Tc(Default::default())
+            .same_device_setup(&serde_json::from_str(r#"{"tc":{}}"#).unwrap())
     );
 }
 
@@ -513,7 +468,7 @@ fn tun_merged_sections_and_includes_reject_duplicate_claims() {
     let entry = directory.path().join("main.dae");
     let child = directory.path().join("child.dae");
     let block = tun_block(&tun_parameters());
-    let main = "include { child.dae }\ndatapath { backend: tun\ndirect: endpoint }";
+    let main = "include { child.dae }\ndatapath { tun {} }";
     std::fs::write(&entry, main).unwrap();
     std::fs::write(&child, format!("datapath {{\n{block}\n}}")).unwrap();
     let loaded = Config::from_file(entry.to_str().unwrap()).unwrap();
@@ -600,12 +555,12 @@ fn tun_device_restart_identity_compares_every_setting() {
         assert!(!original.same_device_setup(&changed), "{key}");
         assert!(!changed.same_device_setup(&original), "{key}");
     }
-    let mut changed = original.clone();
-    changed.direct = None;
-    assert!(!original.same_device_setup(&changed));
-    changed = original.clone();
-    changed.backend = Backend::Xdp;
-    assert!(!original.same_device_setup(&changed));
+    for different in [
+        DatapathConfig::Tc(Default::default()),
+        DatapathConfig::Xdp(Default::default()),
+    ] {
+        assert!(!original.same_device_setup(&different));
+    }
 }
 
 #[test]
@@ -613,7 +568,7 @@ fn tun_direct_models_use_shared_canonical_admission() {
     let original = honk_config::parser::parse_dae_config(&tun_source(&tun_parameters())).unwrap();
     for case in 0..16 {
         let mut config = original.clone();
-        let tun = config.datapath.as_mut().unwrap().tun.as_mut().unwrap();
+        let tun = config.datapath.as_mut().unwrap().tun_mut().unwrap();
         match case {
             0 => tun.name.clear(),
             1 => tun.mtu = 1279,
@@ -674,17 +629,12 @@ fn tun_structured_interface_presence_and_parse_only_boundary_are_preserved() {
     value["table"] = 0.into();
     let parsed = Config::from_json_str(&tun_json(&value).to_string()).unwrap();
     assert!(parsed.validate().is_err());
-    let tc = Config::from_json_str(r#"{"datapath":{"backend":"tc","interfaces":[]}}"#).unwrap();
+    let tc = Config::from_json_str(r#"{"datapath":{"tc":{}}}"#).unwrap();
     tc.validate().unwrap();
     assert_eq!(
         serde_json::to_value(tc).unwrap()["datapath"],
-        serde_json::json!({
-            "backend":"tc", "direct":null, "xsk_mode":null, "interfaces":[]
-        })
+        serde_json::json!({"tc":{}})
     );
-    let xdp = Config::from_json_str(
-        r#"{"datapath":{"backend":"xdp","direct":"endpoint","interfaces":[]}}"#,
-    )
-    .unwrap();
+    let xdp = Config::from_json_str(r#"{"datapath":{"xdp":{"lan":[]}}}"#).unwrap();
     assert!(xdp.validate().is_err());
 }

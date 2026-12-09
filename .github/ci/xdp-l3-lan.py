@@ -719,7 +719,7 @@ def udp_offload(artifacts, state, address, route):
            internal_tun_ordinary_packets=tun_segments)
 
 
-def config_file(state, workers, static=STATIC, project=True, *, dns_projection=True):
+def config_file(state, workers, static=STATIC, project=True, *, dns_projection=True, optional=False):
     rule = 'domain(suffix: pass-shadow.test) -> direct(must)' if project else ''
     return f'''global {{
     dial_mode: domain+
@@ -735,14 +735,11 @@ dns {{
     upstream {{ default: 'udp://10.77.0.2:15353' -> direct }}
 }}
 datapath {{
-    backend: xdp
-    direct: endpoint
-    dns_projection: {str(dns_projection).lower()}
-    xsk_mode: copy
-    workers: {workers}
-    interface {{
-        dut0: lan
-        {OUTER}: l3_lan
+    xdp {{
+        dns_projection: {str(dns_projection).lower()}
+        xsk: copy
+        workers: {workers}
+        lan: dut0, {OUTER}{'?' if optional else ''}
     }}
 }}
 group {{ endpoint_relay {{
@@ -801,7 +798,7 @@ def reload_policy(process, log, config, source, request, *, rejected=False):
     text = wait_log(process, log, f'SIGHUP reload request {request} {outcome}', offset=offset)
     assert 'degraded' not in text.lower(), text
     if rejected:
-        assert 'datapath backend, Direct profile and device setup require restart' in text, text
+        assert 'datapath backend and device setup require restart' in text, text
     record('config-reload', request=request, outcome=outcome, physical_program=physical()[0])
 
 
@@ -873,7 +870,7 @@ def classifier_control(daemon, config, pins, artifacts, state):
         assert any(row.get('kind') == 'matchall' and row.get('pref') == 7 for row in before), before
         log = artifacts / 'classifier-rejected.log'
         process = start_daemon(owned, daemon, config, pins, log)
-        assert process.wait(timeout=20) > 0 and 'l3_lan has a conflicting legacy ingress filter' in log.read_text(), log
+        assert process.wait(timeout=20) > 0 and 'auxiliary LAN has a conflicting legacy ingress filter' in log.read_text(), log
         assert json.loads(tc('-j', 'filter', 'show', 'dev', OUTER, 'ingress')) == before
         no_live_links()
         record('classic-classifier-refused', filter=before)
@@ -938,7 +935,7 @@ def delete_reload_reuse(artifacts, state, process, log, config, workers, keys, p
         server, client, peer, origin, target, stamp = held_udp(owned, hold, current)
         devices = current['pair']
         owned.callback(os.close, dns.probe.bpf(14, dns.probe.Id(id=devices[0])))
-        committed = config_file(state, workers, NEXT_STATIC, project=False)
+        committed = config_file(state, workers, NEXT_STATIC, project=False, optional=(workers == 1))
         with trace_guest(state, [('net_dev_queue', (REUSED,)), ('net_dev_start_xmit', (REUSED,))]) as trace:
             try:
                 progress('before-delete')
@@ -955,7 +952,7 @@ def delete_reload_reuse(artifacts, state, process, log, config, workers, keys, p
                 reload_policy(process, log, config, committed, 1)
                 trial('physical-offline-new-policy', 'client', NEXT_STATIC, socket.SOCK_STREAM, 'static')
                 physical_committed = physical()[0]
-                reload_policy(process, log, config, config_file(state, 3 - workers), 2, rejected=True)
+                reload_policy(process, log, config, config_file(state, 3 - workers, optional=(workers == 1)), 2, rejected=True)
                 assert physical()[0] == physical_committed and OUTER not in links()
                 config.write_text(committed)
                 progress('delete-offline-second-progress')
@@ -1005,7 +1002,7 @@ def matrix(daemon, core, xsk, workers, artifacts, pins):
         namespaces = topology(owned, workers)
         (artifacts / 'topology.json').write_text(json.dumps(links(), indent=2))
         config, log = artifacts / 'honk.dae', artifacts / 'daemon.log'
-        initial = config_file(state, workers)
+        initial = config_file(state, workers, optional=True)
         config.write_text(initial)
         keys, peer_keys = keypair(), keypair()
         wg_peer(keys, peer_keys)
@@ -1028,26 +1025,47 @@ def matrix(daemon, core, xsk, workers, artifacts, pins):
                 exact_kernel_case(xsk, 'bpf::' + test, artifacts / test.rsplit('::', 1)[1], pins)
             no_live_links()
             ip('dut', 'link', 'del', OUTER)
+        # Keep the waiting-start and required-link rebind contracts distinct; changing '?' needs a restart.
+        required = workers == 2
+        if required:
+            with contextlib.ExitStack() as waiting:
+                probe_log = artifacts / 'waiting-start.log'
+                probe = start_daemon(waiting, daemon, config, pins, probe_log)
+                wait_log(probe, probe_log, 'XDP datapath ready')
+                wait_log(probe, probe_log, 'L3 LAN waiting_link')
+                probe_program, probe_maps, probe_index = physical()
+                with physical_progress(named_map(probe_program, 'honk_gw_hold'), realm(probe_maps, probe_index)) as progress:
+                    progress('physical-up-with-required-wg-still-missing')
+                probe.terminate()
+                assert probe.wait(timeout=20) == 0
+            no_live_links()
+            wg_outer(keys, peer_keys)
+            initial = config_file(state, workers)
+            config.write_text(initial)
         rules = [ip('dut', family, '-j', 'rule', 'show') for family in ('-4', '-6')]
         process = start_daemon(owned, daemon, config, pins, log)
         wait_log(process, log, 'XDP datapath ready')
-        wait_log(process, log, 'L3 LAN waiting_link')
+        if not required:
+            wait_log(process, log, 'L3 LAN waiting_link')
         assert os.path.samefile(daemon, Path('/proc', str(process.pid), 'exe'))
         program, maps, physical_index = physical()
         physical_realm = realm(maps, physical_index)
         devices = links()
-        assert physical_realm and OUTER not in devices and INNER in devices, devices
+        assert physical_realm and (OUTER in devices) == required and INNER in devices, devices
         queues = maps['honk_xdp_count'][4] - 4
         assert queues == workers == links()['dut0']['num_rx_queues']
         hold = named_map(program, 'honk_gw_hold')
         assert hold[2:4] == (48, 16), hold
-        record('startup-waiting-link', workers=workers, namespace_inodes=sorted(namespaces),
-               inner_chain=check_inner(devices[INNER], False), **owners(process.pid, log, ['dut0'], workers))
+        record('startup-required-link' if required else 'startup-waiting-link', workers=workers, namespace_inodes=sorted(namespaces),
+               inner_chain=check_inner(devices[INNER], required), **owners(process.pid, log, ['dut0'], workers))
 
         with physical_progress(hold, physical_realm) as progress:
-            progress('physical-up-with-wg-missing')
-            offset = log_cursor(log)
-            wg_outer(keys, peer_keys)
+            if required:
+                offset = 0
+            else:
+                progress('physical-up-with-wg-missing')
+                offset = log_cursor(log)
+                wg_outer(keys, peer_keys)
             if workers == 1:
                 wg_reset_peer(keys)
             current = binding(process, log, offset, 1420)

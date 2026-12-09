@@ -1,7 +1,4 @@
-use honk_config::{
-    datapath::{DatapathConfig, InterfaceRole},
-    parser::parse_dae_config,
-};
+use honk_config::{datapath::DatapathConfig, parser::parse_dae_config};
 use serde_json::json;
 
 fn admit(
@@ -11,27 +8,34 @@ fn admit(
     host: bool,
     workers: u8,
 ) -> Option<DatapathConfig> {
-    let mut text = format!("datapath {{\n backend: {backend}\n direct: {direct}\n");
-    let mut structured = json!({"backend": backend, "direct": direct});
+    let mut body = String::new();
+    let mut fields = json!({});
+    if direct != "endpoint" {
+        body += &format!("direct: {direct}\n");
+        fields["direct"] = direct.into();
+    }
     if workers != 1 {
-        text.push_str(&format!("workers: {workers}\n"));
-        structured["workers"] = json!(workers);
+        body += &format!("workers: {workers}\n");
+        fields["workers"] = workers.into();
     }
     if host {
-        text.push_str("host { interface { host0 } }\n");
-        structured["host"] = json!({"interfaces": ["host0"]});
+        body += "host: host0\n";
+        fields["host"] = json!(["host0"]);
     }
-    text.push_str("interface {\n");
-    for (name, role) in interfaces {
-        text.push_str(&format!("{name}: {role}\n"));
+    for &(name, role) in interfaces {
+        let (key, name) = if role == "l3_lan" {
+            ("lan", format!("{name}?"))
+        } else {
+            (role, name.to_string())
+        };
+        body += &format!("{key}: {name}\n");
+        if fields.get(key).is_none() {
+            fields[key] = json!([]);
+        }
+        fields[key].as_array_mut().unwrap().push(name.into());
     }
-    text.push_str("}\n}");
-    structured["interfaces"] = json!(
-        interfaces
-            .iter()
-            .map(|(name, role)| json!({"name": name, "role": role}))
-            .collect::<Vec<_>>()
-    );
+    let text = format!("datapath {{ {backend} {{\n{body}}} }}");
+    let structured = json!({backend:fields});
     let dae = parse_dae_config(&text)
         .ok()
         .and_then(|config| config.datapath);
@@ -83,17 +87,17 @@ fn auxiliary_interface_admission_matches_across_adapters() {
         assert!(admit("xdp", "endpoint", names, false, workers).is_none());
     }
     let config = admit("xdp", "endpoint", &physical_and_aux, false, 2).unwrap();
-    assert_eq!(config.interfaces[1].role, InterfaceRole::L3Lan);
-    assert!(config.effective_dns_projection());
+    assert!(config.xdp().unwrap().lan[0].optional);
+    assert!(config.xdp().unwrap().effective_dns_projection());
     let encoded = serde_json::to_string(&config).unwrap();
     let decoded: DatapathConfig = serde_json::from_str(&encoded).unwrap();
     assert_eq!(config, decoded);
     assert!(config.same_device_setup(&decoded));
     let mut changed = decoded;
-    changed.interfaces[1].name = "wg1".into();
+    changed.xdp_mut().unwrap().lan[0].name = "wg1".into();
     assert!(!config.same_device_setup(&changed));
-    changed.interfaces[1].name = "wg0".into();
-    changed.interfaces[1].role = InterfaceRole::Lan;
+    changed.xdp_mut().unwrap().lan[0].name = "wg0".into();
+    changed.xdp_mut().unwrap().lan[0].optional = false;
     assert!(!config.same_device_setup(&changed));
 }
 
@@ -113,7 +117,7 @@ fn auxiliary_limit_is_separate_from_physical_limit() {
             .map(|(index, name)| {
                 (
                     name.as_str(),
-                    if index < physical { "lan" } else { "l3_lan" },
+                    if index < physical { "wan" } else { "l3_lan" },
                 )
             })
             .collect();

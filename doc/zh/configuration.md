@@ -54,17 +54,16 @@ include {
 
 入口文件自身的配置段始终最先合并，不受 `include` 块位置影响；之后依次合并每个被包含文件及其后代。后出现的标量 key 覆盖先前的值。节点、订阅、组、DNS 上游、固定 TTL 和路由规则这类集合条目，按合并顺序追加。
 
-严格的 `datapath` 配置段不采用标量覆盖合并。每个配置项或子块（包括 `dns_projection`）在所有合并分段和被包含文件中最多声明一次。
+`datapath` 只选一个后端：`tc {}`、`xdp { ... }` 或 `tun { ... }`。省略或写 `datapath {}` 都选择 TC。多个文件可补充同一后端；LAN、WAN 和 Host 列表按声明顺序追加，重名、重复标量或混用后端均拒绝。XDP 和 TUN 在省略 NFQUEUE 时自动关闭它，显式启用则拒绝。只有裸 IP LAN 可用 `?` 等待缺失接口，已存在的以太网口带 `?` 会被拒绝。
 
 XDP Endpoint 网关配置逻辑 LAN 接口（允许带地址的以太网接口或 bond），也可为每个成员选择 Auto：
 
 ```dae
-global { nfqueue_enable: false }
 datapath {
-    backend: xdp
-    direct: endpoint
-    xsk_mode: auto
-    interface { bond0: lan }
+    xdp {
+        lan: bond0, wg0?
+        xsk: auto
+    }
 }
 routing {
     dip(10.10.10.1) && dport(53) -> direct(must)
@@ -74,7 +73,7 @@ routing {
 
 只有该地址的本机 listener 应接收 53 流量时才需要 DNS 规则，并须放在域名规则之前。见[网关准入与限制](./design/datapath.md#full-xdp-启动)。
 
-XDP Endpoint LAN 默认可用本 LAN 学到的 DNS 应答，将符合条件的 TCP SYN 或完整 UDP 数据报交给内核路由。需要重组的 IP 分片不能建立 DNS 原生 UDP 流。除物理捕获口外，还可声明 `wg0: l3_lan` 作为独立的[辅助 LAN](./reference/global.md#辅助-l3-lan)。设置 `datapath.dns_projection: false` 并重启可对两个协议关闭 [DNS 派生路由](./reference/global.md#xdp-endpoint-dns-投影)。 可另配[本机出口](./reference/global.md#xdp-host-endpoint)，共用独立的 Host DNS 域；它不授予 LAN DNS 事实。
+XDP Endpoint LAN 默认可用本 LAN 学到的 DNS 应答，将符合条件的 TCP SYN 或完整 UDP 数据报交给内核路由。需要重组的 IP 分片不能建立 DNS 原生 UDP 流。除物理捕获口外，还可声明 `lan: bond0, wg0?` 作为独立的[辅助 LAN](./reference/global.md#辅助-l3-lan)。设置 `datapath.xdp.dns_projection: false` 并重启可对两个协议关闭 [DNS 派生路由](./reference/global.md#xdp-endpoint-dns-投影)。 可另配[本机出口](./reference/global.md#xdp-host-endpoint)，共用独立的 Host DNS 域；它不授予 LAN DNS 事实。
 
 ## 运行时数据目录
 

@@ -12,7 +12,7 @@ use crate::control::{
     packet_endpoint::{PacketEndpointOwner, PacketEndpoints},
 };
 use anyhow::{Context as _, ensure};
-use honk_config::{Config, datapath::Backend};
+use honk_config::{Config, datapath::DatapathConfig};
 use honk_datapath::ScopeId;
 use honk_netstack::{MemoryBudget, TxCaps};
 use honk_xsk::topology::Topology;
@@ -41,21 +41,14 @@ pub(super) const STANDALONE_TX_CAPS: TxCaps = TxCaps {
     ..HOST_FACTS_TX_CAPS
 };
 pub(crate) fn validate_config(config: &Config) -> anyhow::Result<()> {
-    let Some(datapath) = config
-        .datapath
-        .as_ref()
-        .filter(|value| value.backend == Backend::Tun)
-    else {
+    let Some(DatapathConfig::Tun(tun)) = &config.datapath else {
         return Ok(());
     };
     ensure!(
-        !datapath
-            .tun
-            .as_ref()
-            .is_some_and(|tun| tun.host_facts && tun.queues > 1),
+        !tun.host_facts || tun.queues <= 1,
         "TUN host_facts requires a single queue"
     );
-    datapath.validate()?;
+    tun.validate()?;
     ensure!(
         !config.global.nfqueue_enable,
         "{}",
@@ -79,7 +72,7 @@ pub(crate) fn validate_config(config: &Config) -> anyhow::Result<()> {
         mark != 0 && mark & 0xc800_0000 == 0,
         "TUN requires an exact nonreserved bypass mark"
     );
-    let host_facts = datapath.tun.as_ref().is_some_and(|tun| tun.host_facts);
+    let host_facts = tun.host_facts;
     ensure!(
         !host_facts || cfg!(feature = "packet-ebpf"),
         "TUN host_facts requires the built ebpf feature and actual source admission"
@@ -100,11 +93,7 @@ pub(crate) fn validate_config(config: &Config) -> anyhow::Result<()> {
 pub(crate) fn validate_runtime(config: &Config, mock: bool) -> anyhow::Result<()> {
     validate_config(config)?;
     ensure!(
-        !mock
-            || !config
-                .datapath
-                .as_ref()
-                .is_some_and(|value| value.backend == Backend::Tun),
+        !mock || !matches!(config.datapath, Some(DatapathConfig::Tun(_))),
         "TUN is a real device backend and rejects --mock-ebpf"
     );
     Ok(())
@@ -472,7 +461,7 @@ async fn run_owned(
     let tun = config
         .datapath
         .as_ref()
-        .and_then(|value| value.tun.as_ref())
+        .and_then(|value| value.tun())
         .unwrap();
     if tun.queues > 1 {
         return multiqueue::run(plane, &config, budget, admission, dns, capacity).await;

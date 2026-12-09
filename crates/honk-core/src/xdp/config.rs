@@ -1,16 +1,12 @@
 use super::*;
 
 pub(crate) fn validate_config(config: &Config) -> anyhow::Result<()> {
-    let Some(datapath) = config
-        .datapath
-        .as_ref()
-        .filter(|value| value.backend == Backend::Xdp)
-    else {
+    let Some(DatapathConfig::Xdp(datapath)) = &config.datapath else {
         return Ok(());
     };
     datapath.validate()?;
     ensure!(
-        datapath.host.is_none() || cfg!(feature = "packet-ebpf"),
+        datapath.host.is_empty() || cfg!(feature = "packet-ebpf"),
         "XDP Host capture requires the built ebpf feature and actual Host runtime admission"
     );
     ensure!(
@@ -20,7 +16,7 @@ pub(crate) fn validate_config(config: &Config) -> anyhow::Result<()> {
     );
     ensure!(
         config.global.lan_interface.is_empty() && config.global.wan_interface.is_empty(),
-        "XDP interfaces and trusted LAN/WAN roles belong only in datapath.interface"
+        "XDP interfaces and trusted LAN/WAN roles belong only in datapath.xdp"
     );
     ensure!(
         config.routing.default_mark.unwrap_or(0) == 0
@@ -191,14 +187,12 @@ pub(super) fn realm_worker_count(workers: usize, queues: impl Iterator<Item = us
 }
 
 pub(super) fn direct_relay_eligible(
-    direct: Option<DirectProfile>,
     workers: u8,
     owners: usize,
     members: usize,
     physical: bool,
 ) -> bool {
-    direct == Some(DirectProfile::Endpoint)
-        && (1..=MAX_XDP_WORKERS).contains(&workers)
+    (1..=MAX_XDP_WORKERS).contains(&workers)
         && owners == usize::from(workers)
         && members == 1
         && physical
@@ -220,6 +214,7 @@ pub(super) async fn prepare(
     let datapath = config
         .datapath
         .as_ref()
+        .and_then(DatapathConfig::xdp)
         .context("XDP configuration missing")?;
     let mut issues: Vec<(&'static str, String, String)> = Vec::with_capacity(256);
     let mut omitted = 0usize;
@@ -234,35 +229,54 @@ pub(super) async fn prepare(
         record("configuration", "capture", format!("{error:#}"));
     }
     let metadata_len = METADATA_LEN;
-    let requested_mode = match datapath.effective_xsk_mode() {
+    let requested_mode = match datapath.effective_xsk() {
         XskMode::Auto => None,
         XskMode::Copy => Some(BindMode::Copy),
         XskMode::ZeroCopy => Some(BindMode::ZeroCopy),
     };
-    let plan = match CapturePlan::discover(&datapath.interfaces) {
-        Ok(plan) => Some(plan),
-        Err(error) => {
-            for (reason, details) in layout_admission_issues(&error) {
-                record(reason, "capture", details);
+    let specs: Vec<_> = datapath
+        .lan
+        .iter()
+        .map(|l| honk_xsk::topology::LanSpec {
+            name: &l.name,
+            optional: l.optional,
+        })
+        .collect();
+    let mut auxiliary_interfaces = Vec::new();
+    let plan =
+        match honk_xsk::topology::partition_capture(&specs, &datapath.wan).and_then(|partition| {
+            match partition {
+                Ok(layout) => {
+                    auxiliary_interfaces = layout.l3_lan;
+                    CapturePlan::discover(layout.physical_lan, layout.physical_wan).map(Some)
+                }
+                Err(issues) => {
+                    for issue in issues {
+                        record("capture_layout", issue.device, issue.reason.to_string());
+                    }
+                    record(
+                        "NOT_CHECKED",
+                        "capture",
+                        "member and topology checks depend on capture_layout".into(),
+                    );
+                    Ok(None)
+                }
             }
-            None
-        }
-    };
-    let auxiliary_interfaces = || {
-        datapath
-            .interfaces
-            .iter()
-            .filter(|port| port.role == honk_config::datapath::InterfaceRole::L3Lan)
-    };
-    let lan_count = auxiliary_interfaces().count();
-    let host_ports = datapath
-        .host
-        .as_ref()
-        .map_or(&[][..], |host| host.interfaces.as_slice());
+        }) {
+            Ok(plan) => plan,
+            Err(e) => {
+                for (reason, details) in layout_admission_issues(&e) {
+                    record(reason, "capture", details);
+                }
+                None
+            }
+        };
+    let lan_count = auxiliary_interfaces.len();
+    let host_ports = &datapath.host;
     let has_host = !host_ports.is_empty();
+
     let aux_count = lan_count + host_ports.len();
-    let gateway_enabled = datapath.direct == Some(DirectProfile::Endpoint)
-        && (has_host || !datapath.interfaces.is_empty());
+    let gateway_enabled = has_host || !datapath.lan.is_empty() || !datapath.wan.is_empty();
     if gateway_enabled
         && let Some((reason, details)) =
             gateway_time_namespace_issue(timens::monotonic_namespace_offset())
@@ -460,6 +474,64 @@ pub(super) async fn prepare(
     } else {
         None
     };
+    let realm_keys = plan
+        .as_ref()
+        .map(CapturePlan::realm_keys)
+        .unwrap_or_default();
+    let capture_names = || {
+        datapath
+            .lan
+            .iter()
+            .map(|l| l.name.as_str())
+            .chain(datapath.wan.iter().map(String::as_str))
+    };
+    if let Some(plan) = &plan {
+        let physical = plan
+            .realms()
+            .iter()
+            .filter(|realm| realm.vlan_count == 0)
+            .count();
+        for (invalid, reason) in [
+            (physical > 16, "physical roots exceed sixteen"),
+            (
+                lan_count > honk_config::datapath::MAX_L3_LANS,
+                "auxiliary LANs exceed eight",
+            ),
+            (
+                physical == 0 && lan_count != 0,
+                "auxiliary LANs require a physical root",
+            ),
+            (
+                physical == 0 && datapath.effective_workers() > 1,
+                "multiple workers require a physical root",
+            ),
+            (
+                physical == 0 && !has_host,
+                "capture requires a physical root or Host",
+            ),
+            (
+                realm_keys.len() + aux_count
+                    > honk_ebpf_common::xdp_gateway::GATEWAY_REALM_CAPACITY as usize,
+                "physical and auxiliary capture keys exceed the gateway realm table",
+            ),
+        ] {
+            if invalid {
+                record("capture_layout", "capture", reason.into());
+            }
+        }
+        for name in (0..lan_count)
+            .map(tcx_aux::PreparedAux::device_name)
+            .chain((0..host_ports.len()).map(tcx_aux::PreparedAux::host_device_name))
+        {
+            if capture_names().any(|n| n == name) || host_ports.contains(&name) {
+                record(
+                    "interface_collision",
+                    &name,
+                    "configured interface collides with a private TUN".into(),
+                );
+            }
+        }
+    }
     if !issues.is_empty() {
         anyhow::bail!(admission_failure(&issues, omitted));
     }
@@ -468,7 +540,6 @@ pub(super) async fn prepare(
     let memory = memory.context("capture metadata budget was not checked")?;
     let (workers, inboxes) = workers.context("capture workers were not checked")?;
     let mut zones = zones.context("gateway zones were not checked")?;
-    let realm_keys = plan.realm_keys();
     let mut placements = worker::Placements::new(realm_keys.len(), &budget)?;
     let (namespace, links) = fib?;
     let topology = topology.context("capture topology was not checked")?;
@@ -485,37 +556,28 @@ pub(super) async fn prepare(
     let mut scope_pairs = Vec::with_capacity(realm_count + aux_count);
     let mut auxiliary = Vec::with_capacity(aux_count);
     if aux_count != 0 {
-        ensure!(
-            realm_keys.len() + aux_count
-                <= honk_ebpf_common::xdp_gateway::GATEWAY_REALM_CAPACITY as usize,
-            "physical and auxiliary capture keys exceed the gateway realm table"
-        );
-        let private_names = (0..lan_count)
-            .map(tcx_aux::PreparedAux::device_name)
-            .chain((0..host_ports.len()).map(tcx_aux::PreparedAux::host_device_name));
-        for name in private_names {
-            ensure!(
-                datapath.interfaces.iter().all(|port| port.name != name)
-                    && !host_ports.contains(&name),
-                "configured interface {name} collides with a private TUN"
-            );
-        }
         let tasks = aux_tasks::AuxTasks::reserve(aux_count, &budget, plane.shutdown_intent())?;
         assert!(workers.auxiliary.set(tasks).is_ok());
-        for (index, port) in auxiliary_interfaces().enumerate() {
+        for (index, port) in auxiliary_interfaces.iter().enumerate() {
             let id = u32::try_from(plan.realms().len() + index + 1)?;
-            let (aux, scope, owner) = tcx_aux::PreparedAux::new(&port.name, id, index, &budget)?;
+            let (aux, scope, owner) =
+                tcx_aux::PreparedAux::new(port.spec.name, port.spec.optional, id, index, &budget)?;
             let realm = PacketRealm::singleton(scope)?;
             scope_pairs.push((realm, vec![owner]));
             auxiliary.push(aux);
         }
+        let host_captures: Vec<_> = if has_host {
+            capture_names().collect()
+        } else {
+            Vec::new()
+        };
         for (index, name) in host_ports.iter().enumerate() {
             let id = u32::try_from(realm_count + lan_count + index + 1)?;
             let (aux, scope, owner) = tcx_aux::PreparedAux::new_host(
                 name,
                 id,
                 index,
-                datapath.interfaces.iter().map(|p| p.name.as_str()),
+                host_captures.iter().copied(),
                 host_ports
                     .iter()
                     .filter(|sibling| *sibling != name)
@@ -732,7 +794,6 @@ pub(super) async fn prepare(
         );
         // A local reactor owns exactly one actual queue of a single physical member.
         let local = direct_relay_eligible(
-            datapath.direct,
             datapath.effective_workers(),
             device.info.queues.len(),
             members.len(),
@@ -826,9 +887,7 @@ pub(super) async fn prepare(
             let lan =
                 plan.realms()
                     .iter()
-                    .filter(|realm| {
-                        dns_projection && realm.role == honk_config::datapath::InterfaceRole::Lan
-                    })
+                    .filter(|realm| dns_projection && realm.role == InterfaceRole::Lan)
                     .map(|realm| (realm_scopes[&realm.realm_id], realm.realm_id))
                     .chain(
                         auxiliary

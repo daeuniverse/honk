@@ -1,42 +1,37 @@
 use super::*;
-use honk_config::datapath::Backend;
+use honk_config::datapath::{DatapathConfig, LanInterface, TunConfig, XdpConfig};
 
-const PACKET_BACKENDS: [Backend; 2] = [Backend::Xdp, Backend::Tun];
+const PACKET_BACKENDS: [bool; 2] = [false, true];
 
 async fn packet_plane(
-    backend: Backend,
+    tun: bool,
     mode: &str,
     selection: &str,
 ) -> (ControlPlane, tokio::net::TcpListener) {
-    packet_plane_with(backend, mode, selection, |_| {}).await
+    packet_plane_with(tun, mode, selection, |_| {}).await
 }
 
 async fn packet_plane_with(
-    backend: Backend,
+    tun: bool,
     mode: &str,
     selection: &str,
     configure: impl FnOnce(&mut honk_config::Config),
 ) -> (ControlPlane, tokio::net::TcpListener) {
     let (plane, health) = xdp_plane_with(mode, selection, configure).await;
-    if backend == Backend::Tun {
+    if tun {
         // Supervisor fixtures share ordinary process mark initialization; real TUN startup is VM-only.
         let mut config = (*plane.published.load().config).clone();
-        config.datapath = Some(honk_config::datapath::DatapathConfig {
-            backend,
-            direct: Some(honk_config::datapath::DirectProfile::Endpoint),
-            tun: Some(honk_config::datapath::TunConfig {
-                name: "honk0".into(),
-                mtu: 1500,
-                queues: 1,
-                address4: Some("198.18.0.1".parse().unwrap()),
-                address6: Some("fd00:686f:6e6b:100::1".parse().unwrap()),
-                table: 202,
-                rule_priority: 10000,
-                host_facts: false,
-                capture: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
-            }),
-            ..Default::default()
-        });
+        config.datapath = Some(DatapathConfig::Tun(TunConfig {
+            name: "honk0".into(),
+            mtu: 1500,
+            queues: 1,
+            address4: Some("198.18.0.1".parse().unwrap()),
+            address6: Some("fd00:686f:6e6b:100::1".parse().unwrap()),
+            table: 202,
+            rule_priority: 10000,
+            host_facts: false,
+            capture: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+        }));
         config.validate_assembled().unwrap();
         plane
             .published
@@ -55,7 +50,7 @@ async fn start_packet(
         .config
         .datapath
         .as_ref()
-        .is_some_and(|datapath| datapath.backend == Backend::Tun);
+        .is_some_and(|datapath| datapath.tun().is_some());
     if !tun {
         let (endpoints, owner) = PacketEndpoints::new(plane, scopes, capacity).await?;
         return Ok((endpoints, owner, Vec::new()));
@@ -104,15 +99,13 @@ pub(in crate::control) async fn xdp_plane_with(
 ) -> (ControlPlane, tokio::net::TcpListener) {
     let (mut plane, health) = local_plane_with(|config| {
         config.global.nfqueue_enable = false;
-        config.datapath = Some(honk_config::datapath::DatapathConfig {
-            backend: honk_config::datapath::Backend::Xdp,
-            direct: Some(honk_config::datapath::DirectProfile::Endpoint),
-            interfaces: vec![honk_config::datapath::XdpInterface {
+        config.datapath = Some(DatapathConfig::Xdp(XdpConfig {
+            lan: vec![LanInterface {
                 name: "dut0".into(),
-                role: honk_config::datapath::InterfaceRole::Lan,
+                optional: false,
             }],
             ..Default::default()
-        });
+        }));
         configure(config);
         config.validate_assembled().unwrap();
     })
@@ -131,7 +124,7 @@ async fn configured_packet_startup_initializes_exact_mode_flags_before_capture()
     };
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        for backend in PACKET_BACKENDS {
+        for tun in PACKET_BACKENDS {
             for (mode, selection, expected) in [
                 ("Rule", "block", RULE),
                 ("Direct", "block", ALL),
@@ -140,7 +133,7 @@ async fn configured_packet_startup_initializes_exact_mode_flags_before_capture()
             ] {
                 let budget = MemoryBudget::new(32 << 20);
                 let (scope, scope_owner) = scope(&budget);
-                let (plane, _health) = packet_plane(backend, mode, selection).await;
+                let (plane, _health) = packet_plane(tun, mode, selection).await;
                 let policy = Arc::clone(&plane.ebpf);
                 let flags = plane.datapath_flags_handle().unwrap();
                 let restored = flags.snapshot();
@@ -168,10 +161,10 @@ async fn configured_packet_startup_initializes_exact_mode_flags_before_capture()
 #[tokio::test]
 async fn configured_packet_flag_failure_retains_cleanup_until_output_returns() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        for backend in PACKET_BACKENDS {
+        for tun in PACKET_BACKENDS {
             let budget = MemoryBudget::new(32 << 20);
             let (scope, scope_owner) = scope(&budget);
-            let (plane, _health) = packet_plane(backend, "Direct", "block").await;
+            let (plane, _health) = packet_plane(tun, "Direct", "block").await;
             let projection = plane.dns_controller.routing_projection();
             let stopped = Arc::clone(&plane.shutdown_requested);
             let policy = Arc::clone(&plane.ebpf);
@@ -417,10 +410,10 @@ async fn normal_close_aborts_packet_protocol_before_waiting_for_selector_retirem
 #[tokio::test]
 async fn configured_packet_running_waits_for_actual_capture_activation() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        for backend in PACKET_BACKENDS {
+        for tun in PACKET_BACKENDS {
             let budget = MemoryBudget::new(32 << 20);
             let (scope, scope_owner) = scope(&budget);
-            let (mut plane, _health) = packet_plane(backend, "Rule", "block").await;
+            let (mut plane, _health) = packet_plane(tun, "Rule", "block").await;
             *plane.ebpf.write().await = Box::new(crate::ebpf::userspace::UserspaceBackend::new(
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 Arc::new(parking_lot::RwLock::new(
@@ -963,10 +956,10 @@ async fn configured_packet_reload_authorizes_subscription_workers() {
     use crate::control::{ControlCommand, commands::ReloadOutcome};
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        for backend in PACKET_BACKENDS {
+        for tun in PACKET_BACKENDS {
             let budget = MemoryBudget::new(32 << 20);
             let (scope, scope_owner) = scope(&budget);
-            let (plane, _health) = packet_plane(backend, "Rule", "block").await;
+            let (plane, _health) = packet_plane(tun, "Rule", "block").await;
             let config = plane.published();
             let commands = plane.command_sender();
             let mut candidate = (*config.load().config).clone();
@@ -1044,15 +1037,14 @@ async fn tun_dual_capture_cold_start_fits_with_retained_producer_charge() {
             capture_scope_with_output(1500, 2, 128, u16::MAX as usize, caps, &budget).unwrap();
         host.0.prepare_host().unwrap();
         let dns_scope = plain.0.scope();
-        let (plane, _health) = packet_plane(Backend::Tun, "Rule", "block").await;
+        let (plane, _health) = packet_plane(true, "Rule", "block").await;
         {
             let mut config = (*plane.published.load().config).clone();
             config
                 .datapath
                 .as_mut()
                 .unwrap()
-                .tun
-                .as_mut()
+                .tun_mut()
                 .unwrap()
                 .host_facts = true;
             plane
@@ -1102,7 +1094,7 @@ async fn xdp_sharded_startup_funds_required_owners_before_optional_output() {
             realm
                 .install_admission_fence(Arc::clone(&admission))
                 .unwrap();
-            let (plane, _health) = packet_plane(Backend::Xdp, "Rule", "block").await;
+            let (plane, _health) = packet_plane(false, "Rule", "block").await;
             let projection = plane.dns_controller.routing_projection();
             let capacity = plane.packet_udp_capacity();
             let (endpoints, mut owner, mut drivers) = PacketEndpoints::start_driven(
@@ -1190,15 +1182,14 @@ async fn tun_driven_startup_enforces_configured_multiqueue_plain_realm() {
             }
             Layout::Plain | Layout::WrongDns => {}
         }
-        let (plane, _health) = packet_plane(Backend::Tun, "Rule", "block").await;
+        let (plane, _health) = packet_plane(true, "Rule", "block").await;
         plane.published.update_for_test(|g| {
             let config = &mut g.config;
             let tun = Arc::make_mut(&mut *config)
                 .datapath
                 .as_mut()
                 .unwrap()
-                .tun
-                .as_mut()
+                .tun_mut()
                 .unwrap();
             tun.queues = queues;
             tun.host_facts = matches!(layout, Layout::HostFacts);
@@ -1256,15 +1247,14 @@ async fn tun_driven_startup_requires_configured_host_and_plain_dns_identity() {
                 1 => host.scope(),
                 _ => ScopeId::HOST,
             };
-            let (plane, _health) = packet_plane(Backend::Tun, "Rule", "block").await;
+            let (plane, _health) = packet_plane(true, "Rule", "block").await;
             {
                 let mut config = (*plane.published.load().config).clone();
                 config
                     .datapath
                     .as_mut()
                     .unwrap()
-                    .tun
-                    .as_mut()
+                    .tun_mut()
                     .unwrap()
                     .host_facts = host_facts;
                 plane
@@ -1308,7 +1298,7 @@ async fn tun_driven_startup_requires_configured_host_and_plain_dns_identity() {
 async fn tun_dns_bind_requires_preparation_before_startup() {
     let budget = MemoryBudget::new(32 << 20);
     let (scope, scope_owner) = scope(&budget);
-    let (plane, _health) = packet_plane_with(Backend::Tun, "Rule", "block", |config| {
+    let (plane, _health) = packet_plane_with(true, "Rule", "block", |config| {
         config.dns.bind = "tcp+udp://localhost:0".into();
     })
     .await;
@@ -1341,7 +1331,7 @@ async fn tun_dns_bind_requires_preparation_before_startup() {
 }
 
 #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
-async fn configured_dns_startup(backend: Backend) {
+async fn configured_dns_startup(tun: bool) {
     let reservation = super::super::super::dns_listener::BoundDnsListener::bind(
         &honk_config::dns::DnsBindEndpoint::parse("tcp+udp://127.0.0.1:0").unwrap(),
         None,
@@ -1350,23 +1340,19 @@ async fn configured_dns_startup(backend: Backend) {
     let address = reservation.local_addr();
     let hosts = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(hosts.path(), "full:packet.example.com 192.0.2.44\n").unwrap();
-    let (plane, _health) = packet_plane_with(backend, "Rule", "block", |config| {
+    let (plane, _health) = packet_plane_with(tun, "Rule", "block", |config| {
         config.dns.bind = format!("tcp+udp://{address}");
         config.dns.hosts = vec![hosts.path().to_str().unwrap().into()];
     })
     .await;
-    let prepared = if backend == Backend::Tun {
+    let prepared = if tun {
         PacketEndpoints::prepare_dns_bind(plane.published.load().config.as_ref()).unwrap()
     } else {
         None
     };
     let budget = MemoryBudget::new(32 << 20);
     let (scope, scope_owner) = scope(&budget);
-    let dns_scope = if backend == Backend::Tun {
-        scope.scope()
-    } else {
-        ScopeId::HOST
-    };
+    let dns_scope = if tun { scope.scope() } else { ScopeId::HOST };
     drop(reservation);
     let (endpoints, mut owner, mut drivers) =
         PacketEndpoints::start_driven(plane, vec![(scope, scope_owner)], 1, prepared, dns_scope)
@@ -1416,8 +1402,8 @@ fn tun_dns_bind_starts_with_prepared_addresses_and_marks_both_transports() {
             .build()
             .unwrap()
             .block_on(async {
-                for backend in PACKET_BACKENDS {
-                    tokio::time::timeout(Duration::from_secs(10), configured_dns_startup(backend))
+                for tun in PACKET_BACKENDS {
+                    tokio::time::timeout(Duration::from_secs(10), configured_dns_startup(tun))
                         .await
                         .expect("prepared configured packet DNS must start both transports");
                 }

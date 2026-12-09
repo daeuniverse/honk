@@ -499,7 +499,7 @@ async fn close_and_activation_orders_keep_capture_closed() {
     before.begin_close();
     assert!(
         before
-            .activate(&shutdown, &endpoints, None, std::iter::empty())
+            .activate(&shutdown, &endpoints, std::iter::empty())
             .is_err()
     );
     assert!(!before.admission.load(Ordering::Acquire));
@@ -512,10 +512,7 @@ async fn close_and_activation_orders_keep_capture_closed() {
         late.failed(0, anyhow::anyhow!("failed during final PF check"));
         (packet, 1, true)
     });
-    assert!(
-        late.activate(&shutdown, &endpoints, Some(DirectProfile::Endpoint), probe)
-            .is_err()
-    );
+    assert!(late.activate(&shutdown, &endpoints, probe).is_err());
     assert!(!late.admission.load(Ordering::Acquire));
     assert!(!packet.owners()[0].direct_relay_published());
     tokio::task::spawn_blocking(move || drop(primary))
@@ -530,7 +527,7 @@ async fn close_and_activation_orders_keep_capture_closed() {
         }
         assert!(
             after
-                .activate(&shutdown, &endpoints, None, std::iter::empty())
+                .activate(&shutdown, &endpoints, std::iter::empty())
                 .is_err()
         );
         assert!(!after.admission.load(Ordering::Acquire));
@@ -541,7 +538,7 @@ async fn close_and_activation_orders_keep_capture_closed() {
             .register(&std::task::Waker::from(Arc::clone(&poll.wake)));
         assert!(!poll.wake.is_pending());
         after
-            .activate(&shutdown, &endpoints, None, std::iter::empty())
+            .activate(&shutdown, &endpoints, std::iter::empty())
             .unwrap();
         assert!(after.admission.load(Ordering::Acquire));
         assert!(poll.wake.is_pending());
@@ -549,7 +546,7 @@ async fn close_and_activation_orders_keep_capture_closed() {
         after.admission.store(false, Ordering::Release);
         assert!(
             after
-                .activate(&shutdown, &endpoints, None, std::iter::empty())
+                .activate(&shutdown, &endpoints, std::iter::empty())
                 .is_err()
         );
         assert!(!after.admission.load(Ordering::Acquire));
@@ -557,7 +554,7 @@ async fn close_and_activation_orders_keep_capture_closed() {
     let running = shared(1, &budget);
     running.ready(0);
     running
-        .activate(&shutdown, &endpoints, None, std::iter::empty())
+        .activate(&shutdown, &endpoints, std::iter::empty())
         .unwrap();
     running.failed(0, anyhow::anyhow!("failed after activation"));
     assert!(!running.admission.load(Ordering::Acquire));
@@ -567,7 +564,7 @@ async fn close_and_activation_orders_keep_capture_closed() {
     shutdown.request();
     assert!(
         requested
-            .activate(&shutdown, &endpoints, None, std::iter::empty())
+            .activate(&shutdown, &endpoints, std::iter::empty())
             .is_err()
     );
     assert!(!requested.admission.load(Ordering::Acquire));
@@ -649,7 +646,7 @@ async fn partial_startup_failure_joins_registered_worker() {
     assert!(shared.is_closing());
     assert!(
         shared
-            .activate(&shutdown, &endpoints, None, std::iter::empty())
+            .activate(&shutdown, &endpoints, std::iter::empty())
             .is_err()
     );
     drop((grant, refused));

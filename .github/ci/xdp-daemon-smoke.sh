@@ -497,13 +497,13 @@ run_dns_shadow_wire() {
     for profile in udp-static-1 udp-dns-1 udp-static-2 udp-dns-2 tcp-static-1 tcp-dns-1 tcp-static-2 tcp-dns-2; do
         protocol=${profile%%-*}
         workers=${profile##*-}
-        dns_switch= other_lan= earlier_group= earlier_policy= wan='dut1: wan'
+        dns_switch= other_lan= earlier_group= earlier_policy= wan='wan: dut1'
         if [[ $profile == *-static-* ]]; then dns_switch='dns_projection: false'; fi
         if [[ $protocol == udp ]]; then
             earlier_group="group { udp_endpoint { filter: name('direct')
                 final: direct } }"
             earlier_policy='dip(198.51.100.2/32) && dport(18155) -> udp_endpoint'
-            if [[ $workers == 1 ]]; then other_lan='dut2: lan'; fi
+            if [[ $workers == 1 ]]; then other_lan=', dut2'; fi
         fi
         if [[ $workers == 1 ]]; then
             dns_wire_channels 1
@@ -528,15 +528,12 @@ dns {
     upstream { default: 'udp://10.77.0.2:15353' }
 }
 datapath {
-    backend: xdp
-    direct: endpoint
-    xsk_mode: copy
-    workers: $workers
-    $dns_switch
-    interface {
-        dut0: lan
+    xdp {
+        xsk: copy
+        workers: $workers
+        $dns_switch
+        lan: dut0$other_lan
         $wan
-        $other_lan
     }
 }
 $earlier_group
@@ -1155,7 +1152,7 @@ for family, address in ((socket.AF_INET, '198.51.100.2'), (socket.AF_INET6, 'fd0
             if mode == 'endpoint' and family == socket.AF_INET and kind == socket.SOCK_DGRAM:
                 original = pathlib.Path(sys.argv[2]).read_text()
                 for binding, expected in [('copy', 'applied'), ('zerocopy', 'rejected'), ('', 'rejected')]:
-                    candidate = original.replace('xsk_mode: copy', f'xsk_mode: {binding}' if binding else '')
+                    candidate = original.replace('xsk: copy', f'xsk: {binding}' if binding else '')
                     reload_config(candidate, expected)
                     sock.sendall(payload)
                     assert sock.recv(4096) == payload, 'binding-mode reload disturbed the existing flow'
@@ -1169,10 +1166,10 @@ if two_queue:
         path.write_text(mask)
 PY
 write_config() {
-    local file=$1 backend=$2 direct=$3 binding= packet_policy= polling= log_level=info dns="dns { bind: '' }"
-    if [[ ${4:-} == endpoint-2q ]]; then backend+=$'\n    workers: 2'; fi
-    if [[ -n ${5:-} ]]; then binding="xsk_mode: $5"; fi
-    if [[ ${4:-} == endpoint ]]; then
+    local file=$1 profile=${2:-} backend=${4:-xdp} workers= binding= packet_policy= polling= log_level=info dns="dns { bind: '' }"
+    if [[ $profile == endpoint-2q ]]; then workers='workers: 2'; fi
+    if [[ -n ${3:-} ]]; then binding="xsk: $3"; fi
+    if [[ $profile == endpoint ]]; then
         dns="dns {
     bind: ''
     optimistic_cache_ttl: 0
@@ -1181,7 +1178,7 @@ write_config() {
         packet_policy="dport(18083) -> direct(must)
     domain(packet-path.test) -> block"
     fi
-    if [[ $direct == 'direct: endpoint' && -z $packet_policy ]]; then
+    if [[ -z $packet_policy ]]; then
         # endpoint-candidate-unflagged needs a barrier because D1 passes static Direct to the kernel.
         # endpoint-crash needs a barrier to establish Endpoint traffic before SIGKILL.
         # endpoint-vlan needs a barrier to test the Endpoint VLAN consumer rather than D1 PASS.
@@ -1190,7 +1187,7 @@ write_config() {
         # endpoint-jumbo needs a barrier to test real Endpoint SG consumption rather than D1 PASS.
         packet_policy='domain(endpoint-consumer.invalid) -> block'
     fi
-    if [[ ${4:-} == endpoint ]]; then
+    if [[ $profile == endpoint ]]; then
         log_level=debug
         polling="poll_mode: event
     busy_poll {
@@ -1217,13 +1214,12 @@ global {
 }
 $dns
 datapath {
-    $backend
-    $direct
-    $binding
-    $polling
-    interface {
-        dut0: lan
-        dut1: wan
+    $backend {
+        $workers
+        $binding
+        $polling
+        lan: dut0
+        wan: dut1
     }
 }
 routing {
@@ -1232,12 +1228,12 @@ routing {
 }
 EOF
 }
-write_config "$work/asymmetric.dae" 'backend: xdp' 'direct: endpoint' '' 'copy'
+write_config "$work/asymmetric.dae" '' 'copy'
 mark_phase admission begin
 python3 - "$work/asymmetric.dae" <<'PY'
 import pathlib, sys
 path = pathlib.Path(sys.argv[1])
-path.write_text(path.read_text().replace('dut0: lan', 'asym: lan'))
+path.write_text(path.read_text().replace('lan: dut0', 'lan: asym'))
 PY
 for rx in 2 1; do
     tx=$((3 - rx))
@@ -1287,10 +1283,9 @@ for spec in 'client c0' 'server s0' 'server su'; do
     ip -n "$ns" link set lo up
     ip -n "$ns" link set "$dev" up
 done
-for missing in backend direct; do
-    backend='backend: xdp' direct='direct: endpoint'
-    if [[ $missing == backend ]]; then backend=; else direct=; fi
-    write_config "$work/missing-$missing.dae" "$backend" "$direct"
+for missing in removed mixed; do
+    write_config "$work/missing-$missing.dae"
+    if [[ $missing == removed ]]; then printf '\ndatapath { backend: xdp }\n'; else printf '\ndatapath { tc {} }\n'; fi >>"$work/missing-$missing.dae"
     set +e
     ip netns exec dut timeout 15s "$daemon" -c "$work/missing-$missing.dae" --bpf-pin-root "$work/bpf" >"$work/missing-$missing.log" 2>&1
     status=$?
@@ -1303,7 +1298,7 @@ done
 for binding in omitted zerocopy; do
     mode=$binding
     if [[ $binding == omitted ]]; then mode=; fi
-    write_config "$work/$binding-refused.dae" 'backend: xdp' 'direct: endpoint' '' "$mode"
+    write_config "$work/$binding-refused.dae" '' "$mode"
     set +e
     ip netns exec dut timeout 15s "$daemon" -c "$work/$binding-refused.dae" --bpf-pin-root "$work/bpf" >"$work/$binding-refused.log" 2>&1
     status=$?
@@ -1317,7 +1312,7 @@ done
 ip -n dut link add link dut1 name lowmtu type vlan id 321
 ip -n dut link set lowmtu mtu 1200 up
 
-write_config "$work/low-mtu-endpoint.dae" 'backend: xdp' 'direct: endpoint' '' 'copy'
+write_config "$work/low-mtu-endpoint.dae" '' 'copy'
 set +e
 ip netns exec dut timeout 15s "$daemon" -c "$work/low-mtu-endpoint.dae" --bpf-pin-root "$work/bpf" >"$work/low-mtu-endpoint.log" 2>&1
 status=$?
@@ -1380,7 +1375,7 @@ for profile in "${profiles[@]}"; do
     ip netns exec dut nft add rule inet honk_smoke_native forward counter drop
     check_mode=data
     native_fence_expected=0
-    write_config "$work/$profile.dae" 'backend: xdp' 'direct: endpoint' "$profile" 'copy'
+    write_config "$work/$profile.dae" "$profile" 'copy'
     polling_args=()
     if [[ $profile == endpoint ]]; then
         polling_args=(--busy-poll-calibration-experiment)

@@ -50,7 +50,13 @@ async fn sleep_before(deadline: Instant, duration: Duration) -> anyhow::Result<(
 
 async fn mode(owner: &mut Owner, requested: PollMode) -> anyhow::Result<State> {
     let mut config = owner.config.clone();
-    config.datapath.as_mut().unwrap().poll_mode = Some(requested);
+    config
+        .datapath
+        .as_mut()
+        .unwrap()
+        .xdp_mut()
+        .unwrap()
+        .poll_mode = Some(requested);
     owner.reload(config).await?;
     owner
         .wait_for(|state| state.polling.mode == requested)
@@ -64,7 +70,7 @@ async fn calibrated(
     requested: PollMode,
 ) -> anyhow::Result<State> {
     let mut config = owner.config.clone();
-    let datapath = config.datapath.as_mut().unwrap();
+    let datapath = config.datapath.as_mut().unwrap().xdp_mut().unwrap();
     datapath.poll_mode = Some(requested);
     datapath.busy_poll.as_mut().unwrap().calibration = None;
     let expected = polling::parameter_digest(datapath.busy_poll.as_ref().unwrap());
@@ -83,6 +89,8 @@ async fn qualified(owner: &Owner, before: &State) -> anyhow::Result<State> {
         .config
         .datapath
         .as_ref()
+        .unwrap()
+        .xdp()
         .unwrap()
         .busy_poll
         .as_ref()
@@ -319,6 +327,8 @@ async fn idle_and_endpoint_publication(rig: &mut Rig) -> anyhow::Result<()> {
         .datapath
         .as_mut()
         .unwrap()
+        .xdp_mut()
+        .unwrap()
         .busy_poll
         .as_mut()
         .unwrap();
@@ -398,6 +408,8 @@ async fn idle_and_endpoint_publication(rig: &mut Rig) -> anyhow::Result<()> {
             .datapath
             .as_ref()
             .unwrap()
+            .xdp()
+            .unwrap()
             .busy_poll
             .as_ref()
             .unwrap()
@@ -439,7 +451,13 @@ async fn idle_and_endpoint_publication(rig: &mut Rig) -> anyhow::Result<()> {
         "Endpoint-only baseline was not actually serviced before Pending"
     );
     let mut event = rig.b().config.clone();
-    event.datapath.as_mut().unwrap().poll_mode = Some(PollMode::Event);
+    event
+        .datapath
+        .as_mut()
+        .unwrap()
+        .xdp_mut()
+        .unwrap()
+        .poll_mode = Some(PollMode::Event);
     rig.b_mut().reload(event).await?;
     // Only the actual reload may notify the owner until this passive service observation succeeds.
     let serviced_at = loop {
@@ -529,7 +547,13 @@ async fn shared_overrun_and_rebuild(rig: &mut Rig) -> anyhow::Result<()> {
     held_accounting(&held, &rig.budget.snapshot())?;
     mode(rig.a_mut(), PollMode::Event).await?;
     let mut event = rig.b().config.clone();
-    event.datapath.as_mut().unwrap().poll_mode = Some(PollMode::Event);
+    event
+        .datapath
+        .as_mut()
+        .unwrap()
+        .xdp_mut()
+        .unwrap()
+        .poll_mode = Some(PollMode::Event);
     rig.b_mut().reload(event).await?;
     rig.pump.set("a", false).await?;
     rig.pump.set("b", false).await?;
@@ -608,7 +632,7 @@ async fn independent_process_publication(rig: &mut Rig) -> anyhow::Result<()> {
     let snapshot = pause.wait()?;
     let held = rig.budget.snapshot();
     let mut publisher = rig.a().config.clone();
-    let datapath = publisher.datapath.as_mut().unwrap();
+    let datapath = publisher.datapath.as_mut().unwrap().xdp_mut().unwrap();
     datapath.poll_mode = Some(PollMode::Adaptive);
     let busy = datapath.busy_poll.as_mut().unwrap();
     busy.budget_us = busy
@@ -685,6 +709,8 @@ async fn independent_process_publication(rig: &mut Rig) -> anyhow::Result<()> {
     let busy = participant
         .datapath
         .as_mut()
+        .unwrap()
+        .xdp_mut()
         .unwrap()
         .busy_poll
         .as_mut()

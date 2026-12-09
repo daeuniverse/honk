@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_path_to_error::{Deserializer as PathDeserializer, Segment, Track};
 
 use crate::ConfigDiagnostic;
-use crate::datapath::{Backend, REMOVED_HOST_XSK_MODE_CODE};
+use crate::datapath::{DatapathConfig, REMOVED_DATAPATH_CODE, REMOVED_HOST_XSK_MODE_CODE};
 use crate::dns::DnsConfig;
 use crate::experimental::ExperimentalConfig;
 use crate::group::Group;
@@ -60,9 +60,37 @@ pub struct Config {
     pub datapath: Option<crate::datapath::DatapathConfig>,
 }
 
-/// Global configuration matching dae `global { ... }` section.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GlobalConfig {
+// The wire model differs in one field: the seed needs its presence as well as its value.
+// Share the ordered fields so sequence decoding and field-level serde errors stay intact.
+macro_rules! global_config {
+    ($($(#[$before_attr:meta])* pub $before:ident: $before_ty:ty,)* @nfqueue $($(#[$after_attr:meta])* pub $after:ident: $after_ty:ty,)*) => {
+        /// Global configuration matching dae `global { ... }`.
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct GlobalConfig {
+            $($(#[$before_attr])* pub $before: $before_ty,)*
+            /// Enable held-first-packet NFQUEUE staging for ambiguous LAN-forwarded UDP.
+            #[serde(default = "crate::types::default_true")]
+            pub nfqueue_enable: bool,
+            $($(#[$after_attr])* pub $after: $after_ty,)*
+        }
+        #[derive(Deserialize)]
+        #[serde(rename="GlobalConfig")]
+        struct GlobalInput {
+            $($(#[$before_attr])* $before: $before_ty,)*
+            #[serde(default, deserialize_with="crate::datapath::present")]
+            nfqueue_enable: Option<bool>,
+            $($(#[$after_attr])* $after: $after_ty,)*
+        }
+        impl GlobalInput {
+            fn into_config(self) -> (GlobalConfig,bool) {
+                let enabled=self.nfqueue_enable;
+                (GlobalConfig { $($before:self.$before,)* nfqueue_enable:enabled.unwrap_or(true), $($after:self.$after,)* }, enabled.is_some())
+            }
+        }
+    };
+}
+
+global_config! {
     #[serde(default = "default_tproxy_port")]
     pub tproxy_port: u16,
     #[serde(default = "default_tproxy_mark")]
@@ -115,10 +143,7 @@ pub struct GlobalConfig {
     pub wan_interface: Vec<String>,
     #[serde(default)]
     pub auto_config_kernel_parameter: bool,
-    /// Enable held-first-packet NFQUEUE staging for ambiguous LAN-forwarded UDP.
-    /// This process-scoped setting requires the real eBPF backend and a restart.
-    #[serde(default = "crate::types::default_true")]
-    pub nfqueue_enable: bool,
+    @nfqueue
     /// Root for generated state and relative runtime-supplied assets.
     #[serde(default = "default_data_dir")]
     pub data_dir: String,
@@ -575,13 +600,22 @@ impl Config {
     /// The built-in `block` node name.
     pub const BUILTIN_BLOCK_NODE: &'static str = "block";
 
+    pub fn same_device_setup(&self, other: &Self) -> bool {
+        match (&self.datapath, &other.datapath) {
+            (Some(a), Some(b)) => a.same_device_setup(b),
+            (None, None)
+            | (None, Some(DatapathConfig::Tc(_)))
+            | (Some(DatapathConfig::Tc(_)), None) => true,
+            _ => false,
+        }
+    }
+
     /// Socket mark that must be set and read back for validated TUN or XDP Host.
     pub fn required_socket_mark(&self) -> Option<u32> {
         self.datapath
             .as_ref()
             .is_some_and(|datapath| {
-                datapath.backend == Backend::Tun
-                    || (datapath.backend == Backend::Xdp && datapath.host.is_some())
+                datapath.tun().is_some() || datapath.xdp().is_some_and(|x| !x.host.is_empty())
             })
             .then(|| self.global.effective_so_mark())
     }
@@ -654,15 +688,61 @@ impl Config {
         cidrs
     }
 
-    /// Apply the removed experimental NFQUEUE setting without retaining it in
-    /// the active configuration schema.
-    pub(crate) fn apply_legacy_nfqueue(&mut self, canonical_present: bool) {
-        let Some(legacy) = self.experimental.legacy_udp_nfqueue.take() else {
+    pub(crate) fn normalize_nfqueue(
+        &mut self,
+        present: bool,
+        source: &SourceRef,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) {
+        let legacy = self
+            .experimental
+            .legacy_udp_nfqueue
+            .take()
+            .map(|l| l.enabled);
+        if !matches!(
+            self.datapath,
+            Some(DatapathConfig::Xdp(_) | DatapathConfig::Tun(_))
+        ) {
+            if !present && let Some(enabled) = legacy {
+                self.global.nfqueue_enable = enabled;
+            }
             return;
-        };
-        if !canonical_present {
-            self.global.nfqueue_enable = legacy.enabled;
         }
+        // An explicit request from either spelling must reach admission, even if the other is false.
+        self.global.nfqueue_enable =
+            (present && self.global.nfqueue_enable) || legacy == Some(true);
+        if !present && legacy != Some(true) {
+            let mut reason = DetailedDiagnostic::warning(
+                "datapath-nfqueue-auto-disabled",
+                source.clone(),
+                SettingPath::new("global").field("nfqueue_enable"),
+                crate::diagnostic::SafeValue::Empty,
+                "NFQUEUE is disabled for this packet backend",
+            );
+            reason.severity = crate::diagnostic::Severity::Info;
+            diagnostics.push(reason);
+        }
+    }
+
+    fn validate_packet_nfqueue(&self, source: &SourceRef) -> Result<(), DetailedConfigError> {
+        if self.global.nfqueue_enable
+            && matches!(
+                self.datapath,
+                Some(DatapathConfig::Xdp(_) | DatapathConfig::Tun(_))
+            )
+        {
+            return Err(config_validation_error(
+                source,
+                SettingPath::new("global").field("nfqueue_enable"),
+                "invalid-datapath-config",
+                if matches!(self.datapath, Some(DatapathConfig::Xdp(_))) {
+                    "XDP requires global.nfqueue_enable: false; NFQUEUE is not an XDP fallback"
+                } else {
+                    "TUN requires global.nfqueue_enable: false"
+                },
+            ));
+        }
+        Ok(())
     }
 
     pub fn from_file(path: &str) -> Result<Self, crate::ConfigError> {
@@ -772,7 +852,12 @@ impl Config {
                     return Ok(config);
                 }
                 Err(error) => {
-                    if error.diagnostic.code == REMOVED_HOST_XSK_MODE_CODE {
+                    if matches!(
+                        error.diagnostic.code,
+                        REMOVED_HOST_XSK_MODE_CODE
+                            | REMOVED_DATAPATH_CODE
+                            | "invalid-datapath-config"
+                    ) {
                         return Err(error);
                     }
                     if index + 1 == formats.len() {
@@ -918,6 +1003,7 @@ impl Config {
 
     fn validate_globals_detailed(&self, source: &SourceRef) -> Result<(), DetailedConfigError> {
         self.experimental.native_api.validate_detailed(source)?;
+        self.validate_packet_nfqueue(source)?;
         if let Some(datapath) = &self.datapath {
             datapath.validate().map_err(|_| {
                 config_validation_error(
@@ -1037,7 +1123,8 @@ impl Config {
         let host = self
             .datapath
             .as_ref()
-            .is_some_and(|datapath| datapath.host.is_some());
+            .and_then(DatapathConfig::xdp)
+            .is_some_and(|xdp| !xdp.host.is_empty());
         let mark = if host {
             self.global.effective_so_mark()
         } else {
@@ -1538,7 +1625,7 @@ fn parse_structured(
             .and_then(|decoder| seed.deserialize(PathDeserializer::new(decoder, &mut track)))
             .map_err(|error| toml_location(content, &error)),
     };
-    let mut config = match result {
+    let config = match result {
         Ok(config) => config,
         Err(location) => {
             if let Some(index) = diagnostics[diagnostic_start..]
@@ -1552,7 +1639,10 @@ fn parse_structured(
                 diagnostic.line = location.line;
                 diagnostic.byte_column = location.byte_column;
                 return Err(DetailedConfigError {
-                    category: if diagnostic.code == REMOVED_HOST_XSK_MODE_CODE {
+                    category: if matches!(
+                        diagnostic.code,
+                        REMOVED_HOST_XSK_MODE_CODE | REMOVED_DATAPATH_CODE
+                    ) {
                         ErrorCategory::Parse
                     } else {
                         ErrorCategory::Validation
@@ -1563,9 +1653,6 @@ fn parse_structured(
             return Err(structured_decode_error(source, track.path(), location));
         }
     };
-    if config.experimental.legacy_udp_nfqueue.is_some() {
-        config.apply_legacy_nfqueue(structured_has_nfqueue_enable(content, format));
-    }
     Ok(config)
 }
 
@@ -1652,6 +1739,48 @@ fn setting_from_decode_path(path: &serde_path_to_error::Path) -> (SettingPath, O
         return (SettingPath::new("config"), None);
     };
     let mut setting = SettingPath::new(root);
+    if root == "datapath" {
+        let Some(Segment::Map { key }) = segments.next() else {
+            return (setting, None);
+        };
+        let backend = match key.as_str() {
+            "xdp" => "xdp",
+            "tun" => "tun",
+            "tc" => "tc",
+            _ => return (setting, None),
+        };
+        setting = setting.field(backend);
+        let fields: &[&str] = match backend {
+            "xdp" => &[
+                "lan",
+                "wan",
+                "host",
+                "xsk",
+                "workers",
+                "dns_projection",
+                "poll_mode",
+                "busy_poll",
+            ],
+            "tun" => &[
+                "name",
+                "mtu",
+                "address4",
+                "address6",
+                "table",
+                "rule_priority",
+                "queues",
+                "host_facts",
+                "capture",
+            ],
+            _ => &[],
+        };
+        if let Some(Segment::Map { key }) = segments.next()
+            && let Some(field) = fields.iter().copied().find(|f| f == key)
+        {
+            setting = setting.field(field);
+        }
+        return (setting, None);
+    }
     let mut entry_index = None;
     let mut field_seen = false;
     for segment in segments {
@@ -1781,57 +1910,22 @@ fn node_schema_field(field: &str) -> Option<&'static str> {
     })
 }
 
-#[cfg(test)]
-thread_local! { static NFQUEUE_DOM_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
-fn structured_has_nfqueue_enable(content: &str, format: ConfigFormat) -> bool {
-    #[cfg(test)]
-    NFQUEUE_DOM_READS.set(NFQUEUE_DOM_READS.get() + 1);
-    match format {
-        ConfigFormat::Json => serde_json::from_str::<serde_json::Value>(content)
-            .ok()
-            .is_some_and(|root| {
-                root.get("global")
-                    .and_then(|g| g.get("nfqueue_enable"))
-                    .is_some()
-            }),
-        ConfigFormat::Yaml => serde_yaml::from_str::<serde_yaml::Value>(content)
-            .ok()
-            .is_some_and(|root| {
-                root.get("global")
-                    .and_then(|g| g.get("nfqueue_enable"))
-                    .is_some()
-            }),
-        ConfigFormat::Toml => toml::from_str::<toml::Value>(content)
-            .ok()
-            .is_some_and(|root| {
-                root.get("global")
-                    .and_then(|g| g.get("nfqueue_enable"))
-                    .is_some()
-            }),
-    }
-}
-
 #[test]
-fn legacy_nfqueue_alone_triggers_the_second_dom_read() {
-    for (input, expected_reads, enabled) in [
-        (r#"{"global":{"nfqueue_enable":false}}"#, 0, false),
+fn canonical_tc_nfqueue_takes_precedence_over_legacy() {
+    for (input, enabled) in [
+        (r#"{"global":{"nfqueue_enable":false}}"#, false),
         (
             r#"{"experimental":{"udp_nfqueue":{"enabled":false}}}"#,
-            1,
             false,
         ),
         (
             r#"{"global":{"nfqueue_enable":true},"experimental":{"udp_nfqueue":{"enabled":false}}}"#,
-            1,
             true,
         ),
     ] {
-        NFQUEUE_DOM_READS.set(0);
-        let config = Config::from_json_str(input).unwrap();
         assert_eq!(
-            (NFQUEUE_DOM_READS.get(), config.global.nfqueue_enable),
-            (expected_reads, enabled)
+            Config::from_json_str(input).unwrap().global.nfqueue_enable,
+            enabled
         );
     }
 }

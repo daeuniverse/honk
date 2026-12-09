@@ -154,7 +154,6 @@ impl Capture {
         self.shared.activate(
             &self.shutdown,
             &self.endpoints,
-            Some(DirectProfile::Endpoint),
             std::iter::once((&self.realm, 1, true)),
         )
     }
@@ -181,12 +180,9 @@ impl Capture {
             failure = Some(self.shared.check_failure().unwrap_err());
             None
         }));
-        let opening = self.shared.activate(
-            &self.shutdown,
-            &self.endpoints,
-            Some(DirectProfile::Endpoint),
-            candidates,
-        );
+        let opening = self
+            .shared
+            .activate(&self.shutdown, &self.endpoints, candidates);
         assert!(
             opening.is_err(),
             "final admission reopened after secondary failure"

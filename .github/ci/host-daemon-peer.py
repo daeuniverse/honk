@@ -398,8 +398,8 @@ class Router:
         wg.until(ready, 'independent socket peer readiness')
 
     def text(self, rules='', hosts=None):
-        devices = '\n '.join(self.hosts if hosts is None else hosts)
-        physical = 'xsk_mode: copy\n workers: 2\n interface {\n dut0: lan\n wg0: l3_lan\n }' if self.mixed else ''
+        devices = ', '.join(self.hosts if hosts is None else hosts)
+        physical = 'xsk: copy\n workers: 2\n lan: dut0, wg0' if self.mixed else ''
         relay_group = """group { endpoint_relay {
     filter: name('direct')
     policy: select
@@ -423,11 +423,11 @@ group {{ proxy {{
  policy: select
 }} }}
 {relay_group}datapath {{
- backend: xdp
- direct: endpoint
- dns_projection: true
- {physical}
- host {{ interface {{\n {devices}\n }} }}
+ xdp {{
+    dns_projection: true
+    {physical}
+    host: {devices}
+ }}
 }}
 dns {{
  bind: 'tcp+udp://0.0.0.0:53'
@@ -1821,7 +1821,7 @@ def refused_host(fixture, name, reason, auxiliary=None):
     with contextlib.ExitStack() as owned:
         config = fixture.text(hosts=(name,))
         if auxiliary:
-            config = config.replace('backend: xdp', f'backend: xdp\n xsk_mode: copy\n interface {{\n dut0: lan\n {auxiliary}: l3_lan\n }}')
+            config = config.replace('dns_projection: true', f'dns_projection: true\n xsk: copy\n lan: dut0, {auxiliary}')
         fixture.config.write_text(config)
         log = fixture.work / f'{name}-refused.log'
         process = wg.start_daemon(owned, fixture.binary, fixture.config, fixture.pins, log)

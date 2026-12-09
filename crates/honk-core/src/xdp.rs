@@ -51,7 +51,7 @@ use anyhow::{Context as _, ensure};
 use gateway::{GatewayPolicy, GatewayPublisher, GatewayReload, HoldCollector, ZoneAdmission};
 use honk_config::{
     Config,
-    datapath::{Backend, DirectProfile, MAX_XDP_WORKERS, XskMode},
+    datapath::{DatapathConfig, MAX_XDP_WORKERS, XskMode},
 };
 use honk_datapath::{ScopeId, buffer::TxClass, l2::LinkPath};
 use honk_ebpf_common::xdp::{CaptureAuthority, METADATA_LEN};
@@ -80,7 +80,7 @@ use std::{
 };
 #[cfg(test)]
 use tokio::io::unix::AsyncFd;
-use topology::{CapturePlan, CaptureTopology, TopologyEvent};
+use topology::{CapturePlan, CaptureTopology, InterfaceRole, TopologyEvent};
 use worker::epoll::{self, WorkerEpoll};
 
 const PEERS: usize = 4096;
@@ -115,7 +115,7 @@ struct Device {
     metadata_checked: Instant,
     features: Option<FeatureQuery>,
     port_config: PortConfig,
-    role: honk_config::datapath::InterfaceRole,
+    role: InterfaceRole,
 }
 
 struct StartupDevices(Vec<Device>);
@@ -412,10 +412,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn relay_candidates(
-        &self,
-        direct: Option<DirectProfile>,
-    ) -> impl Iterator<Item = (&PacketRealm, usize, &DeviceInfo)> {
+    fn relay_candidates(&self) -> impl Iterator<Item = (&PacketRealm, usize, &DeviceInfo)> {
         self.realms
             .iter()
             .filter(|realm| !realm.driver.is_local())
@@ -427,7 +424,6 @@ impl Runtime {
                 let info = self.devices[realm.device].info.as_ref();
                 let members = realm.members.len();
                 direct_relay_eligible(
-                    direct,
                     self.workers.workers,
                     packet.owners().len(),
                     members,
@@ -437,16 +433,11 @@ impl Runtime {
             })
     }
 
-    fn activate_capture(
-        &self,
-        shutdown: &crate::control::ShutdownIntent,
-        direct: Option<DirectProfile>,
-    ) -> anyhow::Result<()> {
+    fn activate_capture(&self, shutdown: &crate::control::ShutdownIntent) -> anyhow::Result<()> {
         self.workers.activate(
             shutdown,
             &self.endpoints,
-            direct,
-            self.relay_candidates(direct)
+            self.relay_candidates()
                 .map(|(packet, members, info)| (packet, members, info.supports_direct_relay_now())),
         )
     }
@@ -1284,14 +1275,10 @@ async fn run_capture(
         context_revision: 0,
         _memory: Some(memory),
     };
-    let direct = config
-        .datapath
-        .as_ref()
-        .and_then(|datapath| datapath.direct);
     if let Err(error) = runtime.prepare_local_workers(remote_realms) {
         workers.reject_startup(error.into());
     }
-    let relay_candidate = runtime.relay_candidates(direct).next().is_some();
+    let relay_candidate = runtime.relay_candidates().next().is_some();
     let aux_startup = runtime.start_auxiliary(auxiliary, &mut drivers, &shared_runtime);
     assert!(
         drivers.is_empty(),
@@ -1375,7 +1362,7 @@ async fn run_capture(
             }
             {
                 let mut backend = backend.write().await;
-                runtime.activate_capture(&shutdown, direct)?;
+                runtime.activate_capture(&shutdown)?;
                 backend.activate_gateway_start(
                     &runtime.gateway,
                     active_routing_plan.read().plan.fingerprint,

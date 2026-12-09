@@ -7,7 +7,7 @@ fn tree(data_dir: &Path) -> (tempfile::TempDir, PathBuf) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let packet = if crate::PACKET_ONLY {
-        "datapath {\n backend: tun\n direct: endpoint\n tun {\n name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n capture { 0.0.0.0/0 }\n }\n}\n"
+        "datapath {\n tun {\n name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n capture { 0.0.0.0/0 }\n }\n}\n"
     } else {
         ""
     };
@@ -420,7 +420,7 @@ async fn packet_only_rejects_active_db_tc_even_if_file_selects_tun() {
     let pin = store.pin(&entry).unwrap();
     let root_source = candidate.iter_mut().find(|s| s.path == entry).unwrap();
     let (prefix, _) = root_source.content.split_once("datapath {").unwrap();
-    let content = format!("{prefix}datapath {{ backend: tc }}\n");
+    let content = format!("{prefix}datapath {{ tc {{}} }}\n");
     root_source.content = Arc::from(content.as_str());
     let pending = store
         .commit(pin, &content, &candidate, "test", Box::new(|| Ok(())))

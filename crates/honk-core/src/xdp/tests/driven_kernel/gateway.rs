@@ -40,7 +40,7 @@ struct Fixture {
 impl Fixture {
     async fn start() -> anyhow::Result<Self> {
         let config = honk_config::parser::parse_dae_config(
-            "global { dial_mode: ip\n nfqueue_enable: false\n so_mark_from_dae: 0x100 }\n dns { bind: '' }\n datapath { backend: xdp\n direct: endpoint\n xsk_mode: copy\n interface { dut0: lan\n dut1: wan } }\n routing { fallback: direct }",
+            "global { dial_mode: ip\n nfqueue_enable: false\n so_mark_from_dae: 0x100 }\n dns { bind: '' }\n datapath { xdp { xsk: copy\n lan: dut0\n wan: dut1 } }\n routing { fallback: direct }",
         )?;
         Self::start_config(config).await
     }
@@ -638,7 +638,7 @@ async fn kernel_gateway_auxiliary_mixed_rollback() -> anyhow::Result<()> {
     let config = honk_config::parser::parse_dae_config(
         "global { dial_mode: ip\n nfqueue_enable: false\n so_mark_from_dae: 0x100 }
          dns { bind: '' }
-         datapath { backend: xdp\n direct: endpoint\n xsk_mode: copy\n dns_projection: false\n interface { dut0: lan\n wg0: l3_lan } }
+         datapath { xdp { xsk: copy\n dns_projection: false\n lan: dut0, wg0 } }
          routing { fallback: direct }",
     )?;
     let fixture = Fixture::start_config(config).await?;

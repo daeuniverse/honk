@@ -105,6 +105,10 @@ fn section_value(
                 if child.is_block() {
                     let name = child.header();
                     let next = match (context, name) {
+                        ("datapath", "xdp" | "tc" | "tun")
+                        | ("xdp", "busy_poll")
+                        | ("busy_poll", "calibration")
+                        | ("tun", "capture") => Some(name),
                         ("group", _) => Some("group-fields"),
                         ("node" | "subscription", _) => Some(context),
                         ("dns", "upstream") => Some("upstream"),

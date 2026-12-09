@@ -658,8 +658,6 @@ fn kernel_tun_exclusive_fd_and_containment_are_owned() {
             r#"
             global { nfqueue_enable: false }
             datapath {
-                backend: tun
-                direct: endpoint
                 tun {
                     name: honk0
                     address4: 198.18.0.1/32

@@ -141,34 +141,28 @@ fn bond_realm_workers_fit_every_member() {
 
 #[test]
 fn direct_relay_requires_matching_physical_owners_and_one_endpoint_member() {
-    let endpoint = Some(DirectProfile::Endpoint);
     for workers in 1..=4 {
         assert!(direct_relay_eligible(
-            endpoint,
             workers,
             usize::from(workers),
             1,
             true
         ));
     }
-    for (profile, workers, owners, members, physical) in [
-        (endpoint, 1, 1, 1, false),
-        (endpoint, 2, 2, 1, false),
-        (endpoint, 2, 1, 1, true),
-        (endpoint, 1, 2, 1, true),
-        (endpoint, 2, 3, 1, true),
-        (endpoint, 4, 3, 1, true),
-        (endpoint, 5, 5, 1, true),
-        (endpoint, 8, 8, 1, true),
-        (endpoint, 0, 0, 1, true),
-        (endpoint, 2, 2, 2, true),
-        (endpoint, 1, 1, 0, true),
-        (None, 2, 2, 1, true),
-        (None, 1, 1, 1, true),
+    for (workers, owners, members, physical) in [
+        (1, 1, 1, false),
+        (2, 2, 1, false),
+        (2, 1, 1, true),
+        (1, 2, 1, true),
+        (2, 3, 1, true),
+        (4, 3, 1, true),
+        (5, 5, 1, true),
+        (8, 8, 1, true),
+        (0, 0, 1, true),
+        (2, 2, 2, true),
+        (1, 1, 0, true),
     ] {
-        assert!(!direct_relay_eligible(
-            profile, workers, owners, members, physical
-        ));
+        assert!(!direct_relay_eligible(workers, owners, members, physical));
     }
 }
 

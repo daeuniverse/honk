@@ -402,8 +402,7 @@ async fn failed_reload_keeps_the_error_rows_when_warnings_overflow_details() {
 }
 
 #[cfg(target_os = "linux")]
-const XDP: &str =
-    "\ndatapath {\n backend: xdp\n direct: endpoint\n interface {\n eth0: lan\n }\n}\n";
+const XDP: &str = "\ndatapath { xdp { lan: eth0 }\n}\n";
 
 #[cfg(target_os = "linux")]
 async fn xdp_fixture(database: bool, datapath: &str) -> Fixture {
@@ -445,9 +444,9 @@ async fn xdp_policy_rejection_preserves_files_database_and_runtime() {
         ]);
         let first_removed = candidates.len();
         candidates.extend([
-            original.replace("direct: endpoint", "direct: core"),
-            original.replace("direct: endpoint", "direct: endpoint\n firewall {}"),
-            original.replace("direct: endpoint", "direct: endpoint\n nat {}"),
+            original.replace("datapath {", "datapath {\n direct: core"),
+            original.replace("datapath {", "datapath {\n firewall {}"),
+            original.replace("datapath {", "datapath {\n nat {}"),
         ]);
         for (index, candidate) in candidates.iter().enumerate() {
             let semantic = index < first_removed;
@@ -536,7 +535,7 @@ async fn xdp_policy_rejection_preserves_files_database_and_runtime() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_policy_commit() {
-    let pair = XDP.replace("direct: endpoint", "direct: endpoint\n workers: 2");
+    let pair = XDP.replace("lan: eth0", "lan: eth0\n workers: 2");
     for database in [false, true] {
         let fixture = xdp_fixture(database, &pair).await;
         let original = &fixture.originals["main.dae"];
@@ -549,9 +548,9 @@ async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_pol
             original.replace(&pair, ""),
             original.replace("workers: 2", "workers: 3"),
             original.replace("workers: 2", "workers: 4"),
-            original.replace("eth0: lan", "eth1: lan"),
-            original.replace("eth0: lan", "eth0: wan"),
-            original.replace("direct: endpoint", "direct: endpoint\n xsk_mode: copy"),
+            original.replace("lan: eth0", "lan: eth1"),
+            original.replace("lan: eth0", "wan: eth0"),
+            original.replace("lan: eth0", "lan: eth0\n xsk: copy"),
         ] {
             let full = ok(fixture.validate("full", &candidate).send().await.unwrap()).await;
             assert_eq!(full["valid"], true, "{full}");
@@ -592,8 +591,7 @@ async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_pol
                 );
             }
         }
-        let equivalent =
-            original.replace("direct: endpoint", "direct: endpoint\n xsk_mode: zerocopy");
+        let equivalent = original.replace("lan: eth0", "lan: eth0\n xsk: zerocopy");
         let policy = equivalent.replace("fallback: direct", "fallback: block");
         for (index, candidate) in [equivalent, policy].iter().enumerate() {
             let full = ok(fixture.validate("full", candidate).send().await.unwrap()).await;

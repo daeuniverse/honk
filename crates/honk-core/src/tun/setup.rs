@@ -342,7 +342,7 @@ impl Plan {
         let tun = config
             .datapath
             .as_ref()
-            .and_then(|datapath| datapath.tun.as_ref())
+            .and_then(|datapath| datapath.tun())
             .context("backend tun requires a datapath tun section")?;
         ensure!(
             (1..=MAX_TUN_QUEUES).contains(&queues),

@@ -1578,14 +1578,26 @@ wrap = ""
 layer = "structure"
 honk = "accept"
 dae = "reject"
+honk_diagnostics = ["datapath-nfqueue-auto-disabled"]
+compare = "equal"
+unknown_sections = 0
+reason = "the pinned dae lexer rejects the unquoted optional LAN suffix '?'."
+
+[[case]]
+id = "honk-doc-en-configuration-06"
+source = { file = "doc/en/configuration.md", fence = 3 }
+wrap = ""
+layer = "structure"
+honk = "accept"
+dae = "reject"
 honk_diagnostics = []
 compare = "equal"
 unknown_sections = 0
-reason = "honk accepts its documented dialect; the pinned dae parser rejects this input: ^^: no viable alternative at input '->'"
+reason = "The pinned dae parser rejects the routed DNS upstream arrow in the basic configuration example."
 
 [[case]]
 id = "honk-doc-en-configuration-03"
-source = { file = "doc/en/configuration.md", fence = 3 }
+source = { file = "doc/en/configuration.md", fence = 4 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -1597,7 +1609,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-en-configuration-04"
-source = { file = "doc/en/configuration.md", fence = 5 }
+source = { file = "doc/en/configuration.md", fence = 6 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -1609,7 +1621,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-en-configuration-05"
-source = { file = "doc/en/configuration.md", fence = 4 }
+source = { file = "doc/en/configuration.md", fence = 5 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -2042,14 +2054,26 @@ wrap = ""
 layer = "structure"
 honk = "accept"
 dae = "reject"
+honk_diagnostics = ["datapath-nfqueue-auto-disabled"]
+compare = "equal"
+unknown_sections = 0
+reason = "the pinned dae lexer rejects the unquoted optional LAN suffix '?'."
+
+[[case]]
+id = "honk-doc-zh-configuration-06"
+source = { file = "doc/zh/configuration.md", fence = 3 }
+wrap = ""
+layer = "structure"
+honk = "accept"
+dae = "reject"
 honk_diagnostics = []
 compare = "equal"
 unknown_sections = 0
-reason = "honk accepts its documented dialect; the pinned dae parser rejects this input: ^^: no viable alternative at input '->'"
+reason = "The pinned dae parser rejects the routed DNS upstream arrow in the basic configuration example."
 
 [[case]]
 id = "honk-doc-zh-configuration-03"
-source = { file = "doc/zh/configuration.md", fence = 3 }
+source = { file = "doc/zh/configuration.md", fence = 4 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -2061,7 +2085,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-zh-configuration-04"
-source = { file = "doc/zh/configuration.md", fence = 5 }
+source = { file = "doc/zh/configuration.md", fence = 6 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -2073,7 +2097,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-zh-configuration-05"
-source = { file = "doc/zh/configuration.md", fence = 4 }
+source = { file = "doc/zh/configuration.md", fence = 5 }
 wrap = ""
 layer = "structure"
 honk = "accept"

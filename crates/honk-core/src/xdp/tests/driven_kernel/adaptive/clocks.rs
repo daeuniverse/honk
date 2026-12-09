@@ -44,6 +44,8 @@ async fn publication_case<T>(
             .datapath
             .as_ref()
             .unwrap()
+            .xdp()
+            .unwrap()
             .busy_poll
             .as_ref()
             .unwrap();

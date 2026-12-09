@@ -1,25 +1,10 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 
 /// Maximum physical XDP workers; standalone TUN has a separate queue limit.
 pub const MAX_XDP_WORKERS: u8 = 4;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Backend {
-    #[default]
-    Tc,
-    Xdp,
-    Tun,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DirectProfile {
-    Endpoint,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -61,7 +46,7 @@ impl PollCalibration {
     pub fn validate(&self) -> Result<(), crate::ConfigError> {
         if self.schema == 0 || self.counting_revision == 0 {
             return Err(crate::ConfigError::Parse(
-                "datapath.busy_poll.calibration: revisions must be positive".into(),
+                "datapath.xdp.busy_poll.calibration: revisions must be positive".into(),
             ));
         }
         for digest in [
@@ -76,7 +61,7 @@ impl PollCalibration {
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             {
                 return Err(crate::ConfigError::Parse(
-                    "datapath.busy_poll.calibration: digests require 64 lowercase hex characters"
+                    "datapath.xdp.busy_poll.calibration: digests require 64 lowercase hex characters"
                         .into(),
                 ));
             }
@@ -108,7 +93,7 @@ pub struct BusyPollConfig {
 impl BusyPollConfig {
     pub fn validate(&self) -> Result<(), crate::ConfigError> {
         let invalid =
-            || crate::ConfigError::Parse("datapath.busy_poll: invalid polling bounds".into());
+            || crate::ConfigError::Parse("datapath.xdp.busy_poll: invalid polling bounds".into());
         if self.pps_enter == 0
             || self.pps_exit >= self.pps_enter
             || !(1..=60_000_000).contains(&self.observation_window_us)
@@ -147,7 +132,7 @@ impl BusyPollConfig {
 }
 
 // Omission is optional; explicit null must not erase a backend-specific claim.
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,
@@ -157,19 +142,56 @@ where
 
 pub const MAX_L3_LANS: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InterfaceRole {
-    Lan,
-    Wan,
-    L3Lan,
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TcConfig {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanInterface {
+    pub name: String,
+    pub optional: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct XdpInterface {
-    pub name: String,
-    pub role: InterfaceRole,
+impl Serialize for LanInterface {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.optional {
+            serializer.collect_str(&format_args!("{}?", self.name))
+        } else {
+            serializer.serialize_str(&self.name)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LanInterface {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut name = String::deserialize(d)?;
+        let optional = name.ends_with('?');
+        if optional {
+            name.pop();
+        }
+        if !explicit_interface_name(&name) {
+            return Err(serde::de::Error::custom("invalid LAN interface name"));
+        }
+        Ok(Self { name, optional })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct XdpConfig {
+    pub lan: Vec<LanInterface>,
+    pub wan: Vec<String>,
+    pub host: Vec<String>,
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub xsk: Option<XskMode>,
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub workers: Option<u8>,
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub dns_projection: Option<bool>,
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub poll_mode: Option<PollMode>,
+    #[serde(deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub busy_poll: Option<BusyPollConfig>,
 }
 
 pub const MAX_TUN_QUEUES: u8 = 8;
@@ -277,11 +299,11 @@ fn deserialize_capture<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec
         .map_err(serde::de::Error::custom)
 }
 
-fn explicit_interface_name(name: &str) -> bool {
+pub(crate) fn explicit_interface_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() < 16
-        && name != "auto"
-        && name != "lo"
+        && !name.eq_ignore_ascii_case("auto")
+        && !matches!(name, "." | ".." | "lo")
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
@@ -370,340 +392,328 @@ impl TunConfig {
 }
 
 pub(crate) const REMOVED_HOST_XSK_MODE_CODE: &str = "removed-host-xsk-mode";
-pub(crate) const REMOVED_HOST_XSK_MODE_MESSAGE: &str = "delete datapath.host.xsk_mode / 请删除 datapath.host.xsk_mode. See doc/migration/en/gateway-host.md / 参见 doc/migration/zh/gateway-host.md";
+pub(crate) const REMOVED_DATAPATH_CODE: &str = "removed-datapath-setting";
 
-pub(crate) fn removed_host_xsk_mode_setting() -> crate::diagnostic::SettingPath {
-    crate::diagnostic::SettingPath::new("datapath")
-        .field("host")
-        .field("xsk_mode")
+#[derive(Clone, Copy)]
+pub(crate) struct Migration {
+    pub key: &'static str,
+    pub message: &'static str,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct HostConfig {
-    pub interfaces: Vec<String>,
-}
+const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "backend",
+        "replace datapath.backend with a tc, xdp or tun block",
+    ),
+    (
+        "direct",
+        "remove datapath.direct; packet backends use Endpoint",
+    ),
+    (
+        "interface",
+        "replace datapath.interface with datapath.xdp.lan and datapath.xdp.wan",
+    ),
+    (
+        "interfaces",
+        "replace datapath.interfaces with datapath.xdp.lan and datapath.xdp.wan",
+    ),
+    (
+        "host",
+        "replace datapath.host.interface with datapath.xdp.host",
+    ),
+    ("xsk_mode", "move datapath.xsk_mode to datapath.xdp.xsk"),
+    ("workers", "move datapath.workers to datapath.xdp.workers"),
+    (
+        "dns_projection",
+        "move datapath.dns_projection to datapath.xdp.dns_projection",
+    ),
+    (
+        "poll_mode",
+        "move datapath.poll_mode to datapath.xdp.poll_mode",
+    ),
+    (
+        "busy_poll",
+        "move datapath.busy_poll to datapath.xdp.busy_poll",
+    ),
+    (
+        "firewall",
+        "remove datapath.firewall; see doc/migration/en/xdp-core.md",
+    ),
+    (
+        "nat",
+        "remove datapath.nat; see doc/migration/en/xdp-core.md",
+    ),
+];
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename = "HostConfig")]
-struct HostInput {
-    #[serde(default)]
-    interfaces: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "present")]
-    xsk_mode: Option<serde::de::IgnoredAny>,
-}
-
-impl HostInput {
-    fn into_config<E: serde::de::Error>(self, on_removed: impl FnOnce()) -> Result<HostConfig, E> {
-        if self.xsk_mode.is_some() {
-            on_removed();
-            return Err(E::custom(REMOVED_HOST_XSK_MODE_MESSAGE));
+impl Migration {
+    pub(crate) const HOST_XSK: Self = Self {
+        key: "host.xsk_mode",
+        message: "delete datapath.host.xsk_mode / 请删除 datapath.host.xsk_mode. See doc/migration/en/gateway-host.md / 参见 doc/migration/zh/gateway-host.md",
+    };
+    pub(crate) const CORE: Self = Self {
+        key: "direct",
+        message: "datapath.direct: core was removed; see doc/migration/en/xdp-core.md",
+    };
+    pub(crate) fn priority(self) -> u8 {
+        if self.key == Self::HOST_XSK.key {
+            2
+        } else if self.message == Self::CORE.message {
+            1
+        } else {
+            0
         }
-        Ok(HostConfig {
-            interfaces: self
-                .interfaces
-                .ok_or_else(|| E::missing_field("interfaces"))?,
-        })
+    }
+
+    pub(crate) fn field(key: &str) -> Option<Self> {
+        MIGRATIONS
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|&(key, message)| Self { key, message })
+    }
+
+    pub(crate) fn error(
+        self,
+        source: crate::diagnostic::SourceRef,
+    ) -> crate::error::DetailedConfigError {
+        let host = self.key == Self::HOST_XSK.key;
+        let path = crate::diagnostic::SettingPath::new("datapath");
+        crate::error::DetailedConfigError::new(
+            crate::error::ErrorCategory::Parse,
+            if host {
+                REMOVED_HOST_XSK_MODE_CODE
+            } else {
+                REMOVED_DATAPATH_CODE
+            },
+            source,
+            if host {
+                path.field("host").field("xsk_mode")
+            } else {
+                path.field(self.key)
+            },
+            self.message,
+        )
     }
 }
 
-impl<'de> Deserialize<'de> for HostConfig {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        HostInput::deserialize(deserializer)?.into_config(|| {})
-    }
-}
-
-impl HostConfig {
-    pub fn validate(&self) -> Result<(), crate::ConfigError> {
-        let invalid =
-            |message: &str| crate::ConfigError::Parse(format!("datapath.host: {message}"));
-        if !(1..=4).contains(&self.interfaces.len()) {
-            return Err(invalid("requires between one and four explicit interfaces"));
-        }
-        for (index, name) in self.interfaces.iter().enumerate() {
-            if !explicit_interface_name(name)
-                || crate::config::is_auto_interface(name)
-                || matches!(name.as_str(), "." | "..")
-                || self.interfaces[..index].contains(name)
-            {
-                return Err(invalid(
-                    "interfaces must have unique, explicit interface names",
-                ));
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct DatapathConfig {
-    pub backend: Backend,
-    pub direct: Option<DirectProfile>,
-    pub xsk_mode: Option<XskMode>,
-    pub workers: Option<u8>,
-    pub poll_mode: Option<PollMode>,
-    pub dns_projection: Option<bool>,
-    pub busy_poll: Option<BusyPollConfig>,
-    pub interfaces: Vec<XdpInterface>,
-    pub tun: Option<TunConfig>,
-    pub host: Option<HostConfig>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DatapathConfig {
+    Tc(TcConfig),
+    Xdp(XdpConfig),
+    Tun(TunConfig),
 }
 
 impl Serialize for DatapathConfig {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let interfaces = self.backend != Backend::Tun || !self.interfaces.is_empty();
-        let xsk_mode = self.backend != Backend::Tun || self.xsk_mode.is_some();
-        let fields = 2
-            + usize::from(xsk_mode)
-            + usize::from(interfaces)
-            + usize::from(self.poll_mode.is_some())
-            + usize::from(self.dns_projection.is_some())
-            + usize::from(self.busy_poll.is_some())
-            + usize::from(self.tun.is_some())
-            + usize::from(self.workers.is_some())
-            + usize::from(self.host.is_some());
-        let mut output = serializer.serialize_struct("DatapathConfig", fields)?;
-        output.serialize_field("backend", &self.backend)?;
-        output.serialize_field("direct", &self.direct)?;
-        if xsk_mode {
-            output.serialize_field("xsk_mode", &self.xsk_mode)?;
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(Some(1))?;
+        match self {
+            Self::Tc(tc) => m.serialize_entry("tc", tc)?,
+            Self::Xdp(x) => m.serialize_entry("xdp", x)?,
+            Self::Tun(t) => m.serialize_entry("tun", t)?,
         }
-        if let Some(workers) = self.workers {
-            output.serialize_field("workers", &workers)?;
-        }
-        if let Some(poll_mode) = &self.poll_mode {
-            output.serialize_field("poll_mode", poll_mode)?;
-        }
-        if let Some(dns_projection) = self.dns_projection {
-            output.serialize_field("dns_projection", &dns_projection)?;
-        }
-        if let Some(busy_poll) = &self.busy_poll {
-            output.serialize_field("busy_poll", busy_poll)?;
-        }
-        if interfaces {
-            output.serialize_field("interfaces", &self.interfaces)?;
-        }
-        if let Some(tun) = &self.tun {
-            output.serialize_field("tun", tun)?;
-        }
-        if let Some(host) = &self.host {
-            output.serialize_field("host", host)?;
-        }
-        output.end()
+        m.end()
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct DatapathInput {
-    #[serde(default)]
-    backend: Backend,
-    #[serde(default)]
-    direct: Option<DirectProfile>,
-    #[serde(default, deserialize_with = "present")]
-    xsk_mode: Option<Option<XskMode>>,
-    #[serde(default, deserialize_with = "present")]
-    workers: Option<u8>,
-    #[serde(default, deserialize_with = "present")]
-    poll_mode: Option<PollMode>,
-    #[serde(default, deserialize_with = "present")]
-    dns_projection: Option<bool>,
-    #[serde(default, deserialize_with = "present")]
-    busy_poll: Option<BusyPollConfig>,
-    #[serde(default, deserialize_with = "present")]
-    interfaces: Option<Vec<XdpInterface>>,
-    #[serde(default, deserialize_with = "present")]
-    tun: Option<TunConfig>,
-    #[serde(default, deserialize_with = "present")]
-    host: Option<HostInput>,
-}
+pub(crate) struct DecodedDatapath(pub Result<DatapathConfig, Migration>);
 
-impl DatapathInput {
-    pub(crate) fn into_config<E: serde::de::Error>(
-        self,
-        on_removed: impl FnOnce(),
-    ) -> Result<DatapathConfig, E> {
-        let host = self
-            .host
-            .map(|host| host.into_config(on_removed))
-            .transpose()?;
-        if self.backend == Backend::Tun && (self.interfaces.is_some() || self.xsk_mode.is_some()) {
-            return Err(E::custom(
-                "datapath: TUN does not accept interfaces or xsk_mode fields",
-            ));
+impl<'de> Deserialize<'de> for DecodedDatapath {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Blocks;
+        impl<'de> serde::de::Visitor<'de> for Blocks {
+            type Value = DecodedDatapath;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("exactly one tc, xdp or tun block")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::{Error as _, IgnoredAny};
+                let mut block = None;
+                let mut removed = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if let Some(migration) = Migration::field(&key) {
+                        // Read old payloads only to select a more specific, value-redacted migration.
+                        let special = match key.as_ref() {
+                            "host" => map
+                                .next_value::<serde_json::Value>()?
+                                .get("xsk_mode")
+                                .is_some()
+                                .then_some(Migration::HOST_XSK),
+                            "direct" => (map.next_value::<serde_json::Value>()?.as_str()
+                                == Some("core"))
+                            .then_some(Migration::CORE),
+                            _ => {
+                                map.next_value::<IgnoredAny>()?;
+                                None
+                            }
+                        };
+                        let m = special.unwrap_or(migration);
+                        if removed.is_none_or(|prev: Migration| prev.priority() < m.priority()) {
+                            removed = Some(m);
+                        }
+                        continue;
+                    }
+                    if block.is_some() {
+                        return Err(A::Error::custom("duplicate or mixed datapath backend"));
+                    }
+                    block = Some(match key.as_ref() {
+                        "tc" => DatapathConfig::Tc(
+                            map.next_value::<Option<_>>()?
+                                .ok_or_else(|| A::Error::custom("expected tc block"))?,
+                        ),
+                        "xdp" => DatapathConfig::Xdp(
+                            map.next_value::<Option<_>>()?
+                                .ok_or_else(|| A::Error::custom("expected xdp block"))?,
+                        ),
+                        "tun" => DatapathConfig::Tun(
+                            map.next_value::<Option<_>>()?
+                                .ok_or_else(|| A::Error::custom("expected tun block"))?,
+                        ),
+                        _ => return Err(A::Error::custom("unknown datapath backend")),
+                    });
+                }
+                Ok(DecodedDatapath(match removed {
+                    Some(m) => Err(m),
+                    None => Ok(block.ok_or_else(|| A::Error::custom("expected datapath backend"))?),
+                }))
+            }
         }
-        Ok(DatapathConfig {
-            backend: self.backend,
-            direct: self.direct,
-            xsk_mode: self.xsk_mode.flatten(),
-            workers: self.workers,
-            poll_mode: self.poll_mode,
-            dns_projection: self.dns_projection,
-            busy_poll: self.busy_poll,
-            interfaces: self.interfaces.unwrap_or_default(),
-            tun: self.tun,
-            host,
-        })
+        d.deserialize_map(Blocks)
     }
 }
 
 impl<'de> Deserialize<'de> for DatapathConfig {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        DatapathInput::deserialize(deserializer)?.into_config(|| {})
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        DecodedDatapath::deserialize(d)?
+            .0
+            .map_err(|m| serde::de::Error::custom(m.message))
     }
 }
 
 impl DatapathConfig {
+    pub fn xdp(&self) -> Option<&XdpConfig> {
+        if let Self::Xdp(x) = self {
+            Some(x)
+        } else {
+            None
+        }
+    }
+
+    pub fn tun(&self) -> Option<&TunConfig> {
+        if let Self::Tun(t) = self {
+            Some(t)
+        } else {
+            None
+        }
+    }
+
+    pub fn xdp_mut(&mut self) -> Option<&mut XdpConfig> {
+        if let Self::Xdp(x) = self {
+            Some(x)
+        } else {
+            None
+        }
+    }
+
+    pub fn tun_mut(&mut self) -> Option<&mut TunConfig> {
+        if let Self::Tun(t) = self {
+            Some(t)
+        } else {
+            None
+        }
+    }
+
     pub fn validate(&self) -> Result<(), crate::ConfigError> {
-        let invalid = |message: &str| crate::ConfigError::Parse(format!("datapath: {message}"));
-        self.validate_dns_projection().map_err(invalid)?;
-        if self.workers.is_some()
-            && (self.backend != Backend::Xdp || !matches!(self.workers, Some(1..=MAX_XDP_WORKERS)))
+        match self {
+            Self::Tc(_) => Ok(()),
+            Self::Xdp(x) => x.validate(),
+            Self::Tun(t) => t.validate(),
+        }
+    }
+
+    pub fn same_device_setup(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Xdp(a), Self::Xdp(b)) => a.same_device_setup(b),
+            _ => self == other,
+        }
+    }
+}
+
+impl XdpConfig {
+    pub fn validate(&self) -> Result<(), crate::ConfigError> {
+        let invalid = |message: &str| crate::ConfigError::Parse(format!("datapath.xdp: {message}"));
+        let optional = self.lan.iter().filter(|l| l.optional).count();
+        let candidates = self.lan.len() - optional + self.wan.len();
+        if self.lan.is_empty() && self.wan.is_empty() && self.host.is_empty() {
+            return Err(invalid("at least one interface is required"));
+        }
+        if self.wan.len() > 16
+            || self.lan.len() + self.wan.len() > 24
+            || optional > MAX_L3_LANS
+            || self.host.len() > 4
         {
-            return Err(crate::ConfigError::Parse(format!(
-                "datapath: workers requires XDP and a value in 1..={MAX_XDP_WORKERS}"
-            )));
+            return Err(invalid("interface capacity exceeded"));
         }
-        let auxiliary = self
-            .interfaces
-            .iter()
-            .filter(|interface| interface.role == InterfaceRole::L3Lan)
-            .count();
-        let physical = self.interfaces.len() - auxiliary;
-        if self.effective_workers() > 1 && physical == 0 {
-            return Err(invalid("multiple workers require a physical XDP interface"));
+        if !(1..=MAX_XDP_WORKERS).contains(&self.effective_workers())
+            || (optional != 0 || self.effective_workers() > 1) && candidates == 0
+        {
+            return Err(invalid(
+                "optional LANs and multiple workers require a physical candidate; workers must be 1..4",
+            ));
         }
-        if auxiliary != 0 {
-            if self.backend != Backend::Xdp
-                || self.direct != Some(DirectProfile::Endpoint)
-                || physical == 0
-            {
-                return Err(invalid(
-                    "l3_lan requires XDP Endpoint with a physical LAN or WAN",
-                ));
-            }
-            if auxiliary > MAX_L3_LANS {
-                return Err(invalid("XDP accepts at most eight l3_lan interfaces"));
-            }
-        }
-        if let Some(host) = &self.host {
-            if self.backend != Backend::Xdp || self.direct != Some(DirectProfile::Endpoint) {
-                return Err(invalid("Host requires backend: xdp and direct: endpoint"));
-            }
-            host.validate()?;
-            if self
-                .interfaces
+        let names = || {
+            self.lan
                 .iter()
-                .any(|interface| host.interfaces.contains(&interface.name))
-            {
-                return Err(invalid(
-                    "host.interface must not overlap physical or l3_lan interfaces",
-                ));
+                .map(|l| l.name.as_str())
+                .chain(self.wan.iter().chain(&self.host).map(String::as_str))
+        };
+        for (i, name) in names().enumerate() {
+            if !explicit_interface_name(name) || names().take(i).any(|n| n == name) {
+                return Err(invalid("interfaces must have unique, explicit names"));
             }
         }
-        match self.backend {
-            Backend::Tc => {
-                if self.direct.is_some()
-                    || self.xsk_mode.is_some()
-                    || self.poll_mode.is_some()
-                    || self.busy_poll.is_some()
-                    || !self.interfaces.is_empty()
-                    || self.tun.is_some()
-                {
-                    return Err(invalid(
-                        "TC does not accept execution, binding mode, polling, interface or TUN settings",
-                    ));
-                }
-                Ok(())
-            }
-            Backend::Xdp => {
-                if self.tun.is_some() {
-                    return Err(invalid("XDP does not accept TUN settings"));
-                }
-                if self.direct.is_none() {
-                    return Err(invalid("XDP requires explicit direct: endpoint"));
-                }
-                if (physical == 0 && self.host.is_none()) || physical > 16 {
-                    return Err(invalid(
-                        "XDP requires between one and sixteen explicit physical interfaces",
-                    ));
-                }
-                for (index, interface) in self.interfaces.iter().enumerate() {
-                    if !explicit_interface_name(&interface.name)
-                        || self.interfaces[..index]
-                            .iter()
-                            .any(|earlier| earlier.name == interface.name)
-                    {
-                        return Err(invalid(
-                            "interfaces must have unique, explicit interface names",
-                        ));
-                    }
-                }
-                if let Some(busy_poll) = &self.busy_poll {
-                    busy_poll.validate()?;
-                }
-                Ok(())
-            }
-            Backend::Tun => {
-                if self.direct != Some(DirectProfile::Endpoint)
-                    || self.xsk_mode.is_some()
-                    || self.poll_mode.is_some()
-                    || self.busy_poll.is_some()
-                    || !self.interfaces.is_empty()
-                {
-                    return Err(invalid(
-                        "TUN requires direct: endpoint without XDP binding mode, polling, or interfaces",
-                    ));
-                }
-                self.tun
-                    .as_ref()
-                    .ok_or_else(|| invalid("TUN requires an explicit tun block"))?
-                    .validate()
-            }
+        self.validate_dns_projection().map_err(invalid)?;
+        if let Some(busy) = &self.busy_poll {
+            busy.validate()?;
         }
-    }
-
-    pub fn effective_workers(&self) -> u8 {
-        self.workers.unwrap_or(1)
-    }
-
-    pub fn effective_poll_mode(&self) -> PollMode {
-        self.poll_mode.unwrap_or_default()
-    }
-
-    pub fn effective_xsk_mode(&self) -> XskMode {
-        self.xsk_mode.unwrap_or_default()
-    }
-
-    fn supports_dns_projection(&self) -> bool {
-        self.backend == Backend::Xdp
-            && self.direct == Some(DirectProfile::Endpoint)
-            && (self.host.is_some()
-                || self.interfaces.iter().any(|interface| {
-                    matches!(interface.role, InterfaceRole::Lan | InterfaceRole::L3Lan)
-                }))
+        Ok(())
     }
 
     pub(crate) fn validate_dns_projection(&self) -> Result<(), &'static str> {
         if self.dns_projection.is_some() && !self.supports_dns_projection() {
-            return Err(
-                "dns_projection requires XDP Endpoint with a LAN, l3_lan or Host interface",
-            );
+            Err("dns_projection requires a LAN or Host interface")
+        } else {
+            Ok(())
         }
-        Ok(())
+    }
+
+    pub fn supports_dns_projection(&self) -> bool {
+        !self.lan.is_empty() || !self.host.is_empty()
     }
 
     pub fn effective_dns_projection(&self) -> bool {
         self.dns_projection.unwrap_or(true) && self.supports_dns_projection()
     }
 
-    pub fn same_device_setup(&self, other: &Self) -> bool {
-        self.backend == other.backend
-            && self.direct == other.direct
-            && self.effective_xsk_mode() == other.effective_xsk_mode()
-            && self.effective_workers() == other.effective_workers()
-            && self.effective_dns_projection() == other.effective_dns_projection()
-            && self.interfaces == other.interfaces
-            && self.tun == other.tun
-            && self.host == other.host
+    pub fn effective_workers(&self) -> u8 {
+        self.workers.unwrap_or(1)
+    }
+
+    pub fn effective_xsk(&self) -> XskMode {
+        self.xsk.unwrap_or_default()
+    }
+
+    pub fn effective_poll_mode(&self) -> PollMode {
+        self.poll_mode.unwrap_or_default()
+    }
+
+    pub fn same_device_setup(&self, b: &Self) -> bool {
+        self.lan == b.lan
+            && self.wan == b.wan
+            && self.host == b.host
+            && self.effective_xsk() == b.effective_xsk()
+            && self.effective_workers() == b.effective_workers()
+            && self.effective_dns_projection() == b.effective_dns_projection()
     }
 }

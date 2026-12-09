@@ -770,8 +770,8 @@ async fn packet_only_daemon_returns_exit_one_before_side_effects() {
     let entry = root.path().join("config.dae");
     let data = root.path().join("unused-data");
     let tc = "TC backend is unavailable in this packet-only build; select xdp or tun, or rebuild with --features ebpf";
-    let tun = "datapath {\n backend: tun\n direct: endpoint\n tun {\n name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n capture { 0.0.0.0/0 }\n }\n}";
-    let xdp = "datapath {\n backend: xdp\n direct: endpoint\n interface { eth0: lan }\n}";
+    let tun = "datapath {\n tun {\n name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n capture { 0.0.0.0/0 }\n }\n}";
+    let xdp = "datapath { xdp { lan: eth0 }\n}";
     async fn refused(
         entry: &std::path::Path,
         data: &std::path::Path,
@@ -795,6 +795,22 @@ async fn packet_only_daemon_returns_exit_one_before_side_effects() {
         assert!(stderr.contains(expected), "{stderr}");
         assert!(!data.exists(), "refusal created a runtime directory");
     }
+    for source in [xdp, tun] {
+        let mut diagnostics = Vec::new();
+        let config = honk_config::parser::parse_dae_config_with_detailed_diagnostics(
+            source,
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert!(!config.global.nfqueue_enable);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|d| d.code == "datapath-nfqueue-auto-disabled")
+                .count(),
+            1
+        );
+    }
     for flag in ["-b", "--bpf-object"] {
         refused(
             &entry,
@@ -806,17 +822,11 @@ async fn packet_only_daemon_returns_exit_one_before_side_effects() {
     }
     for (global, datapath, error) in [
         ("lan_interface: lan0\n wan_interface: wan0", "", tc),
-        ("nfqueue_enable: false", "datapath { backend: tc }", tc),
-        ("", tun, "TUN requires global.nfqueue_enable: false"),
+        ("nfqueue_enable: false", "datapath { tc {} }", tc),
         (
             "nfqueue_enable: true",
             tun,
             "TUN requires global.nfqueue_enable: false",
-        ),
-        (
-            "",
-            xdp,
-            "XDP requires global.nfqueue_enable: false; NFQUEUE is not an XDP fallback",
         ),
         (
             "nfqueue_enable: true",

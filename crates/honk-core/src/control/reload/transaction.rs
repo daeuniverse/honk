@@ -451,19 +451,11 @@ impl<'a> Candidate<'a> {
                 || active
                     .datapath
                     .as_ref()
-                    .is_some_and(|dp| dp.effective_dns_projection()),
+                    .and_then(|dp| dp.xdp())
+                    .is_some_and(|x| x.effective_dns_projection()),
         };
-        let same_datapath_setup = match (&active.datapath, &config.datapath) {
-            (None, None) => true,
-            (Some(current), Some(candidate)) => current.same_device_setup(candidate),
-            (None, Some(candidate)) | (Some(candidate), None) => {
-                candidate.backend == honk_config::datapath::Backend::Tc
-            }
-        };
-        if !same_datapath_setup {
-            warn!(
-                "reload rejected: datapath backend, Direct profile and device setup require restart"
-            );
+        if !active.same_device_setup(&config) {
+            warn!("reload rejected: datapath backend and device setup require restart");
             return Err(EarlyExit::Rejected);
         }
         if let Err(cause) = crate::DatapathProfile::for_capture(plane.reversible_capture())

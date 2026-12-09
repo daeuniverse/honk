@@ -995,7 +995,6 @@ impl Shared {
         &self,
         shutdown: &crate::control::ShutdownIntent,
         endpoints: &PacketEndpoints,
-        direct: Option<DirectProfile>,
         candidates: impl Iterator<Item = (&'a PacketRealm, usize, bool)>,
     ) -> anyhow::Result<()> {
         // Serialize the all-owner decision with close, including singleton captures.
@@ -1018,13 +1017,7 @@ impl Shared {
             // Probe the PF outside status locks. A close during any probe invalidates the
             // entire startup: neither publishing bindings nor opening capture may revive it.
             for (realm, members, physical) in candidates {
-                if direct_relay_eligible(
-                    direct,
-                    self.workers,
-                    realm.owners().len(),
-                    members,
-                    physical,
-                ) {
+                if direct_relay_eligible(self.workers, realm.owners().len(), members, physical) {
                     let _state = starting()?;
                     self.publish_relays(realm, shutdown)?;
                 }

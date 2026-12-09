@@ -174,7 +174,7 @@ impl ControlPlane {
         let polling = config
             .datapath
             .as_ref()
-            .filter(|datapath| datapath.backend == honk_config::datapath::Backend::Xdp)
+            .and_then(|datapath| datapath.xdp())
             .map(|_| crate::xdp::polling::PollingPublication::new(&config));
         let config = Arc::new(config);
         let initial_routing_plan = routing_matcher::ActiveRoutingPlan::new(

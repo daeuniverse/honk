@@ -179,7 +179,7 @@ fn config(hosts: &tempfile::NamedTempFile) -> anyhow::Result<Config> {
     let mut config = honk_config::parser::parse_dae_config(
         "global { dial_mode: ip\n nfqueue_enable: false\n so_mark_from_dae: 0x100 }
          dns { bind: '' }
-         datapath { backend: xdp\n direct: endpoint\n xsk_mode: copy\n interface { dut0: lan\n dut1: wan } }
+         datapath { xdp { xsk: copy\n lan: dut0\n wan: dut1 } }
          routing { domain(full: shadow-reload.test) -> direct(must)\n dip(198.51.100.99/32) && dport(53) -> direct\n fallback: block }",
     )?;
     config.dns.hosts = vec![hosts.path().to_str().context("hosts path encoding")?.into()];
@@ -587,14 +587,7 @@ fn activate_capture(
     generation: u64,
 ) -> anyhow::Result<()> {
     let publisher = &fixture.runtime.gateway;
-    fixture.runtime.activate_capture(
-        &fixture.shutdown,
-        fixture
-            .config
-            .datapath
-            .as_ref()
-            .and_then(|datapath| datapath.direct),
-    )?;
+    fixture.runtime.activate_capture(&fixture.shutdown)?;
     backend.activate_gateway_start(publisher, plan.fingerprint, generation)?;
     fixture
         .runtime

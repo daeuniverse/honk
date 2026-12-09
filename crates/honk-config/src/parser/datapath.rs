@@ -1,10 +1,8 @@
-use super::{ParseFailure, cursor::Segment, read};
+use super::{ParseFailure, cursor::Segment, diagnostics::ParserDiagnostics, read};
 use crate::datapath::{
-    Backend, BusyPollConfig, CalibrationStatus, DatapathConfig, DirectProfile, HostConfig,
-    InterfaceRole, PollCalibration, PollMode, REMOVED_HOST_XSK_MODE_CODE,
-    REMOVED_HOST_XSK_MODE_MESSAGE, TunConfig, XdpInterface, XskMode, canonical_tun_capture,
-    default_tun_mtu, default_tun_queues, parse_tun_address4, parse_tun_address6,
-    removed_host_xsk_mode_setting,
+    BusyPollConfig, CalibrationStatus, DatapathConfig, LanInterface, Migration, PollCalibration,
+    PollMode, TcConfig, TunConfig, XdpConfig, XskMode, canonical_tun_capture, default_tun_mtu,
+    default_tun_queues, explicit_interface_name, parse_tun_address4, parse_tun_address6,
 };
 use crate::diagnostic::{SettingPath, Severity};
 use crate::error::{DetailedConfigError, ErrorCategory};
@@ -17,7 +15,9 @@ fn invalid_dns_projection(text: read::Text<'_, '_>, message: &'static str) -> Pa
     let mut diagnostic =
         text.source
             .diagnostic(text.span, Severity::Error, "config-parse", message);
-    diagnostic.setting = SettingPath::new("datapath").field("dns_projection");
+    diagnostic.setting = SettingPath::new("datapath")
+        .field("xdp")
+        .field("dns_projection");
     diagnostic.terminal = true;
     DetailedConfigError {
         category: ErrorCategory::Parse,
@@ -26,211 +26,164 @@ fn invalid_dns_projection(text: read::Text<'_, '_>, message: &'static str) -> Pa
     .into()
 }
 
-pub(super) fn parse_section(sections: &[Segment<'_, '_>]) -> Result<DatapathConfig, ParseFailure> {
-    let mut config = DatapathConfig::default();
-    let mut seen = [false; 12];
-    let mut dns_projection_source = None;
+pub(super) fn parse_section(
+    sections: &[Segment<'_, '_>],
+    diagnostics: &mut ParserDiagnostics<'_>,
+) -> Result<DatapathConfig, ParseFailure> {
+    let mut backend = None;
+    let mut blocks = Vec::new();
+    let mut removed = None;
     for section in sections {
-        for child in section.body().ok_or_else(|| invalid("expected block"))? {
-            if let Some(header) = read::block_header(&child) {
-                let index = match header.raw() {
-                    "interface" => 2,
-                    "busy_poll" => 7,
-                    "tun" => 8,
-                    "host" => 9,
-                    _ => return Err(invalid("unknown nested block")),
-                };
-                if std::mem::replace(&mut seen[index], true) {
-                    return Err(invalid("duplicate nested block"));
+        let mut children = section.body().into_iter().flatten().peekable();
+        if children.peek().is_none() && backend.replace("tc").is_some_and(|old| old != "tc") {
+            return Err(invalid("mixed datapath backends"));
+        }
+        for child in children {
+            let text = read::Text::segment(&child);
+            let (key, value) = text.kv().map_or((text, None), |(k, v)| (k, Some(v)));
+            if let Some(mut migration) = Migration::field(key.raw()) {
+                let mut location = key;
+                if key.raw() == "host"
+                    && let Some(k) = child
+                        .body()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|s| read::Text::segment(&s).kv().map(|(k, _)| k))
+                        .find(|k| k.raw() == "xsk_mode")
+                {
+                    migration = Migration::HOST_XSK;
+                    location = k;
+                } else if key.raw() == "direct"
+                    && value.is_some_and(|v| v.unquote().raw() == "core")
+                {
+                    migration = Migration::CORE;
                 }
-                match index {
-                    2 => {
-                        for entry in child
-                            .body()
-                            .ok_or_else(|| invalid("expected interface block"))?
-                        {
-                            if entry.is_block() || entry.body().is_some() {
-                                let mut diagnostic = entry.source().diagnostic(
-                                    entry.header_span(),
-                                    crate::diagnostic::Severity::Error,
-                                    "nested-interface-block",
-                                    "interface entries must be name: lan, wan or l3_lan without a body",
-                                );
-                                diagnostic.setting =
-                                    crate::diagnostic::SettingPath::new("datapath")
-                                        .field("interface");
-                                diagnostic.terminal = true;
-                                return Err(crate::error::DetailedConfigError {
-                                    category: crate::error::ErrorCategory::Parse,
-                                    diagnostic: Box::new(diagnostic),
-                                }
-                                .into());
-                            }
-                            let (name, role) = read::Text::segment(&entry)
-                                .kv()
-                                .ok_or_else(|| invalid("expected interface: lan, wan or l3_lan"))?;
-                            let role = match role.unquote().raw() {
-                                "lan" => InterfaceRole::Lan,
-                                "wan" => InterfaceRole::Wan,
-                                "l3_lan" => InterfaceRole::L3Lan,
-                                _ => return Err(invalid("unknown interface role")),
-                            };
-                            config.interfaces.push(XdpInterface {
-                                name: name.unquote().raw().to_owned(),
-                                role,
-                            });
-                        }
-                    }
-                    7 => config.busy_poll = Some(parse_busy_poll(&child)?),
-                    8 => config.tun = Some(parse_tun(&child)?),
-                    9 => config.host = Some(parse_host(&child)?),
-                    _ => unreachable!(),
+                let priority = migration.priority();
+                if removed.as_ref().is_none_or(|(p, _, _)| *p < priority) {
+                    removed = Some((priority, migration, location));
                 }
-            } else {
-                let (key, value) = read::Text::segment(&child)
-                    .kv()
-                    .ok_or_else(|| invalid("expected setting: value"))?;
-                let index = match key.raw() {
-                    "backend" => 0,
-                    "direct" => 1,
-                    "xsk_mode" => 5,
-                    "poll_mode" => 6,
-                    "workers" => 10,
-                    "dns_projection" => 11,
-                    _ => return Err(invalid("unknown setting")),
-                };
-                if std::mem::replace(&mut seen[index], true) {
-                    if index == 11 {
-                        return Err(invalid_dns_projection(
-                            key,
-                            "duplicate dns_projection setting",
-                        ));
-                    }
-                    return Err(invalid("duplicate setting"));
-                }
-                match index {
-                    0 => {
-                        config.backend = match value.unquote().raw() {
-                            "tc" => Backend::Tc,
-                            "xdp" => Backend::Xdp,
-                            "tun" => Backend::Tun,
-                            _ => return Err(invalid("backend must be tc, xdp or tun")),
-                        }
-                    }
-                    1 => {
-                        config.direct = Some(match value.unquote().raw() {
-                            "endpoint" => DirectProfile::Endpoint,
-                            _ => {
-                                return Err(invalid("direct must be endpoint"));
-                            }
-                        })
-                    }
-                    5 => {
-                        config.xsk_mode = Some(match value.unquote().raw() {
-                            "auto" => XskMode::Auto,
-                            "copy" => XskMode::Copy,
-                            "zerocopy" => XskMode::ZeroCopy,
-                            _ => return Err(invalid("xsk_mode must be auto, copy or zerocopy")),
-                        });
-                    }
-                    6 => {
-                        config.poll_mode = Some(match value.unquote().raw() {
-                            "event" => PollMode::Event,
-                            "adaptive" => PollMode::Adaptive,
-                            _ => return Err(invalid("poll_mode must be event or adaptive")),
-                        });
-                    }
-                    10 => {
-                        config.workers = Some(match value.unquote().raw().as_bytes() {
-                            [digit @ b'1'..=b'9'] => digit - b'0',
-                            _ => {
-                                return Err(invalid(
-                                    "workers requires a canonical positive decimal digit",
-                                ));
-                            }
-                        });
-                    }
-                    11 => {
-                        config.dns_projection =
-                            Some(value.unquote().raw().parse().map_err(|_| {
-                                invalid_dns_projection(
-                                    value,
-                                    "dns_projection must be true or false",
-                                )
-                            })?);
-                        dns_projection_source = Some(key);
-                    }
-                    _ => unreachable!(),
-                }
+                continue;
             }
+            let name = child.header();
+            if !child.is_block() || !matches!(name, "tc" | "xdp" | "tun") {
+                return Err(invalid("expected tc, xdp or tun block"));
+            }
+            if backend.replace(name).is_some_and(|old| old != name) {
+                return Err(invalid("mixed datapath backends"));
+            }
+            blocks.push(child);
         }
     }
-    if config.backend == Backend::Tun && seen[2] {
-        return Err(invalid("TUN does not accept an interface block"));
+    if let Some((_, m, at)) = removed {
+        let mut e = m.error(at.source.reference());
+        at.source.locate(&mut e.diagnostic, at.span);
+        return Err(e.into());
     }
-    if let Some(source) = dns_projection_source {
-        config
-            .validate_dns_projection()
-            .map_err(|message| invalid_dns_projection(source, message))?;
+    let children = blocks.iter().flat_map(|b| b.body().into_iter().flatten());
+    match backend {
+        Some("tun") => Ok(DatapathConfig::Tun(parse_tun(children)?)),
+        Some("xdp") => Ok(DatapathConfig::Xdp(parse_xdp(children, diagnostics)?)),
+        _ if children.count() == 0 => Ok(DatapathConfig::Tc(TcConfig {})),
+        _ => Err(invalid("tc accepts no settings or nested blocks")),
     }
-    config.validate()?;
-    Ok(config)
 }
 
-fn parse_host(section: &Segment<'_, '_>) -> Result<HostConfig, ParseFailure> {
-    let mut interfaces = None;
-    for child in section
-        .body()
-        .ok_or_else(|| invalid("expected host block"))?
-    {
-        if let Some(header) = read::block_header(&child) {
-            if header.raw() != "interface" {
-                return Err(invalid("unknown host block"));
+fn parse_xdp<'d, 'a: 'd>(
+    children: impl Iterator<Item = Segment<'d, 'a>>,
+    diagnostics: &mut ParserDiagnostics<'_>,
+) -> Result<XdpConfig, ParseFailure> {
+    let mut x = XdpConfig::default();
+    let mut dns_source = None;
+    for child in children {
+        if child.is_block() {
+            if child.header() != "busy_poll" || x.busy_poll.is_some() {
+                return Err(invalid("unknown or duplicate XDP block"));
             }
-            if interfaces.is_some() {
-                return Err(invalid("duplicate host interface block"));
+            x.busy_poll = Some(parse_busy_poll(&child)?);
+            continue;
+        }
+        let (key, value) = read::Text::segment(&child)
+            .kv()
+            .ok_or_else(|| invalid("expected setting: value"))?;
+        let v = value.unquote().raw();
+        match key.raw() {
+            role @ ("lan" | "wan" | "host") => {
+                value.warn_glued_hash(diagnostics);
+                for item in value.split(",").map(read::Text::trim) {
+                    let raw = item.raw();
+                    let optional = role == "lan" && raw.ends_with('?');
+                    let name = if optional {
+                        let n = raw.len() - 1;
+                        if raw[..n].ends_with(char::is_whitespace) {
+                            return Err(invalid(
+                                "optional '?' must follow the interface name immediately",
+                            ));
+                        }
+                        item.sub(0, n)
+                    } else {
+                        item
+                    }
+                    .unquote()
+                    .raw();
+                    if !explicit_interface_name(name) {
+                        return Err(invalid("invalid explicit interface name"));
+                    }
+                    match role {
+                        "lan" => x.lan.push(LanInterface {
+                            name: name.into(),
+                            optional,
+                        }),
+                        "wan" => x.wan.push(name.into()),
+                        _ => x.host.push(name.into()),
+                    }
+                }
             }
-            let mut names = Vec::new();
-            for entry in child
-                .body()
-                .ok_or_else(|| invalid("expected host interface block"))?
-            {
-                if entry.is_block() || entry.body().is_some() {
-                    return Err(invalid(
-                        "host interface entries must be bare names without a body",
+            "xsk" if x.xsk.is_none() => {
+                x.xsk = Some(match v {
+                    "auto" => XskMode::Auto,
+                    "copy" => XskMode::Copy,
+                    "zerocopy" => XskMode::ZeroCopy,
+                    _ => return Err(invalid("xsk must be auto, copy or zerocopy")),
+                })
+            }
+            "poll_mode" if x.poll_mode.is_none() => {
+                x.poll_mode = Some(match v {
+                    "event" => PollMode::Event,
+                    "adaptive" => PollMode::Adaptive,
+                    _ => return Err(invalid("poll_mode must be event or adaptive")),
+                })
+            }
+            "workers" if x.workers.is_none() => {
+                x.workers = Some(match v.as_bytes() {
+                    [digit @ b'1'..=b'4'] => digit - b'0',
+                    _ => return Err(invalid("workers requires a canonical digit in 1..4")),
+                })
+            }
+            "dns_projection" => {
+                if dns_source.replace(key).is_some() {
+                    return Err(invalid_dns_projection(
+                        key,
+                        "duplicate dns_projection setting",
                     ));
                 }
-                names.push(read::Text::segment(&entry).unquote().raw().to_owned());
+                x.dns_projection = Some(v.parse().map_err(|_| {
+                    invalid_dns_projection(value, "dns_projection must be true or false")
+                })?);
             }
-            interfaces = Some(names);
-        } else {
-            let (key, _) = read::Text::segment(&child)
-                .kv()
-                .ok_or_else(|| invalid("expected host interface block"))?;
-            if key.raw() == "xsk_mode" {
-                let mut diagnostic = key.source.diagnostic(
-                    key.span,
-                    Severity::Error,
-                    REMOVED_HOST_XSK_MODE_CODE,
-                    REMOVED_HOST_XSK_MODE_MESSAGE,
-                );
-                diagnostic.setting = removed_host_xsk_mode_setting();
-                diagnostic.terminal = true;
-                return Err(DetailedConfigError {
-                    category: ErrorCategory::Parse,
-                    diagnostic: Box::new(diagnostic),
-                }
-                .into());
-            }
-            return Err(invalid("unknown host setting"));
+            _ => return Err(invalid("unknown or duplicate XDP setting")),
         }
     }
-    Ok(HostConfig {
-        interfaces: interfaces.ok_or_else(|| invalid("host.interface is required"))?,
-    })
+    if let Some(at) = dns_source {
+        x.validate_dns_projection()
+            .map_err(|message| invalid_dns_projection(at, message))?;
+    }
+    x.validate()?;
+    Ok(x)
 }
 
-fn parse_tun(section: &Segment<'_, '_>) -> Result<TunConfig, ParseFailure> {
+fn parse_tun<'d, 'a: 'd>(
+    children: impl Iterator<Item = Segment<'d, 'a>>,
+) -> Result<TunConfig, ParseFailure> {
     let keys = [
         "name",
         "mtu",
@@ -243,10 +196,7 @@ fn parse_tun(section: &Segment<'_, '_>) -> Result<TunConfig, ParseFailure> {
     ];
     let mut values = [None; 8];
     let mut capture = None;
-    for child in section
-        .body()
-        .ok_or_else(|| invalid("expected tun block"))?
-    {
+    for child in children {
         if let Some(header) = read::block_header(&child) {
             if header.raw() != "capture" {
                 return Err(invalid("unknown tun block"));

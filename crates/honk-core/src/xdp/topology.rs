@@ -4,7 +4,11 @@ use std::{
     sync::Arc,
 };
 
-use honk_config::datapath::{InterfaceRole, XdpInterface};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InterfaceRole {
+    Lan,
+    Wan,
+}
 use honk_ebpf_common::xdp_gateway::CaptureRealmKey;
 use honk_netstack::MemoryBudget;
 use honk_xsk::{
@@ -108,41 +112,25 @@ impl CapturePlan {
     }
 
     fn bind_realms(
-        layout: Vec<honk_xsk::topology::CaptureRealm>,
-        interfaces: &[XdpInterface],
-    ) -> io::Result<Vec<CaptureRealm>> {
-        // Each admitted root precedes its VLANs in the capture layout.
-        let mut root_role = None;
-        layout
-            .into_iter()
-            .map(|realm| {
-                if realm.vlan_count == 0 {
-                    root_role = interfaces
-                        .iter()
-                        .find(|interface| interface.name == realm.name)
-                        .map(|interface| (realm.logical_ifindex, interface.role));
-                }
-                let role = root_role
-                    .filter(|(ifindex, _)| *ifindex == realm.root_ifindex)
-                    .map(|(_, role)| role)
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "capture realm root role missing",
-                        )
-                    })?;
-                Ok(CaptureRealm::from_layout(realm, role))
-            })
-            .collect()
+        lan: Vec<honk_xsk::topology::CaptureRealm>,
+        wan: Vec<honk_xsk::topology::CaptureRealm>,
+    ) -> Vec<CaptureRealm> {
+        let mut realms = Vec::with_capacity(lan.len() + wan.len());
+        for (role, group) in [(InterfaceRole::Lan, lan), (InterfaceRole::Wan, wan)] {
+            realms.extend(
+                group
+                    .into_iter()
+                    .map(|r| CaptureRealm::from_layout(r, role)),
+            );
+        }
+        realms
     }
 
-    pub(crate) fn discover(interfaces: &[XdpInterface]) -> io::Result<Self> {
-        let names: Vec<_> = interfaces
-            .iter()
-            .filter(|interface| interface.role != InterfaceRole::L3Lan)
-            .map(|interface| interface.name.clone())
-            .collect();
-        let realms = Self::bind_realms(capture_layout(&names)?, interfaces)?;
+    pub(super) fn discover(
+        lan: Vec<honk_xsk::topology::CaptureRealm>,
+        wan: Vec<honk_xsk::topology::CaptureRealm>,
+    ) -> io::Result<Self> {
+        let realms = Self::bind_realms(lan, wan);
         let mut members = Vec::new();
         for realm in realms.iter().filter(|realm| realm.vlan_count == 0) {
             for name in &realm.member_names {
@@ -277,12 +265,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auxiliary_names_are_not_physical_capture_roots() {
-        let plan = CapturePlan::discover(&[XdpInterface {
-            name: "aux0".into(),
-            role: InterfaceRole::L3Lan,
-        }])
-        .unwrap();
+    fn a_partition_with_no_physical_roots_has_no_members() {
+        let plan = CapturePlan::discover(Vec::new(), Vec::new()).unwrap();
         assert!(plan.realms().is_empty());
         assert!(plan.members().is_empty());
     }
@@ -322,26 +306,13 @@ mod tests {
         };
         let bond = ["member0", "member1"];
         let wan = ["realm3"];
-        let interfaces = [
-            XdpInterface {
-                name: "realm3".into(),
-                role: InterfaceRole::Wan,
-            },
-            XdpInterface {
-                name: "realm1".into(),
-                role: InterfaceRole::Lan,
-            },
-        ];
         let realms = CapturePlan::bind_realms(
             vec![
                 realm(1, 10, 0, [0; 2], &bond),
                 realm(2, 10, 1, [7, 0], &bond),
-                realm(3, 12, 0, [0; 2], &wan),
-                realm(4, 12, 1, [7, 0], &wan),
             ],
-            &interfaces,
-        )
-        .unwrap();
+            vec![realm(3, 12, 0, [0; 2], &wan), realm(4, 12, 1, [7, 0], &wan)],
+        );
         let plan = CapturePlan {
             realms,
             members: vec![

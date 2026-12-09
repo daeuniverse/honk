@@ -203,6 +203,7 @@ impl Owner {
 }
 
 pub(super) struct PreparedAux {
+    optional: bool,
     name: String,
     inner_name: String,
     realm: u32,
@@ -243,6 +244,7 @@ impl PreparedAux {
 
     pub(super) fn new(
         name: &str,
+        optional: bool,
         realm: u32,
         index: usize,
         root: &Arc<MemoryBudget>,
@@ -252,6 +254,7 @@ impl PreparedAux {
             realm,
             Self::device_name(index),
             false,
+            optional,
             AuxLinkWatch::new(root)?,
             root,
         )
@@ -274,6 +277,7 @@ impl PreparedAux {
             realm,
             Self::host_device_name(index),
             true,
+            true,
             AuxLinkWatch::new_host(root, capture_interfaces, sibling_hosts)?,
             root,
         )
@@ -284,10 +288,12 @@ impl PreparedAux {
         realm: u32,
         inner_name: String,
         host: bool,
+        optional: bool,
         watch: AuxLinkWatch,
         root: &Arc<MemoryBudget>,
     ) -> anyhow::Result<(Self, PacketScope, PacketOwner)> {
         let link = Self::read_link(&watch, name, host)
+            .and_then(|link| startup_link(link, true, optional))
             .with_context(|| format!("admit auxiliary interface {name}"))?;
         let mtu = link.map_or(1280, |link| link.mtu);
         let (scope, owner) = auxiliary_scope(mtu, root)?;
@@ -303,6 +309,7 @@ impl PreparedAux {
         Ok((
             Self {
                 name: name.to_owned(),
+                optional,
                 inner_name,
                 realm,
                 scope: scope.scope(),
@@ -453,7 +460,9 @@ impl PreparedAux {
                 state = match self.prepare_binding(watch.get_mut(), ready.is_some(), &owner.gateway)
                 {
                     Ok(state) => state,
-                    Err(error) if ready.is_some() && !device_gone(&error) => return Err(error),
+                    Err(error) if startup_refusal(ready.is_some(), self.optional, &error) => {
+                        return Err(error);
+                    }
                     Err(error) => {
                         self.warn_wait(&format!("{error:#}"));
                         State::Resync
@@ -465,11 +474,11 @@ impl PreparedAux {
                     Ok(state) => state,
                     Err(error) => {
                         self.retire(owner).await?;
+                        if startup_refusal(ready.is_some(), self.optional, &error) {
+                            return Err(error);
+                        }
                         if !owner.open() {
                             return Ok(());
-                        }
-                        if ready.is_some() && !device_gone(&error) {
-                            return Err(error);
                         }
                         self.warn_wait(&format!("{error:#}"));
                         State::Resync
@@ -625,6 +634,7 @@ impl PreparedAux {
             }
             Err(error) => return Err(error.into()),
         };
+        let current = startup_link(current, startup, self.optional)?;
         let Some(mut outer) = current.filter(|link| link.up) else {
             self.warn_wait(if current.is_some() {
                 "interface down"
@@ -950,6 +960,25 @@ fn ethernet_return_mtu(outer_mtu: u32, page: u32, shared_info_size: usize) -> an
     Ok(outer_mtu.min(limit))
 }
 
+fn required_at_startup(startup: bool, optional: bool) -> bool {
+    startup && !optional
+}
+
+fn startup_link(
+    link: Option<AuxLinkInfo>,
+    startup: bool,
+    optional: bool,
+) -> std::io::Result<Option<AuxLinkInfo>> {
+    if link.is_none() && required_at_startup(startup, optional) {
+        return Err(std::io::Error::from_raw_os_error(libc::ENODEV));
+    }
+    Ok(link)
+}
+
+fn startup_refusal(startup: bool, optional: bool, error: &anyhow::Error) -> bool {
+    required_at_startup(startup, optional) || startup && !device_gone(error)
+}
+
 fn device_gone(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()
@@ -959,6 +988,33 @@ fn device_gone(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn required_lan_disappearance_before_ready_refuses_startup() {
+        let gone = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENODEV));
+        let down = Some(AuxLinkInfo {
+            ifindex: 41,
+            mtu: 1500,
+            is_l2: false,
+            local_mac: [0; 6],
+            up: false,
+        });
+        assert_eq!(
+            startup_link(None, true, false).unwrap_err().raw_os_error(),
+            Some(libc::ENODEV)
+        );
+        assert!(startup_refusal(true, false, &gone));
+        assert_eq!(startup_link(down, true, false).unwrap(), down);
+        for (startup, optional) in [(true, true), (false, false), (false, true)] {
+            assert_eq!(startup_link(None, startup, optional).unwrap(), None);
+            assert!(!startup_refusal(startup, optional, &gone));
+        }
+        assert!(startup_refusal(
+            true,
+            true,
+            &anyhow::anyhow!("foreign link")
+        ));
+    }
 
     #[cfg(feature = "packet-ebpf")]
     #[tokio::test]

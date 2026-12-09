@@ -1648,20 +1648,16 @@ impl EndpointRuntime {
         let (configured_packet, egress_mark, mut authorizations, endpoint) =
             if failure.is_none() && !self.shared.is_closing() {
                 let config = self.plane.published.load().config.clone();
-                let backend = config.datapath.as_ref().map(|datapath| datapath.backend);
+                use honk_config::datapath::DatapathConfig;
                 let configured_packet = matches!(
-                    backend,
-                    Some(honk_config::datapath::Backend::Xdp | honk_config::datapath::Backend::Tun)
+                    config.datapath,
+                    Some(DatapathConfig::Xdp(_) | DatapathConfig::Tun(_))
                 );
-                let tun = !self.shared.reversible()
-                    && backend == Some(honk_config::datapath::Backend::Tun);
-                if tun {
-                    let tun_config = config
-                        .datapath
-                        .as_ref()
-                        .and_then(|value| value.tun.as_ref());
-                    let host_facts = tun_config.is_some_and(|tun| tun.host_facts);
-                    let expected_queues = tun_config.map_or(0, |tun| usize::from(tun.queues));
+                if !self.shared.reversible()
+                    && let Some(DatapathConfig::Tun(tun_config)) = &config.datapath
+                {
+                    let host_facts = tun_config.host_facts;
+                    let expected_queues = usize::from(tun_config.queues);
                     let realms = &self.shared.realms;
                     let scopes = &self.shared.scopes;
                     let host_realms = realms

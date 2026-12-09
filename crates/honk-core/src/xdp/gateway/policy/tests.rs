@@ -369,7 +369,7 @@ fn kernel_gateway_full_program_adaptive_endpoint_verifies_and_preserves_packets(
         let mut config = honk_config::parser::parse_dae_config(
             "global { dial_mode: ip\n nfqueue_enable: false\n so_mark_from_dae: 0x100 }\n\
              dns { bind: '' }\n\
-             datapath { backend: xdp\n direct: endpoint\n interface { dut2: lan } }\n\
+             datapath { xdp { lan: dut2 } }\n\
              routing { dport(18084) -> packet-proof\n dport(18086) -> packet-proof\n fallback: direct }",
         )?;
         config.ensure_builtin_nodes();

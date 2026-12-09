@@ -949,8 +949,6 @@ fn runtime_refuses_unavailable_tun_authority_without_restricting_dial_modes() {
         r#"
         global { nfqueue_enable: false }
         datapath {
-            backend: tun
-            direct: endpoint
             tun {
                 name: honk0
                 address4: 198.18.0.1/32
@@ -970,21 +968,13 @@ fn runtime_refuses_unavailable_tun_authority_without_restricting_dial_modes() {
     }
     for queues in [2, 3, 8] {
         let mut config = base.clone();
-        config
-            .datapath
-            .as_mut()
-            .unwrap()
-            .tun
-            .as_mut()
-            .unwrap()
-            .queues = queues;
+        config.datapath.as_mut().unwrap().tun_mut().unwrap().queues = queues;
         validate_config(&config).unwrap();
         config
             .datapath
             .as_mut()
             .unwrap()
-            .tun
-            .as_mut()
+            .tun_mut()
             .unwrap()
             .host_facts = true;
         assert!(validate_config(&config).is_err());
@@ -1023,8 +1013,7 @@ fn runtime_refuses_unavailable_tun_authority_without_restricting_dial_modes() {
             .datapath
             .as_mut()
             .unwrap()
-            .tun
-            .as_mut()
+            .tun_mut()
             .unwrap()
             .host_facts = true;
         assert_eq!(

@@ -43,7 +43,7 @@ fn tun_offline_admission_uses_the_runtime_policy_validator() {
     let temp = tempfile::tempdir().unwrap();
     let loaded = fixture(
         temp.path(),
-        "datapath {\n backend: tun\n direct: endpoint\n tun {\n name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n capture { 0.0.0.0/0 }\n }\n }",
+        "datapath {\n tun {\n name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n capture { 0.0.0.0/0 }\n }\n }",
     );
     let active = loaded.config.clone();
     admit(loaded.clone(), &active)
@@ -93,8 +93,7 @@ fn tun_offline_admission_uses_the_runtime_policy_validator() {
             .datapath
             .as_mut()
             .unwrap()
-            .tun
-            .as_mut()
+            .tun_mut()
             .unwrap()
             .host_facts = true;
         let condition = honk_config::parser::parse_dae_config(&format!(

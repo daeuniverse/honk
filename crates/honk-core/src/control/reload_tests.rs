@@ -109,37 +109,35 @@ fn lan_and_wan_interface_changes_stay_restart_required() {
 fn datapath_restart_identity_uses_effective_setup_not_policy() {
     use honk_config::datapath::{DatapathConfig, XskMode};
 
-    let current = Config::default();
+    let mut current = Config::default();
+    current.global.nfqueue_enable = false;
     let mut candidate = current.clone();
-    candidate.datapath = Some(DatapathConfig::default());
+    candidate.datapath = Some(DatapathConfig::Tc(Default::default()));
     assert!(restart_required_changes(&current, &candidate).is_empty());
     assert!(restart_required_changes(&candidate, &current).is_empty());
 
-    let xdp = honk_config::parser::parse_dae_config(
-        "datapath {\n backend: xdp\n direct: endpoint\n interface {\n eth0: lan\n }\n }",
-    )
-    .unwrap();
+    let xdp = honk_config::parser::parse_dae_config("datapath { xdp { lan: eth0 }\n }").unwrap();
     assert_eq!(restart_required_changes(&current, &xdp), ["datapath"]);
     assert_eq!(restart_required_changes(&xdp, &current), ["datapath"]);
     candidate = xdp.clone();
-    candidate.datapath.as_mut().unwrap().xsk_mode = Some(XskMode::ZeroCopy);
+    candidate.datapath.as_mut().unwrap().xdp_mut().unwrap().xsk = Some(XskMode::ZeroCopy);
     assert!(restart_required_changes(&xdp, &candidate).is_empty());
     assert!(restart_required_changes(&candidate, &xdp).is_empty());
 
-    candidate.datapath.as_mut().unwrap().xsk_mode = Some(XskMode::Copy);
+    candidate.datapath.as_mut().unwrap().xdp_mut().unwrap().xsk = Some(XskMode::Copy);
     assert_eq!(restart_required_changes(&xdp, &candidate), ["datapath"]);
 }
 
 fn tun_endpoint_config() -> Config {
     honk_config::parser::parse_dae_config(
-        "global { nfqueue_enable: false }\ndatapath {\n backend: tun\n direct: endpoint\n tun {\n name: honk0\n address4: 198.18.0.1/32\n address6: fd00:686f:6e6b:100::1/128\n table: 202\n rule_priority: 10000\n capture {\n 0.0.0.0/0\n ::/0\n }\n }\n }",
+        "global { nfqueue_enable: false }\ndatapath {\n tun {\n name: honk0\n address4: 198.18.0.1/32\n address6: fd00:686f:6e6b:100::1/128\n table: 202\n rule_priority: 10000\n capture {\n 0.0.0.0/0\n ::/0\n }\n }\n }",
     ).unwrap()
 }
 
 #[test]
 fn tun_restart_identity_covers_every_owned_device_value() {
     let current = tun_endpoint_config();
-    let tun = current.datapath.as_ref().unwrap().tun.as_ref().unwrap();
+    let tun = current.datapath.as_ref().unwrap().tun().unwrap();
     assert_eq!(tun.mtu, 1500);
     assert_eq!(tun.queues, 1);
     let mut explicit = serde_json::to_value(&current).unwrap();
@@ -163,7 +161,7 @@ fn tun_restart_identity_covers_every_owned_device_value() {
         "host_facts",
     ] {
         let mut candidate = current.clone();
-        let tun = candidate.datapath.as_mut().unwrap().tun.as_mut().unwrap();
+        let tun = candidate.datapath.as_mut().unwrap().tun_mut().unwrap();
         match field {
             "name" => tun.name = "honk1".into(),
             "mtu" => tun.mtu = 1280,
@@ -187,17 +185,12 @@ fn tun_restart_identity_covers_every_owned_device_value() {
             "{field}"
         );
     }
-    for (backend, direct) in [
-        (
-            honk_config::datapath::Backend::Tc,
-            Some(honk_config::datapath::DirectProfile::Endpoint),
-        ),
-        (honk_config::datapath::Backend::Tun, None),
+    for backend in [
+        honk_config::datapath::DatapathConfig::Tc(Default::default()),
+        honk_config::datapath::DatapathConfig::Xdp(Default::default()),
     ] {
         let mut candidate = current.clone();
-        let datapath = candidate.datapath.as_mut().unwrap();
-        datapath.backend = backend;
-        datapath.direct = direct;
+        candidate.datapath = Some(backend);
         assert_eq!(restart_required_changes(&current, &candidate), ["datapath"]);
     }
 }
@@ -263,11 +256,9 @@ fn polling_config() -> Config {
             dial_mode: ip
             nfqueue_enable: false
         }
-        datapath {
-            backend: xdp
-            direct: endpoint
-            xsk_mode: copy
-            interface { dut0: lan }
+        datapath { xdp {
+            xsk: copy
+            lan: dut0
             busy_poll {
                 pps_enter: 100
                 pps_exit: 10
@@ -279,7 +270,7 @@ fn polling_config() -> Config {
                 budget_window_us: 10000
                 budget_us: 1000
             }
-        }
+        } }
         routing { fallback: direct }
     "#,
     )
@@ -313,6 +304,8 @@ async fn polling_reload_changes_consumer_but_never_grants_new_quota() {
         .datapath
         .as_mut()
         .unwrap()
+        .xdp_mut()
+        .unwrap()
         .busy_poll
         .as_mut()
         .unwrap()
@@ -325,7 +318,13 @@ async fn polling_reload_changes_consumer_but_never_grants_new_quota() {
     );
     assert!(publication.revision() > revision);
     assert_eq!(allowance(handle.snapshot()), initial);
-    changed.datapath.as_mut().unwrap().poll_mode = Some(PollMode::Event);
+    changed
+        .datapath
+        .as_mut()
+        .unwrap()
+        .xdp_mut()
+        .unwrap()
+        .poll_mode = Some(PollMode::Event);
     assert!(
         plane
             .reload_runtime_config(changed.clone(), Default::default())
@@ -340,7 +339,13 @@ async fn polling_reload_changes_consumer_but_never_grants_new_quota() {
     let mut consumer = crate::xdp::polling::AdaptivePoll::new(publication, Some(handle.clone()));
     assert!(consumer.begin(true, None).is_none());
     assert_eq!(consumer.reason, "explicit_event");
-    changed.datapath.as_mut().unwrap().poll_mode = Some(PollMode::Adaptive);
+    changed
+        .datapath
+        .as_mut()
+        .unwrap()
+        .xdp_mut()
+        .unwrap()
+        .poll_mode = Some(PollMode::Adaptive);
     assert!(
         plane
             .reload_runtime_config(changed, Default::default())
@@ -367,6 +372,8 @@ async fn participant_prepare_rejects_known_mismatch_but_lost_commit_race_stays_e
             .datapath
             .as_ref()
             .unwrap()
+            .xdp()
+            .unwrap()
             .busy_poll
             .as_ref()
             .unwrap(),
@@ -382,6 +389,8 @@ async fn participant_prepare_rejects_known_mismatch_but_lost_commit_race_stays_e
         .datapath
         .as_mut()
         .unwrap()
+        .xdp_mut()
+        .unwrap()
         .busy_poll
         .as_mut()
         .unwrap()
@@ -394,13 +403,15 @@ async fn participant_prepare_rejects_known_mismatch_but_lost_commit_race_stays_e
     assert_eq!(handle.snapshot(), before);
     assert_eq!(
         plane.polling_runtime().unwrap().0.snapshot().busy,
-        original.datapath.as_ref().unwrap().busy_poll
+        original.datapath.as_ref().unwrap().xdp().unwrap().busy_poll
     );
 
     let policy = QuotaPolicy::from_config(
         incompatible
             .datapath
             .as_ref()
+            .unwrap()
+            .xdp()
             .unwrap()
             .busy_poll
             .as_ref()
@@ -419,6 +430,8 @@ async fn participant_prepare_rejects_known_mismatch_but_lost_commit_race_stays_e
     candidate
         .datapath
         .as_mut()
+        .unwrap()
+        .xdp_mut()
         .unwrap()
         .busy_poll
         .as_mut()
@@ -2635,16 +2648,13 @@ async fn auxiliary_reload_is_fenced_before_publisher_registration() {
             "HONK_PREREGISTERED_HOST_CHILD",
             "control::reload_tests::auxiliary_reload_is_fenced_before_publisher_registration",
         ) {
-        &[("host { interface { eth0 } }", false)]
+        &[("host: eth0", false)]
     } else {
-        &[
-            ("interface { dut0: lan\n wg0: l3_lan }", true),
-            ("interface { dut0: lan }", false),
-        ]
+        &[("lan: dut0, wg0?", true), ("lan: dut0", false)]
     };
     for &(ports, has_l3_lan) in cases {
         let source = format!(
-            "global {{ nfqueue_enable: false\n dial_mode: ip }}\ndatapath {{\n backend: xdp\n direct: endpoint\n dns_projection: false\n {ports}\n}}\nrouting {{ fallback: direct }}"
+            "global {{ nfqueue_enable: false\n dial_mode: ip }}\ndatapath {{ xdp {{\n dns_projection: false\n {ports}\n}} }}\nrouting {{ fallback: direct }}"
         );
         let config = honk_config::parser::parse_dae_config(&source).unwrap();
         let cp = preregistered_packet_plane(config, has_l3_lan).await;
@@ -2683,16 +2693,18 @@ async fn auxiliary_reload_is_fenced_before_publisher_registration() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn canceled_auxiliary_reload_recovers_the_canonical_config_before_and_after_commit() {
-    use honk_config::datapath::{InterfaceRole, XdpInterface};
+    use honk_config::datapath::LanInterface;
     let mut config = polling_config();
     config
         .datapath
         .as_mut()
         .unwrap()
-        .interfaces
-        .push(XdpInterface {
+        .xdp_mut()
+        .unwrap()
+        .lan
+        .push(LanInterface {
             name: "wg0".into(),
-            role: InterfaceRole::L3Lan,
+            optional: true,
         });
     let mut cp = preregistered_packet_plane(config, true).await;
     let before_root = Arc::new(tokio::sync::RwLock::new(()));

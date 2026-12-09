@@ -1,15 +1,13 @@
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use super::Config;
+use super::{Config, GlobalInput};
 use crate::datapath::{
-    DatapathConfig, DatapathInput, REMOVED_HOST_XSK_MODE_CODE, REMOVED_HOST_XSK_MODE_MESSAGE,
-    removed_host_xsk_mode_setting,
+    DatapathConfig, DecodedDatapath, REMOVED_DATAPATH_CODE, REMOVED_HOST_XSK_MODE_CODE,
 };
 use crate::diagnostic::{
     DetailedDiagnostic, DiagnosticSources, SettingPath, SourceRef, report_detailed_diagnostics,
 };
-use crate::error::{DetailedConfigError, ErrorCategory};
 use crate::node::{Node, RawNodeSeed};
 
 pub(crate) const CONFIG_FIELDS: &[&str] = &[
@@ -63,14 +61,17 @@ impl<'de> DeserializeSeed<'de> for ConfigSeed<'_> {
         }
         .deserialize(deserializer);
         result.map_err(|_| {
-            let reason = if self.diagnostics[start..]
+            let reason = self.diagnostics[start..]
                 .iter()
-                .any(|diagnostic| diagnostic.code == REMOVED_HOST_XSK_MODE_CODE)
-            {
-                REMOVED_HOST_XSK_MODE_MESSAGE
-            } else {
-                "invalid configuration fields"
-            };
+                .find(|d| {
+                    matches!(
+                        d.code,
+                        REMOVED_DATAPATH_CODE
+                            | REMOVED_HOST_XSK_MODE_CODE
+                            | "invalid-datapath-config"
+                    )
+                })
+                .map_or("invalid configuration fields", |d| d.message);
             D::Error::custom(reason)
         })
     }
@@ -87,22 +88,31 @@ impl<'de> DeserializeSeed<'de> for RawConfigSeed<'_> {
 impl RawConfigSeed<'_> {
     fn datapath<E: serde::de::Error>(
         &mut self,
-        input: Option<DatapathInput>,
+        input: Option<DecodedDatapath>,
     ) -> Result<Option<DatapathConfig>, E> {
         input
-            .map(|input| {
-                input.into_config(|| {
-                    let error = DetailedConfigError::new(
-                        ErrorCategory::Parse,
-                        REMOVED_HOST_XSK_MODE_CODE,
-                        self.source.clone(),
-                        removed_host_xsk_mode_setting(),
-                        REMOVED_HOST_XSK_MODE_MESSAGE,
-                    );
-                    self.diagnostics.push(*error.diagnostic);
+            .map(|i| {
+                i.0.map_err(|m| {
+                    self.diagnostics
+                        .push(*m.error(self.source.clone()).diagnostic);
+                    E::custom(m.message)
                 })
             })
             .transpose()
+    }
+
+    fn finish<E: serde::de::Error>(
+        self,
+        mut config: Config,
+        nfqueue_enable_present: bool,
+    ) -> Result<Config, E> {
+        config.normalize_nfqueue(nfqueue_enable_present, &self.source, self.diagnostics);
+        if let Err(e) = config.validate_packet_nfqueue(&self.source) {
+            let message = e.diagnostic.message;
+            self.diagnostics.push(*e.diagnostic);
+            return Err(E::custom(message));
+        }
+        Ok(config)
     }
 }
 
@@ -111,8 +121,10 @@ impl<'de> Visitor<'de> for RawConfigSeed<'_> {
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a configuration")
     }
+
     fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Config, A::Error> {
         let mut config = Config::default();
+        let mut nfqueue_enable_present = false;
         let mut seen = 0u16;
         while let Some(field) = map.next_key::<Field>()? {
             if matches!(field, Field::Ignore) {
@@ -125,7 +137,10 @@ impl<'de> Visitor<'de> for RawConfigSeed<'_> {
             }
             seen |= bit;
             match field {
-                Field::Global => config.global = map.next_value()?,
+                Field::Global => {
+                    (config.global, nfqueue_enable_present) =
+                        map.next_value::<GlobalInput>()?.into_config()
+                }
                 Field::Dns => config.dns = map.next_value()?,
                 Field::Routing => config.routing = map.next_value()?,
                 Field::Nodes => {
@@ -167,11 +182,15 @@ impl<'de> Visitor<'de> for RawConfigSeed<'_> {
                 Field::Ignore => unreachable!(),
             }
         }
-        Ok(config)
+        self.finish(config, nfqueue_enable_present)
     }
+
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Config, A::Error> {
         // Derived Config serde also accepts sequences in declaration order.
-        let global = seq.next_element()?.unwrap_or_default();
+        let (global, nfqueue_enable_present) = seq
+            .next_element::<GlobalInput>()?
+            .map(GlobalInput::into_config)
+            .unwrap_or_default();
         let dns = seq.next_element()?.unwrap_or_default();
         let routing = seq.next_element()?.unwrap_or_default();
         let nodes = seq
@@ -205,17 +224,20 @@ impl<'de> Visitor<'de> for RawConfigSeed<'_> {
         {
             self.diagnostics.push(diagnostic);
         }
-        Ok(Config {
-            global,
-            dns,
-            routing,
-            nodes,
-            groups,
-            subscriptions,
-            experimental,
-            assets,
-            datapath,
-        })
+        self.finish(
+            Config {
+                global,
+                dns,
+                routing,
+                nodes,
+                groups,
+                subscriptions,
+                experimental,
+                assets,
+                datapath,
+            },
+            nfqueue_enable_present,
+        )
     }
 }
 
@@ -290,6 +312,7 @@ impl<'de> Visitor<'de> for RawNodesSeed<'_> {
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a node sequence")
     }
+
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut nodes = Vec::new();
         while let Some(node) = seq.next_element_seed(RawNodeSeed {

@@ -810,11 +810,10 @@ impl DatapathProfile {
             crate::tun::validate_config(config).map_err(DatapathProfileError::Tun)?;
         }
         #[cfg(not(target_os = "linux"))]
-        if config
-            .datapath
-            .as_ref()
-            .is_some_and(|dp| dp.backend == honk_config::datapath::Backend::Tun)
-        {
+        if matches!(
+            config.datapath,
+            Some(honk_config::datapath::DatapathConfig::Tun(_))
+        ) {
             return Err(DatapathProfileError::TunRequiresLinux);
         }
         Ok(())
@@ -830,26 +829,19 @@ fn validate_packet_build(
     config: &Config,
     source: &honk_config::diagnostic::SourceRef,
 ) -> Result<(), DetailedConfigError> {
-    use honk_config::datapath::Backend;
+    use honk_config::datapath::DatapathConfig;
     if !PACKET_ONLY {
         return Ok(());
     }
-    let backend = config
-        .datapath
-        .as_ref()
-        .map_or(Backend::Tc, |dp| dp.backend);
-    let (setting, message) = match backend {
-        Backend::Tc => (
-            SettingPath::new("datapath").field("backend"),
-            TC_BUILD_ERROR,
-        ),
-        Backend::Xdp | Backend::Tun if config.global.nfqueue_enable => (
+    let (setting, message) = match config.datapath.as_ref() {
+        None | Some(DatapathConfig::Tc(_)) => (SettingPath::new("datapath"), TC_BUILD_ERROR),
+        Some(DatapathConfig::Xdp(_)) if config.global.nfqueue_enable => (
             SettingPath::new("global").field("nfqueue_enable"),
-            if backend == Backend::Xdp {
-                XDP_NFQUEUE_ERROR
-            } else {
-                TUN_NFQUEUE_ERROR
-            },
+            XDP_NFQUEUE_ERROR,
+        ),
+        Some(DatapathConfig::Tun(_)) if config.global.nfqueue_enable => (
+            SettingPath::new("global").field("nfqueue_enable"),
+            TUN_NFQUEUE_ERROR,
         ),
         _ => return Ok(()),
     };
@@ -1052,21 +1044,17 @@ async fn abort_startup(
 }
 
 fn validate_runtime_backend(config: &Config, cli: &Cli) -> anyhow::Result<()> {
-    use honk_config::datapath::Backend;
-    let backend = config
-        .datapath
-        .as_ref()
-        .map_or(Backend::Tc, |dp| dp.backend);
-    match backend {
-        Backend::Tc => {}
-        Backend::Xdp => {
+    use honk_config::datapath::DatapathConfig;
+    match &config.datapath {
+        None | Some(DatapathConfig::Tc(_)) => {}
+        Some(DatapathConfig::Xdp(_)) => {
             anyhow::ensure!(!cli.mock_ebpf, "XDP cannot be selected with --mock-ebpf");
             #[cfg(not(target_os = "linux"))]
             anyhow::bail!("XDP requires Linux");
             #[cfg(target_os = "linux")]
             xdp::validate_config(config)?;
         }
-        Backend::Tun => {
+        Some(DatapathConfig::Tun(_)) => {
             #[cfg(not(target_os = "linux"))]
             anyhow::bail!("TUN requires Linux");
             #[cfg(target_os = "linux")]
@@ -1076,7 +1064,8 @@ fn validate_runtime_backend(config: &Config, cli: &Cli) -> anyhow::Result<()> {
         }
     }
     anyhow::ensure!(
-        !cli.busy_poll_calibration_experiment || backend == Backend::Xdp,
+        !cli.busy_poll_calibration_experiment
+            || matches!(config.datapath, Some(DatapathConfig::Xdp(_))),
         "--busy-poll-calibration-experiment requires the explicit XDP backend"
     );
     Ok(())
@@ -1247,16 +1236,16 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             return Err(error);
         }
     };
-    use honk_config::datapath::Backend;
-    let backend = config
-        .datapath
-        .as_ref()
-        .map_or(Backend::Tc, |datapath| datapath.backend);
-    let packet_mode = matches!(backend, Backend::Xdp | Backend::Tun);
+    use honk_config::datapath::DatapathConfig;
+    let (packet_mode, xdp_mode, backend_name) = match &config.datapath {
+        None | Some(DatapathConfig::Tc(_)) => (false, false, "tc"),
+        Some(DatapathConfig::Xdp(_)) => (true, true, "xdp"),
+        Some(DatapathConfig::Tun(_)) => (true, false, "tun"),
+    };
     if !PACKET_ONLY {
         validate_runtime_backend(&config, &cli)?;
     }
-    let tc_mode = backend == Backend::Tc && !mock_mode;
+    let tc_mode = !packet_mode && !mock_mode;
     let _packet_instance_lock = if !PACKET_ONLY && packet_mode && mock_mode {
         instance_lock(false)?
     } else {
@@ -1330,7 +1319,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         ),
     }
     #[cfg(target_os = "linux")]
-    let process_polling = if backend == Backend::Xdp {
+    let process_polling = if xdp_mode {
         Some(control::ProcessPollBudget::initialize_process(
             cli.busy_poll_calibration_experiment,
         )?)
@@ -1413,8 +1402,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     // The old instance owns queue 320 until this lock is released. Check
     // NFQUEUE only after the handoff so a transient busy result cannot turn
     // a healthy restart into a permanently degraded process.
-    let nfqueue_unavailable =
-        backend == Backend::Tc && prepare_nfqueue_startup(&mut config, mock_mode);
+    let nfqueue_unavailable = !packet_mode && prepare_nfqueue_startup(&mut config, mock_mode);
 
     if tc_mode {
         // QUIC socket headroom: the default 208 KiB rmem/wmem caps a
@@ -1433,7 +1421,6 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     }
 
     let started = ebpf::start_backend(
-        backend,
         &cli,
         &config,
         &degradations,
@@ -1450,7 +1437,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         started.policy,
         resource_budget,
         Arc::clone(&degradations),
-        backend == Backend::Tc,
+        !packet_mode,
         control::PlaneHost::Daemon,
     )
     .await?;
@@ -1601,11 +1588,6 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         }
     }
 
-    let backend_name = match backend {
-        Backend::Tc => "tc",
-        Backend::Xdp => "xdp",
-        Backend::Tun => "tun",
-    };
     info!(backend = backend_name, "Starting selected datapath owner");
 
     let cmd_tx = control_plane.command_sender();
@@ -1734,18 +1716,18 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     } else {
         info!("honk-core is running.");
     }
-    let (control_plane, control_result) = match backend {
+    let (control_plane, control_result) = match (packet_mode, xdp_mode) {
         #[cfg(all(feature = "packet-ebpf", not(feature = "legacy-tc")))]
-        Backend::Tc => anyhow::bail!(TC_BUILD_ERROR),
+        (false, _) => anyhow::bail!(TC_BUILD_ERROR),
         #[cfg(any(feature = "legacy-tc", not(feature = "packet-ebpf")))]
-        Backend::Tc => {
+        (false, _) => {
             let result = control_plane.run().await;
             (Some(control_plane), result)
         }
         #[cfg(target_os = "linux")]
-        Backend::Xdp => xdp::run(control_plane, packet_admission, pname_support).await,
+        (true, true) => xdp::run(control_plane, packet_admission, pname_support).await,
         #[cfg(target_os = "linux")]
-        Backend::Tun => {
+        (true, false) => {
             tun::run(
                 control_plane,
                 &cli.bpf_pin_root,
@@ -1755,7 +1737,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             .await
         }
         #[cfg(not(target_os = "linux"))]
-        Backend::Xdp | Backend::Tun => unreachable!("packet device admission requires Linux"),
+        (true, _) => unreachable!("packet device admission requires Linux"),
     };
     finish_daemon_run(
         backend_name,

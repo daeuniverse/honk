@@ -1,16 +1,16 @@
 use super::*;
-use honk_config::datapath::{DatapathConfig, HostConfig};
+use honk_config::datapath::DatapathConfig;
 use honk_config::parser::parse_dae_config;
 use serde_json::json;
 
 fn source(host: &str) -> String {
-    format!("datapath {{\n backend: xdp\n direct: endpoint\n host {{\n {host}\n }}\n}}")
+    xdp_source(&format!("host: {host}"))
 }
-
 fn structured(host: serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "backend": "xdp", "direct": "endpoint", "host": host
-    })
+    json!({"xdp":{"host":host}})
+}
+fn legacy_host(mode: serde_json::Value) -> serde_json::Value {
+    json!({"backend":"xdp","direct":"endpoint","host":{"interfaces":["eth0"],"xsk_mode":mode}})
 }
 
 fn admitted(value: serde_json::Value) -> bool {
@@ -24,14 +24,14 @@ fn host_only_and_mixed_adapters_preserve_physical_xsk_settings() {
         Some(("copy", XskMode::Copy)),
         Some(("auto", XskMode::Auto)),
     ] {
-        let mut dae = source("interface {\n eth0.100\n wg-wan\n }");
-        let mut value = structured(json!({"interfaces": ["eth0.100", "wg-wan"]}));
+        let mut dae = source("eth0.100, wg-wan");
+        let mut value = structured(json!(["eth0.100", "wg-wan"]));
         if let Some((spelling, _)) = mode {
             dae.push_str(&format!(
-                "\ndatapath {{ xsk_mode: {spelling}\n interface {{ lan0: lan }} }}"
+                "\ndatapath {{ xdp {{ xsk: {spelling}\n lan: lan0 }} }}"
             ));
-            value["xsk_mode"] = json!(spelling);
-            value["interfaces"] = json!([{"name": "lan0", "role": "lan"}]);
+            value["xdp"]["xsk"] = json!(spelling);
+            value["xdp"]["lan"] = json!(["lan0"]);
         }
         let parsed = honk_config::parser::parse_dae_config(&dae)
             .unwrap()
@@ -40,28 +40,21 @@ fn host_only_and_mixed_adapters_preserve_physical_xsk_settings() {
         let decoded: DatapathConfig = serde_json::from_value(value).unwrap();
         decoded.validate().unwrap();
         assert_eq!(parsed, decoded);
+        let x = parsed.xdp().unwrap();
+        assert_eq!(x.host, ["eth0.100", "wg-wan"]);
+        assert_eq!(x.xsk, mode.map(|(_, mode)| mode));
         assert_eq!(
-            parsed.host,
-            Some(HostConfig {
-                interfaces: vec!["eth0.100".into(), "wg-wan".into()],
-            })
+            x.effective_xsk(),
+            mode.map_or(XskMode::ZeroCopy, |(_, m)| m)
         );
-        assert_eq!(parsed.xsk_mode, mode.map(|(_, mode)| mode));
-        assert_eq!(
-            parsed.effective_xsk_mode(),
-            mode.map_or(XskMode::ZeroCopy, |(_, mode)| mode)
-        );
-        assert_eq!(parsed.interfaces.len(), usize::from(mode.is_some()));
+        assert_eq!(x.lan.len(), usize::from(mode.is_some()));
         let serialized = serde_json::to_value(&parsed).unwrap();
-        assert_eq!(
-            serialized["host"],
-            json!({"interfaces": ["eth0.100", "wg-wan"]})
-        );
+        assert_eq!(serialized["xdp"]["host"], json!(["eth0.100", "wg-wan"]));
         let roundtrip: DatapathConfig = serde_json::from_value(serialized).unwrap();
         assert_eq!(roundtrip, parsed);
     }
     assert!(
-        serde_json::to_value(DatapathConfig::default())
+        serde_json::to_value(DatapathConfig::Tc(Default::default()))
             .unwrap()
             .get("host")
             .is_none()
@@ -112,52 +105,34 @@ fn host_requires_unique_bounded_explicit_names_in_both_adapters() {
     ] {
         let entries = names
             .iter()
-            .map(|name| format!("\"{name}\"\n"))
-            .collect::<String>();
-        let dae = source(&format!("interface {{\n{entries}}}"));
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let dae = source(&entries);
         assert_eq!(parse_dae_config(&dae).is_ok(), accepted, "{names:?}");
-        assert_eq!(
-            admitted(structured(json!({"interfaces": names}))),
-            accepted,
-            "{names:?}"
-        );
+        assert_eq!(admitted(structured(json!(names))), accepted, "{names:?}");
     }
 }
 
 #[test]
 fn host_backend_direct_and_presence_boundaries_are_strict() {
-    let host = json!({"interfaces": ["eth0"]});
     for backend in ["tc", "tun", "xdp"] {
-        for direct in [None, Some("core"), Some("endpoint"), Some("native")] {
-            let mut value = structured(host.clone());
-            value["backend"] = backend.into();
-            value["direct"] = serde_json::json!(direct);
-            assert_eq!(
-                admitted(value),
-                backend == "xdp" && direct == Some("endpoint")
-            );
-            let direct = direct
-                .map(|direct| format!("direct: {direct}\n"))
-                .unwrap_or_default();
-            let dae = format!(
-                "datapath {{\n backend: {backend}\n {direct} host {{ interface {{ eth0 }} }}\n}}"
-            );
-            assert_eq!(
-                honk_config::parser::parse_dae_config(&dae).is_ok(),
-                backend == "xdp" && direct.as_str() == "direct: endpoint\n"
-            );
+        let value = json!({backend:{"host":["eth0"]}});
+        assert_eq!(admitted(value), backend == "xdp");
+        assert_eq!(
+            parse_dae_config(&format!("datapath {{ {backend} {{ host: eth0 }} }}")).is_ok(),
+            backend == "xdp"
+        );
+        for direct in ["core", "native", "endpoint"] {
+            assert!(!admitted(
+                json!({backend:{"host":["eth0"],"direct":direct}})
+            ));
         }
-        let mut value = structured(serde_json::Value::Null);
-        value["backend"] = backend.into();
-        assert!(!admitted(value));
     }
-    assert!(!admitted(
-        serde_json::json!({"backend": "xdp", "direct": "endpoint"})
-    ));
     for json in [
-        r#"{"backend":"xdp","direct":"endpoint","host":{"interfaces":["eth0"],"xsk_mode":"copy","xsk_mode":"copy"}}"#,
-        r#"{"backend":"xdp","direct":"endpoint","host":{"interfaces":["eth0"],"interfaces":["eth1"]}}"#,
-        r#"{"backend":"xdp","direct":"endpoint","host":{"interfaces":["eth0"]},"host":{"interfaces":["eth1"]}}"#,
+        r#"{"xdp":{"host":["eth0"],"host":["eth1"]}}"#,
+        r#"{"xdp":{"host":null}}"#,
+        r#"{"xdp":{"host":["eth0"],"xsk":"copy","xsk":"copy"}}"#,
     ] {
         assert!(serde_json::from_str::<DatapathConfig>(json).is_err());
     }
@@ -168,73 +143,65 @@ fn host_include_and_merged_sections_reject_repeated_blocks() {
     let directory = tempfile::tempdir().unwrap();
     let entry = directory.path().join("main.dae");
     let child = directory.path().join("child.dae");
-    let host = "datapath { host { interface { eth0 } } }";
-    std::fs::write(
-        &entry,
-        "include { child.dae }\ndatapath { backend: xdp\n direct: endpoint }",
-    )
-    .unwrap();
+    let host = "datapath { xdp { host: eth0 } }";
+    std::fs::write(&entry, "include { child.dae }\ndatapath { xdp {} }").unwrap();
     std::fs::write(&child, host).unwrap();
     let parsed = Config::from_file(entry.to_str().unwrap()).unwrap();
-    assert_eq!(parsed.datapath.unwrap().host.unwrap().interfaces, ["eth0"]);
+    assert_eq!(parsed.datapath.unwrap().xdp().unwrap().host, ["eth0"]);
     std::fs::write(
         &entry,
-        format!("include {{ child.dae }}\n{}", source("interface { eth0 }")),
+        format!("include {{ child.dae }}\n{}", source("eth0")),
     )
     .unwrap();
     assert!(Config::from_file(entry.to_str().unwrap()).is_err());
-    assert!(
-        honk_config::parser::parse_dae_config(&format!("{}\n{host}", source("interface { eth0 }")))
-            .is_err()
-    );
+    assert!(honk_config::parser::parse_dae_config(&format!("{}\n{host}", source("eth0"))).is_err());
 }
 
 #[test]
 fn host_exact_identity_is_restart_only_and_independent_of_physical_copy() {
-    let initial = honk_config::parser::parse_dae_config(&source("interface {\n eth0\n eth1\n }"))
+    let initial = honk_config::parser::parse_dae_config(&source("eth0, eth1"))
         .unwrap()
         .datapath
         .unwrap();
     assert!(initial.same_device_setup(&initial.clone()));
     let mut changed = initial.clone();
-    changed.host = None;
+    changed.xdp_mut().unwrap().host.clear();
     assert!(!initial.same_device_setup(&changed));
     changed = initial.clone();
-    changed.host.as_mut().unwrap().interfaces.reverse();
+    changed.xdp_mut().unwrap().host.reverse();
     assert!(!initial.same_device_setup(&changed));
     changed = initial.clone();
-    changed.host.as_mut().unwrap().interfaces[0] = "eth2".into();
+    changed.xdp_mut().unwrap().host[0] = "eth2".into();
     assert!(!initial.same_device_setup(&changed));
     changed = initial.clone();
-    changed.xsk_mode = Some(XskMode::ZeroCopy);
+    changed.xdp_mut().unwrap().xsk = Some(XskMode::ZeroCopy);
     assert!(initial.same_device_setup(&changed));
-    changed.xsk_mode = Some(XskMode::Copy);
+    changed.xdp_mut().unwrap().xsk = Some(XskMode::Copy);
     assert!(!initial.same_device_setup(&changed));
     changed = initial.clone();
-    changed
-        .host
-        .as_mut()
-        .unwrap()
-        .interfaces
-        .push("eth0".into());
+    changed.xdp_mut().unwrap().host.push("eth0".into());
     assert!(changed.validate().is_err());
 }
 
 #[test]
 fn host_only_cannot_claim_multiple_physical_workers() {
-    let body = source("interface { eth0 }");
+    let body = source("eth0");
     assert!(
-        honk_config::parser::parse_dae_config(&format!("{body}\n datapath {{ workers: 1 }}"))
-            .is_ok()
+        honk_config::parser::parse_dae_config(&format!(
+            "{body}\n datapath {{ xdp {{ workers: 1 }} }}"
+        ))
+        .is_ok()
     );
     for w in 2..=4 {
         assert!(
-            honk_config::parser::parse_dae_config(&format!("{body}\n datapath {{ workers: {w} }}"))
-                .is_err()
+            honk_config::parser::parse_dae_config(&format!(
+                "{body}\n datapath {{ xdp {{ workers: {w} }} }}"
+            ))
+            .is_err()
         );
         assert!(
             honk_config::parser::parse_dae_config(&format!(
-                "{body}\n datapath {{ workers: {w}\n interface {{ lan0: lan }} }}"
+                "{body}\n datapath {{ xdp {{ workers: {w}\n lan: lan0 }} }}"
             ))
             .is_ok()
         );
@@ -254,15 +221,15 @@ fn assert_migration_pointer(error: &str) {
 fn removed_host_xsk_mode_reports_migration_in_each_format() {
     let directory = tempfile::tempdir().unwrap();
     for (extension, content) in [
-        ("dae", source("interface { eth0 }\n xsk_mode: copy")),
-        ("dae", source("interface { eth0 }\n xsk_mode: null")),
+        ("dae", "datapath { backend: xdp\n host { interface { eth0 }\n xsk_mode: copy } }".into()),
+        ("dae", "datapath { backend: xdp\n host { interface { eth0 }\n xsk_mode: null } }".into()),
         (
             "json",
-            json!({"datapath": structured(json!({"interfaces": ["eth0"], "xsk_mode": "copy"}))}).to_string(),
+            json!({"datapath": legacy_host(json!("copy"))}).to_string(),
         ),
         (
             "json",
-            json!({"datapath": structured(json!({"interfaces": ["eth0"], "xsk_mode": null}))}).to_string(),
+            json!({"datapath": legacy_host(json!(null))}).to_string(),
         ),
         (
             "yaml",
@@ -296,9 +263,7 @@ fn removed_host_xsk_mode_reports_migration_in_each_format() {
         };
         assert_migration_pointer(&error);
     }
-    let error =
-        serde_json::from_value::<HostConfig>(json!({"interfaces": ["eth0"], "xsk_mode": null}))
-            .unwrap_err();
+    let error = serde_json::from_value::<DatapathConfig>(legacy_host(json!(null))).unwrap_err();
     assert_migration_pointer(&error.to_string());
 }
 
@@ -313,8 +278,8 @@ fn host_bypass_mark_is_checked_by_operator_and_assembled_validation() {
         (Some(0x4000_0000), None),
         (Some(0x8000_0000), None),
     ] {
-        let mut dae = source("interface { eth0 }");
-        let mut json = json!({"datapath": structured(json!({"interfaces": ["eth0"]}))});
+        let mut dae = source("eth0");
+        let mut json = json!({"datapath": structured(json!(["eth0"]))});
         if let Some(raw) = raw {
             dae.push_str(&format!("\nglobal {{ so_mark_from_dae: 0x{raw:x} }}"));
             json["global"] = json!({"so_mark_from_dae": raw});
@@ -342,9 +307,7 @@ fn host_bypass_mark_is_checked_by_operator_and_assembled_validation() {
         }
     }
     assert_eq!(Config::default().required_socket_mark(), None);
-    let physical =
-        parse_dae_config("datapath { backend: xdp\n direct: endpoint\n interface { eth0: lan } }")
-            .unwrap();
+    let physical = parse_dae_config("datapath { xdp { lan: eth0 } }").unwrap();
     assert_eq!(physical.required_socket_mark(), None);
 }
 
@@ -361,8 +324,9 @@ fn documented_host_only_configuration_is_admitted() {
         assert!(!config.global.nfqueue_enable);
         assert_eq!(config.required_socket_mark(), Some(0x100));
         let datapath = config.datapath.unwrap();
-        assert!(datapath.interfaces.is_empty());
+        let datapath = datapath.xdp().unwrap();
+        assert!(datapath.lan.is_empty() && datapath.wan.is_empty());
         assert!(datapath.effective_dns_projection());
-        assert_eq!(datapath.host.unwrap().interfaces, ["eth0.100"]);
+        assert_eq!(datapath.host, ["eth0.100"]);
     }
 }

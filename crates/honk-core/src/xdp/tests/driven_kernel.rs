@@ -466,8 +466,9 @@ async fn start_runtime(
         let zero_copy = config
             .datapath
             .as_ref()
+            .and_then(|d| d.xdp())
             .context("XDP configuration missing")?
-            .effective_xsk_mode()
+            .effective_xsk()
             == XskMode::ZeroCopy;
         for device in &runtime.devices {
             device.info.validate_current()?;
@@ -493,14 +494,10 @@ async fn start_runtime(
         if defer_gateway {
             return Ok(());
         }
-        let direct = config
-            .datapath
-            .as_ref()
-            .and_then(|datapath| datapath.direct);
         {
             let publisher = &runtime.gateway;
             let mut backend = backend.write().await;
-            runtime.activate_capture(&shutdown, direct)?;
+            runtime.activate_capture(&shutdown)?;
             backend.activate_gateway_start(
                 publisher,
                 active_plan.read().plan.fingerprint,
@@ -659,10 +656,10 @@ async fn publication_owned_case(workers: u8) -> anyhow::Result<()> {
         let mut config = honk_config::parser::parse_dae_config(
             "global { dial_mode: ip\n nfqueue_enable: false\n so_mark_from_dae: 0x100 }\n\
              dns { bind: '' }\n\
-             datapath { backend: xdp\n direct: endpoint\n xsk_mode: copy\n interface { dut0: lan\n dut1: wan } }\n\
+             datapath { xdp { xsk: copy\n lan: dut0\n wan: dut1 } }\n\
              routing { dport(18084,18085) -> packet-proof\n fallback: block }",
         )?;
-        config.datapath.as_mut().unwrap().workers = Some(workers);
+        config.datapath.as_mut().unwrap().xdp_mut().unwrap().workers = Some(workers);
         config.ensure_builtin_nodes();
         config.global.tcp_check_url.clear();
         config.global.udp_check_dns = Some(vec!["127.0.0.1:9".into()]);

@@ -39,7 +39,7 @@ async fn fatal_selector_releases_real_config_and_subscription_shutdown_before_cq
         let subscription_handle = subscriptions.handle();
         let directory = tempfile::tempdir().unwrap();
         let entry = directory.path().join("main.dae");
-        std::fs::write(&entry, "global {\n nfqueue_enable: false\n dial_mode: ip\n}\ndatapath {\n backend: xdp\n direct: endpoint\n interface { dut0: lan }\n}\nrouting { fallback: direct }\n").unwrap();
+        std::fs::write(&entry, "global {\n nfqueue_enable: false\n dial_mode: ip\n}\ndatapath { xdp { lan: dut0 }\n}\nrouting { fallback: direct }\n").unwrap();
         let service = Arc::clone(&native.configuration);
         service.attach_phase(phase.clone());
         let coordinator = service.start(

@@ -1026,12 +1026,13 @@ async fn test_configs_reports_accepted_tun_device_and_address_families() {
         ),
     ] {
         let parsed = honk_config::parser::parse_dae_config(&format!(
-            "datapath {{\n backend: tun\n direct: endpoint\n tun {{\n\
+            "datapath {{\n tun {{\n\
              name: honk-test\n mtu: 1420\n {addresses}\n table: 202\n\
              rule_priority: 10000\n capture {{\n {capture}\n }}\n }}\n }}"
         ))
         .unwrap();
         let mut config = test_config();
+        config.global.nfqueue_enable = parsed.global.nfqueue_enable;
         config.datapath = parsed.datapath;
         config.validate_assembled().unwrap();
         let app = spawn_app_with_config(config, "", "").await;
@@ -1059,21 +1060,14 @@ async fn test_configs_reports_accepted_tun_device_and_address_families() {
 
 #[tokio::test]
 async fn test_configs_reports_no_tun_on_other_backends() {
-    for backend in [None, Some("tc"), Some("xdp")] {
+    for block in [None, Some("tc {}"), Some("xdp { wan: eth-test }")] {
         let mut config = test_config();
-        config.datapath = backend.map(|backend| {
-            let fields = if backend == "xdp" {
-                "direct: endpoint\n interface { eth-test: wan }"
-            } else {
-                ""
-            };
-            honk_config::parser::parse_dae_config(&format!(
-                "datapath {{\n backend: {backend}\n {fields}\n }}"
-            ))
-            .unwrap()
-            .datapath
-            .unwrap()
-        });
+        if let Some(block) = block {
+            let parsed =
+                honk_config::parser::parse_dae_config(&format!("datapath {{ {block} }}")).unwrap();
+            config.global.nfqueue_enable = parsed.global.nfqueue_enable;
+            config.datapath = parsed.datapath;
+        }
         config.validate_assembled().unwrap();
         let app = spawn_app_with_config(config, "", "").await;
         let body: serde_json::Value = http_client()

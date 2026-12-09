@@ -206,7 +206,7 @@ pub(super) async fn run(
     let tun = config
         .datapath
         .as_ref()
-        .and_then(|dp| dp.tun.as_ref())
+        .and_then(|dp| dp.tun())
         .expect("validated TUN");
     let count = usize::from(tun.queues);
     let shutdown = plane.shutdown_intent();

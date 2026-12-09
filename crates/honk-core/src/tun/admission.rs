@@ -1,6 +1,6 @@
 use honk_config::{
     Config,
-    datapath::Backend,
+    datapath::DatapathConfig,
     diagnostic::{SettingPath, SourceRef},
     error::{DetailedConfigError, ErrorCategory},
 };
@@ -20,27 +20,25 @@ pub fn validate_embedded_tun_config(
         )
     };
     if let Some(dp) = &config.datapath {
-        if dp.backend != Backend::Tun {
+        let DatapathConfig::Tun(tun) = dp else {
             return Err(refuse(
-                SettingPath::new("datapath").field("backend"),
+                SettingPath::new("datapath"),
                 "embedded capture requires a bare TUN",
             ));
+        };
+        if tun.host_facts {
+            return Err(refuse(
+                SettingPath::new("datapath")
+                    .field("tun")
+                    .field("host_facts"),
+                "bare TUN does not supply authenticated Host facts",
+            ));
         }
-        if let Some(tun) = &dp.tun {
-            if tun.host_facts {
-                return Err(refuse(
-                    SettingPath::new("datapath")
-                        .field("tun")
-                        .field("host_facts"),
-                    "bare TUN does not supply authenticated Host facts",
-                ));
-            }
-            if tun.queues != 1 {
-                return Err(refuse(
-                    SettingPath::new("datapath").field("tun").field("queues"),
-                    "bare TUN accepts one queue",
-                ));
-            }
+        if tun.queues != 1 {
+            return Err(refuse(
+                SettingPath::new("datapath").field("tun").field("queues"),
+                "bare TUN accepts one queue",
+            ));
         }
     }
     for (present, k, message) in [

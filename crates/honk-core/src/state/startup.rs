@@ -204,7 +204,7 @@ mod state_claim_tests {
 
     fn test_datapath() -> &'static str {
         if crate::PACKET_ONLY {
-            "datapath {\n backend: tun\n direct: endpoint\n tun {\n name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n capture { 0.0.0.0/0 }\n }\n}\n"
+            "datapath {\n tun {\n name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n capture { 0.0.0.0/0 }\n }\n}\n"
         } else {
             ""
         }
