@@ -15,6 +15,7 @@ pub use gateway::GatewayReload;
 pub struct UserspaceBackend {
     policy: PolicyState,
     admission: Arc<AtomicBool>,
+    has_l3_lan_auxiliary: AtomicBool,
     pname_support: PnameSupportCell,
     mode_flags: u32,
     #[cfg(target_os = "linux")]
@@ -28,6 +29,7 @@ impl UserspaceBackend {
         Self {
             policy: PolicyState::default(),
             admission,
+            has_l3_lan_auxiliary: AtomicBool::new(false),
             pname_support,
             mode_flags: 0,
             #[cfg(target_os = "linux")]
@@ -56,6 +58,15 @@ impl DomainProjectionSink for UserspaceBackend {
 
 #[async_trait]
 impl PolicyBackend for UserspaceBackend {
+    fn has_gateway_auxiliary(&self) -> bool {
+        self.has_l3_lan_auxiliary.load(Ordering::Acquire)
+    }
+
+    fn set_gateway_auxiliary(&self, present: bool) -> anyhow::Result<()> {
+        self.has_l3_lan_auxiliary.store(present, Ordering::Release);
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     fn gateway_reload(&mut self) -> Option<&mut dyn GatewayReload> {
         Some(self)

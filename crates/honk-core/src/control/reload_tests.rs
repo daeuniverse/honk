@@ -2594,9 +2594,95 @@ async fn reload_timeout_keeps_runtime_and_restores_admission() {
 }
 
 #[cfg(target_os = "linux")]
+async fn preregistered_packet_plane(config: Config, has_l3_lan: bool) -> ControlPlane {
+    use crate::ebpf::userspace::UserspaceBackend;
+
+    let backend = UserspaceBackend::new(
+        Default::default(),
+        Arc::new(parking_lot::RwLock::new(
+            crate::ebpf::PnameSupport::Unavailable,
+        )),
+    );
+    backend.set_gateway_auxiliary(has_l3_lan).unwrap();
+    let resolver = DnsResolver::new(&config.dns).unwrap();
+    let forwarder = resolver.forwarder();
+    let router = Router::from_config(&config.routing).unwrap();
+    let mut cp = ControlPlane::new(
+        config,
+        Box::new(backend),
+        router,
+        Arc::new(ProxyRegistry::default_resolver().unwrap()),
+        resolver,
+        forwarder,
+    )
+    .unwrap();
+    cp.set_mode_state(Arc::new(parking_lot::RwLock::new(
+        crate::mode::ModeState::new("Rule", "Proxy"),
+    )));
+    cp.start_datapath_flags_coordinator().unwrap();
+    cp.initialize_datapath_flags(false, false).await.unwrap();
+    cp
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn auxiliary_reload_is_fenced_before_publisher_registration() {
+    use crate::ebpf::userspace::GatewayReload;
+
+    // Host's required socket mark cannot share a process with optional marking.
+    let cases: &[(&str, bool)] = if cfg!(feature = "packet-ebpf")
+        && !crate::test_support::run_exact_in_child(
+            "HONK_PREREGISTERED_HOST_CHILD",
+            "control::reload_tests::auxiliary_reload_is_fenced_before_publisher_registration",
+        ) {
+        &[("host { interface { eth0 } }", false)]
+    } else {
+        &[
+            ("interface { dut0: lan\n wg0: l3_lan }", true),
+            ("interface { dut0: lan }", false),
+        ]
+    };
+    for &(ports, has_l3_lan) in cases {
+        let source = format!(
+            "global {{ nfqueue_enable: false\n dial_mode: ip }}\ndatapath {{\n backend: xdp\n direct: endpoint\n dns_projection: false\n {ports}\n}}\nrouting {{ fallback: direct }}"
+        );
+        let config = honk_config::parser::parse_dae_config(&source).unwrap();
+        let cp = preregistered_packet_plane(config, has_l3_lan).await;
+        let drain = DrainTracker::new();
+        let mut next = cp.published.load().config.as_ref().clone();
+        next.global.check_tolerance_ms += 1;
+        assert!(matches!(
+            cp.apply_runtime_config(next, Default::default(), &drain)
+                .await,
+            ReloadOutcome::Committed { .. }
+        ));
+        let current = cp.published.load();
+        cp.ebpf
+            .write()
+            .await
+            .userspace_mut()
+            .unwrap()
+            .pause_gateway_auxiliary();
+        let outcome = cp
+            .apply_runtime_config(current.config.as_ref().clone(), Default::default(), &drain)
+            .await;
+        assert_eq!(
+            outcome,
+            if has_l3_lan {
+                ReloadOutcome::Rejected
+            } else {
+                ReloadOutcome::Noop {
+                    generation: current.generation,
+                }
+            }
+        );
+        assert_eq!(cp.published.load().generation, current.generation);
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn canceled_auxiliary_reload_recovers_the_canonical_config_before_and_after_commit() {
-    use crate::ebpf::userspace::UserspaceBackend;
     use honk_config::datapath::{InterfaceRole, XdpInterface};
     let mut config = polling_config();
     config
@@ -2608,27 +2694,7 @@ async fn canceled_auxiliary_reload_recovers_the_canonical_config_before_and_afte
             name: "wg0".into(),
             role: InterfaceRole::L3Lan,
         });
-    let resolver = DnsResolver::new(&config.dns).unwrap();
-    let forwarder = resolver.forwarder();
-    let mut cp = ControlPlane::new(
-        config.clone(),
-        Box::new(UserspaceBackend::new(
-            Default::default(),
-            Arc::new(parking_lot::RwLock::new(
-                crate::ebpf::PnameSupport::Unavailable,
-            )),
-        )),
-        Router::from_config(&config.routing).unwrap(),
-        Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        resolver,
-        forwarder,
-    )
-    .unwrap();
-    cp.set_mode_state(Arc::new(parking_lot::RwLock::new(
-        crate::mode::ModeState::new("Rule", "Proxy"),
-    )));
-    cp.start_datapath_flags_coordinator().unwrap();
-    cp.initialize_datapath_flags(false, false).await.unwrap();
+    let mut cp = preregistered_packet_plane(config, true).await;
     let before_root = Arc::new(tokio::sync::RwLock::new(()));
     cp.before_root = Some(Arc::clone(&before_root));
     let drain = DrainTracker::new();

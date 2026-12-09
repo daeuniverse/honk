@@ -1053,8 +1053,8 @@ async fn db_store_rejected_management_reports_nothing_written() {
     assert!(details.get("durability_confirmed").is_none());
     assert_eq!(details["committed"], false);
     assert_eq!(
-        fixture.database.as_ref().unwrap().head(),
-        Ok(Some(1)),
+        fixture.database.as_ref().unwrap().head().unwrap(),
+        Some(1),
         "a rejected activation records no revision"
     );
     fixture.shutdown().await;
@@ -1081,7 +1081,7 @@ async fn db_store_degraded_management_reports_recorded_write() {
     assert_eq!(details["durability_confirmed"], true);
     assert_eq!(details["committed"], true);
     assert!(details["active_generation_id"].is_string(), "{details}");
-    assert_eq!(fixture.database.as_ref().unwrap().head(), Ok(Some(2)));
+    assert_eq!(fixture.database.as_ref().unwrap().head().unwrap(), Some(2));
     fixture.shutdown().await;
 }
 

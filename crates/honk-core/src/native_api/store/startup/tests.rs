@@ -76,7 +76,7 @@ fn import_strips_secrets_and_a_later_start_reads_only_the_head() {
     assert_removed_warnings(&diagnostics);
     assert!(reopened.sources.sources[0].content.ends_with(removed));
     assert_eq!(reopened.config, imported);
-    assert_eq!(reopened.store.head(), Ok(Some(1)));
+    assert_eq!(reopened.store.head().unwrap(), Some(1));
 }
 
 #[test]
@@ -156,7 +156,7 @@ fn data_dir_mismatch_refuses_startup() {
         .expect("mismatched data_dir must refuse startup");
     assert!(error.to_string().contains("--data-dir"), "{error}");
     let store = DbStore::open_in(&data_dir, &entry).unwrap();
-    assert_eq!(store.head(), Ok(None));
+    assert_eq!(store.head().unwrap(), None);
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn clash_controller_refuses_the_import() {
         "{error}"
     );
     let store = DbStore::open_in(&data_dir, &entry).unwrap();
-    assert_eq!(store.head(), Ok(None));
+    assert_eq!(store.head().unwrap(), None);
 }
 
 #[test]
@@ -346,8 +346,8 @@ fn a_refused_start_on_an_existing_db_keeps_it() {
             case.name
         );
         assert_eq!(
-            DbStore::open_in(&data_dir, &entry).unwrap().head(),
-            Ok(None)
+            DbStore::open_in(&data_dir, &entry).unwrap().head().unwrap(),
+            None
         );
     }
 }
@@ -365,7 +365,7 @@ fn a_good_config_creates_the_data_dir_and_records_revision_one() {
     let mut startup = DatabaseStartup::open(&entry, &data_dir, &mut Vec::new()).unwrap();
     assert!(data_dir.join("state").join("honk.db").exists());
     startup.record().unwrap();
-    assert_eq!(startup.store.head(), Ok(Some(1)));
+    assert_eq!(startup.store.head().unwrap(), Some(1));
 }
 
 #[test]
@@ -448,8 +448,8 @@ async fn packet_only_rejects_active_db_tc_even_if_file_selects_tun() {
     );
     assert!(!lock.exists());
     assert_eq!(
-        DbStore::open_in(&data, &entry).unwrap().head(),
-        Ok(Some(head))
+        DbStore::open_in(&data, &entry).unwrap().head().unwrap(),
+        Some(head)
     );
 }
 

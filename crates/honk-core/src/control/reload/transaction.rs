@@ -37,23 +37,6 @@ struct GatewayFacts {
     dns: bool,
 }
 
-impl GatewayFacts {
-    fn from_config(config: &Config) -> Self {
-        let datapath = config.datapath.as_ref();
-        let auxiliary = cfg!(target_os = "linux")
-            && datapath.is_some_and(|dp| {
-                dp.interfaces
-                    .iter()
-                    .any(|iface| iface.role == honk_config::datapath::InterfaceRole::L3Lan)
-            });
-        Self {
-            auxiliary,
-            #[cfg(target_os = "linux")]
-            dns: auxiliary || datapath.is_some_and(|dp| dp.effective_dns_projection()),
-        }
-    }
-}
-
 // After the first real flags write, cancellation must force the next reload through full
 // publication. Only that writer may restore flags and reopen the previous or committed generation.
 struct AuxiliaryReload<'a> {
@@ -460,7 +443,16 @@ impl<'a> Candidate<'a> {
         let current = plane.published.load();
         let router = &current.router;
         let active = &current.config;
-        let gateway = GatewayFacts::from_config(active);
+        let auxiliary = plane.ebpf.read().await.has_gateway_auxiliary();
+        let gateway = GatewayFacts {
+            auxiliary,
+            #[cfg(target_os = "linux")]
+            dns: auxiliary
+                || active
+                    .datapath
+                    .as_ref()
+                    .is_some_and(|dp| dp.effective_dns_projection()),
+        };
         let same_datapath_setup = match (&active.datapath, &config.datapath) {
             (None, None) => true,
             (Some(current), Some(candidate)) => current.same_device_setup(candidate),

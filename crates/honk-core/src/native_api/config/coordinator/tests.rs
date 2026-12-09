@@ -200,5 +200,5 @@ fn db_import_secret_copy_keeps_its_status_details_and_reason() {
             json!({"resource":"/x-honk/config/import", "check":"secret_copy", "reason":"listener_secret_in_content"})
         )
     );
-    assert_eq!(startup.store.head(), Ok(Some(1)));
+    assert_eq!(startup.store.head().unwrap(), Some(1));
 }

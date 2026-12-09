@@ -510,6 +510,15 @@ pub trait PolicyBackend: DomainProjectionSink {
     fn tc(&self) -> anyhow::Result<&(dyn EbpfBackend + 'static)>;
     fn tc_mut(&mut self) -> anyhow::Result<&mut (dyn EbpfBackend + 'static)>;
 
+    fn has_gateway_auxiliary(&self) -> bool {
+        false
+    }
+
+    fn set_gateway_auxiliary(&self, present: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(!present, "policy backend cannot fence auxiliary LANs");
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     fn gateway_reload(&mut self) -> Option<&mut dyn userspace::GatewayReload> {
         None

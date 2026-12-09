@@ -29,6 +29,11 @@ impl DomainProjectionSink for MockEbpfBackend {
 
 #[async_trait]
 impl PolicyBackend for MockEbpfBackend {
+    #[cfg(test)]
+    fn has_gateway_auxiliary(&self) -> bool {
+        self.has_l3_lan_auxiliary
+    }
+
     fn tc(&self) -> anyhow::Result<&(dyn EbpfBackend + 'static)> {
         Ok(self)
     }

@@ -5,6 +5,8 @@ mod chain_membership;
 #[test]
 fn missing_gateway_reload_capability_fails_required_auxiliary() {
     let mut backend = crate::ebpf::mock::MockEbpfBackend::new();
+    assert!(!backend.has_gateway_auxiliary());
+    backend.has_l3_lan_auxiliary = true;
     let mut datapath = DatapathReloadTx {
         backend: &mut backend,
     };
@@ -14,7 +16,9 @@ fn missing_gateway_reload_capability_fails_required_auxiliary() {
     };
 
     assert!(datapath.settle_committed_gateway(&verdict, false));
-    assert!(!datapath.settle_committed_gateway(&verdict, true));
+    let required = datapath.backend.has_gateway_auxiliary();
+    assert!(required);
+    assert!(!datapath.settle_committed_gateway(&verdict, required));
     assert!(!datapath.restore_rejected_auxiliary(fingerprint, 1));
 }
 

@@ -31,7 +31,7 @@ pub(crate) const MAX_REVISIONS: usize = 50;
 const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NAME_BYTES: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum StoreError {
     #[error("configuration database is unavailable")]
     Unavailable,
@@ -45,6 +45,8 @@ pub(crate) enum StoreError {
     NotEmpty,
     #[error("configuration revision is invalid")]
     Invalid,
+    #[error("configuration revision is invalid: {0}")]
+    InvalidConfig(#[source] DetailedConfigError),
     #[error("configuration revision declares a listener secret")]
     SecretSource,
     #[error("configuration revision contains a listener secret")]
@@ -399,7 +401,7 @@ impl DbStore {
             .collect();
         self.load_sources(&sources, &secrets, diagnostics)
             .map(Some)
-            .map_err(|_| StoreError::Invalid)
+            .map_err(StoreError::InvalidConfig)
     }
 
     #[cfg(all(feature = "embedded", packet_datapath))]
@@ -733,19 +735,23 @@ impl DbStore {
     }
 }
 
-/// Snapshot the active sources before claiming write ownership. A present, empty DB still imports `-c`.
-pub(super) fn read_active(
+fn read_raw_active(
     data_dir: &Path,
-) -> Result<Option<(LoadedConfig, StoredSecrets)>, StoreError> {
+) -> Result<Option<(PathBuf, Revision, StoredSecrets)>, StoreError> {
     let (_directory, mut connection) = crate::state::reader::open_read_only(data_dir)?;
-    let (root, revision, secrets) = {
-        let transaction = connection.transaction().map_err(sql)?;
-        let Some((_, root, revision)) = active_revision(&transaction)? else {
-            return Ok(None);
-        };
-        let secrets = listener_secrets(&transaction)?;
-        transaction.commit().map_err(sql)?;
-        (root, revision, secrets)
+    let transaction = connection.transaction().map_err(sql)?;
+    let Some((_, root, revision)) = active_revision(&transaction)? else {
+        return Ok(None);
+    };
+    let secrets = listener_secrets(&transaction)?;
+    transaction.commit().map_err(sql)?;
+    Ok(Some((root, revision, secrets)))
+}
+
+/// Check the active configuration before claiming write ownership. Only an empty head imports `-c`.
+pub(super) fn read_active(data_dir: &Path) -> Result<Option<LoadedConfig>, StoreError> {
+    let Some((root, revision, _)) = read_raw_active(data_dir)? else {
+        return Ok(None);
     };
     let entry = root.join(&revision.sources[0].name);
     let sources = revision
@@ -753,20 +759,36 @@ pub(super) fn read_active(
         .into_iter()
         .map(|source| (root.join(source.name), Arc::from(source.content)))
         .collect();
-    let loaded = Config::from_dae_sources_in_memory(
-        &entry,
-        &sources,
-        SourceLimits::DEFAULT,
-        &mut Vec::new(),
-    )
-    .map_err(|_| StoreError::Corrupt)?;
-    Ok(Some((loaded, secrets)))
+    Config::from_dae_sources_in_memory(&entry, &sources, SourceLimits::DEFAULT, &mut Vec::new())
+        .map(Some)
+        .map_err(StoreError::InvalidConfig)
 }
 
-/// The active revision as one runnable document, read without writing the db.
+/// Export the stored preorder even when the current schema no longer admits the configuration.
 pub(crate) fn export(data_dir: &Path, with_secrets: bool) -> Result<String, StoreError> {
-    let (loaded, secrets) = read_active(data_dir)?.ok_or(StoreError::Invalid)?;
-    let text = inline_sources(&loaded.sources).map_err(|_| StoreError::Corrupt)?;
+    let (root, revision, secrets) = read_raw_active(data_dir)?.ok_or(StoreError::Invalid)?;
+    let labels = DiagnosticSources::new(Some(root.join(&revision.sources[0].name)));
+    let loaded_at = SystemTime::now();
+    let sources: Vec<_> = revision
+        .sources
+        .into_iter()
+        .map(|stored| {
+            let path = root.join(stored.name);
+            let source = match stored.parent {
+                None => labels.root(),
+                Some(parent) => labels.add(Some(path.clone()), Some(parent)),
+            };
+            SourceSnapshot {
+                path,
+                content: stored.content.into(),
+                parent: stored.parent,
+                source,
+                contains_api_secret: false,
+                loaded_at,
+            }
+        })
+        .collect();
+    let text = inline_sources(&sources).map_err(|_| StoreError::Corrupt)?;
     if with_secrets {
         restore_listener_secrets(&text, &secrets.native_api, &secrets.clash_api)
             .map_err(|_| StoreError::Corrupt)
@@ -900,6 +922,7 @@ fn checked_sources(
     let total: usize = sources.iter().map(|source| source.content.len()).sum();
     if sources.is_empty()
         || sources.len() > MAX_SOURCES
+        || total > MAX_SOURCE_BYTES
         || i64::try_from(total).ok() != Some(bytes)
         || sources.iter().enumerate().any(|(index, source)| {
             valid_name(Path::new(&source.name)).is_err()

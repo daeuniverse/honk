@@ -210,7 +210,7 @@ impl DatabaseStartup {
     ) -> anyhow::Result<Self> {
         let exists = db_exists(data_dir);
         let needs_import = if exists && crate::PACKET_ONLY {
-            if let Some((loaded, _)) = super::db::read_active(data_dir).map_err(store_error)? {
+            if let Some(loaded) = super::db::read_active(data_dir).map_err(store_error)? {
                 crate::validate_packet_build(&loaded.config, &loaded.sources[0].source)?;
                 claim(&loaded.config)?;
                 false
@@ -505,7 +505,7 @@ pub(crate) fn no_clash_api(config: &Config) -> anyhow::Result<()> {
 }
 
 fn store_error(error: StoreError) -> anyhow::Error {
-    anyhow!("configuration db: {error}")
+    anyhow::Error::new(error).context("configuration db")
 }
 
 #[cfg(test)]

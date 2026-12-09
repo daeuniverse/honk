@@ -85,8 +85,8 @@ async fn main_source_write_records_a_revision_after_the_tree_is_deleted() {
     .config;
     std::fs::remove_dir_all(fixture.path("etc")).unwrap();
     assert_eq!(
-        store.head(),
-        Ok(Some(1)),
+        store.head().unwrap(),
+        Some(1),
         "startup import records revision 1"
     );
     let stored = store.load(&HashMap::new(), &mut Vec::new()).unwrap();
@@ -98,7 +98,7 @@ async fn main_source_write_records_a_revision_after_the_tree_is_deleted() {
     let operation = accepted(fixture.replace(main, &candidate).send().await.unwrap()).await;
     let terminal = fixture.terminal(&operation).await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
-    assert_eq!(store.head(), Ok(Some(2)));
+    assert_eq!(store.head().unwrap(), Some(2));
     assert_eq!(
         revisions(&fixture),
         [
@@ -128,7 +128,7 @@ async fn rejected_reload_leaves_the_db_head_alone() {
     assert_eq!(terminal["status"], "failed", "{terminal}");
     assert_eq!(terminal["error"]["code"], "reload_rejected");
     assert_eq!(terminal["error"]["details"]["written"], false);
-    assert_eq!(store.head(), Ok(Some(1)));
+    assert_eq!(store.head().unwrap(), Some(1));
     assert_eq!(revisions(&fixture).len(), 1);
     let after = fixture.get(CONFIG).await;
     assert_eq!(after["revision"], before["revision"]);
@@ -172,7 +172,7 @@ async fn restart_only_changes_are_refused_before_recording() {
             .iter()
             .any(|row| row["code"] == "restart-required")
     );
-    assert_eq!(store.head(), Ok(Some(1)));
+    assert_eq!(store.head().unwrap(), Some(1));
     assert_eq!(revisions(&fixture).len(), 1);
     assert_eq!(fixture.get(CONFIG).await["revision"], before["revision"]);
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
@@ -216,7 +216,7 @@ async fn listener_settings_data_dir_and_secrets_stay_read_only() {
         let response = fixture.replace(target, &content).send().await.unwrap();
         error(response, StatusCode::FORBIDDEN, "permission_denied").await;
     }
-    assert_eq!(store.head(), Ok(Some(1)));
+    assert_eq!(store.head().unwrap(), Some(1));
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     fixture.shutdown().await;
 }
@@ -650,7 +650,7 @@ async fn import_preserves_subscription_declarations() {
     )
     .await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
-    assert_eq!(fixture.database.as_ref().unwrap().head(), Ok(Some(2)));
+    assert_eq!(fixture.database.as_ref().unwrap().head().unwrap(), Some(2));
     source(&fixture.get(CONFIG).await, &edited);
     fixture.shutdown().await;
 }
@@ -696,7 +696,7 @@ async fn import_export_and_activate_record_revisions() {
     std::fs::write(fixture.path("etc/main.dae"), &edited).unwrap();
     let terminal = operation(&fixture, IMPORT, "replace", json!({"replace":true})).await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
-    assert_eq!(store.head(), Ok(Some(2)));
+    assert_eq!(store.head().unwrap(), Some(2));
     let config = fixture.get(CONFIG).await;
     source(&config, &edited);
 
@@ -736,7 +736,7 @@ async fn import_export_and_activate_record_revisions() {
     )
     .await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
-    assert_eq!(store.head(), Ok(Some(3)));
+    assert_eq!(store.head().unwrap(), Some(3));
     let config = fixture.get(CONFIG).await;
     source(&config, &fixture.originals["main.dae"]);
     let response = fixture
@@ -944,7 +944,7 @@ async fn failed_record_blocks_writes_until_head_is_activated_again() {
     assert_eq!(details["written"], false);
     assert!(details["active_generation_id"].is_string(), "{details}");
     assert!(details.get("stage").is_none());
-    assert_eq!(store.head(), Ok(Some(1)));
+    assert_eq!(store.head().unwrap(), Some(1));
     let config = fixture.get(CONFIG).await;
     assert_eq!(
         config["x-honk"]["store"],
@@ -995,7 +995,7 @@ async fn failed_record_blocks_writes_until_head_is_activated_again() {
     .await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), reloads + 1);
-    assert_eq!(store.head(), Ok(Some(1)));
+    assert_eq!(store.head().unwrap(), Some(1));
     assert_eq!(revisions(&fixture).len(), 1);
     let config = fixture.get(CONFIG).await;
     assert_eq!(config["x-honk"]["store"]["recorded"], true);
@@ -1036,7 +1036,7 @@ async fn unconfirmed_activation_blocks_writes() {
         terminal["error"]["details"],
         json!({"committed":null,"written":false})
     );
-    assert_eq!(store.head(), Ok(Some(1)));
+    assert_eq!(store.head().unwrap(), Some(1));
     assert_eq!(
         fixture.get(CONFIG).await["x-honk"]["store"]["recorded"],
         false
@@ -1089,6 +1089,6 @@ async fn db_mode_never_returns_or_keeps_listener_secret_values() {
         "unsupported_value",
     )
     .await;
-    assert_eq!(store.head(), Ok(Some(1)));
+    assert_eq!(store.head().unwrap(), Some(1));
     fixture.shutdown().await;
 }

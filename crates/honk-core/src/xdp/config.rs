@@ -204,6 +204,13 @@ pub(super) fn direct_relay_eligible(
         && physical
 }
 
+fn register_gateway_auxiliary(
+    backend: &dyn crate::ebpf::PolicyBackend,
+    lan_count: usize,
+) -> anyhow::Result<()> {
+    backend.set_gateway_auxiliary(lan_count != 0)
+}
+
 pub(super) async fn prepare(
     plane: &ControlPlane,
     config: &Config,
@@ -872,6 +879,8 @@ pub(super) async fn prepare(
         }
         projection.register_host_scopes(shared, standalone_dns_scope, &ports, &budget)?;
     }
+    // Reload commands can run before the gateway publisher is installed.
+    register_gateway_auxiliary(backend.read().await.as_ref(), lan_count)?;
     Ok(PreparedRuntime {
         devices: std::mem::take(&mut devices.0),
         topology,
@@ -899,6 +908,18 @@ pub(super) async fn prepare(
         polling_budget: budget,
         diagnostics,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn auxiliary_registration_counts_only_l3_lans() {
+    use crate::ebpf::{PolicyBackend, userspace::UserspaceBackend};
+
+    let backend = UserspaceBackend::new(Default::default(), Default::default());
+    for count in [1, honk_config::datapath::MAX_L3_LANS, 0] {
+        register_gateway_auxiliary(&backend, count).unwrap();
+        assert_eq!(backend.has_gateway_auxiliary(), count != 0);
+    }
 }
 
 #[cfg(test)]

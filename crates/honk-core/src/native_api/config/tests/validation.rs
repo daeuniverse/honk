@@ -502,7 +502,7 @@ async fn xdp_policy_rejection_preserves_files_database_and_runtime() {
                     fixture.get("/api/v1/x-honk/config/revisions").await,
                     *revisions
                 );
-                assert_eq!(fixture.database.as_ref().unwrap().head(), Ok(Some(1)));
+                assert_eq!(fixture.database.as_ref().unwrap().head().unwrap(), Some(1));
                 assert_eq!(fixture.get(CONFIG).await, before);
                 assert_eq!(fixture.get("/api/v1/rules").await, before_rules);
                 std::fs::write(tree.join("main.dae"), original).unwrap();
@@ -582,7 +582,7 @@ async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_pol
             assert_eq!(fixture.get("/api/v1/rules").await, before_rules);
             assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
             if let Some(store) = &fixture.database {
-                assert_eq!(store.head(), Ok(Some(1)));
+                assert_eq!(store.head().unwrap(), Some(1));
                 assert_eq!(
                     fixture.get("/api/v1/x-honk/config/revisions").await["revisions"]
                         .as_array()
@@ -626,7 +626,7 @@ async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_pol
             assert_ne!(after["revision"], current["revision"]);
             assert_eq!(source(&after, candidate)["id"], main["id"]);
             if let Some(store) = &fixture.database {
-                assert_eq!(store.head(), Ok(Some(index as i64 + 2)));
+                assert_eq!(store.head().unwrap(), Some(index as i64 + 2));
                 assert_eq!(
                     std::fs::read_to_string(tree.join("main.dae")).unwrap(),
                     *original
