@@ -501,6 +501,7 @@ impl<'a> Candidate<'a> {
         // Equality covers the private chain binding as well as the public node ID.
         let old_plan = Arc::clone(&plane.active_routing_plan.read().plan);
         if config != *active.as_ref() || !udp_recovery_unchanged {
+            crate::validate_runtime_dns(&config.dns, || DiagnosticSources::new(None).root())?;
             match &diagnostics {
                 DiagnosticUpdate::Rebase { .. } => {
                     config = config.assemble(honk_config::parser::resolve_group_filters)?;

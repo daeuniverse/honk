@@ -208,8 +208,10 @@ pub(super) async fn query(
         },
         forced_upstream: body
             .upstream
-            .as_deref()
-            .map(UpstreamTag::new)
+            .map(|mut name| {
+                name.make_ascii_lowercase();
+                UpstreamTag::new(&name)
+            })
             .transpose()
             .map_err(|_| invalid())?,
         node_host: false,

@@ -780,6 +780,8 @@ pub struct RuleSourceLocation {
     pub source_index: usize,
     pub line: usize,
     pub column: usize,
+    pub span: std::ops::Range<usize>,
+    pub segments: Vec<std::ops::Range<usize>>,
     /// Comment-free condition display, or the whole fallback statement.
     pub expression: String,
 }
@@ -811,6 +813,9 @@ pub struct RuleSourceIndex {
     pub routing: RuleSourceList,
     pub dns_request: DnsRuleSources,
     pub dns_response: DnsRuleSources,
+    pub dns_routing: DnsRuleSources,
+    pub dns_node_host: DnsRuleSources,
+    pub dns_resolver_responses: HashMap<String, DnsRuleSources>,
 }
 
 impl Deref for RuleSourceIndex {
@@ -865,6 +870,8 @@ pub fn source_indices(
             source_index,
             line,
             column,
+            span: span.start..span.end,
+            segments: Vec::new(),
             expression,
         })
     };
@@ -888,17 +895,42 @@ pub fn source_indices(
         .flat_map(Document::sections)
         .filter(|section| section.header() == "dns")
         .collect::<Vec<_>>();
-    super::dns::parse_routing_indexed(&dns, &mut diagnostics, |response, index, line| {
-        let Some(location) = location_of(line.span, line.trim().raw().to_owned()) else {
-            return;
+    use super::dns_pipeline::Table;
+    super::dns::parse_section_indexed(&dns, &mut diagnostics, &mut |table, index, line, group| {
+        let list = match table {
+            Table::Request => &mut result.dns_request,
+            Table::Response => &mut result.dns_response,
+            Table::Routing => &mut result.dns_routing,
+            Table::NodeHost => &mut result.dns_node_host,
+            Table::Resolver(name) => result
+                .dns_resolver_responses
+                .entry(name.to_ascii_lowercase())
+                .or_default(),
+            Table::Inline => return,
         };
-        let list = if response {
-            &mut result.dns_response
+        let mut span = line.span;
+        if let Some(last) = group.last() {
+            span.end = last.span().end;
+        }
+        let expression = if group.len() <= 1 {
+            line.trim().raw().to_owned()
         } else {
-            &mut result.dns_request
+            group
+                .iter()
+                .map(|segment| segment.header())
+                .collect::<Vec<_>>()
+                .join(" ")
         };
-        list.record(index, location);
-    });
+        if let Some(mut loc) = location_of(span, expression) {
+            loc.segments = if group.is_empty() {
+                vec![loc.span.clone()]
+            } else {
+                group.iter().map(|s| s.span().start..s.span().end).collect()
+            };
+            list.record(index, loc);
+        }
+    })
+    .map_err(|_| SourceEditError::default())?;
     Ok((groups, result))
 }
 

@@ -77,6 +77,9 @@ impl ControlPlane {
     ) -> anyhow::Result<Self> {
         #[cfg(not(feature = "dns-syslog"))]
         crate::audit::validate_config(&config.global)?;
+        crate::validate_runtime_dns(&config.dns, || {
+            honk_config::diagnostic::DiagnosticSources::new(None).root()
+        })?;
         config.validate_assembled()?;
         let dns_socket_budget = dns_upstream_pool.socket_budget().clone();
         anyhow::ensure!(

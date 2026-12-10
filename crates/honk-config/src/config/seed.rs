@@ -63,15 +63,14 @@ impl<'de> DeserializeSeed<'de> for ConfigSeed<'_> {
         result.map_err(|_| {
             let reason = self.diagnostics[start..]
                 .iter()
-                .find(|d| {
-                    matches!(
-                        d.code,
-                        REMOVED_DATAPATH_CODE
-                            | REMOVED_HOST_XSK_MODE_CODE
-                            | "invalid-datapath-config"
-                    )
+                .find_map(|d| match d.code {
+                    REMOVED_DATAPATH_CODE
+                    | REMOVED_HOST_XSK_MODE_CODE
+                    | "invalid-datapath-config" => Some(d.message),
+                    "dns-name-conflict" => Some(d.code),
+                    _ => None,
                 })
-                .map_or("invalid configuration fields", |d| d.message);
+                .unwrap_or("invalid configuration fields");
             D::Error::custom(reason)
         })
     }
@@ -112,6 +111,18 @@ impl RawConfigSeed<'_> {
             self.diagnostics.push(*e.diagnostic);
             return Err(E::custom(message));
         }
+        config
+            .dns
+            .validate_pipeline(
+                &self.source,
+                !config.global.bootstrap_resolver.is_empty(),
+                |d| self.diagnostics.push(d),
+            )
+            .map_err(|e| {
+                let message = e.diagnostic.message;
+                self.diagnostics.push(*e.diagnostic);
+                E::custom(message)
+            })?;
         Ok(config)
     }
 }
@@ -141,7 +152,7 @@ impl<'de> Visitor<'de> for RawConfigSeed<'_> {
                     (config.global, nfqueue_enable_present) =
                         map.next_value::<GlobalInput>()?.into_config()
                 }
-                Field::Dns => config.dns = map.next_value()?,
+                Field::Dns => config.dns = map.next_value::<crate::dns::DnsInput>()?.normalized(),
                 Field::Routing => config.routing = map.next_value()?,
                 Field::Nodes => {
                     config.nodes = map.next_value_seed(RawNodesSeed {
@@ -191,7 +202,10 @@ impl<'de> Visitor<'de> for RawConfigSeed<'_> {
             .next_element::<GlobalInput>()?
             .map(GlobalInput::into_config)
             .unwrap_or_default();
-        let dns = seq.next_element()?.unwrap_or_default();
+        let dns = seq
+            .next_element::<crate::dns::DnsInput>()?
+            .map(crate::dns::DnsInput::normalized)
+            .unwrap_or_default();
         let routing = seq.next_element()?.unwrap_or_default();
         let nodes = seq
             .next_element_seed(RawNodesSeed {

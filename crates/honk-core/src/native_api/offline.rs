@@ -171,6 +171,7 @@ fn capture_inner(
     )
     .map_err(|cause| dependency_error(source, "config", cause))?;
     config.append_diagnostics(source.clone(), diagnostics);
+    crate::validate_runtime_dns(&config.dns, || source.clone())?;
     config.validate_detailed().map_err(|mut error| {
         let origin = &error.diagnostic.source;
         if !source.same_table(origin)

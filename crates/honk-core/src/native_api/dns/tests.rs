@@ -341,7 +341,7 @@ async fn root_query_replays_lists_and_invalidates_only_root() {
         let route_source = if expected == "." {
             "default"
         } else {
-            body["upstream"] = json!("default");
+            body["upstream"] = json!(if cached { "default" } else { "DeFaUlT" });
             "forced"
         };
         let request = query_request("?detail=full", body);

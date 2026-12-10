@@ -9,6 +9,7 @@ use url::Host;
 
 use crate::types::DnsProtocol;
 
+pub mod pipeline;
 mod validation;
 
 /// A canonical network plus the information needed for an admission warning.
@@ -269,9 +270,25 @@ where
     Ok(sources)
 }
 
+// Decode declarations before folding their names, without maintaining a second wire schema.
+macro_rules! dns_record {
+    ($(#[$doc:meta])* $record:ident, $input:ident { $($(#[$attr:meta])* pub $field:ident: $ty:ty,)* }) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+        pub struct $record { $($(#[$attr])* pub $field: $ty,)* }
+
+        #[derive(Deserialize)]
+        pub(crate) struct $input { $($(#[$attr])* $field: $ty,)* }
+
+        impl $input {
+            fn into_fields(self) -> $record { $record { $($field: self.$field,)* } }
+        }
+    };
+}
+
+dns_record! {
 /// DNS configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DnsConfig {
+DnsConfig, DnsInput {
     /// Standalone DNS listener endpoint. Empty disables the listener.
     #[serde(default)]
     pub bind: String,
@@ -288,9 +305,9 @@ pub struct DnsConfig {
     /// Generation-pinned result of automatic inference; never serialized.
     #[serde(skip)]
     pub resolved_client_subnet: Option<Ipv4Net>,
-    #[serde(default)]
+    #[serde(default = "default_upstreams", deserialize_with = "declared_upstreams")]
     pub upstream: Vec<DnsUpstream>,
-    #[serde(default)]
+    #[serde(default, with = "serde_yaml::with::singleton_map_recursive")]
     pub routing: DnsRouting,
     /// DNS request strategy
     #[serde(default)]
@@ -302,6 +319,44 @@ pub struct DnsConfig {
     /// A value of 0 means "never cache".
     #[serde(default)]
     pub fixed_domain_ttl: HashMap<String, u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serde_yaml::with::singleton_map_recursive::serialize",
+        deserialize_with = "pipeline::present"
+    )]
+    pub resolver: Option<pipeline::Resolvers>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serde_yaml::with::singleton_map_recursive::serialize",
+        deserialize_with = "pipeline::present"
+    )]
+    pub node_host: Option<pipeline::RuleTable>,
+    #[serde(flatten, skip_serializing)]
+    pub pipeline_sources: pipeline::Sources,
+}
+}
+
+impl DnsInput {
+    pub(crate) fn normalized(self) -> DnsConfig {
+        let mut dns = self.into_fields();
+        dns.fold_upstream_names();
+        dns
+    }
+}
+
+impl<'de> Deserialize<'de> for DnsConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let dns = DnsInput::deserialize(d)?.normalized();
+        dns.validate_pipeline(
+            &crate::diagnostic::DiagnosticSources::new(None).root(),
+            false,
+            |_| {},
+        )
+        .map_err(|e| serde::de::Error::custom(e.diagnostic.code))?;
+        Ok(dns)
+    }
 }
 
 impl DnsConfig {
@@ -315,7 +370,13 @@ impl DnsConfig {
     }
 
     pub fn client_subnet_mode(&self) -> Result<Option<DnsClientSubnet>, DnsClientSubnetError> {
-        let value = self.client_subnet.trim();
+        Self::parse_client_subnet(&self.client_subnet)
+    }
+
+    pub(crate) fn parse_client_subnet(
+        value: &str,
+    ) -> Result<Option<DnsClientSubnet>, DnsClientSubnetError> {
+        let value = value.trim();
         if value.is_empty() {
             return Ok(None);
         }
@@ -352,9 +413,9 @@ impl DnsConfig {
     }
 }
 
+dns_record! {
 /// A DNS upstream server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DnsUpstream {
+DnsUpstream, UpstreamInput {
     pub name: String,
     pub address: String,
     #[serde(default)]
@@ -369,27 +430,42 @@ pub struct DnsUpstream {
     #[serde(default)]
     pub outbound: Option<String>,
 }
+}
+
+fn declared_upstreams<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<DnsUpstream>, D::Error> {
+    Ok(Vec::<UpstreamInput>::deserialize(d)?
+        .into_iter()
+        .map(UpstreamInput::into_fields)
+        .collect())
+}
+
+impl<'de> Deserialize<'de> for DnsUpstream {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut upstream = UpstreamInput::deserialize(d)?.into_fields();
+        upstream.name.make_ascii_lowercase();
+        Ok(upstream)
+    }
+}
 
 /// DNS routing configuration.
 ///
 /// Supports request/response rules and the legacy flat `rules` + `fallback`
 /// format. [`Self::effective_request`] applies their shared compatibility
 /// precedence for routing and policy identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsRouting {
     /// New-style request routing rules.
-    #[serde(default, skip_serializing_if = "DnsRequestRouting::is_default")]
     pub request: DnsRequestRouting,
     /// New-style response routing rules.
-    #[serde(default, skip_serializing_if = "DnsResponseRouting::is_default")]
     pub response: DnsResponseRouting,
     /// Legacy flat rules; [`Self::effective_request`] selects them only when
     /// new-style request rules are absent.
-    #[serde(default)]
     pub rules: Vec<DnsRule>,
     /// Legacy fallback upstream name.
-    #[serde(default = "default_fallback")]
     pub fallback: String,
+    pub flat: Option<pipeline::RuleTable>,
 }
 
 fn default_fallback() -> String {
@@ -403,6 +479,7 @@ impl Default for DnsRouting {
             response: DnsResponseRouting::default(),
             rules: vec![],
             fallback: default_fallback(),
+            flat: None,
         }
     }
 }
@@ -418,6 +495,7 @@ pub struct DnsLegacyRule {
     /// Domain pattern ("suffix:.cn" | "full:x" | "keyword:" | "regex:" | bare full)
     pub domain: String,
     /// Upstream name to route to
+    #[serde(deserialize_with = "pipeline::ascii_name")]
     pub upstream: String,
 }
 
@@ -435,7 +513,7 @@ pub enum DnsRequestAction {
 impl DnsRequestAction {
     /// Parse from a config token.
     pub fn parse(s: &str) -> Self {
-        match s.trim().to_lowercase().as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
             "reject" => DnsRequestAction::Reject,
             "asis" => DnsRequestAction::AsIs,
             other => DnsRequestAction::Upstream(other.to_string()),
@@ -458,7 +536,7 @@ pub enum DnsResponseAction {
 impl DnsResponseAction {
     /// Parse from a config token.
     pub fn parse(s: &str) -> Self {
-        match s.trim().to_lowercase().as_str() {
+        match s.trim().to_ascii_lowercase().as_str() {
             "accept" => DnsResponseAction::Accept,
             "reject" => DnsResponseAction::Reject,
             other => DnsResponseAction::Upstream(other.to_string()),
@@ -467,7 +545,8 @@ impl DnsResponseAction {
 }
 
 /// How to match a domain name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DnsDomainMatcher {
     /// Exact full-domain match.
     Full(String),
@@ -482,7 +561,8 @@ pub enum DnsDomainMatcher {
 }
 
 /// How to match a subscription tag, with group `subtag(...)` semantics.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DnsTagMatcher {
     /// Case-sensitive whole-tag match.
     Exact(String),
@@ -781,20 +861,17 @@ pub enum DnsStrategy {
 }
 
 /// DNS cache configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DnsCacheConfig {
     /// Enable DNS cache
-    #[serde(default = "crate::types::default_true")]
     pub enabled: bool,
     /// Cache TTL in seconds
-    #[serde(default = "default_cache_ttl")]
     pub ttl: u64,
     /// Served-stale reply TTL in seconds; zero preserves cached wire TTLs.
-    #[serde(default = "default_stale_reply_ttl")]
     pub stale_reply_ttl: u32,
     /// Maximum cache entries
-    #[serde(default = "default_cache_size")]
     pub max_size: usize,
+    pub policy: Option<pipeline::CachePolicy>,
 }
 
 fn default_cache_ttl() -> u64 {
@@ -816,8 +893,19 @@ impl Default for DnsCacheConfig {
             ttl: default_cache_ttl(),
             stale_reply_ttl: default_stale_reply_ttl(),
             max_size: default_cache_size(),
+            policy: None,
         }
     }
+}
+
+fn default_upstreams() -> Vec<DnsUpstream> {
+    vec![DnsUpstream {
+        name: "default".into(),
+        address: "223.5.5.5:53".into(),
+        protocol: DnsProtocol::Udp,
+        tls_server_name: None,
+        outbound: None,
+    }]
 }
 
 impl Default for DnsConfig {
@@ -827,21 +915,13 @@ impl Default for DnsConfig {
             hosts: Vec::new(),
             client_subnet: String::new(),
             resolved_client_subnet: None,
-            upstream: vec![DnsUpstream {
-                name: "default".to_string(),
-                address: "223.5.5.5:53".to_string(),
-                protocol: DnsProtocol::Udp,
-                tls_server_name: None,
-                outbound: None,
-            }],
+            upstream: default_upstreams(),
             routing: DnsRouting::default(),
             strategy: DnsStrategy::Both,
-            cache: DnsCacheConfig {
-                enabled: true,
-                ttl: 600,
-                stale_reply_ttl: 30,
-                max_size: 10000,
-            },
+            cache: DnsCacheConfig::default(),
+            resolver: None,
+            node_host: None,
+            pipeline_sources: Default::default(),
             fixed_domain_ttl: HashMap::new(),
         }
     }

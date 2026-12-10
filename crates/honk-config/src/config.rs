@@ -857,6 +857,7 @@ impl Config {
                         REMOVED_HOST_XSK_MODE_CODE
                             | REMOVED_DATAPATH_CODE
                             | "invalid-datapath-config"
+                            | "dns-name-conflict"
                     ) {
                         return Err(error);
                     }
@@ -1100,6 +1101,8 @@ impl Config {
                 "client_subnet must be empty, auto, auto(IPv4), IPv4, or IPv4/prefix",
             ));
         }
+        self.dns
+            .validate_pipeline(source, !self.global.bootstrap_resolver.is_empty(), |_| {})?;
         self.dns.validate_upstream_references_detailed(source)?;
         self.dns.validate_node_host_rules_detailed(source)?;
         if self.global.check_interval_secs == 0 {

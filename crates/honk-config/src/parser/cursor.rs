@@ -298,7 +298,23 @@ impl<'a> Document<'a> {
                         Root::parse(doc.source.raw(frame.header))
                             .is_some_and(Root::recovers_from_quote_errors)
                     });
-                    if !recoverable {
+                    let strict_dns = frames
+                        .first()
+                        .is_some_and(|f| doc.source.raw(f.header) == "dns")
+                        && match frames.get(1).map(|f| doc.source.raw(f.header)) {
+                            Some("resolver" | "node_host" | "cache") => true,
+                            Some("routing") => !frames.get(2).is_some_and(|f| {
+                                matches!(doc.source.raw(f.header), "request" | "response")
+                            }),
+                            None => pending.is_some_and(|h| {
+                                matches!(
+                                    doc.source.raw(doc.tokens[h.start].span),
+                                    "resolver" | "node_host" | "cache"
+                                )
+                            }),
+                            _ => false,
+                        };
+                    if !recoverable || strict_dns {
                         fatal = Some(diagnostic);
                         break;
                     }
@@ -619,6 +635,20 @@ impl<'d, 'a> Segment<'d, 'a> {
                     .is_none_or(|next| next.span.start > comment.span.start)
         })
     }
+
+    pub(super) fn continues(&self, previous: &Self) -> bool {
+        if !std::ptr::eq(self.doc, previous.doc) {
+            return false;
+        }
+        let end = &previous.doc.tokens[previous.range.end - 1];
+        let start = &self.doc.tokens[self.range.start];
+        let comments = &self.doc.comments;
+        start.line > end.line
+            && comments.partition_point(|c| c.line < start.line)
+                - comments.partition_point(|c| c.line <= end.line)
+                == start.line - end.line - 1
+    }
+
     pub(super) fn tokens(&self) -> &'d [Token] {
         &self.doc.tokens[self.range.clone()]
     }
@@ -626,6 +656,7 @@ impl<'d, 'a> Segment<'d, 'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BodySyntax {
+    DnsPipeline,
     Statements,
     Declarations,
     Entries,
@@ -676,7 +707,10 @@ impl<'d, 'a> Iterator for Dispenser<'d, 'a> {
         let dynamic_header = matches!(self.syntax, BodySyntax::Declarations | BodySyntax::Entries);
         let track_parentheses = !ignored && self.syntax != BodySyntax::Declarations;
         let value_marker = |token| {
-            self.doc.unquoted_contains(token, ":") || self.doc.unquoted_contains(token, "->")
+            self.doc.unquoted_contains(token, ":")
+                || self.doc.unquoted_contains(token, "->")
+                || (self.syntax == BodySyntax::DnsPipeline
+                    && self.doc.unquoted_contains(token, "|>"))
         };
         let mut declaration =
             !ignored && (dynamic_header || !value_marker(&self.doc.tokens[start]));

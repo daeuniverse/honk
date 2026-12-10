@@ -5,6 +5,7 @@ pub mod cursor;
 mod datapath;
 mod diagnostics;
 mod dns;
+mod dns_pipeline;
 mod entries;
 mod experimental;
 mod groups;
@@ -695,6 +696,11 @@ fn parse_documents(
             Some(Root::Include | Root::Assets) | None => {}
         }
     }
+    config.dns.validate_pipeline(
+        &documents[0].source().reference(),
+        !config.global.bootstrap_resolver.is_empty(),
+        |d| diagnostics.output.push(d),
+    )?;
     assets::apply(assets, &mut config)?;
     config.normalize_nfqueue(
         canonical_nfqueue_present,

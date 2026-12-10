@@ -970,6 +970,25 @@ async fn build_policy_plane(
     Ok((control_plane, dns_upstream_pool))
 }
 
+/// A parsed pipeline must not run on the legacy DNS executor.
+fn validate_runtime_dns(
+    dns: &honk_config::dns::DnsConfig,
+    origin: impl FnOnce() -> honk_config::diagnostic::SourceRef,
+) -> Result<(), DetailedConfigError> {
+    if let Some(field) = dns.pipeline_field() {
+        let mut error = DetailedConfigError::new(
+            ErrorCategory::Validation,
+            "dns-pipeline-not-executable",
+            origin(),
+            SettingPath::new("dns").field(field),
+            "this DNS pipeline requires an executor not available in this build",
+        );
+        dns.locate_dns_field(field, &mut error.diagnostic);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn admit_operator_config(
     config: Config,
     source: honk_config::diagnostic::SourceRef,
@@ -986,6 +1005,7 @@ fn admit_operator_with(
 ) -> Result<Config, DetailedConfigError> {
     config.append_diagnostics(source.clone(), diagnostics);
     let result = config.validate_detailed().and_then(|()| {
+        validate_runtime_dns(&config.dns, || source.clone())?;
         check(&config, &source)?;
         subscription::validate_subscription_ids(&config.subscriptions).map_err(|_| {
             DetailedConfigError::new(
@@ -998,7 +1018,9 @@ fn admit_operator_with(
         })
     });
     let result = result.map_err(|mut error| {
-        error.diagnostic.source = source;
+        if error.diagnostic.span.is_none() {
+            error.diagnostic.source = source;
+        }
         error
     });
     finish_attempt(result.map(|()| config), diagnostics)
@@ -1814,6 +1836,34 @@ mod startup_lifecycle_tests {
     };
     use crate::logging::open_log_file;
     use clap::Parser;
+
+    #[test]
+    fn runtime_rejects_unwired_dns_pipeline_without_legacy_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("entry.dae");
+        let include = dir.path().join("policy.dae");
+        std::fs::write(&entry, "include { policy.dae }").unwrap();
+        for (field, block) in [
+            ("resolver", "resolver {}"),
+            ("node_host", "node_host {}"),
+            ("cache", "cache {}"),
+            ("routing", "routing { fallback: default }"),
+        ] {
+            std::fs::write(&include, format!("dns {{\n {block}\n}}")).unwrap();
+            let error = load_operator_config(entry.to_str().unwrap(), &mut Vec::new())
+                .expect_err("unwired DNS pipeline must fail runtime admission");
+            assert_eq!(error.diagnostic.code, "dns-pipeline-not-executable");
+            assert_eq!(error.diagnostic.setting.to_string(), format!("dns.{field}"));
+            assert_eq!(error.diagnostic.line, Some(2));
+            assert_eq!(error.diagnostic.source.index(), 1);
+        }
+        std::fs::write(
+            &include,
+            "dns { routing { request { fallback: default } } }",
+        )
+        .unwrap();
+        load_operator_config(entry.to_str().unwrap(), &mut Vec::new()).unwrap();
+    }
 
     #[test]
     fn a_reset_that_cannot_run_leaves_honk_running_without_persistence() {

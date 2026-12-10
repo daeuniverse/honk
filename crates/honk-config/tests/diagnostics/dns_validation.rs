@@ -83,15 +83,16 @@ fn test_validate_rejects_dns_response_fallback_target() {
 }
 
 #[test]
-fn test_validate_rejects_dae_uppercase_declaration_mismatch() {
-    let config = dns_validation_fixture("dae-uppercase-request-mismatch.dae");
-    assert_missing_dns_upstream(&config, "dns.routing.request.rules[1].action", "alidns");
-
-    let config = dns_validation_fixture("dae-uppercase-response-mismatch.dae");
-    assert_missing_dns_upstream(&config, "dns.routing.response.rules[1].action", "alidns");
-    dns_validation_fixture("dae-lowercase-declaration.dae")
-        .validate()
-        .unwrap();
+fn dns_declarations_and_actions_share_ascii_case_folding() {
+    for fixture in [
+        "dae-uppercase-request-mismatch.dae",
+        "dae-uppercase-response-mismatch.dae",
+        "dae-lowercase-declaration.dae",
+    ] {
+        let config = dns_validation_fixture(fixture);
+        assert!(config.dns.upstream.iter().any(|u| u.name == "alidns"));
+        config.validate().unwrap();
+    }
 }
 
 #[test]

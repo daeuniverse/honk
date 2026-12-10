@@ -233,6 +233,31 @@ async fn try_reload_current(control: &ControlPlane) -> bool {
 }
 
 #[tokio::test]
+async fn tier0_repeated_default_uses_the_last_declared_endpoint() {
+    let first = spawn_udp_server([192, 0, 2, 1]).await;
+    let last = spawn_udp_server([192, 0, 2, 2]).await;
+    let declaration = |address| format!("dns {{ upstream {{ default: 'udp://{address}' }} }}\n");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("root.dae");
+    std::fs::write(dir.path().join("child.dae"), declaration(last.address)).unwrap();
+    for tail in [declaration(last.address), "include { child.dae }\n".into()] {
+        std::fs::write(&root, declaration(first.address) + &tail).unwrap();
+        let config = Config::from_file(root.to_str().unwrap()).unwrap();
+        config.validate_detailed().unwrap();
+        let forwarder = DnsResolver::new(&config.dns).unwrap().forwarder();
+        let reply = forwarder
+            .resolve(&build_dns_query("duplicate.invalid", 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            dns::forwarder::extract_answer_ips(&reply),
+            [std::net::IpAddr::from([192, 0, 2, 2])]
+        );
+    }
+    assert_eq!((first.calls(), last.calls()), (0, 2));
+}
+
+#[tokio::test]
 async fn public_reload_surface_publishes_a_coherent_runtime() {
     let config = Config::default();
     let upstream = StaticUpstream::new([192, 0, 2, 1]);
