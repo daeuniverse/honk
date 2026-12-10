@@ -54,7 +54,7 @@ impl IntermediateTargetFailure {
     }
 
     pub(super) fn dial(hop: usize, error: anyhow::Error) -> anyhow::Error {
-        if !is_local_dial_rejection(error.as_ref())
+        if !crate::fault::is_local_refusal(error.as_ref())
             && target_failure(&error)
             && intermediate_target_hop(error.as_ref()).is_none()
             && hop_io_failure(error.as_ref()).is_none()
@@ -67,7 +67,7 @@ impl IntermediateTargetFailure {
 
     /// Preserve typed causes while the intermediate boundary owns the I/O error.
     pub(super) fn io(hop: usize, error: io::Error) -> io::Error {
-        if is_local_dial_rejection(&error) {
+        if crate::fault::is_local_refusal(&error) {
             return error;
         }
         if io_target_failure(&error) {
@@ -108,7 +108,7 @@ pub(crate) struct HopIoFailure {
 
 impl HopIoFailure {
     pub(crate) fn io(hop: usize, error: io::Error, targets_next_hop: bool) -> io::Error {
-        if is_local_dial_rejection(&error)
+        if crate::fault::is_local_refusal(&error)
             || intermediate_target_hop(&error).is_some()
             || hop_io_failure(&error).is_some()
             || find_cause::<ChainHopFailure>(&error).is_some()
@@ -185,10 +185,6 @@ pub(crate) fn shared_failure_cause<'a>(
         .filter_map(|cause| cause.downcast_ref::<crate::SharedError>())
         .filter(|cause| cause.episode().is_some())
         .last()
-}
-
-fn is_local_dial_rejection(error: &(dyn std::error::Error + 'static)) -> bool {
-    crate::fault::local_refusal(error).is_some()
 }
 
 /// Carrier provenance, with the episode of the innermost fanned-out failure delivering it.
@@ -280,7 +276,7 @@ pub enum DialFailureScope {
 
 /// Classify a dial or relay error through its typed causes.
 pub fn dial_failure_scope(error: &(dyn std::error::Error + 'static)) -> DialFailureScope {
-    if is_local_dial_rejection(error) {
+    if crate::fault::is_local_refusal(error) {
         DialFailureScope::LocalRejection
     } else if let Some(hop) = intermediate_target_hop(error) {
         DialFailureScope::Prefix(hop)
@@ -357,7 +353,7 @@ pub fn tunnel_unsupported(error: &anyhow::Error) -> bool {
 
 fn is_proxy_carrier_loss(error: &(dyn std::error::Error + 'static)) -> bool {
     use crate::quic::ConnectionError::*;
-    !is_local_dial_rejection(error)
+    !crate::fault::is_local_refusal(error)
         && !is_target_failure(error)
         && matches!(
             find_cause::<crate::quic::ConnectionError>(error),
@@ -407,7 +403,7 @@ impl QuicCarrierFault {
 
     fn shared(&self, error: &(dyn std::error::Error + 'static)) -> Option<crate::SharedError> {
         let reason = find_cause::<crate::quic::ConnectionError>(error)?;
-        if is_local_dial_rejection(error) || is_target_failure(error) {
+        if crate::fault::is_local_refusal(error) || is_target_failure(error) {
             return None;
         }
         if matches!(reason, crate::quic::ConnectionError::LocallyClosed) {
@@ -445,8 +441,15 @@ impl QuicCarrierFault {
     }
 
     pub(crate) fn classify_anyhow_io_error(&self, error: anyhow::Error) -> io::Error {
-        if let Some(rejection) = packet_rejection(&error) {
-            return rejection.into();
+        if let Some(refusal) = crate::fault::local_refusal(error.as_ref()) {
+            return match refusal {
+                crate::fault::LocalRefusal::Packet(r) => r.into(),
+                _ => io::Error::new(
+                    find_cause::<io::Error>(error.as_ref())
+                        .map_or(io::ErrorKind::Unsupported, io::Error::kind),
+                    crate::SharedError::new(error),
+                ),
+            };
         }
         let kind =
             find_cause::<io::Error>(error.as_ref()).map_or(io::ErrorKind::Other, io::Error::kind);
@@ -551,9 +554,7 @@ pub enum PacketErrorClass {
 
 /// Classify an error returned by a [`super::PacketTransport`] operation.
 pub fn packet_error_class(error: &std::io::Error) -> PacketErrorClass {
-    if io_packet_rejection(error).is_some()
-        || find_cause::<crate::fault::LocalRefusal>(error).is_some()
-    {
+    if crate::fault::is_local_refusal(error) {
         return PacketErrorClass::Rejected;
     }
     if matches!(
@@ -635,6 +636,25 @@ mod quic_attribution {
         let reset = quic_carrier_io_error(StreamError::Reset(7).into());
         assert!(!io_node_failure(&reset));
         assert_eq!(reset.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    fn protocol_refusals_keep_their_cause_and_do_not_create_carrier_episodes() {
+        for cause in [
+            anyhow::Error::new(TunnelUnsupported("packet")),
+            MissingProtocolHandler(honk_config::types::NodeProtocol::Socks5).into(),
+            crate::fault::LocalRefusal::Capability.into(),
+        ] {
+            let carrier = QuicCarrierFault::default();
+            let e = carrier.classify_anyhow_io_error(cause.context("opening packet carrier"));
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(packet_error_class(&e), PacketErrorClass::Rejected);
+            assert_eq!(
+                crate::fault::local_refusal(&e),
+                Some(crate::fault::LocalRefusal::Capability)
+            );
+            assert!(carrier.get().is_none());
+        }
     }
 
     #[test]

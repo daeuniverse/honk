@@ -253,3 +253,342 @@ fn selector_applies_only_its_selected_score_child() {
         assert_eq!((visits(chosen), visits(other)), (before.0 + 1, before.1));
     }
 }
+
+fn trip(gm: &GroupManager, group: &str, id: Uuid, ctx: &ScoreSelectionContext, at: Instant) {
+    for _ in 0..3 {
+        gm.score_route_for_group(group, id, ctx.clone())
+            .unwrap()
+            .admit(at)
+            .unwrap()
+            .finish(ScoreOutcome::NodeFailure, false, false, at);
+    }
+}
+
+#[test]
+fn all_tripped_tcp_ranks_and_admits_without_recovery_or_duplicate_metrics() {
+    let nodes = [node("a"), node("b"), node("c"), node("d"), node("dead")];
+    let alive = Arc::new(crate::alive::AliveDialerSet::new());
+    let gm = GroupManager::with_alive_set(&[group("g", &nodes)], &nodes, Some(alive.clone()));
+    let ctx = context("example", IpVersion::V4);
+    let now = Instant::now();
+    alive.apply_signal(ForceDown(nodes[4].id, ProbeDomain::Tcp, IpVersion::V4));
+    gm.selection_plan_for_target("g", &ctx);
+    for (i, n) in nodes[..4].iter().enumerate() {
+        let age = [310, 1, 2, 2][i];
+        trip(&gm, "g", n.id, &ctx, now - Duration::from_secs(age));
+    }
+    gm.score_route_for_group("g", nodes[0].id, ctx.clone())
+        .unwrap()
+        .admit(now)
+        .unwrap()
+        .finish(ScoreOutcome::NodeFailure, false, false, now);
+    let shard = gm.shard("g", ctx.network).unwrap();
+    let (counts, coverage, budgets) = {
+        let s = shard.lock();
+        (s.counts, s.coverage, s.recovery_starts)
+    };
+    let plan = gm.selection_plan_for_target("g", &ctx);
+    let [entry] = plan.entries.as_slice() else {
+        panic!("expected one tripped TCP fallback")
+    };
+    assert_eq!(entry.node.id, nodes[2].id.min(nodes[3].id));
+    let flow = entry.feedback.as_ref().unwrap().admit(now).unwrap();
+    let retry = gm
+        .score_retry_dial_plan("g", &ctx, entry.node.id, &[], &flow.origin())
+        .0;
+    assert!(retry.entries.is_empty());
+    let s = shard.lock();
+    assert_eq!(s.recovery_starts, budgets);
+    assert_eq!(
+        s.coverage.provisional_selections,
+        coverage.provisional_selections + 1
+    );
+    // The explicit retry accounts its three remaining eligible leaves separately.
+    assert_eq!(
+        s.counts.fail_streak_excluded - counts.fail_streak_excluded,
+        4 + 3
+    );
+    assert_eq!(s.counts.dead_filtered - counts.dead_filtered, 2);
+}
+
+#[test]
+fn tripped_parent_reuses_each_load_balance_pick_and_its_trace_once() {
+    use crate::group::observation::GroupTrace;
+    let nodes = [node("a"), node("b")];
+    let child = Group {
+        policy: GroupPolicy::LoadBalance,
+        ..group("rr", &nodes)
+    };
+    let parent = group_with_children("g", &[], &["rr"]);
+    let gm = GroupManager::new(&[child, parent], &nodes);
+    let ctx = context("nested", IpVersion::V4);
+    let now = Instant::now();
+    for n in &nodes {
+        trip(&gm, "g", n.id, &ctx, now);
+    }
+    for expected in &nodes {
+        let mut trace = GroupTrace::default();
+        let (_, rows) = gm.selection_candidates_for_target(
+            &gm.groups["g"].group,
+            &ctx,
+            (&mut Vec::new(), Some(&mut trace)),
+            0,
+            SelectionEffects::Apply,
+            Default::default(),
+        );
+        assert_eq!(rows[0].node.id, expected.id);
+        assert_eq!(
+            trace
+                .captured
+                .decisions
+                .iter()
+                .map(|d| d.group_name.as_str())
+                .collect::<Vec<_>>(),
+            ["g", "rr"]
+        );
+        assert!(!trace.captured.truncated);
+        let rr = &trace.captured.decisions[1];
+        assert_eq!(
+            rr.candidates
+                .iter()
+                .find(|c| c.facts.selected)
+                .unwrap()
+                .facts
+                .leaf_node_id,
+            Some(expected.id)
+        );
+    }
+}
+
+#[test]
+fn fallback_respects_final_pin_health_family_and_udp() {
+    let nodes = [
+        node("a"),
+        node("b"),
+        Node::from_share_link("socks5://127.0.0.1:3001#last").unwrap(),
+    ];
+    let now = Instant::now();
+    for (final_name, v4_healthy, family, name) in [
+        (Some("direct"), false, IpVersion::V6, "direct"),
+        (None, true, IpVersion::V4, "b"),
+        (Some("last"), false, IpVersion::V4, "last"),
+        (None, false, IpVersion::V6, "a"),
+    ] {
+        let group = Group {
+            final_outbound: final_name.map(str::to_owned),
+            ..group("g", &nodes[..2])
+        };
+        let alive = Arc::new(crate::alive::AliveDialerSet::new());
+        let gm = GroupManager::with_alive_set(&[group], &nodes, Some(alive.clone()));
+        let ctx = ScoreSelectionContext {
+            health_family: IpVersion::V6,
+            ..context("v6", IpVersion::V6)
+        };
+        for n in &nodes[1..] {
+            alive.apply_signal(ForceDown(n.id, ProbeDomain::Tcp, IpVersion::V6));
+        }
+        trip(&gm, "g", nodes[0].id, &ctx, now);
+        if !v4_healthy {
+            trip(&gm, "g", nodes[1].id, &ctx, now);
+        }
+        let (plan, _) = gm.dial_plan_for_target("g", &ctx, None);
+        assert_eq!(
+            (plan.health_family, plan.entries[0].node.name.as_str()),
+            (family, name)
+        );
+        plan.entries[0]
+            .feedback
+            .as_ref()
+            .unwrap()
+            .admit(now)
+            .unwrap();
+        if final_name.is_none() {
+            gm.publish_override(
+                "g",
+                &crate::group::SelectorMember::Node(nodes[1].id),
+                crate::group::SelectorNetworks::Tcp,
+            )
+            .unwrap()
+            .run_callbacks();
+            assert!(gm.selection_plan_for_target("g", &ctx).entries.is_empty());
+        }
+    }
+    let alive = Arc::new(crate::alive::AliveDialerSet::new());
+    let gm = GroupManager::with_alive_set(&[group("g", &nodes[..1])], &nodes, Some(alive.clone()));
+    let ctx = context("sole", IpVersion::V4);
+    let udp = ScoreSelectionContext::aggregate(
+        SelectionNetwork::Udp,
+        ProbeDomain::DataUdp,
+        IpVersion::V4,
+    );
+    trip(&gm, "g", nodes[0].id, &ctx, now);
+    trip(&gm, "g", nodes[0].id, &udp, now);
+    alive.apply_signal(ForceDown(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4));
+    let plan = gm.selection_plan_for_target("g", &ctx);
+    assert_eq!(plan.entries[0].node.id, nodes[0].id);
+    let origin = plan.entries[0]
+        .feedback
+        .as_ref()
+        .unwrap()
+        .admit(now)
+        .unwrap()
+        .origin();
+    assert!(origin.rebind(udp.clone()).unwrap().admit(now).is_err());
+    assert!(gm.selection_plan_for_target("g", &udp).entries.is_empty());
+}
+
+#[test]
+fn nested_score_defers_membership_and_does_not_lend_fallback_to_a_healthy_child() {
+    let nodes = [node("a"), node("b")];
+    let gm = GroupManager::new(
+        &[
+            group_with_children("root", &nodes[1..], &["child"]),
+            group("child", &nodes[..1]),
+        ],
+        &nodes,
+    );
+    let ctx = context("nested", IpVersion::V4);
+    let now = Instant::now();
+    gm.selection_plan_for_target("root", &ctx);
+    trip(&gm, "root", nodes[0].id, &ctx, now - Duration::from_secs(1));
+    trip(&gm, "root", nodes[1].id, &ctx, now);
+    let parent = gm.shard("root", ctx.network).unwrap();
+    let epoch = parent.lock().epoch;
+    let plan = gm.selection_plan_for_target("root", &ctx);
+    let held = plan.entries[0]
+        .feedback
+        .as_ref()
+        .unwrap()
+        .admit(now)
+        .unwrap()
+        .origin();
+    trip(&gm, "child", nodes[0].id, &ctx, now);
+    assert!(held.rebind(ctx.clone()).unwrap().admit(now).is_err());
+    let plan = gm.selection_plan_for_target("root", &ctx);
+    assert_eq!(plan.entries[0].node.id, nodes[0].id);
+    plan.entries[0]
+        .feedback
+        .as_ref()
+        .unwrap()
+        .admit(now)
+        .unwrap();
+    let p = parent.lock();
+    assert_eq!(p.epoch, epoch);
+    assert!(p.contains(nodes[0].id));
+}
+
+#[test]
+fn fallback_restores_trace_budget_before_replaying_children() {
+    use crate::group::{GroupMember, observation::GroupTrace};
+    let nodes = [node("a"), node("b")];
+    let gm = GroupManager::new(
+        &[
+            group_with_children("root", &[], &["child"]),
+            group("child", &nodes),
+        ],
+        &nodes,
+    );
+    let ctx = context("trace", IpVersion::V4);
+    let root = &gm.groups["root"].group;
+    for n in &nodes {
+        trip(&gm, "child", n.id, &ctx, Instant::now());
+    }
+    let mut trace = GroupTrace::default();
+    GroupTrace::decision(
+        Some(&mut trace),
+        root,
+        IpVersion::V4,
+        SelectionEffects::Peek,
+        |t| {
+            let t = t.unwrap();
+            for _ in 0..253 {
+                t.member(
+                    GroupMember::Node(&nodes[0]),
+                    Some(&nodes[0]),
+                    Some(true),
+                    "earlier",
+                );
+            }
+        },
+    );
+    let (_, rows) = gm.selection_candidates_for_target(
+        root,
+        &ctx,
+        (&mut Vec::new(), Some(&mut trace)),
+        0,
+        SelectionEffects::Apply,
+        Default::default(),
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        trace
+            .captured
+            .decisions
+            .iter()
+            .map(|d| d.candidates.len())
+            .collect::<Vec<_>>(),
+        [253, 1, 2]
+    );
+    assert!(!trace.captured.truncated);
+}
+
+#[test]
+fn rejected_subgroups_do_not_fund_replay_when_a_healthy_sibling_wins() {
+    use super::super::selection::{ScoreSelectionRules, TcpFallbackMode};
+    if crate::bootstrap::run_global_test_in_child(
+        "group::score::tests::selection::rejected_subgroups_do_not_fund_replay_when_a_healthy_sibling_wins",
+    ) {
+        return;
+    }
+    let nodes = [node("a"), node("b"), node("healthy")];
+    let url = "http://127.0.0.1/custom";
+    let mut groups: Vec<_> = (0..8)
+        .map(|i| Group {
+            policy: GroupPolicy::LoadBalance,
+            ..group(&format!("lb-{i}"), &nodes[..2])
+        })
+        .collect();
+    let children: Vec<_> = groups.iter().map(|g| g.name.clone()).collect();
+    groups.push(Group {
+        check_url: Some(url.into()),
+        groups: children.clone(),
+        ..group("root", &nodes[2..])
+    });
+    let alive = Arc::new(crate::alive::AliveDialerSet::new());
+    let gm = GroupManager::with_alive_set(&groups, &nodes, Some(alive.clone()));
+    alive.sync_group_check_urls(&[("root".into(), url.into())]);
+    for child in &children {
+        for _ in 0..3 {
+            alive.record_url_probe_failure(child, url);
+        }
+    }
+    let ctx = context("mixed", IpVersion::V4);
+    let select = |tcp_fallback| {
+        let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+        let (_, rows) = gm.selection_candidates_for_target(
+            &gm.groups["root"].group,
+            &ctx,
+            (&mut Vec::new(), None),
+            0,
+            SelectionEffects::Apply,
+            ScoreSelectionRules {
+                tcp_fallback,
+                ..Default::default()
+            },
+        );
+        let d = region.change();
+        assert_eq!(rows[0].node.id, nodes[2].id);
+        (d.allocations, d.reallocations, d.bytes_allocated)
+    };
+    select(TcpFallbackMode::Standard);
+    assert_eq!(
+        select(TcpFallbackMode::Standard),
+        select(TcpFallbackMode::NoFallback)
+    );
+    for child in children {
+        assert_eq!(
+            gm.lb_counters[&child][SelectionNetwork::Tcp.slot()].load(Ordering::Relaxed),
+            3
+        );
+    }
+}

@@ -90,13 +90,10 @@ impl Sim {
     }
     fn sweep(&mut self, regular: bool, inject: impl FnOnce(&Self, &wave::Wave)) {
         let alive = self.manager.alive_set.as_ref().unwrap();
-        let wave =
-            alive
-                .score_schedule
-                .read()
-                .open(self.now, Duration::from_secs(1), regular, |g| {
-                    alive.is_group_idle(g)
-                });
+        let wave = alive
+            .score_schedule
+            .read()
+            .open(self.now, regular, |g| alive.is_group_idle(g));
         inject(self, &wave);
         self.now += Duration::from_secs(1);
         wave.publish("probe.test", self.now);
@@ -135,6 +132,156 @@ impl Sim {
         s.wave(&samples, self.now, self.now);
     }
 }
+
+#[test]
+fn transfer_requires_every_measured_direction_to_be_slow() {
+    let low = Some(100 * 1024);
+    let high = Some(30 * 1024 * 1024);
+    for (rates, switches) in [
+        ([low, high], false),
+        ([high, low], false),
+        ([low, low], true),
+        ([None, low], true),
+        ([low, None], true),
+    ] {
+        let s = Sim::new(2, SelectionNetwork::Tcp);
+        let incumbent = s.pick().unwrap();
+        s.wave(incumbent, 1, 5);
+        for _ in 0..2 {
+            s.flow(incumbent).rate(rates, true, s.now);
+        }
+        assert_eq!(s.pick() != Some(incumbent), switches, "{rates:?}");
+    }
+}
+
+#[test]
+fn half_open_long_lived_tcp_settles_without_a_replacement() {
+    for success in [false, true] {
+        let mut s = Sim::new(2, SelectionNetwork::Tcp);
+        let id = s.pick().unwrap();
+        s.trip(id);
+        s.now += Duration::from_secs(300);
+        for i in 0..if success { 2 } else { 1 } {
+            let flow = s.flow(id);
+            s.now += Duration::from_secs(65);
+            flow.finish(
+                if success {
+                    ScoreOutcome::Success
+                } else {
+                    ScoreOutcome::NodeFailure
+                },
+                true,
+                true,
+                s.now,
+            );
+            let (failures, until) = s.shard().recovery_order(id);
+            if success {
+                assert_eq!(failures, if i == 0 { 3 } else { 0 });
+            } else {
+                assert_eq!(
+                    (failures, until),
+                    (4, Some(s.now + Duration::from_secs(600)))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn half_open_settlement_checks_replacement_fence_and_reset_not_pool_changes() {
+    for outcome in [ScoreOutcome::NodeFailure, ScoreOutcome::Success] {
+        for state in 0..5 {
+            let mut s = Sim::new(2, SelectionNetwork::Tcp);
+            let id = s.pick().unwrap();
+            s.trip(id);
+            s.now += Duration::from_secs(300);
+            let old = s.flow(id);
+            if state == 0 {
+                let mut shard = s.shard();
+                let slots = shard.hot.clone();
+                let other = slots.iter().find(|r| r.node != id).unwrap().node;
+                shard.install(
+                    slots.into_iter().filter(|r| r.node != other).collect(),
+                    s.now,
+                );
+                shard.observe_cold(
+                    [other].into_iter(),
+                    &HashMap::from([(other, Some(Duration::from_millis(2)))]),
+                    s.now,
+                );
+                drop(shard);
+                s.now += Duration::from_millis(100);
+                old.finish(ScoreOutcome::Success, true, true, s.now);
+                s.flow(id).finish(ScoreOutcome::Success, true, true, s.now);
+                assert_eq!(s.shard().recovery_order(id), (0, None));
+                continue;
+            }
+            s.now += Duration::from_secs(65);
+            if state == 3 {
+                s.shard().reset_epoch();
+            }
+            let next = s.flow(id);
+            let held = match state {
+                1 => Some(next),
+                2 => {
+                    next.finish(ScoreOutcome::NodeFailure, true, false, s.now);
+                    None
+                }
+                _ => {
+                    if state == 3 {
+                        // A reset alone invalidates the lease even with no successor in place.
+                        drop(next);
+                        old.finish(outcome, true, true, s.now);
+                        s.flow(id).finish(ScoreOutcome::Success, true, true, s.now);
+                        assert_eq!(s.shard().recovery_order(id).0, 3);
+                        continue;
+                    }
+                    next.finish(ScoreOutcome::Success, true, true, s.now);
+                    s.flow(id).finish(ScoreOutcome::Success, true, true, s.now);
+                    assert_eq!(s.shard().recovery_order(id), (0, None));
+                    s.fault(id);
+                    None
+                }
+            };
+            let before = s.shard().recovery_order(id);
+            old.finish(outcome, true, true, s.now);
+            assert_eq!(
+                s.shard().recovery_order(id),
+                before,
+                "{outcome:?}, state {state}"
+            );
+            if let Some(held) = held {
+                held.finish(ScoreOutcome::Success, true, true, s.now);
+                assert_eq!(s.shard().recovery_order(id).0, 3);
+            }
+        }
+    }
+}
+
+#[test]
+fn reset_or_recovery_keeps_old_leases_out_of_a_closed_circuit() {
+    for reset in [true, false] {
+        for result in [ScoreOutcome::Success, ScoreOutcome::NodeFailure] {
+            let mut s = Sim::new(1, SelectionNetwork::Tcp);
+            let id = s.nodes[0].id;
+            s.trip(id);
+            s.now += Duration::from_secs(300);
+            let old = s.flow(id);
+            if reset {
+                s.shard().reset_epoch();
+            } else {
+                s.now += Duration::from_secs(61);
+            }
+            for _ in 0..2 {
+                s.flow(id).finish(ScoreOutcome::Success, true, true, s.now);
+            }
+            s.fault(id);
+            old.finish(result, true, true, s.now);
+            assert_eq!(s.shard().recovery_order(id), (1, None));
+        }
+    }
+}
+
 #[test]
 fn mature_winner_breaks_immediately_and_backoff_caps_at_six_hours() {
     let mut s = Sim::new(4, SelectionNetwork::Tcp);
@@ -476,7 +623,7 @@ fn overlapping_groups_bound_physical_probes_and_avoid_storage() {
                 .unwrap()
                 .finish(ScoreOutcome::Success, true, true, now);
         }
-        let wave = alive.open_score_wave(true, Duration::from_secs(2));
+        let wave = alive.open_score_wave(true);
         let physical = nodes
             .iter()
             .filter(|n| wave.wants(n.id, SelectionNetwork::Tcp))

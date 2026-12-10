@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     alive::{AliveDialerSet, HealthCheckError, ProbeCancellation},
-    proxy::{PacketRejection, PacketTransport, QuicSendToken, io_packet_rejection},
+    proxy::{PacketRejection, PacketTransport, QuicSendToken},
 };
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -354,14 +354,18 @@ async fn packet_congestion_settles_only_its_deadline_token() {
 #[tokio::test]
 async fn fatal_carrier_errors_preserve_rejection_and_normalize_reset() {
     bounded(async {
-        for rejection in [false, true] {
+        for refusal in [
+            None,
+            Some(crate::fault::LocalRefusal::Packet(PacketRejection::Policy)),
+            Some(crate::fault::LocalRefusal::Capability),
+        ] {
             let server = Server::new(echo()).await;
             let io = Carrier::new(server.addr).await;
             let conn = io.connect().await;
-            *io.error.lock() = Some(if rejection {
-                PacketRejection::Policy.into()
-            } else {
-                io::ErrorKind::ConnectionReset.into()
+            *io.error.lock() = Some(match refusal {
+                Some(crate::fault::LocalRefusal::Packet(r)) => r.into(),
+                Some(cause) => io::Error::new(io::ErrorKind::Unsupported, cause),
+                None => io::ErrorKind::ConnectionReset.into(),
             });
             conn.send_datagram(Bytes::from_static(b"fault"))
                 .await
@@ -369,8 +373,12 @@ async fn fatal_carrier_errors_preserve_rejection_and_normalize_reset() {
             let ConnectionError::CarrierLost(e) = conn.closed().await else {
                 panic!("lost carrier cause")
             };
-            if rejection {
-                assert_eq!(io_packet_rejection(&e), Some(PacketRejection::Policy));
+            if let Some(refusal) = refusal {
+                assert_eq!(crate::fault::local_refusal(e.as_ref()), Some(refusal));
+                assert!(
+                    !e.get_ref()
+                        .is_some_and(|inner| inner.is::<crate::SharedError>())
+                );
             } else {
                 assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
                 assert!(e.get_ref().unwrap().is::<crate::SharedError>());

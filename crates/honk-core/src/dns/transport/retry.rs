@@ -59,7 +59,7 @@ fn packet_score_failure(
 }
 
 fn should_retry(error: &anyhow::Error) -> bool {
-    !honk_outbound::proxy::is_packet_rejection(error)
+    !honk_outbound::fault::is_local_refusal(error.as_ref())
         && !honk_outbound::util::has_socket_protection_error(error)
         && !error.chain().any(|cause| {
             cause.is::<super::doh_message::DeterministicResponse>()
@@ -439,30 +439,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn packet_rejection_does_not_reset_or_retry() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let resets = Arc::new(AtomicUsize::new(0));
-        let call_count = Arc::clone(&calls);
-        let reset_count = Arc::clone(&resets);
+    async fn local_refusal_does_not_reset_or_retry() {
+        use honk_outbound::fault::{LocalRefusal, local_refusal};
+        for refusal in [
+            honk_outbound::proxy::PacketRejection::Policy.into(),
+            LocalRefusal::Capability,
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let resets = Arc::new(AtomicUsize::new(0));
+            let call_count = Arc::clone(&calls);
+            let reset_count = Arc::clone(&resets);
 
-        let error = super::exchange_with_retry(
-            "test",
-            &[0; 12],
-            move |_| {
-                call_count.fetch_add(1, Ordering::SeqCst);
-                async { Err::<Vec<u8>, _>(honk_outbound::proxy::PacketRejection::Policy.into()) }
-            },
-            move |_| {
-                reset_count.fetch_add(1, Ordering::SeqCst);
-                async {}
-            },
-            None,
-        )
-        .await
-        .unwrap_err();
+            let error = super::exchange_with_retry(
+                "test",
+                &[0; 12],
+                move |_| {
+                    call_count.fetch_add(1, Ordering::SeqCst);
+                    async move { Err::<Vec<u8>, _>(refusal.into()) }
+                },
+                move |_| {
+                    reset_count.fetch_add(1, Ordering::SeqCst);
+                    async {}
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
 
-        assert!(honk_outbound::proxy::is_packet_rejection(&error));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(resets.load(Ordering::SeqCst), 0);
+            assert_eq!(local_refusal(error.as_ref()), Some(refusal));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(resets.load(Ordering::SeqCst), 0);
+        }
     }
 }

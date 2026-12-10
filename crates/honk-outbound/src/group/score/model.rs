@@ -37,10 +37,10 @@ pub(in crate::group) struct Member {
 }
 
 impl Member {
-    fn closed(&self) -> bool {
+    pub(in crate::group) fn closed(&self) -> bool {
         self.failures < TRIP
     }
-    fn due(&self, now: Instant) -> bool {
+    pub(in crate::group) fn due(&self, now: Instant) -> bool {
         self.until.is_some_and(|at| at <= now) && self.lease.is_none_or(|(_, end)| end <= now)
     }
     fn back_off(&mut self, now: Instant) {
@@ -67,6 +67,7 @@ impl Member {
             }
             self.episodes.fence_recovery(next_episode());
         }
+        self.lease = None;
         self.failures = 0;
         self.round = 0;
         self.until = None;
@@ -109,6 +110,7 @@ pub struct Score {
     pub(in crate::group) hot: Vec<Slot>,
     pub(in crate::group) winner: Option<Uuid>,
     pub(in crate::group) epoch: u64,
+    pub(super) lease_epoch: u64,
     pub(in crate::group) owner: Option<Arc<ScoreAuthority>>,
     pub(in crate::group) retired: bool,
     pub(in crate::group) published: Instant,
@@ -149,6 +151,7 @@ impl Score {
             hot: Vec::new(),
             winner: None,
             epoch: 0,
+            lease_epoch: 0,
             sequence: 0,
             canary: None,
             challenger: None,
@@ -207,6 +210,19 @@ impl Score {
         recovery
             .map(|(_, _, id)| id)
             .or_else(|| best.map(|(_, id)| id))
+    }
+
+    pub(in crate::group) fn rank_tripped_tcp_fallback(&self, hot: &[Uuid]) -> Option<Uuid> {
+        if self.network != SelectionNetwork::Tcp {
+            return None;
+        }
+        hot.iter()
+            .filter_map(|&id| {
+                let m = self.members.get(&id).filter(|m| !m.closed())?;
+                Some((m.failures, m.until, id))
+            })
+            .min()
+            .map(|(_, _, id)| id)
     }
 
     fn latency(&self, m: &Member) -> Duration {
@@ -330,6 +346,7 @@ impl Score {
     }
     pub(in crate::group) fn reset_epoch(&mut self) {
         self.epoch += 1;
+        self.lease_epoch += 1;
         self.canary = None;
         self.challenger = None;
         self.last_wave = None;
@@ -346,6 +363,7 @@ impl Score {
         &mut self,
         id: Uuid,
         now: Instant,
+        tripped_fallback: bool,
     ) -> Option<(Option<u64>, Option<u64>)> {
         let m = self.members.get(&id)?;
         let lease = if m.closed() {
@@ -354,6 +372,8 @@ impl Score {
             let token = self.next();
             self.members.get_mut(&id)?.lease = Some((token, now + LEASE));
             Some(token)
+        } else if self.network == SelectionNetwork::Tcp && tripped_fallback {
+            None
         } else {
             return None;
         };
@@ -452,18 +472,24 @@ impl Score {
         &mut self,
         id: Uuid,
         episode: Option<u64>,
-        lease: Option<u64>,
+        lease: Option<(u64, u64)>,
         canary: Option<u64>,
+        started: Instant,
         now: Instant,
     ) {
+        let current_lease_epoch = self.lease_epoch;
         let Some(m) = self.members.get_mut(&id) else {
             return;
         };
-        if !m.closed()
-            && !m
-                .lease
-                .is_some_and(|(v, end)| Some(v) == lease && now < end)
-        {
+        let allowed = match lease {
+            None => m.closed(),
+            Some((token, epoch)) => {
+                !m.closed()
+                    && m.fence.is_none_or(|f| started >= f)
+                    && owns_half_open(m, current_lease_epoch, token, epoch)
+            }
+        };
+        if !allowed {
             return;
         }
         if !m.failure(episode, now) {
@@ -488,15 +514,18 @@ impl Score {
     pub(in crate::group) fn success(
         &mut self,
         id: Uuid,
-        lease: Option<u64>,
+        lease: Option<(u64, u64)>,
         started: Instant,
-        now: Instant,
     ) {
+        let current_lease_epoch = self.lease_epoch;
         if let Some(m) = self.members.get_mut(&id)
             && m.fence.is_none_or(|f| started >= f)
-            && (m.closed() && lease.is_none()
-                || m.lease
-                    .is_some_and(|(v, end)| Some(v) == lease && now < end))
+            && match lease {
+                None => m.closed(),
+                Some((token, epoch)) => {
+                    !m.closed() && owns_half_open(m, current_lease_epoch, token, epoch)
+                }
+            }
         {
             m.success();
         }
@@ -723,10 +752,11 @@ impl Score {
         let Some(m) = self.members.get_mut(&id) else {
             return;
         };
-        let mut slow = false;
+        let (mut measured_any, mut fast_any) = (false, false);
         for (i, measured) in rate.into_iter().enumerate() {
             if let Some(v) = measured {
-                slow |= v < 512 * 1024 || (v as f64) < 0.4 * peak[i];
+                measured_any = true;
+                fast_any |= v >= 512 * 1024 && (v as f64) >= 0.4 * peak[i];
                 let avg = m.rates[i]
                     .filter(|(_, at)| now.saturating_duration_since(*at) < RECENT)
                     .map_or(v as f64, |(avg, _)| (avg + v as f64) / 2.0);
@@ -736,6 +766,7 @@ impl Score {
         if !distinct || self.winner != Some(id) {
             return;
         }
+        let slow = measured_any && !fast_any;
         if !slow {
             m.slow_flows = 0;
             self.slow_trial = None;
@@ -818,6 +849,10 @@ impl Score {
             }
         }
     }
+}
+
+fn owns_half_open(m: &Member, current_lease_epoch: u64, token: u64, lease_epoch: u64) -> bool {
+    lease_epoch == current_lease_epoch && m.lease.is_none_or(|(v, _)| v == token)
 }
 
 fn active_avoid(&(count, at): &(u8, Instant), now: Instant) -> bool {
@@ -936,7 +971,7 @@ mod telemetry_tests {
                 );
             }
             for _ in 0..TRIP {
-                s.hard_failure(b, None, None, None, start + CANARY);
+                s.hard_failure(b, None, None, None, start, start + CANARY);
             }
             assert_eq!(s.winner, None);
             assert_eq!(s.slow_trial, None);

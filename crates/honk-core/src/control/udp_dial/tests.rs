@@ -251,6 +251,33 @@ async fn completed_udp_policy_rejection_does_not_fail_over_or_report_failure() {
     assert_eq!(errors.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn local_capability_failure_can_select_the_sibling() {
+    let plan = prepare_udp_plan(
+        SelectionPlanMode::ColdUrlTest,
+        &[candidate("unsupported"), candidate("supported")],
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        async |i, _: &Node| {
+            if i == 0 {
+                Err(honk_outbound::fault::LocalRefusal::Capability.into())
+            } else {
+                Ok("ready")
+            }
+        },
+        UdpStaggerCallbacks {
+            allows_target: |_: &Node| true,
+            is_eligible: |_: &Node| true,
+            on_dial_error: |_: &Node, e: &anyhow::Error| {
+                assert!(honk_outbound::fault::is_local_refusal(e.as_ref()))
+            },
+            stats: Arc::new(StatsManager::new()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan, Some((1, "ready")));
+}
+
 #[tokio::test(start_paused = true)]
 async fn unscheduled_policy_denial_does_not_veto_an_earlier_winner() {
     let prepare = async |index: usize, _: &Node| {

@@ -950,9 +950,9 @@ impl UdpProber for PendingUdpProber {
     }
 }
 
-struct CapacityUdpProber;
+struct RefusedUdpProber(crate::fault::LocalRefusal);
 
-impl UdpProber for CapacityUdpProber {
+impl UdpProber for RefusedUdpProber {
     fn probe_udp(
         &self,
         _node_id: Uuid,
@@ -960,10 +960,11 @@ impl UdpProber for CapacityUdpProber {
         _timeout: Duration,
         _cancel: ProbeCancellation,
     ) -> Pin<Box<dyn Future<Output = UdpProbeOutcome> + Send + 'static>> {
-        Box::pin(async {
+        let refusal = self.0;
+        Box::pin(async move {
             UdpProbeOutcome {
-                dns: Some(Err(crate::proxy::PacketRejection::Capacity.into())),
-                data_path: Some(Err(crate::proxy::PacketRejection::Capacity.into())),
+                dns: Some(Err(refusal.into())),
+                data_path: Some(Err(refusal.into())),
                 observations: [None, None],
             }
         })
@@ -1013,38 +1014,43 @@ impl UdpProber for DelayedUdpProber {
 }
 
 #[tokio::test]
-async fn local_carrier_capacity_does_not_demote_or_revive_probe_health() {
-    let set = AliveDialerSet::new();
-    set.register_node(id(1), "capacity".into(), Some("127.0.0.1:1".into()));
-    set.node_registered_at
-        .write()
-        .insert(id(1), Instant::now() - GRACE_PERIOD);
-    set.set_http_probe(
-        Arc::new(MockHttpProber {
-            result: HttpProbeResult::LocalRefusal(crate::proxy::PacketRejection::Capacity),
-        }),
-        "http://127.0.0.1/".into(),
-        "HEAD".into(),
-    )
-    .await;
-    set.set_udp_probe(Arc::new(CapacityUdpProber));
-    for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-        set.mark_alive_for_latency(id(1), domain, IpVersion::V4, Duration::from_millis(7));
-        for _ in 0..3 {
-            set.apply_signal(ProbeFailure(id(1), domain, IpVersion::V6));
+async fn local_refusals_do_not_demote_or_revive_probe_health() {
+    for refusal in [
+        crate::proxy::PacketRejection::Capacity.into(),
+        crate::fault::LocalRefusal::Capability,
+    ] {
+        let set = AliveDialerSet::new();
+        set.register_node(id(1), "capacity".into(), Some("127.0.0.1:1".into()));
+        set.node_registered_at
+            .write()
+            .insert(id(1), Instant::now() - GRACE_PERIOD);
+        set.set_http_probe(
+            Arc::new(MockHttpProber {
+                result: HttpProbeResult::LocalRefusal(refusal),
+            }),
+            "http://127.0.0.1/".into(),
+            "HEAD".into(),
+        )
+        .await;
+        set.set_udp_probe(Arc::new(RefusedUdpProber(refusal)));
+        for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
+            set.mark_alive_for_latency(id(1), domain, IpVersion::V4, Duration::from_millis(7));
+            for _ in 0..3 {
+                set.apply_signal(ProbeFailure(id(1), domain, IpVersion::V6));
+            }
         }
-    }
-    for _ in 0..4 {
-        assert!(!set.probe_node(id(1), Duration::from_millis(20)).await);
-        assert!(!set.probe_node_udp(id(1), Duration::from_millis(20)).await);
-    }
-    for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-        assert!(set.store().is_alive_for(id(1), domain, IpVersion::V4));
-        assert!(!set.store().is_alive_for(id(1), domain, IpVersion::V6));
-        assert_eq!(
-            set.store().get_last_latency(id(1), domain, IpVersion::V4),
-            Some(Duration::from_millis(7))
-        );
+        for _ in 0..4 {
+            assert!(!set.probe_node(id(1), Duration::from_millis(20)).await);
+            assert!(!set.probe_node_udp(id(1), Duration::from_millis(20)).await);
+        }
+        for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
+            assert!(set.store().is_alive_for(id(1), domain, IpVersion::V4));
+            assert!(!set.store().is_alive_for(id(1), domain, IpVersion::V6));
+            assert_eq!(
+                set.store().get_last_latency(id(1), domain, IpVersion::V4),
+                Some(Duration::from_millis(7))
+            );
+        }
     }
 }
 

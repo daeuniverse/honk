@@ -184,12 +184,6 @@ impl crate::quic::UdpFilter for Hy2PacketFilter {
         }
     }
 
-    fn accepts_source_port(&self, port: u16) -> bool {
-        self.hop
-            .as_ref()
-            .is_none_or(|hop| hop.ports.binary_search(&port).is_ok())
-    }
-
     fn encode(
         &mut self,
         mut peer: SocketAddr,
@@ -207,8 +201,13 @@ impl crate::quic::UdpFilter for Hy2PacketFilter {
         Ok(peer)
     }
     fn decode(&mut self, mut source: SocketAddr, wire: &mut [u8]) -> Option<(SocketAddr, usize)> {
-        if let Some(port) = self.hop.as_ref().and_then(HopState::base_port) {
-            source.set_port(port);
+        if let Some(hop) = &self.hop
+            && !hop.ports.is_empty()
+        {
+            hop.ports.binary_search(&source.port()).ok()?;
+            if let Some(port) = hop.base_port() {
+                source.set_port(port);
+            }
         }
         let n = match &self.obfs {
             Some(password) => salamander_open(password, wire)?,

@@ -275,6 +275,10 @@ async fn udp_peer_carrier_close_fans_out_single_episode_across_ten_flows() {
         .await
         .unwrap()
         .unwrap();
+    let checked = handler
+        .udp_transport_via_client(client.clone(), transports[0].target, None, timeout, false)
+        .await
+        .unwrap();
     let refs: Vec<&dyn PacketTransport> = transports
         .iter()
         .map(|t| &**t as &dyn PacketTransport)
@@ -282,6 +286,24 @@ async fn udp_peer_carrier_close_fans_out_single_episode_across_ten_flows() {
     let ep1 =
         crate::proxy::tests::assert_udp_peer_close_shares_single_episode(peer_conn, &refs, timeout)
             .await;
+    for current in [false, true] {
+        let error = checked
+            .send_to_checked(checked.target, None, b"first", None, &|| current)
+            .await
+            .unwrap_err();
+        if current {
+            assert_eq!(
+                crate::group::ScoreOutcome::from_io_error(&error),
+                crate::group::ScoreOutcome::SharedNodeFailure(ep1)
+            );
+        } else {
+            assert_eq!(
+                crate::proxy::io_packet_rejection(&error),
+                Some(crate::proxy::PacketRejection::Cancelled)
+            );
+        }
+        assert!(!checked.frame_stream_torn());
+    }
     let t2 = handler
         .udp_transport_via_client(
             Arc::clone(&client),

@@ -69,6 +69,41 @@ fn test_prober(method: &str) -> (ProxyHttpProber, uuid::Uuid, PublishedGeneratio
 }
 
 #[tokio::test]
+async fn refused_http_exchange_produces_neither_latency_nor_health_failure() {
+    struct Refused;
+    #[async_trait::async_trait]
+    impl TcpOutbound for Refused {
+        async fn dial(
+            &self,
+            _: &Node,
+            _: SocketAddr,
+            _: Option<&str>,
+            _: Duration,
+        ) -> anyhow::Result<ProxyStream> {
+            Err(honk_outbound::proxy::TunnelUnsupported("probe transport").into())
+        }
+    }
+    let (mut prober, id, _published) = test_prober("HEAD");
+    let mut registry = ProxyRegistry::new();
+    registry.register(ProtocolEntry::new(NodeProtocol::Socks5, Arc::new(Refused)));
+    prober.proxy_registry = Arc::new(registry);
+    let outcome = prober
+        .probe_http(
+            id,
+            "127.0.0.1:80".parse().unwrap(),
+            "http://127.0.0.1/",
+            Duration::from_secs(1),
+            Default::default(),
+        )
+        .await;
+    assert_eq!(
+        outcome.result,
+        HttpProbeResult::LocalRefusal(honk_outbound::fault::LocalRefusal::Capability)
+    );
+    assert!(outcome.observation.is_none());
+}
+
+#[tokio::test]
 async fn standalone_http_measurements_cannot_change_score_baseline() {
     async fn peer(delay: Duration) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -685,10 +720,15 @@ async fn c27_urltest_propagates_admission_before_dial() {
 
 #[tokio::test]
 async fn quic_target_refusal_is_retried_by_later_udp_probe() {
+    use honk_outbound::fault::{LocalRefusal, local_refusal};
     use honk_outbound::proxy::PacketRejection;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    for rejection in [PacketRejection::Policy, PacketRejection::Capacity] {
+    for rejection in [
+        PacketRejection::Policy.into(),
+        PacketRejection::Capacity.into(),
+        LocalRefusal::Capability,
+    ] {
         let node = udp_test_node();
         let group = Group {
             name: "score".into(),
@@ -734,7 +774,7 @@ async fn quic_target_refusal_is_retried_by_later_udp_probe() {
             true,
         );
         let error = target.resolve().await.err().expect("initial refusal");
-        assert!(honk_outbound::proxy::is_packet_rejection(&error));
+        assert_eq!(local_refusal(error.as_ref()), Some(rejection));
         let published = PublishedGenerationHandle::fixture(
             Arc::new(Config {
                 nodes: vec![node.clone()],
@@ -765,7 +805,7 @@ async fn quic_target_refusal_is_retried_by_later_udp_probe() {
             .data_path
             .expect("refusal must propagate")
             .unwrap_err();
-        assert!(honk_outbound::proxy::is_packet_rejection(&error));
+        assert_eq!(local_refusal(error.as_ref()), Some(rejection));
         assert_eq!(dials.load(Ordering::SeqCst), 1, "only DNS was dialed");
 
         let second = prober
@@ -777,7 +817,7 @@ async fn quic_target_refusal_is_retried_by_later_udp_probe() {
             )
             .await;
         let error = second.data_path.expect("QUIC must be retried").unwrap_err();
-        assert!(!honk_outbound::proxy::is_packet_rejection(&error));
+        assert_eq!(local_refusal(error.as_ref()), None);
         assert_eq!(resolutions.load(Ordering::SeqCst), 3);
         assert_eq!(dials.load(Ordering::SeqCst), 3, "DNS and QUIC were dialed");
     }

@@ -368,26 +368,33 @@ async fn shared_h2_source_publishes_on_commit_and_shares_the_pooled_carrier() {
     );
     let first = first.commit().await.unwrap();
     assert_eq!(pool.live_session_count(), 1);
-    let second = crate::proxy::ProxyRegistry::default_resolver()
-        .unwrap()
-        .prepare_shared_source(
-            Arc::clone(&runtime),
-            sock(A),
-            None,
-            TIMEOUT,
-            false,
-            crate::proxy::SharedSourceContext {
-                domain_id: 0,
-                client: "127.0.0.1:4567".parse().unwrap(),
-                reply_destination: None,
-                packet_source: None,
-            },
-        )
-        .await
-        .unwrap()
-        .commit()
-        .await
-        .unwrap();
+    let (opener, events) = crate::proxy::request_observation_support::observed();
+    let second = opener
+        .scope(async {
+            crate::proxy::ProxyRegistry::default_resolver()
+                .unwrap()
+                .prepare_shared_source(
+                    Arc::clone(&runtime),
+                    sock(A),
+                    None,
+                    TIMEOUT,
+                    false,
+                    crate::proxy::SharedSourceContext {
+                        domain_id: 0,
+                        client: "127.0.0.1:4567".parse().unwrap(),
+                        reply_destination: None,
+                        packet_source: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .commit()
+                .await
+                .unwrap()
+        })
+        .await;
+    drop(opener);
+    let opener_released_before_status = Arc::strong_count(&events) == 1;
     assert_eq!(
         pool.live_session_count(),
         1,
@@ -407,6 +414,18 @@ async fn shared_h2_source_publishes_on_commit_and_shares_the_pooled_carrier() {
         let (size, peer) = transport.recv_packet(&mut buffer).await.unwrap();
         assert_eq!((&buffer[..size], peer), (&b"cc"[..], sock(C)));
     }
+    assert_eq!(
+        crate::proxy::request_observation_support::milestones(
+            &events.lock(),
+            crate::runtime::flow_observation::Milestone::TargetConfirmed
+        ),
+        0,
+        "shared status must not confirm the opener"
+    );
+    assert!(
+        opener_released_before_status,
+        "the live association retained its opener while waiting for status"
+    );
     drop((first, second));
     generation.shutdown().await;
     tokio::time::timeout(std::time::Duration::from_secs(2), server)

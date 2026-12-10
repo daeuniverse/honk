@@ -23,10 +23,6 @@ pub trait UdpFilter: Send + 'static {
     fn overhead(&self) -> u16 {
         0
     }
-    /// Check the wire source before a hopping filter normalizes it to the logical port.
-    fn accepts_source_port(&self, _port: u16) -> bool {
-        true
-    }
     fn encode(
         &mut self,
         peer: SocketAddr,
@@ -338,6 +334,9 @@ impl PacketTransportIo {
         if let Some(rejection) = io_packet_rejection(&error) {
             return rejection.into();
         }
+        if crate::fault::is_local_refusal(&error) {
+            return error;
+        }
         let error = match self.outer_hop {
             Some(hop) => crate::proxy::HopIoFailure::io(hop, error, true),
             None => error,
@@ -373,12 +372,6 @@ impl PacketTransportIo {
                 let wire_len = n;
                 let decoded = {
                     let mut codec = filter.map(Mutex::lock);
-                    if codec
-                        .as_ref()
-                        .is_some_and(|f| !f.accepts_source_port(from.port()))
-                    {
-                        continue;
-                    }
                     decode(codec.as_deref_mut(), from, &mut buf[..n])
                 };
                 let Some((peer, n)) = decoded else { continue };

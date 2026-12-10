@@ -488,7 +488,8 @@ impl JuicityUdpTransport {
                         .map_err(io::Error::from)
                 }),
             )
-            .await?;
+            .await
+            .map_err(|e| self.state.path_health.carrier_fault.classify_io_error(e))?;
         }
         let write = self.poison.begin(request.admitted)?;
         send.write_chunk(frame)

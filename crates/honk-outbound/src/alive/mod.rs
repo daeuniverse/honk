@@ -84,7 +84,7 @@ pub enum HttpProbeResult {
     WarmSuccess(Duration),
     SetupFailure(String),
     ExchangeFailure(String),
-    LocalRefusal(crate::proxy::PacketRejection),
+    LocalRefusal(crate::fault::LocalRefusal),
     Cancelled,
 }
 
@@ -438,7 +438,7 @@ impl AliveDialerSet {
         if let Some(hook) = hook {
             match hook(host.to_string(), port).await {
                 Ok(out) if !out.is_empty() => return Ok(out),
-                Err(error) if crate::proxy::is_packet_rejection(&error) => return Err(error),
+                Err(error) if crate::fault::is_local_refusal(error.as_ref()) => return Err(error),
                 Ok(_) => {
                     tracing::debug!(
                         "health-check resolver found nothing for {host}; bootstrap/system fallback"

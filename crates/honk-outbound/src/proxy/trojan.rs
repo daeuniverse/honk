@@ -135,8 +135,10 @@ impl TrojanHandler {
         domain: Option<&str>,
         timeout: std::time::Duration,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
-        let (transport, preparation) =
-            Self::open_udp_stream(&runtime.node, Some(runtime), target, domain, timeout).await?;
+        let (transport, preparation) = crate::runtime::flow_observation::without_target_milestones(
+            Self::open_udp_stream(&runtime.node, Some(runtime), target, domain, timeout),
+        )
+        .await?;
         Ok(Self::commit_udp_stream(
             transport as Arc<dyn MultiTargetTransport>,
             preparation,
@@ -310,8 +312,15 @@ impl SharedSourceOutbound for TrojanHandler {
         options: TunnelDialOptions,
     ) -> anyhow::Result<Arc<dyn MultiTargetTransport>> {
         Ok(
-            Self::open_udp_over(&runtime.node, carrier, target, target_domain, options, None)
-                .await?,
+            crate::runtime::flow_observation::without_target_milestones(Self::open_udp_over(
+                &runtime.node,
+                carrier,
+                target,
+                target_domain,
+                options,
+                None,
+            ))
+            .await?,
         )
     }
 }

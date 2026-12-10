@@ -325,12 +325,15 @@ impl AliveDialerSet {
         nodes: impl Iterator<Item = F> + Send,
         timeout: Duration,
         concurrency: usize,
+        score_only: bool,
         cancel: &ProbeCancellation,
     ) where
         F: Future<Output = ()> + Send + 'static,
     {
         let concurrency = concurrency.max(1);
-        let route_prober = self.route_http_prober.read().clone();
+        let route_prober = (!score_only)
+            .then(|| self.route_http_prober.read().clone())
+            .flatten();
         // A sweep stays bounded even if earlier misses become due again
         // while the other slots drain.
         let mut route_budget = route_prober.as_ref().map_or(0, |_| concurrency);
@@ -389,7 +392,7 @@ impl AliveDialerSet {
             .map(|(id, node)| (*id, Arc::clone(node)))
             .collect();
         let mut cancel = permit.cancellation();
-        let wave = self.open_score_wave(false, timeout);
+        let wave = self.open_score_wave(false);
         cancel.score_wave = Some(wave.clone());
 
         // Suspended nodes only recover when an owning idle automatic group has
@@ -445,7 +448,7 @@ impl AliveDialerSet {
                 }
             })
         });
-        self.run_probe_batch(due, timeout, concurrency, &cancel)
+        self.run_probe_batch(due, timeout, concurrency, false, &cancel)
             .await;
         if !cancel.is_cancelled() {
             self.run_custom_url_sweep(
@@ -538,12 +541,19 @@ impl AliveDialerSet {
                 if cancel.is_cancelled() {
                     break;
                 }
-                if matches!(scope, CustomUrlSweep::FullCycle { .. })
-                    && cancel
-                        .score_wave
-                        .as_ref()
-                        .is_some_and(|w| !w.custom(&group, member.leaf))
-                    && !self.selected_nodes.read().contains(&member.leaf)
+                if let CustomUrlSweep::FullCycle { score_only, .. } = scope
+                    && if score_only {
+                        !cancel
+                            .score_wave
+                            .as_ref()
+                            .is_some_and(|w| w.demands_custom(&group, member.leaf))
+                    } else {
+                        cancel
+                            .score_wave
+                            .as_ref()
+                            .is_some_and(|w| !w.custom(&group, member.leaf))
+                            && !self.selected_nodes.read().contains(&member.leaf)
+                    }
                 {
                     continue;
                 }
@@ -647,15 +657,24 @@ impl AliveDialerSet {
         timeout: Duration,
         concurrency: usize,
     ) {
+        self.run_cycle(timeout, concurrency, false).await;
+    }
+
+    pub(super) async fn run_cycle(
+        self: &Arc<Self>,
+        timeout: Duration,
+        concurrency: usize,
+        score_only: bool,
+    ) {
         let Ok(permit) = self.acquire_health_probe() else {
             return;
         };
         let mut cancel = permit.cancellation();
-        let wave = self.open_score_wave(true, timeout);
+        let wave = self.open_score_wave(true);
         cancel.score_wave = Some(wave.clone());
-        // Refresh cached check URL IPs at start of each full cycle.
-        // Matches Go's TcpCheckOptionRaw.Reset().
-        self.refresh_check_ips().await;
+        if !score_only || self.check_url_ips.read().is_empty() {
+            self.refresh_check_ips().await;
+        }
 
         let nodes: Vec<_> = self
             .registered
@@ -673,9 +692,16 @@ impl AliveDialerSet {
             }
             // Stopped nodes are probed too — on their slow max_cooldown
             // cadence — so recovery stays reachable (see `should_probe`).
-            let fixed = self.selected_nodes.read().contains(&id);
-            let udp_due = fixed || wave.wants(id, crate::group::SelectionNetwork::Udp);
-            let tcp_due = (fixed || wave.wants(id, crate::group::SelectionNetwork::Tcp))
+            let fixed = !score_only && self.selected_nodes.read().contains(&id);
+            let wanted = |net| {
+                if score_only {
+                    wave.demands(id, net)
+                } else {
+                    fixed || wave.wants(id, net)
+                }
+            };
+            let udp_due = wanted(crate::group::SelectionNetwork::Udp);
+            let tcp_due = wanted(crate::group::SelectionNetwork::Tcp)
                 && self.should_probe(id, ProbeDomain::Tcp, IpVersion::V4);
             if !tcp_due && !udp_due {
                 return None;
@@ -702,7 +728,7 @@ impl AliveDialerSet {
                 }
             })
         });
-        self.run_probe_batch(due, timeout, concurrency, &cancel)
+        self.run_probe_batch(due, timeout, concurrency, score_only, &cancel)
             .await;
         if !has_registered_nodes || cancel.is_cancelled() {
             return;
@@ -713,8 +739,15 @@ impl AliveDialerSet {
         // member the probe dials its CURRENT pick, and the result is
         // recorded under the sub-group's tag (sing-box RealTag semantics),
         // so nested groups rank correctly even as sub-picks change.
-        self.run_custom_url_sweep(CustomUrlSweep::FullCycle { concurrency }, timeout, &cancel)
-            .await;
+        self.run_custom_url_sweep(
+            CustomUrlSweep::FullCycle {
+                concurrency,
+                score_only,
+            },
+            timeout,
+            &cancel,
+        )
+        .await;
         if !cancel.is_cancelled() {
             wave.publish(&self.check_url.read(), Instant::now());
         }
@@ -799,7 +832,7 @@ impl AliveDialerSet {
                             emergency_workers.spawn(async move {
                                 if let Ok(permit) = this.acquire_health_probe() {
                                     let cancel = permit.cancellation();
-                                    this.probe_node(id, timeout).await;
+                                    this.probe_node_in(id, timeout, &cancel).await;
                                     if this.take_trigger_custom_urls(id) {
                                         this.run_custom_url_sweep(
                                             CustomUrlSweep::NodeTriggered { node_id: id },
@@ -813,7 +846,7 @@ impl AliveDialerSet {
                             });
                         }
                     }
-                    _ = this.score_wake.notified() => { this.run_health_check_cycle_concurrent(timeout,concurrency).await; }
+                    _ = this.score_wake.notified() => { this.run_cycle(timeout, concurrency, true).await; }
                     _ = ticker.tick() => {
                         this.run_health_check_cycle_concurrent(timeout, concurrency).await;
                     }
@@ -828,19 +861,31 @@ impl AliveDialerSet {
 
 #[derive(Clone, Copy)]
 enum CustomUrlSweep<'a> {
-    FullCycle { concurrency: usize },
-    RecoveryOnly { concurrency: usize },
-    NodeTriggered { node_id: Uuid },
-    GroupWoken { group: &'a str },
+    FullCycle {
+        concurrency: usize,
+        score_only: bool,
+    },
+    RecoveryOnly {
+        concurrency: usize,
+    },
+    NodeTriggered {
+        node_id: Uuid,
+    },
+    GroupWoken {
+        group: &'a str,
+    },
 }
 
 impl CustomUrlSweep<'_> {
     const fn concurrency(self) -> Option<usize> {
         match self {
-            Self::FullCycle { concurrency } | Self::RecoveryOnly { concurrency } => {
+            Self::FullCycle { concurrency, .. } | Self::RecoveryOnly { concurrency } => {
                 Some(concurrency)
             }
             Self::NodeTriggered { .. } | Self::GroupWoken { .. } => None,
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

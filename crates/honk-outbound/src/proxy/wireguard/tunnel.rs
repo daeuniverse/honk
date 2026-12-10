@@ -732,6 +732,7 @@ impl Inner {
         // Sessions age out silently (180 s without traffic); the next `ready` must handshake again.
         if self.established && !self.fresh_session() {
             self.established = false;
+            self.first_handshake = false;
             self.handshake_at = None;
             shared.state.send_replace(State::Connecting);
         }
@@ -770,6 +771,7 @@ impl Inner {
                     pump.fatal = Some("WireGuard session expired without a new handshake");
                 } else if self.established {
                     self.established = false;
+                    self.first_handshake = false;
                     self.handshake_at = None;
                     shared.state.send_replace(State::Connecting);
                 }
@@ -1019,12 +1021,9 @@ impl Tunnel {
     /// share one node-failure episode.
     pub(crate) async fn ready(&self, timeout: Duration) -> Result<(), Gone> {
         let mut state = self.0.state.subscribe();
-        let (peer, first) = self.0.with(|inner| {
+        let (peer, cold_wait) = self.0.with(|inner| {
             inner.request_handshake();
-            (
-                inner.endpoint,
-                std::mem::take(&mut inner.first_handshake) && !inner.established,
-            )
+            (inner.endpoint, !inner.established)
         });
         let observer = crate::runtime::flow_observation::current();
         if let Some(observer) = &observer
@@ -1042,6 +1041,10 @@ impl Tunnel {
         .await;
         match settled {
             Ok(Ok(State::Established)) => {
+                let first = cold_wait
+                    && self
+                        .0
+                        .with(|inner| std::mem::take(&mut inner.first_handshake));
                 if let Some(observer) = observer {
                     let authenticated = self.endpoint();
                     if authenticated != peer {

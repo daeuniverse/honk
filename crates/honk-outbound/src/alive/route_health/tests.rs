@@ -67,6 +67,54 @@ fn fail_prefix(manager: &GroupManager, root: &str, target: &OwnedTarget, family:
     }
 }
 
+#[tokio::test]
+async fn pressure_cycle_leaves_routed_recovery_ticket_available() {
+    use crate::alive::{ProbeCancellation, ProbeMeasurement, RouteHttpProber};
+    struct Routes;
+    #[async_trait::async_trait]
+    impl RouteHttpProber for Routes {
+        async fn probe_route_http(
+            &self,
+            _: &AliveDialerSet,
+            _: &RouteProbeTicket,
+            _: tokio::time::Instant,
+            _: &ProbeCancellation,
+        ) -> anyhow::Result<Option<ProbeMeasurement>> {
+            panic!("Score pressure consumed the TCP ticket")
+        }
+        async fn probe_route_udp(
+            &self,
+            _: &AliveDialerSet,
+            _: &RouteProbeTicket,
+            _: tokio::time::Instant,
+            _: ProbeCancellation,
+        ) -> anyhow::Result<()> {
+            panic!("unexpected UDP ticket")
+        }
+    }
+    let alive = Arc::new(AliveDialerSet::new());
+    let nodes = nodes();
+    let mut g = group("A", &nodes[0]);
+    g.check_url = Some("http://probe.example/ready,127.0.0.1".into());
+    let gm = manager(&alive, &[g], &nodes);
+    gm.publish_route_health();
+    let target = pick(&gm, "A");
+    fail_prefix(&gm, "A", &target, V4);
+    alive.set_route_http_probe(Arc::new(Routes));
+    alive.run_cycle(Duration::from_secs(1), 1, true).await;
+    let ticket = alive
+        .take_route_probe()
+        .expect("Score pressure must leave the due ticket unclaimed");
+    assert_eq!(ticket.target(), target.key());
+    alive.set_resolver(Arc::new(|_, _| {
+        Box::pin(async { Err(crate::proxy::TunnelUnsupported("route lookup").into()) })
+    }));
+    assert_eq!(
+        crate::fault::local_refusal(alive.route_probe_addrs(&ticket).await.unwrap_err().as_ref()),
+        Some(crate::fault::LocalRefusal::Capability)
+    );
+}
+
 #[test]
 fn ordered_prefix_threshold_shared_episode_and_traffic_aba() {
     let alive = Arc::new(AliveDialerSet::new());

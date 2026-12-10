@@ -225,7 +225,7 @@ impl GroupManager {
         effects: SelectionEffects,
     ) -> Option<&'a Node> {
         self.pick_candidate_for_entry(
-            &entry.group,
+            (&entry.group, &entry.group.name),
             Some(&entry.idle_activity),
             &ScoreSelectionContext::aggregate(
                 SelectionNetwork::from_probe_domain(domain),

@@ -191,11 +191,12 @@ impl<'a> GroupMember<'a> {
 #[derive(Debug, Clone)]
 struct Candidate<'a> {
     trace_row: Option<u8>,
+    child_trace: (std::ops::Range<u8>, bool),
     /// `None` is a direct member; a subgroup may resolve to the same physical leaf.
     via: Option<&'a Group>,
     /// Leaf node that would actually be dialed.
     node: &'a Node,
-    attribution: Vec<(&'a str, bool)>,
+    attribution: Vec<(&'a str, bool, bool)>,
     selection_chain: Vec<&'a str>,
     /// Whether a group on `selection_chain` has an exit. Without one the
     /// candidate dials its leaf, and no exit check has to look it up.
@@ -208,6 +209,8 @@ struct ScoreView<'a, 'node> {
     origins: &'a [Candidate<'node>],
     health_filtered: Option<&'a UniqueCandidateIds>,
     withdrawn: &'a [&'a str],
+    tcp_fallback: score::selection::TcpFallbackMode,
+    retry: bool,
 }
 
 impl<'a> Candidate<'a> {
@@ -726,8 +729,8 @@ impl GroupManager {
                 )
             });
         }
-        let candidates = self.filter_alive_candidates(
-            candidates,
+        let len = self.filter_alive_candidates(
+            &mut candidates,
             ProbeDomain::DataUdp,
             ipver,
             group,
@@ -737,6 +740,7 @@ impl GroupManager {
                 ..Default::default()
             },
         );
+        candidates.truncate(len);
         if candidates.is_empty() {
             return match self.final_member(group) {
                 Some(GroupMember::Node(node)) => {

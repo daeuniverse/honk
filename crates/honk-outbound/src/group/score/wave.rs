@@ -36,13 +36,12 @@ type Cohorts = HashMap<TargetKey, HashMap<Uuid, Option<Duration>>>;
 pub(crate) struct Wave {
     owner: Option<Arc<ScoreAuthority>>,
     opened: Instant,
-    deadline: Instant,
     subscriptions: Vec<Subscriber>,
     ordinary: HashSet<Uuid>,
     all: HashSet<Uuid>,
     demand: [HashSet<Uuid>; 2],
     recovery: HashSet<Uuid>,
-    readings: Mutex<Cohorts>,
+    readings: Mutex<Option<Cohorts>>,
     http: crate::alive::ProbeCache<HttpKey, HttpProbeOutcome>,
 }
 #[derive(Clone, Eq, PartialEq, Hash)]
@@ -94,23 +93,16 @@ impl GroupManager {
     }
 }
 impl Schedule {
-    pub(crate) fn open(
-        &self,
-        now: Instant,
-        timeout: Duration,
-        regular: bool,
-        idle: impl Fn(&str) -> bool,
-    ) -> Wave {
+    pub(crate) fn open(&self, now: Instant, regular: bool, idle: impl Fn(&str) -> bool) -> Wave {
         let mut w = Wave {
             owner: self.owner.clone(),
             opened: now,
-            deadline: now + timeout,
             subscriptions: Vec::new(),
             ordinary: self.ordinary.clone(),
             all: HashSet::new(),
             demand: Default::default(),
             recovery: HashSet::new(),
-            readings: Default::default(),
+            readings: Mutex::new(Some(Default::default())),
             http: Default::default(),
         };
         for p in &self.pools {
@@ -193,17 +185,20 @@ impl Schedule {
 }
 impl Wave {
     pub(crate) fn wants(&self, id: Uuid, net: SelectionNetwork) -> bool {
-        !self.all.contains(&id)
-            || self.ordinary.contains(&id)
-            || self.demand[net.slot()].contains(&id)
+        !self.all.contains(&id) || self.ordinary.contains(&id) || self.demands(id, net)
     }
     pub(crate) fn custom(&self, group: &str, id: Uuid) -> bool {
-        !self.all.contains(&id)
-            || self.ordinary.contains(&id)
-            || self
-                .subscriptions
-                .iter()
-                .any(|s| s.group == group && (s.hot.contains(&id) || s.extra.contains(&id)))
+        !self.all.contains(&id) || self.ordinary.contains(&id) || self.demands_custom(group, id)
+    }
+
+    pub(crate) fn demands(&self, id: Uuid, net: SelectionNetwork) -> bool {
+        self.demand[net.slot()].contains(&id)
+    }
+
+    pub(crate) fn demands_custom(&self, group: &str, id: Uuid) -> bool {
+        self.subscriptions
+            .iter()
+            .any(|s| s.group == group && (s.hot.contains(&id) || s.extra.contains(&id)))
     }
     pub(crate) fn recovering(&self, id: Uuid) -> bool {
         self.recovery.contains(&id)
@@ -220,30 +215,29 @@ impl Wave {
         let owner = &manager.score_authority;
         if started < self.opened
             || ended < started
-            || ended > self.deadline
             || self.owner.as_ref().is_none_or(|o| !Arc::ptr_eq(o, owner))
             || !owner.0.load(Ordering::Acquire)
         {
             return;
         }
+        let mut guard = self.readings.lock();
+        let Some(readings) = guard.as_mut() else {
+            return;
+        };
         let key = TargetKey {
             domain,
             addr,
             authority: Arc::from(authority),
             method: Arc::from(method),
         };
-        self.readings
-            .lock()
-            .entry(key)
-            .or_default()
-            .entry(node)
-            .or_insert(rtt);
+        readings.entry(key).or_default().entry(node).or_insert(rtt);
     }
     pub(crate) fn publish(&self, default: &str, now: Instant) {
         let Some(owner) = &self.owner else { return };
-        let mut readings: Vec<_> = std::mem::take(&mut *self.readings.lock())
-            .into_iter()
-            .collect();
+        let Some(readings) = self.readings.lock().take() else {
+            return;
+        };
+        let mut readings: Vec<_> = readings.into_iter().collect();
         readings.sort_unstable_by(|(a, _), (b, _)| a.order().cmp(&b.order()));
         for sub in &self.subscriptions {
             let mut s = sub.shard.lock();
@@ -349,13 +343,14 @@ impl AliveDialerSet {
     pub fn wake_score_wave(&self) {
         self.score_wake.notify_one();
     }
-    pub(crate) fn open_score_wave(&self, regular: bool, timeout: Duration) -> Arc<Wave> {
+    pub(crate) fn open_score_wave(&self, regular: bool) -> Arc<Wave> {
         Arc::new(
             self.score_schedule
                 .read()
-                .open(Instant::now(), timeout, regular, |group| {
-                    self.is_group_idle(group)
-                }),
+                .open(Instant::now(), regular, |group| self.is_group_idle(group)),
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

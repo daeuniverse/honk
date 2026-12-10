@@ -195,5 +195,44 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
         .unwrap(),
         0,
     );
+    let mut registry = ProxyRegistry::new();
+    registry.register(honk_outbound::proxy::ProtocolEntry::new(
+        alternate.protocol(),
+        Arc::new(honk_outbound::proxy::socks5::Socks5Handler::new()),
+    ));
+    handle.proxy_registry = Arc::new(registry);
+    let tcp = tokio::net::TcpStream::connect(server).await.unwrap();
+    let (_peer, _) = listener.accept().await.unwrap();
+    handle
+        .connection_pool
+        .deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key,
+            crate::proxy::ProxyStream::new(Box::new(tcp), target, None),
+        )
+        .await;
+    let rows = nodes.map(|n| ResolvedCandidate::unscored(OwnedTarget::node(n)));
+    let winner = handle
+        .race_candidates(
+            &rows,
+            target,
+            None,
+            "proxy",
+            crate::stats::OutboundKind::Group,
+            None,
+            Duration::from_millis(100),
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            &generation,
+            &manager,
+            IpVersion::V4,
+            Default::default(),
+            true,
+            &ConnectionObservation::default(),
+        )
+        .await
+        .unwrap()
+        .expect("a missing handler must not veto the sibling");
+    assert_eq!(winner.index, 1);
+    drop(winner);
     generation.shutdown().await;
 }

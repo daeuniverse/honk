@@ -35,6 +35,16 @@ enum CommittedEndpointTransport {
 mod dial;
 use dial::{PreparedEndpoint, PreparedEndpointTransport};
 
+fn initializer_failure(error: Option<&anyhow::Error>) -> UdpTerminal {
+    match error {
+        None => UdpTerminal::InitializerCancelled,
+        Some(error) if honk_outbound::fault::is_local_refusal(error.as_ref()) => {
+            UdpTerminal::LocalRefusal
+        }
+        Some(_) => UdpTerminal::SetupFailed,
+    }
+}
+
 impl ControlPlaneHandle {
     pub(in crate::control) async fn serve_udp_connection(
         &self,
@@ -105,13 +115,7 @@ impl ControlPlaneHandle {
                 });
             }
             if let Some(terminal) = &native_terminal {
-                terminal.outcome(match &error {
-                    None => UdpTerminal::InitializerCancelled,
-                    Some(error) if honk_outbound::proxy::is_packet_rejection(error) => {
-                        UdpTerminal::LocalRefusal
-                    }
-                    Some(_) => UdpTerminal::SetupFailed,
-                });
+                terminal.outcome(initializer_failure(error.as_ref()));
             }
             error.map_or(Ok(()), Err)
         };

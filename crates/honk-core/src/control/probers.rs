@@ -2,16 +2,11 @@ use super::*;
 use honk_outbound::alive::{
     HealthMeasurement, HealthObservation, ProbeMeasurement, UdpProbeDomains,
 };
+use honk_outbound::fault::is_local_refusal;
 use honk_outbound::group::ScoreTarget;
 use honk_outbound::proxy::PacketOutbound as _;
 
 pub(super) mod http;
-
-fn udp_probe_local_refusal(error: &anyhow::Error) -> bool {
-    use honk_outbound::proxy::{DialFailureScope, dial_failure_scope};
-
-    dial_failure_scope(error.as_ref()) == DialFailureScope::LocalRejection
-}
 
 fn target_family(addr: SocketAddr) -> IpVersion {
     if addr.is_ipv6() {
@@ -378,7 +373,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                             return UdpSample::new(None, None);
                         };
                         drop(io);
-                        if !matches!(&result, Ok(Err(error)) if udp_probe_local_refusal(error)) {
+                        if !matches!(&result, Ok(Err(error)) if is_local_refusal(error.as_ref())) {
                             let sample =
                                 result.as_ref().ok().and_then(|result| result.as_ref().ok());
                             observation = Some(HealthObservation::probe(
@@ -404,12 +399,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                                     .map(|_| start.elapsed())
                                     .map_err(|e| e.context("UDP probe failed"))
                             });
-                        let result = (!result.as_ref().is_err_and(|e| {
-                            udp_probe_local_refusal(e)
-                                && !honk_outbound::proxy::is_packet_rejection(e)
-                        }))
-                        .then_some(result);
-                        UdpSample::new(result, observation.map(|o| (o, start)))
+                        UdpSample::new(Some(result), observation.map(|o| (o, start)))
                     })
                     .await;
                 if let Some((o, at)) = sample.observation {
@@ -561,7 +551,7 @@ async fn quic_data_probe(
         Err(error) => Err(error),
     };
     drop(io);
-    if !matches!(&result, Err(error) if udp_probe_local_refusal(error)) {
+    if !matches!(&result, Err(error) if is_local_refusal(error.as_ref())) {
         let sample = result.as_ref().ok().map(|(sample, _)| sample);
         *observation = Some((
             HealthObservation::probe(
@@ -574,11 +564,7 @@ async fn quic_data_probe(
             start,
         ));
     }
-    let result = result.map(|(sample, dial_elapsed)| dial_elapsed + sample.latency);
-    (!result.as_ref().is_err_and(|e| {
-        udp_probe_local_refusal(e) && !honk_outbound::proxy::is_packet_rejection(e)
-    }))
-    .then_some(result)
+    Some(result.map(|(sample, dial_elapsed)| dial_elapsed + sample.latency))
 }
 
 /// Resolve the UDP health check target from `global.udp_check_dns`
@@ -601,7 +587,7 @@ pub(super) async fn resolve_udp_check_target(
         let addrs = match resolver {
             Some(resolve) => match resolve(host.to_string(), port).await {
                 Ok(addrs) => addrs,
-                Err(error) if honk_outbound::proxy::is_packet_rejection(&error) => {
+                Err(error) if is_local_refusal(error.as_ref()) => {
                     return Err(error);
                 }
                 Err(_) => Vec::new(),
@@ -658,7 +644,7 @@ async fn resolve_quic_score_target(
         match resolver {
             Some(resolve) => match resolve(host.clone(), port).await {
                 Ok(addrs) => addrs,
-                Err(error) if honk_outbound::proxy::is_packet_rejection(&error) => {
+                Err(error) if is_local_refusal(error.as_ref()) => {
                     return Err(error);
                 }
                 Err(_) => {

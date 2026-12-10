@@ -224,13 +224,15 @@ impl RegisteredProtocol {
     ) -> BoxFuture<'a, anyhow::Result<Arc<dyn MultiTargetTransport>>> {
         if matches!(self, Self::Trojan) {
             return Box::pin(async move {
-                Ok(super::trojan::TrojanHandler::open_udp_over(
-                    &runtime.node,
-                    carrier,
-                    target,
-                    domain,
-                    options,
-                    Some(exit),
+                Ok(crate::runtime::flow_observation::without_target_milestones(
+                    super::trojan::TrojanHandler::open_udp_over(
+                        &runtime.node,
+                        carrier,
+                        target,
+                        domain,
+                        options,
+                        Some(exit),
+                    ),
                 )
                 .await? as Arc<dyn MultiTargetTransport>)
             });

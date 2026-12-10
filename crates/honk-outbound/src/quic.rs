@@ -65,9 +65,7 @@ impl DatagramFrames {
         observer: Option<&'a crate::runtime::flow_observation::FlowObserver>,
         mut current: crate::proxy::PacketAuthority<'a>,
     ) -> crate::proxy::SendUdpFuture<'a> {
-        use crate::proxy::{PacketOperation, SendUdpFuture};
-        let single = matches!(self, Self::One(_));
-        let op = PacketOperation::new(async move {
+        crate::proxy::SendUdpFuture::stateful(async move {
             let mut tail = self.as_mut_slice();
             while !tail.is_empty() {
                 let n = crate::proxy::while_current(current.take(), async {
@@ -86,12 +84,7 @@ impl DatagramFrames {
                     .milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);
             }
             Ok(())
-        });
-        if single {
-            SendUdpFuture::QuicAtomic(op)
-        } else {
-            SendUdpFuture::Stateful(op)
-        }
+        })
     }
 }
 

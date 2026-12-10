@@ -7,6 +7,7 @@ use crate::control::packet_endpoint::run_until_auxiliary_pause;
 use crate::control::reload::{ResolvedCandidate, ResolvedScorePlan};
 use crate::control::*;
 use crate::group::{OwnedTarget, SelectionNetwork, SelectionPlanMode};
+use honk_outbound::fault::{FaultOrigin, FaultPhase, HealthEffect};
 
 use futures::{
     FutureExt,
@@ -92,6 +93,25 @@ enum RelayCompletion {
 }
 
 impl RelayCompletion {
+    fn bare_failure(&self, shutting_down: bool, had_reply: bool) -> Option<HealthEffect> {
+        if shutting_down {
+            return None;
+        }
+        let origin = match self {
+            Self::PrefixFailed(error) => {
+                FaultOrigin::from_cause(error, FaultPhase::PostSetupNoReply)
+            }
+            Self::Relayed(Err(error)) if !error.is::<relay::ClientIoError>() => {
+                FaultOrigin::from_error(error, FaultPhase::after_setup(had_reply))
+            }
+            _ => return None,
+        };
+        match origin {
+            FaultOrigin::NodeFault { episode } => Some(HealthEffect::TrafficFailure { episode }),
+            _ => None,
+        }
+    }
+
     fn terminal(&self) -> TcpTerminal {
         match self {
             Self::Closed => TcpTerminal::IntentionalRetirement,
@@ -985,7 +1005,6 @@ impl ControlPlaneHandle {
                     && target.node.id != honk_config::config::DIRECT_NODE_ID
                     && target.node.id != honk_config::config::BLOCK_NODE_ID)
                     .then_some(target.node.id);
-                let bare_health = bare_health_owner.map(|id| (id, Arc::clone(&conn_download)));
                 let mut conn_progress = relay::RelayProgress {
                     upload: conn_upload,
                     download: conn_download,
@@ -1133,8 +1152,9 @@ impl ControlPlaneHandle {
                 }
                 terminal = Some(relay_result.terminal());
                 let relay_succeeded = matches!(&relay_result, RelayCompletion::Relayed(Ok(_)));
-                if let Some((owner, download)) = bare_health
-                    && download.load(std::sync::atomic::Ordering::Relaxed) > 0
+                let had_reply = download.load(std::sync::atomic::Ordering::Relaxed) != 0;
+                if let Some(owner) = bare_health_owner
+                    && had_reply
                 {
                     self.alive_set.apply_signal(
                         honk_outbound::alive::HealthSignal::TrafficSuccess(
@@ -1142,6 +1162,17 @@ impl ControlPlaneHandle {
                             ProbeDomain::Tcp,
                             health_ipver,
                         ),
+                    );
+                }
+                if let Some(owner) = bare_health_owner
+                    && let Some(effect) =
+                        relay_result.bare_failure(runtime_generation.is_shutdown(), had_reply)
+                {
+                    self.alive_set.apply_bare_health_effect(
+                        owner,
+                        ProbeDomain::Tcp,
+                        health_ipver,
+                        effect,
                     );
                 }
                 match relay_result {
@@ -1205,7 +1236,7 @@ impl ControlPlaneHandle {
                         if should_record_outbound_relay_error(
                             &e,
                             runtime_generation.is_shutdown(),
-                            download.load(std::sync::atomic::Ordering::Relaxed) != 0,
+                            had_reply,
                         ) {
                             self.stats.record_error(&outbound_name, outbound_kind);
                         }
@@ -1387,3 +1418,39 @@ mod native_accounting_tests;
 #[cfg(test)]
 #[path = "tcp_packet_tests.rs"]
 mod packet_tests;
+
+#[cfg(test)]
+mod bare_health_tests {
+    use super::*;
+
+    #[test]
+    fn only_attributed_upstream_errors_charge_the_bare_tcp_owner() {
+        let shared = honk_outbound::SharedError::fanout(
+            honk_outbound::proxy::NodeFailure(anyhow::anyhow!("carrier lost")).into(),
+        );
+        let prefix = RelayCompletion::PrefixFailed(io::Error::other(shared.clone()));
+        let relay =
+            RelayCompletion::Relayed(Err(anyhow::Error::new(shared.clone()).context("relay")));
+        let client =
+            RelayCompletion::Relayed(Err(anyhow::Error::new(shared).context(relay::ClientIoError)));
+        let effect = prefix.bare_failure(false, false);
+        assert!(matches!(
+            effect,
+            Some(HealthEffect::TrafficFailure { episode: Some(_) })
+        ));
+        for replied in [false, true] {
+            assert_eq!(relay.bare_failure(false, replied), effect);
+            assert_eq!(client.bare_failure(false, replied), None);
+            for completion in [&prefix, &relay] {
+                assert_eq!(completion.bare_failure(true, replied), None);
+            }
+            let timeout = io::ErrorKind::TimedOut;
+            for completion in [
+                RelayCompletion::PrefixFailed(timeout.into()),
+                RelayCompletion::Relayed(Err(io::Error::from(timeout).into())),
+            ] {
+                assert_eq!(completion.bare_failure(false, replied), None);
+            }
+        }
+    }
+}

@@ -533,7 +533,10 @@ impl VLessHandler {
                             move || Self::prepare_h2_session(dial_runtime, timeout),
                             move |session, permit| async move {
                                 let transport: Arc<dyn MultiTargetTransport> =
-                                    session.open_packet(permit, target, domain).await?;
+                                    crate::runtime::flow_observation::without_target_milestones(
+                                        session.open_packet(permit, target, domain),
+                                    )
+                                    .await?;
                                 Ok(transport)
                             },
                             "VLESS H2 pool retired during source preparation",

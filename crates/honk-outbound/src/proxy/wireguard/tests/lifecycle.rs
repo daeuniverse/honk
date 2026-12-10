@@ -142,7 +142,17 @@ async fn warming_completes_the_handshake_and_release_keeps_live_flows() {
     assert_eq!(runtime.warm_counts().clients, Some(1));
     assert!(runtime.is_warm_or_stateless_for(crate::proxy::WarmRequirement::Session));
 
-    let mut stream = dial(&generation, &fixture.node, ECHO).await.unwrap();
+    let mut stream = observer
+        .scope(dial(&generation, &fixture.node, ECHO))
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::proxy::request_observation_support::milestones(
+            &events.lock(),
+            crate::runtime::flow_observation::Milestone::TransportReady
+        ),
+        0
+    );
     runtime.release_warm(WarmRetention::Selector).await;
     assert_eq!(runtime.warm_counts().clients, Some(0), "slot released");
     assert!(!runtime.is_warm_or_stateless_for(crate::proxy::WarmRequirement::Session));
@@ -347,6 +357,44 @@ async fn one_waiters_timeout_leaves_the_handshake_to_longer_waiters() {
         "the patient waiter completes the handshake"
     );
     assert!(tunnel.is_established());
+}
+
+#[tokio::test]
+async fn cold_ready_belongs_to_the_surviving_waiter_not_a_warm_arrival() {
+    use crate::proxy::request_observation_support::{milestones, observed};
+    use crate::runtime::flow_observation::Milestone::TransportReady;
+    for survivor in [false, true] {
+        let fixture = Fixture::new().await;
+        fixture.peer.control.mute.store(true, Ordering::Relaxed);
+        let tunnel = acquire(TunnelConfig::from_node(&fixture.node).unwrap())
+            .await
+            .unwrap();
+        let (cancelled, _) = observed();
+        let mut first = Box::pin(cancelled.scope(tunnel.ready(TIMEOUT)));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        drop(first);
+        let (cold, cold_events) = observed();
+        let mut waiting = Box::pin(cold.scope(tunnel.ready(TIMEOUT)));
+        if survivor {
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+        }
+        fixture.peer.control.mute.store(false, Ordering::Relaxed);
+        wait_until("background establishment", || tunnel.is_established()).await;
+        let (warm, warm_events) = observed();
+        assert!(warm.scope(tunnel.ready(TIMEOUT)).await.is_ok());
+        assert_eq!(milestones(&warm_events.lock(), TransportReady), 0);
+        assert!(waiting.await.is_ok());
+        assert_eq!(
+            milestones(&cold_events.lock(), TransportReady),
+            usize::from(survivor)
+        );
+        if !survivor {
+            tunnel.set_session_lifetime(Duration::from_millis(300));
+            wait_until("aged background handshake", || !tunnel.is_established()).await;
+            assert!(warm.scope(tunnel.ready(TIMEOUT)).await.is_ok());
+            assert_eq!(milestones(&warm_events.lock(), TransportReady), 0);
+        }
+    }
 }
 
 #[tokio::test]

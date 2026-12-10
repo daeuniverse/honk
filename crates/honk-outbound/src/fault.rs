@@ -100,6 +100,10 @@ pub fn local_refusal(error: &(dyn Error + 'static)) -> Option<LocalRefusal> {
     None
 }
 
+pub fn is_local_refusal(error: &(dyn Error + 'static)) -> bool {
+    local_refusal(error).is_some()
+}
+
 impl FaultOrigin {
     /// Classify an `anyhow::Error` using only typed causes plus the caller's phase.
     pub fn from_error(error: &anyhow::Error, phase: FaultPhase) -> Self {

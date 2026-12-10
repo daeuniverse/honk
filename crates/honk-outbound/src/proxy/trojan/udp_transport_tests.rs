@@ -672,12 +672,27 @@ async fn plain_tcp_association_serves_every_destination() {
         ..Default::default()
     };
     node.tls_mut().unwrap().enabled = false;
-    let (transport, preparation) =
-        TrojanHandler::open_udp_stream(&node, None, first, None, std::time::Duration::from_secs(3))
-            .await
-            .unwrap();
-    preparation.commit().unwrap();
-    let transport: Arc<dyn MultiTargetTransport> = transport;
+    node.id = node.derive_id();
+    let runtime = crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
+    let (opener, events) = crate::proxy::request_observation_support::observed();
+    let prepared = opener
+        .scope(TrojanHandler::prepare_udp_source(
+            &runtime,
+            first,
+            None,
+            std::time::Duration::from_secs(3),
+        ))
+        .await
+        .unwrap();
+    let transport = prepared.commit().await.unwrap();
+    assert_eq!(
+        crate::proxy::request_observation_support::milestones(
+            &events.lock(),
+            crate::runtime::flow_observation::Milestone::TargetRequestSent
+        ),
+        0,
+        "shared association is not an opener request"
+    );
     transport
         .send_to_checked(first, None, b"one", None, &|| true)
         .await
@@ -719,8 +734,9 @@ async fn tunneled_associate_carries_every_destination_on_the_carrier() {
     let runtime = crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
     let (carrier, mut server) = tokio::io::duplex(4096);
     let handler = crate::proxy::RegisteredProtocol::Trojan;
-    let transport = handler
-        .prepare_chain_source(
+    let (opener, events) = crate::proxy::request_observation_support::observed();
+    let transport = opener
+        .scope(handler.prepare_chain_source(
             runtime,
             Box::new(carrier),
             first,
@@ -730,9 +746,35 @@ async fn tunneled_associate_carries_every_destination_on_the_carrier() {
                 index: 1,
                 tls_handoff: false,
             },
-        )
+        ))
         .await
         .unwrap();
+    assert_eq!(
+        crate::proxy::request_observation_support::milestones(
+            &events.lock(),
+            crate::runtime::flow_observation::Milestone::TargetRequestSent
+        ),
+        0
+    );
+    let (carrier, _peer) = tokio::io::duplex(4096);
+    let runtime = crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
+    let _standalone = opener
+        .scope(TrojanHandler::new().prepare_shared_source_over(
+            runtime,
+            Box::new(carrier),
+            first,
+            None,
+            TunnelDialOptions::new(std::time::Duration::from_secs(3)),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::proxy::request_observation_support::milestones(
+            &events.lock(),
+            crate::runtime::flow_observation::Milestone::TargetRequestSent
+        ),
+        0
+    );
 
     // hex(sha224("tunnel-secret")) | CRLF | UDP ASSOCIATE | first | CRLF.
     let mut expected = b"e18a99df762a533a40db57010c34dde76778a0ca43091577bf581b2b\r\n\x03".to_vec();

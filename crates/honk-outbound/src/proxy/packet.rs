@@ -71,6 +71,10 @@ impl<'a> PacketSend<'a> {
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stateful sends must remain allocation-free across Pending"
+)]
 pub enum SendUdpFuture<'a> {
     Atomic(
         &'a dyn AtomicDatagrams,
@@ -79,7 +83,6 @@ pub enum SendUdpFuture<'a> {
         PacketSend<'a>,
     ),
     Stateful(PacketOperation<'a, io::Result<()>>),
-    QuicAtomic(PacketOperation<'a, io::Result<()>>),
     Rejected(super::PacketRejection),
 }
 
@@ -95,7 +98,7 @@ impl Future for SendUdpFuture<'_> {
         use std::task::{Poll, ready};
         // SAFETY: inline operations stay pinned in their variant; no arm is moved or replaced.
         match unsafe { self.get_unchecked_mut() } {
-            Self::QuicAtomic(op) | Self::Stateful(op) => unsafe { Pin::new_unchecked(op) }.poll(cx),
+            Self::Stateful(op) => unsafe { Pin::new_unchecked(op) }.poll(cx),
             Self::Rejected(reason) => Poll::Ready(Err((*reason).into())),
             Self::Atomic(io, target, domain, send) => {
                 if send.current.is_some_and(|authority| !authority()) {

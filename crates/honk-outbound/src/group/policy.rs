@@ -4,6 +4,7 @@
 //! Fallback first-alive pinning, plus the latency ranking they share.
 
 use super::*;
+use score::selection::TcpFallbackMode;
 use std::sync::atomic::Ordering;
 
 impl GroupManager {
@@ -147,7 +148,7 @@ impl GroupManager {
     pub(super) fn pick_score<'a>(
         &self,
         view: ScoreView<'_, 'a>,
-        group: &Group,
+        group: &'a Group,
         context: &ScoreSelectionContext,
         (effects, trace): (SelectionEffects, Option<&mut GroupTrace>),
     ) -> Option<Candidate<'a>> {
@@ -156,13 +157,14 @@ impl GroupManager {
     pub(super) fn pick_packet_score<'a>(
         &self,
         candidates: &[Candidate<'a>],
-        group: &Group,
+        group: &'a Group,
         context: &ScoreSelectionContext,
         bootstrap: Option<(ScoreSelectionContext, Vec<Candidate<'a>>)>,
         (commit, trace): (bool, Option<&mut GroupTrace>),
     ) -> Option<Candidate<'a>> {
         let view = ScoreView {
             origins: bootstrap.as_ref().map_or(candidates, |(_, rows)| rows),
+            tcp_fallback: TcpFallbackMode::NoFallback,
             ..Default::default()
         };
         self.choose_hot(
@@ -182,7 +184,7 @@ impl GroupManager {
         &self,
         rows: &[Candidate<'a>],
         view: ScoreView<'_, 'a>,
-        group: &Group,
+        group: &'a Group,
         context: &ScoreSelectionContext,
         effects: SelectionEffects,
         trace: Option<&mut GroupTrace>,
@@ -193,17 +195,11 @@ impl GroupManager {
             return None;
         }
         let now = Instant::now();
-        let mut slots = if effects.prepares_score() || shard.hot.is_empty() {
+        let slots = if effects.prepares_score() || shard.hot.is_empty() {
             shard.pool(view.origins, view.withdrawn, view.health_filtered)
         } else {
             Cow::Borrowed(shard.hot.as_slice())
         };
-        if effects.applies()
-            && let Cow::Owned(owned) = slots
-        {
-            shard.install(owned, now);
-            slots = Cow::Borrowed(&shard.hot);
-        }
         let mut keys = [uuid::Uuid::nil(); score::HOT_MAX];
         let mut len = 0;
         for s in slots
@@ -213,7 +209,27 @@ impl GroupManager {
             keys[len] = s.node;
             len += 1;
         }
-        let id = shard.rank(&keys[..len], context, now);
+        let keys = &keys[..len];
+        if effects.applies()
+            && let Cow::Owned(owned) = slots
+            && (context.network != SelectionNetwork::Tcp
+                || view.tcp_fallback != TcpFallbackMode::Standard
+                || view.retry
+                || keys.iter().any(|id| {
+                    shard
+                        .members
+                        .get(id)
+                        .is_some_and(|m| m.closed() || m.due(now))
+                }))
+        {
+            shard.install(owned, now);
+        }
+        let normal = shard.rank(keys, context, now);
+        let id = normal.or_else(|| {
+            (view.tcp_fallback == TcpFallbackMode::TrippedFallback)
+                .then(|| shard.rank_tripped_tcp_fallback(keys))
+                .flatten()
+        });
         if let Some(d) = trace.and_then(GroupTrace::row) {
             d.previous_leaf_node_id = shard.winner;
             d.metric = Some("score");
@@ -222,16 +238,16 @@ impl GroupManager {
                 let m = shard.members.get(&c.node.id);
                 (
                     c.node.id,
-                    keys[..len].contains(&c.node.id) && m.is_some_and(|m| m.failures < 3),
+                    keys.contains(&c.node.id) && m.is_some_and(|m| m.closed()),
                     m.and_then(|m| m.rtt).map(|r| r.as_secs_f64() * 1000.0),
                 )
             }));
         }
         if effects.applies() {
-            shard.counts.fail_streak_excluded += keys[..len]
-                .iter()
-                .filter(|id| shard.members[id].failures >= 3)
-                .count() as u64;
+            if view.tcp_fallback != TcpFallbackMode::TrippedFallback {
+                shard.counts.fail_streak_excluded +=
+                    keys.iter().filter(|id| !shard.members[id].closed()).count() as u64;
+            }
             if let Some(id) = id {
                 if shard.members[&id].replied {
                     shard.coverage.usable_selections += 1
@@ -241,7 +257,11 @@ impl GroupManager {
             }
         }
         let id = id?;
-        rows.iter().find(|r| r.node.id == id).cloned()
+        let mut candidate = rows.iter().find(|r| r.node.id == id)?.clone();
+        candidate
+            .attribution
+            .insert(0, (group.name.as_str(), true, normal.is_none()));
+        Some(candidate)
     }
 
     /// URLTest policy: lowest-latency alive candidate with tolerance-based

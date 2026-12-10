@@ -94,6 +94,14 @@ use wire::{
     fragment_udp_message, random_padding,
 };
 
+#[cfg(test)]
+pub(crate) fn test_hop_filter(ports: Vec<u16>) -> Box<dyn crate::quic::UdpFilter> {
+    Box::new(Hy2PacketFilter::new(
+        None,
+        Some((ports, Duration::from_secs(60))),
+    ))
+}
+
 /// Auth request: HEADERS frame for `POST https://hysteria/auth`
 /// (`client.go:540-549`, `protocol/http.go:41-45`). The receive limit is
 /// bytes/s; 0 asks the server to use its configured congestion controller.

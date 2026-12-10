@@ -124,7 +124,9 @@ impl AliveDialerSet {
                         }
                     }
                 }
-                Err(error) if crate::proxy::is_packet_rejection(&error) || addrs.is_empty() => {
+                Err(error)
+                    if crate::fault::is_local_refusal(error.as_ref()) || addrs.is_empty() =>
+                {
                     return Err(error);
                 }
                 Err(_) => {}
@@ -189,7 +191,7 @@ impl AliveDialerSet {
                         return Ok(Some(addr));
                     }
                 }
-                Err(error) if crate::proxy::is_packet_rejection(&error) => return Err(error),
+                Err(error) if crate::fault::is_local_refusal(error.as_ref()) => return Err(error),
                 Err(_) => (),
             }
         }
@@ -227,7 +229,7 @@ impl AliveDialerSet {
         }
         let success = match result {
             Some(Ok(Ok(Some(_)))) => Deadline::now() < deadline,
-            Some(Ok(Err(error))) if !crate::proxy::is_packet_rejection(&error) => {
+            Some(Ok(Err(error))) if !crate::fault::is_local_refusal(error.as_ref()) => {
                 tracing::debug!(%error, domain = ?ticket.domain(), family = ?ticket.family(), "Routed recovery probe failed");
                 false
             }
@@ -857,7 +859,7 @@ impl AliveDialerSet {
             result.filter(|result| {
                 !result
                     .as_ref()
-                    .is_err_and(crate::proxy::is_packet_rejection)
+                    .is_err_and(|e| crate::fault::is_local_refusal(e.as_ref()))
             })
         };
         let (dns, data) = (measured(outcome.dns), measured(outcome.data_path));

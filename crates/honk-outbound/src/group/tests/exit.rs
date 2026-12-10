@@ -1605,6 +1605,7 @@ fn udp_filtering_allocates_nothing_without_an_exit_on_the_path() {
     );
     let candidate = |name: &'static str, node| Candidate {
         trace_row: None,
+        child_trace: Default::default(),
         via: None,
         node,
         attribution: Vec::new(),
@@ -1612,7 +1613,7 @@ fn udp_filtering_allocates_nothing_without_an_exit_on_the_path() {
         exit_on_path: false,
         final_owners: Vec::new(),
     };
-    for (group, members, ancestors) in [
+    for (group, mut members, ancestors) in [
         (
             "plain",
             vec![candidate("a", &all[0]), candidate("b", &all[1])],
@@ -1624,7 +1625,7 @@ fn udp_filtering_allocates_nothing_without_an_exit_on_the_path() {
         let count = members.len();
         let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
         let kept = manager.filter_alive_candidates(
-            members,
+            &mut members,
             ProbeDomain::DataUdp,
             IpVersion::V4,
             group,
@@ -1632,7 +1633,7 @@ fn udp_filtering_allocates_nothing_without_an_exit_on_the_path() {
             crate::group::score::selection::ScoreSelectionRules::default(),
         );
         let change = region.change();
-        assert_eq!(kept.len(), count, "{}", group.name);
+        assert_eq!(kept, count, "{}", group.name);
         assert_eq!(
             (change.allocations, change.reallocations),
             (0, 0),

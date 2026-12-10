@@ -191,6 +191,15 @@ async fn read_head(peer: &mut BufReader<TcpStream>) {
     }
 }
 
+fn isolate_clash_delay() -> bool {
+    // Every control plane replaces URLTEST_RESOLVER with a weak reference to its own DNS controller.
+    let thread = std::thread::current();
+    crate::test_support::run_exact_in_child(
+        "HONK_CLASH_DELAY_CHILD",
+        thread.name().expect("named test thread"),
+    )
+}
+
 #[tokio::test]
 async fn clash_node_delay_is_registration_scoped() {
     delay_is_registration_scoped("/proxies/via/delay", "delay").await;
@@ -273,6 +282,9 @@ async fn publish_while_warm_blocked(
 }
 
 async fn delay_is_registration_scoped(path: &'static str, result_name: &'static str) {
+    if isolate_clash_delay() {
+        return;
+    }
     let front = socks5_relay().await;
     let exit = socks5_http_exit().await;
     let replacement = socks5_http_exit().await;
@@ -511,6 +523,9 @@ fn peer_node(name: &str, peer: &Socks5Relay) -> Node {
 
 #[tokio::test]
 async fn clash_node_delay_keeps_only_retained_physical_health() {
+    if isolate_clash_delay() {
+        return;
+    }
     let exit = socks5_http_exit().await;
     let node = peer_node("steady", &exit);
     let id = node.id;
@@ -632,6 +647,9 @@ fn pause_after_publication(
 
 #[tokio::test]
 async fn clash_ungrouped_delay_only_updates_display_history() {
+    if isolate_clash_delay() {
+        return;
+    }
     let exit = socks5_http_exit().await;
     let node = peer_node("measured", &exit);
     let id = node.id;
@@ -718,6 +736,9 @@ async fn clash_ungrouped_delay_only_updates_display_history() {
 
 #[tokio::test]
 async fn clash_ungrouped_delay_survives_publications_that_retain_its_physical_leaf() {
+    if isolate_clash_delay() {
+        return;
+    }
     let exit = socks5_http_exit().await;
     let node = peer_node("measured", &exit);
     let id = node.id;
@@ -805,6 +826,9 @@ async fn clash_ungrouped_delay_survives_publications_that_retain_its_physical_le
 
 #[tokio::test]
 async fn clash_ungrouped_delay_cannot_credit_a_replaced_or_removed_leaf() {
+    if isolate_clash_delay() {
+        return;
+    }
     let exit = socks5_http_exit().await;
     let mut config = urltest_config(vec![Config::builtin_block_node()]);
     config.nodes.push(peer_node("measured", &exit));
@@ -874,6 +898,9 @@ async fn clash_ungrouped_delay_cannot_credit_a_replaced_or_removed_leaf() {
 
 #[tokio::test]
 async fn clash_group_delay_cannot_credit_or_reselect_after_manager_only_rebuild() {
+    if isolate_clash_delay() {
+        return;
+    }
     let old_exit = socks5_http_exit().await;
     let new_exit = socks5_http_exit().await;
     let old = peer_node("old", &old_exit);
@@ -948,6 +975,9 @@ async fn clash_group_delay_cannot_credit_or_reselect_after_manager_only_rebuild(
 
 #[tokio::test]
 async fn clash_unregistered_direct_delay_survives_reload_but_not_registration_aba() {
+    if isolate_clash_delay() {
+        return;
+    }
     let direct = Config::builtin_direct_node();
     let id = direct.id;
     let mut config = urltest_config(vec![Config::builtin_block_node()]);
@@ -1030,6 +1060,9 @@ async fn delay_cannot_select_a_successor(
     old_key: &'static str,
     new_key: &'static str,
 ) {
+    if isolate_clash_delay() {
+        return;
+    }
     let old = socks5_http_exit().await;
     let new = socks5_http_exit().await;
     let old_node = peer_node("old", &old);

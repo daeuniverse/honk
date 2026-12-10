@@ -793,6 +793,77 @@ async fn salamander_wire_uses_hop_port_and_restores_base_peer() {
 }
 
 #[tokio::test]
+async fn direct_receive_checks_hopping_port_before_restoring_the_nominal_peer() {
+    struct Recorded(
+        Box<dyn UdpFilter>,
+        tokio::sync::mpsc::UnboundedSender<Option<SocketAddr>>,
+    );
+    impl UdpFilter for Recorded {
+        fn encode(
+            &mut self,
+            peer: SocketAddr,
+            packet: &[u8],
+            wire: &mut Vec<u8>,
+        ) -> io::Result<SocketAddr> {
+            self.0.encode(peer, packet, wire)
+        }
+        fn decode(&mut self, peer: SocketAddr, wire: &mut [u8]) -> Option<(SocketAddr, usize)> {
+            let marker = wire == b"port-check";
+            let decoded = self.0.decode(peer, wire);
+            if marker {
+                self.1.send(decoded.map(|(from, _)| from)).unwrap();
+            }
+            decoded
+        }
+    }
+    bounded(async {
+        for hopping in [true, false] {
+            let server = Server::new(echo()).await;
+            let nominal = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let base = if hopping {
+                nominal.local_addr().unwrap()
+            } else {
+                server.addr
+            };
+            let socket = Arc::new(direct());
+            let local = socket.local;
+            let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+            let ports = if hopping {
+                vec![server.addr.port()]
+            } else {
+                Vec::new()
+            };
+            let filter = Recorded(crate::proxy::hysteria2::test_hop_filter(ports), send);
+            let io = DriverIo::direct(socket).with_filter(Some(Box::new(filter)));
+            let conn = QuicConnection::connect(
+                Driver::new(
+                    io,
+                    base,
+                    settings("port-check", Default::default()),
+                    Admission::default(),
+                )
+                .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+            let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            other.send_to(b"port-check", local).await.unwrap();
+            assert_eq!(
+                recv.recv().await.unwrap(),
+                (!hopping).then(|| other.local_addr().unwrap())
+            );
+            let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+            tx.write_all(b"allowed").await.unwrap();
+            drop(tx);
+            assert_eq!(rx.read_to_end(16).await.unwrap(), b"allowed");
+            assert!(conn.shutdown(Duration::from_secs(1)).await);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn socket_closed_before_admission_on_normal_exit_and_abort() {
     bounded(async {
         for abort in [false, true] {

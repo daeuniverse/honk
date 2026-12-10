@@ -57,7 +57,44 @@ pub(super) struct GroupTrace {
     rows: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct TraceCheckpoint {
+    pub(super) decisions_len: usize,
+    rows: usize,
+    truncated: bool,
+}
+
 impl GroupTrace {
+    pub(super) fn checkpoint(&self) -> TraceCheckpoint {
+        TraceCheckpoint {
+            decisions_len: self.captured.decisions.len(),
+            rows: self.rows,
+            truncated: self.captured.truncated,
+        }
+    }
+
+    pub(super) fn restore(&mut self, cp: TraceCheckpoint) -> Vec<GroupDecision> {
+        self.rows = cp.rows;
+        self.captured.truncated = cp.truncated;
+        self.captured.decisions.split_off(cp.decisions_len)
+    }
+
+    pub(super) fn replay(&mut self, decisions: &[GroupDecision], truncated: bool) {
+        self.captured.truncated |= truncated;
+        for d in decisions {
+            if self.captured.decisions.len() == 64 {
+                self.captured.truncated = true;
+                break;
+            }
+            let mut d = d.clone();
+            let room = MAX_ROWS - self.rows;
+            self.captured.truncated |= d.candidates.len() > room;
+            d.candidates.truncate(room);
+            self.rows += d.candidates.len();
+            self.captured.decisions.push(d);
+        }
+    }
+
     pub(super) fn decision<T>(
         trace: Option<&mut Self>,
         group: &Group,

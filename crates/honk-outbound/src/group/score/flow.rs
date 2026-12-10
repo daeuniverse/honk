@@ -5,6 +5,7 @@ struct Scope {
     attribution: ScoreAttribution,
     shards: Shards,
     bound: bool,
+    tripped_fallback: bool,
 }
 struct Path {
     scopes: Box<[Scope]>,
@@ -36,13 +37,13 @@ impl std::fmt::Debug for ScoreRoute {
 impl GroupManager {
     pub(in crate::group) fn score_route<'a>(
         &self,
-        groups: impl Iterator<Item = (&'a str, bool)>,
+        groups: impl Iterator<Item = (&'a str, bool, bool)>,
         id: Uuid,
         context: &ScoreSelectionContext,
         original: &mut Option<Arc<AtomicBool>>,
     ) -> Option<ScoreRoute> {
         let scopes: Box<[_]> = groups
-            .filter_map(|(group, bound)| {
+            .filter_map(|(group, bound, tripped_fallback)| {
                 Some(Scope {
                     attribution: ScoreAttribution {
                         group: group.to_owned(),
@@ -50,6 +51,7 @@ impl GroupManager {
                     },
                     shards: self.groups.get(group)?.score.clone()?,
                     bound,
+                    tripped_fallback,
                 })
             })
             .collect();
@@ -75,7 +77,7 @@ impl GroupManager {
             self.groups
                 .values()
                 .filter(|g| g.score.is_some() && self.group_reaches_node(&g.group.name, id))
-                .map(|g| (g.group.name.as_str(), false)),
+                .map(|g| (g.group.name.as_str(), false, false)),
             id,
             &context,
             &mut None,
@@ -87,7 +89,12 @@ impl GroupManager {
         id: Uuid,
         context: ScoreSelectionContext,
     ) -> Option<ScoreRoute> {
-        self.score_route(std::iter::once((group, false)), id, &context, &mut None)
+        self.score_route(
+            std::iter::once((group, false, false)),
+            id,
+            &context,
+            &mut None,
+        )
     }
 }
 impl ScoreRoute {
@@ -130,7 +137,9 @@ impl ScoreRoute {
             if !s.current(&self.path.owner) || scope.bound && !s.contains(node) {
                 return Err(PacketRejection::Cancelled);
             }
-            let (lease, canary) = s.admit(node, now).ok_or(PacketRejection::Cancelled)?;
+            let (lease, canary) = s
+                .admit(node, now, scope.tripped_fallback)
+                .ok_or(PacketRejection::Cancelled)?;
             reservations.0.push(Admitted {
                 shard: shard.clone(),
                 node,
@@ -139,6 +148,7 @@ impl ScoreRoute {
                     shard: shard.clone(),
                     node,
                     id,
+                    epoch: s.lease_epoch,
                 }),
                 canary,
             });
@@ -188,6 +198,7 @@ struct HalfOpenLease {
     shard: Arc<Mutex<Score>>,
     node: Uuid,
     id: u64,
+    epoch: u64,
 }
 impl Drop for HalfOpenLease {
     fn drop(&mut self) {
@@ -237,9 +248,9 @@ impl ScoreFlow {
     }
     pub fn finish(self, outcome: ScoreOutcome, setup: bool, confirmed: bool, now: Instant) {
         self.each(|s, id, scope| {
-            let lease = scope.lease.as_ref().map(|l| l.id);
+            let lease = scope.lease.as_ref().map(|l| (l.id, l.epoch));
             match outcome {
-                ScoreOutcome::Success if confirmed => s.success(id, lease, self.started, now),
+                ScoreOutcome::Success if confirmed => s.success(id, lease, self.started),
                 ScoreOutcome::NodeFailure | ScoreOutcome::SharedNodeFailure(_) => s.hard_failure(
                     id,
                     match outcome {
@@ -248,10 +259,11 @@ impl ScoreFlow {
                     },
                     lease,
                     scope.canary,
+                    self.started,
                     now,
                 ),
                 ScoreOutcome::Timeout | ScoreOutcome::Io(_) | ScoreOutcome::Other if !setup => {
-                    s.hard_failure(id, None, lease, scope.canary, now);
+                    s.hard_failure(id, None, lease, scope.canary, self.started, now);
                 }
                 ScoreOutcome::TargetFailure
                 | ScoreOutcome::Timeout

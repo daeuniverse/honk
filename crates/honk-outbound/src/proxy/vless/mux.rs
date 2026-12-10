@@ -333,7 +333,7 @@ impl MuxResponse {
             error_remaining: None,
             error_message: Vec::new(),
             failed: None,
-            observer: crate::runtime::flow_observation::current(),
+            observer: crate::runtime::flow_observation::target_observer(),
             carrier,
         }
     }

@@ -35,6 +35,29 @@ fn socks5_registry(shared: bool) -> ProxyRegistry {
     registry
 }
 
+#[test]
+fn initializer_preserves_capability_refusal_through_context() {
+    use honk_outbound::{
+        fault::LocalRefusal,
+        proxy::{MissingProtocolHandler, TunnelUnsupported},
+    };
+    for cause in [
+        anyhow::Error::new(LocalRefusal::Capability),
+        TunnelUnsupported("udp").into(),
+        MissingProtocolHandler(NodeProtocol::Socks5).into(),
+    ] {
+        assert!(
+            initializer_failure(Some(&cause.context("initialization failed")))
+                == UdpTerminal::LocalRefusal,
+            "expected local_refusal rather than setup_failed"
+        );
+    }
+    assert!(
+        initializer_failure(Some(&anyhow::anyhow!("ordinary failure"))) == UdpTerminal::SetupFailed
+    );
+    assert!(initializer_failure(None) == UdpTerminal::InitializerCancelled);
+}
+
 #[cfg(not(feature = "legacy-tc"))]
 #[tokio::test]
 async fn staged_lease_without_tc_is_rejected_before_routing() -> anyhow::Result<()> {

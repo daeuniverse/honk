@@ -1,7 +1,7 @@
 use super::*;
 use honk_outbound::alive::{RouteHttpProber, RouteProbeTicket};
 use honk_outbound::group::DialKey;
-use honk_outbound::proxy::{DialRef, is_packet_rejection};
+use honk_outbound::proxy::DialRef;
 use honk_outbound::runtime::OutboundRuntimeRegistry;
 use tokio::time::Instant as Deadline;
 
@@ -136,7 +136,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
             };
             if let Err(error) = warm {
                 close_ephemeral(ephemeral, &cancel).await;
-                if let Some(rejection) = honk_outbound::proxy::packet_rejection(&error) {
+                if let Some(rejection) = honk_outbound::fault::local_refusal(error.as_ref()) {
                     return honk_outbound::alive::HttpProbeResult::LocalRefusal(rejection).into();
                 }
                 return honk_outbound::alive::HttpProbeResult::SetupFailure(format!(
@@ -179,10 +179,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                     Some(rtt),
                 );
             }
-            let observation = if result
-                .as_ref()
-                .is_err_and(honk_outbound::proxy::is_packet_rejection)
-            {
+            let observation = if result.as_ref().is_err_and(|e| is_local_refusal(e.as_ref())) {
                 None
             } else {
                 Some(honk_outbound::alive::HealthObservation::probe(
@@ -200,7 +197,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
             let result = match result {
                 Ok(sample) => honk_outbound::alive::HttpProbeResult::WarmSuccess(sample.latency),
                 Err(error) => {
-                    if let Some(rejection) = honk_outbound::proxy::packet_rejection(&error) {
+                    if let Some(rejection) = honk_outbound::fault::local_refusal(error.as_ref()) {
                         return honk_outbound::alive::HttpProbeResult::LocalRefusal(rejection)
                             .into();
                     }
@@ -284,7 +281,7 @@ impl RouteHttpProber for ProxyHttpProber {
                 .await
             {
                 Ok(stream) => stream,
-                Err(error) if is_packet_rejection(&error) => return Err(error),
+                Err(error) if is_local_refusal(error.as_ref()) => return Err(error),
                 Err(error) => {
                     last_error = Some(error);
                     continue;
@@ -384,7 +381,7 @@ impl RouteHttpProber for ProxyHttpProber {
         let success = match &result {
             Ok(Some(())) => true,
             Ok(None) => return Ok(()),
-            Err(error) if udp_probe_local_refusal(error) => return Ok(()),
+            Err(error) if is_local_refusal(error.as_ref()) => return Ok(()),
             Err(_) => false,
         };
         let notifications = {
