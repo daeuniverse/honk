@@ -237,15 +237,15 @@ mod tests {
         std::fs::create_dir(&outside).unwrap();
 
         let pinned = PinnedDir::open_walk(&parent).unwrap();
-        assert!(pinned.matches_walked_path(&parent).unwrap());
+        assert!(pinned.as_ref().matches_walked_path(&parent).unwrap());
 
         std::fs::rename(&parent, &moved).unwrap();
         std::fs::create_dir(&parent).unwrap();
-        assert!(!pinned.matches_walked_path(&parent).unwrap());
+        assert!(!pinned.as_ref().matches_walked_path(&parent).unwrap());
 
         std::fs::remove_dir(&parent).unwrap();
         symlink(&outside, &parent).unwrap();
-        assert!(pinned.matches_walked_path(&parent).is_err());
+        assert!(pinned.as_ref().matches_walked_path(&parent).is_err());
 
         let target = outside.join("file");
         std::fs::write(&target, b"secret").unwrap();
@@ -268,10 +268,13 @@ mod tests {
         std::fs::write(root.path().join("existing"), b"old").unwrap();
         let dir = PinnedDir::open_final(root.path()).unwrap();
 
-        assert_eq!(dir.rename_noreplace("from", "existing"), Err(Errno::EEXIST));
+        assert_eq!(
+            dir.as_ref().rename_noreplace("from", "existing"),
+            Err(Errno::EEXIST)
+        );
         assert_eq!(std::fs::read(root.path().join("existing")).unwrap(), b"old");
 
-        dir.rename_noreplace("from", "fresh").unwrap();
+        dir.as_ref().rename_noreplace("from", "fresh").unwrap();
         assert_eq!(std::fs::read(root.path().join("fresh")).unwrap(), b"new");
     }
 }

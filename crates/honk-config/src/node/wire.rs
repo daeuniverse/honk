@@ -80,6 +80,8 @@ fn raw_presence<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::E
 
 macro_rules! flat_node_wire {
     ($lt:lifetime; $( $(#[$input_attr:meta])* $field:ident: $input:ty $(=> $(#[$output_attr:meta])* $output:ty)? ),* $(,)?) => {
+        pub(crate) const FLAT_NODE_FIELDS: &[&str] = &[$(stringify!($field),)* "peers"];
+
         #[derive(Debug, Clone, PartialEq, Deserialize)]
         struct FlatNode { $( $(#[$input_attr])* $field: $input, )* }
 

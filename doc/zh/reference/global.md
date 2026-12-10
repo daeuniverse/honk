@@ -478,7 +478,7 @@ XDP 不可同时配置
 
 `datapath.xdp.workers` 仅用于 XDP，接受 `1`（默认）、`2`、`3` 或 `4`，修改有效值需要重启。
 配置 `W > 1` 时，至少一个物理成员要有 `W` 个双向队列，进程继承的 CPU 亲和集合也至少要有 `W` 个 CPU。不同成员的队列不能相加；Host 和 辅助 LAN 不提供物理队列。
-每个 worker 在独立线程上持有自己的队列和 Stack 分片，worker 0 协调 Host 捕获。所有 worker 共用原有内存和流数上限以及一份可选的 Busy 配额；校准覆盖每个 worker 的队列和 CPU。
+每个物理 worker 在独立线程上持有自己的队列和 Stack 分片。独立的异步协调器负责 Host 捕获；纯 Host 配置不启动物理 worker。物理 worker 共用内存和流数上限以及一份可选的 Busy 配额；校准覆盖每个 worker 的队列和 CPU。
 
 旧部署若依赖 Copy，在新 `xdp` 子块中指定 `xsk: copy`。省略 `xsk` 不会自动回退到 Copy。
 
@@ -668,7 +668,7 @@ Host 来源且存在时可用；Missing 不匹配正向谓词，但匹配其否�
 384 MiB capture 预算。独立 DNS 与透明 DNS 共用路由事实。来源准入要求真实支持，来源错误不能回退 plain；
 读取延迟不刷新原始来源有效期。生成回复不提供原 operation 或 pre-NAT/TTL 等价。
 
-整个规范 TUN setup（含 `queues` 与 `host_facts`）、backend 与 Direct profile 变更均需重启。
+切换后端或改变规范化后的 TUN 设备配置（包括 `queues` 和 `host_facts`）均需重启。
 省略时分别等同于 MTU 1500、`queues: 1` 与 `host_facts: false`。
 policy/group/DNS/订阅/mode 更新沿用既有 FD 与 scope。`dns.bind` 语义变化仍需重启。正常 joined stop 先撤销 capture，等待真实 owner
 退出，再移除自有 rule/guard 与 receipt，恢复 main 路由。失败或未确认清理时保留

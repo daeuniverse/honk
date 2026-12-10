@@ -17,7 +17,7 @@ pub(crate) use validation::bind_node_collection;
 pub use validation::{MAX_CHAIN_HOPS, validate_node_collection, validate_partial_node_collection};
 pub use vless::*;
 pub use wire::NodeSeed;
-pub(crate) use wire::RawNodeSeed;
+pub(crate) use wire::{FLAT_NODE_FIELDS, RawNodeSeed};
 pub use wireguard::{
     WireGuardConfig, WireGuardKey, parse_wireguard_addresses, parse_wireguard_allowed_ips,
     parse_wireguard_reserved,

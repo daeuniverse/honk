@@ -7,6 +7,7 @@ honk 使用 dae 設定語法的方言，與 dae 的已知差異見[方言參考]
 | 設定區段 | 用途 | 參考 |
 | --- | --- | --- |
 | `global` | 選擇介面、撥號行為、健康檢查與執行階段路徑。 | [Global 參考](./reference/global.md) |
+| `datapath` | 選擇 TC、XDP 或 TUN 後端及其擷取介面。 | [擷取後端選擇](./reference/global.md#擷取後端選擇) |
 | `node` | 用分享連結宣告靜態代理節點。 | [節點參考](./reference/nodes.md) |
 | `group` | 在節點與巢狀代理群組之間選擇。 | [代理群組參考](./reference/groups.md) |
 | `routing` | 套用有序流量規則與預設出站。 | [路由參考](./reference/routing.md) |
@@ -62,7 +63,15 @@ datapath {
         xsk: auto
     }
 }
+routing {
+    dip(10.10.10.1) && dport(53) -> direct(must)
+    fallback: direct
+}
 ```
+
+只有需要將該位址的 53 埠交給本機監聽器時，才加入上例的 `direct(must)` 規則，並放在網域規則之前。介面與路由條件見 [XDP 准入限制](./reference/global.md#xdp-准入限制)。
+
+實體 LAN、[輔助裸 IP LAN](./reference/global.md#輔助-l3-lan) 與 [Host 出口](./reference/global.md#xdp-host-endpoint) 保有各自的封包歸屬，但共用同一控制面的 DNS 路由事實。合格的 TCP SYN 或完整 UDP 資料報可走核心路由；需要重組的 UDP 首片不能建立或更新原生流。要停用 [DNS 投影](./reference/global.md#xdp-endpoint-dns-投影)，請設 `datapath.xdp.dns_projection: false` 並重新啟動。
 
 ## 執行階段資料目錄
 

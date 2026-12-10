@@ -896,7 +896,7 @@ Hops resolve by name after honk assembles the static and subscription nodes. A c
 
 Each hop must name a node. A subscription refresh is rejected if it removes a referenced name or makes that name ambiguous.
 
-| TCP position | Supported nodes |
+| Chain position | Supported nodes |
 | --- | --- |
 | Entry | Any supported physical proxy, dialed as usual |
 | Later hops, including the exit | SOCKS5, Shadowsocks, Trojan or VMess without XHTTP, and VLESS without Vision, Encryption, XHTTP, or active TCP multiplexing (H2MUX or Mux.Cool) |
@@ -919,7 +919,7 @@ A chain has no server endpoint, credential, or share-link scheme. JSON, YAML, an
 - If either snapshot contains a chain, a subscription refresh rebinds an explicit, unfiltered member list and removes vanished members without adding unrelated nodes. Between two chain-free snapshots, an unfiltered group without subgroups keeps its legacy behavior: it also takes new ordinary nodes. That refresh does not declare a wildcard for a later chain.
 - TCP dial results and ordinary TCP health use the chain's own ID. Score retains the chain as the selected leaf when the policy selects it. With an HTTP check target, TCP health probes dial through the whole chain. With `tcp_check_url` empty, raw TCP health checks are inapplicable to a chain and leave its TCP health alone. Ordinary nodes, including flat nodes with an empty `address`, keep the existing raw probe behavior. Successful TCP traffic that still reaches a dead chain can revive its TCP health. Two consecutive successful manual Clash delay checks can restore its TCP IPv4 health. A reload that rekeys the chain starts a new live health registration. See [native probes](./api.md#bounded-probes), [Clash delay](./api.md#delay-measurement), and [CLI delay](./cli.md#delay).
 - Routed UDP health follows the bound physical hops and ordered prefixes. A delivered UDP reply can confirm the path. See [Exit liveness](./groups.md#exit-liveness) for scoped failure handling and recovery.
-- Transport-quality evidence belongs to the physical hops. Chain traffic can put pressure on the entry node, while the chain has no transport pressure signal of its own. See [Outbound design](../design/outbound.md#proxy-chains).
+- Chain traffic can put pressure on the physical entry. A later QUIC hop records pressure only for its ordered prefix in the current generation, not for the bare node or the whole chain. See [Outbound design](../design/outbound.md#proxy-chains).
 - Manage chains in the configuration. See [native node entry management](./api.md#managed-entries-and-geodata) and [Clash connection reporting](./api.md#endpoint-map).
 
 ## Share-link schemes

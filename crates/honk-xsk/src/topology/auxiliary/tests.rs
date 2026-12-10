@@ -498,6 +498,20 @@ fn decoded_link(body: &[u8]) -> Link {
 }
 
 #[test]
+fn auxiliary_ethernet_error_names_the_required_link_type() {
+    let mut body = link_body(7, 1500, true, libc::ARPHRD_ETHER, b"eth0\0");
+    attribute(&mut body, 1, &[2, 1, 2, 3, 4, 5]);
+    let error = AuxLinkInfo::from_link(&decoded_link(&body))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "auxiliary L3 LAN requires an ARPHRD_NONE IP link, not Ethernet"
+    );
+    assert!(!error.contains("l3_lan"));
+}
+
+#[test]
 fn rawip_host_address_does_not_choose_the_return_header() {
     for address in [
         None,

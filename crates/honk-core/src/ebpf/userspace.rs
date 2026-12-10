@@ -259,6 +259,7 @@ impl PolicyBackend for UserspaceBackend {
 
     async fn cleanup(&mut self) -> anyhow::Result<()> {
         self.admission.store(false, Ordering::SeqCst);
+        self.has_l3_lan_auxiliary.store(false, Ordering::Release);
         #[cfg(target_os = "linux")]
         {
             self.gateway.dns_reload = gateway::GatewayDnsReload::Closed;
@@ -469,7 +470,10 @@ routing { domain(suffix: sample.test) -> block
         assert_eq!(backend.mode_flags().unwrap(), DATAPATH_FLAG_OFFLOAD_ALL);
         assert!(backend.tc().is_err());
         assert!(backend.tc_mut().is_err());
+        backend.set_gateway_auxiliary(true).unwrap();
+        assert!(backend.has_gateway_auxiliary());
         backend.cleanup().await.unwrap();
+        assert!(!backend.has_gateway_auxiliary());
         assert!(!admission.load(Ordering::Acquire));
         assert_eq!(backend.pname_support(), PnameSupport::Unavailable);
         assert!(backend.policy.routing_generation.is_none());

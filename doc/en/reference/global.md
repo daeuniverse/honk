@@ -479,7 +479,7 @@ The backend, ordered LAN/WAN/Host lists (including LAN `?`) and effective device
 
 `datapath.xdp.workers` accepts `1` (default), `2`, `3` or `4` on XDP only. Changing the effective count requires a restart.
 For `W > 1`, at least one physical member must have `W` bidirectional queues and the inherited CPU affinity must contain at least `W` CPUs. Queues on different members do not add up. Host and auxiliary LANs do not supply physical queues.
-Each OS thread owns its queues and Stack shards; worker 0 coordinates Host capture. All workers share the existing memory and flow limits and one optional Busy grant. Calibration covers every worker’s queue and CPU context.
+Each physical worker owns its queues and Stack shards. A separate async coordinator manages Host capture; Host-only capture starts no physical workers. Physical workers share the memory and flow limits and one optional Busy grant. Calibration covers every worker’s queue and CPU context.
 
 If the old deployment depended on Copy, set `xsk: copy` inside `xdp` before upgrading; omitted `xsk` does not fall back to Copy.
 
@@ -608,7 +608,7 @@ routing {
 | `address4` / `address6` | At least one required; exact host prefixes `/32` and `/128`. Unspecified, multicast, broadcast, mapped IPv6, link-local and duplicate local addresses are rejected. |
 | `table` | Required; `1..=0xfffffffe`, excluding `253..=255`. No existing route or rule may use this dedicated table. |
 | `rule_priority` | Required first priority P; `P >= 1` and checked `P+4 < 32766`. All five priorities `[P,P+4]` must be unused. |
-| `host_facts` | Optional strict boolean, default `false`. `true` requires `queues: 1`, an `packet-ebpf` build and real source capture. Changes require restart. |
+| `host_facts` | Optional strict boolean, default `false`. `true` requires `queues: 1`, a `packet-ebpf` build and real source capture. Changes require restart. |
 | `capture { ... }` | Required, 1–64 canonical CIDR networks in configured address families. Host bits and mutually containing redundant prefixes are rejected; entries are sorted and deduplicated. Only bare prefixes are accepted, without keyed entries or nested blocks. |
 
 TUN rejects XDP interface, binding and polling settings. Dae includes may extend the same `tun` block with distinct settings; a repeated field or `capture` block is an error. Structured input takes one `tun` object.
@@ -686,8 +686,8 @@ it does not fall back to plain on source errors. The original source expiry is n
 refreshed by read delay. Generated replies provide no original operation or
 pre-NAT/TTL equivalence.
 
-The entire canonical TUN setup, including `queues` and `host_facts`, the backend and the
-Direct profile require a restart when changed. Omission is equivalent to MTU 1500,
+Changing the backend or any canonical TUN device setting, including `queues` and
+`host_facts`, requires a restart. Omission is equivalent to MTU 1500,
 `queues: 1` and `host_facts: false`. Policy/group/DNS/subscription/mode updates retain
 the FDs and scopes. Semantic `dns.bind` changes still require restart. Normal joined stop
 removes capture first, drains actual owners, then removes owned rules/guards and

@@ -1845,69 +1845,26 @@ fn setting_from_decode_path(path: &serde_path_to_error::Path) -> (SettingPath, O
 }
 
 fn node_schema_field(field: &str) -> Option<&'static str> {
-    Some(match field {
-        "id" => "id",
-        "name" => "name",
-        "address" => "address",
-        "host" => "host",
-        "port" => "port",
-        "protocol" => "protocol",
-        "username" => "username",
-        "password" => "password",
-        "encryption" => "encryption",
-        "vless_mode" => "vless_mode",
-        "packet_encoding" => "packet_encoding",
-        "multiplex" => "multiplex",
-        "plugin" => "plugin",
-        "plugin_opts" => "plugin_opts",
-        "transport" => "transport",
-        "tls" => "tls",
-        "sni" => "sni",
-        "tls_alpn" => "tls_alpn",
-        "skip_cert_verify" => "skip_cert_verify",
-        "ech_enabled" => "ech_enabled",
-        "ech_config" => "ech_config",
-        "ech_config_path" => "ech_config_path",
-        "reality_public_key" => "reality_public_key",
-        "reality_short_id" => "reality_short_id",
-        "reality_spider_x" => "reality_spider_x",
-        "flow" => "flow",
-        "network" => "network",
-        "ws_path" => "ws_path",
-        "ws_host" => "ws_host",
-        "ws_headers" => "ws_headers",
-        "grpc_service" => "grpc_service",
-        "hy2_auth" => "hy2_auth",
-        "hy2_obfs" => "hy2_obfs",
-        "hy2_up_mbps" => "hy2_up_mbps",
-        "hy2_down_mbps" => "hy2_down_mbps",
-        "hy2_port_hopping" => "hy2_port_hopping",
-        "hy2_hop_interval" => "hy2_hop_interval",
-        "tls_pin_sha256" => "tls_pin_sha256",
-        "hy2_init_stream_recv_window" => "hy2_init_stream_recv_window",
-        "hy2_init_conn_recv_window" => "hy2_init_conn_recv_window",
-        "hy2_disable_mtu_discovery" => "hy2_disable_mtu_discovery",
-        "quic_mtu" => "quic_mtu",
-        "tuic_uuid" => "tuic_uuid",
-        "tuic_password" => "tuic_password",
-        "tuic_congestion" => "tuic_congestion",
-        "tuic_alpn" => "tuic_alpn",
-        "tuic_init_stream_recv_window" => "tuic_init_stream_recv_window",
-        "tuic_init_conn_recv_window" => "tuic_init_conn_recv_window",
-        "juicity_uuid" => "juicity_uuid",
-        "juicity_password" => "juicity_password",
-        "anytls_password" => "anytls_password",
-        "anytls_min_idle_session" => "anytls_min_idle_session",
-        "anytls_idle_session_check_interval" => "anytls_idle_session_check_interval",
-        "anytls_idle_session_timeout" => "anytls_idle_session_timeout",
-        "mark" => "mark",
-        "tags" => "tags",
-        "subscription_id" => "subscription_id",
-        "group_id" => "group_id",
-        "created_at" => "created_at",
-        "updated_at" => "updated_at",
-        _ => return None,
-    })
+    crate::node::FLAT_NODE_FIELDS
+        .iter()
+        .copied()
+        .find(|&name| name == field)
+}
+
+#[test]
+fn node_diagnostics_name_only_known_wire_fields() {
+    for field in [
+        "name",
+        "tls",
+        "xhttp",
+        "wg_private_key",
+        "wg_peers",
+        "peers",
+        "hops",
+    ] {
+        assert_eq!(node_schema_field(field), Some(field));
+    }
+    assert_eq!(node_schema_field("private-user-supplied-key"), None);
 }
 
 #[test]

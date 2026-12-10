@@ -1,6 +1,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
 
 /// Maximum physical XDP workers; standalone TUN has a separate queue limit.
@@ -514,6 +515,74 @@ impl Serialize for DatapathConfig {
     }
 }
 
+enum LegacyProbe {
+    HasXskModeKey,
+    IsXskModeKey,
+    IsCoreScalar,
+}
+
+impl<'de> DeserializeSeed<'de> for LegacyProbe {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+macro_rules! ignore_visits {
+    ($($method:ident($($arg:ident: $ty:ty)?)),*) => {$(
+        fn $method<E: de::Error>(self, $($arg: $ty)?) -> Result<bool, E> {
+            IgnoredAny.$method($($arg)?).map(|_| false)
+        }
+    )*};
+    ($($method:ident: $bound:ident),*) => {$(
+        fn $method<A: de::$bound<'de>>(self, value: A) -> Result<bool, A::Error> {
+            IgnoredAny.$method(value).map(|_| false)
+        }
+    )*};
+}
+
+impl<'de> Visitor<'de> for LegacyProbe {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a legacy datapath value")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        if !matches!(self, Self::HasXskModeKey) {
+            return IgnoredAny.visit_map(map).map(|_| false);
+        }
+        let mut found = false;
+        while let Some(matches) = map.next_key_seed(Self::IsXskModeKey)? {
+            found |= matches;
+            map.next_value::<IgnoredAny>()?;
+        }
+        Ok(found)
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<bool, E> {
+        match self {
+            Self::IsCoreScalar => Ok(value == "core"),
+            Self::IsXskModeKey => Ok(value == "xsk_mode"),
+            Self::HasXskModeKey => IgnoredAny.visit_str(value).map(|_| false),
+        }
+    }
+
+    ignore_visits!(
+        visit_bool(v: bool),
+        visit_i64(v: i64),
+        visit_i128(v: i128),
+        visit_u64(v: u64),
+        visit_u128(v: u128),
+        visit_f64(v: f64),
+        visit_bytes(v: &[u8]),
+        visit_unit(),
+        visit_none()
+    );
+    ignore_visits!(visit_seq: SeqAccess, visit_enum: EnumAccess, visit_some: Deserializer, visit_newtype_struct: Deserializer);
+}
+
 pub(crate) struct DecodedDatapath(pub Result<DatapathConfig, Migration>);
 
 impl<'de> Deserialize<'de> for DecodedDatapath {
@@ -528,7 +597,7 @@ impl<'de> Deserialize<'de> for DecodedDatapath {
                 self,
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
-                use serde::de::{Error as _, IgnoredAny};
+                use serde::de::Error as _;
                 let mut block = None;
                 let mut removed = None;
                 while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
@@ -536,13 +605,11 @@ impl<'de> Deserialize<'de> for DecodedDatapath {
                         // Read old payloads only to select a more specific, value-redacted migration.
                         let special = match key.as_ref() {
                             "host" => map
-                                .next_value::<serde_json::Value>()?
-                                .get("xsk_mode")
-                                .is_some()
+                                .next_value_seed(LegacyProbe::HasXskModeKey)?
                                 .then_some(Migration::HOST_XSK),
-                            "direct" => (map.next_value::<serde_json::Value>()?.as_str()
-                                == Some("core"))
-                            .then_some(Migration::CORE),
+                            "direct" => map
+                                .next_value_seed(LegacyProbe::IsCoreScalar)?
+                                .then_some(Migration::CORE),
                             _ => {
                                 map.next_value::<IgnoredAny>()?;
                                 None

@@ -518,7 +518,9 @@ impl ControlPlaneHandle {
             }
         }
         anyhow::ensure!(
-            Arc::ptr_eq(&snapshot.published.config, &self.published.load().config),
+            snapshot
+                .published
+                .same_routing_identity(&self.published.load()),
             "packet routing generation changed during sniffing"
         );
         snapshot.mode = super::handoff::mode_decision(
@@ -883,6 +885,74 @@ mod packet_mac_tests {
                     "packet routing generation changed",
                     "{changed}"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sniffed_route_rejects_replaced_manager_but_accepts_diagnostics() {
+        let mut config = honk_config::parser::parse_dae_config(
+            "routing { domain(full:sniff.test) -> block\n fallback: direct }",
+        )
+        .unwrap();
+        config.ensure_builtin_nodes();
+        let router = Router::from_config(&config.routing).unwrap();
+        let plane = ControlPlane::new(
+            config,
+            Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+            router,
+            Arc::new(ProxyRegistry::default_resolver().unwrap()),
+            DnsResolver::new(&Default::default()).unwrap(),
+            crate::control::tests::support::test_dns_forwarder(),
+        )
+        .unwrap();
+        let handle = plane.spawn_handle();
+        let client = "192.0.2.1:40000".parse().unwrap();
+        let destination = "198.51.100.1:443".parse().unwrap();
+        let input =
+            build_connection_info(Some("sniff.test".into()), destination, client, "tcp", None);
+        for replace_manager in [false, true] {
+            let mut snapshot = handle
+                .prepare_packet_routing_snapshot(
+                    None,
+                    client,
+                    destination,
+                    "tcp",
+                    0,
+                    None,
+                    None,
+                    (false, None),
+                )
+                .await
+                .unwrap();
+            assert_eq!(snapshot.decision.outbound, "direct");
+            assert!(!snapshot.final_before_sniff());
+            plane.published.update_for_test(|p| {
+                if replace_manager {
+                    p.group_manager =
+                        Arc::new(GroupManager::new(&p.config.groups, &p.config.nodes));
+                } else {
+                    Arc::make_mut(&mut p.diagnostics)
+                        .replace_provider(uuid::Uuid::new_v4(), Vec::new());
+                }
+            });
+            let result = handle
+                .route_packet_with_sniffed(
+                    &mut snapshot,
+                    DialMode::DomainPlusPlus,
+                    &input,
+                    false,
+                    (false, None),
+                )
+                .await;
+            if replace_manager {
+                assert_eq!(
+                    result.err().map(|e| e.to_string()).as_deref(),
+                    Some("packet routing generation changed during sniffing")
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(snapshot.decision.outbound, "block");
             }
         }
     }

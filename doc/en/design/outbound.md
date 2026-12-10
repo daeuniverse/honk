@@ -1231,12 +1231,12 @@ A stream hop runs its handshake on the preceding hop's stream. Hysteria2, TUIC a
 
 Configured chains and group exits reuse QUIC connections by generation and ordered physical prefix, including the QUIC hop. A different entry or a direct dial never shares that connection. Overflow routes do not populate the cache. Hysteria2 hopping passes the encoded destination port to an addressed sender and decodes the reply before checking its logical peer. Salamander reserves eight bytes; a remaining payload below 1200 bytes is refused before sending a QUIC Initial. Packet carriers disable GSO and wire PMTUD and get up to two seconds to finish a pending write on shutdown.
 
-Each hop scopes its tasks and transport-quality observations to its own
-runtime. The entry may reuse a physical session. Later hops open no sockets
-and inherit the chain's dial scope, so only the entry needs physical dial
-admission. Carrier pressure belongs to the hop runtimes. The chain's own
-`TransportQuality` stays empty, so Score sees no transport pressure for the
-chain.
+Only the entry needs physical dial admission; it can reuse a physical session and
+record pressure on that node. Later hops open no sockets and inherit the chain's
+dial scope. A later QUIC hop records pressure in the `TransportQuality` of its
+generation's ordered prefix, up to and including that hop. Neither its bare node
+nor a different prefix receives this evidence. The chain's own `TransportQuality`
+stays empty, so Score sees no chain-wide transport pressure.
 
 An absolute deadline of `connect_timeout × 3` bounds the whole chain. The
 base timeout passed to each hop is the smaller of `connect_timeout` and the

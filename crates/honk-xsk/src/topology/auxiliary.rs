@@ -56,25 +56,29 @@ impl AuxLinkInfo {
     pub(super) fn from_link(link: &Link) -> io::Result<Self> {
         if link.arphrd == libc::ARPHRD_ETHER {
             return Err(unsupported(
-                "configure Ethernet as lan or wan instead of l3_lan",
+                "auxiliary L3 LAN requires an ARPHRD_NONE IP link, not Ethernet",
             ));
         }
         if link.arphrd != libc::ARPHRD_NONE || link.loopback || link.has_hardware_address {
             return Err(unsupported(
-                "l3_lan requires an ARPHRD_NONE IP link without a hardware address",
+                "auxiliary L3 LAN requires an ARPHRD_NONE IP link without a hardware address",
             ));
         }
         let mtu = link
             .mtu
-            .ok_or_else(|| malformed("l3_lan link has no MTU"))?;
+            .ok_or_else(|| malformed("auxiliary L3 LAN link has no MTU"))?;
         if link.index == 0 || link.index > i32::MAX as u32 {
-            return Err(malformed("invalid l3_lan ifindex"));
+            return Err(malformed("invalid auxiliary L3 LAN ifindex"));
         }
         if !(1280..=u32::from(u16::MAX)).contains(&mtu) {
-            return Err(unsupported("l3_lan MTU must be between 1280 and 65535"));
+            return Err(unsupported(
+                "auxiliary L3 LAN MTU must be between 1280 and 65535",
+            ));
         }
         if link.big_tcp {
-            return Err(unsupported("l3_lan does not support BIG TCP GRO/GSO sizes"));
+            return Err(unsupported(
+                "auxiliary L3 LAN does not support BIG TCP GRO/GSO sizes",
+            ));
         }
         Ok(Self {
             ifindex: link.index,
@@ -767,7 +771,7 @@ impl Snapshot {
             return Ok(None);
         };
         if named.next().is_some() {
-            return Err(malformed("duplicate l3_lan interface name"));
+            return Err(malformed("duplicate auxiliary L3 LAN interface name"));
         }
         Ok(Some(link))
     }
@@ -892,7 +896,7 @@ impl Snapshot {
     pub(super) fn check_aux_defaults(&self, index: u32) -> io::Result<()> {
         for route in self.routes.iter().filter(|route| route.is_ip_default()) {
             if self.route_uses(route, index)? {
-                return Err(unsupported("default route traverses l3_lan"));
+                return Err(unsupported("default route traverses auxiliary L3 LAN"));
             }
         }
         Ok(())
@@ -1109,7 +1113,7 @@ fn legacy_ingress(
                     unique_attribute(&mut seen, kind)?;
                     let block = exact_u32(value)?;
                     if block == 0 {
-                        return Err(malformed("invalid l3_lan shared ingress block"));
+                        return Err(malformed("invalid auxiliary L3 LAN shared ingress block"));
                     }
                     shared_block = Some(block);
                 }
@@ -1117,7 +1121,8 @@ fn legacy_ingress(
             }
             Ok(())
         })?;
-        let parent = parent.ok_or_else(|| malformed("l3_lan ingress qdisc has no kind"))?;
+        let parent =
+            parent.ok_or_else(|| malformed("auxiliary L3 LAN ingress qdisc has no kind"))?;
         if qdisc
             .replace(parent.map(|parent| LegacyIngress {
                 index,
@@ -1126,13 +1131,13 @@ fn legacy_ingress(
             }))
             .is_some()
         {
-            return Err(malformed("duplicate l3_lan ingress qdisc"));
+            return Err(malformed("duplicate auxiliary L3 LAN ingress qdisc"));
         }
         Ok(())
     })?;
     let ingress = match qdisc {
         Some(Some(ingress)) => ingress,
-        Some(None) => return Ok((None, Some("unrecognized l3_lan ingress qdisc"))),
+        Some(None) => return Ok((None, Some("unrecognized auxiliary L3 LAN ingress qdisc"))),
         None => return Ok((None, None)),
     };
     let target = match ingress.shared_block {
@@ -1148,7 +1153,9 @@ fn legacy_ingress(
     let mut has_filter = false;
     dump.request(5, libc::RTM_GETTFILTER, &target.body(), |_, body| {
         if !ingress.contains(TcTarget::read(body)?) {
-            return Err(malformed("unexpected l3_lan ingress filter target"));
+            return Err(malformed(
+                "unexpected auxiliary L3 LAN ingress filter target",
+            ));
         }
         attributes(&body[20..], |_, _| Ok(()))?;
         has_filter = true;

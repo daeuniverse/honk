@@ -267,6 +267,7 @@ impl Target {
     /// Moves `temporary` to the target name; never replaces anything already there.
     fn install(&self, temporary: &mut TemporaryFile) -> Result<(), WriteError> {
         self.directory
+            .as_ref()
             .rename_noreplace(temporary.name.as_str(), self.filename.as_os_str())
             .map_err(|error| match error {
                 Errno::EEXIST => WriteError::Conflict,
@@ -439,6 +440,7 @@ fn path_error(error: Errno) -> WriteError {
 /// Fails unless `parent_path` still walks, without symlinks, to `directory`.
 fn recheck_directory(directory: &PinnedDir, parent_path: &Path) -> Result<(), WriteError> {
     if !directory
+        .as_ref()
         .matches_walked_path(parent_path)
         .map_err(recheck_error)?
     {

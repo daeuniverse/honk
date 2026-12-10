@@ -2063,7 +2063,7 @@ def gate(daemon, root, selected=()):
         'oversize_datagram_boundary': 'The ordinary UDP length ceiling is rejected by the source kernel; this is not a claim of TUN FD jumbogram rejection.'
     }, indent=2) + '\n')
     if any('-G18-' in row for row in requested):
-        print('NOT_APPLICABLE: G18 unrelated rule: TUN admission accepts only standard local/main/default operator rules (topology.rs:1917-1920); a foreign rule is custody-relevant, not unrelated', flush=True)
+        print('NOT_APPLICABLE: G18 unrelated rule: TUN admission accepts only standard local/main/default operator rules (crates/honk-xsk/src/topology/tun.rs, Snapshot::system_tun_rule); a foreign rule is custody-relevant, not unrelated', flush=True)
         print('NOT_RUN: G18 malformed netlink: kernel cannot reliably emit malformed route notifications; no synthetic messages', flush=True)
         print('NOT_RUN: G18 ENOBUFS: cannot reliably induce and correlate loss on the actual daemon netlink socket', flush=True)
     def four_queues():

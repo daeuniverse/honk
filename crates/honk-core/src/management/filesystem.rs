@@ -1,5 +1,5 @@
 use crate::fs_guard::{PinnedDir, PinnedDirRef};
-use nix::{NixPath, errno::Errno, sys::stat::FileStat};
+use nix::{errno::Errno, sys::stat::FileStat};
 use std::path::Path;
 
 impl PinnedDir {
@@ -22,19 +22,6 @@ impl PinnedDir {
             directory = directory.as_ref().open_dir(name)?;
         }
         Ok(directory)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(crate) fn rename_noreplace<P1, P2>(&self, from: &P1, to: &P2) -> nix::Result<()>
-    where
-        P1: ?Sized + NixPath,
-        P2: ?Sized + NixPath,
-    {
-        self.as_ref().rename_noreplace(from, to)
-    }
-
-    pub(crate) fn matches_walked_path(&self, path: &Path) -> nix::Result<bool> {
-        self.as_ref().matches_walked_path(path)
     }
 }
 

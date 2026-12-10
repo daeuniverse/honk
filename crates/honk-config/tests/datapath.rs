@@ -238,6 +238,73 @@ fn removed_router_settings_reject_dae_includes_json_and_toml() {
 }
 
 #[test]
+fn removed_settings_consume_yaml_sequence_keys_and_legacy_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let host_xsk = ("removed-host-xsk-mode", "datapath.host.xsk_mode");
+    let direct = ("removed-datapath-setting", "datapath.direct");
+    let host = ("removed-datapath-setting", "datapath.host");
+    for (file, body, (code, setting)) in [
+        (
+            "old.yaml",
+            "datapath:\n  host:\n    ? [1, 2]\n    : true\n    xsk_mode: copy",
+            host_xsk,
+        ),
+        (
+            "old.yaml",
+            "datapath:\n  host:\n    xsk_mode: copy\n    ? [1, 2]\n    : true",
+            host_xsk,
+        ),
+        (
+            "old.yaml",
+            "datapath:\n  direct:\n    ? [1, 2]\n    : true",
+            direct,
+        ),
+        (
+            "old.yaml",
+            "datapath: {host: {1: true, xsk_mode: copy}}",
+            host_xsk,
+        ),
+        ("old.yaml", "datapath: {direct: {1: 2}}", direct),
+        (
+            "old.yaml",
+            "datapath:\n  host:\n    ? {flag: true}\n    : [1, 2]\n    false: null\n    xsk_mode: copy",
+            host_xsk,
+        ),
+        (
+            "old.toml",
+            "[datapath]\ndirect = 1979-05-27T07:32:00Z",
+            direct,
+        ),
+        ("old.toml", "[datapath]\nhost = 1979-05-27T07:32:00Z", host),
+        (
+            "old.json",
+            r#"{"datapath":{"host":{"nested":{"xsk_mode":true}}}}"#,
+            host,
+        ),
+        (
+            "old.json",
+            r#"{"datapath":{"host":null,"direct":"core"}}"#,
+            direct,
+        ),
+        ("old.yaml", "datapath: {host: null, direct: [core]}", host),
+        (
+            "old.yaml",
+            "datapath: {host: {xsk_mode: null}, direct: core}",
+            host_xsk,
+        ),
+    ] {
+        let path = dir.path().join(file);
+        std::fs::write(&path, body).unwrap();
+        let error =
+            Config::from_file_with_detailed_diagnostics(path.to_str().unwrap(), &mut Vec::new())
+                .unwrap_err()
+                .diagnostic;
+        assert_eq!(error.code, code, "{body}");
+        assert_eq!(error.setting.to_string(), setting, "{body}");
+    }
+}
+
+#[test]
 fn native_direct_profile_is_rejected_by_both_adapters() {
     for v in ["core", "native", "endpoint"] {
         let s = format!("datapath {{ backend: xdp\n direct: {v} }}");
