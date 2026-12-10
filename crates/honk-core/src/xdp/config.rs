@@ -296,11 +296,35 @@ fn register_gateway_auxiliary(
     backend.set_gateway_auxiliary(lan_count != 0)
 }
 
+pub(super) fn physical_owners(
+    infos: &[DeviceInfo],
+    configured: u8,
+    metadata_len: usize,
+    budget: &Arc<MemoryBudget>,
+    admission: Arc<AtomicBool>,
+) -> io::Result<(
+    Arc<worker::Shared>,
+    Vec<tokio::sync::mpsc::Receiver<worker::Envelope>>,
+)> {
+    let workers = if infos.is_empty() { 0 } else { configured };
+    let extent = infos
+        .iter()
+        .map(|i| i.mtu as usize + 22 + metadata_len)
+        .max()
+        .unwrap_or(0);
+    worker::Shared::new(
+        workers,
+        extent,
+        infos.iter().map(|i| i.queues.len()).sum(),
+        budget,
+        admission,
+    )
+}
+
 pub(super) async fn prepare(
     plane: &ControlPlane,
     config: &Config,
     admission: Arc<AtomicBool>,
-    mode: CapturePoll,
 ) -> anyhow::Result<PreparedRuntime> {
     let datapath = config
         .datapath
@@ -478,18 +502,13 @@ pub(super) async fn prepare(
     } else {
         None
     };
-    let extent = infos
-        .iter()
-        .map(|info| info.mtu as usize + 22 + metadata_len)
-        .max()
-        .unwrap_or(65536);
     let workers = if plan.is_some() {
-        match worker::Shared::new(
+        match physical_owners(
+            &infos,
             datapath.effective_workers(),
-            extent,
-            infos.iter().map(|info| info.queues.len()).sum(),
+            metadata_len,
             &budget,
-            Arc::clone(&admission),
+            admission.clone(),
         ) {
             Ok(workers) => Some(workers),
             Err(error) => {
@@ -518,38 +537,21 @@ pub(super) async fn prepare(
     if let Err(error) = &fib {
         record("local_addresses", "namespace", format!("{error:#}"));
     }
-    let max_mtu = infos.iter().map(|info| info.mtu).max().unwrap_or(65535) as usize;
     let memory = if plan.is_some() {
-        let bytes = max_mtu
-            + 65536
-            + size_of::<Runtime>()
-            + size_of::<CaptureTopology>()
-            + aux_count
-                * (size_of::<tcx_aux::PreparedAux>()
-                    + size_of::<(PacketRealm, Vec<crate::control::netstack::PacketOwner>)>())
-            + realm_count
-                * usize::from(datapath.effective_workers())
-                * (size_of::<Realm>()
-                    + size_of::<RealmPlan>()
-                    + size_of::<PacketDriver>()
-                    + size_of::<(PacketScope, crate::control::netstack::PacketOwner)>())
-            + infos.len() * size_of::<Device>()
-            + infos
-                .iter()
-                .map(|info| {
-                    info.queues.len() * size_of::<Queue>()
-                        + info.name.capacity()
-                        + (info.queues.capacity() + info.upper_ifindices.capacity())
-                            * size_of::<u32>()
-                })
-                .sum::<usize>();
-        match budget.reserve(bytes) {
+        match capture_task_bytes(
+            &infos,
+            realm_count,
+            aux_count,
+            workers.as_ref().map_or(0, |(w, _)| w.workers),
+        )
+        .and_then(|bytes| budget.reserve(bytes))
+        {
             Some(memory) => Some(memory),
             None => {
                 record(
                     "capture_budget",
                     "capture",
-                    "metadata and staging memory capacity".into(),
+                    "coordinator and metadata memory capacity".into(),
                 );
                 None
             }
@@ -622,13 +624,13 @@ pub(super) async fn prepare(
     let plan_memory = plan_memory.context("capture plan budget was not checked")?;
     let memory = memory.context("capture metadata budget was not checked")?;
     let (workers, inboxes) = workers.context("capture workers were not checked")?;
+    let physical_workers = workers.workers;
+    let diag_workers = workers.diag_workers();
     let mut zones = zones.context("gateway zones were not checked")?;
     let mut placements = worker::Placements::new(realm_keys.len(), &budget)?;
     let (namespace, links) = fib?;
     let topology = topology.context("capture topology was not checked")?;
-    let topology = mode.wrap(topology)?;
     let tokio_workers = tokio::runtime::Handle::current().metrics().num_workers();
-    let polling_prefix = ContextDigest::platform(&budget, tokio_workers);
     tracing::debug!(
         used = budget.used(),
         limit = budget.limit(),
@@ -733,8 +735,7 @@ pub(super) async fn prepare(
     let mut devices = StartupDevices(Vec::with_capacity(infos.len()));
     for (device_index, info) in infos.into_iter().enumerate() {
         let vlan_offload = prepare_vlan_offload(&info, &budget)?;
-        // A device without a complete feature identity (virtio reports no firmware version)
-        // only stays ineligible for busy polling; each polling context rebuild queries it again.
+        #[cfg(test)]
         let features = FeatureQuery::new(&info, &budget).ok();
         let incarnation = ScopeId::allocate()
             .context("XDP attachment identity exhausted")?
@@ -761,7 +762,7 @@ pub(super) async fn prepare(
         let programs = Programs::load_general_gateway(
             &capture,
             queues,
-            topology.get_ref().ipv4_broadcasts(),
+            topology.ipv4_broadcasts(),
             honk_xsk::GatewayLoad {
                 routing: &policy.bytecode.insns,
                 maps: &maps,
@@ -782,7 +783,7 @@ pub(super) async fn prepare(
         )?);
         let program_memory = gateway::reserve_objects(&budget, objects[2..].iter().copied())?;
         let attachment = OwnedXdpLink::create(info.ifindex, programs.discover_fd())?;
-        devices.push(Device {
+        devices.push(ControlDevice {
             info: Arc::new(info),
             capture,
             queue_maps: Arc::clone(programs.queue_maps()),
@@ -790,8 +791,7 @@ pub(super) async fn prepare(
             attachment: Some(attachment),
             vlan_offload,
             queues: Vec::new(),
-            active: false,
-            metadata_checked: Instant::now(),
+            #[cfg(test)]
             features,
             role: plan
                 .realms()
@@ -854,7 +854,7 @@ pub(super) async fn prepare(
         )?;
         realm.install_admission_fence(Arc::clone(&admission))?;
         realm_scopes.insert(logical.realm_id, realm.scope());
-        realms.push((device_index, link, realm.scope()));
+        realms.push((logical.realm_id, device_index, link, realm.scope()));
         for member in members {
             let mut member_link = link;
             member_link.path.physical_ifindex = devices[member].info.ifindex;
@@ -872,7 +872,7 @@ pub(super) async fn prepare(
     let queue_count = devices.iter().map(|d| d.info.queues.len()).sum();
     if !devices.is_empty() {
         let geometry = honk_xsk::PortBudget::read()?;
-        let diagnostics_bytes = Diagnostics::memory_bytes(workers.workers, queue_count)?;
+        let diagnostics_bytes = Diagnostics::memory_bytes(diag_workers, queue_count)?;
         let remaining = (budget.limit() - budget.used())
             .checked_sub(diagnostics_bytes)
             .context("XDP diagnostic memory capacity")?;
@@ -906,6 +906,9 @@ pub(super) async fn prepare(
             );
             device.queues.reserve_exact(ports.len());
             for (id, mut port) in info.queues.iter().copied().zip(ports) {
+                port.install_kick_gate(
+                    workers.kick_gate(worker::queue_owner(id, usize::from(physical_workers))),
+                );
                 port.refill()?;
                 device
                     .programs
@@ -915,15 +918,9 @@ pub(super) async fn prepare(
                     .insert_xsk(id, port.as_fd())?;
                 let observed = port.counters();
                 let observed_rings = port.rings();
-                let io = if worker::queue_owner(id, usize::from(datapath.effective_workers())) == 0
-                {
-                    mode.wrap(port)?
-                } else {
-                    QueueIo::Epoll(port)
-                };
                 device.queues.push(Queue {
                     id,
-                    io,
+                    io: port,
                     observed,
                     observed_rings,
                 });
@@ -941,8 +938,8 @@ pub(super) async fn prepare(
                     device.queues.iter().map(move |queue| (device, queue))
                 })
         };
-        let reason = |device: &Device, queue: &Queue| {
-            let port = queue.io.get_ref();
+        let reason = |device: &ControlDevice, queue: &Queue| {
+            let port = &queue.io;
             port_checksum_reason(
                 port.config(),
                 device.info.tx_checksum,
@@ -954,7 +951,7 @@ pub(super) async fn prepare(
         let caps = realm_checksum_caps(ports().map(|(d, q)| reason(d, q)));
         realm.set_tx_caps_before_start(caps);
         for (device, queue) in ports() {
-            let port = queue.io.get_ref();
+            let port = &queue.io;
             let reg = port.tx_registration();
             let own = reason(device, queue);
             let effective = port.config().tx_enabled() && caps.csum4;
@@ -989,9 +986,9 @@ pub(super) async fn prepare(
     assert!(workers.placements.set(Arc::new(placements)).is_ok());
     let diagnostics = diagnostics(
         queue_count,
-        workers.workers,
+        diag_workers,
         &budget,
-        devices.iter().flat_map(Device::queue_configs),
+        devices.iter().flat_map(ControlDevice::queue_configs),
     )?;
     zones.report_notrack(&diagnostics);
     workers
@@ -1027,7 +1024,7 @@ pub(super) async fn prepare(
     // Reload commands can run before the gateway publisher is installed.
     register_gateway_auxiliary(backend.read().await.as_ref(), lan_count)?;
     Ok(PreparedRuntime {
-        devices: std::mem::take(&mut devices.0),
+        devices,
         topology,
         capture_plan: plan,
         plan_memory,
@@ -1046,9 +1043,7 @@ pub(super) async fn prepare(
         workers,
         inboxes,
         memory,
-        staging: vec![0; max_mtu.max(65536)],
         links,
-        polling_prefix,
         tokio_workers,
         polling_budget: budget,
         diagnostics,

@@ -20,6 +20,9 @@ impl Shared {
     }
 
     pub(in crate::xdp) fn combined_polling_context(&self) -> Result<String, &'static str> {
+        if self.workers == 0 {
+            return Err("context_unavailable");
+        }
         let contexts = self.contexts.lock();
         let mut hash = Sha256::new();
         hash.update(b"honk-xdp-fixed-owner-v1");
@@ -47,6 +50,28 @@ impl Shared {
 }
 
 impl WorkerRuntime {
+    #[cfg(test)]
+    pub(super) fn test_snapshot(&self) -> polling::testing::Snapshot {
+        let queues = self
+            .devices
+            .iter()
+            .flat_map(|d| {
+                d.queues.iter().map(move |q| polling::testing::Queue {
+                    device: d.info.name.clone(),
+                    id: q.id,
+                    zero_copy: q.io.zerocopy(),
+                    counters: q.io.counters(),
+                    rings: q.io.rings(),
+                })
+            })
+            .collect();
+        self.polling.snapshot(
+            queues,
+            (self.rx_device, self.rx_queue, self.tx_realm, self.tx_class),
+            !self.closing && self.needs_service_retry(),
+        )
+    }
+
     pub(super) fn rebuild_polling_context(&mut self) {
         if self.context_recheck {
             self.polling_prefix = ContextDigest::platform(&self.polling_budget, self.tokio_workers);
@@ -112,7 +137,7 @@ impl WorkerRuntime {
         self.devices
             .iter()
             .flat_map(|device| &device.queues)
-            .any(|queue| queue.io.get_ref().needs_service_retry())
+            .any(|queue| queue.io.needs_service_retry())
     }
 
     pub(super) fn next_deadline(&self, now: Instant, retry: bool) -> Option<Instant> {
@@ -137,6 +162,10 @@ impl WorkerRuntime {
             return Ok(false);
         }
         self.polling.synchronize();
+        #[cfg(test)]
+        self.polling
+            .test_control()
+            .note_serviced_revision(self.polling.revision());
         if self.context_revision != self.polling.revision() || self.context_recheck {
             self.rebuild_polling_context();
         }
@@ -177,9 +206,24 @@ impl WorkerRuntime {
                     .ok()
                     .and_then(|left| clock.boot_ns.checked_add(left))
             });
-        let Some(interval) = self.polling.begin(pollable, deadline_ns) else {
+        let reservation = self.polling.begin(pollable, deadline_ns);
+        #[cfg(test)]
+        if !pollable && self.test_snapshot().high {
+            self.polling
+                .test_control()
+                .note_idle_high(reservation.is_some());
+        }
+        let Some(interval) = reservation else {
             return Ok(initial);
         };
+        #[cfg(test)]
+        let start = self.test_snapshot();
+        #[cfg(test)]
+        let ctl = self.polling.test_control();
+        #[cfg(test)]
+        if ctl.armed(polling::testing::Point::Reserved) {
+            ctl.arrive(polling::testing::Point::Reserved, start.clone());
+        }
         let mut failure = None;
         let reason = 'busy: loop {
             if self.shared.is_closing() {
@@ -194,6 +238,10 @@ impl WorkerRuntime {
                 self.context_recheck = true;
                 break "calibration_context_mismatch";
             }
+            #[cfg(test)]
+            let mut query_snapshot = ctl
+                .armed(polling::testing::Point::FeatureQuery)
+                .then(|| self.test_snapshot());
             for device in &mut self.devices {
                 let stop = || {
                     if self.shared.is_closing() {
@@ -210,15 +258,27 @@ impl WorkerRuntime {
                 if let Some(reason) = stop() {
                     break 'busy reason;
                 }
+                #[cfg(test)]
+                if let Some(snapshot) = query_snapshot.take() {
+                    ctl.arrive(polling::testing::Point::FeatureQuery, snapshot);
+                }
                 let checked = device.features.as_mut().map(|features| features.check());
+                #[cfg(test)]
+                if let Some(Err(e)) = &checked {
+                    ctl.note_query_errno(e.raw_os_error());
+                }
                 if matches!(checked, Some(Err(_))) {
                     device.features = None;
                 }
-                if let Some(reason) = stop() {
-                    break 'busy reason;
-                }
+                let stopped = stop();
                 let reason = match checked {
-                    Some(Ok(true)) => continue,
+                    Some(Ok(true)) => {
+                        if let Some(reason) = stopped {
+                            break 'busy reason;
+                        } else {
+                            continue;
+                        }
+                    }
                     Some(Ok(false)) => "calibration_context_mismatch",
                     Some(Err(_)) => "offload_query_failed",
                     None => "context_unavailable",
@@ -255,8 +315,14 @@ impl WorkerRuntime {
                 break "bounded_segment_limit";
             }
         };
+        #[cfg(test)]
+        let mut settlement = None;
         let reason = match interval.finish() {
             Ok(record) => {
+                #[cfg(test)]
+                {
+                    settlement = Some(record);
+                }
                 self.polling
                     .log_polling_ledger(self.owner_id, &record, reason);
                 reason
@@ -267,6 +333,26 @@ impl WorkerRuntime {
             }
         };
         self.polling.leave(reason);
+        #[cfg(test)]
+        {
+            let end = self.test_snapshot();
+            let rx =
+                |snap: &polling::testing::Snapshot| snap.queues.iter().map(|q| q.counters.rx).sum();
+            ctl.note_exit(polling::testing::Exit {
+                reason,
+                probe_rounds: end.probe_rounds,
+                published_packets: end
+                    .queues
+                    .iter()
+                    .map(|q| q.counters.published_packets)
+                    .sum(),
+                settlement,
+                start_cursors: start.cursors,
+                cursors: end.cursors,
+                start_rx: rx(&start),
+                rx_packets: rx(&end),
+            });
+        }
         failure.map_or(Ok(true), Err)
     }
 }

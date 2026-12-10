@@ -676,7 +676,7 @@ async fn terminal_device_error_escapes_a_real_output_blocked_join_without_refund
         }
         let mut warned = false;
         let result = tokio::time::timeout(Duration::from_secs(1), join_endpoints(&mut owner,
-            |_| Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, "invalid CQ").into())), Instant::now(), &mut warned)).await.expect("fatal I/O must escape before the supervisor join");
+            |_| Poll::Ready(io::Error::new(io::ErrorKind::InvalidData, "invalid CQ").into()), Instant::now(), &mut warned)).await.expect("fatal I/O must escape before the supervisor join");
         assert!(result.is_err());
         assert_eq!(budget.used(), retained);
         assert!(output.packet().ends_with(b"CQ owned"));

@@ -1,4 +1,4 @@
-use super::{TOKEN_TOPOLOGY, WorkerEpoll};
+use super::{TEST_TOKEN, WorkerEpoll};
 use crate::control::direct_io::{epoll::TOKEN_DIRECT_BIT, tcp::tests::*};
 use honk_netstack::MemoryBudget;
 use std::io::Write;
@@ -65,7 +65,7 @@ fn shared_dispatch_preserves_other_sources_and_rejects_stale_tokens() {
         .add_fd(
             watch.as_raw_fd(),
             (libc::EPOLLIN | libc::EPOLLET) as u32,
-            TOKEN_TOPOLOGY,
+            TEST_TOKEN,
         )
         .unwrap();
     drop(writer);
@@ -104,7 +104,7 @@ fn shared_dispatch_preserves_other_sources_and_rejects_stale_tokens() {
         for event in &events[..count] {
             let token = event.u64;
             match token {
-                TOKEN_TOPOLOGY => {
+                TEST_TOKEN => {
                     assert_ne!(event.events & libc::EPOLLIN as u32, 0);
                     saw_topology = true;
                 }

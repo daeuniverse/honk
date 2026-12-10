@@ -232,8 +232,8 @@ async fn natural_and_fair(rig: &mut Rig) -> anyhow::Result<()> {
     rig.pump.set("b", true).await?;
     let before_a = rig.a().state().await?;
     let before_b = rig.b().state().await?;
-    rig.a().ready.fairness.send(true)?;
-    rig.b().ready.fairness.send(true)?;
+    rig.a().ready.control.fairness(true)?;
+    rig.b().ready.control.fairness(true)?;
     let a = qualified(rig.a(), &before_a).await?;
     let b = qualified(rig.b(), &before_b).await?;
     ensure!(
@@ -241,7 +241,7 @@ async fn natural_and_fair(rig: &mut Rig) -> anyhow::Result<()> {
             && a.fair_thread == Some(a.owner_thread)
             && b.fair_turns > before_b.fair_turns
             && b.fair_thread == Some(b.owner_thread),
-        "Busy and competitor did not share an actual LocalSet/OS-thread opportunity: {a:?}, {b:?}"
+        "Busy and competitor did not share an actual packet epoll thread: {a:?}, {b:?}"
     );
     let a = rig
         .a()
@@ -315,8 +315,8 @@ async fn natural_and_fair(rig: &mut Rig) -> anyhow::Result<()> {
         );
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    rig.a().ready.fairness.send(false)?;
-    rig.b().ready.fairness.send(false)?;
+    rig.a().ready.control.fairness(false)?;
+    rig.b().ready.control.fairness(false)?;
     Ok(())
 }
 

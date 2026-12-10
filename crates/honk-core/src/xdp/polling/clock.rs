@@ -19,6 +19,10 @@ fn timespec_ns(value: TimeSpec) -> io::Result<u64> {
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
+pub(in crate::xdp) fn monotonic_ns() -> io::Result<u64> {
+    timespec_ns(clock_gettime(ClockId::CLOCK_MONOTONIC)?)
+}
+
 pub(crate) fn boottime_ns() -> io::Result<u64> {
     timespec_ns(clock_gettime(ClockId::CLOCK_BOOTTIME)?)
 }

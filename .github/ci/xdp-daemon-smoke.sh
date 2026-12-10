@@ -721,11 +721,14 @@ if [[ -n ${HONK_XDP_CORE_TEST_BIN:-} ]]; then
     detach_test=xdp::tests::driven_kernel::gateway::gateway_close_detaches_links_after_backend_unregister_timeout
     full_gateway_test=xdp::gateway::policy::tests::kernel_gateway_full_program_adaptive_endpoint_verifies_and_preserves_packets
     cq_test=xdp::tests::driven_kernel::gateway::udp_slots_resume_only_after_real_cq
+    g17_test=xdp::tests::driven_kernel::gateway::gateway_g17_real_veth_transmit_cq_and_early_release
     for test in \
-        "$cq_test" "$full_gateway_test" "$detach_test" "$driven_test" "$multiqueue_test" "$adaptive_test"; do
+        "$g17_test" "$cq_test" "$full_gateway_test" "$detach_test" "$driven_test" "$multiqueue_test" "$adaptive_test"; do
         [[ $(ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --list --format terse) == "$test: test" ]] || fail "missing ignored Core regression: $test"
     done
     ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$full_gateway_test" --exact --ignored --test-threads=1 --nocapture | tee "$work/gateway-full-program.log"
+    mkdir "$work/g17-cq"
+    ip netns exec dut env HONK_XDP_ARTIFACT_ROOT="$work/g17-cq" "$HONK_XDP_CORE_TEST_BIN" "$g17_test" --exact --ignored --test-threads=1 --nocapture | tee "$work/g17-cq/result.log"
     mkdir "$work/udp-slot-cq"
     ip netns exec dut env HONK_XDP_ARTIFACT_ROOT="$work/udp-slot-cq" "$HONK_XDP_CORE_TEST_BIN" "$cq_test" --exact --ignored --test-threads=1 --nocapture | tee "$work/udp-slot-cq/result.log"
     mkdir "$work/detach-timeout"

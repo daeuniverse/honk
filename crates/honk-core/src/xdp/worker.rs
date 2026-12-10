@@ -4,7 +4,7 @@ mod adaptive;
 pub(crate) mod epoll;
 mod runtime;
 #[cfg(test)]
-mod startup_tests;
+pub(in crate::xdp) mod startup_tests;
 #[cfg(test)]
 mod tests;
 use futures::task::AtomicWaker;
@@ -634,25 +634,32 @@ impl CellPool {
             + 256 * 1024
             + size_of::<WorkerRuntime>()
             + size_of::<OwnerSlot>()
+            + size_of::<honk_xsk::KickGate>()
+            + 2 * size_of::<usize>()
             + size_of::<State>()
             + size_of::<OwnerContext>()
             + size_of::<RelayOwner>()
             + size_of::<Worker>()
             + 3 * DESTINATION * (size_of::<Envelope>() + 4 * size_of::<usize>())
             + 4096;
-        let bytes = extent
-            .checked_mul(CELLS)
-            .and_then(|n| n.checked_add(CELLS * (size_of::<Cell>() + 128)))
-            .and_then(|n| n.checked_add(usize::from(workers) * per_owner))
-            .and_then(|n| n.checked_add(ports.checked_mul(4096)?))
-            .and_then(|n| n.checked_add(size_of::<Shared>() + 65536))
-            .ok_or_else(|| io::Error::other("worker storage overflow"))?;
+        let cells = if workers == 0 { 0 } else { CELLS };
+        let bytes = if workers == 0 {
+            size_of::<Shared>() + size_of::<CellPool>()
+        } else {
+            extent
+                .checked_mul(cells)
+                .and_then(|n| n.checked_add(cells * (size_of::<Cell>() + 128)))
+                .and_then(|n| n.checked_add(usize::from(workers) * per_owner))
+                .and_then(|n| n.checked_add(ports.checked_mul(4096)?))
+                .and_then(|n| n.checked_add(size_of::<Shared>() + 65536))
+                .ok_or_else(|| io::Error::other("worker storage overflow"))?
+        };
         let memory = budget
             .reserve(bytes)
             .ok_or_else(|| io::Error::other("XDP worker storage capacity"))?;
         let mut free = Vec::new();
-        free.try_reserve_exact(CELLS).map_err(io::Error::other)?;
-        for slot in 0..CELLS {
+        free.try_reserve_exact(cells).map_err(io::Error::other)?;
+        for slot in 0..cells {
             let mut bytes = Vec::new();
             bytes.try_reserve_exact(extent).map_err(io::Error::other)?;
             bytes.resize(extent, 0);
@@ -748,6 +755,7 @@ struct State {
     ready: bool,
     queues_registered: bool,
     drain: Drain,
+    rollback: bool,
     stop: bool,
     exited: bool,
     failure: Option<anyhow::Error>,
@@ -756,7 +764,6 @@ struct State {
 struct LifecycleState {
     owners: Box<[State]>,
     activated: bool,
-    rollback: bool,
     startup_error: Option<anyhow::Error>,
 }
 
@@ -769,19 +776,12 @@ impl LifecycleState {
     }
 }
 
-#[derive(Clone, Copy)]
-enum KickGate {
-    Active,
-    Until(Instant),
-    Revoked,
-}
-
 type OwnerContext = Option<Result<String, &'static str>>;
 
 struct OwnerSlot {
     sender: mpsc::Sender<Envelope>,
     wake: futures::task::AtomicWaker,
-    kick_gate: Mutex<KickGate>,
+    kick_gate: Arc<honk_xsk::KickGate>,
     context_changed: AtomicBool,
     #[cfg(test)]
     control: OnceLock<Arc<polling::testing::Control>>,
@@ -845,9 +845,6 @@ impl Shared {
         budget: &Arc<MemoryBudget>,
         admission: Arc<AtomicBool>,
     ) -> io::Result<(Arc<Self>, Vec<mpsc::Receiver<Envelope>>)> {
-        if workers == 0 {
-            return Err(io::Error::other("XDP capture requires an owner"));
-        }
         let pool = CellPool::new(extent, workers, ports, budget)?;
         let coordinator_wake = Arc::<AtomicWaker>::default();
         let peers = PeerAuthority::new(
@@ -863,7 +860,7 @@ impl Shared {
                 OwnerSlot {
                     sender,
                     wake: Default::default(),
-                    kick_gate: Mutex::new(KickGate::Active),
+                    kick_gate: Arc::default(),
                     context_changed: AtomicBool::new(true),
                     #[cfg(test)]
                     control: OnceLock::new(),
@@ -881,7 +878,6 @@ impl Shared {
                 lifecycle: Mutex::new(LifecycleState {
                     owners: (0..workers).map(|_| State::default()).collect(),
                     activated: false,
-                    rollback: false,
                     startup_error: None,
                 }),
                 contexts: Mutex::new((0..workers).map(|_| None).collect()),
@@ -898,7 +894,7 @@ impl Shared {
     }
 
     #[cfg(test)]
-    fn test_control(&self, owner: usize) -> &Arc<polling::testing::Control> {
+    pub(in crate::xdp) fn test_control(&self, owner: usize) -> &Arc<polling::testing::Control> {
         self.slots[owner]
             .control
             .get()
@@ -906,22 +902,19 @@ impl Shared {
     }
 
     // Reserve the complete set before handing any fence to a worker or publishing a scope.
-    pub(super) fn prepare_relays(
-        &self,
-        budget: &Arc<MemoryBudget>,
-    ) -> io::Result<Option<tokio::runtime::Runtime>> {
+    pub(super) fn prepare_relays(&self, budget: &Arc<MemoryBudget>) -> io::Result<bool> {
         let owners: io::Result<Box<[_]>> = (0..self.workers)
             .map(|_| RelayOwner::reserve(budget))
             .collect();
         let owners = match owners {
             Ok(owners) => owners,
-            Err(error) if error.kind() == io::ErrorKind::OutOfMemory => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::OutOfMemory => return Ok(false),
             Err(error) => return Err(error),
         };
         self.relays
             .set(owners)
             .map_err(|_| io::Error::other("XDP relay owners already reserved"))?;
-        self.start_relay(0)
+        Ok(true)
     }
 
     fn start_relay(&self, id: usize) -> io::Result<Option<tokio::runtime::Runtime>> {
@@ -1006,7 +999,7 @@ impl Shared {
         })
     }
 
-    fn wake_coordinator(&self) {
+    pub(super) fn wake_coordinator(&self) {
         self.coordinator_wake.wake();
     }
 
@@ -1014,11 +1007,6 @@ impl Shared {
         for id in 0..self.slots.len() {
             self.wake_worker(id);
         }
-    }
-
-    pub(super) fn arm_primary(&self, cx: &Context<'_>) {
-        self.slots[0].wake.register(cx.waker());
-        self.coordinator_wake.register(cx.waker());
     }
 
     pub(super) fn wake_worker(&self, worker: usize) {
@@ -1039,7 +1027,7 @@ impl Shared {
         }
     }
 
-    fn is_closing(&self) -> bool {
+    pub(super) fn is_closing(&self) -> bool {
         self.closing.load(Ordering::Acquire)
     }
 
@@ -1095,33 +1083,24 @@ impl Shared {
     }
 
     pub(super) fn begin_close(&self) {
-        self.fence_admission(self.lifecycle.lock(), KickGate::Active, false);
+        self.fence_admission(self.lifecycle.lock(), Drain::Unarmed, false);
     }
 
     fn fence_admission(
         &self,
         state: parking_lot::MutexGuard<'_, LifecycleState>,
-        next: KickGate,
+        next: Drain,
         isolate: bool,
     ) {
         self.closing.store(true, Ordering::Release);
         self.admission.store(false, Ordering::SeqCst);
         drop(state);
         // No lifecycle guard nests with a kick. Revocation waits out the actual syscall.
-        match next {
-            KickGate::Active => {}
-            KickGate::Until(_) => {
-                for slot in &self.slots[1..] {
-                    let mut gate = slot.kick_gate.lock();
-                    if matches!(*gate, KickGate::Active) {
-                        *gate = next;
-                    }
-                }
-            }
-            KickGate::Revoked => {
-                for slot in &self.slots {
-                    *slot.kick_gate.lock() = next;
-                }
+        for slot in &self.slots {
+            match next {
+                Drain::Until(at) => slot.kick_gate.until(at),
+                Drain::Revoked => slot.kick_gate.revoke(),
+                _ => {}
             }
         }
         failure_step(isolate, "wake fenced coordinator", || {
@@ -1138,40 +1117,31 @@ impl Shared {
         for owner in &mut state.owners {
             owner.drain = Drain::Revoked;
         }
-        self.fence_admission(state, KickGate::Revoked, std::thread::panicking());
+        self.fence_admission(state, Drain::Revoked, std::thread::panicking());
     }
 
-    pub(super) fn quiesce(&self, deadline: Instant) {
+    pub(super) fn quiesce(&self, ids: impl Iterator<Item = usize>, deadline: Instant) {
         let mut state = self.lifecycle.lock();
-        for owner in &mut state.owners[1..] {
+        for id in ids {
+            let owner = &mut state.owners[id];
             if matches!(owner.drain, Drain::Unarmed) {
                 owner.drain = Drain::Until(deadline);
             }
         }
-        self.fence_admission(state, KickGate::Until(deadline), false);
+        self.fence_admission(state, Drain::Until(deadline), false);
     }
 
-    fn with_kick_gate(
-        &self,
-        id: usize,
-        allow_active: bool,
-        kick: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
-        let gate = self.slots[id].kick_gate.lock();
-        match *gate {
-            KickGate::Active if allow_active => kick(),
-            KickGate::Until(at) if Instant::now() < at => kick(),
-            _ => Ok(()),
-        }
+    pub(super) fn diag_workers(&self) -> u8 {
+        self.workers.max(1)
+    }
+
+    pub(super) fn kick_gate(&self, id: usize) -> Arc<honk_xsk::KickGate> {
+        self.slots[id].kick_gate.clone()
     }
 
     fn acknowledge_quiescence(&self, id: usize) {
-        {
-            let mut gate = self.slots[id].kick_gate.lock();
-            if !matches!(*gate, KickGate::Until(at) if Instant::now() < at) {
-                return;
-            }
-            *gate = KickGate::Revoked;
+        if !self.slots[id].kick_gate.acknowledge() {
+            return;
         }
         let mut lifecycle = self.lifecycle.lock();
         let state = &mut lifecycle.owners[id];
@@ -1188,25 +1158,22 @@ impl Shared {
     }
 
     #[cold]
-    pub(super) fn unquiesced_workers(&self) -> Vec<usize> {
-        self.lifecycle
-            .lock()
-            .owners
-            .iter()
-            .enumerate()
-            .skip(1)
-            .filter_map(|(id, owner)| (!matches!(owner.drain, Drain::Quiesced)).then_some(id))
+    pub(super) fn unquiesced_workers(&self, ids: impl Iterator<Item = usize>) -> Vec<usize> {
+        let state = self.lifecycle.lock();
+        ids.filter(|&id| !matches!(state.owners[id].drain, Drain::Quiesced))
             .collect()
     }
 
-    pub(super) fn poll_quiesced(&self, cx: &mut Context<'_>) -> Poll<anyhow::Result<()>> {
-        if self.workers == 1 {
-            return Poll::Ready(Ok(()));
-        }
+    pub(super) fn poll_quiesced(
+        &self,
+        cx: &mut Context<'_>,
+        ids: impl Iterator<Item = usize>,
+    ) -> Poll<anyhow::Result<()>> {
         self.coordinator_wake.register(cx.waker());
         let state = self.lifecycle.lock();
         let mut complete = true;
-        for (id, owner) in state.owners.iter().enumerate().skip(1) {
+        for id in ids {
+            let owner = &state.owners[id];
             if let Some(error) = &owner.failure {
                 return Poll::Ready(Err(anyhow::anyhow!("{error:#}")));
             }
@@ -1232,13 +1199,13 @@ impl Shared {
         for owner in &mut state.owners {
             owner.drain = Drain::Revoked;
         }
-        self.fence_admission(state, KickGate::Revoked, true);
+        self.fence_admission(state, Drain::Revoked, true);
     }
 
     pub(super) fn reject_startup(&self, error: anyhow::Error) {
         let mut state = self.lifecycle.lock();
         state.startup_error.get_or_insert(error);
-        self.fence_admission(state, KickGate::Active, false);
+        self.fence_admission(state, Drain::Unarmed, false);
     }
 }
 
@@ -1692,7 +1659,12 @@ impl Shared {
     }
 
     pub(super) fn ready(&self, worker: usize) {
-        self.lifecycle.lock().owners[worker].ready = true;
+        let mut state = self.lifecycle.lock();
+        if state.owners[worker].rollback {
+            return;
+        }
+        state.owners[worker].ready = true;
+        drop(state);
         self.wake_coordinator();
     }
 
@@ -1764,64 +1736,42 @@ fn locally_retained_tcp(driver: &PacketDriver, view: PacketView<'_>) -> bool {
     )
 }
 
-struct WorkerDevice {
-    index: usize,
-    info: Arc<DeviceInfo>,
+pub(super) struct WorkerDevice {
+    pub(super) index: usize,
+    pub(super) info: Arc<DeviceInfo>,
     capture: GeneralCapture,
     role: InterfaceRole,
-    queues: Vec<Queue>,
+    pub(super) queues: Vec<Queue>,
     features: Option<FeatureQuery>,
 }
 
 impl WorkerDevice {
-    fn split(devices: &mut [Device], workers: usize) -> Vec<Vec<Self>> {
-        let mut groups: Vec<Vec<Self>> = (1..workers)
+    pub(super) fn split(devices: &mut [ControlDevice], workers: usize) -> Vec<Vec<Self>> {
+        let mut groups: Vec<_> = (0..workers)
             .map(|_| Vec::with_capacity(devices.len()))
             .collect();
-        if groups.is_empty() {
-            return groups;
-        }
         for (index, device) in devices.iter_mut().enumerate() {
-            let count = device.queues.len();
-            for (slot, group) in groups.iter_mut().enumerate() {
-                let id = slot + 1;
+            for group in &mut groups {
                 group.push(Self {
                     index,
-                    info: Arc::clone(&device.info),
+                    info: device.info.clone(),
                     capture: device.capture.clone(),
                     role: device.role,
-                    queues: Vec::with_capacity(count / workers + usize::from(id < count % workers)),
+                    queues: Vec::with_capacity(device.queues.len().div_ceil(workers)),
                     features: None,
                 });
             }
-            let original = std::mem::replace(
-                &mut device.queues,
-                Vec::with_capacity(count.div_ceil(workers)),
-            );
-            for queue in original {
-                let id = queue_owner(queue.id, workers);
-                if id == 0 {
-                    device.queues.push(queue);
-                } else {
-                    groups[id - 1][index].queues.push(queue);
-                }
+            for queue in std::mem::take(&mut device.queues) {
+                groups[queue_owner(queue.id, workers)][index]
+                    .queues
+                    .push(queue);
             }
         }
         groups
     }
-
-    fn restore(owned: Vec<Self>, devices: &mut [Device]) {
-        for mut member in owned {
-            if !member.queues.is_empty() {
-                let queues = &mut devices[member.index].queues;
-                queues.append(&mut member.queues);
-                queues.sort_unstable_by_key(|q| q.id);
-            }
-        }
-    }
 }
 
-type ParkedRealms = [Vec<Realm>; MAX_XDP_WORKERS as usize - 1];
+type ParkedRealms = [Vec<Realm>; MAX_XDP_WORKERS as usize];
 
 pub(super) struct StartupGrant {
     realms: Vec<Realm>,
@@ -1874,7 +1824,7 @@ impl StartupGrant {
         let parked = widen
             .as_ref()
             .map(|_| Arc::new(Mutex::new(ParkedRealms::default())));
-        let mut votes = [const { None }; MAX_XDP_WORKERS as usize - 1];
+        let mut votes = [const { None }; MAX_XDP_WORKERS as usize];
         for (index, (grant, realms)) in grants.into_iter().zip(secondary.iter_mut()).enumerate() {
             let window = parked.as_ref().map(|groups| {
                 let (bound, wait) = oneshot::channel();
@@ -1914,7 +1864,7 @@ impl StartupGrant {
 }
 
 pub(super) struct Worker {
-    owner_id: usize,
+    pub(super) owner_id: usize,
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<Vec<WorkerDevice>>>,
 }
@@ -1962,6 +1912,8 @@ impl Worker {
         host_realms_present: bool,
         shutdown: Arc<crate::control::ShutdownIntent>,
     ) -> io::Result<Self> {
+        #[cfg(test)]
+        polling.test_control().bind(&shared, owner_id);
         #[cfg(test)]
         assert!(
             shared.slots[owner_id]
@@ -2015,6 +1967,8 @@ impl Worker {
                     Ok(Err(error)) if !ready => {
                         // Setup never published this owner. Return the actual queues for normal
                         // detach and CQ accounting. Dropping its drivers restores their join rights.
+                        #[cfg(test)]
+                        thread_shared.test_control(owner_id).fail_pending();
                         thread_shared.reject_startup(error);
                         worker.drain_startup_mailbox();
                         futures::executor::block_on(thread_shared.join_relay(owner_id));
@@ -2030,6 +1984,8 @@ impl Worker {
                         worker,
                         || thread_shared.failed(owner_id, error),
                         |worker| {
+                            #[cfg(test)]
+                            thread_shared.test_control(owner_id).fail_pending();
                             fail_local_applications(&mut worker.realms, true);
                         },
                     );
@@ -2062,13 +2018,13 @@ impl Worker {
         Arc::clone(self.shared.test_control(self.owner_id))
     }
 
-    async fn join(&mut self, devices: &mut [Device]) -> anyhow::Result<()> {
+    async fn join(&mut self) -> anyhow::Result<Vec<WorkerDevice>> {
         {
             let mut lifecycle = self.shared.lifecycle.lock();
             if !lifecycle.owners[self.owner_id].stop {
                 lifecycle.owners[self.owner_id].stop = true;
                 self.shared
-                    .fence_admission(lifecycle, KickGate::Active, false);
+                    .fence_admission(lifecycle, Drain::Unarmed, false);
             }
         }
         poll_fn(|cx| {
@@ -2084,89 +2040,82 @@ impl Worker {
             }
         })
         .await?;
-        if let Some(thread) = self.thread.take() {
-            let owned = tokio::task::spawn_blocking(move || thread.join())
-                .await
-                .map_err(anyhow::Error::from)?
-                .map_err(|_| anyhow::anyhow!("XDP worker {} thread panicked", self.owner_id))?;
-            WorkerDevice::restore(owned, devices);
-        }
-        Ok(())
+        let thread = self.thread.take().expect("live worker join");
+        tokio::task::spawn_blocking(move || thread.join())
+            .await?
+            .map_err(|_| anyhow::anyhow!("XDP worker {} thread panicked", self.owner_id))
     }
 
     pub(super) async fn stop_and_join(
         shared: &Shared,
         threads: &mut Vec<Self>,
-        devices: &mut [Device],
+        rollback_queues: &mut Vec<Vec<WorkerDevice>>,
         rollback: bool,
+        started: Instant,
+        warned: &mut bool,
     ) -> anyhow::Result<()> {
         {
             let mut state = shared.lifecycle.lock();
             if rollback && state.activated {
                 return Ok(());
             }
-            state.rollback |= rollback;
-            for owner in &mut state.owners[1..] {
-                owner.stop = true;
+            for worker in &*threads {
+                let owner = &mut state.owners[worker.owner_id];
+                if !rollback || !owner.ready {
+                    owner.stop = true;
+                    owner.rollback = rollback;
+                }
             }
-            shared.fence_admission(state, KickGate::Active, false);
+            shared.fence_admission(state, Drain::Unarmed, false);
         }
-        let mut failure = None;
-        for worker in threads.iter_mut() {
-            fold_capture_result(&mut failure, worker.join(devices).await);
+        let mut i = 0;
+        while i < threads.len() {
+            if rollback && !shared.lifecycle.lock().owners[threads[i].owner_id].rollback {
+                i += 1;
+                continue;
+            }
+            let owned = warn_delayed(threads[i].join(), started, warned).await?;
+            threads.remove(i);
+            if owned.iter().any(|d| !d.queues.is_empty()) {
+                rollback_queues.push(owned);
+            }
         }
-        if failure.is_none() {
-            threads.clear();
-        }
-        failure.map_or(Ok(()), Err)
+        Ok(())
     }
 }
 
-impl Runtime {
+impl Coordinator {
     pub(super) fn start_workers(
         &mut self,
-        receivers: impl ExactSizeIterator<Item = mpsc::Receiver<Envelope>>,
-        shutdown: &Arc<crate::control::ShutdownIntent>,
-    ) -> io::Result<Vec<oneshot::Sender<StartupGrant>>> {
-        if self.workers.is_closing() {
-            return Err(io::Error::other("XDP worker startup closed"));
-        }
-        let mut groups = WorkerDevice::split(&mut self.devices, usize::from(self.workers.workers));
-        assert_eq!(groups.len(), receivers.len());
-        let mut grants = Vec::with_capacity(groups.len());
-        for (slot, receiver) in receivers.enumerate() {
-            let id = slot + 1;
-            let started = if self.workers.is_closing() {
-                Err(io::Error::other("XDP worker startup closed"))
-            } else {
-                let (grant, startup) = oneshot::channel();
-                grants.push(grant);
-                Worker::start(
-                    id,
-                    Arc::clone(&self.workers),
-                    &mut groups[slot],
-                    self.endpoints.clone(),
-                    receiver,
-                    startup,
-                    self.polling.participant(),
-                    Arc::clone(&self.polling_budget),
-                    self.tokio_workers,
-                    !self.gateway_maps.host_realms().is_empty(),
-                    Arc::clone(shutdown),
-                )
-            };
-            match started {
-                Ok(worker) => self.secondaries.push(worker),
-                Err(error) => {
-                    self.workers.begin_close();
-                    for group in groups {
-                        WorkerDevice::restore(group, &mut self.devices);
-                    }
-                    return Err(error);
-                }
+        inboxes: Vec<mpsc::Receiver<Envelope>>,
+        budget: &Arc<MemoryBudget>,
+        tokio_workers: usize,
+        host: bool,
+        process: Option<crate::control::poll_budget::ProcessPollBudget>,
+    ) -> io::Result<()> {
+        assert_eq!(inboxes.len(), self.rollback_queues.len());
+        for (id, (queues, receiver)) in self.rollback_queues.iter_mut().zip(inboxes).enumerate() {
+            if self.workers.is_closing() {
+                return Err(io::Error::other("XDP worker startup closed"));
             }
+            let (grant, startup) = oneshot::channel();
+            self.worker_threads.push(Worker::start(
+                id,
+                self.workers.clone(),
+                queues,
+                self.endpoints.clone(),
+                receiver,
+                startup,
+                AdaptivePoll::new(self.publication.clone(), process.clone()),
+                budget.clone(),
+                tokio_workers,
+                host,
+                self.shutdown.clone(),
+            )?);
+            self.grants.push(grant);
         }
-        Ok(grants)
+        self.rollback_queues.clear();
+        Ok(())
     }
 }
 
@@ -2242,88 +2191,7 @@ impl Shared {
     }
 }
 
-impl Runtime {
-    pub(super) fn poll_handoffs(
-        &mut self,
-        cx: &mut Context<'_>,
-        now: Instant,
-    ) -> anyhow::Result<usize> {
-        if let Poll::Ready(error) = self.workers.poll_worker_failure(cx) {
-            return Err(error);
-        }
-        let mut progress = 0;
-        for _ in 0..BATCH {
-            let envelope = match self.inbox.poll_recv(cx) {
-                Poll::Ready(Some(envelope)) => envelope,
-                _ => break,
-            };
-            if self.closing {
-                progress += 1;
-                continue;
-            }
-            let local = self
-                .realms
-                .iter_mut()
-                .find(|r| r.realm_id == envelope.path.realm && r.driver.is_local())
-                .map(|r| &mut r.driver);
-            let result = match envelope.payload {
-                Payload::Endpoint { .. } => {
-                    envelope.receive_endpoint(&self.workers, &self.endpoints, now, local)
-                }
-                Payload::Fragment => {
-                    self.workers
-                        .dispatch_envelope(&self.endpoints, envelope, local)
-                }
-            };
-            match result {
-                Ok(report) if report.qualified_rx => {
-                    qualify_packet(&mut self.qualified_rx, &mut self.qualification_unavailable)
-                }
-                Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
-                    ) => {}
-                Err(error) => return Err(error.into()),
-            }
-            progress += 1;
-        }
-        Ok(progress)
-    }
-}
-
-struct CoordinatorJoin {
-    thread: Option<std::thread::JoinHandle<()>>,
-    completion: Option<tokio::sync::oneshot::Receiver<(Option<ControlPlane>, anyhow::Result<()>)>>,
-    shutdown: Arc<crate::control::ShutdownIntent>,
-    admission: Arc<AtomicBool>,
-    shared_runtime: tokio::runtime::Handle,
-}
-
-impl Drop for CoordinatorJoin {
-    fn drop(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            self.shutdown.request();
-            self.admission.store(false, Ordering::SeqCst);
-            if let Some(completion) = self.completion.take() {
-                self.shared_runtime.spawn(async move {
-                    match completion.await {
-                        Ok(result) if result.0.is_some() || result.1.is_ok() => {
-                            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
-                            drop(result);
-                        }
-                        _ => std::mem::forget(thread),
-                    }
-                });
-            } else {
-                std::mem::forget(thread);
-            }
-        }
-    }
-}
-
-async fn finish_coordinator(
+pub(super) async fn finish_coordinator(
     outcome: std::thread::Result<(Option<ControlPlane>, anyhow::Result<()>)>,
     capture: Option<&(Arc<Shared>, PacketEndpoints)>,
 ) -> (Option<ControlPlane>, anyhow::Result<()>) {
@@ -2362,87 +2230,6 @@ async fn finish_coordinator(
         workers.close_and_join_relays().await;
     }
     result
-}
-
-pub(super) async fn run_coordinator(
-    plane: ControlPlane,
-    admission: Arc<AtomicBool>,
-    pname_support: crate::ebpf::PnameSupportCell,
-) -> (Option<ControlPlane>, anyhow::Result<()>) {
-    let shared_runtime = tokio::runtime::Handle::current();
-    let shutdown = plane.shutdown_intent();
-    let (send, receive) = tokio::sync::oneshot::channel();
-    let runtime_handle = shared_runtime.clone();
-    let thread_admission = Arc::clone(&admission);
-    let pending_plane = Arc::new(Mutex::new(Some(plane)));
-    let thread_plane = Arc::clone(&pending_plane);
-    let thread = match std::thread::Builder::new()
-        .name("honk-xdp-0".into())
-        .stack_size(THREAD_STACK)
-        .spawn(move || {
-            let plane = thread_plane
-                .lock()
-                .take()
-                .expect("one coordinator plane handoff");
-            // The caller keeps driving Tokio I/O, timers and spawned tasks while capture
-            // occupies this thread. Cold capture futures still run on the coordinator.
-            let mut capture = None;
-            let mut primary_relay = None;
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                runtime_handle.block_on(super::run_capture(
-                    plane,
-                    thread_admission,
-                    pname_support,
-                    runtime_handle.clone(),
-                    &mut capture,
-                    &mut primary_relay,
-                ))
-            }));
-            let result = runtime_handle.block_on(finish_coordinator(outcome, capture.as_ref()));
-            // Its children and their parents have joined; Tokio runtime destruction can block.
-            drop(primary_relay);
-            let retained = result.0.is_none() && result.1.is_err();
-            let _ = send.send(result);
-            if retained {
-                loop {
-                    std::thread::park();
-                }
-            }
-        }) {
-        Ok(thread) => thread,
-        Err(error) => return (pending_plane.lock().take(), Err(error.into())),
-    };
-    let mut join = CoordinatorJoin {
-        thread: Some(thread),
-        completion: Some(receive),
-        shutdown,
-        admission,
-        shared_runtime,
-    };
-    let result = join
-        .completion
-        .as_mut()
-        .expect("coordinator result custody")
-        .await;
-    join.completion.take();
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => return (None, Err(error.into())),
-    };
-    if result.0.is_none() && result.1.is_err() {
-        // The fenced thread and its I/O runtime are still retaining real custody.
-        std::mem::forget(join.thread.take());
-        return result;
-    }
-    let thread = join.thread.take().unwrap();
-    match tokio::task::spawn_blocking(move || thread.join()).await {
-        Ok(Ok(())) => result,
-        Ok(Err(_)) => (
-            None,
-            Err(anyhow::anyhow!("XDP coordinator thread panicked")),
-        ),
-        Err(error) => (None, Err(error.into())),
-    }
 }
 
 impl Shared {

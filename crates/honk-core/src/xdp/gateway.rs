@@ -1222,6 +1222,7 @@ impl GatewayPublisher {
         &self,
         collector: &mut HoldCollector,
         now_ns: u64,
+        workers: &super::worker::Shared,
         retains: &mut dyn FnMut(&GatewayKey) -> bool,
     ) -> io::Result<()> {
         let Some(mut inner) = self.state.inner.try_lock() else {
@@ -1264,7 +1265,10 @@ impl GatewayPublisher {
                 bank,
                 self.maps.reason_count(GatewayReason::WouldPassDns).ok(),
             );
-        } else if inner.previous.is_none() && lan.is_some_and(|arb| arb.pending() == 0) {
+        } else if inner.previous.is_none()
+            && lan.is_some_and(|arb| arb.pending() == 0)
+            && !workers.is_closing()
+        {
             self.compact_static(&mut inner)?;
         }
         Ok(())

@@ -18,12 +18,14 @@ pub(in crate::xdp) enum ClockFault {
 pub(in crate::xdp) enum Point {
     Reserved,
     FeatureQuery,
+    BeforeQuiesce,
 }
 
 #[derive(Clone, Debug)]
 pub(in crate::xdp) struct Queue {
     pub device: String,
     pub id: u32,
+    pub zero_copy: bool,
     pub counters: PortCounters,
     pub rings: RingSnapshot,
 }
@@ -81,6 +83,12 @@ pub(in crate::xdp) struct ClockEvents {
 
 #[derive(Default)]
 pub(in crate::xdp) struct Control {
+    target: std::sync::OnceLock<(std::sync::Weak<crate::xdp::worker::Shared>, usize)>,
+    requests: Mutex<Requests>,
+    fair: std::sync::OnceLock<nix::sys::eventfd::EventFd>,
+    fair_enabled: std::sync::atomic::AtomicBool,
+    owner_thread: std::sync::OnceLock<std::thread::ThreadId>,
+    fair_thread: Mutex<(u64, Option<std::thread::ThreadId>)>,
     clock_fault: Mutex<ClockFault>,
     armed: Mutex<Option<Arc<PauseState>>>,
     pending: Mutex<Option<PendingWait>>,
@@ -103,7 +111,114 @@ struct PauseState {
 
 pub(in crate::xdp) struct Pause(Arc<PauseState>);
 
+pub(in crate::xdp) const FAIR_TOKEN: u64 = 1 << 61;
+
+type SnapshotResult = Result<Snapshot, &'static str>;
+enum Request {
+    Snapshot(tokio::sync::oneshot::Sender<SnapshotResult>),
+    Gap(std::time::Duration, tokio::sync::oneshot::Sender<()>),
+}
+#[derive(Default)]
+struct Requests {
+    pending: Vec<Request>,
+    terminal_snapshot: Option<SnapshotResult>,
+}
+
 impl Control {
+    pub fn bind(&self, shared: &Arc<crate::xdp::worker::Shared>, id: usize) {
+        assert!(self.target.set((Arc::downgrade(shared), id)).is_ok());
+    }
+    fn wake(&self) {
+        let (shared, id) = self.target.get().expect("registered packet owner");
+        if let Some(shared) = shared.upgrade() {
+            shared.wake_worker(*id);
+        }
+    }
+    pub async fn request_snapshot(&self) -> anyhow::Result<Snapshot> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut requests = self.requests.lock().unwrap();
+            if let Some(value) = &requests.terminal_snapshot {
+                return value.clone().map_err(anyhow::Error::msg);
+            }
+            requests.pending.push(Request::Snapshot(tx));
+        }
+        self.wake();
+        rx.await?.map_err(anyhow::Error::msg)
+    }
+    pub async fn request_gap(&self, duration: std::time::Duration) -> anyhow::Result<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut requests = self.requests.lock().unwrap();
+            anyhow::ensure!(requests.terminal_snapshot.is_none(), "packet owner retired");
+            requests.pending.push(Request::Gap(duration, tx));
+        }
+        self.wake();
+        rx.await?;
+        Ok(())
+    }
+    pub fn service(&self, snapshot: impl Fn() -> Snapshot) {
+        let pending = std::mem::take(&mut self.requests.lock().unwrap().pending);
+        for request in pending {
+            match request {
+                Request::Snapshot(reply) => {
+                    let _ = reply.send(Ok(snapshot()));
+                }
+                Request::Gap(duration, reply) => {
+                    std::thread::sleep(duration);
+                    let _ = reply.send(());
+                }
+            }
+        }
+    }
+    pub fn finish(&self, value: SnapshotResult) {
+        let mut requests = self.requests.lock().unwrap();
+        requests.terminal_snapshot = Some(value.clone());
+        for request in requests.pending.drain(..) {
+            if let Request::Snapshot(reply) = request {
+                let _ = reply.send(value.clone());
+            }
+        }
+    }
+    pub fn fail_pending(&self) {
+        self.finish(Err("packet owner retained or returned during startup"));
+    }
+    pub fn register_fair(
+        &self,
+        epoll: &crate::xdp::worker::epoll::WorkerEpoll,
+    ) -> std::io::Result<()> {
+        use nix::sys::eventfd::{EfdFlags, EventFd};
+        use std::os::fd::AsRawFd;
+        let fd = EventFd::from_flags(EfdFlags::EFD_NONBLOCK | EfdFlags::EFD_CLOEXEC)?;
+        epoll.add_fd(fd.as_raw_fd(), libc::EPOLLIN as u32, FAIR_TOKEN)?;
+        self.fair.set(fd).unwrap();
+        self.owner_thread.set(std::thread::current().id()).unwrap();
+        Ok(())
+    }
+    pub fn fairness(&self, enabled: bool) -> anyhow::Result<()> {
+        self.fair_enabled
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        if enabled {
+            self.fair.get().expect("registered fair fd").write(1)?;
+        }
+        Ok(())
+    }
+    pub fn fair_ready(&self) -> std::io::Result<()> {
+        let fd = self.fair.get().unwrap();
+        fd.read()?;
+        if self.fair_enabled.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut state = self.fair_thread.lock().unwrap();
+            state.0 += 1;
+            state.1 = Some(std::thread::current().id());
+            fd.write(1)?;
+        }
+        Ok(())
+    }
+    pub fn threads(&self) -> (std::thread::ThreadId, u64, Option<std::thread::ThreadId>) {
+        let (turns, fair) = *self.fair_thread.lock().unwrap();
+        (*self.owner_thread.get().unwrap(), turns, fair)
+    }
+
     pub fn clock_fault(&self) -> ClockFault {
         *self.clock_fault.lock().unwrap()
     }

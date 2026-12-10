@@ -26,7 +26,7 @@ fn timestamp() -> u128 {
 }
 
 struct Fixture {
-    runtime: Runtime,
+    runtime: Coordinator,
     owner: PacketEndpointOwner,
     config: Config,
     commands: tokio::sync::mpsc::Sender<crate::control::ControlCommand>,
@@ -123,13 +123,7 @@ impl Fixture {
     }
 
     async fn finish_after_capture_close(&mut self) -> anyhow::Result<()> {
-        super::finish_after_capture_close(
-            &mut self.runtime,
-            &mut self.owner,
-            &self.shutdown,
-            &self.backend,
-        )
-        .await
+        super::finish_after_capture_close(&mut self.runtime, &mut self.owner, &self.backend).await
     }
 }
 
@@ -363,25 +357,37 @@ async fn gateway_g08_real_publication_observes_packet_and_generation_windows() -
     }).await.context("G08 bounded real-publication fixture")?
 }
 
+fn open_veth_port(name: &str, queue: u32) -> anyhow::Result<(Port<Retained>, DeviceInfo)> {
+    guard();
+    let info = DeviceInfo::discover(name)?;
+    let port = Port::open(
+        info.ifindex,
+        queue,
+        BindMode::Copy,
+        device_sizing(info.mtu).0,
+        &MemoryBudget::new(CAPTURE_MEMORY),
+    )?;
+    ensure!(!port.zerocopy());
+    Ok((port, info))
+}
+
 #[tokio::test]
 #[ignore = "requires the daemon smoke's private disposable-VM namespaces, real veth AF_XDP transmit and CQ"]
 async fn gateway_g17_real_veth_transmit_cq_and_early_release() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let mut fixture = Fixture::start().await?;
-        let device = fixture
-            .runtime
-            .devices
-            .iter_mut()
-            .find(|device| device.info.name == "dut0")
-            .context("dut0")?;
-        let (endpoints, owner) = super::super::retention::gateway_g17_port_outputs(
-            device.queues[0].io.get_mut(),
-            device.info.ifindex,
-        )
-        .await?;
-        fixture.finish().await?;
+        let (mut port, info) = open_veth_port("dut0", 0)?;
+        let (endpoints, owner) =
+            super::super::retention::gateway_g17_port_outputs(&mut port, info.ifindex).await?;
+        ensure!(port.close().ready_for_backend_teardown());
+        port.close_socket();
         endpoints.shutdown().await?;
-        owner.run().await
+        owner.run().await?;
+        drop(port);
+        worker::startup_tests::mixed_rollback_real_ports(
+            open_veth_port("dut0", 0)?,
+            open_veth_port("dut0", 1)?,
+        )
+        .await
     })
     .await
     .context("G17 bounded real-veth fixture")?
@@ -391,19 +397,11 @@ async fn gateway_g17_real_veth_transmit_cq_and_early_release() -> anyhow::Result
 #[ignore = "requires the guarded disposable guest and a physical veth AF_XDP TX/CQ"]
 async fn udp_slots_resume_only_after_real_cq() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let mut fixture = Fixture::start().await?;
-        let device = fixture
-            .runtime
-            .devices
-            .iter_mut()
-            .find(|d| d.info.name == "dut0")
-            .context("dut0")?;
-        super::super::retention::udp_replies::real_cq(
-            device.queues[0].io.get_mut(),
-            device.info.ifindex,
-        )
-        .await?;
-        fixture.finish().await
+        let (mut port, info) = open_veth_port("dut0", 0)?;
+        super::super::retention::udp_replies::real_cq(&mut port, info.ifindex).await?;
+        ensure!(port.close().ready_for_backend_teardown());
+        port.close_socket();
+        Ok(())
     })
     .await
     .context("bounded UDP slot CQ fixture")?
@@ -472,7 +470,7 @@ async fn gateway_close_detaches_links_after_backend_unregister_timeout() -> anyh
     .context("bounded gateway unregister timeout fixture")?
 }
 
-fn fixture_program_id(publisher: &GatewayPublisher, device: &Device) -> io::Result<u32> {
+fn fixture_program_id(publisher: &GatewayPublisher, device: &ControlDevice) -> io::Result<u32> {
     publisher.validate_programs(|members| {
         members
             .iter()
@@ -483,7 +481,7 @@ fn fixture_program_id(publisher: &GatewayPublisher, device: &Device) -> io::Resu
 }
 
 // Detach only the link belonging to this fixture.
-fn revoke_fixture_link(publisher: &GatewayPublisher, device: &Device) -> anyhow::Result<()> {
+fn revoke_fixture_link(publisher: &GatewayPublisher, device: &ControlDevice) -> anyhow::Result<()> {
     let ifindex = format!("ifindex:\t{}", device.info.ifindex);
     let program = format!("prog_id:\t{}", fixture_program_id(publisher, device)?);
     let mut owned = None;
@@ -529,7 +527,7 @@ async fn quiet_gateway_detects_revoked_link() -> anyhow::Result<()> {
         // SAFETY: the fixture owns this subscribed socket and group is a live integer.
         if unsafe {
             libc::setsockopt(
-                f.runtime.topology.get_ref().as_raw_fd(),
+                f.runtime.topology_watch.as_ref().unwrap().as_raw_fd(),
                 libc::SOL_NETLINK,
                 libc::NETLINK_DROP_MEMBERSHIP,
                 (&group as *const libc::c_int).cast(),
@@ -540,39 +538,34 @@ async fn quiet_gateway_detects_revoked_link() -> anyhow::Result<()> {
             return Err(io::Error::last_os_error().into());
         }
         let _writer = f.backend.write().await;
+        let notification = f.runtime.publication.notification();
         let timer = None;
-        let notification = f.runtime.polling.notification();
         tokio::pin!(timer, notification);
-        let initial = f.runtime.link_check_at;
-        tokio::time::timeout(
+        let initial = f.runtime.maintenance.as_ref().unwrap().link_check_at;
+        let due = tokio::time::timeout(
             Duration::from_secs(4),
             poll_fn(|cx| {
                 match f
                     .runtime
-                    .poll_service(cx, &f.shutdown, timer.as_mut(), notification.as_mut())
+                    .poll_maintenance(cx, notification.as_mut(), timer.as_mut())
                 {
                     Poll::Ready(result) => {
                         result?;
                         cx.waker().wake_by_ref();
                     }
-                    Poll::Pending
-                        if f.runtime.link_check_at > initial
-                            && f.runtime
-                                .devices
-                                .iter()
-                                .flat_map(|d| &d.queues)
-                                .all(|q| !q.io.get_ref().needs_service_retry()) =>
-                    {
-                        return Poll::Ready(Ok::<_, anyhow::Error>(()));
+                    Poll::Pending => {
+                        if let Some(m) = &f.runtime.maintenance
+                            && m.link_check_at > initial
+                        {
+                            return Poll::Ready(anyhow::Ok(m.link_check_at));
+                        }
                     }
-                    Poll::Pending => {}
                 }
                 Poll::Pending
             }),
         )
         .await
         .context("quiet owner did not rearm its link check")??;
-        let due = f.runtime.link_check_at;
         let armed = timer
             .as_ref()
             .as_pin_ref()
@@ -588,27 +581,15 @@ async fn quiet_gateway_detects_revoked_link() -> anyhow::Result<()> {
             .find(|d| d.info.name == "dut0")
             .context("dut0")?;
         revoke_fixture_link(&f.runtime.gateway, device)?;
-        let error = tokio::time::timeout_at((due + Duration::from_secs(1)).into(), async {
-            loop {
-                match owner_step(
-                    &mut f.runtime,
-                    &mut f.owner,
-                    &f.shutdown,
-                    timer.as_mut(),
-                    notification.as_mut(),
-                )
-                .await
-                {
-                    Err(error) => return Ok(error),
-                    Ok(Some(_)) => {
-                        anyhow::bail!("endpoint owner ended before link loss was reported")
-                    }
-                    Ok(None) => {}
-                }
-            }
-        })
+        let outcome = tokio::time::timeout_at(
+            (due + Duration::from_secs(1)).into(),
+            f.runtime.run_active(&mut f.owner, &f.shutdown),
+        )
         .await
-        .context("owner missed revoked physical link")??;
+        .context("owner missed revoked physical link")?;
+        let error = outcome
+            .err()
+            .context("capture ended without revoked link evidence")?;
         ensure!(
             f.runtime.topology_lost
                 && error.downcast_ref::<&str>().copied() == Some(STANDBY_LINK_CHECK)

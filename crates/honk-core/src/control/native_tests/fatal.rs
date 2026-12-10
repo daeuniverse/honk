@@ -92,7 +92,7 @@ async fn fatal_selector_releases_real_config_and_subscription_shutdown_before_cq
 
         let mut warned = false;
         let mut failed = Box::pin(crate::xdp::join_endpoints(&mut owner,
-            |_| Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, "invalid CQ").into())),
+            |_| Poll::Ready(io::Error::new(io::ErrorKind::InvalidData, "invalid CQ").into()),
             Instant::now(), &mut warned));
         assert!(futures::poll!(&mut failed).is_pending());
         commands.closed().await;

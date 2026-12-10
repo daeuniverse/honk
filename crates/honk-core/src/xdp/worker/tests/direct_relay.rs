@@ -35,24 +35,21 @@ struct Capture {
     endpoints: PacketEndpoints,
     supervisor: PacketEndpointOwner,
     drivers: Vec<PacketDriver>,
-    worker: Worker,
+    workers: Vec<Worker>,
     tracker: Arc<ConnectionTracker>,
     shutdown: Arc<crate::control::ShutdownIntent>,
     _health: TcpListener,
 }
 
 impl Capture {
-    fn ready(parent: &TokioRuntime) -> (Self, TokioRuntime) {
-        let mut primary = None;
-        let capture = run(parent, Self::start(&mut primary));
-        (capture, primary.expect("funded primary relay runtime"))
+    fn ready(parent: &TokioRuntime) -> Self {
+        run(parent, Self::start())
     }
 
-    async fn start(primary: &mut Option<TokioRuntime>) -> Self {
+    async fn start() -> Self {
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let admission = Arc::new(AtomicBool::new(false));
-        let (shared, mut inboxes) = Shared::new(2, 1500, 2, &budget, admission.clone()).unwrap();
-        let receiver = inboxes.pop().unwrap();
+        let (shared, inboxes) = Shared::new(2, 1500, 2, &budget, admission.clone()).unwrap();
         let (realm, owners) = capture_realm(1500, 1, 16, 2, 1, &budget).unwrap();
         realm.install_admission_fence(admission).unwrap();
         assert!(
@@ -86,22 +83,29 @@ impl Capture {
         )
         .await
         .unwrap();
-        let (setup, startup) = oneshot::channel();
-        let worker = Worker::start(
-            1,
-            shared.clone(),
-            &mut Vec::new(),
-            endpoints.clone(),
-            receiver,
-            startup,
-            polling,
-            budget.clone(),
-            tokio::runtime::Handle::current().metrics().num_workers(),
-            false,
-            shutdown.clone(),
-        )
-        .unwrap();
-        shared.ready(0);
+        let mut grants = Vec::new();
+        let workers: Vec<_> = inboxes
+            .into_iter()
+            .enumerate()
+            .map(|(id, receiver)| {
+                let (grant, startup) = oneshot::channel();
+                grants.push(grant);
+                Worker::start(
+                    id,
+                    shared.clone(),
+                    &mut Vec::new(),
+                    endpoints.clone(),
+                    receiver,
+                    startup,
+                    polling.participant(),
+                    budget.clone(),
+                    tokio::runtime::Handle::current().metrics().num_workers(),
+                    false,
+                    shutdown.clone(),
+                )
+                .unwrap()
+            })
+            .collect();
         poll_fn(|cx| {
             for driver in &mut drivers {
                 driver.service(cx, Instant::now());
@@ -116,25 +120,26 @@ impl Capture {
                 .all_ready(&mut Context::from_waker(std::task::Waker::noop()))
                 .is_pending()
         );
-        let control = worker.test_control();
+        let control = workers[1].test_control();
         while control.pending_wait().is_none() {
             tokio::task::yield_now().await;
         }
-        *primary = shared.prepare_relays(&budget).unwrap();
-        assert!(
-            setup
-                .send(StartupGrant {
-                    realms: vec![],
-                    window: None
-                })
-                .is_ok()
-        );
+        assert!(shared.prepare_relays(&budget).unwrap());
+        for grant in grants {
+            assert!(
+                grant
+                    .send(StartupGrant {
+                        realms: vec![],
+                        window: None
+                    })
+                    .is_ok()
+            );
+        }
         poll_fn(|cx| shared.all_ready(cx)).await.unwrap();
         let owners = shared.relays.get().unwrap();
         let first = owners[0].handle.get().unwrap().id();
         let second = owners[1].handle.get().unwrap().id();
         let control = tokio::runtime::Handle::current().id();
-        assert_eq!(first, primary.as_ref().unwrap().handle().id());
         assert_ne!(first, control);
         assert_ne!(second, control);
         assert_ne!(first, second);
@@ -144,7 +149,7 @@ impl Capture {
             endpoints,
             supervisor,
             drivers,
-            worker,
+            workers,
             tracker,
             shutdown,
             _health: health,
@@ -284,9 +289,7 @@ impl Capture {
 
     async fn secondary_error(&self) -> anyhow::Error {
         self.fail_secondary();
-        let error = poll_fn(|cx| self.shared.poll_quiesced(cx))
-            .await
-            .unwrap_err();
+        let error = poll_fn(|cx| self.shared.poll_worker_failure(cx)).await;
         assert!(error.to_string().contains("coordinator-only ingress"));
         error
     }
@@ -430,7 +433,7 @@ impl Flow {
 #[test]
 fn both_shards_relay_bytes_and_fin_on_their_own_runtime() {
     let (parent, observer) = (runtime(), runtime());
-    let (mut capture, primary) = Capture::ready(&parent);
+    let mut capture = Capture::ready(&parent);
     let budget = capture.realm.owners()[0].budget();
     capture.activate().unwrap();
     let first = run(&parent, capture.connect(0));
@@ -446,8 +449,9 @@ fn both_shards_relay_bytes_and_fin_on_their_own_runtime() {
     capture.endpoints.close();
     capture.assert_closed();
     run(&parent, capture.join_endpoints());
-    run(&primary, capture.worker.join(&mut [])).unwrap();
-    drop(primary);
+    for worker in &mut capture.workers {
+        run(&observer, worker.join()).unwrap();
+    }
     drop(capture);
     assert_eq!(budget.used(), 0);
 }
@@ -461,10 +465,10 @@ fn secondary_mailbox_runs_while_legacy_scheduler_is_parked() {
         return;
     }
     let (parent, observer) = (runtime(), runtime());
-    let (mut capture, _primary) = Capture::ready(&parent);
+    let mut capture = Capture::ready(&parent);
     capture.activate().unwrap();
     let parked = capture.park_relay(1);
-    let control = capture.worker.test_control();
+    let control = capture.workers[1].test_control();
     run(&observer, async {
         while control.pending_wait().is_none() {
             tokio::task::yield_now().await;
@@ -490,7 +494,7 @@ fn secondary_error_after_ready_or_live_relay_closes_admission() {
     }
     let (parent, observer) = (runtime(), runtime());
     for open in [false, true] {
-        let (mut capture, primary) = Capture::ready(&parent);
+        let mut capture = Capture::ready(&parent);
         let parked = capture.park_relay(0);
         let flow = open.then(|| {
             capture.activate().unwrap();
@@ -513,7 +517,7 @@ fn secondary_error_after_ready_or_live_relay_closes_admission() {
         let custody = (capture.shared.clone(), capture.endpoints.clone());
         let (_, terminal) = with_parent(&parent, || {
             run(
-                &primary,
+                &observer,
                 finish_coordinator(Ok((None, Err(error))), Some(&custody)),
             )
         });
@@ -549,7 +553,7 @@ fn coordinator_unwind_waits_for_secondary_socket_and_parent_join() {
 
 fn unwind_with_parked_relay(shard: usize) {
     let (parent, observer) = (runtime(), runtime());
-    let (mut capture, primary) = Capture::ready(&parent);
+    let mut capture = Capture::ready(&parent);
     capture.activate().unwrap();
     let flow = run(&parent, capture.connect(shard));
     drop(run(&observer, flow.upload(&capture, false)));
@@ -559,7 +563,7 @@ fn unwind_with_parked_relay(shard: usize) {
     let outcome =
         std::panic::catch_unwind(|| panic!("injected coordinator unwind after admission"));
     let mut terminal = std::pin::pin!(finish_coordinator(outcome, Some(&custody)));
-    run(&primary, async {
+    run(&observer, async {
         assert!(
             futures::poll!(&mut terminal).is_pending(),
             "terminal result escaped live relay {shard}"
@@ -578,13 +582,13 @@ fn unwind_with_parked_relay(shard: usize) {
             tokio::task::yield_now().await;
         }
     });
-    run(&primary, async {
+    run(&observer, async {
         assert!(
             futures::poll!(&mut terminal).is_pending(),
             "socket EOF preceded the shared parent's join"
         );
     });
-    let (plane, result) = with_parent(&parent, || run(&primary, terminal));
+    let (plane, result) = with_parent(&parent, || run(&observer, terminal));
     assert!(plane.is_none());
     assert!(
         result
@@ -597,5 +601,7 @@ fn unwind_with_parked_relay(shard: usize) {
         "terminal result retained the original upstream FD"
     );
     run(&parent, capture.join_endpoints());
-    run(&primary, capture.worker.join(&mut [])).unwrap();
+    for worker in &mut capture.workers {
+        run(&observer, worker.join()).unwrap();
+    }
 }

@@ -8,7 +8,7 @@ use honk_config::datapath::{
     BusyPollConfig, CalibrationStatus, PollCalibration, PollMode, XskMode,
 };
 use std::{io::Write as _, os::fd::AsRawFd, sync::atomic::AtomicU64};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 
 mod clocks;
 mod shared;
@@ -229,7 +229,6 @@ struct Ready {
     router: Arc<tokio::sync::RwLock<()>>,
     publication: Arc<tokio::sync::RwLock<()>>,
     control: Arc<Control>,
-    fairness: watch::Sender<bool>,
 }
 
 struct Owner {
@@ -739,7 +738,8 @@ fn enter_owned_namespace(namespace: &OwnedNamespace) -> anyhow::Result<Namespace
 }
 
 fn record_bindings(
-    runtime: &Runtime,
+    runtime: &Coordinator,
+    queues: &[polling::testing::Queue],
     config: &Config,
     namespace: &OwnedNamespace,
     artifacts: &Path,
@@ -782,10 +782,10 @@ fn record_bindings(
             .unwrap_or(field.len());
         let driver = std::str::from_utf8(&field[..end])?;
         ensure!(
-            device
-                .queues
+            queues
                 .iter()
-                .map(|queue| queue.id)
+                .filter(|q| q.device == device.info.name)
+                .map(|q| q.id)
                 .eq(device.info.queues.iter().copied()),
             "actual bound queues differ from device readback on {}",
             device.info.name
@@ -802,13 +802,13 @@ fn record_bindings(
                 device.info.queues
             );
         }
-        let queues: Vec<_> = device
-            .queues
+        let queues: Vec<_> = queues
             .iter()
+            .filter(|q| q.device == device.info.name)
             .map(|queue| {
                 serde_json::json!({
                     "queue_id": queue.id,
-                    "zero_copy": queue.io.get_ref().zerocopy(),
+                    "zero_copy": queue.zero_copy,
                 })
             })
             .collect();
@@ -872,33 +872,15 @@ async fn serve(
     let publication = router.clone();
     let shutdown = plane.shutdown_intent();
     let backend = plane.policy_backend_handle();
+    let budget = plane.polling_runtime().unwrap().1.unwrap();
     let (mut runtime, mut owner) =
         start_runtime(plane, &config, &artifacts, admission, pname_support, false).await?;
-    let binding_failure = record_bindings(&runtime, &config, &namespace, &artifacts).err();
-    let control = runtime.polling.test_control();
-    let budget = runtime.polling.budget.as_ref().unwrap().clone();
+    let binding_failure = match owner_queues(&runtime.workers).await {
+        Ok(queues) => record_bindings(&runtime, &queues, &config, &namespace, &artifacts).err(),
+        Err(e) => Some(e),
+    };
+    let control = runtime.workers.test_control(0).clone();
     let (requests, mut receive) = mpsc::channel(4);
-    let (fairness, mut fair_enabled) = watch::channel(false);
-    let fair_turns = Arc::new(AtomicU64::new(0));
-    let fair_thread = Arc::new(std::sync::Mutex::new(None));
-    let fair_count = Arc::clone(&fair_turns);
-    let fair_identity = Arc::clone(&fair_thread);
-    let fair_task = tokio::task::spawn_local(async move {
-        loop {
-            if Instant::now() >= deadline {
-                break;
-            }
-            if !*fair_enabled.borrow() {
-                if fair_enabled.changed().await.is_err() {
-                    break;
-                }
-                continue;
-            }
-            tokio::task::yield_now().await;
-            *fair_identity.lock().unwrap() = Some(std::thread::current().id());
-            fair_count.fetch_add(1, Ordering::SeqCst);
-        }
-    });
     let controller_left = if binding_failure.is_none() {
         started
             .send(Ready {
@@ -907,16 +889,12 @@ async fn serve(
                 router,
                 publication,
                 control: Arc::clone(&control),
-                fairness,
             })
             .is_err()
     } else {
         drop(started);
         true
     };
-    let timer = None;
-    let notification = runtime.polling.notification();
-    tokio::pin!(timer, notification);
     let watchdog = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
     tokio::pin!(watchdog);
     let mut failure = binding_failure.or_else(|| {
@@ -931,12 +909,12 @@ async fn serve(
             });
         }
         if (failure.is_some() || shutdown.requested())
-            && !runtime.closing
+            && runtime.closing.is_none()
             && let Err(error) = runtime.close_capture(&backend).await
         {
             failure.get_or_insert(error);
         }
-        if runtime.closing {
+        if runtime.closing.is_some() {
             break;
         }
         tokio::select! {
@@ -945,22 +923,19 @@ async fn serve(
             },
             request = receive.recv() => match request {
                 Some(Request::State(reply)) => {
-                    let _ = reply.send(State {
-                        polling: runtime.polling_test_snapshot(),
-                        fair_turns: fair_turns.load(Ordering::SeqCst),
-                        owner_thread: std::thread::current().id(), fair_thread: *fair_thread.lock().unwrap(),
-                        clock_events: control.clock_events(),
-                    });
+                    let polling = control.request_snapshot().await?;
+                    let (owner_thread,fair_turns,fair_thread)=control.threads();
+                    let _ = reply.send(State {polling,fair_turns,owner_thread,fair_thread,clock_events:control.clock_events()});
                 }
                 Some(Request::Gap(duration, reply)) => {
                     let until = Instant::now().checked_add(duration).context("fixture gap overflow")?;
                     ensure!(until < deadline, "fixture gap exceeds the owned window");
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(until)).await;
+                    control.request_gap(duration).await?;
                     let _ = reply.send(());
                 }
                 Some(Request::TcpHold(client, target, reply)) => {
                     let observed = (|| {
-                        let [realm] = runtime.realms.as_slice() else {
+                        let [realm] = runtime.physical_realms.as_slice() else {
                             anyhow::bail!("B TCP witness requires one capture realm");
                         };
                         let key = honk_ebpf_common::xdp_gateway::GatewayKey {
@@ -975,7 +950,7 @@ async fn serve(
                         };
                         let maps = &runtime.gateway_maps;
                         ensure!(maps.lookup_hold(&key)?.is_some(), "missing live B TCP hold: {client} -> {target}");
-                        Ok(!runtime.endpoints.retains(realm.driver.scope(), client.into(), target.into(), wire::PROTO_TCP))
+                        Ok(!runtime.endpoints.retains(realm.scope, client.into(), target.into(), wire::PROTO_TCP))
                     })();
                     let _ = reply.send(observed);
                 }
@@ -983,8 +958,7 @@ async fn serve(
                     failure.get_or_insert_with(|| anyhow::anyhow!("fixture controller left an active owner"));
                 }
             },
-            joined = owner_step(&mut runtime, &mut owner, &shutdown,
-                timer.as_mut(), notification.as_mut()) => {
+            joined = runtime.run_active(&mut owner, &shutdown) => {
                 match joined {
                     Ok(Some(joined)) => {
                         if let Err(error) = runtime.close_capture(&backend).await { failure.get_or_insert(error); }
@@ -997,20 +971,9 @@ async fn serve(
             }
         }
     }
-    fair_task.abort();
-    let _ = fair_task.await;
-    timer.set(None);
-    let mut warned = false;
     let joined = match joined_plane {
         Some(joined) => joined,
-        None => match join_endpoints(
-            &mut owner,
-            |cx| runtime.poll_service(cx, &shutdown, timer.as_mut(), notification.as_mut()),
-            Instant::now(),
-            &mut warned,
-        )
-        .await
-        {
+        None => match runtime.join_endpoints(&mut owner).await {
             Ok(joined) => joined,
             Err(error) => {
                 std::mem::forget((runtime, owner));
@@ -1028,21 +991,24 @@ async fn serve(
     if let Err(error) = result {
         failure.get_or_insert(error);
     }
-    if let Err(error) = drain_transmit(
-        || runtime.complete_physical_tx(None),
-        Instant::now(),
-        &mut warned,
-    )
-    .await
-    {
+    if let Err(error) = runtime.finish(&backend).await {
         std::mem::forget((runtime, owner, plane));
         return Err(error);
     }
+    let polling = control.request_snapshot().await?;
+    ensure!(
+        polling
+            .queues
+            .iter()
+            .all(|q| q.counters.submitted == q.counters.completed),
+        "real CQ did not drain"
+    );
+    let (owner_thread, fair_turns, fair_thread) = control.threads();
     let state = State {
-        polling: runtime.polling_test_snapshot(),
-        fair_turns: fair_turns.load(Ordering::SeqCst),
-        owner_thread: std::thread::current().id(),
-        fair_thread: *fair_thread.lock().unwrap(),
+        polling,
+        fair_turns,
+        owner_thread,
+        fair_thread,
         clock_events: control.clock_events(),
     };
     let source = if namespace.name == "dut" { "a" } else { "b" };
@@ -1052,19 +1018,6 @@ async fn serve(
             honk_xsk::xdp_absent(device.info.ifindex)?,
             "FD-owned capture survived close"
         );
-        for queue in device.queues.drain(..) {
-            let mut port = queue.io.into_inner();
-            ensure!(
-                port.counters().submitted == port.counters().completed,
-                "real CQ did not drain"
-            );
-            ensure!(
-                port.close().ready_for_backend_teardown(),
-                "real packet owners survived close"
-            );
-            port.close_socket();
-        }
-        device.vlan_offload.restore()?;
         let &(_, mac) = namespace
             .devices
             .iter()
@@ -1072,7 +1025,6 @@ async fn serve(
             .context("owner captured an unowned device")?;
         devices.push((device.info.ifindex, mac));
     }
-    backend.write().await.cleanup().await?;
     Ok(Retired {
         plane: Some(plane),
         state,

@@ -276,6 +276,8 @@ fn service_output_batches(
     Ok((considered, false))
 }
 
+// Keep the CPU output lease array off the receive/CQ turn's stack.
+#[inline(never)]
 pub(super) fn service_class_output(
     realm: &mut Realm,
     port: &mut Port<Retained>,

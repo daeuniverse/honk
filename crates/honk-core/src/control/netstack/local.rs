@@ -884,6 +884,7 @@ impl PacketDriver {
             .as_ref()
             .map_or(0, |owner| owner.direct.epoll_waiters())
     }
+    #[cfg(test)]
     pub(crate) fn poll_local_io(&mut self, cx: &mut Context<'_>, now: Instant) -> io::Result<bool> {
         let ready = match &mut self.local {
             Some(owner) => owner.direct.poll_ready(cx)?,

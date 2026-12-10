@@ -7,6 +7,12 @@ pub(crate) const TOKEN_DIRECT_BIT: u64 = 1 << 63;
 // Charge the same epitem allowance to Direct sockets and fixed device watches.
 pub(crate) const WATCH_BYTES: usize = 256;
 
+pub(crate) fn register_readable(fd: OwnedFd) -> io::Result<tokio::io::unix::AsyncFd<OwnedFd>> {
+    // SAFETY: the owned duplicate has a stable fd until this registration ends.
+    unsafe { tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
+        .map_err(|error| error.into_parts().1)
+}
+
 pub(crate) struct BudgetedEpollFd {
     fd: Epoll,
     credit: parking_lot::Mutex<MemoryReservation>,

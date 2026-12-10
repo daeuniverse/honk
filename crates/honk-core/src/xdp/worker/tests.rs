@@ -5,6 +5,21 @@ use std::sync::{Barrier, mpsc as sync_channel};
 
 mod direct_relay;
 
+impl Shared {
+    pub(in crate::xdp) fn assert_host_charge(&self, bytes: usize) {
+        assert!(
+            self.slots.is_empty()
+                && self.lifecycle.lock().owners.is_empty()
+                && self.pool.free.lock().capacity() == 0
+        );
+        assert_eq!(
+            bytes,
+            PeerAuthority::STORAGE + size_of::<Shared>() + size_of::<CellPool>(),
+            "Host-only physical owner storage"
+        );
+    }
+}
+
 #[test]
 fn kick_gate_serializes_inflight_kick_against_close_and_does_not_block_lifecycle() {
     let (shared, _) = Shared::new(
@@ -20,8 +35,9 @@ fn kick_gate_serializes_inflight_kick_against_close_and_does_not_block_lifecycle
     let (done, closed) = sync_channel::channel();
     std::thread::scope(|threads| {
         let worker = threads.spawn(|| {
-            shared
-                .with_kick_gate(1, true, || {
+            shared.slots[1]
+                .kick_gate
+                .with_kick(true, || {
                     entered.wait();
                     release.wait();
                     Ok(())
@@ -30,7 +46,6 @@ fn kick_gate_serializes_inflight_kick_against_close_and_does_not_block_lifecycle
         });
         entered.wait();
         let lifecycle_free = shared.lifecycle.try_lock().is_some();
-        let gate_held = shared.slots[1].kick_gate.try_lock().is_none();
         let closing = threads.spawn(|| {
             shared.close();
             done.send(()).unwrap();
@@ -45,15 +60,16 @@ fn kick_gate_serializes_inflight_kick_against_close_and_does_not_block_lifecycle
         worker.join().unwrap();
         closing.join().unwrap();
         assert!(
-            lifecycle_free && gate_held && waiting,
+            lifecycle_free && waiting,
             "revocation must wait only on the owner kick"
         );
         closed.try_recv().unwrap();
     });
-    shared.quiesce(Instant::now() + Duration::from_secs(10));
+    shared.quiesce(1..2, Instant::now() + Duration::from_secs(10));
     for active in [true, false] {
-        shared
-            .with_kick_gate(1, active, || panic!("revoked kick"))
+        shared.slots[1]
+            .kick_gate
+            .with_kick(active, || panic!("revoked kick"))
             .unwrap();
     }
 }
@@ -177,7 +193,9 @@ async fn secondary_queue_fault_survives_the_admission_fence_and_quiescence() {
         );
         shared.failed(3, error);
         assert!(!admission.load(Ordering::Acquire));
-        let retained = poll_fn(|cx| shared.poll_quiesced(cx)).await.unwrap_err();
+        let retained = poll_fn(|cx| shared.poll_quiesced(cx, 0..4))
+            .await
+            .unwrap_err();
         let mut terminal = Some(anyhow::anyhow!("XDP publication admission closed"));
         fold_capture_result(&mut terminal, Err(retained));
         assert_eq!(
@@ -1397,7 +1415,7 @@ async fn quiesce_mailbox(close_before_start: bool) {
     if close_before_start {
         shared.begin_close();
     }
-    let quiescing = poll_fn(|cx| shared.poll_quiesced(cx));
+    let quiescing = poll_fn(|cx| shared.poll_quiesced(cx, 1..2));
     tokio::pin!(quiescing);
     assert!(futures::poll!(quiescing.as_mut()).is_pending());
 
@@ -1445,7 +1463,7 @@ async fn quiesce_mailbox(close_before_start: bool) {
     // Once the receiver closes, this pass has already sampled an unarmed drain.
     assert!(!admission.load(Ordering::Acquire));
     assert!(futures::poll!(quiescing.as_mut()).is_pending());
-    shared.quiesce(Instant::now() + Duration::from_secs(5));
+    shared.quiesce(1..2, Instant::now() + Duration::from_secs(5));
     tokio::time::timeout(Duration::from_secs(5), quiescing)
         .await
         .unwrap()
@@ -1457,7 +1475,7 @@ async fn quiesce_mailbox(close_before_start: bool) {
     assert!(!shared.lifecycle.lock().owners[1].exited);
     endpoints.close();
     supervisor.run().await.unwrap();
-    let mut joining = std::pin::pin!(worker.join(&mut []));
+    let mut joining = std::pin::pin!(worker.join());
     assert!(
         futures::poll!(joining.as_mut()).is_pending(),
         "a producer's reserved mailbox slot keeps the closed receiver nonterminal"
@@ -1476,10 +1494,11 @@ fn emergency_close_revokes_worker_drain_permission() {
     let budget = MemoryBudget::new(32 << 20);
     let (shared, _) = Shared::new(2, 128, 2, &budget, Arc::new(AtomicBool::new(true))).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    shared.quiesce(deadline);
+    shared.quiesce(1..2, deadline);
     let mut kicks = 0;
-    shared
-        .with_kick_gate(1, false, || {
+    shared.slots[1]
+        .kick_gate
+        .with_kick(false, || {
             kicks += 1;
             Ok(())
         })
@@ -1487,26 +1506,28 @@ fn emergency_close_revokes_worker_drain_permission() {
     assert_eq!(kicks, 1);
 
     shared.close();
-    shared.quiesce(deadline);
-    shared
-        .with_kick_gate(1, false, || panic!("revoked kick"))
+    shared.quiesce(1..2, deadline);
+    shared.slots[1]
+        .kick_gate
+        .with_kick(false, || panic!("revoked kick"))
         .unwrap();
     shared.acknowledge_quiescence(1);
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    assert!(shared.poll_quiesced(&mut cx).is_pending());
+    assert!(shared.poll_quiesced(&mut cx, 1..2).is_pending());
 }
 
 #[test]
 fn elapsed_quiesce_deadline_prevents_a_late_acknowledgement() {
     let budget = MemoryBudget::new(32 << 20);
     let (shared, _) = Shared::new(2, 128, 2, &budget, Arc::new(AtomicBool::new(true))).unwrap();
-    shared.quiesce(Instant::now());
-    shared
-        .with_kick_gate(1, false, || panic!("expired kick"))
+    shared.quiesce(1..2, Instant::now());
+    shared.slots[1]
+        .kick_gate
+        .with_kick(false, || panic!("expired kick"))
         .unwrap();
     shared.acknowledge_quiescence(1);
     let mut cx = Context::from_waker(std::task::Waker::noop());
-    assert!(shared.poll_quiesced(&mut cx).is_pending());
+    assert!(shared.poll_quiesced(&mut cx, 1..2).is_pending());
 }
 
 #[tokio::test]
@@ -1531,12 +1552,12 @@ async fn failed_retained_worker_reports_before_joining_its_live_thread() {
         shared: Arc::clone(&shared),
         thread: Some(thread),
     };
-    shared.quiesce(Instant::now() + Duration::from_secs(5));
-    let quiescing = poll_fn(|cx| shared.poll_quiesced(cx));
+    shared.quiesce(1..2, Instant::now() + Duration::from_secs(5));
+    let quiescing = poll_fn(|cx| shared.poll_quiesced(cx, 1..2));
     tokio::pin!(quiescing);
     assert!(futures::poll!(quiescing.as_mut()).is_pending());
     let result = {
-        let joining = worker.join(&mut []);
+        let joining = worker.join();
         tokio::pin!(joining);
         poll_fn(|cx| match joining.as_mut().poll(cx) {
             Poll::Pending => Poll::Ready(()),
@@ -1563,7 +1584,7 @@ async fn failed_retained_worker_reports_before_joining_its_live_thread() {
             .unwrap();
     }
     let (quiesced, joined) = result.expect("failure must wake both waits before thread exit");
-    for result in [quiesced, joined] {
+    for result in [quiesced, joined.map(drop)] {
         assert!(
             result
                 .unwrap_err()
@@ -1656,7 +1677,7 @@ async fn worker_one_panic_rejects_readiness_and_join_while_retained() {
     fault.l3_length += 1;
     admission.store(true, Ordering::Release);
     assert!(shared.send(1, fault).is_ok());
-    let failure = tokio::time::timeout(WAIT, poll_fn(|cx| shared.poll_quiesced(cx)))
+    let failure = tokio::time::timeout(WAIT, poll_fn(|cx| shared.poll_quiesced(cx, 1..2)))
         .await
         .expect("the actual worker panic must wake the coordinator")
         .unwrap_err();
@@ -1672,10 +1693,11 @@ async fn worker_one_panic_rejects_readiness_and_join_while_retained() {
         shared.all_ready(&mut Context::from_waker(std::task::Waker::noop())),
         Poll::Ready(Err(_))
     ));
-    let joined = tokio::time::timeout(WAIT, worker.join(&mut []))
+    let joined = tokio::time::timeout(WAIT, worker.join())
         .await
         .expect("join must report failure without waiting for the retained thread")
-        .unwrap_err();
+        .err()
+        .unwrap();
     assert_eq!(joined.to_string(), failure.to_string());
     assert!(!shared.lifecycle.lock().owners[1].exited);
     assert!(
@@ -1694,4 +1716,130 @@ async fn worker_one_panic_rejects_readiness_and_join_while_retained() {
         !shared.slots[1].sender.is_closed(),
         "the retained worker still owns its mailbox"
     );
+}
+
+#[tokio::test]
+async fn worker_zero_mailbox_reassembles_then_delivers() -> anyhow::Result<()> {
+    use futures::FutureExt as _;
+    use tokio::io::AsyncReadExt as _;
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let admission = Arc::new(true.into());
+    let (shared, mut inboxes) = Shared::new(2, 2048, 2, &budget, admission)?;
+    let (realm, owners) = capture_realm(1500, 1, 16, 1, 1, &budget)?;
+    let mut places = Placements::new(1, &budget)?;
+    let path = path();
+    let link = LogicalLink {
+        mtu: 1500,
+        mac: [4; 6],
+        path: LinkPath {
+            physical_ifindex: 2,
+            vlan_tci: path.vlan_tci,
+            vlan_proto: path.vlan_proto,
+            vlan_count: path.vlan_count,
+        },
+    };
+    places.entries.push(Placement {
+        realm_id: path.realm,
+        realm: realm.clone(),
+        device: path.device,
+        link,
+    });
+    assert!(shared.placements.set(Arc::new(places)).is_ok());
+    let config = Config::default();
+    let polling = AdaptivePoll::new(polling::PollingPublication::new(&config), None);
+    let plane = crate::control::tests::support::control_plane(config);
+    let shutdown = plane.shutdown_intent();
+    let slots = crate::control::tests::support::tcp_slots(&plane);
+    let _held = slots
+        .clone()
+        .try_acquire_many_owned(slots.available_permits() as u32)?;
+    let (endpoints, mut owner, mut drivers) =
+        PacketEndpoints::start_driven(plane, vec![(realm.clone(), owners)], 1, None, ScopeId::HOST)
+            .await?;
+    poll_fn(|cx| owner.poll_ready(cx)).await?;
+    let actual = &realm.owners()[0];
+    let client = SocketAddr::from(([192, 0, 2, 1], 41237));
+    let dst = SocketAddr::from(([198, 51, 100, 1], 443));
+    let now = Instant::now();
+    shared.receive(&endpoints, actual, &syn(client, dst), now, now, path)?;
+    let (_, mut flow) = actual.poll_accept().expect("single original TCP accept");
+    actual.drive(now);
+    let synack = actual.next_output().await.unwrap();
+    let ip = wire::parse_ip(synack.packet()).unwrap();
+    let (header, _) = tcp::parse(&synack.packet()[ip.payload]).unwrap();
+    let ack = header.seq.wrapping_add(1);
+    synack.release();
+    shared.receive(
+        &endpoints,
+        actual,
+        &tcp_segment(client, dst, 101, ack, tcp::ACK, &[]),
+        now,
+        now,
+        path,
+    )?;
+    let (grant, startup) = oneshot::channel();
+    let mut worker = Worker::start(
+        0,
+        shared.clone(),
+        &mut vec![],
+        endpoints.clone(),
+        inboxes.remove(0),
+        startup,
+        polling,
+        budget,
+        tokio::runtime::Handle::current().metrics().num_workers(),
+        false,
+        shutdown,
+    )?;
+    assert!(
+        grant
+            .send(StartupGrant {
+                realms: vec![],
+                window: None
+            })
+            .is_ok()
+    );
+    for fragment in ipv4_halves(&tcp_segment(
+        client,
+        dst,
+        101,
+        ack,
+        tcp::ACK,
+        b"one delivery",
+    )) {
+        shared.physical_endpoint(
+            &mut None,
+            &endpoints,
+            &realm,
+            1,
+            &[&fragment],
+            PacketView::from_slice(&fragment),
+            &mut [0; 2048],
+            (now, now),
+            path,
+            None,
+            &mut None,
+        )?;
+    }
+    let mut bytes = [0; 12];
+    let result=tokio::time::timeout(Duration::from_secs(4), async {tokio::select!{biased; error=poll_fn(|cx|shared.poll_worker_failure(cx)) => Err(error), read=flow.read_exact(&mut bytes)=>read.map(|_|()).map_err(Into::into)}}).await?;
+    assert!(
+        result.is_ok(),
+        "worker zero rejected its fragment mailbox: {result:?}"
+    );
+    assert_eq!(&bytes, b"one delivery");
+    assert!(flow.read(&mut bytes).now_or_never().is_none());
+    drop(flow);
+    shared.begin_close();
+    endpoints.close();
+    let (_, joined) = poll_fn(|cx| {
+        for d in &mut drivers {
+            d.service_closing(cx, Instant::now());
+        }
+        owner.poll_join_plane(cx)
+    })
+    .await?;
+    joined?;
+    worker.join().await?;
+    Ok(())
 }

@@ -42,6 +42,71 @@ pub enum TxBatchWake {
     Settle,
 }
 
+#[derive(Default)]
+enum Permission {
+    #[default]
+    Active,
+    Until(std::time::Instant),
+    Revoked,
+}
+
+/// Shared by the sockets of one owner. Revocation waits only for actual wakeup I/O.
+#[derive(Default)]
+pub struct KickGate {
+    permission: std::sync::Mutex<Permission>,
+    #[cfg(test)]
+    before_syscall: std::sync::OnceLock<(std::sync::Barrier, std::sync::Barrier)>,
+}
+
+impl KickGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Permission> {
+        self.permission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn until(&self, deadline: std::time::Instant) {
+        let mut state = self.lock();
+        if matches!(*state, Permission::Active) {
+            *state = Permission::Until(deadline);
+        }
+    }
+
+    pub fn revoke(&self) {
+        *self.lock() = Permission::Revoked;
+    }
+
+    pub fn acknowledge(&self) -> bool {
+        let mut state = self.lock();
+        if !matches!(*state, Permission::Until(at) if std::time::Instant::now() < at) {
+            return false;
+        }
+        *state = Permission::Revoked;
+        true
+    }
+
+    pub fn with_kick(
+        &self,
+        allow_active: bool,
+        issue: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let state = self.lock();
+        if match *state {
+            Permission::Active => allow_active,
+            Permission::Until(at) => std::time::Instant::now() < at,
+            Permission::Revoked => false,
+        } {
+            #[cfg(test)]
+            if let Some((entered, release)) = self.before_syscall.get() {
+                entered.wait();
+                release.wait();
+            }
+            issue()?;
+        }
+        Ok(())
+    }
+}
+
 pub const FRAME_SIZE: usize = 4096;
 pub const MAX_SEGMENTS: usize = 18;
 pub const METADATA_SIZE: usize = 32;
@@ -321,6 +386,7 @@ fn reserve(budget: &Arc<MemoryBudget>, bytes: usize) -> io::Result<MemoryReserva
 
 pub struct Port<L> {
     socket: Option<OwnedFd>,
+    kick_gate: Option<Arc<KickGate>>,
     config: PortConfig,
     zerocopy: bool,
     mtu: u32,
@@ -432,6 +498,7 @@ impl<L> Port<L> {
         )?;
         Ok(Self {
             socket: Some(socket),
+            kick_gate: None,
             config,
             zerocopy,
             mtu,
@@ -456,6 +523,11 @@ impl<L> Port<L> {
             counters: PortCounters::default(),
             _bookkeeping: Some(bookkeeping),
         })
+    }
+
+    pub fn install_kick_gate(&mut self, gate: Arc<KickGate>) {
+        assert!(self.kick_gate.is_none(), "one wakeup authority per Port");
+        self.kick_gate = Some(gate);
     }
 
     pub fn zerocopy(&self) -> bool {
@@ -534,13 +606,7 @@ impl<L> Port<L> {
         if !self.rings.fill.needs_wakeup() {
             return Ok(());
         }
-        self.counters.rx_kicks += 1;
-        let result = self
-            .socket
-            .as_ref()
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))
-            .and_then(|fd| ring::kick_rx(fd.as_fd()));
-        self.wakeup_result(result)
+        self.socket_wakeup(false)
     }
 
     fn kick_tx(&mut self) -> io::Result<()> {
@@ -553,12 +619,32 @@ impl<L> Port<L> {
         {
             return Ok(());
         }
-        self.counters.tx_kicks += 1;
-        let result = self
-            .socket
-            .as_ref()
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))
-            .and_then(|fd| ring::kick_tx(fd.as_fd()));
+        self.socket_wakeup(true)
+    }
+
+    fn socket_wakeup(&mut self, tx: bool) -> io::Result<()> {
+        let mut issue = || {
+            let count = if tx {
+                &mut self.counters.tx_kicks
+            } else {
+                &mut self.counters.rx_kicks
+            };
+            *count += 1;
+            let fd = self
+                .socket
+                .as_ref()
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?
+                .as_fd();
+            if tx {
+                ring::kick_tx(fd)
+            } else {
+                ring::kick_rx(fd)
+            }
+        };
+        let result = match &self.kick_gate {
+            Some(gate) => gate.with_kick(!self.closed.get(), issue),
+            None => issue(),
+        };
         self.wakeup_result(result)
     }
 

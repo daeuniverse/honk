@@ -201,11 +201,11 @@ L2 group 地址不能让单播 IP 获得原生 socket 豁免。原生 ARP/ND 和
 
 只读启动准入最多汇总 256 条问题，额外问题计入 omitted，前置条件失败导致无法检查的项目标为 `NOT_CHECKED`。检查包含捕获布局、队列、设备能力、外来 XDP、拓扑、内存，以及 Endpoint 的 zone-0 CT 和上联条件。通过后才准备 VLAN feature、加载程序、创建 FD 持有的 link 并绑定队列；supervisor 就绪和拓扑验证之后激活。后续队列失败也会撤销已创建 link。物理 Endpoint link 和程序不 pin；外来 XDP 会被拒绝。进程退出或 SIGKILL 关闭 link FD，内核恢复转发，但已有代理会话可能需要重连。Host 出口独立使用 FD 持有的 TCX 绑定。
 
-物理协调器在 RTNL 就绪时排空通知。链路静默时，协调器会在一秒后读回每个自有 link FD 的身份。该检查能发现自有链接脱离或所挂程序变化，不查询其他 XDP 模式，也不代表全量拓扑快照。每个存活的 RTNL watcher 都独立计费 64 KiB 接收缓冲，包括最终启动准入时新旧实例短暂重叠的时段。
+物理队列由从 0 开始编号的专用包线程驱动；纯 Host 不启动物理包线程。异步协调器在同一运行时串行执行阻塞的 RTNL 和网关维护，不占用包线程。链路静默时，协调器会在一秒后读回每个自有 link FD 的身份。该检查能发现自有链接脱离或所挂程序变化，不查询其他 XDP 模式，也不代表全量拓扑快照。每个存活的 RTNL watcher 都独立计费 64 KiB 接收缓冲，包括最终启动准入时新旧实例短暂重叠的时段。
 
 Linux 以 `NLM_F_DUMP_INTR` 标记拓扑转储时，honk 丢弃本次不完整的快照，在同一网络命名空间新开 dump socket，从头读取。XDP 和 TUN 的拓扑读取在同一个两秒截止时间内最多尝试八次。若各次转储都被中断，准入失败。非法拓扑和监听通知丢失沿用各自的失败处理。
 
-停止时，honk 先禁止物理 worker 开始新的收发，再撤销 XSK 映射。撤销结束后，物理 TX 完成和所有副 worker 的确认共用 100 ms 等待预算。超时错误分别列出撤销与等待的耗时、尚未确认的副 worker，以及协调器所持各设备队列已提交和已完成的描述符数量与差值。只有尚有未完成描述符的 TX 才可请求唤醒。超时或设备报错仍会尝试拆除 link，并将关停记为失败，不当作完成。拆除后，物理队列只回收真实 CQ 条目。该预算不限制已经进入内核的调用，也不保证从 SIGTERM 到内核恢复转发的实际耗时。
+停止时，honk 先禁止物理 worker 开始新的收发，再撤销 XSK 映射。撤销结束后，所有存活的 worker（含 0）的静默确认与启动回滚队列的真实 TX 完成并行推进，共用 100 ms 截止时间。超时错误分别列出撤销与等待的耗时、尚未确认的存活 worker，以及各回滚队列已提交和已完成的描述符数量与差值。只有尚有未完成描述符的 TX 才可请求唤醒。超时或设备报错仍会尝试拆除 link，并将关停记为失败，不当作完成。拆除后，物理队列只回收真实 CQ 条目。该预算不限制已经进入内核的调用，也不保证从 SIGTERM 到内核恢复转发的实际耗时。
 
 没有 VLAN upper 时，honk 关闭它所修改的两个 RX VLAN stripping feature，并在正常停止或启动失败时恢复。SIGKILL 后这两位保持关闭，内核软件处理 VLAN。设备身份失权时不再恢复，以免写入已替换的设备。veth 仍需 VLAN metadata。
 
@@ -256,7 +256,7 @@ starting/active/closing/closed/failed-retained 生命周期。各 ring/队列顺
 
 `datapath.xdp.poll_mode` 选择 Event 或 adaptive 策略，两者都从 Event 开始。Adaptive 要求精确匹配可执行文件、计数位置、设备/offload 和参数的校准，RX 或 TX 独立在至少两个完整非重叠窗口内持续高 PPS，真实可轮询设备义务以及共享进程配额。未知 source receipt、异步 SYN/Initializing/DNS 准入、队列拒绝、descriptor、CQ 和空探测都不计资格。TX 按完整 producer publication 计包，包括 generated 与 SG，不按发送函数的成功返回或 descriptor 数。边界与 candidate/qualified 记录见[全局参考](../reference/global.md)。
 
-同一 capture Runtime 服务 driver、timer、completion/FILL、control、有限 RX/TX 和 close。每个活动区间都结算并执行 Event 重评估/协作 yield。只有真实 owner 边界观察到时间经过时才补充配额，不设空闲配额/采样 timer；真实设备可见性与 completion 义务所需的 Event 后备 deadline 仍保留。
+每个物理包线程服务 driver、timer、completion/FILL、control、有限 RX/TX 和 close。每个活动区间都结算并执行 Event 重评估/协作 yield。只有真实 owner 边界观察到时间经过时才补充配额，不设空闲配额/采样 timer；真实设备可见性与 completion 义务所需的 Event 后备 deadline 仍保留。
 
 每个选中设备（包括 metadata/veth）都持有冷路径计费的 ethtool FD 和有界查询缓冲。每个有限 Busy 探测轮前读取真实 active bit，查询/比较成本计入活动区间；轮内变化在下次扫描发现，不宣称原子排除。MONOTONIC-before/BOOTTIME/MONOTONIC-after 形成的 offset 区间逐次求交：普通重叠不确定性允许累积资格，分离/错误/倒退/长间隔则清空资格。报告的分辨率及非原子读取不确定性不能证明更短 suspend 不存在。协议 Instant 与 scoped 最终发布/权威检查保持原义。
 

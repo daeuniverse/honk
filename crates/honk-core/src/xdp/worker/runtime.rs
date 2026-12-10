@@ -52,8 +52,14 @@ impl WorkerRuntime {
         startup: oneshot::Receiver<StartupGrant>,
         relay_runtime: &mut Option<tokio::runtime::Runtime>,
     ) -> anyhow::Result<()> {
-        let watches = self.devices.iter().map(|device| device.queues.len()).sum();
+        let watches: usize = self.devices.iter().map(|device| device.queues.len()).sum();
+        #[cfg(test)]
+        let watches = watches + 1;
         let epoll = WorkerEpoll::new(&self.polling_budget, watches)?;
+        #[cfg(test)]
+        self.shared
+            .test_control(self.owner_id)
+            .register_fair(&epoll)?;
         let wake = Waker::from(Arc::clone(&epoll.wake));
         let mut cx = Context::from_waker(&wake);
         for device in &mut self.devices {
@@ -61,10 +67,12 @@ impl WorkerRuntime {
                 if self.shared.is_closing() {
                     break;
                 }
-                queue
-                    .io
-                    .watch_queue(&epoll, device.index, queue.id as usize)?;
-                let port = queue.io.get_mut();
+                epoll.add_fd(
+                    queue.io.as_raw_fd(),
+                    READ_EDGE,
+                    epoll::TOKEN_XSK_BASE | ((device.index as u64) << 32) | u64::from(queue.id),
+                )?;
+                let port = &mut queue.io;
                 if !self.shared.is_closing() {
                     port.refill()?;
                 }
@@ -75,7 +83,7 @@ impl WorkerRuntime {
         }
         self.drive(&epoll, &mut cx, startup, relay_runtime)?;
         futures::executor::block_on(self.shared.join_relay(self.owner_id));
-        if self.shared.lifecycle.lock().rollback {
+        if self.shared.lifecycle.lock().owners[self.owner_id].rollback {
             Ok(())
         } else {
             self.close_sockets()
@@ -118,6 +126,11 @@ impl WorkerRuntime {
             // XSK events only wake this pass since it already examines every queue.
             for event in &events[..ready] {
                 let token = event.u64;
+                #[cfg(test)]
+                if token == polling::testing::FAIR_TOKEN {
+                    self.shared.test_control(self.owner_id).fair_ready()?;
+                    continue;
+                }
                 if token & TOKEN_DIRECT_BIT != 0 {
                     let index = ((token >> 56) & 0x7f) as usize;
                     if let Some(realm) = self.realms.get_mut(index) {
@@ -131,6 +144,10 @@ impl WorkerRuntime {
             // AtomicWaker::wake takes the registration. Rearm after clearing old wakes,
             // before observing close, quiesce or stop, including when already closing.
             self.shared.slots[self.owner_id].wake.register(cx.waker());
+            #[cfg(test)]
+            self.shared
+                .test_control(self.owner_id)
+                .service(|| self.test_snapshot());
             if let Some(permission) = &mut setup
                 && let Poll::Ready(permission) = permission.as_mut().poll(cx)
             {
@@ -153,11 +170,13 @@ impl WorkerRuntime {
                 let (stop, drain_until, rollback) = {
                     let lifecycle = self.shared.lifecycle.lock();
                     let state = &lifecycle.owners[self.owner_id];
-                    (state.stop, state.drain.deadline(), lifecycle.rollback)
+                    (state.stop, state.drain.deadline(), state.rollback)
                 };
                 if rollback {
                     // No admission was published. The coordinator takes the Ports back
                     // and drains their real completions under its common detach deadline.
+                    #[cfg(test)]
+                    self.shared.test_control(self.owner_id).fail_pending();
                     self.drain_startup_mailbox();
                     return Ok(());
                 }
@@ -238,7 +257,7 @@ impl WorkerRuntime {
                 .iter_mut()
                 .flat_map(|device| &mut device.queues)
             {
-                queue.io.get_mut().close();
+                queue.io.close();
             }
         }
 
@@ -246,7 +265,7 @@ impl WorkerRuntime {
         let mut outstanding = false;
         for device in &mut self.devices {
             for queue in &mut device.queues {
-                let port = queue.io.get_mut();
+                let port = &mut queue.io;
                 let completed = port.complete(|done| release_completed_on(&mut self.realms, done));
                 let (made_progress, pending) = drain_queue_tx(
                     self.owner_id,
@@ -257,9 +276,7 @@ impl WorkerRuntime {
                     port.tx_descriptor_counts(),
                     || {
                         if draining {
-                            self.shared.with_kick_gate(self.owner_id, false, || {
-                                port.kick_outstanding_tx()
-                            })?;
+                            port.kick_outstanding_tx()?;
                         }
                         Ok(())
                     },
@@ -267,6 +284,17 @@ impl WorkerRuntime {
                 progress |= made_progress;
                 outstanding |= pending;
             }
+        }
+        #[cfg(test)]
+        if draining
+            && self
+                .polling
+                .test_control()
+                .armed(polling::testing::Point::BeforeQuiesce)
+        {
+            self.polling
+                .test_control()
+                .arrive(polling::testing::Point::BeforeQuiesce, self.test_snapshot());
         }
         if draining && !outstanding {
             self.shared.acknowledge_quiescence(self.owner_id);
@@ -299,11 +327,7 @@ impl WorkerRuntime {
         for device in &self.devices {
             for queue in &device.queues {
                 ensure!(
-                    queue
-                        .io
-                        .get_ref()
-                        .drain_state()
-                        .ready_for_backend_teardown(),
+                    queue.io.drain_state().ready_for_backend_teardown(),
                     "XDP worker {} device {} queue {} ownership is not terminal",
                     self.owner_id,
                     device.info.name,
@@ -312,12 +336,16 @@ impl WorkerRuntime {
             }
         }
         self.sample_queues();
+        #[cfg(test)]
+        self.shared
+            .test_control(self.owner_id)
+            .finish(Ok(self.test_snapshot()));
         for queue in self
             .devices
             .iter_mut()
             .flat_map(|device| device.queues.drain(..))
         {
-            let mut port = queue.io.into_inner();
+            let mut port = queue.io;
             port.close_socket();
         }
         Ok(())
@@ -337,11 +365,7 @@ impl WorkerRuntime {
         }
         let mut wake = TurnWake::default();
         let work = self.poll_turn(cx, interval, now, &mut wake);
-        let result = wake.finish(work, || {
-            self.shared.with_kick_gate(self.owner_id, true, || {
-                self.devices[0].queues[0].io.get_mut().settle_deferred_tx()
-            })
-        });
+        let result = wake.finish(work, || self.devices[0].queues[0].io.settle_deferred_tx());
         for realm in &mut self.realms {
             if realm.driver.local_turn_open() || realm.generated.is_some() {
                 if result.is_err() {
@@ -433,7 +457,7 @@ impl WorkerRuntime {
                     device_index
                 };
                 let queue = &mut device.queues[queue_index];
-                let port = queue.io.get_mut();
+                let port = &mut queue.io;
                 progress |= port
                     .complete(|done| release_completed_on(&mut self.realms, done))
                     .map_err(|e| {
@@ -577,14 +601,15 @@ fn output_port(
     index: usize,
 ) -> io::Result<(&mut Port<Retained>, u32)> {
     let device = devices
-        .get_mut(index)
+        .iter_mut()
+        .find(|device| device.index == index)
         .ok_or_else(|| io::Error::other("retained worker output member missing"))?;
     let port = device
         .queues
         .first_mut()
-        .filter(|q| q.io.get_ref().config().tx_enabled())
+        .filter(|q| q.io.config().tx_enabled())
         .ok_or_else(|| io::Error::other("retained worker output TX queue missing"))?;
-    Ok((port.io.get_mut(), device.info.ifindex))
+    Ok((&mut port.io, device.info.ifindex))
 }
 
 fn service_driver(realm: &mut Realm, cx: &mut Context<'_>, now: Instant) -> io::Result<bool> {

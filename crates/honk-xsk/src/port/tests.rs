@@ -19,6 +19,7 @@ fn fake<L>(config: PortConfig, budget: &Arc<MemoryBudget>) -> Port<L> {
     let retained_rx = RetainedRxSlots::new(config, budget).unwrap();
     Port {
         socket: None,
+        kick_gate: None,
         config,
         zerocopy: false,
         mtu: 1500,
@@ -3368,6 +3369,59 @@ fn event_rx_keeps_fill_wakeup_and_settles_old_tx_debt_before_park() {
             assert_eq!(port.complete(|_| {}).unwrap(), 1);
         }
     }
+}
+
+#[test]
+fn revoke_serializes_with_the_settle_batch_syscall_not_its_work() {
+    use std::{os::unix::net::UnixDatagram, sync::Barrier, thread};
+    let gate = Arc::new(KickGate::default());
+    let mut port = fake(config(), &MemoryBudget::new(1 << 20));
+    let (fd, peer) = UnixDatagram::pair().unwrap();
+    peer.set_nonblocking(true).unwrap();
+    port.socket = Some(fd.into());
+    port.install_kick_gate(gate.clone());
+    port.transmit_segments(TxClass::Bulk, &[&[0; 60]], ())
+        .unwrap();
+    port.rings.tx.as_mut().unwrap().set_wakeup();
+    let (entered, release) = gate
+        .before_syscall
+        .get_or_init(|| (Barrier::new(2), Barrier::new(2)));
+    thread::scope(|threads| {
+        let turn = threads.spawn(|| {
+            port.transmit_batch_with(TxBatchWake::Settle, |_| {
+                assert!(
+                    gate.permission.try_lock().is_ok(),
+                    "batch work took the syscall lock"
+                );
+            })
+            .1
+            .unwrap()
+        });
+        entered.wait();
+        let held = gate.permission.try_lock().is_err();
+        let detach = threads.spawn(|| {
+            gate.revoke();
+            peer.recv(&mut [0])
+                .expect("detach crossed the actual sendto");
+        });
+        release.wait();
+        turn.join().unwrap();
+        detach.join().unwrap();
+        assert!(held, "no revocation barrier at the syscall");
+    });
+    port.rings.fill.set_wakeup();
+    for wake in [TxBatchWake::Immediate, TxBatchWake::Settle] {
+        port.transmit_batch_with(wake, |_| ()).1.unwrap();
+    }
+    port.settle_deferred_tx().unwrap();
+    port.close();
+    port.kick_outstanding_tx().unwrap();
+    assert_eq!((port.counters().rx_kicks, port.counters().tx_kicks), (0, 1));
+    assert_eq!(
+        peer.recv(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(port.tx_descriptor_counts(), (1, 0), "revocation is not CQ");
 }
 
 #[test]

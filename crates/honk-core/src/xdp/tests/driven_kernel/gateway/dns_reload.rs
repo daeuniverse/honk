@@ -170,7 +170,7 @@ impl Attached {
 fn realm(fixture: &Fixture, name: &str) -> anyhow::Result<u32> {
     fixture
         .runtime
-        .realms
+        .physical_realms
         .iter()
         .find(|realm| fixture.runtime.devices[realm.device].info.name == name)
         .map(|realm| realm.realm_id)

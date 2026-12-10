@@ -71,18 +71,31 @@ async fn check_four_issuers(tight: bool) {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let gate = Arc::new(false.into());
     let (endpoints, supervisor, mut sets) = local_groups(4, &budget, Arc::clone(&gate)).await;
-    let mut polls: Vec<_> = (0..4)
+    let polls: Vec<_> = (0..4)
         .map(|_| WorkerEpoll::new(&budget, 0).unwrap())
         .collect();
-    let (primary, secondary) = sets.split_first_mut().unwrap();
-    let primary = &mut primary[0];
-    let primary_epoll = polls.pop().unwrap();
+    let (probe_endpoints, probe_supervisor, mut probe_sets) =
+        local_groups(1, &budget, Arc::new(false.into())).await;
     let before = budget.used();
-    primary
+    probe_sets[0][0]
         .driver
-        .bind_worker_epoll(primary_epoll.fd.clone(), 0)
+        .bind_worker_epoll(polls[0].fd.clone(), 0)
         .unwrap();
-    let primary_tier = primary.driver.owner_scope().bound_native_udp_buffers();
+    let primary_tier = probe_sets[0][0]
+        .driver
+        .owner_scope()
+        .bound_native_udp_buffers();
+    let per_issuer = budget.used() - before;
+    probe_endpoints.close();
+    for r in probe_sets.iter_mut().flatten() {
+        r.driver.service_closing(
+            &mut Context::from_waker(std::task::Waker::noop()),
+            Instant::now(),
+        );
+    }
+    drop(probe_sets);
+    probe_supervisor.run().await.unwrap();
+    drop(probe_endpoints);
     if let Some(Err(Some(errno @ (libc::EPERM | libc::EACCES | libc::ENOSYS | libc::EOPNOTSUPP)))) =
         primary_tier
     {
@@ -103,15 +116,14 @@ async fn check_four_issuers(tight: bool) {
     }
     assert_eq!(primary_tier, Some(Ok(64)));
     assert!(
-        !primary.widen_local_output(secondary, 256),
-        "missing secondary reactors"
+        !widen_local_group_across(&mut sets, 1, 256),
+        "missing issuer reactors"
     );
-    let per_issuer = budget.used() - before;
     // The epoll sets are already funded, as they are before real driver grants.
     // Leave the other three issuers their actual charge, but not a window replacement.
     let pressure = tight.then(|| {
         budget
-            .reserve(budget.limit() - budget.used() - 3 * per_issuer)
+            .reserve(budget.limit() - budget.used() - 4 * per_issuer)
             .unwrap()
     });
     let state = |d: &PacketDriver| {
@@ -154,14 +166,15 @@ async fn check_four_issuers(tight: bool) {
         drop(report);
         futures::executor::block_on(StartupGrant::dispatch(
             grants,
-            secondary,
+            &mut sets,
             Some(|bound: &mut [Vec<Realm>]| {
-                widened = primary.widen_local_output(bound, 256);
+                widened = widen_local_group_across(bound, 1, 256);
             }),
         ))
         .unwrap();
-        let mut actual = vec![state(&primary.driver)];
-        actual.extend((0..3).map(|_| tiers.recv_timeout(Duration::from_secs(4)).unwrap()));
+        let mut actual: Vec<_> = (0..4)
+            .map(|_| tiers.recv_timeout(Duration::from_secs(4)).unwrap())
+            .collect();
         actual.sort_by_key(|s| s.0);
         let window = if tight { (8, 64) } else { (32, 256) };
         for (id, tier) in actual.into_iter().enumerate() {
@@ -171,7 +184,7 @@ async fn check_four_issuers(tight: bool) {
         if !tight {
             gate.store(true, Ordering::Release);
             endpoints.capture_ready().unwrap();
-            let (go, worker) = finishes.remove(0);
+            let (go, worker) = finishes.remove(1);
             go.send(true).unwrap();
             worker.join().unwrap();
         } else {
@@ -179,13 +192,9 @@ async fn check_four_issuers(tight: bool) {
         }
         drop(finishes);
     });
-    primary.driver.service_closing(
-        &mut Context::from_waker(std::task::Waker::noop()),
-        Instant::now(),
-    );
     drop(sets);
     supervisor.run().await.unwrap();
-    drop((pressure, endpoints, primary_epoll));
+    drop((pressure, endpoints));
     assert_eq!(budget.used(), 0);
     if tight {
         println!(
@@ -274,8 +283,7 @@ async fn funded_epoll_reactors_allow_local_window_growth() {
         ));
     }
     drop(pressure);
-    let (primary, secondary) = groups.split_first_mut().unwrap();
-    assert!(primary[0].widen_local_output(secondary, 256));
+    assert!(widen_local_group_across(&mut groups, 1, 256));
     endpoints.close();
     for r in groups.iter_mut().flatten() {
         assert_eq!(r.driver.local_output_window(), (32, 256));
@@ -318,7 +326,8 @@ fn four_relay_bindings_wait_for_the_last_runtime() {
     let workers = shared(4, &budget);
     let shutdown = ShutdownIntent::default();
     let (realm, _owners) = capture_realm(1500, 16, 16, 4, 1, &budget).unwrap();
-    let _primary = workers.prepare_relays(&budget).unwrap().unwrap();
+    assert!(workers.prepare_relays(&budget).unwrap());
+    let _primary = workers.start_relay(0).unwrap().unwrap();
     let _secondary: Vec<_> = (1..3)
         .map(|id| workers.start_relay(id).unwrap().unwrap())
         .collect();
@@ -428,7 +437,8 @@ fn failed_worker_wake_cannot_skip_later_workers_or_relay_fences() {
     }
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let workers = shared(2, &budget);
-    let _primary = workers.prepare_relays(&budget).unwrap().unwrap();
+    assert!(workers.prepare_relays(&budget).unwrap());
+    let _primary = workers.start_relay(0).unwrap().unwrap();
     let peer = WorkerEpoll::new(&budget, 0).unwrap();
     workers
         .coordinator_wake
@@ -513,7 +523,7 @@ fn partial_fence_budget_refunds_first_owner_and_publishes_neither() {
             .reserve(budget.limit() - budget.used() - available)
             .unwrap();
         let before = budget.used();
-        assert!(workers.prepare_relays(&budget).unwrap().is_none());
+        assert!(!workers.prepare_relays(&budget).unwrap());
         assert_eq!(budget.used(), before);
         workers.publish_relays(&realm, &shutdown).unwrap();
         assert!(workers.relays.get().is_none());
@@ -525,7 +535,8 @@ fn partial_fence_budget_refunds_first_owner_and_publishes_neither() {
         );
         drop(pressure);
     }
-    let _primary = workers.prepare_relays(&budget).unwrap().unwrap();
+    assert!(workers.prepare_relays(&budget).unwrap());
+    let _primary = workers.start_relay(0).unwrap().unwrap();
     assert!(
         workers.publish_relays(&realm, &shutdown).is_err(),
         "secondary has not registered its runtime"
@@ -543,7 +554,8 @@ fn shutdown_winning_before_publication_leaves_both_relay_owners_unbound() {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let workers = shared(2, &budget);
     let (realm, _owners) = capture_realm(1500, 16, 16, 2, 1, &budget).unwrap();
-    let _primary = workers.prepare_relays(&budget).unwrap().unwrap();
+    assert!(workers.prepare_relays(&budget).unwrap());
+    let _primary = workers.start_relay(0).unwrap().unwrap();
     let _secondary = workers.start_relay(1).unwrap().unwrap();
     workers.ready(1);
 
@@ -586,7 +598,8 @@ async fn close_and_activation_orders_keep_capture_closed() {
     assert!(!before.admission.load(Ordering::Acquire));
 
     let late = shared(1, &budget);
-    let primary = late.prepare_relays(&budget).unwrap().unwrap();
+    assert!(late.prepare_relays(&budget).unwrap());
+    let primary = late.start_relay(0).unwrap().unwrap();
     late.ready(0);
     let packet = endpoints.realm(id).unwrap();
     let probe = std::iter::once_with(|| {
@@ -736,8 +749,16 @@ async fn partial_startup_failure_joins_registered_worker() {
     );
     drop((grant, refused));
     {
-        let mut rollback =
-            std::pin::pin!(Worker::stop_and_join(&shared, &mut workers, &mut [], true));
+        let mut queues = Vec::new();
+        let mut warned = false;
+        let mut rollback = std::pin::pin!(Worker::stop_and_join(
+            &shared,
+            &mut workers,
+            &mut queues,
+            true,
+            Instant::now(),
+            &mut warned
+        ));
         assert!(
             futures::poll!(rollback.as_mut()).is_pending(),
             "startup rollback returned before worker 1 released its mailbox"
@@ -760,42 +781,54 @@ async fn partial_startup_failure_joins_registered_worker() {
 }
 
 #[test]
-fn one_detach_deadline_requires_every_secondary_ack() {
+fn one_detach_deadline_requires_every_live_owner_ack() {
     let budget = MemoryBudget::new(32 << 20);
     for w in [3, 4] {
         let shared = shared(w, &budget);
         let close_start = Instant::now();
         let deadline = close_start + Duration::from_secs(60);
-        shared.quiesce(deadline);
-        shared.quiesce(deadline + DETACH_BUDGET);
+        shared.quiesce(0..usize::from(w), deadline);
+        shared.quiesce(0..usize::from(w), deadline + DETACH_BUDGET);
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        for id in (1..usize::from(w)).rev() {
+        for id in (0..usize::from(w)).rev() {
             assert_eq!(
                 shared.lifecycle.lock().owners[id].drain.deadline(),
                 Some(deadline)
             );
-            assert!(shared.poll_quiesced(&mut cx).is_pending());
+            assert!(
+                shared
+                    .poll_quiesced(&mut cx, 0..usize::from(w))
+                    .is_pending()
+            );
             shared.acknowledge_quiescence(id);
-            assert_eq!(shared.unquiesced_workers(), (1..id).collect::<Vec<_>>());
-            shared
-                .with_kick_gate(id, false, || panic!("quiesced kick"))
+            assert_eq!(
+                shared.unquiesced_workers(0..usize::from(w)),
+                (0..id).collect::<Vec<_>>()
+            );
+            shared.slots[id]
+                .kick_gate
+                .with_kick(false, || panic!("quiesced kick"))
                 .unwrap();
         }
-        assert!(matches!(shared.poll_quiesced(&mut cx), Poll::Ready(Ok(()))));
+        assert!(matches!(
+            shared.poll_quiesced(&mut cx, 0..usize::from(w)),
+            Poll::Ready(Ok(()))
+        ));
     }
     let expired = shared(4, &budget);
     let start = Instant::now() - DETACH_BUDGET;
-    expired.quiesce(start + DETACH_BUDGET);
-    expired.quiesce(Instant::now() + DETACH_BUDGET);
-    for id in 1..4 {
+    expired.quiesce(0..4, start + DETACH_BUDGET);
+    expired.quiesce(0..4, Instant::now() + DETACH_BUDGET);
+    for id in 0..4 {
         expired.acknowledge_quiescence(id);
-        expired
-            .with_kick_gate(id, false, || panic!("expired kick"))
+        expired.slots[id]
+            .kick_gate
+            .with_kick(false, || panic!("expired kick"))
             .unwrap();
     }
     assert!(
         expired
-            .poll_quiesced(&mut Context::from_waker(std::task::Waker::noop()))
+            .poll_quiesced(&mut Context::from_waker(std::task::Waker::noop()), 0..4)
             .is_pending()
     );
 }
@@ -835,4 +868,231 @@ fn calibration_binds_all_four_queue_contexts_in_owner_order() {
     shared.polling_context(2, Ok(contexts[2].into()));
     shared.polling_context(3, Ok(contexts[3].into()));
     assert_eq!(shared.combined_polling_context().unwrap(), original);
+}
+
+#[tokio::test]
+async fn partial_start_returns_ports_while_live_worker_quiesces() -> anyhow::Result<()> {
+    use std::io::Read as _;
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (workers, mut inboxes) = Shared::new(2, 128, 2, &budget, Arc::new(true.into()))?;
+    let config = Config::default();
+    let poll = AdaptivePoll::new(polling::PollingPublication::new(&config), None);
+    let plane = crate::control::tests::support::control_plane(config);
+    let shutdown = plane.shutdown_intent();
+    let (endpoints, owner) =
+        PacketEndpoints::new(plane, vec![capture_scope(1500, 1, 16, &budget)?], 1).await?;
+    let (grant, startup) = oneshot::channel();
+    let mut live = Worker::start(
+        0,
+        workers.clone(),
+        &mut vec![],
+        endpoints.clone(),
+        inboxes.remove(0),
+        startup,
+        poll,
+        budget.clone(),
+        1,
+        false,
+        shutdown,
+    )?;
+    assert!(
+        grant
+            .send(StartupGrant {
+                realms: vec![],
+                window: None
+            })
+            .is_ok()
+    );
+    let control = live.test_control();
+    poll_fn(|cx| {
+        workers.coordinator_wake.register(cx.waker());
+        if workers.lifecycle.lock().owners[0].ready {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    let limit = Instant::now() + Duration::from_secs(5);
+    let pause = control.arm(polling::testing::Point::BeforeQuiesce, limit);
+    let (fd, mut peer) = std::os::unix::net::UnixStream::pair()?;
+    peer.set_nonblocking(true)?;
+    let rollback_budget = budget.child(8192).unwrap();
+    let mut rollback = Some((fd, rollback_budget.reserve(4096).unwrap()));
+    assert_eq!(rollback_budget.used(), 4096);
+    {
+        let mut drain = std::pin::pin!(coordinator::drain_live_and_rollback(
+            &workers,
+            std::iter::once(live.owner_id),
+            limit,
+            Some(|| {
+                drop(rollback.take());
+                Ok(false)
+            })
+        ));
+        assert!(futures::poll!(&mut drain).is_pending());
+        let observation = pause.wait();
+        let closed = peer.read(&mut [0; 1]);
+        let refunded = rollback_budget.used();
+        let unacked = workers.unquiesced_workers(0..1);
+        pause.release();
+        assert!(observation.is_ok(), "live worker never reached quiescence");
+        assert_eq!(
+            closed.ok(),
+            Some(0),
+            "rollback FD must close before the live worker ACK"
+        );
+        assert_eq!(refunded, 0, "the returned FD must release its own credit");
+        assert_eq!(unacked, [0]);
+        drain.await??;
+    }
+    assert!(workers.unquiesced_workers(0..1).is_empty());
+    endpoints.close();
+    owner.run().await?;
+    live.join().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sibling_failure_interrupts_stalled_worker_zero_join() {
+    let shared = shared(2, &MemoryBudget::new(CAPTURE_MEMORY));
+    let owner = shared.clone();
+    let (release, held) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        held.recv().unwrap();
+        owner.lifecycle.lock().owners[0].exited = true;
+        owner.wake_coordinator();
+        Vec::new()
+    });
+    let mut zero = Worker {
+        owner_id: 0,
+        shared: shared.clone(),
+        thread: Some(thread),
+    };
+    let outcome = {
+        let mut join = std::pin::pin!(zero.join());
+        assert!(futures::poll!(&mut join).is_pending());
+        shared.failed(1, anyhow::anyhow!("sibling retained actual owners"));
+        futures::poll!(join)
+    };
+    release.send(()).unwrap();
+    zero.thread.take().unwrap().join().unwrap();
+    assert!(
+        matches!(outcome,Poll::Ready(Err(e)) if e.to_string()=="sibling retained actual owners"),
+        "sibling failure must interrupt a stalled worker zero join"
+    );
+}
+
+pub(in crate::xdp) async fn mixed_rollback_real_ports(
+    live: (Port<Retained>, DeviceInfo),
+    mut rollback: (Port<Retained>, DeviceInfo),
+) -> anyhow::Result<()> {
+    let root = MemoryBudget::new(CAPTURE_MEMORY);
+    let (shared, mut inboxes) = Shared::new(2, 2048, 2, &root, Arc::new(false.into()))?;
+    assert!(
+        shared
+            .placements
+            .set(Arc::new(Placements::new(0, &root)?))
+            .is_ok()
+    );
+    let config = Config::default();
+    let polling = AdaptivePoll::new(polling::PollingPublication::new(&config), None);
+    let plane = crate::control::tests::support::control_plane(config);
+    let shutdown = plane.shutdown_intent();
+    let pair = capture_scope(1500, 1, 16, &root)?;
+    let scope = pair.0.clone();
+    let (endpoints, owner) = PacketEndpoints::new(plane, vec![pair], 1).await?;
+    let client = "192.0.2.2:41437".parse()?;
+    scope
+        .datagram_sender("198.51.100.9:443".parse()?)
+        .send_to(b"mixed-rollback-cq", client)
+        .await?;
+    let output = scope.next_output().await.unwrap();
+    let bytes = output.packet().len();
+    let mut header = [0; 14];
+    header[..6].copy_from_slice(&[2, 0, 0, 0, 0, 0x20]);
+    header[6..12].copy_from_slice(&rollback.1.mac);
+    header[12..].copy_from_slice(&0x0800u16.to_be_bytes());
+    rollback.0.transmit_with(
+        TxClass::Bulk,
+        TxFrame::full(14 + bytes),
+        output.into_owner(),
+        |out, segments| fill_output(segments, &header, out.cpu_bytes(bytes).unwrap()),
+    )?;
+    assert_eq!(rollback.0.tx_descriptor_counts(), (1, 0));
+    let device = |(mut io, info): (Port<Retained>, DeviceInfo), owner| {
+        io.install_kick_gate(shared.kick_gate(owner));
+        let q = Queue {
+            id: owner as u32,
+            observed: io.counters(),
+            observed_rings: io.rings(),
+            io,
+        };
+        WorkerDevice {
+            index: owner,
+            capture: GeneralCapture {
+                authority: CaptureAuthority {
+                    namespace_cookie: 1,
+                    attachment_generation: 1,
+                    scope: scope.scope().as_u64(),
+                    config_generation: 1,
+                    ifindex: info.ifindex,
+                    reserved: 0,
+                },
+                bypass_mark: 0,
+                vlan_metadata: info.vlan_metadata,
+            },
+            info: Arc::new(info),
+            role: InterfaceRole::Lan,
+            queues: vec![q],
+            features: None,
+        }
+    };
+    let (grant, startup) = oneshot::channel();
+    let mut worker = Worker::start(
+        0,
+        shared.clone(),
+        &mut vec![device(live, 0)],
+        endpoints.clone(),
+        inboxes.remove(0),
+        startup,
+        polling,
+        root,
+        1,
+        false,
+        shutdown,
+    )?;
+    let mut queues = vec![vec![device(rollback, 1)]];
+    assert!(
+        grant
+            .send(StartupGrant {
+                realms: vec![],
+                window: None
+            })
+            .is_ok()
+    );
+    poll_fn(|cx| {
+        shared.coordinator_wake.register(cx.waker());
+        if shared.lifecycle.lock().owners[0].ready {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    endpoints.close();
+    assert!(endpoints.retains_source(scope.scope(), client.ip()));
+    let deadline = Instant::now() + DETACH_BUDGET;
+    coordinator::drain_live_and_rollback(
+        &shared,
+        0..1,
+        deadline,
+        Some(|| coordinator::close_and_drain_rollback_ports(&mut queues, 2, deadline)),
+    )
+    .await??;
+    assert!(queues.is_empty() && shared.unquiesced_workers(0..1).is_empty());
+    assert!(!endpoints.retains_source(scope.scope(), client.ip()));
+    owner.run().await?;
+    worker.join().await?;
+    Ok(())
 }

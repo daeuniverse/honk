@@ -26,8 +26,8 @@ pub use bpf::{HostConntrack, HostFifo, HostGatewayLoad};
 pub use bpf::{TunKernelOffsets, TunMaps, TunProgramConfig, TunPrograms, TunTraceTarget};
 pub use capture::{Capture, DecodeError, DecodedPacket, GeneralCapture, Protocol, Reject};
 pub use port::{
-    BindMode, FRAME_SIZE, GeneratedTx, MAX_SEGMENTS, Port, PortBudget, PortConfig, PortCounters,
-    RetainedRxHandle, RetainedRxIdentity, RingSnapshot, RxCompletion, RxDisposition, SocketStats,
-    TX_METADATA_LEN, TxBatchWake, TxChecksumRequest, TxFrame, TxRegistration, TxSink,
+    BindMode, FRAME_SIZE, GeneratedTx, KickGate, MAX_SEGMENTS, Port, PortBudget, PortConfig,
+    PortCounters, RetainedRxHandle, RetainedRxIdentity, RingSnapshot, RxCompletion, RxDisposition,
+    SocketStats, TX_METADATA_LEN, TxBatchWake, TxChecksumRequest, TxFrame, TxRegistration, TxSink,
     tx_metadata_fits,
 };

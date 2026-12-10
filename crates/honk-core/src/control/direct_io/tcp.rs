@@ -18,7 +18,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
 const BATCH: usize = 64;
@@ -444,11 +443,7 @@ impl DirectReactor {
             return Ok(self.has_pending_work());
         };
         if notification.is_none() {
-            let fd = epoll.notification_fd()?;
-            // SAFETY: this owned duplicate has a stable fd for the registration's lifetime.
-            let registered = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
-                .map_err(|error| error.into_parts().1)?;
-            *notification = Some(registered);
+            *notification = Some(super::epoll::register_readable(epoll.notification_fd()?)?);
         }
         if waiters != 0
             && let Poll::Ready(guard) = notification

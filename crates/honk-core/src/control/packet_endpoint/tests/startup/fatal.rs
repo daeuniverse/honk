@@ -53,7 +53,7 @@ async fn normal_close_preserves_an_active_reload_result_but_fatal_close_is_indet
             if fatal {
                 let mut warned = false;
                 let mut failed = Box::pin(crate::xdp::join_endpoints(&mut owner,
-                    |_| Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, "invalid CQ").into())), Instant::now(), &mut warned));
+                    |_| Poll::Ready(io::Error::new(io::ErrorKind::InvalidData, "invalid CQ").into()), Instant::now(), &mut warned));
                 assert!(futures::poll!(&mut failed).is_pending());
                 assert!(reply.await.is_err());
                 assert!(queued_reply.await.is_err());

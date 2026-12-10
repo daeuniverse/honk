@@ -1,12 +1,14 @@
 //! Optional polling stays with the capture owner; this state grants no packet authority.
 
 pub(crate) mod clock;
-pub(super) mod runtime;
 #[cfg(test)]
 pub(in crate::xdp) mod testing;
 mod window;
 
-use crate::control::poll_budget::{BusyInterval, ProcessPollBudget, QuotaPolicy};
+use crate::control::{
+    ShutdownIntent,
+    poll_budget::{BusyInterval, PollSettlement, ProcessPollBudget, QuotaPolicy},
+};
 use clock::{ClockObservation, SchedulingClock};
 use honk_config::{
     Config,
@@ -15,6 +17,7 @@ use honk_config::{
 use honk_netstack::MemoryBudget;
 use sha2::{Digest as _, Sha256};
 use std::pin::Pin;
+use std::time::Instant;
 use std::{
     future::Future as _,
     io::Read as _,
@@ -133,19 +136,18 @@ impl PollingPublication {
         Arc::clone(&self.changed).notified_owned()
     }
 
-    pub(crate) fn poll_change(
+    pub(super) fn poll_revision(
         &self,
         mut notified: Pin<&mut OwnedNotified>,
-        observed: u64,
         cx: &mut Context<'_>,
-    ) -> bool {
-        notified.as_mut().enable();
-        let signaled = notified.as_mut().poll(cx).is_ready();
-        if signaled {
-            notified.set(self.notification());
+    ) -> u64 {
+        loop {
             notified.as_mut().enable();
+            if notified.as_mut().poll(cx).is_pending() {
+                return self.revision();
+            }
+            notified.set(self.notification());
         }
-        signaled || self.revision() != observed
     }
 }
 
@@ -319,7 +321,7 @@ impl ContextDigest {
             self.bytes(features.ok_or("context_unavailable")?);
             self.number(queues.len() as u64);
             for queue in queues {
-                let port = queue.io.get_ref();
+                let port = &queue.io;
                 self.queue(queue.id, port.zerocopy(), port.config());
             }
         }
@@ -434,6 +436,7 @@ impl AdaptivePoll {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::xdp) fn participant(&self) -> Self {
         Self::new(Arc::clone(&self.publication), self.budget.clone())
     }
@@ -442,22 +445,43 @@ impl AdaptivePoll {
         self.config.revision
     }
 
-    pub(in crate::xdp) fn notification(&self) -> OwnedNotified {
-        self.publication.notification()
+    #[cfg(test)]
+    pub(in crate::xdp) fn snapshot(
+        &self,
+        queues: Vec<testing::Queue>,
+        cursors: (usize, usize, usize, usize),
+        pollable: bool,
+    ) -> testing::Snapshot {
+        testing::Snapshot {
+            mode: self.config.mode,
+            high: self.status.high,
+            low: self.status.low,
+            rx_high_windows: self.status.rx_high_windows,
+            tx_high_windows: self.status.tx_high_windows,
+            busy_entries: self.busy_entries,
+            probe_rounds: self.busy_probe_rounds,
+            qualified_rx: self.qualified_rx_total,
+            published_tx: self.published_tx_total,
+            local_revision: self.config.revision,
+            process_revision: self.process_revision,
+            reason: self.reason,
+            clock: self.last_clock,
+            clock_error: self.clock_error,
+            executable_sha256: self
+                .budget
+                .as_ref()
+                .and_then(|budget| budget.executable_sha256().map(str::to_owned)),
+            context_sha256: self.context_sha256.clone(),
+            parameter_sha256: self.parameter_sha256.clone(),
+            queues,
+            cursors,
+            pollable,
+        }
     }
 
     #[cfg(test)]
     pub(in crate::xdp) fn test_control(&self) -> Arc<testing::Control> {
         Arc::clone(&self.test_control)
-    }
-
-    pub(crate) fn poll_change(
-        &self,
-        notification: Pin<&mut OwnedNotified>,
-        cx: &mut Context<'_>,
-    ) -> bool {
-        self.publication
-            .poll_change(notification, self.config.revision, cx)
     }
 
     pub(crate) fn local_current(&self) -> bool {
@@ -538,7 +562,7 @@ impl AdaptivePoll {
         let mut transmitted = 0u64;
         let mut progress = false;
         for queue in queues {
-            let port = queue.io.get_ref();
+            let port = &queue.io;
             let counters = port.counters();
             if let Some(n) = counters
                 .published_packets
@@ -903,6 +927,59 @@ impl AdaptivePoll {
                 baseline_offset_high_ns = ?self.last_clock.map(|sample| sample.baseline_offset_high_ns),
                 "XDP polling calibration identity");
         }
+    }
+}
+
+pub(in crate::xdp) fn polling_segment_stop(
+    polling: &AdaptivePoll,
+    interval: Option<&BusyInterval>,
+    shutdown: &ShutdownIntent,
+    deadline: Option<Instant>,
+) -> Option<&'static str> {
+    let interval = interval?;
+    if shutdown.requested() {
+        return Some("closing");
+    }
+    if !polling.segment_current(interval) {
+        return Some("polling_revision_changed");
+    }
+    if deadline.is_some_and(|due| due <= Instant::now()) {
+        return Some("real_deadline_due");
+    }
+    match clock::boottime_ns() {
+        Ok(now) if now < interval.end_ns() => None,
+        Ok(_) => Some("busy_interval_limit"),
+        Err(_) => Some("clock_unavailable"),
+    }
+}
+
+impl AdaptivePoll {
+    pub(in crate::xdp) fn log_polling_ledger(
+        &mut self,
+        worker: usize,
+        record: &PollSettlement,
+        reason: &'static str,
+    ) {
+        if !self.report_ledger_due() {
+            return;
+        }
+        let Some(budget) = &self.budget else {
+            return;
+        };
+        let state = budget.snapshot();
+        tracing::debug!(worker, reason, elapsed_ns = record.elapsed_ns, charged_ns = record.charged_ns,
+            reserved_ns = record.reserved_ns, overrun_ns = record.overrun_ns,
+            forfeited_grants = record.forfeited_grants, forfeited_ns = %record.forfeited_ns,
+            net_ns = %record.net_ns, "XDP polling interval settled");
+        tracing::debug!(worker, desired = ?state.desired_policy, effective = ?state.effective_policy,
+            staged = ?state.staged_policy, process_revision = state.process_revision, publisher_closed = state.publisher_closed,
+            disabled = state.disabled_reason, net_ns = %state.net_ns, debt_ns = %state.debt_ns,
+            capacity_ns = state.capacity_ns, next_refill_ns = ?state.next_refill_ns,
+            active_id = ?state.active_id, active_start_ns = ?state.active_start_ns,
+            active_policy_revision = ?state.active_policy_revision, reserved_ns = state.reserved_ns,
+            charged_ns = %state.charged_ns, overrun_ns = %state.overrun_ns,
+            forfeited_grants = state.forfeited_grants, forfeited_ns = %state.forfeited_ns,
+            "XDP process polling ledger");
     }
 }
 

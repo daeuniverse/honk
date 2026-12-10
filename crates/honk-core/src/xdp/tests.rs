@@ -69,15 +69,12 @@ async fn closing_cq_fault_identifies_its_queue_without_kicking_or_acknowledging(
     let start = tokio::time::Instant::now().into_std();
     let deadline = start + DETACH_BUDGET;
     let primary = || cq_fault(0, "lan-a", 19, 6);
-    let mut warned = false;
     for error in [
         drain_before_detach(deadline, primary, std::future::ready(Ok(())))
             .await
             .unwrap()
             .unwrap_err(),
-        drain_transmit(primary, start, &mut warned)
-            .await
-            .unwrap_err(),
+        cq_fault(0, "lan-a", 19, 6).unwrap_err(),
     ] {
         assert_eq!(
             error.to_string(),
@@ -96,12 +93,12 @@ async fn closing_cq_fault_identifies_its_queue_without_kicking_or_acknowledging(
         Arc::new(true.into()),
     )
     .unwrap();
-    workers.quiesce(deadline);
+    workers.quiesce(0..2, deadline);
     workers.failed(1, cq_fault(1, "wan-b", 23, 7).unwrap_err());
     let error = drain_before_detach(
         deadline,
         || Ok(false),
-        poll_fn(|cx| workers.poll_quiesced(cx)),
+        poll_fn(|cx| workers.poll_quiesced(cx, 0..2)),
     )
     .await
     .unwrap()
@@ -113,7 +110,7 @@ async fn closing_cq_fault_identifies_its_queue_without_kicking_or_acknowledging(
             io::Error::from_raw_os_error(libc::EIO)
         )
     );
-    assert_eq!(workers.unquiesced_workers(), [1]);
+    assert_eq!(workers.unquiesced_workers(0..2), [0, 1]);
 }
 
 #[test]
@@ -607,17 +604,18 @@ async fn stalled_worker_cannot_extend_the_physical_detach_budget() {
     )
     .unwrap();
     let deadline = window.deadline();
-    workers.quiesce(deadline);
+    workers.quiesce(0..2, deadline);
     let mut waiting = std::pin::pin!(drain_before_detach(
         deadline,
         || Ok(false),
-        poll_fn(|cx| workers.poll_quiesced(cx))
+        poll_fn(|cx| workers.poll_quiesced(cx, 0..2))
     ));
     assert!(futures::poll!(&mut waiting).is_pending());
     tokio::time::advance(DETACH_BUDGET + Duration::from_millis(9)).await;
     let error = window.timeout(
         waiting.await.unwrap_err(),
         &workers,
+        0..2,
         [("lan", 0, (7, 7)), ("wan", 2, (0, 0))],
     );
     assert!(
@@ -628,7 +626,7 @@ async fn stalled_worker_cannot_extend_the_physical_detach_budget() {
     assert_eq!(
         error.to_string(),
         format!(
-            "physical XDP transmit/worker quiescence timed out before detach: withdraw_ms=17 drain_ms={} unquiesced_workers=[1] primary_queues=[lan/q0(submitted=7,completed=7,debt=0), wan/q2(submitted=0,completed=0,debt=0)]",
+            "physical XDP transmit/worker quiescence timed out before detach: withdraw_ms=17 drain_ms={} unquiesced_workers=[0, 1] rollback_queues=[lan/q0(submitted=7,completed=7,debt=0), wan/q2(submitted=0,completed=0,debt=0)]",
             DETACH_BUDGET.as_millis() + 9
         )
     );
@@ -648,14 +646,14 @@ async fn pending_tx_cannot_extend_the_worker_deadline() {
     let elapsed = drain_before_detach(window.deadline(), || Ok(true), std::future::ready(Ok(())))
         .await
         .unwrap_err();
-    let error = window.timeout(elapsed, &workers, [("lan", 3, (9, 6))]);
+    let error = window.timeout(elapsed, &workers, 0..0, [("lan", 3, (9, 6))]);
     assert!(
         error
             .downcast_ref::<tokio::time::error::Elapsed>()
             .is_some()
     );
     assert!(error.to_string().ends_with(
-        "unquiesced_workers=[] primary_queues=[lan/q3(submitted=9,completed=6,debt=3)]"
+        "unquiesced_workers=[] rollback_queues=[lan/q3(submitted=9,completed=6,debt=3)]"
     ));
 }
 
@@ -777,34 +775,26 @@ async fn cleared_stale_readiness_arms_the_next_wake() {
     let (reader, writer) = std::os::unix::net::UnixDatagram::pair().unwrap();
     reader.set_nonblocking(true).unwrap();
     writer.set_nonblocking(true).unwrap();
-    // SAFETY: the socket keeps its descriptor unchanged until deregistration.
-    let reader = unsafe { AsyncFd::register(reader) }
-        .map_err(io::Error::from)
-        .unwrap();
-    assert!(!arm_read(&reader, &mut Context::from_waker(std::task::Waker::noop())).unwrap());
+    let watch = crate::control::direct_io::epoll::register_readable(
+        reader.as_fd().try_clone_to_owned().unwrap(),
+    )
+    .unwrap();
     writer.send(b"drained").unwrap();
-    // A previous pass consumed the packet whose event is still cached as Ready.
-    reader.readable().await.unwrap().retain_ready();
-    assert_eq!(reader.get_ref().recv(&mut [0; 16]).unwrap(), 7);
+    watch.readable().await.unwrap().clear_ready();
+    assert_eq!(reader.recv(&mut [0; 16]).unwrap(), 7);
+    assert_eq!(
+        reader.recv(&mut [0; 16]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
     let (armed, waiting) = tokio::sync::oneshot::channel();
     let worker = tokio::spawn(async move {
-        let mut armed = Some(armed);
-        poll_fn(|cx| {
-            if !arm_read(&reader, cx).unwrap() {
-                return Poll::Pending;
-            }
-            match reader.get_ref().recv(&mut [0; 16]) {
-                Ok(_) => Poll::Ready(()),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if let Some(armed) = armed.take() {
-                        let _ = armed.send(());
-                    }
-                    Poll::Pending
-                }
-                Err(error) => panic!("unexpected receive failure: {error}"),
-            }
-        })
-        .await;
+        let mut next = std::pin::pin!(watch.readable());
+        assert!(futures::poll!(&mut next).is_pending());
+        armed.send(()).unwrap();
+        next.await.unwrap().clear_ready();
+        let mut bytes = [0; 4];
+        assert_eq!(reader.recv(&mut bytes).unwrap(), 4);
+        assert_eq!(&bytes, b"next");
     });
     waiting.await.unwrap();
     writer.send(b"next").unwrap();
@@ -812,4 +802,89 @@ async fn cleared_stale_readiness_arms_the_next_wake() {
         .await
         .expect("the next packet must wake the owner parked after an empty pass")
         .unwrap();
+}
+
+#[tokio::test]
+async fn closing_fences_while_maintenance_is_inflight() {
+    let root = MemoryBudget::new(CAPTURE_MEMORY);
+    let gate = Arc::new(AtomicBool::new(true));
+    let (workers, _) = worker::Shared::new(1, 128, 0, &root, gate.clone()).unwrap();
+    let shutdown = Arc::new(crate::control::ShutdownIntent::default());
+    assert!(
+        workers
+            .auxiliary
+            .set(aux_tasks::AuxTasks::reserve(1, &root, shutdown.clone()).unwrap())
+            .is_ok()
+    );
+    let (release, held) = std::sync::mpsc::channel();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let mut job = tokio::task::spawn_blocking(move || {
+        entered.send(()).unwrap();
+        held.recv().unwrap();
+    });
+    started.await.unwrap();
+    let dns = AtomicBool::new(true);
+    let mut close = std::pin::pin!(coordinator::fence_and_reclaim(
+        &workers,
+        || dns.store(false, Ordering::SeqCst),
+        Some(&mut job)
+    ));
+    assert!(futures::poll!(&mut close).is_pending());
+    let sealed = shutdown.requested()
+        && workers.is_closing()
+        && !gate.load(Ordering::SeqCst)
+        && !dns.load(Ordering::SeqCst);
+    release.send(()).unwrap();
+    close.await.unwrap().unwrap();
+    assert!(sealed, "close must fence before waiting for maintenance");
+}
+
+#[test]
+fn standby_failure_preserves_link_evidence() {
+    let mut lost = false;
+    let mut abandon = false;
+    let error = coordinator::standby_identity(Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "revoked link identity",
+    )))
+    .expect_err("standby check must fail")
+    .apply(&mut lost, || abandon = true);
+    assert!(lost && abandon, "link loss must abandon restoration");
+    assert_eq!(
+        error.downcast_ref::<&str>().copied(),
+        Some(STANDBY_LINK_CHECK)
+    );
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+#[test]
+fn host_only_has_no_packet_owners_and_preserves_wire() {
+    let make = |budget: &Arc<MemoryBudget>| {
+        config::physical_owners(&[], 1, METADATA_LEN, budget, Arc::new(false.into()))
+    };
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (workers, inboxes) = make(&budget).unwrap();
+    assert!(
+        workers.workers == 0 && inboxes.is_empty(),
+        "Host-only capture created a physical owner"
+    );
+    assert_eq!(
+        workers.combined_polling_context(),
+        Err("context_unavailable")
+    );
+    let bytes = budget.used();
+    workers.assert_host_charge(bytes);
+    drop(workers);
+    assert_eq!(budget.used(), 0);
+    assert!(make(&MemoryBudget::new(bytes - 1)).is_err());
+    let (exact, _) = make(&MemoryBudget::new(bytes)).unwrap();
+    let diag = diagnostics(0, exact.diag_workers(), &budget, std::iter::empty())
+        .expect("Host-only wire must retain the singleton diagnostic dimension");
+    let data = serde_json::json!(crate::stats::read::XdpWire(diag, true));
+    assert_eq!(data["queue_count"], 0);
+    assert_eq!(data["cross_worker_handoffs"], "0");
+    assert_eq!(data["handoffs"].as_array().unwrap().len(), 2);
 }

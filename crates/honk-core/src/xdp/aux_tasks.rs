@@ -97,7 +97,7 @@ impl AuxTasks {
     }
 }
 
-impl Runtime {
+impl Coordinator {
     pub(super) fn start_auxiliary(
         &self,
         prepared: Vec<PreparedAux>,
@@ -163,20 +163,11 @@ impl Runtime {
             }
             anyhow::Ok(())
         };
-        let timer = None;
-        let changed = self.polling.notification();
-        tokio::pin!(ready, timer, changed);
-        loop {
-            tokio::select! {
-                biased;
-                () = shutdown.wait() => anyhow::bail!("shutdown during auxiliary TUN activation"),
-                result = &mut ready => { result?; break; }
-                result = poll_fn(|cx| self.poll_service(cx, shutdown, timer.as_mut(), changed.as_mut())) => {
-                    result?;
-                    self.policy_recheck = false;
-                    tokio::task::yield_now().await;
-                }
-            }
+        tokio::select! {
+            biased;
+            () = shutdown.wait() => anyhow::bail!("shutdown during auxiliary TUN activation"),
+            error = poll_fn(|cx| self.poll_active_failure(cx)) => return Err(error),
+            result = ready => result?,
         }
         let _start = shutdown.lock_capture_start()?;
         ensure!(
