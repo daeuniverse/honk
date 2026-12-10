@@ -1,5 +1,7 @@
 use super::DnsController;
-use crate::dns::query::{DnsRequestMeta, IngressProfile, ValidatedDnsQuery, is_exact_dns_query};
+use crate::dns::query::{
+    DnsRequestMeta, DnsRequestOrigin, IngressProfile, ValidatedDnsQuery, is_exact_dns_query,
+};
 use crate::dns::response::build_dns_refused;
 use crate::dns::transport::{read_length_prefixed_into, write_length_prefixed};
 use crate::observe::DnsTelemetry;
@@ -14,7 +16,7 @@ pub(in crate::control) struct DnsDatagramSession<'a> {
     pub data: &'a [u8],
     pub validated: ValidatedDnsQuery,
     pub client: SocketAddr,
-    pub original_dst: Option<SocketAddr>,
+    pub metadata: DnsRequestMeta,
     pub started: Instant,
     pub audit: Option<crate::audit::DnsAuditQuery>,
 }
@@ -32,7 +34,7 @@ impl DnsDatagramSession<'_> {
             self.validated.ingress(),
             dns.dns_service.observer.recording(),
         );
-        let metadata = DnsRequestMeta::new(Some(self.client.ip()), self.original_dst);
+        let metadata = self.metadata;
         let operation = std::pin::pin!(async {
             let Ok(response) = dns.answer_query(admission, &query, metadata, retired).await else {
                 crate::observe::flows::dns::delivery("cancelled", Some("intentional_retirement"));
@@ -96,7 +98,8 @@ impl DnsController {
             data,
             validated,
             client: client_addr,
-            original_dst: Some(original_dst),
+            metadata: DnsRequestMeta::new(Some(client_addr.ip()), Some(original_dst))
+                .with_origin(DnsRequestOrigin::Transparent),
             started: Instant::now(),
             audit,
         }
@@ -117,7 +120,9 @@ impl DnsController {
             return Ok(false);
         }
         stream.set_nodelay(true)?;
-        self.serve_tcp_frames(stream, client_addr, Some(original_dst), true, &|| false)
+        let metadata = DnsRequestMeta::new(Some(client_addr.ip()), Some(original_dst))
+            .with_origin(DnsRequestOrigin::Transparent);
+        self.serve_tcp_frames(stream, client_addr, metadata, true, &|| false)
             .await
     }
 
@@ -132,7 +137,8 @@ impl DnsController {
         self.serve_tcp_frames(
             stream,
             client_addr,
-            Some(original_dst),
+            DnsRequestMeta::new(Some(client_addr.ip()), Some(original_dst))
+                .with_origin(DnsRequestOrigin::Transparent),
             project_dns,
             retired,
         )
@@ -146,7 +152,9 @@ impl DnsController {
         client_addr: SocketAddr,
     ) -> anyhow::Result<()> {
         stream.set_nodelay(true)?;
-        self.serve_tcp_frames(stream, client_addr, None, true, &|| false)
+        let metadata =
+            DnsRequestMeta::new(Some(client_addr.ip()), None).with_origin(DnsRequestOrigin::Bind);
+        self.serve_tcp_frames(stream, client_addr, metadata, true, &|| false)
             .await?;
         Ok(())
     }
@@ -158,11 +166,10 @@ impl DnsController {
         &self,
         stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
         client_addr: SocketAddr,
-        original_dst: Option<SocketAddr>,
+        metadata: DnsRequestMeta,
         project_dns: bool,
         retired: &(dyn Fn() -> bool + Sync),
     ) -> anyhow::Result<bool> {
-        let metadata = DnsRequestMeta::new(Some(client_addr.ip()), original_dst);
         let mut query = Vec::new();
         let mut served = false;
         loop {
@@ -173,7 +180,7 @@ impl DnsController {
                 if retired_delivery(retired) {
                     return Err(PacketDnsScopeRetired.into());
                 }
-                return Ok(served || original_dst.is_some());
+                return Ok(served || metadata.original_dst().is_some());
             }
             if !served {
                 debug!(%client_addr, "DNS controller (TCP): forwarding query");

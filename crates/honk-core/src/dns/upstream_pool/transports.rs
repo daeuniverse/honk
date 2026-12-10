@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::observe::meter::CoreFlowMeter;
+use crate::dns::transport::AttemptFeedback;
 use honk_config::types::DnsProtocol;
 use honk_outbound::group::{DialKey, ExitCollapse, OwnedTarget};
 
@@ -48,6 +48,11 @@ impl super::DnsIdleResources {
             for slot in transports.slots.values() {
                 if !pressure && Arc::strong_count(slot) != 1 {
                     continue;
+                }
+                if pressure
+                    && let Some(teardown) = slot.with_value(|t| t.stop_builder(true)).flatten()
+                {
+                    retiring.teardowns.spawn_on(teardown, &runtime);
                 }
                 let failed = Arc::clone(&self.transport_tasks_failed);
                 if let Some(teardown) = slot.retire_idle(is_empty, move |transport| async move {
@@ -144,6 +149,15 @@ pub(super) enum PooledTransport {
 }
 
 impl PooledTransport {
+    fn stop_builder(&self, idle: bool) -> Option<crate::dns::transport::Teardown> {
+        match self {
+            Self::Doh(t) => t.stop_builder(idle),
+            Self::Doq(t) => t.stop_builder(idle),
+            Self::Doh3(t) => t.stop_builder(idle),
+            Self::Tcp(_) | Self::Dot(_) => None,
+        }
+    }
+
     fn is_empty(&self) -> bool {
         match self {
             Self::Tcp(transport) => transport.is_empty(),
@@ -185,7 +199,7 @@ impl PooledTransport {
     pub(super) async fn exchange(
         &self,
         raw_query: &[u8],
-        feedback: Option<CoreFlowMeter>,
+        feedback: Option<AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
     ) -> anyhow::Result<Vec<u8>> {
         let (upstream, carrier) = match self {
@@ -236,23 +250,28 @@ impl UpstreamPool {
         })
     }
 
-    async fn build_transport(
+    fn build_transport(
         &self,
         entry: &UpstreamEntry,
         proxy_node: Option<&OwnedTarget>,
         target: std::net::SocketAddr,
-    ) -> anyhow::Result<PooledTransport> {
-        let dial = self.dial_context(entry, proxy_node, target)?;
-        Ok(match entry.protocol {
-            DnsProtocol::Udp | DnsProtocol::Tcp => PooledTransport::Tcp(TcpPool::new(dial)),
-            DnsProtocol::Tls => PooledTransport::Dot(DotPool::new(dial)?),
-            DnsProtocol::Https => PooledTransport::Doh(DohClient::new_tracked(
-                dial,
-                Arc::clone(&self.active_transport_tasks),
-            )?),
-            DnsProtocol::Quic => PooledTransport::Doq(DoqClient::new(dial).await?),
-            DnsProtocol::H3 => PooledTransport::Doh3(Doh3Client::new(dial).await?),
-        })
+    ) -> impl Future<Output = anyhow::Result<PooledTransport>> + Send + use<> {
+        let dial = self.dial_context(entry, proxy_node, target);
+        let protocol = entry.protocol;
+        let tasks = self.active_transport_tasks.clone();
+        let gate = self.admission.clone();
+        async move {
+            let dial = dial?;
+            Ok(match protocol {
+                DnsProtocol::Udp | DnsProtocol::Tcp => PooledTransport::Tcp(TcpPool::new(dial)),
+                DnsProtocol::Tls => PooledTransport::Dot(DotPool::new(dial)?),
+                DnsProtocol::Https => {
+                    PooledTransport::Doh(DohClient::new_tracked(dial, tasks, gate)?)
+                }
+                DnsProtocol::Quic => PooledTransport::Doq(DoqClient::in_pool(dial, gate)?),
+                DnsProtocol::H3 => PooledTransport::Doh3(Doh3Client::in_pool(dial, gate)?),
+            })
+        }
     }
 
     pub(super) async fn get_transport(
@@ -268,12 +287,21 @@ impl UpstreamPool {
         };
         let slot = {
             let mut transports = entry.transports.lock();
-            Arc::clone(
-                transports
-                    .slots
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(LifecycleSlot::new())),
-            )
+            match transports.slots.entry(key) {
+                std::collections::hash_map::Entry::Occupied(slot) => slot.get().clone(),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    if !self.admission.is_open() {
+                        return Err(anyhow::Error::new(
+                            honk_outbound::proxy::PacketRejection::Cancelled,
+                        )
+                        .context("DNS upstream pool is closed"));
+                    }
+                    slot.insert(Arc::new(LifecycleSlot::with_admission(
+                        self.admission.clone(),
+                    )))
+                    .clone()
+                }
+            }
         };
         slot.acquire(|| self.build_transport(entry, proxy_node, target))
             .await
@@ -322,6 +350,21 @@ impl UpstreamPool {
     }
 
     async fn drain_network_transports(&self) {
+        // Admission is closed. Previously admitted queries cannot install another builder.
+        let mut builders = Vec::new();
+        for entry in self.entries.values() {
+            for slot in entry.transports.lock().slots.values() {
+                let failed = self.transport_tasks_failed.clone();
+                builders.extend(slot.stop_build(false, move |transport| async move {
+                    transport.close(&failed).await
+                }));
+                builders.extend(
+                    slot.with_value(|transport| transport.stop_builder(false))
+                        .flatten(),
+                );
+            }
+        }
+        futures::future::join_all(builders).await;
         self.admission.wait_for_idle().await;
         let mut udp_pools = Vec::new();
         for entry in self.entries.values() {

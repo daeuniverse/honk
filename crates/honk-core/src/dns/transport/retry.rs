@@ -14,7 +14,7 @@ pub(crate) enum RouteExchange<'a> {
 }
 
 pub(crate) struct TcpRouteExchange<'a> {
-    pub(crate) manager: &'a GroupManager,
+    pub(crate) manager: &'a std::sync::Arc<GroupManager>,
     pub(crate) group: &'a str,
     pub(crate) family: IpVersion,
     pub(crate) revision: RouteHealthRevision,
@@ -23,6 +23,26 @@ pub(crate) struct TcpRouteExchange<'a> {
 }
 
 impl TcpRouteExchange<'_> {
+    pub(crate) fn report_failure(
+        &mut self,
+        error: &anyhow::Error,
+        stamp: honk_outbound::alive::RouteHealthStamp,
+    ) {
+        let key = (self.target.key(), self.family);
+        if self.has_failure_cause(error)
+            && !self.reported_failures.0.contains(&key)
+            && self.manager.report_route_failure(
+                self.group,
+                self.target,
+                self.family,
+                stamp,
+                error.as_ref(),
+            )
+        {
+            self.reported_failures.0.push(key);
+        }
+    }
+
     fn has_failure_cause(&self, error: &anyhow::Error) -> bool {
         match dial_failure_scope(error.as_ref()) {
             DialFailureScope::Hop(_) | DialFailureScope::Prefix(_) => true,
@@ -58,6 +78,19 @@ fn packet_score_failure(
     target.score_failure(outcome, error.as_ref())
 }
 
+pub(crate) fn score_failure(
+    target: Option<&OwnedTarget>,
+    tcp_route: bool,
+    error: &anyhow::Error,
+) -> ScoreOutcome {
+    let outcome = ScoreOutcome::from_error(error);
+    match target {
+        Some(target) if tcp_route => target.score_failure(outcome, error.as_ref()),
+        Some(target) => packet_score_failure(target, outcome, error),
+        None => outcome,
+    }
+}
+
 fn should_retry(error: &anyhow::Error) -> bool {
     !honk_outbound::fault::is_local_refusal(error.as_ref())
         && !honk_outbound::util::has_socket_protection_error(error)
@@ -76,12 +109,20 @@ pub(super) async fn exchange_with_retry<Once, Fut, Reset, ResetFut>(
     feedback: Option<crate::observe::meter::CoreFlowMeter>,
 ) -> anyhow::Result<Vec<u8>>
 where
-    Once: Fn(Option<crate::observe::meter::CoreFlowMeter>) -> Fut,
+    Once: Fn(Option<super::AttemptFeedback>) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<u8>>>,
     Reset: FnOnce(&anyhow::Error) -> ResetFut,
     ResetFut: Future<Output = ()>,
 {
-    exchange_with_route_retry(label, raw_query, once, reset, feedback, None).await
+    exchange_with_route_retry(
+        label,
+        raw_query,
+        once,
+        reset,
+        feedback.map(super::AttemptFeedback::Admitted),
+        None,
+    )
+    .await
 }
 
 pub(super) async fn exchange_with_route_retry<Once, Fut, Reset, ResetFut>(
@@ -89,16 +130,16 @@ pub(super) async fn exchange_with_route_retry<Once, Fut, Reset, ResetFut>(
     raw_query: &[u8],
     once: Once,
     reset: Reset,
-    feedback: Option<crate::observe::meter::CoreFlowMeter>,
+    feedback: Option<super::AttemptFeedback>,
     route: Option<RouteExchange<'_>>,
 ) -> anyhow::Result<Vec<u8>>
 where
-    Once: Fn(Option<crate::observe::meter::CoreFlowMeter>) -> Fut,
+    Once: Fn(Option<super::AttemptFeedback>) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<u8>>>,
     Reset: FnOnce(&anyhow::Error) -> ResetFut,
     ResetFut: Future<Output = ()>,
 {
-    let (score_target, route) = match route {
+    let (score_target, mut route) = match route {
         Some(RouteExchange::Tcp(route)) => (Some(route.target), Some(route)),
         Some(RouteExchange::Packet(target)) => (Some(target), None),
         None => (None, None),
@@ -115,8 +156,17 @@ where
         Ok(response) => (Ok(response), first_stamp, None),
         Err(first) if !should_retry(&first) => (Err(first), first_stamp, None),
         Err(first) => {
+            if let Some(reporter @ super::AttemptFeedback::Deferred(_)) = &reporter {
+                let current = reporter.finish(score_failure(score_target, route.is_some(), &first));
+                if current && let (Some(route), Some(stamp)) = (route.as_mut(), first_stamp) {
+                    route.report_failure(&first, stamp);
+                }
+            }
             record_reset(label);
             reset(&first).await;
+            if let Some(reporter) = &reporter {
+                reporter.restart()?;
+            }
             let retry_stamp = route.as_ref().map(|route| route.revision.admit());
             let exchange = once(reporter.clone());
             let exchange = std::pin::pin!(exchange);
@@ -140,19 +190,20 @@ where
             Ok(_) if valid => ScoreOutcome::Success,
             Ok(_) if score_target.is_some() => ScoreOutcome::RouteFailure,
             Ok(_) => ScoreOutcome::Other,
-            Err(error) => {
-                let outcome = ScoreOutcome::from_error(error);
-                match (score_target, route.as_ref()) {
-                    (Some(target), Some(_)) => target.score_failure(outcome, error.as_ref()),
-                    (Some(target), None) => packet_score_failure(target, outcome, error),
-                    (None, _) => outcome,
-                }
-            }
+            Err(error) => score_failure(score_target, route.is_some(), error),
         };
-        reporter.finish(outcome);
+        if !reporter.finish(outcome) {
+            return result;
+        }
     }
-    if let (Some(route), Some(stamp)) = (route, stamp) {
+    if let (Some(mut route), Some(stamp)) = (route, stamp) {
         if valid {
+            if reporter
+                .as_ref()
+                .is_some_and(|r| r.defer_response(&route, stamp))
+            {
+                return result;
+            }
             route.manager.report_route_response(
                 route.group,
                 route.target.key(),
@@ -168,23 +219,14 @@ where
                     None
                 }
                 Err(error) if route.has_failure_cause(error) => Some((error, stamp)),
+                _ if matches!(reporter, Some(super::AttemptFeedback::Deferred(_))) => None,
                 _ => previous_error
                     .as_ref()
                     .filter(|(error, _)| route.has_failure_cause(error))
                     .map(|(error, stamp)| (error, *stamp)),
             };
-            let key = (route.target.key(), route.family);
-            if let Some((error, stamp)) = failure
-                && !route.reported_failures.0.contains(&key)
-                && route.manager.report_route_failure(
-                    route.group,
-                    route.target,
-                    route.family,
-                    stamp,
-                    error.as_ref(),
-                )
-            {
-                route.reported_failures.0.push(key);
+            if let Some((error, stamp)) = failure {
+                route.report_failure(error, stamp);
             }
         }
     }

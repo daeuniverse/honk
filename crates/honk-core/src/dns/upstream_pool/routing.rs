@@ -53,6 +53,10 @@ struct SelectedRouteHealth {
 }
 
 impl DnsDialRoute {
+    pub(super) fn has_route_health(&self) -> bool {
+        self.health.is_some()
+    }
+
     pub(super) fn route_exchange<'a>(
         &'a self,
         protocol: DnsProtocol,
@@ -141,16 +145,20 @@ fn select_group_leaf_for_target(
     entry: &UpstreamEntry,
     target: SocketAddr,
     original: Option<&ScoreRoute>,
+    speculative: bool,
 ) -> anyhow::Result<Option<SelectedLeaf>> {
     if group_manager.get_group_policy(outbound).is_none() {
         return Ok(None);
     }
     let context = target_context(entry, target);
-    let select = || match entry.protocol {
-        DnsProtocol::Quic | DnsProtocol::H3 => {
-            group_manager.node_packet_dial_plan(outbound, &context, original)
-        }
-        _ => group_manager.dial_plan_for_target(outbound, &context, original),
+    let select = || {
+        group_manager.dial_plan_with_routes(
+            outbound,
+            &context,
+            original,
+            matches!(entry.protocol, DnsProtocol::Quic | DnsProtocol::H3),
+            speculative,
+        )
     };
     let (plan, revision) = match honk_outbound::runtime::flow_observation::current() {
         Some(observer) => observer.sync_scope(select),
@@ -159,6 +167,9 @@ fn select_group_leaf_for_target(
     let selections = crate::observe::flows::dns::selection_evaluated(plan.observation.as_deref());
     let family = plan.health_family;
     let Some(selected) = plan.entries.into_iter().next() else {
+        if speculative {
+            return Err(honk_outbound::group::SpeculativeIneligible.into());
+        }
         return Ok(None);
     };
     if selected.node.protocol() == NodeProtocol::Block {
@@ -194,15 +205,21 @@ impl UpstreamPool {
         target: SocketAddr,
         original: Option<&ScoreRoute>,
         manager: Option<&Arc<GroupManager>>,
+        speculative: bool,
     ) -> anyhow::Result<SelectedLeaf> {
         if outbound.eq_ignore_ascii_case("direct") {
             return Ok(SelectedLeaf::default());
         }
 
         if let Some(group_manager) = manager {
-            if let Some(selected) =
-                select_group_leaf_for_target(group_manager, outbound, entry, target, original)?
-            {
+            if let Some(selected) = select_group_leaf_for_target(
+                group_manager,
+                outbound,
+                entry,
+                target,
+                original,
+                speculative,
+            )? {
                 return Ok(selected);
             }
             if group_manager.get_group_policy(outbound).is_some() {
@@ -252,7 +269,7 @@ impl UpstreamPool {
         entry: &UpstreamEntry,
     ) -> anyhow::Result<DnsDialRoute> {
         let target = self.resolve_upstream_addr(entry).await?;
-        self.resolve_dial_route_for_address(entry, target, None)
+        self.resolve_dial_route_for_address(entry, target, None, false)
             .await
     }
 
@@ -261,6 +278,7 @@ impl UpstreamPool {
         entry: &UpstreamEntry,
         target: SocketAddr,
         original: Option<&ScoreRoute>,
+        speculative: bool,
     ) -> anyhow::Result<DnsDialRoute> {
         entry.check_explicit_block()?;
         let pinned_groups = self.group_manager_snapshot.read().clone();
@@ -290,8 +308,14 @@ impl UpstreamPool {
             .as_ref()
             .or_else(|| live.as_ref().map(|g| &g.group_manager));
         if let Some(tag) = entry.outbound.as_deref() {
-            let selected =
-                self.resolve_outbound_for_target(tag, entry, target, original, manager)?;
+            let selected = self.resolve_outbound_for_target(
+                tag,
+                entry,
+                target,
+                original,
+                manager,
+                speculative,
+            )?;
             if selected.node.is_none() && !tag.eq_ignore_ascii_case("direct") {
                 crate::observe::flows::dns::decision("rejected", Some("no_available_outbound"));
                 anyhow::bail!("DNS upstream outbound '{tag}' has no available node");
@@ -394,8 +418,14 @@ impl UpstreamPool {
                 health: None,
             });
         }
-        let selected =
-            self.resolve_outbound_for_target(&outbound_name, entry, target, original, manager)?;
+        let selected = self.resolve_outbound_for_target(
+            &outbound_name,
+            entry,
+            target,
+            original,
+            manager,
+            speculative,
+        )?;
         if selected.node.is_none() {
             crate::observe::flows::dns::decision("rejected", Some("no_available_outbound"));
             anyhow::bail!(
@@ -446,7 +476,7 @@ impl UpstreamPool {
     ) -> anyhow::Result<crate::dns::transport::DialContext> {
         let entry = &self.entries[upstream];
         let route = self
-            .resolve_dial_route_for_address(entry, target, None)
+            .resolve_dial_route_for_address(entry, target, None, false)
             .await?;
         self.dial_context(entry, route.node.as_ref(), route.target)
     }

@@ -12,7 +12,8 @@ use super::{
     ScoreSelectionPlan, SelectionEffects, SelectionNetwork, SelectionPlanMode, UniqueCandidateIds,
     removed_unique_candidates, unique_candidate_ids,
 };
-pub use flow::{ScoreFlow, ScoreRoute};
+pub(in crate::group) use flow::PoolBinding;
+pub use flow::{ScoreFlow, ScoreRoute, SpeculativeIneligible, SpeculativeScore};
 use lru::LruCache;
 pub(in crate::group) use model::HOT_MAX;
 pub use model::Score;

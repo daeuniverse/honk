@@ -72,14 +72,22 @@ fn subscription_provenance_error(index: usize) -> honk_config::error::DetailedCo
 }
 
 impl ControlPlane {
-    async fn merge_subscription_nodes_locked(
+    async fn merge_subscription_with_drain(
         &self,
-        serial: &tokio::sync::MutexGuard<'_, ()>,
+        authorization: Option<(&crate::subscription::SubscriptionAuthorizations, u64)>,
         subscription_id: uuid::Uuid,
         mut nodes: Vec<Node>,
         mut diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
         drain: &DrainTracker,
     ) -> Result<ReloadOutcome, honk_config::error::DetailedConfigError> {
+        let serial = self.reload_lock.lock().await;
+        let authorized = || {
+            authorization
+                .is_none_or(|(owners, revision)| owners.authorizes(subscription_id, revision))
+        };
+        if !authorized() {
+            return Ok(ReloadOutcome::Rejected);
+        }
         honk_config::node::validate_partial_node_collection(&nodes)?;
         if let Some(index) = nodes.iter().position(|node| {
             node.subscription_id
@@ -139,9 +147,21 @@ impl ControlPlane {
                 generation: published.generation,
             });
         }
-        crate::dns::ecs::resolve_client_subnet(&mut new_config.dns).await;
+        let Some(serial) = self
+            .resolve_ecs(
+                serial,
+                &mut new_config,
+                crate::dns::ecs_probe::resolve_client_subnet,
+            )
+            .await
+        else {
+            return Ok(ReloadOutcome::Rejected);
+        };
+        if !authorized() {
+            return Ok(ReloadOutcome::Rejected);
+        }
         self.apply_resolved_runtime_config_locked(
-            serial,
+            &serial,
             new_config,
             drain,
             diagnostic_update,
@@ -160,17 +180,14 @@ impl ControlPlane {
         diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
         drain: &DrainTracker,
     ) -> Result<ReloadOutcome, honk_config::error::DetailedConfigError> {
-        let _reload = self.reload_lock.lock().await;
-        if !authorizations.authorizes(subscription_id, revision) {
-            debug!(
-                %subscription_id,
-                revision,
-                "discarding stale subscription refresh"
-            );
-            return Ok(ReloadOutcome::Rejected);
-        }
-        self.merge_subscription_nodes_locked(&_reload, subscription_id, nodes, diagnostics, drain)
-            .await
+        self.merge_subscription_with_drain(
+            Some((authorizations, revision)),
+            subscription_id,
+            nodes,
+            diagnostics,
+            drain,
+        )
+        .await
     }
 
     /// Publish a programmatic provider candidate and its diagnostics.
@@ -182,9 +199,8 @@ impl ControlPlane {
         diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
     ) {
         let drain = Arc::clone(&self.drain_tracker);
-        let _reload = self.reload_lock.lock().await;
         if let Err(error) = self
-            .merge_subscription_nodes_locked(&_reload, subscription_id, nodes, diagnostics, &drain)
+            .merge_subscription_with_drain(None, subscription_id, nodes, diagnostics, &drain)
             .await
         {
             crate::report_runtime_admission_error(&error);

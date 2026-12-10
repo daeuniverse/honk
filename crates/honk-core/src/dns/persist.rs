@@ -60,6 +60,12 @@ mod counters {
     }
 
     impl CounterSet {
+        pub(super) fn drop_oversize(&self) {
+            self.oversize.fetch_add(1, Ordering::Relaxed);
+            crate::stats::record_dns_event(crate::stats::DnsStatEvent::PersistenceDrop);
+            tracing::debug!(reason = "oversize", "DNS persistence write dropped");
+        }
+
         pub(super) fn snapshot(&self) -> PersistCounters {
             PersistCounters {
                 queued: self.queued.load(Ordering::Relaxed),
@@ -255,8 +261,7 @@ impl DnsCachePersister {
     pub(crate) fn save(&self, key: CacheKey, response: bytes::Bytes, expire_at_unix: u64) {
         // Cannot fit once encoded; `receive_put` checks the exact size.
         if response.len() > worker::MAX_ENTRY_BYTES {
-            self.counters.oversize.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(reason = "oversize", "DNS persistence write dropped");
+            self.counters.drop_oversize();
             return;
         }
         let command = Command::Put(Put {
@@ -292,7 +297,7 @@ impl DnsCachePersister {
         policy: Option<PolicyId>,
     ) -> Result<usize, PersistControlError> {
         let (ack, receive) = oneshot::channel();
-        let publication_epoch = cache.publication_epoch();
+        let publication_epoch = cache.restore_epoch(policy.as_ref());
         self.send_control(Command::Restore {
             cache,
             publication_epoch,

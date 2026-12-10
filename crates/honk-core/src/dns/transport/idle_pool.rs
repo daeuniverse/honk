@@ -30,7 +30,7 @@ pub(super) async fn idle_pool_exchange<S, Dial, DialFut>(
     dial: Dial,
     raw_query: &[u8],
     query_timeout: Duration,
-    reporter: Option<&CoreFlowMeter>,
+    reporter: Option<&super::AttemptFeedback>,
     routed: bool,
 ) -> anyhow::Result<Vec<u8>>
 where
@@ -131,13 +131,18 @@ impl<D: StreamDialect> StreamPool<D> {
         raw_query: &[u8],
         feedback: Option<CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
-        self.exchange_routed(raw_query, feedback, None).await
+        self.exchange_routed(
+            raw_query,
+            feedback.map(super::AttemptFeedback::Admitted),
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn exchange_routed(
         self: &Arc<Self>,
         raw_query: &[u8],
-        feedback: Option<CoreFlowMeter>,
+        feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
     ) -> anyhow::Result<Vec<u8>> {
         let routed = route.is_some();
@@ -158,7 +163,7 @@ impl<D: StreamDialect> StreamPool<D> {
     async fn exchange_once(
         &self,
         raw_query: &[u8],
-        reporter: Option<&CoreFlowMeter>,
+        reporter: Option<&super::AttemptFeedback>,
         routed: bool,
     ) -> anyhow::Result<Vec<u8>> {
         idle_pool_exchange(

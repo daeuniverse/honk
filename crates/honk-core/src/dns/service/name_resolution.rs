@@ -11,7 +11,7 @@ use crate::dns::forwarder::{
     CacheAccess, DnsForwarder, NodeHostAlias, ResolveMode, ResolveOptions, build_dns_query,
 };
 use crate::dns::planner::{PlanError, UpstreamTag};
-use crate::dns::query::{DnsRequestMeta, IngressProfile};
+use crate::dns::query::{DnsRequestMeta, DnsRequestOrigin, IngressProfile};
 use crate::dns::resolver::ResolvedAddr;
 
 #[derive(Debug, thiserror::Error)]
@@ -117,7 +117,10 @@ impl DnsService {
         }
 
         debug!(lookup_kind = "source_name", source_ip = %source.ip(), "DNS lookup");
-        let metadata = Some((DnsRequestMeta::new(Some(source.ip()), None), source));
+        let metadata = Some((
+            DnsRequestMeta::new(Some(source.ip()), None).with_origin(DnsRequestOrigin::Internal),
+            source,
+        ));
         let responses = self.resolve_name_families(&domain, metadata).await?;
         if responses.has_missing_original_destination() {
             return Err(PlanError::MissingOriginalDestination.into());
@@ -247,6 +250,7 @@ impl DnsService {
         let Some(claim) = node_host_claim(&forwarder, &domain) else {
             return Ok(None);
         };
+        let lease = lease.transpose()?;
         let resolve = async {
             let claimed = async |name: &str, upstream: &str| {
                 self.operation()
@@ -260,7 +264,10 @@ impl DnsService {
             }
             match forwarder.node_host_alias(&domain)? {
                 Some(alias) => {
-                    Box::pin(resolve_alias(&forwarder, alias, bootstrap::global, claimed))
+                    let resolver = lease
+                        .as_ref()
+                        .map_or_else(bootstrap::global, |lease| lease.runtime().bootstrap);
+                    Box::pin(resolve_alias(&forwarder, alias, resolver, claimed))
                         .await
                         .map(Some)
                 }
@@ -268,7 +275,7 @@ impl DnsService {
             }
         };
         self.observer
-            .run(lease.transpose()?.as_ref(), std::pin::pin!(resolve))
+            .run(lease.as_ref(), std::pin::pin!(resolve))
             .await?
     }
 
@@ -310,14 +317,14 @@ fn claimed_upstream<'f>(forwarder: &'f DnsForwarder, domain: &str) -> Option<&'f
 async fn resolve_alias(
     forwarder: &DnsForwarder,
     alias: NodeHostAlias,
-    bootstrap: impl FnOnce() -> Option<BootstrapResolver>,
+    bootstrap: Option<BootstrapResolver>,
     claimed: impl AsyncFnOnce(&str, &str) -> anyhow::Result<Vec<IpAddr>>,
 ) -> anyhow::Result<Vec<IpAddr>> {
     match alias {
         NodeHostAlias::Addresses(addresses) => Ok(addresses),
         NodeHostAlias::Name(target) => match claimed_upstream(forwarder, &target) {
             Some(upstream) => claimed(&target, upstream).await,
-            None => resolve_bootstrap(bootstrap(), &target).await,
+            None => resolve_bootstrap(bootstrap, &target).await,
         },
     }
 }

@@ -2408,6 +2408,9 @@ impl EndpointRuntime {
                                         crate::dns::query::DnsRequestMeta::new(
                                             Some(source.ip()),
                                             Some(destination),
+                                        )
+                                        .with_origin(
+                                            crate::dns::query::DnsRequestOrigin::Transparent,
                                         ),
                                         reply,
                                     );

@@ -152,7 +152,7 @@ impl super::GroupManager {
         context: &ScoreSelectionContext,
         original: Option<&ScoreRoute>,
     ) -> (ScoreSelectionPlan<'_>, RouteHealthRevision) {
-        self.dial_plan_with_routes(group_name, context, original, false)
+        self.dial_plan_with_routes(group_name, context, original, false, false)
     }
 
     #[cfg(test)]
@@ -174,15 +174,16 @@ impl super::GroupManager {
         context: &ScoreSelectionContext,
         original: Option<&ScoreRoute>,
     ) -> (ScoreSelectionPlan<'_>, RouteHealthRevision) {
-        self.dial_plan_with_routes(group_name, context, original, true)
+        self.dial_plan_with_routes(group_name, context, original, true, false)
     }
 
-    fn dial_plan_with_routes(
+    pub fn dial_plan_with_routes(
         &self,
         group_name: &str,
         context: &ScoreSelectionContext,
         original: Option<&ScoreRoute>,
         node_targets_only: bool,
+        speculative: bool,
     ) -> (ScoreSelectionPlan<'_>, RouteHealthRevision) {
         let node_targets_only = node_targets_only && context.network == SelectionNetwork::Udp;
         self.capture_dial_plan(group_name, context, |selector, mut trace| {
@@ -195,7 +196,11 @@ impl super::GroupManager {
             let plan = self.selection_plan_for_target_with_effects(
                 group_name,
                 context,
-                super::SelectionEffects::ApplyWithHealthFallback,
+                if speculative {
+                    SelectionEffects::PreviewWithHealthFallback
+                } else {
+                    SelectionEffects::ApplyWithHealthFallback
+                },
                 original,
                 (rules, trace.as_deref_mut()),
             );
@@ -207,7 +212,11 @@ impl super::GroupManager {
             self.selection_plan_for_target_with_effects(
                 group_name,
                 &fallback,
-                super::SelectionEffects::Apply,
+                if speculative {
+                    SelectionEffects::Preview
+                } else {
+                    SelectionEffects::Apply
+                },
                 original,
                 (rules, trace),
             )
@@ -848,7 +857,7 @@ impl super::GroupManager {
                 if !ordinary && group.policy == honk_config::group::GroupPolicy::Score {
                     candidate
                         .attribution
-                        .insert(0, (group.name.as_str(), false, false));
+                        .insert(0, (group.name.as_str(), PoolBinding::Exempt, false));
                 }
                 candidate.selection_chain.insert(0, group.name.as_str());
                 candidate.exit_on_path |= group.exit.is_some();

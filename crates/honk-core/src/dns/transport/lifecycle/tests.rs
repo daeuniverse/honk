@@ -33,7 +33,7 @@ async fn acquisition_initializes_once_when_128_callers_race() {
         let gate = Arc::clone(&gate);
         callers.spawn(async move {
             gate.wait().await;
-            slot.acquire(|| async {
+            slot.acquire(|| async move {
                 initializations.fetch_add(1, Ordering::SeqCst);
                 tokio::task::yield_now().await;
                 Ok::<_, anyhow::Error>(7_u8)
@@ -56,56 +56,92 @@ async fn acquisition_initializes_once_when_128_callers_race() {
 }
 
 #[tokio::test]
-async fn builder_abort_wakes_waiters_and_allows_recovery() {
-    // Given
+async fn cancelling_first_waiter_preserves_the_second_under_pressure() {
     let slot = Arc::new(LifecycleSlot::new());
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-    let leader_slot = Arc::clone(&slot);
-    let leader = tokio::spawn(async move {
-        leader_slot
-            .acquire(|| async move {
-                let _ = started_tx.send(());
-                let _ = release_rx.await;
-                Ok::<_, anyhow::Error>(1_u8)
+    let (release, start) = tokio::sync::oneshot::channel();
+    let mut first = Box::pin(slot.acquire(|| async move {
+        start.await?;
+        Ok(7_u8)
+    }));
+    assert!(futures::poll!(&mut first).is_pending());
+    let mut second = Box::pin(slot.acquire(|| async { panic!("unexpected replacement builder") }));
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(first);
+    assert!(
+        slot.retire_idle(None, |_| async {}).is_none(),
+        "pressure aborted a foreground builder"
+    );
+    release.send(()).unwrap();
+    let (value, reused) = second.await.unwrap();
+    assert_eq!(*value, 7);
+    assert!(reused);
+    assert_eq!(slot.init_count(), 1);
+}
+
+#[tokio::test]
+async fn cancelled_cold_waiter_detaches_its_physical_observer() {
+    use honk_outbound::runtime::flow_observation::{
+        self, FlowContext, FlowEvent, FlowObserver, Milestone, ResolutionLocation, TransportStatus,
+    };
+    let slot = LifecycleSlot::new();
+    let count = Arc::new(AtomicUsize::new(0));
+    let target = count.clone();
+    let observer = FlowObserver::new(
+        FlowContext {
+            flow_id: uuid::Uuid::new_v4(),
+            generation: 1,
+            attempt_id: None,
+            lookup_id: None,
+            dns_purpose: "dns",
+        },
+        Arc::new(move |_, _| {
+            target.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let mut caller = Box::pin(observer.scope(slot.acquire(|| async move {
+        let sink = flow_observation::current().expect("cold observation");
+        let attempt_id = uuid::Uuid::new_v4();
+        let emit = |status| {
+            sink.publish(FlowEvent::Transport {
+                attempt_id,
+                status,
+                error: None,
+                server_addr: None,
+                resolution_location: ResolutionLocation::Unknown,
             })
+        };
+        emit(TransportStatus::Started);
+        started.send(()).unwrap();
+        resume.await?;
+        emit(TransportStatus::Succeeded);
+        sink.milestone_once(Milestone::TransportReady);
+        Ok(7)
+    })));
+    assert!(futures::poll!(&mut caller).is_pending());
+    ready.await.unwrap();
+    drop(caller);
+    release.send(()).unwrap();
+    assert_eq!(
+        *slot
+            .acquire(|| async { panic!("lost shared build") })
             .await
-            .map(|(value, _)| value)
-    });
-    started_rx.await.expect("builder started");
-    let gate = Arc::new(tokio::sync::Barrier::new(129));
-    let mut waiters = tokio::task::JoinSet::new();
-    for _ in 0..128 {
-        let slot = Arc::clone(&slot);
-        let gate = Arc::clone(&gate);
-        waiters.spawn(async move {
-            gate.wait().await;
-            slot.acquire(|| async { Ok::<_, anyhow::Error>(2_u8) })
-                .await
-                .map(|(value, _)| value)
-        });
-    }
-    gate.wait().await;
-    tokio::task::yield_now().await;
-
-    // When
-    leader.abort();
-    let _ = leader.await;
-
-    // Then
-    while let Some(result) = waiters.join_next().await {
-        let error = result
-            .expect("waiter task")
-            .expect_err("cancelled generation fails");
-        assert!(error.to_string().contains("cancelled"));
-    }
-    let recovered = slot
-        .acquire(|| async { Ok::<_, anyhow::Error>(3_u8) })
-        .await
-        .map(|(value, _)| value)
-        .expect("retry succeeds");
-    assert_eq!(*recovered, 3);
-    assert_eq!(slot.init_count(), 2);
+            .unwrap()
+            .0,
+        7
+    );
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        1,
+        "detached observer received a late event"
+    );
+    observer.milestone_once(Milestone::TransportReady);
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        2,
+        "abandoned builder consumed the caller's milestone"
+    );
 }
 
 #[tokio::test]
@@ -222,6 +258,10 @@ async fn repeated_builder_interruption_never_leaves_a_stale_slot() {
         started_rx.await.expect("builder started");
         builder.abort();
         let _ = builder.await;
+        assert_eq!(slot.state(), LifecycleState::Building);
+        slot.retire_idle(None, |_| async {})
+            .expect("zero-waiter builder must yield to pressure")
+            .await;
         assert_eq!(slot.state(), LifecycleState::Closed);
     }
     let value = slot
@@ -282,8 +322,9 @@ async fn cancelled_close_allows_acquire_to_finish_original_teardown() {
     assert!(futures::poll!(closing.as_mut()).is_pending());
     drop(closing);
 
-    let mut acquiring = Box::pin(slot.acquire(|| async {
-        assert_eq!(resource.load(Ordering::SeqCst), 1, "cleanup precedes build");
+    let previous = resource.clone();
+    let mut acquiring = Box::pin(slot.acquire(|| async move {
+        assert_eq!(previous.load(Ordering::SeqCst), 1, "cleanup precedes build");
         Ok::<_, anyhow::Error>(AtomicUsize::new(0))
     }));
     assert!(futures::poll!(acquiring.as_mut()).is_pending());
@@ -307,14 +348,15 @@ async fn retained_failure_does_not_keep_driver_alive() {
     let active = Arc::new(AtomicUsize::new(0));
     let (started, running) = tokio::sync::oneshot::channel();
     let slot = LifecycleSlot::new();
+    let count = active.clone();
     let session = slot
-        .acquire(|| async {
+        .acquire(|| async move {
             Ok(OwnedTask::spawn(
                 async move {
                     started.send(()).unwrap();
                     std::future::pending::<()>().await;
                 },
-                Arc::clone(&active),
+                count,
             ))
         })
         .await

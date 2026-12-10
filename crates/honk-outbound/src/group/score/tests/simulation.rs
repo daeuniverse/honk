@@ -916,6 +916,19 @@ fn nested_rejections_preserve_the_parent_canary() {
         assert_eq!(entry.selection_chain, ["g", "child", "b"]);
         entry.feedback.unwrap()
     };
+    let preview = s
+        .manager
+        .dial_plan_with_routes("g", &s.ctx, None, false, true)
+        .0
+        .entries
+        .pop()
+        .unwrap();
+    assert_eq!(preview.selection_chain, ["g", "child", "b"]);
+    assert!(s.shard().canary_id(b, s.now).is_some());
+    assert!(
+        preview.feedback.unwrap().speculate(s.now).is_err(),
+        "canary needs foreground admission"
+    );
     let routes: [_; 5] = std::array::from_fn(|_| select());
     s.manager
         .shard("child", s.ctx.network)

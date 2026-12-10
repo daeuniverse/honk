@@ -85,7 +85,8 @@ async fn bound_datagram_reports_only_full_writes_as_delivered() {
             data: &query,
             validated: crate::dns::query::validate_exact_dns_query(&query).unwrap(),
             client: "127.0.0.1:53000".parse().unwrap(),
-            original_dst: None,
+            metadata: DnsRequestMeta::new(Some(std::net::Ipv4Addr::LOCALHOST.into()), None)
+                .with_origin(crate::dns::query::DnsRequestOrigin::Bind),
             started: std::time::Instant::now(),
             audit: None,
         };
@@ -122,7 +123,8 @@ async fn retired_datagram_cancellation_is_not_a_client_send_failure() {
         data: &query,
         validated: crate::dns::query::validate_exact_dns_query(&query).unwrap(),
         client: "127.0.0.1:53000".parse().unwrap(),
-        original_dst: None,
+        metadata: DnsRequestMeta::new(Some(std::net::Ipv4Addr::LOCALHOST.into()), None)
+            .with_origin(crate::dns::query::DnsRequestOrigin::Bind),
         started: std::time::Instant::now(),
         audit: None,
     };

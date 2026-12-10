@@ -1586,6 +1586,53 @@ pub(in crate::control) fn source_update(content: &str) -> crate::configuration::
 }
 
 #[tokio::test]
+async fn ecs_probe_unlocks_reload_and_rejects_stale_snapshot() {
+    let cp = test_cp().await;
+    let mut candidate = changed_routing_config();
+    candidate.dns.client_subnet = "auto(192.0.2.1)".into();
+    let serial = cp.reload_lock.lock().await;
+    let guard = cp
+        .resolve_ecs(serial, &mut candidate, async |_| {
+            let concurrent = cp
+                .reload_lock
+                .try_lock()
+                .expect("ECS probe held the reload lock");
+            drop(concurrent);
+            assert!(
+                cp.apply_runtime_config(
+                    changed_routing_config(),
+                    Default::default(),
+                    &DrainTracker::new()
+                )
+                .await
+                .accepted()
+            );
+        })
+        .await;
+    assert!(guard.is_none(), "late ECS result survived a new generation");
+}
+
+#[tokio::test]
+async fn bootstrap_installed_before_generation_is_released() {
+    const NAME: &str = "control::reload_tests::bootstrap_installed_before_generation_is_released";
+    if crate::test_support::run_exact_in_child("HONK_DNS_BOOTSTRAP_FENCE_CHILD", NAME) {
+        return;
+    }
+    let cp = test_cp().await;
+    let mut candidate = changed_routing_config();
+    candidate.global.bootstrap_resolver = "127.0.0.1:15353".into();
+    let expected = candidate.global.bootstrap_resolver.parse().unwrap();
+    let _hook = cp.set_pre_dns_publication_hook(move |_| {
+        assert_eq!(honk_outbound::bootstrap::global_server(), Some(expected))
+    });
+    assert!(
+        cp.apply_runtime_config(candidate, Default::default(), &DrainTracker::new())
+            .await
+            .accepted()
+    );
+}
+
+#[tokio::test]
 async fn native_generation_is_reloading_until_the_activation_returns() {
     let mut cp = test_cp().await;
     let native = crate::observe::test_support::attach(&mut cp).await;

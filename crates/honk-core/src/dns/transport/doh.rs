@@ -59,18 +59,23 @@ pub struct DohClient {
 
 impl DohClient {
     pub fn new(dial: DialContext) -> anyhow::Result<Arc<Self>> {
-        Self::new_tracked(dial, Arc::new(AtomicUsize::new(0)))
+        Self::new_tracked(
+            dial,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(crate::dns::upstream_pool::admission::AdmissionGate::new()),
+        )
     }
 
-    pub(crate) fn new_tracked(
+    pub(in crate::dns) fn new_tracked(
         dial: DialContext,
         active_tasks: Arc<AtomicUsize>,
+        admission: Arc<crate::dns::upstream_pool::admission::AdmissionGate>,
     ) -> anyhow::Result<Arc<Self>> {
         let connector = honk_outbound::tls::build_dns_connector(false, DOH_ALPN_WIRE)?;
         Ok(Arc::new(Self {
             dial,
             connector,
-            session: LifecycleSlot::new(),
+            session: LifecycleSlot::with_admission(admission),
             active_tasks,
         }))
     }
@@ -80,13 +85,18 @@ impl DohClient {
         raw_query: &[u8],
         feedback: Option<crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
-        self.exchange_routed(raw_query, feedback, None).await
+        self.exchange_routed(
+            raw_query,
+            feedback.map(super::AttemptFeedback::Admitted),
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn exchange_routed(
         self: &Arc<Self>,
         raw_query: &[u8],
-        feedback: Option<crate::observe::meter::CoreFlowMeter>,
+        feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
     ) -> anyhow::Result<Vec<u8>> {
         let routed = route.is_some();
@@ -114,7 +124,7 @@ impl DohClient {
     async fn exchange_once(
         &self,
         raw_query: &[u8],
-        reporter: Option<&crate::observe::meter::CoreFlowMeter>,
+        reporter: Option<&super::AttemptFeedback>,
         routed: bool,
     ) -> anyhow::Result<Vec<u8>> {
         let (session, mut sender) = self.get_sender(routed).await?;
@@ -236,35 +246,41 @@ impl DohClient {
         )
     }
 
-    async fn handshake(&self, routed: bool) -> anyhow::Result<H2Session> {
-        let server_name = self.dial.endpoint.sni.clone();
-        let via_proxy = self.dial.proxy.is_some();
-        let deadline = tokio::time::Instant::now() + self.dial.dial_timeout;
-        let tcp = self.dial.dial_tcp_boxed_until(deadline).await?;
-        let (tcp, carrier_failure) = CarrierIo::capture(tcp, routed);
-        tokio::time::timeout_at(deadline, async {
-            let tls = self
-                .connector
-                .connect(&server_name, tcp)
-                .await
-                .map_err(|error| {
-                    let route = if via_proxy { " (via proxy)" } else { "" };
-                    let context = format!("DoH TLS handshake{route}: {error}");
-                    if routed {
-                        error.context(context)
-                    } else {
-                        anyhow::Error::msg(context)
-                    }
-                })?;
-            spawn_h2(tls, Arc::clone(&self.active_tasks), carrier_failure).await
-        })
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "DoH TCP, TLS, and HTTP/2 setup timed out after {:?}",
-                self.dial.dial_timeout
-            )
-        })?
+    fn handshake(
+        &self,
+        routed: bool,
+    ) -> impl Future<Output = anyhow::Result<H2Session>> + Send + use<> {
+        let dial = self.dial.clone();
+        let connector = self.connector.clone();
+        let tasks = self.active_tasks.clone();
+        async move {
+            let via_proxy = dial.proxy.is_some();
+            let deadline = tokio::time::Instant::now() + dial.dial_timeout;
+            let tcp = dial.dial_tcp_boxed_until(deadline).await?;
+            let (tcp, carrier_failure) = CarrierIo::capture(tcp, routed);
+            tokio::time::timeout_at(deadline, async {
+                let tls = connector
+                    .connect(&dial.endpoint.sni, tcp)
+                    .await
+                    .map_err(|error| {
+                        let route = if via_proxy { " (via proxy)" } else { "" };
+                        let context = format!("DoH TLS handshake{route}: {error}");
+                        if routed {
+                            error.context(context)
+                        } else {
+                            anyhow::Error::msg(context)
+                        }
+                    })?;
+                spawn_h2(tls, tasks, carrier_failure).await
+            })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "DoH TCP, TLS, and HTTP/2 setup timed out after {:?}",
+                    dial.dial_timeout
+                )
+            })?
+        }
     }
 
     async fn retire_session(&self, session: &Arc<H2Session>) {
@@ -272,6 +288,12 @@ impl DohClient {
         self.session
             .retire(session, move |session| session.close(timeout))
             .await;
+    }
+
+    pub(crate) fn stop_builder(&self, idle: bool) -> Option<super::Teardown> {
+        let timeout = self.dial.query_timeout;
+        self.session
+            .stop_build(idle, move |session| session.close(timeout))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -673,6 +695,7 @@ mod tests {
                 proxy: None,
             },
             Arc::clone(&active_tasks),
+            Arc::new(crate::dns::upstream_pool::admission::AdmissionGate::new()),
         )
         .unwrap();
         Arc::get_mut(&mut client).unwrap().connector =

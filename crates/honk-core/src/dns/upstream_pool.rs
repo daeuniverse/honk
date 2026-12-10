@@ -1,6 +1,6 @@
 //! Per-upstream DNS query management with connection reuse.
 
-mod admission {
+pub(super) mod admission {
     use parking_lot::Mutex;
     use tokio::sync::Notify;
 
@@ -19,13 +19,14 @@ mod admission {
         close_owner: bool,
     }
 
-    pub(super) struct AdmissionGate {
+    pub(in crate::dns) struct AdmissionGate {
+        pub(in crate::dns) builder_failed: std::sync::atomic::AtomicBool,
         state: Mutex<AdmissionState>,
         changed: Notify,
     }
 
-    pub(super) struct AdmissionPermit<'a> {
-        gate: &'a AdmissionGate,
+    pub(in crate::dns) struct AdmissionPermit<G: std::ops::Deref<Target = AdmissionGate>> {
+        gate: G,
     }
 
     pub(super) struct ClosePermit<'a> {
@@ -34,8 +35,9 @@ mod admission {
     }
 
     impl AdmissionGate {
-        pub(super) fn new() -> Self {
+        pub(in crate::dns) fn new() -> Self {
             Self {
+                builder_failed: Default::default(),
                 state: Mutex::new(AdmissionState {
                     phase: PoolState::Open,
                     in_flight: 0,
@@ -45,13 +47,27 @@ mod admission {
             }
         }
 
-        pub(super) fn admit(&self) -> Option<AdmissionPermit<'_>> {
+        pub(super) fn admit(&self) -> Option<AdmissionPermit<&Self>> {
+            self.permit(self)
+        }
+
+        pub(in crate::dns) fn admit_builder(
+            self: &std::sync::Arc<Self>,
+        ) -> Option<AdmissionPermit<std::sync::Arc<Self>>> {
+            self.permit(self.clone())
+        }
+
+        pub(super) fn is_open(&self) -> bool {
+            self.state.lock().phase == PoolState::Open
+        }
+
+        fn permit<G: std::ops::Deref<Target = Self>>(&self, gate: G) -> Option<AdmissionPermit<G>> {
             let mut state = self.state.lock();
             if state.phase != PoolState::Open {
                 return None;
             }
             state.in_flight = state.in_flight.checked_add(1)?;
-            Some(AdmissionPermit { gate: self })
+            Some(AdmissionPermit { gate })
         }
 
         pub(super) async fn acquire_close(&self) -> Option<ClosePermit<'_>> {
@@ -166,7 +182,7 @@ mod admission {
     #[cfg(all(test, feature = "socket-protect"))]
     #[tokio::test]
     async fn cancelled_reset_readmits_but_terminal_close_never_does() {
-        let gate = AdmissionGate::new();
+        let gate = std::sync::Arc::new(AdmissionGate::new());
         let query = gate.admit().unwrap();
         let reset = gate.acquire_reset().await.unwrap();
         assert!(gate.admit().is_none());
@@ -184,7 +200,7 @@ mod admission {
         assert!(gate.admit().is_none());
     }
 
-    impl Drop for AdmissionPermit<'_> {
+    impl<G: std::ops::Deref<Target = AdmissionGate>> Drop for AdmissionPermit<G> {
         fn drop(&mut self) {
             let became_idle = {
                 let mut state = self.gate.state.lock();
@@ -596,6 +612,10 @@ impl UpstreamPool {
     pub(crate) fn tasks_failed(&self) -> bool {
         self.transport_tasks_failed
             .load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .admission
+                .builder_failed
+                .load(std::sync::atomic::Ordering::Acquire)
             || self
                 .with_generation(|generation| generation.tasks_failed())
                 .unwrap_or(false)

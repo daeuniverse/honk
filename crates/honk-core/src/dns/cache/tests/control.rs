@@ -282,12 +282,15 @@ async fn name_invalidation_fences_foreground_refresh_and_restore_across_variants
             .put_negative_if_current(old_epoch, first.clone(), 30, 3, Some(revision))
             .is_none()
     );
-    assert!(!service.put_restored_exact_if_current(
-        old_epoch,
-        first.clone(),
-        response.clone(),
-        300
-    ));
+    assert!(
+        service
+            .restore_row(old_epoch, first.policy_id(), || Some((
+                first.clone(),
+                response.clone(),
+                300
+            )))
+            .is_none()
+    );
     assert_eq!(cache.retained_bytes(), 2 * response_bytes);
     assert!(
         service

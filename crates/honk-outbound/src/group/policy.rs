@@ -210,6 +210,7 @@ impl GroupManager {
             len += 1;
         }
         let keys = &keys[..len];
+        let projected = !effects.applies() && matches!(slots, Cow::Owned(_));
         if effects.applies()
             && let Cow::Owned(owned) = slots
             && (context.network != SelectionNetwork::Tcp
@@ -258,9 +259,18 @@ impl GroupManager {
         }
         let id = id?;
         let mut candidate = rows.iter().find(|r| r.node.id == id)?.clone();
-        candidate
-            .attribution
-            .insert(0, (group.name.as_str(), true, normal.is_none()));
+        candidate.attribution.insert(
+            0,
+            (
+                group.name.as_str(),
+                if projected {
+                    score::PoolBinding::Projected
+                } else {
+                    score::PoolBinding::Member
+                },
+                normal.is_none(),
+            ),
+        );
         Some(candidate)
     }
 

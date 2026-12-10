@@ -440,21 +440,23 @@ impl ControlPlane {
             #[cfg(all(feature = "embedded", packet_datapath))]
             ControlCommand::Embedded(command) => self.embedded_command(command).await,
             ControlCommand::NetworkChanged => {
-                let _reload = self.reload_lock.lock().await;
-                let current = self.published.load().config.clone();
+                let snapshot = self.published.load();
+                let current = &snapshot.config;
                 let client_subnet_auto = matches!(
                     current.dns.client_subnet_mode(),
                     Ok(Some(honk_config::dns::DnsClientSubnet::Auto { .. }))
                 );
                 let new_config = if client_subnet_auto {
                     let mut next = current.as_ref().clone();
-                    crate::dns::ecs::resolve_client_subnet(&mut next.dns).await;
+                    crate::dns::ecs_probe::resolve_client_subnet(&mut next.dns).await;
                     (next.dns.resolved_client_subnet != current.dns.resolved_client_subnet)
                         .then_some(next)
                 } else {
                     None
                 };
+                let _reload = self.reload_lock.lock().await;
                 let applied = match new_config {
+                    _ if !Arc::ptr_eq(&snapshot, &self.published.load()) => false,
                     Some(new_config) => {
                         info!("refreshing DNS ECS after network change");
                         match self

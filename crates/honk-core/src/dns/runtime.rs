@@ -113,6 +113,7 @@ pub(crate) struct DnsRuntimeParts {
 
 pub(crate) struct DnsRuntime {
     parts: DnsRuntimeParts,
+    pub(crate) bootstrap: Option<honk_outbound::bootstrap::BootstrapResolver>,
     query_limit: Arc<Semaphore>,
     state: AtomicU8,
     leases: AtomicUsize,
@@ -127,10 +128,19 @@ pub(crate) struct DnsRuntime {
 }
 
 impl DnsRuntime {
+    #[cfg(any(test, feature = "dns-bench"))]
     pub(crate) fn new(parts: DnsRuntimeParts) -> Arc<Self> {
+        Self::with_bootstrap(parts, honk_outbound::bootstrap::global())
+    }
+
+    pub(crate) fn with_bootstrap(
+        parts: DnsRuntimeParts,
+        bootstrap: Option<honk_outbound::bootstrap::BootstrapResolver>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             query_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES)),
             parts,
+            bootstrap,
             state: AtomicU8::new(RuntimeState::Active as u8),
             leases: AtomicUsize::new(0),
             lease_released: Notify::new(),

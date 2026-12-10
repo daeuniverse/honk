@@ -129,10 +129,20 @@ pub struct FlowContext {
     pub dns_purpose: &'static str,
 }
 
+type ObserverCallback = dyn Fn(FlowContext, FlowEvent) + Send + Sync;
+
+pub struct ObserverBinding(Arc<parking_lot::Mutex<Option<FlowObserver>>>);
+
+impl Drop for ObserverBinding {
+    fn drop(&mut self) {
+        self.0.lock().take();
+    }
+}
+
 #[derive(Clone)]
 pub struct FlowObserver {
     context: FlowContext,
-    callback: Arc<dyn Fn(FlowContext, FlowEvent) + Send + Sync>,
+    callback: Arc<ObserverCallback>,
     milestones: Arc<std::sync::atomic::AtomicU8>,
     /// Milestones this view drops before they reach the shared once-state.
     dropped: u8,
@@ -172,6 +182,30 @@ impl FlowObserver {
             dropped: self.dropped,
             ..Self::new(context, Arc::clone(&self.callback))
         }
+    }
+
+    /// Retained carrier work can forward facts only during the originating request.
+    pub fn detachable(&self) -> (Self, ObserverBinding) {
+        let target = Arc::new(parking_lot::Mutex::new(Some(self.clone())));
+        let binding = ObserverBinding(target.clone());
+        (
+            Self {
+                callback: Arc::new(move |context, event| {
+                    if let Some(source) = target.lock().as_ref() {
+                        if context == source.context
+                            && let FlowEvent::Milestone { milestone } = event
+                        {
+                            source.milestone_once(milestone);
+                        } else {
+                            (source.callback)(context, event);
+                        }
+                    }
+                }),
+                milestones: Default::default(),
+                ..self.clone()
+            },
+            binding,
+        )
     }
 
     pub(crate) fn attached(&self, server_addr: Option<SocketAddr>) {

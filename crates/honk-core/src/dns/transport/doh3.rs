@@ -36,24 +36,47 @@ pub struct Doh3Client {
 
 impl Doh3Client {
     pub async fn new(dial: DialContext) -> anyhow::Result<Arc<Self>> {
+        Self::in_pool(
+            dial,
+            Arc::new(crate::dns::upstream_pool::admission::AdmissionGate::new()),
+        )
+    }
+
+    pub(in crate::dns) fn in_pool(
+        dial: DialContext,
+        admission: Arc<crate::dns::upstream_pool::admission::AdmissionGate>,
+    ) -> anyhow::Result<Arc<Self>> {
         let config = QuicClientConfig::for_dns(
             &dial.endpoint.host,
             dial.endpoint.port,
             &dial.endpoint.sni,
             true,
         )?;
-        Ok(Self::with_quic_config(dial, config))
+        Ok(Self::configured(
+            dial,
+            config,
+            LifecycleSlot::with_admission(admission),
+        ))
     }
 
+    #[cfg(test)]
     pub(super) fn with_quic_config(
         dial: DialContext,
         quic_config: Arc<QuicClientConfig>,
+    ) -> Arc<Self> {
+        Self::configured(dial, quic_config, LifecycleSlot::new())
+    }
+
+    fn configured(
+        dial: DialContext,
+        quic_config: Arc<QuicClientConfig>,
+        session: LifecycleSlot<H3Session>,
     ) -> Arc<Self> {
         Arc::new(Self {
             dial,
             quic_config,
             quic_ep: dns_drivers(),
-            session: LifecycleSlot::new(),
+            session,
         })
     }
 
@@ -62,13 +85,18 @@ impl Doh3Client {
         raw_query: &[u8],
         feedback: Option<crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
-        self.exchange_routed(raw_query, feedback, None).await
+        self.exchange_routed(
+            raw_query,
+            feedback.map(super::AttemptFeedback::Admitted),
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn exchange_routed(
         self: &Arc<Self>,
         raw_query: &[u8],
-        feedback: Option<crate::observe::meter::CoreFlowMeter>,
+        feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
     ) -> anyhow::Result<Vec<u8>> {
         super::retry::exchange_with_route_retry(
@@ -92,7 +120,7 @@ impl Doh3Client {
     async fn exchange_once(
         &self,
         raw_query: &[u8],
-        reporter: Option<&crate::observe::meter::CoreFlowMeter>,
+        reporter: Option<&super::AttemptFeedback>,
     ) -> anyhow::Result<Vec<u8>> {
         let session = self.get_sender().await?;
         if let Some(reporter) = reporter {
@@ -186,28 +214,36 @@ impl Doh3Client {
             honk_outbound::runtime::flow_observation::SessionEvent::DnsSessionReadySucceeded,
         )
     }
-    async fn handshake(&self) -> anyhow::Result<H3Session> {
-        let conn = quic_connect_endpoint(
-            &self.dial,
-            &self.quic_ep,
-            &self.quic_config,
-            &self.dial.endpoint,
-            tokio::time::Instant::now() + self.dial.dial_timeout,
-            "DoH3 QUIC",
-        )
-        .await?;
-        let sender = match H3Client::new(conn.clone()) {
-            Ok(s) => s,
-            Err(e) => {
-                conn.shutdown(Duration::ZERO).await;
-                return Err(with_packet_cause(e.into()));
-            }
-        };
-        Ok(H3Session {
-            sender,
-            _metrics: honk_outbound::quic::monitor_quic_connection(&conn),
-            connection: conn,
-        })
+
+    fn handshake(&self) -> impl Future<Output = anyhow::Result<H3Session>> + Send + use<> {
+        let (dial, owner, config) = (
+            self.dial.clone(),
+            self.quic_ep.clone(),
+            self.quic_config.clone(),
+        );
+        async move {
+            let conn = quic_connect_endpoint(
+                &dial,
+                &owner,
+                &config,
+                &dial.endpoint,
+                tokio::time::Instant::now() + dial.dial_timeout,
+                "DoH3 QUIC",
+            )
+            .await?;
+            let sender = match H3Client::new(conn.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    conn.shutdown(Duration::ZERO).await;
+                    return Err(with_packet_cause(e.into()));
+                }
+            };
+            Ok(H3Session {
+                sender,
+                _metrics: honk_outbound::quic::monitor_quic_connection(&conn),
+                connection: conn,
+            })
+        }
     }
 
     async fn retire_session(&self, session: &Arc<H3Session>) {
@@ -215,6 +251,12 @@ impl Doh3Client {
         self.session
             .retire(session, move |session| session.close(timeout))
             .await;
+    }
+
+    pub(crate) fn stop_builder(&self, idle: bool) -> Option<super::Teardown> {
+        let timeout = self.dial.query_timeout;
+        self.session
+            .stop_build(idle, move |session| session.close(timeout))
     }
 
     pub(crate) fn is_empty(&self) -> bool {

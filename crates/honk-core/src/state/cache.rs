@@ -700,20 +700,22 @@ impl CacheDb {
             .unwrap_or_else(|_| Err((CacheDbError::Closed, Vec::new())))
     }
 
-    /// Calls `visit(key, entry)` for every DNS row, one row at a time.
+    /// Stops scanning as soon as the visitor returns false.
     pub(crate) fn for_each_dns(
         &self,
-        mut visit: impl FnMut(&str, &[u8]),
+        mut visit: impl FnMut(&str, &[u8]) -> bool,
     ) -> Result<(), CacheDbError> {
         let conn = self.conn.lock().map_err(|_| CacheDbError::Closed)?;
         let mut statement = conn.prepare("SELECT key, entry FROM dns_answer")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let key = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
-            visit(
+            if !visit(
                 key,
                 row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?,
-            );
+            ) {
+                break;
+            }
         }
         Ok(())
     }
@@ -722,7 +724,10 @@ impl CacheDb {
     #[cfg(test)]
     pub(crate) fn load_dns(&self) -> Result<Vec<(String, Vec<u8>)>, CacheDbError> {
         let mut rows = Vec::new();
-        self.for_each_dns(|key, entry| rows.push((key.to_owned(), entry.to_vec())))?;
+        self.for_each_dns(|key, entry| {
+            rows.push((key.to_owned(), entry.to_vec()));
+            true
+        })?;
         Ok(rows)
     }
 

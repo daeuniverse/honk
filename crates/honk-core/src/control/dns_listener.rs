@@ -549,7 +549,7 @@ async fn run_udp_supervisor(
                     let child = Box::pin(async move {
                         let _guard = guard;
                         let session = DnsDatagramSession {
-                            data: &query, validated, client: client_addr, original_dst: None, started, audit,
+                            data: &query, validated, client: client_addr, metadata: DnsRequestMeta::new(Some(client_addr.ip()), None).with_origin(crate::dns::query::DnsRequestOrigin::Bind), started, audit,
                         };
                         let operation = session.complete(&child_controller, &admission, &|| false,
                             async |wire| send_bound_udp_response(&child_socket, wire, response_source, client_addr).await,
@@ -640,7 +640,8 @@ async fn observe_bound_error(
     let operation = std::pin::pin!(operation);
     let operation = crate::observe::flows::dns::client_scope(
         query,
-        DnsRequestMeta::new(Some(client.ip()), None),
+        DnsRequestMeta::new(Some(client.ip()), None)
+            .with_origin(crate::dns::query::DnsRequestOrigin::Bind),
         operation,
     );
     let result = match observer {

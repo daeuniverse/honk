@@ -31,35 +31,35 @@ mod restore {
     ) -> usize {
         let now = unix_now();
         let mut restored = 0usize;
-        let result = db.for_each_dns(|suffix, bytes| match codec::decode(suffix, bytes, policy) {
-            Ok(entry) if entry.expire_at_unix <= now => {
-                counters.stale.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(entry) => {
-                let remaining = entry.expire_at_unix.saturating_sub(now);
-                let Ok(ttl) = u32::try_from(remaining) else {
-                    counters.corrupt.fetch_add(1, Ordering::Relaxed);
-                    return;
-                };
-                if cache.put_restored_exact_if_current(
-                    publication_epoch,
-                    entry.key,
-                    entry.response,
-                    ttl,
-                ) {
-                    restored = restored.saturating_add(1);
-                    counters.restored.fetch_add(1, Ordering::Relaxed);
+        let result = db.for_each_dns(|suffix, bytes| {
+            let inserted = cache.restore_row(publication_epoch, policy, || {
+                match codec::decode(suffix, bytes, policy) {
+                    Ok(entry) if entry.expire_at_unix <= now => {
+                        counters.stale.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(entry) => match u32::try_from(entry.expire_at_unix - now) {
+                        Ok(ttl) => return Some((entry.key, entry.response, ttl)),
+                        Err(_) => {
+                            counters.corrupt.fetch_add(1, Ordering::Relaxed);
+                        }
+                    },
+                    Err(DecodeError::Version(_)) => {
+                        counters.version_mismatch.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(DecodeError::PolicyMismatch) => {
+                        counters.policy_mismatch.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(DecodeError::Collision | DecodeError::Corrupt) => {
+                        counters.corrupt.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
+                None
+            });
+            if inserted == Some(true) {
+                restored += 1;
+                counters.restored.fetch_add(1, Ordering::Relaxed);
             }
-            Err(DecodeError::Version(_)) => {
-                counters.version_mismatch.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(DecodeError::PolicyMismatch) => {
-                counters.policy_mismatch.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(DecodeError::Collision | DecodeError::Corrupt) => {
-                counters.corrupt.fetch_add(1, Ordering::Relaxed);
-            }
+            inserted.is_some()
         });
         if let Err(error) = result {
             counters.db_errors.fetch_add(1, Ordering::Relaxed);
@@ -204,8 +204,7 @@ fn receive_put(
     }
     let encoded = codec::encode(&value.key, &value.response, value.expire_at_unix);
     if encoded.bytes.len() > MAX_ENTRY_BYTES {
-        counters.oversize.fetch_add(1, Ordering::Relaxed);
-        tracing::debug!(reason = "oversize", "DNS persistence write dropped");
+        counters.drop_oversize();
         return;
     }
     if pending
@@ -358,6 +357,7 @@ fn invalidate(
                     if matches(suffix, bytes) {
                         suffixes.push(suffix.to_owned());
                     }
+                    true
                 })?;
                 suffixes
             }

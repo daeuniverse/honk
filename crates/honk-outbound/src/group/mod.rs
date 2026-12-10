@@ -43,6 +43,7 @@ pub use score::{
     ScoreRegistry, ScoreRelation, ScoreRoute, ScoreRuntimeTelemetry, ScoreSelectionContext,
     ScoreSwitchEvent, ScoreSwitchReason, ScoreTarget, ScoreValidationAction,
     ScoreVerificationCounters, ScoreVerificationSnapshot, ScoreVerificationState, ScoreWaitReason,
+    SpeculativeIneligible, SpeculativeScore,
 };
 #[cfg(test)]
 pub use state::SelectorChoices;
@@ -137,6 +138,7 @@ enum SelectionEffects {
     PeekWithHealthFallback,
     /// Internal full-view preflight; derive Score membership without committing it.
     Preview,
+    PreviewWithHealthFallback,
 }
 
 impl SelectionEffects {
@@ -145,12 +147,12 @@ impl SelectionEffects {
     }
 
     fn prepares_score(self) -> bool {
-        self.applies() || self == Self::Preview
+        self.applies() || matches!(self, Self::Preview | Self::PreviewWithHealthFallback)
     }
 
     fn peek(self) -> Self {
         match self {
-            Self::Preview => Self::Preview,
+            Self::Preview | Self::PreviewWithHealthFallback => self,
             _ if self.health_fallback() => Self::PeekWithHealthFallback,
             _ => Self::Peek,
         }
@@ -159,7 +161,9 @@ impl SelectionEffects {
     fn health_fallback(self) -> bool {
         matches!(
             self,
-            Self::ApplyWithHealthFallback | Self::PeekWithHealthFallback
+            Self::ApplyWithHealthFallback
+                | Self::PeekWithHealthFallback
+                | Self::PreviewWithHealthFallback
         )
     }
 }
@@ -196,7 +200,7 @@ struct Candidate<'a> {
     via: Option<&'a Group>,
     /// Leaf node that would actually be dialed.
     node: &'a Node,
-    attribution: Vec<(&'a str, bool, bool)>,
+    attribution: Vec<(&'a str, score::PoolBinding, bool)>,
     selection_chain: Vec<&'a str>,
     /// Whether a group on `selection_chain` has an exit. Without one the
     /// candidate dials its leaf, and no exit check has to look it up.

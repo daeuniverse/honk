@@ -161,3 +161,40 @@ async fn expired_entry_is_skipped_and_counted_once() {
     assert_eq!(persister.counters().stale, 1);
     persister.shutdown().await.expect("shutdown");
 }
+
+#[test]
+fn reload_fences_each_restore_row_even_if_policy_returns() {
+    let service = DnsCache::new(8).service();
+    let old = policy(600);
+    let new = policy(601);
+    let (_, response, _) = fixture(
+        IngressProfile::Internal,
+        Some(old.clone()),
+        upstream("default"),
+    );
+    let row = |name| fixture(IngressProfile::Internal, Some(old.clone()), upstream(name)).0;
+    let epoch = service.restore_epoch(Some(&old));
+    assert_eq!(
+        service.restore_row(epoch, Some(&old), || Some((
+            row("first"),
+            response.clone(),
+            60
+        ))),
+        Some(true)
+    );
+    service.publish_policy(Some(new));
+    let current = service.restore_epoch(Some(&old));
+    assert!(
+        service
+            .restore_row(current, Some(&old), || panic!("obsolete policy decoded"))
+            .is_none()
+    );
+    service.publish_policy(Some(old.clone()));
+    assert!(
+        service
+            .restore_row(epoch, Some(&old), || Some((row("late"), response, 60)))
+            .is_none()
+    );
+    assert!(service.get_exact(&row("first")).is_some());
+    assert!(service.get_exact(&row("late")).is_none());
+}

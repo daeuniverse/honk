@@ -1,6 +1,5 @@
 //! Shared DNS stream framing helpers (RFC 7766 length-prefix).
 
-use crate::observe::meter::CoreFlowMeter;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -20,7 +19,7 @@ pub(super) async fn exchange_length_prefixed_reported<S>(
     stream: &mut S,
     raw_query: &[u8],
     query_timeout: Duration,
-    reporter: Option<&CoreFlowMeter>,
+    reporter: Option<&super::AttemptFeedback>,
     routed_id: Option<u16>,
 ) -> anyhow::Result<Vec<u8>>
 where

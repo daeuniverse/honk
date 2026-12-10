@@ -285,15 +285,26 @@ pub enum IngressProfile {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DnsRequestOrigin {
+    Transparent,
+    Bind,
+    #[default]
+    Internal,
+    Api,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct DnsRequestMeta {
     source_ip: Option<IpAddr>,
     original_dst: Option<SocketAddr>,
+    origin: DnsRequestOrigin,
 }
 
 impl DnsRequestMeta {
     pub const EMPTY: Self = Self {
         source_ip: None,
         original_dst: None,
+        origin: DnsRequestOrigin::Internal,
     };
 
     pub fn new(source_ip: Option<IpAddr>, original_dst: Option<SocketAddr>) -> Self {
@@ -306,7 +317,17 @@ impl DnsRequestMeta {
         Self {
             source_ip,
             original_dst,
+            ..Self::EMPTY
         }
+    }
+
+    pub const fn with_origin(mut self, origin: DnsRequestOrigin) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    pub const fn origin(self) -> DnsRequestOrigin {
+        self.origin
     }
 
     pub const fn source_ip(self) -> Option<IpAddr> {

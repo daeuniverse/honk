@@ -27,6 +27,8 @@ pub struct DnsCacheService {
 pub(super) struct PublicationState {
     pub(super) epoch: u64,
     pub(super) accepting: bool,
+    // A standalone cache binds on its first restore; None is also a valid policy.
+    pub(super) policy: Option<Option<crate::dns::policy::PolicyId>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -211,6 +213,7 @@ impl DnsCache {
                 publication: Mutex::new(PublicationState {
                     epoch: 0,
                     accepting: true,
+                    policy: None,
                 }),
                 mutation: tokio::sync::Mutex::new(()),
                 identity_nonce: uuid::Uuid::new_v4(),
@@ -222,6 +225,24 @@ impl DnsCache {
 impl DnsCacheService {
     pub(crate) fn publication_epoch(&self) -> PublicationEpoch {
         PublicationEpoch(lock(&self.publication).epoch)
+    }
+
+    pub(crate) fn restore_epoch(
+        &self,
+        policy: Option<&crate::dns::policy::PolicyId>,
+    ) -> PublicationEpoch {
+        let mut state = lock(&self.publication);
+        state.policy.get_or_insert_with(|| policy.cloned());
+        PublicationEpoch(state.epoch)
+    }
+
+    pub(crate) fn publish_policy(&self, policy: Option<crate::dns::policy::PolicyId>) {
+        let mut state = lock(&self.publication);
+        state.epoch = state
+            .epoch
+            .checked_add(1)
+            .expect("DNS cache epoch exhausted");
+        state.policy = Some(policy);
     }
 
     pub(crate) fn persistence(&self) -> Option<crate::dns::persist::DnsCachePersister> {

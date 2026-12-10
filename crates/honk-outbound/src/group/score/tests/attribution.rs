@@ -35,6 +35,77 @@ fn nested_score_groups_keep_the_target_and_complete_attribution_path() {
 }
 
 #[test]
+fn speculative_settlement_requires_closed_published_nested_members() {
+    let nodes = [node("leaf")];
+    let child = group("child", &nodes);
+    let mut parent = group("parent", &[]);
+    parent.groups.push("child".into());
+    let manager = GroupManager::new(&[child, parent], &nodes);
+    let ctx = context("resolver.example", IpVersion::V4);
+    let route = |speculative| {
+        manager
+            .dial_plan_with_routes("parent", &ctx, None, false, speculative)
+            .0
+            .entries
+            .remove(0)
+            .feedback
+            .unwrap()
+    };
+    let now = Instant::now();
+    assert!(
+        route(true).speculate(now).is_err(),
+        "preview installed or authorized a temporary pool"
+    );
+    drop(route(false));
+    let receipt = || route(true).speculate(now);
+    drop(receipt().unwrap());
+    assert_eq!(manager.score_state().root_business_starts(), 0);
+    assert!(
+        receipt()
+            .unwrap()
+            .settle(ScoreOutcome::Success, Some(now), Some(now), Some(now), now)
+    );
+    assert_eq!(manager.score_state().root_business_starts(), 1);
+    let stale = receipt().unwrap();
+    assert!(
+        receipt()
+            .unwrap()
+            .settle(ScoreOutcome::NodeFailure, None, None, None, now)
+    );
+    let shard = manager.shard("child", SelectionNetwork::Tcp).unwrap();
+    assert_eq!(shard.lock().members[&nodes[0].id].failures, 1);
+    assert_eq!(manager.score_state().root_business_starts(), 1);
+    let selected = route(true);
+    for _ in 0..2 {
+        assert!(selected.speculate(now).unwrap().settle(
+            ScoreOutcome::NodeFailure,
+            None,
+            None,
+            None,
+            now
+        ));
+    }
+    let recovery_due = now + Duration::from_secs(301);
+    assert!(shard.lock().members[&nodes[0].id].due(recovery_due));
+    assert!(
+        selected.speculate(recovery_due).is_err(),
+        "non-closed child received speculative admission"
+    );
+    assert!(
+        shard.lock().members[&nodes[0].id].due(recovery_due),
+        "speculation consumed the recovery lease"
+    );
+    shard
+        .lock()
+        .members
+        .get_mut(&nodes[0].id)
+        .unwrap()
+        .incarnation += 1;
+    assert!(!stale.settle(ScoreOutcome::NodeFailure, None, None, None, now));
+    assert_eq!(shard.lock().members[&nodes[0].id].failures, 3);
+}
+
+#[test]
 fn score_route_for_node_merges_nested_score_memberships_once() {
     let leaf = node("leaf");
     let other = node("other");

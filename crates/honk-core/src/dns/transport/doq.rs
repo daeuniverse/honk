@@ -38,24 +38,47 @@ pub struct DoqClient {
 
 impl DoqClient {
     pub async fn new(dial: DialContext) -> anyhow::Result<Arc<Self>> {
+        Self::in_pool(
+            dial,
+            Arc::new(crate::dns::upstream_pool::admission::AdmissionGate::new()),
+        )
+    }
+
+    pub(in crate::dns) fn in_pool(
+        dial: DialContext,
+        admission: Arc<crate::dns::upstream_pool::admission::AdmissionGate>,
+    ) -> anyhow::Result<Arc<Self>> {
         let quic_config = QuicClientConfig::for_dns(
             &dial.endpoint.host,
             dial.endpoint.port,
             &dial.endpoint.sni,
             false,
         )?;
-        Ok(Self::with_quic_config(dial, quic_config))
+        Ok(Self::configured(
+            dial,
+            quic_config,
+            LifecycleSlot::with_admission(admission),
+        ))
     }
 
+    #[cfg(test)]
     pub(super) fn with_quic_config(
         dial: DialContext,
         quic_config: Arc<QuicClientConfig>,
+    ) -> Arc<Self> {
+        Self::configured(dial, quic_config, LifecycleSlot::new())
+    }
+
+    fn configured(
+        dial: DialContext,
+        quic_config: Arc<QuicClientConfig>,
+        connection: LifecycleSlot<DoqConnection>,
     ) -> Arc<Self> {
         Arc::new(Self {
             dial,
             quic_config,
             quic_ep: dns_drivers(),
-            connection: LifecycleSlot::new(),
+            connection,
         })
     }
 
@@ -64,13 +87,18 @@ impl DoqClient {
         raw_query: &[u8],
         feedback: Option<crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
-        self.exchange_routed(raw_query, feedback, None).await
+        self.exchange_routed(
+            raw_query,
+            feedback.map(super::AttemptFeedback::Admitted),
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn exchange_routed(
         self: &Arc<Self>,
         raw_query: &[u8],
-        feedback: Option<crate::observe::meter::CoreFlowMeter>,
+        feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
     ) -> anyhow::Result<Vec<u8>> {
         super::retry::exchange_with_route_retry(
@@ -94,7 +122,7 @@ impl DoqClient {
     async fn exchange_once(
         &self,
         raw_query: &[u8],
-        reporter: Option<&crate::observe::meter::CoreFlowMeter>,
+        reporter: Option<&super::AttemptFeedback>,
     ) -> anyhow::Result<Vec<u8>> {
         let conn = self.get_conn().await?;
         if let Some(reporter) = reporter {
@@ -122,12 +150,14 @@ impl DoqClient {
             let mut resp = read_length_prefixed(&mut recv, self.dial.query_timeout)
                 .await
                 .map_err(io_error)?;
+            let expected_id = resp.get(..2) == Some(&[0, 0]);
+            restore_dns_id(&mut resp, orig_id);
             if let Some(reporter) = reporter
+                && expected_id
                 && super::is_valid_response(raw_query, &resp)
             {
                 reporter.rx(resp.len() as u64);
             }
-            restore_dns_id(&mut resp, orig_id);
             Ok::<_, anyhow::Error>(resp)
         })
         .await
@@ -170,21 +200,29 @@ impl DoqClient {
             honk_outbound::runtime::flow_observation::SessionEvent::DnsSessionAcquired,
         )
     }
-    async fn dial(&self) -> anyhow::Result<DoqConnection> {
-        let connection = quic_connect_endpoint(
-            &self.dial,
-            &self.quic_ep,
-            &self.quic_config,
-            &self.dial.endpoint,
-            tokio::time::Instant::now() + self.dial.dial_timeout,
-            "DoQ",
-        )
-        .await?;
-        let metrics = honk_outbound::quic::monitor_quic_connection(&connection);
-        Ok(DoqConnection {
-            connection,
-            _metrics: metrics,
-        })
+
+    fn dial(&self) -> impl Future<Output = anyhow::Result<DoqConnection>> + Send + use<> {
+        let (dial, owner, config) = (
+            self.dial.clone(),
+            self.quic_ep.clone(),
+            self.quic_config.clone(),
+        );
+        async move {
+            let connection = quic_connect_endpoint(
+                &dial,
+                &owner,
+                &config,
+                &dial.endpoint,
+                tokio::time::Instant::now() + dial.dial_timeout,
+                "DoQ",
+            )
+            .await?;
+            let metrics = honk_outbound::quic::monitor_quic_connection(&connection);
+            Ok(DoqConnection {
+                connection,
+                _metrics: metrics,
+            })
+        }
     }
 
     async fn retire_connection(&self, connection: &Arc<DoqConnection>) {
@@ -192,6 +230,12 @@ impl DoqClient {
         self.connection
             .retire(connection, move |connection| connection.close(timeout))
             .await;
+    }
+
+    pub(crate) fn stop_builder(&self, idle: bool) -> Option<super::Teardown> {
+        let timeout = self.dial.query_timeout;
+        self.connection
+            .stop_build(idle, move |connection| connection.close(timeout))
     }
 
     pub(crate) fn is_empty(&self) -> bool {

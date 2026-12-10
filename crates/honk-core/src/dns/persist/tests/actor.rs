@@ -280,6 +280,11 @@ async fn shutdown_performs_final_write_without_periodic_wait() {
 
 #[tokio::test]
 async fn an_encoded_entry_above_the_row_limit_is_dropped_and_its_batch_is_written() {
+    const NAME: &str = "dns::persist::tests::actor::an_encoded_entry_above_the_row_limit_is_dropped_and_its_batch_is_written";
+    if crate::test_support::run_exact_in_child("HONK_DNS_OVERSIZE_CHILD", NAME) {
+        return;
+    }
+    let before = crate::stats::dns_snapshot();
     let dir = tempfile::tempdir().expect("tempdir");
     let db = test_db(&dir);
     let persister = DnsCachePersister::spawn(Arc::clone(&db));
@@ -289,6 +294,11 @@ async fn an_encoded_entry_above_the_row_limit_is_dropped_and_its_batch_is_writte
     let overhead = codec::encode(&large, &[], 0).bytes.len();
     let oversized = vec![0; worker::MAX_ENTRY_BYTES + 1 - overhead];
     assert!(oversized.len() < worker::MAX_ENTRY_BYTES);
+    persister.save(
+        large.clone(),
+        vec![0; worker::MAX_ENTRY_BYTES + 1].into(),
+        unix_now() + 300,
+    );
     persister.save(large, oversized.into(), unix_now() + 300);
     persister.save(small.clone(), response.into(), unix_now() + 300);
     persister.shutdown().await.expect("shutdown");
@@ -296,7 +306,11 @@ async fn an_encoded_entry_above_the_row_limit_is_dropped_and_its_batch_is_writte
     let counters = persister.counters();
     assert_eq!(
         (counters.oversize, counters.written, counters.db_errors),
-        (1, 1, 0)
+        (2, 1, 0)
+    );
+    assert_eq!(
+        crate::stats::dns_snapshot().delta(before).persistence_drop,
+        2
     );
     let rows = db.load_dns().expect("rows");
     assert_eq!(rows.len(), 1);

@@ -9,7 +9,7 @@ use crate::dns::forwarder::NodeHostAlias;
 use crate::dns::{
     forwarder::{DnsForwardError, DnsForwarder, ResolveMode, ResolveOptions, build_dns_query},
     outcome::DnsOutcome,
-    query::{DnsRequestMeta, IngressProfile},
+    query::{DnsRequestMeta, DnsRequestOrigin, IngressProfile},
 };
 use honk_config::dns::DnsStrategy;
 use honk_outbound::bootstrap::BootstrapResolver;
@@ -27,7 +27,7 @@ impl PinnedNameResolver {
         resolve_alias(
             &self.forwarder,
             alias,
-            || self.bootstrap,
+            self.bootstrap,
             async |target, upstream| {
                 resolve_claimed(&self.service, &self.forwarder, target, upstream).await
             },
@@ -145,7 +145,7 @@ impl PinnedNameResolver {
         self.forwarder
             .resolve_outcome_with_context_and_profile(
                 &query,
-                DnsRequestMeta::EMPTY,
+                DnsRequestMeta::EMPTY.with_origin(DnsRequestOrigin::Api),
                 IngressProfile::Api,
             )
             .await
@@ -286,7 +286,7 @@ async fn run(
                         deadline,
                         forwarder.resolve_inner(
                             &crate::observe::DnsTelemetry::new(&query, IngressProfile::Api, false),
-                            DnsRequestMeta::EMPTY,
+                            DnsRequestMeta::EMPTY.with_origin(DnsRequestOrigin::Api),
                             options,
                             ResolveMode::Strict,
                             Some(&mut route),

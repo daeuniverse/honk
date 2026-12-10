@@ -873,7 +873,7 @@ async fn build_policy_plane(
     host: control::PlaneHost,
 ) -> anyhow::Result<(control::ControlPlane, Arc<dns::upstream_pool::UpstreamPool>)> {
     let dns_socket_budget = dns::transport::DnsSocketBudget::new(resource_budget.dns_sockets);
-    dns::ecs::resolve_client_subnet(&mut config.dns).await;
+    dns::ecs_probe::resolve_client_subnet(&mut config.dns).await;
     let dns_client_subnet = config
         .dns
         .effective_client_subnet()

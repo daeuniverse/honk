@@ -276,26 +276,30 @@ impl DnsCacheService {
         self.publish_exact(key, response, min_ttl, refreshing)
     }
 
-    pub(crate) fn put_restored_exact_if_current(
+    pub(crate) fn restore_row(
         &self,
         epoch: PublicationEpoch,
-        key: CacheKey,
-        response: Vec<u8>,
-        min_ttl: u32,
-    ) -> bool {
+        policy: Option<&crate::dns::policy::PolicyId>,
+        decode: impl FnOnce() -> Option<(CacheKey, Vec<u8>, u32)>,
+    ) -> Option<bool> {
         let publication = lock(&self.publication);
-        publication.accepting
-            && publication.epoch == epoch.0
-            && self
-                .put_slot(
-                    CacheSlot::Exact(key),
-                    response.into(),
-                    min_ttl,
-                    false,
-                    None,
-                    Instant::now(),
-                )
-                .is_some()
+        if !publication.accepting
+            || publication.epoch != epoch.0
+            || publication.policy.as_ref().map(Option::as_ref) != Some(policy)
+        {
+            return None;
+        }
+        Some(decode().is_some_and(|(key, response, ttl)| {
+            self.put_slot(
+                CacheSlot::Exact(key),
+                response.into(),
+                ttl,
+                false,
+                None,
+                Instant::now(),
+            )
+            .is_some()
+        }))
     }
 
     fn put_slot(

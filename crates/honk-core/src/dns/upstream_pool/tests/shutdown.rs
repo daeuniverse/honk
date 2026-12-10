@@ -1,30 +1,15 @@
 use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::*;
 use crate::dns::forwarder::DnsUpstreamPool;
 
 #[tokio::test]
-async fn close_waits_for_query_admitted_before_transport_publication() {
+async fn close_fences_builder_registration_for_previously_admitted_query() {
     // Given
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let address = listener.local_addr().expect("listener address");
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("accept");
-        let mut length = [0_u8; 2];
-        stream.read_exact(&mut length).await.expect("query length");
-        let mut query = vec![0_u8; usize::from(u16::from_be_bytes(length))];
-        stream.read_exact(&mut query).await.expect("query");
-        let transaction_id = u16::from_be_bytes([query[0], query[1]]);
-        let response = mock_dns_response(transaction_id);
-        stream
-            .write_all(&(response.len() as u16).to_be_bytes())
-            .await
-            .expect("response length");
-        stream.write_all(&response).await.expect("response");
-    });
     let pool = Arc::new(
         UpstreamPool::new(
             &[make_upstream(
@@ -50,12 +35,17 @@ async fn close_waits_for_query_admitted_before_transport_publication() {
         "close returned while an admitted query could still publish a transport"
     );
     pause.release.notify_one();
-    query
+    let error = query
         .await
         .expect("query task")
-        .expect("query response after release");
+        .expect_err("cannot register a builder after close");
+    assert!(honk_outbound::proxy::is_packet_rejection(&error));
     close.await;
-    server.await.expect("server task");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), listener.accept())
+            .await
+            .is_err()
+    );
 
     // Then
     let slot_count = pool
@@ -64,14 +54,37 @@ async fn close_waits_for_query_admitted_before_transport_publication() {
         .map(|entry| entry.transports.lock().slots.len())
         .sum::<usize>();
     assert_eq!(slot_count, 0);
-    assert_eq!(
-        pool.lifecycle_stats(),
-        TransportLifecycleStats {
-            init_count: 1,
-            close_count: 1,
-            tasks: 0,
-        }
+    assert_eq!(pool.lifecycle_stats(), TransportLifecycleStats::default());
+}
+
+#[tokio::test]
+async fn cold_session_drains_before_idle_even_without_waiters() {
+    use std::time::Duration;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut upstream = make_upstream(
+        "default",
+        &format!("{}/dns-query", listener.local_addr().unwrap()),
+        DnsProtocol::Https,
     );
+    upstream.tls_server_name = Some("localhost".into());
+    let budget = crate::dns::transport::DnsSocketBudget::new(1);
+    let pool = Arc::new(
+        UpstreamPool::new(&[upstream], make_router())
+            .unwrap()
+            .with_socket_budget(budget.clone())
+            .with_timeouts(Duration::from_secs(30), Duration::from_secs(30)),
+    );
+    let first = pool.clone();
+    let caller = tokio::spawn(async move { first.query("default", &mock_dns_query(1)).await });
+    let (_stalled_peer, _) = listener.accept().await.unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert_eq!(budget.available_sockets(), 0);
+    tokio::time::timeout(Duration::from_secs(1), pool.close())
+        .await
+        .expect("drain waited for its own building session");
+    assert_eq!(budget.available_sockets(), 1);
+    assert!(!pool.tasks_failed());
 }
 
 #[tokio::test]

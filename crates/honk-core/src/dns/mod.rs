@@ -18,6 +18,7 @@
 pub mod bench_support;
 pub mod cache;
 pub(crate) mod ecs;
+pub(crate) mod ecs_probe;
 pub mod endpoint;
 pub mod engine;
 pub mod forwarder;

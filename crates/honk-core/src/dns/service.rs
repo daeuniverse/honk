@@ -90,7 +90,12 @@ impl DnsService {
         raw_query: &[u8],
         ingress: IngressProfile,
     ) -> anyhow::Result<Vec<u8>> {
-        self.resolve_with_context(raw_query, DnsRequestMeta::EMPTY, ingress)
+        let metadata = if ingress == IngressProfile::Api {
+            DnsRequestMeta::EMPTY.with_origin(crate::dns::query::DnsRequestOrigin::Api)
+        } else {
+            DnsRequestMeta::EMPTY
+        };
+        self.resolve_with_context(raw_query, metadata, ingress)
             .await
     }
 

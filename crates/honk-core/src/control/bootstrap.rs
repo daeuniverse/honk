@@ -186,8 +186,8 @@ impl ControlPlane {
             &group_manager,
             initial_generation,
         );
-        let initial_runtime =
-            crate::dns::runtime::DnsRuntime::new(crate::dns::runtime::DnsRuntimeParts {
+        let initial_runtime = crate::dns::runtime::DnsRuntime::with_bootstrap(
+            crate::dns::runtime::DnsRuntimeParts {
                 generation: crate::dns::runtime::RuntimeGeneration::new(0),
                 forwarder: dns_forwarder.clone(),
                 routing_projection: Arc::new(crate::dns::runtime::RoutingProjectionSnapshot::new(
@@ -196,7 +196,9 @@ impl ControlPlane {
                 )),
                 outbound_runtime: Some(Arc::clone(&runtime_registry)),
                 transport: dns_upstream_pool,
-            });
+            },
+            honk_outbound::bootstrap::BootstrapResolver::parse(&config.global.bootstrap_resolver),
+        );
         let runtime_provider = Arc::new(crate::dns::runtime::DnsServiceProvider::new(
             initial_runtime,
         ));

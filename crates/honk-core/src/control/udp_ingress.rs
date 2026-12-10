@@ -744,7 +744,8 @@ impl UdpLoopState {
                                 crate::dns::query::DnsRequestMeta::new(
                                     Some(src_addr.ip()),
                                     Some(original_dst),
-                                ),
+                                )
+                                .with_origin(crate::dns::query::DnsRequestOrigin::Transparent),
                                 operation,
                             ))
                             .await;

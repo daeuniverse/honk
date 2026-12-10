@@ -393,24 +393,28 @@ async fn non_raw_quic_capacity_precedes_real_trojan_bootstrap() {
             .collect::<Vec<_>>();
         let registry = Arc::new(crate::proxy::ProxyRegistry::default_resolver().unwrap());
         let budget = DnsSocketBudget::new(1);
-        let pool = Arc::new(
-            UpstreamPool::new_with_proxy(
+        let generation =
+            Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&nodes).unwrap());
+        let make_pool = |timeout| {
+            let pool = UpstreamPool::new_with_proxy(
                 &upstreams,
                 empty_router(),
-                Some(registry),
+                Some(registry.clone()),
                 nodes.clone(),
                 vec![],
             )
             .unwrap()
             .with_socket_budget(budget.clone())
-            .with_timeouts(Duration::from_millis(100), Duration::from_secs(1)),
-        );
-        pool.set_runtime_generation(Arc::new(
-            honk_outbound::runtime::OutboundRuntimeRegistry::build(&nodes).unwrap(),
-        ))
-        .unwrap();
+            .with_timeouts(Duration::from_millis(100), timeout);
+            pool.set_runtime_generation(generation.clone()).unwrap();
+            pool
+        };
+        // The slot-owned first dial advances even while this test polls only the contender.
+        // Its credit must remain genuinely occupied past the contender's admission deadline.
+        let first_pool = make_pool(Duration::from_secs(30));
+        let pool = make_pool(Duration::from_millis(250));
         let query = build_dns_query("literal.example", 1);
-        let first = pool.query("upstream-0", &query);
+        let first = first_pool.query("upstream-0", &query);
         let mut first = Box::pin(first);
         let mut packet = [0_u8; 512];
         let mut qtypes = Vec::with_capacity(2);
@@ -441,6 +445,12 @@ async fn non_raw_quic_capacity_precedes_real_trojan_bootstrap() {
             "capacity-blocked second Trojan node emitted a bootstrap packet"
         );
         drop(first);
+        assert_eq!(
+            budget.available_proxy_streams(),
+            0,
+            "zero-waiter prewarm released a live credit"
+        );
+        first_pool.close().await;
         assert_eq!(budget.available_proxy_streams(), 1);
 
         let second = pool.query("upstream-1", &query);
@@ -460,7 +470,7 @@ async fn non_raw_quic_capacity_precedes_real_trojan_bootstrap() {
         assert_eq!(qtypes, [1, 28]);
         assert_eq!(budget.available_proxy_streams(), 0);
         drop(second);
-        assert_eq!(budget.available_proxy_streams(), 1);
         pool.close().await;
+        assert_eq!(budget.available_proxy_streams(), 1);
     }
 }

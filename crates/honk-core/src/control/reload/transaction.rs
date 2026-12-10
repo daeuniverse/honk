@@ -154,6 +154,7 @@ struct Prepared<'a> {
     next: Arc<PublishedGeneration>,
     current: Arc<PublishedGeneration>,
     runtime: Arc<DnsRuntime>,
+    cache: Arc<crate::dns::cache::DnsCacheService>,
     old_projection: Arc<RoutingProjectionSnapshot>,
     routing_changed: bool,
     marked_direct_changed: bool,
@@ -196,6 +197,31 @@ impl ControlPlane {
         }
     }
 
+    pub(in crate::control) async fn resolve_ecs<'a>(
+        &'a self,
+        serial: tokio::sync::MutexGuard<'a, ()>,
+        candidate: &mut Config,
+        discover: impl AsyncFnOnce(&mut honk_config::dns::DnsConfig),
+    ) -> Option<tokio::sync::MutexGuard<'a, ()>> {
+        let mode = candidate.dns.client_subnet_mode().ok()?;
+        if !matches!(mode, Some(honk_config::dns::DnsClientSubnet::Auto { .. })) {
+            candidate.dns.resolved_client_subnet = candidate.dns.effective_client_subnet().ok()?;
+            return Some(serial);
+        }
+        let snapshot = self.published.load();
+        candidate.dns.resolved_client_subnet = snapshot.config.dns.resolved_client_subnet;
+        if effective_config_unchanged(&snapshot.config, candidate) {
+            return Some(serial);
+        }
+        drop(serial);
+        discover(&mut candidate.dns).await;
+        let serial = self.reload_lock.lock().await;
+        // The snapshot includes provider rebase inputs even for same-generation source updates.
+        (Arc::ptr_eq(&snapshot, &self.published.load())
+            && candidate.dns.client_subnet_mode().ok() == Some(mode))
+        .then_some(serial)
+    }
+
     /// Atomically publish a rebuilt router, config, group manager, outbound
     /// runtime generation, DNS runtime, and exact eBPF routing plan. Build
     /// failures leave the current generation untouched; an eBPF publication
@@ -203,16 +229,24 @@ impl ControlPlane {
     /// subscription merges, and public callers share this serialized path.
     pub(in crate::control) async fn apply_runtime_config(
         &self,
-        new_config: Config,
+        mut new_config: Config,
         diagnostics: crate::config_diagnostics::DiagnosticBuckets,
         drain: &DrainTracker,
     ) -> ReloadOutcome {
-        let _reload = self.reload_lock.lock().await;
-        let previous = self.published.load().config.dns.resolved_client_subnet;
-        let config = Candidate::resolve(new_config, previous).await;
+        let serial = self.reload_lock.lock().await;
+        let Some(_reload) = self
+            .resolve_ecs(
+                serial,
+                &mut new_config,
+                crate::dns::ecs_probe::resolve_client_subnet,
+            )
+            .await
+        else {
+            return ReloadOutcome::Rejected;
+        };
         let update = DiagnosticUpdate::Replace(diagnostics);
         match self
-            .apply_resolved_runtime_config_locked(&_reload, config, drain, update, None, None)
+            .apply_resolved_runtime_config_locked(&_reload, new_config, drain, update, None, None)
             .await
         {
             Ok(applied) => applied,
@@ -232,21 +266,34 @@ impl ControlPlane {
         sources: Option<&crate::configuration::SourceUpdate>,
         expected_group_revision: Option<&str>,
     ) -> Result<ReloadOutcome, DetailedConfigError> {
-        let _reload = self.reload_lock.lock().await;
-        if let Some(expected) = expected_group_revision
-            && self
-                .configuration
-                .as_ref()
-                .and_then(|configuration| configuration.revision())
-                .as_deref()
-                != Some(expected)
-        {
+        let serial = self.reload_lock.lock().await;
+        let revision_current = || {
+            expected_group_revision.is_none_or(|expected| {
+                self.configuration
+                    .as_ref()
+                    .and_then(|configuration| configuration.revision())
+                    .as_deref()
+                    == Some(expected)
+            })
+        };
+        if !revision_current() {
             return Ok(ReloadOutcome::Rejected);
         }
         let current = self.published.load();
         let retained_providers = rebase_subscription_nodes(&current.config, &mut new_config);
-        let new_config =
-            Candidate::resolve(new_config, current.config.dns.resolved_client_subnet).await;
+        let Some(_reload) = self
+            .resolve_ecs(
+                serial,
+                &mut new_config,
+                crate::dns::ecs_probe::resolve_client_subnet,
+            )
+            .await
+        else {
+            return Ok(ReloadOutcome::Rejected);
+        };
+        if !revision_current() {
+            return Ok(ReloadOutcome::Rejected);
+        }
         let declared = new_config
             .subscriptions
             .iter()
@@ -395,13 +442,6 @@ impl ControlPlane {
 }
 
 impl<'a> Candidate<'a> {
-    async fn resolve(mut config: Config, previous: Option<ipnet::Ipv4Net>) -> Config {
-        // ECS logs changes against the last admitted subnet.
-        config.dns.resolved_client_subnet = previous;
-        crate::dns::ecs::resolve_client_subnet(&mut config.dns).await;
-        config
-    }
-
     async fn prepare(
         self,
         plane: &ControlPlane,
@@ -797,13 +837,17 @@ impl<'a> Candidate<'a> {
             generation.get(),
             Arc::clone(&next_router),
         ));
-        let runtime = DnsRuntime::new(DnsRuntimeParts {
-            generation,
-            forwarder: new_forwarder,
-            routing_projection: projection_snapshot,
-            outbound_runtime: Some(Arc::clone(&registry)),
-            transport: new_upstream_pool,
-        });
+        let cache = new_forwarder.cache_service().await;
+        let runtime = DnsRuntime::with_bootstrap(
+            DnsRuntimeParts {
+                generation,
+                forwarder: new_forwarder,
+                routing_projection: projection_snapshot,
+                outbound_runtime: Some(Arc::clone(&registry)),
+                transport: new_upstream_pool,
+            },
+            BootstrapResolver::parse(&config.global.bootstrap_resolver),
+        );
         if let Some(identity) = &prepared_catalog {
             runtime.bind_flow_catalog(Arc::clone(identity));
         }
@@ -823,6 +867,7 @@ impl<'a> Candidate<'a> {
         Ok(Prepared {
             next,
             current,
+            cache,
             runtime,
             routing_changed,
             marked_direct_changed,
@@ -942,6 +987,8 @@ impl<'a> Fenced<'a> {
             }
         };
         let provider = plane.dns_controller.runtime_provider();
+        let bootstrap = p.runtime.bootstrap;
+        let policy = p.runtime.forwarder().policy_id();
         let publication = provider.prepare_publication(p.runtime);
         next.runtime_registry.activate_background_dial_admission();
         let (wake, index) = install_health(&p.reused);
@@ -970,6 +1017,8 @@ impl<'a> Fenced<'a> {
         next.group_manager
             .publish_route_health_with_udp(next.config.global.udp_check_dns.as_deref());
         datapath.publish_final_connectivity(&next.config, &next.group_manager, &plane.alive_set);
+        p.cache.publish_policy(policy);
+        honk_outbound::bootstrap::set_global(bootstrap);
         #[cfg(test)]
         let hook = plane.pre_dns_publication_hook.lock().take();
         #[cfg(test)]
@@ -1038,7 +1087,6 @@ impl Published<'_> {
             plane.udp_pool.remove_by_node(DIRECT_NODE_ID);
         }
         let bootstrap = &next.config.global.bootstrap_resolver;
-        honk_outbound::bootstrap::set_global(BootstrapResolver::parse(bootstrap));
         plane
             .alive_set
             .set_direct_check_addr(super::direct_check_addr(bootstrap));

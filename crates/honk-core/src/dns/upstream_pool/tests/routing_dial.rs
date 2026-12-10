@@ -410,6 +410,85 @@ async fn forced_score_route_keeps_target_and_nested_attribution() {
 }
 
 #[tokio::test]
+async fn speculative_dns_reply_is_business_only_after_promotion() {
+    use crate::dns::transport::{read_length_prefixed_into, write_length_prefixed};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let node = Node {
+        outbound: honk_config::node::OutboundConfig::from_protocol(
+            honk_config::types::NodeProtocol::Direct,
+        ),
+        ..test_node("local")
+    };
+    let group = test_group("scored", GroupPolicy::Score, vec![node.id]);
+    let manager = Arc::new(GroupManager::new(
+        std::slice::from_ref(&group),
+        std::slice::from_ref(&node),
+    ));
+    let pool = UpstreamPool::new_with_proxy(
+        &[DnsUpstream {
+            outbound: Some(group.name.clone()),
+            ..make_upstream("dns", &addr.to_string(), DnsProtocol::Udp)
+        }],
+        make_router(),
+        Some(Arc::new(
+            crate::proxy::ProxyRegistry::default_resolver().unwrap(),
+        )),
+        vec![node],
+        vec![group],
+    )
+    .unwrap()
+    .with_group_manager_snapshot(manager.clone());
+    let query = mock_dns_query(37);
+    let refused = pool
+        .query_branch("dns", &query, true)
+        .await
+        .err()
+        .expect("cold group should defer");
+    assert!(refused.is::<honk_outbound::group::SpeculativeIneligible>());
+    let server = async {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut wire = Vec::new();
+        for i in 0..4 {
+            read_length_prefixed_into(&mut peer, &mut wire, None)
+                .await
+                .unwrap();
+            let mut answer = mock_dns_response(u16::from_be_bytes([wire[0], wire[1]]));
+            if i == 2 {
+                answer[2] |= 2;
+            }
+            write_length_prefixed(&mut peer, &answer).await.unwrap();
+        }
+    };
+    let client = async {
+        assert_eq!(
+            pool.query("dns", &query).await.unwrap(),
+            mock_dns_response(37)
+        );
+        let starts = || manager.score_state().root_business_starts();
+        assert_eq!(starts(), 1);
+        let (wire, loser) = pool.query_branch("dns", &query, true).await.unwrap();
+        assert_eq!(wire, mock_dns_response(37));
+        drop(loser.unwrap());
+        let (wire, winner) = pool.query_branch("dns", &query, true).await.unwrap();
+        assert_eq!(wire, mock_dns_response(37));
+        assert_eq!(
+            starts(),
+            1,
+            "speculative I/O or TC retry counted a business start"
+        );
+        assert!(winner.unwrap().promote());
+        assert_eq!(starts(), 2);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        tokio::join!(server, client);
+    })
+    .await
+    .unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn tcp_fallback_keeps_selected_score_group_chain() {
     let node = test_node("shared-leaf");
     let selected = test_group("selected", GroupPolicy::Score, vec![node.id]);

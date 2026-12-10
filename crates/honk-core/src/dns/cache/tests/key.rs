@@ -377,7 +377,7 @@ fn conditional_publication_rejects_stale_revision_after_each_publication() {
     // Restored entries require compatibility-mode lookup.
     let cache = DnsCache::new(4);
     let service = cache.service();
-    let epoch = service.publication_epoch();
+    let epoch = service.restore_epoch(key.policy_id());
     service.put_exact(
         key.clone(),
         make_test_response([192, 0, 2, 4], 300),
@@ -389,7 +389,14 @@ fn conditional_publication_rejects_stale_revision_after_each_publication() {
         _ => panic!("positive fixture"),
     };
     let restored = make_test_response([192, 0, 2, 5], 300);
-    service.put_restored_exact_if_current(epoch, key.clone(), restored.clone(), 300);
+    assert_eq!(
+        service.restore_row(epoch, key.policy_id(), || Some((
+            key.clone(),
+            restored.clone(),
+            300
+        ))),
+        Some(true)
+    );
     let _ = service.put_negative_if_current(epoch, key.clone(), 60, 3, Some(revision));
     assert!(matches!(
         service.lookup_exact(&key, false),

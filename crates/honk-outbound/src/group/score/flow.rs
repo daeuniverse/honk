@@ -1,10 +1,21 @@
 use super::*;
 use crate::proxy::PacketRejection;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::group) enum PoolBinding {
+    Exempt,
+    Member,
+    Projected,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("selected Score path requires foreground admission")]
+pub struct SpeculativeIneligible;
+
 struct Scope {
     attribution: ScoreAttribution,
     shards: Shards,
-    bound: bool,
+    binding: PoolBinding,
     tripped_fallback: bool,
 }
 struct Path {
@@ -37,20 +48,20 @@ impl std::fmt::Debug for ScoreRoute {
 impl GroupManager {
     pub(in crate::group) fn score_route<'a>(
         &self,
-        groups: impl Iterator<Item = (&'a str, bool, bool)>,
+        groups: impl Iterator<Item = (&'a str, PoolBinding, bool)>,
         id: Uuid,
         context: &ScoreSelectionContext,
         original: &mut Option<Arc<AtomicBool>>,
     ) -> Option<ScoreRoute> {
         let scopes: Box<[_]> = groups
-            .filter_map(|(group, bound, tripped_fallback)| {
+            .filter_map(|(group, binding, tripped_fallback)| {
                 Some(Scope {
                     attribution: ScoreAttribution {
                         group: group.to_owned(),
                         node_id: id,
                     },
                     shards: self.groups.get(group)?.score.clone()?,
-                    bound,
+                    binding,
                     tripped_fallback,
                 })
             })
@@ -77,7 +88,7 @@ impl GroupManager {
             self.groups
                 .values()
                 .filter(|g| g.score.is_some() && self.group_reaches_node(&g.group.name, id))
-                .map(|g| (g.group.name.as_str(), false, false)),
+                .map(|g| (g.group.name.as_str(), PoolBinding::Exempt, false)),
             id,
             &context,
             &mut None,
@@ -90,7 +101,7 @@ impl GroupManager {
         context: ScoreSelectionContext,
     ) -> Option<ScoreRoute> {
         self.score_route(
-            std::iter::once((group, false, false)),
+            std::iter::once((group, PoolBinding::Exempt, false)),
             id,
             &context,
             &mut None,
@@ -125,6 +136,41 @@ impl ScoreRoute {
             admission: Arc::default(),
         })
     }
+    pub fn speculate(&self, started: Instant) -> Result<SpeculativeScore, SpeculativeIneligible> {
+        let _publication = self.path.registry.current.lock();
+        let scopes = self
+            .path
+            .scopes
+            .iter()
+            .map(|scope| {
+                let shard = &scope.shards[self.context.network.slot()];
+                let s = shard.lock();
+                let node = scope.attribution.node_id;
+                let member = s.members.get(&node).ok_or(SpeculativeIneligible)?;
+                if !s.current(&self.path.owner)
+                    || scope.binding == PoolBinding::Projected
+                    || !s.contains(node)
+                    || !member.closed()
+                    || s.canary_id(node, started).is_some()
+                {
+                    return Err(SpeculativeIneligible);
+                }
+                Ok(Admitted {
+                    shard: shard.clone(),
+                    node,
+                    incarnation: member.incarnation,
+                    lease: None,
+                    canary: None,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(SpeculativeScore(ScoreFlow {
+            route: self.clone(),
+            started,
+            scopes,
+        }))
+    }
+
     pub fn admit(&self, now: Instant) -> Result<ScoreFlow, PacketRejection> {
         if self.admission.claimed.swap(true, Ordering::AcqRel) {
             return Err(PacketRejection::Cancelled);
@@ -134,7 +180,9 @@ impl ScoreRoute {
             let shard = &scope.shards[self.context.network.slot()];
             let mut s = shard.lock();
             let node = scope.attribution.node_id;
-            if !s.current(&self.path.owner) || scope.bound && !s.contains(node) {
+            if !s.current(&self.path.owner)
+                || scope.binding != PoolBinding::Exempt && !s.contains(node)
+            {
                 return Err(PacketRejection::Cancelled);
             }
             let (lease, canary) = s
@@ -158,18 +206,7 @@ impl ScoreRoute {
             started: now,
             scopes: reservations.disarm(),
         };
-        let first = !self.path.original.swap(true, Ordering::AcqRel);
-        if first {
-            self.path.registry.starts.fetch_add(1, Ordering::Relaxed);
-        }
-        flow.each(|s, _, scope| {
-            s.recovery_starts += u64::from(scope.lease.is_some());
-            if first {
-                s.starts += 1;
-            } else {
-                s.retries += 1;
-            }
-        });
+        flow.count_start();
         self.admission.complete.store(true, Ordering::Release);
         Ok(flow)
     }
@@ -213,6 +250,46 @@ struct Admitted {
     canary: Option<u64>,
 }
 
+/// Dropping a speculative attempt publishes no business evidence.
+pub struct SpeculativeScore(ScoreFlow);
+
+impl SpeculativeScore {
+    pub fn settle(
+        self,
+        outcome: ScoreOutcome,
+        setup: Option<Instant>,
+        tx: Option<Instant>,
+        rx: Option<Instant>,
+        finished: Instant,
+    ) -> bool {
+        let flow = self.0;
+        let registry = flow.route.path.registry.clone();
+        let _publication = registry.current.lock();
+        if !flow.route.is_current()
+            || !flow.scopes.iter().all(|scope| {
+                let s = scope.shard.lock();
+                s.current(&flow.route.path.owner)
+                    && s.members
+                        .get(&scope.node)
+                        .is_some_and(|m| m.incarnation == scope.incarnation)
+            })
+        {
+            return false;
+        }
+        let reply =
+            rx.filter(|rx| setup.is_some_and(|at| at <= *rx) && tx.is_some_and(|at| at <= *rx));
+        if outcome == ScoreOutcome::Success {
+            let Some(at) = reply else {
+                return false;
+            };
+            flow.count_start();
+            flow.replied(at);
+        }
+        flow.finish(outcome, setup.is_some(), reply.is_some(), finished);
+        true
+    }
+}
+
 /// Owns the admitted shard leases, not I/O progress. Dropping it cannot release a replacement lease.
 pub struct ScoreFlow {
     route: ScoreRoute,
@@ -220,6 +297,25 @@ pub struct ScoreFlow {
     scopes: Vec<Admitted>,
 }
 impl ScoreFlow {
+    fn count_start(&self) {
+        let first = !self.route.path.original.swap(true, Ordering::AcqRel);
+        if first {
+            self.route
+                .path
+                .registry
+                .starts
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.each(|s, _, scope| {
+            s.recovery_starts += u64::from(scope.lease.is_some());
+            if first {
+                s.starts += 1;
+            } else {
+                s.retries += 1;
+            }
+        });
+    }
+
     fn each(&self, mut f: impl FnMut(&mut Score, Uuid, &Admitted)) {
         for scope in &self.scopes {
             let mut s = scope.shard.lock();
