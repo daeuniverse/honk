@@ -1,17 +1,18 @@
 //! `None` is unknown. Skipped conditions are evidence slots, not truth values.
 
-pub(crate) trait TraceSink<C = ()> {
+pub trait TraceSink<C> {
     fn begin_rule(&mut self, _index: Option<usize>, _conditions: &[C]) {}
     fn condition(&mut self, _rule: usize, _index: usize, _value: Option<bool>) {}
     fn rule_result(&mut self, _rule: usize, _value: Option<bool>) {}
 }
 
-pub(crate) struct NoopTraceSink;
+pub struct NoopTraceSink;
+
 impl<C> TraceSink<C> for NoopTraceSink {}
 
 /// False decides a conjunction; true decides a disjunction. Neither short-circuits on unknown.
 #[inline]
-pub(super) fn kleene<const DECISIVE: bool, E>(
+pub fn kleene<const DECISIVE: bool, E>(
     values: impl Iterator<Item = Result<Option<bool>, E>>,
 ) -> Result<Option<bool>, E> {
     let mut result = Some(!DECISIVE);
@@ -26,7 +27,7 @@ pub(super) fn kleene<const DECISIVE: bool, E>(
 }
 
 #[inline]
-pub(crate) fn eval_table<'a, R, C, E, S: TraceSink<C> + ?Sized>(
+pub fn eval_table<'a, R, C, E, S: TraceSink<C> + ?Sized>(
     rules: &'a [R],
     sink: &mut S,
     mut evaluate: impl FnMut(usize, &R, &mut S) -> Result<Option<bool>, E>,
@@ -48,6 +49,18 @@ pub(crate) fn eval_table<'a, R, C, E, S: TraceSink<C> + ?Sized>(
         sink.rule_result(rules.len(), Some(true));
     }
     Ok(winner)
+}
+
+// The untimed production specialization has no clock reads or per-alternative budget branch.
+pub fn bounded_any<const BOUNDED: bool, T>(
+    values: &[T],
+    deadline: Option<std::time::Instant>,
+    mut matches: impl FnMut(&T) -> bool,
+) -> bool {
+    values
+        .iter()
+        .take_while(|_| !BOUNDED || deadline.is_some_and(|end| std::time::Instant::now() < end))
+        .any(&mut matches)
 }
 
 #[cfg(test)]

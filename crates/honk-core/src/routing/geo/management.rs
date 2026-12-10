@@ -1,4 +1,7 @@
 use super::*;
+use honk_matcher::geo::{
+    parse_geoip_index, parse_geosite_index, split_geosite_code, validate_geoip, validate_geosite,
+};
 
 impl GeoRequirements {
     /// The sorted category names `kind` must contain, without attribute selectors.
@@ -7,7 +10,7 @@ impl GeoRequirements {
             "geosite" => self
                 .geosite_codes
                 .iter()
-                .map(|code| split_geosite_code(code).0)
+                .map(|code| split_geosite_code(code).0.to_owned())
                 .collect(),
             "geoip" => self.geoip_codes.iter().cloned().collect(),
             _ => Vec::new(),
@@ -57,8 +60,12 @@ impl GeoSourceSet {
             if !matches!(source, GeoSource::Unused) {
                 return Err(std::io::ErrorKind::InvalidData.into());
             }
-            validate_downloaded_asset(snapshot.kind, &bytes)
-                .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+            if snapshot.kind == "geosite" {
+                validate_geosite(&bytes)
+            } else {
+                validate_geoip(&bytes)
+            }
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
             let captured = GeoSource::captured(bytes);
             let actual = captured.snapshot(snapshot.kind).expect("captured bytes");
             if actual.sha256 != snapshot.sha256 || actual.size_bytes != snapshot.size_bytes {
@@ -77,7 +84,7 @@ impl GeoSourceSet {
     fn contain(&self, requirements: &GeoRequirements) -> std::io::Result<()> {
         let missing = || std::io::Error::from(std::io::ErrorKind::InvalidData);
         if let Some(bytes) = self.geosite.bytes() {
-            let index = parse_geosite_index_inner(bytes, &requirements.geosite_codes, true)
+            let index = parse_geosite_index(bytes, &requirements.geosite_codes, true, report_geo)
                 .map_err(|_| missing())?;
             if requirements
                 .codes("geosite")
@@ -88,8 +95,8 @@ impl GeoSourceSet {
             }
         }
         if let Some(bytes) = self.geoip.bytes() {
-            let index =
-                parse_geoip_index(bytes, &requirements.geoip_codes).map_err(|_| missing())?;
+            let index = parse_geoip_index(bytes, &requirements.geoip_codes, report_geo)
+                .map_err(|_| missing())?;
             if requirements
                 .geoip_codes
                 .iter()
@@ -105,37 +112,13 @@ impl GeoSourceSet {
         let invalid = |_| std::io::Error::from(std::io::ErrorKind::InvalidData);
         if !requirements.geosite_codes.is_empty() {
             let bytes = self.geosite.bytes().ok_or(std::io::ErrorKind::NotFound)?;
-            parse_geosite_index_inner(bytes, &requirements.geosite_codes, true).map_err(invalid)?;
+            parse_geosite_index(bytes, &requirements.geosite_codes, true, report_geo)
+                .map_err(invalid)?;
         }
         if !requirements.geoip_codes.is_empty() {
             let bytes = self.geoip.bytes().ok_or(std::io::ErrorKind::NotFound)?;
-            parse_geoip_index(bytes, &requirements.geoip_codes).map_err(invalid)?;
+            parse_geoip_index(bytes, &requirements.geoip_codes, report_geo).map_err(invalid)?;
         }
         Ok(())
     }
-}
-
-fn validate_downloaded_asset(kind: &str, bytes: &[u8]) -> anyhow::Result<()> {
-    let mut decoder = ProtoDecoder::new(bytes);
-    while !decoder.is_empty() {
-        let (tag, wire) = decoder.read_tag()?;
-        if tag != 1 {
-            decoder.skip_field(wire)?;
-            continue;
-        }
-        anyhow::ensure!(wire == 2, "invalid asset entry wire type");
-        let entry = decoder.read_len_delimited()?;
-        if kind == "geosite" {
-            let (_, domains) = split_geosite_entry(entry)?;
-            for domain in domains {
-                parse_geosite_domain(domain)?;
-            }
-        } else {
-            let (_, cidrs) = split_geoip_entry(entry)?;
-            for cidr in cidrs {
-                parse_cidr(cidr)?;
-            }
-        }
-    }
-    Ok(())
 }

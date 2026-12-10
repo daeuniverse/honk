@@ -273,5 +273,5 @@ fn cached_and_mixed_digests_match_an_independent_owned_encoding() {
     let mut expected = both.to_vec();
     expected.extend([(0, r"^.*\.test$"), (0, "x.+"), (1, "é.example"), (2, "Key")]);
     assert_eq!(registry.keys[index].as_bytes(), &reference(&expected));
-    assert_eq!(registry.matchers[index].geosites().count(), 2);
+    assert_eq!(geosites(&registry.matchers[index]).count(), 2);
 }

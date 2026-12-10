@@ -414,7 +414,7 @@ impl RuleCapture {
     }
 }
 
-impl crate::routing::eval::TraceSink<honk_config::dns::DnsCond> for RuleCapture {
+impl honk_matcher::eval::TraceSink<honk_config::dns::DnsCond> for RuleCapture {
     fn begin_rule(&mut self, index: Option<usize>, conditions: &[honk_config::dns::DnsCond]) {
         self.recording_rule = self.remaining != 0;
         if self.remaining == 0 {

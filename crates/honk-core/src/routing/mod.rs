@@ -2,25 +2,28 @@
 
 use honk_config::routing::{RoutingConfig, RoutingRule};
 use honk_ebpf_common::{DomainRouting, ROUTING_FACT_CAPACITY};
-use regex::Regex;
 use std::{net::IpAddr, sync::Arc};
 
 mod domain;
-pub(crate) mod eval;
 mod fingerprint;
 pub(crate) mod geo;
 mod ir;
 #[cfg(any(feature = "legacy-tc", test))]
 mod lan_protection;
-mod lpm;
 
 pub(crate) mod native;
 use domain::DomainRegistry;
-pub(crate) use domain::{DomainPattern, DomainSet, GeositeMatcher};
-pub(crate) use geo::{GeoAssets, GeoRequirements, GeoSourceSet};
-pub(crate) use ir::SharedMatchers;
-pub use ir::{CompiledCondition, CompiledPredicate, IpMatcher, PortRange};
-pub(crate) use lpm::BinaryLpmTrie;
+pub(crate) use geo::{GeoRequirements, GeoSourceSet};
+pub use honk_matcher::ip::IpMatcher;
+pub(crate) use honk_matcher::ip::SharedMatchers;
+use honk_matcher::{
+    domain::DomainSet,
+    eval::{self, bounded_any},
+    geo::GeoAssets,
+};
+#[cfg(test)]
+pub(crate) use honk_matcher::{domain::GeositeMatcher, lpm::BinaryLpmTrie};
+pub use ir::{CompiledCondition, CompiledPredicate, PortRange};
 
 // Read-only dat scan API consumed by honk-tool (`geosite`/`geoip`
 // subcommands); separate from the routing hot path.
@@ -62,18 +65,6 @@ pub struct CompiledRoute {
     pub action: RouteAction,
     pub(crate) source_index: usize,
     source: Box<[native::SourceCondition]>,
-}
-
-// The untimed production specialization has no clock reads or per-alternative budget branch.
-fn bounded_any<const BOUNDED: bool, T>(
-    values: &[T],
-    deadline: Option<std::time::Instant>,
-    mut matches: impl FnMut(&T) -> bool,
-) -> bool {
-    values
-        .iter()
-        .take_while(|_| !BOUNDED || deadline.is_some_and(|end| std::time::Instant::now() < end))
-        .any(&mut matches)
 }
 
 #[derive(Debug, Clone)]
@@ -208,7 +199,7 @@ impl Router {
         shared: &mut SharedMatchers,
     ) -> anyhow::Result<Self> {
         let requirements = GeoRequirements::for_traffic(rules);
-        let assets = GeoAssets::from_sources(&requirements, geo_sources);
+        let assets = geo_sources.assets(&requirements);
         let geo_fingerprint = geo_sources.fingerprint_for(&requirements);
         let mut registry = DomainRegistry::default();
         let mut compiled = Vec::with_capacity(rules.len());
@@ -332,10 +323,7 @@ impl Router {
 
     #[cfg(test)]
     pub(crate) fn geosite_matchers(&self) -> Vec<&Arc<GeositeMatcher>> {
-        self.domain_matchers
-            .iter()
-            .flat_map(DomainSet::geosites)
-            .collect()
+        self.domain_matchers.iter().flat_map(geosites).collect()
     }
 
     pub fn domain_predicate_count(&self) -> usize {
@@ -395,7 +383,7 @@ impl Router {
         &'a self,
         conn: &ConnectionInfo,
         domain_bitmap: Option<&DomainRouting>,
-        sink: &mut (impl eval::TraceSink + ?Sized),
+        sink: &mut (impl eval::TraceSink<CompiledCondition> + ?Sized),
     ) -> Option<RouteMatch<'a>> {
         let input = PredicateInput {
             domain: conn.domain.as_deref(),
@@ -441,7 +429,7 @@ impl Router {
     #[inline]
     pub(crate) fn evaluate_routes<'a, E>(
         &'a self,
-        sink: &mut (impl eval::TraceSink + ?Sized),
+        sink: &mut (impl eval::TraceSink<CompiledCondition> + ?Sized),
         mut predicate: impl FnMut(&CompiledPredicate) -> Result<Option<bool>, E>,
         unknown: impl FnMut(&'a CompiledRoute),
     ) -> Result<Option<&'a CompiledRoute>, E> {
@@ -540,6 +528,14 @@ pub struct RouteMatch<'a> {
     pub rule_name: &'a str,
     pub rule_type: &'a str,
     pub rule_payload: &'a str,
+}
+
+#[cfg(test)]
+pub(crate) fn geosites(set: &DomainSet) -> impl Iterator<Item = &Arc<GeositeMatcher>> {
+    set.0.iter().filter_map(|pattern| match pattern {
+        honk_matcher::domain::DomainPattern::Geosite(matcher) => Some(matcher),
+        _ => None,
+    })
 }
 
 fn append_conditions(

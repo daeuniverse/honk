@@ -28,7 +28,7 @@ pub(crate) struct EvaluatedRule {
     pub(crate) conditions: Vec<MatchResult>,
 }
 
-impl super::eval::TraceSink for [EvaluatedRule] {
+impl honk_matcher::eval::TraceSink<CompiledCondition> for [EvaluatedRule] {
     fn condition(&mut self, rule: usize, index: usize, value: Option<bool>) {
         if let Some(slot) = self.get_mut(rule).and_then(|r| r.conditions.get_mut(index)) {
             *slot = value.into();

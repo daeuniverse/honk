@@ -56,6 +56,7 @@ Maintaining this guide: a rule that binds every change goes in this file; a subs
 ├── .github/workflows/        # release.yml: tag-triggered test + native x86_64/aarch64 builds + GitHub Release
 └── crates/
     ├── honk-config           # Config schema + dae-syntax parser + share links (workspace member)
+    ├── honk-matcher          # Shared domain, IP, geodata and predicate evaluation algorithms (workspace member)
     ├── honk-ebpf-common      # no_std shared eBPF/userspace types (workspace member)
     ├── honk-nfqueue          # Raw-netlink NFQUEUE 320 + owned nftables table/chain (workspace member)
     ├── honk-netstack         # Sans-I/O IPv4/IPv6 TCP/UDP: WireGuard Endpoint and explicit core packet termination; consumed by outbound, datapath and core (workspace member)

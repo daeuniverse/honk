@@ -1,8 +1,7 @@
 use sha2::{Digest, Sha256};
 
-use super::{
-    CompiledCondition, CompiledPredicate, CompiledRoute, RouteAction, domain::DomainMatcherDigest,
-};
+use super::{CompiledCondition, CompiledPredicate, CompiledRoute, RouteAction};
+use honk_matcher::domain::DomainMatcherDigest;
 
 /// Hash the policy's semantic inputs without depending on derived compiler state.
 pub(super) fn policy(
@@ -156,10 +155,8 @@ fn encode_ip_nets(encoder: &mut Encoder<'_>, nets: &[ipnet::IpNet]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routing::{
-        IpMatcher, PortRange,
-        domain::{DomainSet, GeositeDomain},
-    };
+    use crate::routing::{IpMatcher, PortRange};
+    use honk_matcher::domain::{DomainSet, GeositeDomain};
     use std::sync::Arc;
 
     fn route(condition: CompiledPredicate) -> CompiledRoute {

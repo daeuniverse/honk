@@ -1,81 +1,6 @@
-use super::domain::{GeositeDomain, glob_to_regex, lowercase};
 use super::*;
 use honk_config::routing::{RoutingCondition, RoutingOutbound};
-
-#[test]
-fn test_trie_empty() {
-    let trie = BinaryLpmTrie::from_nets(&[]);
-    assert!(!trie.matches(&"1.2.3.4".parse().unwrap()));
-    assert!(!trie.matches(&"::1".parse().unwrap()));
-}
-
-#[test]
-fn test_trie_ipv4_exact() {
-    let nets: Vec<ipnet::IpNet> = vec!["10.0.0.1/32".parse().unwrap()];
-    let trie = BinaryLpmTrie::from_nets(&nets);
-    assert!(trie.matches(&"10.0.0.1".parse().unwrap()));
-    assert!(!trie.matches(&"10.0.0.2".parse().unwrap()));
-}
-
-#[test]
-fn test_trie_ipv4_prefix() {
-    let nets: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
-    let trie = BinaryLpmTrie::from_nets(&nets);
-    assert!(trie.matches(&"10.1.2.3".parse().unwrap()));
-    assert!(trie.matches(&"10.255.255.255".parse().unwrap()));
-    assert!(!trie.matches(&"192.168.1.1".parse().unwrap()));
-}
-
-#[test]
-fn test_trie_ipv4_multi_prefix() {
-    let nets: Vec<ipnet::IpNet> = vec![
-        "10.0.0.0/8".parse().unwrap(),
-        "192.168.0.0/16".parse().unwrap(),
-        "172.16.0.0/12".parse().unwrap(),
-    ];
-    let trie = BinaryLpmTrie::from_nets(&nets);
-    assert!(trie.matches(&"10.1.2.3".parse().unwrap()));
-    assert!(trie.matches(&"192.168.1.1".parse().unwrap()));
-    assert!(trie.matches(&"172.16.0.1".parse().unwrap()));
-    assert!(trie.matches(&"172.31.255.255".parse().unwrap()));
-    assert!(!trie.matches(&"8.8.8.8".parse().unwrap()));
-    assert!(!trie.matches(&"100.64.0.1".parse().unwrap()));
-}
-
-#[test]
-fn test_trie_ipv6_exact() {
-    let nets: Vec<ipnet::IpNet> = vec!["2001:db8::1/128".parse().unwrap()];
-    let trie = BinaryLpmTrie::from_nets(&nets);
-    assert!(trie.matches(&"2001:db8::1".parse().unwrap()));
-    assert!(!trie.matches(&"2001:db8::2".parse().unwrap()));
-}
-
-#[test]
-fn test_trie_ipv6_prefix() {
-    let nets: Vec<ipnet::IpNet> = vec!["2001:db8::/32".parse().unwrap()];
-    let trie = BinaryLpmTrie::from_nets(&nets);
-    assert!(trie.matches(&"2001:db8::1".parse().unwrap()));
-    assert!(trie.matches(&"2001:db8:ffff::1".parse().unwrap()));
-    assert!(!trie.matches(&"2001:db9::1".parse().unwrap()));
-}
-
-#[test]
-fn test_trie_ipv4_wrong_family_rejected() {
-    let trie = BinaryLpmTrie::from_nets(&["10.0.0.0/8".parse().unwrap()]);
-    // IPv6 address should not match an IPv4-only trie
-    assert!(!trie.matches(&"::ffff:10.0.0.1".parse().unwrap()));
-}
-#[test]
-fn test_trie_mixed_families() {
-    let nets: Vec<ipnet::IpNet> = vec![
-        "10.0.0.0/8".parse().unwrap(),
-        "2001:db8::/32".parse().unwrap(),
-    ];
-    let trie = BinaryLpmTrie::from_nets(&nets);
-    assert!(trie.matches(&"10.1.2.3".parse().unwrap()));
-    assert!(trie.matches(&"2001:db8::1".parse().unwrap()));
-    assert!(!trie.matches(&"2001:db9::1".parse().unwrap()));
-}
+use honk_matcher::domain::GeositeDomain;
 
 #[test]
 fn test_empty_router() {
@@ -358,13 +283,6 @@ fn test_geosite_cn_route() {
         };
         assert_eq!(router.route(&conn), "direct", "failed for {}", domain);
     }
-}
-
-#[test]
-fn test_glob_to_regex() {
-    assert_eq!(glob_to_regex("*.google.com"), r"^.*\.google\.com$");
-    assert_eq!(glob_to_regex("test?.com"), r"^test.\.com$");
-    assert_eq!(glob_to_regex("exact.com"), r"^exact\.com$");
 }
 
 #[test]
@@ -1213,40 +1131,6 @@ fn test_combined_conditions_and_semantics() {
 }
 
 #[test]
-fn test_geosite_matcher_semantics() {
-    let domains = vec![
-        GeositeDomain::Full("Example.COM".into()),
-        GeositeDomain::Domain("google.com".into()),
-        GeositeDomain::Keyword("Tube".into()),
-        GeositeDomain::Regex(Regex::new(r"^ads\.").unwrap()),
-    ];
-    let m = GeositeMatcher::build(&domains);
-
-    // Full: case-insensitive exact only
-    assert!(m.matches("example.com"));
-    assert!(m.matches("EXAMPLE.com"));
-    assert!(!m.matches("www.example.com"));
-
-    // Domain: itself + dot-boundary sub-domains, case-insensitive
-    assert!(m.matches("google.com"));
-    assert!(m.matches("WWW.Google.COM"));
-    assert!(m.matches("a.b.google.com"));
-    assert!(!m.matches("notgoogle.com"));
-    assert!(!m.matches("google.com.evil.org"));
-
-    // Keyword: case-sensitive substring (historical semantics)
-    assert!(m.matches("www.YouTube.com"));
-    assert!(!m.matches("www.youtube.com"));
-
-    // Regex: matched against the original domain
-    assert!(m.matches("ads.example.com"));
-    assert!(!m.matches("www.ads.example.com"));
-
-    // Empty matcher never matches
-    assert!(!GeositeMatcher::default().matches("example.com"));
-}
-
-#[test]
 fn geosite_matchers_intern_on_exact_expansions() {
     use GeositeDomain::{Domain, Full, Keyword};
     let mut registry = DomainRegistry::default();
@@ -1286,9 +1170,10 @@ fn geosite_policy_fingerprint_covers_the_exact_expansion() {
     let router = Router::new(&rules, "proxy").unwrap();
     let requirements = GeoRequirements::for_traffic(&rules);
     let sources = GeoSourceSet::load(&requirements);
-    let expanded = GeoAssets::from_sources(&requirements, &sources).geosite_domains(&["cn".into()]);
-    assert!(!expanded.is_empty());
-    let (exact, _) = DomainSet::new(&[], &[], &[], &[], &expanded, Vec::new()).unwrap();
+    let assets = sources.assets(&requirements);
+    let expanded = assets.geosite_entries("cn");
+    assert!(expanded.clone().next().is_some());
+    let (exact, _) = DomainSet::new(&[], &[], &[], &[], expanded, Vec::new()).unwrap();
     assert_eq!(
         router.policy_fingerprint(),
         fingerprint::policy(
@@ -1666,42 +1551,4 @@ fn bare_ip_in_dip_sip_parses_as_host_route() {
     assert_eq!(hit("10.9.9.9", "192.168.222.2"), "direct");
     assert_eq!(hit("10.9.9.8", "192.168.222.2"), "proxy");
     assert_eq!(hit("10.9.9.9", "192.168.222.3"), "proxy");
-}
-
-#[test]
-fn lowercase_copies_only_names_that_change() {
-    assert!(matches!(
-        lowercase("www.example.com"),
-        std::borrow::Cow::Borrowed(_)
-    ));
-    assert_eq!(lowercase("WWW.Example.com"), "www.example.com");
-    assert_eq!(lowercase("É.example"), "é.example");
-}
-
-#[test]
-fn shared_matchers_intern_exact_ordered_lists_among_many_distinct_ones() {
-    use ipnet::IpNet;
-
-    let list = |index: u32| -> Vec<IpNet> {
-        vec![
-            IpNet::new(
-                IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + index)),
-                32,
-            )
-            .unwrap(),
-            "192.0.2.0/24".parse().unwrap(),
-        ]
-    };
-    let mut shared = SharedMatchers::default();
-    let first: Vec<_> = (0..20_000).map(|index| shared.ip(list(index))).collect();
-    for index in [0, 1, 9_999, 19_999] {
-        assert!(Arc::ptr_eq(&first[index as usize], &shared.ip(list(index))));
-    }
-    let mut reversed = list(0);
-    reversed.reverse();
-    assert!(!Arc::ptr_eq(&first[0], &shared.ip(reversed)));
-
-    let mut rebuilt = SharedMatchers::default();
-    rebuilt.offer(&first);
-    assert!(Arc::ptr_eq(&first[7], &rebuilt.ip(list(7))));
 }

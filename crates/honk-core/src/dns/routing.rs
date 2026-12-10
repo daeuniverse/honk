@@ -10,8 +10,11 @@ mod compiler {
     };
 
     use super::matcher::CompiledCond;
-    use crate::routing::{
-        DomainPattern, DomainSet, GeoAssets, GeoRequirements, SharedMatchers, parse_ip_net_str,
+    use crate::routing::{GeoRequirements, parse_ip_net_str};
+    use honk_matcher::{
+        domain::{DomainPattern, DomainSet},
+        geo::GeoAssets,
+        ip::SharedMatchers,
     };
 
     #[derive(Clone)]
@@ -234,7 +237,7 @@ mod matcher {
     use std::net::IpAddr;
     use std::sync::Arc;
 
-    use crate::routing::{BinaryLpmTrie, DomainSet};
+    use honk_matcher::{domain::DomainSet, lpm::BinaryLpmTrie};
 
     #[derive(Clone)]
     pub(super) enum CompiledCond {
@@ -335,8 +338,9 @@ use self::config::{request_upstream, response_upstream};
 use self::matcher::Evaluation;
 use crate::dns::outcome::RouteSource;
 use crate::observe::flows::dns::RuleCapture;
-use crate::routing::eval::{NoopTraceSink, TraceSink, eval_table};
-use crate::routing::{GeoAssets, GeoRequirements, GeoSourceSet, SharedMatchers};
+use crate::routing::{GeoRequirements, GeoSourceSet};
+use honk_matcher::eval::{NoopTraceSink, TraceSink, eval_table};
+use honk_matcher::ip::SharedMatchers;
 
 /// Output of request routing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -481,7 +485,7 @@ impl DnsRouter {
         geo_sources: &GeoSourceSet,
         shared: &mut SharedMatchers,
     ) -> anyhow::Result<Self> {
-        let assets = GeoAssets::from_sources(requirements, geo_sources);
+        let assets = geo_sources.assets(requirements);
         let compiled = compile(request, response, &assets, shared)?;
         Ok(Self {
             rule_count: compiled.request_rules.len() + compiled.response_rules.len(),
@@ -606,7 +610,9 @@ impl DnsRouter {
     }
 
     #[cfg(test)]
-    pub(crate) fn geosite_matchers(&self) -> Vec<&std::sync::Arc<crate::routing::GeositeMatcher>> {
+    pub(crate) fn geosite_matchers(
+        &self,
+    ) -> Vec<&std::sync::Arc<honk_matcher::domain::GeositeMatcher>> {
         self.request_rules
             .iter()
             .flat_map(|rule| &rule.conditions)
@@ -615,12 +621,12 @@ impl DnsRouter {
                 matcher::CompiledCond::Qname { set, .. } => Some(set),
                 _ => None,
             })
-            .flat_map(crate::routing::DomainSet::geosites)
+            .flat_map(crate::routing::geosites)
             .collect()
     }
 
     #[cfg(test)]
-    pub(crate) fn answer_ip_tries(&self) -> Vec<&std::sync::Arc<crate::routing::BinaryLpmTrie>> {
+    pub(crate) fn answer_ip_tries(&self) -> Vec<&std::sync::Arc<honk_matcher::lpm::BinaryLpmTrie>> {
         self.response_rules
             .iter()
             .flat_map(|rule| &rule.conditions)

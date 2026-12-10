@@ -1752,6 +1752,7 @@ dependencies = [
  "honk-datapath",
  "honk-ebpf-common",
  "honk-io",
+ "honk-matcher",
  "honk-netstack",
  "honk-nfqueue",
  "honk-outbound",
@@ -1830,6 +1831,17 @@ dependencies = [
  "linux-raw-sys",
  "rustix",
  "socket2",
+]
+
+[[package]]
+name = "honk-matcher"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "ipnet",
+ "regex",
+ "sha2 0.11.1",
+ "thiserror",
 ]
 
 [[package]]
