@@ -52,6 +52,10 @@ fn failure(error: anyhow::Error) -> ExchangeError {
     ExchangeError::upstream(error, terminal)
 }
 
+fn network_changed() -> anyhow::Error {
+    anyhow::Error::new(honk_outbound::proxy::PacketRejection::Cancelled)
+        .context("DNS attempt aborted by network change")
+}
 #[derive(Default)]
 pub struct PoolAttempt {
     route: Option<DnsDialRoute>,
@@ -85,14 +89,6 @@ impl PoolAttempt {
 }
 
 impl UpstreamPool {
-    pub(super) async fn udp_pool(
-        &self,
-        entry: &UpstreamEntry,
-        address: SocketAddr,
-    ) -> anyhow::Result<Arc<UdpPool>> {
-        self.select_udp_pool(entry, address, &[], false).await
-    }
-
     pub(super) async fn select_udp_pool(
         &self,
         entry: &UpstreamEntry,
@@ -146,6 +142,7 @@ impl UpstreamPool {
                     .map(|pool| (pool, true))
                     .ok_or_else(|| anyhow::Error::new(UdpPoolCapacity::SHARDS));
             }
+            let reset = self.admission.subscribe_reset();
             let deadline = tokio::time::Instant::now() + self.dns_dial_timeout;
             let _creation = tokio::time::timeout_at(deadline, entry.udp_creation[family].acquire())
                 .await
@@ -207,6 +204,9 @@ impl UpstreamPool {
                 };
                 permit
             };
+            if reset.has_changed().unwrap_or(true) {
+                return Err(network_changed());
+            }
             let candidate = UdpPool::new_budgeted(
                 address,
                 self.dns_query_timeout,
@@ -224,11 +224,14 @@ impl UpstreamPool {
                 }
                 Err(error) => return cached.map(|pool| (pool, true)).ok_or(error),
             };
-            entry.udp.lock().pools[family]
-                .as_mut()
-                .expect("UDP family remains reserved during creation")
-                .shards[slot] = Some(Arc::clone(&candidate));
-            Ok((candidate, false))
+            if let Some(family) = entry.udp.lock().pools[family].as_mut()
+                && !reset.has_changed().unwrap_or(true)
+            {
+                family.shards[slot] = Some(Arc::clone(&candidate));
+                return Ok((candidate, false));
+            }
+            candidate.close().await;
+            Err(network_changed())
         }
         .await?;
         if reused && let Some(observer) = honk_outbound::runtime::flow_observation::current() {
@@ -255,12 +258,9 @@ impl UpstreamPool {
             std::array::from_fn(|_| None);
         let mut last_capacity = None;
         for attempt in 0..super::MAX_UDP_SHARDS {
-            let selected = if attempt == 0 {
-                self.udp_pool(entry, address).await
-            } else {
-                self.select_udp_pool(entry, address, &attempted[..attempt], true)
-                    .await
-            };
+            let selected = self
+                .select_udp_pool(entry, address, &attempted[..attempt], attempt != 0)
+                .await;
             let pool = match selected {
                 Ok(pool) => pool,
                 Err(error) if error.is::<UdpPoolCapacity>() => {
@@ -491,18 +491,9 @@ impl UpstreamPool {
             .await
         };
         match outcome {
-            Ok(response) if udp && !retry && honk_dns::response::is_truncated(&response) => {
+            Ok(response) if !state.tcp && !retry && honk_dns::response::is_truncated(&response) => {
                 state.truncated = true;
                 state.tcp = true;
-                if !speculative
-                    && let Some(rebound) =
-                        self.tcp_feedback_for_route(entry, route).map_err(failure)?
-                {
-                    state.feedback = Some(AttemptFeedback::Admitted(
-                        crate::observe::meter::CoreFlowMeter::admit(&rebound)
-                            .map_err(|e| failure(e.into()))?,
-                    ));
-                }
                 Err(ExchangeError::Retry)
             }
             Ok(response) => {
@@ -579,14 +570,31 @@ impl UpstreamExchange<PoolAttempt> for UpstreamPool {
         F: std::future::Future<Output = Result<ExchangeReply<Self::Promotion>, ExchangeError>>
             + Send,
     {
-        if speculative {
-            return honk_outbound::runtime::flow_observation::without(attempts).await;
-        }
-        match target {
-            ExchangeTarget::Named(name) => {
-                crate::observe::flows::dns::exchange_scope(wire, name, attempts).await
+        let mut reset = self.admission.subscribe_reset();
+        let _asis = if matches!(target, ExchangeTarget::AsIs(_)) {
+            Some(
+                self.admission
+                    .admit()
+                    .ok_or_else(|| failure(network_changed()))?,
+            )
+        } else {
+            None
+        };
+        let observed = async {
+            if speculative {
+                return honk_outbound::runtime::flow_observation::without(attempts).await;
             }
-            ExchangeTarget::AsIs(_) => attempts.await,
+            match target {
+                ExchangeTarget::Named(name) => {
+                    crate::observe::flows::dns::exchange_scope(wire, name, attempts).await
+                }
+                ExchangeTarget::AsIs(_) => attempts.await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = reset.changed() => Err(failure(network_changed())),
+            response = observed => response,
         }
     }
 

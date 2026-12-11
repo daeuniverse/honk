@@ -464,7 +464,13 @@ pub(super) async fn prepare(plan: Plan) -> Result<PreparedPlan, ApiError> {
                 json!({"check":"port"}),
             ));
         }
-        let ips = resolve_destination(&context.dns, &mut resolved, host).await?;
+        let ips = resolve_destination(
+            &context.dns,
+            &mut resolved,
+            host,
+            context.spec.kind == Kind::TcpConnect,
+        )
+        .await?;
         let addr = ips
             .iter()
             .copied()
@@ -554,6 +560,7 @@ async fn resolve_destination<'a>(
     dns: &PinnedNameResolver,
     resolved: &'a mut ResolvedHosts,
     host: &str,
+    alias_first: bool,
 ) -> Result<&'a [IpAddr], ApiError> {
     if !resolved.ordinary.contains_key(host) {
         let addresses = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
@@ -561,7 +568,7 @@ async fn resolve_destination<'a>(
         } else {
             resolution_result(
                 host,
-                dns.resolve_node_server(host).await,
+                dns.resolve_node_server(host, alias_first).await,
                 "Resolving the probe destination was refused locally",
             )?
         };

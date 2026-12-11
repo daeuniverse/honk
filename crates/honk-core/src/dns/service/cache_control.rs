@@ -2,6 +2,7 @@ use super::DnsService;
 use crate::dns::persist::{DnsCachePersister, PersistInvalidation, question_matches};
 use honk_dns::cache::{CacheKey, DnsCacheService, PublicationEpoch};
 use std::cell::Cell;
+use std::sync::{Arc, Weak};
 
 #[derive(Debug, Clone)]
 pub(crate) enum CacheInvalidation<'a> {
@@ -34,11 +35,23 @@ pub(crate) struct CacheControl {
     persister: parking_lot::Mutex<Option<DnsCachePersister>>,
 }
 
-struct Fence<'a>(&'a DnsCacheService, PublicationEpoch);
+pub(crate) struct Fence(Weak<DnsCacheService>, PublicationEpoch);
 
-impl Drop for Fence<'_> {
+impl Fence {
+    pub(crate) fn new(cache: &Arc<DnsCacheService>, epoch: PublicationEpoch) -> Arc<Self> {
+        Arc::new(Self(Arc::downgrade(cache), epoch))
+    }
+
+    pub(crate) fn acknowledge(&self) {
+        if let Some(cache) = self.0.upgrade() {
+            cache.acknowledge(self.1);
+        }
+    }
+}
+
+impl Drop for Fence {
     fn drop(&mut self) {
-        self.0.acknowledge(self.1);
+        self.acknowledge();
     }
 }
 
@@ -85,9 +98,10 @@ impl DnsService {
                 deleted += usize::from(hit);
                 hit
             },
-            |_| {
+            |epoch| {
                 pending = reserved.map(|r| {
-                    r.send(match &selection {
+                    let fence = Fence::new(&cache, epoch);
+                    let selection = match &selection {
                         CacheInvalidation::All => PersistInvalidation::All,
                         CacheInvalidation::Name { name, types } => PersistInvalidation::Name {
                             name: name.clone(),
@@ -96,13 +110,16 @@ impl DnsService {
                         CacheInvalidation::Id(_) => {
                             PersistInvalidation::Keys(exact.take().into_iter().collect())
                         }
-                    })
+                    };
+                    (fence.clone(), r.send(selection, Some(fence)))
                 });
             },
         );
-        let _fence = Fence(&cache, epoch);
-        if let Some(p) = pending {
-            p.complete().await?;
+        if let Some((caller_fence, done)) = pending {
+            drop(caller_fence);
+            done.await?;
+        } else {
+            cache.acknowledge(epoch);
         }
         Ok(CacheMutation {
             deleted,

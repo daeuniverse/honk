@@ -260,7 +260,10 @@ async fn receive_task_last_arc_releases_blocked_creator() {
             .unwrap()
             .with_socket_budget(budget.clone()),
         );
-        let a_pool = pool.udp_pool(&pool.entries["a"], a_address).await.unwrap();
+        let a_pool = pool
+            .select_udp_pool(&pool.entries["a"], a_address, &[], false)
+            .await
+            .unwrap();
 
         let (start_tx, start_rx) = tokio::sync::oneshot::channel();
         let mut a_query = Box::pin({

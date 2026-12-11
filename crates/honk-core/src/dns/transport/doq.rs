@@ -236,8 +236,8 @@ impl DoqClient {
             .await;
     }
 
-    pub(crate) fn stop_builder(&self, idle: bool) -> Option<super::Teardown> {
-        let timeout = self.dial.query_timeout;
+    pub(crate) fn stop_builder(&self, idle: bool, grace: Duration) -> Option<super::Teardown> {
+        let timeout = grace.min(self.dial.query_timeout);
         self.connection
             .stop_build(idle, move |connection| connection.close(timeout))
     }
@@ -251,8 +251,8 @@ impl DoqClient {
         self.quic_ep.has_failed()
     }
 
-    pub(crate) async fn close(&self) {
-        let timeout = self.dial.query_timeout;
+    pub(crate) async fn close(&self, grace: Duration) {
+        let timeout = grace.min(self.dial.query_timeout);
         self.connection
             .close(move |connection| connection.close(timeout))
             .await;
@@ -343,7 +343,7 @@ mod tests {
             assert!(super::super::is_valid_response(&query, &response));
             assert_eq!(client.connection.init_count(), 2);
             assert_eq!(budget.available_sockets(), 0);
-            client.close().await;
+            client.close(Duration::MAX).await;
             server.await.unwrap();
             drop(
                 budget
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(runtime_dials.load(Ordering::SeqCst), 1);
         assert_eq!(active.load(Ordering::SeqCst), 1);
 
-        client.close().await;
+        client.close(Duration::MAX).await;
         assert_eq!(active.load(Ordering::SeqCst), 0);
         tokio::time::timeout(Duration::from_secs(2), server)
             .await

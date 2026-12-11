@@ -5,6 +5,77 @@ use tokio::sync::oneshot;
 use super::*;
 
 #[tokio::test]
+async fn database_backoff_survives_stale_commands_and_recovers_on_delete() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let db = test_db(&dir);
+    let writer = DnsCachePersister::spawn(db.clone());
+    writer.flush().await.unwrap();
+    let (keep, wire, _) = fixture(IngressProfile::Internal, "first");
+    let (remove, _, _) = fixture(IngressProfile::Internal, "second");
+    db.set_query_only_for_test(true);
+    enqueue(&writer, keep.clone(), wire.into(), unix_now() + 300);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let count = writer.counters();
+    assert!(
+        (1..=3).contains(&count.write_attempts),
+        "writer did not back off: {count:?}"
+    );
+    assert_eq!(count.pending, 1);
+    for _ in 0..9 {
+        assert!(matches!(
+            writer
+                .reserve_invalidation()
+                .await
+                .unwrap()
+                .send(PersistInvalidation::Keys(vec![remove.clone()]), None)
+                .await,
+            Err(PersistControlError::Database(_))
+        ));
+    }
+    db.set_query_only_for_test(false);
+    for selection in [
+        PersistInvalidation::All,
+        PersistInvalidation::Keys(vec![remove.clone()]),
+    ] {
+        let flush = matches!(selection, PersistInvalidation::All);
+        let (ack, result) = oneshot::channel();
+        writer.counters.queued.fetch_add(1, Ordering::Relaxed);
+        writer
+            .tx
+            .send(Command::Invalidate {
+                epoch: 0,
+                selection,
+                fence: None,
+                ack,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.await.unwrap().is_ok(), flush);
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        db.load_dns().unwrap().is_empty(),
+        "stale epoch reset the retry deadline"
+    );
+    writer
+        .reserve_invalidation()
+        .await
+        .unwrap()
+        .send(PersistInvalidation::Keys(vec![remove]), None)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_millis(300), async {
+        while db.load_dns().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("successful invalidation did not reset retry deadline");
+    assert_eq!(db.load_dns().unwrap()[0].0, codec::key_suffix(&keep));
+    writer.shutdown().await.unwrap();
+}
+#[tokio::test]
 async fn bounded_queue_drops_only_persistence_work_when_saturated() {
     let before = crate::stats::dns_snapshot();
     let dir = tempfile::tempdir().expect("tempdir");
@@ -71,7 +142,12 @@ async fn new_epoch_put_queued_before_flush_command_survives_barrier() {
     persister.counters.queued.fetch_add(1, Ordering::Relaxed);
     persister
         .tx
-        .send(Command::Flush { epoch, ack })
+        .send(Command::Invalidate {
+            epoch,
+            selection: PersistInvalidation::All,
+            fence: None,
+            ack,
+        })
         .await
         .expect("flush command");
     receive.await.expect("flush ack").expect("flush succeeds");
@@ -190,7 +266,9 @@ async fn out_of_order_flush_epochs_never_regress_or_strand_new_put() {
     persister.counters.queued.fetch_add(1, Ordering::Relaxed);
     persister
         .tx
-        .send(Command::Flush {
+        .send(Command::Invalidate {
+            selection: PersistInvalidation::All,
+            fence: None,
             epoch: 2,
             ack: strong_ack,
         })
@@ -206,7 +284,9 @@ async fn out_of_order_flush_epochs_never_regress_or_strand_new_put() {
     persister.counters.queued.fetch_add(1, Ordering::Relaxed);
     persister
         .tx
-        .send(Command::Flush {
+        .send(Command::Invalidate {
+            selection: PersistInvalidation::All,
+            fence: None,
             epoch: 1,
             ack: stale_ack,
         })

@@ -636,6 +636,56 @@ async fn observe_bootstrap<T>(
 }
 
 #[tokio::test]
+async fn tcp_connect_selects_the_physical_alias_over_the_node_claim() {
+    let name = format!("{TEST_PREFIX}::tcp_connect_selects_the_physical_alias_over_the_node_claim");
+    if crate::test_support::run_exact_in_child("HONK_TCP_ALIAS_AUTHORITY", &name) {
+        return;
+    }
+    let listener = TcpListener::bind((CAPTURED, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (config, node, _) = split_config(ENTRY, port, DOWNLOAD, port);
+    let (mut state, control) = state_with_control(config).await;
+    let dns = honk_config::parser::parse_dae_config("dns {\n routing {\n request {\n subtag(Original) -> original\n subtag(Target) -> target\n fallback: ordinary\n }\n }\n}\n").unwrap().dns;
+    let seen = install_alias_dns(
+        &mut state,
+        dns,
+        "full:entry.chain.test destination.test\n",
+        &[(ENTRY, "Original"), ("destination.test", "Target")],
+    );
+    let input = request(
+        json!({"type":"node", "node_id":node.to_string()}),
+        "tcp_connect",
+        json!(["tcp"]),
+        "ipv4",
+    );
+    let mut plan = prepare(
+        capture(&state, serde_json::from_value(input).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        plan.attempts[0].addr,
+        listener.local_addr().unwrap(),
+        "TCP connect ignored the physical hosts alias"
+    );
+    assert_eq!(
+        *seen.0.lock(),
+        [("target".to_owned(), "destination.test".to_owned(), 1)]
+    );
+    let (_stop, cancel) = watch::channel(false);
+    let (result, peer) = tokio::join!(
+        execute(&state, &mut plan, Instant::now() + TIMEOUT, cancel),
+        tokio::time::timeout(TIMEOUT, listener.accept())
+    );
+    result.unwrap();
+    drop(peer.unwrap().unwrap());
+    drop(plan);
+    state.dns.provider().unwrap().shutdown().await;
+    control.dns_service().provider().unwrap().shutdown().await;
+}
+#[tokio::test]
 async fn physical_aliases_pin_captured_target_upstreams_independently_of_the_check_url() {
     use honk_outbound::bootstrap::{BootstrapResolver, set_global};
     use tokio::net::UdpSocket;

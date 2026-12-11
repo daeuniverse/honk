@@ -7,7 +7,6 @@ pub(super) mod admission {
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum PoolState {
         Open,
-        #[cfg(feature = "socket-protect")]
         Resetting,
         Closing,
         Closed,
@@ -23,6 +22,7 @@ pub(super) mod admission {
         pub(in crate::dns) builder_failed: std::sync::atomic::AtomicBool,
         state: Mutex<AdmissionState>,
         changed: Notify,
+        reset: tokio::sync::watch::Sender<u64>,
     }
 
     pub(in crate::dns) struct AdmissionPermit<G: std::ops::Deref<Target = AdmissionGate>> {
@@ -43,6 +43,7 @@ pub(super) mod admission {
                     in_flight: 0,
                     close_owner: false,
                 }),
+                reset: tokio::sync::watch::Sender::new(0),
                 changed: Notify::new(),
             }
         }
@@ -57,6 +58,14 @@ pub(super) mod admission {
             self.permit(self.clone())
         }
 
+        pub(super) fn subscribe_reset(&self) -> tokio::sync::watch::Receiver<u64> {
+            let state = self.state.lock();
+            let mut reset = self.reset.subscribe();
+            if state.phase == PoolState::Resetting {
+                reset.mark_changed();
+            }
+            reset
+        }
         pub(super) fn is_open(&self) -> bool {
             self.state.lock().phase == PoolState::Open
         }
@@ -70,44 +79,31 @@ pub(super) mod admission {
             Some(AdmissionPermit { gate })
         }
 
-        pub(super) async fn acquire_close(&self) -> Option<ClosePermit<'_>> {
-            self.acquire(true).await
-        }
-
-        #[cfg(feature = "socket-protect")]
-        pub(super) async fn acquire_reset(&self) -> Option<ClosePermit<'_>> {
-            self.acquire(false).await
-        }
-
-        async fn acquire(&self, closing: bool) -> Option<ClosePermit<'_>> {
+        pub(super) async fn acquire(&self, closing: bool) -> Option<ClosePermit<'_>> {
             loop {
                 let changed = self.changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
                 {
                     let mut state = self.state.lock();
-                    #[cfg(feature = "socket-protect")]
                     if !closing && state.phase == PoolState::Closing {
                         return None;
                     }
-                    #[cfg(feature = "socket-protect")]
                     if state.phase == PoolState::Resetting && closing {
                         state.phase = PoolState::Closing;
                     }
                     match state.phase {
                         PoolState::Open => {
-                            #[cfg(feature = "socket-protect")]
                             let phase = if closing {
                                 PoolState::Closing
                             } else {
                                 PoolState::Resetting
                             };
-                            #[cfg(not(feature = "socket-protect"))]
-                            let phase = {
-                                let _ = closing;
-                                PoolState::Closing
-                            };
                             state.phase = phase;
+                            if !closing {
+                                self.reset
+                                    .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+                            }
                             state.close_owner = true;
                             return Some(ClosePermit::new(self));
                         }
@@ -115,9 +111,7 @@ pub(super) mod admission {
                             state.close_owner = true;
                             return Some(ClosePermit::new(self));
                         }
-                        #[cfg(feature = "socket-protect")]
-                        PoolState::Resetting => {}
-                        PoolState::Closing => {}
+                        PoolState::Resetting | PoolState::Closing => {}
                         PoolState::Closed => return None,
                     };
                 }
@@ -126,19 +120,11 @@ pub(super) mod admission {
         }
 
         pub(super) async fn wait_for_idle(&self) {
-            self.wait_until(|state| state.in_flight == 0).await;
-        }
-
-        async fn wait_until(&self, condition: impl Fn(&AdmissionState) -> bool) {
             loop {
                 let changed = self.changed.notified();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
-                let ready = {
-                    let state = self.state.lock();
-                    condition(&state)
-                };
-                if ready {
+                if self.state.lock().in_flight == 0 {
                     return;
                 }
                 changed.await;
@@ -169,7 +155,6 @@ pub(super) mod admission {
             }
             {
                 let mut state = self.gate.state.lock();
-                #[cfg(feature = "socket-protect")]
                 if state.phase == PoolState::Resetting {
                     state.phase = PoolState::Open;
                 }
@@ -179,24 +164,24 @@ pub(super) mod admission {
         }
     }
 
-    #[cfg(all(test, feature = "socket-protect"))]
+    #[cfg(test)]
     #[tokio::test]
     async fn cancelled_reset_readmits_but_terminal_close_never_does() {
         let gate = std::sync::Arc::new(AdmissionGate::new());
         let query = gate.admit().unwrap();
-        let reset = gate.acquire_reset().await.unwrap();
+        let reset = gate.acquire(false).await.unwrap();
         assert!(gate.admit().is_none());
         drop(reset);
         assert!(gate.admit().is_some());
-        let reset = gate.acquire_reset().await.unwrap();
-        let mut closing = Box::pin(gate.acquire_close());
+        let reset = gate.acquire(false).await.unwrap();
+        let mut closing = Box::pin(gate.acquire(true));
         assert!(futures::poll!(&mut closing).is_pending());
         drop(reset);
         assert!(gate.admit().is_none());
         drop(closing.await.unwrap());
         assert!(gate.admit().is_none());
         drop(query);
-        gate.acquire_close().await.unwrap().complete();
+        gate.acquire(true).await.unwrap().complete();
         assert!(gate.admit().is_none());
     }
 

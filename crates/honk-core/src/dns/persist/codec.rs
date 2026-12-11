@@ -198,9 +198,7 @@ pub(super) fn decode(
     }
     let template = ResponseTemplate::validate(&q, bytes).map_err(|_| DecodeError::Corrupt)?;
     let rcode = honk_dns::response::response_rcode(bytes).map_err(|_| DecodeError::Corrupt)?;
-    if matches!(rcode, 2 | 3)
-        || (status == OutcomeStatus::Rejected && (rcode != 0 || bytes[6..8] != [0, 0]))
-    {
+    if rcode != 0 || (status == OutcomeStatus::Rejected && bytes[6..8] != [0, 0]) {
         return Err(DecodeError::Corrupt);
     }
     let remaining = expires

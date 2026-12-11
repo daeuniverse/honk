@@ -92,8 +92,10 @@ pub(super) async fn close_idle_pool<S>(
         IdlePoolState::Open => *lifecycle = IdlePoolState::Closed,
     }
     let streams = std::mem::take(&mut *idle.lock());
-    for mut stream in streams {
-        let _ = tokio::time::timeout(timeout, stream.io.shutdown()).await;
+    if !timeout.is_zero() {
+        for mut stream in streams {
+            let _ = tokio::time::timeout(timeout, stream.io.shutdown()).await;
+        }
     }
 }
 
@@ -182,8 +184,13 @@ impl<D: StreamDialect> StreamPool<D> {
         self.idle.lock().is_empty()
     }
 
-    pub(crate) async fn close(&self) {
-        close_idle_pool(&self.lifecycle, &self.idle, self.dial.query_timeout).await;
+    pub(crate) async fn close(&self, grace: Duration) {
+        close_idle_pool(
+            &self.lifecycle,
+            &self.idle,
+            grace.min(self.dial.query_timeout),
+        )
+        .await;
     }
 }
 
@@ -339,7 +346,7 @@ mod tests {
         );
         assert_eq!(budget.available_sockets(), 0);
 
-        pool.close().await;
+        pool.close(Duration::MAX).await;
         assert_eq!(
             budget.available_sockets(),
             1,
@@ -354,7 +361,7 @@ mod tests {
         let response = cold_pool.exchange(&query, None).await.unwrap();
         assert!(super::super::is_valid_response(&query, &response));
         assert_eq!(budget.available_sockets(), 0);
-        cold_pool.close().await;
+        cold_pool.close(Duration::MAX).await;
         assert_eq!(budget.available_sockets(), 1);
         tokio::time::timeout(Duration::from_secs(2), cold_server)
             .await
@@ -422,7 +429,7 @@ mod tests {
         );
         assert_eq!(budget.available_proxy_streams(), 0);
 
-        pool.close().await;
+        pool.close(Duration::MAX).await;
         assert_eq!(budget.available_proxy_streams(), 1);
         tokio::time::timeout(Duration::from_secs(2), first_server)
             .await
@@ -433,7 +440,7 @@ mod tests {
         let response = cold_pool.exchange(&query, None).await.unwrap();
         assert!(super::super::is_valid_response(&query, &response));
         assert_eq!(budget.available_proxy_streams(), 0);
-        cold_pool.close().await;
+        cold_pool.close(Duration::MAX).await;
         assert_eq!(budget.available_proxy_streams(), 1);
         assert_eq!(budget.available_sockets(), 1);
         tokio::time::timeout(Duration::from_secs(2), cold_server)

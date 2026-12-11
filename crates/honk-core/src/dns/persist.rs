@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::dns::service::cache_control::Fence;
 use crate::state::cache::CacheDb;
 use honk_dns::cache::{
     CacheKey, CachedEntry, DnsCacheService, PositivePublication, PublicationEpoch,
@@ -111,13 +112,10 @@ struct Put {
 
 enum Command {
     Put(Put),
-    Flush {
-        epoch: u64,
-        ack: oneshot::Sender<Result<(), PersistControlError>>,
-    },
     Invalidate {
         epoch: u64,
         selection: PersistInvalidation,
+        fence: Option<Arc<Fence>>,
         ack: oneshot::Sender<Result<(), PersistControlError>>,
     },
     Restore {
@@ -154,69 +152,50 @@ pub(crate) struct ReservedInvalidation<'a> {
     persister: &'a DnsCachePersister,
 }
 
-pub(crate) struct PendingInvalidation {
-    receive: oneshot::Receiver<Result<(), PersistControlError>>,
-    #[cfg(test)]
-    gate: Option<FlushGate>,
-}
-
-impl ReservedInvalidation<'_> {
-    pub(crate) fn send(self, selection: PersistInvalidation) -> PendingInvalidation {
-        let epoch = self
-            .persister
+impl<'a> ReservedInvalidation<'a> {
+    pub(crate) fn send(
+        self,
+        selection: PersistInvalidation,
+        fence: Option<Arc<Fence>>,
+    ) -> impl Future<Output = Result<(), PersistControlError>> + use<'a> {
+        let writer = self.persister;
+        let epoch = writer
             .epoch
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |epoch| {
                 epoch.checked_add(1)
             })
             .expect("DNS persistence epoch exhausted")
             + 1;
-        let (ack, receive) = oneshot::channel();
-        let command = match selection {
-            PersistInvalidation::All => Command::Flush { epoch, ack },
-            selection => Command::Invalidate {
-                epoch,
-                selection,
-                ack,
-            },
-        };
-        self.persister
-            .counters
-            .queued
-            .fetch_add(1, Ordering::Relaxed);
-        self.permit.send(command);
-        PendingInvalidation {
-            receive,
-            #[cfg(test)]
-            gate: self
-                .persister
-                .flush_gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take(),
+        let (ack, mut receive) = oneshot::channel();
+        writer.counters.queued.fetch_add(1, Ordering::Relaxed);
+        let resume = fence.as_ref().map(Arc::downgrade);
+        self.permit.send(Command::Invalidate {
+            epoch,
+            selection,
+            fence,
+            ack,
+        });
+        async move {
+            let result = if writer.tx.is_closed() {
+                receive.try_recv().unwrap_or_else(|error| {
+                    Err(match error {
+                        oneshot::error::TryRecvError::Empty => PersistControlError::Closed,
+                        oneshot::error::TryRecvError::Closed => PersistControlError::AckDropped,
+                    })
+                })
+            } else {
+                receive
+                    .await
+                    .unwrap_or(Err(PersistControlError::AckDropped))
+            };
+            if let Err(error) = &result {
+                if let Some(fence) = resume.and_then(|weak| weak.upgrade()) {
+                    fence.acknowledge();
+                }
+                record_flush_failure(error);
+            }
+            result
         }
-    }
-}
-
-impl PendingInvalidation {
-    pub(crate) async fn complete(self) -> Result<(), PersistControlError> {
-        #[cfg(test)]
-        if let Some(gate) = self.gate {
-            gate.entered.notify_one();
-            gate.release
-                .acquire()
-                .await
-                .unwrap_or_else(|_| unreachable!("test flush gate remains open"))
-                .forget();
-        }
-        let result = self
-            .receive
-            .await
-            .map_err(|_| PersistControlError::AckDropped)
-            .and_then(std::convert::identity);
-        if let Err(error) = &result {
-            record_flush_failure(error);
-        }
-        result
     }
 }
 
@@ -226,14 +205,6 @@ pub struct DnsCachePersister {
     epoch: Arc<AtomicU64>,
     counters: Arc<CounterSet>,
     worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
-    #[cfg(test)]
-    flush_gate: Arc<Mutex<Option<FlushGate>>>,
-}
-
-#[cfg(test)]
-struct FlushGate {
-    entered: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for DnsCachePersister {
@@ -268,15 +239,13 @@ impl DnsCachePersister {
         let worker_counters = Arc::clone(&counters);
         let handle = std::thread::Builder::new()
             .name("honk-dns-persist".to_string())
-            .spawn(move || worker::run(db, rx, worker_counters))
+            .spawn(move || worker::run(&db, rx, &worker_counters))
             .ok();
         Self {
             tx,
             epoch: Arc::new(AtomicU64::new(0)),
             counters,
             worker: Arc::new(Mutex::new(handle)),
-            #[cfg(test)]
-            flush_gate: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -348,8 +317,7 @@ impl DnsCachePersister {
     pub async fn flush(&self) -> Result<(), PersistControlError> {
         self.reserve_invalidation()
             .await?
-            .send(PersistInvalidation::All)
-            .complete()
+            .send(PersistInvalidation::All, None)
             .await
     }
 
@@ -365,25 +333,6 @@ impl DnsCachePersister {
             permit,
             persister: self,
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn gate_next_flush(
-        &self,
-    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>) {
-        let gate = (
-            Arc::new(tokio::sync::Notify::new()),
-            Arc::new(tokio::sync::Semaphore::new(0)),
-        );
-        let stored = FlushGate {
-            entered: Arc::clone(&gate.0),
-            release: Arc::clone(&gate.1),
-        };
-        *self
-            .flush_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stored);
-        gate
     }
 
     pub async fn shutdown(&self) -> Result<(), PersistControlError> {

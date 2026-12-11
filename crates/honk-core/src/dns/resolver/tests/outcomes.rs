@@ -548,7 +548,7 @@ async fn node_host_lookup_uses_its_subtag_upstream_without_response_requery_or_c
     {
         assert_eq!(
             pinned
-                .resolve_node_server("node.private.example")
+                .resolve_node_server("node.private.example", false)
                 .await
                 .unwrap()
                 .len(),
@@ -635,4 +635,38 @@ async fn claimed_node_host_keeps_both_families_under_a_prefer_strategy() {
         "{addresses:?}"
     );
     assert_eq!(pool.counts(), [1, 1]);
+}
+#[tokio::test]
+async fn node_alias_addresses_follow_the_configured_family_order() {
+    use std::net::IpAddr;
+    let v4: IpAddr = "192.0.2.1".parse().unwrap();
+    let v6: IpAddr = "2001:db8::1".parse().unwrap();
+    for (strategy, input, want) in [
+        (DnsStrategy::Ipv4Only, [v6, v4], vec![v4]),
+        (DnsStrategy::PreferIpv6, [v4, v6], vec![v6, v4]),
+    ] {
+        let hosts = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            hosts.path(),
+            format!(
+                "full:entry.test target.test\nfull:target.test {} {}\n",
+                input[0], input[1]
+            ),
+        )
+        .unwrap();
+        let dns = honk_config::dns::DnsConfig {
+            strategy,
+            hosts: vec![hosts.path().to_str().unwrap().to_owned()],
+            ..Default::default()
+        };
+        let service = DnsService::standalone(crate::dns::DnsResources::for_config(&dns).unwrap());
+        assert_eq!(
+            service
+                .resolve_node_host("entry.test")
+                .await
+                .unwrap()
+                .unwrap(),
+            want
+        );
+    }
 }

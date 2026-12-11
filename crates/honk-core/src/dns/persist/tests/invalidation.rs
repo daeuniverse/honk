@@ -95,28 +95,11 @@ async fn overlapping_mutations_and_cancelled_waiters_keep_publication_and_actor_
         .lookup(&second, tokio::time::Instant::now())
         .and_then(|(a, _)| a.fresh.revision.map(|r| cache.entry_id(r)))
         .unwrap();
-    let (first_entered, _first_release) = persister.gate_next_flush();
-    let first_task = {
-        let service = service.clone();
-        tokio::spawn(async move {
-            service
-                .invalidate_cache(CacheInvalidation::Id(&first_id))
-                .await
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(2), first_entered.notified())
-        .await
-        .unwrap();
-    let (second_entered, second_release) = persister.gate_next_flush();
-    let second_task = {
-        let service = service.clone();
-        tokio::spawn(async move {
-            service
-                .invalidate_cache(CacheInvalidation::Id(&second_id))
-                .await
-        })
-    };
-    tokio::task::yield_now().await;
+    let blocked = db.lock_for_test();
+    let mut first_wait = Box::pin(service.invalidate_cache(CacheInvalidation::Id(&first_id)));
+    let mut second_wait = Box::pin(service.invalidate_cache(CacheInvalidation::Id(&second_id)));
+    assert!(futures::poll!(&mut first_wait).is_pending());
+    assert!(futures::poll!(&mut second_wait).is_pending());
     assert!(
         cache
             .lookup(&second, tokio::time::Instant::now())
@@ -125,14 +108,11 @@ async fn overlapping_mutations_and_cancelled_waiters_keep_publication_and_actor_
     );
     let during = cache.epoch();
     assert!(publication(&cache, during, &first, &response, 300).is_none());
-    first_task.abort();
-    assert!(first_task.await.unwrap_err().is_cancelled());
-    tokio::time::timeout(Duration::from_secs(2), second_entered.notified())
-        .await
-        .unwrap();
+    drop(first_wait);
+    assert!(futures::poll!(&mut second_wait).is_pending());
     assert!(publication(&cache, cache.epoch(), &first, &response, 300).is_none());
-    second_release.add_permits(1);
-    assert_eq!(second_task.await.unwrap().unwrap().deleted, 1);
+    drop(blocked);
+    assert_eq!(second_wait.await.unwrap().deleted, 1);
     assert!(publication(&cache, old_epoch, &first, &response, 300).is_none());
     assert!(publication(&cache, during, &first, &response, 300).is_none());
     assert!(publication(&cache, cache.epoch(), &first, &response, 300).is_some());
@@ -181,4 +161,60 @@ async fn invalidation_reports_database_failure_and_does_not_publish_old_work() {
         .unwrap();
     assert!(db.load_dns().unwrap().is_empty());
     persister.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_invalidation_stays_fenced_until_database_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = test_db(&dir);
+    let writer = DnsCachePersister::spawn(db.clone());
+    let service = crate::dns::DnsService::standalone(
+        crate::dns::DnsResources::for_config(&config(600)).unwrap(),
+    );
+    service.set_persister(Some(writer.clone()));
+    let cache = service.cache();
+    let (key, wire, _) = fixture(IngressProfile::Internal, "first");
+    let encoded = codec::encode(&row(key.clone(), wire.clone().into(), unix_now() + 300));
+    db.write_dns(vec![(encoded.suffix, unix_now() + 300, encoded.bytes)])
+        .unwrap();
+    let lock = db.lock_for_test();
+    let mut request = Box::pin(service.invalidate_cache(CacheInvalidation::All));
+    assert!(futures::poll!(&mut request).is_pending());
+    drop(request);
+    assert!(
+        publication(&cache, cache.epoch(), &key, &wire, 300).is_none(),
+        "cancelled waiter reopened publication before deletion"
+    );
+    drop(lock);
+    writer.shutdown().await.unwrap();
+    assert!(db.load_dns().unwrap().is_empty());
+    assert!(publication(&cache, cache.epoch(), &key, &wire, 300).is_some());
+}
+
+#[tokio::test]
+async fn reserved_invalidation_after_shutdown_reopens_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = DnsCachePersister::spawn(test_db(&dir));
+    let permit = writer.reserve_invalidation().await.unwrap();
+    writer.shutdown().await.unwrap();
+    let cache = fresh_cache(8);
+    let mut command = None;
+    cache.invalidate(
+        |_| true,
+        |epoch| {
+            let fence = Fence::new(&cache, epoch);
+            let done = permit.send(PersistInvalidation::All, Some(fence.clone()));
+            command = Some((fence, done));
+        },
+    );
+    let (caller, done) = command.unwrap();
+    drop(caller);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), done)
+            .await
+            .unwrap(),
+        Err(PersistControlError::Closed)
+    );
+    let (key, wire, _) = fixture(IngressProfile::Internal, "first");
+    assert!(publication(&cache, cache.epoch(), &key, &wire, 300).is_some());
 }

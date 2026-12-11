@@ -37,8 +37,6 @@ enum NameResolutionError {
 struct FamilyResponses<T = Vec<u8>> {
     ipv4: Option<anyhow::Result<T>>,
     ipv6: Option<anyhow::Result<T>>,
-    ipv4_eligible: bool,
-    ipv6_eligible: bool,
 }
 
 impl<T> FamilyResponses<T> {
@@ -163,8 +161,8 @@ impl DnsService {
             let responses = resolve_with_resources(self, &mut operation, &resources, &domain, None)
                 .await?
                 .fail_on_packet_rejection()?;
-            let ipv4_eligible = responses.ipv4_eligible;
-            let ipv6_eligible = responses.ipv6_eligible;
+            let ipv4_eligible = responses.ipv4.is_some();
+            let ipv6_eligible = responses.ipv6.is_some();
             let mut resolved = resolved_from_responses(responses);
             if resolved.ipv4.is_empty() && resolved.ipv6.is_empty() {
                 let addresses =
@@ -273,7 +271,7 @@ impl DnsService {
                     let resolver = lease
                         .as_ref()
                         .map_or_else(bootstrap::global, |lease| lease.runtime().bootstrap);
-                    Box::pin(resolve_alias(&resources, alias, resolver, claimed))
+                    Box::pin(resolve_alias(&resources, &domain, alias, resolver, claimed))
                         .await
                         .map(Some)
                 }
@@ -332,17 +330,40 @@ fn node_host_claim<'f>(resources: &'f DnsResources, domain: &str) -> Option<Node
 
 async fn resolve_alias(
     resources: &DnsResources,
+    domain: &str,
     alias: NodeHostAlias,
     bootstrap: Option<BootstrapResolver>,
     claimed: impl AsyncFnOnce(&str, Option<&[String]>) -> anyhow::Result<Vec<IpAddr>>,
 ) -> anyhow::Result<Vec<IpAddr>> {
-    match alias {
-        NodeHostAlias::Addresses(addresses) => Ok(addresses),
+    let addresses = match alias {
+        NodeHostAlias::Addresses(addresses) => addresses,
         NodeHostAlias::Name(target) => match resources.claimed(&target) {
-            Some(upstream) => claimed(&target, upstream).await,
-            None => resolve_bootstrap(bootstrap, &target).await,
+            Some(upstream) => return claimed(&target, upstream).await,
+            None => resolve_bootstrap(bootstrap, &target).await?,
         },
+    };
+    apply_strategy(&resources.strategy, domain, addresses)
+}
+
+pub(super) fn apply_strategy(
+    strategy: &DnsStrategy,
+    domain: &str,
+    mut addresses: Vec<IpAddr>,
+) -> anyhow::Result<Vec<IpAddr>> {
+    match strategy {
+        DnsStrategy::Ipv4Only => addresses.retain(IpAddr::is_ipv4),
+        DnsStrategy::Ipv6Only => addresses.retain(IpAddr::is_ipv6),
+        DnsStrategy::PreferIpv4 => addresses.sort_by_key(IpAddr::is_ipv6),
+        DnsStrategy::PreferIpv6 => addresses.sort_by_key(IpAddr::is_ipv4),
+        DnsStrategy::Both => {}
     }
+    if addresses.is_empty() {
+        return Err(NameResolutionError::NoAddresses {
+            domain: domain.to_owned(),
+        }
+        .into());
+    }
+    Ok(addresses)
 }
 
 async fn resolve_bootstrap(
@@ -396,34 +417,24 @@ async fn exchange_families(
     domain: &str,
     metadata: Option<(DnsRequestMeta, SocketAddr)>,
 ) -> FamilyResponses {
-    let ipv4_query = build_dns_query(domain, 1);
-    let ipv6_query = build_dns_query(domain, 28);
-    match &resources.strategy {
-        DnsStrategy::Both | DnsStrategy::PreferIpv4 | DnsStrategy::PreferIpv6 => {
-            let (ipv4, ipv6) = tokio::join!(
-                resolve_family(service, resources, &ipv4_query, metadata),
-                resolve_family(service, resources, &ipv6_query, metadata),
-            );
-            FamilyResponses {
-                ipv4: Some(ipv4),
-                ipv6: Some(ipv6),
-                ipv4_eligible: true,
-                ipv6_eligible: true,
-            }
+    let family = async |qtype| {
+        resolve_family(
+            service,
+            resources,
+            &build_dns_query(domain, qtype),
+            metadata,
+        )
+        .await
+    };
+    let (ipv4, ipv6) = match resources.strategy {
+        DnsStrategy::Ipv4Only => (Some(family(1).await), None),
+        DnsStrategy::Ipv6Only => (None, Some(family(28).await)),
+        _ => {
+            let (a, aaaa) = tokio::join!(family(1), family(28));
+            (Some(a), Some(aaaa))
         }
-        DnsStrategy::Ipv4Only => FamilyResponses {
-            ipv4: Some(resolve_family(service, resources, &ipv4_query, metadata).await),
-            ipv6: None,
-            ipv4_eligible: true,
-            ipv6_eligible: false,
-        },
-        DnsStrategy::Ipv6Only => FamilyResponses {
-            ipv4: None,
-            ipv6: Some(resolve_family(service, resources, &ipv6_query, metadata).await),
-            ipv4_eligible: false,
-            ipv6_eligible: true,
-        },
-    }
+    };
+    FamilyResponses { ipv4, ipv6 }
 }
 
 fn resolve_family<'a>(

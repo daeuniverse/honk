@@ -209,22 +209,45 @@ impl ControlPlane {
         tokio::sync::MutexGuard<'a, ()>,
         Arc<crate::dns::runtime::Prefixes>,
     )> {
+        use honk_config::dns::DnsClientSubnet;
+        let mode = candidate.dns.client_subnet_mode().ok()?;
         let targets = crate::dns::ecs_probe::targets(&candidate.dns);
-        if targets.is_empty() {
-            candidate.dns.resolved_client_subnet = candidate.dns.effective_client_subnet().ok()?;
-            return Some((serial, Arc::default()));
-        }
         let snapshot = self.published.load();
-        candidate.dns.resolved_client_subnet = snapshot.config.dns.resolved_client_subnet;
-        if effective_config_unchanged(&snapshot.config, candidate) {
-            return Some((serial, self.dns_controller.resources().prefixes.clone()));
-        }
-        drop(serial);
-        let prefixes = discover(&mut candidate.dns).await;
-        let serial = self.reload_lock.lock().await;
-        (Arc::ptr_eq(&snapshot, &self.published.load())
-            && targets == crate::dns::ecs_probe::targets(&candidate.dns))
-        .then_some((serial, prefixes))
+        let old = self.dns_controller.resources().prefixes.clone();
+        let mut serial = serial;
+        let prefixes = if targets.is_subset(&crate::dns::ecs_probe::targets(&snapshot.config.dns)) {
+            if old.keys().all(|t| targets.contains(t)) {
+                old
+            } else {
+                Arc::new(
+                    old.iter()
+                        .filter(|(t, _)| targets.contains(*t))
+                        .map(|(t, n)| (*t, *n))
+                        .collect(),
+                )
+            }
+        } else {
+            drop(serial);
+            let mut found = discover(&mut candidate.dns).await;
+            serial = self.reload_lock.lock().await;
+            if !Arc::ptr_eq(&snapshot, &self.published.load())
+                || targets != crate::dns::ecs_probe::targets(&candidate.dns)
+            {
+                return None;
+            }
+            for (t, n) in old.iter() {
+                if targets.contains(t) && !found.contains_key(t) {
+                    Arc::make_mut(&mut found).insert(*t, *n);
+                }
+            }
+            found
+        };
+        candidate.dns.resolved_client_subnet = match mode {
+            Some(DnsClientSubnet::Auto { target }) => prefixes.get(&target).copied(),
+            Some(DnsClientSubnet::Preset(net)) => Some(net),
+            None => None,
+        };
+        Some((serial, prefixes))
     }
 
     /// Atomically publish a rebuilt router, config, group manager, outbound

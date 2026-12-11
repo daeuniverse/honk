@@ -6,6 +6,99 @@ use super::*;
 use crate::dns::fixtures::TestExchange;
 
 #[tokio::test]
+async fn network_reset_aborts_submitted_queries_and_releases_their_sockets() {
+    use crate::dns::transport::{
+        DnsSocketBudget, read_length_prefixed_into, write_length_prefixed,
+    };
+    use honk_outbound::proxy::{PacketRejection, packet_rejection};
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+    for protocol in [
+        DnsProtocol::Udp,
+        DnsProtocol::Tcp,
+        DnsProtocol::Quic,
+        DnsProtocol::H3,
+    ] {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let is_tcp = protocol == DnsProtocol::Tcp;
+        let quic = matches!(protocol, DnsProtocol::Quic | DnsProtocol::H3);
+        let addr = if is_tcp {
+            tcp.local_addr()
+        } else {
+            udp.local_addr()
+        }
+        .unwrap();
+        let budget = DnsSocketBudget::new(4);
+        let pool = Arc::new(
+            UpstreamPool::new(&[make_upstream("dns", &addr.to_string(), protocol)])
+                .unwrap()
+                .with_socket_budget(budget.clone()),
+        );
+        let start = |id| {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.query("dns", &mock_dns_query(id)).await })
+        };
+        let next = async || {
+            let mut data = Vec::new();
+            if is_tcp {
+                let mut s = tcp.accept().await.unwrap().0;
+                read_length_prefixed_into(&mut s, &mut data, None)
+                    .await
+                    .unwrap();
+                (Some(s), None, data)
+            } else {
+                data.resize(2048, 0);
+                let (n, peer) = udp.recv_from(&mut data).await.unwrap();
+                data.truncate(n);
+                (None, Some(peer), data)
+            }
+        };
+        let request = start(1);
+        let held = tokio::time::timeout(Duration::from_secs(3), next())
+            .await
+            .expect("upstream did not receive the request");
+        let limit = if quic {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(200)
+        };
+        tokio::time::timeout(limit, async {
+            pool.invalidate_for_network_change().await.unwrap();
+            let err = request.await.unwrap().unwrap_err();
+            assert_eq!(
+                packet_rejection(&err),
+                Some(PacketRejection::Cancelled),
+                "{err:#}"
+            );
+        })
+        .await
+        .expect("network reset did not terminate the submitted query");
+        drop(held);
+        assert_eq!(pool.lifecycle_stats().tasks, 0);
+        assert_eq!(budget.available_sockets(), 4);
+        assert!(!pool.tasks_failed());
+        if !quic {
+            assert!(
+                futures::poll!(std::pin::pin!(next())).is_pending(),
+                "old query redialed"
+            );
+            let second = start(2);
+            let (stream, peer, data) = tokio::time::timeout(Duration::from_secs(1), next())
+                .await
+                .unwrap();
+            let response = mock_dns_response(u16::from_be_bytes([data[0], data[1]]));
+            if let Some(mut s) = stream {
+                write_length_prefixed(&mut s, &response).await.unwrap();
+            } else {
+                udp.send_to(&response, peer.unwrap()).await.unwrap();
+            }
+            assert_eq!(second.await.unwrap().unwrap(), mock_dns_response(2));
+        }
+        pool.close().await;
+    }
+}
+#[tokio::test]
 async fn close_fences_builder_registration_for_previously_admitted_query() {
     // Given
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");

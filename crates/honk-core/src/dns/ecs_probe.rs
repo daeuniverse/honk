@@ -159,13 +159,29 @@ async fn first_public_hop(target: Ipv4Addr) -> io::Result<Option<Ipv4Addr>> {
             probe_hop(target, port + 1, ttl),
             probe_hop(target, port + 2, ttl),
         );
-        for reply in [replies.0?, replies.1?, replies.2?].into_iter().flatten() {
-            if let HopReply::Public(address) = reply {
-                return Ok(Some(address));
-            }
+        if let Some(address) = select_hop_reply([replies.0, replies.1, replies.2])? {
+            return Ok(Some(address));
         }
     }
     Ok(None)
+}
+fn select_hop_reply(replies: [io::Result<Option<HopReply>>; 3]) -> io::Result<Option<Ipv4Addr>> {
+    let mut first = None;
+    let mut ok = false;
+    for reply in replies {
+        match reply {
+            Ok(Some(HopReply::Public(address))) => return Ok(Some(address)),
+            Ok(_) => ok = true,
+            Err(error) => {
+                first.get_or_insert(error);
+            }
+        }
+    }
+    if ok {
+        Ok(None)
+    } else {
+        Err(first.expect("three failed probes"))
+    }
 }
 
 async fn probe_socket(target: Ipv4Addr, port: u16) -> io::Result<std::net::UdpSocket> {
@@ -248,6 +264,29 @@ fn is_public_ipv4(address: Ipv4Addr) -> bool {
         || (a == 198 && b == 51 && c == 100)
         || (a == 203 && b == 0 && c == 113)
         || a >= 224)
+}
+#[test]
+fn hop_replies_choose_public_or_the_first_precise_error() {
+    let ip = Ipv4Addr::new(1, 2, 3, 4);
+    let err = || io::Error::from(io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        select_hop_reply([Err(err()), Ok(Some(HopReply::Public(ip))), Ok(None)]).unwrap(),
+        Some(ip)
+    );
+    assert_eq!(
+        select_hop_reply([Err(err()), Ok(Some(HopReply::Other)), Ok(None)]).unwrap(),
+        None
+    );
+    assert_eq!(
+        select_hop_reply([
+            Err(err()),
+            Err(io::Error::other("second")),
+            Err(io::Error::other("third"))
+        ])
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::PermissionDenied
+    );
 }
 #[test]
 fn public_hop_filter_is_conservative() {

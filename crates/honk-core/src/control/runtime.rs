@@ -476,7 +476,7 @@ impl ControlPlane {
                             }
                         }
                     }
-                    None => true,
+                    None => resources.pool.invalidate_for_network_change().await.is_ok(),
                 };
                 #[cfg(feature = "legacy-tc")]
                 if applied {

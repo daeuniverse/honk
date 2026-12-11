@@ -1584,6 +1584,138 @@ pub(in crate::control) fn source_update(content: &str) -> crate::configuration::
 }
 
 #[tokio::test]
+async fn ecs_reload_reuses_subsets_and_fills_only_missing_requested_prefixes() {
+    use ipnet::Ipv4Net;
+    use std::net::Ipv4Addr;
+    let target = |last| Ipv4Addr::new(192, 0, 2, last);
+    let net = |last| Ipv4Net::new(Ipv4Addr::new(10, last, 0, 0), 24).unwrap();
+    let config = |extra: &[u8]| {
+        let mut cfg = changed_routing_config();
+        let rules: String = extra
+            .iter()
+            .map(|i| format!("r{i}: ecs(auto({})) -> default\n", target(*i)))
+            .collect();
+        cfg.dns.resolver =
+            honk_config::parser::parse_dae_config(&format!("dns {{\nresolver {{\n{rules}}}\n}}\n"))
+                .unwrap()
+                .dns
+                .resolver;
+        cfg.dns.client_subnet = format!("auto({})", target(1));
+        cfg.dns.resolved_client_subnet = Some(net(1));
+        cfg
+    };
+    let cp = test_cp().await;
+    let old = Arc::new(
+        [
+            (target(1), net(1)),
+            (target(2), net(2)),
+            (target(3), net(3)),
+        ]
+        .into(),
+    );
+    assert!(
+        cp.apply_resolved_runtime_config_locked(
+            &cp.reload_lock.lock().await,
+            (config(&[2, 3]), old),
+            &DrainTracker::new(),
+            crate::config_diagnostics::DiagnosticUpdate::Preserve,
+            None,
+            None
+        )
+        .await
+        .unwrap()
+        .accepted()
+    );
+    let mut subset = config(&[2]);
+    let (serial, reused) = cp
+        .resolve_ecs(cp.reload_lock.lock().await, &mut subset, async |_| {
+            panic!("subset unexpectedly probed")
+        })
+        .await
+        .unwrap();
+    assert_eq!(*reused, [(target(1), net(1)), (target(2), net(2))].into());
+    let mut expanded = config(&[2, 4]);
+    let (serial, merged) = cp
+        .resolve_ecs(serial, &mut expanded, async |dns| {
+            assert!(cp.reload_lock.try_lock().is_ok());
+            dns.resolved_client_subnet = None;
+            Arc::new([(target(2), net(22)), (target(4), net(4))].into())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        *merged,
+        [
+            (target(1), net(1)),
+            (target(2), net(22)),
+            (target(4), net(4))
+        ]
+        .into()
+    );
+    assert_eq!(expanded.dns.resolved_client_subnet, Some(net(1)));
+    drop(serial);
+    for mut invalid in [subset, expanded] {
+        invalid.dns.client_subnet = "not-a-subnet".into();
+        assert!(
+            cp.resolve_ecs(cp.reload_lock.lock().await, &mut invalid, async |_| panic!(
+                "invalid config probed"
+            ))
+            .await
+            .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn network_command_releases_then_rebuilds_the_udp_socket_without_ecs() {
+    use crate::dns::fixtures::TestExchange;
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = Config::default();
+    config.dns.upstream[0].address = peer.local_addr().unwrap().to_string();
+    config.dns.upstream[0].protocol = honk_config::types::DnsProtocol::Udp;
+    let resources = crate::dns::DnsResources::for_config(&config.dns).unwrap();
+    let pool = resources.pool.clone();
+    let name = config.dns.upstream[0].name.clone();
+    let mut cp = ControlPlane::new_with_dns(
+        config,
+        Box::new(MockEbpfBackend::new()),
+        Router::new(&[], "direct").unwrap(),
+        Arc::new(ProxyRegistry::default_resolver().unwrap()),
+        resources,
+    )
+    .unwrap();
+    let wire = honk_dns::wire::build_dns_query("reset.test", 1);
+    let roundtrip = async || {
+        let serve = async {
+            let mut data = [0; 512];
+            let (n, from) = peer.recv_from(&mut data).await.unwrap();
+            data[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+            peer.send_to(&data[..n], from).await.unwrap();
+            from
+        };
+        let (reply, from) = tokio::join!(pool.query(&name, &wire), serve);
+        assert!(reply.is_ok());
+        from
+    };
+    let old = roundtrip().await;
+    assert!(
+        cp.dispatch_control_command(
+            ControlCommand::NetworkChanged,
+            &DrainTracker::new(),
+            &mut crate::subscription::SubscriptionAuthorizations::new(&[]).unwrap()
+        )
+        .await
+    );
+    assert_eq!(
+        pool.lifecycle_stats().tasks,
+        0,
+        "network change retained the old socket"
+    );
+    let _reserved_old_address = tokio::net::UdpSocket::bind(old).await.unwrap();
+    assert_ne!(old, roundtrip().await);
+    pool.close().await;
+}
+#[tokio::test]
 async fn ecs_probe_unlocks_reload_and_rejects_stale_snapshot() {
     let cp = test_cp().await;
     let mut candidate = changed_routing_config();

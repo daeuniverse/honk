@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::dns::transport::AttemptFeedback;
 use honk_config::types::DnsProtocol;
@@ -50,13 +51,15 @@ impl super::DnsIdleResources {
                     continue;
                 }
                 if pressure
-                    && let Some(teardown) = slot.with_value(|t| t.stop_builder(true)).flatten()
+                    && let Some(teardown) = slot
+                        .with_value(|t| t.stop_builder(true, Duration::MAX))
+                        .flatten()
                 {
                     retiring.teardowns.spawn_on(teardown, &runtime);
                 }
                 let failed = Arc::clone(&self.transport_tasks_failed);
                 if let Some(teardown) = slot.retire_idle(is_empty, move |transport| async move {
-                    transport.close(&failed).await;
+                    transport.close(&failed, Duration::MAX).await;
                 }) {
                     retiring.teardowns.spawn_on(teardown, &runtime);
                 }
@@ -149,11 +152,11 @@ pub(super) enum PooledTransport {
 }
 
 impl PooledTransport {
-    fn stop_builder(&self, idle: bool) -> Option<crate::dns::transport::Teardown> {
+    fn stop_builder(&self, idle: bool, grace: Duration) -> Option<crate::dns::transport::Teardown> {
         match self {
-            Self::Doh(t) => t.stop_builder(idle),
-            Self::Doq(t) => t.stop_builder(idle),
-            Self::Doh3(t) => t.stop_builder(idle),
+            Self::Doh(t) => t.stop_builder(idle, grace),
+            Self::Doq(t) => t.stop_builder(idle, grace),
+            Self::Doh3(t) => t.stop_builder(idle, grace),
             Self::Tcp(_) | Self::Dot(_) => None,
         }
     }
@@ -168,28 +171,18 @@ impl PooledTransport {
         }
     }
 
-    async fn close(&self, failed: &AtomicBool) {
+    async fn close(&self, failed: &AtomicBool, grace: Duration) {
+        match self {
+            Self::Tcp(t) => t.close(grace).await,
+            Self::Dot(t) => t.close(grace).await,
+            Self::Doh(t) => t.close(grace).await,
+            Self::Doq(t) => t.close(grace).await,
+            Self::Doh3(t) => t.close(grace).await,
+        }
         let tasks_failed = match self {
-            Self::Tcp(transport) => {
-                transport.close().await;
-                false
-            }
-            Self::Dot(transport) => {
-                transport.close().await;
-                false
-            }
-            Self::Doh(transport) => {
-                transport.close().await;
-                false
-            }
-            Self::Doq(transport) => {
-                transport.close().await;
-                transport.tasks_failed()
-            }
-            Self::Doh3(transport) => {
-                transport.close().await;
-                transport.tasks_failed()
-            }
+            Self::Doq(t) => t.tasks_failed(),
+            Self::Doh3(t) => t.tasks_failed(),
+            _ => false,
         };
         if tasks_failed {
             failed.store(true, Ordering::Release);
@@ -198,7 +191,7 @@ impl PooledTransport {
 
     pub(super) async fn exchange(
         &self,
-        raw_query: crate::dns::transport::WireQuery<'_>,
+        query: crate::dns::transport::WireQuery<'_>,
         feedback: Option<AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
         retry: bool,
@@ -211,32 +204,13 @@ impl PooledTransport {
             Self::Doh3(_) => ("doh3", "udp"),
         };
         crate::observe::flows::dns::transport(upstream, carrier);
+        let retry = Some(retry);
         match self {
-            Self::Tcp(transport) => {
-                transport
-                    .exchange_routed(raw_query, feedback, route, Some(retry))
-                    .await
-            }
-            Self::Dot(transport) => {
-                transport
-                    .exchange_routed(raw_query, feedback, route, Some(retry))
-                    .await
-            }
-            Self::Doh(transport) => {
-                transport
-                    .exchange_routed(raw_query, feedback, route, Some(retry))
-                    .await
-            }
-            Self::Doq(transport) => {
-                transport
-                    .exchange_routed(raw_query, feedback, route, Some(retry))
-                    .await
-            }
-            Self::Doh3(transport) => {
-                transport
-                    .exchange_routed(raw_query, feedback, route, Some(retry))
-                    .await
-            }
+            Self::Tcp(t) => t.exchange_routed(query, feedback, route, retry).await,
+            Self::Dot(t) => t.exchange_routed(query, feedback, route, retry).await,
+            Self::Doh(t) => t.exchange_routed(query, feedback, route, retry).await,
+            Self::Doq(t) => t.exchange_routed(query, feedback, route, retry).await,
+            Self::Doh3(t) => t.exchange_routed(query, feedback, route, retry).await,
         }
     }
 }
@@ -345,24 +319,24 @@ impl UpstreamPool {
     }
 
     pub async fn close(&self) {
-        let Some(close) = self.admission.acquire_close().await else {
+        let Some(close) = self.admission.acquire(true).await else {
             return;
         };
-        self.drain_network_transports().await;
+        self.drain_network_transports(self.dns_query_timeout).await;
         if let Some(generation) = self.with_generation(Arc::clone) {
             generation.shutdown().await;
         }
         close.complete();
     }
 
-    #[cfg(feature = "socket-protect")]
     pub async fn invalidate_for_network_change(&self) -> anyhow::Result<()> {
         let reset = self
             .admission
-            .acquire_reset()
+            .acquire(false)
             .await
             .ok_or_else(|| anyhow::anyhow!("DNS upstream pool is closing"))?;
-        self.drain_network_transports().await;
+        self.drain_network_transports(Duration::ZERO).await;
+        #[cfg(feature = "socket-protect")]
         if let Some(fork) = self.runtime_generation.get() {
             honk_outbound::runtime::OutboundRuntimeRegistry::invalidate_dns_sessions(fork).await?;
         }
@@ -370,17 +344,17 @@ impl UpstreamPool {
         Ok(())
     }
 
-    async fn drain_network_transports(&self) {
+    async fn drain_network_transports(&self, grace: Duration) {
         // Admission is closed. Previously admitted queries cannot install another builder.
         let mut builders = Vec::new();
         for entry in self.entries.values() {
             for slot in entry.transports.lock().slots.values() {
                 let failed = self.transport_tasks_failed.clone();
                 builders.extend(slot.stop_build(false, move |transport| async move {
-                    transport.close(&failed).await
+                    transport.close(&failed, grace).await
                 }));
                 builders.extend(
-                    slot.with_value(|transport| transport.stop_builder(false))
+                    slot.with_value(|transport| transport.stop_builder(false, grace))
                         .flatten(),
                 );
             }
@@ -402,22 +376,124 @@ impl UpstreamPool {
         self.retiring_transports.lock().udp_pools.extend(udp_pools);
         self.drain_retired_transports(true);
         self.join_retired_transports().await;
+        let mut slots = Vec::new();
         for entry in self.entries.values() {
-            let slots = entry
-                .transports
-                .lock()
-                .slots
-                .values()
-                .cloned()
-                .collect::<Vec<_>>();
-            for slot in slots {
-                let failed = Arc::clone(&self.transport_tasks_failed);
-                slot.close(move |transport| async move {
-                    transport.close(&failed).await;
-                })
-                .await;
+            slots.extend(entry.transports.lock().slots.values().cloned());
+        }
+        futures::future::join_all(slots.into_iter().map(|slot| {
+            let failed = self.transport_tasks_failed.clone();
+            async move {
+                slot.close(move |t| async move { t.close(&failed, grace).await })
+                    .await
             }
+        }))
+        .await;
+        for entry in self.entries.values() {
             entry.transports.lock().prune_closed();
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::fixtures::TestExchange;
+    use honk_outbound::proxy::{PacketRejection, packet_rejection};
+
+    #[tokio::test]
+    async fn network_reset_aborts_a_submitted_doh_stream_without_redial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = honk_config::dns::DnsUpstream {
+            name: "doh".into(),
+            address: format!("{address}/dns-query"),
+            protocol: DnsProtocol::Https,
+            tls_server_name: Some("localhost".into()),
+            outbound: None,
+        };
+        let budget = crate::dns::transport::DnsSocketBudget::new(1);
+        let pool = Arc::new(
+            UpstreamPool::new(&[upstream])
+                .unwrap()
+                .with_socket_budget(budget.clone()),
+        );
+        let entry = &pool.entries["doh"];
+        for reset in [true, false] {
+            let (client, acceptor) = DohClient::loopback_pair(
+                pool.dial_context(entry, None, address).unwrap(),
+                pool.active_transport_tasks.clone(),
+                pool.admission.clone(),
+            );
+            let slot = Arc::new(LifecycleSlot::with_admission(pool.admission.clone()));
+            slot.acquire(|| async move { Ok(PooledTransport::Doh(client)) })
+                .await
+                .unwrap();
+            let key = TransportKey {
+                dialed: None,
+                collapse: ExitCollapse::None,
+                target: address,
+            };
+            assert!(entry.transports.lock().slots.insert(key, slot).is_none());
+            let caller = pool.clone();
+            let query = tokio::spawn(async move {
+                caller
+                    .query("doh", &honk_dns::wire::build_dns_query("reset.test", 1))
+                    .await
+            });
+            let tcp = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap()
+                .0;
+            let mut h2 = h2::server::handshake(acceptor.accept(tcp).await.unwrap())
+                .await
+                .unwrap();
+            let (request, mut respond) = h2.accept().await.unwrap().unwrap();
+            let driver = tokio::spawn(async move {
+                assert!(
+                    !matches!(h2.accept().await, Some(Ok(_))),
+                    "DoH stream replayed"
+                );
+            });
+            let mut body = request.into_body();
+            let mut wire = Vec::new();
+            while let Some(part) = body.data().await {
+                wire.extend_from_slice(&part.unwrap());
+            }
+            assert_eq!(wire, honk_dns::wire::build_dns_query("reset.test", 1));
+            if reset {
+                tokio::time::timeout(Duration::from_millis(200), async {
+                    pool.invalidate_for_network_change().await.unwrap();
+                    let err = query.await.unwrap().unwrap_err();
+                    assert_eq!(
+                        packet_rejection(&err),
+                        Some(PacketRejection::Cancelled),
+                        "{err:#}"
+                    );
+                })
+                .await
+                .expect("submitted DoH did not stop on reset");
+                assert!(futures::poll!(std::pin::pin!(listener.accept())).is_pending());
+            } else {
+                wire[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+                respond
+                    .send_response(
+                        http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/dns-message")
+                            .body(())
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap()
+                    .send_data(wire.clone().into(), true)
+                    .unwrap();
+                assert_eq!(query.await.unwrap().unwrap(), wire);
+                pool.close().await;
+            }
+            drop(respond);
+            driver.await.unwrap();
+            assert_eq!(pool.lifecycle_stats().tasks, 0);
+            assert_eq!(budget.available_sockets(), 1);
         }
     }
 }

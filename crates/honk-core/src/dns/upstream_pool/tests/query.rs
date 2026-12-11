@@ -559,7 +559,7 @@ async fn udp_closed_current_rebuilds_without_alternate_attempt() {
 
             if transaction_id == 0x1234 {
                 let old_pool = pool
-                    .udp_pool(&pool.entries["rebuild"], address)
+                    .select_udp_pool(&pool.entries["rebuild"], address, &[], false)
                     .await
                     .unwrap();
                 old_pool.close().await;
@@ -648,7 +648,7 @@ async fn replacing_same_family_pool_preserves_in_flight_exchange() {
     in_flight_rx.await.unwrap();
 
     let replacement = pool
-        .udp_pool(&pool.entries["replace"], replacement_address)
+        .select_udp_pool(&pool.entries["replace"], replacement_address, &[], false)
         .await
         .unwrap();
     release.notify_one();

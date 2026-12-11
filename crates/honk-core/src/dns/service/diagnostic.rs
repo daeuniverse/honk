@@ -2,8 +2,8 @@ use std::time::{Duration, Instant};
 
 use super::super::DnsServiceBackend;
 use super::{
-    DnsService, FamilyResponses, NameResolutionError, OperationToken, normalize_domain,
-    resolve_alias, resolve_bootstrap,
+    DnsService, FamilyResponses, OperationToken, apply_strategy, normalize_domain, resolve_alias,
+    resolve_bootstrap,
 };
 use crate::dns::DnsResources;
 use honk_config::dns::DnsStrategy;
@@ -25,9 +25,14 @@ pub(crate) struct PinnedNameResolver {
 }
 
 impl PinnedNameResolver {
-    async fn resolve_pinned_alias(&self, alias: NodeHostAlias) -> anyhow::Result<Vec<IpAddr>> {
+    async fn resolve_pinned_alias(
+        &self,
+        domain: &str,
+        alias: NodeHostAlias,
+    ) -> anyhow::Result<Vec<IpAddr>> {
         resolve_alias(
             &self.resources,
+            domain,
             alias,
             self.bootstrap,
             async |target, upstream| self.resources.resolve_claimed(target, upstream).await,
@@ -35,36 +40,15 @@ impl PinnedNameResolver {
         .await
     }
 
-    fn select_fallback_families(
-        &self,
-        domain: &str,
-        mut addresses: Vec<IpAddr>,
-    ) -> anyhow::Result<Vec<IpAddr>> {
-        addresses.retain(|ip| match self.resources.strategy {
-            DnsStrategy::Ipv4Only => ip.is_ipv4(),
-            DnsStrategy::Ipv6Only => ip.is_ipv6(),
-            _ => true,
-        });
-        if addresses.is_empty() {
-            return Err(NameResolutionError::NoAddresses {
-                domain: domain.to_owned(),
-            }
-            .into());
-        }
-        Ok(addresses)
-    }
-
     async fn resolve_unclaimed(&self, domain: &str) -> anyhow::Result<Vec<IpAddr>> {
         let mut responses = FamilyResponses {
-            ipv4_eligible: self.resources.strategy != DnsStrategy::Ipv6Only,
-            ipv6_eligible: self.resources.strategy != DnsStrategy::Ipv4Only,
             ipv4: None,
             ipv6: None,
         };
-        if responses.ipv4_eligible {
+        if self.resources.strategy != DnsStrategy::Ipv6Only {
             responses.ipv4 = Some(self.resolve_family(domain, 1).await);
         }
-        if responses.ipv6_eligible {
+        if self.resources.strategy != DnsStrategy::Ipv4Only {
             responses.ipv6 = Some(self.resolve_family(domain, 28).await);
         }
         let responses = responses.fail_on_packet_rejection()?;
@@ -80,22 +64,29 @@ impl PinnedNameResolver {
             ));
         }
         if !answered {
-            let addresses = match self.resources.node_host_alias(domain)? {
-                Some(alias) => self.resolve_pinned_alias(alias).await?,
-                None => resolve_bootstrap(self.bootstrap, domain).await?,
+            return match self.resources.node_host_alias(domain)? {
+                Some(alias) => self.resolve_pinned_alias(domain, alias).await,
+                None => apply_strategy(
+                    &self.resources.strategy,
+                    domain,
+                    resolve_bootstrap(self.bootstrap, domain).await?,
+                ),
             };
-            return self.select_fallback_families(domain, addresses);
         }
         Ok(addresses)
     }
 
     /// One captured generation owns the lookup through any bootstrap fallback.
-    pub(crate) async fn resolve_node_server(&self, host: &str) -> anyhow::Result<Vec<IpAddr>> {
+    pub(crate) async fn resolve_node_server(
+        &self,
+        host: &str,
+        alias_first: bool,
+    ) -> anyhow::Result<Vec<IpAddr>> {
         let domain = normalize_domain(host)?;
         if let Ok(ip) = domain.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
-        self.resolve_domain(&domain, false).await
+        self.resolve_domain(&domain, alias_first).await
     }
 
     pub(crate) async fn resolve_domain(
@@ -116,8 +107,7 @@ impl PinnedNameResolver {
         let lookup = Box::pin(async {
             if alias_first && let Some(alias) = self.resources.node_host_alias(domain)? {
                 crate::observe::flows::dns::policy(domain, "node_host_alias", Vec::new, false);
-                let addresses = self.resolve_pinned_alias(alias).await?;
-                return self.select_fallback_families(domain, addresses);
+                return self.resolve_pinned_alias(domain, alias).await;
             }
             match destination_claim.unwrap_or_else(claim) {
                 Some(upstream) => self.resources.resolve_claimed(domain, upstream).await,

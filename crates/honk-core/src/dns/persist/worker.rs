@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, Wake, Waker};
@@ -87,102 +86,112 @@ impl Wake for ThreadWaker {
     }
 }
 
-pub(super) fn run(
-    db: Arc<CacheDb>,
-    mut receiver: mpsc::Receiver<Command>,
-    counters: Arc<CounterSet>,
-) {
+pub(super) fn run(db: &CacheDb, mut receiver: mpsc::Receiver<Command>, counters: &CounterSet) {
     let mut active_epoch = 0u64;
     let mut cleared_epoch = 0u64;
     let mut pending = HashMap::<String, Pending>::new();
     let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
     // A batch keeps its first Put's deadline even under continuous queue traffic.
+    let mut delay = FLUSH_INTERVAL;
     let mut next_tick: Option<Instant> = None;
-    loop {
-        if !pending.is_empty() && next_tick.is_some_and(|deadline| Instant::now() >= deadline) {
-            let _ = write_active(&db, &mut pending, active_epoch, &counters);
-            next_tick = (!pending.is_empty()).then(|| Instant::now() + FLUSH_INTERVAL);
+    let shutdown = loop {
+        if next_tick.is_some_and(|deadline| Instant::now() >= deadline) {
+            if let Some(succeeded) =
+                write_active(db, &mut pending, active_epoch, counters).transpose()
+            {
+                delay = retry_delay(delay, succeeded.is_ok());
+            }
+            next_tick = (!pending.is_empty()).then(|| Instant::now() + delay);
             continue;
         }
-        match receiver.poll_recv(&mut cx) {
-            Poll::Ready(Some(command)) => {
-                if handle_command(
-                    command,
-                    &db,
-                    &mut pending,
-                    &mut active_epoch,
-                    &mut cleared_epoch,
-                    &counters,
-                )
-                .is_break()
-                {
-                    return;
-                }
-                if pending.is_empty() {
-                    next_tick = None;
-                } else {
-                    next_tick.get_or_insert_with(|| Instant::now() + FLUSH_INTERVAL);
-                }
-            }
-            Poll::Ready(None) => {
-                let _ = write_newest(&db, &mut pending, &mut active_epoch, &counters);
-                return;
-            }
-            Poll::Pending => match next_tick {
-                Some(deadline) => {
+        let command = match receiver.poll_recv(&mut cx) {
+            Poll::Ready(Some(command)) => command,
+            Poll::Ready(None) => break None,
+            Poll::Pending => {
+                if let Some(deadline) = next_tick {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if !remaining.is_zero() {
                         #[cfg(test)]
                         counters.timed_parks.fetch_add(1, Ordering::Relaxed);
                         std::thread::park_timeout(remaining);
                     }
+                } else {
+                    std::thread::park();
                 }
-                None => std::thread::park(),
-            },
+                continue;
+            }
+        };
+        counters.queued.fetch_sub(1, Ordering::Relaxed);
+        match command {
+            Command::Put(put) => receive_put(put, active_epoch, &mut pending, counters),
+            Command::Invalidate {
+                epoch,
+                selection,
+                fence,
+                ack,
+            } => {
+                let current = epoch >= active_epoch;
+                let result = invalidate(
+                    db,
+                    &mut pending,
+                    &mut active_epoch,
+                    &mut cleared_epoch,
+                    epoch,
+                    selection,
+                    counters,
+                );
+                if current && (result.is_ok() || !pending.is_empty()) {
+                    delay = retry_delay(delay, result.is_ok());
+                    next_tick = None;
+                }
+                drop(fence);
+                let _ = ack.send(result);
+            }
+            Command::Restore {
+                cache,
+                publication_epoch,
+                pipeline,
+                ack,
+            } => {
+                let _ = ack.send(restore::restore(
+                    db,
+                    &cache,
+                    publication_epoch,
+                    &pipeline,
+                    counters,
+                ));
+            }
+            Command::Shutdown { ack } => break Some(ack),
         }
+        if pending.is_empty() {
+            next_tick = None;
+        } else {
+            next_tick.get_or_insert_with(|| Instant::now() + delay);
+        }
+    };
+    let result = write_newest(db, &mut pending, &mut active_epoch, counters);
+    if let Some(ack) = shutdown {
+        let _ = ack.send(result);
     }
 }
 
-fn handle_command(
-    command: Command,
-    db: &CacheDb,
-    pending: &mut HashMap<String, Pending>,
-    active_epoch: &mut u64,
-    cleared_epoch: &mut u64,
-    counters: &CounterSet,
-) -> ControlFlow<()> {
-    counters.queued.fetch_sub(1, Ordering::Relaxed);
-    match command {
-        Command::Put(value) => receive_put(value, *active_epoch, pending, counters),
-        Command::Flush { epoch, ack } => {
-            let result = flush(db, pending, active_epoch, cleared_epoch, epoch, counters);
-            let _ = ack.send(result);
-        }
-        Command::Invalidate {
-            epoch,
-            selection,
-            ack,
-        } => {
-            let result = invalidate(db, pending, active_epoch, epoch, selection, counters);
-            let _ = ack.send(result);
-        }
-        Command::Restore {
-            cache,
-            publication_epoch,
-            pipeline,
-            ack,
-        } => {
-            let restored = restore::restore(db, &cache, publication_epoch, &pipeline, counters);
-            let _ = ack.send(restored);
-        }
-        Command::Shutdown { ack } => {
-            let result = write_newest(db, pending, active_epoch, counters);
-            let _ = ack.send(result);
-            return ControlFlow::Break(());
-        }
+fn retry_delay(delay: Duration, succeeded: bool) -> Duration {
+    if succeeded {
+        FLUSH_INTERVAL
+    } else {
+        (delay * 2).min(Duration::from_secs(30))
     }
-    ControlFlow::Continue(())
+}
+
+#[test]
+fn write_retry_caps_at_thirty_seconds_and_recovers() {
+    let mut delay = FLUSH_INTERVAL;
+    for millis in [200, 400, 800, 1600, 3200, 6400, 12800, 25600, 30000, 30000] {
+        delay = retry_delay(delay, false);
+        assert_eq!(delay, Duration::from_millis(millis));
+    }
+    assert_eq!(retry_delay(delay, true), FLUSH_INTERVAL);
 }
 
 fn receive_put(
@@ -231,34 +240,28 @@ fn write_active(
     pending: &mut HashMap<String, Pending>,
     active_epoch: u64,
     counters: &CounterSet,
-) -> Result<(), PersistControlError> {
+) -> Result<Option<()>, PersistControlError> {
     // The batch moves out of `pending` and comes back only on failure.
     let (batch, rest): (HashMap<_, _>, HashMap<_, _>) = std::mem::take(pending)
         .into_iter()
         .partition(|(_, value)| value.epoch == active_epoch);
     *pending = rest;
     if batch.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let entries = batch
         .into_iter()
         .map(|(suffix, value)| (suffix, value.expire_at_unix, value.bytes))
         .collect::<Vec<_>>();
-    let written = entries.len();
+    let written = u64::try_from(entries.len()).unwrap_or(u64::MAX);
     counters.write_attempts.fetch_add(1, Ordering::Relaxed);
     let result = match db.write_dns(entries) {
-        Ok(DnsWrite::Written) => {
-            counters.written.fetch_add(
-                u64::try_from(written).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
-            Ok(())
-        }
-        Ok(DnsWrite::Skipped) => {
-            counters.budget_skipped.fetch_add(
-                u64::try_from(written).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
+        Ok(outcome) => {
+            let counter = match outcome {
+                DnsWrite::Written => &counters.written,
+                DnsWrite::Skipped => &counters.budget_skipped,
+            };
+            counter.fetch_add(written, Ordering::Relaxed);
             Ok(())
         }
         Err((error, entries)) => {
@@ -277,7 +280,7 @@ fn write_active(
         }
     };
     counters.pending.store(pending.len(), Ordering::Relaxed);
-    result
+    result.map(Some)
 }
 
 fn flush(
@@ -304,17 +307,21 @@ fn flush(
         PersistControlError::Database(error.to_string())
     })?;
     *cleared_epoch = epoch;
-    write_active(db, pending, *active_epoch, counters)
+    write_active(db, pending, *active_epoch, counters).map(|_| ())
 }
 
 fn invalidate(
     db: &CacheDb,
     pending: &mut HashMap<String, Pending>,
     active_epoch: &mut u64,
+    cleared_epoch: &mut u64,
     epoch: u64,
     selection: PersistInvalidation,
     counters: &CounterSet,
 ) -> Result<(), PersistControlError> {
+    if matches!(selection, PersistInvalidation::All) {
+        return flush(db, pending, active_epoch, cleared_epoch, epoch, counters);
+    }
     if epoch < *active_epoch {
         return Err(PersistControlError::Database(
             "DNS invalidation barrier was superseded".into(),
@@ -374,7 +381,7 @@ fn write_newest(
         *active_epoch = (*active_epoch).max(newest);
         discard_before(pending, *active_epoch, counters);
     }
-    write_active(db, pending, *active_epoch, counters)
+    write_active(db, pending, *active_epoch, counters).map(|_| ())
 }
 
 fn discard_before(pending: &mut HashMap<String, Pending>, epoch: u64, counters: &CounterSet) {

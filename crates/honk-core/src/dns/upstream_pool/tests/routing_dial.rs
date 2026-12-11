@@ -463,6 +463,7 @@ async fn speculative_dns_reply_is_business_only_after_promotion() {
         std::slice::from_ref(&group),
         std::slice::from_ref(&node),
     ));
+    let member = node.id;
     let pool = UpstreamPool::new_with_proxy(
         &[DnsUpstream {
             outbound: Some(group.name.clone()),
@@ -493,11 +494,26 @@ async fn speculative_dns_reply_is_business_only_after_promotion() {
             read_length_prefixed_into(&mut peer, &mut wire, None)
                 .await
                 .unwrap();
-            let mut answer = mock_dns_response(u16::from_be_bytes([wire[0], wire[1]]));
             if i == 2 {
-                answer[2] |= 2;
+                socket2::SockRef::from(&peer)
+                    .set_linger(Some(std::time::Duration::ZERO))
+                    .unwrap();
+                drop(peer);
+                peer = listener.accept().await.unwrap().0;
+                assert_eq!(
+                    manager
+                        .score_runtime_telemetry("scored", std::time::Instant::now())
+                        .member(member)
+                        .1
+                        .unwrap()
+                        .fail_streak,
+                    0,
+                    "retry prematurely debited Score"
+                );
+            } else {
+                let answer = mock_dns_response(u16::from_be_bytes([wire[0], wire[1]]));
+                write_length_prefixed(&mut peer, &answer).await.unwrap();
             }
-            write_length_prefixed(&mut peer, &answer).await.unwrap();
         }
     };
     let client = async {
@@ -515,7 +531,7 @@ async fn speculative_dns_reply_is_business_only_after_promotion() {
         assert_eq!(
             starts(),
             1,
-            "speculative I/O or TC retry counted a business start"
+            "speculative I/O or transport retry counted a business start"
         );
         assert!(winner.unwrap().promote());
         assert_eq!(starts(), 2);
@@ -529,7 +545,83 @@ async fn speculative_dns_reply_is_business_only_after_promotion() {
 }
 
 #[tokio::test]
-async fn tcp_fallback_keeps_selected_score_group_chain() {
+async fn truncated_proxied_udp_uses_one_tcp_exchange_without_fallback() {
+    use crate::dns::transport::{read_length_prefixed_into, write_length_prefixed};
+    use honk_outbound::runtime::flow_observation::{
+        FlowContext, FlowEvent, FlowObserver, SessionEvent,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = Node {
+        outbound: honk_config::node::OutboundConfig::from_protocol(
+            honk_config::types::NodeProtocol::Direct,
+        ),
+        ..test_node("via")
+    };
+    let pool = UpstreamPool::new_with_proxy(
+        &[DnsUpstream {
+            outbound: Some(node.name.clone()),
+            ..make_upstream(
+                "dns",
+                &listener.local_addr().unwrap().to_string(),
+                DnsProtocol::Udp,
+            )
+        }],
+        Some(Arc::new(
+            crate::proxy::ProxyRegistry::default_resolver().unwrap(),
+        )),
+        vec![node],
+        vec![],
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut wire = Vec::new();
+        let mut count = 0;
+        while read_length_prefixed_into(&mut stream, &mut wire, None)
+            .await
+            .is_ok()
+        {
+            count += 1;
+            let mut answer = mock_dns_response(u16::from_be_bytes([wire[0], wire[1]]));
+            answer[2] |= 2;
+            write_length_prefixed(&mut stream, &answer).await.unwrap();
+        }
+        count
+    });
+    let fallbacks = Arc::new(AtomicUsize::new(0));
+    let observed = fallbacks.clone();
+    let observer = FlowObserver::new(
+        FlowContext {
+            flow_id: uuid::Uuid::new_v4(),
+            generation: 1,
+            attempt_id: None,
+            lookup_id: None,
+            dns_purpose: "dns",
+        },
+        Arc::new(move |_, event| {
+            if matches!(
+                event,
+                FlowEvent::Session(SessionEvent::DnsResponseTruncatedTcpFallback)
+            ) {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+    );
+    let reply = observer
+        .scope(pool.query("dns", &mock_dns_query(17)))
+        .await
+        .unwrap();
+    assert!(honk_dns::response::is_truncated(&reply));
+    pool.close().await;
+    assert_eq!(
+        (server.await.unwrap(), fallbacks.load(Ordering::Relaxed)),
+        (1, 0),
+        "proxied UDP retried a TCP reply"
+    );
+}
+#[tokio::test]
+async fn proxied_udp_selects_tcp_score_context_for_its_group() {
     let node = test_node("shared-leaf");
     let selected = test_group("selected", GroupPolicy::Score, vec![node.id]);
     let unrelated = test_group("unrelated", GroupPolicy::Score, vec![node.id]);
@@ -556,16 +648,7 @@ async fn tcp_fallback_keeps_selected_score_group_chain() {
             .collect::<Vec<_>>(),
         ["selected"]
     );
-    let _business =
-        crate::observe::meter::CoreFlowMeter::admit(route.feedback.as_ref().unwrap()).unwrap();
-    let feedback = pool.tcp_feedback_for_route(entry, &route).unwrap().unwrap();
-    assert_eq!(
-        feedback
-            .attributions()
-            .map(|attribution| attribution.group.as_str())
-            .collect::<Vec<_>>(),
-        ["selected"]
-    );
+    let feedback = route.feedback.as_ref().unwrap();
     assert_eq!(
         feedback.context().network,
         honk_outbound::group::SelectionNetwork::Tcp
@@ -686,7 +769,7 @@ async fn routed_and_bare_dns_slots_retire_without_splitting_waiting_lookups() {
             let PooledTransport::Tcp(tcp) = transport.as_ref() else {
                 unreachable!();
             };
-            tcp.close().await;
+            tcp.close(std::time::Duration::MAX).await;
         })
         .unwrap();
     let waiting = pool.get_transport(entry, Some(&routed), target);

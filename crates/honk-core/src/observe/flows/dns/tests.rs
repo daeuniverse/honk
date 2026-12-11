@@ -196,7 +196,7 @@ async fn node_host_claim_records_the_generation_decision_and_authoritative_failu
                 "pinned" => {
                     assert!(
                         observation
-                            .scope(pinned.resolve_node_server(host))
+                            .scope(pinned.resolve_node_server(host, false))
                             .await
                             .is_err()
                     );

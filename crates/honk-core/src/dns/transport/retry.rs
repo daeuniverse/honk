@@ -145,7 +145,7 @@ where
     Reset: FnOnce(&anyhow::Error) -> ResetFut,
     ResetFut: Future<Output = ()>,
 {
-    let (score_target, mut route) = match route {
+    let (score_target, route) = match route {
         Some(RouteExchange::Tcp(route)) => (Some(route.target), Some(route)),
         Some(RouteExchange::Packet(target)) => (Some(target), None),
         None => (None, None),
@@ -164,12 +164,6 @@ where
             (Err(first), first_stamp, None)
         }
         Err(first) => {
-            if let Some(reporter @ super::AttemptFeedback::Deferred(_)) = &reporter {
-                let current = reporter.finish(score_failure(score_target, route.is_some(), &first));
-                if current && let (Some(route), Some(stamp)) = (route.as_mut(), first_stamp) {
-                    route.report_failure(&first, stamp);
-                }
-            }
             record_reset(label);
             reset(&first).await;
             if external_retry.is_some() {
@@ -230,7 +224,6 @@ where
                     None
                 }
                 Err(error) if route.has_failure_cause(error) => Some((error, stamp)),
-                _ if matches!(reporter, Some(super::AttemptFeedback::Deferred(_))) => None,
                 _ => previous_error
                     .as_ref()
                     .filter(|(error, _)| route.has_failure_cause(error))
@@ -266,6 +259,85 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    #[tokio::test]
+    async fn deferred_retry_attributes_the_first_failure_after_a_malformed_reply() {
+        use honk_outbound::{
+            alive::AliveDialerSet,
+            group::{SelectorNetworks, Target},
+            proxy::{ChainHopFailure, NodeFailure},
+        };
+        let nodes = [
+            Node::from_share_link("socks5://127.0.0.1:1080#front").unwrap(),
+            Node::from_share_link("socks5://127.0.0.1:1081#exit").unwrap(),
+        ];
+        let group = Group {
+            name: "path".into(),
+            policy: GroupPolicy::Selector,
+            nodes: nodes.iter().map(|n| n.id).collect(),
+            exit: Some("exit".into()),
+            ..Default::default()
+        };
+        let manager = Arc::new(GroupManager::with_alive_set(
+            &[group],
+            &nodes,
+            Some(Arc::new(AliveDialerSet::new())),
+        ));
+        manager.publish_route_health();
+        manager
+            .set_selector_choice("path", "front", SelectorNetworks::Tcp)
+            .unwrap();
+        let context = ScoreSelectionContext::aggregate(
+            SelectionNetwork::Tcp,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+        );
+        let (plan, revision) = manager.dial_plan_for_target("path", &context, None);
+        let entry = plan.entries.into_iter().next().unwrap();
+        let target = manager.own_target(Target {
+            node: entry.node,
+            route: entry.route,
+        });
+        let mut failures = super::RouteFailures::default();
+        let route = super::TcpRouteExchange {
+            manager: &manager,
+            group: "path",
+            family: IpVersion::V4,
+            revision,
+            target: &target,
+            reported_failures: &mut failures,
+        };
+        let (_receipt, feedback) = super::super::SpeculativeSettlement::new(None).unwrap();
+        let calls = Cell::new(0);
+        let reply = super::exchange_with_route_retry(
+            "test",
+            &honk_dns::wire::build_dns_query("example.com", 1),
+            |_| async {
+                if calls.replace(calls.get() + 1) == 0 {
+                    return Err(ChainHopFailure {
+                        hop: 0,
+                        node: nodes[0].id,
+                        error: NodeFailure(io::Error::from(io::ErrorKind::ConnectionReset).into())
+                            .into(),
+                    }
+                    .into());
+                }
+                Ok(vec![0])
+            },
+            |_| async {},
+            Some(feedback),
+            Some(super::RouteExchange::Tcp(route)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, [0]);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            failures.0,
+            [(target.key(), IpVersion::V4)],
+            "missing deferred first-hop route failure"
+        );
+    }
     #[test]
     fn packet_score_projection_requires_an_attributable_bound_hop() {
         use honk_outbound::group::OwnedTarget;

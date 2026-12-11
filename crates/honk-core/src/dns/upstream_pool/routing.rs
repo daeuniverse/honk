@@ -129,15 +129,6 @@ pub(super) fn target_context(entry: &UpstreamEntry, target: SocketAddr) -> Score
         }),
     }
 }
-pub(super) fn tcp_target_context(
-    entry: &UpstreamEntry,
-    target: SocketAddr,
-) -> ScoreSelectionContext {
-    let mut context = target_context(entry, target);
-    context.network = SelectionNetwork::Tcp;
-    context.probe_domain = ProbeDomain::Tcp;
-    context
-}
 
 fn select_group_leaf_for_target(
     group_manager: &Arc<GroupManager>,
@@ -244,24 +235,6 @@ impl UpstreamPool {
         }
         debug!("DNS outbound '{}' resolved to no node", outbound);
         Ok(SelectedLeaf::default())
-    }
-    pub(super) fn tcp_feedback_for_route(
-        &self,
-        entry: &UpstreamEntry,
-        route: &DnsDialRoute,
-    ) -> anyhow::Result<Option<ScoreRoute>> {
-        route
-            .feedback
-            .clone()
-            .map(|feedback| {
-                let mut context = tcp_target_context(entry, route.target);
-                if let Some(health) = &route.health {
-                    context.health_family = health.family;
-                }
-                feedback.rebind(context)
-            })
-            .transpose()
-            .map_err(Into::into)
     }
     #[cfg(test)]
     pub(super) async fn resolve_dial_route(

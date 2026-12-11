@@ -621,12 +621,12 @@ async fn packet_dns_returns_verified_replies_via_selected_sibling_and_native_col
             let response = if protocol == DnsProtocol::Quic {
                 let client = super::DoqClient::with_quic_config(dial, config.clone());
                 let result = client.exchange(&query, None).await;
-                client.close().await;
+                client.close(Duration::MAX).await;
                 result
             } else {
                 let client = super::Doh3Client::with_quic_config(dial, config.clone());
                 let result = client.exchange(&query, None).await;
-                client.close().await;
+                client.close(Duration::MAX).await;
                 result
             }
             .unwrap();

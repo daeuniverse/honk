@@ -230,6 +230,29 @@ fn legacy_synthetic_nodata_stays_rejected_after_restore() {
 }
 
 #[test]
+fn accepted_history_rejects_nonzero_full_rcodes() {
+    let p = pipeline(600);
+    let (key, mut wire, _) = fixture(IngressProfile::Internal, "first");
+    wire[11] = 1;
+    let opt = wire.len();
+    wire.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0]);
+    for code in [0u16, 1, 4, 5, 16] {
+        wire[3] = (wire[3] & 0xf0) | (code as u8 & 15);
+        wire[opt + 5] = (code >> 4) as u8;
+        assert_eq!(honk_dns::response::response_rcode(&wire), Ok(code));
+        let encoded = codec::encode(&row(key.clone(), wire.clone().into(), unix_now() + 300));
+        let result = codec::decode(&encoded.suffix, &encoded.bytes, &p, unix_now());
+        if code == 0 {
+            assert!(result.is_ok());
+        } else {
+            assert!(
+                matches!(result, Err(codec::DecodeError::Corrupt)),
+                "accepted historical RCODE {code}"
+            );
+        }
+    }
+}
+#[test]
 fn reload_fences_each_restore_row_even_if_policy_returns() {
     let cache = fresh_cache(8);
     let p = pipeline(600);
