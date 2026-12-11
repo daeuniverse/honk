@@ -1113,6 +1113,35 @@ fn shadowrocket_hysteria2_peer_preserves_sni_and_identity() {
 }
 
 #[test]
+fn hysteria2_empty_pin_placeholder_keeps_certificate_verification() {
+    let base = "hysteria2://secret@example.com:443";
+    let original = Node::from_share_link(base).unwrap();
+    for query in ["pinSHA256=&insecure=0&allowInsecure=0", "pin_sha256="] {
+        let node = Node::from_share_link(&format!("{base}?{query}")).unwrap();
+        let tls = node.tls().unwrap();
+        assert_eq!(tls.pin_sha256, None);
+        assert!(!tls.skip_cert_verify);
+        assert_eq!(node.id, original.id);
+    }
+
+    let pin = "ab".repeat(32);
+    for value in [pin.as_str(), "invalid"] {
+        let node = Node::from_share_link(&format!("{base}?pinSHA256=&pin_sha256={value}")).unwrap();
+        assert_eq!(node.tls().unwrap().pin_sha256.as_deref(), Some(value));
+    }
+    let node = Node::from_share_link(&format!(
+        "{base}?pinSHA256={pin}&pinSHA256=&pin_sha256=invalid"
+    ))
+    .unwrap();
+    assert_eq!(
+        node.tls().unwrap().pin_sha256.as_deref(),
+        Some(pin.as_str())
+    );
+    let insecure = Node::from_share_link(&format!("{base}?pinSHA256=&insecure=1")).unwrap();
+    assert_eq!(insecure.tls().unwrap().pin_sha256.as_deref(), Some(""));
+}
+
+#[test]
 fn test_hysteria2_embedded_hop_ports() {
     // Official client style: the hop set lives in the authority; the first
     // entry becomes the nominal port.
