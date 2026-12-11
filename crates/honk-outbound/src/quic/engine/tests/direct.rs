@@ -182,7 +182,7 @@ async fn gso_refusal_delivers_original_ciphertext() {
                 "gso",
                 TransportOptions {
                     congestion: QuicCongestion::Bbr,
-                    max_udp_payload_size: 1400,
+                    max_udp_payload_size: Some(1400),
                     disable_pmtud: true,
                     ..Default::default()
                 },

@@ -15,17 +15,20 @@ use std::time::Duration;
 use anyhow::{Context as _, anyhow};
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use honk_config::node::Node;
-use tokio::{io::AsyncWriteExt as _, sync::mpsc};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt as _},
+    sync::mpsc,
+    time::Instant,
+};
 use tracing::debug;
 
 use crate::quic::defrag::{
     DATAGRAM_BATCH_SIZE, Defragmenter, DispatchOutcome, ReceiveMutex, SessionDispatch,
     UDP_SESSION_QUEUE_CAP, compact_payload,
 };
-use crate::quic::{
-    DatagramFrames, QuicClient, QuicConnState, now_secs, recv_read_exact as read_exact,
-};
+use crate::quic::{DatagramFrames, QuicClient, QuicConnState, now_secs};
 use crate::transport_quality::TransportQuality;
 
 use super::addr::{self, SocksAddr};
@@ -41,6 +44,10 @@ const CMD_DISSOCIATE: u8 = 0x03;
 const CMD_HEARTBEAT: u8 = 0x04;
 
 const ATYP_NONE: u8 = 0xff;
+const UNI_PAYLOAD_INIT_CAP: usize = 4096;
+const MAX_INFLIGHT_UNI_STREAMS: usize = 128;
+const UNI_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const UNI_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// sing-quic default heartbeat interval (`client.go:55-57`).
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -96,9 +103,9 @@ impl TuicAddr {
 
     /// Read an address from a QUIC stream (used for inbound UDP-over-stream
     /// packets).
-    async fn read_from_stream(recv: &mut crate::quic::QuicRecvStream) -> io::Result<TuicAddr> {
+    async fn read_from_stream(recv: &mut (impl AsyncReadExt + Unpin)) -> io::Result<TuicAddr> {
         let mut atyp = [0u8; 1];
-        read_exact(recv, &mut atyp).await?;
+        recv.read_exact(&mut atyp).await?;
         if atyp[0] == ATYP_NONE {
             return Ok(TuicAddr::None);
         }
@@ -143,25 +150,42 @@ fn decode_udp_message(data: Bytes) -> io::Result<UdpInbound> {
 }
 
 /// Read a full PACKET frame (after `[version, command]`) from a uni stream.
-async fn read_udp_message_stream(recv: &mut crate::quic::QuicRecvStream) -> io::Result<UdpInbound> {
+async fn read_udp_message_stream(recv: &mut (impl AsyncReadExt + Unpin)) -> io::Result<UdpInbound> {
     let mut fixed = [0u8; 8];
-    read_exact(recv, &mut fixed).await?;
+    recv.read_exact(&mut fixed).await?;
     let session_id = u16::from_be_bytes(fixed[0..2].try_into().expect("array length"));
     let packet_id = u16::from_be_bytes(fixed[2..4].try_into().expect("array length"));
     let frag_total = fixed[4];
     let frag_id = fixed[5];
     let size = u16::from_be_bytes(fixed[6..8].try_into().expect("array length")) as usize;
     let addr = TuicAddr::read_from_stream(recv).await?;
-    let mut data = vec![0u8; size];
-    read_exact(recv, &mut data).await?;
+    let data = if size == 0 {
+        Bytes::new()
+    } else {
+        let mut data = Vec::with_capacity(size.min(UNI_PAYLOAD_INIT_CAP));
+        recv.take(size as u64).read_to_end(&mut data).await?;
+        if data.len() != size {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        data.into()
+    };
     Ok(UdpInbound {
         session_id,
         packet_id,
         frag_total,
         frag_id,
         addr,
-        data: Bytes::from(data),
+        data,
     })
+}
+
+async fn read_uni_packet(mut recv: impl AsyncReadExt + Unpin) -> Option<UdpInbound> {
+    let mut head = [0; 2];
+    recv.read_exact(&mut head).await.ok()?;
+    if head != [TUIC_VERSION, CMD_PACKET] {
+        return None;
+    }
+    read_udp_message_stream(&mut recv).await.ok()
 }
 
 /// Encode one PACKET frame (including the `[version, command]` head).
@@ -362,28 +386,55 @@ impl TuicConnState {
         sessions: SessionMap,
         path_health: Arc<crate::quic::QuicPathHealth>,
     ) {
-        while let Ok(mut recv) = conn.accept_uni().await {
-            let sessions = Arc::clone(&sessions);
-            let path_health = Arc::clone(&path_health);
-            let _ = crate::runtime::spawn_owned(async move {
-                let mut head = [0u8; 2];
-                if read_exact(&mut recv, &mut head).await.is_err() {
-                    return;
-                }
-                if head[0] != TUIC_VERSION || head[1] != CMD_PACKET {
-                    return;
-                }
-                if let Ok(msg) = read_udp_message_stream(&mut recv).await {
-                    let tx = sessions.lock().get(&msg.session_id).cloned();
-                    if let Some(tx) = tx
-                        && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-                            tx.try_send(msg)
-                    {
-                        path_health.record_session_rx_drop();
+        Self::uni_stream_loop_with_timeout(conn, sessions, path_health, UNI_STREAM_READ_TIMEOUT)
+            .await;
+    }
+
+    async fn uni_stream_loop_with_timeout(
+        conn: crate::quic::QuicConnection,
+        sessions: SessionMap,
+        path_health: Arc<crate::quic::QuicPathHealth>,
+        read_timeout: Duration,
+    ) {
+        let mut dispatch = SessionDispatch::default();
+        let mut in_flight = FuturesUnordered::new();
+        let mut next_full_log = Instant::now();
+        let mut next_timeout_log = next_full_log;
+        let mut timeouts = 0u64;
+        loop {
+            tokio::select! {
+                biased;
+                _ = conn.closed() => break,
+                Some(outcome) = in_flight.next(), if !in_flight.is_empty() => match outcome {
+                    Ok(Some(msg)) => {
+                        let msg: UdpInbound = msg;
+                        if dispatch.dispatch(&sessions, msg.session_id, msg) == DispatchOutcome::DroppedFull {
+                            path_health.record_session_rx_drop();
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(_) => {
+                        timeouts += 1;
+                        let now = Instant::now();
+                        if now >= next_timeout_log {
+                            let expired = std::mem::take(&mut timeouts);
+                            debug!(expired, "TUIC inbound uni stream read timed out");
+                            next_timeout_log = now + UNI_LOG_INTERVAL;
+                        }
+                    }
+                },
+                accept = conn.accept_uni(), if in_flight.len() < MAX_INFLIGHT_UNI_STREAMS => {
+                    let Ok(recv) = accept else { break };
+                    in_flight.push(tokio::time::timeout(read_timeout, read_uni_packet(recv)));
+                    if in_flight.len() == MAX_INFLIGHT_UNI_STREAMS && Instant::now() >= next_full_log {
+                        tracing::warn!(limit = MAX_INFLIGHT_UNI_STREAMS, "TUIC inbound uni stream limit reached");
+                        next_full_log = Instant::now() + UNI_LOG_INTERVAL;
                     }
                 }
-            });
+            }
         }
+        drop(in_flight);
+        dispatch.clear();
     }
 }
 
@@ -476,7 +527,7 @@ impl TuicHandler {
             keep_alive: Some(HEARTBEAT_INTERVAL),
             stream_window: tuic.init_stream_recv_window.unwrap_or(8 << 20),
             conn_window: tuic.init_conn_recv_window.unwrap_or(8 << 20),
-            max_udp_payload_size: tuic.quic.mtu.unwrap_or(1252),
+            max_udp_payload_size: tuic.quic.mtu,
             ..Default::default()
         };
         let config = crate::quic::client_config(node, &alpn, options).await?;

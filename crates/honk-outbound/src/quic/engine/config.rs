@@ -19,6 +19,9 @@ use crate::quic::{
 
 pub(super) const DGRAM_RECV_QUEUE_LEN: usize = 2048;
 pub(super) const DGRAM_SEND_QUEUE_LEN: usize = 1024;
+pub(crate) const DEFAULT_SEND_UDP_PAYLOAD_SIZE: u16 = 1252;
+const DEFAULT_RECV_UDP_PAYLOAD_SIZE: u16 = 65_527;
+const SALAMANDER_SALT_OVERHEAD: u16 = 8;
 
 #[derive(Clone, Copy, Default)]
 pub enum QuicCongestion {
@@ -87,7 +90,7 @@ pub struct TransportOptions {
     pub keep_alive: Option<Duration>,
     pub conn_window: u64,
     pub stream_window: u64,
-    pub max_udp_payload_size: u16,
+    pub max_udp_payload_size: Option<u16>,
     pub disable_pmtud: bool,
     pub obfuscated: bool,
     pub port_hopping: bool,
@@ -110,7 +113,7 @@ impl Default for TransportOptions {
             keep_alive: None,
             conn_window: 8 << 20,
             stream_window: 8 << 20,
-            max_udp_payload_size: 1252,
+            max_udp_payload_size: None,
             disable_pmtud: false,
             obfuscated: false,
             port_hopping: false,
@@ -125,8 +128,24 @@ pub struct QuicClientConfig {
     pub(super) session: SessionPolicy,
     pub keep_alive: Option<Duration>,
     pub max_udp_payload_size: u16,
+    pub(super) max_recv_udp_payload_size: u16,
     pub gso_enabled: bool,
     pub datagrams: bool,
+}
+
+struct WireRestoreGuard<'a> {
+    wire: parking_lot::RwLockWriteGuard<'a, quiche::Config>,
+    config: &'a QuicClientConfig,
+}
+
+impl Drop for WireRestoreGuard<'_> {
+    fn drop(&mut self) {
+        self.wire.discover_pmtu(self.config.discover_pmtu);
+        self.wire
+            .set_max_recv_udp_payload_size(self.config.max_recv_udp_payload_size.into());
+        self.wire
+            .set_max_send_udp_payload_size(self.config.max_udp_payload_size.into());
+    }
 }
 
 impl std::fmt::Debug for QuicClientConfig {
@@ -137,6 +156,7 @@ impl std::fmt::Debug for QuicClientConfig {
             .finish_non_exhaustive()
     }
 }
+
 impl QuicClientConfig {
     pub(crate) fn new(tls: PreparedTls, options: TransportOptions) -> Result<Self> {
         let mut wire =
@@ -172,9 +192,22 @@ impl QuicClientConfig {
         });
         let datagrams = matches!(options.usage, Usage::Proxy { datagrams: true });
         wire.enable_dgram(datagrams, DGRAM_RECV_QUEUE_LEN, DGRAM_SEND_QUEUE_LEN);
-        let mtu = clamp_quic_payload_size(options.max_udp_payload_size);
-        wire.set_max_recv_udp_payload_size(mtu.into());
-        wire.set_max_send_udp_payload_size(mtu.into());
+        let wire_budget = options
+            .max_udp_payload_size
+            .unwrap_or(DEFAULT_SEND_UDP_PAYLOAD_SIZE);
+        let max_cap = if options.obfuscated {
+            DEFAULT_RECV_UDP_PAYLOAD_SIZE - SALAMANDER_SALT_OVERHEAD
+        } else {
+            DEFAULT_RECV_UDP_PAYLOAD_SIZE
+        };
+        let clamp_capped = |m| clamp_quic_payload_size(m).min(max_cap);
+        let send_mtu = clamp_capped(wire_budget);
+        let recv_mtu = options
+            .max_udp_payload_size
+            .map(clamp_capped)
+            .unwrap_or(max_cap);
+        wire.set_max_recv_udp_payload_size(recv_mtu.into());
+        wire.set_max_send_udp_payload_size(send_mtu.into());
         wire.discover_pmtu(!options.disable_pmtud && !options.obfuscated);
         static GSO_OVERRIDE: LazyLock<Option<bool>> = LazyLock::new(|| {
             std::env::var("HONK_QUIC_GSO")
@@ -183,14 +216,15 @@ impl QuicClientConfig {
         });
         Ok(Self {
             wire: parking_lot::RwLock::new(wire),
-            wire_budget: options.max_udp_payload_size,
+            wire_budget,
             discover_pmtu: !options.disable_pmtud && !options.obfuscated,
             session: tls.session,
             keep_alive: options.keep_alive,
-            max_udp_payload_size: mtu,
+            max_udp_payload_size: send_mtu,
+            max_recv_udp_payload_size: recv_mtu,
             gso_enabled: !options.obfuscated
                 && !options.port_hopping
-                && GSO_OVERRIDE.unwrap_or_else(|| default_gso_enabled(mtu)),
+                && GSO_OVERRIDE.unwrap_or_else(|| default_gso_enabled(send_mtu)),
             datagrams,
         })
     }
@@ -217,6 +251,18 @@ impl QuicClientConfig {
         )?))
     }
 
+    fn with_packet_wire<T>(&self, mtu: u16, connect: impl FnOnce(&quiche::Config) -> T) -> T {
+        // quiche snapshots transport parameters at connect; concurrent direct dials keep their defaults.
+        let mut guard = WireRestoreGuard {
+            wire: self.wire.write(),
+            config: self,
+        };
+        guard.wire.discover_pmtu(false);
+        guard.wire.set_max_recv_udp_payload_size(mtu.into());
+        guard.wire.set_max_send_udp_payload_size(mtu.into());
+        connect(&guard.wire)
+    }
+
     pub(crate) fn connect(
         self: &Arc<Self>,
         scid: &quiche::ConnectionId<'_>,
@@ -240,22 +286,17 @@ impl QuicClientConfig {
                         .context("packet carrier cannot fit a 1200-byte QUIC Initial"),
                 );
             }
-            // quiche snapshots transport parameters at connect; never change a live path.
-            let mut wire = self.wire.write();
-            wire.discover_pmtu(false);
-            wire.set_max_recv_udp_payload_size(mtu.into());
-            wire.set_max_send_udp_payload_size(mtu.into());
-            let conn = connect(&wire);
-            wire.discover_pmtu(self.discover_pmtu);
-            wire.set_max_recv_udp_payload_size(self.max_udp_payload_size.into());
-            wire.set_max_send_udp_payload_size(self.max_udp_payload_size.into());
-            (conn?, mtu)
+            (self.with_packet_wire(mtu, connect)?, mtu)
         } else {
             (connect(&self.wire.read())?, self.max_udp_payload_size)
         };
         let offered = self.session.before_io(&mut conn)?;
         let mut core = QuicConnCore::new(conn, self.clone(), offered);
         core.max_udp_payload_size = mtu;
+        core.max_recv_udp_payload_size = packet_mtu.unwrap_or(self.max_recv_udp_payload_size);
         Ok(core)
     }
 }
+
+#[cfg(test)]
+mod tests;

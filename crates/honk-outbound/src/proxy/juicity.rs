@@ -171,7 +171,7 @@ impl JuicityHandler {
             &[b"h3"],
             crate::quic::QuicClientOptions {
                 keep_alive: Some(KEEP_ALIVE_INTERVAL),
-                max_udp_payload_size: juicity.quic.mtu.unwrap_or(1252),
+                max_udp_payload_size: juicity.quic.mtu,
                 ..crate::quic::QuicClientOptions::with_congestion(Some("bbr"))
             },
         )

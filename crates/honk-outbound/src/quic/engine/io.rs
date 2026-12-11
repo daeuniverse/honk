@@ -353,7 +353,7 @@ impl PacketTransportIo {
         shared: &Shared,
         filter: Option<&Mutex<Box<dyn UdpFilter>>>,
     ) -> io::Result<()> {
-        let max = usize::from(shared.core.lock().max_udp_payload_size);
+        let max = usize::from(shared.core.lock().max_recv_udp_payload_size);
         let mut buf = vec![0; 65536];
         let full_cone = self.transport.allows_full_cone_replies();
         loop {

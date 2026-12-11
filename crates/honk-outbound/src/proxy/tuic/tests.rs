@@ -1,5 +1,5 @@
 use super::*;
-use crate::quic::testutil;
+use crate::quic::{recv_read_exact as read_exact, testutil};
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -642,3 +642,4 @@ fn native_frame_allocations_and_wire() {
 }
 
 mod source_udp;
+mod uni_streams;

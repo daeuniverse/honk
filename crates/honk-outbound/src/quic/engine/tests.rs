@@ -18,6 +18,7 @@ use super::{
 
 mod direct;
 mod http3;
+mod mtu;
 mod pacing;
 mod packet;
 mod peer;
@@ -321,7 +322,7 @@ fn datagram_protocol_negotiation_and_proxy_stream_limits() {
         let params = p.server.peer_transport_params().unwrap();
         assert_eq!(params.max_datagram_frame_size.is_some(), enabled);
         assert_eq!(params.max_idle_timeout, 30_000);
-        assert_eq!(params.max_udp_payload_size, 1252);
+        assert_eq!(params.max_udp_payload_size, 65_527);
         assert_eq!(params.initial_max_data, 8 << 20);
         assert_eq!(params.initial_max_stream_data_uni, 8 << 20);
         let mut frame = Bytes::from_static(b"not delivered");

@@ -149,7 +149,7 @@ In a share link, a malformed or out-of-range value is ignored rather than reject
 
 ### `quic_mtu`
 
-`mtu` sets the QUIC `max_udp_payload_size` for both send and receive. The default is 1252 bytes; the range is 1200–65527. Path MTU discovery can limit the actual packet size.
+Without `mtu`, a direct QUIC socket starts sending at 1252 bytes and advertises a receive limit of 65527 bytes (65519 with Hysteria2 Salamander). An explicit `mtu` (1200–65527) caps both the initial send size and the advertised receive size; Salamander caps both at 65519 to leave room for its eight-byte salt. Path MTU discovery can limit actual sends. Over a packet carrier, both directions use the smaller of the configured budget (1252 if omitted) and the carrier limit, less any filter overhead. A carrier that cannot fit a 1200-byte QUIC Initial is rejected.
 
 A value above 1252 enables GSO on regular sockets, excluding the Hysteria2 obfuscation and hopping socket. `HONK_QUIC_GSO=0` disables GSO. A GSO `EMSGSIZE` switches the connection to unsegmented sends.
 

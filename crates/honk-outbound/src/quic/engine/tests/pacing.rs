@@ -147,7 +147,7 @@ fn backlogged_brutal_at_release() -> Pipe {
         tls("late-wake", "localhost", skip()),
         TransportOptions {
             congestion: QuicCongestion::Brutal(50_000_000),
-            max_udp_payload_size: 1224,
+            max_udp_payload_size: Some(1224),
             disable_pmtud: true,
             ..Default::default()
         },
@@ -256,7 +256,7 @@ fn obfuscation_or_hopping_excludes_segmentation_even_with_large_mtu() {
         let cfg = config(
             tls("filtered", "localhost", skip()),
             TransportOptions {
-                max_udp_payload_size: 1452,
+                max_udp_payload_size: Some(1452),
                 obfuscated,
                 port_hopping,
                 ..Default::default()
@@ -271,7 +271,7 @@ fn burst_pipe(gso: bool) -> Pipe {
         tls("burst", "localhost", skip()),
         TransportOptions {
             congestion: QuicCongestion::Bbr,
-            max_udp_payload_size: 1400,
+            max_udp_payload_size: Some(1400),
             disable_pmtud: true,
             ..Default::default()
         },

@@ -94,7 +94,10 @@ pub(super) struct Pipe {
 
 impl Pipe {
     pub fn new(cfg: &Arc<QuicClientConfig>, peer: &mut Peer) -> Self {
-        let client = client(cfg);
+        Self::with_client(client(cfg), peer)
+    }
+
+    pub fn with_client(client: QuicConnCore, peer: &mut Peer) -> Self {
         let server = quiche::accept(
             &quiche::ConnectionId::from_ref(SERVER_ID),
             None,
