@@ -317,6 +317,8 @@ Selector 的 TCP 和 UDP 都跟随已选成员，不会因健康状态切到同�
 
 ## DNS 设置
 
+可保留旧请求/响应规则、向其添加命名解析器，或改用扁平客户端路由与独立节点策略。见[解析器管线](./reference/dns.md#解析器管线)。
+
 上游可以只写 `host:port`，默认走 UDP，也可以用 `udp://`、`tcp://`、`tcp+udp://`/`udp+tcp://`、`tls://`、`https://`、`quic://`，以及 `h3://` 或其别名 `http3://`。加上 `-> node-or-group` 可以强制拨号路径；只要所选叶节点具备对应 capability，上面这些 transport 都能走代理出站。DoQ 和 DoH3 要求叶节点提供 UDP-capable `PacketTransport`；缺少代理 registry 或 packet capability 时会 fail-closed。请求路由选择 `reject`、`asis` 或某个命名上游；响应路由选择 `accept`、`reject`，或用于有界重查询的命名上游：
 
 ```dae

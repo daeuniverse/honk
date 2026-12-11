@@ -88,7 +88,7 @@ impl DoqClient {
         feedback: Option<crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
         self.exchange_routed(
-            raw_query,
+            (raw_query, Default::default()),
             feedback.map(super::AttemptFeedback::Admitted),
             None,
             None,
@@ -98,15 +98,15 @@ impl DoqClient {
 
     pub(crate) async fn exchange_routed(
         self: &Arc<Self>,
-        raw_query: &[u8],
+        query: super::WireQuery<'_>,
         feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
         retry: Option<bool>,
     ) -> anyhow::Result<Vec<u8>> {
         super::retry::exchange_with_route_retry(
             "DoQ",
-            raw_query,
-            |reporter| async move { self.exchange_once(raw_query, reporter.as_ref()).await },
+            query.0,
+            |reporter| async move { self.exchange_once(query, reporter.as_ref()).await },
             |error| {
                 let connection = SessionFailure::<DoqConnection>::session(error);
                 async move {
@@ -124,7 +124,7 @@ impl DoqClient {
 
     async fn exchange_once(
         &self,
-        raw_query: &[u8],
+        (raw_query, submitted): super::WireQuery<'_>,
         reporter: Option<&super::AttemptFeedback>,
     ) -> anyhow::Result<Vec<u8>> {
         let conn = self.get_conn().await?;
@@ -146,6 +146,7 @@ impl DoqClient {
                 .map_err(io_error)?;
             send.finish()
                 .map_err(|error| with_packet_cause(error.into()).context("DoQ finish send"))?;
+            submitted.record();
             if let Some(reporter) = reporter {
                 reporter.tx(raw_query.len() as u64);
             }

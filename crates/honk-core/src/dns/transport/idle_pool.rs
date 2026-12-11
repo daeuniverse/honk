@@ -28,7 +28,7 @@ pub(super) async fn idle_pool_exchange<S, Dial, DialFut>(
     lifecycle: &tokio::sync::RwLock<IdlePoolState>,
     idle: &Mutex<Vec<IdleStream<S>>>,
     dial: Dial,
-    raw_query: &[u8],
+    query: super::WireQuery<'_>,
     query_timeout: Duration,
     reporter: Option<&super::AttemptFeedback>,
     routed: bool,
@@ -59,7 +59,7 @@ where
     }
     let resp = super::framing::exchange_length_prefixed_reported(
         &mut stream.io,
-        raw_query,
+        query,
         query_timeout,
         reporter,
         routed.then_some(stream.next_id),
@@ -132,7 +132,7 @@ impl<D: StreamDialect> StreamPool<D> {
         feedback: Option<CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
         self.exchange_routed(
-            raw_query,
+            (raw_query, Default::default()),
             feedback.map(super::AttemptFeedback::Admitted),
             None,
             None,
@@ -142,7 +142,7 @@ impl<D: StreamDialect> StreamPool<D> {
 
     pub(crate) async fn exchange_routed(
         self: &Arc<Self>,
-        raw_query: &[u8],
+        query: super::WireQuery<'_>,
         feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
         retry: Option<bool>,
@@ -150,11 +150,8 @@ impl<D: StreamDialect> StreamPool<D> {
         let routed = route.is_some();
         exchange_with_route_retry(
             D::LABEL,
-            raw_query,
-            |reporter| async move {
-                self.exchange_once(raw_query, reporter.as_ref(), routed)
-                    .await
-            },
+            query.0,
+            |reporter| async move { self.exchange_once(query, reporter.as_ref(), routed).await },
             |_| async {},
             feedback,
             route,
@@ -165,7 +162,7 @@ impl<D: StreamDialect> StreamPool<D> {
 
     async fn exchange_once(
         &self,
-        raw_query: &[u8],
+        query: super::WireQuery<'_>,
         reporter: Option<&super::AttemptFeedback>,
         routed: bool,
     ) -> anyhow::Result<Vec<u8>> {
@@ -173,7 +170,7 @@ impl<D: StreamDialect> StreamPool<D> {
             &self.lifecycle,
             &self.idle,
             || self.dialect.dial(&self.dial, routed),
-            raw_query,
+            query,
             self.dial.query_timeout,
             reporter,
             routed,

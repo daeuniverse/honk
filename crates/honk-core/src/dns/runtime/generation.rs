@@ -12,7 +12,7 @@ use honk_config::{
 use honk_dns::{
     cache::DnsCacheService,
     compiler::compile,
-    executor::{CacheAccess, DnsOutcome, ExchangeError, QueryInput, route_source},
+    executor::{CacheAccess, DnsOutcome, ExchangeError, QueryInput},
     hosts::NodeHostAlias,
     ir::CompiledPipeline,
     outcome::{BranchTrace, RouteSource},
@@ -26,6 +26,15 @@ use std::{
 };
 
 pub(crate) type Prefixes = BTreeMap<Ipv4Addr, Ipv4Net>;
+
+#[derive(Default)]
+struct CountedTrace(BranchTrace);
+
+impl Drop for CountedTrace {
+    fn drop(&mut self) {
+        crate::stats::dns::record_pipeline_events(&self.0.events);
+    }
+}
 
 pub struct DnsResources {
     pub(crate) pipeline: Arc<CompiledPipeline>,
@@ -140,12 +149,29 @@ impl DnsResources {
             project: true,
             compatibility,
         };
-        let mut trace = BranchTrace::new(evidence.is_some() || query.shared.is_some());
-        trace.sink = Some(self.evidence.clone());
         let guard = crate::observe::flows::dns::LookupGuard::start(query, meta);
-        let run = self
-            .pipeline
-            .execute(&*self.pool, &self.cache, input, &mut trace);
+        let mut counted = CountedTrace(BranchTrace::new(guard.is_some()));
+        let trace = &mut counted.0;
+        trace.sink = Some(self.evidence.clone());
+        let run = async {
+            let result = self
+                .pipeline
+                .execute(&*self.pool, &self.cache, input, trace)
+                .await;
+            if let Some(steps) = trace.steps.take() {
+                crate::observe::flows::dns::policy(
+                    query
+                        .shared
+                        .as_ref()
+                        .and_then(|f| f.domain.as_deref())
+                        .expect("lookup has a DNS name"),
+                    "query",
+                    || steps,
+                    trace.truncated,
+                );
+            }
+            result
+        };
         let mut result = if let Some(mut g) = guard {
             let (r, id) = g
                 .scope(async {
@@ -164,18 +190,19 @@ impl DnsResources {
             run.await
         };
         if let Some(e) = evidence {
-            *e = route_source(input, &trace);
+            *e = trace.route_source();
         }
         if let Ok(o) = &mut result
             && let Some(job) = o.refresh.take()
         {
             let (pipeline, pool, cache) =
                 (self.pipeline.clone(), self.pool.clone(), self.cache.clone());
-            self.background.spawn(async move {
-                let _ = job
-                    .run(&pipeline, &*pool, &cache, &mut BranchTrace::default())
-                    .await;
-            });
+            if !self.background.spawn(async move {
+                let mut trace = CountedTrace::default();
+                let _ = job.run(&pipeline, &*pool, &cache, &mut trace.0).await;
+            }) {
+                crate::stats::record_dns_event(crate::stats::DnsStatEvent::SwrRefreshDropped);
+            }
         }
         use crate::stats::{DnsStatEvent as S, record_dns_event};
         record_dns_event(match &result {
@@ -198,12 +225,13 @@ impl DnsResources {
             let wire = honk_dns::wire::build_dns_query(domain, 1);
             let (p, ex, cache) = (self.pipeline.clone(), self.pool.clone(), self.cache.clone());
             self.prefetch_tasks.spawn(async move {
+                let mut trace = CountedTrace::default();
                 let _ = p
                     .execute(
                         &*ex,
                         &cache,
                         QueryInput::new(&wire, honk_dns::query::IngressProfile::Internal),
-                        &mut BranchTrace::default(),
+                        &mut trace.0,
                     )
                     .await;
             });
@@ -216,12 +244,26 @@ impl DnsResources {
 
     pub(crate) fn claimed(&self, domain: &str) -> Option<Option<&[String]>> {
         let entry = self.node_hosts.get(domain)?;
-        if let Some(observer) = honk_outbound::runtime::flow_observation::current() {
-            observer.publish(honk_outbound::runtime::flow_observation::FlowEvent::Gap(
-                honk_outbound::runtime::flow_observation::GapReason::NotInstrumented,
-            ));
-        }
-        entry.claimed.then_some(entry.tags.as_deref())
+        crate::observe::flows::dns::policy(
+            domain,
+            "node_host_claim",
+            || {
+                [1, 28]
+                    .into_iter()
+                    .zip(entry.choices)
+                    .filter_map(|(ty, choice)| {
+                        choice.map(|c| self.pipeline.node_host_step(ty, c.rule, c.target))
+                    })
+                    .collect()
+            },
+            false,
+        );
+        entry
+            .choices
+            .iter()
+            .flatten()
+            .any(|c| c.target.is_some())
+            .then_some(entry.tags.as_deref())
     }
 
     pub(crate) async fn resolve_claimed(
@@ -229,18 +271,33 @@ impl DnsResources {
         domain: &str,
         tags: Option<&[String]>,
     ) -> anyhow::Result<Vec<IpAddr>> {
-        let mut ips = Box::pin(self.pipeline.execute_node_host(
-            &*self.pool,
-            domain,
-            tags,
-            &mut BranchTrace::default(),
-        ))
-        .await
-        .map_err(|error| match error {
-            ExchangeError::NoMatch => anyhow::anyhow!("no A/AAAA records for {domain}"),
-            cause => cause.into(),
-        })?
-        .ok_or_else(|| anyhow::anyhow!("no A/AAAA records for {domain}"))?;
+        let mut trace = CountedTrace(BranchTrace::new(
+            honk_outbound::runtime::flow_observation::current().is_some(),
+        ));
+        let result =
+            Box::pin(
+                self.pipeline
+                    .execute_node_host(&*self.pool, domain, tags, &mut trace.0),
+            )
+            .await;
+        if let Some(steps) = trace.0.steps.take() {
+            crate::observe::flows::dns::policy(
+                domain,
+                if result.is_err() {
+                    "node_host_failed"
+                } else {
+                    "node_host_result"
+                },
+                || steps,
+                trace.0.truncated,
+            );
+        }
+        let mut ips = result
+            .map_err(|error| match error {
+                ExchangeError::NoMatch => anyhow::anyhow!("no A/AAAA records for {domain}"),
+                cause => cause.into(),
+            })?
+            .ok_or_else(|| anyhow::anyhow!("no A/AAAA records for {domain}"))?;
         if self.strategy == DnsStrategy::PreferIpv6 {
             ips.sort_by_key(IpAddr::is_ipv4);
         }

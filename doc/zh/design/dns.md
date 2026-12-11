@@ -51,8 +51,8 @@ flowchart LR
 - DNS hosts 使用不可变、固定 generation 的快照。有序 `use_host` 来源在请求路由、缓存查询及上游交换前合并。来源语法、优先级与事务性 SIGHUP 行为见[配置指南](../configuration.md)。
 - [`src/dns/`](../../../crates/honk-core/src/dns/) 的模块分工：
     - `runtime.rs` / `runtime/provider.rs` — `DnsRuntime` 与 `DnsServiceProvider`；[generation 与退役](#generation-与-reload)。
-    - `forwarder/`、`engine/`、`planner.rs`、`policy.rs` — [解析管线](#解析管线)与请求/响应策略。
-    - `cache/` — [应答缓存与持久化](#缓存与持久化)。
+    - [`honk-dns`](../../../crates/honk-dns/src/) 为三档配置提供唯一的编译器、执行器、内存缓存与 singleflight。
+    - `persist/`：SQLite 应答持久化；读写遵守缓存发布栅栏。
     - `upstream_pool/`、`transport/` — [上游 session 与 driver](#上游-transport)；`transport/retry.rs` 负责重试判定，`transport/lifecycle.rs` 负责 session 退役，`transport/udp_pool/error_queue.rs` 负责 Linux 错误引用报文接收。
     - `projection/` — 由 generation 持有的路由投影与域名事实协调（[路由投影](#路由投影)）。
     - `service.rs`、`resolver.rs` — 供透明 DNS、`dns.bind`、Clash API 与应用查询访问当前 provider。
@@ -121,14 +121,14 @@ Honk 的独立 bind 可以是 `:53530`、其他空闲端口，或者关闭；它
 
 ## 解析管线
 
-生产路径中的 `DnsService` 调用方在发布缓存之前，要求严格校验查询和响应的报文格式。原始 `DnsForwarder::resolve*` 兼容接口仍供旧的内部调用方使用。
+所有调用方使用同一个已编译管线。执行器在发布前校验报文；core 负责传输 I/O、后台刷新、投影和诊断记录。分支证据按需保留，截断的记录仍是 partial，节点域名决策来自实际采用它的代。
 
 生产路径顺序如下：
 
 | 阶段 | 不变量 |
 | --- | --- |
 | 1. admission 与 generation | `DnsController` 固定一个 runtime，取得该 generation 的 owned query permit；UDP 入口同时取得 controller 持有的进程级 UDP permit。两种 permit 都保留到应答完成；饱和时降级为 `REFUSED`。 |
-| 2. 解析与校验 | adapter 要求一条完整请求。`DnsEngine` 解析 wire，拒绝没有可用问题或有多个问题的请求，生成小写的路由域名而不改变 qname 的大小写，并记录入口 profile。 |
+| 2. 解析与校验 | adapter 要求一条完整请求。`honk-dns` 解析 wire，拒绝没有可用问题或有多个问题的请求，生成小写的路由域名而不改变 qname 的大小写，并记录入口 profile。 |
 | 3. 地址族 gate 与 hosts | `ipv4only`/`ipv6only` 在 hosts 或上游工作前，以 NODATA 拒绝另一地址族。除此之外，不可变 hosts 快照先于请求路由、缓存与上游交换执行。 |
 | 4. 请求规划 | 按源码顺序的请求规则依据路由域名、QTYPE 与逻辑客户端来源选择 reject、`asis` 或命名上游。首条命中。 |
 | 5. 复用 | 符合资格的请求先查询精确身份的正/负缓存；未命中时共用一次 singleflight 交换。不符合资格的请求绕过两者。 |
@@ -206,16 +206,15 @@ Typed refusal 不会变成 stale-cache 应答，也不会变成成功的非偏�
 ```text
 canonical query wire (TXID zeroed)
 + ingress profile
-+ logical request scope
++ resolve_cache_id
 + DNS policy identity
-+ operation (resolve or refresh)
++ original destination (only for asis)
 ```
 
 wire 身份保留 flags、精确的 question 编码、QCLASS 和 EDNS 内容。UDP 声明的大小仍属于入口 profile。逻辑 request scope 在请求路由之后确定，它区分命名上游和 `asis` 目的地址；policy identity 防止跨语义 reload 复用。
 
-客户端 IP 不进缓存身份，也不进持久化身份。不同来源选中同一个命名上游时，共享这份与来源无关的应答；选中不同上游时，scope 会自然隔离，`asis` 仍按原始目的地址隔离。前台的 `FlightKey::Resolve` 包含 resolve 的 `CacheKey`，始终额外区分 strict 和 compatibility mode；只有 preference-sensitive 的 sibling 查询可能改变发布应答时，才加入 `DnsRequestMeta`。其他前台 flight 仍可跨客户端合并。后台的 `FlightKey::Refresh` 只包含 refresh 的 `CacheKey`，发起方 metadata 和 mode 由 leader 捕获。正缓存、负缓存和 stale 命中，都会用当前调用方的 metadata 重新做偏好地址族渲染。
+前台 flight 在键上增加发布 epoch 与兼容模式。等待者共享未压制的原始应答，再叠加胜出分支的视图与本次请求的覆盖。纯视图别名共用规范解析器身份；不同解析图相互隔离。
 
-只被 compatibility mode 接受的响应链，不会进入共享内存缓存，也不会持久化。例如终止于响应路由环或深度上限的链，或者没通过 strict response-template 校验的链。所以后续的 strict 查询不会继承 compatibility-only 的接受结果。HDNS v2 不存执行模式来源，因此恢复的条目在当前进程完成一次上游交换并替换它们之前，只有 compatibility mode 能用；持久化 codec 仍是 v2。
 
 复用只适用于标准的单问题 QUERY：没有 answer 或 authority record，至多一个无 option 的 EDNS-v0 OPT。ECS、COOKIE、任何其他 EDNS option、EDNS-v1、多个 OPT record 或异常 flags，会同时绕过缓存和 singleflight。请求仍走正常的严格交换路径。
 
@@ -226,7 +225,7 @@ wire 身份保留 flags、精确的 question 编码、QCLASS 和 EDNS 内容。U
 | 机制 | 不变量 |
 | --- | --- |
 | 容量 | 最多 16 个 LRU 分片精确划分 `max_cache_size`（钳制为 1–100,000）。每个分片的应答字节预算为 `max(条目容量 × 1 KiB, 65,535 字节)`；单条超过 65,535 字节的应答不缓存。 |
-| 正缓存 TTL | `fixed_domain_ttl` 优先级最高；零表示该域名不缓存。否则，非零 `optimistic_cache_ttl` 覆盖应答最小 TTL。两者均未覆盖时，NOERROR 正应答取所有已遍历非 OPT 记录的最小 TTL，包括零；最小值为零时移除精确缓存槽，不保留新应答。选定的非零 TTL 也会写入缓存中的记录。失败响应码仍使用原有的 TTL 提取规则。 |
+| 正缓存 TTL | 优先取解析器 TTL，其次是固定域名 TTL，再取缓存默认值。均无覆盖时使用非 OPT 记录的最小报文 TTL。 |
 | 负缓存 TTL | NXDOMAIN 使用 `min(SOA TTL, SOA MINIMUM, 300)` 秒；缺少 SOA 或生命周期为零时移除精确缓存槽，不保留应答。SERVFAIL 仍缺省为 60 秒，并将 SOA 得出的生命周期限制在 `1..=300` 秒。`fixed_domain_ttl: 0` 禁止缓存所有响应码的应答，但不移除已有条目。 |
 | NODATA TTL | `ANCOUNT=0` 的 NOERROR 应答以完整报文保留在正缓存槽中。非零 `fixed_domain_ttl` 优先于 SOA 和上限；否则生命周期为 `min(SOA TTL, SOA MINIMUM, 300)`，缺少 SOA 或生命周期为零时移除精确缓存槽，不保留新应答。`optimistic_cache_ttl` 不适用。NODATA 仍可作为过期应答返回；过期改写只改变 SOA TTL，不改变 MINIMUM。 |
 | Stale 处理 | 过期正应答在一小时内仍可用于 serve-stale。普通上游交换失败或已接受的 SERVFAIL 可返回该应答；typed local packet refusal 不可。`optimistic_stale_reply_ttl` 默认为 30 秒；非零值替换每个非 OPT RR 的 TTL，并设置 outcome TTL。`0` 保留缓存中已按策略改写的 TTL，而不是权威 TTL；此时 outcome TTL 由该 wire 的 `extract_min_ttl` 得出，不存在正 TTL 时回退为 60 秒。接近过期的命中会启动去重的 stale-while-revalidate refresh。 |
@@ -234,17 +233,13 @@ wire 身份保留 flags、精确的 question 编码、QCLASS 和 EDNS 内容。U
 
 正、负缓存命中的 outcome，在等待偏好地址族时保留条目原来的过期时刻，不用取整后的 TTL 元数据重算生命周期。
 
-后台刷新命中正缓存时，会一并读出 `Resolve` 缓存槽的发布版本号，即 `revision`。每次已接受的精确 key 发布都会推进版本号，包括负缓存合并和持久化恢复。发布时在分片锁内检查：版本号必须一致，正缓存也必须还在。版本号不符、缓存槽只剩负缓存，或槽已被淘汰时，刷新结果直接丢弃；已淘汰的槽不会因为刷新完成而被重新写入。
+刷新复核正条目版本和 epoch，而非槽版本：不覆盖更新的正条目，单独的负覆盖也不作废刷新。调度前预留全局至多 32 个任务、每叶至多 8 个；每个正版本使用固定的 ±10% 抖动。
 
 匹配且可缓存的 NXDOMAIN，先移除被刷新的正缓存，再写入负缓存；可缓存的正应答或 NODATA 则替换整个缓存槽。NXDOMAIN、NODATA 或零 TTL 的正应答没有可用生命周期时，移除整个槽，包括槽里的负缓存。SERVFAIL 如果没有可用的过期应答回退，就保留正缓存并合并负缓存。
 
-前台仍以最后完成的发布为准。不可缓存的 NXDOMAIN、NODATA 或零 TTL 正应答会移除整个精确缓存槽；可缓存的 NXDOMAIN 仍合并在正缓存之上。举例来说，严格模式的前台 SERVFAIL 可以让兼容模式对已恢复正缓存发起的刷新失去发布资格；等负缓存过期，那个正缓存又会可见。替换受发布 epoch 约束，通过分片的计数维护接口移除条目；转发器禁用缓存时不执行替换。缓存命中时不会递减报文 TTL。
-
-这个保证只适用于内存；缓存槽版本号只在进程内有效，不改变持久化格式，也不改变严格模式的应答 admission。移除正缓存不会让已经保存的 SQLite 行失效。如果在这一行过期前重启，该正缓存可能恢复成只有兼容模式可用：严格模式不会复用它，兼容模式则可能在持久化过期时间之后的一小时内继续提供过期应答。刷新触发条件会把剩余秒数向下取整，所以刷新开始时原应答可能还有至多 `max(min_ttl / 10, 1) + 1` 秒的实际有效期。
-
 启用 `store_dns` 后，一个有界 actor 会把仍保留的正缓存插入同步到 SQLite。actor 把命令队列和 pending set 都限制在 1,024 项，批量写入并按 epoch 隔离；flush 在接纳当前状态之前会丢弃更旧的排队 epoch。
 
-`HDNS` version 2 的条目保存在状态数据库的 `dns_answer` 表里，编码 canonical wire、入口 profile、scope、policy、operation、expiry 和已校验的 response wire。恢复时跳过已过期、损坏、version 不匹配、collision 不匹配和 policy 不匹配的行。编码后超过 4 KiB 的条目在进入批量写入前就被丢弃，并计入 `oversize`，因为表的长度 `CHECK` 会让整个批量事务失败。
+SQLite 编码 v3 保存精确键、胜出视图、叶子上游、到期时间及应答报文。恢复的正条目只有通过策略、问题、到期和响应校验，才能供严格查询复用。原始内容及编码后的行均不得超过 4096 字节；一行超限不丢弃同批其他行。
 
 ## 上游 transport
 
@@ -374,7 +369,7 @@ DNS 诊断用一组互相独立、单调递增的 atomic counter。覆盖的类�
 
 ### 原生诊断、精确失效与客户端历史
 
-`/api/v1/dns/query` 把 cache access 和可选的强制配置 upstream 作为同一个请求的局部 options，贯穿 planning、preferred-family sibling 和 exchange；一次请求固定同一个 DNS generation。强制 upstream 会替换普通请求路由，但保留 hosts/strategy 和响应侧 requery，hosts 命中时也不会虚构一次 upstream exchange。`bypass` 不读正、负、stale 答案，不写缓存，不加入普通 singleflight/refresh，也不启动后台 refresher；普通生产请求不带 override 时语义不变。最多 8 个不同 type，共享 10 秒请求期限、262144 字节的完整 JSON 预算，以及每分钟 30 次的 principal/global 限额。
+原生诊断查询固定同一代，可指定上游或命名解析器，可绕过缓存，不会发布客户端路由事实。见 [API 参考](../reference/api.md)。
 
 Cache list 的 opaque ID 对应 exact-key 的一个 incarnation，检查它不会触发 LRU promotion，也不计入 hit 统计；`persistent:false` 明确表示只覆盖运行时记录。分页固定 filters 和 instance，最多 8 个 snapshot、30 秒、合计 8 MiB；底层淘汰不会释放仍由 snapshot 持有的预算。按 ID 删除只影响那个 incarnation；按完整 name/type 删除可以覆盖不同的 exact 变体。原生和 Clash 的失效共用 DNS/cache owner 的 publication→shard 顺序，并等待持久化删除以及此前 queued put 的确认；旧的 foreground/refresh 复活不了已经确认失效的记录。Flush 只清答案缓存，不清域名路由投影；持久化失败不能假报成功。
 

@@ -66,11 +66,13 @@ honk 使用 dae 設定語法的一個方言。同一段文字在兩者中解析�
 
 ## DNS
 
+下表描述舊 DNS 規則。honk 解析器階段之間使用兩側留空白的 `->`；行首 `->` 可續接上一條鏈，不可跨空行或來源檔案。見[解析器管線](./dns.md#解析器管線)。
+
 | 輸入 | dae 文法 | honk | 案例 |
 |---|---|---|---|
 | request 或 response 規則裡未加引號的 `//` | 不是註解 | `//` 視為資料，不是註解。像 `-> asis // note` 這樣的行尾斜線註解會讓規則無效，honk 產生 `legacy-slash-comment` warning 並省略整條規則；引號內的斜線仍按字面處理。DNS 規則的行尾註解請改用 `#`。 | [dialect-dns-01-slash-comment](../../../crates/honk-config/conformance/cases/dialect/dialect-dns-01-slash-comment.dae), [dialect-dns-01-quoted-slash](../../../crates/honk-config/conformance/cases/dialect/dialect-dns-01-quoted-slash.dae) |
 | `request` 或 `response` 規則裡的 `#`，`qname(a#b) -> reject # note` | `a#b` 是字面值，`# note` 是註解 | 只有引號外、token 開頭的 `#` 才開始註解，`#` 前面可以是空格或定位字元。模式仍是 `a#b`，動作是 `reject`；讀取結果與舊版不同的寫法會產生 `legacy-dns-hash`。字面的 `#` 可以緊貼前文，註解則要在引號外用空白隔開。 | [dialect-dns-02-hash](../../../crates/honk-config/conformance/cases/dialect/dialect-dns-02-hash.dae) |
-| request 或 response 規則裡的 `->` | 一個箭頭 | 規則在第一個引號外的 `->` 處拆開，後面的箭頭留在動作裡，並產生 `legacy-arrow-target` warning。整個動作會轉成小寫，再與上游宣告名稱精確比對：所以 `MixedCase` 選中的是 `mixedcase`，不是名為 `MixedCase` 的宣告。動作和引用的名稱規則沒有變化。 | [dialect-dns-03-two-arrows](../../../crates/honk-config/conformance/cases/dialect/dialect-dns-03-two-arrows.dae), [dialect-dns-03-mixed-action](../../../crates/honk-config/conformance/cases/dialect/dialect-dns-03-mixed-action.dae) |
+| request 或 response 規則裡的 `->` | 一個箭頭 | 舊規則在第一個未加引號的箭頭處分割。其餘箭頭保留在目標中並提示 `legacy-arrow-target`；宣告與參照皆正規化為 ASCII 小寫。 | [dialect-dns-03-two-arrows](../../../crates/honk-config/conformance/cases/dialect/dialect-dns-03-two-arrows.dae), [dialect-dns-03-mixed-action](../../../crates/honk-config/conformance/cases/dialect/dialect-dns-03-mixed-action.dae) |
 | 跨行的 matcher 呼叫，`qname(` 換行 `a.example) -> reject` | 空白（包括換行）都會被跳過 | DNS 不會把多行拼起來。每條不完整的非空行都會被省略，並產生帶位置的 `incomplete-dns-rule`，所以這個範例會產生兩條 warning。DNS 呼叫和動作要寫在同一行。未閉合的引號只產生一條語彙診斷，不再額外加不完整行的 warning；只有所有區塊都在引號外閉合，解析才能繼續。 | [dialect-dns-04-split-call](../../../crates/honk-config/conformance/cases/dialect/dialect-dns-04-split-call.dae) |
 | 帶出站的上游，`u: 'udp://1.1.1.1:53' -> proxy` 或 `u: 'udp://1.1.1.1:53' outbound: proxy` | 箭頭形式被拒絕，因為宣告不能帶 `->`；`outbound: proxy` 形式就是相鄰的兩個宣告 | honk 擴充：兩種寫法都讓上游 `u` 經出站 `proxy` 撥號，兩個字尾也只在 URI 引號外識別。 | [dialect-dns-05-arrow-detour](../../../crates/honk-config/conformance/cases/dialect/dialect-dns-05-arrow-detour.dae), [dialect-dns-05-key-detour](../../../crates/honk-config/conformance/cases/dialect/dialect-dns-05-key-detour.dae) |
 | matcher 呼叫後的文字，`dport(443)junk -> proxy`、`qname(a.example)junk -> reject` | 拒絕：箭頭必須緊接呼叫 | 流量路由會以帶位置的 `trailing-matcher-text` 錯誤拒絕設定；DNS 只發出 warning 並省略整條規則。刪掉 matcher 後面多餘的文字。 | [dialect-dns-06-traffic-junk](../../../crates/honk-config/conformance/cases/dialect/dialect-dns-06-traffic-junk.dae), [dialect-dns-06-dns-junk](../../../crates/honk-config/conformance/cases/dialect/dialect-dns-06-dns-junk.dae) |

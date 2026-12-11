@@ -494,8 +494,10 @@ async fn rule_limit_never_hides_a_running_list() {
     .await
     .unwrap();
     assert_eq!(json!(list)["response"].as_array().unwrap().len(), 4097);
-    let routing = &state.published.load().config.dns.routing;
-    assert_eq!(rules_capability(routing)["max_rules"], 4097);
+    assert_eq!(
+        rules_capability(&state.published.load().config.dns)["max_rules"],
+        4097
+    );
 }
 
 #[tokio::test]
@@ -629,4 +631,24 @@ async fn query_cache_and_log_mask_listener_secrets_but_keep_identity() {
     );
     assert_eq!(page["records"][0]["upstream"], "<redacted>");
     state.dns.provider().unwrap().shutdown().await;
+}
+
+#[tokio::test]
+async fn paused_dns_rejects_a_named_resolver_before_any_exchange() {
+    let cfg = honk_config::parser::parse_dae_config("dns { resolver { local: reply(192.0.2.6) } }")
+        .unwrap();
+    let state = dns_state(cfg).await;
+    let provider = state.dns.provider().unwrap();
+    provider.begin_pause();
+    let err = query(
+        &state,
+        query_request("", json!({"domain":"paused.test","resolver":"local"})),
+        &RequestId("paused".into()),
+    )
+    .await
+    .unwrap_err()
+    .into_response();
+    assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err.headers()["retry-after"], "1");
+    provider.finish_pause().await.unwrap();
 }

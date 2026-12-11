@@ -43,6 +43,41 @@ pub struct ExchangeRequest<'a, S = ()> {
     pub ecs: EcsPolicy,
     pub address: u8,
     pub retry: bool,
+    pub submitted: Submission<'a>,
+}
+
+/// Mark only after the complete DNS request was accepted by the socket or protocol stream.
+#[derive(Clone, Copy, Default)]
+pub struct Submission<'a>(Option<&'a std::sync::atomic::AtomicBool>);
+
+impl Submission<'_> {
+    pub fn record(self) {
+        if let Some(sent) = self.0 {
+            sent.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+struct AttemptTrace<'a> {
+    trace: &'a mut BranchTrace,
+    sent: std::sync::atomic::AtomicBool,
+    id: u16,
+    speculative: bool,
+    address: u8,
+}
+
+impl Drop for AttemptTrace<'_> {
+    fn drop(&mut self) {
+        // A cancelled loser can have sent a request without ever returning a reply.
+        if *self.sent.get_mut() {
+            self.trace.dispatched();
+            self.trace.step(StepTrace::Exchange {
+                resolve_cache_id: self.id,
+                speculative: self.speculative,
+                address: self.address,
+            });
+        }
+    }
 }
 
 pub trait Promotion: Send {
@@ -181,11 +216,13 @@ pub async fn exchange_attempts<S: Default + Send, E: UpstreamExchange<S>>(
                 budget
                     .charge()
                     .inspect_err(|_| trace.events.exchange_budget_exceeded += 1)?;
-                trace.step(StepTrace::Exchange {
-                    resolve_cache_id: id,
+                let attempt = AttemptTrace {
+                    trace,
+                    sent: false.into(),
+                    id,
                     speculative,
                     address,
-                });
+                };
                 let result = exchange
                     .exchange(ExchangeRequest {
                         state: &mut state,
@@ -196,6 +233,7 @@ pub async fn exchange_attempts<S: Default + Send, E: UpstreamExchange<S>>(
                         speculative,
                         address,
                         retry,
+                        submitted: Submission(Some(&attempt.sent)),
                     })
                     .await;
                 match result {
@@ -394,18 +432,9 @@ fn parse(input: QueryInput<'_>) -> Result<(QueryContext, String), ExchangeError>
     Ok((q, domain))
 }
 
-pub fn route_source(input: QueryInput<'_>, trace: &BranchTrace) -> RouteSource {
-    if input.forced.is_some() {
-        return RouteSource::Forced;
-    }
-    match trace.steps.as_ref().and_then(|s| {
-        s.iter().find_map(|step| match step {
-            StepTrace::Rule(index) => Some(index.is_some()),
-            _ => None,
-        })
-    }) {
-        Some(true) => RouteSource::Routing,
-        _ => RouteSource::Default,
+impl BranchTrace {
+    pub fn route_source(&self) -> RouteSource {
+        self.first_source.unwrap_or_default()
     }
 }
 
@@ -428,6 +457,7 @@ impl CompiledPipeline {
             (self.strategy, ty),
             (DnsStrategy::Ipv4Only, 28) | (DnsStrategy::Ipv6Only, 1)
         ) {
+            trace.first_source.get_or_insert(RouteSource::Default);
             return Ok(Choice::Local(
                 make_error_response(q, 0),
                 OutcomeStatus::Rejected,
@@ -470,6 +500,7 @@ impl CompiledPipeline {
         if self.implicit_hosts
             && let Some(choice) = hosts(None)?
         {
+            trace.first_source.get_or_insert(RouteSource::Default);
             return Ok(choice);
         }
         if let Some(n) = input.forced {
@@ -482,6 +513,7 @@ impl CompiledPipeline {
                 .names
                 .get(n.as_ref())
                 .ok_or(ExchangeError::UnknownTarget)?;
+            trace.first_source.get_or_insert(RouteSource::Forced);
             if matches!(self.plans[link.id as usize].spec.action, Action::Hosts) {
                 return hosts(Some(link))?.ok_or(ExchangeError::NoMatch);
             }
@@ -517,18 +549,18 @@ impl CompiledPipeline {
                 if matches!(self.plans[l.id as usize].spec.action, Action::Hosts) {
                     if let Some(choice) = hosts(Some(*l))? {
                         report(trace, &visited, Some(i));
-                        trace.step(StepTrace::Rule(Some(i)));
+                        trace.rule(Some(i));
                         return Ok(choice);
                     }
                     continue;
                 }
                 report(trace, &visited, Some(i));
-                trace.step(StepTrace::Rule(Some(i)));
+                trace.rule(Some(i));
                 return Ok(Choice::Plan(*l));
             }
         }
         report(trace, &visited, None);
-        trace.step(StepTrace::Rule(None));
+        trace.rule(None);
         let link = self.request.fallback.ok_or(ExchangeError::NoMatch)?;
         if matches!(self.plans[link.id as usize].spec.action, Action::Hosts) {
             return hosts(Some(link))?
@@ -634,7 +666,7 @@ impl CompiledPipeline {
                     .render(&q)
                     .map_err(|_| ExchangeError::InvalidResponse)?;
                 return Ok(DnsOutcome {
-                    request_source: route_source(input, trace),
+                    request_source: trace.route_source(),
                     domain,
                     qtype: q.qtype().expect("one question").get(),
                     projection: d.answer.projection.clone(),
@@ -648,6 +680,9 @@ impl CompiledPipeline {
             Choice::Plan(link) => {
                 let key = self.cache_key(&q, link.id, input.metadata).unwrap();
                 let spec = &self.plans[link.id as usize].spec;
+                if spec.cache_off && input.cache != CacheAccess::Bypass {
+                    trace.events.cache_bypassed += 1;
+                }
                 let coalesce = input.cache == CacheAccess::Normal
                     && q.is_coalescable()
                     && !spec.cache_off
@@ -895,7 +930,7 @@ impl CompiledPipeline {
             }
         }
         Ok(DnsOutcome {
-            request_source: route_source(input, trace),
+            request_source: trace.route_source(),
             domain,
             qtype: ty,
             answer: a,
@@ -956,7 +991,9 @@ impl CompiledPipeline {
                     leaf: None,
                 },
             );
-            trace.step(StepTrace::NodeHost(rule));
+            if trace.steps.is_some() {
+                trace.step(self.node_host_step(ty, rule, link.map(|l| l.id)));
+            }
             let Some(link) = link else {
                 return Ok(None);
             };

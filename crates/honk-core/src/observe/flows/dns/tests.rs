@@ -115,7 +115,7 @@ fn dns_rows(detail: &serde_json::Value) -> Vec<&serde_json::Value> {
 }
 
 #[tokio::test]
-async fn node_subtag_selection_marks_only_executed_predicates_partial() {
+async fn node_host_claim_records_the_generation_decision_and_authoritative_failure() {
     use crate::dns::runtime::{
         DnsRuntime, DnsRuntimeParts, DnsServiceProvider, RoutingProjectionSnapshot,
         RuntimeGeneration,
@@ -165,6 +165,8 @@ async fn node_subtag_selection_marks_only_executed_predicates_partial() {
     });
     let provider = Arc::new(DnsServiceProvider::new(runtime));
     let service = DnsService::with_provider(provider.clone());
+    let api = recorder(instance.clone(), &store);
+    service.observer.attach(&api);
     let pinned = service.pin_name_resolution(None).unwrap();
     let hook = crate::dns::node_host::resolver(&service);
 
@@ -202,17 +204,35 @@ async fn node_subtag_selection_marks_only_executed_predicates_partial() {
                 _ => unreachable!(),
             }
             let view = detail(&store, &flow);
-            let expected = if evaluated { "partial" } else { "complete" };
-            assert_eq!(view["trace_status"], expected, "{host} {path}: {view:#}");
-            assert_eq!(view["trace"]["status"], expected);
+            assert_eq!(view["trace_status"], "complete", "{host} {path}: {view:#}");
+            let steps = view["trace"]["steps"].as_array().unwrap();
+            let facts: Vec<_> = steps
+                .iter()
+                .filter(|s| s["data"]["event"] == "node_host_claim")
+                .collect();
             assert_eq!(
-                view["trace"]["missing"],
-                if evaluated {
-                    serde_json::json!(["not_instrumented"])
-                } else {
-                    serde_json::json!([])
-                },
+                facts.len(),
+                usize::from(evaluated),
+                "{host} {path}: {view:#}"
             );
+            if let Some(fact) = facts.first() {
+                assert_eq!(fact["data"]["name"], host);
+                assert_eq!(fact["data"]["steps"].as_array().unwrap().len(), 2);
+                for step in fact["data"]["steps"].as_array().unwrap() {
+                    assert_eq!(
+                        step["value"]["target"].as_str(),
+                        claimed.then_some("providerdoh")
+                    );
+                    assert_eq!(step["value"]["rule"].as_u64(), claimed.then_some(0));
+                }
+            }
+            if path == "paused" && claimed {
+                assert!(
+                    steps
+                        .iter()
+                        .any(|s| s["data"]["event"] == "node_host_failed")
+                );
+            }
         }
     }
     drop(pinned);
@@ -1390,4 +1410,59 @@ async fn a_routed_direct_leaf_dials_as_a_proxy_server() {
     };
     assert_eq!(purpose(true).await, Some("proxy_server"));
     assert_ne!(purpose(false).await, Some("proxy_server"));
+}
+
+#[tokio::test]
+async fn flat_rule_and_resolver_response_are_bound_to_the_executing_branch() {
+    let (_, store, api, _, _, server) = fixture().await;
+    server.abort();
+    let _ = server.await;
+    let config=honk_config::parser::parse_dae_config("dns {\n upstream { local: 'udp://127.0.0.1:53' -> direct }\n resolver {\n checked: local\n -> response {\n rcode(0) -> accept\n fallback: reject(nodata)\n }\n }\n routing {\n qtype(a) -> parallel(checked, local)\n fallback: local\n }\n}").unwrap();
+    struct Reply;
+    #[async_trait::async_trait]
+    impl crate::dns::fixtures::WireFixture for Reply {
+        async fn answer(&self, _: &str, wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+            let q = QueryContext::parse(wire)?;
+            Ok(honk_dns::response::make_address_response(
+                wire,
+                &q,
+                &["192.0.2.3".parse()?],
+                30,
+            ))
+        }
+    }
+    let service =
+        DnsService::standalone(crate::dns::fixtures::scripted(config.dns, Arc::new(Reply)));
+    service.observer.attach(&api);
+    let (flow, obs) = observer(&store);
+    obs.scope(service.resolve(
+        &build_dns_query("observed.test", 1),
+        IngressProfile::Internal,
+    ))
+    .await
+    .unwrap();
+    let view = detail(&store, &flow);
+    let event = view["trace"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["data"]["event"] == "query")
+        .unwrap();
+    let steps = event["data"]["steps"].as_array().unwrap();
+    assert!(event["data"]["lookup_id"].is_string());
+    assert_eq!(steps[0], serde_json::json!({"step":"rule","value":0}));
+    let lane = steps
+        .iter()
+        .position(|s| s["step"] == "enter" && s["value"]["lane"] == 0)
+        .unwrap();
+    let within = &steps[lane + 1..];
+    let end = within.iter().position(|s| s["step"] == "leave").unwrap();
+    assert!(within[..end].iter().any(|s| s["step"] == "response"
+        && s["value"]["resolver"] == "checked"
+        && s["value"]["rule"] == 0
+        && s["value"]["table"].is_u64()));
+    assert_eq!(
+        steps.last().unwrap(),
+        &serde_json::json!({"step":"branch","value":0})
+    );
 }

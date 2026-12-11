@@ -943,6 +943,7 @@ HTTP `cold` 从拨号开始计时，包含适用的目标 TLS 握手，以及一
 | `type` | 请求体 | 可选非空数组，最多八个不同记录类型；默认 `["A"]`。超过上限返回 `413 request_too_large`。 |
 | `cache_mode` | 请求体 | `normal` 为默认值，或 `bypass` |
 | `upstream` | 请求体 | 已配置的上游名称，包括未被规则引用的上游 |
+| `resolver` | 请求体 | 配置中的命名解析器，不区分 ASCII 大小写。与 `upstream` 同时提供返回 400；未知目标返回 422，暂停返回 503。 |
 | `detail` | 查询字符串 | `summary` 为默认值，或 `full` |
 
 支持 A、AAAA、NS、CNAME、SOA、PTR、MX、TXT、SRV、SVCB、HTTPS 和 CAA。
@@ -964,7 +965,7 @@ HTTP `cold` 从拨号开始计时，包含适用的目标 TLS 握手，以及一
 `detail=full` 响应如下；摘要省略 `answers`：
 
 ```json
-{"domain":"example.com.","cache_mode":"normal","query_time":"2026-11-13T00:00:00Z","results":[{"type":"A","question":{"name":"example.com.","type":"A","class":"IN"},"elapsed_ms":12,"cached":false,"cache_entry_id":null,"upstream":"dns1","route":{"source":"default","rule":null},"status":"NOERROR","answers":[{"name":"example.com.","type":"A","class":"IN","ttl":60,"data":"192.0.2.1"}]}]}
+{"domain":"example.com.","cache_mode":"normal","query_time":"2026-11-13T00:00:00Z","results":[{"type":"A","question":{"name":"example.com.","type":"A","class":"IN"},"elapsed_ms":12,"cached":false,"cache_entry_id":null,"resolver":"dns1","upstream":"dns1","route":{"source":"default","rule":null},"status":"NOERROR","answers":[{"name":"example.com.","type":"A","class":"IN","ttl":60,"data":"192.0.2.1"}]}]}
 ```
 
 `route.source` 为 `default`、`dns.routing` 或 `forced`，`route.rule` 可空。缓存结果的 `upstream` 为 `null`。`status` 为响应码；某个类型失败时为 `TIMEOUT`、`REFUSED` 或 `ERROR`。
@@ -977,7 +978,7 @@ DNS 查询、缓存响应和 DNS 日志分页都会遮蔽用于显示的 listene
 
 缓存 GET 只观察运行时精确 key 上的正、负记录（`persistent:false`），不会提升 LRU 优先级，也不计入命中统计。它支持 `name` 精确名称、`domain` 子串、可重复的 `type`、`include_expired=false|true`、`detail`、`limit`（1–1000，默认 100）和 `cursor`。最多保留 8 份绑定过滤器和实例的不可变快照，30 秒，合计 8 MiB；底层记录被淘汰之后，快照占用的空间仍计入预算。
 
-`name` 匹配一个精确名称；`domain` 匹配大小写不敏感的子串。分页结果是 `{observed_at,coverage,entries,total,next_cursor,usage}`，`total` 是匹配的条目数。条目为 `{entry_id,domain,type,class,status,expires_at,stale_until}`，`stale_until` 可空；`detail=full` 时另含 `answers`。
+`name` 匹配一个精确名称；`domain` 匹配大小写不敏感的子串。分页结果是 `{observed_at,coverage,entries,total,next_cursor,usage}`，`total` 是匹配的条目数。条目为 `{entry_id,domain,type,class,status,resolver,winning_view,expires_at,stale_until}`，`stale_until` 可空；`detail=full` 时另含 `answers`。 条目保存规范解析器名。`winning_view` 是胜出分支的 `prefer` 与 `project`，不含请求方的覆盖；重载后读取同一快照的下一页也不重算。
 
 超出这份预算时返回 `503 snapshot_unavailable`。游标无法识别时返回 `410 snapshot_expired`；可识别但过滤器或 `limit` 不同的游标返回 `400 invalid_request`。`entry_id` 标识精确的 incarnation，用旧 ID 删不掉替代它的记录。
 
@@ -1039,7 +1040,7 @@ reload 被拒绝时保留旧的表达式。历史流保留各自 generation 捕�
 
 ### DNS 路由规则
 
-`GET /dns/rules` 以 `{generation_id, request, response}` 返回当前 generation 的 `dns { routing { … } }` 规则。这个接口是只读的；要改 DNS 规则，和改 `/rules` 一样，通过源 PUT 完成。两个列表都按求值顺序排列，末尾恰好一条 `kind: "fallback"`。
+`GET /dns/rules` 返回 `{generation_id, request, response, routing, node_host, resolvers}`。旧 `request` 与 `response` 列表保留 fallback。`routing`、`node_host` 展示扁平声明；`resolvers` 中每项有 `resolver` 名称和独立 `response` 列表。新行包含目标，有源信息时还包含 UTF-8 字节半开区间 `span` 与续行 `segments`。这是配置声明，不代表谓词已经执行。
 
 每条记录含 `rule_id`、从 0 开始的 `index`、`expression`、`action`、`upstream`、`source` 和 `kind`。请求规则的 action 是 `upstream`、`asis`、`reject`；响应规则的是 `accept`、`reject`、`requery`。
 
@@ -1765,6 +1766,15 @@ B = { businessStarts, sources: { cold, periodic, recovery }, trialStarts,
 | `proxyAdmission.timeouts` | 因 admission 期限耗尽而返回的必要代理 stream 或非原始 packet 准备 admission 调用。 |
 | `pressure.retiredUdpPools` | 因压力而选中退役的空闲 UDP socket pool，每个被摘除的 pool 只计一次。 |
 | `pressure.retiredTransports` | 首次因压力而选中退役的空闲 TCP/TLS/H2/QUIC transport pool；恢复已保留的 teardown 不重复计数。 |
+| `exchange_budget_exceeded` | 共享的 12 次交换预算耗尽，拒绝新的尝试。 |
+| `parallel_loser_cancelled` | 已启动且仍在运行的并行败者被取消。 |
+| `fallback_hedged` | 实际发出的备用对冲，不含未获准入的候选。 |
+| `persistence_oversize_dropped` | 一条持久化记录在编码前或编码后超过 4 KiB。 |
+| `swr_refresh_dropped` | 刷新未获准入。 |
+| `swr_refresh_failed` | 已启动的刷新失败。 |
+| `node_host_lookup_failed` | 已接管的节点域名发生权威解析失败。 |
+| `cache_bypassed` | 解析绕过应答缓存。 |
+| `projection_suppressed` | 原本有效的路由投影被关闭；普通的保留不计。 |
 
 `socketAdmission.refused` 和 `socketAdmission.timeouts` 互不重叠。初次竞争、可选 UDP shard 扩容失败和调用方取消，都不算 admission 失败。计数在 admission 处加，不按 singleflight follower 或客户端应答重复加。压力计数表示被选中的资源，不是查询数、丢包数，也不是已经释放的描述符数；一个 transport pool 可能持有多个 socket。DNS admission 失败可能表现为 `SERVFAIL`，和 singleflight 的 `REFUSED` 各自独立。既有的节流失败日志保持不变。
 

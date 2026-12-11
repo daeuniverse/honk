@@ -86,7 +86,7 @@ impl DohClient {
         feedback: Option<crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
         self.exchange_routed(
-            raw_query,
+            (raw_query, Default::default()),
             feedback.map(super::AttemptFeedback::Admitted),
             None,
             None,
@@ -96,7 +96,7 @@ impl DohClient {
 
     pub(crate) async fn exchange_routed(
         self: &Arc<Self>,
-        raw_query: &[u8],
+        query: super::WireQuery<'_>,
         feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
         retry: Option<bool>,
@@ -104,11 +104,8 @@ impl DohClient {
         let routed = route.is_some();
         exchange_with_route_retry(
             "DoH",
-            raw_query,
-            |reporter| async move {
-                self.exchange_once(raw_query, reporter.as_ref(), routed)
-                    .await
-            },
+            query.0,
+            |reporter| async move { self.exchange_once(query, reporter.as_ref(), routed).await },
             |error| {
                 let session = SessionFailure::<H2Session>::session(error);
                 async move {
@@ -126,7 +123,7 @@ impl DohClient {
 
     async fn exchange_once(
         &self,
-        raw_query: &[u8],
+        (raw_query, submitted): super::WireQuery<'_>,
         reporter: Option<&super::AttemptFeedback>,
         routed: bool,
     ) -> anyhow::Result<Vec<u8>> {
@@ -148,6 +145,7 @@ impl DohClient {
             send_stream
                 .send_data(Bytes::from(wire), true)
                 .map_err(|error| session.h2_error("DoH send_data", error))?;
+            submitted.record();
             if let Some(reporter) = reporter {
                 reporter.tx(raw_query.len() as u64);
             }

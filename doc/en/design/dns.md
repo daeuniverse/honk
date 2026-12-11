@@ -51,8 +51,8 @@ The standalone UDP listener runs `min(runtime workers, 4)` receive supervisors o
 
 - [`src/dns/`](../../../crates/honk-core/src/dns/): module ownership:
     - `runtime.rs` / `runtime/provider.rs`: `DnsRuntime` and `DnsServiceProvider`; [generations and retirement](#generations-and-reload).
-    - `forwarder/`, `engine/`, `planner.rs`, `policy.rs`: [resolution pipeline](#resolution-pipeline) and request/response policy.
-    - `cache/`: [answer cache and persistence](#cache-and-persistence).
+    - [`honk-dns`](../../../crates/honk-dns/src/) owns the compiler, executor, in-memory cache and singleflight for all three configuration tiers.
+    - `persist/`: SQLite answer persistence; reads and writes use the live cache publication fence.
     - `upstream_pool/`, `transport/`: [upstream sessions and drivers](#upstream-transports); `transport/retry.rs` owns the retry decision, `transport/lifecycle.rs` owns session retirement, and `transport/udp_pool/error_queue.rs` owns Linux quoted-packet error reception.
     - `projection/`: generation-owned routing projection and domain-fact reconciliation ([routing projection](#routing-projection)).
     - `service.rs`, `resolver.rs`: current-provider access for transparent DNS, `dns.bind`, Clash API, and application lookups.
@@ -121,14 +121,14 @@ honk's optional bind may be `:53530`, another free port, or disabled; it is not 
 
 ## Resolution pipeline
 
-Production `DnsService` callers require strict query/response wire validation before cache publication. The raw `DnsForwarder::resolve*` compatibility surface remains for legacy internal callers.
+All callers use the compiled pipeline. The executor validates the wire before publication; core owns transport I/O, background refresh, projection and diagnostic recording. Branch-local execution evidence is retained only on demand, clipped traces remain partial, and a node-host decision comes from the generation that consumed it.
 
 The production path is ordered as follows:
 
 | Stage | Invariant |
 | --- | --- |
 | 1. Admission and generation | `DnsController` pins one runtime and acquires its generation-owned query permit plus a controller-owned UDP permit for UDP ingress. Both permits remain held through reply completion; saturation degrades to `REFUSED`. |
-| 2. Parse and validate | The adapter requires one complete request. `DnsEngine` parses the wire, rejects zero or multiple usable questions, derives a lowercase routing domain without changing the qname's case, and records the ingress profile. |
+| 2. Parse and validate | The adapter requires one complete request. `honk-dns` parses the wire, rejects zero or multiple usable questions, derives a lowercase routing domain without changing the qname's case, and records the ingress profile. |
 | 3. Family gate and hosts | `ipv4only`/`ipv6only` reject the other address family with NODATA before hosts or upstream work. Otherwise the immutable hosts snapshot runs before request routing, cache, and upstream exchange. |
 | 4. Request planning | Source-ordered request rules choose reject, `asis`, or a named upstream from the routing domain, QTYPE, and logical client source. First match wins. |
 | 5. Reuse | Eligible requests look up the exact-identity positive/negative cache, then share one singleflight exchange on a miss. Ineligible requests bypass both. |
@@ -210,16 +210,15 @@ Cache and persistence use this immutable `CacheKey`:
 ```text
 canonical query wire (TXID zeroed)
 + ingress profile
-+ logical request scope
++ resolve_cache_id
 + DNS policy identity
-+ operation (resolve or refresh)
++ original destination (only for asis)
 ```
 
 The wire identity retains flags, exact question encoding, QCLASS, and EDNS material. UDP advertised size remains part of the ingress profile. The logical request scope is materialized after request routing: it distinguishes named upstreams from `asis` destinations, while policy identity prevents reuse across semantic reloads.
 
-Client IP is not part of cache or persistence identity. Different sources selecting the same named upstream share its source-neutral answer; sources selecting different upstreams partition naturally, and `asis` remains partitioned by original destination. A foreground `FlightKey::Resolve` wraps the resolve `CacheKey`, always adds strict/compatibility mode, and adds `DnsRequestMeta` only when a preference-sensitive sibling query can change the published response. Other foreground flights still coalesce across clients. A background `FlightKey::Refresh` contains only the refresh `CacheKey`; its leader captures the initiating metadata and mode. Positive, negative, and stale cache hits rerun preference rendering with the current caller's metadata.
+The resolve flight adds the publication epoch and compatibility mode to the key. Waiters share the unmodified answer; the caller applies the winning branch view and its own overrides. Pure view aliases share one canonical resolver identity. Different effective resolve graphs do not.
 
-A response chain accepted only by compatibility mode (for example, one ending at a response-routing cycle/depth limit or failing strict response-template validation) is not admitted to shared memory cache or persistence. A later strict lookup therefore cannot inherit compatibility-only acceptance. Because HDNS v2 stores no execution-mode provenance, restored entries remain compatibility-only until a current-process exchange replaces them; the persistence codec stays at v2.
 
 Reuse is limited to a standard single-question QUERY with no answer or authority records and at most one option-free EDNS-v0 OPT. ECS, COOKIE, any other EDNS option, EDNS-v1, multiple OPT records, or unusual flags bypass both cache and singleflight. The request still uses the normal strict exchange path.
 
@@ -230,7 +229,7 @@ Configured ECS is a generation-pinned named-upstream transport policy, not ingre
 | Mechanism | Invariant |
 | --- | --- |
 | Capacity | At most 16 LRU shards divide `max_cache_size` exactly (clamped to 1–100,000). Each shard's answer-byte budget is `max(entry capacity × 1 KiB, 65,535 bytes)`; individual answers over 65,535 bytes are not cached. |
-| Positive TTL | `fixed_domain_ttl` has first priority; zero disables caching for that domain. Otherwise nonzero `optimistic_cache_ttl` overrides the answer minimum TTL. With neither override, a positive NOERROR response uses the minimum of all walked non-OPT record TTLs, including zero; zero supersedes the exact slot without caching. The selected nonzero TTL is also written into cached records. Failure rcodes keep their existing TTL extraction. |
+| Positive TTL | Resolver TTL precedes fixed domain TTL, then the cache default. With no override, retain the minimum non-OPT wire TTL. |
 | Negative TTL | NXDOMAIN uses `min(SOA TTL, SOA MINIMUM, 300)` seconds; missing SOA or zero lifetime supersedes the exact slot without retaining the response. SERVFAIL still defaults to 60 seconds and clamps the SOA-derived lifetime to `1..=300`. `fixed_domain_ttl: 0` prevents caching for every response code without superseding an existing entry. |
 | NODATA TTL | NOERROR with `ANCOUNT=0` retains its full wire in the positive slot. A nonzero `fixed_domain_ttl` overrides SOA and the cap; otherwise lifetime is `min(SOA TTL, SOA MINIMUM, 300)`, with missing SOA or zero superseding the exact slot without caching. `optimistic_cache_ttl` does not apply. NODATA remains stale-eligible; stale rewriting changes SOA TTL, not MINIMUM. |
 | Stale handling | Expired positive answers remain eligible for serve-stale for one hour. An ordinary upstream exchange error or accepted SERVFAIL may return one; typed local packet refusals never do. `optimistic_stale_reply_ttl` defaults to 30 seconds; a non-zero value replaces every non-OPT RR TTL and sets the outcome TTL. `0` preserves cached policy-rewritten TTLs, not authoritative TTLs; the outcome TTL then comes from `extract_min_ttl` of that wire, falling back to 60 seconds when no positive TTL exists. Near-expiry hits start a deduplicated stale-while-revalidate refresh. |
@@ -238,15 +237,11 @@ Configured ECS is a generation-pinned named-upstream transport policy, not ingre
 
 Positive and negative cache-hit outcomes retain the stored expiry across preferred-family waits; rounded TTL metadata never restarts that lifetime.
 
-A background refresh captures the Resolve slot's publication revision with its positive lookup. Every accepted exact publication, including a negative merge or restore, advances that revision. Publication requires the same revision and a retained positive under the shard lock. A matching cacheable NXDOMAIN removes the refreshed positive before storing the negative; a cacheable positive or NODATA replaces the slot. NXDOMAIN, NODATA, or a zero-TTL positive without a usable lifetime removes the whole slot instead, including any negative value. SERVFAIL without eligible stale fallback retains the positive and merges the negative. A newer publication, a negative-only slot, or eviction discards the refresh result; eviction does not allow re-admission without an owner.
-
-Foreground publication remains last-publication-wins. An uncacheable NXDOMAIN, NODATA, or zero-TTL positive removes the whole exact slot; a cacheable NXDOMAIN still merges over the positive. In particular, a strict foreground SERVFAIL can supersede a compatibility refresh of a restored positive, which becomes visible again after the negative expires. Supersession uses the publication epoch and the accounting-aware shard removal, and is disabled when the forwarder's cache is disabled. Cache hits do not count down wire TTLs.
-
-Ordinary response-driven supersession above is in-memory only: removing a positive need not delete its saved SQLite row. Before that row expires, restart can restore it as compatibility-only; strict mode never reuses it. Explicit API cache deletion/flush instead uses an acknowledged persistence barrier and reports failures. The near-expiry trigger floors remaining seconds, so the original can still have up to `max(min_ttl / 10, 1) + 1` seconds of lifetime when refresh begins. Slot revisions are process-local and do not change the persistence format or strict-response admission.
+Refresh rechecks the positive revision and epoch, not the slot revision: a newer positive cannot be overwritten and a negative overlay alone does not invalidate the refresh. Reserve at most 32 jobs overall and eight per leaf before scheduling, with fixed ±10% jitter on each positive version.
 
 When `store_dns` enables persistence, a bounded actor mirrors retained positive insertions to SQLite. The actor limits both its command queue and pending set to 1,024 items, batches writes, and fences them by epoch. A flush discards older queued epochs before admitting the current state.
 
-`HDNS` version 2 entries are rows of the state db's `dns_answer` table and encode canonical wire, ingress profile, scope, policy, operation, expiry, and validated response wire. Restore skips expired, corrupt, version-mismatched, collision-mismatched, and policy-mismatched rows. An entry that encodes to more than 4 KiB is dropped before it is queued for the batch and counted as `oversize`, because the table's size `CHECK` would otherwise fail the whole batch transaction.
+SQLite codec v3 stores exact keys, the winning view, leaf, expiry and response wire. Restored positives can serve strict queries only after policy, question, expiry and response validation. Both the raw payload and the encoded row must fit 4096 bytes; one oversize row cannot discard its neighbours.
 
 ## Upstream transports
 
@@ -382,7 +377,7 @@ Structured DNS failure events reduce errors to bounded `error_kind` classes: for
 
 The counter snapshot remains internal; there is no public DNS metrics endpoint. The opt-in native API separately exposes live diagnostics, exact cache control and completed client outcomes:
 
-- `/dns/query` pins one generation across up to eight requested types, with a ten-second deadline. Request-local `upstream` chooses only a configured upstream; hosts/strategy and response policy remain real. `cache_mode=bypass` cannot read/write/supersede cache, join a writing singleflight or spawn refresh. Ordinary DNS calls retain their production behavior.
+Native queries pin one generation and accept either a forced upstream or a named resolver. They may bypass reuse and never publish client routing facts. See the [API reference](../reference/api.md).
 - Cache inspection returns positive/negative exact-incarnation IDs without promoting LRU or hits. Immutable snapshots are bounded to eight/30 seconds/8 MiB. Exact-ID, name/type and flush mutations share publication-to-shard ordering, await persistence outside synchronous locks, and never clear routing/domain maps. Runtime list coverage is not a persistent-database inventory.
 - The process-owned DNS log records each completed client outcome once, including known source socket/ingress and parseable refusal/error results. Diagnostic calls and background refresh duplicates are excluded. `record_dns_log` defaults true and permits capture under independent DNS-log demand or an explicit runtime `record_dns_log: "on"`, and it retains at most 512 records/8 MiB. When effective recording stops, history is released and cursors expire. Eviction removes whole oldest records and invalidates affected cursors, and restart clears the log. Query/cache/log response projection is capped at 262144 bytes and fails rather than silently clipping answer sets. Cache and log pages end before the entry that would exceed the cap and return `next_cursor`. An entry that exceeds the cap by itself is served alone and whole, because its 65535-byte wire bounds it, so a page walk never stops at it.
 

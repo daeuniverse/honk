@@ -501,7 +501,7 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             let secrets = config.secrets_with(active_config);
             providers["create_options"]["user_agent"] = json!(secrets.mask_borrowed(&ua));
         }
-        let dns_rules = super::dns::rules_capability(&active_config.dns.routing);
+        let dns_rules = super::dns::rules_capability(&active_config.dns);
         (providers, dns_rules)
     };
     providers["can_manage"] = json!(config.can_manage());

@@ -68,7 +68,7 @@ async fn new_asis_socket_with_mark(
 impl UpstreamPool {
     pub(super) async fn query_asis_udp(
         &self,
-        raw_query: &[u8],
+        (raw_query, submitted): crate::dns::transport::WireQuery<'_>,
         destination: SocketAddr,
     ) -> anyhow::Result<Vec<u8>> {
         debug!(%destination, "DNS forwarder: asis UDP dial");
@@ -122,6 +122,7 @@ impl UpstreamPool {
 
         tokio::time::timeout(self.dns_query_timeout, async {
             socket.send(raw_query).await?;
+            submitted.record();
             let mut response = vec![0u8; usize::from(u16::MAX)];
             let received = socket.recv(&mut response).await?;
             response.truncate(received);
@@ -134,7 +135,7 @@ impl UpstreamPool {
 
     pub(super) async fn query_asis_tcp(
         &self,
-        raw_query: &[u8],
+        query: crate::dns::transport::WireQuery<'_>,
         destination: SocketAddr,
     ) -> anyhow::Result<Vec<u8>> {
         debug!(%destination, "DNS forwarder: asis TCP dial");
@@ -148,10 +149,12 @@ impl UpstreamPool {
         )
         .await
         .context("asis TCP connect")?;
-        crate::dns::transport::exchange_length_prefixed(
+        crate::dns::transport::exchange_length_prefixed_reported(
             &mut stream,
-            raw_query,
+            query,
             self.dns_query_timeout,
+            None,
+            None,
         )
         .await
         .context("asis TCP exchange")

@@ -72,6 +72,7 @@ impl UpstreamExchange for LoopbackExchange {
         &self,
         req: ExchangeRequest<'_>,
     ) -> Result<ExchangeReply<Receipt>, ExchangeError> {
+        req.submitted.record();
         let raw_query = req.wire;
         self.calls.fetch_add(1, Ordering::Relaxed);
         let qtype = u16::from_be_bytes([

@@ -1008,6 +1008,7 @@ The body is limited to 4096 bytes. A larger body returns `413 request_too_large`
 | `type` | Body | Optional nonempty array of up to eight distinct record types; default `["A"]`. More types return `413 request_too_large`. |
 | `cache_mode` | Body | `normal` (default) or `bypass` |
 | `upstream` | Body | Configured upstream name, including an otherwise unreferenced upstream |
+| `resolver` | Body | Configured named resolver, ASCII case-insensitive; mutually exclusive with `upstream` (400). Unknown target: 422; paused: 503. |
 | `detail` | Query string | `summary` (default) or `full` |
 
 Supported types are A, AAAA, NS, CNAME, SOA, PTR, MX, TXT, SRV, SVCB, HTTPS and CAA.
@@ -1029,7 +1030,7 @@ Full detail projects validated answer records. Per-type timeouts, refusals and e
 A `detail=full` response follows. The summary omits `answers`:
 
 ```json
-{"domain":"example.com.","cache_mode":"normal","query_time":"2026-11-13T00:00:00Z","results":[{"type":"A","question":{"name":"example.com.","type":"A","class":"IN"},"elapsed_ms":12,"cached":false,"cache_entry_id":null,"upstream":"dns1","route":{"source":"default","rule":null},"status":"NOERROR","answers":[{"name":"example.com.","type":"A","class":"IN","ttl":60,"data":"192.0.2.1"}]}]}
+{"domain":"example.com.","cache_mode":"normal","query_time":"2026-11-13T00:00:00Z","results":[{"type":"A","question":{"name":"example.com.","type":"A","class":"IN"},"elapsed_ms":12,"cached":false,"cache_entry_id":null,"resolver":"dns1","upstream":"dns1","route":{"source":"default","rule":null},"status":"NOERROR","answers":[{"name":"example.com.","type":"A","class":"IN","ttl":60,"data":"192.0.2.1"}]}]}
 ```
 
 `route.source` is `default`, `dns.routing` or `forced`, and `route.rule` is nullable. `upstream` is null for cached results. `status` is the response code, or `TIMEOUT`, `REFUSED` or `ERROR` for a failed type.
@@ -1044,7 +1045,7 @@ Valid root wire questions also use the ordinary strict DNS path. Non-UTF-8 label
 
 `GET /dns/cache` accepts `name`, `domain`, repeated `type`, `include_expired=false|true`, `detail`, `limit` (1–1000, default 100) and `cursor`. Reads neither promote LRU nor count hits. Up to eight immutable snapshots are bound to a filter and instance. They live for 30 seconds within an aggregate 8 MiB wire and metadata budget.
 
-`name` matches one exact name. `domain` matches a case-insensitive substring. The page is `{observed_at,coverage,entries,total,next_cursor,usage}`, where `total` counts matching entries. An entry is `{entry_id,domain,type,class,status,expires_at,stale_until}` with nullable `stale_until`. `detail=full` adds `answers`.
+`name` matches one exact name. `domain` matches a case-insensitive substring. The page is `{observed_at,coverage,entries,total,next_cursor,usage}`, where `total` counts matching entries. An entry is `{entry_id,domain,type,class,status,resolver,winning_view,expires_at,stale_until}` with nullable `stale_until`. `detail=full` adds `answers`. The resolver is the canonical identity saved in the entry. `winning_view` contains the winning branch’s `prefer` and `project`, before caller-specific overrides; neither changes when a later page is read after reload.
 
 Exhausted capacity returns `503 snapshot_unavailable` rather than clipping. An unrecognised cache cursor returns `410 snapshot_expired`. A recognised cursor sent with different filters or a different `limit` returns `400 invalid_request`.
 
@@ -1116,7 +1117,7 @@ Disk edits do not change either response until a reload is accepted. Rejected re
 
 ### DNS routing rules
 
-`GET /dns/rules` returns the `dns { routing { … } }` rules of the running generation as `{generation_id, request, response}`. It is read-only. Edit DNS rules through source PUT, as with `/rules`.
+`GET /dns/rules` returns `{generation_id, request, response, routing, node_host, resolvers}`. The legacy `request` and `response` lists retain their fallbacks. `routing` and `node_host` list flat declarations; each `resolvers` item has its name in `resolver` and its own `response` list. Each new row has its declared target and, when source is available, half-open UTF-8 byte `span` and continuation `segments`. These are declarations, not executed predicates.
 
 Each list is in evaluation order and ends with exactly one `kind: "fallback"` entry. Entries carry `rule_id`, zero-based `index`, `expression`, `action`, `upstream`, `source` and `kind`. Request actions are `upstream`, `asis` and `reject`.
 
@@ -1884,6 +1885,15 @@ All `dns` fields are process-lifetime `u64` event counters shared across active 
 | `proxyAdmission.timeouts` | Mandatory proxy stream or non-raw packet preparation admission calls that return because their admission deadline expires. |
 | `pressure.retiredUdpPools` | Idle UDP socket pools selected for pressure retirement, once per detached pool. |
 | `pressure.retiredTransports` | Idle TCP, TLS, HTTP/2 or QUIC transport pools first selected for pressure retirement; resuming retained teardown does not count again. |
+| `exchange_budget_exceeded` | Attempt refused by the shared 12-exchange budget. |
+| `parallel_loser_cancelled` | Started parallel loser cancelled, excluding completed or unstarted lanes. |
+| `fallback_hedged` | Fallback hedge actually dispatched, excluding ineligible previews. |
+| `persistence_oversize_dropped` | One persistence row over 4 KiB, before or after encoding. |
+| `swr_refresh_dropped` | Refresh admission refused. |
+| `swr_refresh_failed` | Admitted refresh execution failed. |
+| `node_host_lookup_failed` | An authoritative, claimed node-host lookup failed. |
+| `cache_bypassed` | Resolution bypassed the answer cache. |
+| `projection_suppressed` | Projection disabled for an otherwise effective routing update. Ordinary retain is not counted. |
 
 `socketAdmission.refused` and `socketAdmission.timeouts` are disjoint. Initial contention, optional UDP shard-growth misses and caller cancellation do not count as admission failures. Counters advance at admission, not once per singleflight follower or client reply. Pressure counters describe selected resources, not queries, drops or descriptors already released. One transport pool may own multiple sockets. DNS admission failure may render as `SERVFAIL`, independently of singleflight `REFUSED`. Existing throttled failure logging is unchanged.
 

@@ -304,6 +304,15 @@ impl UdpPool {
         query: &[u8],
         reporter: Option<&crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
+        self.exchange_reported((query, Default::default()), reporter)
+            .await
+    }
+
+    pub(crate) async fn exchange_reported(
+        &self,
+        (query, submitted): super::WireQuery<'_>,
+        reporter: Option<&crate::observe::meter::CoreFlowMeter>,
+    ) -> anyhow::Result<Vec<u8>> {
         if query.len() < 12 {
             anyhow::bail!("malformed DNS query");
         }
@@ -350,6 +359,7 @@ impl UdpPool {
         wire[..2].copy_from_slice(&id.to_be_bytes());
         tokio::time::timeout(self.timeout, async {
             self.socket.send(&wire).await?;
+            submitted.record();
             if let Some(reporter) = reporter {
                 reporter.setup_succeeded();
                 reporter.tx(query.len() as u64);

@@ -57,6 +57,10 @@ impl DnsContext {
         self
     }
 
+    pub(crate) fn sync_scope<T>(self, work: impl FnOnce() -> T) -> T {
+        LOOKUP.sync_scope(self, work)
+    }
+
     pub(crate) fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
         LOOKUP.scope(self, future)
     }
@@ -344,6 +348,33 @@ fn addresses(values: &[IpAddr], observer: &FlowObserver) -> Vec<IpAddr> {
         }
     }
     result
+}
+
+pub(crate) fn policy(
+    name: &str,
+    event: &'static str,
+    steps: impl FnOnce() -> Vec<honk_dns::outcome::StepTrace>,
+    truncated: bool,
+) {
+    let Some((observer, recorder)) = authority() else {
+        return;
+    };
+    let context = observer.context();
+    if truncated {
+        observer.publish(FlowEvent::Gap(GapReason::BufferOverflow));
+    }
+    if !recorder.record_flow(
+        context,
+        StepData::DnsPolicy {
+            name: name.to_owned(),
+            event,
+            lookup_id: context.lookup_id,
+            attempt_id: context.attempt_id,
+            steps: steps(),
+        },
+    ) {
+        observer.publish(FlowEvent::Gap(GapReason::NotInstrumented));
+    }
 }
 
 #[derive(Debug)]

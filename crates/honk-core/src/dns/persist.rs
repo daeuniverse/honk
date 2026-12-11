@@ -66,6 +66,7 @@ mod counters {
         pub(super) fn drop_oversize(&self) {
             self.oversize.fetch_add(1, Ordering::Relaxed);
             crate::stats::record_dns_event(crate::stats::DnsStatEvent::PersistenceDrop);
+            crate::stats::record_dns_event(crate::stats::DnsStatEvent::PersistenceOversizeDropped);
             tracing::debug!(reason = "oversize", "DNS persistence write dropped");
         }
 

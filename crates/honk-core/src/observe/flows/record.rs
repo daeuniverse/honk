@@ -352,6 +352,13 @@ pub(crate) enum StepData {
         dns_action: Option<&'static str>,
     },
     Dns(#[serde(with = "DnsLookupWire")] DnsLookup),
+    DnsPolicy {
+        name: String,
+        event: &'static str,
+        lookup_id: Option<uuid::Uuid>,
+        attempt_id: Option<uuid::Uuid>,
+        steps: Vec<honk_dns::outcome::StepTrace>,
+    },
     Datapath {
         plane: Plane,
         action: &'static str,
@@ -434,6 +441,19 @@ impl StepData {
                     + input.as_ref().map_or(0, EvaluationInput::heap_bytes)
                     + rules.capacity() * size_of::<RuleEvaluation>()
                     + rules.iter().map(RuleEvaluation::heap_bytes).sum::<usize>()
+            }
+            Self::DnsPolicy { name, steps, .. } => {
+                use honk_dns::outcome::StepTrace;
+                name.capacity()
+                    + steps.capacity() * size_of::<StepTrace>()
+                    + steps
+                        .iter()
+                        .map(|s| match s {
+                            StepTrace::Response { resolver, .. } => resolver.capacity(),
+                            StepTrace::NodeHost { target, .. } => optional_bytes([target]),
+                            _ => 0,
+                        })
+                        .sum::<usize>()
             }
             Self::Dns(data) => {
                 data.name.capacity()
@@ -546,6 +566,23 @@ impl StepData {
                             "upstream" | "asis" | "accept" | "reject" | "requery"
                         )
                     })
+            }
+            Self::DnsPolicy { name, steps, .. } => {
+                use honk_dns::outcome::StepTrace;
+                *name = super::bounded_display(name, redacted, overflow).unwrap_or_default();
+                for step in steps {
+                    match step {
+                        StepTrace::Response { resolver, .. } => {
+                            *resolver = super::bounded_display(resolver, redacted, overflow)
+                                .unwrap_or_default();
+                        }
+                        StepTrace::NodeHost { target, .. } => {
+                            redact_display(target, redacted, overflow)
+                        }
+                        _ => {}
+                    }
+                }
+                display_text(name)
             }
             Self::Dns(data) => {
                 if data.addresses.len() > MAX_RULE_VALUES

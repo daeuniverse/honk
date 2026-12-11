@@ -86,7 +86,7 @@ impl Doh3Client {
         feedback: Option<crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
         self.exchange_routed(
-            raw_query,
+            (raw_query, Default::default()),
             feedback.map(super::AttemptFeedback::Admitted),
             None,
             None,
@@ -96,15 +96,15 @@ impl Doh3Client {
 
     pub(crate) async fn exchange_routed(
         self: &Arc<Self>,
-        raw_query: &[u8],
+        query: super::WireQuery<'_>,
         feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
         retry: Option<bool>,
     ) -> anyhow::Result<Vec<u8>> {
         super::retry::exchange_with_route_retry(
             "DoH3",
-            raw_query,
-            |reporter| async move { self.exchange_once(raw_query, reporter.as_ref()).await },
+            query.0,
+            |reporter| async move { self.exchange_once(query, reporter.as_ref()).await },
             |error| {
                 let session = SessionFailure::<H3Session>::session(error);
                 async move {
@@ -122,7 +122,7 @@ impl Doh3Client {
 
     async fn exchange_once(
         &self,
-        raw_query: &[u8],
+        (raw_query, submitted): super::WireQuery<'_>,
         reporter: Option<&super::AttemptFeedback>,
     ) -> anyhow::Result<Vec<u8>> {
         let session = self.get_sender().await?;
@@ -151,6 +151,7 @@ impl Doh3Client {
                     Bytes::from(wire),
                     super::body::MAX_DNS_MESSAGE_SIZE,
                     || {
+                        submitted.record();
                         if let Some(r) = reporter {
                             r.tx(raw_query.len() as u64);
                         }
@@ -551,7 +552,7 @@ mod cancel_tests {
             let query = build_dns_query("timeout.example", 1);
             let ((), result) = tokio::join!(
                 async { received.await.unwrap() },
-                client.exchange_once(&query, None)
+                client.exchange_once((&query, Default::default()), None)
             );
             assert!(result.unwrap_err().to_string().contains("timed out"));
             assert_eq!(peer.await.unwrap(), 0x10c);
@@ -601,7 +602,10 @@ mod cancel_tests {
             }
             assert!(first.connection.close_reason().is_none());
             let query = build_dns_query("goaway.example", 1);
-            let answer = client.exchange_once(&query, None).await.unwrap();
+            let answer = client
+                .exchange_once((&query, Default::default()), None)
+                .await
+                .unwrap();
             assert!(super::super::is_valid_response(&query, &answer));
             assert_eq!(client.session.init_count(), 2);
             client.close().await;

@@ -226,29 +226,43 @@ impl DnsService {
     /// a node host would: through its own `subtag()` claim, else bootstrap.
     /// `None` when nothing claims the host. Once its alias target or `subtag()`
     /// path is selected, that path's failure is authoritative.
-    pub(crate) async fn resolve_node_host(
-        &self,
-        domain: &str,
-    ) -> anyhow::Result<Option<Vec<IpAddr>>> {
+    pub async fn resolve_node_host(&self, domain: &str) -> anyhow::Result<Option<Vec<IpAddr>>> {
         let Ok(domain) = normalize_domain(domain) else {
             return Ok(None);
         };
-        let lease = self.provider().map(|provider| provider.try_acquire());
-        // A paused or stopped runtime still decides the claim, so only claimed
-        // hosts fail while DNS is unavailable.
-        let resources = match (&lease, self.provider()) {
-            (Some(Ok(lease)), _) => Arc::clone(lease.runtime().resources()),
-            (Some(Err(_)), Some(provider)) => Arc::clone(provider.current().resources()),
-            _ => self.resources(),
-        };
-        let Some(claim) = node_host_claim(&resources, &domain) else {
+        let provider = self.provider();
+        let lease = provider.as_ref().map(|p| p.try_acquire()).transpose();
+        // Paused DNS still owns claims, including their authoritative failure.
+        let paused = lease.is_err().then(|| provider.as_ref().unwrap().current());
+        let runtime = lease
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map(|l| l.runtime())
+            .or(paused.as_deref());
+        let resources = runtime.map_or_else(|| self.resources(), |r| r.resources().clone());
+        let Some(claim) = self
+            .observer
+            .sync(runtime, || node_host_claim(&resources, &domain))
+        else {
             return Ok(None);
         };
-        let lease = lease.transpose()?;
+        let lease = match &lease {
+            Ok(lease) => lease.as_ref(),
+            Err(error) => {
+                self.node_host_failed(runtime, &domain);
+                return Err((*error).into());
+            }
+        };
+        let mut failure_counted = false;
         let resolve = async {
-            let claimed = async |name: &str, tags: Option<&[String]>| {
+            let mut claimed = async |name: &str, tags: Option<&[String]>| {
                 self.operation()
-                    .run(std::pin::pin!(resources.resolve_claimed(name, tags)))
+                    .run(std::pin::pin!(async {
+                        let result = resources.resolve_claimed(name, tags).await;
+                        failure_counted = result.is_err();
+                        result
+                    }))
                     .await?
             };
             if let NodeHostClaim::Upstream(upstream) = claim {
@@ -266,19 +280,38 @@ impl DnsService {
                 None => Ok(None),
             }
         };
-        self.observer
-            .run(lease.as_ref(), std::pin::pin!(resolve))
-            .await?
+        let result = self
+            .observer
+            .run(lease, std::pin::pin!(resolve))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+        if result.is_err() && !failure_counted {
+            self.node_host_failed(runtime, &domain);
+        }
+        result
+    }
+
+    fn node_host_failed(&self, runtime: Option<&crate::dns::runtime::DnsRuntime>, domain: &str) {
+        crate::stats::record_dns_event(crate::stats::DnsStatEvent::NodeHostLookupFailed);
+        self.observer.sync(runtime, || {
+            crate::observe::flows::dns::policy(domain, "node_host_failed", Vec::new, false)
+        });
     }
 
     /// Whether the current generation's hosts aliases or `subtag()` rules
     /// claim `host`.
     pub(crate) fn claims_node_host(&self, host: &str) -> bool {
-        let resources = self.resources();
-        let aliases = resources.pipeline.hosts.has_aliases();
-        (aliases || !resources.node_hosts.is_empty())
-            && normalize_domain(host)
-                .is_ok_and(|domain| node_host_claim(&resources, &domain).is_some())
+        let runtime = self.provider().map(|p| p.current());
+        let resources = runtime
+            .as_ref()
+            .map_or_else(|| self.resources(), |r| r.resources().clone());
+        (resources.pipeline.hosts.has_aliases() || !resources.node_hosts.is_empty())
+            && normalize_domain(host).is_ok_and(|domain| {
+                self.observer.sync(runtime.as_deref(), || {
+                    node_host_claim(&resources, &domain).is_some()
+                })
+            })
     }
 }
 
@@ -291,6 +324,7 @@ enum NodeHostClaim<'f> {
 
 fn node_host_claim<'f>(resources: &'f DnsResources, domain: &str) -> Option<NodeHostClaim<'f>> {
     if resources.pipeline.hosts.is_alias(domain) {
+        crate::observe::flows::dns::policy(domain, "node_host_alias", Vec::new, false);
         return Some(NodeHostClaim::Alias);
     }
     resources.claimed(domain).map(NodeHostClaim::Upstream)

@@ -394,6 +394,60 @@ async fn forced_score_route_keeps_target_and_nested_attribution() {
 }
 
 #[tokio::test]
+async fn fallback_hedge_refused_during_tls_setup_does_not_count_as_a_dns_send() {
+    use honk_dns::{
+        executor::QueryInput,
+        outcome::{BranchTrace, StepTrace},
+        query::IngressProfile,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let primary = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!(
+        "dns {{\n upstream {{\n primary: 'udp://{}' -> direct\n backup: 'tls://{}' -> direct\n }}\n routing {{ fallback: fallback(primary, backup, wait: 1ms) }}\n}}",
+        primary.local_addr().unwrap(),
+        backup.local_addr().unwrap()
+    );
+    let cfg = honk_config::parser::parse_dae_config(&source).unwrap();
+    let resources = crate::dns::DnsResources::for_config(&cfg.dns).unwrap();
+    let wire = honk_dns::wire::build_dns_query("hedge.test", 1);
+    let mut trace = BranchTrace::new(true);
+    let peer = async {
+        let mut q = [0; 512];
+        let (n, addr) = primary.recv_from(&mut q).await.unwrap();
+        let (mut stream, _) = backup.accept().await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 22);
+        stream.write_all(&[21, 3, 3, 0, 2, 2, 40]).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let reply = honk_dns::response::make_error_response(
+            &honk_dns::query::QueryContext::parse(&q[..n]).unwrap(),
+            0,
+        );
+        primary.send_to(&reply, addr).await.unwrap();
+    };
+    let resolve = resources.pipeline.execute(
+        &*resources.pool,
+        &resources.cache,
+        QueryInput::new(&wire, IngressProfile::Internal),
+        &mut trace,
+    );
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(resolve, peer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap().final_upstream(), Some("primary"));
+    assert_eq!(trace.events.fallback_hedged, 0);
+    assert!(!trace.steps.unwrap().iter().any(|s| matches!(
+        s,
+        StepTrace::Exchange {
+            speculative: true,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
 async fn speculative_dns_reply_is_business_only_after_promotion() {
     use crate::dns::transport::{read_length_prefixed_into, write_length_prefixed};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

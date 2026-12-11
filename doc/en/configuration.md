@@ -315,6 +315,8 @@ See the [routing reference](./reference/routing.md).
 
 ## DNS setup
 
+Keep legacy request/response routing, add named resolvers to it, or use flat client routing with a separate node-host policy. See [DNS resolver pipelines](./reference/dns.md#resolver-pipelines).
+
 Upstream forms are bare `host:port` (UDP) or `udp://`, `tcp://`, `tcp+udp://`/`udp+tcp://`, `tls://`, `https://`, `quic://`, and `h3://` or its alias `http3://`. Add `-> node-or-group` to force the dial path. Every listed transport can use a proxy outbound when the selected leaf supplies its required capability. DoQ and DoH3 require the leaf's UDP-capable `PacketTransport`; a missing proxy registry or packet capability fails closed. Request routing chooses `reject`, `asis`, or a named upstream. Response routing chooses `accept`, `reject`, or a named upstream for a bounded re-query:
 
 ```dae

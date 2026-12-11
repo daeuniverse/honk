@@ -198,7 +198,7 @@ impl PooledTransport {
 
     pub(super) async fn exchange(
         &self,
-        raw_query: &[u8],
+        raw_query: crate::dns::transport::WireQuery<'_>,
         feedback: Option<AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
         retry: bool,

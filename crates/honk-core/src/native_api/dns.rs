@@ -20,7 +20,7 @@ use super::{
     timestamp, types::RequestId,
 };
 use crate::dns::service::name_resolution::diagnostic::{
-    DiagnosticError, DiagnosticFailure, DiagnosticOptions,
+    DiagnosticError, DiagnosticFailure, DiagnosticOptions, DiagnosticTarget,
 };
 use crate::observe::{DnsRecorder, flows::FlowStore};
 use honk_dns::{executor::CacheAccess, outcome::RouteSource, query::IngressProfile};
@@ -137,8 +137,20 @@ struct QueryBody {
     domain: String,
     #[serde(rename = "type")]
     types: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "target_name")]
     upstream: Option<String>,
+    #[serde(default, deserialize_with = "target_name")]
+    resolver: Option<String>,
     cache_mode: Option<String>,
+}
+
+fn target_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let mut name = String::deserialize(d)?;
+    if name.is_empty() {
+        return Err(serde::de::Error::custom("empty DNS target"));
+    }
+    name.make_ascii_lowercase();
+    Ok(Some(name))
 }
 
 pub(super) async fn query(
@@ -197,20 +209,20 @@ pub(super) async fn query(
         ));
     }
     let cache_mode = body.cache_mode.as_deref().unwrap_or("normal");
+    if body.upstream.is_some() && body.resolver.is_some() {
+        return Err(invalid());
+    }
     let options = DiagnosticOptions {
         cache: match cache_mode {
             "normal" => CacheAccess::Normal,
             "bypass" => CacheAccess::Bypass,
             _ => return Err(invalid()),
         },
-        forced_upstream: body
-            .upstream
-            .map(|mut name| {
-                name.make_ascii_lowercase();
-                if name.is_empty() { Err(()) } else { Ok(name) }
-            })
-            .transpose()
-            .map_err(|_| invalid())?,
+        target: match (body.upstream, body.resolver) {
+            (Some(name), _) => Some(DiagnosticTarget::Upstream(name)),
+            (_, Some(name)) => Some(DiagnosticTarget::Resolver(name)),
+            _ => None,
+        },
     };
     state.require_running().map_err(|_| unavailable(id))?;
     state.observation.dns.rate.admit(id)?;
@@ -225,7 +237,7 @@ pub(super) async fn query(
         )
         .await
         .map_err(|error| match error {
-            DiagnosticError::UnknownUpstream => error_response_upstream(id),
+            DiagnosticError::UnknownTarget => error_response_target(id),
             DiagnosticError::Unavailable => unavailable(id),
         })?;
     let mut budget = MAX_RESPONSE_BYTES.saturating_sub(4096);
@@ -238,6 +250,10 @@ pub(super) async fn query(
             Ok(outcome) => {
                 let cached = outcome.is_cached();
                 row["cached"] = json!(cached);
+                row["resolver"] = json!(match (&options.target, outcome.request_source) {
+                    (Some(DiagnosticTarget::Resolver(name)), RouteSource::Forced) => name.as_str(),
+                    _ => outcome.answer.resolver.as_ref(),
+                });
                 row["cache_entry_id"] = json!(
                     outcome
                         .answer
@@ -270,6 +286,7 @@ pub(super) async fn query(
             Err(failure) => {
                 row["cached"] = json!(false);
                 row["cache_entry_id"] = Value::Null;
+                row["resolver"] = Value::Null;
                 row["upstream"] = Value::Null;
                 row["route"] = json!(RequestRoute {
                     source: &result.route,
@@ -294,11 +311,11 @@ pub(super) async fn query(
     )
 }
 
-fn error_response_upstream(id: &RequestId) -> ApiError {
+fn error_response_target(id: &RequestId) -> ApiError {
     error(
         StatusCode::UNPROCESSABLE_ENTITY,
         ErrorCode::UnsupportedValue,
-        "Unknown configured DNS upstream",
+        "Unknown configured DNS target",
         id,
     )
 }

@@ -13,7 +13,7 @@ use super::DnsService;
 pub(crate) type NodeHosts = HashMap<String, Option<Vec<String>>>;
 
 pub(crate) struct NodeHostEntry {
-    pub claimed: bool,
+    pub choices: [Option<honk_dns::ir::NodeHostChoice>; 2],
     pub tags: Option<Vec<String>>,
 }
 
@@ -29,8 +29,8 @@ pub(crate) fn compile(
     hosts
         .into_iter()
         .map(|(host, tags)| {
-            let claimed = pipeline.claims_node_host(&host, tags.as_deref());
-            (host, NodeHostEntry { claimed, tags })
+            let choices = pipeline.node_host_choices(&host, tags.as_deref());
+            (host, NodeHostEntry { choices, tags })
         })
         .collect()
 }
@@ -183,8 +183,11 @@ mod tests {
         assert_eq!(hosts.get("static.example"), Some(&None));
         let p = crate::dns::DnsResources::for_config(&c.dns).unwrap();
         assert!(
-            !p.pipeline
-                .claims_node_host("static.example", hosts["static.example"].as_deref())
+            p.pipeline
+                .node_host_choices("static.example", hosts["static.example"].as_deref())
+                .into_iter()
+                .flatten()
+                .all(|choice| choice.target.is_none())
         );
         let mut c2 = honk_config::parser::parse_dae_config(
             &source.replace("!subtag(skip) -> default", "fallback: default"),

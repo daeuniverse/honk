@@ -2,6 +2,15 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 macro_rules! define_dns_stats {
+    ($($old:ident => $counter:ident,)+ ; $($event:ident => $field:ident,)+) => {
+        define_dns_stats! { $($old => $counter,)+ $($event => $field,)+ }
+
+        pub(crate) fn record_pipeline_events(events: &honk_dns::outcome::Events) {
+            $(if events.$field != 0 {
+                DNS_STATS.counter(DnsStatEvent::$event).fetch_add(events.$field.into(), Ordering::Relaxed);
+            })+
+        }
+    };
     ($($event:ident => $field:ident,)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(crate) enum DnsStatEvent {
@@ -73,6 +82,16 @@ define_dns_stats! {
     OutcomeServfail => outcome_servfail,
     OutcomeRejected => outcome_rejected,
     OutcomeError => outcome_error,
+    ;
+    ExchangeBudgetExceeded => exchange_budget_exceeded,
+    ParallelLoserCancelled => parallel_loser_cancelled,
+    FallbackHedged => fallback_hedged,
+    PersistenceOversizeDropped => persistence_oversize_dropped,
+    SwrRefreshDropped => swr_refresh_dropped,
+    SwrRefreshFailed => swr_refresh_failed,
+    NodeHostLookupFailed => node_host_lookup_failed,
+    CacheBypassed => cache_bypassed,
+    ProjectionSuppressed => projection_suppressed,
 }
 
 static DNS_STATS: LazyLock<DnsStats> = LazyLock::new(DnsStats::default);

@@ -212,6 +212,9 @@ impl UpstreamExchange for LoopbackExchange {
             .get(&(name.clone(), ty))
             .copied()
             .unwrap_or_default();
+        if !req.speculative || !matches!(behavior, Behavior::Ineligible) {
+            req.submitted.record();
+        }
         let wire = match behavior {
             Behavior::Ipv4(ip) => make_address_response(req.wire, &q, &[IpAddr::from(ip)], 17),
             Behavior::Empty => make_error_response(&q, 0),

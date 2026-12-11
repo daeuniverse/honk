@@ -592,6 +592,17 @@ impl Record {
                         .as_ref()
                         .is_none_or(|id| Uuid::try_parse(id).is_ok_and(lookup))
             }
+            StepData::DnsPolicy {
+                lookup_id,
+                attempt_id,
+                ..
+            } => {
+                lookup_id.is_none_or(lookup)
+                    && attempt_id.is_none_or(|id| {
+                        let mut text = Uuid::encode_buffer();
+                        attempt(id.hyphenated().encode_lower(&mut text))
+                    })
+            }
             StepData::Dns(data) => {
                 data.parent_lookup_id.is_none_or(lookup)
                     && data.attempt_id.is_none_or(|id| {

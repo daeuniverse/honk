@@ -1516,13 +1516,8 @@ async fn native_admitted_anonymous_loopback_get_attaches() {
 #[tokio::test]
 async fn x_honk_mode_and_usage_match_openapi_contract() {
     use honk_config::{group::Group, node::Node};
-    use honk_core::control::{
-        netstack::{PacketScope, RuntimeLimits},
-        packet_endpoint::PacketEndpoints,
-    };
     use honk_core::native_api::{NativeServer, NativeState};
     use honk_core::state::StateDb;
-    use honk_netstack::{ExcludeSet, MemoryBudget, Mode};
 
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1559,27 +1554,7 @@ async fn x_honk_mode_and_usage_match_openapi_contract() {
             .unwrap(),
     );
     let server = NativeServer::start(listener, Arc::clone(&state));
-    let budget = MemoryBudget::new(8 * 1024 * 1024);
-    let mut stack = honk_netstack::Config::new([1; 32]);
-    stack.mode = Mode::Transparent {
-        exclude: ExcludeSet::default(),
-    };
-    stack.mtu = 1280;
-    stack.max_flows = 8;
-    stack.memory_limit = 2 * 1024 * 1024;
-    let pair = PacketScope::new(
-        stack,
-        budget,
-        RuntimeLimits {
-            max_slots: 8,
-            control_frames: 8,
-            bulk_frames: 16,
-            max_waiters: 8,
-        },
-        Instant::now(),
-    )
-    .unwrap();
-    let (endpoints, owner) = PacketEndpoints::new(plane, vec![pair], 1).await.unwrap();
+    let (endpoints, owner) = start_packet_owner(plane).await;
     state.sample_usage_now().await.unwrap();
     state.flush_usage().await.unwrap();
 

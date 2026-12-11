@@ -478,26 +478,7 @@ impl ConfigService {
         })
     }
 
-    /// `response` selects the DNS response list; `None` is that list's fallback.
-    pub(crate) fn dns_rule_source(
-        &self,
-        response: bool,
-        index: Option<usize>,
-    ) -> Option<LocatedRule> {
-        self.located_rule(|sources| {
-            let list = if response {
-                &sources.dns_response
-            } else {
-                &sources.dns_request
-            };
-            match index {
-                Some(index) => list.rules.get(index),
-                None => list.fallback.as_ref(),
-            }
-        })
-    }
-
-    fn located_rule(
+    pub(super) fn located_rule(
         &self,
         pick: impl FnOnce(
             &honk_config::parser::source_edit::RuleSourceIndex,

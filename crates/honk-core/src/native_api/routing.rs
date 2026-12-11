@@ -130,6 +130,10 @@ pub(crate) struct RuleSource {
     source_id: String,
     line: usize,
     column: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    span: Option<std::ops::Range<usize>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    segments: Vec<std::ops::Range<usize>>,
 }
 
 /// Split an accepted rule location into its public source and its expression.
@@ -142,6 +146,8 @@ pub(crate) fn located(
             source_id,
             line: location.line,
             column: location.column,
+            span: (!location.segments.is_empty()).then_some(location.span),
+            segments: location.segments,
         },
         location.expression,
     )

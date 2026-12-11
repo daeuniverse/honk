@@ -26,6 +26,9 @@ use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 use tracing_subscriber::prelude::*;
 
+#[path = "clash_api_test/dns_stats.rs"]
+mod dns_stats;
+
 #[path = "clash_api_test/score_verification.rs"]
 mod score_verification;
 

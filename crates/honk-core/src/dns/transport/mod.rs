@@ -39,6 +39,9 @@ use body::{DnsMessageTooLarge, MAX_DNS_MESSAGE_SIZE};
 use doh_message::{build_doh_request, check_doh_status, finish_doh_response};
 use quic::{dns_drivers, quic_connect_endpoint};
 pub(crate) use retry::{RouteExchange, RouteFailures, TcpRouteExchange};
+
+pub(crate) type WireQuery<'a> = (&'a [u8], honk_dns::executor::Submission<'a>);
+
 fn is_valid_response(query: &[u8], response: &[u8]) -> bool {
     honk_dns::query::QueryContext::parse(query)
         .is_ok_and(|query| honk_dns::response::ResponseTemplate::check(&query, response).is_ok())
@@ -54,7 +57,9 @@ pub use doh::DohClient;
 pub use doh3::Doh3Client;
 pub use doq::DoqClient;
 pub use framing::{exchange_length_prefixed, force_dns_id_zero, restore_dns_id};
-pub(crate) use framing::{read_length_prefixed_into, write_length_prefixed};
+pub(crate) use framing::{
+    exchange_length_prefixed_reported, read_length_prefixed_into, write_length_prefixed,
+};
 pub use idle_pool::DotPool;
 pub use idle_pool::TcpPool;
 pub(crate) use lifecycle::{LifecycleSlot, Teardown};

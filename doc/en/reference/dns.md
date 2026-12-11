@@ -42,6 +42,38 @@ dns {
 }
 ```
 
+
+## Resolver pipelines
+
+Tier 0 keeps the legacy `routing.request` and `routing.response` tables. Tier 1 adds named resolvers without replacing those tables. Tier 2 uses flat client `routing` rules; keep its `node_host` rules separate. Do not mix flat and legacy routing, legacy cache scalars and `cache {}`, or legacy request `subtag()` and `node_host`, even across includes.
+
+```dae
+dns {
+    cache { size: 10000 }
+    upstream {
+        primary: 'udp://192.0.2.53:53' -> direct
+        backup: 'tcp://192.0.2.54:53' -> direct
+    }
+    resolver {
+        local {
+            upstream: fallback(primary, backup, wait: 150ms)
+            ttl: 60..300
+        }
+        local_v4: local -> prefer(ipv4)
+    }
+    node_host { qname(suffix: nodes.example) -> primary }
+    routing {
+        qtype(https, svcb) -> reject(nodata)
+        ingress(bind) -> local_v4
+        fallback: local
+    }
+}
+```
+
+Resolver and upstream names share an ASCII case-insensitive namespace; `default` remains a legal upstream, never a resolver. Write a resolver as a block of `key: value` settings or as a stage chain. A continuation starts with a spaced `->` on the next line; comment-only lines are allowed, blank lines break the chain. `response {}` evaluates the returned answer; `upstream(name)` there identifies the actual leaf. An ordered `fallback` can start a hedge after `wait`; `parallel` starts eligible branches together. Resolver references must be acyclic (depth at most 8, at most 4 concurrent leaves).
+
+With an explicit `cache {}` the defaults are `size: 10000`, `ttl: 0` (wire TTL), `neg_ttl: 300`, `stale_ttl: 30`, `stale_retention: 3600` and `persist: true`. Without this block the legacy fixed TTL remains 600 seconds. Changing the effective size requires restart. Resolver TTL takes precedence over `fixed_domain_ttl`, then the cache default. `cache(off)` bypasses reuse; `project(off)` independently inhibits routing updates. Pure `prefer` or `project` wrappers share a cache entry; different resolution chains do not. Unlike legacy response rejection, Tier 2 `reject` and `drop_qtype` never cache or clear routing facts. `reply` defaults to no projection and never clears a family.
+
 ## Fields
 
 | Key | Default | Meaning |
@@ -282,7 +314,7 @@ DNS `sip()` and `ip()` share one IP-or-CIDR decoder. Bare IPv4 and IPv6 addresse
 
 ### Node server hosts
 
-Node server hosts resolve through `global.bootstrap_resolver`, then `/etc/hosts` and the system nameserver, not through DNS routing. A request rule containing `subtag(...)` instead claims the server hosts, including XHTTP download hosts, of nodes from matching subscriptions:
+In Tier 0/1, a request rule containing `subtag(...)` can claim matching subscription node hostnames, including XHTTP download hosts:
 
 ```dae
 dns {
@@ -300,15 +332,15 @@ dns {
 ```
 
 - A chain has no server hostname of its own. Its physical hops keep their own subscription tags.
-- Only `subtag()` rules are evaluated for node hosts; ordinary rules, the fallback and unmatched hosts still use the bootstrap resolver. Other queries carry no subscription, so `subtag()` and `!subtag()` are false for them.
+- Legacy request fallback does not claim a node. In `node_host`, an explicit fallback claims only indexed physical node hosts; omitting it leaves unmatched names to bootstrap. Static nodes have no subscription: neither `subtag` nor its negation matches.
 - A claimed lookup queries only the selected upstream, honors `strategy` and `use_host`, and skips the cache and response rules. It never falls back, so its failure fails the physical node or probe connection.
 - A claim applies to the hostname. It is not an end-to-end policy for the download destination. A download's preliminary URL lookup for routing is best effort; proxied URL domains are still resolved by the proxy, while that proxy's own node-server lookup obeys the rule. Downloads using an explicit bootstrap resolver bypass the hook.
 - Tags attach to the hostname, not the node. Nodes from different subscriptions that share a hostname share the union of their tags, so the first matching rule picks one upstream for that hostname.
-- The rule may combine only with `qname()` and must select an upstream whose every declaration is `-> direct`. Otherwise validation fails with `subtag-dns-condition`, `subtag-dns-action` or `subtag-dns-upstream-route`.
+- A legacy `subtag` rule permits only `qname` companions. All reachable leaf declarations of a `node_host` target must explicitly use `-> direct`. ECS, deadlines, parallel and fallback are allowed; cache, view, hosts, reply and response stages are not.
 - The upstream's own hostname, ECH discovery and the offline `delay` subcommand still use the bootstrap resolver.
 - A host matching a `use_host` [alias](#hosts-snapshot-use_host) resolves to its target instead. If the alias chain ends at an address entry, it resolves to those addresses. Otherwise it resolves as a node host with that name would: through a `subtag()` rule claiming the target, or else bootstrap. A direct address entry matching the original hostname does not claim it through this hook. An address entry at the end of an alias chain is used. Every claimed lookup, including a local address result or a bootstrap target, obeys DNS runtime admission and cancellation. Once the target/subtag path is selected, its failure is authoritative. A reload that removes the alias before the lookup runs resolves the original host as if it had no alias.
 - Aliases are matched against every hostname that reaches the bootstrap resolver, not only node server hosts. That includes the URL host of a subscription, geodata or external UI download that names no explicit bootstrap resolver. It also includes a SOCKS5 node's UDP relay host, and the bootstrap fallback of health checks, latency tests, connectivity probes and internal name resolution. DNS upstream hostnames and ECH discovery do not reach the hook.
-- Each DNS generation precomputes node-host policy outcomes, including nonmatching hosts, from the subscription tags and ordered rules. Native flow traces report `partial` with `not_instrumented` when consuming these outcomes. The node-host rule decision is not captured.
+- Recorded flows show the pinned node-host decision, including indexed misses, aliases and authoritative errors. `bootstrap::query_ech_config` uses the global bootstrap resolver directly, not this table.
 
 ### Request actions
 
@@ -436,7 +468,7 @@ With `optimistic_cache_ttl: 0` and no `fixed_domain_ttl` override, a positive NO
 
 honk rewrites reply TTLs only for a response it caches. An uncacheable query or `optimistic_cache: false` leaves upstream TTLs unchanged. Failure codes other than NXDOMAIN and SERVFAIL, such as REFUSED, follow `optimistic_cache_ttl` and are cached for 600 seconds by default.
 
-Cache lifetime selection uses the original upstream answer's class, response code, and TTL even when response-policy `reject` replaces the reply with synthetic NOERROR. A rejected REFUSED therefore keeps the failure-code TTL rules. A rejected positive NOERROR uses its original TTLs when no configured or fixed override applies.
+For legacy response routing: Cache lifetime selection uses the original upstream answer's class, response code, and TTL even when response-policy `reject` replaces the reply with synthetic NOERROR. A rejected REFUSED therefore keeps the failure-code TTL rules. A rejected positive NOERROR uses its original TTLs when no configured or fixed override applies.
 
 Cache hits do not count down wire record TTLs. Supersession affects memory only. It does not delete a saved persistence row.
 
@@ -446,7 +478,7 @@ NXDOMAIN is cached for `min(SOA TTL, SOA MINIMUM, 300)` seconds. Missing SOA or 
 
 NODATA here means NOERROR with no answer records (`ANCOUNT=0`). A nonempty answer, including a CNAME/DNAME-only answer, remains positive. NODATA retains its full wire response in the positive slot for `min(SOA TTL, SOA MINIMUM, 300)` seconds. A nonzero `fixed_domain_ttl` takes precedence over both SOA and the cap, including when SOA is absent. Without that override, missing SOA or zero lifetime supersedes the exact slot without caching, just as for NXDOMAIN.
 
-Cached NODATA remains eligible for serve-stale. The stale rewrite changes the SOA record TTL, not SOA MINIMUM. A response-policy `reject` applied to upstream NODATA produces an empty NOERROR wire. Its cache lifetime follows the same TTL rules using the rejected answer's SOA, not the synthetic wire. Subsequent requests reuse the synthetic response for that lifetime.
+For legacy response routing: Cached NODATA remains eligible for serve-stale. The stale rewrite changes the SOA record TTL, not SOA MINIMUM. A response-policy `reject` applied to upstream NODATA produces an empty NOERROR wire. Its cache lifetime follows the same TTL rules using the rejected answer's SOA, not the synthetic wire. Subsequent requests reuse the synthetic response for that lifetime.
 
 ### Serve-stale and refresh
 

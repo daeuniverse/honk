@@ -12,12 +12,19 @@ pub async fn exchange_length_prefixed<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    exchange_length_prefixed_reported(stream, raw_query, query_timeout, None, None).await
+    exchange_length_prefixed_reported(
+        stream,
+        (raw_query, Default::default()),
+        query_timeout,
+        None,
+        None,
+    )
+    .await
 }
 
-pub(super) async fn exchange_length_prefixed_reported<S>(
+pub(crate) async fn exchange_length_prefixed_reported<S>(
     stream: &mut S,
-    raw_query: &[u8],
+    (raw_query, submitted): super::WireQuery<'_>,
     query_timeout: Duration,
     reporter: Option<&super::AttemptFeedback>,
     routed_id: Option<u16>,
@@ -41,6 +48,7 @@ where
         } else {
             write_length_prefixed(stream, raw_query).await?;
         }
+        submitted.record();
         if let Some(reporter) = reporter {
             reporter.tx(raw_query.len() as u64);
         }

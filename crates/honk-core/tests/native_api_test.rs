@@ -20,6 +20,42 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
 
+#[path = "native_api_test/dns_pipeline.rs"]
+mod dns_pipeline;
+
+async fn start_packet_owner(
+    plane: ControlPlane,
+) -> (
+    honk_core::control::packet_endpoint::PacketEndpoints,
+    honk_core::control::packet_endpoint::PacketEndpointOwner,
+) {
+    use honk_core::control::{
+        netstack::{PacketScope, RuntimeLimits},
+        packet_endpoint::PacketEndpoints,
+    };
+    use honk_netstack::{ExcludeSet, MemoryBudget, Mode};
+    let mut stack = honk_netstack::Config::new([1; 32]);
+    stack.mode = Mode::Transparent {
+        exclude: ExcludeSet::default(),
+    };
+    stack.mtu = 1280;
+    stack.max_flows = 8;
+    stack.memory_limit = 2 * 1024 * 1024;
+    let scope = PacketScope::new(
+        stack,
+        MemoryBudget::new(8 * 1024 * 1024),
+        RuntimeLimits {
+            max_slots: 8,
+            control_frames: 8,
+            bulk_frames: 16,
+            max_waiters: 8,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    PacketEndpoints::new(plane, vec![scope], 1).await.unwrap()
+}
+
 const SECRET: &str = "native-test-only-secret";
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 

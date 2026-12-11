@@ -77,25 +77,45 @@ impl DnsObserver {
         }
     }
 
+    fn binding(
+        &self,
+        runtime: Option<&crate::dns::runtime::DnsRuntime>,
+    ) -> Option<(
+        honk_outbound::runtime::flow_observation::FlowObserver,
+        super::flows::dns::DnsContext,
+    )> {
+        let observer = honk_outbound::runtime::flow_observation::current()?;
+        let mut binding = super::flows::dns::DnsContext::current();
+        let mut context = observer.context();
+        if let Some(runtime) = runtime {
+            context.generation = runtime.generation().get();
+            binding.catalog = runtime.flow_catalog();
+        }
+        binding.recorder = self.0.owner.read().clone();
+        Some((observer.with_context(context), binding))
+    }
+
+    pub(crate) fn sync<T>(
+        &self,
+        runtime: Option<&crate::dns::runtime::DnsRuntime>,
+        work: impl FnOnce() -> T,
+    ) -> T {
+        match self.binding(runtime) {
+            Some((observer, binding)) => binding.sync_scope(|| observer.sync_scope(work)),
+            None => work(),
+        }
+    }
+
     pub(crate) async fn run<T>(
         &self,
         lease: Option<&crate::dns::runtime::RuntimeLease>,
         future: std::pin::Pin<&mut impl Future<Output = T>>,
     ) -> Result<T, crate::dns::runtime::RuntimeCancelled> {
         let operation = std::pin::pin!(async {
-            let Some(observer) = honk_outbound::runtime::flow_observation::current() else {
-                return future.await;
-            };
-            let mut binding = super::flows::dns::DnsContext::current();
-            let mut context = observer.context();
-            if let Some(lease) = lease {
-                context.generation = lease.runtime().generation().get();
-                binding.catalog = lease.runtime().flow_catalog();
+            match self.binding(lease.map(|l| l.runtime())) {
+                Some((observer, binding)) => binding.scope(observer.scope(future)).await,
+                None => future.await,
             }
-            binding.recorder = self.0.owner.read().clone();
-            binding
-                .scope(observer.with_context(context).scope(future))
-                .await
         });
         match lease {
             Some(lease) => lease.run(operation).await,

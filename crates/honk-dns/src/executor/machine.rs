@@ -289,7 +289,16 @@ impl<S: Default + Send, E: UpstreamExchange<S>> Machine<'_, E, S> {
                     } else {
                         table.select(self.pipeline, &fact)
                     };
-                    trace.step(StepTrace::Response(rule));
+                    if trace.steps.is_some() {
+                        trace.step(StepTrace::Response {
+                            resolver: self.pipeline.plans[usize::from(frame.link.id)]
+                                .label
+                                .to_string(),
+                            table: i,
+                            rule,
+                            target: link.map(|l| l.id),
+                        });
+                    }
                     if let Some(link) = link {
                         let action = &self.pipeline.plans[usize::from(link.id)].spec.action;
                         if legacy && matches!(action, Action::Reject(_)) {
@@ -445,14 +454,18 @@ impl<S: Default + Send, E: UpstreamExchange<S>> Machine<'_, E, S> {
         else {
             unreachable!()
         };
-        let mut lanes: Vec<_> = children
-            .iter()
-            .map(|_| BranchTrace::new(trace.steps.is_some()))
-            .collect();
+        let mut lanes = Lanes {
+            children: children
+                .iter()
+                .map(|_| BranchTrace::new(trace.steps.is_some()))
+                .collect(),
+            parent: trace,
+            group: g.link.id,
+        };
         let active: Vec<_> = children.iter().map(|_| AtomicBool::new(false)).collect();
         let mut tx = Vec::new();
         let mut pending = FuturesUnordered::new();
-        for (i, (&link, lane)) in children.iter().zip(&mut lanes).enumerate() {
+        for (i, (&link, lane)) in children.iter().zip(&mut lanes.children).enumerate() {
             let initial = if i == 0 {
                 Admission::Primary
             } else if *parallel {
@@ -468,6 +481,7 @@ impl<S: Default + Send, E: UpstreamExchange<S>> Machine<'_, E, S> {
                 loop {
                     let mode = *receiver.borrow_and_update();
                     if mode != Admission::Waiting {
+                        lane.hedge_pending = !*parallel && mode == Admission::Preview;
                         active.store(true, Ordering::Relaxed);
                         let speculative = g.speculative || mode == Admission::Preview;
                         let frame = Frame {
@@ -528,7 +542,6 @@ impl<S: Default + Send, E: UpstreamExchange<S>> Machine<'_, E, S> {
                     Either::Right(_) => {
                         tx[started].send_replace(Admission::Preview);
                         started += 1;
-                        trace.events.fallback_hedged += 1;
                         deadline = wait_ms.map(|v| Instant::now() + Duration::from_millis(v));
                         continue;
                     }
@@ -576,19 +589,41 @@ impl<S: Default + Send, E: UpstreamExchange<S>> Machine<'_, E, S> {
                 tx[cursor].send_replace(Admission::Primary);
             }
         };
-        let result = result.map(|(winner, raw)| {
-            trace.step(StepTrace::Branch(winner));
-            if *parallel {
-                trace.events.parallel_loser_cancelled +=
-                    active.iter().filter(|b| b.load(Ordering::Relaxed)).count() as u32;
-            }
-            raw
-        });
         drop(pending);
-        for lane in lanes {
-            trace.merge(lane);
+        drop(lanes);
+        if *parallel {
+            trace.events.parallel_loser_cancelled +=
+                active.iter().filter(|b| b.load(Ordering::Relaxed)).count() as u32;
         }
-        result
+        result.map(|(winner, raw)| {
+            trace.step(StepTrace::Branch(winner));
+            raw
+        })
+    }
+}
+
+struct Lanes<'a> {
+    children: Vec<BranchTrace>,
+    parent: &'a mut BranchTrace,
+    group: u16,
+}
+
+impl Drop for Lanes<'_> {
+    fn drop(&mut self) {
+        // Cancellation drops the pending futures first, leaving their actual prefixes here.
+        for (lane, child) in self.children.drain(..).enumerate() {
+            let recorded = child.steps.as_ref().is_some_and(|s| !s.is_empty());
+            if recorded {
+                self.parent.step(StepTrace::Enter {
+                    group: self.group,
+                    lane,
+                });
+            }
+            self.parent.merge(child);
+            if recorded {
+                self.parent.step(StepTrace::Leave);
+            }
+        }
     }
 }
 

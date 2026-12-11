@@ -247,7 +247,7 @@ impl UpstreamPool {
         &self,
         entry: &UpstreamEntry,
         address: SocketAddr,
-        query: &[u8],
+        query: crate::dns::transport::WireQuery<'_>,
     ) -> anyhow::Result<Vec<u8>> {
         // Drop all exchange/attempt pool references before checking retired owners.
         let _retirement = UdpRetirementDrain(self);
@@ -268,7 +268,7 @@ impl UpstreamPool {
                 }
                 Err(error) => return Err(error),
             };
-            match pool.exchange(query, None).await {
+            match pool.exchange_reported(query, None).await {
                 Ok(response) => return Ok(response),
                 Err(error) if error.is::<UdpPoolCapacity>() => {
                     attempted[attempt] = Some(pool);
@@ -341,7 +341,7 @@ impl UpstreamPool {
         &self,
         entry: &UpstreamEntry,
         route: &DnsDialRoute,
-        raw_query: &[u8],
+        raw_query: crate::dns::transport::WireQuery<'_>,
         business: Option<AttemptFeedback>,
         route_failures: &mut RouteFailures,
         retry: bool,
@@ -466,7 +466,7 @@ impl UpstreamPool {
                     self.exchange_routed(
                         entry,
                         route,
-                        wire,
+                        (wire, req.submitted),
                         state.feedback.clone(),
                         &mut state.failures,
                         retry,
@@ -474,7 +474,11 @@ impl UpstreamPool {
                     .await
                 } else {
                     crate::observe::flows::dns::transport("udp", "udp");
-                    let query = std::pin::pin!(self.exchange_udp_shards(entry, route.target, wire));
+                    let query = std::pin::pin!(self.exchange_udp_shards(
+                        entry,
+                        route.target,
+                        (wire, req.submitted)
+                    ));
                     crate::observe::flows::dns::transport_exchange_scope(wire, query).await
                 }
             };
@@ -603,6 +607,7 @@ impl UpstreamExchange<PoolAttempt> for UpstreamPool {
             );
             #[cfg(test)]
             if let (ExchangeTarget::Named(name), Some(fixture)) = (target, &self.fixture) {
+                request.submitted.record();
                 let wire = fixture.answer(name, wire).await.map_err(failure)?.into();
                 return Ok(ExchangeReply {
                     wire,
@@ -617,9 +622,9 @@ impl UpstreamExchange<PoolAttempt> for UpstreamPool {
                     }
                     let op = async {
                         if !retry && matches!(ingress, IngressProfile::Udp { .. }) {
-                            self.query_asis_udp(wire, dst).await
+                            self.query_asis_udp((wire, request.submitted), dst).await
                         } else {
-                            self.query_asis_tcp(wire, dst).await
+                            self.query_asis_tcp((wire, request.submitted), dst).await
                         }
                     };
                     let op = std::pin::pin!(op);

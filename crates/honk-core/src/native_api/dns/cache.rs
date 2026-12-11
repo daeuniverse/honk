@@ -13,6 +13,8 @@ use honk_dns::cache::CacheKey;
 struct ExactCacheEntry {
     id: String,
     key: CacheKey,
+    resolver: std::sync::Arc<str>,
+    winning_view: honk_dns::outcome::WinningView,
     response: Option<bytes::Bytes>,
     expires_at: Instant,
     stale_until: Option<Instant>,
@@ -219,6 +221,7 @@ fn page(
             .id
             .len()
             .saturating_add(question.name.len())
+            .saturating_add(entry.resolver.len())
             .saturating_add(512);
         let first = rows.is_empty();
         match budget.checked_sub(metadata_cost) {
@@ -249,6 +252,7 @@ fn page(
             return Err(unavailable(id));
         };
         let mut row = json!({"entry_id":entry.id,"domain":question.name,"type":question.rtype,"class":question.class,"status":status,
+            "resolver":entry.resolver.as_ref(),"winning_view":{"prefer":entry.winning_view.prefer,"project":entry.winning_view.project},
             "expires_at":at(snapshot,entry.expires_at),"stale_until":entry.stale_until.map(|value| at(snapshot,value))});
         if snapshot.filters.full {
             let answers = if let Some(response) =
@@ -328,6 +332,7 @@ impl crate::dns::DnsService {
             }
             let cost = size_of::<ExactCacheEntry>()
                 + 192
+                + a.resolver.len()
                 + key.identity.canonical_wire().len()
                 + a.template.bytes().len();
             used = used
@@ -345,6 +350,8 @@ impl crate::dns::DnsService {
             entries.push(ExactCacheEntry {
                 id: cache.entry_id(slot.revision),
                 key: key.clone(),
+                resolver: a.resolver.clone(),
+                winning_view: a.winning_view,
                 response,
                 expires_at,
                 stale_until,

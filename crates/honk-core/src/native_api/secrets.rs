@@ -171,6 +171,7 @@ impl ListenerSecrets {
                         | "exit"
                         | "from_upstream"
                         | "upstream"
+                        | "resolver"
                         | "file"
                         | "path"
                         | "absolute_path"

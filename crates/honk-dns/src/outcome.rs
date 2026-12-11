@@ -151,16 +151,31 @@ impl Events {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "step", content = "value", rename_all = "snake_case")]
 pub enum StepTrace {
     Rule(Option<usize>),
-    NodeHost(Option<usize>),
+    NodeHost {
+        qtype: u16,
+        rule: Option<usize>,
+        target: Option<String>,
+    },
     Exchange {
         resolve_cache_id: u16,
         speculative: bool,
         address: u8,
     },
-    Response(Option<usize>),
+    Response {
+        resolver: String,
+        table: usize,
+        rule: Option<usize>,
+        target: Option<u16>,
+    },
+    Enter {
+        group: u16,
+        lane: usize,
+    },
+    Leave,
     Branch(usize),
     CacheHit,
     Alias,
@@ -193,6 +208,10 @@ pub struct BranchTrace {
     pub sink: Option<Arc<dyn EvidenceSink>>,
     pub events: Events,
     pub steps: Option<Vec<StepTrace>>,
+    pub truncated: bool,
+    pub(crate) first_source: Option<RouteSource>,
+    pub(crate) hedge_pending: bool,
+    dispatched: bool,
 }
 
 impl BranchTrace {
@@ -215,14 +234,34 @@ impl BranchTrace {
     }
 
     pub(crate) fn step(&mut self, s: StepTrace) {
-        if let Some(v) = &mut self.steps
-            && v.len() < 128
-        {
-            v.push(s);
+        if let Some(v) = &mut self.steps {
+            if v.len() < 128 {
+                v.push(s);
+            } else {
+                self.truncated = true;
+            }
         }
     }
 
+    pub(crate) fn rule(&mut self, index: Option<usize>) {
+        self.first_source.get_or_insert(if index.is_some() {
+            RouteSource::Routing
+        } else {
+            RouteSource::Default
+        });
+        self.step(StepTrace::Rule(index));
+    }
+
+    pub(crate) fn dispatched(&mut self) {
+        self.dispatched = true;
+        self.events.fallback_hedged += u32::from(std::mem::take(&mut self.hedge_pending));
+    }
+
     pub(crate) fn merge(&mut self, mut other: Self) {
+        if other.dispatched {
+            self.dispatched();
+        }
+        self.truncated |= other.truncated;
         let a = &mut self.events;
         let b = other.events;
         a.exchange_budget_exceeded += b.exchange_budget_exceeded;
@@ -235,6 +274,7 @@ impl BranchTrace {
         a.cache_bypassed += b.cache_bypassed;
         a.projection_suppressed += b.projection_suppressed;
         if let (Some(v), Some(extra)) = (&mut self.steps, other.steps.take()) {
+            self.truncated |= extra.len() > 128 - v.len();
             v.extend(extra.into_iter().take(128 - v.len()));
         }
     }

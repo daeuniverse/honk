@@ -1051,6 +1051,15 @@ async fn get_outbound_stats(State(s): State<Arc<ClashState>>) -> Json<serde_json
         "outbounds": per_outbound,
         "xdp": s.stats.xdp_json(true),
         "dns": {
+            "exchange_budget_exceeded": dns.exchange_budget_exceeded,
+            "parallel_loser_cancelled": dns.parallel_loser_cancelled,
+            "fallback_hedged": dns.fallback_hedged,
+            "persistence_oversize_dropped": dns.persistence_oversize_dropped,
+            "swr_refresh_dropped": dns.swr_refresh_dropped,
+            "swr_refresh_failed": dns.swr_refresh_failed,
+            "node_host_lookup_failed": dns.node_host_lookup_failed,
+            "cache_bypassed": dns.cache_bypassed,
+            "projection_suppressed": dns.projection_suppressed,
             "socketAdmission": {
                 "refused": dns.socket_admission_refused,
                 "timeouts": dns.socket_admission_timeout,

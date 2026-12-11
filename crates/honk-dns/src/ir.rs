@@ -166,6 +166,12 @@ pub(crate) enum Matcher {
     Upstream(Vec<String>),
 }
 
+#[derive(Clone, Copy)]
+pub struct NodeHostChoice {
+    pub rule: Option<usize>,
+    pub target: Option<u16>,
+}
+
 impl CompiledPipeline {
     pub fn resolve_cache_id(&self, name: &str) -> Option<u16> {
         self.names.get(name).map(|l| l.id)
@@ -219,37 +225,51 @@ impl CompiledPipeline {
         !self.node_host.rules.is_empty() || self.node_host.fallback.is_some()
     }
 
-    pub fn claims_node_host(&self, domain: &str, tags: Option<&[String]>) -> bool {
-        if self.node_host.fallback.is_some() {
-            return true;
+    pub fn node_host_choices(
+        &self,
+        domain: &str,
+        tags: Option<&[String]>,
+    ) -> [Option<NodeHostChoice>; 2] {
+        [1, 28].map(|ty| {
+            if matches!(
+                (self.strategy, ty),
+                (DnsStrategy::Ipv4Only, 28) | (DnsStrategy::Ipv6Only, 1)
+            ) {
+                return None;
+            }
+            let wire = crate::wire::build_dns_query(domain, ty);
+            let q = QueryContext::parse(&wire).ok()?;
+            let (rule, link) = self.node_host.select(
+                self,
+                &Facts {
+                    query: &q,
+                    domain,
+                    meta: DnsRequestMeta::EMPTY,
+                    tags,
+                    wire: None,
+                    leaf: None,
+                },
+            );
+            Some(NodeHostChoice {
+                rule,
+                target: link.map(|l| l.id),
+            })
+        })
+    }
+
+    pub fn node_host_step(
+        &self,
+        qtype: u16,
+        rule: Option<usize>,
+        target: Option<u16>,
+    ) -> crate::outcome::StepTrace {
+        crate::outcome::StepTrace::NodeHost {
+            qtype,
+            rule,
+            target: target
+                .and_then(|id| self.resolve_label(id))
+                .map(ToString::to_string),
         }
-        [1, 28]
-            .into_iter()
-            .filter(|ty| {
-                !matches!(
-                    (self.strategy, *ty),
-                    (DnsStrategy::Ipv4Only, 28) | (DnsStrategy::Ipv6Only, 1)
-                )
-            })
-            .any(|ty| {
-                let wire = crate::wire::build_dns_query(domain, ty);
-                QueryContext::parse(&wire).is_ok_and(|q| {
-                    self.node_host
-                        .select(
-                            self,
-                            &Facts {
-                                query: &q,
-                                domain,
-                                meta: DnsRequestMeta::EMPTY,
-                                tags,
-                                wire: None,
-                                leaf: None,
-                            },
-                        )
-                        .1
-                        .is_some()
-                })
-            })
     }
 
     pub fn geosite_matchers(&self) -> Vec<&Arc<honk_matcher::domain::GeositeMatcher>> {

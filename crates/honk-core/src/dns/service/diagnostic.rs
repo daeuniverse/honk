@@ -104,11 +104,18 @@ impl PinnedNameResolver {
         alias_first: bool,
     ) -> anyhow::Result<Vec<IpAddr>> {
         let mut operation = self.service.operation();
-        let claim = || self.resources.claimed(domain);
+        let claim = || {
+            self.service
+                .observer
+                .sync(self.runtime.as_ref().map(|l| l.runtime()), || {
+                    self.resources.claimed(domain)
+                })
+        };
         // Destinations select before admission; a physical alias selects its own target instead.
         let destination_claim = (!alias_first).then(claim);
         let lookup = Box::pin(async {
             if alias_first && let Some(alias) = self.resources.node_host_alias(domain)? {
+                crate::observe::flows::dns::policy(domain, "node_host_alias", Vec::new, false);
                 let addresses = self.resolve_pinned_alias(alias).await?;
                 return self.select_fallback_families(domain, addresses);
             }
@@ -174,16 +181,21 @@ impl DnsService {
     }
 }
 
+pub(crate) enum DiagnosticTarget {
+    Upstream(String),
+    Resolver(String),
+}
+
 #[derive(Default)]
 pub(crate) struct DiagnosticOptions {
     pub cache: CacheAccess,
-    pub forced_upstream: Option<String>,
+    pub target: Option<DiagnosticTarget>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DiagnosticError {
-    #[error("unknown configured DNS upstream")]
-    UnknownUpstream,
+    #[error("unknown configured DNS target")]
+    UnknownTarget,
     #[error("DNS query admission is unavailable")]
     Unavailable,
 }
@@ -262,13 +274,19 @@ async fn run(
     options: &DiagnosticOptions,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<DiagnosticAnswer>, DiagnosticError> {
-    if options
-        .forced_upstream
-        .as_ref()
-        .is_some_and(|name| !resources.pool.contains_upstream(name))
-    {
-        return Err(DiagnosticError::UnknownUpstream);
-    }
+    let forced = match &options.target {
+        None => None,
+        Some(DiagnosticTarget::Upstream(name)) if resources.pool.contains_upstream(name) => {
+            Some(name.as_str())
+        }
+        Some(DiagnosticTarget::Resolver(name))
+            if resources.pipeline.resolve_cache_id(name).is_some()
+                && !resources.pool.contains_upstream(name) =>
+        {
+            Some(name.as_str())
+        }
+        Some(_) => return Err(DiagnosticError::UnknownTarget),
+    };
     operation
         .run(async {
             let mut results = Vec::with_capacity(types.len());
@@ -284,7 +302,7 @@ async fn run(
                         resources.resolve(
                             &crate::observe::DnsTelemetry::new(&query, IngressProfile::Api, false),
                             DnsRequestMeta::EMPTY.with_origin(DnsRequestOrigin::Api),
-                            options.forced_upstream.as_deref(),
+                            forced,
                             options.cache,
                             false,
                             Some(&mut route),
@@ -343,7 +361,7 @@ mod tests {
                 "forced.test",
                 &[1],
                 &DiagnosticOptions {
-                    forced_upstream: Some("default".into()),
+                    target: Some(DiagnosticTarget::Upstream("default".into())),
                     cache: CacheAccess::Bypass,
                 },
                 tokio::time::Instant::now() + Duration::from_secs(1),
@@ -361,5 +379,19 @@ mod tests {
             [std::net::IpAddr::from([192, 0, 2, 9])]
         );
         assert!(service.cache().snapshot(|_, _| true, 1).is_empty());
+        assert!(matches!(
+            service
+                .diagnostic(
+                    "forced.test",
+                    &[1],
+                    &DiagnosticOptions {
+                        target: Some(DiagnosticTarget::Resolver("default".into())),
+                        ..Default::default()
+                    },
+                    tokio::time::Instant::now() + Duration::from_secs(1)
+                )
+                .await,
+            Err(DiagnosticError::UnknownTarget)
+        ));
     }
 }

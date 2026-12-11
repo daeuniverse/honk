@@ -5766,7 +5766,7 @@ paths:
       tags:
         - DNS
       summary: Execute a routed diagnostic DNS query
-      description: 'POST because the query has side effects: it sends live DNS traffic and, with cache_mode normal, writes the runtime cache. The name, types and upstream travel in the JSON body, not in the URL. Requires resources.dns_query.available; without it the request returns 404 capability_not_supported.'
+      description: 'Executes a live diagnostic without client routing projection. Normal mode can write the answer cache. Optional upstream and resolver targets are mutually exclusive (400); an unknown target is unsupported (422). Paused DNS returns 503.'
       x-permission: control
       security:
         - bearerAuth: []
@@ -5808,6 +5808,7 @@ paths:
                       - type: A
                         cached: false
                         cache_entry_id: dns-entry-01HZX4K8W5
+                        resolver: alidns
                         upstream: alidns
                         route:
                           source: dns.routing
@@ -5826,6 +5827,7 @@ paths:
                       - type: AAAA
                         cached: false
                         cache_entry_id: null
+                        resolver: alidns
                         upstream: alidns
                         route:
                           source: dns.routing
@@ -6046,6 +6048,8 @@ paths:
                     entries:
                       - entry_id: dns-entry-01HZX4K8W5
                         domain: example.com.
+                        resolver: alidns
+                        winning_view: {prefer: 'off', project: true}
                         type: A
                         class: IN
                         status: NOERROR
@@ -6059,6 +6063,8 @@ paths:
                         stale_until: null
                       - entry_id: dns-entry-01HZX4K8W6
                         domain: missing.example.com.
+                        resolver: googledns
+                        winning_view: {prefer: ipv4, project: false}
                         type: A
                         class: IN
                         status: NXDOMAIN
@@ -6253,12 +6259,10 @@ paths:
         - DNS
       summary: Read the running generation's DNS routing rules
       description: |
-        Requires resources.dns_rules.available. Return the DNS routing rules of the
-        running generation, which is the accepted configuration, as two ordered lists:
-        request rules pick how a query is resolved, and response rules decide whether
-        an answer is accepted, rejected or re-queried. Each list is in evaluation order
-        and ends with exactly one fallback entry. A fallback the configuration does not
-        write still appears, with the engine's default action and a null source.
+        Read the accepted generation, not an execution trace. The compatibility request and
+        response lists each end in exactly one fallback. Flat routing, node_host, and each
+        named resolver's response declarations are separate ordered lists. A missing node_host
+        fallback does not claim unmatched hosts. Source spans are original UTF-8 byte offsets.
         A rule the configuration parser omitted with a diagnostic is not listed.
         This resource is read-only. Rules are edited by replacing the source that holds
         them with PUT /api/v1/config/sources/{source_id}, the same as traffic rules;
@@ -6290,6 +6294,9 @@ paths:
                 running:
                   value:
                     generation_id: generation-42
+                    routing: []
+                    node_host: []
+                    resolvers: []
                     request:
                       - rule_id: dns_request:0
                         index: 0
@@ -12386,6 +12393,7 @@ components:
         - $ref: '#/components/schemas/DatapathStep'
         - $ref: '#/components/schemas/DialModeStep'
         - $ref: '#/components/schemas/DnsStep'
+        - $ref: '#/components/schemas/DnsPolicyStep'
         - $ref: '#/components/schemas/RerouteStep'
         - $ref: '#/components/schemas/OutboundStep'
         - $ref: '#/components/schemas/ConnectionStep'
@@ -12397,6 +12405,7 @@ components:
           datapath: '#/components/schemas/DatapathStep'
           dial_mode: '#/components/schemas/DialModeStep'
           dns: '#/components/schemas/DnsStep'
+          dns_policy: '#/components/schemas/DnsPolicyStep'
           reroute: '#/components/schemas/RerouteStep'
           outbound: '#/components/schemas/OutboundStep'
           connection: '#/components/schemas/ConnectionStep'
@@ -12669,6 +12678,79 @@ components:
         reason:
           type: string
           minLength: 1
+    DnsPolicyStep:
+      allOf:
+        - $ref: '#/components/schemas/StepCommon'
+        - type: object
+          required: [stage, data]
+          properties:
+            stage: {const: dns_policy}
+            data:
+              type: object
+              required: [name, event, lookup_id, attempt_id, steps]
+              properties:
+                name: {type: string, minLength: 1}
+                lookup_id: {type: [string, 'null']}
+                attempt_id: {type: [string, 'null']}
+                event: {enum: [query, node_host_claim, node_host_result, node_host_alias, node_host_failed]}
+                steps:
+                  type: array
+                  maxItems: 128
+                  items:
+                    type: object
+                    required: [step]
+                    oneOf:
+                      - properties:
+                          step: {const: rule}
+                          value: {$ref: '#/components/schemas/NullableSafeUInt'}
+                        required: [value]
+                      - properties:
+                          step: {const: node_host}
+                          value:
+                            type: object
+                            required: [qtype, rule, target]
+                            properties:
+                              qtype: {enum: [1, 28]}
+                              rule: {$ref: '#/components/schemas/NullableSafeUInt'}
+                              target: {type: [string, 'null']}
+                        required: [value]
+                      - properties:
+                          step: {const: response}
+                          value:
+                            type: object
+                            required: [resolver, table, rule, target]
+                            properties:
+                              resolver: {type: string}
+                              table: {$ref: '#/components/schemas/SafeUInt'}
+                              rule: {$ref: '#/components/schemas/NullableSafeUInt'}
+                              target: {$ref: '#/components/schemas/NullableSafeUInt'}
+                        required: [value]
+                      - properties:
+                          step: {const: exchange}
+                          value:
+                            type: object
+                            required: [resolve_cache_id, speculative, address]
+                            properties:
+                              resolve_cache_id: {$ref: '#/components/schemas/SafeUInt'}
+                              speculative: {type: boolean}
+                              address: {enum: [0, 1]}
+                        required: [value]
+                      - properties:
+                          step: {const: enter}
+                          value:
+                            type: object
+                            required: [group, lane]
+                            properties:
+                              group: {$ref: '#/components/schemas/SafeUInt'}
+                              lane: {$ref: '#/components/schemas/SafeUInt'}
+                        required: [value]
+                      - properties:
+                          step: {const: branch}
+                          value: {$ref: '#/components/schemas/SafeUInt'}
+                        required: [value]
+                      - properties:
+                          step: {enum: [leave, cache_hit, alias]}
+                        not: {required: [value]}
     DnsStep:
       allOf:
         - $ref: '#/components/schemas/StepCommon'
@@ -13382,7 +13464,19 @@ components:
               $ref: '#/components/schemas/NullableSafeUInt'
               minimum: 1
               description: One-based UTF-8 byte column of the rule's first token, or null if unknown.
+            span:
+              $ref: '#/components/schemas/SourceByteRange'
+            segments:
+              type: array
+              items: {$ref: '#/components/schemas/SourceByteRange'}
       description: Source location, or null when unavailable. Coordinates refer to the original source before listener secrets are masked.
+    SourceByteRange:
+      type: object
+      required: [start, end]
+      description: Zero-based, half-open UTF-8 byte offsets in the original source.
+      properties:
+        start: {$ref: '#/components/schemas/SafeUInt'}
+        end: {$ref: '#/components/schemas/SafeUInt'}
     RoutingRule:
       type: object
       required:
@@ -13525,6 +13619,7 @@ components:
         - cached
         - cache_entry_id
         - upstream
+        - resolver
         - route
         - status
         - elapsed_ms
@@ -13538,6 +13633,9 @@ components:
           type:
             - string
             - 'null'
+        resolver:
+          type: [string, 'null']
+          description: Identity of the resolver that produced the result, or null without an answer.
         upstream:
           type:
             - string
@@ -13560,6 +13658,7 @@ components:
     DnsQueryRequest:
       type: object
       additionalProperties: false
+      not: {required: [upstream, resolver]}
       required:
         - domain
       properties:
@@ -13580,6 +13679,10 @@ components:
           type: string
           minLength: 1
           description: Force this upstream from dns.upstream instead of dns.routing.
+        resolver:
+          type: string
+          minLength: 1
+          description: Force a configured named resolver; names use ASCII case folding.
         cache_mode:
           type: string
           enum:
@@ -13632,7 +13735,16 @@ components:
         - status
         - expires_at
         - stale_until
+        - resolver
+        - winning_view
       properties:
+        resolver: {type: string, minLength: 1}
+        winning_view:
+          type: object
+          required: [prefer, project]
+          properties:
+            prefer: {enum: ['off', ipv4, ipv6]}
+            project: {type: boolean}
         entry_id:
           type: string
           minLength: 1
@@ -13829,13 +13941,37 @@ components:
         properties:
           upstream:
             type: 'null'
+    DnsPipelineRules:
+      type: array
+      items:
+        type: object
+        required: [index, kind, expression, target, source]
+        properties:
+          index: {$ref: '#/components/schemas/SafeUInt'}
+          kind: {enum: [rule, fallback]}
+          expression: {type: string, minLength: 1}
+          target: {type: string, minLength: 1, description: 'Normalized stage list in JSON text.'}
+          source: {$ref: '#/components/schemas/RuleSource'}
     DnsRuleList:
       type: object
       required:
         - generation_id
         - request
         - response
+        - routing
+        - node_host
+        - resolvers
       properties:
+        routing: {$ref: '#/components/schemas/DnsPipelineRules'}
+        node_host: {$ref: '#/components/schemas/DnsPipelineRules'}
+        resolvers:
+          type: array
+          items:
+            type: object
+            required: [resolver, response]
+            properties:
+              resolver: {type: string, minLength: 1}
+              response: {$ref: '#/components/schemas/DnsPipelineRules'}
         generation_id:
           type: string
           minLength: 1
