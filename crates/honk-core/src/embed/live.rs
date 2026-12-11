@@ -368,44 +368,157 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let opts = crate::embed::tests::options(dir.path());
         let rt = EmbeddedRuntime::open(opts).unwrap();
-        rt.handle().block_on(async { let engine=rt.engine();let (pool,dns,published,store)={let mut slot=engine.inner.life.lock().await;let crate::embed::Mode::Live(l)=&mut slot.mode else{panic!()};let Some(Capture::Standby(s))=l.capture.take() else {panic!()};let plane=s.reclaim().await.unwrap();let h=(plane.connection_pool(),plane.dns_service(),plane.published(),l.store.clone());l.capture=Some(Capture::Standby(Standby::start(plane)));h};
-            let p=crate::embed::tests::Protect::new();let r=engine.api_router();crate::embed::tests::update(&r,"before bad runtime").await;let orig=published.load().config.clone();let mut bad=(*orig).clone();bad.routing.default_mark=Some(7);published.update_for_test(|g| g.config=Arc::new(bad));let (cfg,mut peer)=crate::embed::tests::pair(p.clone());let error=engine.start_tunnel(cfg).await.unwrap_err();assert!(matches!(error,EmbedStartError::ConfigInvalid{ref diagnostics,..} if diagnostics.iter().any(|d|d.code=="unsupported-embedded-tun-setting")));assert_eq!(peer.read(&mut [0;1]).unwrap(),0);assert_eq!(engine.state().await,"standby");
-            assert_ne!(store.cached_head().unwrap().0,1);let op=crate::embed::tests::ok(&r,axum::http::Method::POST,"/api/v1/x-honk/config/revisions/1/activate",None).await;crate::embed::tests::terminal(&r,op).await;assert_eq!(published.load().config.routing.default_mark.unwrap_or(0),0);
-            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(); let address=listener.local_addr().unwrap();let cache=dns.cache();let (cfg,_peer)=crate::embed::tests::pair(p);
-            let mut cfg=Some(cfg);
+        let exercise = async {
+            let engine = rt.engine();
+            let (pool, dns, published, store) = {
+                let mut slot = engine.inner.life.lock().await;
+                let crate::embed::Mode::Live(l) = &mut slot.mode else {
+                    panic!()
+                };
+                let Some(Capture::Standby(s)) = l.capture.take() else {
+                    panic!()
+                };
+                let plane = s.reclaim().await.unwrap();
+                let h = (
+                    plane.connection_pool(),
+                    plane.dns_service(),
+                    plane.published(),
+                    l.store.clone(),
+                );
+                l.capture = Some(Capture::Standby(Standby::start(plane)));
+                h
+            };
+            let p = crate::embed::tests::Protect::new();
+            let r = engine.api_router();
+            crate::embed::tests::update(&r, "before bad runtime").await;
+            let orig = published.load().config.clone();
+            let mut bad = (*orig).clone();
+            bad.routing.default_mark = Some(7);
+            published.update_for_test(|g| g.config = Arc::new(bad));
+            let (cfg, mut peer) = crate::embed::tests::pair(p.clone());
+            let error = engine.start_tunnel(cfg).await.unwrap_err();
+            assert!(
+                matches!(error,EmbedStartError::ConfigInvalid{ref diagnostics,..} if diagnostics.iter().any(|d|d.code=="unsupported-embedded-tun-setting"))
+            );
+            assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+            assert_eq!(engine.state().await, "standby");
+            assert_ne!(store.cached_head().unwrap().0, 1);
+            let op = crate::embed::tests::ok(
+                &r,
+                axum::http::Method::POST,
+                "/api/v1/x-honk/config/revisions/1/activate",
+                None,
+            )
+            .await;
+            crate::embed::tests::terminal(&r, op).await;
+            assert_eq!(published.load().config.routing.default_mark.unwrap_or(0), 0);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let cache = dns.cache();
+            let resources = dns.resources();
+            let wire = honk_dns::wire::build_dns_query("before.invalid", 1);
+            let question = honk_dns::query::QueryContext::parse(&wire).unwrap();
+            let id = resources.pipeline.resolve_cache_id("default").unwrap();
+            let key = resources
+                .pipeline
+                .cache_key(&question, id, Default::default())
+                .unwrap();
+            let response = honk_dns::response::make_address_response(
+                &wire,
+                &question,
+                &[std::net::IpAddr::from([192, 0, 2, 17])],
+                60,
+            );
+            // Block only DNS persistence, not the embedded engine's own state writer.
+            let dns_dir = tempfile::tempdir().unwrap();
+            let db = Arc::new(crate::state::cache::CacheDb::in_dir(dns_dir.path()));
+            let writer = crate::dns::persist::DnsCachePersister::spawn(db.clone());
+            let previous = dns.persistence();
+            dns.set_persister(Some(writer.clone()));
+            let cached = || cache.peek(&key, tokio::time::Instant::now(), |a| a.template.wire());
+            let seed = || {
+                crate::dns::fixtures::put(&cache, &key, response.clone());
+                assert_eq!(cached().as_deref(), Some(response.as_slice()));
+            };
+            let wait_for_removal = async || {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while cached().is_some() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("DNS invalidation did not reach the persistence fence");
+            };
+            let (cfg, _peer) = crate::embed::tests::pair(p);
+            let mut cfg = Some(cfg);
             for octet in 1..=2 {
-                let socket=tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                let next=vec![socket.local_addr().unwrap()];
-                let (client,accepted)=tokio::join!(tokio::net::TcpStream::connect(address),listener.accept());let _server=accepted.unwrap();assert!(pool.deposit_tcp(honk_outbound::util::current_network_epoch(),"idle",client.unwrap()).await);
-                cache.lock().await.put("before".into(),vec![0;12],60);assert!(cache.lock().await.get("before").is_some());let old=published.load().runtime_registry.clone();
+                let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let next = vec![socket.local_addr().unwrap()];
+                let (client, accepted) =
+                    tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+                let _server = accepted.unwrap();
+                assert!(
+                    pool.deposit_tcp(
+                        honk_outbound::util::current_network_epoch(),
+                        "idle",
+                        client.unwrap()
+                    )
+                    .await
+                );
+                seed();
+                let old = published.load().runtime_registry.clone();
                 if let Some(mut cfg) = cfg.take() {
                     cfg.fallback_dns = next;
                     engine.start_tunnel(cfg).await.unwrap();
                 } else {
-                    let held = cache.lock().await;
+                    let held = db.lock_for_test();
                     let mut change = std::pin::pin!(engine.network_changed(next));
                     assert!(futures::poll!(&mut change).is_pending());
-                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                        while Arc::ptr_eq(&old, &published.load().runtime_registry) { tokio::task::yield_now().await; }
-                    }).await.expect("traffic generation waited for DNS cache cleanup");
+                    wait_for_removal().await;
+                    assert!(
+                        !Arc::ptr_eq(&old, &published.load().runtime_registry),
+                        "traffic generation waited for DNS cache cleanup"
+                    );
+                    assert!(futures::poll!(&mut change).is_pending());
                     drop(held);
                     change.await.unwrap();
                 }
-                resolve_at(socket,octet).await;assert!(old.is_shutdown());
-                assert!(pool.acquire_tcp("idle").await.is_none());assert!(cache.lock().await.get("before").is_none());assert!(!Arc::ptr_eq(&old,&published.load().runtime_registry));
+                resolve_at(socket, octet).await;
+                assert!(old.is_shutdown());
+                assert!(pool.acquire_tcp("idle").await.is_none());
+                assert!(cached().is_none());
+                assert!(!Arc::ptr_eq(&old, &published.load().runtime_registry));
             }
-            let held = cache.lock().await;
+            seed();
+            let held = db.lock_for_test();
             let old = published.load().runtime_registry.clone();
             let mut stop = std::pin::pin!(engine.stop_tunnel());
             assert!(futures::poll!(&mut stop).is_pending());
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while Arc::ptr_eq(&old, &published.load().runtime_registry) { tokio::task::yield_now().await; }
-            }).await.expect("stop failed to reach the network flush");
-            let (_, next) = honk_outbound::util::open_outbound_socket(None, socket2::Domain::IPV4, socket2::Type::DGRAM, None).await.unwrap();
-            assert!(!next.uses_protector(), "stop kept protecting sockets during DNS cleanup");
+            wait_for_removal().await;
+            assert!(
+                !Arc::ptr_eq(&old, &published.load().runtime_registry),
+                "stop waited for DNS cache cleanup"
+            );
+            assert!(futures::poll!(&mut stop).is_pending());
+            let (_, next) = honk_outbound::util::open_outbound_socket(
+                None,
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !next.uses_protector(),
+                "stop kept protecting sockets during DNS cleanup"
+            );
             drop(held);
             stop.await.unwrap();
-        });
+            assert!(cached().is_none());
+            dns.set_persister(previous);
+            writer.shutdown().await.unwrap();
+        };
+        rt.handle().block_on(exercise);
         rt.shutdown().unwrap();
     }
 }

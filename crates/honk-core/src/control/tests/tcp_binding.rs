@@ -15,7 +15,6 @@ use super::{
 };
 use crate::control::{ControlPlane, ControlPlaneHandle};
 use crate::daens;
-use crate::dns::DnsResolver;
 use crate::ebpf::{EbpfBackend, TcpSocketOwnership, real::RealEbpfBackend};
 use crate::routing::Router;
 use anyhow::{Context, ensure};

@@ -18,12 +18,11 @@ impl ControlPlane {
             .is_some_and(|targets| !targets.is_empty());
         // The program-only test loader skips the real loader's default-alive initialization.
         open_group_connectivity(&mut backend, config.groups.len())?;
-        let plane = Self::new(
+        let plane = Self::new_with_dns(
             config,
             Box::new(backend),
             router,
             Arc::new(ProxyRegistry::default_resolver()?),
-            DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
             crate::control::tests::support::udp_test_forwarder(),
         )?;
         if udp_recovery {

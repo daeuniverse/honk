@@ -6,7 +6,6 @@ use super::support::shared_udp::{SharedUdpMode, SharedUdpPeer};
 use super::{configure_test_edge, fresh_test_netns, in_test_netns, udp_test_forwarder};
 use crate::control::{ControlCommand, ControlPlane};
 use crate::daens;
-use crate::dns::DnsResolver;
 use crate::ebpf::EbpfBackend;
 use crate::ebpf::interface::{BindingSnapshot, Direction, TcProgram};
 use crate::ebpf::real::{IfaceWatcher, RealEbpfBackend, start_interfaces};

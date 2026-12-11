@@ -6,7 +6,6 @@ use super::support::{QuicUdpMode, QuicUdpPeer};
 use super::{NETNS_TEST_TIMEOUT, configure_test_edge, in_test_netns, udp_test_forwarder};
 use crate::control::{ControlCommand, ControlPlane};
 use crate::daens;
-use crate::dns::DnsResolver;
 use crate::ebpf::{EbpfBackend, real::RealEbpfBackend};
 use crate::routing::Router;
 use anyhow::{Context, ensure};

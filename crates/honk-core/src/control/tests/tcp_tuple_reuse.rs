@@ -4,7 +4,6 @@ use super::{
 };
 use crate::control::{ControlCommand, ControlPlane};
 use crate::daens;
-use crate::dns::DnsResolver;
 use crate::ebpf::{EbpfBackend, real::RealEbpfBackend};
 use crate::routing::Router;
 use anyhow::{Context, ensure};
