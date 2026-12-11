@@ -124,6 +124,7 @@ jobs:
               - 'crates/honk-core/src/control/tests/**'
               - 'crates/honk-core/src/routing/**'
               - 'crates/honk-matcher/**'
+              - 'crates/honk-dns/**'
               - 'crates/honk-config/**'
               - 'crates/honk-core/build.rs'
               - 'crates/honk-core/tests/**'

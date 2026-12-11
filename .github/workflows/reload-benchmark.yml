@@ -7,6 +7,7 @@ on:
       - "crates/honk-config/**"
       - "crates/honk-core/**"
       - "crates/honk-matcher/**"
+      - "crates/honk-dns/**"
       - "crates/honk-outbound/**"
       - "crates/honk-ebpf-common/**"
       - "crates/honk-nfqueue/**"

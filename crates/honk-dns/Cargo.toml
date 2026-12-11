@@ -1,0 +1,27 @@
+[package]
+name = "honk-dns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+honk-config.workspace = true
+honk-matcher.workspace = true
+ipnet.workspace = true
+lru.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", default-features = false, features = ["sync", "time", "rt"] }
+
+[dev-dependencies]
+stats_alloc.workspace = true
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }

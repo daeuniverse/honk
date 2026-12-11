@@ -1,0 +1,320 @@
+use super::*;
+
+#[tokio::test]
+async fn near_expiry_schedules_one_fenced_refresh_and_counts_refusals() {
+    let f = Fixture::new(&DnsConfig::default());
+    let w = build_dns_query("near.test", 1);
+    let mut a = f.run(input(&w)).await.unwrap().answer;
+    let q = QueryContext::parse(&w).unwrap();
+    let k =
+        f.p.cache_key(
+            &q,
+            f.p.resolve_cache_id("default").unwrap(),
+            DnsRequestMeta::EMPTY,
+        )
+        .unwrap();
+    a.fresh.expires_at = Instant::now() + Duration::from_millis(500);
+    let epoch = f.c.epoch();
+    let revision =
+        f.c.publish(epoch, &k, None, CacheWrite::Positive(a), |_| {})
+            .unwrap();
+    let refresh = f.run(input(&w)).await.unwrap().refresh.unwrap();
+    let mut trace = BranchTrace::default();
+    let other =
+        f.p.execute(&f.ex, &f.c, input(&w), &mut trace)
+            .await
+            .unwrap();
+    assert!(other.refresh.is_none());
+    assert_eq!(trace.events.swr_refresh_dropped, 1);
+    refresh.run(&f.p, &f.ex, &f.c, &mut trace).await.unwrap();
+    let after = f.run(input(&w)).await.unwrap();
+    assert_ne!(after.answer.fresh.revision, Some(revision));
+    assert!(after.refresh.is_none());
+    assert_eq!(f.ex.count("default", 1), 2);
+    assert_eq!(f.c.flights.cancellations(), 0);
+}
+
+#[tokio::test]
+async fn legacy_response_reject_retains_original_lifetime_only_in_legacy_table() {
+    let mut cfg = DnsConfig::default();
+    cfg.routing.response.fallback = DnsResponseAction::Reject;
+    let f = Fixture::new(&cfg);
+    let w = build_dns_query("legacy.test", 1);
+    let original = f.run(input(&w)).await.unwrap();
+    let cached = f.run(input(&w)).await.unwrap();
+    assert_eq!(original.answer.status, OutcomeStatus::Rejected);
+    assert_eq!(cached.answer.status, OutcomeStatus::Rejected);
+    assert_eq!(
+        original.answer.fresh.expires_at,
+        cached.answer.fresh.expires_at
+    );
+    assert_eq!(cached.projection, ProjectionPermission::Retain);
+    assert_eq!(cached.source, Source::Cache);
+    assert_eq!(f.ex.count("default", 1), 1);
+}
+
+#[tokio::test]
+async fn drop_in_accepting_composition_never_enters_cache() {
+    for parallel in [true, false] {
+        let mut cfg = config(&["default", "b"]);
+        cfg.resolver = Some(Resolvers(vec![(
+            "dropped".into(),
+            vec![forward("default"), StageExpr::DropQtype(vec![1])],
+        )]));
+        cfg.routing.flat = Some(table(
+            vec![],
+            vec![group(parallel, &["dropped", "b"], None, vec![])],
+        ));
+        let f = Fixture::new(&cfg);
+        let w = build_dns_query("drop.test", 1);
+        for _ in 0..2 {
+            let o = f.run(input(&w)).await.unwrap();
+            assert_eq!(o.answer.status, OutcomeStatus::Rejected);
+            assert_eq!(o.projection, ProjectionPermission::Retain);
+            assert!(o.answer.fresh.revision.is_none());
+            assert_ne!(o.source, Source::Cache);
+        }
+        assert!(f.c.snapshot(|_, _| true, 10).is_empty());
+        assert_eq!(f.ex.count("default", 1), 0);
+    }
+}
+
+#[tokio::test]
+async fn hosts_fall_through_on_miss_family_gate_precedes_hosts_and_eight_aliases_are_allowed() {
+    let mut cfg = config(&["default"]);
+    cfg.routing.flat = Some(table(
+        vec![(
+            cond(Predicate::Ingress(vec![Ingress::Bind])),
+            vec![StageExpr::Hosts],
+        )],
+        vec![forward("default")],
+    ));
+    let f = Fixture::hosts(
+        &cfg,
+        HostsTable::from_texts([(true, "local.test 192.0.2.8 192.0.2.9")]).unwrap(),
+    );
+    for (name, count, source) in [
+        ("local.test", 2, Source::Local),
+        ("other.test", 1, Source::Upstream),
+    ] {
+        let w = build_dns_query(name, 1);
+        let o = f
+            .run(QueryInput {
+                metadata: DnsRequestMeta::EMPTY.with_origin(DnsRequestOrigin::Bind),
+                ..input(&w)
+            })
+            .await
+            .unwrap();
+        assert_eq!(o.rendered[7], count);
+        assert_eq!(o.source, source);
+    }
+    let cfg = DnsConfig {
+        strategy: DnsStrategy::Ipv4Only,
+        ..Default::default()
+    };
+    let text = (0..8)
+        .map(|i| format!("a{i}.test a{}.test\n", i + 1))
+        .collect::<String>()
+        + "a8.test 2001:db8::1";
+    let hosts = HostsTable::from_texts([(true, text.as_str())]).unwrap();
+    assert!(
+        matches!(hosts.node_host_alias("a0.test").unwrap(),Some(honk_dns::hosts::NodeHostAlias::Addresses(v)) if v.len()==1)
+    );
+    assert!(
+        HostsTable::from_texts([(true, ("start.test a0.test\n".to_owned() + &text).as_str())])
+            .is_err()
+    );
+    assert!(HostsTable::from_texts([(true, "a.test b.test\nb.test a.test")]).is_err());
+    let f = Fixture::hosts(&cfg, hosts);
+    let w = build_dns_query("a8.test", 28);
+    let o = f.run(input(&w)).await.unwrap();
+    assert_eq!(o.answer.status, OutcomeStatus::Rejected);
+    assert_eq!(o.rendered[7], 0);
+    assert!(f.ex.calls.lock().is_empty());
+}
+
+#[tokio::test]
+async fn small_cache_and_peek_preserve_capacity_and_lru_order() {
+    let f = Fixture::new(&DnsConfig::default());
+    let cache = DnsCacheService::new(1, Some(f.p.policy));
+    let mut t = BranchTrace::default();
+    for n in ["a.test", "b.test", "a.test"] {
+        let w = build_dns_query(n, 1);
+        assert_eq!(
+            f.p.execute(&f.ex, &cache, input(&w), &mut t)
+                .await
+                .unwrap()
+                .source,
+            Source::Upstream
+        );
+    }
+    assert_eq!(cache.snapshot(|_, _| true, 20).len(), 1);
+    let cache = DnsCacheService::new(32, Some(f.p.policy));
+    let mut keys = Vec::new();
+    for i in 0..10000 {
+        let w = build_dns_query(&format!("s{i}.test"), 1);
+        let k =
+            f.p.cache_key(
+                &QueryContext::parse(&w).unwrap(),
+                f.p.resolve_cache_id("default").unwrap(),
+                DnsRequestMeta::EMPTY,
+            )
+            .unwrap();
+        if cache.shard_index(&k) == 0 {
+            keys.push((w, k));
+            if keys.len() == 3 {
+                break;
+            }
+        }
+    }
+    assert_eq!(keys.len(), 3);
+    for (w, _) in &keys[..2] {
+        f.p.execute(&f.ex, &cache, input(w), &mut t).await.unwrap();
+    }
+    assert!(cache.peek(&keys[0].1, Instant::now(), |_| ()).is_some());
+    f.p.execute(&f.ex, &cache, input(&keys[2].0), &mut t)
+        .await
+        .unwrap();
+    assert!(cache.peek(&keys[0].1, Instant::now(), |_| ()).is_none());
+    assert!(cache.peek(&keys[1].1, Instant::now(), |_| ()).is_some());
+}
+
+#[tokio::test]
+async fn forced_and_routed_waiters_share_wire_but_render_different_siblings() {
+    let mut cfg = config(&["default", "empty"]);
+    cfg.strategy = DnsStrategy::PreferIpv4;
+    cfg.routing.flat = Some(table(
+        vec![(cond(Predicate::Qtype(vec![1])), vec![forward("empty")])],
+        vec![forward("default")],
+    ));
+    let mut f = Fixture::new(&cfg);
+    f.ex.script("empty", 1, Behavior::Empty);
+    f.ex.script("default", 28, Behavior::Yield);
+    let q = build_dns_query("forced.test", 28);
+    let (routed, forced) = join(
+        f.run(input(&q)),
+        f.run(QueryInput {
+            forced: Some("default"),
+            ..input(&q)
+        }),
+    )
+    .await;
+    assert_eq!(routed.unwrap().rendered[7], 1);
+    assert_eq!(forced.unwrap().rendered[7], 0);
+    assert_eq!(f.ex.count("default", 28), 1);
+    assert_eq!(f.ex.count("empty", 1), 1);
+    assert_eq!(f.ex.count("default", 1), 1);
+}
+
+#[tokio::test]
+async fn stale_zero_keeps_wire_ttl_and_retention_is_bounded() {
+    let cfg = DnsConfig {
+        cache: DnsCacheConfig {
+            ttl: 77,
+            stale_reply_ttl: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut f = Fixture::new(&cfg);
+    let w = build_dns_query("stale.test", 1);
+    let q = QueryContext::parse(&w).unwrap();
+    let k =
+        f.p.cache_key(
+            &q,
+            f.p.resolve_cache_id("default").unwrap(),
+            DnsRequestMeta::EMPTY,
+        )
+        .unwrap();
+    let mut a = f.run(input(&w)).await.unwrap().answer;
+    let now = Instant::now();
+    a.fresh.expires_at = now - Duration::from_secs(2);
+    f.c.publish(f.c.epoch(), &k, None, CacheWrite::Positive(a), |_| {})
+        .unwrap();
+    f.ex.script("default", 1, Behavior::RetryAll);
+    let o = f.run(input(&w)).await.unwrap();
+    assert_eq!(o.source, Source::Stale);
+    assert_eq!(extract_ips_with_ttl(&o.rendered)[0].1, 77);
+    assert!(
+        f.c.stale(
+            &k,
+            now + Duration::from_secs(3599),
+            Duration::from_secs(3600)
+        )
+        .is_none()
+    );
+}
+
+#[tokio::test]
+async fn alias_branch_respects_explicit_hosts_and_keeps_its_promotion_provisional() {
+    let mut cfg = config(&["default", "other"]);
+    cfg.routing.flat = Some(table(
+        vec![
+            (
+                cond(Predicate::Ingress(vec![Ingress::Bind])),
+                vec![StageExpr::Hosts, StageExpr::Project(false)],
+            ),
+            (
+                cond(Predicate::Qname(vec![DnsDomainMatcher::Full(
+                    "a.test".into(),
+                )])),
+                vec![StageExpr::Fallback(Branches {
+                    branches: vec![vec![StageExpr::Hosts], vec![forward("other")]],
+                    wait_ms: None,
+                    primary_timeout_ms: None,
+                    accept: vec![],
+                })],
+            ),
+        ],
+        vec![forward("default")],
+    ));
+    let f = Fixture::hosts(
+        &cfg,
+        HostsTable::from_texts([(true, "a.test target.test")]).unwrap(),
+    );
+    let w = build_dns_query("a.test", 1);
+    let o = f.run(input(&w)).await.unwrap();
+    assert_eq!(o.rendered[7], 2);
+    assert_eq!(o.answer.leaf.as_deref(), Some("default"));
+    assert!(o.answer.fresh.revision.is_none());
+    assert_eq!(f.ex.settled.lock().as_slice(), ["default"]);
+    let bind = f
+        .run(QueryInput {
+            metadata: DnsRequestMeta::EMPTY.with_origin(DnsRequestOrigin::Bind),
+            ..input(&w)
+        })
+        .await
+        .unwrap();
+    assert_eq!(bind.projection, ProjectionPermission::Retain);
+}
+
+#[tokio::test]
+async fn publication_callback_observes_live_writes_not_restore_and_ack_survives_reload() {
+    use honk_dns::cache::{CacheKey, CachedEntry, PositivePublication, PublicationEpoch};
+    struct Rows(Arc<Mutex<Vec<u64>>>);
+    impl PositivePublication for Rows {
+        fn committed(&self, _: PublicationEpoch, _: &CacheKey, row: &CachedEntry) {
+            self.0.lock().push(row.positive_revision);
+        }
+    }
+    let f = Fixture::new(&DnsConfig::default());
+    let w = build_dns_query("sink.test", 1);
+    let revisions = Arc::new(Mutex::new(Vec::new()));
+    f.c.set_positive_publication(Some(Box::new(Rows(revisions.clone()))));
+    let a = f.run(input(&w)).await.unwrap().answer;
+    let key =
+        f.p.cache_key(
+            &QueryContext::parse(&w).unwrap(),
+            f.p.resolve_cache_id("default").unwrap(),
+            DnsRequestMeta::EMPTY,
+        )
+        .unwrap();
+    assert_eq!(*revisions.lock(), [a.fresh.revision.unwrap()]);
+    let cut = f.c.invalidate(|k| k == &key, |_| {});
+    f.c.publish_policy(Some(f.p.policy));
+    assert!(!f.c.restore_row(f.c.epoch(), &key, a.clone()));
+    assert!(f.c.acknowledge(cut));
+    assert!(!f.c.restore_row(cut, &key, a.clone()));
+    assert!(f.c.restore_row(f.c.epoch(), &key, a));
+    assert_eq!(revisions.lock().len(), 1);
+}
