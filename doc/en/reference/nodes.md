@@ -166,7 +166,7 @@ Pins the leaf certificate; a match replaces chain and hostname verification on a
 
 The link sources are `pinSHA256` and, when that is absent, `pin_sha256`. The default is `null`.
 
-honk rejects an empty or malformed pin; it never falls back to PKI.
+If certificate verification is enabled, Hysteria2 share links discard exactly empty pin values before applying the usual alias and last-value precedence, then use normal PKI if no pin remains. Elsewhere an empty pin is rejected. A selected malformed nonempty pin is always rejected.
 
 ```dae
 node {

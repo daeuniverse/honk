@@ -37,6 +37,24 @@ fn invalid_pin_fails_closed() {
 }
 
 #[test]
+fn hysteria2_empty_pin_placeholder_passes_tls_preflight() {
+    let base = "hysteria2://secret@example.com:443";
+    for query in ["pinSHA256=&insecure=0", "pin_sha256="] {
+        let node = Node::from_share_link(&format!("{base}?{query}")).unwrap();
+        assert!(!node.tls().unwrap().skip_cert_verify);
+        validate_connector_config(&node).unwrap();
+    }
+    for query in [
+        "pinSHA256=invalid",
+        "pinSHA256=%20",
+        "pinSHA256=&insecure=1",
+    ] {
+        let node = Node::from_share_link(&format!("{base}?{query}")).unwrap();
+        assert!(validate_connector_config(&node).is_err());
+    }
+}
+
+#[test]
 fn non_tls_node_connector_returns_error() {
     let node = Node {
         name: "direct".into(),
