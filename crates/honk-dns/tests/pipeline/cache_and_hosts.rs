@@ -312,15 +312,22 @@ async fn publication_callback_observes_live_writes_not_restore_and_ack_survives_
     assert_eq!(*revisions.lock(), [a.fresh.revision.unwrap()]);
     let cut = f.c.invalidate(|k| k == &key, |_| {});
     f.c.publish_policy(Some(f.p.policy));
-    assert!(!f.c.restore_row(f.c.epoch(), &key, a.clone()));
+    assert!(
+        f.c.restore_if_current(f.c.epoch(), f.p.policy, || Some((key.clone(), a.clone())))
+            != Some(true)
+    );
     assert!(f.c.acknowledge(cut));
-    assert!(!f.c.restore_row(cut, &key, a.clone()));
-    assert!(f.c.restore_row(f.c.epoch(), &key, a));
+    assert!(
+        f.c.restore_if_current(cut, f.p.policy, || Some((key.clone(), a.clone()))) != Some(true)
+    );
+    assert!(
+        f.c.restore_if_current(f.c.epoch(), f.p.policy, || Some((key.clone(), a))) == Some(true)
+    );
     assert_eq!(revisions.lock().len(), 1);
 }
 
-#[test]
-fn legacy_domain_identity_tracks_exact_matching_and_endpoint_equivalence() {
+#[tokio::test]
+async fn legacy_domain_identity_tracks_exact_matching_and_endpoint_equivalence() {
     let matcher = |m| {
         let mut cfg = config(&["default"]);
         cfg.routing.request.fallback = DnsRequestAction::AsIs;
@@ -334,7 +341,6 @@ fn legacy_domain_identity_tracks_exact_matching_and_endpoint_equivalence() {
         cfg
     };
     let wire = build_dns_query("ads.example", 1);
-    let query = QueryContext::parse(&wire).unwrap();
     for (left, right, same, first, second) in [
         (
             DnsDomainMatcher::Full("ads.example".into()),
@@ -365,11 +371,20 @@ fn legacy_domain_identity_tracks_exact_matching_and_endpoint_equivalence() {
             "asis",
         ),
     ] {
-        let a = build(&matcher(left), HostsTable::default());
-        let b = build(&matcher(right), HostsTable::default());
-        assert_eq!(a.policy == b.policy, same);
-        assert_eq!(a.request_action(&query, "ads.example"), Some(first));
-        assert_eq!(b.request_action(&query, "ads.example"), Some(second));
+        let a = Fixture::new(&matcher(left));
+        let b = Fixture::new(&matcher(right));
+        assert_eq!(a.p.policy == b.p.policy, same);
+        for (f, expected) in [(&a, first), (&b, second)] {
+            let result = f.run(input(&wire)).await;
+            if expected == "asis" {
+                assert_eq!(
+                    result.unwrap_err(),
+                    ExchangeError::MissingOriginalDestination
+                );
+            } else {
+                assert_eq!(result.unwrap().answer.status, OutcomeStatus::Rejected);
+            }
+        }
     }
     let mut cfg = config(&["default"]);
     cfg.upstream[0].address = "DNS.Google".into();

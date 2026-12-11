@@ -605,3 +605,100 @@ async fn project_off_preserves_installed_owner() {
     );
     controller.shutdown(Duration::from_secs(1)).await;
 }
+
+#[tokio::test]
+async fn verification_has_one_policy_root_and_no_client_projection() {
+    use honk_config::dns::{DnsCond, DnsConfig, DnsRequestAction, DnsRequestRule, DnsStrategy};
+    use honk_dns::response::{make_address_response, response_rcode};
+    struct Peer(AtomicUsize);
+    #[async_trait::async_trait]
+    impl WireFixture for Peer {
+        async fn answer(&self, name: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+            assert_eq!(name, "default");
+            let n = self.0.fetch_add(1, Ordering::Relaxed);
+            let q = honk_dns::query::QueryContext::parse(query)?;
+            Ok(make_address_response(
+                query,
+                &q,
+                &[std::net::IpAddr::from([192, 0, 2, 77 + n as u8])],
+                60,
+            ))
+        }
+    }
+    let mut config = DnsConfig {
+        strategy: DnsStrategy::Ipv4Only,
+        ..Default::default()
+    };
+    config.routing.request.rules = vec![DnsRequestRule {
+        conditions: vec![DnsCond::Sip {
+            not: false,
+            cidrs: vec!["192.0.2.1/32".into()],
+        }],
+        action: DnsRequestAction::AsIs,
+    }];
+    config.routing.request.fallback = DnsRequestAction::Upstream("default".into());
+    let peer = Arc::new(Peer(AtomicUsize::new(0)));
+    let (controller, backend) =
+        projection_controller(crate::dns::fixtures::scripted(config, peer.clone()));
+    let native = crate::observe::test_support::observation(&Default::default());
+    native.flows.set_recording(true);
+    native.dns.set_recording(true);
+    let service = &controller.dns_service;
+    service.observer.attach(&native.dns);
+    let source = "192.0.2.1:12000".parse().unwrap();
+    let expected = std::net::IpAddr::from([192, 0, 2, 77]);
+    let flow = native
+        .flows
+        .begin(
+            crate::observe::vocab::Network::Udp,
+            source,
+            "192.0.2.77:443".parse().unwrap(),
+        )
+        .unwrap();
+    let flow = Arc::new(flow);
+    let observer = flow.observer(1, None, "domain_verification").unwrap();
+    let (addresses, used) = observer
+        .scope(service.verification_answers("example.com", source, expected))
+        .await
+        .unwrap();
+    assert!(used);
+    assert_eq!(addresses.ipv4, [expected]);
+    let detail = native.flows.test_detail(flow.id());
+    let steps = detail["trace"]["steps"].as_array().unwrap();
+    let roots: Vec<_> = steps
+        .iter()
+        .filter(|s| s["stage"] == "dns" && s["data"]["parent_lookup_id"].is_null())
+        .map(|s| &s["data"])
+        .collect();
+    assert_eq!(
+        roots.len(),
+        2,
+        "one started and one terminal root: {roots:?}"
+    );
+    assert_eq!(roots[0]["status"], "started");
+    assert_eq!(roots[1]["status"], "succeeded");
+    assert_eq!(roots[0]["lookup_id"], roots[1]["lookup_id"]);
+    {
+        let rows = native.dns.view();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(response_rcode(&rows[0].response), Ok(0));
+    }
+    assert!(backend.read().await.projection_map_snapshot().is_empty());
+    let wire = query_with_txid("example.com", 0x4401);
+    let answer = controller
+        .answer_query_for_test(&wire, DnsRequestMeta::EMPTY, IngressProfile::Internal)
+        .await;
+    let client_answer = std::net::IpAddr::from([192, 0, 2, 78]);
+    assert_eq!(
+        honk_dns::wire::extract_ips_from_dns_response(&answer),
+        [client_answer]
+    );
+    assert_eq!(peer.0.load(Ordering::Relaxed), 2);
+    crate::dns::projection::flush_for_test(&controller.routing_projection(), &backend).await;
+    let rows = backend.read().await.projection_map_snapshot();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].0,
+        crate::ebpf::maps::lpm_key_bytes(&crate::ebpf::maps::ip_addr_to_lpm_key(client_answer))
+    );
+}

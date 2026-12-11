@@ -21,7 +21,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -141,6 +141,8 @@ pub enum ExchangeError {
     NextAddress,
     #[error("missing original destination")]
     MissingOriginalDestination,
+    #[error("hosts alias target is missing its original destination")]
+    MissingAliasDestination,
     #[error("exchange budget exhausted")]
     BudgetExceeded,
     #[error("DNS transport refused admission")]
@@ -190,6 +192,7 @@ impl ExchangeError {
                 | Self::BudgetExceeded
                 | Self::RefreshLimit
                 | Self::MissingOriginalDestination
+                | Self::MissingAliasDestination
                 | Self::Overloaded
         )
     }
@@ -384,6 +387,7 @@ impl RefreshJob {
         let (q, domain) = parse(input)?;
         let budget = ExchangeBudget::default();
         let m = Machine {
+            verifying: false,
             state: std::marker::PhantomData,
             pipeline: p,
             exchange: ex,
@@ -624,12 +628,35 @@ impl CompiledPipeline {
         .await
     }
 
+    /// Only the verification caller may retry a missing original destination from request.fallback.
+    pub async fn execute_verification<S: Default + Send, E: UpstreamExchange<S>>(
+        &self,
+        ex: &E,
+        cache: &DnsCacheService,
+        input: QueryInput<'_>,
+        trace: &mut BranchTrace,
+        attempted: &AtomicBool,
+    ) -> Result<DnsOutcome, ExchangeError> {
+        self.resolve(
+            ex,
+            cache,
+            input,
+            Depth {
+                verification: Some(attempted),
+                ..Depth::default()
+            },
+            &ExchangeBudget::default(),
+            trace,
+        )
+        .await
+    }
+
     async fn resolve<S: Default + Send, E: UpstreamExchange<S>>(
         &self,
         ex: &E,
         cache: &DnsCacheService,
         input: QueryInput<'_>,
-        depth: Depth,
+        depth: Depth<'_>,
         budget: &ExchangeBudget,
         trace: &mut BranchTrace,
     ) -> Result<DnsOutcome, ExchangeError> {
@@ -638,7 +665,21 @@ impl CompiledPipeline {
         if input.cache == CacheAccess::Bypass {
             trace.events.cache_bypassed += 1;
         }
-        let choice = self.choose(&q, &domain, input, trace)?;
+        let choice = match depth.retry {
+            Some((root, false)) => Choice::Plan(root),
+            Some((_, true)) => {
+                let Some(HostsTarget::Alias(first)) = self.hosts.target_for(&domain) else {
+                    return Err(ExchangeError::Traversal);
+                };
+                Choice::Alias(
+                    self.hosts
+                        .alias_chain(&domain, first)
+                        .map_err(|_| ExchangeError::Traversal)?,
+                    None,
+                )
+            }
+            None => self.choose(&q, &domain, input, trace)?,
+        };
         let (delivery, view, source, refresh) = match choice {
             Choice::Local(wire, status, view) => (
                 local(&q, wire, status, self.default_view())?,
@@ -667,6 +708,7 @@ impl CompiledPipeline {
                     },
                     Depth {
                         alias: depth.alias + 1,
+                        retry: depth.retry.map(|(root, _)| (root, false)),
                         view: link.map_or(View::default(), |l| l.view).overlay(depth.view),
                         ..depth
                     },
@@ -708,7 +750,7 @@ impl CompiledPipeline {
                     trace.events.cache_bypassed += 1;
                 }
                 let coalesce = input.cache == CacheAccess::Normal
-                    && q.is_coalescable()
+                    && q.is_cacheable()
                     && !spec.cache_off
                     && (!self.plans[usize::from(link.id)].uses_asis || key.asis_dst.is_some())
                     && !spec.drop_qtype.contains(&ty)
@@ -720,8 +762,9 @@ impl CompiledPipeline {
                         spec.action,
                         Action::Reply(..) | Action::Reject(_) | Action::Hosts
                     );
-                let reusable = coalesce && q.is_cacheable() && self.cache.enabled;
+                let reusable = coalesce && self.cache.enabled;
                 let m = Machine {
+                    verifying: depth.verification.is_some(),
                     state: std::marker::PhantomData,
                     pipeline: self,
                     exchange: ex,
@@ -755,7 +798,7 @@ impl CompiledPipeline {
                             })
                         });
                         break (
-                            Delivery {
+                            Ok(Delivery {
                                 siblings: (depth.sibling == 0
                                     && needs_sibling_wave(
                                         link.view.overlay(depth.view).apply(a.winning_view).prefer,
@@ -763,7 +806,7 @@ impl CompiledPipeline {
                                     ))
                                 .then(|| cache.flights.rendering(flight_key())),
                                 answer: a,
-                            },
+                            }),
                             Source::Cache,
                             r,
                         );
@@ -779,9 +822,14 @@ impl CompiledPipeline {
                                 trace.record(Evidence::Joined);
                                 match rx.recv().await {
                                     Ok(result) => {
-                                        let mut d = result?;
-                                        d.answer.fresh.shared_flight = true;
-                                        break (d, Source::SharedFlight, None);
+                                        break (
+                                            result.map(|mut d| {
+                                                d.answer.fresh.shared_flight = true;
+                                                d
+                                            }),
+                                            Source::SharedFlight,
+                                            None,
+                                        );
                                     }
                                     Err(_) => {
                                         trace.record(Evidence::Retry);
@@ -849,6 +897,9 @@ impl CompiledPipeline {
                                 {
                                     trace.events.cache_bypassed += 1;
                                 }
+                                if depth.retry.is_some() && r.origin != Origin::Remote {
+                                    return Err(ExchangeError::NoMatch);
+                                }
                                 publish(
                                     &m,
                                     r,
@@ -868,9 +919,59 @@ impl CompiledPipeline {
                     if let Some(l) = leader {
                         l.publish(result.clone());
                     }
-                    break (result?, source, None);
+                    break (result, source, None);
                 };
-                (d, link.view, s, r)
+                if let Err(
+                    ExchangeError::MissingOriginalDestination
+                    | ExchangeError::MissingAliasDestination,
+                ) = d
+                    && let Some(attempted) = depth.verification
+                    && let Some(root) = self.request.fallback.filter(|l| {
+                        matches!(ty, 1 | 28)
+                            && self.plans[usize::from(l.id)].verification_families
+                                [usize::from(ty == 28)]
+                    })
+                {
+                    attempted.store(true, Ordering::Relaxed);
+                    let alias = matches!(d, Err(ExchangeError::MissingAliasDestination));
+                    // Strict delivery is complete. Private answers must never settle a shared flight or rendering wave.
+                    return Box::pin(self.resolve(
+                        ex,
+                        cache,
+                        QueryInput {
+                            cache: CacheAccess::Bypass,
+                            project: false,
+                            ..input
+                        },
+                        Depth {
+                            verification: None,
+                            retry: Some((root, alias)),
+                            ..depth
+                        },
+                        budget,
+                        trace,
+                    ))
+                    .await
+                    .map_err(|e| {
+                        if matches!(e, ExchangeError::MissingOriginalDestination) {
+                            ExchangeError::NoMatch
+                        } else {
+                            e
+                        }
+                    });
+                }
+                (
+                    d.map_err(|e| {
+                        if e == ExchangeError::MissingAliasDestination {
+                            ExchangeError::MissingOriginalDestination
+                        } else {
+                            e
+                        }
+                    })?,
+                    link.view,
+                    s,
+                    r,
+                )
             }
         };
         let a = delivery.answer;
@@ -912,16 +1013,23 @@ impl CompiledPipeline {
                 hit
             } else {
                 let mut fetch = async || {
+                    let sibling_budget = ExchangeBudget::default();
                     let result = Box::pin(self.resolve(
                         ex,
                         cache,
                         sib_input,
                         Depth {
+                            verification: depth.verification,
                             sibling: 1,
+                            retry: None,
                             alias: depth.alias,
                             view: View::default(),
                         },
-                        &ExchangeBudget::default(),
+                        if depth.retry.is_some() {
+                            budget
+                        } else {
+                            &sibling_budget
+                        },
                         trace,
                     ))
                     .await;
@@ -932,7 +1040,9 @@ impl CompiledPipeline {
                         Err(_) => Ok(false),
                     }
                 };
-                if let (Some(k), Some(wave)) = (key, delivery.siblings.as_ref()) {
+                if let (Some(k), Some(wave), None) =
+                    (key, delivery.siblings.as_ref(), depth.verification)
+                {
                     wave.probe(k, fetch).await?
                 } else {
                     fetch().await?
@@ -1031,6 +1141,7 @@ impl CompiledPipeline {
             };
             let budget = ExchangeBudget::default();
             let m = Machine {
+                verifying: false,
                 state: std::marker::PhantomData,
                 pipeline: self,
                 exchange: ex,
@@ -1093,10 +1204,12 @@ impl CompiledPipeline {
 }
 
 #[derive(Default, Copy, Clone)]
-struct Depth {
+struct Depth<'a> {
+    verification: Option<&'a AtomicBool>,
     alias: u8,
     sibling: u8,
     view: View,
+    retry: Option<(Link, bool)>,
 }
 
 fn needs_sibling_wave(prefer: Prefer, qtype: u16) -> bool {

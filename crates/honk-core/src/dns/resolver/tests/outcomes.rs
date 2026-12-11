@@ -164,55 +164,75 @@ async fn one_usable_family_survives_sibling_failure_or_nxdomain() {
 
 #[tokio::test]
 async fn fallback_runs_once_only_when_both_families_are_unusable() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let fallback_calls = Arc::clone(&calls);
-    let result = service(
-        DnsStrategy::Both,
-        ScriptedPool::new(Reply::Empty, Reply::Failure),
-    )
-    .resolve_name_with_fallback("example.com", move |_| async move {
-        fallback_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(vec![
-            "198.51.100.8".parse::<IpAddr>().expect("IPv4"),
-            "2001:db8::8".parse::<IpAddr>().expect("IPv6"),
-        ])
-    })
-    .await
-    .expect("fallback success");
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!([result.ipv4.len(), result.ipv6.len()], [1, 1]);
-    assert_eq!(result.min_ttl, 60);
-
-    let error = service(
-        DnsStrategy::Both,
-        ScriptedPool::new(Reply::Failure, Reply::Nxdomain),
-    )
-    .resolve_name_with_fallback("example.com", |_| async {
-        anyhow::bail!("bootstrap unavailable")
-    })
-    .await
-    .expect_err("fallback failure");
-    assert!(error.to_string().contains("bootstrap unavailable"));
-
-    let empty = service(
-        DnsStrategy::Both,
-        ScriptedPool::new(Reply::Empty, Reply::Empty),
-    )
-    .resolve_name_with_fallback("example.com", |_| async { Ok(Vec::new()) })
-    .await
-    .expect_err("empty fallback");
-    assert!(empty.to_string().contains("no A/AAAA records"));
-
-    let filtered = service(
-        DnsStrategy::Ipv4Only,
-        ScriptedPool::new(Reply::Empty, Reply::Failure),
-    )
-    .resolve_name_with_fallback("example.com", |_| async {
-        Ok(vec!["2001:db8::9".parse::<IpAddr>().expect("IPv6")])
-    })
-    .await
-    .expect_err("ineligible fallback family");
-    assert!(filtered.to_string().contains("no A/AAAA records"));
+    use honk_outbound::bootstrap::{self, BootstrapResolver, NodeHostLookup, NodeHostResolver};
+    let Some(peer) = crate::dns::fixtures::bootstrap_peer().await else {
+        return;
+    };
+    // An authoritative empty/error lookup cannot escape to /etc/resolv.conf.
+    struct Claimed(BootstrapResolver);
+    impl NodeHostResolver for Claimed {
+        fn lookup(&self, host: &str) -> Option<NodeHostLookup> {
+            if !matches!(host, "empty.test" | "malformed.test") {
+                return None;
+            }
+            let host = host.to_owned();
+            let resolver = self.0;
+            Some(Box::pin(async move { resolver.query(&host).await }))
+        }
+    }
+    bootstrap::set_node_host_resolver(Some(Arc::new(Claimed(bootstrap::global().unwrap()))));
+    for (domain, strategy, reply) in [
+        ("answers.test", DnsStrategy::Both, Reply::Empty),
+        ("malformed.test", DnsStrategy::Both, Reply::Failure),
+        ("empty.test", DnsStrategy::Both, Reply::Nxdomain),
+        ("ipv6-only.test", DnsStrategy::Ipv4Only, Reply::Empty),
+    ] {
+        let svc = service(strategy, ScriptedPool::new(reply, Reply::Failure));
+        let serve = async {
+            let mut types = Vec::new();
+            for _ in 0..2 {
+                let mut wire = [0; 512];
+                let (len, addr) = peer.recv_from(&mut wire).await.unwrap();
+                let query = &wire[..len];
+                let (name, ty) = parse_dns_question(query).unwrap();
+                assert_eq!(name.trim_end_matches('.'), domain);
+                types.push(ty);
+                let response = match (domain, ty) {
+                    ("malformed.test", _) => {
+                        let mut r = address_response(query, ty, 60);
+                        r.pop();
+                        r
+                    }
+                    ("empty.test", _) | ("ipv6-only.test", 1) => empty_response(query, false),
+                    _ => address_response(query, ty, 60),
+                };
+                peer.send_to(&response, addr).await.unwrap();
+            }
+            types.sort();
+            assert_eq!(types, [1, 28]);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(svc.resolve_name(domain), serve)
+        })
+        .await
+        .unwrap();
+        match domain {
+            "answers.test" => {
+                let a = result.unwrap();
+                assert_eq!((a.ipv4.len(), a.ipv6.len(), a.min_ttl), (1, 1, 60));
+            }
+            "malformed.test" => {
+                assert!(format!("{:#}", result.unwrap_err()).contains("truncated rdata"))
+            }
+            _ => assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no A/AAAA records")
+            ),
+        }
+        assert!(peer.try_recv_from(&mut [0; 512]).is_err());
+    }
 }
 
 #[tokio::test]
@@ -241,33 +261,19 @@ async fn shared_packet_rejection_skips_bootstrap_fallback() {
     let pool = ScriptedPool::blocked_rejection();
     let service = service(DnsStrategy::Both, pool.clone());
     let flights = service.cache().flights.clone();
-    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let Some(peer) = crate::dns::fixtures::bootstrap_peer().await else {
+        return;
+    };
     let both_entered = pool.entered.notified();
     tokio::pin!(both_entered);
 
     let first_service = service.clone();
-    let first_calls = fallback_calls.clone();
-    let first = tokio::spawn(async move {
-        first_service
-            .resolve_name_with_fallback("example.com", move |_| async move {
-                first_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            })
-            .await
-    });
+    let first = tokio::spawn(async move { first_service.resolve_name("example.test").await });
     tokio::time::timeout(Duration::from_secs(1), &mut both_entered)
         .await
         .expect("both family exchanges entered");
 
-    let second_calls = fallback_calls.clone();
-    let second = tokio::spawn(async move {
-        service
-            .resolve_name_with_fallback("example.com", move |_| async move {
-                second_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            })
-            .await
-    });
+    let second = tokio::spawn(async move { service.resolve_name("example.test").await });
     tokio::time::timeout(Duration::from_secs(1), async {
         while flights.followers_total() < 2 {
             tokio::task::yield_now().await;
@@ -290,7 +296,10 @@ async fn shared_packet_rejection_skips_bootstrap_fallback() {
             .expect("second lookup task")
             .expect_err("shared rejection"),
     ];
-    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        peer.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     assert!(errors.iter().all(honk_outbound::proxy::is_packet_rejection));
     assert_eq!(pool.counts(), [1, 1]);
     assert!(
@@ -394,18 +403,19 @@ async fn parent_cancellation_drops_both_flights_and_waiters() {
 #[tokio::test]
 async fn literal_ip_skips_dns_and_fallback() {
     let pool = ScriptedPool::new(Reply::Failure, Reply::Failure);
-    let fallback_calls = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&fallback_calls);
+    let Some(peer) = crate::dns::fixtures::bootstrap_peer().await else {
+        return;
+    };
     let resolved = service(DnsStrategy::Both, pool.clone())
-        .resolve_name_with_fallback("192.0.2.44", move |_| async move {
-            observed.fetch_add(1, Ordering::SeqCst);
-            Ok(Vec::new())
-        })
+        .resolve_name("192.0.2.44")
         .await
         .expect("literal");
     assert_eq!(resolved.ipv4.len(), 1);
     assert_eq!(pool.counts(), [0, 0]);
-    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        peer.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[tokio::test]

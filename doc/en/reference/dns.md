@@ -353,7 +353,9 @@ dns {
 
 Both routing blocks accept `default:` as a legacy alias for `fallback:`.
 
-A source-aware lookup made for an admitted flow carries no intercepted DNS-server destination. If its request policy selects `asis`, resolution fails closed; it never falls through to the compatibility/default upstream.
+A source-aware lookup carries no intercepted DNS-server destination. Ordinary lookups that need `asis` fail closed. Only sniffed-domain verification may retry the particular A or AAAA query that lacked a destination, through the configured request `fallback` if it can reach a named upstream for that type. The retry bypasses the shared cache and does not publish routing facts. It does not use bootstrap DNS or pick the first upstream.
+
+Verification never sends that extra query for private, loopback, link-local, unspecified, multicast, limited broadcast or shared (`100.64.0.0/10`) destinations, including IPv4-mapped addresses. An exact same-family answer is `matched`; a missing original destination with no permitted retry is `unavailable`. After any retry, an answer for the other family alone is `failed`, not grounds for trusting the sniffed name.
 
 Native `direct(must)` bypass differs from `asis` re-querying; see [DNS source/NAT and projection caveats](../design/dns.md#ingress-paths).
 

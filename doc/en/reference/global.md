@@ -110,6 +110,8 @@ A valid `RUST_LOG` takes precedence, followed by `--debug`, then this value.
 
 `info` covers runtime state: startup, reloads, health and subscriptions. The per-connection routing lines (`TCP connection`, `UDP connection`, eBPF offload) are `debug`, so a router's syslog is not flooded by traffic.
 
+UDP connection and offload decisions include `dscp` when known and `domain_verification`. `UDP blocked` identifies a policy block, including packet DNS on port 53; it is not a dial failure. `reason=auxiliary_retired` means the reply binding retired before the first send was confirmed. On Linux TC, ordinary UDP reply sockets request a 512 KiB send buffer; the shared port-53 socket for each family requests 2 MiB. The kernel may cap either request.
+
 A SIGHUP change requires a restart. A native API `log.level` PATCH replaces the filter until the next activation.
 
 To audit routing decisions, run with `debug` or read `/logs?level=debug` from the API.

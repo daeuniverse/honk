@@ -35,6 +35,16 @@ enum CommittedEndpointTransport {
 mod dial;
 use dial::{PreparedEndpoint, PreparedEndpointTransport};
 
+pub(in crate::control) fn log_udp_blocked(
+    src: SocketAddr,
+    dst: SocketAddr,
+    outbound: &str,
+    dscp: Option<u8>,
+    domain_verification: &str,
+) {
+    debug!(network = "udp", %outbound, ip = %dst, %src, ?dscp, domain_verification, "UDP blocked: {src} -> {dst}");
+}
+
 fn initializer_failure(error: Option<&anyhow::Error>) -> UdpTerminal {
     match error {
         None => UdpTerminal::InitializerCancelled,
@@ -255,10 +265,10 @@ impl ControlPlaneHandle {
             return reject(UdpTerminal::SpecialAddressSkipped).await;
         }
 
-        let (mut handoff, original_group) = if raw_dns_route.is_some()
+        let (mut handoff, original_group, conn_mac) = if raw_dns_route.is_some()
             || !lease.owner().has_kernel_capture()
         {
-            (None, None)
+            (None, None, None)
         } else {
             let tuples = build_tuples_key(
                 original_dst.ip(),
@@ -318,7 +328,7 @@ impl ControlPlaneHandle {
             }
             outcome.into_domain()
         };
-        observation.udp_sniffed(quic_domain.as_deref(), handoff.as_ref());
+        observation.udp_sniffed(quic_domain.as_deref(), handoff.as_ref(), conn_mac);
         let (quic_domain, domain_verified, domain_verification) = self
             .apply_domain_reality_check(
                 &published.config,
@@ -369,13 +379,14 @@ impl ControlPlaneHandle {
                 0u64,
             )
         } else {
-            let conn_info = build_connection_info(
+            let mut conn_info = build_connection_info(
                 quic_domain.clone(),
                 original_dst,
                 client_addr,
                 "udp",
                 handoff.as_ref(),
             );
+            conn_info.mac = conn_info.mac.or(conn_mac);
             self.prepare_routing(
                 &published,
                 dial_mode,
@@ -419,6 +430,7 @@ impl ControlPlaneHandle {
         let target_is_domain = target_domain.is_some();
         observation.mode_applied(&outbound_name);
         observation.udp_dial_mode(dial_mode, quic_domain.as_deref(), domain_verification, None);
+        let dscp = handoff.as_ref().map(|h| h.dscp).or(lease.packet_dscp);
         let mark = route.mark;
         anyhow::ensure!(
             mark.is_none_or(|mark| !honk_ebpf_common::skb_mark_has_reserved_bits(mark)),
@@ -465,6 +477,7 @@ impl ControlPlaneHandle {
                         src = %client_addr,
                         sniffed = quic_domain.as_deref().unwrap_or(""),
                         ebpf_offload = true,
+                        ?dscp, domain_verification,
                         "UDP offloaded to eBPF: {} -> {}",
                         client_addr,
                         original_dst,
@@ -477,6 +490,13 @@ impl ControlPlaneHandle {
                         kernel_enforcement(observation, "drop", Some("block_failed"));
                     })?;
                     kernel_enforcement(observation, "drop", None);
+                    log_udp_blocked(
+                        client_addr,
+                        original_dst,
+                        &outbound_name,
+                        dscp,
+                        domain_verification,
+                    );
                     outcome(UdpTerminal::PolicyBlock);
                     return Ok(());
                 }
@@ -658,11 +678,19 @@ impl ControlPlaneHandle {
             )
             .await?
         else {
-            debug!(
-                "All UDP transport preparations failed for '{}'",
-                outbound_name
-            );
-            if !all_block {
+            if all_block {
+                log_udp_blocked(
+                    client_addr,
+                    original_dst,
+                    &outbound_name,
+                    dscp,
+                    domain_verification,
+                );
+            } else {
+                debug!(
+                    "All UDP transport preparations failed for '{}'",
+                    outbound_name
+                );
                 outbound_tracker.increment_errors();
             }
             if let Some(terminal) = &native_terminal {
@@ -985,10 +1013,12 @@ impl ControlPlaneHandle {
             self.spawn_process_path_enrichment(conn_id, handoff.as_ref());
         }
         if !driver.confirm_first_send(&outbound_tracker).await? {
+            debug!(network = "udp", reason = "auxiliary_retired", src = %client_addr, ip = %original_dst, "UDP first send not confirmed");
             return Ok(());
         }
         debug!(
             network = "udp",
+            ?dscp, domain_verification,
             udp_executor = endpoint.executor_name(),
             outbound = %outbound_name,
             dialer = %node.name,

@@ -103,6 +103,7 @@ pub(crate) struct Plan {
     pub uses_asis: bool,
     pub uses_hosts: bool,
     pub direct_safe: bool,
+    pub verification_families: [bool; 2],
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -308,46 +309,6 @@ impl CompiledPipeline {
                 }
             })
             .collect()
-    }
-
-    pub fn request_action(&self, q: &QueryContext, domain: &str) -> Option<&str> {
-        let id = self.request_id(q, domain)?;
-        self.action_name(id)
-    }
-
-    pub fn legacy_response_action(
-        &self,
-        q: &QueryContext,
-        domain: &str,
-        wire: &[u8],
-        leaf: &str,
-    ) -> Option<&str> {
-        let table = self.legacy_response?;
-        let link = self.tables[table]
-            .select(
-                self,
-                &Facts {
-                    query: q,
-                    domain,
-                    meta: DnsRequestMeta::EMPTY,
-                    tags: None,
-                    wire: Some(wire),
-                    leaf: Some(leaf),
-                },
-            )
-            .1?;
-        self.action_name(link.id)
-    }
-
-    fn action_name(&self, id: u16) -> Option<&str> {
-        match &self.plans[id as usize].spec.action {
-            Action::Named(n) => Some(n),
-            Action::Invoke(inner) => self.action_name(inner.id),
-            Action::Asis => Some("asis"),
-            Action::Accept => Some("accept"),
-            Action::Reject(_) => Some("reject"),
-            _ => None,
-        }
     }
 
     pub fn request_id(&self, q: &QueryContext, domain: &str) -> Option<u16> {

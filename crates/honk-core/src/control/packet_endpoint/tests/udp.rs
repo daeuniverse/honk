@@ -928,6 +928,7 @@ async fn dns_reply_credit_precedes_optional_flow_evidence() {
 async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
     tokio::time::timeout(Duration::from_secs(20), async {
         for disposition in ["controller", "block", "must", "quota", "runtime_capacity", "pname_raw", "missing_pname_controller"] {
+            let (decisions, _guard) = crate::control::tests::support::UdpDecisionLog::capture();
             let mut proxy = Peer::start("dns-raw").await;
             let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let mut config = config(&[&proxy]);
@@ -1089,6 +1090,9 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                         .is_err()
                 );
             }
+            let blocked = decisions.matching("UDP blocked:");
+            assert_eq!(blocked.len(), usize::from(disposition == "block"));
+            if let Some(row) = blocked.first() {assert_eq!(row["dscp"], "Some(0)");assert_eq!(row["domain_verification"], "not_required");assert_eq!(row["ip"], destination.to_string());}
             assert!(dns.try_recv_from(&mut [0; 1024]).is_err());
             crate::dns::projection::flush_for_test(&projection, &backend).await;
             let rows = backend.read().await.projection_map_snapshot();

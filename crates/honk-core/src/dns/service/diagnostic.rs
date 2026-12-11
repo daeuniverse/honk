@@ -1,9 +1,8 @@
 use std::time::{Duration, Instant};
 
-use super::super::DnsServiceBackend;
+use super::super::{DnsServiceBackend, OperationToken};
 use super::{
-    DnsService, FamilyResponses, OperationToken, apply_strategy, normalize_domain, resolve_alias,
-    resolve_bootstrap,
+    DnsService, FamilyResponses, apply_strategy, normalize_domain, resolve_alias, resolve_bootstrap,
 };
 use crate::dns::DnsResources;
 use honk_config::dns::DnsStrategy;
@@ -142,6 +141,7 @@ impl PinnedNameResolver {
                 None,
                 CacheAccess::Normal,
                 false,
+                None,
                 None,
             )
             .await
@@ -295,6 +295,7 @@ async fn run(
                             forced,
                             options.cache,
                             false,
+                            None,
                             Some(&mut route),
                         ),
                     )

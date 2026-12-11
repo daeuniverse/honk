@@ -110,6 +110,8 @@ pprof HTTP 端口兼容字段；`0` 表示关闭。honk 当前不启动 pprof �
 
 `info` 覆盖运行状态：启动、reload、健康检查和订阅。逐条连接的分流记录（`TCP connection`、`UDP connection`、eBPF 卸载）在 `debug` 级别，以免路由器的 syslog 被逐连接日志占满。
 
+UDP 连接和卸载决策记录已知的 `dscp` 以及 `domain_verification`。`UDP blocked` 表示策略阻断（含包路径的 UDP 53 端口），不是拨号失败。`reason=auxiliary_retired` 表示首次发送获确认前回包绑定已退役。在 Linux TC 上，普通 UDP 回包 socket 请求 512 KiB 发送缓冲区，每个地址族共享的 53 端口 socket 请求 2 MiB；实际值受内核上限约束。
+
 通过 SIGHUP 修改不会生效，必须重启。原生 API 的 `log.level` PATCH 会替换该过滤器，直到下一次激活。
 
 要核对分流结果，就用 `debug` 运行，或从 API 读取 `/logs?level=debug`。

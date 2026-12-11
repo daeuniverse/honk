@@ -220,7 +220,7 @@ impl honk_outbound::proxy::PacketTransport for UdpTestTransport {
         &'a self,
         mut slots: honk_outbound::proxy::PacketSlots<'a>,
     ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
-        honk_outbound::proxy::RecvUdpFuture::new(async move {
+        honk_outbound::proxy::RecvUdpFuture::new(Box::pin(async move {
             let buf = slots.first()?;
             let result: std::io::Result<(usize, std::net::SocketAddr)> = async {
                 #[cfg(feature = "legacy-tc")]
@@ -257,7 +257,7 @@ impl honk_outbound::proxy::PacketTransport for UdpTestTransport {
             }
             .await;
             Ok(slots.filled(result?))
-        })
+        }))
     }
 }
 
@@ -574,6 +574,10 @@ pub(super) fn udp_test_handle_with_default_pool(
     config: Config,
     mode: UdpTestMode,
 ) -> ControlPlaneHandle {
+    udp_test_plane(config, mode).spawn_handle()
+}
+
+pub(super) fn udp_test_plane(config: Config, mode: UdpTestMode) -> ControlPlane {
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound).unwrap();
     let mut registry = honk_outbound::proxy::ProxyRegistry::new();
     let handler = Arc::new(UdpTestHandler { mode });
@@ -592,7 +596,6 @@ pub(super) fn udp_test_handle_with_default_pool(
         udp_test_forwarder(),
     )
     .unwrap()
-    .spawn_handle()
 }
 
 pub(super) fn udp_test_handle_with_reply_factory(
@@ -601,24 +604,7 @@ pub(super) fn udp_test_handle_with_reply_factory(
     capacity: usize,
     reply_socket_factory: Arc<dyn crate::control::udp_endpoint::UdpReplySocketFactory>,
 ) -> ControlPlaneHandle {
-    let router = Router::new(&config.routing.rules, &config.routing.default_outbound).unwrap();
-    let mut registry = honk_outbound::proxy::ProxyRegistry::new();
-    let handler = Arc::new(UdpTestHandler { mode });
-    registry.register(
-        honk_outbound::proxy::ProtocolEntry::new(
-            honk_config::types::NodeProtocol::Socks5,
-            handler.clone(),
-        )
-        .with_packet(handler),
-    );
-    let mut control_plane = ControlPlane::new_with_dns(
-        config,
-        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
-        router,
-        Arc::new(registry),
-        udp_test_forwarder(),
-    )
-    .unwrap();
+    let mut control_plane = udp_test_plane(config, mode);
     control_plane.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
         capacity,
         reply_socket_factory,
@@ -802,3 +788,45 @@ pub(in crate::control) fn score_reload_config(revision: u64) -> Config {
 
 mod quic;
 pub(in crate::control) use quic::{QuicStreamHold, QuicUdpMode, QuicUdpPacket, QuicUdpPeer};
+
+#[derive(Clone, Default)]
+pub(in crate::control) struct UdpDecisionLog(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+impl std::io::Write for UdpDecisionLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl UdpDecisionLog {
+    pub(in crate::control) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+    pub(in crate::control) fn matching(&self, message: &str) -> Vec<serde_json::Value> {
+        self.0
+            .lock()
+            .split(|b| *b == b'\n')
+            .filter(|row| !row.is_empty())
+            .map(|row| serde_json::from_slice::<serde_json::Value>(row).unwrap())
+            .filter(|row| {
+                row["level"] == "DEBUG"
+                    && row["fields"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with(message))
+            })
+            .map(|row| row["fields"].clone())
+            .collect()
+    }
+}

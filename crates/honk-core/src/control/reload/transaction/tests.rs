@@ -173,8 +173,16 @@ async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
     assert!(matches!(applied, ReloadOutcome::Committed { .. }));
     let generation = applied.generation().unwrap();
     assert_eq!(
-        crate::dns::fixtures::request(&cp.dns_controller.resources().pipeline, "old.test", 1),
-        Some("reject"),
+        crate::dns::fixtures::policy_answer(
+            &cp.dns_controller.resources().pipeline,
+            "old.test",
+            1,
+            &[],
+            None
+        )
+        .unwrap()
+        .0,
+        honk_dns::outcome::OutcomeStatus::Rejected,
     );
     assert_eq!(
         cp.apply_sighup_config(
@@ -208,11 +216,16 @@ async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
     assert_eq!(service.resources().geo.as_ref(), live_assets);
     let dns_router = service.resources().pipeline.clone();
     assert_eq!(
-        crate::dns::fixtures::request(&dns_router, "new.test", 1),
-        Some("reject")
+        crate::dns::fixtures::policy_answer(&dns_router, "new.test", 1, &[], None)
+            .unwrap()
+            .0,
+        honk_dns::outcome::OutcomeStatus::Rejected
     );
     assert_eq!(
-        crate::dns::fixtures::request(&dns_router, "old.test", 1),
+        crate::dns::fixtures::policy_answer(&dns_router, "old.test", 1, &[], None)
+            .unwrap()
+            .1
+            .as_deref(),
         Some("asis")
     );
 
@@ -326,8 +339,10 @@ async fn shared_geoip_matchers_follow_reload_ownership() {
         }) == "block"
     };
     let rejects = |dns: &honk_dns::ir::CompiledPipeline, ip: &str| {
-        crate::dns::fixtures::response(dns, "lab.test", 1, &[ip.parse().unwrap()], "")
-            == Some("reject")
+        crate::dns::fixtures::policy_answer(dns, "lab.test", 1, &[ip.parse().unwrap()], None)
+            .unwrap()
+            .0
+            == honk_dns::outcome::OutcomeStatus::Rejected
     };
     let shared = |a: &Arc<BinaryLpmTrie>, b: &Arc<BinaryLpmTrie>| Arc::ptr_eq(a, b);
 
@@ -474,7 +489,10 @@ async fn shared_geosite_matchers_follow_reload_ownership() {
         }) == "block"
     };
     let rejects = |dns: &honk_dns::ir::CompiledPipeline, domain: &str| {
-        crate::dns::fixtures::response(dns, domain, 1, &[], "") == Some("reject")
+        crate::dns::fixtures::policy_answer(dns, domain, 1, &[], None)
+            .unwrap()
+            .0
+            == honk_dns::outcome::OutcomeStatus::Rejected
     };
     let shared = |a: &Arc<GeositeMatcher>, b: &Arc<GeositeMatcher>| Arc::ptr_eq(a, b);
 

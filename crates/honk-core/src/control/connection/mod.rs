@@ -50,6 +50,7 @@ mod tcp;
 pub(crate) use tcp::relay_kernel_fixture;
 
 mod udp;
+pub(super) use udp::log_udp_blocked;
 
 pub(in crate::control) mod routing;
 

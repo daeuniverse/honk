@@ -412,7 +412,20 @@ impl Builder<'_> {
             && spec.responses.is_empty();
         self.canonical.bytes(8, &key);
         self.keys.insert(key, id);
+        let verification_families = [1, 28].map(|ty| {
+            let reachable = |link: &Link| {
+                self.plans[usize::from(link.id)].verification_families[usize::from(ty == 28)]
+            };
+            !spec.drop_qtype.contains(&ty)
+                && match &spec.action {
+                    Action::Named(_) => true,
+                    Action::Invoke(inner) => reachable(inner),
+                    Action::Group { children, .. } => children.iter().any(reachable),
+                    _ => false,
+                }
+        });
         self.plans.push(Plan {
+            verification_families,
             spec,
             label: if matches!(label, "routing" | "fallback") {
                 format!("{label}#{id}").into()

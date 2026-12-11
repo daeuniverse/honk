@@ -151,6 +151,7 @@ enum Behavior {
 
 #[derive(Clone, Debug)]
 struct Attempt {
+    domain: String,
     target: String,
     ty: u16,
     speculative: bool,
@@ -208,6 +209,7 @@ impl UpstreamExchange for LoopbackExchange {
             ExchangeTarget::AsIs(dst) => dst.to_string(),
         };
         self.calls.lock().push(Attempt {
+            domain: q.qname().unwrap().to_domain_name().unwrap(),
             target: name.clone(),
             ty,
             speculative: req.speculative,
@@ -939,13 +941,21 @@ async fn cache_overlay_and_refresh_fences_preserve_positive_version() {
     }
     let row = f.c.snapshot(|_, _| true, 1).pop().unwrap().1;
     assert_eq!(row.revision, next);
-    let cut = f.c.invalidate_name("refresh.test", Some(1), |_| {});
-    assert!(!f.c.restore_row(epoch, &key, a.clone()));
-    assert!(!f.c.restore_row(cut, &key, a.clone()));
+    let cut = f.c.invalidate_slots(|k, _| k == &key, |_| {});
+    assert!(
+        f.c.restore_if_current(epoch, f.p.policy, || Some((key.clone(), a.clone()))) != Some(true)
+    );
+    assert!(
+        f.c.restore_if_current(cut, f.p.policy, || Some((key.clone(), a.clone()))) != Some(true)
+    );
     assert!(f.c.acknowledge(cut));
-    assert!(f.c.restore_row(cut, &key, a.clone()));
+    assert!(
+        f.c.restore_if_current(cut, f.p.policy, || Some((key.clone(), a.clone()))) == Some(true)
+    );
     f.c.publish_policy(None);
-    assert!(!f.c.restore_row(f.c.epoch(), &key, a));
+    assert!(
+        f.c.restore_if_current(f.c.epoch(), f.p.policy, || Some((key.clone(), a))) != Some(true)
+    );
     for (p, bytes) in [
         (Prefer::Ipv4, [1, 1]),
         (Prefer::Ipv6, [2, 1]),
@@ -1074,3 +1084,6 @@ mod arbitration;
 
 #[path = "pipeline/answers.rs"]
 mod answers;
+
+#[path = "pipeline/verification.rs"]
+mod verification;

@@ -366,16 +366,8 @@ impl EdnsMetadata {
         self.version
     }
 
-    pub const fn extended_rcode(&self) -> u8 {
-        self.extended_rcode
-    }
-
     pub const fn dnssec_ok(&self) -> bool {
         self.dnssec_ok
-    }
-
-    pub fn option_codes(&self) -> &[u16] {
-        &self.option_codes
     }
 }
 
@@ -562,15 +554,6 @@ impl QueryContext {
         self.questions.first().map(|question| question.offsets)
     }
 
-    pub fn all_question_offsets(&self) -> impl ExactSizeIterator<Item = QuestionOffsets> + '_ {
-        self.questions.iter().map(|question| question.offsets)
-    }
-
-    pub fn question_wire(&self) -> Option<&[u8]> {
-        let offsets = self.question_offsets()?;
-        self.canonical_wire.get(offsets.start()..offsets.end())
-    }
-
     pub const fn edns(&self) -> Option<&EdnsMetadata> {
         self.edns.as_ref()
     }
@@ -588,10 +571,6 @@ impl QueryContext {
     }
 
     pub const fn is_cacheable(&self) -> bool {
-        self.cacheable
-    }
-
-    pub const fn is_coalescable(&self) -> bool {
         self.cacheable
     }
 

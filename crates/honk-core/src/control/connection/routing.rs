@@ -247,7 +247,7 @@ impl ControlPlaneHandle {
     /// When the connection is dual-stack but our resolver only returns the
     /// other family (common when the DNS strategy suppresses AAAA — e.g.
     /// `ipversion_prefer: 4` with A answers present, or an only-mode), the
-    /// check **trusts the SNI** instead of discarding it.
+    /// strict check trusts the SNI only when neither family used a verification fallback.
     /// Falling back to IP-only would mis-route CDN IPv6 (e.g. `tracker.m-team.cc`
     /// on Cloudflare AAAA) via `dport(443) → proxy` despite
     /// `domain(keyword: m-team) → direct`.
@@ -259,29 +259,25 @@ impl ControlPlaneHandle {
         source: std::net::SocketAddr,
     ) -> RealityOutcome {
         let dns_timeout = std::time::Duration::from_millis(config.global.dns_resolve_timeout_ms);
-        let resolution = self.dns_resolver.resolve_for_source(domain, source);
+        let resolution = self
+            .dns_resolver
+            .service()
+            .verification_answers(domain, source, expected);
         let resolution = std::pin::pin!(resolution);
         let resolution =
             crate::observe::flows::dns::scope_purpose("domain_verification", resolution);
         match tokio::time::timeout(dns_timeout, resolution).await {
-            Ok(Ok(resolved)) => {
-                match domain_reality_outcome(expected, &resolved.ipv4, &resolved.ipv6) {
-                    RealityOutcome::ExactMatch => RealityOutcome::ExactMatch,
-                    RealityOutcome::OtherFamilyOnly => {
-                        debug!(
-                            "Domain reality check: {} has no records for {}; other family present — trusting SNI (got v4={:?} v6={:?})",
-                            domain, expected, resolved.ipv4, resolved.ipv6
-                        );
-                        RealityOutcome::OtherFamilyOnly
-                    }
-                    RealityOutcome::Mismatch => {
-                        debug!(
-                            "Domain reality check failed: {} does not resolve to {} (got {:?} {:?})",
-                            domain, expected, resolved.ipv4, resolved.ipv6
-                        );
-                        RealityOutcome::Mismatch
-                    }
-                }
+            Ok(Ok((resolved, attempted))) => {
+                let verdict =
+                    domain_reality_outcome(expected, &resolved.ipv4, &resolved.ipv6, attempted);
+                debug!(%domain, %expected, ?verdict, ?resolved, attempted, "Domain reality check");
+                verdict
+            }
+            Ok(Err(e))
+                if e.downcast_ref::<honk_dns::executor::ExchangeError>()
+                    == Some(&honk_dns::executor::ExchangeError::MissingOriginalDestination) =>
+            {
+                RealityOutcome::Unavailable
             }
             Ok(Err(e)) => {
                 debug!(
@@ -313,11 +309,8 @@ impl ControlPlaneHandle {
                 {
                     RealityOutcome::ExactMatch => (Some(domain), true, "matched"),
                     RealityOutcome::OtherFamilyOnly => (Some(domain), true, "other_family_trusted"),
-                    RealityOutcome::Mismatch => {
-                        debug!(domain = %domain, destination = %original_dst,
-                            "sniffed domain failed reality check; falling back to IP");
-                        (None, false, "failed")
-                    }
+                    RealityOutcome::Mismatch => (None, false, "failed"),
+                    RealityOutcome::Unavailable => (None, false, "unavailable"),
                 }
             }
             (_, domain) => (domain, false, "not_required"),
@@ -643,6 +636,8 @@ impl ControlPlaneHandle {
 pub(in crate::control) enum RealityOutcome {
     /// Exact IP present in the same-family answer set.
     ExactMatch,
+    /// Strict asis lacked an original destination and no private retry was permitted.
+    Unavailable,
     /// No answers for the connection's family, but the other family has
     /// records — trust SNI (Happy Eyeballs / Ipv4Only DNS / single-stack auth).
     OtherFamilyOnly,
@@ -656,28 +651,20 @@ pub(in crate::control) fn domain_reality_outcome(
     expected: std::net::IpAddr,
     ipv4: &[std::net::IpAddr],
     ipv6: &[std::net::IpAddr],
+    attempted: bool,
 ) -> RealityOutcome {
-    match expected {
-        std::net::IpAddr::V4(v4) => {
-            if ipv4.iter().any(|ip| ip == &std::net::IpAddr::V4(v4)) {
-                RealityOutcome::ExactMatch
-            } else if ipv4.is_empty() && !ipv6.is_empty() {
-                RealityOutcome::OtherFamilyOnly
-            } else {
-                RealityOutcome::Mismatch
-            }
-        }
-        std::net::IpAddr::V6(v6) => {
-            if ipv6.iter().any(|ip| ip == &std::net::IpAddr::V6(v6)) {
-                RealityOutcome::ExactMatch
-            } else if ipv6.is_empty() && !ipv4.is_empty() {
-                // The m-team.cc / Cloudflare IPv6 case: client dials AAAA anycast
-                // while our resolver (often Ipv4Only) only has A records.
-                RealityOutcome::OtherFamilyOnly
-            } else {
-                RealityOutcome::Mismatch
-            }
-        }
+    let expected = expected.to_canonical();
+    let (own, other) = if expected.is_ipv4() {
+        (ipv4, ipv6)
+    } else {
+        (ipv6, ipv4)
+    };
+    if own.contains(&expected) {
+        RealityOutcome::ExactMatch
+    } else if !attempted && own.is_empty() && !other.is_empty() {
+        RealityOutcome::OtherFamilyOnly
+    } else {
+        RealityOutcome::Mismatch
     }
 }
 

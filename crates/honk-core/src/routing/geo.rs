@@ -1122,18 +1122,22 @@ mod scan_tests {
         }];
         let dns_router = crate::dns::fixtures::compile(&dns, &sources, &mut Default::default());
         assert_eq!(
-            crate::dns::fixtures::request(&dns_router, "blocked.example", 1),
-            Some("reject")
+            crate::dns::fixtures::policy_answer(&dns_router, "blocked.example", 1, &[], None)
+                .unwrap()
+                .0,
+            honk_dns::outcome::OutcomeStatus::Rejected
         );
         assert_eq!(
-            crate::dns::fixtures::response(
+            crate::dns::fixtures::policy_answer(
                 &dns_router,
                 "allowed.example",
                 1,
                 &["1.2.3.4".parse().unwrap()],
-                "default"
-            ),
-            Some("reject")
+                None
+            )
+            .unwrap()
+            .0,
+            honk_dns::outcome::OutcomeStatus::Rejected
         );
     }
 }

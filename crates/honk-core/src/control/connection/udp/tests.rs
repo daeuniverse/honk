@@ -998,6 +998,7 @@ async fn udp_handoff_missing_auxiliary_cannot_skip_the_cached_group_cutoff() -> 
             &key(port),
             &ConnState {
                 incarnation: u64::from(port),
+                mac: [2, 0, 0, 0, 0, 17],
                 meta: RoutingMeta {
                     raw: u64::from(slot)
                         | if published {
@@ -1029,8 +1030,9 @@ async fn udp_handoff_missing_auxiliary_cannot_skip_the_cached_group_cutoff() -> 
             )
             .await
     };
-    let (handoff, group) = lookup(53000, Some(53000)).await?;
+    let (handoff, group, mac) = lookup(53000, Some(53000)).await?;
     assert!(handoff.is_none());
+    assert_eq!(mac, Some([2, 0, 0, 0, 0, 17]));
     assert_eq!(group.as_ref().map(|group| group.name()), Some("owner"));
 
     config.groups[1].nodes[0] = chain;
@@ -1040,11 +1042,15 @@ async fn udp_handoff_missing_auxiliary_cannot_skip_the_cached_group_cutoff() -> 
         .err()
         .expect("expired group proof");
     assert!(honk_outbound::proxy::is_packet_rejection(&refused));
-    assert!(matches!(lookup(53001, Some(53001)).await?, (None, None)));
-    let (handoff, group) = lookup(53002, Some(53002)).await?;
+    assert!(matches!(
+        lookup(53001, Some(53001)).await?,
+        (None, None, Some([2, 0, 0, 0, 0, 17]))
+    ));
+    let (handoff, group, mac) = lookup(53002, Some(53002)).await?;
     assert!(handoff.is_none());
+    assert_eq!(mac, Some([2, 0, 0, 0, 0, 17]));
     assert_eq!(group.as_ref().map(|group| group.name()), Some("neighbor"));
-    assert!(matches!(lookup(53003, None).await?, (None, None)));
+    assert!(matches!(lookup(53003, None).await?, (None, None, None)));
     Ok(())
 }
 

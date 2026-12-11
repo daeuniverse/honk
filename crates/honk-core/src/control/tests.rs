@@ -29,6 +29,7 @@ mod tcp_binding;
 mod tcp_tuple_reuse;
 #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 mod udp_fullcone;
+mod verification;
 #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 mod vlan_frames;
 
@@ -1407,11 +1408,11 @@ fn domain_reality_exact_match_same_family() {
     let v4: std::net::IpAddr = "104.20.22.25".parse().unwrap();
     let v6: std::net::IpAddr = "2606:4700:10::6814:1619".parse().unwrap();
     assert_eq!(
-        domain_reality_outcome(v4, &[v4], &[]),
+        domain_reality_outcome(v4, &[v4], &[], false),
         RealityOutcome::ExactMatch
     );
     assert_eq!(
-        domain_reality_outcome(v6, &[], &[v6]),
+        domain_reality_outcome(v6, &[], &[v6], false),
         RealityOutcome::ExactMatch
     );
 }
@@ -1423,7 +1424,7 @@ fn domain_reality_ipv6_conn_ipv4_only_answers_trusts_sni() {
     let a1: std::net::IpAddr = "172.66.165.79".parse().unwrap();
     let a2: std::net::IpAddr = "104.20.22.25".parse().unwrap();
     assert_eq!(
-        domain_reality_outcome(conn_v6, &[a1, a2], &[]),
+        domain_reality_outcome(conn_v6, &[a1, a2], &[], false),
         RealityOutcome::OtherFamilyOnly
     );
 }
@@ -1433,12 +1434,12 @@ fn domain_reality_same_family_wrong_ip_is_mismatch() {
     let conn: std::net::IpAddr = "1.2.3.4".parse().unwrap();
     let other: std::net::IpAddr = "8.8.8.8".parse().unwrap();
     assert_eq!(
-        domain_reality_outcome(conn, &[other], &[]),
+        domain_reality_outcome(conn, &[other], &[], false),
         RealityOutcome::Mismatch
     );
     // Empty both families → mismatch (resolve returned nothing useful).
     assert_eq!(
-        domain_reality_outcome(conn, &[], &[]),
+        domain_reality_outcome(conn, &[], &[], false),
         RealityOutcome::Mismatch
     );
 }

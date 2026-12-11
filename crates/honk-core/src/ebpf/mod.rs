@@ -125,6 +125,9 @@ impl UdpFlowOwner {
     }
 }
 
+/// Verified auxiliary entry, group ownership, and a source MAC from ordinary conn state.
+pub type UdpAdmissionFacts<H, G> = (Option<H>, Option<G>, Option<[u8; 6]>);
+
 pub const UDP_DECISION_SEQUENCE_MAP: &str = "UDP_DECISION_SEQUENCE";
 pub const RETIRE_FENCE_MAP: &str = "RETIRE_FENCE";
 
@@ -805,18 +808,19 @@ pub trait EbpfBackend: PolicyBackend {
     /// Derive ownership from the coherent snapshot already read at admission.
     fn udp_flow_owner(&self, token: u32, state: Option<ConnState>) -> anyhow::Result<UdpFlowOwner>;
 
-    /// A verified auxiliary handoff or, when it was absent, the cached ordinary group slot.
+    /// A verified handoff or, only in its absence, ordinary conn-state facts.
     fn verify_udp_admission(
         &self,
         tuples: &TuplesKey,
         owner: UdpFlowOwner,
-    ) -> anyhow::Result<(Option<RoutingHandoffEntry>, Option<u8>)> {
+    ) -> anyhow::Result<UdpAdmissionFacts<RoutingHandoffEntry, u8>> {
         anyhow::ensure!(
             owner.has_kernel_capture(),
             "packet-owned UDP has no kernel admission authority"
         );
         let entry = self.routing_handoff_lookup(tuples)?;
         let mut cached_group = None;
+        let mut mac = None;
         if !owner.is_stateless(tuples.src_port, tuples.dst_port) {
             let state = self.conn_state_lookup(tuples)?;
             let current = self.udp_flow_owner(owner.token, state)?;
@@ -839,14 +843,14 @@ pub trait EbpfBackend: PolicyBackend {
                 );
             } else {
                 anyhow::ensure!(owner.token == 0, "staged UDP flow has no routing handoff");
-                if owner.incarnation.is_some() {
-                    cached_group = state
-                        .as_ref()
-                        .and_then(legacy_udp_userspace_outbound)
-                        .filter(|outbound| {
-                            (OutboundIndex::UserBase as u8..OutboundIndex::MustRules as u8)
-                                .contains(outbound)
-                        });
+                if owner.incarnation.is_some()
+                    && let Some(state) = state
+                {
+                    mac = (state.mac != [0; 6]).then_some(state.mac);
+                    cached_group = legacy_udp_userspace_outbound(&state).filter(|outbound| {
+                        (OutboundIndex::UserBase as u8..OutboundIndex::MustRules as u8)
+                            .contains(outbound)
+                    });
                 }
             }
         } else if let Some(entry) = entry {
@@ -855,7 +859,7 @@ pub trait EbpfBackend: PolicyBackend {
                 "raw DNS handoff token mismatch"
             );
         }
-        Ok((entry, cached_group))
+        Ok((entry, cached_group, mac))
     }
 
     /// Publish one token-bound UDP decision transition. The caller holds the

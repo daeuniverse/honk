@@ -755,7 +755,13 @@ fn equal_ip_networks_share_one_matcher_across_routing_and_dns() {
             assert_eq!(router.route(&conn), unshared_router.route(&conn), "{ip}");
         }
         let response = |dns: &honk_dns::ir::CompiledPipeline| {
-            crate::dns::fixtures::response(dns, "a.test", 1, &[conn.dst_ip], "u").map(str::to_owned)
+            crate::dns::fixtures::policy_answer(
+                dns,
+                "a.test",
+                if conn.dst_ip.is_ipv4() { 1 } else { 28 },
+                &[conn.dst_ip],
+                None,
+            )
         };
         assert_eq!(response(&dns), response(&unshared_dns), "{ip}");
     }
@@ -854,12 +860,12 @@ fn geosite_selectors_share_one_matcher_across_routing_and_dns() {
         }
         let lower = domain.to_ascii_lowercase();
         assert_eq!(
-            crate::dns::fixtures::request(&dns, &lower, 1),
-            crate::dns::fixtures::request(&unshared_dns, &lower, 1)
+            crate::dns::fixtures::policy_answer(&dns, &lower, 1, &[], None),
+            crate::dns::fixtures::policy_answer(&unshared_dns, &lower, 1, &[], None)
         );
         assert_eq!(
-            crate::dns::fixtures::response(&dns, &lower, 1, &[], "u"),
-            crate::dns::fixtures::response(&unshared_dns, &lower, 1, &[], "u")
+            crate::dns::fixtures::policy_answer(&dns, &lower, 1, &[], Some("u")),
+            crate::dns::fixtures::policy_answer(&unshared_dns, &lower, 1, &[], Some("u"))
         );
     }
 

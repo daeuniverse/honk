@@ -193,6 +193,14 @@ fn pending_fixture_with(
             ..ConnState::default()
         },
     );
+    staged_decision_fixture(token, mock)
+}
+
+fn staged_decision_fixture(
+    token: u32,
+    mock: crate::ebpf::mock::MockEbpfBackend,
+) -> DecisionFixture {
+    let key = identity(token, 0).key;
     let backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> =
         Arc::new(RwLock::new(Box::new(mock)));
     let endpoints = Arc::new(UdpEndpointPool::new());
@@ -910,4 +918,95 @@ fn fixed_deadlines_match_the_held_packet_contract() {
     assert_eq!(TERMINAL_GRACE, Duration::from_millis(500));
     assert_eq!(WATCHDOG_INTERVAL, Duration::from_millis(100));
     assert_eq!(HARD_HOLD_TIMEOUT, Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn verification_udp_debug_staged_reports_only_committed_verdicts() -> anyhow::Result<()> {
+    use crate::control::tests::support::{UdpDecisionLog, bytes_of, control_plane};
+    for (outbound, fail) in [
+        (OutboundIndex::Block, false),
+        (OutboundIndex::Direct, false),
+        (OutboundIndex::Block, true),
+    ] {
+        let token = 91;
+        let key = identity(token, 0).tuples();
+        let mut mock = crate::ebpf::mock::MockEbpfBackend::new();
+        mock.seed_staged_udp_flow(
+            &key,
+            retained(
+                token,
+                UdpDecisionState::Pending,
+                ROUTING_META_FLAG_PUBLISHED,
+            ),
+        );
+        {
+            let key: &[u8; 40] = bytes_of(&key).try_into().unwrap();
+            let mut map = mock.routing_handoffs.lock();
+            let entry = map.get_mut(key).unwrap();
+            entry.result.outbound = outbound as u8;
+            entry.result.dscp = 42;
+        }
+        mock.commit_barrier_fault = fail;
+        let DecisionFixture {
+            pending,
+            backend,
+            lease,
+            sink,
+            stats,
+            mut fatal,
+            ..
+        } = staged_decision_fixture(token, mock);
+        let mut config = honk_config::Config::default();
+        config.global.dial_mode = "ip".into();
+        let mut handle = control_plane(config).spawn_handle();
+        handle.tc_kernel = Some(crate::control::tc_kernel::TcKernelController::for_test(
+            backend.clone(),
+        ));
+        handle.ebpf = backend;
+        handle.udp_pool = pending.endpoints.clone();
+        handle.stats = stats;
+        handle.pending_udp_verdicts = Some(pending);
+        let (log, _guard) = UdpDecisionLog::capture();
+        let result = handle.serve_udp_connection(lease).await;
+        if fail {
+            // Dropping the uncommitted lease can wake cancellation before the error reply.
+            let fault = fatal.try_recv()?;
+            assert_eq!(fault.operation, "commit batch");
+            assert_eq!(fault.detail, "injected UDP commit barrier failure");
+            let nfqueue = handle.stats.udp_snapshot().nfqueue;
+            assert_eq!((nfqueue.cancel, nfqueue.block), (1, 0));
+        } else {
+            result?;
+        }
+        assert!(matches!(
+            fatal.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let block = log.matching("UDP blocked:");
+        let pass = log.matching("UDP offloaded to eBPF:");
+        assert_eq!(
+            block.len(),
+            usize::from(!fail && matches!(outbound, OutboundIndex::Block))
+        );
+        assert_eq!(
+            pass.len(),
+            usize::from(!fail && matches!(outbound, OutboundIndex::Direct))
+        );
+        for row in block.iter().chain(&pass) {
+            assert_eq!(row["dscp"], "Some(42)");
+            assert_eq!(row["domain_verification"], "not_required");
+        }
+        assert!(log.matching("UDP connection:").is_empty());
+        let verdict = if matches!(outbound, OutboundIndex::Direct) {
+            TestVerdict::Accept {
+                id: 1,
+                mark: CLASSIFIED_MARK,
+            }
+        } else {
+            TestVerdict::Drop { id: 1 }
+        };
+        assert_eq!(*sink.lock(), [verdict]);
+        assert!(handle.udp_pool.shutdown().await.joined);
+    }
+    Ok(())
 }

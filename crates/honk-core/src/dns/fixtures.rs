@@ -164,51 +164,58 @@ pub(crate) fn compile(
     .unwrap()
 }
 
-pub(crate) fn request<'a>(
-    p: &'a honk_dns::ir::CompiledPipeline,
-    domain: &str,
-    ty: u16,
-) -> Option<&'a str> {
-    let wire = honk_dns::wire::build_dns_query(domain, ty);
-    p.request_action(
-        &honk_dns::query::QueryContext::parse(&wire).unwrap(),
-        domain,
-    )
+/// Global bootstrap settings are isolated to a single libtest child, even under plain cargo test.
+pub(crate) async fn bootstrap_peer() -> Option<tokio::net::UdpSocket> {
+    if crate::test_support::run_exact_in_child(
+        "HONK_NAME_LOOKUP_CHILD",
+        std::thread::current().name().unwrap(),
+    ) {
+        return None;
+    }
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    honk_outbound::bootstrap::set_global(honk_outbound::bootstrap::BootstrapResolver::parse(
+        &peer.local_addr().unwrap().to_string(),
+    ));
+    Some(peer)
 }
 
-pub(crate) fn response<'a>(
-    p: &'a honk_dns::ir::CompiledPipeline,
+pub(crate) fn policy_answer(
+    p: &honk_dns::ir::CompiledPipeline,
     domain: &str,
     ty: u16,
     ips: &[std::net::IpAddr],
-    leaf: &str,
-) -> Option<&'a str> {
-    let query = honk_dns::wire::build_dns_query(domain, ty);
-    let q = honk_dns::query::QueryContext::parse(&query).unwrap();
-    let mut wire = honk_dns::response::make_address_response(&query, &q, &[], 60);
-    for ip in ips {
-        let data = match ip {
-            std::net::IpAddr::V4(a) => a.octets().to_vec(),
-            std::net::IpAddr::V6(a) => a.octets().to_vec(),
-        };
-        wire.extend_from_slice(&[
-            0xc0,
-            12,
-            0,
-            if ip.is_ipv4() { 1 } else { 28 },
-            0,
-            1,
-            0,
-            0,
-            0,
-            60,
-            0,
-            data.len() as u8,
-        ]);
-        wire.extend(data);
+    forced: Option<&str>,
+) -> Result<(honk_dns::outcome::OutcomeStatus, Option<Arc<str>>), honk_dns::executor::ExchangeError>
+{
+    use honk_dns::{executor::*, query::*};
+    struct Answers<'a>(&'a [std::net::IpAddr]);
+    impl UpstreamExchange for Answers<'_> {
+        type Promotion = super::transport::SpeculativeSettlement;
+        async fn exchange(
+            &self,
+            req: ExchangeRequest<'_>,
+        ) -> Result<ExchangeReply<Self::Promotion>, ExchangeError> {
+            req.submitted.record();
+            let q = QueryContext::parse(req.wire).unwrap();
+            Ok(ExchangeReply {
+                wire: honk_dns::response::make_address_response(req.wire, &q, self.0, 60).into(),
+                promotion: None,
+            })
+        }
     }
-    wire[6..8].copy_from_slice(&(ips.len() as u16).to_be_bytes());
-    p.legacy_response_action(&q, domain, &wire, leaf)
+    let wire = honk_dns::wire::build_dns_query(domain, ty);
+    let input = QueryInput {
+        metadata: DnsRequestMeta::new(None, Some("192.0.2.53:53".parse().unwrap())),
+        forced,
+        ..QueryInput::new(&wire, IngressProfile::Internal)
+    };
+    futures::executor::block_on(p.execute(
+        &Answers(ips),
+        &honk_dns::cache::DnsCacheService::new(8, Some(p.policy)),
+        input,
+        &mut Default::default(),
+    ))
+    .map(|o| (o.answer.status, o.answer.leaf))
 }
 
 pub(crate) async fn run(
@@ -221,6 +228,7 @@ pub(crate) async fn run(
         None,
         honk_dns::executor::CacheAccess::Normal,
         true,
+        None,
         None,
     )
     .await

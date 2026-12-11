@@ -291,34 +291,22 @@ pub(super) async fn send_udp_reply_from_orig_dst(
     // the original destination with port 53. Anything else (or a failure to
     // create the cached socket) falls through to the one-shot socket below.
     #[cfg(target_os = "linux")]
-    if original_dst.port() == 53 {
-        match send_dns_reply_cached(data, client_addr, original_dst).await {
-            Some(Ok(n)) => {
-                let fallback = &DNS_REPLY_FALLBACK[usize::from(original_dst.is_ipv6())];
-                if fallback.load(std::sync::atomic::Ordering::Relaxed)
-                    && fallback.swap(false, std::sync::atomic::Ordering::Relaxed)
-                {
-                    info!("cached DNS reply socket recovered");
-                }
-                debug!(
-                    "UDP reply sent to {} from {} ({} bytes)",
-                    client_addr, original_dst, n
-                );
-                return Ok(n);
-            }
-            Some(Err(e)) => {
-                debug!(
-                    "UDP reply to {} from {} failed: {}",
-                    client_addr, original_dst, e
-                );
-                return Err(e);
-            }
-            None => { /* cached socket unavailable — one-shot fallback */ }
+    let cached = if original_dst.port() == DNS_REPLY_SOURCE_PORT {
+        send_dns_reply_cached(data, client_addr, original_dst).await
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let cached = None;
+    let sent = match cached {
+        Some(result) => result,
+        None => {
+            new_udp_reply_socket(original_dst)?
+                .send_to(data, client_addr)
+                .await
         }
-    }
-
-    let udp = new_udp_reply_socket(original_dst)?;
-    match udp.send_to(data, client_addr).await {
+    };
+    match sent {
         Ok(n) => {
             debug!(
                 "UDP reply sent to {} from {} ({} bytes)",
@@ -348,23 +336,29 @@ pub(super) async fn send_udp_reply_from_orig_dst(
 /// (host) netns.
 pub(super) fn new_udp_reply_socket(original_dst: SocketAddr) -> io::Result<UdpSocket> {
     in_listener_namespace("create UDP reply socket", |_| {
-        build_udp_reply_socket(original_dst)
+        build_udp_reply_socket(original_dst, false)
     })
 }
 
-fn build_udp_reply_socket(original_dst: SocketAddr) -> io::Result<UdpSocket> {
-    let domain = if original_dst.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-    let socket = Socket::new(domain, Type::DGRAM, None)?;
+#[cfg(target_os = "linux")]
+fn configure_udp_reply_sndbuf(socket: &Socket, cached_dns: bool) {
+    let _ = socket.set_send_buffer_size(if cached_dns { 2 << 20 } else { 512 << 10 });
+}
+
+fn build_udp_reply_socket(original_dst: SocketAddr, cached_dns: bool) -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::for_address(original_dst), Type::DGRAM, None)?;
     socket.set_nonblocking(true)?;
     socket.set_reuse_address(true)?;
-
     #[cfg(target_os = "linux")]
-    set_ip_transparent(&socket, original_dst.is_ipv6())?;
-
+    {
+        if cached_dns && original_dst.is_ipv6() {
+            socket.set_only_v6(true)?;
+        }
+        configure_udp_reply_sndbuf(&socket, cached_dns);
+        set_ip_transparent(&socket, original_dst.is_ipv6())?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cached_dns;
     socket.bind(&original_dst.into())?;
     UdpSocket::from_std(socket.into())
 }
@@ -386,30 +380,17 @@ fn build_udp_reply_socket(original_dst: SocketAddr) -> io::Result<UdpSocket> {
 // netns it was created in no matter which worker thread sends through it —
 // creation in daens, use from anywhere.
 #[cfg(target_os = "linux")]
-static DNS_REPLY_SOCK_V4: Mutex<Option<Arc<UdpSocket>>> = Mutex::new(None);
-#[cfg(target_os = "linux")]
-static DNS_REPLY_SOCK_V6: Mutex<Option<Arc<UdpSocket>>> = Mutex::new(None);
+static DNS_REPLY_SOCKETS: [Mutex<Option<Arc<UdpSocket>>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// Per-family flag set while cached DNS replies fall back to one-shot
 /// sockets, so a persistent failure warns once per episode, not per reply.
 #[cfg(target_os = "linux")]
-static DNS_REPLY_FALLBACK: [std::sync::atomic::AtomicBool; 2] = [
-    std::sync::atomic::AtomicBool::new(false),
-    std::sync::atomic::AtomicBool::new(false),
-];
+static DNS_REPLY_FALLBACK: [std::sync::atomic::AtomicBool; 2] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 2];
 
 /// Source port every DNS reply is sent from (the port clients send queries to).
 #[cfg(target_os = "linux")]
 const DNS_REPLY_SOURCE_PORT: u16 = 53;
-
-#[cfg(target_os = "linux")]
-fn dns_reply_socket_cache(is_v6: bool) -> &'static Mutex<Option<Arc<UdpSocket>>> {
-    if is_v6 {
-        &DNS_REPLY_SOCK_V6
-    } else {
-        &DNS_REPLY_SOCK_V4
-    }
-}
 
 /// Create the cached transparent UDP reply socket for one address family.
 /// Same socket setup as the one-shot path, but bound to :53 so the per-send
@@ -422,42 +403,25 @@ fn dns_reply_socket_cache(is_v6: bool) -> &'static Mutex<Option<Arc<UdpSocket>>>
 #[cfg(target_os = "linux")]
 fn new_dns_reply_socket(is_v6: bool) -> io::Result<UdpSocket> {
     in_listener_namespace("create cached DNS reply socket", |_| {
-        build_dns_reply_socket(is_v6)
+        build_udp_reply_socket(
+            SocketAddr::new(
+                if is_v6 {
+                    std::net::Ipv6Addr::UNSPECIFIED.into()
+                } else {
+                    std::net::Ipv4Addr::UNSPECIFIED.into()
+                },
+                DNS_REPLY_SOURCE_PORT,
+            ),
+            true,
+        )
     })
-}
-
-#[cfg(target_os = "linux")]
-fn build_dns_reply_socket(is_v6: bool) -> io::Result<UdpSocket> {
-    let domain = if is_v6 { Domain::IPV6 } else { Domain::IPV4 };
-    let socket = Socket::new(domain, Type::DGRAM, None)?;
-    socket.set_nonblocking(true)?;
-    socket.set_reuse_address(true)?;
-    if is_v6 {
-        socket.set_only_v6(true)?;
-    }
-
-    set_ip_transparent(&socket, is_v6)?;
-
-    let bind_addr = if is_v6 {
-        SocketAddr::new(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-            DNS_REPLY_SOURCE_PORT,
-        )
-    } else {
-        SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            DNS_REPLY_SOURCE_PORT,
-        )
-    };
-    socket.bind(&bind_addr.into())?;
-    UdpSocket::from_std(socket.into())
 }
 
 /// Get the cached DNS reply socket for the family, creating it lazily on
 /// first use.
 #[cfg(target_os = "linux")]
 fn get_dns_reply_socket(is_v6: bool) -> io::Result<Arc<UdpSocket>> {
-    let cache = dns_reply_socket_cache(is_v6);
+    let cache = &DNS_REPLY_SOCKETS[usize::from(is_v6)];
     if let Some(sock) = cache.lock().unwrap().as_ref() {
         return Ok(Arc::clone(sock));
     }
@@ -465,11 +429,7 @@ fn get_dns_reply_socket(is_v6: bool) -> io::Result<Arc<UdpSocket>> {
     // and drop ours.
     let new_sock = Arc::new(new_dns_reply_socket(is_v6)?);
     let mut guard = cache.lock().unwrap();
-    if let Some(sock) = guard.as_ref() {
-        return Ok(Arc::clone(sock));
-    }
-    *guard = Some(Arc::clone(&new_sock));
-    Ok(new_sock)
+    Ok(Arc::clone(guard.get_or_insert(new_sock)))
 }
 
 /// Replace the cached socket after a send failure — unless another thread
@@ -478,7 +438,7 @@ fn get_dns_reply_socket(is_v6: bool) -> io::Result<Arc<UdpSocket>> {
 /// with the returned socket before reporting an error.
 #[cfg(target_os = "linux")]
 fn replace_dns_reply_socket(is_v6: bool, old: &Arc<UdpSocket>) -> io::Result<Arc<UdpSocket>> {
-    let cache = dns_reply_socket_cache(is_v6);
+    let cache = &DNS_REPLY_SOCKETS[usize::from(is_v6)];
     let mut guard = cache.lock().unwrap();
     if let Some(cur) = guard.as_ref()
         && !Arc::ptr_eq(cur, old)
@@ -524,23 +484,31 @@ async fn send_dns_reply_cached(
     original_dst: SocketAddr,
 ) -> Option<io::Result<usize>> {
     let is_v6 = original_dst.is_ipv6();
-    let sock = match get_dns_reply_socket(is_v6) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::logging::warn_on_entry!(
-                !DNS_REPLY_FALLBACK[usize::from(is_v6)]
-                    .swap(true, std::sync::atomic::Ordering::Relaxed),
-                "cached DNS reply socket unavailable ({}); falling back to one-shot",
-                e
-            );
-            return None;
-        }
+    use std::sync::atomic::Ordering::Relaxed;
+    let fallback = &DNS_REPLY_FALLBACK[usize::from(is_v6)];
+    let available = |result: io::Result<Arc<UdpSocket>>, operation: &str| {
+        result
+            .inspect_err(|error| {
+                crate::logging::warn_on_entry!(
+                    !fallback.swap(true, Relaxed),
+                    "cached DNS reply socket {operation} ({error}); falling back to one-shot"
+                );
+            })
+            .ok()
     };
-    let first = sock
-        .async_io(Interest::WRITABLE, || {
-            pktinfo::sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
-        })
-        .await;
+    let sock = available(get_dns_reply_socket(is_v6), "unavailable")?;
+    let send = async |sock: &UdpSocket| {
+        let n = sock
+            .async_io(Interest::WRITABLE, || {
+                pktinfo::sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
+            })
+            .await?;
+        if fallback.load(Relaxed) && fallback.swap(false, Relaxed) {
+            info!("cached DNS reply socket recovered");
+        }
+        Ok(n)
+    };
+    let first = send(&sock).await;
     match first {
         Ok(n) => return Some(Ok(n)),
         Err(e) if send_error_is_destination_specific(&e) => {
@@ -554,24 +522,8 @@ async fn send_dns_reply_cached(
             );
         }
     }
-    let sock = match replace_dns_reply_socket(is_v6, &sock) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::logging::warn_on_entry!(
-                !DNS_REPLY_FALLBACK[usize::from(is_v6)]
-                    .swap(true, std::sync::atomic::Ordering::Relaxed),
-                "cached DNS reply socket rebuild failed ({}); falling back to one-shot",
-                e
-            );
-            return None;
-        }
-    };
-    Some(
-        sock.async_io(Interest::WRITABLE, || {
-            pktinfo::sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
-        })
-        .await,
-    )
+    let sock = available(replace_dns_reply_socket(is_v6, &sock), "rebuild failed")?;
+    Some(send(&sock).await)
 }
 
 #[cfg(packet_datapath)]

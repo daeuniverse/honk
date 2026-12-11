@@ -127,10 +127,10 @@ impl TcKernelController {
         capture_group: impl FnOnce(u8, u64, u64) -> anyhow::Result<UdpGroupProof>,
         observation: &ConnectionObservation,
         packet_trace_id: Option<u32>,
-    ) -> anyhow::Result<(Option<HandoffResult>, Option<UdpGroupProof>)> {
+    ) -> anyhow::Result<crate::ebpf::UdpAdmissionFacts<HandoffResult, UdpGroupProof>> {
         let backend = self.read().await?;
         let tc = &*backend;
-        let (entry, cached_group) = tc.verify_udp_admission(tuples, owner)?;
+        let (entry, cached_group, mac) = tc.verify_udp_admission(tuples, owner)?;
         let entry = entry.filter(|entry| {
             tuples.dst_port != 53
                 || owner.token != 0
@@ -142,7 +142,7 @@ impl TcKernelController {
             let group = cached_group
                 .map(|slot| capture_group(slot, 0, tc.routing_policy_generation()))
                 .transpose()?;
-            return Ok((None, group));
+            return Ok((None, group, mac));
         };
         let group = if (OutboundIndex::UserBase as u8..OutboundIndex::MustRules as u8)
             .contains(&entry.result.outbound)
@@ -156,7 +156,7 @@ impl TcKernelController {
             None
         };
         let handoff = HandoffResult::captured(tc, tuples, entry, observation, packet_trace_id);
-        Ok((Some(handoff), group))
+        Ok((Some(handoff), group, None))
     }
 
     /// sock_ops publishes a child's proof after the kernel queued it; measured on x86 the gap is

@@ -2271,13 +2271,18 @@ impl EndpointRuntime {
                 return;
             }
             if snapshot.mode.builtin_outbound() == Some(honk_ebpf_common::OutboundIndex::Block) {
-                {
-                    observation.routed(&mut snapshot.decision);
-                    observation.finish(
-                        crate::observe::vocab::ConnectionState::Blocked,
-                        "packet_policy_block",
-                    );
-                }
+                super::connection::log_udp_blocked(
+                    source,
+                    destination,
+                    &snapshot.mode.name,
+                    Some(dscp),
+                    "not_required",
+                );
+                observation.routed(&mut snapshot.decision);
+                observation.finish(
+                    crate::observe::vocab::ConnectionState::Blocked,
+                    "packet_policy_block",
+                );
                 return;
             }
             if !snapshot.decision.must

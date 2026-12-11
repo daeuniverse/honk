@@ -204,3 +204,132 @@ fn packet_process_facts_preserve_routing_before_and_after_sniff() {
     facts.pname.fill(b' ');
     assert_eq!(packet_process_name(&facts), None);
 }
+
+#[tokio::test]
+async fn verification_privacy_and_family_priority_drive_wire_actions() -> anyhow::Result<()> {
+    use honk_config::dns::{DnsCond, DnsConfig, DnsRequestAction as A, DnsRequestRule};
+    use std::net::IpAddr;
+    struct Peer(Option<IpAddr>, parking_lot::Mutex<Vec<(String, u16)>>);
+    #[async_trait::async_trait]
+    impl crate::dns::fixtures::WireFixture for Peer {
+        async fn answer(&self, name: &str, wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+            let q = honk_dns::query::QueryContext::parse(wire)?;
+            let ty = q.qtype().unwrap().get();
+            self.1.lock().push((name.to_string(), ty));
+            let ip = if name == "authorized" {
+                self.0
+            } else {
+                Some(if ty == 1 {
+                    IpAddr::from([192, 0, 2, 4])
+                } else {
+                    "2001:db8::4".parse()?
+                })
+            };
+            Ok(honk_dns::response::make_address_response(
+                wire,
+                &q,
+                ip.as_slice(),
+                60,
+            ))
+        }
+    }
+    let Some(bootstrap) = crate::dns::fixtures::bootstrap_peer().await else {
+        return Ok(());
+    };
+    let config = Config::default();
+    let mut handle = crate::control::tests::support::control_plane(config.clone()).spawn_handle();
+    for (expected, allowed) in [
+        ("::ffff:10.0.0.1", false),
+        ("172.16.2.1", false),
+        ("127.0.0.1", false),
+        ("169.254.1.1", false),
+        ("100.64.0.1", false),
+        ("100.127.255.255", false),
+        ("100.63.255.255", true),
+        ("100.128.0.0", true),
+        ("255.255.255.255", false),
+        ("0.0.0.0", false),
+        ("239.1.2.3", false),
+        ("fc00::1", false),
+        ("fe80::1", false),
+        ("ff02::1", false),
+        ("::", false),
+        ("::1", false),
+        ("::ffff:192.0.2.9", true),
+        ("2001:db8::9", true),
+    ] {
+        let ip: IpAddr = expected.parse()?;
+        let own = if ip.to_canonical().is_ipv4() { 1 } else { 28 };
+        let other = 29 - own;
+        for exact in [true, false] {
+            let dns = DnsConfig {
+                routing: honk_config::dns::DnsRouting {
+                    request: honk_config::dns::DnsRequestRouting {
+                        rules: vec![
+                            DnsRequestRule {
+                                conditions: vec![DnsCond::Qtype {
+                                    not: false,
+                                    types: vec![own],
+                                }],
+                                action: A::AsIs,
+                            },
+                            DnsRequestRule {
+                                conditions: vec![DnsCond::Qtype {
+                                    not: false,
+                                    types: vec![other],
+                                }],
+                                action: A::Upstream("ordinary".into()),
+                            },
+                        ],
+                        fallback: A::Upstream("authorized".into()),
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let peer = Arc::new(Peer(exact.then(|| ip.to_canonical()), Default::default()));
+            let resources = crate::dns::fixtures::scripted(dns, peer.clone());
+            handle.dns_resolver = Arc::new(crate::dns::DnsResolver::with_service(
+                crate::dns::DnsService::standalone(resources),
+            ));
+            let (name, verified, label) = handle
+                .apply_domain_reality_check(
+                    &config,
+                    DialMode::Domain,
+                    Some("split.test".into()),
+                    ip,
+                    "192.0.2.1:1234".parse()?,
+                )
+                .await;
+            assert_eq!(
+                label,
+                if !allowed {
+                    "unavailable"
+                } else if exact {
+                    "matched"
+                } else {
+                    "failed"
+                },
+                "{expected}"
+            );
+            assert_eq!(verified, allowed && exact);
+            assert_eq!(name.is_some(), verified);
+            let calls = peer.1.lock();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(n, ty)| n == "authorized" && *ty == own)
+                    .count(),
+                usize::from(allowed),
+                "unexpected verification dispatch for {expected}"
+            );
+            assert!(calls.contains(&("ordinary".into(), other)));
+            assert_eq!(calls.len(), 1 + usize::from(allowed));
+        }
+    }
+    assert_eq!(
+        bootstrap.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}

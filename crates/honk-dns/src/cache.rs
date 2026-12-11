@@ -377,11 +377,6 @@ impl DnsCacheService {
         Some(revision)
     }
 
-    pub fn restore_row(&self, epoch: PublicationEpoch, k: &CacheKey, answer: FlightAnswer) -> bool {
-        self.restore_if_current(epoch, k.identity.policy(), || Some((k.clone(), answer)))
-            == Some(true)
-    }
-
     /// A replaced publication stops the scan before the caller decodes another SQLite row.
     pub fn restore_if_current(
         &self,
@@ -508,24 +503,6 @@ impl DnsCacheService {
                 shard.remove(&k);
             }
         }
-    }
-
-    pub fn invalidate_name(
-        &self,
-        name: &str,
-        qtype: Option<u16>,
-        enqueue: impl FnOnce(PublicationEpoch),
-    ) -> PublicationEpoch {
-        self.invalidate(
-            |k| {
-                crate::wire::parse_dns_question(k.identity.canonical_wire()).is_some_and(
-                    |(domain, ty)| {
-                        domain.eq_ignore_ascii_case(name) && qtype.is_none_or(|q| q == ty)
-                    },
-                )
-            },
-            enqueue,
-        )
     }
 
     pub fn acknowledge(&self, epoch: PublicationEpoch) -> bool {

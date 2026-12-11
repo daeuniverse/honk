@@ -248,6 +248,9 @@ async fn resolve_dial_leaf_implicit_direct_when_route_is_direct() {
 
 #[tokio::test]
 async fn block_routes_fail_closed() {
+    let Some(bootstrap_peer) = crate::dns::fixtures::bootstrap_peer().await else {
+        return;
+    };
     use honk_config::Config;
     use honk_config::dns::DnsStrategy;
     use honk_outbound::proxy::{PacketRejection, packet_rejection};
@@ -319,12 +322,17 @@ async fn block_routes_fail_closed() {
             crate::dns::fixtures::bound(dns, Arc::clone(&pool))
         };
         let error = crate::dns::DnsService::standalone(forwarder)
-            .resolve_name_with_fallback("example.test", |_| async {
-                panic!("a blocked DNS route must not fall back")
-            })
+            .resolve_name("example.test")
             .await
             .expect_err("blocked DNS route");
         assert_eq!(packet_rejection(&error), Some(PacketRejection::Policy));
+        assert_eq!(
+            bootstrap_peer
+                .try_recv_from(&mut [0; 512])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         assert!(format!("{error:#}").contains(reason), "{error:#}");
         assert_eq!(pool.lifecycle_stats(), TransportLifecycleStats::default());
         pool.close().await;

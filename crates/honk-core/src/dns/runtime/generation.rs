@@ -131,6 +131,7 @@ impl DnsResources {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resolve(
         &self,
         query: &crate::observe::DnsTelemetry<'_>,
@@ -138,6 +139,7 @@ impl DnsResources {
         forced: Option<&str>,
         cache: CacheAccess,
         compatibility: bool,
+        verification: Option<&std::sync::atomic::AtomicBool>,
         evidence: Option<&mut RouteSource>,
     ) -> Result<DnsOutcome, ExchangeError> {
         let input = QueryInput {
@@ -154,10 +156,18 @@ impl DnsResources {
         let trace = &mut counted.0;
         trace.sink = Some(self.evidence.clone());
         let run = async {
-            let result = self
-                .pipeline
-                .execute(&*self.pool, &self.cache, input, trace)
-                .await;
+            let result = match verification {
+                Some(used) => {
+                    self.pipeline
+                        .execute_verification(&*self.pool, &self.cache, input, trace, used)
+                        .await
+                }
+                None => {
+                    self.pipeline
+                        .execute(&*self.pool, &self.cache, input, trace)
+                        .await
+                }
+            };
             if let Some(steps) = trace.steps.take() {
                 crate::observe::flows::dns::policy(
                     query

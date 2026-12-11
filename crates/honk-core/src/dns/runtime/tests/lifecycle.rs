@@ -68,6 +68,9 @@ async fn pause_wins_over_query_completion_but_not_completed_reply() {
 
 #[tokio::test]
 async fn pause_closes_wire_query_but_waits_for_its_lease() {
+    let Some(bootstrap_peer) = crate::dns::fixtures::bootstrap_peer().await else {
+        return;
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (entered, wire_entered) = tokio::sync::oneshot::channel();
@@ -150,14 +153,7 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
     drop(waiting);
     assert_eq!(old.lease_count(), 1);
     assert!(provider.try_acquire().is_err());
-    assert!(
-        service
-            .resolve_name_with_fallback("paused.example", |_| async {
-                panic!("paused queries must not enter bootstrap fallback");
-            })
-            .await
-            .is_err()
-    );
+    assert!(service.resolve_name("paused.example").await.is_err());
     assert!(
         service
             .resolve_name_for_source("paused.example", "192.0.2.1:53".parse().unwrap())
@@ -175,6 +171,13 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
             .await,
         Err(crate::dns::service::name_resolution::diagnostic::DiagnosticError::Unavailable)
     ));
+    assert_eq!(
+        bootstrap_peer
+            .try_recv_from(&mut [0; 512])
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     release.notify_one();
     query.await.unwrap();
     provider.finish_pause().await.unwrap();
@@ -200,19 +203,22 @@ async fn pause_cancels_bootstrap_fallback_under_the_original_query_lease() {
     let provider = Arc::new(DnsServiceProvider::new(Arc::clone(&current)));
     provider.enable_lifecycle();
     let service = DnsService::with_provider(Arc::clone(&provider));
-    let entered = Arc::new(Notify::new());
-    let fallback_entered = Arc::clone(&entered);
-    let query = tokio::spawn(async move {
-        service
-            .resolve_name_with_fallback("fallback.example", |_| async move {
-                fallback_entered.notify_one();
-                std::future::pending::<anyhow::Result<Vec<std::net::IpAddr>>>().await
-            })
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+    let Some(server) = crate::dns::fixtures::bootstrap_peer().await else {
+        return;
+    };
+    let query = tokio::spawn(async move { service.resolve_name("fallback.example").await });
+    let mut wire = [0; 512];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut wire))
         .await
+        .unwrap()
         .unwrap();
+    assert_eq!(
+        honk_dns::wire::parse_dns_question(&wire[..n])
+            .unwrap()
+            .0
+            .trim_end_matches('.'),
+        "fallback.example"
+    );
     assert_eq!(current.lease_count(), 1);
     provider.begin_pause();
     let error = query.await.unwrap().unwrap_err();

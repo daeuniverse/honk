@@ -82,11 +82,11 @@ define_dns_stats! {
     OutcomeServfail => outcome_servfail,
     OutcomeRejected => outcome_rejected,
     OutcomeError => outcome_error,
+    PersistenceOversizeDropped => persistence_oversize_dropped,
     ;
     ExchangeBudgetExceeded => exchange_budget_exceeded,
     ParallelLoserCancelled => parallel_loser_cancelled,
     FallbackHedged => fallback_hedged,
-    PersistenceOversizeDropped => persistence_oversize_dropped,
     SwrRefreshDropped => swr_refresh_dropped,
     SwrRefreshFailed => swr_refresh_failed,
     NodeHostLookupFailed => node_host_lookup_failed,

@@ -123,6 +123,7 @@ impl DnsService {
             None,
             CacheAccess::Normal,
             false,
+            None,
             None
         ));
         Ok(operation
@@ -144,6 +145,7 @@ impl DnsService {
             None,
             CacheAccess::Normal,
             false,
+            None,
             evidence
         ));
         self.operation()

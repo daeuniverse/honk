@@ -129,24 +129,11 @@ pub struct Events {
     pub exchange_budget_exceeded: u32,
     pub parallel_loser_cancelled: u32,
     pub fallback_hedged: u32,
-    pub persistence_oversize_dropped: u32,
     pub swr_refresh_dropped: u32,
     pub swr_refresh_failed: u32,
     pub node_host_lookup_failed: u32,
     pub cache_bypassed: u32,
     pub projection_suppressed: u32,
-}
-
-impl Events {
-    /// Apply at raw admission and after encoding; the first refusal ends this row, not its batch.
-    pub fn permits_persistence_bytes(&mut self, bytes: usize) -> bool {
-        if bytes <= 4096 {
-            true
-        } else {
-            self.persistence_oversize_dropped += 1;
-            false
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -265,7 +252,6 @@ impl BranchTrace {
         a.exchange_budget_exceeded += b.exchange_budget_exceeded;
         a.parallel_loser_cancelled += b.parallel_loser_cancelled;
         a.fallback_hedged += b.fallback_hedged;
-        a.persistence_oversize_dropped += b.persistence_oversize_dropped;
         a.swr_refresh_dropped += b.swr_refresh_dropped;
         a.swr_refresh_failed += b.swr_refresh_failed;
         a.node_host_lookup_failed += b.node_host_lookup_failed;

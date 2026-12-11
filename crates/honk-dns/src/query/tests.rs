@@ -90,7 +90,7 @@ fn accepts_questions_at_the_minimum_wire_size_boundary() {
 
     let context = QueryContext::parse(&raw).expect("two minimum-size questions");
 
-    assert_eq!(context.all_question_offsets().len(), 2);
+    assert_eq!(context.questions().len(), 2);
     assert!(!context.is_cacheable());
 }
 
@@ -149,7 +149,6 @@ fn preserves_exact_question_identity_when_parsed() {
     );
     assert_eq!(&context.canonical_wire()[0..2], &[0, 0]);
     assert!(context.is_cacheable());
-    assert!(context.is_coalescable());
 }
 
 #[test]
@@ -190,7 +189,6 @@ fn bypasses_optimization_but_forwards_semantically_unusual_queries() {
         let context = QueryContext::parse(&raw).expect("valid query must forward");
 
         assert!(!context.is_cacheable());
-        assert!(!context.is_coalescable());
     }
 }
 

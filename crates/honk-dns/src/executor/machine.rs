@@ -23,6 +23,7 @@ pub(super) struct Machine<'a, E, S> {
     pub q: &'a QueryContext,
     pub domain: &'a str,
     pub input: QueryInput<'a>,
+    pub verifying: bool,
     pub budget: &'a ExchangeBudget,
     pub refresh: Option<&'a RefreshPermit>,
     pub cache: Option<&'a DnsCacheService>,
@@ -454,7 +455,14 @@ impl<S: Default + Send, E: UpstreamExchange<S>> Machine<'_, E, S> {
                         depth + 1,
                         trace,
                     ))
-                    .await?
+                    .await
+                    .map_err(|e| {
+                        if self.verifying && e == ExchangeError::MissingOriginalDestination {
+                            ExchangeError::MissingAliasDestination
+                        } else {
+                            e
+                        }
+                    })?
                 }
             }
         };

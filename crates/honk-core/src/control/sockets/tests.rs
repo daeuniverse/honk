@@ -841,3 +841,56 @@ fn accepted_client_sockets_detect_a_vanished_peer() {
     );
     assert_eq!(socket.tcp_keepalive_retries().unwrap(), 4);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn udp_reply_sndbuf_obeys_the_kernel_ceiling_for_each_tier() {
+    let maximum: usize = std::fs::read_to_string("/proc/sys/net/core/wmem_max")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+    for (cached, request) in [(false, 512 << 10), (true, 2 << 20)] {
+        socket.set_send_buffer_size(4096).unwrap();
+        let expected = 2 * request.min(maximum);
+        assert_ne!(socket.send_buffer_size().unwrap(), expected);
+        configure_udp_reply_sndbuf(&socket, cached);
+        assert_eq!(socket.send_buffer_size().unwrap(), expected);
+    }
+}
+
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
+#[test]
+#[ignore = "requires the disposable netns VM and a 16 MiB kernel send buffer ceiling"]
+fn netns_udp_and_dns_reply_socket_sndbuf() -> anyhow::Result<()> {
+    std::thread::spawn(|| -> anyhow::Result<()> {
+        crate::test_support::netns::enter_with_loopback()?;
+        let ceiling = "/proc/sys/net/core/wmem_max";
+        // The kernel may expose this sysctl only in the guest's initial namespace.
+        if std::path::Path::new(ceiling).exists() {
+            std::fs::write(ceiling, "16777216")?;
+            assert_eq!(std::fs::read_to_string(ceiling)?.trim(), "16777216");
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?;
+        let _reactor = runtime.enter();
+        for addr in [addr("127.0.0.1:0"), addr("[::1]:0")] {
+            let probe = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
+            probe.set_send_buffer_size(32 << 20)?;
+            assert_eq!(probe.send_buffer_size()?, 2 * (16 << 20));
+            let ordinary = new_udp_reply_socket(addr)?;
+            let dns = new_dns_reply_socket(addr.is_ipv6())?;
+            assert_eq!(
+                socket2::SockRef::from(&ordinary).send_buffer_size()?,
+                1 << 20
+            );
+            assert_eq!(socket2::SockRef::from(&dns).send_buffer_size()?, 4 << 20);
+            assert_eq!(dns.local_addr()?.port(), 53);
+        }
+        Ok(())
+    })
+    .join()
+    .expect("isolated UDP reply socket namespace")
+}

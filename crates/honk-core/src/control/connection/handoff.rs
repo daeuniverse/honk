@@ -658,7 +658,7 @@ impl ControlPlaneHandle {
         owner: crate::ebpf::UdpFlowOwner,
         observation: &ConnectionObservation,
         packet_trace_id: Option<u32>,
-    ) -> anyhow::Result<(Option<HandoffResult>, Option<UdpGroupProof>)> {
+    ) -> anyhow::Result<crate::ebpf::UdpAdmissionFacts<HandoffResult, UdpGroupProof>> {
         TcKernelController::require(&self.tc_kernel)?
             .verify_udp_handoff(
                 tuples,

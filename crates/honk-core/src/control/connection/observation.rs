@@ -392,7 +392,7 @@ impl ConnectionObservation {
             return;
         }
         if record.network == Network::Tcp {
-            update_input(&record.flow, None, None, Some(handoff));
+            update_input(&record.flow, None, None, Some(handoff), None);
         }
         record.flow.step(
             None,
@@ -505,11 +505,26 @@ impl ConnectionObservation {
         sniff: &crate::sniffing::SniffResult,
         handoff: Option<&HandoffResult>,
     ) {
-        self.sniffed(sniff.domain.as_deref(), tcp_domain_source(sniff), handoff);
+        self.sniffed(
+            sniff.domain.as_deref(),
+            tcp_domain_source(sniff),
+            handoff,
+            None,
+        );
     }
 
-    pub(super) fn udp_sniffed(&self, domain: Option<&str>, handoff: Option<&HandoffResult>) {
-        self.sniffed(domain, domain.map(|_| DomainSource::QuicSni), handoff);
+    pub(super) fn udp_sniffed(
+        &self,
+        domain: Option<&str>,
+        handoff: Option<&HandoffResult>,
+        conn_mac: Option<[u8; 6]>,
+    ) {
+        self.sniffed(
+            domain,
+            domain.map(|_| DomainSource::QuicSni),
+            handoff,
+            conn_mac,
+        );
     }
 
     fn sniffed(
@@ -517,6 +532,7 @@ impl ConnectionObservation {
         domain: Option<&str>,
         source: Option<DomainSource>,
         handoff: Option<&HandoffResult>,
+        conn_mac: Option<[u8; 6]>,
     ) {
         if let Some(record) = self.record() {
             if let Some((process, dscp, mark)) = record.packet_facts {
@@ -532,7 +548,7 @@ impl ConnectionObservation {
                     mark,
                 );
             } else {
-                update_input(&record.flow, domain, source, handoff);
+                update_input(&record.flow, domain, source, handoff, conn_mac);
             }
         }
     }
@@ -958,6 +974,7 @@ fn update_input(
     domain: Option<&str>,
     source: Option<DomainSource>,
     handoff: Option<&HandoffResult>,
+    conn_mac: Option<[u8; 6]>,
 ) {
     flow.update_input(
         domain,
@@ -968,6 +985,7 @@ fn update_input(
         handoff.and_then(|handoff| (handoff.pid != 0).then_some(handoff.pid)),
         handoff
             .and_then(HandoffResult::mac_address)
+            .or(conn_mac)
             .map(crate::routing::mac_string),
         handoff.map(|handoff| handoff.dscp),
         handoff.map(|handoff| handoff.mark),
@@ -1374,7 +1392,7 @@ mod tests {
                 None,
             );
             observation.packet_facts(ProcessMeta::test_gateway(417, name), 12, None);
-            observation.sniffed(Some("example.test"), Some(domain_source), None);
+            observation.sniffed(Some("example.test"), Some(domain_source), None, None);
             let detail = native.flows.test_detail(observation.flow().unwrap().id());
             assert_eq!(detail["input"]["pid"], 417);
             assert_eq!(detail["pname"].as_str(), (!name.is_empty()).then_some(name));
