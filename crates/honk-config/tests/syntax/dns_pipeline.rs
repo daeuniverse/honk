@@ -48,6 +48,25 @@ fn two_pass_fold_and_blank_line() {
 }
 
 #[test]
+fn rule_target_continuations_preserve_the_condition_and_block() {
+    let inline = dns("routing { qname(a) -> default -> response { has_resp -> accept } }");
+    let folded = dns("routing { qname(a)\n  -> default\n  -> response { has_resp -> accept } }");
+    assert_eq!(folded.routing.flat, inline.routing.flat);
+    for body in [
+        "routing { qname(a) |> default\n -> default }",
+        "routing { qname(a) { garbage }\n -> default }",
+        "resolver { r { upstream: default\n -> ttl(30) } }",
+        "routing { fallback:\n -> default }",
+    ] {
+        assert_eq!(refused(body), "invalid-dns-pipeline", "{body}");
+    }
+    assert_eq!(
+        refused("upstream { ali: 'udp://192.0.2.53' }\nrouting { qname(a) -> ali }"),
+        "missing-dns-fallback"
+    );
+}
+
+#[test]
 fn physical_boundaries_and_quoted_connectors() {
     for body in [
         "resolver { -> default }",

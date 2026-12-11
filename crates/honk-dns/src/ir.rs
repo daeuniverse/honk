@@ -57,6 +57,7 @@ pub enum EcsPolicy {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) enum Action {
     Named(String),
+    Invoke(Link),
     Asis,
     Hosts,
     Accept,
@@ -100,6 +101,7 @@ pub(crate) struct Plan {
     pub spec: Spec,
     pub label: Arc<str>,
     pub uses_asis: bool,
+    pub uses_hosts: bool,
     pub direct_safe: bool,
 }
 
@@ -200,6 +202,9 @@ impl CompiledPipeline {
             match &plan.spec.action {
                 Action::Named(n) if n == name => true,
                 Action::Asis if name == "asis" => true,
+                Action::Invoke(inner) if reachable(p, &p.plans[usize::from(inner.id)], name) => {
+                    true
+                }
                 Action::Group { children, .. }
                     if children
                         .iter()
@@ -337,6 +342,7 @@ impl CompiledPipeline {
     fn action_name(&self, id: u16) -> Option<&str> {
         match &self.plans[id as usize].spec.action {
             Action::Named(n) => Some(n),
+            Action::Invoke(inner) => self.action_name(inner.id),
             Action::Asis => Some("asis"),
             Action::Accept => Some("accept"),
             Action::Reject(_) => Some("reject"),
@@ -419,9 +425,13 @@ impl CompiledPipeline {
             Matcher::Rcode(t) => response_rcode(wire).is_ok_and(|c| t.contains(&c)),
             Matcher::Ip(t) => {
                 !is_truncated(wire)
-                    && extract_ips_with_ttl(wire)
-                        .iter()
-                        .any(|(ip, _)| t.matches(ip))
+                    && extract_ips_with_ttl(wire).iter().any(|(ip, _)| {
+                        t.matches(ip)
+                            || (ip.is_ipv6() && {
+                                let canonical = ip.to_canonical();
+                                canonical != *ip && t.matches(&canonical)
+                            })
+                    })
             }
             Matcher::Upstream(t) => ctx.leaf.is_some_and(|l| t.iter().any(|s| s == l)),
         };

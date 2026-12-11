@@ -213,7 +213,10 @@ impl DnsCacheService {
             .epoch
             .checked_add(1)
             .expect("DNS publication epoch exhausted");
-        state.policy = policy;
+        if state.policy != policy {
+            self.remove_slots(|k, _| Some(k.identity.policy()) != policy);
+            state.policy = policy;
+        }
     }
 
     pub fn shard_index(&self, k: &CacheKey) -> usize {
@@ -347,8 +350,7 @@ impl DnsCacheService {
             }
             CacheWrite::Negative(mut a) => {
                 a.fresh.revision = Some(revision);
-                let replace = positive_revision.is_some()
-                    && crate::response::response_rcode(a.template.bytes()) == Ok(3);
+                let replace = crate::response::response_rcode(a.template.bytes()) == Ok(3);
                 Some(Slot {
                     revision,
                     positive: if replace {
@@ -488,6 +490,12 @@ impl DnsCacheService {
             .expect("DNS publication epoch exhausted");
         let epoch = PublicationEpoch(s.epoch, true);
         s.closed_by = Some(epoch);
+        self.remove_slots(&mut matches);
+        enqueue(epoch);
+        epoch
+    }
+
+    fn remove_slots(&self, mut matches: impl FnMut(&CacheKey, &Slot) -> bool) {
         for shard in &self.shards {
             let mut shard = shard.lock();
             let keys = shard
@@ -500,8 +508,6 @@ impl DnsCacheService {
                 shard.remove(&k);
             }
         }
-        enqueue(epoch);
-        epoch
     }
 
     pub fn invalidate_name(

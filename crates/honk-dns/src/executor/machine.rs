@@ -49,6 +49,7 @@ pub(super) struct Raw<P> {
     pub status: OutcomeStatus,
     pub origin: Origin,
     pub ttl: Option<Ttl>,
+    pub cache_off: bool,
     pub legacy_wire: Option<Bytes>,
     pub promotion: Option<P>,
     history: Vec<Arc<str>>,
@@ -67,10 +68,16 @@ impl<P> Raw<P> {
             },
             origin,
             ttl: None,
+            cache_off: false,
             legacy_wire: None,
             promotion: None,
             history: Vec::new(),
         }
+    }
+
+    fn is_usable_default_reply(&self) -> bool {
+        matches!(self.origin, Origin::Rejected | Origin::Reply)
+            || matches!(response_rcode(&self.wire), Ok(0 | 3))
     }
 }
 
@@ -202,6 +209,25 @@ impl<S: Default + Send, E: UpstreamExchange<S>> Machine<'_, E, S> {
                             r.promotion = exchanged.promotion;
                             answer = Some(r);
                         }
+                        Action::Invoke(inner) => {
+                            let raw = Box::pin(self.eval(
+                                Frame {
+                                    link: *inner,
+                                    settings: frame.settings,
+                                    next_response: 0,
+                                    legacy: false,
+                                },
+                                speculative,
+                                history.clone(),
+                                depth + 1,
+                                trace,
+                            ))
+                            .await?;
+                            if !raw.history.is_empty() {
+                                history.clone_from(&raw.history);
+                            }
+                            answer = Some(raw);
+                        }
                         Action::Group { .. } => {
                             let group = GroupRun {
                                 link: frame.link,
@@ -327,6 +353,9 @@ impl<S: Default + Send, E: UpstreamExchange<S>> Machine<'_, E, S> {
             }
             if let Some(t) = spec.ttl {
                 raw.ttl = Some(t);
+            }
+            if spec.cache_off {
+                raw.cache_off = true;
             }
             raw.view = frame.link.view.apply(raw.view);
             frames.pop();
@@ -524,8 +553,11 @@ impl<S: Default + Send, E: UpstreamExchange<S>> Machine<'_, E, S> {
         let mut cursor = 0;
         // With accept, a later reply owns its unsettled receipt until every earlier choice is decided.
         let mut stashed: Vec<Option<Raw<E::Promotion>>> = Vec::new();
+        let mut error_replies = Vec::new();
         if !accept.is_empty() {
             stashed.resize_with(children.len(), || None);
+        } else {
+            error_replies.resize_with(children.len(), || None);
         }
         let mut started = if *parallel { children.len() } else { 1 };
         let mut deadline = wait_ms.map(|v| Instant::now() + Duration::from_millis(v));
@@ -554,9 +586,15 @@ impl<S: Default + Send, E: UpstreamExchange<S>> Machine<'_, E, S> {
             };
             done[i] = true;
             match r {
-                Ok(raw) if accept.is_empty() => break Ok((i, raw)),
+                Ok(mut raw) if accept.is_empty() => {
+                    if raw.is_usable_default_reply() {
+                        break Ok((i, raw));
+                    }
+                    raw.promotion = None;
+                    error_replies[i] = Some(raw);
+                }
                 Ok(raw) => stashed[i] = Some(raw),
-                Err(e) if e.terminal() => break Err(e),
+                Err(e) if e.is_shutdown() || (i == 0 && e.is_branch_abort()) => break Err(e),
                 Err(e) => last = e,
             }
             while cursor < children.len() && done[cursor] {
@@ -579,7 +617,11 @@ impl<S: Default + Send, E: UpstreamExchange<S>> Machine<'_, E, S> {
                 cursor += 1;
             }
             if cursor == children.len() {
-                break Err(last);
+                break error_replies
+                    .into_iter()
+                    .enumerate()
+                    .find_map(|(i, r)| r.map(|r| (i, r)))
+                    .ok_or(last);
             }
             if cursor >= started {
                 started = cursor + 1;

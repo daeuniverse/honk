@@ -236,7 +236,7 @@ fn standalone_listener_capacities_and_profiles_are_exact() {
     assert_eq!(
         validate_exact_dns_query(&wire).unwrap().ingress(),
         honk_dns::query::IngressProfile::Udp {
-            advertised_size: u16::MAX
+            advertised_size: 1232
         }
     );
     let mut undersized = wire.clone();
@@ -244,7 +244,9 @@ fn standalone_listener_capacities_and_profiles_are_exact() {
     undersized[opt_class..opt_class + 2].copy_from_slice(&1u16.to_be_bytes());
     assert_eq!(
         validate_exact_dns_query(&undersized).unwrap().ingress(),
-        honk_dns::query::IngressProfile::Udp { advertised_size: 1 }
+        honk_dns::query::IngressProfile::Udp {
+            advertised_size: 512
+        }
     );
 
     let mut opcode_query = query("opcode.example", 0x5252);

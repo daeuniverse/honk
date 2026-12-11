@@ -74,7 +74,8 @@ pub fn validate_exact_dns_query(data: &[u8]) -> Option<ValidatedDnsQuery> {
 
     let advertised_size = parser::scan_single_question_query(data)
         .ok()?
-        .unwrap_or(512);
+        .unwrap_or(512)
+        .clamp(512, 1232);
     Some(ValidatedDnsQuery(IngressProfile::Udp { advertised_size }))
 }
 

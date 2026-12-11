@@ -1602,23 +1602,27 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
     tokio::time::timeout(Duration::from_secs(15), async {
         use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
 
-        let blocked = TcpListener::bind("127.0.0.1:0").await?;
-        let direct = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let destination: SocketAddr = "198.51.100.20:4443".parse()?;
         let dns = UdpSocket::bind("127.0.0.1:0").await?;
         let mut config = config();
+        let node = canonical_socks5("numeric-peer", "127.0.0.1", proxy.local_addr()?.port(), None);
+        config.groups.push(Group { name: "fallback-peer".into(), nodes: vec![node.id], ..Default::default() });
+        config.nodes.push(node);
+        config.routing.default_outbound = "fallback-peer".into();
         config.dns.upstream = vec![honk_config::dns::DnsUpstream {
             name: "loopback".into(),
             address: dns.local_addr()?.to_string(),
             protocol: honk_config::types::DnsProtocol::Udp,
             tls_server_name: None,
-            outbound: None,
+            outbound: Some("direct".into()),
         }];
         config.dns.routing.fallback = "loopback".into();
         config.routing.rules.push(RoutingRule {
             name: "learned-block".into(),
             condition: RoutingCondition {
                 domain: vec!["a.com".into()],
-                port: vec![blocked.local_addr()?.port().to_string()],
+                port: vec![destination.port().to_string()],
                 ..Default::default()
             },
             outbound: RoutingOutbound::Simple("block".into()),
@@ -1657,13 +1661,13 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
             let (n, peer) = dns.recv_from(&mut response).await?;
             response[2..4].copy_from_slice(&[0x81, 0x80]);
             response[6..8].copy_from_slice(&1u16.to_be_bytes());
-            let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 2];
+            let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 2];
             response[n..n + rr.len()].copy_from_slice(&rr);
             dns.send_to(&response[..n + rr.len()], peer).await?;
             wan.until(|w| w.received.len() >= n + rr.len() + 2).await?;
             assert_eq!(
                 honk_dns::wire::extract_ips_from_dns_response(&wan.received[2..]),
-                [std::net::IpAddr::from([127, 0, 0, 2])]
+                [std::net::IpAddr::from([198, 51, 100, 2])]
             );
             let current = plane.dns_controller.runtime_provider().current();
             assert!(
@@ -1693,7 +1697,7 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
         response[2] = 0x81;
         response[3] = 0x80;
         response[6..8].copy_from_slice(&1u16.to_be_bytes());
-        let answer = [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1];
+        let answer = [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 20];
         response[length..length + answer.len()].copy_from_slice(&answer);
         dns.send_to(&response[..length + answer.len()], sender)
             .await?;
@@ -1705,23 +1709,16 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
         .await?;
         assert_eq!(
             honk_dns::wire::extract_ips_from_dns_response(&wire.received[2..]),
-            ["127.0.0.1".parse::<std::net::IpAddr>()?]
+            [destination.ip()]
         );
         serving.abort();
         assert!(serving.await.unwrap_err().is_cancelled());
         wire.pump();
 
-        let destination = blocked.local_addr()?;
-        let accepting = tokio::spawn(async move { blocked.accept().await });
-        for blocked in [false, true] {
-            let destination = if blocked {
-                destination
-            } else {
-                direct.local_addr()?
-            };
+        for target in [SocketAddr::new(destination.ip(), 4444), destination] {
             wire.id = wire
                 .client
-                .tcp_connect(wire.now, destination)
+                .tcp_connect(wire.now, target)
                 .map_err(|error| anyhow::anyhow!("{error:?}"))?;
             wire.received.clear();
             wire.eof = false;
@@ -1731,16 +1728,24 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
             let worker = handle.clone();
             let serving =
                 tokio::spawn(async move { worker.serve_packet_connection(flow, None).await });
-            if blocked {
-                wire.until(|_| serving.is_finished() || accepting.is_finished())
-                    .await?;
-                assert!(
-                    !accepting.is_finished(),
-                    "DNS-learned Block reached the fallback Direct TCP peer"
-                );
+            if target == destination {
+                tokio::select! {
+                    result = wire.until(|_| serving.is_finished()) => result?,
+                    _ = proxy.accept() => anyhow::bail!("DNS-learned Block reached the fallback SOCKS5 peer"),
+                }
                 serving.await??;
+                assert!(tokio::time::timeout(Duration::from_millis(100), proxy.accept()).await.is_err());
             } else {
-                let (mut server, _) = direct.accept().await?;
+                let (mut server, _) = proxy.accept().await?;
+                let mut greeting = [0; 3];
+                server.read_exact(&mut greeting).await?;
+                assert_eq!(greeting, [5, 1, 0]);
+                server.write_all(&[5, 0]).await?;
+                let mut request = [0; 10];
+                server.read_exact(&mut request).await?;
+                assert_eq!(&request[..8], &[5, 1, 0, 1, 198, 51, 100, 20]);
+                assert_eq!(request[8..], target.port().to_be_bytes());
+                server.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await?;
                 wire.send(b"numeric-direct-control");
                 let mut bytes = [0; 22];
                 server.read_exact(&mut bytes).await?;
@@ -1753,8 +1758,6 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
                 wire.pump();
             }
         }
-        accepting.abort();
-        assert!(accepting.await.unwrap_err().is_cancelled());
         assert!(
             plane
                 .ebpf

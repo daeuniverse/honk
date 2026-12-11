@@ -89,10 +89,8 @@ impl ProjectionPermission {
                     .map(|(ip, _)| ip)
                     .filter(|ip| ip.is_ipv4() == (family == Some(1)))
                     .filter(|ip| {
-                        !reply || {
-                            let addr = ip.to_canonical();
-                            !addr.is_loopback() && !addr.is_unspecified()
-                        }
+                        let addr = ip.to_canonical();
+                        !addr.is_loopback() && !addr.is_unspecified()
                     })
                     .collect();
                 if !ips.is_empty() {

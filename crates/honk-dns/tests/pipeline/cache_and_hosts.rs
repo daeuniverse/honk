@@ -432,3 +432,235 @@ fn invalid_legacy_policy_material_is_rejected_at_compile_time() {
         assert!(invalid(&cfg));
     }
 }
+
+async fn warm_until(f: &Fixture, w: &[u8], expiry: Instant) -> (honk_dns::cache::CacheKey, u64) {
+    let mut a = f.run(input(w)).await.unwrap().answer;
+    assert!(a.fresh.revision.is_some());
+    let (key, _) = f.c.snapshot(|_, _| true, 1).pop().unwrap();
+    a.fresh.expires_at = expiry;
+    let revision =
+        f.c.publish(f.c.epoch(), &key, None, CacheWrite::Positive(a), |_| {})
+            .unwrap();
+    (key, revision)
+}
+
+#[tokio::test]
+async fn refresh_preserves_live_answers_on_transient_errors_and_accepts_authority() {
+    let w = build_dns_query("refresh.test", 1);
+    for (legacy, fixed, initial, refresh, fail) in [
+        (false, false, Behavior::Address, Behavior::Code(2), true),
+        (false, false, Behavior::Address, Behavior::Empty, true),
+        (true, false, Behavior::Address, Behavior::Address, false),
+        (false, true, Behavior::Empty, Behavior::Empty, false),
+    ] {
+        let mut cfg = DnsConfig::default();
+        if legacy {
+            cfg.resolver = Some(Resolvers(vec![("local".into(), vec![forward("default")])]));
+            cfg.routing.request.fallback = DnsRequestAction::Upstream("local".into());
+            cfg.routing.response.fallback = DnsResponseAction::Reject;
+        }
+        if fixed {
+            cfg.fixed_domain_ttl.insert("refresh.test".into(), 60);
+        }
+        let mut f = Fixture::new(&cfg);
+        f.ex.script("default", 1, initial);
+        let (k, rev) = warm_until(&f, &w, Instant::now() + Duration::from_millis(800)).await;
+        let job = f.run(input(&w)).await.unwrap().refresh.unwrap();
+        f.ex.script("default", 1, refresh);
+        let mut trace = BranchTrace::default();
+        let result = job.run(&f.p, &f.ex, &f.c, &mut trace).await;
+        let (answer, _) = f.c.lookup(&k, Instant::now()).unwrap();
+        assert_eq!(trace.events.swr_refresh_failed, u32::from(fail));
+        if fail {
+            assert_eq!(result, Err(ExchangeError::InvalidResponse));
+            assert_eq!(answer.fresh.revision, Some(rev));
+            assert_eq!(
+                extract_ips_with_ttl(answer.template.bytes())[0].0,
+                IpAddr::from([192, 0, 2, 5])
+            );
+        } else {
+            result.unwrap();
+            assert_ne!(answer.fresh.revision, Some(rev));
+            assert_eq!(answer.status == OutcomeStatus::Rejected, legacy);
+            assert_eq!(answer.template.bytes()[7], 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn refused_answers_neither_publish_nor_supersede_stale_data() {
+    use honk_dns::cache::{CacheKey, CachedEntry, PositivePublication, PublicationEpoch};
+    struct UnexpectedPut;
+    impl PositivePublication for UnexpectedPut {
+        fn committed(&self, _: PublicationEpoch, _: &CacheKey, _: &CachedEntry) {
+            panic!("error reply reached positive publication");
+        }
+    }
+    let mut f = Fixture::new(&DnsConfig::default());
+    let w = build_dns_query("refused.test", 1);
+    let (k, rev) = warm_until(&f, &w, Instant::now() - Duration::from_secs(1)).await;
+    f.c.set_positive_publication(Some(Box::new(UnexpectedPut)));
+    for code in [5, 1, 4] {
+        f.ex.script("default", 1, Behavior::Code(code));
+        let o = f.run(input(&w)).await.unwrap();
+        assert_eq!(response_rcode(&o.rendered), Ok(code.into()));
+        assert!(o.answer.fresh.revision.is_none());
+        assert!(f.c.lookup(&k, Instant::now()).is_none());
+        let stale =
+            f.c.stale(&k, Instant::now(), Duration::from_secs(3600))
+                .unwrap();
+        assert_eq!(stale.fresh.revision, Some(rev));
+    }
+}
+
+#[tokio::test]
+async fn resolver_ttl_never_extends_negative_or_empty_answers() {
+    let mut cfg = config(&["default"]);
+    cfg.resolver = Some(Resolvers(vec![(
+        "cn".into(),
+        vec![
+            forward("default"),
+            StageExpr::Ttl(Ttl {
+                min: NonZeroU32::new(60),
+                max: NonZeroU32::new(3600),
+            }),
+        ],
+    )]));
+    cfg.routing.flat = Some(table(vec![], vec![forward("cn")]));
+    cfg.cache.policy = Some(CachePolicy {
+        neg_ttl: 30,
+        persist: true,
+        stale_retention: 3600,
+    });
+    cfg.fixed_domain_ttl.insert("off.test".into(), 0);
+    for (domain, behavior, code, cached) in [
+        ("empty.test", Behavior::Empty, 0, false),
+        ("failure.test", Behavior::Code(2), 2, true),
+        ("off.test", Behavior::Code(2), 2, false),
+        ("off.test", Behavior::Soa(3), 3, false),
+    ] {
+        let mut f = Fixture::new(&cfg);
+        f.ex.script("default", 1, behavior);
+        let w = build_dns_query(domain, 1);
+        let before = Instant::now();
+        let a = f.run(input(&w)).await.unwrap().answer;
+        assert_eq!(response_rcode(a.template.bytes()), Ok(code));
+        assert_eq!(
+            f.run(input(&w)).await.unwrap().source == Source::Cache,
+            cached
+        );
+        if cached {
+            assert!(a.fresh.expires_at >= before + Duration::from_secs(30));
+            assert!(a.fresh.expires_at <= Instant::now() + Duration::from_secs(30));
+        } else {
+            assert!(f.c.snapshot(|_, _| true, 1).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn response_cache_off_preserves_wire_policy_and_disables_stale() {
+    let w = build_dns_query("off.test", 1);
+    for (target, expected_ttl) in [
+        (vec![StageExpr::Accept], 17),
+        (vec![forward("remote"), exact_ttl(30)], 30),
+    ] {
+        let mut cfg = config(&["default", "remote"]);
+        let mut target = target;
+        target.insert(0, StageExpr::CacheOff);
+        cfg.routing.flat = Some(table(
+            vec![],
+            vec![
+                forward("default"),
+                StageExpr::Response(table(vec![], target)),
+            ],
+        ));
+        let f = Fixture::new(&cfg);
+        let mut trace = BranchTrace::default();
+        let o =
+            f.p.execute(&f.ex, &f.c, input(&w), &mut trace)
+                .await
+                .unwrap();
+        assert_eq!(trace.events.cache_bypassed, 1);
+        assert_eq!(extract_ips_with_ttl(&o.rendered)[0].1, expected_ttl);
+        assert!(f.c.snapshot(|_, _| true, 1).is_empty());
+    }
+    let mut cfg = config(&["default"]);
+    cfg.routing.flat = Some(table(
+        vec![],
+        vec![
+            forward("default"),
+            StageExpr::Response(table(
+                vec![(
+                    cond(Predicate::Rcode(vec![2])),
+                    vec![StageExpr::CacheOff, StageExpr::Accept],
+                )],
+                vec![StageExpr::Accept],
+            )),
+        ],
+    ));
+    let mut f = Fixture::new(&cfg);
+    let (k, rev) = warm_until(&f, &w, Instant::now() - Duration::from_secs(1)).await;
+    f.ex.script("default", 1, Behavior::Code(2));
+    let mut trace = BranchTrace::default();
+    let o =
+        f.p.execute(&f.ex, &f.c, input(&w), &mut trace)
+            .await
+            .unwrap();
+    assert_eq!(
+        (
+            response_rcode(&o.rendered),
+            o.source,
+            trace.events.cache_bypassed
+        ),
+        (Ok(2), Source::Upstream, 1)
+    );
+    assert_eq!(
+        f.c.stale(&k, Instant::now(), Duration::from_secs(60))
+            .unwrap()
+            .fresh
+            .revision,
+        Some(rev)
+    );
+}
+
+#[tokio::test]
+async fn authoritative_nxdomain_retires_stale_and_reload_purges_old_slots() {
+    let mut f = Fixture::new(&DnsConfig::default());
+    let w = build_dns_query("retire.test", 1);
+    let (k, _) = warm_until(&f, &w, Instant::now() - Duration::from_secs(1)).await;
+    f.ex.script("default", 1, Behavior::Soa(3));
+    assert_eq!(
+        response_rcode(&f.run(input(&w)).await.unwrap().rendered),
+        Ok(3)
+    );
+    assert!(
+        f.c.stale(&k, Instant::now(), Duration::from_secs(60))
+            .is_none()
+    );
+    let epoch = f.c.epoch();
+    f.c.publish_policy(Some(f.p.policy));
+    assert_ne!(epoch, f.c.epoch());
+    assert!(f.c.lookup(&k, Instant::now()).is_some());
+    f.c.publish_policy(Some(honk_dns::policy::PolicyId([17; 32])));
+    assert!(f.c.snapshot(|_, _| true, 1).is_empty());
+}
+
+#[tokio::test]
+async fn cancelled_leaders_waiter_reacquires_the_current_epoch() {
+    use futures_util::poll;
+    let mut f = Fixture::new(&DnsConfig::default());
+    let gate = f.ex.gate("default", 1);
+    let w = build_dns_query("retry.test", 1);
+    let mut leader = Box::pin(f.run(input(&w)));
+    let mut follower = Box::pin(f.run(input(&w)));
+    assert!(poll!(leader.as_mut()).is_pending());
+    assert!(poll!(follower.as_mut()).is_pending());
+    f.c.publish_policy(Some(f.p.policy));
+    drop(leader);
+    gate.add_permits(1);
+    let answer = follower.await.unwrap();
+    assert_eq!(answer.source, Source::Upstream);
+    assert!(answer.answer.fresh.revision.is_some());
+    assert_eq!(f.run(input(&w)).await.unwrap().source, Source::Cache);
+}

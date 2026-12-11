@@ -34,11 +34,12 @@ pub(super) fn checked_response_rcode(
     let mut code = read_u16(wire, 2)? & 0x000f;
     let mut seen_opt = false;
     let mut invalid = false;
-    visit_message(request, wire, |record, fields, root_owner| {
+    visit_message(request, wire, |record| {
+        let fields = record.fields;
         if read_u16(wire, fields) != Ok(41) {
             return;
         }
-        if record.section != Section::Additional || seen_opt || !root_owner {
+        if !record.is_opt || seen_opt {
             invalid = true;
             return;
         }
@@ -93,6 +94,8 @@ enum Section {
 struct RecordBoundary {
     section: Section,
     wire: Range<usize>,
+    fields: usize,
+    is_opt: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -166,7 +169,13 @@ impl ResponseTemplate {
             .wire
             .get(..self.question_end)
             .ok_or(ResponseError::MalformedRecord)?;
-        let mut response = Vec::with_capacity(limit.max(prefix.len()));
+        if prefix.len() > limit {
+            return Err(ResponseError::IncompatibleProfile);
+        }
+        let opt = self.records.iter().find(|r| r.is_opt);
+        let opt_len = opt.map_or(0, |r| 1 + (r.wire.end - r.fields));
+        let mut reserved = opt.filter(|_| prefix.len().saturating_add(opt_len) <= limit);
+        let mut response = Vec::with_capacity(limit);
         response.extend_from_slice(prefix);
         let mut counts = [0u16; 3];
         for record in &self.records {
@@ -174,16 +183,30 @@ impl ResponseTemplate {
                 .wire
                 .get(record.wire.clone())
                 .ok_or(ResponseError::MalformedRecord)?;
-            if response.len().saturating_add(record_wire.len()) > limit {
+            let available = if reserved.is_some() && !record.is_opt {
+                limit - opt_len
+            } else {
+                limit
+            };
+            if response.len().saturating_add(record_wire.len()) > available {
                 break;
             }
             response.extend_from_slice(record_wire);
+            if record.is_opt {
+                reserved = None;
+            }
             let index = match record.section {
                 Section::Answer => 0,
                 Section::Authority => 1,
                 Section::Additional => 2,
             };
             counts[index] = counts[index].saturating_add(1);
+        }
+        if let Some(opt) = reserved {
+            // A compressed root may point into the omitted suffix. Emit its literal root at the tail.
+            response.push(0);
+            response.extend_from_slice(&self.wire[opt.fields..opt.wire.end]);
+            counts[2] = counts[2].saturating_add(1);
         }
         set_txid(&mut response, txid)?;
         let flags = read_u16(&response, 2)? | TC;
@@ -207,15 +230,15 @@ fn validate_layout(
 fn visit_layout(
     request: &QueryContext,
     response: &[u8],
-    mut visit: impl FnMut(RecordBoundary),
+    visit: impl FnMut(RecordBoundary),
 ) -> Result<usize, ResponseError> {
-    visit_message(Some(request), response, |record, _, _| visit(record))
+    visit_message(Some(request), response, visit)
 }
 
 fn visit_message(
     request: Option<&QueryContext>,
     response: &[u8],
-    mut visit: impl FnMut(RecordBoundary, usize, bool),
+    mut visit: impl FnMut(RecordBoundary),
 ) -> Result<usize, ResponseError> {
     if response.len() < HEADER_LEN {
         return Err(ResponseError::HeaderTruncated);
@@ -265,14 +288,14 @@ fn visit_message(
             let start = cursor;
             let (end, fields, root_owner) = record_layout(response, cursor)?;
             cursor = end;
-            visit(
-                RecordBoundary {
-                    section,
-                    wire: start..cursor,
-                },
+            visit(RecordBoundary {
+                section,
+                wire: start..cursor,
                 fields,
-                root_owner,
-            );
+                is_opt: section == Section::Additional
+                    && root_owner
+                    && read_u16(response, fields)? == 41,
+            });
         }
     }
     if cursor != response.len() {

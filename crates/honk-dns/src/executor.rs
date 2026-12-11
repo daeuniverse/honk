@@ -7,7 +7,7 @@ use crate::{
     outcome::*,
     query::{DnsRequestMeta, IngressProfile, QueryContext, validate_exact_dns_query},
     response::{ResponseTemplate, make_address_response, make_error_response, response_rcode},
-    singleflight::{Delivery, FlightKey, RefreshPermit, Role, SiblingWave},
+    singleflight::{Delivery, FlightKey, RefreshPermit, Role},
     ttl, wire,
 };
 use bytes::Bytes;
@@ -191,6 +191,17 @@ impl ExchangeError {
                 | Self::RefreshLimit
                 | Self::MissingOriginalDestination
                 | Self::Overloaded
+        )
+    }
+
+    fn is_shutdown(&self) -> bool {
+        matches!(self, Self::Closed | Self::BudgetExceeded)
+    }
+
+    fn is_branch_abort(&self) -> bool {
+        matches!(
+            self,
+            Self::Upstream { terminal: true, .. } | Self::Refused | Self::Overloaded
         )
     }
 }
@@ -391,6 +402,18 @@ impl RefreshJob {
             view: View::default(),
         };
         let r = m.run(link, false, trace).await.and_then(|r| {
+            let wire = r.legacy_wire.as_deref().unwrap_or(&r.wire);
+            if r.cache_off || !(r.origin == Origin::Remote || r.legacy_wire.is_some()) {
+                return Err(ExchangeError::InvalidResponse);
+            }
+            match response_rcode(wire) {
+                Ok(3) => {}
+                Ok(0)
+                    if wire[6..8] != [0, 0]
+                        || ttl::extract_soa_negative_ttl(wire).is_some()
+                        || p.fixed.get(&domain).is_some_and(|&t| t > 0) => {}
+                _ => return Err(ExchangeError::InvalidResponse),
+            }
             publish(
                 &m,
                 r,
@@ -611,6 +634,7 @@ impl CompiledPipeline {
         trace: &mut BranchTrace,
     ) -> Result<DnsOutcome, ExchangeError> {
         let (q, domain) = parse(input)?;
+        let ty = q.qtype().unwrap().get();
         if input.cache == CacheAccess::Bypass {
             trace.events.cache_bypassed += 1;
         }
@@ -687,7 +711,11 @@ impl CompiledPipeline {
                     && q.is_coalescable()
                     && !spec.cache_off
                     && (!self.plans[usize::from(link.id)].uses_asis || key.asis_dst.is_some())
-                    && !spec.drop_qtype.contains(&q.qtype().unwrap().get())
+                    && !spec.drop_qtype.contains(&ty)
+                    && !(self.plans[usize::from(link.id)].uses_hosts
+                        && matches!(ty, 1 | 28)
+                        && q.qclass().is_some_and(|c| c.get() == 1)
+                        && self.hosts.target_for(&domain).is_some())
                     && !matches!(
                         spec.action,
                         Action::Reply(..) | Action::Reject(_) | Action::Hosts
@@ -704,9 +732,9 @@ impl CompiledPipeline {
                     refresh: None,
                     cache: Some(cache),
                 };
-                let epoch = cache.epoch();
-                let flight_key = || FlightKey::Resolve(key.clone(), epoch, input.compatibility);
                 let (d, s, r) = loop {
+                    let epoch = cache.epoch();
+                    let flight_key = || FlightKey::Resolve(key.clone(), epoch, input.compatibility);
                     if reusable && let Some((a, refresh)) = cache.lookup(&key, Instant::now()) {
                         trace.record(Evidence::CacheHit);
                         trace.step(StepTrace::CacheHit);
@@ -728,14 +756,12 @@ impl CompiledPipeline {
                         });
                         break (
                             Delivery {
-                                siblings: if depth.sibling == 0
-                                    && link.view.overlay(depth.view).apply(a.winning_view).prefer
-                                        != Prefer::Off
-                                {
-                                    cache.flights.rendering(flight_key())
-                                } else {
-                                    Arc::default()
-                                },
+                                siblings: (depth.sibling == 0
+                                    && needs_sibling_wave(
+                                        link.view.overlay(depth.view).apply(a.winning_view).prefer,
+                                        ty,
+                                    ))
+                                .then(|| cache.flights.rendering(flight_key())),
                                 answer: a,
                             },
                             Source::Cache,
@@ -771,7 +797,11 @@ impl CompiledPipeline {
                     let raw = m.run(link, false, trace).await;
                     let stale = reusable
                         && match &raw {
-                            Ok(r) => r.origin == Origin::Remote && response_rcode(&r.wire) == Ok(2),
+                            Ok(r) => {
+                                !r.cache_off
+                                    && r.origin == Origin::Remote
+                                    && response_rcode(&r.wire) == Ok(2)
+                            }
                             Err(
                                 ExchangeError::Timeout
                                 | ExchangeError::NextAddress
@@ -795,11 +825,8 @@ impl CompiledPipeline {
                         })
                         .flatten();
                     // Register before the cache becomes visible: even a leader with prefer off can have waiters with prefer on.
-                    let siblings = if coalesce {
-                        cache.flights.rendering(flight_key())
-                    } else {
-                        Arc::default()
-                    };
+                    let siblings = (coalesce && matches!(ty, 1 | 28))
+                        .then(|| cache.flights.rendering(flight_key()));
                     let (result, source) = if let Some(mut a) = stale {
                         trace.record(Evidence::Stale);
                         let mut wire = a.template.bytes().to_vec();
@@ -816,6 +843,12 @@ impl CompiledPipeline {
                     } else {
                         (
                             raw.and_then(|r| {
+                                if r.cache_off
+                                    && !spec.cache_off
+                                    && input.cache != CacheAccess::Bypass
+                                {
+                                    trace.events.cache_bypassed += 1;
+                                }
                                 publish(
                                     &m,
                                     r,
@@ -842,7 +875,6 @@ impl CompiledPipeline {
         };
         let a = delivery.answer;
         let view = view.overlay(depth.view).apply(a.winning_view);
-        let ty = q.qtype().unwrap().get();
         let sibling = match (view.prefer, ty) {
             (Prefer::Ipv4, 28) => Some(1u16),
             (Prefer::Ipv6, 1) => Some(28u16),
@@ -900,8 +932,8 @@ impl CompiledPipeline {
                         Err(_) => Ok(false),
                     }
                 };
-                if let Some(k) = key {
-                    delivery.siblings.probe(k, fetch).await?
+                if let (Some(k), Some(wave)) = (key, delivery.siblings.as_ref()) {
+                    wave.probe(k, fetch).await?
                 } else {
                     fetch().await?
                 }
@@ -1067,6 +1099,10 @@ struct Depth {
     view: View,
 }
 
+fn needs_sibling_wave(prefer: Prefer, qtype: u16) -> bool {
+    matches!((prefer, qtype), (Prefer::Ipv4, 28) | (Prefer::Ipv6, 1))
+}
+
 fn clamp_ttl(wire: u32, t: Ttl) -> u32 {
     wire.clamp(
         t.min.map_or(0, |n| n.get()),
@@ -1102,7 +1138,7 @@ fn local(
             resolver: Arc::from("hosts"),
             leaf: None,
         },
-        siblings: Arc::new(SiblingWave::default()),
+        siblings: None,
     })
 }
 
@@ -1117,8 +1153,10 @@ fn publish<S: Default + Send, E: UpstreamExchange<S>>(
     let code = response_rcode(wire).map_err(|_| ExchangeError::InvalidResponse)?;
     let fixed = p.fixed.get(m.domain).copied();
     let neg = p.cache.policy.map_or(300, |c| c.neg_ttl);
+    let uncacheable_error = code != 0 && !matches!(code, 2 | 3);
     let negative = matches!(code, 2 | 3);
     let nodata = code == 0 && wire[6..8] == [0, 0];
+    let positive = code == 0 && !nodata;
     let wire_ttl = if negative || nodata {
         let soa = ttl::extract_soa_negative_ttl(wire);
         if code == 2 {
@@ -1126,20 +1164,17 @@ fn publish<S: Default + Send, E: UpstreamExchange<S>>(
         } else {
             soa.unwrap_or(0).min(neg)
         }
-    } else if code == 0 {
+    } else if positive {
         ttl::extract_min_ttl_including_zero(wire)
     } else {
-        ttl::extract_min_ttl(wire)
+        0
     };
-    let selected = if let Some(t) = raw.ttl {
-        wire_ttl.clamp(
-            t.min.map_or(0, |n| n.get()),
-            t.max.map_or(u32::MAX, |n| n.get()),
-        )
-    } else if negative {
+    let selected = if uncacheable_error || negative {
         wire_ttl
     } else if nodata {
         fixed.unwrap_or(wire_ttl)
+    } else if let Some(t) = raw.ttl {
+        clamp_ttl(wire_ttl, t)
     } else {
         fixed.unwrap_or(if p.cache.ttl == 0 {
             wire_ttl
@@ -1147,14 +1182,18 @@ fn publish<S: Default + Send, E: UpstreamExchange<S>>(
             p.cache.ttl.min(u64::from(u32::MAX)) as u32
         })
     };
-    let eligible = (raw.origin == Origin::Remote || raw.legacy_wire.is_some())
+    let eligible = !uncacheable_error
+        && (raw.origin == Origin::Remote || raw.legacy_wire.is_some())
         && !crate::response::is_truncated(&raw.wire)
-        && (raw.ttl.is_some() || fixed != Some(0));
+        && ((positive && raw.ttl.is_some()) || fixed != Some(0));
     let retain = eligible && selected > 0;
+    let publication = publication.filter(|_| !raw.cache_off);
     let lifetime = if retain && (publication.is_some() || raw.ttl.is_some()) {
         selected
-    } else {
+    } else if positive {
         ttl::extract_min_ttl(&raw.wire)
+    } else {
+        0
     };
     if retain && !negative && (publication.is_some() || raw.ttl.is_some()) {
         let mut wire = raw.wire.to_vec();
@@ -1197,8 +1236,97 @@ fn publish<S: Default + Send, E: UpstreamExchange<S>>(
     }
     if let Some(receipt) = raw.promotion
         && a.status == OutcomeStatus::Accepted
+        && matches!(code, 0 | 3)
     {
         receipt.promote();
     }
     Ok(a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use honk_config::dns::DnsConfig;
+    use honk_matcher::geo::GeoAssets;
+    use std::convert::Infallible;
+
+    struct BothFamilies;
+
+    impl Promotion for Infallible {
+        fn promote(self) {
+            match self {}
+        }
+    }
+
+    impl UpstreamExchange for BothFamilies {
+        type Promotion = Infallible;
+
+        async fn exchange(
+            &self,
+            req: ExchangeRequest<'_>,
+        ) -> Result<ExchangeReply<Infallible>, ExchangeError> {
+            let q = QueryContext::parse_with_profile(req.wire, req.ingress).unwrap();
+            Ok(ExchangeReply {
+                wire: make_address_response(
+                    req.wire,
+                    &q,
+                    &[IpAddr::from([192, 0, 2, 1]), "2001:db8::1".parse().unwrap()],
+                    60,
+                )
+                .into(),
+                promotion: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_preferred_family_skips_rendering_wave() {
+        let cfg = DnsConfig {
+            strategy: DnsStrategy::PreferIpv4,
+            ..Default::default()
+        };
+        let assets =
+            GeoAssets::from_bytes(None, &Default::default(), None, &Default::default(), |_| {});
+        let p = crate::compiler::compile(
+            &cfg,
+            &assets,
+            &mut Default::default(),
+            Default::default(),
+            &Default::default(),
+            [0; 32],
+            [0; 32],
+        )
+        .unwrap();
+        let cache = DnsCacheService::new(64, Some(p.policy));
+        let mut trace = BranchTrace::default();
+        let a = wire::build_dns_query("warm.test", 1);
+        let aaaa = wire::build_dns_query("warm.test", 28);
+        for w in [&a, &aaaa] {
+            let o = p
+                .execute(
+                    &BothFamilies,
+                    &cache,
+                    QueryInput::new(w, IngressProfile::Internal),
+                    &mut trace,
+                )
+                .await
+                .unwrap();
+            assert_eq!(o.source, Source::Upstream);
+        }
+        for (w, lookups, answers) in [(&a, 0, 1), (&aaaa, 1, 0)] {
+            let before = cache.flights.wave_lookups();
+            let o = p
+                .execute(
+                    &BothFamilies,
+                    &cache,
+                    QueryInput::new(w, IngressProfile::Internal),
+                    &mut trace,
+                )
+                .await
+                .unwrap();
+            assert_eq!(o.source, Source::Cache);
+            assert_eq!(cache.flights.wave_lookups() - before, lookups);
+            assert_eq!(o.rendered[7], answers);
+        }
+    }
 }

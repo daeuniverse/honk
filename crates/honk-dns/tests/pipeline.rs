@@ -26,6 +26,13 @@ fn forward(n: &str) -> StageExpr {
     StageExpr::Forward(n.into())
 }
 
+fn exact_ttl(seconds: u32) -> StageExpr {
+    StageExpr::Ttl(Ttl {
+        min: NonZeroU32::new(seconds),
+        max: NonZeroU32::new(seconds),
+    })
+}
+
 fn cond(p: Predicate) -> Condition {
     Condition {
         not: false,
@@ -127,6 +134,10 @@ enum Behavior {
     #[default]
     Address,
     Ipv4([u8; 4]),
+    Ip(IpAddr),
+    Code(u8),
+    Soa(u8),
+    Timeout,
     Empty,
     NxDomain,
     Slow,
@@ -217,6 +228,17 @@ impl UpstreamExchange for LoopbackExchange {
         }
         let wire = match behavior {
             Behavior::Ipv4(ip) => make_address_response(req.wire, &q, &[IpAddr::from(ip)], 17),
+            Behavior::Ip(ip) => make_address_response(req.wire, &q, &[ip], 17),
+            Behavior::Code(code) => make_error_response(&q, code),
+            Behavior::Soa(code) => {
+                let mut w = make_error_response(&q, code);
+                w[9] = 1;
+                w.extend_from_slice(&[0xc0, 12, 0, 6, 0, 1, 0, 0, 0, 45, 0, 22]);
+                w.extend_from_slice(&[0; 18]);
+                w.extend_from_slice(&45u32.to_be_bytes());
+                w
+            }
+            Behavior::Timeout => return Err(ExchangeError::Timeout),
             Behavior::Empty => make_error_response(&q, 0),
             Behavior::NxDomain => make_error_response(&q, 3),
             Behavior::Ineligible if req.speculative => {
@@ -1049,3 +1071,6 @@ mod cache_and_hosts;
 
 #[path = "pipeline/arbitration.rs"]
 mod arbitration;
+
+#[path = "pipeline/answers.rs"]
+mod answers;

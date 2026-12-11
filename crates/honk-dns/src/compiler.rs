@@ -97,7 +97,34 @@ pub fn compile(
             };
             Some(b.response(&table, 0)?)
         };
-        (b.table(&requests, 0)?, b.table(&nodes, 0)?, legacy)
+        let mut request = b.table(&requests, 0)?;
+        if resp
+            .rules
+            .iter()
+            .map(|r| &r.action)
+            .chain([&resp.fallback])
+            .any(|a| matches!(a, DnsResponseAction::Upstream(_)))
+        {
+            let links = request
+                .rules
+                .iter_mut()
+                .map(|r| &mut r.1)
+                .chain(&mut request.fallback);
+            let targets = requests
+                .rules
+                .iter()
+                .map(|r| &r.target)
+                .chain(&requests.fallback);
+            for (link, target) in links.zip(targets) {
+                if let [StageExpr::Forward(n)] = target.as_slice()
+                    && b.resolvers.contains_key(n.as_str())
+                    && !matches!(b.plans[usize::from(link.id)].spec.action, Action::Hosts)
+                {
+                    *link = b.intern(Spec::new(Action::Invoke(*link)), n.as_str())?;
+                }
+            }
+        }
+        (request, b.table(&nodes, 0)?, legacy)
     };
     let node_host = if let Some(t) = &cfg.node_host {
         b.table(t, 0)?
@@ -124,7 +151,7 @@ pub fn compile(
         .iter()
         .map(|r| r.1)
         .chain(request.fallback)
-        .any(|l| matches!(b.plans[usize::from(l.id)].spec.action, Action::Hosts));
+        .any(|l| b.plans[usize::from(l.id)].uses_hosts);
     let default_ecs = match cfg.client_subnet_mode()? {
         Some(DnsClientSubnet::Preset(n)) => EcsPolicy::Set(n),
         Some(DnsClientSubnet::Auto { target }) => prefixes
@@ -254,10 +281,12 @@ impl Builder<'_> {
     fn chain(&mut self, stages: &[StageExpr], label: &str, depth: usize) -> Result<Link> {
         ensure!(depth <= 8, "DNS expression depth exceeded");
         let mut target = None;
+        let mut wrapped_resolver = false;
         for s in stages {
             let action = match s {
                 StageExpr::Forward(n) => {
                     ensure!(target.is_none(), "multiple resolver targets");
+                    wrapped_resolver = self.resolvers.contains_key(n.as_str());
                     target = Some(self.named(n, depth)?);
                     continue;
                 }
@@ -288,8 +317,12 @@ impl Builder<'_> {
             target = Some(self.intern(Spec::new(action), label)?);
         }
         let link = target.context("missing DNS target")?;
-        let mut spec = self.plans[usize::from(link.id)].spec.clone();
-        let mut view = link.view;
+        let has_response = stages.iter().any(|s| matches!(s, StageExpr::Response(_)));
+        let (mut spec, mut view) = if wrapped_resolver && has_response {
+            (Spec::new(Action::Invoke(link)), View::default())
+        } else {
+            (self.plans[usize::from(link.id)].spec.clone(), link.view)
+        };
         for s in stages {
             match s {
                 StageExpr::CacheOff => spec.cache_off = true,
@@ -341,24 +374,37 @@ impl Builder<'_> {
             "too many DNS resolve graphs"
         );
         let id = self.plans.len() as u16;
-        let (mut uses_asis, safe) = match &spec.action {
-            Action::Asis => (true, false),
-            Action::Named(n) => (false, self.leaves[n.as_str()]),
+        let (mut uses_asis, mut uses_hosts, safe) = match &spec.action {
+            Action::Asis => (true, false, false),
+            Action::Hosts => (false, true, false),
+            Action::Named(n) => (false, false, self.leaves[n.as_str()]),
+            Action::Invoke(inner) => {
+                let p = &self.plans[usize::from(inner.id)];
+                (
+                    p.uses_asis,
+                    p.uses_hosts,
+                    inner.view == View::default() && p.direct_safe,
+                )
+            }
             Action::Group { children, .. } => (
                 children.iter().any(|l| self.plans[l.id as usize].uses_asis),
                 children
                     .iter()
+                    .any(|l| self.plans[l.id as usize].uses_hosts),
+                children
+                    .iter()
                     .all(|l| l.view == View::default() && self.plans[l.id as usize].direct_safe),
             ),
-            _ => (false, false),
+            _ => (false, false, false),
         };
-        uses_asis |= spec.responses.iter().map(|&i| &self.tables[i]).any(|t| {
-            t.rules
-                .iter()
-                .map(|r| r.1)
-                .chain(t.fallback)
-                .any(|l| self.plans[l.id as usize].uses_asis)
-        });
+        for &i in &spec.responses {
+            let t = &self.tables[i];
+            for l in t.rules.iter().map(|r| r.1).chain(t.fallback) {
+                let p = &self.plans[usize::from(l.id)];
+                uses_asis |= p.uses_asis;
+                uses_hosts |= p.uses_hosts;
+            }
+        }
         let direct_safe = safe
             && !spec.cache_off
             && spec.drop_qtype.is_empty()
@@ -374,6 +420,7 @@ impl Builder<'_> {
                 Arc::from(label)
             },
             uses_asis,
+            uses_hosts,
             direct_safe,
         });
         Ok(Link {

@@ -1206,16 +1206,66 @@ async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
 #[tokio::test]
 async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let destination = upstream.local_addr().unwrap();
+        let destination: SocketAddr = "198.51.100.20:40000".parse().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port().to_be_bytes();
+        let node = canonical_socks5(
+            "numeric-peer",
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            None,
+        );
+        let controls = tokio::spawn(async move {
+            use futures::{StreamExt, stream::FuturesUnordered};
+            let mut associations = FuturesUnordered::new();
+            loop {
+                let (mut stream, _) = tokio::select! {
+                    accepted = listener.accept() => accepted.unwrap(),
+                    Some(()) = associations.next(), if !associations.is_empty() => continue,
+                };
+                associations.push(async move {
+                    let mut greeting = [0; 3];
+                    if stream.read_exact(&mut greeting).await.is_err() {
+                        return;
+                    }
+                    assert_eq!(greeting, [5, 1, 0]);
+                    stream.write_all(&[5, 0]).await.unwrap();
+                    let mut request = [0; 10];
+                    stream.read_exact(&mut request).await.unwrap();
+                    assert_eq!(request, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+                    stream
+                        .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, relay_port[0], relay_port[1]])
+                        .await
+                        .unwrap();
+                    let _ = stream.read(&mut [0]).await;
+                });
+            }
+        });
+        let recv = async |buf: &mut [u8]| {
+            let (n, sender) = relay.recv_from(buf).await.unwrap();
+            let packet = &buf[..n];
+            assert_eq!(&packet[..8], &[0, 0, 0, 1, 198, 51, 100, 20]);
+            assert_eq!(packet[8..10], destination.port().to_be_bytes());
+            (n, sender)
+        };
         let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut config = config(&[]);
+        // Probe datagrams are not observations of the four application flows.
+        config.global.udp_check_dns = Some(Vec::new());
+        config.groups.push(honk_config::node::Group {
+            name: "fallback-peer".into(),
+            nodes: vec![node.id],
+            ..Default::default()
+        });
+        config.nodes.push(node);
+        config.routing.default_outbound = "fallback-peer".into();
         config.dns.upstream = vec![honk_config::dns::DnsUpstream {
             name: "loopback".into(),
             address: dns.local_addr().unwrap().to_string(),
             protocol: honk_config::types::DnsProtocol::Udp,
             tls_server_name: None,
-            outbound: None,
+            outbound: Some("direct".into()),
         }];
         config.dns.routing.fallback = "loopback".into();
         config.routing.rules = vec![
@@ -1225,7 +1275,7 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
                     dscp: vec!["46".into()],
                     ..Default::default()
                 },
-                outbound: RoutingOutbound::Simple("direct".into()),
+                outbound: RoutingOutbound::Simple("fallback-peer".into()),
                 priority: 0,
                 must: true,
                 mark: None,
@@ -1291,14 +1341,14 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
             )
             .unwrap();
         let mut received = [0; 1024];
-        let (length, sender) = upstream.recv_from(&mut received).await.unwrap();
-        assert_eq!(&received[..length], b"before-dns");
-        upstream.send_to(&received[..length], sender).await.unwrap();
+        let (length, sender) = recv(&mut received).await;
+        assert_eq!(&received[10..length], b"before-dns");
+        relay.send_to(&received[..length], sender).await.unwrap();
         reply(&learned, source, destination, b"before-dns").await;
 
         let dns_destination = "198.51.100.53:53".parse().unwrap();
         let query = dns_query_payload();
-        let sentinel = std::net::IpAddr::from([127, 0, 0, 2]);
+        let sentinel = std::net::IpAddr::from([198, 51, 100, 2]);
         let mut wan_query = query.clone();
         wan_query[13] = b'w';
         endpoints
@@ -1311,7 +1361,7 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
         let (n, sender) = dns.recv_from(&mut received).await.unwrap();
         received[2..4].copy_from_slice(&[0x81, 0x80]);
         received[6..8].copy_from_slice(&1u16.to_be_bytes());
-        let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 2];
+        let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 2];
         received[n..n + rr.len()].copy_from_slice(&rr);
         dns.send_to(&received[..n + rr.len()], sender)
             .await
@@ -1345,7 +1395,7 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
         received[2] = 0x81;
         received[3] = 0x80;
         received[6..8].copy_from_slice(&1u16.to_be_bytes());
-        let answer = [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1];
+        let answer = [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 20];
         received[length..length + answer.len()].copy_from_slice(&answer);
         dns.send_to(&received[..length + answer.len()], sender)
             .await
@@ -1375,31 +1425,28 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
         }
         let mut delivered = Vec::new();
         for _ in 0..3 {
-            let (length, sender) = upstream.recv_from(&mut received).await.unwrap();
+            let (length, sender) = recv(&mut received).await;
             assert_ne!(
-                &received[..length],
+                &received[10..length],
                 b"must-block",
-                "a learned DNS domain must select Block instead of fallback Direct",
+                "a learned DNS domain must select Block instead of the fallback peer",
             );
             delivered.push((received[..length].to_vec(), sender));
         }
         delivered.sort_by(|left, right| left.0.cmp(&right.0));
-        for ((payload, sender), (scope, client, expected)) in delivered.iter().zip([
+        for ((frame, sender), (scope, client, expected)) in delivered.iter().zip([
             (&learned, ordered, b"ordered-direct".as_slice()),
             (&unrelated, fresh, b"other-scope".as_slice()),
             (&learned, source, b"retained-owner".as_slice()),
         ]) {
-            assert_eq!(payload, expected);
-            upstream.send_to(payload, sender).await.unwrap();
+            assert_eq!(&frame[10..], expected);
+            relay.send_to(frame, sender).await.unwrap();
             reply(scope, client, destination, expected).await;
         }
         assert!(
-            tokio::time::timeout(
-                Duration::from_millis(100),
-                upstream.recv_from(&mut received)
-            )
-            .await
-            .is_err(),
+            tokio::time::timeout(Duration::from_millis(100), recv(&mut received))
+                .await
+                .is_err(),
             "the blocked numeric datagram must not arrive after the positive controls",
         );
         endpoints
@@ -1433,8 +1480,8 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
         }
         let mut delivered = Vec::new();
         for _ in 0..2 {
-            let (length, _) = upstream.recv_from(&mut received).await.unwrap();
-            delivered.push(received[..length].to_vec());
+            let (length, _) = recv(&mut received).await;
+            delivered.push(received[10..length].to_vec());
         }
         delivered.sort();
         assert_eq!(
@@ -1455,15 +1502,17 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
                 Instant::now(),
             )
             .unwrap();
-        let (n, _) = upstream.recv_from(&mut received).await.unwrap();
-        assert_eq!(&received[..n], b"no-hot-fill");
+        let (n, _) = recv(&mut received).await;
+        assert_eq!(&received[10..n], b"no-hot-fill");
         assert!(!bank.has_fills());
         assert!(bank.live_fact(destination.ip()).is_none());
         endpoints.shutdown().await.unwrap();
         owner.run().await.unwrap();
+        controls.abort();
+        assert!(controls.await.unwrap_err().is_cancelled());
     })
     .await
-    .expect("learned domain routing must preserve live Direct controls");
+    .expect("learned domain routing must preserve the fallback controls");
 }
 
 fn fragments(source: SocketAddr, destination: SocketAddr, payload: &[u8]) -> Vec<Vec<u8>> {

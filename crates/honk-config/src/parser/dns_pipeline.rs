@@ -121,19 +121,21 @@ impl<'d, 'a> Reader<'_, '_, 'd, 'a> {
             let (name, mut stages) =
                 if first.body().is_some() && identifier(t.raw()) && group.len() == 1 {
                     let mut stages = Vec::new();
-                    for row in first
-                        .body_with(BodySyntax::DnsPipeline)
-                        .into_iter()
-                        .flatten()
-                    {
-                        let text = Text::segment(&row).trim();
-                        dns::terminal_scalar_quote(text, self.diagnostics)?;
+                    for row_group in self.fold(first)? {
+                        let row = &row_group[0];
+                        let text = Text::segment(row).trim();
+                        if row_group.len() > 1 {
+                            return Err(bad(
+                                Text::segment(&row_group[1]),
+                                "resolver fields cannot continue with a stage connector",
+                            ));
+                        }
                         if row.is_block() {
                             if text.raw() != "response" {
                                 return Err(bad(text, "unknown resolver block"));
                             }
                             let mut table = RuleTable::default();
-                            self.table(&row, &mut table, Table::Resolver(t.raw()), 0)?;
+                            self.table(row, &mut table, Table::Resolver(t.raw()), 0)?;
                             stages.push(StageExpr::Response(table));
                         } else {
                             let (key, value) = text
@@ -247,26 +249,36 @@ impl<'d, 'a> Reader<'_, '_, 'd, 'a> {
         }
         for group in self.fold(section)? {
             let t = Text::segment(&group[0]).trim();
-            let (index, rhs, conditions) =
+            let (index, segments, rhs, conditions) =
                 if let Some((_, rhs)) = t.kv().filter(|(key, _)| key.raw() == "fallback") {
                     if table.fallback.is_some() {
                         return Err(bad(t, "duplicate DNS fallback declaration"));
                     }
-                    (None, rhs, Vec::new())
+                    (None, &group[..], rhs, Vec::new())
                 } else {
                     let parts = expr::parts(t, ">")?;
                     let left = parts[0];
                     let offset = left.span.end - t.span.start;
-                    if !t.raw()[offset..].starts_with("->") {
+                    let (segments, rhs) = if t.raw()[offset..].starts_with("->") {
+                        (&group[..], t.sub(offset + 2, t.raw().len()).trim())
+                    } else if !group[0].is_block()
+                        && parts.len() == 1
+                        && group.len() >= 2
+                        && Text::segment(&group[1]).trim().raw().starts_with("->")
+                    {
+                        let header1 = Text::segment(&group[1]).trim();
+                        (&group[1..], header1.sub(2, header1.raw().len()).trim())
+                    } else {
                         return Err(bad(t, "separate the DNS condition and target with ->"));
-                    }
+                    };
                     (
                         Some(table.rules.len()),
-                        t.sub(offset + 2, t.raw().len()).trim(),
+                        segments,
+                        rhs,
                         expr::conditions(left)?,
                     )
                 };
-            let target = self.chain(&group, rhs, Table::Inline, depth)?;
+            let target = self.chain(segments, rhs, Table::Inline, depth)?;
             (self.index)(context, index, t, &group);
             if let Some(i) = index {
                 if matches!(context, Table::Routing | Table::NodeHost) {

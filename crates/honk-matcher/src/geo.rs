@@ -157,6 +157,7 @@ impl GeoAssets {
             let code = code.trim();
             if code.eq_ignore_ascii_case("private") {
                 const PRIVATE_CIDRS: &[&str] = &[
+                    "0.0.0.0/8",
                     "10.0.0.0/8",
                     "100.64.0.0/10",
                     "127.0.0.0/8",
@@ -172,6 +173,7 @@ impl GeoAssets {
                     "224.0.0.0/4",
                     "240.0.0.0/4",
                     "255.255.255.255/32",
+                    "::/128",
                     "::1/128",
                     "fc00::/7",
                     "fe80::/10",

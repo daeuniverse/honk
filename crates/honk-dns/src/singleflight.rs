@@ -59,7 +59,7 @@ impl Drop for SiblingWave {
 #[derive(Clone)]
 pub(crate) struct Delivery {
     pub answer: FlightAnswer,
-    pub siblings: Arc<SiblingWave>,
+    pub siblings: Option<Arc<SiblingWave>>,
 }
 
 type ResultSlot = Result<Delivery, ExchangeError>;
@@ -68,6 +68,8 @@ type ResultSlot = Result<Delivery, ExchangeError>;
 struct Registry {
     entries: HashMap<FlightKey, broadcast::Sender<ResultSlot>>,
     waves: HashMap<FlightKey, Weak<SiblingWave>>,
+    #[cfg(test)]
+    wave_lookups: u64,
     refresh_count: usize,
     by_leaf: HashMap<Arc<str>, usize>,
     closed: bool,
@@ -91,6 +93,10 @@ pub(crate) struct Leader {
 impl SingleFlight {
     pub(crate) fn rendering(&self, key: FlightKey) -> Arc<SiblingWave> {
         let mut s = self.0.lock();
+        #[cfg(test)]
+        {
+            s.wave_lookups += 1;
+        }
         if let Some(wave) = s.waves.get(&key).and_then(Weak::upgrade) {
             return wave;
         }
@@ -100,6 +106,11 @@ impl SingleFlight {
         });
         s.waves.insert(key, Arc::downgrade(&wave));
         wave
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wave_lookups(&self) -> u64 {
+        self.0.lock().wave_lookups
     }
 
     pub(crate) fn acquire(&self, key: FlightKey) -> Result<Role, ExchangeError> {

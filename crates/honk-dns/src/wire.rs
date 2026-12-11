@@ -151,6 +151,9 @@ fn any_answer(data: &[u8], mut predicate: impl FnMut(u16, usize, usize) -> bool)
 }
 
 pub fn has_answer(data: &[u8], qtype: u16) -> bool {
+    if crate::response::response_rcode(data) != Ok(0) {
+        return false;
+    }
     any_answer(data, |ty, start, end| {
         ty == qtype
             && match ty {

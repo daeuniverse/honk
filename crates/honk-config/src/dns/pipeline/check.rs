@@ -197,6 +197,13 @@ impl DnsConfig {
                 Path::default(),
                 0,
             )?;
+            if t.fallback.is_none() && !check.leaves.contains_key("default") {
+                return Err(check.error(
+                    Place("routing", None),
+                    "missing-dns-fallback",
+                    "flat DNS routing requires a fallback or a default upstream",
+                ));
+            }
         }
         for (i, r) in self.routing.request.rules.iter().enumerate() {
             if r.conditions
