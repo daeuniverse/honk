@@ -1,11 +1,8 @@
 use super::*;
-use crate::dns::{
-    DnsService,
-    cache::DnsCache,
-    forwarder::{DnsForwarder, build_dns_query},
-    routing::DnsRouter,
-    upstream_pool::UpstreamPool,
-};
+use crate::dns::DnsService;
+use honk_dns::wire::build_dns_query;
+
+use crate::dns::upstream_pool::UpstreamPool;
 use crate::observe::flows::{FlowGuard, FlowStore};
 use crate::observe::test_support::EventCounts;
 use honk_config::{
@@ -72,14 +69,14 @@ async fn fixture() -> (
         },
     ];
     config.routing.request.fallback = DnsRequestAction::Upstream("loopback".into());
-    let router = Arc::new(DnsRouter::new_from_dns_config(&config).unwrap());
-    let pool = Arc::new(UpstreamPool::new(&config.upstream, router.clone()).unwrap());
-    let forwarder = Arc::new(DnsForwarder::new(
-        pool,
-        Arc::new(tokio::sync::Mutex::new(DnsCache::new(64))),
-        router,
-    ));
-    let service = DnsService::with_forwarder(forwarder);
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
+    let pool = Arc::new(UpstreamPool::new(&config.upstream).unwrap());
+    let forwarder = {
+        let mut dns = (*(router)).clone();
+        dns.cache.max_size = 64;
+        crate::dns::fixtures::bound(dns, pool)
+    };
+    let service = DnsService::standalone(forwarder);
     let instance = Uuid::new_v4().to_string();
     let store = Arc::new(FlowStore::new(
         instance.clone(),
@@ -130,35 +127,35 @@ async fn node_subtag_selection_marks_only_executed_predicates_partial() {
         Arc::new(EventCounts::default()),
     ));
     let config = honk_config::parser::parse_dae_config(
-        "dns {\n routing {\n  request {\n   subtag(MyAirport) && qname(suffix: private.example) -> providerdoh\n  }\n }\n}\n",
+        "dns {\n upstream {\n default: 'udp://127.0.0.1:53' -> direct\n providerdoh: 'udp://127.0.0.1:53' -> direct\n }\n routing {\n  request {\n   subtag(MyAirport) && qname(suffix: private.example) -> providerdoh\n  }\n }\n}\n",
     )
     .unwrap()
     .dns;
-    let router = Arc::new(DnsRouter::new_from_dns_config(&config).unwrap());
-    let pool = Arc::new(UpstreamPool::new(&[], router.clone()).unwrap());
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
+    let pool = Arc::new(UpstreamPool::new(&[]).unwrap());
     let (compile_flow, compile_observation) = observer(&store);
     let forwarder = compile_observation.sync_scope(|| {
-        Arc::new(
-            DnsForwarder::new(
-                pool.clone(),
-                Arc::new(tokio::sync::Mutex::new(DnsCache::new(8))),
-                router,
-            )
-            .with_node_hosts(
-                [
-                    ("node.private.example", "MyAirport"),
-                    ("node.public.example", "MyAirport"),
-                    ("other.private.example", "Other"),
-                ]
-                .map(|(host, tag)| (host.to_owned(), vec![tag.to_owned()]))
-                .into(),
-            ),
-        )
+        let mut dns = (*(router)).clone();
+        dns.cache.max_size = 8;
+        let mut r = crate::dns::fixtures::bound(dns, pool.clone());
+        let tags: std::collections::HashMap<String, Vec<String>> = [
+            ("node.private.example", "MyAirport"),
+            ("node.public.example", "MyAirport"),
+            ("other.private.example", "Other"),
+        ]
+        .map(|(host, tag)| (host.to_owned(), vec![tag.to_owned()]))
+        .into();
+        let hosts = crate::dns::node_host::compile(
+            tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+            &r.pipeline,
+        );
+        Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+        r
     });
     assert_eq!(detail(&store, &compile_flow)["trace_status"], "complete");
     let runtime = DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(7),
-        forwarder,
+        resources: forwarder,
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(
             7,
             Arc::new(crate::routing::Router::new(&[], "direct").unwrap()),
@@ -226,7 +223,7 @@ async fn node_subtag_selection_marks_only_executed_predicates_partial() {
 async fn node_hosts_without_subtag_rules_keep_complete_evidence() {
     for rules in ["", "qname(suffix: example) -> ordinary"] {
         let config = honk_config::parser::parse_dae_config(&format!(
-            "dns {{\n routing {{\n  request {{\n   {rules}\n  }}\n }}\n}}\n"
+            "dns {{\n upstream {{\n default: 'udp://127.0.0.1:53' -> direct\n ordinary: 'udp://127.0.0.1:53' -> direct\n }}\n routing {{\n  request {{\n   {rules}\n  }}\n }}\n}}\n"
         ))
         .unwrap()
         .dns;
@@ -237,17 +234,21 @@ async fn node_hosts_without_subtag_rules_keep_complete_evidence() {
         ));
         let (flow, observation) = observer(&store);
         let service = observation.sync_scope(|| {
-            let router = Arc::new(DnsRouter::new_from_dns_config(&config).unwrap());
-            DnsService::with_forwarder(Arc::new(
-                DnsForwarder::new(
-                    Arc::new(UpstreamPool::new(&[], router.clone()).unwrap()),
-                    Arc::new(tokio::sync::Mutex::new(DnsCache::new(8))),
-                    router,
-                )
-                .with_node_hosts(
-                    [("node.example".to_owned(), vec!["MyAirport".to_owned()])].into(),
-                ),
-            ))
+            let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
+            DnsService::standalone({
+                let mut dns = (*(router)).clone();
+                dns.cache.max_size = 8;
+                let mut r =
+                    crate::dns::fixtures::bound(dns, Arc::new(UpstreamPool::new(&[]).unwrap()));
+                let tags: std::collections::HashMap<String, Vec<String>> =
+                    [("node.example".to_owned(), vec!["MyAirport".to_owned()])].into();
+                let hosts = crate::dns::node_host::compile(
+                    tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+                    &r.pipeline,
+                );
+                Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+                r
+            })
         });
         let hook = crate::dns::node_host::resolver(&service);
         assert!(
@@ -665,17 +666,17 @@ async fn tcp_wire_retry_keeps_distinct_lookup_ids_and_physical_parentage() {
             ..Default::default()
         };
         config.routing.request.fallback = DnsRequestAction::Upstream("retry".into());
-        let router = Arc::new(DnsRouter::new_from_dns_config(&config).unwrap());
+        let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
         let pool = Arc::new(
-            UpstreamPool::new(&config.upstream, router.clone())
+            UpstreamPool::new(&config.upstream)
                 .unwrap()
                 .with_timeouts(Duration::from_secs(2), Duration::from_secs(2)),
         );
-        let service = DnsService::with_forwarder(Arc::new(DnsForwarder::new(
-            pool.clone(),
-            Arc::new(tokio::sync::Mutex::new(DnsCache::new(64))),
-            router,
-        )));
+        let service = DnsService::standalone({
+            let mut dns = (*(router)).clone();
+            dns.cache.max_size = 64;
+            crate::dns::fixtures::bound(dns, pool.clone())
+        });
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),
@@ -788,7 +789,7 @@ async fn history_retains_the_lookup_question_even_without_a_business_name() {
     };
     for label in [b'a', 0xff] {
         wire[13] = label;
-        let response = crate::dns::response::build_dns_refused(&wire);
+        let response = honk_dns::response::build_dns_refused(&wire);
         let (_flow, observer) = observer(&plane.flows);
         observer
             .scope(async {
@@ -803,7 +804,7 @@ async fn history_retains_the_lookup_question_even_without_a_business_name() {
                         service.observe_client(
                             &query,
                             Some("127.0.0.1:5300".parse().unwrap()),
-                            None,
+                            (None, Default::default()),
                             &response,
                             Duration::ZERO,
                         );
@@ -979,11 +980,10 @@ async fn dns_proxy_hostname_and_warm_tcp_keep_query_purpose_and_lineage() {
             ..Default::default()
         };
         config.routing.request.fallback = DnsRequestAction::Upstream("wire".into());
-        let router = Arc::new(DnsRouter::new_from_dns_config(&config).unwrap());
+        let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
         let pool = Arc::new(
             UpstreamPool::new_with_proxy(
                 &config.upstream,
-                router.clone(),
                 Some(Arc::new(
                     crate::proxy::ProxyRegistry::default_resolver().unwrap(),
                 )),
@@ -995,11 +995,11 @@ async fn dns_proxy_hostname_and_warm_tcp_keep_query_purpose_and_lineage() {
         if let Some(manager) = manager {
             pool.set_group_manager_snapshot(manager);
         }
-        let service = DnsService::with_forwarder(Arc::new(DnsForwarder::new(
-            pool.clone(),
-            Arc::new(tokio::sync::Mutex::new(DnsCache::new(64))),
-            router,
-        )));
+        let service = DnsService::standalone({
+            let mut dns = (*(router)).clone();
+            dns.cache.max_size = 64;
+            crate::dns::fixtures::bound(dns, pool.clone())
+        });
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),
@@ -1021,7 +1021,7 @@ async fn dns_proxy_hostname_and_warm_tcp_keep_query_purpose_and_lineage() {
             .unwrap()
             .unwrap();
             assert!(
-                crate::dns::response::ResponseTemplate::check(
+                honk_dns::response::ResponseTemplate::check(
                     &QueryContext::parse(&query).unwrap(),
                     &response,
                 )
@@ -1161,13 +1161,13 @@ async fn truncated_udp_keeps_both_wire_lookups_and_tcp_fallback_reason() {
             ..Default::default()
         };
         config.routing.request.fallback = DnsRequestAction::Upstream("truncated".into());
-        let router = Arc::new(DnsRouter::new_from_dns_config(&config).unwrap());
-        let pool = Arc::new(UpstreamPool::new(&config.upstream, router.clone()).unwrap());
-        let service = DnsService::with_forwarder(Arc::new(DnsForwarder::new(
-            pool.clone(),
-            Arc::new(tokio::sync::Mutex::new(DnsCache::new(64))),
-            router,
-        )));
+        let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
+        let pool = Arc::new(UpstreamPool::new(&config.upstream).unwrap());
+        let service = DnsService::standalone({
+            let mut dns = (*(router)).clone();
+            dns.cache.max_size = 64;
+            crate::dns::fixtures::bound(dns, pool.clone())
+        });
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),

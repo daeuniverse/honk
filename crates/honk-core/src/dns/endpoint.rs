@@ -15,9 +15,6 @@ use tokio::time::Instant;
 
 use super::transport::DnsSocketBudget;
 
-/// Default DoH / DoH3 request path (RFC 8484).
-pub const DEFAULT_DOH_PATH: &str = "/dns-query";
-
 /// Parsed upstream endpoint used by the encrypted DNS transports.
 #[derive(Debug, Clone)]
 pub struct DnsEndpoint {
@@ -56,41 +53,18 @@ impl DnsEndpoint {
         bootstrap_resolver: Option<honk_outbound::bootstrap::BootstrapResolver>,
         strategy: DnsStrategy,
     ) -> anyhow::Result<Self> {
-        let address = address.trim();
-        if address.is_empty() {
-            anyhow::bail!("empty DNS upstream address");
-        }
-
-        let (hostport, path_raw) = split_hostport_path(address);
-        let (host, port_opt) = split_host_port(hostport)?;
-
-        let default_port = default_port(protocol);
-        let port = port_opt.unwrap_or(default_port);
-
-        let path = match protocol {
-            DnsProtocol::Https | DnsProtocol::H3 => normalize_path(path_raw),
-            _ => String::new(),
-        };
-
-        let sni = if let Some(sni) = tls_server_name.map(str::trim).filter(|s| !s.is_empty()) {
-            sni.to_string()
-        } else if host.parse::<IpAddr>().is_ok() {
-            // IP literal — SNI still required by rustls; use the IP string.
-            host.clone()
-        } else {
-            host.clone()
-        };
-
+        let ep = honk_dns::endpoint::parse_endpoint(address, protocol, tls_server_name)?;
         Ok(Self {
-            host,
-            port,
-            path,
-            sni,
+            host: ep.host,
+            port: ep.port,
+            path: ep.path,
+            sni: ep.sni,
             bootstrap_resolver,
             resolved_addr: None,
             strategy,
         })
     }
+
     pub(crate) fn with_resolved_addr(mut self, address: SocketAddr) -> Self {
         self.resolved_addr = Some(address);
         self
@@ -164,80 +138,6 @@ impl DnsEndpoint {
         }
         Ok(addresses)
     }
-}
-
-fn default_port(protocol: DnsProtocol) -> u16 {
-    match protocol {
-        DnsProtocol::Udp | DnsProtocol::Tcp => 53,
-        DnsProtocol::Tls | DnsProtocol::Quic => 853,
-        DnsProtocol::Https | DnsProtocol::H3 => 443,
-    }
-}
-
-fn normalize_path(raw: &str) -> String {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return DEFAULT_DOH_PATH.to_string();
-    }
-    if raw.starts_with('/') {
-        raw.to_string()
-    } else {
-        format!("/{raw}")
-    }
-}
-
-fn split_hostport_path(address: &str) -> (&str, &str) {
-    // Prefer splitting on the first `/` that is not inside an IPv6 bracket.
-    if let Some(bracket_end) = address.find(']') {
-        let after_bracket = &address[bracket_end + 1..];
-        if let Some(pos) = after_bracket.find('/') {
-            return (&address[..bracket_end + 1 + pos], &after_bracket[pos..]);
-        }
-        return (address, "");
-    }
-    if let Some(pos) = address.find('/') {
-        (&address[..pos], &address[pos..])
-    } else {
-        (address, "")
-    }
-}
-
-fn split_host_port(hostport: &str) -> anyhow::Result<(String, Option<u16>)> {
-    let hostport = hostport.trim();
-    if let Some(rest) = hostport.strip_prefix('[') {
-        // [ipv6] or [ipv6]:port
-        let (inside, after) = rest
-            .split_once(']')
-            .ok_or_else(|| anyhow::anyhow!("unclosed IPv6 bracket in '{hostport}'"))?;
-        let port = if let Some(p) = after.strip_prefix(':') {
-            Some(
-                p.parse::<u16>()
-                    .map_err(|e| anyhow::anyhow!("invalid port in '{hostport}': {e}"))?,
-            )
-        } else if after.is_empty() {
-            None
-        } else {
-            anyhow::bail!("junk after IPv6 address in '{hostport}'");
-        };
-        return Ok((inside.to_string(), port));
-    }
-
-    if hostport.parse::<IpAddr>().is_ok() {
-        return Ok((hostport.to_string(), None));
-    }
-
-    // host:port — only split when suffix is numeric (so "dns.google" stays intact).
-    if let Some((host, port_s)) = hostport.rsplit_once(':')
-        && !host.is_empty()
-        && port_s.chars().all(|c| c.is_ascii_digit())
-        && !port_s.is_empty()
-    {
-        let port: u16 = port_s
-            .parse()
-            .map_err(|e| anyhow::anyhow!("invalid port in '{hostport}': {e}"))?;
-        return Ok((host.to_string(), Some(port)));
-    }
-    Ok((hostport.to_string(), None))
 }
 
 #[cfg(test)]

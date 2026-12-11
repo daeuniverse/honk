@@ -193,7 +193,7 @@ async fn accepted_sources_follow_noop_rejection_and_derived_updates() {
     let outcome = cp
         .apply_resolved_runtime_config_locked(
             &_reload,
-            network_config,
+            (network_config, Arc::default()),
             &DrainTracker::new(),
             crate::config_diagnostics::DiagnosticUpdate::Preserve,
             None,

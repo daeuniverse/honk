@@ -2,6 +2,8 @@ use criterion::{criterion_group, criterion_main};
 
 #[path = "dns/architecture.rs"]
 mod architecture;
+#[path = "dns/fixtures.rs"]
+mod fixtures;
 #[path = "dns/legacy.rs"]
 mod legacy;
 #[path = "dns/legacy_framing.rs"]

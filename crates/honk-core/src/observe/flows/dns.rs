@@ -17,16 +17,16 @@ use super::{
     producer::{bounded, captured_selection},
     record::{DnsRequestInput, DnsResponseInput, EvaluationInput, StepData},
 };
-use crate::dns::{
-    forwarder::DnsForwardError,
-    outcome::{DnsOutcome, OutcomeStatus, Provenance, ResponseClass},
-    query::{DnsQueryFact, DnsRequestMeta, IngressProfile, QueryContext},
-};
 use crate::observe::vocab::{ConnectionMilestone, ConnectionState, Plane, RoutingSource};
 use crate::observe::{
     DnsRecorder,
     catalog::CatalogIdentity,
     rules::{RuleCondition, RuleEvaluation},
+};
+use honk_dns::{
+    executor::{DnsOutcome, ExchangeError, Source},
+    outcome::{Evidence, EvidenceSink, OutcomeStatus},
+    query::{DnsQueryFact, DnsRequestMeta, IngressProfile, QueryContext},
 };
 
 const MAX_ADDRESSES: usize = 256;
@@ -186,59 +186,70 @@ impl LookupGuard {
         self.publish();
     }
 
-    pub(crate) fn outcome(&mut self, result: &Result<DnsOutcome, DnsForwardError>) {
+    pub(crate) fn outcome(
+        &mut self,
+        result: &Result<DnsOutcome, ExchangeError>,
+        id: Option<String>,
+    ) {
         match result {
-            Ok(outcome) => {
+            Ok(o) => {
                 let mut data = self.state.data.lock();
-                let source = match outcome.provenance() {
-                    Provenance::Cache => {
+                match o.source {
+                    Source::Cache => {
                         data.cache = "hit";
-                        Some("cache")
+                        data.source = "cache";
                     }
-                    Provenance::Stale => {
+                    Source::Stale => {
                         data.cache = "stale";
-                        Some("cache")
+                        data.source = "cache";
                     }
-                    Provenance::Upstream => Some("upstream"),
-                    Provenance::Fresh => None,
-                };
-                data.cache_entry_id = outcome.cache_entry_id().map(bounded);
-                if data.source != "coalesced" {
-                    if let Some(source) = source {
-                        data.source = source;
+                    Source::SharedFlight => {
+                        data.source = "coalesced";
                     }
-                    data.upstream = outcome.final_upstream().map(bounded);
+                    Source::Upstream => {
+                        data.source = "upstream";
+                    }
+                    Source::Local => {
+                        data.cache = "bypass";
+                    }
                 }
-                data.addresses = addresses(outcome.answer_ips(), &self.state.observer);
+                if o.answer.status == OutcomeStatus::Rejected && o.answer.fresh.revision.is_none() {
+                    data.cache = "bypass";
+                }
+                data.cache_entry_id = id;
+                data.upstream = o.final_upstream().map(bounded);
+                data.addresses = addresses(
+                    &honk_dns::wire::extract_ips_from_dns_response(&o.rendered),
+                    &self.state.observer,
+                );
                 drop(data);
-                let status = match (outcome.status(), outcome.response_class()) {
-                    (OutcomeStatus::Rejected, _) => "rejected",
-                    (_, ResponseClass::Positive) => "succeeded",
-                    (_, ResponseClass::Nodata) => "nodata",
-                    (_, ResponseClass::Nxdomain) => "nxdomain",
-                    (_, ResponseClass::Servfail) => "failed",
+                let status = if o.answer.status == OutcomeStatus::Rejected {
+                    "rejected"
+                } else {
+                    match honk_dns::response::response_rcode(&o.rendered) {
+                        Ok(0) if o.rendered[6..8] == [0, 0] => "nodata",
+                        Ok(0) => "succeeded",
+                        Ok(3) => "nxdomain",
+                        _ => "failed",
+                    }
                 };
                 self.finish(status, (status == "failed").then_some("servfail"));
             }
-            Err(error) => {
-                if let DnsForwardError::Exchange { source, .. } | DnsForwardError::Internal(source) =
-                    error.unshared()
-                    && cancelled(source)
-                {
+            Err(e) => {
+                let cause = anyhow::Error::new(e.clone());
+                if cancelled(&cause) {
                     self.finish("cancelled", Some("cancelled"));
-                    return;
+                } else {
+                    self.finish(
+                        "failed",
+                        Some(match e {
+                            ExchangeError::InvalidQuery => "query_or_policy_failed",
+                            ExchangeError::InvalidResponse => "invalid_response",
+                            ExchangeError::Overloaded => "overloaded",
+                            _ => "upstream_failed",
+                        }),
+                    );
                 }
-                let code = match error.unshared() {
-                    DnsForwardError::Engine(_) => "query_or_policy_failed",
-                    DnsForwardError::Exchange { .. } => "upstream_failed",
-                    DnsForwardError::Response(_) => "invalid_response",
-                    DnsForwardError::Overloaded => "overloaded",
-                    DnsForwardError::Internal(_) | DnsForwardError::RejectedPlanEscaped => {
-                        "resolution_failed"
-                    }
-                    DnsForwardError::Shared(_) => unreachable!("unwrapped shared failure"),
-                };
-                self.finish("failed", Some(code));
             }
         }
     }
@@ -263,22 +274,6 @@ pub(crate) fn source(source: &'static str, cache: Option<&'static str>) {
             drop(data);
             lookup.observer.publish(FlowEvent::Dns(event));
         }
-    });
-}
-
-pub(crate) fn cache_state(cache: &'static str) {
-    let _ = with_lookup(|lookup| {
-        let mut data = lookup.data.lock();
-        data.cache = cache;
-        if matches!(cache, "hit" | "stale") && data.source != "coalesced" {
-            data.source = "cache";
-        }
-    });
-}
-
-pub(crate) fn cache_entry(id: Option<&str>) {
-    let _ = with_lookup(|lookup| {
-        lookup.data.lock().cache_entry_id = id.map(bounded);
     });
 }
 
@@ -335,7 +330,7 @@ pub(crate) fn decision(status: &'static str, error: Option<&'static str>) {
 }
 
 pub(crate) fn qtype(value: u16) -> String {
-    crate::dns::response::presentation::record_type(value)
+    honk_dns::response::presentation::record_type(value)
 }
 
 fn addresses(values: &[IpAddr], observer: &FlowObserver) -> Vec<IpAddr> {
@@ -349,6 +344,123 @@ fn addresses(values: &[IpAddr], observer: &FlowObserver) -> Vec<IpAddr> {
         }
     }
     result
+}
+
+#[derive(Debug)]
+pub(crate) struct PolicyEvidence {
+    request: honk_config::dns::DnsRequestRouting,
+    response: honk_config::dns::DnsResponseRouting,
+    legacy: bool,
+}
+
+impl PolicyEvidence {
+    pub(crate) fn new(dns: &honk_config::dns::DnsConfig) -> Arc<Self> {
+        Arc::new(Self {
+            request: dns.routing.effective_request().into_owned(),
+            response: dns.routing.response.clone(),
+            legacy: dns.routing.flat.is_none(),
+        })
+    }
+}
+
+impl EvidenceSink for PolicyEvidence {
+    fn observing(&self) -> bool {
+        self.legacy && flow_observation::current().is_some()
+    }
+    fn record(&self, e: Evidence<'_>) {
+        use crate::stats::{DnsStatEvent as S, record_dns_event};
+        use honk_config::dns::{DnsCond, DnsRequestAction as Q, DnsResponseAction as R};
+        use honk_matcher::eval::TraceSink;
+        let stat = match e {
+            Evidence::CacheHit => S::CacheHit,
+            Evidence::CacheMiss => S::CacheMiss,
+            Evidence::Stale => S::CacheStale,
+            Evidence::Joined => {
+                source("coalesced", Some("miss"));
+                S::SingleflightAmplificationAvoided
+            }
+            Evidence::Retry => S::SingleflightRetry,
+            Evidence::Overloaded => S::SingleflightRejected,
+            Evidence::Decision {
+                domain,
+                qtype,
+                source,
+                response,
+                tested,
+                selected,
+            } => {
+                let fill = |capture: &mut RuleCapture, rules: &[(usize, &[DnsCond])]| {
+                    for (slot, (&n, &(index, conds))) in tested.iter().zip(rules).enumerate() {
+                        let matched = Some(slot) == selected;
+                        capture.begin_rule(Some(index), conds);
+                        for c in 0..n {
+                            capture.condition(index, c, Some(matched || c + 1 < n));
+                        }
+                        capture.rule_result(index, Some(matched));
+                    }
+                    if selected.is_none() {
+                        capture.begin_rule(None, &[]);
+                        capture.rule_result(0, Some(true));
+                    }
+                };
+                if let Some((leaf, wire)) = response {
+                    let Some(mut cap) = RuleCapture::response(
+                        domain,
+                        qtype,
+                        &honk_dns::wire::extract_ips_from_dns_response(wire),
+                        leaf,
+                    ) else {
+                        return;
+                    };
+                    let rules = self
+                        .response
+                        .rules
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| (i, r.conditions.as_slice()))
+                        .take(tested.len())
+                        .collect::<Vec<_>>();
+                    fill(&mut cap, &rules);
+                    match selected
+                        .map(|i| &self.response.rules[i].action)
+                        .unwrap_or(&self.response.fallback)
+                    {
+                        R::Accept => cap.finish("accept", None),
+                        R::Reject => cap.finish("reject", None),
+                        R::Upstream(n) => cap.finish("upstream", Some(n)),
+                    }
+                } else {
+                    let Some(mut cap) = RuleCapture::request(domain, qtype, source) else {
+                        return;
+                    };
+                    let rules = self
+                        .request
+                        .rules
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| {
+                            !r.conditions
+                                .iter()
+                                .any(|c| matches!(c, DnsCond::Subtag { .. }))
+                        })
+                        .map(|(i, r)| (i, r.conditions.as_slice()))
+                        .take(tested.len())
+                        .collect::<Vec<_>>();
+                    fill(&mut cap, &rules);
+                    match selected
+                        .map(|i| &self.request.rules[rules[i].0].action)
+                        .unwrap_or(&self.request.fallback)
+                    {
+                        Q::AsIs => cap.finish("asis", None),
+                        Q::Reject => cap.finish("reject", None),
+                        Q::Upstream(n) => cap.finish("upstream", Some(n)),
+                    }
+                }
+                return;
+            }
+        };
+        record_dns_event(stat);
+    }
 }
 
 pub(crate) struct RuleCapture {
@@ -565,10 +677,6 @@ fn with_lookup<T>(capture: impl FnOnce(&LookupState) -> T) -> Option<T> {
         .flatten()
 }
 
-pub(crate) fn cache_entry_demanded() -> bool {
-    with_lookup(|_| ()).is_some()
-}
-
 fn authority() -> Option<(FlowObserver, Arc<DnsRecorder>)> {
     let observer = flow_observation::current()?;
     let Some(api) = LOOKUP.try_with(|ctx| ctx.recorder.upgrade()).ok().flatten() else {
@@ -625,21 +733,30 @@ pub(crate) async fn client_scope<F: Future>(
     .await
 }
 
-pub(crate) async fn exchange_scope<F: Future<Output = anyhow::Result<Vec<u8>>>>(
+pub(crate) async fn exchange_scope<P, F>(
     raw: &[u8],
     upstream_name: &str,
-    future: std::pin::Pin<&mut F>,
-) -> anyhow::Result<Vec<u8>> {
+    future: F,
+) -> Result<honk_dns::executor::ExchangeReply<P>, ExchangeError>
+where
+    F: Future<Output = Result<honk_dns::executor::ExchangeReply<P>, ExchangeError>>,
+{
     let query = crate::observe::DnsTelemetry::new(raw, IngressProfile::Internal, false);
-    let Some(guard) = LookupGuard::start(&query, DnsRequestMeta::EMPTY) else {
+    let Some(mut guard) = LookupGuard::start(&query, DnsRequestMeta::EMPTY) else {
         return future.await;
     };
-    observed_exchange(raw, guard, async {
-        source("upstream", Some("bypass"));
-        upstream(upstream_name);
-        future.await
-    })
-    .await
+    let result = guard
+        .scope(async {
+            source("upstream", Some("bypass"));
+            upstream(upstream_name);
+            future.await
+        })
+        .await;
+    match &result {
+        Ok(reply) => finish_exchange(raw, &mut guard, Ok(&reply.wire)),
+        Err(error) => finish_exchange(raw, &mut guard, Err(&anyhow::Error::new(error.clone()))),
+    }
+    result
 }
 
 pub(crate) async fn transport_exchange_scope<F: Future<Output = anyhow::Result<Vec<u8>>>>(
@@ -647,7 +764,7 @@ pub(crate) async fn transport_exchange_scope<F: Future<Output = anyhow::Result<V
     future: std::pin::Pin<&mut F>,
 ) -> anyhow::Result<Vec<u8>> {
     let query = crate::observe::DnsTelemetry::new(raw, IngressProfile::Internal, false);
-    let Some(guard) = LookupGuard::start(&query, DnsRequestMeta::EMPTY) else {
+    let Some(mut guard) = LookupGuard::start(&query, DnsRequestMeta::EMPTY) else {
         return future.await;
     };
     {
@@ -661,17 +778,13 @@ pub(crate) async fn transport_exchange_scope<F: Future<Output = anyhow::Result<V
             data.carrier_transport = parent.carrier_transport;
         });
     }
-    observed_exchange(raw, guard, future).await
+    let result = guard.scope(future).await;
+    finish_exchange(raw, &mut guard, result.as_deref());
+    result
 }
 
-async fn observed_exchange<F: Future<Output = anyhow::Result<Vec<u8>>>>(
-    raw: &[u8],
-    mut guard: LookupGuard,
-    future: F,
-) -> anyhow::Result<Vec<u8>> {
-    let future = std::pin::pin!(future);
-    let result = guard.scope(future).await;
-    match &result {
+fn finish_exchange(raw: &[u8], guard: &mut LookupGuard, result: Result<&[u8], &anyhow::Error>) {
+    match result {
         Ok(wire) => {
             // A UDP wire response may validly require fallback before final-answer admission.
             let ingress = if guard.state.data.lock().upstream_transport == Some("udp") {
@@ -689,10 +802,10 @@ async fn observed_exchange<F: Future<Output = anyhow::Result<Vec<u8>>>>(
                 other_profile.context.as_ref().ok()
             };
             if let Some(query) = request
-                && crate::dns::response::ResponseTemplate::check(query, wire).is_ok()
+                && honk_dns::response::ResponseTemplate::check(query, wire).is_ok()
             {
                 let ips: Vec<_> =
-                    crate::dns::wire::extract_ips_with_ttl_bounded(wire, MAX_ADDRESSES + 1)
+                    honk_dns::wire::extract_ips_with_ttl_bounded(wire, MAX_ADDRESSES + 1)
                         .into_iter()
                         .map(|(ip, _)| ip)
                         .collect();
@@ -717,7 +830,6 @@ async fn observed_exchange<F: Future<Output = anyhow::Result<Vec<u8>>>>(
             );
         }
     }
-    result
 }
 
 pub(crate) fn route_upstream(
@@ -920,7 +1032,7 @@ pub(crate) fn outbound_evidence(
     })
 }
 
-struct OutboundGuard {
+pub(crate) struct OutboundGuard {
     observer: FlowObserver,
     api: Arc<DnsRecorder>,
     attempt_id: Uuid,
@@ -974,13 +1086,24 @@ impl Drop for OutboundGuard {
 }
 
 pub(crate) async fn outbound_scope<T, F: Future<Output = anyhow::Result<T>>>(
+    pending: &mut Option<Box<OutboundGuard>>,
     attempt: Option<&super::record::OutboundAttempt>,
     future: std::pin::Pin<&mut F>,
 ) -> anyhow::Result<T> {
-    let Some(mut guard) = attempt.and_then(OutboundGuard::start) else {
+    let Some(mut guard) = pending
+        .take()
+        .or_else(|| attempt.and_then(OutboundGuard::start).map(Box::new))
+    else {
         return future.await;
     };
     let result = guard.observer.scope(future).await;
+    if result
+        .as_ref()
+        .is_err_and(|e| e.is::<crate::dns::transport::ProtocolRetry>())
+    {
+        *pending = Some(guard);
+        return result;
+    }
     let was_cancelled = result.as_ref().err().is_some_and(cancelled);
     guard.finish(
         if result.is_ok() {

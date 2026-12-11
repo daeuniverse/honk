@@ -25,7 +25,7 @@ pub(crate) fn test_pending_event(mut pending: DnsAuditQuery) -> serde_json::Valu
 }
 
 fn query() -> Vec<u8> {
-    crate::dns::forwarder::build_dns_query("audit.example", 1)
+    honk_dns::wire::build_dns_query("audit.example", 1)
 }
 
 fn entry(response: Vec<u8>) -> Entry {
@@ -157,7 +157,7 @@ fn fixed_json_frames_preserve_events_with_and_without_cee() {
         positive[6..8].copy_from_slice(&1u16.to_be_bytes());
         positive.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 8]);
         for response in [
-            Some(crate::dns::response::build_dns_refused(&query())),
+            Some(honk_dns::response::build_dns_refused(&query())),
             Some(positive),
             None,
         ] {
@@ -189,7 +189,7 @@ fn udp_truncation_flag_reflects_the_client_response() {
 
 #[test]
 fn readable_message_identifies_responses_and_cancellation() {
-    let mut input = entry(crate::dns::response::build_dns_refused(&query()));
+    let mut input = entry(honk_dns::response::build_dns_refused(&query()));
     let value = encode(&input, "instance:1").unwrap();
     assert_eq!(
         value["message"],
@@ -271,7 +271,7 @@ fn response_admission_failure_discards_whole_event_without_false_cancellation() 
     let held = Arc::clone(&audit.admission.bytes)
         .try_acquire_many_owned(remaining as u32)
         .unwrap();
-    pending.finish(&crate::dns::response::build_dns_refused(&query()), None);
+    pending.finish(&honk_dns::response::build_dns_refused(&query()), None);
     assert!(receiver.try_recv().is_err());
     assert_eq!(audit.admission.counters.dropped.load(Ordering::Relaxed), 1);
     drop(held);
@@ -280,7 +280,7 @@ fn response_admission_failure_discards_whole_event_without_false_cancellation() 
 
 #[test]
 fn oversized_unknown_rr_round_trips_without_clipping() {
-    let query = crate::dns::forwarder::build_dns_query("large.example", 65000);
+    let query = honk_dns::wire::build_dns_query("large.example", 65000);
     let mut response = query.clone();
     response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
     response[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -348,7 +348,7 @@ fn configured_identity_is_only_in_rfc_header() {
         ..Default::default()
     };
     let identity = Identity::from_config(&global);
-    let input = entry(crate::dns::response::build_dns_refused(&query()));
+    let input = entry(honk_dns::response::build_dns_refused(&query()));
     let value = encode(&input, "instance:1").unwrap();
     assert!(value.get("hostname").is_none());
     assert!(value.get("app_name").is_none());
@@ -405,7 +405,7 @@ fn whole_event_limit_includes_header_and_utf8_framing_counts_bytes() {
 
 #[test]
 fn compressed_aaaa_answers_expand_beyond_eight_kib_in_one_frame() {
-    let query = crate::dns::forwarder::build_dns_query("audit.example", 28);
+    let query = honk_dns::wire::build_dns_query("audit.example", 28);
     let mut response = query.clone();
     response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
     response[6..8].copy_from_slice(&100u16.to_be_bytes());

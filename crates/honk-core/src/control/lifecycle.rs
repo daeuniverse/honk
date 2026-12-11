@@ -1052,7 +1052,7 @@ mod policy_capability_tests {
         config.global.preconnect_node_count = 0;
         config.global.udp_warm_node_count = 0;
         let admission = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut plane = ControlPlane::new(
+        let mut plane = ControlPlane::new_with_dns(
             config.clone(),
             Box::new(crate::ebpf::userspace::UserspaceBackend::new(
                 Arc::clone(&admission),
@@ -1062,7 +1062,6 @@ mod policy_capability_tests {
             )),
             Router::new(&[], "direct")?,
             Arc::new(ProxyRegistry::default_resolver()?),
-            DnsResolver::new(&config.dns)?,
             crate::control::tests::support::test_dns_forwarder(),
         )?;
         assert!(plane.tc_kernel.is_none());

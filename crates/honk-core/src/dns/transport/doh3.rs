@@ -89,6 +89,7 @@ impl Doh3Client {
             raw_query,
             feedback.map(super::AttemptFeedback::Admitted),
             None,
+            None,
         )
         .await
     }
@@ -98,6 +99,7 @@ impl Doh3Client {
         raw_query: &[u8],
         feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
+        retry: Option<bool>,
     ) -> anyhow::Result<Vec<u8>> {
         super::retry::exchange_with_route_retry(
             "DoH3",
@@ -113,6 +115,7 @@ impl Doh3Client {
             },
             feedback,
             route,
+            retry,
         )
         .await
     }
@@ -287,10 +290,10 @@ pub(super) mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use crate::dns::forwarder::build_dns_query;
     use crate::dns::transport::tests_proto::{
         ProxiedQuicFixture, insecure_quic_config, proxied_quic_fixture, quic_server_endpoint,
     };
+    use honk_dns::wire::build_dns_query;
 
     #[tokio::test]
     async fn direct_doh3_retries_failed_session_with_one_socket_credit() {
@@ -511,11 +514,10 @@ pub(super) mod tests {
 #[cfg(test)]
 mod cancel_tests {
     use super::*;
-    use crate::dns::{
-        endpoint::DnsEndpoint,
-        forwarder::build_dns_query,
-        transport::tests_proto::{insecure_quic_config, quic_server_endpoint},
-    };
+    use crate::dns::endpoint::DnsEndpoint;
+    use crate::dns::transport::tests_proto::insecure_quic_config;
+    use crate::dns::transport::tests_proto::quic_server_endpoint;
+    use honk_dns::wire::build_dns_query;
     #[tokio::test]
     async fn dns_timeout_stops_only_the_request_with_h3_request_cancelled() {
         tokio::time::timeout(Duration::from_secs(4), async {

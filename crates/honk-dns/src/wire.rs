@@ -53,7 +53,12 @@ pub fn extract_ips_with_ttl(response: &[u8]) -> Vec<(IpAddr, u32)> {
 
 pub fn extract_ips_with_ttl_bounded(response: &[u8], limit: usize) -> Vec<(IpAddr, u32)> {
     let mut out = Vec::new();
-    if response.len() < 12 || crate::response::is_truncated(response) {
+    // Error replies can carry address records; those bytes are never usable addresses.
+    if response.len() < 12
+        || crate::response::is_truncated(response)
+        || response[3] & 15 != 0
+        || (response[10..12] != [0, 0] && crate::response::response_rcode(response) != Ok(0))
+    {
         return out;
     }
     let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;

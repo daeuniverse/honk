@@ -132,6 +132,7 @@ pub(crate) fn rebase_subscription_nodes(
 
 struct Candidate<'a> {
     _serial: &'a tokio::sync::MutexGuard<'a, ()>,
+    prefixes: Arc<crate::dns::runtime::Prefixes>,
     config: Config,
     diagnostics: DiagnosticUpdate,
     authorizations: Option<&'a mut SubscriptionAuthorizations>,
@@ -154,7 +155,7 @@ struct Prepared<'a> {
     next: Arc<PublishedGeneration>,
     current: Arc<PublishedGeneration>,
     runtime: Arc<DnsRuntime>,
-    cache: Arc<crate::dns::cache::DnsCacheService>,
+    cache: Arc<honk_dns::cache::DnsCacheService>,
     old_projection: Arc<RoutingProjectionSnapshot>,
     routing_changed: bool,
     marked_direct_changed: bool,
@@ -201,25 +202,29 @@ impl ControlPlane {
         &'a self,
         serial: tokio::sync::MutexGuard<'a, ()>,
         candidate: &mut Config,
-        discover: impl AsyncFnOnce(&mut honk_config::dns::DnsConfig),
-    ) -> Option<tokio::sync::MutexGuard<'a, ()>> {
-        let mode = candidate.dns.client_subnet_mode().ok()?;
-        if !matches!(mode, Some(honk_config::dns::DnsClientSubnet::Auto { .. })) {
+        discover: impl AsyncFnOnce(
+            &mut honk_config::dns::DnsConfig,
+        ) -> Arc<crate::dns::runtime::Prefixes>,
+    ) -> Option<(
+        tokio::sync::MutexGuard<'a, ()>,
+        Arc<crate::dns::runtime::Prefixes>,
+    )> {
+        let targets = crate::dns::ecs_probe::targets(&candidate.dns);
+        if targets.is_empty() {
             candidate.dns.resolved_client_subnet = candidate.dns.effective_client_subnet().ok()?;
-            return Some(serial);
+            return Some((serial, Arc::default()));
         }
         let snapshot = self.published.load();
         candidate.dns.resolved_client_subnet = snapshot.config.dns.resolved_client_subnet;
         if effective_config_unchanged(&snapshot.config, candidate) {
-            return Some(serial);
+            return Some((serial, self.dns_controller.resources().prefixes.clone()));
         }
         drop(serial);
-        discover(&mut candidate.dns).await;
+        let prefixes = discover(&mut candidate.dns).await;
         let serial = self.reload_lock.lock().await;
-        // The snapshot includes provider rebase inputs even for same-generation source updates.
         (Arc::ptr_eq(&snapshot, &self.published.load())
-            && candidate.dns.client_subnet_mode().ok() == Some(mode))
-        .then_some(serial)
+            && targets == crate::dns::ecs_probe::targets(&candidate.dns))
+        .then_some((serial, prefixes))
     }
 
     /// Atomically publish a rebuilt router, config, group manager, outbound
@@ -234,7 +239,7 @@ impl ControlPlane {
         drain: &DrainTracker,
     ) -> ReloadOutcome {
         let serial = self.reload_lock.lock().await;
-        let Some(_reload) = self
+        let Some((_reload, prefixes)) = self
             .resolve_ecs(
                 serial,
                 &mut new_config,
@@ -246,7 +251,14 @@ impl ControlPlane {
         };
         let update = DiagnosticUpdate::Replace(diagnostics);
         match self
-            .apply_resolved_runtime_config_locked(&_reload, new_config, drain, update, None, None)
+            .apply_resolved_runtime_config_locked(
+                &_reload,
+                (new_config, prefixes),
+                drain,
+                update,
+                None,
+                None,
+            )
             .await
         {
             Ok(applied) => applied,
@@ -281,7 +293,7 @@ impl ControlPlane {
         }
         let current = self.published.load();
         let retained_providers = rebase_subscription_nodes(&current.config, &mut new_config);
-        let Some(_reload) = self
+        let Some((_reload, prefixes)) = self
             .resolve_ecs(
                 serial,
                 &mut new_config,
@@ -302,7 +314,7 @@ impl ControlPlane {
             .collect();
         self.apply_resolved_runtime_config_locked(
             &_reload,
-            new_config,
+            (new_config, prefixes),
             drain,
             DiagnosticUpdate::Rebase {
                 static_diagnostics: diagnostics,
@@ -345,7 +357,7 @@ impl ControlPlane {
     pub(in crate::control) async fn apply_resolved_runtime_config_locked(
         &self,
         serial: &tokio::sync::MutexGuard<'_, ()>,
-        new_config: Config,
+        (new_config, prefixes): (Config, Arc<crate::dns::runtime::Prefixes>),
         drain: &DrainTracker,
         diagnostic_update: DiagnosticUpdate,
         authorizations: Option<&mut SubscriptionAuthorizations>,
@@ -357,6 +369,7 @@ impl ControlPlane {
             .map(crate::observe::Observation::begin_reload);
         let candidate = Candidate {
             _serial: serial,
+            prefixes,
             config: new_config,
             diagnostics: diagnostic_update,
             authorizations,
@@ -449,6 +462,7 @@ impl<'a> Candidate<'a> {
     ) -> Result<Prepared<'a>, EarlyExit> {
         let Self {
             mut config,
+            prefixes,
             diagnostics,
             authorizations,
             sources,
@@ -541,7 +555,6 @@ impl<'a> Candidate<'a> {
         // Equality covers the private chain binding as well as the public node ID.
         let old_plan = Arc::clone(&plane.active_routing_plan.read().plan);
         if config != *active.as_ref() || !udp_recovery_unchanged {
-            crate::validate_runtime_dns(&config.dns, || DiagnosticSources::new(None).root())?;
             match &diagnostics {
                 DiagnosticUpdate::Rebase { .. } => {
                     config = config.assemble(honk_config::parser::resolve_group_filters)?;
@@ -568,8 +581,7 @@ impl<'a> Candidate<'a> {
             .native
             .as_ref()
             .map(|native| native.catalog.prepare(&config));
-        let forwarder = plane.dns_controller.forwarder();
-        let dns_router = forwarder.routing_snapshot();
+        let resources = plane.dns_controller.resources();
         let supplied_geo = sources.and_then(|sources| sources.geo_sources.as_ref());
         if config_unchanged
             && udp_recovery_unchanged
@@ -577,7 +589,7 @@ impl<'a> Candidate<'a> {
             && plane.is_datapath_healthy()
         {
             let traffic_geo = &router.geo().requirements;
-            let dns_geo = &dns_router.geo().requirements;
+            let dns_geo = &resources.geo.requirements;
             let probed = std::cell::OnceCell::new();
             let geo_probe = supplied_geo.unwrap_or_else(|| {
                 probed.get_or_init(|| GeoSourceSet::probe_union(traffic_geo, dns_geo))
@@ -585,7 +597,7 @@ impl<'a> Candidate<'a> {
             let traffic_fingerprint = geo_probe.fingerprint_for(traffic_geo);
             let dns_fingerprint = geo_probe.fingerprint_for(dns_geo);
             let hosts_fingerprint =
-                match crate::dns::forwarder::HostsSourceSet::probe_fingerprint(&config.dns) {
+                match crate::dns::hosts::HostsSourceSet::probe_fingerprint(&config.dns) {
                     Ok(fingerprint) => fingerprint,
                     Err(error) => {
                         warn!(%error, "Failed to fingerprint DNS hosts snapshot");
@@ -594,10 +606,9 @@ impl<'a> Candidate<'a> {
                 };
             if Arc::ptr_eq(&plane.published.load().config, active)
                 && router.geo().fingerprint == traffic_fingerprint
-                && dns_router.geo().fingerprint == dns_fingerprint
-                && forwarder.policy_id().is_some_and(|policy| {
-                    policy.matches_artifacts(&hosts_fingerprint, &dns_fingerprint)
-                })
+                && resources.geo.fingerprint == dns_fingerprint
+                && resources.hosts_digest == hosts_fingerprint
+                && *resources.prefixes == *prefixes
                 && !plane.active_routing_plan.read().rebind_requires_commit()
             {
                 if !plane.can_accept_reload(acceptance.as_ref()) {
@@ -722,17 +733,12 @@ impl<'a> Candidate<'a> {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let traffic_geo = GeoRequirements::for_traffic(&config.routing.rules);
-        let dns_geo = crate::dns::routing::DnsRouter::geo_requirements(&config.dns);
+        let dns_geo = GeoRequirements::for_dns(&config.dns);
         let loaded = std::cell::OnceCell::new();
         let geo_sources = supplied_geo.unwrap_or_else(|| {
             loaded.get_or_init(|| GeoSourceSet::load(&traffic_geo.union(&dns_geo)))
         });
         let traffic_fingerprint = geo_sources.fingerprint_for(&traffic_geo);
-        let dns_fingerprint = geo_sources.fingerprint_for(&dns_geo);
-        let (hosts_sources, candidate_dns_policy) =
-            super::dns::load_hosts_and_policy(&config, &dns_fingerprint)
-                .ok_or_else(reject_build)?;
-
         let reuse_routing_state = group_slots_reusable
             && routing_state_reusable(active, &config)
             && router.geo().fingerprint == traffic_fingerprint;
@@ -778,36 +784,22 @@ impl<'a> Candidate<'a> {
             }
         };
         groups.bind_transport_quality(&registry);
-        let dns_router = super::dns::reuse_or_build_dns_router(
-            active,
-            &config,
-            dns_router,
-            dns_fingerprint,
-            geo_sources,
-            &mut shared,
-        )
-        .ok_or_else(reject_build)?;
-        let hosts_snapshot =
-            super::dns::reuse_or_parse_hosts(hosts_sources, forwarder.hosts_snapshot())
-                .ok_or_else(reject_build)?;
-        let (new_forwarder, new_upstream_pool) = match plane
-            .build_dns_forwarder(
+        let next_dns = plane
+            .prepare_dns(
                 &config,
+                active,
+                &resources,
                 Arc::clone(&next_router),
                 Arc::clone(&groups),
                 Arc::clone(&registry),
-                candidate_dns_policy,
-                dns_router,
-                hosts_snapshot,
+                geo_sources,
+                &mut shared,
+                prefixes,
             )
-            .await
-        {
-            Ok(runtime) => runtime,
-            Err(e) => {
-                warn!("Failed to build DNS forwarder: {}", e);
-                return Err(reject_build());
-            }
-        };
+            .map_err(|error| {
+                warn!(%error,"Failed to prepare DNS generation");
+                reject_build()
+            })?;
 
         let plan = if reuse_routing_state {
             Arc::clone(&old_plan)
@@ -837,11 +829,12 @@ impl<'a> Candidate<'a> {
             generation.get(),
             Arc::clone(&next_router),
         ));
-        let cache = new_forwarder.cache_service().await;
+        let cache = next_dns.cache.clone();
+        let new_upstream_pool = next_dns.pool.clone();
         let runtime = DnsRuntime::with_bootstrap(
             DnsRuntimeParts {
                 generation,
-                forwarder: new_forwarder,
+                resources: next_dns,
                 routing_projection: projection_snapshot,
                 outbound_runtime: Some(Arc::clone(&registry)),
                 transport: new_upstream_pool,
@@ -988,7 +981,7 @@ impl<'a> Fenced<'a> {
         };
         let provider = plane.dns_controller.runtime_provider();
         let bootstrap = p.runtime.bootstrap;
-        let policy = p.runtime.forwarder().policy_id();
+        let policy = Some(p.runtime.resources().pipeline.policy);
         let publication = provider.prepare_publication(p.runtime);
         next.runtime_registry.activate_background_dial_admission();
         let (wake, index) = install_health(&p.reused);

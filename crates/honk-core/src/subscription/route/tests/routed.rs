@@ -135,13 +135,13 @@ async fn accept_prefix_request(listener: &TcpListener, exit: SocketAddr) -> toki
 
 #[tokio::test]
 async fn dns_and_downloads_share_current_prefix_failures_without_double_charging_retries() {
-    use crate::dns::forwarder::{DnsUpstreamPool, build_dns_query};
-    use crate::dns::routing::DnsRouter;
+    use crate::dns::fixtures::TestExchange;
     use crate::dns::upstream_pool::UpstreamPool;
     use crate::test_support::{socks5_chain, socks5_relay};
-    use honk_config::dns::{DnsRouting, DnsUpstream};
+    use honk_config::dns::DnsUpstream;
     use honk_config::group::GroupPolicy;
     use honk_config::types::DnsProtocol;
+    use honk_dns::wire::build_dns_query;
     use honk_outbound::alive::AliveDialerSet;
     use honk_outbound::runtime::OutboundRuntimeRegistry;
 
@@ -230,7 +230,6 @@ async fn dns_and_downloads_share_current_prefix_failures_without_double_charging
                 tls_server_name: None,
                 outbound: Some("control".into()),
             }],
-            Arc::new(DnsRouter::new(&DnsRouting::default()).unwrap()),
             Some(registry),
             config.nodes.clone(),
             config.groups.clone(),

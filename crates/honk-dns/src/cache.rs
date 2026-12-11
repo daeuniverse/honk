@@ -68,7 +68,7 @@ impl Hash for CacheKey {
 }
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
-pub struct PublicationEpoch(u64);
+pub struct PublicationEpoch(u64, bool);
 
 #[derive(Debug, Clone)]
 pub struct CachedEntry {
@@ -168,6 +168,7 @@ pub struct DnsCacheService {
     shards: Vec<Mutex<CacheShard>>,
     publication: Mutex<Publication>,
     pub flights: SingleFlight,
+    nonce: u64,
 }
 
 impl DnsCacheService {
@@ -193,11 +194,13 @@ impl DnsCacheService {
                 revision: 0,
             }),
             flights: Default::default(),
+            nonce: RandomState::new().hash_one(0u64),
         }
     }
 
     pub fn epoch(&self) -> PublicationEpoch {
-        PublicationEpoch(self.publication.lock().epoch)
+        let state = self.publication.lock();
+        PublicationEpoch(state.epoch, state.closed_by.is_none())
     }
 
     pub fn set_positive_publication(&self, sink: Option<Box<dyn PositivePublication>>) {
@@ -261,7 +264,7 @@ impl DnsCacheService {
         self.commit(epoch, k, positive_revision, write, true, committed)
     }
 
-    fn commit(
+    pub(crate) fn commit(
         &self,
         epoch: PublicationEpoch,
         k: &CacheKey,
@@ -271,7 +274,30 @@ impl DnsCacheService {
         committed: impl FnOnce(u64),
     ) -> Option<u64> {
         let mut state = self.publication.lock();
+        self.commit_locked(
+            &mut state,
+            epoch,
+            k,
+            positive_revision,
+            write,
+            live,
+            committed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_locked(
+        &self,
+        state: &mut Publication,
+        epoch: PublicationEpoch,
+        k: &CacheKey,
+        positive_revision: Option<u64>,
+        write: CacheWrite,
+        live: bool,
+        committed: impl FnOnce(u64),
+    ) -> Option<u64> {
         if state.closed_by.is_some()
+            || !epoch.1
             || state.epoch != epoch.0
             || state.policy != Some(k.identity.policy)
         {
@@ -350,11 +376,70 @@ impl DnsCacheService {
     }
 
     pub fn restore_row(&self, epoch: PublicationEpoch, k: &CacheKey, answer: FlightAnswer) -> bool {
-        answer.fresh.expires_at > Instant::now()
-            && answer.template.identity() == k.identity.canonical_wire()
-            && self
-                .commit(epoch, k, None, CacheWrite::Positive(answer), false, |_| {})
-                .is_some()
+        self.restore_if_current(epoch, k.identity.policy(), || Some((k.clone(), answer)))
+            == Some(true)
+    }
+
+    /// A replaced publication stops the scan before the caller decodes another SQLite row.
+    pub fn restore_if_current(
+        &self,
+        epoch: PublicationEpoch,
+        policy: PolicyId,
+        decode: impl FnOnce() -> Option<(CacheKey, FlightAnswer)>,
+    ) -> Option<bool> {
+        let mut state = self.publication.lock();
+        if state.closed_by.is_some()
+            || !epoch.1
+            || state.epoch != epoch.0
+            || state.policy != Some(policy)
+        {
+            return None;
+        }
+        Some(decode().is_some_and(|(key, answer)| {
+            answer.fresh.expires_at > Instant::now()
+                && answer.template.identity() == key.identity.canonical_wire()
+                && self
+                    .commit_locked(
+                        &mut state,
+                        epoch,
+                        &key,
+                        None,
+                        CacheWrite::Positive(answer),
+                        false,
+                        |_| {},
+                    )
+                    .is_some()
+        }))
+    }
+
+    pub fn entry_id(&self, revision: u64) -> String {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(self.nonce.to_be_bytes());
+        digest.update(revision.to_be_bytes());
+        let mut id = String::with_capacity(64);
+        for byte in digest.finalize() {
+            use std::fmt::Write as _;
+            write!(id, "{byte:02x}").unwrap();
+        }
+        id
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().lru.cap().get()).sum()
+    }
+
+    pub fn visit_slots<E>(
+        &self,
+        mut visit: impl FnMut(&CacheKey, &Slot) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let _fence = self.publication.lock();
+        for shard in &self.shards {
+            for (key, slot) in &shard.lock().lru {
+                visit(key, slot)?;
+            }
+        }
+        Ok(())
     }
 
     /// Freeze matching rows in one publication interval; pagination over the returned snapshot is independent of future writes.
@@ -388,19 +473,27 @@ impl DnsCacheService {
         mut matches: impl FnMut(&CacheKey) -> bool,
         enqueue: impl FnOnce(PublicationEpoch),
     ) -> PublicationEpoch {
+        self.invalidate_slots(|key, _| matches(key), enqueue)
+    }
+
+    pub fn invalidate_slots(
+        &self,
+        mut matches: impl FnMut(&CacheKey, &Slot) -> bool,
+        enqueue: impl FnOnce(PublicationEpoch),
+    ) -> PublicationEpoch {
         let mut s = self.publication.lock();
         s.epoch = s
             .epoch
             .checked_add(1)
             .expect("DNS publication epoch exhausted");
-        let epoch = PublicationEpoch(s.epoch);
+        let epoch = PublicationEpoch(s.epoch, true);
         s.closed_by = Some(epoch);
         for shard in &self.shards {
             let mut shard = shard.lock();
             let keys = shard
                 .lru
                 .iter()
-                .filter(|(k, _)| matches(k))
+                .filter(|(k, slot)| matches(k, slot))
                 .map(|(k, _)| k.clone())
                 .collect::<Vec<_>>();
             for k in keys {

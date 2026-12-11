@@ -1,7 +1,5 @@
 use super::*;
-use crate::dns::outcome::{
-    DnsOutcome, EffectiveExpiry, OutcomeParts, OutcomeStatus, Provenance, ResponseClass,
-};
+use honk_dns::executor::DnsOutcome;
 
 fn capture() -> (DnsAudit, mpsc::Receiver<Entry>) {
     let (sender, receiver) = mpsc::channel(QUEUE_LEN);
@@ -22,24 +20,22 @@ fn begin(audit: &DnsAudit) -> DnsAuditQuery {
         .unwrap()
 }
 
-fn outcome(provenance: Provenance, final_upstream: Option<&str>) -> DnsOutcome {
-    let response = crate::dns::response::build_dns_refused(&query());
-    DnsOutcome::new(OutcomeParts {
-        status: OutcomeStatus::Accepted,
-        response_class: ResponseClass::Nodata,
-        provenance,
+fn outcome(source: honk_dns::executor::Source, leaf: Option<&str>) -> DnsOutcome {
+    let wire = query();
+    let q = honk_dns::query::QueryContext::parse_with_profile(&wire, IngressProfile::Tcp).unwrap();
+    let rendered = honk_dns::response::build_dns_refused(&wire);
+    let answer = crate::dns::fixtures::answer(&q, rendered.clone(), leaf);
+    DnsOutcome {
+        request_source: Default::default(),
         domain: "audit.example".into(),
         qtype: 1,
-        answer_ips: Vec::new(),
-        expiry: EffectiveExpiry::do_not_cache(),
-        logical_upstream: Some("initial".into()),
-        final_upstream: final_upstream.map(Into::into),
-        requery_history: vec!["initial".into(), "intermediate".into(), "final".into()],
-        reusable: response.clone().into(),
-        rendered: response,
-        template: None,
-        policy_id: None,
-    })
+        projection: answer.projection.clone(),
+        view: answer.winning_view,
+        answer,
+        rendered,
+        source,
+        refresh: None,
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -48,7 +44,7 @@ async fn processing_duration_is_monotonic_fractional_and_frozen_before_queuing()
     let mut pending = begin(&audit);
     pending.request.as_mut().unwrap().started = SystemTime::now() + Duration::from_secs(3600);
     tokio::time::advance(Duration::from_micros(429_064)).await;
-    pending.finish(&crate::dns::response::build_dns_refused(&query()), None);
+    pending.finish(&honk_dns::response::build_dns_refused(&query()), None);
     tokio::time::advance(Duration::from_secs(60)).await;
     let input = receiver.try_recv().unwrap();
     assert!(input.completed < input.request.started);
@@ -77,15 +73,27 @@ async fn cancellation_keeps_elapsed_processing_time_without_an_upstream() {
 fn upstream_uses_only_the_final_name_and_cache_overrides_retained_metadata() {
     let (audit, mut receiver) = capture();
     for (provenance, final_name, expected) in [
-        (Provenance::Upstream, Some("final"), json!("final")),
-        (Provenance::Cache, None, json!("cache")),
-        (Provenance::Cache, Some("old-upstream"), json!("cache")),
-        (Provenance::Stale, Some("failed-upstream"), json!("cache")),
-        (Provenance::Fresh, None, json!(null)),
-        (Provenance::Upstream, None, json!(null)),
+        (
+            honk_dns::executor::Source::Upstream,
+            Some("final"),
+            json!("final"),
+        ),
+        (honk_dns::executor::Source::Cache, None, json!("cache")),
+        (
+            honk_dns::executor::Source::Cache,
+            Some("old-upstream"),
+            json!("cache"),
+        ),
+        (
+            honk_dns::executor::Source::Stale,
+            Some("failed-upstream"),
+            json!("cache"),
+        ),
+        (honk_dns::executor::Source::Local, None, json!(null)),
+        (honk_dns::executor::Source::Upstream, None, json!(null)),
     ] {
         let result = outcome(provenance, final_name);
-        begin(&audit).finish(result.rendered(), Some(&result));
+        begin(&audit).finish(&result.rendered, Some(&result));
         let input = receiver.try_recv().unwrap();
         assert_eq!(encode(&input, "instance:1").unwrap()["upstream"], expected);
     }
@@ -94,23 +102,23 @@ fn upstream_uses_only_the_final_name_and_cache_overrides_retained_metadata() {
 #[test]
 fn upstream_bytes_share_response_admission_and_release_their_permits() {
     let (audit, mut receiver) = capture();
-    let result = outcome(Provenance::Upstream, Some("final"));
+    let result = outcome(honk_dns::executor::Source::Upstream, Some("final"));
     let pending = begin(&audit);
     let available = audit.admission.bytes.available_permits();
     let held = Arc::clone(&audit.admission.bytes)
-        .try_acquire_many_owned((available - result.rendered().len()) as u32)
+        .try_acquire_many_owned((available - result.rendered.len()) as u32)
         .unwrap();
-    pending.finish(result.rendered(), Some(&result));
+    pending.finish(&result.rendered, Some(&result));
     assert!(receiver.try_recv().is_err());
     assert_eq!(audit.admission.counters.dropped.load(Ordering::Relaxed), 1);
     drop(held);
     assert_eq!(audit.admission.bytes.available_permits(), QUEUE_BYTES);
 
-    begin(&audit).finish(result.rendered(), Some(&result));
+    begin(&audit).finish(&result.rendered, Some(&result));
     let input = receiver.try_recv().unwrap();
     assert_eq!(
         audit.admission.bytes.available_permits(),
-        QUEUE_BYTES - query().len() - size_of::<Entry>() - result.rendered().len() - "final".len()
+        QUEUE_BYTES - query().len() - size_of::<Entry>() - result.rendered.len() - "final".len()
     );
     drop(input);
     assert_eq!(audit.admission.bytes.available_permits(), QUEUE_BYTES);
@@ -118,7 +126,7 @@ fn upstream_bytes_share_response_admission_and_release_their_permits() {
 
 #[test]
 fn default_event_adds_only_duration_and_upstream_to_the_existing_contract() {
-    let input = entry(crate::dns::response::build_dns_refused(&query()));
+    let input = entry(honk_dns::response::build_dns_refused(&query()));
     let mut value = encode(&input, "instance:1").unwrap();
     assert_eq!(
         value.as_object_mut().unwrap().remove("duration_ms"),

@@ -2,8 +2,8 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::Criterion;
-use honk_core::dns::forwarder::build_dns_query;
 use honk_core::dns::transport::exchange_length_prefixed;
+use honk_dns::wire::build_dns_query;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 

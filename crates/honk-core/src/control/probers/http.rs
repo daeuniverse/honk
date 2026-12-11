@@ -370,7 +370,8 @@ impl RouteHttpProber for ProxyHttpProber {
             if !current() {
                 return Ok(None);
             }
-            use crate::dns::forwarder::{UdpProbeSend, udp_dns_probe_exchange};
+            use crate::dns::probe::UdpProbeSend;
+            use crate::dns::probe::udp_dns_probe_exchange;
             let send = UdpProbeSend::recovery(dial, terminal.id, &current);
             udp_dns_probe_exchange(transport.as_ref(), send).await?;
             Ok::<_, anyhow::Error>(Some(()))

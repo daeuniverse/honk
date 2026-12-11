@@ -2,35 +2,35 @@ use std::time::{Duration, Instant};
 
 use super::super::DnsServiceBackend;
 use super::{
-    DnsService, FamilyResponses, NameResolutionError, OperationToken, claimed_upstream,
-    normalize_domain, resolve_alias, resolve_bootstrap, resolve_claimed,
+    DnsService, FamilyResponses, NameResolutionError, OperationToken, normalize_domain,
+    resolve_alias, resolve_bootstrap,
 };
-use crate::dns::forwarder::NodeHostAlias;
-use crate::dns::{
-    forwarder::{DnsForwardError, DnsForwarder, ResolveMode, ResolveOptions, build_dns_query},
-    outcome::DnsOutcome,
-    query::{DnsRequestMeta, DnsRequestOrigin, IngressProfile},
-};
+use crate::dns::DnsResources;
 use honk_config::dns::DnsStrategy;
+use honk_dns::{
+    executor::{CacheAccess, DnsOutcome, ExchangeError},
+    hosts::NodeHostAlias,
+    outcome::RouteSource,
+    query::{DnsRequestMeta, DnsRequestOrigin, IngressProfile},
+    wire::build_dns_query,
+};
 use honk_outbound::bootstrap::BootstrapResolver;
 use std::{net::IpAddr, sync::Arc};
 
 pub(crate) struct PinnedNameResolver {
     service: DnsService,
     runtime: Option<crate::dns::runtime::RuntimeLease>,
-    pub(crate) forwarder: Arc<DnsForwarder>,
+    pub(crate) resources: Arc<DnsResources>,
     bootstrap: Option<BootstrapResolver>,
 }
 
 impl PinnedNameResolver {
     async fn resolve_pinned_alias(&self, alias: NodeHostAlias) -> anyhow::Result<Vec<IpAddr>> {
         resolve_alias(
-            &self.forwarder,
+            &self.resources,
             alias,
             self.bootstrap,
-            async |target, upstream| {
-                resolve_claimed(&self.service, &self.forwarder, target, upstream).await
-            },
+            async |target, upstream| self.resources.resolve_claimed(target, upstream).await,
         )
         .await
     }
@@ -40,7 +40,7 @@ impl PinnedNameResolver {
         domain: &str,
         mut addresses: Vec<IpAddr>,
     ) -> anyhow::Result<Vec<IpAddr>> {
-        addresses.retain(|ip| match self.forwarder.strategy {
+        addresses.retain(|ip| match self.resources.strategy {
             DnsStrategy::Ipv4Only => ip.is_ipv4(),
             DnsStrategy::Ipv6Only => ip.is_ipv6(),
             _ => true,
@@ -56,8 +56,8 @@ impl PinnedNameResolver {
 
     async fn resolve_unclaimed(&self, domain: &str) -> anyhow::Result<Vec<IpAddr>> {
         let mut responses = FamilyResponses {
-            ipv4_eligible: self.forwarder.strategy != DnsStrategy::Ipv6Only,
-            ipv6_eligible: self.forwarder.strategy != DnsStrategy::Ipv4Only,
+            ipv4_eligible: self.resources.strategy != DnsStrategy::Ipv6Only,
+            ipv6_eligible: self.resources.strategy != DnsStrategy::Ipv4Only,
             ipv4: None,
             ipv6: None,
         };
@@ -75,10 +75,12 @@ impl PinnedNameResolver {
             .any(Result::is_ok);
         let mut addresses = Vec::new();
         for outcome in responses.ipv4.into_iter().chain(responses.ipv6).flatten() {
-            addresses.extend_from_slice(outcome.answer_ips());
+            addresses.extend(honk_dns::wire::extract_ips_from_dns_response(
+                &outcome.rendered,
+            ));
         }
         if !answered {
-            let addresses = match self.forwarder.node_host_alias(domain)? {
+            let addresses = match self.resources.node_host_alias(domain)? {
                 Some(alias) => self.resolve_pinned_alias(alias).await?,
                 None => resolve_bootstrap(self.bootstrap, domain).await?,
             };
@@ -102,18 +104,16 @@ impl PinnedNameResolver {
         alias_first: bool,
     ) -> anyhow::Result<Vec<IpAddr>> {
         let mut operation = self.service.operation();
-        let claim = || claimed_upstream(&self.forwarder, domain);
+        let claim = || self.resources.claimed(domain);
         // Destinations select before admission; a physical alias selects its own target instead.
         let destination_claim = (!alias_first).then(claim);
-        let lookup = std::pin::pin!(async {
-            if alias_first && let Some(alias) = self.forwarder.node_host_alias(domain)? {
+        let lookup = Box::pin(async {
+            if alias_first && let Some(alias) = self.resources.node_host_alias(domain)? {
                 let addresses = self.resolve_pinned_alias(alias).await?;
                 return self.select_fallback_families(domain, addresses);
             }
             match destination_claim.unwrap_or_else(claim) {
-                Some(upstream) => {
-                    resolve_claimed(&self.service, &self.forwarder, domain, upstream).await
-                }
+                Some(upstream) => self.resources.resolve_claimed(domain, upstream).await,
                 None => self.resolve_unclaimed(domain).await,
             }
         });
@@ -136,17 +136,16 @@ impl PinnedNameResolver {
         }
     }
 
-    async fn resolve_family(
-        &self,
-        domain: &str,
-        qtype: u16,
-    ) -> anyhow::Result<crate::dns::outcome::DnsOutcome> {
+    async fn resolve_family(&self, domain: &str, qtype: u16) -> anyhow::Result<DnsOutcome> {
         let query = build_dns_query(domain, qtype);
-        self.forwarder
-            .resolve_outcome_with_context_and_profile(
-                &query,
+        self.resources
+            .resolve(
+                &crate::observe::DnsTelemetry::new(&query, IngressProfile::Api, false),
                 DnsRequestMeta::EMPTY.with_origin(DnsRequestOrigin::Api),
-                IngressProfile::Api,
+                None,
+                CacheAccess::Normal,
+                false,
+                None,
             )
             .await
             .map_err(Into::into)
@@ -162,25 +161,23 @@ impl DnsService {
             .provider()
             .map(|provider| provider.try_acquire())
             .transpose()?;
-        let forwarder = runtime.as_ref().map_or_else(
-            || self.forwarder(),
-            |runtime| Arc::clone(runtime.runtime().forwarder()),
+        let resources = runtime.as_ref().map_or_else(
+            || self.resources(),
+            |runtime| Arc::clone(runtime.runtime().resources()),
         );
         Ok(PinnedNameResolver {
             service: self.clone(),
             runtime,
-            forwarder,
+            resources,
             bootstrap,
         })
     }
 }
 
-impl DnsForwarder {
-    pub(crate) fn has_configured_upstream(&self, name: &str) -> bool {
-        self.configured_upstreams
-            .iter()
-            .any(|configured| configured == name)
-    }
+#[derive(Default)]
+pub(crate) struct DiagnosticOptions {
+    pub cache: CacheAccess,
+    pub forced_upstream: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -202,7 +199,7 @@ pub(crate) struct DiagnosticAnswer {
     pub(crate) query: Vec<u8>,
     pub(crate) outcome: Result<DnsOutcome, DiagnosticFailure>,
     pub(crate) elapsed: Duration,
-    pub(crate) route: crate::dns::outcome::RouteSource,
+    pub(crate) route: RouteSource,
 }
 
 impl DnsService {
@@ -210,7 +207,7 @@ impl DnsService {
         &self,
         domain: &str,
         types: &[u16],
-        options: &ResolveOptions,
+        options: &DiagnosticOptions,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<DiagnosticAnswer>, DiagnosticError> {
         let mut operation = self.operation();
@@ -228,7 +225,7 @@ impl DnsService {
                         Some(&lease),
                         std::pin::pin!(run(
                             &mut operation,
-                            lease.runtime().forwarder(),
+                            lease.runtime().resources(),
                             domain,
                             types,
                             options,
@@ -238,13 +235,13 @@ impl DnsService {
                     .await
                     .map_err(|_| DiagnosticError::Unavailable)?
             }
-            DnsServiceBackend::Standalone(forwarder) => self
+            DnsServiceBackend::Standalone(resources) => self
                 .observer
                 .run(
                     None,
                     std::pin::pin!(run(
                         &mut operation,
-                        forwarder,
+                        resources,
                         domain,
                         types,
                         options,
@@ -259,16 +256,16 @@ impl DnsService {
 
 async fn run(
     operation: &mut OperationToken,
-    forwarder: &DnsForwarder,
+    resources: &DnsResources,
     domain: &str,
     types: &[u16],
-    options: &ResolveOptions,
+    options: &DiagnosticOptions,
     deadline: tokio::time::Instant,
 ) -> Result<Vec<DiagnosticAnswer>, DiagnosticError> {
     if options
         .forced_upstream
         .as_ref()
-        .is_some_and(|name| !forwarder.has_configured_upstream(name.as_str()))
+        .is_some_and(|name| !resources.pool.contains_upstream(name))
     {
         return Err(DiagnosticError::UnknownUpstream);
     }
@@ -278,17 +275,18 @@ async fn run(
             for &qtype in types {
                 let query = build_dns_query(domain.trim_end_matches('.'), qtype);
                 let started = Instant::now();
-                let mut route = crate::dns::outcome::RouteSource::Default;
+                let mut route = RouteSource::Default;
                 let outcome = if tokio::time::Instant::now() >= deadline {
                     Err(DiagnosticFailure::Timeout)
                 } else {
                     match tokio::time::timeout_at(
                         deadline,
-                        forwarder.resolve_inner(
+                        resources.resolve(
                             &crate::observe::DnsTelemetry::new(&query, IngressProfile::Api, false),
                             DnsRequestMeta::EMPTY.with_origin(DnsRequestOrigin::Api),
-                            options,
-                            ResolveMode::Strict,
+                            options.forced_upstream.as_deref(),
+                            options.cache,
+                            false,
                             Some(&mut route),
                         ),
                     )
@@ -296,13 +294,11 @@ async fn run(
                     {
                         Err(_) => Err(DiagnosticFailure::Timeout),
                         Ok(Ok(outcome)) => Ok(outcome),
-                        Ok(Err(error)) => {
-                            Err(if matches!(error.unshared(), DnsForwardError::Overloaded) {
-                                DiagnosticFailure::Refused
-                            } else {
-                                DiagnosticFailure::Error
-                            })
-                        }
+                        Ok(Err(error)) => Err(if matches!(error, ExchangeError::Overloaded) {
+                            DiagnosticFailure::Refused
+                        } else {
+                            DiagnosticFailure::Error
+                        }),
                     }
                 };
                 results.push(DiagnosticAnswer {
@@ -316,4 +312,54 @@ async fn run(
         })
         .await
         .map_err(|_| DiagnosticError::Unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn forced_diagnostic_bypass_records_the_actual_leaf_and_query() {
+        struct Answer;
+        #[async_trait::async_trait]
+        impl crate::dns::fixtures::WireFixture for Answer {
+            async fn answer(&self, name: &str, wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+                assert_eq!(name, "default");
+                let q = honk_dns::query::QueryContext::parse(wire)?;
+                Ok(honk_dns::response::make_address_response(
+                    wire,
+                    &q,
+                    &[std::net::IpAddr::from([192, 0, 2, 9])],
+                    60,
+                ))
+            }
+        }
+        let mut config = honk_config::dns::DnsConfig::default();
+        config.routing.request.fallback = honk_config::dns::DnsRequestAction::Reject;
+        let service =
+            DnsService::standalone(crate::dns::fixtures::scripted(config, Arc::new(Answer)));
+        let start = Instant::now();
+        let rows = service
+            .diagnostic(
+                "forced.test",
+                &[1],
+                &DiagnosticOptions {
+                    forced_upstream: Some("default".into()),
+                    cache: CacheAccess::Bypass,
+                },
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        let row = rows.into_iter().next().unwrap();
+        assert_eq!(row.route, RouteSource::Forced);
+        assert!(row.elapsed <= start.elapsed());
+        assert_eq!(row.query, build_dns_query("forced.test", 1));
+        let outcome = row.outcome.unwrap();
+        assert_eq!(outcome.final_upstream(), Some("default"));
+        assert_eq!(
+            honk_dns::wire::extract_ips_from_dns_response(&outcome.rendered),
+            [std::net::IpAddr::from([192, 0, 2, 9])]
+        );
+        assert!(service.cache().snapshot(|_, _| true, 1).is_empty());
+    }
 }

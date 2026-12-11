@@ -36,7 +36,7 @@ async fn native_log_records_one_client_completion_not_internal_resolution() {
         source.to_string()
     );
     assert_eq!(
-        crate::dns::response::presentation::answers::status(&log[log.len() - 1].response),
+        honk_dns::response::presentation::answers::status(&log[log.len() - 1].response),
         "NOERROR"
     );
     assert_eq!(log[log.len() - 1].question.name, "example.com.");
@@ -85,20 +85,20 @@ async fn native_log_keeps_admission_refusal_and_forward_failure() {
     let log = api.view();
     assert_eq!(log.len(), 2);
     assert_eq!(
-        crate::dns::response::presentation::answers::status(&log[log.len() - 1].response),
+        honk_dns::response::presentation::answers::status(&log[log.len() - 1].response),
         "SERVFAIL"
     );
     assert_eq!(
-        crate::dns::response::presentation::answers::status(&log[log.len() - 2].response),
+        honk_dns::response::presentation::answers::status(&log[log.len() - 2].response),
         "REFUSED"
     );
     assert_eq!(
         log[log.len() - 1].route,
-        crate::dns::outcome::RouteSource::Routing
+        honk_dns::outcome::RouteSource::Routing
     );
     assert_eq!(
         log[log.len() - 2].route,
-        crate::dns::outcome::RouteSource::Default
+        honk_dns::outcome::RouteSource::Default
     );
 }
 

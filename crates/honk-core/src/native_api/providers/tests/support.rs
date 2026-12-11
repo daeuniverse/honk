@@ -111,13 +111,12 @@ impl Fixture {
         }
         let (config, mut subscriptions) = timeout(WAIT, preparation).await.unwrap().unwrap();
         let resolver = DnsResolver::new(&config.dns).unwrap();
-        let forwarder = resolver.forwarder();
-        let mut control = ControlPlane::new(
+        let forwarder = resolver.service().resources();
+        let mut control = ControlPlane::new_with_dns(
             config,
             Box::new(MockEbpfBackend::new()),
             Router::new(&[], "direct").unwrap(),
             Arc::new(crate::proxy::ProxyRegistry::default_resolver().unwrap()),
-            resolver,
             forwarder,
         )
         .unwrap();

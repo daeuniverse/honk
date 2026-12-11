@@ -18,38 +18,32 @@ mod restore {
 
     use super::super::codec::{self, DecodeError};
     use super::super::{CounterSet, unix_now};
-    use crate::dns::cache::DnsCacheService;
-    use crate::dns::policy::PolicyId;
     use crate::state::cache::CacheDb;
+    use honk_dns::cache::{DnsCacheService, PublicationEpoch};
+    use honk_dns::ir::CompiledPipeline;
 
     pub(super) fn restore(
         db: &CacheDb,
         cache: &DnsCacheService,
-        publication_epoch: crate::dns::cache::PublicationEpoch,
-        policy: Option<&PolicyId>,
+        publication_epoch: PublicationEpoch,
+        pipeline: &CompiledPipeline,
         counters: &CounterSet,
     ) -> usize {
-        let now = unix_now();
         let mut restored = 0usize;
         let result = db.for_each_dns(|suffix, bytes| {
-            let inserted = cache.restore_row(publication_epoch, policy, || {
-                match codec::decode(suffix, bytes, policy) {
-                    Ok(entry) if entry.expire_at_unix <= now => {
+            let inserted = cache.restore_if_current(publication_epoch, pipeline.policy, || {
+                match codec::decode(suffix, bytes, pipeline, unix_now()) {
+                    Ok(row) => return Some(row),
+                    Err(DecodeError::Stale) => {
                         counters.stale.fetch_add(1, Ordering::Relaxed);
                     }
-                    Ok(entry) => match u32::try_from(entry.expire_at_unix - now) {
-                        Ok(ttl) => return Some((entry.key, entry.response, ttl)),
-                        Err(_) => {
-                            counters.corrupt.fetch_add(1, Ordering::Relaxed);
-                        }
-                    },
                     Err(DecodeError::Version(_)) => {
                         counters.version_mismatch.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(DecodeError::PolicyMismatch) => {
                         counters.policy_mismatch.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(DecodeError::Collision | DecodeError::Corrupt) => {
+                    Err(DecodeError::Corrupt) => {
                         counters.corrupt.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -176,11 +170,10 @@ fn handle_command(
         Command::Restore {
             cache,
             publication_epoch,
-            policy,
+            pipeline,
             ack,
         } => {
-            let restored =
-                restore::restore(db, &cache, publication_epoch, policy.as_ref(), counters);
+            let restored = restore::restore(db, &cache, publication_epoch, &pipeline, counters);
             let _ = ack.send(restored);
         }
         Command::Shutdown { ack } => {
@@ -202,7 +195,7 @@ fn receive_put(
         counters.old_epoch_discarded.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let encoded = codec::encode(&value.key, &value.response, value.expire_at_unix);
+    let encoded = codec::encode(&value);
     if encoded.bytes.len() > MAX_ENTRY_BYTES {
         counters.drop_oversize();
         return;

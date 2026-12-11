@@ -5,9 +5,9 @@
 use super::ConnectionGuard;
 use crate::control::dns_control::{DnsController, DnsDatagramSession};
 use crate::control::drain::DrainTracker;
-use crate::dns::query::{DnsRequestMeta, validate_exact_dns_query};
 use crate::stats::StatsManager;
 use honk_config::dns::DnsBindEndpoint;
+use honk_dns::query::{DnsRequestMeta, validate_exact_dns_query};
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
@@ -34,7 +34,7 @@ fn minimal_dns_error_response(query: &[u8], rcode: u8) -> [u8; 12] {
         response[..2].copy_from_slice(txid);
     }
     response[2..4]
-        .copy_from_slice(&crate::dns::response::dns_error_flags(query, rcode).to_be_bytes());
+        .copy_from_slice(&honk_dns::response::dns_error_flags(query, rcode).to_be_bytes());
     response
 }
 
@@ -492,7 +492,7 @@ async fn run_udp_supervisor(
                         native.as_deref(), crate::observe::vocab::Network::Udp, client_addr, SocketAddr::new(response_source.0, local_addr.port()), None);
                     let observer = observation.observer(|| diagnostics.load().generation, "client_dns");
 
-                    let error_facts = || crate::observe::DnsTelemetry::new(query, crate::dns::query::IngressProfile::Udp { advertised_size: 512 }, observer.is_some() || controller.dns_service().observer.recording());
+                    let error_facts = || crate::observe::DnsTelemetry::new(query, honk_dns::query::IngressProfile::Udp { advertised_size: 512 }, observer.is_some() || controller.dns_service().observer.recording());
                     if drain.should_reject() {
                         let refused = minimal_dns_error_response(query, 5);
                         if let Some(audit) = audit { audit.finish(&refused, None); }
@@ -500,7 +500,7 @@ async fn run_udp_supervisor(
                         let telemetry = error_facts();
                         let operation = observe_bound_error(&observation, observer, &telemetry, client_addr, "draining", operation);
                         let _ = operation.await;
-                        controller.dns_service().observer.observe_client(&telemetry, Some(client_addr), None, &refused, started.elapsed());
+                        controller.dns_service().observer.observe_client(&telemetry, Some(client_addr), (None,Default::default()), &refused, started.elapsed());
                         continue;
                     }
 
@@ -521,7 +521,7 @@ async fn run_udp_supervisor(
                             let telemetry = error_facts();
                             let operation = observe_bound_error(&observation, observer, &telemetry, client_addr, "admission_refused", operation);
                             let _ = operation.await;
-                            controller.dns_service().observer.observe_client(&telemetry, Some(client_addr), None, &refused, started.elapsed());
+                            controller.dns_service().observer.observe_client(&telemetry, Some(client_addr), (None,Default::default()), &refused, started.elapsed());
                             continue;
                         }
                     };
@@ -536,7 +536,7 @@ async fn run_udp_supervisor(
                         if let Ok(Err(error)) = operation.await {
                             debug!(error_kind = ?error.kind(), %client_addr, "standalone UDP DNS FORMERR send failed");
                         }
-                        controller.dns_service().observer.observe_client(&telemetry, Some(client_addr), None, &response, started.elapsed());
+                        controller.dns_service().observer.observe_client(&telemetry, Some(client_addr), (None,Default::default()), &response, started.elapsed());
                         continue;
                     };
                     // All bounded admission is owned before the datagram copy and
@@ -549,7 +549,7 @@ async fn run_udp_supervisor(
                     let child = Box::pin(async move {
                         let _guard = guard;
                         let session = DnsDatagramSession {
-                            data: &query, validated, client: client_addr, metadata: DnsRequestMeta::new(Some(client_addr.ip()), None).with_origin(crate::dns::query::DnsRequestOrigin::Bind), started, audit,
+                            data: &query, validated, client: client_addr, metadata: DnsRequestMeta::new(Some(client_addr.ip()), None).with_origin(honk_dns::query::DnsRequestOrigin::Bind), started, audit,
                         };
                         let operation = session.complete(&child_controller, &admission, &|| false,
                             async |wire| send_bound_udp_response(&child_socket, wire, response_source, client_addr).await,
@@ -641,7 +641,7 @@ async fn observe_bound_error(
     let operation = crate::observe::flows::dns::client_scope(
         query,
         DnsRequestMeta::new(Some(client.ip()), None)
-            .with_origin(crate::dns::query::DnsRequestOrigin::Bind),
+            .with_origin(honk_dns::query::DnsRequestOrigin::Bind),
         operation,
     );
     let result = match observer {

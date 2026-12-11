@@ -19,11 +19,13 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 use tokio_rustls::rustls::{self, ServerConfig};
 
 use crate::dns::endpoint::DnsEndpoint;
-use crate::dns::forwarder::{DnsForwarder, DnsUpstreamPool, build_dns_query, parse_dns_question};
-use crate::dns::routing::DnsRouter;
+use crate::dns::fixtures::TestExchange;
+use honk_dns::wire::build_dns_query;
+use honk_dns::wire::parse_dns_question;
+
+use crate::dns::DnsResolver;
 use crate::dns::transport::{DialContext, ProxyDial, TcpPool};
 use crate::dns::upstream_pool::UpstreamPool;
-use crate::dns::{DnsResolver, cache::DnsCache};
 use crate::proxy::{PacketOutbound, PacketTransport, ProtocolEntry, ProxyStream, TcpOutbound};
 
 mod quic_lifecycle;
@@ -86,17 +88,6 @@ fn make_upstream(name: &str, addr: &str, protocol: DnsProtocol) -> DnsUpstream {
         tls_server_name: None,
         outbound: None,
     }
-}
-
-fn empty_router() -> Arc<DnsRouter> {
-    Arc::new(
-        DnsRouter::new(&honk_config::dns::DnsRouting {
-            rules: vec![],
-            fallback: "default".into(),
-            ..Default::default()
-        })
-        .unwrap(),
-    )
 }
 
 fn ensure_crypto_provider() {
@@ -454,7 +445,6 @@ async fn quic_dns_queries_distinguish_exit_refusals_from_packet_dials() {
         let manager = Arc::new(GroupManager::new(&groups, &nodes));
         let pool = UpstreamPool::new_with_proxy(
             &upstreams,
-            empty_router(),
             Some(proxy.registry),
             nodes,
             Vec::from(groups),
@@ -609,7 +599,6 @@ async fn packet_dns_returns_verified_replies_via_selected_sibling_and_native_col
         let manager = Arc::new(GroupManager::new(&groups, &nodes));
         let pool = UpstreamPool::new_with_proxy(
             &upstreams,
-            empty_router(),
             Some(Arc::new(
                 crate::proxy::ProxyRegistry::default_resolver().unwrap(),
             )),
@@ -723,7 +712,6 @@ async fn packet_dns_configured_chain_scores_only_attributed_setup_failures_hard(
             let generation = Arc::new(OutboundRuntimeRegistry::build(&nodes).unwrap());
             let pool = UpstreamPool::new_with_proxy(
                 &[upstream],
-                empty_router(),
                 Some(Arc::new(
                     crate::proxy::ProxyRegistry::default_resolver().unwrap(),
                 )),
@@ -822,7 +810,6 @@ async fn packet_dns_collapse_scores_exit_refusal_by_selected_member() {
         });
         let pool = UpstreamPool::new_with_proxy(
             &upstreams,
-            empty_router(),
             Some(Arc::new(
                 crate::proxy::ProxyRegistry::default_resolver().unwrap(),
             )),
@@ -927,7 +914,7 @@ async fn udp_and_tcp_via_upstream_pool() {
         make_upstream("u", &udp_addr.to_string(), DnsProtocol::Udp),
         make_upstream("t", &tcp_addr.to_string(), DnsProtocol::Tcp),
     ];
-    let pool = UpstreamPool::new(&ups, empty_router()).unwrap();
+    let pool = UpstreamPool::new(&ups).unwrap();
     let q = build_dns_query("example.com", 1);
 
     let ru = pool.query("u", &q).await.unwrap();
@@ -1136,12 +1123,14 @@ async fn forwarder_cache_hit_all_protocols_udp() {
         &addr.to_string(),
         DnsProtocol::Udp,
     )];
-    let pool = Arc::new(UpstreamPool::new(&ups, empty_router()).unwrap());
-    let cache = Arc::new(tokio::sync::Mutex::new(DnsCache::new(100)));
-    let fw = DnsForwarder::new(pool, cache, empty_router());
+    let pool = Arc::new(UpstreamPool::new(&ups).unwrap());
+    let fw = {
+        let dns = honk_config::dns::DnsConfig::default();
+        crate::dns::fixtures::bound(dns, pool)
+    };
     let q = build_dns_query("example.com", 1);
-    let r1 = fw.resolve(&q).await.unwrap();
-    let r2 = fw.resolve(&q).await.unwrap();
+    let r1 = crate::dns::fixtures::run(&fw, &q).await.unwrap().rendered;
+    let r2 = crate::dns::fixtures::run(&fw, &q).await.unwrap().rendered;
     assert_eq!(r1.len(), r2.len());
     // Second resolve must be cache hit → only one upstream query.
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1225,13 +1214,12 @@ fn encrypted_endpoint_defaults() {
 #[tokio::test]
 #[ignore = "live network: Google DoH"]
 async fn live_google_doh_request_path() {
-    use crate::dns::cache::DnsCache;
-    use crate::dns::forwarder::{DnsForwarder, build_dns_query, extract_answer_ips};
-    use crate::dns::routing::DnsRouter;
+    use honk_dns::wire::build_dns_query;
+    use honk_dns::wire::extract_ips_from_dns_response;
+
     use crate::dns::upstream_pool::UpstreamPool;
     use honk_config::dns::{DnsRequestAction, DnsRequestRouting, DnsRouting, DnsUpstream};
     use std::time::Instant;
-    use tokio::sync::Mutex;
 
     eprintln!("\n=== Google DoH live request path ===");
 
@@ -1275,26 +1263,28 @@ async fn live_google_doh_request_path() {
         tls_server_name: None,
         outbound: None,
     };
-    let router = Arc::new(
-        DnsRouter::new(&DnsRouting {
+    let router = Arc::new(honk_config::dns::DnsConfig {
+        routing: honk_config::dns::DnsRouting::clone(&DnsRouting {
             request: DnsRequestRouting {
                 rules: vec![],
                 fallback: DnsRequestAction::Upstream("google".into()),
             },
             fallback: "google".into(),
             ..Default::default()
-        })
-        .unwrap(),
-    );
+        }),
+        ..Default::default()
+    });
     let pool = Arc::new(
-        UpstreamPool::new(&[upstream], router.clone())
+        UpstreamPool::new(&[upstream])
             .unwrap()
             .with_timeouts(Duration::from_secs(5), Duration::from_secs(10)),
     );
-    let cache = Arc::new(Mutex::new(DnsCache::new(64)));
-    let forwarder = DnsForwarder::new(pool.clone(), cache.clone(), router)
-        .with_strategy(honk_config::dns::DnsStrategy::Both)
-        .with_cache_ttl(0); // keep answer TTL for inspection
+    let forwarder = {
+        let mut dns = (*(router)).clone();
+        dns.strategy = honk_config::dns::DnsStrategy::Both;
+        dns.cache.ttl = 0;
+        crate::dns::fixtures::bound(dns, pool.clone())
+    }; // keep answer TTL for inspection
 
     // 4) First query — full cold path: bootstrap (cached by OS) + TCP + TLS + H2 + POST
     let query = build_dns_query("example.com", 1);
@@ -1304,7 +1294,7 @@ async fn live_google_doh_request_path() {
         .await
         .expect("pool DoH query #1");
     let d1 = t2.elapsed();
-    let ips1 = extract_answer_ips(&resp1);
+    let ips1 = extract_ips_from_dns_response(&resp1);
     eprintln!(
         "[3] cold UpstreamPool.query  bytes={} ips={:?}  ({:?})",
         resp1.len(),
@@ -1324,7 +1314,7 @@ async fn live_google_doh_request_path() {
     eprintln!(
         "[4] warm UpstreamPool.query  bytes={} ips={:?}  ({:?})  reuse_ratio={:.1}x",
         resp2.len(),
-        extract_answer_ips(&resp2),
+        extract_ips_from_dns_response(&resp2),
         d2,
         d1.as_secs_f64() / d2.as_secs_f64().max(1e-6)
     );
@@ -1332,27 +1322,27 @@ async fn live_google_doh_request_path() {
 
     // 6) Full forwarder path (request route → upstream → response accept → cache)
     let t4 = Instant::now();
-    let f1 = forwarder
-        .resolve(&build_dns_query("cloudflare.com", 1))
+    let f1 = crate::dns::fixtures::run(&forwarder, &build_dns_query("cloudflare.com", 1))
         .await
-        .expect("forwarder resolve #1");
+        .expect("forwarder resolve #1")
+        .rendered;
     let fd1 = t4.elapsed();
-    let fips = extract_answer_ips(&f1);
+    let fips = extract_ips_from_dns_response(&f1);
     eprintln!("[5] forwarder.resolve (miss)  ips={:?}  ({:?})", fips, fd1);
     assert!(!fips.is_empty());
 
     let t5 = Instant::now();
-    let f2 = forwarder
-        .resolve(&build_dns_query("cloudflare.com", 1))
+    let f2 = crate::dns::fixtures::run(&forwarder, &build_dns_query("cloudflare.com", 1))
         .await
-        .expect("forwarder resolve #2 cache hit");
+        .expect("forwarder resolve #2 cache hit")
+        .rendered;
     let fd2 = t5.elapsed();
     eprintln!(
         "[6] forwarder.resolve (hit)   ips={:?}  ({:?})",
-        extract_answer_ips(&f2),
+        extract_ips_from_dns_response(&f2),
         fd2
     );
-    assert_eq!(extract_answer_ips(&f2), fips);
+    assert_eq!(extract_ips_from_dns_response(&f2), fips);
     assert!(fd2 < Duration::from_millis(50), "cache hit should be µs–ms");
 
     eprintln!("=== path OK ===\n");

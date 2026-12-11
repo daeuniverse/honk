@@ -7,9 +7,25 @@ use std::time::Duration;
 use honk_ebpf_common::DomainRouting;
 use honk_outbound::alive::IpVersion;
 
-use crate::dns::outcome::ProjectionSource;
 use crate::ebpf::DomainProjectionSink;
 use crate::routing::Router;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectionSource {
+    #[default]
+    Fresh,
+    CacheEntry(u64),
+    SharedFlight,
+}
+
+impl ProjectionSource {
+    pub(crate) const fn cache_revision(self) -> Option<u64> {
+        match self {
+            Self::CacheEntry(revision) => Some(revision),
+            Self::Fresh | Self::SharedFlight => None,
+        }
+    }
+}
 
 mod lifecycle {
     use std::sync::Arc;

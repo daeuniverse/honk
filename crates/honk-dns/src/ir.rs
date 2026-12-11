@@ -171,6 +171,180 @@ impl CompiledPipeline {
         self.names.get(name).map(|l| l.id)
     }
 
+    pub fn resolve_label(&self, id: u16) -> Option<&Arc<str>> {
+        self.plans.get(usize::from(id)).map(|plan| &plan.label)
+    }
+
+    pub fn can_restore_leaf(&self, id: u16, asis: bool, leaf: &str) -> bool {
+        let Some(plan) = self.plans.get(usize::from(id)) else {
+            return false;
+        };
+        if plan.uses_asis != asis {
+            return false;
+        }
+        fn reachable(p: &CompiledPipeline, plan: &Plan, name: &str) -> bool {
+            let in_table = |i: &usize| {
+                let t = &p.tables[*i];
+                t.rules
+                    .iter()
+                    .map(|r| r.1)
+                    .chain(t.fallback)
+                    .any(|l| reachable(p, &p.plans[l.id as usize], name))
+            };
+            match &plan.spec.action {
+                Action::Named(n) if n == name => true,
+                Action::Asis if name == "asis" => true,
+                Action::Group { children, .. }
+                    if children
+                        .iter()
+                        .any(|l| reachable(p, &p.plans[l.id as usize], name)) =>
+                {
+                    true
+                }
+                _ => plan.spec.responses.iter().any(in_table),
+            }
+        }
+        reachable(self, plan, leaf)
+            || self.legacy_response.is_some_and(|i| {
+                let t = &self.tables[i];
+                t.rules
+                    .iter()
+                    .map(|r| r.1)
+                    .chain(t.fallback)
+                    .any(|l| reachable(self, &self.plans[l.id as usize], leaf))
+            })
+    }
+
+    pub fn has_node_host_policy(&self) -> bool {
+        !self.node_host.rules.is_empty() || self.node_host.fallback.is_some()
+    }
+
+    pub fn claims_node_host(&self, domain: &str, tags: Option<&[String]>) -> bool {
+        if self.node_host.fallback.is_some() {
+            return true;
+        }
+        [1, 28]
+            .into_iter()
+            .filter(|ty| {
+                !matches!(
+                    (self.strategy, *ty),
+                    (DnsStrategy::Ipv4Only, 28) | (DnsStrategy::Ipv6Only, 1)
+                )
+            })
+            .any(|ty| {
+                let wire = crate::wire::build_dns_query(domain, ty);
+                QueryContext::parse(&wire).is_ok_and(|q| {
+                    self.node_host
+                        .select(
+                            self,
+                            &Facts {
+                                query: &q,
+                                domain,
+                                meta: DnsRequestMeta::EMPTY,
+                                tags,
+                                wire: None,
+                                leaf: None,
+                            },
+                        )
+                        .1
+                        .is_some()
+                })
+            })
+    }
+
+    pub fn geosite_matchers(&self) -> Vec<&Arc<honk_matcher::domain::GeositeMatcher>> {
+        self.request
+            .rules
+            .iter()
+            .chain(self.node_host.rules.iter())
+            .chain(self.tables.iter().flat_map(|t| &t.rules))
+            .flat_map(|(cs, _)| cs)
+            .filter_map(|&i| match &self.conditions[i].1 {
+                Matcher::Name(s) | Matcher::Cname(s) => Some(s),
+                _ => None,
+            })
+            .flat_map(|s| {
+                s.0.iter().filter_map(|m| match m {
+                    honk_matcher::domain::DomainPattern::Geosite(g) => Some(g),
+                    _ => None,
+                })
+            })
+            .collect()
+    }
+
+    pub fn answer_ip_tries(&self) -> Vec<&Arc<BinaryLpmTrie>> {
+        self.conditions
+            .iter()
+            .filter_map(|(_, m)| {
+                if let Matcher::Ip(t) = m {
+                    Some(t)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    pub fn request_action(&self, q: &QueryContext, domain: &str) -> Option<&str> {
+        let id = self.request_id(q, domain)?;
+        self.action_name(id)
+    }
+
+    pub fn legacy_response_action(
+        &self,
+        q: &QueryContext,
+        domain: &str,
+        wire: &[u8],
+        leaf: &str,
+    ) -> Option<&str> {
+        let table = self.legacy_response?;
+        let link = self.tables[table]
+            .select(
+                self,
+                &Facts {
+                    query: q,
+                    domain,
+                    meta: DnsRequestMeta::EMPTY,
+                    tags: None,
+                    wire: Some(wire),
+                    leaf: Some(leaf),
+                },
+            )
+            .1?;
+        self.action_name(link.id)
+    }
+
+    fn action_name(&self, id: u16) -> Option<&str> {
+        match &self.plans[id as usize].spec.action {
+            Action::Named(n) => Some(n),
+            Action::Asis => Some("asis"),
+            Action::Accept => Some("accept"),
+            Action::Reject(_) => Some("reject"),
+            _ => None,
+        }
+    }
+
+    pub fn request_id(&self, q: &QueryContext, domain: &str) -> Option<u16> {
+        self.request
+            .select(
+                self,
+                &Facts {
+                    query: q,
+                    domain,
+                    meta: DnsRequestMeta::EMPTY,
+                    tags: None,
+                    wire: None,
+                    leaf: None,
+                },
+            )
+            .1
+            .map(|l| l.id)
+    }
+
+    pub fn stale_retention(&self) -> u32 {
+        self.cache.policy.map_or(3600, |p| p.stale_retention)
+    }
+
     pub fn default_view(&self) -> WinningView {
         WinningView {
             prefer: match self.strategy {
@@ -182,48 +356,55 @@ impl CompiledPipeline {
         }
     }
 
+    pub(crate) fn tested(&self, conditions: &[usize], ctx: &Facts<'_>) -> (bool, usize) {
+        match conditions.iter().position(|&i| !self.predicate(i, ctx)) {
+            Some(i) => (false, i + 1),
+            None => (true, conditions.len()),
+        }
+    }
+
     pub(crate) fn matches(&self, conditions: &[usize], ctx: &Facts<'_>) -> bool {
-        conditions.iter().all(|&i| {
-            let (not, m) = &self.conditions[i];
-            let wire = ctx.wire.unwrap_or_default();
-            let matched = match m {
-                Matcher::Name(set) => set.matches(ctx.domain),
-                Matcher::Cname(set) => {
-                    !is_truncated(wire) && crate::wire::any_cname(wire, |s| set.matches(s))
-                }
-                Matcher::Qtype(t) => ctx.query.qtype().is_some_and(|v| t.contains(&v.get())),
-                Matcher::Qclass(t) => ctx.query.qclass().is_some_and(|v| t.contains(&v.get())),
-                Matcher::Sip(t) => {
-                    return ctx
-                        .meta
-                        .source_ip()
-                        .is_some_and(|ip| t.matches(&ip) != *not);
-                }
-                Matcher::Subtag(r) => {
-                    return ctx
-                        .tags
-                        .is_some_and(|t| t.iter().any(|s| r.is_match(s)) != *not);
-                }
-                Matcher::Ingress(t) => t.contains(&match ctx.meta.origin() {
-                    DnsRequestOrigin::Internal => Ingress::Internal,
-                    DnsRequestOrigin::Api => Ingress::Api,
-                    DnsRequestOrigin::Transparent => Ingress::Transparent,
-                    DnsRequestOrigin::Bind => Ingress::Bind,
-                }),
-                Matcher::HasResp => ctx.wire.is_some(),
-                Matcher::HasWantedAns => {
-                    ctx.query.qtype().is_some_and(|q| has_answer(wire, q.get()))
-                }
-                Matcher::Rcode(t) => response_rcode(wire).is_ok_and(|c| t.contains(&c)),
-                Matcher::Ip(t) => {
-                    !is_truncated(wire)
-                        && extract_ips_with_ttl(wire)
-                            .iter()
-                            .any(|(ip, _)| t.matches(ip))
-                }
-                Matcher::Upstream(t) => ctx.leaf.is_some_and(|l| t.iter().any(|s| s == l)),
-            };
-            matched != *not
-        })
+        self.tested(conditions, ctx).0
+    }
+
+    fn predicate(&self, i: usize, ctx: &Facts<'_>) -> bool {
+        let (not, m) = &self.conditions[i];
+        let wire = ctx.wire.unwrap_or_default();
+        let matched = match m {
+            Matcher::Name(set) => set.matches(ctx.domain),
+            Matcher::Cname(set) => {
+                !is_truncated(wire) && crate::wire::any_cname(wire, |s| set.matches(s))
+            }
+            Matcher::Qtype(t) => ctx.query.qtype().is_some_and(|v| t.contains(&v.get())),
+            Matcher::Qclass(t) => ctx.query.qclass().is_some_and(|v| t.contains(&v.get())),
+            Matcher::Sip(t) => {
+                return ctx
+                    .meta
+                    .source_ip()
+                    .is_some_and(|ip| t.matches(&ip) != *not);
+            }
+            Matcher::Subtag(r) => {
+                return ctx
+                    .tags
+                    .is_some_and(|t| t.iter().any(|s| r.is_match(s)) != *not);
+            }
+            Matcher::Ingress(t) => t.contains(&match ctx.meta.origin() {
+                DnsRequestOrigin::Internal => Ingress::Internal,
+                DnsRequestOrigin::Api => Ingress::Api,
+                DnsRequestOrigin::Transparent => Ingress::Transparent,
+                DnsRequestOrigin::Bind => Ingress::Bind,
+            }),
+            Matcher::HasResp => ctx.wire.is_some(),
+            Matcher::HasWantedAns => ctx.query.qtype().is_some_and(|q| has_answer(wire, q.get())),
+            Matcher::Rcode(t) => response_rcode(wire).is_ok_and(|c| t.contains(&c)),
+            Matcher::Ip(t) => {
+                !is_truncated(wire)
+                    && extract_ips_with_ttl(wire)
+                        .iter()
+                        .any(|(ip, _)| t.matches(ip))
+            }
+            Matcher::Upstream(t) => ctx.leaf.is_some_and(|l| t.iter().any(|s| s == l)),
+        };
+        matched != *not
     }
 }

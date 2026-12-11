@@ -95,7 +95,7 @@ impl Fixture {
         config.experimental.native_api.allow_anonymous_loopback = true;
         configure(&mut config, peer.local_addr()?);
         let traffic_geo = crate::routing::GeoRequirements::for_traffic(&config.routing.rules);
-        let dns_geo = crate::dns::routing::DnsRouter::geo_requirements(&config.dns);
+        let dns_geo = crate::routing::GeoRequirements::for_dns(&config.dns);
         let sources = crate::routing::GeoSourceSet::load_captured(
             &traffic_geo.union(&dns_geo),
             std::path::Path::new(&config.global.data_dir),
@@ -108,15 +108,10 @@ impl Fixture {
             },
         )?;
         let router = Router::from_config_with_geo_sources(&config.routing, &sources)?;
-        let dns_router = Arc::new(crate::dns::routing::DnsRouter::new_with_geo_sources(
-            &config.dns,
-            &sources,
-        )?);
         let proxy = Arc::new(ProxyRegistry::default_resolver()?);
         let upstream = Arc::new(
             crate::dns::upstream_pool::UpstreamPool::new_with_proxy_and_bootstrap(
                 &config.dns.upstream,
-                dns_router.clone(),
                 Some(proxy.clone()),
                 config.nodes.clone(),
                 config.groups.clone(),
@@ -126,25 +121,14 @@ impl Fixture {
                 config.dns.strategy,
             )?,
         );
-        let hosts = crate::dns::forwarder::HostsSourceSet::load(&config.dns)?.parse()?;
-        let policy = crate::dns::policy::PolicyId::from_config_with_artifacts(
-            &config.dns,
-            &hosts.fingerprint(),
-            &dns_router.geo().fingerprint,
+        let forwarder = crate::dns::DnsResources::build(
+            &config,
+            upstream,
+            &sources,
+            &mut Default::default(),
+            crate::dns::ecs_probe::known_prefixes(&config.dns),
+            None,
         )?;
-        let forwarder = Arc::new(
-            crate::dns::forwarder::DnsForwarder::new(
-                upstream.clone(),
-                Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(
-                    100,
-                ))),
-                dns_router,
-            )
-            .with_configured_upstreams(&config.dns)
-            .with_cache_enabled(config.dns.cache.enabled)
-            .with_policy_id(policy)
-            .with_hosts_snapshot(hosts),
-        );
         let state = config
             .experimental
             .cache_file
@@ -152,13 +136,12 @@ impl Fixture {
             .then(|| crate::state::StateDb::open(std::path::Path::new(&config.global.data_dir)))
             .transpose()?
             .map(Arc::new);
-        let mut plane = ControlPlane::new_with_upstream_pool(
+        let mut plane = ControlPlane::new_with_dns(
             config,
             Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
             router,
             proxy,
             forwarder,
-            upstream,
         )?;
         plane.init_cache_db(state, None).await;
         plane.set_mode_state(Arc::new(parking_lot::RwLock::new(

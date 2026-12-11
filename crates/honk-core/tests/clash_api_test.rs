@@ -7,18 +7,16 @@
 #![cfg(feature = "clash-api")]
 
 use honk_config::Config;
-use honk_config::dns::{DnsConfig, DnsRouting};
+use honk_config::dns::DnsConfig;
 use honk_config::group::GroupPolicy;
 use honk_config::node::{Group, Node};
 use honk_config::types::NodeProtocol;
 use honk_core::clash_api::{self, ClashState};
 use honk_core::connection_tracker::ConnectionEntry;
-use honk_core::dns::cache::DnsCache;
-use honk_core::dns::forwarder::{DnsForwarder, DnsUpstreamPool, build_dns_query};
-use honk_core::dns::routing::DnsRouter;
 use honk_core::mode::ModeState;
 use honk_core::state::StateDb;
 use honk_core::state::cache::CacheDb;
+use honk_dns::wire::build_dns_query;
 use honk_outbound::alive::HealthSignal::ProbeSuccess;
 use honk_outbound::alive::{IpVersion, ProbeDomain};
 use honk_outbound::proxy::ProxyRegistry;
@@ -85,16 +83,6 @@ impl TestApp {
     }
 }
 
-/// Mock DNS upstream pool returning one canned wire response.
-struct StaticUpstream(Vec<u8>);
-
-#[async_trait::async_trait]
-impl DnsUpstreamPool for StaticUpstream {
-    async fn query(&self, _upstream: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
-        Ok(self.0.clone())
-    }
-}
-
 /// A-record response for example.com → `ip` with the given TTL.
 fn a_record_response(ip: [u8; 4], ttl: u32) -> Vec<u8> {
     let ttl = ttl.to_be_bytes();
@@ -119,16 +107,30 @@ fn nxdomain_response() -> Vec<u8> {
     ]
 }
 
-fn test_dns_forwarder(cache: Arc<tokio::sync::Mutex<DnsCache>>, response: Vec<u8>) -> DnsForwarder {
-    let router = Arc::new(
-        DnsRouter::new(&DnsRouting {
-            rules: vec![],
-            fallback: "default".into(),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    DnsForwarder::new(Arc::new(StaticUpstream(response)), cache, router)
+async fn answering_dns(
+    mut dns: DnsConfig,
+    mut response: Vec<u8>,
+) -> (honk_core::dns::DnsService, DnsConfig) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    dns.upstream[0].address = socket.local_addr().unwrap().to_string();
+    dns.upstream[0].protocol = honk_config::types::DnsProtocol::Udp;
+    dns.cache.ttl = 300;
+    tokio::spawn(async move {
+        let mut q = [0; 2048];
+        while let Ok((n, peer)) = socket.recv_from(&mut q).await {
+            if n >= 2 {
+                response[..2].copy_from_slice(&q[..2]);
+                socket.send_to(&response, peer).await.unwrap();
+            }
+        }
+    });
+    (
+        honk_core::dns::DnsResolver::new(&dns)
+            .unwrap()
+            .service()
+            .clone(),
+        dns,
+    )
 }
 
 async fn spawn_app(secret: &str, external_ui: &str) -> TestApp {
@@ -151,12 +153,13 @@ async fn spawn_app_with_diagnostics(
     config.global.nfqueue_enable = false;
     let (log_layer, log_handle) = clash_api::logs::layer();
     let log_dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(log_layer));
-    let dns_cache = Arc::new(tokio::sync::Mutex::new(DnsCache::new(16)));
-    let forwarder = Arc::new(test_dns_forwarder(
-        dns_cache,
+    let (service, dns) = answering_dns(
+        config.dns.clone(),
         a_record_response([93, 184, 216, 34], 300),
-    ));
-    let resolver = honk_core::dns::DnsResolver::new(&config.dns).unwrap();
+    )
+    .await;
+    config.dns = dns;
+    let forwarder = service.resources();
     let traffic_router =
         honk_core::routing::Router::new(&config.routing.rules, &config.routing.default_outbound)
             .unwrap();
@@ -164,12 +167,11 @@ async fn spawn_app_with_diagnostics(
     let mut mock_ebpf = honk_core::ebpf::mock::MockEbpfBackend::new();
     mock_ebpf.datapath_flags_writes = ebpf_datapath_flags_writes.clone();
     let mode_state = Arc::new(parking_lot::RwLock::new(ModeState::new("Rule", "proxy")));
-    let mut control = honk_core::control::ControlPlane::new(
+    let mut control = honk_core::control::ControlPlane::new_with_dns(
         config,
         Box::new(mock_ebpf),
         traffic_router,
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        resolver,
         forwarder,
     )
     .unwrap();
@@ -1910,21 +1912,14 @@ async fn test_cache_flush_endpoints() {
             .query_row("SELECT count(*) FROM dns_answer", [], |row| row.get(0))
             .unwrap()
     };
+    let wire = build_dns_query("example.com", 1);
+    let cache = app.state.dns_service.cache();
     app.state
         .dns_service
-        .cache()
-        .lock()
+        .resolve(&wire, honk_dns::query::IngressProfile::Api)
         .await
-        .put("example.com:1".into(), vec![1, 2, 3], 300);
-    assert!(
-        app.state
-            .dns_service
-            .cache()
-            .lock()
-            .await
-            .get("example.com:1")
-            .is_some()
-    );
+        .unwrap();
+    assert!(!cache.snapshot(|_, _| true, 1).is_empty());
     assert_eq!(persisted(), 1);
 
     let resp = client
@@ -1933,15 +1928,7 @@ async fn test_cache_flush_endpoints() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 204);
-    assert!(
-        app.state
-            .dns_service
-            .cache()
-            .lock()
-            .await
-            .get("example.com:1")
-            .is_none()
-    );
+    assert!(cache.snapshot(|_, _| true, 1).is_empty());
     assert_eq!(persisted(), 0);
     // Clash state is untouched by the DNS flush.
     assert_eq!(db.load_clash_global().as_deref(), Some("node-a"));
@@ -2174,11 +2161,15 @@ async fn test_dns_query_from_cache() {
     let app = spawn_app("", "").await;
     let client = http_client();
 
-    // Pre-seed the shared DNS cache so the forwarder answers from cache.
-    app.state.dns_service.cache().lock().await.put(
-        "example.com:1".into(),
-        a_record_response([93, 184, 216, 34], 300),
-        300,
+    let wire = build_dns_query("example.com", 1);
+    app.state
+        .dns_service
+        .resolve(&wire, honk_dns::query::IngressProfile::Api)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.state.dns_service.cache().snapshot(|_, _| true, 1).len(),
+        1
     );
 
     let body: serde_json::Value = client
@@ -2216,10 +2207,7 @@ async fn test_dns_query_upstream_and_nxdomain() {
     assert_eq!(body["Answer"][0]["data"], "93.184.216.34");
 
     // NXDOMAIN: swap in a forwarder whose upstream returns RCODE 3.
-    let nx_service = honk_core::dns::DnsService::with_forwarder(Arc::new(test_dns_forwarder(
-        app.state.dns_service.cache(),
-        nxdomain_response(),
-    )));
+    let (nx_service, _) = answering_dns(DnsConfig::default(), nxdomain_response()).await;
     let state = Arc::new(ClashState {
         published: app.state.published.clone(),
         stats: app.state.stats.clone(),
@@ -2344,50 +2332,49 @@ async fn test_store_dns_persister_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
     let db = Arc::new(CacheDb::open(Arc::new(StateDb::open(tmp.path()).unwrap())).unwrap());
 
-    let dns_cache = Arc::new(tokio::sync::Mutex::new(DnsCache::new(16)));
-    let dns_config = DnsConfig::default();
-    let forwarder = test_dns_forwarder(dns_cache.clone(), a_record_response([1, 2, 3, 4], 300))
-        .with_policy_from_config(&dns_config)
-        .unwrap();
-    let policy = forwarder.policy_id().expect("effective DNS policy");
+    use honk_dns::query::IngressProfile;
+    let (service, dns) =
+        answering_dns(DnsConfig::default(), a_record_response([1, 2, 3, 4], 300)).await;
     let persister = honk_core::dns::persist::DnsCachePersister::spawn(db.clone());
     assert_eq!(
         persister
-            .restore_cache(&dns_cache, Some(policy.clone()))
+            .restore(service.cache(), service.resources().compiled().clone())
             .await
-            .expect("initial restore"),
+            .unwrap(),
         0
     );
-    dns_cache
-        .lock()
-        .await
-        .set_persister(Some(persister.clone()));
-    let response = forwarder
-        .resolve(&build_dns_query("example.com", 1))
-        .await
-        .expect("initial resolve");
-    assert_eq!(response, a_record_response([1, 2, 3, 4], 300));
-    persister.shutdown().await.expect("persistence shutdown");
+    service
+        .cache()
+        .set_positive_publication(Some(Box::new(persister.clone())));
+    let query = build_dns_query("example.com", 1);
+    assert_eq!(
+        service
+            .resolve(&query, IngressProfile::Internal)
+            .await
+            .unwrap(),
+        a_record_response([1, 2, 3, 4], 300)
+    );
+    persister.shutdown().await.unwrap();
     assert_eq!(persister.counters().written, 1);
-
-    let fresh_cache = Arc::new(tokio::sync::Mutex::new(DnsCache::new(16)));
-    let restart = honk_core::dns::persist::DnsCachePersister::spawn(db.clone());
+    let fresh = honk_core::dns::DnsResolver::new(&dns)
+        .unwrap()
+        .service()
+        .clone();
+    let restart = honk_core::dns::persist::DnsCachePersister::spawn(db);
     assert_eq!(
         restart
-            .restore_cache(&fresh_cache, Some(policy))
+            .restore(fresh.cache(), fresh.resources().compiled().clone())
             .await
-            .expect("restart restore"),
+            .unwrap(),
         1
     );
-
-    let forwarder = test_dns_forwarder(fresh_cache, nxdomain_response())
-        .with_policy_from_config(&dns_config)
-        .unwrap();
-    let resp = forwarder
-        .resolve(&build_dns_query("example.com", 1))
-        .await
-        .unwrap();
-    assert_eq!(resp, a_record_response([1, 2, 3, 4], 300));
+    assert_eq!(
+        fresh
+            .resolve(&query, IngressProfile::Internal)
+            .await
+            .unwrap(),
+        a_record_response([1, 2, 3, 4], 300)
+    );
     restart.shutdown().await.expect("restart shutdown");
 }
 

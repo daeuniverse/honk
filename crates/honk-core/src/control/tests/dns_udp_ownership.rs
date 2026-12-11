@@ -161,12 +161,11 @@ fn fixture(
             },
         );
     }
-    let mut plane = ControlPlane::new(
+    let mut plane = ControlPlane::new_with_dns(
         config,
         Box::new(backend),
         router,
         Arc::new(registry),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         super::support::udp_test_forwarder(),
     )
     .unwrap();
@@ -732,12 +731,11 @@ async fn direct_dns_carrier_pins_packet_mark_not_latest_tuple_handoff() {
             ..Default::default()
         },
     );
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(backend),
         router,
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         super::support::udp_test_forwarder(),
     )
     .unwrap();

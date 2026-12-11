@@ -253,12 +253,11 @@ async fn check_route_recovery(response: Reply, recovered: bool) {
             config.global.dial_mode = "ip".into();
             config.global.nfqueue_enable = false;
             let router = Router::from_config(&config.routing).unwrap();
-            ControlPlane::new(
+            ControlPlane::new_with_dns(
                 config.clone(),
                 Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
                 router,
                 Arc::new(ProxyRegistry::default_resolver().unwrap()),
-                DnsResolver::new(&Default::default()).unwrap(),
                 test_dns_forwarder(),
             )
             .unwrap()

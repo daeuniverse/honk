@@ -70,24 +70,77 @@ where
     prefixes
 }
 
-pub(crate) async fn resolve_client_subnet(config: &mut DnsConfig) {
-    let previous = config.resolved_client_subnet.take();
-    config.resolved_client_subnet = match config.client_subnet_mode() {
-        Ok(Some(DnsClientSubnet::Preset(network))) => Some(network),
-        Ok(Some(DnsClientSubnet::Auto { target })) => discover([target]).await.remove(&target),
-        Ok(None) => None,
-        Err(error) => {
-            warn!(%error, "ignoring invalid DNS client subnet");
-            None
-        }
-    };
-    if let Some(network) = config.resolved_client_subnet {
-        if previous == Some(network) {
-            debug!(client_subnet = %network, "DNS client subnet enabled");
-        } else {
-            info!(client_subnet = %network, "DNS client subnet enabled");
+pub(crate) fn targets(dns: &DnsConfig) -> BTreeSet<Ipv4Addr> {
+    use honk_config::dns::pipeline::{Ecs, RuleTable, StageExpr};
+    fn table(t: &RuleTable, out: &mut BTreeSet<Ipv4Addr>) {
+        for chain in t.rules.iter().map(|r| &r.target).chain(t.fallback.iter()) {
+            stages(chain, out);
         }
     }
+    fn stages(chain: &[StageExpr], out: &mut BTreeSet<Ipv4Addr>) {
+        for stage in chain {
+            match stage {
+                StageExpr::Ecs(Ecs::Auto(ip)) => {
+                    out.insert(*ip);
+                }
+                StageExpr::Fallback(b) | StageExpr::Parallel(b) => {
+                    for branch in &b.branches {
+                        stages(branch, out);
+                    }
+                }
+                StageExpr::Response(t) => table(t, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    if let Ok(Some(DnsClientSubnet::Auto { target })) = dns.client_subnet_mode() {
+        out.insert(target);
+    }
+    for t in dns.routing.flat.iter().chain(dns.node_host.iter()) {
+        table(t, &mut out);
+    }
+    if let Some(r) = &dns.resolver {
+        for (_, chain) in &r.0 {
+            stages(chain, &mut out);
+        }
+    }
+    out
+}
+
+pub(crate) fn known_prefixes(dns: &DnsConfig) -> std::sync::Arc<super::runtime::Prefixes> {
+    let mut map = BTreeMap::new();
+    if let Ok(Some(DnsClientSubnet::Auto { target })) = dns.client_subnet_mode()
+        && let Some(net) = dns.resolved_client_subnet
+    {
+        map.insert(target, net);
+    }
+    std::sync::Arc::new(map)
+}
+
+pub(crate) async fn resolve_client_subnet(
+    dns: &mut DnsConfig,
+) -> std::sync::Arc<super::runtime::Prefixes> {
+    let targets = targets(dns);
+    let prefixes = if targets.is_empty() {
+        BTreeMap::new()
+    } else {
+        discover(targets).await
+    };
+    let previous = dns.resolved_client_subnet;
+    dns.resolved_client_subnet = match dns.client_subnet_mode() {
+        Ok(Some(DnsClientSubnet::Preset(n))) => Some(n),
+        Ok(Some(DnsClientSubnet::Auto { target })) => prefixes.get(&target).copied(),
+        _ => None,
+    };
+    if let Some(n) = dns.resolved_client_subnet {
+        if previous == Some(n) {
+            debug!(client_subnet=%n,"DNS client subnet enabled");
+        } else {
+            info!(client_subnet=%n,"DNS client subnet enabled");
+        }
+    }
+    std::sync::Arc::new(prefixes)
 }
 
 async fn first_public_hop(target: Ipv4Addr) -> io::Result<Option<Ipv4Addr>> {

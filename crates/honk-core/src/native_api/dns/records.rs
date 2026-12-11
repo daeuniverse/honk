@@ -1,5 +1,5 @@
-use crate::dns::query::QueryContext;
-pub(crate) use crate::dns::response::presentation::{
+use honk_dns::query::QueryContext;
+pub(crate) use honk_dns::response::presentation::{
     DnsAnswer, DnsQuestion, ProjectionError,
     answers::{project, status},
     question, record_type,
@@ -8,7 +8,7 @@ pub(crate) use crate::dns::response::presentation::{
 pub(crate) const MAX_JSON_BYTES: usize = 262_144;
 
 pub(crate) fn parse_type(value: &str) -> Option<u16> {
-    crate::dns::response::presentation::RECORD_TYPES
+    honk_dns::response::presentation::RECORD_TYPES
         .iter()
         .find(|(_, name)| *name == value)
         .map(|(code, _)| *code)
@@ -32,7 +32,7 @@ pub(super) fn page_row(
     budget: &mut usize,
     first: bool,
 ) -> Result<Option<Vec<DnsAnswer>>, ProjectionError> {
-    use crate::dns::response::presentation::answers::project_parsed;
+    use honk_dns::response::presentation::answers::project_parsed;
     match project_parsed(query, response, budget) {
         Ok(answers) => Ok(Some(answers)),
         Err(ProjectionError::Budget) if first => {

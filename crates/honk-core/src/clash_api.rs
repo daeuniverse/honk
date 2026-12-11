@@ -1712,10 +1712,10 @@ async fn get_dns_query(
         },
     };
 
-    let query = crate::dns::forwarder::build_dns_query(&name, qtype);
+    let query = honk_dns::wire::build_dns_query(&name, qtype);
     let result = s
         .dns_service
-        .resolve(&query, crate::dns::query::IngressProfile::Api)
+        .resolve(&query, honk_dns::query::IngressProfile::Api)
         .await;
     match result {
         Ok(resp) => Json(doh::response_json(&name, qtype, &resp)).into_response(),

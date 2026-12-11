@@ -1,5 +1,7 @@
 use super::*;
-use crate::dns::{DnsService, forwarder::parse_dns_question, runtime::DnsServiceProvider};
+use crate::dns::DnsService;
+use crate::dns::runtime::DnsServiceProvider;
+use honk_dns::wire::parse_dns_question;
 use honk_outbound::bootstrap::{NodeHostLookup, NodeHostResolver};
 use honk_outbound::proxy::WarmableOutbound as _;
 use sha2::{Digest, Sha256};
@@ -26,8 +28,8 @@ struct ProbeDns {
 }
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for ProbeDns {
-    async fn query(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for ProbeDns {
+    async fn answer(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
         let (name, qtype) = parse_dns_question(query).unwrap();
         let ip = match name.trim_end_matches('.') {
             ENTRY => self.entry,

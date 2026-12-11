@@ -8,11 +8,6 @@ use honk_config::dns::{DnsLegacyRule, DnsRouting};
 use honk_config::node::{Group, GroupPolicy, Node};
 use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
 use honk_core::control::ControlPlane;
-use honk_core::dns::DnsResolver;
-use honk_core::dns::cache::DnsCache;
-use honk_core::dns::forwarder::DnsForwarder;
-use honk_core::dns::routing::DnsRouter;
-use honk_core::dns::upstream_pool::UpstreamPool;
 use honk_core::ebpf::mock::MockEbpfBackend;
 use honk_core::proxy::ProxyRegistry;
 use honk_core::routing::Router;
@@ -113,22 +108,6 @@ impl Fixture {
         let initial_config = config.clone();
         config.routing.rules.push(initial_rule);
 
-        let dns_router =
-            Arc::new(DnsRouter::new_from_dns_config(&config.dns).expect("benchmark DNS router"));
-        let upstream_pool = Arc::new(
-            UpstreamPool::new(&config.dns.upstream, Arc::clone(&dns_router))
-                .expect("benchmark upstream pool"),
-        );
-        let forwarder = Arc::new(
-            DnsForwarder::new(
-                upstream_pool,
-                Arc::new(tokio::sync::Mutex::new(DnsCache::new(1_024))),
-                dns_router,
-            )
-            .with_policy_from_config(&config.dns)
-            .expect("benchmark DNS policy"),
-        );
-
         let backend = MockEbpfBackend::new();
         let flag_writes = {
             let writes = Arc::clone(&backend.datapath_flags_writes);
@@ -154,8 +133,6 @@ impl Fixture {
                 Box::new(backend),
                 initial_router,
                 Arc::new(ProxyRegistry::default_resolver().expect("proxy registry")),
-                DnsResolver::new(&config.dns).expect("DNS resolver"),
-                forwarder,
             )
             .expect("control plane")
         };

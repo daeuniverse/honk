@@ -89,13 +89,42 @@ impl GeoSourceSet {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub(crate) struct GeoRequirements {
     geosite_codes: std::collections::HashSet<String>,
     geoip_codes: std::collections::HashSet<String>,
 }
 
 impl GeoRequirements {
+    pub(crate) fn for_dns(dns: &honk_config::dns::DnsConfig) -> Self {
+        use honk_config::dns::{DnsCond, DnsDomainMatcher};
+        let mut req = Self::default();
+        let mut ips = Self::default();
+        dns.visit_pipeline_geo(|code| req.add_geosite(code), |code| ips.add_geoip(code));
+        req.geoip_codes = ips.geoip_codes;
+        let request = dns.routing.effective_request();
+        for condition in request
+            .rules
+            .iter()
+            .map(|r| &r.conditions)
+            .chain(dns.routing.response.rules.iter().map(|r| &r.conditions))
+            .flatten()
+        {
+            match condition {
+                DnsCond::Qname { matchers, .. } => {
+                    for matcher in matchers {
+                        if let DnsDomainMatcher::Geosite(code) = matcher {
+                            req.add_geosite(code);
+                        }
+                    }
+                }
+                DnsCond::Ip { geoip, .. } => geoip.iter().for_each(|code| req.add_geoip(code)),
+                _ => {}
+            }
+        }
+        req
+    }
+
     pub(crate) fn for_traffic(rules: &[RoutingRule]) -> Self {
         let mut requirements = Self::default();
         for rule in rules {
@@ -1091,20 +1120,20 @@ mod scan_tests {
             }],
             action: honk_config::dns::DnsResponseAction::Reject,
         }];
-        let dns_router =
-            crate::dns::routing::DnsRouter::new_with_geo_sources(&dns, &sources).unwrap();
+        let dns_router = crate::dns::fixtures::compile(&dns, &sources, &mut Default::default());
         assert_eq!(
-            dns_router.select_request("blocked.example", 1),
-            crate::dns::routing::DnsRequestDecision::Reject
+            crate::dns::fixtures::request(&dns_router, "blocked.example", 1),
+            Some("reject")
         );
         assert_eq!(
-            dns_router.select_response(
+            crate::dns::fixtures::response(
+                &dns_router,
                 "allowed.example",
                 1,
                 &["1.2.3.4".parse().unwrap()],
                 "default"
             ),
-            crate::dns::routing::DnsResponseDecision::Reject
+            Some("reject")
         );
     }
 }

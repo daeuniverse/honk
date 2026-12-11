@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
-use super::forwarder::DnsForwarder;
+mod background;
+mod generation;
+pub use generation::DnsResources;
+pub(crate) use generation::Prefixes;
 
 pub(crate) const RETIREMENT_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const MAX_RETIRED_RUNTIMES: usize = 4;
@@ -102,7 +105,7 @@ pub(crate) use super::projection::RoutingProjectionSnapshot;
 
 pub(crate) struct DnsRuntimeParts {
     pub(crate) generation: RuntimeGeneration,
-    pub(crate) forwarder: Arc<DnsForwarder>,
+    pub(crate) resources: Arc<DnsResources>,
     pub(crate) routing_projection: Arc<RoutingProjectionSnapshot>,
     /// Defers reusable-state retirement of the traffic registry until this
     /// generation drains. DNS transports own a separate registry so admitted
@@ -190,8 +193,8 @@ impl DnsRuntime {
         Arc::clone(&self.query_limit).try_acquire_owned()
     }
 
-    pub(crate) fn forwarder(&self) -> &Arc<DnsForwarder> {
-        &self.parts.forwarder
+    pub(crate) fn resources(&self) -> &Arc<DnsResources> {
+        &self.parts.resources
     }
 
     pub(crate) fn routing_projection(&self) -> &Arc<RoutingProjectionSnapshot> {
@@ -202,8 +205,9 @@ impl DnsRuntime {
         self.parts.transport.reap_idle_resources()
     }
 
-    pub(crate) fn cache(&self) -> Arc<tokio::sync::Mutex<super::cache::DnsCache>> {
-        self.parts.forwarder.cache()
+    #[cfg(test)]
+    pub(crate) fn cache(&self) -> Arc<honk_dns::cache::DnsCacheService> {
+        Arc::clone(&self.parts.resources.cache)
     }
 
     fn acquire(runtime: &Arc<Self>) -> RuntimeLease {
@@ -224,7 +228,8 @@ impl DnsRuntime {
 
     fn request_cancellation(&self) {
         self.cancellation_requested.store(true, Ordering::Release);
-        self.parts.forwarder.request_background_shutdown();
+        self.parts.resources.background.request_shutdown();
+        self.parts.resources.prefetch_tasks.request_shutdown();
         if let Some(owner) = std::sync::LazyLock::get(&self.network_tasks) {
             owner.abort();
         }
@@ -280,7 +285,8 @@ impl DnsRuntime {
             return;
         }
         self.request_cancellation();
-        if !self.parts.forwarder.shutdown_background_tasks().await {
+        let refreshed = self.parts.resources.background.shutdown().await;
+        if !self.parts.resources.prefetch_tasks.shutdown().await || !refreshed {
             self.cleanup_failed.store(true, Ordering::Release);
         }
         self.parts.transport.close().await;

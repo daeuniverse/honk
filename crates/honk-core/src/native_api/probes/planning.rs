@@ -626,7 +626,7 @@ impl PinnedNameResolver {
         // Only a hosts alias can give a shared hostname different DNS authority
         // from its lookup as a destination.
         if let Some(ip) = destination_ip
-            && !self.forwarder.has_hosts_aliases()
+            && !self.resources.pipeline.hosts.has_aliases()
         {
             return Ok(Some(ip));
         }
@@ -635,7 +635,7 @@ impl PinnedNameResolver {
             return Ok(Some(ip.to_canonical()));
         }
         if let Some(ip) = destination_ip
-            && !self.forwarder.is_hosts_alias(&domain)
+            && !self.resources.pipeline.hosts.is_alias(&domain)
         {
             return Ok(Some(ip));
         }

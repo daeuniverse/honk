@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
-use crate::dns::outcome::DnsOutcome;
-use crate::dns::query::{DnsQueryFact, IngressProfile};
-use crate::dns::response::presentation::{self, DnsQuestion};
+use honk_dns::executor::DnsOutcome;
+use honk_dns::query::{DnsQueryFact, IngressProfile};
+use honk_dns::response::presentation::{self, DnsQuestion};
 #[cfg(any(test, feature = "native-api"))]
 use std::collections::VecDeque;
 
@@ -41,7 +41,7 @@ trait RetainedRows: Send + Sync {
         question: (DnsQuestion, u16),
         fact: Arc<DnsQueryFact>,
         response: &[u8],
-        outcome: Option<&DnsOutcome>,
+        outcome: (Option<&DnsOutcome>, honk_dns::outcome::RouteSource),
         elapsed: Duration,
         bytes: usize,
     );
@@ -62,7 +62,7 @@ impl DnsRecorder {
         &self,
         query: &DnsTelemetry<'_>,
         source: Option<SocketAddr>,
-        outcome: Option<&DnsOutcome>,
+        outcome: (Option<&DnsOutcome>, honk_dns::outcome::RouteSource),
         response: &[u8],
         elapsed: Duration,
     ) {
@@ -89,8 +89,9 @@ impl DnsRecorder {
         let Some(qtype) = context.qtype().map(|value| value.get()) else {
             return;
         };
-        let cached = outcome.is_some_and(DnsOutcome::is_cached);
+        let cached = outcome.0.is_some_and(DnsOutcome::is_cached);
         let upstream = outcome
+            .0
             .filter(|_| !cached)
             .and_then(DnsOutcome::final_upstream);
         let metadata = upstream.map_or(0, str::len);

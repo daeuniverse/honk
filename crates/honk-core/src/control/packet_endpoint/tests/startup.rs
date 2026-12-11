@@ -1395,7 +1395,7 @@ async fn configured_dns_startup(tun: bool) {
     })
     .await
     .unwrap();
-    let query = crate::dns::forwarder::build_dns_query("packet.example.com", 1);
+    let query = honk_dns::wire::build_dns_query("packet.example.com", 1);
     let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     udp.send_to(&query, address).await.unwrap();
     let mut response = [0; 512];

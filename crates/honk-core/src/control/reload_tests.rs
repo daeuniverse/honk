@@ -1222,12 +1222,11 @@ async fn udp_recovery_targets_require_full_config_admission() -> anyhow::Result<
     initial.ensure_builtin_nodes();
     initial.global.nfqueue_enable = false;
     initial.routing.default_outbound = "g".into();
-    let mut cp = ControlPlane::new(
+    let mut cp = ControlPlane::new_with_dns(
         initial.clone(),
         Box::new(MockEbpfBackend::new()),
         Router::from_config(&initial.routing)?,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&initial.dns)?,
         test_dns_forwarder(),
     )?;
     cp.set_mode_state(Arc::new(parking_lot::RwLock::new(
@@ -1549,12 +1548,11 @@ async fn test_cp_with_nfq(nfqueue: bool) -> ControlPlane {
 }
 
 async fn test_cp_with_backend(backend: MockEbpfBackend, nfqueue: bool) -> ControlPlane {
-    let mut control_plane = ControlPlane::new(
+    let mut control_plane = ControlPlane::new_with_dns(
         Config::default(),
         Box::new(backend),
         Router::new(&[], "direct").unwrap(),
         std::sync::Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         test_dns_forwarder(),
     )
     .unwrap();
@@ -1607,6 +1605,7 @@ async fn ecs_probe_unlocks_reload_and_rejects_stale_snapshot() {
                 .await
                 .accepted()
             );
+            Arc::default()
         })
         .await;
     assert!(guard.is_none(), "late ECS result survived a new generation");
@@ -2665,14 +2664,13 @@ pub(crate) async fn preregistered_packet_plane(config: Config, has_l3_lan: bool)
     );
     backend.set_gateway_auxiliary(has_l3_lan).unwrap();
     let resolver = DnsResolver::new(&config.dns).unwrap();
-    let forwarder = resolver.forwarder();
+    let forwarder = resolver.service().resources();
     let router = Router::from_config(&config.routing).unwrap();
-    let mut cp = ControlPlane::new(
+    let mut cp = ControlPlane::new_with_dns(
         config,
         Box::new(backend),
         router,
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        resolver,
         forwarder,
     )
     .unwrap();
@@ -2878,9 +2876,9 @@ async fn valid_reload_commits() {
     let before_routing_generation = cp.ebpf.read().await.active_routing_slot().unwrap();
     let before_runtime = cp.dns_controller.runtime_provider().current();
     let cache = before_runtime.cache();
-    let before_forwarder = Arc::clone(before_runtime.forwarder());
-    let before_dns_router = before_forwarder.routing_snapshot();
-    let before_upstream_pool = Arc::clone(&before_forwarder.upstream_pool);
+    let before_forwarder = Arc::clone(before_runtime.resources());
+    let before_dns_router = before_forwarder.pipeline.clone();
+    let before_upstream_pool = Arc::clone(&before_forwarder.pool);
     assert_eq!(before_runtime.routing_projection().generation(), 0);
     drop(before_runtime);
 
@@ -2902,18 +2900,15 @@ async fn valid_reload_commits() {
         before_routing_generation,
     );
     let after_runtime = cp.dns_controller.runtime_provider().current();
-    let after_forwarder = Arc::clone(after_runtime.forwarder());
+    let after_forwarder = Arc::clone(after_runtime.resources());
     assert!(Arc::ptr_eq(&after_runtime.cache(), &cache));
     assert_eq!(after_runtime.routing_projection().generation(), 1);
     assert!(!Arc::ptr_eq(&before_forwarder, &after_forwarder));
     assert!(Arc::ptr_eq(
         &before_dns_router,
-        &after_forwarder.routing_snapshot()
+        &after_forwarder.pipeline.clone()
     ));
-    assert!(!Arc::ptr_eq(
-        &before_upstream_pool,
-        &after_forwarder.upstream_pool
-    ));
+    assert!(!Arc::ptr_eq(&before_upstream_pool, &after_forwarder.pool));
 }
 
 #[tokio::test]
@@ -2931,8 +2926,8 @@ async fn identical_effective_reload_retains_runtime_identity_and_writes_nothing(
         .current_generation()
         .get();
     let routing_generation = cp.ebpf.read().await.active_routing_slot().unwrap();
-    let forwarder = cp.dns_controller.forwarder();
-    let cache = forwarder.cache();
+    let forwarder = cp.dns_controller.resources();
+    let cache = forwarder.cache.clone();
     let group_manager = cp.published.load().group_manager.clone();
     let runtime_registry = cp.published.load().runtime_registry.clone();
     let routing_plan = cp.active_routing_plan.read().plan.clone();
@@ -2959,8 +2954,11 @@ async fn identical_effective_reload_retains_runtime_identity_and_writes_nothing(
         routing_generation
     );
     assert!(cp.ebpf.read().await.datapath_flags_write_log().is_empty());
-    assert!(Arc::ptr_eq(&cp.dns_controller.forwarder(), &forwarder));
-    assert!(Arc::ptr_eq(&cp.dns_controller.forwarder().cache(), &cache));
+    assert!(Arc::ptr_eq(&cp.dns_controller.resources(), &forwarder));
+    assert!(Arc::ptr_eq(
+        &cp.dns_controller.resources().cache.clone(),
+        &cache
+    ));
     assert!(Arc::ptr_eq(
         &cp.published.load().group_manager.clone(),
         &group_manager
@@ -3623,11 +3621,10 @@ async fn changed_hosts_file_rebuilds_reload_snapshot() {
             .await
             .accepted()
     );
-    let first_forwarder = cp.dns_controller.forwarder();
-    let first = first_forwarder.hosts_snapshot();
-    let first_hosts = first.hosts().unwrap();
-    let first_policy = first_forwarder.policy_id().unwrap();
-    let cache = first_forwarder.cache();
+    let first_forwarder = cp.dns_controller.resources();
+    let first = first_forwarder.hosts_digest;
+    let first_policy = first_forwarder.pipeline.policy;
+    let cache = first_forwarder.cache.clone();
 
     std::fs::write(&path, "full:reload.invalid 192.0.2.2\n").unwrap();
     assert!(
@@ -3635,13 +3632,16 @@ async fn changed_hosts_file_rebuilds_reload_snapshot() {
             .await
             .accepted()
     );
-    let second_forwarder = cp.dns_controller.forwarder();
-    let second = second_forwarder.hosts_snapshot();
+    let second_forwarder = cp.dns_controller.resources();
+    let second = second_forwarder.hosts_digest;
 
-    assert_ne!(first.fingerprint(), second.fingerprint());
-    assert!(!Arc::ptr_eq(&first_hosts, &second.hosts().unwrap()));
-    assert_ne!(first_policy, second_forwarder.policy_id().unwrap());
-    assert!(Arc::ptr_eq(&cache, &second_forwarder.cache()));
+    assert_ne!(first, second);
+    assert!(!Arc::ptr_eq(
+        &first_forwarder.pipeline,
+        &second_forwarder.pipeline
+    ));
+    assert_ne!(first_policy, second_forwarder.pipeline.policy);
+    assert!(Arc::ptr_eq(&cache, &second_forwarder.cache.clone()));
 }
 
 #[tokio::test]
@@ -3663,22 +3663,21 @@ async fn client_subnet_reload_injects_upstream_query() {
         config.dns.effective_client_subnet().unwrap(),
         Some("198.51.100.0/24".parse().unwrap())
     );
-    let expected_policy = crate::dns::policy::PolicyId::from_config(&config.dns).unwrap();
+    let expected = crate::dns::DnsResources::for_config(&config.dns).unwrap();
     let runtime = cp.dns_controller.runtime_provider().current();
     assert_eq!(
-        runtime
-            .forwarder()
-            .policy_id
-            .as_ref()
-            .unwrap()
-            .canonical_bytes(),
-        expected_policy.canonical_bytes()
+        runtime.resources().pipeline.policy,
+        expected.pipeline.policy
     );
-    let forwarder = Arc::clone(runtime.forwarder());
+    let forwarder = runtime.resources().clone();
     drop(runtime);
 
-    let query = crate::dns::forwarder::build_dns_query("example.com", 1);
-    let resolve = tokio::spawn(async move { forwarder.resolve(&query).await });
+    let query = honk_dns::wire::build_dns_query("example.com", 1);
+    let resolve = tokio::spawn(async move {
+        crate::dns::fixtures::run(&forwarder, &query)
+            .await
+            .map(|o| o.rendered)
+    });
     let mut wire = [0_u8; 512];
     let (length, peer) =
         tokio::time::timeout(Duration::from_secs(1), upstream.recv_from(&mut wire))
@@ -3795,12 +3794,11 @@ async fn repeated_publication_failures_preserve_serving_generation() {
 async fn initial_policy_failure_aborts_controller_construction() {
     let mut backend = MockEbpfBackend::new();
     backend.fail_next_routing_phase(RoutingPushPhase::Root);
-    let result = ControlPlane::new(
+    let result = ControlPlane::new_with_dns(
         Config::default(),
         Box::new(backend),
         Router::new(&[], "direct").unwrap(),
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         test_dns_forwarder(),
     );
     assert!(result.is_err());
@@ -4597,12 +4595,11 @@ async fn reload_retires_only_the_old_warm_generation_and_starts_the_new_one() {
         )
         .with_warmable(warm_handler),
     );
-    let mut cp = ControlPlane::new(
+    let mut cp = ControlPlane::new_with_dns(
         config.clone(),
         Box::new(MockEbpfBackend::new()),
         router,
         Arc::new(proxy_registry),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         test_dns_forwarder(),
     )
     .unwrap();
@@ -4650,11 +4647,12 @@ async fn reload_retires_only_the_old_warm_generation_and_starts_the_new_one() {
     assert!(!old_generation.is_shutdown());
     assert_eq!(cancelled.load(Ordering::SeqCst), 0);
 
-    assert!(
+    config.dns.cache.ttl += 1;
+    assert!(matches!(
         cp.apply_runtime_config(config, Default::default(), &DrainTracker::new())
-            .await
-            .accepted()
-    );
+            .await,
+        ReloadOutcome::Committed { .. }
+    ));
     let new_runtime = tokio::time::timeout(Duration::from_secs(1), started_rx.recv())
         .await
         .expect("new warm must start after reload")
@@ -5090,7 +5088,7 @@ async fn pname_routing_is_reported_only_while_an_applied_rule_uses_pname() {
             let outcome = cp
                 .apply_resolved_runtime_config_locked(
                     &cp.reload_lock.lock().await,
-                    config.clone(),
+                    (config.clone(), Arc::default()),
                     &DrainTracker::new(),
                     crate::config_diagnostics::DiagnosticUpdate::Preserve,
                     None,
@@ -5152,7 +5150,7 @@ async fn quic_probe_is_reported_only_while_an_applied_score_group_needs_it() {
         let outcome = cp
             .apply_resolved_runtime_config_locked(
                 &cp.reload_lock.lock().await,
-                config,
+                (config, Arc::default()),
                 &DrainTracker::new(),
                 crate::config_diagnostics::DiagnosticUpdate::Preserve,
                 None,
@@ -5186,7 +5184,7 @@ async fn score_group_added_by_reload_hot_activates_quic_probe_without_restart() 
     let outcome = cp
         .apply_resolved_runtime_config_locked(
             &cp.reload_lock.lock().await,
-            score_reload_config(1),
+            (score_reload_config(1), Arc::default()),
             &DrainTracker::new(),
             crate::config_diagnostics::DiagnosticUpdate::Preserve,
             None,
@@ -5204,7 +5202,7 @@ async fn score_group_added_by_reload_hot_activates_quic_probe_without_restart() 
     let rejected = cp
         .apply_resolved_runtime_config_locked(
             &cp.reload_lock.lock().await,
-            rejected_cfg,
+            (rejected_cfg, Arc::default()),
             &DrainTracker::new(),
             crate::config_diagnostics::DiagnosticUpdate::Preserve,
             None,
@@ -5220,7 +5218,7 @@ async fn score_group_added_by_reload_hot_activates_quic_probe_without_restart() 
     let outcome = cp
         .apply_resolved_runtime_config_locked(
             &cp.reload_lock.lock().await,
-            changed_routing_config(),
+            (changed_routing_config(), Arc::default()),
             &DrainTracker::new(),
             crate::config_diagnostics::DiagnosticUpdate::Preserve,
             None,
@@ -5274,12 +5272,11 @@ async fn a_trace_dictionary_over_its_bound_turns_kernel_tracing_off() {
     };
     let plane = |config: Config| {
         let router = Router::new(&config.routing.rules, &config.routing.default_outbound).unwrap();
-        ControlPlane::new(
+        ControlPlane::new_with_dns(
             config,
             Box::new(MockEbpfBackend::new()),
             router,
             Arc::new(ProxyRegistry::default_resolver().unwrap()),
-            DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
             test_dns_forwarder(),
         )
         .unwrap()
@@ -5473,12 +5470,11 @@ async fn manager_only_reload_keeps_the_compiled_groups_numeric_slots() -> anyhow
     let backend = MockEbpfBackend::new();
     #[cfg(feature = "reload-bench-counters")]
     let writes = backend.outbound_alive_write_counter();
-    let mut cp = ControlPlane::new(
+    let mut cp = ControlPlane::new_with_dns(
         config.clone(),
         Box::new(backend),
         Router::from_config(&config.routing)?,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&config.dns)?,
         test_dns_forwarder(),
     )?;
     let published = Arc::clone(&cp.published.load().group_manager);

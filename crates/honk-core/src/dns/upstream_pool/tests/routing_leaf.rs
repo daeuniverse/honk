@@ -20,9 +20,7 @@ async fn resolve_dial_route_node_by_name() {
             ..make_upstream("missing", "192.0.2.53:53", DnsProtocol::Tcp)
         },
     ];
-    let pool =
-        UpstreamPool::new_with_proxy(&upstreams, make_router(), None, vec![node.clone()], vec![])
-            .unwrap();
+    let pool = UpstreamPool::new_with_proxy(&upstreams, None, vec![node.clone()], vec![]).unwrap();
 
     let route = pool
         .resolve_dial_route(&pool.entries["node"])
@@ -61,10 +59,9 @@ async fn resolve_dial_route_group_uses_group_manager_selector() {
         outbound: Some("proxy".into()),
         ..make_upstream("google", "192.0.2.53:53", DnsProtocol::Https)
     };
-    let pool =
-        UpstreamPool::new_with_proxy(&[upstream], make_router(), None, vec![alpha, beta], vec![])
-            .unwrap()
-            .with_group_manager_snapshot(group_manager);
+    let pool = UpstreamPool::new_with_proxy(&[upstream], None, vec![alpha, beta], vec![])
+        .unwrap()
+        .with_group_manager_snapshot(group_manager);
 
     assert_eq!(
         pool.resolve_dial_route(&pool.entries["google"])
@@ -107,14 +104,8 @@ async fn resolve_dial_route_group_without_gm_uses_first_member() {
         outbound: Some("proxy".into()),
         ..make_upstream("google", "192.0.2.53:53", DnsProtocol::Tcp)
     };
-    let pool = UpstreamPool::new_with_proxy(
-        &[upstream],
-        make_router(),
-        None,
-        vec![first, second],
-        vec![group],
-    )
-    .unwrap();
+    let pool =
+        UpstreamPool::new_with_proxy(&[upstream], None, vec![first, second], vec![group]).unwrap();
     assert_eq!(
         pool.resolve_dial_route(&pool.entries["google"])
             .await

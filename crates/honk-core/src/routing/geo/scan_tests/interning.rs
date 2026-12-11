@@ -1,5 +1,5 @@
 use super::*;
-use crate::dns::routing::DnsRouter;
+
 use honk_config::routing::RoutingCondition;
 
 fn sites(codes: &[&str]) -> RoutingCondition {
@@ -191,7 +191,7 @@ fn repeated_empty_selectors_share_across_routers_and_each_use_warns() {
     tracing::subscriber::with_default(subscriber, || {
         let mut shared = SharedMatchers::default();
         let router = Router::from_config_sharing(&config.routing, &sources, &mut shared).unwrap();
-        let dns = DnsRouter::new_sharing(&config.dns, &sources, &mut shared).unwrap();
+        let dns = crate::dns::fixtures::compile(&config.dns, &sources, &mut shared);
         let traffic = router.geosite_matchers();
         let queries = dns.geosite_matchers();
         assert_eq!((traffic.len(), queries.len()), (2, 2));

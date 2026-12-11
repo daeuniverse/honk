@@ -172,17 +172,30 @@ impl ControlPlane {
         // runs before the persister is installed so restored entries are
         // not immediately re-persisted.
         if cache_cfg.stores_dns() {
-            let dns_cache = self.dns_controller.cache().await;
+            let service = self.dns_controller.dns_service();
+            let resources = service.resources();
             let persister = crate::dns::persist::DnsCachePersister::spawn(db.clone());
-            let policy = self.dns_controller.forwarder().policy_id();
-            match persister.restore_cache(&dns_cache, policy).await {
-                Ok(restored) if restored > 0 => {
-                    info!("state db: restored {} persisted DNS answer(s)", restored);
+            if self
+                .published
+                .load()
+                .config
+                .dns
+                .cache
+                .policy
+                .is_none_or(|p| p.persist)
+            {
+                match persister
+                    .restore(resources.cache.clone(), resources.pipeline.clone())
+                    .await
+                {
+                    Ok(restored) if restored > 0 => {
+                        info!("state db: restored {} persisted DNS answer(s)", restored);
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "state db DNS restore failed"),
                 }
-                Ok(_) => {}
-                Err(error) => warn!(%error, "state db DNS restore failed"),
             }
-            dns_cache.lock().await.set_persister(Some(persister));
+            service.set_persister(Some(persister));
         }
         // Startup prune, after restore: only the age and expiry rules.
         if let Err(error) = db.maintain(Maintenance {

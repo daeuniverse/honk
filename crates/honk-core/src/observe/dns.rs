@@ -7,7 +7,8 @@ use std::{
 };
 
 use super::flows::record::StepData;
-use crate::dns::{outcome::DnsOutcome, query::IngressProfile};
+use honk_dns::executor::DnsOutcome;
+use honk_dns::query::IngressProfile;
 
 pub(crate) mod history;
 
@@ -17,7 +18,7 @@ pub(crate) use history::DnsRecorder;
 pub(crate) struct DnsTelemetry<'a> {
     pub(crate) wire: &'a [u8],
     pub(crate) ingress: IngressProfile,
-    pub(crate) shared: Option<Arc<crate::dns::query::DnsQueryFact>>,
+    pub(crate) shared: Option<Arc<honk_dns::query::DnsQueryFact>>,
 }
 
 impl<'a> DnsTelemetry<'a> {
@@ -29,18 +30,6 @@ impl<'a> DnsTelemetry<'a> {
             ingress,
             shared,
         }
-    }
-
-    pub(crate) fn fact(&self) -> std::borrow::Cow<'_, crate::dns::query::DnsQueryFact> {
-        self.shared.as_deref().map_or_else(
-            || {
-                std::borrow::Cow::Owned(crate::dns::query::DnsQueryFact::parse(
-                    self.wire,
-                    self.ingress,
-                ))
-            },
-            std::borrow::Cow::Borrowed,
-        )
     }
 }
 
@@ -75,7 +64,7 @@ impl DnsObserver {
         &self,
         query: &DnsTelemetry<'_>,
         source: Option<SocketAddr>,
-        outcome: Option<&DnsOutcome>,
+        (outcome, route): (Option<&DnsOutcome>, honk_dns::outcome::RouteSource),
         response: &[u8],
         elapsed: Duration,
     ) {
@@ -84,7 +73,7 @@ impl DnsObserver {
         }
         let recorder = self.0.owner.read().upgrade();
         if let Some(recorder) = recorder {
-            recorder.capture(query, source, outcome, response, elapsed);
+            recorder.capture(query, source, (outcome, route), response, elapsed);
         }
     }
 
@@ -118,8 +107,9 @@ impl DnsObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{dns::forwarder::build_dns_query, observe::vocab::Network};
+    use crate::observe::vocab::Network;
     use honk_config::Config;
+    use honk_dns::wire::build_dns_query;
 
     #[test]
     fn rebinding_keeps_each_planes_history_and_flow_demand_independent() {
@@ -144,7 +134,7 @@ mod tests {
                     service.recording(),
                 ),
                 None,
-                None,
+                (None, Default::default()),
                 &response,
                 Duration::ZERO,
             )
@@ -185,7 +175,7 @@ mod tests {
             assert_eq!(row.source, None);
             assert!(!row.cached);
             assert_eq!(row.upstream, None);
-            assert_eq!(row.route, crate::dns::outcome::RouteSource::Default);
+            assert_eq!(row.route, honk_dns::outcome::RouteSource::Default);
         }
         assert!(a.dns.view().is_empty());
         b.flows.set_recording(true);

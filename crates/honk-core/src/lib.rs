@@ -63,6 +63,9 @@ pub(crate) mod xdp;
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    #[global_allocator]
+    static GLOBAL: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
+
     #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
     pub(crate) mod netns;
 
@@ -873,14 +876,10 @@ async fn build_policy_plane(
     host: control::PlaneHost,
 ) -> anyhow::Result<(control::ControlPlane, Arc<dns::upstream_pool::UpstreamPool>)> {
     let dns_socket_budget = dns::transport::DnsSocketBudget::new(resource_budget.dns_sockets);
-    dns::ecs_probe::resolve_client_subnet(&mut config.dns).await;
-    let dns_client_subnet = config
-        .dns
-        .effective_client_subnet()
-        .map_err(anyhow::Error::new)?;
+    let prefixes = dns::ecs_probe::resolve_client_subnet(&mut config.dns).await;
 
     let traffic_geo = routing::GeoRequirements::for_traffic(&config.routing.rules);
-    let dns_geo = dns::routing::DnsRouter::geo_requirements(&config.dns);
+    let dns_geo = routing::GeoRequirements::for_dns(&config.dns);
     let geo_sources = routing::GeoSourceSet::load(&traffic_geo.union(&dns_geo));
     let mut shared = routing::SharedMatchers::default();
     let router = routing::Router::from_config_sharing(&config.routing, &geo_sources, &mut shared)?;
@@ -895,19 +894,9 @@ async fn build_policy_plane(
         proxy_registry.handler_count()
     );
 
-    let dns_cache = std::sync::Arc::new(tokio::sync::Mutex::new(dns::cache::DnsCache::new(
-        config.dns.cache.max_size,
-    )));
-    let dns_router = std::sync::Arc::new(dns::routing::DnsRouter::new_sharing(
-        &config.dns,
-        &geo_sources,
-        &mut shared,
-    )?);
-    drop((geo_sources, shared));
     let dns_upstream_pool = std::sync::Arc::new(
         dns::upstream_pool::UpstreamPool::new_with_proxy_and_bootstrap(
             &config.dns.upstream,
-            dns_router.clone(),
             Some(proxy_registry.clone()),
             config.nodes.clone(),
             config.groups.clone(),
@@ -915,7 +904,6 @@ async fn build_policy_plane(
             config.dns.strategy,
         )?
         .with_socket_budget(dns_socket_budget.clone())
-        .with_client_subnet(dns_client_subnet)
         .with_timeouts(
             std::time::Duration::from_millis(config.global.dns_resolve_timeout_ms),
             std::time::Duration::from_millis(config.global.connect_timeout_ms),
@@ -927,66 +915,27 @@ async fn build_policy_plane(
             u.name, u.address, u.protocol, u.outbound
         );
     }
-    let hosts_sources = dns::forwarder::HostsSourceSet::load(&config.dns)?;
-    let dns_policy = dns::policy::PolicyId::from_config_with_artifacts(
-        &config.dns,
-        &hosts_sources.fingerprint(),
-        &dns_router.geo().fingerprint,
+    let resources = dns::DnsResources::build(
+        &config,
+        dns_upstream_pool.clone(),
+        &geo_sources,
+        &mut shared,
+        prefixes,
+        None,
     )?;
-    let hosts_snapshot = hosts_sources.parse()?;
-    let dns_forwarder = std::sync::Arc::new(
-        dns::forwarder::DnsForwarder::new(
-            dns_upstream_pool.clone() as std::sync::Arc<dyn dns::forwarder::DnsUpstreamPool>,
-            dns_cache,
-            dns_router,
-        )
-        .with_socket_budget(dns_socket_budget)
-        .with_configured_upstreams(&config.dns)
-        .with_timeouts(
-            std::time::Duration::from_millis(config.global.dns_resolve_timeout_ms),
-            std::time::Duration::from_millis(config.global.connect_timeout_ms),
-        )
-        .with_strategy(config.dns.strategy)
-        .with_cache_enabled(config.dns.cache.enabled)
-        .with_cache_ttl(config.dns.cache.ttl.min(u64::from(u32::MAX)) as u32)
-        .with_stale_reply_ttl(config.dns.cache.stale_reply_ttl)
-        .with_policy_id(dns_policy)
-        .with_hosts_snapshot(hosts_snapshot)
-        .with_node_hosts(dns::node_host::index(&config)),
-    );
-    info!("DNS forwarder ready");
+    info!("DNS pipeline ready");
 
     let control_plane = control::ControlPlane::new_with_upstream_pool_and_budget(
         config,
         ebpf_backend,
         router,
         proxy_registry,
-        dns_forwarder,
-        dns_upstream_pool.clone(),
+        resources,
         resource_budget,
         degradations,
         host,
     )?;
     Ok((control_plane, dns_upstream_pool))
-}
-
-/// A parsed pipeline must not run on the legacy DNS executor.
-fn validate_runtime_dns(
-    dns: &honk_config::dns::DnsConfig,
-    origin: impl FnOnce() -> honk_config::diagnostic::SourceRef,
-) -> Result<(), DetailedConfigError> {
-    if let Some(field) = dns.pipeline_field() {
-        let mut error = DetailedConfigError::new(
-            ErrorCategory::Validation,
-            "dns-pipeline-not-executable",
-            origin(),
-            SettingPath::new("dns").field(field),
-            "this DNS pipeline requires an executor not available in this build",
-        );
-        dns.locate_dns_field(field, &mut error.diagnostic);
-        return Err(error);
-    }
-    Ok(())
 }
 
 fn admit_operator_config(
@@ -1005,7 +954,6 @@ fn admit_operator_with(
 ) -> Result<Config, DetailedConfigError> {
     config.append_diagnostics(source.clone(), diagnostics);
     let result = config.validate_detailed().and_then(|()| {
-        validate_runtime_dns(&config.dns, || source.clone())?;
         check(&config, &source)?;
         subscription::validate_subscription_ids(&config.subscriptions).map_err(|_| {
             DetailedConfigError::new(
@@ -1838,31 +1786,23 @@ mod startup_lifecycle_tests {
     use clap::Parser;
 
     #[test]
-    fn runtime_rejects_unwired_dns_pipeline_without_legacy_fallback() {
+    fn included_dns_pipeline_is_admitted_for_execution() {
         let dir = tempfile::tempdir().unwrap();
-        let entry = dir.path().join("entry.dae");
-        let include = dir.path().join("policy.dae");
-        std::fs::write(&entry, "include { policy.dae }").unwrap();
-        for (field, block) in [
-            ("resolver", "resolver {}"),
-            ("node_host", "node_host {}"),
-            ("cache", "cache {}"),
-            ("routing", "routing { fallback: default }"),
-        ] {
-            std::fs::write(&include, format!("dns {{\n {block}\n}}")).unwrap();
-            let error = load_operator_config(entry.to_str().unwrap(), &mut Vec::new())
-                .expect_err("unwired DNS pipeline must fail runtime admission");
-            assert_eq!(error.diagnostic.code, "dns-pipeline-not-executable");
-            assert_eq!(error.diagnostic.setting.to_string(), format!("dns.{field}"));
-            assert_eq!(error.diagnostic.line, Some(2));
-            assert_eq!(error.diagnostic.source.index(), 1);
-        }
+        let root = dir.path().join("entry.dae");
+        std::fs::write(&root, "include { policy.dae }").unwrap();
         std::fs::write(
-            &include,
-            "dns { routing { request { fallback: default } } }",
+            dir.path().join("policy.dae"),
+            "dns {\n resolver { fixed: reply(192.0.2.55) }\n routing { fallback: fixed }\n}",
         )
         .unwrap();
-        load_operator_config(entry.to_str().unwrap(), &mut Vec::new()).unwrap();
+        let cfg = load_operator_config(root.to_str().unwrap(), &mut Vec::new()).unwrap();
+        assert!(
+            crate::dns::DnsResources::for_config(&cfg.dns)
+                .unwrap()
+                .compiled()
+                .resolve_cache_id("fixed")
+                .is_some()
+        );
     }
 
     #[test]

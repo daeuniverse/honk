@@ -147,7 +147,7 @@ impl ControlPlane {
                 generation: published.generation,
             });
         }
-        let Some(serial) = self
+        let Some((serial, prefixes)) = self
             .resolve_ecs(
                 serial,
                 &mut new_config,
@@ -162,7 +162,7 @@ impl ControlPlane {
         }
         self.apply_resolved_runtime_config_locked(
             &serial,
-            new_config,
+            (new_config, prefixes),
             drain,
             diagnostic_update,
             None,

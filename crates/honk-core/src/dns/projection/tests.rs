@@ -74,7 +74,7 @@ fn cached<'a>(
         ips,
         family: family_of(ips[0]),
         expires_at,
-        source: crate::dns::outcome::ProjectionSource::CacheEntry(revision),
+        source: crate::dns::projection::ProjectionSource::CacheEntry(revision),
     }
 }
 

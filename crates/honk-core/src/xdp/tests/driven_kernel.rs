@@ -453,19 +453,12 @@ async fn publication_owned_case(workers: u8) -> anyhow::Result<()> {
         });
         config.validate_assembled()?;
         let resolver = crate::dns::DnsResolver::new(&config.dns)?;
-        let forwarder = resolver.forwarder();
+        let forwarder = resolver.service().resources();
         let admission = Arc::new(AtomicBool::new(false));
         let pname_support = Arc::new(parking_lot::RwLock::new(crate::ebpf::PnameSupport::Unavailable));
-        let mut plane = ControlPlane::new(
-            config.clone(),
-            Box::new(crate::ebpf::userspace::UserspaceBackend::new(
+        let mut plane = ControlPlane::new_with_dns(config.clone(), Box::new(crate::ebpf::userspace::UserspaceBackend::new(
                 Arc::clone(&admission), Arc::clone(&pname_support),
-            )),
-            crate::routing::Router::from_config(&config.routing)?,
-            Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver()?),
-            resolver,
-            forwarder,
-        )?;
+            )), crate::routing::Router::from_config(&config.routing)?, Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver()?), forwarder)?;
         plane.set_mode_state(Arc::new(parking_lot::RwLock::new(crate::mode::ModeState::new("Rule", "direct"))));
         plane.start_datapath_flags_coordinator()?;
         let router = plane.pause_routing_for_test();

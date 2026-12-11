@@ -14,7 +14,7 @@ pub(crate) struct Entry {
     pub(crate) response: Box<[u8]>,
     pub(crate) cached: bool,
     pub(crate) upstream: Option<Box<str>>,
-    pub(crate) route: crate::dns::outcome::RouteSource,
+    pub(crate) route: honk_dns::outcome::RouteSource,
     pub(crate) elapsed: Duration,
     bytes: usize,
 }
@@ -33,7 +33,7 @@ impl RetainedRows for VecDeque<Entry> {
         (question, qtype): (DnsQuestion, u16),
         fact: Arc<DnsQueryFact>,
         response: &[u8],
-        outcome: Option<&DnsOutcome>,
+        (outcome, route): (Option<&DnsOutcome>, honk_dns::outcome::RouteSource),
         elapsed: Duration,
         bytes: usize,
     ) {
@@ -51,9 +51,7 @@ impl RetainedRows for VecDeque<Entry> {
                 .filter(|_| !cached)
                 .and_then(DnsOutcome::final_upstream)
                 .map(Into::into),
-            route: outcome.map_or(crate::dns::outcome::RouteSource::Default, |o| {
-                o.request_source
-            }),
+            route: outcome.map_or(route, |o| o.request_source),
             elapsed,
             bytes,
         });

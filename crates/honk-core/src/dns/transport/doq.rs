@@ -91,6 +91,7 @@ impl DoqClient {
             raw_query,
             feedback.map(super::AttemptFeedback::Admitted),
             None,
+            None,
         )
         .await
     }
@@ -100,6 +101,7 @@ impl DoqClient {
         raw_query: &[u8],
         feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
+        retry: Option<bool>,
     ) -> anyhow::Result<Vec<u8>> {
         super::retry::exchange_with_route_retry(
             "DoQ",
@@ -115,6 +117,7 @@ impl DoqClient {
             },
             feedback,
             route,
+            retry,
         )
         .await
     }
@@ -263,11 +266,11 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use crate::dns::forwarder::build_dns_query;
     use crate::dns::transport::tests_proto::{
         ProxiedQuicFixture, insecure_quic_config, proxied_quic_fixture, quic_server_endpoint,
         spawn_doq_server,
     };
+    use honk_dns::wire::build_dns_query;
 
     #[tokio::test]
     async fn direct_doq_redials_peer_closed_connection_with_one_socket_credit() {

@@ -2,9 +2,6 @@ use std::sync::atomic::Ordering;
 
 use tokio::sync::oneshot;
 
-use crate::dns::cache::DnsCache;
-use crate::dns::query::IngressProfile;
-
 use super::*;
 
 #[tokio::test]
@@ -13,22 +10,36 @@ async fn bounded_queue_drops_only_persistence_work_when_saturated() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = test_db(&dir);
     let persister = DnsCachePersister::spawn(Arc::clone(&db));
-    let mut cache = DnsCache::new(8);
-    cache.set_persister(Some(persister.clone()));
-    let service = cache.service();
+    let service = fresh_cache(8);
+    service.set_positive_publication(Some(Box::new(persister.clone())));
     let guard = db.lock_for_test();
-    let (key, response, _) = fixture(IngressProfile::Internal, None, upstream("default"));
-    persister.save(key.clone(), response.clone().into(), unix_now() + 300);
+    let (key, response, _) = fixture(IngressProfile::Internal, "default");
+    enqueue(
+        &persister,
+        key.clone(),
+        response.clone().into(),
+        unix_now() + 300,
+    );
     while !db.write_attempted_for_test() {
         std::thread::yield_now();
     }
     for _ in 0..(COMMAND_CAPACITY + 1024) {
-        persister.save(key.clone(), response.clone().into(), unix_now() + 300);
+        enqueue(
+            &persister,
+            key.clone(),
+            response.clone().into(),
+            unix_now() + 300,
+        );
     }
-    service.put_exact(key.clone(), response, 300, None);
+    publication(&service, service.epoch(), &key, &response, 300).unwrap();
     assert_eq!(persister.counters().dropped_full, 1025);
     assert!(crate::stats::dns_snapshot().delta(before).persistence_drop >= 1);
-    assert!(service.get_exact(&key).is_some());
+    assert!(
+        service
+            .lookup(&key, tokio::time::Instant::now())
+            .map(|(a, _)| a.template.wire())
+            .is_some()
+    );
     drop(guard);
     persister.shutdown().await.expect("shutdown");
 }
@@ -38,14 +49,24 @@ async fn new_epoch_put_queued_before_flush_command_survives_barrier() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = test_db(&dir);
     let persister = DnsCachePersister::spawn(Arc::clone(&db));
-    let (old_key, response, _) = fixture(IngressProfile::Internal, None, upstream("old"));
-    persister.save(old_key, response.clone().into(), unix_now() + 300);
+    let (old_key, response, _) = fixture(IngressProfile::Internal, "old");
+    enqueue(
+        &persister,
+        old_key,
+        response.clone().into(),
+        unix_now() + 300,
+    );
     let epoch = persister
         .epoch
         .fetch_add(1, Ordering::SeqCst)
         .saturating_add(1);
-    let (new_key, _, _) = fixture(IngressProfile::Internal, None, upstream("new"));
-    persister.save(new_key.clone(), response.into(), unix_now() + 300);
+    let (new_key, _, _) = fixture(IngressProfile::Internal, "new");
+    enqueue(
+        &persister,
+        new_key.clone(),
+        response.into(),
+        unix_now() + 300,
+    );
     let (ack, receive) = oneshot::channel();
     persister.counters.queued.fetch_add(1, Ordering::Relaxed);
     persister
@@ -57,13 +78,18 @@ async fn new_epoch_put_queued_before_flush_command_survives_barrier() {
     assert_eq!(db.load_dns().expect("rows").len(), 1);
     persister.shutdown().await.expect("shutdown");
 
-    let cache = DnsCache::new(8);
+    let cache = fresh_cache(8);
     let restart = DnsCachePersister::spawn(db);
     restart
-        .restore(cache.service(), None)
+        .restore(cache.clone(), pipeline(600))
         .await
         .expect("restore");
-    assert!(cache.service().get_exact(&new_key).is_some());
+    assert!(
+        cache
+            .lookup(&new_key, tokio::time::Instant::now())
+            .map(|(a, _)| a.template.wire())
+            .is_some()
+    );
     restart.shutdown().await.expect("restart shutdown");
 }
 
@@ -72,7 +98,7 @@ async fn flush_discards_late_old_epoch_and_preserves_new_epoch_put() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = test_db(&dir);
     let persister = DnsCachePersister::spawn(Arc::clone(&db));
-    let (old_key, response, _) = fixture(IngressProfile::Internal, None, upstream("old"));
+    let (old_key, response, _) = fixture(IngressProfile::Internal, "old");
     persister.flush().await.expect("flush");
 
     persister.counters.queued.fetch_add(1, Ordering::Relaxed);
@@ -80,28 +106,36 @@ async fn flush_discards_late_old_epoch_and_preserves_new_epoch_put() {
         .tx
         .send(Command::Put(Put {
             epoch: 0,
-            key: old_key,
-            response: response.clone().into(),
-            expire_at_unix: unix_now() + 300,
+            ..row(old_key, response.clone().into(), unix_now() + 300)
         }))
         .await
         .expect("late old put");
-    let (new_key, _, _) = fixture(IngressProfile::Internal, None, upstream("new"));
-    persister.save(new_key.clone(), response.into(), unix_now() + 300);
+    let (new_key, _, _) = fixture(IngressProfile::Internal, "new");
+    enqueue(
+        &persister,
+        new_key.clone(),
+        response.into(),
+        unix_now() + 300,
+    );
     persister.shutdown().await.expect("shutdown");
 
     assert_eq!(db.load_dns().expect("rows").len(), 1);
     assert_eq!(persister.counters().old_epoch_discarded, 1);
-    let cache = DnsCache::new(8);
+    let cache = fresh_cache(8);
     let restart = DnsCachePersister::spawn(db);
     assert_eq!(
         restart
-            .restore(cache.service(), None)
+            .restore(cache.clone(), pipeline(600))
             .await
             .expect("restore"),
         1
     );
-    assert!(cache.service().get_exact(&new_key).is_some());
+    assert!(
+        cache
+            .lookup(&new_key, tokio::time::Instant::now())
+            .map(|(a, _)| a.template.wire())
+            .is_some()
+    );
     restart.shutdown().await.expect("restart shutdown");
 }
 
@@ -111,8 +145,8 @@ async fn database_write_error_is_nonfatal_and_counted() {
     let db = test_db(&dir);
     db.set_query_only_for_test(true);
     let persister = DnsCachePersister::spawn(Arc::clone(&db));
-    let (key, response, _) = fixture(IngressProfile::Internal, None, upstream("default"));
-    persister.save(key, response.into(), unix_now() + 300);
+    let (key, response, _) = fixture(IngressProfile::Internal, "default");
+    enqueue(&persister, key, response.into(), unix_now() + 300);
     let error = persister.shutdown().await.expect_err("final write fails");
     assert!(matches!(error, PersistControlError::Database(_)));
     assert!(persister.counters().db_errors >= 1);
@@ -166,8 +200,8 @@ async fn out_of_order_flush_epochs_never_regress_or_strand_new_put() {
         .await
         .expect("strong ack")
         .expect("strong flush succeeds");
-    let (key, response, _) = fixture(IngressProfile::Internal, None, upstream("epoch-2"));
-    persister.save(key.clone(), response.into(), unix_now() + 300);
+    let (key, response, _) = fixture(IngressProfile::Internal, "epoch-2");
+    enqueue(&persister, key.clone(), response.into(), unix_now() + 300);
     let (stale_ack, stale_receive) = oneshot::channel();
     persister.counters.queued.fetch_add(1, Ordering::Relaxed);
     persister
@@ -185,15 +219,20 @@ async fn out_of_order_flush_epochs_never_regress_or_strand_new_put() {
         .expect("stronger barrier subsumes stale flush");
     persister.shutdown().await.expect("shutdown");
     let restart = DnsCachePersister::spawn(db);
-    let cache = DnsCache::new(8);
+    let cache = fresh_cache(8);
     assert_eq!(
         restart
-            .restore(cache.service(), None)
+            .restore(cache.clone(), pipeline(600))
             .await
             .expect("restore"),
         1
     );
-    assert!(cache.service().get_exact(&key).is_some());
+    assert!(
+        cache
+            .lookup(&key, tokio::time::Instant::now())
+            .map(|(a, _)| a.template.wire())
+            .is_some()
+    );
     restart.shutdown().await.expect("restart shutdown");
 }
 
@@ -202,26 +241,39 @@ async fn same_key_newer_epoch_survives_delayed_older_put_before_flush() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = test_db(&dir);
     let persister = DnsCachePersister::spawn(Arc::clone(&db));
-    let (key, newer_response, _) = fixture(IngressProfile::Internal, None, upstream("same-key"));
+    let (key, newer_response, _) = fixture(IngressProfile::Internal, "same-key");
     let mut older_response = newer_response.clone();
     *older_response.last_mut().expect("response byte") = 99;
     persister.epoch.store(2, Ordering::SeqCst);
-    persister.save(key.clone(), newer_response.clone().into(), unix_now() + 300);
+    enqueue(
+        &persister,
+        key.clone(),
+        newer_response.clone().into(),
+        unix_now() + 300,
+    );
     persister.epoch.store(1, Ordering::SeqCst);
-    persister.save(key.clone(), older_response.into(), unix_now() + 300);
+    enqueue(
+        &persister,
+        key.clone(),
+        older_response.into(),
+        unix_now() + 300,
+    );
     persister.flush().await.expect("epoch-2 flush");
     assert_eq!(persister.counters().old_epoch_discarded, 1);
     persister.shutdown().await.expect("shutdown");
-    let cache = DnsCache::new(8);
-    let service = cache.service();
+    let cache = fresh_cache(8);
+    let service = cache.clone();
     let restart = DnsCachePersister::spawn(db);
     let count = restart
-        .restore(Arc::clone(&service), None)
+        .restore(Arc::clone(&service), pipeline(600))
         .await
         .expect("restore");
     assert_eq!(count, 1);
-    let entry = service.get_exact(&key).expect("restored response");
-    assert_eq!(entry.response, newer_response);
+    let entry = service
+        .lookup(&key, tokio::time::Instant::now())
+        .map(|(a, _)| a.template.wire())
+        .expect("restored response");
+    assert_eq!(entry, newer_response);
     restart.shutdown().await.expect("restart shutdown");
 }
 
@@ -233,22 +285,20 @@ async fn failing_database_keeps_pending_bounded_and_timer_progressing() {
     let persister = DnsCachePersister::spawn(Arc::clone(&db));
     for index in 0..(COMMAND_CAPACITY * 2) {
         let tag = format!("pending-{index}");
-        let (key, response, _) = fixture(IngressProfile::Internal, None, upstream(&tag));
+        let (key, response, _) = fixture(IngressProfile::Internal, &tag);
         persister.counters.queued.fetch_add(1, Ordering::Relaxed);
         persister
             .tx
             .send(Command::Put(Put {
                 epoch: 0,
-                key,
-                response: response.into(),
-                expire_at_unix: unix_now() + 300,
+                ..row(key, response.into(), unix_now() + 300)
             }))
             .await
             .expect("bounded send");
     }
-    let cache = DnsCache::new(8);
+    let cache = fresh_cache(8);
     persister
-        .restore(cache.service(), None)
+        .restore(cache.clone(), pipeline(600))
         .await
         .expect("ordering barrier");
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -272,8 +322,8 @@ async fn shutdown_performs_final_write_without_periodic_wait() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = test_db(&dir);
     let persister = DnsCachePersister::spawn(Arc::clone(&db));
-    let (key, response, _) = fixture(IngressProfile::Internal, None, upstream("default"));
-    persister.save(key, response.into(), unix_now() + 300);
+    let (key, response, _) = fixture(IngressProfile::Internal, "default");
+    enqueue(&persister, key, response.into(), unix_now() + 300);
     persister.shutdown().await.expect("shutdown");
     assert_eq!(db.load_dns().expect("rows").len(), 1);
 }
@@ -288,19 +338,22 @@ async fn an_encoded_entry_above_the_row_limit_is_dropped_and_its_batch_is_writte
     let dir = tempfile::tempdir().expect("tempdir");
     let db = test_db(&dir);
     let persister = DnsCachePersister::spawn(Arc::clone(&db));
-    let (large, _, _) = fixture(IngressProfile::Internal, None, upstream("large"));
-    let (small, response, _) = fixture(IngressProfile::Internal, None, upstream("small"));
+    let (large, _, _) = fixture(IngressProfile::Internal, "large");
+    let (small, response, _) = fixture(IngressProfile::Internal, "small");
     // Under 4 KiB as a response; the key and header push the entry one byte over.
-    let overhead = codec::encode(&large, &[], 0).bytes.len();
+    let overhead = codec::encode(&row(large.clone(), bytes::Bytes::new(), 0))
+        .bytes
+        .len();
     let oversized = vec![0; worker::MAX_ENTRY_BYTES + 1 - overhead];
     assert!(oversized.len() < worker::MAX_ENTRY_BYTES);
-    persister.save(
+    enqueue(
+        &persister,
         large.clone(),
         vec![0; worker::MAX_ENTRY_BYTES + 1].into(),
         unix_now() + 300,
     );
-    persister.save(large, oversized.into(), unix_now() + 300);
-    persister.save(small.clone(), response.into(), unix_now() + 300);
+    enqueue(&persister, large, oversized.into(), unix_now() + 300);
+    enqueue(&persister, small.clone(), response.into(), unix_now() + 300);
     persister.shutdown().await.expect("shutdown");
 
     let counters = persister.counters();
@@ -322,8 +375,9 @@ async fn a_response_above_the_row_limit_never_enters_the_queue() {
     let dir = tempfile::tempdir().expect("tempdir");
     let persister = DnsCachePersister::spawn(test_db(&dir));
     persister.shutdown().await.expect("shutdown");
-    let (key, _, _) = fixture(IngressProfile::Internal, None, upstream("large"));
-    persister.save(
+    let (key, _, _) = fixture(IngressProfile::Internal, "large");
+    enqueue(
+        &persister,
         key,
         vec![0; worker::MAX_ENTRY_BYTES + 1].into(),
         unix_now() + 300,
@@ -341,12 +395,8 @@ async fn a_batch_over_the_page_budget_is_counted_as_skipped_not_written() {
     let persister = DnsCachePersister::spawn(Arc::clone(&db));
     let response = vec![0; 3900];
     for index in 0..200 {
-        let (key, _, _) = fixture(
-            IngressProfile::Internal,
-            None,
-            upstream(&format!("u{index}")),
-        );
-        persister.save(key, response.clone().into(), unix_now() + 300);
+        let (key, _, _) = fixture(IngressProfile::Internal, &format!("u{index}"));
+        enqueue(&persister, key, response.clone().into(), unix_now() + 300);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let counters = persister.counters();
@@ -382,8 +432,8 @@ async fn idle_worker_parks_at_zero_hz_and_flushes_put_on_interval() {
     tokio::time::sleep(Duration::from_millis(260)).await;
     assert_eq!(timed_parks(), 0, "idle worker armed a timer");
 
-    let (key, response, _) = fixture(IngressProfile::Internal, None, upstream("idle-test"));
-    persister.save(key, response.into(), unix_now() + 300);
+    let (key, response, _) = fixture(IngressProfile::Internal, "idle-test");
+    enqueue(&persister, key, response.into(), unix_now() + 300);
     tokio::time::timeout(Duration::from_secs(2), async {
         while persister.counters().written == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;

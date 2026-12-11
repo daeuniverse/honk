@@ -388,12 +388,11 @@ fn run_child(case: &str) -> anyhow::Result<()> {
                 .with_packet(socks.clone())
                 .with_shared(socks),
             );
-            let mut control = ControlPlane::new(
+            let mut control = ControlPlane::new_with_dns(
                 config,
                 Box::new(backend),
                 router,
                 Arc::new(registry),
-                DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
                 udp_test_forwarder(),
             )?;
             control.set_mode_state(Arc::new(parking_lot::RwLock::new(

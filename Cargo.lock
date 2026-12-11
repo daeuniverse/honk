@@ -1750,6 +1750,7 @@ dependencies = [
  "hmac 0.13.0",
  "honk-config",
  "honk-datapath",
+ "honk-dns",
  "honk-ebpf-common",
  "honk-io",
  "honk-matcher",

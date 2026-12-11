@@ -7,8 +7,8 @@ pub(super) struct SlowUpstream {
 }
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for SlowUpstream {
-    async fn query(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for SlowUpstream {
+    async fn answer(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.delay).await;
         Ok(self.response.clone())
@@ -29,7 +29,7 @@ pub(super) fn test_controller(
 }
 
 pub(super) fn controller_with_limit(
-    upstream: Arc<dyn DnsUpstreamPool>,
+    upstream: Arc<dyn WireFixture>,
     udp_query_limit: usize,
 ) -> Arc<DnsController> {
     Arc::new(controller_for_upstream_and_config(
@@ -46,28 +46,26 @@ pub(super) fn hold_query_slots(controller: &DnsController) -> Vec<super::super::
 }
 
 pub(super) fn controller_with_dns_config(
-    upstream: Arc<dyn DnsUpstreamPool>,
+    upstream: Arc<dyn WireFixture>,
     config: &honk_config::dns::DnsConfig,
 ) -> Arc<DnsController> {
     Arc::new(controller_for_upstream_and_config(upstream, config, 256))
 }
 
-fn controller_for_upstream(upstream: Arc<dyn DnsUpstreamPool>) -> DnsController {
+fn controller_for_upstream(upstream: Arc<dyn WireFixture>) -> DnsController {
     controller_for_upstream_and_config(upstream, &honk_config::dns::DnsConfig::default(), 256)
 }
 
 fn controller_for_upstream_and_config(
-    upstream: Arc<dyn DnsUpstreamPool>,
+    upstream: Arc<dyn WireFixture>,
     config: &honk_config::dns::DnsConfig,
     udp_query_limit: usize,
 ) -> DnsController {
-    let forwarder = Arc::new(DnsForwarder::new(
-        upstream,
-        Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(
-            16,
-        ))),
-        Arc::new(crate::dns::routing::DnsRouter::new_from_dns_config(config).expect("router")),
-    ));
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(config);
+        dns.cache.max_size = 16;
+        crate::dns::fixtures::scripted(dns, upstream)
+    };
     DnsController::new(
         forwarder,
         Arc::new(RwLock::new(Box::new(
@@ -81,7 +79,7 @@ fn controller_for_upstream_and_config(
 }
 
 pub(super) fn projection_controller(
-    forwarder: Arc<DnsForwarder>,
+    forwarder: Arc<DnsResources>,
 ) -> (
     DnsController,
     Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
@@ -117,7 +115,7 @@ pub(super) fn projection_controller(
         Arc::new(RwLock::new(Box::new(backend)));
     let runtime = crate::dns::runtime::DnsRuntime::new(crate::dns::runtime::DnsRuntimeParts {
         generation: crate::dns::runtime::RuntimeGeneration::new(1),
-        forwarder,
+        resources: forwarder,
         routing_projection: Arc::new(crate::dns::runtime::RoutingProjectionSnapshot::new(
             1, router,
         )),
@@ -133,7 +131,7 @@ pub(super) fn projection_controller(
 }
 
 pub(super) fn query_with_txid(domain: &str, txid: u16) -> Vec<u8> {
-    let mut query = crate::dns::forwarder::build_dns_query(domain, 1);
+    let mut query = honk_dns::wire::build_dns_query(domain, 1);
     query[0..2].copy_from_slice(&txid.to_be_bytes());
     query
 }
@@ -153,8 +151,8 @@ pub(super) struct SnapshotUpstream {
 }
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for SnapshotUpstream {
-    async fn query(&self, _name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for SnapshotUpstream {
+    async fn answer(&self, _name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if call == 0
             && let (Some(entered), Some(release)) = (&self.entered, &self.release)
@@ -177,25 +175,16 @@ pub(super) fn a_response(query: &[u8], ip: [u8; 4]) -> Vec<u8> {
     response
 }
 
-pub(super) fn snapshot_forwarder(upstream: Arc<SnapshotUpstream>) -> Arc<DnsForwarder> {
-    Arc::new(
-        DnsForwarder::new(
-            upstream,
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(
-                16,
-            ))),
-            Arc::new(
-                crate::dns::routing::DnsRouter::new_from_dns_config(
-                    &honk_config::dns::DnsConfig::default(),
-                )
-                .expect("router"),
-            ),
-        )
-        .with_cache_enabled(false),
-    )
+pub(super) fn snapshot_forwarder(upstream: Arc<SnapshotUpstream>) -> Arc<DnsResources> {
+    {
+        let mut dns = honk_config::dns::DnsConfig::clone(&honk_config::dns::DnsConfig::default());
+        dns.cache.enabled = false;
+        dns.cache.max_size = 16;
+        crate::dns::fixtures::scripted(dns, upstream)
+    }
 }
 
-pub(super) fn snapshot_controller(forwarder: Arc<DnsForwarder>) -> Arc<DnsController> {
+pub(super) fn snapshot_controller(forwarder: Arc<DnsResources>) -> Arc<DnsController> {
     Arc::new(DnsController::new(
         forwarder,
         Arc::new(RwLock::new(Box::new(
@@ -210,7 +199,7 @@ pub(super) fn snapshot_controller(forwarder: Arc<DnsForwarder>) -> Arc<DnsContro
 
 pub(super) async fn publish_snapshot_forwarder(
     controller: &DnsController,
-    forwarder: Arc<DnsForwarder>,
+    forwarder: Arc<DnsResources>,
 ) {
     let provider = controller.runtime_provider();
     let current = provider.current();
@@ -218,7 +207,7 @@ pub(super) async fn publish_snapshot_forwarder(
         generation: crate::dns::runtime::RuntimeGeneration::new(
             current.generation().get().saturating_add(1),
         ),
-        forwarder: Arc::clone(&forwarder),
+        resources: Arc::clone(&forwarder),
         routing_projection: Arc::clone(current.routing_projection()),
         outbound_runtime: None,
         transport: Arc::new(NoopRuntimeTransport),
@@ -233,9 +222,9 @@ pub(super) struct BlockingFirstUpstream {
 }
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for BlockingFirstUpstream {
-    async fn query(&self, _name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let (domain, _) = crate::dns::forwarder::parse_dns_question(raw).expect("valid test query");
+impl WireFixture for BlockingFirstUpstream {
+    async fn answer(&self, _name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let (domain, _) = honk_dns::wire::parse_dns_question(raw).expect("valid test query");
         if domain == "first.example" {
             self.first_entered.notify_one();
             self.release_first.notified().await;

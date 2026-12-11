@@ -339,7 +339,7 @@ pub fn build_dns_refused(query: &[u8]) -> Vec<u8> {
 }
 
 /// Build a NODATA response while preserving the exact question bytes.
-pub(crate) fn make_empty_response(raw_query: &[u8], query: &QueryContext) -> Vec<u8> {
+pub fn make_empty_response(raw_query: &[u8], query: &QueryContext) -> Vec<u8> {
     make_address_response(raw_query, query, &[], 0)
 }
 

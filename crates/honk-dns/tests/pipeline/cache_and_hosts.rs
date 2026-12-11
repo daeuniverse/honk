@@ -318,3 +318,117 @@ async fn publication_callback_observes_live_writes_not_restore_and_ack_survives_
     assert!(f.c.restore_row(f.c.epoch(), &key, a));
     assert_eq!(revisions.lock().len(), 1);
 }
+
+#[test]
+fn legacy_domain_identity_tracks_exact_matching_and_endpoint_equivalence() {
+    let matcher = |m| {
+        let mut cfg = config(&["default"]);
+        cfg.routing.request.fallback = DnsRequestAction::AsIs;
+        cfg.routing.request.rules = vec![DnsRequestRule {
+            conditions: vec![DnsCond::Qname {
+                not: false,
+                matchers: vec![m],
+            }],
+            action: DnsRequestAction::Reject,
+        }];
+        cfg
+    };
+    let wire = build_dns_query("ads.example", 1);
+    let query = QueryContext::parse(&wire).unwrap();
+    for (left, right, same, first, second) in [
+        (
+            DnsDomainMatcher::Full("ads.example".into()),
+            DnsDomainMatcher::Full("ADS.EXAMPLE".into()),
+            true,
+            "reject",
+            "reject",
+        ),
+        (
+            DnsDomainMatcher::Suffix(".EXAMPLE".into()),
+            DnsDomainMatcher::Suffix("example".into()),
+            true,
+            "reject",
+            "reject",
+        ),
+        (
+            DnsDomainMatcher::Full("ads.example".into()),
+            DnsDomainMatcher::Full("ads.example.".into()),
+            false,
+            "reject",
+            "asis",
+        ),
+        (
+            DnsDomainMatcher::Keyword("ads".into()),
+            DnsDomainMatcher::Keyword("ADS".into()),
+            false,
+            "reject",
+            "asis",
+        ),
+    ] {
+        let a = build(&matcher(left), HostsTable::default());
+        let b = build(&matcher(right), HostsTable::default());
+        assert_eq!(a.policy == b.policy, same);
+        assert_eq!(a.request_action(&query, "ads.example"), Some(first));
+        assert_eq!(b.request_action(&query, "ads.example"), Some(second));
+    }
+    let mut cfg = config(&["default"]);
+    cfg.upstream[0].address = "DNS.Google".into();
+    cfg.upstream[0].tls_server_name = Some("DNS.Google.".into());
+    let policy = |c: &DnsConfig| build(c, HostsTable::default()).policy;
+    let initial = policy(&cfg);
+    cfg.upstream[0].address = "dns.google:53".into();
+    cfg.upstream[0].tls_server_name = Some("dns.google".into());
+    assert_eq!(initial, policy(&cfg));
+    cfg.fixed_domain_ttl.insert("ads.example".into(), 42);
+    let lower = policy(&cfg);
+    for key in ["ADS.EXAMPLE", "ads.example."] {
+        cfg.fixed_domain_ttl.clear();
+        cfg.fixed_domain_ttl.insert(key.into(), 42);
+        assert_ne!(policy(&cfg), lower);
+    }
+}
+
+#[test]
+fn invalid_legacy_policy_material_is_rejected_at_compile_time() {
+    let assets =
+        GeoAssets::from_bytes(None, &Default::default(), None, &Default::default(), |_| {});
+    let invalid = |cfg: &DnsConfig| {
+        compile(
+            cfg,
+            &assets,
+            &mut Default::default(),
+            HostsTable::default(),
+            &Default::default(),
+            [0; 32],
+            [0; 32],
+        )
+        .is_err()
+    };
+    let mut cfg = config(&["default"]);
+    cfg.upstream[0].address = "[invalid".into();
+    assert!(invalid(&cfg));
+    let mut cfg = config(&["default"]);
+    cfg.fixed_domain_ttl.insert(String::new(), 42);
+    assert!(invalid(&cfg));
+    for condition in [
+        DnsCond::Qname {
+            not: false,
+            matchers: vec![DnsDomainMatcher::Regex("(".into())],
+        },
+        DnsCond::Sip {
+            not: false,
+            cidrs: vec![],
+        },
+        DnsCond::Sip {
+            not: false,
+            cidrs: vec!["bad-cidr".into()],
+        },
+    ] {
+        let mut cfg = config(&["default"]);
+        cfg.routing.request.rules.push(DnsRequestRule {
+            conditions: vec![condition],
+            action: DnsRequestAction::Reject,
+        });
+        assert!(invalid(&cfg));
+    }
+}

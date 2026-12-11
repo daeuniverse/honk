@@ -1069,14 +1069,13 @@ fn plane(config: Config) -> anyhow::Result<ControlPlane> {
 
 fn plane_with_registry(config: Config, registry: ProxyRegistry) -> anyhow::Result<ControlPlane> {
     let resolver = DnsResolver::new(&config.dns)?;
-    let forwarder = resolver.forwarder();
+    let forwarder = resolver.service().resources();
     let router = Router::from_config(&config.routing)?;
-    ControlPlane::new(
+    ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(registry),
-        resolver,
         forwarder,
     )
 }
@@ -1663,7 +1662,7 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
             dns.send_to(&response[..n + rr.len()], peer).await?;
             wan.until(|w| w.received.len() >= n + rr.len() + 2).await?;
             assert_eq!(
-                crate::dns::forwarder::extract_answer_ips(&wan.received[2..]),
+                honk_dns::wire::extract_ips_from_dns_response(&wan.received[2..]),
                 [std::net::IpAddr::from([127, 0, 0, 2])]
             );
             let current = plane.dns_controller.runtime_provider().current();
@@ -1688,7 +1687,7 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
         let mut response = [0; 1024];
         let (length, sender) = dns.recv_from(&mut response).await?;
         assert_eq!(
-            crate::dns::forwarder::parse_dns_question(&response[..length]),
+            honk_dns::wire::parse_dns_question(&response[..length]),
             Some(("a.com".into(), 1))
         );
         response[2] = 0x81;
@@ -1705,7 +1704,7 @@ async fn packet_tcp_uses_dns_learned_domain_without_a_sniffed_name() -> anyhow::
         })
         .await?;
         assert_eq!(
-            crate::dns::forwarder::extract_answer_ips(&wire.received[2..]),
+            honk_dns::wire::extract_ips_from_dns_response(&wire.received[2..]),
             ["127.0.0.1".parse::<std::net::IpAddr>()?]
         );
         serving.abort();

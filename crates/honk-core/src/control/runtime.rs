@@ -442,15 +442,14 @@ impl ControlPlane {
             ControlCommand::NetworkChanged => {
                 let snapshot = self.published.load();
                 let current = &snapshot.config;
-                let client_subnet_auto = matches!(
-                    current.dns.client_subnet_mode(),
-                    Ok(Some(honk_config::dns::DnsClientSubnet::Auto { .. }))
-                );
-                let new_config = if client_subnet_auto {
+                let resources = self.dns_controller.resources();
+                let new_config = if !crate::dns::ecs_probe::targets(&current.dns).is_empty() {
                     let mut next = current.as_ref().clone();
-                    crate::dns::ecs_probe::resolve_client_subnet(&mut next.dns).await;
-                    (next.dns.resolved_client_subnet != current.dns.resolved_client_subnet)
-                        .then_some(next)
+                    let prefixes =
+                        crate::dns::ecs_probe::resolve_client_subnet(&mut next.dns).await;
+                    (*prefixes != *resources.prefixes
+                        || next.dns.resolved_client_subnet != current.dns.resolved_client_subnet)
+                        .then_some((next, prefixes))
                 } else {
                     None
                 };

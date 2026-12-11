@@ -22,7 +22,6 @@ mod linux {
             netstack::{OutputLease, PacketScope, RuntimeLimits},
             packet_endpoint::PacketEndpoints,
         },
-        dns,
         ebpf::mock::MockEbpfBackend,
         routing::Router,
     };
@@ -657,16 +656,12 @@ mod linux {
             cfg.global.preconnect_node_count = 0;
             cfg.global.udp_warm_node_count = 0;
             cfg.routing.default_outbound = "direct".into();
-            let resolver = dns::DnsResolver::new(&cfg.dns)?;
-            let forwarder = resolver.forwarder();
             let router = Router::from_config(&cfg.routing)?;
             let plane = ControlPlane::new(
                 cfg,
                 Box::new(MockEbpfBackend::new()),
                 router,
                 Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver()?),
-                resolver,
-                forwarder,
             )?;
             let health = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             plane

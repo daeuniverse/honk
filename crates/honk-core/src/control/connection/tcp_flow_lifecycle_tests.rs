@@ -323,12 +323,11 @@ async fn adoption_retries_a_child_proof_that_is_still_being_published() -> anyho
         let mock = MockEbpfBackend::default();
         mock.adopt_proof_pending
             .store(pending, std::sync::atomic::Ordering::Relaxed);
-        let plane = ControlPlane::new(
+        let plane = ControlPlane::new_with_dns(
             honk_config::Config::default(),
             Box::new(mock),
             Router::new(&[], "direct")?,
             Arc::new(ProxyRegistry::default_resolver()?),
-            DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
             crate::control::tests::support::test_dns_forwarder(),
         )?;
         let handle = plane.spawn_handle();

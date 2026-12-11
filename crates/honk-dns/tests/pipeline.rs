@@ -628,26 +628,36 @@ async fn node_host_negative_subtag_requires_a_subscription_and_bypasses_cache() 
         }],
         fallback: None,
     });
-    let f = Fixture::new(&cfg);
-    let mut trace = BranchTrace::new(true);
-    assert_eq!(
-        f.p.execute_node_host(&f.ex, "node.test", None, &mut trace)
-            .await
-            .unwrap(),
-        None
-    );
-    for _ in 0..2 {
+    use honk_config::dns::DnsStrategy::*;
+    for (strategy, a, aaaa) in [
+        (Ipv4Only, 1, 0),
+        (Ipv6Only, 0, 1),
+        (Both, 1, 1),
+        (PreferIpv4, 1, 1),
+        (PreferIpv6, 1, 1),
+    ] {
+        cfg.strategy = strategy;
+        let f = Fixture::new(&cfg);
+        let mut trace = BranchTrace::new(true);
         assert_eq!(
-            f.p.execute_node_host(&f.ex, "node.test", Some(&[]), &mut trace)
+            f.p.execute_node_host(&f.ex, "node.test", None, &mut trace)
                 .await
-                .unwrap()
-                .unwrap()
-                .len(),
-            2
+                .unwrap(),
+            None
         );
+        for _ in 0..2 {
+            assert_eq!(
+                f.p.execute_node_host(&f.ex, "node.test", Some(&[]), &mut trace)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                a + aaaa
+            );
+        }
+        assert_eq!(f.ex.count("default", 1), 2 * a);
+        assert_eq!(f.ex.count("default", 28), 2 * aaaa);
     }
-    assert_eq!(f.ex.count("default", 1), 2);
-    assert_eq!(f.ex.count("default", 28), 2);
 }
 
 #[tokio::test]

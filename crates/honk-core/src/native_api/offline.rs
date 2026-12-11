@@ -17,9 +17,7 @@ use honk_config::error::{DetailedConfigError, ErrorCategory};
 use honk_config::parser::{LoadedConfig, SourceLimits, SourceSnapshot};
 
 use crate::control::ControlPlane;
-use crate::dns::forwarder::HostsSourceSet;
-use crate::dns::policy::PolicyId;
-use crate::dns::routing::DnsRouter;
+use crate::dns::hosts::HostsSourceSet;
 use crate::routing::{GeoRequirements, GeoSourceSet, Router};
 use crate::state::reader::StoredBodies;
 use crate::subscription::parse_subscription_content_with_diagnostics;
@@ -171,7 +169,7 @@ fn capture_inner(
     )
     .map_err(|cause| dependency_error(source, "config", cause))?;
     config.append_diagnostics(source.clone(), diagnostics);
-    crate::validate_runtime_dns(&config.dns, || source.clone())?;
+
     config.validate_detailed().map_err(|mut error| {
         let origin = &error.diagnostic.source;
         if !source.same_table(origin)
@@ -275,7 +273,7 @@ fn capture_inner(
     crate::control::reload::transaction::rebase_subscription_nodes(active, &mut config);
     let config = config.assemble(honk_config::parser::resolve_group_filters)?;
 
-    let dns_requirements = DnsRouter::geo_requirements(&config.dns);
+    let dns_requirements = GeoRequirements::for_dns(&config.dns);
     let requirements = GeoRequirements::for_traffic(&config.routing.rules).union(&dns_requirements);
     let data_dir = capture.data_dir.clone();
     let geo = match geo_override {

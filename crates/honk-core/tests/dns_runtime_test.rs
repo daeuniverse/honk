@@ -15,63 +15,10 @@ mod dns_surface_support {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use async_trait::async_trait;
-    use honk_core::dns::forwarder::DnsUpstreamPool;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UdpSocket};
     use tokio::sync::Notify;
     use tokio::task::JoinHandle;
-
-    pub struct StaticUpstream {
-        ip: [u8; 4],
-        calls: AtomicUsize,
-    }
-
-    impl StaticUpstream {
-        pub fn new(ip: [u8; 4]) -> Arc<Self> {
-            Arc::new(Self {
-                ip,
-                calls: AtomicUsize::new(0),
-            })
-        }
-
-        pub fn calls(&self) -> usize {
-            self.calls.load(Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait]
-    impl DnsUpstreamPool for StaticUpstream {
-        async fn query(&self, _upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(a_response(raw_query, self.ip))
-        }
-    }
-
-    pub struct BlockingUpstream {
-        ip: [u8; 4],
-        pub entered: Notify,
-        pub release: Notify,
-    }
-
-    impl BlockingUpstream {
-        pub fn new(ip: [u8; 4]) -> Arc<Self> {
-            Arc::new(Self {
-                ip,
-                entered: Notify::new(),
-                release: Notify::new(),
-            })
-        }
-    }
-
-    #[async_trait]
-    impl DnsUpstreamPool for BlockingUpstream {
-        async fn query(&self, _upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(a_response(raw_query, self.ip))
-        }
-    }
 
     pub struct LoopbackServer {
         pub address: SocketAddr,
@@ -104,6 +51,33 @@ mod dns_surface_support {
                 if socket.send_to(&response, peer).await.is_err() {
                     return;
                 }
+            }
+        });
+        LoopbackServer {
+            address,
+            calls,
+            task,
+        }
+    }
+
+    pub async fn gated_udp(
+        ip: [u8; 4],
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    ) -> LoopbackServer {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = sock.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let task = tokio::spawn(async move {
+            let mut buf = [0; 2048];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                seen.fetch_add(1, Ordering::Relaxed);
+                entered.notify_one();
+                release.notified().await;
+                sock.send_to(&a_response(&buf[..n], ip), peer)
+                    .await
+                    .unwrap();
             }
         });
         LoopbackServer {
@@ -151,37 +125,22 @@ mod dns_surface_support {
     }
 
     pub fn a_response_with_ttl(raw_query: &[u8], ip: [u8; 4], ttl: u32) -> Vec<u8> {
-        let mut response = raw_query.to_vec();
-        response[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
-        response[6..8].copy_from_slice(&1_u16.to_be_bytes());
-        response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
-        response.extend_from_slice(&ttl.to_be_bytes());
-        response.extend_from_slice(&[0, 4, ip[0], ip[1], ip[2], ip[3]]);
-        response
+        let question = honk_dns::query::QueryContext::parse(raw_query).unwrap();
+        honk_dns::response::make_address_response(raw_query, &question, &[ip.into()], ttl)
     }
 }
 
-use dns_surface_support::{
-    BlockingUpstream, StaticUpstream, a_response, a_response_with_ttl, spawn_tcp_server,
-    spawn_udp_server,
-};
+use dns_surface_support::{a_response, a_response_with_ttl, spawn_tcp_server, spawn_udp_server};
 use honk_config::dns::DnsUpstream;
 use honk_config::types::DnsProtocol;
-use honk_core::dns::forwarder::{DnsForwarder, DnsUpstreamPool, build_dns_query};
-use honk_core::dns::query::IngressProfile;
+use honk_dns::query::IngressProfile;
+use honk_dns::wire::build_dns_query;
 
-fn test_dns_forwarder(config: &Config, upstream: Arc<dyn DnsUpstreamPool>) -> Arc<DnsForwarder> {
-    let cache = Arc::new(tokio::sync::Mutex::new(dns::cache::DnsCache::new(32)));
-    let router =
-        Arc::new(dns::routing::DnsRouter::new_from_dns_config(&config.dns).expect("DNS router"));
-    Arc::new(
-        DnsForwarder::new(upstream, cache, router)
-            .with_cache_enabled(config.dns.cache.enabled)
-            .with_cache_ttl(u32::try_from(config.dns.cache.ttl).expect("test TTL fits u32"))
-            .with_stale_reply_ttl(config.dns.cache.stale_reply_ttl)
-            .with_policy_from_config(&config.dns)
-            .expect("DNS policy"),
-    )
+fn resources(config: &Config, addr: std::net::SocketAddr) -> Arc<honk_core::dns::DnsResources> {
+    let mut c = config.dns.clone();
+    c.upstream[0].address = addr.to_string();
+    c.upstream[0].protocol = DnsProtocol::Udp;
+    honk_core::dns::DnsResources::for_config(&c).unwrap()
 }
 
 fn config_for_upstream(address: std::net::SocketAddr, protocol: DnsProtocol) -> Config {
@@ -198,15 +157,14 @@ fn config_for_upstream(address: std::net::SocketAddr, protocol: DnsProtocol) -> 
     config
 }
 
-fn control_plane(mut config: Config, forwarder: Arc<DnsForwarder>) -> ControlPlane {
+fn control_plane(mut config: Config, resources: Arc<honk_core::dns::DnsResources>) -> ControlPlane {
     config.global.nfqueue_enable = false;
-    ControlPlane::new(
+    ControlPlane::new_with_dns(
         config.clone(),
         Box::new(MockEbpfBackend::new()),
         Router::new(&config.routing.rules, &config.routing.default_outbound).expect("router"),
         Arc::new(ProxyRegistry::default_resolver().expect("proxy registry")),
-        DnsResolver::new(&config.dns).expect("DNS resolver"),
-        forwarder,
+        resources,
     )
     .expect("control plane")
 }
@@ -244,13 +202,16 @@ async fn tier0_repeated_default_uses_the_last_declared_endpoint() {
         std::fs::write(&root, declaration(first.address) + &tail).unwrap();
         let config = Config::from_file(root.to_str().unwrap()).unwrap();
         config.validate_detailed().unwrap();
-        let forwarder = DnsResolver::new(&config.dns).unwrap().forwarder();
-        let reply = forwarder
-            .resolve(&build_dns_query("duplicate.invalid", 1))
+        let service = DnsResolver::new(&config.dns).unwrap().service().clone();
+        let reply = service
+            .resolve(
+                &build_dns_query("duplicate.invalid", 1),
+                IngressProfile::Internal,
+            )
             .await
             .unwrap();
         assert_eq!(
-            dns::forwarder::extract_answer_ips(&reply),
+            honk_dns::wire::extract_ips_from_dns_response(&reply),
             [std::net::IpAddr::from([192, 0, 2, 2])]
         );
     }
@@ -260,8 +221,8 @@ async fn tier0_repeated_default_uses_the_last_declared_endpoint() {
 #[tokio::test]
 async fn public_reload_surface_publishes_a_coherent_runtime() {
     let config = Config::default();
-    let upstream = StaticUpstream::new([192, 0, 2, 1]);
-    let control = control_plane(config.clone(), test_dns_forwarder(&config, upstream));
+    let upstream = spawn_udp_server([192, 0, 2, 1]).await;
+    let control = control_plane(config.clone(), resources(&config, upstream.address));
     let subscription_id = uuid::Uuid::new_v4();
     let mut replacement = Node {
         name: "published-runtime-node".into(),
@@ -292,11 +253,8 @@ async fn public_runtime_reload_replaces_hosts_snapshot_and_rejects_invalid_file(
     std::fs::write(file.path(), "full:reload-hosts.test 192.0.2.60\n")
         .expect("write initial hosts file");
     let config = Config::default();
-    let upstream = StaticUpstream::new([192, 0, 2, 1]);
-    let control = control_plane(
-        config.clone(),
-        test_dns_forwarder(&config, upstream.clone()),
-    );
+    let upstream = spawn_udp_server([192, 0, 2, 1]).await;
+    let control = control_plane(config.clone(), resources(&config, upstream.address));
     let service = control.dns_service();
     let query = build_dns_query("reload-hosts.test", 1);
 
@@ -334,8 +292,8 @@ async fn public_runtime_reload_preserves_policy_cache_then_changes_udp_and_tcp_t
     let udp = spawn_udp_server([192, 0, 2, 20]).await;
     let tcp = spawn_tcp_server([192, 0, 2, 30]).await;
     let config = config_for_upstream(udp.address, DnsProtocol::Udp);
-    let initial = StaticUpstream::new([192, 0, 2, 10]);
-    let control = control_plane(config.clone(), test_dns_forwarder(&config, initial.clone()));
+    let initial = spawn_udp_server([192, 0, 2, 10]).await;
+    let control = control_plane(config.clone(), resources(&config, initial.address));
     let service = control.dns_service();
     let query = build_dns_query("reload.example", 1);
 
@@ -406,8 +364,8 @@ async fn public_runtime_reload_preserves_policy_cache_then_changes_udp_and_tcp_t
 #[tokio::test]
 async fn public_service_rejects_malformed_and_bypasses_cache_for_uncacheable_queries() {
     let config = Config::default();
-    let upstream = StaticUpstream::new([192, 0, 2, 40]);
-    let service = dns::DnsService::with_forwarder(test_dns_forwarder(&config, upstream.clone()));
+    let upstream = spawn_udp_server([192, 0, 2, 40]).await;
+    let service = dns::DnsService::standalone(resources(&config, upstream.address));
     assert!(
         service
             .resolve(&[0_u8; 5], IngressProfile::Api)
@@ -420,10 +378,14 @@ async fn public_service_rejects_malformed_and_bypasses_cache_for_uncacheable_que
     uncacheable[10..12].copy_from_slice(&1_u16.to_be_bytes());
     uncacheable.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 5, 0, 12, 0, 1, 0]);
     for _ in 0..2 {
-        service
+        let reply = service
             .resolve(&uncacheable, IngressProfile::Api)
             .await
             .expect("uncacheable query still resolves");
+        assert_eq!(
+            honk_dns::wire::extract_ips_from_dns_response(&reply),
+            [std::net::IpAddr::from([192, 0, 2, 40])]
+        );
     }
     assert_eq!(upstream.calls(), 2);
 }
@@ -431,29 +393,27 @@ async fn public_service_rejects_malformed_and_bypasses_cache_for_uncacheable_que
 #[tokio::test]
 async fn flush_cancels_inflight_publication_without_cache_resurrection() {
     let config = Config::default();
-    let upstream = BlockingUpstream::new([192, 0, 2, 50]);
-    let service = dns::DnsService::with_forwarder(test_dns_forwarder(&config, upstream.clone()));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let upstream =
+        dns_surface_support::gated_udp([192, 0, 2, 50], entered.clone(), release.clone()).await;
+    let service = dns::DnsService::standalone(resources(&config, upstream.address));
     let query = build_dns_query("flush.example", 1);
     let resolving = {
         let service = service.clone();
         let query = query.clone();
         tokio::spawn(async move { service.resolve(&query, IngressProfile::Internal).await })
     };
-    upstream.entered.notified().await;
+    entered.notified().await;
 
     assert!(!service.flush_cache().await.expect("in-memory flush"));
-    upstream.release.notify_waiters();
+    release.notify_one();
     assert!(
         resolving.await.expect("resolution task").is_err(),
         "flush must cancel an operation from the previous publication epoch"
     );
     assert!(
-        service
-            .cache()
-            .lock()
-            .await
-            .get("flush.example:1")
-            .is_none(),
+        service.cache().snapshot(|_, _| true, 1).is_empty(),
         "cancelled response must not repopulate the cache"
     );
 }

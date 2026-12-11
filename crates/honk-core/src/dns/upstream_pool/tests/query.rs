@@ -14,7 +14,7 @@ use honk_outbound::proxy::{
 };
 
 use super::*;
-use crate::dns::forwarder::DnsUpstreamPool;
+use crate::dns::fixtures::TestExchange;
 use crate::routing::Router;
 
 #[derive(Debug)]
@@ -104,7 +104,6 @@ async fn check_udp_proxy_refusal(cached: bool, failures_before_refusal: usize) {
     let traffic = Arc::new(Router::new(&[], "direct").unwrap());
     let pool = UpstreamPool::new_with_proxy(
         &[upstream],
-        make_router(),
         Some(Arc::new(registry)),
         vec![node.clone()],
         vec![],
@@ -177,7 +176,7 @@ async fn test_udp_query() {
     });
 
     let upstream = make_upstream("test-udp", &server_address.to_string(), DnsProtocol::Udp);
-    let pool = UpstreamPool::new(&[upstream], make_router()).unwrap();
+    let pool = UpstreamPool::new(&[upstream]).unwrap();
     let result = pool
         .query("test-udp", &mock_dns_query(0x1234))
         .await
@@ -205,7 +204,7 @@ async fn configured_ecs_is_added_for_direct_route() {
         outbound: Some("direct".into()),
         ..make_upstream("ecs-direct", &server_address.to_string(), DnsProtocol::Udp)
     };
-    let pool = UpstreamPool::new(&[upstream], make_router())
+    let pool = UpstreamPool::new(&[upstream])
         .unwrap()
         .with_client_subnet(Some("203.0.113.0/24".parse().unwrap()));
     let query = mock_dns_query(0x1234);
@@ -241,7 +240,6 @@ async fn udp_prefer_ipv6_falls_back_to_ipv4_and_reuses_winner() {
     );
     let pool = UpstreamPool::new_with_proxy_and_bootstrap(
         &[upstream],
-        make_router(),
         None,
         Vec::new(),
         Vec::new(),
@@ -289,7 +287,7 @@ async fn udp_cold_retry_rechecks_route_for_alternate_address() {
         stream.write_all(&response).await.unwrap();
         query
     });
-    let (bootstrap_address, bootstrap_task) = spawn_dual_stack_bootstrap(4).await;
+    let (bootstrap_address, bootstrap_task) = spawn_dual_stack_bootstrap(2).await;
     let resolver =
         honk_outbound::bootstrap::BootstrapResolver::parse(&format!("udp://{bootstrap_address}"));
     let node = Node {
@@ -322,7 +320,6 @@ async fn udp_cold_retry_rechecks_route_for_alternate_address() {
     );
     let pool = UpstreamPool::new_with_proxy_and_bootstrap(
         &[upstream],
-        make_router(),
         Some(Arc::new(
             crate::proxy::ProxyRegistry::default_resolver().expect("proxy registry"),
         )),
@@ -414,7 +411,6 @@ async fn doh3_explicit_udp443_refusal_stops_resolved_route_fallback() {
     let upstream = make_upstream("vision-h3", "vision-h3.test/dns-query", DnsProtocol::H3);
     let pool = UpstreamPool::new_with_proxy_and_bootstrap(
         &[upstream],
-        make_router(),
         Some(Arc::new(registry)),
         vec![denied, allowed],
         Vec::new(),
@@ -470,7 +466,6 @@ async fn udp_warm_pool_answers_after_bootstrap_stops() {
     );
     let pool = UpstreamPool::new_with_proxy_and_bootstrap(
         &[upstream],
-        make_router(),
         None,
         Vec::new(),
         Vec::new(),
@@ -536,7 +531,6 @@ async fn udp_closed_current_rebuilds_without_alternate_attempt() {
     );
     let pool = UpstreamPool::new_with_proxy_and_bootstrap(
         &[upstream],
-        make_router(),
         None,
         Vec::new(),
         Vec::new(),
@@ -595,7 +589,6 @@ async fn udp_literals_respect_strict_family_strategy() {
         let upstream = make_upstream("literal", address, DnsProtocol::Udp);
         let pool = UpstreamPool::new_with_proxy_and_bootstrap(
             &[upstream],
-            make_router(),
             None,
             Vec::new(),
             Vec::new(),
@@ -641,7 +634,7 @@ async fn replacing_same_family_pool_preserves_in_flight_exchange() {
     });
     let upstream = make_upstream("replace", &address.to_string(), DnsProtocol::Udp);
     let pool = Arc::new(
-        UpstreamPool::new(&[upstream], make_router())
+        UpstreamPool::new(&[upstream])
             .unwrap()
             .with_timeouts(Duration::from_secs(1), Duration::from_secs(1)),
     );
@@ -687,7 +680,11 @@ async fn spawn_dual_stack_bootstrap(
     let task = tokio::spawn(async move {
         for _ in 0..requests {
             let mut query = [0_u8; 512];
-            let (length, source) = server.recv_from(&mut query).await.unwrap();
+            let (length, source) =
+                tokio::time::timeout(Duration::from_secs(5), server.recv_from(&mut query))
+                    .await
+                    .expect("missing dual-stack bootstrap query")
+                    .unwrap();
             let query = &query[..length];
             let qtype = u16::from_be_bytes([query[length - 4], query[length - 3]]);
             let mut response = query.to_vec();
@@ -736,7 +733,7 @@ async fn test_tcp_query_pooled() {
     });
 
     let upstream = make_upstream("test-tcp", &server_address.to_string(), DnsProtocol::Tcp);
-    let pool = UpstreamPool::new(&[upstream], make_router()).unwrap();
+    let pool = UpstreamPool::new(&[upstream]).unwrap();
     let query = mock_dns_query(0x5678);
     let first = pool.query("test-tcp", &query).await.expect("TCP query 1");
     let second = pool.query("test-tcp", &query).await.expect("TCP query 2");
@@ -797,7 +794,6 @@ async fn tcp_dns_through_a_chain_or_group_exit_crosses_both_hops_after_traffic_r
                     &address.to_string(),
                     DnsProtocol::Tcp,
                 )],
-                make_router(),
                 Some(Arc::new(
                     crate::proxy::ProxyRegistry::default_resolver().unwrap(),
                 )),
@@ -862,7 +858,7 @@ async fn test_udp_hedged_retry_on_loss() {
     });
 
     let upstream = make_upstream("hedged", &server_address.to_string(), DnsProtocol::Udp);
-    let pool = UpstreamPool::new(&[upstream], make_router()).unwrap();
+    let pool = UpstreamPool::new(&[upstream]).unwrap();
     let result = pool
         .query("hedged", &mock_dns_query(0x1234))
         .await
@@ -887,7 +883,7 @@ async fn test_udp_txid_mismatch_discarded() {
     });
 
     let upstream = make_upstream("txid", &server_address.to_string(), DnsProtocol::Udp);
-    let pool = UpstreamPool::new(&[upstream], make_router()).unwrap();
+    let pool = UpstreamPool::new(&[upstream]).unwrap();
     let result = pool
         .query("txid", &mock_dns_query(0x1234))
         .await
@@ -930,7 +926,7 @@ async fn udp_truncated_fallback_reuses_tcp_connection_and_closes_once() {
     });
 
     let upstream = make_upstream("tc", &address.to_string(), DnsProtocol::Udp);
-    let pool = UpstreamPool::new(&[upstream], make_router()).unwrap();
+    let pool = UpstreamPool::new(&[upstream]).unwrap();
     let query = mock_dns_query(0x1234);
     for _ in 0..2 {
         let result = pool
@@ -957,7 +953,7 @@ fn parses_encrypted_upstream_at_construction() {
         make_upstream("doq", "dns.adguard.com", DnsProtocol::Quic),
         make_upstream("h3", "cloudflare-dns.com/dns-query", DnsProtocol::H3),
     ];
-    let pool = UpstreamPool::new(&upstreams, make_router()).unwrap();
+    let pool = UpstreamPool::new(&upstreams).unwrap();
     assert_eq!(pool.upstream_count(), 4);
 }
 
@@ -970,23 +966,17 @@ async fn network_change_retires_dns_sockets_and_clears_answers() {
     ) {
         return;
     }
-    use crate::dns::{cache::DnsCache, forwarder::DnsForwarder, service::DnsService};
+    use crate::dns::DnsService;
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let dst = SocketAddr::from(([0, 0, 0, 0], server.local_addr().unwrap().port()));
     let calls = crate::test_support::socket_protect::recorder(false);
     let pool = Arc::new(
-        UpstreamPool::new(
-            &[make_upstream("dns", &dst.to_string(), DnsProtocol::Udp)],
-            make_router(),
-        )
-        .unwrap(),
+        UpstreamPool::new(&[make_upstream("dns", &dst.to_string(), DnsProtocol::Udp)]).unwrap(),
     );
-    let cache = Arc::new(tokio::sync::Mutex::new(DnsCache::new(16)));
-    let service = DnsService::with_forwarder(Arc::new(DnsForwarder::new(
-        pool.clone(),
-        cache.clone(),
-        make_router(),
-    )));
+    let service = DnsService::standalone({
+        let dns = honk_config::dns::DnsConfig::default();
+        crate::dns::fixtures::bound(dns, pool.clone())
+    });
     async fn roundtrip(pool: &UpstreamPool, server: &UdpSocket, id: u16) {
         let q = mock_dns_query(id);
         let exchange = pool.query("dns", &q);
@@ -1009,13 +999,20 @@ async fn network_change_retires_dns_sockets_and_clears_answers() {
         roundtrip(&pool, &server, 1).await;
         roundtrip(&pool, &server, 2).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        cache
-            .lock()
-            .await
-            .put("old".into(), mock_dns_response(2), 60);
+        let cache = service.cache();
+        let r = service.resources();
+        let k = r
+            .pipeline
+            .cache_key(
+                &honk_dns::query::QueryContext::parse(&mock_dns_query(2)).unwrap(),
+                r.pipeline.resolve_cache_id("default").unwrap(),
+                Default::default(),
+            )
+            .unwrap();
+        crate::dns::fixtures::put(&cache, &k, mock_dns_response(2));
         honk_outbound::util::advance_network_epoch();
         service.invalidate_for_network_change().await.unwrap();
-        assert!(cache.lock().await.get("old").is_none());
+        assert!(cache.lookup(&k, tokio::time::Instant::now()).is_none());
         roundtrip(&pool, &server, 3).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         pool.close().await;

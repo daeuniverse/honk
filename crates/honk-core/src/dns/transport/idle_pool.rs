@@ -135,6 +135,7 @@ impl<D: StreamDialect> StreamPool<D> {
             raw_query,
             feedback.map(super::AttemptFeedback::Admitted),
             None,
+            None,
         )
         .await
     }
@@ -144,6 +145,7 @@ impl<D: StreamDialect> StreamPool<D> {
         raw_query: &[u8],
         feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
+        retry: Option<bool>,
     ) -> anyhow::Result<Vec<u8>> {
         let routed = route.is_some();
         exchange_with_route_retry(
@@ -156,6 +158,7 @@ impl<D: StreamDialect> StreamPool<D> {
             |_| async {},
             feedback,
             route,
+            retry,
         )
         .await
     }
@@ -267,8 +270,9 @@ mod tests {
         framing::{read_length_prefixed, write_length_prefixed},
     };
     use super::*;
-    use crate::dns::{endpoint::DnsEndpoint, forwarder::build_dns_query};
+    use crate::dns::endpoint::DnsEndpoint;
     use honk_config::types::DnsProtocol;
+    use honk_dns::wire::build_dns_query;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;

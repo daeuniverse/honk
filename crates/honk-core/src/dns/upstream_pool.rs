@@ -307,6 +307,8 @@ mod entries {
     }
 }
 mod query;
+pub use query::PoolAttempt;
+mod asis;
 mod routing;
 mod transports;
 
@@ -326,7 +328,6 @@ use tokio::sync::Notify;
 
 use self::admission::AdmissionGate;
 use self::entries::{UpstreamEntry, build_entries};
-use crate::dns::routing::DnsRouter;
 use crate::proxy::ProxyRegistry;
 use crate::routing::Router;
 
@@ -388,6 +389,8 @@ type Fork = Arc<honk_outbound::runtime::OutboundRuntimeRegistry>;
 
 pub struct UpstreamPool {
     entries: Arc<HashMap<String, UpstreamEntry>>,
+    #[cfg(test)]
+    pub(crate) fixture: Option<Arc<dyn crate::dns::fixtures::WireFixture>>,
     proxy_registry: Option<Arc<ProxyRegistry>>,
     client_subnet: Option<ipnet::Ipv4Net>,
     /// DNS-only session runtime fork; never the ordinary control-plane registry.
@@ -419,20 +422,23 @@ struct AdmissionPause {
 }
 
 impl UpstreamPool {
-    pub fn new(upstreams: &[DnsUpstream], router: Arc<DnsRouter>) -> anyhow::Result<Self> {
-        Self::new_with_proxy(upstreams, router, None, Vec::new(), Vec::new())
+    #[cfg(any(test, feature = "native-api"))]
+    pub(crate) fn contains_upstream(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
+    pub fn new(upstreams: &[DnsUpstream]) -> anyhow::Result<Self> {
+        Self::new_with_proxy(upstreams, None, Vec::new(), Vec::new())
     }
 
     pub fn new_with_proxy(
         upstreams: &[DnsUpstream],
-        router: Arc<DnsRouter>,
         proxy_registry: Option<Arc<ProxyRegistry>>,
         nodes: Vec<Node>,
         groups: Vec<Group>,
     ) -> anyhow::Result<Self> {
         Self::new_with_proxy_and_bootstrap(
             upstreams,
-            router,
             proxy_registry,
             nodes,
             groups,
@@ -443,7 +449,6 @@ impl UpstreamPool {
 
     pub(crate) fn new_with_proxy_and_bootstrap(
         upstreams: &[DnsUpstream],
-        _router: Arc<DnsRouter>,
         proxy_registry: Option<Arc<ProxyRegistry>>,
         nodes: Vec<Node>,
         groups: Vec<Group>,
@@ -463,6 +468,8 @@ impl UpstreamPool {
         });
         let pool = Self {
             entries,
+            #[cfg(test)]
+            fixture: None,
             proxy_registry,
             client_subnet: None,
             runtime_generation: std::sync::OnceLock::new(),

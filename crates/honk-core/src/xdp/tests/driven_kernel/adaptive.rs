@@ -850,8 +850,8 @@ async fn serve(
         crate::ebpf::PnameSupport::Unavailable,
     ));
     let resolver = crate::dns::DnsResolver::new(&config.dns)?;
-    let forwarder = resolver.forwarder();
-    let mut plane = ControlPlane::new(
+    let forwarder = resolver.service().resources();
+    let mut plane = ControlPlane::new_with_dns(
         config.clone(),
         Box::new(crate::ebpf::userspace::UserspaceBackend::new(
             Arc::clone(&admission),
@@ -859,7 +859,6 @@ async fn serve(
         )),
         crate::routing::Router::from_config(&config.routing)?,
         Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver()?),
-        resolver,
         forwarder,
     )?
     .with_process_polling(binding)?;

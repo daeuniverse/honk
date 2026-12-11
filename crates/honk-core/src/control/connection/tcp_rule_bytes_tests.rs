@@ -189,12 +189,11 @@ async fn tcp_selection_uses_the_generation_captured_before_sniff() -> anyhow::Re
         nodes: vec![honk_config::config::DIRECT_NODE_ID],
         ..Default::default()
     });
-    let cp = ControlPlane::new(
+    let cp = ControlPlane::new_with_dns(
         config.clone(),
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         Router::from_config(&config.routing)?,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&config.dns)?,
         test_dns_forwarder(),
     )?;
     let handle = cp.spawn_handle();
@@ -282,12 +281,11 @@ async fn rule_bytes_count_final_sniffed_route_once_across_close_and_reload() -> 
             },
         );
         let router = Router::from_config(&config.routing)?;
-        let mut plane = ControlPlane::new(
+        let mut plane = ControlPlane::new_with_dns(
             config,
             Box::new(backend),
             router,
             Arc::new(registry),
-            DnsResolver::new(&Default::default())?,
             test_dns_forwarder(),
         )?;
         plane.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(

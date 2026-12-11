@@ -281,7 +281,7 @@ async fn attempt_wire(
                                 connect_timeout,
                             )
                             .await?;
-                        crate::dns::forwarder::udp_dns_probe(transport.as_ref()).await
+                        crate::dns::probe::udp_dns_probe(transport.as_ref()).await
                     }
                 }
             })
@@ -305,7 +305,7 @@ async fn attempt_wire(
 async fn tcp_dns<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized>(
     stream: &mut S,
 ) -> anyhow::Result<ProbeMeasurement> {
-    let query = crate::dns::forwarder::dns_probe_query();
+    let query = crate::dns::probe::dns_probe_query();
     let start = std::time::Instant::now();
     stream.write_u16(u16::try_from(query.len())?).await?;
     stream.write_all(&query).await?;
@@ -313,7 +313,7 @@ async fn tcp_dns<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Size
     let length = usize::from(stream.read_u16().await?);
     let mut response = vec![0; length];
     stream.read_exact(&mut response).await?;
-    crate::dns::forwarder::validate_dns_probe_response(&query, &response)?;
+    crate::dns::probe::validate_dns_probe_response(&query, &response)?;
     Ok(ProbeMeasurement {
         latency: start.elapsed(),
         observed_at: SystemTime::now(),
@@ -380,11 +380,7 @@ mod tests {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.connect(address).await.unwrap();
         let transport = honk_outbound::proxy::UdpSocketTransport::new(Arc::new(socket), address);
-        assert!(
-            crate::dns::forwarder::udp_dns_probe(&transport)
-                .await
-                .is_err()
-        );
+        assert!(crate::dns::probe::udp_dns_probe(&transport).await.is_err());
         udp.await.unwrap();
     }
 }

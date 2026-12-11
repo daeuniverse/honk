@@ -1,10 +1,10 @@
 use super::DnsController;
-use crate::dns::query::{
-    DnsRequestMeta, DnsRequestOrigin, IngressProfile, ValidatedDnsQuery, is_exact_dns_query,
-};
-use crate::dns::response::build_dns_refused;
 use crate::dns::transport::{read_length_prefixed_into, write_length_prefixed};
 use crate::observe::DnsTelemetry;
+use honk_dns::query::{
+    DnsRequestMeta, DnsRequestOrigin, IngressProfile, ValidatedDnsQuery, is_exact_dns_query,
+};
+use honk_dns::response::build_dns_refused;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -61,7 +61,7 @@ impl DnsDatagramSession<'_> {
             dns.dns_service.observer.observe_client(
                 &query,
                 Some(self.client),
-                response.outcome(),
+                (response.outcome(), response.1),
                 wire,
                 self.started.elapsed(),
             );
@@ -264,7 +264,7 @@ impl DnsController {
                 self.dns_service.observer.observe_client(
                     query,
                     Some(client_addr),
-                    None,
+                    (None, Default::default()),
                     &response,
                     started.elapsed(),
                 );
@@ -301,7 +301,7 @@ impl DnsController {
         self.dns_service.observer.observe_client(
             query,
             Some(client_addr),
-            response.outcome(),
+            (response.outcome(), response.1),
             response.wire(),
             started.elapsed(),
         );

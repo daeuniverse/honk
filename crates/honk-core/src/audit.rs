@@ -8,9 +8,9 @@ use std::time::{Duration, SystemTime};
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
-use crate::dns::outcome::DnsOutcome;
-use crate::dns::query::IngressProfile;
-use crate::dns::response::presentation;
+use honk_dns::executor::DnsOutcome;
+use honk_dns::query::IngressProfile;
+use honk_dns::response::presentation;
 
 const QUEUE_LEN: usize = 1024;
 const QUEUE_BYTES: usize = 8 * 1024 * 1024;
@@ -131,7 +131,7 @@ pub(crate) struct DnsAuditQuery {
 impl DnsAudit {
     pub(crate) fn begin_udp(&self, query: &[u8], source: SocketAddr) -> Option<DnsAuditQuery> {
         self.sender.as_ref()?;
-        let ingress = crate::dns::query::validate_exact_dns_query(query).map_or(
+        let ingress = honk_dns::query::validate_exact_dns_query(query).map_or(
             IngressProfile::Udp {
                 advertised_size: 512,
             },
@@ -319,7 +319,7 @@ fn encode(entry: &Entry, id: &str) -> Result<serde_json::Value, presentation::Pr
         "domain": question.name, "qtype": question.rtype, "qclass": question.class,
         "result": if entry.response.is_some() { "response" } else { "cancelled" },
         "rcode": rcode,
-        "response_truncated": entry.response.as_deref().is_some_and(crate::dns::response::is_truncated),
+        "response_truncated": entry.response.as_deref().is_some_and(honk_dns::response::is_truncated),
         "answers": answers, "answers_omitted": omitted,
         "answer_ips": answer_ips, "answer_cnames": answer_cnames, "answer_types": answer_types
     }))

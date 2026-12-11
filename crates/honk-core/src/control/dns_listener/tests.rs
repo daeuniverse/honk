@@ -1,5 +1,5 @@
 use super::*;
-use crate::dns::forwarder::{DnsForwarder, DnsUpstreamPool};
+use crate::dns::{DnsResources, fixtures::WireFixture};
 use crate::routing::Router;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -15,8 +15,8 @@ struct FixedAddressUpstream {
 }
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for FixedAddressUpstream {
-    async fn query(&self, _name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for FixedAddressUpstream {
+    async fn answer(&self, _name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(a_response(raw, self.address))
     }
@@ -39,40 +39,35 @@ fn a_response(query: &[u8], address: [u8; 4]) -> Vec<u8> {
     ]);
     response
 }
-fn forwarder_with_config(
+fn forwarder_with_cache(
     address: [u8; 4],
     config: &honk_config::dns::DnsConfig,
-) -> (Arc<DnsForwarder>, Arc<AtomicUsize>) {
+    cached: bool,
+) -> (Arc<DnsResources>, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let upstream = Arc::new(FixedAddressUpstream {
         address,
         calls: Arc::clone(&calls),
     });
-    let router = Arc::new(
-        crate::dns::routing::DnsRouter::new_from_dns_config(config).expect("test DNS router"),
-    );
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            upstream,
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(
-                16,
-            ))),
-            router,
-        )
-        .with_cache_enabled(false),
-    );
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(config));
+    let forwarder = {
+        let mut dns = (*(router)).clone();
+        dns.cache.enabled = cached;
+        dns.cache.max_size = 16;
+        crate::dns::fixtures::scripted(dns, upstream)
+    };
     (forwarder, calls)
 }
 
-fn forwarder(address: [u8; 4]) -> (Arc<DnsForwarder>, Arc<AtomicUsize>) {
-    forwarder_with_config(address, &honk_config::dns::DnsConfig::default())
+fn forwarder(address: [u8; 4]) -> (Arc<DnsResources>, Arc<AtomicUsize>) {
+    forwarder_with_cache(address, &honk_config::dns::DnsConfig::default(), false)
 }
 pub(in crate::control) fn controller_with_config(
     address: [u8; 4],
     config: &honk_config::dns::DnsConfig,
     udp_query_limit: usize,
 ) -> (Arc<DnsController>, Arc<AtomicUsize>) {
-    let (forwarder, calls) = forwarder_with_config(address, config);
+    let (forwarder, calls) = forwarder_with_cache(address, config, false);
     let controller = Arc::new(DnsController::new(
         forwarder,
         Arc::new(tokio::sync::RwLock::new(Box::new(
@@ -133,7 +128,7 @@ pub(in crate::control) async fn stop_listener(listener: &mut DnsListener, drain:
 }
 
 pub(in crate::control) fn query(domain: &str, txid: u16) -> Vec<u8> {
-    let mut query = crate::dns::forwarder::build_dns_query(domain, 1);
+    let mut query = honk_dns::wire::build_dns_query(domain, 1);
     query[..2].copy_from_slice(&txid.to_be_bytes());
     query
 }
@@ -240,7 +235,7 @@ fn standalone_listener_capacities_and_profiles_are_exact() {
     wire.extend_from_slice(&[0, 0, 41, 0xff, 0xff, 0, 0, 0, 0, 0, 0]);
     assert_eq!(
         validate_exact_dns_query(&wire).unwrap().ingress(),
-        crate::dns::query::IngressProfile::Udp {
+        honk_dns::query::IngressProfile::Udp {
             advertised_size: u16::MAX
         }
     );
@@ -249,7 +244,7 @@ fn standalone_listener_capacities_and_profiles_are_exact() {
     undersized[opt_class..opt_class + 2].copy_from_slice(&1u16.to_be_bytes());
     assert_eq!(
         validate_exact_dns_query(&undersized).unwrap().ingress(),
-        crate::dns::query::IngressProfile::Udp { advertised_size: 1 }
+        honk_dns::query::IngressProfile::Udp { advertised_size: 1 }
     );
 
     let mut opcode_query = query("opcode.example", 0x5252);
@@ -338,7 +333,7 @@ async fn native_log_records_bound_udp_success_and_header_only_refusal() {
     let log = api.view();
     assert_eq!(log.len(), 2);
     assert_eq!(
-        crate::dns::response::presentation::answers::status(&log[log.len() - 1].response),
+        honk_dns::response::presentation::answers::status(&log[log.len() - 1].response),
         "REFUSED"
     );
     assert_eq!(log[log.len() - 1].question.name, "refused.example.");
@@ -347,7 +342,7 @@ async fn native_log_records_bound_udp_success_and_header_only_refusal() {
         source.to_string()
     );
     assert_eq!(
-        crate::dns::forwarder::extract_answer_ips(&log[log.len() - 2].response)[0].to_string(),
+        honk_dns::wire::extract_ips_from_dns_response(&log[log.len() - 2].response)[0].to_string(),
         "192.0.2.10"
     );
 }
@@ -681,7 +676,7 @@ async fn listener_queries_acquire_the_newly_published_runtime() {
     provider.publish(crate::dns::runtime::DnsRuntime::new(
         crate::dns::runtime::DnsRuntimeParts {
             generation: crate::dns::runtime::RuntimeGeneration::new(generation),
-            forwarder: replacement_forwarder,
+            resources: replacement_forwarder,
             routing_projection: projection,
             outbound_runtime: None,
             transport: Arc::new(TestRuntimeTransport),
@@ -787,7 +782,7 @@ async fn bound_dns_projects_udp_and_each_current_tcp_frame() {
         let (first_forwarder, _) = forwarder([192, 0, 2, 10]);
         let provider = Arc::new(DnsServiceProvider::new(DnsRuntime::new(DnsRuntimeParts {
             generation: RuntimeGeneration::new(1),
-            forwarder: first_forwarder,
+            resources: first_forwarder,
             routing_projection: Arc::clone(&projection),
             outbound_runtime: None,
             transport: Arc::new(TestRuntimeTransport),
@@ -822,7 +817,7 @@ async fn bound_dns_projects_udp_and_each_current_tcp_frame() {
                 let (replacement, _) = forwarder(expected);
                 provider.publish(DnsRuntime::new(DnsRuntimeParts {
                     generation: RuntimeGeneration::new(generation),
-                    forwarder: replacement,
+                    resources: replacement,
                     routing_projection: Arc::clone(&projection),
                     outbound_runtime: None,
                     transport: Arc::new(TestRuntimeTransport),
@@ -895,7 +890,7 @@ async fn bound_dns_facts_survive_host_pause_and_rebind() {
     let controller = Arc::new(DnsController::new_with_runtime(
         Arc::new(DnsServiceProvider::new(DnsRuntime::new(DnsRuntimeParts {
             generation: RuntimeGeneration::new(1),
-            forwarder,
+            resources: forwarder,
             routing_projection: Arc::new(RoutingProjectionSnapshot::new(1, Arc::clone(&router))),
             outbound_runtime: None,
             transport: Arc::new(TestRuntimeTransport),

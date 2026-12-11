@@ -89,6 +89,7 @@ impl DohClient {
             raw_query,
             feedback.map(super::AttemptFeedback::Admitted),
             None,
+            None,
         )
         .await
     }
@@ -98,6 +99,7 @@ impl DohClient {
         raw_query: &[u8],
         feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
+        retry: Option<bool>,
     ) -> anyhow::Result<Vec<u8>> {
         let routed = route.is_some();
         exchange_with_route_retry(
@@ -117,6 +119,7 @@ impl DohClient {
             },
             feedback,
             route,
+            retry,
         )
         .await
     }
@@ -464,10 +467,11 @@ mod tests {
     #[tokio::test]
     async fn native_h2_reuse_and_stale_readiness_keep_inner_retry_evidence() {
         use super::*;
-        use crate::dns::{endpoint::DnsEndpoint, forwarder::build_dns_query};
+        use crate::dns::endpoint::DnsEndpoint;
         use crate::observe::flows::FlowStore;
         use crate::observe::test_support::EventCounts;
         use honk_config::types::DnsProtocol;
+        use honk_dns::wire::build_dns_query;
         use uuid::Uuid;
 
         let (mut config, _) = super::super::tests_proto::self_signed_server_config();
@@ -635,8 +639,8 @@ mod tests {
         use super::super::DnsSocketBudget;
         use super::*;
         use crate::dns::endpoint::DnsEndpoint;
-        use crate::dns::forwarder::build_dns_query;
         use honk_config::types::DnsProtocol;
+        use honk_dns::wire::build_dns_query;
         use std::sync::atomic::Ordering;
 
         let query = build_dns_query("example.com", 1);

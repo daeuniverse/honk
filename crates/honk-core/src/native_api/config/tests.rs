@@ -19,10 +19,8 @@ use super::coordinator::ConfigCoordinator;
 use crate::configuration::SourceUpdate;
 use crate::control::native_tests::source_administration::reload_harness::ReloadBehavior;
 use crate::control::{ControlCommand, ControlPlane, StartupDowngrades};
-use crate::dns::DnsResolver;
-use crate::dns::cache::DnsCache;
-use crate::dns::forwarder::{DnsForwarder, DnsUpstreamPool};
-use crate::dns::routing::DnsRouter;
+use crate::dns::fixtures::WireFixture;
+
 use crate::ebpf::mock::MockEbpfBackend;
 use crate::native_api::store::{DatabaseStartup, DbStore, SourceStore};
 use crate::native_api::{NativeServer, NativeState};
@@ -61,8 +59,8 @@ enum Access {
 struct NoDns;
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for NoDns {
-    async fn query(&self, _: &str, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for NoDns {
+    async fn answer(&self, _: &str, _: &[u8]) -> anyhow::Result<Vec<u8>> {
         panic!("configuration administration must not query DNS")
     }
 }
@@ -206,8 +204,11 @@ impl Fixture {
             SubscriptionSupervisor::prepare(&mut config, sub_store, diagnostics)
                 .await
                 .unwrap();
+        config = config
+            .assemble(honk_config::parser::resolve_group_filters)
+            .unwrap();
         let requirements = crate::routing::GeoRequirements::for_traffic(&config.routing.rules)
-            .union(&DnsRouter::geo_requirements(&config.dns));
+            .union(&crate::routing::GeoRequirements::for_dns(&config.dns));
         let geo = crate::routing::GeoSourceSet::load_captured(
             &requirements,
             Path::new(&config.global.data_dir),
@@ -215,19 +216,23 @@ impl Fixture {
         )
         .unwrap();
         let router = Router::from_config_with_geo_sources(&config.routing, &geo).unwrap();
-        let forwarder = Arc::new(DnsForwarder::new(
-            Arc::new(NoDns),
-            Arc::new(tokio::sync::Mutex::new(DnsCache::new(16))),
-            Arc::new(DnsRouter::new_with_geo_sources(&config.dns, &geo).unwrap()),
-        ));
-        let resolver = DnsResolver::with_forwarder(&config.dns, Arc::clone(&forwarder)).unwrap();
-        let mut control_plane = ControlPlane::new(
+        let mut pool = crate::dns::upstream_pool::UpstreamPool::new(&config.dns.upstream).unwrap();
+        pool.fixture = Some(Arc::new(NoDns));
+        let resources = crate::dns::DnsResources::build(
+            &config,
+            Arc::new(pool),
+            &geo,
+            &mut Default::default(),
+            crate::dns::ecs_probe::known_prefixes(&config.dns),
+            None,
+        )
+        .unwrap();
+        let mut control_plane = ControlPlane::new_with_dns(
             config,
             Box::new(MockEbpfBackend::new()),
             router,
             Arc::new(ProxyRegistry::default_resolver().unwrap()),
-            resolver,
-            forwarder,
+            resources,
         )
         .unwrap();
         control_plane.set_mode_state(Arc::new(parking_lot::RwLock::new(

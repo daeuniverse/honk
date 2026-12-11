@@ -4,10 +4,9 @@ use super::*;
 async fn trusted_packet_and_listener_answers_share_the_tc_projection() {
     struct Answers;
     #[async_trait::async_trait]
-    impl DnsUpstreamPool for Answers {
-        async fn query(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
-            let (name, _) =
-                crate::dns::forwarder::parse_dns_question(query).expect("valid client query");
+    impl WireFixture for Answers {
+        async fn answer(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+            let (name, _) = honk_dns::wire::parse_dns_question(query).expect("valid client query");
             Ok(a_response(
                 query,
                 if name == "example.com" {
@@ -18,21 +17,12 @@ async fn trusted_packet_and_listener_answers_share_the_tc_projection() {
             ))
         }
     }
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            Arc::new(Answers),
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(
-                16,
-            ))),
-            Arc::new(
-                crate::dns::routing::DnsRouter::new_from_dns_config(
-                    &honk_config::dns::DnsConfig::default(),
-                )
-                .unwrap(),
-            ),
-        )
-        .with_cache_enabled(false),
-    );
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(&honk_config::dns::DnsConfig::default());
+        dns.cache.enabled = false;
+        dns.cache.max_size = 16;
+        crate::dns::fixtures::scripted(dns, Arc::new(Answers))
+    };
     let (controller, backend) = projection_controller(forwarder);
     let packet_query = query_with_txid("packet.example.com", 1);
     let admission = controller.admit_query_in(true, true).unwrap();
@@ -42,12 +32,12 @@ async fn trusted_packet_and_listener_answers_share_the_tc_projection() {
             &admission,
             &crate::observe::DnsTelemetry::new(
                 &packet_query,
-                crate::dns::query::validate_exact_dns_query(&packet_query)
+                honk_dns::query::validate_exact_dns_query(&packet_query)
                     .unwrap()
                     .ingress(),
                 false,
             ),
-            crate::dns::query::DnsRequestMeta::new(None, None),
+            honk_dns::query::DnsRequestMeta::new(None, None),
             &|| false,
         ),
     )
@@ -63,12 +53,12 @@ async fn trusted_packet_and_listener_answers_share_the_tc_projection() {
             &admission,
             &crate::observe::DnsTelemetry::new(
                 &host_query,
-                crate::dns::query::validate_exact_dns_query(&host_query)
+                honk_dns::query::validate_exact_dns_query(&host_query)
                     .unwrap()
                     .ingress(),
                 false,
             ),
-            crate::dns::query::DnsRequestMeta::new(None, None),
+            honk_dns::query::DnsRequestMeta::new(None, None),
             &|| false,
         )
         .await
@@ -195,7 +185,7 @@ fn host_dns_test_router() -> Arc<Router> {
 #[ignore = "requires disposable XDP VM and real BPF maps"]
 async fn kernel_gateway_auxiliary_drain_fences_queued_fills() {
     use crate::control::netstack::auxiliary_scope;
-    use crate::dns::outcome::ProjectionSource;
+    use crate::dns::projection::ProjectionSource;
     use crate::dns::projection::{ProjectionObservation, RoutingProjectionSnapshot};
     use crate::xdp::gateway::dns::GatewayDnsBank;
     use honk_ebpf_common::xdp_gateway::{GatewayDnsKey, LocalAddressKey, gateway_dns_epoch_shard};

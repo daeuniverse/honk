@@ -3,7 +3,6 @@
 use honk_config::{Config, node, routing};
 use honk_core::{
     control::ControlPlane,
-    dns::{self, DnsResolver},
     ebpf::mock::MockEbpfBackend,
     proxy::ProxyRegistry,
     routing::{ConnectionInfo, Router},
@@ -11,36 +10,6 @@ use honk_core::{
 };
 use std::sync::Arc;
 
-/// Build a minimal DnsForwarder for integration tests.
-fn test_dns_forwarder() -> Arc<dns::forwarder::DnsForwarder> {
-    let cache = Arc::new(tokio::sync::Mutex::new(dns::cache::DnsCache::new(100)));
-    let router = Arc::new(
-        dns::routing::DnsRouter::new(&honk_config::dns::DnsRouting {
-            rules: vec![],
-            fallback: "default".into(),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let upstream_pool = Arc::new(
-        dns::upstream_pool::UpstreamPool::new(
-            &[honk_config::dns::DnsUpstream {
-                name: "default".into(),
-                address: "8.8.8.8:53".into(),
-                protocol: honk_config::types::DnsProtocol::Udp,
-                tls_server_name: None,
-                outbound: None,
-            }],
-            router.clone(),
-        )
-        .unwrap(),
-    );
-    Arc::new(dns::forwarder::DnsForwarder::new(
-        upstream_pool as Arc<dyn dns::forwarder::DnsUpstreamPool>,
-        cache,
-        router,
-    ))
-}
 use honk_ebpf_common::OutboundIndex;
 #[test]
 fn test_router_empty_config() {
@@ -329,8 +298,6 @@ async fn test_reload_rebuilds_group_manager_preserving_choices() {
         Box::new(MockEbpfBackend::new()),
         Router::new(&[], "direct").unwrap(),
         std::sync::Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
-        test_dns_forwarder(),
     )
     .unwrap();
 
@@ -473,8 +440,6 @@ async fn test_merge_subscription_nodes_full_pipeline() {
         Box::new(MockEbpfBackend::new()),
         Router::new(&rules, "direct").unwrap(),
         std::sync::Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
-        test_dns_forwarder(),
     )
     .unwrap();
     cp.set_mode_state(std::sync::Arc::new(parking_lot::RwLock::new(

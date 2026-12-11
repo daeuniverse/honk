@@ -416,12 +416,11 @@ impl Lab {
         } else {
             ProtocolEntry::new(protocol, Arc::new(CountDial(Arc::clone(&dials))))
         });
-        let mut plane = ControlPlane::new(
+        let mut plane = ControlPlane::new_with_dns(
             config,
             Box::new(backend),
             router,
             Arc::new(registry),
-            DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
             udp_test_forwarder(),
         )?;
         plane.set_mode_state(Arc::new(parking_lot::RwLock::new(

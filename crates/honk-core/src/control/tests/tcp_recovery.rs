@@ -47,12 +47,11 @@ async fn tcp_urltest_retries_the_same_leaf_through_the_remaining_exit() -> anyho
     config.ensure_builtin_nodes();
     config.global.dial_mode = "ip".into();
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-    let handle = ControlPlane::new(
+    let handle = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?
     .spawn_handle();
@@ -371,12 +370,11 @@ async fn loopback_recovery(
     config.global.dial_mode = "ip".into();
     config.global.max_concurrent_dials = 1;
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound).unwrap();
-    let handle = ControlPlane::new(
+    let handle = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap()
@@ -603,12 +601,11 @@ fn held_score_handle(
         honk_config::types::NodeProtocol::Direct,
         handler,
     ));
-    let handle = ControlPlane::new(
+    let handle = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(registry),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap()

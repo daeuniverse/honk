@@ -33,7 +33,9 @@ pub enum ExchangeTarget<'a> {
     AsIs(SocketAddr),
 }
 
-pub struct ExchangeRequest<'a> {
+pub struct ExchangeRequest<'a, S = ()> {
+    /// One leaf owns this state across protocol and address retries.
+    pub state: &'a mut S,
     pub target: ExchangeTarget<'a>,
     pub wire: &'a [u8],
     pub ingress: IngressProfile,
@@ -53,12 +55,45 @@ pub struct ExchangeReply<P> {
 }
 
 /// One call is one wire attempt. A transport requests retries and address changes instead of issuing them independently.
-pub trait UpstreamExchange: Sync {
+pub trait UpstreamExchange<S: Default + Send = ()>: Sync {
     type Promotion: Promotion;
     fn exchange(
         &self,
-        req: ExchangeRequest<'_>,
+        req: ExchangeRequest<'_, S>,
     ) -> impl Future<Output = Result<ExchangeReply<Self::Promotion>, ExchangeError>> + Send;
+    /// Scope the whole leaf, including route selection and all physical retries, under one logical lookup.
+    fn scope_leaf<F>(
+        &self,
+        _target: ExchangeTarget<'_>,
+        _wire: &[u8],
+        _speculative: bool,
+        attempts: F,
+    ) -> impl Future<Output = Result<ExchangeReply<Self::Promotion>, ExchangeError>> + Send
+    where
+        F: Future<Output = Result<ExchangeReply<Self::Promotion>, ExchangeError>> + Send,
+    {
+        attempts
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TransportCause(Arc<anyhow::Error>);
+
+impl PartialEq for TransportCause {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for TransportCause {}
+impl std::fmt::Display for TransportCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for TransportCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref().as_ref())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -95,13 +130,27 @@ pub enum ExchangeError {
     RefreshLimit,
     #[error("DNS transport: {0}")]
     Transport(Arc<str>),
+    #[error("DNS upstream: {cause}")]
+    Upstream {
+        #[source]
+        cause: TransportCause,
+        terminal: bool,
+    },
 }
 
 impl ExchangeError {
+    pub fn upstream(error: anyhow::Error, terminal: bool) -> Self {
+        Self::Upstream {
+            cause: TransportCause(Arc::new(error)),
+            terminal,
+        }
+    }
+
     fn terminal(&self) -> bool {
         matches!(
             self,
-            Self::Refused
+            Self::Upstream { terminal: true, .. }
+                | Self::Refused
                 | Self::Closed
                 | Self::BudgetExceeded
                 | Self::RefreshLimit
@@ -109,6 +158,61 @@ impl ExchangeError {
                 | Self::Overloaded
         )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_attempts<S: Default + Send, E: UpstreamExchange<S>>(
+    exchange: &E,
+    budget: &ExchangeBudget,
+    target: ExchangeTarget<'_>,
+    wire: &[u8],
+    ingress: IngressProfile,
+    id: u16,
+    ecs: EcsPolicy,
+    speculative: bool,
+    trace: &mut BranchTrace,
+) -> Result<ExchangeReply<E::Promotion>, ExchangeError> {
+    exchange
+        .scope_leaf(target, wire, speculative, async {
+            let mut state = S::default();
+            let mut address = 0;
+            let mut retry = false;
+            loop {
+                budget
+                    .charge()
+                    .inspect_err(|_| trace.events.exchange_budget_exceeded += 1)?;
+                trace.step(StepTrace::Exchange {
+                    resolve_cache_id: id,
+                    speculative,
+                    address,
+                });
+                let result = exchange
+                    .exchange(ExchangeRequest {
+                        state: &mut state,
+                        target,
+                        wire,
+                        ingress,
+                        ecs,
+                        speculative,
+                        address,
+                        retry,
+                    })
+                    .await;
+                match result {
+                    Err(ExchangeError::SpeculativeIneligible) => {
+                        budget.refund();
+                        return Err(ExchangeError::SpeculativeIneligible);
+                    }
+                    Err(ExchangeError::Retry) if !retry => retry = true,
+                    Err(ExchangeError::Retry | ExchangeError::NextAddress) if address == 0 => {
+                        address = 1;
+                        retry = false;
+                    }
+                    other => return other,
+                }
+            }
+        })
+        .await
 }
 
 pub struct ExchangeBudget(AtomicU8);
@@ -132,8 +236,9 @@ impl ExchangeBudget {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CacheAccess {
+    #[default]
     Normal,
     Bypass,
 }
@@ -173,12 +278,34 @@ pub enum Source {
 }
 
 pub struct DnsOutcome {
+    pub request_source: RouteSource,
+    pub domain: String,
+    pub qtype: u16,
     pub answer: FlightAnswer,
     pub rendered: Vec<u8>,
     pub view: WinningView,
     pub projection: ProjectionPermission,
     pub source: Source,
     pub refresh: Option<RefreshJob>,
+}
+
+impl DnsOutcome {
+    pub fn is_cached(&self) -> bool {
+        matches!(self.source, Source::Cache | Source::Stale)
+    }
+    pub fn final_upstream(&self) -> Option<&str> {
+        self.answer.leaf.as_deref()
+    }
+}
+
+impl std::fmt::Debug for DnsOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DnsOutcome")
+            .field("source", &self.source)
+            .field("qtype", &self.qtype)
+            .field("status", &self.answer.status)
+            .finish_non_exhaustive()
+    }
 }
 
 pub struct RefreshJob {
@@ -193,7 +320,7 @@ pub struct RefreshJob {
 
 impl RefreshJob {
     /// The generation owner schedules and joins refresh jobs; dropping an unstarted job releases both limits synchronously.
-    pub async fn run<E: UpstreamExchange>(
+    pub async fn run<S: Default + Send, E: UpstreamExchange<S>>(
         self,
         p: &CompiledPipeline,
         ex: &E,
@@ -208,6 +335,7 @@ impl RefreshJob {
         let (q, domain) = parse(input)?;
         let budget = ExchangeBudget::default();
         let m = Machine {
+            state: std::marker::PhantomData,
             pipeline: p,
             exchange: ex,
             q: &q,
@@ -264,6 +392,21 @@ fn parse(input: QueryInput<'_>) -> Result<(QueryContext, String), ExchangeError>
         .and_then(|n| n.to_domain_name())
         .ok_or(ExchangeError::InvalidQuery)?;
     Ok((q, domain))
+}
+
+pub fn route_source(input: QueryInput<'_>, trace: &BranchTrace) -> RouteSource {
+    if input.forced.is_some() {
+        return RouteSource::Forced;
+    }
+    match trace.steps.as_ref().and_then(|s| {
+        s.iter().find_map(|step| match step {
+            StepTrace::Rule(index) => Some(index.is_some()),
+            _ => None,
+        })
+    }) {
+        Some(true) => RouteSource::Routing,
+        _ => RouteSource::Default,
+    }
 }
 
 enum Choice<'a> {
@@ -352,19 +495,39 @@ impl CompiledPipeline {
             wire: None,
             leaf: None,
         };
+        let mut visited = trace.observing().then(Vec::new);
+        let report = |t: &BranchTrace, v: &Option<Vec<usize>>, selected| {
+            if let Some(tested) = v {
+                t.record(Evidence::Decision {
+                    domain,
+                    qtype: ty,
+                    source: input.metadata.source_ip(),
+                    response: None,
+                    tested,
+                    selected,
+                });
+            }
+        };
         for (i, (cs, l)) in self.request.rules.iter().enumerate() {
-            if self.matches(cs, &f) {
+            let (matched, count) = self.tested(cs, &f);
+            if let Some(v) = &mut visited {
+                v.push(count);
+            }
+            if matched {
                 if matches!(self.plans[l.id as usize].spec.action, Action::Hosts) {
                     if let Some(choice) = hosts(Some(*l))? {
+                        report(trace, &visited, Some(i));
                         trace.step(StepTrace::Rule(Some(i)));
                         return Ok(choice);
                     }
                     continue;
                 }
+                report(trace, &visited, Some(i));
                 trace.step(StepTrace::Rule(Some(i)));
                 return Ok(Choice::Plan(*l));
             }
         }
+        report(trace, &visited, None);
         trace.step(StepTrace::Rule(None));
         let link = self.request.fallback.ok_or(ExchangeError::NoMatch)?;
         if matches!(self.plans[link.id as usize].spec.action, Action::Hosts) {
@@ -388,7 +551,7 @@ impl CompiledPipeline {
         })
     }
 
-    pub async fn execute<E: UpstreamExchange>(
+    pub async fn execute<S: Default + Send, E: UpstreamExchange<S>>(
         &self,
         ex: &E,
         cache: &DnsCacheService,
@@ -406,7 +569,7 @@ impl CompiledPipeline {
         .await
     }
 
-    async fn resolve<E: UpstreamExchange>(
+    async fn resolve<S: Default + Send, E: UpstreamExchange<S>>(
         &self,
         ex: &E,
         cache: &DnsCacheService,
@@ -471,6 +634,9 @@ impl CompiledPipeline {
                     .render(&q)
                     .map_err(|_| ExchangeError::InvalidResponse)?;
                 return Ok(DnsOutcome {
+                    request_source: route_source(input, trace),
+                    domain,
+                    qtype: q.qtype().expect("one question").get(),
                     projection: d.answer.projection.clone(),
                     answer: d.answer,
                     rendered,
@@ -482,17 +648,18 @@ impl CompiledPipeline {
             Choice::Plan(link) => {
                 let key = self.cache_key(&q, link.id, input.metadata).unwrap();
                 let spec = &self.plans[link.id as usize].spec;
-                let reusable = input.cache == CacheAccess::Normal
-                    && q.is_cacheable()
+                let coalesce = input.cache == CacheAccess::Normal
+                    && q.is_coalescable()
                     && !spec.cache_off
                     && (!self.plans[usize::from(link.id)].uses_asis || key.asis_dst.is_some())
-                    && self.cache.enabled
                     && !spec.drop_qtype.contains(&q.qtype().unwrap().get())
                     && !matches!(
                         spec.action,
                         Action::Reply(..) | Action::Reject(_) | Action::Hosts
                     );
+                let reusable = coalesce && q.is_cacheable() && self.cache.enabled;
                 let m = Machine {
+                    state: std::marker::PhantomData,
                     pipeline: self,
                     exchange: ex,
                     q: &q,
@@ -506,6 +673,7 @@ impl CompiledPipeline {
                 let flight_key = || FlightKey::Resolve(key.clone(), epoch, input.compatibility);
                 let (d, s, r) = loop {
                     if reusable && let Some((a, refresh)) = cache.lookup(&key, Instant::now()) {
+                        trace.record(Evidence::CacheHit);
                         trace.step(StepTrace::CacheHit);
                         let r = refresh.and_then(|revision| {
                             let leaf = a.leaf.clone()?;
@@ -539,16 +707,27 @@ impl CompiledPipeline {
                             r,
                         );
                     }
-                    let leader = if reusable {
-                        match cache.flights.acquire(flight_key())? {
-                            Role::Follower(mut rx) => match rx.recv().await {
-                                Ok(result) => {
-                                    let mut d = result?;
-                                    d.answer.fresh.shared_flight = true;
-                                    break (d, Source::SharedFlight, None);
+                    let leader = if coalesce {
+                        trace.record(Evidence::CacheMiss);
+                        match cache.flights.acquire(flight_key()).inspect_err(|e| {
+                            if *e == ExchangeError::Overloaded {
+                                trace.record(Evidence::Overloaded)
+                            }
+                        })? {
+                            Role::Follower(mut rx) => {
+                                trace.record(Evidence::Joined);
+                                match rx.recv().await {
+                                    Ok(result) => {
+                                        let mut d = result?;
+                                        d.answer.fresh.shared_flight = true;
+                                        break (d, Source::SharedFlight, None);
+                                    }
+                                    Err(_) => {
+                                        trace.record(Evidence::Retry);
+                                        continue;
+                                    }
                                 }
-                                Err(_) => continue,
-                            },
+                            }
                             Role::Leader(l) => Some(l),
                         }
                     } else {
@@ -562,7 +741,10 @@ impl CompiledPipeline {
                                 ExchangeError::Timeout
                                 | ExchangeError::NextAddress
                                 | ExchangeError::Retry
-                                | ExchangeError::Transport(_),
+                                | ExchangeError::Transport(_)
+                                | ExchangeError::Upstream {
+                                    terminal: false, ..
+                                },
                             ) => true,
                             _ => false,
                         };
@@ -578,12 +760,13 @@ impl CompiledPipeline {
                         })
                         .flatten();
                     // Register before the cache becomes visible: even a leader with prefer off can have waiters with prefer on.
-                    let siblings = if reusable {
+                    let siblings = if coalesce {
                         cache.flights.rendering(flight_key())
                     } else {
                         Arc::default()
                     };
                     let (result, source) = if let Some(mut a) = stale {
+                        trace.record(Evidence::Stale);
                         let mut wire = a.template.bytes().to_vec();
                         let ttl = if self.cache.stale_reply_ttl == 0 {
                             ttl::extract_min_ttl(&wire)
@@ -712,6 +895,9 @@ impl CompiledPipeline {
             }
         }
         Ok(DnsOutcome {
+            request_source: route_source(input, trace),
+            domain,
+            qtype: ty,
             answer: a,
             rendered,
             view,
@@ -748,17 +934,16 @@ impl CompiledPipeline {
         }
     }
 
-    pub async fn execute_node_host<E: UpstreamExchange>(
+    pub async fn execute_node_host<S: Default + Send, E: UpstreamExchange<S>>(
         &self,
         ex: &E,
         host: &str,
         tags: Option<&[String]>,
         trace: &mut BranchTrace,
     ) -> Result<Option<Vec<IpAddr>>, ExchangeError> {
-        let a = wire::build_dns_query(host, 1);
-        let aaaa = wire::build_dns_query(host, 28);
-        let family = async |wire: &[u8], trace: &mut BranchTrace| {
-            let input = QueryInput::new(wire, IngressProfile::Internal);
+        let family = async |ty: u16, trace: &mut BranchTrace| {
+            let wire = wire::build_dns_query(host, ty);
+            let input = QueryInput::new(&wire, IngressProfile::Internal);
             let (q, domain) = parse(input)?;
             let (rule, link) = self.node_host.select(
                 self,
@@ -777,6 +962,7 @@ impl CompiledPipeline {
             };
             let budget = ExchangeBudget::default();
             let m = Machine {
+                state: std::marker::PhantomData,
                 pipeline: self,
                 exchange: ex,
                 q: &q,
@@ -799,7 +985,11 @@ impl CompiledPipeline {
         };
         let mut ta = BranchTrace::new(trace.steps.is_some());
         let mut tb = BranchTrace::new(trace.steps.is_some());
-        let (a, b) = futures_util::future::join(family(&a, &mut ta), family(&aaaa, &mut tb)).await;
+        let (a, b) = match self.strategy {
+            DnsStrategy::Ipv4Only => (family(1, &mut ta).await, Ok(None)),
+            DnsStrategy::Ipv6Only => (Ok(None), family(28, &mut tb).await),
+            _ => futures_util::future::join(family(1, &mut ta), family(28, &mut tb)).await,
+        };
         trace.merge(ta);
         trace.merge(tb);
         let mut ips = Vec::new();
@@ -879,8 +1069,8 @@ fn local(
     })
 }
 
-fn publish<E: UpstreamExchange>(
-    m: &Machine<'_, E>,
+fn publish<S: Default + Send, E: UpstreamExchange<S>>(
+    m: &Machine<'_, E, S>,
     mut raw: Raw<E::Promotion>,
     link: Link,
     publication: Option<Publication<'_>>,
@@ -924,7 +1114,7 @@ fn publish<E: UpstreamExchange>(
         && !crate::response::is_truncated(&raw.wire)
         && (raw.ttl.is_some() || fixed != Some(0));
     let retain = eligible && selected > 0;
-    let lifetime = if retain {
+    let lifetime = if retain && (publication.is_some() || raw.ttl.is_some()) {
         selected
     } else {
         ttl::extract_min_ttl(&raw.wire)
@@ -959,7 +1149,14 @@ fn publish<E: UpstreamExchange>(
         } else {
             CacheWrite::Positive(a.clone())
         };
-        a.fresh.revision = f.cache.publish(f.epoch, f.key, f.positive, w, |_| {});
+        a.fresh.revision = f.cache.commit(
+            f.epoch,
+            f.key,
+            f.positive,
+            w,
+            p.cache.policy.is_none_or(|c| c.persist),
+            |_| {},
+        );
     }
     if let Some(receipt) = raw.promotion
         && a.status == OutcomeStatus::Accepted

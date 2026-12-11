@@ -84,7 +84,10 @@ jobs:
           sudo install -D -m 0644 "$geo_dir/geoip.dat" /etc/dae/geoip.dat
       - name: Install the candidate harness into main
         run: |
-          cp candidate/crates/honk-core/benches/reload.rs baseline/crates/honk-core/benches/reload.rs
+          # A pre-D14 baseline cannot link the candidate's DNS crate.
+          if test -d baseline/crates/honk-dns || ! test -f baseline/crates/honk-core/benches/reload.rs; then
+            cp candidate/crates/honk-core/benches/reload.rs baseline/crates/honk-core/benches/reload.rs
+          fi
           # Compare both revisions with the candidate's compiler.
           cp candidate/rust-toolchain.toml baseline/rust-toolchain.toml
           python3 - <<'PY'
@@ -107,7 +110,7 @@ jobs:
           # Keep the workload identical; adapt only the old reload call signature.
           api = Path("baseline/crates/honk-core/src/control/reload/transaction.rs").read_text()
           legacy_reload = r"pub async fn reload_runtime_config\(\s*&self,\s*new_config:\s*Config,?\s*\)"
-          if re.search(legacy_reload, api):
+          if re.search(legacy_reload, api) and "reload_runtime_config(config, Default::default())" in Path("baseline/crates/honk-core/benches/reload.rs").read_text():
               harness = Path("baseline/crates/honk-core/benches/reload.rs")
               text = harness.read_text()
               call = "reload_runtime_config(config, Default::default())"

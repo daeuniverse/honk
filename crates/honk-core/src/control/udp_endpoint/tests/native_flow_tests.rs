@@ -517,13 +517,11 @@ async fn assert_native_udp_builtin_plan(selector_block: bool) {
     let router =
         crate::routing::Router::new(&config.routing.rules, &config.routing.default_outbound)
             .unwrap();
-    let resolver = crate::dns::DnsResolver::new(&config.dns).unwrap();
-    let mut control = crate::control::ControlPlane::new(
+    let mut control = crate::control::ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap()),
-        resolver,
         test_dns_forwarder(),
     )
     .unwrap();

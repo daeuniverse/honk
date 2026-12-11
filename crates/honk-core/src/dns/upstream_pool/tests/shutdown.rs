@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 use super::*;
-use crate::dns::forwarder::DnsUpstreamPool;
+use crate::dns::fixtures::TestExchange;
 
 #[tokio::test]
 async fn close_fences_builder_registration_for_previously_admitted_query() {
@@ -11,14 +11,11 @@ async fn close_fences_builder_registration_for_previously_admitted_query() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let address = listener.local_addr().expect("listener address");
     let pool = Arc::new(
-        UpstreamPool::new(
-            &[make_upstream(
-                "default",
-                &address.to_string(),
-                DnsProtocol::Tcp,
-            )],
-            make_router(),
-        )
+        UpstreamPool::new(&[make_upstream(
+            "default",
+            &address.to_string(),
+            DnsProtocol::Tcp,
+        )])
         .expect("pool"),
     );
     let pause = pool.arm_admission_pause_for_test();
@@ -69,7 +66,7 @@ async fn cold_session_drains_before_idle_even_without_waiters() {
     upstream.tls_server_name = Some("localhost".into());
     let budget = crate::dns::transport::DnsSocketBudget::new(1);
     let pool = Arc::new(
-        UpstreamPool::new(&[upstream], make_router())
+        UpstreamPool::new(&[upstream])
             .unwrap()
             .with_socket_budget(budget.clone())
             .with_timeouts(Duration::from_secs(30), Duration::from_secs(30)),
@@ -91,11 +88,8 @@ async fn cold_session_drains_before_idle_even_without_waiters() {
 async fn cancelled_admission_releases_concurrent_close_waiters() {
     // Given
     let pool = Arc::new(
-        UpstreamPool::new(
-            &[make_upstream("default", "127.0.0.1:9", DnsProtocol::Udp)],
-            make_router(),
-        )
-        .expect("pool"),
+        UpstreamPool::new(&[make_upstream("default", "127.0.0.1:9", DnsProtocol::Udp)])
+            .expect("pool"),
     );
     let pause = pool.arm_admission_pause_for_test();
     let query_pool = Arc::clone(&pool);
@@ -155,14 +149,11 @@ async fn close_joins_udp_receive_task_and_removes_query_path() {
         assert!(length >= response.len() - 16);
         server.send_to(&response, peer).await.expect("UDP response");
     });
-    let pool = UpstreamPool::new(
-        &[make_upstream(
-            "default",
-            &address.to_string(),
-            DnsProtocol::Udp,
-        )],
-        make_router(),
-    )
+    let pool = UpstreamPool::new(&[make_upstream(
+        "default",
+        &address.to_string(),
+        DnsProtocol::Udp,
+    )])
     .expect("pool");
     pool.query("default", &mock_dns_query(0x1234))
         .await

@@ -19,14 +19,11 @@ use super::{
     ApiError, ErrorCode, NativeState, error, full_detail, invalid_query, secrets::ListenerSecrets,
     timestamp, types::RequestId,
 };
-use crate::dns::{
-    forwarder::{CacheAccess, ResolveOptions},
-    outcome::RouteSource,
-    planner::UpstreamTag,
-    query::IngressProfile,
-    service::name_resolution::diagnostic::{DiagnosticError, DiagnosticFailure},
+use crate::dns::service::name_resolution::diagnostic::{
+    DiagnosticError, DiagnosticFailure, DiagnosticOptions,
 };
 use crate::observe::{DnsRecorder, flows::FlowStore};
+use honk_dns::{executor::CacheAccess, outcome::RouteSource, query::IngressProfile};
 
 #[derive(Serialize)]
 struct RequestRoute<'a> {
@@ -200,7 +197,7 @@ pub(super) async fn query(
         ));
     }
     let cache_mode = body.cache_mode.as_deref().unwrap_or("normal");
-    let options = ResolveOptions {
+    let options = DiagnosticOptions {
         cache: match cache_mode {
             "normal" => CacheAccess::Normal,
             "bypass" => CacheAccess::Bypass,
@@ -210,11 +207,10 @@ pub(super) async fn query(
             .upstream
             .map(|mut name| {
                 name.make_ascii_lowercase();
-                UpstreamTag::new(&name)
+                if name.is_empty() { Err(()) } else { Ok(name) }
             })
             .transpose()
             .map_err(|_| invalid())?,
-        node_host: false,
     };
     state.require_running().map_err(|_| unavailable(id))?;
     state.observation.dns.rate.admit(id)?;
@@ -242,7 +238,13 @@ pub(super) async fn query(
             Ok(outcome) => {
                 let cached = outcome.is_cached();
                 row["cached"] = json!(cached);
-                row["cache_entry_id"] = json!(outcome.cache_entry_id());
+                row["cache_entry_id"] = json!(
+                    outcome
+                        .answer
+                        .fresh
+                        .revision
+                        .map(|rev| state.dns.cache().entry_id(rev))
+                );
                 row["upstream"] = json!(if cached {
                     None
                 } else {
@@ -252,12 +254,12 @@ pub(super) async fn query(
                     source: &outcome.request_source,
                     rule: ()
                 });
-                row["status"] = json!(records::status(outcome.rendered()));
+                row["status"] = json!(records::status(&outcome.rendered));
                 if full {
                     row["answers"] = json!(
                         records::project(
                             &result.query,
-                            outcome.rendered(),
+                            &outcome.rendered,
                             IngressProfile::Api,
                             &mut budget
                         )
@@ -408,7 +410,7 @@ pub(super) async fn flush(
     empty_body(request, true, id).await?;
     let result = state
         .dns
-        .invalidate_cache(crate::dns::cache::CacheInvalidation::All)
+        .invalidate_cache(crate::dns::service::cache_control::CacheInvalidation::All)
         .await
         .map_err(|_| unavailable(id))?;
     bounded_response(

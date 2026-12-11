@@ -8,20 +8,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::fixtures;
 use criterion::{BenchmarkId, Criterion, Throughput};
-use honk_config::dns::{DnsRouting, DnsUpstream};
+use honk_config::dns::{DnsConfig, DnsUpstream};
 use honk_config::types::DnsProtocol;
-use honk_core::dns::cache::DnsCache;
 use honk_core::dns::endpoint::DnsEndpoint;
-use honk_core::dns::forwarder::{DnsForwarder, DnsUpstreamPool, build_dns_query};
-use honk_core::dns::routing::DnsRouter;
 use honk_core::dns::transport::{DialContext, TcpPool, force_dns_id_zero, restore_dns_id};
 use honk_core::dns::upstream_pool::UpstreamPool;
+use honk_dns::query::IngressProfile;
+use honk_dns::wire::build_dns_query;
 use std::hint::black_box;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::runtime::Runtime;
-use tokio::sync::Mutex;
 
 fn mock_response(txid: u16) -> Vec<u8> {
     let mut v = vec![
@@ -66,28 +65,26 @@ pub(super) fn bench_endpoint_parse(c: &mut Criterion) {
 }
 
 pub(super) fn bench_cache(c: &mut Criterion) {
-    let mut cache = DnsCache::new(10_000);
-    let resp = mock_response(0x1234);
+    let f = fixtures::fixture(Arc::new(fixtures::LoopbackExchange::immediate()), true);
     for i in 0..1000 {
-        cache.put(format!("host{i}.example.com:1"), resp.clone(), 300);
+        let (k, a) = f.entry(&format!("host{i}.example.com"));
+        f.put(&k, &a);
     }
+    let (hot, _) = f.entry("host42.example.com");
 
     let mut g = c.benchmark_group("dns_cache");
     g.throughput(Throughput::Elements(1));
     g.bench_function("get_hit", |b| {
         b.iter(|| {
-            black_box(cache.get("host42.example.com:1"));
+            black_box(f.cache.lookup(&hot, tokio::time::Instant::now()));
         });
     });
     g.bench_function("put", |b| {
         let mut i = 0u32;
         b.iter(|| {
             i = i.wrapping_add(1);
-            cache.put(
-                format!("bench{i}.example.com:1"),
-                black_box(resp.clone()),
-                60,
-            );
+            let (k, a) = f.entry(&format!("bench{i}.example.com"));
+            f.put(&k, black_box(&a));
         });
     });
     g.finish();
@@ -133,19 +130,16 @@ pub(super) fn bench_forwarder_cache_hit(c: &mut Criterion) {
             tls_server_name: None,
             outbound: None,
         }];
-        let router = Arc::new(
-            DnsRouter::new(&DnsRouting {
-                rules: vec![],
-                fallback: "default".into(),
-                ..Default::default()
-            })
-            .unwrap(),
-        );
-        let pool = Arc::new(UpstreamPool::new(&ups, router.clone()).unwrap());
-        let cache = Arc::new(Mutex::new(DnsCache::new(10_000)));
-        let fw = DnsForwarder::new(pool, cache, router);
+        let dns = DnsConfig {
+            upstream: ups.to_vec(),
+            ..Default::default()
+        };
+        let fw = honk_core::dns::DnsResolver::new(&dns)
+            .unwrap()
+            .service()
+            .clone();
         let q = build_dns_query("example.com", 1);
-        let _ = fw.resolve(&q).await.unwrap();
+        let _ = fw.resolve(&q, IngressProfile::Internal).await.unwrap();
         (fw, addr)
     });
 
@@ -154,7 +148,10 @@ pub(super) fn bench_forwarder_cache_hit(c: &mut Criterion) {
     g.throughput(Throughput::Elements(1));
     g.bench_function("cache_hit", |b| {
         b.to_async(&rt).iter(|| async {
-            let r = fw.resolve(black_box(&q)).await.unwrap();
+            let r = fw
+                .resolve(black_box(&q), IngressProfile::Internal)
+                .await
+                .unwrap();
             black_box(r);
         });
     });
@@ -246,15 +243,7 @@ pub(super) fn bench_udp_pool_exchange(c: &mut Criterion) {
             tls_server_name: None,
             outbound: None,
         }];
-        let router = Arc::new(
-            DnsRouter::new(&DnsRouting {
-                rules: vec![],
-                fallback: "u".into(),
-                ..Default::default()
-            })
-            .unwrap(),
-        );
-        ("u", Arc::new(UpstreamPool::new(&ups, router).unwrap()))
+        ("u", Arc::new(UpstreamPool::new(&ups).unwrap()))
     });
 
     let q = build_dns_query("example.com", 1);
@@ -266,10 +255,19 @@ pub(super) fn bench_udp_pool_exchange(c: &mut Criterion) {
     g.throughput(Throughput::Elements(1));
     g.bench_function("exchange", |b| {
         b.to_async(&rt).iter(|| async {
-            let r = pool
-                .query(black_box(pool_name), black_box(&q))
-                .await
-                .unwrap();
+            let r = honk_dns::executor::exchange_attempts(
+                &*pool,
+                &Default::default(),
+                honk_dns::executor::ExchangeTarget::Named(black_box(pool_name)),
+                black_box(&q),
+                IngressProfile::Internal,
+                0,
+                honk_dns::ir::EcsPolicy::Inherit,
+                false,
+                &mut Default::default(),
+            )
+            .await
+            .unwrap();
             black_box(r);
         });
     });

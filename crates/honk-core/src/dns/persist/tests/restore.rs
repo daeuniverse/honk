@@ -1,200 +1,253 @@
-use crate::dns::cache::{CacheKey, DnsCache, ExactLookup, OperationKind};
-use crate::dns::forwarder::build_dns_query;
-use crate::dns::query::{IngressProfile, QueryContext};
-use crate::dns::response::ResponseTemplate;
-
-use super::super::codec;
 use super::*;
+use honk_dns::{
+    executor::{
+        ExchangeError, ExchangeReply, ExchangeRequest, Promotion, QueryInput, Source,
+        UpstreamExchange,
+    },
+    query::DnsRequestMeta,
+};
+use std::{
+    net::{Ipv6Addr, SocketAddrV6},
+    time::Duration,
+};
 
-#[tokio::test]
-async fn exact_entry_round_trips_across_restart_and_renders_caller_txid() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db = test_db(&dir);
-    let active_policy = policy(600);
-    let (key, response, _) = fixture(
-        IngressProfile::Internal,
-        Some(active_policy.clone()),
-        upstream("default"),
-    );
-    let persister = DnsCachePersister::spawn(Arc::clone(&db));
-    persister.save(key.clone(), response.clone().into(), unix_now() + 300);
-    persister.shutdown().await.expect("shutdown");
-
-    let restored = DnsCache::new(16);
-    let restored_service = restored.service();
-    let restart = DnsCachePersister::spawn(db);
-    assert_eq!(
-        restart
-            .restore(Arc::clone(&restored_service), Some(active_policy))
-            .await
-            .expect("restore"),
-        1
-    );
-    assert!(matches!(
-        restored_service.lookup_exact(&key, true),
-        ExactLookup::Miss
-    ));
-    assert!(matches!(
-        restored_service.lookup_exact(&key, false),
-        ExactLookup::Positive { .. }
-    ));
-    let entry = restored_service.get_exact(&key).expect("exact hit");
-    let mut caller_wire = build_dns_query("example.com", 1);
-    caller_wire[0..2].copy_from_slice(&0x1234_u16.to_be_bytes());
-    let caller = QueryContext::parse(&caller_wire).expect("caller");
-    let template = ResponseTemplate::validate(&caller, &entry.response).expect("template");
-    let rendered = template.render(&caller).expect("render");
-    assert_eq!(&rendered[0..2], &0x1234_u16.to_be_bytes());
-    restored_service.expire_positive_exact_for_test(&key);
-    assert!(restored_service.get_stale_exact(&key, true).is_none());
-    assert!(restored_service.get_stale_exact(&key, false).is_some());
-    restart.shutdown().await.expect("restart shutdown");
-}
-
-#[tokio::test]
-async fn mismatched_policy_and_corrupt_or_unknown_entries_are_counted_and_skipped() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db = test_db(&dir);
-    let (key, response, _) = fixture(
-        IngressProfile::Internal,
-        Some(policy(600)),
-        upstream("default"),
-    );
-    let encoded = codec::encode(&key, &response, unix_now() + 300);
-    db.write_dns(vec![(
-        encoded.suffix.clone(),
-        unix_now() + 300,
-        encoded.bytes.clone(),
-    )])
-    .expect("write policy row");
-    let mut unknown = encoded.bytes;
-    unknown[4] = 99;
-    db.write_dns(vec![
-        ("unknown".to_string(), unix_now() + 300, unknown),
-        ("collision".to_string(), unix_now() + 300, vec![1, 2, 3]),
-    ])
-    .expect("write invalid rows");
-
-    let persister = DnsCachePersister::spawn(db);
-    assert_eq!(
-        persister
-            .restore(DnsCache::new(8).service(), Some(policy(601)))
-            .await
-            .expect("restore"),
-        0
-    );
-    let counters = persister.counters();
-    assert_eq!(counters.policy_mismatch, 1);
-    assert_eq!(counters.version_mismatch, 1);
-    assert_eq!(counters.corrupt, 1);
-    persister.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test]
-async fn exact_restore_does_not_hit_profile_scope_wire_or_policy_variants() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db = test_db(&dir);
-    let active_policy = policy(600);
-    let (key, response, _) = fixture(
-        IngressProfile::Internal,
-        Some(active_policy.clone()),
-        upstream("default"),
-    );
-    let encoded = codec::encode(&key, &response, unix_now() + 300);
-    db.write_dns(vec![(encoded.suffix, unix_now() + 300, encoded.bytes)])
-        .expect("write");
-    let cache = DnsCache::new(16);
-    let service = cache.service();
-    let persister = DnsCachePersister::spawn(db);
-    assert_eq!(
-        persister
-            .restore(Arc::clone(&service), Some(active_policy.clone()))
-            .await
-            .expect("restore"),
-        1
-    );
-    let profile = fixture(
-        IngressProfile::Tcp,
-        Some(active_policy.clone()),
-        upstream("default"),
-    )
-    .0;
-    let scope = fixture(
-        IngressProfile::Internal,
-        Some(active_policy.clone()),
-        upstream("other"),
-    )
-    .0;
-    let no_policy = fixture(IngressProfile::Internal, None, upstream("default")).0;
-    let mut wire = build_dns_query("example.com", 1);
-    wire[2] ^= 0x10;
-    let wire_query = QueryContext::parse(&wire).expect("wire variant");
-    let wire_key = CacheKey::new(
-        &wire_query,
-        Some(active_policy),
-        upstream("default"),
-        OperationKind::Resolve,
-    );
-    for variant in [profile, scope, no_policy, wire_key] {
-        assert!(service.get_exact(&variant).is_none());
+struct Unavailable;
+impl Promotion for Unavailable {
+    fn promote(self) {
+        unreachable!()
     }
-    persister.shutdown().await.expect("shutdown");
+}
+impl UpstreamExchange for Unavailable {
+    type Promotion = Unavailable;
+    async fn exchange(
+        &self,
+        _: ExchangeRequest<'_>,
+    ) -> Result<ExchangeReply<Unavailable>, ExchangeError> {
+        Err(ExchangeError::Timeout)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn strict_restore_hits_fresh_then_stale_without_crossing_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = test_db(&dir);
+    let p = pipeline(600);
+    let (key, response, _) = fixture(IngressProfile::Internal, "first");
+    let mut put = row(key.clone(), response.into(), unix_now() + 40);
+    put.view = WinningView {
+        prefer: PreferMode::Ipv4,
+        project: false,
+    };
+    let writer = DnsCachePersister::spawn(db.clone());
+    writer.enqueue(put);
+    writer.shutdown().await.unwrap();
+    let cache = fresh_cache(16);
+    let restart = DnsCachePersister::spawn(db);
+    assert_eq!(restart.restore(cache.clone(), p.clone()).await.unwrap(), 1);
+    let mut wire = key.identity.canonical_wire().to_vec();
+    wire[..2].copy_from_slice(&0x1234u16.to_be_bytes());
+    let input = QueryInput {
+        forced: Some("first"),
+        ..QueryInput::new(&wire, IngressProfile::Internal)
+    };
+    let hit = p
+        .execute(&Unavailable, &cache, input, &mut Default::default())
+        .await
+        .unwrap();
+    assert_eq!(hit.source, Source::Cache);
+    assert_eq!(&hit.rendered[..2], &[0x12, 0x34]);
+    assert_eq!(hit.answer.resolver.as_ref(), "first");
+    assert_eq!(hit.answer.winning_view.encode(), [1, 0]);
+    assert_eq!(hit.projection, ProjectionPermission::Retain);
+    assert!(
+        p.execute(
+            &Unavailable,
+            &cache,
+            QueryInput {
+                forced: Some("second"),
+                ..input
+            },
+            &mut Default::default()
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        p.execute(
+            &Unavailable,
+            &cache,
+            QueryInput {
+                ingress: IngressProfile::Tcp,
+                ..input
+            },
+            &mut Default::default()
+        )
+        .await
+        .is_err()
+    );
+    let mut flags = wire.clone();
+    flags[3] ^= 0x10;
+    assert!(
+        p.execute(
+            &Unavailable,
+            &cache,
+            QueryInput {
+                wire: &flags,
+                ..input
+            },
+            &mut Default::default()
+        )
+        .await
+        .is_err()
+    );
+    tokio::time::advance(Duration::from_secs(39)).await;
+    let refresh = p
+        .execute(&Unavailable, &cache, input, &mut Default::default())
+        .await
+        .unwrap();
+    assert!(refresh.refresh.is_some());
+    drop(refresh);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let stale = p
+        .execute(&Unavailable, &cache, input, &mut Default::default())
+        .await
+        .unwrap();
+    assert_eq!(stale.source, Source::Stale);
+    assert_eq!(stale.answer.winning_view.encode(), [1, 0]);
+    restart.shutdown().await.unwrap();
+}
+
+#[test]
+fn ipv6_scope_flowinfo_and_resolve_id_are_key_material_but_view_is_not() {
+    let p = pipeline(600);
+    let (_, response, q) = fixture(IngressProfile::Tcp, "default");
+    let id = p.request_id(&q, "example.com").unwrap();
+    let key = |scope, flow| {
+        p.cache_key(
+            &q,
+            id,
+            DnsRequestMeta::new(
+                None,
+                Some(
+                    SocketAddrV6::new("fe80::53".parse::<Ipv6Addr>().unwrap(), 53, flow, scope)
+                        .into(),
+                ),
+            ),
+        )
+        .unwrap()
+    };
+    let base = key(3, 4);
+    let mut put = row(base.clone(), response.into(), unix_now() + 120);
+    put.leaf = "asis".into();
+    let encoded = codec::encode(&put);
+    let (restored, _) = codec::decode(&encoded.suffix, &encoded.bytes, &p, unix_now()).unwrap();
+    assert_eq!(restored, base);
+    for other in [
+        key(5, 4),
+        key(3, 7),
+        CacheKey {
+            asis_dst: None,
+            ..base.clone()
+        },
+        CacheKey {
+            resolve_cache_id: p.resolve_cache_id("default").unwrap(),
+            ..base
+        },
+    ] {
+        assert_ne!(codec::key_suffix(&other), encoded.suffix);
+    }
+    put.view.project = false;
+    assert_eq!(codec::encode(&put).suffix, encoded.suffix);
 }
 
 #[tokio::test]
-async fn expired_entry_is_skipped_and_counted_once() {
-    let dir = tempfile::tempdir().expect("tempdir");
+async fn old_version_wrong_policy_invalid_view_expiry_and_hash_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
     let db = test_db(&dir);
-    let (key, response, _) = fixture(IngressProfile::Internal, None, upstream("default"));
-    let encoded = codec::encode(&key, &response, unix_now().saturating_sub(1));
-    db.write_dns(vec![(encoded.suffix, unix_now() + 300, encoded.bytes)])
-        .expect("write stale row");
-    let persister = DnsCachePersister::spawn(db);
-
+    let p = pipeline(600);
+    let mut rows = vec![];
+    for (i, tag) in ["default", "first", "second", "old", "new"]
+        .into_iter()
+        .enumerate()
+    {
+        let (mut k, w, _) = fixture(IngressProfile::Internal, tag);
+        if i == 1 {
+            let q = QueryContext::parse(k.identity.canonical_wire()).unwrap();
+            k.identity = KeyIdentity::new(&q, pipeline(601).policy);
+        }
+        let put = row(
+            k,
+            w.clone().into(),
+            if i == 3 {
+                unix_now() - 1
+            } else {
+                unix_now() + 60
+            },
+        );
+        let mut e = codec::encode(&put);
+        match i {
+            0 => e.bytes[4] = 2,
+            2 => {
+                let at = e.bytes.len() - w.len() - put.leaf.len() - 4 - 1 - 2;
+                e.bytes[at] = 0xff;
+            }
+            4 => e.suffix = "bad hash".into(),
+            _ => {}
+        }
+        rows.push((e.suffix, unix_now() + 90, e.bytes));
+    }
+    db.write_dns(rows).unwrap();
+    let actor = DnsCachePersister::spawn(db);
+    assert_eq!(actor.restore(fresh_cache(16), p).await.unwrap(), 0);
+    let c = actor.counters();
     assert_eq!(
-        persister
-            .restore(DnsCache::new(8).service(), None)
-            .await
-            .expect("restore"),
-        0
+        (c.version_mismatch, c.policy_mismatch, c.corrupt, c.stale),
+        (1, 1, 2, 1)
     );
-    assert_eq!(persister.counters().stale, 1);
-    persister.shutdown().await.expect("shutdown");
+    actor.shutdown().await.unwrap();
+}
+
+#[test]
+fn legacy_synthetic_nodata_stays_rejected_after_restore() {
+    let p = pipeline(600);
+    let (k, _, q) = fixture(IngressProfile::Internal, "default");
+    let w = honk_dns::response::make_error_response(&q, 0);
+    let mut put = row(k, w.into(), unix_now() + 60);
+    let positive = codec::encode(&put);
+    put.status = OutcomeStatus::Rejected;
+    let rejected = codec::encode(&put);
+    assert_eq!(positive.suffix, rejected.suffix);
+    assert_eq!(
+        codec::decode(&positive.suffix, &positive.bytes, &p, unix_now())
+            .unwrap()
+            .1
+            .projection,
+        ProjectionPermission::ClearFamily
+    );
+    let (_, r) = codec::decode(&rejected.suffix, &rejected.bytes, &p, unix_now()).unwrap();
+    assert_eq!(r.status, OutcomeStatus::Rejected);
+    assert_eq!(r.projection, ProjectionPermission::Retain);
 }
 
 #[test]
 fn reload_fences_each_restore_row_even_if_policy_returns() {
-    let service = DnsCache::new(8).service();
-    let old = policy(600);
-    let new = policy(601);
-    let (_, response, _) = fixture(
-        IngressProfile::Internal,
-        Some(old.clone()),
-        upstream("default"),
-    );
-    let row = |name| fixture(IngressProfile::Internal, Some(old.clone()), upstream(name)).0;
-    let epoch = service.restore_epoch(Some(&old));
+    let cache = fresh_cache(8);
+    let p = pipeline(600);
+    let epoch = cache.epoch();
     assert_eq!(
-        service.restore_row(epoch, Some(&old), || Some((
-            row("first"),
-            response.clone(),
-            60
-        ))),
-        Some(true)
+        cache.restore_if_current(epoch, p.policy, || None),
+        Some(false)
     );
-    service.publish_policy(Some(new));
-    let current = service.restore_epoch(Some(&old));
-    assert!(
-        service
-            .restore_row(current, Some(&old), || panic!("obsolete policy decoded"))
-            .is_none()
+    cache.publish_policy(Some(pipeline(601).policy));
+    assert_eq!(
+        cache.restore_if_current(cache.epoch(), p.policy, || panic!(
+            "decoded after policy change"
+        )),
+        None
     );
-    service.publish_policy(Some(old.clone()));
-    assert!(
-        service
-            .restore_row(epoch, Some(&old), || Some((row("late"), response, 60)))
-            .is_none()
+    cache.publish_policy(Some(p.policy));
+    assert_eq!(
+        cache.restore_if_current(epoch, p.policy, || panic!("decoded after epoch change")),
+        None
     );
-    assert!(service.get_exact(&row("first")).is_some());
-    assert!(service.get_exact(&row("late")).is_none());
 }

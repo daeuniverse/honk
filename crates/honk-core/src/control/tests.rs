@@ -2,7 +2,7 @@ use super::udp_dial::{UdpStaggerCallbacks, prepare_udp_plan};
 use super::*;
 use crate::control::retirement_worker::RetirementPort;
 use crate::control::udp_endpoint::UdpEndpoint;
-use crate::dns::query::{IngressProfile, is_exact_dns_query, validate_exact_dns_query};
+use honk_dns::query::{IngressProfile, is_exact_dns_query, validate_exact_dns_query};
 use honk_outbound::alive::HealthSignal::{ForceDown, ProbeFailure, ProbeSuccess};
 pub(crate) mod support;
 #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
@@ -193,12 +193,11 @@ async fn nfqueue_startup_degradation_clears_config_and_effective_flag() {
     config.global.nfqueue_enable = true;
     let backend = crate::ebpf::mock::MockEbpfBackend::new();
     let writes = backend.datapath_flags_writes.clone();
-    let mut control = ControlPlane::new(
+    let mut control = ControlPlane::new_with_dns(
         config,
         Box::new(backend),
         Router::new(&[], "direct").unwrap(),
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap();
@@ -314,12 +313,11 @@ async fn startup_failure_drops_saturated_control_receiver() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut config = Config::default();
     config.dns.bind = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut control_plane = ControlPlane::new(
+    let mut control_plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         Router::new(&[], "direct").unwrap(),
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap();
@@ -935,19 +933,19 @@ fn strict_dns_query_requires_forwarder_parseable_question() {
     // The wire's empty label chain is the root, not a malformed empty domain.
     let root = dns_query_with_qname(&[0x00]);
     assert_eq!(
-        crate::dns::forwarder::parse_dns_question(&root),
+        honk_dns::wire::parse_dns_question(&root),
         Some((".".into(), 1))
     );
     assert!(is_exact_dns_query(&root));
 
     // Non-UTF8 / binary label is wire-shaped but not consumer-parseable.
     let binary = dns_query_with_qname(&[0x01, 0xff, 0x00]);
-    assert!(crate::dns::forwarder::parse_dns_question(&binary).is_none());
+    assert!(honk_dns::wire::parse_dns_question(&binary).is_none());
     assert!(!is_exact_dns_query(&binary));
 
     // Ordinary UTF-8 name remains accepted by both.
     let ok = dns_query_payload();
-    assert!(crate::dns::forwarder::parse_dns_question(&ok).is_some());
+    assert!(honk_dns::wire::parse_dns_question(&ok).is_some());
     assert!(is_exact_dns_query(&ok));
 }
 
@@ -1457,8 +1455,8 @@ fn source_routed_dns_resolver(
     }
 
     #[async_trait::async_trait]
-    impl crate::dns::forwarder::DnsUpstreamPool for SourceRoutedUpstream {
-        async fn query(&self, upstream_name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    impl crate::dns::fixtures::WireFixture for SourceRoutedUpstream {
+        async fn answer(&self, upstream_name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
             self.queries
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let ip = if upstream_name == "selected" {
@@ -1494,24 +1492,25 @@ fn source_routed_dns_resolver(
         },
         ..Default::default()
     };
-    let router = Arc::new(crate::dns::routing::DnsRouter::new_from_dns_config(
-        &config,
-    )?);
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
     let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let forwarder = Arc::new(
-        crate::dns::forwarder::DnsForwarder::new(
+    let forwarder = {
+        let mut dns = (*(router)).clone();
+        dns.cache.enabled = false;
+        dns.cache.max_size = 1;
+        crate::dns::fixtures::scripted(
+            dns,
             Arc::new(SourceRoutedUpstream {
                 selected_ip,
                 fallback_ip,
                 queries: Arc::clone(&queries),
             }),
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(1))),
-            router,
         )
-        .with_cache_enabled(false)
-        .with_policy_from_config(&config)?,
-    );
-    Ok((DnsResolver::with_forwarder(&config, forwarder)?, queries))
+    };
+    Ok((
+        DnsResolver::with_service(crate::dns::DnsService::standalone(forwarder)),
+        queries,
+    ))
 }
 
 fn tls_client_hello(sni: &str) -> Vec<u8> {
@@ -1752,13 +1751,12 @@ async fn tcp_proxy_protocols_pass_domain_without_local_resolution() -> anyhow::R
             "127.0.0.2".parse()?,
             "127.0.0.3".parse()?,
         )?;
-        let dns_forwarder = dns_resolver.forwarder();
-        let plane = ControlPlane::new(
+        let dns_forwarder = dns_resolver.service().resources();
+        let plane = ControlPlane::new_with_dns(
             config,
             Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
             router,
             Arc::new(registry),
-            dns_resolver,
             dns_forwarder,
         )?;
         let handle = plane.spawn_handle();
@@ -1837,12 +1835,11 @@ async fn tcp_flow_over_a_chain_crosses_every_hop() -> anyhow::Result<()> {
         ..Default::default()
     });
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?;
     plane
@@ -1897,12 +1894,11 @@ async fn tcp_accounting_updates_before_close_without_a_listener() -> anyhow::Res
         ..Default::default()
     });
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?;
     plane
@@ -1991,12 +1987,11 @@ async fn tcp_idle_relay_survives_conn_state_sweep() -> anyhow::Result<()> {
     config.global.dial_mode = "ip".to_string();
     config.routing.default_outbound = "direct".to_string();
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(mock),
         router,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?;
     let handle = plane.spawn_handle();
@@ -2088,8 +2083,8 @@ async fn tcp_dns_write_error_is_returned_without_tcp_fallthrough() -> anyhow::Re
     }
 
     #[async_trait::async_trait]
-    impl crate::dns::forwarder::DnsUpstreamPool for BlockingUpstream {
-        async fn query(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    impl crate::dns::fixtures::WireFixture for BlockingUpstream {
+        async fn answer(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
             self.entered.notify_one();
             self.release.notified().await;
             Ok(dns_response_payload())
@@ -2138,12 +2133,11 @@ async fn tcp_dns_write_error_is_returned_without_tcp_fallthrough() -> anyhow::Re
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
 
-    let mut plane = ControlPlane::new(
+    let mut plane = ControlPlane::new_with_dns(
         config,
         Box::new(backend),
         router,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?;
     plane.dns_controller = production_dns_controller_with_upstream(Arc::new(BlockingUpstream {
@@ -2222,12 +2216,11 @@ async fn tcp_marked_direct_handoff_relays_and_balances_stats() -> anyhow::Result
     config.global.dial_mode = "ip".into();
     config.routing.default_outbound = "direct".into();
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(backend),
         router,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?;
     let handle = plane.spawn_handle();
@@ -3164,7 +3157,7 @@ fn production_dns_controller(
     upstream_calls: Arc<std::sync::atomic::AtomicUsize>,
     response: Vec<u8>,
 ) -> Arc<crate::control::dns_control::DnsController> {
-    use crate::dns::forwarder::{DnsForwarder, DnsUpstreamPool};
+    use crate::dns::fixtures::WireFixture;
 
     struct CountingUpstream {
         calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -3172,8 +3165,8 @@ fn production_dns_controller(
     }
 
     #[async_trait::async_trait]
-    impl DnsUpstreamPool for CountingUpstream {
-        async fn query(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    impl WireFixture for CountingUpstream {
+        async fn answer(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.response.clone())
         }
@@ -3183,23 +3176,15 @@ fn production_dns_controller(
         calls: upstream_calls,
         response,
     });
-    let router =
-        Arc::new(
-            crate::dns::routing::DnsRouter::new_from_dns_config(
-                &honk_config::dns::DnsConfig::default(),
-            )
-            .unwrap(),
-        );
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            upstream,
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(
-                16,
-            ))),
-            router,
-        )
-        .with_cache_enabled(false),
-    );
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(
+        &honk_config::dns::DnsConfig::default(),
+    ));
+    let forwarder = {
+        let mut dns = (*(router)).clone();
+        dns.cache.enabled = false;
+        dns.cache.max_size = 16;
+        crate::dns::fixtures::scripted(dns, upstream)
+    };
     Arc::new(crate::control::dns_control::DnsController::new(
         forwarder,
         Arc::new(tokio::sync::RwLock::new(Box::new(
@@ -3220,25 +3205,17 @@ fn dns_response_payload() -> Vec<u8> {
 }
 
 fn production_dns_controller_with_upstream(
-    upstream: Arc<dyn crate::dns::forwarder::DnsUpstreamPool>,
+    upstream: Arc<dyn crate::dns::fixtures::WireFixture>,
 ) -> Arc<crate::control::dns_control::DnsController> {
-    let router =
-        Arc::new(
-            crate::dns::routing::DnsRouter::new_from_dns_config(
-                &honk_config::dns::DnsConfig::default(),
-            )
-            .unwrap(),
-        );
-    let forwarder = Arc::new(
-        crate::dns::forwarder::DnsForwarder::new(
-            upstream,
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(
-                16,
-            ))),
-            router,
-        )
-        .with_cache_enabled(false),
-    );
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(
+        &honk_config::dns::DnsConfig::default(),
+    ));
+    let forwarder = {
+        let mut dns = (*(router)).clone();
+        dns.cache.enabled = false;
+        dns.cache.max_size = 16;
+        crate::dns::fixtures::scripted(dns, upstream)
+    };
     Arc::new(crate::control::dns_control::DnsController::new(
         forwarder,
         Arc::new(tokio::sync::RwLock::new(Box::new(
@@ -3259,8 +3236,8 @@ async fn udp_dns_dispatch_registers_connection_guard_before_task_poll() {
     }
 
     #[async_trait::async_trait]
-    impl crate::dns::forwarder::DnsUpstreamPool for BlockingUpstream {
-        async fn query(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    impl crate::dns::fixtures::WireFixture for BlockingUpstream {
+        async fn answer(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
             self.entered.notify_one();
             self.release.notified().await;
             Ok(dns_response_payload())
@@ -3282,12 +3259,11 @@ async fn udp_dns_dispatch_registers_connection_guard_before_task_poll() {
         )
         .with_packet(handler),
     );
-    let mut plane = ControlPlane::new(
+    let mut plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(registry),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap();
@@ -4420,12 +4396,11 @@ fn preconnect_candidates_auto_caps_at_eight() {
 }
 
 fn link_lifecycle_cp(backend: crate::ebpf::mock::MockEbpfBackend) -> ControlPlane {
-    ControlPlane::new(
+    ControlPlane::new_with_dns(
         Config::default(),
         Box::new(backend),
         Router::new(&[], "direct").unwrap(),
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap()
@@ -5069,12 +5044,11 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
                     mark: None,
                 });
             let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-            let mut control = ControlPlane::new(
+            let mut control = ControlPlane::new_with_dns(
                 config,
                 Box::new(backend),
                 router,
                 Arc::new(registry),
-                DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
                 udp_test_forwarder(),
             )?;
             let (api_address, api_server) = {

@@ -66,12 +66,12 @@ impl Fixture {
         });
         config.validate_assembled()?;
         let resolver = crate::dns::DnsResolver::new(&config.dns)?;
-        let forwarder = resolver.forwarder();
+        let forwarder = resolver.service().resources();
         let admission = Arc::new(AtomicBool::new(false));
         let pname = Arc::new(parking_lot::RwLock::new(
             crate::ebpf::PnameSupport::Unavailable,
         ));
-        let mut plane = ControlPlane::new(
+        let mut plane = ControlPlane::new_with_dns(
             config.clone(),
             Box::new(crate::ebpf::userspace::UserspaceBackend::new(
                 Arc::clone(&admission),
@@ -79,7 +79,6 @@ impl Fixture {
             )),
             crate::routing::Router::from_config(&config.routing)?,
             Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver()?),
-            resolver,
             forwarder,
         )?;
         plane.set_mode_state(Arc::new(parking_lot::RwLock::new(

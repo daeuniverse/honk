@@ -1,18 +1,17 @@
 use super::*;
-use crate::dns::forwarder::build_dns_query;
-use crate::dns::query::IngressProfile;
 use crate::dns::runtime::DnsPauseError;
 use crate::dns::service::DnsService;
 use crate::dns::upstream_pool::UpstreamPool;
 use honk_config::dns::DnsUpstream;
 use honk_config::types::DnsProtocol;
+use honk_dns::query::IngressProfile;
+use honk_dns::wire::build_dns_query;
 use tokio::io::AsyncReadExt;
 
 fn wire_runtime(
     generation: u64,
     address: std::net::SocketAddr,
     protocol: DnsProtocol,
-    cache: Arc<Mutex<DnsCache>>,
 ) -> (Arc<DnsRuntime>, Arc<UpstreamPool>) {
     let mut config = Config::default();
     config.dns.routing.fallback = "default".to_owned();
@@ -23,14 +22,13 @@ fn wire_runtime(
         tls_server_name: None,
         outbound: None,
     }];
-    let dns_router = Arc::new(DnsRouter::new_from_dns_config(&config.dns).unwrap());
-    let pool = Arc::new(UpstreamPool::new(&config.dns.upstream, Arc::clone(&dns_router)).unwrap());
-    let forwarder = Arc::new(DnsForwarder::new(pool.clone(), cache, dns_router));
+    let pool = Arc::new(UpstreamPool::new(&config.dns.upstream).unwrap());
+    let forwarder = crate::dns::fixtures::bound(config.dns, pool.clone());
     let router = Arc::new(Router::new(&[], "direct").unwrap());
     (
         DnsRuntime::new(DnsRuntimeParts {
             generation: RuntimeGeneration::new(generation),
-            forwarder,
+            resources: forwarder,
             routing_projection: Arc::new(RoutingProjectionSnapshot::new(generation, router)),
             outbound_runtime: None,
             transport: pool.clone(),
@@ -85,13 +83,23 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
             "paused DNS socket closes at peer"
         );
     });
-    let cache = Arc::new(Mutex::new(DnsCache::new(32)));
-    let saved = answer(&build_dns_query("saved.example", 1), [192, 0, 2, 1]);
-    cache
-        .lock()
-        .await
-        .put("saved".to_owned(), saved.clone(), 60);
-    let (old, _) = wire_runtime(1, address, DnsProtocol::Tcp, Arc::clone(&cache));
+    let (old, _) = wire_runtime(1, address, DnsProtocol::Tcp);
+    let cache = old.cache();
+    let wire = build_dns_query("saved.example", 1);
+    let saved = answer(&wire, [192, 0, 2, 1]);
+    let key = old
+        .resources()
+        .pipeline
+        .cache_key(
+            &honk_dns::query::QueryContext::parse(&wire).unwrap(),
+            old.resources()
+                .pipeline
+                .resolve_cache_id("default")
+                .unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+    crate::dns::fixtures::put(&cache, &key, saved.clone());
     let provider = Arc::new(DnsServiceProvider::new(Arc::clone(&old)));
     let service = DnsService::with_provider(Arc::clone(&provider));
     provider.enable_lifecycle();
@@ -109,7 +117,7 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
                     IngressProfile::Api,
                     false,
                 ),
-                crate::dns::query::DnsRequestMeta::EMPTY,
+                honk_dns::query::DnsRequestMeta::EMPTY,
                 None,
             )
             .await;
@@ -161,7 +169,7 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
             .diagnostic(
                 "paused.example",
                 &[1],
-                &crate::dns::forwarder::ResolveOptions::default(),
+                &crate::dns::service::name_resolution::diagnostic::DiagnosticOptions::default(),
                 tokio::time::Instant::now() + Duration::from_secs(1)
             )
             .await,
@@ -173,11 +181,17 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
     assert_eq!(old.lease_count(), 0);
     assert!(Arc::ptr_eq(&cache, &service.cache()));
     assert_eq!(
-        service.cache().lock().await.get("saved").unwrap().response,
+        service
+            .cache()
+            .lookup(&key, tokio::time::Instant::now())
+            .unwrap()
+            .0
+            .template
+            .bytes(),
         saved
     );
     service.flush_cache().await.unwrap();
-    assert!(cache.lock().await.is_empty());
+    assert!(cache.snapshot(|_, _| true, 1).is_empty());
 }
 
 #[tokio::test]
@@ -225,19 +239,22 @@ fn node_host_runtime(generation: u64) -> (tempfile::NamedTempFile, Arc<DnsRuntim
     .unwrap()
     .dns;
     dns.hosts = vec![file.path().to_string_lossy().into_owned()];
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            Arc::new(UnusedPool),
-            Arc::new(Mutex::new(DnsCache::new(8))),
-            Arc::new(DnsRouter::new_from_dns_config(&dns).unwrap()),
-        )
-        .with_node_hosts([("node.example".to_owned(), vec!["MyAirport".to_owned()])].into())
-        .with_hosts_from_config(&dns)
-        .unwrap(),
-    );
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(&dns);
+        dns.cache.max_size = 8;
+        let mut r = crate::dns::fixtures::scripted(dns, Arc::new(UnusedPool));
+        let tags: std::collections::HashMap<String, Vec<String>> =
+            [("node.example".to_owned(), vec!["MyAirport".to_owned()])].into();
+        let hosts = crate::dns::node_host::compile(
+            tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+            &r.pipeline,
+        );
+        Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+        r
+    };
     let runtime = DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(generation),
-        forwarder,
+        resources: forwarder,
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(
             generation,
             Arc::new(Router::new(&[], "direct").unwrap()),
@@ -347,7 +364,7 @@ async fn pinned_probe_fallback_ends_when_its_dns_lease_is_cancelled() {
         for _ in 0..2 {
             let mut wire = [0; 512];
             let (n, _) = server.recv_from(&mut wire).await.unwrap();
-            let (name, _) = crate::dns::forwarder::parse_dns_question(&wire[..n]).unwrap();
+            let (name, _) = honk_dns::wire::parse_dns_question(&wire[..n]).unwrap();
             assert_eq!(name.trim_end_matches('.'), "bootstrap-target.example");
         }
         provider.begin_pause();
@@ -385,13 +402,13 @@ async fn hosts_alias_bootstrap_uses_target_and_pause_cancels_admitted_query() {
             let mut wire = [0; 512];
             let (length, address) = server.recv_from(&mut wire).await.unwrap();
             let wire = &wire[..length];
-            let query = crate::dns::query::QueryContext::parse(wire).unwrap();
+            let query = honk_dns::query::QueryContext::parse(wire).unwrap();
             let qtype = query.qtype().unwrap().get();
             queries.push((query.qname().unwrap().to_domain_name().unwrap(), qtype));
             let response = if qtype == 1 {
                 answer(wire, [192, 0, 2, 91])
             } else {
-                crate::dns::forwarder::make_empty_response(wire, &query)
+                honk_dns::response::make_empty_response(wire, &query)
             };
             if index < 2 {
                 server.send_to(&response, address).await.unwrap();
@@ -505,7 +522,7 @@ async fn pause_retains_evicted_lease_cleanup_and_deadline_failure_after_wait_can
     let provider = DnsServiceProvider::with_deadline(Arc::clone(&oldest), Duration::from_secs(1));
     let lease = provider.try_acquire().unwrap();
     oldest
-        .forwarder()
+        .resources()
         .prefetch(&["background.example".to_owned()]);
     transport.entered.notified().await;
     for generation in 2..=6 {

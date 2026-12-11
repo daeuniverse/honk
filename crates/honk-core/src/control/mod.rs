@@ -70,7 +70,6 @@ use crate::connection_tracker::ConnectionTracker;
 use crate::control::packet_sniffer::PacketSnifferPool;
 use crate::control::udp_endpoint::{EndpointReservation, UdpEndpointPool, UdpInitLease};
 use crate::dns::DnsResolver;
-use crate::dns::query::{ValidatedDnsQuery, validate_exact_dns_query};
 #[cfg(test)]
 use crate::ebpf::{EbpfBackend, PolicyBackend};
 use crate::group::GroupManager;
@@ -90,6 +89,7 @@ use honk_config::{
     node::Node,
     types::{DialMode, NodeProtocol},
 };
+use honk_dns::query::{ValidatedDnsQuery, validate_exact_dns_query};
 use honk_ebpf_common::*;
 use honk_outbound::alive::{AliveDialerSet, IpVersion, ProbeDomain};
 use janitor::BpfJanitor;

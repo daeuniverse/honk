@@ -188,7 +188,7 @@ async fn packet_cache_reuse_preserves_only_the_original_owner_deadline() {
         family: IpVersion::V4,
         ips: &ips,
         expires_at: now + Duration::from_secs(seconds),
-        source: crate::dns::outcome::ProjectionSource::CacheEntry(revision),
+        source: crate::dns::projection::ProjectionSource::CacheEntry(revision),
     };
     projection.submit(Arc::clone(&current), row(7, 15));
     for jittered in [14, 16] {

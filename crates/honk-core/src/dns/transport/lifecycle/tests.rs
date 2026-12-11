@@ -5,15 +5,14 @@ use super::super::idle_pool::{IdlePoolState, close_idle_pool, idle_pool_exchange
 use super::*;
 use std::time::Duration;
 
-use honk_config::dns::{DnsRouting, DnsUpstream};
+use honk_config::dns::DnsUpstream;
 use honk_config::node::Node;
 use honk_config::types::DnsProtocol;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::dns::forwarder::DnsUpstreamPool;
-use crate::dns::routing::DnsRouter;
+use crate::dns::fixtures::TestExchange;
 use crate::dns::upstream_pool::UpstreamPool;
 use crate::routing::Router;
 
@@ -605,24 +604,14 @@ async fn tcp_transport_lifecycle_is_single_flight_and_closes_once() {
             connection.expect("connection task");
         }
     });
-    let router = Arc::new(
-        DnsRouter::new(&DnsRouting {
-            fallback: "tcp".to_string(),
-            ..Default::default()
-        })
-        .expect("router"),
-    );
     let pool = Arc::new(
-        UpstreamPool::new(
-            &[DnsUpstream {
-                name: "tcp".to_string(),
-                address: address.to_string(),
-                protocol: DnsProtocol::Tcp,
-                tls_server_name: None,
-                outbound: None,
-            }],
-            router,
-        )
+        UpstreamPool::new(&[DnsUpstream {
+            name: "tcp".to_string(),
+            address: address.to_string(),
+            protocol: DnsProtocol::Tcp,
+            tls_server_name: None,
+            outbound: None,
+        }])
         .expect("pool"),
     );
     let query = Arc::new(vec![
@@ -669,15 +658,7 @@ async fn proxied_quic_without_registry_fails_closed() {
         outbound: Some("proxy".into()),
     };
     let proxy = Node::from_share_link("socks5://127.0.0.1:9#proxy").unwrap();
-    let router = Arc::new(
-        DnsRouter::new(&DnsRouting {
-            fallback: "doq".into(),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let pool =
-        UpstreamPool::new_with_proxy(&[upstream], router, None, vec![proxy], vec![]).unwrap();
+    let pool = UpstreamPool::new_with_proxy(&[upstream], None, vec![proxy], vec![]).unwrap();
 
     let error = pool.query("doq", &[0; 12]).await.unwrap_err();
     let error_chain = format!("{error:#}");
@@ -715,22 +696,13 @@ async fn overlapping_close_waits_for_inflight_query_drain() {
         stream.write_all(&response).await.expect("response");
     });
     let pool = Arc::new(
-        UpstreamPool::new(
-            &[DnsUpstream {
-                name: "tcp".to_string(),
-                address: address.to_string(),
-                protocol: DnsProtocol::Tcp,
-                tls_server_name: None,
-                outbound: None,
-            }],
-            Arc::new(
-                DnsRouter::new(&DnsRouting {
-                    fallback: "tcp".to_string(),
-                    ..Default::default()
-                })
-                .expect("router"),
-            ),
-        )
+        UpstreamPool::new(&[DnsUpstream {
+            name: "tcp".to_string(),
+            address: address.to_string(),
+            protocol: DnsProtocol::Tcp,
+            tls_server_name: None,
+            outbound: None,
+        }])
         .expect("pool"),
     );
     let query_pool = Arc::clone(&pool);
@@ -783,22 +755,13 @@ async fn query_paused_in_leaf_routing_cannot_publish_after_close() {
         stream.write_all(&response).await.expect("response");
     });
     let pool = Arc::new(
-        UpstreamPool::new(
-            &[DnsUpstream {
-                name: "tcp".to_string(),
-                address: address.to_string(),
-                protocol: DnsProtocol::Tcp,
-                tls_server_name: None,
-                outbound: None,
-            }],
-            Arc::new(
-                DnsRouter::new(&DnsRouting {
-                    fallback: "tcp".to_string(),
-                    ..Default::default()
-                })
-                .expect("dns router"),
-            ),
-        )
+        UpstreamPool::new(&[DnsUpstream {
+            name: "tcp".to_string(),
+            address: address.to_string(),
+            protocol: DnsProtocol::Tcp,
+            tls_server_name: None,
+            outbound: None,
+        }])
         .expect("pool"),
     );
     pool.set_traffic_router_snapshot(Arc::new(
@@ -851,22 +814,13 @@ async fn stalled_tls_setups_use_dial_timeout_for_dot_and_doh() {
             DnsProtocol::Https => format!("localhost:{}/dns-query", address.port()),
             _ => address.to_string(),
         };
-        let pool = UpstreamPool::new(
-            &[DnsUpstream {
-                name: "tls".to_string(),
-                address: endpoint,
-                protocol,
-                tls_server_name: Some("localhost".to_string()),
-                outbound: None,
-            }],
-            Arc::new(
-                DnsRouter::new(&DnsRouting {
-                    fallback: "tls".to_string(),
-                    ..Default::default()
-                })
-                .expect("router"),
-            ),
-        )
+        let pool = UpstreamPool::new(&[DnsUpstream {
+            name: "tls".to_string(),
+            address: endpoint,
+            protocol,
+            tls_server_name: Some("localhost".to_string()),
+            outbound: None,
+        }])
         .expect("pool")
         .with_timeouts(Duration::from_secs(5), Duration::from_millis(20));
 

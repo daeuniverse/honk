@@ -1,5 +1,5 @@
 use super::*;
-use crate::dns::forwarder::{DnsForwarder, DnsUpstreamPool};
+use crate::dns::{DnsResources, fixtures::WireFixture};
 use crate::routing::Router;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

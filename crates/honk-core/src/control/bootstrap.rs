@@ -6,57 +6,51 @@ impl ControlPlane {
         ebpf: Box<dyn crate::ebpf::PolicyBackend>,
         router: Router,
         proxy_registry: std::sync::Arc<ProxyRegistry>,
-        dns_resolver: DnsResolver,
-        dns_forwarder: std::sync::Arc<crate::dns::forwarder::DnsForwarder>,
     ) -> anyhow::Result<Self> {
-        drop(dns_resolver);
-        let config = if config.nodes.iter().any(|node| node.chain_hops().is_some()) {
+        let config = if config.nodes.iter().any(|n| n.chain_hops().is_some()) {
             config.assemble(honk_config::parser::resolve_programmatic_groups)?
         } else {
             config
         };
-        let dns_router = dns_forwarder.routing_snapshot();
-        let dns_upstream_pool = Arc::new(
+        let pool = Arc::new(
             crate::dns::upstream_pool::UpstreamPool::new_with_proxy_and_bootstrap(
                 &config.dns.upstream,
-                dns_router,
-                Some(Arc::clone(&proxy_registry)),
+                Some(proxy_registry.clone()),
                 config.nodes.clone(),
                 config.groups.clone(),
                 honk_outbound::bootstrap::BootstrapResolver::parse(
                     &config.global.bootstrap_resolver,
                 ),
                 config.dns.strategy,
-            )?
-            .with_socket_budget(dns_forwarder.socket_budget().clone())
-            .with_client_subnet(config.dns.effective_client_subnet()?),
+            )?,
         );
-        Self::new_with_upstream_pool(
-            config,
-            ebpf,
-            router,
-            proxy_registry,
-            dns_forwarder,
-            dns_upstream_pool,
-        )
+        let geo = crate::routing::GeoSourceSet::load(&crate::routing::GeoRequirements::for_dns(
+            &config.dns,
+        ));
+        let resources = crate::dns::DnsResources::build(
+            &config,
+            pool,
+            &geo,
+            &mut crate::routing::SharedMatchers::default(),
+            crate::dns::ecs_probe::known_prefixes(&config.dns),
+            None,
+        )?;
+        Self::new_with_dns(config, ebpf, router, proxy_registry, resources)
     }
 
-    /// The supplied DNS pool and forwarder must use the assembled configuration.
-    pub fn new_with_upstream_pool(
+    pub fn new_with_dns(
         config: Config,
         ebpf: Box<dyn crate::ebpf::PolicyBackend>,
         router: Router,
-        proxy_registry: std::sync::Arc<ProxyRegistry>,
-        dns_forwarder: std::sync::Arc<crate::dns::forwarder::DnsForwarder>,
-        dns_upstream_pool: Arc<crate::dns::upstream_pool::UpstreamPool>,
+        proxy_registry: Arc<ProxyRegistry>,
+        resources: Arc<crate::dns::DnsResources>,
     ) -> anyhow::Result<Self> {
         Self::new_with_upstream_pool_and_budget(
             config,
             ebpf,
             router,
             proxy_registry,
-            dns_forwarder,
-            dns_upstream_pool,
+            resources,
             ResourceBudget::for_nofile(MAX_EFFECTIVE_NOFILE),
             Arc::default(),
             PlaneHost::Daemon,
@@ -69,23 +63,16 @@ impl ControlPlane {
         mut ebpf: Box<dyn crate::ebpf::PolicyBackend>,
         router: Router,
         proxy_registry: std::sync::Arc<ProxyRegistry>,
-        dns_forwarder: std::sync::Arc<crate::dns::forwarder::DnsForwarder>,
-        dns_upstream_pool: Arc<crate::dns::upstream_pool::UpstreamPool>,
+        resources: Arc<crate::dns::DnsResources>,
         resource_budget: ResourceBudget,
         degradations: Arc<crate::degradations::Degradations>,
         host: PlaneHost,
     ) -> anyhow::Result<Self> {
         #[cfg(not(feature = "dns-syslog"))]
         crate::audit::validate_config(&config.global)?;
-        crate::validate_runtime_dns(&config.dns, || {
-            honk_config::diagnostic::DiagnosticSources::new(None).root()
-        })?;
         config.validate_assembled()?;
+        let dns_upstream_pool = resources.pool.clone();
         let dns_socket_budget = dns_upstream_pool.socket_budget().clone();
-        anyhow::ensure!(
-            dns_socket_budget.shares_admission(dns_forwarder.socket_budget()),
-            "DNS forwarder and upstream pool must share socket admission"
-        );
         anyhow::ensure!(
             dns_socket_budget.limit() <= resource_budget.dns_sockets,
             "DNS socket admission exceeds its descriptor partition"
@@ -189,7 +176,7 @@ impl ControlPlane {
         let initial_runtime = crate::dns::runtime::DnsRuntime::with_bootstrap(
             crate::dns::runtime::DnsRuntimeParts {
                 generation: crate::dns::runtime::RuntimeGeneration::new(0),
-                forwarder: dns_forwarder.clone(),
+                resources,
                 routing_projection: Arc::new(crate::dns::runtime::RoutingProjectionSnapshot::new(
                     0,
                     Arc::clone(&pinned_router),

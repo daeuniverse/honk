@@ -64,7 +64,7 @@ impl CapturedConfig {
 
     pub(crate) fn with_geo(mut self, geo: GeoSourceSet) -> Result<Self, DetailedConfigError> {
         let requirements = GeoRequirements::for_traffic(&self.config.routing.rules)
-            .union(&DnsRouter::geo_requirements(&self.config.dns));
+            .union(&GeoRequirements::for_dns(&self.config.dns));
         let source = &self.sources[0].source;
         self.dependencies.retain(|dependency| !dependency.asset);
         self.dependencies.extend(
@@ -93,11 +93,12 @@ impl CapturedConfig {
         } = self;
         let source = &sources[0].source;
         profile.validate_datapath(&config, source)?;
-        let dns_requirements = DnsRouter::geo_requirements(&config.dns);
+        let dns_requirements = GeoRequirements::for_dns(&config.dns);
         let requirements =
             GeoRequirements::for_traffic(&config.routing.rules).union(&dns_requirements);
         geo.validate(&requirements)
             .map_err(|cause| dependency_error(source, "routing", cause))?;
+        let hosts_digest = hosts.fingerprint();
         let hosts = hosts
             .parse()
             .map_err(|cause| dependency_error(source, "dns", cause))?;
@@ -117,18 +118,14 @@ impl CapturedConfig {
                 "routing configuration cannot be compiled",
             )
         })?;
-        DnsRouter::new_with_geo_sources(&config.dns, &geo).map_err(|_| {
-            error(
-                source,
-                "dns",
-                "invalid-dns-config",
-                "DNS routing configuration cannot be compiled",
-            )
-        })?;
-        PolicyId::from_config_with_artifacts(
+        honk_dns::compiler::compile(
             &config.dns,
-            &hosts.fingerprint(),
-            &geo.fingerprint_for(&dns_requirements),
+            &geo.assets(&dns_requirements),
+            &mut Default::default(),
+            hosts,
+            &crate::dns::ecs_probe::known_prefixes(&config.dns),
+            hosts_digest,
+            geo.fingerprint_for(&dns_requirements),
         )
         .map_err(|_| {
             error(
@@ -201,7 +198,7 @@ impl ValidatedConfig {
             }
         }
         let requirements = GeoRequirements::for_traffic(&self.config.routing.rules)
-            .union(&DnsRouter::geo_requirements(&self.config.dns));
+            .union(&GeoRequirements::for_dns(&self.config.dns));
         let mut dependencies = if let Some(geo) = &self.geo_sources {
             geo_dependencies(geo, &requirements)?
         } else {

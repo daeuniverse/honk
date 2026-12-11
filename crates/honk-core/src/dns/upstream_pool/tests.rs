@@ -12,18 +12,6 @@ use honk_config::node::{Group, Node};
 use honk_config::types::DnsProtocol;
 
 use super::*;
-use crate::dns::routing::DnsRouter;
-
-fn make_router() -> Arc<DnsRouter> {
-    Arc::new(
-        DnsRouter::new(&honk_config::dns::DnsRouting {
-            rules: vec![],
-            fallback: "default".into(),
-            ..Default::default()
-        })
-        .unwrap(),
-    )
-}
 
 fn make_upstream(name: &str, address: &str, protocol: DnsProtocol) -> DnsUpstream {
     DnsUpstream {

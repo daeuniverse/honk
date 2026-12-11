@@ -108,8 +108,8 @@ pub(crate) async fn capture_assets(
     dns: &crate::dns::DnsService,
 ) -> Result<(Vec<GeoAssetSnapshot>, Arc<honk_config::Config>), ApiError> {
     let (current, forwarder) = dns.provider().map_or_else(
-        || (published.load(), dns.forwarder()),
-        |p| p.with_current(|runtime| (published.load(), Arc::clone(runtime.forwarder()))),
+        || (published.load(), dns.resources()),
+        |p| p.with_current(|runtime| (published.load(), Arc::clone(runtime.resources()))),
     );
     Ok((
         loaded_assets(&current, &forwarder)?,
@@ -119,10 +119,10 @@ pub(crate) async fn capture_assets(
 
 fn loaded_assets(
     current: &crate::control::PublishedGeneration,
-    forwarder: &crate::dns::forwarder::DnsForwarder,
+    resources: &crate::dns::DnsResources,
 ) -> Result<Vec<GeoAssetSnapshot>, ApiError> {
     let mut assets = current.router.geo().as_ref().to_vec();
-    for asset in forwarder.routing_snapshot().geo().as_ref().iter().cloned() {
+    for asset in resources.geo.as_ref().iter().cloned() {
         if let Some(previous) = assets
             .iter_mut()
             .find(|previous| previous.kind == asset.kind)
@@ -267,9 +267,8 @@ pub(crate) fn project(
 ) -> GeoData {
     let secrets = sources.secrets_with(active);
     let status = geodata.map(|geodata| {
-        let requirements = GeoRequirements::for_traffic(&active.routing.rules).union(
-            &crate::dns::routing::DnsRouter::geo_requirements(&active.dns),
-        );
+        let requirements = GeoRequirements::for_traffic(&active.routing.rules)
+            .union(&crate::routing::GeoRequirements::for_dns(&active.dns));
         let mut status = geodata.status_json(timestamp);
         status["required_codes"] = assets
             .iter()
@@ -331,7 +330,7 @@ pub(super) fn capability(
     state: &NativeState,
     current: &crate::control::PublishedGeneration,
 ) -> Value {
-    match loaded_assets(current, &state.dns.forwarder()) {
+    match loaded_assets(current, &state.dns.resources()) {
         Ok(assets) => {
             let can_update = updatable(state, &current.config.experimental.native_api, &assets);
             let mut value = json!({"available": true, "can_update": can_update,

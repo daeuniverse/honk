@@ -355,6 +355,14 @@ fn normalize_hostname(hostname: &str) -> String {
 impl HostsTable {
     /// Follow a hosts alias for a node server host. Direct address matches
     /// do not claim the original host; an alias may end at an address entry.
+    pub fn has_aliases(&self) -> bool {
+        self.has_aliases
+    }
+
+    pub fn is_alias(&self, domain: &str) -> bool {
+        self.has_aliases && matches!(self.target_for(domain), Some(HostsTarget::Alias(_)))
+    }
+
     pub fn node_host_alias(&self, host: &str) -> anyhow::Result<Option<NodeHostAlias>> {
         if !self.has_aliases {
             return Ok(None);
@@ -517,3 +525,6 @@ fn append_name(wire: &mut Vec<u8>, name: &str) {
     }
     wire.push(0);
 }
+
+#[cfg(test)]
+mod tests;

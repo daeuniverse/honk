@@ -8,6 +8,10 @@ use honk_outbound::proxy::{DialFailureScope, dial_failure_scope};
 #[derive(Default)]
 pub(crate) struct RouteFailures(Vec<(DialKey, IpVersion)>);
 
+#[derive(Debug, thiserror::Error)]
+#[error("DNS transport requests its single protocol retry")]
+pub(crate) struct ProtocolRetry;
+
 pub(crate) enum RouteExchange<'a> {
     Tcp(TcpRouteExchange<'a>),
     Packet(&'a OwnedTarget),
@@ -121,6 +125,7 @@ where
         reset,
         feedback.map(super::AttemptFeedback::Admitted),
         None,
+        None,
     )
     .await
 }
@@ -132,6 +137,7 @@ pub(super) async fn exchange_with_route_retry<Once, Fut, Reset, ResetFut>(
     reset: Reset,
     feedback: Option<super::AttemptFeedback>,
     route: Option<RouteExchange<'_>>,
+    external_retry: Option<bool>,
 ) -> anyhow::Result<Vec<u8>>
 where
     Once: Fn(Option<super::AttemptFeedback>) -> Fut,
@@ -154,7 +160,9 @@ where
     };
     let (result, stamp, previous_error) = match first_result {
         Ok(response) => (Ok(response), first_stamp, None),
-        Err(first) if !should_retry(&first) => (Err(first), first_stamp, None),
+        Err(first) if external_retry == Some(true) || !should_retry(&first) => {
+            (Err(first), first_stamp, None)
+        }
         Err(first) => {
             if let Some(reporter @ super::AttemptFeedback::Deferred(_)) = &reporter {
                 let current = reporter.finish(score_failure(score_target, route.is_some(), &first));
@@ -164,6 +172,9 @@ where
             }
             record_reset(label);
             reset(&first).await;
+            if external_retry.is_some() {
+                return Err(first.context(ProtocolRetry));
+            }
             if let Some(reporter) = &reporter {
                 reporter.restart()?;
             }

@@ -1,7 +1,7 @@
 use crate::control::retirement_worker::RetirementWorker;
 use crate::control::udp_endpoint::UdpEndpointPool;
 use crate::control::{ControlPlane, ControlPlaneHandle};
-use crate::dns::{self, DnsResolver};
+use crate::dns::{self};
 use crate::ebpf::mock::MockEbpfBackend;
 use crate::proxy::ProxyRegistry;
 use crate::routing::Router;
@@ -497,23 +497,24 @@ impl honk_outbound::proxy::PacketOutbound for UdpTestHandler {
     }
 }
 
-pub(in crate::control) fn udp_test_forwarder() -> Arc<crate::dns::forwarder::DnsForwarder> {
-    let router = Arc::new(
-        crate::dns::routing::DnsRouter::new(&honk_config::dns::DnsRouting {
+pub(in crate::control) fn udp_test_forwarder() -> Arc<crate::dns::DnsResources> {
+    let router = Arc::new(honk_config::dns::DnsConfig {
+        routing: honk_config::dns::DnsRouting::clone(&honk_config::dns::DnsRouting {
             rules: vec![],
             fallback: "default".into(),
             ..Default::default()
-        })
-        .unwrap(),
-    );
-    Arc::new(
-        crate::dns::forwarder::DnsForwarder::new(
-            Arc::new(crate::dns::upstream_pool::UpstreamPool::new(&[], router.clone()).unwrap()),
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(1))),
-            router,
+        }),
+        ..Default::default()
+    });
+    {
+        let mut dns = (*(router)).clone();
+        dns.cache.enabled = false;
+        dns.cache.max_size = 1;
+        crate::dns::fixtures::bound(
+            dns,
+            Arc::new(crate::dns::upstream_pool::UpstreamPool::new(&[]).unwrap()),
         )
-        .with_cache_enabled(false),
-    )
+    }
 }
 pub(super) fn udp_test_config(
     default_outbound: &str,
@@ -583,12 +584,11 @@ pub(super) fn udp_test_handle_with_default_pool(
         )
         .with_packet(handler),
     );
-    ControlPlane::new(
+    ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(registry),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap()
@@ -611,12 +611,11 @@ pub(super) fn udp_test_handle_with_reply_factory(
         )
         .with_packet(handler),
     );
-    let mut control_plane = ControlPlane::new(
+    let mut control_plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(registry),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap();
@@ -710,8 +709,6 @@ pub(crate) fn control_plane(config: Config) -> ControlPlane {
         Box::new(MockEbpfBackend::new()),
         Router::new(&[], "direct").expect("test router"),
         Arc::new(ProxyRegistry::default_resolver().expect("test proxy registry")),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).expect("test DNS resolver"),
-        test_dns_forwarder(),
     )
     .expect("test control plane")
 }
@@ -720,32 +717,30 @@ pub(crate) fn tcp_slots(plane: &ControlPlane) -> Arc<tokio::sync::Semaphore> {
     Arc::clone(&plane.concurrency_limit)
 }
 
-pub(in crate::control) fn test_dns_forwarder() -> Arc<dns::forwarder::DnsForwarder> {
-    let cache = Arc::new(tokio::sync::Mutex::new(dns::cache::DnsCache::new(100)));
-    let router = Arc::new(
-        dns::routing::DnsRouter::new(&honk_config::dns::DnsRouting {
+pub(in crate::control) fn test_dns_forwarder() -> Arc<dns::DnsResources> {
+    let router = Arc::new(honk_config::dns::DnsConfig {
+        routing: honk_config::dns::DnsRouting::clone(&honk_config::dns::DnsRouting {
             rules: vec![],
             fallback: "default".into(),
             ..Default::default()
-        })
-        .unwrap(),
-    );
+        }),
+        ..Default::default()
+    });
     let upstream_pool = Arc::new(
-        dns::upstream_pool::UpstreamPool::new(
-            &[honk_config::dns::DnsUpstream {
-                name: "default".into(),
-                address: "8.8.8.8:53".into(),
-                protocol: honk_config::types::DnsProtocol::Udp,
-                tls_server_name: None,
-                outbound: None,
-            }],
-            router.clone(),
-        )
+        dns::upstream_pool::UpstreamPool::new(&[honk_config::dns::DnsUpstream {
+            name: "default".into(),
+            address: "8.8.8.8:53".into(),
+            protocol: honk_config::types::DnsProtocol::Udp,
+            tls_server_name: None,
+            outbound: None,
+        }])
         .unwrap(),
     );
-    dns::forwarder::DnsForwarder::new(upstream_pool, cache, router)
-        .with_cache_enabled(false)
-        .into()
+    {
+        let mut dns = (*(router)).clone();
+        dns.cache.enabled = false;
+        crate::dns::fixtures::bound(dns, upstream_pool)
+    }
 }
 
 pub(in crate::control) fn changed_routing_config() -> Config {

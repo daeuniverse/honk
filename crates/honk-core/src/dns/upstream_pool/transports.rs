@@ -201,6 +201,7 @@ impl PooledTransport {
         raw_query: &[u8],
         feedback: Option<AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
+        retry: bool,
     ) -> anyhow::Result<Vec<u8>> {
         let (upstream, carrier) = match self {
             Self::Tcp(_) => ("tcp", "tcp"),
@@ -211,11 +212,31 @@ impl PooledTransport {
         };
         crate::observe::flows::dns::transport(upstream, carrier);
         match self {
-            Self::Tcp(transport) => transport.exchange_routed(raw_query, feedback, route).await,
-            Self::Dot(transport) => transport.exchange_routed(raw_query, feedback, route).await,
-            Self::Doh(transport) => transport.exchange_routed(raw_query, feedback, route).await,
-            Self::Doq(transport) => transport.exchange_routed(raw_query, feedback, route).await,
-            Self::Doh3(transport) => transport.exchange_routed(raw_query, feedback, route).await,
+            Self::Tcp(transport) => {
+                transport
+                    .exchange_routed(raw_query, feedback, route, Some(retry))
+                    .await
+            }
+            Self::Dot(transport) => {
+                transport
+                    .exchange_routed(raw_query, feedback, route, Some(retry))
+                    .await
+            }
+            Self::Doh(transport) => {
+                transport
+                    .exchange_routed(raw_query, feedback, route, Some(retry))
+                    .await
+            }
+            Self::Doq(transport) => {
+                transport
+                    .exchange_routed(raw_query, feedback, route, Some(retry))
+                    .await
+            }
+            Self::Doh3(transport) => {
+                transport
+                    .exchange_routed(raw_query, feedback, route, Some(retry))
+                    .await
+            }
         }
     }
 }

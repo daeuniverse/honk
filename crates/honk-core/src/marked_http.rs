@@ -162,8 +162,19 @@ impl Client {
             } else {
                 80
             });
-        let stream =
-            honk_outbound::util::connect_outbound(&format!("{host}:{port}"), timeout).await?;
+        let addresses =
+            honk_outbound::bootstrap::resolve_with(honk_outbound::bootstrap::global(), host)
+                .await?;
+        let addresses: Vec<_> = addresses
+            .into_iter()
+            .map(|ip| std::net::SocketAddr::new(ip, port))
+            .collect();
+        let stream = honk_outbound::util::connect_marked_resolved(
+            &addresses,
+            Some(honk_outbound::util::bypass_mark()),
+            timeout,
+        )
+        .await?;
         self.tls(Box::new(stream), uri).await
     }
 

@@ -30,12 +30,11 @@ async fn relay_outcome_is_settled_once_even_when_retirement_fails() -> anyhow::R
                 config.routing.default_outbound = "score".into();
                 config.global.dial_mode = "ip".into();
                 let router = Router::from_config(&config.routing)?;
-                let plane = ControlPlane::new(
+                let plane = ControlPlane::new_with_dns(
                     config,
                     Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
                     router,
                     Arc::new(ProxyRegistry::default_resolver()?),
-                    DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
                     test_dns_forwarder(),
                 )?;
                 let handle = plane.spawn_handle();

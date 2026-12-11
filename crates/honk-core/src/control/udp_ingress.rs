@@ -128,7 +128,7 @@ pub(super) enum UdpSlowPathWork {
         response: Vec<u8>,
         audit: Option<crate::audit::DnsAuditQuery>,
         query: RefusedQuery,
-        ingress: crate::dns::query::IngressProfile,
+        ingress: honk_dns::query::IngressProfile,
         packet_route: PacketRouteSlot,
     },
     Done,
@@ -256,7 +256,7 @@ fn begin_udp_dns_query(
                 return UdpSlowPathWork::DnsRefused {
                     runtime,
                     udp_permit,
-                    response: crate::dns::response::build_dns_refused(data.as_slice()),
+                    response: honk_dns::response::build_dns_refused(data.as_slice()),
                     audit,
                     query: RefusedQuery::new(data),
                     ingress: validated.ingress(),
@@ -724,7 +724,7 @@ impl UdpLoopState {
                                     shared,
                                 },
                                 Some(src_addr),
-                                None,
+                                (None, Default::default()),
                                 response,
                                 started.elapsed(),
                             );
@@ -741,11 +741,11 @@ impl UdpLoopState {
                         observer
                             .scope(crate::observe::flows::dns::client_scope(
                                 &telemetry,
-                                crate::dns::query::DnsRequestMeta::new(
+                                honk_dns::query::DnsRequestMeta::new(
                                     Some(src_addr.ip()),
                                     Some(original_dst),
                                 )
-                                .with_origin(crate::dns::query::DnsRequestOrigin::Transparent),
+                                .with_origin(honk_dns::query::DnsRequestOrigin::Transparent),
                                 operation,
                             ))
                             .await;
@@ -970,7 +970,7 @@ mod refusal_tests {
         let controller = &plane.dns_controller;
         let runtime = controller.runtime_provider().current();
         let _occupied: Vec<_> = std::iter::from_fn(|| runtime.try_acquire_query().ok()).collect();
-        let wire = crate::dns::forwarder::build_dns_query("refused.test", 28);
+        let wire = honk_dns::wire::build_dns_query("refused.test", 28);
         let validated = validate_exact_dns_query(&wire).unwrap();
         let source = "127.0.0.1:53001".parse().unwrap();
         let refuse = || {
@@ -998,7 +998,7 @@ mod refusal_tests {
             (1, 0),
             "only the returned wire buffer"
         );
-        assert_eq!(response, crate::dns::response::build_dns_refused(&wire));
+        assert_eq!(response, honk_dns::response::build_dns_refused(&wire));
         assert_eq!(query.wire(&response), wire.as_slice());
 
         let state = UdpLoopState::new(&plane, false);

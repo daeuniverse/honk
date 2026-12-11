@@ -306,12 +306,11 @@ async fn c20_startup_post_prepare_rejects_stale_node_identity() {
         &config.subscriptions,
     );
 
-    let result = ControlPlane::new(
+    let result = ControlPlane::new_with_dns(
         config,
         Box::new(MockEbpfBackend::new()),
         Router::new(&[], "direct").expect("test router"),
         Arc::new(ProxyRegistry::default_resolver().expect("test proxy registry")),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).expect("test DNS resolver"),
         test_dns_forwarder(),
     );
     assert!(

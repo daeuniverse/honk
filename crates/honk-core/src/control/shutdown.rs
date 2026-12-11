@@ -43,8 +43,7 @@ impl ControlPlane {
             audit.shutdown().await;
         }
         let dns = self.dns_controller.runtime_provider().finish_pause().await;
-        let dns_cache = self.dns_controller.cache().await;
-        let persistence = dns_cache.lock().await.persistence();
+        let persistence = self.dns_controller.dns_service().persistence();
         let persistence = match persistence {
             Some(persistence) => persistence.shutdown().await.map_err(anyhow::Error::from),
             None => Ok(()),

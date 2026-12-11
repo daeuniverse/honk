@@ -16,7 +16,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-pub(super) struct Machine<'a, E> {
+pub(super) struct Machine<'a, E, S> {
+    pub state: std::marker::PhantomData<fn() -> S>,
     pub pipeline: &'a CompiledPipeline,
     pub exchange: &'a E,
     pub q: &'a QueryContext,
@@ -80,7 +81,7 @@ struct Frame {
     legacy: bool,
 }
 
-impl<E: UpstreamExchange> Machine<'_, E> {
+impl<S: Default + Send, E: UpstreamExchange<S>> Machine<'_, E, S> {
     pub async fn run(
         &self,
         link: Link,
@@ -175,8 +176,12 @@ impl<E: UpstreamExchange> Machine<'_, E> {
                             history.push(name.clone());
                             let _leaf_permit =
                                 self.refresh.map(|r| r.admit_leaf(&name)).transpose()?;
-                            let work = self.exchange_leaf(
+                            let work = exchange_attempts(
+                                self.exchange,
+                                self.budget,
                                 target,
+                                self.input.wire,
+                                self.input.ingress,
                                 frame.link.id,
                                 frame.settings.ecs,
                                 speculative,
@@ -262,7 +267,28 @@ impl<E: UpstreamExchange> Machine<'_, E> {
                         wire: Some(&raw.wire),
                         leaf: raw.leaf.as_deref(),
                     };
-                    let (rule, link) = self.pipeline.tables[i].select(self.pipeline, &fact);
+                    let table = &self.pipeline.tables[i];
+                    let (rule, link) = if legacy && trace.observing() {
+                        let mut tested = Vec::new();
+                        let selected =
+                            table.rules.iter().enumerate().find_map(|(index, (cs, l))| {
+                                let (ok, n) = self.pipeline.tested(cs, &fact);
+                                tested.push(n);
+                                ok.then_some((index, *l))
+                            });
+                        let index = selected.map(|(i, _)| i);
+                        trace.record(Evidence::Decision {
+                            domain: self.domain,
+                            qtype: self.q.qtype().unwrap().get(),
+                            source: self.input.metadata.source_ip(),
+                            response: Some((raw.leaf.as_deref().unwrap_or("asis"), &raw.wire)),
+                            tested: &tested,
+                            selected: index,
+                        });
+                        (index, selected.map(|(_, l)| l).or(table.fallback))
+                    } else {
+                        table.select(self.pipeline, &fact)
+                    };
                     trace.step(StepTrace::Response(rule));
                     if let Some(link) = link {
                         let action = &self.pipeline.plans[usize::from(link.id)].spec.action;
@@ -402,52 +428,6 @@ impl<E: UpstreamExchange> Machine<'_, E> {
         }
         raw.legacy_wire = None;
         Ok(raw)
-    }
-
-    async fn exchange_leaf(
-        &self,
-        target: ExchangeTarget<'_>,
-        id: u16,
-        ecs: EcsPolicy,
-        speculative: bool,
-        trace: &mut BranchTrace,
-    ) -> Result<ExchangeReply<E::Promotion>, ExchangeError> {
-        let mut address = 0;
-        let mut retry = false;
-        loop {
-            self.budget
-                .charge()
-                .inspect_err(|_| trace.events.exchange_budget_exceeded += 1)?;
-            trace.step(StepTrace::Exchange {
-                resolve_cache_id: id,
-                speculative,
-                address,
-            });
-            let result = self
-                .exchange
-                .exchange(ExchangeRequest {
-                    target,
-                    wire: self.input.wire,
-                    ingress: self.input.ingress,
-                    ecs,
-                    speculative,
-                    address,
-                    retry,
-                })
-                .await;
-            match result {
-                Err(ExchangeError::SpeculativeIneligible) => {
-                    self.budget.refund();
-                    return Err(ExchangeError::SpeculativeIneligible);
-                }
-                Err(ExchangeError::Retry) if !retry => retry = true,
-                Err(ExchangeError::Retry | ExchangeError::NextAddress) if address == 0 => {
-                    address = 1;
-                    retry = false;
-                }
-                other => return other,
-            }
-        }
     }
 
     async fn group(

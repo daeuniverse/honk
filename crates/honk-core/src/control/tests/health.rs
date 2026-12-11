@@ -784,12 +784,11 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
     .into();
     let config = config.assemble(|_, _, _| {}).unwrap();
     let router = crate::routing::Router::new(&config.routing.rules, "g").unwrap();
-    let mut plane = ControlPlane::new(
+    let mut plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        crate::dns::DnsResolver::new(&Default::default()).unwrap(),
         super::support::test_dns_forwarder(),
     )
     .unwrap();

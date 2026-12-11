@@ -389,12 +389,11 @@ impl Fixture {
         config.experimental.native_api.allow_anonymous_loopback = true;
         configure(&mut config);
         let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-        let mut plane = ControlPlane::new(
+        let mut plane = ControlPlane::new_with_dns(
             config,
             Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
             router,
             Arc::new(ProxyRegistry::default_resolver()?),
-            DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
             test_dns_forwarder(),
         )?;
         let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

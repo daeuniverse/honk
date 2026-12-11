@@ -14,7 +14,7 @@ struct Registry {
     tasks: JoinSet<()>,
 }
 
-pub(super) struct PrefetchTasks {
+pub(crate) struct PrefetchTasks {
     registry: Mutex<Registry>,
     active: Arc<AtomicUsize>,
     idle: Arc<Notify>,
@@ -34,18 +34,14 @@ impl Drop for ActiveTask {
 }
 
 impl PrefetchTasks {
-    pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self::with_closed(false))
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::open())
     }
 
-    pub(super) fn closed() -> Arc<Self> {
-        Arc::new(Self::with_closed(true))
-    }
-
-    fn with_closed(closed: bool) -> Self {
+    fn open() -> Self {
         Self {
             registry: Mutex::new(Registry {
-                closed,
+                closed: false,
                 failed: false,
                 tasks: JoinSet::new(),
             }),
@@ -54,7 +50,7 @@ impl PrefetchTasks {
         }
     }
 
-    pub(super) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
         let mut registry = self.registry.lock();
         while let Some(result) = registry.tasks.try_join_next() {
             registry.failed |= result.is_err_and(|error| !error.is_cancelled());
@@ -76,13 +72,13 @@ impl PrefetchTasks {
         true
     }
 
-    pub(super) fn request_shutdown(&self) {
+    pub(crate) fn request_shutdown(&self) {
         let mut registry = self.registry.lock();
         registry.closed = true;
         registry.tasks.abort_all();
     }
 
-    pub(super) async fn shutdown(&self) -> bool {
+    pub(crate) async fn shutdown(&self) -> bool {
         let mut tasks = {
             let mut registry = self.registry.lock();
             registry.closed = true;
@@ -96,7 +92,7 @@ impl PrefetchTasks {
     }
 
     #[cfg(test)]
-    pub(super) async fn wait_empty(&self) {
+    pub(crate) async fn wait_empty(&self) {
         loop {
             let idle = self.idle.notified();
             if self.active() == 0 {
@@ -107,7 +103,7 @@ impl PrefetchTasks {
     }
 
     #[cfg(test)]
-    pub(super) fn active(&self) -> usize {
+    pub(crate) fn active(&self) -> usize {
         self.active.load(Ordering::Acquire)
     }
 }

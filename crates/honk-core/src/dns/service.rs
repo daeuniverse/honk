@@ -1,28 +1,32 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 
-use super::cache::DnsCache;
-use super::forwarder::DnsForwarder;
-use super::outcome::DnsOutcome;
-use super::query::{DnsRequestMeta, IngressProfile};
+use super::DnsResources;
 use super::runtime::{DnsServiceProvider, RuntimeLease};
+use honk_dns::{
+    cache::DnsCacheService,
+    executor::{CacheAccess, DnsOutcome},
+    outcome::RouteSource,
+    query::{DnsRequestMeta, IngressProfile},
+};
 
-mod cache_control;
+pub(crate) mod cache_control;
 pub(crate) mod name_resolution;
 
 #[derive(Clone)]
 pub struct DnsService {
     backend: Arc<DnsServiceBackend>,
     flush_generation: watch::Sender<u64>,
+    pub(crate) controls: Arc<cache_control::CacheControl>,
     pub(crate) observer: crate::observe::DnsObserver,
     pub(crate) audit: crate::audit::DnsAudit,
 }
 
 enum DnsServiceBackend {
     Runtime(Arc<DnsServiceProvider>),
-    Standalone(Arc<DnsForwarder>),
+    Standalone(Arc<DnsResources>),
 }
 
 struct OperationToken {
@@ -65,11 +69,12 @@ impl OperationToken {
 }
 
 impl DnsService {
-    pub fn with_forwarder(forwarder: Arc<DnsForwarder>) -> Self {
+    pub fn standalone(resources: Arc<DnsResources>) -> Self {
         let (flush_generation, _) = watch::channel(0);
         Self {
-            backend: Arc::new(DnsServiceBackend::Standalone(forwarder)),
+            backend: Arc::new(DnsServiceBackend::Standalone(resources)),
             flush_generation,
+            controls: Arc::default(),
             observer: Default::default(),
             audit: Default::default(),
         }
@@ -80,6 +85,7 @@ impl DnsService {
         Self {
             backend: Arc::new(DnsServiceBackend::Runtime(provider)),
             flush_generation,
+            controls: Arc::default(),
             observer: Default::default(),
             audit: Default::default(),
         }
@@ -91,7 +97,7 @@ impl DnsService {
         ingress: IngressProfile,
     ) -> anyhow::Result<Vec<u8>> {
         let metadata = if ingress == IngressProfile::Api {
-            DnsRequestMeta::EMPTY.with_origin(crate::dns::query::DnsRequestOrigin::Api)
+            DnsRequestMeta::EMPTY.with_origin(honk_dns::query::DnsRequestOrigin::Api)
         } else {
             DnsRequestMeta::EMPTY
         };
@@ -107,16 +113,22 @@ impl DnsService {
     ) -> anyhow::Result<Vec<u8>> {
         let mut operation = self.operation();
         let lease = self.provider().map(|p| p.try_acquire()).transpose()?;
-        let forwarder = lease
+        let resources = lease
             .as_ref()
-            .map_or_else(|| self.forwarder(), |l| Arc::clone(l.runtime().forwarder()));
-        let resolve = std::pin::pin!(
-            forwarder.resolve_outcome_with_context_and_profile(raw_query, metadata, ingress)
-        );
+            .map_or_else(|| self.resources(), |l| l.runtime().resources().clone());
+        let query = crate::observe::DnsTelemetry::new(raw_query, ingress, false);
+        let resolve = std::pin::pin!(resources.resolve(
+            &query,
+            metadata,
+            None,
+            CacheAccess::Normal,
+            false,
+            None
+        ));
         Ok(operation
             .run(self.observer.run(lease.as_ref(), resolve))
             .await???
-            .into_rendered())
+            .rendered)
     }
 
     pub(crate) async fn resolve_client_outcome_with_runtime(
@@ -124,14 +136,14 @@ impl DnsService {
         runtime: &RuntimeLease,
         query: &crate::observe::DnsTelemetry<'_>,
         metadata: DnsRequestMeta,
-        evidence: Option<&mut crate::dns::outcome::RouteSource>,
+        evidence: Option<&mut RouteSource>,
     ) -> anyhow::Result<DnsOutcome> {
-        let options = crate::dns::forwarder::ResolveOptions::default();
-        let resolve = std::pin::pin!(runtime.runtime().forwarder().resolve_inner(
+        let resolve = std::pin::pin!(runtime.runtime().resources().resolve(
             query,
             metadata,
-            &options,
-            crate::dns::forwarder::ResolveMode::Strict,
+            None,
+            CacheAccess::Normal,
+            false,
             evidence
         ));
         self.operation()
@@ -142,8 +154,8 @@ impl DnsService {
 
     #[cfg(feature = "socket-protect")]
     pub async fn invalidate_for_network_change(&self) -> anyhow::Result<()> {
-        self.forwarder()
-            .upstream_pool
+        self.resources()
+            .pool
             .invalidate_for_network_change()
             .await?;
         self.flush_cache().await?;
@@ -152,16 +164,13 @@ impl DnsService {
 
     pub async fn flush_cache(&self) -> anyhow::Result<bool> {
         Ok(self
-            .invalidate_cache(crate::dns::cache::CacheInvalidation::All)
+            .invalidate_cache(cache_control::CacheInvalidation::All)
             .await?
             .persistent)
     }
 
-    pub fn cache(&self) -> Arc<Mutex<DnsCache>> {
-        match self.backend.as_ref() {
-            DnsServiceBackend::Runtime(provider) => provider.current().cache(),
-            DnsServiceBackend::Standalone(forwarder) => forwarder.cache(),
-        }
+    pub fn cache(&self) -> Arc<DnsCacheService> {
+        self.resources().cache.clone()
     }
 
     pub(crate) fn provider(&self) -> Option<Arc<DnsServiceProvider>> {
@@ -182,9 +191,9 @@ impl DnsService {
         }
     }
 
-    pub fn forwarder(&self) -> Arc<DnsForwarder> {
+    pub fn resources(&self) -> Arc<DnsResources> {
         match self.backend.as_ref() {
-            DnsServiceBackend::Runtime(provider) => Arc::clone(provider.current().forwarder()),
+            DnsServiceBackend::Runtime(provider) => Arc::clone(provider.current().resources()),
             DnsServiceBackend::Standalone(forwarder) => Arc::clone(forwarder),
         }
     }

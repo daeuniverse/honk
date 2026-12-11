@@ -1,17 +1,19 @@
-use anyhow::Context;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use honk_config::types::DnsProtocol;
-use tracing::debug;
 
 use super::UpstreamPool;
 use super::admission::{AdmissionGate, AdmissionPermit};
 use super::entries::{UdpFamily, UpstreamEntry};
 use super::routing::DnsDialRoute;
-use crate::dns::ecs::EcsQuery;
-use crate::dns::forwarder::DnsUpstreamPool;
 use crate::dns::transport::{IdlePressureRelease, RouteFailures, UdpPool, UdpPoolCapacity};
+use honk_dns::ecs::EcsQuery;
+use honk_dns::executor::{
+    ExchangeError, ExchangeReply, ExchangeRequest, ExchangeTarget, UpstreamExchange,
+};
+use honk_dns::ir::EcsPolicy;
+use honk_dns::query::IngressProfile;
 
 use crate::dns::transport::{AttemptFeedback, SpeculativeSettlement};
 use honk_outbound::group::ScoreRoute;
@@ -41,50 +43,44 @@ fn udp_attempt_addresses(
     Some([first, retry])
 }
 
-fn retryable_error(error: anyhow::Error) -> anyhow::Result<anyhow::Error> {
-    if honk_outbound::proxy::is_packet_rejection(&error)
-        || error.is::<honk_outbound::group::SpeculativeIneligible>()
-        || error.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(honk_outbound::util::socket_protection_refused)
-        })
-    {
-        Err(error)
-    } else {
-        Ok(error)
+fn failure(error: anyhow::Error) -> ExchangeError {
+    if error.is::<honk_outbound::group::SpeculativeIneligible>() {
+        return ExchangeError::SpeculativeIneligible;
     }
+    let terminal = honk_outbound::proxy::is_packet_rejection(&error)
+        || honk_outbound::util::has_socket_protection_error(&error);
+    ExchangeError::upstream(error, terminal)
 }
 
 #[derive(Default)]
-struct Branch {
-    speculative: bool,
+pub struct PoolAttempt {
+    route: Option<DnsDialRoute>,
     original: Option<ScoreRoute>,
+    first_failure: Option<(SocketAddr, anyhow::Error)>,
+    feedback: Option<AttemptFeedback>,
     receipt: Option<SpeculativeSettlement>,
+    failures: RouteFailures,
+    addresses: Option<Vec<SocketAddr>>,
+    tcp: bool,
+    truncated: bool,
+    outbound: Option<Box<crate::observe::flows::dns::OutboundGuard>>,
 }
 
-impl Branch {
-    fn attempt(
-        &mut self,
-        route: &DnsDialRoute,
-        score: Option<&ScoreRoute>,
-    ) -> anyhow::Result<Option<AttemptFeedback>> {
-        if self.speculative {
-            self.receipt = None;
-            if score.is_none() && !route.has_route_health() {
-                return Ok(None);
-            }
-            let (receipt, feedback) = SpeculativeSettlement::new(score)?;
+impl PoolAttempt {
+    fn admit(&mut self, route: &DnsDialRoute, speculative: bool) -> anyhow::Result<()> {
+        self.receipt = None;
+        self.feedback = if speculative && (route.feedback.is_some() || route.has_route_health()) {
+            let (receipt, feedback) = SpeculativeSettlement::new(route.feedback.as_ref())?;
             self.receipt = Some(receipt);
-            return Ok(Some(feedback));
-        }
-        score
-            .map(|route| {
-                let business = crate::observe::meter::CoreFlowMeter::admit(route)?;
-                self.original.get_or_insert_with(|| business.origin());
-                Ok(AttemptFeedback::Admitted(business))
-            })
-            .transpose()
+            Some(feedback)
+        } else if let Some(score) = &route.feedback {
+            let business = crate::observe::meter::CoreFlowMeter::admit(score)?;
+            self.original.get_or_insert_with(|| business.origin());
+            Some(AttemptFeedback::Admitted(business))
+        } else {
+            None
+        };
+        Ok(())
     }
 }
 
@@ -294,52 +290,6 @@ impl UpstreamPool {
         Ok(admission)
     }
 
-    fn prepare_generated_ecs(&self, raw_query: &[u8]) -> Option<EcsQuery> {
-        let subnet = self.client_subnet?;
-        match EcsQuery::prepare(raw_query, subnet) {
-            Ok(injected) => injected,
-            Err(error) => {
-                debug!(%error, "DNS query is not eligible for configured ECS injection");
-                None
-            }
-        }
-    }
-
-    async fn exchange_direct_udp<'a>(
-        &'a self,
-        entry: &UpstreamEntry,
-        route: &DnsDialRoute,
-        raw_query: &[u8],
-        admission: AdmissionPermit<&'a AdmissionGate>,
-    ) -> anyhow::Result<(
-        Vec<u8>,
-        AdmissionPermit<&'a AdmissionGate>,
-        Option<EcsQuery>,
-    )> {
-        let exchange = async {
-            let address = route.target;
-            let injected = self.prepare_generated_ecs(raw_query);
-            let effective_query = injected.as_ref().map_or(raw_query, EcsQuery::wire);
-            crate::observe::flows::dns::transport("udp", "udp");
-            let response = {
-                let query = async {
-                    self.exchange_udp_shards(entry, address, effective_query)
-                        .await
-                };
-                let query = std::pin::pin!(query);
-                let query =
-                    crate::observe::flows::dns::transport_exchange_scope(effective_query, query);
-                query.await?
-            };
-            entry.udp.lock().mark_current(address);
-            Ok((response, admission, injected))
-        };
-        let exchange = std::pin::pin!(exchange);
-        let exchange =
-            crate::observe::flows::dns::outbound_scope(route.observation.as_ref(), exchange);
-        exchange.await
-    }
-
     pub(super) async fn resolve_addrs(
         &self,
         entry: &UpstreamEntry,
@@ -394,6 +344,7 @@ impl UpstreamPool {
         raw_query: &[u8],
         business: Option<AttemptFeedback>,
         route_failures: &mut RouteFailures,
+        retry: bool,
     ) -> anyhow::Result<Vec<u8>> {
         Box::pin(async move {
             let _release = IdlePressureRelease(&self.socket_budget);
@@ -409,7 +360,11 @@ impl UpstreamPool {
                 .get_transport(entry, route.node.as_ref(), route.target)
                 .await
             {
-                Ok(transport) => transport.exchange(raw_query, business, exchange).await,
+                Ok(transport) => {
+                    transport
+                        .exchange(raw_query, business, exchange, retry)
+                        .await
+                }
                 Err(error) => {
                     if let Some(business) = business {
                         let (target, tcp) = match &exchange {
@@ -438,449 +393,255 @@ impl UpstreamPool {
         .await
     }
 
-    async fn query_udp_via_proxy(
+    async fn exchange_named(
         &self,
-        upstream_name: &str,
-        entry: &UpstreamEntry,
-        route: &DnsDialRoute,
-        raw_query: &[u8],
-        branch: &mut Branch,
-        route_failures: &mut RouteFailures,
-    ) -> anyhow::Result<Vec<u8>> {
-        let exchange = async {
-            let node = route
-                .node
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("proxied DNS route has no node"))?;
-            let _admission = self.admit_query().await?;
-            let business = branch.attempt(route, route.feedback.as_ref())?;
-            let response = self
-                .exchange_routed(entry, route, raw_query, business, route_failures)
-                .await?;
-            let response = if crate::dns::response::is_truncated(&response) {
-                crate::observe::flows::dns::tcp_fallback();
-                // Proxied UDP already uses TCP. A preview cannot rebind an unadmitted route.
-                let tcp_feedback = if branch.speculative {
-                    route.feedback.clone()
-                } else {
-                    self.tcp_feedback_for_route(entry, route)?
-                };
-                let business = branch.attempt(route, tcp_feedback.as_ref())?;
-                debug!(
-                    "DNS upstream '{}' proxied UDP answer has TC set — retrying over proxied TCP",
-                    upstream_name
-                );
-                self.exchange_routed(entry, route, raw_query, business, route_failures)
-                    .await?
+        name: &str,
+        req: &mut ExchangeRequest<'_, PoolAttempt>,
+    ) -> Result<Vec<u8>, ExchangeError> {
+        let (raw, ecs, speculative, address, retry) =
+            (req.wire, req.ecs, req.speculative, req.address, req.retry);
+        let state = &mut *req.state;
+        let entry = self.entries.get(name).ok_or(ExchangeError::UnknownTarget)?;
+        let udp = entry.protocol == DnsProtocol::Udp;
+        let chosen = if !retry {
+            let current = (udp && address == 0)
+                .then(|| entry.udp.lock().current_address())
+                .flatten();
+            let target = if let Some(address) = current {
+                address
             } else {
-                response
+                if state.addresses.is_none() {
+                    let (addresses, witness) = self.resolve_observed_addrs(entry).await;
+                    let addresses = addresses.map_err(failure)?;
+                    state.addresses = Some(addresses);
+                    let selected = select_address(state, udp, address)?;
+                    if let Some(witness) = witness {
+                        witness.selected_ip(selected.ip());
+                    }
+                    selected
+                } else {
+                    select_address(state, udp, address)?
+                }
             };
-            debug!(
-                "DNS upstream '{}' (udp via proxy {}) returned {} bytes",
-                upstream_name,
-                node.node.name,
-                response.len()
-            );
-            Ok(response)
-        };
-        let exchange = std::pin::pin!(exchange);
-        let exchange =
-            crate::observe::flows::dns::outbound_scope(route.observation.as_ref(), exchange);
-        exchange.await
-    }
-
-    async fn finish_direct_udp_query(
-        &self,
-        upstream_name: &str,
-        entry: &UpstreamEntry,
-        route: &DnsDialRoute,
-        raw_query: &[u8],
-        exchange: (Vec<u8>, AdmissionPermit<&AdmissionGate>, Option<EcsQuery>),
-    ) -> anyhow::Result<Vec<u8>> {
-        let (response, _admission, injected) = exchange;
-        let effective_query = injected.as_ref().map_or(raw_query, EcsQuery::wire);
-        let response = if crate::dns::response::is_truncated(&response) {
-            debug!(
-                "DNS upstream '{}' UDP answer has TC set — retrying over TCP",
-                upstream_name
-            );
-            let exchange = async {
-                crate::observe::flows::dns::tcp_fallback();
-                self.exchange_routed(
-                    entry,
-                    route,
-                    effective_query,
-                    None,
-                    &mut RouteFailures::default(),
-                )
-                .await
-            };
-            let exchange = std::pin::pin!(exchange);
-            let exchange =
-                crate::observe::flows::dns::outbound_scope(route.observation.as_ref(), exchange);
-            exchange.await?
-        } else {
-            debug!(
-                "DNS upstream '{}' (udp) returned {} bytes",
-                upstream_name,
-                response.len()
-            );
-            response
-        };
-        match injected {
-            Some(injected) => injected
-                .restore_response(response)
-                .context("invalid ECS response from DNS upstream"),
-            None => Ok(response),
-        }
-    }
-    async fn query_datagram(
-        &self,
-        upstream_name: &str,
-        entry: &UpstreamEntry,
-        raw_query: &[u8],
-        branch: &mut Branch,
-    ) -> anyhow::Result<Vec<u8>> {
-        let mut route_failures = RouteFailures::default();
-        let current = { entry.udp.lock().current_address() };
-        let has_traffic_router =
-            self.traffic_router_snapshot.read().is_some() || self.published.get().is_some();
-        let initial_route = if current.is_none() && entry.outbound.is_none() && has_traffic_router {
-            let (targets, witness) = self.resolve_observed_addrs(entry).await;
-            let target = targets?
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("DNS upstream resolved to no addresses"))?;
-            if let Some(witness) = witness {
-                witness.selected_ip(target.ip());
-            }
             Some(
                 self.resolve_dial_route_for_address(
                     entry,
                     target,
-                    branch.original.as_ref(),
-                    branch.speculative,
+                    state.original.as_ref(),
+                    speculative,
                 )
-                .await?,
+                .await
+                .map_err(failure)?,
             )
         } else {
             None
         };
-        let failed = if let Some(address) = current {
-            let route = self
-                .resolve_dial_route_for_address(
-                    entry,
-                    address,
-                    branch.original.as_ref(),
-                    branch.speculative,
-                )
-                .await?;
-            if route.node.is_some() {
-                match self
-                    .query_udp_via_proxy(
-                        upstream_name,
-                        entry,
-                        &route,
-                        raw_query,
-                        branch,
-                        &mut route_failures,
-                    )
-                    .await
-                {
-                    Ok(response) => return Ok(response),
-                    Err(error) => Some((address, retryable_error(error)?)),
-                }
-            } else {
-                let admission = self.admit_query().await?;
-                match self
-                    .exchange_direct_udp(entry, &route, raw_query, admission)
-                    .await
-                {
-                    Ok(exchange) => {
-                        return self
-                            .finish_direct_udp_query(
-                                upstream_name,
-                                entry,
-                                &route,
-                                raw_query,
-                                exchange,
-                            )
-                            .await;
-                    }
-                    Err(error) => Some((address, retryable_error(error)?)),
-                }
-            }
-        } else {
-            None
-        };
-
-        let (addresses, witness) = self.resolve_observed_addrs(entry).await;
-        let addresses = addresses?;
-        let (first, first_error, retry) = if let Some((failed_address, first_error)) = failed {
-            let [first, retry] = udp_attempt_addresses(&addresses, Some(failed_address))
-                .ok_or_else(|| anyhow::anyhow!("DNS upstream resolved to no addresses"))?;
-            let retry = if first == failed_address {
-                retry
-            } else {
-                first
-            };
-            (failed_address, first_error, retry)
-        } else {
-            let [first, retry] = udp_attempt_addresses(&addresses, None)
-                .ok_or_else(|| anyhow::anyhow!("DNS upstream resolved to no addresses"))?;
-            if let Some(witness) = &witness {
-                witness.selected_ip(first.ip());
-            }
-            let route = match initial_route {
-                Some(route) if route.target == first => route,
-                _ => {
-                    self.resolve_dial_route_for_address(
-                        entry,
-                        first,
-                        branch.original.as_ref(),
-                        branch.speculative,
-                    )
-                    .await?
-                }
-            };
-            if route.node.is_some() {
-                match self
-                    .query_udp_via_proxy(
-                        upstream_name,
-                        entry,
-                        &route,
-                        raw_query,
-                        branch,
-                        &mut route_failures,
-                    )
-                    .await
-                {
-                    Ok(response) => return Ok(response),
-                    Err(first_error) => (first, retryable_error(first_error)?, retry),
-                }
-            } else {
-                let attempt = async {
-                    let admission = self.admit_query().await?;
-                    self.exchange_direct_udp(entry, &route, raw_query, admission)
-                        .await
-                }
-                .await;
-                match attempt {
-                    Ok(exchange) => {
-                        return self
-                            .finish_direct_udp_query(
-                                upstream_name,
-                                entry,
-                                &route,
-                                raw_query,
-                                exchange,
-                            )
-                            .await;
-                    }
-                    Err(first_error) => (first, retryable_error(first_error)?, retry),
-                }
-            }
-        };
-
-        debug!(
-            address = %first,
-            retry_address = %retry,
-            error_kind = "exchange_failed",
-            "UDP DNS query candidate failed; retrying"
-        );
-        if let Some(witness) = &witness {
-            witness.selected_ip(retry.ip());
+        let _admission = self.admit_query().await.map_err(failure)?;
+        if let Some(route) = chosen {
+            state.admit(&route, speculative).map_err(failure)?;
+            state.tcp = !udp || route.node.is_some();
+            state.route = Some(route);
+        } else if let Some(feedback) = &state.feedback {
+            feedback
+                .restart()
+                .map_err(|_| ExchangeError::SpeculativeIneligible)?;
         }
-        let route = self
-            .resolve_dial_route_for_address(
-                entry,
-                retry,
-                branch.original.as_ref(),
-                branch.speculative,
+        let route = state
+            .route
+            .as_ref()
+            .expect("executor starts a leaf at address zero");
+        let subnet = match ecs {
+            EcsPolicy::Set(n) if route.node.is_none() => Some(n),
+            EcsPolicy::Inherit if route.node.is_none() => self.client_subnet,
+            _ => None,
+        };
+        let injected = subnet.and_then(|n| EcsQuery::prepare(raw, n).ok().flatten());
+        let outcome = {
+            let wire = injected.as_ref().map_or(raw, EcsQuery::wire);
+            let exchange = async {
+                if std::mem::take(&mut state.truncated) {
+                    crate::observe::flows::dns::tcp_fallback();
+                }
+                if state.tcp {
+                    self.exchange_routed(
+                        entry,
+                        route,
+                        wire,
+                        state.feedback.clone(),
+                        &mut state.failures,
+                        retry,
+                    )
+                    .await
+                } else {
+                    crate::observe::flows::dns::transport("udp", "udp");
+                    let query = std::pin::pin!(self.exchange_udp_shards(entry, route.target, wire));
+                    crate::observe::flows::dns::transport_exchange_scope(wire, query).await
+                }
+            };
+            let exchange = std::pin::pin!(exchange);
+            crate::observe::flows::dns::outbound_scope(
+                &mut state.outbound,
+                route.observation.as_ref(),
+                exchange,
             )
-            .await?;
-        if route.node.is_some() {
-            return self
-                .query_udp_via_proxy(
-                    upstream_name,
-                    entry,
-                    &route,
-                    raw_query,
-                    branch,
-                    &mut route_failures,
-                )
-                .await
-                .with_context(|| {
-                    format!("UDP DNS failed via {retry} (first {first}: {first_error})")
-                });
-        }
-        let attempt = async {
-            let admission = self.admit_query().await?;
-            self.exchange_direct_udp(entry, &route, raw_query, admission)
-                .await
-        }
-        .await;
-        match attempt {
-            Ok(exchange) => {
-                self.finish_direct_udp_query(upstream_name, entry, &route, raw_query, exchange)
-                    .await
-            }
-            Err(error) => Err(error).with_context(|| {
-                format!("UDP DNS failed via {retry} (first {first}: {first_error})")
-            }),
-        }
-    }
-}
-
-impl UpstreamPool {
-    /// A speculative reply is not business evidence until the resolver accepts it.
-    pub async fn query_branch(
-        &self,
-        upstream_name: &str,
-        raw_query: &[u8],
-        speculative: bool,
-    ) -> anyhow::Result<(Vec<u8>, Option<SpeculativeSettlement>)> {
-        let mut branch = Branch {
-            speculative,
-            ..Default::default()
+            .await
         };
-        let result = {
-            let query = std::pin::pin!(self.query_inner(upstream_name, raw_query, &mut branch));
-            let query = crate::observe::flows::dns::exchange_scope(raw_query, upstream_name, query);
-            if speculative {
-                honk_outbound::runtime::flow_observation::without(query).await
-            } else {
-                query.await
+        match outcome {
+            Ok(response) if udp && !retry && honk_dns::response::is_truncated(&response) => {
+                state.truncated = true;
+                state.tcp = true;
+                if !speculative
+                    && let Some(rebound) =
+                        self.tcp_feedback_for_route(entry, route).map_err(failure)?
+                {
+                    state.feedback = Some(AttemptFeedback::Admitted(
+                        crate::observe::meter::CoreFlowMeter::admit(&rebound)
+                            .map_err(|e| failure(e.into()))?,
+                    ));
+                }
+                Err(ExchangeError::Retry)
             }
-        }?;
-        Ok((result, branch.receipt))
-    }
-
-    async fn query_inner(
-        &self,
-        upstream_name: &str,
-        raw_query: &[u8],
-        branch: &mut Branch,
-    ) -> anyhow::Result<Vec<u8>> {
-        debug!(
-            "UpstreamPool::query called for '{}' ({} bytes)",
-            upstream_name,
-            raw_query.len()
-        );
-        let entry = self
-            .entries
-            .get(upstream_name)
-            .ok_or_else(|| anyhow::anyhow!("unknown upstream: {upstream_name}"))?;
-        if entry.protocol == DnsProtocol::Udp {
-            return self
-                .query_datagram(upstream_name, entry, raw_query, branch)
-                .await;
-        }
-
-        let (targets, witness) = self.resolve_observed_addrs(entry).await;
-        let targets = targets?;
-        let mut last_error = None;
-        let mut first_error = None;
-        let mut route_failures = RouteFailures::default();
-        for target in targets {
-            let route = self
-                .resolve_dial_route_for_address(
-                    entry,
-                    target,
-                    branch.original.as_ref(),
-                    branch.speculative,
-                )
-                .await?;
-            let _admission = self.admit_query().await?;
-            let business = branch.attempt(&route, route.feedback.as_ref())?;
-            if let Some(witness) = &witness {
-                witness.selected_ip(route.target.ip());
+            Ok(response) => {
+                if udp && route.node.is_none() {
+                    entry.udp.lock().mark_current(route.target);
+                }
+                match injected {
+                    Some(ecs) => ecs
+                        .restore_response(response)
+                        .map_err(|_| ExchangeError::InvalidResponse),
+                    None => Ok(response),
+                }
             }
-            debug!(
-                "DNS upstream '{}' dial leaf={:?} (forced={})",
-                upstream_name,
-                route.node.as_ref().map(|target| target.node.name.as_str()),
-                entry.outbound.is_some()
-            );
-            let injected = if route.node.is_none() {
-                self.prepare_generated_ecs(raw_query)
-            } else {
-                None
-            };
-            let effective_query = injected.as_ref().map_or(raw_query, EcsQuery::wire);
-            let response = {
-                let exchange = self.exchange_routed(
-                    entry,
-                    &route,
-                    effective_query,
-                    business,
-                    &mut route_failures,
-                );
-                let exchange = std::pin::pin!(exchange);
-                let exchange = crate::observe::flows::dns::outbound_scope(
-                    route.observation.as_ref(),
-                    exchange,
-                );
-                exchange.await
-            };
-            match response {
-                Ok(response) => {
-                    debug!(
-                        "DNS upstream '{}' ({:?} {} via {:?}) returned {} bytes",
-                        upstream_name,
-                        entry.protocol,
-                        entry.endpoint.host,
-                        route
-                            .node
+            Err(e) if !retry && e.is::<crate::dns::transport::ProtocolRetry>() => {
+                Err(ExchangeError::Retry)
+            }
+            Err(e)
+                if address == 0
+                    && (udp
+                        || state
+                            .addresses
                             .as_ref()
-                            .map(|target| target.node.name.as_str())
-                            .unwrap_or("direct"),
-                        response.len()
-                    );
-                    return match injected {
-                        Some(injected) => injected
-                            .restore_response(response)
-                            .context("invalid ECS response from DNS upstream"),
-                        None => Ok(response),
-                    };
-                }
-                Err(error) => {
-                    let error = retryable_error(error)?;
-                    debug!(
-                        target: "honk_core::dns::upstream_pool::failure",
-                        upstream = upstream_name,
-                        protocol = ?entry.protocol,
-                        server = %route.target,
-                        leaf = ?route.node.as_ref().map(|target| target.node.name.as_str()),
-                        error = %error,
-                        "DNS upstream route failed"
-                    );
-                    first_error.get_or_insert_with(|| (route.target, error.to_string()));
-                    last_error = Some((route.target, error));
-                }
+                            .is_some_and(|v| v.iter().any(|a| *a != route.target)))
+                    && !honk_outbound::proxy::is_packet_rejection(&e)
+                    && !honk_outbound::util::has_socket_protection_error(&e)
+                    && !e.is::<honk_outbound::group::SpeculativeIneligible>() =>
+            {
+                state.first_failure = Some((route.target, e));
+                Err(ExchangeError::NextAddress)
             }
+            Err(e) => Err(failure(
+                if let Some((first, cause)) = state.first_failure.take() {
+                    e.context(format!(
+                        "DNS upstream '{name}' failed via {} (first {first}: {cause:#})",
+                        route.target
+                    ))
+                } else {
+                    e
+                },
+            )),
         }
-        let (target, error) =
-            last_error.ok_or_else(|| anyhow::anyhow!("DNS upstream resolved to no addresses"))?;
-        let context = match first_error.filter(|(first, _)| *first != target) {
-            Some((first, first_error)) => format!(
-                "DNS upstream '{upstream_name}' failed via {target} (first {first}: {first_error})"
-            ),
-            None => format!("DNS upstream '{upstream_name}' failed via {target}"),
-        };
-        Err(error).context(context)
     }
 }
 
-#[async_trait::async_trait]
-impl DnsUpstreamPool for UpstreamPool {
-    #[cfg(feature = "socket-protect")]
-    async fn invalidate_for_network_change(&self) -> anyhow::Result<()> {
-        UpstreamPool::invalidate_for_network_change(self).await
+fn select_address(state: &PoolAttempt, udp: bool, index: u8) -> Result<SocketAddr, ExchangeError> {
+    let addresses = state.addresses.as_deref().unwrap_or_default();
+    if index == 0 {
+        return addresses.first().copied().ok_or(ExchangeError::NextAddress);
+    }
+    let old = state.route.as_ref().map(|r| r.target);
+    if udp {
+        let [first, second] =
+            udp_attempt_addresses(addresses, old).ok_or(ExchangeError::NextAddress)?;
+        Ok(if Some(first) == old { second } else { first })
+    } else {
+        addresses
+            .iter()
+            .copied()
+            .find(|v| Some(*v) != old)
+            .ok_or(ExchangeError::NextAddress)
+    }
+}
+
+impl UpstreamExchange<PoolAttempt> for UpstreamPool {
+    type Promotion = SpeculativeSettlement;
+    async fn scope_leaf<F>(
+        &self,
+        target: ExchangeTarget<'_>,
+        wire: &[u8],
+        speculative: bool,
+        attempts: F,
+    ) -> Result<ExchangeReply<Self::Promotion>, ExchangeError>
+    where
+        F: std::future::Future<Output = Result<ExchangeReply<Self::Promotion>, ExchangeError>>
+            + Send,
+    {
+        if speculative {
+            return honk_outbound::runtime::flow_observation::without(attempts).await;
+        }
+        match target {
+            ExchangeTarget::Named(name) => {
+                crate::observe::flows::dns::exchange_scope(wire, name, attempts).await
+            }
+            ExchangeTarget::AsIs(_) => attempts.await,
+        }
     }
 
-    async fn query(&self, upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
-        Ok(self.query_branch(upstream_name, raw_query, false).await?.0)
+    async fn exchange(
+        &self,
+        mut request: ExchangeRequest<'_, PoolAttempt>,
+    ) -> Result<ExchangeReply<Self::Promotion>, ExchangeError> {
+        let operation: futures::future::BoxFuture<
+            '_,
+            Result<ExchangeReply<Self::Promotion>, ExchangeError>,
+        > = Box::pin(async move {
+            let (target, wire, ingress, address, retry) = (
+                request.target,
+                request.wire,
+                request.ingress,
+                request.address,
+                request.retry,
+            );
+            #[cfg(test)]
+            if let (ExchangeTarget::Named(name), Some(fixture)) = (target, &self.fixture) {
+                let wire = fixture.answer(name, wire).await.map_err(failure)?.into();
+                return Ok(ExchangeReply {
+                    wire,
+                    promotion: None,
+                });
+            }
+            let result = match target {
+                ExchangeTarget::Named(name) => self.exchange_named(name, &mut request).await,
+                ExchangeTarget::AsIs(dst) => {
+                    if address != 0 {
+                        return Err(ExchangeError::NextAddress);
+                    }
+                    let op = async {
+                        if !retry && matches!(ingress, IngressProfile::Udp { .. }) {
+                            self.query_asis_udp(wire, dst).await
+                        } else {
+                            self.query_asis_tcp(wire, dst).await
+                        }
+                    };
+                    let op = std::pin::pin!(op);
+                    let reply = crate::observe::flows::dns::transport_exchange_scope(wire, op)
+                        .await
+                        .map_err(failure)?;
+                    if !retry
+                        && matches!(ingress, IngressProfile::Udp { .. })
+                        && honk_dns::response::is_truncated(&reply)
+                    {
+                        crate::observe::flows::dns::tcp_fallback();
+                        return Err(ExchangeError::Retry);
+                    }
+                    Ok(reply)
+                }
+            }?;
+            Ok(ExchangeReply {
+                wire: result.into(),
+                promotion: request.state.receipt.take(),
+            })
+        });
+        operation.await
     }
 }
 

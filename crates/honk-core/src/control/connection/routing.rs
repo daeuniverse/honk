@@ -758,12 +758,11 @@ mod native_tests {
         assert!(router.domain_bitmap("bitmap.test").is_some());
         let backend = crate::ebpf::mock::MockEbpfBackend::new();
         let writes = backend.routing_map_write_counter();
-        let cp = ControlPlane::new(
+        let cp = ControlPlane::new_with_dns(
             config,
             Box::new(backend),
             router,
             Arc::new(ProxyRegistry::default_resolver().unwrap()),
-            DnsResolver::new(&Default::default()).unwrap(),
             test_dns_forwarder(),
         )
         .unwrap();
@@ -897,12 +896,11 @@ mod packet_mac_tests {
         .unwrap();
         config.ensure_builtin_nodes();
         let router = Router::from_config(&config.routing).unwrap();
-        let plane = ControlPlane::new(
+        let plane = ControlPlane::new_with_dns(
             config,
             Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
             router,
             Arc::new(ProxyRegistry::default_resolver().unwrap()),
-            DnsResolver::new(&Default::default()).unwrap(),
             crate::control::tests::support::test_dns_forwarder(),
         )
         .unwrap();

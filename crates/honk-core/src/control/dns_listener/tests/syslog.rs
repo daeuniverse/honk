@@ -5,8 +5,7 @@ fn audited_controller(
     limit: usize,
     cached: bool,
 ) -> (Arc<DnsController>, Arc<AtomicUsize>) {
-    let (mut forwarder, calls) = forwarder([192, 0, 2, 10]);
-    Arc::get_mut(&mut forwarder).unwrap().cache_enabled = cached;
+    let (forwarder, calls) = forwarder_with_cache([192, 0, 2, 10], &Default::default(), cached);
     let backend: Arc<tokio::sync::RwLock<Box<dyn crate::ebpf::PolicyBackend>>> = Arc::new(
         tokio::sync::RwLock::new(Box::new(crate::ebpf::mock::MockEbpfBackend::new())),
     );

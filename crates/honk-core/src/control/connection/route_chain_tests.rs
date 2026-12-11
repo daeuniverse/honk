@@ -582,12 +582,11 @@ async fn a_reset_after_a_routed_reply_does_not_invalidate_the_selected_leaf() ->
             config.routing.default_outbound = "scored".into();
             config.global.dial_mode = "ip".into();
             let router = Router::from_config(&config.routing)?;
-            let plane = ControlPlane::new(
+            let plane = ControlPlane::new_with_dns(
                 config,
                 Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
                 router,
                 Arc::new(ProxyRegistry::default_resolver()?),
-                DnsResolver::new(&Default::default())?,
                 test_dns_forwarder(),
             )?;
             let handle = plane.spawn_handle();
@@ -922,12 +921,11 @@ async fn a_route_relay_replenishes_no_pool() -> anyhow::Result<()> {
             config.global.dial_mode = "ip".into();
             config.global.max_concurrent_dials = 1;
             let router = Router::from_config(&config.routing)?;
-            let control = ControlPlane::new(
+            let control = ControlPlane::new_with_dns(
                 config,
                 Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
                 router,
                 Arc::new(ProxyRegistry::default_resolver()?),
-                DnsResolver::new(&Default::default())?,
                 test_dns_forwarder(),
             )?;
             let handle = control.spawn_handle();

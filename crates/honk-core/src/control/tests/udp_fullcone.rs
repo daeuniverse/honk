@@ -116,12 +116,11 @@ fn run_child(case: &str) -> anyhow::Result<()> {
                     "CLIENT_REPLY_TRACK",
                 )?)?;
                 let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-                let mut control = ControlPlane::new(
+                let mut control = ControlPlane::new_with_dns(
                     config,
                     Box::new(backend),
                     router,
                     Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver()?),
-                    DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
                     udp_test_forwarder(),
                 )?;
                 control.set_mode_state(Arc::new(parking_lot::RwLock::new(

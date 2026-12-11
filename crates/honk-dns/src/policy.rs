@@ -52,8 +52,16 @@ impl Canonical {
             );
             Ok(s)
         }
+        ensure!(
+            !cfg.fixed_domain_ttl.contains_key(""),
+            "empty DNS fixed TTL domain"
+        );
         let mut upstreams = BTreeMap::new();
         for up in &cfg.upstream {
+            ensure!(
+                !up.name.is_empty() && up.outbound.as_deref() != Some(""),
+                "empty DNS upstream name or outbound"
+            );
             let mut ep = parse_endpoint(&up.address, up.protocol, up.tls_server_name.as_deref())?;
             ep.host = host(&ep.host)?;
             ep.sni = host(&ep.sni)?;

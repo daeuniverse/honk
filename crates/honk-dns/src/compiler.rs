@@ -75,22 +75,20 @@ pub fn compile(
                 .any(|c| matches!(c, DnsCond::Subtag { .. }));
             let table = if node { &mut nodes } else { &mut requests };
             table.rules.push(Rule {
-                conditions: legacy_conditions(&r.conditions)?,
+                conditions: legacy_conditions(&r.conditions, true)?,
                 target: vec![request_action(&r.action)],
             });
         }
         requests.fallback = Some(vec![request_action(&req.fallback)]);
         let resp = &cfg.routing.response;
-        let legacy = if resp.rules.is_empty() && resp.fallback == DnsResponseAction::Accept {
-            None
-        } else {
+        let legacy = {
             let table = RuleTable {
                 rules: resp
                     .rules
                     .iter()
                     .map(|r| {
                         Ok(Rule {
-                            conditions: legacy_conditions(&r.conditions)?,
+                            conditions: legacy_conditions(&r.conditions, false)?,
                             target: vec![response_action(&r.action)],
                         })
                     })
@@ -183,7 +181,7 @@ fn response_action(a: &DnsResponseAction) -> StageExpr {
     }
 }
 
-fn legacy_conditions(cs: &[DnsCond]) -> Result<Vec<Condition>> {
+fn legacy_conditions(cs: &[DnsCond], request: bool) -> Result<Vec<Condition>> {
     fn nets(v: &[String]) -> Result<Vec<IpNet>> {
         v.iter()
             .map(|s| Ok(decode_ip_or_cidr(s).context("invalid DNS network")?.network))
@@ -194,8 +192,17 @@ fn legacy_conditions(cs: &[DnsCond]) -> Result<Vec<Condition>> {
             let (not, predicate) = match c {
                 DnsCond::Qname { not, matchers } => (*not, Predicate::Qname(matchers.clone())),
                 DnsCond::Qtype { not, types } => (*not, Predicate::Qtype(types.clone())),
-                DnsCond::Sip { not, cidrs } => (*not, Predicate::Sip(nets(cidrs)?)),
-                DnsCond::Subtag { not, tags } => (*not, Predicate::Subtag(tags.clone())),
+                DnsCond::Sip { not, cidrs } => {
+                    ensure!(
+                        request && !cidrs.is_empty(),
+                        "DNS sip() requires at least one request source network"
+                    );
+                    (*not, Predicate::Sip(nets(cidrs)?))
+                }
+                DnsCond::Subtag { not, tags } => {
+                    ensure!(request, "DNS subtag() is request-only");
+                    (*not, Predicate::Subtag(tags.clone()))
+                }
                 DnsCond::Ip { not, cidrs, geoip } => (
                     *not,
                     Predicate::RespIp {
@@ -412,10 +419,8 @@ impl Builder<'_> {
             ms.iter()
                 .map(|m| {
                     Ok(match m {
-                        DnsDomainMatcher::Full(s) => DomainPattern::Literal(s.to_ascii_lowercase()),
-                        DnsDomainMatcher::Suffix(s) => DomainPattern::LabelSuffix(
-                            s.trim_start_matches('.').to_ascii_lowercase(),
-                        ),
+                        DnsDomainMatcher::Full(s) => DomainPattern::Literal(s.clone()),
+                        DnsDomainMatcher::Suffix(s) => DomainPattern::LabelSuffix(s.clone()),
                         DnsDomainMatcher::Regex(s) => DomainPattern::Regex(regex::Regex::new(s)?),
                         DnsDomainMatcher::Keyword(s) => DomainPattern::Keyword(s.clone()),
                         DnsDomainMatcher::Geosite(s) => {
@@ -430,8 +435,41 @@ impl Builder<'_> {
     fn conditions(&mut self, cs: &[Condition]) -> Result<Vec<usize>> {
         cs.iter()
             .map(|c| {
+                // Intern the same spelling the domain matcher executes, not a case-sensitive copy.
+                let mut normalized;
+                let c = if let Predicate::Qname(ms) | Predicate::Cname(ms) = &c.predicate
+                    && ms.iter().any(|m| match m {
+                        DnsDomainMatcher::Full(s) => s.chars().any(char::is_uppercase),
+                        DnsDomainMatcher::Suffix(s) => {
+                            s.starts_with('.') || s.chars().any(char::is_uppercase)
+                        }
+                        _ => false,
+                    }) {
+                    normalized = c.clone();
+                    if let Predicate::Qname(ms) | Predicate::Cname(ms) = &mut normalized.predicate {
+                        for m in ms {
+                            match m {
+                                DnsDomainMatcher::Full(s) => *s = s.to_lowercase(),
+                                DnsDomainMatcher::Suffix(s) => {
+                                    *s = s.trim_start_matches('.').to_lowercase()
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    &normalized
+                } else {
+                    c
+                };
                 let key = serde_json::to_vec(c)?;
                 if let Some(&i) = self.pred_keys.get(&key) {
+                    if let Predicate::Qname(ms) | Predicate::Cname(ms) = &c.predicate {
+                        for m in ms {
+                            if let DnsDomainMatcher::Geosite(code) = m {
+                                self.shared.geosite(code, self.assets);
+                            }
+                        }
+                    }
                     return Ok(i);
                 }
                 let m = match &c.predicate {

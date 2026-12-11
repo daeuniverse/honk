@@ -78,12 +78,11 @@ fn run_child(family: &str) -> anyhow::Result<()> {
                 honk_config::types::NodeProtocol::Socks5,
                 Arc::new(KernelTcpDial),
             ));
-            let mut control = ControlPlane::new(
+            let mut control = ControlPlane::new_with_dns(
                 config,
                 Box::new(backend),
                 router,
                 Arc::new(registry),
-                DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
                 udp_test_forwarder(),
             )?;
             control.set_mode_state(Arc::new(parking_lot::RwLock::new(

@@ -2364,7 +2364,7 @@ impl EndpointRuntime {
                             }
                             Err((runtime, _permit)) => {
                                 let started = Instant::now();
-                                let response = crate::dns::response::build_dns_refused(&bytes);
+                                let response = honk_dns::response::build_dns_refused(&bytes);
                                 if let Some(audit) = audit {
                                     audit.finish(&response, None);
                                 }
@@ -2405,12 +2405,12 @@ impl EndpointRuntime {
                                     let reply = std::pin::pin!(reply);
                                     let reply = crate::observe::flows::dns::client_scope(
                                         &telemetry,
-                                        crate::dns::query::DnsRequestMeta::new(
+                                        honk_dns::query::DnsRequestMeta::new(
                                             Some(source.ip()),
                                             Some(destination),
                                         )
                                         .with_origin(
-                                            crate::dns::query::DnsRequestOrigin::Transparent,
+                                            honk_dns::query::DnsRequestOrigin::Transparent,
                                         ),
                                         reply,
                                     );
@@ -2422,7 +2422,7 @@ impl EndpointRuntime {
                                         dns.dns_service().observer.observe_client(
                                             &telemetry,
                                             Some(source),
-                                            None,
+                                            (None, Default::default()),
                                             &response,
                                             started.elapsed(),
                                         );

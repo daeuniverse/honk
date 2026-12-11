@@ -7,14 +7,18 @@ fn udp_profile_uses_exact_edns_advertised_size() {
     query.extend_from_slice(&[0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0]);
 
     assert_eq!(
-        crate::dns::query::udp_ingress_profile(&query),
-        crate::dns::query::IngressProfile::Udp {
+        honk_dns::query::validate_exact_dns_query(&query)
+            .unwrap()
+            .ingress(),
+        honk_dns::query::IngressProfile::Udp {
             advertised_size: 1232,
         }
     );
     assert_eq!(
-        crate::dns::query::udp_ingress_profile(&query_with_txid("example.com", 2)),
-        crate::dns::query::IngressProfile::Udp {
+        honk_dns::query::validate_exact_dns_query(&query_with_txid("example.com", 2))
+            .unwrap()
+            .ingress(),
+        honk_dns::query::IngressProfile::Udp {
             advertised_size: 512,
         }
     );
@@ -32,13 +36,13 @@ async fn singleflight_dedups_and_restores_txid() {
     let (first_response, second_response) = tokio::join!(
         controller.answer_query_for_test(
             &first,
-            crate::dns::query::DnsRequestMeta::EMPTY,
-            crate::dns::query::IngressProfile::Internal,
+            honk_dns::query::DnsRequestMeta::EMPTY,
+            honk_dns::query::IngressProfile::Internal,
         ),
         controller.answer_query_for_test(
             &second,
-            crate::dns::query::DnsRequestMeta::EMPTY,
-            crate::dns::query::IngressProfile::Internal,
+            honk_dns::query::DnsRequestMeta::EMPTY,
+            honk_dns::query::IngressProfile::Internal,
         ),
     );
 
@@ -66,13 +70,13 @@ async fn ineligible_queries_bypass_singleflight() {
     let _ = tokio::join!(
         controller.answer_query_for_test(
             &first,
-            crate::dns::query::DnsRequestMeta::EMPTY,
-            crate::dns::query::IngressProfile::Internal,
+            honk_dns::query::DnsRequestMeta::EMPTY,
+            honk_dns::query::IngressProfile::Internal,
         ),
         controller.answer_query_for_test(
             &second,
-            crate::dns::query::DnsRequestMeta::EMPTY,
-            crate::dns::query::IngressProfile::Internal,
+            honk_dns::query::DnsRequestMeta::EMPTY,
+            honk_dns::query::IngressProfile::Internal,
         ),
     );
 
@@ -83,8 +87,8 @@ async fn ineligible_queries_bypass_singleflight() {
 async fn expired_singleflight_waiter_keeps_successor_route() {
     struct ChangingUpstream(AtomicUsize);
     #[async_trait::async_trait]
-    impl DnsUpstreamPool for ChangingUpstream {
-        async fn query(&self, _: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    impl WireFixture for ChangingUpstream {
+        async fn answer(&self, _: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
             let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
             if first {
                 tokio::task::yield_now().await;
@@ -94,23 +98,19 @@ async fn expired_singleflight_waiter_keeps_successor_route() {
     }
 
     let upstream = Arc::new(ChangingUpstream(AtomicUsize::new(0)));
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            upstream.clone(),
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(8))),
-            Arc::new(
-                crate::dns::routing::DnsRouter::new_from_dns_config(&Default::default()).unwrap(),
-            ),
-        )
-        .with_cache_enabled(false),
-    );
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(&Default::default());
+        dns.cache.enabled = false;
+        dns.cache.max_size = 8;
+        crate::dns::fixtures::scripted(dns, upstream.clone())
+    };
     let (controller, _) = projection_controller(forwarder);
     let snapshot = Arc::clone(controller.runtime_provider().current().routing_projection());
     let query = query_with_txid("example.com", 1);
     let answer = || {
         controller.answer_query_for_test(&query, DnsRequestMeta::EMPTY, IngressProfile::Internal)
     };
-    let ips = crate::dns::forwarder::extract_answer_ips;
+    let ips = honk_dns::wire::extract_ips_from_dns_response;
     let old = std::net::IpAddr::from([192, 0, 2, 1]);
     let new = std::net::IpAddr::from([192, 0, 2, 2]);
     let leader = answer();

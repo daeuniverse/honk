@@ -699,11 +699,9 @@ fn test_geoip_private_route() {
 
 #[test]
 fn equal_ip_networks_share_one_matcher_across_routing_and_dns() {
-    use crate::dns::routing::DnsRouter;
-
     use_repo_geo_assets();
     let config = honk_config::parser::parse_dae_config(
-        "dns {\n upstream {\n u: 'udp://127.0.0.1:53'\n }\n routing { response {\n\
+        "dns {\n upstream {\n u: 'udp://127.0.0.1:53'\n }\n routing { request { fallback: u }\n response {\n\
          ip(geoip:private) -> accept\n !ip(198.18.0.0/15, geoip:private) -> reject\n\
          fallback: u\n } } }\n\
          routing {\n dip(geoip:private) && dport(443) -> block\n dip(geoip:private) -> direct\n\
@@ -712,14 +710,15 @@ fn equal_ip_networks_share_one_matcher_across_routing_and_dns() {
     )
     .unwrap();
     let requirements = GeoRequirements::for_traffic(&config.routing.rules)
-        .union(&DnsRouter::geo_requirements(&config.dns));
+        .union(&crate::routing::GeoRequirements::for_dns(&config.dns));
     let sources = GeoSourceSet::load(&requirements);
     let mut shared = SharedMatchers::default();
     let router = Router::from_config_sharing(&config.routing, &sources, &mut shared).unwrap();
-    let dns = DnsRouter::new_sharing(&config.dns, &sources, &mut shared).unwrap();
+    let dns = crate::dns::fixtures::compile(&config.dns, &sources, &mut shared);
     drop(shared);
     let unshared_router = Router::from_config_with_geo_sources(&config.routing, &sources).unwrap();
-    let unshared_dns = DnsRouter::new_with_geo_sources(&config.dns, &sources).unwrap();
+    let unshared_dns =
+        crate::dns::fixtures::compile(&config.dns, &sources, &mut Default::default());
 
     let routed: Vec<_> = router
         .compiled_routes()
@@ -755,7 +754,9 @@ fn equal_ip_networks_share_one_matcher_across_routing_and_dns() {
             conn.dst_port = port;
             assert_eq!(router.route(&conn), unshared_router.route(&conn), "{ip}");
         }
-        let response = |dns: &DnsRouter| dns.select_response("a.test", 1, &[conn.dst_ip], "u");
+        let response = |dns: &honk_dns::ir::CompiledPipeline| {
+            crate::dns::fixtures::response(dns, "a.test", 1, &[conn.dst_ip], "u").map(str::to_owned)
+        };
         assert_eq!(response(&dns), response(&unshared_dns), "{ip}");
     }
 
@@ -800,8 +801,6 @@ fn test_geosite_route() {
 
 #[test]
 fn geosite_selectors_share_one_matcher_across_routing_and_dns() {
-    use crate::dns::routing::DnsRouter;
-
     use_repo_geo_assets();
     let config = honk_config::parser::parse_dae_config(
         "dns {\n upstream {\n u: 'udp://127.0.0.1:53'\n }\n routing {\n\
@@ -814,14 +813,15 @@ fn geosite_selectors_share_one_matcher_across_routing_and_dns() {
     )
     .unwrap();
     let requirements = GeoRequirements::for_traffic(&config.routing.rules)
-        .union(&DnsRouter::geo_requirements(&config.dns));
+        .union(&crate::routing::GeoRequirements::for_dns(&config.dns));
     let sources = GeoSourceSet::load(&requirements);
     let mut shared = SharedMatchers::default();
     let router = Router::from_config_sharing(&config.routing, &sources, &mut shared).unwrap();
-    let dns = DnsRouter::new_sharing(&config.dns, &sources, &mut shared).unwrap();
+    let dns = crate::dns::fixtures::compile(&config.dns, &sources, &mut shared);
     drop(shared);
     let unshared_router = Router::from_config_with_geo_sources(&config.routing, &sources).unwrap();
-    let unshared_dns = DnsRouter::new_with_geo_sources(&config.dns, &sources).unwrap();
+    let unshared_dns =
+        crate::dns::fixtures::compile(&config.dns, &sources, &mut Default::default());
 
     let [cn, games_cn, games, private] = router.geosite_matchers()[..] else {
         panic!("expected four routing geosite selectors");
@@ -854,12 +854,12 @@ fn geosite_selectors_share_one_matcher_across_routing_and_dns() {
         }
         let lower = domain.to_ascii_lowercase();
         assert_eq!(
-            dns.select_request(&lower, 1),
-            unshared_dns.select_request(&lower, 1)
+            crate::dns::fixtures::request(&dns, &lower, 1),
+            crate::dns::fixtures::request(&unshared_dns, &lower, 1)
         );
         assert_eq!(
-            dns.select_response(&lower, 1, &[], "u"),
-            unshared_dns.select_response(&lower, 1, &[], "u")
+            crate::dns::fixtures::response(&dns, &lower, 1, &[], "u"),
+            crate::dns::fixtures::response(&unshared_dns, &lower, 1, &[], "u")
         );
     }
 

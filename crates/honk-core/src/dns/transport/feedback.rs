@@ -62,6 +62,12 @@ pub(crate) struct Deferred {
 #[must_use]
 pub struct SpeculativeSettlement(Arc<Deferred>);
 
+impl honk_dns::executor::Promotion for SpeculativeSettlement {
+    fn promote(self) {
+        SpeculativeSettlement::promote(self);
+    }
+}
+
 impl SpeculativeSettlement {
     pub(crate) fn new(
         route: Option<&ScoreRoute>,
@@ -147,7 +153,7 @@ impl AttemptFeedback {
         }
     }
 
-    pub(super) fn restart(&self) -> Result<(), SpeculativeIneligible> {
+    pub(crate) fn restart(&self) -> Result<(), SpeculativeIneligible> {
         if let Self::Deferred(d) = self {
             *d.evidence.lock() = Some(Evidence::capture(d.route.as_ref())?);
         }

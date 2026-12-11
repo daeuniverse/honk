@@ -328,7 +328,7 @@ async fn provider_chain_indexes_only_physical_hostnames_for_subtag() {
     );
     assert_eq!(
         crate::dns::node_host::index(&merged),
-        std::collections::HashMap::from([("front.example".to_owned(), vec!["P".to_owned()])]),
+        std::collections::HashMap::from([("front.example".to_owned(), Some(vec!["P".to_owned()]))]),
     );
     merged.dns.routing.request.rules.clear();
     assert!(crate::dns::node_host::index(&merged).is_empty());

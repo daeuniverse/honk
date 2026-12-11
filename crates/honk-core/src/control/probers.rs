@@ -363,7 +363,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                                 ))
                                 .await?;
                             measurement = HealthMeasurement::DnsRoundTrip;
-                            let elapsed = crate::dns::forwarder::udp_dns_probe(&*transport).await?;
+                            let elapsed = crate::dns::probe::udp_dns_probe(&*transport).await?;
                             drop(transport);
                             Ok::<ProbeMeasurement, anyhow::Error>(elapsed)
                         };

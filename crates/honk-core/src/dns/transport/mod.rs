@@ -21,7 +21,7 @@ mod doq;
 mod feedback;
 pub(crate) use feedback::AttemptFeedback;
 pub use feedback::SpeculativeSettlement;
-pub(crate) use retry::score_failure;
+pub(crate) use retry::{ProtocolRetry, score_failure};
 mod framing;
 mod idle_pool;
 mod lifecycle;
@@ -40,8 +40,8 @@ use doh_message::{build_doh_request, check_doh_status, finish_doh_response};
 use quic::{dns_drivers, quic_connect_endpoint};
 pub(crate) use retry::{RouteExchange, RouteFailures, TcpRouteExchange};
 fn is_valid_response(query: &[u8], response: &[u8]) -> bool {
-    crate::dns::query::QueryContext::parse(query)
-        .is_ok_and(|query| crate::dns::response::ResponseTemplate::check(&query, response).is_ok())
+    honk_dns::query::QueryContext::parse(query)
+        .is_ok_and(|query| honk_dns::response::ResponseTemplate::check(&query, response).is_ok())
 }
 
 pub(crate) use budget::DEFAULT_DNS_SOCKET_LIMIT;

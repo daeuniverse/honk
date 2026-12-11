@@ -9,9 +9,12 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
-use super::cache::{CacheKey, DnsCacheService};
-use super::policy::PolicyId;
 use crate::state::cache::CacheDb;
+use honk_dns::cache::{
+    CacheKey, CachedEntry, DnsCacheService, PositivePublication, PublicationEpoch,
+};
+use honk_dns::ir::CompiledPipeline;
+use honk_dns::outcome::{OutcomeStatus, WinningView};
 
 mod codec;
 mod counters {
@@ -99,6 +102,9 @@ struct Put {
     epoch: u64,
     key: CacheKey,
     response: bytes::Bytes,
+    view: WinningView,
+    status: OutcomeStatus,
+    leaf: Arc<str>,
     expire_at_unix: u64,
 }
 
@@ -115,8 +121,8 @@ enum Command {
     },
     Restore {
         cache: Arc<DnsCacheService>,
-        publication_epoch: super::cache::PublicationEpoch,
-        policy: Option<PolicyId>,
+        publication_epoch: PublicationEpoch,
+        pipeline: Arc<CompiledPipeline>,
         ack: oneshot::Sender<usize>,
     },
     Shutdown {
@@ -239,6 +245,21 @@ impl std::fmt::Debug for DnsCachePersister {
     }
 }
 
+impl PositivePublication for DnsCachePersister {
+    fn committed(&self, _: PublicationEpoch, key: &CacheKey, entry: &CachedEntry) {
+        self.save(key, entry);
+    }
+}
+
+pub(crate) fn question_matches(wire: &[u8], name: &str, types: &[u16]) -> bool {
+    honk_dns::wire::parse_dns_question(wire).is_some_and(|(domain, ty)| {
+        domain
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(name.trim_end_matches('.'))
+            && (types.is_empty() || types.contains(&ty))
+    })
+}
+
 impl DnsCachePersister {
     pub fn spawn(db: Arc<CacheDb>) -> Self {
         let (tx, rx) = mpsc::channel(COMMAND_CAPACITY);
@@ -258,20 +279,35 @@ impl DnsCachePersister {
         }
     }
 
-    pub(crate) fn save(&self, key: CacheKey, response: bytes::Bytes, expire_at_unix: u64) {
-        // Cannot fit once encoded; `receive_put` checks the exact size.
-        if response.len() > worker::MAX_ENTRY_BYTES {
+    fn save(&self, key: &CacheKey, entry: &CachedEntry) {
+        let answer = &entry.answer;
+        let response = answer.template.wire();
+        let Some(leaf) = &answer.leaf else {
+            return;
+        };
+        let remaining = answer
+            .fresh
+            .expires_at
+            .saturating_duration_since(tokio::time::Instant::now());
+        let ttl = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+        self.enqueue(Put {
+            epoch: self.epoch.load(Ordering::SeqCst),
+            key: key.clone(),
+            response,
+            view: answer.winning_view,
+            status: answer.status,
+            leaf: leaf.clone(),
+            expire_at_unix: unix_now().saturating_add(ttl),
+        });
+    }
+
+    fn enqueue(&self, put: Put) {
+        if put.response.len() > worker::MAX_ENTRY_BYTES {
             self.counters.drop_oversize();
             return;
         }
-        let command = Command::Put(Put {
-            epoch: self.epoch.load(Ordering::SeqCst),
-            key,
-            response,
-            expire_at_unix,
-        });
         self.counters.queued.fetch_add(1, Ordering::Relaxed);
-        match self.tx.try_send(command) {
+        match self.tx.try_send(Command::Put(put)) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.counters.queued.fetch_sub(1, Ordering::Relaxed);
@@ -294,27 +330,18 @@ impl DnsCachePersister {
     pub async fn restore(
         &self,
         cache: Arc<DnsCacheService>,
-        policy: Option<PolicyId>,
+        pipeline: Arc<CompiledPipeline>,
     ) -> Result<usize, PersistControlError> {
         let (ack, receive) = oneshot::channel();
-        let publication_epoch = cache.restore_epoch(policy.as_ref());
+        let publication_epoch = cache.epoch();
         self.send_control(Command::Restore {
             cache,
             publication_epoch,
-            policy,
+            pipeline,
             ack,
         })
         .await?;
         receive.await.map_err(|_| PersistControlError::AckDropped)
-    }
-
-    pub async fn restore_cache(
-        &self,
-        cache: &Arc<tokio::sync::Mutex<super::cache::DnsCache>>,
-        policy: Option<PolicyId>,
-    ) -> Result<usize, PersistControlError> {
-        let service = cache.lock().await.service();
-        self.restore(service, policy).await
     }
 
     pub async fn flush(&self) -> Result<(), PersistControlError> {

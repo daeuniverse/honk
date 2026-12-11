@@ -132,12 +132,11 @@ where
         NodeProtocol::Block,
         Arc::new(honk_outbound::proxy::block::BlockHandler::new()),
     ));
-    let mut plane = ControlPlane::new(
+    let mut plane = ControlPlane::new_with_dns(
         config,
         Box::new(backend),
         router,
         Arc::new(registry),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?;
     let queries = Arc::new(AtomicUsize::new(0));

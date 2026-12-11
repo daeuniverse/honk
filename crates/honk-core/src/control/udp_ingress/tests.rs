@@ -1,6 +1,6 @@
 use super::*;
 use crate::control::tests::support::{addr, bytes_of, dns_query_payload};
-use crate::dns::query::is_exact_dns_query;
+use honk_dns::query::is_exact_dns_query;
 
 #[cfg(feature = "dns-syslog")]
 #[tokio::test]

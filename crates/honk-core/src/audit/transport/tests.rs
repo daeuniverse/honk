@@ -110,7 +110,7 @@ fn identity() -> Identity {
 }
 
 fn complete(audit: &DnsAudit, name: &str) {
-    let query = crate::dns::forwarder::build_dns_query(name, 1);
+    let query = honk_dns::wire::build_dns_query(name, 1);
     audit
         .begin(
             &query,
@@ -118,7 +118,7 @@ fn complete(audit: &DnsAudit, name: &str) {
             "192.0.2.4:53000".parse().unwrap(),
         )
         .unwrap()
-        .finish(&crate::dns::response::build_dns_refused(&query), None);
+        .finish(&honk_dns::response::build_dns_refused(&query), None);
 }
 
 fn transport(connector: ScriptConnector) -> Transport<ScriptConnector> {
@@ -311,7 +311,7 @@ async fn one_large_dns_event_is_sent_whole_in_its_own_batch() {
     let sink = Sink::default();
     let (audit, mut worker) =
         DnsAuditWorker::with_connector(connector(vec![Ok(sink.writer())]), identity(), true);
-    let query = crate::dns::forwarder::build_dns_query("large.example", 16);
+    let query = honk_dns::wire::build_dns_query("large.example", 16);
     let mut response = query.clone();
     response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
     response[6..8].copy_from_slice(&1u16.to_be_bytes());

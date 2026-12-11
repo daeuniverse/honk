@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use honk_config::dns::DnsStrategy;
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore};
 
 use super::{address_response, resolver_with_config, resolver_with_strategy};
-use crate::dns::cache::DnsCache;
-use crate::dns::forwarder::{DnsForwarder, DnsUpstreamPool, parse_dns_question};
-use crate::dns::routing::DnsRouter;
+use crate::dns::fixtures::WireFixture;
+use honk_dns::wire::parse_dns_question;
+
 use crate::dns::service::DnsService;
 
 #[derive(Clone, Copy)]
@@ -65,8 +65,8 @@ impl ScriptedPool {
 }
 
 #[async_trait]
-impl DnsUpstreamPool for ScriptedPool {
-    async fn query(&self, _upstream_name: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for ScriptedPool {
+    async fn answer(&self, _upstream_name: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
         let (_, qtype) = parse_dns_question(query).ok_or_else(|| anyhow::anyhow!("question"))?;
         let index = match qtype {
             1 => 0,
@@ -101,20 +101,19 @@ fn empty_response(query: &[u8], nxdomain: bool) -> Vec<u8> {
     response
 }
 
-fn service(strategy: DnsStrategy, pool: Arc<dyn DnsUpstreamPool>) -> DnsService {
+fn service(strategy: DnsStrategy, pool: Arc<dyn WireFixture>) -> DnsService {
     let config = honk_config::dns::DnsConfig {
         strategy,
         ..Default::default()
     };
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            pool,
-            Arc::new(Mutex::new(DnsCache::new(32))),
-            Arc::new(DnsRouter::new_from_dns_config(&config).expect("router")),
-        )
-        .with_strategy(config.strategy),
-    );
-    DnsService::with_forwarder(forwarder)
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(&config);
+        dns.strategy = config.strategy;
+        dns.cache.max_size = 32;
+        dns.cache.ttl = 0;
+        crate::dns::fixtures::scripted(dns, pool)
+    };
+    DnsService::standalone(forwarder)
 }
 
 #[tokio::test]
@@ -241,7 +240,7 @@ async fn packet_rejection_survives_no_fallback_and_source_resolution() {
 async fn shared_packet_rejection_skips_bootstrap_fallback() {
     let pool = ScriptedPool::blocked_rejection();
     let service = service(DnsStrategy::Both, pool.clone());
-    let flights = service.forwarder().singleflight().clone();
+    let flights = service.cache().flights.clone();
     let fallback_calls = Arc::new(AtomicUsize::new(0));
     let both_entered = pool.entered.notified();
     tokio::pin!(both_entered);
@@ -270,7 +269,7 @@ async fn shared_packet_rejection_skips_bootstrap_fallback() {
             .await
     });
     tokio::time::timeout(Duration::from_secs(1), async {
-        while flights.counters().waiters < 2 {
+        while flights.followers_total() < 2 {
             tokio::task::yield_now().await;
         }
     })
@@ -379,7 +378,7 @@ async fn parent_cancellation_drops_both_flights_and_waiters() {
     let both_entered = pool.entered.notified();
     tokio::pin!(both_entered);
     let service = service(DnsStrategy::Both, pool.clone());
-    let flights = service.forwarder().singleflight().clone();
+    let flights = service.cache().flights.clone();
     let lookup_service = service.clone();
     let lookup = tokio::spawn(async move { lookup_service.resolve_name("example.com").await });
     tokio::time::timeout(Duration::from_secs(1), &mut both_entered)
@@ -414,8 +413,8 @@ async fn node_host_lookup_uses_its_subtag_upstream_without_response_requery_or_c
     struct NamedPool(std::sync::Mutex<Vec<String>>);
 
     #[async_trait]
-    impl DnsUpstreamPool for NamedPool {
-        async fn query(&self, upstream_name: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+    impl WireFixture for NamedPool {
+        async fn answer(&self, upstream_name: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
             self.0.lock().unwrap().push(upstream_name.to_owned());
             let (_, qtype) =
                 parse_dns_question(query).ok_or_else(|| anyhow::anyhow!("question"))?;
@@ -432,31 +431,34 @@ async fn node_host_lookup_uses_its_subtag_upstream_without_response_requery_or_c
     .dns;
     config.strategy = DnsStrategy::Ipv4Only;
     let pool = Arc::new(NamedPool(std::sync::Mutex::default()));
-    let router = Arc::new(DnsRouter::new_from_dns_config(&config).expect("router"));
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            pool.clone(),
-            Arc::new(Mutex::new(DnsCache::new(32))),
-            router.clone(),
-        )
-        .with_strategy(config.strategy)
-        .with_node_hosts(
-            [
-                ("node.private.example", vec!["MyAirport"]),
-                ("shared.private.example", vec!["Shared", "MyAirport"]),
-                ("node.public.example", vec!["MyAirport"]),
-                ("other.private.example", vec!["Other"]),
-            ]
-            .into_iter()
-            .map(|(host, tags)| {
-                (
-                    host.to_owned(),
-                    tags.into_iter().map(str::to_owned).collect(),
-                )
-            })
-            .collect(),
-        ),
-    );
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
+    let forwarder = {
+        let mut dns = (*(router.clone())).clone();
+        dns.strategy = config.strategy;
+        dns.cache.max_size = 32;
+        dns.cache.ttl = 0;
+        let mut r = crate::dns::fixtures::scripted(dns, pool.clone());
+        let tags: std::collections::HashMap<String, Vec<String>> = [
+            ("node.private.example", vec!["MyAirport"]),
+            ("shared.private.example", vec!["Shared", "MyAirport"]),
+            ("node.public.example", vec!["MyAirport"]),
+            ("other.private.example", vec!["Other"]),
+        ]
+        .into_iter()
+        .map(|(host, tags)| {
+            (
+                host.to_owned(),
+                tags.into_iter().map(str::to_owned).collect(),
+            )
+        })
+        .collect();
+        let hosts = crate::dns::node_host::compile(
+            tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+            &r.pipeline,
+        );
+        Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+        r
+    };
     use crate::dns::runtime::{
         DnsRuntime, DnsRuntimeParts, DnsServiceProvider, RoutingProjectionSnapshot,
         RuntimeGeneration,
@@ -464,15 +466,13 @@ async fn node_host_lookup_uses_its_subtag_upstream_without_response_requery_or_c
     let runtime = |generation, forwarder| {
         DnsRuntime::new(DnsRuntimeParts {
             generation: RuntimeGeneration::new(generation),
-            forwarder,
+            resources: forwarder,
             routing_projection: Arc::new(RoutingProjectionSnapshot::new(
                 generation,
                 Arc::new(crate::routing::Router::new(&[], "direct").unwrap()),
             )),
             outbound_runtime: None,
-            transport: Arc::new(
-                crate::dns::upstream_pool::UpstreamPool::new(&[], router.clone()).unwrap(),
-            ),
+            transport: Arc::new(crate::dns::upstream_pool::UpstreamPool::new(&[]).unwrap()),
         })
     };
     let provider = Arc::new(DnsServiceProvider::new(runtime(1, forwarder)));
@@ -511,24 +511,27 @@ async fn node_host_lookup_uses_its_subtag_upstream_without_response_requery_or_c
     assert_eq!(pool.0.lock().unwrap().len(), 4);
 
     let pending = service.resolve_node_host("node.private.example");
-    let replacement = Arc::new(
-        DnsForwarder::new(
-            pool.clone(),
-            Arc::new(Mutex::new(DnsCache::new(32))),
-            router.clone(),
-        )
-        .with_strategy(config.strategy)
-        .with_node_hosts(
-            [
-                ("node.private.example".to_owned(), vec!["Other".to_owned()]),
-                (
-                    "shared.private.example".to_owned(),
-                    vec!["Shared".to_owned()],
-                ),
-            ]
-            .into(),
-        ),
-    );
+    let replacement = {
+        let mut dns = (*(router.clone())).clone();
+        dns.strategy = config.strategy;
+        dns.cache.max_size = 32;
+        dns.cache.ttl = 0;
+        let mut r = crate::dns::fixtures::scripted(dns, pool.clone());
+        let tags: std::collections::HashMap<String, Vec<String>> = [
+            ("node.private.example".to_owned(), vec!["Other".to_owned()]),
+            (
+                "shared.private.example".to_owned(),
+                vec!["Shared".to_owned()],
+            ),
+        ]
+        .into();
+        let hosts = crate::dns::node_host::compile(
+            tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+            &r.pipeline,
+        );
+        Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+        r
+    };
     provider.publish(runtime(2, replacement));
     assert!(pending.await.unwrap().is_none());
     let hook = crate::dns::node_host::resolver(&service);
@@ -569,18 +572,25 @@ async fn claimed_node_host_reports_the_exchange_failure_not_an_empty_answer() {
         ([Reply::Empty, Reply::Failure], "scripted 28 failure"),
         ([Reply::Empty, Reply::Empty], "no A/AAAA records"),
     ] {
-        let forwarder = DnsForwarder::new(
-            ScriptedPool::new(replies[0], replies[1]),
-            Arc::new(Mutex::new(DnsCache::new(32))),
-            Arc::new(DnsRouter::new_from_dns_config(&config).expect("router")),
-        )
-        .with_strategy(DnsStrategy::Both)
-        .with_node_hosts(
-            [("node.example".to_owned(), vec!["MyAirport".to_owned()])]
-                .into_iter()
-                .collect(),
-        );
-        let error = DnsService::with_forwarder(Arc::new(forwarder))
+        let forwarder = {
+            let mut dns = honk_config::dns::DnsConfig::clone(&config);
+            dns.strategy = DnsStrategy::Both;
+            dns.cache.max_size = 32;
+            dns.cache.ttl = 0;
+            let mut r =
+                crate::dns::fixtures::scripted(dns, ScriptedPool::new(replies[0], replies[1]));
+            let tags: std::collections::HashMap<String, Vec<String>> =
+                [("node.example".to_owned(), vec!["MyAirport".to_owned()])]
+                    .into_iter()
+                    .collect();
+            let hosts = crate::dns::node_host::compile(
+                tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+                &r.pipeline,
+            );
+            Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+            r
+        };
+        let error = DnsService::standalone(forwarder)
             .resolve_node_host("node.example")
             .await
             .expect_err("a claimed lookup without addresses fails");
@@ -596,18 +606,24 @@ async fn claimed_node_host_keeps_both_families_under_a_prefer_strategy() {
     .unwrap()
     .dns;
     let pool = ScriptedPool::new(Reply::Address(300), Reply::Address(300));
-    let forwarder = DnsForwarder::new(
-        pool.clone(),
-        Arc::new(Mutex::new(DnsCache::new(32))),
-        Arc::new(DnsRouter::new_from_dns_config(&config).expect("router")),
-    )
-    .with_strategy(DnsStrategy::PreferIpv4)
-    .with_node_hosts(
-        [("node.example".to_owned(), vec!["MyAirport".to_owned()])]
-            .into_iter()
-            .collect(),
-    );
-    let addresses = DnsService::with_forwarder(Arc::new(forwarder))
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(&config);
+        dns.strategy = DnsStrategy::PreferIpv4;
+        dns.cache.max_size = 32;
+        dns.cache.ttl = 0;
+        let mut r = crate::dns::fixtures::scripted(dns, pool.clone());
+        let tags: std::collections::HashMap<String, Vec<String>> =
+            [("node.example".to_owned(), vec!["MyAirport".to_owned()])]
+                .into_iter()
+                .collect();
+        let hosts = crate::dns::node_host::compile(
+            tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+            &r.pipeline,
+        );
+        Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+        r
+    };
+    let addresses = DnsService::standalone(forwarder)
         .resolve_node_host("node.example")
         .await
         .expect("node host lookup")

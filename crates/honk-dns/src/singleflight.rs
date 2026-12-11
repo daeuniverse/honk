@@ -72,6 +72,7 @@ struct Registry {
     by_leaf: HashMap<Arc<str>, usize>,
     closed: bool,
     aborts: u64,
+    on_cancel: Option<fn()>,
 }
 
 #[derive(Clone, Default)]
@@ -130,6 +131,23 @@ impl SingleFlight {
             .map_or(0, |s| s.receiver_count())
     }
 
+    pub fn on_cancel(&self, notify: fn()) {
+        self.0.lock().on_cancel = Some(notify);
+    }
+
+    pub fn active_len(&self) -> usize {
+        self.0.lock().entries.len()
+    }
+
+    pub fn followers_total(&self) -> usize {
+        self.0
+            .lock()
+            .entries
+            .values()
+            .map(|s| s.receiver_count())
+            .sum()
+    }
+
     pub fn cancellations(&self) -> u64 {
         self.0.lock().aborts
     }
@@ -180,6 +198,9 @@ impl Drop for Leader {
             let mut s = self.owner.0.lock();
             s.entries.remove(key);
             s.aborts += 1;
+            if let Some(notify) = s.on_cancel {
+                notify();
+            }
         }
     }
 }

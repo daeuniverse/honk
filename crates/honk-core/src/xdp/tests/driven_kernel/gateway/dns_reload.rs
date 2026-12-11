@@ -193,7 +193,7 @@ fn write_hosts(hosts: &tempfile::NamedTempFile, ip: Ipv4Addr) -> io::Result<()> 
 }
 
 async fn query(fixture: &mut Fixture, ip: Ipv4Addr) -> anyhow::Result<()> {
-    let query = crate::dns::forwarder::build_dns_query(NAME, 1);
+    let query = honk_dns::wire::build_dns_query(NAME, 1);
     let encoded = STANDARD.encode(&query);
     let output = fixture
         .drive(async {
@@ -223,7 +223,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     );
     assert_eq!(output.stdout.get(..2), query.get(..2));
     assert_eq!(
-        crate::dns::forwarder::extract_answer_ips(&output.stdout),
+        honk_dns::wire::extract_ips_from_dns_response(&output.stdout),
         [IpAddr::V4(ip)]
     );
     Ok(())

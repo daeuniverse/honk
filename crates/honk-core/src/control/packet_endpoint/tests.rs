@@ -74,14 +74,13 @@ async fn local_plane_with(
     });
     configure(&mut config);
     let resolver = crate::dns::DnsResolver::new(&config.dns).unwrap();
-    let forwarder = resolver.forwarder();
+    let forwarder = resolver.service().resources();
     let router = crate::routing::Router::from_config(&config.routing).unwrap();
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap()),
-        resolver,
         forwarder,
     )
     .unwrap();

@@ -1,5 +1,5 @@
 use super::*;
-use crate::dns::forwarder::parse_dns_question;
+use honk_dns::wire::parse_dns_question;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct FamilyPool {
@@ -9,8 +9,8 @@ struct FamilyPool {
 }
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for FamilyPool {
-    async fn query(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for FamilyPool {
+    async fn answer(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
         match parse_dns_question(query).unwrap().1 {
             1 => {
                 let error = if self.refusal {

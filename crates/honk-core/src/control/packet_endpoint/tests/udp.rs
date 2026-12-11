@@ -116,14 +116,13 @@ fn config(peers: &[&Peer]) -> honk_config::Config {
 
 async fn plane(config: honk_config::Config) -> (ControlPlane, TcpListener) {
     let resolver = crate::dns::DnsResolver::new(&config.dns).unwrap();
-    let forwarder = resolver.forwarder();
+    let forwarder = resolver.service().resources();
     let router = crate::routing::Router::from_config(&config.routing).unwrap();
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap()),
-        resolver,
         forwarder,
     )
     .unwrap();
@@ -528,9 +527,9 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
             "198.51.100.54:53".parse().unwrap(),
             17
         ));
-        let question = crate::dns::forwarder::parse_dns_question(&query);
+        let question = honk_dns::wire::parse_dns_question(&query);
         assert_eq!(
-            crate::dns::forwarder::parse_dns_question(&bytes[..length]),
+            honk_dns::wire::parse_dns_question(&bytes[..length]),
             question
         );
         let mut response = bytes[..length].to_vec();
@@ -547,12 +546,9 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
         assert_eq!(&received[..2], &query[..2]);
         assert_ne!(received[2] & 0x80, 0);
         assert_eq!(received[3] & 0x0f, 0);
+        assert_eq!(honk_dns::wire::parse_dns_question(received), question);
         assert_eq!(
-            crate::dns::forwarder::parse_dns_question(received),
-            question
-        );
-        assert_eq!(
-            crate::dns::forwarder::extract_answer_ips(received),
+            honk_dns::wire::extract_ips_from_dns_response(received),
             vec!["203.0.113.99".parse::<std::net::IpAddr>().unwrap()]
         );
         endpoints.close();
@@ -843,7 +839,7 @@ async fn dns_reply_credit_precedes_optional_flow_evidence() {
         let work = budget.used().saturating_sub(initial);
         let answer = if let Some((n, peer)) = result {
             assert_eq!(
-                crate::dns::forwarder::parse_dns_question(&response[..n]),
+                honk_dns::wire::parse_dns_question(&response[..n]),
                 Some(("a.com".into(), 1))
             );
             response[2..4].copy_from_slice(&[0x81, 0x80]);
@@ -864,7 +860,7 @@ async fn dns_reply_credit_precedes_optional_flow_evidence() {
             assert_ne!(reply[2] & 0x80, 0);
             assert_eq!(reply[3] & 15, 0);
             assert_eq!(
-                crate::dns::forwarder::extract_answer_ips(&reply),
+                honk_dns::wire::extract_ips_from_dns_response(&reply),
                 vec!["203.0.113.99".parse::<std::net::IpAddr>().unwrap()]
             );
             if record {
@@ -1050,7 +1046,7 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 assert_eq!(drain.active_count(), 1);
                 assert!(endpoints.retains_source(scope.scope(), source.ip()));
                 assert_eq!(
-                    crate::dns::forwarder::parse_dns_question(&response[..length]),
+                    honk_dns::wire::parse_dns_question(&response[..length]),
                     Some(("a.com".to_owned(), 1)),
                 );
                 response[2] = 0x81;
@@ -1066,11 +1062,11 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 assert_ne!(received[2] & 0x80, 0);
                 assert_eq!(received[3] & 0x0f, 0);
                 assert_eq!(
-                    crate::dns::forwarder::parse_dns_question(&received),
+                    honk_dns::wire::parse_dns_question(&received),
                     Some(("a.com".to_owned(), 1))
                 );
                 assert_eq!(
-                    crate::dns::forwarder::extract_answer_ips(&received),
+                    honk_dns::wire::extract_ips_from_dns_response(&received),
                     vec!["203.0.113.99".parse::<std::net::IpAddr>().unwrap()]
                 );
             } else if matches!(disposition, "must" | "pname_raw") {
@@ -1124,7 +1120,7 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 assert_eq!(log.len(), 1);
                 assert_eq!(log[log.len()-1].source.unwrap().to_string(), source.to_string());
                 assert_eq!(
-                    crate::dns::response::presentation::answers::status(&log[log.len()-1].response),
+                    honk_dns::response::presentation::answers::status(&log[log.len()-1].response),
                     if disposition == "controller" {
                         "NOERROR"
                     } else {
@@ -1321,7 +1317,7 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
             .await
             .unwrap();
         assert_eq!(
-            crate::dns::forwarder::extract_answer_ips(
+            honk_dns::wire::extract_ips_from_dns_response(
                 &reply_payload(&unrelated, source, dns_destination).await
             ),
             [sentinel]
@@ -1343,7 +1339,7 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
             .unwrap();
         let (length, sender) = dns.recv_from(&mut received).await.unwrap();
         assert_eq!(
-            crate::dns::forwarder::parse_dns_question(&received[..length]),
+            honk_dns::wire::parse_dns_question(&received[..length]),
             Some(("a.com".to_owned(), 1)),
         );
         received[2] = 0x81;
@@ -1357,7 +1353,7 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
         let response = reply_payload(&learned, source, dns_destination).await;
         assert_eq!(&response[..2], &query[..2]);
         assert_eq!(
-            crate::dns::forwarder::extract_answer_ips(&response),
+            honk_dns::wire::extract_ips_from_dns_response(&response),
             vec![destination.ip()],
         );
 
@@ -1415,7 +1411,7 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
             .unwrap();
         let cached = reply_payload(&unrelated, source, dns_destination).await;
         assert_eq!(
-            crate::dns::forwarder::extract_answer_ips(&cached),
+            honk_dns::wire::extract_ips_from_dns_response(&cached),
             vec![destination.ip()]
         );
         assert!(

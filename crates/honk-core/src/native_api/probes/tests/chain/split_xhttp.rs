@@ -20,8 +20,8 @@ const TEST_PREFIX: &str = "native_api::probes::tests::chain::split_xhttp";
 struct SplitDns(IpAddr);
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for SplitDns {
-    async fn query(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for SplitDns {
+    async fn answer(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
         let (name, qtype) = parse_dns_question(query).unwrap();
         let ip = match name.trim_end_matches('.') {
             ENTRY => LIVE.into(),
@@ -519,7 +519,7 @@ async fn ordinary_and_split_probes_keep_the_admitted_bootstrap() {
                 let question = &packet[..len];
                 let (name, qtype) = parse_dns_question(question).unwrap();
                 names.push((name.trim_end_matches('.').to_owned(), qtype));
-                let reply = SplitDns(OLD_DOWNLOAD.into()).query("bootstrap", question).await.unwrap();
+                let reply = SplitDns(OLD_DOWNLOAD.into()).answer("bootstrap", question).await.unwrap();
                 admitted.send_to(&reply, from).await.unwrap();
             }
             names.sort();
@@ -553,8 +553,8 @@ async fn ordinary_and_split_probes_keep_the_admitted_bootstrap() {
 struct AliasDns(parking_lot::Mutex<Vec<(String, String, u16)>>);
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for AliasDns {
-    async fn query(&self, upstream: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for AliasDns {
+    async fn answer(&self, upstream: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
         let (name, qtype) = parse_dns_question(query).unwrap();
         self.0.lock().push((
             upstream.to_owned(),
@@ -582,23 +582,25 @@ fn install_alias_dns(
     std::fs::write(file.path(), aliases).unwrap();
     dns.hosts = vec![file.path().to_str().unwrap().to_owned()];
     let pool = Arc::new(AliasDns::default());
-    let forwarder = DnsForwarder::new(
-        pool.clone(),
-        Arc::new(tokio::sync::Mutex::new(DnsCache::new(8))),
-        Arc::new(DnsRouter::new_from_dns_config(&dns).unwrap()),
-    )
-    .with_hosts_from_config(&dns)
-    .unwrap()
-    .with_strategy(honk_config::dns::DnsStrategy::Ipv4Only)
-    .with_node_hosts(
-        node_hosts
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(&dns);
+        dns.strategy = honk_config::dns::DnsStrategy::Ipv4Only;
+        dns.cache.max_size = 8;
+        let mut r = crate::dns::fixtures::scripted(dns, pool.clone());
+        let tags: std::collections::HashMap<String, Vec<String>> = node_hosts
             .iter()
             .map(|&(host, tag)| (host.to_owned(), vec![tag.to_owned()]))
-            .collect(),
-    );
+            .collect();
+        let hosts = crate::dns::node_host::compile(
+            tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+            &r.pipeline,
+        );
+        Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+        r
+    };
     let runtime = DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(0),
-        forwarder: Arc::new(forwarder),
+        resources: forwarder,
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(
             0,
             Arc::new(crate::routing::Router::new(&[], "direct").unwrap()),

@@ -23,28 +23,22 @@ fn quic_runtime_with_fault(
         outbound: Some(proxy.node.name.clone()),
         ..make_upstream("proxy", &remote.to_string(), protocol)
     };
-    let router = empty_router();
+    let router = Arc::new(honk_config::dns::DnsConfig::default());
     let pool = Arc::new(
-        UpstreamPool::new_with_proxy(
-            &[upstream],
-            Arc::clone(&router),
-            Some(proxy.registry),
-            vec![proxy.node],
-            vec![],
-        )
-        .unwrap()
-        .with_socket_budget(socket_budget)
-        .with_timeouts(Duration::from_millis(50), dial_timeout),
+        UpstreamPool::new_with_proxy(&[upstream], Some(proxy.registry), vec![proxy.node], vec![])
+            .unwrap()
+            .with_socket_budget(socket_budget)
+            .with_timeouts(Duration::from_millis(50), dial_timeout),
     );
     pool.set_runtime_generation(proxy.generation.unwrap())
         .unwrap();
     let runtime = DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(1),
-        forwarder: Arc::new(DnsForwarder::new(
-            pool.clone(),
-            Arc::new(tokio::sync::Mutex::new(DnsCache::new(16))),
-            router,
-        )),
+        resources: {
+            let mut dns = (*(router)).clone();
+            dns.cache.max_size = 16;
+            crate::dns::fixtures::bound(dns, pool.clone())
+        },
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(
             1,
             Arc::new(crate::routing::Router::new(&[], "direct").unwrap()),
@@ -398,7 +392,6 @@ async fn non_raw_quic_capacity_precedes_real_trojan_bootstrap() {
         let make_pool = |timeout| {
             let pool = UpstreamPool::new_with_proxy(
                 &upstreams,
-                empty_router(),
                 Some(registry.clone()),
                 nodes.clone(),
                 vec![],

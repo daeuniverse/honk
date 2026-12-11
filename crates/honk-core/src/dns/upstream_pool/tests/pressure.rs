@@ -6,7 +6,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::dns::forwarder::DnsUpstreamPool;
+use crate::dns::fixtures::TestExchange;
 use crate::dns::transport::{
     DnsSocketBudget, IdlePressureRelease, read_length_prefixed_into, write_length_prefixed,
 };
@@ -63,12 +63,10 @@ async fn pressure_retirement_counts_one_idle_udp_pool() {
     stall_guard(async {
         let (address, server) = spawn_udp_echo(1).await;
         let budget = DnsSocketBudget::new(1);
-        let pool = UpstreamPool::new(
-            &[make_upstream("udp", &address.to_string(), DnsProtocol::Udp)],
-            make_router(),
-        )
-        .unwrap()
-        .with_socket_budget(budget.clone());
+        let pool =
+            UpstreamPool::new(&[make_upstream("udp", &address.to_string(), DnsProtocol::Udp)])
+                .unwrap()
+                .with_socket_budget(budget.clone());
         assert_eq!(
             pool.query("udp", &mock_dns_query(0x1000)).await.unwrap(),
             mock_dns_response(0x1000)
@@ -106,13 +104,10 @@ async fn budget_one_alternates_numeric_udp_upstreams() {
         let (a_address, a_server) = spawn_udp_echo(2).await;
         let (b_address, b_server) = spawn_udp_echo(2).await;
         let budget = DnsSocketBudget::new(1);
-        let pool = UpstreamPool::new(
-            &[
-                make_upstream("a", &a_address.to_string(), DnsProtocol::Udp),
-                make_upstream("b", &b_address.to_string(), DnsProtocol::Udp),
-            ],
-            make_router(),
-        )
+        let pool = UpstreamPool::new(&[
+            make_upstream("a", &a_address.to_string(), DnsProtocol::Udp),
+            make_upstream("b", &b_address.to_string(), DnsProtocol::Udp),
+        ])
         .unwrap()
         .with_socket_budget(budget.clone());
 
@@ -152,13 +147,10 @@ async fn budget_one_reclaims_idle_tcp_for_udp_and_back() {
         });
         let (udp_address, udp_server) = spawn_udp_echo(1).await;
         let budget = DnsSocketBudget::new(1);
-        let pool = UpstreamPool::new(
-            &[
-                make_upstream("tcp", &tcp_address.to_string(), DnsProtocol::Tcp),
-                make_upstream("udp", &udp_address.to_string(), DnsProtocol::Udp),
-            ],
-            make_router(),
-        )
+        let pool = UpstreamPool::new(&[
+            make_upstream("tcp", &tcp_address.to_string(), DnsProtocol::Tcp),
+            make_upstream("udp", &udp_address.to_string(), DnsProtocol::Udp),
+        ])
         .unwrap()
         .with_socket_budget(budget.clone());
 
@@ -198,13 +190,10 @@ async fn borrowed_udp_completion_releases_blocked_query() {
         let (b_address, b_server) = spawn_udp_echo(1).await;
         let budget = DnsSocketBudget::new(1);
         let pool = Arc::new(
-            UpstreamPool::new(
-                &[
-                    make_upstream("a", &a_address.to_string(), DnsProtocol::Udp),
-                    make_upstream("b", &b_address.to_string(), DnsProtocol::Udp),
-                ],
-                make_router(),
-            )
+            UpstreamPool::new(&[
+                make_upstream("a", &a_address.to_string(), DnsProtocol::Udp),
+                make_upstream("b", &b_address.to_string(), DnsProtocol::Udp),
+            ])
             .unwrap()
             .with_socket_budget(budget.clone()),
         );
@@ -264,13 +253,10 @@ async fn receive_task_last_arc_releases_blocked_creator() {
         let (b_address, b_server) = spawn_udp_echo(1).await;
         let budget = DnsSocketBudget::new(1);
         let pool = Arc::new(
-            UpstreamPool::new(
-                &[
-                    make_upstream("a", &a_address.to_string(), DnsProtocol::Udp),
-                    make_upstream("b", &b_address.to_string(), DnsProtocol::Udp),
-                ],
-                make_router(),
-            )
+            UpstreamPool::new(&[
+                make_upstream("a", &a_address.to_string(), DnsProtocol::Udp),
+                make_upstream("b", &b_address.to_string(), DnsProtocol::Udp),
+            ])
             .unwrap()
             .with_socket_budget(budget.clone()),
         );
@@ -333,13 +319,10 @@ async fn truncated_fallback_completion_releases_blocked_query() {
         let (b_address, b_server) = spawn_udp_echo(1).await;
         let budget = DnsSocketBudget::new(2);
         let pool = Arc::new(
-            UpstreamPool::new(
-                &[
-                    make_upstream("a", &a_address.to_string(), DnsProtocol::Udp),
-                    make_upstream("b", &b_address.to_string(), DnsProtocol::Udp),
-                ],
-                make_router(),
-            )
+            UpstreamPool::new(&[
+                make_upstream("a", &a_address.to_string(), DnsProtocol::Udp),
+                make_upstream("b", &b_address.to_string(), DnsProtocol::Udp),
+            ])
             .unwrap()
             .with_socket_budget(budget.clone()),
         );
@@ -398,13 +381,10 @@ async fn cancelled_pressure_waiter_does_not_evict_returned_udp() {
         let b_address = b_socket.local_addr().unwrap();
         let budget = DnsSocketBudget::new(1);
         let pool = Arc::new(
-            UpstreamPool::new(
-                &[
-                    make_upstream("a", &a_address.to_string(), DnsProtocol::Udp),
-                    make_upstream("b", &b_address.to_string(), DnsProtocol::Udp),
-                ],
-                make_router(),
-            )
+            UpstreamPool::new(&[
+                make_upstream("a", &a_address.to_string(), DnsProtocol::Udp),
+                make_upstream("b", &b_address.to_string(), DnsProtocol::Udp),
+            ])
             .unwrap()
             .with_socket_budget(budget.clone()),
         );
@@ -462,13 +442,11 @@ async fn replacement_budget_does_not_reclaim_new_registration() {
         let (address, server) = spawn_udp_echo(2).await;
         let old_budget = DnsSocketBudget::new(1);
         let new_budget = DnsSocketBudget::new(1);
-        let pool = UpstreamPool::new(
-            &[make_upstream("new", &address.to_string(), DnsProtocol::Udp)],
-            make_router(),
-        )
-        .unwrap()
-        .with_socket_budget(old_budget.clone())
-        .with_socket_budget(new_budget.clone());
+        let pool =
+            UpstreamPool::new(&[make_upstream("new", &address.to_string(), DnsProtocol::Udp)])
+                .unwrap()
+                .with_socket_budget(old_budget.clone())
+                .with_socket_budget(new_budget.clone());
 
         let warm = pool.query("new", &mock_dns_query(0x5001)).await.unwrap();
         assert_eq!(warm, mock_dns_response(0x5001));

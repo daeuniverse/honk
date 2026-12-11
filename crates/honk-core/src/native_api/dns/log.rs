@@ -298,14 +298,14 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    use crate::dns::query::IngressProfile;
+    use honk_dns::query::IngressProfile;
 
     fn no_secrets() -> ListenerSecrets {
         ListenerSecrets::new(&[], "")
     }
     fn capture(store: &DnsRecorder, name: &str, source: Option<SocketAddr>) {
-        let query = crate::dns::forwarder::build_dns_query(name, 1);
-        let response = crate::dns::response::build_dns_refused(&query);
+        let query = honk_dns::wire::build_dns_query(name, 1);
+        let response = honk_dns::response::build_dns_refused(&query);
         store.capture(
             &crate::observe::DnsTelemetry::new(
                 &query,
@@ -315,7 +315,7 @@ mod tests {
                 false,
             ),
             source,
-            None,
+            (None, Default::default()),
             &response,
             Duration::from_millis(7),
         );
@@ -416,20 +416,20 @@ mod tests {
         owner
             .settings
             .renew(&owner, crate::native_api::settings::Demand::DNS_LOG);
-        let query = crate::dns::forwarder::build_dns_query("diagnostic.example", 1);
-        let response = crate::dns::response::build_dns_refused(&query);
+        let query = honk_dns::wire::build_dns_query("diagnostic.example", 1);
+        let response = honk_dns::response::build_dns_refused(&query);
         let mapped: SocketAddr = "[::ffff:192.0.2.1]:53000".parse().unwrap();
         store.capture(
             &crate::observe::DnsTelemetry::new(&query, IngressProfile::Api, false),
             Some(mapped),
-            None,
+            (None, Default::default()),
             &response,
             Duration::ZERO,
         );
         store.capture(
             &crate::observe::DnsTelemetry::new(&query, IngressProfile::Internal, false),
             None,
-            None,
+            (None, Default::default()),
             &response,
             Duration::ZERO,
         );
@@ -437,7 +437,7 @@ mod tests {
         store.capture(
             &crate::observe::DnsTelemetry::new(&query, IngressProfile::Internal, false),
             Some(mapped),
-            None,
+            (None, Default::default()),
             &response,
             Duration::ZERO,
         );
@@ -489,7 +489,7 @@ mod tests {
     #[tokio::test]
     async fn byte_eviction_retains_whole_unknown_records_and_never_clips_projection() {
         let store = DnsRecorder::new("instance".into(), std::sync::Weak::new(), true);
-        let query = crate::dns::forwarder::build_dns_query("large.example", 65000);
+        let query = honk_dns::wire::build_dns_query("large.example", 65000);
         let mut response = query.clone();
         response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
         response[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -500,7 +500,7 @@ mod tests {
             store.capture(
                 &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
                 None,
-                None,
+                (None, Default::default()),
                 &response,
                 Duration::ZERO,
             );
@@ -519,7 +519,7 @@ mod tests {
     #[tokio::test]
     async fn pages_end_early_at_the_projection_budget_and_walk_every_record_once() {
         let store = DnsRecorder::new("instance".into(), std::sync::Weak::new(), true);
-        let query = crate::dns::forwarder::build_dns_query("large.example", 65000);
+        let query = honk_dns::wire::build_dns_query("large.example", 65000);
         let mut response = query.clone();
         response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
         response[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -530,7 +530,7 @@ mod tests {
             store.capture(
                 &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
                 None,
-                None,
+                (None, Default::default()),
                 &response,
                 Duration::ZERO,
             );
@@ -580,7 +580,7 @@ mod tests {
             "d".repeat(61),
         ]
         .join(".");
-        let query = crate::dns::forwarder::build_dns_query(&domain, 5);
+        let query = honk_dns::wire::build_dns_query(&domain, 5);
         let mut response = query.clone();
         response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
         response[6..8].copy_from_slice(&2000u16.to_be_bytes());
@@ -591,7 +591,7 @@ mod tests {
         store.capture(
             &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
             None,
-            None,
+            (None, Default::default()),
             &response,
             Duration::ZERO,
         );

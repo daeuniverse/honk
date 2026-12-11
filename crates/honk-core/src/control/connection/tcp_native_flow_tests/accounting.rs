@@ -32,12 +32,11 @@ async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
         config.experimental.native_api.allow_anonymous_loopback = true;
     }
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?;
     plane

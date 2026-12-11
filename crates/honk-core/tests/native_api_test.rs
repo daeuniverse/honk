@@ -10,10 +10,6 @@ use std::time::{Duration, Instant, SystemTime};
 use honk_config::Config;
 use honk_core::connection_tracker::ConnectionEntry;
 use honk_core::control::ControlPlane;
-use honk_core::dns::DnsResolver;
-use honk_core::dns::cache::DnsCache;
-use honk_core::dns::forwarder::{DnsForwarder, DnsUpstreamPool};
-use honk_core::dns::routing::DnsRouter;
 use honk_core::ebpf::mock::MockEbpfBackend;
 use honk_core::native_api::{NativeServer, NativeState};
 use honk_core::routing::Router;
@@ -27,30 +23,13 @@ use tokio::time::timeout;
 const SECRET: &str = "native-test-only-secret";
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
-struct NoDns;
-
-#[async_trait::async_trait]
-impl DnsUpstreamPool for NoDns {
-    async fn query(&self, _: &str, _: &[u8]) -> anyhow::Result<Vec<u8>> {
-        panic!("observing the native API must not issue DNS queries")
-    }
-}
-
 fn control_plane(config: Config) -> ControlPlane {
-    let forwarder = Arc::new(DnsForwarder::new(
-        Arc::new(NoDns),
-        Arc::new(tokio::sync::Mutex::new(DnsCache::new(16))),
-        Arc::new(DnsRouter::new_from_dns_config(&config.dns).unwrap()),
-    ));
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound).unwrap();
-    let resolver = DnsResolver::new(&config.dns).unwrap();
     ControlPlane::new(
         config,
         Box::new(MockEbpfBackend::new()),
         router,
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        resolver,
-        forwarder,
     )
     .unwrap()
 }

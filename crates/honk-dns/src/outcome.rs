@@ -8,6 +8,17 @@ use tokio::time::Instant;
 
 pub use honk_config::dns::pipeline::Prefer as PreferMode;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub enum RouteSource {
+    #[default]
+    #[serde(rename = "default")]
+    Default,
+    #[serde(rename = "dns.routing")]
+    Routing,
+    #[serde(rename = "forced")]
+    Forced,
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum OutcomeStatus {
     Accepted,
@@ -57,7 +68,7 @@ pub enum ProjectionPermission {
 }
 
 impl ProjectionPermission {
-    pub(crate) fn from_answer(
+    pub fn from_answer(
         query: &QueryContext,
         wire: &[u8],
         status: OutcomeStatus,
@@ -66,14 +77,13 @@ impl ProjectionPermission {
         let family = query.qtype().map(|v| v.get());
         if status == OutcomeStatus::Rejected
             || is_truncated(wire)
-            || !matches!(family, Some(1 | 28))
             || query.qclass().is_none_or(|v| v.get() != 1)
         {
             return Self::Retain;
         }
         match response_rcode(wire) {
             Ok(3) if !reply => Self::ClearName,
-            Ok(0) => {
+            Ok(0) if matches!(family, Some(1 | 28)) => {
                 let ips: Vec<_> = extract_ips_with_ttl(wire)
                     .into_iter()
                     .map(|(ip, _)| ip)
@@ -156,8 +166,31 @@ pub enum StepTrace {
     Alias,
 }
 
+pub enum Evidence<'a> {
+    Decision {
+        domain: &'a str,
+        qtype: u16,
+        source: Option<IpAddr>,
+        response: Option<(&'a str, &'a [u8])>,
+        tested: &'a [usize],
+        selected: Option<usize>,
+    },
+    CacheHit,
+    CacheMiss,
+    Stale,
+    Joined,
+    Retry,
+    Overloaded,
+}
+
+pub trait EvidenceSink: std::fmt::Debug + Send + Sync {
+    fn observing(&self) -> bool;
+    fn record(&self, event: Evidence<'_>);
+}
+
 #[derive(Debug, Default)]
 pub struct BranchTrace {
+    pub sink: Option<Arc<dyn EvidenceSink>>,
     pub events: Events,
     pub steps: Option<Vec<StepTrace>>,
 }
@@ -165,8 +198,19 @@ pub struct BranchTrace {
 impl BranchTrace {
     pub fn new(capture: bool) -> Self {
         Self {
+            sink: None,
             steps: capture.then(Vec::new),
             ..Self::default()
+        }
+    }
+
+    pub(crate) fn observing(&self) -> bool {
+        self.sink.as_ref().is_some_and(|s| s.observing())
+    }
+
+    pub(crate) fn record(&self, event: Evidence<'_>) {
+        if let Some(s) = &self.sink {
+            s.record(event);
         }
     }
 

@@ -766,6 +766,8 @@ async fn udp_handoff_full_capability_flips_publish_fresh_roots() -> anyhow::Resu
     chained.groups[1].nodes[0] = chain;
     cp.published
         .update_for_test(|g| g.config = Arc::new(chained.clone()));
+    // Exercise full publication despite the prewritten group configuration.
+    chained.global.check_tolerance_ms += 1;
     apply_udp_slot_config(&cp, &chained).await;
     let (chain_root, chain_floor) = udp_routing_root(&handle).await;
     assert_eq!((chain_root, chain_floor), (root ^ 1, initial + 2));
@@ -1008,12 +1010,11 @@ async fn udp_handoff_missing_auxiliary_cannot_skip_the_cached_group_cutoff() -> 
             },
         )?;
     }
-    let cp = ControlPlane::new(
+    let cp = ControlPlane::new_with_dns(
         config.clone(),
         Box::new(backend),
         Router::from_config(&config.routing)?,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&config.dns)?,
         test_dns_forwarder(),
     )?;
     let handle = cp.spawn_handle();

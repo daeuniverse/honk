@@ -7,7 +7,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::dns::forwarder::DnsUpstreamPool;
+use crate::dns::fixtures::TestExchange;
 use crate::dns::transport::{DnsSocketBudget, UdpPool};
 use crate::test_support::run_exact_in_child;
 
@@ -15,14 +15,11 @@ const CHILD: &str = "HONK_DNS_EXTRA_SHARD_CHILD";
 
 fn pool(address: SocketAddr, budget: &DnsSocketBudget) -> Arc<UpstreamPool> {
     Arc::new(
-        UpstreamPool::new(
-            &[make_upstream(
-                "shards",
-                &address.to_string(),
-                DnsProtocol::Udp,
-            )],
-            make_router(),
-        )
+        UpstreamPool::new(&[make_upstream(
+            "shards",
+            &address.to_string(),
+            DnsProtocol::Udp,
+        )])
         .unwrap()
         .with_socket_budget(budget.clone())
         .with_timeouts(Duration::from_secs(60), Duration::from_secs(2)),

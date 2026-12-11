@@ -6,7 +6,7 @@
 //! domain routes directly.
 
 #[cfg(test)]
-use crate::dns::forwarder::DnsForwarder;
+use crate::dns::DnsResources;
 use crate::ebpf::PolicyBackend;
 #[cfg(test)]
 use crate::routing::Router;
@@ -26,10 +26,10 @@ mod tests;
 
 pub(crate) const MAX_UDP_CLIENT_QUERIES: usize = 1536;
 
-use crate::dns::query::DnsRequestMeta;
+use honk_dns::query::DnsRequestMeta;
 #[cfg(test)]
-use crate::dns::query::IngressProfile;
-use crate::dns::response::{build_dns_refused, build_dns_servfail};
+use honk_dns::query::IngressProfile;
+use honk_dns::response::{build_dns_refused, build_dns_servfail};
 
 #[cfg(test)]
 struct NoopRuntimeTransport;
@@ -48,24 +48,27 @@ pub struct DnsController {
     udp_query_limit: Arc<Semaphore>,
 }
 
-pub(crate) struct DnsClientAnswer(Result<crate::dns::outcome::DnsOutcome, Vec<u8>>);
+pub(crate) struct DnsClientAnswer(
+    Result<honk_dns::executor::DnsOutcome, Vec<u8>>,
+    honk_dns::outcome::RouteSource,
+);
 
 impl DnsClientAnswer {
     pub(crate) fn wire(&self) -> &[u8] {
         match &self.0 {
-            Ok(outcome) => outcome.rendered(),
+            Ok(outcome) => &outcome.rendered,
             Err(response) => response,
         }
     }
 
-    pub(crate) fn outcome(&self) -> Option<&crate::dns::outcome::DnsOutcome> {
+    pub(crate) fn outcome(&self) -> Option<&honk_dns::executor::DnsOutcome> {
         self.0.as_ref().ok()
     }
 
     #[cfg(test)]
     fn into_wire(self) -> Vec<u8> {
         match self.0 {
-            Ok(outcome) => outcome.into_rendered(),
+            Ok(outcome) => outcome.rendered,
             Err(response) => response,
         }
     }
@@ -122,7 +125,7 @@ impl AdmittedDnsQuery {
 impl DnsController {
     #[cfg(test)]
     pub fn new(
-        forwarder: Arc<DnsForwarder>,
+        resources: Arc<DnsResources>,
         ebpf: Arc<RwLock<Box<dyn PolicyBackend>>>,
         _router: Arc<RwLock<Router>>,
         udp_query_limit: usize,
@@ -134,7 +137,7 @@ impl DnsController {
         );
         let runtime = crate::dns::runtime::DnsRuntime::new(crate::dns::runtime::DnsRuntimeParts {
             generation: crate::dns::runtime::RuntimeGeneration::new(0),
-            forwarder: Arc::clone(&forwarder),
+            resources,
             routing_projection: Arc::new(crate::dns::runtime::RoutingProjectionSnapshot::new(
                 0,
                 runtime_router,
@@ -239,8 +242,8 @@ impl DnsController {
         self.routing_projection.project(snapshot)
     }
 
-    pub(crate) fn forwarder(&self) -> Arc<crate::dns::forwarder::DnsForwarder> {
-        self.dns_service.forwarder()
+    pub(crate) fn resources(&self) -> Arc<crate::dns::DnsResources> {
+        self.dns_service.resources()
     }
 
     pub(crate) fn prepare_projection_publication(
@@ -280,7 +283,7 @@ impl DnsController {
         Arc::clone(&self.routing_projection)
     }
 
-    pub async fn cache(&self) -> Arc<tokio::sync::Mutex<crate::dns::cache::DnsCache>> {
+    pub fn cache(&self) -> Arc<honk_dns::cache::DnsCacheService> {
         self.dns_service.cache()
     }
 
@@ -343,7 +346,7 @@ impl DnsController {
             .dns_service
             .observer
             .recording()
-            .then(crate::dns::outcome::RouteSource::default);
+            .then(honk_dns::outcome::RouteSource::default);
         let evidence = observed_route.as_mut();
         // The match ends and the outcome moves into `project_answer` before
         // its await, so the answer future stores no second outcome.
@@ -356,14 +359,8 @@ impl DnsController {
                 _ if retired() => return Err(PacketDnsScopeRetired),
                 Ok(outcome) => outcome,
                 Err(error)
-                    if error
-                        .downcast_ref::<crate::dns::forwarder::DnsForwardError>()
-                        .is_some_and(|error| {
-                            matches!(
-                                error.unshared(),
-                                crate::dns::forwarder::DnsForwardError::Overloaded
-                            )
-                        }) =>
+                    if error.downcast_ref::<honk_dns::executor::ExchangeError>()
+                        == Some(&honk_dns::executor::ExchangeError::Overloaded) =>
                 {
                     crate::stats::record_dns_event(crate::stats::DnsStatEvent::OutcomeRejected);
                     break 'failed build_dns_refused(query.wire);
@@ -377,7 +374,7 @@ impl DnsController {
                 }
             };
             if !admission.project_dns {
-                return Ok(DnsClientAnswer(Ok(outcome)));
+                return Ok(DnsClientAnswer(Ok(outcome), Default::default()));
             }
             match self
                 .project_answer(&admission.runtime, retired, outcome)
@@ -392,12 +389,10 @@ impl DnsController {
                 }
             }
         };
-        if let Some(source) = observed_route {
-            return Ok(DnsClientAnswer(
-                crate::dns::outcome::DnsOutcome::client_error(query, response, source),
-            ));
-        }
-        Ok(DnsClientAnswer(Err(response)))
+        Ok(DnsClientAnswer(
+            Err(response),
+            observed_route.unwrap_or_default(),
+        ))
     }
 
     /// Projects a resolved outcome before it is answered. Only a projection
@@ -407,7 +402,7 @@ impl DnsController {
         &self,
         lease: &crate::dns::runtime::RuntimeLease,
         retired: &(dyn Fn() -> bool + Sync),
-        outcome: crate::dns::outcome::DnsOutcome,
+        outcome: honk_dns::executor::DnsOutcome,
     ) -> Result<DnsClientAnswer, crate::dns::runtime::RuntimeCancelled> {
         let observed_at = tokio::time::Instant::now();
         if !self.try_submit_projection(lease.runtime(), retired, &outcome, observed_at) {
@@ -419,11 +414,11 @@ impl DnsController {
                         self.try_submit_projection(lease.runtime(), retired, &outcome, observed_at)
                     }) => {}
                 }
-                Ok(DnsClientAnswer(Ok(outcome)))
+                Ok(DnsClientAnswer(Ok(outcome), Default::default()))
             })
             .await;
         }
-        Ok(DnsClientAnswer(Ok(outcome)))
+        Ok(DnsClientAnswer(Ok(outcome), Default::default()))
     }
 
     #[cfg(test)]
@@ -457,65 +452,56 @@ impl DnsController {
         &self,
         runtime: &crate::dns::runtime::DnsRuntime,
         retired: &(dyn Fn() -> bool + Sync),
-        outcome: &crate::dns::outcome::DnsOutcome,
+        outcome: &honk_dns::executor::DnsOutcome,
         observed_at: tokio::time::Instant,
     ) -> bool {
-        use crate::dns::outcome::{OutcomeStatus, ResponseClass};
-        use crate::dns::projection::ProjectionObservation;
+        use crate::dns::projection::{ProjectionObservation, ProjectionSource};
+        use honk_dns::{
+            executor::Source,
+            outcome::{OutcomeStatus, ProjectionPermission},
+        };
         use honk_outbound::alive::IpVersion;
-
         let projection = &self.routing_projection;
         let snapshot = runtime.routing_projection();
-        let domain = outcome.domain();
-        let family = match outcome.qtype() {
+        let domain = &outcome.domain;
+        let family = match outcome.qtype {
             1 => Some(IpVersion::V4),
             28 => Some(IpVersion::V6),
             _ => None,
         };
-        // Only outcomes that can change the projection pay for the wire checks.
-        let projects = outcome.status() == OutcomeStatus::Accepted
-            && matches!(
-                (outcome.response_class(), family),
-                (ResponseClass::Positive | ResponseClass::Nodata, Some(_))
-                    | (ResponseClass::Nxdomain, _)
-            );
-        let observation = if projects
-            && (crate::dns::response::is_truncated(outcome.reusable())
-                || !matches!(
-                    crate::dns::response::response_rcode(outcome.reusable()),
-                    Ok(0 | 3)
-                )) {
+        let fresh = outcome.answer.fresh;
+        let observation = if !outcome.view.project
+            || outcome.answer.status == OutcomeStatus::Rejected
+            || (fresh.shared_flight && fresh.expires_at <= observed_at)
+        {
             ProjectionObservation::Retain
         } else {
-            match (outcome.status(), outcome.response_class(), family) {
-                (OutcomeStatus::Accepted, ResponseClass::Positive, Some(family)) => {
-                    let lifetime = outcome.routing_lifetime(observed_at);
+            match (&outcome.projection, family) {
+                (ProjectionPermission::Positive(ips), Some(family)) => {
+                    let source = if fresh.shared_flight {
+                        ProjectionSource::SharedFlight
+                    } else {
+                        fresh
+                            .revision
+                            .map_or(ProjectionSource::Fresh, ProjectionSource::CacheEntry)
+                    };
                     let positive = ProjectionObservation::Positive {
                         domain,
                         family,
-                        ips: outcome.answer_ips(),
-                        expires_at: lifetime.expires_at,
-                        source: lifetime.source,
+                        ips,
+                        expires_at: fresh.expires_at,
+                        source,
                     };
-                    if outcome.provenance() == crate::dns::outcome::Provenance::Cache {
+                    if outcome.source == Source::Cache {
                         return projection.try_submit_cache_hit(retired, snapshot, positive);
                     }
                     positive
                 }
-                (OutcomeStatus::Accepted, ResponseClass::Nodata, Some(family)) => {
+                (ProjectionPermission::ClearFamily, Some(family)) => {
                     ProjectionObservation::Clear { domain, family }
                 }
-                (OutcomeStatus::Accepted, ResponseClass::Nxdomain, _) => {
-                    ProjectionObservation::ClearName { domain }
-                }
-                // Other QTYPEs say nothing about the name's addresses.
-                (
-                    OutcomeStatus::Accepted,
-                    ResponseClass::Positive | ResponseClass::Nodata,
-                    None,
-                )
-                | (OutcomeStatus::Accepted, ResponseClass::Servfail, _)
-                | (OutcomeStatus::Rejected, _, _) => ProjectionObservation::Retain,
+                (ProjectionPermission::ClearName, _) => ProjectionObservation::ClearName { domain },
+                _ => ProjectionObservation::Retain,
             }
         };
         projection.try_submit(retired, snapshot, observation)
