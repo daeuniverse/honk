@@ -413,24 +413,85 @@ async fn test_into_tcp_stream_plain_tcp() {
 }
 
 #[tokio::test]
-async fn test_raw_fd_plain_tcp() {
-    use std::os::unix::io::AsRawFd;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let expected = tcp.as_raw_fd();
-    let ps = ProxyStream::new(Box::new(tcp), addr, None);
-    assert_eq!(ps.raw_fd(), Some(expected));
+async fn borrowed_fd_covers_plain_tls_and_batched_carriers_with_and_without_owner() {
+    use crate::{tls::BatchRead, transport_quality::tcp::ObservedTcp};
+    use boring::{
+        pkey::PKey,
+        ssl::{SslAcceptor, SslMethod},
+        x509::X509,
+    };
+    use std::os::fd::AsRawFd;
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn check<T: AsyncReadWrite + 'static>(wrap: fn(TcpStream) -> T, acceptor: &SslAcceptor) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut node = registry_test_node("tls", NodeProtocol::Trojan);
+        node.tls_mut().unwrap().skip_cert_verify = true;
+        let connector = crate::tls::build_connector(&node).unwrap();
+        for depth in 0..=2 {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let expected = tcp.as_raw_fd();
+            let (peer, _) = listener.accept().await.unwrap();
+            let stream = wrap(tcp);
+            let io: Box<dyn AsyncReadWrite> = if depth == 0 {
+                Box::new(stream)
+            } else {
+                let (client, server) = tokio::join!(
+                    connector.connect("localhost", stream),
+                    tokio_boring::accept(acceptor, peer)
+                );
+                server.unwrap();
+                let tls = client.unwrap();
+                if depth == 1 {
+                    Box::new(tls)
+                } else {
+                    Box::new(BatchRead::new(tls))
+                }
+            };
+            let proxy = ProxyStream::new(io, addr, None);
+            assert_eq!(proxy.borrowed_fd().unwrap().as_raw_fd(), expected);
+            let credit = Arc::new(tokio::sync::Semaphore::new(1));
+            let owned = proxy.with_owner(credit.clone().try_acquire_owned().unwrap());
+            assert_eq!(
+                owned.borrowed_fd().expect("owned socket").as_raw_fd(),
+                expected
+            );
+            assert_eq!(credit.available_permits(), 0);
+            let owned = owned
+                .into_tcp_stream()
+                .expect_err("borrowing is not a handoff");
+            assert_eq!(credit.available_permits(), 0);
+            drop(owned);
+            assert_eq!(credit.available_permits(), 1);
+        }
+    }
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    acceptor
+        .set_certificate(&X509::from_der(cert.cert.der()).unwrap())
+        .unwrap();
+    acceptor
+        .set_private_key(&PKey::private_key_from_der(&cert.signing_key.serialize_der()).unwrap())
+        .unwrap();
+    let acceptor = acceptor.build();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        check(std::convert::identity, &acceptor).await;
+        check(ObservedTcp::new, &acceptor).await;
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
-async fn test_raw_fd_none_for_non_tcp() {
+async fn borrowed_fd_none_for_non_tcp() {
     // A stream without a reachable socket (duplex bridge, as used by
     // the WebSocket transport) must report "cannot probe".
     let (client, _server) = tokio::io::duplex(64);
     let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let ps = ProxyStream::new(Box::new(client), addr, None);
-    assert_eq!(ps.raw_fd(), None);
+    assert!(ps.borrowed_fd().is_none());
 }
 
 #[tokio::test]

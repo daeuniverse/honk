@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::net::Ipv6Addr;
 
 use serde::{Deserialize, Serialize};
 
@@ -295,24 +296,35 @@ impl Node {
     /// Explicit SNI precedes the WebSocket Host authority and the configured endpoint.
     pub fn tls_server_name(&self) -> Cow<'_, str> {
         if let Some(sni) = self.tls().and_then(|tls| tls.sni.as_deref()) {
-            return Cow::Borrowed(sni);
+            return Cow::Borrowed(unbracket_ipv6(sni));
         }
-        if let Some(authority) = self
+        if let Some(host) = self
             .transport()
             .filter(|transport| transport.transport == "ws")
             .and_then(|transport| transport.ws_host.as_deref())
-            .and_then(|host| host.parse::<http::uri::Authority>().ok())
         {
-            // The TLS connector recognizes an IPv6 literal only without brackets.
-            return Cow::Owned(
-                authority
-                    .host()
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .to_owned(),
-            );
+            if host.parse::<Ipv6Addr>().is_ok() {
+                return Cow::Borrowed(host);
+            }
+            if let Ok(authority) = host.parse::<http::uri::Authority>() {
+                let name = authority.host();
+                // Authority::host stops at the first ']', even with trailing junk.
+                if host.starts_with('[')
+                    && name != host
+                    && !host
+                        .strip_prefix(name)
+                        .and_then(|suffix| suffix.strip_prefix(':'))
+                        .is_some_and(|port| port.parse::<u16>().is_ok())
+                {
+                    return Cow::Borrowed(host);
+                }
+                return Cow::Owned(unbracket_ipv6(name).to_owned());
+            }
+            if host.contains(['[', ']']) {
+                return Cow::Borrowed(host);
+            }
         }
-        Cow::Borrowed(self.host())
+        Cow::Borrowed(unbracket_ipv6(self.host()))
     }
 
     pub fn is_xhttp(&self) -> bool {
@@ -592,6 +604,14 @@ impl Node {
             legacy_id
         }
     }
+}
+
+/// Project a bracketed IPv6 literal to its TLS name without rewriting the endpoint.
+pub fn unbracket_ipv6(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|s| s.parse::<Ipv6Addr>().is_ok())
+        .unwrap_or(host)
 }
 
 fn normalized_wireguard_host(host: &str) -> Cow<'_, str> {

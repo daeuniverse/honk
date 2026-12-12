@@ -40,7 +40,7 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -195,22 +195,27 @@ pub struct ReadyPoolMetrics {
     pub entries: u64,
 }
 
-fn is_bare_tcp_stream_usable(stream: &TcpStream) -> bool {
-    if !matches!(
-        nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::SocketError),
-        Ok(0)
-    ) {
-        return false;
+fn tcp_fd_usable(fd: BorrowedFd<'_>, ready: bool) -> bool {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+    // A bare socket must be silent. Ready TLS may have tickets queued ahead of FIN.
+    let events = if ready {
+        PollFlags::empty()
+    } else {
+        PollFlags::POLLIN
+    };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let events = events | PollFlags::from_bits_retain(libc::POLLRDHUP);
+    let mut fds = [PollFd::new(fd, events)];
+    // Count events: nix doesn't know RDHUP. HUP, ERR and NVAL are always reported.
+    for _ in 0..3 {
+        match poll(&mut fds, PollTimeout::ZERO) {
+            Ok(count) => return count == 0,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+        }
     }
-    let mut buf = [0u8; 1];
-    match nix::sys::socket::recv(
-        stream.as_raw_fd(),
-        &mut buf,
-        nix::sys::socket::MsgFlags::MSG_PEEK | nix::sys::socket::MsgFlags::MSG_DONTWAIT,
-    ) {
-        Err(nix::errno::Errno::EWOULDBLOCK) => true,
-        Ok(_) | Err(_) => false,
-    }
+    ready
 }
 
 impl ConnectionPool {
@@ -365,7 +370,7 @@ impl ConnectionPool {
         addr: &str,
         stream: TcpStream,
     ) -> bool {
-        if !is_bare_tcp_stream_usable(&stream) {
+        if !tcp_fd_usable(stream.as_fd(), false) {
             return false;
         }
         self.deposit_entry(epoch, PoolKey::Bare(addr), PooledStream::Bare(stream))
@@ -614,52 +619,17 @@ impl ConnectionPool {
 
     fn is_entry_alive(entry: &TimedStream) -> bool {
         match &entry.stream {
-            PooledStream::Bare(tcp) => is_bare_tcp_stream_usable(tcp),
+            PooledStream::Bare(tcp) => tcp_fd_usable(tcp.as_fd(), false),
             PooledStream::Ready(stream) => Self::is_ready_stream_alive(stream),
         }
     }
 
-    /// Liveness probe for Ready streams: `MSG_PEEK | MSG_DONTWAIT` on the
-    /// underlying fd.
-    ///
-    /// - returns 0: the peer performed an orderly shutdown (FIN) — the
-    ///   tunnel is dead; drop it and fall back to a normal dial.
-    /// - returns >0: bytes are pending in the kernel receive buffer —
-    ///   alive. For TLS streams this is ciphertext (a `close_notify` alert
-    ///   counts as alive here — a false positive, but the first real read
-    ///   then surfaces EOF, bounding the waste to one checkout).
-    /// - `EAGAIN`/`EWOULDBLOCK`: nothing pending, connection open — alive.
-    /// - `ECONNRESET`/`ENOTCONN`: dead.
-    /// - any other error, or no extractable fd (non-TCP stream such as a
-    ///   duplex bridge): conservatively treated as alive.
-    ///
-    /// Limitation: this peeks the SOCKET, not any userspace TLS buffer.
-    /// rustls buffers decrypted plaintext once reads start, so bytes
-    /// already pulled into rustls would be invisible here — and a peer FIN
-    /// arriving after them would look like a dead connection even though
-    /// buffered data remains. Pooled Ready streams are deposited straight
-    /// out of `dial()` before any application read, so their rustls read
-    /// buffer is empty by construction and fd-level peek is accurate.
-    /// Never deposit a stream that has already been read from.
     fn is_ready_stream_alive(stream: &ProxyStream) -> bool {
-        let Some(fd) = stream.raw_fd() else {
-            // No probe possible (not a plain TCP/TLS stream) — conservatively alive.
-            return true;
-        };
-        let mut buf = [0u8; 1];
-        match nix::sys::socket::recv(
-            fd,
-            &mut buf,
-            nix::sys::socket::MsgFlags::MSG_PEEK | nix::sys::socket::MsgFlags::MSG_DONTWAIT,
-        ) {
-            Ok(0) => false,
-            Ok(_) => true,
-            Err(nix::errno::Errno::ECONNRESET | nix::errno::Errno::ENOTCONN) => false,
-            // EAGAIN/EWOULDBLOCK (nothing to read) and anything unexpected:
-            // conservatively alive.
-            Err(_) => true,
-        }
+        stream
+            .borrowed_fd()
+            .is_none_or(|fd| tcp_fd_usable(fd, true))
     }
+
     #[cfg(test)]
     pub(crate) fn check_invariants(&self) {
         let state = self.state.lock();
@@ -707,6 +677,7 @@ mod tests {
     use honk_config::node::Node;
     use honk_outbound::proxy::TcpOutbound;
     use honk_outbound::proxy::socks5::Socks5Handler;
+    use std::os::fd::AsRawFd;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -813,6 +784,129 @@ mod tests {
         })
         .await
         .expect("peer byte did not reach the pooled socket");
+    }
+
+    #[tokio::test]
+    async fn socket_probes_do_not_allocate() {
+        const TEST: &str = "pool::tests::socket_probes_do_not_allocate";
+        if crate::test_support::run_exact_in_child("HONK_TEST_POOL_ALLOC", TEST) {
+            return;
+        }
+        let (tcp, _peer) = tcp_pair().await;
+        let ready = make_ready_stream(tcp, "192.0.2.1:443".parse().unwrap());
+        let fd = ready.borrowed_fd().unwrap();
+        let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+        assert!(tcp_fd_usable(fd, false));
+        assert!(ConnectionPool::is_ready_stream_alive(&ready));
+        let stats = region.change();
+        assert_eq!((stats.allocations, stats.reallocations), (0, 0));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn wait_for_peer_hangup(stream: &ProxyStream) {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        let mut fds = [PollFd::new(
+            stream.borrowed_fd().expect("reachable TCP socket"),
+            PollFlags::from_bits_retain(libc::POLLRDHUP),
+        )];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while poll(&mut fds, PollTimeout::ZERO).unwrap() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer hangup did not reach the socket");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn ready_tls_trojan_evicts_fin_behind_unread_records() {
+        use tokio_rustls::rustls::{
+            ServerConfig, crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer,
+        };
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let handler = honk_outbound::proxy::trojan::TrojanHandler::new();
+        let target = "192.0.2.1:443".parse().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for prune in [false, true] {
+                let (client, peer) = tcp_pair().await;
+                let addr = peer.local_addr().unwrap();
+                let mut node = ready_identity_trojan_node(addr, "localhost", "idle");
+                node.tls_mut().unwrap().skip_cert_verify = true;
+                let (stream, mut server) = tokio::join!(
+                    handler.dial_with_tcp(&node, target, None, client, Duration::from_secs(3)),
+                    async {
+                        let mut tls = acceptor.accept(peer).await.unwrap();
+                        tls.read_exact(&mut [0; 68]).await.unwrap();
+                        tls.write_all(b"queued").await.unwrap();
+                        tls.flush().await.unwrap();
+                        tls
+                    }
+                );
+                let stream = stream.unwrap();
+                let fd = stream
+                    .borrowed_fd()
+                    .expect("batched TLS socket")
+                    .as_raw_fd();
+                wait_for_queued_byte(fd).await;
+                assert!(
+                    ConnectionPool::is_ready_stream_alive(&stream),
+                    "open TLS with queued records"
+                );
+                server.shutdown().await.unwrap();
+                wait_for_peer_hangup(&stream).await;
+                wait_for_queued_byte(fd).await;
+                let pool = ConnectionPool::new();
+                let key = ConnectionPool::ready_key(1, node.id, target, None);
+                pool.deposit_ready(honk_outbound::util::current_network_epoch(), &key, stream)
+                    .await;
+                assert_eq!(pool.ready_metrics().entries, 1);
+                if prune {
+                    assert_eq!(pool.prune_expired().await, 1);
+                }
+                assert!(
+                    pool.acquire_ready(&key).await.is_none(),
+                    "FIN hidden by ciphertext"
+                );
+                assert_eq!(pool.ready_metrics().entries, 0);
+                pool.check_invariants();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn ready_pool_prunes_reset_with_queued_bytes() {
+        let (tcp, mut peer) = tcp_pair().await;
+        peer.write_all(b"queued").await.unwrap();
+        wait_for_queued_byte(tcp.as_raw_fd()).await;
+        let target = "192.0.2.1:443".parse().unwrap();
+        let stream = make_ready_stream(tcp, target);
+        assert!(ConnectionPool::is_ready_stream_alive(&stream));
+        socket2::SockRef::from(&peer)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(peer);
+        wait_for_peer_hangup(&stream).await;
+        let pool = ConnectionPool::new();
+        let key = ConnectionPool::ready_key(1, Uuid::from_u128(2), target, None);
+        pool.deposit_ready(honk_outbound::util::current_network_epoch(), &key, stream)
+            .await;
+        assert_eq!(pool.prune_expired().await, 1);
+        pool.check_invariants();
     }
 
     #[tokio::test]
@@ -1142,7 +1236,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(saw_fin, "MSG_PEEK never observed the peer FIN");
+        assert!(saw_fin, "liveness probe never observed the peer FIN");
 
         // A dead ready entry must not be handed out.
         let key = ConnectionPool::ready_key(1, Uuid::from_u128(1), target, None);
@@ -1239,14 +1333,14 @@ mod tests {
         let tcp = TcpStream::connect(server_addr).await.unwrap();
 
         for _ in 0..100 {
-            if !is_bare_tcp_stream_usable(&tcp) {
+            if !tcp_fd_usable(tcp.as_fd(), false) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
-            !is_bare_tcp_stream_usable(&tcp),
-            "MSG_PEEK never observed the peer FIN"
+            !tcp_fd_usable(tcp.as_fd(), false),
+            "liveness probe never observed the peer FIN"
         );
         pool.deposit_tcp(
             honk_outbound::util::current_network_epoch(),

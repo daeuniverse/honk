@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     fmt::Write as _,
+    net::IpAddr,
     sync::{Arc, LazyLock},
 };
 
@@ -44,11 +45,6 @@ impl PreparedTls {
             )
             .into());
         }
-        let name = tls.sni.as_deref().unwrap_or(node.host());
-        let ech = match crate::tls::load_ech_config_list(node)? {
-            None if tls.ech_enabled => crate::tls::discover_ech_config(name).await?,
-            list => list,
-        };
         let pin_sha256 = tls
             .pin_sha256
             .as_deref()
@@ -57,18 +53,22 @@ impl PreparedTls {
                     .context("invalid tls_pin_sha256 (expected 64 hex chars)")
             })
             .transpose()?;
-        Self::new(
+        let mut prepared = Self::new(
             node.host(),
             node.port,
-            name,
+            &node.tls_server_name(),
             alpn,
             TlsOptions {
                 skip_cert_verify: tls.skip_cert_verify,
                 pin_sha256,
                 chrome: crate::tls::chrome_mode(),
-                ech,
+                ech: crate::tls::load_ech_config_list(node)?,
             },
-        )
+        )?;
+        if tls.ech_enabled && prepared.session.ech.is_none() {
+            prepared.session.ech = crate::tls::discover_ech_config(&prepared.session.name).await?;
+        }
+        Ok(prepared)
     }
 
     pub(crate) fn new(
@@ -78,6 +78,10 @@ impl PreparedTls {
         alpn: &[&[u8]],
         options: TlsOptions,
     ) -> Result<Self> {
+        ensure!(
+            !name.is_empty() && name.len() <= 255 && !name.contains('\0'),
+            "invalid QUIC TLS server name"
+        );
         let mut builder = SslContextBuilder::new(SslMethod::tls())?;
         builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
         builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
@@ -140,8 +144,15 @@ impl SessionPolicy {
     pub(super) fn before_io(
         &self,
         conn: &mut quiche::Connection<BytesBufFactory>,
+        ip: Option<IpAddr>,
     ) -> Result<Option<Bytes>> {
         let ssl = conn.as_mut();
+        let param = ssl.param_mut();
+        param.set_hostflags(boring::x509::verify::X509CheckFlags::NO_PARTIAL_WILDCARDS);
+        // Omitting SNI also skips quiche's verification target setup.
+        if let Some(ip) = ip {
+            param.set_ip(ip)?;
+        }
         if self.chrome {
             ssl.set_permute_extensions(true);
             crate::tls::set_chrome_key_shares_ssl_ref(ssl)?;

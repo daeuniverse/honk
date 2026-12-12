@@ -234,7 +234,7 @@ impl QuicClientConfig {
         let tls = PreparedTls::new(
             host,
             port,
-            sni,
+            honk_config::node::unbracket_ipv6(sni),
             &[alpn],
             TlsOptions {
                 chrome: crate::tls::chrome_mode(),
@@ -270,9 +270,11 @@ impl QuicClientConfig {
         peer: SocketAddr,
         packet_mtu: Option<u16>,
     ) -> Result<QuicConnCore> {
+        let ip = self.session.name.parse().ok();
+        let server_name = ip.is_none().then_some(self.session.name.as_str());
         let connect = |wire: &quiche::Config| {
             quiche::connect_with_shared_config::<BytesBufFactory>(
-                Some(&self.session.name),
+                server_name,
                 scid,
                 local,
                 peer,
@@ -290,7 +292,7 @@ impl QuicClientConfig {
         } else {
             (connect(&self.wire.read())?, self.max_udp_payload_size)
         };
-        let offered = self.session.before_io(&mut conn)?;
+        let offered = self.session.before_io(&mut conn, ip)?;
         let mut core = QuicConnCore::new(conn, self.clone(), offered);
         core.max_udp_payload_size = mtu;
         core.max_recv_udp_payload_size = packet_mtu.unwrap_or(self.max_recv_udp_payload_size);

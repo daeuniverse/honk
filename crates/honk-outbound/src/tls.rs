@@ -52,6 +52,10 @@ impl<S> BatchRead<S> {
             pending_error: None,
         }
     }
+
+    pub(crate) fn get_ref(&self) -> &S {
+        &self.inner
+    }
 }
 
 impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for BatchRead<S> {

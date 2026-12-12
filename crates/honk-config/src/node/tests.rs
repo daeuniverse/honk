@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn tls_server_name_only_unbrackets_ipv6_across_all_sources() {
+    let mut node = Node::from_share_link("trojan://secret@origin.example:443?type=ws").unwrap();
+    for (raw, expected) in [
+        ("[2001:0DB8::1]", "2001:0DB8::1"),
+        ("[::ffff:192.0.2.1]", "::ffff:192.0.2.1"),
+        ("2001:db8::1234", "2001:db8::1234"),
+        ("[example.com]", "[example.com]"),
+        ("[127.0.0.1]", "[127.0.0.1]"),
+        ("[]", "[]"),
+        ("[[::1]]", "[[::1]]"),
+        ("[::1", "[::1"),
+        ("[::1]extra", "[::1]extra"),
+        ("[::1]:65536", "[::1]:65536"),
+        ("::1]", "::1]"),
+        ("[fe80::1%eth0]", "[fe80::1%eth0]"),
+    ] {
+        node.host = "origin.example".into();
+        node.transport_mut().unwrap().ws_host = Some("edge.example".into());
+        node.tls_mut().unwrap().sni = Some(raw.into());
+        assert_eq!(node.tls_server_name(), expected, "SNI: {raw}");
+        node.tls_mut().unwrap().sni = None;
+        node.transport_mut().unwrap().ws_host = Some(raw.into());
+        assert_eq!(node.tls_server_name(), expected, "WS: {raw}");
+        node.transport_mut().unwrap().ws_host = None;
+        node.host = raw.into();
+        assert_eq!(node.tls_server_name(), expected, "host: {raw}");
+    }
+    node.transport_mut().unwrap().ws_host = Some("[example.com]:8443".into());
+    assert_eq!(node.tls_server_name(), "[example.com]");
+    node.tls_mut().unwrap().sni = Some("[::1]:443".into());
+    assert_eq!(node.tls_server_name(), "[::1]:443");
+}
+
+#[test]
 fn test_group_policy_serde_lowercase() {
     assert_eq!(
         serde_json::from_str::<GroupPolicy>("\"selector\"").unwrap(),

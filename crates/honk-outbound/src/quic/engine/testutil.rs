@@ -32,10 +32,17 @@ pub(super) struct Peer {
 
 impl Peer {
     pub fn new() -> Self {
-        let key = rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()])
-            .unwrap();
+        Self::with_sans(&["localhost", "127.0.0.1"], |_| {})
+    }
+
+    pub fn with_sans(sans: &[&str], configure: impl FnOnce(&mut SslContextBuilder)) -> Self {
+        let key = rcgen::generate_simple_self_signed(
+            sans.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+        )
+        .unwrap();
         let cert = X509::from_der(key.cert.der()).unwrap();
         let mut builder = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        configure(&mut builder);
         builder.set_certificate(&cert).unwrap();
         builder
             .set_private_key(&PKey::private_key_from_der(&key.signing_key.serialize_der()).unwrap())

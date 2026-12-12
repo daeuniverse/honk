@@ -7,9 +7,10 @@ use boring::{
 use bytes::Bytes;
 
 use super::super::{
+    config::QuicClientConfig,
     error::ConnectionError,
     testutil::*,
-    tls::{TICKETS, TicketCache, TlsOptions},
+    tls::{PreparedTls, TICKETS, TicketCache, TlsOptions},
 };
 
 #[test]
@@ -212,16 +213,156 @@ fn ticket_cache_evicts_fifo_at_64_entries() {
 }
 
 #[test]
-fn ip_san_verified_without_sni_and_wrong_ip_rejected() {
-    let mut peer = Peer::new();
-    for (ip, valid) in [("127.0.0.1", true), ("127.0.0.2", false)] {
-        let mut t = tls("ip-san", ip, Default::default());
-        let mut roots = X509StoreBuilder::new().unwrap();
-        roots.add_cert(peer.cert.clone()).unwrap();
-        t.builder.set_verify_cert_store(roots.build()).unwrap();
-        let mut p = Pipe::new(&config(t, Default::default()), &mut peer);
-        assert_eq!(p.handshake().is_ok(), valid);
-        assert_eq!(p.server.server_name(), None);
+fn ipv4_san_verification_sni_and_chrome_grease() {
+    check_sans(&[
+        ("127.0.0.1", "127.0.0.1", true),
+        ("127.0.0.1", "127.0.0.2", false),
+        ("localhost", "127.0.0.1", false),
+    ]);
+}
+
+#[test]
+fn ipv6_san_verification_sni_and_chrome_grease() {
+    check_sans(&[
+        ("2001:db8::1", "2001:db8::1", true),
+        ("2001:db8::1", "2001:db8::2", false),
+    ]);
+}
+
+#[test]
+fn dns_san_verification_sni_and_chrome_grease() {
+    check_sans(&[
+        ("localhost", "localhost", true),
+        ("localhost", "other.test", false),
+        ("*.example.com", "foo.example.com", true),
+        ("f*.example.com", "foo.example.com", false),
+    ]);
+}
+
+fn check_sans(cases: &[(&str, &str, bool)]) {
+    use boring::ssl::ExtensionType;
+
+    for &(san, name, valid) in cases {
+        for chrome in [false, true] {
+            let received = Arc::new(parking_lot::Mutex::new(None));
+            let capture = received.clone();
+            let mut peer = Peer::with_sans(&[san], |builder| {
+                builder.set_select_certificate_callback(move |hello| {
+                    *capture.lock() = Some((
+                        hello.get_extension(ExtensionType::SERVER_NAME).is_some(),
+                        hello
+                            .get_extension(ExtensionType::ENCRYPTED_CLIENT_HELLO)
+                            .is_some(),
+                    ));
+                    Ok(())
+                });
+            });
+            let identity = format!("verify-{san}-{chrome}");
+            let mut t = tls(
+                &identity,
+                name,
+                TlsOptions {
+                    chrome,
+                    ..Default::default()
+                },
+            );
+            let mut roots = X509StoreBuilder::new().unwrap();
+            roots.add_cert(peer.cert.clone()).unwrap();
+            t.builder.set_verify_cert_store(roots.build()).unwrap();
+            let cfg = config(t, Default::default());
+            let conn = cfg
+                .connect(
+                    &quiche::ConnectionId::from_ref(b"client01"),
+                    CLIENT,
+                    SERVER,
+                    chrome.then_some(1200),
+                )
+                .unwrap();
+            let mut pipe = Pipe::with_client(conn, &mut peer);
+            assert!(pipe.client.offered_ticket.is_none());
+            let result = pipe.handshake();
+            let dns = name.parse::<std::net::IpAddr>().is_err();
+            assert_eq!(
+                *received.lock(),
+                Some((dns, chrome)),
+                "ClientHello for {name}"
+            );
+            assert_eq!(pipe.server.server_name(), dns.then_some(name));
+            assert_eq!(result.is_ok(), valid, "SAN {san}, name {name}: {result:?}");
+            if !valid {
+                assert!(matches!(result, Err(ConnectionError::TlsAlert(_))));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ipv6_share_links_use_effective_quic_name_without_rewriting_identity() {
+    use honk_config::node::Node;
+    let uuid = "00000000-0000-4000-8000-000000000001";
+    for scheme in [
+        "hysteria2://secret".to_owned(),
+        format!("tuic://{uuid}:secret"),
+        format!("juicity://{uuid}:secret"),
+    ] {
+        for (query, expected) in [
+            ("", "2001:db8::1"),
+            ("?sni=edge.example", "edge.example"),
+            ("?sni=%5B::1%5D", "::1"),
+        ] {
+            let node =
+                Node::from_share_link(&format!("{scheme}@[2001:db8::1]:443/{query}")).unwrap();
+            let identity = node.derive_id();
+            let t = PreparedTls::for_node(&node, &[b"h3"]).await.unwrap();
+            assert_eq!(t.session.name, expected, "{scheme} {query}");
+            assert_eq!(node.host(), "[2001:db8::1]");
+            assert_eq!(node.derive_id(), identity);
+        }
+    }
+}
+
+fn invalid_names() -> [String; 4] {
+    [
+        String::new(),
+        "a\0b".into(),
+        "x".repeat(256),
+        "é".repeat(128),
+    ]
+}
+
+#[tokio::test]
+async fn invalid_quic_names_rejected_for_nodes_even_with_skip_or_pin() {
+    use honk_config::node::Node;
+    let mut node = Node::from_share_link("hysteria2://secret@127.0.0.1:443/").unwrap();
+    for name in invalid_names() {
+        for (skip, pin) in [(false, None), (true, None), (true, Some("00".repeat(32)))] {
+            let options = node.tls_mut().unwrap();
+            options.sni = Some(name.clone());
+            options.skip_cert_verify = skip;
+            options.pin_sha256 = pin;
+            let err = PreparedTls::for_node(&node, &[b"h3"])
+                .await
+                .err()
+                .expect("bad node name");
+            assert_eq!(err.to_string(), "invalid QUIC TLS server name");
+        }
+    }
+}
+
+#[test]
+fn invalid_quic_names_rejected_for_dns_and_ipv6_normalized() {
+    for name in invalid_names() {
+        for doh3 in [false, true] {
+            assert!(
+                QuicClientConfig::for_dns("localhost", 443, &name, doh3).is_err(),
+                "DNS: {name:?}"
+            );
+        }
+    }
+    for name in ["[::1]", "[not-ipv6]", &"a".repeat(255)] {
+        let cfg = QuicClientConfig::for_dns("resolver.example", 443, name, true).unwrap();
+        let expected = if name == "[::1]" { "::1" } else { name };
+        assert_eq!(cfg.session.name, expected);
     }
 }
 

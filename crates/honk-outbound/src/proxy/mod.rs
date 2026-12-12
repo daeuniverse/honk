@@ -286,27 +286,26 @@ impl ProxyStream {
         }
     }
 
-    /// Raw file descriptor of the underlying TCP socket, if reachable.
-    ///
-    /// Used by the connection pool's `MSG_PEEK` liveness probe for pooled
-    /// ready streams. Returns `None` when no socket is directly reachable
-    /// (e.g. a WebSocket duplex bridge); callers must treat `None` as
-    /// "cannot probe" and decide conservatively.
-    pub fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
-        use std::os::unix::io::AsRawFd;
-        // Vtable dispatch required — see into_tcp_stream.
-        self._owner.is_none().then_some(())?;
-        let any = (*self.stream).as_any();
-        if let Some(tcp) = any.downcast_ref::<tokio::net::TcpStream>() {
-            return Some(tcp.as_raw_fd());
+    /// Borrow the physical socket for a pool probe without transferring its owner.
+    /// Opaque carriers cannot be probed at the fd level.
+    pub fn borrowed_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use crate::tls::{BatchRead, TlsStream};
+        use std::os::fd::{AsFd, BorrowedFd};
+
+        fn project<T: AsFd + 'static>(io: &dyn std::any::Any) -> Option<BorrowedFd<'_>> {
+            if let Some(tcp) = io.downcast_ref::<T>() {
+                return Some(tcp.as_fd());
+            }
+            let tls = io.downcast_ref::<TlsStream<T>>().or_else(|| {
+                io.downcast_ref::<BatchRead<TlsStream<T>>>()
+                    .map(BatchRead::get_ref)
+            })?;
+            Some(tls.get_ref().as_fd())
         }
-        if let Some(tcp) = any.downcast_ref::<crate::transport_quality::tcp::ObservedTcp>() {
-            return Some(tcp.as_raw_fd());
-        }
-        if let Some(tls) = any.downcast_ref::<tokio_boring::SslStream<tokio::net::TcpStream>>() {
-            return Some(tls.get_ref().as_raw_fd());
-        }
-        None
+
+        let io = (*self.stream).as_any();
+        project::<tokio::net::TcpStream>(io)
+            .or_else(|| project::<crate::transport_quality::tcp::ObservedTcp>(io))
     }
 
     /// Projects a known buffered codec without unwrapping opaque carriers or losing their owners.
