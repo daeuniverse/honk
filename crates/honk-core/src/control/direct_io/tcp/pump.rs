@@ -220,7 +220,14 @@ impl Pump {
                 stack.tcp_reserve_tx_chunk(self.id, left.min(SMALL_READ), fill)
             };
             match loan {
-                Ok(Ok(0)) => return self.shutdown_download(stack),
+                Ok(Ok(0)) => {
+                    // With zero payload the only download event is EOF. Latch before shutdown retries.
+                    let snapshot = &mut self.progress.snapshot;
+                    if !self.upload_done && snapshot.upload > 0 && snapshot.download == 0 {
+                        snapshot.last_download = Some(now);
+                    }
+                    return self.shutdown_download(stack);
+                }
                 Ok(Ok(n)) => {
                     self.progress.add(false, n, now);
                     self.download_bulk |= n >= SMALL_READ;
@@ -293,6 +300,32 @@ mod tests {
             let error = consume_client(cause);
             assert!(error.is::<crate::relay::ClientIoError>());
             assert_eq!(error.downcast_ref(), Some(&cause));
+        }
+    }
+
+    #[test]
+    fn live_direct_qualifies_eof_at_read_not_after_drain() {
+        use super::super::tests::{attach_with_live_observation, connected, wait_for_fd};
+        for (sent, closed, expect) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let (_client, _, mut stack, id, now) = connected();
+            let (attach, _observer, peer, _) =
+                attach_with_live_observation(&honk_netstack::MemoryBudget::new(1 << 20), true);
+            let (mut pump, _) = Pump::new(id, attach, now);
+            if sent {
+                pump.progress.add(true, 1, now);
+            }
+            pump.upload_done = closed;
+            peer.shutdown(Shutdown::Write).unwrap();
+            wait_for_fd(pump.socket.as_raw_fd(), libc::POLLIN);
+            pump.sock_read = true;
+            pump.download(&mut stack, now, true).unwrap();
+            pump.upload_done = true;
+            assert_eq!(pump.progress.snapshot.last_download.is_some(), expect);
+            assert_eq!(pump.stats(now).proxy_to_client, 0);
         }
     }
 }

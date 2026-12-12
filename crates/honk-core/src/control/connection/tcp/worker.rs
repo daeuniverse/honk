@@ -349,7 +349,16 @@ impl WorkerDirect {
             ));
         }
         if let Some(score) = self.meter.as_ref() {
-            score.finish(outcome);
+            if observed.download == 0 && observed.last_download.is_some() {
+                score.upstream_eof();
+            }
+            score.finish(if self.runtime_generation.is_shutdown() {
+                ScoreOutcome::Shutdown
+            } else if closing {
+                ScoreOutcome::Cancelled
+            } else {
+                outcome
+            });
         }
         let retired = self
             .flow
@@ -474,58 +483,37 @@ impl WorkerDirect {
     }
 
     fn observe(&self, previous: &DirectSnapshot, update: &DirectSnapshot) {
-        let mut upload = update.upload - previous.upload;
-        let download = update.download - previous.download;
-        let first_upload = update
-            .first_upload
-            .filter(|_| previous.upload == 0 && upload != 0);
-        let mut first_response = update
-            .first_response
-            .filter(|_| previous.first_response.is_none());
-        if let (Some(reply), Some(send)) = (first_response, first_upload)
-            && reply < send
-        {
-            self.report_first_reply();
-            first_response = None;
-        }
-        if let Some(at) = first_upload {
-            // A coalesced update must preserve the first accepted send's time.
-            if let Some(meter) = &self.meter {
-                meter.transfer_at(1, 0, at);
-                meter.accepted_send();
+        let mut first_send = update.first_upload.filter(|_| previous.upload == 0);
+        let mut first_reply = update.first_response.filter(|_| previous.download == 0);
+        let mut events = [
+            (first_send, 1, 0),
+            (first_reply, 0, 1),
+            (
+                update.last_upload,
+                update.upload - previous.upload - u64::from(first_send.is_some()),
+                0,
+            ),
+            (
+                update.last_download,
+                0,
+                update.download - previous.download - u64::from(first_reply.is_some()),
+            ),
+        ];
+        events.sort_by_key(|e| e.0);
+        for (at, up, down) in events {
+            let Some(at) = at.filter(|_| up + down != 0) else {
+                continue;
+            };
+            if down != 0 && first_reply.take().is_some() {
+                self.observation.tcp_first_response();
             }
-            upload -= 1;
-        }
-        if first_response.is_some() {
-            self.report_first_reply();
-        }
-        if let Some(score) = self.meter.as_ref() {
-            let report_upload = || {
-                if upload != 0 {
-                    score.transfer_at(upload, 0, update.last_upload.expect("accepted upload time"));
+            if let Some(m) = &self.meter {
+                m.transfer_at(up, down, at);
+                if up != 0 && first_send.take().is_some() {
+                    m.accepted_send();
                 }
-            };
-            let report_download = || {
-                if download != 0 {
-                    score.transfer_at(
-                        0,
-                        download,
-                        update.last_download.expect("accepted download time"),
-                    );
-                }
-            };
-            if update.last_upload <= update.last_download {
-                report_upload();
-                report_download();
-            } else {
-                report_download();
-                report_upload();
             }
         }
-    }
-
-    fn report_first_reply(&self) {
-        self.observation.tcp_first_response();
     }
 }
 

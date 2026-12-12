@@ -39,10 +39,16 @@ pub(super) struct RemoteAccounting {
 impl RemoteAccounting {
     pub(super) fn publish(&mut self) {
         let Some(score) = &self.score else { return };
-        let (accepted, _, last_at) = self.progress.snapshot();
+        let (accepted, first, last_at) = self.progress.snapshot();
         let bytes = accepted - self.accepted;
         if bytes != 0 {
-            score.transfer_at(0, bytes, last_at.expect("accepted download time"));
+            if self.accepted == 0 {
+                score.transfer_at(0, 1, first.unwrap());
+            }
+            let tail = bytes - u64::from(self.accepted == 0);
+            if tail != 0 {
+                score.transfer_at(0, tail, last_at.unwrap());
+            }
             self.accepted = accepted;
         }
     }

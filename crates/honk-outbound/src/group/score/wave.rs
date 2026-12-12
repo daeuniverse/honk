@@ -120,7 +120,7 @@ impl Schedule {
                     continue;
                 }
                 if net == SelectionNetwork::Tcp {
-                    tcp_target = s.wave_target();
+                    tcp_target = s.wave_target(now);
                 }
                 let compare =
                     regular && !is_idle && !s.dial_only && matches!(s.pin, ScorePin::Unpinned);
@@ -276,7 +276,7 @@ impl Wave {
                 .as_ref()
                 .and_then(|tcp| {
                     let t = tcp.lock();
-                    t.current(owner).then(|| t.wave_target())
+                    t.current(owner).then(|| t.wave_target(now))
                 })
                 .unwrap_or_default();
             let mut s = sub.shard.lock();
@@ -348,11 +348,11 @@ impl Wave {
                             count(&sub.hot),
                             count(&sub.extra),
                         ),
-                        cells,
+                        (key, cells),
                     )
                 })
                 .min_by_key(|(score, _)| std::cmp::Reverse(*score));
-            let Some(((data, _, _, hot_ok, extra_ok), cells)) =
+            let Some(((data, _, _, hot_ok, extra_ok), (source, cells))) =
                 selected.filter(|((_, _, _, h, e), _)| h + e > 0)
             else {
                 s.wave(&[], self.opened, now, target);
@@ -375,6 +375,10 @@ impl Wave {
                     len += 1;
                 }
             }
+            use std::hash::{BuildHasher, RandomState};
+            static HASH: std::sync::LazyLock<RandomState> =
+                std::sync::LazyLock::new(RandomState::new);
+            s.observe_wan(HASH.hash_one(source), &samples[..len], now);
             if s.wave(&samples[..len], self.opened, now, target) {
                 if sub.hot.is_empty()
                     && extra_ok >= 1

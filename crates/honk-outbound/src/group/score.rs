@@ -41,6 +41,28 @@ pub enum ScoreTarget {
 }
 
 impl ScoreTarget {
+    fn hash(seed: u64, bytes: &[u8]) -> u64 {
+        bytes
+            .iter()
+            .fold(seed, |h, &b| (h ^ u64::from(b)).wrapping_mul(1099511628211))
+    }
+    fn host_key(&self) -> u64 {
+        let seed = 14695981039346656037;
+        match self {
+            Self::Domain { host, .. } => Self::hash(seed, host.as_bytes()),
+            Self::Socket(addr) => match addr.ip() {
+                std::net::IpAddr::V4(a) => Self::hash(seed ^ 4, &a.octets()),
+                std::net::IpAddr::V6(a) => Self::hash(seed ^ 6, &a.octets()),
+            },
+        }
+    }
+    fn endpoint_key(&self, f: IpVersion) -> u64 {
+        let port = match self {
+            Self::Domain { port, .. } => *port,
+            Self::Socket(a) => a.port(),
+        };
+        Self::hash(self.host_key() ^ f as u64, &port.to_be_bytes())
+    }
     pub fn domain(host: &str, port: u16) -> Self {
         let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
         Self::Domain {

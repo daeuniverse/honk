@@ -228,7 +228,9 @@ If URLTest has neither an affinity hit nor a measured latency, a connection race
 
 ### Score policy
 
-Set `policy: score` to use Score v2. It needs no feature flag or tuning fields; omitting the policy still selects `selector`. TCP and UDP keep separate state. Outside affinity alignment, the group keeps its eligible incumbent unless its circuit opens, another leaf earns promotion, or sustained slow flows justify a change. A repeated failure for one destination can steer that destination elsewhere without declaring the leaf dead.
+Set `policy: score` to use Score v2. It needs no feature flag or tuning fields; omitting the policy still selects `selector`. TCP and UDP keep separate state. Live traffic can move the winner before a circuit opens. A repeated failure for one destination can steer that destination elsewhere without declaring the leaf dead.
+
+A small share of new TCP relay connections may use a different direct member for comparison. UDP never runs these comparisons. Even with `tcp_udp_affinity: true`, TCP and UDP may temporarily use different exit addresses. This is not a fixed percentage or a guarantee of session affinity.
 
 Regular waves compare probe RTTs. With `idle_timeout: 0`, TCP compares fresh dial RTTs instead. Promotions have a short canary period; a hard failure can restore the previous eligible winner. A pin overrides automatic choice without manufacturing switch evidence. See the [lifecycle](../design/groups.md#score-scoring-and-lifecycle) for thresholds, recovery and pool limits.
 

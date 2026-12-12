@@ -165,7 +165,8 @@ impl GroupManager {
                     .shard(&group.name, SelectionNetwork::Tcp)
                     .and_then(|tcp| {
                         let tcp = tcp.lock();
-                        tcp.winner.filter(|_| tcp.current(&self.score_authority))
+                        tcp.affinity_winner(Instant::now())
+                            .filter(|_| tcp.current(&self.score_authority))
                     });
                 (winner, None)
             }
@@ -211,6 +212,9 @@ impl GroupManager {
             PoolPreferred::None
         };
         let now = Instant::now();
+        if effects.applies() {
+            shard.settle_expired_canary(now);
+        }
         let previous_winner = shard.winner;
         let slots = if prepare {
             shard.pool(view, pref, now)
@@ -274,6 +278,19 @@ impl GroupManager {
                 keys.iter().filter(|id| !shard.members[id].closed()).count() as u64;
         }
         let id = id?;
+        let direct = |id| {
+            rows.iter().find(|r| r.node.id == id).is_some_and(|r| {
+                r.via.is_none()
+                    && !r.ephemeral_pick
+                    && r.node.protocol() != honk_config::types::NodeProtocol::Block
+            })
+        };
+        let relay = view.relay && effects.applies() && Some(id) == shard.winner && direct(id);
+        let candidates = keys.iter().copied().filter(|&k| direct(k));
+        let pick = relay
+            .then(|| shard.preview_calibration(candidates, context, now))
+            .flatten();
+        let id = pick.map_or(id, |p| p.0);
         use score::PoolBinding::*;
         let via = view.pinned_via.filter(|_| used_affinity);
         // A direct alias elsewhere in the group cannot lend its identity to a detour.
@@ -289,7 +306,11 @@ impl GroupManager {
                 } else if projected {
                     Projected
                 } else if shard.contains(id) {
-                    Member
+                    if relay {
+                        Relay(pick.map(|p| p.1))
+                    } else {
+                        Member
+                    }
                 } else {
                     return None;
                 };

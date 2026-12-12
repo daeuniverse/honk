@@ -327,18 +327,10 @@ async fn idle_before_eof_stays_open_and_accepted_short_writes_renew_the_drain() 
     // A write into the queue can finish before the owner accepts those bytes.
     let (mut queue, mut owner) = tokio::io::duplex(LAST.len());
     let (up, down) = (CopyProgress::default(), CopyProgress::default());
-    let eof = tokio::sync::Notify::new();
+    let eof = Eof::default();
     let accepted = std::cell::Cell::new(0);
     let mut source = LAST;
-    let copy = copy_way(
-        &mut source,
-        &mut queue,
-        &down,
-        &eof,
-        false,
-        None,
-        (|| {}, |_| {}),
-    );
+    let copy = copy_way(&mut source, &mut queue, &down, &eof, false, None);
     let mut relay = std::pin::pin!(join_copy(pending(), copy, &up, &down, &eof, None, || {
         accepted.get()
     }));
@@ -595,5 +587,44 @@ async fn terminal_read_error_returns_without_waiting_on_cleanup_shutdown() {
             .await
             .expect("a terminal error waited for a new cleanup window");
         assert_reset(result, client_side);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_upstream_first_survives_shutdown_stall_and_cutoff() {
+    for upstream in [true, false] {
+        let (mut app, client) = tokio::io::duplex(64);
+        let (proxy, mut peer) = tokio::io::duplex(64);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let mark = seen.clone();
+        let mut progress = CopyCounters::new((0, 0)).progress;
+        progress.on_transfer = Some(Arc::new(move |tx, rx| {
+            if tx == 0 && rx == 0 {
+                mark.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        let addr = "127.0.0.1:80".parse().unwrap();
+        let client = FinalWriter::new(client, FinalOp::Shutdown, pending());
+        let r = tokio::spawn(splice::relay_auto(
+            client,
+            proxy,
+            addr,
+            addr,
+            Some(progress),
+        ));
+        app.write_all(b"q").await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), b'q');
+        if upstream {
+            peer.shutdown().await.unwrap();
+        } else {
+            app.shutdown().await.unwrap();
+        }
+        let stats = timeout(WINDOW * 3, r).await.unwrap().unwrap().unwrap();
+        assert_eq!((stats.client_to_proxy, stats.proxy_to_client), (1, 0));
+        assert_eq!(
+            seen.load(Ordering::Relaxed),
+            usize::from(upstream),
+            "first EOF must survive cutoff"
+        );
     }
 }

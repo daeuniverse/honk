@@ -795,7 +795,7 @@ async fn park_waits_for_the_other_direction_to_flush() {
             sent: sent.clone(),
             gate: gate.clone(),
         };
-        let phase = copy_phase(&mut client, &mut carrier, Some(&park));
+        let phase = copy_phase(&mut client, &mut carrier, Some(&park), None);
         tokio::pin!(phase);
 
         let unflushed = async {

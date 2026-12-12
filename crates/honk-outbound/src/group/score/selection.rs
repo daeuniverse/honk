@@ -38,6 +38,7 @@ pub(in crate::group) struct ScoreSelectionRules<'a, 'g> {
     pub(in crate::group) tcp_fallback: TcpFallbackMode,
     pub(in crate::group) children: Option<&'a std::cell::RefCell<ChildPicks<'g>>>,
     pub(in crate::group) cold_urltest: bool,
+    pub(in crate::group) relay: bool,
     pub(in crate::group) excluded: Option<&'a ExcludedScoreLeaf<'a>>,
     pub(in crate::group) selector: Option<&'a SelectorState>,
     /// The root group's `routes`: false when no group the root reaches has
@@ -57,6 +58,7 @@ impl Default for ScoreSelectionRules<'_, '_> {
             tcp_fallback: TcpFallbackMode::Standard,
             children: None,
             cold_urltest: false,
+            relay: false,
 
             excluded: None,
             selector: None,
@@ -211,12 +213,38 @@ impl GroupManager {
         node_targets_only: bool,
         speculative: bool,
     ) -> (ScoreSelectionPlan<'_>, RouteHealthRevision) {
+        self.resolve_plan(
+            group_name,
+            context,
+            original,
+            node_targets_only,
+            speculative,
+            false,
+        )
+    }
+    pub fn relay_plan(
+        &self,
+        group: &str,
+        ctx: &ScoreSelectionContext,
+    ) -> (ScoreSelectionPlan<'_>, RouteHealthRevision) {
+        self.resolve_plan(group, ctx, None, false, false, true)
+    }
+    fn resolve_plan(
+        &self,
+        group_name: &str,
+        context: &ScoreSelectionContext,
+        original: Option<&ScoreRoute>,
+        node_targets_only: bool,
+        speculative: bool,
+        relay: bool,
+    ) -> (ScoreSelectionPlan<'_>, RouteHealthRevision) {
         let node_targets_only = node_targets_only && context.network == SelectionNetwork::Udp;
         self.capture_dial_plan(group_name, context, |selector, mut trace| {
             let rules = ScoreSelectionRules {
                 selector,
                 node_targets_only,
                 packet_initial_family: node_targets_only.then_some(context.health_family),
+                relay: relay && context.network == SelectionNetwork::Tcp,
                 ..Default::default()
             };
             let mut select = |ctx, effects| {
@@ -1113,6 +1141,10 @@ impl GroupManager {
                     withdrawn: &withdrawn,
                     tcp_fallback: rules.tcp_fallback,
                     retry: rules.excluded.is_some(),
+                    relay: rules.relay
+                        && depth == 0
+                        && !rules.routes
+                        && rules.tcp_fallback == TcpFallbackMode::Standard,
                     preferred,
                     pinned_via,
                     ..Default::default()

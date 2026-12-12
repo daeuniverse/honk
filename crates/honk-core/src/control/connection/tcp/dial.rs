@@ -155,7 +155,11 @@ impl ControlPlaneHandle {
                 match &result {
                     Ok((_, fresh)) => {
                         if let Some(reporter) = &reporter {
-                            reporter.setup_succeeded();
+                            if stamp.is_none() {
+                                reporter.setup_succeeded_tcp(elapsed, *fresh);
+                            } else {
+                                reporter.setup_succeeded();
+                            }
                             if *fresh && stamp.is_none() {
                                 reporter.fresh_dial(elapsed);
                             }

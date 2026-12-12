@@ -85,7 +85,7 @@ impl GroupManager {
                     wake |= accept(&mut s, id, observations, since, now);
                     if !source.udp_carried
                         || entry.group.tcp_udp_affinity
-                            && match s.wave_target() {
+                            && match s.wave_target(now) {
                                 TcpWaveTarget::OpaquePin => true,
                                 TcpWaveTarget::Leaf(w) => w == id,
                                 TcpWaveTarget::None => false,
@@ -120,7 +120,7 @@ fn accept(
     let Some(m) = s.members.get_mut(&id) else {
         return false;
     };
-    let (mut loss, mut rtt) = (false, false);
+    let (mut loss, mut rtt) = (None, false);
     for (last, p) in m.pressure.iter_mut().zip(samples) {
         let Some(p) = p else { continue };
         let at = p.observed_at;
@@ -132,14 +132,16 @@ fn accept(
             continue;
         }
         *last = Some(at);
-        loss |= matches!(p.reason, Loss | Both);
+        if matches!(p.reason, Loss | Both) {
+            loss = loss.max(Some(at));
+        }
         rtt |= matches!(p.reason, Rtt | Both);
     }
-    if !(loss || rtt) || !s.pressure(id, now) {
+    if !(loss.is_some() || rtt) || !s.pressure(id, loss, now) {
         return false;
     }
     s.counts.carrier_pressure += 1;
-    s.counts.carrier_loss_pressure += u64::from(loss);
+    s.counts.carrier_loss_pressure += u64::from(loss.is_some());
     s.counts.carrier_rtt_pressure += u64::from(rtt);
     true
 }

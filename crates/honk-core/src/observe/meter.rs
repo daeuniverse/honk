@@ -170,6 +170,8 @@ impl ByteWindow {
 struct Progress {
     flow: Option<ScoreFlow>,
     setup: Option<Instant>,
+    dial_open: Option<Duration>,
+    empty_fin: Option<bool>,
     first_tx: Option<Instant>,
     last_rx: Option<Instant>,
     had_reply: bool,
@@ -189,6 +191,8 @@ impl CoreFlowMeter {
             score: Some(Arc::new(Mutex::new(Progress {
                 flow: Some(flow),
                 setup: None,
+                dial_open: None,
+                empty_fin: None,
                 first_tx: None,
                 last_rx: None,
                 had_reply: false,
@@ -236,6 +240,22 @@ impl CoreFlowMeter {
             p.lock().setup.get_or_insert_with(Instant::now);
         }
     }
+    pub(crate) fn setup_succeeded_tcp(&self, elapsed: Duration, fresh: bool) {
+        if let Some(p) = &self.score {
+            let mut p = p.lock();
+            p.setup = Some(Instant::now());
+            p.dial_open = fresh.then_some(elapsed);
+            p.empty_fin = Some(false);
+        }
+    }
+    pub(crate) fn upstream_eof(&self) {
+        if let Some(p) = &self.score {
+            let mut p = p.lock();
+            p.empty_fin = p
+                .empty_fin
+                .map(|_| p.first_tx.is_some() && p.last_rx.is_none());
+        }
+    }
     pub(crate) fn fresh_dial(&self, rtt: Duration) {
         if let Some(p) = &self.score
             && let Some(f) = &p.lock().flow
@@ -273,7 +293,14 @@ impl CoreFlowMeter {
         let mut p = s.lock();
         let now = Instant::now();
         if let Some(f) = p.flow.take() {
-            f.finish(outcome, p.setup.is_some(), p.had_reply, now);
+            let fin = outcome == ScoreOutcome::Success && p.empty_fin == Some(true);
+            let idle = outcome == ScoreOutcome::Timeout
+                && f.network() == honk_outbound::group::SelectionNetwork::Udp;
+            if (fin || idle) && p.setup.is_some() && p.first_tx.is_some() && p.last_rx.is_none() {
+                f.unanswered(now);
+            } else {
+                f.finish(outcome, p.setup.is_some(), p.had_reply, now);
+            }
         }
     }
     pub(crate) fn discard(&self) {
@@ -300,13 +327,15 @@ impl Progress {
         };
         if !self.had_reply
             && let Some(at) = reply
-            && self.setup.is_some_and(|setup| setup <= at)
+            && let Some(setup) = self.setup.filter(|s| *s <= at)
         {
             self.had_reply = true;
-            f.replied(at);
+            let post = at.saturating_duration_since(self.first_tx.unwrap_or(at).max(setup));
+            f.replied_timed(at, self.dial_open.map(|d| d.saturating_add(post)));
         }
         if self.setup.is_some()
             && let Some(sample) = self.window.record(tx, rx, now)
+            && (self.dial_open.is_some() || !f.is_calibration())
         {
             f.rate(sample, !self.sampled, now);
             self.sampled = true;
@@ -747,5 +776,97 @@ mod tests {
             flow_error_from_origin(FaultOrigin::PolicyBlock),
             Some(FlowError::PolicyBlock)
         );
+    }
+    #[test]
+    fn live_relay_dial_open_includes_handshake_not_idle_or_ready() {
+        for mode in ["cold", "ready", "legacy", "idle", "mixed"] {
+            let (gm, [a, b], mut ctx) = score_pair();
+            ctx.target_family = Some(IpVersion::V4);
+            for round in 0..4 {
+                for host in ["cdn.example", "api.example"] {
+                    ctx.target = Some(honk_outbound::group::ScoreTarget::domain(host, 443));
+                    let route = gm.score_route_for_group("test", a, ctx.clone()).unwrap();
+                    let meter = CoreFlowMeter::admit(&route).unwrap();
+                    let (open, post) = match (mode, round) {
+                        ("mixed", 3) => (15, 320),
+                        ("mixed", _) => (220, 220),
+                        ("idle", _) | (_, 0..=2) => (15, 150),
+                        _ => (550, 150),
+                    };
+                    if mode == "legacy" && round == 3 {
+                        meter.setup_succeeded();
+                    } else {
+                        meter.setup_succeeded_tcp(
+                            Duration::from_millis(open),
+                            mode != "ready" || round < 3,
+                        );
+                    }
+                    let tx = Instant::now()
+                        + Duration::from_secs(if mode == "idle" && round == 3 { 10 } else { 0 });
+                    meter.transfer_at(1, 0, tx);
+                    meter.transfer_at(0, 1, tx + Duration::from_millis(post));
+                    meter.transfer_at(0, 10, tx + Duration::from_secs(2));
+                    assert!(meter.confirmed_reply());
+                    meter.finish(ScoreOutcome::Success);
+                }
+            }
+            let pick = gm.selection_plan_for_target("test", &ctx).entries[0]
+                .node
+                .id;
+            assert_eq!(
+                pick,
+                if mode == "cold" { b } else { a },
+                "only comparable 550+150 ms replies escape: {mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_zero_reply_requires_tx_before_fin_and_no_greeting() {
+        for case in [
+            "upstream", "client", "late", "greeting", "discard", "reply", "refused",
+        ] {
+            let (gm, [a, b], mut ctx) = score_pair();
+            ctx.target_family = Some(IpVersion::V6);
+            for i in 0..3 {
+                ctx.target = Some(honk_outbound::group::ScoreTarget::domain(
+                    &format!("s{i}"),
+                    443,
+                ));
+                let route = gm.score_route_for_group("test", a, ctx.clone()).unwrap();
+                let m = CoreFlowMeter::admit(&route).unwrap();
+                m.setup_succeeded_tcp(Duration::from_millis(50), true);
+                if case == "greeting" {
+                    m.rx(1);
+                }
+                if case == "late" {
+                    m.upstream_eof();
+                }
+                m.tx(1);
+                if case == "reply" {
+                    m.rx(1);
+                }
+                if !matches!(case, "client" | "late") {
+                    m.upstream_eof();
+                }
+                if case == "discard" {
+                    m.clone().discard();
+                }
+                m.finish(if case == "refused" {
+                    ScoreOutcome::TargetFailure
+                } else {
+                    ScoreOutcome::Success
+                });
+            }
+            ctx.target = Some(honk_outbound::group::ScoreTarget::domain("new", 443));
+            let pick = gm.selection_plan_for_target("test", &ctx).entries[0]
+                .node
+                .id;
+            assert_eq!(
+                pick,
+                if case == "upstream" { b } else { a },
+                "causal clean EOF: {case}"
+            );
+        }
     }
 }

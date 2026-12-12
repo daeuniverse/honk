@@ -231,8 +231,5 @@ pub(super) fn resolve_group_outbound_plan_for_target(
     group_name: &str,
     context: &honk_outbound::group::ScoreSelectionContext,
 ) -> ResolvedScorePlan {
-    own_score_plan(
-        group_manager,
-        group_manager.dial_plan_for_target(group_name, context, None),
-    )
+    own_score_plan(group_manager, group_manager.relay_plan(group_name, context))
 }

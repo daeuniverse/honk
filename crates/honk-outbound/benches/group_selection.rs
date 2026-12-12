@@ -118,6 +118,18 @@ fn bench_group_selection(c: &mut Criterion) {
     group.bench_function("score_v2_rank_100_12", |b| {
         b.iter(|| black_box(score.rank(black_box(hot), black_box(&context), black_box(now))))
     });
+    let context = honk_outbound::group::ScoreSelectionContext {
+        target_family: Some(IpVersion::V6),
+        health_family: IpVersion::V6,
+        target: Some(honk_outbound::group::ScoreTarget::domain(
+            "cdn.example.org",
+            443,
+        )),
+        ..context
+    };
+    group.bench_function("score_v2_rank_100_12_v6_targeted", |b| {
+        b.iter(|| black_box(score.rank(black_box(hot), black_box(&context), black_box(now))))
+    });
     group.bench_function("clean_health_success", |b| {
         b.iter(|| {
             alive.apply_signal(TrafficSuccess(

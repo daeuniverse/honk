@@ -231,6 +231,7 @@ struct ScoreView<'a, 'node> {
     withdrawn: &'a [&'a str],
     tcp_fallback: score::selection::TcpFallbackMode,
     retry: bool,
+    relay: bool,
     canonical: bool,
     commit_affinity_only: bool,
     preferred: Option<uuid::Uuid>,

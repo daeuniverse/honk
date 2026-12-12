@@ -29,7 +29,10 @@ use self::drain::{CopyProgress, drain_idle};
 use futures::FutureExt;
 use parking_lot::Mutex;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::{
     io,
     pin::Pin,
@@ -157,145 +160,104 @@ pub struct RelayProgress {
     pub outbound: Option<std::sync::Arc<crate::stats::OutboundTracker>>,
     /// First nonempty upstream read, independent of client write backpressure.
     pub first_response: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    /// Accepted destination writes as `(upload_bytes, download_bytes)`.
+    /// Accepted destination writes. `(0, 0)` marks an upstream-first EOF without payload.
     pub on_transfer: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
 }
 
 pub type OptionalRelayProgress = Option<RelayProgress>;
 
-/// Preserve read-based live accounting while observing accepted writes.
-pub(crate) struct RelayIo<S> {
-    inner: S,
-    counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    aggregate: Option<std::sync::Arc<crate::stats::OutboundTracker>>,
-    on_progress: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    on_transfer: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
-    write_is_upload: bool,
+#[derive(Default)]
+struct Eof<'a> {
+    notify: tokio::sync::Notify,
+    closed: AtomicBool,
+    live: Option<&'a RelayProgress>,
+}
+impl Eof<'_> {
+    fn record(&self, upload: bool) {
+        if !self.closed.swap(true, Ordering::Relaxed)
+            && !upload
+            && let Some(live) = self.live
+        {
+            live.upstream_eof();
+        }
+        self.notify.notify_one();
+    }
+}
+impl RelayProgress {
+    fn upstream_eof(&self) {
+        if self.upload.load(Ordering::Relaxed) != 0
+            && self.download.load(Ordering::Relaxed) == 0
+            && let Some(report) = &self.on_transfer
+        {
+            report(0, 0);
+        }
+    }
 }
 
+/// One direction owns its source counters, accepted writes and EOF.
+pub(crate) struct RelayIo<S> {
+    inner: S,
+    counter: Option<Arc<AtomicU64>>,
+    aggregate: Option<Arc<crate::stats::OutboundTracker>>,
+    on_progress: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_transfer: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+    upload: bool,
+}
 impl<S> RelayIo<S> {
     pub(crate) fn wrap(
         inner: S,
-        counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
-        aggregate: Option<std::sync::Arc<crate::stats::OutboundTracker>>,
-        on_progress: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-        on_transfer: Option<std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>>,
-        write_is_upload: bool,
+        counter: impl Into<Option<Arc<AtomicU64>>>,
+        aggregate: Option<Arc<crate::stats::OutboundTracker>>,
+        on_progress: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_transfer: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+        upload: bool,
     ) -> Self {
         Self {
             inner,
-            counter,
+            counter: counter.into(),
             aggregate,
             on_progress,
             on_transfer,
-            write_is_upload,
+            upload,
         }
     }
-
+    fn direction(rd: S, live: Option<&RelayProgress>, upload: bool) -> Self {
+        Self::wrap(
+            rd,
+            live.map(|p| Arc::clone(if upload { &p.upload } else { &p.download })),
+            live.and_then(|p| p.outbound.clone()),
+            live.filter(|_| !upload)
+                .and_then(|p| p.first_response.clone()),
+            live.and_then(|p| p.on_transfer.clone()),
+            upload,
+        )
+    }
+    fn read_bytes(&mut self, n: u64) {
+        if let Some(c) = &self.counter {
+            c.fetch_add(n, Ordering::Relaxed);
+        }
+        if let Some(a) = &self.aggregate {
+            let c = if self.upload {
+                &a.tx_bytes
+            } else {
+                &a.rx_bytes
+            };
+            c.fetch_add(n, Ordering::Relaxed);
+        }
+        if let Some(first) = self.on_progress.take() {
+            first();
+        }
+    }
     fn transferred(&self, n: usize) {
         if n > 0
-            && let Some(callback) = &self.on_transfer
+            && let Some(report) = &self.on_transfer
         {
-            if self.write_is_upload {
-                callback(n as u64, 0);
+            if self.upload {
+                report(n as u64, 0);
             } else {
-                callback(0, n as u64);
+                report(0, n as u64);
             }
         }
-    }
-}
-
-/// Pairs the relay ends so client reads count as upload and proxy reads as
-/// download; only the proxy side reports the first upstream byte.
-fn relay_io_pair<S1, S2>(
-    client: S1,
-    proxy: S2,
-    progress: &RelayProgress,
-) -> (RelayIo<S1>, RelayIo<S2>) {
-    (
-        RelayIo::wrap(
-            client,
-            progress.upload.clone(),
-            progress.outbound.clone(),
-            None,
-            progress.on_transfer.clone(),
-            false,
-        ),
-        RelayIo::wrap(
-            proxy,
-            progress.download.clone(),
-            progress.outbound.clone(),
-            progress.first_response.clone(),
-            progress.on_transfer.clone(),
-            true,
-        ),
-    )
-}
-
-impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RelayIo<S> {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let poll = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let std::task::Poll::Ready(Ok(())) = &poll {
-            let n = buf.filled().len() - before;
-            if n > 0 {
-                self.counter
-                    .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                if let Some(aggregate) = &self.aggregate {
-                    let bytes = if self.write_is_upload {
-                        &aggregate.rx_bytes
-                    } else {
-                        &aggregate.tx_bytes
-                    };
-                    bytes.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                }
-                if let Some(callback) = self.on_progress.take() {
-                    callback();
-                }
-            }
-        }
-        poll
-    }
-}
-
-impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for RelayIo<S> {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        data: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        let n = std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_write(cx, data))?;
-        self.transferred(n);
-        std::task::Poll::Ready(Ok(n))
-    }
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
-    }
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-    fn poll_write_vectored(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        let n =
-            std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs))?;
-        self.transferred(n);
-        std::task::Poll::Ready(Ok(n))
-    }
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
     }
 }
 
@@ -402,15 +364,15 @@ async fn copy_way<R, W>(
     rd: &mut R,
     wr: &mut W,
     progress: &CopyProgress,
-    eof: &tokio::sync::Notify,
+    eof: &Eof<'_>,
     upload: bool,
     park: Option<&Park<'_>>,
-    (mut on_read, mut on_write): (impl FnMut(), impl FnMut(u64)),
 ) -> Result<(), RelayError>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let mut source = RelayIo::direction(rd, eof.live, upload);
     let read_error = |error| RelayError::new(error, upload);
     let write_error = |error| RelayError::new(error, !upload);
     // Sniffing or protocol setup may already have buffered bytes before the
@@ -434,7 +396,7 @@ where
                 use std::task::{Poll, ready};
 
                 let mut chunk = tokio::io::ReadBuf::new(&mut buffer);
-                match Pin::new(&mut *rd).poll_read(cx, &mut chunk) {
+                match Pin::new(&mut *source.inner).poll_read(cx, &mut chunk) {
                     Poll::Ready(result) => {
                         if let Some(park) = park {
                             park.set_waiting(upload, false);
@@ -455,10 +417,10 @@ where
             })
             .await?;
             if read == 0 {
-                eof.notify_one();
+                eof.record(upload);
                 break;
             }
-            on_read();
+            source.read_bytes(read as u64);
             progress.read.store(n + read as u64, Ordering::Relaxed);
             let mut rest = &buffer[..read];
             while !rest.is_empty() {
@@ -468,7 +430,7 @@ where
                 }
                 rest = &rest[written..];
                 n += written as u64;
-                on_write(written as u64);
+                source.transferred(written);
                 progress.written.store(n, Ordering::Relaxed);
             }
             if read == buffer.len() && read < RELAY_BUF_SIZE {
@@ -492,7 +454,7 @@ async fn copy_buf_way<R, W>(
     rd: &mut R,
     wr: &mut W,
     progress: &CopyProgress,
-    eof: &tokio::sync::Notify,
+    eof: &Eof<'_>,
     mut on_upload: impl FnMut(u64),
 ) -> Result<(), RelayError>
 where
@@ -533,7 +495,7 @@ where
         })
         .await?;
         if written == 0 {
-            eof.notify_one();
+            eof.record(true);
             break;
         }
         let written = written as u64;
@@ -556,8 +518,8 @@ where
 /// Both sides are generic over the async I/O traits so they can be plain
 /// TCP sockets or TLS-wrapped streams (or boxed trait objects).
 pub async fn relay_tcp<S1, S2>(
-    mut client: S1,
-    mut proxy: S2,
+    client: S1,
+    proxy: S2,
     client_addr: SocketAddr,
     target_addr: SocketAddr,
 ) -> anyhow::Result<RelayStats>
@@ -565,18 +527,8 @@ where
     S1: AsyncRead + AsyncWrite + Send + Unpin,
     S2: AsyncRead + AsyncWrite + Send + Unpin,
 {
-    let start = tokio::time::Instant::now();
-
-    debug!("TCP relay started: {} → {}", client_addr, target_addr);
-
-    let result = copy_phase(&mut client, &mut proxy, None).await;
-    // A borrowed socket may still need a half-close on exit. Poll once to
-    // bound cleanup even when a protocol shutdown is backpressured.
-    let _ = client.shutdown().now_or_never();
-    let _ = proxy.shutdown().now_or_never();
-    relay_outcome(result, start, client_addr, target_addr)
+    splice::relay_auto(client, proxy, client_addr, target_addr, None).await
 }
-
 pub(crate) async fn relay_plain_proxy<C: AsyncRead + AsyncWrite + Send + Unpin>(
     client: C,
     mut proxy: honk_outbound::ProxyStream,
@@ -602,11 +554,14 @@ async fn relay_buffered<C: AsyncRead + AsyncWrite + Send + Unpin>(
     let start = tokio::time::Instant::now();
     let proxy = Mutex::new(proxy);
     let result = {
-        let (cr, mut cw) = tokio::io::split(&mut client);
-        let (mut cr, mut pw) = relay_io_pair(cr, ProxyWrite(&proxy), progress);
+        let (mut cr, mut cw) = tokio::io::split(&mut client);
+        let mut pw = ProxyWrite(&proxy);
         let (up, down) = (CopyProgress::default(), CopyProgress::default());
-        let eof = tokio::sync::Notify::new();
-        let upload = copy_way(&mut cr, &mut pw, &up, &eof, true, None, (|| {}, |_| {}));
+        let eof = Eof {
+            live: Some(progress),
+            ..Default::default()
+        };
+        let upload = copy_way(&mut cr, &mut pw, &up, &eof, true, None);
         let download = buffered_download(&proxy, &mut cw, &down, &eof, progress);
         join_copy(upload, download, &up, &down, &eof, None, || 0).await
     };
@@ -624,7 +579,7 @@ async fn buffered_download<W: AsyncWrite + Unpin>(
     proxy: &Mutex<&mut dyn honk_outbound::proxy::BufferedDuplex>,
     cw: &mut W,
     down: &CopyProgress,
-    eof: &tokio::sync::Notify,
+    eof: &Eof<'_>,
     live: &RelayProgress,
 ) -> Result<(), RelayError> {
     let client_err = |e| RelayError::new(e, true);
@@ -671,7 +626,7 @@ async fn buffered_download<W: AsyncWrite + Unpin>(
         })
         .await?;
         if n == 0 {
-            eof.notify_one();
+            eof.record(false);
             break;
         }
         if let Some(notify) = &live.on_transfer {
@@ -741,7 +696,7 @@ async fn download_way<R: AsyncRead + Unpin, W: DownloadSink>(
     rd: &mut R,
     wr: &mut W,
     progress: &CopyProgress,
-    eof: &tokio::sync::Notify,
+    eof: &Eof<'_>,
     mut on_read: impl FnMut(),
 ) -> Result<(), RelayError> {
     let upstream = |e| RelayError::new(e, false);
@@ -757,7 +712,7 @@ async fn download_way<R: AsyncRead + Unpin, W: DownloadSink>(
         })
         .await?;
         if read == 0 {
-            eof.notify_one();
+            eof.record(false);
             break;
         }
         on_read();
@@ -821,21 +776,20 @@ where
             callback();
         }
     };
-    let on_upload = |bytes| {
-        progress.upload.fetch_add(bytes, Ordering::Relaxed);
-        if let Some(outbound) = &progress.outbound {
-            outbound.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
-        }
-        if let Some(callback) = &progress.on_transfer {
-            callback(bytes, 0);
-        }
+    let mut observed = RelayIo::direction((), Some(progress), true);
+    let on_upload = move |bytes| {
+        observed.read_bytes(bytes);
+        observed.transferred(bytes as usize);
     };
     let proxy = Mutex::new(proxy);
     let mut proxy_rd = ProxyRead(&proxy);
     let mut proxy_wr = ProxyWrite(&proxy);
     let upload = CopyProgress::default();
     let download = CopyProgress::default();
-    let eof = tokio::sync::Notify::new();
+    let eof = Eof {
+        live: Some(progress),
+        ..Default::default()
+    };
     let c2p = copy_buf_way(&mut client_rd, &mut proxy_wr, &upload, &eof, on_upload);
     let p2c = download_way(&mut proxy_rd, &mut client_wr, &download, &eof, on_reply);
     let result = join_copy(c2p, p2c, &upload, &download, &eof, None, accepted_download).await;
@@ -854,6 +808,7 @@ async fn copy_phase<S1, S2>(
     client: &mut S1,
     proxy: &mut S2,
     park: Option<&Park<'_>>,
+    live: Option<&RelayProgress>,
 ) -> Result<(u64, u64), RelayError>
 where
     S1: AsyncRead + AsyncWrite + Send + Unpin,
@@ -863,17 +818,12 @@ where
     let (mut pr, mut pw) = tokio::io::split(proxy);
     let upload = CopyProgress::default();
     let download = CopyProgress::default();
-    let eof = tokio::sync::Notify::new();
-    let c2p = copy_way(&mut cr, &mut pw, &upload, &eof, true, park, (|| {}, |_| {}));
-    let p2c = copy_way(
-        &mut pr,
-        &mut cw,
-        &download,
-        &eof,
-        false,
-        park,
-        (|| {}, |_| {}),
-    );
+    let eof = Eof {
+        live,
+        ..Default::default()
+    };
+    let c2p = copy_way(&mut cr, &mut pw, &upload, &eof, true, park);
+    let p2c = copy_way(&mut pr, &mut cw, &download, &eof, false, park);
     join_copy(c2p, p2c, &upload, &download, &eof, park, || 0)
         .await
         .map(|(bytes, _)| bytes)
@@ -884,7 +834,7 @@ async fn join_copy(
     p2c: impl Future<Output = Result<(), RelayError>>,
     upload: &CopyProgress,
     download: &CopyProgress,
-    eof: &tokio::sync::Notify,
+    eof: &Eof<'_>,
     park: Option<&Park<'_>>,
     accepted_download: impl Fn() -> u64,
 ) -> Result<((u64, u64), bool), RelayError> {
@@ -905,7 +855,7 @@ async fn join_copy(
     };
     let cutoff = async {
         // SPSC writes finish when queued, so also count the owner's later TCP writes.
-        eof.notified().await;
+        eof.notify.notified().await;
         drain::drain_idle(|| (upload.snapshot(), download.snapshot(), accepted_download())).await;
     };
     // A pending codec can exhaust the copy task's budget before the timer is polled.
@@ -1017,10 +967,9 @@ mod tests {
                 &mut source,
                 &mut writer,
                 &progress,
-                &tokio::sync::Notify::new(),
+                &Eof::default(),
                 true,
                 None,
-                (|| {}, |_| {}),
             )
             .await
             .unwrap();
@@ -1074,10 +1023,9 @@ mod tests {
             &mut source,
             &mut tokio::io::sink(),
             &CopyProgress::default(),
-            &tokio::sync::Notify::new(),
+            &Eof::default(),
             true,
             None,
-            (|| {}, |_| {}),
         )
         .await
         .unwrap();
@@ -1167,10 +1115,9 @@ mod tests {
             &mut rd,
             &mut wr,
             &CopyProgress::default(),
-            &tokio::sync::Notify::new(),
+            &Eof::default(),
             true,
             None,
-            (|| {}, |_| {}),
         )
         .await
         .unwrap();
@@ -1268,7 +1215,7 @@ mod tests {
             let (mut app_rx, client_wr) = tokio::io::duplex(64);
             let (mut proxy, mut peer) = tokio::io::duplex(16 * 1024);
             let mut client = tokio::io::join(rd, client_wr);
-            let p = copy_phase(&mut client, &mut proxy, Some(&park));
+            let p = copy_phase(&mut client, &mut proxy, Some(&park), None);
             tokio::pin!(p);
 
             assert_eq!(feed.send(p.as_mut(), RELAY_BUF_MIN).await, RELAY_BUF_MIN);
@@ -1292,7 +1239,7 @@ mod tests {
             let (_app_rx, client_wr) = tokio::io::duplex(64);
             let (mut proxy, mut peer) = tokio::io::duplex(16 * 1024);
             let mut client = tokio::io::join(rd, client_wr);
-            let p = copy_phase(&mut client, &mut proxy, None);
+            let p = copy_phase(&mut client, &mut proxy, None, None);
             tokio::pin!(p);
 
             assert_eq!(feed.send(p.as_mut(), RELAY_BUF_MIN).await, RELAY_BUF_MIN);

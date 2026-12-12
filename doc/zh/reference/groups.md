@@ -227,7 +227,9 @@ UDP 选择及 Score 比较要求路径合格且健康状态匹配。VMess 等仅
 
 ### Score 策略
 
-`policy: score` 启用 Score v2，无需 feature 或调参；省略策略仍选择 `selector`。TCP 与 UDP 分别维护胜者。除亲和对齐外，熔断、新成员晋升或持续慢流才会改变自动选择。同一目标反复失败可使该目标改走其他成员，不表示整条线路已死。
+`policy: score` 启用 Score v2，无需 feature 或调参；省略策略仍选择 `selector`。TCP 与 UDP 分别维护胜者。实际流量可在熔断前触发切换。同一目标反复失败可使该目标改走其他成员，不表示整条线路已死。
+
+少量新 TCP 中继连接可能选择其他直接成员进行校准。UDP 不主动校准。即使 `tcp_udp_affinity: true`，TCP 与 UDP 也可能暂时使用不同出口地址；分流比例不固定，不保证会话绑定。
 
 常规探测比较 RTT；`idle_timeout: 0` 时 TCP 改用实际新建连接的 RTT。晋升后进入短期 Canary 观察，硬故障可回退到仍合格的前任。手动固定成员不会制造切换记录。阈值、恢复和热池上限见[生命周期](../design/groups.md#score-评分与生命周期)。
 

@@ -198,7 +198,7 @@ async fn upload_retries_short_writes_without_consuming_pending_bytes() {
     let mut rd = REQUEST;
     let (mut wr, mut peer) = tokio::io::duplex(2);
     let progress = CopyProgress::default();
-    let eof = tokio::sync::Notify::new();
+    let eof = Eof::default();
     let mut writes = Vec::new();
     let mut received = [0; REQUEST.len()];
     {
@@ -223,7 +223,7 @@ async fn upload_retries_short_writes_without_consuming_pending_bytes() {
     assert_eq!(received.as_slice(), REQUEST);
     assert!(rd.is_empty());
     assert_eq!(writes, [2, 2, 2, 1]);
-    assert!(eof.notified().now_or_never().is_some());
+    assert!(eof.notify.notified().now_or_never().is_some());
     assert_eq!(peer.read(&mut [0]).now_or_never().unwrap().unwrap(), 0);
 }
 
@@ -234,7 +234,7 @@ async fn ready_upload_yields_before_exhausting_the_source() {
         let mut rd = BufReader::with_capacity(1, bytes.as_slice());
         let mut wr = Vec::with_capacity(bytes.len());
         let progress = CopyProgress::default();
-        let eof = tokio::sync::Notify::new();
+        let eof = Eof::default();
         let mut copy = std::pin::pin!(copy_buf_way(&mut rd, &mut wr, &progress, &eof, |_| {}));
         assert!(futures::poll!(copy.as_mut()).is_pending());
         assert!((1..bytes.len() as u64).contains(&progress.snapshot().1));

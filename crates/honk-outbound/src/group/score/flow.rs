@@ -5,6 +5,7 @@ use crate::proxy::PacketRejection;
 pub(in crate::group) enum PoolBinding {
     Exempt,
     Member,
+    Relay(Option<u64>),
     Projected,
     Anchored(model::Slot),
 }
@@ -30,6 +31,7 @@ struct Path {
 struct Admission {
     claimed: AtomicBool,
     complete: AtomicBool,
+    rebound: bool,
 }
 
 /// A selected route captures actual subgroup edges; a retry shares only the original business identity.
@@ -134,7 +136,10 @@ impl ScoreRoute {
         Ok(Self {
             path: self.path.clone(),
             context,
-            admission: Arc::default(),
+            admission: Arc::new(Admission {
+                rebound: true,
+                ..Default::default()
+            }),
         })
     }
     pub fn speculate(&self, started: Instant) -> Result<SpeculativeScore, SpeculativeIneligible> {
@@ -151,7 +156,9 @@ impl ScoreRoute {
                 if !s.current(&self.path.owner)
                     || matches!(
                         scope.binding,
-                        PoolBinding::Projected | PoolBinding::Anchored(_)
+                        PoolBinding::Projected
+                            | PoolBinding::Anchored(_)
+                            | PoolBinding::Relay(Some(_))
                     )
                     || !s.contains(node)
                     || !member.closed()
@@ -163,6 +170,8 @@ impl ScoreRoute {
                     shard: shard.clone(),
                     node,
                     incarnation: member.incarnation,
+                    tenure: s.tenure,
+                    calibration: None,
                     lease: None,
                     canary: None,
                 })
@@ -170,6 +179,7 @@ impl ScoreRoute {
             .collect::<Result<_, _>>()?;
         Ok(SpeculativeScore(ScoreFlow {
             route: self.clone(),
+            replied: AtomicBool::new(false),
             started,
             scopes,
         }))
@@ -194,6 +204,21 @@ impl ScoreRoute {
             if !s.current(&self.path.owner) || !allowed {
                 return Err(PacketRejection::Cancelled);
             }
+            s.settle_expired_canary(now);
+            // Relay tickets belong to the sole, direct root scope, never an ancestor.
+            let mut calibration = None;
+            if let PoolBinding::Relay(token) = scope.binding
+                && !self.admission.rebound
+            {
+                if let Some(token) = token {
+                    calibration = Some(
+                        s.commit_calibration(node, token, &self.context, now)
+                            .ok_or(PacketRejection::Cancelled)?,
+                    );
+                } else if s.winner == Some(node) && s.members[&node].closed() {
+                    s.ordinary();
+                }
+            }
             let (lease, canary) = s
                 .admit(node, now, scope.tripped_fallback)
                 .ok_or(PacketRejection::Cancelled)?;
@@ -201,12 +226,15 @@ impl ScoreRoute {
                 shard: shard.clone(),
                 node,
                 incarnation: s.members[&node].incarnation,
+                tenure: s.tenure,
+                calibration,
                 lease: lease.map(|id| (id, s.lease_epoch)),
                 canary,
             });
         }
         let flow = ScoreFlow {
             route: self.clone(),
+            replied: AtomicBool::new(false),
             started: now,
             scopes: std::mem::take(&mut reservations.0),
         };
@@ -238,6 +266,8 @@ pub(super) struct Admitted {
     incarnation: u64,
     pub(super) lease: Option<(u64, u64)>,
     pub(super) canary: Option<u64>,
+    pub(super) tenure: u64,
+    pub(super) calibration: Option<model::Calibration>,
 }
 
 /// Dropping a speculative attempt publishes no business evidence.
@@ -273,7 +303,7 @@ impl SpeculativeScore {
                 return false;
             };
             flow.count_start();
-            flow.replied(at);
+            flow.replied_timed(at, None);
         }
         flow.finish(outcome, setup.is_some(), reply.is_some(), finished);
         true
@@ -285,6 +315,7 @@ pub struct ScoreFlow {
     route: ScoreRoute,
     started: Instant,
     scopes: Vec<Admitted>,
+    replied: AtomicBool,
 }
 impl ScoreFlow {
     fn count_start(&self) {
@@ -322,15 +353,55 @@ impl ScoreFlow {
         self.route.clone()
     }
     pub fn replied(&self, at: Instant) {
-        if self.route.context.target.is_some() {
-            self.each(|s, id, _| s.reply(id, at));
+        self.replied_timed(at, None);
+    }
+    fn live(&self, mut apply: impl FnMut(&mut Score, Uuid, &Admitted)) {
+        self.each(|s, id, a| {
+            if a.lease.is_none() && a.tenure == s.tenure && s.members[&id].closed() {
+                apply(s, id, a);
+            }
+        });
+    }
+    pub fn replied_timed(&self, at: Instant, ttfb: Option<Duration>) {
+        let ctx = &self.route.context;
+        if ctx.target.is_some() && !self.replied.swap(true, Ordering::Relaxed) {
+            self.live(|s, _, a| s.evidence(a, ctx, ttfb, at));
         }
     }
+    pub fn network(&self) -> SelectionNetwork {
+        self.route.context.network
+    }
+    pub fn is_calibration(&self) -> bool {
+        self.scopes.first().is_some_and(|a| a.calibration.is_some())
+    }
     pub fn rate(&self, sample: [Option<u64>; 2], distinct: bool, now: Instant) {
-        self.each(|s, id, _| s.transfer(id, sample, distinct, now));
+        self.live(|s, id, a| match a.calibration {
+            Some(c) if distinct => s.compare_rate(id, c, sample, now),
+            None => s.transfer(id, sample, distinct, now),
+            _ => (),
+        });
     }
     pub fn fresh_dial(&self, rtt: Duration, now: Instant) {
-        self.each(|s, id, _| s.dial(id, rtt, now));
+        self.live(|s, id, a| {
+            if a.calibration.is_none() {
+                s.dial(id, rtt, now);
+            }
+        });
+    }
+    /// A clean TCP FIN after accepted TX, or a DataUdp timeout after an accepted send.
+    pub fn unanswered(mut self, now: Instant) {
+        let tcp = self.route.context.network == SelectionNetwork::Tcp;
+        let outcome = if tcp {
+            ScoreOutcome::Cancelled
+        } else {
+            ScoreOutcome::Timeout
+        };
+        let eligible = tcp || self.route.context.probe_domain == ProbeDomain::DataUdp;
+        self.complete(
+            outcome,
+            eligible && !self.replied.load(Ordering::Relaxed),
+            now,
+        );
     }
     pub fn finish(mut self, outcome: ScoreOutcome, setup: bool, confirmed: bool, now: Instant) {
         use ScoreOutcome::*;
@@ -339,14 +410,21 @@ impl ScoreFlow {
             Timeout | Io(_) | Other if !setup => NodeFailure,
             other => other,
         };
-        self.complete(outcome, now);
+        self.complete(outcome, false, now);
     }
-
-    fn complete(&mut self, outcome: ScoreOutcome, now: Instant) {
+    fn complete(&mut self, outcome: ScoreOutcome, empty: bool, now: Instant) {
         if outcome == ScoreOutcome::Shutdown {
             self.scopes.retain(|s| s.lease.is_some());
         }
-        self.each(|s, _, scope| s.settle(scope, &self.route.context, outcome, self.started, now));
+        self.each(|s, _, scope| {
+            s.settle(
+                scope,
+                &self.route.context,
+                (outcome, empty),
+                self.started,
+                now,
+            )
+        });
         self.scopes.clear();
     }
 }
@@ -355,7 +433,11 @@ impl Drop for ScoreFlow {
     fn drop(&mut self) {
         self.scopes.retain(|scope| scope.lease.is_some());
         if !self.scopes.is_empty() {
-            self.complete(ScoreOutcome::Cancelled, Instant::now().max(self.started));
+            self.complete(
+                ScoreOutcome::Cancelled,
+                false,
+                Instant::now().max(self.started),
+            );
         }
     }
 }

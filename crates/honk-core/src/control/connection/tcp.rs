@@ -128,7 +128,11 @@ fn accepted_transfer(
 ) -> Option<Arc<dyn Fn(u64, u64) + Send + Sync>> {
     let meter = meter?.clone();
     Some(Arc::new(move |upload, download| {
-        meter.transfer(upload, download);
+        if upload == 0 && download == 0 {
+            meter.upstream_eof();
+        } else {
+            meter.transfer(upload, download);
+        }
     }))
 }
 
@@ -1175,6 +1179,11 @@ impl ControlPlaneHandle {
                         health_ipver,
                         effect,
                     );
+                }
+                if runtime_generation.is_shutdown()
+                    && let Some(reporter) = &score_reporter
+                {
+                    reporter.discard();
                 }
                 match relay_result {
                     RelayCompletion::Closed => {

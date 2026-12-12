@@ -743,3 +743,37 @@ async fn splice_transfer_counts_only_accepted_partial_writes_before_error() {
     .await
     .expect("splice partial-write failure did not complete");
 }
+
+#[tokio::test]
+async fn live_splice_marks_only_the_first_upstream_eof() {
+    let _lock = TEST_LOCK.lock().await;
+    let _state = StateGuard::new();
+    for upstream in [true, false] {
+        let (mut client, mut app) = tcp_pair().await;
+        let (proxy, mut peer) = tcp_pair().await;
+        let (mut progress, _) = observed_progress();
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        progress.on_transfer = Some(Arc::new(move |tx, rx| {
+            if (tx, rx) == (0, 0) {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        let addr = client.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            relay_splice(&mut client, proxy, addr, addr, Some(progress)).await
+        });
+        app.write_all(b"x").await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), b'x');
+        let (first, last) = if upstream {
+            (&mut peer, &mut app)
+        } else {
+            (&mut app, &mut peer)
+        };
+        first.shutdown().await.unwrap();
+        assert_eq!(last.read(&mut [0]).await.unwrap(), 0);
+        last.shutdown().await.unwrap();
+        assert_eq!(server.await.unwrap().unwrap().client_to_proxy, 1);
+        assert_eq!(count.load(Ordering::Relaxed), usize::from(upstream));
+    }
+}
