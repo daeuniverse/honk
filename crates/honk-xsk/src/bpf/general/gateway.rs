@@ -23,7 +23,6 @@ const JLE_X: u8 = 0xbd;
 const JLE_K: u8 = 0xb5;
 const CMPXCHG: i32 = 0xf1;
 const XCHG: i32 = 0xe1;
-const MAX_INSNS: usize = 1_000_000;
 const MAX_EXTENSION_HEADERS: usize = 8;
 const MAX_EXTENSION_BYTES: i32 = 256;
 const MAX_PACKET_CURSOR: i32 = 22 + 40 + MAX_EXTENSION_BYTES + 8 + 40 + MAX_EXTENSION_BYTES;
@@ -63,6 +62,17 @@ const QUOTE_AVAILABLE: i16 = -320;
 const CURSOR: i16 = -316;
 const SCRATCH_INPUT: i16 = 8;
 const SCRATCH_OUTPUT: i16 = 136;
+const INPUT_BYTES: u32 = (SCRATCH_OUTPUT - SCRATCH_INPUT) as u32;
+const OUTPUT_BYTES: u32 = (size_of::<[u64; 64]>() - SCRATCH_OUTPUT as usize) as u32;
+const _: () = assert!(
+    INPUT_BYTES == 128
+        && size_of::<honk_ebpf_common::RoutingInput>() == INPUT_BYTES as usize
+        && OUTPUT_BYTES == 376
+        && SCRATCH_INPUT % 8 == 0
+        && SCRATCH_OUTPUT % 8 == 0
+        && SCRATCH_INPUT as usize + INPUT_BYTES as usize <= SCRATCH_OUTPUT as usize
+        && size_of::<honk_ebpf_common::KernelRouteOutput>() <= OUTPUT_BYTES as usize
+);
 const _: () = assert!(
     SCRATCH_OUTPUT as usize
         + GATEWAY_DNS_BITMAP_OFFSET
@@ -263,22 +273,35 @@ impl GatewayBuilder {
     }
     fn finish(
         mut self,
-        routing: &[aya_obj::generated::bpf_insn],
+        routing: &[bpf_insn],
+        shadow: bool,
         calls: impl Iterator<Item = usize>,
     ) -> io::Result<Program> {
-        validate_routing(routing)?;
+        let budget = |message| {
+            let error = invalid_data(message);
+            if shadow {
+                crate::bpf::gateway::dns_load_error("verifier_budget", error)
+            } else {
+                error
+            }
+        };
         let start = self.program.insns.len();
         let count = start
             .checked_add(routing.len())
             .filter(|n| *n <= MAX_INSNS)
-            .ok_or_else(|| invalid_data("gateway instruction count exceeds limit"))?;
+            .ok_or_else(|| budget("gateway instruction count exceeds limit"))?;
+        if start == 0 {
+            return Err(invalid_data("missing gateway wrapper"));
+        }
+        crate::bpf::gateway::validate_routing(routing)?;
         for call in calls {
-            self.program.insns[call].imm = i32::try_from(
-                start
-                    .checked_sub(call + 1)
-                    .ok_or_else(|| invalid_data("invalid gateway routing call"))?,
-            )
-            .map_err(|_| invalid_data("gateway routing call exceeds i32"))?;
+            let insn = self
+                .program
+                .insns
+                .get_mut(call)
+                .filter(|i| **i == Insn::new(CALL, 0, 1, 0, 0))
+                .ok_or_else(|| invalid_data("invalid gateway routing call"))?;
+            insn.imm = (start - call - 1) as i32;
         }
         for instruction in routing {
             self.program.insns.push(Insn::new(
@@ -295,64 +318,18 @@ impl GatewayBuilder {
                 .get(target.0)
                 .and_then(|value| *value)
                 .ok_or_else(|| invalid_data("unresolved gateway branch"))?;
-            let offset = i64::try_from(target)
-                .ok()
-                .zip(i64::try_from(at).ok())
-                .and_then(|(target, at)| i16::try_from(target - at - 1).ok())
-                .ok_or_else(|| invalid_data("gateway branch exceeds i16"))?;
-            self.program.insns[at].off = offset;
+            self.program.insns[at].off = i16::try_from(target as i64 - at as i64 - 1)
+                .map_err(|_| budget("gateway branch exceeds i16"))?;
         }
         self.program.len = count;
+        self.program.dns_shadow = shadow;
+        self.program.routing_subprog = Some(RoutingSubprog {
+            insn_off: start as u32,
+            input_size: INPUT_BYTES,
+            output_size: OUTPUT_BYTES,
+        });
         Ok(self.program)
     }
-}
-
-fn validate_routing(routing: &[aya_obj::generated::bpf_insn]) -> io::Result<()> {
-    if routing.is_empty() || routing.len() > MAX_INSNS {
-        return Err(invalid_data("empty or oversized gateway routing function"));
-    }
-    let mut continuation = vec![false; routing.len()];
-    let mut at = 0;
-    while at < routing.len() {
-        let instruction = &routing[at];
-        if instruction.code == LD_MAP {
-            let next = at + 1;
-            if next >= routing.len() || routing[next].code != 0 || instruction.src_reg() > 2 {
-                return Err(invalid_data("malformed gateway routing immediate"));
-            }
-            if instruction.src_reg() != 0 && instruction.imm < 0 {
-                return Err(invalid_data("invalid gateway routing map FD"));
-            }
-            continuation[next] = true;
-            at += 2;
-        } else {
-            at += 1;
-        }
-    }
-    for (at, instruction) in routing.iter().enumerate() {
-        if continuation[at] {
-            continue;
-        }
-        if instruction.dst_reg() > 10 || instruction.src_reg() > 10 {
-            return Err(invalid_data("invalid gateway routing register"));
-        }
-        if instruction.code == CALL {
-            if instruction.src_reg() != 0 || instruction.off != 0 || instruction.imm != 1 {
-                return Err(invalid_data(
-                    "gateway routing may only call map lookup helpers",
-                ));
-            }
-        } else if matches!(instruction.code & 7, 5 | 6) && instruction.code != EXIT {
-            let target = (at as i64)
-                .checked_add(1)
-                .and_then(|at| at.checked_add(i64::from(instruction.off)))
-                .and_then(|target| usize::try_from(target).ok());
-            if target.is_none_or(|target| target >= routing.len() || continuation[target]) {
-                return Err(invalid_data("gateway routing branch outside function"));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn layer2(
@@ -1111,7 +1088,7 @@ fn routing_call(
     b.emit(OR_K, 1, 0, 0, ROUTING_INPUT_ALLOW_DIRECT_FINALITY as i32);
     b.bind(no_finality);
     b.store(STX_W, 8, SCRATCH_INPUT + 124, 1);
-    // Discard parser history before the shared canonical call, including its saved caller frame.
+    // Discard parser history before calling route(input, output, ready = 0).
     for slot in [
         REMAIN,
         EXT_BYTES,
@@ -1309,37 +1286,26 @@ fn build_ingress(
         b.jump(JNE_K, 0, 0, 0, non_transport);
         b.goto(drop);
     }
-    b.bind(ipv4);
-    parse_ip(
-        &mut b,
-        false,
-        false,
-        ipv4_broadcasts,
-        &ParseTargets {
-            bad,
-            later,
-            done: parsed4,
-            pass: non_transport,
-            drop,
-        },
-    );
-    b.bind(parsed4);
-    b.goto(parsed);
-    b.bind(ipv6);
-    parse_ip(
-        &mut b,
-        false,
-        true,
-        ipv4_broadcasts,
-        &ParseTargets {
-            bad,
-            later,
-            done: parsed6,
-            pass: non_transport,
-            drop,
-        },
-    );
-    b.bind(parsed6);
+    for (label, done, v6) in [(ipv4, parsed4, false), (ipv6, parsed6, true)] {
+        b.bind(label);
+        parse_ip(
+            &mut b,
+            false,
+            v6,
+            ipv4_broadcasts,
+            &ParseTargets {
+                bad,
+                later,
+                done,
+                pass: non_transport,
+                drop,
+            },
+        );
+        b.bind(done);
+        if !v6 {
+            b.goto(parsed);
+        }
+    }
     if auxiliary.is_none() {
         b.load(LDX_B, 0, 10, KEY + 24);
         b.jump(JNE_K, 0, 0, 0xff, parsed);
@@ -1455,34 +1421,22 @@ fn build_ingress(
     b.jump(JEQ_K, 0, 0, 0x40, inner4);
     b.jump(JEQ_K, 0, 0, 0x60, inner6);
     b.goto(quote_unresolved);
-    b.bind(inner4);
-    parse_ip(
-        &mut b,
-        true,
-        false,
-        &[],
-        &ParseTargets {
-            bad: quote_unresolved,
-            later: quote_unresolved,
-            done: quoted,
-            pass: non_transport,
-            drop: quote_unresolved,
-        },
-    );
-    b.bind(inner6);
-    parse_ip(
-        &mut b,
-        true,
-        true,
-        &[],
-        &ParseTargets {
-            bad: quote_unresolved,
-            later: quote_unresolved,
-            done: quoted,
-            pass: non_transport,
-            drop: quote_unresolved,
-        },
-    );
+    for (label, v6) in [(inner4, false), (inner6, true)] {
+        b.bind(label);
+        parse_ip(
+            &mut b,
+            true,
+            v6,
+            &[],
+            &ParseTargets {
+                bad: quote_unresolved,
+                later: quote_unresolved,
+                done: quoted,
+                pass: non_transport,
+                drop: quote_unresolved,
+            },
+        );
+    }
     b.bind(quoted);
     b.store(STX_W, 10, KEY + 44, 5);
     let quoted_transport = b.target();
@@ -1720,20 +1674,73 @@ fn build_ingress(
     b.emit(EXIT, 0, 0, 0, 0);
     b.finish(
         gateway.routing,
+        gateway.shadow_candidate(),
         std::iter::once(routing_call).chain(dns_call),
     )
-    .map_err(|error| {
-        if gateway.dns.is_some() || gateway.dns_candidate {
-            crate::bpf::gateway::dns_load_error("verifier_budget", error)
-        } else {
-            error
-        }
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_gateway_finish_distinguishes_budgets_from_invalid_assembly() {
+        let exit = [bpf_insn {
+            code: EXIT,
+            _bitfield_1: bpf_insn::new_bitfield_1(0, 0),
+            off: 0,
+            imm: 0,
+        }];
+        for shadow in [false, true] {
+            let mut b = GatewayBuilder::new();
+            let call = b.emit(CALL, 0, 1, 0, 0);
+            b.emit(EXIT, 0, 0, 0, 0);
+            let program = b.finish(&exit, shadow, [call].into_iter()).unwrap();
+            assert_eq!(program.insns[call].imm, 1);
+            let route = program.routing_subprog.unwrap();
+            assert_eq!(
+                (route.insn_off, route.input_size, route.output_size),
+                (2, 128, 376)
+            );
+            assert_eq!(program.dns_shadow, shadow);
+            let mut b = GatewayBuilder::new();
+            let label = b.target();
+            b.goto(label);
+            assert!(
+                crate::gateway_dns_load_failure(
+                    &b.finish(&exit, shadow, std::iter::empty()).err().unwrap()
+                )
+                .is_none()
+            );
+            let failure = |builder: GatewayBuilder, calls: &[usize]| {
+                crate::gateway_dns_load_failure(
+                    &builder
+                        .finish(&exit, shadow, calls.iter().copied())
+                        .err()
+                        .unwrap(),
+                )
+            };
+            for (off, call) in [(0, 1), (1, 0)] {
+                let mut b = GatewayBuilder::new();
+                b.emit(CALL, 0, 1, off, 0);
+                assert_eq!(failure(b, &[call]), None);
+            }
+            let mut b = GatewayBuilder::new();
+            b.program.insns.resize(MAX_INSNS, Insn::default());
+            assert_eq!(failure(b, &[]), shadow.then_some("verifier_budget"));
+            let mut b = GatewayBuilder::new();
+            let far = b.target();
+            b.goto(far);
+            b.program.insns.resize(32769, Insn::default());
+            b.bind(far);
+            assert_eq!(
+                crate::gateway_dns_load_failure(
+                    &b.finish(&exit, shadow, std::iter::empty()).err().unwrap()
+                ),
+                shadow.then_some("verifier_budget")
+            );
+        }
+    }
 
     #[test]
     #[cfg(target_endian = "little")]

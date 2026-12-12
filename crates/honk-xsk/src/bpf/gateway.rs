@@ -54,8 +54,12 @@ pub(super) fn map_id(fd: BorrowedFd<'_>) -> io::Result<u32> {
 }
 
 impl GatewayLoad<'_> {
+    pub(super) fn shadow_candidate(&self) -> bool {
+        self.dns.is_some() || self.dns_candidate
+    }
+
     pub(super) fn validate_and_retain(&self) -> io::Result<Vec<OwnedFd>> {
-        let mut retained = self.validate_routing()?;
+        let mut retained = retain_routing(self.routing)?;
         let conntrack = self
             .conntrack
             .ok_or_else(|| invalid_data("physical gateway requires XDP conntrack"))?;
@@ -89,69 +93,74 @@ impl GatewayLoad<'_> {
         }
         Ok(retained)
     }
+}
 
-    pub(super) fn validate_routing(&self) -> io::Result<Vec<OwnedFd>> {
-        if self.routing.is_empty() || self.routing.len() > 1_000_000 {
-            return Err(invalid_data("invalid gateway routing instruction count"));
+pub(super) fn validate_routing(routing: &[bpf_insn]) -> io::Result<()> {
+    if routing.is_empty() || routing.len() > MAX_INSNS {
+        return Err(invalid_data("invalid gateway routing instruction count"));
+    }
+    let mut at = 0;
+    while let Some(i) = routing.get(at) {
+        if i.dst_reg() > 10 || i.src_reg() > 10 {
+            return Err(invalid_data("invalid gateway routing register"));
         }
-        let mut retained = Vec::new();
-        let mut at = 0;
-        let mut map_fds = Vec::new();
-        while at < self.routing.len() {
-            let insn = &self.routing[at];
-            if insn.dst_reg() > 10 || insn.src_reg() > 10 {
-                return Err(invalid_data("invalid gateway BPF register"));
-            }
-            if insn.code == LD_MAP {
-                let Some(high) = self.routing.get(at + 1) else {
-                    return Err(invalid_data("truncated gateway map instruction"));
-                };
-                if insn.src_reg() != 1
-                    || high.code != 0
-                    || high.imm != 0
-                    || high.off != 0
-                    || high.dst_reg() != 0
-                    || high.src_reg() != 0
-                    || insn.imm < 0
-                {
-                    return Err(invalid_data("invalid gateway map FD instruction"));
-                }
-                // SAFETY: the owner remains held by GatewayPolicy until loading completes.
-                let fd = unsafe { BorrowedFd::borrow_raw(insn.imm) };
-                let mut info = MapInfo::default();
-                object_info(fd, &mut info)?;
-                if info.kind != 11
-                    || info.key_size != 20
-                    || info.value_size != size_of::<honk_ebpf_common::DomainRouting>() as u32
-                {
-                    return Err(invalid_data("gateway routing fact map layout mismatch"));
-                }
-                if !map_fds.contains(&insn.imm) {
-                    retained.push(fd.try_clone_to_owned()?);
-                    map_fds.push(insn.imm);
-                }
-                at += 2;
-                continue;
-            }
-            if matches!(insn.code & 7, 5 | 6) && ![CALL, EXIT].contains(&insn.code) {
-                let target = i64::try_from(at)
-                    .map_err(|_| invalid_data("gateway branch overflow"))?
-                    .checked_add(1)
-                    .and_then(|n| n.checked_add(i64::from(insn.off)))
-                    .and_then(|n| usize::try_from(n).ok())
-                    .filter(|n| *n < self.routing.len())
-                    .ok_or_else(|| invalid_data("gateway branch target outside program"))?;
-                if self.routing[target].code == 0 {
-                    return Err(invalid_data("gateway branch targets map immediate"));
-                }
-            }
-            if insn.code == CALL && (insn.src_reg() != 0 || insn.imm != 1) {
-                return Err(invalid_data("unexpected gateway routing call"));
+        if i.code == LD_MAP {
+            if routing.get(at + 1).is_none_or(|high| high.code != 0)
+                || i.src_reg() > 2
+                || (i.src_reg() != 0 && i.imm < 0)
+            {
+                return Err(invalid_data("invalid gateway routing immediate"));
             }
             at += 1;
+        } else if i.code == CALL {
+            if i.src_reg() != 0 || i.off != 0 || i.imm != 1 {
+                return Err(invalid_data(
+                    "gateway routing may only call map lookup helpers",
+                ));
+            }
+        } else if matches!(i.code & 7, 5 | 6) && i.code != EXIT {
+            let target = (at + 1)
+                .checked_add_signed(isize::from(i.off))
+                .and_then(|t| routing.get(t));
+            if target.is_none_or(|i| i.code == 0) {
+                return Err(invalid_data("invalid gateway branch target"));
+            }
         }
-        Ok(retained)
+        at += 1;
     }
+    Ok(())
+}
+
+pub(super) fn retain_routing(routing: &[bpf_insn]) -> io::Result<Vec<OwnedFd>> {
+    validate_routing(routing)?;
+    let mut retained = Vec::new();
+    let mut map_fds = Vec::new();
+    for pair in routing.windows(2).filter(|p| p[0].code == LD_MAP) {
+        let (insn, high) = (&pair[0], &pair[1]);
+        if insn.src_reg() != 1
+            || high.imm != 0
+            || high.off != 0
+            || high.dst_reg() != 0
+            || high.src_reg() != 0
+        {
+            return Err(invalid_data("invalid gateway map FD instruction"));
+        }
+        // SAFETY: the owner remains held by GatewayPolicy until loading completes.
+        let fd = unsafe { BorrowedFd::borrow_raw(insn.imm) };
+        let mut info = MapInfo::default();
+        object_info(fd, &mut info)?;
+        if info.kind != 11
+            || info.key_size != 20
+            || info.value_size != size_of::<honk_ebpf_common::DomainRouting>() as u32
+        {
+            return Err(invalid_data("gateway routing fact map layout mismatch"));
+        }
+        if !map_fds.contains(&insn.imm) {
+            retained.push(fd.try_clone_to_owned()?);
+            map_fds.push(insn.imm);
+        }
+    }
+    Ok(retained)
 }
 
 #[derive(Debug)]

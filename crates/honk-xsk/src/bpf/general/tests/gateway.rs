@@ -875,6 +875,7 @@ fn load_dns_fixture(
 ) -> Programs {
     // A reachable domain condition in both calls. The last bitmap word catches partial copies.
     let routing = [
+        instruction(JEQ_K, 2, 0, 3, 0),
         instruction(JNE_K, 3, 0, 2, GATEWAY_DNS_READY),
         instruction(LDX_W, 0, 2, GATEWAY_DNS_BITMAP_OFFSET as i16 + 28, 0),
         instruction(JA, 0, 0, 1, 0),

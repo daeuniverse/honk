@@ -23,13 +23,25 @@ const DIAL_MODES: [DialMode; 4] = [
 ];
 
 fn load(memory: &[u8], address: usize, width: usize) -> u64 {
-    let mut bytes = [0; 8];
-    bytes[..width].copy_from_slice(&memory[address..address + width]);
-    u64::from_le_bytes(bytes)
+    let bytes = &memory[address..address + width];
+    match width {
+        1 => bytes[0].into(),
+        2 => u16::from_ne_bytes(bytes.try_into().unwrap()).into(),
+        4 => u32::from_ne_bytes(bytes.try_into().unwrap()).into(),
+        8 => u64::from_ne_bytes(bytes.try_into().unwrap()),
+        _ => unreachable!(),
+    }
 }
 
 fn store(memory: &mut [u8], address: usize, value: u64, width: usize) {
-    memory[address..address + width].copy_from_slice(&value.to_le_bytes()[..width]);
+    let bytes = &mut memory[address..address + width];
+    match width {
+        1 => bytes[0] = value as u8,
+        2 => bytes.copy_from_slice(&(value as u16).to_ne_bytes()),
+        4 => bytes.copy_from_slice(&(value as u32).to_ne_bytes()),
+        8 => bytes.copy_from_slice(&value.to_ne_bytes()),
+        _ => unreachable!(),
+    }
 }
 
 fn store_bitmap(memory: &mut [u8], address: usize, bitmap: DomainRouting) {
@@ -120,12 +132,6 @@ fn execute_with_pointers(
         let (code, dst, src, off, imm) = fields(&insns[pc]);
         let (dst, src) = (dst as usize, src as usize);
         let immediate = imm as i64 as u64;
-        let width = match code & 0x18 {
-            BPF_B => 1,
-            BPF_W => 4,
-            BPF_DW => 8,
-            _ => panic!("unsupported width in opcode {code:#x}"),
-        };
         let mut next = pc + 1;
         match code & 7 {
             BPF_LD => {
@@ -134,25 +140,32 @@ fn execute_with_pointers(
                 registers[dst] = imm as u32 as u64;
                 next += 1;
             }
-            BPF_LDX => {
-                let address = registers[src].wrapping_add_signed(off.into()) as usize;
-                registers[dst] = load(&memory, address, width);
-            }
-            BPF_ST | BPF_STX => {
-                let address = registers[dst].wrapping_add_signed(off.into()) as usize;
-                if gateway {
-                    assert!(
-                        (OUTPUT..OUTPUT + std::mem::size_of::<KernelRouteOutput>())
-                            .contains(&address)
-                    );
-                    assert!(address + width <= OUTPUT + std::mem::size_of::<KernelRouteOutput>());
-                }
-                let value = if code & 7 == BPF_ST {
-                    immediate
-                } else {
-                    registers[src]
+            BPF_LDX | BPF_ST | BPF_STX => {
+                let width = match code & 0x18 {
+                    BPF_B => 1,
+                    BPF_H => 2,
+                    BPF_W => 4,
+                    BPF_DW => 8,
+                    _ => unreachable!(),
                 };
-                store(&mut memory, address, value, width);
+                if code & 7 == BPF_LDX {
+                    let address = registers[src].wrapping_add_signed(off.into()) as usize;
+                    registers[dst] = load(&memory, address, width);
+                } else {
+                    let address = registers[dst].wrapping_add_signed(off.into()) as usize;
+                    if gateway {
+                        assert!(
+                            (OUTPUT..OUTPUT + size_of::<KernelRouteOutput>()).contains(&address)
+                        );
+                        assert!(address + width <= OUTPUT + size_of::<KernelRouteOutput>());
+                    }
+                    let value = if code & 7 == BPF_ST {
+                        immediate
+                    } else {
+                        registers[src]
+                    };
+                    store(&mut memory, address, value, width);
+                }
             }
             BPF_ALU64 => {
                 let value = if code & BPF_X != 0 {
@@ -166,6 +179,12 @@ fn execute_with_pointers(
                     BPF_AND => registers[dst] &= value,
                     BPF_OR => registers[dst] |= value,
                     _ => panic!("unsupported ALU opcode {code:#x}"),
+                }
+            }
+            BPF_JMP32 => {
+                assert_eq!(code, BPF_JMP32 | BPF_JNE | BPF_K);
+                if registers[dst] as u32 != imm as u32 {
+                    next = (pc as isize + 1 + off as isize) as usize;
                 }
             }
             BPF_JMP => match code & 0xf0 {
@@ -214,6 +233,7 @@ fn execute_with_pointers(
                         BPF_JA => true,
                         BPF_JEQ => registers[dst] == immediate,
                         BPF_JNE => registers[dst] != immediate,
+                        BPF_JLT => registers[dst] < immediate,
                         BPF_JGE => registers[dst] >= immediate,
                         BPF_JGT => registers[dst] > immediate,
                         BPF_JSET => registers[dst] & immediate != 0,
@@ -1036,4 +1056,154 @@ fn host_gateway_process_can_exclude_an_unresolved_domain_before_dns() {
             }
         }
     }
+}
+
+fn pname_program(names: &[&[u8]], fast: bool) -> Vec<bpf_insn> {
+    let mut asm = Assembler::new();
+    let hit = asm.label();
+    let miss = asm.label();
+    asm.mov_reg(R6, R1).unwrap();
+    let names: Vec<_> = names.iter().map(|s| s.to_vec()).collect();
+    emit_process_names(&mut asm, &names, hit, miss, fast).unwrap();
+    for (label, value) in [(hit, 1), (miss, 0)] {
+        asm.bind(label);
+        asm.mov_imm(R0, value).unwrap();
+        asm.exit().unwrap();
+    }
+    asm.finish().unwrap().insns
+}
+
+#[test]
+fn pname_short_inputs_jump_to_the_next_name() {
+    let names: [&[u8]; 3] = [b"xy", b"alpha", b"z"];
+    for fast in [false, true] {
+        let insns = pname_program(&names, fast);
+        let starts: Vec<_> = insns
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| fields(i) == (BPF_LDX | BPF_MEM | BPF_W, R4, R6, INPUT_PNAME_LEN, 0))
+            .map(|(pc, _)| pc)
+            .collect();
+        assert_eq!(starts.len(), names.len());
+        let miss = insns.len() - 2;
+        assert_eq!(
+            fields(&insns[miss]),
+            (BPF_ALU64 | BPF_MOV | BPF_K, R0, 0, 0, 0)
+        );
+        for (i, &start) in starts.iter().enumerate() {
+            let target = starts.get(i + 1).copied().unwrap_or(miss);
+            let jumps: Vec<_> = (start + 1..target)
+                .filter(|&pc| {
+                    insns[pc].code as u32 == BPF_JMP | BPF_JLT | BPF_K && insns[pc].dst_reg() == R4
+                })
+                .collect();
+            assert_eq!(
+                jumps.len(),
+                ROUTING_PROCESS_MAX_LEN + 1 - names[i].len(),
+                "missing short-input exits"
+            );
+            for (offset, pc) in jumps.into_iter().enumerate() {
+                assert_eq!(insns[pc].imm as usize, offset + names[i].len());
+                assert_eq!(jump_target(&insns, pc), target);
+            }
+        }
+    }
+}
+
+#[test]
+fn pname_chunked_substrings_match_bytes() {
+    let plan = RoutingPushPlan::compile(&router("fallback: direct"), &ids(), DialMode::Ip).unwrap();
+    let check = |insns: &[bpf_insn], bytes: &[u8], len: usize, expected: bool| {
+        let mut input = RoutingInput {
+            pname_len: len as u32,
+            ..Default::default()
+        };
+        input.pname[..bytes.len()].copy_from_slice(bytes);
+        assert_eq!(
+            execute(insns, &plan, &input, None, true).0,
+            i64::from(expected),
+            "pname={bytes:?} len={len}"
+        );
+    };
+    let ascii = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV";
+    for fast in [true, false] {
+        let empty = pname_program(&[b""], fast);
+        check(&empty, b"", 0, false);
+        check(&empty, b"x", 1, true);
+        for needle in [1, 2, 3, 4, 5, 6, 7, 8, 15, 48]
+            .map(|n| &ascii[..n])
+            .into_iter()
+            .chain(["éé".as_bytes(), "xééyzé".as_bytes()])
+        {
+            let insns = pname_program(&[b"never", needle], fast);
+            let last = ROUTING_PROCESS_MAX_LEN - needle.len();
+            for offset in [0, last / 2, last] {
+                let mut buf = [b'_'; ROUTING_PROCESS_MAX_LEN];
+                buf[offset..offset + needle.len()].copy_from_slice(needle);
+                let end = offset + needle.len();
+                check(&insns, &buf, end, true);
+                check(&insns, &buf, end - 1, false);
+            }
+            check(&insns, b"never", 5, true);
+        }
+    }
+}
+
+#[test]
+fn pname_strict_loads_stay_naturally_aligned() {
+    let fast = pname_program(&[b"abcdefg"], true);
+    let first_words: Vec<_> = fast
+        .iter()
+        .filter(|i| i.dst_reg() == R5 && i.code as u32 == BPF_LDX | BPF_W | BPF_MEM)
+        .map(|i| i.off)
+        .take(2)
+        .collect();
+    assert_eq!(first_words, [INPUT_PNAME, INPUT_PNAME + 3]);
+    let insns = pname_program(&[b"abcdefg"], false);
+    let mut widths = Vec::new();
+    let mut end = 0;
+    for i in &insns {
+        if i.code as u32 == BPF_JMP | BPF_JLT | BPF_K {
+            end = INPUT_PNAME + i.imm as i16 - 7;
+        }
+        if i.dst_reg() != R5 || i.code as u32 & 7 != BPF_LDX {
+            continue;
+        }
+        let width = match i.code as u32 & 0x18 {
+            BPF_W => 4,
+            BPF_H => 2,
+            BPF_B => 1,
+            _ => panic!("unexpected pname width"),
+        };
+        assert_eq!(i.off % width, 0, "unaligned strict pname load");
+        assert_eq!(i.off, end, "overlapping strict pname load");
+        end += width;
+        widths.push(width);
+    }
+    for width in [1, 2, 4] {
+        assert!(widths.contains(&width));
+    }
+}
+
+#[test]
+fn dns_ready_argument_cannot_claim_lazy_address_facts() {
+    let plan = RoutingPushPlan::compile(
+        &router("dip(198.51.100.9/32) -> block\ndomain(lab.test) -> block\nfallback: direct(must)"),
+        &ids(),
+        DialMode::Ip,
+    )
+    .unwrap();
+    let mut program = emit_gateway_routing_program(&plan, FDS, true, true).unwrap();
+    let mut prefix = Assembler::new();
+    prefix.mov_imm(R3, GATEWAY_DNS_READY | 7).unwrap();
+    program.insns.splice(0..0, prefix.insns);
+    let (decision, _, calls) = execute(
+        &program.insns,
+        &plan,
+        &input(&sample(), true),
+        Some(DomainRouting::default()),
+        true,
+    );
+    assert_eq!(decision, 0);
+    assert!(calls.contains(&FDS.destination_v4));
 }

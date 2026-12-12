@@ -7,9 +7,9 @@
 use super::{KernelAction, KernelCondition, KernelPredicate, KernelTraceLayout, RoutingPushPlan};
 use anyhow::{Context, ensure};
 use aya_obj::generated::{
-    BPF_ALU64, BPF_AND, BPF_B, BPF_CALL, BPF_DW, BPF_EXIT, BPF_IMM, BPF_JA, BPF_JEQ, BPF_JGE,
-    BPF_JGT, BPF_JMP, BPF_JNE, BPF_JSET, BPF_K, BPF_LD, BPF_LDX, BPF_MEM, BPF_MOV, BPF_OR, BPF_ST,
-    BPF_STX, BPF_W, BPF_X, bpf_insn,
+    BPF_ALU64, BPF_AND, BPF_B, BPF_CALL, BPF_DW, BPF_EXIT, BPF_H, BPF_IMM, BPF_JA, BPF_JEQ,
+    BPF_JGE, BPF_JGT, BPF_JLT, BPF_JMP, BPF_JMP32, BPF_JNE, BPF_JSET, BPF_K, BPF_LD, BPF_LDX,
+    BPF_MEM, BPF_MOV, BPF_OR, BPF_ST, BPF_STX, BPF_W, BPF_X, bpf_insn,
 };
 use honk_ebpf_common::xdp_gateway::{
     GATEWAY_DNS_BITMAP_OFFSET, GATEWAY_DNS_READY, GATEWAY_ROUTE_NEED_DNS,
@@ -202,15 +202,18 @@ impl Assembler {
     }
 
     fn jump(&mut self, op: u32, dst: u8, imm: i32, target: Label) -> anyhow::Result<()> {
-        let index = self.emit(BPF_JMP | op | BPF_K, dst, 0, 0, imm)?;
+        self.branch(BPF_JMP | op | BPF_K, dst, imm, target)
+    }
+    fn jump32(&mut self, op: u32, dst: u8, imm: i32, target: Label) -> anyhow::Result<()> {
+        self.branch(BPF_JMP32 | op | BPF_K, dst, imm, target)
+    }
+    fn branch(&mut self, code: u32, dst: u8, imm: i32, target: Label) -> anyhow::Result<()> {
+        let index = self.emit(code, dst, 0, 0, imm)?;
         self.fixups.push((index, target));
         Ok(())
     }
-
     fn ja(&mut self, target: Label) -> anyhow::Result<()> {
-        let index = self.emit(BPF_JMP | BPF_JA, 0, 0, 0, 0)?;
-        self.fixups.push((index, target));
-        Ok(())
+        self.jump(BPF_JA, 0, 0, target)
     }
 
     fn finish(mut self) -> anyhow::Result<RoutingBytecode> {
@@ -254,6 +257,14 @@ impl Assembler {
         self.emit(BPF_ALU64 | BPF_OR | BPF_K, dst, 0, 0, imm)?;
         Ok(())
     }
+    fn or_reg(&mut self, dst: u8, src: u8) -> anyhow::Result<()> {
+        self.emit(BPF_ALU64 | BPF_OR | BPF_X, dst, src, 0, 0)?;
+        Ok(())
+    }
+    fn ldx_h(&mut self, dst: u8, src: u8, off: i16) -> anyhow::Result<()> {
+        self.emit(BPF_LDX | BPF_H | BPF_MEM, dst, src, off, 0)?;
+        Ok(())
+    }
     fn ldx_w(&mut self, dst: u8, src: u8, off: i16) -> anyhow::Result<()> {
         self.emit(BPF_LDX | BPF_W | BPF_MEM, dst, src, off, 0)?;
         Ok(())
@@ -294,7 +305,7 @@ impl Assembler {
 /// that the emitter merely emitted a lookup somewhere.
 /// Gateway DNS shadow reserves bit 3 for its caller-provided domain bitmap.
 ///
-/// Outside gateway DNS shadow, the verifier must not see an initial constant:
+/// The verifier must not see a constant in the low three bits:
 /// with `mov 0` it is one precise value per resolution history, states
 /// with different values cannot subsume each other, and every later
 /// process-name chain is walked once per value: the #280 policy cost
@@ -463,11 +474,11 @@ fn emit_routing_program_inner(
         (!plan.has_domain_rules || plan.features & ROUTING_FEATURE_DOMAIN_REROUTE == 0) as i32,
     )?;
     asm.st_imm(R7, RULE_ID, u32::MAX as i32)?;
+    asm.ldx_w(READY, R7, MARK)?;
     if dns_shadow {
-        // The trusted call sites pass constants so the verifier can prune the DNS branches.
-        asm.mov_reg(READY, R3)?;
-    } else {
-        asm.ldx_w(READY, R7, MARK)?;
+        asm.and_imm(READY, 7)?;
+        asm.and_imm(R3, GATEWAY_DNS_READY)?;
+        asm.or_reg(READY, R3)?;
     }
     for kind in [FactKind::Destination, FactKind::Source, FactKind::Mac] {
         for word in 0..FACT_BYTES / 8 {
@@ -711,34 +722,17 @@ fn validate_plan(plan: &RoutingPushPlan) -> anyhow::Result<()> {
             }
         }
     }
-    ensure!(
-        plan.facts
-            .destination_v4
-            .iter()
-            .all(|(key, _)| key.prefix_len <= 32),
-        "invalid destination IPv4 prefix"
-    );
-    ensure!(
-        plan.facts
-            .source_v4
-            .iter()
-            .all(|(key, _)| key.prefix_len <= 32),
-        "invalid source IPv4 prefix"
-    );
-    ensure!(
-        plan.facts
-            .destination_v6
-            .iter()
-            .all(|(key, _)| key.prefix_len <= 128),
-        "invalid destination IPv6 prefix"
-    );
-    ensure!(
-        plan.facts
-            .source_v6
-            .iter()
-            .all(|(key, _)| key.prefix_len <= 128),
-        "invalid source IPv6 prefix"
-    );
+    for (entries, bits, label) in [
+        (&plan.facts.destination_v4, 32, "destination IPv4"),
+        (&plan.facts.source_v4, 32, "source IPv4"),
+        (&plan.facts.destination_v6, 128, "destination IPv6"),
+        (&plan.facts.source_v6, 128, "source IPv6"),
+    ] {
+        ensure!(
+            entries.iter().all(|(key, _)| key.prefix_len <= bits),
+            "invalid {label} prefix"
+        );
+    }
     ensure!(
         plan.facts.mac.iter().all(|(key, _)| key.prefix_len == 128),
         "invalid MAC prefix"
@@ -896,7 +890,7 @@ fn emit_predicate(
             asm.ja(on_false)?;
         }
         KernelPredicate::ProcessName(names) => {
-            emit_process_names(asm, names, on_true, on_false)?;
+            emit_process_names(asm, names, on_true, on_false, UNALIGNED_FAST)?;
         }
     }
     Ok(())
@@ -942,42 +936,80 @@ fn emit_port_ranges(
     Ok(())
 }
 
+const UNALIGNED_FAST: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+
 fn emit_process_names(
     asm: &mut Assembler,
     names: &[Vec<u8>],
     on_true: Label,
     on_false: Label,
+    unaligned_fast: bool,
 ) -> anyhow::Result<()> {
-    for bytes in names {
-        let next_name = asm.label();
+    for (index, bytes) in names.iter().enumerate() {
+        // Kill R4 at every name boundary so short-input edges can merge.
         asm.ldx_w(R4, R6, INPUT_PNAME_LEN)?;
         if bytes.is_empty() {
             asm.jump(BPF_JNE, R4, 0, on_true)?;
             continue;
         }
-        let long = asm.label();
-        asm.jump(BPF_JGE, R4, bytes.len() as i32, long)?;
-        asm.ja(next_name)?;
-        asm.bind(long);
-        // Input pname is bounded to ROUTING_PROCESS_MAX_LEN bytes. Each
-        // candidate offset is checked against pname_len before reading, so
-        // missing bytes never become ordinary zeroes.
-        for offset in 0..=(ROUTING_PROCESS_MAX_LEN.saturating_sub(bytes.len())) {
+        let next_name = (index + 1 < names.len()).then(|| asm.label());
+        for offset in 0..=ROUTING_PROCESS_MAX_LEN - bytes.len() {
             let next = asm.label();
-            let enough = asm.label();
-            asm.jump(BPF_JGE, R4, (offset + bytes.len()) as i32, enough)?;
-            asm.ja(next)?;
-            asm.bind(enough);
-            for (byte_index, byte) in bytes.iter().enumerate() {
-                asm.ldx_b(R5, R6, INPUT_PNAME + offset as i16 + byte_index as i16)?;
-                asm.jump(BPF_JNE, R5, *byte as i32, next)?;
-            }
+            asm.jump(
+                BPF_JLT,
+                R4,
+                (offset + bytes.len()) as i32,
+                next_name.unwrap_or(on_false),
+            )?;
+            emit_process_name_chunks(
+                asm,
+                INPUT_PNAME + offset as i16,
+                bytes,
+                next,
+                unaligned_fast,
+            )?;
             asm.ja(on_true)?;
             asm.bind(next);
         }
-        asm.bind(next_name);
+        if let Some(next_name) = next_name {
+            asm.bind(next_name);
+        }
     }
-    asm.ja(on_false)?;
+    asm.ja(on_false)
+}
+
+fn emit_process_name_chunks(
+    asm: &mut Assembler,
+    base: i16,
+    bytes: &[u8],
+    next: Label,
+    unaligned_fast: bool,
+) -> anyhow::Result<()> {
+    let mut i = 0;
+    while i < bytes.len() {
+        // An overlapping last word stays within the needle and replaces two comparisons.
+        if unaligned_fast && i != 0 && bytes.len() - i == 3 {
+            i -= 1;
+        }
+        let off = base + i as i16;
+        match bytes[i..] {
+            [a, b, c, d, ..] if unaligned_fast || off % 4 == 0 => {
+                asm.ldx_w(R5, R6, off)?;
+                asm.jump32(BPF_JNE, R5, i32::from_ne_bytes([a, b, c, d]), next)?;
+                i += 4;
+            }
+            [a, b, ..] if unaligned_fast || off % 2 == 0 => {
+                asm.ldx_h(R5, R6, off)?;
+                asm.jump(BPF_JNE, R5, u16::from_ne_bytes([a, b]).into(), next)?;
+                i += 2;
+            }
+            _ => {
+                asm.ldx_b(R5, R6, off)?;
+                asm.jump(BPF_JNE, R5, bytes[i].into(), next)?;
+                i += 1;
+            }
+        }
+    }
     Ok(())
 }
 

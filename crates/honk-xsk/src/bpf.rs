@@ -6,7 +6,10 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aya_obj::btf::{Btf, BtfKind};
+use aya_obj::{
+    btf::{Btf, BtfKind},
+    generated::bpf_insn,
+};
 
 use crate::{Capture, Protocol};
 mod attachment;
@@ -57,6 +60,8 @@ const BPF_MAP_UPDATE_ELEM: u32 = 2;
 const BPF_MAP_DELETE_ELEM: u32 = 3;
 const BPF_PROG_LOAD: u32 = 5;
 const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
+const BPF_BTF_LOAD: u32 = 18;
+const MAX_INSNS: usize = 1_000_000;
 const BPF_LINK_CREATE: u32 = 28;
 const BPF_LINK_UPDATE: u32 = 29;
 const BPF_PROG_TYPE_XDP: u32 = 6;
@@ -119,6 +124,44 @@ struct ProgLoadAttr {
     attach_prog_fd: u32,
     core_relo_cnt: u32,
     fd_array: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct BtfLoadAttr {
+    btf: u64,
+    btf_log_buf: u64,
+    btf_size: u32,
+    btf_log_size: u32,
+    btf_log_level: u32,
+    btf_log_true_size: u32,
+}
+
+#[repr(C)]
+struct FuncInfo {
+    insn_off: u32,
+    type_id: u32,
+}
+
+struct RoutingSubprog {
+    insn_off: u32,
+    input_size: u32,
+    output_size: u32,
+}
+
+impl RoutingSubprog {
+    fn func_info(&self) -> [FuncInfo; 2] {
+        [
+            FuncInfo {
+                insn_off: 0,
+                type_id: 12,
+            },
+            FuncInfo {
+                insn_off: self.insn_off,
+                type_id: 14,
+            },
+        ]
+    }
 }
 
 #[repr(C)]
@@ -240,27 +283,14 @@ impl Programs {
         ipv4_broadcasts: &[Ipv4Addr],
         gateway: gateway::GatewayLoad<'_>,
     ) -> io::Result<Self> {
-        validate_queues(queues)?;
-        if !capture.authority.is_valid()
-            || capture.bypass_mark == 0
-            || capture.bypass_mark & honk_ebpf_common::CLASSIFIED_MARK != 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid gateway capture authority",
-            ));
-        }
+        validate_capture(capture, queues)?;
         let config = std::sync::Arc::new(GatewayProgramConfig {
             capture: capture.clone(),
             ipv4_broadcasts: ipv4_broadcasts.to_vec(),
         });
         Self::load_gateway_with_maps(
             config,
-            Arc::new(ProgramQueueMaps {
-                counters: create_map(2, 8, queues + 4, b"honk_xdp_count")?,
-                xsks: create_map(17, 4, queues, b"honk_xdp_xsks")?,
-                queues,
-            }),
+            ProgramQueueMaps::new(queues, b"honk_xdp_count", b"honk_xdp_xsks")?,
             gateway,
         )
     }
@@ -284,21 +314,8 @@ impl Programs {
     ) -> io::Result<Self> {
         let retained = gateway.validate_and_retain()?;
         let capture = &config.capture;
-        let vlan_kfunc = if capture.vlan_metadata {
-            Some(
-                Btf::from_sys_fs()
-                    .and_then(|btf| {
-                        btf.id_by_type_name_kind("bpf_xdp_metadata_rx_vlan_tag", BtfKind::Func)
-                    })
-                    .map_err(|error| {
-                        io::Error::new(io::ErrorKind::Unsupported, error.to_string())
-                    })?,
-            )
-        } else {
-            None
-        };
-        let mut log = vec![0; 1 << 20];
-        let mut build = |data| -> io::Result<(OwnedFd, u32)> {
+        let vlan_kfunc = vlan_kfunc(capture)?;
+        Self::load_pair(&queue_maps, Some(&config), retained, |data, log| {
             let mut program = general::build_gateway(
                 capture,
                 &config.ipv4_broadcasts,
@@ -314,7 +331,6 @@ impl Programs {
                 .and_then(|ct| ct.btf.as_ref())
                 .map(OwnedFd::try_clone)
                 .transpose()?;
-            program.dns_shadow = gateway.dns.is_some() || gateway.dns_candidate;
             let (fd, id) = load_program(
                 &program,
                 if data {
@@ -322,38 +338,40 @@ impl Programs {
                 } else {
                     b"honk_gw_boot"
                 },
-                &mut log,
+                log,
             )?;
             if let Some(dns) = gateway.dns {
                 dns.validate_program(fd.as_fd(), id)?;
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    let text = std::ffi::CStr::from_bytes_until_nul(&log)
-                        .ok()
-                        .and_then(|s| s.to_str().ok());
-                    if let Some(stats) = text
-                        .and_then(|s| s.lines().rev().find(|line| line.starts_with("processed ")))
-                    {
-                        tracing::debug!(
-                            program_id = id,
-                            data,
-                            stats,
-                            "gateway DNS shadow verifier"
-                        );
-                    }
+                if tracing::enabled!(tracing::Level::DEBUG)
+                    && let Some(stats) = log_text(log)
+                        .lines()
+                        .rev()
+                        .find(|line| line.starts_with("processed "))
+                {
+                    tracing::debug!(program_id = id, data, stats, "gateway DNS shadow verifier");
                 }
             }
             Ok((fd, id))
-        };
-        let (discover, discover_id) = build(false)?;
-        let (data, data_id) = build(true)?;
+        })
+    }
+
+    fn load_pair(
+        queue_maps: &Arc<ProgramQueueMaps>,
+        config: Option<&Arc<GatewayProgramConfig>>,
+        retained: Vec<OwnedFd>,
+        mut load: impl FnMut(bool, &mut [u8]) -> io::Result<(OwnedFd, u32)>,
+    ) -> io::Result<Self> {
+        let mut log = vec![0; 1 << 20];
+        let (discover, discover_id) = load(false, &mut log)?;
+        let (data, data_id) = load(true, &mut log)?;
         Ok(Self {
-            queue_maps,
+            queue_maps: Arc::clone(queue_maps),
             discover,
             data,
             discover_id,
             data_id,
             _gateway_fds: retained,
-            gateway_config: Some(config),
+            gateway_config: config.cloned(),
         })
     }
 
@@ -362,73 +380,28 @@ impl Programs {
         queues: u32,
         ipv4_broadcasts: &[Ipv4Addr],
     ) -> io::Result<Self> {
-        validate_queues(queues)?;
-        if !capture.authority.is_valid()
-            || capture.bypass_mark == 0
-            || capture.bypass_mark & honk_ebpf_common::CLASSIFIED_MARK != 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid XDP capture authority or bypass mark",
-            ));
-        }
-        let counters = create_map(2, 8, queues + 4, b"honk_xdp_count")?;
-        let xsks = create_map(17, 4, queues, b"honk_xdp_xsks")?;
-        let mut log = vec![0; 1 << 20];
-        let vlan_kfunc = if capture.vlan_metadata {
-            Some(
-                Btf::from_sys_fs()
-                    .and_then(|btf| {
-                        btf.id_by_type_name_kind("bpf_xdp_metadata_rx_vlan_tag", BtfKind::Func)
-                    })
-                    .map_err(|error| {
-                        io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            format!("RX VLAN kfunc BTF: {error}"),
-                        )
-                    })?,
+        validate_capture(capture, queues)?;
+        let maps = ProgramQueueMaps::new(queues, b"honk_xdp_count", b"honk_xdp_xsks")?;
+        let vlan_kfunc = vlan_kfunc(capture)?;
+        Self::load_pair(&maps, None, Vec::new(), |data, log| {
+            let program = general::build(
+                capture,
+                ipv4_broadcasts,
+                queues,
+                maps.counters.as_raw_fd(),
+                maps.xsks.as_raw_fd(),
+                data,
+                vlan_kfunc,
+            )?;
+            load_program(
+                &program,
+                if data {
+                    b"honk_xdp_data"
+                } else {
+                    b"honk_xdp_guard"
+                },
+                log,
             )
-        } else {
-            None
-        };
-        let (discover, discover_id) = load_program(
-            &general::build(
-                capture,
-                ipv4_broadcasts,
-                queues,
-                counters.as_raw_fd(),
-                xsks.as_raw_fd(),
-                false,
-                vlan_kfunc,
-            )?,
-            b"honk_xdp_guard",
-            &mut log,
-        )?;
-        let (data, data_id) = load_program(
-            &general::build(
-                capture,
-                ipv4_broadcasts,
-                queues,
-                counters.as_raw_fd(),
-                xsks.as_raw_fd(),
-                true,
-                vlan_kfunc,
-            )?,
-            b"honk_xdp_data",
-            &mut log,
-        )?;
-        Ok(Self {
-            queue_maps: Arc::new(ProgramQueueMaps {
-                counters,
-                xsks,
-                queues,
-            }),
-            discover,
-            data,
-            discover_id,
-            data_id,
-            _gateway_fds: Vec::new(),
-            gateway_config: None,
         })
     }
 }
@@ -444,43 +417,24 @@ pub struct CaptureCounters {
 impl Programs {
     pub fn load(capture: &Capture, queues: u32) -> io::Result<Self> {
         validate_queues(queues)?;
-        let counters = create_map(2, 8, queues + 4, b"honk_x0_count")?;
-        let xsks = create_map(17, 4, queues, b"honk_x0_xsks")?;
-        let mut log = vec![0; 1 << 20];
-        let (discover, discover_id) = load_program(
-            &build_program(
+        let maps = ProgramQueueMaps::new(queues, b"honk_x0_count", b"honk_x0_xsks")?;
+        Self::load_pair(&maps, None, Vec::new(), |data, log| {
+            let program = build_program(
                 capture,
                 queues,
-                counters.as_raw_fd(),
-                xsks.as_raw_fd(),
-                false,
-            )?,
-            b"honk_x0_disc",
-            &mut log,
-        )?;
-        let (data, data_id) = load_program(
-            &build_program(
-                capture,
-                queues,
-                counters.as_raw_fd(),
-                xsks.as_raw_fd(),
-                true,
-            )?,
-            b"honk_x0_data",
-            &mut log,
-        )?;
-        Ok(Self {
-            queue_maps: Arc::new(ProgramQueueMaps {
-                counters,
-                xsks,
-                queues,
-            }),
-            discover,
-            data,
-            discover_id,
-            data_id,
-            _gateway_fds: Vec::new(),
-            gateway_config: None,
+                maps.counters.as_raw_fd(),
+                maps.xsks.as_raw_fd(),
+                data,
+            )?;
+            load_program(
+                &program,
+                if data {
+                    b"honk_x0_data"
+                } else {
+                    b"honk_x0_disc"
+                },
+                log,
+            )
         })
     }
 
@@ -518,6 +472,13 @@ impl Programs {
 }
 
 impl ProgramQueueMaps {
+    fn new(queues: u32, counter: &[u8], xsk: &[u8]) -> io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            counters: create_map(2, 8, queues + 4, counter)?,
+            xsks: create_map(17, 4, queues, xsk)?,
+            queues,
+        }))
+    }
     fn counters(&self) -> io::Result<CaptureCounters> {
         let mut per_queue = Vec::with_capacity(self.queues as usize);
         for queue in 0..self.queues {
@@ -580,6 +541,35 @@ impl ProgramQueueMaps {
     }
 }
 
+fn validate_capture(capture: &crate::GeneralCapture, queues: u32) -> io::Result<()> {
+    validate_queues(queues)?;
+    if !capture.authority.is_valid()
+        || capture.bypass_mark == 0
+        || capture.bypass_mark & honk_ebpf_common::CLASSIFIED_MARK != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid XDP capture authority or bypass mark",
+        ));
+    }
+    Ok(())
+}
+
+fn vlan_kfunc(capture: &crate::GeneralCapture) -> io::Result<Option<u32>> {
+    capture
+        .vlan_metadata
+        .then(|| {
+            Btf::from_sys_fs()?.id_by_type_name_kind("bpf_xdp_metadata_rx_vlan_tag", BtfKind::Func)
+        })
+        .transpose()
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("RX VLAN kfunc BTF: {error}"),
+            )
+        })
+}
+
 fn validate_queues(queues: u32) -> io::Result<()> {
     if !(1..=MAX_QUEUES).contains(&queues) {
         return Err(io::Error::new(
@@ -592,6 +582,105 @@ fn validate_queues(queues: u32) -> io::Result<()> {
 
 fn load_program(program: &Program, name: &[u8], log: &mut [u8]) -> io::Result<(OwnedFd, u32)> {
     load_typed_program(program, name, log, BPF_PROG_TYPE_XDP, BPF_XDP)
+}
+
+fn build_gateway_btf(input_size: u32, output_size: u32) -> Vec<u8> {
+    use BtfKind::{Array, Func, FuncProto, Int, Ptr, Struct};
+    let mut strings = vec![0];
+    let mut name = |s: &str| {
+        let off = strings.len() as u32;
+        strings.extend(s.bytes().chain([0]));
+        off
+    };
+    let [words, ctx, input, output, ready] =
+        ["words", "ctx", "input", "output", "ready"].map(&mut name);
+    // IDs are one-based and local to this table; func_info names the FUNC, not its prototype.
+    let mut types = Vec::new();
+    let mut record = |name: u32, kind: BtfKind, vlen: u32, size: u32, payload: &[u32]| {
+        types.extend([name, (kind as u32) << 24 | vlen, size]);
+        types.extend_from_slice(payload);
+    };
+    record(name("int"), Int, 0, 4, &[1 << 24 | 32]);
+    record(name("u32"), Int, 0, 4, &[32]);
+    record(name("u64"), Int, 0, 8, &[64]);
+    for (id, size, tag) in [
+        (4, input_size, "honk_gw_in"),
+        (7, output_size, "honk_gw_out"),
+    ] {
+        record(0, Array, 0, 0, &[3, 2, size / 8]);
+        record(name(tag), Struct, 1, size, &[words, id, 0]);
+        record(0, Ptr, 0, id + 1, &[]);
+    }
+    record(0, Ptr, 0, 0, &[]);
+    record(0, FuncProto, 1, 1, &[ctx, 10]);
+    record(name("honk_gw_main"), Func, 1, 11, &[]);
+    record(0, FuncProto, 3, 1, &[input, 6, output, 9, ready, 2]);
+    record(name("honk_gw_route"), Func, 1, 13, &[]);
+    let len = (types.len() * 4) as u32;
+    let mut bytes = Vec::with_capacity(24 + len as usize + strings.len());
+    bytes.extend(0xeb9fu16.to_ne_bytes());
+    bytes.extend([1, 0]);
+    bytes.extend(
+        [24, 0, len, len, strings.len() as u32]
+            .into_iter()
+            .chain(types)
+            .flat_map(u32::to_ne_bytes),
+    );
+    bytes.extend(strings);
+    bytes
+}
+
+fn resource_errno(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM)
+    )
+}
+fn log_text(log: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(log.split(|&b| b == 0).next().unwrap_or_default())
+}
+
+fn load_gateway_btf(input_size: u32, output_size: u32) -> io::Result<OwnedFd> {
+    let bytes = build_gateway_btf(input_size, output_size);
+    let mut attr = BtfLoadAttr {
+        btf: bytes.as_ptr() as u64,
+        btf_size: bytes.len() as u32,
+        ..Default::default()
+    };
+    bpf_fd(BPF_BTF_LOAD, &mut attr).map_err(|first| {
+        if resource_errno(&first) {
+            return first;
+        }
+        let mut log = vec![0u8; 64 << 10];
+        attr.btf_log_buf = log.as_mut_ptr() as u64;
+        attr.btf_log_size = log.len() as u32;
+        attr.btf_log_level = 1;
+        let _diagnostic = bpf_fd(BPF_BTF_LOAD, &mut attr);
+        io::Error::new(
+            first.kind(),
+            format!("BPF_BTF_LOAD: {first}\n{}", log_text(&log)),
+        )
+    })
+}
+
+fn program_load_error(shadow: bool, error: io::Error, name: &[u8], log: &[u8]) -> io::Error {
+    if resource_errno(&error) {
+        return error;
+    }
+    let budget = shadow && error.raw_os_error() == Some(libc::E2BIG);
+    let error = io::Error::new(
+        error.kind(),
+        format!(
+            "BPF_PROG_LOAD {}: {error}\n{}",
+            String::from_utf8_lossy(name),
+            log_text(log)
+        ),
+    );
+    if budget {
+        gateway::dns_load_error("verifier_budget", error)
+    } else {
+        error
+    }
 }
 
 fn load_typed_program(
@@ -618,42 +707,36 @@ fn load_typed_program(
         log_level: if program.dns_shadow { 4 } else { 1 }, // BPF_LOG_STATS for the shadow budget gate.
         log_size: log.len() as u32,
         log_buf: log.as_mut_ptr() as u64,
-        kern_version: 0,
         prog_flags: program.flags,
         prog_name: object_name(name),
         prog_ifindex: program.ifindex,
         expected_attach_type: attach_type,
-        prog_btf_fd: 0,
-        func_info_rec_size: 0,
-        func_info: 0,
-        func_info_cnt: 0,
-        line_info_rec_size: 0,
-        line_info: 0,
-        line_info_cnt: 0,
-        attach_btf_id: 0,
-        attach_prog_fd: 0,
-        core_relo_cnt: 0,
         fd_array: if program.kfunc_btf.is_some() {
             fd_array.as_ptr() as u64
         } else {
             0
         },
+        ..ProgLoadAttr::default()
     };
-    let fd = bpf_fd(BPF_PROG_LOAD, &mut attr).map_err(|error| {
-        let length = log.iter().position(|&byte| byte == 0).unwrap_or(log.len());
-        let error = io::Error::new(
-            error.kind(),
-            format!(
-                "BPF_PROG_LOAD {}: {error}\n{}",
-                String::from_utf8_lossy(name),
-                String::from_utf8_lossy(&log[..length]),
-            ),
-        );
-        if program.dns_shadow {
-            gateway::dns_load_error("verifier_budget", error)
-        } else {
-            error
+    let (btf_fd, funcs);
+    if let Some(route) = &program.routing_subprog {
+        btf_fd = load_gateway_btf(route.input_size, route.output_size)?;
+        funcs = route.func_info();
+        attr.prog_btf_fd = btf_fd.as_raw_fd() as u32;
+        attr.func_info_rec_size = size_of::<FuncInfo>() as u32;
+        attr.func_info = funcs.as_ptr() as u64;
+        attr.func_info_cnt = funcs.len() as u32;
+    }
+    let fd = bpf_fd(BPF_PROG_LOAD, &mut attr).map_err(|first| {
+        if program.dns_shadow
+            && !resource_errno(&first)
+            && first.raw_os_error() != Some(libc::E2BIG)
+        {
+            log.fill(0);
+            attr.log_level = 1;
+            let _diagnostic = bpf_fd(BPF_PROG_LOAD, &mut attr);
         }
+        program_load_error(program.dns_shadow, first, name, log)
     })?;
     let mut info = ProgInfo::default();
     object_info(fd.as_fd(), &mut info)?;
@@ -938,7 +1021,7 @@ fn parse_link_messages(bytes: &[u8], sequence: u32, ifindex: u32) -> io::Result<
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Insn {
     code: u8,
     regs: u8,
@@ -1014,6 +1097,7 @@ struct Program {
     flags: u32,
     dns_shadow: bool,
     ifindex: u32,
+    routing_subprog: Option<RoutingSubprog>,
     pub(super) kfunc_btf: Option<OwnedFd>,
 }
 
@@ -1034,6 +1118,7 @@ impl Builder {
                 flags: 0,
                 dns_shadow: false,
                 ifindex: 0,
+                routing_subprog: None,
                 kfunc_btf: None,
             },
             labels: [usize::MAX; 9],
@@ -1264,6 +1349,197 @@ fn build_program(
 mod tests {
     use super::attachment::{LinkCreateAttr, LinkInfo, LinkUpdateAttr};
     use super::*;
+
+    #[test]
+    fn gateway_function_btf_has_two_global_typed_entry_points() {
+        use std::ffi::CStr;
+        let bytes = build_gateway_btf(128, 376);
+        let btf = Btf::parse(&bytes, Default::default()).unwrap();
+        let records = RoutingSubprog {
+            insn_off: 37,
+            input_size: 128,
+            output_size: 376,
+        }
+        .func_info();
+        assert_eq!(
+            records.map(|r| (r.insn_off, r.type_id)),
+            [(0, 12), (37, 14)]
+        );
+        for (name, id) in [("honk_gw_main", 12), ("honk_gw_route", 14)] {
+            assert_eq!(btf.id_by_type_name_kind(name, BtfKind::Func).unwrap(), id);
+        }
+        assert_eq!(u16::from_ne_bytes(bytes[..2].try_into().unwrap()), 0xeb9f);
+        assert_eq!(&bytes[2..4], &[1, 0]);
+        let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!((word(4), word(8), word(12)), (24, 0, word(16)));
+        let end = 24 + word(12) as usize;
+        let strings = &bytes[end..];
+        assert_eq!(strings.len(), word(20) as usize);
+        assert_eq!((strings.first(), strings.last()), (Some(&0), Some(&0)));
+        let name = |off: u32| {
+            CStr::from_bytes_until_nul(&strings[off as usize..])
+                .unwrap()
+                .to_str()
+                .unwrap()
+        };
+        let (words, tail) = bytes[24..end].as_chunks::<4>();
+        assert!(tail.is_empty());
+        let types: Vec<_> = words.iter().copied().map(u32::from_ne_bytes).collect();
+        assert_eq!(24 + 4 * types.len(), end);
+        let mut cursor = types.as_slice();
+        let mut record = |tag: &str, kind: u32, vlen: u32, size: u32, payload: usize| {
+            let (r, rest) = cursor.split_at(3 + payload);
+            cursor = rest;
+            assert_eq!((name(r[0]), r[1], r[2]), (tag, (kind << 24) | vlen, size));
+            &r[3..]
+        };
+        assert_eq!(record("int", 1, 0, 4, 1), [0x01000020]);
+        assert_eq!(record("u32", 1, 0, 4, 1), [32]);
+        assert_eq!(record("u64", 1, 0, 8, 1), [64]);
+        for (id, count, tag) in [(4, 16, "honk_gw_in"), (7, 47, "honk_gw_out")] {
+            assert_eq!(record("", 3, 0, 0, 3), [3, 2, count]);
+            let member = record(tag, 4, 1, count * 8, 3);
+            assert_eq!((name(member[0]), member[1], member[2]), ("words", id, 0));
+            record("", 2, 0, id + 1, 0);
+        }
+        record("", 2, 0, 0, 0);
+        let main = record("", 13, 1, 1, 2);
+        assert_eq!((name(main[0]), main[1]), ("ctx", 10));
+        record("honk_gw_main", 12, 1, 11, 0);
+        let route = record("", 13, 3, 1, 6);
+        assert_eq!(
+            route
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| (name(p[0]), p[1]))
+                .collect::<Vec<_>>(),
+            [("input", 6), ("output", 9), ("ready", 2)]
+        );
+        record("honk_gw_route", 12, 1, 13, 0);
+        assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn gateway_load_attributes_match_uapi_prefixes() {
+        use std::mem::offset_of;
+        assert_eq!(
+            [
+                size_of::<BtfLoadAttr>(),
+                size_of::<FuncInfo>(),
+                size_of::<ProgLoadAttr>()
+            ],
+            [32, 8, 128]
+        );
+        assert_eq!(
+            [
+                offset_of!(BtfLoadAttr, btf),
+                offset_of!(BtfLoadAttr, btf_log_buf),
+                offset_of!(BtfLoadAttr, btf_size),
+                offset_of!(BtfLoadAttr, btf_log_size),
+                offset_of!(BtfLoadAttr, btf_log_level),
+                offset_of!(BtfLoadAttr, btf_log_true_size)
+            ],
+            [0, 8, 16, 20, 24, 28]
+        );
+        assert_eq!(
+            [
+                offset_of!(FuncInfo, insn_off),
+                offset_of!(FuncInfo, type_id)
+            ],
+            [0, 4]
+        );
+        assert_eq!(
+            [
+                offset_of!(ProgLoadAttr, prog_btf_fd),
+                offset_of!(ProgLoadAttr, func_info_rec_size),
+                offset_of!(ProgLoadAttr, func_info),
+                offset_of!(ProgLoadAttr, func_info_cnt),
+                offset_of!(ProgLoadAttr, fd_array)
+            ],
+            [72, 76, 80, 88, 120]
+        );
+    }
+
+    #[test]
+    fn gateway_routing_validation_preserves_branches_and_map_authority() {
+        let i = |code, src, off, imm| bpf_insn {
+            code,
+            _bitfield_1: bpf_insn::new_bitfield_1(0, src),
+            off,
+            imm,
+        };
+        let good = [
+            i(LDX_H, 6, 48, 0),
+            i(JLT_K, 0, 2, 2),
+            i(JNE32_K, 0, 1, -1),
+            i(0x4f, 3, 0, 0),
+            i(EXIT, 0, 0, 0),
+        ];
+        for retain in [false, true] {
+            let validate = |v: &[bpf_insn]| {
+                if retain {
+                    gateway::retain_routing(v).map(drop)
+                } else {
+                    gateway::validate_routing(v)
+                }
+            };
+            validate(&good).unwrap();
+            for off in [-3, 3] {
+                let mut bad = good;
+                bad[1].off = off;
+                assert!(validate(&bad).is_err());
+            }
+            for branch in [JLT_K, JNE32_K] {
+                assert!(
+                    validate(&[
+                        i(branch, 0, 1, 0),
+                        i(LD_MAP, 1, 0, 0),
+                        i(0, 0, 0, 0),
+                        i(EXIT, 0, 0, 0)
+                    ])
+                    .is_err()
+                );
+            }
+            assert!(validate(&[i(CALL, 0, 1, 1), i(EXIT, 0, 0, 0)]).is_err());
+        }
+        let scalar = [i(LD_MAP, 0, 0, 0), i(0, 0, 0, 42), i(EXIT, 0, 0, 0)];
+        gateway::validate_routing(&scalar).unwrap();
+        assert!(gateway::retain_routing(&scalar).is_err());
+    }
+
+    #[test]
+    fn only_shadow_e2big_is_a_program_verifier_budget_failure() {
+        for shadow in [false, true] {
+            for errno in [
+                libc::E2BIG,
+                libc::EMFILE,
+                libc::ENFILE,
+                libc::ENOMEM,
+                libc::EACCES,
+                libc::ENOSPC,
+                libc::EINVAL,
+                libc::EPERM,
+                libc::ENODEV,
+            ] {
+                let err = program_load_error(
+                    shadow,
+                    io::Error::from_raw_os_error(errno),
+                    b"honk_host_gw",
+                    b"diagnostic\0old bytes",
+                );
+                assert_eq!(
+                    gateway::gateway_dns_load_failure(&err),
+                    (shadow && errno == libc::E2BIG).then_some("verifier_budget")
+                );
+                if [libc::EMFILE, libc::ENFILE, libc::ENOMEM].contains(&errno) {
+                    assert_eq!(err.raw_os_error(), Some(errno));
+                } else {
+                    assert!(err.to_string().ends_with("diagnostic"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn canonical_instruction_storage_exceeds_wrapper_capacity_without_panicking() {

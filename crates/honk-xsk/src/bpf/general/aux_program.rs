@@ -33,7 +33,7 @@ impl AuxGatewayProgram {
                 "invalid auxiliary gateway realm",
             ));
         }
-        let _routing_fds = gateway.validate_routing()?;
+        let _routing_fds = crate::bpf::gateway::retain_routing(gateway.routing)?;
         let mut program = gateway::build_auxiliary(pair, realm, ipv4_broadcasts, &gateway, ct)?;
         program.kfunc_btf = ct.0.btf.as_ref().map(OwnedFd::try_clone).transpose()?;
         Self::load_tcx(
@@ -59,7 +59,7 @@ impl AuxGatewayProgram {
         {
             return Err(invalid_data("invalid Host gateway authority"));
         }
-        let _routing_fds = gateway.validate_routing()?;
+        let _routing_fds = crate::bpf::gateway::retain_routing(gateway.routing)?;
         let mut program = gateway::build_host(pair, realm, &gateway, &host)?;
         program.kfunc_btf = host
             .ct
@@ -80,12 +80,11 @@ impl AuxGatewayProgram {
 
     fn load_tcx(
         pair: &Arc<crate::AuxDevicePair>,
-        mut program: Program,
+        program: Program,
         dns: Option<&crate::GatewayDnsMaps>,
         name: &[u8],
         direction: bpf_attach_type,
     ) -> io::Result<Self> {
-        program.dns_shadow = dns.is_some();
         let kind = bpf_prog_type::BPF_PROG_TYPE_SCHED_CLS as u32;
         let (fd, id) = load_typed_program(
             &program,
