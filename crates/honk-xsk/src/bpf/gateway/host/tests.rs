@@ -1,5 +1,6 @@
 use super::super::tests::{auxiliary_tun, require_vm};
 use super::*;
+use HostCleanupProgress::*;
 use honk_ebpf_common::xdp_gateway::{HOLD_IDLE_NS, HOLD_MANAGED, HOLD_NATIVE};
 
 fn tuple(realm_id: u32, dport: u16) -> GatewayKey {
@@ -465,13 +466,11 @@ fn kernel_host_flow_owner_and_drain() {
     update(fd, &key, &later, 0).unwrap();
     for _ in 0..2 {
         assert_eq!(
-            maps.clear_host_binding(1, 7, &arb, &budget)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::WouldBlock
+            maps.clear_host_binding(1, 7, &arb, &budget).unwrap(),
+            MoreWork
         );
     }
-    maps.clear_host_binding(1, 7, &arb, &budget).unwrap();
+    assert_eq!(maps.clear_host_binding(1, 7, &arb, &budget).unwrap(), Done);
     assert_eq!(lookup::<_, u32>(gates, &gate_key).unwrap(), None);
     assert_eq!(lookup::<_, u32>(devices, &gate_key).unwrap(), None);
     assert_eq!(lookup::<_, HostFlowOwner>(tcp_fd, &tcp_key).unwrap(), None);
@@ -607,12 +606,10 @@ fn kernel_host_batch_reclaims_short_endpoint_flows() {
     maps.unbind_aux_realm(&pair, 1).unwrap();
     maps.unbind_aux_realm(&second, 2).unwrap();
     let _full_budget = budget.reserve(budget.limit() - budget.used()).unwrap();
-    assert_eq!(
-        maps.clear_host_binding(1, 7, &arb, &budget)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::WouldBlock
-    );
+    let guard = GatewayMaps::guard_key(&retained);
+    update(arb.guards.as_fd(), &guard, &1u32, 1).unwrap();
+    let first = maps.clear_host_binding(1, 7, &arb, &budget).unwrap();
+    assert!(matches!(first, MoreWork | Contended));
     let still_owned = (0..15_000u16)
         .filter(|&i| {
             lookup::<_, HostFlowOwner>(host_hold, &tuple(1, i))
@@ -632,32 +629,57 @@ fn kernel_host_batch_reclaims_short_endpoint_flows() {
         maps.host_devices_fd().unwrap(),
     ];
     let original_ids = roots.map(|fd| lookup::<_, u32>(fd, &second_key).unwrap().unwrap());
-    assert_eq!(
-        maps.clear_host_binding(2, 8, &arb, &budget)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::WouldBlock
+    let mut progress = first;
+    for _ in 0..=HOST_HOLD_ENTRIES as usize / scan::INITIAL_BATCH {
+        progress = maps.clear_host_binding(2, 8, &arb, &budget).unwrap();
+        if progress == Contended {
+            break;
+        }
+        assert_eq!(progress, MoreWork);
+    }
+    assert_eq!(progress, Contended);
+    assert!(
+        lookup::<_, HostFlowOwner>(host_hold, &retained)
+            .unwrap()
+            .is_some()
     );
+    bpf(
+        BPF_MAP_DELETE_ELEM,
+        &mut elem(arb.guards.as_fd(), &guard, 0, 0),
+    )
+    .unwrap();
     for (root, original) in roots.into_iter().zip(original_ids) {
         assert_eq!(lookup(root, &second_key).unwrap(), Some(original));
     }
     // The second caller can drive both closures to completion without a retry from the first.
     let mut completed = false;
+    let mut saw_first_finish = false;
     for _ in 0..(2 * HOST_HOLD_ENTRIES as usize / scan::INITIAL_BATCH + 8) {
-        match maps.clear_host_binding(2, 8, &arb, &budget) {
-            Ok(()) => {
-                completed = true;
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
-            Err(error) => panic!("Host FIFO retirement failed: {error}"),
+        let progress = maps.clear_host_binding(2, 8, &arb, &budget).unwrap();
+        if !saw_first_finish
+            && matches!(
+                *maps.host_flows().unwrap().binding(1).unwrap(),
+                Binding::Offline(7)
+            )
+        {
+            assert_eq!(progress, MoreWork);
+            assert_eq!(
+                lookup::<_, HostFlowOwner>(host_hold, &retained).unwrap(),
+                None
+            );
+            saw_first_finish = true;
         }
+        if progress == Done {
+            completed = true;
+            break;
+        }
+        assert_eq!(progress, MoreWork);
     }
-    assert!(completed);
+    assert!(saw_first_finish && completed);
     for root in roots {
         assert_eq!(lookup::<_, u32>(root, &second_key).unwrap(), None);
     }
-    maps.clear_host_binding(1, 7, &arb, &budget).unwrap();
+    assert_eq!(maps.clear_host_binding(1, 7, &arb, &budget).unwrap(), Done);
     assert_eq!(lookup::<_, HostFlowOwner>(host_hold, &other).unwrap(), None);
     assert_eq!(lookup::<_, HostFlowMeta>(meta_fd, &retained).unwrap(), None);
 }

@@ -162,6 +162,116 @@ async fn group_patch_keeps_source_bytes_and_separates_group_revision_from_disk_h
 }
 
 #[tokio::test]
+async fn group_reads_and_patch_wait_for_both_halves_of_publication() {
+    use crate::native_api::{catalog, config::Work, groups, types::RequestId};
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, Uri},
+    };
+    let fixture = Fixture::new_custom(Access::Admin, false, |_, files| {
+        files.insert("editable.dae", "group { G { policy: fallback } }\n".into());
+    })
+    .await;
+    let state = fixture.state.upgrade().unwrap();
+    let sources = &fixture.service.sources;
+    let before = fixture.active.load();
+    let old = sources.accepted.read().clone();
+    std::fs::write(
+        fixture.path("editable.dae"),
+        "group { G { policy: selector } }\n",
+    )
+    .unwrap();
+    let op = accepted(fixture.request(Method::POST, RELOAD).send().await.unwrap()).await;
+    assert_eq!(fixture.terminal(&op).await["status"], "succeeded");
+    let after = fixture.active.load();
+    let new = sources.accepted.read().clone();
+    let revision = sources.revision().unwrap();
+    assert_ne!(revision, old.as_ref().unwrap().revision);
+    let group = &after.catalog.as_ref().unwrap().groups["G"];
+    let id = RequestId("snapshot".into());
+    let path = format!("/api/v1/groups/{group}/config");
+    let uri: Uri = path.parse().unwrap();
+    for sources_first in [true, false] {
+        let (sender, mut rx) = mpsc::channel(1);
+        let original = fixture.service.sender.lock().replace(sender).unwrap();
+        let guard = state.backend.write().await;
+        if sources_first {
+            fixture.active.update_for_test(|p| *p = (*before).clone());
+        } else {
+            *sources.accepted.write() = old.clone();
+        }
+        let request = Request::patch(&path)
+            .header("if-match", format!("\"{revision}\""))
+            .header("content-type", "application/json-patch+json")
+            .body(Body::from(r#"[{"op":"test","path":"/name","value":"G"}]"#))
+            .unwrap();
+        let mut patch = std::pin::pin!(groups::patch(&state, group, request, &id));
+        let mut list = std::pin::pin!(catalog::groups(&state, &uri, &id));
+        let mut detail = std::pin::pin!(catalog::group(&state, group, &uri, &id));
+        let mut document = std::pin::pin!(catalog::group_config(&state, group, &uri, &id));
+        assert!(
+            futures::poll!(&mut list).is_pending(),
+            "list read a half-published group"
+        );
+        assert!(
+            futures::poll!(&mut detail).is_pending(),
+            "detail bypassed publication"
+        );
+        assert!(
+            futures::poll!(&mut document).is_pending(),
+            "config bypassed publication"
+        );
+        assert!(futures::poll!(&mut patch).is_pending());
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "PATCH enqueued torn facts"
+        );
+        fixture.active.update_for_test(|p| *p = (*after).clone());
+        *sources.accepted.write() = new.clone();
+        drop(guard);
+        let read = async |response: axum::response::Response| {
+            serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 1 << 20).await.unwrap())
+                .unwrap()
+        };
+        let rows = read(list.await.unwrap()).await;
+        assert_eq!(rows[0]["config_revision"], revision);
+        assert_eq!(rows[0]["policy"]["kind"], "selector");
+        let full = read(detail.await.unwrap()).await;
+        assert!(
+            !full["capabilities"]["mutable_config"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let config = document.await.unwrap();
+        assert_eq!(config.headers()["etag"], format!("\"{revision}\""));
+        assert_eq!(read(config).await["policy"], rows[0]["policy"]);
+        assert!(futures::poll!(&mut patch).is_pending());
+        let work = rx
+            .try_recv()
+            .expect("PATCH did not enqueue after publication");
+        let Work::GroupPatch {
+            patch: captured, ..
+        } = &work
+        else {
+            panic!("wrong operation")
+        };
+        assert_eq!(captured.revision, revision);
+        drop(
+            state
+                .backend
+                .try_write()
+                .expect("PATCH held publication while awaiting admission"),
+        );
+        fixture.service.sender.lock().replace(original);
+        drop(work);
+        assert!(patch.await.is_err()); // dropped reservation rejects; no disk operation
+    }
+    drop(state);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn group_config_document_carries_the_etag_that_patch_compares() {
     let fixture = Fixture::new(Access::Admin, false).await;
     std::fs::write(

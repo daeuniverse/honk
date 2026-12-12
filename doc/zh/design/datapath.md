@@ -159,7 +159,7 @@ routing {
 
 启动时用**同一份 RTNL 快照**分拣 `LanSpec`（名称及可选位）并构造物理布局。合规的以太网 LAN 和仅限物理捕获的 WAN 走 AF_XDP；不合规的以太网根接口不会回退到 TCX。合规的 `ARPHRD_NONE` LAN 走 TCX ingress 和私有 TUN，至少需要一个物理根接口。`?` 仅允许等待缺失的裸 IP LAN，不能用于以太网。就绪前 `tcx_aux` 会再次检查：必需的 `wg0` 在查询时消失，或挂载时返回 `ENODEV`，均拒绝启动；合规但未启用的接口可等待。`wg0?` 可以从缺失状态启动。就绪后两种写法都可在合规设备重建后热重绑。
 
-在 Endpoint 命令循环开放前，后端按准入的辅助 LAN 数量设置 `has_l3_lan_auxiliary`，不按在线链路或 Host 绑定计数。因此即使接口在等待或 `dns_projection` 为 `false`，重载仍要求持有网关重载句柄；纯 Host 不设置此位。`same_device_setup` 将省略后端和显式 TC 视为等价。切换后端、修改 TUN 设备配置、改变 XDP 有序 LAN/WAN/Host 列表（包括 `?`）或 `xsk`、`workers`、`dns_projection` 的生效值都须重启。`poll_mode` 和 `busy_poll` 可热重载。
+在 Endpoint 命令循环开放前，只要准入了辅助 L3 LAN 或 Host 接口，后端就设置 `has_gateway_auxiliary`，不依赖当前绑定。因此即使仅配置 Host、接口仍在等待或 `dns_projection` 为 `false`，重载也要求持有网关重载句柄。`same_device_setup` 将省略后端和显式 TC 视为等价。切换后端、修改 TUN 设备配置、改变 XDP 有序 LAN/WAN/Host 列表（包括 `?`）或 `xsk`、`workers`、`dns_projection` 的生效值都须重启。`poll_mode` 和 `busy_poll` 可热重载。
 
 每个 Port 为 retained RX slot 预留 `R * 1024` 字节，其中 `R = min(rx_frames, ring_size)`。这些内存与 UMEM 及其他 capture 资源共用 384 MiB `CAPTURE_MEMORY` 预算（见 `honk-xsk/src/port.rs::RetainedRxSlots::{layout,new}` 与 `honk-core/src/xdp.rs::prepare`）。
 

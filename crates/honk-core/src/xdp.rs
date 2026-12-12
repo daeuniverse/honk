@@ -82,7 +82,7 @@ use std::{
 };
 use tokio::io::unix::AsyncFd;
 pub(crate) use topology::InterfaceRole;
-use topology::{CapturePlan, CaptureTopology, TopologyEvent};
+use topology::{CapturePlan, CaptureTopology};
 use worker::epoll::{self, WorkerEpoll};
 
 const PEERS: usize = 4096;
@@ -314,9 +314,10 @@ struct PhysicalRealmMeta {
 
 type Backend = tokio::sync::RwLock<Box<dyn crate::ebpf::PolicyBackend>>;
 type CoordinatorOutput = (Option<ControlPlane>, anyhow::Result<()>);
-type MaintenanceOutput = (GatewayMaintenance, Result<(), MaintenanceError>);
+type MaintenanceOutput = (GatewayMaintenance, Result<bool, MaintenanceError>);
 
 struct GatewayMaintenance {
+    pending_address_dirty: bool,
     topology: CaptureTopology,
     gateway: Arc<GatewayPublisher>,
     gateway_maps: Arc<honk_xsk::GatewayMaps>,

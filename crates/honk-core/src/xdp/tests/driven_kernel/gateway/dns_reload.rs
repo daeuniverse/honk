@@ -781,6 +781,54 @@ async fn bind_host_shadow_verifier_budget_degrades_to_static_and_preserves_non_s
         sync::Arc,
     };
 
+    // Also exercise final publication without a DNS bank or any auxiliary LAN.
+    timeout(LIMIT, async {
+        let cfg = honk_config::parser::parse_dae_config(
+            "global { dial_mode: ip\n nfqueue_enable: false\n so_mark_from_dae: 0x100 }\n dns { bind: '' }\n datapath { xdp { host: latehost0\n dns_projection: false } }\n routing { fallback: direct }",
+        )?;
+        let mut fixture = Fixture::start_config(cfg).await?;
+        assert!(fixture.backend.read().await.has_gateway_auxiliary());
+        let mut next = fixture.config.clone();
+        next.routing.default_outbound = "block".into();
+        reload(&mut fixture, next).await?;
+        let publisher = &fixture.runtime.gateway;
+        let [realm] = *publisher.maps().host_realms() else {
+            anyhow::bail!("expected Host-only realm")
+        };
+        let mut nl = NlSock::new()?;
+        nl.add_veth_pair("latehost0", "latehost1")?;
+        let outer = nix::net::if_::if_nametoindex("latehost0")?;
+        let inner = nix::net::if_::if_nametoindex("latehost1")?;
+        nl.set_link_up(outer, true)?;
+        nl.set_link_up(inner, true)?;
+        let pair = Arc::new(AuxDevicePair::new_host(
+            outer,
+            inner,
+            &honk_netstack::MemoryBudget::new(16 << 20),
+        )?);
+        publisher.bind_host(
+            realm,
+            honk_datapath::ScopeId::allocate().unwrap(),
+            1,
+            outer,
+            HostFraming::Ethernet,
+            pair.clone(),
+            &[],
+        )?;
+        publisher.verify_auxiliary(realm, &pair)?;
+        let projection = serde_json::json!(crate::stats::read::XdpWire(
+            fixture.runtime.diagnostics.clone(),
+            false
+        ));
+        assert_eq!(projection["dns_projection_state"], "disabled_by_config");
+        publisher.close_auxiliary(realm)?;
+        nl.del_link(outer)?;
+        finish_unbind(publisher, realm).await?;
+        fixture.finish().await
+    })
+    .await
+    .context("Host-only bind after static reload")??;
+
     for removed in [false, true] {
         timeout(LIMIT, async {
             let hosts = tempfile::NamedTempFile::new()?;
@@ -858,7 +906,7 @@ async fn bind_host_shadow_verifier_budget_degrades_to_static_and_preserves_non_s
                 result?;
                 publisher.verify_auxiliary(realm, &pair)?;
                 assert_eq!(after.bank, None);
-                assert_eq!(projection()["dns_projection_state"], "fallback");
+                assert_eq!(projection()["dns_projection_state"], "degraded_fallback");
                 assert_eq!(projection()["dns_projection_reason"], "verifier_budget");
                 // An assembler ceiling has the same public reason, not this syscall error.
                 log.rewind()?;
@@ -871,12 +919,31 @@ async fn bind_host_shadow_verifier_budget_degrades_to_static_and_preserves_non_s
                 assert!(text.contains(&expected), "{text}");
                 publisher.close_auxiliary(realm)?;
                 nl.del_link(outer)?;
-                publisher.unbind_auxiliary(realm)?;
+                finish_unbind(publisher, realm).await?;
             }
             fixture.finish().await
         })
         .await
         .context("bounded late Host bind")??;
     }
+    Ok(())
+}
+
+async fn finish_unbind(
+    publisher: &crate::xdp::gateway::GatewayPublisher,
+    realm: u32,
+) -> anyhow::Result<()> {
+    use honk_xsk::HostCleanupProgress::*;
+    let mut turns = 0;
+    loop {
+        turns += 1;
+        match publisher.unbind_auxiliary(realm)? {
+            Done => break,
+            MoreWork => tokio::task::yield_now().await,
+            Contended => anyhow::bail!("single retiring binding remained busy"),
+        }
+    }
+    assert!(turns >= 3, "holds, TCP, and fragments each require a turn");
+    assert_eq!(publisher.unbind_auxiliary(realm)?, Done);
     Ok(())
 }

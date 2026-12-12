@@ -546,6 +546,10 @@ impl UdpLoopState {
                 }
             }
         };
+        if self.drain.should_reject() || !self.udp_pool.initialization_epoch_is(expected_epoch) {
+            self.stats.record_udp_slow_permit_closed();
+            return UdpSlowPathWork::Done;
+        }
         let owner = if let Some(backend) = backend.as_ref() {
             let key = crate::control::connection::build_tuples_key(
                 original_dst.ip(),
@@ -960,6 +964,39 @@ mod tests;
 #[cfg(test)]
 mod refusal_tests {
     use super::*;
+    #[tokio::test]
+    async fn admission_rechecks_drain_and_epoch_before_claiming_an_owner() {
+        let plane = crate::control::tests::support::control_plane(Config::default());
+        let state = UdpLoopState::new(&plane, false);
+        let data = IngressDatagram::new(
+            "192.0.2.4:41000".parse().unwrap(),
+            "198.51.100.1:443".parse().unwrap(),
+            b"payload",
+        );
+        for cause in ["drain", "epoch", "open"] {
+            let before = state.stats.udp_snapshot().slow_permit_closed;
+            let writer = plane.ebpf.write().await;
+            let mut work =
+                std::pin::pin!(state.admit_datagram_at(data, None, udp_endpoint::queue_now()));
+            assert!(futures::poll!(&mut work).is_pending());
+            match cause {
+                "drain" => state.drain.start_rejecting(),
+                "epoch" => assert!(state.udp_pool.cancel_initializers_and_wait().await),
+                _ => (),
+            }
+            drop(writer);
+            match work.await {
+                UdpSlowPathWork::Done if cause != "open" => {
+                    assert_eq!(state.stats.udp_snapshot().slow_permit_closed, before + 1);
+                    assert!(state.udp_pool.is_empty());
+                }
+                UdpSlowPathWork::Initialize(_) if cause == "open" => (),
+                _ => panic!("unexpected cold admission after {cause}"),
+            }
+            state.drain.stop_rejecting();
+        }
+    }
+
     #[tokio::test]
     async fn borrowed_dns_refusal_retains_only_the_reply_until_a_recorder_reads_it() {
         const TEST: &str = "control::udp_ingress::refusal_tests::borrowed_dns_refusal_retains_only_the_reply_until_a_recorder_reads_it";

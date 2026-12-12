@@ -39,30 +39,35 @@ struct GatewayFacts {
 
 // After the first real flags write, cancellation must force the next reload through full
 // publication. Only that writer may restore flags and reopen the previous or committed generation.
-struct AuxiliaryReload<'a> {
+struct ReloadFenceGuard<'a> {
     plane: &'a ControlPlane,
     drain: &'a DrainTracker,
     flags: &'a DatapathFlagsHandle,
+    armed: bool,
+    #[cfg(target_os = "linux")]
     gateway: GatewayFacts,
 }
 
-impl AuxiliaryReload<'_> {
+impl ReloadFenceGuard<'_> {
     fn finish(mut self, outcome: ReloadOutcome) -> ReloadOutcome {
-        self.gateway.auxiliary = false;
+        self.armed = false;
         outcome
     }
 }
 
-#[cfg(target_os = "linux")]
-impl Drop for AuxiliaryReload<'_> {
+impl Drop for ReloadFenceGuard<'_> {
     fn drop(&mut self) {
-        if self.gateway.auxiliary {
+        if self.armed {
             let (plane, request) = (self.plane, self.drain);
             // The publisher checks health and replaces its neutral TCX program under this
             // same gate. If shutdown has already started, no future bind can acquire it.
+            #[cfg(packet_datapath)]
             let _start = plane.shutdown_requested.lock_capture_start().ok();
             plane.datapath_healthy.store(false, Release);
-            plane.packet_routing_projection().close_gateway_dns();
+            #[cfg(target_os = "linux")]
+            if self.gateway.dns {
+                plane.packet_routing_projection().close_gateway_dns();
+            }
             plane.reject_reload(request);
         }
     }
@@ -171,12 +176,12 @@ struct Prepared<'a> {
 }
 
 struct Fenced<'a> {
-    admission: AuxiliaryReload<'a>,
+    admission: ReloadFenceGuard<'a>,
     work: Prepared<'a>,
 }
 
 struct Published<'a> {
-    admission: AuxiliaryReload<'a>,
+    admission: ReloadFenceGuard<'a>,
     next: &'a PublishedGeneration,
     old: Arc<PublishedGeneration>,
     wake: SelectedProbeWake,
@@ -916,14 +921,15 @@ impl<'a> Prepared<'a> {
             .write()
             .await
             .mark_datapath_flags_write_origin(DatapathFlagsWriteOrigin::FenceNfqueue);
-        let result = flags.fence_nfqueue().await;
-        let admission = AuxiliaryReload {
+        let admission = ReloadFenceGuard {
             plane,
             drain,
             flags,
+            armed: true,
+            #[cfg(target_os = "linux")]
             gateway: self.gateway,
         };
-        if let Err(error) = result {
+        if let Err(error) = flags.fence_nfqueue().await {
             error!(error = %format_args!("{error:#}"), "failed to fence NFQUEUE before reload");
             plane.close_and_drain_pending_udp_admission().await;
             return Err(admission.reject().await);
@@ -1175,7 +1181,7 @@ impl<'a> Fenced<'a> {
     }
 }
 
-impl AuxiliaryReload<'_> {
+impl ReloadFenceGuard<'_> {
     async fn reopen(&self) -> anyhow::Result<()> {
         self.plane.open_pending_udp_admission();
         #[cfg(test)]
@@ -1249,7 +1255,7 @@ impl ControlPlane {
     }
 }
 
-impl AuxiliaryReload<'_> {
+impl ReloadFenceGuard<'_> {
     async fn settle(&self, verdict: CommittedDatapath) -> bool {
         #[cfg(target_os = "linux")]
         let mut backend = if self.gateway.dns {

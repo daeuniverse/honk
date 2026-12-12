@@ -39,14 +39,27 @@ async fn stale_topology_readiness_rearms_before_the_next_notification() {
         .unwrap();
     writer.send(b"stale").unwrap();
     drop(reader.readable().await.unwrap());
+    // No second write: a More turn must keep the existing edge armed.
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    for change in [false, true, false] {
+        assert_eq!(
+            poll_topology(&mut reader, &mut cx, |_| Ok(honk_xsk::TopologyDrain::More(
+                change
+            )))
+            .unwrap(),
+            Poll::Ready(change)
+        );
+    }
     assert_eq!(reader.get_ref().recv(&mut [0; 16]).unwrap(), 5);
     let (armed, waiting) = tokio::sync::oneshot::channel();
     let worker = tokio::spawn(async move {
         let mut armed = Some(armed);
         poll_fn(|cx| {
             match poll_topology(&mut reader, cx, |socket| match socket.recv(&mut [0; 16]) {
-                Ok(_) => Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+                Ok(_) => Ok(honk_xsk::TopologyDrain::More(true)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    Ok(honk_xsk::TopologyDrain::Drained(false))
+                }
                 Err(error) => Err(error),
             })
             .unwrap()

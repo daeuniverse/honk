@@ -14,7 +14,7 @@ use futures::FutureExt as _;
 use honk_datapath::ScopeId;
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_xsk::{
-    AuxDevicePair, AuxReturnLink, AuxTunGuard, HostFifo,
+    AuxDevicePair, AuxReturnLink, AuxTunGuard, HostCleanupProgress, HostFifo,
     topology::{AuxLinkInfo, AuxLinkWatch, HostLinkChange},
 };
 use std::{
@@ -383,14 +383,33 @@ impl PreparedAux {
         host: bool,
         previous: Option<AuxLinkInfo>,
         inner: Option<(&str, u32, u32)>,
-    ) -> std::io::Result<HostLinkChange> {
+    ) -> std::io::Result<honk_xsk::TopologyDrain<HostLinkChange>> {
         if host {
-            watch.changed_host(name, previous, inner)
-        } else if watch.changed(name, previous, inner)? {
-            Ok(HostLinkChange::Rebind)
-        } else {
-            Ok(HostLinkChange::Unchanged)
+            return watch.changed_host(name, previous, inner);
         }
+        Ok(watch.changed(name, previous, inner)?.map(|changed| {
+            if changed {
+                HostLinkChange::Rebind
+            } else {
+                HostLinkChange::Unchanged
+            }
+        }))
+    }
+
+    fn sync_link_change(
+        watch: &mut AuxLinkWatch,
+        name: &str,
+        host: bool,
+        previous: Option<AuxLinkInfo>,
+        inner: Option<(&str, u32, u32)>,
+    ) -> std::io::Result<HostLinkChange> {
+        honk_xsk::rtnl::drain_sync(
+            || Self::link_change(watch, name, host, previous, inner),
+            |change, event| {
+                *change = event;
+                event != HostLinkChange::Unchanged
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -550,17 +569,12 @@ impl PreparedAux {
                             let tun = b.tun();
                             (self.inner_name.as_str(), tun.device.ifindex(), tun.mtu)
                         });
-                        let mut change = HostLinkChange::Unchanged;
                         match tun::poll_topology(&mut watch, cx, |watch| {
-                            change = Self::link_change(watch, &self.name, host, identity, inner)?;
-                            Ok(change != HostLinkChange::Unchanged)
+                            Self::link_change(watch, &self.name, host, identity, inner)
                         }) {
-                            Ok(Poll::Ready(true)) => return Poll::Ready(match change {
-                                HostLinkChange::Refresh(info) => Event::Refresh(info),
-                                HostLinkChange::Rebind => Event::Changed,
-                                HostLinkChange::Unchanged => unreachable!("reported topology change"),
-                            }),
-                            Ok(Poll::Ready(false)) => cx.waker().wake_by_ref(),
+                            Ok(Poll::Ready(HostLinkChange::Refresh(info))) => return Poll::Ready(Event::Refresh(info)),
+                            Ok(Poll::Ready(HostLinkChange::Rebind)) => return Poll::Ready(Event::Changed),
+                            Ok(Poll::Ready(HostLinkChange::Unchanged)) => cx.waker().wake_by_ref(),
                             Ok(Poll::Pending) => {},
                             Err(e) => return Poll::Ready(Event::Lost(e.into())),
                         }
@@ -712,7 +726,7 @@ impl PreparedAux {
             tun.mtu = private_mtu;
         }
         // Drop our private setup events, then prove the full inner topology before publication.
-        match Self::link_change(watch, &self.name, host, Some(outer), None)? {
+        match Self::sync_link_change(watch, &self.name, host, Some(outer), None)? {
             HostLinkChange::Unchanged => (),
             HostLinkChange::Refresh(info) => outer = info,
             HostLinkChange::Rebind => {
@@ -802,7 +816,7 @@ impl PreparedAux {
             b.tun().device.ifindex(),
             private_mtu,
         ));
-        match Self::link_change(
+        match Self::sync_link_change(
             watch,
             &self.name,
             b.host_binding.is_some(),
@@ -918,19 +932,9 @@ impl PreparedAux {
     }
 
     async fn unbind(&mut self, gateway: &GatewayPublisher) -> anyhow::Result<()> {
-        loop {
-            match gateway.unbind_auxiliary(self.realm) {
-                Ok(()) => {
-                    drop(self.binding.take());
-                    return Ok(());
-                }
-                Err(error) if self.is_host() && error.kind() == ErrorKind::WouldBlock => {
-                    // An active sibling can briefly own the cross-realm tuple guard.
-                    tokio::time::sleep(PUBLISH_RETRY).await;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
+        while !cleanup_complete(gateway.unbind_auxiliary(self.realm)?).await {}
+        drop(self.binding.take());
+        Ok(())
     }
 
     async fn retire(&mut self, owner: &mut Owner) -> anyhow::Result<()> {
@@ -947,6 +951,15 @@ impl PreparedAux {
         }
         self.unbind(&owner.gateway).await
     }
+}
+
+async fn cleanup_complete(progress: HostCleanupProgress) -> bool {
+    match progress {
+        HostCleanupProgress::Done => return true,
+        HostCleanupProgress::MoreWork => tokio::task::yield_now().await,
+        HostCleanupProgress::Contended => tokio::time::sleep(PUBLISH_RETRY).await,
+    }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -1026,6 +1039,24 @@ fn device_gone(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn host_cleanup_only_backs_off_on_contention() {
+        use HostCleanupProgress::*;
+        let start = tokio::time::Instant::now();
+        for _ in 0..40 {
+            let mut turn = std::pin::pin!(cleanup_complete(MoreWork));
+            assert!(
+                futures::poll!(&mut turn).is_pending(),
+                "must yield to other owners"
+            );
+            assert!(!turn.await);
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert!(!cleanup_complete(Contended).await);
+        assert!(cleanup_complete(Done).await);
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+    }
 
     #[test]
     fn required_lan_disappearance_before_ready_refuses_startup() {

@@ -24,7 +24,7 @@ use honk_ebpf_common::xdp_gateway::{GatewayKey, GatewayReason};
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_xsk::{
     AuxDevicePair, AuxGatewayProgram, AuxTcxLink, BpfReaderGrace, ConntrackKfuncs, GatewayLoad,
-    GatewayMaps, GeneralCapture, OwnedXdpLink, Programs, SkbConntrackKfuncs,
+    GatewayMaps, GeneralCapture, HostCleanupProgress, OwnedXdpLink, Programs, SkbConntrackKfuncs,
 };
 #[cfg(feature = "packet-ebpf")]
 use honk_xsk::{HostConntrack, HostGatewayLoad, topology::HostFraming};
@@ -1090,13 +1090,13 @@ impl GatewayPublisher {
     }
 
     /// The scope owner has now closed its old TUN FD and joined every application and output.
-    pub(crate) fn unbind_auxiliary(&self, realm: u32) -> io::Result<()> {
+    pub(crate) fn unbind_auxiliary(&self, realm: u32) -> io::Result<HostCleanupProgress> {
         let mut inner = self.state.inner.lock();
         let Some(aux) = inner.auxiliary.as_deref_mut() else {
-            return Ok(());
+            return Ok(HostCleanupProgress::Done);
         };
         let Some(index) = aux.members.iter().position(|m| m.realm == realm) else {
-            return Ok(());
+            return Ok(HostCleanupProgress::Done);
         };
         let member = &mut aux.members[index];
         if member.key_bound || member.link.is_some() {
@@ -1124,7 +1124,7 @@ impl GatewayPublisher {
             #[cfg(feature = "packet-ebpf")]
             AuxDirection::HostEgress { binding, .. } if member.host_bound => {
                 if member.retiring {
-                    return Err(publisher_busy());
+                    return Ok(HostCleanupProgress::Contended);
                 }
                 let host = self.host.as_ref().ok_or_else(lost_capture)?;
                 // Keep the closed row in the membership table while other realms publish.
@@ -1141,7 +1141,10 @@ impl GatewayPublisher {
                     .position(|m| m.realm == realm && Arc::ptr_eq(&m.pair, &pair))
                     .ok_or_else(lost_capture)?;
                 members[index].retiring = false;
-                result?;
+                let progress = result?;
+                if progress != HostCleanupProgress::Done {
+                    return Ok(progress);
+                }
                 index
             }
             #[cfg(feature = "packet-ebpf")]
@@ -1152,7 +1155,7 @@ impl GatewayPublisher {
         }
         let aux = inner.auxiliary.as_mut().unwrap();
         aux.members.swap_remove(index);
-        Ok(())
+        Ok(HostCleanupProgress::Done)
     }
 
     pub(crate) fn activate_dns(

@@ -16,6 +16,7 @@ mod arbitration;
 mod host;
 mod scan;
 pub use arbitration::{BpfReaderGrace, GatewayArbitration};
+pub use host::HostCleanupProgress;
 pub use scan::HoldSweepOutcome;
 
 pub const GATEWAY_HOLD_ENTRIES: u32 = 65_536;

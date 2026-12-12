@@ -1,12 +1,70 @@
 //! Linux RTNL socket, polling, cookie, and zero-allocation slicing primitives.
 //!
-//! Callers retain their own retry loops, timeout budgets, buffer ownership,
-//! and failure policies; this module owns only raw Linux netlink transport and
-//! read-only message/attribute framing.
+//! Share transport, framing and bounded watcher turns. Callers retain their
+//! own timeout budgets, buffer ownership and authority-loss policies.
 
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
+
+pub const WATCH_TURN_QUOTA: usize = 256;
+pub const SYNC_DRAIN_ROUNDS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopologyDrain<T = bool> {
+    Drained(T),
+    More(T),
+}
+
+impl<T> TopologyDrain<T> {
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> TopologyDrain<U> {
+        match self {
+            Self::Drained(value) => TopologyDrain::Drained(f(value)),
+            Self::More(value) => TopologyDrain::More(f(value)),
+        }
+    }
+}
+
+pub fn retry_eintr<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+/// True consumes a datagram; false ends the turn at EAGAIN or a terminal change.
+/// Only return Interrupted before consuming a datagram: that step will be retried.
+pub fn drain_watch<T: Default>(
+    mut step: impl FnMut(&mut T) -> io::Result<bool>,
+) -> io::Result<TopologyDrain<T>> {
+    let mut value = T::default();
+    for _ in 0..WATCH_TURN_QUOTA {
+        if !retry_eintr(|| step(&mut value))? {
+            return Ok(TopologyDrain::Drained(value));
+        }
+    }
+    Ok(TopologyDrain::More(value))
+}
+
+/// Admission cannot defer work. Fold every turn, stopping early only for a terminal result.
+pub fn drain_sync<T: Default>(
+    mut turn: impl FnMut() -> io::Result<TopologyDrain<T>>,
+    mut fold: impl FnMut(&mut T, T) -> bool,
+) -> io::Result<T> {
+    let mut acc = T::default();
+    for _ in 0..SYNC_DRAIN_ROUNDS {
+        let (value, more) = match turn()? {
+            TopologyDrain::Drained(v) => (v, false),
+            TopologyDrain::More(v) => (v, true),
+        };
+        if fold(&mut acc, value) || !more {
+            return Ok(acc);
+        }
+    }
+    Err(invalid_data("topology notification drain bound exceeded"))
+}
 
 /// Tail-padding policy for netlink message and attribute slice iteration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,26 +430,25 @@ pub fn wait_netlink(
     }
 }
 
-/// Sends one nonblocking netlink request addressed to the kernel (`nl_pid = 0`).
-pub fn send_kernel_nonblocking(fd: BorrowedFd<'_>, request: &[u8]) -> io::Result<usize> {
+/// Send to the kernel; callers check the exact datagram length.
+pub fn send_kernel(fd: BorrowedFd<'_>, request: &[u8], nonblocking: bool) -> io::Result<usize> {
     // SAFETY: all-zero initialization is valid for `sockaddr_nl`.
     let mut kernel: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     kernel.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-    // SAFETY: `fd` is live and `request`/`kernel` match their supplied byte lengths.
-    let sent = unsafe {
-        libc::sendto(
-            fd.as_raw_fd(),
-            request.as_ptr().cast(),
-            request.len(),
-            libc::MSG_DONTWAIT,
-            (&kernel as *const libc::sockaddr_nl).cast(),
-            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-        )
-    };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(sent as usize)
+    retry_eintr(|| {
+        // SAFETY: the descriptor, request slice and initialized kernel address live through sendto.
+        let sent = unsafe {
+            libc::sendto(
+                fd.as_raw_fd(),
+                request.as_ptr().cast(),
+                request.len(),
+                if nonblocking { libc::MSG_DONTWAIT } else { 0 },
+                std::ptr::from_ref(&kernel).cast(),
+                size_of::<libc::sockaddr_nl>() as _,
+            )
+        };
+        usize::try_from(sent).map_err(|_| io::Error::last_os_error())
+    })
 }
 
 /// Receives one nonblocking netlink datagram with `MSG_TRUNC`, rejecting empty,
@@ -401,6 +458,18 @@ pub fn recv_kernel_nonblocking(
     buffer: &mut [u8],
     invalid_sender: &'static str,
 ) -> io::Result<usize> {
+    match recv_netlink(fd, buffer, libc::MSG_DONTWAIT)? {
+        (n, Some(0)) => Ok(n),
+        _ => Err(invalid_data(invalid_sender)),
+    }
+}
+
+/// One whole datagram and its sender port ID, if a source address was supplied.
+pub fn recv_netlink(
+    fd: BorrowedFd<'_>,
+    buffer: &mut [u8],
+    flags: libc::c_int,
+) -> io::Result<(usize, Option<u32>)> {
     // SAFETY: all-zero initialization is valid for `sockaddr_nl`.
     let mut source: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     let mut length = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
@@ -410,7 +479,7 @@ pub fn recv_kernel_nonblocking(
             fd.as_raw_fd(),
             buffer.as_mut_ptr().cast(),
             buffer.len(),
-            libc::MSG_DONTWAIT | libc::MSG_TRUNC,
+            flags | libc::MSG_TRUNC,
             (&mut source as *mut libc::sockaddr_nl).cast(),
             &mut length,
         )
@@ -420,19 +489,64 @@ pub fn recv_kernel_nonblocking(
     }
     if n == 0
         || n as usize > buffer.len()
-        || length as usize != size_of::<libc::sockaddr_nl>()
-        || source.nl_family != libc::AF_NETLINK as libc::sa_family_t
-        || source.nl_pid != 0
+        || (length != 0
+            && (length as usize != size_of::<libc::sockaddr_nl>()
+                || source.nl_family != libc::AF_NETLINK as libc::sa_family_t))
     {
-        return Err(invalid_data(invalid_sender));
+        return Err(invalid_data("invalid netlink datagram extent or family"));
     }
-    Ok(n as usize)
+    Ok((n as usize, (length != 0).then_some(source.nl_pid)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::fd::AsFd as _;
+
+    #[test]
+    fn watch_quota_counts_datagrams_not_signals_and_folds_every_turn() {
+        use TopologyDrain::{Drained, More};
+        let mut signals = 300;
+        let mut packets = 0;
+        let mut turns = Vec::new();
+        let dirty = drain_sync(
+            || {
+                let turn = drain_watch(|dirty: &mut bool| {
+                    if signals != 0 {
+                        signals -= 1;
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    if packets == 300 {
+                        return Ok(false);
+                    }
+                    *dirty |= packets == 0;
+                    packets += 1;
+                    Ok(true)
+                })?;
+                turns.push((turn, packets));
+                Ok(turn)
+            },
+            |acc, change| {
+                *acc |= change;
+                false
+            },
+        )
+        .unwrap();
+        assert!(dirty, "lost the first turn's address notification");
+        assert_eq!(turns, [(More(true), 256), (Drained(false), 300)]);
+        let mut rounds = 0;
+        let err = drain_sync(
+            || {
+                rounds += 1;
+                Ok(More(false))
+            },
+            |_, _| false,
+        )
+        .unwrap_err();
+        assert_eq!((err.kind(), rounds), (io::ErrorKind::InvalidData, 64));
+        let lost = drain_watch::<bool>(|_| Err(io::Error::from_raw_os_error(libc::ENOBUFS)));
+        assert_eq!(lost.unwrap_err().raw_os_error(), Some(libc::ENOBUFS));
+    }
 
     #[test]
     fn tail_policies_differentiate_padding_and_short_tails() {

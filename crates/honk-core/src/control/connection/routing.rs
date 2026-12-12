@@ -503,6 +503,7 @@ impl ControlPlaneHandle {
             });
             let overflow = snapshot.decision.trace_overflow;
             snapshot.decision = decision;
+            snapshot.decision.reroute_by_sniffed_domain = true;
             snapshot.decision.trace_overflow = overflow;
             if budget.is_some() || snapshot.memory.is_some() {
                 snapshot

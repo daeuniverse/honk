@@ -4,6 +4,7 @@ use crate::control::{
     direct_io::epoll::{WATCH_BYTES, register_readable},
 };
 use futures::FutureExt as _;
+use honk_xsk::{TopologyDrain, rtnl::drain_sync};
 use std::{mem::ManuallyDrop, panic::AssertUnwindSafe};
 use tokio::task::JoinHandle;
 
@@ -162,7 +163,7 @@ impl GatewayMaintenance {
             .fold(self.gateway_maintenance_checked + interval, Instant::min)
     }
 
-    fn current_topology(&mut self) -> io::Result<TopologyEvent> {
+    fn current_topology(&mut self) -> io::Result<TopologyDrain> {
         self.gateway.validate_programs(|programs| {
             for &(index, id) in programs {
                 self.topology.expect_program(index, id);
@@ -171,7 +172,7 @@ impl GatewayMaintenance {
         })
     }
 
-    fn step(&mut self) -> Result<(), MaintenanceError> {
+    fn step(&mut self) -> Result<bool, MaintenanceError> {
         use nix::{
             errno::Errno,
             sys::socket::{MsgFlags, recv},
@@ -195,15 +196,18 @@ impl GatewayMaintenance {
             }
         };
         let now = Instant::now();
+        let mut more = false;
         if dirty {
-            if matches!(
-                self.current_topology()
-                    .map_err(|e| MaintenanceError::TopologyLost(e.into()))?,
-                TopologyEvent::AddressDirty
-            ) {
-                self.refresh_local_addresses()
-                    .map_err(MaintenanceError::AddressRefresh)?;
-            }
+            self.pending_address_dirty |= match self
+                .current_topology()
+                .map_err(|e| MaintenanceError::TopologyLost(e.into()))?
+            {
+                TopologyDrain::Drained(d) => d,
+                TopologyDrain::More(d) => {
+                    more = true;
+                    d
+                }
+            };
             self.link_check_at = Instant::now() + LINK_CHECK_INTERVAL;
         } else if !self.device_checks.is_empty() && now >= self.link_check_at {
             standby_identity(self.gateway.verify_link_fds())?;
@@ -214,7 +218,12 @@ impl GatewayMaintenance {
                 check_metadata(checked, now, &info.name, || maps.metadata_failures())?;
             }
         }
-        self.maintain_gateway(now)
+        if !more && std::mem::take(&mut self.pending_address_dirty) {
+            self.refresh_local_addresses()
+                .map_err(MaintenanceError::AddressRefresh)?;
+        }
+        self.maintain_gateway(now)?;
+        Ok(more)
     }
 }
 
@@ -286,7 +295,8 @@ impl Coordinator {
         let (maintenance, result) =
             result.context("XDP maintenance job lost; actual ownership retained")?;
         self.maintenance = Some(maintenance);
-        result.map_err(|error| self.record_error(error))
+        self.topology_dirty |= result.map_err(|error| self.record_error(error))?;
+        Ok(())
     }
 
     pub(super) fn poll_active_failure(&mut self, cx: &mut Context<'_>) -> Poll<anyhow::Error> {
@@ -767,6 +777,7 @@ impl CaptureInput {
         let mut coordinator = Coordinator {
             maintenance: Some(GatewayMaintenance {
                 topology: prepared.topology,
+                pending_address_dirty: false,
                 zones: prepared.zones,
                 links: prepared.links,
                 local_addresses: prepared.local_addresses,
@@ -895,8 +906,20 @@ impl Coordinator {
             backend.install_gateway(Some(self.gateway.clone()))?;
             self.gateway.commit();
         }
-        if let Err(error) = m.current_topology() {
-            return Err(self.record_error(MaintenanceError::TopologyLost(error.into())));
+        match drain_sync(
+            || m.current_topology(),
+            |dirty, d| {
+                *dirty |= d;
+                false
+            },
+        ) {
+            Ok(dirty) => {
+                m.pending_address_dirty |= dirty;
+                self.topology_dirty |= m.pending_address_dirty;
+            }
+            Err(error) => {
+                return Err(self.record_error(MaintenanceError::TopologyLost(error.into())));
+            }
         }
         *self.pname_support.write() = self.source_support;
         if self.relay_candidates().next().is_some() {

@@ -443,15 +443,14 @@ impl NlSock {
     pub(crate) fn recv_one(&self, buf: &mut Vec<u8>) -> io::Result<usize> {
         const MAX_BUF: usize = 1 << 20;
         loop {
-            let needed = match recv(
-                self.fd.as_raw_fd(),
-                &mut [0u8; 1],
-                MsgFlags::MSG_PEEK | MsgFlags::MSG_TRUNC,
-            ) {
-                Ok(needed) => needed,
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(error) => return Err(io::Error::from(error)),
-            };
+            let needed = rtnl::retry_eintr(|| {
+                recv(
+                    self.fd.as_raw_fd(),
+                    &mut [0u8; 1],
+                    MsgFlags::MSG_PEEK | MsgFlags::MSG_TRUNC,
+                )
+                .map_err(io::Error::from)
+            })?;
             if needed > MAX_BUF {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -461,11 +460,9 @@ impl NlSock {
             if needed > buf.len() {
                 buf.resize(needed, 0);
             }
-            let (received, source) = match recvfrom::<NetlinkAddr>(self.fd.as_raw_fd(), buf) {
-                Ok(received) => received,
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(error) => return Err(io::Error::from(error)),
-            };
+            let (received, source) = rtnl::retry_eintr(|| {
+                recvfrom::<NetlinkAddr>(self.fd.as_raw_fd(), buf).map_err(io::Error::from)
+            })?;
             if source.is_some_and(|source| source.pid() != 0) {
                 continue;
             }
@@ -474,7 +471,9 @@ impl NlSock {
     }
 
     pub(crate) fn send_datagram(&self, buf: &[u8]) -> io::Result<()> {
-        let sent = send(self.fd.as_raw_fd(), buf, MsgFlags::empty()).map_err(io::Error::from)?;
+        let sent = rtnl::retry_eintr(|| {
+            send(self.fd.as_raw_fd(), buf, MsgFlags::empty()).map_err(io::Error::from)
+        })?;
         if sent == buf.len() {
             Ok(())
         } else {
@@ -721,7 +720,7 @@ impl NlSock {
         r
     }
 
-    #[cfg(feature = "legacy-tc")]
+    #[cfg(any(feature = "legacy-tc", all(test, feature = "packet-ebpf")))]
     /// Delete a link by index.
     pub(crate) fn del_link(&mut self, ifindex: u32) -> io::Result<()> {
         let header = ifinfo(ifindex as i32, 0, 0);
@@ -971,3 +970,91 @@ mod tests;
 
 #[cfg(test)]
 mod tun_tests;
+
+#[cfg(test)]
+pub(crate) mod eintr {
+    use super::*;
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+    use std::{
+        os::unix::net::UnixDatagram,
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
+
+    static HITS: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn hit(_: libc::c_int) {
+        HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    struct Restore(SigAction);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the only sender has joined before restoring the child's original action.
+            unsafe { sigaction(Signal::SIGUSR2, &self.0) }.unwrap();
+        }
+    }
+
+    // Each caller runs alone in its own exact-test child process.
+    pub(crate) fn interrupt<T>(op: impl FnOnce() -> T, release: impl FnOnce() + Send) -> T {
+        let action = SigAction::new(SigHandler::Handler(hit), SaFlags::empty(), SigSet::empty());
+        // SAFETY: the child has exclusive use of SIGUSR2 and the handler only increments an atomic.
+        let (_restore, tid) = unsafe {
+            (
+                Restore(sigaction(Signal::SIGUSR2, &action).unwrap()),
+                // pthread_t is a pointer on musl and an integer on glibc.
+                libc::pthread_self() as usize,
+            )
+        };
+        HITS.store(0, Ordering::Relaxed);
+        thread::scope(|threads| {
+            threads.spawn(move || {
+                for _ in 0..50 {
+                    thread::sleep(Duration::from_millis(5));
+                    // SAFETY: the scoped sender joins before the target test thread can exit.
+                    assert_eq!(
+                        unsafe { libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR2) },
+                        0
+                    );
+                    if HITS.load(Ordering::Relaxed) >= 2 {
+                        break;
+                    }
+                }
+                release();
+            });
+            op()
+        })
+    }
+
+    pub(crate) fn pair() -> (UnixDatagram, UnixDatagram) {
+        let (tx, rx) = UnixDatagram::pair().unwrap();
+        tx.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        (tx, rx)
+    }
+
+    #[test]
+    fn blocking_send_retries_interrupted_call() {
+        const TEST: &str = "netlink::eintr::blocking_send_retries_interrupted_call";
+        if crate::test_support::run_exact_in_child("HONK_TEST_NL_EINTR", TEST) {
+            return;
+        }
+        let (tx, rx) = pair();
+        nix::sys::socket::setsockopt(&tx, nix::sys::socket::sockopt::SndBuf, &4096).unwrap();
+        tx.set_nonblocking(true).unwrap();
+        let data = [1; 512];
+        while tx.send(&data).is_ok() {}
+        tx.set_nonblocking(false).unwrap();
+        let nl = NlSock {
+            fd: tx.into(),
+            seq: 0,
+        };
+        let result = interrupt(
+            || nl.send_datagram(&data),
+            || {
+                rx.set_nonblocking(true).unwrap();
+                while rx.recv(&mut [0; 512]).is_ok() {}
+            },
+        );
+        assert!(HITS.load(Ordering::Relaxed) > 0);
+        result.expect("interrupted send must complete");
+    }
+}

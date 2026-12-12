@@ -113,6 +113,7 @@ pub(super) fn fleet_ports<'a>(
     geometry: &honk_xsk::PortBudget,
 ) -> io::Result<Vec<MemberPorts>> {
     let mut jumbo = false;
+    let mut widened = false;
     let mut plans = infos
         .clone()
         .map(|info| {
@@ -135,6 +136,7 @@ pub(super) fn fleet_ports<'a>(
             } else {
                 narrow
             };
+            widened |= base.rx_frames != narrow.rx_frames;
             member_mode(info, base, Some(mode), METADATA_LEN, rx_only)?;
             Ok(MemberPorts {
                 mode,
@@ -160,12 +162,8 @@ pub(super) fn fleet_ports<'a>(
     if affordable(&plans)? {
         return Ok(plans);
     }
-    if jumbo {
-        for (info, plan) in infos
-            .clone()
-            .zip(&mut plans)
-            .filter(|(info, _)| !single_frame(info.mtu))
-        {
+    if jumbo || widened {
+        for (info, plan) in infos.clone().zip(&mut plans) {
             plan.base = device_sizing(info.mtu).0;
         }
         if affordable(&plans)? {
@@ -287,13 +285,6 @@ pub(super) fn direct_relay_eligible(
         && owners == usize::from(workers)
         && members == 1
         && physical
-}
-
-fn register_gateway_auxiliary(
-    backend: &dyn crate::ebpf::PolicyBackend,
-    lan_count: usize,
-) -> anyhow::Result<()> {
-    backend.set_gateway_auxiliary(lan_count != 0)
 }
 
 pub(super) fn physical_owners(
@@ -1022,7 +1013,10 @@ pub(super) async fn prepare(
         Arc::new(publisher)
     };
     // Reload commands can run before the gateway publisher is installed.
-    register_gateway_auxiliary(backend.read().await.as_ref(), lan_count)?;
+    backend
+        .read()
+        .await
+        .set_gateway_auxiliary(lan_count != 0 || has_host)?;
     Ok(PreparedRuntime {
         devices,
         topology,
@@ -1048,18 +1042,6 @@ pub(super) async fn prepare(
         polling_budget: budget,
         diagnostics,
     })
-}
-
-#[cfg(test)]
-#[test]
-fn auxiliary_registration_counts_only_l3_lans() {
-    use crate::ebpf::{PolicyBackend, userspace::UserspaceBackend};
-
-    let backend = UserspaceBackend::new(Default::default(), Default::default());
-    for count in [1, honk_config::datapath::MAX_L3_LANS, 0] {
-        register_gateway_auxiliary(&backend, count).unwrap();
-        assert_eq!(backend.has_gateway_auxiliary(), count != 0);
-    }
 }
 
 #[cfg(test)]
@@ -1115,6 +1097,67 @@ fn auto_only_widens_the_budgeted_single_gateway_when_zerocopy_is_selected() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn widened_zerocopy_steps_down_under_real_ring_pressure() {
+        let info = crate::xdp::tests::member(1500, (0..8).collect());
+        let offset = |desc| libc::xdp_ring_offset {
+            producer: 0,
+            consumer: 4,
+            flags: 8,
+            desc,
+        };
+        let geometry = honk_xsk::PortBudget::from_offsets(libc::xdp_mmap_offsets {
+            rx: offset(30 << 20),
+            tx: offset(128),
+            fr: offset(128),
+            cr: offset(128),
+        })
+        .unwrap();
+        let remaining = CAPTURE_MEMORY / 2 + (64 << 20);
+        let fits = |tx: PortConfig| {
+            geometry
+                .fits::<Retained>(
+                    std::iter::once(tx).chain(std::iter::repeat_n(
+                        PortConfig::rx_only(tx.rx_frames, tx.ring_size),
+                        7,
+                    )),
+                    remaining,
+                )
+                .unwrap()
+        };
+        let wide = queue_sizing(info.mtu, 8, remaining).0;
+        assert_eq!(wide.rx_frames, 512);
+        assert!(!fits(wide));
+        assert!(fits(device_sizing(info.mtu).0));
+        let fleet = |bytes| {
+            fleet_ports(
+                std::iter::once(&info),
+                1,
+                Some(BindMode::ZeroCopy),
+                true,
+                bytes,
+                &geometry,
+            )
+        };
+        let plans = fleet(remaining).expect("the narrow fleet fits");
+        let tx = plans[0].queue(0);
+        assert_eq!(
+            (
+                tx.rx_frames,
+                tx.control_frames,
+                tx.bulk_frames,
+                tx.ring_size
+            ),
+            (256, 32, 480, 512)
+        );
+        assert_eq!(plans[0].mode, BindMode::ZeroCopy);
+        assert!((1..8).all(|id| !plans[0].queue(id).tx_enabled()));
+        assert_eq!(
+            fleet(240 << 20).err().unwrap().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+    }
+
     #[test]
     fn mixed_egress_never_grants_partial_checksums() {
         let tx = device_sizing(1500).0;

@@ -21,7 +21,7 @@ pub use bpf::{
     CaptureCounters, ConntrackKfuncs, OwnedXdpLink, ProgramQueueMaps, Programs, SkbConntrackKfuncs,
     XdpState, kernel_memory_bytes, xdp_absent, xdp_state,
 };
-pub use bpf::{HostConntrack, HostFifo, HostGatewayLoad};
+pub use bpf::{HostCleanupProgress, HostConntrack, HostFifo, HostGatewayLoad};
 #[cfg(feature = "host")]
 pub use bpf::{TunKernelOffsets, TunMaps, TunProgramConfig, TunPrograms, TunTraceTarget};
 pub use capture::{Capture, DecodeError, DecodedPacket, GeneralCapture, Protocol, Reject};
@@ -31,3 +31,4 @@ pub use port::{
     SocketStats, TX_METADATA_LEN, TxBatchWake, TxChecksumRequest, TxFrame, TxRegistration, TxSink,
     tx_metadata_fits,
 };
+pub use rtnl::TopologyDrain;

@@ -15,7 +15,7 @@ pub use gateway::GatewayReload;
 pub struct UserspaceBackend {
     policy: PolicyState,
     admission: Arc<AtomicBool>,
-    has_l3_lan_auxiliary: AtomicBool,
+    has_gateway_auxiliary: AtomicBool,
     pname_support: PnameSupportCell,
     mode_flags: u32,
     #[cfg(target_os = "linux")]
@@ -29,7 +29,7 @@ impl UserspaceBackend {
         Self {
             policy: PolicyState::default(),
             admission,
-            has_l3_lan_auxiliary: AtomicBool::new(false),
+            has_gateway_auxiliary: AtomicBool::new(false),
             pname_support,
             mode_flags: 0,
             #[cfg(target_os = "linux")]
@@ -63,11 +63,11 @@ impl PolicyBackend for UserspaceBackend {
     }
 
     fn has_gateway_auxiliary(&self) -> bool {
-        self.has_l3_lan_auxiliary.load(Ordering::Acquire)
+        self.has_gateway_auxiliary.load(Ordering::Acquire)
     }
 
     fn set_gateway_auxiliary(&self, present: bool) -> anyhow::Result<()> {
-        self.has_l3_lan_auxiliary.store(present, Ordering::Release);
+        self.has_gateway_auxiliary.store(present, Ordering::Release);
         Ok(())
     }
 
@@ -259,7 +259,7 @@ impl PolicyBackend for UserspaceBackend {
 
     async fn cleanup(&mut self) -> anyhow::Result<()> {
         self.admission.store(false, Ordering::SeqCst);
-        self.has_l3_lan_auxiliary.store(false, Ordering::Release);
+        self.has_gateway_auxiliary.store(false, Ordering::Release);
         #[cfg(target_os = "linux")]
         {
             self.gateway.dns_reload = gateway::GatewayDnsReload::Closed;

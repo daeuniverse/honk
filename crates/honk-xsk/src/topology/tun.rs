@@ -247,6 +247,7 @@ enum WatchState {
     Tun {
         spec: TunWatch,
         owned: (u32, TunStage),
+        dirty: bool,
         invalidated: bool,
     },
 }
@@ -291,7 +292,7 @@ impl Topology {
     pub fn wait_tun_device(spec: &TunSpec<'_>, ifindex: u32) -> io::Result<()> {
         let name = spec.validate()?;
         let deadline = Instant::now() + DUMP_TIMEOUT;
-        let mut watch = route_socket(true)?;
+        let mut watch = route_socket(RouteWatch::Full)?;
         let cookie = netns_cookie(watch.as_fd())?;
         let mut buffer = [0; RTNL_BUFFER_BYTES];
         loop {
@@ -302,7 +303,7 @@ impl Topology {
                 return Ok(());
             }
             wait_netlink(watch.as_fd(), libc::POLLIN, deadline)?;
-            watch = route_socket(true)?;
+            watch = route_socket(RouteWatch::Full)?;
         }
     }
 
@@ -316,7 +317,7 @@ impl Topology {
     fn watch_tun(spec: &TunSpec<'_>, owned: Option<(u32, TunStage)>) -> io::Result<Self> {
         let name = spec.validate()?;
         let deadline = Instant::now() + DUMP_TIMEOUT;
-        let fd = route_socket(true)?;
+        let fd = route_socket(RouteWatch::Full)?;
         let netns_cookie = netns_cookie(fd.as_fd())?;
         let mut buffer = [0; RTNL_BUFFER_BYTES];
         with_topology_dump(Some(netns_cookie), deadline, &mut buffer, |dump| {
@@ -339,16 +340,13 @@ impl Topology {
                         capture: spec.capture.to_vec(),
                     },
                     owned,
+                    dirty: false,
                     invalidated: false,
                 },
                 None => WatchState::Strict { invalidated: false },
             },
         };
-        let changed = if owned.is_some() {
-            topology.check_tun_changed_until(deadline, &mut buffer)?
-        } else {
-            topology.check_changed()?
-        };
+        let changed = topology.check_changed_until(deadline, &mut buffer)?;
         if changed {
             return Err(unsupported("routing topology changed during admission"));
         }
@@ -358,45 +356,29 @@ impl Topology {
     /// Sticky invalidation on lost authority or an owned TUN object change.
     /// TUN notifications concerning other objects trigger an admission recheck.
     pub fn check_changed(&mut self) -> io::Result<bool> {
-        if matches!(self.watch, WatchState::Tun { .. }) {
-            return self.check_tun_changed();
-        }
-        let invalidated = match &mut self.watch {
-            WatchState::Strict { invalidated } => invalidated,
-            WatchState::Tun { .. } => unreachable!(),
+        self.check_changed_until(Instant::now() + DUMP_TIMEOUT, &mut [0; RTNL_BUFFER_BYTES])
+    }
+
+    fn check_changed_until(&mut self, deadline: Instant, buffer: &mut [u8]) -> io::Result<bool> {
+        let WatchState::Strict { invalidated } = &mut self.watch else {
+            return drain_sync(
+                || self.check_tun_changed_until(deadline, buffer),
+                |acc, change| {
+                    *acc |= change;
+                    *acc
+                },
+            );
         };
         if *invalidated {
             return Ok(true);
         }
-        let mut byte = [0u8; 1];
-        loop {
-            // SAFETY: byte is writable; MSG_TRUNC discards the entire datagram.
-            let n = unsafe {
-                libc::recv(
-                    self.fd.as_raw_fd(),
-                    byte.as_mut_ptr().cast(),
-                    1,
-                    libc::MSG_DONTWAIT | libc::MSG_TRUNC,
-                )
-            };
-            if n >= 0 {
-                *invalidated = true;
-                return Ok(true);
-            }
-            let error = io::Error::last_os_error();
-            match error.kind() {
-                io::ErrorKind::WouldBlock => return Ok(false),
-                io::ErrorKind::Interrupted => continue,
-                _ => {
-                    *invalidated = true;
-                    return Err(error);
-                }
-            }
-        }
+        let result = crate::rtnl::retry_eintr(|| notification(self.fd.as_fd(), buffer));
+        *invalidated = !matches!(result, Ok(None));
+        result.map(|_| *invalidated)
     }
 
     /// Classifies notifications and rechecks the admitted TUN dependencies.
-    pub fn check_tun_changed(&mut self) -> io::Result<bool> {
+    pub fn check_tun_changed(&mut self) -> io::Result<TopologyDrain> {
         self.check_tun_changed_until(Instant::now() + DUMP_TIMEOUT, &mut [0; RTNL_BUFFER_BYTES])
     }
 
@@ -404,51 +386,39 @@ impl Topology {
         &mut self,
         deadline: Instant,
         buffer: &mut [u8],
-    ) -> io::Result<bool> {
+    ) -> io::Result<TopologyDrain> {
         let WatchState::Tun {
             spec,
             owned,
+            dirty,
             invalidated,
         } = &mut self.watch
         else {
             return Err(unsupported("watcher has no admitted TUN custody"));
         };
         if *invalidated {
-            return Ok(true);
+            return Ok(Drained(true));
         }
-        let result = (|| {
-            let mut changed = false;
-            let spec = spec.spec();
-            for turn in 0..64 {
-                let n = match receive_netlink(
-                    self.fd.as_fd(),
-                    buffer,
-                    "invalid topology notification sender or extent",
-                ) {
-                    Ok(n) => n,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
-                };
-                if tun_notifications(&buffer[..n], &spec, owned.0)? {
-                    return Ok(true);
-                }
-                changed = true;
-                if turn == 63 {
-                    return Err(malformed("topology notification drain bound exceeded"));
-                }
-            }
-            if changed {
+        let spec = spec.spec();
+        let result = drain_watch(|changed| {
+            let Some(n) = notification(self.fd.as_fd(), buffer)? else {
+                return Ok(false);
+            };
+            *changed = tun_notifications(&buffer[..n], &spec, owned.0)?;
+            *dirty = true;
+            Ok(!*changed)
+        })
+        .and_then(|turn| {
+            if turn == Drained(false) && *dirty {
                 let name = spec.validate()?;
                 with_topology_dump(Some(self.netns_cookie), deadline, buffer, |dump| {
                     dump.snapshot()?.admit_tun(&spec, name, Some(*owned))
                 })?;
+                *dirty = false;
             }
-            Ok(false)
-        })();
-        if !matches!(result, Ok(false)) {
-            *invalidated = true;
-        }
+            Ok(turn)
+        });
+        *invalidated = !matches!(result, Ok(Drained(false) | More(false)));
         result
     }
 }

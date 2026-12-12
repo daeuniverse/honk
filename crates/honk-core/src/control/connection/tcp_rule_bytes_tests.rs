@@ -174,53 +174,129 @@ fn counts(document: &Value) -> Vec<(u64, u64)> {
 }
 
 #[tokio::test]
-async fn tcp_selection_uses_the_generation_captured_before_sniff() -> anyhow::Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let dst = listener.local_addr()?;
-    let mut client = TcpStream::connect(dst).await?;
-    let (accepted, src) = listener.accept().await?;
-    let mut config = Config::default();
-    config.ensure_builtin_nodes();
-    config.global.nfqueue_enable = false;
-    config.global.dial_mode = "domain++".into();
-    config.routing.default_outbound = "captured".into();
-    config.groups.push(Group {
-        name: "captured".into(),
-        nodes: vec![honk_config::config::DIRECT_NODE_ID],
-        ..Default::default()
-    });
-    let cp = ControlPlane::new_with_dns(
-        config.clone(),
-        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
-        Router::from_config(&config.routing)?,
-        Arc::new(ProxyRegistry::default_resolver()?),
-        test_dns_forwarder(),
-    )?;
-    let handle = cp.spawn_handle();
-    let retirement = TestRetirement::start(&handle);
-    store_active_tcp_flow(&handle, dst, src).await?;
-    let mut serve = Box::pin(handle.serve_connection(accepted, src));
-    assert!(futures::poll!(&mut serve).is_pending());
-    config.groups[0].nodes = vec![honk_config::config::BLOCK_NODE_ID];
-    cp.reload_group_manager(&cp.published().load().config, Arc::new(config))
-        .await?;
-    let exchange = async {
-        client
-            .write_all(b"GET / HTTP/1.0\r\nHost: coherent.test\r\n\r\n")
-            .await?;
-        let (mut peer, _) = listener.accept().await?;
-        let mut prefix = [0; 3];
-        peer.read_exact(&mut prefix).await?;
-        assert_eq!(&prefix, b"GET");
-        drop(peer);
-        drop(client);
-        Ok::<_, anyhow::Error>(())
-    };
-    tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::try_join!(serve, exchange)
-    })
-    .await??;
-    retirement.join(&handle).await?;
+async fn kernel_tcp_selects_after_sniff_without_reinterpreting_a_group_slot() -> anyhow::Result<()>
+{
+    use honk_config::config::{BLOCK_NODE_ID as BLOCK, DIRECT_NODE_ID as DIRECT};
+    const PREFIX: &[u8] = b"GET / HTTP/1.0\r\nHost: coherent.test\r\n\r\n";
+    for case in ["allow", "deny", "full", "reorder", "removed", "reroute"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let dst = listener.local_addr()?;
+        let mut client = TcpStream::connect(dst).await?;
+        let (accepted, src) = listener.accept().await?;
+        let mut config = Config::default();
+        config.ensure_builtin_nodes();
+        config.global.nfqueue_enable = false;
+        config.global.dial_mode = if case == "reroute" {
+            "domain++"
+        } else {
+            "domain+"
+        }
+        .into();
+        config.routing.default_outbound = "captured".into();
+        let slotted = matches!(case, "reorder" | "removed" | "reroute");
+        config.groups.push(Group {
+            name: "captured".into(),
+            nodes: vec![if matches!(case, "allow" | "full") {
+                BLOCK
+            } else {
+                DIRECT
+            }],
+            ..Default::default()
+        });
+        config.groups.push(Group {
+            name: "other".into(),
+            nodes: vec![BLOCK],
+            ..Default::default()
+        });
+        let backend = crate::ebpf::mock::MockEbpfBackend::new();
+        if slotted {
+            let key = build_tuples_key(dst.ip(), dst.port(), src.ip(), src.port(), 6);
+            backend.routing_handoffs.lock().insert(
+                bytes_of(&key).try_into().unwrap(),
+                RoutingHandoffEntry {
+                    result: RoutingResult {
+                        outbound: OutboundIndex::UserBase as u8,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        let mut cp = ControlPlane::new_with_dns(
+            config.clone(),
+            Box::new(backend),
+            Router::from_config(&config.routing)?,
+            Arc::new(ProxyRegistry::default_resolver()?),
+            test_dns_forwarder(),
+        )?;
+        let native = crate::observe::test_support::attach(&mut cp).await;
+        native.flows.set_recording(true);
+        let handle = cp.spawn_handle();
+        let retirement = TestRetirement::start(&handle);
+        store_active_tcp_flow(&handle, dst, src).await?;
+        let mut serve = Box::pin(handle.serve_connection(accepted, src));
+        assert!(futures::poll!(&mut serve).is_pending());
+        match case {
+            "reorder" => config.groups.swap(0, 1),
+            "removed" | "reroute" => {
+                config.groups.remove(0);
+                config.routing.default_outbound = "direct".into();
+            }
+            "deny" => config.groups[0].nodes = vec![BLOCK],
+            _ => config.groups[0].nodes = vec![DIRECT],
+        }
+        if case == "full" || case == "reroute" {
+            assert!(cp.reload_runtime_config(config, Default::default()).await);
+        } else {
+            cp.reload_group_manager(&cp.published().load().config, Arc::new(config))
+                .await?;
+        }
+        client.write_all(PREFIX).await?;
+        client.shutdown().await?;
+        let exchange = async {
+            if matches!(case, "deny" | "removed") {
+                let result = tokio::select! {
+                    r = serve => r,
+                    _ = listener.accept() => panic!("retired or blocked decision connected: {case}"),
+                };
+                if case == "removed" {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("handoff group retired")
+                    );
+                } else {
+                    result?;
+                    let filter = crate::observe::flows::read::Filters::new(
+                        "tcp".into(),
+                        "blocked".into(),
+                        None,
+                        false,
+                        1,
+                    );
+                    let page = native.flows.test_page(filter, None);
+                    assert_eq!(page["flows"].as_array().unwrap().len(), 1);
+                }
+            } else {
+                let mut peer = tokio::select! {
+                    r = serve.as_mut() => panic!("{case}: expected live post-sniff selection, got {r:?}"),
+                    result = listener.accept() => result?.0,
+                };
+                let exchange = async {
+                    let mut prefix = Vec::new();
+                    peer.read_to_end(&mut prefix).await?;
+                    assert_eq!(prefix, PREFIX, "{case}: replayed or lost sniff prefix");
+                    peer.shutdown().await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::try_join!(serve, exchange)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), exchange).await??;
+        retirement.join(&handle).await?;
+    }
     Ok(())
 }
 

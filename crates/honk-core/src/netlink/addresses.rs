@@ -80,25 +80,28 @@ impl AddressObserver {
         if self.state == AddressState::Desynchronized {
             return Err(invalid("address observer desynchronized"));
         }
-        match self.drain_changes() {
+        match rtnl::drain_sync(
+            || self.drain_changes(),
+            |acc, dirty| {
+                *acc |= dirty;
+                false
+            },
+        ) {
             Ok(changed) => Ok(changed),
             Err(error) => self.fail(error),
         }
     }
 
-    fn drain_changes(&mut self) -> io::Result<bool> {
+    fn drain_changes(&mut self) -> io::Result<rtnl::TopologyDrain> {
         let before = self.generation;
-        for _ in 0..64 {
-            let (n, group) = match self.receive_datagram(true) {
-                Ok(Some(datagram)) => datagram,
-                Ok(None) => return Ok(before != self.generation),
-                Err(error) => return Err(error),
+        rtnl::drain_watch(|changed| {
+            let Some((n, group)) = self.receive_datagram(true)? else {
+                return Ok(false);
             };
             self.drain_datagram(n, group)?;
-        }
-        Err(invalid(
-            "address observer notification drain bound exceeded",
-        ))
+            *changed = before != self.generation;
+            Ok(true)
+        })
     }
 
     fn drain_datagram(&mut self, n: usize, group: u32) -> io::Result<()> {
@@ -161,52 +164,61 @@ impl AddressObserver {
             } else {
                 MsgFlags::empty()
             };
-        let needed = match recv(self.socket.fd.as_raw_fd(), &mut [0; 1], flags) {
+        let needed = match rtnl::retry_eintr(|| {
+            recv(self.socket.fd.as_raw_fd(), &mut [0; 1], flags).map_err(io::Error::from)
+        }) {
             Ok(n) => n,
-            Err(nix::errno::Errno::EAGAIN) if nonblocking => return Ok(None),
-            Err(nix::errno::Errno::EAGAIN) => return Err(io::ErrorKind::TimedOut.into()),
-            Err(error) => return Err(error.into()),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return if nonblocking {
+                    Ok(None)
+                } else {
+                    Err(io::ErrorKind::TimedOut.into())
+                };
+            }
+            Err(error) => return Err(error),
         };
         if needed == 0 || needed > self.receive.len() {
             return Err(invalid("address observer datagram truncated/oversize"));
         }
-        // SAFETY: zero initializes the receive-only address and msghdr; all supplied
-        // pointers refer to live, writable buffers for this synchronous recvmsg.
-        let mut source: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-        let mut control = [0usize; 8];
-        let mut vector = libc::iovec {
-            iov_base: self.receive.as_mut_ptr().cast(),
-            iov_len: self.receive.len(),
-        };
-        message.msg_name = (&mut source as *mut libc::sockaddr_nl).cast();
-        message.msg_namelen = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
-        message.msg_iov = &mut vector;
-        message.msg_iovlen = 1;
-        message.msg_control = control.as_mut_ptr().cast();
-        message.msg_controllen = std::mem::size_of_val(&control) as _;
-        // SAFETY: the initialized msghdr borrows the buffers above only for this call.
-        let received = unsafe {
-            libc::recvmsg(
-                self.socket.fd.as_raw_fd(),
-                &mut message,
-                if nonblocking { libc::MSG_DONTWAIT } else { 0 },
-            )
-        };
-        if received < 0 {
-            let error = io::Error::last_os_error();
-            return Err(
-                if !nonblocking && error.kind() == io::ErrorKind::WouldBlock {
-                    io::ErrorKind::TimedOut.into()
-                } else {
-                    error
-                },
-            );
-        }
-        Ok(Some((
-            received as usize,
-            datagram_group(needed, received as usize, &source, &message, &control)?,
-        )))
+        rtnl::retry_eintr(|| {
+            // SAFETY: zero initializes the receive-only address and msghdr; all supplied
+            // pointers refer to live, writable buffers for this synchronous recvmsg.
+            let mut source: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+            let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+            let mut control = [0usize; 8];
+            let mut vector = libc::iovec {
+                iov_base: self.receive.as_mut_ptr().cast(),
+                iov_len: self.receive.len(),
+            };
+            message.msg_name = (&mut source as *mut libc::sockaddr_nl).cast();
+            message.msg_namelen = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+            message.msg_iov = &mut vector;
+            message.msg_iovlen = 1;
+            message.msg_control = control.as_mut_ptr().cast();
+            message.msg_controllen = std::mem::size_of_val(&control) as _;
+            // SAFETY: the initialized msghdr borrows the buffers above only for this call.
+            let received = unsafe {
+                libc::recvmsg(
+                    self.socket.fd.as_raw_fd(),
+                    &mut message,
+                    if nonblocking { libc::MSG_DONTWAIT } else { 0 },
+                )
+            };
+            if received < 0 {
+                let error = io::Error::last_os_error();
+                return Err(
+                    if !nonblocking && error.kind() == io::ErrorKind::WouldBlock {
+                        io::ErrorKind::TimedOut.into()
+                    } else {
+                        error
+                    },
+                );
+            }
+            Ok(Some((
+                received as usize,
+                datagram_group(needed, received as usize, &source, &message, &control)?,
+            )))
+        })
     }
     fn dump(&mut self) -> io::Result<()> {
         self.socket.seq = self
@@ -514,6 +526,33 @@ fn parse_address(bytes: &[u8]) -> io::Result<Option<IpAddr>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blocking_peek_retries_before_checking_sender() {
+        const TEST: &str =
+            "netlink::addresses::tests::blocking_peek_retries_before_checking_sender";
+        if crate::test_support::run_exact_in_child("HONK_TEST_NL_EINTR", TEST) {
+            return;
+        }
+        let (tx, rx) = eintr::pair();
+        let mut o = observer();
+        o.socket.fd = rx.into();
+        let error = eintr::interrupt(
+            || o.receive_datagram(false),
+            || {
+                tx.send(b"packet").unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::InvalidData,
+            "unnamed source must be rejected after retry"
+        );
+        tx.send(b"bad").unwrap();
+        assert!(o.poll_changes().is_err());
+        assert_eq!(o.state(), AddressState::Desynchronized);
+    }
+
     fn observer() -> AddressObserver {
         let socket = NlSock::new().unwrap();
         let ns = rtnl::netns_cookie(socket.fd.as_fd()).unwrap();

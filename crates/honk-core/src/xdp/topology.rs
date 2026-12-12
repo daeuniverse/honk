@@ -18,8 +18,9 @@ impl InterfaceRole {
 use honk_ebpf_common::xdp_gateway::CaptureRealmKey;
 use honk_netstack::MemoryBudget;
 use honk_xsk::{
+    TopologyDrain,
     device::DeviceInfo,
-    topology::{CaptureWatch, CaptureWatchEvent, capture_layout},
+    topology::{CaptureWatch, capture_layout},
 };
 
 pub(crate) struct CaptureRealm {
@@ -199,11 +200,6 @@ pub(crate) struct CaptureTopology {
     watch: CaptureWatch,
 }
 
-pub(crate) enum TopologyEvent {
-    Quiet,
-    AddressDirty,
-}
-
 impl CaptureTopology {
     pub(crate) fn admit(plan: &CapturePlan, budget: &Arc<MemoryBudget>) -> io::Result<Self> {
         let indices: Vec<_> = plan
@@ -247,11 +243,8 @@ impl CaptureTopology {
     pub(crate) fn expect_program(&mut self, ifindex: u32, program_id: u32) {
         self.watch.expect_program(ifindex, program_id);
     }
-    pub(crate) fn check(&mut self) -> io::Result<TopologyEvent> {
-        self.watch.check().map(|event| match event {
-            CaptureWatchEvent::Quiet => TopologyEvent::Quiet,
-            CaptureWatchEvent::AddressDirty => TopologyEvent::AddressDirty,
-        })
+    pub(crate) fn check(&mut self) -> io::Result<TopologyDrain> {
+        self.watch.check()
     }
 }
 

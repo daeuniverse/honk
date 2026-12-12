@@ -314,12 +314,6 @@ fn capture_layout_snapshot(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureWatchEvent {
-    Quiet,
-    AddressDirty,
-}
-
 pub struct CaptureWatch {
     fd: OwnedFd,
     buffer: CaptureBuffer,
@@ -334,7 +328,7 @@ impl CaptureWatch {
     pub fn new(indices: &[u32], budget: &Arc<MemoryBudget>) -> io::Result<Self> {
         let mut buffer = CaptureBuffer::new(budget)?;
         let deadline = Instant::now() + DUMP_TIMEOUT;
-        let fd = route_socket(true)?;
+        let fd = route_socket(RouteWatch::LinkAndAddr)?;
         let current = with_topology_dump(
             Some(netns_cookie(fd.as_fd())?),
             deadline,
@@ -383,46 +377,19 @@ impl CaptureWatch {
         }
     }
 
-    pub fn check(&mut self) -> io::Result<CaptureWatchEvent> {
-        self.check_with(Self::receive)
-    }
-
-    fn check_with(
-        &mut self,
-        receive: impl FnOnce(&mut Self) -> io::Result<CaptureWatchEvent>,
-    ) -> io::Result<CaptureWatchEvent> {
+    pub fn check(&mut self) -> io::Result<TopologyDrain> {
         if self.invalidated {
             return Err(unsupported("captured topology lost authority"));
         }
-        let result = receive(self);
-        if result.is_err() {
-            self.invalidated = true;
-        }
-        result
-    }
-
-    fn receive(&mut self) -> io::Result<CaptureWatchEvent> {
-        let mut dirty = false;
-        for _ in 0..64 {
-            let length = match receive_netlink(
-                self.fd.as_fd(),
-                &mut self.buffer.bytes,
-                "invalid capture notification sender or extent",
-            ) {
-                Ok(length) => length,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(if dirty {
-                        CaptureWatchEvent::AddressDirty
-                    } else {
-                        CaptureWatchEvent::Quiet
-                    });
-                }
-                Err(error) => return Err(error),
+        let result = drain_watch(|dirty| {
+            let Some(n) = notification(self.fd.as_fd(), &mut self.buffer.bytes)? else {
+                return Ok(false);
             };
-            dirty |= self.datagram(&self.buffer.bytes[..length], crate::bpf::xdp_state)?;
-        }
-        Err(malformed("capture notification drain bound exceeded"))
+            *dirty |= self.datagram(&self.buffer.bytes[..n], crate::bpf::xdp_state)?;
+            Ok(true)
+        });
+        self.invalidated = result.is_err();
+        result
     }
 
     fn datagram(
@@ -912,7 +879,7 @@ mod tests {
             .push(16, &capture_link_body(2, 1500, 0x10001))
             .unwrap();
         let watch = CaptureWatch {
-            fd: route_socket(false).unwrap(),
+            fd: route_socket(RouteWatch::None).unwrap(),
             buffer: CaptureBuffer::new(&MemoryBudget::new(RTNL_BUFFER_BYTES)).unwrap(),
             links: snapshot.links,
             programs: Vec::new(),
@@ -973,7 +940,7 @@ mod tests {
         attribute(&mut bond, 18, &info);
         snapshot.push(16, &bond).unwrap();
         let watch = CaptureWatch {
-            fd: route_socket(false).unwrap(),
+            fd: route_socket(RouteWatch::None).unwrap(),
             buffer: CaptureBuffer::new(&MemoryBudget::new(RTNL_BUFFER_BYTES)).unwrap(),
             links: snapshot.links,
             programs: Vec::new(),
@@ -1014,7 +981,7 @@ mod tests {
         let baseline = capture_link_body(2, 1500, 1);
         snapshot.push(16, &baseline).unwrap();
         let mut watch = CaptureWatch {
-            fd: route_socket(false).unwrap(),
+            fd: route_socket(RouteWatch::None).unwrap(),
             buffer: CaptureBuffer::new(&MemoryBudget::new(RTNL_BUFFER_BYTES)).unwrap(),
             links: snapshot.links,
             programs: Vec::new(),
@@ -1089,18 +1056,39 @@ mod tests {
                 .datagram(&capture_notification(16, &baseline), |_| Ok(foreign))
                 .is_err()
         );
+        let (tx, rx) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        watch.fd = rx.into();
+        tx.send(&baseline).unwrap();
         assert_eq!(
-            watch
-                .check_with(|_| Err(io::Error::from_raw_os_error(libc::ENOBUFS)))
-                .unwrap_err()
-                .raw_os_error(),
-            Some(libc::ENOBUFS)
+            watch.check().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
         );
-        assert!(
-            watch
-                .check_with(|_| panic!("lost watch cannot regain authority"))
-                .is_err()
+        assert_eq!(
+            watch.check().unwrap_err().kind(),
+            io::ErrorKind::Unsupported,
+            "a lost watch cannot regain authority on an empty turn"
         );
+    }
+
+    #[test]
+    fn capture_watch_subscribes_only_to_link_and_address_notifications() {
+        let watch = CaptureWatch::new(&[], &MemoryBudget::new(RTNL_BUFFER_BYTES)).unwrap();
+        let mut len = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+        // SAFETY: getsockname writes into a live, fully sized, zero-initialized address.
+        let address = unsafe {
+            let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+            assert_eq!(
+                libc::getsockname(
+                    watch.fd.as_raw_fd(),
+                    std::ptr::from_mut(&mut addr).cast(),
+                    &mut len
+                ),
+                0
+            );
+            addr
+        };
+        assert_eq!(len as usize, size_of::<libc::sockaddr_nl>());
+        assert_eq!(address.nl_groups, 0x111);
     }
 
     #[test]

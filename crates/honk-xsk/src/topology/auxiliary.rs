@@ -2,6 +2,7 @@ use std::sync::Mutex;
 
 use super::*;
 use crate::HostFifo;
+use std::ops::ControlFlow::{self, Break, Continue};
 
 const TC_H_INGRESS: u32 = 0xffff_fff1;
 const TC_H_CLSACT_INGRESS: u32 = 0xffff_fff2;
@@ -33,8 +34,9 @@ pub struct AuxLinkInfo {
     pub up: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HostLinkChange {
+    #[default]
     Unchanged,
     Refresh(AuxLinkInfo),
     Rebind,
@@ -208,6 +210,8 @@ struct WatchState {
     observed: ObservedAuxLink,
     broadcasts: Option<Ipv4Broadcasts>,
     refused_selector: Option<LinkNotificationSelector>,
+    pending_recheck: bool,
+    pending_broadcasts_dirty: bool,
 }
 
 type Ipv4Broadcasts = ([Ipv4Addr; MAX_BROADCASTS], usize);
@@ -227,8 +231,30 @@ impl OuterRead {
 }
 
 impl WatchState {
+    fn accumulate(&mut self, turn: TopologyDrain<Changes>) -> ControlFlow<HostLinkChange, Changes> {
+        use HostLinkChange::{Rebind, Unchanged};
+        let mut changes = match turn {
+            More(c) if !c.invalidated => {
+                self.pending_recheck |= c.recheck;
+                self.pending_broadcasts_dirty |= c.broadcasts_dirty;
+                return Break(Unchanged);
+            }
+            More(_) => {
+                self.pending_recheck = false;
+                self.pending_broadcasts_dirty = false;
+                return Break(Rebind);
+            }
+            Drained(c) => c,
+        };
+        changes.recheck |= std::mem::take(&mut self.pending_recheck);
+        changes.broadcasts_dirty |= std::mem::take(&mut self.pending_broadcasts_dirty);
+        Continue(changes)
+    }
+
     fn record_outer(&mut self, result: io::Result<OuterRead>) -> io::Result<Option<AuxLinkInfo>> {
         let read = result?;
+        self.pending_recheck = false;
+        self.pending_broadcasts_dirty = false;
         if read.info.is_ok() {
             self.observed.selector = read.selector;
             self.observed.host_lower = read.host_lower;
@@ -326,7 +352,7 @@ impl AuxLinkWatch {
         } else {
             None
         };
-        let fd = route_socket(true)?;
+        let fd = route_socket(RouteWatch::Full)?;
         join_group(fd.as_fd(), libc::RTNLGRP_TC)?;
         join_group(fd.as_fd(), libc::RTNLGRP_NEXTHOP)?;
         Ok(Self {
@@ -341,6 +367,8 @@ impl AuxLinkWatch {
                 },
                 broadcasts: None,
                 refused_selector: None,
+                pending_recheck: false,
+                pending_broadcasts_dirty: false,
             }),
             host_capture,
         })
@@ -634,8 +662,10 @@ impl AuxLinkWatch {
         name: &str,
         previous: Option<AuxLinkInfo>,
         inner: Option<(&str, u32, u32)>,
-    ) -> io::Result<bool> {
-        Ok(self.changed_outer(name, previous, inner)? != HostLinkChange::Unchanged)
+    ) -> io::Result<TopologyDrain> {
+        Ok(self
+            .changed_outer(name, previous, inner)?
+            .map(|event| event != HostLinkChange::Unchanged))
     }
 
     pub fn changed_host(
@@ -643,7 +673,7 @@ impl AuxLinkWatch {
         name: &str,
         previous: Option<AuxLinkInfo>,
         inner: Option<(&str, u32, u32)>,
-    ) -> io::Result<HostLinkChange> {
+    ) -> io::Result<TopologyDrain<HostLinkChange>> {
         if self.host_capture.is_none() {
             return Err(malformed(
                 "Host notification requires the configured capture roots",
@@ -657,17 +687,37 @@ impl AuxLinkWatch {
         name: &str,
         previous: Option<AuxLinkInfo>,
         inner: Option<(&str, u32, u32)>,
-    ) -> io::Result<HostLinkChange> {
+    ) -> io::Result<TopologyDrain<HostLinkChange>> {
+        use HostLinkChange::{Rebind, Unchanged};
+        let host = self.host_capture.is_some();
         let outer_name = interface_name(name.as_bytes())?;
         let inner_key = inner
             .map(|(name, index, mtu)| interface_name(name.as_bytes()).map(|key| (key, index, mtu)))
             .transpose()?;
-        let changes = self.drain(outer_name, previous, inner_key)?;
+        let state = self.state.get_mut().map_err(watch_poisoned)?;
+        let turn = drain_watch(|changes: &mut Changes| {
+            let Some(n) = notification(self.fd.as_fd(), &mut state.buffer.bytes)? else {
+                return Ok(false);
+            };
+            let (observed, broadcasts) = state.notification_context(previous);
+            changes.inspect(
+                &state.buffer.bytes[..n],
+                outer_name,
+                previous,
+                inner_key,
+                observed,
+                broadcasts,
+            )?;
+            Ok(true)
+        })?;
+        let changes = match state.accumulate(turn) {
+            Continue(changes) => changes,
+            Break(change) => return Ok(More(change)),
+        };
         if changes.invalidated
-            || (changes.broadcasts_dirty || (self.host_capture.is_some() && changes.recheck))
-                && previous.is_none()
+            || (changes.broadcasts_dirty || (host && changes.recheck)) && previous.is_none()
         {
-            return Ok(HostLinkChange::Rebind);
+            return Ok(Drained(Rebind));
         }
         if changes.recheck
             && let Some((name, index, mtu)) = inner
@@ -677,63 +727,29 @@ impl AuxLinkWatch {
         if (changes.recheck || changes.broadcasts_dirty)
             && let Some(old) = previous
         {
-            let host = self.host_capture.is_some();
-            let before = self.state.get_mut().map_err(watch_poisoned)?;
-            let broadcasts = before.broadcasts;
-            let lower = before.observed.host_lower.clone();
+            let state = self.state.get_mut().map_err(watch_poisoned)?;
+            let broadcasts = state.broadcasts;
+            let lower = state.observed.host_lower.clone();
             let new = match self.read_outer(name, !host) {
                 Ok(Some(info)) => info,
-                Ok(None) => return Ok(HostLinkChange::Rebind),
+                Ok(None) => return Ok(Drained(Rebind)),
                 Err(e) if self.host_capture.is_some() && e.kind() == io::ErrorKind::Unsupported => {
-                    return Ok(HostLinkChange::Rebind);
+                    return Ok(Drained(Rebind));
                 }
                 Err(e) => return Err(e),
             };
             let after = self.state.get_mut().map_err(watch_poisoned)?;
             if host && lower != after.observed.host_lower {
-                return Ok(HostLinkChange::Rebind);
+                return Ok(Drained(Rebind));
             }
-            return Ok(HostLinkChange::compare(
+            return Ok(Drained(HostLinkChange::compare(
                 old,
                 new,
                 host,
                 after.broadcasts != broadcasts,
-            ));
+            )));
         }
-        Ok(HostLinkChange::Unchanged)
-    }
-
-    fn drain(
-        &mut self,
-        name: InterfaceName,
-        previous: Option<AuxLinkInfo>,
-        inner: Option<(InterfaceName, u32, u32)>,
-    ) -> io::Result<Changes> {
-        let mut changes = Changes::default();
-        let state = self.state.get_mut().map_err(watch_poisoned)?;
-        for _ in 0..64 {
-            let buffer = &mut state.buffer.bytes;
-            let length = match receive_netlink(
-                self.fd.as_fd(),
-                buffer,
-                "invalid auxiliary notification sender or extent",
-            ) {
-                Ok(length) => length,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(changes),
-                Err(error) => return Err(error),
-            };
-            let (observed, broadcasts) = state.notification_context(previous);
-            changes.inspect(
-                &state.buffer.bytes[..length],
-                name,
-                previous,
-                inner,
-                observed,
-                broadcasts,
-            )?;
-        }
-        Err(malformed("auxiliary notification drain bound exceeded"))
+        Ok(Drained(Unchanged))
     }
 }
 

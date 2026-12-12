@@ -297,7 +297,37 @@ fn outer_read_preserves_admission_on_refusal_or_interruption() {
         observed: ObservedAuxLink::default(),
         broadcasts: None,
         refused_selector: None,
+        pending_recheck: true,
+        pending_broadcasts_dirty: true,
     };
+    use TopologyDrain::{Drained, More};
+    let changes = state
+        .accumulate(Drained(Changes::default()))
+        .continue_value()
+        .unwrap();
+    assert!(changes.recheck && changes.broadcasts_dirty);
+    assert!(!state.pending_recheck && !state.pending_broadcasts_dirty);
+    let burst = || {
+        More(Changes {
+            recheck: true,
+            broadcasts_dirty: true,
+            ..Default::default()
+        })
+    };
+    assert!(matches!(
+        state.accumulate(burst()),
+        Break(HostLinkChange::Unchanged)
+    ));
+    assert!(state.pending_recheck && state.pending_broadcasts_dirty);
+    assert!(matches!(
+        state.accumulate(More(Changes {
+            invalidated: true,
+            ..Default::default()
+        })),
+        Break(HostLinkChange::Rebind)
+    ));
+    assert!(!state.pending_recheck && !state.pending_broadcasts_dirty);
+    assert!(state.accumulate(burst()).is_break());
     let name = interface_name(b"aux0").unwrap();
     let mut broadcasts = ([Ipv4Addr::UNSPECIFIED; MAX_BROADCASTS], 1);
     broadcasts.0[0] = Ipv4Addr::new(192, 0, 2, 255);
@@ -311,6 +341,7 @@ fn outer_read_preserves_admission_on_refusal_or_interruption() {
         info: Ok(Some(ACTIVE)),
     };
     assert_eq!(state.record_outer(Ok(admitted)).unwrap(), Some(ACTIVE));
+    assert!(!state.pending_recheck && !state.pending_broadcasts_dirty);
 
     for default_refused in [true, false] {
         let refused = OuterRead {

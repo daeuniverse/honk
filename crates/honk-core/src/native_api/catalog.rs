@@ -738,6 +738,7 @@ pub(super) async fn groups(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
+    let _backend = state.backend.read().await;
     let current = state.published.load();
     let config = &current.config;
     let identity = current.catalog.clone().expect("attached observation");
@@ -810,6 +811,7 @@ async fn group_document(
     view: GroupView,
 ) -> Result<(Value, String), ApiError> {
     parse_query(uri, &[], id)?;
+    let _backend = state.backend.read().await;
     let current = state.published.load();
     let identity = current.catalog.clone().expect("attached observation");
     let manager = current.group_manager.clone();

@@ -2149,6 +2149,70 @@ async fn mode_reset_failure_still_restarts_warm_and_syncs_probes() {
     cp.stop_selector_warm_coordinator().await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cancelling_during_or_after_fence_requires_a_full_recovery() {
+    for physical in [false, true] {
+        let mut cp = if physical {
+            preregistered_packet_plane(polling_config(), false).await
+        } else {
+            test_cp_with_nfq(true).await
+        };
+        let gate = Arc::new(tokio::sync::RwLock::new(()));
+        cp.before_root = Some(gate.clone());
+        let drain = DrainTracker::new();
+        for during in [true, false] {
+            let active = cp.published.load();
+            let mut next = (*active.config).clone();
+            next.global.check_tolerance_ms += 1;
+            let flags = cp.datapath_flags.get().unwrap();
+            let root = gate.read().await;
+            let mut reload = Box::pin(cp.apply_runtime_config(next, Default::default(), &drain));
+            if during {
+                let hold = flags.publication().await;
+                assert!(futures::poll!(&mut reload).is_pending());
+                assert!(!drain.should_reject());
+                drop(reload);
+                drop(hold);
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while gate.try_read().is_ok() {
+                        tokio::select! {
+                            result = &mut reload => panic!("reload ended before publication: {result:?}"),
+                            () = tokio::task::yield_now() => {}
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(drain.should_reject());
+                drop(reload);
+            }
+            drop(root);
+            assert!(
+                !cp.is_datapath_healthy(),
+                "cancelled fence escaped: during={during} physical={physical}"
+            );
+            assert!(drain.should_reject() && cp.drain_tracker.should_reject());
+            assert_eq!(cp.published.load().generation, active.generation);
+            let generation = active.generation + 1;
+            assert_eq!(
+                cp.apply_runtime_config((*active.config).clone(), Default::default(), &drain)
+                    .await,
+                ReloadOutcome::Committed { generation }
+            );
+            assert!(!drain.should_reject() && !cp.drain_tracker.should_reject());
+            assert_eq!(
+                cp.apply_runtime_config((*active.config).clone(), Default::default(), &drain)
+                    .await,
+                ReloadOutcome::Noop { generation }
+            );
+        }
+        cp.stop_udp_warm_coordinator().await;
+        cp.stop_selector_warm_coordinator().await;
+    }
+}
+
 /// A fence failure rejects the reload before anything was torn down, so the
 /// datapath must stay healthy and keep admitting: restore old flags, reopen
 /// NFQUEUE, and leave both drain trackers alone.
@@ -2785,7 +2849,10 @@ async fn reload_timeout_keeps_runtime_and_restores_admission() {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn preregistered_packet_plane(config: Config, has_l3_lan: bool) -> ControlPlane {
+pub(crate) async fn preregistered_packet_plane(
+    config: Config,
+    has_gateway_auxiliary: bool,
+) -> ControlPlane {
     use crate::ebpf::userspace::UserspaceBackend;
 
     let backend = UserspaceBackend::new(
@@ -2794,7 +2861,9 @@ pub(crate) async fn preregistered_packet_plane(config: Config, has_l3_lan: bool)
             crate::ebpf::PnameSupport::Unavailable,
         )),
     );
-    backend.set_gateway_auxiliary(has_l3_lan).unwrap();
+    backend
+        .set_gateway_auxiliary(has_gateway_auxiliary)
+        .unwrap();
     let resolver = DnsResolver::new(&config.dns).unwrap();
     let forwarder = resolver.service().resources();
     let router = Router::from_config(&config.routing).unwrap();
@@ -2825,16 +2894,16 @@ async fn auxiliary_reload_is_fenced_before_publisher_registration() {
             "HONK_PREREGISTERED_HOST_CHILD",
             "control::reload_tests::auxiliary_reload_is_fenced_before_publisher_registration",
         ) {
-        &[("host: eth0", false)]
+        &[("host: eth0", true)]
     } else {
         &[("lan: dut0, wg0?", true), ("lan: dut0", false)]
     };
-    for &(ports, has_l3_lan) in cases {
+    for &(ports, has_gateway_auxiliary) in cases {
         let source = format!(
             "global {{ nfqueue_enable: false\n dial_mode: ip }}\ndatapath {{ xdp {{\n dns_projection: false\n {ports}\n}} }}\nrouting {{ fallback: direct }}"
         );
         let config = honk_config::parser::parse_dae_config(&source).unwrap();
-        let cp = preregistered_packet_plane(config, has_l3_lan).await;
+        let cp = preregistered_packet_plane(config, has_gateway_auxiliary).await;
         let drain = DrainTracker::new();
         let mut next = cp.published.load().config.as_ref().clone();
         next.global.check_tolerance_ms += 1;
@@ -2855,7 +2924,7 @@ async fn auxiliary_reload_is_fenced_before_publisher_registration() {
             .await;
         assert_eq!(
             outcome,
-            if has_l3_lan {
+            if has_gateway_auxiliary {
                 ReloadOutcome::Rejected
             } else {
                 ReloadOutcome::Noop {

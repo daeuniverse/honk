@@ -436,6 +436,41 @@ fn owned_packet_cancel_during_sniff_needs_no_owner_or_packet_driver() -> anyhow:
 }
 
 #[test]
+fn direct_join_cancellation_is_not_auxiliary_or_runtime_shutdown() {
+    use crate::group::ScoreOutcome;
+    use honk_config::config::DIRECT_NODE_ID;
+    use std::time::Instant;
+    for (active, shutdown) in [(true, false), (false, false), (true, true)] {
+        let mut config = config();
+        select_leaf(&mut config, DIRECT_NODE_ID);
+        config.groups[0].policy = honk_config::group::GroupPolicy::Score;
+        let manager = GroupManager::new(&config.groups, &config.nodes);
+        let context = tcp_score_context("127.0.0.1:443".parse().unwrap(), None, IpVersion::V4);
+        let route = || {
+            manager
+                .score_route_for_group(MEASURED_SELECTOR, DIRECT_NODE_ID, context.clone())
+                .unwrap()
+        };
+        let old = Instant::now() - Duration::from_secs(301);
+        for _ in 0..3 {
+            route()
+                .admit(old)
+                .unwrap()
+                .finish(ScoreOutcome::NodeFailure, false, false, old);
+        }
+        for _ in 0..3 {
+            let meter = crate::observe::meter::CoreFlowMeter::admit(&route()).unwrap();
+            meter.setup_succeeded_tcp(Duration::from_millis(1), true);
+            let terminal = relay_retirement(Some(&meter), active, shutdown);
+            assert_eq!(terminal.outcome().1, "intentional_retirement");
+            meter.finish(ScoreOutcome::NodeFailure);
+        }
+        // Three inconclusive half-open attempts re-arm backoff. Shutdown only releases leases.
+        assert_eq!(route().admit(Instant::now()).is_err(), active && !shutdown);
+    }
+}
+
+#[test]
 fn owned_packet_direct_relays_with_shared_thread_frozen_and_joins_on_abort() -> anyhow::Result<()> {
     owned_packet_direct_relay(DirectRelayCase::RegistryAbort)
 }
@@ -511,7 +546,9 @@ fn owned_packet_direct_relay(case: DirectRelayCase) -> anyhow::Result<()> {
             let mut config = config();
             config.global.dial_mode = dial_mode.into();
             select_leaf(&mut config, honk_config::config::DIRECT_NODE_ID);
-            let plane = plane(config)?;
+            let mut plane = plane(config)?;
+            let native = crate::observe::test_support::attach(&mut plane).await;
+            native.flows.set_recording(true);
             let handle = plane.spawn_handle();
             handle.connection_tracker.enable();
             let (abort, registration) = futures::future::AbortHandle::new_pair();
@@ -674,6 +711,30 @@ fn owned_packet_direct_relay(case: DirectRelayCase) -> anyhow::Result<()> {
             if !tracker_close {
                 tokio::time::timeout(RELAY_WAIT, &mut serving).await??;
                 assert_eq!(peer.read(&mut singleton)?, 0);
+                if !half_close {
+                    let page = native.flows.test_page(
+                        crate::observe::flows::read::Filters::new(
+                            "tcp".into(),
+                            "all".into(),
+                            None,
+                            false,
+                            1,
+                        ),
+                        None,
+                    );
+                    let row = native
+                        .flows
+                        .test_detail(page["flows"][0]["id"].as_str().unwrap());
+                    let terminal: Vec<_> = row["trace"]["steps"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|s| s["data"]["milestone"] == "terminal")
+                        .collect();
+                    assert_eq!(terminal.len(), 1);
+                    assert_eq!(terminal[0]["data"]["state"], "closed");
+                    assert_eq!(terminal[0]["data"]["reason"], "intentional_retirement");
+                }
             }
             wire.pump();
 

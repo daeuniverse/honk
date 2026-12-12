@@ -731,6 +731,7 @@ pub(super) async fn patch(
     let admission = reservation.admission();
     if reservation.fresh {
         let captured = async {
+            let _backend = state.backend.read().await;
             let current = state.published.load();
             let config = &current.config;
             let identity = current.catalog.clone().expect("attached observation");

@@ -366,6 +366,30 @@ struct EndpointRuntime {
     startup: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
+type OwnerPanics = [Option<Box<dyn std::any::Any + Send>>; MAX_OWNERS];
+
+async fn join_unadmitted(
+    owners: impl Iterator<Item = PacketOwner>,
+    driven: Option<(&Arc<Shared>, &mpsc::UnboundedSender<anyhow::Error>)>,
+    panics: &mut OwnerPanics,
+    failure: &mut Option<anyhow::Error>,
+) {
+    for (index, owner) in owners.enumerate() {
+        let cleanup = async {
+            if let Some((shared, fatal)) = driven {
+                run_driven_scope(owner, Arc::clone(shared), fatal.clone()).await;
+            } else {
+                owner.run().await;
+            }
+        };
+        if let Err(panic) = std::panic::AssertUnwindSafe(cleanup).catch_unwind().await {
+            panics[index] = Some(panic);
+            failure
+                .get_or_insert_with(|| anyhow::anyhow!("unadmitted packet scope cleanup panicked"));
+        }
+    }
+}
+
 async fn run_driven_scope(
     owner: PacketOwner,
     shared: Arc<Shared>,
@@ -2076,32 +2100,12 @@ impl EndpointRuntime {
         }
         // The supervisor is already funded; admission failure cannot drop these owners.
         // Retain opaque panic payloads until every other original owner has joined too.
-        let mut panics: [Option<Box<dyn std::any::Any + Send>>; MAX_SCOPES] =
-            std::array::from_fn(|_| None);
-        for (index, owner) in self.owners.drain(..).enumerate() {
-            let result = if self.driven {
-                std::panic::AssertUnwindSafe(run_driven_scope(
-                    owner,
-                    Arc::clone(&self.shared),
-                    fallback_fatal
-                        .as_ref()
-                        .expect("unadmitted scope failure channel")
-                        .clone(),
-                ))
-                .catch_unwind()
-                .await
-            } else {
-                std::panic::AssertUnwindSafe(owner.run())
-                    .catch_unwind()
-                    .await
-            };
-            if let Err(panic) = result {
-                panics[index] = Some(panic);
-                failure.get_or_insert_with(|| {
-                    anyhow::anyhow!("unadmitted packet scope cleanup panicked")
-                });
-            }
-        }
+        let mut panics: OwnerPanics = std::array::from_fn(|_| None);
+        let driven = self
+            .driven
+            .then_some(&self.shared)
+            .zip(fallback_fatal.as_ref());
+        join_unadmitted(self.owners.drain(..), driven, &mut panics, &mut failure).await;
         while let Some(result) = self.scope_tasks.join_next().await {
             if let Err(error) = result {
                 failure.get_or_insert(error.into());

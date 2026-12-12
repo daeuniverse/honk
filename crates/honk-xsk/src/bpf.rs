@@ -16,6 +16,7 @@ mod attachment;
 mod ct;
 pub use attachment::{Attachment, OwnedXdpLink};
 pub mod gateway;
+pub use gateway::HostCleanupProgress;
 mod general;
 pub use ct::{ConntrackKfuncs, HostConntrack, SkbConntrackKfuncs};
 use gateway::{GatewayLoad, GatewayMaps};
@@ -885,7 +886,7 @@ pub(crate) fn exchange_netlink_buffer<T>(
     let fd = crate::rtnl::open_route_socket(true, 0)?;
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        match crate::rtnl::send_kernel_nonblocking(fd.as_fd(), request) {
+        match crate::rtnl::send_kernel(fd.as_fd(), request, true) {
             Ok(sent) if sent == request.len() => break,
             Ok(_) => {
                 return Err(io::Error::new(
@@ -893,12 +894,7 @@ pub(crate) fn exchange_netlink_buffer<T>(
                     "short route netlink send",
                 ));
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) =>
-            {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 crate::rtnl::wait_netlink(fd.as_fd(), libc::POLLOUT, deadline)?;
             }
             Err(error) => return Err(error),

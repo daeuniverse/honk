@@ -1,6 +1,15 @@
 use super::scan::{Cursor, INITIAL_BATCH};
 use super::*;
 
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCleanupProgress {
+    Done,
+    MoreWork,
+    Contended,
+}
+use HostCleanupProgress::*;
+
 #[derive(Default)]
 enum Table {
     #[default]
@@ -34,10 +43,11 @@ impl Cleanup {
 
     fn step(
         &mut self,
+        target: (u32, u64),
         maps: &GatewayMaps,
         arb: &GatewayArbitration,
         budget: &Arc<MemoryBudget>,
-    ) -> io::Result<Option<(u32, u64)>> {
+    ) -> io::Result<HostCleanupProgress> {
         let (key, _) = self.queue[0]
             .as_ref()
             .ok_or_else(|| invalid_data("empty Host cleanup queue"))?;
@@ -63,7 +73,8 @@ impl Cleanup {
                 } else {
                     (host.hold.as_fd(), HOST_HOLD_ENTRIES)
                 };
-                let (_, complete) = self.flows.turn(
+                let mut contended = false;
+                let progress = self.flows.turn(
                     fd,
                     capacity,
                     budget,
@@ -98,10 +109,17 @@ impl Cleanup {
                             bpf(BPF_MAP_DELETE_ELEM, &mut elem(fd, key, 0, 0))?;
                             Ok(true)
                         })?
-                        .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))
+                        .ok_or_else(|| {
+                            // An error leaves this exact key at the head of the cursor.
+                            contended = true;
+                            io::Error::from(io::ErrorKind::WouldBlock)
+                        })
                     },
-                )?;
-                if complete {
+                );
+                if contended {
+                    return Ok(Contended);
+                }
+                if progress?.1 {
                     self.table = if tcp { Table::Fragments } else { Table::Tcp };
                 }
             }
@@ -134,24 +152,26 @@ impl Cleanup {
                     self.queue.rotate_left(1);
                     self.queue[MAX_HOST_REALMS - 1] = None;
                     self.table = Table::Roots;
-                    return Ok(Some((realm, binding)));
+                    if (realm, binding) == target {
+                        return Ok(Done);
+                    }
                 }
             }
         }
-        Ok(None)
+        Ok(MoreWork)
     }
 }
 
 impl GatewayMaps {
     /// The caller has closed the gates, synchronized writers, discarded old TUN records
-    /// and joined the applications. WouldBlock retains the exact binding and scan position.
+    /// and joined the applications. Contention retains the exact scan position.
     pub fn clear_host_binding(
         &self,
         realm: u32,
         binding: u64,
         arbitration: &GatewayArbitration,
         budget: &Arc<MemoryBudget>,
-    ) -> io::Result<()> {
+    ) -> io::Result<HostCleanupProgress> {
         let host = self.host_flows()?;
         let mut cleanup = host
             .cleanup
@@ -164,7 +184,7 @@ impl GatewayMaps {
             let _capture = self.require_realm_binding(realm, false)?;
             let mut slot = host.binding(realm)?;
             match &*slot {
-                Binding::Offline(id) if *id == binding && binding != 0 => return Ok(()),
+                Binding::Offline(id) if *id == binding && binding != 0 => return Ok(Done),
                 Binding::Draining(id) if *id == binding => (),
                 Binding::Active { id, pair, .. } if *id == binding => {
                     if lookup::<_, u32>(pair.object_fds()[1], &0u32)? != Some(0) {
@@ -192,10 +212,6 @@ impl GatewayMaps {
                 _ => return Err(invalid_data("foreign gateway Host binding cleanup")),
             }
         }
-        if cleanup.step(self, arbitration, budget)? == Some((realm, binding)) {
-            Ok(())
-        } else {
-            Err(io::ErrorKind::WouldBlock.into())
-        }
+        cleanup.step((realm, binding), self, arbitration, budget)
     }
 }

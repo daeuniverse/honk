@@ -12,7 +12,7 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 use tokio::time::Instant;
 
 const RENEW_COOLDOWN: Duration = Duration::from_millis(500);
@@ -405,13 +405,12 @@ impl GatewayDnsBank {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 if let Ok(Some(old)) = self.maps.lookup(&key)
                     && let Some(mono) = self.monotonic()
-                    && old.bitmap == bitmap
                     && self.state.lock().epochs[shard as usize].accepts(epoch)
                 {
                     if eligible_extension(old.valid_before_mono_ns, deadline, mono) {
                         return NeedsRenew;
                     }
-                    if old.valid_before_mono_ns > mono {
+                    if old.valid_before_mono_ns > mono && old.bitmap == bitmap {
                         return Present;
                     }
                 }
@@ -528,14 +527,26 @@ fn monotonic_ns() -> Option<u64> {
         .checked_add(u64::try_from(time.tv_nsec()).ok()?)
 }
 
+fn sample_within_bracket(before: StdInstant, real: StdInstant, now: StdInstant) -> bool {
+    before <= real && real <= now && before < now
+}
+
 fn kernel_deadline(expires_at: Instant) -> Option<u64> {
     let mono = monotonic_ns()?;
-    // A paused or shifted Tokio clock cannot authorize a kernel deadline. Bracket
-    // the real sample strictly so even a frozen clock coinciding with it fails.
-    let before = Instant::now();
-    let real = std::time::Instant::now();
-    let now = Instant::now();
-    if before.into_std() >= real || real >= now.into_std() {
+    // A coarse clock may put all three samples in one tick. Require Tokio to advance too.
+    let before = Instant::now().into_std();
+    let real = StdInstant::now();
+    let mut now = Instant::now();
+    if before == real && now.into_std() == real {
+        for _ in 0..4096 {
+            if StdInstant::now() > real {
+                now = Instant::now();
+                break;
+            }
+            std::hint::spin_loop();
+        }
+    }
+    if !sample_within_bracket(before, real, now.into_std()) {
         return None;
     }
     let remaining = expires_at.checked_duration_since(now)?;
@@ -729,6 +740,47 @@ mod tests {
         assert!(!slot.can_renew(2, now + Duration::from_millis(499)));
         assert!(!slot.can_renew(1, now + RENEW_COOLDOWN));
         assert!(slot.can_renew(2, now + RENEW_COOLDOWN));
+    }
+
+    #[test]
+    fn expired_dns_fact_with_different_bitmap_renews() {
+        use InsertOutcome::*;
+        let bank = GatewayDnsBank::in_memory([0; 32], Arc::default());
+        assert!(bank.activate());
+        let ip = "192.0.2.28".parse().unwrap();
+        let shard = gateway_dns_epoch_shard(&LocalAddressKey::from(ip).address);
+        let old = DomainRouting::default();
+        let mut next = old;
+        next.bitmap[0] = 8;
+        let expiry = bank.now() + Duration::from_secs(2);
+        let later = expiry + Duration::from_secs(3);
+        assert_eq!(bank.insert(shard, 1, ip, old, expiry), Inserted);
+        assert_eq!(bank.insert(shard, 1, ip, old, later), Present);
+        assert_eq!(bank.insert(shard, 1, ip, next, later), SkippedOrSaturated);
+        assert_eq!(bank.live_fact(ip).unwrap().bitmap, old);
+        bank.advance_clock(Duration::from_secs(2));
+        assert_eq!(
+            bank.insert(shard, 1, ip, next, expiry + Duration::from_secs(1)),
+            SkippedOrSaturated
+        );
+        assert_eq!(bank.insert(shard, 1, ip, next, later), NeedsRenew);
+        let epoch = bank.renew(shard, 1).unwrap();
+        assert_eq!(bank.insert(shard, epoch, ip, next, later), Inserted);
+        assert_eq!(bank.insert(shard, 1, ip, old, later), SkippedOrSaturated);
+        assert_eq!(bank.live_fact(ip).unwrap().bitmap, next);
+    }
+
+    #[test]
+    fn kernel_deadline_accepts_equal_edges_but_not_a_frozen_clock() {
+        let t = StdInstant::now();
+        let u = t + Duration::from_nanos(1);
+        assert!(sample_within_bracket(t, t, u));
+        assert!(sample_within_bracket(t, u, u));
+        assert!(!sample_within_bracket(t, t, t));
+        assert!(!sample_within_bracket(u, t, u));
+        assert!(!sample_within_bracket(t, u, t));
+        assert!(kernel_deadline(Instant::now() + Duration::from_secs(30)).is_some());
+        assert!(kernel_deadline(Instant::now()).is_none());
     }
 
     #[tokio::test(start_paused = true)]

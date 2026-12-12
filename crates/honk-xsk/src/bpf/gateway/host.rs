@@ -5,6 +5,7 @@ use honk_ebpf_common::xdp_gateway::{
 };
 
 mod cleanup;
+pub use cleanup::HostCleanupProgress;
 mod scan;
 pub(super) const MAX_HOST_REALMS: usize = 4;
 // A first fragment can arrive just before the next hold refresh. Its last legal

@@ -161,6 +161,37 @@ async fn write_prefix(
     }
 }
 
+// A check is evidence for Domain only. The other modes use the original sniff result,
+// not the possibly discarded result of an earlier mode's verification.
+fn dial_domain(
+    mode: DialMode,
+    checked_mode: DialMode,
+    raw: Option<&str>,
+    verified: bool,
+) -> Option<&str> {
+    match mode {
+        DialMode::Ip => None,
+        DialMode::Domain if checked_mode != DialMode::Domain || !verified => None,
+        _ => raw,
+    }
+}
+
+fn relay_retirement(
+    score: Option<&crate::observe::meter::CoreFlowMeter>,
+    binding_active: bool,
+    shutdown: bool,
+) -> TcpTerminal {
+    use crate::group::ScoreOutcome;
+    if let Some(reporter) = score {
+        reporter.finish(if binding_active && !shutdown {
+            ScoreOutcome::Cancelled
+        } else {
+            ScoreOutcome::Shutdown
+        });
+    }
+    TcpTerminal::IntentionalRetirement
+}
+
 /// Block nodes "dial" by failing and the dial path reports no other signal,
 /// so a failure where every tried node is a block node is the policy's doing.
 pub(super) fn only_block_nodes<'a>(nodes: impl IntoIterator<Item = &'a Node>) -> bool {
@@ -504,27 +535,44 @@ impl ControlPlaneHandle {
                     return Ok(());
                 }
 
-                let published = pinned_route.as_ref().map_or_else(
+                let mut published = pinned_route.as_ref().map_or_else(
                     || self.published.load(),
                     |route| Arc::clone(&route.published),
                 );
-                let (dial_mode, connect_timeout, overall_dial_timeout) = {
-                    let config = &published.config;
-                    observation.pin_dial_mode(if let Some(snapshot) = &pinned_route {
-                        snapshot.catalog.as_ref().map(|_| published.generation)
-                    } else {
-                        observation.is_recording().then_some(published.generation)
-                    });
-                    let connect_timeout = Duration::from_millis(config.global.connect_timeout_ms);
-                    (
-                        config
-                            .global
-                            .dial_mode
-                            .parse::<DialMode>()
-                            .map_err(|_| anyhow::anyhow!("invalid global.dial_mode"))?,
-                        connect_timeout,
-                        overall_dial_timeout(connect_timeout),
-                    )
+                let mode = |p: &PublishedGeneration| {
+                    p.config
+                        .global
+                        .dial_mode
+                        .parse::<DialMode>()
+                        .map_err(|_| anyhow::anyhow!("invalid global.dial_mode"))
+                };
+                let mut dial_mode = mode(&published)?;
+                let refresh = |published: &mut Arc<PublishedGeneration>,
+                               dial_mode: &mut DialMode|
+                 -> anyhow::Result<()> {
+                    if pinned_route.is_none() {
+                        let next = self.published.load();
+                        if !Arc::ptr_eq(&next.config, &published.config) {
+                            *dial_mode = mode(&next)?;
+                        }
+                        *published = next;
+                    }
+                    Ok(())
+                };
+                // A numeric SYN slot belongs to the original group, even if reload reorders it.
+                let handoff_group = if pinned_route.is_none()
+                    && let Some(ho) = &handoff
+                    && !OutboundIndex::from_user(ho.outbound.into()).is_reserved()
+                {
+                    let slot = usize::from(ho.outbound - OutboundIndex::UserBase as u8);
+                    let group = published
+                        .config
+                        .groups
+                        .get(slot)
+                        .ok_or_else(|| anyhow::anyhow!("unknown TCP handoff group"))?;
+                    Some(group.name.clone())
+                } else {
+                    None
                 };
 
                 // Skip sniffing when the datapath already made a final decision.
@@ -562,35 +610,56 @@ impl ControlPlaneHandle {
                     flow.sniff().await?
                 };
                 if auxiliary.is_some_and(|binding| !binding.is_active()) {
+                    terminal = Some(TcpTerminal::IntentionalRetirement);
                     return Ok(());
                 }
-                let sniffed_domain = sniff_result.domain.clone();
-                if let Some(ref domain) = sniffed_domain {
+                if let Some(ref domain) = sniff_result.domain {
                     debug!("SNI sniffed domain: {}", domain);
                 }
                 observation.tcp_sniffed(&sniff_result, handoff.as_ref());
-                let (domain, domain_verified, domain_verification) = self
+                refresh(&mut published, &mut dial_mode)?;
+                let checked_mode = dial_mode;
+                let (_, verified, domain_verification) = self
                     .apply_domain_reality_check(
                         &published.config,
-                        dial_mode,
-                        sniffed_domain,
+                        checked_mode,
+                        sniff_result.domain.clone(),
                         original_dst.ip(),
                         client_addr,
                     )
                     .await;
-
+                let checked_generation = published.generation;
+                refresh(&mut published, &mut dial_mode)?;
+                observation.pin_dial_mode(if let Some(snapshot) = &pinned_route {
+                    snapshot.catalog.as_ref().map(|_| published.generation)
+                } else {
+                    observation.is_recording().then_some(published.generation)
+                });
+                let connect_timeout =
+                    Duration::from_millis(published.config.global.connect_timeout_ms);
+                let overall_dial_timeout = overall_dial_timeout(connect_timeout);
+                let domain = dial_domain(
+                    dial_mode,
+                    checked_mode,
+                    sniff_result.domain.as_deref(),
+                    verified,
+                );
+                let domain_verified = dial_mode == DialMode::Domain && domain.is_some();
                 if !skip_sniff && let Some(ref ho) = handoff {
                     let cache_key = (original_dst, ho.outbound);
-                    let now = std::time::Instant::now();
                     if domain.is_some() {
                         self.tcp_sniff_neg_cache.clear_sniff_negative(&cache_key);
-                    } else {
-                        self.tcp_sniff_neg_cache.note_sniff_failure(cache_key, now);
+                    } else if dial_mode != DialMode::Ip
+                        && checked_generation == published.generation
+                        && (sniff_result.domain.is_none() || checked_mode == DialMode::Domain)
+                    {
+                        self.tcp_sniff_neg_cache
+                            .note_sniff_failure(cache_key, std::time::Instant::now());
                     }
                 }
 
                 let mut conn_info = build_connection_info(
-                    domain.clone(),
+                    domain.map(str::to_owned),
                     original_dst,
                     client_addr,
                     "tcp",
@@ -622,7 +691,7 @@ impl ControlPlaneHandle {
                         &conn_info,
                         domain_verified,
                         handoff.as_ref(),
-                        None,
+                        handoff_group.as_deref(),
                         observation.is_recording(),
                     )
                 };
@@ -630,11 +699,23 @@ impl ControlPlaneHandle {
                 observation.routed(&mut route);
                 let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
                 let matched_rule = route.matched_rule.take();
+                let kernel_group = handoff_group
+                    .as_deref()
+                    .filter(|_| !reroute_by_sniffed_domain);
                 let mode_decision = if let Some(mode) = admitted_mode {
                     route.apply_mode_decision(&mode);
                     mode
                 } else {
-                    self.apply_mode_override(&published, &mut route, OutboundConstraint::Any)
+                    let constraint = if let Some(name) = kernel_group {
+                        anyhow::ensure!(
+                            published.group_manager.group(name).is_some(),
+                            "TCP handoff group retired"
+                        );
+                        OutboundConstraint::Group
+                    } else {
+                        OutboundConstraint::Any
+                    };
+                    self.apply_mode_override(&published, &mut route, constraint)
                 };
                 anyhow::ensure!(
                     route
@@ -649,7 +730,7 @@ impl ControlPlaneHandle {
 
                 // Seed current predicate facts so later flows need not repeat sniffing.
                 if flow.is_kernel()
-                    && let Some(domain) = &domain
+                    && let Some(domain) = domain
                     && Self::should_write_sniffed_domain_bitmap(
                         handoff.as_ref(),
                         reroute_by_sniffed_domain,
@@ -700,7 +781,7 @@ impl ControlPlaneHandle {
                 }
                 let selection_observer = observation.selection_observer();
                 let mut plan = {
-                    let context = tcp_score_context(original_dst, domain.as_deref(), ipver);
+                    let context = tcp_score_context(original_dst, domain, ipver);
                     let select = || {
                         crate::control::reload::resolve_outbound_plan_for_target(
                             generation_config,
@@ -743,7 +824,7 @@ impl ControlPlaneHandle {
                         )) {
                     None
                 } else {
-                    domain.clone()
+                    domain.map(str::to_owned)
                 };
                 observation.tcp_dial_mode(
                     dial_mode,
@@ -799,10 +880,9 @@ impl ControlPlaneHandle {
                         let mut retried = None;
                         if !cold_urltest
                             && let [failed] = plan.candidates.as_slice()
-                            && matches!(
-                                mode_constraint,
-                                crate::control::reload::OutboundConstraint::Any
-                            )
+                            && (matches!(mode_constraint, OutboundConstraint::Any)
+                                || (kernel_group == Some(outbound_name.as_str())
+                                    && matches!(mode_constraint, OutboundConstraint::Group)))
                             && !runtime_generation.is_shutdown()
                         {
                             let original = failed
@@ -1133,7 +1213,7 @@ impl ControlPlaneHandle {
                         && packet_scope.is_some_and(|s| Some(s) == self.buffered_tun_scope),
                 );
                 let download = Arc::clone(&conn_progress.download);
-                let Some((flow, relay_result)) = flow
+                let relayed = flow
                     .relay(
                         direct,
                         proxy_stream,
@@ -1146,13 +1226,16 @@ impl ControlPlaneHandle {
                         physical,
                         winner_observer.as_ref(),
                     )
-                    .await
-                    // A local reset can race the cancellation poll.
-                    .filter(|_| auxiliary.is_none_or(|binding| binding.is_active()))
-                else {
-                    if let Some(reporter) = &score_reporter {
-                        reporter.finish(crate::group::ScoreOutcome::Shutdown);
-                    }
+                    .await;
+                // A local reset can race auxiliary withdrawal. Only a live Direct join
+                // cancellation counts as a cancelled score attempt, not shutdown.
+                let active = auxiliary.is_none_or(|binding| binding.is_active());
+                let Some((flow, relay_result)) = relayed.filter(|_| active) else {
+                    terminal = Some(relay_retirement(
+                        score_reporter.as_ref(),
+                        active,
+                        runtime_generation.is_shutdown(),
+                    ));
                     return Ok(());
                 };
                 terminal = Some(relay_result.terminal());
@@ -1374,6 +1457,21 @@ pub(crate) async fn relay_kernel_fixture(
     match outcome {
         RelayCompletion::Relayed(result) => result,
         _ => anyhow::bail!("kernel relay ended before copying"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn final_mode_does_not_authorize_unverified_sni() {
+    use DialMode::{Domain, DomainPlus, DomainPlusPlus, Ip};
+    let raw = Some("sniff.test");
+    assert_eq!(dial_domain(Domain, DomainPlusPlus, raw, false), None);
+    assert_eq!(dial_domain(Domain, Domain, raw, false), None);
+    assert_eq!(dial_domain(Domain, Domain, raw, true), raw);
+    assert_eq!(dial_domain(Ip, Domain, raw, true), None);
+    for mode in [DomainPlus, DomainPlusPlus] {
+        assert_eq!(dial_domain(mode, Domain, raw, false), raw);
+        assert_eq!(dial_domain(mode, Ip, None, false), None);
     }
 }
 

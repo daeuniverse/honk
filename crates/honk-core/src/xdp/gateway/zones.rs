@@ -1,6 +1,7 @@
 use honk_netstack::{MemoryBudget, MemoryReservation};
+use honk_xsk::rtnl::{self, TailPolicy::StrictPadding};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 const XT_CT_NOTRACK_FLAGS: usize = 0x03;
@@ -12,26 +13,13 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 fn attrs<'a>(
-    mut bytes: &'a [u8],
+    bytes: &'a [u8],
     mut visit: impl FnMut(u16, &'a [u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    while !bytes.is_empty() {
-        if bytes.len() < 4 {
-            return Err(invalid("truncated netlink attribute"));
-        }
-        let len = u16::from_ne_bytes([bytes[0], bytes[1]]) as usize;
-        let kind = u16::from_ne_bytes([bytes[2], bytes[3]]) & 0x3fff;
-        if len < 4 || len > bytes.len() {
-            return Err(invalid("invalid netlink attribute length"));
-        }
-        visit(kind, &bytes[4..len])?;
-        let aligned = (len + 3) & !3;
-        if aligned > bytes.len() {
-            return Err(invalid("truncated netlink attribute padding"));
-        }
-        bytes = &bytes[aligned..];
-    }
-    Ok(())
+    rtnl::attrs(bytes, StrictPadding).try_for_each(|item| {
+        let attr = item?;
+        visit(attr.kind(), attr.value)
+    })
 }
 
 fn zone(bytes: &[u8]) -> io::Result<()> {
@@ -394,107 +382,21 @@ fn legacy_table_with<S>(
 }
 
 fn netfilter_socket(groups: u32, nonblocking: bool) -> io::Result<OwnedFd> {
-    let flags =
-        libc::SOCK_RAW | libc::SOCK_CLOEXEC | if nonblocking { libc::SOCK_NONBLOCK } else { 0 };
-    // SAFETY: socket takes integer arguments and returns a new descriptor.
-    let raw = unsafe { libc::socket(libc::AF_NETLINK, flags, 12) };
-    if raw < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: raw is a newly created, valid descriptor owned only here.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    // SAFETY: zero is valid for sockaddr_nl, including its reserved bytes.
-    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    addr.nl_family = libc::AF_NETLINK as u16;
-    addr.nl_groups = groups;
-    // SAFETY: addr is initialized and readable for its supplied size.
-    if unsafe {
-        libc::bind(
-            fd.as_raw_fd(),
-            (&addr as *const libc::sockaddr_nl).cast(),
-            std::mem::size_of_val(&addr) as libc::socklen_t,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let timeout = libc::timeval {
-        tv_sec: 2,
-        tv_usec: 0,
-    };
-    // SAFETY: timeout is initialized and readable for its supplied size.
-    if unsafe {
-        libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&timeout as *const libc::timeval).cast(),
-            std::mem::size_of_val(&timeout) as libc::socklen_t,
-        )
-    } < 0
-    {
-        return Err(io::Error::last_os_error());
-    }
+    let fd = rtnl::open_socket(libc::NETLINK_NETFILTER, nonblocking, groups)?;
+    rtnl::set_recv_timeout(fd.as_fd(), std::time::Duration::from_secs(2))?;
     Ok(fd)
 }
 
 fn receive(fd: &OwnedFd, nonblocking: bool, bytes: &mut [u8]) -> io::Result<Option<usize>> {
-    // SAFETY: zero is valid for sockaddr_nl, including its reserved bytes.
-    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-    let mut iov = libc::iovec {
-        iov_base: bytes.as_mut_ptr().cast(),
-        iov_len: bytes.len(),
-    };
-    // SAFETY: zero initializes absent ancillary fields and null pointers.
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = (&mut addr as *mut libc::sockaddr_nl).cast();
-    msg.msg_namelen = std::mem::size_of_val(&addr) as libc::socklen_t;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    // SAFETY: msg points to live, writable addr, iov and bytes storage.
-    let n = unsafe {
-        libc::recvmsg(
-            fd.as_raw_fd(),
-            &mut msg,
-            if nonblocking { libc::MSG_DONTWAIT } else { 0 },
-        )
-    };
-    if n < 0 {
-        let error = io::Error::last_os_error();
-        if nonblocking && error.kind() == io::ErrorKind::WouldBlock {
-            return Ok(None);
-        }
-        return Err(error);
+    let flags = if nonblocking { libc::MSG_DONTWAIT } else { 0 };
+    match rtnl::retry_eintr(|| rtnl::recv_netlink(fd.as_fd(), bytes, flags)) {
+        Ok((n, Some(0))) => Ok(Some(n)),
+        #[cfg(test)]
+        Ok((n, None)) => Ok(Some(n)), // unnamed UnixDatagram pair
+        Ok(_) => Err(invalid("invalid netfilter sender")),
+        Err(e) if nonblocking && e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e),
     }
-    if msg.msg_flags & libc::MSG_TRUNC != 0 || addr.nl_pid != 0 || n == 0 {
-        return Err(invalid("lost or invalid netfilter datagram"));
-    }
-    Ok(Some(n as usize))
-}
-
-fn messages(
-    mut bytes: &[u8],
-    mut visit: impl FnMut(u16, u16, u32, &[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    while !bytes.is_empty() {
-        if bytes.len() < 16 {
-            return Err(invalid("truncated netlink message"));
-        }
-        let len = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-        if len < 16 || len > bytes.len() {
-            return Err(invalid("invalid netlink message length"));
-        }
-        let kind = u16::from_ne_bytes([bytes[4], bytes[5]]);
-        let flags = u16::from_ne_bytes([bytes[6], bytes[7]]);
-        let seq = u32::from_ne_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        visit(kind, flags, seq, &bytes[16..len])?;
-        let aligned = (len + 3) & !3;
-        if aligned > bytes.len() {
-            return Err(invalid("truncated netlink message padding"));
-        }
-        bytes = &bytes[aligned..];
-    }
-    Ok(())
 }
 
 fn put_attr(bytes: &mut Vec<u8>, kind: u16, value: &[u8]) {
@@ -587,24 +489,7 @@ impl<'a> Netfilter<'a> {
         }
         let len = request.len() as u32;
         request[..4].copy_from_slice(&len.to_ne_bytes());
-        // SAFETY: zero is valid for sockaddr_nl, including its reserved bytes.
-        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-        addr.nl_family = libc::AF_NETLINK as u16;
-        // SAFETY: request and addr are initialized and readable for their lengths.
-        let sent = unsafe {
-            libc::sendto(
-                self.fd.as_raw_fd(),
-                request.as_ptr().cast(),
-                request.len(),
-                0,
-                (&addr as *const libc::sockaddr_nl).cast(),
-                std::mem::size_of_val(&addr) as libc::socklen_t,
-            )
-        };
-        if sent < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if sent as usize != request.len() {
+        if rtnl::send_kernel(self.fd.as_fd(), &request, false)? != request.len() {
             return Err(invalid("short netfilter request"));
         }
         self.replies(kind, dump)
@@ -633,7 +518,13 @@ impl<'a> Netfilter<'a> {
             if total > 32 * 1024 * 1024 {
                 return Err(invalid("netfilter dump too large"));
             }
-            messages(&self.receive_buf[..n], |msg_type, flags, seq, payload| {
+            for message in rtnl::messages(&self.receive_buf[..n], StrictPadding) {
+                let rtnl::Message {
+                    kind: msg_type,
+                    flags,
+                    seq,
+                    body: payload,
+                } = message?;
                 if seq != self.sequence || done {
                     return Err(invalid("unexpected netfilter reply"));
                 }
@@ -673,8 +564,7 @@ impl<'a> Netfilter<'a> {
                         }
                     }
                 }
-                Ok(())
-            })?;
+            }
         }
         Ok(out)
     }
@@ -813,19 +703,25 @@ impl ZoneAdmission {
                 return Err(invalid("nft notification backlog too large"));
             }
             let mut saw_notrack = false;
-            let result = messages(&self.receive_buf[..n], |kind, _, _, payload| {
-                if kind >> 8 != 10 || payload.len() < 4 {
-                    return Err(invalid("invalid nft notification"));
-                }
-                let attributes = &payload[4..];
-                attrs(attributes, |_, _| Ok(()))?;
-                if self.observe_notrack && !self.notrack_seen && kind == (10 << 8) | 6 {
-                    // A committed new rule may have been removed before the inventory dump.
-                    // Only the current inventory can reject the gateway on its zone checks.
-                    saw_notrack |= matches!(nft_rule(attributes, |_| Ok(())), Ok(true));
-                }
-                Ok(())
-            });
+            let result =
+                rtnl::messages(&self.receive_buf[..n], StrictPadding).try_for_each(|message| {
+                    let rtnl::Message {
+                        kind,
+                        body: payload,
+                        ..
+                    } = message?;
+                    if kind >> 8 != 10 || payload.len() < 4 {
+                        return Err(invalid("invalid nft notification"));
+                    }
+                    let attributes = &payload[4..];
+                    attrs(attributes, |_, _| Ok(()))?;
+                    if self.observe_notrack && !self.notrack_seen && kind == (10 << 8) | 6 {
+                        // A committed new rule may have been removed before the inventory dump.
+                        // Only the current inventory can reject the gateway on its zone checks.
+                        saw_notrack |= matches!(nft_rule(attributes, |_| Ok(())), Ok(true));
+                    }
+                    Ok(())
+                });
             if saw_notrack {
                 self.record_notrack();
             }
@@ -940,6 +836,42 @@ pub(super) mod tests {
         assert_eq!(zones.budget.used(), RECEIVE_BUF_BYTES);
         drop(zones);
         assert_eq!(root.used(), 0);
+    }
+
+    #[test]
+    fn netfilter_receive_retries_only_interrupted_calls() {
+        use crate::netlink::eintr;
+        const TEST: &str =
+            "xdp::gateway::zones::tests::netfilter_receive_retries_only_interrupted_calls";
+        if crate::test_support::run_exact_in_child("HONK_TEST_NL_EINTR", TEST) {
+            return;
+        }
+        // The same no-restart signal must really interrupt the unwrapped syscall.
+        let (tx, rx) = eintr::pair();
+        let control = eintr::interrupt(
+            || rtnl::recv_netlink(rx.as_fd(), &mut [0; 8], 0),
+            || {
+                tx.send(b"control").unwrap();
+            },
+        );
+        assert_eq!(control.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let (tx, rx) = eintr::pair();
+        let fd = rx.into();
+        let mut buffer = [0; 4];
+        let received = eintr::interrupt(
+            || receive(&fd, false, &mut buffer),
+            || {
+                tx.send(b"test").unwrap();
+            },
+        );
+        assert_eq!(received.expect("interrupted netfilter receive"), Some(4));
+        assert_eq!(&buffer, b"test");
+        assert_eq!(receive(&fd, true, &mut buffer).unwrap(), None);
+        tx.send(b"large").unwrap();
+        assert_eq!(
+            receive(&fd, true, &mut buffer).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]

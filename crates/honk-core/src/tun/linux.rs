@@ -15,7 +15,7 @@ use anyhow::{Context as _, ensure};
 use honk_config::{Config, datapath::DatapathConfig};
 use honk_datapath::ScopeId;
 use honk_netstack::{MemoryBudget, TxCaps};
-use honk_xsk::topology::Topology;
+use honk_xsk::{TopologyDrain, topology::Topology};
 use std::{
     future::poll_fn,
     io,
@@ -285,23 +285,30 @@ impl Drop for Runtime {
         drop(self.pump.io.take());
     }
 }
-pub(crate) fn poll_topology<T: AsRawFd>(
+pub(crate) fn poll_topology<T: AsRawFd, E: Default + PartialEq>(
     io: &mut AsyncFd<T>,
     cx: &mut Context<'_>,
-    mut changed: impl FnMut(&mut T) -> io::Result<bool>,
-) -> io::Result<Poll<bool>> {
+    mut changed: impl FnMut(&mut T) -> io::Result<TopologyDrain<E>>,
+) -> io::Result<Poll<E>> {
     for _ in 0..2 {
-        match io.poll_read_ready(cx) {
-            Poll::Ready(Ok(mut ready)) => ready.clear_ready(),
-            Poll::Ready(Err(error)) => return Err(error),
+        let mut ready = match io.poll_read_ready_mut(cx) {
+            Poll::Ready(result) => result?,
             Poll::Pending => return Ok(Poll::Pending),
-        }
-        // Clear before the receive: a new notification is either read now or wakes the next poll.
-        if changed(io.get_mut())? {
-            return Ok(Poll::Ready(true));
+        };
+        match changed(ready.get_inner_mut())? {
+            TopologyDrain::More(event) => {
+                ready.retain_ready();
+                return Ok(Poll::Ready(event));
+            }
+            TopologyDrain::Drained(event) => {
+                ready.clear_ready();
+                if event != E::default() {
+                    return Ok(Poll::Ready(event));
+                }
+            }
         }
     }
-    Ok(Poll::Ready(false))
+    Ok(Poll::Ready(E::default()))
 }
 pub(crate) fn poll_flush<T: AsRawFd>(
     io: &AsyncFd<T>,

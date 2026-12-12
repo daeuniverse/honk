@@ -12,6 +12,74 @@ fn detail(handle: &ControlPlaneHandle, network: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn packet_sniff_reroute_records_the_executed_evaluation() -> anyhow::Result<()> {
+    use crate::control::connection::observation::ConnectionObservation;
+    use crate::observe::vocab::Network;
+    let mut cfg = honk_config::parser::parse_dae_config(
+        "routing { domain(full:sniff.test) -> block\n fallback: direct }",
+    )?;
+    cfg.ensure_builtin_nodes();
+    let router = Router::from_config(&cfg.routing)?;
+    let mut plane = ControlPlane::new(
+        cfg,
+        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+        router,
+        Arc::new(ProxyRegistry::default_resolver()?),
+    )?;
+    let native = crate::observe::test_support::attach(&mut plane).await;
+    native.flows.set_recording(true);
+    let handle = plane.spawn_handle();
+    let src = "192.0.2.1:41000".parse()?;
+    let dst = "198.51.100.2:443".parse()?;
+    for (proto, network) in [("tcp", Network::Tcp), ("udp", Network::Udp)] {
+        let mut snapshot = handle
+            .prepare_packet_routing_snapshot(None, src, dst, proto, 0, None, None, (true, None))
+            .await?;
+        let mut obs = ConnectionObservation::begin_in(Some(&native), network, src, dst, None);
+        let input = crate::routing::ConnectionInfo {
+            domain: Some("sniff.test".into()),
+            src_ip: src.ip(),
+            src_port: src.port(),
+            dst_ip: dst.ip(),
+            dst_port: dst.port(),
+            protocol: proto,
+            process_name: None,
+            mac: None,
+            dscp: Some(0),
+        };
+        handle
+            .route_packet_with_sniffed(
+                &mut snapshot,
+                DialMode::DomainPlus,
+                &input,
+                false,
+                (true, None),
+            )
+            .await?;
+        assert!(!snapshot.decision.reroute_by_sniffed_domain);
+        handle
+            .route_packet_with_sniffed(
+                &mut snapshot,
+                DialMode::DomainPlusPlus,
+                &input,
+                false,
+                (true, None),
+            )
+            .await?;
+        assert_eq!(snapshot.decision.outbound, "block");
+        obs.routed(&mut snapshot.decision);
+        let row = detail(&handle, proto);
+        let steps = row["trace"]["steps"].as_array().unwrap();
+        let step = |stage: &str| &steps.iter().find(|s| s["stage"] == stage).unwrap()["data"];
+        assert_eq!(step("reroute")["performed"], true, "{row}");
+        let to = &step("reroute")["to_evaluation_id"];
+        assert!(to.as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(*to, step("route")["evaluation_id"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn verification_udp_conn_mac_is_the_userspace_rule_and_flow_input() -> anyhow::Result<()> {
     use crate::control::udp_endpoint::{EndpointReservation, queue_now};
     let mac = [2, 0, 0, 0, 0, 17];
@@ -145,6 +213,100 @@ async fn verification_udp_conn_mac_is_the_userspace_rule_and_flow_input() -> any
         );
         assert!(pool.shutdown().await.joined);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn kernel_tcp_reloads_after_dns_and_never_caches_a_mode_discard() -> anyhow::Result<()> {
+    use honk_config::dns::{DnsConfig, DnsRequestAction, DnsStrategy};
+    use tokio::io::AsyncWriteExt;
+    #[derive(Default)]
+    struct Gate(tokio::sync::Notify, tokio::sync::Notify);
+    #[async_trait::async_trait]
+    impl crate::dns::fixtures::WireFixture for Gate {
+        async fn answer(&self, _: &str, wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+            self.0.notify_one();
+            self.1.notified().await;
+            let q = honk_dns::query::QueryContext::parse(wire)?;
+            Ok(honk_dns::response::make_address_response(
+                wire,
+                &q,
+                &[IpAddr::from([127, 0, 0, 1])],
+                60,
+            ))
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let dst = listener.local_addr()?;
+    let mut client = TcpStream::connect(dst).await?;
+    let (socket, src) = listener.accept().await?;
+    let gate = Arc::new(Gate::default());
+    let mut dns = DnsConfig {
+        strategy: DnsStrategy::Ipv4Only,
+        ..Default::default()
+    };
+    dns.routing.request.fallback = DnsRequestAction::Upstream("default".into());
+    let mut config = Config::default();
+    config.global.dial_mode = "domain++".into();
+    config.global.nfqueue_enable = false;
+    config.routing.default_outbound = "block".into();
+    config.ensure_builtin_nodes();
+    let backend = crate::ebpf::mock::MockEbpfBackend::new();
+    let key = build_tuples_key(dst.ip(), dst.port(), src.ip(), src.port(), 6);
+    let slot = OutboundIndex::ControlPlaneRouting as u8;
+    backend.routing_handoffs.lock().insert(
+        bytes_of(&key).try_into().unwrap(),
+        RoutingHandoffEntry {
+            result: RoutingResult {
+                outbound: slot,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let mut cp = ControlPlane::new_with_dns(
+        config.clone(),
+        Box::new(backend),
+        Router::from_config(&config.routing)?,
+        Arc::new(ProxyRegistry::default_resolver()?),
+        crate::dns::fixtures::scripted(dns, gate.clone()),
+    )?;
+    let native = crate::observe::test_support::attach(&mut cp).await;
+    native.flows.set_recording(true);
+    let handle = cp.spawn_handle();
+    let retirement = support::TestRetirement::start(&handle);
+    store_active_tcp_flow(&handle, dst, src).await?;
+    let mut serve = Box::pin(handle.serve_connection(socket, src));
+    assert!(futures::poll!(&mut serve).is_pending());
+    // Rebind while the prefix is outstanding, then switch again inside real DNS verification.
+    cp.published
+        .update_for_test(|p| Arc::make_mut(&mut p.config).global.dial_mode = "domain".into());
+    client.write_all(&tls_client_hello("new.test")).await?;
+    tokio::time::timeout(Duration::from_secs(5),async {
+        tokio::select!{_ = gate.0.notified()=>(),r=&mut serve=>panic!("skipped post-sniff verification: {r:?}")}
+    }).await?;
+    cp.published.update_for_test(|p| {
+        p.generation += 1;
+        Arc::make_mut(&mut p.config).global.dial_mode = "ip".into();
+    });
+    gate.1.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), serve).await??;
+    let row = detail(&handle, "tcp");
+    let step = row["trace"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["stage"] == "dial_mode")
+        .unwrap();
+    assert_eq!(step["data"]["configured"], "ip", "{step}");
+    assert!(
+        step["generation_id"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!(":{}", cp.published.load().generation))
+    );
+    assert!(handle.tcp_sniff_neg_cache.is_empty());
+    retirement.join(&handle).await?;
     Ok(())
 }
 

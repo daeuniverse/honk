@@ -95,7 +95,7 @@ pub struct MockTelemetryFaults {
 pub struct MockEbpfBackend {
     policy: super::policy_state::PolicyState,
     #[cfg(test)]
-    pub(crate) has_l3_lan_auxiliary: bool,
+    pub(crate) has_gateway_auxiliary: bool,
     trace_dictionaries: crate::observe::flows::kernel::KernelTraceDictionaries,
     pub route_witnesses: HashMap<u32, KernelRouteWitness>,
     next_trace_id: u32,

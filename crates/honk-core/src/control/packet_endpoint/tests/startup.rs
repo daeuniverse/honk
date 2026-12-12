@@ -828,6 +828,52 @@ async fn driven_task_admission_failure_keeps_unspawned_owner_until_output_return
     .expect("unfunded scope startup must keep and finish real ownership");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unadmitted_owner_panics_are_retained_past_the_realm_limit() {
+    use std::task::{Context, Wake, Waker};
+    struct Finish(usize, Arc<std::sync::atomic::AtomicUsize>);
+    impl Wake for Finish {
+        fn wake(self: Arc<Self>) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            assert_ne!(self.0, 65, "owner 65 cleanup");
+        }
+    }
+    let budget = MemoryBudget::new(crate::control::netstack::CAPTURE_MEMORY);
+    let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut owners = Vec::new();
+    for _ in 0..35 {
+        let (realm, pair) =
+            crate::control::netstack::capture_realm(1500, 35, 64, 2, 2, &budget).unwrap();
+        for scope in realm.owners() {
+            let waker = Waker::from(Arc::new(Finish(
+                owners.len() + scope.worker(),
+                finished.clone(),
+            )));
+            scope.shutdown(false);
+            assert!(
+                scope
+                    .poll_output(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        owners.extend(pair);
+    }
+    assert_eq!(owners.len(), 70);
+    let mut panics: OwnerPanics = std::array::from_fn(|_| None);
+    let mut failure = None;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        join_unadmitted(owners.into_iter(), None, &mut panics, &mut failure),
+    )
+    .await
+    .unwrap();
+    assert!(failure.unwrap().to_string().contains("cleanup panicked"));
+    assert_eq!(finished.load(Ordering::Relaxed), 70);
+    assert_eq!(panics.iter().position(Option::is_some), Some(65));
+    assert_eq!(budget.used(), 0);
+}
+
 #[tokio::test]
 async fn unfunded_first_udp_slot_rejects_startup_and_releases_owners() {
     use crate::control::udp_endpoint::budget::PoolMemory;

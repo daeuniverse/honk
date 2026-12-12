@@ -6,7 +6,7 @@ mod chain_membership;
 fn missing_gateway_reload_capability_fails_required_auxiliary() {
     let mut backend = crate::ebpf::mock::MockEbpfBackend::new();
     assert!(!backend.has_gateway_auxiliary());
-    backend.has_l3_lan_auxiliary = true;
+    backend.has_gateway_auxiliary = true;
     let mut datapath = DatapathReloadTx {
         backend: &mut backend,
     };

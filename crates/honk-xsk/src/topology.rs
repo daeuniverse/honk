@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 use honk_netstack::{MemoryBudget, MemoryReservation};
 
 use crate::rtnl::{
-    TailPolicy, attributes, join_group, messages, netns_cookie, open_route_socket, raw_attributes,
-    recv_kernel_nonblocking as receive_netlink, send_kernel_nonblocking, wait_netlink,
+    TailPolicy, TopologyDrain,
+    TopologyDrain::{Drained, More},
+    attributes, drain_sync, drain_watch, join_group, messages, netns_cookie, open_route_socket,
+    raw_attributes, recv_kernel_nonblocking as receive_netlink, send_kernel, wait_netlink,
 };
 
 mod auxiliary;
@@ -166,18 +168,31 @@ fn unique_attribute(seen: &mut u64, kind: u16) -> io::Result<()> {
     Ok(())
 }
 
-fn route_socket(watch: bool) -> io::Result<OwnedFd> {
-    // Subscribe before dumping, including both rule families.
-    let groups = if watch {
-        1 | 0x10 | 0x40 | 0x80 | 0x100 | 0x400
-    } else {
-        0
+enum RouteWatch {
+    None,
+    LinkAndAddr,
+    Full,
+}
+
+fn route_socket(watch: RouteWatch) -> io::Result<OwnedFd> {
+    // nl_groups is a bit mask, unlike NETLINK_ADD_MEMBERSHIP below.
+    let groups = match watch {
+        RouteWatch::None => 0,
+        RouteWatch::LinkAndAddr => 0x111,
+        RouteWatch::Full => 0x5d1,
     };
     let fd = open_route_socket(true, groups)?;
-    if watch {
+    if matches!(watch, RouteWatch::Full) {
         join_group(fd.as_fd(), libc::RTNLGRP_IPV6_RULE)?;
     }
     Ok(fd)
+}
+
+fn notification(fd: BorrowedFd<'_>, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+    match receive_netlink(fd, buffer, "invalid topology notification sender") {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        result => result.map(Some),
+    }
 }
 
 struct TopologyDump<'a> {
@@ -224,15 +239,10 @@ impl TopologyDump<'_> {
         request[16..length].copy_from_slice(request_body);
         loop {
             check_dump_deadline(deadline)?;
-            match send_kernel_nonblocking(fd, &request[..length]) {
+            match send_kernel(fd, &request[..length], true) {
                 Ok(n) if n == length => break,
                 Ok(_) => return Err(malformed("short topology dump request")),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                    ) =>
-                {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     wait_netlink(fd, libc::POLLOUT, deadline)?;
                 }
                 Err(error) => return Err(error),
@@ -282,7 +292,7 @@ fn with_topology_dump<T>(
         deadline,
         buffer,
         || {
-            let fd = route_socket(false)?;
+            let fd = route_socket(RouteWatch::None)?;
             let cookie = netns_cookie(fd.as_fd())?;
             Ok((fd, cookie))
         },
