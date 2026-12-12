@@ -1,8 +1,10 @@
 use std::sync::Weak;
 
+use crate::group::ScorePin;
 use crate::runtime::OutboundRuntimeRegistry;
-use crate::transport_quality::{TransportPressure, TransportQuality};
+use crate::transport_quality::{PressureReason::*, TransportPressure, TransportQuality};
 
+use super::model::TcpWaveTarget;
 use super::*;
 
 pub(in crate::group) struct TransportQualitySource {
@@ -54,42 +56,75 @@ impl GroupManager {
     /// Consume advisory carrier episodes without crediting or failing a flow.
     pub fn observe_transport_quality(&self) {
         let now = Instant::now();
+        let mut wake = false;
         for source in self.transport_quality.read().iter() {
             let Some(quality) = source.quality.upgrade() else {
                 continue;
             };
             let observations = quality.snapshot();
+            if observations.iter().all(Option::is_none) {
+                continue;
+            }
             for group in &source.groups {
-                for net in [SelectionNetwork::Tcp, SelectionNetwork::Udp] {
-                    if net == SelectionNetwork::Udp && !source.udp_carried {
-                        continue;
+                let since = self
+                    .alive_set
+                    .as_ref()
+                    .and_then(|a| a.group_active_since(group));
+                if self.alive_set.is_some() && since.is_none() {
+                    continue;
+                }
+                let entry = &self.groups[group];
+                // Serialize both sides of a pin publication without nesting the shard locks.
+                let _pins = self.selector_choice.read();
+                let id = source.node_id;
+                for shard in entry.score.iter().flatten() {
+                    let mut s = shard.lock();
+                    if !s.current(&self.score_authority) {
+                        break;
                     }
-                    let Some(shard) = self.shard(group, net) else {
-                        continue;
-                    };
-                    let wake = {
-                        let mut s = shard.lock();
-                        s.current(&self.score_authority)
-                            && accept(&mut s, source.node_id, observations, now)
-                    };
-                    if wake && let Some(alive) = &self.alive_set {
-                        alive.wake_score_wave();
+                    wake |= accept(&mut s, id, observations, since, now);
+                    if !source.udp_carried
+                        || entry.group.tcp_udp_affinity
+                            && match s.wave_target() {
+                                TcpWaveTarget::OpaquePin => true,
+                                TcpWaveTarget::Leaf(w) => w == id,
+                                TcpWaveTarget::None => false,
+                            }
+                    {
+                        break;
                     }
                 }
             }
         }
+        if wake && let Some(alive) = &self.alive_set {
+            alive.wake_score_wave();
+        }
     }
 }
 
-fn accept(s: &mut Score, id: Uuid, samples: [Option<TransportPressure>; 2], now: Instant) -> bool {
+fn accept(
+    s: &mut Score,
+    id: Uuid,
+    samples: [Option<TransportPressure>; 2],
+    since: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if let Some(at) = since
+        && at > s.pressure_fence
+    {
+        s.fence_pressure(at);
+    }
+    if s.winner != Some(id) || s.dial_only || !matches!(s.pin, ScorePin::Unpinned) {
+        return false;
+    }
     let Some(m) = s.members.get_mut(&id) else {
         return false;
     };
-    let mut accepted = false;
+    let (mut loss, mut rtt) = (false, false);
     for (last, p) in m.pressure.iter_mut().zip(samples) {
         let Some(p) = p else { continue };
         let at = p.observed_at;
-        if at <= s.published
+        if at <= s.pressure_fence
             || at > now
             || now - at >= Duration::from_secs(60)
             || last.is_some_and(|old| old >= at)
@@ -97,11 +132,14 @@ fn accept(s: &mut Score, id: Uuid, samples: [Option<TransportPressure>; 2], now:
             continue;
         }
         *last = Some(at);
-        accepted = true;
-        s.counts.carrier_pressure += 1;
-        use crate::transport_quality::PressureReason::*;
-        s.counts.carrier_loss_pressure += u64::from(matches!(p.reason, Loss | Both));
-        s.counts.carrier_rtt_pressure += u64::from(matches!(p.reason, Rtt | Both));
+        loss |= matches!(p.reason, Loss | Both);
+        rtt |= matches!(p.reason, Rtt | Both);
     }
-    accepted && s.pressure(id, now)
+    if !(loss || rtt) || !s.pressure(id, now) {
+        return false;
+    }
+    s.counts.carrier_pressure += 1;
+    s.counts.carrier_loss_pressure += u64::from(loss);
+    s.counts.carrier_rtt_pressure += u64::from(rtt);
+    true
 }

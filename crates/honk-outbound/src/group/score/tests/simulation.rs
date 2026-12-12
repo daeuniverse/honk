@@ -1806,3 +1806,393 @@ fn affinity_non_direct_extra_gets_probe_rtt_without_cold_admission() {
     assert_eq!(s.shard().members[&p].rtt, Some(Duration::from_millis(8)));
     assert!(!s.shard().contains(p));
 }
+
+#[test]
+fn wave_margin_applies_to_repeated_and_pressure_promotions() {
+    for (old, new, wins) in [
+        (25, 15, false),
+        (25, 10, true),
+        (175, 150, false),
+        (175, 140, true),
+        (120, 116, false),
+        (180, 40, true),
+    ] {
+        for pressure in [false, true] {
+            let mut s = Sim::new(2, Tcp);
+            let [a, b] = [s.nodes[0].id, s.nodes[1].id];
+            s.wave(a, 20, 40);
+            if pressure {
+                assert!(s.shard().pressure(a, s.now));
+            }
+            for wave in 1..=2 {
+                s.now += Duration::from_secs(1);
+                s.wave(b, new, old);
+                let switched = wins && (pressure || wave == 2);
+                assert_eq!(
+                    s.shard().winner,
+                    Some(if switched { b } else { a }),
+                    "{old}->{new}, wave={wave}, pressure={pressure}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cold_margin_protects_epoch_but_not_vacancies() {
+    let s = Sim::new(5, Tcp);
+    let (victim, cold) = (s.nodes[3].id, s.nodes[4].id);
+    let mut shard = s.shard();
+    let epoch = shard.epoch;
+    let mut compare = |ms| {
+        let values =
+            [(victim, 25), (cold, ms)].map(|(id, rtt)| (id, Some(Duration::from_millis(rtt))));
+        shard.observe_cold([cold].into_iter(), &HashMap::from(values), s.now, None);
+        (shard.contains(victim), shard.contains(cold), shard.epoch)
+    };
+    assert_eq!(compare(15), (true, false, epoch));
+    assert_eq!(compare(10), (false, true, epoch + 1));
+    shard.hot.pop();
+    let readings = HashMap::from([(victim, Some(Duration::from_secs(1)))]);
+    shard.observe_cold([victim].into_iter(), &readings, s.now, None);
+    assert!(shard.contains(victim));
+}
+
+#[test]
+fn dial_margin_holds_measured_incumbent() {
+    let s = Sim::new(2, Tcp);
+    let [a, b] = [s.nodes[0].id, s.nodes[1].id];
+    s.shard().dial_only = true;
+    for (id, ms, expected) in [(a, 25, a), (b, 15, a), (b, 10, b)] {
+        s.flow(id).fresh_dial(Duration::from_millis(ms), s.now);
+        assert_eq!(s.shard().winner, Some(expected));
+    }
+}
+
+use crate::alive::{AliveDialerSet, IdleGroupKind, IdleGroupRegistration};
+use crate::runtime::OutboundRuntimeRegistry;
+use crate::transport_quality::{
+    PressureReason::{Both, Loss, Rtt},
+    TransportQuality,
+};
+
+fn carrier_fixture(
+    affinity: bool,
+) -> (
+    GroupManager,
+    Arc<AliveDialerSet>,
+    Arc<TransportQuality>,
+    Uuid,
+    Uuid,
+) {
+    let nodes = [
+        Node::from_share_link("trojan://pass@127.0.0.1:2443#a").unwrap(),
+        Node::from_share_link("socks5://127.0.0.1:1080#b").unwrap(),
+    ];
+    let mut g = group_with_children("g", &nodes, &["child"]);
+    g.tcp_udp_affinity = affinity;
+    let alive = Arc::new(AliveDialerSet::new());
+    let groups = [g, selector_with_children("child", &nodes[1..], &[])];
+    let gm = GroupManager::with_alive_set(&groups, &nodes, Some(alive.clone()));
+    let runtime = OutboundRuntimeRegistry::build(&nodes).unwrap();
+    gm.bind_transport_quality(&runtime);
+    let quality = runtime.get(&nodes[0].id).unwrap().transport_quality();
+    for (net, domain) in [(Tcp, ProbeDomain::Tcp), (Udp, ProbeDomain::DataUdp)] {
+        let ctx = ScoreSelectionContext::aggregate(net, domain, IpVersion::V4);
+        gm.selection_plan_for_target("g", &ctx);
+        assert_eq!(gm.shard("g", net).unwrap().lock().winner, Some(nodes[0].id));
+    }
+    (gm, alive, quality, nodes[0].id, nodes[1].id)
+}
+
+fn notified(alive: &AliveDialerSet) -> bool {
+    let mut ready = std::pin::pin!(alive.score_wake.notified());
+    ready
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        .is_ready()
+}
+
+#[test]
+fn carrier_idle_and_real_wake_do_not_replay_pressure() {
+    let (gm, alive, q, a, _) = carrier_fixture(true);
+    let ctx = context("web", IpVersion::V4);
+    alive.register_idle_group("g", &[a], Some(Duration::from_millis(2)));
+    gm.selection_plan_for_target("g", &ctx);
+    let limit = Instant::now() + Duration::from_secs(2);
+    while !alive.is_group_idle("g") {
+        assert!(Instant::now() < limit);
+        std::thread::yield_now();
+    }
+    q.report(false, Loss, Instant::now());
+    assert!(q.snapshot()[0].is_some());
+    gm.observe_transport_quality();
+    assert_eq!(gm.score_reason_snapshot()[0].tcp.carrier_pressure, 0);
+    assert!(!notified(&alive));
+    alive.register_idle_group("g", &[a], None);
+    gm.selection_plan_for_target("g", &ctx);
+    let since = alive.group_active_since("g").unwrap();
+    assert_eq!(align_of::<crate::alive::IdleActivitySlot>(), 64);
+    assert!(since > q.snapshot()[0].unwrap().observed_at);
+    alive.sync_idle_groups(&[IdleGroupRegistration {
+        name: "g".into(),
+        members: vec![a],
+        idle_timeout: None,
+        kind: IdleGroupKind::Automatic,
+        tcp_recovery_members: vec![a],
+        udp_recovery_members: vec![a],
+    }]);
+    assert_eq!(alive.group_active_since("g"), Some(since));
+    gm.observe_transport_quality();
+    assert_eq!(gm.score_reason_snapshot()[0].tcp.carrier_pressure, 0);
+    assert!(!notified(&alive));
+    q.report(true, Rtt, Instant::now());
+    gm.observe_transport_quality();
+    assert!(notified(&alive));
+    let c = gm.score_reason_snapshot()[0].tcp;
+    assert_eq!((c.carrier_loss_pressure, c.carrier_rtt_pressure), (0, 1));
+}
+
+#[test]
+fn carrier_wake_is_published_before_probe_side_effects() {
+    use std::sync::mpsc;
+    use tracing_subscriber::prelude::*;
+
+    // Pause the real wake on its existing debug event, after dropping idle_groups.
+    struct Pause(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Pause {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target().ends_with("alive::urltest") {
+                self.0.send(()).unwrap();
+                self.1.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+    }
+    let (gm, alive, q, a, b) = carrier_fixture(true);
+    alive.register_idle_group("g", &[a], None);
+    assert!(alive.is_group_idle("g"));
+    assert!(
+        gm.shard("g", Tcp)
+            .unwrap()
+            .lock()
+            .pressure(a, Instant::now())
+    );
+    q.report(false, Loss, Instant::now());
+    let (tx, paused) = mpsc::channel();
+    let (resume, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let pause = tracing_subscriber::registry().with(Pause(tx, Mutex::new(rx)));
+        scope.spawn(|| {
+            tracing::subscriber::with_default(pause, || {
+                gm.selection_plan_for_target("g", &context("web", IpVersion::V4));
+            })
+        });
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        let since = alive.group_active_since("g").unwrap();
+        gm.observe_transport_quality();
+        assert!(!notified(&alive));
+        assert_eq!(gm.shard("g", Tcp).unwrap().lock().pressure_fence, since);
+        q.report(true, Rtt, Instant::now());
+        gm.observe_transport_quality();
+        assert!(notified(&alive));
+        resume.send(()).unwrap();
+    });
+    gm.observe_transport_quality();
+    let c = gm.score_reason_snapshot()[0].tcp;
+    assert_eq!((c.carrier_loss_pressure, c.carrier_rtt_pressure), (0, 1));
+    let mut s = gm.shard("g", Tcp).unwrap().lock();
+    let now = Instant::now();
+    s.wave(
+        &[
+            (a, Duration::from_millis(90)),
+            (b, Duration::from_millis(5)),
+        ],
+        now,
+        now,
+        Default::default(),
+    );
+    assert_ne!(s.winner, Some(a));
+}
+
+#[test]
+fn carrier_pin_release_fences_both_the_pin_and_its_udp_follower() {
+    for affinity in [true, false] {
+        let (gm, alive, q, a, b) = carrier_fixture(affinity);
+        gm.shard("g", Tcp)
+            .unwrap()
+            .lock()
+            .align_winner(b, Instant::now());
+        let udp = gm.shard("g", Udp).unwrap();
+        let epoch = udp.lock().epoch;
+        pin(&gm, a);
+        q.report(false, Loss, Instant::now());
+        gm.clear_override("g", SelectorNetworks::Tcp)
+            .unwrap()
+            .run_callbacks();
+        gm.observe_transport_quality();
+        assert_eq!(udp.lock().epoch, epoch);
+        assert_eq!(udp.lock().counts.carrier_pressure, u64::from(!affinity));
+        assert_eq!(notified(&alive), !affinity);
+        q.report(true, Rtt, Instant::now());
+        gm.observe_transport_quality();
+        assert_eq!(notified(&alive), affinity);
+    }
+    let (gm, alive, q, a, _) = carrier_fixture(true);
+    pin(&gm, a);
+    q.report(false, Loss, Instant::now());
+    gm.clear_override("g", SelectorNetworks::Tcp)
+        .unwrap()
+        .run_callbacks();
+    gm.observe_transport_quality();
+    assert_eq!(gm.score_reason_snapshot()[0].tcp.carrier_pressure, 0);
+    assert!(!notified(&alive));
+}
+
+#[test]
+fn carrier_excludes_leaf_and_opaque_pin_but_not_divergent_udp() {
+    for (affinity, opaque, divergent) in [
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (false, false, false),
+    ] {
+        let (gm, alive, q, a, b) = carrier_fixture(affinity);
+        let choice = if opaque {
+            SelectorMember::Group("child".into())
+        } else {
+            SelectorMember::Node(if divergent { b } else { a })
+        };
+        gm.publish_override("g", &choice, SelectorNetworks::Tcp)
+            .unwrap()
+            .run_callbacks();
+        q.report(false, Both, Instant::now());
+        gm.observe_transport_quality();
+        let counts = &gm.score_reason_snapshot()[0];
+        assert_eq!(counts.tcp.carrier_pressure, 0);
+        let expected = divergent || !affinity;
+        assert_eq!(
+            counts.udp.carrier_pressure,
+            u64::from(expected),
+            "opaque={opaque}"
+        );
+        assert_eq!(notified(&alive), expected);
+    }
+}
+
+#[test]
+fn carrier_dial_only_is_independent_of_idle_registration() {
+    let nodes = [Node::from_share_link("socks5://127.0.0.1:1080#s").unwrap()];
+    let mut g = group("g", &nodes);
+    g.idle_timeout = Some(0);
+    let gm = GroupManager::new(&[g], &nodes);
+    let runtime = OutboundRuntimeRegistry::build(&nodes).unwrap();
+    gm.bind_transport_quality(&runtime);
+    gm.selection_plan_for_target("g", &context("web", IpVersion::V4));
+    let id = nodes[0].id;
+    assert_eq!(gm.shard("g", Tcp).unwrap().lock().winner, Some(id));
+    let q = runtime.get(&id).unwrap().transport_quality();
+    q.report(false, Both, Instant::now());
+    assert!(q.snapshot()[0].is_some());
+    gm.observe_transport_quality();
+    assert_eq!(gm.score_reason_snapshot()[0].tcp.carrier_pressure, 0);
+}
+
+#[test]
+fn carrier_counts_once_per_success_and_coalesces_wakeups() {
+    for (v4, v6) in [(Both, Both), (Rtt, Loss)] {
+        let (gm, alive, q, _, _) = carrier_fixture(false);
+        let mut one = std::pin::pin!(alive.score_wake.notified());
+        let mut two = std::pin::pin!(alive.score_wake.notified());
+        assert!(!one.as_mut().enable());
+        assert!(!two.as_mut().enable());
+        let now = Instant::now();
+        q.report(false, v4, now);
+        q.report(true, v6, now);
+        gm.observe_transport_quality();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(one.as_mut().poll(&mut cx).is_ready());
+        assert!(two.as_mut().poll(&mut cx).is_pending());
+        gm.observe_transport_quality();
+        let counts = &gm.score_reason_snapshot()[0];
+        for c in [counts.tcp, counts.udp] {
+            assert_eq!(
+                (
+                    c.carrier_pressure,
+                    c.carrier_loss_pressure,
+                    c.carrier_rtt_pressure
+                ),
+                (1, 1, 1)
+            );
+        }
+    }
+}
+
+#[test]
+fn carrier_throttled_sample_advances_its_family_without_credit() {
+    let (gm, alive, q, a, _) = carrier_fixture(true);
+    q.report(false, Loss, Instant::now());
+    gm.observe_transport_quality();
+    assert!(notified(&alive));
+    let at = Instant::now();
+    q.report(true, Rtt, at);
+    gm.observe_transport_quality();
+    assert!(!notified(&alive));
+    let s = gm.shard("g", Tcp).unwrap().lock();
+    assert_eq!(s.members[&a].pressure[1], Some(at));
+    assert_eq!(s.counts.carrier_pressure, 1);
+    assert_eq!(s.counts.carrier_rtt_pressure, 0);
+}
+
+#[test]
+fn carrier_does_not_consume_non_incumbent_or_pre_tenure_pressure() {
+    let (gm, _, q, a, b) = carrier_fixture(true);
+    let tcp = gm.shard("g", Tcp).unwrap();
+    tcp.lock().align_winner(b, Instant::now());
+    q.report(false, Loss, Instant::now());
+    gm.observe_transport_quality();
+    assert_eq!(tcp.lock().members[&a].pressure, [None; 2]);
+    tcp.lock().align_winner(a, Instant::now());
+    gm.observe_transport_quality();
+    assert_eq!(tcp.lock().counts.carrier_pressure, 0);
+}
+
+#[test]
+fn carrier_empty_snapshot_does_not_wait_for_the_shard() {
+    let (gm, _, q, _, _) = carrier_fixture(true);
+    assert!(q.snapshot().iter().all(Option::is_none));
+    let (done, progress) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let held = gm.shard("g", Tcp).unwrap().lock();
+        scope.spawn(|| {
+            gm.observe_transport_quality();
+            done.send(()).unwrap();
+        });
+        let result = progress.recv_timeout(Duration::from_secs(3));
+        drop(held);
+        result.expect("empty pressure must not acquire the shard");
+    });
+}
+
+#[test]
+fn carrier_skips_old_authority_and_non_current_samples() {
+    let (gm, alive, q, a, _) = carrier_fixture(true);
+    let fence = gm.shard("g", Tcp).unwrap().lock().pressure_fence;
+    q.report(false, Loss, fence);
+    q.report(true, Rtt, Instant::now() + Duration::from_secs(60));
+    gm.observe_transport_quality();
+    assert!(!notified(&alive));
+    assert_eq!(
+        gm.shard("g", Tcp).unwrap().lock().members[&a].pressure,
+        [None; 2]
+    );
+    let (gm, alive, q, _, _) = carrier_fixture(true);
+    gm.score_authority.0.store(false, Ordering::Release);
+    q.report(false, Both, Instant::now());
+    gm.observe_transport_quality();
+    assert!(!notified(&alive));
+    assert_eq!(gm.score_reason_snapshot()[0].tcp.carrier_pressure, 0);
+}

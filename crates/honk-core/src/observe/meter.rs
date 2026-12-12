@@ -31,52 +31,139 @@ pub(crate) const fn flow_error_from_origin(origin: FaultOrigin) -> Option<FlowEr
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct DirectionalRate {
-    tx_bps: Option<u64>,
-    rx_bps: Option<u64>,
+const MIN_THROUGHPUT_BYTES: u64 = 65_536;
+const MIN_WINDOW: Duration = Duration::from_secs(1);
+const HALF_WINDOW: Duration = Duration::from_millis(500);
+const MIN_HALF_BYTES: u64 = 4096;
+const MIN_PROGRESS_BYTES: u64 = 1024;
+const MAX_IDLE_GAP: Duration = Duration::from_secs(2);
+const MAX_WINDOW: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy)]
+struct DirWindow {
+    start: Instant,
+    last_bulk: Instant,
+    max_gap: Duration,
+    since_bulk: u64,
+    head: u64,
+    tail: u64,
+    pending: Option<(u64, Instant)>,
 }
 
-struct ByteWindow {
-    window_start: Instant,
-    tx: u64,
-    rx: u64,
+impl DirWindow {
+    fn seed(bytes: u64, now: Instant, pending: Option<(u64, Instant)>) -> Self {
+        Self {
+            start: now,
+            last_bulk: now,
+            max_gap: Duration::ZERO,
+            since_bulk: if bytes < MIN_PROGRESS_BYTES { bytes } else { 0 },
+            head: bytes,
+            tail: 0,
+            pending,
+        }
+    }
+
+    fn total(&self) -> u64 {
+        self.head.saturating_add(self.tail)
+    }
+
+    fn is_bulk_active(&self, now: Instant) -> bool {
+        let total = self.total();
+        now.saturating_duration_since(self.last_bulk) <= MAX_IDLE_GAP
+            && (total >= MIN_THROUGHPUT_BYTES
+                || total >= MIN_HALF_BYTES
+                    && now.saturating_duration_since(self.start) < MIN_WINDOW)
+    }
+
+    fn record(&mut self, bytes: u64, now: Instant) -> Option<u64> {
+        if bytes == 0 {
+            return None;
+        }
+        let gap = now.saturating_duration_since(self.last_bulk);
+        let age = now.saturating_duration_since(self.start);
+        if self.total() == 0
+            || now >= self.last_bulk
+                && (gap > MAX_IDLE_GAP
+                    || age > MAX_WINDOW
+                    || age >= HALF_WINDOW && self.head < MIN_HALF_BYTES)
+        {
+            *self = Self::seed(bytes, now, self.pending);
+            return None;
+        }
+        self.since_bulk = self.since_bulk.saturating_add(bytes);
+        if self.since_bulk >= MIN_PROGRESS_BYTES {
+            self.last_bulk = self.last_bulk.max(now);
+            self.max_gap = self.max_gap.max(gap);
+            self.since_bulk = 0;
+        }
+        let part = if age < HALF_WINDOW {
+            &mut self.head
+        } else {
+            &mut self.tail
+        };
+        *part = part.saturating_add(bytes);
+        let elapsed = self.last_bulk.saturating_duration_since(self.start);
+        let total = self.total();
+        if elapsed < MIN_WINDOW {
+            return None;
+        }
+        if total < MIN_THROUGHPUT_BYTES {
+            if elapsed >= MAX_WINDOW {
+                *self = Self::seed(bytes, now, self.pending);
+            }
+            return None;
+        }
+        // Two bursts separated by a pause aren't sustained traffic.
+        if self.max_gap.saturating_mul(2) > elapsed {
+            return None;
+        }
+        if self.tail < total / 8 {
+            *self = Self::seed(bytes, now, self.pending);
+            return None;
+        }
+        let rate = u128::from(total) * 1_000_000_000 / elapsed.as_nanos();
+        *self = Self::seed(0, self.last_bulk, self.pending);
+        Some(u64::try_from(rate).unwrap_or(u64::MAX))
+    }
 }
+
+struct ByteWindow([DirWindow; 2]);
 
 impl ByteWindow {
     fn new(now: Instant) -> Self {
-        Self {
-            window_start: now,
-            tx: 0,
-            rx: 0,
-        }
+        Self([DirWindow::seed(0, now, None); 2])
     }
 
-    fn record(&mut self, tx: u64, rx: u64, now: Instant) -> Option<DirectionalRate> {
-        self.tx = self.tx.saturating_add(tx);
-        self.rx = self.rx.saturating_add(rx);
-        self.try_flush(now)
-    }
-
-    fn try_flush(&mut self, now: Instant) -> Option<DirectionalRate> {
-        const MIN_THROUGHPUT_BYTES: u64 = 65_536;
-        let elapsed = now.saturating_duration_since(self.window_start);
-        if elapsed < Duration::from_secs(1) || self.tx.max(self.rx) < MIN_THROUGHPUT_BYTES {
+    fn record(&mut self, tx: u64, rx: u64, now: Instant) -> Option<[Option<u64>; 2]> {
+        if tx == 0 && rx == 0 {
             return None;
         }
-        let nanos = elapsed.as_nanos();
-        let rate = |bytes: u64| {
-            (bytes >= MIN_THROUGHPUT_BYTES).then(|| {
-                let bps = (u128::from(bytes) * 1_000_000_000) / nanos;
-                u64::try_from(bps).unwrap_or(u64::MAX)
-            })
-        };
-        let sample = DirectionalRate {
-            tx_bps: rate(self.tx),
-            rx_bps: rate(self.rx),
-        };
-        *self = Self::new(now);
-        Some(sample)
+        let [up, down] = &mut self.0;
+        let rates = [up.record(tx, now), down.record(rx, now)];
+        if rates == [None; 2] && up.pending.is_none() && down.pending.is_none() {
+            return None;
+        }
+        self.pair(rates, now)
+    }
+
+    fn pair(&mut self, mut rates: [Option<u64>; 2], now: Instant) -> Option<[Option<u64>; 2]> {
+        for i in 0..2 {
+            let peer = &self.0[1 - i];
+            let wait = rates[1 - i].is_none() && peer.pending.is_none() && peer.is_bulk_active(now);
+            let pending = &mut self.0[i].pending;
+            if let Some(rate) = rates[i] {
+                // A second completed window must not wait again for a silent peer.
+                if pending.take().is_none() && wait {
+                    *pending = Some((rate, now));
+                    return None;
+                }
+            } else if let Some((rate, _)) =
+                pending.take_if(|(_, at)| !wait || now.saturating_duration_since(*at) >= MIN_WINDOW)
+            {
+                rates[i] = Some(rate);
+            }
+        }
+        (rates != [None; 2]).then_some(rates)
     }
 }
 
@@ -185,7 +272,6 @@ impl CoreFlowMeter {
         let Some(s) = &self.score else { return };
         let mut p = s.lock();
         let now = Instant::now();
-        p.flush(0, 0, now);
         if let Some(f) = p.flow.take() {
             f.finish(outcome, p.setup.is_some(), p.had_reply, now);
         }
@@ -221,14 +307,10 @@ impl Progress {
             self.had_reply = true;
             f.replied(at);
         }
-        self.flush(tx, rx, now);
-    }
-    fn flush(&mut self, tx: u64, rx: u64, now: Instant) {
-        if let Some(f) = &self.flow
-            && self.setup.is_some()
+        if self.setup.is_some()
             && let Some(sample) = self.window.record(tx, rx, now)
         {
-            f.rate([sample.tx_bps, sample.rx_bps], !self.sampled, now);
+            f.rate(sample, !self.sampled, now);
             self.sampled = true;
         }
     }
@@ -237,39 +319,316 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use honk_outbound::group::ExitCollapse;
-    use honk_outbound::group::ScoreOutcome;
+    use honk_config::group::{Group, GroupPolicy};
+    use honk_config::node::Node;
+    use honk_outbound::alive::{IpVersion, ProbeDomain};
+    use honk_outbound::group::{
+        ExitCollapse, GroupManager, ScoreSelectionContext, ScoreSwitchReason, SelectionNetwork,
+    };
     use honk_outbound::proxy::DialFailureScope;
     use honk_outbound::{FaultPhase, HealthEffect};
-    use std::time::{Duration, Instant};
+    use uuid::Uuid;
+
+    const K: u64 = 1024;
 
     #[test]
     fn byte_window_size_and_directional_thresholds() {
+        assert_eq!(size_of::<ByteWindow>(), 2 * size_of::<DirWindow>());
+        assert!(size_of::<ByteWindow>() <= 256);
+        let start = Instant::now();
+        let mut w = ByteWindow::new(start);
+        for ms in [0, 500, 1000] {
+            assert_eq!(
+                w.record(16 * K, 16 * K, start + Duration::from_millis(ms)),
+                None
+            );
+        }
+        let mut w = ByteWindow::new(start);
+        let t = start + Duration::from_secs(60);
+        assert_eq!(w.record(100 * K, 0, t), None);
+        assert_eq!(w.record(16 * K, 0, t + HALF_WINDOW), None);
         assert_eq!(
-            std::mem::size_of::<ByteWindow>(),
-            std::mem::size_of::<Instant>() + 16
+            w.record(16 * K, 0, t + MIN_WINDOW),
+            Some([Some(132 * K), None])
         );
-        let t0 = Instant::now();
-        let mut window = ByteWindow::new(t0);
-        // Combined TX+RX >= 64KiB must NOT trigger when neither direction hits 64KiB.
+        assert_eq!(w.record(0, 0, t + MAX_WINDOW), None);
+        assert_eq!(w.0[0].total(), 0);
+    }
+
+    #[test]
+    fn sustained_record_rates_use_the_observed_span() {
+        for (bytes, micros, blocks, expected) in [
+            (16 * K, 1_600_000, 4, 13_653),
+            (16 * K, 800_000, 4, 27_306),
+            (64 * K, 1_600_000, 3, 61_440),
+            (64 * K, 312_500, 5, 262_144),
+        ] {
+            let t = Instant::now();
+            let mut w = ByteWindow::new(t);
+            for i in 0..blocks {
+                let rate = w.record(0, bytes, t + Duration::from_micros(i * micros));
+                assert_eq!(
+                    rate,
+                    (i + 1 == blocks).then_some([None, Some(expected)]),
+                    "step {i}, gap {micros}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bursts_heartbeats_and_small_tails_are_not_bulk_samples() {
+        let t = Instant::now();
+        for events in [
+            &[(0, 800 * K), (500, 150 * K), (2490, 1)][..],
+            &[(0, 400 * K), (1800, 60 * K)],
+            &[(0, 100 * K), (600, 4 * K), (1200, 4 * K)],
+        ] {
+            let mut w = ByteWindow::new(t);
+            for &(ms, n) in events {
+                assert_eq!(
+                    w.record(n, 0, t + Duration::from_millis(ms)),
+                    None,
+                    "{events:?}"
+                );
+            }
+        }
+        let mut w = ByteWindow::new(t);
+        w.record(32 * K, 100 * K, t);
+        w.record(0, 100 * K, t + Duration::from_millis(50));
+        for i in 1..9 {
+            assert_eq!(w.record(1, 0, t + Duration::from_millis(i * 400)), None);
+        }
+        assert_eq!(w.record(33 * K, 0, t + Duration::from_millis(3600)), None);
+        assert_eq!(w.0[0].total(), 33 * K + 1);
+        let mut w = ByteWindow::new(t);
+        for i in 0..=600 {
+            assert_eq!(w.record(K, 0, t + Duration::from_millis(i * 200)), None);
+        }
+    }
+
+    #[test]
+    fn bulk_clock_never_rewinds_and_expiry_keeps_the_boundary_block() {
+        let t = Instant::now();
+        let mut w = ByteWindow::new(t);
+        for ms in [0, 2000, 1600, 4000, 6000, 8000] {
+            assert_eq!(w.record(4 * K, 0, t + Duration::from_millis(ms)), None);
+            if ms == 1600 {
+                assert_eq!(w.0[0].last_bulk, t + Duration::from_secs(2));
+            }
+        }
+        assert_eq!(w.0[0].start, t + MAX_WINDOW);
+        assert_eq!(w.0[0].total(), 4 * K);
+        let mut w = ByteWindow::new(t);
+        for ms in [0, 1700, 3400, 5100, 6800, 8500] {
+            assert_eq!(w.record(8 * K, 0, t + Duration::from_millis(ms)), None);
+        }
+        assert_eq!(w.0[0].total(), 8 * K);
+    }
+
+    #[test]
+    fn pending_expires_on_real_progress_only() {
+        let t = Instant::now();
+        for (peer, waits) in [(4095, false), (4096, true), (64 * K, true)] {
+            let mut w = ByteWindow::new(t);
+            w.record(32 * K, 0, t);
+            w.record(16 * K, 0, t + HALF_WINDOW);
+            w.record(0, peer, t + Duration::from_millis(900));
+            let tx = Some([Some(64 * K), None]);
+            assert_eq!(
+                w.record(16 * K, 0, t + MIN_WINDOW),
+                if waits { None } else { tx }
+            );
+            if waits {
+                assert_eq!(w.record(0, 0, t + MIN_WINDOW * 2), None);
+                assert_eq!(w.record(1, 0, t + MIN_WINDOW * 2), tx);
+                assert_eq!(w.record(1, 0, t + MIN_WINDOW * 2), None);
+            }
+        }
+    }
+
+    #[test]
+    fn second_ready_window_cannot_starve_behind_a_silent_peer() {
+        let t = Instant::now();
+        for reverse in [false, true] {
+            let mut w = ByteWindow::new(t);
+            let mut send = |ms, n, m| {
+                let (tx, rx) = if reverse { (m, n) } else { (n, m) };
+                w.record(tx, rx, t + Duration::from_millis(ms))
+            };
+            for (ms, n, m) in [
+                (0, 32 * K, 0),
+                (500, 16 * K, 0),
+                (750, 0, 64 * K),
+                (1000, 16 * K, 0),
+                (1001, 64 * K, 0),
+                (1501, 64 * K, 0),
+            ] {
+                assert_eq!(send(ms, n, m), None);
+            }
+            let sample = send(2001, 64 * K, 0).unwrap();
+            assert_eq!(sample[usize::from(reverse)], Some(192 * K));
+            assert_eq!(sample[usize::from(!reverse)], None);
+        }
+    }
+
+    fn score_pair() -> (GroupManager, [Uuid; 2], ScoreSelectionContext) {
+        let ids = [1, 2].map(Uuid::from_u128);
+        let nodes = ids.map(|id| Node {
+            id,
+            name: id.to_string(),
+            ..Default::default()
+        });
+        let g = Group {
+            name: "test".into(),
+            nodes: ids.to_vec(),
+            policy: GroupPolicy::Score,
+            idle_timeout: Some(0),
+            ..Default::default()
+        };
+        let gm = GroupManager::new(&[g], &nodes);
+        let ctx = ScoreSelectionContext::aggregate(
+            SelectionNetwork::Tcp,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+        );
         assert_eq!(
-            window.record(40_000, 40_000, t0 + Duration::from_secs(2)),
-            None
+            gm.selection_plan_for_target("test", &ctx).entries[0]
+                .node
+                .id,
+            ids[0]
         );
-        // Sub-second duration must NOT trigger even above 64KiB.
-        let mut fast = ByteWindow::new(t0);
-        assert_eq!(
-            fast.record(100_000, 0, t0 + Duration::from_millis(500)),
-            None
-        );
-        // Single-direction >= 64KiB at >= 1s reports only the active direction.
-        let sample = fast
-            .record(0, 0, t0 + Duration::from_secs(1))
-            .expect("directional window flushes");
-        assert_eq!(sample.tx_bps, Some(100_000));
-        assert_eq!(sample.rx_bps, None);
-        // Window resets cleanly so terminal totals are never re-added.
-        assert_eq!(fast.try_flush(t0 + Duration::from_secs(2)), None);
+        for (id, ms) in ids.into_iter().zip([10, 40]) {
+            let meter = admitted(&gm, id, &ctx);
+            meter.fresh_dial(Duration::from_millis(ms));
+            meter.finish(ScoreOutcome::Cancelled);
+        }
+        (gm, ids, ctx)
+    }
+
+    fn admitted(gm: &GroupManager, id: Uuid, ctx: &ScoreSelectionContext) -> CoreFlowMeter {
+        let route = gm.score_route_for_group("test", id, ctx.clone()).unwrap();
+        let meter = CoreFlowMeter::admit(&route).unwrap();
+        meter.setup_succeeded();
+        meter
+    }
+
+    #[test]
+    fn paired_single_direction_callbacks_never_start_a_slow_trial() {
+        for offsets in [[(0, 0), (0, 0)], [(0, 50), (10, 60)]] {
+            let (gm, [a, _], ctx) = score_pair();
+            let flows = offsets.map(|_| admitted(&gm, a, &ctx));
+            let start = Instant::now();
+            for (flow, (tx_start, offset)) in flows.iter().zip(offsets) {
+                let mut block = 0;
+                for i in 0..479 {
+                    let ms = offset + (999 - offset) * i / 478;
+                    while block <= 5 && tx_start + block * 160 <= ms {
+                        flow.transfer_at(
+                            16 * K,
+                            0,
+                            start + Duration::from_millis(tx_start + block * 160),
+                        );
+                        block += 1;
+                    }
+                    flow.transfer_at(0, 64 * K, start + Duration::from_millis(ms));
+                }
+                flow.transfer_at(16 * K, 0, start + Duration::from_millis(tx_start + 1001));
+            }
+            assert_eq!(gm.score_reason_snapshot()[0].tcp.ordinary_switch, 0);
+            for (flow, (_, offset)) in flows.iter().zip(offsets) {
+                let progress = flow.score.as_ref().unwrap();
+                assert!(!progress.lock().sampled);
+                assert_eq!(
+                    progress.lock().window.0[0].pending.unwrap().0,
+                    112 * K * 1000 / 1001
+                );
+                flow.transfer_at(0, 64 * K, start + Duration::from_millis(1005 + offset));
+                assert!(progress.lock().sampled);
+                assert!(progress.lock().window.0[0].pending.is_none());
+            }
+            let view = gm.score_runtime_telemetry("test", start + Duration::from_secs(2));
+            assert_eq!(
+                view.member(a).1.unwrap().sustained_bps,
+                [
+                    Some((112 * K * 1000 / 1001) * 8),
+                    Some((480 * 64 * K * 1000 / 1005) * 8)
+                ]
+            );
+            assert_eq!(gm.score_reason_snapshot()[0].tcp.ordinary_switch, 0);
+        }
+    }
+
+    #[test]
+    fn two_unpaired_slow_flows_still_escape() {
+        for (bytes, gap, blocks) in [
+            (16 * K, 1_600_000, 4),
+            (16 * K, 800_000, 4),
+            (64 * K, 1_600_000, 3),
+            (64 * K, 312_500, 5),
+        ] {
+            let (gm, [a, b], ctx) = score_pair();
+            let start = Instant::now();
+            for i in 0..2 {
+                let flow = admitted(&gm, a, &ctx);
+                for j in 0..blocks {
+                    flow.transfer_at(bytes, 0, start + Duration::from_micros(j * gap));
+                }
+                assert_eq!(gm.score_reason_snapshot()[0].tcp.ordinary_switch, i);
+            }
+            assert_eq!(
+                gm.score_runtime_telemetry("test", start + MAX_WINDOW)
+                    .last_switch
+                    .unwrap()
+                    .reason,
+                ScoreSwitchReason::SlowEscape
+            );
+            assert_eq!(
+                gm.selection_plan_for_target("test", &ctx).entries[0]
+                    .node
+                    .id,
+                b
+            );
+        }
+    }
+
+    #[test]
+    fn empty_udp_and_finish_never_release_pending() {
+        for empty_udp in [false, true] {
+            let (gm, [a, _], mut ctx) = score_pair();
+            if empty_udp {
+                ctx.network = SelectionNetwork::Udp;
+                ctx.probe_domain = ProbeDomain::DataUdp;
+            }
+            let meter = admitted(&gm, a, &ctx);
+            let start = Instant::now() - Duration::from_secs(4);
+            meter.score.as_ref().unwrap().lock().setup = Some(start);
+            for (ms, tx, rx) in [
+                (0, 32 * K, 0),
+                (500, 16 * K, 0),
+                (750, 0, 64 * K),
+                (1000, 16 * K, 0),
+            ] {
+                meter.transfer_at(tx, rx, start + Duration::from_millis(ms));
+            }
+            let progress = meter.score.as_ref().unwrap();
+            assert!(progress.lock().window.0[0].pending.is_some());
+            if empty_udp {
+                meter.tx_completed(0, start);
+                assert!(progress.lock().window.0[0].pending.is_some());
+                assert!(meter.confirmed_reply());
+            }
+            meter.finish(ScoreOutcome::Cancelled);
+            assert!(!progress.lock().sampled);
+            assert_eq!(
+                gm.score_runtime_telemetry("test", Instant::now())
+                    .member(a)
+                    .1
+                    .unwrap()
+                    .sustained_bps,
+                [None, None]
+            );
+        }
     }
 
     #[test]

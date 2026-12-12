@@ -4,6 +4,7 @@ use super::{
     UrlMemberResolver, UrlProbeMember, UrlProbeState, alive_index, probe_backoff,
     probe_failure_threshold,
 };
+use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -104,6 +105,7 @@ impl IdleActivitySlot {
 }
 
 pub(super) struct IdleGroupEntry {
+    active_since: Instant,
     pub(super) members: Vec<Uuid>,
     pub(super) tcp_recovery_members: Vec<Uuid>,
     pub(super) udp_recovery_members: Vec<Uuid>,
@@ -132,17 +134,13 @@ impl IdleGroups {
     }
 }
 
-fn dedup_non_builtin(ids: &[Uuid]) -> Vec<Uuid> {
-    let mut out = Vec::with_capacity(ids.len());
-    for &id in ids {
-        if id != honk_config::config::DIRECT_NODE_ID
-            && id != honk_config::config::BLOCK_NODE_ID
-            && !out.contains(&id)
-        {
-            out.push(id);
-        }
-    }
-    out
+fn unique_members(ids: &[Uuid]) -> Vec<Uuid> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    ids.iter().copied().filter(|id| seen.insert(*id)).collect()
+}
+
+fn proxy_member(id: &Uuid) -> bool {
+    *id != DIRECT_NODE_ID && *id != BLOCK_NODE_ID
 }
 
 fn duration_to_ns(duration: Duration) -> u64 {
@@ -220,6 +218,34 @@ impl AliveDialerSet {
             .max(1)
     }
 
+    fn idle_entry(
+        &self,
+        generation: u64,
+        old: Option<&IdleGroupEntry>,
+        kind: IdleGroupKind,
+        timeout: Option<Duration>,
+        members: &[Uuid],
+        recovery: [&[Uuid]; 2],
+    ) -> IdleGroupEntry {
+        let timeout = timeout.unwrap_or(DEFAULT_GROUP_IDLE_TIMEOUT);
+        let last = self.preserve_last_active_ns(old, kind, timeout);
+        let [tcp_recovery_members, udp_recovery_members] = recovery.map(|ids| {
+            if kind == IdleGroupKind::Selector {
+                return Vec::new();
+            }
+            let mut leaves = unique_members(ids);
+            leaves.retain(proxy_member);
+            leaves
+        });
+        IdleGroupEntry {
+            members: unique_members(members),
+            tcp_recovery_members,
+            udp_recovery_members,
+            active_since: old.map_or(self.started_at, |e| e.active_since),
+            activity: Arc::new(IdleActivitySlot::new(generation, kind, timeout, last)),
+        }
+    }
+
     /// Register an automatic group for idle-aware probe suspension.
     ///
     /// `members` are the group's direct member NodeIds. `idle_timeout` defaults
@@ -233,9 +259,14 @@ impl AliveDialerSet {
     ) {
         let mut idle = self.idle_groups.write();
         let generation = self.store.idle_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let timeout = idle_timeout.unwrap_or(DEFAULT_GROUP_IDLE_TIMEOUT);
-        let last_active_ns =
-            self.preserve_last_active_ns(idle.groups.get(group), IdleGroupKind::Automatic, timeout);
+        let entry = self.idle_entry(
+            generation,
+            idle.groups.get(group),
+            IdleGroupKind::Automatic,
+            idle_timeout,
+            members,
+            [members; 2],
+        );
         if let Some(old) = idle.groups.remove(group) {
             for member in old.members {
                 if let Some(list) = idle.node_groups.get_mut(&member) {
@@ -246,31 +277,13 @@ impl AliveDialerSet {
                 }
             }
         }
-        let mut dedup_members = Vec::with_capacity(members.len());
-        for &member in members {
-            if !dedup_members.contains(&member) {
-                dedup_members.push(member);
-                idle.node_groups
-                    .entry(member)
-                    .or_default()
-                    .push(group.to_string());
-            }
+        for &member in &entry.members {
+            idle.node_groups
+                .entry(member)
+                .or_default()
+                .push(group.to_owned());
         }
-        let recovery_members = dedup_non_builtin(&dedup_members);
-        idle.groups.insert(
-            group.to_string(),
-            IdleGroupEntry {
-                members: dedup_members,
-                tcp_recovery_members: recovery_members.clone(),
-                udp_recovery_members: recovery_members,
-                activity: Arc::new(IdleActivitySlot::new(
-                    generation,
-                    IdleGroupKind::Automatic,
-                    timeout,
-                    last_active_ns,
-                )),
-            },
-        );
+        idle.groups.insert(group.to_owned(), entry);
     }
 
     /// Replace the whole custom check-URL table (config reload), same
@@ -494,44 +507,16 @@ impl AliveDialerSet {
         let old_groups = std::mem::take(&mut idle.groups);
         idle.node_groups.clear();
         let mut new_groups = HashMap::with_capacity(groups.len());
-        for registration in groups {
-            let timeout = registration
-                .idle_timeout
-                .unwrap_or(DEFAULT_GROUP_IDLE_TIMEOUT);
-            let last_active_ns = self.preserve_last_active_ns(
-                old_groups.get(&registration.name),
-                registration.kind,
-                timeout,
+        for g in groups {
+            let entry = self.idle_entry(
+                generation,
+                old_groups.get(&g.name),
+                g.kind,
+                g.idle_timeout,
+                &g.members,
+                [&g.tcp_recovery_members, &g.udp_recovery_members],
             );
-            let mut dedup_members = Vec::with_capacity(registration.members.len());
-            for &member in &registration.members {
-                if !dedup_members.contains(&member) {
-                    dedup_members.push(member);
-                }
-            }
-            let (tcp_recovery_members, udp_recovery_members) =
-                if registration.kind == IdleGroupKind::Selector {
-                    (Vec::new(), Vec::new())
-                } else {
-                    (
-                        dedup_non_builtin(&registration.tcp_recovery_members),
-                        dedup_non_builtin(&registration.udp_recovery_members),
-                    )
-                };
-            new_groups.insert(
-                registration.name.clone(),
-                IdleGroupEntry {
-                    members: dedup_members,
-                    tcp_recovery_members,
-                    udp_recovery_members,
-                    activity: Arc::new(IdleActivitySlot::new(
-                        generation,
-                        registration.kind,
-                        timeout,
-                        last_active_ns,
-                    )),
-                },
-            );
+            new_groups.insert(g.name.clone(), entry);
         }
         for (name, entry) in &new_groups {
             for &member in &entry.members {
@@ -590,8 +575,9 @@ impl AliveDialerSet {
     /// the group's [`IdleActivitySlot`] for subsequent lock-free refreshes via
     /// [`Self::try_touch_activity_slot`].
     pub fn mark_group_active_slot(&self, group: &str) -> Option<Arc<IdleActivitySlot>> {
-        let idle = self.idle_groups.read();
-        let entry = idle.groups.get(group)?;
+        // Publish the wake boundary with the transition, before queueing any probes.
+        let mut idle = self.idle_groups.write();
+        let entry = idle.groups.get_mut(group)?;
         let slot = Arc::clone(&entry.activity);
         if slot.kind == IdleGroupKind::Selector || slot.timeout_ns == 0 {
             return Some(slot);
@@ -603,34 +589,26 @@ impl AliveDialerSet {
         }
         let prev = slot.last_active_ns.fetch_max(now_ns, Ordering::AcqRel);
         if prev == 0 || now_ns.saturating_sub(prev) >= slot.timeout_ns {
-            let members = entry.members.clone();
+            entry.active_since = Instant::now();
+            let mut members = entry.members.clone();
             drop(idle);
             let custom_url = self.group_check_urls.read().get(group).cloned();
-            let has_custom_url = if let Some(url) = custom_url {
+            if let Some(url) = &custom_url {
                 let now = Instant::now();
                 {
                     let mut url_states = self.store.url_states.write();
                     for ((_, state_url), state) in url_states.iter_mut() {
-                        if state_url == &url {
+                        if state_url == url {
                             state.cooldown_until = now;
                         }
                     }
                 }
                 self.enqueue_url_group_wake(group);
-                true
-            } else {
-                false
-            };
-            let wake_members: Vec<Uuid> = members
-                .into_iter()
-                .filter(|id| {
-                    *id != honk_config::config::BLOCK_NODE_ID
-                        && *id != honk_config::config::DIRECT_NODE_ID
-                })
-                .collect();
-            if !wake_members.is_empty() || has_custom_url {
+            }
+            members.retain(proxy_member);
+            if !members.is_empty() || custom_url.is_some() {
                 tracing::debug!("Group '{}' active again — resuming member probes", group);
-                for member in wake_members {
+                for member in members {
                     self.trigger_probe_node_only(member);
                 }
             }
@@ -642,11 +620,15 @@ impl AliveDialerSet {
     /// groups, `Selector` groups, and groups with `idle_timeout == 0` count as
     /// idle. Unregistered groups are never idle.
     pub fn is_group_idle(&self, group: &str) -> bool {
+        self.group_active_since(group).is_none()
+    }
+
+    pub(crate) fn group_active_since(&self, group: &str) -> Option<Instant> {
         let idle = self.idle_groups.read();
         let Some(entry) = idle.groups.get(group) else {
-            return false;
+            return Some(self.started_at);
         };
-        self.is_entry_idle(entry)
+        (!self.is_entry_idle(entry)).then_some(entry.active_since)
     }
 
     pub(super) fn is_groups_idle_for_node(&self, node_id: Uuid) -> bool {

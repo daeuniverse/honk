@@ -407,10 +407,22 @@ impl GroupManager {
                 .checked_add(1)
                 .ok_or(SelectorError::RevisionExhausted)?;
             let mut pins = pins;
-            for network in &changed_networks {
-                if let Some(shard) = self.shard(&group.name, *network) {
-                    let mut s = shard.lock();
-                    if s.current(&self.score_authority) {
+            let fence_udp =
+                group.tcp_udp_affinity && changed_networks.contains(&SelectionNetwork::Tcp);
+            for network in [SelectionNetwork::Tcp, SelectionNetwork::Udp] {
+                let changed = changed_networks.contains(&network);
+                if changed {
+                    pins[network.slot()] = member.cloned();
+                } else if network != SelectionNetwork::Udp || !fence_udp {
+                    continue;
+                }
+                let Some(shard) = self.shard(&group.name, network) else {
+                    continue;
+                };
+                let mut s = shard.lock();
+                if s.current(&self.score_authority) {
+                    s.fence_pressure(Instant::now());
+                    if changed {
                         s.reset_epoch();
                         s.pin = match member {
                             None => ScorePin::Unpinned,
@@ -419,7 +431,6 @@ impl GroupManager {
                         };
                     }
                 }
-                pins[network.slot()] = member.cloned();
             }
             let state = state.make_mut();
             if pins.iter().any(Option::is_some) {

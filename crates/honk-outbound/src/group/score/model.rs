@@ -9,7 +9,15 @@ const SLOW_HOLD: Duration = Duration::from_secs(600);
 const CANARY: Duration = Duration::from_secs(30);
 const PRESSURE_INTERVAL: Duration = Duration::from_secs(15);
 const RECENT: Duration = Duration::from_secs(120);
+const PROMOTE_MARGIN_FLOOR: Duration = Duration::from_millis(15);
 pub(in crate::group) const HOT_MAX: usize = 12;
+
+fn significantly_faster(challenger: Duration, incumbent: Duration) -> bool {
+    let margin = (incumbent / 5).max(PROMOTE_MARGIN_FLOOR);
+    incumbent
+        .checked_sub(challenger)
+        .is_some_and(|delta| delta >= margin)
+}
 
 pub(in crate::group) fn capacity(n: usize) -> usize {
     let floor = n.isqrt();
@@ -58,7 +66,7 @@ impl Member {
             .map(|(d, a, t, _)| (*d, *a, t.as_ref()))
     }
     pub(in crate::group) fn promotable(&self, now: Instant) -> bool {
-        self.closed() && self.slow_flows < 2 && self.cooldown.is_none_or(|end| end <= now)
+        self.closed() && self.cooldown.is_none_or(|end| end <= now)
     }
     fn success(&mut self) {
         if !self.closed() {
@@ -140,6 +148,7 @@ pub struct Score {
     last_switch: Option<Instant>,
     last_switch_event: Option<ScoreSwitchEvent>,
     canary_rollbacks: u64,
+    pub(super) pressure_fence: Instant,
     pressure_at: Option<Instant>,
     slow_trial: Option<Uuid>,
     slow_until: Option<Instant>,
@@ -184,11 +193,13 @@ impl<'r, 'n> ScoreView<'r, 'n> {
 
 impl Score {
     pub fn new(network: SelectionNetwork, nodes: impl IntoIterator<Item = Uuid>) -> Self {
+        let published = Instant::now();
         Self {
             network,
             owner: None,
             retired: false,
-            published: Instant::now(),
+            published,
+            pressure_fence: published,
             members: nodes
                 .into_iter()
                 .map(|id| (id, Member::default()))
@@ -508,13 +519,14 @@ impl Score {
         let mut seq = self.sequence;
         self.members = leaves
             .map(|(id, same)| {
-                let m = same.then(|| old.remove(&id)).flatten().unwrap_or_else(|| {
+                let mut m = same.then(|| old.remove(&id)).flatten().unwrap_or_else(|| {
                     seq += 1;
                     Member {
                         incarnation: seq,
                         ..Default::default()
                     }
                 });
+                m.slow_flows = 0;
                 (id, m)
             })
             .collect();
@@ -536,7 +548,7 @@ impl Score {
         self.slow_trial = None;
         self.slow_until = None;
         self.pin = ScorePin::Unpinned;
-        self.pressure_at = None;
+        self.fence_pressure(now);
         self.last_switch = Some(now);
     }
     pub(in crate::group) fn reset_epoch(&mut self) {
@@ -545,7 +557,9 @@ impl Score {
         self.canary = None;
         self.challenger = None;
         self.last_wave = None;
+        self.pressure_at = None;
         for m in self.members.values_mut() {
+            m.slow_flows = 0;
             m.lease = None;
         }
     }
@@ -599,14 +613,18 @@ impl Score {
             m.lease = None;
         }
     }
+    fn alternatives(
+        &self,
+        exclude: Option<Uuid>,
+        now: Instant,
+    ) -> impl Iterator<Item = (Duration, Uuid)> {
+        self.hot.iter().filter_map(move |s| {
+            let m = self.members.get(&s.node)?;
+            (Some(s.node) != exclude && m.promotable(now)).then(|| (self.latency(m), s.node))
+        })
+    }
     fn best_alternative(&self, exclude: Option<Uuid>, now: Instant) -> Option<Uuid> {
-        self.hot
-            .iter()
-            .filter_map(|s| {
-                let m = self.members.get(&s.node)?;
-                (Some(s.node) != exclude && m.closed() && m.cooldown.is_none_or(|at| at <= now))
-                    .then(|| (self.latency(m), s.node))
-            })
+        self.alternatives(exclude, now)
             .min_by_key(|(latency, _)| *latency)
             .map(|(_, id)| id)
     }
@@ -633,6 +651,7 @@ impl Score {
     }
     fn change_winner(&mut self, to: Option<Uuid>, reason: Option<ScoreSwitchReason>, now: Instant) {
         if self.winner != to {
+            self.fence_pressure(now);
             if let Some(m) = self.winner.and_then(|id| self.members.get_mut(&id)) {
                 m.slow_flows = 0;
             }
@@ -812,6 +831,10 @@ impl Score {
     pub(in crate::group) fn occupancy(&self) -> (usize, u64) {
         (self.avoid.len(), self.evictions)
     }
+    pub(in crate::group) fn fence_pressure(&mut self, now: Instant) {
+        self.pressure_fence = self.pressure_fence.max(now);
+        self.pressure_at = None;
+    }
     pub(in crate::group) fn pressure(&mut self, id: Uuid, now: Instant) -> bool {
         if self.winner != Some(id)
             || self
@@ -883,7 +906,7 @@ impl Score {
             (Some(winner), Some((best, rtt)))
                 if samples
                     .iter()
-                    .any(|&(id, latency)| id == winner && latency > rtt) =>
+                    .any(|&(id, latency)| id == winner && significantly_faster(rtt, latency)) =>
             {
                 if self.challenger == Some(best)
                     || self
@@ -949,7 +972,7 @@ impl Score {
                 let Some((old, latency)) = slowest else {
                     continue;
                 };
-                if rtt >= latency {
+                if !significantly_faster(rtt, latency) {
                     continue;
                 }
                 *old = slot;
@@ -968,8 +991,15 @@ impl Score {
         if let Some(m) = self.members.get_mut(&id) {
             m.dial_rtt = Some(rtt);
         }
+        let incumbent = self
+            .winner
+            .and_then(|w| self.members.get(&w))
+            .filter(|m| m.promotable(now))
+            .and_then(|m| m.dial_rtt);
         if let Some(best) = self.best_alternative(None, now)
             && self.winner != Some(best)
+            && let Some(measured) = self.members[&best].dial_rtt
+            && incumbent.is_none_or(|old| significantly_faster(measured, old))
         {
             self.promote(best, ScoreSwitchReason::DialPromotion, now);
         }
@@ -992,10 +1022,9 @@ impl Score {
         let Some(m) = self.members.get_mut(&id) else {
             return;
         };
-        let (mut measured_any, mut fast_any) = (false, false);
+        let mut fast_any = false;
         for (i, measured) in rate.into_iter().enumerate() {
             if let Some(v) = measured {
-                measured_any = true;
                 fast_any |= v >= 512 * 1024 && (v as f64) >= 0.4 * peak[i];
                 let avg = m.rates[i]
                     .filter(|(_, at)| now.saturating_duration_since(*at) < RECENT)
@@ -1003,13 +1032,15 @@ impl Score {
                 m.rates[i] = Some((avg, now));
             }
         }
-        if !distinct || self.winner != Some(id) {
+        if self.winner != Some(id) || rate == [None; 2] {
             return;
         }
-        let slow = measured_any && !fast_any;
-        if !slow {
+        if fast_any {
             m.slow_flows = 0;
             self.slow_trial = None;
+            return;
+        }
+        if !distinct {
             return;
         }
         if self.slow_trial == Some(id) {
@@ -1018,24 +1049,21 @@ impl Score {
             m.slow_flows = 0;
             return;
         }
-        m.slow_flows = m.slow_flows.saturating_add(1);
-        if m.slow_flows < 2 || self.slow_until.is_some_and(|at| now < at) {
+        if self.slow_until.is_some_and(|at| now < at) {
+            m.slow_flows = 0;
             return;
         }
+        if m.slow_flows == 0 {
+            m.slow_flows = 1;
+            return;
+        }
+        m.slow_flows = 0;
         let alt = self
-            .hot
-            .iter()
-            .filter_map(|s| {
-                let n = &self.members[&s.node];
-                let latency = self.latency(n);
-                (s.node != id && n.promotable(now) && latency < Duration::MAX)
-                    .then_some((latency, s.node))
-            })
+            .alternatives(Some(id), now)
+            .filter(|(latency, _)| *latency < Duration::MAX)
             .min();
         if let Some((_, alt)) = alt {
-            let old = self.members.get_mut(&id).unwrap();
-            old.slow_flows = 0;
-            old.cooldown = Some(now + SLOW_HOLD);
+            self.members.get_mut(&id).unwrap().cooldown = Some(now + SLOW_HOLD);
             self.promote(alt, ScoreSwitchReason::SlowEscape, now);
             self.slow_trial = Some(alt);
         }
@@ -1109,6 +1137,176 @@ mod telemetry_tests {
         report.members.push(None);
         s.project_telemetry(&mut report, s.network, now);
         report
+    }
+
+    const SLOW: [Option<u64>; 2] = [Some(100 * 1024), None];
+
+    fn measured_pair() -> (Score, Uuid, Uuid, Instant) {
+        let [a, b] = [1, 2].map(Uuid::from_u128);
+        let mut s = Score::new(SelectionNetwork::Tcp, [a, b]);
+        let t = Instant::now();
+        s.install([a, b].map(|node| Slot { node, via: None }).into(), None, t);
+        s.members.get_mut(&b).unwrap().rtt = Some(Duration::from_millis(40));
+        assert_eq!(s.winner, Some(a));
+        (s, a, b, t)
+    }
+
+    #[test]
+    fn promotion_margin_never_saturates_into_a_win() {
+        assert!(!significantly_faster(Duration::MAX, Duration::MAX));
+        assert!(!significantly_faster(Duration::MAX, Duration::ZERO));
+        assert!(significantly_faster(Duration::ZERO, Duration::MAX));
+        assert!(significantly_faster(
+            Duration::from_millis(5),
+            Duration::from_millis(20)
+        ));
+    }
+
+    #[test]
+    fn dial_never_promotes_an_unmeasured_alternative() {
+        let (mut s, a, b, t) = measured_pair();
+        s.dial_only = true;
+        s.members.get_mut(&a).unwrap().cooldown = Some(t + SLOW_HOLD);
+        assert_eq!(s.best_alternative(None, t), Some(b));
+        assert_eq!(s.members[&b].dial_rtt, None);
+        s.dial(a, Duration::from_millis(5), t);
+        assert_eq!(s.winner, Some(a));
+        s.dial(b, Duration::from_millis(50), t);
+        assert_eq!(s.winner, Some(b));
+    }
+
+    #[test]
+    fn slow_hold_consumes_even_a_legacy_partial_count() {
+        for legacy in [0, 1] {
+            let (mut s, a, b, t) = measured_pair();
+            s.slow_until = Some(t + SLOW_HOLD);
+            // Old in-hold counters cannot be produced by a new trial.
+            s.members.get_mut(&a).unwrap().slow_flows = legacy;
+            for _ in 0..2 {
+                s.transfer(a, SLOW, true, t);
+                assert_eq!(s.members[&a].slow_flows, 0);
+                assert_eq!(s.winner, Some(a));
+            }
+            s.transfer(a, SLOW, true, t + SLOW_HOLD);
+            assert_eq!(s.winner, Some(a));
+            s.transfer(a, SLOW, true, t + SLOW_HOLD);
+            assert_eq!(s.winner, Some(b));
+        }
+    }
+
+    #[test]
+    fn missing_alternative_does_not_bank_a_slow_pair() {
+        let (mut s, a, b, t) = measured_pair();
+        s.members.get_mut(&b).unwrap().cooldown = Some(t + BACKOFF);
+        for _ in 0..2 {
+            s.transfer(a, SLOW, true, t);
+        }
+        assert_eq!(s.winner, Some(a));
+        s.transfer(a, SLOW, true, t + BACKOFF);
+        assert_eq!(s.winner, Some(a));
+        s.transfer(a, SLOW, true, t + BACKOFF);
+        assert_eq!(s.slow_trial, Some(b));
+    }
+
+    #[test]
+    fn reload_and_reset_independently_discard_partial_counts() {
+        for reload in [true, false] {
+            let (mut s, a, b, t) = measured_pair();
+            s.transfer(a, SLOW, true, t);
+            assert_eq!(s.members[&a].slow_flows, 1);
+            assert!(s.pressure(a, t));
+            if reload {
+                s.reload([(a, true), (b, true)].into_iter(), t);
+            } else {
+                s.reset_epoch();
+            }
+            assert_eq!(s.pressure_at, None);
+            s.transfer(a, SLOW, true, t);
+            assert_eq!(s.winner, Some(a), "reload={reload}");
+            s.transfer(a, SLOW, true, t);
+            assert_eq!(s.winner, Some(b));
+        }
+    }
+
+    #[test]
+    fn repeated_fast_window_clears_partial_count_and_trial_but_silence_does_not() {
+        let (mut s, a, b, t) = measured_pair();
+        let fast = [None, Some(30 * 1024 * 1024)];
+        s.transfer(a, SLOW, true, t);
+        s.transfer(a, [None, None], true, t);
+        assert_eq!(s.members[&a].slow_flows, 1);
+        s.transfer(a, fast, false, t);
+        assert_eq!(s.members[&a].slow_flows, 0);
+        s.transfer(a, SLOW, true, t);
+        s.transfer(a, SLOW, true, t);
+        assert_eq!(s.slow_trial, Some(b));
+        s.transfer(b, [None, None], true, t);
+        assert_eq!(s.slow_trial, Some(b));
+        s.transfer(b, fast, false, t);
+        assert_eq!(s.slow_trial, None);
+        assert_eq!(s.slow_until, None);
+    }
+
+    #[test]
+    fn legacy_slow_pair_cannot_lock_a_cold_challenger() {
+        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(Uuid::from_u128);
+        let mut s = Score::new(SelectionNetwork::Tcp, [a, b, c, d, e]);
+        let t = Instant::now();
+        s.install(
+            [a, b, c, d].map(|node| Slot { node, via: None }).into(),
+            None,
+            t,
+        );
+        // Seed pre-fix state: new transfers consume the pair even without a backup.
+        s.members.get_mut(&e).unwrap().slow_flows = 2;
+        let readings = HashMap::from([
+            (b, Some(Duration::from_millis(90))),
+            (e, Some(Duration::from_millis(20))),
+        ]);
+        s.observe_cold([e].into_iter(), &readings, t, None);
+        assert!(s.contains(e) && !s.contains(b));
+    }
+
+    #[test]
+    fn legacy_slow_pair_cannot_lock_a_hot_challenger() {
+        let (mut s, a, b, t) = measured_pair();
+        s.members.get_mut(&b).unwrap().slow_flows = 2;
+        let samples = [
+            (a, Duration::from_millis(90)),
+            (b, Duration::from_millis(20)),
+        ];
+        for step in 1..=2 {
+            let now = t + Duration::from_secs(step);
+            assert!(s.wave(&samples, now, now, TcpWaveTarget::None));
+        }
+        assert_eq!(s.winner, Some(b));
+    }
+
+    #[test]
+    fn pressure_is_fenced_by_each_winner_transition_and_never_rewinds() {
+        for align in [true, false] {
+            let (mut s, a, b, t) = measured_pair();
+            assert!(s.pressure(a, t));
+            let next = t + Duration::from_secs(1);
+            if align {
+                s.align_winner(b, next);
+            } else {
+                s.switch(Some(b), ScoreSwitchReason::Failover, next);
+            }
+            let samples = [
+                (a, Duration::from_millis(30)),
+                (b, Duration::from_millis(100)),
+            ];
+            assert!(s.wave(&samples, next, next, TcpWaveTarget::None));
+            assert_eq!(s.winner, Some(b));
+            assert_eq!(s.pressure_fence, next);
+            assert!(s.pressure(b, next));
+            s.align_winner(b, next);
+            assert_eq!(s.pressure_at, Some(next));
+            s.reload([(a, true), (b, true)].into_iter(), t);
+            assert_eq!(s.pressure_fence, next);
+            assert_eq!(s.pressure_at, None);
+        }
     }
 
     #[test]
