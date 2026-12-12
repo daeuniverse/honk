@@ -203,7 +203,11 @@ pub(crate) fn restart_required_changes(
     if old_api.default_mode != new_api.default_mode {
         changed.push(field!("experimental.clash_api.default_mode"));
     }
-    if current.experimental.native_api != candidate.experimental.native_api {
+    if current
+        .experimental
+        .native_api
+        .requires_restart(&candidate.experimental.native_api)
+    {
         changed.push(field!("experimental.native_api"));
     }
     if current.assets.geodata != candidate.assets.geodata {

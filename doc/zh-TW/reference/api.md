@@ -296,7 +296,7 @@ Media type 不區分大小寫。`Content-Type` 重複或不是文字時，回傳
 
 憑證任務最多同時執行一個，放在 Tokio worker 之外執行；重疊的請求回傳 429 與 `Retry-After: 1`。HTTP 請求取消不會釋放這個名額，也不會丟棄它已經算出的憑證處理結果。發現介面只讀取一份短時持有的憑證狀態，不會去等跨越 KDF 或資料庫 I/O 的鎖。
 
-session token 是 `hnk1_…` 形式的不透明值，以 `Authorization: Bearer <session>` 提交。每個 session 固定有效 12 小時。行程只儲存 token 的 SHA-256 摘要，最多保留 32 個有效 session。
+session token 是 `hnk1_…` 形式的不透明值，以 `Authorization: Bearer <session>` 提交。首次設定與登入時依 `experimental.native_api.session_lifetime`（預設 `12h`）決定到期時間。重新載入後的時長適用於新簽發的工作階段。行程只儲存 token 的 SHA-256 摘要，最多保留 32 個有效 session。
 
 簽發新 session 時會淘汰最早的 session，重啟則結束全部 session。session 因登出、過期或被淘汰而結束時，它開啟的 `/events` 與 `/logs` flow 也隨之關閉，用戶端要重新認證後再連。
 
@@ -616,7 +616,7 @@ honk 用解析器給出的範圍來識別憑證值，非憑證文字與行結構
 
 啟用 `config_write`、並設定了非空 secret 或 `password_auth` 時，已接受且不含憑證的主檔案與所有不含憑證的 include 都可以寫。只有已接受的來源 ID 才能授權替換；新建只接受由 include 模式載入的新 `.dae` 路徑，呼叫方給的路徑不能用來授權寫入任意檔案。generated 與 subscription 來源不可寫。
 
-一般 include 仍然沿用原來的語意：入口相對 glob、排序、無匹配以及重複或越界檢查。API 不允許修改原生設定，也不允許改變或移動 API 憑證。要編輯含憑證的主檔案，先在本地把憑證遷到專門的唯讀 include，然後重啟；這個遷移無法透過 API 完成。
+一般 include 仍然沿用原來的語意：入口相對 glob、排序、無匹配以及重複或越界檢查。API 不允許修改僅在啟動時生效的原生設定，也不允許改變或移動 API 憑證。要編輯含憑證的主檔案，先在本地把憑證遷到專門的唯讀 include，然後重啟；這個遷移無法透過 API 完成。
 
 設定寫入被拒絕時，`details.reason` 給出原因，並與 `stage` 等其他 details 欄位合併。details 不是物件時，原值放在 `value` 中。`code`、`message` 與 HTTP 狀態都不變。
 
@@ -628,7 +628,7 @@ honk 用解析器給出的範圍來識別憑證值，非憑證文字與行結構
 | `configuration_unavailable` | 設定協調器未執行 |
 | `listener_secret_source` | 該來源宣告了原生或 Clash listener secret，或寫入後會宣告 |
 | `listener_secret_in_content` | 該來源或寫入內容含有 listener secret 值；資料庫模式下也包括來源路徑含有該值 |
-| `listener_settings_changed` | 候選設定相對目前執行設定修改了 `experimental.native_api`、`clash_api.secret`，或在資料庫模式下修改了 `global.data_dir` |
+| `listener_settings_changed` | 候選設定相對目前執行設定修改了 `experimental.native_api` 的啟動時設定、`clash_api.secret`，或在資料庫模式下修改了 `global.data_dir` |
 | `credential_sources_changed` | 本次寫入，或上次 reload 後的磁碟編輯，改變了宣告 listener secret 的來源；reload honk 後重試 |
 | `import_entry_changed` | `-c` 入口不是資料庫目前修訂的入口 |
 | `unsafe_path` | 儲存拒絕目標路徑 |
@@ -682,7 +682,7 @@ weak 標籤語法合法，但永遠不匹配；`*` 匹配已存在的資源。�
 | 偵測到目標/依賴變化，但條件仍成立（例如 `*` 或匹配清單） | `409 state_conflict`，不覆寫並行變化 |
 | 候選設定或依賴驗證失敗 | `422 unsupported_value`，不寫入磁碟、不 reload |
 | 修改目前執行設定中需重啟的項目 | `422 unsupported_value`，不寫入磁碟、不 reload；每個設定一則 `error` 級 `restart-required` 診斷，訊息寫明設定名稱 |
-| 未授權的來源、憑證或原生設定修改 | `403 permission_denied` |
+| 未授權的來源、憑證或啟動時原生設定修改 | `403 permission_denied` |
 | 操作容量或協調佇列繁忙 | `503 temporarily_unavailable` 與 `Retry-After` |
 
 reload 會拒絕那些修改了需重啟設定的候選設定，但已經寫入的檔案不會復原。於是磁碟上的 hash 與已接受的 hash 不再一致，後續寫入都會回傳 412。因此協調器在寫入之前就拒絕這類修改。群組 PATCH、節點與 provider 編輯、資料庫模式的 import 與修訂啟用同樣如此；`full` 驗證會以 warning 回報這些診斷。需重啟的設定請在設定檔中改，然後重啟 honk。
@@ -775,7 +775,7 @@ admission 的結果是 `{operation_id,kind,status,href}`。輪詢 `href` 回傳�
 以及解析時間戳記，再嚴格比較設定值。節點派生身分、endpoint、群組定義與訂閱抓取設定仍
 然必須一致。
 
-listener secret 與修訂分開儲存，從不回傳。寫入不能改 listener secret、`native_api` 設定或 `global.data_dir`，否則回傳 403。含已儲存憑證值的來源也會被拒絕。
+listener secret 與修訂分開儲存，從不回傳。寫入不能改 listener secret、僅在啟動時生效的 `native_api` 設定或 `global.data_dir`，否則回傳 403。含已儲存憑證值的來源也會被拒絕。
 
 回應與 `--without-secrets` 匯出都會遮蔽這兩個已儲存的值。資料庫模式下來源省略 `absolute_path` 欄位，來源路徑只是標籤，不對應任何檔案。`If-Match` 比較的是資料庫中儲存的來源位元組。
 
@@ -794,7 +794,7 @@ JSON 轉義會讓修訂比原始檔本身更大。單一修訂的 JSON 超過 16
 已放行的發現介面在 `links.x-honk` 中給出這三個連結。下列路徑都位於 `/api/v1/x-honk` 下。
 
 - `GET /config/export` 把已接受的來源合併成一份文件回傳，帶 `text/plain; charset=utf-8`、`Content-Disposition: attachment; filename="honk-r<n>.dae"`、以內容為基礎的強 `ETag` 與 `Cache-Control: no-store`。檔案模式下檔名是 `honk.dae`。內容不含 listener secret。有憑證被省略時，第一行是 `# listener secrets omitted`，補回憑證之後才能執行。兩種模式都能用。
-- `POST /config/import` 用於資料庫模式，要求可寫。它接受嚴格 JSON `{"replace":bool}`，必須帶 `Idempotency-Key`。它會重新讀取 `-c` 來源樹，透過 reload 操作記錄成 origin 為 `import` 的新修訂。因為啟動過程總會記錄修訂 1，這裡必須提交 `replace:true`，其他請求回傳 `409 state_conflict`。憑證副本在刪除後還有殘留時回傳 `422 unsupported_value`。來源樹必須保持入口路徑、listener secret、`native_api` 設定與 `data_dir` 不變，否則回傳 403。
+- `POST /config/import` 用於資料庫模式，要求可寫。它接受嚴格 JSON `{"replace":bool}`，必須帶 `Idempotency-Key`。它會重新讀取 `-c` 來源樹，透過 reload 操作記錄成 origin 為 `import` 的新修訂。因為啟動過程總會記錄修訂 1，這裡必須提交 `replace:true`，其他請求回傳 `409 state_conflict`。憑證副本在刪除後還有殘留時回傳 `422 unsupported_value`。來源樹必須保持入口路徑、listener secret、僅在啟動時生效的 `native_api` 設定與 `data_dir` 不變，否則回傳 403。
 - `GET /config/revisions` 用於資料庫模式，回傳 `{active, max_revisions, revisions:[{revision, parent, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`，由新到舊排列，不含內容。`active` 與各列來自同一個資料庫快照。父修訂被留存清理刪掉後，`parent` 為 null。
 - `POST /config/revisions/{n}/activate` 用於資料庫模式，要求可寫。它接受空內容或 `{}`，`Idempotency-Key` 可選。它會驗證並啟用修訂 `n`，再記錄成 origin 為 `activate` 的新修訂。`store.recorded` 為 true 時，啟用目前修訂不會產生變更。未知的 `n` 回傳 `404 resource_not_found`。
 

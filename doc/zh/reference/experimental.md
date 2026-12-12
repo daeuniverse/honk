@@ -37,7 +37,7 @@ assets {
 | `native_api` | 需显式启用的观测、有界诊断、运行时与来源控制，并托管本地 UI 目录。 |
 | `udp_nfqueue` | 已弃用，改用 `global.nfqueue_enable`。见 [`udp_nfqueue`](#udp_nfqueue)。 |
 
-`native_api`、`clash_api` 和 `cache_file` 中仍有效的键都只在启动时生效：改配置后要重启，SIGHUP 会拒绝改动其中任一键的候选配置，当前 listener 和配置 generation 保持不变。`cache_file` 的旧版字段除外，见[旧版字段](#旧版字段)。
+除 `native_api.session_lifetime` 外，`native_api`、`clash_api` 和 `cache_file` 中仍有效的键都只在启动时生效：修改这些键后要重启，SIGHUP 会拒绝改动其中任一键的候选配置，当前 listener 和配置 generation 保持不变。`cache_file` 的旧版字段除外，见[旧版字段](#旧版字段)。
 
 ### `udp_nfqueue`
 
@@ -72,6 +72,7 @@ experimental {
 | `listen` | `"127.0.0.1:9527"` | 数字 IP 加 1–65535 端口；不接受主机名，也不接受 `:port` 简写。 |
 | `secret` | `""` | 独立于 Clash 凭据的静态 Bearer token。见 [`native_api.secret`](#native_apisecret)。 |
 | `password_auth` | `false` | 用管理员密码登录代替 token。见 [`native_api.password_auth`](#native_apipassword_auth)。 |
+| `session_lifetime` | `12h` | 新签发的密码会话有效期。可填秒数，或使用 `ms`、`s`、`m`、`h` 后缀，如 `720h`（30 天）。范围为 1–4294967295 秒，正毫秒数向上取整到秒。 |
 | `allow_anonymous_loopback` | `false` | loopback listener 上的无凭据请求。见 [`native_api.allow_anonymous_loopback`](#native_apiallow_anonymous_loopback)。 |
 | `allow_origins` | `省略` | 额外放行给浏览器页面的 HTTP(S) Origin。见 [`native_api.allow_origins`](#native_apiallow_origins)。 |
 | `allowed_hosts` | `省略` | 额外放行的 HTTP Host 地址。见 [`native_api.allowed_hosts`](#native_apiallowed_hosts)。 |
@@ -218,7 +219,7 @@ Geodata 的下载 URL 和出口由 [`assets.geodata`](./assets.md) 配置。加�
 - 读取操作返回已接受的正文，只遮蔽声明过的 listener secret 值。重复声明的、已被覆盖的，以及同一值在别处出现的，也一并遮蔽。通过检查的匿名 loopback 请求和 Bearer 认证请求读到的是同一份数据。
 - 含凭据的源文件保持只读，hash 仍按原始字节计算。
 - 源的 `path` 是相对入口目录的名字，`absolute_path` 给出规范化后的绝对路径。
-- 如果主文件要通过 API 编辑，先在本地把凭据移进一个专用的只读 `include`，然后重启。API 无法修改或迁移 API 凭据和原生设置，这些只能由管理员在本地改完重启。
+- 如果主文件要通过 API 编辑，先在本地把凭据移进一个专用的只读 `include`，然后重启。API 无法修改或迁移 API 凭据和仅在启动时生效的原生设置，这些只能由管理员在本地改完重启。
 
 启用 `config_write` 后，所有已接受的非凭据 `include` 都可写；普通 `include` 的 glob、排序和无匹配语义都不变。已接受的源和依赖共用同一个 admission 额度：32 个来源、8 MiB；同一个依赖被引用多次时，每次引用都各占一份。HTTP JSON 正文仍最多 64 KiB。
 

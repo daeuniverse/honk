@@ -302,7 +302,7 @@ Only one credential job runs at a time, off Tokio workers. Overlapping attempts 
 
 Discovery reads short-lived credential state, not a lock held across KDF or database I/O.
 
-Session tokens are opaque `hnk1_…` values used as `Authorization: Bearer <session>`. Each has a fixed 12-hour lifetime. The process retains only SHA-256 token digests, keeps at most 32 live sessions and evicts the oldest when issuing another.
+Session tokens are opaque `hnk1_…` values used as `Authorization: Bearer <session>`. Setup and login fix each session’s expiry at issue time using `experimental.native_api.session_lifetime` (default `12h`). Reloading changes the lifetime for future sessions. The process retains only SHA-256 token digests, keeps at most 32 live sessions and evicts the oldest when issuing another.
 
 Restart ends every session. A session that ends by logout, expiry or eviction also closes the `/events` and `/logs` streams it opened. The client then reconnects and must authenticate again.
 
@@ -649,7 +649,7 @@ Parser spans identify the secret values and preserve nonsecret text and line str
 
 A value shorter than eight bytes is neither masked nor refused. It can be written into an ordinary source and is read back unmasked. The required `secrets_redacted` boolean reports whether honk withheld listener-secret values. Masked content is never an editable round-trip payload.
 
-Native settings and listener credentials cannot be changed or moved through this API. Edit them locally and restart. To make a main file editable, first place listener credentials in a dedicated read-only include locally.
+Startup-only native settings and listener credentials cannot be changed or moved through this API. Edit them locally and restart. To make a main file editable, first place listener credentials in a dedicated read-only include locally.
 
 With `config_write: true` and either a nonempty secret or `password_auth`, the accepted main source and all accepted includes are writable unless credential-bearing. Only accepted source IDs authorize replacement, and creation accepts only a new `.dae` path that an include pattern loads. Caller-supplied paths do not authorize arbitrary file writes.
 
@@ -665,7 +665,7 @@ Each response names the first failed check:
 | `configuration_unavailable` | the configuration coordinator is not running |
 | `listener_secret_source` | the source declares a native or Clash listener secret, or the write would make it declare one |
 | `listener_secret_in_content` | the source or the written content contains a listener secret value, or in db mode a source path does |
-| `listener_settings_changed` | the candidate changes `experimental.native_api`, `clash_api.secret` or, in db mode, `global.data_dir` from the running configuration |
+| `listener_settings_changed` | the candidate changes a startup-only `experimental.native_api` field, `clash_api.secret` or, in db mode, `global.data_dir` from the running configuration |
 | `credential_sources_changed` | the write, or an edit on disk since the last reload, changes the sources that declare a listener secret; reload honk and retry |
 | `import_entry_changed` | the `-c` entry is not the entry of the db's active revision |
 | `unsafe_path` | the store refused the target path |
@@ -829,7 +829,7 @@ Db mode runs without the Clash API: a non-empty `experimental.clash_api.external
 
 Startup and API re-import compare configured values after restoring stripped credentials and reconciling parser-generated group and provider IDs and parse timestamps. Derived node identities, endpoints, group definitions and subscription fetch settings still participate in the strict comparison.
 
-Listener secrets are stored apart from the revisions and never returned. Writes cannot change them, `native_api` settings or `global.data_dir`; such a write returns 403. A source that contains a stored secret value is refused. Responses and the `--without-secrets` export mask both stored values.
+Listener secrets are stored apart from the revisions and never returned. Writes cannot change them, startup-only `native_api` settings or `global.data_dir`; such a write returns 403. A source that contains a stored secret value is refused. Responses and the `--without-secrets` export mask both stored values.
 
 In db mode source `absolute_path` is omitted, source paths are labels rather than files, and `If-Match` covers the stored source bytes.
 
@@ -850,7 +850,7 @@ These routes and fields are honk extensions, so they live under `x-honk` (contra
 Admitted discovery links them in `links.x-honk`. The paths below are under `/api/v1/x-honk`.
 
 - `GET /config/export` returns the accepted sources as one inlined document. The response is `text/plain; charset=utf-8` with `Content-Disposition: attachment; filename="honk-r<n>.dae"` (`honk.dae` in file mode), a strong `ETag` over the body and `Cache-Control: no-store`. Listener secrets are left out. When any were omitted, the body starts with `# listener secrets omitted`; add them back before running the file. Available in both modes.
-- `POST /config/import` (db mode, writable) takes strict JSON `{"replace":bool}` and a required `Idempotency-Key`. It re-reads the `-c` tree and records it through a reload operation as a new revision with origin `import`. Startup always records revision 1, so `replace:true` is required and anything else returns `409 state_conflict`. A secret copy that survives stripping returns `422 unsupported_value`. The tree must keep the entry path, listener secrets, `native_api` settings and `data_dir`. Otherwise the request returns 403.
+- `POST /config/import` (db mode, writable) takes strict JSON `{"replace":bool}` and a required `Idempotency-Key`. It re-reads the `-c` tree and records it through a reload operation as a new revision with origin `import`. Startup always records revision 1, so `replace:true` is required and anything else returns `409 state_conflict`. A secret copy that survives stripping returns `422 unsupported_value`. The tree must keep the entry path, listener secrets, startup-only `native_api` settings and `data_dir`. Otherwise the request returns 403.
 - `GET /config/revisions` (db mode) returns `{active, max_revisions, revisions:[{revision, parent, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`, newest first and without content. `active` and rows share one database snapshot. `parent` becomes null if retention removes that parent revision.
 - `POST /config/revisions/{n}/activate` (db mode, writable) takes an empty body or `{}` and an optional `Idempotency-Key`. It validates revision `n`, activates it and records it as a new revision with origin `activate`. Activating the active revision is a no-op unless `store.recorded` is false. An unknown `n` returns `404 resource_not_found`.
 

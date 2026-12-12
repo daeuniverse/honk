@@ -1,7 +1,7 @@
 //! Password-mode HTTP requests.
 
 use super::storage::SetupError;
-use super::{Auth, Issued, RECORD_LIMIT, valid_password, valid_username};
+use super::{Auth, RECORD_LIMIT, valid_password, valid_username};
 use axum::Json;
 use axum::extract::{Extension, Request, State};
 use axum::http::StatusCode;
@@ -69,7 +69,16 @@ fn rejected(id: &RequestId) -> ApiError {
     )
 }
 
-fn issued(session: Issued) -> Response {
+fn issued(auth: &Auth, state: &NativeState) -> Response {
+    let secs = state
+        .config
+        .blocking_read()
+        .experimental
+        .native_api
+        .session_lifetime;
+    let session = auth
+        .sessions
+        .issue(std::time::Duration::from_secs(secs.get().into()));
     let expires_at = crate::observe::timestamp(session.expires_at);
     Json(json!({"token": session.token, "expires_at": expires_at})).into_response()
 }
@@ -91,6 +100,7 @@ pub(crate) async fn setup(
             return Err(forbidden_setup(&id));
         }
         let credentials = credentials(request, &id).await;
+        let state = Arc::clone(&state);
         auth.run(peer, &id, move |auth, id| {
             if !auth.store.setup_required() {
                 return Err(already_completed(id));
@@ -102,7 +112,7 @@ pub(crate) async fn setup(
             {
                 Ok(()) => {
                     auth.rate.succeeded(peer.0);
-                    Ok((StatusCode::CREATED, issued(auth.sessions.issue())).into_response())
+                    Ok((StatusCode::CREATED, issued(auth, &state)).into_response())
                 }
                 Err(SetupError::AlreadyCompleted) => Err(already_completed(id)),
                 Err(SetupError::NotDurable) => Err(ApiError::new(
@@ -157,6 +167,7 @@ pub(crate) async fn login(
             .get::<Peer>()
             .ok_or_else(|| rejected(&id))?;
         let credentials = credentials(request, &id).await;
+        let state = Arc::clone(&state);
         auth.run(peer, &id, move |auth, id| {
             if auth.store.setup_required() {
                 return Err(ApiError::new(
@@ -175,7 +186,7 @@ pub(crate) async fn login(
                 return Err(rejected(id));
             }
             auth.rate.succeeded(peer.0);
-            Ok(issued(auth.sessions.issue()))
+            Ok(issued(auth, &state))
         })
         .await
     }

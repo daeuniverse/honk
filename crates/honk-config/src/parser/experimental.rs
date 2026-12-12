@@ -24,6 +24,7 @@ const NATIVE_API_KEYS: &[&str] = &[
     "listen",
     "secret",
     "password_auth",
+    "session_lifetime",
     "allow_anonymous_loopback",
     "allow_origins",
     "allowed_hosts",
@@ -291,6 +292,20 @@ pub(super) fn parse_experimental_section(
                     }
                 }
                 "native_api" => {
+                    if let Some(text) = values.get("session_lifetime") {
+                        config.native_api.session_lifetime =
+                            crate::types::parse_duration_secs(text.unquote().raw())
+                                .and_then(|secs| u32::try_from(secs).ok())
+                                .and_then(std::num::NonZeroU32::new)
+                                .ok_or_else(|| {
+                                    scalar_error(
+                                        *text,
+                                        "invalid-config-value",
+                                        "experimental.native_api.session_lifetime",
+                                        "expected a duration between 1 and 4294967295 seconds",
+                                    )
+                                })?;
+                    }
                     for (key, setting, target) in [
                         (
                             "enabled",

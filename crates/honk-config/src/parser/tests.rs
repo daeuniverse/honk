@@ -1301,6 +1301,27 @@ node {
     }
 
     #[test]
+    fn native_session_lifetime_parses_seconds_and_duration_units() {
+        let base = parse_dae_config("global { log_level: info }")
+            .unwrap()
+            .experimental
+            .native_api;
+        assert_eq!(base.session_lifetime.get(), 43200);
+        for (value, seconds) in [("720h", 2592000), ("90", 90), ("1ms", 1)] {
+            let input = format!("experimental {{ native_api {{ session_lifetime: {value} }} }}");
+            let mut candidate = parse_dae_config(&input).unwrap().experimental.native_api;
+            assert_eq!(candidate.session_lifetime.get(), seconds);
+            assert!(!base.requires_restart(&candidate));
+            candidate.password_auth = true;
+            assert!(base.requires_restart(&candidate));
+        }
+        for value in ["0", "30d", "4294967296"] {
+            let input = format!("experimental {{ native_api {{ session_lifetime: {value} }} }}");
+            assert!(parse_dae_config(&input).is_err());
+        }
+    }
+
+    #[test]
     fn test_parse_experimental_section() {
         let input = r#"
 experimental {
