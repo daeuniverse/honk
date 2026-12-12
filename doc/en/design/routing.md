@@ -17,6 +17,16 @@ Physical XDP Endpoint also emits D1 from the canonical ordered policy. On a hold
 
 Observations share the publication read fence. A future generation waits for its snapshot; a stale generation cannot mutate it. The userspace packet backend skips TC map writes and reload prefill, not plan publication, expiry or gateway maintenance.
 
+## Gateway verification and late binding
+
+Physical XDP, auxiliary ingress and Host egress programs carry their own BTF. The verifier checks `honk_gw_route` once as a `BTF_FUNC_GLOBAL` subprogram, independently of the packet paths that call it. Its function types need no external `vmlinux` BTF. This does not replace kernel type discovery for kfuncs or change TC loading on OpenWrt.
+
+`emit_process_names` compares substrings in chunks. Only x86-64 and AArch64 use unaligned wide loads; other targets use naturally aligned loads. Each candidate reloads the name length into `R4`. A short input skips the remaining offsets for that candidate, so the old `R4` value is dead when the paths rejoin.
+
+If a late auxiliary or Host bind cannot load an optional DNS shadow, `bind_member` uses the same classification as reload. Of the errors from `BPF_PROG_LOAD`, only a shadow candidate's `E2BIG` means `verifier_budget`. Descriptor exhaustion, memory pressure, disabled JIT and map identity failures have separate reasons. A missing device or a permission error does not trigger fallback.
+
+The publisher closes DNS epochs, drains readers and preserves pending arbitration before switching **all** members to static routing. WAN never receives DNS maps. Both generations must fit the memory and file descriptor budgets until the switch completes. A clean preparation failure reopens the old bank with fresh epochs; loss of link authority stops capture. After the switch, the publisher releases the old generation and retries the bind once. If that fails, the member stays unbound and the gateway stays static.
+
 ## Rule semantics
 
 The canonical IR retains ordered rule IDs, display metadata, conditions, and an

@@ -329,10 +329,7 @@ fn host_dns_is_independent_and_shares_policy_maps() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires root in the disposable kernel VM gate and a private network namespace"]
-fn kernel_gateway_full_program_adaptive_endpoint_verifies_and_preserves_packets()
--> anyhow::Result<()> {
+fn gateway_vm_guard() -> anyhow::Result<u64> {
     assert_eq!(
         unsafe { libc::geteuid() },
         0,
@@ -349,6 +346,14 @@ fn kernel_gateway_full_program_adaptive_endpoint_verifies_and_preserves_packets(
     let current = std::fs::metadata("/proc/thread-self/ns/net")?.ino();
     assert_ne!(current, std::fs::metadata("/proc/1/ns/net")?.ino());
     assert_ne!(current.to_string(), std::env::var("HONK_XDP_PARENT_NETNS")?);
+    Ok(current)
+}
+
+#[test]
+#[ignore = "requires root in the disposable kernel VM gate and a private network namespace"]
+fn kernel_gateway_full_program_adaptive_endpoint_verifies_and_preserves_packets()
+-> anyhow::Result<()> {
+    let current = gateway_vm_guard()?;
     std::thread::spawn(move || -> anyhow::Result<()> {
         nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET)?;
         assert_ne!(current, std::fs::metadata("/proc/thread-self/ns/net")?.ino());
@@ -552,6 +557,180 @@ fn kernel_gateway_full_program_adaptive_endpoint_verifies_and_preserves_packets(
         }
         assert_eq!(stat(&maps, GatewayReason::UnclassifiableHeader)?, before + 2);
         assert_eq!(maps.lookup_errors()?, 0);
+        Ok(())
+    })
+    .join()
+    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn assert_route_functions(fd: BorrowedFd<'_>, name: &str) -> io::Result<()> {
+    use aya_obj::generated::bpf_prog_info;
+    #[repr(C)]
+    struct InfoAttr {
+        fd: u32,
+        len: u32,
+        info: u64,
+    }
+    // SAFETY: bpf_prog_info consists of integer fields. Zero all user pointers
+    // and counts so the kernel reports sizes without copying out any arrays.
+    let mut info: bpf_prog_info = unsafe { std::mem::zeroed() };
+    let mut attr = InfoAttr {
+        fd: fd.as_raw_fd() as u32,
+        len: size_of::<bpf_prog_info>() as u32,
+        info: std::ptr::addr_of_mut!(info) as u64,
+    };
+    syscall(15, &mut attr)?;
+    assert_eq!(
+        info.name
+            .map(|c| c as u8)
+            .split(|c| *c == 0)
+            .next()
+            .unwrap(),
+        name.as_bytes()
+    );
+    assert_ne!(info.btf_id, 0, "{name}");
+    assert_eq!(info.nr_func_info, 2, "{name}");
+    Ok(())
+}
+
+fn stress_plan(rules: usize, names: usize) -> anyhow::Result<RoutingPushPlan> {
+    use std::fmt::Write;
+    let mut text = String::from("routing { dport(7000) -> direct(must)\n dport(7001) -> block\n");
+    for i in 0..rules - 3 {
+        let port = 9000 + i;
+        if i < names {
+            writeln!(text, "pname(proc{i:02}) && dport({port}) -> block")?;
+        } else {
+            writeln!(text, "dport({port}) -> direct")?;
+        }
+    }
+    // Static generation stops at the first unconditional domain barrier.
+    text.push_str("domain(full:lab.test) -> direct(must)\n fallback: block\n}");
+    let config = honk_config::parser::parse_dae_config(&text)?;
+    let plan = ControlPlane::compile_routing_plan(&config, &Router::from_config(&config.routing)?)?;
+    assert_eq!(plan.rules.len(), rules);
+    Ok(plan)
+}
+
+#[test]
+#[ignore = "requires the isolated Linux XDP + TCX + cgroup VM"]
+fn kernel_host_gateway_btf_subprog_and_stress_budget() -> anyhow::Result<()> {
+    use crate::xdp::gateway::{HostIdentity, HostResources};
+    use honk_xsk::{
+        AuxDevicePair, AuxGatewayProgram, GatewayArbitration, GatewayDnsMaps, HostGatewayLoad,
+        SkbConntrackKfuncs, topology::HostFraming,
+    };
+    use std::{os::fd::AsFd, sync::Arc};
+
+    let current = gateway_vm_guard()?;
+    std::thread::spawn(move || -> anyhow::Result<()> {
+        nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET)?;
+        assert_ne!(
+            current,
+            std::fs::metadata("/proc/thread-self/ns/net")?.ino()
+        );
+        let mut nl = NlSock::new()?;
+        nl.add_veth_pair("gwtest0", "gwtest1")?;
+        let ifindex = nix::net::if_::if_nametoindex("gwtest0")?;
+        let peer = nix::net::if_::if_nametoindex("gwtest1")?;
+        nl.set_link_up(ifindex, true)?;
+        nl.set_link_up(peer, true)?;
+        let budget = honk_netstack::MemoryBudget::new(512 << 20);
+        let pair = Arc::new(AuxDevicePair::new_host(ifindex, peer, &budget)?);
+        let conntrack = ConntrackKfuncs::read()?;
+        let skb = SkbConntrackKfuncs::read()?;
+        let host = HostResources::prepare(HostIdentity::load(&budget, true)?, 0x100, &budget)?;
+        let key = CaptureRealmKey {
+            physical_ifindex: ifindex,
+            ..Default::default()
+        };
+        let maps = GatewayMaps::new_with_host(&[(key, 1)], &[], &[2], &[3])?;
+        maps.set_mode_flags(DATAPATH_FLAG_OFFLOAD_RULE_DIRECT)?;
+        let dns = GatewayDnsMaps::new()?;
+        let arb = GatewayArbitration::new(0)?;
+        let mut sport = 42000;
+        for (rules, names) in [(48, 10), (110, 50)] {
+            let plan = stress_plan(rules, names)?;
+            for shadow in [false, true] {
+                let policy = GatewayPolicy::prepare(&plan, shadow, Some(shadow))?;
+                let load = GatewayLoad {
+                    maps: &maps,
+                    routing: &policy.bytecode.insns,
+                    conntrack: None,
+                    dns_candidate: shadow,
+                    dns: shadow.then_some(&dns),
+                    arbitration: shadow.then_some(&arb),
+                };
+                for vlan_metadata in [false, true] {
+                    let capture = GeneralCapture {
+                        authority: CaptureAuthority {
+                            namespace_cookie: 1,
+                            attachment_generation: 2,
+                            scope: 5,
+                            config_generation: 2,
+                            ifindex,
+                            reserved: 0,
+                        },
+                        bypass_mark: 0x100,
+                        vlan_metadata,
+                    };
+                    let programs = Programs::load_general_gateway(
+                        &capture,
+                        2,
+                        &[],
+                        GatewayLoad {
+                            conntrack: Some(&conntrack),
+                            ..load
+                        },
+                    )?;
+                    for (fd, name) in [
+                        (programs.discover_fd(), "honk_gw_boot"),
+                        (programs.data_fd(), "honk_gw_data"),
+                    ] {
+                        assert_route_functions(fd, name)?;
+                        // Driver metadata is device-bound, not a generic TEST_RUN context.
+                        if !vlan_metadata {
+                            for (port, action, reason) in [
+                                (7000, 2, GatewayReason::PassD1),
+                                (7001, 1, GatewayReason::XskNewFlow),
+                            ] {
+                                let before = stat(&maps, reason)?;
+                                sport += 1;
+                                run(fd, ifindex, &udp(false, sport, port).1, action)?;
+                                assert_eq!(stat(&maps, reason)?, before + 1, "{name}");
+                            }
+                        }
+                    }
+                }
+                let program = AuxGatewayProgram::load(&pair, 2, &[], GatewayLoad { ..load }, &skb)?;
+                assert_route_functions(program.as_fd(), "honk_aux_gw")?;
+                for framing in [
+                    HostFraming::BareIp,
+                    HostFraming::Ethernet,
+                    HostFraming::RawIpProbe,
+                ] {
+                    let program = AuxGatewayProgram::load_host(
+                        &pair,
+                        3,
+                        GatewayLoad {
+                            routing: &policy.host_bytecode.as_ref().unwrap().insns,
+                            arbitration: Some(host.arbitration()),
+                            ..load
+                        },
+                        HostGatewayLoad {
+                            binding: 1,
+                            framing,
+                            bypass_mark: host.bypass_mark,
+                            honk_pid: host.identity.self_pid(),
+                            identity: host.identity.identity_fd(),
+                            decision: host.identity.decision_fd(),
+                            ct: &host.conntrack,
+                        },
+                    )?;
+                    assert_route_functions(program.as_fd(), "honk_host_gw")?;
+                }
+            }
+        }
         Ok(())
     })
     .join()

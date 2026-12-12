@@ -768,3 +768,115 @@ async fn shadow_optional_preparation_retains_complete_static_policy() -> anyhow:
     .await
     .context("bounded static fallback for optional preparation failure")?
 }
+
+#[tokio::test]
+#[ignore = "requires the daemon smoke's private disposable-VM namespaces, TCX and real Endpoint AF_XDP"]
+async fn bind_host_shadow_verifier_budget_degrades_to_static_and_preserves_non_shadow_errors()
+-> anyhow::Result<()> {
+    use crate::netlink::NlSock;
+    use honk_xsk::{AuxDevicePair, topology::HostFraming};
+    use std::{
+        fmt::Write,
+        io::{Read, Seek},
+        sync::Arc,
+    };
+
+    for removed in [false, true] {
+        timeout(LIMIT, async {
+            let hosts = tempfile::NamedTempFile::new()?;
+            write_hosts(&hosts, OLD_IP)?;
+            let mut cfg = config(&hosts)?;
+            cfg.datapath
+                .as_mut()
+                .unwrap()
+                .xdp_mut()
+                .unwrap()
+                .host
+                .push("latehost0".into());
+            if !removed {
+                // Only Host shadow reaches this tail: static stops at the domain
+                // barrier and physical LAN rejects positive process names.
+                let mut policy = format!("routing {{ domain(full:{NAME}) -> direct(must)\n");
+                for i in 0..1200 {
+                    writeln!(policy, "pname(p{i:04}) && dport({}) -> block", 10000 + i)?;
+                }
+                policy.push_str("fallback: direct\n}");
+                cfg.routing = honk_config::parser::parse_dae_config(&policy)?.routing;
+            }
+            let fixture = Fixture::start_config(cfg).await?;
+            let publisher = &fixture.runtime.gateway;
+            let before = Attached::read(&fixture)?;
+            before
+                .bank
+                .context("expected live DNS bank before late Host bind")?;
+            let projection = || {
+                serde_json::json!(crate::stats::read::XdpWire(
+                    fixture.runtime.diagnostics.clone(),
+                    false
+                ))
+            };
+            assert_eq!(projection()["dns_projection_state"], "active_tcp_udp");
+            let [realm] = *publisher.maps().host_realms() else {
+                anyhow::bail!("expected one Host realm")
+            };
+            let mut nl = NlSock::new()?;
+            nl.add_veth_pair("latehost0", "latehost1")?;
+            let outer = nix::net::if_::if_nametoindex("latehost0")?;
+            let inner = nix::net::if_::if_nametoindex("latehost1")?;
+            nl.set_link_up(outer, true)?;
+            nl.set_link_up(inner, true)?;
+            let pair = Arc::new(AuxDevicePair::new_host(
+                outer,
+                inner,
+                &honk_netstack::MemoryBudget::new(16 << 20),
+            )?);
+            if removed {
+                nl.del_link(outer)?;
+            }
+            let mut log = tempfile::tempfile()?;
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(log.try_clone()?)
+                .finish();
+            let result = tracing::subscriber::with_default(subscriber, || {
+                publisher.bind_host(
+                    realm,
+                    honk_datapath::ScopeId::allocate().unwrap(),
+                    1,
+                    outer,
+                    HostFraming::Ethernet,
+                    pair.clone(),
+                    &[],
+                )
+            });
+            let after = Attached::read(&fixture)?;
+            if removed {
+                assert!(result.is_err());
+                assert_eq!(after, before);
+                assert_eq!(projection()["dns_projection_state"], "active_tcp_udp");
+            } else {
+                result?;
+                publisher.verify_auxiliary(realm, &pair)?;
+                assert_eq!(after.bank, None);
+                assert_eq!(projection()["dns_projection_state"], "fallback");
+                assert_eq!(projection()["dns_projection_reason"], "verifier_budget");
+                // An assembler ceiling has the same public reason, not this syscall error.
+                log.rewind()?;
+                let mut text = String::new();
+                log.read_to_string(&mut text)?;
+                let expected = format!(
+                    "BPF_PROG_LOAD honk_host_gw: {}",
+                    io::Error::from_raw_os_error(libc::E2BIG)
+                );
+                assert!(text.contains(&expected), "{text}");
+                publisher.close_auxiliary(realm)?;
+                nl.del_link(outer)?;
+                publisher.unbind_auxiliary(realm)?;
+            }
+            fixture.finish().await
+        })
+        .await
+        .context("bounded late Host bind")??;
+    }
+    Ok(())
+}

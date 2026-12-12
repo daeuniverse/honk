@@ -49,7 +49,7 @@ impl GatewayPublisher {
         bank: Option<Arc<GatewayDnsBank>>,
         arbitration: Option<Arc<Arbitration>>,
         status: DnsProjectionState,
-    ) -> Result<(Generation, Candidates), PrepareError> {
+    ) -> Result<Previous, PrepareError> {
         let host = !self.maps.host_realms().is_empty();
         let policy = GatewayPolicy::prepare(
             plan,
@@ -102,7 +102,7 @@ impl GatewayPublisher {
                 drop(self.state.open_links().map_err(PrepareError::Authority)?);
                 match self.load_auxiliary(member, &generation, aux.conntrack.as_ref()) {
                     Ok(program) => auxiliary.push((member.realm, program)),
-                    Err(error) if Self::device_gone(&member.pair) => {
+                    Err(error) if Self::confirmed_gone(&member.pair) => {
                         tracing::debug!(realm = member.realm, errno = ?error.raw_os_error(), %error, "auxiliary device left during gateway preparation");
                         self.close_member(member, &aux.grace)
                             .map_err(PrepareError::Authority)?;
@@ -111,14 +111,13 @@ impl GatewayPublisher {
                 }
             }
         }
-        Ok((
+        Ok(Previous {
+            physical: candidates,
+            auxiliary,
+            _auxiliary_memory: auxiliary_memory,
             generation,
-            Candidates {
-                physical: candidates,
-                auxiliary,
-                _auxiliary_memory: auxiliary_memory,
-            },
-        ))
+            suspended: None,
+        })
     }
 
     /// Returns the static fallback status only when a DNS candidate was not staged.
@@ -163,20 +162,13 @@ impl GatewayPublisher {
                 arb,
                 DnsProjectionState::Staged,
             ) {
-                Ok((generation, programs)) => {
-                    let suspended = inner
+                Ok(mut candidate) => {
+                    candidate.suspended = inner
                         .current
                         .bank
                         .as_ref()
                         .and_then(|_| self.shadow.suspend());
-                    self.stage(
-                        inner,
-                        Previous {
-                            generation,
-                            programs,
-                            suspended,
-                        },
-                    )?;
+                    self.stage(inner, candidate)?;
                     return Ok(None);
                 }
                 Err(PrepareError::Authority(error)) => return Err(self.fail_capture(error)),
@@ -247,9 +239,7 @@ impl GatewayPublisher {
         drop(self.state.open_links()?);
         let mut inner = self.state.inner.lock();
         drop(self.state.open_links()?);
-        if let Some(error) = self.capture_error() {
-            return Err(error);
-        }
+        self.check_capture()?;
         if inner.previous.is_some() {
             return Err(io::Error::other(
                 "gateway publication is awaiting commit or rollback",
@@ -307,37 +297,40 @@ impl GatewayPublisher {
             self.shadow.diagnostics.dns_state(status);
             return Ok(());
         }
+        self.stage_static(&mut inner, plan, status)
+    }
+
+    pub(super) fn stage_static(
+        &self,
+        inner: &mut PublisherInner,
+        plan: &RoutingPushPlan,
+        status: DnsProjectionState,
+    ) -> io::Result<()> {
         let suspended = inner
             .current
             .bank
             .as_ref()
             .and_then(|_| self.shadow.suspend());
-        let arb = self.static_arbitration(&inner)?;
-        let (generation, programs) =
-            match self.build_generation(&mut inner, plan, None, arb, status) {
-                Ok(candidate) => candidate,
-                Err(PrepareError::Authority(error)) => return Err(self.fail_capture(error)),
-                Err(error) => {
-                    let _links = self.state.open_links()?;
-                    self.shadow.resume(&inner, suspended);
-                    return Err(error.into_error());
-                }
-            };
-        self.stage(
-            &mut inner,
-            Previous {
-                programs,
-                generation,
-                suspended,
-            },
-        )
+        let arb = self.static_arbitration(inner)?;
+        match self.build_generation(inner, plan, None, arb, status) {
+            Ok(mut candidate) => {
+                candidate.suspended = suspended;
+                self.stage(inner, candidate)
+            }
+            Err(PrepareError::Authority(error)) => Err(self.fail_capture(error)),
+            Err(PrepareError::Policy(error) | PrepareError::Candidate(error)) => {
+                let _links = self.state.open_links()?;
+                self.shadow.resume(inner, suspended);
+                Err(error)
+            }
+        }
     }
 
     // The staged slots own both possible link targets, even when link identity or grace fails.
     fn stage(&self, inner: &mut PublisherInner, candidate: Previous) -> io::Result<()> {
         inner.previous = Some(candidate);
         let previous = inner.previous.as_ref().unwrap();
-        for (index, program) in previous.programs.physical.iter().enumerate() {
+        for (index, program) in previous.physical.iter().enumerate() {
             let old = &inner.members[index].programs;
             let replaced =
                 self.state.open_links()?[index].replace(old.data_fd(), program.data_fd());
@@ -361,7 +354,7 @@ impl GatewayPublisher {
             }
         }
         let physical = inner.members.len();
-        for (index, (realm, target)) in previous.programs.auxiliary.iter().enumerate() {
+        for (index, (realm, target)) in previous.auxiliary.iter().enumerate() {
             drop(self.state.open_links()?);
             let aux = inner.auxiliary.as_mut().unwrap();
             match self.update_auxiliary(aux, *realm, target, true) {
@@ -406,7 +399,7 @@ impl GatewayPublisher {
         Err(error)
     }
 
-    fn device_gone(pair: &AuxDevicePair) -> bool {
+    fn confirmed_gone(pair: &AuxDevicePair) -> bool {
         matches!(pair.unavailable(), Ok(true))
     }
 
@@ -445,7 +438,7 @@ impl GatewayPublisher {
                 } else {
                     None
                 };
-                if Self::device_gone(&member.pair) {
+                if Self::confirmed_gone(&member.pair) {
                     tracing::debug!(realm, errno = ?error.raw_os_error(), %error, "auxiliary device left during gateway update");
                     self.close_member(member, &aux.grace)?;
                     return Ok(None);
@@ -468,7 +461,7 @@ impl GatewayPublisher {
         auxiliary: usize,
         to_staged: bool,
     ) -> io::Result<()> {
-        let staged = &inner.previous.as_ref().unwrap().programs;
+        let staged = inner.previous.as_ref().unwrap();
         let mut failure = None;
         for (realm, target) in staged.auxiliary[..auxiliary].iter().rev() {
             drop(self.state.open_links()?);
@@ -533,7 +526,7 @@ impl GatewayPublisher {
             });
             match verified {
                 Ok(true) => continue,
-                Err(error) if !Self::device_gone(&member.pair) => return Err(error),
+                Err(error) if !Self::confirmed_gone(&member.pair) => return Err(error),
                 _ => self.close_member(member, &aux.grace)?,
             }
         }
@@ -543,7 +536,7 @@ impl GatewayPublisher {
     // `to_previous` names the generation now attached to every link, before the userspace swap.
     fn finish_transition(&self, inner: &mut PublisherInner, to_previous: bool) -> io::Result<()> {
         let previous = inner.previous.as_ref().unwrap();
-        let targets = to_previous.then_some(previous.programs.auxiliary.as_slice());
+        let targets = to_previous.then_some(previous.auxiliary.as_slice());
         self.verify_auxiliary_targets(inner.auxiliary.as_deref_mut(), targets)
             .map_err(|error| self.fail_capture(error))?;
         let staged = &previous.generation.arbitration;
@@ -577,15 +570,11 @@ impl GatewayPublisher {
 
     fn exchange(inner: &mut PublisherInner) {
         let previous = inner.previous.as_mut().unwrap();
-        for (member, programs) in inner
-            .members
-            .iter_mut()
-            .zip(&mut previous.programs.physical)
-        {
+        for (member, programs) in inner.members.iter_mut().zip(&mut previous.physical) {
             std::mem::swap(&mut member.programs, programs);
         }
         if let Some(aux) = &mut inner.auxiliary {
-            for (realm, program) in &mut previous.programs.auxiliary {
+            for (realm, program) in &mut previous.auxiliary {
                 if let Some(active) = aux
                     .members
                     .iter_mut()
@@ -609,19 +598,17 @@ impl GatewayPublisher {
     pub(crate) fn rollback(&self) -> io::Result<()> {
         let mut inner = self.state.inner.lock();
         drop(self.state.open_links()?);
-        if let Some(error) = self.capture_error() {
-            return Err(error);
-        }
+        self.check_capture()?;
         let Some(previous) = inner.previous.as_ref() else {
             return Err(self.fail_capture(io::Error::other(
                 "gateway rollback has no previous generation",
             )));
         };
-        if previous.programs.physical.len() != inner.members.len() {
+        if previous.physical.len() != inner.members.len() {
             return Err(self.fail_capture(io::Error::other("gateway rollback member mismatch")));
         }
         let physical = inner.members.len();
-        let auxiliary = previous.programs.auxiliary.len();
+        let auxiliary = previous.auxiliary.len();
         self.restore_links(&mut inner, physical, auxiliary, true)?;
         self.finish_transition(&mut inner, true)?;
         let _links = self.state.open_links()?;
@@ -644,28 +631,11 @@ impl GatewayPublisher {
         if inner.current.policy.bytecode.fingerprint != plan.fingerprint {
             return Ok(());
         }
-        let status = inner.current.status;
-        let arb = self.static_arbitration(inner)?;
-        let (generation, programs) = match self.build_generation(inner, &plan, None, arb, status) {
-            Ok(candidate) => candidate,
-            Err(PrepareError::Authority(error)) => return Err(self.fail_capture(error)),
-            Err(error) => {
-                tracing::debug!(error = %error.into_error(), "retaining closed coordinated gateway until static policy fits");
-                return Ok(());
-            }
-        };
-        if let Err(error) = self.stage(
-            inner,
-            Previous {
-                generation,
-                programs,
-                suspended: None,
-            },
-        ) {
+        if let Err(error) = self.stage_static(inner, &plan, inner.current.status) {
             if self.failure.get().is_some() || inner.previous.is_some() {
                 return Err(error);
             }
-            tracing::debug!(%error, "retaining coordinated gateway after static link rollback");
+            tracing::debug!(%error, "retaining coordinated gateway until static policy fits");
         } else {
             inner.previous.take();
         }

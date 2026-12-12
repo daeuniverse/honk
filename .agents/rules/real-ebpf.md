@@ -46,6 +46,24 @@ of the later process-name chains (measured on Linux 6.12.107, roughly 3× for th
 Keep the emitter's private tests in `control/routing_matcher/codegen/tests.rs`;
 real decision/load goldens remain in `ebpf/real/routing/tests/`.
 
+Gateway programs carry self-contained BTF for the entry and `BTF_FUNC_GLOBAL`
+`honk_gw_route`. Verify the route separately from its callers. Do not require
+`vmlinux` for route-function BTF, change OpenWrt TC loading or bypass kfunc
+lookup. In `emit_process_names`, keep wide loads naturally aligned outside
+x86-64/AArch64. Reload `R4` at each name boundary so the previous length dies
+on short-input edges. The floor VM smoke must check both function records,
+the stress policies and the actual late Host bind, not just list the tests.
+
+For `BPF_PROG_LOAD`, only a shadow candidate's `E2BIG` earns `verifier_budget`;
+never mask `EACCES`, `ENOSPC` or invalid code. In `bind_member`, require a live
+device and ready capture before using reload's candidate classifier. Stage one
+static generation for the entire gateway, never grant WAN DNS maps. Suspend
+before reader grace and custody checks; retain pending arbitration and its
+high-water mark. Budget memory and FDs for both generations. On clean failure
+resume under link custody with fresh epochs; on authority loss stop capture.
+After a successful downshift drop the old slot without clearing final publication.
+Retry once; a failed bind leaves the gateway static and the member unbound.
+
 Never infer token-zero WAN userspace ownership from `must`: keep its ownership bit distinct from OFFLOAD and check tuple fences before borrowing state. Retirement and initial staged commits follow the [fence/grace protocol](../../doc/en/design/nfqueue.md#exact-tuple-retirement), preserving the locked `DirectArmed` activation exception and frozen staged timestamps.
 
 Use coherent locked conn snapshots; a refused UDP lookup is not a publication miss, and auxiliary ownership/freshness checks remain independent. Capture WAN UDP socket identity before cached-route lookup so tuple reuse cannot bypass the control-plane identity check.

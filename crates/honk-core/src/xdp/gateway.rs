@@ -220,12 +220,6 @@ impl HostProcessLookup {
     }
 }
 
-struct Candidates {
-    physical: Vec<Programs>,
-    auxiliary: Vec<(u32, AuxProgram)>,
-    _auxiliary_memory: Option<MemoryReservation>,
-}
-
 struct Generation {
     policy: GatewayPolicy,
     bank: Option<Arc<GatewayDnsBank>>,
@@ -241,37 +235,37 @@ enum PrepareError {
 }
 
 impl PrepareError {
-    fn into_error(self) -> io::Error {
-        match self {
-            Self::Policy(error) | Self::Candidate(error) | Self::Authority(error) => error,
+    fn shadow_failure(self) -> io::Result<(&'static str, io::Error)> {
+        let (error, reason) = match self {
+            Self::Authority(error) => return Err(error),
+            Self::Policy(error) => (error, Some("policy_prepare")),
+            Self::Candidate(error) => {
+                let reason = honk_xsk::gateway_dns_load_failure(&error);
+                (error, reason)
+            }
+        };
+        match optional_failure(&error, reason) {
+            Some(reason) => Ok((reason, error)),
+            None => Err(error),
         }
     }
+}
 
-    fn shadow_failure(self) -> Result<(&'static str, io::Error), io::Error> {
-        match self {
-            Self::Policy(error) | Self::Candidate(error)
-                if error.kind() == io::ErrorKind::OutOfMemory =>
-            {
-                Ok(("memory_budget", error))
-            }
-            Self::Policy(error) | Self::Candidate(error)
-                if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
-            {
-                Ok(("candidate_fds", error))
-            }
-            Self::Policy(error) => Ok(("policy_prepare", error)),
-            Self::Candidate(error) => match honk_xsk::gateway_dns_load_failure(&error) {
-                Some(reason) => Ok((reason, error)),
-                None => Err(error),
-            },
-            Self::Authority(error) => Err(error),
+fn optional_failure(error: &io::Error, reason: Option<&'static str>) -> Option<&'static str> {
+    match error.kind() {
+        io::ErrorKind::OutOfMemory => Some("memory_budget"),
+        _ if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+            Some("candidate_fds")
         }
+        _ => reason,
     }
 }
 
 struct Previous {
     // Kernel programs must release their map references before the charge is refunded.
-    programs: Candidates,
+    physical: Vec<Programs>,
+    auxiliary: Vec<(u32, AuxProgram)>,
+    _auxiliary_memory: Option<MemoryReservation>,
     generation: Generation,
     suspended: Option<(Arc<GatewayDnsBank>, u64)>,
 }
@@ -744,11 +738,13 @@ impl GatewayPublisher {
         self.shadow.suspend();
     }
 
+    fn check_capture(&self) -> io::Result<()> {
+        self.capture_error().map_or(Ok(()), Err)
+    }
+
     pub(crate) fn restore_auxiliary(&self) -> io::Result<()> {
         let mut inner = self.state.inner.lock();
-        if let Some(error) = self.capture_error() {
-            return Err(error);
-        }
+        self.check_capture()?;
         inner.flags_fenced = false;
         if let Some((fingerprint, generation)) = inner.final_publication {
             self.activate_final(&mut inner, fingerprint, generation, false)?;
@@ -810,6 +806,7 @@ impl GatewayPublisher {
                     member.realm,
                     GatewayLoad {
                         routing: &bytecode.insns,
+                        dns_candidate: generation.bank.is_some(),
                         dns: generation.bank.as_ref().map(|bank| bank.maps()),
                         arbitration: Some(host.arbitration()),
                         ..load
@@ -867,6 +864,11 @@ impl GatewayPublisher {
         self.bind_member(realm, scope, direction, outer, pair, broadcasts)
     }
 
+    fn device_gone(pair: &AuxDevicePair) -> bool {
+        // A late bind must prove availability before changing every live link.
+        pair.unavailable().unwrap_or(true)
+    }
+
     fn bind_member(
         &self,
         realm: u32,
@@ -880,9 +882,7 @@ impl GatewayPublisher {
         let plan = &active.plan;
         let mut inner = self.state.inner.try_lock().ok_or_else(publisher_busy)?;
         drop(self.state.try_open_links()?);
-        if let Some(error) = self.capture_error() {
-            return Err(error);
-        }
+        self.check_capture()?;
         if inner.previous.is_some()
             || !self.shadow.capture_ready()
             || inner.flags_fenced
@@ -927,9 +927,45 @@ impl GatewayPublisher {
         } else {
             broadcasts
         };
-        let mut member = AuxMember::new(realm, scope, direction, pair, broadcasts)?;
+        let member = AuxMember::new(realm, scope, direction, pair, broadcasts)?;
         member.pair.verify()?;
-        let program = self.load_auxiliary(&member, &inner.current, aux.conntrack.as_ref())?;
+        let load = |inner: &PublisherInner| {
+            self.load_auxiliary(
+                &member,
+                &inner.current,
+                inner.auxiliary.as_ref().unwrap().conntrack.as_ref(),
+            )
+        };
+        let error = match load(&inner) {
+            Ok(program) => return self.activate_member(&mut inner, member, program),
+            Err(error) if inner.current.bank.is_some() => error,
+            Err(error) => return Err(error),
+        };
+        if Self::device_gone(&member.pair) {
+            return Err(error);
+        }
+        if !self.shadow.capture_ready() {
+            return Err(publisher_busy());
+        }
+        let (reason, error) = PrepareError::Candidate(error).shadow_failure()?;
+        tracing::warn!(realm, outer, reason, %error, "switching gateway to static routing for auxiliary bind");
+        self.stage_static(&mut inner, plan, DnsProjectionState::Fallback(reason))?;
+        // The routing publication is still final; only its DNS acceleration changed.
+        inner.previous.take();
+        load(&inner)
+            .and_then(|program| self.activate_member(&mut inner, member, program))
+            .inspect_err(|retry_error| {
+                tracing::warn!(realm, outer, reason, %retry_error, "static auxiliary bind failed");
+            })
+    }
+
+    fn activate_member(
+        &self,
+        inner: &mut PublisherInner,
+        mut member: AuxMember,
+        program: AuxProgram,
+    ) -> io::Result<()> {
+        let realm = member.realm;
         let _links = self.state.open_links()?;
         let _start = self.shadow.shutdown.lock_capture_start()?;
         if !self.shadow.capture_ready() {
@@ -941,7 +977,7 @@ impl GatewayPublisher {
         }
         // Keep the neutral-to-data replacement inside the same authority as the gate open.
         let fd = program.program.as_fd();
-        let link = match direction {
+        let link = match member.direction {
             AuxDirection::LanIngress => AuxTcxLink::outer(&member.pair, fd, &self.budget)?,
             #[cfg(feature = "packet-ebpf")]
             AuxDirection::HostEgress { .. } => {
@@ -1112,7 +1148,7 @@ impl GatewayPublisher {
             AuxDirection::HostEgress { .. } => index,
         };
         if let Some(previous) = &mut inner.previous {
-            previous.programs.auxiliary.retain(|(r, _)| *r != realm);
+            previous.auxiliary.retain(|(r, _)| *r != realm);
         }
         let aux = inner.auxiliary.as_mut().unwrap();
         aux.members.swap_remove(index);
@@ -1139,9 +1175,7 @@ impl GatewayPublisher {
         generation: u64,
     ) -> io::Result<()> {
         let mut inner = self.state.inner.lock();
-        if let Some(error) = self.capture_error() {
-            return Err(error);
-        }
+        self.check_capture()?;
         if inner.flags_fenced
             || inner.previous.is_some()
             || inner.final_publication != Some((fingerprint, generation))
@@ -1161,9 +1195,7 @@ impl GatewayPublisher {
         generation: u64,
         recover: bool,
     ) -> io::Result<()> {
-        if let Some(error) = self.capture_error() {
-            return Err(error);
-        }
+        self.check_capture()?;
         if inner.previous.is_some() || inner.current.policy.bytecode.fingerprint != fingerprint {
             return Err(io::Error::other(
                 "gateway final publication identity mismatch",
@@ -1228,9 +1260,7 @@ impl GatewayPublisher {
         let Some(mut inner) = self.state.inner.try_lock() else {
             return Ok(());
         };
-        if let Some(error) = self.capture_error() {
-            return Err(error);
-        }
+        self.check_capture()?;
         #[cfg(feature = "packet-ebpf")]
         let host = self.host.as_ref().map(HostResources::arbitration);
         #[cfg(not(feature = "packet-ebpf"))]
@@ -1336,6 +1366,62 @@ impl GatewayPublisher {
 mod tests {
     use super::*;
     use std::{io::Read, os::unix::net::UnixStream, sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn shadow_failure_requires_optional_candidate_provenance() {
+        let os = io::Error::from_raw_os_error;
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM] {
+            let expected = if errno == libc::ENOMEM {
+                "memory_budget"
+            } else {
+                "candidate_fds"
+            };
+            for failure in [
+                PrepareError::Policy(os(errno)),
+                PrepareError::Candidate(os(errno)),
+            ] {
+                let (reason, error) = failure.shadow_failure().unwrap();
+                assert_eq!(reason, expected);
+                assert_eq!(error.raw_os_error(), Some(errno));
+            }
+            assert_eq!(
+                PrepareError::Authority(os(errno))
+                    .shadow_failure()
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(errno)
+            );
+        }
+        let oom = io::Error::from(io::ErrorKind::OutOfMemory);
+        assert_eq!(
+            PrepareError::Candidate(oom).shadow_failure().unwrap().0,
+            "memory_budget"
+        );
+        for errno in [
+            libc::EACCES,
+            libc::ENOSPC,
+            libc::EINVAL,
+            libc::EPERM,
+            libc::ENODEV,
+            libc::E2BIG,
+        ] {
+            let error = PrepareError::Candidate(os(errno))
+                .shadow_failure()
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(errno));
+            assert_eq!(
+                PrepareError::Policy(os(errno)).shadow_failure().unwrap().0,
+                "policy_prepare"
+            );
+        }
+        // XSK owns the private tag. A raw E2BIG above is not a shadow verifier rejection.
+        for reason in ["verifier_budget", "jit_disabled", "map_identity"] {
+            assert_eq!(
+                optional_failure(&os(libc::E2BIG), Some(reason)),
+                Some(reason)
+            );
+        }
+    }
 
     // The guarded guest changes the actual link target while the publication lock excludes
     // the watcher. Both programs have identical policy, fact maps, DNS and arbitration.
