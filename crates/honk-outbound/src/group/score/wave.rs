@@ -7,7 +7,6 @@ struct Pool {
     group: String,
     url: Option<String>,
     nodes: Vec<Uuid>,
-    direct: Arc<HashSet<Uuid>>,
     shards: Shards,
     tcp_udp_affinity: bool,
 }
@@ -24,7 +23,7 @@ struct Subscriber {
     epoch: u64,
     hot: Vec<Uuid>,
     extra: Vec<Uuid>,
-    direct: Arc<HashSet<Uuid>>,
+    recovery: Option<Uuid>,
     compare: bool,
     tcp_shard: Option<Arc<Mutex<Score>>>,
     affinity_probe: Option<Uuid>,
@@ -87,7 +86,6 @@ impl GroupManager {
                     group: name.clone(),
                     url: g.group.check_url.clone(),
                     nodes,
-                    direct: Arc::new(g.group.nodes.iter().copied().collect()),
                     shards: shards.clone(),
                     tcp_udp_affinity: g.group.tcp_udp_affinity,
                 });
@@ -130,32 +128,38 @@ impl Schedule {
                     p.nodes
                         .iter()
                         .copied()
-                        .filter(|id| s.members.get(id).is_some_and(|m| m.failures < 3))
+                        .filter(|id| s.members.get(id).is_some_and(model::Member::closed))
                         .take(super::model::capacity(p.nodes.len()))
                         .collect()
                 } else if compare {
                     s.hot
                         .iter()
-                        .filter(|h| s.members[&h.node].failures < 3)
+                        .filter(|h| s.members[&h.node].closed())
                         .map(|h| h.node)
                         .collect()
                 } else {
                     Vec::new()
                 };
                 let mut extra = Vec::new();
+                let n = s.direct.len();
                 if compare
-                    && !p.nodes.is_empty()
-                    && s.cold_at.is_none_or(|t| {
-                        now.saturating_duration_since(t) >= Duration::from_secs(300)
-                    })
+                    && n > 0
+                    && (hot.is_empty()
+                        || s.cold_init_remaining > 0
+                        || s.cold_at.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= Duration::from_secs(300)
+                        }))
                 {
-                    for _ in 0..p.nodes.len() {
-                        let id = p.nodes[s.cold_cursor % p.nodes.len()];
-                        s.cold_cursor = (s.cold_cursor + 1) % p.nodes.len();
-                        if !hot.contains(&id)
-                            && !s.contains(id)
-                            && s.members.get(&id).is_some_and(|m| m.failures < 3)
-                        {
+                    let steps = if s.cold_init_remaining > 0 {
+                        s.cold_init_remaining
+                    } else {
+                        n
+                    };
+                    for _ in 0..steps {
+                        let id = s.direct[s.cold_cursor];
+                        s.cold_cursor = (s.cold_cursor + 1) % n;
+                        s.cold_init_remaining = s.cold_init_remaining.saturating_sub(1);
+                        if !hot.contains(&id) && s.members[&id].closed() {
                             extra.push(id);
                             if extra.len() == 2 {
                                 break;
@@ -164,17 +168,19 @@ impl Schedule {
                     }
                     s.cold_at = Some(now);
                 }
-                if net == SelectionNetwork::Udp
-                    && let Some(id) = p
-                        .nodes
+                let recovery = if net == SelectionNetwork::Udp {
+                    p.nodes
                         .iter()
                         .copied()
                         .filter(|id| s.udp_recovery_due(*id, now))
                         .min_by_key(|id| s.udp_recovery_pick_key(*id))
-                {
+                } else {
+                    None
+                };
+                if let Some(id) = recovery {
                     s.members.get_mut(&id).unwrap().recovery_tried_at = Some(now);
                     w.recovery.insert(id);
-                    extra.push(id);
+                    w.demand[index].insert(id);
                 }
                 let affinity = net == SelectionNetwork::Udp && p.tcp_udp_affinity;
                 // A probe can overlap cold exploration, but never expands the comparison array.
@@ -182,10 +188,14 @@ impl Schedule {
                     affinity
                         && compare
                         && !hot.contains(id)
-                        && s.members.get(id).is_some_and(|m| m.promotable(now))
+                        && s.members.get(id).is_some_and(model::Member::closed)
                 });
                 w.demand[index].extend(hot.iter().chain(&extra).chain(&affinity_probe));
-                if !hot.is_empty() || !extra.is_empty() || affinity_probe.is_some() {
+                if !hot.is_empty()
+                    || !extra.is_empty()
+                    || affinity_probe.is_some()
+                    || recovery.is_some()
+                {
                     w.subscriptions.push(Subscriber {
                         group: p.group.clone(),
                         url: p.url.clone(),
@@ -193,7 +203,7 @@ impl Schedule {
                         epoch: s.epoch,
                         hot,
                         extra,
-                        direct: Arc::clone(&p.direct),
+                        recovery,
                         compare,
                         tcp_shard: affinity.then(|| p.shards[0].clone()),
                         affinity_probe,
@@ -281,75 +291,82 @@ impl Wave {
                             || key.authority.as_ref() == sub.url.as_deref().unwrap_or(default))
                 })
             };
-            if network == SelectionNetwork::Udp {
-                for &id in &sub.extra {
-                    if !s.udp_recovery_due(id, self.opened) {
-                        continue;
-                    }
-                    let prior = s.members[&id].udp_source();
-                    // One wave is at most one recovery credit, regardless of arrival order or family fanout.
-                    let observed = cohorts()
-                        .filter_map(|(key, cells)| Some((key, cells.get(&id)?)))
-                        .min_by_key(|(key, rtt)| {
-                            (
-                                rtt.is_none(),
-                                prior != Some((key.domain, key.addr, key.authority.as_ref())),
-                            )
-                        });
-                    if let Some((key, rtt)) = observed {
-                        s.udp_sample(
-                            id,
-                            key.domain,
-                            key.addr,
-                            &key.authority,
-                            rtt.is_some(),
-                            self.opened,
-                        );
-                    }
+            // Keep failure distinct from missing evidence. Select the domain before judging RTT.
+            let sample = |id, prior: Option<(ProbeDomain, SocketAddr, &str)>| {
+                cohorts()
+                    .filter_map(|(key, cells)| Some((key, *cells.get(&id)?)))
+                    .min_by_key(|(key, rtt)| {
+                        (
+                            key.domain != ProbeDomain::DataUdp,
+                            rtt.is_none(),
+                            prior != Some((key.domain, key.addr, key.authority.as_ref())),
+                        )
+                    })
+            };
+            if let Some(id) = sub.recovery
+                && let Some((key, rtt)) = sample(id, s.members[&id].udp_source())
+            {
+                s.udp_sample(
+                    id,
+                    key.domain,
+                    key.addr,
+                    &key.authority,
+                    rtt.is_some(),
+                    self.opened,
+                );
+            }
+            if !sub.compare || !s.accepts_wave(self.opened) {
+                continue;
+            }
+            if let Some(id) = sub.affinity_probe
+                && let Some((key, Some(rtt))) = sample(id, None)
+            {
+                let m = s.members.get_mut(&id).unwrap();
+                m.rtt = Some(rtt);
+                if key.domain == ProbeDomain::DataUdp {
+                    m.data_udp_failed = false;
                 }
             }
-            let compare = sub.compare && !sub.hot.is_empty();
             let preferred = target
                 .leaf()
                 .filter(|id| sub.hot.contains(id) && s.affinity_ready(*id, now));
-            let selected = compare
-                .then(|| {
-                    cohorts()
-                        .filter_map(|(_, cells)| {
-                            let covered = |id: Uuid| cells.get(&id).is_some_and(Option::is_some);
-                            let count = sub.hot.iter().filter(|&&id| covered(id)).count();
-                            (count != 0).then_some((
-                                (
-                                    preferred.is_some_and(covered),
-                                    s.winner.is_some_and(covered),
-                                    count,
-                                ),
-                                cells,
-                            ))
-                        })
-                        .min_by_key(|(coverage, _)| std::cmp::Reverse(*coverage))
-                        .map(|(_, cells)| cells)
+            let selected = cohorts()
+                .filter(|(_, cells)| {
+                    sub.hot
+                        .iter()
+                        .chain(&sub.extra)
+                        .any(|id| cells.contains_key(id))
                 })
-                .flatten();
-            if let Some(id) = sub.affinity_probe
-                && s.accepts_wave(self.opened)
-                && let Some(rtt) = selected
-                    .and_then(|cells| cells.get(&id).copied().flatten())
-                    .or_else(|| cohorts().find_map(|(_, cells)| cells.get(&id).copied().flatten()))
-                && let Some(m) = s.members.get_mut(&id)
-            {
-                m.rtt = Some(rtt);
-                if !compare {
-                    s.last_wave = Some(self.opened);
-                }
-            }
-            if !compare {
-                continue;
-            }
-            let Some(cells) = selected else {
+                .map(|(key, cells)| {
+                    let ok = |id| cells.get(&id).is_some_and(Option::is_some);
+                    let count = |ids: &[Uuid]| ids.iter().filter(|&&id| ok(id)).count();
+                    (
+                        (
+                            key.domain == ProbeDomain::DataUdp,
+                            preferred.is_some_and(ok),
+                            s.winner.is_some_and(|id| sub.hot.contains(&id) && ok(id)),
+                            count(&sub.hot),
+                            count(&sub.extra),
+                        ),
+                        cells,
+                    )
+                })
+                .min_by_key(|(score, _)| std::cmp::Reverse(*score));
+            let Some(((data, _, _, hot_ok, extra_ok), cells)) =
+                selected.filter(|((_, _, _, h, e), _)| h + e > 0)
+            else {
                 s.wave(&[], self.opened, now, target);
                 continue;
             };
+            if data {
+                for id in sub.hot.iter().chain(&sub.extra) {
+                    if let Some(rtt) = cells.get(id)
+                        && (rtt.is_some() || sub.hot.contains(id))
+                    {
+                        s.members.get_mut(id).unwrap().data_udp_failed = rtt.is_none();
+                    }
+                }
+            }
             let mut samples = [(Uuid::nil(), Duration::ZERO); HOT_MAX];
             let mut len = 0;
             for &id in &sub.hot {
@@ -359,15 +376,17 @@ impl Wave {
                 }
             }
             if s.wave(&samples[..len], self.opened, now, target) {
-                s.observe_cold(
-                    sub.extra
-                        .iter()
-                        .copied()
-                        .filter(|id| sub.direct.contains(id)),
-                    cells,
-                    now,
-                    target.leaf(),
-                );
+                if sub.hot.is_empty()
+                    && extra_ok >= 1
+                    && sub.extra.iter().any(|id| {
+                        cells.get(id).is_some_and(Option::is_some) && s.members[id].promotable(now)
+                    })
+                {
+                    s.evictions_since_success = 0;
+                }
+                if hot_ok != 0 || sub.hot.is_empty() || data {
+                    s.observe_cold(sub.extra.iter().copied(), cells, now, target.leaf());
+                }
             }
         }
     }

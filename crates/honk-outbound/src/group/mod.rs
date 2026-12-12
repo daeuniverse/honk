@@ -203,6 +203,7 @@ struct Candidate<'a> {
     /// Whether a group on `selection_chain` has an exit. Without one the
     /// candidate dials its leaf, and no exit check has to look it up.
     exit_on_path: bool,
+    ephemeral_pick: bool,
     final_owners: Vec<&'a str>,
 }
 
@@ -237,6 +238,20 @@ struct ScoreView<'a, 'node> {
 }
 
 impl<'a> Candidate<'a> {
+    fn direct(node: &'a Node) -> Self {
+        Self {
+            trace_row: None,
+            child_trace: Default::default(),
+            via: None,
+            node,
+            attribution: Vec::new(),
+            selection_chain: vec![node.name.as_str()],
+            exit_on_path: false,
+            ephemeral_pick: false,
+            final_owners: Vec::new(),
+        }
+    }
+
     fn matches_leaf(&self, id: uuid::Uuid, via: Option<&str>) -> bool {
         self.node.id == id && via.is_none_or(|v| self.via.is_some_and(|g| g.name == v))
     }
@@ -811,24 +826,24 @@ impl GroupManager {
             ipver,
             (group.check_url.as_deref(), None),
         );
-        if affinity && selected.is_none() {
-            let preferred = match group.policy {
-                GroupPolicy::Score => {
-                    let (id, via) = self.score_tcp_affinity_target(group, &ordered, None);
-                    id.filter(|&id| {
-                        self.shard(&group.name, SelectionNetwork::Udp)
-                            .is_some_and(|s| {
-                                let s = s.lock();
-                                s.current(&self.score_authority)
-                                    && s.affinity_ready(id, Instant::now())
-                            })
-                    })
-                    .and_then(|id| ordered.iter().position(|c| c.matches_leaf(id, via)))
+        if selected.is_none() {
+            let preferred = if let Some(udp) = self.shard(&group.name, SelectionNetwork::Udp) {
+                let (id, via) = self.score_tcp_affinity_target(group, &ordered, None);
+                let s = udp.lock();
+                if s.current(&self.score_authority) {
+                    ordered.sort_by_key(|c| {
+                        s.members.get(&c.node.id).is_some_and(|m| m.data_udp_failed)
+                    });
+                    id.filter(|&id| s.affinity_ready(id, Instant::now()))
+                        .and_then(|id| ordered.iter().position(|c| c.matches_leaf(id, via)))
+                } else {
+                    None
                 }
-                GroupPolicy::URLTest | GroupPolicy::Fallback => self
-                    .member_affinity(group, &ordered, None, ipver)
-                    .map(|(i, _)| i),
-                _ => None,
+            } else if affinity {
+                self.member_affinity(group, &ordered, None, ipver)
+                    .map(|(i, _)| i)
+            } else {
+                None
             };
             if let Some(index) = preferred {
                 ordered[..=index].rotate_right(1);

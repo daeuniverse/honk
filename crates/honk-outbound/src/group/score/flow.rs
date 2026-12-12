@@ -1,11 +1,12 @@
 use super::*;
 use crate::proxy::PacketRejection;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::group) enum PoolBinding {
     Exempt,
     Member,
     Projected,
+    Anchored(model::Slot),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -148,7 +149,10 @@ impl ScoreRoute {
                 let node = scope.attribution.node_id;
                 let member = s.members.get(&node).ok_or(SpeculativeIneligible)?;
                 if !s.current(&self.path.owner)
-                    || scope.binding == PoolBinding::Projected
+                    || matches!(
+                        scope.binding,
+                        PoolBinding::Projected | PoolBinding::Anchored(_)
+                    )
                     || !s.contains(node)
                     || !member.closed()
                     || s.canary_id(node, started).is_some()
@@ -180,9 +184,14 @@ impl ScoreRoute {
             let shard = &scope.shards[self.context.network.slot()];
             let mut s = shard.lock();
             let node = scope.attribution.node_id;
-            if !s.current(&self.path.owner)
-                || scope.binding != PoolBinding::Exempt && !s.contains(node)
-            {
+            let allowed = match &scope.binding {
+                PoolBinding::Exempt => true,
+                PoolBinding::Anchored(slot) => {
+                    s.hot.contains(slot) && s.permits_alias(slot, node, &self.context, now)
+                }
+                _ => s.contains(node),
+            };
+            if !s.current(&self.path.owner) || !allowed {
                 return Err(PacketRejection::Cancelled);
             }
             let (lease, canary) = s
@@ -192,19 +201,14 @@ impl ScoreRoute {
                 shard: shard.clone(),
                 node,
                 incarnation: s.members[&node].incarnation,
-                lease: lease.map(|id| HalfOpenLease {
-                    shard: shard.clone(),
-                    node,
-                    id,
-                    epoch: s.lease_epoch,
-                }),
+                lease: lease.map(|id| (id, s.lease_epoch)),
                 canary,
             });
         }
         let flow = ScoreFlow {
             route: self.clone(),
             started: now,
-            scopes: reservations.disarm(),
+            scopes: std::mem::take(&mut reservations.0),
         };
         flow.count_start();
         self.admission.complete.store(true, Ordering::Release);
@@ -215,39 +219,25 @@ impl ScoreRoute {
 // Borrow the eventual flow's slots for rollback; admission takes one shard lock at a time.
 struct CanaryReservations(Vec<Admitted>);
 
-impl CanaryReservations {
-    fn disarm(mut self) -> Vec<Admitted> {
-        std::mem::take(&mut self.0)
-    }
-}
-
 impl Drop for CanaryReservations {
     fn drop(&mut self) {
         for scope in &self.0 {
             if let Some(id) = scope.canary {
                 scope.shard.lock().release_canary(id);
             }
+            if let Some(lease) = scope.lease {
+                scope.shard.lock().release(scope.node, lease);
+            }
         }
     }
 }
 
-struct HalfOpenLease {
+pub(super) struct Admitted {
     shard: Arc<Mutex<Score>>,
-    node: Uuid,
-    id: u64,
-    epoch: u64,
-}
-impl Drop for HalfOpenLease {
-    fn drop(&mut self) {
-        self.shard.lock().release(self.node, self.id);
-    }
-}
-struct Admitted {
-    shard: Arc<Mutex<Score>>,
-    node: Uuid,
+    pub(super) node: Uuid,
     incarnation: u64,
-    lease: Option<HalfOpenLease>,
-    canary: Option<u64>,
+    pub(super) lease: Option<(u64, u64)>,
+    pub(super) canary: Option<u64>,
 }
 
 /// Dropping a speculative attempt publishes no business evidence.
@@ -342,35 +332,30 @@ impl ScoreFlow {
     pub fn fresh_dial(&self, rtt: Duration, now: Instant) {
         self.each(|s, id, _| s.dial(id, rtt, now));
     }
-    pub fn finish(self, outcome: ScoreOutcome, setup: bool, confirmed: bool, now: Instant) {
-        self.each(|s, id, scope| {
-            let lease = scope.lease.as_ref().map(|l| (l.id, l.epoch));
-            match outcome {
-                ScoreOutcome::Success if confirmed => s.success(id, lease, self.started),
-                ScoreOutcome::NodeFailure | ScoreOutcome::SharedNodeFailure(_) => s.hard_failure(
-                    id,
-                    match outcome {
-                        ScoreOutcome::SharedNodeFailure(ep) => Some(ep),
-                        _ => None,
-                    },
-                    lease,
-                    scope.canary,
-                    self.started,
-                    now,
-                ),
-                ScoreOutcome::Timeout | ScoreOutcome::Io(_) | ScoreOutcome::Other if !setup => {
-                    s.hard_failure(id, None, lease, scope.canary, self.started, now);
-                }
-                ScoreOutcome::TargetFailure
-                | ScoreOutcome::Timeout
-                | ScoreOutcome::Io(_)
-                | ScoreOutcome::Other => s.target_fault(id, &self.route.context, now),
-                ScoreOutcome::Success
-                | ScoreOutcome::Rejected
-                | ScoreOutcome::Cancelled
-                | ScoreOutcome::Shutdown
-                | ScoreOutcome::RouteFailure => {}
-            }
-        });
+    pub fn finish(mut self, outcome: ScoreOutcome, setup: bool, confirmed: bool, now: Instant) {
+        use ScoreOutcome::*;
+        let outcome = match outcome {
+            Success if !confirmed => Cancelled,
+            Timeout | Io(_) | Other if !setup => NodeFailure,
+            other => other,
+        };
+        self.complete(outcome, now);
+    }
+
+    fn complete(&mut self, outcome: ScoreOutcome, now: Instant) {
+        if outcome == ScoreOutcome::Shutdown {
+            self.scopes.retain(|s| s.lease.is_some());
+        }
+        self.each(|s, _, scope| s.settle(scope, &self.route.context, outcome, self.started, now));
+        self.scopes.clear();
+    }
+}
+
+impl Drop for ScoreFlow {
+    fn drop(&mut self) {
+        self.scopes.retain(|scope| scope.lease.is_some());
+        if !self.scopes.is_empty() {
+            self.complete(ScoreOutcome::Cancelled, Instant::now().max(self.started));
+        }
     }
 }

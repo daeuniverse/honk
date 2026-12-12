@@ -428,3 +428,109 @@ fn affinity_projected_child_rejects_speculation_even_for_a_committed_leaf() {
         Some(nodes[0].id)
     );
 }
+
+#[test]
+fn temporary_child_choice_requires_the_original_parent_slot() {
+    let nodes = [node("a"), node("b")];
+    let [a, b] = nodes.each_ref().map(|n| n.id);
+    let groups = [
+        group_with_children("parent", &[], &["child"]),
+        group("child", &nodes),
+    ];
+    let manager = GroupManager::new(&groups, &nodes);
+    let ctx = context("avoid.example", IpVersion::V4);
+    let select = || manager.selection_plan_for_target("parent", &ctx);
+    assert_eq!(select().entries[0].node.id, a);
+    let parent = manager.shard("parent", ctx.network).unwrap();
+    let epoch = parent.lock().epoch;
+    let now = Instant::now();
+    for _ in 0..2 {
+        manager
+            .score_route_for_group("child", a, ctx.clone())
+            .unwrap()
+            .admit(now)
+            .unwrap()
+            .finish(ScoreOutcome::TargetFailure, true, false, now);
+    }
+    let pick = || {
+        let entry = select().entries.pop().unwrap();
+        assert_eq!(entry.selection_chain, ["parent", "child", "b"]);
+        let route = entry.feedback.unwrap();
+        assert_eq!(
+            route
+                .attributions()
+                .map(|a| (a.group.as_str(), a.node_id))
+                .collect::<Vec<_>>(),
+            [("parent", b), ("child", b)]
+        );
+        route
+    };
+    let held = pick();
+    let admitted = pick().admit(now).unwrap();
+    admitted.replied(now);
+    let rebound = admitted.origin().rebind(ctx.clone()).unwrap();
+    admitted.finish(ScoreOutcome::Success, true, true, now);
+    let before = parent.lock().coverage;
+    assert!(pick().speculate(now).is_err());
+    {
+        let mut s = parent.lock();
+        assert_eq!(s.coverage.usable_selections, before.usable_selections + 1);
+        assert_eq!((s.hot.len(), s.epoch, s.winner), (1, epoch, Some(a)));
+        assert!(s.contains(a) && !s.contains(b));
+        // Revoke just the parent anchor. The child and both circuits remain available.
+        s.install(Vec::new(), None, now);
+    }
+    assert!(
+        held.admit(now).is_err(),
+        "withdrawn anchor admitted the temporary leaf"
+    );
+    assert!(rebound.admit(now).is_err());
+    assert_eq!(pick().admit(now).unwrap().origin().attributions().len(), 2);
+}
+
+#[test]
+fn temporary_child_choice_rechecks_both_circuits_and_parent_avoidance() {
+    let nodes = [node("a"), node("b")];
+    let [a, b] = nodes.each_ref().map(|n| n.id);
+    for (blocked, outcome) in [
+        (a, ScoreOutcome::NodeFailure),
+        (b, ScoreOutcome::NodeFailure),
+        (b, ScoreOutcome::TargetFailure),
+    ] {
+        let manager = GroupManager::new(
+            &[group_with_children("p", &[], &["c"]), group("c", &nodes)],
+            &nodes,
+        );
+        let ctx = context("avoid.example", IpVersion::V4);
+        let now = Instant::now();
+        let pick = || manager.selection_plan_for_target("p", &ctx);
+        assert_eq!(pick().entries[0].node.id, a);
+        for _ in 0..2 {
+            manager
+                .score_route_for_group("c", a, ctx.clone())
+                .unwrap()
+                .admit(now)
+                .unwrap()
+                .finish(ScoreOutcome::TargetFailure, true, false, now);
+        }
+        let held = pick().entries.pop().unwrap().feedback.unwrap();
+        for _ in 0..3 {
+            manager
+                .score_route_for_group("p", blocked, ctx.clone())
+                .unwrap()
+                .admit(now)
+                .unwrap()
+                .finish(outcome, true, false, now);
+        }
+        assert!(held.admit(now + Duration::from_secs(301)).is_err());
+        assert!(pick().entries.is_empty());
+        assert_eq!(
+            manager
+                .shard("p", ctx.network)
+                .unwrap()
+                .lock()
+                .recovery_starts,
+            0
+        );
+    }
+}

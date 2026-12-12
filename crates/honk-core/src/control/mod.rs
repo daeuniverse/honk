@@ -141,19 +141,47 @@ impl TcpAdmissionGuard {
     }
 }
 
-/// Re-send `NetworkChanged` with bounded backoff after a rejected refresh.
-/// Duplicate deliveries after the interface-dependent state converges are
-/// cheap no-ops.
-fn spawn_network_refresh_retry(tx: mpsc::Sender<ControlCommand>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+// NetworkChanged is a level notification. Account for each scheduled resend
+// before publishing it: overlapping interface changes still fund one reset each.
+struct NetworkRetry {
+    task: tokio::task::JoinHandle<()>,
+    pending: Arc<std::sync::atomic::AtomicU8>,
+}
+impl NetworkRetry {
+    fn abort(&self) {
+        self.task.abort();
+    }
+    fn consume(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.pending
+            .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+    }
+}
+impl Future for NetworkRetry {
+    type Output = Result<(), tokio::task::JoinError>;
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.task).poll(cx)
+    }
+}
+fn spawn_network_refresh_retry(tx: mpsc::Sender<ControlCommand>) -> NetworkRetry {
+    let pending = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let credits = pending.clone();
+    let task = tokio::spawn(async move {
         for delay_secs in [5, 15, 60] {
             tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-            if tx.send(ControlCommand::NetworkChanged).await.is_err() {
+            let Ok(permit) = tx.reserve().await else {
                 return;
-            }
+            };
+            credits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            permit.send(ControlCommand::NetworkChanged);
         }
         warn!("network-triggered ECS refresh retries exhausted");
-    })
+    });
+    NetworkRetry { task, pending }
 }
 
 #[cfg(test)]
@@ -309,7 +337,7 @@ pub struct ControlPlane {
     /// Backoff retry for rejected interface-dependent runtime refreshes: the
     /// iface watcher consumes each change once, so a transient rejection
     /// would otherwise leave ECS on stale network-derived state.
-    network_refresh_retry: Option<tokio::task::JoinHandle<()>>,
+    network_refresh_retry: Option<NetworkRetry>,
     alive_set: Arc<crate::outbound::AliveDialerSet>,
     connection_pool: Arc<ConnectionPool>,
     connection_tracker: Arc<ConnectionTracker>,

@@ -217,7 +217,7 @@ impl GroupManager {
         } else {
             Cow::Borrowed(shard.hot.as_slice())
         };
-        let (keys, len) = score::Score::request_keys(&slots, rows);
+        let (keys, len) = shard.request_keys(&slots, rows, context, now);
         let keys = &keys[..len];
         let projected = !effects.applies() && matches!(slots, Cow::Owned(_));
         if effects.applies()
@@ -269,36 +269,53 @@ impl GroupManager {
                 )
             }));
         }
-        if effects.applies() {
-            if view.tcp_fallback != TcpFallbackMode::TrippedFallback {
-                shard.counts.fail_streak_excluded +=
-                    keys.iter().filter(|id| !shard.members[id].closed()).count() as u64;
-            }
-            if let Some(id) = id {
-                if shard.members[&id].replied {
-                    shard.coverage.usable_selections += 1
-                } else {
-                    shard.coverage.provisional_selections += 1
-                }
-            }
+        if effects.applies() && view.tcp_fallback != TcpFallbackMode::TrippedFallback {
+            shard.counts.fail_streak_excluded +=
+                keys.iter().filter(|id| !shard.members[id].closed()).count() as u64;
         }
         let id = id?;
-        let mut candidate = rows
+        use score::PoolBinding::*;
+        let via = view.pinned_via.filter(|_| used_affinity);
+        // A direct alias elsewhere in the group cannot lend its identity to a detour.
+        let (row, binding) = rows
             .iter()
-            .find(|r| r.matches_leaf(id, view.pinned_via.filter(|_| used_affinity)))?
-            .clone();
-        candidate.attribution.insert(
-            0,
-            (
-                group.name.as_str(),
-                if projected {
-                    score::PoolBinding::Projected
+            .filter(|r| r.matches_leaf(id, via))
+            .find_map(|r| {
+                let binding = if let Some(anchor) = shard.hot.iter().find(|s| s.aliases(r)) {
+                    if !shard.permits_alias(anchor, id, context, now) {
+                        return None;
+                    }
+                    Anchored(anchor.clone())
+                } else if projected {
+                    Projected
+                } else if shard.contains(id) {
+                    Member
                 } else {
-                    score::PoolBinding::Member
-                },
-                normal.is_none(),
-            ),
-        );
+                    return None;
+                };
+                Some((r, binding))
+            })?;
+        let mut candidate = row.clone();
+        if effects.applies() {
+            if shard.members[&id].replied {
+                shard.coverage.usable_selections += 1
+            } else {
+                shard.coverage.provisional_selections += 1
+            }
+        }
+        candidate.ephemeral_pick |= !view.retry
+            && !used_affinity
+            && shard.members[&id].healthy()
+            && shard.winner.is_some_and(|w| {
+                w != id
+                    && keys.contains(&w)
+                    && shard.members[&w].healthy()
+                    && shard.avoids(w, context, now)
+            })
+            && !shard.avoids(id, context, now);
+        candidate
+            .attribution
+            .insert(0, (group.name.as_str(), binding, normal.is_none()));
         Some(candidate)
     }
 

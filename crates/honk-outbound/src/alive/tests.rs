@@ -2463,6 +2463,11 @@ async fn native_udp_observations_precede_legacy_family_fanout() {
     assert_eq!(
         set.store()
             .get_last_latency(node, ProbeDomain::DataUdp, IpVersion::V6),
+        Some(Duration::from_millis(40))
+    );
+    assert_eq!(
+        set.store()
+            .get_last_latency(node, ProbeDomain::DnsUdp, IpVersion::V4),
         Some(Duration::from_millis(30))
     );
     assert_eq!(set.health_observations(node), observations);
@@ -4421,5 +4426,38 @@ mod p23a_dial_admission_and_semaphore_tests {
         success();
         fail(pending);
         assert_eq!(state(), (1, true));
+    }
+}
+
+#[tokio::test]
+async fn dual_udp_success_retains_both_rtts_without_condemning_non_h3_udp() {
+    let set = AliveDialerSet::new();
+    let dns = Duration::from_millis(7);
+    let quic = Duration::from_millis(43);
+    for data in [Ok(quic), Err("no H3".to_string())] {
+        let expected = *data.as_ref().unwrap_or(&dns);
+        set.set_udp_probe(Arc::new(MockUdpProber {
+            result: Some(Ok(dns)),
+            data_path: Some(data),
+        }));
+        for _ in 0..3 {
+            assert!(set.probe_node_udp(id(1), Duration::from_secs(1)).await);
+        }
+        for family in [IpVersion::V4, IpVersion::V6] {
+            assert_eq!(
+                set.store()
+                    .get_last_latency(id(1), ProbeDomain::DnsUdp, family),
+                Some(dns)
+            );
+            assert_eq!(
+                set.store()
+                    .get_last_latency(id(1), ProbeDomain::DataUdp, family),
+                Some(expected)
+            );
+            assert!(
+                set.store()
+                    .is_alive_for(id(1), ProbeDomain::DataUdp, family)
+            );
+        }
     }
 }

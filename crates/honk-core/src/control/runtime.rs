@@ -440,6 +440,10 @@ impl ControlPlane {
             #[cfg(all(feature = "embedded", packet_datapath))]
             ControlCommand::Embedded(command) => self.embedded_command(command).await,
             ControlCommand::NetworkChanged => {
+                let retry = self
+                    .network_refresh_retry
+                    .as_ref()
+                    .is_some_and(NetworkRetry::consume);
                 let snapshot = self.published.load();
                 let current = &snapshot.config;
                 let resources = self.dns_controller.resources();
@@ -482,13 +486,17 @@ impl ControlPlane {
                 if applied {
                     self.warn_lan_self_protection().await;
                 }
+                if !retry {
+                    self.published.load().group_manager.notify_network_change();
+                }
                 drop(_reload);
                 if !applied {
                     warn!("network-triggered runtime refresh rejected");
-                    if self
-                        .network_refresh_retry
-                        .as_ref()
-                        .is_none_or(|retry| retry.is_finished())
+                    if !retry
+                        && self.network_refresh_retry.as_ref().is_none_or(|r| {
+                            r.task.is_finished()
+                                && r.pending.load(std::sync::atomic::Ordering::Relaxed) == 0
+                        })
                     {
                         self.network_refresh_retry =
                             Some(spawn_network_refresh_retry(self.command_sender()));

@@ -1611,6 +1611,7 @@ fn udp_filtering_allocates_nothing_without_an_exit_on_the_path() {
         attribution: Vec::new(),
         selection_chain: vec![name],
         exit_on_path: false,
+        ephemeral_pick: false,
         final_owners: Vec::new(),
     };
     for (group, mut members, ancestors) in [

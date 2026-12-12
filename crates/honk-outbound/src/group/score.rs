@@ -202,6 +202,13 @@ impl GroupManager {
             let Some(shards) = &g.score else { continue };
             let name = &g.group.name;
             let leaves = self.reachable_leaf_nodes_in_group(name);
+            // The reachable walk emits unique direct members first, in declaration order.
+            let direct: HashSet<_> = g.group.nodes.iter().copied().collect();
+            let direct: Arc<[Uuid]> = leaves
+                .iter()
+                .map(|n| n.id)
+                .take_while(|id| direct.contains(id))
+                .collect();
             let mut shape = Vec::new();
             let mut visit = vec![name.as_str()];
             while let Some(n) = visit.pop() {
@@ -230,39 +237,32 @@ impl GroupManager {
                         .is_some_and(|(a, b)| a.semantic_eq(b))
                 })
             };
+            let retained = |id: &Uuid| {
+                unchanged(id)
+                    && self.nodes[id]
+                        .resolved_chain_hops()
+                        .is_none_or(|hops| hops.iter().all(unchanged))
+            };
             let same_routes =
                 current
                     .and_then(|old| old.groups.get(name))
                     .is_some_and(|(_, old)| {
-                        old == &shape
-                            && shape.iter().all(|path| {
-                                path.exit.as_ref().is_none_or(|exit| {
-                                    unchanged(exit)
-                                        && self.nodes[exit]
-                                            .resolved_chain_hops()
-                                            .is_none_or(|hops| hops.iter().all(unchanged))
-                                })
-                            })
+                        old == &shape && shape.iter().filter_map(|p| p.exit.as_ref()).all(retained)
                     });
+            let members = leaves
+                .iter()
+                .map(|n| (n.id, same_routes && retained(&n.id)));
             for shard in shards {
                 let mut s = shard.lock();
                 s.reset_epoch();
-                s.published = now;
                 s.owner = Some(self.score_authority.clone());
                 s.retired = false;
                 s.dial_only = g.group.idle_timeout == Some(0);
-                s.reload(
-                    leaves.iter().map(|n| {
-                        (
-                            n.id,
-                            same_routes
-                                && unchanged(&n.id)
-                                && n.resolved_chain_hops()
-                                    .is_none_or(|h| h.iter().all(unchanged)),
-                        )
-                    }),
-                    now,
-                );
+                s.reload(members.clone(), now);
+                if s.direct != direct {
+                    s.direct = direct.clone();
+                    s.restart_cold();
+                }
             }
             groups.insert(name.clone(), (shards.clone(), shape));
         }
@@ -274,6 +274,22 @@ impl GroupManager {
             owner: self.score_authority.clone(),
             groups,
             nodes: self.nodes.clone(),
+        }
+    }
+
+    fn score_shards(&self) -> impl Iterator<Item = &Arc<Mutex<Score>>> {
+        self.groups
+            .values()
+            .filter_map(|g| g.score.as_ref())
+            .flatten()
+    }
+    pub fn notify_network_change(&self) {
+        let now = Instant::now();
+        for shard in self.score_shards() {
+            let mut s = shard.lock();
+            if s.current(&self.score_authority) {
+                s.network_changed(now);
+            }
         }
     }
 
@@ -297,12 +313,7 @@ impl GroupManager {
     }
     pub fn score_cache_snapshot(&self) -> ScoreCacheSnapshot {
         let mut c = ScoreCacheSnapshot::default();
-        for s in self
-            .groups
-            .values()
-            .filter_map(|g| g.score.as_ref())
-            .flatten()
-        {
+        for s in self.score_shards() {
             let s = s.lock();
             let (len, evicted) = s.occupancy();
             c.exact_cells += len;

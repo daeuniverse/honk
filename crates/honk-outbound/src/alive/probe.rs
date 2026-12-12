@@ -879,7 +879,8 @@ impl AliveDialerSet {
         }
         if let Some(result) = dns {
             let elapsed = result.ok();
-            both(ProbeDomain::DataUdp, elapsed);
+            // A single HTTPS target without H3 must not close the generic UDP slot.
+            both(ProbeDomain::DataUdp, data.and_then(Result::ok).or(elapsed));
             both(ProbeDomain::DnsUdp, elapsed);
             elapsed.is_some()
         } else if let Some(result) = data {

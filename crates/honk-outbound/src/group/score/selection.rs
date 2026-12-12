@@ -69,6 +69,30 @@ impl Default for ScoreSelectionRules<'_, '_> {
 }
 
 impl<'g> ScoreSelectionRules<'_, 'g> {
+    // Both the root fallback and a nested final must preview the same ordinary IPv4 path.
+    fn v4_preflight(
+        mut self,
+        ctx: &ScoreSelectionContext,
+        effects: SelectionEffects,
+    ) -> Option<(ScoreSelectionContext, SelectionEffects, Self)> {
+        if ctx.health_family != IpVersion::V6
+            || !(effects.health_fallback()
+                || !self.node_targets_only && self.packet_initial_family.is_some())
+        {
+            return None;
+        }
+        let mut ipv4 = ctx.clone();
+        ipv4.health_family = IpVersion::V4;
+        self.tcp_fallback = TcpFallbackMode::NoFallback;
+        self.children = None;
+        let effects = if effects.prepares_score() {
+            SelectionEffects::Preview
+        } else {
+            effects.peek()
+        };
+        Some((ipv4, effects, self))
+    }
+
     // A failed parent lends its original candidate buffer; a successful pick keeps no replay state.
     fn save_children(self, parents: &[&'g str], group: &'g str, mut rows: Vec<Candidate<'g>>) {
         if self.tcp_fallback == TcpFallbackMode::Standard
@@ -95,7 +119,7 @@ impl<'g> ScoreSelectionRules<'_, 'g> {
     }
 }
 
-impl super::GroupManager {
+impl GroupManager {
     /// Connectivity admission for exit routes and UDP-capable configured chains.
     /// Preview avoids Score membership changes, counters and trial reservations.
     pub fn routed_group_available(
@@ -122,7 +146,7 @@ impl super::GroupManager {
                 &context,
                 (&mut Vec::new(), None),
                 0,
-                super::SelectionEffects::Preview,
+                SelectionEffects::Preview,
                 ScoreSelectionRules {
                     selector: selector.as_deref(),
                     routes: entry.routes,
@@ -195,33 +219,28 @@ impl super::GroupManager {
                 packet_initial_family: node_targets_only.then_some(context.health_family),
                 ..Default::default()
             };
-            let plan = self.selection_plan_for_target_with_effects(
-                group_name,
-                context,
-                if speculative {
-                    SelectionEffects::PreviewWithHealthFallback
-                } else {
-                    SelectionEffects::ApplyWithHealthFallback
-                },
-                original,
-                (rules, trace.as_deref_mut()),
-            );
+            let mut select = |ctx, effects| {
+                self.selection_plan_for_target_with_effects(
+                    group_name,
+                    ctx,
+                    effects,
+                    original,
+                    (rules, trace.as_deref_mut()),
+                )
+            };
+            use SelectionEffects::*;
+            let effects = if speculative {
+                PreviewWithHealthFallback
+            } else {
+                ApplyWithHealthFallback
+            };
+            let plan = select(context, effects);
             if !plan.entries.is_empty() || context.health_family != IpVersion::V6 {
                 return plan;
             }
             let mut fallback = context.clone();
             fallback.health_family = IpVersion::V4;
-            self.selection_plan_for_target_with_effects(
-                group_name,
-                &fallback,
-                if speculative {
-                    SelectionEffects::Preview
-                } else {
-                    SelectionEffects::Apply
-                },
-                original,
-                (rules, trace),
-            )
+            select(&fallback, if speculative { Preview } else { Apply })
         })
     }
 
@@ -237,31 +256,31 @@ impl super::GroupManager {
                 if let Some(t) = trace.as_deref_mut() {
                     t.captured.truncated = true;
                 };
-                return super::ScoreSelectionPlan {
-                    mode: super::SelectionPlanMode::Authoritative,
+                return ScoreSelectionPlan {
+                    mode: SelectionPlanMode::Authoritative,
                     health_family: context.health_family,
                     entries: Vec::new(),
                     observation: None,
                 };
             };
             let group = &entry.group;
-            let pinned = group.policy == honk_config::group::GroupPolicy::URLTest
+            let pinned = group.policy == GroupPolicy::URLTest
                 && self
                     .plan_selector_member(group, context.network, selector)
                     .is_some();
-            if group.policy != honk_config::group::GroupPolicy::URLTest || pinned {
+            if group.policy != GroupPolicy::URLTest || pinned {
                 return GroupTrace::decision(
                     trace.as_deref_mut(),
                     group,
                     context.health_family,
-                    super::SelectionEffects::Peek,
+                    SelectionEffects::Peek,
                     |trace| {
                         if let Some(d) = trace.and_then(GroupTrace::row) {
                             d.reason = if pinned { "pinned" } else { "not_urltest" };
                         };
                         self.score_selection_plan(
                             Vec::new(),
-                            super::SelectionPlanMode::Authoritative,
+                            SelectionPlanMode::Authoritative,
                             context,
                             original,
                             entry.routes,
@@ -273,7 +292,7 @@ impl super::GroupManager {
                 trace,
                 group,
                 context.health_family,
-                super::SelectionEffects::Peek,
+                SelectionEffects::Peek,
                 |mut trace| {
                     let mut visited = Vec::new();
                     let (mut candidates, _) = self.flatten_candidates_for_target(
@@ -281,7 +300,7 @@ impl super::GroupManager {
                         context,
                         (&mut visited, trace.as_deref_mut()),
                         0,
-                        super::SelectionEffects::Peek,
+                        SelectionEffects::Peek,
                         ScoreSelectionRules {
                             routes: entry.routes,
                             selector,
@@ -345,7 +364,7 @@ impl super::GroupManager {
                         .take(limit);
                     self.score_selection_plan_from_targets(
                         targets,
-                        super::SelectionPlanMode::Authoritative,
+                        SelectionPlanMode::Authoritative,
                         context,
                         original,
                     )
@@ -363,7 +382,7 @@ impl super::GroupManager {
         failed_node: Uuid,
         final_owners: &[String],
         original: &ScoreRoute,
-    ) -> super::ScoreSelectionPlan<'_> {
+    ) -> ScoreSelectionPlan<'_> {
         self.score_retry_dial_plan(group_name, context, failed_node, final_owners, original)
             .0
     }
@@ -385,7 +404,7 @@ impl super::GroupManager {
             let mut plan = self.selection_plan_for_target_with_effects(
                 group_name,
                 context,
-                super::SelectionEffects::Apply,
+                SelectionEffects::Apply,
                 Some(original),
                 (
                     ScoreSelectionRules {
@@ -403,40 +422,31 @@ impl super::GroupManager {
 
     pub(super) fn score_selection_plan<'a>(
         &'a self,
-        candidates: Vec<super::Candidate<'a>>,
-        mode: super::SelectionPlanMode,
+        candidates: Vec<Candidate<'a>>,
+        mode: SelectionPlanMode,
         context: &ScoreSelectionContext,
         original: Option<&ScoreRoute>,
         routes: bool,
-    ) -> super::ScoreSelectionPlan<'a> {
-        if routes {
-            let targets = candidates.into_iter().filter_map(|candidate| {
-                let target = self.routed_chain(&candidate, context.network)?;
-                Some((candidate, target))
-            });
-            self.score_selection_plan_from_targets(targets, mode, context, original)
-        } else {
-            debug_assert!(
-                candidates
-                    .iter()
-                    .all(|candidate| self.dials_its_leaf(candidate, context.network)),
-                "a candidate under a root without routes does not dial its leaf"
-            );
-            let targets = candidates.into_iter().map(|candidate| {
-                let target = Target::node(candidate.node);
-                (candidate, target)
-            });
-            self.score_selection_plan_from_targets(targets, mode, context, original)
-        }
+    ) -> ScoreSelectionPlan<'a> {
+        let targets = candidates.into_iter().filter_map(|candidate| {
+            let target = if routes {
+                self.routed_chain(&candidate, context.network)?
+            } else {
+                debug_assert!(self.dials_its_leaf(&candidate, context.network));
+                Target::node(candidate.node)
+            };
+            Some((candidate, target))
+        });
+        self.score_selection_plan_from_targets(targets, mode, context, original)
     }
 
     fn score_selection_plan_from_targets<'a>(
         &'a self,
-        targets: impl Iterator<Item = (super::Candidate<'a>, Target<'a>)>,
-        mode: super::SelectionPlanMode,
+        targets: impl Iterator<Item = (Candidate<'a>, Target<'a>)>,
+        mode: SelectionPlanMode,
         context: &ScoreSelectionContext,
         original: Option<&ScoreRoute>,
-    ) -> super::ScoreSelectionPlan<'a> {
+    ) -> ScoreSelectionPlan<'a> {
         let mut origin = original.map(ScoreRoute::original_id);
         // Filtered plans have no exact size, but their candidate count bounds the allocation.
         let mut entries = Vec::with_capacity(targets.size_hint().1.unwrap_or_default());
@@ -452,7 +462,7 @@ impl super::GroupManager {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-            super::ScoreSelectionEntry {
+            ScoreSelectionEntry {
                 node: target.node,
                 collapse: target.collapse(candidate.node, candidate.exit_on_path),
                 route: target.route,
@@ -465,7 +475,7 @@ impl super::GroupManager {
                     .collect(),
             }
         }));
-        super::ScoreSelectionPlan {
+        ScoreSelectionPlan {
             mode,
             health_family: context.health_family,
             observation: None,
@@ -479,12 +489,12 @@ impl super::GroupManager {
         &self,
         group_name: &str,
         context: &ScoreSelectionContext,
-    ) -> super::ScoreSelectionPlan<'_> {
+    ) -> ScoreSelectionPlan<'_> {
         self.capture_dial_plan(group_name, context, |selector, trace| {
             self.selection_plan_for_target_with_effects(
                 group_name,
                 context,
-                super::SelectionEffects::Apply,
+                SelectionEffects::Apply,
                 None,
                 (
                     ScoreSelectionRules {
@@ -502,17 +512,17 @@ impl super::GroupManager {
         &'g self,
         group_name: &str,
         context: &ScoreSelectionContext,
-        effects: super::SelectionEffects,
+        effects: SelectionEffects,
         original: Option<&ScoreRoute>,
         (rules, mut trace): (ScoreSelectionRules<'_, 'g>, Option<&mut GroupTrace>),
-    ) -> super::ScoreSelectionPlan<'g> {
+    ) -> ScoreSelectionPlan<'g> {
         let Some(entry) = self.groups.get(group_name) else {
             if let Some(t) = trace.as_deref_mut() {
                 t.captured.truncated = true;
             };
             return self.score_selection_plan(
                 Vec::new(),
-                super::SelectionPlanMode::Authoritative,
+                SelectionPlanMode::Authoritative,
                 context,
                 original,
                 false,
@@ -539,13 +549,13 @@ impl super::GroupManager {
 
     pub(in crate::group) fn selection_candidates_for_target<'a>(
         &'a self,
-        group: &'a honk_config::group::Group,
+        group: &'a Group,
         context: &ScoreSelectionContext,
         (visited, trace): (&mut Vec<&'a str>, Option<&mut GroupTrace>),
         depth: usize,
-        effects: super::SelectionEffects,
+        effects: SelectionEffects,
         rules: ScoreSelectionRules<'_, 'a>,
-    ) -> (super::SelectionPlanMode, Vec<super::Candidate<'a>>) {
+    ) -> (SelectionPlanMode, Vec<Candidate<'a>>) {
         self.selection_candidates_for_entry(
             group,
             None,
@@ -560,14 +570,14 @@ impl super::GroupManager {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::group) fn selection_candidates_for_entry<'a>(
         &'a self,
-        group: &'a honk_config::group::Group,
+        group: &'a Group,
         idle_activity: Option<&'a std::sync::OnceLock<Arc<crate::alive::IdleActivitySlot>>>,
         context: &ScoreSelectionContext,
         (visited, mut trace): (&mut Vec<&'a str>, Option<&mut GroupTrace>),
         depth: usize,
-        effects: super::SelectionEffects,
+        effects: SelectionEffects,
         rules: ScoreSelectionRules<'_, 'a>,
-    ) -> (super::SelectionPlanMode, Vec<super::Candidate<'a>>) {
+    ) -> (SelectionPlanMode, Vec<Candidate<'a>>) {
         if depth != 0
             || context.network != SelectionNetwork::Tcp
             || rules.excluded.is_some()
@@ -599,37 +609,20 @@ impl super::GroupManager {
         if !first.1.is_empty() {
             return first;
         }
-        if context.health_family == IpVersion::V6
-            && (effects.health_fallback()
-                || (!rules.node_targets_only && rules.packet_initial_family.is_some()))
-        {
-            let ipv4 = ScoreSelectionContext {
-                health_family: IpVersion::V4,
-                ..context.clone()
-            };
-            let preflight = if effects.prepares_score() {
-                super::SelectionEffects::Preview
-            } else {
-                effects.peek()
-            };
-            if !self
+        if let Some((ipv4, preflight, view)) = rules.v4_preflight(context, effects)
+            && !self
                 .selection_candidates_once(
                     (group, idle_activity),
                     &ipv4,
                     (visited, None),
                     depth,
                     preflight,
-                    ScoreSelectionRules {
-                        tcp_fallback: TcpFallbackMode::NoFallback,
-                        children: None,
-                        ..rules
-                    },
+                    view,
                 )
                 .1
                 .is_empty()
-            {
-                return first;
-            }
+        {
+            return first;
         }
         if let (Some(t), Some(cp)) = (trace.as_deref_mut(), cp) {
             let mut saved = children.borrow_mut();
@@ -652,21 +645,21 @@ impl super::GroupManager {
     fn selection_candidates_once<'a>(
         &'a self,
         (group, idle_activity): (
-            &'a honk_config::group::Group,
+            &'a Group,
             Option<&'a std::sync::OnceLock<Arc<crate::alive::IdleActivitySlot>>>,
         ),
         context: &ScoreSelectionContext,
         (visited, trace): (&mut Vec<&'a str>, Option<&mut GroupTrace>),
         depth: usize,
-        effects: super::SelectionEffects,
+        effects: SelectionEffects,
         rules: ScoreSelectionRules<'_, 'a>,
-    ) -> (super::SelectionPlanMode, Vec<super::Candidate<'a>>) {
+    ) -> (SelectionPlanMode, Vec<Candidate<'a>>) {
         GroupTrace::decision(trace, group, context.health_family, effects, |mut trace| {
-            if depth >= super::MAX_GROUP_DEPTH || visited.contains(&group.name.as_str()) {
+            if depth >= MAX_GROUP_DEPTH || visited.contains(&group.name.as_str()) {
                 if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
                     d.reason = "resolution_limit";
                 };
-                return (super::SelectionPlanMode::Authoritative, Vec::new());
+                return (SelectionPlanMode::Authoritative, Vec::new());
             }
             // Offering none when no route through the exit can carry UDP,
             // before any policy runs, lets a parent pick a UDP-capable sibling.
@@ -677,7 +670,7 @@ impl super::GroupManager {
                 if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
                     d.reason = "exit_without_udp";
                 };
-                return (super::SelectionPlanMode::Authoritative, Vec::new());
+                return (SelectionPlanMode::Authoritative, Vec::new());
             }
             let (mut mode, mut candidates, mut ordinary) = self.normal_candidates_for_target(
                 group,
@@ -696,20 +689,8 @@ impl super::GroupManager {
                 })
             {
                 ordinary = false;
-                // A business IPv6 target may use an IPv4 proxy. Defer this final
-                // until the outer health-family retry has tried that ordinary path.
-                if (effects.health_fallback()
-                    || (!rules.node_targets_only && rules.packet_initial_family.is_some()))
-                    && context.health_family == IpVersion::V6
-                {
-                    let mut ipv4 = context.clone();
-                    ipv4.health_family = IpVersion::V4;
-                    let preflight = if effects.prepares_score() {
-                        super::SelectionEffects::Preview
-                    } else {
-                        effects.peek()
-                    };
-                    if !GroupTrace::decision(
+                if let Some((ipv4, preflight, view)) = rules.v4_preflight(context, effects)
+                    && !GroupTrace::decision(
                         trace.as_deref_mut(),
                         group,
                         ipv4.health_family,
@@ -722,22 +703,17 @@ impl super::GroupManager {
                                 (visited, trace),
                                 depth,
                                 preflight,
-                                ScoreSelectionRules {
-                                    tcp_fallback: TcpFallbackMode::NoFallback,
-                                    children: None,
-                                    ..rules
-                                },
+                                view,
                             )
                         },
                     )
                     .1
                     .is_empty()
-                    {
-                        if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
-                            d.reason = "health_family_fallback";
-                        };
-                        return (mode, candidates);
+                {
+                    if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
+                        d.reason = "health_family_fallback";
                     }
+                    return (mode, candidates);
                 }
                 match member {
                     GroupMember::Node(node) => {
@@ -766,16 +742,8 @@ impl super::GroupManager {
                             t.member(member, Some(node), Some(eligible), "final_eligibility");
                         };
                         if eligible {
-                            mode = super::SelectionPlanMode::Authoritative;
-                            candidates.push(super::Candidate {
-                                trace_row: None,
-                                child_trace: Default::default(),
-                                via: None,
-                                node,
-                                attribution: Vec::new(),
-
-                                selection_chain: vec![node.name.as_str()],
-                                exit_on_path: false,
+                            mode = SelectionPlanMode::Authoritative;
+                            candidates.push(Candidate {
                                 final_owners: if context.network == SelectionNetwork::Udp
                                     && (node.chain_hops().is_some() || rules.routes)
                                 {
@@ -783,6 +751,7 @@ impl super::GroupManager {
                                 } else {
                                     Vec::new()
                                 },
+                                ..Candidate::direct(node)
                             });
                         }
                     }
@@ -835,7 +804,7 @@ impl super::GroupManager {
                             )
                     });
                 }
-                if mode == super::SelectionPlanMode::ColdUrlTest && !candidates.is_empty() {
+                if mode == SelectionPlanMode::ColdUrlTest && !candidates.is_empty() {
                     if let Some(t) = trace.as_deref_mut() {
                         if let Some(d) = t.row() {
                             d.reason = "final_candidates_pending";
@@ -856,7 +825,7 @@ impl super::GroupManager {
                 }
             }
             for candidate in &mut candidates {
-                if !ordinary && group.policy == honk_config::group::GroupPolicy::Score {
+                if !ordinary && group.policy == GroupPolicy::Score {
                     candidate
                         .attribution
                         .insert(0, (group.name.as_str(), PoolBinding::Exempt, false));
@@ -871,14 +840,14 @@ impl super::GroupManager {
     #[allow(clippy::too_many_arguments)]
     fn normal_candidates_for_target<'a>(
         &'a self,
-        group: &'a honk_config::group::Group,
+        group: &'a Group,
         idle_activity: Option<&'a std::sync::OnceLock<Arc<crate::alive::IdleActivitySlot>>>,
         context: &ScoreSelectionContext,
         (visited, mut trace): (&mut Vec<&'a str>, Option<&mut GroupTrace>),
         depth: usize,
-        effects: super::SelectionEffects,
+        effects: SelectionEffects,
         rules: ScoreSelectionRules<'_, 'a>,
-    ) -> (super::SelectionPlanMode, Vec<super::Candidate<'a>>, bool) {
+    ) -> (SelectionPlanMode, Vec<Candidate<'a>>, bool) {
         let selected_member = self.plan_selector_member(group, context.network, rules.selector);
         if let Some(member) = selected_member
             && let Some(t) = trace.as_deref_mut()
@@ -887,18 +856,18 @@ impl super::GroupManager {
         };
         // A pinned automatic group chooses exactly like a Selector.
         let policy = if selected_member.is_some() {
-            honk_config::group::GroupPolicy::Selector
+            GroupPolicy::Selector
         } else {
             group.policy
         };
         if effects.applies()
             && rules.tcp_fallback != TcpFallbackMode::TrippedFallback
-            && policy != honk_config::group::GroupPolicy::Selector
+            && policy != GroupPolicy::Selector
         {
             self.mark_used(&group.name, idle_activity);
         }
-        let ordinary_score = policy == honk_config::group::GroupPolicy::Score;
-        let (mut candidates, withdrawn) = if policy == honk_config::group::GroupPolicy::Selector
+        let ordinary_score = policy == GroupPolicy::Score;
+        let (mut candidates, withdrawn) = if policy == GroupPolicy::Selector
             && let Some(GroupMember::Group(subgroup)) = selected_member
         {
             // Apply must reach the chosen child even when its committed readonly view is empty.
@@ -944,9 +913,9 @@ impl super::GroupManager {
         };
         let before_filter = (!rules.node_targets_only
             && effects.prepares_score()
-            && group.policy == honk_config::group::GroupPolicy::Score
+            && group.policy == GroupPolicy::Score
             && self.score_authority.0.load(Ordering::Acquire))
-        .then(|| super::unique_candidate_ids(&candidates))
+        .then(|| unique_candidate_ids(&candidates))
         .flatten();
         let len = self.filter_alive_candidates(
             &mut candidates,
@@ -958,7 +927,7 @@ impl super::GroupManager {
         );
         let rows = &candidates[..len];
         let health_filtered =
-            before_filter.and_then(|before| super::removed_unique_candidates(before, rows));
+            before_filter.and_then(|before| removed_unique_candidates(before, rows));
         if effects.applies()
             && rules.tcp_fallback != TcpFallbackMode::TrippedFallback
             && let Some(filtered) = &health_filtered
@@ -1032,14 +1001,12 @@ impl super::GroupManager {
                     Some(candidate)
                 }
             });
-            let mode = if candidate.is_none()
-                && rules.cold_urltest
-                && policy == honk_config::group::GroupPolicy::URLTest
-            {
-                super::SelectionPlanMode::ColdUrlTest
-            } else {
-                super::SelectionPlanMode::Authoritative
-            };
+            let mode =
+                if candidate.is_none() && rules.cold_urltest && policy == GroupPolicy::URLTest {
+                    SelectionPlanMode::ColdUrlTest
+                } else {
+                    SelectionPlanMode::Authoritative
+                };
             if let Some(t) = trace.as_deref_mut() {
                 if let Some(d) = t.row() {
                     d.reason = if candidate.is_some() {
@@ -1066,7 +1033,7 @@ impl super::GroupManager {
             None
         };
         if rules.cold_urltest
-            && policy == honk_config::group::GroupPolicy::URLTest
+            && policy == GroupPolicy::URLTest
             && affinity.is_none()
             && !rows.iter().any(|candidate| {
                 self.node_latency(
@@ -1085,7 +1052,7 @@ impl super::GroupManager {
             };
             candidates.truncate(len);
             return (
-                super::SelectionPlanMode::ColdUrlTest,
+                SelectionPlanMode::ColdUrlTest,
                 self.order_by_latency(
                     candidates,
                     context.network,
@@ -1101,13 +1068,13 @@ impl super::GroupManager {
             effects
         };
         let candidate = match policy {
-            honk_config::group::GroupPolicy::Selector => {
+            GroupPolicy::Selector => {
                 if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
                     d.reason = "selector_choice";
                 };
                 selected_member.and_then(|member| Self::pick_selector(rows, member))
             }
-            honk_config::group::GroupPolicy::URLTest => Some(self.pick_urltest(
+            GroupPolicy::URLTest => Some(self.pick_urltest(
                 rows,
                 group,
                 context.network,
@@ -1115,7 +1082,7 @@ impl super::GroupManager {
                 affinity,
                 (pin_effects, trace.as_deref_mut()),
             )),
-            honk_config::group::GroupPolicy::LoadBalance => {
+            GroupPolicy::LoadBalance => {
                 let index = self.pick_load_balance(
                     rows,
                     group,
@@ -1124,7 +1091,7 @@ impl super::GroupManager {
                 );
                 Some(candidates.swap_remove(index))
             }
-            honk_config::group::GroupPolicy::Fallback => {
+            GroupPolicy::Fallback => {
                 let index = self.pick_fallback(
                     rows,
                     group,
@@ -1245,19 +1212,11 @@ impl super::GroupManager {
         };
         if candidate.is_none() {
             rules.save_children(visited, &group.name, candidates);
-            return (
-                super::SelectionPlanMode::Authoritative,
-                Vec::new(),
-                ordinary_score,
-            );
+            return (SelectionPlanMode::Authoritative, Vec::new(), ordinary_score);
         }
         candidates.clear();
         candidates.extend(candidate);
-        (
-            super::SelectionPlanMode::Authoritative,
-            candidates,
-            ordinary_score,
-        )
+        (SelectionPlanMode::Authoritative, candidates, ordinary_score)
     }
 
     fn preferred_v4_data_available<'a>(
@@ -1330,12 +1289,12 @@ impl super::GroupManager {
 
     fn packet_score_bootstrap<'a>(
         &'a self,
-        group: &'a honk_config::group::Group,
+        group: &'a Group,
         context: &ScoreSelectionContext,
         (visited, mut trace): (&mut Vec<&'a str>, Option<&mut GroupTrace>),
         depth: usize,
         rules: ScoreSelectionRules<'_, 'a>,
-    ) -> (ScoreSelectionContext, Vec<super::Candidate<'a>>) {
+    ) -> (ScoreSelectionContext, Vec<Candidate<'a>>) {
         let mut ordinary = context.clone();
         ordinary.probe_domain = ProbeDomain::DataUdp;
         ordinary.health_family = rules.packet_initial_family.unwrap_or(context.health_family);
@@ -1348,14 +1307,14 @@ impl super::GroupManager {
                 trace.as_deref_mut(),
                 group,
                 context.health_family,
-                super::SelectionEffects::Preview,
+                SelectionEffects::Preview,
                 |mut trace| {
                     let (mut candidates, _) = self.flatten_candidates_for_target(
                         group,
                         context,
                         (visited, trace.as_deref_mut()),
                         depth,
-                        super::SelectionEffects::Preview,
+                        SelectionEffects::Preview,
                         rules,
                     );
                     let len = self.filter_alive_candidates(
@@ -1381,19 +1340,19 @@ impl super::GroupManager {
 
     fn last_resort_candidate_for_target<'a>(
         &'a self,
-        group: &'a honk_config::group::Group,
+        group: &'a Group,
         context: &ScoreSelectionContext,
         (visited, mut trace): (&mut Vec<&'a str>, Option<&mut GroupTrace>),
         depth: usize,
-        effects: super::SelectionEffects,
+        effects: SelectionEffects,
         rules: ScoreSelectionRules<'_, 'a>,
-    ) -> Option<super::Candidate<'a>> {
-        if depth >= super::MAX_GROUP_DEPTH || visited.contains(&group.name.as_str()) {
+    ) -> Option<Candidate<'a>> {
+        if depth >= MAX_GROUP_DEPTH || visited.contains(&group.name.as_str()) {
             return None;
         }
         let selected_member =
             match self.plan_selector_member(group, context.network, rules.selector) {
-                None if group.policy == honk_config::group::GroupPolicy::Selector => return None,
+                None if group.policy == GroupPolicy::Selector => return None,
                 selected_member => selected_member,
             };
         let node =
@@ -1403,17 +1362,7 @@ impl super::GroupManager {
                 |member| matches!(member, GroupMember::Node(selected) if selected.id == node.id),
             )
         {
-            return Some(super::Candidate {
-                trace_row: None,
-                child_trace: Default::default(),
-                via: None,
-                node,
-                attribution: Vec::new(),
-
-                selection_chain: vec![node.name.as_str()],
-                exit_on_path: false,
-                final_owners: Vec::new(),
-            });
+            return Some(Candidate::direct(node));
         }
 
         visited.push(group.name.as_str());
@@ -1449,13 +1398,13 @@ impl super::GroupManager {
 
     pub(in crate::group) fn pick_candidate_for_target<'a>(
         &'a self,
-        group: &'a honk_config::group::Group,
+        group: &'a Group,
         context: &ScoreSelectionContext,
         (visited, trace): (&mut Vec<&'a str>, Option<&mut GroupTrace>),
         depth: usize,
-        effects: super::SelectionEffects,
+        effects: SelectionEffects,
         rules: ScoreSelectionRules<'_, 'a>,
-    ) -> Option<super::Candidate<'a>> {
+    ) -> Option<Candidate<'a>> {
         self.pick_candidate_for_entry(
             (group, &group.name),
             None,
@@ -1470,14 +1419,14 @@ impl super::GroupManager {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::group) fn pick_candidate_for_entry<'a>(
         &'a self,
-        (group, edge): (&'a honk_config::group::Group, &'a str),
+        (group, edge): (&'a Group, &'a str),
         idle_activity: Option<&'a std::sync::OnceLock<Arc<crate::alive::IdleActivitySlot>>>,
         context: &ScoreSelectionContext,
         (visited, mut trace): (&mut Vec<&'a str>, Option<&mut GroupTrace>),
         depth: usize,
-        effects: super::SelectionEffects,
+        effects: SelectionEffects,
         rules: ScoreSelectionRules<'_, 'a>,
-    ) -> Option<super::Candidate<'a>> {
+    ) -> Option<Candidate<'a>> {
         if rules.tcp_fallback == TcpFallbackMode::TrippedFallback
             && let Some(cache) = rules.children
         {
@@ -1544,21 +1493,21 @@ impl super::GroupManager {
 
     pub(in crate::group) fn flatten_candidates_for_target<'a>(
         &'a self,
-        group: &'a honk_config::group::Group,
+        group: &'a Group,
         context: &ScoreSelectionContext,
         (visited, mut trace): (&mut Vec<&'a str>, Option<&mut GroupTrace>),
         depth: usize,
-        effects: super::SelectionEffects,
+        effects: SelectionEffects,
         rules: ScoreSelectionRules<'_, 'a>,
-    ) -> (Vec<super::Candidate<'a>>, Vec<&'a str>) {
-        if depth >= super::MAX_GROUP_DEPTH || visited.contains(&group.name.as_str()) {
+    ) -> (Vec<Candidate<'a>>, Vec<&'a str>) {
+        if depth >= MAX_GROUP_DEPTH || visited.contains(&group.name.as_str()) {
             return (Vec::new(), Vec::new());
         }
         visited.push(group.name.as_str());
         // Only the serving Selector or pinned member may advance nested policy
         // state.
         let sub_effects = if effects.applies()
-            && (group.policy == honk_config::group::GroupPolicy::Selector
+            && (group.policy == GroupPolicy::Selector
                 || self
                     .plan_selector_member(group, context.network, rules.selector)
                     .is_some())
@@ -1593,17 +1542,7 @@ impl super::GroupManager {
                 }
                 Some(node)
             })
-            .map(|node| super::Candidate {
-                trace_row: None,
-                child_trace: Default::default(),
-                via: None,
-                node,
-                attribution: Vec::new(),
-
-                selection_chain: vec![node.name.as_str()],
-                exit_on_path: false,
-                final_owners: Vec::new(),
-            })
+            .map(Candidate::direct)
             .collect();
         let mut withdrawn = Vec::new();
         for tag in &group.groups {
@@ -1636,7 +1575,7 @@ impl super::GroupManager {
                 };
                 if !rules.node_targets_only
                     && effects.prepares_score()
-                    && group.policy == honk_config::group::GroupPolicy::Score
+                    && group.policy == GroupPolicy::Score
                     && rules.excluded.is_none()
                 {
                     // A full child resolution is authoritative; a retry-only absence is not.
@@ -1665,7 +1604,7 @@ impl super::GroupManager {
     ) -> Option<(String, ScoreVerificationSnapshot)> {
         let entry = self.groups.get(group_name)?;
         let group = &entry.group;
-        if group.policy != honk_config::group::GroupPolicy::Score {
+        if group.policy != GroupPolicy::Score {
             return None;
         }
         let context = Self::aggregate_score_context(network);
@@ -1674,7 +1613,7 @@ impl super::GroupManager {
             &context,
             (&mut Vec::new(), None),
             0,
-            super::SelectionEffects::Peek,
+            SelectionEffects::Peek,
             ScoreSelectionRules {
                 routes: entry.routes,
                 ..Default::default()
@@ -1717,7 +1656,7 @@ impl super::GroupManager {
         } else {
             std::borrow::Cow::Borrowed(s.hot.as_slice())
         };
-        let (hot, len) = Score::request_keys(&pool, &candidates);
+        let (hot, len) = s.request_keys(&pool, &candidates, &context, now);
         let (id, used) = s.rank_with_preferred(&hot[..len], &context, now, preferred);
         let selected = if let Some(pin) = udp_pin {
             candidates
@@ -1862,7 +1801,7 @@ impl super::GroupManager {
             &context,
             (&mut visited, None),
             0,
-            super::SelectionEffects::Peek,
+            SelectionEffects::Peek,
             ScoreSelectionRules {
                 routes: entry.routes,
                 ..Default::default()

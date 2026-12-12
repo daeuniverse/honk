@@ -277,9 +277,7 @@ impl CoreFlowMeter {
         }
     }
     pub(crate) fn discard(&self) {
-        if let Some(s) = &self.score {
-            s.lock().flow.take();
-        }
+        self.finish(ScoreOutcome::Shutdown);
     }
 }
 impl Progress {
@@ -511,6 +509,46 @@ mod tests {
         let meter = CoreFlowMeter::admit(&route).unwrap();
         meter.setup_succeeded();
         meter
+    }
+
+    #[test]
+    fn discard_and_shutdown_release_shared_half_open_meter_without_penalty() {
+        let (manager, [id, _], ctx) = score_pair();
+        let route = || {
+            manager
+                .score_route_for_group("test", id, ctx.clone())
+                .unwrap()
+        };
+        let old = Instant::now() - Duration::from_secs(301);
+        for _ in 0..3 {
+            route()
+                .admit(old)
+                .unwrap()
+                .finish(ScoreOutcome::NodeFailure, false, false, old);
+        }
+        for _ in 0..3 {
+            let meter = CoreFlowMeter::admit(&route()).unwrap();
+            let other = meter.clone();
+            meter.discard();
+            other.finish(ScoreOutcome::NodeFailure);
+        }
+        for _ in 0..2 {
+            route().admit(Instant::now()).unwrap().finish(
+                ScoreOutcome::Success,
+                true,
+                true,
+                Instant::now(),
+            );
+        }
+        assert_eq!(
+            manager
+                .score_runtime_telemetry("test", Instant::now())
+                .member(id)
+                .1
+                .unwrap()
+                .fail_streak,
+            0
+        );
     }
 
     #[test]

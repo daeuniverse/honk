@@ -682,29 +682,36 @@ fn udp_recovery_uses_one_real_result_per_wave() {
     let dns = "192.0.2.1:53".parse().unwrap();
     let data = "[2001:db8::1]:443".parse().unwrap();
     for replies in [
-        vec![(true, false), (true, false)],
-        vec![(false, true), (false, true)],
-        vec![(true, true), (true, true)],
-        vec![(false, true), (true, true)],
-        vec![(false, true), (true, false), (true, false)],
+        [(true, None), (true, None)],
+        [(false, Some(true)), (false, Some(true))],
+        [(true, Some(true)), (true, Some(true))],
+        [(false, Some(true)), (true, Some(true))],
+        [(false, Some(true)), (true, Some(false))],
+        [(true, None), (true, Some(true))],
     ] {
-        let mut s = Sim::new(1, SelectionNetwork::Udp);
+        let mut s = Sim::new(1, Udp);
         let id = s.nodes[0].id;
         s.trip(id);
-        s.at(300, |s| s.sweep(false, |_, _| {})); // Missing data neither extends backoff nor earns a success.
-        let end = replies.len();
+        s.now += Duration::from_secs(300);
+        s.sweep(false, |_, _| {});
         for (i, (dns_ok, data_ok)) in replies.into_iter().enumerate() {
-            s.at(302 + 2 * i as u64, move |s| {
-                assert_eq!(s.pick(), None);
-                s.sweep(false, |s, w| {
-                    assert!(w.recovering(id));
-                    s.measured(w, id, ProbeDomain::DataUdp, data, data_ok.then_some(5));
-                    s.measured(w, id, ProbeDomain::DnsUdp, dns, dns_ok.then_some(3));
-                });
-                assert_eq!(s.pick(), (i + 1 == end).then_some(id));
+            let opened = s.now;
+            s.sweep(false, |s, w| {
+                assert!(w.recovering(id));
+                if let Some(ok) = data_ok {
+                    s.measured(w, id, ProbeDomain::DataUdp, data, ok.then_some(5));
+                }
+                s.measured(w, id, ProbeDomain::DnsUdp, dns, dns_ok.then_some(3));
             });
+            if data_ok == Some(false) {
+                assert_eq!(
+                    s.shard().recovery_order(id),
+                    (3, Some(opened + Duration::from_secs(600)))
+                );
+            }
+            let recovered = i == 1 && data_ok != Some(false) && replies[0].1 == data_ok;
+            assert_eq!(s.pick(), recovered.then_some(id));
         }
-        s.run();
     }
 }
 
@@ -2195,4 +2202,337 @@ fn carrier_skips_old_authority_and_non_current_samples() {
     gm.observe_transport_quality();
     assert!(!notified(&alive));
     assert_eq!(gm.score_reason_snapshot()[0].tcp.carrier_pressure, 0);
+}
+
+#[test]
+fn superseded_half_open_cannot_settle_after_replacement_releases() {
+    for next in [ScoreOutcome::Success, ScoreOutcome::Cancelled] {
+        for stale in [ScoreOutcome::Success, ScoreOutcome::NodeFailure] {
+            let mut s = Sim::new(2, Tcp);
+            let id = s.pick().unwrap();
+            s.trip(id);
+            s.now += Duration::from_secs(300);
+            let old = s.flow(id);
+            s.now += Duration::from_secs(61);
+            s.flow(id).finish(next, true, true, s.now);
+            let before = s.shard().recovery_order(id);
+            old.finish(stale, true, true, s.now);
+            assert_eq!(
+                s.shard().recovery_order(id),
+                before,
+                "superseded recovery credit"
+            );
+            s.flow(id).finish(ScoreOutcome::Success, true, true, s.now);
+            assert_eq!(
+                s.shard().members[&id].closed(),
+                next == ScoreOutcome::Success
+            );
+        }
+    }
+}
+
+#[test]
+fn half_open_inconclusive_exits_throttle_without_business_faults() {
+    use ScoreOutcome::*;
+    for outcome in [Cancelled, TargetFailure, Success, Rejected, RouteFailure] {
+        let mut s = Sim::new(2, Tcp);
+        let id = s.pick().unwrap();
+        s.trip(id);
+        s.now += Duration::from_secs(300);
+        for _ in 0..3 {
+            s.flow(id).finish(Shutdown, true, false, s.now);
+        }
+        s.flow(id).finish(outcome, true, false, s.now);
+        drop(s.flow(id));
+        assert_eq!(s.pick(), Some(id));
+        s.flow(id).finish(outcome, true, false, s.now);
+        assert_eq!(
+            s.shard().recovery_order(id),
+            (3, Some(s.now + Duration::from_secs(600))),
+            "third inconclusive exit"
+        );
+        assert_ne!(s.pick(), Some(id));
+        assert_eq!(s.shard().occupancy(), (0, 0));
+    }
+    for outcome in [Timeout, Io(io::ErrorKind::ConnectionReset), Other] {
+        let mut s = Sim::new(2, Tcp);
+        let id = s.pick().unwrap();
+        s.trip(id);
+        s.now += Duration::from_secs(300);
+        s.flow(id).finish(outcome, true, false, s.now);
+        assert_eq!(
+            s.shard().recovery_order(id),
+            (3, Some(s.now + Duration::from_secs(600)))
+        );
+        assert_eq!(s.shard().occupancy(), (0, 0));
+    }
+}
+
+#[test]
+fn rejected_child_never_charges_parent_half_open() {
+    let nodes = [node("a")];
+    let id = nodes[0].id;
+    let groups = [
+        group_with_children("g", &[], &["child"]),
+        group("child", &nodes),
+    ];
+    let mut s = Sim::with_graph(nodes.to_vec(), &groups, Tcp, Arc::default());
+    let routes: [_; 3] = std::array::from_fn(|_| {
+        s.manager
+            .selection_plan_for_target("g", &s.ctx)
+            .entries
+            .pop()
+            .unwrap()
+            .feedback
+            .unwrap()
+    });
+    s.trip(id);
+    s.manager
+        .shard("child", Tcp)
+        .unwrap()
+        .lock()
+        .install(Vec::new(), None, s.now);
+    s.now += Duration::from_secs(300);
+    let before = s.shard().recovery_order(id);
+    for route in routes {
+        assert!(route.admit(s.now).is_err());
+        assert!(s.shard().members[&id].due(s.now));
+    }
+    assert_eq!(s.shard().recovery_order(id), before);
+    assert_eq!(s.shard().recovery_starts, 0);
+    s.flow(id).finish(ScoreOutcome::Success, true, true, s.now);
+}
+
+#[test]
+fn pool_replaces_only_actual_udp_vacancies_with_distinct_candidates() {
+    for net in [Tcp, Udp] {
+        let s = Sim::new(50, net);
+        let hot: Vec<_> = s.shard().hot.iter().map(|h| h.node).collect();
+        let k = hot.len();
+        for id in &hot {
+            s.trip(*id);
+        }
+        let plan = s.manager.selection_plan_for_target("g", &s.ctx);
+        let id = plan.entries[0].node.id;
+        assert_eq!(hot.contains(&id), net == Tcp);
+        assert_eq!(s.shard().hot.len(), k);
+        assert_eq!(
+            s.shard().evictions_since_success,
+            if net == Udp { k } else { 0 }
+        );
+        if net == Udp {
+            for index in k..2 * k {
+                s.trip(s.nodes[index].id);
+            }
+            let _ = s.manager.selection_plan_for_target("g", &s.ctx);
+            let shard = s.shard();
+            assert_eq!(shard.evictions_since_success, k + 2);
+            assert_eq!(
+                shard
+                    .hot
+                    .iter()
+                    .filter(|h| shard.members[&h.node].closed())
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
+#[test]
+fn one_direct_success_rescues_empty_hot_even_during_blackout() {
+    for net in [Tcp, Udp] {
+        let mut s = Sim::new(50, net);
+        let hot: Vec<_> = s.shard().hot.iter().map(|h| h.node).collect();
+        let k = hot.len();
+        for id in hot {
+            s.trip(id);
+        }
+        let cold = s.nodes[k].id;
+        let dead = s.nodes[k + 1].id;
+        let cap = k + 2;
+        s.shard().evictions_since_success = cap;
+        s.shard().cold_at = Some(s.now);
+        s.shard().cold_init_remaining = 0;
+        let addr = "192.0.2.1:443".parse().unwrap();
+        s.sweep(true, |s, w| {
+            s.measured(w, cold, s.ctx.probe_domain, addr, Some(100));
+            s.measured(w, dead, s.ctx.probe_domain, addr, None);
+        });
+        assert_eq!(
+            s.pick(),
+            Some(cold),
+            "one usable cold leaf must unlock the pool"
+        );
+        assert_eq!(s.shard().winner, Some(cold));
+        assert_eq!(s.shard().evictions_since_success, 1);
+        assert!(!s.shard().contains(dead));
+        s.flow(cold)
+            .finish(ScoreOutcome::Success, true, true, s.now);
+        assert_eq!(s.shard().evictions_since_success, 0);
+    }
+}
+
+#[test]
+fn recovery_and_affinity_are_not_empty_pool_replacements() {
+    let mut s = Sim::new(10, Udp);
+    let hot: Vec<_> = s.shard().hot.iter().map(|h| h.node).collect();
+    for id in &hot {
+        s.trip(*id);
+    }
+    s.now += Duration::from_secs(301);
+    pin(&s.manager, s.nodes[9].id);
+    s.shard().evictions_since_success = hot.len() + 2;
+    let addr = "192.0.2.1:443".parse().unwrap();
+    s.sweep(true, |s, w| {
+        let recovering = *hot.iter().find(|&&id| w.recovering(id)).unwrap();
+        for id in [recovering, s.nodes[9].id] {
+            s.measured(w, id, ProbeDomain::DataUdp, addr, Some(4));
+        }
+    });
+    assert_eq!(s.pick(), None);
+    assert_eq!(s.shard().evictions_since_success, hot.len() + 2);
+}
+
+#[test]
+fn data_cohort_rescues_all_noquic_hot_and_clears_cold_failure() {
+    let mut s = Sim::new(6, Udp);
+    let incumbent = s.pick().unwrap();
+    let cold = s.nodes[4].id;
+    pin(&s.manager, incumbent);
+    s.shard().members.get_mut(&cold).unwrap().data_udp_failed = true;
+    let addr = "192.0.2.1:443".parse().unwrap();
+    s.sweep(true, |s, w| {
+        for n in &s.nodes[..4] {
+            s.measured(w, n.id, ProbeDomain::DnsUdp, addr, Some(1));
+            s.measured(w, n.id, ProbeDomain::DataUdp, addr, None);
+        }
+        s.measured(w, cold, ProbeDomain::DataUdp, addr, Some(90));
+    });
+    assert_eq!(
+        s.shard().winner,
+        Some(cold),
+        "cold QUIC beats DNS-only incumbent"
+    );
+    assert!(!s.shard().members[&cold].data_udp_failed);
+    assert_eq!(
+        s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
+            .node
+            .id,
+        cold
+    );
+    assert_eq!(
+        s.manager
+            .score_verification_for_network("g", Udp)
+            .unwrap()
+            .0,
+        s.nodes[4].name
+    );
+}
+
+#[test]
+fn data_failure_yields_affinity_but_a_global_outage_does_not() {
+    let mut s = Sim::new(2, Udp);
+    let [a, b] = [s.nodes[0].id, s.nodes[1].id];
+    let addr = "192.0.2.1:443".parse().unwrap();
+    pin(&s.manager, a);
+    for success in [false, true] {
+        s.sweep(true, |s, w| {
+            s.measured(w, a, ProbeDomain::DnsUdp, addr, Some(1));
+            s.measured(w, a, ProbeDomain::DataUdp, addr, None);
+            s.measured(w, b, ProbeDomain::DataUdp, addr, success.then_some(150));
+        });
+        let expected = if success { b } else { a };
+        assert_eq!(s.shard().winner, Some(expected));
+        assert_eq!(s.shard().members[&a].data_udp_failed, success);
+        assert_eq!(s.shard().members[&a].rtt, None);
+        assert_eq!(
+            s.manager.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id,
+            expected
+        );
+        assert_eq!(
+            s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
+                .node
+                .id,
+            expected
+        );
+    }
+    assert_eq!(
+        s.manager
+            .score_runtime_telemetry("g", s.now)
+            .last_switch
+            .unwrap()
+            .reason,
+        ScoreSwitchReason::Failover
+    );
+    for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
+        s.ctx.probe_domain = domain;
+        s.flow(a).finish(ScoreOutcome::Success, true, true, s.now);
+        assert_eq!(
+            s.shard().members[&a].data_udp_failed,
+            domain == ProbeDomain::DnsUdp
+        );
+    }
+}
+
+#[test]
+fn direct_prefix_finishes_once_and_restarts_only_on_membership_change() {
+    let nodes: Vec<_> = (0..102).map(|i| node(&i.to_string())).collect();
+    let mut root = group_with_children("g", &nodes[..100], &["child"]);
+    root.nodes.insert(1, nodes[0].id);
+    let mut s = Sim::with_graph(
+        nodes.clone(),
+        &[root.clone(), group("child", &nodes[100..])],
+        Tcp,
+        Arc::default(),
+    );
+    let mut seen = Vec::new();
+    for i in 0..45 {
+        if i == 20 {
+            let before = s.shard().cold_init_remaining;
+            s.manager.publish_score_membership();
+            assert_eq!(s.shard().cold_init_remaining, before);
+        }
+        s.sweep(true, |s, w| {
+            let batch: Vec<_> = s.nodes[12..100]
+                .iter()
+                .filter(|n| w.demands_custom("g", n.id))
+                .map(|n| n.id)
+                .collect();
+            assert!(batch.len() <= 2);
+            assert!(!w.demands_custom("g", s.nodes[100].id));
+            seen.extend(batch);
+        });
+    }
+    assert_eq!(
+        seen,
+        nodes[12..100].iter().map(|n| n.id).collect::<Vec<_>>()
+    );
+    assert_eq!(s.shard().cold_init_remaining, 0);
+    root.nodes.swap(15, 16);
+    let next = GroupManager::with_alive_set_and_score_state(
+        &[root, group("child", &nodes[100..])],
+        &nodes,
+        None,
+        s.manager.score_state(),
+    );
+    next.publish_score_membership();
+    assert_eq!(
+        next.shard("g", Tcp).unwrap().lock().cold_init_remaining,
+        100
+    );
+}
+
+#[test]
+fn slow_dial_only_escapes_to_an_unmeasured_tcp_leaf_only() {
+    for net in [Tcp, Udp] {
+        let s = Sim::new(2, net);
+        let [a, b] = [s.nodes[0].id, s.nodes[1].id];
+        s.shard().dial_only = true;
+        s.flow(a).fresh_dial(Duration::from_millis(10), s.now);
+        for _ in 0..2 {
+            s.flow(a).rate([Some(10_000), None], true, s.now);
+        }
+        assert_eq!(s.pick(), Some(if net == Tcp { b } else { a }));
+    }
 }

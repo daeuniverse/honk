@@ -62,7 +62,15 @@ Score 在锁定 UDP 前读取 TCP 固定项或胜者。前台选择可对齐 UDP
 
 三个独立的硬故障触发熔断，退避从五分钟倍增至最多六小时。到期后，TCP 只放行一个持有 60 秒租约的恢复尝试；UDP 使用来自同一来源的不同轮探测恢复。恢复需要两次成功。共享载体的同一故障不重复计数；目标拒绝不熔断整条线路，客户端断开也不计为节点失败。已准入的流保留实际路径和成员身份。TCP 建立失败可在原截止时间内改试另一个合格叶节点一次，不推断 `final`，不重放负载。
 
-常规探测只比较同轮、同来源、同地址、同 authority 和同方法的 RTT。挑战者通常需连续两轮比现任快至少 15 ms 或现任 RTT 的 20%，取两者较大值。现任的有效载体压力提示可将要求缩为一轮，但不降低门槛。满池替换有测量值的节点、`idle_timeout: 0` 时比较已测 TCP 拨号 RTT 也用同一门槛。每五分钟最多轮测两个额外冷节点。补空位、UDP 对齐、故障转移和回退不要求延迟优势。
+常规探测只比较同轮、同来源、同地址、同 authority 和同方法的 RTT。挑战者通常需连续两轮比现任快至少 15 ms 或现任 RTT 的 20%，取两者较大值。现任的有效载体压力提示可将要求缩为一轮，但不降低门槛。满池替换有测量值的节点、`idle_timeout: 0` 时比较已测 TCP 拨号 RTT 也用同一门槛。首圈每轮最多探测两个不同的直连冷节点，之后每五分钟轮测一次。补空位、UDP 对齐、故障转移和回退不要求延迟优势。
+
+子组因特定目标临时绕行时，父组保留原槽位。准入时复查原槽位和两个节点的熔断状态，按实际使用的叶节点记录反馈。
+
+租约到期允许下一次尝试。长连接只有在租约未被取代时才能结算，首次确认成功即释放租约。已熔断的 TCP 节点连续三次试探无结论（取消、拒绝、目标或路径失败、未确认成功或放弃结算），或建立后发生一次 I/O 故障，便重新退避。这只限制恢复流量，不增加节点故障或目标规避计数。多组准入回滚、丢弃和显式关停不计入。
+
+没有可用热节点时，每轮都可立即探测冷节点。一个合格直连冷节点成功即可恢复替换。UDP 可以替换熔断的直连槽位；只要还有热节点可用，TCP 就保留这些槽位供真实连接试探。两次复位之间的替换上限为热池容量加二。仅靠拨号测量的 TCP 在两条独立慢流后可以改试未测节点，常规拨号晋升仍须实测。
+
+Score 优先使用实际 QUIC 结果，包括明确的失败。没有 QUIC 测量时才采用 DNS。若同轮有可用节点，可立即故障转移；若 QUIC 全部失败，则不新增相对惩罚。这不关闭普通 UDP 通路。通用控制命令分发器在切网时重置 Score 临时状态，定时 ECS 重试不触发重置。独立的数据包端点维护和嵌入式刷新处理不在此范围内。
 
 只有活跃、未固定且使用探测的现任能请求比较。开启亲和时，UDP 与 TCP 首选节点一致或 TCP 固定到子组时，UDP 不重复请求。唤醒、换主、固定项变更或重载前的旧压力不计入。每个网络的两个地址族合计每 15 秒最多触发一次请求。
 
@@ -151,7 +159,7 @@ Selector 在候选展开和健康过滤前绑定具体节点或子组成员；�
 | 探测路径 | 行为 |
 | --- | --- |
 | TCP | 通过节点向 `tcp_check_url` 发送配置的 HTTP 方法；HTTP 探测不适用时，改成裸 TCP 连接。`ProxyHttpProber` 把 HTTP 执行交给 outbound 的共享测量路径。只有 `NodeRuntime::is_warm_or_stateless_for(WarmRequirement::Session)` 成立时才复用 runtime，否则探测结束后关闭 guarded cold runtime。只有成功的 warm-path RTT 会进入对应 TCP 地址族的状态；setup 和目标交换失败只更新 liveness/cooldown，不贡献 latency，也不记 ranking strike。 |
-| UDP 健康 | 通过节点的 packet path，向第一个 `udp_check_dns` 目标发一个最小的 DNS query。它单独检查 `NodeRuntime::is_warm_or_stateless_for(WarmRequirement::Udp)`；这个 requirement 没有预热时，探测结束后关闭 guarded cold runtime。成功时记录 RTT，并把 `DnsUdp` 和 `DataUdp` 标为存活。失败时给两个 UDP 域各加一次 probe failure，除非同一周期里独立的 Score QUIC handshake 成功；那种情况下只让 `DnsUdp` 失败，`DataUdp` 保持存活。它绝不改动 TCP state。 |
+| UDP 健康 | 通过节点的 packet path，向第一个 `udp_check_dns` 目标发一个最小的 DNS query。它单独检查 `NodeRuntime::is_warm_or_stateless_for(WarmRequirement::Udp)`；这个 requirement 没有预热时，探测结束后关闭 guarded cold runtime。DNS 成功时两个域都保持存活，即使 HTTPS 目标不支持 H3。两项探测都成功时，各自记录 RTT。DNS 失败时给两个 UDP 域各加一次 probe failure，除非同一周期里独立的 Score QUIC handshake 成功；那种情况下只让 `DnsUdp` 失败，`DataUdp` 保持存活。它绝不改动 TCP state。 |
 | Score QUIC 质量 | 调度选中的 UDP 探测可对配置的 HTTPS 目标发起 ALPN 为 `h3` 的 TLS-in-QUIC 握手。其 `DataUdp` RTT 不计为业务成功或吞吐样本。 |
 | 按组 URL | 用和全局 TCP 探测相同的临时暖路径计时，探测动态解析出的 `(member tag, current leaf)` 对。状态是 TCP-only，连续三次失败即死亡，冷却和恢复规则同上，连续两次成功才恢复。reload 时 `sync_group_check_urls` 替换有效的组/URL 注册表。 |
 

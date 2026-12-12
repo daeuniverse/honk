@@ -6425,3 +6425,57 @@ async fn affinity_changes_republish_groups_without_recompiling_routing() {
         assert!(active.groups[1].tcp_udp_affinity);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn network_change_reopens_score_only_for_interface_notifications() {
+    use honk_outbound::group::ScoreOutcome;
+    let config = score_reload_config(1);
+    let id = config.nodes[0].id;
+    let mut cp = control_plane(config);
+    let manager = cp.published.load().group_manager.clone();
+    let route = || {
+        manager
+            .score_route_for_group("score", id, score_reload_context())
+            .unwrap()
+    };
+    let now = std::time::Instant::now();
+    for _ in 0..3 {
+        route()
+            .admit(now)
+            .unwrap()
+            .finish(ScoreOutcome::NodeFailure, false, false, now);
+    }
+    assert!(route().admit(now).is_err());
+    let mut auth = crate::subscription::SubscriptionAuthorizations::new(&[]).unwrap();
+    let drain = DrainTracker::new();
+    let (tx, mut rx) = mpsc::channel(4);
+    cp.network_refresh_retry = Some(spawn_network_refresh_retry(tx));
+    assert!(
+        cp.dispatch_control_command(ControlCommand::NetworkChanged, &drain, &mut auth)
+            .await
+    );
+    let flow = route()
+        .admit(std::time::Instant::now())
+        .expect("network change must rearm Score");
+    flow.finish(
+        ScoreOutcome::NodeFailure,
+        true,
+        false,
+        std::time::Instant::now(),
+    );
+    for _ in 0..3 {
+        assert!(
+            cp.dispatch_control_command(rx.recv().await.unwrap(), &drain, &mut auth)
+                .await
+        );
+        assert!(
+            route().admit(std::time::Instant::now()).is_err(),
+            "scheduled refresh reset the circuit"
+        );
+    }
+    assert!(
+        cp.dispatch_control_command(ControlCommand::NetworkChanged, &drain, &mut auth)
+            .await
+    );
+    assert!(route().admit(std::time::Instant::now()).is_ok());
+}

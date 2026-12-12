@@ -1143,13 +1143,14 @@ impl ControlPlaneHandle {
                         winner_observer.as_ref(),
                     )
                     .await
+                    // A local reset can race the cancellation poll.
+                    .filter(|_| auxiliary.is_none_or(|binding| binding.is_active()))
                 else {
+                    if let Some(reporter) = &score_reporter {
+                        reporter.finish(crate::group::ScoreOutcome::Shutdown);
+                    }
                     return Ok(());
                 };
-                // The relay can observe a local stream reset during the cancellation poll.
-                if auxiliary.is_some_and(|binding| !binding.is_active()) {
-                    return Ok(());
-                }
                 terminal = Some(relay_result.terminal());
                 let relay_succeeded = matches!(&relay_result, RelayCompletion::Relayed(Ok(_)));
                 let had_reply = download.load(std::sync::atomic::Ordering::Relaxed) != 0;

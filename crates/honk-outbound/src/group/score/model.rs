@@ -33,6 +33,8 @@ pub(in crate::group) struct Member {
     pub(super) recovery_tried_at: Option<Instant>,
     lease: Option<(u64, Instant)>,
     recovered: u8,
+    inconclusive_probes: u32,
+    pub(in crate::group) data_udp_failed: bool,
     udp_source: Option<(ProbeDomain, SocketAddr, Arc<str>, Instant)>,
     episodes: EpisodeFence,
     pub(in crate::group) replied: bool,
@@ -54,6 +56,7 @@ impl Member {
     }
     fn back_off(&mut self, now: Instant) {
         self.recovered = 0;
+        self.inconclusive_probes = 0;
         self.round = self.round.saturating_add(1);
         self.until = Some(
             now + (BACKOFF * (1 << (self.round - 1).min(7))).min(Duration::from_secs(6 * 3600)),
@@ -66,9 +69,14 @@ impl Member {
             .map(|(d, a, t, _)| (*d, *a, t.as_ref()))
     }
     pub(in crate::group) fn promotable(&self, now: Instant) -> bool {
-        self.closed() && self.cooldown.is_none_or(|end| end <= now)
+        self.healthy() && self.cooldown.is_none_or(|end| end <= now)
+    }
+    pub(in crate::group) fn healthy(&self) -> bool {
+        self.closed() && !self.data_udp_failed
     }
     fn success(&mut self) {
+        self.lease = None;
+        self.inconclusive_probes = 0;
         if !self.closed() {
             self.recovered += 1;
             if self.recovered < 2 {
@@ -76,7 +84,6 @@ impl Member {
             }
             self.episodes.fence_recovery(next_episode());
         }
-        self.lease = None;
         self.failures = 0;
         self.round = 0;
         self.until = None;
@@ -87,6 +94,7 @@ impl Member {
         if episode.is_some_and(|id| !self.episodes.accept(id)) {
             return false;
         }
+        self.inconclusive_probes = 0;
         self.failures = self.failures.saturating_add(1);
         self.replied = false;
         self.fence = Some(now);
@@ -115,10 +123,19 @@ impl TcpWaveTarget {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::group) struct Slot {
     pub(in crate::group) node: Uuid,
     via: Option<Arc<str>>,
+}
+
+impl Slot {
+    pub(in crate::group) fn aliases(&self, r: &Candidate<'_>) -> bool {
+        r.ephemeral_pick && self.node != r.node.id && self.covers(r)
+    }
+    fn covers(&self, r: &Candidate<'_>) -> bool {
+        self.node == r.node.id || r.via.is_some_and(|g| self.via.as_deref() == Some(&g.name))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -140,7 +157,7 @@ pub struct Score {
     pub(super) lease_epoch: u64,
     pub(in crate::group) owner: Option<Arc<ScoreAuthority>>,
     pub(in crate::group) retired: bool,
-    pub(in crate::group) published: Instant,
+    pub(super) evictions_since_success: usize,
     sequence: u64,
     canary: Option<Canary>,
     challenger: Option<Uuid>,
@@ -161,6 +178,8 @@ pub struct Score {
     pub(in crate::group) coverage: ScoreVerificationCounters,
     pub(in crate::group) dial_only: bool,
     pub(in crate::group) pin: ScorePin,
+    pub(super) direct: Arc<[Uuid]>,
+    pub(super) cold_init_remaining: usize,
     pub(in crate::group) cold_cursor: usize,
     pub(in crate::group) cold_at: Option<Instant>,
 }
@@ -174,6 +193,7 @@ impl<'r, 'n> ScoreView<'r, 'n> {
                     .iter()
                     .find(|r| r.via.is_some_and(|g| g.name == v))
             })
+            .filter(|r| !r.ephemeral_pick)
             .map_or(slot.node, |r| r.node.id)
     }
     fn removed(self, slot: &Slot) -> bool {
@@ -198,7 +218,7 @@ impl Score {
             network,
             owner: None,
             retired: false,
-            published,
+            evictions_since_success: 0,
             pressure_fence: published,
             members: nodes
                 .into_iter()
@@ -227,6 +247,8 @@ impl Score {
             coverage: Default::default(),
             dial_only: false,
             pin: ScorePin::Unpinned,
+            direct: Default::default(),
+            cold_init_remaining: 0,
             cold_cursor: 0,
             cold_at: None,
         }
@@ -254,11 +276,12 @@ impl Score {
                 }
                 continue;
             }
-            let avoided = context
-                .target_family
-                .zip(context.target.as_ref())
-                .is_some_and(|(family, target)| self.avoided(id, family, target, now));
-            let order = (avoided, Some(id) != self.winner, self.latency(m));
+            let order = (
+                m.data_udp_failed,
+                self.avoids(id, context, now),
+                Some(id) != self.winner,
+                self.latency(m),
+            );
             if best.is_none_or(|(old, _)| order < old) {
                 best = Some((order, id));
             }
@@ -289,15 +312,35 @@ impl Score {
         self.hot.iter().any(|s| s.node == id)
     }
 
+    pub(in crate::group) fn permits_alias(
+        &self,
+        anchor: &Slot,
+        id: Uuid,
+        ctx: &ScoreSelectionContext,
+        now: Instant,
+    ) -> bool {
+        self.members.get(&anchor.node).is_some_and(Member::healthy)
+            && self.members.get(&id).is_some_and(Member::healthy)
+            && !self.avoids(id, ctx, now)
+    }
     pub(in crate::group) fn request_keys(
+        &self,
         slots: &[Slot],
         rows: &[Candidate<'_>],
+        ctx: &ScoreSelectionContext,
+        now: Instant,
     ) -> ([Uuid; HOT_MAX], usize) {
         let mut keys = [Uuid::nil(); HOT_MAX];
         let mut len = 0;
         for slot in slots {
-            if rows.iter().any(|r| r.node.id == slot.node) {
-                keys[len] = slot.node;
+            let Some(row) = rows.iter().find(|r| {
+                r.node.id == slot.node
+                    || slot.aliases(r) && self.permits_alias(slot, r.node.id, ctx, now)
+            }) else {
+                continue;
+            };
+            if !keys[..len].contains(&row.node.id) {
+                keys[len] = row.node.id;
                 len += 1;
             }
         }
@@ -320,12 +363,18 @@ impl Score {
         context: &ScoreSelectionContext,
         now: Instant,
     ) -> bool {
-        hot.contains(&id)
-            && self.affinity_ready(id, now)
-            && !context
-                .target_family
-                .zip(context.target.as_ref())
-                .is_some_and(|(family, target)| self.avoided(id, family, target, now))
+        hot.contains(&id) && self.affinity_ready(id, now) && !self.avoids(id, context, now)
+    }
+    pub(in crate::group) fn avoids(
+        &self,
+        id: Uuid,
+        ctx: &ScoreSelectionContext,
+        now: Instant,
+    ) -> bool {
+        ctx.target_family
+            .zip(ctx.target.as_ref())
+            .and_then(|(f, t)| self.avoid.peek(&(id, f, t.clone())))
+            .is_some_and(|sample| active_avoid(sample, now))
     }
 
     pub(in crate::group) fn rank_with_preferred(
@@ -377,27 +426,38 @@ impl Score {
             PoolPreferred::Defer(p) => (None, None, Some(p)),
             PoolPreferred::None => (None, None, None),
         };
+        let healthy = |id: Uuid| self.members.get(&id).is_some_and(Member::healthy);
         let usable = |slots: &[Slot]| {
             slots.iter().any(|s| {
-                Some(s.node) != defer
-                    && self.members.get(&s.node).is_some_and(Member::closed)
-                    && rows.iter().any(|r| r.node.id == s.node)
+                Some(s.node) != defer && healthy(s.node) && rows.iter().any(|r| r.node.id == s.node)
             })
         };
-        let wanted = |p: Uuid| {
-            self.members.get(&p).is_some_and(|m| m.promotable(now))
-                && rows.iter().any(|r| r.node.id == p)
+        let wanted = |p| {
+            view.preferred_row(p)
+                .filter(|_| self.members.get(&p).is_some_and(|m| m.promotable(now)))
         };
-        let changed = |s: &Slot| {
+        let preferred = admit.and_then(wanted);
+        // Defer is not an exclusion when the only reachable leaf has a soft UDP penalty.
+        let fallback = defer
+            .filter(|id| self.members.get(id).is_some_and(Member::closed))
+            .and_then(|p| view.preferred_row(p));
+        let tripped = |s: &Slot| s.via.is_none() && !self.members[&s.node].closed();
+        let mut budget = if self.network == SelectionNetwork::Udp {
+            (k + 2).saturating_sub(self.evictions_since_success)
+        } else {
+            0
+        };
+        let replace = budget > 0 && self.hot.iter().any(tripped);
+        if !self.hot.iter().any(|s| {
             view.representative(s) != s.node || (retain != Some(s.node) && view.removed(s))
-        };
-        if !self.hot.iter().any(changed)
-            && !admit.is_some_and(|p| !self.contains(p) && wanted(p))
-            && !defer.is_some_and(|p| !self.contains(p) && !usable(&self.hot) && wanted(p))
-            && (self.hot.len() >= k
-                || rows
-                    .iter()
-                    .all(|r| self.contains(r.node.id) || defer == Some(r.node.id)))
+        }) && preferred.is_none_or(|p| self.hot.iter().any(|s| s.covers(p)))
+            && !fallback.is_some_and(|p| !self.contains(p.node.id) && !usable(&self.hot))
+            && (self.hot.len() >= k && !replace
+                || rows.iter().all(|r| {
+                    defer == Some(r.node.id)
+                        || self.hot.iter().any(|s| s.covers(r))
+                        || self.hot.len() == k && !healthy(r.node.id)
+                }))
         {
             return Cow::Borrowed(&self.hot);
         }
@@ -413,63 +473,51 @@ impl Score {
                 slots.push(next);
             }
         }
-        let insert = |slots: &mut Vec<Slot>, row: &Candidate<'_>| {
-            let node = row.node.id;
-            let via = row.via.map(|g| g.name.as_str());
-            if slots
-                .iter()
-                .any(|s| s.node == node || via.is_some() && s.via.as_deref() == via)
-            {
+        let mut insert = |slots: &mut Vec<Slot>, row: &Candidate<'_>, force: bool| {
+            if slots.iter().any(|s| s.covers(row)) {
                 return;
             }
-            let slot = Slot {
+            let node = row.node.id;
+            let slot = || Slot {
                 node,
-                via: via.map(Arc::from),
+                via: row.via.map(|g| Arc::from(g.name.as_str())),
             };
             if slots.len() < k {
-                slots.push(slot);
-            } else {
-                let protected = self.canary.filter(|c| now < c.opened + CANARY);
-                if let Some(victim) = slots
+                slots.push(slot());
+            } else if budget > 0
+                && healthy(node)
+                && let Some(victim) = slots.iter_mut().find(|s| tripped(s))
+            {
+                *victim = slot();
+                budget -= 1;
+            } else if force
+                && let Some(victim) = slots
                     .iter_mut()
                     .filter(|s| {
-                        Some(s.node) != self.winner
-                            && protected
-                                .is_none_or(|c| s.node != c.previous && s.node != c.candidate)
+                        Some(s.node) != self.winner && !self.protected(s.node, now) && !tripped(s)
                     })
-                    .max_by_key(|s| {
-                        (
-                            s.via.is_none(),
-                            self.members
-                                .get(&s.node)
-                                .map_or(Duration::MAX, |m| self.latency(m)),
-                        )
-                    })
-                {
-                    *victim = slot;
-                }
+                    .max_by_key(|s| (s.via.is_none(), self.latency(&self.members[&s.node])))
+            {
+                *victim = slot();
             }
         };
-        if let Some(p) = admit.filter(|&p| wanted(p))
-            && let Some(row) = view.preferred_row(p)
-        {
-            insert(&mut slots, row);
+        if let Some(r) = preferred {
+            insert(&mut slots, r, true);
         }
-        for row in rows {
-            if slots.len() == k {
-                break;
-            }
-            if Some(row.node.id) != defer {
-                insert(&mut slots, row);
+        for good in [true, false] {
+            for row in rows {
+                if slots.len() == k && !(good && replace) {
+                    break;
+                }
+                if Some(row.node.id) != defer && healthy(row.node.id) == good {
+                    insert(&mut slots, row, false);
+                }
             }
         }
-        // A retained but tripped or request-invisible alternative cannot serve UDP.
-        if let Some(p) = defer
+        if let Some(r) = fallback
             && !usable(&slots)
-            && wanted(p)
-            && let Some(row) = view.preferred_row(p)
         {
-            insert(&mut slots, row);
+            insert(&mut slots, r, true);
         }
         if slots == self.hot {
             Cow::Borrowed(&self.hot)
@@ -483,6 +531,17 @@ impl Score {
         preferred: Option<Uuid>,
         now: Instant,
     ) {
+        let removed = self
+            .hot
+            .iter()
+            .filter(|s| {
+                s.via.is_none()
+                    && !self.members[&s.node].closed()
+                    && !hot.iter().any(|h| h.node == s.node)
+            })
+            .count();
+        self.evictions_since_success =
+            (self.evictions_since_success + removed).min(capacity(self.members.len()) + 2);
         self.hot = hot;
         self.epoch += 1;
         self.challenger = None;
@@ -545,11 +604,39 @@ impl Score {
         for k in stale {
             self.avoid.pop(&k);
         }
+        self.pin = ScorePin::Unpinned;
+        self.clear_trials(now);
+    }
+    pub(super) fn restart_cold(&mut self) {
+        self.cold_at = None;
+        self.cold_cursor = 0;
+        self.cold_init_remaining = self.direct.len();
+    }
+    pub(super) fn network_changed(&mut self, now: Instant) {
+        self.reset_epoch();
+        self.clear_trials(now);
+        self.restart_cold();
+        for m in self.members.values_mut() {
+            self.sequence += 1;
+            m.incarnation = self.sequence;
+            m.cooldown = None;
+            m.data_udp_failed = false;
+            m.inconclusive_probes = 0;
+            m.recovered = 0;
+            m.udp_source = None;
+            m.recovery_tried_at = None;
+            if !m.closed() {
+                m.until = Some(now);
+                m.round = m.round.min(1);
+            }
+        }
+    }
+    fn clear_trials(&mut self, now: Instant) {
+        self.evictions_since_success = 0;
         self.slow_trial = None;
         self.slow_until = None;
-        self.pin = ScorePin::Unpinned;
         self.fence_pressure(now);
-        self.last_switch = Some(now);
+        self.last_switch = Some(self.last_switch.map_or(now, |at| at.max(now)));
     }
     pub(in crate::group) fn reset_epoch(&mut self) {
         self.epoch += 1;
@@ -606,12 +693,16 @@ impl Score {
         }
     }
 
-    pub(in crate::group) fn release(&mut self, id: Uuid, token: u64) {
-        if let Some(m) = self.members.get_mut(&id)
+    // Expiry permits a successor, but does not invalidate an unreplaced long flow.
+    pub(super) fn release(&mut self, id: Uuid, (token, epoch): (u64, u64)) -> bool {
+        if epoch == self.lease_epoch
+            && let Some(m) = self.members.get_mut(&id)
             && m.lease.is_some_and(|(v, _)| v == token)
         {
             m.lease = None;
+            return true;
         }
+        false
     }
     fn alternatives(
         &self,
@@ -688,40 +779,61 @@ impl Score {
     fn rollback(&mut self, c: Canary, now: Instant) {
         self.canary_rollbacks = self.canary_rollbacks.saturating_add(1);
         self.members.get_mut(&c.candidate).unwrap().cooldown = Some(now + BACKOFF);
-        let to = if self.contains(c.previous) && self.members[&c.previous].closed() {
+        let to = if self.contains(c.previous) && self.members[&c.previous].healthy() {
             Some(c.previous)
         } else {
             self.best_alternative(Some(c.candidate), now)
         };
         self.switch(to, ScoreSwitchReason::CanaryRollback, now);
     }
-    pub(in crate::group) fn hard_failure(
+    pub(super) fn settle(
         &mut self,
-        id: Uuid,
-        episode: Option<u64>,
-        lease: Option<(u64, u64)>,
-        canary: Option<u64>,
+        scope: &flow::Admitted,
+        ctx: &ScoreSelectionContext,
+        outcome: ScoreOutcome,
         started: Instant,
         now: Instant,
     ) {
-        let current_lease_epoch = self.lease_epoch;
-        let Some(m) = self.members.get_mut(&id) else {
+        use ScoreOutcome::*;
+        let id = scope.node;
+        let half_open = scope.lease.is_some();
+        if scope.lease.is_some_and(|lease| !self.release(id, lease)) || outcome == Shutdown {
             return;
-        };
-        let allowed = match lease {
-            None => m.closed(),
-            Some((token, epoch)) => {
-                !m.closed()
-                    && m.fence.is_none_or(|f| started >= f)
-                    && owns_half_open(m, current_lease_epoch, token, epoch)
+        }
+        let m = self.members.get_mut(&id).unwrap();
+        let fresh = m.fence.is_none_or(|f| started >= f);
+        if half_open && (m.closed() || !fresh) {
+            return;
+        }
+        let episode = match outcome {
+            Success => {
+                if fresh && (half_open || m.closed()) {
+                    m.success();
+                    if ctx.probe_domain == ProbeDomain::DataUdp {
+                        m.data_udp_failed = false;
+                    }
+                    self.evictions_since_success = 0;
+                }
+                return;
             }
+            NodeFailure => None,
+            SharedNodeFailure(ep) => Some(ep),
+            Timeout | Io(_) | Other if half_open => return m.back_off(now),
+            _ if half_open => {
+                m.inconclusive_probes += 1;
+                if m.inconclusive_probes >= TRIP {
+                    m.back_off(now);
+                }
+                return;
+            }
+            TargetFailure | Timeout | Io(_) | Other => return self.target_fault(id, ctx, now),
+            _ => return,
         };
-        if !allowed {
-            return;
+        if (half_open || m.closed()) && m.failure(episode, now) {
+            self.after_failure(id, scope.canary, now);
         }
-        if !m.failure(episode, now) {
-            return;
-        }
+    }
+    fn after_failure(&mut self, id: Uuid, canary: Option<u64>, now: Instant) {
         if let Some(c) = self.canary.filter(|c| {
             Some(c.id) == canary && c.candidate == id && now < c.opened + CANARY && c.flows <= 5
         }) {
@@ -736,25 +848,6 @@ impl Score {
             && m.fence.is_none_or(|f| at > f)
         {
             m.replied = true;
-        }
-    }
-    pub(in crate::group) fn success(
-        &mut self,
-        id: Uuid,
-        lease: Option<(u64, u64)>,
-        started: Instant,
-    ) {
-        let current_lease_epoch = self.lease_epoch;
-        if let Some(m) = self.members.get_mut(&id)
-            && m.fence.is_none_or(|f| started >= f)
-            && match lease {
-                None => m.closed(),
-                Some((token, epoch)) => {
-                    !m.closed() && owns_half_open(m, current_lease_epoch, token, epoch)
-                }
-            }
-        {
-            m.success();
         }
     }
     pub(in crate::group) fn udp_recovery_due(&self, id: Uuid, now: Instant) -> bool {
@@ -798,6 +891,9 @@ impl Score {
             }
         }
         if success {
+            if domain == ProbeDomain::DataUdp {
+                m.data_udp_failed = false;
+            }
             m.success();
         } else {
             m.back_off(started);
@@ -822,11 +918,6 @@ impl Score {
                 self.evictions += 1;
             }
         }
-    }
-    fn avoided(&self, id: Uuid, family: IpVersion, t: &ScoreTarget, now: Instant) -> bool {
-        self.avoid
-            .peek(&(id, family, t.clone()))
-            .is_some_and(|sample| active_avoid(sample, now))
     }
     pub(in crate::group) fn occupancy(&self) -> (usize, u64) {
         (self.avoid.len(), self.evictions)
@@ -871,6 +962,9 @@ impl Score {
             return false;
         }
         self.last_wave = Some(opened);
+        if samples.len() >= 2 {
+            self.evictions_since_success = 0;
+        }
         for &(id, rtt) in samples {
             if let Some(m) = self.members.get_mut(&id) {
                 m.rtt = Some(rtt);
@@ -881,7 +975,7 @@ impl Score {
             .filter(|(id, _)| self.contains(*id) && self.members[id].promotable(now))
             .min_by_key(|(_, rtt)| *rtt)
             .copied();
-        let incumbent = self.winner.filter(|id| self.members[id].closed());
+        let incumbent = self.winner.filter(|id| self.members[id].healthy());
         let preferred = target.leaf().filter(|id| {
             self.contains(*id) && self.members.get(id).is_some_and(|m| m.promotable(now))
         });
@@ -923,6 +1017,10 @@ impl Score {
         true
     }
 
+    fn protected(&self, id: Uuid, now: Instant) -> bool {
+        self.canary
+            .is_some_and(|c| now < c.opened + CANARY && (id == c.previous || id == c.candidate))
+    }
     pub(super) fn observe_cold(
         &mut self,
         cold: impl Iterator<Item = Uuid>,
@@ -930,10 +1028,12 @@ impl Score {
         now: Instant,
         preferred: Option<Uuid>,
     ) {
-        let protected = self.canary.filter(|c| now < c.opened + CANARY);
+        let k = capacity(self.members.len());
+        let rescue = self.network == SelectionNetwork::Udp
+            || self.hot.iter().all(|s| !self.members[&s.node].closed());
         let mut changed = false;
         for id in cold {
-            let Some(rtt) = readings.get(&id).copied().flatten() else {
+            let Some(&Some(rtt)) = readings.get(&id) else {
                 continue;
             };
             if self.contains(id) {
@@ -950,38 +1050,49 @@ impl Score {
                 node: id,
                 via: None,
             };
-            if self.hot.len() < capacity(self.members.len()) {
+            if self.hot.len() < k {
                 self.hot.push(slot);
             } else {
-                // Unknown or prior-cohort latency is not evidence that a cold leaf is faster.
-                let slowest = self
+                let victim = self
                     .hot
-                    .iter_mut()
-                    .filter(|s| {
-                        s.via.is_none()
-                            && Some(s.node) != self.winner
-                            && Some(s.node) != preferred
-                            && protected
-                                .is_none_or(|c| s.node != c.previous && s.node != c.candidate)
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| {
+                        let node = s.node;
+                        if s.via.is_some() || self.protected(node, now) {
+                            return None;
+                        }
+                        let m = &self.members[&node];
+                        if !m.closed() {
+                            return (rescue && self.evictions_since_success < k + 2)
+                                .then_some((Duration::MAX, i));
+                        }
+                        if m.data_udp_failed {
+                            return Some((Duration::MAX, i));
+                        }
+                        let old = readings.get(&node).copied().flatten()?;
+                        (Some(node) != self.winner
+                            && Some(node) != preferred
+                            && significantly_faster(rtt, old))
+                        .then_some((old, i))
                     })
-                    .filter_map(|s| {
-                        let latency = readings.get(&s.node).copied().flatten()?;
-                        Some((s, latency))
-                    })
-                    .max_by_key(|(_, latency)| *latency);
-                let Some((old, latency)) = slowest else {
-                    continue;
-                };
-                if !significantly_faster(rtt, latency) {
-                    continue;
-                }
-                *old = slot;
+                    .max();
+                let Some((_, i)) = victim else { continue };
+                self.evictions_since_success +=
+                    usize::from(!self.members[&self.hot[i].node].closed());
+                self.hot[i] = slot;
             }
             changed = true;
         }
         if changed {
             self.challenger = None;
             self.epoch += 1;
+            if self
+                .winner
+                .is_none_or(|w| !self.contains(w) || !self.members[&w].healthy())
+            {
+                self.escape(now);
+            }
         }
     }
     pub(in crate::group) fn dial(&mut self, id: Uuid, rtt: Duration, now: Instant) {
@@ -1058,9 +1169,10 @@ impl Score {
             return;
         }
         m.slow_flows = 0;
+        let dial_only = self.network == SelectionNetwork::Tcp && self.dial_only;
         let alt = self
             .alternatives(Some(id), now)
-            .filter(|(latency, _)| *latency < Duration::MAX)
+            .filter(|(latency, _)| dial_only || *latency < Duration::MAX)
             .min();
         if let Some((_, alt)) = alt {
             self.members.get_mut(&id).unwrap().cooldown = Some(now + SLOW_HOLD);
@@ -1117,10 +1229,6 @@ impl Score {
             }
         }
     }
-}
-
-fn owns_half_open(m: &Member, current_lease_epoch: u64, token: u64, lease_epoch: u64) -> bool {
-    lease_epoch == current_lease_epoch && m.lease.is_none_or(|(v, _)| v == token)
 }
 
 fn active_avoid(&(count, at): &(u8, Instant), now: Instant) -> bool {
@@ -1390,6 +1498,50 @@ mod telemetry_tests {
     }
 
     #[test]
+    fn network_change_fences_partial_recovery_without_switching() {
+        let (mut s, a, b, t) = measured_pair();
+        s.direct = Arc::from([a, b]);
+        s.pin = ScorePin::Node(a);
+        s.pressure(a, t);
+        s.slow_until = Some(t + SLOW_HOLD);
+        s.evictions_since_success = 5;
+        let m = s.members.get_mut(&b).unwrap();
+        for _ in 0..TRIP {
+            assert!(m.failure(None, t));
+        }
+        m.success();
+        m.cooldown = Some(t + BACKOFF);
+        m.inconclusive_probes = 2;
+        m.lease = Some((123, t + LEASE));
+        m.data_udp_failed = true;
+        let (epoch, lease_epoch, winner, stamp) = (
+            s.epoch,
+            s.lease_epoch,
+            s.winner,
+            s.last_switch_event.unwrap().at,
+        );
+        let now = t + Duration::from_secs(1);
+        s.network_changed(now);
+        assert_eq!(
+            (s.epoch, s.lease_epoch, s.winner),
+            (epoch + 1, lease_epoch + 1, winner)
+        );
+        assert_eq!(s.last_switch_event.unwrap().at, stamp);
+        assert!(matches!(s.pin,ScorePin::Node(p) if p==a));
+        assert_eq!(
+            (s.pressure_fence, s.pressure_at, s.slow_until),
+            (now, None, None)
+        );
+        assert_eq!((s.evictions_since_success, s.cold_init_remaining), (0, 2));
+        let m = &s.members[&b];
+        assert_eq!(
+            (m.recovered, m.inconclusive_probes, m.cooldown),
+            (0, 0, None)
+        );
+        assert!(!m.data_udp_failed && m.lease.is_none() && m.due(now) && !m.closed());
+    }
+
+    #[test]
     fn slow_cooldown_allows_a_vacant_winner_to_recover() {
         let [a, b] = [1, 2].map(Uuid::from_u128);
         let start = Instant::now();
@@ -1419,7 +1571,8 @@ mod telemetry_tests {
                 );
             }
             for _ in 0..TRIP {
-                s.hard_failure(b, None, None, None, start, start + CANARY);
+                assert!(s.members.get_mut(&b).unwrap().failure(None, start + CANARY));
+                s.after_failure(b, None, start + CANARY);
             }
             assert_eq!(s.winner, None);
             assert_eq!(s.slow_trial, None);

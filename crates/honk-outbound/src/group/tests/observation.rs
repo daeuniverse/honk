@@ -766,3 +766,52 @@ fn affinity_records_previous_udp_member_before_cache_update() {
         }
     }
 }
+
+#[test]
+fn avoided_child_trace_keeps_parent_incumbent_and_actual_reply_distinct() {
+    let nodes = [make_node(nid("a"), "a"), make_node(nid("b"), "b")];
+    let [a, b] = nodes.each_ref().map(|n| n.id);
+    let manager = GroupManager::new(
+        &[
+            make_subgroup("root", GroupPolicy::Score, &["child"]),
+            make_group("child", GroupPolicy::Score, vec![a, b]),
+        ],
+        &nodes,
+    );
+    let ctx = ScoreSelectionContext {
+        target: Some(ScoreTarget::domain("one.example", 443)),
+        target_family: Some(IpVersion::V4),
+        ..context(SelectionNetwork::Tcp, IpVersion::V4)
+    };
+    assert_eq!(
+        manager.selection_plan_for_target("root", &ctx).entries[0]
+            .node
+            .id,
+        a
+    );
+    let now = Instant::now();
+    for _ in 0..2 {
+        manager
+            .score_route_for_group("child", a, ctx.clone())
+            .unwrap()
+            .admit(now)
+            .unwrap()
+            .finish(ScoreOutcome::TargetFailure, true, false, now);
+    }
+    let plan = observer().sync_scope(|| manager.selection_plan_for_target("root", &ctx));
+    let trace = plan.observation.unwrap();
+    let row = trace
+        .decisions
+        .iter()
+        .find(|d| d.group_name == "root")
+        .unwrap();
+    assert_eq!(row.previous_leaf_node_id, Some(a));
+    let selected = &row
+        .candidates
+        .iter()
+        .find(|r| r.facts.selected)
+        .unwrap()
+        .facts;
+    assert_eq!(selected.leaf_node_id, Some(b));
+    assert_eq!(selected.reason, "score_ordinary_eligible");
+}
