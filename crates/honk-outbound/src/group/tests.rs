@@ -1128,7 +1128,10 @@ fn test_urltest_tcp_udp_separate_selections() {
     let nodes = vec![make_node(n1, "a"), make_node(n2, "b")];
     let alive = Arc::new(AliveDialerSet::new());
     let m = GroupManager::with_alive_set(
-        &[make_group("g", GroupPolicy::URLTest, vec![n1, n2])],
+        &[Group {
+            tcp_udp_affinity: false,
+            ..make_group("g", GroupPolicy::URLTest, vec![n1, n2])
+        }],
         &nodes,
         Some(alive.clone()),
     );
@@ -1223,7 +1226,10 @@ fn test_urltest_udp_uses_dns_udp_latency_when_no_data_udp() {
     let nodes = vec![make_node(n1, "a"), make_node(n2, "b")];
     let alive = Arc::new(AliveDialerSet::new());
     let m = GroupManager::with_alive_set(
-        &[make_group("g", GroupPolicy::URLTest, vec![n1, n2])],
+        &[Group {
+            tcp_udp_affinity: false,
+            ..make_group("g", GroupPolicy::URLTest, vec![n1, n2])
+        }],
         &nodes,
         Some(alive.clone()),
     );

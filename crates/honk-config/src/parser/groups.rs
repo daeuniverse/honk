@@ -43,10 +43,15 @@ pub(super) fn parse_group_section(
             };
             for child in segment.body().into_iter().flatten() {
                 if let Some(header) = read::block_header(&child)
-                    && let Some(field) =
-                        ["icon", "tolerance", "idle_timeout", "interrupt_connections"]
-                            .into_iter()
-                            .find(|field| header.raw().trim_end_matches(':').trim() == *field)
+                    && let Some(field) = [
+                        "icon",
+                        "tolerance",
+                        "idle_timeout",
+                        "interrupt_connections",
+                        "tcp_udp_affinity",
+                    ]
+                    .into_iter()
+                    .find(|field| header.raw().trim_end_matches(':').trim() == *field)
                 {
                     return Err(group_scalar_error(
                         header,
@@ -81,6 +86,7 @@ pub(super) fn parse_group_section(
                     "tolerance",
                     "idle_timeout",
                     "interrupt_connections",
+                    "tcp_udp_affinity",
                 ]
                 .contains(&key.raw())
                 {
@@ -148,17 +154,25 @@ pub(super) fn parse_group_section(
                     )
                 })?);
             }
-            if let Some(value) = fields.get("interrupt_connections").copied() {
-                group.own.interrupt_connections = true;
-                group.interrupt_connections =
-                    super::scalars::strict_bool(value.raw()).ok_or_else(|| {
-                        group_scalar_error(
-                            value,
-                            index,
-                            "interrupt_connections",
-                            "interrupt_connections must be a boolean",
-                        )
-                    })?;
+            for (key, message, option, own) in [
+                (
+                    "interrupt_connections",
+                    "interrupt_connections must be a boolean",
+                    &mut group.interrupt_connections,
+                    &mut group.own.interrupt_connections,
+                ),
+                (
+                    "tcp_udp_affinity",
+                    "tcp_udp_affinity must be a boolean",
+                    &mut group.tcp_udp_affinity,
+                    &mut group.own.tcp_udp_affinity,
+                ),
+            ] {
+                if let Some(&value) = fields.get(key) {
+                    *option = super::scalars::strict_bool(value.raw())
+                        .ok_or_else(|| group_scalar_error(value, index, key, message))?;
+                    *own = true;
+                }
             }
 
             group.own.implicit_all_nodes = group.filters.is_empty() && group.groups.is_empty();

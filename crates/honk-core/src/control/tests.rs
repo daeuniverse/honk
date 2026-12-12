@@ -2456,6 +2456,7 @@ async fn udp_tracker_uses_the_udp_selection_snapshot() -> anyhow::Result<()> {
         "traffic",
         vec![tcp_node.clone(), udp_node.clone()],
         vec![Group {
+            tcp_udp_affinity: false,
             name: "traffic".into(),
             policy: honk_config::group::GroupPolicy::URLTest,
             nodes: vec![tcp_node.id, udp_node.id],
@@ -4271,6 +4272,7 @@ fn preconnect_test_node(name: &str, protocol: NodeProtocol) -> Node {
 
 fn preconnect_test_group(name: &str, policy: GroupPolicy, ids: Vec<uuid::Uuid>) -> Group {
     Group {
+        tcp_udp_affinity: true,
         id: uuid::Uuid::new_v4(),
         name: name.into(),
         icon: None,

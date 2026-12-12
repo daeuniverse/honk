@@ -373,3 +373,57 @@ fn removed_vless_mode_preserves_indexed_safe_diagnostics() {
         assert!(!format!("{error:?} {diagnostics:?}").contains("private.example"));
     }
 }
+
+#[test]
+fn affinity_presence_survives_structured_loaders() {
+    use serde_json::json;
+    for value in [
+        None,
+        Some(json!(null)),
+        Some(json!(true)),
+        Some(json!(false)),
+        Some(json!("invalid")),
+    ] {
+        let mut root = json!({"groups":[{"name":"a"},{"name":"b"}]});
+        if let Some(v) = &value {
+            root["groups"][1]["tcp_udp_affinity"] = v.clone();
+        }
+        let mut cases = vec![
+            ("json", root.to_string()),
+            ("yaml", serde_yaml::to_string(&root).unwrap()),
+        ];
+        if value != Some(json!(null)) {
+            cases.push(("toml", toml::to_string(&root).unwrap()));
+        }
+        for (ext, text) in cases {
+            let file = tempfile::Builder::new()
+                .suffix(&format!(".{ext}"))
+                .tempfile()
+                .unwrap();
+            std::fs::write(file.path(), text).unwrap();
+            let result = Config::from_file_with_detailed_diagnostics(
+                file.path().to_str().unwrap(),
+                &mut Vec::new(),
+            );
+            if value.as_ref().is_some_and(|v| v.is_string()) {
+                assert_eq!(
+                    result.unwrap_err().diagnostic.setting.to_string(),
+                    "groups[2].tcp_udp_affinity",
+                    "{ext}"
+                );
+                continue;
+            }
+            let group = &result.unwrap().groups[1];
+            let explicit = value.as_ref().and_then(|v| v.as_bool());
+            assert_eq!(group.tcp_udp_affinity, explicit.unwrap_or(true));
+            assert_eq!(group.own.tcp_udp_affinity, explicit.is_some());
+            assert_eq!(
+                serde_json::to_value(group)
+                    .unwrap()
+                    .get("tcp_udp_affinity")
+                    .cloned(),
+                explicit.map(|v| json!(v))
+            );
+        }
+    }
+}

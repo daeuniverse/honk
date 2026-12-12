@@ -6383,3 +6383,45 @@ fn connectivity_leaf_sets_are_unchanged_on_a_cyclic_config() {
         });
     }
 }
+
+#[tokio::test]
+async fn affinity_changes_republish_groups_without_recompiling_routing() {
+    let cp = test_cp().await;
+    let mut config = cp.published.load().config.as_ref().clone();
+    config.nodes = [("a", 9), ("b", 10)]
+        .map(|(name, port)| canonical_socks5(name, "127.0.0.1", port, None))
+        .to_vec();
+    config.groups = ["changed", "stable"]
+        .map(|name| Group {
+            name: name.into(),
+            policy: GroupPolicy::Score,
+            nodes: config.nodes.iter().map(|node| node.id).collect(),
+            ..Default::default()
+        })
+        .to_vec();
+    let drain = DrainTracker::new();
+    assert!(
+        cp.apply_runtime_config(config, Default::default(), &drain)
+            .await
+            .accepted()
+    );
+    let plan = cp.active_routing_plan.read().plan.clone();
+    for value in [Some(false), Some(true), None] {
+        let active = cp.published.load().config.clone();
+        let mut next = active.as_ref().clone();
+        next.groups[0].own.tcp_udp_affinity = value.is_some();
+        next.groups[0].tcp_udp_affinity = value.unwrap_or(true);
+        assert!(!effective_config_unchanged(&active, &mut next));
+        assert!(routing_state_reusable(&active, &next));
+        assert!(restart_required_changes(&active, &next).is_empty());
+        assert!(
+            cp.apply_runtime_config(next, Default::default(), &drain)
+                .await
+                .accepted()
+        );
+        assert!(Arc::ptr_eq(&plan, &cp.active_routing_plan.read().plan));
+        let active = cp.published.load().config.clone();
+        assert_eq!(active.groups[0].tcp_udp_affinity, value.unwrap_or(true));
+        assert!(active.groups[1].tcp_udp_affinity);
+    }
+}

@@ -28,6 +28,7 @@ pub enum GroupField {
     Tolerance,
     IdleTimeout,
     InterruptConnections,
+    TcpUdpAffinity,
     CheckUrl,
 }
 
@@ -41,6 +42,7 @@ impl GroupField {
             Self::Tolerance => "tolerance",
             Self::IdleTimeout => "idle_timeout",
             Self::InterruptConnections => "interrupt_connections",
+            Self::TcpUdpAffinity => "tcp_udp_affinity",
             Self::CheckUrl => "check_url",
         }
     }
@@ -247,6 +249,7 @@ pub fn edit_group_source(
                     | GroupField::Tolerance
                     | GroupField::IdleTimeout
                     | GroupField::InterruptConnections
+                    | GroupField::TcpUdpAffinity
                     | GroupField::CheckUrl => quote_scalar(value, preferred),
                 }?;
                 if let Some((_, value)) = fields.last() {

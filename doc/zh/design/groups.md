@@ -43,7 +43,7 @@ UDP 在常规策略排序和 Score 比较前检查组合后的路径。普通节
 | Selector | TCP 和 UDP 各维护一份选择。健康过滤之前，按顺序找对应网络的运行时选择、`group.default`，然后是第一个成员；只有 tag 缺失或不是成员时才继续往后找。没有合格叶节点时，只执行显式 `final` 或同叶 TCP 最后尝试。原生 API 可写 tcp、udp 或 both；Clash 写 both，读的是 TCP 投影。写 both 时一次校验、原子发布。有效选择按网络持久化。启用 `interrupt_connections` 时，会关闭捕获了该组路径的旧 transport owner，不只是删掉 tracker。 |
 | URLTest | 选择最小减半递推移动平均，TCP 和 UDP 各存一份选择，应用 tolerance 滞后，并在拨号和选择查询时 lazy 重算。真实选择变化时可以调用 `InterruptCallback`。 |
 | LoadBalance | 按声明顺序轮询合格成员。每个组的 TCP 和 UDP 各有一个独立的 `AtomicUsize` 游标。轮转从不调用 `InterruptCallback`。 |
-| Fallback | TCP 和 UDP 各自固定为声明顺序里的第一个合格成员。该成员死亡前一直固定；更靠前的成员恢复也不会触发 failback。 |
+| Fallback | TCP 和 UDP 各自固定为声明顺序里的第一个合格成员。 UDP 优先使用本组符合条件的 TCP 选择。 |
 | Score | TCP 和 UDP 分别从热池选一个合格叶节点；同一目标反复失败可绕开现任。 |
 
 组中断靠连接建立时捕获的已选组身份或路径，加上网络选择，精确匹配 TCP/UDP owner。它不按当前组成员或叶名称重建匹配，也不依赖流 recorder 是否启用。显式选择在发布前捕获旧集合；回调在同步 guard 之外运行，然后等待选中的网络确认关闭。选择没变就不会重拨。TCP 绑定 UUID、cancel 和 completion；UDP 绑定 token、generation 和 source view，并确认 backend 和 driver 已经退役。共享 XUDP 不会关闭其他 view 的 carrier，也不重放数据。选择已经发布、但关闭确认失败时可以返回错误，这不表示回滚。
@@ -52,7 +52,11 @@ UDP 在常规策略排序和 Score 比较前检查组合后的路径。普通节
 
 组配置和运行时选择是分开的。受限的原生 JSON Patch 按解析器记录的来源位置，经既有协调器写入 `.dae`，完整校验后才执行真正的 reload。已接受的配置 revision 和磁盘文件的 SHA-256 分别校验，激活前还会再查一次 revision。配置里的 `icon` 只以校验通过的 HTTP(S) URL 或 data URI 展示；至少 8 字节长的 listener secret 值会被遮蔽。honk 不推测图标，也不下载图标。自动策略的固定成员只存在于当前 GroupManager 中，配置一激活就失效。节点和 provider 的创建、删除走另一套主文件源事务；修改已有条目仍用源 PUT，见[API 参考](../reference/api.md#主文件条目与-geodata-管理)。
 
+`tcp_udp_affinity` 默认开启。URLTest 和 Fallback 在竞速或排序前，从过滤后的 UDP 候选中查找 TCP 固定项或缓存选择。各组独立解析，UDP 固定项优先。预热在截断列表前把合格的首选节点提前，不提交切换。
+
 ### Score 评分与生命周期
+
+Score 在锁定 UDP 前读取 TCP 固定项或胜者。前台选择可对齐 UDP 胜者，不计为晋升。预览不安装投影池。UDP 探测轮次仍采样 RTT 并允许故障转移，但 TCP 选择可用时抑制晋升。熔断、目标规避、重试和慢流限制仍然生效。
 
 每个 Score 组分别维护 TCP 和 UDP 分片。路径与健康过滤后，只从热池选一个叶节点。登记叶节点数为 `n` 时，容量为 `min(n, clamp(ceil(sqrt(n)) + 1, 4, 12))`。嵌套组只贡献当前代表。同一叶节点、地址族和目标在十分钟内发生两次目标故障后，后续请求降低该路径的优先级，不必更换整个分片的胜者。每个分片最多保留 256 个目标键。
 
@@ -72,7 +76,7 @@ UDP 在常规策略排序和 Score 比较前检查组合后的路径。普通节
 
 第一个样本直接把平均值初始化。这个算法沿用 dae 的 `min_moving_avg` 语义：近期变化能较快体现，单次抖动不会成为既定值。
 
-`SelectionNetwork::Tcp` 和 `SelectionNetwork::Udp` 各自保留胜者。TCP 用 TCP 探测的平均值；组配置了自定义目标时，改用 `(member tag, check_url)` 的平均值。UDP 先用 `DataUdp`，再用 `DnsUdp`。如果在当前地址族下，所有合格候选在这两个域保留的移动平均值里都没有真实的 UDP 排名依据，就沿用 TCP 的选择。仅由拨号失败产生的合成样本不会让这个回退失效；真实样本被历史环形缓冲区淘汰后，保留下来的排名依据仍然有效。所以有效的回退顺序是 `DataUdp → DnsUdp → TCP`。
+`SelectionNetwork::Tcp` 和 `SelectionNetwork::Udp` 各自保留胜者。TCP 用 TCP 探测的平均值；组配置了自定义目标时，改用 `(member tag, check_url)` 的平均值。未命中亲和选择时，UDP 先用 `DataUdp`，再用 `DnsUdp`。仅当 `tcp_udp_affinity: false` 时，如果在当前地址族下，所有合格候选在这两个域保留的移动平均值里都没有真实的 UDP 排名依据，就沿用 TCP 的选择。仅由拨号失败产生的合成样本不会让这个回退失效；真实样本被历史环形缓冲区淘汰后，保留下来的排名依据仍然有效。所以有效的回退顺序是 `DataUdp → DnsUdp → TCP`。
 
 有效 tolerance 是 `max(configured tolerance, 1 ms)`，即 `group.tolerance.max(1)`。满足下式时保留当前选择：
 

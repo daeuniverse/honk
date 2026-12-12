@@ -50,6 +50,7 @@ fn udp_pick_keeps_tcp_mirror_with_only_synthetic_failures() {
     let nodes = vec![make_node(a, "a"), make_node(b, "b")];
     let child = make_group("udp-mirror-child", GroupPolicy::URLTest, vec![b]);
     let mut parent = make_group("udp-mirror-parent", GroupPolicy::URLTest, vec![a]);
+    parent.tcp_udp_affinity = false;
     parent.groups = vec![child.name.clone()];
     let alive = Arc::new(AliveDialerSet::new());
     let manager = GroupManager::with_alive_set(&[child, parent], &nodes, Some(alive.clone()));
@@ -93,7 +94,10 @@ fn udp_pick_switches_after_real_evidence_survives_ring_eviction() {
     let nodes = vec![make_node(a, "a"), make_node(b, "b")];
     let alive = Arc::new(AliveDialerSet::new());
     let manager = GroupManager::with_alive_set(
-        &[make_group("udp-ring", GroupPolicy::URLTest, vec![a, b])],
+        &[Group {
+            tcp_udp_affinity: false,
+            ..make_group("udp-ring", GroupPolicy::URLTest, vec![a, b])
+        }],
         &nodes,
         Some(alive.clone()),
     );
@@ -949,5 +953,199 @@ fn a_chain_offers_udp_exactly_when_its_exit_carries_it() {
         );
         assert_eq!(target.entries[0].node.id, id("via-trojan"));
         assert!(target.entries[0].route.is_none());
+    }
+}
+
+#[test]
+fn affinity_urltest_bypasses_cold_order_and_respects_udp_health() {
+    let [a, b] = [nid("a"), nid("b")];
+    let up = Arc::new(AliveDialerSet::new());
+    let nodes = [make_node(a, "a"), make_node(b, "b")];
+    let mut g = make_group("g", GroupPolicy::URLTest, vec![a, b]);
+    g.interrupt_connections = true;
+    let m = GroupManager::with_alive_set(&[g], &nodes, Some(up.clone()));
+    let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = changes.clone();
+    use std::sync::atomic::Ordering;
+    m.set_interrupt_callback(Some(Arc::new(move |_, network| {
+        assert_eq!(network, SelectionNetwork::Udp);
+        calls.fetch_add(1, Ordering::Relaxed);
+    })));
+    let pick = |d| m.select_node_for_domain("g", d, IpVersion::V4).unwrap().id;
+    for (id, ms) in [(a, 300), (b, 10)] {
+        up.apply_signal(ProbeSuccess(
+            id,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(ms),
+        ));
+    }
+    assert_eq!(pick(ProbeDomain::Tcp), b);
+    let plan = m.peek_selection_plan_for_domain("g", ProbeDomain::DataUdp, IpVersion::V4);
+    assert_eq!(
+        (plan.mode, plan.nodes[0].id),
+        (SelectionPlanMode::Authoritative, b)
+    );
+    assert_eq!(pick(ProbeDomain::DataUdp), b);
+    for (id, ms) in [(a, 10), (b, 300)] {
+        up.apply_signal(ProbeSuccess(
+            id,
+            ProbeDomain::DataUdp,
+            IpVersion::V4,
+            Duration::from_millis(ms),
+        ));
+    }
+    assert_eq!(pick(ProbeDomain::DataUdp), b);
+    assert_eq!(m.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id, b);
+    assert_eq!(changes.load(Ordering::Relaxed), 0);
+    for _ in 0..2 {
+        up.record_dial_failure(b, ProbeDomain::DataUdp, IpVersion::V4);
+    }
+    assert_eq!(pick(ProbeDomain::DataUdp), a);
+    assert_eq!(m.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id, a);
+    for _ in 0..2 {
+        up.record_dial_failure(a, ProbeDomain::DataUdp, IpVersion::V4);
+    }
+    assert_eq!(pick(ProbeDomain::DataUdp), b);
+    assert_eq!(pick(ProbeDomain::DataUdp), b);
+    assert_eq!(changes.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn affinity_nested_mirror_requires_explicit_opt_out() {
+    let [a, b] = [nid("a"), nid("b")];
+    let nodes = [make_node(a, "a"), make_node(b, "b")];
+    for enabled in [true, false] {
+        let up = Arc::new(AliveDialerSet::new());
+        for (id, ms) in [(a, 300), (b, 10)] {
+            up.apply_signal(ProbeSuccess(
+                id,
+                ProbeDomain::Tcp,
+                IpVersion::V4,
+                Duration::from_millis(ms),
+            ));
+        }
+        let child = make_group("child", GroupPolicy::URLTest, vec![b]);
+        let mut parent = make_subgroup("parent", GroupPolicy::URLTest, &["child"]);
+        parent.tcp_udp_affinity = enabled;
+        parent.nodes.push(a);
+        let m = GroupManager::with_alive_set(&[parent, child], &nodes, Some(up.clone()));
+        let pick = |name, d| m.select_node_for_domain(name, d, IpVersion::V4).unwrap().id;
+        assert_eq!(pick("parent", ProbeDomain::Tcp), b);
+        for _ in 0..2 {
+            up.record_dial_failure(b, ProbeDomain::DataUdp, IpVersion::V4);
+        }
+        assert!(up.is_failure_demoted(b, ProbeDomain::DataUdp, IpVersion::V4));
+        assert_eq!(
+            pick("parent", ProbeDomain::DataUdp),
+            if enabled { a } else { b }
+        );
+    }
+}
+
+#[test]
+fn affinity_fallback_rejoins_tcp_and_promotes_warmup_without_overriding_pins() {
+    let [a, b] = [nid("a"), nid("b")];
+    let nodes = [make_node(a, "a"), make_node(b, "b")];
+    for enabled in [false, true] {
+        let up = Arc::new(AliveDialerSet::new());
+        let mut g = make_group("g", GroupPolicy::Fallback, vec![a, b]);
+        g.tcp_udp_affinity = enabled;
+        g.interrupt_connections = true;
+        let m = GroupManager::with_alive_set(&[g], &nodes, Some(up.clone()));
+        let pick = |d| m.select_node_for_domain("g", d, IpVersion::V4).unwrap().id;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let changes = Arc::new(AtomicUsize::new(0));
+        let calls = changes.clone();
+        m.set_interrupt_callback(Some(Arc::new(move |_, _| {
+            calls.fetch_add(1, Ordering::Relaxed);
+        })));
+        assert_eq!(pick(ProbeDomain::Tcp), a);
+        for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+            up.apply_signal(ForceDown(a, domain, IpVersion::V4));
+        }
+        assert_eq!(pick(ProbeDomain::DataUdp), b);
+        assert_eq!(changes.load(Ordering::Relaxed), 0);
+        for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+            up.apply_signal(TrafficSuccess(a, domain, IpVersion::V4));
+        }
+        assert_eq!(pick(ProbeDomain::DataUdp), if enabled { a } else { b });
+        assert_eq!(changes.load(Ordering::Relaxed), usize::from(enabled));
+        for (id, ms) in [(a, 30), (b, 1)] {
+            up.apply_signal(ProbeSuccess(
+                id,
+                ProbeDomain::DataUdp,
+                IpVersion::V4,
+                Duration::from_millis(ms),
+            ));
+        }
+        assert_eq!(
+            m.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id,
+            if enabled { a } else { b }
+        );
+        m.publish_override("g", &SelectorMember::Node(b), SelectorNetworks::Udp)
+            .unwrap()
+            .run_callbacks();
+        assert_eq!(pick(ProbeDomain::DataUdp), b);
+        assert_eq!(m.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id, b);
+    }
+}
+
+#[test]
+fn affinity_nested_group_obeys_its_own_flag_and_exact_tcp_pin() {
+    let [a, b, c] = [nid("a"), nid("b"), nid("c")];
+    let nodes = [
+        make_node(a, "same"),
+        make_node(b, "same"),
+        make_node(c, "third"),
+    ];
+    for (outer, inner) in [
+        (GroupPolicy::Score, GroupPolicy::Score),
+        (GroupPolicy::URLTest, GroupPolicy::URLTest),
+        (GroupPolicy::Fallback, GroupPolicy::Score),
+        (GroupPolicy::Score, GroupPolicy::URLTest),
+    ] {
+        for (parent_flag, child_flag) in [(true, true), (false, true), (true, false)] {
+            let mut child = make_group("child", inner, vec![a, b]);
+            child.tcp_udp_affinity = child_flag;
+            let mut parent = make_subgroup("g", outer, &["child"]);
+            parent.tcp_udp_affinity = parent_flag;
+            parent.nodes.push(c);
+            let up = Arc::new(AliveDialerSet::new());
+            for (id, ms) in [(a, 100), (b, 200), (c, 1)] {
+                up.apply_signal(ProbeSuccess(
+                    id,
+                    ProbeDomain::DataUdp,
+                    IpVersion::V4,
+                    Duration::from_millis(ms),
+                ));
+            }
+            let m = GroupManager::with_alive_set(&[child, parent], &nodes, Some(up));
+            m.publish_override("child", &SelectorMember::Node(b), SelectorNetworks::Tcp)
+                .unwrap()
+                .run_callbacks();
+            m.publish_override(
+                "g",
+                &SelectorMember::Group("child".into()),
+                SelectorNetworks::Tcp,
+            )
+            .unwrap()
+            .run_callbacks();
+            let id = m
+                .select_node_for_domain("g", ProbeDomain::DataUdp, IpVersion::V4)
+                .unwrap()
+                .id;
+            assert_eq!(
+                id,
+                if !parent_flag {
+                    c
+                } else if child_flag {
+                    b
+                } else {
+                    a
+                },
+                "{outer:?} -> {inner:?}, {parent_flag}/{child_flag}"
+            );
+        }
     }
 }

@@ -1,8 +1,6 @@
-//! Node group manager — Selector (manual), URLTest (auto lowest-latency with
-//! separate TCP/UDP selections), LoadBalance (per-group round-robin) and
-//! Fallback (sticky first-alive). Filters dead nodes via `AliveDialerSet`, except
-//! that a sole TCP leaf with no `final` remains a last resort.
-//! Modeled after sing-box outbound groups.
+//! Selector and LoadBalance resolve independently per network. Score, URLTest
+//! and Fallback can prefer the TCP choice among eligible UDP candidates.
+//! A sole TCP leaf with no `final` remains a last resort.
 //!
 //! UDP forwarding candidates need protocol/configuration capability before health
 //! filtering. A capable node with both UDP probe domains explicitly dead remains
@@ -58,7 +56,7 @@ pub use state::{
 /// visited set) is defense in depth against pathological configs.
 pub use honk_config::group::MAX_GROUP_DEPTH;
 
-/// Network dimension for independent group selections.
+/// Network dimension of group selection state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SelectionNetwork {
     Tcp,
@@ -209,15 +207,40 @@ struct Candidate<'a> {
 }
 
 #[derive(Clone, Copy, Default)]
+enum ScorePin {
+    #[default]
+    Unpinned,
+    Node(uuid::Uuid),
+    Subgroup,
+}
+
+#[derive(Clone, Copy, Default)]
+enum PoolPreferred {
+    #[default]
+    None,
+    Admit(uuid::Uuid),
+    Retain(uuid::Uuid),
+    Defer(uuid::Uuid),
+}
+
+#[derive(Clone, Copy, Default)]
 struct ScoreView<'a, 'node> {
     origins: &'a [Candidate<'node>],
     health_filtered: Option<&'a UniqueCandidateIds>,
     withdrawn: &'a [&'a str],
     tcp_fallback: score::selection::TcpFallbackMode,
     retry: bool,
+    canonical: bool,
+    commit_affinity_only: bool,
+    preferred: Option<uuid::Uuid>,
+    pinned_via: Option<&'node str>,
 }
 
 impl<'a> Candidate<'a> {
+    fn matches_leaf(&self, id: uuid::Uuid, via: Option<&str>) -> bool {
+        self.node.id == id && via.is_none_or(|v| self.via.is_some_and(|g| g.name == v))
+    }
+
     fn sample<'t>(
         &self,
         trace: Option<&'t mut GroupTrace>,
@@ -666,7 +689,7 @@ impl GroupManager {
             .find(|node| node.name == name)
     }
 
-    /// Alive UDP leaves of a group ordered by latency (best first), capped at
+    /// Alive UDP leaves ordered by preference, then latency, capped at
     /// `limit`. Used by the periodic UDP warm coordinator to pre-dial the
     /// top-N leaves per group after each probe cycle. Peek semantics: no
     /// activity marks, no cache writes.
@@ -714,10 +737,18 @@ impl GroupManager {
             depth,
             SelectionEffects::Peek,
         );
+        let affinity = group.tcp_udp_affinity
+            && matches!(
+                group.policy,
+                GroupPolicy::Score | GroupPolicy::URLTest | GroupPolicy::Fallback
+            );
+        let selected = (routes || affinity)
+            .then(|| self.selector_member(group, SelectionNetwork::Udp))
+            .flatten();
+        if let Some(member) = selected {
+            candidates.retain(|c| Self::same_member(member, c.member()));
+        }
         if routes {
-            if let Some(selected) = self.selector_member(group, SelectionNetwork::Udp) {
-                candidates.retain(|candidate| Self::same_member(selected, candidate.member()));
-            }
             candidates.retain(|candidate| {
                 let path = candidate
                     .selection_chain
@@ -774,12 +805,35 @@ impl GroupManager {
                 None => Vec::new(),
             };
         }
-        let ordered = self.order_by_latency(
+        let mut ordered = self.order_by_latency(
             candidates,
             SelectionNetwork::Udp,
             ipver,
             (group.check_url.as_deref(), None),
         );
+        if affinity && selected.is_none() {
+            let preferred = match group.policy {
+                GroupPolicy::Score => {
+                    let (id, via) = self.score_tcp_affinity_target(group, &ordered, None);
+                    id.filter(|&id| {
+                        self.shard(&group.name, SelectionNetwork::Udp)
+                            .is_some_and(|s| {
+                                let s = s.lock();
+                                s.current(&self.score_authority)
+                                    && s.affinity_ready(id, Instant::now())
+                            })
+                    })
+                    .and_then(|id| ordered.iter().position(|c| c.matches_leaf(id, via)))
+                }
+                GroupPolicy::URLTest | GroupPolicy::Fallback => self
+                    .member_affinity(group, &ordered, None, ipver)
+                    .map(|(i, _)| i),
+                _ => None,
+            };
+            if let Some(index) = preferred {
+                ordered[..=index].rotate_right(1);
+            }
+        }
         ordered.into_iter().take(limit).map(|c| c.node).collect()
     }
 

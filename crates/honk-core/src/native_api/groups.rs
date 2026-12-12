@@ -45,10 +45,11 @@ pub(super) enum PatchField {
     Exit = 7,
     Name = 8,
     Members = 9,
+    TcpUdpAffinity = 10,
 }
 
 impl PatchField {
-    pub(super) const ALL: [Self; 10] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Policy,
         Self::Default,
         Self::Final,
@@ -59,6 +60,7 @@ impl PatchField {
         Self::Exit,
         Self::Name,
         Self::Members,
+        Self::TcpUdpAffinity,
     ];
 
     pub(super) const fn wire_name(self) -> &'static str {
@@ -69,6 +71,7 @@ impl PatchField {
             Self::Tolerance => "tolerance",
             Self::IdleTimeout => "idle_timeout",
             Self::Interrupt => "interrupt_connections",
+            Self::TcpUdpAffinity => "tcp_udp_affinity",
             Self::CheckUrl => "check_url",
             Self::Exit => "exit",
             Self::Name => "name",
@@ -84,6 +87,7 @@ impl PatchField {
             Self::Tolerance => "/config/tolerance",
             Self::IdleTimeout => "/config/idle_timeout",
             Self::Interrupt => "/config/interrupt_connections",
+            Self::TcpUdpAffinity => "/config/tcp_udp_affinity",
             Self::CheckUrl => "/config/check_url",
             Self::Exit => "/config/exit",
             Self::Name => "/name",
@@ -99,6 +103,7 @@ impl PatchField {
             Self::Tolerance => Some(GroupField::Tolerance),
             Self::IdleTimeout => Some(GroupField::IdleTimeout),
             Self::Interrupt => Some(GroupField::InterruptConnections),
+            Self::TcpUdpAffinity => Some(GroupField::TcpUdpAffinity),
             Self::CheckUrl => Some(GroupField::CheckUrl),
             Self::Exit => Some(GroupField::Exit),
             Self::Name | Self::Members => None,
@@ -318,7 +323,7 @@ fn normalized(field: PatchField, value: &Value) -> Option<Value> {
         PatchField::Tolerance | PatchField::IdleTimeout if !value.is_null() => {
             return integer(value).map(Value::from);
         }
-        PatchField::Interrupt => value.is_null() || value.is_boolean(),
+        PatchField::Interrupt | PatchField::TcpUdpAffinity => value.is_null() || value.is_boolean(),
         PatchField::CheckUrl if !value.is_null() => {
             return value.as_str().and_then(check_url).map(Value::from);
         }
@@ -529,6 +534,7 @@ impl GroupPatch {
                     .map(|(id, _)| Value::String(id.clone()))
                     .collect(),
             ),
+            json!(crate::observe::catalog::tcp_udp_affinity(&self.group)),
         ];
         let mut values = initial.clone().map(Some);
         let operations = self.operations.as_ref().map_err(Clone::clone)?;

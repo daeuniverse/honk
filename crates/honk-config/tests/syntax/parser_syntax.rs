@@ -620,3 +620,32 @@ routing {
         );
     }
 }
+
+#[test]
+fn group_affinity_is_a_strict_boolean_scalar() {
+    use honk_config::parser::parse_dae_config_with_detailed_diagnostics;
+    let parse = |s: &str| {
+        parse_dae_config_with_detailed_diagnostics(
+            &format!("group {{ G {{ {s} }} }}"),
+            &mut Vec::new(),
+        )
+    };
+    let default = &parse("").unwrap().groups[0];
+    assert!(default.tcp_udp_affinity && !default.own.tcp_udp_affinity);
+    for word in ["True", "YES", "1", "On", "FALSE", "nO", "0", "off"] {
+        let group = &parse(&format!("tcp_udp_affinity: {word}")).unwrap().groups[0];
+        assert!(group.own.tcp_udp_affinity);
+        assert_eq!(
+            group.tcp_udp_affinity,
+            matches!(word, "True" | "YES" | "1" | "On")
+        );
+    }
+    for bad in [": t", ": f", ": y", ": n", ": prefer", " { enabled: true }"] {
+        let error = parse(&format!("tcp_udp_affinity{bad}")).unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-config-value");
+        assert_eq!(
+            error.diagnostic.setting.to_string(),
+            "groups[1].tcp_udp_affinity"
+        );
+    }
+}

@@ -406,7 +406,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `bdc0eb0d3a8cd367ec2df532926e3f2f669986f5adb0843548217e8a0f1b33bf`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `8ba984de3883c25faccd5d2cfaf4dd3ddfa8f6da4e1b373727b7de0d20c62f8e`。
 
 這個固定版本不代表已發行的前端版本。
 
@@ -425,7 +425,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 | 清單列 | `id`、`name`、可為 `null` 的 `icon` 與 `exit`、`config_revision`、`policy`（`kind`、`native`）、`member_count`、`selection`（`tcp_member_id`、`udp_member_id`，均可空） |
 | 詳情 | `id`、`name`、`icon`、`config_revision`、`policy`、`members`、`config`、`runtime`、`capabilities` |
 | `members[]` | `id`、`name`、`kind`（`node` 或 `group`）；Score 詳情另有 `coverage` 及下列五項葉節點指標 |
-| `config` | `member_ids`、`default_member_id`、可為 `null` 的 `exit`、`final_outbound`、`check_url`、`check_interval`、`tolerance`、`idle_timeout`、`interrupt_connections` |
+| `config` | `member_ids`、`default_member_id`、可為 `null` 的 `exit`、`final_outbound`、`check_url`、`check_interval`、`tolerance`、`idle_timeout`、`interrupt_connections`、`tcp_udp_affinity` |
 | `runtime` | `selection`（`tcp`、`udp`）與 `health`，Score 群組另有 `score` |
 | 執行時選擇 | `null` 或 `{member_id,resolved_leaf_node_id,source}`；`source` 為 `runtime`、`override`、`health` 或 `policy` |
 | `capabilities` | `can_select`、`can_override`、`supports_nested_groups`、`mutable_config`、`probe_transports` |
@@ -473,7 +473,7 @@ GET 不會推進 URLTest、輪詢或 Score 狀態。`icon` 回傳通過設定驗
 
 容量滿時採第二次機會替換，而不是嚴格淘汰最久未更新的 key：掃描器自上次經過之後重新整理過的 key 會被跳過，因此一直有在重新整理的 key 比長期沒更新的 key 留得更久。
 
-`PUT /groups/{groupId}/selection` 的請求內容是 `{"member_id":"<direct-member-id>","network":"tcp"}`，`network` 必填，也可以填 `udp` 或 `both`。寫入 Selector 會替換它的選擇，回報 `source: runtime`。TCP 與 UDP 的選擇分開儲存，只寫 TCP 不會動到 UDP；`both` 在發布前一次驗證兩個網路，然後原子發布選擇。
+`PUT /groups/{groupId}/selection` 的請求內容是 `{"member_id":"<direct-member-id>","network":"tcp"}`，`network` 必填，也可以填 `udp` 或 `both`。寫入 Selector 會替換它的選擇，回報 `source: runtime`。TCP 與 UDP 的選擇分開儲存，只寫 TCP 不會變更 UDP 固定項，但未固定的自動 UDP 選擇可以跟隨 TCP；`both` 在發布前一次驗證兩個網路，然後原子發布選擇。
 
 寫入自動代理群組（`can_override: true`）會把該成員固定住，回報 `source: override`。固定成員不可用時，honk 不會改選同群組的其他成員。固定只存在於執行時，不持久化，每次設定啟用都會清除，包括改了節點的訂閱重新整理。
 
@@ -509,6 +509,7 @@ GET 不會推進 URLTest、輪詢或 Score 狀態。`icon` 回傳通過設定驗
 | `/config/tolerance` | 非負安全整數，單位毫秒，或 `null`；只有 URLTest 接受非 `null` 值 |
 | `/config/idle_timeout` | 非負安全整數，單位秒，或 `null`（1800 秒） |
 | `/config/interrupt_connections` | 布林值或 null |
+| `/config/tcp_udp_affinity` | 布林值或 null |
 | `/config/check_url` | null 或滿足以下要求的 URL |
 | `/name` | 可用於宣告與參照的非空新群組名稱。保留名稱或已使用的名稱會遭拒。 |
 | `/config/exit` | 出口節點名稱，或以 `null` 清除。 |
@@ -527,7 +528,7 @@ PATCH 儲存的是正規化之後的 URL，GET 顯示的與探測實際傳送的
 
 在同一個修補中把策略改成 URLTest 時，可以一併設定這個欄位。
 
-刪除可為空的純量或設為 `null` 會恢復 dae 預設值。`/name` 與 `/config/member_ids` 拒絕刪除或 `null`。來源中沒有設定 `tolerance` 或 `interrupt_connections` 時，GET 回報 null，但引擎仍會套用 `global.check_tolerance` 或預設的 `interrupt_connections: false`。
+刪除可為空的純量或設為 `null` 會恢復 dae 預設值。`/name` 與 `/config/member_ids` 拒絕刪除或 `null`。來源中沒有設定 `tolerance` 或 `interrupt_connections` 時，GET 回報 null，但引擎仍會套用 `global.check_tolerance` 或預設的 `interrupt_connections: false`。GET 一律回傳 `config.tcp_udp_affinity`，省略時為 null，實際值為 `true`。PATCH 可寫入布林值，寫入 null 或移除可恢復省略狀態。明確指定 `true` 和省略對應不同的設定修訂版本。
 
 | 失敗原因 | HTTP 狀態 |
 | --- | --- |

@@ -11,9 +11,7 @@ pub(super) struct UrlTestEntry {
     pub(super) latency: Duration,
 }
 
-/// Per-group URLTest selections, one per network. The UDP selection is
-/// ranked by UDP probe data; when no UDP measurements exist it mirrors
-/// the TCP selection (sing-box `Now()` fallback semantics).
+/// Per-network URLTest caches. UDP affinity never overwrites the TCP entry.
 #[derive(Debug, Default)]
 pub(super) struct UrlTestSelections {
     pub(super) tcp: Option<UrlTestEntry>,
@@ -414,7 +412,11 @@ impl GroupManager {
                     let mut s = shard.lock();
                     if s.current(&self.score_authority) {
                         s.reset_epoch();
-                        s.pinned = member.is_some();
+                        s.pin = match member {
+                            None => ScorePin::Unpinned,
+                            Some(SelectorMember::Node(id)) => ScorePin::Node(*id),
+                            Some(SelectorMember::Group(_)) => ScorePin::Subgroup,
+                        };
                     }
                 }
                 pins[network.slot()] = member.cloned();

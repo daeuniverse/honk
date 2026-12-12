@@ -39,9 +39,9 @@ UDP selection checks the composed path before ordinary policy ranking and Score 
 | Policy | Runtime behavior |
 | --- | --- |
 | Selector | TCP and UDP resolve their separate concrete runtime member choices, then `group.default`, then the first declared member independently of health. Only missing/non-member choices fall through. An ineligible chosen member invokes only explicit `final` or the same-leaf TCP last resort; otherwise the plan is empty. Native writes choose TCP, UDP or atomic both; Clash writes both and displays TCP. `PersistCallback` stores each changed network's identity in the cache. |
-| URLTest | Chooses the lowest halving moving average, keeps independent TCP and UDP selections, applies tolerance hysteresis, and re-evaluates lazily on dial and selection queries. A real selection change may invoke `InterruptCallback`. |
+| URLTest | Chooses the lowest halving moving average, keeps separate TCP and UDP caches, applies tolerance hysteresis, and re-evaluates lazily on dial and selection queries. A real selection change may invoke `InterruptCallback`. |
 | LoadBalance | Round-robins eligible members in declaration order. Every group owns independent `AtomicUsize` cursors for TCP and UDP. Rotation never invokes `InterruptCallback`. |
-| Fallback | Pins the first eligible member in declaration order independently for TCP and UDP. The pin stays until that member dies; recovery of an earlier member does not cause failback. |
+| Fallback | Pins the first eligible member in declaration order for TCP and UDP. When eligible, UDP prefers the group’s TCP choice. |
 | Score | Selects one eligible hot-pool leaf per network; repeated target failures can steer a request away from the incumbent. |
 
 Selector validation/publication is one shared transition; callbacks run after synchronous guards are released. `interrupt_connections` captures the pre-transition transport owners by their actual selected group path and network, then closes them outside manager/entry locks. The response reports interruption only after confirmed completion. TCP closes its exact UUID owner; UDP retires its token/generation-bound view and waits for backend/driver/reply fences. Shared XUDP siblings and the carrier remain alive. This path is independent of optional native flow recording, not a deletion of tracking metadata.
@@ -50,7 +50,11 @@ Concurrent closes of the same captured owner share its real completion and inher
 
 Native group observations are read-only, and icons are configured validated values. Restricted configuration PATCH belongs to the accepted source owner: parser spans, full offline admission, disk/dependency fences and reload. It does not create a second in-memory Group configuration. Its accepted revision is distinct from disk SHA-256 and is checked again before activation. An automatic-policy pin lives only in the running GroupManager, so an activation drops it; endpoint details are in the [group API contract](../reference/api.md#nodes-and-groups).
 
+With `tcp_udp_affinity` (default `true`), URLTest and Fallback look up the TCP pin or cached choice in the filtered UDP candidates before racing or ranking. Each group resolves its own preference. A UDP pin takes precedence. Warm-up moves an eligible preferred leaf ahead of truncation without committing a switch.
+
 ### Score scoring and lifecycle
+
+Score reads the TCP pin or winner before locking UDP. A foreground selection can align the UDP winner without recording a promotion. Previews cannot install a projected pool. UDP waves keep sampling RTT and allow failover, but suppress promotions while the TCP choice is usable. Circuit, target, retry and slow-flow exclusions still apply.
 
 Each Score group has separate TCP and UDP shards. After route and health filtering, a shard chooses one eligible leaf from its hot pool. For `n` registered leaves the capacity is `min(n, clamp(ceil(sqrt(n)) + 1, 4, 12))`. Nested groups contribute their selected representative, not every descendant. A target can change a request’s choice without replacing the shard winner: two faults for the same leaf, address family and destination within ten minutes deprioritize that path. Each shard retains at most 256 such keys.
 
@@ -70,7 +74,7 @@ Latency uses a halving moving average:
 
 The first sample initializes the average. This is dae `min_moving_avg` behavior: recent changes matter quickly without making one jitter sample authoritative.
 
-`SelectionNetwork::Tcp` and `SelectionNetwork::Udp` retain separate winners. TCP uses the TCP probe average, or the `(member tag, check_url)` average when the group has a custom target. UDP first uses `DataUdp`, then `DnsUdp`; if no eligible candidate has real UDP ranking evidence in either domain's retained moving average for the selected address family, it mirrors the TCP selection. Synthetic dial-failure samples alone do not disable this mirror; evicting real samples from the history ring does not erase retained ranking evidence. This gives the effective fallback order `DataUdp → DnsUdp → TCP`.
+`SelectionNetwork::Tcp` and `SelectionNetwork::Udp` retain separate winners. TCP uses the TCP probe average, or the `(member tag, check_url)` average when the group has a custom target. Without an affinity hit, UDP first uses `DataUdp`, then `DnsUdp`; only with `tcp_udp_affinity: false`, if no eligible candidate has real UDP ranking evidence in either domain's retained moving average for the selected address family, it mirrors the TCP selection. Synthetic dial-failure samples alone do not disable this mirror; evicting real samples from the history ring does not erase retained ranking evidence. This gives the effective fallback order `DataUdp → DnsUdp → TCP`.
 
 The effective tolerance is `max(configured tolerance, 1 ms)` (`group.tolerance.max(1)`). The incumbent stays selected while:
 

@@ -18,6 +18,7 @@ fn node(name: &str) -> Node {
 
 fn group(name: &str, policy: GroupPolicy, nodes: &[Node]) -> Group {
     Group {
+        tcp_udp_affinity: true,
         id: Uuid::new_v5(&NODE_ID_NAMESPACE, name.as_bytes()),
         name: name.to_owned(),
         icon: None,

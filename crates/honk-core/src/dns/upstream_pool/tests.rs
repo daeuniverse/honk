@@ -100,6 +100,7 @@ fn test_group(
     node_ids: Vec<uuid::Uuid>,
 ) -> Group {
     Group {
+        tcp_udp_affinity: true,
         id: uuid::Uuid::new_v4(),
         name: name.into(),
         icon: None,

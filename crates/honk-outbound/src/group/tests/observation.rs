@@ -626,3 +626,143 @@ fn cached_tag_ambiguity_does_not_fabricate_a_previous_member_identity() {
         Some(nodes[0].id)
     );
 }
+
+#[test]
+fn affinity_packet_initial_family_limits_bootstrap_and_warm_peek_commits() {
+    let nodes: Vec<_> = (0..8)
+        .map(|i| make_node(uuid::Uuid::from_u128(i + 1), &i.to_string()))
+        .collect();
+    let land = Node {
+        outbound: honk_config::node::OutboundConfig::Trojan(Default::default()),
+        ..make_node(nid("land"), "land")
+    };
+    let mut g = make_group(
+        "g",
+        GroupPolicy::Score,
+        nodes.iter().map(|n| n.id).collect(),
+    );
+    g.groups.push("routed".into());
+    let mut child = make_group("routed", GroupPolicy::Selector, vec![nodes[0].id]);
+    child.exit = Some("land".into());
+    let up = Arc::new(AliveDialerSet::new());
+    let mut all = nodes.clone();
+    all.push(land);
+    let m = GroupManager::with_alive_set(&[g, child], &all, Some(up.clone()));
+    let pick = |f, spec| {
+        observer().sync_scope(|| {
+            m.dial_plan_with_routes("g", &context(SelectionNetwork::Udp, f), None, true, spec)
+                .0
+        })
+    };
+    let pin = |i: usize| {
+        m.publish_override(
+            "g",
+            &SelectorMember::Node(nodes[i].id),
+            SelectorNetworks::Tcp,
+        )
+        .unwrap()
+        .run_callbacks()
+    };
+    let snapshot = || {
+        let s = m.shard("g", SelectionNetwork::Udp).unwrap().lock();
+        (s.epoch, s.coverage, s.counts.fail_streak_excluded, s.winner)
+    };
+    pick(IpVersion::V4, false);
+    pin(1);
+    let before = snapshot();
+    assert_eq!(pick(IpVersion::V4, true).entries[0].node.id, nodes[1].id);
+    assert_eq!(snapshot(), before);
+    assert_eq!(pick(IpVersion::V4, false).entries[0].node.id, nodes[1].id);
+    assert_eq!(snapshot().3, Some(nodes[1].id));
+    assert_eq!(snapshot().1, before.1);
+    pin(7);
+    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        for n in &nodes {
+            up.apply_signal(ForceDown(n.id, domain, IpVersion::V6));
+        }
+    }
+    let before = snapshot();
+    for spec in [true, false, false] {
+        let result = pick(IpVersion::V6, spec);
+        assert_eq!(result.health_family, IpVersion::V4);
+        assert_ne!(result.entries[0].node.id, nodes[7].id);
+        let facts = result.observation.unwrap();
+        assert_eq!(
+            facts
+                .decisions
+                .iter()
+                .filter(|d| d.group_name == "g")
+                .count(),
+            2
+        );
+        assert_eq!(snapshot(), before);
+    }
+    assert_eq!(pick(IpVersion::V4, false).entries[0].node.id, nodes[7].id);
+    assert_eq!(snapshot().3, Some(nodes[7].id));
+}
+
+#[test]
+fn affinity_packet_ordinary_miss_leaves_coverage_and_membership_untouched() {
+    let front = make_node(nid("front"), "front");
+    let land = Node {
+        outbound: honk_config::node::OutboundConfig::Trojan(Default::default()),
+        ..make_node(nid("land"), "land")
+    };
+    let other = make_node(nid("other"), "other");
+    let mut child = make_group("child", GroupPolicy::Fallback, vec![front.id, land.id]);
+    child.exit = Some("land".into());
+    let mut g = make_subgroup("g", GroupPolicy::Score, &["child"]);
+    g.nodes.push(other.id);
+    let m = GroupManager::new(&[g, child], &[front.clone(), land.clone(), other.clone()]);
+    let ctx = context(SelectionNetwork::Udp, IpVersion::V4);
+    m.selection_plan_for_target("g", &ctx);
+    m.publish_override(
+        "g",
+        &SelectorMember::Group("child".into()),
+        SelectorNetworks::Tcp,
+    )
+    .unwrap()
+    .run_callbacks();
+    let capture = || {
+        let s = m.shard("g", SelectionNetwork::Udp).unwrap().lock();
+        (s.epoch, s.coverage, s.counts.fail_streak_excluded, s.winner)
+    };
+    let before = capture();
+    let packet = observer().sync_scope(|| m.node_packet_dial_plan("g", &ctx, None).0);
+    assert_eq!(packet.entries[0].node.id, other.id);
+    assert!(
+        packet
+            .observation
+            .unwrap()
+            .decisions
+            .iter()
+            .any(|d| d.group_name == "g" && !d.applied)
+    );
+    assert_eq!(capture(), before);
+    assert!(
+        m.shard("g", SelectionNetwork::Udp)
+            .unwrap()
+            .lock()
+            .contains(front.id)
+    );
+}
+
+#[test]
+fn affinity_records_previous_udp_member_before_cache_update() {
+    let [a, b] = [nid("a"), nid("b")];
+    for policy in [GroupPolicy::URLTest, GroupPolicy::Fallback] {
+        let nodes = [make_node(a, "a"), make_node(b, "b")];
+        let m = GroupManager::new(&[make_group("g", policy, vec![a, b])], &nodes);
+        let ctx = context(SelectionNetwork::Udp, IpVersion::V4);
+        for (previous, next) in [(None, b), (Some(b), a)] {
+            m.publish_override("g", &SelectorMember::Node(next), SelectorNetworks::Tcp)
+                .unwrap()
+                .run_callbacks();
+            let plan = observer().sync_scope(|| m.selection_plan_for_target("g", &ctx));
+            let facts = plan.observation.unwrap();
+            assert_eq!(facts.decisions[0].reason, "udp_tcp_affinity");
+            assert_eq!(member_id(&facts.decisions[0].previous_member), previous);
+            assert_eq!(plan.entries[0].node.id, next);
+        }
+    }
+}

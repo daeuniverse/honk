@@ -31,7 +31,10 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::observe::{
-    catalog::{CatalogIdentity, check_url, interrupt_connections, member_id, selection, tolerance},
+    catalog::{
+        CatalogIdentity, check_url, interrupt_connections, member_id, selection, tcp_udp_affinity,
+        tolerance,
+    },
     timestamp,
 };
 
@@ -612,7 +615,8 @@ fn group_config_value(manager: &GroupManager, group: &Group, identity: &CatalogI
         "check_interval": group.check_interval.filter(|value| *value > 0),
         "tolerance": tolerance(group),
         "idle_timeout": group.idle_timeout,
-        "interrupt_connections": interrupt_connections(group)
+        "interrupt_connections": interrupt_connections(group),
+        "tcp_udp_affinity": tcp_udp_affinity(group)
     })
 }
 

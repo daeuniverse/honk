@@ -1,7 +1,5 @@
-//! Per-policy picks over an already-flattened, already-filtered candidate
-//! set: Selector precedence, URLTest lowest-latency with tolerance
-//! hysteresis and separate TCP/UDP selections, LoadBalance round-robin,
-//! Fallback first-alive pinning, plus the latency ranking they share.
+//! Policy picks over filtered rows. TCP preference cannot authorize a route
+//! or substitute an unoffered child representative.
 
 use super::*;
 use score::selection::TcpFallbackMode;
@@ -145,70 +143,81 @@ impl GroupManager {
         );
     }
 
-    pub(super) fn pick_score<'a>(
+    pub(super) fn score_tcp_affinity_target<'a>(
         &self,
-        view: ScoreView<'_, 'a>,
-        group: &'a Group,
-        context: &ScoreSelectionContext,
-        (effects, trace): (SelectionEffects, Option<&mut GroupTrace>),
-    ) -> Option<Candidate<'a>> {
-        self.choose_hot(view.origins, view, group, context, effects, trace)
+        group: &Group,
+        rows: &[Candidate<'a>],
+        selector: Option<&SelectorState>,
+    ) -> (Option<uuid::Uuid>, Option<&'a str>) {
+        if !group.tcp_udp_affinity {
+            return (None, None);
+        }
+        match self.plan_selector_member(group, SelectionNetwork::Tcp, selector) {
+            Some(GroupMember::Node(n)) => (Some(n.id), None),
+            Some(GroupMember::Group(g)) => rows
+                .iter()
+                .find(|r| Self::same_member(r.member(), GroupMember::Group(g)))
+                .map_or((None, None), |r| {
+                    (Some(r.node.id), r.via.map(|v| v.name.as_str()))
+                }),
+            None => {
+                let winner = self
+                    .shard(&group.name, SelectionNetwork::Tcp)
+                    .and_then(|tcp| {
+                        let tcp = tcp.lock();
+                        tcp.winner.filter(|_| tcp.current(&self.score_authority))
+                    });
+                (winner, None)
+            }
+        }
     }
-    pub(super) fn pick_packet_score<'a>(
-        &self,
-        candidates: &[Candidate<'a>],
-        group: &'a Group,
-        context: &ScoreSelectionContext,
-        bootstrap: Option<(ScoreSelectionContext, Vec<Candidate<'a>>)>,
-        (commit, trace): (bool, Option<&mut GroupTrace>),
-    ) -> Option<Candidate<'a>> {
-        let view = ScoreView {
-            origins: bootstrap.as_ref().map_or(candidates, |(_, rows)| rows),
-            tcp_fallback: TcpFallbackMode::NoFallback,
-            ..Default::default()
-        };
-        self.choose_hot(
-            candidates,
-            view,
-            group,
-            context,
-            if commit && bootstrap.is_some() {
-                SelectionEffects::Apply
-            } else {
-                SelectionEffects::Peek
-            },
-            trace,
-        )
-    }
-    fn choose_hot<'a>(
+
+    pub(super) fn choose_hot<'a>(
         &self,
         rows: &[Candidate<'a>],
         view: ScoreView<'_, 'a>,
         group: &'a Group,
         context: &ScoreSelectionContext,
-        effects: SelectionEffects,
-        trace: Option<&mut GroupTrace>,
+        (effects, trace): (SelectionEffects, Option<&mut GroupTrace>),
+        v4_available: impl FnOnce(uuid::Uuid, Option<&str>) -> bool,
     ) -> Option<Candidate<'a>> {
         use std::borrow::Cow;
-        let mut shard = self.shard(&group.name, context.network)?.lock();
+        let cell = self.shard(&group.name, context.network)?;
+        let mut shard = cell.lock();
         if !shard.current(&self.score_authority) {
             return None;
         }
+        let prepare = effects.prepares_score() || shard.hot.is_empty();
+        let pref = if prepare && let Some(p) = view.preferred {
+            if view.canonical {
+                PoolPreferred::Admit(p)
+            } else if let Some(hint) = shard.v4_probe(view, p) {
+                // Child previews can acquire selector, health and other shard locks.
+                drop(shard);
+                let retain = v4_available(p, hint.as_deref());
+                shard = cell.lock();
+                if !shard.current(&self.score_authority) {
+                    return None;
+                }
+                if retain {
+                    PoolPreferred::Retain(p)
+                } else {
+                    PoolPreferred::Defer(p)
+                }
+            } else {
+                PoolPreferred::None
+            }
+        } else {
+            PoolPreferred::None
+        };
         let now = Instant::now();
-        let slots = if effects.prepares_score() || shard.hot.is_empty() {
-            shard.pool(view.origins, view.withdrawn, view.health_filtered)
+        let previous_winner = shard.winner;
+        let slots = if prepare {
+            shard.pool(view, pref, now)
         } else {
             Cow::Borrowed(shard.hot.as_slice())
         };
-        let mut keys = [uuid::Uuid::nil(); score::HOT_MAX];
-        let mut len = 0;
-        for s in slots
-            .iter()
-            .filter(|s| rows.iter().any(|c| c.node.id == s.node))
-        {
-            keys[len] = s.node;
-            len += 1;
-        }
+        let (keys, len) = score::Score::request_keys(&slots, rows);
         let keys = &keys[..len];
         let projected = !effects.applies() && matches!(slots, Cow::Owned(_));
         if effects.applies()
@@ -223,18 +232,34 @@ impl GroupManager {
                         .is_some_and(|m| m.closed() || m.due(now))
                 }))
         {
-            shard.install(owned, now);
+            let preferred = view
+                .preferred
+                .filter(|&p| !view.retry && shard.eligible_preference(p, keys, context, now));
+            shard.install(owned, preferred, now);
         }
-        let normal = shard.rank(keys, context, now);
+        let (normal, used_affinity) = shard.rank_with_preferred(keys, context, now, view.preferred);
+        if (effects.applies() || view.commit_affinity_only && !projected)
+            && !view.retry
+            && used_affinity
+            && let Some(p) = normal
+            && shard.contains(p)
+            && shard.winner != Some(p)
+        {
+            shard.align_winner(p, now);
+        }
         let id = normal.or_else(|| {
             (view.tcp_fallback == TcpFallbackMode::TrippedFallback)
                 .then(|| shard.rank_tripped_tcp_fallback(keys))
                 .flatten()
         });
         if let Some(d) = trace.and_then(GroupTrace::row) {
-            d.previous_leaf_node_id = shard.winner;
+            d.previous_leaf_node_id = previous_winner;
             d.metric = Some("score");
-            d.reason = "score_hot_pool";
+            d.reason = if used_affinity {
+                "udp_tcp_affinity"
+            } else {
+                "score_hot_pool"
+            };
             d.scores(rows.iter().map(|c| {
                 let m = shard.members.get(&c.node.id);
                 (
@@ -258,7 +283,10 @@ impl GroupManager {
             }
         }
         let id = id?;
-        let mut candidate = rows.iter().find(|r| r.node.id == id)?.clone();
+        let mut candidate = rows
+            .iter()
+            .find(|r| r.matches_leaf(id, view.pinned_via.filter(|_| used_affinity)))?
+            .clone();
         candidate.attribution.insert(
             0,
             (
@@ -274,21 +302,107 @@ impl GroupManager {
         Some(candidate)
     }
 
-    /// URLTest policy: lowest-latency alive candidate with tolerance-based
-    /// stable selection. TCP and UDP keep independent selections (sing-box
-    /// `selectedOutboundTCP` / `selectedOutboundUDP`); TCP ranks by TCP
-    /// probes, UDP by DataUDP → DnsUDP → TCP probe latency. A sub-group
-    /// candidate ranks by its representative leaf's latency, and selection
-    /// identity is the member tag (so a sub-group's internal leaf change
-    /// does not by itself switch the parent's selection).
+    /// A manual choice has exact identity; automatic caches only carry tags.
+    pub(super) fn member_affinity(
+        &self,
+        group: &Group,
+        rows: &[Candidate<'_>],
+        selector: Option<&SelectorState>,
+        family: IpVersion,
+    ) -> Option<(usize, Duration)> {
+        if !group.tcp_udp_affinity {
+            return None;
+        }
+        let tcp = SelectionNetwork::Tcp;
+        let by_tag = |tag: &str| rows.iter().position(|c| c.tag() == tag);
+        let (index, latency) = if let Some(m) = self.plan_selector_member(group, tcp, selector) {
+            (
+                rows.iter().position(|r| Self::same_member(m, r.member()))?,
+                Duration::MAX,
+            )
+        } else if group.policy == GroupPolicy::URLTest {
+            let cache = self.urltest_cache.read();
+            let entry = cache.get(&group.name)?.get(tcp)?;
+            (by_tag(&entry.tag)?, entry.latency)
+        } else {
+            let cache = self.fallback_cache.read();
+            (
+                by_tag(cache.get(&group.name)?[tcp.slot()].as_deref()?)?,
+                Duration::MAX,
+            )
+        };
+        let demoted =
+            |r: &Candidate<'_>| self.failure_demoted(r.node, SelectionNetwork::Udp, family, None);
+        if group.policy == GroupPolicy::URLTest
+            && demoted(&rows[index])
+            && !rows.iter().all(demoted)
+        {
+            return None;
+        }
+        Some((index, latency))
+    }
+
+    fn pick_affinity(
+        &self,
+        group: &Group,
+        c: &Candidate<'_>,
+        latency: Duration,
+        effects: SelectionEffects,
+        mut trace: Option<&mut GroupTrace>,
+    ) {
+        let udp = SelectionNetwork::Udp;
+        let urltest = group.policy == GroupPolicy::URLTest;
+        if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
+            d.reason = "udp_tcp_affinity";
+            if urltest {
+                d.metric = Some("tcp_selection");
+                d.tolerance_ms = None;
+            }
+        }
+        let mut unchanged = |previous: &str| {
+            if let Some(t) = trace.as_deref_mut() {
+                t.previous_tag(self, group, previous);
+            }
+            previous == c.tag()
+        };
+        let same = if urltest {
+            self.urltest_cache
+                .read()
+                .get(&group.name)
+                .and_then(|s| s.get(udp))
+                .is_some_and(|entry| unchanged(&entry.tag))
+        } else {
+            self.fallback_cache
+                .read()
+                .get(&group.name)
+                .and_then(|s| s[udp.slot()].as_deref())
+                .is_some_and(unchanged)
+        };
+        if effects.applies()
+            && !same
+            && if urltest {
+                self.cache_urltest_selection(group, udp, c, latency)
+            } else {
+                self.cache_fallback_selection(group, udp, c)
+            }
+        {
+            self.maybe_interrupt(&group.name, udp);
+        }
+    }
+
     pub(super) fn pick_urltest<'a>(
         &self,
         candidates: &[Candidate<'a>],
         group: &Group,
         network: SelectionNetwork,
         ipver: IpVersion,
+        affinity: Option<(usize, Duration)>,
         (effects, mut trace): (SelectionEffects, Option<&mut GroupTrace>),
     ) -> Candidate<'a> {
+        if let Some((index, latency)) = affinity {
+            self.pick_affinity(group, &candidates[index], latency, effects, trace);
+            return candidates[index].clone();
+        }
         let tolerance = Duration::from_millis(group.tolerance.max(1));
         if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
             d.metric = Some("sorting_latency");
@@ -296,9 +410,10 @@ impl GroupManager {
             d.reason = "lowest_latency";
         };
 
-        // Without real UDP ranking evidence, keep the TCP-chosen member.
+        // Opt-out retains the legacy mirror only without real UDP evidence.
         // Synthetic dial failures alone must not disable this mirror.
         if network == SelectionNetwork::Udp
+            && !group.tcp_udp_affinity
             && !self.alive_set.as_ref().is_some_and(|alive| {
                 candidates.iter().any(|c| {
                     alive
@@ -442,22 +557,19 @@ impl GroupManager {
         cursor % candidates.len()
     }
 
-    /// Fallback policy: first alive candidate in member order, pinned.
-    ///
-    /// The pinned member tag is kept while it remains in the alive
-    /// candidate set; only its death triggers re-evaluation (next alive in
-    /// member order). A recovered higher-preference member does NOT
-    /// immediately win the pin back — deliberate hysteresis: failback
-    /// flapping (a marginally-preferred member oscillating alive/dead
-    /// would yank every connection twice) costs more than staying on a
-    /// working lower-preference member until it actually fails.
+    /// Fallback keeps a live selection unless UDP can rejoin TCP.
     pub(super) fn pick_fallback(
         &self,
         candidates: &[Candidate<'_>],
         group: &Group,
         network: SelectionNetwork,
+        affinity: Option<(usize, Duration)>,
         (effects, mut trace): (SelectionEffects, Option<&mut GroupTrace>),
     ) -> usize {
+        if let Some((index, latency)) = affinity {
+            self.pick_affinity(group, &candidates[index], latency, effects, trace);
+            return index;
+        }
         if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
             d.reason = "first_alive";
         };
@@ -561,9 +673,7 @@ impl GroupManager {
     /// group has a custom `check_url`, by the per-(node, url) probe average
     /// (sing-box urltest `url` option). UDP ranks by the DataUDP then
     /// DNS-UDP averages only — a node with no UDP measurement ranks
-    /// `Duration::MAX` (never its TCP latency), so UDP-proven nodes always
-    /// beat UDP-unproven ones; the all-no-UDP-data case is handled
-    /// separately by the TCP mirror in [`GroupManager::pick_urltest`].
+    /// `Duration::MAX` (never its TCP latency). Affinity precedes ranking.
     pub(super) fn node_latency(
         &self,
         node: &Node,

@@ -678,6 +678,9 @@ pub struct Group {
     /// Serialized only when `own.interrupt_connections` is set.
     #[serde(skip_serializing)]
     pub interrupt_connections: bool,
+    /// Prefer the TCP choice for eligible automatic UDP selections (default true).
+    #[serde(skip_serializing)]
+    pub tcp_udp_affinity: bool,
     /// Source metadata used when resolving group defaults.
     #[serde(skip)]
     pub own: OwnOptions,
@@ -702,6 +705,7 @@ impl Default for Group {
             tolerance: default_tolerance(),
             idle_timeout: None,
             interrupt_connections: false,
+            tcp_udp_affinity: true,
             own: OwnOptions::default(),
             created_at: chrono::Utc::now(),
         }
@@ -713,6 +717,7 @@ impl Default for Group {
 pub struct OwnOptions {
     pub tolerance: bool,
     pub interrupt_connections: bool,
+    pub tcp_udp_affinity: bool,
     /// Whether source resolution opted this unfiltered group into all proxy nodes.
     #[doc(hidden)]
     pub implicit_all_nodes: bool,
@@ -728,6 +733,8 @@ impl Serialize for Group {
             tolerance: Option<u64>,
             #[serde(skip_serializing_if = "Option::is_none")]
             interrupt_connections: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tcp_udp_affinity: Option<bool>,
         }
         Wire {
             group: self,
@@ -736,6 +743,7 @@ impl Serialize for Group {
                 .own
                 .interrupt_connections
                 .then_some(self.interrupt_connections),
+            tcp_udp_affinity: self.own.tcp_udp_affinity.then_some(self.tcp_udp_affinity),
         }
         .serialize(serializer)
     }
@@ -743,7 +751,7 @@ impl Serialize for Group {
 
 impl<'de> Deserialize<'de> for Group {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // The two options are `Option` here so that which ones the source set is recorded.
+        // Preserve explicit values even when they equal the engine defaults.
         #[derive(Deserialize)]
         #[serde(rename = "Group")]
         struct Wire {
@@ -776,6 +784,8 @@ impl<'de> Deserialize<'de> for Group {
             idle_timeout: Option<u64>,
             #[serde(default)]
             interrupt_connections: Option<bool>,
+            #[serde(default)]
+            tcp_udp_affinity: Option<bool>,
             #[serde(default = "chrono::Utc::now")]
             created_at: chrono::DateTime<chrono::Utc>,
         }
@@ -796,9 +806,11 @@ impl<'de> Deserialize<'de> for Group {
             tolerance: wire.tolerance.unwrap_or_else(default_tolerance),
             idle_timeout: wire.idle_timeout,
             interrupt_connections: wire.interrupt_connections.unwrap_or_default(),
+            tcp_udp_affinity: wire.tcp_udp_affinity.unwrap_or(true),
             own: OwnOptions {
                 tolerance: wire.tolerance.is_some(),
                 interrupt_connections: wire.interrupt_connections.is_some(),
+                tcp_udp_affinity: wire.tcp_udp_affinity.is_some(),
                 ..Default::default()
             },
             created_at: wire.created_at,
@@ -850,14 +862,13 @@ pub enum GroupPolicy {
     #[default]
     Selector,
     /// Auto-select lowest-latency node with tolerance (like sing-box urltest).
-    /// Keeps separate selections for TCP and UDP (sing-box semantics).
+    /// UDP prefers an eligible TCP selection unless affinity is disabled.
     URLTest,
     /// Round-robin across alive nodes (dae `roundrobin`). Each group keeps an
     /// independent rotation counter.
     #[serde(alias = "roundrobin")]
     LoadBalance,
-    /// First alive node in declaration order, pinned until it dies. A
-    /// recovered higher-preference node does not immediately win the pin back.
+    /// Keep the first live member until it fails or UDP can follow TCP again.
     Fallback,
     /// Reliability-aware automatic selection trained by real connection outcomes.
     Score,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::group::{PoolPreferred, ScorePin, ScoreView};
 use crate::shared_error::{EpisodeFence, next_episode};
 
 const TRIP: u32 = 3;
@@ -56,7 +57,7 @@ impl Member {
             .as_ref()
             .map(|(d, a, t, _)| (*d, *a, t.as_ref()))
     }
-    fn promotable(&self, now: Instant) -> bool {
+    pub(in crate::group) fn promotable(&self, now: Instant) -> bool {
         self.closed() && self.slow_flows < 2 && self.cooldown.is_none_or(|end| end <= now)
     }
     fn success(&mut self) {
@@ -88,7 +89,25 @@ impl Member {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Default)]
+pub(super) enum TcpWaveTarget {
+    #[default]
+    None,
+    Leaf(Uuid),
+    OpaquePin,
+}
+
+impl TcpWaveTarget {
+    pub(super) fn leaf(self) -> Option<Uuid> {
+        if let Self::Leaf(id) = self {
+            Some(id)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub(in crate::group) struct Slot {
     pub(in crate::group) node: Uuid,
     via: Option<Arc<str>>,
@@ -117,7 +136,7 @@ pub struct Score {
     sequence: u64,
     canary: Option<Canary>,
     challenger: Option<Uuid>,
-    last_wave: Option<Instant>,
+    pub(super) last_wave: Option<Instant>,
     last_switch: Option<Instant>,
     last_switch_event: Option<ScoreSwitchEvent>,
     canary_rollbacks: u64,
@@ -132,9 +151,35 @@ pub struct Score {
     pub(in crate::group) counts: ScoreReasonCounters,
     pub(in crate::group) coverage: ScoreVerificationCounters,
     pub(in crate::group) dial_only: bool,
-    pub(in crate::group) pinned: bool,
+    pub(in crate::group) pin: ScorePin,
     pub(in crate::group) cold_cursor: usize,
     pub(in crate::group) cold_at: Option<Instant>,
+}
+
+impl<'r, 'n> ScoreView<'r, 'n> {
+    fn representative(self, slot: &Slot) -> Uuid {
+        slot.via
+            .as_deref()
+            .and_then(|v| {
+                self.origins
+                    .iter()
+                    .find(|r| r.via.is_some_and(|g| g.name == v))
+            })
+            .map_or(slot.node, |r| r.node.id)
+    }
+    fn removed(self, slot: &Slot) -> bool {
+        self.health_filtered
+            .is_some_and(|dead| UniqueCandidateIds::contains(dead, slot.node))
+            || slot
+                .via
+                .as_deref()
+                .is_some_and(|v| self.withdrawn.contains(&v))
+    }
+    fn preferred_row(self, id: Uuid) -> Option<&'r Candidate<'n>> {
+        self.origins
+            .iter()
+            .find(|r| r.matches_leaf(id, self.pinned_via))
+    }
 }
 
 impl Score {
@@ -170,7 +215,7 @@ impl Score {
             counts: Default::default(),
             coverage: Default::default(),
             dial_only: false,
-            pinned: false,
+            pin: ScorePin::Unpinned,
             cold_cursor: 0,
             cold_at: None,
         }
@@ -233,57 +278,200 @@ impl Score {
         self.hot.iter().any(|s| s.node == id)
     }
 
+    pub(in crate::group) fn request_keys(
+        slots: &[Slot],
+        rows: &[Candidate<'_>],
+    ) -> ([Uuid; HOT_MAX], usize) {
+        let mut keys = [Uuid::nil(); HOT_MAX];
+        let mut len = 0;
+        for slot in slots {
+            if rows.iter().any(|r| r.node.id == slot.node) {
+                keys[len] = slot.node;
+                len += 1;
+            }
+        }
+        (keys, len)
+    }
+
+    pub(in crate::group) fn affinity_ready(&self, id: Uuid, now: Instant) -> bool {
+        self.members.get(&id).is_some_and(|m| m.promotable(now))
+            && (self.winner == Some(id)
+                || self.slow_until.is_none_or(|end| now >= end)
+                || !self
+                    .winner
+                    .is_some_and(|w| self.members.get(&w).is_some_and(Member::closed)))
+    }
+
+    pub(in crate::group) fn eligible_preference(
+        &self,
+        id: Uuid,
+        hot: &[Uuid],
+        context: &ScoreSelectionContext,
+        now: Instant,
+    ) -> bool {
+        hot.contains(&id)
+            && self.affinity_ready(id, now)
+            && !context
+                .target_family
+                .zip(context.target.as_ref())
+                .is_some_and(|(family, target)| self.avoided(id, family, target, now))
+    }
+
+    pub(in crate::group) fn rank_with_preferred(
+        &self,
+        hot: &[Uuid],
+        context: &ScoreSelectionContext,
+        now: Instant,
+        preferred: Option<Uuid>,
+    ) -> (Option<Uuid>, bool) {
+        if let Some(id) = preferred
+            && self.eligible_preference(id, hot, context, now)
+        {
+            return (Some(id), true);
+        }
+        (self.rank(hot, context, now), false)
+    }
+
+    // Only a missing admission or a threatened slot needs a canonical-family walk.
+    pub(in crate::group) fn v4_probe(
+        &self,
+        view: ScoreView<'_, '_>,
+        id: Uuid,
+    ) -> Option<Option<Arc<str>>> {
+        let slot = self.hot.iter().find(|s| s.node == id);
+        let row = view.origins.iter().find(|r| r.node.id == id);
+        match slot {
+            Some(s) if !view.removed(s) || view.representative(s) != id => None,
+            None if row.is_none() => None,
+            _ => Some(
+                row.and_then(|r| r.via)
+                    .map(|g| Arc::from(g.name.as_str()))
+                    .or_else(|| slot?.via.clone()),
+            ),
+        }
+    }
+
     pub(in crate::group) fn pool<'s>(
         &'s self,
-        rows: &[Candidate<'_>],
-        withdrawn: &[&str],
-        dead: Option<&UniqueCandidateIds>,
+        view: ScoreView<'_, '_>,
+        pref: PoolPreferred,
+        now: Instant,
     ) -> std::borrow::Cow<'s, [Slot]> {
+        use std::borrow::Cow;
         let k = capacity(self.members.len());
-        let changed = |slot: &Slot| {
-            dead.is_some_and(|d| d.contains(slot.node))
-                || slot.via.as_deref().is_some_and(|via| {
-                    withdrawn.contains(&via)
-                        || rows
-                            .iter()
-                            .any(|r| r.via.is_some_and(|g| g.name == via) && r.node.id != slot.node)
-                })
+        let rows = view.origins;
+        let (admit, retain, defer) = match pref {
+            PoolPreferred::Admit(p) => (Some(p), None, None),
+            PoolPreferred::Retain(p) => (Some(p), Some(p), None),
+            PoolPreferred::Defer(p) => (None, None, Some(p)),
+            PoolPreferred::None => (None, None, None),
+        };
+        let usable = |slots: &[Slot]| {
+            slots.iter().any(|s| {
+                Some(s.node) != defer
+                    && self.members.get(&s.node).is_some_and(Member::closed)
+                    && rows.iter().any(|r| r.node.id == s.node)
+            })
+        };
+        let wanted = |p: Uuid| {
+            self.members.get(&p).is_some_and(|m| m.promotable(now))
+                && rows.iter().any(|r| r.node.id == p)
+        };
+        let changed = |s: &Slot| {
+            view.representative(s) != s.node || (retain != Some(s.node) && view.removed(s))
         };
         if !self.hot.iter().any(changed)
-            && (self.hot.len() >= k || rows.iter().all(|r| self.contains(r.node.id)))
+            && !admit.is_some_and(|p| !self.contains(p) && wanted(p))
+            && !defer.is_some_and(|p| !self.contains(p) && !usable(&self.hot) && wanted(p))
+            && (self.hot.len() >= k
+                || rows
+                    .iter()
+                    .all(|r| self.contains(r.node.id) || defer == Some(r.node.id)))
         {
-            return std::borrow::Cow::Borrowed(&self.hot);
+            return Cow::Borrowed(&self.hot);
         }
         let mut slots: Vec<Slot> = Vec::with_capacity(k);
-        for slot in &self.hot {
-            let via = slot.via.as_deref();
-            let next = via
-                .and_then(|v| rows.iter().find(|r| r.via.is_some_and(|g| g.name == v)))
-                .map_or(slot.node, |r| r.node.id);
-            if !dead.is_some_and(|d| d.contains(next))
-                && !via.is_some_and(|v| withdrawn.contains(&v))
-                && !slots.iter().any(|s| s.node == next)
+        for old in &self.hot {
+            let next = Slot {
+                node: view.representative(old),
+                via: old.via.clone(),
+            };
+            if ((retain == Some(old.node) && next.node == old.node) || !view.removed(&next))
+                && !slots.iter().any(|s| s.node == next.node)
             {
-                slots.push(Slot {
-                    node: next,
-                    via: slot.via.clone(),
-                });
+                slots.push(next);
             }
+        }
+        let insert = |slots: &mut Vec<Slot>, row: &Candidate<'_>| {
+            let node = row.node.id;
+            let via = row.via.map(|g| g.name.as_str());
+            if slots
+                .iter()
+                .any(|s| s.node == node || via.is_some() && s.via.as_deref() == via)
+            {
+                return;
+            }
+            let slot = Slot {
+                node,
+                via: via.map(Arc::from),
+            };
+            if slots.len() < k {
+                slots.push(slot);
+            } else {
+                let protected = self.canary.filter(|c| now < c.opened + CANARY);
+                if let Some(victim) = slots
+                    .iter_mut()
+                    .filter(|s| {
+                        Some(s.node) != self.winner
+                            && protected
+                                .is_none_or(|c| s.node != c.previous && s.node != c.candidate)
+                    })
+                    .max_by_key(|s| {
+                        (
+                            s.via.is_none(),
+                            self.members
+                                .get(&s.node)
+                                .map_or(Duration::MAX, |m| self.latency(m)),
+                        )
+                    })
+                {
+                    *victim = slot;
+                }
+            }
+        };
+        if let Some(p) = admit.filter(|&p| wanted(p))
+            && let Some(row) = view.preferred_row(p)
+        {
+            insert(&mut slots, row);
         }
         for row in rows {
-            if slots.len() >= k {
+            if slots.len() == k {
                 break;
             }
-            if !slots.iter().any(|s| s.node == row.node.id) {
-                slots.push(Slot {
-                    node: row.node.id,
-                    via: row.via.map(|g| Arc::from(g.name.as_str())),
-                });
+            if Some(row.node.id) != defer {
+                insert(&mut slots, row);
             }
         }
-        std::borrow::Cow::Owned(slots)
+        // A retained but tripped or request-invisible alternative cannot serve UDP.
+        if let Some(p) = defer
+            && !usable(&slots)
+            && wanted(p)
+            && let Some(row) = view.preferred_row(p)
+        {
+            insert(&mut slots, row);
+        }
+        if slots == self.hot {
+            Cow::Borrowed(&self.hot)
+        } else {
+            Cow::Owned(slots)
+        }
     }
-    pub(in crate::group) fn install(&mut self, hot: Vec<Slot>, now: Instant) {
+    pub(in crate::group) fn install(
+        &mut self,
+        hot: Vec<Slot>,
+        preferred: Option<Uuid>,
+        now: Instant,
+    ) {
         self.hot = hot;
         self.epoch += 1;
         self.challenger = None;
@@ -293,7 +481,14 @@ impl Score {
         {
             self.rollback(c, now);
         } else if self.winner.is_none_or(|id| !self.contains(id)) {
-            self.escape(now);
+            if let Some(p) = preferred
+                && self.contains(p)
+                && self.members.get(&p).is_some_and(|m| m.promotable(now))
+            {
+                self.align_winner(p, now);
+            } else {
+                self.escape(now);
+            }
         }
     }
     fn next(&mut self) -> u64 {
@@ -340,7 +535,7 @@ impl Score {
         }
         self.slow_trial = None;
         self.slow_until = None;
-        self.pinned = false;
+        self.pin = ScorePin::Unpinned;
         self.pressure_at = None;
         self.last_switch = Some(now);
     }
@@ -417,7 +612,7 @@ impl Score {
     }
 
     fn record_winner(&mut self, to: Option<Uuid>, reason: ScoreSwitchReason, at: Instant) {
-        let reason = if self.last_switch_event.is_none() && to.is_some() {
+        let reason = if self.last_switch_event.is_none() && self.winner.is_none() && to.is_some() {
             ScoreSwitchReason::Initial
         } else {
             reason
@@ -431,10 +626,23 @@ impl Score {
     }
 
     fn switch(&mut self, to: Option<Uuid>, reason: ScoreSwitchReason, now: Instant) {
+        self.change_winner(to, Some(reason), now);
+    }
+    pub(in crate::group) fn align_winner(&mut self, id: Uuid, now: Instant) {
+        self.change_winner(Some(id), None, now);
+    }
+    fn change_winner(&mut self, to: Option<Uuid>, reason: Option<ScoreSwitchReason>, now: Instant) {
         if self.winner != to {
+            if let Some(m) = self.winner.and_then(|id| self.members.get_mut(&id)) {
+                m.slow_flows = 0;
+            }
             self.counts.ordinary_switch += u64::from(self.winner.is_some());
             self.last_switch = Some(now);
-            self.record_winner(to, reason, now);
+            if let Some(reason) = reason {
+                self.record_winner(to, reason, now);
+            } else {
+                self.winner = to;
+            }
         }
         self.challenger = None;
         self.slow_trial = None;
@@ -615,16 +823,28 @@ impl Score {
         self.pressure_at = Some(now);
         true
     }
-    pub(in crate::group) fn wave(
+    pub(super) fn wave_target(&self) -> TcpWaveTarget {
+        match self.pin {
+            ScorePin::Node(id) => TcpWaveTarget::Leaf(id),
+            ScorePin::Subgroup => TcpWaveTarget::OpaquePin,
+            ScorePin::Unpinned => self.winner.map_or(TcpWaveTarget::None, TcpWaveTarget::Leaf),
+        }
+    }
+
+    pub(super) fn accepts_wave(&self, opened: Instant) -> bool {
+        !self.dial_only
+            && self.last_wave.is_none_or(|at| opened > at)
+            && self.last_switch.is_none_or(|at| opened >= at)
+    }
+
+    pub(super) fn wave(
         &mut self,
         samples: &[(Uuid, Duration)],
         opened: Instant,
         now: Instant,
+        target: TcpWaveTarget,
     ) -> bool {
-        if self.dial_only
-            || self.last_wave.is_some_and(|at| opened <= at)
-            || self.last_switch.is_some_and(|at| opened < at)
-        {
+        if !self.accepts_wave(opened) {
             return false;
         }
         self.last_wave = Some(opened);
@@ -639,6 +859,24 @@ impl Score {
             .min_by_key(|(_, rtt)| *rtt)
             .copied();
         let incumbent = self.winner.filter(|id| self.members[id].closed());
+        let preferred = target.leaf().filter(|id| {
+            self.contains(*id) && self.members.get(id).is_some_and(|m| m.promotable(now))
+        });
+        if preferred.is_some() || matches!(target, TcpWaveTarget::OpaquePin) {
+            self.challenger = None;
+            let measured = preferred.filter(|p| samples.iter().any(|(id, _)| id == p));
+            if incumbent.is_none() {
+                if let Some(id) = measured.or_else(|| best.map(|(id, _)| id)) {
+                    self.switch(Some(id), ScoreSwitchReason::Failover, now);
+                }
+            } else if let Some(p) = measured
+                && incumbent != Some(p)
+                && self.affinity_ready(p, now)
+            {
+                self.align_winner(p, now);
+            }
+            return true;
+        }
         match (incumbent, best) {
             (None, Some((best, _))) => self.switch(Some(best), ScoreSwitchReason::Failover, now),
             (_, _) if self.slow_until.is_some_and(|end| now < end) => self.challenger = None,
@@ -667,6 +905,7 @@ impl Score {
         cold: impl Iterator<Item = Uuid>,
         readings: &HashMap<Uuid, Option<Duration>>,
         now: Instant,
+        preferred: Option<Uuid>,
     ) {
         let protected = self.canary.filter(|c| now < c.opened + CANARY);
         let mut changed = false;
@@ -698,6 +937,7 @@ impl Score {
                     .filter(|s| {
                         s.via.is_none()
                             && Some(s.node) != self.winner
+                            && Some(s.node) != preferred
                             && protected
                                 .is_none_or(|c| s.node != c.previous && s.node != c.candidate)
                     })
@@ -942,7 +1182,12 @@ mod telemetry_tests {
             [None, None]
         );
         s.dial_only = false;
-        s.wave(&[(id, Duration::from_millis(17))], now, now);
+        s.wave(
+            &[(id, Duration::from_millis(17))],
+            now,
+            now,
+            Default::default(),
+        );
         assert_eq!(metrics(&s, now).probe_rtt, Some(Duration::from_millis(17)));
     }
 
@@ -952,11 +1197,16 @@ mod telemetry_tests {
         let start = Instant::now();
         for finish_trial in [false, true] {
             let mut s = Score::new(SelectionNetwork::Tcp, [a, b]);
-            s.install([a, b].map(|node| Slot { node, via: None }).into(), start);
+            s.install(
+                [a, b].map(|node| Slot { node, via: None }).into(),
+                None,
+                start,
+            );
             s.wave(
                 &[(a, Duration::ZERO), (b, Duration::from_millis(2))],
                 start,
                 start,
+                Default::default(),
             );
             let slow = [Some(1024), None];
             for _ in 0..2 {
@@ -976,7 +1226,7 @@ mod telemetry_tests {
             assert_eq!(s.winner, None);
             assert_eq!(s.slow_trial, None);
             let at = start + SLOW_HOLD;
-            s.wave(&[(a, Duration::from_millis(4))], at, at);
+            s.wave(&[(a, Duration::from_millis(4))], at, at, Default::default());
             assert_eq!(s.winner, Some(a));
             let event = s.last_switch_event.unwrap();
             assert_eq!((event.reason, event.at), (ScoreSwitchReason::Failover, at));
@@ -991,6 +1241,7 @@ mod telemetry_tests {
         let mut tcp = Score::new(SelectionNetwork::Tcp, [a, b]);
         tcp.install(
             vec![Slot { node: a, via: None }, Slot { node: b, via: None }],
+            None,
             now,
         );
         let initial = tcp.last_switch_event.unwrap();

@@ -1,6 +1,8 @@
 use crate::alive::RouteHealthRevision;
 use crate::group::observation::GroupTrace;
-use crate::group::{DialKey, GroupMember, ScoreView, SelectorState, Target};
+use crate::group::{
+    DialKey, Group, GroupMember, GroupPolicy, PoolPreferred, ScoreView, SelectorState, Target,
+};
 
 use super::*;
 
@@ -996,7 +998,8 @@ impl super::GroupManager {
             });
             let candidate = candidate.and_then(|candidate| {
                 if ordinary_score {
-                    let picked = self.pick_score(
+                    let picked = self.choose_hot(
+                        std::slice::from_ref(&candidate),
                         ScoreView {
                             origins: std::slice::from_ref(&candidate),
                             tcp_fallback: rules.tcp_fallback,
@@ -1007,6 +1010,7 @@ impl super::GroupManager {
                         group,
                         context,
                         (effects, trace.as_deref_mut()),
+                        |_, _| false,
                     );
                     if picked.is_none()
                         && candidate.via.is_some()
@@ -1054,8 +1058,16 @@ impl super::GroupManager {
             candidates.extend(candidate);
             return (mode, candidates, ordinary_score);
         }
+        let affinity = if context.network == SelectionNetwork::Udp
+            && matches!(policy, GroupPolicy::URLTest | GroupPolicy::Fallback)
+        {
+            self.member_affinity(group, rows, rules.selector, context.health_family)
+        } else {
+            None
+        };
         if rules.cold_urltest
             && policy == honk_config::group::GroupPolicy::URLTest
+            && affinity.is_none()
             && !rows.iter().any(|candidate| {
                 self.node_latency(
                     candidate.node,
@@ -1100,6 +1112,7 @@ impl super::GroupManager {
                 group,
                 context.network,
                 context.health_family,
+                affinity,
                 (pin_effects, trace.as_deref_mut()),
             )),
             honk_config::group::GroupPolicy::LoadBalance => {
@@ -1116,43 +1129,111 @@ impl super::GroupManager {
                     rows,
                     group,
                     context.network,
+                    affinity,
                     (pin_effects, trace.as_deref_mut()),
                 );
                 Some(candidates.swap_remove(index))
             }
-            honk_config::group::GroupPolicy::Score if rules.node_targets_only => {
-                let cold = self
-                    .shard(&group.name, context.network)
-                    .is_some_and(|s| s.lock().hot.is_empty());
-                let bootstrap = cold.then(|| {
-                    self.packet_score_bootstrap(
-                        group,
-                        context,
-                        (visited, trace.as_deref_mut()),
-                        depth,
-                        rules,
-                    )
-                });
-                self.pick_packet_score(
-                    rows,
-                    group,
-                    context,
-                    bootstrap,
-                    (effects.applies(), trace.as_deref_mut()),
-                )
-            }
-            honk_config::group::GroupPolicy::Score => self.pick_score(
-                ScoreView {
+            GroupPolicy::Score => {
+                let (preferred, pinned_via) = if context.network == SelectionNetwork::Udp {
+                    self.score_tcp_affinity_target(group, rows, rules.selector)
+                } else {
+                    (None, None)
+                };
+                let mut view = ScoreView {
                     origins: rows,
                     health_filtered: health_filtered.as_ref(),
                     withdrawn: &withdrawn,
                     tcp_fallback: rules.tcp_fallback,
                     retry: rules.excluded.is_some(),
-                },
-                group,
-                context,
-                (effects, trace.as_deref_mut()),
-            ),
+                    preferred,
+                    pinned_via,
+                    ..Default::default()
+                };
+                let mut pool_effects = effects;
+                let mut pool_context = context;
+                let bootstrap;
+                if rules.node_targets_only {
+                    let (cold, missing) =
+                        self.shard(&group.name, context.network)
+                            .map_or((false, false), |s| {
+                                let s = s.lock();
+                                (
+                                    s.hot.is_empty(),
+                                    preferred.is_some_and(|p| {
+                                        !s.contains(p)
+                                            && s.members
+                                                .get(&p)
+                                                .is_some_and(|m| m.promotable(Instant::now()))
+                                    }),
+                                )
+                            });
+                    // The packet view cannot admit a representative absent from ordinary UDP.
+                    let warm = !cold
+                        && missing
+                        && effects.applies()
+                        && !view.retry
+                        && context.probe_domain == ProbeDomain::DataUdp
+                        && rules
+                            .packet_initial_family
+                            .is_none_or(|f| f == context.health_family)
+                        && preferred.is_some_and(|p| {
+                            rows.iter().any(|r| r.node.id == p)
+                                && (context.health_family == IpVersion::V4
+                                    || self.preferred_v4_data_available(
+                                        group,
+                                        context,
+                                        (p, pinned_via),
+                                        (visited, depth),
+                                        rules,
+                                    ))
+                        });
+                    bootstrap = (cold || warm).then(|| {
+                        self.packet_score_bootstrap(
+                            group,
+                            context,
+                            (visited, trace.as_deref_mut()),
+                            depth,
+                            rules,
+                        )
+                    });
+                    let ordinary = bootstrap.as_ref().filter(|(_, origins)| {
+                        cold || preferred.is_some_and(|p| origins.iter().any(|r| r.node.id == p))
+                    });
+                    if let Some((ctx, origins)) = ordinary {
+                        pool_context = ctx;
+                        view.origins = origins;
+                    }
+                    view.tcp_fallback = TcpFallbackMode::NoFallback;
+                    view.commit_affinity_only = effects.applies() && !cold && ordinary.is_none();
+                    pool_effects = if effects.applies() && ordinary.is_some() {
+                        SelectionEffects::Apply
+                    } else {
+                        SelectionEffects::Peek
+                    };
+                }
+                view.canonical = pool_context.probe_domain == ProbeDomain::DataUdp
+                    && pool_context.health_family == IpVersion::V4;
+                self.choose_hot(
+                    rows,
+                    view,
+                    group,
+                    context,
+                    (pool_effects, trace.as_deref_mut()),
+                    |p, hint| {
+                        self.preferred_v4_data_available(
+                            group,
+                            pool_context,
+                            (p, hint),
+                            (visited, depth),
+                            ScoreSelectionRules {
+                                node_targets_only: false,
+                                ..rules
+                            },
+                        )
+                    },
+                )
+            }
         };
         if let Some(t) = trace.as_deref_mut() {
             t.chosen(candidate.as_ref());
@@ -1177,6 +1258,74 @@ impl super::GroupManager {
             candidates,
             ordinary_score,
         )
+    }
+
+    fn preferred_v4_data_available<'a>(
+        &'a self,
+        group: &'a Group,
+        context: &ScoreSelectionContext,
+        (id, hint): (Uuid, Option<&str>),
+        (ancestors, depth): (&[&'a str], usize),
+        rules: ScoreSelectionRules<'_, 'a>,
+    ) -> bool {
+        let domain = ProbeDomain::DataUdp;
+        let family = IpVersion::V4;
+        let routed = rules.routes && self.has_exits();
+        if !routed && !self.is_node_selectable_for_domain(id, domain, family) {
+            return false;
+        }
+        if group.nodes.contains(&id)
+            && let Some(leaf) = self.nodes.get(&id)
+            && (!routed
+                || self.leaf_route_available(
+                    leaf,
+                    group,
+                    ancestors,
+                    domain,
+                    Some(family),
+                    rules.node_targets_only,
+                ))
+        {
+            return true;
+        }
+        if group.groups.is_empty() || depth + 1 >= MAX_GROUP_DEPTH {
+            return false;
+        }
+        let mut visited = ancestors.to_vec();
+        visited.push(&group.name);
+        let v4 = ScoreSelectionContext {
+            probe_domain: domain,
+            health_family: family,
+            ..context.clone()
+        };
+        let preview = ScoreSelectionRules {
+            cold_urltest: false,
+            tcp_fallback: TcpFallbackMode::NoFallback,
+            children: None,
+            packet_initial_family: None,
+            sole_leaf: false,
+            ..rules
+        };
+        let children = group.groups.iter().map(String::as_str);
+        hint.into_iter()
+            .filter(|h| group.groups.iter().any(|n| n == *h))
+            .chain(children.filter(|n| Some(*n) != hint))
+            .any(|name| {
+                let Some(child) = self.groups.get(name) else {
+                    return false;
+                };
+                self.selection_candidates_once(
+                    (&child.group, None),
+                    &v4,
+                    (&mut visited, None),
+                    depth + 1,
+                    SelectionEffects::Preview,
+                    preview,
+                )
+                .1
+                .iter()
+                .any(|c| c.node.id == id)
+            })
     }
 
     fn packet_score_bootstrap<'a>(
@@ -1543,31 +1692,45 @@ impl super::GroupManager {
             },
         );
         candidates.truncate(len);
+        let udp = network == SelectionNetwork::Udp && group.tcp_udp_affinity;
+        let udp_pin = udp.then(|| self.selector_member(group, network)).flatten();
+        let (preferred, pinned_via) = if udp && udp_pin.is_none() {
+            self.score_tcp_affinity_target(group, &candidates, None)
+        } else {
+            (None, None)
+        };
         let s = self.shard(group_name, network)?.lock();
         if !s.current(&self.score_authority) {
             return None;
         }
         let now = Instant::now();
         let pool = if s.hot.is_empty() {
-            s.pool(&candidates, &[], None)
+            s.pool(
+                ScoreView {
+                    origins: &candidates,
+                    pinned_via,
+                    ..Default::default()
+                },
+                preferred.map_or(PoolPreferred::None, PoolPreferred::Admit),
+                now,
+            )
         } else {
             std::borrow::Cow::Borrowed(s.hot.as_slice())
         };
-        let mut hot = [Uuid::nil(); HOT_MAX];
-        let mut len = 0;
-        for slot in pool
-            .iter()
-            .filter(|m| candidates.iter().any(|c| c.node.id == m.node))
-        {
-            hot[len] = slot.node;
-            len += 1;
-        }
-        let id = s.rank(&hot[..len], &context, now)?;
-        let selected = candidates
-            .iter()
-            .find(|c| c.node.id == id)?
-            .tag()
-            .to_owned();
+        let (hot, len) = Score::request_keys(&pool, &candidates);
+        let (id, used) = s.rank_with_preferred(&hot[..len], &context, now, preferred);
+        let selected = if let Some(pin) = udp_pin {
+            candidates
+                .iter()
+                .find(|c| Self::same_member(c.member(), pin))?
+        } else {
+            let id = id?;
+            candidates
+                .iter()
+                .find(|c| c.matches_leaf(id, pinned_via.filter(|_| used)))?
+        };
+        let id = selected.node.id;
+        let selected = selected.tag().to_owned();
         let mut members: Vec<ScoreMemberCoverage> = Vec::new();
         for c in &candidates {
             let row = *positions.entry(c.node.id).or_insert_with(|| {
@@ -1599,7 +1762,7 @@ impl super::GroupManager {
         Some((
             selected,
             ScoreVerificationSnapshot {
-                state: if s.members[&id].replied {
+                state: if s.members.get(&id).is_some_and(|m| m.replied) {
                     ScoreVerificationState::ObservedUsable
                 } else {
                     ScoreVerificationState::Provisional

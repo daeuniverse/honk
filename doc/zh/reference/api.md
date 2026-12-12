@@ -408,7 +408,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `bdc0eb0d3a8cd367ec2df532926e3f2f669986f5adb0843548217e8a0f1b33bf`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `8ba984de3883c25faccd5d2cfaf4dd3ddfa8f6da4e1b373727b7de0d20c62f8e`。
 
 这个固定版本不代表已发布的前端版本。
 
@@ -427,7 +427,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 | 列表行 | `id`、`name`、可空的 `icon` 和 `exit`、`config_revision`、`policy`（`kind`、`native`）、`member_count`、`selection`（`tcp_member_id`、`udp_member_id`，均可空） |
 | 详情 | `id`、`name`、`icon`、`config_revision`、`policy`、`members`、`config`、`runtime`、`capabilities` |
 | `members[]` | `id`、`name`、`kind`（`node` 或 `group`）；Score 详情另有 `coverage` 和下列五项叶节点指标 |
-| `config` | `member_ids`、`default_member_id`、可空的 `exit`、`final_outbound`、`check_url`、`check_interval`、`tolerance`、`idle_timeout`、`interrupt_connections` |
+| `config` | `member_ids`、`default_member_id`、可空的 `exit`、`final_outbound`、`check_url`、`check_interval`、`tolerance`、`idle_timeout`、`interrupt_connections`、`tcp_udp_affinity` |
 | `runtime` | `selection`（`tcp`、`udp`）与 `health`，Score 组另有 `score` |
 | 运行时选择 | `null` 或 `{member_id,resolved_leaf_node_id,source}`；`source` 为 `runtime`、`override`、`health` 或 `policy` |
 | `capabilities` | `can_select`、`can_override`、`supports_nested_groups`、`mutable_config`、`probe_transports` |
@@ -475,7 +475,7 @@ GET 不会推进 URLTest、轮询或 Score 状态。`icon` 返回通过配置校
 
 容量满时用第二次机会替换，而不是严格淘汰最久未更新的 key：扫描器自上次经过之后刷新过的 key 会被跳过，所以一直有刷新的 key 比长期没更新的 key 留得更久。
 
-`PUT /groups/{groupId}/selection` 的请求体是 `{"member_id":"<direct-member-id>","network":"tcp"}`，`network` 必填，也可以填 `udp` 或 `both`。写入 Selector 会替换它的选择，报告 `source: runtime`。TCP 和 UDP 的选择分开保存，只写 TCP 不会动 UDP；`both` 在发布前一次校验两个网络，然后原子发布选择。
+`PUT /groups/{groupId}/selection` 的请求体是 `{"member_id":"<direct-member-id>","network":"tcp"}`，`network` 必填，也可以填 `udp` 或 `both`。写入 Selector 会替换它的选择，报告 `source: runtime`。TCP 和 UDP 的选择分开保存，只写 TCP 不改变 UDP 固定项，但未固定的自动 UDP 选择可以跟随 TCP；`both` 在发布前一次校验两个网络，然后原子发布选择。
 
 写入自动代理组（`can_override: true`）会把该成员固定住，报告 `source: override`。固定成员不可用时，honk 不会改选同组的其他成员。固定只存在于运行时，不持久化，每次配置激活都会清除，包括改了节点的订阅刷新。
 
@@ -511,6 +511,7 @@ GET 不会推进 URLTest、轮询或 Score 状态。`icon` 返回通过配置校
 | `/config/tolerance` | 非负安全整数，单位毫秒，或 `null`；只有 URLTest 接受非 `null` 值 |
 | `/config/idle_timeout` | 非负安全整数，单位秒，或 `null`（1800 秒） |
 | `/config/interrupt_connections` | 布尔值或 null |
+| `/config/tcp_udp_affinity` | 布尔值或 null |
 | `/config/check_url` | null 或满足以下要求的 URL |
 | `/name` | 可用于声明和引用的非空新组名。保留名或已占用的名称会被拒绝。 |
 | `/config/exit` | 出口节点名称，或用 `null` 清除。 |
@@ -529,7 +530,7 @@ PATCH 保存的是规范化之后的 URL，GET 显示的和探测实际发送的
 
 在同一个补丁里把策略改成 URLTest 时，可以顺便设置这个字段。
 
-删除可空的标量或设为 `null` 会恢复 dae 默认值。`/name` 和 `/config/member_ids` 拒绝删除或 `null`。源里没有设置 `tolerance` 或 `interrupt_connections` 时，GET 报告 null，但引擎仍会应用 `global.check_tolerance` 或默认的 `interrupt_connections: false`。
+删除可空的标量或设为 `null` 会恢复 dae 默认值。`/name` 和 `/config/member_ids` 拒绝删除或 `null`。源里没有设置 `tolerance` 或 `interrupt_connections` 时，GET 报告 null，但引擎仍会应用 `global.check_tolerance` 或默认的 `interrupt_connections: false`。GET 总是返回 `config.tcp_udp_affinity`，省略时为 null，实际值为 `true`。PATCH 可写布尔值，写 null 或删除恢复省略状态。显式 `true` 和省略对应不同的配置修订。
 
 | 失败原因 | HTTP 状态 |
 | --- | --- |

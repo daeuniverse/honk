@@ -425,7 +425,7 @@ Unrepresentable or oversized text, and step or byte overflow, stay explicit part
 
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `bdc0eb0d3a8cd367ec2df532926e3f2f669986f5adb0843548217e8a0f1b33bf`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `8ba984de3883c25faccd5d2cfaf4dd3ddfa8f6da4e1b373727b7de0d20c62f8e`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -446,7 +446,7 @@ Group IDs are not positional configuration UUIDs or name hashes.
 | List row | `id`, `name`, nullable `icon` and `exit`, `config_revision`, `policy` (`kind`, `native`), `member_count`, `selection` (`tcp_member_id`, `udp_member_id`, each nullable) |
 | Detail | `id`, `name`, `icon`, `config_revision`, `policy`, `members`, `config`, `runtime`, `capabilities` |
 | `members[]` | `id`, `name`, `kind` (`node` or `group`); Score detail adds `coverage` and the five leaf fields below |
-| `config` | `member_ids`, `default_member_id`, nullable `exit`, `final_outbound`, `check_url`, `check_interval`, `tolerance`, `idle_timeout`, `interrupt_connections` |
+| `config` | `member_ids`, `default_member_id`, nullable `exit`, `final_outbound`, `check_url`, `check_interval`, `tolerance`, `idle_timeout`, `interrupt_connections`, `tcp_udp_affinity` |
 | `runtime` | `selection` (`tcp`, `udp`) and `health`, plus `score` for Score groups |
 | Runtime selection | Null or `{member_id,resolved_leaf_node_id,source}`; `source` is `runtime`, `override`, `health` or `policy` |
 | `capabilities` | `can_select`, `can_override`, `supports_nested_groups`, `mutable_config`, `probe_transports` |
@@ -507,7 +507,7 @@ When the table is full, replacement is second-chance rather than strict least-re
 
 On an automatic group (`can_override: true`), the write pins the member and sets `source: override`. A pin acts like a Selector choice, so an unavailable pinned member is not replaced by a sibling. Pins are runtime-only: honk never persists them, and every configuration activation clears them, including a subscription refresh that changes nodes.
 
-An unchanged or empty refresh activates nothing and keeps the pins, and health checks keep running. One owner validates both networks before publishing `both`. A TCP-only write leaves UDP unchanged.
+An unchanged or empty refresh activates nothing and keeps the pins, and health checks keep running. One owner validates both networks before publishing `both`. A TCP-only write preserves UDP pins. Unpinned automatic UDP selection can follow TCP.
 
 Writes serialize with manager replacement, update existing persistence and warm consumers, and return the committed `selection_revision` and the actual `connections_interrupted`. Clash writes both networks and displays the TCP projection. With `interrupt_connections: true`, affected pre-transition transports are closed by their captured group path and network, not by deleting tracker rows or matching today's leaf names.
 
@@ -539,6 +539,7 @@ Operation members other than `op`, `path`, `from` and `value` are ignored. A bod
 | `/config/tolerance` | Nonnegative safe integer milliseconds or null; only URLTest accepts non-null values |
 | `/config/idle_timeout` | Nonnegative safe integer seconds or null (1800 seconds) |
 | `/config/interrupt_connections` | Boolean or null |
+| `/config/tcp_udp_affinity` | Boolean or null |
 | `/config/check_url` | Null or a URL meeting the requirements below |
 | `/name` | New, nonempty group name that can be used in declarations and references. Reserved or conflicting names are rejected. |
 | `/config/exit` | Exit node name, or `null` to clear it. |
@@ -557,7 +558,7 @@ Only URLTest groups report or accept `tolerance`. Other policies report null and
 
 `remove` is accepted. A patch that switches the policy to URLTest may set `tolerance`.
 
-Removing a nullable scalar or setting it to null restores its dae default. `/name` and `/config/member_ids` reject removal and null. If the source omits `tolerance` or `interrupt_connections`, GET reports null. The engine still applies `global.check_tolerance` or the default `interrupt_connections: false`.
+Removing a nullable scalar or setting it to null restores its dae default. `/name` and `/config/member_ids` reject removal and null. If the source omits `tolerance` or `interrupt_connections`, GET reports null. The engine still applies `global.check_tolerance` or the default `interrupt_connections: false`. GET always includes `config.tcp_udp_affinity`: null means omitted (effective `true`). PATCH accepts a boolean; null or remove restores omission. Explicit `true` and omission have distinct config revisions.
 
 | Failure | HTTP status |
 | --- | --- |

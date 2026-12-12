@@ -129,7 +129,7 @@ impl Sim {
                 )
             })
             .collect();
-        s.wave(&samples, self.now, self.now);
+        s.wave(&samples, self.now, self.now, Default::default());
     }
 }
 
@@ -202,12 +202,14 @@ fn half_open_settlement_checks_replacement_fence_and_reset_not_pool_changes() {
                 let other = slots.iter().find(|r| r.node != id).unwrap().node;
                 shard.install(
                     slots.into_iter().filter(|r| r.node != other).collect(),
+                    None,
                     s.now,
                 );
                 shard.observe_cold(
                     [other].into_iter(),
                     &HashMap::from([(other, Some(Duration::from_millis(2)))]),
                     s.now,
+                    None,
                 );
                 drop(shard);
                 s.now += Duration::from_millis(100);
@@ -934,7 +936,7 @@ fn nested_rejections_preserve_the_parent_canary() {
         .shard("child", s.ctx.network)
         .unwrap()
         .lock()
-        .install(Vec::new(), s.now);
+        .install(Vec::new(), None, s.now);
     for route in routes {
         assert!(matches!(
             route.admit(s.now),
@@ -1140,4 +1142,667 @@ fn partial_cohorts_and_direct_cold_rotation_preserve_hot_owners() {
         });
     }
     s.run();
+}
+
+use crate::group::{
+    SelectionNetwork::{Tcp, Udp},
+    SelectorMember, SelectorNetworks,
+};
+
+fn pin(m: &GroupManager, id: Uuid) {
+    m.publish_override("g", &SelectorMember::Node(id), SelectorNetworks::Tcp)
+        .unwrap()
+        .run_callbacks();
+}
+
+#[test]
+fn affinity_cross_pool_preview_and_foreground() {
+    let s = Sim::new(14, Udp);
+    let p = s.nodes[13].id;
+    pin(&s.manager, p);
+    let before = s.manager.score_reason_snapshot();
+    let old = s.shard().winner;
+    let epoch = s.shard().epoch;
+    let plan = |packet, speculative| {
+        s.manager
+            .dial_plan_with_routes("g", &s.ctx, None, packet, speculative)
+            .0
+    };
+    let preview = plan(false, true);
+    assert_eq!(preview.entries[0].node.id, p);
+    assert!(
+        preview.entries[0]
+            .feedback
+            .as_ref()
+            .unwrap()
+            .speculate(s.now)
+            .is_err()
+    );
+    assert_eq!(s.shard().winner, old);
+    assert_eq!(s.shard().epoch, epoch);
+    assert!(!s.shard().contains(p));
+    assert_eq!(s.manager.score_reason_snapshot(), before);
+    assert_eq!(s.manager.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id, p);
+    let apply = plan(false, false);
+    assert_eq!(apply.entries[0].node.id, p);
+    assert_eq!(s.shard().winner, Some(p));
+    assert_eq!(s.shard().hot.len(), 5);
+    apply.entries[0]
+        .feedback
+        .as_ref()
+        .unwrap()
+        .admit(s.now)
+        .unwrap();
+    assert_eq!(
+        s.manager.peek_selection("g", Udp).unwrap().leaf.unwrap().id,
+        p
+    );
+    assert_eq!(
+        s.manager
+            .score_verification_for_network("g", Udp)
+            .unwrap()
+            .0,
+        "13"
+    );
+    let other = old.unwrap();
+    for packet in [true, false] {
+        let next = if packet { other } else { p };
+        pin(&s.manager, next);
+        let previous = s.shard().winner;
+        let before = s.manager.score_reason_snapshot();
+        let preview = plan(packet, true);
+        assert_eq!(preview.entries[0].node.id, next);
+        assert_eq!(s.shard().winner, previous);
+        assert_eq!(s.manager.score_reason_snapshot(), before);
+        let route = plan(packet, false);
+        assert_eq!(route.entries[0].node.id, next);
+        assert_eq!(s.shard().winner, Some(next));
+        route.entries[0]
+            .feedback
+            .as_ref()
+            .unwrap()
+            .admit(s.now)
+            .unwrap();
+    }
+    pin(&s.manager, s.nodes[12].id);
+    assert_eq!(plan(true, false).entries[0].node.id, s.nodes[12].id);
+    assert_eq!(s.shard().winner, Some(s.nodes[12].id));
+}
+
+#[test]
+fn affinity_cold_install_does_not_mask_tcp_promotion_or_udp_failover() {
+    let mut s = Sim::new(3, Tcp);
+    let p = s.nodes[1].id;
+    for _ in 0..2 {
+        s.now += Duration::from_secs(1);
+        s.wave(p, 1, 50);
+    }
+    assert_eq!(s.shard().winner, Some(p));
+    s.ctx.network = Udp;
+    s.ctx.probe_domain = ProbeDomain::DataUdp;
+    s.shard().members.get_mut(&s.nodes[0].id).unwrap().rtt = Some(Duration::from_millis(2));
+    let pick = |s: &Sim| {
+        s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
+            .node
+            .id
+    };
+    assert_eq!(pick(&s), p);
+    assert_eq!(s.shard().winner, Some(p));
+    assert_eq!(s.shard().counts.ordinary_switch, 0);
+    assert_eq!(
+        s.manager
+            .score_runtime_telemetry("g", s.now)
+            .last_switch
+            .unwrap()
+            .reason,
+        ScoreSwitchReason::WavePromotion
+    );
+    s.now += Duration::from_secs(1);
+    s.trip(p);
+    assert_ne!(pick(&s), p);
+    assert_eq!(
+        s.manager
+            .score_runtime_telemetry("g", s.now)
+            .last_switch
+            .unwrap()
+            .reason,
+        ScoreSwitchReason::Failover
+    );
+    assert_ne!(s.manager.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id, p);
+    s.now += Duration::from_secs(301);
+    for _ in 0..2 {
+        s.sweep(false, |s, w| {
+            s.measured(
+                w,
+                p,
+                ProbeDomain::DataUdp,
+                "192.0.2.1:443".parse().unwrap(),
+                Some(5),
+            )
+        });
+    }
+    assert_eq!(pick(&s), p);
+}
+
+#[test]
+fn affinity_avoided_target_cannot_install_or_align() {
+    let s = Sim::new(3, Udp);
+    let p = s.nodes[1].id;
+    for _ in 0..2 {
+        s.flow(p)
+            .finish(ScoreOutcome::TargetFailure, true, false, s.now);
+    }
+    pin(&s.manager, p);
+    s.shard().members.get_mut(&s.nodes[0].id).unwrap().rtt = Some(Duration::from_millis(2));
+    s.shard().install(Vec::new(), None, s.now);
+    let plan = s.manager.selection_plan_for_target("g", &s.ctx);
+    assert_ne!(plan.entries[0].node.id, p);
+    assert_ne!(s.shard().winner, Some(p));
+    let mut ctx = s.ctx.clone();
+    ctx.target_family = Some(IpVersion::V6);
+    assert_eq!(
+        s.manager.selection_plan_for_target("g", &ctx).entries[0]
+            .node
+            .id,
+        p
+    );
+    let original = s
+        .manager
+        .score_route_for_group("g", p, ctx.clone())
+        .unwrap();
+    let retry = s
+        .manager
+        .score_retry_dial_plan("g", &ctx, p, &[], &original)
+        .0;
+    assert_ne!(retry.entries[0].node.id, p);
+    assert_eq!(s.shard().winner, Some(p));
+}
+
+#[test]
+fn affinity_shared_wave_uses_reloaded_group_flags() {
+    let nodes = [node("a"), node("b")];
+    let [a, b] = std::array::from_fn(|i| nodes[i].id);
+    let mut s = Sim::new(2, Udp);
+    let alive = s.manager.alive_set.clone();
+    for enabled in [true, false, true] {
+        let mut groups = [group("g", &nodes), group("other", &nodes)];
+        groups[0].tcp_udp_affinity = enabled;
+        groups[1].tcp_udp_affinity = !enabled;
+        s.manager = GroupManager::with_alive_set_and_score_state(
+            &groups,
+            &nodes,
+            alive.clone(),
+            s.manager.score_state(),
+        );
+        s.manager.publish_score_membership();
+        for g in &groups {
+            s.manager.selection_plan_for_target(&g.name, &s.ctx);
+            s.manager
+                .selection_plan_for_target(&g.name, &context("web", IpVersion::V4));
+            s.manager
+                .shard(&g.name, Udp)
+                .unwrap()
+                .lock()
+                .align_winner(a, s.now);
+        }
+        s.now += Duration::from_secs(1);
+        for _ in 0..2 {
+            s.sweep(true, |s, w| {
+                for (id, ms) in [(a, 90), (b, 5)] {
+                    s.measured(
+                        w,
+                        id,
+                        ProbeDomain::DataUdp,
+                        "192.0.2.1:443".parse().unwrap(),
+                        Some(ms),
+                    );
+                }
+            });
+        }
+        for g in &groups {
+            assert_eq!(
+                s.manager.shard(&g.name, Udp).unwrap().lock().winner,
+                Some(if g.tcp_udp_affinity { a } else { b }),
+                "{} enabled={enabled}",
+                g.name
+            );
+        }
+    }
+}
+
+#[test]
+fn affinity_wave_pin_cohort_and_vacant_failover() {
+    let mut s = Sim::new(3, Udp);
+    let [a, b, c] = std::array::from_fn(|i| s.nodes[i].id);
+    s.manager
+        .selection_plan_for_target("g", &context("web", IpVersion::V4));
+    pin(&s.manager, b);
+    let v4 = "192.0.2.1:443".parse().unwrap();
+    let v6 = "[2001:db8::1]:443".parse().unwrap();
+    s.sweep(true, |s, w| {
+        s.measured(w, a, ProbeDomain::DataUdp, v4, Some(1));
+        s.measured(w, c, ProbeDomain::DataUdp, v4, Some(2));
+        s.measured(w, b, ProbeDomain::DataUdp, v6, Some(50));
+    });
+    assert_eq!(s.shard().winner, Some(b));
+    assert_eq!(s.shard().members[&b].rtt, Some(Duration::from_millis(50)));
+    s.shard().winner = None;
+    s.sweep(true, |s, w| {
+        s.measured(w, a, ProbeDomain::DataUdp, v4, Some(1));
+        s.measured(w, b, ProbeDomain::DataUdp, v4, Some(50));
+    });
+    assert_eq!(s.shard().winner, Some(b));
+    assert_eq!(
+        s.manager
+            .score_runtime_telemetry("g", s.now)
+            .last_switch
+            .unwrap()
+            .reason,
+        ScoreSwitchReason::Failover
+    );
+}
+
+#[test]
+fn affinity_wave_preheat_fences_late_and_comparison_free_samples() {
+    for empty in [true, false] {
+        let mut s = Sim::new(144, Udp);
+        let p = s.nodes[143].id;
+        pin(&s.manager, p);
+        assert_eq!(s.shard().hot.len(), HOT_MAX);
+        if empty {
+            for n in &s.nodes[..HOT_MAX] {
+                s.trip(n.id);
+            }
+        }
+        let alive = s.manager.alive_set.as_ref().unwrap();
+        let open = |s: &Sim, ms| {
+            let w = alive.score_schedule.read().open(s.now, true, |_| false);
+            let addr = "192.0.2.1:443".parse().unwrap();
+            s.measured(&w, p, ProbeDomain::DataUdp, addr, Some(ms));
+            if !empty {
+                for n in &s.nodes[..HOT_MAX] {
+                    s.measured(&w, n.id, ProbeDomain::DataUdp, addr, Some(1));
+                }
+            }
+            w
+        };
+        let old = open(&s, 900);
+        s.now += Duration::from_secs(1);
+        let new = open(&s, 20);
+        new.publish("probe.test", s.now + Duration::from_secs(1));
+        let rtt = || s.shard().members[&p].rtt;
+        assert_eq!(rtt(), Some(Duration::from_millis(20)));
+        old.publish("probe.test", s.now + Duration::from_secs(2));
+        assert_eq!(rtt(), Some(Duration::from_millis(20)));
+        assert!(!s.shard().contains(p));
+        assert_eq!(
+            s.shard().members[&s.nodes[0].id].rtt,
+            (!empty).then_some(Duration::from_millis(1))
+        );
+    }
+}
+
+#[test]
+fn affinity_slow_escape_blocks_rank_and_wave_but_protects_cold_slot() {
+    let mut s = Sim::new(6, Udp);
+    let [a, b, p, other, cold] = std::array::from_fn(|i| s.nodes[i].id);
+    s.wave(b, 1, 20);
+    for _ in 0..2 {
+        s.flow(a).rate([Some(10_000); 2], true, s.now);
+    }
+    assert_eq!(s.shard().winner, Some(b));
+    s.now += Duration::from_secs(10);
+    s.flow(b).rate([Some(10_000); 2], true, s.now);
+    pin(&s.manager, p);
+    assert_eq!(
+        s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
+            .node
+            .id,
+        b
+    );
+    s.now += Duration::from_secs(1);
+    s.sweep(true, |s, w| {
+        for (id, ms) in [(b, 3), (other, 20), (p, 100), (cold, 1)] {
+            s.measured(
+                w,
+                id,
+                ProbeDomain::DataUdp,
+                "192.0.2.1:443".parse().unwrap(),
+                Some(ms),
+            );
+        }
+    });
+    assert_eq!(s.shard().winner, Some(b));
+    assert!(s.shard().contains(p));
+    assert!(s.shard().contains(cold));
+    s.now += Duration::from_secs(601);
+    s.sweep(true, |s, w| {
+        s.measured(
+            w,
+            p,
+            ProbeDomain::DataUdp,
+            "192.0.2.1:443".parse().unwrap(),
+            Some(5),
+        )
+    });
+    assert_eq!(s.shard().winner, Some(p));
+}
+
+fn down(alive: &crate::alive::AliveDialerSet, id: Uuid, family: IpVersion) {
+    for d in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        alive.apply_signal(crate::alive::HealthSignal::ForceDown(id, d, family));
+    }
+}
+
+#[test]
+fn affinity_defer_needs_a_usable_alternative() {
+    for size in [1, 2, 6] {
+        let nodes: Vec<_> = (0..size).map(|i| node(&i.to_string())).collect();
+        let p = nodes[0].id;
+        let alive = Arc::new(crate::alive::AliveDialerSet::new());
+        down(&alive, p, IpVersion::V4);
+        let mut s = Sim::with_graph(nodes.clone(), &[group("g", &nodes)], Udp, alive.clone());
+        pin(&s.manager, p);
+        s.ctx.health_family = IpVersion::V6;
+        let plan = || s.manager.selection_plan_for_target("g", &s.ctx);
+        let epoch = s.shard().epoch;
+        if size > 1 {
+            assert_ne!(plan().entries[0].node.id, p);
+            assert_eq!(s.shard().epoch, epoch);
+            assert!(!s.shard().contains(p));
+            if size == 6 {
+                down(&alive, nodes[1].id, IpVersion::V6);
+                assert_ne!(plan().entries[0].node.id, p);
+                assert!(s.shard().contains(nodes[5].id));
+                assert!(!s.shard().contains(p));
+            }
+            let ids: Vec<_> = s.shard().hot.iter().map(|slot| slot.node).collect();
+            for id in ids {
+                s.trip(id);
+            }
+        }
+        let result = plan();
+        assert_eq!(result.entries.first().map(|e| e.node.id), Some(p));
+        assert!(s.shard().hot.len() <= super::super::model::capacity(size));
+        result.entries[0]
+            .feedback
+            .as_ref()
+            .unwrap()
+            .admit(s.now)
+            .unwrap();
+    }
+}
+
+#[test]
+fn affinity_retains_only_the_current_v4_representative() {
+    for nested in [false, true] {
+        let nodes = [node("a"), node("p"), node("c")];
+        let [a, p, c] = std::array::from_fn(|i| nodes[i].id);
+        let alive = Arc::new(crate::alive::AliveDialerSet::new());
+        let child = Group {
+            tcp_udp_affinity: false,
+            ..group("child", &nodes[1..])
+        };
+        let g = if nested {
+            group_with_children("g", &nodes[..1], &["child"])
+        } else {
+            group("g", &nodes[..2])
+        };
+        let mut s = Sim::with_graph(nodes.to_vec(), &[g, child], Udp, alive.clone());
+        s.manager.shard("g", Tcp).unwrap().lock().winner = Some(p);
+        for id in [p, c] {
+            down(&alive, id, IpVersion::V6);
+            alive.apply_signal(crate::alive::HealthSignal::ForceDown(
+                id,
+                ProbeDomain::DnsUdp,
+                IpVersion::V4,
+            ));
+            alive.apply_signal(crate::alive::HealthSignal::TrafficSuccess(
+                id,
+                ProbeDomain::DataUdp,
+                IpVersion::V4,
+            ));
+        }
+        let epoch = s.shard().epoch;
+        for _ in 0..20 {
+            for (d, f, id) in [
+                (ProbeDomain::DataUdp, IpVersion::V4, p),
+                (ProbeDomain::DataUdp, IpVersion::V6, a),
+                (ProbeDomain::DnsUdp, IpVersion::V4, a),
+            ] {
+                let ctx = ScoreSelectionContext::aggregate(Udp, d, f);
+                let result = s.manager.selection_plan_for_target("g", &ctx);
+                assert_eq!(result.entries[0].node.id, id);
+                result.entries[0]
+                    .feedback
+                    .as_ref()
+                    .unwrap()
+                    .admit(s.now)
+                    .unwrap();
+                assert_eq!(s.shard().epoch, epoch);
+                assert!(s.shard().contains(p));
+            }
+            s.now += Duration::from_secs(1);
+            s.sweep(true, |s, w| {
+                s.measured(
+                    w,
+                    p,
+                    ProbeDomain::DataUdp,
+                    "192.0.2.1:53".parse().unwrap(),
+                    Some(23),
+                )
+            });
+            assert_eq!(s.shard().members[&p].rtt, Some(Duration::from_millis(23)));
+        }
+        if nested {
+            s.manager
+                .shard("child", Udp)
+                .unwrap()
+                .lock()
+                .align_winner(c, s.now);
+            s.ctx.health_family = IpVersion::V6;
+            assert_eq!(
+                s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
+                    .node
+                    .id,
+                a
+            );
+            assert!(!s.shard().contains(p));
+        }
+    }
+}
+
+#[test]
+fn affinity_subgroup_pin_preserves_alias_and_live_replacement() {
+    let nodes = [node("x"), node("y"), node("z"), node("a"), node("b")];
+    let a = nodes[3].id;
+    let b = nodes[4].id;
+    let child = Group {
+        tcp_udp_affinity: false,
+        ..group("child", &nodes[3..])
+    };
+    for alias in [false, true] {
+        let mut g = group_with_children("g", &nodes[..3], &["child", "child"]);
+        if alias {
+            g.nodes.push(a);
+        }
+        let s = Sim::with_graph(nodes.to_vec(), &[g, child.clone()], Udp, Arc::default());
+        s.manager
+            .publish_override(
+                "g",
+                &SelectorMember::Group("child".into()),
+                SelectorNetworks::Tcp,
+            )
+            .unwrap()
+            .run_callbacks();
+        let first = s.manager.selection_plan_for_target("g", &s.ctx);
+        assert_eq!(first.entries[0].node.id, a);
+        assert_eq!(first.entries[0].selection_chain, ["g", "child", "a"]);
+        if !alias {
+            for n in &nodes[..3] {
+                s.trip(n.id);
+            }
+            s.manager
+                .shard("child", Udp)
+                .unwrap()
+                .lock()
+                .align_winner(b, s.now);
+            let plan = s.manager.selection_plan_for_target("g", &s.ctx);
+            assert_eq!(plan.entries[0].node.id, b);
+            plan.entries[0]
+                .feedback
+                .as_ref()
+                .unwrap()
+                .admit(s.now)
+                .unwrap();
+            assert!(!s.shard().contains(a));
+            assert_eq!(s.shard().hot.len(), 4);
+        }
+    }
+}
+
+#[test]
+fn affinity_concurrent_pin_projection_and_wave() {
+    let s = Sim::new(14, Udp);
+    let m = &s.manager;
+    let alive = m.alive_set.as_ref().unwrap();
+    let p = s.nodes[13].id;
+    down(alive, p, IpVersion::V4);
+    let ctx = ScoreSelectionContext::aggregate(Udp, ProbeDomain::DataUdp, IpVersion::V6);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for _ in 0..200 {
+                pin(m, p);
+                m.clear_override("g", SelectorNetworks::Tcp)
+                    .unwrap()
+                    .run_callbacks();
+            }
+        });
+        threads.spawn(|| {
+            for _ in 0..200 {
+                let w = alive
+                    .score_schedule
+                    .read()
+                    .open(Instant::now(), true, |_| false);
+                w.publish("probe.test", Instant::now());
+            }
+        });
+        threads.spawn(|| {
+            for _ in 0..200 {
+                m.score_verification_for_network("g", Udp).unwrap();
+                m.peek_selection("g", Udp).unwrap();
+            }
+        });
+        for _ in 0..200 {
+            assert!(!m.dial_plan_for_target("g", &ctx, None).0.entries.is_empty());
+        }
+    });
+    pin(m, p);
+    assert_ne!(
+        m.dial_plan_for_target("g", &ctx, None).0.entries[0].node.id,
+        p
+    );
+}
+
+#[test]
+fn affinity_udp_pin_wins_over_tcp_in_plan_warmup_and_verification() {
+    let s = Sim::new(3, Udp);
+    let [a, b, c] = std::array::from_fn(|i| s.nodes[i].id);
+    pin(&s.manager, b);
+    s.manager
+        .publish_override("g", &SelectorMember::Node(c), SelectorNetworks::Udp)
+        .unwrap()
+        .run_callbacks();
+    assert_eq!(
+        s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
+            .node
+            .id,
+        c
+    );
+    assert_eq!(
+        s.manager
+            .score_verification_for_network("g", Udp)
+            .unwrap()
+            .0,
+        "2"
+    );
+    assert_eq!(s.manager.ranked_udp_leaves("g", IpVersion::V4, 1)[0].id, c);
+    assert_eq!(s.shard().winner, Some(a));
+}
+
+#[test]
+fn affinity_preserves_routed_child_when_direct_alias_cannot_carry_udp() {
+    let nodes = [
+        node("safe"),
+        Node {
+            outbound: honk_config::node::OutboundConfig::Trojan(honk_config::node::TrojanConfig {
+                network: Some("tcp".into()),
+                ..Default::default()
+            }),
+            ..node("front")
+        },
+        Node {
+            outbound: honk_config::node::OutboundConfig::Trojan(Default::default()),
+            ..node("land")
+        },
+    ];
+    let front = nodes[1].id;
+    let child = Group {
+        policy: GroupPolicy::Selector,
+        exit: Some("land".into()),
+        ..group("child", &nodes[1..2])
+    };
+    for direct in [false, true] {
+        let g = group_with_children("g", &nodes[..if direct { 2 } else { 1 }], &["child"]);
+        let alive = Arc::new(crate::alive::AliveDialerSet::new());
+        let s = Sim::with_graph(nodes.to_vec(), &[g, child.clone()], Udp, alive.clone());
+        s.manager.shard("g", Tcp).unwrap().lock().winner = Some(front);
+        let entry = &s.manager.selection_plan_for_target("g", &s.ctx).entries[0];
+        assert_eq!(entry.node.id, front);
+        assert!(entry.route.is_some());
+        let epoch = s.shard().epoch;
+        down(&alive, front, IpVersion::V6);
+        alive.apply_signal(crate::alive::HealthSignal::ForceDown(
+            front,
+            ProbeDomain::Tcp,
+            IpVersion::V6,
+        ));
+        let v6 = ScoreSelectionContext::aggregate(Udp, ProbeDomain::DataUdp, IpVersion::V6);
+        assert_eq!(
+            s.manager.selection_plan_for_target("g", &v6).entries[0]
+                .node
+                .id,
+            nodes[0].id
+        );
+        assert_eq!(s.shard().epoch, epoch);
+        assert!(s.shard().contains(front));
+    }
+}
+
+#[test]
+fn affinity_non_direct_extra_gets_probe_rtt_without_cold_admission() {
+    let nodes: Vec<_> = (0..5).map(|i| node(&i.to_string())).collect();
+    let p = nodes[4].id;
+    let g = group_with_children("g", &nodes[..4], &["child"]);
+    let mut s = Sim::with_graph(
+        nodes.clone(),
+        &[g, group("child", &nodes[4..])],
+        Udp,
+        Arc::default(),
+    );
+    s.manager.shard("g", Tcp).unwrap().lock().winner = Some(p);
+    assert!(!s.shard().contains(p));
+    s.sweep(true, |s, w| {
+        for (id, ms) in [(nodes[0].id, 50), (p, 8)] {
+            s.measured(
+                w,
+                id,
+                ProbeDomain::DataUdp,
+                "192.0.2.1:53".parse().unwrap(),
+                Some(ms),
+            );
+        }
+    });
+    assert_eq!(s.shard().members[&p].rtt, Some(Duration::from_millis(8)));
+    assert!(!s.shard().contains(p));
 }

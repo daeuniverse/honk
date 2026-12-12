@@ -1654,6 +1654,7 @@ fn node_packet_dns_preserves_warm_udp_policy_pins() {
     ] {
         let all = [make_node(nid("front"), "front"), trojan("land")];
         let group = Group {
+            tcp_udp_affinity: !mirrored,
             policy,
             interrupt_connections: true,
             ..exit_group("g", all.iter().map(|node| node.id).collect(), "land")

@@ -42,6 +42,7 @@ group {
 | `tolerance` | `50` | URLTest switch threshold in milliseconds; see [`tolerance`](#tolerance). |
 | `idle_timeout` | `null` | Seconds without a selection after which a group pauses member probes; see [`idle_timeout`](#idle_timeout). |
 | `interrupt_connections` | `false` | Closes affected live transports when the selection changes; see [`interrupt_connections`](#interrupt_connections). |
+| `tcp_udp_affinity` | `true` | When eligible, UDP prefers the group’s TCP choice. [`tcp_udp_affinity`](#tcp_udp_affinity) |
 | `icon` | `null` | Group icon served by native group reads; see [`icon`](#icon). |
 | — (`check_interval`, not in dae) | `null` | Per-group interval field in seconds. The current runtime does not consult it and uses the global interval. |
 | — (`id`, not in dae) | random UUID | Internal group identity generated when the field is absent. |
@@ -144,6 +145,14 @@ group {
 }
 ```
 
+### tcp_udp_affinity
+
+URLTest, Fallback and Score prefer the current TCP choice for **new UDP selections**, even if a different UDP member is faster. A TCP-only pin can supply the preference; a UDP pin always wins. Selector and LoadBalance ignore this setting. Nested groups apply their own settings. This does not guarantee the same public IP or migrate existing flows.
+
+The member must support the complete UDP path and pass health checks. URLTest skips a failure-demoted choice and bypasses the cold race on a hit. Score respects open circuits, destination avoidance, retries and slow-flow cooldown. When the preference cannot be used, normal UDP selection continues. Eligible warm-up candidates follow the same preference.
+
+Set `tcp_udp_affinity: false` inside a group for the previous behavior: separate Fallback and Score winners, and URLTest mirroring TCP only without UDP ranking evidence. The default is `true`. Use the same strict boolean spellings as `interrupt_connections`.
+
 ### icon
 
 Group icon served by native group reads.
@@ -168,9 +177,9 @@ group {
 | Canonical name | Accepted dae spellings | Behavior |
 | -------------- | ---------------------- | -------- |
 | `selector` | `selector`, `select`, `fixed`, `fixed(0)` | For TCP and UDP independently, the group uses that network's runtime choice, then `default`, then the first existing member before health filtering. Health never replaces a valid choice with a sibling. The choice may be a direct node or nested group. |
-| `urltest` | `urltest`, `min_moving_avg`, `min_avg10`, `min_last_delay` | Selects the alive member with the lowest halving moving average `(prev + sample) / 2`; members with recent unrecovered failures rank after all others. `tolerance` limits switching. TCP and UDP selections are independent. |
+| `urltest` | `urltest`, `min_moving_avg`, `min_avg10`, `min_last_delay` | Selects the alive member with the lowest halving moving average `(prev + sample) / 2`; members with recent unrecovered failures rank after all others. `tolerance` limits switching. When eligible, UDP prefers the group’s TCP choice. |
 | `loadbalance` | `loadbalance`, `roundrobin`, `round_robin`, `balance` | Round-robins over alive members, with independent counters per group and TCP/UDP network. Consecutive connections to one destination leave through different nodes, and TCP and UDP rotate separately. A service that ties a session to the client address loses the session: sign-ins end, and Cloudflare clearances are challenged again. Use `urltest` or `score` when sessions must persist. |
-| `fallback` | `fallback` | Pins the first alive member in member order independently for TCP and UDP; recovery of an earlier member does not immediately fail back. |
+| `fallback` | `fallback` | Keeps the first alive member until it fails or UDP follows a different eligible TCP choice. |
 | `score` | `score` | Selects one eligible hot-pool leaf per network; repeated target failures can steer a request away from the incumbent. |
 
 Policy matching is ASCII case-insensitive. Before matching, the parser removes any parenthesized suffix, so it accepts `fixed(0)`. honk maps an unrecognized policy to `selector` and emits a diagnostic naming the group. Legacy `honk` is invalid; use `score`.
@@ -194,7 +203,7 @@ group {
 }
 ```
 
-TCP ranks by TCP probe latency, or by the group's `check_url` probes when set. UDP ranks by data UDP probe latency, then DNS UDP; a member without UDP measurements ranks last instead of borrowing its TCP latency. `check_url` does not affect UDP. Until any member has a UDP measurement, UDP reuses the group's TCP choice.
+TCP ranks by TCP probe latency, or by the group's `check_url` probes when set. Without an affinity hit, UDP ranks by data UDP probe latency, then DNS UDP; a member without UDP measurements ranks last instead of borrowing its TCP latency. `check_url` does not supply UDP measurements.
 
 Only missing or no-longer-member choices fall through to `default` or the first declared member. An existing chosen member without an eligible leaf does not fall back to a sibling, on either TCP or UDP: the only continuations are an explicit `final` or the same-leaf TCP last-resort rule below. A chosen nested group still applies its own policy, so URLTest may select another leaf inside that group.
 
@@ -209,17 +218,17 @@ If a group has exactly one unique leaf, no `final`, and that leaf is excluded by
 
 Every configured Selector TCP proxy leaf stays warm. After resolving its TCP choice, honk retains a reusable multiplexed session, a QUIC client, or one bare server TCP connection according to the leaf protocol. `direct` and `block` need no warm resource. The separate UDP warm set follows UDP selection.
 
-Native `PUT /api/v1/groups/{groupId}/selection` accepts a direct `member_id` and a required `network: "tcp"|"udp"|"both"`. A both-network change validates and publishes in one step, and a TCP write does not change UDP. A Clash selection writes both networks and displays TCP. Both writers share the `control/reload` owner, per-network persistence and warm-up callbacks. Per-network choices survive reload and persistence, and interruption is acknowledged only after the actual closes. On an automatic group, the same write pins the member until DELETE selection or the next configuration activation clears it.
+Native `PUT /api/v1/groups/{groupId}/selection` accepts a direct `member_id` and a required `network: "tcp"|"udp"|"both"`. A both-network change validates and publishes in one step, and a TCP write leaves UDP pins intact but may steer automatic UDP selection. A Clash selection writes both networks and displays TCP. Both writers share the `control/reload` owner, per-network persistence and warm-up callbacks. Per-network choices survive reload and persistence, and interruption is acknowledged only after the actual closes. On an automatic group, the same write pins the member until DELETE selection or the next configuration activation clears it.
 
-Restricted native Group PATCH edits parser-owned source spans, but only when the group's accepted source is writable. It supports policy, name (cross-source rename), static direct membership (`member_ids`), default member, final, exit, tolerance, idle timeout, interruption and check URL; it does not support icon or dynamic filters. Other source bytes are unchanged. It uses the quoted accepted group/config revision, checked independently of source disk hashes; a request must carry a strong `If-Match` for the group ETag. Full validation, durable write and reload still apply, and a write is not activation success. If activation is rejected after the write, the disk contents are not rolled back. See the [group API contract](./api.md#nodes-and-groups).
+Restricted native Group PATCH edits parser-owned source spans, but only when the group's accepted source is writable. It supports policy, name (cross-source rename), static direct membership (`member_ids`), default member, final, exit, tolerance, idle timeout, interruption, `tcp_udp_affinity` and check URL; it does not support icon or dynamic filters. Other source bytes are unchanged. It uses the quoted accepted group/config revision, checked independently of source disk hashes; a request must carry a strong `If-Match` for the group ETag. Full validation, durable write and reload still apply, and a write is not activation success. If activation is rejected after the write, the disk contents are not rolled back. See the [group API contract](./api.md#nodes-and-groups).
 
 ### URLTest cold start
 
-Before any member has a latency measurement, a connection routed to a URLTest group races members and keeps the first that connects. TCP starts at most three members, 200 ms apart. UDP starts members at 0, 30, 80 and 160 ms, then every further 80 ms, with at most three attempts at once, and sends no application data until one wins. A cold URLTest group nested in another group contributes one member and does not race.
+If URLTest has neither an affinity hit nor a measured latency, a connection races members and keeps the first that connects. TCP starts at most three members, 200 ms apart. UDP starts members at 0, 30, 80 and 160 ms, then every further 80 ms, with at most three attempts at once, and sends no application data until one wins. A cold URLTest group nested in another group contributes one member and does not race.
 
 ### Score policy
 
-Set `policy: score` to use Score v2. It needs no feature flag or tuning fields; omitting the policy still selects `selector`. TCP and UDP have independent winners. The group keeps its eligible incumbent unless its circuit opens, another leaf earns promotion, or sustained slow flows justify a change. A repeated failure for one destination can steer that destination elsewhere without declaring the leaf dead.
+Set `policy: score` to use Score v2. It needs no feature flag or tuning fields; omitting the policy still selects `selector`. TCP and UDP keep separate state. Outside affinity alignment, the group keeps its eligible incumbent unless its circuit opens, another leaf earns promotion, or sustained slow flows justify a change. A repeated failure for one destination can steer that destination elsewhere without declaring the leaf dead.
 
 Regular waves compare probe RTTs. With `idle_timeout: 0`, TCP compares fresh dial RTTs instead. Promotions have a short canary period; a hard failure can restore the previous eligible winner. A pin overrides automatic choice without manufacturing switch evidence. See the [lifecycle](../design/groups.md#score-scoring-and-lifecycle) for thresholds, recovery and pool limits.
 

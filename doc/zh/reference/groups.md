@@ -42,6 +42,7 @@ group {
 | `tolerance` | `50` | URLTest 切换阈值，单位为毫秒，见 [`tolerance`](#tolerance)。 |
 | `idle_timeout` | `null` | 组连续多少秒没有被选用后暂停成员探测，见 [`idle_timeout`](#idle_timeout)。 |
 | `interrupt_connections` | `false` | 选择变化时关闭受影响的用户态传输，见 [`interrupt_connections`](#interrupt_connections)。 |
+| `tcp_udp_affinity` | `true` | UDP 优先使用本组符合条件的 TCP 选择。 [`tcp_udp_affinity`](#tcp_udp_affinity) |
 | `icon` | `null` | 原生组读取返回的组图标，见 [`icon`](#icon)。 |
 | —（`check_interval`，dae 中不可配置） | `null` | 按组间隔字段，单位为秒。当前运行时不读取该字段，而使用全局间隔。 |
 | —（`id`，dae 中不可配置） | 随机 UUID | 字段缺失时生成的内部组标识。 |
@@ -144,6 +145,14 @@ group {
 }
 ```
 
+### tcp_udp_affinity
+
+URLTest、Fallback 和 Score 为新 UDP 流优先选择当前 TCP 成员，即使其他成员的 UDP 延迟更低。只固定 TCP 时可跟随该成员；手动固定 UDP 始终优先。Selector 和 LoadBalance 忽略此项，嵌套组各用自己的设置。这不保证公网 IP 相同，也不迁移已有流。
+
+该成员必须支持完整的 UDP 路径并通过健康检查。URLTest 跳过因失败降级的成员，命中时不进行冷启动竞速。Score 仍遵守熔断、目标规避、重试和慢流冷却限制。无法跟随时按原有 UDP 策略选择。预热也优先考虑符合条件的成员。
+
+在组内设置 `tcp_udp_affinity: false` 可恢复原有行为：Fallback 和 Score 各自维护 TCP 与 UDP 胜者，URLTest 仅在没有 UDP 排名依据时沿用 TCP。默认值为 `true`，严格布尔值写法与 `interrupt_connections` 相同。
+
 ### icon
 
 原生组读取返回的组图标。
@@ -168,9 +177,9 @@ group {
 | 规范名 | 接受的 dae 拼写 | 行为 |
 | ------ | --------------- | ---- |
 | `selector` | `selector`、`select`、`fixed`、`fixed(0)` | TCP 和 UDP 各自维护运行时选择：先看对应网络的选择，再看 `default`，最后取第一个现存成员，全部在健康过滤之前决定。健康状态不会把有效选择换成兄弟成员；选择可以是直接节点，也可以是嵌套组 tag。 |
-| `urltest` | `urltest`、`min_moving_avg`、`min_avg10`、`min_last_delay` | 选择减半移动平均 `(prev + sample) / 2` 最低的存活成员；近期失败尚未恢复的成员排在其他成员之后。`tolerance` 限制切换。TCP 与 UDP 选择相互独立。 |
+| `urltest` | `urltest`、`min_moving_avg`、`min_avg10`、`min_last_delay` | 选择减半移动平均 `(prev + sample) / 2` 最低的存活成员；近期失败尚未恢复的成员排在其他成员之后。`tolerance` 限制切换。UDP 优先使用本组符合条件的 TCP 选择。 |
 | `loadbalance` | `loadbalance`、`roundrobin`、`round_robin`、`balance` | 对存活成员轮询；每个组以及 TCP/UDP 网络各有独立计数器。连向同一目标的相邻连接会从不同节点出去，TCP 与 UDP 也各自轮换，因此把 session 绑定到客户端地址的服务会断线：登录状态失效，Cloudflare 会重新质询其放行记录。需要稳定出口时改用 `urltest` 或 `score`。 |
-| `fallback` | `fallback` | 分别为 TCP 和 UDP 按成员顺序固定第一个存活成员；更靠前的成员恢复后不会立即切回。 |
+| `fallback` | `fallback` | 固定第一个存活成员，直到它失效或 UDP 改随另一个合格的 TCP 成员。 |
 | `score` | `score` | TCP 和 UDP 分别从热池选一个合格叶节点；同一目标反复失败可绕开现任。 |
 
 策略名不区分 ASCII 大小写。解析器匹配前会去掉可选的括号后缀，因此 `fixed(0)` 也可以用。无法识别的策略会当作 `selector` 处理，诊断信息里会注明组名；旧策略名 `honk` 明确无效，必须改用 `score`。
@@ -194,7 +203,7 @@ group {
 }
 ```
 
-TCP 按 TCP 探测延迟排序；设置了 `check_url` 时，按该组的 `check_url` 探测排序。UDP 先按数据 UDP 探测延迟排序，其次按 DNS UDP；没有 UDP 测量值的成员排在最后，不会借用它的 TCP 延迟。`check_url` 不影响 UDP。在任何成员产生 UDP 测量值之前，UDP 沿用该组的 TCP 选择。
+未命中亲和选择时，TCP 按 TCP 探测延迟排序；设置了 `check_url` 时，按该组的 `check_url` 探测排序。UDP 先按数据 UDP 探测延迟排序，其次按 DNS UDP；没有 UDP 测量值的成员排在最后，不会借用它的 TCP 延迟。`check_url` 不提供 UDP 测量值。
 
 选择缺失，或者选中的成员已不属于该组时，才回落到 `default` 或声明顺序里的第一个成员。选中的成员没有合格叶节点时，TCP 和 UDP 都不会改选兄弟成员：只能继续执行显式配置的 `final`，或下述针对同一叶节点的 TCP 最后尝试。选中的嵌套组仍执行自己的策略，因此 URLTest 可以在该子组内部挑另一个叶节点。
 
@@ -208,17 +217,17 @@ UDP 选择及 Score 比较要求路径合格且健康状态匹配。VMess 等仅
 
 每个已配置 Selector 的代理叶节点都保持热态。解析嵌套选择后，honk 会按叶节点协议保留可复用的多路复用 session、QUIC client 或一条到服务端的裸 TCP 连接；`direct` 与 `block` 不需要热资源。Selector 的固定预热跟随 TCP 选择，UDP 预热集使用 UDP 选择。
 
-原生 `PUT /api/v1/groups/{groupId}/selection` 用直接成员的 `member_id` 更新选择，`network: "tcp"|"udp"|"both"` 必填。`both` 会一起校验、原子发布，TCP 写入不会连带改变 UDP。Clash 写入映射为 `both`，`now` 明确显示 TCP 选择。两者共用 `control/reload` owner、按网络分开的持久化和预热回调。按网络的选择在 reload 和持久化后仍然保留，中断只在真正关闭后确认。自动代理组可以在运行时固定成员；下次配置激活，或通过 DELETE 请求清除固定成员时，固定失效。
+原生 `PUT /api/v1/groups/{groupId}/selection` 用直接成员的 `member_id` 更新选择，`network: "tcp"|"udp"|"both"` 必填。`both` 会一起校验、原子发布，只写 TCP 不改变 UDP 固定项，但可影响自动 UDP 选择。Clash 写入映射为 `both`，`now` 明确显示 TCP 选择。两者共用 `control/reload` owner、按网络分开的持久化和预热回调。按网络的选择在 reload 和持久化后仍然保留，中断只在真正关闭后确认。自动代理组可以在运行时固定成员；下次配置激活，或通过 DELETE 请求清除固定成员时，固定失效。
 
-组 PATCH 按解析器记录的来源位置，改写可写 `.dae` 文件里的 `policy`、`name`（跨源改名）、静态直接成员（`member_ids`）、`default`、`final`、`exit`、`tolerance`、`idle_timeout`、`interrupt_connections` 和 `check_url`。其他原文字节保持不变。改动会走完整校验、持久写入和真实 reload，不只停留在内存。请求必须带针对组 ETag 的强 `If-Match`，并独立于源文件 hash 校验。写入后激活被拒绝时，磁盘内容不回滚。`icon` 与动态 `filter` 表达式仍需在配置或源编辑器里修改。详见[原生组控制](./api.md#节点与代理组)。
+组 PATCH 按解析器记录的来源位置，改写可写 `.dae` 文件里的 `policy`、`name`（跨源改名）、静态直接成员（`member_ids`）、`default`、`final`、`exit`、`tolerance`、`idle_timeout`、`interrupt_connections`、`tcp_udp_affinity` 和 `check_url`。其他原文字节保持不变。改动会走完整校验、持久写入和真实 reload，不只停留在内存。请求必须带针对组 ETag 的强 `If-Match`，并独立于源文件 hash 校验。写入后激活被拒绝时，磁盘内容不回滚。`icon` 与动态 `filter` 表达式仍需在配置或源编辑器里修改。详见[原生组控制](./api.md#节点与代理组)。
 
 ### URLTest 冷启动
 
-在任何成员有延迟测量值之前，路由到 URLTest 组的连接会让多个成员 race，采用最先连通的一个。TCP 最多启动三个成员，间隔 200 ms。UDP 在 0、30、80、160 ms 依次启动成员，之后每隔 80 ms 再启动一个，同时最多三个，并在胜出者确定前不发送应用数据。嵌套在其他组中的冷启动 URLTest 组只贡献一个成员，不参与 race。
+未命中亲和选择时，在任何成员有延迟测量值之前，路由到 URLTest 组的连接会让多个成员 race，采用最先连通的一个。TCP 最多启动三个成员，间隔 200 ms。UDP 在 0、30、80、160 ms 依次启动成员，之后每隔 80 ms 再启动一个，同时最多三个，并在胜出者确定前不发送应用数据。嵌套在其他组中的冷启动 URLTest 组只贡献一个成员，不参与 race。
 
 ### Score 策略
 
-`policy: score` 启用 Score v2，无需 feature 或调参；省略策略仍选择 `selector`。TCP 与 UDP 分别维护胜者。熔断、新成员晋升或持续慢流才会改变自动选择。同一目标反复失败可使该目标改走其他成员，不表示整条线路已死。
+`policy: score` 启用 Score v2，无需 feature 或调参；省略策略仍选择 `selector`。TCP 与 UDP 分别维护胜者。除亲和对齐外，熔断、新成员晋升或持续慢流才会改变自动选择。同一目标反复失败可使该目标改走其他成员，不表示整条线路已死。
 
 常规探测比较 RTT；`idle_timeout: 0` 时 TCP 改用实际新建连接的 RTT。晋升后进入短期 Canary 观察，硬故障可回退到仍合格的前任。手动固定成员不会制造切换记录。阈值、恢复和热池上限见[生命周期](../design/groups.md#score-评分与生命周期)。
 

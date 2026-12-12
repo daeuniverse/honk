@@ -31,7 +31,7 @@ fn identities_survive_reordering_but_not_removal_or_restart() {
     let mut config = fixture();
     let catalog = Catalog::from(&config);
     let original = catalog.snapshot();
-    let canonical = r#"[["child",null,"selector",[["00000000-0000-0000-0000-000000000002","node-2"],["00000000-0000-0000-0000-000000000003","node-3"]],[],[],null,null,null,null,null,null,null,null],["parent",null,"selector",[["00000000-0000-0000-0000-000000000001","node-1"]],["child"],[],null,null,null,null,null,null,null,null]]"#;
+    let canonical = r#"[["child",null,"selector",[["00000000-0000-0000-0000-000000000002","node-2"],["00000000-0000-0000-0000-000000000003","node-3"]],[],[],null,null,null,null,null,null,null,null,null],["parent",null,"selector",[["00000000-0000-0000-0000-000000000001","node-1"]],["child"],[],null,null,null,null,null,null,null,null,null]]"#;
     assert_eq!(
         original.revision,
         crate::configuration::digest(canonical.as_bytes())
@@ -219,4 +219,19 @@ fn manual_selector_reports_runtime_selection_source() {
     .unwrap();
     assert_eq!(value.member_id, config.nodes[1].id.to_string());
     assert_eq!(value.source, SelectionSource::Runtime);
+}
+
+#[test]
+fn affinity_revision_distinguishes_unset_true_and_false() {
+    let mut config = fixture();
+    let catalog = Catalog::from(&config);
+    let unset = catalog.snapshot().revision.clone();
+    config.groups[0].own.tcp_udp_affinity = true;
+    catalog.install(&config);
+    let enabled = catalog.snapshot().revision.clone();
+    assert_ne!(enabled, unset);
+    config.groups[0].tcp_udp_affinity = false;
+    catalog.install(&config);
+    assert_ne!(catalog.snapshot().revision, enabled);
+    assert_ne!(catalog.snapshot().revision, unset);
 }

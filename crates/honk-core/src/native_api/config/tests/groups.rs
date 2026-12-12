@@ -1012,3 +1012,83 @@ async fn group_rename_fences_all_sources_and_returns_reachable_id() {
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
     fixture.shutdown().await;
 }
+
+#[tokio::test]
+async fn affinity_patch_round_trips_on_every_policy() {
+    let policies = ["selector", "urltest", "fallback", "loadbalance", "score"];
+    let fixture = Fixture::new_custom(Access::Admin, false, |_, files| {
+        let groups: String = policies
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!(" G{i} {{\n  policy: {p}\n  final: direct\n }}\n"))
+            .collect();
+        files.insert("editable.dae", format!("group {{\n{groups}}}\n"));
+    })
+    .await;
+    let path = "/config/tcp_udp_affinity";
+    let other = "/config/interrupt_connections";
+    for (i, group) in fixture
+        .get("/api/v1/groups")
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let url = format!("/api/v1/groups/{}", group["id"].as_str().unwrap());
+        let mut detail = fixture.get(&url).await;
+        assert!(
+            detail["capabilities"]["mutable_config"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("tcp_udp_affinity"))
+        );
+        assert_eq!(detail["config"].get("tcp_udp_affinity"), Some(&Value::Null));
+        for (expected, body) in [
+            (
+                Some(false),
+                json!([{"op":"test","path":path,"value":null},{"op":"replace","path":path,"value":false}]),
+            ),
+            (None, json!([{"op":"move","from":path,"path":other}])),
+            (Some(false), json!([{"op":"copy","from":other,"path":path}])),
+            (
+                Some(true),
+                json!([{"op":"replace","path":path,"value":true}]),
+            ),
+            (None, json!([{"op":"replace","path":path,"value":null}])),
+            (Some(true), json!([{"op":"add","path":path,"value":true}])),
+            (None, json!([{"op":"remove","path":path}])),
+        ] {
+            let revision = detail["config_revision"].as_str().unwrap();
+            let op = accepted(
+                patch(&fixture, group, revision, &body)
+                    .send()
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(fixture.terminal(&op).await["status"], "succeeded");
+            let doc = fixture
+                .request(Method::GET, &format!("{url}/config"))
+                .send()
+                .await
+                .unwrap();
+            assert_ne!(doc.headers()["etag"], format!("\"{revision}\""));
+            detail = fixture.get(&url).await;
+            assert_eq!(detail["config"]["tcp_udp_affinity"], json!(expected));
+            let active = fixture.active.load().config.clone();
+            assert_eq!(active.groups[i].tcp_udp_affinity, expected.unwrap_or(true));
+            assert_eq!(active.groups[i].own.tcp_udp_affinity, expected.is_some());
+            let text = std::fs::read_to_string(fixture.path("editable.dae")).unwrap();
+            assert_eq!(
+                text.lines()
+                    .find(|l| l.contains("tcp_udp_affinity"))
+                    .map(str::trim),
+                expected
+                    .map(|v| format!("tcp_udp_affinity: '{v}'"))
+                    .as_deref()
+            );
+        }
+    }
+    fixture.shutdown().await;
+}

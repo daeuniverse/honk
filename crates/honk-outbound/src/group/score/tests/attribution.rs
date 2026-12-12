@@ -361,3 +361,70 @@ fn urltest_retry_plan_keeps_the_group_in_the_selection_chain() {
         );
     }
 }
+
+#[test]
+fn affinity_projected_child_rejects_speculation_even_for_a_committed_leaf() {
+    use crate::alive::{AliveDialerSet, HealthSignal::ForceDown};
+    use crate::group::{
+        SelectionNetwork::{Tcp, Udp},
+        SelectorMember, SelectorNetworks,
+    };
+    let nodes = [node("a"), node("b"), node("c")];
+    let alive = Arc::new(AliveDialerSet::new());
+    let m = GroupManager::with_alive_set(
+        &[
+            group_with_children("parent", &[], &["child"]),
+            group("child", &nodes),
+        ],
+        &nodes,
+        Some(alive.clone()),
+    );
+    let ctx = ScoreSelectionContext::aggregate(Udp, ProbeDomain::DataUdp, IpVersion::V4);
+    let route = |spec| {
+        m.dial_plan_with_routes("parent", &ctx, None, false, spec)
+            .0
+            .entries[0]
+            .feedback
+            .clone()
+            .unwrap()
+    };
+    let now = Instant::now();
+    m.selection_plan_for_target("parent", &context("web", IpVersion::V4));
+    assert!(route(true).speculate(now).is_err());
+    for name in ["parent", "child"] {
+        assert!(m.shard(name, Udp).unwrap().lock().hot.is_empty());
+    }
+    route(false).admit(now).unwrap();
+    assert!(route(true).speculate(now).is_ok());
+    for d in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        alive.apply_signal(ForceDown(nodes[2].id, d, IpVersion::V4));
+    }
+    let snapshot = || {
+        ["parent", "child"].map(|name| {
+            let s = m.shard(name, Udp).unwrap().lock();
+            (s.epoch, s.winner, s.coverage, s.counts, s.starts)
+        })
+    };
+    let before = snapshot();
+    assert!(route(true).speculate(now).is_err());
+    assert_eq!(snapshot(), before);
+    m.publish_override(
+        "child",
+        &SelectorMember::Node(nodes[1].id),
+        SelectorNetworks::Tcp,
+    )
+    .unwrap()
+    .run_callbacks();
+    let plan = m.dial_plan_with_routes("parent", &ctx, None, false, true).0;
+    assert_eq!(plan.entries[0].node.id, nodes[1].id);
+    assert_eq!(snapshot(), before);
+    route(false).admit(now).unwrap();
+    assert_eq!(
+        m.shard("child", Udp).unwrap().lock().winner,
+        Some(nodes[1].id)
+    );
+    assert_eq!(
+        m.shard("parent", Tcp).unwrap().lock().winner,
+        Some(nodes[0].id)
+    );
+}

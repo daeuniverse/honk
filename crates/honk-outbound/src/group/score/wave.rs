@@ -1,5 +1,7 @@
+use super::model::TcpWaveTarget;
 use super::*;
 use crate::alive::{AliveDialerSet, HttpProbeOutcome, ProbeCancellation};
+use crate::group::ScorePin;
 
 struct Pool {
     group: String,
@@ -7,6 +9,7 @@ struct Pool {
     nodes: Vec<Uuid>,
     direct: Arc<HashSet<Uuid>>,
     shards: Shards,
+    tcp_udp_affinity: bool,
 }
 #[derive(Default)]
 pub(crate) struct Schedule {
@@ -23,6 +26,8 @@ struct Subscriber {
     extra: Vec<Uuid>,
     direct: Arc<HashSet<Uuid>>,
     compare: bool,
+    tcp_shard: Option<Arc<Mutex<Score>>>,
+    affinity_probe: Option<Uuid>,
 }
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct TargetKey {
@@ -84,6 +89,7 @@ impl GroupManager {
                     nodes,
                     direct: Arc::new(g.group.nodes.iter().copied().collect()),
                     shards: shards.clone(),
+                    tcp_udp_affinity: g.group.tcp_udp_affinity,
                 });
             } else {
                 plan.ordinary.extend(g.group.nodes.iter().copied());
@@ -108,13 +114,18 @@ impl Schedule {
         for p in &self.pools {
             let is_idle = idle(&p.group);
             w.all.extend(&p.nodes);
+            let mut tcp_target = TcpWaveTarget::None;
             for net in [SelectionNetwork::Tcp, SelectionNetwork::Udp] {
                 let index = net.slot();
                 let mut s = p.shards[index].lock();
                 if self.owner.as_ref().is_none_or(|o| !s.current(o)) {
                     continue;
                 }
-                let compare = regular && !is_idle && !s.dial_only && !s.pinned;
+                if net == SelectionNetwork::Tcp {
+                    tcp_target = s.wave_target();
+                }
+                let compare =
+                    regular && !is_idle && !s.dial_only && matches!(s.pin, ScorePin::Unpinned);
                 let hot: Vec<_> = if compare && s.hot.is_empty() {
                     p.nodes
                         .iter()
@@ -165,8 +176,16 @@ impl Schedule {
                     w.recovery.insert(id);
                     extra.push(id);
                 }
-                w.demand[index].extend(hot.iter().chain(&extra));
-                if !hot.is_empty() || !extra.is_empty() {
+                let affinity = net == SelectionNetwork::Udp && p.tcp_udp_affinity;
+                // A probe can overlap cold exploration, but never expands the comparison array.
+                let affinity_probe = tcp_target.leaf().filter(|id| {
+                    affinity
+                        && compare
+                        && !hot.contains(id)
+                        && s.members.get(id).is_some_and(|m| m.promotable(now))
+                });
+                w.demand[index].extend(hot.iter().chain(&extra).chain(&affinity_probe));
+                if !hot.is_empty() || !extra.is_empty() || affinity_probe.is_some() {
                     w.subscriptions.push(Subscriber {
                         group: p.group.clone(),
                         url: p.url.clone(),
@@ -176,6 +195,8 @@ impl Schedule {
                         extra,
                         direct: Arc::clone(&p.direct),
                         compare,
+                        tcp_shard: affinity.then(|| p.shards[0].clone()),
+                        affinity_probe,
                     });
                 }
             }
@@ -240,6 +261,14 @@ impl Wave {
         let mut readings: Vec<_> = readings.into_iter().collect();
         readings.sort_unstable_by(|(a, _), (b, _)| a.order().cmp(&b.order()));
         for sub in &self.subscriptions {
+            let target = sub
+                .tcp_shard
+                .as_ref()
+                .and_then(|tcp| {
+                    let t = tcp.lock();
+                    t.current(owner).then(|| t.wave_target())
+                })
+                .unwrap_or_default();
             let mut s = sub.shard.lock();
             if !s.current(owner) || s.epoch != sub.epoch {
                 continue;
@@ -279,24 +308,46 @@ impl Wave {
                     }
                 }
             }
-            if !sub.compare || sub.hot.is_empty() {
+            let compare = sub.compare && !sub.hot.is_empty();
+            let preferred = target
+                .leaf()
+                .filter(|id| sub.hot.contains(id) && s.affinity_ready(*id, now));
+            let selected = compare
+                .then(|| {
+                    cohorts()
+                        .filter_map(|(_, cells)| {
+                            let covered = |id: Uuid| cells.get(&id).is_some_and(Option::is_some);
+                            let count = sub.hot.iter().filter(|&&id| covered(id)).count();
+                            (count != 0).then_some((
+                                (
+                                    preferred.is_some_and(covered),
+                                    s.winner.is_some_and(covered),
+                                    count,
+                                ),
+                                cells,
+                            ))
+                        })
+                        .min_by_key(|(coverage, _)| std::cmp::Reverse(*coverage))
+                        .map(|(_, cells)| cells)
+                })
+                .flatten();
+            if let Some(id) = sub.affinity_probe
+                && s.accepts_wave(self.opened)
+                && let Some(rtt) = selected
+                    .and_then(|cells| cells.get(&id).copied().flatten())
+                    .or_else(|| cohorts().find_map(|(_, cells)| cells.get(&id).copied().flatten()))
+                && let Some(m) = s.members.get_mut(&id)
+            {
+                m.rtt = Some(rtt);
+                if !compare {
+                    s.last_wave = Some(self.opened);
+                }
+            }
+            if !compare {
                 continue;
             }
-            let selected = cohorts()
-                .filter_map(|(_, cells)| {
-                    let count = sub
-                        .hot
-                        .iter()
-                        .filter(|id| cells.get(id).is_some_and(Option::is_some))
-                        .count();
-                    let incumbent = s
-                        .winner
-                        .is_some_and(|id| cells.get(&id).is_some_and(Option::is_some));
-                    (count != 0).then_some(((incumbent, count), cells))
-                })
-                .min_by_key(|(coverage, _)| std::cmp::Reverse(*coverage));
-            let Some((_, cells)) = selected else {
-                s.wave(&[], self.opened, now);
+            let Some(cells) = selected else {
+                s.wave(&[], self.opened, now, target);
                 continue;
             };
             let mut samples = [(Uuid::nil(), Duration::ZERO); HOT_MAX];
@@ -307,7 +358,7 @@ impl Wave {
                     len += 1;
                 }
             }
-            if s.wave(&samples[..len], self.opened, now) {
+            if s.wave(&samples[..len], self.opened, now, target) {
                 s.observe_cold(
                     sub.extra
                         .iter()
@@ -315,6 +366,7 @@ impl Wave {
                         .filter(|id| sub.direct.contains(id)),
                     cells,
                     now,
+                    target.leaf(),
                 );
             }
         }

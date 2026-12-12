@@ -112,6 +112,10 @@ pub(crate) fn interrupt_connections(group: &Group) -> Option<bool> {
         .then_some(group.interrupt_connections)
 }
 
+pub(crate) fn tcp_udp_affinity(group: &Group) -> Option<bool> {
+    group.own.tcp_udp_affinity.then_some(group.tcp_udp_affinity)
+}
+
 pub(crate) fn config_revision(config: &Config, groups: &HashMap<String, Group>) -> String {
     let nodes: HashMap<_, _> = config.nodes.iter().map(|node| (node.id, node)).collect();
     let mut ordered: Vec<_> = groups.values().collect();
@@ -140,6 +144,7 @@ pub(crate) fn config_revision(config: &Config, groups: &HashMap<String, Group>) 
             tolerance(g),
             g.idle_timeout,
             interrupt_connections(g),
+            tcp_udp_affinity(g),
         )
     });
     serde_json::to_writer(&mut hash, &Array(rows)).expect("catalog values serialize");

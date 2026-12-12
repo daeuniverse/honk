@@ -1812,6 +1812,7 @@ fn setting_from_decode_path(path: &serde_path_to_error::Path) -> (SettingPath, O
                         "tolerance",
                         "idle_timeout",
                         "interrupt_connections",
+                        "tcp_udp_affinity",
                         "created_at",
                     ]
                     .into_iter()

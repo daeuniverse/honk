@@ -1066,3 +1066,36 @@ fn group_rename_handles_multiline_must_and_rejects_unquotable_names() {
         assert_eq!(reparsed.routing.default_must, default_must);
     }
 }
+
+#[test]
+fn affinity_source_edits_preserve_quotes_and_restore_the_default() {
+    for quote in ['\'', '"'] {
+        let mut text = if quote == '"' {
+            "group { G {\n tcp_udp_affinity: \"true\"\n} }\n"
+        } else {
+            "group { G {} }\n"
+        }
+        .to_owned();
+        for value in [Some(false), Some(true), None] {
+            let loaded = managed_source(&text);
+            text = edit_group_source(
+                &loaded.sources[0],
+                "G",
+                &[(GroupField::TcpUdpAffinity, value.map(|v| v.to_string()))],
+                None,
+            )
+            .unwrap();
+            if let Some(v) = value {
+                assert!(
+                    text.contains(&format!("tcp_udp_affinity: {quote}{v}{quote}")),
+                    "{text}"
+                );
+            } else {
+                assert!(!text.contains("tcp_udp_affinity"));
+            }
+            let group = &crate::parser::parse_dae_config(&text).unwrap().groups[0];
+            assert_eq!(group.tcp_udp_affinity, value.unwrap_or(true));
+            assert_eq!(group.own.tcp_udp_affinity, value.is_some());
+        }
+    }
+}

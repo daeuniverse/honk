@@ -3488,6 +3488,7 @@ paths:
                       tolerance: 50
                       idle_timeout: null
                       interrupt_connections: false
+                      tcp_udp_affinity: null
                     runtime:
                       selection:
                         tcp:
@@ -3533,6 +3534,7 @@ paths:
                         - tolerance
                         - idle_timeout
                         - interrupt_connections
+                        - tcp_udp_affinity
                       probe_transports:
                         - tcp
                         - udp
@@ -3599,6 +3601,7 @@ paths:
                       tolerance: 50
                       idle_timeout: null
                       interrupt_connections: false
+                      tcp_udp_affinity: null
                   x-headers:
                     Content-Type: application/json
                     ETag: '"17"'
@@ -10866,6 +10869,7 @@ components:
         - tolerance
         - idle_timeout
         - interrupt_connections
+        - tcp_udp_affinity
       additionalProperties: false
       patternProperties:
         ^x-[a-z][a-z0-9]*$:
@@ -10916,6 +10920,11 @@ components:
             - boolean
             - 'null'
           description: Whether changing the selection closes connections through the previous member. Null means the group sets no value of its own, or the engine has no such option.
+        tcp_udp_affinity:
+          type:
+            - boolean
+            - 'null'
+          description: Prefer an eligible TCP choice for automatic UDP selection. Null uses the engine default (true).
     SafeHttpUrl:
       type: string
       format: uri
@@ -11077,6 +11086,7 @@ components:
               - tolerance
               - idle_timeout
               - interrupt_connections
+              - tcp_udp_affinity
         probe_transports:
           type: array
           uniqueItems: true
@@ -11191,6 +11201,7 @@ components:
           - $ref: '#/components/schemas/TolerancePatch'
           - $ref: '#/components/schemas/IdleTimeoutPatch'
           - $ref: '#/components/schemas/InterruptPatch'
+          - $ref: '#/components/schemas/TcpUdpAffinityPatch'
           - $ref: '#/components/schemas/RemovePatch'
           - $ref: '#/components/schemas/CopyMovePatch'
       description: RFC 6902 operations over the group's policy and config, applied in order. Bounded by resources.groups.max_patch_operations. Members an operation object does not define are ignored (RFC 6902 §4).
@@ -11391,6 +11402,26 @@ components:
           type:
             - boolean
             - 'null'
+    TcpUdpAffinityPatch:
+      type: object
+      required:
+        - op
+        - path
+        - value
+      properties:
+        op:
+          type: string
+          enum:
+            - add
+            - replace
+            - test
+        path:
+          type: string
+          const: /config/tcp_udp_affinity
+        value:
+          type:
+            - boolean
+            - 'null'
     MutableGroupPath:
       type: string
       enum:
@@ -11405,6 +11436,7 @@ components:
         - /config/tolerance
         - /config/idle_timeout
         - /config/interrupt_connections
+        - /config/tcp_udp_affinity
     RemovePatch:
       type: object
       required:
