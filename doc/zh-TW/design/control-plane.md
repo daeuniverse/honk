@@ -334,7 +334,7 @@ Selector 和 UDP warm 的所有權仍繫結 generation，見[預熱所有權](./
 | 行程狀態 | `global.log_level`、`global.data_dir`、`global.store_subscribe` |
 | DNS listener | `dns.bind` endpoint 或 transport 的語義變更 |
 | Clash API | `experimental.clash_api.external_controller`、`external_ui`、`secret`、`default_mode`；生效的 `assets.ui.url` 和 `assets.ui.route` |
-| 原生 API | 任意 `experimental.native_api` 變更；生效的 `assets.geodata.geosite`、`assets.geodata.geoip`、`assets.geodata.route`；`assets.geodata.auto_update`、`assets.geodata.cron`、`assets.geodata.checksum` |
+| 原生 API | 除 `session_lifetime` 外的任意 `experimental.native_api` 變更；生效的 `assets.geodata.geosite`、`assets.geodata.geoip`、`assets.geodata.route`；`assets.geodata.auto_update`、`assets.geodata.cron`、`assets.geodata.checksum` |
 | 持久化 | `experimental.cache_file.enabled`、`store_dns` |
 | NFQUEUE | `global.nfqueue_enable`，已記錄資料路徑 admission 前啟動降級時除外（[例外說明](../reference/global.md)） |
 | 健康檢查與 TLS | `global.check_interval`、生效的第一個 `global.tcp_check_url`、啟用 HTTP 檢查時的 `global.tcp_check_http_method`、選中的 `global.udp_check_dns` 目標，或原生 TLS/uTLS 模式切換（參見[健康檢查 reload 語義](../reference/global.md#reload-健康檢查與-tls-模式)） |

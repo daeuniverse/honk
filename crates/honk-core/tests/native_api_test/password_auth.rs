@@ -180,10 +180,22 @@ async fn login_issues_a_session_and_logout_ends_only_that_one() {
         )
         .await;
     }
+    let mut config = (**app.control.config_handle().read().await).clone();
+    config.experimental.native_api.session_lifetime = (30 * 86400u32).try_into().unwrap();
+    assert!(
+        app.control
+            .reload_runtime_config(config, Default::default())
+            .await
+    );
     let logged_in = post_credentials(&app, "/api/v1/auth/login", USER, PASSWORD).await;
     assert_eq!(logged_in.status(), StatusCode::OK);
     let second: Value = logged_in.json().await.unwrap();
     let second_token = second["token"].as_str().unwrap().to_owned();
+    let expiry = |session: &Value| {
+        chrono::DateTime::parse_from_rfc3339(session["expires_at"].as_str().unwrap()).unwrap()
+    };
+    let difference = (expiry(&second) - expiry(&first)).num_seconds();
+    assert!((30 * 86400 - 43200..30 * 86400 - 43200 + 120).contains(&difference));
     assert_ne!(second_token, token, "each login issues its own session");
     // Logout ends that session and leaves the other one alone.
     let out = app

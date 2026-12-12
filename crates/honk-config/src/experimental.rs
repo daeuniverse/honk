@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use serde::{Deserialize, Serialize};
 
 /// Clash-compatible REST API server configuration.
@@ -100,7 +102,7 @@ impl CacheFileConfig {
     }
 }
 
-/// Independent, opt-in native HTTP API. All settings require a restart.
+/// Independent, opt-in native HTTP API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NativeApiConfig {
@@ -109,6 +111,8 @@ pub struct NativeApiConfig {
     pub secret: String,
     /// Administrator login with a username and password instead of a bearer secret; restart-required.
     pub password_auth: bool,
+    /// Lifetime in seconds for newly issued password sessions.
+    pub session_lifetime: NonZeroU32,
     pub allow_anonymous_loopback: bool,
     pub allow_origins: Vec<String>,
     pub allowed_hosts: Vec<String>,
@@ -134,6 +138,7 @@ impl Default for NativeApiConfig {
             listen: "127.0.0.1:9527".into(),
             secret: String::new(),
             password_auth: false,
+            session_lifetime: NonZeroU32::new(12 * 60 * 60).unwrap(),
             allow_anonymous_loopback: false,
             allow_origins: Vec::new(),
             allowed_hosts: Vec::new(),
@@ -152,6 +157,15 @@ impl Default for NativeApiConfig {
 }
 
 impl NativeApiConfig {
+    /// All native settings except the session lifetime are fixed at startup.
+    pub fn requires_restart(&self, candidate: &Self) -> bool {
+        *candidate
+            != Self {
+                session_lifetime: candidate.session_lifetime,
+                ..self.clone()
+            }
+    }
+
     /// A bearer secret or password login protects the listener: administration may be enabled.
     pub fn credentialed(&self) -> bool {
         !self.secret.is_empty() || self.password_auth

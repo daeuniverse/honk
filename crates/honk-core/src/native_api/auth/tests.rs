@@ -215,22 +215,20 @@ fn reset_refuses_while_a_daemon_has_the_db_open() {
 #[test]
 fn session_expiry_revocation_and_capacity() {
     let sessions = Sessions::default();
+    let lifetime = Duration::from_secs(90);
     let now = Instant::now();
-    let issued = sessions.issue_at(now, SystemTime::UNIX_EPOCH);
+    let issued = sessions.issue_at(now, SystemTime::UNIX_EPOCH, lifetime);
     assert!(issued.token.starts_with(TOKEN_PREFIX));
-    assert_eq!(issued.expires_at, SystemTime::UNIX_EPOCH + SESSION_LIFETIME);
+    assert_eq!(issued.expires_at, SystemTime::UNIX_EPOCH + lifetime);
     assert!(sessions.authenticate_at(&issued.token, now).is_some());
     assert!(
         sessions
-            .authenticate_at(
-                &issued.token,
-                now + SESSION_LIFETIME - Duration::from_secs(1)
-            )
+            .authenticate_at(&issued.token, now + lifetime - Duration::from_secs(1))
             .is_some()
     );
     assert!(
         sessions
-            .authenticate_at(&issued.token, now + SESSION_LIFETIME)
+            .authenticate_at(&issued.token, now + lifetime)
             .is_none()
     );
     assert!(sessions.authenticate_at("hnk1_nope", now).is_none());
@@ -238,11 +236,12 @@ fn session_expiry_revocation_and_capacity() {
     assert!(sessions.revoke(&issued.token));
     assert!(!sessions.revoke(&issued.token));
     assert!(sessions.authenticate_at(&issued.token, now).is_none());
-    let first = sessions.issue_at(now, SystemTime::UNIX_EPOCH);
+    let first = sessions.issue_at(now, SystemTime::UNIX_EPOCH, lifetime);
     for i in 0..SESSION_LIMIT {
         sessions.issue_at(
             now + Duration::from_secs(i as u64 + 1),
             SystemTime::UNIX_EPOCH,
+            lifetime,
         );
     }
     assert_eq!(sessions.len(), SESSION_LIMIT);
@@ -266,8 +265,9 @@ async fn ends_soon(lease: SessionLease) -> bool {
 #[tokio::test]
 async fn a_lease_ends_with_revocation_replacement_or_expiry() {
     let sessions = Sessions::default();
+    let lifetime = Duration::from_secs(90);
     let now = Instant::now();
-    let kept = sessions.issue_at(now, SystemTime::UNIX_EPOCH);
+    let kept = sessions.issue_at(now, SystemTime::UNIX_EPOCH, lifetime);
     let live = sessions.authenticate_at(&kept.token, now).unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(50), live.ended())
@@ -278,18 +278,19 @@ async fn a_lease_ends_with_revocation_replacement_or_expiry() {
     let revoked = sessions.authenticate_at(&kept.token, now).unwrap();
     sessions.revoke(&kept.token);
     assert!(ends_soon(revoked).await);
-    let oldest = sessions.issue_at(now, SystemTime::UNIX_EPOCH);
+    let oldest = sessions.issue_at(now, SystemTime::UNIX_EPOCH, lifetime);
     let replaced = sessions.authenticate_at(&oldest.token, now).unwrap();
     for i in 0..SESSION_LIMIT {
         sessions.issue_at(
             now + Duration::from_secs(i as u64 + 1),
             SystemTime::UNIX_EPOCH,
+            lifetime,
         );
     }
     assert!(ends_soon(replaced).await);
     let expiring = Sessions::default();
-    let issued_at = Instant::now() - SESSION_LIFETIME + Duration::from_millis(50);
-    let issued = expiring.issue_at(issued_at, SystemTime::UNIX_EPOCH);
+    let issued_at = Instant::now() - lifetime + Duration::from_millis(50);
+    let issued = expiring.issue_at(issued_at, SystemTime::UNIX_EPOCH, lifetime);
     let lease = expiring.authenticate_at(&issued.token, issued_at).unwrap();
     assert!(ends_soon(lease).await);
 }

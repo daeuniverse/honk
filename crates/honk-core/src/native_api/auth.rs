@@ -33,7 +33,6 @@ mod tests;
 
 const RECORD_LIMIT: usize = 4096;
 pub(crate) const PBKDF2_ITERATIONS: u32 = 100_000;
-pub(crate) const SESSION_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 pub(crate) const SESSION_LIMIT: usize = 32;
 const TOKEN_PREFIX: &str = "hnk1_";
 
@@ -71,7 +70,7 @@ pub(crate) fn valid_password(password: &str) -> bool {
     (8..=128).contains(&scalars) && password.len() <= 512
 }
 
-/// Sessions issued by login: at most `SESSION_LIMIT`, each `SESSION_LIFETIME` long, known only by digest.
+/// Sessions issued by login: at most `SESSION_LIMIT`, each with its own expiry, known only by digest.
 #[derive(Default)]
 pub(crate) struct Sessions {
     inner: Mutex<Vec<Session>>,
@@ -108,11 +107,11 @@ pub(crate) struct Issued {
 }
 
 impl Sessions {
-    pub(crate) fn issue(&self) -> Issued {
-        self.issue_at(Instant::now(), SystemTime::now())
+    pub(crate) fn issue(&self, lifetime: Duration) -> Issued {
+        self.issue_at(Instant::now(), SystemTime::now(), lifetime)
     }
 
-    fn issue_at(&self, now: Instant, wall: SystemTime) -> Issued {
+    fn issue_at(&self, now: Instant, wall: SystemTime, lifetime: Duration) -> Issued {
         let mut bytes = [0u8; 32];
         rand::rng().fill_bytes(&mut bytes);
         let token = format!("{TOKEN_PREFIX}{}", BASE64.encode(bytes));
@@ -130,12 +129,12 @@ impl Sessions {
         sessions.push(Session {
             digest: Sha256::digest(token.as_bytes()).into(),
             issued: now,
-            expires: now + SESSION_LIFETIME,
+            expires: now + lifetime,
             ended: watch::Sender::new(()),
         });
         Issued {
             token,
-            expires_at: wall + SESSION_LIFETIME,
+            expires_at: wall + lifetime,
         }
     }
 

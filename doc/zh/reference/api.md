@@ -296,7 +296,7 @@ Media type 不区分大小写。`Content-Type` 重复或不是文本时返回 `4
 
 凭据任务最多同时跑一个，放在 Tokio worker 之外执行；重叠的请求返回 429 和 `Retry-After: 1`。HTTP 请求取消不会释放这个名额，也不会丢掉它已经算出的凭据处理结果。发现接口只读一份短时持有的凭据状态，不会去等跨越 KDF 或数据库 I/O 的锁。
 
-session token 是 `hnk1_…` 形式的不透明值，用 `Authorization: Bearer <session>` 提交。每个 session 固定有效 12 小时。进程只保存 token 的 SHA-256 摘要，最多保留 32 个有效 session。
+session token 是 `hnk1_…` 形式的不透明值，用 `Authorization: Bearer <session>` 提交。首次设置和登录时按 `experimental.native_api.session_lifetime`（默认 `12h`）确定到期时间。热重载后的时长适用于新签发的会话。进程只保存 token 的 SHA-256 摘要，最多保留 32 个有效 session。
 
 签发新 session 时会淘汰最早的 session，重启则结束全部 session。session 因注销、过期或被淘汰而结束时，它打开的 `/events` 和 `/logs` 流也随之关闭，客户端要重新认证后再连。
 
@@ -616,7 +616,7 @@ honk 用解析器给出的范围来识别凭据值，非凭据文本和行结构
 
 启用 `config_write`、并配置了非空 secret 或 `password_auth` 时，已接受的、不含凭据的主文件和所有不含凭据的 include 都可以写。只有已接受的源 ID 才能授权替换；新建只接受由 include 模式加载的新 `.dae` 路径，调用方给的路径不能用来授权写任意文件。generated 和 subscription 来源不可写。
 
-普通 include 仍然沿用原来的语义：入口相对 glob、排序、无匹配以及重复或越界检查。API 不允许修改原生设置，也不允许改变或移动 API 凭据。要编辑含凭据的主文件，先在本地把凭据迁到专门的只读 include，然后重启；这个迁移没法通过 API 完成。
+普通 include 仍然沿用原来的语义：入口相对 glob、排序、无匹配以及重复或越界检查。API 不允许修改仅在启动时生效的原生设置，也不允许改变或移动 API 凭据。要编辑含凭据的主文件，先在本地把凭据迁到专门的只读 include，然后重启；这个迁移没法通过 API 完成。
 
 配置写入被拒绝时，`details.reason` 给出原因，并和 `stage` 等其他 details 字段合并。details 不是对象时，原值放在 `value` 里。`code`、`message` 和 HTTP 状态都不变。
 
@@ -628,7 +628,7 @@ honk 用解析器给出的范围来识别凭据值，非凭据文本和行结构
 | `configuration_unavailable` | 配置协调器未运行 |
 | `listener_secret_source` | 该源声明了原生或 Clash listener secret，或写入后会声明 |
 | `listener_secret_in_content` | 该源或写入内容含有 listener secret 值；数据库模式下也包括源路径含有该值 |
-| `listener_settings_changed` | 候选配置相对当前运行配置修改了 `experimental.native_api`、`clash_api.secret`，或在数据库模式下修改了 `global.data_dir` |
+| `listener_settings_changed` | 候选配置相对当前运行配置修改了 `experimental.native_api` 的启动时设置、`clash_api.secret`，或在数据库模式下修改了 `global.data_dir` |
 | `credential_sources_changed` | 本次写入，或上次 reload 后的磁盘编辑，改变了声明 listener secret 的源；reload honk 后重试 |
 | `import_entry_changed` | `-c` 入口不是数据库当前修订的入口 |
 | `unsafe_path` | 存储拒绝目标路径 |
@@ -682,7 +682,7 @@ weak 标签语法合法，但永远不匹配；`*` 匹配已存在的资源。�
 | 检测到目标/依赖变化，但条件仍成立（例如 `*` 或匹配列表） | `409 state_conflict`，不覆盖并发变化 |
 | 候选配置或依赖校验失败 | `422 unsupported_value`，不写盘、不 reload |
 | 修改当前运行配置中需重启的设置 | `422 unsupported_value`，不写盘、不 reload；每个设置一条 `error` 级 `restart-required` 诊断，消息写明设置名 |
-| 未授权源、凭据或原生设置修改 | `403 permission_denied` |
+| 未授权源、凭据或启动时原生设置修改 | `403 permission_denied` |
 | 操作容量或协调队列繁忙 | `503 temporarily_unavailable` 与 `Retry-After` |
 
 reload 会拒绝那些修改了需重启设置的候选配置，但已经写入的文件不会回滚。于是磁盘上的 hash 和已接受的 hash 不再一致，后续写入都会返回 412。所以协调器在写入之前就拒绝这类修改。组 PATCH、节点与 provider 编辑、数据库模式的 import 和修订激活同样如此；`full` 校验会以 warning 报出这些诊断。需重启的设置请在配置文件里改，然后重启 honk。
@@ -775,7 +775,7 @@ admission 的结果是 `{operation_id,kind,status,href}`。轮询 `href` 返回�
 以及解析时间戳，再严格比较配置值。节点派生身份、endpoint、组定义和订阅抓取设置仍
 然必须一致。
 
-listener secret 和修订分开保存，从不返回。写入不能改 listener secret、`native_api` 设置或 `global.data_dir`，否则返回 403。含已保存凭据值的源也会被拒绝。
+listener secret 和修订分开保存，从不返回。写入不能改 listener secret、仅在启动时生效的 `native_api` 设置或 `global.data_dir`，否则返回 403。含已保存凭据值的源也会被拒绝。
 
 响应和 `--without-secrets` 导出都会遮蔽这两个已保存的值。数据库模式下源省略 `absolute_path` 字段，源路径只是标签，不对应任何文件。`If-Match` 比较的是数据库里保存的源字节。
 
@@ -794,7 +794,7 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 已放行的发现接口在 `links.x-honk` 中给出这三个链接。下列路径均位于 `/api/v1/x-honk` 下。
 
 - `GET /config/export` 把已接受的源合并成一份文档返回，带 `text/plain; charset=utf-8`、`Content-Disposition: attachment; filename="honk-r<n>.dae"`、基于正文的强 `ETag` 和 `Cache-Control: no-store`。文件模式下文件名是 `honk.dae`。正文不含 listener secret。有凭据被省略时，第一行是 `# listener secrets omitted`，补回凭据之后才能运行。两种模式都能用。
-- `POST /config/import` 用于数据库模式，要求可写。它接受严格 JSON `{"replace":bool}`，必须带 `Idempotency-Key`。它会重新读取 `-c` 源树，通过 reload 操作记录成 origin 为 `import` 的新修订。因为启动过程总会记录修订 1，这里必须提交 `replace:true`，其他请求返回 `409 state_conflict`。凭据副本在删除后还有残留时返回 `422 unsupported_value`。源树必须保持入口路径、listener secret、`native_api` 设置和 `data_dir` 不变，否则返回 403。
+- `POST /config/import` 用于数据库模式，要求可写。它接受严格 JSON `{"replace":bool}`，必须带 `Idempotency-Key`。它会重新读取 `-c` 源树，通过 reload 操作记录成 origin 为 `import` 的新修订。因为启动过程总会记录修订 1，这里必须提交 `replace:true`，其他请求返回 `409 state_conflict`。凭据副本在删除后还有残留时返回 `422 unsupported_value`。源树必须保持入口路径、listener secret、仅在启动时生效的 `native_api` 设置和 `data_dir` 不变，否则返回 403。
 - `GET /config/revisions` 用于数据库模式，返回 `{active, max_revisions, revisions:[{revision, parent, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`，从新到旧排列，不含正文。`active` 和各行来自同一个数据库快照。父修订被留存清理删掉后，`parent` 为 null。
 - `POST /config/revisions/{n}/activate` 用于数据库模式，要求可写。它接受空正文或 `{}`，`Idempotency-Key` 可选。它会校验并激活修订 `n`，再记录成 origin 为 `activate` 的新修订。`store.recorded` 为 true 时，激活当前修订不会产生变更。未知的 `n` 返回 `404 resource_not_found`。
 

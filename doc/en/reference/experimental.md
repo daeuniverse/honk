@@ -37,7 +37,7 @@ assets {
 | `native_api` | Opt-in observation, bounded diagnostics, runtime and source control, and the local UI directory. |
 | `udp_nfqueue` | Deprecated; use `global.nfqueue_enable`. See [`udp_nfqueue`](#udp_nfqueue). |
 
-Every effective key in `native_api`, `clash_api` and `cache_file` is startup-owned. A configuration change takes effect only after a restart, and SIGHUP rejects a candidate that changes any of them, so the active listener and configuration generation stay in place. The legacy `cache_file` keys are the exception; see [Legacy keys](#legacy-keys).
+Except for `native_api.session_lifetime`, every effective key in `native_api`, `clash_api` and `cache_file` is startup-owned. Changes to startup-owned settings take effect after a restart, and SIGHUP rejects a candidate that changes any of them, so the active listener and configuration generation stay in place. The legacy `cache_file` keys are the exception; see [Legacy keys](#legacy-keys).
 
 ### `udp_nfqueue`
 
@@ -72,6 +72,7 @@ Boolean keys take `true` or `false`; the loader also accepts `yes`/`no`, `1`/`0`
 | `listen` | `"127.0.0.1:9527"` | Numeric IP plus port 1–65535; no hostname and no `:port` shorthand. |
 | `secret` | `""` | Static bearer token, independent of the Clash credential. See [`native_api.secret`](#native_apisecret). |
 | `password_auth` | `false` | Administrator password login in place of a token. See [`native_api.password_auth`](#native_apipassword_auth). |
+| `session_lifetime` | `12h` | Lifetime of newly issued password sessions. Use bare seconds or the `ms`, `s`, `m`, or `h` suffix, e.g. `720h` (30 days). Accepts 1–4294967295 seconds; positive milliseconds round up. |
 | `allow_anonymous_loopback` | `false` | Credential-free requests on a loopback listener. See [`native_api.allow_anonymous_loopback`](#native_apiallow_anonymous_loopback). |
 | `allow_origins` | `Omitted` | Additional HTTP(S) origins allowed for browser pages. See [`native_api.allow_origins`](#native_apiallow_origins). |
 | `allowed_hosts` | `Omitted` | Additional HTTP Host authorities accepted. See [`native_api.allowed_hosts`](#native_apiallowed_hosts). |
@@ -218,7 +219,7 @@ Configuration metadata, validation and reload operations require a genuine `.dae
 - Reads return the accepted content and mask only declared listener-secret values. This covers duplicate and overridden declarations, and every other occurrence of the same value. Admitted anonymous loopback requests read the same data as bearer-authenticated requests.
 - Credential-bearing sources stay read-only and retain original-byte hashes.
 - Source `path` stays entry-directory-relative; `absolute_path` exposes the canonical absolute path.
-- To make the main source editable, move credentials to a dedicated read-only include locally, then restart. The API cannot change or move API credentials, or alter native settings; both require a local edit and restart.
+- To make the main source editable, move credentials to a dedicated read-only include locally, then restart. The API cannot change or move API credentials, or alter startup-only native settings; both require a local edit and restart.
 
 With `config_write: true`, every accepted noncredential include is writable, and ordinary `include` glob, ordering and no-match semantics remain unchanged. Accepted sources and their dependencies share one admission budget of 32 sources and 8 MiB, and a dependency referenced more than once is charged once per reference. HTTP JSON bodies stay capped at 64 KiB.
 
