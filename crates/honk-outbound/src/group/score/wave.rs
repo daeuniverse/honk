@@ -46,7 +46,7 @@ pub(crate) struct Wave {
     demand: [HashSet<Uuid>; 2],
     recovery: HashSet<Uuid>,
     readings: Mutex<Option<Cohorts>>,
-    http: crate::alive::ProbeCache<HttpKey, HttpProbeOutcome>,
+    http: Mutex<HashMap<HttpKey, Arc<tokio::sync::OnceCell<HttpProbeOutcome>>>>,
 }
 #[derive(Clone, Eq, PartialEq, Hash)]
 pub(crate) struct HttpKey {
@@ -55,17 +55,7 @@ pub(crate) struct HttpKey {
     pub url: String,
     pub method: Arc<str>,
     pub registration: usize,
-}
-pub(crate) type Flights = crate::alive::ProbeFlights<HttpKey, HttpProbeOutcome>;
-impl Flights {
-    pub(crate) async fn http(
-        &self,
-        wave: Option<&Wave>,
-        key: HttpKey,
-        io: impl Future<Output = HttpProbeOutcome>,
-    ) -> HttpProbeOutcome {
-        self.measure(key, wave.map(|w| &w.http), io).await
-    }
+    pub timeout: Duration,
 }
 impl GroupManager {
     pub(in crate::group) fn publish_probe_pools(&self) {
@@ -215,6 +205,15 @@ impl Schedule {
     }
 }
 impl Wave {
+    pub(crate) async fn http_probe<E>(
+        &self,
+        key: HttpKey,
+        io: impl Future<Output = Result<HttpProbeOutcome, E>>,
+    ) -> Result<HttpProbeOutcome, E> {
+        let cell = Arc::clone(self.http.lock().entry(key).or_default());
+        cell.get_or_try_init(|| io).await.cloned()
+    }
+
     pub(crate) fn wants(&self, id: Uuid, net: SelectionNetwork) -> bool {
         !self.all.contains(&id) || self.ordinary.contains(&id) || self.demands(id, net)
     }

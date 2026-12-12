@@ -195,32 +195,8 @@ impl UdpDnsProbeTarget {
     }
 }
 
-#[derive(Clone)]
-struct UdpSample {
-    result: Option<Result<Duration, honk_outbound::SharedError>>,
-    observation: Option<(HealthObservation, std::time::Instant)>,
-}
-impl UdpSample {
-    fn new(
-        result: Option<anyhow::Result<Duration>>,
-        observation: Option<(HealthObservation, std::time::Instant)>,
-    ) -> Self {
-        Self {
-            result: result.map(|r| r.map_err(honk_outbound::SharedError::new)),
-            observation,
-        }
-    }
-    fn unpack(self) -> (Option<anyhow::Result<Duration>>, Option<HealthObservation>) {
-        (
-            self.result.map(|r| r.map_err(anyhow::Error::new)),
-            self.observation.map(|(o, _)| o),
-        )
-    }
-}
-type UdpKey = (u64, uuid::Uuid, ProbeDomain, SocketAddr, ScoreTarget);
 /// Runs only the requested, protocol-eligible UDP measurements.
 pub(super) struct ProxyUdpProber {
-    flights: Arc<honk_outbound::alive::ProbeFlights<UdpKey, UdpSample>>,
     published: WeakPublishedGeneration,
     proxy_registry: Arc<ProxyRegistry>,
     stats: Arc<StatsManager>,
@@ -240,7 +216,6 @@ impl ProxyUdpProber {
             published,
             proxy_registry,
             stats,
-            flights: Default::default(),
             dns_probe: Arc::new(dns_probe),
             quic_score_target,
         }
@@ -265,7 +240,6 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
         let registry = self.proxy_registry.clone();
         let stats = self.stats.clone();
         let dns_probe = self.dns_probe.clone();
-        let flights = self.flights.clone();
         let quic_score_target = self.quic_score_target.clone();
 
         Box::pin(async move {
@@ -332,77 +306,39 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                 if !allows_port(dns_target.port()) {
                     return None;
                 }
-                let key = (
-                    generation.generation(),
-                    node.id,
-                    ProbeDomain::DnsUdp,
-                    *dns_target,
-                    dns_identity.clone(),
-                );
-                let sample = flights
-                    .measure(key, None, async {
-                        let mut observation = None;
-                        let Ok(io) = cancel.acquire_io(deadline).await else {
-                            return UdpSample::new(None, None);
-                        };
-                        if generation.is_shutdown() {
-                            return UdpSample::new(None, None);
-                        }
-                        let family = target_family(*dns_target);
-                        let start = std::time::Instant::now();
-                        let mut measurement = HealthMeasurement::Mixed;
-                        let attempt = async {
-                            let transport = runtime
-                                .scope_tasks(generation.scope_dials(
-                                    packet.dial_udp_transport_runtime(
-                                        Arc::clone(&runtime),
-                                        *dns_target,
-                                        None,
-                                        connect_timeout,
-                                    ),
-                                ))
-                                .await?;
-                            measurement = HealthMeasurement::DnsRoundTrip;
-                            let elapsed = crate::dns::probe::udp_dns_probe(&*transport).await?;
-                            drop(transport);
-                            Ok::<ProbeMeasurement, anyhow::Error>(elapsed)
-                        };
-                        let Some(result) =
-                            cancel.run(tokio::time::timeout_at(deadline, attempt)).await
-                        else {
-                            return UdpSample::new(None, None);
-                        };
-                        drop(io);
-                        if !matches!(&result, Ok(Err(error)) if is_local_refusal(error.as_ref())) {
-                            let sample =
-                                result.as_ref().ok().and_then(|result| result.as_ref().ok());
-                            observation = Some(HealthObservation::probe(
-                                ProbeDomain::DnsUdp,
-                                measurement,
-                                family,
-                                sample.map(|sample| sample.latency),
-                                sample.map_or_else(std::time::SystemTime::now, |sample| {
-                                    sample.observed_at
-                                }),
-                            ));
-                        }
-                        let result = result
-                            .map_err(|_| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::TimedOut,
-                                    "UDP probe timeout",
-                                )
-                                .into()
-                            })
-                            .and_then(|result| {
-                                result
-                                    .map(|_| start.elapsed())
-                                    .map_err(|e| e.context("UDP probe failed"))
-                            });
-                        UdpSample::new(Some(result), observation.map(|o| (o, start)))
-                    })
-                    .await;
-                if let Some((o, at)) = sample.observation {
+                let io = cancel.acquire_io(deadline).await.ok()?;
+                if generation.is_shutdown() {
+                    return None;
+                }
+                let start = std::time::Instant::now();
+                let mut measurement = HealthMeasurement::Mixed;
+                let attempt = async {
+                    let transport = runtime
+                        .scope_tasks(generation.scope_dials(packet.dial_udp_transport_runtime(
+                            runtime.clone(),
+                            *dns_target,
+                            None,
+                            connect_timeout,
+                        )))
+                        .await?;
+                    measurement = HealthMeasurement::DnsRoundTrip;
+                    crate::dns::probe::udp_dns_probe(&*transport).await
+                };
+                let result = cancel
+                    .run(tokio::time::timeout_at(deadline, attempt))
+                    .await?;
+                drop(io);
+                let elapsed = start.elapsed();
+                if !matches!(&result, Ok(Err(e)) if is_local_refusal(e.as_ref())) {
+                    let sample = result.as_ref().ok().and_then(|r| r.as_ref().ok());
+                    let latency = sample.map(|s| s.latency);
+                    dns_observation = Some(HealthObservation::probe(
+                        ProbeDomain::DnsUdp,
+                        measurement,
+                        target_family(*dns_target),
+                        latency,
+                        sample.map_or_else(std::time::SystemTime::now, |s| s.observed_at),
+                    ));
                     let host = match dns_identity {
                         ScoreTarget::Domain { host, .. } => host.as_ref(),
                         ScoreTarget::Socket(_) => "",
@@ -411,65 +347,56 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                         manager,
                         node.id,
                         (ProbeDomain::DnsUdp, *dns_target, host, "DNS"),
-                        at,
-                        o.latency,
+                        start,
+                        latency,
                     );
                 }
-                let (result, observation) = sample.unpack();
-                dns_observation = observation;
-                result
+                Some(match result {
+                    Ok(r) => r
+                        .map(|_| elapsed)
+                        .map_err(|e| e.context("UDP probe failed")),
+                    Err(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "UDP probe timeout",
+                    )
+                    .into()),
+                })
             };
             let mut data_observation = None;
             let data = async {
                 let target = quic_score_target.as_ref().filter(|_| data_allowed)?;
-                match cancel
+                let target = match cancel
                     .run(tokio::time::timeout_at(
                         deadline,
                         cancel.scope_resolution(target.resolve()),
                     ))
                     .await
                 {
-                    Some(Ok(Ok(Some(target)))) if allows_port(target.addr.port()) => {
-                        let key = (
-                            generation.generation(),
-                            node.id,
-                            ProbeDomain::DataUdp,
-                            target.addr,
-                            target.identity.clone(),
-                        );
-                        let sample = flights
-                            .measure(key, None, async {
-                                let mut observation = None;
-                                let result = quic_data_probe(
-                                    packet,
-                                    generation,
-                                    Arc::clone(&runtime),
-                                    target,
-                                    connect_timeout,
-                                    deadline.saturating_duration_since(tokio::time::Instant::now()),
-                                    &mut observation,
-                                    &cancel,
-                                )
-                                .await;
-                                UdpSample::new(result, observation)
-                            })
-                            .await;
-                        if let Some((o, at)) = sample.observation {
-                            cancel.measured(
-                                manager,
-                                node.id,
-                                (ProbeDomain::DataUdp, target.addr, &target.host, "QUIC"),
-                                at,
-                                o.latency,
-                            );
-                        }
-                        let (result, observation) = sample.unpack();
-                        data_observation = observation;
-                        result
-                    }
-                    Some(Ok(Err(error))) => Some(Err(error)),
-                    _ => None,
+                    Some(Ok(Ok(Some(target)))) if allows_port(target.addr.port()) => target,
+                    Some(Ok(Err(error))) => return Some(Err(error)),
+                    _ => return None,
+                };
+                let result = quic_data_probe(
+                    packet,
+                    generation,
+                    runtime.clone(),
+                    target,
+                    connect_timeout,
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    &mut data_observation,
+                    &cancel,
+                )
+                .await?;
+                if let Some((o, at)) = data_observation {
+                    cancel.measured(
+                        manager,
+                        node.id,
+                        (ProbeDomain::DataUdp, target.addr, &target.host, "QUIC"),
+                        at,
+                        o.latency,
+                    );
                 }
+                Some(result)
             };
             let (dns, data_path) = tokio::join!(dns, data);
             if ephemeral.is_none() && (dns_observation.is_some() || data_observation.is_some()) {
@@ -479,7 +406,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
             honk_outbound::alive::UdpProbeOutcome {
                 dns,
                 data_path,
-                observations: [dns_observation, data_observation],
+                observations: [dns_observation, data_observation.map(|(o, _)| o)],
             }
         })
     }

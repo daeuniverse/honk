@@ -630,8 +630,8 @@ datagram 上傳給 transport 時設定；`admitted` 在 datagram 進入線路或
 時對整個 source 仍是終止性的，因此共用一條流的各目的地也共享隊頭阻塞和失敗命運。
 H2MUX 只有在第一個分塊交給 h2 時才 admit 該 datagram，並開始標記中毒。因此，任何
 位元組入隊前的流控等待逾時屬於包區域性擁塞，流仍可繼續使用。包區域性擁塞只在 source 仍
-能 admit datagram 時成立。一串未 admit 的逾時如果沒有被任何 admit 的 datagram 打
-斷，不管彼此間隔多遠，持續滿 30 秒後就會像其他傳輸失敗一樣讓 source 失敗。所以回
+能 admit datagram 時成立。只有非 QUIC source 才會因實際傳送嘗試持續滿 30 秒未獲准入而失敗，
+不論各次逾時間隔多久，期間一旦獲准入就重新計時，未嘗試傳送的突發尾端封包不計入。所以回
 包無法讓卡死的上行一直存活，而什麼都不發的閒置 source 也不會被誤判。
 
 寫到一半被取消的幀會讓該流帶著型別化的 `FrameInterrupted` 中毒：下一次傳送失敗，

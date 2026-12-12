@@ -80,6 +80,10 @@ impl std::fmt::Debug for VlessConnectedTransport {
 }
 
 impl PacketTransport for VlessConnectedTransport {
+    fn max_payload_size(&self) -> u16 {
+        MAX_NATIVE_PACKET_SIZE as u16
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }

@@ -1282,3 +1282,97 @@ async fn split_udp_probe_domains_run_independently_without_score_observer() {
     ));
     assert_eq!(resolved.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
+
+#[tokio::test]
+async fn wave_udp_does_not_join_an_earlier_external_dns_or_data_probe() {
+    use honk_outbound::alive::AliveDialerSet;
+    use honk_outbound::proxy::{PacketOutbound, PacketRejection, PacketTransport};
+    use tokio::sync::{mpsc, oneshot};
+    struct Held(mpsc::UnboundedSender<(u16, oneshot::Sender<()>)>);
+    #[async_trait::async_trait]
+    impl PacketOutbound for Held {
+        async fn dial_udp_transport(
+            &self,
+            _: &Node,
+            target: SocketAddr,
+            _: Option<&str>,
+            _: Duration,
+        ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+            let (finish, wait) = oneshot::channel();
+            self.0.send((target.port(), finish)).unwrap();
+            wait.await.unwrap();
+            Err(PacketRejection::Capacity.into())
+        }
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut registry = ProxyRegistry::new();
+    registry.register(
+        ProtocolEntry::new(NodeProtocol::Socks5, Arc::new(LoopbackOutbound))
+            .with_packet(Arc::new(Held(tx))),
+    );
+    let node = udp_test_node();
+    let config = Arc::new(Config {
+        nodes: vec![node.clone()],
+        groups: vec![Group {
+            name: "score".into(),
+            policy: GroupPolicy::Score,
+            nodes: vec![node.id],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let alive = Arc::new(AliveDialerSet::new());
+    alive.register_node(node.id, node.name.clone(), None);
+    let gm = Arc::new(GroupManager::with_alive_set(
+        &config.groups,
+        &config.nodes,
+        Some(alive.clone()),
+    ));
+    let generation =
+        Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap());
+    let published = PublishedGenerationHandle::fixture(
+        config,
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        gm,
+        generation,
+    );
+    let quic = Arc::new(QuicScoreProbeTarget::new(
+        "https://127.0.0.1:9443/".into(),
+        None,
+        Arc::default(),
+        true,
+    ));
+    assert!(quic.resolve().await.unwrap().is_some());
+    alive.set_udp_probe(Arc::new(ProxyUdpProber::new(
+        published.downgrade(),
+        Arc::new(registry),
+        Arc::new(StatsManager::new()),
+        UdpDnsProbeTarget::new(vec!["127.0.0.1:53".into()], None),
+        Some(quic),
+    )));
+    let timeout = Duration::from_secs(4);
+    let mut external = std::pin::pin!(alive.probe_node_udp(node.id, timeout));
+    assert!(futures::poll!(&mut external).is_pending());
+    let earlier = [rx.try_recv().unwrap(), rx.try_recv().unwrap()];
+    let cycle = tokio::spawn({
+        let alive = alive.clone();
+        async move { alive.run_health_check_cycle(timeout).await }
+    });
+    let mut ports = Vec::new();
+    for _ in 0..2 {
+        let (port, reply) = tokio::time::timeout(timeout / 2, rx.recv())
+            .await
+            .expect("wave inherited an external UDP flight")
+            .unwrap();
+        ports.push(port);
+        reply.send(()).unwrap();
+    }
+    ports.sort_unstable();
+    assert_eq!(ports, [53, 9443]);
+    cycle.await.unwrap();
+    for (_, reply) in earlier {
+        reply.send(()).unwrap();
+    }
+    assert!(!external.await);
+    assert!(rx.is_empty());
+}

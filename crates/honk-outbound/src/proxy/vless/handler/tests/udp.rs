@@ -522,3 +522,11 @@ async fn tunneled_auto_udp_sends_the_native_command_over_the_carrier() {
     );
     assert_eq!(&output[..4], b"pong");
 }
+
+#[tokio::test]
+async fn connected_transport_reports_its_native_datagram_limit() {
+    let (stream, _peer) = tokio::io::duplex(128);
+    let carrier =
+        VlessConnectedTransport::new(Box::new(stream), "127.0.0.1:443".parse().unwrap(), None);
+    assert_eq!(carrier.max_payload_size(), 8190);
+}

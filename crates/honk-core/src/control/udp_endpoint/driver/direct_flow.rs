@@ -382,7 +382,7 @@ impl DirectUdpFlow {
             let length = self.tx.pop_front().expect("submitted prefix").data.len();
             bytes += length;
             let c = &self.context;
-            accepted_send(&c.endpoint, length);
+            accepted_send(&c.endpoint);
             settle_send(
                 &c.endpoint,
                 &c.stats,

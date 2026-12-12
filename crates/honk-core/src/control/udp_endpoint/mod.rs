@@ -219,6 +219,7 @@ pub struct UdpEndpoint {
     expires_at: AtomicI64,
     /// Whether the endpoint has received at least one reply.
     has_reply: AtomicBool,
+    has_sent_datagram: AtomicBool,
     reply_epoch: AtomicU64,
     reply_notify: Notify,
     /// Guard for the exactly-once first-reply metric.
@@ -329,6 +330,7 @@ impl UdpEndpoint {
             node_id,
             expires_at: AtomicI64::new(now + nanos_from_dur(DEFAULT_NAT_TIMEOUT)),
             has_reply: AtomicBool::new(false),
+            has_sent_datagram: AtomicBool::new(false),
             reply_epoch: AtomicU64::new(0),
             reply_notify: Notify::new(),
             first_reply_recorded: AtomicBool::new(false),
@@ -457,9 +459,7 @@ impl UdpEndpoint {
     }
 
     fn score_reply(&self, bytes: u64) {
-        self.with_score(|reporter| {
-            reporter.rx(bytes);
-        });
+        self.with_score(|reporter| reporter.datagram_rx(bytes));
     }
 
     fn with_score(&self, publish: impl FnOnce(&CoreFlowMeter)) {
@@ -671,9 +671,8 @@ impl UdpEndpoint {
             .map(|_| ())
     }
 
-    fn record_send_start(&self, bytes: usize) -> bool {
-        bytes != 0
-            && self.upload.load(Ordering::Relaxed) == 0
+    fn record_send_start(&self) -> bool {
+        !self.has_sent_datagram.load(Ordering::Relaxed)
             && self
                 .score_reporter
                 .as_ref()
@@ -740,7 +739,11 @@ impl UdpEndpoint {
 
     fn source_uplink_stall(&self) -> Option<&UplinkStall> {
         match &self.transport {
-            EndpointTransport::Source(source) => Some(source.uplink_stall()),
+            EndpointTransport::Source(source)
+                if source.packet_transport().quic_path().is_none() =>
+            {
+                Some(source.uplink_stall())
+            }
             _ => None,
         }
     }

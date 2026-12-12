@@ -41,6 +41,11 @@ impl UplinkStall {
         now.saturating_sub(started) >= nanos_from_dur(LIMIT)
     }
 
+    #[cfg(test)]
+    pub(in crate::control) fn is_armed(&self) -> bool {
+        self.started.load(Ordering::Relaxed) != 0
+    }
+
     /// Pretends the current stall run began [`LIMIT`] ago, so its next
     /// deadline is due.
     #[cfg(test)]

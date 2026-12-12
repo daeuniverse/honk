@@ -279,13 +279,19 @@ impl CoreFlowMeter {
     }
     pub(crate) fn transfer_at(&self, tx: u64, rx: u64, now: Instant) {
         if let Some(p) = &self.score {
-            p.lock().transfer(tx, rx, None, now);
+            p.lock().transfer(tx, rx, (tx != 0, rx != 0), None, now);
         }
     }
-    pub(crate) fn tx_completed(&self, tx: u64, start: Instant) {
+    pub(crate) fn datagram_rx(&self, rx: u64) {
         if let Some(p) = &self.score {
-            let mut p = p.lock();
-            p.transfer(tx, 0, Some(start), Instant::now());
+            let now = Instant::now();
+            p.lock().transfer(0, rx, (false, true), None, now);
+        }
+    }
+    pub(crate) fn datagram_tx(&self, tx: u64, start: Option<Instant>) {
+        if let Some(p) = &self.score {
+            p.lock()
+                .transfer(tx, 0, (true, false), start, Instant::now());
         }
     }
     pub(crate) fn finish(&self, outcome: ScoreOutcome) {
@@ -308,17 +314,24 @@ impl CoreFlowMeter {
     }
 }
 impl Progress {
-    fn transfer(&mut self, tx: u64, rx: u64, start: Option<Instant>, now: Instant) {
+    fn transfer(
+        &mut self,
+        tx: u64,
+        rx: u64,
+        (sent, received): (bool, bool),
+        start: Option<Instant>,
+        now: Instant,
+    ) {
         let Some(f) = &self.flow else { return };
-        if rx > 0 {
+        if received {
             self.last_rx = Some(now);
         }
-        let first = tx > 0 && self.first_tx.is_none();
+        let first = sent && self.first_tx.is_none();
         let valid_start = start.filter(|s| *s <= now);
         if first {
             self.first_tx = Some(valid_start.unwrap_or(now));
         }
-        let reply = if rx > 0 && self.first_tx.is_some_and(|at| at <= now) {
+        let reply = if received && self.first_tx.is_some_and(|at| at <= now) {
             Some(now)
         } else if first {
             valid_start.and_then(|s| self.last_rx.filter(|at| s <= *at && *at <= now))
@@ -681,7 +694,8 @@ mod tests {
             let progress = meter.score.as_ref().unwrap();
             assert!(progress.lock().window.0[0].pending.is_some());
             if empty_udp {
-                meter.tx_completed(0, start);
+                meter.datagram_tx(0, Some(start));
+                meter.datagram_rx(0);
                 assert!(progress.lock().window.0[0].pending.is_some());
                 assert!(meter.confirmed_reply());
             }
@@ -866,6 +880,49 @@ mod tests {
                 pick,
                 if case == "upstream" { b } else { a },
                 "causal clean EOF: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_udp_timeout_is_unanswered_but_zero_stream_progress_is_not_a_datagram() {
+        for (tx, reply) in [(0, false), (1, false), (0, true)] {
+            let (gm, [a, b], mut ctx) = score_pair();
+            ctx.network = SelectionNetwork::Udp;
+            ctx.probe_domain = ProbeDomain::DataUdp;
+            ctx.target_family = Some(IpVersion::V6);
+            assert_eq!(
+                gm.selection_plan_for_target("test", &ctx).entries[0]
+                    .node
+                    .id,
+                a
+            );
+            for i in 0..3 {
+                ctx.target = Some(honk_outbound::group::ScoreTarget::domain(
+                    &format!("host-{i}"),
+                    443,
+                ));
+                let m = admitted(&gm, a, &ctx);
+                m.datagram_tx(tx, None);
+                m.rx(0);
+                assert!(!m.confirmed_reply());
+                if reply {
+                    m.datagram_rx(0);
+                    assert!(m.confirmed_reply());
+                }
+                m.finish(if reply {
+                    ScoreOutcome::Success
+                } else {
+                    ScoreOutcome::Timeout
+                });
+            }
+            ctx.target = Some(honk_outbound::group::ScoreTarget::domain("other", 443));
+            assert_eq!(
+                gm.selection_plan_for_target("test", &ctx).entries[0]
+                    .node
+                    .id,
+                if reply { a } else { b },
+                "unanswered UDP tx={tx} reply={reply}"
             );
         }
     }

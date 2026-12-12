@@ -631,7 +631,6 @@ fn overlapping_groups_bound_physical_probes_and_avoid_storage() {
             .filter(|n| wave.wants(n.id, SelectionNetwork::Tcp))
             .count();
         assert!((11..=13).contains(&physical));
-        let flights = wave::Flights::default();
         let mut calls = 0usize;
         let mut logical = 0usize;
         for g in &groups {
@@ -651,15 +650,20 @@ fn overlapping_groups_bound_physical_probes_and_avoid_storage() {
                     url: "https://probe.example/check".into(),
                     method: Arc::from("GET"),
                     registration: 1,
+                    timeout: Duration::from_secs(1),
                 };
-                std::pin::pin!(flights.http(Some(&wave), key, async {
+                let probe = wave.http_probe(key, async {
                     calls += 1;
-                    crate::alive::HttpProbeResult::WarmSuccess(Duration::from_millis(15)).into()
-                }))
-                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-                .is_ready()
-                .then_some(())
-                .expect("immediate synthetic I/O");
+                    Ok::<_, ()>(
+                        crate::alive::HttpProbeResult::WarmSuccess(Duration::from_millis(15))
+                            .into(),
+                    )
+                });
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(matches!(
+                    std::pin::pin!(probe).poll(&mut cx),
+                    std::task::Poll::Ready(Ok(_))
+                ));
             }
         }
         assert_eq!((logical, calls), (110, 11));

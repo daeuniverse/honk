@@ -424,7 +424,7 @@ async fn prepare_plan(
         .prepare_udp_candidates(
             honk_datapath::ScopeId::HOST,
             None,
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             false,
             plan,
             None,
@@ -1523,4 +1523,159 @@ async fn a_route_checks_the_port_policy_of_its_exit() {
             .unwrap()
             .is_ok()
     );
+}
+
+struct UdpRtts(std::sync::Weak<GroupManager>, uuid::Uuid);
+impl honk_outbound::alive::UdpProber for UdpRtts {
+    fn probe_udp(
+        &self,
+        id: uuid::Uuid,
+        _: honk_outbound::alive::UdpProbeDomains,
+        _: Duration,
+        cancel: honk_outbound::alive::ProbeCancellation,
+    ) -> std::pin::Pin<Box<dyn Future<Output = honk_outbound::alive::UdpProbeOutcome> + Send>> {
+        let latency = Duration::from_millis(if id == self.1 { 5 } else { 100 });
+        cancel.measured(
+            &self.0.upgrade().unwrap(),
+            id,
+            (
+                ProbeDomain::DataUdp,
+                "127.0.0.1:443".parse().unwrap(),
+                "local",
+                "QUIC",
+            ),
+            std::time::Instant::now(),
+            Some(latency),
+        );
+        Box::pin(async move {
+            honk_outbound::alive::UdpProbeOutcome {
+                dns: None,
+                data_path: Some(Ok(latency)),
+                observations: [None; 2],
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn udp_deadline_only_settles_started_dials_after_ready_refusals() {
+    use honk_outbound::proxy::{PacketOutbound, PacketRejection, PacketTransport, ProtocolEntry};
+    use tokio::sync::Notify;
+    struct Hold {
+        addr: SocketAddr,
+        entered: Notify,
+        release: Notify,
+    }
+    #[async_trait::async_trait]
+    impl PacketOutbound for Hold {
+        async fn dial_udp_transport(
+            &self,
+            _: &Node,
+            _: SocketAddr,
+            _: Option<&str>,
+            timeout: Duration,
+        ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+            let _socket =
+                honk_outbound::util::connect_marked_resolved(&[self.addr], None, timeout).await?;
+            self.entered.notify_one();
+            self.release.notified().await;
+            Err(PacketRejection::Capacity.into())
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hold = Arc::new(Hold {
+        addr: listener.local_addr().unwrap(),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let mut registry = ProxyRegistry::new();
+    registry.register(
+        ProtocolEntry::new(
+            NodeProtocol::Socks5,
+            Arc::new(honk_outbound::proxy::socks5::Socks5Handler::new()),
+        )
+        .with_packet(hold.clone()),
+    );
+    let a = socks5_hop("a", 1081);
+    let b = socks5_hop("b", 1082);
+    let group = Group {
+        name: "score".into(),
+        nodes: vec![a.id, b.id],
+        policy: GroupPolicy::Score,
+        tcp_udp_affinity: false,
+        ..Default::default()
+    };
+    let fixture = RouteFixture::new(vec![a.clone(), b.clone()], vec![group]);
+    let mut handle = fixture.control.spawn_handle();
+    handle.proxy_registry = Arc::new(registry);
+    let manager = handle.published.load().group_manager.clone();
+    let alive = &handle.alive_set;
+    for n in [&a, &b] {
+        alive.register_node(n.id, n.name.clone(), None);
+    }
+    alive.set_udp_probe(Arc::new(UdpRtts(Arc::downgrade(&manager), b.id)));
+    let winner = || {
+        manager
+            .get_score_selection_for_network("score", SelectionNetwork::Udp)
+            .unwrap()
+    };
+    let (_, plan) = RouteFixture::plan(&handle, "score").await;
+    assert_eq!(plan.candidates[0].target.node.id, a.id);
+    for _ in 0..2 {
+        alive
+            .run_health_check_cycle_concurrent(Duration::from_secs(1), 2)
+            .await;
+    }
+    assert_eq!(winner(), "b", "two waves must promote the UDP canary");
+    let generation = &fixture.generation;
+    for case in ["queued", "ready refusal", "pending"] {
+        let mut held = Vec::new();
+        if case == "queued" {
+            for _ in 0..generation.dial_limit() {
+                held.push(generation.acquire_dial_permit().await);
+            }
+        }
+        let (_, plan) = RouteFixture::plan(&handle, "score").await;
+        assert!(plan.candidates[0].feedback.is_some());
+        assert_eq!(plan.candidates[0].target.node.id, b.id);
+        let mut op = std::pin::pin!(prepare_plan(
+            &handle,
+            plan,
+            &manager,
+            generation,
+            "192.0.2.1:53"
+        ));
+        if case == "queued" {
+            assert!(futures::poll!(&mut op).is_pending());
+        } else {
+            tokio::select! {
+                _ = hold.entered.notified() => (),
+                _ = &mut op => panic!("physical dial did not start"),
+            }
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        if case == "ready refusal" {
+            hold.release.notify_one();
+        }
+        let result = op.await;
+        tokio::time::resume();
+        if case == "ready refusal" {
+            assert!(
+                result.is_err_and(|e| honk_outbound::proxy::packet_rejection(&e)
+                    == Some(PacketRejection::Capacity))
+            );
+        } else {
+            assert!(result.unwrap().is_none());
+        }
+        let expired = case == "pending";
+        assert_eq!(
+            manager
+                .score_runtime_telemetry("score", std::time::Instant::now())
+                .canary_rollbacks,
+            u64::from(expired),
+            "deadline settlement: {case}"
+        );
+        assert_eq!(winner(), if expired { "a" } else { "b" });
+    }
 }

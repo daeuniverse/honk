@@ -1,48 +1,6 @@
 use super::*;
 use tokio::time::Instant as Deadline;
 
-pub type ProbeCache<K, V> = Mutex<HashMap<K, Arc<tokio::sync::OnceCell<V>>>>;
-/// The wave retains completed measurements only through publication; overlapping sweeps share live I/O.
-#[derive(Debug)]
-pub struct ProbeFlights<K, V>(Mutex<HashMap<K, std::sync::Weak<tokio::sync::OnceCell<V>>>>);
-impl<K, V> Default for ProbeFlights<K, V> {
-    fn default() -> Self {
-        Self(Default::default())
-    }
-}
-impl<K: Clone + std::hash::Hash + Eq, V: Clone> ProbeFlights<K, V> {
-    pub async fn measure(
-        &self,
-        key: K,
-        cache: Option<&ProbeCache<K, V>>,
-        io: impl Future<Output = V>,
-    ) -> V {
-        let cell = {
-            let mut cache = cache.map(Mutex::lock);
-            let mut active = self.0.lock();
-            let cell = cache
-                .as_ref()
-                .and_then(|m| m.get(&key).cloned())
-                .or_else(|| active.get(&key).and_then(std::sync::Weak::upgrade))
-                .unwrap_or_default();
-            active.retain(|_, v| v.strong_count() != 0);
-            active.insert(key.clone(), Arc::downgrade(&cell));
-            if let Some(m) = cache.as_mut() {
-                m.insert(key.clone(), cell.clone());
-            }
-            cell
-        };
-        let result = cell.get_or_init(|| io).await.clone();
-        let mut active = self.0.lock();
-        if active
-            .get(&key)
-            .is_some_and(|v| v.ptr_eq(&Arc::downgrade(&cell)))
-        {
-            active.remove(&key);
-        }
-        result
-    }
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawProbeOutcome {
     Connected(Duration),
@@ -916,54 +874,68 @@ async fn probe_http_addrs(
     request: HttpProbeRequest<'_>,
     mut on_observation: impl FnMut(HealthObservation),
 ) -> HttpProbeAttempt {
+    use HttpProbeResult::*;
+    let HttpProbeRequest {
+        alive,
+        registration,
+        prober,
+        node_id,
+        addrs,
+        url,
+        timeout,
+        cancel,
+        name,
+    } = request;
     let mut saw_failure = false;
-    for &addr in request.addrs {
-        let deadline = Deadline::now() + request.timeout;
-        let key = crate::group::score::wave::HttpKey {
-            node: request.node_id,
-            addr,
-            url: request.url.to_owned(),
-            method: request.alive.check_method.read().clone(),
-            registration: request.registration.map_or(0, |r| Arc::as_ptr(r) as usize),
+    for &addr in addrs {
+        let deadline = Deadline::now() + timeout;
+        let run = async {
+            let _io = cancel.acquire_io(deadline).await.map_err(|e| {
+                (e == crate::proxy::PacketRejection::Capacity)
+                    .then(|| crate::fault::LocalRefusal::from(e))
+            })?;
+            if !AliveDialerSet::same_registration(
+                alive.registered.read().nodes.get(&node_id),
+                registration,
+            ) {
+                return Err(None);
+            }
+            let outcome = prober
+                .probe_http(node_id, addr, url, timeout, cancel.clone())
+                .await;
+            match outcome.result {
+                Cancelled => Err(None),
+                LocalRefusal(r) => Err(Some(r)),
+                _ => Ok(outcome),
+            }
         };
-        let outcome = request
-            .alive
-            .http_flights
-            .http(request.cancel.score_wave.as_deref(), key, async {
-                let Ok(_io) = request.cancel.acquire_io(deadline).await else {
-                    return HttpProbeResult::Cancelled.into();
-                };
-                if !AliveDialerSet::same_registration(
-                    request.alive.registered.read().nodes.get(&request.node_id),
-                    request.registration,
-                ) {
-                    return HttpProbeResult::Cancelled.into();
-                }
-                request
-                    .prober
-                    .probe_http(
-                        request.node_id,
-                        addr,
-                        request.url,
-                        request.timeout,
-                        request.cancel.clone(),
-                    )
-                    .await
-            })
-            .await;
+        let result = if let Some(wave) = &cancel.score_wave {
+            let key = crate::group::score::wave::HttpKey {
+                node: node_id,
+                addr,
+                url: url.to_owned(),
+                timeout,
+                method: alive.check_method.read().clone(),
+                registration: registration.map_or(0, |r| Arc::as_ptr(r) as usize),
+            };
+            wave.http_probe(key, run).await
+        } else {
+            run.await
+        };
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(Some(r)) => LocalRefusal(r).into(),
+            Err(None) => return HttpProbeAttempt::Cancelled { saw_failure },
+        };
         if let Some(observation) = outcome.observation {
             on_observation(observation);
         }
-        if !matches!(outcome.result, HttpProbeResult::Cancelled) {
-            tracing::debug!(node = %request.node_id, name = request.name, %addr, result = ?outcome.result, "HTTP health probe");
-        }
+        tracing::debug!(node = %node_id, name, %addr, result = ?outcome.result, "HTTP health probe");
         match outcome.result {
-            HttpProbeResult::Cancelled => return HttpProbeAttempt::Cancelled { saw_failure },
-            HttpProbeResult::WarmSuccess(elapsed) => return HttpProbeAttempt::Success(elapsed),
-            HttpProbeResult::LocalRefusal(_) => return HttpProbeAttempt::LocalRefusal,
-            HttpProbeResult::SetupFailure(_) | HttpProbeResult::ExchangeFailure(_) => {
-                saw_failure = true;
-            }
+            WarmSuccess(elapsed) => return HttpProbeAttempt::Success(elapsed),
+            LocalRefusal(_) => return HttpProbeAttempt::LocalRefusal,
+            SetupFailure(_) | ExchangeFailure(_) => saw_failure = true,
+            Cancelled => unreachable!(),
         }
     }
     HttpProbeAttempt::Failed

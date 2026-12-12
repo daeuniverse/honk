@@ -5,7 +5,9 @@ use crate::control::udp_endpoint::{
     RawDnsRoute, UdpEndpoint, UdpInitLease, UdpTerminal, UdpTrafficEvidence,
 };
 use crate::control::*;
-use crate::group::SelectionNetwork;
+use crate::group::{ScoreOutcome, SelectionNetwork};
+use crate::observe::meter::CoreFlowMeter;
+use honk_outbound::proxy::{DialFailureScope, dial_failure_scope};
 
 use super::observation::ConnectionObservation;
 
@@ -43,6 +45,29 @@ pub(in crate::control) fn log_udp_blocked(
     domain_verification: &str,
 ) {
     debug!(network = "udp", %outbound, ip = %dst, %src, ?dscp, domain_verification, "UDP blocked: {src} -> {dst}");
+}
+
+fn finish_udp_score(
+    generation: &honk_outbound::runtime::OutboundRuntimeRegistry,
+    reporter: Option<&CoreFlowMeter>,
+    evidence: Option<&UdpTrafficEvidence>,
+    error: Option<&anyhow::Error>,
+) {
+    let Some(reporter) = reporter else { return };
+    let base = if generation.is_shutdown() {
+        ScoreOutcome::Shutdown
+    } else {
+        error.map_or(ScoreOutcome::Timeout, |e| {
+            score_runtime_outcome(generation, e)
+        })
+    };
+    let outcome = evidence.map_or(base, |ev| {
+        let scope = error.map_or(DialFailureScope::Unattributed, |e| {
+            dial_failure_scope(e.as_ref())
+        });
+        ev.score_failure(base, scope)
+    });
+    UdpTrafficEvidence::publish_score(evidence, reporter, |r| r.finish(outcome));
 }
 
 fn initializer_failure(error: Option<&anyhow::Error>) -> UdpTerminal {
@@ -775,13 +800,7 @@ impl ControlPlaneHandle {
                     attempt.finish(honk_outbound::runtime::flow_observation::TransportStatus::Failed, Some(crate::observe::flows::record::FlowError::Code("udp_commit_timeout")));
                     outcome(UdpTerminal::UdpCommitTimeout);
                 }
-                if let Some(reporter) = &score_reporter {
-                    use crate::group::ScoreOutcome;
-                    use honk_outbound::proxy::DialFailureScope;
-                    let outcome = ScoreOutcome::Timeout;
-                    let outcome = evidence.as_ref().map_or(outcome, |evidence| evidence.score_failure(outcome, DialFailureScope::Unattributed));
-                    UdpTrafficEvidence::publish_score(evidence.as_deref(), reporter, |r| r.finish(outcome));
-                }
+                finish_udp_score(&runtime_generation, score_reporter.as_ref(), evidence.as_deref(), None);
                 return Err(anyhow::anyhow!(
                     "UDP transport preparation exceeded its overall deadline"
                 ));
@@ -820,13 +839,7 @@ impl ControlPlaneHandle {
                     attempt.finish(honk_outbound::runtime::flow_observation::TransportStatus::Failed, Some(crate::observe::flows::record::FlowError::Code("udp_commit_failed")));
                     outcome(UdpTerminal::UdpCommitFailed);
                 }
-                    if let Some(reporter) = &score_reporter {
-                        let outcome = score_runtime_outcome(&runtime_generation, &error);
-                        let outcome = evidence.as_ref().map_or(outcome, |evidence| {
-                            evidence.score_failure(outcome, honk_outbound::proxy::dial_failure_scope(error.as_ref()))
-                        });
-                        UdpTrafficEvidence::publish_score(evidence.as_deref(), reporter, |r| r.finish(outcome));
-                    }
+                    finish_udp_score(&runtime_generation, score_reporter.as_ref(), evidence.as_deref(), Some(&error));
                     if let Some(evidence) = &evidence {
                         evidence.report_failure(error.as_ref());
                     }

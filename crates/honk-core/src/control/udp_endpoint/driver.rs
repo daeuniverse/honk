@@ -865,16 +865,14 @@ fn prepare_send(
     })
 }
 
-pub(super) fn accepted_send(endpoint: &UdpEndpoint, len: usize) {
+pub(super) fn accepted_send(endpoint: &UdpEndpoint) {
     if endpoint.is_source()
         && let Some(observer) = endpoint.native.observer()
     {
         observer
             .milestone_once(honk_outbound::runtime::flow_observation::Milestone::TargetRequestSent);
     }
-    if len != 0
-        && let Some(flow) = endpoint.native.flow()
-    {
+    if let Some(flow) = endpoint.native.flow() {
         flow.accepted_send();
     }
 }
@@ -947,7 +945,7 @@ async fn send_one(
     )
     .await;
     if matches!(&sent, Ok(Ok(_))) {
-        accepted_send(endpoint, packet.data.len());
+        accepted_send(endpoint);
     }
     let result = finish_attempt(endpoint, attempt, source_admitted.as_ref(), sent);
     if matches!(&result, Err(PacketSendFailure::Transport(e)) if is_auxiliary_retirement(e)) {
@@ -1033,15 +1031,10 @@ pub(super) fn settle_send(
         Ok(started_at) => {
             endpoint.refresh_at(now);
             endpoint.tracker_upload(length as u64);
-            endpoint.with_score(|reporter| {
-                if let Some(started_at) = started_at {
-                    reporter.tx_completed(length as u64, started_at);
-                } else {
-                    if reporter.has_score() {
-                        reporter.transfer_at(length as u64, 0, Instant::now());
-                    }
-                }
-            });
+            if !endpoint.has_sent_datagram.load(Ordering::Relaxed) {
+                endpoint.has_sent_datagram.store(true, Ordering::Release);
+            }
+            endpoint.with_score(|r| r.datagram_tx(length as u64, started_at));
             outbound_tracker.add_bytes(length as u64, 0);
             Ok(())
         }

@@ -1106,3 +1106,52 @@ async fn frame_bodies_are_exact_and_reject_short_reads() {
     let short = read_frame_body(&mut reader, 8).await.unwrap_err();
     assert_eq!(short.kind(), std::io::ErrorKind::UnexpectedEof);
 }
+
+#[tokio::test]
+async fn retire_observes_reservation_rolled_back_during_drain() {
+    use crate::session::{SessionPool, SessionPoolConfig};
+    use tokio::sync::Notify;
+
+    let pool = SessionPool::new(SessionPoolConfig::default());
+    let (session, mut peer) = establish_test_session("127.0.0.1:1234").await;
+    expect_handshake(&mut peer).await;
+    pool.insert(&session);
+    let acquired = Arc::new(Notify::new());
+    let entered = acquired.clone();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    assert!(
+        session
+            .after_acquire
+            .set(Box::new(move || {
+                entered.notify_one();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }))
+            .is_ok()
+    );
+    let contender = session.clone();
+    let task = tokio::task::spawn_blocking(move || contender.try_reserve().is_none());
+    let limit = Duration::from_secs(2);
+    tokio::time::timeout(limit, acquired.notified())
+        .await
+        .unwrap();
+    pool.retire();
+    tokio::time::timeout(limit, session.drain_checked.notified())
+        .await
+        .unwrap();
+    assert!(!session.is_closed());
+    resume.send(()).unwrap();
+    assert!(task.await.unwrap());
+    tokio::time::timeout(limit, async {
+        while !session.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("last rollback must wake the draining pool");
+    let metrics = pool.metrics();
+    assert_eq!((metrics.sessions, metrics.streams), (0, 0));
+}

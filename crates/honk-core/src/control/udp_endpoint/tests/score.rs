@@ -316,6 +316,8 @@ async fn four_live_udp_drivers_establish_observed_usability_before_retirement() 
     let mut endpoints = Vec::new();
     let mut drivers = Vec::new();
     for flow in 0..4 {
+        let request: &[u8] = if flow == 1 { b"" } else { b"q" };
+        let reply: &[u8] = if flow == 2 { b"" } else { b"r" };
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client_addr = client.local_addr().unwrap();
         let outbound = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -340,7 +342,7 @@ async fn four_live_udp_drivers_establish_observed_usability_before_retirement() 
             honk_datapath::ScopeId::HOST,
             client_addr,
             target,
-            b"q",
+            request,
             permit,
             &stats,
         ) {
@@ -381,7 +383,7 @@ async fn four_live_udp_drivers_establish_observed_usability_before_retirement() 
                         honk_datapath::ScopeId::HOST,
                         client_addr,
                         target,
-                        b"q",
+                        request,
                         permit,
                         &stats
                     ),
@@ -394,13 +396,17 @@ async fn four_live_udp_drivers_establish_observed_usability_before_retirement() 
                     .unwrap()
                     .unwrap();
             assert_eq!(peer, outbound_addr);
-            assert_eq!(&buf[..len], b"q");
-            server.send_to(b"r", peer).await.unwrap();
+            assert_eq!(&buf[..len], request);
+            server.send_to(reply, peer).await.unwrap();
             let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(&buf[..len], b"r");
+            assert_eq!(&buf[..len], reply);
+            assert!(
+                endpoint.score_reporter.as_ref().unwrap().confirmed_reply(),
+                "unconfirmed flow {flow}"
+            );
             if flow < 3 {
                 let (_, report) = manager
                     .score_verification_for_network("score", SelectionNetwork::Udp)

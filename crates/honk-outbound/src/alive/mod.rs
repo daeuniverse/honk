@@ -19,7 +19,6 @@ pub use observations::{
     ProbeTicket, UrlProbeMember,
 };
 use parking_lot::{Mutex, RwLock};
-pub use probe::{ProbeCache, ProbeFlights};
 pub use probe::{RawProbeFactory, RawProbeGuard, RawProbeOutcome, RouteHttpProber};
 pub use route_health::{
     RouteHealthRevision, RouteHealthStamp, RouteProbeTicket, UdpBareReply, UdpHealthNotifications,
@@ -216,7 +215,6 @@ pub type ResolveHook = Arc<
 pub struct AliveDialerSet {
     pub(crate) score_schedule: RwLock<crate::group::score::wave::Schedule>,
     pub(crate) score_wake: tokio::sync::Notify,
-    http_flights: crate::group::score::wave::Flights,
     check_method: RwLock<Arc<str>>,
     store: HealthStore,
     registered: RwLock<Registrations>,
@@ -292,7 +290,6 @@ impl AliveDialerSet {
         Self {
             score_schedule: Default::default(),
             score_wake: Default::default(),
-            http_flights: Default::default(),
             check_method: RwLock::new(Arc::from("HEAD")),
             store: HealthStore::new(),
             registered: RwLock::default(),

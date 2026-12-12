@@ -1458,3 +1458,129 @@ async fn shared_sources_reuse_only_original_host_snapshots() {
     drop((first_view, changed_view, other_view));
     f.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn native_burst_unattempted_tail_does_not_arm_source_stall() {
+    use honk_outbound::proxy::BatchSendError;
+    use std::task::{Context, Poll};
+    struct Head(AtomicBool);
+    impl AtomicDatagrams for Head {
+        fn poll_send_batch(
+            &self,
+            _: &mut Context<'_>,
+            _: SocketAddr,
+            _: Option<&str>,
+            data: &[&[u8]],
+        ) -> Poll<Result<usize, BatchSendError>> {
+            assert_eq!(data[0], b"head", "expired tail was retried");
+            if self.0.load(Ordering::Relaxed) {
+                Poll::Ready(Ok(1))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+    let f = Fixture::new(false, 4).await;
+    let view = f.flow(0, b"prime").await;
+    let owner = f.timed_source();
+    let credits = f.pool.global_payload_bytes.available_permits();
+    let first = f
+        .reserve(f.client(), f.target(1), b"head")
+        .take_first()
+        .unwrap();
+    let (tx, mut queue) = mpsc::channel(1);
+    tx.try_send(
+        f.reserve(f.client(), f.target(2), b"tail")
+            .take_first()
+            .unwrap(),
+    )
+    .unwrap();
+    let tracker = f
+        .stats
+        .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node);
+    let io = Head(false.into());
+    {
+        let mut burst = source::SourceBurst::new(&view, &io).unwrap();
+        let timer = std::pin::pin!(tokio::time::sleep(TEST_TIMEOUT));
+        let mut send =
+            std::pin::pin!(burst.send(&view, first, &mut queue, &f.stats, &tracker, timer));
+        assert!(futures::poll!(&mut send).is_pending());
+        tokio::time::advance(Duration::from_millis(25)).await;
+        io.0.store(true, Ordering::Relaxed);
+        send.await.unwrap();
+    }
+    assert!(
+        !owner.uplink_stall.is_armed(),
+        "unsubmitted tail armed uplink stall"
+    );
+    assert!(queue.is_empty());
+    assert_eq!(view.upload.load(Ordering::Relaxed), 9);
+    assert_eq!(f.pool.global_payload_bytes.available_permits(), credits);
+    drop((view, owner));
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn first_empty_burst_reconciles_only_a_reply_after_submission_started() {
+    use honk_outbound::proxy::BatchSendError;
+    use std::task::{Context, Poll};
+    struct ImmediateReply<'a>(&'a UdpEndpoint);
+    impl AtomicDatagrams for ImmediateReply<'_> {
+        fn poll_send_batch(
+            &self,
+            _: &mut Context<'_>,
+            _: SocketAddr,
+            _: Option<&str>,
+            data: &[&[u8]],
+        ) -> Poll<Result<usize, BatchSendError>> {
+            assert_eq!(data, [b"".as_slice()]);
+            self.0.record_source_reply(0);
+            assert!(!self.0.score_reporter.as_ref().unwrap().confirmed_reply());
+            Poll::Ready(Ok(1))
+        }
+    }
+    let f = Fixture::new(false, 4).await;
+    let target = f.target(0);
+    let mut lease = f.reserve(f.client(), target, b"");
+    let tracker = f
+        .stats
+        .outbound_tracker(&f.node.name, crate::stats::OutboundKind::Node);
+    let reporter = source_reporter(&f.score, f.node.id, f.family, target);
+    let view = Arc::new(UdpEndpoint::new_source_scored(
+        f.attach(f.client(), target, None).await,
+        target,
+        None,
+        Arc::new(
+            f.pool
+                .create_reply_socket(lease.scope(), target, None)
+                .unwrap(),
+        ),
+        tracker.clone(),
+        f.node.id,
+        f.family,
+        Some(reporter.clone()),
+    ));
+    let first = lease.take_first().unwrap();
+    let mut queue = lease.take_queue_receiver().unwrap();
+    assert!(lease.commit_ready(view.clone()));
+    assert!(view.record_send_start());
+    source::SourceBurst::new(&view, &ImmediateReply(&view))
+        .unwrap()
+        .send(
+            &view,
+            first,
+            &mut queue,
+            &f.stats,
+            &tracker,
+            std::pin::pin!(tokio::time::sleep(TEST_TIMEOUT)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        reporter.confirmed_reply(),
+        "lost the empty head's serialized send start"
+    );
+    assert!(!view.record_send_start());
+    drop((view, lease));
+    f.shutdown().await;
+}

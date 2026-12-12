@@ -639,8 +639,8 @@ datagram 上传给 transport 时设置；`admitted` 在 datagram 进入线路或
 时对整个 source 仍是终止性的，因此共用一条流的各目的地也共享队头阻塞和失败命运。
 H2MUX 只有在第一个分块交给 h2 时才 admit 该 datagram，并开始标记中毒。因此，任何
 字节入队前的流控等待超时属于包局部拥塞，流仍可继续使用。包局部拥塞只在 source 仍
-能 admit datagram 时成立。一串未 admit 的超时如果没有被任何 admit 的 datagram 打
-断，不管彼此间隔多远，持续满 30 秒后就会像其他传输失败一样让 source 失败。所以回
+能 admit datagram 时成立。只有非 QUIC source 才会因实际发送尝试持续满 30 秒未获准入而失败，
+不论各次超时间隔多久，期间一旦获准入就重新计时，未尝试发送的突发尾包不计入。所以回
 包无法让卡死的上行一直存活，而什么都不发的空闲 source 也不会被误判。
 
 写到一半被取消的帧会让该流带着类型化的 `FrameInterrupted` 中毒：下一次发送失败，

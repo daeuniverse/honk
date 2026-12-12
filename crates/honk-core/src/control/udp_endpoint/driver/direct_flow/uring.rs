@@ -48,7 +48,7 @@ impl DirectUdpFlow {
     fn record_late_send(&mut self, sent: usize) {
         let mut bytes = 0;
         for packet in self.tx.drain(..sent) {
-            accepted_send(&self.context.endpoint, packet.data.len());
+            accepted_send(&self.context.endpoint);
             bytes += packet.data.len() as u64;
         }
         self.context.endpoint.tracker_upload(bytes);

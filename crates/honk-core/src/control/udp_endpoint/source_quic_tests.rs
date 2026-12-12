@@ -283,6 +283,11 @@ async fn quic_source_send_outcomes_preserve_siblings() {
             honk_outbound::quic::quic_stats_snapshot().send_timeouts,
             timeouts
         );
+        assert!(
+            !owner.uplink_stall.is_armed(),
+            "QUIC gate wait armed the native stall"
+        );
+        owner.uplink_stall.backdate_for_test();
         let lease = f.reserve(
             honk_datapath::ScopeId::HOST,
             f.client(),
@@ -396,6 +401,16 @@ async fn tuic_source_accepts_first_and_later_empty_payloads() {
         assert_eq!(received(&f.targets[0]).await, (Vec::new(), first.mapping));
         f.targets[0].send_to(b"", first.mapping).await.unwrap();
         assert_eq!(received(&f.client).await, (Vec::new(), f.target(0)));
+        assert!(
+            !endpoint.record_send_start(),
+            "empty send must consume the first timestamp"
+        );
+        assert!(
+            endpoint.score_reporter.as_ref().unwrap().confirmed_reply(),
+            "empty TUIC exchange was not confirmed"
+        );
+        assert_eq!(endpoint.upload.load(Ordering::Relaxed), 0);
+        assert_eq!(endpoint.download.load(Ordering::Relaxed), 0);
         assert!(matches!(
             f.pool.fast_path_enqueue(
                 honk_datapath::ScopeId::HOST,
@@ -607,6 +622,15 @@ async fn native_quic_source_records_current_view_and_reused_peer() {
             assert_eq!(*association.get_or_insert(identity), identity);
             let detail = store.test_detail(flow.id());
             let steps = detail["trace"]["steps"].as_array().unwrap();
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|s| s["data"]["reason"] == "application_send_accepted")
+                    .count(),
+                1,
+                "missing application acceptance for {} bytes",
+                payload.len()
+            );
             let requests: Vec<_> = steps
                 .iter()
                 .filter(|step| step["data"]["milestone"] == "target_request_sent")

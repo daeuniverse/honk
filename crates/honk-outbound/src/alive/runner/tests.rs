@@ -129,3 +129,157 @@ async fn pressure_checks_only_subscribed_nodes_and_emergency_uses_one_permit() {
     owner.await.unwrap();
     assert_eq!(active, 1);
 }
+
+type PendingHttp = (SocketAddr, tokio::sync::oneshot::Sender<HttpProbeResult>);
+struct HeldHttp(tokio::sync::mpsc::UnboundedSender<PendingHttp>);
+
+impl HttpProber for HeldHttp {
+    fn probe_http(
+        &self,
+        _: Uuid,
+        addr: SocketAddr,
+        _: &str,
+        _: Duration,
+        _: ProbeCancellation,
+    ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.0.send((addr, tx)).unwrap();
+        Box::pin(async move { rx.await.unwrap().into() })
+    }
+}
+
+const URL: &str = "http://127.0.0.1/check";
+const LIMIT: Duration = Duration::from_secs(1);
+
+fn held_http(
+    width: usize,
+) -> (
+    Arc<AliveDialerSet>,
+    tokio::sync::mpsc::UnboundedReceiver<PendingHttp>,
+) {
+    let alive = Arc::new(AliveDialerSet::with_probe_concurrency(width));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    *alive.http_prober.write() = Some(Arc::new(HeldHttp(tx)));
+    *alive.check_url.write() = URL.into();
+    let addr = "127.0.0.1:80".parse().unwrap();
+    *alive.check_url_ips.write() = vec![addr];
+    alive.sync_group_check_urls(&[("group".into(), URL.into())]);
+    alive.url_check_ips.write().insert(URL.into(), vec![addr]);
+    (alive, rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn group_wake_uses_the_bounded_worker_width() {
+    let (alive, mut requests) = held_http(2);
+    alive.set_url_member_resolver(Some(Arc::new(|_| {
+        (101..104)
+            .map(|i| UrlProbeMember {
+                tag: i.to_string(),
+                leaf: Uuid::from_u128(i),
+                native: None,
+            })
+            .collect()
+    })));
+    let task = tokio::spawn({
+        let alive = alive.clone();
+        async move { alive.probe_woken_custom_url_group("group", LIMIT).await }
+    });
+    let mut take = async || {
+        tokio::time::timeout(LIMIT, requests.recv())
+            .await
+            .expect("missing concurrent wake probe")
+            .unwrap()
+            .1
+    };
+    let first = take().await;
+    let second = take().await;
+    assert_eq!(alive.probe_semaphore.available_permits(), 0);
+    first.send(HttpProbeResult::WarmSuccess(LIMIT)).unwrap();
+    let third = take().await;
+    for reply in [second, third] {
+        reply.send(HttpProbeResult::WarmSuccess(LIMIT)).unwrap();
+    }
+    task.await.unwrap();
+    assert_eq!(alive.probe_semaphore.available_permits(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wave_capacity_after_failed_ip_is_neutral_and_retryable() {
+    let (alive, mut requests) = held_http(1);
+    let id = Uuid::from_u128(101);
+    alive.register_node(id, "test".into(), None);
+    alive.node_registered_at.write().remove(&id);
+    alive
+        .check_url_ips
+        .write()
+        .insert(0, "127.0.0.2:80".parse().unwrap());
+    let permit = alive.acquire_health_probe().unwrap();
+    let mut cancel = permit.cancellation();
+    cancel.score_wave = Some(alive.open_score_wave(true));
+    let mut probe = std::pin::pin!(alive.probe_node_in(id, LIMIT, &cancel));
+    assert!(futures_util::poll!(&mut probe).is_pending());
+    let (addr, reply) = requests.try_recv().unwrap();
+    assert_eq!(addr.ip().to_string(), "127.0.0.2");
+    let mut queued = std::pin::pin!(alive.probe_semaphore.acquire());
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    reply
+        .send(HttpProbeResult::SetupFailure("first IP failed".into()))
+        .unwrap();
+    assert!(futures_util::poll!(&mut probe).is_pending());
+    let held = queued.await.unwrap();
+    assert!(!probe.await);
+    let idx = alive_index(ProbeDomain::Tcp, IpVersion::V4);
+    assert_eq!(
+        alive.store.states.read()[&id][idx].consecutive_failures,
+        0,
+        "capacity must not charge the earlier miss"
+    );
+    drop(held);
+    let mut retry = std::pin::pin!(alive.probe_url_in("tag", id, URL, LIMIT, None, &cancel));
+    assert!(futures_util::poll!(&mut retry).is_pending());
+    let (addr, reply) = requests.try_recv().unwrap();
+    assert_eq!(addr.ip().to_string(), "127.0.0.1");
+    reply.send(HttpProbeResult::WarmSuccess(LIMIT)).unwrap();
+    assert!(retry.await);
+}
+
+#[tokio::test]
+async fn same_wave_separates_budgets_and_retries_dropped_leaders() {
+    let (alive, mut requests) = held_http(3);
+    let id = Uuid::from_u128(101);
+    alive.register_node(id, "test".into(), None);
+    let permit = alive.acquire_health_probe().unwrap();
+    let mut cancel = permit.cancellation();
+    cancel.score_wave = Some(alive.open_score_wave(true));
+    let run = |timeout| alive.probe_node_in(id, timeout, &cancel);
+    let short = Duration::from_millis(50);
+    let mut first = Box::pin(run(short));
+    assert!(futures_util::poll!(&mut first).is_pending());
+    let mut follower = Box::pin(run(short));
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    assert_eq!(
+        requests.len(),
+        1,
+        "equal budgets must share one in-flight measurement"
+    );
+    drop(first);
+    assert!(requests.try_recv().unwrap().1.is_closed());
+    assert!(futures_util::poll!(&mut follower).is_pending());
+    let failed = requests.try_recv().unwrap().1;
+    let mut long = std::pin::pin!(run(LIMIT));
+    assert!(futures_util::poll!(&mut long).is_pending());
+    let success = requests
+        .try_recv()
+        .expect("long budget inherited short flight")
+        .1;
+    failed
+        .send(HttpProbeResult::ExchangeFailure("timeout".into()))
+        .unwrap();
+    success
+        .send(HttpProbeResult::WarmSuccess(Duration::from_millis(200)))
+        .unwrap();
+    assert!(!follower.await);
+    assert!(long.await);
+    assert!(run(LIMIT).await);
+    assert!(requests.is_empty());
+}

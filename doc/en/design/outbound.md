@@ -759,9 +759,9 @@ a stream also share its head-of-line blocking and failure fate. H2MUX admits a
 datagram and starts its poison only when the first chunk is queued to h2. A
 flow-control wait before any byte is queued therefore times out as packet-local
 congestion and leaves the stream usable. Packet-local congestion lasts only
-while the source still admits datagrams. A run of unadmitted deadlines that no
-admitted datagram interrupts fails the source like any transport failure once it
-has lasted 30 s, however far apart those deadlines fall. Replies therefore
+while the source still admits datagrams. Only non-QUIC sources fail after 30 s
+of actual send deadlines without an intervening admission, regardless of the
+spacing between deadlines; unattempted burst tails never count. Replies therefore
 cannot keep a wedged uplink alive, and an idle source, which sends nothing, is
 not blamed.
 

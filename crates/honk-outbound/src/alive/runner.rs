@@ -645,8 +645,15 @@ impl AliveDialerSet {
             return;
         };
         let cancel = permit.cancellation();
-        self.run_custom_url_sweep(CustomUrlSweep::GroupWoken { group }, timeout, &cancel)
-            .await;
+        self.run_custom_url_sweep(
+            CustomUrlSweep::GroupWoken {
+                group,
+                concurrency: self.probe_limit,
+            },
+            timeout,
+            &cancel,
+        )
+        .await;
     }
     ///
     /// Node and route work share available slots (default 10). TCP backoff
@@ -873,16 +880,17 @@ enum CustomUrlSweep<'a> {
     },
     GroupWoken {
         group: &'a str,
+        concurrency: usize,
     },
 }
 
 impl CustomUrlSweep<'_> {
     const fn concurrency(self) -> Option<usize> {
         match self {
-            Self::FullCycle { concurrency, .. } | Self::RecoveryOnly { concurrency } => {
-                Some(concurrency)
-            }
-            Self::NodeTriggered { .. } | Self::GroupWoken { .. } => None,
+            Self::FullCycle { concurrency, .. }
+            | Self::RecoveryOnly { concurrency }
+            | Self::GroupWoken { concurrency, .. } => Some(concurrency),
+            Self::NodeTriggered { .. } => None,
         }
     }
 }

@@ -144,7 +144,7 @@ impl PacketPrefix {
         let deadline = Instant::now() + timeout;
         let (last, handler) = self.legs.last().unwrap();
         let index = self.outer_hop();
-        let attempt = |reality_key_shares| async move {
+        let open = |reality_key_shares| async move {
             let options = TunnelDialOptions {
                 connect_timeout: timeout,
                 reality_key_shares,
@@ -189,11 +189,20 @@ impl PacketPrefix {
             }
             Ok(packet)
         };
+        let scope = crate::runtime::capture_dial_scope();
+        let attempt = |shares| scope.physical_setup().scope(open(shares));
         let result = match attempt(true).await {
-            Err((i, e)) if i > 0 && reality_mask_certificate(&e) => attempt(false).await,
+            Err((i, e))
+                if i > 0 && super::failed_hop(&e).is_none() && reality_mask_certificate(&e) =>
+            {
+                attempt(false).await
+            }
             result => result,
         };
         result.map_err(|(i, error)| {
+            if super::failed_hop(&error).is_some() {
+                return error;
+            }
             ChainHopFailure {
                 hop: i,
                 node: self.legs[i - self.start].0.node.id,
@@ -724,7 +733,11 @@ impl ChainHandler {
         let dial = async {
             let first = attempt(true).await;
             match first {
-                Err((hop, error)) if hop > 0 && reality_mask_certificate(&error) => {
+                Err((hop, error))
+                    if hop > 0
+                        && super::failed_hop(&error).is_none()
+                        && reality_mask_certificate(&error) =>
+                {
                     attempt(false).await
                 }
                 result => result,

@@ -796,7 +796,7 @@ impl SourceEndpoint {
         };
         // A fragmented head may already own the batch attempt's ACK baseline.
         attempt.get_or_insert_with(|| QuicSendAttempt::new(self.packet_transport()));
-        let started_at = endpoint.record_send_start(data.len()).then(Instant::now);
+        let started_at = endpoint.record_send_start().then(Instant::now);
         self.owner.begin_receive();
         let current = || {
             !self.retired.load(Ordering::Acquire)

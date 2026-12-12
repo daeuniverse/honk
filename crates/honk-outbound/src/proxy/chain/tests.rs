@@ -957,6 +957,20 @@ impl PacketOutbound for FakeHop {
         panic!("hop '{}' must dial through the chain", node.name)
     }
 
+    async fn dial_udp_transport_runtime(
+        &self,
+        runtime: Arc<NodeRuntime>,
+        target: SocketAddr,
+        domain: Option<&str>,
+        timeout: Duration,
+    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+        let stream = self
+            .dial_runtime(runtime, target, domain, timeout)
+            .await?
+            .stream;
+        Ok(Arc::new(CarrierPacket(tokio::sync::Mutex::new(stream))))
+    }
+
     async fn dial_udp_over(
         &self,
         runtime: Arc<NodeRuntime>,
@@ -1972,4 +1986,128 @@ async fn read_until_payload(server: &mut tokio::io::DuplexStream, payload: &[u8]
         wire.extend_from_slice(&buf[..read]);
     }
     wire
+}
+
+async fn failed_quic_prefix(depth: usize, mask: bool) -> (anyhow::Error, usize, uuid::Uuid) {
+    let entry = Arc::new(FakeHop {
+        failure: Some(if mask {
+            || crate::reality::RealityMaskCertificate.into()
+        } else {
+            || NodeFailure(anyhow::anyhow!("entry carrier failed")).into()
+        }),
+        ..Default::default()
+    });
+    let mut nodes = [
+        "tuic://00000000-0000-4000-8000-000000000001:pass@127.0.0.1:1100#entry",
+        "hy2://auth@127.0.0.1:1101#middle",
+        "juicity://00000000-0000-4000-8000-000000000002:pass@127.0.0.1:1102#exit",
+    ]
+    .map(|s| Node::from_share_link(s).unwrap())
+    .to_vec();
+    nodes.truncate(depth);
+    if mask {
+        nodes[0] = socks5("masked", "127.0.0.1", 1100);
+    }
+    let via = chain(&nodes.iter().collect::<Vec<_>>());
+    nodes.push(via.clone());
+    let generation = Arc::new(OutboundRuntimeRegistry::build(&nodes).unwrap());
+    let mut registry = ProxyRegistry::new();
+    registry.register(
+        ProtocolEntry::new(nodes[0].protocol(), entry.clone()).with_packet(entry.clone()),
+    );
+    RegisteredProtocol::install_stock(&mut registry);
+    registry.register_chain();
+    let error = registry
+        .dial_udp_transport_runtime(
+            generation.clone(),
+            via.id,
+            target(),
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+    generation.shutdown().await;
+    let calls = entry.calls.lock().unwrap().len();
+    (error, calls, nodes[0].id)
+}
+
+#[tokio::test]
+async fn nested_quic_prefix_preserves_outer_node_fault() {
+    let (error, calls, id) = failed_quic_prefix(3, false).await;
+    assert_eq!(calls, 1, "{error:#}");
+    assert!(node_failure(&error));
+    assert_eq!(
+        failed_hop(&error).map(|f| (f.hop, f.node)),
+        Some((0, id)),
+        "{error:#}"
+    );
+    assert_eq!(dial_failure_scope(error.as_ref()), DialFailureScope::Hop(0));
+}
+
+#[tokio::test]
+async fn nested_quic_prefix_never_retries_a_located_mask() {
+    for depth in [2, 3] {
+        let (error, calls, _) = failed_quic_prefix(depth, true).await;
+        assert!(reality_mask_certificate(&error), "{error:#}");
+        assert_eq!(
+            calls, 1,
+            "depth={depth}: a located mask already spent its retry"
+        );
+    }
+}
+
+#[tokio::test]
+async fn packet_prefix_mask_retry_releases_the_only_dial_credit() {
+    use futures_util::FutureExt;
+    let fakes = Fakes::new(
+        FakeHop::default(),
+        FakeHop {
+            masked: true,
+            ..Default::default()
+        },
+    );
+    let registry = fakes.registry();
+    let runtime = fakes.generation.get(&fakes.via.id).unwrap();
+    let prefix = PacketPrefix {
+        legs: runtime
+            .chain_hops()
+            .iter()
+            .map(|hop| {
+                (
+                    hop.clone(),
+                    registry.find(hop.node.protocol()).unwrap().clone(),
+                )
+            })
+            .collect(),
+        start: 0,
+        hopping: false,
+        retired: Default::default(),
+    };
+    let timeout = Duration::from_secs(2);
+    assert_eq!(fakes.generation.dial_limit(), 1);
+    tokio::time::timeout(
+        timeout,
+        fakes
+            .generation
+            .scope_dials(prefix.open(target(), None, timeout)),
+    )
+    .await
+    .expect("retry waited on its own physical credit")
+    .unwrap();
+    assert_eq!(
+        fakes
+            .calls()
+            .iter()
+            .map(|c| c.key_shares)
+            .collect::<Vec<_>>(),
+        [None, Some(true), None, Some(false)]
+    );
+    assert!(
+        fakes
+            .generation
+            .acquire_dial_permit()
+            .now_or_never()
+            .is_some()
+    );
 }

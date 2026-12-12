@@ -177,3 +177,57 @@ async fn serial_batches_custom_url_and_udp_recovery_live_until_publication() {
         "a late recorder reopened the published cohort"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn emergency_http_cannot_own_a_regular_wave_measurement() {
+    let node = Node::from_share_link("socks5://127.0.0.1:1101#a").unwrap();
+    let groups = ["first", "second"].map(|name| Group {
+        name: name.into(),
+        nodes: vec![node.id],
+        policy: GroupPolicy::Score,
+        check_url: Some(GLOBAL.into()),
+        ..Default::default()
+    });
+    let alive = Arc::new(AliveDialerSet::new());
+    let gm = Arc::new(GroupManager::with_alive_set(
+        &groups,
+        std::slice::from_ref(&node),
+        Some(alive.clone()),
+    ));
+    let id = node.id;
+    alive.register_node(id, node.name, Some(node.address));
+    alive.sync_group_check_urls(&groups.each_ref().map(|g| (g.name.clone(), GLOBAL.into())));
+    alive.set_url_member_resolver(Some(Arc::new(move |group| {
+        vec![UrlProbeMember {
+            tag: group.into(),
+            leaf: id,
+            native: None,
+        }]
+    })));
+    let samples = Arc::new(Samples {
+        manager: Arc::downgrade(&gm),
+        wave: Default::default(),
+    });
+    alive
+        .set_http_probe(samples.clone(), GLOBAL.into(), "HEAD".into())
+        .await;
+    let timeout = Duration::from_secs(1);
+    let mut external = std::pin::pin!(alive.probe_node(id, timeout));
+    assert!(futures_util::poll!(&mut external).is_pending());
+    assert!(samples.wave.lock().is_none());
+    tokio::time::timeout(
+        timeout * 2,
+        alive.run_health_check_cycle_concurrent(timeout, 2),
+    )
+    .await
+    .expect("wave blocked behind a non-wave probe");
+    for g in groups {
+        let state = gm.shard(&g.name, SelectionNetwork::Tcp).unwrap().lock();
+        assert_eq!(
+            state.members[&id].rtt,
+            Some(Duration::from_millis(3)),
+            "missing wave RTT"
+        );
+    }
+    assert!(external.await);
+}

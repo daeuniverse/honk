@@ -10,7 +10,9 @@ use crate::stats::StatsManager;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub(super) struct UdpStaggerCallbacks<A, E, D> {
+pub(super) struct UdpStaggerCallbacks<A, E, D, S, R> {
+    pub(super) on_stop: S,
+    pub(super) on_discard: R,
     pub(super) allows_target: A,
     pub(super) is_eligible: E,
     pub(super) on_dial_error: D,
@@ -39,6 +41,8 @@ pub(super) async fn prepare_udp_plan<'a, T, C: 'a, F: Future<Output = anyhow::Re
         impl Fn(&C) -> bool,
         impl Fn(&C) -> bool,
         impl Fn(&C, &anyhow::Error),
+        impl FnOnce(bool),
+        impl Fn(T, bool),
     >,
 ) -> anyhow::Result<Option<(usize, T)>> {
     let cold = mode == SelectionPlanMode::ColdUrlTest;
@@ -65,14 +69,17 @@ pub(super) async fn prepare_udp_plan<'a, T, C: 'a, F: Future<Output = anyhow::Re
         },
         |i, result, draining| match result {
             Ok(value) if !draining && (callbacks.is_eligible)(&candidates[i]) => Ok(Some(value)),
-            Ok(_) => Ok(None),
+            Ok(value) => {
+                (callbacks.on_discard)(value, false);
+                Ok(None)
+            }
             Err(error) if honk_outbound::proxy::is_packet_rejection(&error) => Err(error),
             Err(error) => {
                 (callbacks.on_dial_error)(&candidates[i], &error);
                 Ok(None)
             }
         },
-        |_| {},
+        callbacks.on_stop,
     )
     .await;
     if cold {
@@ -80,13 +87,17 @@ pub(super) async fn prepare_udp_plan<'a, T, C: 'a, F: Future<Output = anyhow::Re
             callbacks.stats.record_udp_stagger_cancellation();
         }
     }
-    Ok(winner?
-        .filter(|_| tokio::time::Instant::now() < deadline)
-        .inspect(|_| {
-            if cold {
-                callbacks.stats.record_udp_stagger_winner();
-            }
-        }))
+    let Some((index, value)) = winner? else {
+        return Ok(None);
+    };
+    if tokio::time::Instant::now() >= deadline {
+        (callbacks.on_discard)(value, true);
+        return Ok(None);
+    }
+    if cold {
+        callbacks.stats.record_udp_stagger_winner();
+    }
+    Ok(Some((index, value)))
 }
 
 #[cfg(test)]

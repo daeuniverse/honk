@@ -33,6 +33,7 @@ struct WritePause {
 #[derive(Debug)]
 struct Carrier {
     socket: UdpSocket,
+    max_payload: u16,
     remote: SocketAddr,
     strict: AtomicBool,
     cancelled: AtomicUsize,
@@ -67,6 +68,7 @@ impl Carrier {
         Arc::new(Self {
             socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
             remote,
+            max_payload: 65_507,
             strict: false.into(),
             cancelled: 0.into(),
             confirmed: 0.into(),
@@ -133,7 +135,21 @@ impl Carrier {
         .unwrap()
     }
 }
+#[tokio::test]
+async fn packet_mtu_respects_the_framing_limit() {
+    use super::super::io::{DriverIo, PacketTransportIo};
+    let remote = "127.0.0.1:443".parse().unwrap();
+    let mut carrier = Carrier::new(remote).await;
+    Arc::get_mut(&mut carrier).unwrap().max_payload = 8190;
+    let driver = DriverIo::packet(PacketTransportIo::new(carrier, remote, false).unwrap());
+    assert_eq!(driver.packet_mtu(9000), Some(8190));
+    assert_eq!(driver.packet_mtu(1252), Some(1252));
+}
+
 impl PacketTransport for Carrier {
+    fn max_payload_size(&self) -> u16 {
+        self.max_payload
+    }
     fn relay_addr(&self) -> SocketAddr {
         self.remote
     }

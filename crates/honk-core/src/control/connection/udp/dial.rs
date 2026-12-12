@@ -4,11 +4,11 @@ use crate::control::udp_dial::{UdpStaggerCallbacks, prepare_udp_plan};
 use crate::control::udp_endpoint::{SharedSourceKey, UdpTrafficEvidence};
 use crate::group::SelectionPlanMode;
 use honk_outbound::group::OwnedTarget;
-use honk_outbound::proxy::{DialRef, PacketRejection, dial_failure_scope};
+use honk_outbound::proxy::{DialRef, PacketRejection};
 
 pub(super) struct PreparedEndpoint {
     pub(super) transport: PreparedEndpointTransport,
-    pub(super) reporter: Option<crate::observe::meter::CoreFlowMeter>,
+    pub(super) reporter: Option<CoreFlowMeter>,
     pub(super) evidence: Option<Arc<UdpTrafficEvidence>>,
     pub(super) attempt: Option<super::super::observation::ConnectionAttempt>,
 }
@@ -67,14 +67,15 @@ impl ControlPlaneHandle {
             route_revision,
             ..
         } = plan;
-        if plan_mode == SelectionPlanMode::ColdUrlTest && candidates.len() > 1 {
+        let cold = plan_mode == SelectionPlanMode::ColdUrlTest;
+        if cold && candidates.len() > 1 {
             let mut seen = std::collections::HashSet::new();
             candidates.retain(|row| seen.insert(row.target.key()));
         }
         let target_is_domain = target_domain.is_some();
         // Only a literal direct route keeps a mark, and Cold URLTest is always
         // a group route, so speculative preparation never needs one.
-        debug_assert!(plan_mode != SelectionPlanMode::ColdUrlTest || mark.is_none());
+        debug_assert!(!cold || mark.is_none());
         let registry = &self.proxy_registry;
         let stats = &self.stats;
         let udp_pool = &self.udp_pool;
@@ -84,21 +85,20 @@ impl ControlPlaneHandle {
                 .map(|source| source.memory_budget())
                 .or(udp_pool.packet_memory_budget()),
         );
+        let started = candidates
+            .iter()
+            .any(|row| row.feedback.is_some())
+            .then(|| Arc::new(parking_lot::Mutex::new(Some(Vec::new()))));
+        let mut expired_started = Vec::new();
+        let domain = target_domain.as_deref();
         let prepare = async |_: usize, row: &ResolvedCandidate| {
             let target = &row.target;
-            let path = target
-                .route()
-                .is_none()
-                .then(|| {
-                    source_path(
-                        registry,
-                        runtime_generation,
-                        &target.node,
-                        original_dst.port(),
-                    )
-                })
-                .flatten();
             let node = &target.node;
+            let path = if target.route().is_none() {
+                source_path(registry, runtime_generation, node, original_dst.port())
+            } else {
+                None
+            };
             let configured_chain = target.route().is_none() && node.chain_hops().is_some();
             let evidence = if !standalone_udp_target(target) {
                 Some(
@@ -122,13 +122,13 @@ impl ControlPlaneHandle {
                 )
             }
             .map(Arc::new);
-            let mut native_attempt = native.as_ref().map(|observation| {
-                observation.attempt(&row.selection_chain, target, target_domain.as_deref())
-            });
+            let mut native_attempt = native
+                .as_ref()
+                .map(|observation| observation.attempt(&row.selection_chain, target, domain));
             let reporter = row
                 .feedback
                 .as_ref()
-                .map(crate::observe::meter::CoreFlowMeter::admit)
+                .map(CoreFlowMeter::admit)
                 .transpose()
                 .map_err(|error| {
                     let error: anyhow::Error = error.into();
@@ -138,65 +138,9 @@ impl ControlPlaneHandle {
                     error
                 })?;
             let dial_started_at = std::time::Instant::now();
-            let flow_transport = async {
-                let generation = Arc::clone(runtime_generation);
-                let domain = target_domain.as_deref();
-                #[cfg(packet_datapath)]
-                if plain_numeric
-                    && domain.is_none()
-                    && path.is_none()
-                    && let Some(candidate) = registry
-                        .prepare_direct_udp(Arc::clone(&generation), target, original_dst, mark)
-                        .await?
-                {
-                    return Ok(PreparedEndpointTransport::Direct(candidate));
-                }
-                match target.dial_ref() {
-                    DialRef::Route(route) => registry
-                        .dial_udp_route(generation, route, original_dst, domain, connect_timeout)
-                        .await
-                        .map(honk_outbound::proxy::PreparedUdpTransport::ready),
-                    DialRef::Node(id) if plan_mode == SelectionPlanMode::ColdUrlTest => {
-                        registry
-                            .dial_udp_transport_speculative(
-                                generation,
-                                id,
-                                original_dst,
-                                domain,
-                                connect_timeout,
-                            )
-                            .await
-                    }
-                    DialRef::Node(id) => match mark {
-                        Some(mark) => {
-                            registry
-                                .dial_udp_transport_runtime_marked(
-                                    generation,
-                                    id,
-                                    original_dst,
-                                    domain,
-                                    connect_timeout,
-                                    mark,
-                                )
-                                .await
-                        }
-                        None => {
-                            registry
-                                .dial_udp_transport_runtime(
-                                    generation,
-                                    id,
-                                    original_dst,
-                                    domain,
-                                    connect_timeout,
-                                )
-                                .await
-                        }
-                    }
-                    .map(honk_outbound::proxy::PreparedUdpTransport::ready),
-                }
-                .map(PreparedEndpointTransport::Flow)
-            };
             let operation = async {
+                use honk_outbound::proxy::PreparedUdpTransport;
+                let generation = Arc::clone(runtime_generation);
                 if configured_chain {
                     let framing =
                         registry.udp_framing_node(runtime_generation, target.dial_ref())?;
@@ -223,22 +167,22 @@ impl ControlPlaneHandle {
                     } else {
                         evidence.clone()
                     };
-                    udp_pool
+                    return udp_pool
                         .prepare_source(
                             scope,
                             registry,
-                            Arc::clone(runtime_generation),
+                            generation,
                             runtime,
                             client_addr,
                             path,
                             target_is_domain.then_some(original_dst),
                             original_dst,
-                            target_domain.as_deref(),
+                            domain,
                             connect_timeout,
                             Arc::clone(&self.alive_set),
                             Arc::clone(stats),
                             scheduler_ipver,
-                            plan_mode == SelectionPlanMode::ColdUrlTest,
+                            cold,
                             packet_source.clone(),
                         )
                         .await
@@ -246,10 +190,66 @@ impl ControlPlaneHandle {
                             PreparedEndpointTransport::Source(
                                 source.with_evidence(creator_evidence),
                             )
-                        })
-                } else {
-                    flow_transport.await
+                        });
                 }
+                #[cfg(packet_datapath)]
+                if plain_numeric
+                    && domain.is_none()
+                    && let Some(candidate) = registry
+                        .prepare_direct_udp(generation.clone(), target, original_dst, mark)
+                        .await?
+                {
+                    return Ok(PreparedEndpointTransport::Direct(candidate));
+                }
+                let dst = original_dst;
+                let timeout = connect_timeout;
+                let transport = match target.dial_ref() {
+                    DialRef::Route(route) => {
+                        registry
+                            .dial_udp_route(generation, route, dst, domain, timeout)
+                            .await
+                    }
+                    DialRef::Node(id) if cold => {
+                        return registry
+                            .dial_udp_transport_speculative(generation, id, dst, domain, timeout)
+                            .await
+                            .map(PreparedEndpointTransport::Flow);
+                    }
+                    DialRef::Node(id) => match mark {
+                        Some(mark) => {
+                            registry
+                                .dial_udp_transport_runtime_marked(
+                                    generation, id, dst, domain, timeout, mark,
+                                )
+                                .await
+                        }
+                        None => {
+                            registry
+                                .dial_udp_transport_runtime(generation, id, dst, domain, timeout)
+                                .await
+                        }
+                    },
+                }?;
+                Ok(PreparedEndpointTransport::Flow(
+                    PreparedUdpTransport::ready(transport),
+                ))
+            };
+            let operation = async {
+                let Some((list, meter)) = started.as_ref().zip(reporter.as_ref()) else {
+                    return operation.await;
+                };
+                // A pool-owned dial can outlive this race. It must not retain the generation.
+                let entry = Arc::new((meter.clone(), evidence.clone()));
+                let pending = Arc::downgrade(&entry);
+                let list = Arc::clone(list);
+                let scope = runtime_generation.dial_scope(move || {
+                    if let Some(open) = list.lock().as_mut()
+                        && let Some(entry) = pending.upgrade()
+                    {
+                        open.push(entry);
+                    }
+                });
+                scope.scope(operation).await
             };
             let result = match native_attempt
                 .as_ref()
@@ -275,15 +275,12 @@ impl ControlPlaneHandle {
                     if let Some(attempt) = &mut native_attempt {
                         attempt.tcp_finished(Some(&error), node);
                     }
-                    if let Some(reporter) = &reporter {
-                        let outcome = score_runtime_outcome(runtime_generation, &error);
-                        let outcome = evidence.as_ref().map_or(outcome, |evidence| {
-                            evidence.score_failure(outcome, dial_failure_scope(error.as_ref()))
-                        });
-                        UdpTrafficEvidence::publish_score(evidence.as_deref(), reporter, |r| {
-                            r.finish(outcome)
-                        });
-                    }
+                    finish_udp_score(
+                        runtime_generation,
+                        reporter.as_ref(),
+                        evidence.as_deref(),
+                        Some(&error),
+                    );
                     if let Some(evidence) = &evidence {
                         evidence.report_failure(error.as_ref());
                     }
@@ -292,6 +289,26 @@ impl ControlPlaneHandle {
             }
         };
         let callbacks = UdpStaggerCallbacks {
+            on_stop: |expired| {
+                if let Some(list) = &started {
+                    let snapshot = std::mem::take(&mut *list.lock());
+                    if expired {
+                        expired_started = snapshot.unwrap_or_default();
+                    }
+                }
+            },
+            on_discard: |p: PreparedEndpoint, expired| {
+                if expired {
+                    finish_udp_score(
+                        runtime_generation,
+                        p.reporter.as_ref(),
+                        p.evidence.as_deref(),
+                        None,
+                    );
+                } else if let Some(r) = p.reporter {
+                    r.discard();
+                }
+            },
             allows_target: |row: &ResolvedCandidate| {
                 let target = &row.target;
                 target.route().is_some()
@@ -333,7 +350,11 @@ impl ControlPlaneHandle {
             prepare,
             callbacks,
         )
-        .await?;
-        Ok(winner.map(|(index, prepared)| (candidates.swap_remove(index), prepared)))
+        .await;
+        // Ready errors and refusals from the final drain own their real result first.
+        for entry in expired_started {
+            finish_udp_score(runtime_generation, Some(&entry.0), entry.1.as_deref(), None);
+        }
+        Ok(winner?.map(|(index, prepared)| (candidates.swap_remove(index), prepared)))
     }
 }

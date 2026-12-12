@@ -3900,6 +3900,8 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
     let stats = Arc::new(StatsManager::new());
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let callbacks = UdpStaggerCallbacks {
+        on_stop: |_| {},
+        on_discard: |_, _| {},
         allows_target: |_: &Node| true,
         is_eligible: |_: &Node| true,
         on_dial_error: {
@@ -4021,6 +4023,8 @@ async fn udp_stagger_drain_counts_error_but_rejection_prevents_winner() {
     let stats = Arc::new(StatsManager::new());
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let callbacks = UdpStaggerCallbacks {
+        on_stop: |_| {},
+        on_discard: |_, _| {},
         allows_target: |_: &Node| true,
         is_eligible: |_: &Node| true,
         on_dial_error: {
@@ -4084,6 +4088,8 @@ async fn udp_stagger_authoritative_prepares_only_the_current_node_without_delay(
     let stats = Arc::new(StatsManager::new());
     let prepare = async |_: usize, node: &Node| Ok(node.name.clone());
     let callbacks = UdpStaggerCallbacks {
+        on_stop: |_| {},
+        on_discard: |_, _| {},
         allows_target: |_: &Node| true,
         is_eligible: |_: &Node| true,
         on_dial_error: |_: &Node, _: &anyhow::Error| {
@@ -4125,6 +4131,8 @@ async fn udp_stagger_authoritative_failure_preserves_fixed_metric_zeros() {
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prepare = async |_: usize, _: &Node| Err::<(), _>(anyhow::anyhow!("dial failed"));
     let callbacks = UdpStaggerCallbacks {
+        on_stop: |_| {},
+        on_discard: |_, _| {},
         allows_target: |_: &Node| true,
         is_eligible: |_: &Node| true,
         on_dial_error: {
@@ -4171,6 +4179,8 @@ async fn udp_stagger_all_dial_failures_report_health_without_cancellation() {
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prepare = async |_: usize, _: &Node| Err::<(), _>(anyhow::anyhow!("dial failed"));
     let callbacks = UdpStaggerCallbacks {
+        on_stop: |_| {},
+        on_discard: |_, _| {},
         allows_target: |_: &Node| true,
         is_eligible: |_: &Node| true,
         on_dial_error: {
@@ -4214,6 +4224,8 @@ async fn udp_stagger_rechecks_eligibility_before_accepting_prepared_transport() 
     let eligibility = Arc::clone(&became_ineligible);
     let stats = Arc::new(StatsManager::new());
     let callbacks = UdpStaggerCallbacks {
+        on_stop: |_| {},
+        on_discard: |_, _| {},
         allows_target: |_: &Node| true,
         is_eligible: move |node: &Node| {
             node.name != "became-ineligible"

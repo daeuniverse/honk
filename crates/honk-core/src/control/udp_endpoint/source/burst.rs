@@ -82,7 +82,7 @@ impl<'a> SourceBurst<'a> {
         if len == 0 {
             return Poll::Ready(Ok(Submitted::Expired));
         }
-        let started = endpoint.record_send_start(bytes).then(Instant::now);
+        let started = endpoint.record_send_start().then(Instant::now);
         if self.quic {
             attempt.get_or_insert_with(|| QuicSendAttempt::new(self.view.packet_transport()));
         }
@@ -154,38 +154,46 @@ impl<'a> SourceBurst<'a> {
         }
         let mut first_attempt = true;
         while !self.packets.is_empty() {
-            let mut attempt = None;
-            let admitted = AtomicBool::new(false);
             let result = if !first_attempt && tokio::time::Instant::now() >= deadline {
-                Err(io::ErrorKind::TimedOut.into())
+                if endpoint.retired() || !self.view.reply_admitted(self.view.owner.id) {
+                    return Err(retired_send(
+                        self.view.packet_source(),
+                        "UDP endpoint retired while sending",
+                    ));
+                }
+                Err(driver::PacketSendFailure::Congestion(
+                    io::ErrorKind::TimedOut.into(),
+                ))
             } else {
-                send_before_deadline(
+                let mut attempt = None;
+                let admitted = AtomicBool::new(false);
+                let sent = send_before_deadline(
                     self.attempt(endpoint, &admitted, &mut attempt),
                     timer.as_mut(),
                     deadline,
                 )
-                .await
+                .await;
+                if matches!(sent, Ok(Ok(Submitted::Expired))) {
+                    endpoint
+                        .native
+                        .dropped("queue_expired", Some("queue_expired"));
+                    self.packets.pop_front();
+                    first_attempt = false;
+                    continue;
+                }
+                if matches!(sent, Ok(Ok(Submitted::Sent(..)))) {
+                    accepted_send(endpoint);
+                }
+                finish_attempt(endpoint, attempt, Some(&admitted), sent)
             };
             first_attempt = false;
             let now = monotonic_nanos();
-            if matches!(result, Ok(Ok(Submitted::Expired))) {
-                endpoint
-                    .native
-                    .dropped("queue_expired", Some("queue_expired"));
-                self.packets.pop_front();
-                continue;
-            }
-            if let Ok(Ok(Submitted::Sent(n, _))) = &result {
-                for packet in self.packets.iter().take(*n) {
-                    accepted_send(endpoint, packet.data.len());
-                }
-            }
-            let failure = match finish_attempt(endpoint, attempt, Some(&admitted), result) {
+            let failure = match result {
                 Ok(Submitted::Sent(n, mut started)) => {
                     for _ in 0..n {
                         let packet = self.packets.pop_front().unwrap();
                         let len = packet.data.len();
-                        let start = if len == 0 { None } else { started.take() };
+                        let start = started.take();
                         settle_send(endpoint, stats, tracker, len, false, None, Ok(start), now)
                             .expect("successful native submission");
                     }
@@ -199,12 +207,12 @@ impl<'a> SourceBurst<'a> {
                 }
                 Err(failure) => failure,
             };
-            let packet = self.packets.pop_front().unwrap();
+            let len = self.packets.pop_front().unwrap().data.len();
             if let Err(failure) = settle_send(
                 endpoint,
                 stats,
                 tracker,
-                packet.data.len(),
+                len,
                 false,
                 None,
                 Err(failure),

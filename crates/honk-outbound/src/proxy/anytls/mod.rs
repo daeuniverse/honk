@@ -357,6 +357,10 @@ pub(crate) struct AnyTlsSession {
     /// active_streams counter — a permit outlives the counter's races).
     stream_permits: Arc<tokio::sync::Semaphore>,
     capacity_notify: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    after_acquire: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    drain_checked: tokio::sync::Notify,
     /// Shared across every physical session retained or draining under the
     /// originating node pool.
     inbound_payload_budget: Arc<InboundPayloadBudget>,
@@ -411,6 +415,10 @@ impl AnyTlsSession {
             stream_permits: Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_SESSION)),
             idle: crate::session::IdleClock::new(),
             capacity_notify: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            after_acquire: Default::default(),
+            #[cfg(test)]
+            drain_checked: Default::default(),
             inbound_payload_budget,
             inbound_budget_epoch: AtomicU64::new(0),
             demux: Mutex::new(None),
@@ -1186,7 +1194,12 @@ fn server_synack_setting(data: &[u8]) -> Option<bool> {
 
 impl crate::session::ManagedSession for AnyTlsSession {
     fn active_streams(&self) -> usize {
-        MAX_STREAMS_PER_SESSION - self.stream_permits.available_permits()
+        let count = self.active_streams();
+        #[cfg(test)]
+        if count != 0 && self.state() == crate::session::SessionState::Draining {
+            self.drain_checked.notify_one();
+        }
+        count
     }
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
@@ -1238,8 +1251,15 @@ impl crate::session::ManagedSession for AnyTlsSession {
             return None;
         }
         let permit = Arc::clone(&self.stream_permits).try_acquire_owned().ok()?;
+        #[cfg(test)]
+        if let Some(hook) = self.after_acquire.get() {
+            hook();
+        }
         if self.state() != SessionState::Active {
             drop(permit);
+            if let Some(notify) = self.capacity_notify.get() {
+                notify.notify_waiters();
+            }
             return None;
         }
         self.idle.stream_opened();
