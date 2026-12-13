@@ -234,20 +234,6 @@ fn raise_nofile_rlimit() -> anyhow::Result<usize> {
         .min(control::MAX_EFFECTIVE_NOFILE))
 }
 
-// ponytail: MemTotal ignores cgroup memory.max; read it if limited containers appear.
-fn total_memory_bytes() -> Option<u64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kib = meminfo
-        .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))?
-        .trim()
-        .strip_suffix("kB")?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
-    Some(kib.saturating_mul(1024))
-}
-
 /// Detect the interface used by the IPv4 default route.
 #[cfg(feature = "legacy-tc")]
 ///
@@ -1284,11 +1270,9 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         }
     };
     let mut resource_budget = control::ResourceBudget::for_nofile(effective_nofile);
-    match total_memory_bytes() {
-        Some(memory) => resource_budget = resource_budget.with_memory(memory),
-        None => warn!(
-            "Failed to read MemTotal; using descriptor-only UDP endpoints and the default DNS query ceiling"
-        ),
+    match control::resource_budget::effective_memory(std::path::Path::new("/proc")) {
+        Some((bytes, source)) => resource_budget = resource_budget.with_memory(bytes, source),
+        None => warn!("Effective memory unavailable; using default memory budgets"),
     }
     #[cfg(target_os = "linux")]
     let process_polling = if xdp_mode {

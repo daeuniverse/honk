@@ -2083,3 +2083,134 @@ async fn mobile_budget_funds_the_configured_stack_share() {
     );
     assert_eq!(tiny.used(), 0);
 }
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[tokio::test]
+async fn capture_limits_scale_across_realms_and_workers() -> anyhow::Result<()> {
+    use super::realm::flow_limits;
+    use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
+    if crate::test_support::run_exact_in_child(
+        "HONK_CAPTURE_LIMITS_CHILD",
+        "control::netstack::tests::capture_limits_scale_across_realms_and_workers",
+    ) {
+        return Ok(());
+    }
+    for realms in 1..=64 {
+        for mib in 0..=384 {
+            let bytes = mib << 20;
+            let slots = (bytes / 2 / realms / (48 << 10)).min(1024);
+            let waiters = (bytes / (1536 << 10)).max(slots / 4).min(256);
+            assert_eq!(flow_limits(bytes, realms), (slots, waiters));
+        }
+        let mut previous = flow_limits(CAPTURE_MEMORY, realms);
+        for gib in [1, 2, 4] {
+            let budget = MemoryBudget::new(gib << 30);
+            let (slots, waiters) = flow_limits(budget.limit(), realms);
+            assert!(slots > previous.0 && slots <= 4096 && slots * realms <= 16_384);
+            assert!(waiters > previous.1 && waiters <= 1024);
+            previous = (slots, waiters);
+            for workers in 1..=4 {
+                let region = Region::new(&INSTRUMENTED_SYSTEM);
+                let (realm, owners) = capture_realm_for_workers(
+                    1500,
+                    realms,
+                    256,
+                    workers,
+                    1,
+                    true,
+                    crate::xdp::InterfaceRole::Lan,
+                    TxCaps::NONE,
+                    &budget,
+                )?;
+                let stats = region.change();
+                let idle = stats.bytes_allocated - stats.bytes_deallocated;
+                let mut counts = (0, 0);
+                for scope in realm.owners() {
+                    counts.0 += scope.0.device.configured_slots;
+                    counts.1 += scope.0.protocol().unwrap().waiters.len();
+                }
+                assert_eq!(counts, (slots, waiters));
+                assert!(idle < 8 << 20, "idle={idle}");
+                if [1, 64].contains(&realms) && [1, 4].contains(&workers) {
+                    println!(
+                        "XDP_IDLE gib={gib} realms={realms} workers={workers} slots={slots} waiters={waiters} heap={idle} debit={}",
+                        budget.used()
+                    );
+                }
+                for owner in owners {
+                    owner.shutdown().await;
+                }
+                drop(realm);
+                assert_eq!(budget.used(), 0);
+            }
+            let (scope, owner) =
+                capture_scope_with_output(1500, realms, 128, 65535, TxCaps::NONE, &budget)?;
+            assert_eq!(scope.0.device.configured_slots, slots);
+            assert_eq!(scope.0.protocol().unwrap().waiters.len(), waiters);
+            owner.shutdown().await;
+            drop(scope);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[tokio::test]
+async fn auxiliary_capture_grant_survives_stack_rebuild() -> anyhow::Result<()> {
+    use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
+    if crate::test_support::run_exact_in_child(
+        "HONK_AUX_GRANT_CHILD",
+        "control::netstack::tests::auxiliary_capture_grant_survives_stack_rebuild",
+    ) {
+        return Ok(());
+    }
+    for (mib, slots, frames) in [
+        (4, 16, 8),
+        (32, 16, 8),
+        (384, 16, 8),
+        (2048, 175, 31),
+        (4096, 256, 45),
+    ] {
+        let root = MemoryBudget::new(mib << 20);
+        let region = Region::new(&INSTRUMENTED_SYSTEM);
+        let (scope, owner) = auxiliary_scope(1500, &root)?;
+        let stats = region.change();
+        let idle = stats.bytes_allocated - stats.bytes_deallocated;
+        let child = scope.auxiliary_budget().unwrap();
+        assert_eq!(root.used(), (root.limit() / 96).clamp(4 << 20, 32 << 20));
+        assert_eq!(scope.0.device.configured_slots, slots);
+        assert!(idle < 4 << 20);
+        println!(
+            "AUX_IDLE mib={mib} slots={slots} frames={frames} heap={idle} child_debit={} root_grant={}",
+            child.used(),
+            root.used()
+        );
+        let mut driver = owner.hand_off();
+        for mtu in [1500, 9000] {
+            driver.resume_auxiliary(mtu, || true)?;
+            let mut cfg = auxiliary::config(mtu, child)?;
+            assert_eq!(cfg.max_flows as usize, slots);
+            assert_eq!(cfg.memory_limit, slots * (32 << 10));
+            cfg.shared_budget = Some(MemoryBudget::new(child.limit()));
+            let expected = Stack::new_accounted(cfg, Instant::now(), slots)?;
+            {
+                let inner = scope.0.protocol().unwrap();
+                assert_eq!(inner.frames.len(), frames);
+                assert_eq!(inner.waiters.len(), slots * 2);
+                assert_eq!(
+                    inner.stack.as_ref().unwrap().overhead_reserved(),
+                    expected.overhead_reserved()
+                );
+            }
+            driver.begin_auxiliary_pause()?;
+            driver.drain_auxiliary().await?;
+        }
+        drop(driver);
+        owner.reclaim().await;
+        owner.shutdown().await;
+        drop(scope);
+        assert_eq!(root.used(), 0);
+    }
+    Ok(())
+}

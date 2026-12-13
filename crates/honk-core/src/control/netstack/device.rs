@@ -1,7 +1,7 @@
 use super::*;
 use honk_netstack::IovTransmit;
 
-pub(crate) const CAPTURE_MEMORY: usize = 384 << 20;
+pub(crate) use crate::control::resource_budget::CAPTURE_MEMORY;
 pub(super) const CAPTURE_CONTROL_FRAMES: usize = 32;
 
 pub fn capture_scope_with_output(

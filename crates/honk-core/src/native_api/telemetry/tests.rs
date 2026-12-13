@@ -1,5 +1,7 @@
 use super::super::types::{TrafficBytes, TrafficConnections, TrafficRates};
 use super::*;
+use crate::control::resource_budget::{cgroup_directory, mount_path};
+use std::path::PathBuf;
 
 fn traffic(at: SystemTime, rate: Option<u64>) -> TrafficSummary {
     TrafficSummary {
@@ -257,15 +259,24 @@ fn cgroup_resolution_obeys_mount_roots_and_escaped_paths() {
     let mounts = "1 0 0:1 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n2 0 0:1 /slice /private\\040mount rw - cgroup2 cgroup rw\n";
     assert_eq!(
         cgroup_directory("0::/slice/job\n", mounts),
-        Some(PathBuf::from("/private mount/job"))
+        Some((
+            PathBuf::from("/private mount/job"),
+            PathBuf::from("/private mount")
+        ))
     );
     assert_eq!(
         cgroup_directory("0::/slice-other/job\n", mounts),
-        Some(PathBuf::from("/sys/fs/cgroup/slice-other/job"))
+        Some((
+            PathBuf::from("/sys/fs/cgroup/slice-other/job"),
+            PathBuf::from("/sys/fs/cgroup")
+        ))
     );
     assert_eq!(
         cgroup_directory("0::/\n", mounts),
-        Some(PathBuf::from("/sys/fs/cgroup/"))
+        Some((
+            PathBuf::from("/sys/fs/cgroup/"),
+            PathBuf::from("/sys/fs/cgroup")
+        ))
     );
     for member in [
         "0::/../escape\n",
@@ -381,6 +392,7 @@ fn one_blocking_job_per_memory_read() {
 async fn memory_reads_real_files_and_preserves_unavailable_metrics() {
     let fixture = tempfile::tempdir().unwrap();
     let (proc_self, cgroup) = memory_fixture(fixture.path());
+    std::fs::write(cgroup.parent().unwrap().join("memory.max"), "536870912\n").unwrap();
     let reading = read_memory(&proc_self).await;
     assert_eq!(reading.rss, Some(4097 * 1024));
     let group = reading.cgroup.as_ref().unwrap();

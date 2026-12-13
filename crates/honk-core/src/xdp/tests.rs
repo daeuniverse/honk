@@ -166,7 +166,8 @@ fn direct_relay_requires_matching_physical_owners_and_one_endpoint_member() {
 #[test]
 fn rx_capacity_preserves_small_budget_and_many_queue_admission() {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
-    let sizing = |mtu, queues| queue_sizing(mtu, queues, budget.limit() - budget.used());
+    let sizing =
+        |mtu, queues| queue_sizing(mtu, queues, budget.limit(), budget.limit() - budget.used());
     let umem = |mtu, queues| sizing(mtu, queues).0.umem_bytes().unwrap();
     let base = 3 * 1024 * 1024;
     let (wide, scope_bulk) = sizing(1500, 8);
@@ -182,16 +183,30 @@ fn rx_capacity_preserves_small_budget_and_many_queue_admission() {
     assert_eq!(umem(1500, 9), base);
     for queues in [1, 8] {
         let cutoff = CAPTURE_MEMORY / 2 + queues * 2 * wide.umem_bytes().unwrap();
-        assert_eq!(queue_sizing(4074, queues, cutoff - 1).0.rx_frames, 256);
         assert_eq!(
-            queue_sizing(4074, queues, cutoff).0.rx_frames,
+            queue_sizing(4074, queues, CAPTURE_MEMORY, cutoff - 1)
+                .0
+                .rx_frames,
+            256
+        );
+        assert_eq!(
+            queue_sizing(4074, queues, CAPTURE_MEMORY, cutoff)
+                .0
+                .rx_frames,
             wide.rx_frames
         );
         assert_eq!(
-            queue_sizing(4074, queues, cutoff + 1).0.rx_frames,
+            queue_sizing(4074, queues, CAPTURE_MEMORY, cutoff + 1)
+                .0
+                .rx_frames,
             wide.rx_frames
         );
-        assert_eq!(queue_sizing(4075, queues, cutoff + 1).0.ring_size, 256);
+        assert_eq!(
+            queue_sizing(4075, queues, CAPTURE_MEMORY, cutoff + 1)
+                .0
+                .ring_size,
+            256
+        );
     }
     let _other_owners = budget.reserve(CAPTURE_MEMORY - base).unwrap();
     let constrained = sizing(1500, 1).0;
@@ -205,43 +220,57 @@ fn rx_capacity_preserves_small_budget_and_many_queue_admission() {
 fn eight_queue_single_gateway_keeps_wide_rx_with_all_auxiliary_fifos() -> anyhow::Result<()> {
     use crate::control::netstack::auxiliary_scope;
 
-    let budget = MemoryBudget::new(CAPTURE_MEMORY);
-    let _scopes = (0..12)
-        .map(|_| auxiliary_scope(1500, &budget))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let _fifos = ["up0", "up1", "up2", "up3"]
-        .into_iter()
-        .map(|name| tcx_aux::reserve_host_fifo_budget(&budget, 4, name))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    // Representative resident GatewayMaps, HostIdentity and startup metadata, not a kernel measurement.
-    let _fixed = budget.reserve(40 << 20).unwrap();
-    let info = member(1500, (0..8).collect());
-    let (_realm, _owners) = capture_realm_for_workers(
-        1500,
-        1,
-        256,
-        4,
-        1,
-        false,
-        InterfaceRole::Lan,
-        honk_netstack::TxCaps::NONE,
-        &budget,
-    )?;
-    let plan = config::fleet_ports(
-        std::iter::once(&info),
-        4,
-        None,
-        true,
-        budget.limit() - budget.used(),
-        &port_geometry(),
-    )?;
-    let port = plan[0].queue(0);
-    assert_eq!(
-        (port.rx_frames, port.ring_size),
-        (512, 1024),
-        "four Host FIFOs, twelve 4 MiB scopes and 40 MiB fixed overhead: {} bytes charged",
-        budget.used()
-    );
+    for limit in [
+        Some(CAPTURE_MEMORY),
+        usize::try_from(2u64 << 30).ok(),
+        usize::try_from(4u64 << 30).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let budget = MemoryBudget::new(limit);
+        let scopes = (0..12)
+            .map(|_| auxiliary_scope(1500, &budget))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        assert_eq!(budget.used(), 12 * (limit / 96).clamp(4 << 20, 32 << 20));
+        let fifos = ["up0", "up1", "up2", "up3"]
+            .into_iter()
+            .map(|name| tcx_aux::reserve_host_fifo_budget(&budget, 4, name))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        // Representative resident GatewayMaps, HostIdentity and startup metadata, not a kernel measurement.
+        let fixed = budget.reserve(40 << 20).unwrap();
+        let info = member(1500, (0..8).collect());
+        let (realm, owners) = capture_realm_for_workers(
+            1500,
+            1,
+            256,
+            4,
+            1,
+            false,
+            InterfaceRole::Lan,
+            honk_netstack::TxCaps::NONE,
+            &budget,
+        )?;
+        let plan = config::fleet_ports(
+            std::iter::once(&info),
+            4,
+            None,
+            true,
+            budget.limit(),
+            budget.limit() - budget.used(),
+            &port_geometry(),
+        )?;
+        let port = plan[0].queue(0);
+        assert_eq!(
+            (port.rx_frames, port.ring_size),
+            (512, 1024),
+            "four Host FIFOs, twelve auxiliary scopes and 40 MiB fixed overhead: {} bytes charged",
+            budget.used()
+        );
+        assert!(budget.limit() - budget.used() >= limit / 2 + (64 << 20));
+        drop((owners, realm, fixed, fifos, scopes));
+        assert_eq!(budget.used(), 0);
+    }
     Ok(())
 }
 
@@ -281,12 +310,13 @@ pub(super) fn member(mtu: u32, queues: Vec<u32>) -> DeviceInfo {
 #[test]
 fn fleet_jumbo_tier_and_tx_ids_match_worker_split() {
     let geometry = port_geometry();
-    let select = |infos: &[DeviceInfo], available| {
+    let select = |infos: &[DeviceInfo], limit, available| {
         config::fleet_ports(
             infos.iter(),
             4,
             None,
             infos.len() == 1,
+            limit,
             available,
             &geometry,
         )
@@ -315,39 +345,50 @@ fn fleet_jumbo_tier_and_tx_ids_match_worker_split() {
     };
     let (wide, narrow) = (cutoff(512), cutoff(256));
     assert!(wide > 88 << 20 && narrow > 48 << 20);
-    let half = CAPTURE_MEMORY / 2;
     let fleet = [
         member(9000, (0..16).collect()),
         member(9000, (0..16).collect()),
     ];
-    for (available, tier) in [
-        (CAPTURE_MEMORY, 512),
-        (half + wide, 512),
-        (half + wide - 1, 256),
-        (half + narrow, 256),
-    ] {
-        let plans = select(&fleet, available).unwrap();
-        for (info, plan) in fleet.iter().zip(plans) {
-            for &id in &info.queues {
-                let c = plan.queue(id);
-                assert_eq!((c.rx_frames, c.ring_size as usize), (tier, tier));
-                assert_eq!(
-                    (c.control_frames, c.bulk_frames),
-                    if id < 4 { (32, 224) } else { (0, 0) }
-                );
+    for mib in [256u64, 384, 2048, 4096] {
+        let Ok(limit) = usize::try_from(mib << 20) else {
+            continue;
+        };
+        let half = limit / 2;
+        let cutoff = half + (64 << 20);
+        assert_eq!(queue_sizing(1500, 8, limit, cutoff - 1).0.rx_frames, 256);
+        assert_eq!(queue_sizing(1500, 8, limit, cutoff).0.rx_frames, 512);
+        for (available, tier) in [
+            (limit, 512),
+            (half + wide, 512),
+            (half + wide - 1, 256),
+            (half + narrow, 256),
+        ] {
+            let plans = select(&fleet, limit, available).unwrap();
+            for (info, plan) in fleet.iter().zip(plans) {
+                for &id in &info.queues {
+                    let c = plan.queue(id);
+                    assert_eq!((c.rx_frames, c.ring_size as usize), (tier, tier));
+                    assert_eq!(
+                        (c.control_frames, c.bulk_frames),
+                        if id < 4 { (32, 224) } else { (0, 0) }
+                    );
+                }
             }
         }
+        assert_eq!(
+            select(&fleet, limit, half + narrow - 1)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::OutOfMemory
+        );
     }
-    assert_eq!(
-        select(&fleet, half + narrow - 1).err().unwrap().kind(),
-        io::ErrorKind::OutOfMemory
-    );
     for short in [1, 2, 4] {
         let fleet = [
             member(1500, (0..4).collect()),
             member(9000, (0..short).collect()),
         ];
-        let plans = select(&fleet, CAPTURE_MEMORY).unwrap();
+        let plans = select(&fleet, CAPTURE_MEMORY, CAPTURE_MEMORY).unwrap();
         for (info, plan) in fleet.iter().zip(&plans) {
             for &id in &info.queues {
                 assert!(
@@ -364,7 +405,7 @@ fn fleet_jumbo_tier_and_tx_ids_match_worker_split() {
     }
     for ids in [(0..8).collect(), vec![5, 1, 7, 0, 3, 6, 2, 4]] {
         let fleet = [member(1500, ids)];
-        let plans = select(&fleet, CAPTURE_MEMORY).unwrap();
+        let plans = select(&fleet, CAPTURE_MEMORY, CAPTURE_MEMORY).unwrap();
         for worker in 0..4 {
             let mut group = fleet[0]
                 .queues

@@ -1,4 +1,9 @@
-//! Immutable process-wide descriptor partitioning for the control plane.
+//! Immutable process-wide descriptor and memory budgets for the control plane.
+
+use std::{
+    io::Read,
+    path::{Component, Path, PathBuf},
+};
 
 use crate::control::dns_control::MAX_UDP_CLIENT_QUERIES;
 use crate::control::udp_endpoint::{MAX_ENDPOINTS, MAX_REPLY_SOCKETS_PER_ENDPOINT};
@@ -23,7 +28,115 @@ const ELASTIC_NON_TCP_RESERVE_DIVISOR: usize = 2;
 // The netstack's own default limit when RAM is unknown; otherwise 1/8 of RAM within bounds.
 const WIREGUARD_MEMORY_DEFAULT: u64 = 256 << 20;
 const WIREGUARD_MEMORY_MIN: u64 = 64 << 20;
-const WIREGUARD_MEMORY_MAX: u64 = 4 << 30;
+const MAX_MEMORY_SHARE: u64 = 4 << 30;
+pub(crate) const CAPTURE_MEMORY: usize = 384 << 20;
+
+pub(crate) fn bounded_read(path: impl AsRef<Path>, limit: usize) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take((limit + 1) as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > limit {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+pub(crate) fn unsigned(value: &str) -> Option<u64> {
+    let value = value.trim();
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+pub(crate) fn mount_path(value: &str) -> Option<PathBuf> {
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut source = value.as_bytes().iter().copied();
+    while let Some(byte) = source.next() {
+        bytes.push(if byte == b'\\' {
+            match [source.next()?, source.next()?, source.next()?] {
+                [b'0', b'4', b'0'] => b' ',
+                [b'0', b'1', b'1'] => b'\t',
+                [b'0', b'1', b'2'] => b'\n',
+                [b'1', b'3', b'4'] => b'\\',
+                _ => return None,
+            }
+        } else {
+            byte
+        });
+    }
+    let path = PathBuf::from(String::from_utf8(bytes).ok()?);
+    safe_absolute(&path).then_some(path)
+}
+
+fn safe_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+}
+
+/// Returns the process directory and its visible cgroup2 mount point, inclusive.
+pub(crate) fn cgroup_directory(membership: &str, mountinfo: &str) -> Option<(PathBuf, PathBuf)> {
+    let mut memberships = membership
+        .lines()
+        .filter_map(|line| line.strip_prefix("0::"));
+    let member = Path::new(memberships.next()?);
+    if memberships.next().is_some() || !safe_absolute(member) {
+        return None;
+    }
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (left, right) = line.split_once(" - ")?;
+            if right.split_whitespace().next()? != "cgroup2" {
+                return None;
+            }
+            let mut fields = left.split_whitespace();
+            let root = mount_path(fields.nth(3)?)?;
+            let mount = mount_path(fields.next()?)?;
+            let relative = member.strip_prefix(&root).ok()?;
+            Some((root.components().count(), (mount.join(relative), mount)))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, path)| path)
+}
+
+pub(crate) fn process_cgroup(proc_self: &Path) -> Option<(PathBuf, PathBuf)> {
+    cgroup_directory(
+        &bounded_read(proc_self.join("cgroup"), 64 * 1024)?,
+        &bounded_read(proc_self.join("mountinfo"), 256 * 1024)?,
+    )
+}
+
+/// Distinguish a readable unlimited cgroup (`Some(None)`) from unavailable telemetry.
+pub(crate) fn cgroup_limit(directory: &Path) -> Option<Option<u64>> {
+    match bounded_read(directory.join("memory.max"), 128)?.trim() {
+        "max" => Some(None),
+        value => unsigned(value).map(Some),
+    }
+}
+
+pub(crate) fn effective_memory(proc_root: &Path) -> Option<(u64, &'static str)> {
+    let host = bounded_read(proc_root.join("meminfo"), 64 * 1024).and_then(|info| {
+        let total = info
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))?;
+        unsigned(total.trim().strip_suffix("kB")?)?.checked_mul(1024)
+    });
+    if cfg!(target_os = "linux")
+        && let Some((leaf, mount)) = process_cgroup(&proc_root.join("self"))
+        && let Some(limit) = leaf
+            .ancestors()
+            .take_while(|dir| dir.starts_with(&mount))
+            .filter_map(|dir| cgroup_limit(dir).flatten())
+            .min()
+        && host.is_none_or(|bytes| limit < bytes)
+    {
+        return Some((limit, "cgroup"));
+    }
+    host.map(|bytes| (bytes, "host"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResourceBudget {
@@ -39,6 +152,8 @@ pub(crate) struct ResourceBudget {
     pub dns_udp_queries: usize,
     /// Bytes every WireGuard tunnel's netstack may hold together (see `honk_outbound`).
     pub wireguard_memory: u64,
+    pub capture_memory: usize,
+    pub memory_source: &'static str,
 }
 
 impl ResourceBudget {
@@ -93,11 +208,13 @@ impl ResourceBudget {
             dns_sockets,
             dns_udp_queries: MAX_UDP_CLIENT_QUERIES,
             wireguard_memory: WIREGUARD_MEMORY_DEFAULT,
+            capture_memory: CAPTURE_MEMORY,
+            memory_source: "default",
         }
     }
 
     /// Caps UDP endpoints and DNS clients independently at a quarter of RAM each.
-    pub(crate) fn with_memory(mut self, total_bytes: u64) -> Self {
+    pub(crate) fn with_memory(mut self, total_bytes: u64, source: &'static str) -> Self {
         let cap = total_bytes / 4 / UDP_ENDPOINT_MEMORY_BYTES;
         self.udp_endpoints = self
             .udp_endpoints
@@ -107,7 +224,11 @@ impl ResourceBudget {
         self.dns_udp_queries = self
             .dns_udp_queries
             .min(usize::try_from(dns_cap).unwrap_or(usize::MAX));
-        self.wireguard_memory = (total_bytes / 8).clamp(WIREGUARD_MEMORY_MIN, WIREGUARD_MEMORY_MAX);
+        self.wireguard_memory = (total_bytes / 8).clamp(WIREGUARD_MEMORY_MIN, MAX_MEMORY_SHARE);
+        let target = (total_bytes / 8).clamp(CAPTURE_MEMORY as u64, MAX_MEMORY_SHARE);
+        let ceiling = (total_bytes / 2).max(64 << 20).min(total_bytes);
+        self.capture_memory = usize::try_from(target.min(ceiling)).unwrap_or(usize::MAX);
+        self.memory_source = source;
         self
     }
 
@@ -163,6 +284,99 @@ impl ResourceBudget {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn effective_memory_uses_the_tighter_readable_limit() -> std::io::Result<()> {
+        use std::fs;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let mount = root.join("cgroup mount");
+        let group = mount.join("parent/group");
+        let host = root.join("meminfo");
+        let limit = group.join("memory.max");
+        fs::create_dir(root.join("self"))?;
+        fs::create_dir_all(&group)?;
+        assert_eq!(effective_memory(root), None);
+        fs::write(&host, "MemTotal:  8388608 kB\n")?;
+        assert_eq!(effective_memory(root), Some((8 << 30, "host")));
+        fs::write(root.join("self/cgroup"), "0::/slice/parent/group\n")?;
+        fs::write(
+            root.join("self/mountinfo"),
+            format!(
+                "1 0 0:1 /slice {} rw - cgroup2 cgroup rw\n",
+                mount
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\134")
+                    .replace(' ', "\\040")
+            ),
+        )?;
+        assert_eq!(effective_memory(root), Some((8 << 30, "host")));
+        for value in ["max\n", "-1", "garbage", "17179869184"] {
+            fs::write(&limit, value)?;
+            assert_eq!(effective_memory(root), Some((8 << 30, "host")));
+        }
+        fs::write(&limit, "536870912\n")?;
+        let (bytes, source) = effective_memory(root).unwrap();
+        assert_eq!((bytes, source), (512 << 20, "cgroup"));
+        let budget = ResourceBudget::for_nofile(MAX_EFFECTIVE_NOFILE).with_memory(bytes, source);
+        assert_eq!(budget.capture_memory, 256 << 20);
+        assert_eq!(budget.wireguard_memory, 64 << 20);
+        assert_eq!((budget.udp_endpoints, budget.dns_udp_queries), (2048, 512));
+        let parent = mount.join("parent/memory.max");
+        fs::write(root.join("memory.max"), "1")?;
+        fs::write(mount.join("memory.max"), "max")?;
+        fs::write(&parent, "536870912")?;
+        for (leaf, expected) in [("max", 512), ("1073741824", 512), ("268435456", 256)] {
+            fs::write(&limit, leaf)?;
+            assert_eq!(effective_memory(root), Some((expected << 20, "cgroup")));
+        }
+        fs::write(&limit, "max")?;
+        fs::write(&parent, "max")?;
+        assert_eq!(effective_memory(root), Some((8 << 30, "host")));
+        fs::write(mount.join("memory.max"), "536870912")?;
+        assert_eq!(effective_memory(root), Some((bytes, source)));
+        fs::remove_file(&host)?;
+        assert_eq!(effective_memory(root), Some((bytes, source)));
+        fs::write(mount.join("memory.max"), "max")?;
+        assert_eq!(effective_memory(root), None);
+        fs::write(&limit, "536870912")?;
+        assert_eq!(effective_memory(root), Some((bytes, source)));
+        Ok(())
+    }
+
+    #[test]
+    fn capture_memory_scales_with_effective_memory() {
+        let base = ResourceBudget::for_nofile(MAX_EFFECTIVE_NOFILE);
+        assert_eq!(
+            (base.capture_memory, base.memory_source),
+            (384 << 20, "default")
+        );
+        for (mib, capture) in [
+            (0, 0u64),
+            (32, 32),
+            (96, 64),
+            (256, 128),
+            (512, 256),
+            (768, 384),
+            (1024, 384),
+            (2048, 384),
+            (3072, 384),
+            (4096, 512),
+            (8192, 1024),
+            (16384, 2048),
+            (32768, 4096),
+            (65536, 4096),
+        ] {
+            let budget = base.with_memory(mib << 20, "host");
+            assert_eq!(
+                budget.capture_memory,
+                usize::try_from(capture << 20).unwrap_or(usize::MAX),
+                "{mib} MiB"
+            );
+        }
+    }
+
     #[test]
     fn partitions_never_exceed_effective_limit() {
         for nofile in [
@@ -199,15 +413,17 @@ mod tests {
             (2 * GIB, 8_192),
             (16 * GIB, MAX_ENDPOINTS),
         ] {
-            let budget = unbounded.with_memory(memory);
+            let budget = unbounded.with_memory(memory, "host");
             assert_eq!(budget.udp_endpoints, endpoints);
             assert_eq!(budget.udp_slow_path, endpoints.min(MAX_UDP_SLOW_PATH));
         }
         let fd_bound = ResourceBudget::for_nofile(4_096);
-        let capped = fd_bound.with_memory(16 * GIB);
+        let capped = fd_bound.with_memory(16 * GIB, "host");
         assert_eq!(
             ResourceBudget {
                 wireguard_memory: fd_bound.wireguard_memory,
+                capture_memory: fd_bound.capture_memory,
+                memory_source: fd_bound.memory_source,
                 ..capped
             },
             fd_bound
@@ -229,7 +445,10 @@ mod tests {
             (8192 * MIB, 1024 * MIB),
             (1 << 40, 4096 * MIB),
         ] {
-            assert_eq!(unbounded.with_memory(memory).wireguard_memory, share);
+            assert_eq!(
+                unbounded.with_memory(memory, "host").wireguard_memory,
+                share
+            );
         }
     }
 
@@ -244,7 +463,7 @@ mod tests {
             (16384 * MIB, 1536),
         ] {
             for nofile in [64, 1024, MAX_EFFECTIVE_NOFILE] {
-                let budget = ResourceBudget::for_nofile(nofile).with_memory(memory);
+                let budget = ResourceBudget::for_nofile(nofile).with_memory(memory, "host");
                 assert_eq!(budget.dns_udp_queries, clients);
                 assert!(budget.dns_udp_queries < 2048);
                 assert!(budget.dns_udp_queries as u64 * DNS_UDP_QUERY_MEMORY_BYTES <= memory / 4);

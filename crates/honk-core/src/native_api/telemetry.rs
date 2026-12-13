@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     io::Read,
-    path::{Component, Path, PathBuf},
+    path::Path,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -21,6 +21,7 @@ use super::{
     ApiError, ErrorCode, NativeState, error, invalid_query, parse_query, timestamp,
     types::{RequestId, TrafficSummary},
 };
+use crate::control::resource_budget::{bounded_read, cgroup_limit, process_cgroup, unsigned};
 
 pub(super) const TRAFFIC_RETENTION: Duration = Duration::from_secs(3600);
 pub(super) const MEMORY_RETENTION: Duration = Duration::from_secs(600);
@@ -404,81 +405,10 @@ impl MemoryReading {
     }
 }
 
-fn bounded_read(path: impl AsRef<Path>, limit: usize) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take((limit + 1) as u64).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > limit {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
-
-fn unsigned(value: &str) -> Option<u64> {
-    let value = value.trim();
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok()
-}
-
 fn rss(status: &str) -> Option<u64> {
     status.lines().find_map(|line| {
         unsigned(line.strip_prefix("VmRSS:")?.trim().strip_suffix(" kB")?)?.checked_mul(1024)
     })
-}
-
-fn mount_path(value: &str) -> Option<PathBuf> {
-    let mut bytes = Vec::with_capacity(value.len());
-    let mut source = value.as_bytes().iter().copied();
-    while let Some(byte) = source.next() {
-        bytes.push(if byte == b'\\' {
-            match [source.next()?, source.next()?, source.next()?] {
-                [b'0', b'4', b'0'] => b' ',
-                [b'0', b'1', b'1'] => b'\t',
-                [b'0', b'1', b'2'] => b'\n',
-                [b'1', b'3', b'4'] => b'\\',
-                _ => return None,
-            }
-        } else {
-            byte
-        });
-    }
-    use std::os::unix::ffi::OsStringExt;
-    let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-    safe_absolute(&path).then_some(path)
-}
-
-fn safe_absolute(path: &Path) -> bool {
-    path.is_absolute()
-        && path
-            .components()
-            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
-}
-
-fn cgroup_directory(membership: &str, mountinfo: &str) -> Option<PathBuf> {
-    let mut memberships = membership
-        .lines()
-        .filter_map(|line| line.strip_prefix("0::"));
-    let member = Path::new(memberships.next()?);
-    if memberships.next().is_some() || !safe_absolute(member) {
-        return None;
-    }
-    mountinfo
-        .lines()
-        .filter_map(|line| {
-            let (left, right) = line.split_once(" - ")?;
-            if right.split_whitespace().next()? != "cgroup2" {
-                return None;
-            }
-            let mut fields = left.split_whitespace();
-            let root = mount_path(fields.nth(3)?)?;
-            let mount = mount_path(fields.next()?)?;
-            let relative = member.strip_prefix(&root).ok()?;
-            Some((root.components().count(), mount.join(relative)))
-        })
-        .max_by_key(|(depth, _)| *depth)
-        .map(|(_, path)| path)
 }
 
 fn cgroup_events(contents: &str) -> [Option<u64>; 3] {
@@ -577,35 +507,26 @@ fn read_memory_sync(proc_self: &Path) -> MemoryReading {
     let rss = bounded_read(proc_self.join("status"), 64 * 1024)
         .as_deref()
         .and_then(rss);
-    let membership = bounded_read(proc_self.join("cgroup"), 64 * 1024);
-    let mounts = bounded_read(proc_self.join("mountinfo"), 256 * 1024);
     let mut reading = MemoryReading {
         rss,
         cgroup: None,
         ebpf: ebpf_bytes(proc_self).map(|bytes| (bytes, SystemTime::now())),
     };
-    let Some(directory) = membership
-        .as_deref()
-        .zip(mounts.as_deref())
-        .and_then(|(membership, mounts)| cgroup_directory(membership, mounts))
-    else {
+    let Some((directory, _)) = process_cgroup(proc_self) else {
         return reading;
     };
     let current = bounded_read(directory.join("memory.current"), 128);
-    let limit = bounded_read(directory.join("memory.max"), 128);
+    let limit = cgroup_limit(&directory);
     let events = bounded_read(directory.join("memory.events"), 16 * 1024);
     let scope = cgroup_scope(&directory);
     let current = current.as_deref().and_then(unsigned);
-    let limit_value = limit.as_deref().and_then(unsigned);
-    let limit_readable =
-        limit_value.is_some() || limit.as_deref().is_some_and(|value| value.trim() == "max");
     let events = events.as_deref().map(cgroup_events).unwrap_or([None; 3]);
-    if current.is_some() || limit_readable || events.iter().any(Option::is_some) {
+    if current.is_some() || limit.is_some() || events.iter().any(Option::is_some) {
         reading.cgroup = Some(CgroupReading {
             scope,
             current,
-            limit: limit_value,
-            limit_readable,
+            limit: limit.flatten(),
+            limit_readable: limit.is_some(),
             events,
         });
     }

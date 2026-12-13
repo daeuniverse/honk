@@ -218,10 +218,10 @@ anyfrom reply socket，以及进程级外来池里的一份；每个 endpoint �
 socket。一个 TCP 流按 accepted/outbound socket，加上两组各含两个 FD 的 splice
 pipe 记账。更小的限制用同样的饱和分区；VLESS carrier 算出来是零时就保持零。
 
-启动时还会把 UDP endpoint 限制在 `MemTotal` 的四分之一以内，每个 endpoint 按 64 KiB
+启动时还会把 UDP endpoint 限制在有效内存（`MemTotal` 与当前进程所在可见 cgroup v2 挂载边界内各层有限 `memory.max` 中的较小值）的四分之一以内，每个 endpoint 按 64 KiB
 算：2 GiB 主机是 8,192，8 GiB 及以上到 32,768 的硬上限。实测一个 Shadowsocks 共
 享 source 约占 35 KiB，每多一个目的地约 11 KiB，所以这份预算给每流状态更多的
-transport 留了余量。不读 cgroup 的内存限制。
+transport 留了余量。同一份有效内存输入也驱动 `dns_udp_queries`、`wireguard_memory` 与 XDP/TUN capture 内存预算（有效内存的 `1/8`、常规区间 `384 MiB..4 GiB`，紧 cgroup 下不超过其一半，无法读取时回退 `384 MiB`）。
 
 进程 VLESS-carrier 的 semaphore 由 traffic generation 和 DNS runtime fork 共享。
 carrier 在 actual I/O 的 provisional、active、draining 和 idle 状态下一直持有

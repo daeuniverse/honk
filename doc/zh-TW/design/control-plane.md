@@ -200,10 +200,10 @@ anyfrom reply socket，以及行程級外來池裡的一份；每個 endpoint �
 socket。一個 TCP 流會記入 accepted/outbound socket，加上兩對各含兩個 FD 的 splice
 pipe。更小的限制用同樣的飽和分割；VLESS carrier 算出來是零時就保持零。
 
-啟動時還會把 UDP endpoint 限制在 `MemTotal` 的四分之一以內，每個 endpoint 按 64 KiB
+啟動時還會把 UDP endpoint 限制在有效記憶體（`MemTotal` 與目前行程所在可見 cgroup v2 掛載邊界內各層有限 `memory.max` 中的較小值）的四分之一以內，每個 endpoint 按 64 KiB
 算：2 GiB 主機是 8,192，8 GiB 及以上到 32,768 的硬上限。實測一個 Shadowsocks 共
 享 source 約佔 35 KiB，每多一個目的地約 11 KiB，所以這份預算給每流狀態更多的
-transport 留了餘量。不讀 cgroup 的記憶體限制。
+transport 留了餘量。同一份有效記憶體輸入也驅動 `dns_udp_queries`、`wireguard_memory` 與 XDP/TUN capture 記憶體預算（有效記憶體的 `1/8`、常規區間 `384 MiB..4 GiB`，緊 cgroup 下不超過其一半，無法讀取時回退 `384 MiB`）。
 
 行程 VLESS-carrier 的 semaphore 由 traffic generation 和 DNS runtime fork 共享。
 carrier 在 actual I/O 的 provisional、active、draining 和 idle 狀態下一直持有

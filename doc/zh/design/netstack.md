@@ -203,9 +203,9 @@ Capture 退役以 `PacketEndpoints::retains` 为准，包括控制器 DNS 查询
 
 plain TUN scope 仍用于队列和输出缓冲区布局。单队列 HostFacts 保留独立的执行域，不另设 DNS 表。
 
-`control::netstack::capture_scope(mtu, realms, bulk_frames, &budget)` 与 `CAPTURE_MEMORY` 让 XDP 或 TUN 的 scope 和设备/runtime 存储共用一个 384 MiB capture 预算。准入 `R` 个 realm 时，每个 Stack 的 limit 为 `192 MiB / R`，flow/slot 上限为 `min(4096 / R, 1024)`；每个 scope 保留 32 个 control frame 和 256 个 waiter。bulk 容量由调用方选择。默认 CPU backing 在分配前按每 scope `(32 + bulk_frames) * mtu.max(1280)` 字节计费：bulk 128 对应 160 个 frame，bulk 256 对应 288 个 frame。内部 `capture_scope_with_output` 可以选择单独计费的输出容量和能力，不改变逻辑 MTU。metadata 和 Stack 存储仍在同一共享预算内计费。两个 helper 都选择 `Mode::Transparent { exclude: Default::default() }`；Direct 的 **Endpoint 执行 profile** 不等于 WireGuard 的 `Mode::Endpoint`。原手工嵌入及 WireGuard 默认值不变，进展 floor 也不是 accepted-flow 总承诺。
+`control::netstack::capture_scope(mtu, realms, bulk_frames, &budget)` 与 `ControlPlane::capture_budget` 让 XDP 或 TUN 的 scope 和设备/runtime 存储共用一个 capture 内存预算。有效内存未知时回退 `CAPTURE_MEMORY`（`384 MiB`）；否则启动按 `(effective / 8).clamp(384 MiB, 4 GiB)` 并受 `min(effective, max(64 MiB, effective / 2))` 约束确定根预算，其中 `effective` 取 `/proc/meminfo` `MemTotal` 与进程所在可见 cgroup v2 挂载边界内各层有限 `memory.max` 的较小值。准入 `R` 个 realm 时，每个 Stack 的 limit 为 `root_limit / 2 / R`；在 `384 MiB` 以内 flow/slot 上限保持 `min(4096 / R, 1024)`、waiter 至多 `256`，超过 `384 MiB` 后总槽位按每 `256 KiB` 增 1 至最多 `16,384`（单域上限 `max(1024, total / 4)` 至多 `4,096`，waiter `max(total / 16, slots / 4)` 至多 `1,024`）。默认 scope 保留 32 个 control frame，bulk 容量由调用方选择。默认 CPU backing 在分配前按每 scope `(32 + bulk_frames) * mtu.max(1280)` 字节计费：bulk 128 对应 160 个 frame，bulk 256 对应 288 个 frame。内部 `capture_scope_with_output` 可以选择单独计费的输出容量和能力，不改变逻辑 MTU。metadata 和 Stack 存储仍在同一共享预算内计费。两个 helper 都选择 `Mode::Transparent { exclude: Default::default() }`；Direct 的 **Endpoint 执行 profile** 不等于 WireGuard 的 `Mode::Endpoint`。原手工嵌入及 WireGuard 默认值不变，进展 floor 也不是 accepted-flow 总承诺。
 
-Packet UDP 池最多准入 1,024 个端点，同时受配置资源上限和内存约束。静态预算取捕获上限的十六分之一与剩余预算的四分之一中的较小值，包含哈希表扩容峰值和任务注册表；连一个槽也付不起则启动失败。池内活跃端点、任务与接收缓冲另受捕获上限四分之一的总约束（384 MiB 对应 96 MiB），闲置额度不预扣。已排队的负载（8 MiB）和 Packet 入口仍有独立上限；TCP 上限不是可与满额 UDP 同时兑现的保底。
+Packet UDP 池按配置资源上限与静态 map 额度 `min(capture_limit / 16, remaining / 4)` 确定容量：在默认 `24 MiB` 额度（`<= 384 MiB` 根预算）以内保持 1,024 上限，超过 `24 MiB` 按 `static_bytes_for` 放大至 `MAX_ENDPOINTS`（`32,768`）；连一个槽也付不起则启动失败。计费包含哈希表扩容峰值和任务注册表（两张主 DashMap 初始容量为 0，任务注册表预留有界元数据）。池内活跃端点、任务与接收缓冲另受捕获上限四分之一的总约束（384 MiB 对应 96 MiB，2 GiB 对应 512 MiB，4 GiB 对应 1 GiB），闲置额度不预扣。已排队的负载（8 MiB）和 Packet 入口仍有独立上限；TCP 上限不是可与满额 UDP 同时兑现的保底。
 
 XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢出且不超过 4096 字节时，TX 可用单帧（Ethernet 加最多两层 VLAN 标签）。这不代表 RX 也一定是单帧；仍须校验分散聚集（SG）能力和实际绑定。
 
@@ -224,11 +224,11 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 较大的单帧档要求单成员、单逻辑 realm 的网关，1–8 个队列，显式或由 Auto 选中 ZeroCopy，且为协议栈留出一半预算后每队列仍有至少 8 MiB。扣除 Host、辅助接口和物理 scope 的预留后，honk 在首次映射 UMEM 前为全部成员统一定容。若剩余非协议栈预算能支付全部队列，所有巨帧成员一起选宽档；否则一起选窄档，仍不足则拒绝启动。计费包括按页对齐的 UMEM、实际环映射及各队列的所有权记录。运行期间不切换档位，也不改变网卡硬件环。
 
-优化后的 Port 与 scope 预留更大，因此在 384 MiB 预算下，大量所选 queue/realm 的启动余量会降低。成功映射的 UMEM 会持续计费直到进程退出，即使后续启动步骤失败也不归还，并继续占用原有进程级 512 MiB retained-UMEM 上限。在同一进程中重启 capture 不会回收它。
+优化后的 Port 与 scope 预留更大，因此在当前捕获预算（默认 384 MiB，大内存主机按有效内存放大至最高 4 GiB）下，大量所选 queue/realm 的启动余量会降低。成功映射的 UMEM 会持续计费直到进程退出，即使后续启动步骤失败也不归还，并继续占用原有进程级 512 MiB retained-UMEM 上限。在同一进程中重启 capture 不会回收它。
 
-每个`datapath.xdp.lan` 中的辅助裸 IP 接口 从同一 384 MiB 预算独立预留 4 MiB，等待设备时也保留。其 Stack 有 16 个 TCP 槽（包括保留的 TIME_WAIT）、512 KiB TCP 池、2 个 control 和 6 个 bulk CPU 帧，以及 32 个等待者。完整 TUN 接收记录与待写输出数组也在该份额内。设备 map、link 与程序各代另计入共享根预算。这些是容量界限，不是吞吐或内核 RSS 的实测值。
+每个 `datapath.xdp.lan` 中的辅助裸 IP 接口从同一捕获预算独立预留 `(root_limit / 96).clamp(4 MiB, 32 MiB)` 份额，等待设备时也保留。根预算 `<= 384 MiB` 时仍为 4 MiB、16 个 TCP 槽（包括保留的 TIME_WAIT）、512 KiB TCP 池、2 个 control 和 6 个 bulk CPU 帧，以及 32 个等待者；超过 `384 MiB` 时按比例放宽至最高 32 MiB、256 个 TCP 槽、8 MiB TCP 池、同步放大的帧数与 512 个等待者（`resume_auxiliary` 按同一派生上限重建）。完整 TUN 接收记录与待写输出数组也在该份额内。设备 map、link 与程序各代另计入共享根预算。这些是容量界限，不是吞吐或内核 RSS 的实测值。
 
-单队列 TUN 预留 128 个 bulk 帧，使用配置的逻辑 MTU（默认 1500）和一个 plain realm。启用 HostFacts 时另设独立 Host realm。每个 scope 的 160 个 CPU 帧各计费 65,535 字节（共 10,485,600 字节）。2–8 个队列共用一个非物理 realm，各自驱动 Stack 分片，每队列预留 64 个 bulk 帧（总计 `64 * queues`）。半开 TCP、待处理 UDP 和 ICMP 限额在 realm 内共享。每个任务的 RX buffer 与有界 FIFO 均向同一个 384 MiB 捕获预算预先计费。FIFO 槽按最大 IP 记录加元数据计费。MSS/PMTU 和普通 UDP MTU 保持原值。
+单队列 TUN 预留 128 个 bulk 帧，使用配置的逻辑 MTU（默认 1500）和一个 plain realm。启用 HostFacts 时另设独立 Host realm。每个 scope 的 160 个 CPU 帧各计费 65,535 字节（共 10,485,600 字节）。2–8 个队列共用一个非物理 realm，各自驱动 Stack 分片，每队列预留 64 个 bulk 帧（总计 `64 * queues`）。半开 TCP、待处理 UDP 和 ICMP 限额在 realm 内共享。每个任务的 RX buffer 与有界 FIFO 均向同一个捕获预算预先计费。FIFO 槽按最大 IP 记录加元数据计费。MSS/PMTU 和普通 UDP MTU 保持原值。
 
 未启用 HostFacts 时，TUN 可从共享捕获预算为每个队列分配一个 Direct TCP reactor，容量等于该队列配置的 TCP 槽数。嗅探缓冲区为空且无需上报路由流量时，内建 Direct 和上述单跳 SOCKS5 均可交给队列。注册被拒时，共享中继继续使用同一 socket，不重新发送 CONNECT。预算不足以覆盖全部队列时，整个设备使用共享中继。启用 HostFacts 时，两个 scope 都使用共享中继。
 
@@ -242,9 +242,9 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 每个 scope/class 每轮最多处理 32 次发送或维护。完整记录写成功才提交协议状态。EAGAIN 保留待发报文并重新注册可写唤醒，EINTR 在本轮预算内重试。短写或零写立即终止该设备。就绪和 joined close 期间服务所有 driver。DNS 事实独立于执行域共享。Socket HostFacts 保留原始来源有效期与所有权；plain 不提供进程权威。Direct 新建 dial，不保留原 socket operation 或 pre-NAT/TTL 行为。
 
-每个 [Host 出口](./datapath.md#host-来源托管) 使用与辅助 LAN 相同的 4 MiB 私有 TUN/Stack 份额，不创建 Copy Port。元数据、设备对象、程序以及重载时两代并存的开销计入同一 384 MiB 根预算。两张 socket storage 的动态元素由内核按活动 socket 分配；它们及未来外部创建的 cgroup 的增量不属于 honk 的内存硬上限。流的 PID 和规范化进程名来自其精确 Endpoint 归属记录，不是最近一个发送者或 TUN HostFacts 收据。
+每个 [Host 出口](./datapath.md#host-来源托管) 使用与辅助 LAN 相同的 `(root_limit / 96).clamp(4 MiB, 32 MiB)` 私有 TUN/Stack 份额，不创建 Copy Port。元数据、设备对象、程序以及重载时两代并存的开销计入同一捕获根预算。两张 socket storage 的动态元素由内核按活动 socket 分配；它们及未来外部创建的 cgroup 的增量不属于 honk 的内存硬上限。流的 PID 和规范化进程名来自其精确 Endpoint 归属记录，不是最近一个发送者或 TUN HostFacts 收据。
 
-每个 Host 接口在重绑期间保留独立的 FIFO 预算。捕获池的十六分之一（384 MiB 时为 24 MiB）按已配置的 Host 接口数均分，用来确定各私有 TUN 队列和读环的容量。实际只预留选中槽数及其元数据开销，不占满整份预算。每个队列最多容纳 32 个包；根预算不足时告警并降低槽数，连两个槽位都无法分配则拒绝启动。`Host egress active` 日志中的 `fifo_slots` 给出实际槽数。接口原有的 4 MiB 份额仍供包缓冲、协议栈重建和运行期流量使用。
+每个 Host 接口在重绑期间保留独立的 FIFO 预算。捕获池的十六分之一（384 MiB 时为 24 MiB）按已配置的 Host 接口数均分，用来确定各私有 TUN 队列和读环的容量。实际只预留选中槽数及其元数据开销，不占满整份预算。每个队列最多容纳 32 个包；根预算不足时告警并降低槽数，连两个槽位都无法分配则拒绝启动。`Host egress active` 日志中的 `fifo_slots` 给出实际槽数。接口原有的辅助份额仍供包缓冲、协议栈重建和运行期流量使用。
 
 `PacketScope::receive_with_source` 在既有输出互斥锁内调用 source callback；callback
 不得重入该 scope 或阻塞 I/O。设备可先安装当前包的 reverse L2 关联，再让输出

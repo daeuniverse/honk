@@ -8,7 +8,7 @@ use super::{
 };
 use crate::control::{
     ControlPlane,
-    netstack::{CAPTURE_MEMORY, OutputLease, PacketDriver, capture_scope_with_output},
+    netstack::{OutputLease, PacketDriver, capture_scope_with_output},
     packet_endpoint::{PacketEndpointOwner, PacketEndpoints},
 };
 use anyhow::{Context as _, ensure};
@@ -397,7 +397,7 @@ pub(crate) async fn run(
     pname_support: crate::ebpf::PnameSupportCell,
 ) -> (Option<ControlPlane>, anyhow::Result<()>) {
     let backend = plane.policy_backend_handle();
-    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let budget = plane.capture_budget("tun");
     let (plane, result) = run_owned(
         plane,
         pin_root,

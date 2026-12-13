@@ -35,6 +35,46 @@ fn static_price_is_the_exact_root_debit_and_zero_is_not_admission() {
     assert!(PoolMemory::static_bytes_for(usize::MAX).is_none());
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn large_capture_udp_is_price_limited_and_starts_without_map_entries() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_CAPTURE_POOL_IDLE_CHILD",
+        "control::udp_endpoint::budget::tests::large_capture_udp_is_price_limited_and_starts_without_map_entries",
+    ) {
+        return;
+    }
+    let mut previous = 1024;
+    for gib in [2, 4] {
+        let root = MemoryBudget::new(gib << 30);
+        let allowance = root.limit() / 16;
+        let n = PoolMemory::capacity_for_budget(allowance);
+        let price = PoolMemory::static_bytes_for(n).unwrap();
+        assert!(n > previous && price <= allowance);
+        assert!(PoolMemory::static_bytes_for(n + 1).unwrap() > allowance);
+        previous = n;
+        let region = Region::new(&INSTRUMENTED_SYSTEM);
+        let pool = UdpEndpointPool::with_packet_reply_factory(
+            n,
+            Arc::new(SystemUdpReplySocketFactory),
+            Arc::clone(&root),
+        )
+        .unwrap();
+        let stats = region.change();
+        let idle = stats.bytes_allocated - stats.bytes_deallocated;
+        assert_eq!(pool.endpoints.capacity(), 0);
+        assert_eq!(pool.sources.capacity(), 0);
+        assert_eq!(pool.removal_dirty.lock().capacity(), 0);
+        let live = pool.live_cap.as_ref().unwrap();
+        assert_eq!((live.used(), live.limit()), (0, root.limit() / 4));
+        assert_eq!(root.used(), price);
+        assert!(idle < price / 16);
+        println!("UDP_IDLE root_gib={gib} capacity={n} price={price} heap={idle}");
+        drop(pool);
+        assert_eq!(root.used(), 0);
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
 #[test]
 fn shard_peak_covers_replacements_and_unconsumed_vacancies() {

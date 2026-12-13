@@ -86,7 +86,13 @@ impl PoolMemory {
     }
 
     pub(in crate::control) fn capacity_for_budget(bytes: usize) -> usize {
-        let (mut low, mut high) = (0usize, 1024usize);
+        // Keep the original admission ceiling through the default map allowance.
+        let mut high = if bytes <= crate::control::resource_budget::CAPTURE_MEMORY / 16 {
+            1024
+        } else {
+            MAX_ENDPOINTS
+        };
+        let mut low = 0;
         while low < high {
             let mid = (low + high).div_ceil(2);
             if Self::static_bytes_for(mid).is_some_and(|price| price <= bytes) {

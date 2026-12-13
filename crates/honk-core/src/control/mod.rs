@@ -43,7 +43,7 @@ mod race;
 pub(crate) mod reload;
 #[cfg(test)]
 pub(crate) mod reload_tests;
-mod resource_budget;
+pub(crate) mod resource_budget;
 #[cfg(target_os = "linux")]
 pub use poll_budget::{PollBudgetBinding, PollBudgetPublisher, ProcessPollBudget};
 mod runtime;
@@ -524,6 +524,21 @@ impl ControlPlane {
         {
             false
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn capture_budget(&self, backend: &'static str) -> Arc<honk_netstack::MemoryBudget> {
+        let limit = self.resource_budget.capture_memory;
+        tracing::info!(
+            backend,
+            capture_memory = limit,
+            memory_source = self.resource_budget.memory_source,
+            stack_half_bytes = limit / 2,
+            udp_live_cap_bytes = limit / 4,
+            udp_endpoint_ceiling = self.packet_udp_capacity(limit, limit),
+            "Capture memory budget"
+        );
+        honk_netstack::MemoryBudget::new(limit)
     }
 
     pub(crate) fn packet_udp_capacity(&self, limit_bytes: usize, remaining_bytes: usize) -> usize {

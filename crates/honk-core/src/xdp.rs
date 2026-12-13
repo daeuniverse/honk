@@ -37,13 +37,12 @@ use polling::{AdaptivePoll, ContextDigest};
 use worker::epoll::TurnBudget;
 
 #[cfg(test)]
-use crate::control::netstack::{capture_realm, capture_scope};
+use crate::control::netstack::{CAPTURE_MEMORY, capture_realm, capture_scope};
 use crate::control::{
     ControlPlane,
     netstack::{
-        CAPTURE_MEMORY, CAPTURE_WIDE_BULK_FRAMES, DirectRelayFence, MaterializedOutput,
-        OutputLease, OutputOwner, PacketDriver, PacketRealm, PacketScope,
-        capture_realm_for_workers,
+        CAPTURE_WIDE_BULK_FRAMES, DirectRelayFence, MaterializedOutput, OutputLease, OutputOwner,
+        PacketDriver, PacketRealm, PacketScope, capture_realm_for_workers,
     },
     packet_endpoint::{PacketEndpointOwner, PacketEndpoints, PacketReceive},
 };

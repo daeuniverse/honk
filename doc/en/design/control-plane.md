@@ -206,11 +206,13 @@ eight reply sockets per endpoint of capacity. One TCP flow budgets the accepted
 and outbound sockets plus two two-FD splice pipes. Smaller limits use the same
 saturating partition; a zero VLESS-carrier result stays zero.
 
-Startup also caps UDP endpoints at a quarter of `MemTotal`, budgeting 64 KiB per
+Startup also caps UDP endpoints at a quarter of effective memory (`min(MemTotal, visible cgroup v2 memory.max)` from the process leaf up to its matched cgroup2 mount point), budgeting 64 KiB per
 endpoint: 8,192 at 2 GiB and the 32,768 hard cap from 8 GiB. A Shadowsocks shared
 source measured about 35 KiB and each further destination about 11 KiB, so the
-budget leaves room for transports with more per-flow state. A cgroup memory
-limit is not consulted.
+budget leaves room for transports with more per-flow state. The same effective
+memory input also drives `dns_udp_queries`, `wireguard_memory`, and the XDP/TUN
+capture memory budget (`1/8` of effective memory within `384 MiB..4 GiB`, bounded
+by half of tight cgroup limits; `384 MiB` when memory is unreadable).
 
 The process VLESS-carrier semaphore is shared by traffic generations and DNS
 runtime forks. A carrier holds its permit during actual I/O through provisional,

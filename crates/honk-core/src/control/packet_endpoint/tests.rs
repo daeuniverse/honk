@@ -445,6 +445,23 @@ async fn dropped_join_waiter_keeps_supervisor_until_exported_output_returns() {
 #[tokio::test]
 async fn xdp_and_packet_udp_admit_their_funded_endpoint_limits() {
     let (mut plane, _health) = local_plane().await;
+    #[cfg(target_pointer_width = "64")]
+    for gib in [2, 4] {
+        use crate::control::{ResourceBudget, udp_endpoint::budget::PoolMemory};
+        plane.resource_budget =
+            ResourceBudget::for_nofile(usize::MAX).with_memory(gib << 33, "host");
+        let limit = plane.capture_budget("xdp").limit();
+        assert_eq!(limit, (gib as usize) << 30);
+        for remaining in [limit, limit / 8] {
+            let price = (limit / 16).min(remaining / 4);
+            let n = plane.packet_udp_capacity(limit, remaining);
+            assert!(n > 1024);
+            assert!(PoolMemory::static_bytes_for(n).unwrap() <= price);
+            assert!(PoolMemory::static_bytes_for(n + 1).unwrap() > price);
+            plane.resource_budget.udp_endpoints = n - 1;
+            assert_eq!(plane.packet_udp_capacity(limit, remaining), n - 1);
+        }
+    }
     plane.resource_budget.udp_endpoints = 2048;
     assert_eq!(plane.packet_udp_capacity(384 << 20, 224 << 20), 1024);
     assert_eq!(plane.packet_udp_capacity(384 << 20, 0), 0);

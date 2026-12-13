@@ -32,7 +32,7 @@ pub(crate) fn validate_config(config: &Config) -> anyhow::Result<()> {
 
 #[cold]
 pub(super) fn device_sizing(mtu: u32) -> (PortConfig, usize) {
-    queue_sizing(mtu, 0, 0)
+    queue_sizing(mtu, 0, 0, 0)
 }
 
 fn single_frame(mtu: u32) -> bool {
@@ -43,6 +43,7 @@ fn single_frame(mtu: u32) -> bool {
 pub(super) fn queue_sizing(
     mtu: u32,
     eligible_queues: usize,
+    budget_limit: usize,
     remaining: usize,
 ) -> (PortConfig, usize) {
     const RX_TIER: usize = 512;
@@ -52,7 +53,7 @@ pub(super) fn queue_sizing(
     let (rx_frames, bulk_frames, ring_size, scope_bulk_frames) = if !single_frame(mtu) {
         (256, 224, 256, 128)
     } else if (1..=8).contains(&eligible_queues)
-        && remaining.saturating_sub(CAPTURE_MEMORY / 2)
+        && remaining.saturating_sub(budget_limit / 2)
             >= eligible_queues * 2 * (RX_TIER + 32 + 480) * FRAME_SIZE
     {
         (RX_TIER, 480, 1024, CAPTURE_WIDE_BULK_FRAMES)
@@ -109,6 +110,7 @@ pub(super) fn fleet_ports<'a>(
     workers: u8,
     requested: Option<BindMode>,
     single_gateway: bool,
+    budget_limit: usize,
     remaining: usize,
     geometry: &honk_xsk::PortBudget,
 ) -> io::Result<Vec<MemberPorts>> {
@@ -132,7 +134,7 @@ pub(super) fn fleet_ports<'a>(
                     ..narrow
                 }
             } else if single_gateway && mode == BindMode::ZeroCopy {
-                queue_sizing(info.mtu, info.queues.len(), remaining).0
+                queue_sizing(info.mtu, info.queues.len(), budget_limit, remaining).0
             } else {
                 narrow
             };
@@ -146,7 +148,7 @@ pub(super) fn fleet_ports<'a>(
         })
         .collect::<io::Result<Vec<_>>>()?;
     let available = if jumbo {
-        remaining.saturating_sub(CAPTURE_MEMORY / 2)
+        remaining.saturating_sub(budget_limit / 2)
     } else {
         remaining
     };
@@ -389,7 +391,7 @@ pub(super) async fn prepare(
     {
         record(reason, "namespace", details);
     }
-    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let budget = plane.capture_budget("xdp");
     let dns_projection = datapath.effective_dns_projection();
     let zones = if gateway_enabled {
         match ZoneAdmission::read(&budget, dns_projection) {
@@ -876,6 +878,7 @@ pub(super) async fn prepare(
             datapath.effective_workers(),
             requested_mode,
             single_gateway,
+            budget.limit(),
             remaining,
             &geometry,
         )?;
@@ -1067,6 +1070,7 @@ fn auto_only_widens_the_budgeted_single_gateway_when_zerocopy_is_selected() {
             1,
             mode,
             single,
+            CAPTURE_MEMORY,
             budget,
             &crate::xdp::tests::port_geometry(),
         )
@@ -1125,7 +1129,7 @@ mod tests {
                 )
                 .unwrap()
         };
-        let wide = queue_sizing(info.mtu, 8, remaining).0;
+        let wide = queue_sizing(info.mtu, 8, CAPTURE_MEMORY, remaining).0;
         assert_eq!(wide.rx_frames, 512);
         assert!(!fits(wide));
         assert!(fits(device_sizing(info.mtu).0));
@@ -1135,6 +1139,7 @@ mod tests {
                 1,
                 Some(BindMode::ZeroCopy),
                 true,
+                CAPTURE_MEMORY,
                 bytes,
                 &geometry,
             )

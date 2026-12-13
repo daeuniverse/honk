@@ -127,12 +127,7 @@ impl PacketScope {
 }
 
 #[cfg(packet_datapath)]
-const LIMITS: RuntimeLimits = RuntimeLimits {
-    max_slots: 16,
-    control_frames: 2,
-    bulk_frames: 6,
-    max_waiters: 32,
-};
+const BASE_GRANT: usize = 4 << 20;
 
 #[cfg(packet_datapath)]
 pub(super) fn config(mtu: u32, budget: &Arc<MemoryBudget>) -> io::Result<Config> {
@@ -144,8 +139,13 @@ pub(super) fn config(mtu: u32, budget: &Arc<MemoryBudget>) -> io::Result<Config>
     cfg.mode = Mode::Transparent {
         exclude: Default::default(),
     };
-    cfg.max_flows = LIMITS.max_slots as u32;
-    cfg.memory_limit = 512 << 10;
+    // Price additional slots from the same immutable child grant on every rebind.
+    let extra = budget
+        .limit()
+        .saturating_sub(BASE_GRANT)
+        .div_ceil(112 << 10);
+    cfg.max_flows = 16 + extra.min(240) as u32;
+    cfg.memory_limit = cfg.max_flows as usize * (32 << 10);
     cfg.fragment_limits.max_entries = 8;
     cfg.fragment_limits.max_bytes = 256 << 10;
     cfg.shared_budget = Some(Arc::clone(budget));
@@ -157,7 +157,17 @@ pub(crate) fn auxiliary_scope(
     mtu: u32,
     root: &Arc<MemoryBudget>,
 ) -> anyhow::Result<(PacketScope, PacketOwner)> {
-    let budget = root.child(4 << 20).ok_or_else(capacity)?;
+    // Twelve full grants together use at most an eighth above the default budget.
+    let grant = (root.limit() / 96).clamp(BASE_GRANT, 32 << 20);
+    let budget = root.child(grant).ok_or_else(capacity)?;
+    let cfg = config(mtu, &budget)?;
+    let slots = cfg.max_flows as usize;
+    let limits = RuntimeLimits {
+        max_slots: slots,
+        control_frames: 2 + (slots - 16) / 32,
+        bulk_frames: 6 + (slots - 16) / 8,
+        max_waiters: slots * 2,
+    };
     let memory = budget
         .reserve(size_of::<Auxiliary>() + 2 * size_of::<usize>())
         .ok_or_else(capacity)?;
@@ -172,9 +182,9 @@ pub(crate) fn auxiliary_scope(
     });
     let scope = ScopeId::allocate().ok_or_else(|| invalid("scope identities exhausted"))?;
     Ok(PacketScope::new_partition(
-        config(mtu, &budget)?,
+        cfg,
         budget,
-        LIMITS,
+        limits,
         Instant::now(),
         crate::tun::pump::TX_CAPS,
         crate::tun::pump::MAX_IP_BYTES,
@@ -324,7 +334,7 @@ impl PacketDriver {
             None => Stack::new_accounted(
                 config(mtu, &shared.budget)?,
                 Instant::now(),
-                LIMITS.max_slots,
+                shared.device.configured_slots,
             )
             .map_err(io::Error::other)?,
         };

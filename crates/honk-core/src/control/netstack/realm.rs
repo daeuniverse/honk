@@ -399,11 +399,13 @@ pub(crate) fn capture_tun_realm(
 
 #[cfg(packet_datapath)]
 pub(super) fn flow_limits(bytes: usize, realms: usize) -> (usize, usize) {
-    let bytes_per_slot = CAPTURE_MEMORY / 2 / 4096;
-    let slots = (bytes / 2 / realms / bytes_per_slot).min((4096 / realms).min(1024));
-    let waiters = (bytes.min(CAPTURE_MEMORY) / (CAPTURE_MEMORY / 256))
-        .max(slots / 4)
-        .min(256);
+    // Preserve the original small-device density. Beyond it, grow the prepaid
+    // tables more slowly, up to 4096 slots per realm and 16384 across realms.
+    let base = bytes.min(CAPTURE_MEMORY) / (CAPTURE_MEMORY / 4096);
+    let extra = bytes.saturating_sub(CAPTURE_MEMORY) / (256 << 10);
+    let total = (base + extra).min(16_384);
+    let slots = (total / realms).min((total / 4).max(1024));
+    let waiters = (total / 16).max(slots / 4);
     (slots, waiters)
 }
 
