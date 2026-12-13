@@ -520,13 +520,17 @@ emulation profile process-wide. It configures:
 - ALPS for h2 using the historical `0x4469` codepoint; the reviewed
   [uTLS Chrome_133 profile](https://github.com/refraction-networking/utls/blob/aa6edf4b11af/u_parrots.go)
   uses `0x44cd`; and
-- ECH GREASE when no real ECHConfigList is available.
+- ECH GREASE when no supported configuration is selected, including an unknown-version-only list.
 
 Other `utls_imitate` names warn and use this profile. `tls_implementation = "tls"`
 keeps the ordinary BoringSSL ClientHello. Neither setting promises complete
 browser identity.
 
 ### ECH and certificate pins
+
+TCP and QUIC share a structural check of the list and each known entry before BoringSSL selects a configuration. Unknown versions are skipped by length.
+QUIC loads explicit material before preparing TLS and discovers keys only after validating the effective server name. IP literals never trigger discovery.
+Offline validation captures only files the active handshake uses. An inline list masks the file; REALITY grants no file access.
 
 A node can provide a static ECHConfigList inline or by file. Invalid explicit
 configuration fails registry construction. A server-side `ECH_REJECTED` is
@@ -537,6 +541,8 @@ connect time through the bootstrap path. Positive results follow a bounded
 record TTL, and negative results cache for five minutes. Discovery is
 best-effort and fail-open: a lookup failure means no real ECH for that
 connection, while Chrome mode can still send ECH GREASE.
+
+Malformed lists from HTTPS records are cached as misses for 300 seconds. Socket protection refusals propagate instead of falling back.
 
 `pinSHA256` (`tls_pin_sha256`) compares the SHA-256 digest of the leaf certificate and replaces
 both PKI chain validation and hostname validation. An invalid pin fails closed.
@@ -1018,6 +1024,9 @@ authentication. It must not advertise `SETTINGS_H3_DATAGRAM`; doing so starts a
 competing quic-go datagram reader that deterministically consumes the first Hysteria2 UDP datagram.
 
 Hysteria2 follows sing-quic's lazy TCP setup. Dial returns after opening the bi stream. The first write merges the request and payload, and the first read validates and strips the response, saving one RTT.
+
+The per-filter cipher precomputes complete password blocks. Each send clears the reused output; each receive checks the hop port before restoring the nominal peer.
+UDP framing borrows the cached destination or writes the host and port suffix directly into each fragment. Numeric addresses need only 64 bytes of scratch space.
 
 `salamander.rs` implements self-contained Salamander obfuscation: it prefixes
 each wire datagram with an 8-byte random salt and XORs the payload with repeated

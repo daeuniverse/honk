@@ -296,6 +296,16 @@ fn structured_node_failure_retains_its_semantic_field() {
     for (node, setting) in [
         (value, "nodes[1].flow"),
         (alias_conflict, "nodes[1].tuic_uuid"),
+        (
+            serde_json::json!({"name":"hy","protocol":"hysteria2","address":"test:443","port":443,
+            "quic_disable_mtu_discovery":true,"hy2_disable_mtu_discovery":false}),
+            "nodes[1].quic_disable_mtu_discovery",
+        ),
+        (
+            serde_json::json!({"name":"hy","protocol":"hysteria2","address":"test:443","port":443,
+            "quic_disable_mtu_discovery":"PRIVATE_INVALID"}),
+            "nodes[1].quic_disable_mtu_discovery",
+        ),
         (invalid_transport, "nodes[1].transport"),
         (invalid_headers, "nodes[1].ws_headers"),
         (conflicting_headers, "nodes[1].ws_headers"),

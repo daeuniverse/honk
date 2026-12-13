@@ -63,6 +63,8 @@ pub(crate) mod xdp;
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    pub(crate) const VALID_ECH_CONFIG_B64: &str =
+        "AD7+DQA6AQAgACBCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQgAEAAEAAUALZXhhbXBsZS5jb20AAA==";
     #[global_allocator]
     static GLOBAL: &stats_alloc::StatsAlloc<std::alloc::System> = &stats_alloc::INSTRUMENTED_SYSTEM;
 

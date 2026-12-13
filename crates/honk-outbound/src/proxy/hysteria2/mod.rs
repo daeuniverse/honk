@@ -631,7 +631,7 @@ impl Hysteria2Handler {
                 keep_alive: Some(KEEP_ALIVE_INTERVAL),
                 stream_window: hy2.init_stream_recv_window.unwrap_or(8 << 20),
                 conn_window: hy2.init_conn_recv_window.unwrap_or(8 << 20),
-                disable_pmtud: hy2.disable_mtu_discovery == Some(true),
+                disable_pmtud: hy2.quic.disable_mtu_discovery,
                 max_udp_payload_size: hy2.quic.mtu,
                 obfuscated: obfs.is_some(),
                 port_hopping: hop.is_some(),

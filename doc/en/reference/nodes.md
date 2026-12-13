@@ -53,7 +53,8 @@ Flat structured input requires `name`, `protocol`, `address` and `port`, even wh
 | `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | Hysteria2 brutal sender and receiver bandwidth hints. |
 | `hy2_port_hopping` / `hy2_hop_interval` | string? / u64? | `null` | Hysteria2 `mport` port list and `mhop` hop seconds. See [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval). |
 | `hy2_init_stream_recv_window` / `hy2_init_conn_recv_window` | u64? | `null` | Hysteria2 QUIC receive windows. See [`hy2_init_stream_recv_window` / `hy2_init_conn_recv_window`](#hy2_init_stream_recv_window--hy2_init_conn_recv_window). |
-| `hy2_disable_mtu_discovery` | bool? | `null` | Hysteria2 `disablePathMTUDiscovery`. |
+| `hy2_disable_mtu_discovery` | bool? | `null` | Hysteria2 compatibility alias for `quic_disable_mtu_discovery`. |
+| `quic_disable_mtu_discovery` | bool | `false` | Stop sending path MTU probes for Hysteria2, TUIC and Juicity. |
 | `quic_mtu` | u16? | `null` | QUIC UDP payload size from `mtu`. See [`quic_mtu`](#quic_mtu). |
 | `tls_pin_sha256` | string? | `null` | Leaf-certificate SHA-256 pin from `pinSHA256` or `pin_sha256`. See [`tls_pin_sha256`](#tls_pin_sha256). |
 | `tuic_uuid` / `tuic_password` | string? | `null` | TUIC credentials; flat aliases must agree with `username` / `password`. |
@@ -150,6 +151,14 @@ In a share link, a malformed or out-of-range value is ignored rather than reject
 ### `quic_mtu`
 
 Without `mtu`, a direct QUIC socket starts sending at 1252 bytes and advertises a receive limit of 65527 bytes (65519 with Hysteria2 Salamander). An explicit `mtu` (1200–65527) caps both the initial send size and the advertised receive size; Salamander caps both at 65519 to leave room for its eight-byte salt. Path MTU discovery can limit actual sends. Over a packet carrier, both directions use the smaller of the configured budget (1252 if omitted) and the carrier limit, less any filter overhead. A carrier that cannot fit a 1200-byte QUIC Initial is rejected.
+
+`quic_disable_mtu_discovery` affects probes only. It changes neither the receive limit nor GSO eligibility.
+Hysteria2 accepts both flat keys if they agree and writes both when true. False omits the new key; the old key stays `null` in JSON/YAML and absent in TOML.
+TUIC and Juicity ignore the old key with a warning. Other protocols discard both keys, even explicit `false`.
+
+Share links check `disablePathMTUDiscovery`, `disable_mtu_discovery`, then `disable-mtu-discovery`.
+The first spelling present wins; its last occurrence counts. Only `1` or case-insensitive `true` disables discovery. Spaces are significant.
+Export writes `disablePathMTUDiscovery=1` only when discovery is disabled. Changing the switch preserves the node ID but replaces the runtime.
 
 A value above 1252 enables GSO on regular sockets, excluding the Hysteria2 obfuscation and hopping socket. `HONK_QUIC_GSO=0` disables GSO. A GSO `EMSGSIZE` switches the connection to unsegmented sends.
 
@@ -632,7 +641,7 @@ node {
 | Juicity | `uuid:password` userinfo | Generic `username` / `password`; handler fallback for `juicity_uuid` / `juicity_password` |
 | Juicity | protocol defaults | ALPN `h3`, BBR, and 8 MiB / 8 MiB initial receive windows that the shared adaptive flow control can grow |
 | Juicity | UDP | One QUIC bi stream per client source carries every destination; replies return the real remote peer, subject to the server's own UDP socket and egress policy |
-| Both | `mtu`, `sni`, insecure aliases, pin, ECH | Shared QUIC/TLS parameters |
+| Both | `mtu`, `disablePathMTUDiscovery`, `sni`, insecure aliases, pin, ECH | Shared QUIC/TLS parameters |
 
 ```dae
 node {
@@ -857,7 +866,15 @@ Per-node ECH controls are:
 
 `ech_config` and the `ech_config_path` file hold Base64 text, standard or URL-safe, padding optional; the file is not binary ECHConfigList data. A read or decode failure rejects the node instead of falling back to discovery.
 
-A static config offers real ECH, and ECH rejection fails the handshake closed. Discovery is best-effort and fail-open. If no ECHConfigList is found, the handshake continues without real ECH, and `utls` still emits ECH GREASE. Discovery uses the bootstrap resolver or the first system nameserver and caches results by domain. The same controls apply to QUIC protocols.
+The list must be structurally valid, with at most 87,384 Base64 characters and 65,537 decoded bytes. Only surrounding ASCII whitespace is ignored. Do not mix alphabets.
+
+- `ech_config` takes precedence over `echconfig`, then `ech`. Empty explicit lists and combinations with `ech=0` or `ech=false` are invalid.
+- `ech=<base64>` also supplies a static list. Empty `ech`, `0` and `false` turn discovery off. Resolver URLs are unsupported.
+- A literal `+` and `%2B` both mean `+` in those three values. `%20` is a space. Other query values keep form decoding.
+
+Plaintext streams cannot enable ECH. QUIC and AnyTLS use TLS even when the flat `tls` flag is false. REALITY ignores external ECH files but inline syntax is still checked.
+A rejected real ECH handshake fails without a plaintext retry. When no supported configuration is selected, `utls` sends ECH GREASE.
+Discovery uses the bootstrap resolver or the first system nameserver. IP literals skip discovery. Malformed answers count as misses for five minutes; a socket protection refusal still fails the dial.
 
 ## Proxy chains
 

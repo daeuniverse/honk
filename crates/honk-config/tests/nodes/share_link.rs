@@ -1191,11 +1191,14 @@ fn test_hysteria2_embedded_hop_ports() {
 fn test_ech_query_params() {
     // ech_config=<base64url ECHConfigList> enables ECH and carries the config.
     let node = Node::from_share_link(
-        "hysteria2://pass@example.com:443/?sni=example.com&ech_config=QUJDMTIz",
+        "hysteria2://pass@example.com:443/?sni=example.com&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA",
     )
     .unwrap();
     assert!(node.tls().unwrap().ech_enabled);
-    assert_eq!(node.tls().unwrap().ech_config.as_deref(), Some("QUJDMTIz"));
+    assert_eq!(
+        node.tls().unwrap().ech_config.as_deref(),
+        Some("ABb-DQASAQAgAAKquwAEAAEAASABYQAA")
+    );
 
     // Bare ech=1 toggles ECH without keys.
     let node = Node::from_share_link(
@@ -2661,9 +2664,9 @@ fn share_links_round_trip_all_ten_protocols_and_reject_lossy_fields() {
         format!("ss://{}@ss.example:1234/?plugin-opts=standalone%3Bopt", b64("aes-256-gcm:k")),
         "socks5://[2001:db8::2]:1080".into(), "socks5://%25%3A%40@node.example:1080".into(),
         "socks5://:p%3A%40%25@node.example:1080".into(), "socks5://u%20%25%3A:p%40%25%3A@node.example:1080".into(),
-        format!("trojan://p%40%3A@[2001:db8::3]:443?security=reality&pbk={reality}&sid=ab01&spx=%2Fhome&type=ws&host=front.example&path=%2Fq%3Fx%3D%2525&sni=t.example&allowInsecure=1&pinSHA256=t-pin&ech_config=t-ech"),
+        format!("trojan://p%40%3A@[2001:db8::3]:443?security=reality&pbk={reality}&sid=ab01&spx=%2Fhome&type=ws&host=front.example&path=%2Fq%3Fx%3D%2525&sni=t.example&allowInsecure=1&pinSHA256=t-pin&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA"),
         "trojan://p@node.example:443?type=grpc&serviceName=grpc%2Fs&ech=1".into(),
-        format!("vmess://{pinned}?tls=1&scy=aes-128-gcm&type=grpc&serviceName=a%2Fb&sni=v.example&allowInsecure=1&pinSHA256=vm-pin&ech_config=vm-ech"),
+        format!("vmess://{pinned}?tls=1&scy=aes-128-gcm&type=grpc&serviceName=a%2Fb&sni=v.example&allowInsecure=1&pinSHA256=vm-pin&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA"),
         format!("vless://{UUID_A}@v.example:443?security=reality&pbk={reality}&sid=01&spx=%2Fx&flow=xtls-rprx-vision&encryption={encryption}&type=ws&path=%2Fvision&host=front.example&udp=0"),
         format!("vless://{UUID_A}@v.example:80?security=none&packetEncoding=none"),
         format!("vless://{UUID_A}@v.example:443?packetEncoding=uot-v2&type=grpc&serviceName=svc"),
@@ -2673,9 +2676,9 @@ fn share_links_round_trip_all_ten_protocols_and_reject_lossy_fields() {
         "hy2://:p%3A%25%3Aq@[2001:db8::4]:443?mport=443,5000-5004&mhop=22&obfs=salamander&obfs-password=ob%26fs&upmbps=17&downmbps=19&initStreamReceiveWindow=300001&initConnReceiveWindow=800002&disablePathMTUDiscovery=0&mtu=1400&sni=h.example&insecure=1&pinSHA256=h-pin&ech=1".into(),
         "hy2://user:p%3Aq%3Ar@hy.example:443?disablePathMTUDiscovery=1".into(),
         "hy2://user%3A@hy.example:443".into(),
-        format!("tuic://{UUID_A}:a%3Ab%25@[2001:db8::5]:443?congestion_control=bbr&alpn=h3,hq&initStreamReceiveWindow=300001&initConnReceiveWindow=800002&mtu=1300&sni=t.example&allow_insecure=1&pinSHA256=t-pin&ech_config=t-ech"),
+        format!("tuic://{UUID_A}:a%3Ab%25@[2001:db8::5]:443?congestion_control=bbr&alpn=h3,hq&initStreamReceiveWindow=300001&initConnReceiveWindow=800002&mtu=1300&sni=t.example&allow_insecure=1&pinSHA256=t-pin&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA"),
         format!("juicity://{UUID_A}:j%3A%25%40@ju.example:443?mtu=1420&sni=j.example&allow_insecure=1&pinSHA256=j-pin&ech=1"),
-        "anytls://p%3A%25%40@a.example:443?idle_session_check_interval=11s&idle_session_timeout=120s&min_idle_session=2&sni=a.example&insecure=1&pinSHA256=a-pin&ech_config=a-ech".into(),
+        "anytls://p%3A%25%40@a.example:443?idle_session_check_interval=11s&idle_session_timeout=120s&min_idle_session=2&sni=a.example&insecure=1&pinSHA256=a-pin&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA".into(),
         format!("wireguard://{encoded_key}@[2001:db8::7]:51820?publickey={public}&presharedkey={preshared}&address=10.0.0.4,fd00::4&allowedips=192.0.2.0/24,2001:db8::/32&reserved=1,2,255&mtu=1450&keepalive=21&udp=0"),
     ];
     for link in &links {
@@ -2815,4 +2818,123 @@ fn share_links_round_trip_all_ten_protocols_and_reject_lossy_fields() {
             node.derive_id()
         );
     }
+}
+
+#[test]
+fn quic_pmtud_uri_and_flat_roundtrip_keep_identity() {
+    for auth in [
+        "hy2://p".into(),
+        format!("tuic://{UUID_A}:p"),
+        format!("juicity://{UUID_A}:p"),
+    ] {
+        let parse = |params: &str| {
+            Node::from_share_link(&format!("{auth}@example.org:443?mtu=1400&{params}#node"))
+                .unwrap()
+        };
+        let base = parse("");
+        for (query, disabled) in [
+            ("disable-mtu-discovery=TrUe", true),
+            ("disable_mtu_discovery=1", true),
+            ("disablePathMTUDiscovery=1&disable_mtu_discovery=0", true),
+            ("disable_mtu_discovery=&disable-mtu-discovery=true", false),
+            ("disablePathMTUDiscovery=1&disablePathMTUDiscovery=0", false),
+            ("disablePathMTUDiscovery=%20true", false),
+            ("disablePathMTUDiscovery=yes", false),
+        ] {
+            let node = parse(query);
+            assert_eq!(
+                node.outbound.quic().unwrap().disable_mtu_discovery,
+                disabled
+            );
+            assert_eq!(node.id, base.id);
+            assert_eq!(node.semantic_eq(&base), !disabled);
+            let uri = node.to_share_link().unwrap();
+            assert_eq!(uri.contains("disablePathMTUDiscovery=1"), disabled);
+            let round = Node::from_share_link(&uri).unwrap();
+            assert_eq!(round.outbound, node.outbound);
+            assert_eq!(round.id, base.id);
+        }
+        for node in [base, parse("disablePathMTUDiscovery=1")] {
+            let on = node.outbound.quic().unwrap().disable_mtu_discovery;
+            let mut json = serde_json::to_value(&node).unwrap();
+            let yaml = serde_yaml::to_string(&node).unwrap();
+            let toml = toml::to_string(&node).unwrap();
+            let legacy = on && node.hysteria2().is_some();
+            assert_eq!(json.get("quic_disable_mtu_discovery").is_some(), on);
+            assert_eq!(
+                json["hy2_disable_mtu_discovery"].as_bool(),
+                legacy.then_some(true)
+            );
+            assert_eq!(toml.contains("hy2_disable_mtu_discovery"), legacy);
+            assert_eq!(yaml.contains("quic_disable_mtu_discovery"), on);
+            for decoded in [
+                serde_json::from_value::<Node>(json.clone()).unwrap(),
+                serde_yaml::from_str(&yaml).unwrap(),
+                toml::from_str(&toml).unwrap(),
+            ] {
+                assert_eq!(decoded.outbound, node.outbound);
+                assert_eq!(decoded.derive_id(), node.id);
+            }
+            if legacy {
+                json.as_object_mut()
+                    .unwrap()
+                    .remove("quic_disable_mtu_discovery");
+                assert_eq!(
+                    serde_json::from_value::<Node>(json).unwrap().outbound,
+                    node.outbound
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ech_query_bytes_precedence_and_rejections() {
+    const STATIC: &str = "ABb+DQASAQAgAAKquwAEAAEAASABYQAA";
+    let parse = |query: &str| {
+        Node::from_share_link(&format!("trojan://a+b@origin.test:443?remark=a+b&{query}"))
+    };
+    for param in [
+        format!("ech={STATIC}"),
+        format!("echconfig=%20{STATIC}%20"),
+        format!(
+            "ech_config={}&echconfig=bad&ech=1",
+            STATIC.replace('+', "%2B")
+        ),
+        format!("%65ch={STATIC}"),
+        format!("ech=bad&ech={STATIC}"),
+    ] {
+        let node = parse(&param).unwrap();
+        assert_eq!(node.name, "a b");
+        assert_eq!(node.trojan().unwrap().password.as_deref(), Some("a+b"));
+        assert_eq!(node.tls().unwrap().ech_config.as_deref(), Some(STATIC));
+        assert!(node.to_share_link().unwrap().contains("ABb%2B"));
+    }
+    for bad in [
+        "ech_config=",
+        "echconfig=%20",
+        "ech=%FF",
+        "ech=AA==",
+        "ech=bad%20data",
+        "ech=https://example.org",
+        "ech=ABb%20DQASAQAgAAKquwAEAAEAASABYQAA",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    for disabled in ["0", "FaLse"] {
+        assert!(parse(&format!("ech_config={STATIC}&ech={disabled}")).is_err());
+        assert!(
+            !parse(&format!("ech={disabled}"))
+                .unwrap()
+                .tls()
+                .unwrap()
+                .ech_enabled
+        );
+    }
+    assert!(
+        Node::from_share_link(&format!(
+            "vless://{UUID_A}@example.org:443?security=none&ech=1"
+        ))
+        .is_err()
+    );
 }

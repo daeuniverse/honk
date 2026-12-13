@@ -12,6 +12,16 @@ fn advertised(cfg: &Arc<QuicClientConfig>, packet_mtu: Option<u16>) -> u64 {
         .unwrap();
     let mut pipe = Pipe::with_client(client, &mut Peer::new());
     pipe.handshake().unwrap();
+    // A path has no discovered MTU until a probe has been acknowledged.
+    if cfg.max_udp_payload_size == 1252 {
+        for _ in 0..100 {
+            pipe.turn();
+        }
+        assert_eq!(
+            pipe.client.stats().sent_pmtud_probes > 0,
+            packet_mtu.is_none() && cfg.discover_pmtu
+        );
+    }
     pipe.server
         .peer_transport_params()
         .unwrap()
@@ -20,24 +30,31 @@ fn advertised(cfg: &Arc<QuicClientConfig>, packet_mtu: Option<u16>) -> u64 {
 
 #[test]
 fn packet_override_restores_direct_advertisement() {
-    let cfg = config(
-        tls("restore-budget", "localhost", skip()),
-        Default::default(),
-    );
-    assert_eq!(advertised(&cfg, Some(1200)), 1200);
-    assert_eq!(
-        advertised(&cfg, None),
-        65_527,
-        "direct RX after packet connect"
-    );
-    let rejected = cfg.with_packet_wire(1201, |_| Err::<(), _>(quiche::Error::InvalidState));
-    assert_eq!(rejected, Err(quiche::Error::InvalidState));
-    assert_eq!(advertised(&cfg, None), 65_527);
-    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        cfg.with_packet_wire(1202, |_| panic!("unwind during connection setup"));
-    }));
-    assert!(unwind.is_err());
-    assert_eq!(advertised(&cfg, None), 65_527);
+    for disable_pmtud in [false, true] {
+        let cfg = config(
+            tls("restore-budget", "localhost", skip()),
+            TransportOptions {
+                disable_pmtud,
+                ..Default::default()
+            },
+        );
+        assert_eq!(cfg.discover_pmtu, !disable_pmtud);
+        assert_eq!(cfg.max_udp_payload_size, 1252);
+        assert_eq!(advertised(&cfg, Some(1200)), 1200);
+        assert_eq!(
+            advertised(&cfg, None),
+            65_527,
+            "direct RX after packet connect"
+        );
+        let rejected = cfg.with_packet_wire(1201, |_| Err::<(), _>(quiche::Error::InvalidState));
+        assert_eq!(rejected, Err(quiche::Error::InvalidState));
+        assert_eq!(advertised(&cfg, None), 65_527);
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cfg.with_packet_wire(1202, |_| panic!("unwind during connection setup"));
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(advertised(&cfg, None), 65_527);
+    }
 }
 
 #[test]
@@ -61,6 +78,19 @@ fn explicit_budget_limits_both_directions_and_salt_fits() {
         );
         assert_eq!(cfg.max_udp_payload_size, send);
         assert_eq!(advertised(&cfg, None), recv);
+        let disabled = config(
+            tls("disable-pmtud", "localhost", skip()),
+            TransportOptions {
+                max_udp_payload_size: mtu,
+                obfuscated,
+                disable_pmtud: true,
+                ..Default::default()
+            },
+        );
+        assert!(!disabled.discover_pmtu);
+        assert_eq!(disabled.gso_enabled, cfg.gso_enabled);
+        assert_eq!(disabled.max_udp_payload_size, send);
+        assert_eq!(advertised(&disabled, None), recv);
         if mtu == Some(1100) {
             let error = cfg
                 .connect(

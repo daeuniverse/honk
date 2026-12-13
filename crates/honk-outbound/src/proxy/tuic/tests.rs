@@ -643,3 +643,21 @@ fn native_frame_allocations_and_wire() {
 
 mod source_udp;
 mod uni_streams;
+
+#[tokio::test]
+async fn pmtud_follows_node_setting() {
+    let addr = start_server(true, TEST_PASSWORD).await;
+    let handler = TuicHandler::new();
+    let timeout = Duration::from_secs(5);
+    for disabled in [false, true] {
+        let mut node = test_node(addr.port(), TEST_PASSWORD);
+        node.outbound.quic_mut().unwrap().disable_mtu_discovery = disabled;
+        let client = handler.build_client(&node, None).await.unwrap();
+        let stream = handler
+            .dial_via_client(client.clone(), addr, None, timeout)
+            .await
+            .unwrap();
+        let (conn, _) = client.connection(timeout).await.unwrap();
+        crate::proxy::tests::assert_pmtud_echo(&conn, stream, disabled).await;
+    }
+}

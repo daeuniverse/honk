@@ -98,8 +98,10 @@ impl QuicUdpPeer {
             outbound: if mode == QuicUdpMode::Hysteria2 {
                 OutboundConfig::Hysteria2(honk_config::node::Hysteria2Config {
                     auth: Some("source-test-password".into()),
-                    disable_mtu_discovery: Some(true),
-                    quic,
+                    quic: honk_config::node::QuicOptions {
+                        disable_mtu_discovery: true,
+                        ..quic
+                    },
                     ..Default::default()
                 })
             } else {

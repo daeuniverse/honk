@@ -30,7 +30,7 @@ async fn hy2_status_confirms_one_complete_wire_datagram_at_the_selected_port() {
             assert_eq!(from, raw.local_addr().unwrap());
             let len = if obfs {
                 assert_eq!(n, 7 + SALAMANDER_SALT_LEN);
-                salamander_open(password, &mut bytes[..n]).unwrap()
+                filter.decode(dst, &mut bytes[..n]).unwrap().1
             } else {
                 n
             };

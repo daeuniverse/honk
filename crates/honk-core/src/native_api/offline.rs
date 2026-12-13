@@ -298,10 +298,7 @@ fn capture_inner(
     .map_err(|cause| dependency_error(source, "dns", cause))?;
     let mut ech_paths = Vec::new();
     for node in &config.nodes {
-        if node
-            .tls()
-            .is_some_and(|tls| tls.enabled || !tls.alpn.is_empty())
-        {
+        if node.uses_tls() {
             honk_outbound::tls::validate_connector_config_with_ech_reader(node, |path| {
                 let reader = DependencyReader::Ech(ech_paths.len(), path.to_owned());
                 ech_paths.push(path.to_owned());
@@ -546,7 +543,10 @@ impl Capture {
                 active
                     .nodes
                     .iter()
-                    .filter_map(|node| node.tls()?.ech_config_path.as_deref()),
+                    .filter(|node| node.uses_tls())
+                    .filter_map(|node| node.tls())
+                    .filter(|tls| tls.ech_config.is_none())
+                    .filter_map(|tls| tls.ech_config_path.as_deref()),
             )
             .chain(std::iter::once(honk_config::dns::SYSTEM_HOSTS_PATH))
             .filter_map(|path| {

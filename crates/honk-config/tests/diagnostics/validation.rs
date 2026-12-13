@@ -360,6 +360,10 @@ mod node_collection_admission {
             (json!({}), vec![]),
             (json!({"packet_encoding": null, "multiplex": null}), vec![]),
             (
+                json!({"hy2_disable_mtu_discovery": false, "quic_disable_mtu_discovery": false}),
+                vec!["hy2_disable_mtu_discovery", "quic_disable_mtu_discovery"],
+            ),
+            (
                 json!({"packet_encoding": "auto", "multiplex": {"protocol": "off"}}),
                 vec![],
             ),

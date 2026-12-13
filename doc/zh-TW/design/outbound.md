@@ -438,13 +438,17 @@ REALITY；REALITY 用自己的握手後檢查替代 PKI。
 - h2 ALPS 使用歷史 `0x4469` codepoint；本次核對的[uTLS Chrome_133
   profile](https://github.com/refraction-networking/utls/blob/aa6edf4b11af/u_parrots.go)
   使用 `0x44cd`；
-- 沒有真實 ECHConfigList 時的 ECH GREASE。
+- 未選出支援的設定時傳送 ECH GREASE，包括清單只有未知版本的情況。
 
 其他 `utls_imitate` 名稱會記錄 warning，並使用這個 profile。
 `tls_implementation = "tls"` 保持普通的 BoringSSL ClientHello。兩者都不承諾完整
 的瀏覽器身分；REALITY 還必須加上 ed25519 signature algorithm。
 
 ### ECH 與證書 pin
+
+TCP 和 QUIC 在 BoringSSL 選擇設定前共用清單和已知項目的結構驗證，依長度略過未知版本。
+QUIC 在準備 TLS 前載入明確指定的設定，驗證有效伺服器名稱後才嘗試探索。IP 位址不觸發探索。
+離線驗證只擷取交握實際使用的檔案。內嵌清單優先於檔案，REALITY 不授權讀取。
 
 節點可以內聯提供靜態 ECHConfigList，也可以透過檔案提供。顯式設定無效時，registry
 建置會失敗。伺服器返回 `ECH_REJECTED` 時 fail-closed；伺服器提供的 retry config
@@ -453,6 +457,8 @@ REALITY；REALITY 用自己的握手後檢查替代 PKI。
 只啟用 ECH discovery 時，connector 會在連線期間透過 bootstrap 路徑查詢 DNS HTTPS
 記錄。正結果採用受限的記錄 TTL，負結果快取五分鐘。discovery 是 best-effort，採用
 fail-open：查詢失敗時，這條連線不使用真實 ECH，Chrome 模式仍可傳送 ECH GREASE。
+
+HTTPS 記錄中的錯誤清單視為查無記錄並快取 300 秒。通訊端保護遭拒時會回報錯誤，不改走其他路徑。
 
 `pinSHA256`，對應 `tls_pin_sha256`，會比較葉證書的 SHA-256 digest，並替代 PKI
 chain 檢查碼主機名稱校驗。無效 pin 一律 fail-closed。TCP TLS 和 QUIC crypto
@@ -827,6 +833,9 @@ Hysteria2 的 HTTP/3 層刻意做得小，而且只在本模組內實作：contr
 則會啟動一個競爭的 quic-go datagram reader，可能把 Hysteria2 的 UDP packet 讀走。
 
 Hysteria2 沿用 sing-quic 的 lazy TCP 建立方式：開啟雙向流後，撥號就返回；首次寫入合併請求和酬載，首次讀取校驗並移除回應，從而省下一次 RTT。
+
+每個過濾器預先計算密碼的完整區塊。傳送時先清空重複使用的輸出緩衝區，接收時先驗證跳躍埠再還原對端埠。
+UDP 封裝借用快取的目標位址，或把網域名稱和連接埠後綴直接寫入各分片。數字位址只需 64 位元組暫存空間。
 
 `salamander.rs` 實作自帶的 Salamander 混淆。它在每個 wire datagram 前面加 8 位元組
 隨機 salt，並用重複的 `BLAKE2b-256(password || salt)` 和 payload 做 XOR。client

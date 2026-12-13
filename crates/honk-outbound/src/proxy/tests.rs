@@ -722,3 +722,28 @@ async fn owned_tcp_refuses_handoff_and_retains_credit_through_io_drop() {
     drop(io);
     assert_eq!(credit.available_permits(), 1);
 }
+
+pub(super) async fn assert_pmtud_echo(
+    conn: &crate::quic::QuicConnection,
+    mut stream: ProxyStream,
+    disabled: bool,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let before = conn.stats().acknowledged;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        stream.stream.write_all(b"ping").await.unwrap();
+        let mut reply = [0; 4];
+        stream.stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping");
+        // An application ACK can arrive before the path probe has been acknowledged.
+        while conn.stats().acknowledged == before || (!disabled && conn.stats().mtu != 1252) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("QUIC echo and ACK progress");
+    assert_eq!(conn.revalidate_pmtu_for_test(), !disabled);
+    if disabled {
+        assert_eq!(conn.stats().sent_pmtud_probes, 0);
+    }
+}

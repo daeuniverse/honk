@@ -65,7 +65,7 @@ impl PreparedTls {
                 ech: crate::tls::load_ech_config_list(node)?,
             },
         )?;
-        if tls.ech_enabled && prepared.session.ech.is_none() {
+        if tls.uses_ech_discovery() {
             prepared.session.ech = crate::tls::discover_ech_config(&prepared.session.name).await?;
         }
         Ok(prepared)
@@ -82,6 +82,9 @@ impl PreparedTls {
             !name.is_empty() && name.len() <= 255 && !name.contains('\0'),
             "invalid QUIC TLS server name"
         );
+        if let Some(list) = &options.ech {
+            honk_config::node::validate_ech_config_list(list).map_err(anyhow::Error::msg)?;
+        }
         let mut builder = SslContextBuilder::new(SslMethod::tls())?;
         builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
         builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
@@ -156,11 +159,10 @@ impl SessionPolicy {
         if self.chrome {
             ssl.set_permute_extensions(true);
             crate::tls::set_chrome_key_shares_ssl_ref(ssl)?;
+            ssl.set_enable_ech_grease(true);
         }
-        match &self.ech {
-            Some(list) => ssl.set_ech_config_list(list)?,
-            None if self.chrome => ssl.set_enable_ech_grease(true),
-            None => (),
+        if let Some(list) = &self.ech {
+            ssl.set_ech_config_list(list)?;
         }
         let Some(key) = &self.ticket_key else {
             return Ok(None);

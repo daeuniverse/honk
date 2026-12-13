@@ -14,9 +14,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod chain_failure;
 
-const TEST_PASSWORD: &str = "hy2-test-password";
+pub(super) const TEST_PASSWORD: &str = "hy2-test-password";
 
-fn test_node(port: u16, password: &str) -> Node {
+pub(super) fn test_node(port: u16, password: &str) -> Node {
     Node {
         name: "hy2-test".to_string(),
         host: "127.0.0.1".to_string(),
@@ -25,8 +25,8 @@ fn test_node(port: u16, password: &str) -> Node {
         outbound: honk_config::node::OutboundConfig::Hysteria2(
             honk_config::node::Hysteria2Config {
                 auth: Some(password.to_string()),
-                disable_mtu_discovery: Some(true),
                 quic: honk_config::node::QuicOptions {
+                    disable_mtu_discovery: true,
                     tls: honk_config::node::TlsOptions {
                         skip_cert_verify: true,
                         ..Default::default()
@@ -118,7 +118,7 @@ fn qpack_test_encode(fields: &[(&str, &str)]) -> Vec<u8> {
 /// TCP 0x401 streams answered OK and echoed, UDP datagrams echoed
 /// verbatim. Responses are encoded with the same QPACK forms (Huffman
 /// included) that quic-go produces.
-async fn start_server(password: &'static str) -> SocketAddr {
+pub(super) async fn start_server(password: &'static str) -> SocketAddr {
     start_server_with_response(password, Duration::ZERO, 0).await
 }
 
@@ -532,52 +532,40 @@ fn test_blake2b256_vectors() {
 }
 
 #[test]
-fn test_salamander_roundtrip() {
-    let password = b"obfs-password";
-    let data = b"hello salamander";
-    let sealed = salamander_seal(password, data);
-    assert_eq!(sealed.len(), data.len() + SALAMANDER_SALT_LEN);
-    let mut buf = sealed.clone();
-    let len = salamander_open(password, &mut buf).unwrap();
-    assert_eq!(&buf[..len], data);
-    // Wrong password must not reproduce the plaintext.
-    let mut bad = sealed;
-    let bad_len = salamander_open(b"other-password", &mut bad).unwrap();
-    assert_ne!(&bad[..bad_len], data);
-    // Malformed (too short) packets are dropped.
-    let mut short = [0u8; SALAMANDER_SALT_LEN];
-    assert_eq!(salamander_open(password, &mut short), None);
-}
-
-#[tokio::test]
-async fn test_salamander_receives_quic_go_initial_size() {
-    let password: Arc<[u8]> = Arc::from(&b"obfs-password"[..]);
-    let mut filter = Hy2PacketFilter::new(Some(password.clone()), None);
-    let peer = "127.0.0.1:443".parse().unwrap();
-    let payload = vec![0x5a; 1280];
-    let mut wire = salamander_seal(&password, &payload);
-    let (from, n) = filter.decode(peer, &mut wire).unwrap();
-    assert_eq!(from, peer);
-    assert_eq!(&wire[..n], payload);
-}
-
-#[test]
-fn test_salamander_receive_compacts_and_bounds_invalid_packets() {
-    let mut filter = Hy2PacketFilter::new(Some(Arc::from(b"test".as_slice())), None);
-    let from = "127.0.0.1:443".parse().unwrap();
-    for mut wire in [vec![0; 8], vec![], salamander_seal(b"test", b"next")] {
-        if wire.len() <= 8 {
-            assert!(filter.decode(from, &mut wire).is_none());
-        } else {
-            assert_eq!(filter.decode(from, &mut wire), Some((from, 4)));
-            assert_eq!(&wire[..4], b"next");
+fn salamander_filter_reuses_wire_and_validates_source_before_open() {
+    let peer: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let mut wire = vec![0x55; 1512];
+    for obfs in [true, false] {
+        let mut filter = Hy2PacketFilter::new(
+            obfs.then(|| Arc::from(&b"test"[..])),
+            Some((vec![8443], Duration::from_secs(60))),
+        );
+        for data in [&[0x5a; 1280][..], b"next", b""] {
+            let to = filter.encode(peer, data, &mut wire).unwrap();
+            assert_eq!(to.port(), 8443);
+            assert_eq!(wire.len(), data.len() + usize::from(filter.overhead()));
+            let mut packet = wire.clone();
+            assert_eq!(filter.decode(peer, &mut packet), None);
+            assert_eq!(packet, wire);
+            if obfs && data.is_empty() {
+                assert_eq!(filter.decode(to, &mut packet), None);
+            } else {
+                assert_eq!(filter.decode(to, &mut packet), Some((peer, data.len())));
+                assert_eq!(&packet[..data.len()], data);
+                if obfs {
+                    let mut wrong = Hy2PacketFilter::new(Some(Arc::from(&b"other"[..])), None);
+                    let mut bad = wire.clone();
+                    wrong.decode(to, &mut bad).unwrap();
+                    assert_ne!(&bad[..data.len()], data);
+                }
+            }
         }
     }
 }
 
 #[test]
 fn test_udp_message_codec_roundtrip() {
-    let pkt = encode_udp_message(0xdead_beef, 42, 0, 1, "8.8.8.8:53", b"payload");
+    let pkt = encode_udp_message(0xdead_beef, 42, 0, 1, ["8.8.8.8:53", ""], b"payload");
     assert_eq!(&pkt[..4], &[0xde, 0xad, 0xbe, 0xef]);
     let msg = decode_udp_message(pkt.into()).unwrap();
     assert_eq!(msg.session_id, 0xdead_beef);
@@ -594,7 +582,7 @@ fn test_udp_message_codec_roundtrip() {
 #[test]
 fn test_fragmentation_and_defrag() {
     let data = vec![0xabu8; 3000];
-    let mut frames = fragment_udp_message(1, 99, "8.8.8.8:53", &data, 1200).unwrap();
+    let mut frames = fragment_udp_message(1, 99, ["8.8.8.8:53", ""], &data, 1200).unwrap();
     let frags = frames.as_mut_slice();
     assert_eq!(frags.len(), 3);
     assert!(frags.iter().all(|f| f.len() <= 1200));
@@ -638,7 +626,8 @@ fn native_frame_allocations_and_wire() {
         for len in [0usize, 8, 9, 23] {
             let payload = &b"abcdefghijklmnopqrstuvwxyz"[..len];
             let mtu = 9 + addr.len() + 8;
-            let encode = || fragment_udp_message(0x01020304, 0xfffe, addr, payload, mtu).unwrap();
+            let encode =
+                || fragment_udp_message(0x01020304, 0xfffe, [addr, ""], payload, mtu).unwrap();
             drop(encode());
             let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
             let mut frames = encode();
@@ -673,14 +662,14 @@ fn native_frame_allocations_and_wire() {
 
 #[test]
 fn test_udp_message_rejects_invalid_fragments() {
-    let mut zero_total = encode_udp_message(1, 2, 0, 1, "x:1", b"payload");
+    let mut zero_total = encode_udp_message(1, 2, 0, 1, ["x:1", ""], b"payload");
     zero_total[7] = 0;
     assert!(decode_udp_message(zero_total.into()).is_none());
 
-    let out_of_range = encode_udp_message(1, 2, 1, 1, "x:1", b"payload");
+    let out_of_range = encode_udp_message(1, 2, 1, 1, ["x:1", ""], b"payload");
     assert!(decode_udp_message(out_of_range.into()).is_none());
 
-    let empty = encode_udp_message(1, 2, 0, 1, "x:1", b"");
+    let empty = encode_udp_message(1, 2, 0, 1, ["x:1", ""], b"");
     assert!(decode_udp_message(empty.into()).is_none());
 }
 
@@ -1222,11 +1211,11 @@ fn e2e_node() -> Option<Node> {
                 init_conn_recv_window: std::env::var("HONK_HY2_CONN_RWND")
                     .ok()
                     .and_then(|v| v.parse().ok()),
-                disable_mtu_discovery: std::env::var("HONK_HY2_DISABLE_PMTUD")
-                    .ok()
-                    .and_then(|v| v.parse::<u8>().ok())
-                    .map(|v| v == 1),
                 quic: honk_config::node::QuicOptions {
+                    disable_mtu_discovery: std::env::var("HONK_HY2_DISABLE_PMTUD")
+                        .ok()
+                        .and_then(|v| v.parse::<u8>().ok())
+                        .is_some_and(|v| v == 1),
                     mtu: std::env::var("HONK_HY2_MTU")
                         .ok()
                         .and_then(|value| value.parse().ok()),

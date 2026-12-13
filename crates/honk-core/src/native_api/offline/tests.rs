@@ -578,9 +578,10 @@ fn ech_is_bounded_and_inline_material_wins_without_opening_a_file() {
     assert_eq!(error.diagnostic.code, "invalid-tls-config");
     assert!(!error.to_string().contains("credential"));
     assert!(!error.to_string().contains("private.ech"));
-    fs::write(&ech, "AA==\n").unwrap();
+    let text = format!("{}\n", crate::test_support::VALID_ECH_CONFIG_B64);
+    fs::write(&ech, &text).unwrap();
     let admitted = admit(loaded.clone(), &active).unwrap();
-    assert_eq!(admitted.dependencies[0].bytes, 5);
+    assert_eq!(admitted.dependencies[0].bytes, text.len());
     assert_eq!(
         admitted.dependencies,
         admitted
@@ -593,7 +594,8 @@ fn ech_is_bounded_and_inline_material_wins_without_opening_a_file() {
             .unwrap()
     );
     fs::remove_file(&ech).unwrap();
-    loaded.config.nodes[0].tls_mut().unwrap().ech_config = Some("AA==".into());
+    loaded.config.nodes[0].tls_mut().unwrap().ech_config =
+        Some(crate::test_support::VALID_ECH_CONFIG_B64.into());
     loaded.config.nodes[0].id = loaded.config.nodes[0].derive_id();
     let admitted = admit(loaded, &active).unwrap();
     assert!(admitted.dependencies.is_empty());
@@ -1011,4 +1013,67 @@ fn packet_only_offline_rejects_an_implicit_tc_backend() {
         .expect("TC must fail offline admission");
     assert_eq!(error.diagnostic.message, crate::TC_BUILD_ERROR);
     assert!(!temp.path().join("state").exists());
+}
+
+#[test]
+fn implicit_quic_ech_checks_files_and_only_authorizes_used_paths() {
+    use crate::test_support::VALID_ECH_CONFIG_B64;
+    let tmp = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let path = external.path().join("PRIVATE.ech");
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    for auth in [
+        "hy2://p".into(),
+        format!("tuic://{uuid}:p"),
+        format!("juicity://{uuid}:p"),
+        "anytls://p".into(),
+    ] {
+        let mut loaded = fixture(
+            tmp.path(),
+            &format!("node {{ n: '{auth}@127.0.0.1:443#n' }}"),
+        );
+        let tls = loaded.config.nodes[0].tls_mut().unwrap();
+        tls.enabled = false;
+        tls.ech_config_path = Some(path.to_string_lossy().into_owned());
+        let active = loaded.config.clone();
+        fs::write(&path, "AA==").unwrap();
+        let err = admit(loaded.clone(), &active).err().unwrap();
+        assert_eq!(err.diagnostic.code, "invalid-tls-config");
+        assert!(!format!("{err:?}").contains("PRIVATE"));
+        fs::write(&path, VALID_ECH_CONFIG_B64).unwrap();
+        let admitted = admit(loaded.clone(), &active).unwrap();
+        assert_eq!(admitted.dependencies[0].bytes, VALID_ECH_CONFIG_B64.len());
+        let mut inline = active.clone();
+        inline.nodes[0].tls_mut().unwrap().ech_config = Some(VALID_ECH_CONFIG_B64.into());
+        let mut reality = fixture(
+            tmp.path(),
+            "node { r: 'trojan://p@127.0.0.1:443?security=reality&pbk=key#r' }",
+        );
+        reality.config.nodes[0].tls_mut().unwrap().ech_config_path =
+            Some(path.to_string_lossy().into_owned());
+        assert!(
+            admit(reality.clone(), &active)
+                .unwrap()
+                .dependencies
+                .is_empty()
+        );
+        for unused in [&inline, &reality.config] {
+            assert_eq!(
+                admit(loaded.clone(), unused).err().unwrap().diagnostic.code,
+                "offline-dependency-denied"
+            );
+        }
+        fs::write(&path, format!("{VALID_ECH_CONFIG_B64}\n")).unwrap();
+        assert_ne!(
+            admitted.dependencies,
+            admitted
+                .recapture_dependencies(
+                    &active,
+                    Path::new(&active.global.data_dir),
+                    SourceLimits::default(),
+                    &[]
+                )
+                .unwrap()
+        );
+    }
 }

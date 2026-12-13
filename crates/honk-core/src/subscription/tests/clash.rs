@@ -1250,3 +1250,25 @@ fn clash_hysteria2_ports_only_and_ports_with_mport_preserve_identity_and_reuse()
     assert!(reused.contains(&with_mport.id));
     assert!(Arc::ptr_eq(&original, &next.get(&with_mport.id).unwrap()));
 }
+
+#[test]
+fn quic_pmtud_clash_aliases_and_scope() {
+    let body = r#"proxies:
+  - {type: hysteria2, server: a.test, port: 443, disable-path-mtu-discovery: true}
+  - {type: tuic, server: b.test, port: 443, uuid: 11111111-1111-4111-8111-111111111111, disablePathMTUDiscovery: true, disable_mtu_discovery: true}
+  - {type: juicity, server: c.test, port: 443, uuid: 11111111-1111-4111-8111-111111111111, password: p, disable_path_mtu_discovery: true, disable-mtu-discovery: null}
+  - {type: hysteria2, server: d.test, port: 443, disable-mtu-discovery: false}
+  - {type: hysteria2, server: e.test, port: 443, disable_mtu_discovery: false, disable-mtu-discovery: true}
+  - {type: hysteria2, server: f.test, port: 443, disable_mtu_discovery: 'true'}
+  - {type: socks5, server: g.test, port: 443, disable_mtu_discovery: true}
+"#;
+    let nodes = parse_clash_subscription(body, None).unwrap();
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|n| n.outbound.quic().unwrap().disable_mtu_discovery)
+            .collect::<Vec<_>>(),
+        [true, true, true, false]
+    );
+    assert_eq!(nodes[1].tuic().unwrap().alpn.as_deref(), Some("h3"));
+}

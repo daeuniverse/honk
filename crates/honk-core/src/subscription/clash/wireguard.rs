@@ -83,6 +83,11 @@ pub(super) fn parse(mapping: &Mapping) -> Result<NodeDraft, &'static str> {
         Some(_) => return Err("WireGuard peers must be an array"),
     };
     for source in std::iter::once(mapping).chain(peer) {
+        if super::has_active_for_key(source, &["ech-opts"])
+            || super::has_active(source, super::QUIC_DISABLE_MTU_KEYS)
+        {
+            return Err("WireGuard ECH and QUIC settings are unsupported");
+        }
         super::reject_active_unless(
             source,
             &[

@@ -172,6 +172,7 @@ impl JuicityHandler {
             crate::quic::QuicClientOptions {
                 keep_alive: Some(KEEP_ALIVE_INTERVAL),
                 max_udp_payload_size: juicity.quic.mtu,
+                disable_pmtud: juicity.quic.disable_mtu_discovery,
                 ..crate::quic::QuicClientOptions::with_congestion(Some("bbr"))
             },
         )

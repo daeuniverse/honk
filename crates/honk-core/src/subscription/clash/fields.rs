@@ -314,6 +314,16 @@ pub(super) fn active(value: &Value) -> bool {
 }
 
 pub(super) fn active_for_key(key: &str, value: &Value) -> bool {
+    if key == "ech-opts" {
+        return match value {
+            Value::Null => false,
+            Value::Mapping(opts) => !matches!(
+                opts.get("enable"),
+                None | Some(Value::Null | Value::Bool(false))
+            ),
+            _ => true,
+        };
+    }
     if matches!(key, "pin-sha256" | "pin_sha256" | "fingerprint") {
         return !matches!(value, Value::Null);
     }

@@ -990,3 +990,158 @@ fn wireguard_sing_box_peer_port_aliases_compare_numeric_claims() {
         }
     }
 }
+
+#[test]
+fn quic_pmtud_sing_box_requires_one_boolean() {
+    use serde_json::json;
+    for proto in ["hysteria2", "tuic", "juicity"] {
+        let mut entries = Vec::new();
+        for (i, mut options) in [
+            json!({"disable_mtu_discovery":true}),
+            json!({"disable_path_mtu_discovery":false}),
+            json!({"disable_mtu_discovery":null}),
+            json!({"disable_path_mtu_discovery":"true"}),
+            json!({"disable_mtu_discovery":true,"disable_path_mtu_discovery":true}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut entry = json!({"type":proto,"server":format!("node-{i}.test"),"server_port":443,"tls":{"enabled":true},"uuid":"11111111-1111-4111-8111-111111111111","password":"secret"});
+            entry
+                .as_object_mut()
+                .unwrap()
+                .append(options.as_object_mut().unwrap());
+            entries.push(entry);
+        }
+        let mut diagnostics = vec![];
+        let nodes = parse_subscription_content_with_diagnostics(
+            &Subscription::default(),
+            &json!({"outbounds":entries}).to_string(),
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].outbound.quic().unwrap().disable_mtu_discovery);
+        assert!(!nodes[1].outbound.quic().unwrap().disable_mtu_discovery);
+        assert_eq!(diagnostics.len(), 3);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.code == "malformed-subscription-entry")
+        );
+    }
+}
+
+#[test]
+fn ech_sing_box_pem_and_discovery_are_isolated_per_entry() {
+    use serde_json::json;
+    let b64 = crate::test_support::VALID_ECH_CONFIG_B64;
+    let begin = "-----BEGIN ECH CONFIGS-----";
+    let end = "-----END ECH CONFIGS-----";
+    let pem = format!("{begin}\r\n{b64}\r\n{end}");
+    let mut entries = vec![];
+    for (i,ech) in [
+        json!({"enabled":true,"config":[begin,&b64[..20],&b64[20..],end],"query_server_name":"ignored"}),
+        json!({"enabled":true,"config":pem}),json!({"enabled":true,"config":[]}),
+        json!({"enabled":false,"config_path":"PRIVATE"}),
+        json!({"enabled":true,"config_path":"PRIVATE","config":pem}),
+        json!({"enabled":true,"query_server_name":"PRIVATE"}),json!({"enabled":true,"unknown":true}),
+        json!({"enabled":true,"config":[begin,end]}),json!({"enabled":true,"config":[begin,1,end]}),
+        json!({"enabled":true,"config":[begin,"Header: PRIVATE",b64,end]}),
+        json!({"enabled":true,"config":[pem,pem]}),json!({"enabled":true,"config":[pem,"PRIVATE"]}),
+        json!({"enabled":true,"config":[begin,"AA==",end]}),json!({"enabled":"true"}),
+    ].into_iter().enumerate() {
+        entries.push(json!({"type":"tuic","server":format!("e{i}.test"),"server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"ech":ech}}));
+    }
+    for protocol in ["socks", "shadowsocks", "vmess"] {
+        entries.push(json!({"type":protocol,"server":"bad.test","server_port":443,"method":"aes-128-gcm","password":"PRIVATE","uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":false,"ech":{"enabled":true}}}));
+    }
+    let mut diagnostics = Vec::new();
+    let nodes = parse_subscription_content_with_diagnostics(
+        &Subscription::default(),
+        &json!({"outbounds":entries}).to_string(),
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert_eq!(nodes.len(), 4);
+    for n in &nodes[..2] {
+        assert_eq!(n.tls().unwrap().ech_config.as_deref(), Some(b64));
+    }
+    assert!(nodes[2].tls().unwrap().uses_ech_discovery());
+    assert!(!nodes[3].tls().unwrap().ech_enabled);
+    assert_eq!(diagnostics.len(), entries.len() - 4);
+    for (i, d) in diagnostics.iter().enumerate() {
+        assert_eq!(d.code, "malformed-subscription-entry");
+        assert_eq!(d.entry_index, Some(i + 5));
+        assert!(!format!("{d:?}").contains("PRIVATE"));
+    }
+}
+
+#[test]
+fn ech_clash_activation_and_diagnostics() {
+    use serde_json::json;
+    let b64 = crate::test_support::VALID_ECH_CONFIG_B64;
+    let wg = json!({"type":"wireguard","server":"t.test","port":51820,"private-key":wireguard_key(1),"public-key":wireguard_key(2),"ip":"10.0.0.2/24","mtu":1400});
+    let mut entries = vec![wg.clone()];
+    entries[0]["ech-opts"] = json!({"enable":false,"config":"PRIVATE"});
+    for (i, (proto, options)) in [
+        (
+            "trojan",
+            json!({"enable":true,"config":b64,"query-server-name":"ignored"}),
+        ),
+        ("trojan", json!({"enable":true})),
+        ("socks5", json!({"enabled":true})),
+        ("socks5", json!({"enable":true})),
+        ("trojan", json!({"enable":true,"extra":1})),
+        (
+            "trojan",
+            json!({"enable":true,"query-server-name":"PRIVATE"}),
+        ),
+        ("trojan", json!({"enable":true,"config":"AA=="})),
+        ("trojan", json!({"enable":"true"})),
+        ("trojan", json!({"enable":true,"config":1})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        entries.push(json!({"type":proto,"server":format!("n{i}.test"),"port":443,"password":"PRIVATE","ech-opts":options}));
+    }
+    let mut reality = json!({"type":"vless","server":"r.test","port":443,"uuid":"11111111-1111-4111-8111-111111111111","reality-opts":{"public-key":"key"},"ech-opts":{"enable":true}});
+    entries.push(reality.clone());
+    reality["tls"] = json!(false);
+    entries.push(reality);
+    for field in ["ech-opts", "disable_mtu_discovery"] {
+        let mut bad = wg.clone();
+        bad[field] = if field == "ech-opts" {
+            json!({"enable":true})
+        } else {
+            json!(true)
+        };
+        entries.push(bad);
+    }
+    let mut diagnostics = Vec::new();
+    let nodes = parse_subscription_content_with_diagnostics(
+        &Subscription::default(),
+        &json!({"proxies":entries}).to_string(),
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert_eq!(nodes.len(), 5);
+    assert_eq!(nodes[0].wireguard().unwrap().mtu, 1400);
+    assert_eq!(nodes[1].tls().unwrap().ech_config.as_deref(), Some(b64));
+    assert!(nodes[2].tls().unwrap().uses_ech_discovery());
+    assert!(nodes[4].tls().unwrap().ech_enabled && !nodes[4].uses_tls());
+    assert_eq!(diagnostics.len(), 9);
+    for (d, ordinal) in diagnostics.iter().zip([5, 6, 7, 8, 9, 10, 12, 13, 14]) {
+        assert_eq!(d.entry_index, Some(ordinal));
+        assert_eq!(
+            d.code,
+            if matches!(ordinal, 5..=7 | 13 | 14) {
+                "unsupported-subscription-entry"
+            } else {
+                "malformed-subscription-entry"
+            }
+        );
+        assert!(!format!("{d:?}").contains("PRIVATE"));
+    }
+}

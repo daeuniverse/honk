@@ -483,12 +483,17 @@ mod assembled {
     fn ech_discovery_depends_on_the_hop_position_and_effective_tls_name() {
         for (link, allowed_as_exit) in [
             ("trojan://p@land.test:443?ech=1", false),
+            ("hy2://p@land.test:443?ech=1", false),
+            ("hy2://p@land.test:443?ech=1&sni=%5B::1%5D", true),
             (
                 "trojan://p@127.0.0.1:443?ech=1&type=ws&host=land.test",
                 false,
             ),
             ("trojan://p@land.test:443?ech=1&sni=127.0.0.1", true),
-            ("trojan://p@land.test:443?ech_config=QUJDMTIz", true),
+            (
+                "trojan://p@land.test:443?ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA",
+                true,
+            ),
         ] {
             let nodes = format!(" peer: '{link}'\n socks: '{SOCKS}'\n");
             let (front, _) = parse(&format!("{nodes} via: peer -> socks\n")).unwrap();

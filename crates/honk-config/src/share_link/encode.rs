@@ -416,27 +416,27 @@ fn uri(node: &Node) -> Result<String, ConfigError> {
             query.number("downmbps", c.down_mbps);
             query.number("initStreamReceiveWindow", c.init_stream_recv_window);
             query.number("initConnReceiveWindow", c.init_conn_recv_window);
-            query.number(
-                "disablePathMTUDiscovery",
-                c.disable_mtu_discovery.map(u8::from),
-            );
-            query.number("mtu", c.quic.mtu);
         }
         Tuic(c) => {
             query.pair("congestion_control", c.congestion.as_deref());
             query.pair("alpn", c.alpn.as_deref());
             query.number("initStreamReceiveWindow", c.init_stream_recv_window);
             query.number("initConnReceiveWindow", c.init_conn_recv_window);
-            query.number("mtu", c.quic.mtu);
         }
-        Juicity(c) => query.number("mtu", c.quic.mtu),
         AnyTls(c) => {
             query.number("idle_session_check_interval", c.idle_session_check_interval);
             query.number("idle_session_timeout", c.idle_session_timeout);
             query.number("min_idle_session", c.min_idle_session);
         }
         WireGuard(c) => wireguard_query(&mut query, c),
-        Socks5(_) | Trojan(_) | Direct | Block | Chain(_) => {}
+        Socks5(_) | Trojan(_) | Juicity(_) | Direct | Block | Chain(_) => {}
+    }
+    if let Some(quic) = node.outbound.quic() {
+        query.number(
+            "disablePathMTUDiscovery",
+            quic.disable_mtu_discovery.then_some(1),
+        );
+        query.number("mtu", quic.mtu);
     }
     out.push('#');
     component(&mut out, &node.name);

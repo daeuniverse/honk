@@ -253,6 +253,12 @@ Blank lines, comments, and Shadowrocket `REMARKS=` / `STATUS=` metadata lines ar
 
 ### Clash YAML and JSON
 
+Hysteria2, TUIC and Juicity accept `disable-mtu-discovery`, `disable_mtu_discovery`, `disable-path-mtu-discovery`, `disable_path_mtu_discovery` and `disablePathMTUDiscovery`.
+Use agreeing booleans; `null` is absent. An active setting is invalid on other protocols, including WireGuard. WireGuard's own `mtu` is independent.
+
+`ech-opts` uses `enable: true`, not `enabled`. Inactive blocks are ignored. An active block requires TLS and accepts a Base64 `config` or discovery without a list.
+A static list takes precedence over `query-server-name`. Discovery with this override, unknown active settings and malformed lists skip only that entry.
+
 A full profile or provider payload must contain a top-level `proxies` sequence. Entries without a supported `type`, server address, valid nonzero port, or required credentials are skipped. Ports may be integers or numeric strings. JSON is decoded natively, including UTF-16 surrogate-pair escapes in display names.
 
 Accepted `type` values are `socks5`, `ss`/`shadowsocks`, `trojan`, `vmess`, `vless`, `hysteria2`/`hysteria`, `tuic`, `juicity`, `anytls`, and `wireguard`. Unrelated client metadata is ignored; unsupported wire transports, proxy plugins, and contradictory security settings are not silently reinterpreted.
@@ -391,6 +397,11 @@ Canonical VLESS share links use exact `packetEncoding=auto|none|xudp|uot-v2`, `m
 
 ### SIP008 and sing-box JSON or YAML
 
+For Hysteria2, TUIC and Juicity, specify at most one boolean: `disable_path_mtu_discovery` or `disable_mtu_discovery`. Even equal duplicates, strings and `null` reject the entry.
+
+`tls.ech.enabled: true` requires enabled TLS. Supply one `ECH CONFIGS` PEM block in `config` as a string or an array of lines. Omit `config` or leave it blank for discovery.
+Empty blocks, headers, multiple blocks, trailing data, active `config_path`, unknown active options and discovery-only `query_server_name` reject that entry.
+
 SIP008 and sing-box bodies may be JSON or the equivalent YAML. SIP008 `{"servers":[...]}` wrappers and bare server arrays import Shadowsocks `server`, `server_port`, `method`, `password`, and `remarks`. A wrapper `version` must be the integer `1` or `2`. Empty plugin fields are harmless. Active plugins remain unsupported.
 
 sing-box profiles import supported entries from `outbounds`:
@@ -423,6 +434,9 @@ Where the sing-box mapping supports packet restrictions, `network: udp` and `net
 Explicit sing-box native VLESS UDP (`packet_encoding: ""`) maps to native. Enabled H2MUX or UoT v2 owns the packet path even when the source also specifies `packet_encoding`, including `"xudp"`. Disabling a wrapper does not suppress the sing-box Single-XUDP default. Sing-box multiplex import remains H2MUX-only. It does not synthesize Xray Mux.Cool controls.
 
 ### Surge, Surfboard, Loon, and Quantumult X
+
+QUIC records accept the five Clash discovery switches case-insensitively. `1/true/yes/on` disables discovery; `0/false/no/off` leaves it enabled.
+Empty, invalid or conflicting values reject the record. Quote positional credentials that resemble assignments. These records do not import ECH.
 
 The importer accepts named comma-separated records from Surge/Surfboard/Loon and `protocol=endpoint,...,tag=name` records from Quantumult X. Full profiles use `[Proxy]` or `[server_local]`. Other sections are ignored. Quoted names/passwords may contain commas, equals signs, escaped quotes, and intentional edge spaces.
 

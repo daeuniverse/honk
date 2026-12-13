@@ -113,6 +113,14 @@ fn finish_import(
     )
 }
 
+const QUIC_DISABLE_MTU_KEYS: &[&str] = &[
+    "disable-mtu-discovery",
+    "disable_mtu_discovery",
+    "disable-path-mtu-discovery",
+    "disable_path_mtu_discovery",
+    "disablePathMTUDiscovery",
+];
+
 fn requires_tls(protocol: NodeProtocol) -> bool {
     matches!(
         protocol,
@@ -131,7 +139,6 @@ enum AdmissionField {
     Plugin,
     TlsSupport,
     Udp,
-    MtuDiscovery,
     Server,
     Port,
     MandatoryTls,

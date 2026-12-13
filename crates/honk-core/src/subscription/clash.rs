@@ -8,7 +8,7 @@ mod xhttp;
 use honk_config::node::{Node, OutboundConfig};
 use honk_config::options::vocab::{optional_flow, packet_network, xhttp_stream_transport};
 use honk_config::types::NodeProtocol;
-use serde_yaml::Mapping;
+use serde_yaml::{Mapping, Value};
 
 use self::fields::{
     active as yaml_active, active_for_key as yaml_active_for_key, bool_alias as yaml_bool_alias,
@@ -16,7 +16,9 @@ use self::fields::{
     port_hopping_alias, rate_alias as yaml_rate_alias, text as yaml_text,
     text_alias as yaml_text_alias, u64_alias as yaml_u64_alias,
 };
-use super::{FieldError, finish_import, physical_draft, requires_tls, yaml_value};
+use super::{
+    FieldError, QUIC_DISABLE_MTU_KEYS, finish_import, physical_draft, requires_tls, yaml_value,
+};
 
 const STREAM_WINDOW_KEYS: &[&str] = &[
     "initial-stream-receive-window",
@@ -127,6 +129,7 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
                 "pin_sha256",
                 "fingerprint",
                 "reality-opts",
+                "ech-opts",
             ],
         )
     {
@@ -222,18 +225,9 @@ fn validate_source(mapping: &Mapping) -> Result<ProxySource, &'static str> {
         protocol == NodeProtocol::Hysteria2,
         "Hysteria2 options are unsupported for this protocol",
     )?;
-    reject_active_unless(
-        mapping,
-        &[
-            "disable-mtu-discovery",
-            "disable-path-mtu-discovery",
-            "disablePathMTUDiscovery",
-        ],
-        protocol == NodeProtocol::Hysteria2,
-        "Hysteria2 MTU discovery options are unsupported",
-    )?;
     if !protocol.capabilities().quic
-        && (has_active(mapping, QUIC_MTU_KEYS)
+        && (has_active(mapping, QUIC_DISABLE_MTU_KEYS)
+            || has_active(mapping, QUIC_MTU_KEYS)
             || has_active(mapping, STREAM_WINDOW_KEYS)
             || has_active(mapping, CONN_WINDOW_KEYS))
     {
@@ -536,7 +530,39 @@ fn apply_tls(
             tls.alpn = fields::alpn_list(alpn)?;
         }
     }
-    apply_reality(mapping, node, protocol, tls_explicit)
+    apply_reality(mapping, node, protocol, tls_explicit)?;
+    apply_ech(mapping, node)
+}
+
+fn apply_ech(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str> {
+    let Some(value) =
+        yaml_value(mapping, "ech-opts").filter(|v| yaml_active_for_key("ech-opts", v))
+    else {
+        return Ok(());
+    };
+    let opts = value.as_mapping().ok_or("ech-opts must be a mapping")?;
+    yaml_bool_alias(opts, &["enable"])?;
+    let tls = node
+        .tls_mut()
+        .filter(|t| t.enabled)
+        .ok_or("ECH conflicts with tls=false")?;
+    if opts.iter().any(|(k, v)| {
+        !matches!(k.as_str(), Some("enable" | "config" | "query-server-name")) && yaml_active(v)
+    }) {
+        return Err("unsupported Clash ech-opts setting");
+    }
+    let text = |key| match yaml_value(opts, key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.trim()).filter(|s| !s.is_empty())),
+        _ => Err("Clash ECH setting must be a string"),
+    };
+    let config = text("config")?;
+    if text("query-server-name")?.is_some() && config.is_none() {
+        return Err("unsupported Clash ech-opts query-server-name");
+    }
+    tls.ech_enabled = true;
+    tls.ech_config = config.map(str::to_owned);
+    Ok(())
 }
 
 fn apply_quic(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str> {
@@ -576,14 +602,6 @@ fn apply_quic(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str> {
                 yaml_duration_alias(mapping, &["hop-interval", "hop_interval", "mhop"])?;
             config.init_stream_recv_window = yaml_u64_alias(mapping, STREAM_WINDOW_KEYS)?;
             config.init_conn_recv_window = yaml_u64_alias(mapping, CONN_WINDOW_KEYS)?;
-            config.disable_mtu_discovery = yaml_bool_alias(
-                mapping,
-                &[
-                    "disable-mtu-discovery",
-                    "disable-path-mtu-discovery",
-                    "disablePathMTUDiscovery",
-                ],
-            )?;
         }
         OutboundConfig::Tuic(config) => {
             config.congestion = yaml_text_alias(
@@ -602,14 +620,12 @@ fn apply_quic(mapping: &Mapping, node: &mut Node) -> Result<(), &'static str> {
         _ => {}
     }
 
-    if let Some(mtu) = yaml_u64_alias(mapping, QUIC_MTU_KEYS)? {
-        let mtu = fields::quic_mtu(mtu)?;
-        match &mut node.outbound {
-            OutboundConfig::Hysteria2(config) => config.quic.mtu = Some(mtu),
-            OutboundConfig::Tuic(config) => config.quic.mtu = Some(mtu),
-            OutboundConfig::Juicity(config) => config.quic.mtu = Some(mtu),
-            _ => {}
-        }
+    if let Some(quic) = node.outbound.quic_mut() {
+        quic.disable_mtu_discovery =
+            yaml_bool_alias(mapping, QUIC_DISABLE_MTU_KEYS)?.unwrap_or(false);
+        quic.mtu = yaml_u64_alias(mapping, QUIC_MTU_KEYS)?
+            .map(fields::quic_mtu)
+            .transpose()?;
     }
     Ok(())
 }

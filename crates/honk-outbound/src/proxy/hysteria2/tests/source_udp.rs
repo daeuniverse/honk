@@ -62,7 +62,7 @@ async fn hopping_quic_through_hy2_accepts_the_echoed_domain_and_wire_port() {
                 }
                 n = socket.recv(&mut rx), if session.is_some() => {
                     packet_id = packet_id.wrapping_add(1);
-                    let mut frames = fragment_udp_message(session.unwrap(), packet_id, &echo_name, &rx[..n.unwrap()], conn.max_datagram_size().unwrap()).unwrap();
+                    let mut frames = fragment_udp_message(session.unwrap(), packet_id, [&echo_name, ""], &rx[..n.unwrap()], conn.max_datagram_size().unwrap()).unwrap();
                     for frame in frames.as_mut_slice() {
                         conn.send_datagram(std::mem::take(frame)).await.unwrap();
                     }
@@ -194,7 +194,7 @@ async fn udp_send_fragments_against_the_live_quic_limit() {
         )
         .unwrap();
         let mut node = test_node(endpoint.local_addr().unwrap().port(), TEST_PASSWORD);
-        node.hysteria2_mut().unwrap().disable_mtu_discovery = Some(false);
+        node.hysteria2_mut().unwrap().quic.disable_mtu_discovery = false;
         let handler = Hysteria2Handler::new();
         let client = handler.build_client(&node, None).await.unwrap();
         let (connected, peer) =
@@ -209,7 +209,7 @@ async fn udp_send_fragments_against_the_live_quic_limit() {
             .await
             .unwrap();
         let before = conn.max_datagram_size().unwrap();
-        let header = encode_udp_message(0, 0, 0, 1, &transport.addr, b"").len();
+        let header = encode_udp_message(0, 0, 0, 1, [&transport.addr, ""], b"").len();
         let payload = vec![b'x'; before - header];
 
         transport.send_packet(&payload).await.unwrap();

@@ -19,6 +19,8 @@ use crate::subscription::clash::{
 };
 use crate::subscription::{AdmissionError, AdmissionField as At, physical_draft, requires_tls};
 
+mod ech;
+
 pub(super) fn normalize(value: Value) -> NodeResult {
     let Value::Mapping(mut s) = value else {
         return Err("sing-box outbound must be an object".into());
@@ -287,6 +289,12 @@ pub(super) fn normalize(value: Value) -> NodeResult {
     }
     if protocol.capabilities().tls {
         read_tls(&mut s, &mut out, &mut errors)?;
+    } else if s
+        .get("tls")
+        .and_then(|tls| tls.get("ech"))
+        .is_some_and(ech::active)
+    {
+        return Err("sing-box ECH requires a TLS-capable protocol".into());
     }
     if server.is_none() {
         errors.reject(At::Server, "proxy server is missing");
@@ -468,6 +476,7 @@ fn read_tls(
     tls.skip_cert_verify = take_bool(&mut opts, "insecure")?.unwrap_or(false);
     let reality = opts.remove("reality");
     let alpn = opts.remove("alpn");
+    let ech = opts.remove("ech");
     if take_optional_string(&mut opts, "engine")?.is_some_and(|v| !matches!(v.as_str(), "" | "go"))
     {
         return Err("unsupported sing-box TLS engine");
@@ -478,7 +487,8 @@ fn read_tls(
         && (tls.sni.is_some()
             || tls.skip_cert_verify
             || reality.as_ref().is_some_and(active)
-            || alpn.as_ref().is_some_and(active))
+            || alpn.as_ref().is_some_and(active)
+            || ech.as_ref().is_some_and(ech::active))
     {
         return Err("disabled sing-box TLS has active TLS-only settings");
     }
@@ -505,6 +515,9 @@ fn read_tls(
             tls.reality_spider_x = Some("/".into());
             tls.enabled = true;
         }
+    }
+    if let Some(ech) = ech {
+        ech::read(ech, tls)?;
     }
     if let Some(alpn) = alpn.filter(|v| !v.is_null()) {
         match &alpn {
@@ -668,7 +681,7 @@ fn read_quic(
         _ => Err("sing-box QUIC MTU discovery setting must be boolean"),
     })
     .transpose()?
-    .filter(|v| *v);
+    .unwrap_or(false);
     for key in [
         "stream_receive_window",
         "connection_receive_window",
@@ -676,19 +689,12 @@ fn read_quic(
     ] {
         reject_active_key(s, key, "unsupported sing-box QUIC flow-control setting")?;
     }
-    if disabled.is_some() && !matches!(out, OutboundConfig::Hysteria2(_)) {
-        errors.reject(
-            At::MtuDiscovery,
-            "Hysteria2 MTU discovery options are unsupported",
-        );
-    }
     let mut window =
         |v: Option<Value>| v.and_then(|n| errors.field(At::Window, fields::u64_value(&n)));
     let quic = match out {
         OutboundConfig::Hysteria2(c) => {
             c.init_stream_recv_window = window(stream);
             c.init_conn_recv_window = window(conn);
-            c.disable_mtu_discovery = disabled;
             &mut c.quic
         }
         OutboundConfig::Tuic(c) => {
@@ -711,6 +717,7 @@ fn read_quic(
         }
         _ => unreachable!(),
     };
+    quic.disable_mtu_discovery = disabled;
     quic.mtu =
         mtu.and_then(|v| errors.field(At::Mtu, fields::u64_value(&v).and_then(fields::quic_mtu)));
     Ok(())

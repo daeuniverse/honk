@@ -4,6 +4,7 @@ use std::net::Ipv6Addr;
 use serde::{Deserialize, Serialize};
 
 mod draft;
+mod ech;
 mod headers;
 mod protocol;
 mod validation;
@@ -13,6 +14,10 @@ mod wireguard;
 mod xhttp;
 
 pub use draft::{DraftError, NodeDraft};
+pub use ech::{
+    MAX_ECH_CONFIG_BASE64_LEN, decode_and_validate_ech_config_list, ech_discovery_name,
+    validate_ech_config_list,
+};
 pub use protocol::*;
 pub(crate) use validation::bind_node_collection;
 pub use validation::{MAX_CHAIN_HOPS, validate_node_collection, validate_partial_node_collection};
@@ -196,20 +201,23 @@ impl Node {
         }
     }
 
+    /// QUIC and AnyTLS always perform TLS. REALITY handles its own handshake.
+    pub fn uses_tls(&self) -> bool {
+        self.datagram_ingress()
+            || self.anytls().is_some()
+            || self
+                .tls()
+                .is_some_and(|tls| tls.enabled && tls.effective_reality_public_key() == Ok(None))
+    }
+
     fn tunnel_needs_dns(&self) -> bool {
-        self.tls().is_some_and(|tls| {
-            (tls.enabled || self.datagram_ingress())
-                && tls.uses_ech_discovery()
-                && matches!(tls.effective_reality_public_key(), Ok(None))
-                && ech_discovery_name(&self.tls_server_name()).is_some()
-        })
+        self.uses_tls()
+            && self.tls().is_some_and(TlsOptions::uses_ech_discovery)
+            && ech_discovery_name(&self.tls_server_name()).is_some()
     }
 
     pub fn datagram_ingress(&self) -> bool {
-        matches!(
-            self.outbound,
-            OutboundConfig::Hysteria2(_) | OutboundConfig::Tuic(_) | OutboundConfig::Juicity(_)
-        )
+        self.protocol().capabilities().quic
     }
 
     pub fn accepts_chain_ingress(&self) -> bool {

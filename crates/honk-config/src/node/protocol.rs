@@ -21,13 +21,6 @@ pub struct TlsOptions {
     pub alpn: Vec<String>,
 }
 
-/// DNS can publish an ECHConfigList for a hostname, not an IP literal.
-pub fn ech_discovery_name(server_name: &str) -> Option<&str> {
-    let name = server_name.trim_end_matches('.');
-    let host = name.trim_start_matches('[').trim_end_matches(']');
-    (!name.is_empty() && host.parse::<std::net::IpAddr>().is_err()).then_some(name)
-}
-
 impl TlsOptions {
     /// Resolve key presence without turning incomplete REALITY intent into ordinary TLS.
     /// Decoding the key and short ID belongs to the outbound handshake parser.
@@ -179,6 +172,7 @@ impl StreamTransportOptions {
 pub struct QuicOptions {
     pub tls: TlsOptions,
     pub mtu: Option<u16>,
+    pub disable_mtu_discovery: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -222,7 +216,6 @@ pub struct Hysteria2Config {
     pub hop_interval: Option<u64>,
     pub init_stream_recv_window: Option<u64>,
     pub init_conn_recv_window: Option<u64>,
-    pub disable_mtu_discovery: Option<bool>,
     pub quic: QuicOptions,
 }
 
@@ -363,6 +356,24 @@ impl OutboundConfig {
             | Self::Direct
             | Self::Block
             | Self::Chain(_) => None,
+        }
+    }
+
+    pub fn quic(&self) -> Option<&QuicOptions> {
+        match self {
+            Self::Hysteria2(config) => Some(&config.quic),
+            Self::Tuic(config) => Some(&config.quic),
+            Self::Juicity(config) => Some(&config.quic),
+            _ => None,
+        }
+    }
+
+    pub fn quic_mut(&mut self) -> Option<&mut QuicOptions> {
+        match self {
+            Self::Hysteria2(config) => Some(&mut config.quic),
+            Self::Tuic(config) => Some(&mut config.quic),
+            Self::Juicity(config) => Some(&mut config.quic),
+            _ => None,
         }
     }
 

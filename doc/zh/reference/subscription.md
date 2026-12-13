@@ -260,6 +260,12 @@ vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 
 ### Clash YAML 与 JSON
 
+Hysteria2、TUIC 和 Juicity 接受 `disable-mtu-discovery`、`disable_mtu_discovery`、`disable-path-mtu-discovery`、`disable_path_mtu_discovery`、`disablePathMTUDiscovery`。
+各布尔值必须一致，`null` 视为未指定。其他协议（含 WireGuard）拒绝启用该项，不影响 WireGuard 自身的 `mtu`。
+
+`ech-opts` 用 `enable: true` 而非 `enabled` 启用。未启用的块忽略。启用时必须使用 TLS，可提供 Base64 `config`，否则自动发现。
+静态列表优先于 `query-server-name`。仅发现时指定此覆盖项、未知活动设置或错误列表都只跳过当前条目。
+
 完整配置或 provider 正文必须包含顶层 `proxies` 序列。缺少受支持的 `type`、服务器地址、有效非零端口或必需凭据的条目，honk 会跳过。端口可以是整数，也可以是数字字符串。JSON 用原生解码，支持显示名称里的 UTF-16 代理对转义。
 
 接受的 `type` 值包括 `socks5`、`ss`/`shadowsocks`、`trojan`、`vmess`、`vless`、`hysteria2`/`hysteria`、`tuic`、`juicity`、`anytls` 与 `wireguard`。无关的客户端元信息会被忽略；不支持的线协议传输、代理插件和相互矛盾的安全设置不会被静默替换。
@@ -398,6 +404,11 @@ VLESS 字段会在派生节点身份前应用：
 
 ### SIP008 与 sing-box JSON 或 YAML
 
+Hysteria2、TUIC 和 Juicity 最多指定一个布尔键：`disable_path_mtu_discovery` 或 `disable_mtu_discovery`。同时指定即使同值也拒绝，字符串和 `null` 也拒绝。
+
+`tls.ech.enabled: true` 要求已启用 TLS。`config` 接受字符串或行数组形式的单个 `ECH CONFIGS` PEM 块。省略或留空表示自动发现。
+空块、头字段、多块、尾随数据、非空 `config_path`、未知活动选项或仅发现时的 `query_server_name` 会使该条目被拒。
+
 SIP008 和 sing-box 正文可以是 JSON，也可以是等价的 YAML。SIP008 的 `{"servers":[...]}` 封装和裸服务器数组会导入 Shadowsocks 的 `server`、`server_port`、`method`、`password` 和 `remarks`。封装里的 `version` 必须是整数 `1` 或 `2`。空的插件字段不会导致拒绝；有效的插件配置仍不受支持。
 
 sing-box 配置从 `outbounds` 导入受支持的条目：
@@ -430,6 +441,9 @@ WireGuard 还可从旧 `type: wireguard` outbound 和新的 `endpoints` 数组�
 显式写出的 sing-box 原生 VLESS UDP，即 `packet_encoding: ""`，映射为原生路径。启用 H2MUX 或 UoT v2 后，数据包路径由封装承载，即使来源同时显式指定了 `packet_encoding` 也一样，包括 `"xudp"`。禁用封装不会关掉 sing-box 的 Single-XUDP 默认值。sing-box 多路复用导入仍只支持 H2MUX，不会合成 Xray Mux.Cool 控制项。
 
 ### Surge、Surfboard、Loon 与 Quantumult X
+
+QUIC 记录接受 Clash 的五种 MTU 探测开关写法，不区分大小写。`1/true/yes/on` 关闭探测，`0/false/no/off` 保持启用。
+空值、非法值或冲突值会使该条记录被拒。形似赋值的位置凭据应加引号。这些记录不导入 ECH。
 
 导入器接受 Surge/Surfboard/Loon 的具名逗号分隔记录，也接受 Quantumult X 的 `protocol=endpoint,...,tag=name` 记录。完整配置用 `[Proxy]` 或 `[server_local]`；其他配置段 honk 忽略。带引号的名称和密码可以包含逗号、等号、转义引号，以及有意保留的首尾空格。
 

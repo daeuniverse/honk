@@ -25,6 +25,7 @@ use crate::node::{DraftError, Node, NodeDraft, OutboundConfig, ShadowsocksConfig
 use crate::options::base64_decode_flexible;
 use crate::options::vocab::{optional_text, vmess_cipher, xhttp_stream_transport};
 
+mod ech;
 mod encode;
 mod options;
 mod wireguard;
@@ -701,6 +702,10 @@ fn percent_decode_credential(
 }
 
 fn percent_decode_bytes(s: &str) -> Vec<u8> {
+    decode_uri_bytes(s, false)
+}
+
+fn decode_uri_bytes(s: &str, form: bool) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -713,7 +718,11 @@ fn percent_decode_bytes(s: &str) -> Vec<u8> {
             i += 3;
             continue;
         }
-        out.push(bytes[i]);
+        out.push(if form && bytes[i] == b'+' {
+            b' '
+        } else {
+            bytes[i]
+        });
         i += 1;
     }
     out

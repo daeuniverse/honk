@@ -202,8 +202,12 @@ pub(super) fn decode_udp_message_cached(
     })
 }
 
-pub(super) fn udp_header_len(addr: &str) -> usize {
-    8 + varint_len(addr.len() as u64) + addr.len()
+/// A cached address or a borrowed host and its formatted port suffix.
+pub(super) type UdpAddress<'a> = [&'a str; 2];
+
+pub(super) fn udp_header_len(addr: UdpAddress<'_>) -> usize {
+    let len = addr[0].len() + addr[1].len();
+    8 + varint_len(len as u64) + len
 }
 
 /// Encode one UDP message datagram (`protocol/proxy.go:180-193`).
@@ -212,7 +216,7 @@ pub(super) fn encode_udp_message(
     packet_id: u16,
     frag_id: u8,
     frag_total: u8,
-    addr: &str,
+    addr: UdpAddress<'_>,
     data: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(udp_header_len(addr) + data.len());
@@ -220,8 +224,10 @@ pub(super) fn encode_udp_message(
     out.extend_from_slice(&packet_id.to_be_bytes());
     out.push(frag_id);
     out.push(frag_total);
-    write_varint(&mut out, addr.len() as u64);
-    out.extend_from_slice(addr.as_bytes());
+    write_varint(&mut out, (addr[0].len() + addr[1].len()) as u64);
+    for part in addr {
+        out.extend_from_slice(part.as_bytes());
+    }
     out.extend_from_slice(data);
     out
 }
@@ -233,7 +239,7 @@ pub(super) fn encode_udp_message(
 pub(super) fn fragment_udp_message(
     session_id: u32,
     packet_id: u16,
-    addr: &str,
+    addr: UdpAddress<'_>,
     data: &[u8],
     max_datagram: usize,
 ) -> anyhow::Result<DatagramFrames> {
@@ -279,7 +285,7 @@ fn cached_addresses_keep_unique_payload_in_place() {
         ("[2001:db8::1]:54", 0),
         ("example.org:55", 1),
     ] {
-        let wire = encode_udp_message(1, 2, 0, 1, address, b"udp");
+        let wire = encode_udp_message(1, 2, 0, 1, [address, ""], b"udp");
         let expected = parse_udp_addr(address.as_bytes()).unwrap();
         assert_eq!(
             decode_udp_message_cached(Bytes::copy_from_slice(&wire), Some(&mut cache))
@@ -287,7 +293,7 @@ fn cached_addresses_keep_unique_payload_in_place() {
                 .addr,
             expected
         );
-        let bad = encode_udp_message(1, 2, 0, 1, "bad:addr:port", b"x");
+        let bad = encode_udp_message(1, 2, 0, 1, ["bad:addr:port", ""], b"x");
         assert!(decode_udp_message_cached(bad.into(), Some(&mut cache)).is_none());
         assert_eq!(cache.raw, address.as_bytes());
         assert_eq!(cache.parsed.as_ref(), Some(&expected));

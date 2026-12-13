@@ -631,3 +631,32 @@ fn tunneled_udp_follows_the_exit_protocol_and_vless_path() {
         );
     }
 }
+
+#[test]
+fn ech_admission_tracks_the_handshake_not_the_tls_flag() {
+    for protocol in [
+        NodeProtocol::Hysteria2,
+        NodeProtocol::Tuic,
+        NodeProtocol::Juicity,
+        NodeProtocol::AnyTLS,
+        NodeProtocol::VLess,
+        NodeProtocol::VMess,
+    ] {
+        let mut n = Node {
+            outbound: OutboundConfig::from_protocol(protocol),
+            ..Default::default()
+        };
+        let implicit = !protocol.capabilities().stream;
+        assert_eq!(n.uses_tls(), implicit);
+        n.tls_mut().unwrap().ech_enabled = true;
+        assert_eq!(n.validate_protocol().is_ok(), implicit);
+        n.tls_mut().unwrap().enabled = true;
+        n.validate_protocol().unwrap();
+        n.tls_mut().unwrap().ech_config = Some("AA==".into());
+        assert!(n.validate_protocol().is_err());
+    }
+    let mut n = Node::from_share_link("trojan://p@host.test:443?security=reality&pbk=key").unwrap();
+    assert!(!n.uses_tls());
+    n.tls_mut().unwrap().ech_config = Some("AA==".into());
+    assert!(n.validate_protocol().is_err());
+}

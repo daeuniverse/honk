@@ -720,3 +720,40 @@ async fn c14_get_waits_for_a_consistent_reload_commit() {
     assert_eq!(body["honk-diagnostics"]["diagnostics"][0]["code"], "new");
     server.abort();
 }
+
+#[tokio::test]
+async fn ech_rejects_only_the_bad_provider_entry_before_publication() {
+    let good = crate::test_support::VALID_ECH_CONFIG_B64;
+    let bad = "trojan://p@bad.test:443?ech=AA==#bad";
+    let ok = format!("trojan://p@good.test:443?ech={good}#good");
+    for (body, ordinal) in [(format!("{bad}\n{ok}"), 1), (format!("{ok}\n{bad}"), 2)] {
+        let cp = fixture(Config::default(), DiagnosticBuckets::default()).await;
+        let provider = Subscription::default();
+        let mut diagnostics = vec![];
+        let nodes = crate::subscription::parse_subscription_content_with_diagnostics(
+            &provider,
+            &body,
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].entry_index, Some(ordinal));
+        let before = snapshot(&cp).await.generation;
+        cp.merge_subscription_nodes(provider.id, nodes, diagnostics)
+            .await;
+        let state = snapshot(&cp).await;
+        assert!(state.generation > before);
+        assert_eq!(state.diagnostics[0].code, "malformed-subscription-entry");
+        let published = cp.published.load();
+        let mut kept = published
+            .config
+            .nodes
+            .iter()
+            .filter(|n| n.subscription_id == Some(provider.id));
+        assert_eq!(
+            kept.next().unwrap().tls().unwrap().ech_config.as_deref(),
+            Some(good)
+        );
+        assert!(kept.next().is_none());
+    }
+}

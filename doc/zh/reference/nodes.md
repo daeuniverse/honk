@@ -53,7 +53,8 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | Hysteria2 brutal 发送端与接收端带宽提示。 |
 | `hy2_port_hopping` / `hy2_hop_interval` | string? / u64? | `null` | Hysteria2 `mport` 端口列表与 `mhop` 跳跃秒数。见 [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval)。 |
 | `hy2_init_stream_recv_window` / `hy2_init_conn_recv_window` | u64? | `null` | Hysteria2 QUIC 接收窗口。见 [`hy2_init_stream_recv_window` / `hy2_init_conn_recv_window`](#hy2_init_stream_recv_window--hy2_init_conn_recv_window)。 |
-| `hy2_disable_mtu_discovery` | bool? | `null` | Hysteria2 `disablePathMTUDiscovery`。 |
+| `hy2_disable_mtu_discovery` | bool? | `null` | Hysteria2 兼容别名，对应 `quic_disable_mtu_discovery`。 |
+| `quic_disable_mtu_discovery` | bool | `false` | 停止 Hysteria2、TUIC 和 Juicity 的路径 MTU 探测。 |
 | `quic_mtu` | u16? | `null` | 来自 `mtu` 的 QUIC UDP 载荷大小。见 [`quic_mtu`](#quic_mtu)。 |
 | `tls_pin_sha256` | string? | `null` | 来自 `pinSHA256` 或 `pin_sha256` 的叶证书 SHA-256 pin。见 [`tls_pin_sha256`](#tls_pin_sha256)。 |
 | `tuic_uuid` / `tuic_password` | string? | `null` | TUIC 凭据；扁平字段须与 `username` / `password` 一致。 |
@@ -150,6 +151,14 @@ conn 窗口同时是每连接内存预算，因此慢消费者最多缓冲约 3 
 ### `quic_mtu`
 
 省略 `mtu` 时，直连 QUIC socket 的发送初值为 1252 字节，接收通告上限为 65527 字节（Hysteria2 Salamander 混淆时为 65519）。显式 `mtu`（1200–65527）同时限制发送初值和接收通告；Salamander 为 8 字节盐值预留空间，两者均不超过 65519。路径 MTU 发现可能限制实际发送大小。经由数据报载体时，收发均采用配置预算（省略时为 1252）与载体上限中的较小值，再扣除过滤器开销；不足以容纳 1200 字节 QUIC Initial 的载体会被拒绝。
+
+`quic_disable_mtu_discovery` 只控制探测，不改变接收上限或 GSO 启用条件。
+Hysteria2 的新旧扁平字段必须一致。为真时写出两个字段；为假时省略新字段，旧字段在 JSON/YAML 中保留 `null`，在 TOML 中省略。
+TUIC 和 Juicity 忽略旧字段并告警。其他协议丢弃两个字段，即使显式设为 `false` 也会告警。
+
+分享链接依次查找 `disablePathMTUDiscovery`、`disable_mtu_discovery`、`disable-mtu-discovery`。
+取首个存在的键，同名键取最后一次。只有 `1` 或不区分大小写的 `true` 关闭探测，不去除空格。
+仅在关闭探测时导出 `disablePathMTUDiscovery=1`。切换该项不改变节点 ID，但会重建运行时。
 
 大于 1252 时在常规 socket 上启用 GSO，但不包括 Hysteria2 混淆和跳端口 socket。`HONK_QUIC_GSO=0` 强制关闭 GSO。GSO 返回 `EMSGSIZE` 后，该连接改用不分段发送。
 
@@ -618,7 +627,7 @@ node {
 | Juicity | `uuid:password` userinfo | 通用 `username` / `password`；供 `juicity_uuid` / `juicity_password` 的 handler 回退使用 |
 | Juicity | 协议默认值 | ALPN `h3`、BBR，以及 8 MiB / 8 MiB 的初始接收窗口（共享自适应流控可使其增长） |
 | Juicity | UDP | 每个客户端源一条 QUIC bi 流承载所有目的地；回复返回真实的远端对端，取决于服务端自身的 UDP socket 与出口策略 |
-| 两者 | `mtu`、`sni`、insecure 别名、pin、ECH | 共用 QUIC/TLS 参数 |
+| 两者 | `mtu`、`disablePathMTUDiscovery`、`sni`、insecure 别名、pin、ECH | 共用 QUIC/TLS 参数 |
 
 ```dae
 node {
@@ -843,7 +852,15 @@ REALITY 不使用 CA 校验或 `skip_cert_verify`。目标 TLS 记录的缓冲�
 
 `ech_config` 和 `ech_config_path` 文件的内容是 Base64 文本，标准或 URL-safe 均可，填充可选；文件不能是二进制 ECHConfigList。读取或解码失败会使节点被拒绝，不会回退到发现。
 
-静态配置会提供真实 ECH；ECH 被拒绝时，握手 fail-closed。发现是尽力而为且 fail-open：找不到 ECHConfigList 时，握手不带真实 ECH 继续，`utls` 仍发送 ECH GREASE。发现走 bootstrap resolver，未配置时使用系统首个 nameserver，并按域名缓存结果。同一组控制项也适用于 QUIC 协议。
+列表必须通过结构校验，Base64 最多 87,384 个字符，解码后最多 65,537 字节。只忽略首尾 ASCII 空白，不能混用两种字母表。
+
+- `ech_config` 优先于 `echconfig`，再到 `ech`。显式空列表或与 `ech=0`、`ech=false` 并用会被拒绝。
+- `ech=<base64>` 也能指定静态列表。空 `ech`、`0` 和 `false` 关闭发现，不支持解析器 URL。
+- 这三个参数值中的 `+` 与 `%2B` 都表示加号，`%20` 表示空格。其他参数值仍按表单解码。
+
+明文流不能启用 ECH。QUIC 与 AnyTLS 即使扁平字段 `tls` 为假也使用 TLS。REALITY 忽略外部 ECH 文件，但仍校验内联内容。
+真实 ECH 被拒后握手失败，不降级重试。无法选出受支持的配置时，`utls` 发送 ECH GREASE。
+发现使用引导解析器或系统首个域名服务器，IP 字面量跳过发现。畸形响应按未命中缓存五分钟，套接字保护被拒仍会中止拨号。
 
 ## 链式节点
 

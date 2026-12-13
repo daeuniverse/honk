@@ -2,11 +2,11 @@
 //!
 //! Named and Quantumult X records have different credential and security precedence.
 
-use super::IndexedOutcome;
 #[cfg(test)]
 use super::Node;
 use super::clash::{fields as scalars, options::vless_packet_options};
 use super::{AdmissionError, AdmissionField as At, finish_import, physical_draft, requires_tls};
+use super::{IndexedOutcome, QUIC_DISABLE_MTU_KEYS};
 use honk_config::node::{NodeDraft, OutboundConfig, StreamTransportOptions, VlessUdpEncoding};
 use honk_config::options::vocab::{packet_network, stream_transport, vmess_cipher};
 use honk_config::types::NodeProtocol;
@@ -122,8 +122,7 @@ fn parse_named(fields: &[Field], protocol: NodeProtocol) -> RecordResult<NodeDra
     }
     let port = parse_port(fields.get(2).ok_or("record port is missing")?.value.trim())
         .ok_or("record port is invalid")?;
-    let (positions, mut options) =
-        positional_options(fields, 3, Dialect::Named, protocol.as_str())?;
+    let (positions, mut options) = positional_options(fields, 3, Dialect::Named, protocol)?;
     options.remove("tag");
     normalize_protocol(
         Dialect::Named,
@@ -140,8 +139,7 @@ fn parse_qx(fields: &[Field], protocol: NodeProtocol) -> RecordResult<NodeDraft>
     let (_, endpoint) = record_header(fields.first().ok_or("record header is missing")?)
         .ok_or("record header is malformed")?;
     let (server, port) = parse_endpoint(endpoint).ok_or("record endpoint is invalid")?;
-    let (positions, mut options) =
-        positional_options(fields, 1, Dialect::QuantumultX, protocol.as_str())?;
+    let (positions, mut options) = positional_options(fields, 1, Dialect::QuantumultX, protocol)?;
     if !positions.is_empty() {
         return Err("Quantumult X record has a positional field");
     }
@@ -369,12 +367,10 @@ fn normalize_protocol(
                     .and_then(scalars::quic_mtu),
             )
         });
-        match &mut outbound {
-            OutboundConfig::Hysteria2(c) => c.quic.mtu = mtu,
-            OutboundConfig::Tuic(c) => c.quic.mtu = mtu,
-            OutboundConfig::Juicity(c) => c.quic.mtu = mtu,
-            _ => unreachable!(),
-        };
+        let quic = outbound.quic_mut().expect("QUIC-capable protocol");
+        quic.mtu = mtu;
+        quic.disable_mtu_discovery =
+            take_bool_alias(&mut options, QUIC_DISABLE_MTU_KEYS)?.unwrap_or(false);
     }
     let udp = take_bool_alias(&mut options, &["udp", "udp-relay"])?;
     if options.values().any(|v| !is_disabled_wire_value(v)) {
@@ -499,22 +495,33 @@ fn is_disabled_wire_value(value: &str) -> bool {
     )
 }
 
-fn positional_options<'a>(
-    fields: &'a [Field],
+fn positional_options(
+    fields: &[Field],
     start: usize,
     dialect: Dialect,
-    protocol: &str,
-) -> RecordResult<(Vec<&'a str>, RecordOptions)> {
+    protocol: NodeProtocol,
+) -> RecordResult<(Vec<&str>, RecordOptions)> {
     let mut positions = Vec::new();
     let mut options = RecordOptions::default();
     for field in fields.iter().skip(start) {
         if field.value.trim().is_empty() {
             continue;
         }
+        // An empty disablePathMTUDiscovery= assignment looks like padded base64.
+        if protocol.capabilities().quic
+            && !field.quoted
+            && let Some((name, value)) = record_header(field)
+            && let Some(&key) = QUIC_DISABLE_MTU_KEYS
+                .iter()
+                .find(|key| name.eq_ignore_ascii_case(key))
+        {
+            options.insert(key.to_owned(), value.to_owned());
+            continue;
+        }
         // VLESS credentials are UUIDs; the base64 heuristic swallows empty options.
         if field.quoted
             || (dialect == Dialect::Named
-                && protocol != "vless"
+                && protocol != NodeProtocol::VLess
                 && looks_like_base64_credential(&field.value))
         {
             positions.push(if field.quoted {

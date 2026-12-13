@@ -421,3 +421,49 @@ fn chrome_grease_connects_but_real_ech_fails_closed_against_plain_peer() {
     assert!(matches!(ech.handshake(), Err(ConnectionError::TlsAlert(_))));
     assert_ne!(ech.server.server_name(), Some("localhost"));
 }
+
+#[test]
+fn quic_ech_rejects_bad_wire_and_greases_unknown_versions() {
+    use boring::ssl::ExtensionType;
+    for bytes in [vec![], vec![0], vec![0, 4, 0xfe, 13, 0, 0]] {
+        assert!(
+            PreparedTls::new(
+                "bad",
+                443,
+                "localhost",
+                &[b"h3"],
+                TlsOptions {
+                    ech: Some(bytes),
+                    ..skip()
+                }
+            )
+            .is_err()
+        );
+    }
+    for chrome in [false, true] {
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        let event = seen.clone();
+        let mut peer = Peer::with_sans(&["localhost"], |builder| {
+            builder.set_select_certificate_callback(move |hello| {
+                *event.lock() = Some(
+                    hello
+                        .get_extension(ExtensionType::ENCRYPTED_CLIENT_HELLO)
+                        .is_some(),
+                );
+                Ok(())
+            });
+        });
+        let prepared = tls(
+            "unknown-ech",
+            "localhost",
+            TlsOptions {
+                chrome,
+                ech: Some(vec![0, 4, 0xfe, 14, 0, 0]),
+                ..skip()
+            },
+        );
+        let mut pipe = Pipe::new(&config(prepared, Default::default()), &mut peer);
+        pipe.handshake().unwrap();
+        assert_eq!(*seen.lock(), Some(chrome));
+    }
+}

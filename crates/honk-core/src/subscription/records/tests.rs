@@ -680,3 +680,29 @@ fn b4_record_repeated_duration_cannot_hide_invalid_claim() {
         B4_RECORD_DURATION_CONFLICT.replace("mhop=1s,hop_interval=2s", "mhop=bad,mhop=1s");
     assert!(parse_records_subscription(&invalid, None).is_err());
 }
+
+#[test]
+fn quic_pmtud_records_do_not_confuse_empty_claims_and_credentials() {
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let records = format!(
+        r#"named = hysteria2, first.example, 443, secret, disablePathMTUDiscovery=on, disable-mtu-discovery=1
+quoted = hysteria2, second.example, 443, "disablePathMTUDiscovery="
+tuic=third.example:443,uuid={uuid},password=p,disable_path_mtu_discovery=yes,tag=tuic
+juicity=fourth.example:443,uuid={uuid},password=p,DISABLE_MTU_DISCOVERY=true,disable-path-mtu-discovery=on,tag=juicity
+empty = hysteria2, bad.example, 443, disablePathMTUDiscovery=
+conflict = hysteria2, bad.example, 444, disable-mtu-discovery=no, disable_mtu_discovery=on
+tuic=bad.example:445,uuid={uuid},password=p,disable_mtu_discovery=x,disable_mtu_discovery=no,tag=bad"#
+    );
+    let nodes = parse_records_subscription(&records, None).unwrap();
+    assert_eq!(nodes.len(), 4);
+    for node in &nodes {
+        assert_eq!(
+            node.outbound.quic().unwrap().disable_mtu_discovery,
+            node.name != "quoted"
+        );
+    }
+    assert_eq!(
+        nodes[1].hysteria2().unwrap().auth.as_deref(),
+        Some("disablePathMTUDiscovery=")
+    );
+}

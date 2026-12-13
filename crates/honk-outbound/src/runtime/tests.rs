@@ -845,3 +845,38 @@ async fn network_transition_retires_quic_and_replaces_mutable_node_sessions() {
     assert!(!Arc::ptr_eq(&cached, &fresh));
     next.shutdown().await;
 }
+
+#[test]
+fn implicit_tls_preflight_precedes_runtime_reuse() {
+    for protocol in [
+        NodeProtocol::Hysteria2,
+        NodeProtocol::Tuic,
+        NodeProtocol::Juicity,
+        NodeProtocol::AnyTLS,
+    ] {
+        let mut n = node("implicit", protocol);
+        let first = OutboundRuntimeRegistry::build(std::slice::from_ref(&n)).unwrap();
+        if let Some(quic) = n.outbound.quic_mut() {
+            quic.disable_mtu_discovery = true;
+            let (_, reused) =
+                OutboundRuntimeRegistry::build_reusing(std::slice::from_ref(&n), 64, Some(&first))
+                    .unwrap();
+            assert!(reused.is_empty());
+        }
+        let tls = n.tls_mut().unwrap();
+        assert!(!tls.enabled && tls.alpn.is_empty());
+        tls.pin_sha256 = Some("private-pin".into());
+        let build = |n: &Node| {
+            OutboundRuntimeRegistry::build_reusing(std::slice::from_ref(n), 64, Some(&first))
+        };
+        assert!(matches!(build(&n), Err(RuntimeRegistryError::Tls(None))));
+        let tls = n.tls_mut().unwrap();
+        tls.pin_sha256 = None;
+        tls.ech_config_path = Some(format!("/missing-{}", uuid::Uuid::new_v4()));
+        let err = build(&n).unwrap_err();
+        assert!(!format!("{err:?}").contains("missing-"));
+        assert!(
+            matches!(err,RuntimeRegistryError::Tls(Some(e)) if e.kind()==std::io::ErrorKind::NotFound)
+        );
+    }
+}
