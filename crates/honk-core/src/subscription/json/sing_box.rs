@@ -136,7 +136,7 @@ pub(super) fn normalize(value: Value) -> NodeResult {
                 "multiplex",
                 "sing-box VMess multiplex is unsupported",
             )?;
-            reject_enabled(&mut s, "udp_over_tcp", "sing-box VMess UoT is unsupported")?;
+            c.udp_over_tcp = read_uot(&mut s, NodeProtocol::VMess)?;
         }
         OutboundConfig::Vless(c) => {
             c.uuid = take_optional_credential(&mut s, "uuid")?;
@@ -151,7 +151,7 @@ pub(super) fn normalize(value: Value) -> NodeResult {
             let udp = read_network(&mut s)?;
             let encoding = s.remove("packet_encoding");
             let mux = read_mux(&mut s)?;
-            let uot = read_uot(&mut s)?;
+            let uot = read_uot(&mut s, NodeProtocol::VLess)?;
             let encoding = match encoding {
                 None | Some(Value::Null) => Some(VlessUdpEncoding::Xudp),
                 Some(Value::String(v)) => Some(match v.as_str() {
@@ -357,7 +357,7 @@ fn read_mux(s: &mut Mapping) -> Result<Option<Result<VlessMultiplex, &'static st
     Ok(Some(h2_settings(&opts, Some("h2mux"))))
 }
 
-fn read_uot(s: &mut Mapping) -> Result<bool, &'static str> {
+fn read_uot(s: &mut Mapping, protocol: NodeProtocol) -> Result<bool, &'static str> {
     match s.remove("udp_over_tcp") {
         None | Some(Value::Null | Value::Bool(false)) => Ok(false),
         Some(Value::Bool(true)) => Ok(true),
@@ -371,10 +371,15 @@ fn read_uot(s: &mut Mapping) -> Result<bool, &'static str> {
             {
                 return Err("only sing-box UoT version 2 is supported");
             }
-            reject_active_remainder(&opts, "unsupported sing-box VLESS UoT setting")?;
+            if opts
+                .values()
+                .any(|v| protocol == NodeProtocol::VMess || active(v))
+            {
+                return Err("unsupported sing-box UoT setting");
+            }
             Ok(true)
         }
-        Some(_) => Err("sing-box VLESS UoT settings must be boolean or an object"),
+        Some(_) => Err("sing-box UoT settings must be boolean or an object"),
     }
 }
 

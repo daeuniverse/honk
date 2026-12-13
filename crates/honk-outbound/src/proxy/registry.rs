@@ -613,7 +613,8 @@ impl ProxyRegistry {
     pub fn has_shared_source_for(&self, runtime: &crate::runtime::NodeRuntime) -> bool {
         let protocol = runtime.node.protocol();
         if protocol != NodeProtocol::Chain {
-            return self.has_shared_source(protocol);
+            return self.has_shared_source(protocol)
+                && runtime.node.vmess().is_none_or(|v| v.udp_enabled());
         }
         runtime.udp_capable
             && runtime.chain_hops().last().is_some_and(|exit| {

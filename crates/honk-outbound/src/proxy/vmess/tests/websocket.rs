@@ -48,8 +48,8 @@ async fn losing_socks_dial_drops_its_blocked_vmess_websocket_frame() {
             let observer = if cancel { &loser } else { &winner };
             let session = fixed_session();
             let mut upload = BodyChunks::new(&session.req_key, &session.req_iv).unwrap();
-            let hello_wire = upload.seal_chunk(&[5, 1, 0]);
-            let connect_wire = upload.seal_chunk(CONNECT);
+            let hello_wire = upload.seal_chunk(&[5, 1, 0]).unwrap();
+            let connect_wire = upload.seal_chunk(CONNECT).unwrap();
             let (physical, peer, blocked, open) = gated_ws_frame(connect_wire.clone());
             let (stream, peer) = tokio::join!(
                 transport::wrap_tunnel(&ws_node, physical, TunnelDialOptions::new(TIMEOUT)),
@@ -65,7 +65,7 @@ async fn losing_socks_dial_drops_its_blocked_vmess_websocket_frame() {
                 let hello = peer.next().await.unwrap().unwrap().into_data();
                 assert_eq!(hello.as_ref(), hello_wire);
                 let mut response = hex(RESP_HEADER_WIRE);
-                response.extend(reply.seal_chunk(&[5, 0]));
+                response.extend(reply.seal_chunk(&[5, 0]).unwrap());
                 peer.send(Message::Binary(response.into())).await.unwrap();
                 blocked.await.unwrap();
             };
@@ -84,7 +84,7 @@ async fn losing_socks_dial_drops_its_blocked_vmess_websocket_frame() {
                 assert_eq!(milestones(&lost_events.lock(), Milestone::TargetConfirmed), 0);
                 open.send(()).unwrap();
                 assert_eq!(peer.next().await.unwrap().unwrap().into_data().as_ref(), connect_wire);
-                peer.send(Message::Binary(reply.seal_chunk(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).into())).await.unwrap();
+                peer.send(Message::Binary(reply.seal_chunk(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap().into())).await.unwrap();
                 let _live = dial.await.unwrap();
                 assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
                 assert_eq!(milestones(&events.lock(), Milestone::TargetConfirmed), 1);
@@ -103,8 +103,8 @@ async fn vmess_half_close_waits_for_the_ws_terminator_and_keeps_download_open() 
             let (mut app, mut peer) = one_byte_request(Box::new(wire), peer, route).await;
             let session = fixed_session();
             let mut upload = BodyChunks::new(&session.req_key, &session.req_iv).unwrap();
-            drop(upload.seal_chunk(b"q"));
-            let term = upload.seal_chunk(&[]);
+            drop(upload.seal_chunk(b"q").unwrap());
+            let term = upload.seal_chunk(&[]).unwrap();
             {
                 let mut closing = std::pin::pin!(app.shutdown());
                 tokio::select! {
@@ -168,7 +168,8 @@ async fn one_byte_request(
     let session = fixed_session();
     let request = BodyChunks::new(&session.req_key, &session.req_iv)
         .unwrap()
-        .seal_chunk(b"q");
+        .seal_chunk(b"q")
+        .unwrap();
     assert_eq!(
         peer.next().await.unwrap().unwrap().into_data().as_ref(),
         request
@@ -181,7 +182,7 @@ fn response(payload: &[u8]) -> (Vec<u8>, BodyChunks) {
     let mut body = BodyChunks::new(&session.resp_key, &session.resp_iv).unwrap();
     let mut wire = hex(RESP_HEADER_WIRE);
     for chunk in payload.chunks(CHUNK_MAX_LEN) {
-        wire.extend(body.seal_chunk(chunk));
+        wire.extend(body.seal_chunk(chunk).unwrap());
     }
     (wire, body)
 }
@@ -220,7 +221,7 @@ async fn peer_first_ws_close_finishes_vmess_and_preserves_the_unread_response() 
             let (mut wire, mut body) = response(&payload);
             if marker {
                 replace_command(&mut wire, 0, 9);
-                wire.extend(body.seal_chunk(&[]));
+                wire.extend(body.seal_chunk(&[]).unwrap());
             }
             let mut wire = bytes::Bytes::from(wire);
             let first = wire.split_to(wire.len() / 2);
@@ -343,9 +344,9 @@ async fn vmess_does_not_certify_an_incomplete_response_or_an_unproved_ws_close()
             match case {
                 "header" => wire.truncate(3),
                 "command extent" => replace_command(&mut wire, 1, 9),
-                "length" => wire.push(body.seal_chunk(b"next")[0]),
+                "length" => wire.push(body.seal_chunk(b"next").unwrap()[0]),
                 "ciphertext" | "bad tag" => {
-                    let mut bad = body.seal_chunk(b"next");
+                    let mut bad = body.seal_chunk(b"next").unwrap();
                     if case == "ciphertext" {
                         bad.pop();
                     } else {
@@ -357,7 +358,7 @@ async fn vmess_does_not_certify_an_incomplete_response_or_an_unproved_ws_close()
                 | "short terminal tag"
                 | "bad terminal tag"
                 | "bad tag after ordinary eof" => {
-                    let mut bad = body.seal_chunk(&[]);
+                    let mut bad = body.seal_chunk(&[]).unwrap();
                     match case {
                         "terminal length" => bad.truncate(2),
                         "short terminal tag" => bad.truncate(7),
@@ -592,4 +593,45 @@ async fn peer_close_does_not_discard_business_bytes_queued_behind_its_reply() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn physical_ws_download_finishes_cleanly_at_the_65536th_chunk_terminator()
+-> anyhow::Result<()> {
+    for peer_first in [false, true] {
+        let (lower, peer) = tokio::io::duplex(256 * 1024);
+        let (mut app, mut ws) = one_byte_request(Box::new(lower), peer, Route::Physical).await;
+        let s = fixed_session();
+        let server = async {
+            let mut sizes = ShakeSizeParser::new(&s.resp_iv);
+            let mut wire = hex(RESP_HEADER_WIRE);
+            for i in 0..=u16::MAX {
+                let nonce = chunk_nonce(&s.resp_iv, i);
+                wire.extend(sizes.encode_len(17));
+                wire.extend(VmessHandler::seal_aad(&s.resp_key, &nonce, &[i as u8], &[]));
+            }
+            wire.extend(sizes.encode_len(16));
+            wire.extend([0; 16]);
+            ws.send(Message::Binary(wire.into())).await?;
+            if peer_first {
+                ws.send(Message::Close(Some(close_frame(CloseCode::Normal))))
+                    .await?;
+                ws.get_mut().shutdown().await?;
+                ws.get_mut().read_to_end(&mut Vec::new()).await?;
+            } else {
+                let mut tx = BodyChunks::new(&s.req_key, &s.req_iv)?;
+                tx.seal_chunk(b"q")?;
+                assert_eq!(ws.next().await.unwrap()?.into_data(), tx.seal_chunk(&[])?);
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let client = async {
+            assert_eq!(app.read_to_end(&mut Vec::new()).await.unwrap(), 65536);
+            app.shutdown().await.err().map(|e| e.kind())
+        };
+        let (sent, error) = tokio::join!(server, client);
+        sent?;
+        assert_eq!(error, peer_first.then_some(io::ErrorKind::BrokenPipe));
+    }
+    Ok(())
 }

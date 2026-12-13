@@ -351,8 +351,12 @@ fn udp_capability_matrix() {
     assert!(crate::descriptor::carries_udp(
         crate::descriptor::UdpPath::Own(&anytls)
     ));
-    let vmess = node("x", NodeProtocol::VMess);
+    let mut vmess = node("x", NodeProtocol::VMess);
     assert!(!crate::descriptor::carries_udp(
+        crate::descriptor::UdpPath::Own(&vmess)
+    ));
+    vmess.vmess_mut().unwrap().udp_over_tcp = true;
+    assert!(crate::descriptor::carries_udp(
         crate::descriptor::UdpPath::Own(&vmess)
     ));
     let hy2 = node("x", NodeProtocol::Hysteria2);

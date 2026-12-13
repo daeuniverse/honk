@@ -102,6 +102,7 @@ flat_node_wire! { 'a;
     #[serde(default)] password: Option<String> => Option<&'a str>,
     #[serde(default)] encryption: Option<String> => Option<&'a str>,
     #[serde(default)] vless_mode: RawVlessMode => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a str>,
+    #[serde(default)] udp_over_tcp: bool => #[serde(skip_serializing_if = "Option::is_none")] Option<bool>,
     #[serde(default)] packet_encoding: Option<VlessUdpEncoding> => #[serde(skip_serializing_if = "Option::is_none")] Option<VlessUdpEncoding>,
     #[serde(default)] multiplex: Option<VlessMultiplex> => #[serde(skip_serializing_if = "Option::is_none")] Option<&'a VlessMultiplex>,
     #[serde(default)] plugin: Option<String> => Option<&'a str>,
@@ -318,6 +319,10 @@ impl FlatNode {
                     .packet_encoding
                     .is_some_and(|encoding| encoding != VlessUdpEncoding::Auto),
             packet_encoding
+        );
+        strip!(
+            self.udp_over_tcp && self.protocol != NodeProtocol::VMess,
+            udp_over_tcp
         );
         strip!(
             self.protocol != NodeProtocol::VLess
@@ -606,6 +611,7 @@ impl FlatNode {
                 let transport = flat.take_transport();
                 let tls = flat.take_tls();
                 OutboundConfig::Vmess(VmessConfig {
+                    udp_over_tcp: flat.udp_over_tcp,
                     uuid: flat.password.take(),
                     encryption: flat.encryption.take(),
                     network: flat.network.take(),
@@ -788,6 +794,7 @@ impl<'a> WireOptions<'a> {
                 wire.set_tls(&config.tls);
             }
             OutboundConfig::Vmess(config) => {
+                wire.udp_over_tcp = config.udp_over_tcp.then_some(true);
                 wire.password = config.uuid.as_deref();
                 wire.encryption = config.encryption.as_deref();
                 wire.network = config.network.as_deref();

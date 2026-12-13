@@ -5,6 +5,13 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use super::addr::{self, AtypScheme};
 
+#[cfg(feature = "rprx")]
+pub(super) mod stream;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct UotFramingError(&'static str);
+
 pub(crate) const MAGIC_ADDRESS: &str = "sp.v2.udp-over-tcp.arpa";
 pub(crate) const MAX_PACKET_SIZE: usize = u16::MAX as usize;
 /// Per-datagram addressed framing `[ATYP][address][port][u16 len][payload]`,
@@ -39,7 +46,7 @@ impl AddrFraming {
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid UoT packet address type",
+                UotFramingError("invalid UoT packet address type"),
             ));
         };
         let payload_start = 1 + address_len + 2 + 2;

@@ -270,10 +270,8 @@ impl Node {
             | OutboundConfig::Hysteria2(_)
             | OutboundConfig::Tuic(_)
             | OutboundConfig::Juicity(_) => true,
-            OutboundConfig::Vmess(_)
-            | OutboundConfig::Direct
-            | OutboundConfig::Block
-            | OutboundConfig::Chain(_) => false,
+            OutboundConfig::Vmess(v) => !hopping && v.udp_enabled(),
+            OutboundConfig::Direct | OutboundConfig::Block | OutboundConfig::Chain(_) => false,
         }
     }
 
@@ -282,6 +280,7 @@ impl Node {
     /// stream and cannot open an XUDP session. Multiplexing is ineligible.
     pub fn supports_tunneled_udp(&self) -> bool {
         let can_frame = match &self.outbound {
+            OutboundConfig::Vmess(v) => v.udp_enabled(),
             OutboundConfig::Trojan(_) => self.network().is_none_or(|network| {
                 matches!(
                     crate::options::vocab::packet_network(network),

@@ -497,6 +497,22 @@ impl From<PacketRejection> for std::io::Error {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("packet source budget exhausted")]
+struct SourceDrained(#[source] PacketRejection);
+
+/// Local retirement, distinguishable from a cancelled view through relay wrappers.
+pub fn source_drained() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        SourceDrained(PacketRejection::Cancelled),
+    )
+}
+
+pub fn is_source_drained(error: &io::Error) -> bool {
+    find_cause::<SourceDrained>(error).is_some()
+}
+
 /// A frame write on a stream shared by every destination of a source was
 /// cancelled or failed partway, so the stream holds a partial frame and no
 /// further frame may follow it.

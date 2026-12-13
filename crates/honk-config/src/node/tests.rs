@@ -105,7 +105,7 @@ fn test_protocol_identity_goldens() {
         ),
         (
             "vmess",
-            "vmess://eyJwcyI6InZtZXNzIiwiYWRkIjoiZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDEiLCJzY3kiOiJhdXRvIiwibmV0IjoidGNwIiwidGxzIjoidGxzIn0",
+            VMESS_GOLDEN,
             "263e811a-31e9-572f-bb87-66f1fc63ce98",
         ),
         (
@@ -659,4 +659,42 @@ fn ech_admission_tracks_the_handshake_not_the_tls_flag() {
     assert!(!n.uses_tls());
     n.tls_mut().unwrap().ech_config = Some("AA==".into());
     assert!(n.validate_protocol().is_err());
+}
+
+const VMESS_GOLDEN: &str = "vmess://eyJwcyI6InZtZXNzIiwiYWRkIjoiZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDEiLCJzY3kiOiJhdXRvIiwibmV0IjoidGNwIiwidGxzIjoidGxzIn0";
+#[test]
+fn vmess_uot_identity_wire_and_chain_edges() {
+    let mut n = Node::from_share_link(VMESS_GOLDEN).unwrap();
+    let legacy = n.id;
+    assert!(
+        serde_json::to_value(&n)
+            .unwrap()
+            .get("udp_over_tcp")
+            .is_none()
+    );
+    let mut hy = Node::from_share_link("hy2://pw@host:443").unwrap();
+    let mut ids = std::collections::HashSet::new();
+    for (flag, net, udp) in [
+        (false, "tcp", false),
+        (true, "tcp", false),
+        (true, "udp", true),
+        (true, " UDP , TCP ", true),
+    ] {
+        let v = n.vmess_mut().unwrap();
+        v.udp_over_tcp = flag;
+        v.network = Some(net.into());
+        n.id = n.derive_id();
+        assert_eq!(n.id == legacy, !flag);
+        ids.insert(n.id);
+        let encoded = serde_json::to_value(&n).unwrap();
+        assert_eq!(serde_json::from_value::<Node>(encoded).unwrap(), n);
+        assert_eq!(n.supports_tunneled_udp(), udp);
+        for hopping in [false, true] {
+            hy.hysteria2_mut().unwrap().port_hopping = hopping.then(|| "4000-5000".into());
+            for entry in [true, false] {
+                assert_eq!(hy.accepts_chain_from(&n, entry), udp && !hopping);
+            }
+        }
+    }
+    assert_eq!(ids.len(), 3);
 }

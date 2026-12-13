@@ -12,7 +12,7 @@ use h2::client::{ResponseFuture, SendRequest};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use super::decoder::AddrDecoder;
+use crate::proxy::uot::stream::AddrDecoder;
 use crate::proxy::uot::{AddrFraming, release_drained_jumbo};
 use crate::proxy::{
     AsyncReadWrite, DatagramSlot, MultiTargetTransport, MuxSession, PacketTransport,
@@ -32,7 +32,7 @@ const MAX_ERROR_MESSAGE: usize = 64 * 1024;
 const H2_STREAM_RECV_WINDOW: u32 = 2 * 1024 * 1024;
 /// Status byte, widest PacketAddr address, u16 length and a full payload.
 const MAX_RESPONSE_FRAME: usize =
-    1 + super::decoder::MAX_ADDR_LEN + 2 + crate::proxy::uot::MAX_PACKET_SIZE;
+    1 + crate::proxy::uot::stream::MAX_ADDR_LEN + 2 + crate::proxy::uot::MAX_PACKET_SIZE;
 const H2_CONNECTION_RECV_WINDOW: u32 = (MAX_RESPONSE_FRAME * MAX_STREAMS_PER_SESSION) as u32;
 const MUX_MAGIC_ADDRESS: &str = "sp.mux.sing-box.arpa";
 const MUX_MAGIC_PORT: u16 = 444;

@@ -2938,3 +2938,52 @@ fn ech_query_bytes_precedence_and_rejections() {
         .is_err()
     );
 }
+
+#[test]
+fn vmess_uot_accepts_only_explicit_claims_and_exports_authority() {
+    let auth = b64(&format!("auto:{UUID_A}@vmess.example.com:443"));
+    let parse = |q: &str| Node::from_share_link(&format!("vmess://{auth}?{q}"));
+    assert!(!parse("udp=1").unwrap().vmess().unwrap().udp_enabled());
+    for bad in [
+        "packetEncoding=auto",
+        "packetEncoding=xudp",
+        "packetEncoding=none&packetEncoding=uot-v2",
+        "udp=1&udp=0",
+        "udp=2",
+        "vless_mode=legacy",
+    ] {
+        assert!(parse(bad).is_err(), "{bad}");
+    }
+    for net in ["tcp", "ws", "grpc", "xhttp"] {
+        let mut json: serde_json::Value =
+            serde_json::from_str(&vmess_transport_fixture(Some(net))).unwrap();
+        for value in [
+            serde_json::json!(true),
+            "true".into(),
+            1.into(),
+            serde_json::Value::Null,
+        ] {
+            json["udp_over_tcp"] = value;
+            let result = Node::from_share_link(&vmess_link(&json.to_string()));
+            if !json["udp_over_tcp"].is_boolean() {
+                assert!(result.is_err());
+                continue;
+            }
+            let node = result.unwrap();
+            assert!(node.vmess().unwrap().udp_enabled());
+            assert!(
+                node.to_share_link()
+                    .unwrap()
+                    .contains("packetEncoding=uot-v2")
+            );
+        }
+        for (claim, enabled) in [("1&udp=true", true), ("0&udp=false", false)] {
+            let n = parse(&format!("type={net}&packetEncoding=uot-v2&udp={claim}")).unwrap();
+            let link = n.to_share_link().unwrap();
+            assert_eq!(link.contains("udp=0"), !enabled);
+            let back = Node::from_share_link(&link).unwrap();
+            assert_eq!(back.id, n.id);
+            assert_eq!(back.vmess().unwrap().udp_enabled(), enabled);
+        }
+    }
+}

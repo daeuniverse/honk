@@ -224,11 +224,11 @@ async fn auto_native_udp_is_lazy_bounded_and_preserves_frames() {
 
         let mut response = vec![0, 0];
         response.extend_from_slice(
-            &crate::proxy::vless::decoder::encode_packet(&[], super::super::uot::MAX_PACKET_SIZE)
+            &crate::proxy::uot::stream::encode_packet(&[], super::super::uot::MAX_PACKET_SIZE)
                 .unwrap(),
         );
         response.extend_from_slice(
-            &crate::proxy::vless::decoder::encode_packet(
+            &crate::proxy::uot::stream::encode_packet(
                 b"answer",
                 super::super::uot::MAX_PACKET_SIZE,
             )

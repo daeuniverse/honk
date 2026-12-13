@@ -34,8 +34,8 @@ pub(crate) use error::io_node_failure;
 pub use error::{
     ChainHopFailure, DialFailureScope, FrameInterrupted, MissingProtocolHandler, NodeFailure,
     PacketErrorClass, PacketRejection, TargetFailure, TunnelUnsupported, dial_failure_scope,
-    failed_hop, is_frame_interrupted, is_packet_rejection, node_failure, packet_error_class,
-    packet_rejection, target_failure, tunnel_unsupported,
+    failed_hop, is_frame_interrupted, is_packet_rejection, is_source_drained, node_failure,
+    packet_error_class, packet_rejection, source_drained, target_failure, tunnel_unsupported,
 };
 pub(crate) use error::{
     QuicCarrierFault, find_cause, io_packet_rejection, io_target_failure, is_target_failure,

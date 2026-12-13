@@ -350,7 +350,8 @@ fn uri(node: &Node) -> Result<String, ConfigError> {
         ),
         Vmess(c) => {
             // A URI-imported bracketed IPv6 host also needs the authority dialect to retain its ID.
-            if !c.tls.skip_cert_verify
+            if !c.udp_over_tcp
+                && !c.tls.skip_cert_verify
                 && c.tls.pin_sha256.is_none()
                 && !c.tls.ech_enabled
                 && c.tls.ech_config.is_none()
@@ -403,6 +404,12 @@ fn uri(node: &Node) -> Result<String, ConfigError> {
         Vmess(c) => {
             query.pair("tls", Some(if c.tls.enabled { "1" } else { "0" }));
             query.pair("scy", c.encryption.as_deref());
+            if c.udp_over_tcp {
+                query.pair("packetEncoding", Some("uot-v2"));
+                if !c.udp_enabled() {
+                    query.pair("udp", Some("0"));
+                }
+            }
         }
         Vless(c) => vless_query(&mut query, c),
         Hysteria2(c) => {
@@ -488,6 +495,9 @@ fn equivalent(original: &OutboundConfig, mut imported: OutboundConfig) -> bool {
         Vmess(a) => {
             if let Vmess(b) = &mut imported {
                 restore_network(&a.network, &mut b.network);
+                if a.udp_over_tcp && !a.udp_enabled() && b.network.as_deref() == Some("tcp") {
+                    b.network.clone_from(&a.network);
+                }
                 if a.encryption.is_none() && b.encryption.as_deref() == Some("auto") {
                     b.encryption = None;
                 }

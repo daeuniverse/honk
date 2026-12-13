@@ -1,7 +1,15 @@
 use crate::proxy::uot::{
     AddrFrame, AddrFraming, FrameBounds, MAX_PACKET_SIZE, copy_frame, release_drained_jumbo,
 };
+use crate::proxy::{
+    AsyncReadWrite, FramePoison, MultiTargetTransport, PacketSend, PacketSlots, PacketTransport,
+    RecvUdpFuture, SendUdpFuture, chain::UdpExit, packet::frame_storage,
+};
 use bytes::{BufMut, BytesMut};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 use std::{io, net::SocketAddr};
 
 const MAX_BUFFERED_BYTES: usize = 2 * (2 + MAX_PACKET_SIZE);
@@ -31,7 +39,7 @@ async fn refill(
     if n == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "UoT stream frame exceeds buffer limit",
+            super::UotFramingError("UoT stream frame exceeds buffer limit"),
         ));
     }
     let got = if buffered.is_empty() && !buffered.try_reclaim(1) {
@@ -52,7 +60,7 @@ async fn refill(
     if got == 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            "VLESS packet stream closed",
+            "packet stream closed",
         ));
     }
     Ok(())
@@ -60,7 +68,7 @@ async fn refill(
 
 #[derive(Default)]
 pub(crate) struct Decoder {
-    pub(super) buffered: BytesMut,
+    pub(in crate::proxy) buffered: BytesMut,
 }
 
 impl Decoder {
@@ -83,7 +91,7 @@ impl Decoder {
         if self.buffered.len().saturating_add(data.len()) > MAX_BUFFERED_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "UoT stream frame exceeds buffer limit",
+                super::UotFramingError("UoT stream frame exceeds buffer limit"),
             ));
         }
         self.buffered.extend_from_slice(data);
@@ -134,7 +142,7 @@ impl AddrDecoder {
         if self.buffered.len().saturating_add(data.len()) > MAX_ADDR_BUFFERED_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "UoT stream frame exceeds buffer limit",
+                super::UotFramingError("UoT stream frame exceeds buffer limit"),
             ));
         }
         self.buffered.extend_from_slice(data);
@@ -150,6 +158,271 @@ impl AddrDecoder {
         self.framing
             .take_frame(&mut self.buffered, output, target, target_domain)
     }
+}
+
+type Reader = tokio::io::ReadHalf<Box<dyn AsyncReadWrite>>;
+
+struct PacketWriter {
+    stream: tokio::io::WriteHalf<Box<dyn AsyncReadWrite>>,
+    /// UoT request, sent in front of the first datagram.
+    setup: Option<bytes::Bytes>,
+    scratch: Vec<u8>,
+}
+
+/// A single writer declares one frame before handing over its first byte.
+/// Until flush completes no second frame can enter the relay duplex.
+pub(in crate::proxy) struct FrameBudget {
+    pub(in crate::proxy) remaining: AtomicUsize,
+    pub(in crate::proxy) declared: AtomicUsize,
+}
+
+impl FrameBudget {
+    pub(in crate::proxy) fn new(bytes: usize) -> Self {
+        Self {
+            remaining: bytes.into(),
+            declared: 0.into(),
+        }
+    }
+
+    fn declare(&self, size: usize) -> io::Result<()> {
+        if size > self.remaining.load(Ordering::Acquire) {
+            self.remaining.store(0, Ordering::Release);
+            return Err(crate::proxy::source_drained());
+        }
+        self.declared.store(size, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Non-connect UoT v2 over a TCP command stream: the request names the
+/// first destination, then every datagram in both directions carries its own
+/// address, so one stream serves all destinations of a client source and
+/// replies keep their real source. The request and first datagram share one
+/// write; the open-time target is the default for ordinary sends and the only
+/// domain a reply source may project back to.
+pub(crate) struct StreamUotTransport {
+    reader: tokio::sync::Mutex<(Reader, AddrDecoder)>,
+    backlog: AtomicBool,
+    writer: tokio::sync::Mutex<PacketWriter>,
+    poison: FramePoison,
+    target: SocketAddr,
+    target_domain: Option<Box<str>>,
+    reply_ports: crate::proxy::addr::ReplyPorts,
+    tls_handoff: Option<bool>,
+    exit: Option<UdpExit>,
+    budget: Option<Arc<FrameBudget>>,
+}
+
+impl StreamUotTransport {
+    pub(in crate::proxy) fn new(
+        stream: Box<dyn AsyncReadWrite>,
+        target: SocketAddr,
+        target_domain: Option<Box<str>>,
+        request: bytes::Bytes,
+        tls_handoff: Option<bool>,
+    ) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            reader: tokio::sync::Mutex::new((reader, AddrDecoder::new(AddrFraming::UOT_V1))),
+            backlog: AtomicBool::new(false),
+            writer: tokio::sync::Mutex::new(PacketWriter {
+                stream: writer,
+                setup: Some(request),
+                scratch: Vec::new(),
+            }),
+            poison: FramePoison::default(),
+            target,
+            target_domain,
+            reply_ports: Default::default(),
+            tls_handoff,
+            exit: None,
+            budget: None,
+        }
+    }
+
+    pub(in crate::proxy) fn bounded(
+        mut self,
+        budget: Arc<FrameBudget>,
+        exit: Option<UdpExit>,
+    ) -> Self {
+        self.budget = Some(budget);
+        self.exit = exit;
+        self
+    }
+
+    fn locate(&self, error: io::Error) -> io::Error {
+        if let Some(exit) = self.exit
+            && error
+                .get_ref()
+                .is_some_and(|e| e.is::<super::UotFramingError>())
+        {
+            let cause = io::Error::new(error.kind(), crate::proxy::NodeFailure(error.into()));
+            return crate::proxy::HopIoFailure::io(exit.index, cause, false);
+        }
+        error
+    }
+
+    /// All sends serialize here so a withdrawn first send leaves setup for the next view.
+    async fn send_inner(
+        &self,
+        target: SocketAddr,
+        domain: Option<&str>,
+        data: &[u8],
+        confirmed: bool,
+        admitted: Option<&AtomicBool>,
+        current: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> std::io::Result<()> {
+        let mut writer = self.writer.lock().await;
+        let PacketWriter {
+            stream,
+            setup,
+            scratch,
+        } = &mut *writer;
+        let prefix = setup.as_deref().unwrap_or_default();
+        let size = AddrFraming::packet_len(target, domain, data, MAX_PACKET_SIZE)?;
+        if let Some(budget) = &self.budget {
+            self.poison.check()?;
+            if current.is_some_and(|live| !live()) {
+                return Err(crate::proxy::PacketRejection::Cancelled.into());
+            }
+            budget.declare(prefix.len() + size)?;
+        }
+        let mut jumbo = Vec::new();
+        let frame = frame_storage(scratch, &mut jumbo, prefix.len() + size);
+        frame.extend_from_slice(prefix);
+        AddrFraming::UOT_V1.put_packet(frame, target, domain, data);
+        self.poison
+            .write_frame(stream, frame, admitted, self.tls_handoff, current)
+            .await?;
+        if confirmed {
+            crate::runtime::flow_observation::milestone(
+                crate::runtime::flow_observation::Milestone::TargetRequestSent,
+            );
+        }
+        *setup = None;
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for StreamUotTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamUotTransport")
+            .field("target", &self.target)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PacketTransport for StreamUotTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+
+    fn relay_addr(&self) -> SocketAddr {
+        self.target
+    }
+
+    fn allows_full_cone_replies(&self) -> bool {
+        true
+    }
+
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if let Some(reason) = send.refusal(
+            (send.destination.is_some() || self.budget.is_some()) && self.tls_handoff.is_some(),
+        ) {
+            return SendUdpFuture::Rejected(reason);
+        }
+        let (target, domain) = send.target(self.target, self.target_domain.as_deref());
+        let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
+        SendUdpFuture::stateful(self.send_inner(
+            target,
+            domain,
+            send.data,
+            send.confirmed,
+            send.admitted,
+            send.current,
+        ))
+    }
+
+    fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        RecvUdpFuture::new(async move {
+            let (first, rest) = slots.split()?;
+            let mut reader = self.reader.lock().await;
+            let (stream, decoder) = &mut *reader;
+            let domain = self.reply_ports.bind(self.target_domain.as_deref());
+            let result = std::future::poll_fn(|cx| {
+                // A refill consumes bytes into the persistent decoder before it can return Pending.
+                std::pin::pin!(decoder.read_packet(stream, first, self.target, domain)).poll(cx)
+            })
+            .await
+            .and_then(|(len, peer)| {
+                let mut filled = 0;
+                AddrFraming::UOT_V1.drain_tail(
+                    &mut decoder.buffered,
+                    rest,
+                    &mut filled,
+                    self.target,
+                    domain,
+                    |_| Ok(()),
+                )?;
+                Ok((1 + filled, (len, peer)))
+            });
+            release_drained_jumbo(&mut decoder.buffered);
+            self.backlog
+                .store(!decoder.buffered.is_empty(), Ordering::Release);
+            let (count, packet) = result.map_err(|e| self.locate(e))?;
+            slots.filled(packet);
+            Ok((count, Some(packet)))
+        })
+    }
+
+    fn receive_backlog(&self) -> bool {
+        self.backlog.load(Ordering::Acquire)
+    }
+}
+
+impl MultiTargetTransport for StreamUotTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
+    }
+
+    fn budget_exhausted(&self) -> bool {
+        self.budget
+            .as_ref()
+            .is_some_and(|b| b.remaining.load(Ordering::Acquire) == 0)
+    }
+
+    fn frame_stream_torn(&self) -> bool {
+        self.poison.is_set()
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn addressed_uot_batch_preserves_short_tail_and_backlog() {
+    use crate::proxy::DatagramSlot;
+    use tokio::io::AsyncWriteExt;
+    let (client, mut server) = tokio::io::duplex(1024);
+    let peer = "192.0.2.1:53".parse().unwrap();
+    let udp = StreamUotTransport::new(Box::new(client), peer, None, bytes::Bytes::new(), None);
+    for byte in 1..=4 {
+        server
+            .write_all(&[0, 192, 0, 2, 1, 0, 53, 0, 1, byte])
+            .await
+            .unwrap();
+    }
+    let mut slots = [DatagramSlot::new(1), DatagramSlot::new(0)];
+    assert_eq!(udp.recv_packets(&mut slots).await.unwrap(), 1);
+    assert_eq!(slots[0].take_packet().unwrap(), Some((&[1][..], peer)));
+    assert!(udp.receive_backlog());
+    slots[1] = DatagramSlot::new(1);
+    assert_eq!(udp.recv_packets(&mut slots).await.unwrap(), 2);
+    for (slot, byte) in slots.iter_mut().zip([2, 3]) {
+        assert_eq!(slot.take_packet().unwrap(), Some((&[byte][..], peer)));
+    }
+    let mut last = [0];
+    assert_eq!(udp.recv_packet(&mut last).await.unwrap(), (1, peer));
+    assert_eq!(last, [4]);
+    assert!(!udp.receive_backlog());
 }
 
 #[cfg(test)]

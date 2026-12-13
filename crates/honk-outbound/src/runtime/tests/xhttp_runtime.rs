@@ -15,6 +15,7 @@ fn xhttp_node(protocol: NodeProtocol) -> Node {
 async fn xhttp_ownership_survives_reload_but_dns_and_ephemeral_are_independent() {
     for protocol in [
         NodeProtocol::Trojan,
+        #[cfg(feature = "rprx")]
         NodeProtocol::VMess,
         #[cfg(feature = "rprx")]
         NodeProtocol::VLess,
@@ -882,4 +883,34 @@ async fn one_dial_credit_opens_two_limit_one_carriers_without_retaining_setup_ad
         peer.abort();
         assert!(peer.await.unwrap_err().is_cancelled());
     }
+}
+
+#[cfg(feature = "rprx")]
+#[tokio::test]
+async fn vmess_xhttp_commit_checks_retirement() -> anyhow::Result<()> {
+    use crate::proxy::{PacketOutbound, vmess::VmessHandler};
+    let (addr, peer, _, mut closed) = h2_preparation_peer(false).await;
+    let mut n = xhttp_node_at(NodeProtocol::VMess, addr);
+    n.vmess_mut().unwrap().udp_over_tcp = true;
+    n.id = n.derive_id();
+    let timeout = Duration::from_secs(3);
+    for retired in [true, false] {
+        let generation = OutboundRuntimeRegistry::build(std::slice::from_ref(&n))?;
+        let r = generation.get(&n.id).unwrap();
+        let p = VmessHandler
+            .dial_udp_transport_speculative_runtime(r.clone(), addr, None, timeout)
+            .await?;
+        assert_eq!(r.warm_counts().sessions, 0);
+        if retired {
+            generation.retire_reusable_state().await;
+        }
+        let t = p.commit().await;
+        assert_eq!(t.is_err(), retired);
+        assert_eq!(r.warm_counts().sessions, usize::from(!retired));
+        drop(t);
+        generation.shutdown().await;
+        tokio::time::timeout(timeout, closed.recv()).await?.unwrap();
+    }
+    peer.abort();
+    Ok(())
 }

@@ -437,9 +437,7 @@ impl NodeRuntime {
     }
 
     fn build_xhttp(node: &Node) -> Option<Arc<crate::proxy::transport::xhttp::XhttpRuntime>> {
-        if node.protocol() == honk_config::types::NodeProtocol::VLess
-            && !crate::proxy::ProxyRegistry::builtin_protocol_available(node.protocol())
-        {
+        if !crate::proxy::ProxyRegistry::builtin_protocol_available(node.protocol()) {
             return None;
         }
         crate::proxy::transport::xhttp::XhttpRuntime::new(node)

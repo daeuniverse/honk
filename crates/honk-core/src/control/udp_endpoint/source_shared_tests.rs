@@ -40,6 +40,7 @@ struct MemoryTransport {
     fixed_target_sends: AtomicUsize,
     received_packets: AtomicUsize,
     first_send_credit: Semaphore,
+    spent: AtomicBool,
     fail_send: AtomicBool,
     stall_before_admission: AtomicBool,
     cancelled_sends: AtomicUsize,
@@ -59,6 +60,7 @@ impl MemoryTransport {
             fixed_target_sends: AtomicUsize::new(0),
             received_packets: AtomicUsize::new(0),
             first_send_credit: Semaphore::new(1),
+            spent: AtomicBool::new(false),
             fail_send: AtomicBool::new(false),
             stall_before_admission: AtomicBool::new(false),
             cancelled_sends: AtomicUsize::new(0),
@@ -198,6 +200,9 @@ impl MultiTargetTransport for MemoryTransport {
         Some("127.0.0.1:2".parse().unwrap())
     }
 
+    fn budget_exhausted(&self) -> bool {
+        self.spent.load(Ordering::Acquire)
+    }
     fn frame_stream_torn(&self) -> bool {
         self.torn.load(Ordering::SeqCst)
     }
@@ -1583,4 +1588,60 @@ async fn first_empty_burst_reconciles_only_a_reply_after_submission_started() {
     assert!(!view.record_send_start());
     drop((view, lease));
     f.shutdown().await;
+}
+
+#[tokio::test]
+async fn spent_source_rotates_without_blame() {
+    for path in ["send", "receive", "attach", "idle"] {
+        let f = Fixture::new(false, 16).await;
+        let a = f.flow(0, b"first").await;
+        let b = f.flow(1, b"sibling").await;
+        let old = f.transport();
+        f.prime_failure_threshold();
+        if path == "receive" {
+            old.inject
+                .send(Err(honk_outbound::proxy::source_drained()))
+                .unwrap();
+        } else {
+            old.spent.store(true, Ordering::Release);
+            match path {
+                "attach" => {
+                    let next = tokio::time::timeout(
+                        TEST_TIMEOUT,
+                        f.fresh(f.client(), None).commit(&f.pool),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(f.live.load(Ordering::SeqCst), 2);
+                    drop(next);
+                }
+                "idle" => {
+                    if let EndpointTransport::Source(view) = &a.transport {
+                        view.flow_idle_expired();
+                    }
+                }
+                _ => f.enqueue(f.client(), f.target(0), b"not admitted"),
+            }
+        }
+        f.wait_until("spent receiver lease", || {
+            f.pool.sources.is_empty() && f.pool.is_empty()
+        })
+        .await;
+        assert!(f.node_alive());
+        assert_eq!(old.sent().len(), 2);
+        for ep in [a, b] {
+            let EndpointTransport::Source(view) = &ep.transport else {
+                unreachable!()
+            };
+            assert!(matches!(
+                view.score_retirement(),
+                Some(SourceRetirement::Neutral(ScoreOutcome::Cancelled))
+            ));
+        }
+        drop(f.flow(0, b"fresh").await);
+        assert_eq!(old.sent().len(), 2);
+        drop(old);
+        f.shutdown().await;
+    }
 }

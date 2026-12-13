@@ -19,11 +19,23 @@ async fn parsed_vless_has_no_backend_without_rprx() {
         "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:9?security=none&mux=h2mux&udp=1",
         "vless://00000000-0000-4000-8000-000000000001@127.0.0.1:9?security=none&type=xhttp",
     ] {
-        assert_no_vless_backend(Node::from_share_link(link).unwrap()).await;
+        assert_no_backend(Node::from_share_link(link).unwrap()).await;
     }
 }
 
-async fn assert_no_vless_backend(node: Node) {
+const VMESS_UOT: &str = "vmess://YXV0bzowMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDFAMTI3LjAuMC4xOjk=?packetEncoding=uot-v2";
+
+#[tokio::test]
+async fn vmess_uot_has_no_backend_without_rprx() {
+    let node = Node::from_share_link(&format!("{VMESS_UOT}&type=xhttp")).unwrap();
+    assert!(node.vmess().unwrap().udp_enabled());
+    assert!(!honk_outbound::descriptor::node_carries_udp(&node, |_| {
+        None
+    }));
+    assert_no_backend(node).await;
+}
+
+async fn assert_no_backend(node: Node) {
     let generation = Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap());
     let fork = generation.fork_for_dns().unwrap();
     let mut ephemeral = NodeRuntime::try_ephemeral_guarded(&node).unwrap();
@@ -216,20 +228,10 @@ fn udp_selection_skips_uncompiled_bound_hops_before_policy() {
     let front = Node::from_share_link("socks5://127.0.0.1:1080#front").unwrap();
     let land = Node::from_share_link("trojan://secret@127.0.0.1:443#land").unwrap();
     let vless = Node::from_share_link(&format!("vless://{UUID}@127.0.0.1:9#vless")).unwrap();
-    let mut vmess = Node {
-        name: "vmess".into(),
-        host: "127.0.0.1".into(),
-        address: "127.0.0.1:9".into(),
-        port: 9,
-        outbound: OutboundConfig::Vmess(VmessConfig {
-            uuid: Some(UUID.into()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    vmess.id = vmess.derive_id();
+    let vmess = Node::from_share_link(VMESS_UOT).unwrap();
     for hops in [
         &[&vmess, &land][..],
+        &[&front, &vmess],
         &[&front, &vmess, &land],
         &[&front, &vless],
     ] {

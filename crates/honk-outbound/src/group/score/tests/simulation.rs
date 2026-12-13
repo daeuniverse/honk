@@ -2841,3 +2841,31 @@ fn live_nested_root_never_spends_child_exploration() {
     manager.notify_network_change();
     assert!(route.admit(Instant::now()).is_err());
 }
+
+#[test]
+fn vmess_udp_pressure_requires_independent_carried_udp() {
+    for affinity in [false, true] {
+        let nodes=[Node::from_share_link("vmess://YXV0bzowMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDFAMTI3LjAuMC4xOjk=?packetEncoding=uot-v2#v").unwrap()];
+        let mut g = group("g", &nodes);
+        g.tcp_udp_affinity = affinity;
+        let gm = GroupManager::new(&[g], &nodes);
+        let runtime = OutboundRuntimeRegistry::build(&nodes).unwrap();
+        gm.bind_transport_quality(&runtime);
+        for (net, domain) in [(Tcp, ProbeDomain::Tcp), (Udp, ProbeDomain::DataUdp)] {
+            gm.selection_plan_for_target(
+                "g",
+                &ScoreSelectionContext::aggregate(net, domain, IpVersion::V4),
+            );
+        }
+        runtime
+            .get(&nodes[0].id)
+            .unwrap()
+            .transport_quality()
+            .report(false, Both, Instant::now());
+        gm.observe_transport_quality();
+        assert_eq!(
+            gm.score_reason_snapshot()[0].udp.carrier_pressure,
+            u64::from(cfg!(feature = "rprx") && !affinity)
+        );
+    }
+}

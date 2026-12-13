@@ -162,6 +162,22 @@ fn source_path_selects_shared_exactly_for_the_registered_slots() {
 }
 
 #[test]
+fn vmess_shared_source_requires_uot_and_permission() {
+    let registry = production();
+    let mut n = node(NodeProtocol::VMess);
+    for (enabled, network) in [(false, None), (true, Some("tcp")), (true, None)] {
+        let v = n.vmess_mut().unwrap();
+        v.udp_over_tcp = enabled;
+        v.network = network.map(Into::into);
+        let expected = enabled && network.is_none() && cfg!(feature = "rprx");
+        assert_eq!(
+            source_path(&registry, &n, 53),
+            expected.then_some(SharedSourceKey::Shared)
+        );
+    }
+}
+
+#[test]
 fn the_registered_slot_alone_selects_the_shared_path() {
     let socks5 = node(NodeProtocol::Socks5);
     assert_eq!(

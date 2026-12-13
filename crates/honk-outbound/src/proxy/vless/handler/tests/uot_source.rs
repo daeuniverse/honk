@@ -1,4 +1,5 @@
 use super::*;
+use crate::proxy::uot::stream::StreamUotTransport;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // An independent UoT v2 non-connect peer: every byte is spelled out from the
@@ -40,12 +41,12 @@ fn uot_pair(
     target: &str,
     domain: Option<&str>,
     request: &'static [u8],
-) -> (Arc<VlessUotTransport>, tokio::io::DuplexStream) {
+) -> (Arc<StreamUotTransport>, tokio::io::DuplexStream) {
     let (client, server) = tokio::io::duplex(1 << 20);
-    let transport = VlessUotTransport::new(
+    let transport = StreamUotTransport::new(
         Box::new(client),
         sock(target),
-        domain,
+        domain.map(Into::into),
         bytes::Bytes::from_static(request),
         Some(false),
     );
@@ -64,7 +65,7 @@ async fn read_exact(wire: &mut tokio::io::DuplexStream, len: usize) -> Vec<u8> {
     buffer
 }
 
-async fn recv(transport: &VlessUotTransport) -> (Vec<u8>, SocketAddr) {
+async fn recv(transport: &StreamUotTransport) -> (Vec<u8>, SocketAddr) {
     let mut buffer = vec![0; u16::MAX as usize];
     let (size, peer) = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -118,7 +119,7 @@ async fn idle_and_drained_decoder_residency() {
     let (reader, reads) =
         crate::test_support::stream_frame::observed_read(std::io::Cursor::new(wire));
     let stream = tokio::io::join(reader, tokio::io::sink());
-    let t = VlessUotTransport::new(
+    let t = StreamUotTransport::new(
         Box::new(stream),
         sock(A),
         None,
@@ -182,7 +183,7 @@ async fn warm_frame_io() {
 #[tokio::test]
 async fn single_datagram_waits_for_flush() {
     let (stream, peer) = tokio::io::duplex(1);
-    let transport = VlessUotTransport::new(
+    let transport = StreamUotTransport::new(
         Box::new(tokio::io::BufWriter::with_capacity(128, stream)),
         sock(A),
         None,
@@ -246,7 +247,7 @@ async fn checked_uot_send_retains_setup_before_custody_and_completes_after_custo
         let (mut client, mut wire) = tokio::io::duplex(32);
         let prior = vec![0xee; 32 - free];
         client.write_all(&prior).await.unwrap();
-        let transport = VlessUotTransport::new(
+        let transport = StreamUotTransport::new(
             Box::new(client),
             sock(A),
             None,
@@ -297,7 +298,7 @@ async fn checked_uot_first_flush_reports_its_request() {
     use crate::runtime::flow_observation::Milestone;
 
     let (client, mut wire) = tokio::io::duplex(64);
-    let transport = VlessUotTransport::new(
+    let transport = StreamUotTransport::new(
         Box::new(client),
         sock(A),
         None,
@@ -470,7 +471,7 @@ async fn dropping_a_uot_transport_closes_its_stream() {
 #[tokio::test]
 async fn uot_cancelled_partial_write_poisons_the_shared_stream() {
     let (client, mut wire) = tokio::io::duplex(16);
-    let transport = VlessUotTransport::new(
+    let transport = StreamUotTransport::new(
         Box::new(client),
         sock(A),
         None,

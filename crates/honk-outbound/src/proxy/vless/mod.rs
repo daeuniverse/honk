@@ -144,7 +144,6 @@ pub(crate) trait ReadyMux: crate::proxy::MuxSession {
 
 impl ReadyMux for cool::VlessCoolSession {}
 pub(crate) mod cool;
-pub(crate) mod decoder;
 mod encryption;
 mod handler;
 pub(crate) mod mux;

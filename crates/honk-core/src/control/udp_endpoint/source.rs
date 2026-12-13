@@ -330,7 +330,22 @@ impl SourceOwner {
         }))
     }
 
+    // Called outside the owner state lock and source map guards. Withdrawal
+    // wakes the receiver, whose lease removes only this owner from the index.
+    fn retire_if_drained(&self) -> bool {
+        if !self.transport.budget_exhausted() {
+            return false;
+        }
+        if let Some(pool) = self.pool.upgrade() {
+            pool.retire_source_neutral(self, ScoreOutcome::Cancelled);
+        }
+        true
+    }
+
     fn attach(self: &Arc<Self>) -> Option<SourceAttachment> {
+        if self.retire_if_drained() {
+            return None;
+        }
         let mut state = self.state.lock();
         if state.retirement.is_some() {
             return None;
@@ -480,7 +495,8 @@ impl SourceOwner {
     }
 
     pub(super) fn handle_transport_error(&self, error: &io::Error) -> bool {
-        {
+        // A simultaneous carrier fault must retain its original attribution.
+        if !honk_outbound::proxy::is_source_drained(error) {
             let mut state = self.state.lock();
             if !self.transport.is_interruption(error) {
                 state.intentional_sender = 0;
@@ -549,6 +565,9 @@ impl SourceOwner {
     }
 
     fn flow_idle_expired(&self) {
+        if self.retire_if_drained() {
+            return;
+        }
         let origin = self.no_reply_origin();
         if let Some(pool) = self.pool.upgrade()
             && self.start_retiring_without_reply(origin)
@@ -558,6 +577,9 @@ impl SourceOwner {
     }
 
     fn idle_expired(&self) {
+        if self.retire_if_drained() {
+            return;
+        }
         if let Some(pool) = self.pool.upgrade() {
             if !packet_binding_active(self.packet_source.as_ref())
                 || !self.sent.load(Ordering::Acquire)
@@ -761,6 +783,9 @@ impl SourceEndpoint {
     ) -> io::Result<Option<Instant>> {
         let first_send = endpoint.evidence.as_deref().filter(|_| confirmed);
         let reusable = self.owner.transport.send_usable().await;
+        if !reusable && self.owner.retire_if_drained() {
+            return Err(honk_outbound::proxy::source_drained());
+        }
         let mut active = {
             let mut state = self.owner.state.lock();
             if self.retired.load(Ordering::Acquire) {

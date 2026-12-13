@@ -480,8 +480,14 @@ pub trait MultiTargetTransport: PacketTransport {
     fn reuse_attachment(&self) -> Option<Option<SocketAddr>> {
         Some(self.carrier_addr())
     }
+    /// This association spent its finite stream budget; a fresh session may replace it.
+    fn budget_exhausted(&self) -> bool {
+        false
+    }
     fn send_usable(&self) -> SourceSendReadiness<'_> {
-        futures_util::future::Either::Left(std::future::ready(!self.frame_stream_torn()))
+        futures_util::future::Either::Left(std::future::ready(
+            !self.frame_stream_torn() && !self.budget_exhausted(),
+        ))
     }
 
     /// Optional atomic wire I/O; joined stream carriers retain their original send future.

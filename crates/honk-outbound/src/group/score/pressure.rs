@@ -37,9 +37,13 @@ impl GroupManager {
                     node_id: runtime.node.id,
                     groups,
                     udp_carried: runtime.udp_capable
+                        && crate::proxy::ProxyRegistry::builtin_protocol_available(
+                            runtime.node.protocol(),
+                        )
                         && matches!(
                             runtime.node.protocol(),
                             honk_config::types::NodeProtocol::Trojan
+                                | honk_config::types::NodeProtocol::VMess
                                 | honk_config::types::NodeProtocol::VLess
                                 | honk_config::types::NodeProtocol::AnyTLS
                                 | honk_config::types::NodeProtocol::Hysteria2

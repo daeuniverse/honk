@@ -806,3 +806,37 @@ async fn quic_ech_discovery_only_after_validation_and_bad_rr_is_negative() {
     );
     crate::bootstrap::set_global(None);
 }
+
+#[tokio::test]
+async fn ws_ipv6_ip_san() -> anyhow::Result<()> {
+    let key = rcgen::KeyPair::generate()?;
+    let pem = rcgen::CertificateParams::new(vec!["2001:db8::1".into()])?
+        .self_signed(&key)?
+        .pem();
+    let mut store = X509StoreBuilder::new()?;
+    store.add_cert(X509::from_pem(pem.as_bytes())?)?;
+    let mut builder = SslConnector::builder(SslMethod::tls())?;
+    builder.set_cert_store(store.build());
+    builder.set_verify(SslVerifyMode::PEER);
+    let mut connector = build_connector(&test_node())?;
+    connector.connector = builder.build();
+    for (host, ok) in [
+        (None, true),
+        (Some("[2001:db8::1]:8443"), true),
+        (Some("2001:db8::2"), false),
+    ] {
+        let (port, peer) = spawn_sni_server(&pem, &key.serialize_pem());
+        let mut n = test_node();
+        n.host = "[2001:db8::1]".into();
+        let t = n.transport_mut().unwrap();
+        t.transport = "ws".into();
+        t.ws_host = host.map(Into::into);
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        assert_eq!(
+            connector.connect(&n.tls_server_name(), tcp).await.is_ok(),
+            ok
+        );
+        assert_eq!(peer.join().unwrap(), None);
+    }
+    Ok(())
+}

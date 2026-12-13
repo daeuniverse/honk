@@ -101,14 +101,14 @@ native socket 包在 `PacketTransport` 后面；tunnel 协议在自己的真实 
 
 `src/descriptor.rs` 里的 `ProtocolDescriptor` 是唯一的逐协议事实表。predicate 接
 收具体节点，因为 VLESS 的 `network` 和 TCP path，以及 Trojan 的 transport，会影
-响 capability 或 pooling。Trojan 与 AnyTLS 共用 `network_allows_udp`；VLESS 使用
-规范的 `VlessConfig::udp_enabled()`。
+响 capability 或 pooling。Trojan 与 AnyTLS 共用 `network_allows_udp`。VMess 和 VLESS
+分别使用各自的 `udp_enabled()` 判断 UDP 能力。
 
 | 协议 | `supports_udp` | `pool_ready_streams` | `pool_bare_tcp` | Generation runtime | 分享链接 scheme |
 | --- | --- | --- | --- | --- | --- |
 | Shadowsocks（含 2022） | 是 | 否 | 是 | `None` | `ss` |
 | Trojan | `network` 缺省或包含 `udp` 时 | 仅 `tcp`/空 transport | XHTTP 之外 | `None` | `trojan` |
-| VMess | 否 | 否 | XHTTP 之外 | `None` | `vmess` |
+| VMess | `udp_over_tcp` 为 `true` 且 `network` 允许 UDP 时 | 否 | XHTTP 之外 | `None` | `vmess` |
 | VLESS | `network` 允许 UDP 时 | 否 | direct TCP path 且非 XHTTP | `Vless` | `vless` |
 | SOCKS5 | 是 | 是 | 是 | `None` | `socks5`、`socks4`、`socks4a` |
 | Hysteria2 | 是 | 否 | 否 | `Quic` | `hysteria2`、`hysteria` |
@@ -155,14 +155,14 @@ capability 拒绝，调用方可以继续回退到配置中的冷候选。显式
 | `socks5` | SOCKS CONNECT | RFC 1928 UDP association。每个客户端源有一条控制流和一个连接到中继的 socket，供其所有目的地共用。每个 header 写入自己的目的地，每个应答返回真实线上来源（IPv4-mapped IPv6 规范化为 IPv4）。域名来源仅在等于拨号域名且端口一致时才投影为捕获的目标，其他名字不经 DNS 直接丢弃。发送时只写入拨号域名，其他名字以数值目标发出。被截断、RSV 非零、分片（`FRAG != 0`）或域名不是 UTF-8 的中继 datagram 只丢弃该包并记 DEBUG；未知 ATYP 或控制流 EOF 结束 association。协商和认证、ASSOCIATE 请求和应答（含中继域名解析）各有五秒超时。 |
 | `ss` / Shadowsocks 2022 | Shadowsocks stream | Shadowsocks packet framing；每个客户端源一个已连接的服务端 socket 与加密状态，可发往任意目的地（见下文） |
 | `trojan` | 共享 transport 上的 Trojan stream | `network` 允许 UDP 时使用 Trojan UDP framing；每个客户端源一条 associate 流，每个 frame 自带对端地址 |
-| `vmess` | VMess stream | 未实现 |
+| `vmess` | VMess stream | 启用时以 `CMD_TCP` 连接 `sp.v2.udp-over-tcp.arpa:0`，承载非连接模式 UoT v2 |
 | `vless` | 由独立 multiplex policy 选择 direct、H2 或 Mux.Cool | `network` 允许 UDP 时可用；encoding 与可选 UDP multiplex 决定路径 |
 | `hysteria2` | QUIC stream | Hysteria2 QUIC datagram |
 | `anytls` | AnyTLS 逻辑 stream | UoT v2 逻辑 stream |
 | `tuic` | TUIC v5 QUIC stream | QUIC datagram 或 uni-stream fallback |
 | `juicity` | Juicity QUIC stream | 每个客户端源一条长度分帧 QUIC bi stream，承载所有目的地 |
 | `wireguard` | WireGuard 用户态隧道内的 TCP 流 | 每个客户端 source 一个隧道内 UDP socket，可寻址所有被允许的目的地 |
-| `chain` | 各跳使用前缀提供的流或数据报，见[链式节点](#链式节点) | UDP 出口支持 Trojan、原生 VLESS 及 QUIC；配置链的 Trojan 出口还支持共享源 |
+| `chain` | 各跳使用前缀提供的流或数据报，见[链式节点](#链式节点) | UDP 出口支持 Trojan、VMess UoT v2、原生 VLESS 及 QUIC；配置链的 Trojan 或 VMess UoT v2 出口还支持共享源 |
 
 Shadowsocks 的传统 AEAD 和 2022 版本用一个 `MultiTargetTransport` 承载同一客户端
 source 的所有目的地。它只有一个连到服务端的带 mark socket 和一份加密状态。2022
@@ -176,12 +176,9 @@ source 的所有目的地。它只有一个连到服务端的带 mark socket 和
 功后提交。外层 socket 仍连接服务端，所以未经请求的对端能否到达客户端，取决于服务
 端自己的 NAT 行为。
 
-VMess 和 VLESS entry 只在 `rprx` feature 下编译，`honk-core` 和 `honk-tool` 的默
-认 feature 集启用了它。不带 `rprx` 时，这些节点形式仍能解析，但 registry 里没有
-对应的 entry，拨号会以普通的 `No handler for protocol` 拒绝。feature-off 构建不
-分配 VLESS runtime pool，也不分配 carrier semaphore。单元测试通过 `cfg(test)` 保
-留 backend 覆盖；feature 边界集成测试链接正常的 library，用来验证这两种构建的区
-别。
+`honk-core` 和 `honk-tool` 默认启用 `rprx`。关闭后仍可解析 VMess 和 VLESS 节点。
+普通 UDP 组选路会跳过这些叶子节点，直接拨号会返回 `MissingProtocolHandler`。
+该构建不会分配 VLESS 运行时池或载体信号量。后端单元测试需要 `rprx`，功能边界集成测试链接常规构建的库。
 
 ## Runtime 所有权与 reload
 
@@ -294,6 +291,8 @@ TCP -> optional TLS or REALITY -> optional WebSocket, gRPC or XHTTP -> protocol 
 以边缘 IP 为地址，分发域名只出现在该 header 中。因此，同一条共享路径为 Trojan、
 VMess 和 VLESS 提供一致的 TLS、REALITY、WS、gRPC 和 XHTTP 建立过程。
 
+VMess 和 VLESS 共用 `src/proxy/uot/stream.rs` 中的 `StreamUotTransport` 来处理非连接模式 UoT v2。首次写入合并 UoT 请求和带目的地址的首个数据报。需要确认的 VMess 发送会等到中继对直接下层写入端完成整帧的 `flush`。各条流分别记录自己的请求。单跳 XHTTP 选定候选后，先准入中继任务并发布连接，再发送 VMess 请求头。
+
 如果物理 WebSocket 连接的对端先正常关闭，VMess 就无法再发送空的上行结束记录。
 只有在完整响应通过校验、所有业务字节都已转发时，中继才将其视为正常结束。
 未发送的结束记录不会计为已发送；连接仍可写时，仍须发送并刷出该记录。
@@ -341,6 +340,9 @@ protobuf 单 bytes 字段 envelope。最多允许一个 16 KiB 的应用消息�
 
 VMess 在关闭 duplex 半边前记录 relay 返回的错误，使响应头及消息体解码
 失败传递到流 owner，而不是变成 EOF。
+VMess TCP 流和 UoT 关联的每个方向最多可用 65,536 个 AES-GCM 记录 nonce。用完后，下一条需要 nonce 的记录会返回 `BrokenPipe`。继续传输需要建立新会话，使用新密钥。
+
+上传保留序号 65,535 给唯一的空终止块，下载可使用全部 65,536 个序号。交接前检查整帧预算。耗尽时中性退役共享源，不重放、不惩罚节点。WebSocket 对端先关闭时最多缓冲 81,902 字节明文。
 
 #### XHTTP carrier 与逻辑流所有权
 
@@ -564,7 +566,7 @@ empty-first 或 poisoned-child 规则。request 和第一个 datagram 在一次�
 真实 sing-box 1.12.4 的 direct outbound 由第一个目的地决定形态。域名 request 之
 后，同名的逐包 FQDN 会被映射；数值 request 之后，逐包 FQDN 会报
 `invalid AddrPort: missing address`，并终止整个 association。H2MUX PacketAddr、
-AnyTLS、Trojan、SOCKS5 和 Shadowsocks 适用同一规则，即 `addr::dialed_name`。
+VMess UoT v2、AnyTLS、Trojan、SOCKS5 和 Shadowsocks 适用同一规则，即 `addr::dialed_name`。
 Juicity 未改动，也无法验证，因为没有 juicity-server 可用。
 
 类型化的 policy、size 和 carrier-capacity 拒绝都是终态的本地结果，与拥塞或
@@ -619,7 +621,7 @@ Mux.Cool 给各 scope 分配不同的 child SID，这些 SID 可以共享物理 
 Hysteria2 在 scope 的不同目的地之间复用一个 Session ID，TUIC 复用一个
 association ID。不同 scope 可以共用物理 QUIC connection，但不共用逻辑
 association。关闭 `rprx` 时，这些 QUIC source 路径以及它们的 shutdown join 仍可
-用；只有 VLESS 分支依赖这个 feature。
+用。VMess 和 VLESS 都需要 `rprx`。
 
 Hysteria2 和 TUIC 的两种接收模式都用既有的有界重组器保留实际回包来源。Hysteria2
 各分片的来源必须一致。TUIC 的后续分片可以省略地址，等第零片提供来源，即使第零片
@@ -1021,7 +1023,7 @@ runtime 准入校验这些绑定。`build_reusing_with_admission` 先构建或�
 
 只有经隧道拨号的一跳返回 `RealityMaskCertificate` 才触发整链重拨。从入口重试一次，关闭 hybrid key share。失败尝试交还载体和它所持的物理拨号额度，下一次尝试独立获取和持有额度，并沿用原始拨号的准入范围、固定地址、开始时间、进度和绝对期限。入口自身的 REALITY 重试仍由它的 `dial_runtime` 处理。
 
-UDP 出口可以在流上使用 Trojan 或原生 VLESS 封装，也可以在前缀 QUIC 连接上建立协议自身的 UDP 关联。纯流链保留对入口的原有限制。配置链的 Trojan 出口可共享源关联；组出口多跳路由按流建立传输，单跳折叠沿用节点自己的规则。
+UDP 出口可以在流上使用 Trojan、VMess UoT v2 或原生 VLESS 封装，也可以在前缀 QUIC 连接上建立协议自身的 UDP 关联。纯流链保留对入口的原有限制。配置链的 Trojan 或 VMess UoT v2 出口可共享源关联；组出口多跳路由按流建立传输，单跳折叠沿用节点自己的规则。
 
 UDP 健康跟随准入的实体路径、健康域和地址族。准备及发送完成都不会给出 UDP 成功证据，交付回复才确认路径。类型化传输故障可以定位到实体跳或有序前缀，见[出口存活](../reference/groups.md#出口存活)。
 

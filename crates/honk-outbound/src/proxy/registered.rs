@@ -98,7 +98,7 @@ macro_rules! with_rprx {
     (chain $($code:tt)*) => { $($code)* };
     ($emit:ident $args:tt {$($rows:tt)*}) => { $emit!{$args {$($rows)*
         VLess(backend: Arc<super::vless::VLessHandler>) => VLess, backend.as_ref(), [packet shared probeable warmable tunneled_tcp tunneled_packet];
-        VMess => VMess, &super::vmess::VmessHandler, [warmable probeable tunneled_tcp];
+        VMess => VMess, &super::vmess::VmessHandler, [packet shared warmable probeable tunneled_tcp tunneled_packet tunneled_shared];
     }} };
 }
 #[cfg(not(feature = "rprx"))]
@@ -197,6 +197,14 @@ impl RegisteredProtocol {
         with_rprx! { chain if let Self::VLess(handler) = self {
             return Box::pin(handler.dial_udp_hop(runtime, carrier, target, domain, options, Some(exit)));
         } }
+        with_rprx! { chain if matches!(self, Self::VMess) {
+            return Box::pin(async move {
+                let packet = super::vmess::VmessHandler::open_uot_over(
+                    &runtime.node, carrier, target, domain, options, Some(exit),
+                ).await?;
+                Ok(packet as Arc<dyn PacketTransport>)
+            });
+        } }
         if matches!(self, Self::Trojan) {
             return Box::pin(async move {
                 Ok(super::trojan::TrojanHandler::open_udp_over(
@@ -222,6 +230,15 @@ impl RegisteredProtocol {
         options: TunnelDialOptions,
         exit: super::chain::UdpExit,
     ) -> BoxFuture<'a, anyhow::Result<Arc<dyn MultiTargetTransport>>> {
+        with_rprx! { chain if matches!(self, Self::VMess) {
+            return Box::pin(async move {
+                let open = super::vmess::VmessHandler::open_uot_over(
+                    &runtime.node, carrier, target, domain, options, Some(exit),
+                );
+                let source = crate::runtime::flow_observation::without_target_milestones(open).await?;
+                Ok(source as Arc<dyn MultiTargetTransport>)
+            });
+        } }
         if matches!(self, Self::Trojan) {
             return Box::pin(async move {
                 Ok(crate::runtime::flow_observation::without_target_milestones(
@@ -242,7 +259,7 @@ impl RegisteredProtocol {
 
     pub fn leaf_shared_source_key(&self, node: &Node, port: u16) -> Option<super::SharedSourceKey> {
         use super::SharedSourceKey;
-        if !self.has_shared() {
+        if !self.has_shared() || node.vmess().is_some_and(|v| !v.udp_enabled()) {
             return None;
         }
         if let Some(config) = node.vless() {
