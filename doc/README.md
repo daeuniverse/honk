@@ -41,6 +41,7 @@ Migrate an existing configuration by release tag or by feature. / 按发行标�
 | --------- | --------- | ------ | ------ |
 | `v0.1.0-beta.1` | [en/v0.1.0-beta.1.md](./migration/en/v0.1.0-beta.1.md) | [zh/v0.1.0-beta.1.md](./migration/zh/v0.1.0-beta.1.md) | — |
 | `v0.1.0-beta.3` | [en/v0.1.0-beta.3.md](./migration/en/v0.1.0-beta.3.md) | [zh/v0.1.0-beta.3.md](./migration/zh/v0.1.0-beta.3.md) | — |
+| V2.3 upgrade / 升级（PR #483） | [English](./migration/en/refactor-layer.md) | [简体中文](./migration/zh/refactor-layer.md) | — |
 | Datapath backend blocks / 数据路径后端子块 | [English](./migration/en/datapath-v2.md) | [简体中文](./migration/zh/datapath-v2.md) | — |
 
 ## Operations / 运维

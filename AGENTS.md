@@ -1,6 +1,6 @@
 # AGENTS.md — honk
 
-Agent guide to understanding, building, testing, and modifying honk. Repository layout/conventions last verified against the tree on 2026-08-09.
+Agent guide to understanding, building, testing, and modifying honk.
 
 A rule is in force only while it is in context: re-read this file and the routed rules file when a conversation grows long or context is trimmed. Claims rest on current code and command output, not on memory or resemblance.
 
@@ -30,14 +30,14 @@ Maintaining this guide: a rule that binds every change goes in this file; a subs
 
 ## Project overview
 
-`honk` is a Rust transparent-proxy engine for Linux, **inspired by** [dae](https://github.com/daeuniverse/dae) (eBPF datapath and configuration surface) and [sing-box](https://github.com/SagerNet/sing-box) (outbound groups, multi-protocol dialers, Clash-compatible API). It is not a line-for-line port of either: the kernel path uses TC hooks with a restricted native-BPF routing policy compiled from userspace, while the userspace outbound/control stack follows sing-box-oriented designs.
+`honk` is a Rust transparent-proxy engine for Linux, **inspired by** [dae](https://github.com/daeuniverse/dae) (eBPF datapath and configuration surface) and [sing-box](https://github.com/SagerNet/sing-box) (outbound groups, multi-protocol dialers, Clash-compatible API). It is not a line-for-line port of either: the default kernel path uses TC hooks with a restricted native-BPF routing policy compiled from userspace, while the userspace outbound/control stack follows sing-box-oriented designs.
 
 - Omitted `datapath` or `datapath { tc {} }` selects TC: redirect and userspace relay, with NFQUEUE 320 for ambiguous LAN UDP when prerequisites pass. Its owned nftables table/chain installs no global `iptables` TPROXY rules. `datapath.xdp` and `datapath.tun` disable omitted NFQUEUE with `datapath-nfqueue-auto-disabled` Info and reject explicit enablement. See [configuration rules](.agents/rules/configuration.md).
 - `honk-config` provides shared types/parsers for original dae `{ section { ... } }`, the primary and only documented config syntax.
 - Status: **experimental alpha**. Expect breaking changes.
 - License: **GPL-3.0-only**. Repository: <https://github.com/daeuniverse/honk>
-- Docs: `README.md` / `README.zh.md` (bilingual overview, feature checklist, TODO list); matching `doc/en/` / `doc/zh/` / `doc/zh-TW/` trees under `doc/`, indexed by `doc/README.md`. Each has `configuration.md`, `design/` (overview/datapath/routing/nfqueue/control-plane/dns/outbound/groups), `reference/` (global/nodes/groups/routing/dns/subscription/assets/experimental/api/cli), and `operations/` runbooks; per-release configuration changes that affect an existing configuration live in `doc/migration/{en,zh}/<tag>.md` (one file per release tag). Lab benchmark tooling, evidence, and bilingual docs live only on `bench`.
-- `honk-dns` owns the compiled policy, exact cache and branch-local execution facts. `honk-core` owns transport, persistence, routing projection and HTTP observation; diagnostics never publish client routing facts.
+- Docs: `README.md` / `README.zh.md` give the project overview. [doc/README.md](doc/README.md) indexes the guides, design, reference and operations pages in `en/`, `zh/` and `zh-TW/`. Keep migration guides paired under `doc/migration/{en,zh}/` by release or feature and add both links to the index. See the [V2.3 upgrade guide](doc/migration/en/refactor-layer.md). Lab benchmark tooling, evidence, and bilingual docs live only on `bench`.
+- `honk-dns` owns the compiled policy, exact cache and branch-local execution facts. `honk-core` owns transport (including each `UpstreamPool` bootstrap address cache), persistence, routing projection and HTTP observation; diagnostics never publish client routing facts.
 
 ## Repository layout
 
@@ -52,7 +52,10 @@ Maintaining this guide: a rule that binds every change goes in this file; a subs
 ├── config.dae                # Full-featured example config (production-leaning)
 ├── config.min.dae            # Minimal example (good for --mock-ebpf dev)
 ├── example.dae               # Annotated example (Chinese comments)
-├── doc/                      # en/ + zh/ doc trees: guide, design/, reference/, operations/; migration/{en,zh}/<tag>.md
+├── doc/                      # README.md, en/, zh/, zh-TW/ and migration/{en,zh}/
+├── changes/                  # Changelog fragments; see changes/README.md
+├── tools/dae-parse/          # Go oracle for parser conformance
+├── fuzz/                     # Separate cargo-fuzz workspace and saved inputs
 ├── ci/                       # musl-builder.Dockerfile + build-musl.sh (alpine:3.24 static musl builds), fetch-doona.sh, CI gates and smoke scripts
 ├── .github/workflows/        # release.yml: tag-triggered test + native x86_64/aarch64 builds + GitHub Release
 └── crates/
@@ -67,7 +70,7 @@ Maintaining this guide: a rule that binds every change goes in this file; a subs
     ├── honk-xsk              # Linux XDP/AF_XDP device primitives for explicit consumers and the configured daemon; UMEM retained until process exit (workspace member)
     ├── honk-outbound         # Proxy handlers, groups, health checks (workspace member)
     ├── honk-core             # eBPF proxy engine, library + `honk-core` binary (workspace member)
-    ├── honk-tool             # `honk-tool` CLI toolbox: `sub` subscription/node probing (workspace member)
+    ├── honk-tool             # CLI: sub, bpf, diagnose, geosite and geoip (workspace member)
     └── honk-ebpf             # Kernel eBPF programs (EXCLUDED from workspace, own Cargo.lock)
 ```
 
@@ -75,7 +78,7 @@ Notable absences (referenced by older docs but **not in this tree**): `Makefile`
 
 ## Technology stack
 
-- **Language:** Rust, edition 2024 (workspace-wide, including the eBPF crate).
+- **Language:** Rust, edition 2024 in the workspace and the separate eBPF crate.
 - **Async runtime:** Tokio (`full`).
 - **Direct UDP I/O:** eligible native Linux XDP workers try one `io_uring` per owned realm shard; plain TUN uses epoll. Backend fallback occurs only during setup, never to replay in-flight sends.
 - **Allocator:** default-on `jemalloc` makes **jemalloc** global in shipped `honk-core` (musl malloc is slow under contention). Static musl builds compile `tikv-jemallocator` natively in `alpine:3.24` via `ci/build-musl.sh` (Rust uses jemalloc, C/C++ such as BoringSSL uses musl `mallocng`; `-stock` uses pure `mallocng`). `tikv-jemalloc-sys` lists `musl` in `NO_BG_THREAD_TARGETS`, so runtime `background_thread` stays off and unsupported on musl. Linux `main.rs` disables THP before Tokio, builds the runtime explicitly, and dispatches the top-level future onto a worker. jemalloc returns unused pages on its own decay schedule (no worker park hook or idle sweep); tune via `_RJEM_MALLOC_CONF` (`MALLOC_CONF` is ignored because symbols are `_rjem_`-prefixed).
@@ -91,7 +94,7 @@ Notable absences (referenced by older docs but **not in this tree**): `Makefile`
 - **HTTP downloads:** marked TCP or a routed tunnel + Hyper HTTP/1 + tokio-rustls/platform verifier for subscriptions, geodata and external UI downloads (one GET in `marked_http`); `url` supplies URL types and the `reqwest` 0.13 dev-dependency supplies API test clients. Keep platform CA roots and SAN validation, redirect credential stripping, proxy authentication precedence, body caps and cancellation-owned connection drivers.
 - **Error handling:** anyhow + thiserror 2.
 - **Misc:** socket2, ipnet, aho-corasick, lru, dashmap, parking_lot, h2 0.4 (urltest probes + DoH), tokio-tungstenite (WS transport), zip (external-UI download only), libsystemd (only `sd_notify`), nix (POSIX/Linux syscall wrappers), aes-gcm/chacha20poly1305/blake3/sha1/sha2/hmac/hkdf/md-5.
-- **Dev/test:** tempfile, tokio-test, rcgen 0.14, tokio-tungstenite, criterion 0.8 (DNS and UDP benchmarks).
+- **Dev/test:** tempfile, rcgen 0.14, tokio-tungstenite, criterion 0.8 (including DNS, UDP and reload benchmarks).
 
 See [design docs](doc/en/design/overview.md).
 
@@ -103,7 +106,7 @@ See [design docs](doc/en/design/overview.md).
 cargo check
 cargo build --release                 # whole workspace (needs cmake + C compiler + libclang for boring-sys)
 cargo build --release -p honk-core    # engine (default features: clash-api, jemalloc, rprx; mock eBPF)
-cargo test --all                      # full suite (see current validation guidance below)
+cargo test --all                      # default-feature workspace suite (see current validation guidance below)
 ```
 
 The root `rust-toolchain.toml` pins the host compiler; `crates/honk-ebpf/rust-toolchain.toml` pins the eBPF compiler and components. Real-eBPF and standalone eBPF builds: `.agents/rules/real-ebpf.md`. CI and releases consume the same files: `.agents/rules/release.md`.
@@ -114,19 +117,20 @@ The root `rust-toolchain.toml` pins the host compiler; `crates/honk-ebpf/rust-to
 | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `build` / `check` / `lint` / `fmt` / `fmt-check`                                              | `cargo build --release` / `check` / `clippy --all --all-targets --features honk-core/native-ui,honk-core/dns-syslog,honk-core/udp-bench,honk-core/dns-bench -- -D warnings` / `fmt --all` / `fmt --all -- --check`                                                                                                                                  |
 | `test-routing` | Complete pre-provisioned floor-kernel VM gate, including compiled routing goldens and failed-publication preservation; prerequisites in `honk-real-ebpf-tests` |
-| `test` / `test-ci` / `test-core` / `test-config` / `test-ebpf` | Test suites (`test` = full workspace; `test-ci` = nextest CI profile with `honk-core/native-ui,honk-core/dns-syslog`, per-test timeouts and JUnit; `test-core` = core + outbound + netstack unit/integration tests; `test-config` = config unit/integration tests; `test-ebpf` = honk-ebpf-common only) |
+| `test` / `test-ci` / `test-core` / `test-config` / `test-ebpf` | Test suites (`test` = default-feature workspace; `test-ci` = nextest CI profile with `honk-core/native-ui,honk-core/dns-syslog`, per-test timeouts and JUnit; `test-core` = core + outbound + netstack unit/integration tests; `test-config` = config unit/integration tests; `test-ebpf` = honk-ebpf-common only) |
 | `test-netns` | Depends on `test-routing`, sharing its single disposable-VM run of routing, real NFQUEUE/eBPF, ownership, lifecycle and exact SO_MARK tests |
 | `outbound-ci` / `outbound-ci-e2e`                                               | honk-outbound gate (`ci/outbound-ci.sh`: fmt + clippy + honk-config, honk-netstack & honk-outbound suites; `...-e2e` adds live hy2 e2e via `HONK_HY2_SERVER=`) — run after every outbound or netstack change                                                            |
-| `dns-ci`                                                                        | DNS subsystem gate (`ci/dns-ci.sh`: fmt + clippy + honk-config + honk-core dns/control + honk-outbound suites) — run after every DNS-path change                                                                                             |
-| `build-core` / `build-core-ebpf`                                                | honk-core with `ebpf` feature                                                                                                                                                                                                                |
+| `dns-ci` | DNS gate (`ci/dns-ci.sh`): fmt, Clippy, matcher, DNS, config, core DNS/control/audit and outbound library tests |
+| `parser-ci` / `fuzz-replay` | Compare with the pinned dae parser (Go, Python and network required) / replay saved config and netstack inputs on stable Rust |
+| `build-core` / `build-all` | Build `honk-core` with `ebpf` (`legacy-tc` includes `packet-ebpf`) |
 | `build-musl` / `build-musl-native` / `build-musl-embedded-ui` / `build-musl-tool` | Static host-arch (`x86_64`/`aarch64`) musl builds via `ci/build-musl.sh` (`alpine:3.24`, needs `docker`/`podman`; checks zero `INTERP`/`NEEDED` and `--version`). `build-musl` takes `features` (default `ebpf,native-api`, running `build-ebpf` if `ebpf` is set); `-native` builds exact `ebpf,native-api,rprx,jemalloc`; `-embedded-ui` fetches doona unless `HONK_DOONA_DIR` is set (`ebpf,native-ui`); `-tool` builds `honk-tool` |
-| `build-ebpf`                                                                    | eBPF object standalone (nightly, `bpfel-unknown-none`) — warns when `RUSTFLAGS` is set (it overrides the crate's `--btf` rustflags) and verifies the object actually has `.BTF` (aya refuses BTF-less objects)                               |
+| `build-ebpf` | Build and verify the `legacy-tc` (default) or `packet-ebpf` objects, BTF and receipts via `ci/ebpf-objects.sh` |
 | `run-debug`                                                                     | Build with ebpf, clean previous state, run with `config.dae` + external object                                                                                                                                                               |
 | `run-dae`                                                                       | Run with `config.dae` + `--mock-ebpf`                                                                                                                                                                                                        |
 | `debug-status` / `debug-config` / `debug-alive` / `debug-stats` / `watch-debug` | Query the clash HTTP API on :9090 (`/version`, `/configs`, `/proxies`, `/group/{n}/delay`, `/stats`, `/connections`)                                                                                                                         |
 | `bpf-progs` / `bpf-maps`                                                        | Inspect loaded BPF programs and pinned maps                                                                                                                                                                                                  |
 | `deploy-vyos HOST=...`                                                          | musl build + scp to a VyOS router                                                                                                                                                                                                            |
-| `clean` / `clean-all`                                                           | `cargo clean` / stop honk-core, remove `dae0`/`daens`, ephemeral BPF pins and policy routes while preserving `UDP_DECISION_SEQUENCE`                                                                                                         |
+| `clean` / `clean-all`                                                           | `cargo clean` / stop honk-core, remove `dae0`/`daens`, ephemeral BPF pins and policy routes while preserving `UDP_DECISION_SEQUENCE` and `ROUTING_GENERATION_SEQUENCE`                                                                                                         |
 | `cycle`                                                                         | `clean-all` + `build-core`                                                                                                                                                                                                                   |
 | `watch-core`                                                                    | `cargo watch` rebuild                                                                                                                                                                                                                        |
 
@@ -140,7 +144,9 @@ DNS syslog auditing is a default-off `dns-syslog` feature, independent of API
 features. Builds without it use zero-sized audit hooks and reject enabled audit
 at startup. Wire contract: `doc/en/design/dns-syslog.md`; implementation rules: `.agents/rules/configuration.md`.
 
-`just test-ci` requires `cargo-nextest` and selects `.config/nextest.toml`'s `ci` profile: no retries, a three-minute per-test timeout and no fail-fast. JUnit is written to `target/nextest/ci/junit.xml`; CI uploads it on failure. Plain `cargo test` remains supported.
+`just test-ci` requires `cargo-nextest` and selects `.config/nextest.toml`'s `ci` profile: no retries, a three-minute per-test timeout and no fail-fast. The recipe also runs the no-default-feature audit tests with `dns-syslog` off and on. JUnit is written to `target/nextest/ci/junit.xml`; CI uploads it on failure. Plain `cargo test` remains supported.
+
+Run `just dns-ci` after DNS changes. When editing a reference example, check `crates/honk-config/conformance/manifest.toml`: `fence` counts only `dae` blocks, starting at 1. Preserve each case’s input and wrapper. `just test-config` skips the feature-gated suites. Run `cargo test -p honk-config --features conformance --test conformance -- --nocapture` for local acceptance and diagnostics without the Go oracle, or `just parser-ci` for the full comparison.
 
 ```bash
 env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
@@ -208,7 +214,7 @@ Stop and ask before touching an area `CONTRIBUTING.md` §2 reserves, before anyt
 - Use `tracing` macros for logging; prefer structured fields (`info!(network = "tcp", outbound = %name, ...)`). Levels follow frequency × actionability: ERROR only when configured function is lost until an operator acts (committed-degraded activation, process exit, permanent subsystem death, invariant breach); WARN once per entered degraded state (fallback, ceiling, node/group unavailable, rejected candidate with the old config intact); INFO for low-rate lifecycle, operator outcomes and recovery; DEBUG for single connection/request/query outcomes and periodic maintenance. Log a failure once, at the layer that owns its stats/Score/recovery; repeat a persisting state at DEBUG, not per tick. A failure that repeats per query with no episode boundary (DNS SERVFAIL, singleflight saturation) uses `logging::warn_throttled!`: WARN at most every 10 s per site. Native `/api/v1/logs`, Clash `/logs` and the console all receive these levels.
 - Use `tokio` async/await and `tokio::select!` for long-lived loops.
 - Kernel/userspace structs belong in `honk-ebpf-common`; follow its stable `#[repr(C)]` layout and coordinated `honk-ebpf`/`honk-core` map-writer change rules.
-- Follow `cargo fmt --all` and keep `just lint` (all targets with `honk-core/native-ui,honk-core/udp-bench,honk-core/dns-bench`) and `cargo clippy --workspace --all-targets --no-default-features --features honk-core/udp-bench,honk-core/dns-bench -- -D warnings` clean.
+- Follow `cargo fmt --all` and keep `just lint` (all targets with `honk-core/native-ui,honk-core/dns-syslog,honk-core/udp-bench,honk-core/dns-bench`) and `cargo clippy --workspace --all-targets --no-default-features --features honk-core/udp-bench,honk-core/dns-bench -- -D warnings` clean.
 - Match the surrounding file's idioms; make minimal, scoped changes (no opportunistic cleanups).
 
 ## Commits and pull requests
