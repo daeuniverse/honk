@@ -413,12 +413,8 @@ impl ControlPlaneHandle {
                 IngressStream::Kernel(_) => None,
             },
         );
-        // Handshake failure and intercepted DNS can finish before sniffing.
-        if let IngressStream::Packet(stream) = &input
-            && let Some(mac) = stream.source_mac()
-            && let Some(flow) = observation.flow()
-        {
-            super::observation::update_input(flow, None, None, None, Some(mac));
+        if let IngressStream::Packet(stream) = &input {
+            observation.packet_mac(stream.source_mac());
         }
         let native_observer = observation
             .flow()

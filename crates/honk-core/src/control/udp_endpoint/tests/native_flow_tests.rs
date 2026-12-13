@@ -1052,6 +1052,7 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
         assert_eq!(page["flows"].as_array().unwrap().len(), 1);
         let id = page["flows"][0]["id"].as_str().unwrap();
         let detail = get(&format!("flows/{id}")).await;
+        assert_eq!(detail["input"]["src_mac"], serde_json::json!(mac));
         let steps = detail["trace"]["steps"].as_array().unwrap();
         let kernel_routes: Vec<_> = steps
             .iter()

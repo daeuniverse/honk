@@ -10,6 +10,13 @@ pub(crate) struct StartedBackend {
     pub(crate) interfaces: Option<(crate::daens::Dae0Guard, super::real::InterfaceHandoff)>,
 }
 
+#[cfg(feature = "legacy-tc")]
+fn attach_daens_programs(policy: &mut impl super::EbpfBackend) -> anyhow::Result<()> {
+    policy.attach_sk_lookup()?;
+    info!("tproxy_sk_lookup attached in daens");
+    policy.attach_dae0peer_ingress()
+}
+
 pub(crate) async fn start_backend(
     cli: &crate::Cli,
     config: &Config,
@@ -57,8 +64,7 @@ pub(crate) async fn start_backend(
         info!("dae0 programs attached");
         crate::daens::setup_daens_namespace(config.global.tproxy_mark, config.global.tproxy_port)?;
         info!("dae0peer moved to daens netns");
-        policy.attach_sk_lookup()?;
-        info!("tproxy_sk_lookup attached in daens");
+        attach_daens_programs(&mut policy)?;
         info!(
             "Using eBPF TC redirect datapath (tproxy_mark=0x{:x})",
             config.global.tproxy_mark
@@ -97,6 +103,18 @@ mod tests {
     use super::*;
     use crate::ebpf::{DatapathKind, PnameSupport};
     use clap::Parser;
+
+    #[cfg(feature = "legacy-tc")]
+    #[test]
+    fn tc_requires_both_daens_hooks() {
+        let mut policy = MockEbpfBackend::new();
+        attach_daens_programs(&mut policy).unwrap();
+        assert_eq!(policy.daens_hooks, ["sk_lookup", "dae0peer_ingress"]);
+
+        let mut policy = MockEbpfBackend::new();
+        policy.fail_peer_ingress = true;
+        assert!(attach_daens_programs(&mut policy).is_err());
+    }
 
     #[tokio::test]
     async fn packet_backends_start_closed_without_tc_authority() -> anyhow::Result<()> {

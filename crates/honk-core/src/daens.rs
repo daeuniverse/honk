@@ -85,7 +85,7 @@ pub(crate) fn create_dae0_link() -> anyhow::Result<(Dae0Guard, Dae0Setup)> {
     // Stale-state cleanup (previous run): drop the compat bind-mount (the
     // FD-held namespace dies with its owner process) and any leftover dae0.
     // The singleton lock guarantees no live sibling owns these names.
-    if is_mountpoint("/run/netns/daens") {
+    if is_mountpoint(DAENS_NS_PATH) {
         let _ = nix::mount::umount2(DAENS_NS_PATH, nix::mount::MntFlags::MNT_DETACH);
     }
     if let Ok(idx) = netlink::ifindex_of("dae0")
@@ -376,13 +376,8 @@ fn create_daens_namespace() -> anyhow::Result<&'static std::os::unix::io::OwnedF
         // every nsfs mount beneath it (lab ns pins included) on every
         // engine restart.
         let _ = std::fs::create_dir_all("/var/run/netns");
-        // /proc/mounts lists the real path (/var/run is a symlink to
-        // /run) — check the canonical path or every engine start
-        // mounts a fresh tmpfs over the registry, hiding iproute2's
-        // namespace files (the lab netns "disappears"). The tmpfs must
-        // be mounted BEFORE the target file is created, or the mount
-        // hides it and the bind below fails on a first clean deploy.
-        if !is_mountpoint("/run/netns") {
+        // Mount before creating the target file, or the tmpfs hides it.
+        if !is_mountpoint("/var/run/netns") {
             match nix::mount::mount(
                 Some("tmpfs"),
                 "/var/run/netns",
@@ -587,6 +582,9 @@ fn cleanup_dae0_interface(recorded_ifindex: Option<u32>) {
 
 /// Whether `path` is a mountpoint (appears in /proc/mounts).
 fn is_mountpoint(path: &str) -> bool {
+    // /proc/mounts reports the real path; even /run can point to /tmp/run.
+    let resolved = std::fs::canonicalize(path).ok();
+    let path = resolved.as_ref().and_then(|p| p.to_str()).unwrap_or(path);
     std::fs::read_to_string("/proc/mounts")
         .map(|m| m.lines().any(|l| l.split_whitespace().nth(1) == Some(path)))
         .unwrap_or(false)
@@ -614,6 +612,16 @@ pub(crate) fn create_test_dae0_pair() -> anyhow::Result<(Dae0Guard, Dae0Setup)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mountpoint_follows_symlinked_runtime_directory() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let run = dir.path().join("run");
+        std::os::unix::fs::symlink("/", &run)?;
+        assert!(is_mountpoint(run.join("proc").to_str().unwrap()));
+        assert!(!is_mountpoint(dir.path().join("missing").to_str().unwrap()));
+        Ok(())
+    }
 
     #[test]
     fn setup_rejects_zero_ifindex_and_zero_mac() {

@@ -337,6 +337,13 @@ impl ConnectionObservation {
         }))
     }
 
+    // Intercepted DNS and failed handshakes can finish before sniffing.
+    pub(in crate::control) fn packet_mac(&self, mac: Option<[u8; 6]>) {
+        if let (Some(flow), Some(mac)) = (self.flow(), mac) {
+            update_input(flow, None, None, None, Some(mac));
+        }
+    }
+
     pub(in crate::control) fn packet_facts(
         &mut self,
         process: ProcessMeta,
@@ -391,8 +398,9 @@ impl ConnectionObservation {
             record.flow.mark_gap(GapReason::NotInstrumented);
             return;
         }
+        let src_mac = handoff.mac_address();
         if record.network == Network::Tcp {
-            update_input(&record.flow, None, None, Some(handoff), None);
+            update_input(&record.flow, None, None, Some(handoff), src_mac);
         }
         record.flow.step(
             None,
@@ -407,7 +415,7 @@ impl ConnectionObservation {
                         pid: (handoff.pid != 0).then_some(handoff.pid),
                         uid: None,
                         process_path: (),
-                        src_mac: handoff.mac_address().map(crate::routing::mac_string),
+                        src_mac: src_mac.map(crate::routing::mac_string),
                         ingress: (),
                         domain_rule_ids: (),
                         dscp: (record.network == Network::Udp || handoff.dscp <= 63)
@@ -510,7 +518,7 @@ impl ConnectionObservation {
             sniff.domain.as_deref(),
             tcp_domain_source(sniff),
             handoff,
-            packet_mac,
+            handoff.and_then(HandoffResult::mac_address).or(packet_mac),
         );
     }
 
@@ -518,13 +526,13 @@ impl ConnectionObservation {
         &self,
         domain: Option<&str>,
         handoff: Option<&HandoffResult>,
-        conn_mac: Option<[u8; 6]>,
+        src_mac: Option<[u8; 6]>,
     ) {
         self.sniffed(
             domain,
             domain.map(|_| DomainSource::QuicSni),
             handoff,
-            conn_mac,
+            src_mac,
         );
     }
 
@@ -533,7 +541,7 @@ impl ConnectionObservation {
         domain: Option<&str>,
         source: Option<DomainSource>,
         handoff: Option<&HandoffResult>,
-        conn_mac: Option<[u8; 6]>,
+        src_mac: Option<[u8; 6]>,
     ) {
         if let Some(record) = self.record() {
             if let Some((process, dscp, mark)) = record.packet_facts {
@@ -549,7 +557,7 @@ impl ConnectionObservation {
                     mark,
                 );
             } else {
-                update_input(&record.flow, domain, source, handoff, conn_mac);
+                update_input(&record.flow, domain, source, handoff, src_mac);
             }
         }
     }
@@ -970,12 +978,12 @@ impl RecordedConnection {
     }
 }
 
-pub(super) fn update_input(
+fn update_input(
     flow: &FlowGuard,
     domain: Option<&str>,
     source: Option<DomainSource>,
     handoff: Option<&HandoffResult>,
-    conn_mac: Option<[u8; 6]>,
+    src_mac: Option<[u8; 6]>,
 ) {
     flow.update_input(
         domain,
@@ -984,10 +992,7 @@ pub(super) fn update_input(
             .and_then(|handoff| handoff.process_name())
             .as_deref(),
         handoff.and_then(|handoff| (handoff.pid != 0).then_some(handoff.pid)),
-        handoff
-            .and_then(HandoffResult::mac_address)
-            .or(conn_mac)
-            .map(crate::routing::mac_string),
+        src_mac.map(crate::routing::mac_string),
         handoff.map(|handoff| handoff.dscp),
         handoff.map(|handoff| handoff.mark),
     );

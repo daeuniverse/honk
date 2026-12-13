@@ -305,6 +305,19 @@ impl PolicyBackend for MockEbpfBackend {
 }
 
 impl EbpfBackend for MockEbpfBackend {
+    #[cfg(all(test, feature = "legacy-tc"))]
+    fn attach_sk_lookup(&mut self) -> anyhow::Result<()> {
+        self.daens_hooks.push("sk_lookup");
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "legacy-tc"))]
+    fn attach_dae0peer_ingress(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.fail_peer_ingress, "dae0peer_ingress");
+        self.daens_hooks.push("dae0peer_ingress");
+        Ok(())
+    }
+
     fn publish_listener_sockets(
         &mut self,
         tcp4_fd: std::os::fd::RawFd,

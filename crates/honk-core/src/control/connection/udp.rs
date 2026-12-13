@@ -307,7 +307,7 @@ impl ControlPlaneHandle {
             self.lookup_udp_handoff(&tuples, lease.owner(), observation, lease.packet_trace_id())
                 .await?
         };
-        // A queued token-zero datagram cannot borrow a later tuple's MAC for bulk close.
+        // Neither flow evidence nor bulk close may borrow a later token-zero tuple's MAC.
         let src_mac = packet_routing
             .as_ref()
             .and_then(|s| s.source_mac)
@@ -366,7 +366,7 @@ impl ControlPlaneHandle {
             }
             outcome.into_domain()
         };
-        observation.udp_sniffed(quic_domain.as_deref(), handoff.as_ref(), conn_mac);
+        observation.udp_sniffed(quic_domain.as_deref(), handoff.as_ref(), src_mac);
         let (quic_domain, domain_verified, domain_verification) = self
             .apply_domain_reality_check(
                 &published.config,

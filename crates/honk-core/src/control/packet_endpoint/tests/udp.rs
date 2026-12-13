@@ -437,7 +437,7 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (plane, _health) = local_plane_with(|config| {
+        let (mut plane, _health) = local_plane_with(|config| {
             config.dns.upstream = vec![honk_config::dns::DnsUpstream {
                 name: "loopback".into(),
                 address: dns.local_addr().unwrap().to_string(),
@@ -448,6 +448,8 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
             config.dns.routing.fallback = "loopback".into();
         })
         .await;
+        let native = crate::observe::test_support::attach(&mut plane).await;
+        native.flows.set_recording(true);
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let (realm, owners) = capture_realm(1280, 1, 1, 1, 1, &budget).unwrap();
         let gate = Arc::new(AtomicBool::new(false));
@@ -569,6 +571,21 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
             honk_dns::wire::extract_ips_from_dns_response(received),
             vec!["203.0.113.99".parse::<std::net::IpAddr>().unwrap()]
         );
+        let filters =
+            crate::observe::flows::read::Filters::new("udp".into(), "all".into(), None, true, 2);
+        let page = native.flows.page(filters, None).unwrap();
+        for (source, expected) in [
+            (client, "02:00:00:00:00:01"),
+            (dns_client, "02:00:00:00:00:02"),
+        ] {
+            let input = page
+                .flows
+                .iter()
+                .filter_map(|row| row.input.as_ref())
+                .find(|input| input.src == source)
+                .unwrap();
+            assert_eq!(input.src_mac.as_deref(), Some(expected), "{source}");
+        }
         endpoints.close();
         {
             let mut shutdown = std::pin::pin!(endpoints.shutdown());
@@ -896,6 +913,7 @@ async fn dns_reply_credit_precedes_optional_flow_evidence() {
                     )
                     .unwrap();
                 let detail = flows.test_detail(&page.flows[0].summary.id);
+                assert!(detail["input"]["src_mac"].is_null());
                 let steps = detail["trace"]["steps"].as_array().unwrap();
                 assert!(
                     steps

@@ -96,6 +96,10 @@ pub struct MockEbpfBackend {
     policy: super::policy_state::PolicyState,
     #[cfg(test)]
     pub(crate) has_gateway_auxiliary: bool,
+    #[cfg(all(test, feature = "legacy-tc"))]
+    pub(crate) daens_hooks: Vec<&'static str>,
+    #[cfg(all(test, feature = "legacy-tc"))]
+    pub(crate) fail_peer_ingress: bool,
     trace_dictionaries: crate::observe::flows::kernel::KernelTraceDictionaries,
     pub route_witnesses: HashMap<u32, KernelRouteWitness>,
     next_trace_id: u32,

@@ -4,6 +4,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
+const NFT_REG_VERDICT: u32 = 0;
 const XT_CT_NOTRACK_FLAGS: usize = 0x03;
 const RECEIVE_BUF_BYTES: usize = 1 << 20;
 const ZONE_SCAN_RESERVED: usize = 4 << 20;
@@ -186,7 +187,7 @@ fn nft_rule(bytes: &[u8], mut check_set: impl FnMut(&[u8]) -> io::Result<()>) ->
         match name {
             b"immediate" => {
                 let destination = required(data, 1)?;
-                if be32(destination)? == 0 {
+                if be32(destination)? == NFT_REG_VERDICT {
                     required(required(data, 2)?, 2)?;
                 } else {
                     let reg = register(destination)?;
@@ -205,10 +206,16 @@ fn nft_rule(bytes: &[u8], mut check_set: impl FnMut(&[u8]) -> io::Result<()>) ->
             }
             b"lookup" => {
                 if let Some(dreg) = attr_value(data, 3)? {
+                    register(required(data, 2)?)?;
+                    let set = nft_string(required(data, 1)?)?;
+                    if be32(dreg)? == NFT_REG_VERDICT {
+                        // A vmap writes only the verdict, not any tracked data register.
+                        return Ok(());
+                    }
                     let reg = register(dreg)?;
                     known_zero.fill(false);
                     sets.fill(None);
-                    sets[reg] = Some(nft_string(required(data, 1)?)?);
+                    sets[reg] = Some(set);
                 }
             }
             b"ct" => {
@@ -1039,14 +1046,45 @@ pub(super) mod tests {
         assert!(nft_rule(&attr(4, &expressions), |_| Ok(())).is_err());
     }
 
+    fn lookup(set: &[u8], sreg: u32, dreg: u32) -> Vec<u8> {
+        let mut data = attr(1, set);
+        data.extend(attr(2, &sreg.to_be_bytes()));
+        data.extend(attr(3, &dreg.to_be_bytes()));
+        expression(b"lookup", &data)
+    }
+
+    #[test]
+    fn nft_vmap_preserves_zone_proof_but_cannot_supply_it() {
+        for (src, dst) in [(0, 0), (1, 5), (1, 24)] {
+            let rule = attr(4, &lookup(b"verdicts\0", src, dst));
+            assert!(nft_rule(&rule, |_| Ok(())).is_err());
+        }
+        let check = |zone: Option<u8>| {
+            let mut expressions = Vec::new();
+            if let Some(zone) = zone {
+                let mut immediate = attr(1, &1u32.to_be_bytes());
+                immediate.extend(attr(2, &attr(1, &[0, zone])));
+                expressions.extend(expression(b"immediate", &immediate));
+            }
+            expressions.extend(lookup(b"verdicts\0", 2, 0));
+            let mut ct = attr(2, &17u32.to_be_bytes());
+            ct.extend(attr(4, &1u32.to_be_bytes()));
+            expressions.extend(expression(b"ct", &ct));
+            nft_rule(&attr(4, &expressions), |_| {
+                panic!("verdict map used as zone")
+            })
+        };
+        assert!(!check(Some(0)).unwrap());
+        assert!(check(Some(1)).is_err());
+        assert!(check(None).is_err());
+    }
+
     #[test]
     fn nft_zone_map_is_resolved_and_unknown_source_rejected() {
-        let mut lookup = attr(1, b"zones\0");
-        lookup.extend(attr(2, &1u32.to_be_bytes()));
-        lookup.extend(attr(3, &1u32.to_be_bytes()));
         let mut ct = attr(2, &17u32.to_be_bytes());
         ct.extend(attr(4, &1u32.to_be_bytes()));
-        let mut expressions = expression(b"lookup", &lookup);
+        let mut expressions = lookup(b"zones\0", 1, 1);
+        expressions.extend(lookup(b"verdicts\0", 2, 0));
         expressions.extend(expression(b"ct", &ct));
         let rule = attr(4, &expressions);
         let mut resolved = false;

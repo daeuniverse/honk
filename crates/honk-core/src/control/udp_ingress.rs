@@ -37,13 +37,15 @@ impl<'a> IngressDatagram<'a> {
         handle: &ControlPlaneHandle,
         budget: Option<&Arc<honk_netstack::MemoryBudget>>,
     ) -> ConnectionObservation {
-        ConnectionObservation::begin_in(
+        let observation = ConnectionObservation::begin_in(
             handle.native.as_deref(),
             crate::observe::vocab::Network::Udp,
             self.source,
             self.destination,
             budget,
-        )
+        );
+        observation.packet_mac(self.packet_source.and_then(|source| source.source_mac()));
+        observation
     }
 }
 
