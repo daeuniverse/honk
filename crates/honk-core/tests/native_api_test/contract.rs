@@ -419,6 +419,7 @@ async fn writable_affinity_patch_matches_openapi() {
     let client = ContractClient(
         Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(super::IO_TIMEOUT)
             .build()
             .unwrap(),
@@ -437,14 +438,31 @@ async fn writable_affinity_patch_matches_openapi() {
         .spawn()
         .unwrap();
     timeout(Duration::from_secs(20), async {
-        let list = loop {
+        // The catalog is readable before the configuration coordinator starts.
+        loop {
             assert_eq!(daemon.try_wait().unwrap(), None, "mock daemon exited");
-            if let Ok(response) = get("/api/v1/groups").send().await {
-                break response;
+            match get("/api/v1/capabilities").send().await {
+                Ok(response) => {
+                    let resources = &super::response_json(response).await["resources"];
+                    let writable = resources["config"]["writable"].as_bool().unwrap();
+                    let patch = resources["groups"]["config_patch"].as_bool().unwrap();
+                    if writable && patch {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let error = anyhow::Error::new(error);
+                    let cause = error.root_cause().downcast_ref::<std::io::Error>();
+                    assert_eq!(
+                        cause.map(std::io::Error::kind),
+                        Some(std::io::ErrorKind::ConnectionRefused),
+                        "{error:#}"
+                    );
+                }
             }
             sleep(Duration::from_millis(25)).await;
-        };
-        let groups: Value = list.json().await.unwrap();
+        }
+        let groups = super::response_json(get("/api/v1/groups").send().await.unwrap()).await;
         let detail = format!("/api/v1/groups/{}", groups[0]["id"].as_str().unwrap());
         let config = format!("{detail}/config");
         for path in [&detail, &config] {
