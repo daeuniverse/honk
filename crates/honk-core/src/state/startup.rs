@@ -314,6 +314,7 @@ mod state_claim_tests {
         assert!(state_dir.join("honk.db.corrupt").exists());
     }
 
+    #[cfg(feature = "native-api")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_native_bind_failure_rolls_back_started_owners_before_returning() {
         const CHILD: &str = "HONK_NATIVE_BIND_ROLLBACK_CHILD";
