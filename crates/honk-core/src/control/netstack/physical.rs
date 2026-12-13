@@ -630,6 +630,11 @@ impl Inner {
         );
         if let Some(hold) = peer.as_ref().filter(|peer| peer.learned()) {
             self.remember_peer(hold);
+            if let honk_netstack::ReceiveOutcome::TcpNew(id) = report.outcome
+                && let Some(slot) = self.slot(id)
+            {
+                slot.source_mac = Some(hold.original_path().mac);
+            }
         }
         self.advance(service_at);
         // Shutdown can abort the scope as soon as this receive releases its lock.

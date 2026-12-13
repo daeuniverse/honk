@@ -504,12 +504,13 @@ impl ConnectionObservation {
         &self,
         sniff: &crate::sniffing::SniffResult,
         handoff: Option<&HandoffResult>,
+        packet_mac: Option<[u8; 6]>,
     ) {
         self.sniffed(
             sniff.domain.as_deref(),
             tcp_domain_source(sniff),
             handoff,
-            None,
+            packet_mac,
         );
     }
 
@@ -969,7 +970,7 @@ impl RecordedConnection {
     }
 }
 
-fn update_input(
+pub(super) fn update_input(
     flow: &FlowGuard,
     domain: Option<&str>,
     source: Option<DomainSource>,

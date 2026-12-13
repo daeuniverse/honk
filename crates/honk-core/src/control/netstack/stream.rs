@@ -35,6 +35,7 @@ pub struct FlowIo {
     routing: Option<crate::control::packet_endpoint::EndpointAdmission>,
     packet_source: Option<super::SourceWork>,
     process: Option<super::ProcessMeta>,
+    source_mac: Option<[u8; 6]>,
 }
 
 impl FlowIo {
@@ -42,6 +43,7 @@ impl FlowIo {
         scope: PacketScope,
         syn: SynInfo,
         process: Option<super::ProcessMeta>,
+        source_mac: Option<[u8; 6]>,
     ) -> Self {
         Self {
             binding: scope.binding(),
@@ -59,6 +61,7 @@ impl FlowIo {
             routing: None,
             packet_source: None,
             process,
+            source_mac,
         }
     }
 
@@ -75,6 +78,10 @@ impl FlowIo {
 
     pub(in crate::control) fn process(&self) -> Option<super::ProcessMeta> {
         self.process
+    }
+
+    pub(in crate::control) fn source_mac(&self) -> Option<[u8; 6]> {
+        self.source_mac
     }
 
     #[cfg(test)]
@@ -277,8 +284,9 @@ impl FlowIo {
         syn: SynInfo,
         local: LocalFlow,
         process: Option<super::ProcessMeta>,
+        source_mac: Option<[u8; 6]>,
     ) -> Self {
-        let mut io = Self::new(scope, syn, process);
+        let mut io = Self::new(scope, syn, process, source_mac);
         io.physical = Some(local);
         io
     }

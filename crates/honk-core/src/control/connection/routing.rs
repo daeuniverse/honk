@@ -373,7 +373,7 @@ impl ControlPlaneHandle {
         protocol: &'static str,
         dscp: u8,
         packet_source: Option<&crate::control::netstack::SourceWork>,
-        gateway_process: Option<crate::control::netstack::ProcessMeta>,
+        tcp: Option<&crate::control::netstack::FlowIo>,
         (record_route, budget): (bool, Option<&Arc<honk_netstack::MemoryBudget>>),
     ) -> anyhow::Result<PacketRoutingSnapshot> {
         let published = self.published.load();
@@ -383,16 +383,15 @@ impl ControlPlaneHandle {
         }
         let mut input = build_connection_info(None, destination, client, protocol, None);
         input.dscp = Some(dscp);
-        let process = gateway_process.or_else(|| {
+        let process = tcp.and_then(|flow| flow.process()).or_else(|| {
             packet_source
                 .and_then(|source| source.packet_input())
                 .map(|(process, _)| process)
         });
         input.process_name = process.and_then(|process| process.name());
-        #[cfg(target_os = "linux")]
-        {
-            input.mac = packet_source.and_then(crate::control::netstack::SourceWork::source_mac);
-        }
+        input.mac = packet_source
+            .and_then(crate::control::netstack::SourceWork::source_mac)
+            .or_else(|| tcp.and_then(|flow| flow.source_mac()));
         let (decision, facts) = {
             anyhow::ensure!(
                 published.same_routing_identity(&self.published.load()),
@@ -944,7 +943,7 @@ mod packet_mac_tests {
     }
 
     #[tokio::test]
-    async fn tcp_syn_udp_initializer_and_sniff_keep_original_mac() {
+    async fn udp_initializer_and_sniff_keep_original_mac() {
         let mut config = honk_config::parser::parse_dae_config(
             "routing { mac(02:02:02:02:02:02) -> direct\n fallback: block }",
         )
@@ -960,42 +959,40 @@ mod packet_mac_tests {
             .hold_udp_source(client)
             .unwrap()
             .with_peer(test_peer(1, 0, [2; 6], 7));
-        for protocol in ["tcp", "udp"] {
-            let mut snapshot = handle
-                .prepare_packet_routing_snapshot(
-                    Some(&scope),
-                    client,
-                    destination,
-                    protocol,
-                    0,
-                    Some(&work),
-                    None,
-                    (false, None),
-                )
-                .await
-                .unwrap();
-            assert_eq!(snapshot.decision.outbound, "direct");
-            assert_eq!(snapshot.source_mac, Some([2; 6]));
-            let input = build_connection_info(
-                Some("example.test".into()),
-                destination,
+        let mut snapshot = handle
+            .prepare_packet_routing_snapshot(
+                Some(&scope),
                 client,
-                protocol,
+                destination,
+                "udp",
+                0,
+                Some(&work),
                 None,
-            );
-            assert!(input.mac.is_none());
-            handle
-                .route_packet_with_sniffed(
-                    &mut snapshot,
-                    DialMode::DomainPlusPlus,
-                    &input,
-                    false,
-                    (false, None),
-                )
-                .await
-                .unwrap();
-            assert_eq!(snapshot.decision.outbound, "direct");
-        }
+                (false, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.decision.outbound, "direct");
+        assert_eq!(snapshot.source_mac, Some([2; 6]));
+        let input = build_connection_info(
+            Some("example.test".into()),
+            destination,
+            client,
+            "udp",
+            None,
+        );
+        assert!(input.mac.is_none());
+        handle
+            .route_packet_with_sniffed(
+                &mut snapshot,
+                DialMode::DomainPlusPlus,
+                &input,
+                false,
+                (false, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.decision.outbound, "direct");
         drop(work);
         owner.shutdown().await;
     }

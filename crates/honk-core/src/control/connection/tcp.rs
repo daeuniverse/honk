@@ -413,6 +413,13 @@ impl ControlPlaneHandle {
                 IngressStream::Kernel(_) => None,
             },
         );
+        // Handshake failure and intercepted DNS can finish before sniffing.
+        if let IngressStream::Packet(stream) = &input
+            && let Some(mac) = stream.source_mac()
+            && let Some(flow) = observation.flow()
+        {
+            super::observation::update_input(flow, None, None, None, Some(mac));
+        }
         let native_observer = observation
             .flow()
             .and_then(|flow| flow.observer(self.published.load().generation, None, "dial_target"));
@@ -478,7 +485,7 @@ impl ControlPlaneHandle {
                                 "tcp",
                                 stream.dscp(),
                                 stream.packet_source(),
-                                gateway_process,
+                                Some(stream),
                                 (observation.is_recording(), Some(stream.memory_budget())),
                             )
                             .await?
@@ -616,7 +623,8 @@ impl ControlPlaneHandle {
                 if let Some(ref domain) = sniff_result.domain {
                     debug!("SNI sniffed domain: {}", domain);
                 }
-                observation.tcp_sniffed(&sniff_result, handoff.as_ref());
+                let packet_mac = pinned_route.as_ref().and_then(|s| s.source_mac);
+                observation.tcp_sniffed(&sniff_result, handoff.as_ref(), packet_mac);
                 refresh(&mut published, &mut dial_mode)?;
                 let checked_mode = dial_mode;
                 let (_, verified, domain_verification) = self
@@ -668,10 +676,7 @@ impl ControlPlaneHandle {
                 if let Some(dscp) = packet_dscp {
                     conn_info.dscp = Some(dscp);
                 }
-                let src_mac = pinned_route
-                    .as_ref()
-                    .and_then(|s| s.source_mac)
-                    .or(conn_info.mac);
+                let src_mac = packet_mac.or(conn_info.mac);
                 let mut admitted_mode = None;
                 let mut _routing_memory = None;
                 let (mut route, rule_generation) = if let Some(mut snapshot) = pinned_route {

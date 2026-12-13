@@ -796,6 +796,7 @@ impl PacketDriver {
         slot.accepted = true;
         let routing = slot.routing.take();
         let process = slot.process.take();
+        let source_mac = slot.source_mac;
         inner.protocol.pending_routing -= 1;
         if let Some(i) = inner
             .protocol
@@ -806,7 +807,8 @@ impl PacketDriver {
         {
             inner.protocol.physical.local_pending.swap_remove(i);
         }
-        let mut flow = FlowIo::new_local(self.scope.clone(), syn, handle.clone(), process);
+        let mut flow =
+            FlowIo::new_local(self.scope.clone(), syn, handle.clone(), process, source_mac);
         flow.set_routing(routing);
         owner.tuples.insert((syn.client, syn.original_dst), syn.id);
         let previous = owner.bindings[index].replace(Binding {

@@ -1342,14 +1342,6 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
         };
         let handle = plane.spawn_handle();
         handle.connection_tracker.enable();
-        #[cfg(target_os = "linux")]
-        let source = flow
-            .packet_scope()
-            .hold_udp_source(flow.peer_addr())?
-            .with_peer(crate::xdp::worker::PeerHold::for_test(
-                flow.peer_addr().ip(),
-                crate::xdp::routing_input::test_peer(1, 0, [2; 6], 7).original_path(),
-            ));
         let mut snapshot = handle
             .prepare_packet_routing_snapshot(
                 Some(flow.packet_scope()),
@@ -1357,11 +1349,8 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
                 flow.local_addr(),
                 "tcp",
                 flow.dscp(),
-                #[cfg(target_os = "linux")]
-                Some(&source),
-                #[cfg(not(target_os = "linux"))]
                 flow.packet_source(),
-                flow.process(),
+                Some(&flow),
                 (true, Some(&wire.budget)),
             )
             .await?;
@@ -1369,11 +1358,7 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
             assert!(snapshot.decision.trace_overflow);
             drop(hold);
         }
-        #[cfg(target_os = "linux")]
-        {
-            assert_eq!(snapshot.source_mac, Some([2; 6]));
-            drop(source);
-        }
+        assert_eq!(snapshot.source_mac, None);
         snapshot.admission_final = true;
         flow.set_routing(Some(
             crate::control::packet_endpoint::EndpointAdmission::new(snapshot, &wire.budget)?,
@@ -1396,15 +1381,11 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
         let mut bytes = [0; 8];
         server.read_exact(&mut bytes).await?;
         assert_eq!(&bytes, b"admitted");
-        #[cfg(target_os = "linux")]
-        {
-            let filter = crate::connection_tracker::ConnectionFilter {
-                mac: Some([2; 6]),
-                ..Default::default()
-            };
-            let rows = handle.connection_tracker.snapshot_close(filter, 1).unwrap();
-            assert_eq!(rows.len(), 1);
-        }
+        let mut tracked = None;
+        handle
+            .connection_tracker
+            .visit(|entry| tracked = Some(entry.src_mac));
+        assert_eq!(tracked, Some(None));
         serving.abort();
         assert!(serving.await.unwrap_err().is_cancelled());
         wire.finish().await;

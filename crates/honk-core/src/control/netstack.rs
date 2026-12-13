@@ -286,6 +286,7 @@ struct FlowSlot {
     rx_admitted: bool,
     routing: Option<super::packet_endpoint::EndpointAdmission>,
     process: Option<ProcessMeta>,
+    source_mac: Option<[u8; 6]>,
     source: Option<SourceContext>,
 }
 
@@ -309,6 +310,7 @@ impl FlowSlot {
             rx_admitted: false,
             routing: None,
             process: None,
+            source_mac: None,
             source: None,
         }
     }
@@ -1117,6 +1119,7 @@ impl PacketScope {
                     return None;
                 }
                 let source = pending.as_ref().and_then(|slot| slot.source);
+                let source_mac = pending.as_ref().and_then(|slot| slot.source_mac);
                 let routing = if let Some(slot) = pending {
                     slot.accepted = true;
                     inner.protocol.pending_routing -= 1;
@@ -1132,7 +1135,7 @@ impl PacketScope {
                     });
                     None
                 };
-                let mut flow = FlowIo::new(self.clone(), syn, process);
+                let mut flow = FlowIo::new(self.clone(), syn, process, source_mac);
                 flow.set_routing(routing);
                 if let Some(context) = source {
                     let work = SourceWork::retained(self, &mut inner.custody.source_work, context)
