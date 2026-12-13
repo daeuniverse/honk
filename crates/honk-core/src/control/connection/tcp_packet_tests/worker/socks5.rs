@@ -665,7 +665,10 @@ async fn cancelled_reset_and_failed_socks5_do_not_warm_the_target() -> anyhow::R
                     let selected = f
                         .handle
                         .connection_tracker
-                        .snapshot_close(Some("tcp"), None, 1)
+                        .snapshot_close(
+                            crate::connection_tracker::ConnectionFilter::network("tcp"),
+                            1,
+                        )
                         .expect("one tracked flow")
                         .pop()
                         .unwrap();

@@ -526,6 +526,7 @@ fn build_node_proxy_info(
         "name": node.name,
         "type": clash_protocol_type(node.protocol()),
         "udp": true,
+        "alive": alive.store().tcp_alive_any_measured(node.id),
         "history": [],
     });
     if let Some((latency, at)) = alive.clash_node_latency(node.id, registry) {
@@ -1424,7 +1425,7 @@ fn spawn_connection_sampler(
 async fn delete_connections(State(s): State<Arc<ClashState>>) -> StatusCode {
     let summary = s
         .connection_tracker
-        .close_matching(None, None, usize::MAX)
+        .close_matching(Default::default(), usize::MAX)
         .await
         .expect("all current tracked entries fit usize");
     if summary.failed {

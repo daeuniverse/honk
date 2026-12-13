@@ -1,4 +1,5 @@
 use super::*;
+use crate::connection_tracker::ConnectionFilter;
 
 #[tokio::test]
 async fn native_tcp_delete_closes_both_peers_without_recording() -> anyhow::Result<()> {
@@ -80,12 +81,12 @@ async fn tcp_close_claims_share_guard_retirement() -> anyhow::Result<()> {
         let connection = tracker.snapshot().pop().unwrap();
         let backend = fixture.handle.ebpf.write().await;
         let selected = tracker
-            .snapshot_close(Some("tcp"), None, 1000)
+            .snapshot_close(ConnectionFilter::network("tcp"), 1000)
             .unwrap()
             .pop()
             .unwrap();
         let disappeared = tracker
-            .snapshot_close(Some("tcp"), None, 1000)
+            .snapshot_close(ConnectionFilter::network("tcp"), 1000)
             .unwrap()
             .pop()
             .unwrap();
@@ -116,17 +117,29 @@ async fn tcp_close_claims_share_guard_retirement() -> anyhow::Result<()> {
 async fn native_bulk_oversize_counts_unowned_mapped_sources_before_any_close() -> anyhow::Result<()>
 {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let mut fixture = Fixture::with_recording("direct", "ip", false).await?;
+        let mac = [2, 0, 0, 0, 0, 0xab];
+        let mut fixture = Fixture::start("direct", "ip", false, Some(mac), |_| {}).await?;
         let (mut upstream, _) = fixture.listener.accept().await?;
         fixture.client.write_all(b"x").await?;
         let mut byte = [0];
         upstream.read_exact(&mut byte).await?;
         let tracker = &fixture.handle.connection_tracker;
+        let base = format!("{}/connections", fixture.api);
+        let page: Value = fixture
+            .http
+            .get(format!("{base}?mac=0200.0000.00ab&detail=full"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(page["tcp"][0]["src_mac"], "02:00:00:00:00:ab");
         for index in 0..1000 {
             tracker.register(crate::connection_tracker::ConnectionEntry {
                 id: uuid::Uuid::from_u128(index as u128),
                 owner_uid: crate::connection_tracker::NO_UID.into(),
                 source: format!("[::ffff:127.0.0.1]:{}", index + 1).parse().unwrap(),
+                src_mac: Some(mac),
                 destination: "192.0.2.1:443".parse().unwrap(),
                 proxy: "direct".into(),
                 routed_outbound: None,
@@ -145,19 +158,19 @@ async fn native_bulk_oversize_counts_unowned_mapped_sources_before_any_close() -
                 process_path: None,
             });
         }
-        let base = format!("{}/connections", fixture.api);
-        let unfiltered = fixture
-            .http
-            .delete(format!("{base}?type=all"))
-            .send()
-            .await?;
-        assert_eq!(unfiltered.status(), reqwest::StatusCode::BAD_REQUEST);
-        let oversized = fixture
-            .http
-            .delete(format!("{base}?type=tcp&src=127.0.0.1"))
-            .send()
-            .await?;
-        assert_eq!(oversized.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        for (query, status) in [
+            ("type=all", 400),
+            ("all=true&mac=02:00:00:00:00-ab", 400),
+            ("type=tcp&src=127.0.0.1", 413),
+            ("mac=02-00-00-00-00-AB", 413),
+        ] {
+            let res = fixture
+                .http
+                .delete(format!("{base}?{query}"))
+                .send()
+                .await?;
+            assert_eq!(res.status().as_u16(), status, "{query}");
+        }
         fixture.client.write_all(b"y").await?;
         upstream.read_exact(&mut byte).await?;
         assert_eq!(&byte, b"y");
@@ -167,18 +180,21 @@ async fn native_bulk_oversize_counts_unowned_mapped_sources_before_any_close() -
             .send()
             .await?;
         assert_eq!(unowned.status(), reqwest::StatusCode::CONFLICT);
-        for index in 0..1000 {
-            tracker.remove(&uuid::Uuid::from_u128(index as u128));
-        }
+        tracker.remove(&uuid::Uuid::from_u128(999));
         let closed: Value = fixture
             .http
-            .delete(format!("{base}?type=tcp&src=::ffff:127.0.0.1"))
+            .delete(format!(
+                "{base}?mac=0200000000ab&src=::ffff:127.0.0.1&type=tcp"
+            ))
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?;
-        assert_eq!(closed, serde_json::json!({"closed":1,"skipped":0}));
+        assert_eq!(closed, serde_json::json!({"closed":1,"skipped":999}));
+        for index in 0..999 {
+            tracker.remove(&uuid::Uuid::from_u128(index as u128));
+        }
         assert_eq!(fixture.client.read(&mut byte).await?, 0);
         assert_eq!(upstream.read(&mut byte).await?, 0);
         (&mut fixture.task).await??;
@@ -208,7 +224,7 @@ async fn aborted_tcp_close_does_not_acknowledge_guard_retirement() -> anyhow::Re
                 .any(|step| step["data"]["milestone"] == "terminal")
         );
         let selected = tracker
-            .snapshot_close(Some("tcp"), None, 1000)
+            .snapshot_close(ConnectionFilter::network("tcp"), 1000)
             .unwrap()
             .pop()
             .unwrap();
@@ -216,7 +232,7 @@ async fn aborted_tcp_close_does_not_acknowledge_guard_retirement() -> anyhow::Re
         let mut duplicate = Box::pin(
             tracker.close_selected(
                 tracker
-                    .snapshot_close(Some("tcp"), None, 1000)
+                    .snapshot_close(ConnectionFilter::network("tcp"), 1000)
                     .unwrap()
                     .pop()
                     .unwrap(),

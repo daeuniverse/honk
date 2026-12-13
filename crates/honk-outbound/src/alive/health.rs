@@ -200,23 +200,6 @@ impl AliveDialerSet {
         alive && (sampled || self.routed_udp_node_proven(node_id, sibling, family))
     }
 
-    #[cfg(test)]
-    pub(super) fn mark_alive_for(&self, node_id: Uuid, domain: ProbeDomain, ipver: IpVersion) {
-        self.mark_alive_for_latency(node_id, domain, ipver, Duration::ZERO);
-    }
-
-    #[cfg(test)]
-    pub(super) fn mark_alive_for_latency(
-        &self,
-        node_id: Uuid,
-        domain: ProbeDomain,
-        ipver: IpVersion,
-        latency: Duration,
-    ) {
-        let change = self.apply_probe_success(node_id, domain, ipver, latency, true);
-        self.notify_probe_change(change, node_id, domain, ipver, true, || true);
-    }
-
     pub(super) fn is_in_grace_period(&self, node_id: Uuid) -> bool {
         self.node_registered_at
             .read()
@@ -229,7 +212,7 @@ impl AliveDialerSet {
         use HealthSignal::*;
         match signal {
             ProbeSuccess(id, domain, family, elapsed) => {
-                let change = self.apply_probe_success(id, domain, family, elapsed, false);
+                let change = self.apply_probe_success(id, domain, family, elapsed);
                 self.notify_probe_change(change, id, domain, family, true, || true);
             }
             ProbeFailure(id, domain, family)
@@ -307,25 +290,25 @@ impl AliveDialerSet {
         domain: ProbeDomain,
         ipver: IpVersion,
         latency: Duration,
-        immediate: bool,
     ) -> ProbeChange {
         let idx = alive_index(domain, ipver);
         let (revived, alive, first) = self.store.with_node_state(node_id, |node| {
             let e = &mut node[idx];
             let was = e.alive;
-            if !was && !immediate {
+            if !was {
                 e.consecutive_successes += 1;
-                e.consecutive_failures = 0;
-                e.traffic_failures = 0;
             }
-            if was || immediate || e.consecutive_successes >= RECOVERY_SUCCESSES_NEEDED {
+            if was || e.consecutive_successes >= RECOVERY_SUCCESSES_NEEDED {
                 e.reset_on_success();
             } else {
+                e.consecutive_failures = 0;
+                e.traffic_failures = 0;
+                e.cooldown_until = Instant::now();
                 tracing::debug!(%node_id, ?domain, ?ipver, successes = e.consecutive_successes, "Node recovery pending");
             }
             (!was && e.alive, e.alive, node.record_sample(idx))
         });
-        if alive && (!immediate || !latency.is_zero()) {
+        if alive {
             self.store
                 .get_or_create_collection(node_id, idx)
                 .mark_available(latency);
@@ -445,11 +428,18 @@ impl AliveDialerSet {
             .states
             .read()
             .get(&node_id)
-            .is_some_and(|states| states[idx].is_clean_alive())
+            .is_some_and(|states| {
+                states[idx].is_clean_alive()
+                    && (domain != ProbeDomain::Tcp || states.has_sample(idx))
+            })
         {
             return None;
         }
-        let was_alive = self.store.with_state(node_id, idx, |e| {
+        let was_alive = self.store.with_node_state(node_id, |node| {
+            if domain == ProbeDomain::Tcp {
+                node.record_sample(idx);
+            }
+            let e = &mut node[idx];
             let was = e.alive;
             e.reset_on_success();
             was

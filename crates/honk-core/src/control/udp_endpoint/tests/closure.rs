@@ -16,6 +16,7 @@ pub(in crate::control::udp_endpoint) fn tracked_entry(
         id: id.parse().unwrap(),
         owner_uid: crate::connection_tracker::NO_UID.into(),
         source: client,
+        src_mac: None,
         destination: dst,
         proxy: "direct".into(),
         routed_outbound: None,
@@ -169,7 +170,10 @@ async fn udp_close_waits_for_driver_and_exact_backend_ack() {
             let wire_id = id.to_string();
             let mut duplicate = Box::pin(tracker.close_id(&wire_id));
             assert!(futures::poll!(&mut duplicate).is_pending());
-            let mut bulk = Box::pin(tracker.close_matching(Some("udp"), None, 1000));
+            let mut bulk = Box::pin(tracker.close_matching(
+                crate::connection_tracker::ConnectionFilter::network("udp"),
+                1000,
+            ));
             assert!(futures::poll!(&mut bulk).is_pending());
             while weak.upgrade().is_some() {
                 tokio::task::yield_now().await;
@@ -294,13 +298,13 @@ async fn udp_close_without_exact_pool_owner_completes_all_claims() {
                 },
             );
             let stale = tracker
-                .snapshot_close(None, None, 1000)
+                .snapshot_close(Default::default(), 1000)
                 .unwrap()
                 .pop()
                 .unwrap();
             let first = tracker.start_close(
                 tracker
-                    .snapshot_close(None, None, 1000)
+                    .snapshot_close(Default::default(), 1000)
                     .unwrap()
                     .pop()
                     .unwrap(),
@@ -314,7 +318,7 @@ async fn udp_close_without_exact_pool_owner_completes_all_claims() {
             );
             assert!(
                 tracker
-                    .close_matching(None, None, 1000)
+                    .close_matching(Default::default(), 1000)
                     .await
                     .unwrap()
                     .failed
@@ -411,7 +415,7 @@ async fn udp_exact_ack_completes_claim_before_tombstone_disappears() {
         )
         .unwrap();
         let selected = tracker
-            .snapshot_close(None, None, 1000)
+            .snapshot_close(Default::default(), 1000)
             .unwrap()
             .pop()
             .unwrap();

@@ -1,3 +1,4 @@
+use super::handoff::HandoffResult;
 use super::overall_dial_timeout;
 use super::routing::{RoutingDecision, build_connection_info};
 use crate::control::udp_endpoint::EndpointObservation;
@@ -6,6 +7,7 @@ use crate::control::udp_endpoint::{
 };
 use crate::control::*;
 use crate::group::{ScoreOutcome, SelectionNetwork};
+use crate::observe::flows::kernel::KernelRouteGap;
 use crate::observe::meter::CoreFlowMeter;
 use honk_outbound::proxy::{DialFailureScope, dial_failure_scope};
 
@@ -305,6 +307,17 @@ impl ControlPlaneHandle {
             self.lookup_udp_handoff(&tuples, lease.owner(), observation, lease.packet_trace_id())
                 .await?
         };
+        // A queued token-zero datagram cannot borrow a later tuple's MAC for bulk close.
+        let src_mac = packet_routing
+            .as_ref()
+            .and_then(|s| s.source_mac)
+            .or_else(|| {
+                handoff
+                    .as_ref()
+                    .filter(|h| h.capture_gap != Some(KernelRouteGap::HandoffAmbiguous))
+                    .and_then(HandoffResult::mac_address)
+            })
+            .or(conn_mac);
         observation.handoff(
             handoff.as_mut(),
             raw_dns_route.is_none() && lease.owner().has_kernel_capture(),
@@ -983,6 +996,7 @@ impl ControlPlaneHandle {
             .unwrap_or_default();
         let registration = super::context::FlowRegistration {
             endpoints: (client_addr, original_dst),
+            src_mac,
             network: "udp",
             flow: endpoint.native.flow(),
             tracker: &self.connection_tracker,

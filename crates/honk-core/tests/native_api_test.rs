@@ -524,6 +524,13 @@ async fn query_parameters_reject_ambiguity_and_out_of_range_values() {
         "limit=1&limit=2",
         "type=tcp&type=udp",
         "src=192.0.2.1&src=192.0.2.2",
+        "mac=",
+        "mac=aa:bb:cc:dd:ee",
+        "mac=aa:bb:cc:dd:ee:gg",
+        "mac=%2Ba:bb:cc:dd:ee:ff",
+        "mac=aa:bb:cc:dd-ee:ff",
+        "mac=:::aabbccddeeff:::",
+        "mac=aabbccddeeff&mac=aabbccddeeff",
         "detail=summary&detail=full",
     ] {
         error_response(
@@ -556,6 +563,7 @@ fn entry(id: &str, network: &'static str, source: &str, observed: Instant) -> Co
         id: id.parse().unwrap(),
         owner_uid: honk_core::connection_tracker::NO_UID.into(),
         source: source.parse().unwrap(),
+        src_mac: None,
         destination: "198.51.100.10:443".parse().unwrap(),
         proxy: "current-leaf-must-not-be-used".into(),
         routed_outbound: Some("routed-group".into()),

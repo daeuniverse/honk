@@ -367,6 +367,8 @@ pub(super) struct Connection {
     pub(super) dst: Option<String>,
     // Outer None omits summary data; Some(None) retains full-detail unknowns.
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) src_mac: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) domain: Option<Option<String>>,
     pub(super) outbound: Option<String>,
     pub(super) chain: Vec<String>,

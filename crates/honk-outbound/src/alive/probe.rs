@@ -223,13 +223,7 @@ impl AliveDialerSet {
             return;
         }
         let changed = match latency {
-            Some(elapsed) => self.apply_probe_success(
-                node_id,
-                domain,
-                ipver,
-                elapsed,
-                domain != ProbeDomain::Tcp,
-            ),
+            Some(elapsed) => self.apply_probe_success(node_id, domain, ipver, elapsed),
             None => self
                 .apply_failure(node_id, domain, ipver, false, false, None, None)
                 .unwrap_or(super::health::ProbeChange::None),
@@ -739,9 +733,9 @@ impl AliveDialerSet {
         any_ok
     }
 
-    /// Probe a single node's UDP path through [`UdpProber`]. DNS success marks both
-    /// UDP domains alive; DNS failure with a working data-path handshake keeps `DataUdp`
-    /// alive so a blocked `:53` check target cannot condemn a working UDP path.
+    /// A successful exchange need not revive a dead slot: each UDP domain
+    /// normally needs two consecutive successes. DNS proves both domains;
+    /// a QUIC handshake alone proves only `DataUdp`.
     pub async fn probe_node_udp(&self, node_id: Uuid, timeout: Duration) -> bool {
         self.probe_node_udp_domains(node_id, UdpProbeDomains::BOTH, timeout)
             .await

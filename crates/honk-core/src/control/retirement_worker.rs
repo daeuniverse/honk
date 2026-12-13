@@ -572,6 +572,7 @@ mod tests {
         flow.track(ConnectionEntry {
             id: uuid::Uuid::new_v4(),
             source: client,
+            src_mac: None,
             destination,
             proxy: "direct".to_string(),
             routed_outbound: None,

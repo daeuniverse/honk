@@ -470,6 +470,54 @@ async fn test_proxies_structure_and_selector_switch() {
 }
 
 #[tokio::test]
+async fn node_alive_tracks_its_own_tcp_results_not_history_or_hops() {
+    use IpVersion::{V4, V6};
+    use ProbeDomain::Tcp;
+    use honk_outbound::alive::HealthSignal::{ForceDown, TrafficSuccess};
+    let mut config = test_config();
+    let chain = Node::chain_from_nodes("via", &[&config.nodes[0], &config.nodes[1]]).unwrap();
+    let (a, via) = (config.nodes[0].id, chain.id);
+    config.nodes.push(chain);
+    config.ensure_builtin_nodes();
+    let app = spawn_app_with_config(config, "", "").await;
+    let client = http_client();
+    let get = async |path: &str| {
+        client
+            .get(app.url(path))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+    let set = &app.state.alive_set;
+    assert_eq!(get("/proxies/node-a").await["alive"], true);
+    set.apply_signal(ProbeSuccess(a, Tcp, V4, Duration::from_millis(7)));
+    set.apply_signal(ForceDown(a, Tcp, V4));
+    set.apply_signal(ForceDown(via, Tcp, V6));
+    let list = get("/proxies").await;
+    let proxies = &list["proxies"];
+    for name in ["proxy", "GLOBAL"] {
+        assert!(proxies[name].get("alive").is_none());
+    }
+    for name in ["direct", "block", "node-b"] {
+        assert_eq!(proxies[name]["alive"], true);
+    }
+    assert_eq!(proxies["via"]["alive"], false);
+    assert_eq!(proxies["node-a"]["alive"], false);
+    assert_eq!(proxies["node-a"]["history"][0]["delay"], 7);
+    let providers = get("/providers/proxies").await;
+    assert_eq!(
+        providers["providers"]["proxy"]["proxies"][0]["alive"],
+        false
+    );
+    set.apply_signal(TrafficSuccess(a, Tcp, V6));
+    assert_eq!(get("/proxies/node-a").await["alive"], true);
+    assert_eq!(get("/proxies/via").await["alive"], false);
+}
+
+#[tokio::test]
 async fn test_score_proxy_contract_and_put_rejection() {
     use honk_outbound::group::{
         ScoreOutcome, ScoreSelectionContext, ScoreTarget, SelectionNetwork,
@@ -529,6 +577,7 @@ async fn test_score_proxy_contract_and_put_rejection() {
         serde_json::json!(["node-a", "node-b"])
     );
     assert_eq!(body["proxies"]["auto"]["now"], "node-b");
+    assert!(body["proxies"]["auto"].get("alive").is_none());
 
     let response = client
         .put(app.url("/proxies/auto"))
@@ -1370,6 +1419,7 @@ async fn test_connections_snapshot_and_delete() {
     let id = app.state.connection_tracker.register(ConnectionEntry {
         id: uuid::uuid!("00000000-0000-0000-0000-000000000007"),
         source: "10.0.0.2:12345".parse().unwrap(),
+        src_mac: None,
         destination: "142.250.72.14:443".parse().unwrap(),
         proxy: "proxy".into(),
         routed_outbound: None,
@@ -1392,6 +1442,7 @@ async fn test_connections_snapshot_and_delete() {
     app.state.connection_tracker.register(ConnectionEntry {
         id: uuid::uuid!("00000000-0000-0000-0000-000000000008"),
         source: "[2001:db8::10]:4321".parse().unwrap(),
+        src_mac: None,
         destination: "[2001:db8::20]:443".parse().unwrap(),
         proxy: "proxy".into(),
         routed_outbound: None,
@@ -2076,6 +2127,7 @@ async fn test_connections_ws_stream() {
     app.state.connection_tracker.register(ConnectionEntry {
         id: uuid::uuid!("00000000-0000-0000-0000-000000000009"),
         source: "10.0.0.3:5555".parse().unwrap(),
+        src_mac: None,
         destination: "1.1.1.1:443".parse().unwrap(),
         proxy: "proxy".into(),
         routed_outbound: None,

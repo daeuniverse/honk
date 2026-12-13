@@ -11,8 +11,9 @@ use serde_json::Value;
 
 // Derived from api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f via
 // doona contract/api-standardize/openapi.yaml, with local extensions including
-// read_only_reason, geodata cron schedules, Score detail and group TCP/UDP affinity.
-// Local fixture SHA-256: 8ba984de3883c25faccd5d2cfaf4dd3ddfa8f6da4e1b373727b7de0d20c62f8e.
+// read_only_reason, geodata cron schedules, Score detail, group TCP/UDP affinity
+// and full-detail connection src_mac with a shared mac filter.
+// Local fixture SHA-256: 1ded31e895cc0990b7afc6045ca636b972baf7347d716330597aa2c95bc33819.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -356,6 +357,32 @@ fn check_value(label: &str, pointer: &str, instance: &Value) {
         errors.is_empty(),
         "contract: {label}: {}\nvalue: {instance}",
         errors.join("; ")
+    );
+}
+
+#[test]
+fn connection_mac_filter_and_optional_full_detail_are_in_the_contract() {
+    let path = &DOCUMENT["paths"]["/api/v1/connections"];
+    for method in ["get", "delete"] {
+        assert!(
+            path[method]["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["$ref"] == "#/components/parameters/Mac")
+        );
+    }
+    let connection = &DOCUMENT["components"]["schemas"]["Connection"];
+    assert!(
+        !connection["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "src_mac")
+    );
+    assert_eq!(
+        connection["properties"]["src_mac"]["type"],
+        serde_json::json!(["string", "null"])
     );
 }
 

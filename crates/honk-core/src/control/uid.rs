@@ -234,6 +234,7 @@ pub(in crate::control) mod tests {
                 let id = tracker.register(ConnectionEntry {
                     id: flow.key,
                     source: src,
+                    src_mac: None,
                     destination: dst,
                     owner_uid: NO_UID.into(),
                     has_flow: true,

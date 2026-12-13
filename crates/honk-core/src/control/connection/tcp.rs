@@ -668,6 +668,10 @@ impl ControlPlaneHandle {
                 if let Some(dscp) = packet_dscp {
                     conn_info.dscp = Some(dscp);
                 }
+                let src_mac = pinned_route
+                    .as_ref()
+                    .and_then(|s| s.source_mac)
+                    .or(conn_info.mac);
                 let mut admitted_mode = None;
                 let mut _routing_memory = None;
                 let (mut route, rule_generation) = if let Some(mut snapshot) = pinned_route {
@@ -1006,6 +1010,7 @@ impl ControlPlaneHandle {
                 let conn_download = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let registration = super::context::FlowRegistration {
                     endpoints: (client_addr, original_dst),
+                    src_mac,
                     network: "tcp",
                     flow: observation.flow(),
                     tracker: &self.connection_tracker,

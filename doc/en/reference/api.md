@@ -31,7 +31,7 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | GET | `/api/v1/runtime/memory` | Actual process RSS and available cgroup-v2 readings; unknown values are null. |
 | GET | `/api/v1/runtime/traffic/history` | Traffic samples and window peaks. `window_seconds` is 1–3600 (default 3600). `max_points` is 1–600 (default 600). |
 | GET | `/api/v1/runtime/memory/history` | Memory samples. Both parameters are 1–600 and default to 600. |
-| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&limit=100&detail=summary\|full` | Visible active userspace connections; `src` is an optional IP literal without port. |
+| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | Visible active userspace connections; `src` is an optional IP literal without port. |
 | GET | `/api/v1/flows`, `/api/v1/flows/{flow_id}` | Active and retained terminal userspace decisions; detail includes the source-recorded trace. |
 | GET | `/api/v1/nodes` | Stable node IDs, current direct group membership/provenance and qualified measurements. |
 | POST | `/api/v1/nodes` | Create a main-source inline node with `{name,link}` or a chain with `{name,hops}`. Returns 201 after activation. |
@@ -81,8 +81,10 @@ The connection routes return the same data to admitted anonymous loopback reques
 
 | Parameter | Default | Values |
 | --- | --- | --- |
-| `detail` | `summary` | `summary` omits `src`, `dst` and `domain`; `full` includes them. Unknown domains are null. |
+| `detail` | `summary` | `summary` omits `src`, `src_mac`, `dst` and `domain`; `full` includes them. Unknown domains are null. |
 | `type` | `all` | `all`, `tcp`, `udp` |
+| `src` | — | Exact source IP without a port |
+| `mac` | — | Exact source MAC, case insensitive: `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`, `aabb.ccdd.eeff` or `aabbccddeeff` |
 | `limit` | 100 | 1–1000, shared by TCP and UDP |
 
 Requesting `detail=full` does not grant elevated permissions. The API rejects unknown parameters and repeated single-value parameters.
@@ -90,10 +92,12 @@ Requesting `detail=full` does not grant elevated permissions. The API rejects un
 `GET /connections?detail=full` returns this shape:
 
 ```json
-{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"owner_uid":null,"pname":null,"state":"active","src":"192.0.2.1:50000","dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":"2026-11-12T23:59:59Z","observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
+{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"owner_uid":null,"pname":null,"state":"active","src":"192.0.2.1:50000","src_mac":"aa:bb:cc:dd:ee:ff","dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":"2026-11-12T23:59:59Z","observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
 ```
 
-`total_tcp` and `total_udp` count matching rows before the limit. `src`, `dst` and `domain` appear only with `detail=full`. Byte counters are decimal strings.
+`total_tcp` and `total_udp` count matching rows before the limit. `src`, `src_mac`, `dst` and `domain` appear only with `detail=full`. Byte counters are decimal strings.
+
+`src_mac` is the lowercase, colon-separated MAC captured at admission, or `null` if the handoff or packet snapshot has no reliable source MAC. A return path alone is not proof. Unknown MACs never match `mac`. The filter works even in summary mode. Mixed separators and malformed values return 400.
 
 `owner_uid` is a nullable SafeUInt (0–4294967294). An embedder can install a blocking OS UID resolver. The engine queries it asynchronously for the original TCP or UDP tuple. `started_at` uses retained flow evidence when available and otherwise the UTC time of connection registration, including when flow recording is off. An in-process router caller must hold the guard returned by `enable_connection_tracking()` for as long as it needs tracking.
 
@@ -1514,7 +1518,7 @@ A closing or failed close is not reported as a fabricated gone state or 404. Abs
 
 Unconfirmed retirement returns 503. Closing one shared XUDP view does not kill its carrier or siblings.
 
-Bulk DELETE accepts `type=all|tcp|udp`, optional source IP `src`, and `all=true|false`. Without a narrowing type or source filter, `all=true` is required. It snapshots the live set once and rejects more than 1000 matches with 413 before closing anything.
+Bulk DELETE combines `type=all|tcp|udp`, `src` and `mac` by intersection. A MAC alone suffices. Without `type=tcp`, `type=udp`, `src` or `mac`, pass `all=true`. This never overrides a filter or permits malformed MACs. `detail` and `limit` are invalid. The server selects once and rejects more than 1000 matches, including non-closable rows, with 413 before closing anything.
 
 Success returns `{closed,skipped}`. Vanished rows do not count as closed, and non-closable rows are skipped. A retirement failure returns 503 after every selected close has finished, with the `{closed,skipped}` counts in `error.details`.
 
@@ -1653,9 +1657,11 @@ Each subscriber's level filter runs after the shared queue. Lagged clients skip 
 
 `GET /configs` also returns fixed compatibility fields that configure nothing: `mode-list: ["Rule","Global","Direct"]`, `port`, `socks-port` and `mixed-port` of 0, `allow-lan` and `ipv6` false, `bind-address: "*"`, the configured `log-level`, and `tun: {"enable":false}`.
 
-`GET /proxies` returns `{"proxies":{"<name>":<document>}}`; `GET /proxies/{name}` returns one document. A node document has `name`, `type`, `udp: true` and `history`. A group document has `name`, `type`, member names in `all`, its TCP choice in `now` and `history`; Score adds `scoreVerification`. `GLOBAL` has `type: "selector"`, `all` and `now` but no `history`.
+`GET /proxies` returns `{"proxies":{"<name>":<document>}}`; `GET /proxies/{name}` returns one document. A node document has `name`, `type`, `udp: true`, `alive` and `history`. A group document has `name`, `type`, member names in `all`, its TCP choice in `now` and `history`; Score adds `scoreVerification`. `GLOBAL` has `type: "selector"`, `all` and `now` but no `history`.
 
 Node `type` is `Shadowsocks`, `Trojan`, `Vmess`, `Vless`, `Socks5`, `Hysteria2`, `Tuic`, `Juicity`, `AnyTLS`, `Chain`, `Direct` or `Reject` (for `block`). Group `type` is `selector`, `url_test`, `load_balance` or `fallback`; Score reports `url_test`. A `history` entry is `{time,delay}` from the latest real TCP IPv4 measurement.
+
+`alive` is true if any measured TCP address family is alive or neither has a result yet. An unmeasured family cannot mask a failure. A dead node can still have `history`. Each node uses its own ID, including `Chain` (not a vote across hops), `Direct` and `Reject`. Built-in direct and block failures do not mark them dead. Provider entries use their representative leaf. Groups and `GLOBAL` omit `alive`.
 
 `GET /rules` returns `{"rules":[{"type","payload","proxy"}]}`, built from the configured routing rules, without native rule IDs or a fallback row.
 

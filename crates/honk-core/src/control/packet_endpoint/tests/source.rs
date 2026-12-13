@@ -586,6 +586,56 @@ async fn close_fences_an_already_observed_ready_udp_shard() {
     assert_eq!(budget.used(), 0);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn udp_initializer_keeps_the_physical_peer_mac_on_the_tracked_transport() {
+    use crate::connection_tracker::ConnectionFilter;
+    use crate::xdp::routing_input::test_peer;
+    let budget = MemoryBudget::new(32 << 20);
+    let (scope, owner) = scope(&budget);
+    let (plane, _health) = local_plane().await;
+    let tracker = Arc::clone(&plane.connection_tracker);
+    tracker.enable();
+    let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), owner)], 2)
+        .await
+        .unwrap();
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = "192.0.2.1:41000".parse().unwrap();
+    for mac in [[2; 6], [4; 6]] {
+        let work = scope
+            .hold_udp_source(client)
+            .unwrap()
+            .with_peer(test_peer(1, 0, mac, 7));
+        endpoints
+            .queue_datagram(
+                &scope,
+                client,
+                upstream.local_addr().unwrap(),
+                0,
+                None,
+                Some(PacketSource::Completed(work)),
+                None,
+                |budget| FundedDatagram::copy_from(&mac, budget),
+            )
+            .unwrap();
+        let mut buf = [0; 6];
+        tokio::time::timeout(Duration::from_secs(3), upstream.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(buf, mac);
+    }
+    for (mac, count) in [([2; 6], 1), ([4; 6], 0)] {
+        let filter = ConnectionFilter {
+            mac: Some(mac),
+            ..Default::default()
+        };
+        assert_eq!(tracker.snapshot_close(filter, 1).unwrap().len(), count);
+    }
+    endpoints.shutdown().await.unwrap();
+    owner.run().await.unwrap();
+}
+
 #[tokio::test]
 async fn udp_initializer_keeps_its_process_on_the_existing_transport() {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -635,6 +685,7 @@ async fn udp_initializer_keeps_its_process_on_the_existing_transport() {
         let (n, peer) = upstream.recv_from(&mut buf).await.unwrap();
         assert_eq!((peer, &buf[..n]), (first_peer, b"retained".as_slice()));
         assert_eq!(tracker.snapshot()[0].process.as_deref(), Some("curl"));
+        tracker.visit(|entry| assert_eq!(entry.src_mac, None));
         assert!(
             submit(
                 SocketAddr::new(client.ip(), client.port() + 1),

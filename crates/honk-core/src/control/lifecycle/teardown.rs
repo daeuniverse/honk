@@ -98,7 +98,10 @@ impl ControlPlane {
         // The tracker covers published UUIDs; the epoch also owns pre-ID TCP work.
         match self
             .connection_tracker
-            .close_matching(Some("tcp"), None, usize::MAX)
+            .close_matching(
+                crate::connection_tracker::ConnectionFilter::network("tcp"),
+                usize::MAX,
+            )
             .await
         {
             Ok(summary) if summary.failed => {

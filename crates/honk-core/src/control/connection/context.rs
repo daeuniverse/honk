@@ -63,6 +63,7 @@ pub(in crate::control) struct ControlPlaneHandle {
 /// Projection of an admitted winner; each transport keeps its own retirement owner.
 pub(super) struct FlowRegistration<'a> {
     pub endpoints: (SocketAddr, SocketAddr),
+    pub src_mac: Option<[u8; 6]>,
     pub network: &'static str,
     pub flow: Option<&'a Arc<crate::observe::flows::FlowGuard>>,
     pub tracker: &'a ConnectionTracker,
@@ -90,6 +91,7 @@ impl FlowRegistration<'_> {
             id,
             owner_uid: crate::connection_tracker::NO_UID.into(),
             source: self.endpoints.0,
+            src_mac: self.src_mac,
             destination: self.endpoints.1,
             proxy: target.node.name.clone(),
             routed_outbound: self.tracker.native_enabled().then(|| outbound.to_owned()),

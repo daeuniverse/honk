@@ -68,7 +68,7 @@ async fn connections_filter_before_combined_limit_and_preserve_full_width_live_b
     assert_eq!(row["upload_bytes"], big.to_string());
     assert_eq!(row["download_bytes"], u64::MAX.to_string());
     assert_eq!(row["started_at"], "1970-01-01T00:00:42.000Z");
-    for key in ["src", "dst", "domain"] {
+    for key in ["src", "src_mac", "dst", "domain"] {
         assert!(row.get(key).is_none());
     }
     for key in [
@@ -117,6 +117,7 @@ async fn connections_filter_before_combined_limit_and_preserve_full_width_live_b
     assert_eq!(full["udp"][0]["src"], "[::ffff:192.0.2.1]:4001");
     assert_eq!(full["udp"][0]["dst"], "198.51.100.10:443");
     assert_eq!(full["udp"][0].get("domain"), Some(&Value::Null));
+    assert_eq!(full["udp"][0].get("src_mac"), Some(&Value::Null));
     let tcp = response_json(
         app.get("/api/v1/connections?type=tcp&src=192.0.2.1&limit=1000")
             .send()
@@ -155,6 +156,81 @@ async fn connections_filter_before_combined_limit_and_preserve_full_width_live_b
     .await;
     assert_eq!(removed["total_udp"], 0);
     assert_eq!(removed["udp"], json!([]));
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn connections_mac_filters_before_totals_and_never_exposes_summary_mac() {
+    let app = TestApp::new(|_| {}).await;
+    let tracker = app.control.connection_tracker();
+    let path = "/api/v1/connections";
+    let now = Instant::now();
+    let mac = Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+    for (i, (network, src, src_mac)) in [
+        ("tcp", "[2001:db8::1]:1", mac),
+        ("udp", "[::ffff:192.0.2.1]:2", mac),
+        ("tcp", "192.0.2.1:3", Some([2; 6])),
+        ("udp", "192.0.2.1:4", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = uuid::Uuid::from_u128(i as u128).to_string();
+        let mut row = entry(&id, network, src, now + Duration::from_secs(i as u64));
+        row.src_mac = src_mac;
+        tracker.register(row);
+    }
+    let get = async |query: &str| {
+        response_json(app.get(&format!("{path}?{query}")).send().await.unwrap()).await
+    };
+    for query in ["mac=AA:BB:CC:DD:EE:FF", "mac=aabb.ccdd.eeff&detail=summary"] {
+        let page = get(&format!("{query}&limit=1")).await;
+        assert_eq!(page["total_tcp"], 1);
+        assert_eq!(page["total_udp"], 1);
+        assert_eq!(page["truncated"], true);
+        assert_eq!(page["udp"][0]["id"], uuid::Uuid::from_u128(1).to_string());
+        assert!(page["udp"][0].get("src_mac").is_none());
+    }
+    let full = get("mac=AA-BB-CC-DD-EE-FF&detail=full").await;
+    for network in ["tcp", "udp"] {
+        assert_eq!(full[network][0]["src_mac"], "aa:bb:cc:dd:ee:ff");
+    }
+    let narrowed = get("mac=aabbccddeeff&src=192.0.2.1").await;
+    assert_eq!(narrowed["total_tcp"], 0);
+    assert_eq!(narrowed["total_udp"], 1);
+    let delete = async |suffix: &str| {
+        app.client
+            .request(Method::DELETE, app.url(&format!("{path}{suffix}")))
+            .bearer_auth(SECRET)
+            .send()
+            .await
+            .unwrap()
+    };
+    for suffix in [
+        "?mac=aa-bb:cc-dd-ee-ff&all=true",
+        "?mac=aabbccddeeff&limit=1",
+        "?mac=aabbccddeeff&detail=full",
+        "/00000000-0000-0000-0000-000000000000?mac=aabbccddeeff",
+    ] {
+        error_response(
+            delete(suffix).await,
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    for (query, skipped) in [
+        ("?mac=aabbccddeeff", 2),
+        ("?mac=aabb.ccdd.eeff&type=tcp&all=true", 1),
+        ("?mac=AA-BB-CC-DD-EE-FF&src=2001:db8::1", 1),
+        ("?mac=000000000000&all=true", 0),
+    ] {
+        assert_eq!(
+            response_json(delete(query).await).await,
+            json!({"closed":0, "skipped":skipped}),
+            "{query}"
+        );
+    }
     app.shutdown().await;
 }
 

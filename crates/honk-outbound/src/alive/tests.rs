@@ -170,7 +170,13 @@ fn test_alive_set_basic() {
         !set.store()
             .is_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4)
     );
-    set.mark_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4);
+    let success = ProbeSuccess(id(1), ProbeDomain::Tcp, IpVersion::V4, Duration::ZERO);
+    set.apply_signal(success);
+    assert!(
+        !set.store()
+            .is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4)
+    );
+    set.apply_signal(success);
     assert!(
         set.store()
             .is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4)
@@ -207,6 +213,7 @@ fn available_traffic_fast_path_preserves_clean_state_and_resets_dirty_state() {
     let node = id(9);
     let idx = alive_index(ProbeDomain::DataUdp, IpVersion::V4);
     set.apply_signal(TrafficSuccess(node, ProbeDomain::DataUdp, IpVersion::V4));
+    assert!(!set.store().has_udp_state(node));
     let clean = set.store.states.read()[&node][idx].clone();
 
     set.apply_signal(TrafficSuccess(node, ProbeDomain::DataUdp, IpVersion::V4));
@@ -222,6 +229,7 @@ fn available_traffic_fast_path_preserves_clean_state_and_resets_dirty_state() {
     set.apply_signal(TrafficSuccess(node, ProbeDomain::DataUdp, IpVersion::V4));
     let reset = set.store.states.read()[&node][idx].clone();
     assert!(reset.is_clean_alive());
+    assert!(!set.store().has_udp_state(node));
 }
 
 fn idle_reg(
@@ -380,22 +388,20 @@ async fn test_recovery_cycle_probes_due_dead_udp_nodes() {
     set.register_node(node_id, "n3".into(), Some("127.0.0.1:1".into()));
     set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(5))));
     set.apply_signal(ForceDown(node_id, ProbeDomain::DataUdp, IpVersion::V4));
-    assert!(
-        !set.store()
-            .is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4)
-    );
-
-    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
-        .await;
-
-    assert!(
+    let available = || {
         set.store()
             .is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4)
-    );
-    assert!(
-        set.store()
-            .is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V6)
-    );
+    };
+    assert!(!available());
+    for recovered in [false, true] {
+        set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+            .await;
+        assert_eq!(available(), recovered);
+        assert!(
+            set.store()
+                .is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V6)
+        );
+    }
 }
 
 #[tokio::test]
@@ -1034,7 +1040,12 @@ async fn local_refusals_do_not_demote_or_revive_probe_health() {
         .await;
         set.set_udp_probe(Arc::new(RefusedUdpProber(refusal)));
         for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-            set.mark_alive_for_latency(id(1), domain, IpVersion::V4, Duration::from_millis(7));
+            set.apply_signal(ProbeSuccess(
+                id(1),
+                domain,
+                IpVersion::V4,
+                Duration::from_millis(7),
+            ));
             for _ in 0..3 {
                 set.apply_signal(ProbeFailure(id(1), domain, IpVersion::V6));
             }
@@ -1566,49 +1577,115 @@ async fn test_probe_node_udp_success_marks_udp_domains_alive() {
 #[tokio::test]
 async fn test_probe_node_udp_failures_kill_udp_domains_only() {
     let set = AliveDialerSet::new();
-    // No register_node → outside the grace period, failures count
-    // immediately. Probe failure threshold for the UDP domains is 3.
+    let node = id(1);
+    let assert_udp = |alive| {
+        for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+            for family in [IpVersion::V4, IpVersion::V6] {
+                assert_eq!(set.store().is_alive_for(node, domain, family), alive);
+            }
+        }
+    };
     set.set_udp_probe(Arc::new(MockUdpProber::err("uot refused")));
-
-    for i in 1..=2 {
-        assert!(!set.probe_node_udp(id(1), Duration::from_millis(200)).await);
-        assert!(
-            set.store()
-                .is_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4),
-            "failure {i} must not kill DataUdp yet"
-        );
-        assert!(
-            set.store()
-                .is_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4)
-        );
+    for expected in [true, true, false] {
+        assert!(!set.probe_node_udp(node, Duration::from_millis(200)).await);
+        assert_udp(expected);
     }
-    assert!(!set.probe_node_udp(id(1), Duration::from_millis(200)).await);
-    for ipver in [IpVersion::V4, IpVersion::V6] {
-        assert!(!set.store().is_alive_for(id(1), ProbeDomain::DataUdp, ipver));
-        assert!(!set.store().is_alive_for(id(1), ProbeDomain::DnsUdp, ipver));
+    for family in [IpVersion::V4, IpVersion::V6] {
+        assert!(set.store().is_alive_for(node, ProbeDomain::Tcp, family));
     }
-    // TCP domains are never touched by UDP probe failures.
-    assert!(
-        set.store()
-            .is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V4)
-    );
-    assert!(
-        set.store()
-            .is_alive_for(id(1), ProbeDomain::Tcp, IpVersion::V6)
-    );
-    assert!(set.store().has_udp_state(id(1)));
+    assert!(set.store().has_udp_state(node));
 
-    // A later success revives both UDP domains immediately.
-    set.set_udp_probe(Arc::new(MockUdpProber::ok(Duration::from_millis(10))));
-    assert!(set.probe_node_udp(id(1), Duration::from_millis(200)).await);
-    assert!(
-        set.store()
-            .is_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4)
-    );
-    assert!(
-        set.store()
-            .is_alive_for(id(1), ProbeDomain::DnsUdp, IpVersion::V4)
-    );
+    for (probe, expected) in [
+        (MockUdpProber::ok(Duration::ZERO), false),
+        (MockUdpProber::err("interrupted"), false),
+        (MockUdpProber::ok(Duration::ZERO), false),
+        (MockUdpProber::ok(Duration::from_millis(10)), true),
+    ] {
+        let success = matches!(probe.result, Some(Ok(_)));
+        set.set_udp_probe(Arc::new(probe));
+        assert_eq!(
+            set.probe_node_udp(node, Duration::from_millis(200)).await,
+            success
+        );
+        assert_udp(expected);
+    }
+}
+
+#[tokio::test]
+async fn udp_confirmation_clears_backoff_before_reviving_and_fencing_traffic() {
+    use IpVersion::{V4, V6};
+    use ProbeDomain::{DataUdp, DnsUdp};
+    let set = Arc::new(AliveDialerSet::new());
+    let node = id(1);
+    set.register_node(node, "udp".into(), None);
+    set.node_registered_at.write().remove(&node);
+    for _ in 0..MAX_PROBE_BACKOFF_FAILURES {
+        set.apply_signal(ProbeFailure(node, DnsUdp, V4));
+    }
+    set.apply_signal(TrafficFailure(node, DnsUdp, V4));
+    let store = set.store();
+    assert!(!set.should_probe(node, DnsUdp, V4));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = events.clone();
+    set.set_ebpf_callback(Box::new(move |_, _, domain, family, alive| {
+        sink.lock().unwrap().push((domain, family, alive));
+    }));
+    // Both successes in a single exchange still give one sample per slot.
+    let quic = Duration::from_millis(43);
+    set.set_udp_probe(Arc::new(MockUdpProber {
+        result: Some(Ok(Duration::from_millis(7))),
+        data_path: Some(Ok(quic)),
+    }));
+    assert!(set.probe_node_udp(node, Duration::from_secs(1)).await);
+    assert!(!store.is_alive_for(node, DnsUdp, V4));
+    assert!(store.is_probe_stopped(node, DnsUdp, V4));
+    assert!(set.should_probe(node, DnsUdp, V4));
+    assert_eq!(store.failure_counts(node, DnsUdp, V4), (0, 0));
+    assert_eq!(store.latency_sample_count(node, DnsUdp, V4), 0);
+    assert_eq!(store.get_last_latency(node, DataUdp, V4), Some(quic));
+    assert!(store.is_alive_for(node, DnsUdp, V6));
+    assert!(events.lock().unwrap().is_empty());
+
+    let stale = crate::shared_error::next_episode();
+    let rtt = Duration::from_millis(23);
+    set.set_udp_probe(Arc::new(MockUdpProber::ok(rtt)));
+    set.run_recovery_check_cycle_concurrent(Duration::from_secs(1), 1)
+        .await;
+    assert!(store.is_alive_for(node, DnsUdp, V4));
+    assert!(!store.is_probe_stopped(node, DnsUdp, V4));
+    assert_eq!(store.get_last_latency(node, DnsUdp, V4), Some(rtt));
+    assert_eq!(*events.lock().unwrap(), [(DnsUdp as u32, V4 as u32, true)]);
+    set.apply_signal(HealthSignal::TrafficFailureEpisode(node, DnsUdp, V4, stale));
+    assert_eq!(store.failure_counts(node, DnsUdp, V4), (0, 0));
+}
+
+#[tokio::test]
+async fn udp_handshake_only_advances_data_until_network_change_primes_dns() {
+    use IpVersion::V4;
+    use ProbeDomain::{DataUdp, DnsUdp};
+    let set = AliveDialerSet::new();
+    let node = id(1);
+    set.register_node(node, "udp".into(), None);
+    set.node_registered_at.write().remove(&node);
+    for domain in [DataUdp, DnsUdp] {
+        set.apply_signal(ForceDown(node, domain, V4));
+    }
+    let rtt = Duration::from_millis(13);
+    set.set_udp_probe(Arc::new(MockUdpProber::dns_blocked_data_ok(rtt)));
+    for recovered in [false, true] {
+        assert!(set.probe_node_udp(node, Duration::from_secs(1)).await);
+        assert_eq!(set.store().is_alive_for(node, DataUdp, V4), recovered);
+        assert_eq!(
+            set.store().get_last_latency(node, DataUdp, V4),
+            recovered.then_some(rtt)
+        );
+        assert!(!set.store().is_alive_for(node, DnsUdp, V4));
+    }
+    set.notify_network_change();
+    assert!(!set.store().is_alive_for(node, DnsUdp, V4));
+    set.set_udp_probe(Arc::new(MockUdpProber::ok(rtt)));
+    assert!(set.probe_node_udp(node, Duration::from_secs(1)).await);
+    assert!(set.store().is_alive_for(node, DnsUdp, V4));
 }
 
 #[tokio::test]
@@ -1810,7 +1887,12 @@ fn test_death_callback_skipped_while_udp_sibling_alive() {
         calls2.lock().unwrap().push(node);
     })));
 
-    set.mark_alive_for(id(1), ProbeDomain::DataUdp, IpVersion::V4);
+    set.apply_signal(ProbeSuccess(
+        id(1),
+        ProbeDomain::DataUdp,
+        IpVersion::V4,
+        Duration::ZERO,
+    ));
     for _ in 0..3 {
         set.apply_signal(ProbeFailure(id(1), ProbeDomain::DnsUdp, IpVersion::V4));
     }
@@ -4169,6 +4251,30 @@ async fn test_idle_activity_slot_fast_path_coarse_clock_and_generation_invalidat
     let slot_zero = set.mark_group_active_slot("g").expect("zero slot");
     assert!(set.try_touch_activity_slot(&slot_zero));
     assert!(set.is_group_idle("g"));
+}
+
+#[test]
+fn tcp_aggregate_uses_only_sampled_families_and_records_clean_traffic() {
+    use IpVersion::{V4, V6};
+    use ProbeDomain::{DataUdp, Tcp};
+    for (first, other) in [(V4, V6), (V6, V4)] {
+        let set = AliveDialerSet::new();
+        let node = id(42);
+        let alive = || set.store().tcp_alive_any_measured(node);
+        assert!(alive());
+        set.apply_signal(ForceDown(node, DataUdp, first));
+        assert!(alive());
+        set.apply_signal(ForceDown(node, Tcp, first));
+        assert!(!alive());
+        set.apply_signal(TrafficSuccess(node, DataUdp, first));
+        assert!(!alive());
+        set.apply_signal(TrafficSuccess(node, Tcp, other));
+        assert!(alive());
+        set.apply_signal(ForceDown(node, Tcp, other));
+        assert!(!alive());
+        set.apply_signal(TrafficSuccess(node, Tcp, first));
+        assert!(alive());
+    }
 }
 
 #[test]

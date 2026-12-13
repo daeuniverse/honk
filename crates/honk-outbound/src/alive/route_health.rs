@@ -482,7 +482,9 @@ impl AliveDialerSet {
             if let (Some(episode), Some(evidence)) = (row.hop_failure, row.retained_hop.take()) {
                 let mut states = self.store.states.write();
                 let slots = states.entry(key.last()).or_insert_with(super::fresh_states);
-                let tcp = &mut slots[alive_index(TCP, key.family())];
+                let idx = alive_index(TCP, key.family());
+                slots.record_sample(idx);
+                let tcp = &mut slots[idx];
                 tcp.alive = false;
                 tcp.traffic_failures = traffic_failure_threshold(TCP);
                 tcp.route_down_at = episode;
@@ -786,6 +788,7 @@ impl AliveDialerSet {
             if !slots.route_tcp[family as usize].recover(stamp, event) {
                 return None;
             }
+            slots.record_sample(idx);
             let tcp = &mut slots[idx];
             let changed = !tcp.alive;
             if !tcp.is_clean_alive() {

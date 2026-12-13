@@ -75,7 +75,7 @@ pub(super) struct PerProtocolState {
     pub(super) route_down_at: u64,
     pub(super) traffic_episodes: EpisodeFence,
     pub(super) cooldown_until: Instant,
-    /// Deep backoff flag: probes continue on `max_cooldown` cadence until revival.
+    /// Deep backoff stays visible until revival, even while confirmation is due.
     pub(super) stopped: bool,
 }
 
@@ -237,13 +237,6 @@ impl HealthStore {
         f(entry)
     }
 
-    pub(super) fn with_state<F, R>(&self, node_id: Uuid, idx: usize, f: F) -> R
-    where
-        F: FnOnce(&mut PerProtocolState) -> R,
-    {
-        self.with_node_state(node_id, |entry| f(&mut entry[idx]))
-    }
-
     pub(super) fn read_state(&self, node_id: Uuid, idx: usize) -> PerProtocolState {
         self.states
             .read()
@@ -270,6 +263,15 @@ impl HealthStore {
             .read()
             .get(&id)
             .is_none_or(|s| s[idx].alive && s.routed_udp_available(domain, idx))
+    }
+
+    /// Optimistic only until the first TCP result. An unmeasured family
+    /// cannot hide a failure on the only family the node supports.
+    pub fn tcp_alive_any_measured(&self, id: Uuid) -> bool {
+        self.states.read().get(&id).is_none_or(|slots| {
+            let mask = slots.sampled_mask & 0b11;
+            mask == 0 || (mask & 1 != 0 && slots[0].alive) || (mask & 2 != 0 && slots[1].alive)
+        })
     }
 
     pub fn has_probe_sample(&self, id: Uuid, domain: ProbeDomain, ipver: IpVersion) -> bool {

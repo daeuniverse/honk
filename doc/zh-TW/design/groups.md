@@ -167,8 +167,8 @@ Selector 在候選展開和健康過濾前繫結具體節點或子群組成員�
 | 探測路徑 | 行為 |
 | --- | --- |
 | TCP | 透過節點向 `tcp_check_url` 傳送設定的 HTTP 方法；HTTP 探測不適用時，改成裸 TCP 連線。`ProxyHttpProber` 把 HTTP 的執行交給 outbound 的共享測量路徑。只有 `NodeRuntime::is_warm_or_stateless_for(WarmRequirement::Session)` 成立時才重用 runtime，否則探測結束後關閉 guarded cold runtime。只有成功的 warm-path RTT 會進入對應 TCP 位址族的狀態；setup 和目標交換失敗只更新 liveness/cooldown，不貢獻 latency，也不記 ranking strike。 |
-| UDP 健康 | 透過節點的 packet path，向第一個 `udp_check_dns` 目標送出一個最小的 DNS query。它單獨檢查 `NodeRuntime::is_warm_or_stateless_for(WarmRequirement::Udp)`；這個 requirement 沒有預熱時，探測結束後關閉 guarded cold runtime。DNS 成功時兩個域都維持存活，即使 HTTPS 目的地不支援 H3。兩項探測都成功時，各自記錄 RTT。DNS 失敗時給兩個 UDP 域各加一次 probe failure，除非同一週期裡獨立的 Score QUIC handshake 成功；那種情況下只讓 `DnsUdp` 失敗，`DataUdp` 保持存活。它絕不改動 TCP state。 |
-| Score QUIC 品質 | 排程選中的 UDP 探測可對設定的 HTTPS 目的地發起 ALPN 為 `h3` 的 TLS-in-QUIC 握手。其 `DataUdp` RTT 不計為業務成功或傳輸率樣本。 |
+| UDP 健康 | 透過節點的 packet path，向第一個 `udp_check_dns` 目標送出一個最小的 DNS query。它單獨檢查 `NodeRuntime::is_warm_or_stateless_for(WarmRequirement::Udp)`；這個 requirement 沒有預熱時，探測結束後關閉 guarded cold runtime。DNS 成功給兩個域各記一次成功，即使 HTTPS 目的地不支援 H3。兩項都成功時各取自己的 RTT。DNS 失敗給兩個域各記一次失敗；若 QUIC 握手成功，則只有 `DnsUdp` 失敗。死亡的域通常要連續兩次成功才恢復。第一次只解除冷卻，不發復活通知，也不寫入排名 RTT。實際流量收到回覆仍可立即恢復。UDP 探測不改變 TCP 健康狀態。 |
+| Score QUIC 品質 | 排程選中的 UDP 探測可對設定的 HTTPS 目的地發起 ALPN 為 `h3` 的 TLS-in-QUIC 握手。其 `DataUdp` RTT 不計為業務成功或傳輸率樣本。 DNS 失敗時，成功的握手計入 `DataUdp` 的恢復進度。 |
 | 依群組 URL | 用和全域 TCP 探測相同的臨時暖路徑計時，探測動態解析出的 `(member tag, current leaf)` 對。狀態是 TCP-only，連續三次失敗即死亡，冷卻和恢復規則同上，連續兩次成功才恢復。reload 時 `sync_group_check_urls` 替換有效的群組/URL 登錄表。 |
 
 `has_udp_state(node)` 用來區分兩種情況：節點從沒觀察過 UDP，以及節點已被明確觀察為死亡。對普通 endpoint，終止性的 send/receive error，以及從未收到 reply 時的 idle expiry，會在 driver 捕獲到 terminal 的 per-flow Score outcome 之後回報 `DataUdp` failure。對來源共享協定，transport health 由 source owner 回報，每個繫結 endpoint 仍保留並結算自己的 Score reporter；匹配的 reply 屬於對應 endpoint，外來的 reply 沒有 flow Score owner。source 的 terminal event 會退役它的 endpoints，並把 terminal outcome 分派給這些流。

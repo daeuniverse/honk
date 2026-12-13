@@ -83,11 +83,11 @@ async fn packet_sniff_reroute_records_the_executed_evaluation() -> anyhow::Resul
 async fn verification_udp_conn_mac_is_the_userspace_rule_and_flow_input() -> anyhow::Result<()> {
     use crate::control::udp_endpoint::{EndpointReservation, queue_now};
     let mac = [2, 0, 0, 0, 0, 17];
-    let text = "02:00:00:00:00:11";
+    let allowed = [2, 0, 0, 0, 0, 18];
     let mut config = udp_test_config("udp-test", vec![udp_test_node()], vec![]);
     let fallback = config.routing.default_outbound.clone();
     config.routing = honk_config::parser::parse_dae_config(&format!(
-        "routing {{\n mac({text}) -> block\n fallback: {fallback}\n}}"
+        "routing {{\n mac(02:00:00:00:00:11) -> block\n fallback: {fallback}\n}}"
     ))?
     .routing;
     config.global.dial_mode = "domain++".into();
@@ -103,6 +103,7 @@ async fn verification_udp_conn_mac_is_the_userspace_rule_and_flow_input() -> any
     );
     for (published, raw_mac, incarnation, sniff, src_port, dst_port) in [
         (false, mac, 17, false, 41000, 443),
+        (false, allowed, 17, false, 41005, 443),
         (true, mac, 17, true, 41001, 443),
         (false, [0; 6], 17, true, 41002, 443),
         (false, mac, 0, false, 41004, 443),
@@ -119,6 +120,7 @@ async fn verification_udp_conn_mac_is_the_userspace_rule_and_flow_input() -> any
             ),
         );
         let handle = plane.spawn_handle();
+        handle.connection_tracker.enable();
         let slot = handle
             .active_routing_plan
             .read()
@@ -181,11 +183,24 @@ async fn verification_udp_conn_mac_is_the_userspace_rule_and_flow_input() -> any
             .find(|s| s["stage"] == "route" && s["data"]["plane"] == "userspace")
             .unwrap();
         let proved = raw_mac != [0; 6] && incarnation != 0 && !stateless;
+        if raw_mac == allowed {
+            let mut recorded = None;
+            handle
+                .connection_tracker
+                .visit(|entry| recorded = entry.src_mac);
+            assert_eq!(recorded, Some(allowed));
+        }
+        let blocked = proved && raw_mac == mac;
         assert_eq!(
             route["data"]["outbound"],
-            if proved { "block" } else { &fallback },
+            if blocked { "block" } else { &fallback },
             "MAC rule did not decide the flow"
         );
+        let text = if raw_mac == mac {
+            "02:00:00:00:00:11"
+        } else {
+            "02:00:00:00:00:12"
+        };
         assert_eq!(
             route["data"]["input"]["src_mac"].as_str(),
             proved.then_some(text)

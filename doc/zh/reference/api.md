@@ -27,7 +27,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | GET | `/api/v1/version` | 返回原生契约身份、引擎构建版本、构建提交和目标平台；`built_at` 始终为 `null`。 |
 | GET | `/api/v1/capabilities` | 返回已实现的资源和请求上限。 |
 | GET | `/api/v1/runtime?detail=summary\|full` | 引擎阶段、已接受的 generation、可空的 `mode`，以及独立采样的用户态流量。 |
-| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&limit=100&detail=summary\|full` | 列出可见的活跃用户态连接。可选的 `src` 必须是不带端口的 IP literal。 |
+| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | 列出可见的活跃用户态连接。可选的 `src` 必须是不带端口的 IP literal。 |
 | DELETE | `/api/v1/connections/{connection_id}`、`/api/v1/connections` | 确认精确的传输 owner 已关闭。批量关闭要带过滤器，或显式 `all=true`。 |
 | GET | `/api/v1/flows`、`/api/v1/flows/{flow_id}` | 列出活跃和保留下来的终态用户态决策。详情里带追踪，证据按来源记录。 |
 | GET | `/api/v1/nodes` | 返回稳定的节点 ID、当前直接成员或来源，以及符合资格要求的测量。 |
@@ -82,8 +82,10 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 
 | 参数 | 默认值 | 取值 |
 | --- | --- | --- |
-| `detail` | `summary` | `summary` 省略 `src`、`dst`、`domain`；`full` 会带上这些字段。未知域名为 null。 |
+| `detail` | `summary` | `summary` 省略 `src`、`src_mac`、`dst`、`domain`；`full` 会带上这些字段。未知域名为 null。 |
 | `type` | `all` | `all`、`tcp`、`udp` |
+| `src` | — | 精确匹配不带端口的来源 IP |
+| `mac` | — | 精确匹配来源 MAC，不区分大小写：`aa:bb:cc:dd:ee:ff`、`aa-bb-cc-dd-ee-ff`、`aabb.ccdd.eeff` 或 `aabbccddeeff` |
 | `limit` | 100 | 1–1000，TCP 与 UDP 共用此上限 |
 
 返回完整详情不代表权限更高。API 会拒绝未知参数和重复的单值参数。
@@ -91,10 +93,12 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 `GET /connections?detail=full` 返回以下结构：
 
 ```json
-{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"owner_uid":null,"pname":null,"state":"active","src":"192.0.2.1:50000","dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":"2026-11-12T23:59:59Z","observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
+{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"owner_uid":null,"pname":null,"state":"active","src":"192.0.2.1:50000","src_mac":"aa:bb:cc:dd:ee:ff","dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":"2026-11-12T23:59:59Z","observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
 ```
 
-`total_tcp` 和 `total_udp` 是应用上限之前的匹配数。`src`、`dst`、`domain` 只在 `detail=full` 时出现。字节计数用十进制字符串表示。
+`total_tcp` 和 `total_udp` 是应用上限之前的匹配数。`src`、`src_mac`、`dst`、`domain` 只在 `detail=full` 时出现。字节计数用十进制字符串表示。
+
+`src_mac` 是准入时取得的来源 MAC，以小写冒号格式表示。交接数据或报文快照没有可靠来源 MAC 时为 `null`，不能仅凭回程路径推断。未知 MAC 不匹配 `mac`。摘要模式也可过滤。混用分隔符或格式错误返回 400。
 
 `owner_uid` 是可空的 SafeUInt（0–4294967294）。嵌入端可注册系统 UID 解析器，引擎在后台按原始 TCP 或 UDP 元组查询。`started_at` 优先取保留的流记录时间，关闭流录制或记录已淘汰时取连接登记的 UTC 时间。进程内直接调用 router 的客户端需在观测期间持有 `enable_connection_tracking()` 返回的 guard。
 
@@ -1404,7 +1408,7 @@ geodata owner 存在时，`GET /geodata` 还会报告下面这些字段：
 
 同一个 owner 还在连接追踪记录里时，并发或重复的关闭会共用同一个真实完成信号，也就是 `Pending`，并继承成功或 `Failed` 的结果。处于 `Closing` 或 `Failed` 状态的 owner 不会被报告成 `Gone` 或 404。ID 不存在，或捕获的 owner 已被别的 incarnation 替换时，仍然返回 `Gone` 或 404；不可关闭的非用户态 owner 返回 409；无法确认退役返回 503。
 
-批量关闭只捕获一次匹配集合，支持 `type=tcp|udp|all` 和不带端口的 `src`。既没限制网络也没限制来源时，必须带 `all=true`；只写 `type=all` 不算过滤。匹配超过 1000 条时先返回 413，一条连接都不关。
+批量关闭只选取一次 `type=tcp|udp|all`、`src` 和 `mac` 的交集。单独指定 `mac` 就够；未指定 `type=tcp`、`type=udp`、`src` 或 `mac` 时必须带 `all=true`。它不会覆盖过滤条件，也不会放行畸形 MAC。不接受 `detail` 和 `limit`。匹配超过 1000 条（含不可关闭的记录）时先返回 413，一条连接都不关。
 
 成功时返回实际的 `closed/skipped`。关闭选定集合之后新出现的连接不受影响。批量关闭里只要有一项退役无法确认，就等所有选定的连接处理完，再返回 503，`error.details` 带上 `closed/skipped` 计数；这些连接不会回滚。
 
@@ -1545,9 +1549,11 @@ Clash listener 允许任意 CORS 来源，没有原生 API 那样的 Host 和 Or
 
 `GET /configs` 还返回固定的兼容字段，它们不配置任何功能：`mode-list: ["Rule","Global","Direct"]`、值为 0 的 `port`、`socks-port` 与 `mixed-port`、为 `false` 的 `allow-lan` 与 `ipv6`、`bind-address: "*"`、配置的 `log-level`，以及 `tun: {"enable":false}`。
 
-`GET /proxies` 返回 `{"proxies":{"<name>":<document>}}`；`GET /proxies/{name}` 返回单个文档。节点文档含 `name`、`type`、`udp: true` 与 `history`。组文档含 `name`、`type`、成员名列表 `all`、TCP 选择 `now` 与 `history`；Score 另含 `scoreVerification`。`GLOBAL` 含 `type: "selector"`、`all` 与 `now`，没有 `history`。
+`GET /proxies` 返回 `{"proxies":{"<name>":<document>}}`；`GET /proxies/{name}` 返回单个文档。节点文档含 `name`、`type`、`udp: true`、`alive` 与 `history`。组文档含 `name`、`type`、成员名列表 `all`、TCP 选择 `now` 与 `history`；Score 另含 `scoreVerification`。`GLOBAL` 含 `type: "selector"`、`all` 与 `now`，没有 `history`。
 
 节点 `type` 为 `Shadowsocks`、`Trojan`、`Vmess`、`Vless`、`Socks5`、`Hysteria2`、`Tuic`、`Juicity`、`AnyTLS`、`Chain`、`Direct` 或 `Reject`，其中 `Reject` 对应 `block`。组 `type` 为 `selector`、`url_test`、`load_balance` 或 `fallback`；Score 报告为 `url_test`。`history` 条目为 `{time,delay}`，取最近一次真实 TCP IPv4 测量。
+
+`alive` 表示已测的 TCP 地址族中至少一个存活，或两个地址族都还没有结果。未测的地址族不能掩盖失败。死亡节点仍可能保留 `history`。`Chain` 按链自身的 ID 判断，不汇总各跳。`Direct` 和 `Reject` 同样按自身 ID 判断，内建 direct 和 block 不因失败被判死。提供者条目取代表叶节点的状态，组和 `GLOBAL` 不含 `alive`。
 
 `GET /rules` 返回 `{"rules":[{"type","payload","proxy"}]}`，由配置的路由规则生成，不含原生规则 ID，也没有 fallback 行。
 

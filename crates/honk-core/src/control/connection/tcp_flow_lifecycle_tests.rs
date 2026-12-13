@@ -73,6 +73,7 @@ fn tracked_entry(id: &str) -> ConnectionEntry {
     ConnectionEntry {
         id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, id.as_bytes()),
         source: "192.0.2.1:50000".parse().unwrap(),
+        src_mac: None,
         destination: "203.0.113.2:443".parse().unwrap(),
         proxy: "direct".to_string(),
         routed_outbound: None,

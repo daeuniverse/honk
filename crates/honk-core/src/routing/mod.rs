@@ -734,16 +734,26 @@ fn mac_text(mac: [u8; 6]) -> [u8; 17] {
     bytes
 }
 
-/// Accept the separators used by colon, hyphen, dotted and bare hexadecimal forms.
-fn normalize_mac_bytes(text: &str) -> Option<[u8; 6]> {
-    let mut hex = text.bytes().filter(|b| !matches!(b, b':' | b'-' | b'.'));
+/// Six hex pairs (colon, hyphen or bare) or three dotted groups of four.
+pub(crate) fn normalize_mac_bytes(text: &str) -> Option<[u8; 6]> {
+    let bytes = text.as_bytes();
+    let offsets = match bytes.len() {
+        12 => [0, 2, 4, 6, 8, 10],
+        14 if bytes[4] == b'.' && bytes[9] == b'.' => [0, 2, 5, 7, 10, 12],
+        17 if matches!(bytes[2], b':' | b'-')
+            && [5, 8, 11, 14].into_iter().all(|i| bytes[i] == bytes[2]) =>
+        {
+            [0, 3, 6, 9, 12, 15]
+        }
+        _ => return None,
+    };
     let mut mac = [0; 6];
-    for byte in &mut mac {
-        let high = char::from(hex.next()?).to_digit(16)?;
-        let low = char::from(hex.next()?).to_digit(16)?;
+    for (byte, i) in mac.iter_mut().zip(offsets) {
+        let high = char::from(bytes[i]).to_digit(16)?;
+        let low = char::from(bytes[i + 1]).to_digit(16)?;
         *byte = ((high << 4) | low) as u8;
     }
-    hex.next().is_none().then_some(mac)
+    Some(mac)
 }
 
 fn parse_ip_version(s: &str) -> Option<u8> {

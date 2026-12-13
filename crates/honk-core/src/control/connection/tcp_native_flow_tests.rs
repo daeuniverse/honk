@@ -354,6 +354,16 @@ impl Fixture {
         recording: bool,
         configure: impl FnOnce(&mut Config),
     ) -> anyhow::Result<Self> {
+        Self::start(selected, dial_mode, recording, None, configure).await
+    }
+
+    async fn start(
+        selected: &str,
+        dial_mode: &str,
+        recording: bool,
+        mac: Option<[u8; 6]>,
+        configure: impl FnOnce(&mut Config),
+    ) -> anyhow::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let destination = listener.local_addr()?;
         let client = TcpStream::connect(destination).await?;
@@ -389,9 +399,32 @@ impl Fixture {
         config.experimental.native_api.allow_anonymous_loopback = true;
         configure(&mut config);
         let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
+        let backend = crate::ebpf::mock::MockEbpfBackend::new();
+        if let Some(mac) = mac {
+            use crate::control::tests::support::bytes_of;
+            use honk_ebpf_common::{RoutingHandoffEntry, RoutingResult};
+            let key = build_tuples_key(
+                destination.ip(),
+                destination.port(),
+                source.ip(),
+                source.port(),
+                6,
+            );
+            backend.routing_handoffs.lock().insert(
+                bytes_of(&key).try_into().unwrap(),
+                RoutingHandoffEntry {
+                    result: RoutingResult {
+                        outbound: OutboundIndex::ControlPlaneRouting as u8,
+                        mac,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
         let mut plane = ControlPlane::new_with_dns(
             config,
-            Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+            Box::new(backend),
             router,
             Arc::new(ProxyRegistry::default_resolver()?),
             test_dns_forwarder(),

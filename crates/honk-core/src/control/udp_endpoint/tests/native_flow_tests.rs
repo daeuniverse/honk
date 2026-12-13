@@ -1006,6 +1006,7 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
                 trace_id: current_id,
                 routing_generation: descriptor.generation,
                 result: RoutingResult {
+                    mac: [2; 6],
                     dscp: if recreated { 46 } else { 8 },
                     ..Default::default()
                 },
@@ -1026,30 +1027,31 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
             io::ErrorKind::WouldBlock
         );
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let page: serde_json::Value = http
-            .get(format!("http://{api_addr}/api/v1/flows"))
-            .bearer_auth("udp-lineage-test")
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let get = async |resource: &str| {
+            http.get(format!("http://{api_addr}/api/v1/{resource}"))
+                .bearer_auth("udp-lineage-test")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        let entries = get("connections?detail=full").await;
+        assert_eq!(entries["total_udp"], 1);
+        let mac = (!recreated).then_some("02:02:02:02:02:02");
+        assert_eq!(
+            entries["udp"][0].get("src_mac"),
+            Some(&serde_json::json!(mac))
+        );
+        let filtered = get("connections?mac=020202020202").await;
+        assert_eq!(filtered["total_udp"], usize::from(!recreated));
+        let page = get("flows").await;
         assert_eq!(page["flows"].as_array().unwrap().len(), 1);
         let id = page["flows"][0]["id"].as_str().unwrap();
-        let detail: serde_json::Value = http
-            .get(format!("http://{api_addr}/api/v1/flows/{id}"))
-            .bearer_auth("udp-lineage-test")
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let detail = get(&format!("flows/{id}")).await;
         let steps = detail["trace"]["steps"].as_array().unwrap();
         let kernel_routes: Vec<_> = steps
             .iter()

@@ -628,6 +628,7 @@ fn dropping_leaf_registration_retains_only_the_routed_hop_verdict() {
     assert!(!alive.is_registered(id));
     assert!(!alive.store().is_alive_for(id, TCP, V4));
     assert!(alive.store().is_alive_for(id, TCP, V6));
+    assert!(!alive.store().tcp_alive_any_measured(id));
     let probe = alive.take_route_probe().unwrap();
     assert_eq!((probe.target(), probe.family()), (a.key(), V4));
     probe.finish(true);
@@ -859,7 +860,11 @@ fn first_proof_fences_older_attempts_only_on_its_actual_prefix() {
         assert!(alive.store.route_health.read().rows.is_empty());
         let proof = if proof_root == "A" { &a } else { &b };
         let proof_stamp = gm.route_health_revision(proof_root).admit();
+        let owner = proof.key().success_owner();
+        assert!(!alive.store().has_probe_sample(owner, TCP, V4));
         gm.report_route_response(proof_root, proof.key(), V4, proof_stamp, None);
+        assert!(alive.store().has_probe_sample(owner, TCP, V4));
+        assert!(!alive.store().has_probe_sample(owner, TCP, V6));
 
         for (stamp, error) in older {
             assert_eq!(

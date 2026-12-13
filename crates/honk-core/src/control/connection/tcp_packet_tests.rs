@@ -1292,7 +1292,10 @@ async fn packet_tcp_routes_real_loopback_and_keeps_close_until_output_release() 
             assert!(handle.tcp_flow_pins.snapshot().is_empty());
             let selected = handle
                 .connection_tracker
-                .snapshot_close(Some("tcp"), None, 1)
+                .snapshot_close(
+                    crate::connection_tracker::ConnectionFilter::network("tcp"),
+                    1,
+                )
                 .expect("one bounded selection")
                 .pop()
                 .expect("tracked packet flow");
@@ -1338,6 +1341,15 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
                 .unwrap()
         };
         let handle = plane.spawn_handle();
+        handle.connection_tracker.enable();
+        #[cfg(target_os = "linux")]
+        let source = flow
+            .packet_scope()
+            .hold_udp_source(flow.peer_addr())?
+            .with_peer(crate::xdp::worker::PeerHold::for_test(
+                flow.peer_addr().ip(),
+                crate::xdp::routing_input::test_peer(1, 0, [2; 6], 7).original_path(),
+            ));
         let mut snapshot = handle
             .prepare_packet_routing_snapshot(
                 Some(flow.packet_scope()),
@@ -1345,6 +1357,9 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
                 flow.local_addr(),
                 "tcp",
                 flow.dscp(),
+                #[cfg(target_os = "linux")]
+                Some(&source),
+                #[cfg(not(target_os = "linux"))]
                 flow.packet_source(),
                 flow.process(),
                 (true, Some(&wire.budget)),
@@ -1353,6 +1368,11 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
         {
             assert!(snapshot.decision.trace_overflow);
             drop(hold);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(snapshot.source_mac, Some([2; 6]));
+            drop(source);
         }
         snapshot.admission_final = true;
         flow.set_routing(Some(
@@ -1376,6 +1396,15 @@ async fn admitted_packet_tcp_keeps_route_and_mode_after_publication() -> anyhow:
         let mut bytes = [0; 8];
         server.read_exact(&mut bytes).await?;
         assert_eq!(&bytes, b"admitted");
+        #[cfg(target_os = "linux")]
+        {
+            let filter = crate::connection_tracker::ConnectionFilter {
+                mac: Some([2; 6]),
+                ..Default::default()
+            };
+            let rows = handle.connection_tracker.snapshot_close(filter, 1).unwrap();
+            assert_eq!(rows.len(), 1);
+        }
         serving.abort();
         assert!(serving.await.unwrap_err().is_cancelled());
         wire.finish().await;

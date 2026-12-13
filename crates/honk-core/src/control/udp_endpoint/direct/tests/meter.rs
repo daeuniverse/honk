@@ -61,6 +61,7 @@ impl Meter {
                         id: uuid::Uuid::new_v4(),
                         owner_uid: NO_UID.into(),
                         source: client,
+                        src_mac: None,
                         destination: dst,
                         proxy: "direct".into(),
                         routed_outbound: Some("direct".into()),

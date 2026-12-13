@@ -317,7 +317,7 @@ fn test_mac_route_matching() {
     let rules = vec![RoutingRule {
         name: "mac-proxy".into(),
         condition: RoutingCondition {
-            mac: vec!["aa:bb:cc:dd:ee:ff".into()],
+            mac: vec!["aa:bb:cc:dd:ee:ff".into(), "00:11:22:33-44:55".into()],
             ..Default::default()
         },
         outbound: RoutingOutbound::Simple("proxy".into()),
@@ -328,22 +328,14 @@ fn test_mac_route_matching() {
 
     let router = Router::new(&rules, "direct").unwrap();
 
-    assert_eq!(
-        router.route(&make_conn(None, Some("aa:bb:cc:dd:ee:ff"))),
-        "proxy"
-    );
-    assert_eq!(
-        router.route(&make_conn(None, Some("AA-BB-CC-DD-EE-FF"))),
-        "proxy"
-    );
-    assert_eq!(
-        router.route(&make_conn(None, Some("aabb.ccdd.eeff"))),
-        "proxy"
-    );
-    assert_eq!(
-        router.route(&make_conn(None, Some("aabbccddeeff"))),
-        "proxy"
-    );
+    for mac in [
+        "aa:bb:cc:dd:ee:ff",
+        "AA-BB-CC-DD-EE-FF",
+        "aabb.ccdd.eeff",
+        "aabbccddeeff",
+    ] {
+        assert_eq!(router.route(&make_conn(None, Some(mac))), "proxy");
+    }
     assert_eq!(
         router.route(&make_conn(None, Some("00:11:22:33:44:55"))),
         "direct"
@@ -413,27 +405,36 @@ fn test_mac_and_process_name_combined() {
 
 #[test]
 fn test_normalize_mac_bytes() {
-    assert_eq!(
-        normalize_mac_bytes("aa:bb:cc:dd:ee:ff"),
-        Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
-    );
-    assert_eq!(
-        normalize_mac_bytes("AA-BB-CC-DD-EE-FF"),
-        Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
-    );
-    assert_eq!(
-        normalize_mac_bytes("aabb.ccdd.eeff"),
-        Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
-    );
-    assert_eq!(
-        normalize_mac_bytes("aabbccddeeff"),
-        Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
-    );
-    assert_eq!(normalize_mac_bytes("aa:bb:cc:dd:ee"), None);
-    assert_eq!(normalize_mac_bytes("aa:bb:cc:dd:ee:gg"), None);
-    assert_eq!(normalize_mac_bytes(""), None);
+    for text in [
+        "aa:bb:cc:dd:ee:ff",
+        "AA-BB-CC-DD-EE-FF",
+        "aabb.ccdd.eeff",
+        "aabbccddeeff",
+    ] {
+        assert_eq!(
+            normalize_mac_bytes(text),
+            Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
+        );
+    }
     assert_eq!(normalize_mac_bytes("00:00:00:00:00:00"), Some([0; 6]));
-    assert_eq!(normalize_mac_bytes("é0123456789"), None);
+    assert_eq!(mac_string([0xaa, 1, 2, 3, 4, 0xff]), "aa:01:02:03:04:ff");
+    for invalid in [
+        "",
+        "aa:bb:cc:dd:ee",
+        "aa:bb:cc:dd:ee:gg",
+        "é0123456789",
+        "aa:bb:cc:dd-ee:ff",
+        ":::aabbccddeeff:::",
+        "aabb:ccdd:eeff",
+        "aabb.ccdd.eeff.",
+        "aa.bb.cc.dd.ee.ff",
+        " aabbccddeeff",
+        "aabbccddeeff ",
+        "aabbccddeef+",
+        "€€€€",
+    ] {
+        assert_eq!(normalize_mac_bytes(invalid), None, "{invalid}");
+    }
 }
 
 #[test]
@@ -1410,6 +1411,14 @@ mod negation {
         let mut veto = conn();
         veto.mac = Some([0x0, 0x11, 0x22, 0x33, 0x44, 0x55]);
         check(not(&[("mac", "00:11:22:33:44:55")]), &hit, &veto);
+        let config = honk_config::parser::parse_dae_config(
+            "routing { !mac(00:11:22:33-44:55) -> block\n fallback: direct }",
+        )
+        .unwrap();
+        assert_eq!(
+            Router::from_config(&config.routing).unwrap().route(&veto),
+            "block"
+        );
     }
 
     #[test]
