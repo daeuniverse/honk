@@ -926,6 +926,14 @@ async fn dns_reply_credit_precedes_optional_flow_evidence() {
 
 #[tokio::test]
 async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
+    // Other tests install tracing subscribers concurrently. Isolate the DEBUG capture,
+    // not the control suite, and keep all seven cases in the same child.
+    if crate::test_support::run_exact_in_child(
+        "HONK_UDP_DECISION_LOG_CHILD",
+        "control::packet_endpoint::tests::udp::packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership",
+    ) {
+        return;
+    }
     tokio::time::timeout(Duration::from_secs(20), async {
         for disposition in ["controller", "block", "must", "quota", "runtime_capacity", "pname_raw", "missing_pname_controller"] {
             let (decisions, _guard) = crate::control::tests::support::UdpDecisionLog::capture();
@@ -1084,11 +1092,18 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 assert_eq!(&received[..2], &query[..2]);
                 assert_eq!(received[3] & 0x0f, 5);
             } else {
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(100), scope.next_output())
-                        .await
-                        .is_err()
-                );
+                // Block and quota produce no reply. The queued datagram holds its source
+                // until dispatch finishes; silence alone does not prove a decision was made.
+                assert!(scope.retains_source(source.ip()));
+                tokio::select! {
+                    biased;
+                    _ = scope.next_output() => panic!("unexpected UDP reply for {disposition}"),
+                    () = async {
+                        while scope.retains_source(source.ip()) {
+                            tokio::task::yield_now().await;
+                        }
+                    } => {}
+                }
             }
             let blocked = decisions.matching("UDP blocked:");
             assert_eq!(blocked.len(), usize::from(disposition == "block"));

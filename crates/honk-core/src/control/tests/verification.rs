@@ -443,6 +443,12 @@ async fn verification_tcp_unavailable_counts_only_with_handoff_and_expires() -> 
 #[tokio::test]
 async fn verification_udp_debug_distinguishes_block_prepare_error_and_ready() -> anyhow::Result<()>
 {
+    if crate::test_support::run_exact_in_child(
+        "HONK_UDP_DECISION_LOG_CHILD",
+        "control::tests::verification::verification_udp_debug_distinguishes_block_prepare_error_and_ready",
+    ) {
+        return Ok(());
+    }
     for (name, mode, block, failed, connected) in [
         ("block", UdpTestMode::Success, 1, 0, 0),
         ("udp-test", UdpTestMode::DialError, 0, 1, 0),

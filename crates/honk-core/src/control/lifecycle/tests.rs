@@ -4,41 +4,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const WAIT: Duration = Duration::from_secs(20);
 
-#[cfg(feature = "legacy-tc")]
-impl ControlPlane {
-    pub(crate) fn tc_health_fixture(
-        config: Config,
-        mut backend: crate::ebpf::real::RealEbpfBackend,
-    ) -> anyhow::Result<(Self, impl Future<Output = anyhow::Result<()>>)> {
-        let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-        let udp_recovery = config
-            .global
-            .udp_check_dns
-            .as_ref()
-            .is_some_and(|targets| !targets.is_empty());
-        // The program-only test loader skips the real loader's default-alive initialization.
-        open_group_connectivity(&mut backend, config.groups.len())?;
-        let plane = Self::new_with_dns(
-            config,
-            Box::new(backend),
-            router,
-            Arc::new(ProxyRegistry::default_resolver()?),
-            crate::control::tests::support::udp_test_forwarder(),
-        )?;
-        if udp_recovery {
-            plane.alive_set.set_route_http_probe(Arc::new(
-                crate::control::probers::http::ProxyHttpProber::new(
-                    plane.published().downgrade(),
-                    plane.proxy_registry.clone(),
-                    "HEAD".into(),
-                ),
-            ));
-        }
-        let mut updates = HealthUpdates::start(&plane);
-        Ok((plane, async move { updates.stop().await }))
-    }
-}
-
 struct Fixture {
     commands: mpsc::Sender<ControlCommand>,
     phase: watch::Receiver<EnginePhase>,

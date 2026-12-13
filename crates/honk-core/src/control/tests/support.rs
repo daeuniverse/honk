@@ -9,7 +9,7 @@ use crate::stats::StatsManager;
 use honk_config::Config;
 use honk_config::node::{Group, GroupPolicy, Node, OutboundConfig};
 use honk_config::types::NodeProtocol;
-#[cfg(feature = "legacy-tc")]
+#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
 use honk_ebpf_common::DAE_BYPASS_MARK;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -122,7 +122,7 @@ pub(in crate::control) enum UdpTestMode {
         hold_reply: bool,
     },
     DnsResponseCaptureTarget(Arc<parking_lot::Mutex<Option<SocketAddr>>>),
-    #[cfg(feature = "legacy-tc")]
+    #[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
     KernelSocket(Arc<UdpSocket>),
     TcpHold {
         entered: Arc<tokio::sync::Notify>,
@@ -188,7 +188,7 @@ impl honk_outbound::proxy::PacketTransport for UdpTestTransport {
                     sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Ok(())
                 }
-                #[cfg(feature = "legacy-tc")]
+                #[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
                 UdpTestMode::KernelSocket(socket) => {
                     socket.send_to(_data, self.relay).await?;
                     Ok(())
@@ -223,7 +223,7 @@ impl honk_outbound::proxy::PacketTransport for UdpTestTransport {
         honk_outbound::proxy::RecvUdpFuture::new(Box::pin(async move {
             let buf = slots.first()?;
             let result: std::io::Result<(usize, std::net::SocketAddr)> = async {
-                #[cfg(feature = "legacy-tc")]
+                #[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
                 if let UdpTestMode::KernelSocket(socket) = &self.mode {
                     let (size, _) = socket.recv_from(buf).await?;
                     return Ok((size, self.relay));
@@ -283,11 +283,11 @@ impl crate::control::udp_endpoint::UdpReplySocketFactory for UdpTestReplySocketF
     }
 }
 
-#[cfg(feature = "legacy-tc")]
+#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
 #[derive(Debug)]
 pub(super) struct KernelUdpReplySocketFactory;
 
-#[cfg(feature = "legacy-tc")]
+#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
 impl crate::control::udp_endpoint::UdpReplySocketFactory for KernelUdpReplySocketFactory {
     fn create(
         &self,

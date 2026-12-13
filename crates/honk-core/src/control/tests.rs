@@ -5,7 +5,7 @@ use crate::control::udp_endpoint::UdpEndpoint;
 use honk_dns::query::{IngressProfile, is_exact_dns_query, validate_exact_dns_query};
 use honk_outbound::alive::HealthSignal::{ForceDown, ProbeFailure, ProbeSuccess};
 pub(crate) mod support;
-#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
 use support::KernelUdpReplySocketFactory;
 use support::{
     FailingUdpTestReplySocketFactory, UdpTestHandler, UdpTestMode, addr, assert_udp_outbound,
@@ -4924,7 +4924,7 @@ fn configure_test_edge(
     })
 }
 
-#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
 #[test]
 #[ignore = "requires root, bpffs, nftables, and eBPF TC support"]
 fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
