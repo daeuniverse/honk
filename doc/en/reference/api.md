@@ -1064,6 +1064,8 @@ Eviction is per shard and also bounded by cached answer bytes, so a shard can ev
 
 `DELETE /dns/cache/{entry_id}` takes no body or query and returns `{deleted}`. `DELETE /dns/cache?name=...&type=A` takes no body and returns `{matched,deleted}`. Omit types to select all types for that name. `POST /dns/cache/flush` accepts an empty body or JSON `{}` and returns `{matched,deleted}`.
 
+A full flush (`All`) also invalidates bootstrap addresses and pending address lookups for the active upstream pool in O(1), even when the answer cache is empty. They are not counted as deleted answers. Deleting by name or entry ID leaves them intact.
+
 The common cache owner fences old foreground and refresh publications and queued persistent puts, then waits for persistence deletion acknowledgement. Old work cannot resurrect invalidated entries after success. Persistence errors propagate instead of reporting a successful flush.
 
 Routing and domain maps are not cleared.

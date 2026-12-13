@@ -285,6 +285,8 @@ After a real relay completes, the TCP owner settles its actual Score outcome and
 
 ## Reload and runtime generations
 
+`NetworkChanged` cuts the captured pool's bootstrap epoch before ECS discovery and the current pool's epoch under the reload lock, including retries and rejected changes. It does not flush client answers. Embedded network flush cuts the epoch before awaiting outbound retirement. Transport drain cuts it again before joining builders or waiting for idle. The O(1) increment detaches both cached addresses and in-flight loads; the data path reclaims the old table. A new pool never inherits results from an old lease.
+
 SIGHUP uses an attempt-local diagnostic list. Load and operator-validation warnings are reported once on either outcome; a rejected attempt reports one redacted cause and never reaches runtime publication. Attempt reporting does not replace active runtime state or introduce a last-failed-attempt cache.
 
 The common reload transaction normalizes the candidate's effective NFQUEUE value before fingerprint/no-op and restart checks, preserving any recorded early or late pre-admission startup downgrade. Native pre-write checks and full validation share that restart policy without rewriting requested source intent; see the [startup exception](../reference/global.md) and [native configuration API](../reference/api.md).

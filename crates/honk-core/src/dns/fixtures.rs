@@ -164,6 +164,32 @@ pub(crate) fn compile(
     .unwrap()
 }
 
+/// Stop polling the inline lookup once its loopback peer reaches the requested event.
+pub(crate) async fn before_resolution<T>(
+    lookup: &mut (impl Future + Unpin),
+    event: impl Future<Output = T>,
+) -> T {
+    tokio::select! {
+        _ = lookup => panic!("lookup completed before peer event"),
+        result = event => result,
+    }
+}
+
+pub(crate) async fn bootstrap_reply(socket: &tokio::net::UdpSocket, ips: &[std::net::IpAddr]) {
+    let mut buf = [0; 512];
+    let (n, peer) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        socket.recv_from(&mut buf),
+    )
+    .await
+    .expect("missing bootstrap packet")
+    .unwrap();
+    let q = &buf[..n];
+    let context = honk_dns::query::QueryContext::parse(q).unwrap();
+    let response = honk_dns::response::make_address_response(q, &context, ips, 60);
+    socket.send_to(&response, peer).await.unwrap();
+}
+
 /// Global bootstrap settings are isolated to a single libtest child, even under plain cargo test.
 pub(crate) async fn bootstrap_peer() -> Option<tokio::net::UdpSocket> {
     if crate::test_support::run_exact_in_child(

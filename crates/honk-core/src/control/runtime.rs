@@ -447,6 +447,7 @@ impl ControlPlane {
                 let snapshot = self.published.load();
                 let current = &snapshot.config;
                 let resources = self.dns_controller.resources();
+                resources.pool.invalidate();
                 let new_config = if !crate::dns::ecs_probe::targets(&current.dns).is_empty() {
                     let mut next = current.as_ref().clone();
                     let prefixes =
@@ -458,6 +459,7 @@ impl ControlPlane {
                     None
                 };
                 let _reload = self.reload_lock.lock().await;
+                self.dns_controller.resources().pool.invalidate();
                 let applied = match new_config {
                     _ if !Arc::ptr_eq(&snapshot, &self.published.load()) => false,
                     Some(new_config) => {

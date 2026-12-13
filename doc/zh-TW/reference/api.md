@@ -989,6 +989,8 @@ DNS 查詢、快取與日誌的完整 JSON 回應上限都是 262144 位元組�
 
 `DELETE /dns/cache/{entry_id}` 不接受請求內容或查詢參數，回傳 `{deleted}`。`DELETE /dns/cache?name=...&type=A` 不接受請求內容，回傳 `{matched,deleted}`，省略 `type` 時選擇該名稱的全部型別。`POST /dns/cache/flush` 接受空請求內容或 JSON `{}`，回傳 `{matched,deleted}`。
 
+全部清除（`All`）還會在 O(1) 時間內使現役上游池的 bootstrap 位址與進行中的解析失效，即使答案表為空也生效。這些位址不計入刪除筆數。按名稱或條目 ID 刪除不會清除它們。
+
 名稱、型別與過期篩選在快照的位元組 admission 與複製之前就完成；沒選中的快取記錄不佔本次快照預算。負回應優先順序與過期篩選使用同一個觀測時刻。
 
 每頁還帶 `usage {entries, entry_capacity}`，描述快照那一刻的整個執行時快取，不受過濾器影響。`entry_capacity` 是 `max_cache_size` 限制到 1–100,000 之後的值。兩個值都是十進位字串，在所有分片同時加鎖時讀取。

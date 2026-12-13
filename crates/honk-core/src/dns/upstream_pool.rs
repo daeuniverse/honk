@@ -201,8 +201,9 @@ pub(super) mod admission {
         }
     }
 }
+mod addr_cache;
 mod entries {
-    use super::MAX_UDP_SHARDS;
+    use super::{MAX_UDP_SHARDS, addr_cache::Answer};
     use std::collections::HashMap;
     use std::net::SocketAddr;
     use std::sync::Arc;
@@ -221,6 +222,7 @@ mod entries {
     #[derive(Default)]
     pub(super) struct UdpState {
         pub(super) current: Option<SocketAddr>,
+        pub(super) version: std::sync::Weak<Answer>,
         pub(super) pools: [Option<UdpFamily>; 2],
     }
 
@@ -236,12 +238,13 @@ mod entries {
                 .map(|_| current)
         }
 
-        pub(super) fn mark_current(&mut self, address: SocketAddr) {
+        pub(super) fn mark_current(&mut self, address: SocketAddr, version: Option<&Arc<Answer>>) {
             let family = usize::from(address.is_ipv6());
             if self.pools[family].as_ref().is_some_and(|pools| {
                 pools.address == address && pools.shards.iter().any(Option::is_some)
             }) {
                 self.current = Some(address);
+                self.version = version.map(Arc::downgrade).unwrap_or_default();
             }
         }
     }
@@ -249,6 +252,7 @@ mod entries {
     pub(super) struct UpstreamEntry {
         pub(super) protocol: honk_config::types::DnsProtocol,
         pub(super) endpoint: DnsEndpoint,
+        pub(super) host_key: String,
         pub(super) outbound: Option<String>,
         pub(super) transports: parking_lot::Mutex<TransportSlots>,
         pub(super) udp: parking_lot::Mutex<UdpState>,
@@ -280,6 +284,11 @@ mod entries {
                 upstream.name.clone(),
                 UpstreamEntry {
                     protocol: upstream.protocol,
+                    host_key: endpoint
+                        .host
+                        .strip_suffix('.')
+                        .unwrap_or(&endpoint.host)
+                        .to_ascii_lowercase(),
                     endpoint,
                     outbound: upstream.outbound.clone(),
                     transports: parking_lot::Mutex::default(),
@@ -373,6 +382,7 @@ type Fork = parking_lot::RwLock<Arc<honk_outbound::runtime::OutboundRuntimeRegis
 type Fork = Arc<honk_outbound::runtime::OutboundRuntimeRegistry>;
 
 pub struct UpstreamPool {
+    addr_cache: addr_cache::AddrCache,
     entries: Arc<HashMap<String, UpstreamEntry>>,
     #[cfg(test)]
     pub(crate) fixture: Option<Arc<dyn crate::dns::fixtures::WireFixture>>,
@@ -452,6 +462,7 @@ impl UpstreamPool {
             transport_tasks_failed: Arc::clone(&transport_tasks_failed),
         });
         let pool = Self {
+            addr_cache: Default::default(),
             entries,
             #[cfg(test)]
             fixture: None,

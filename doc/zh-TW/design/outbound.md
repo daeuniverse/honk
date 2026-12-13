@@ -397,13 +397,9 @@ Basic Authorization header；顯式設定的 Authorization 優先。同源重新
 `lookup_host`；否則代理主機名稱解析會和 honk 自己攔截的 DNS 路徑形成死鎖。
 `resolve` 先交給 core 的行程級 `NodeHostResolver`。它只接管目前 DNS generation
 中由 [`subtag()` 規則](../reference/dns.md#節點伺服器網域)路由的主機名稱。
-`resolve_with*` 用於 DNS 上游 endpoint，會跳過它，因此上游自己的網域不會遞迴。其
-餘情況下，設定的 bootstrap resolver 透過帶 bypass mark 的 UDP/TCP 發出查詢。查詢
-失敗時回退到 `/etc/hosts` 及 `/etc/resolv.conf` 中第一個數字 nameserver；DNS
-socket 同樣帶 mark，不呼叫 libc NSS，也不追加搜尋字尾。A 和 AAAA 同時查詢，各自
-有獨立的 3 s 預算。只接受與隨機查詢 ID 及原問題完全匹配的回應；被截斷的 UDP 應答
-會改用帶 mark 的 TCP 重試。`query_ech_config` 透過同一 raw 路徑查詢 DNS HTTPS 記
-錄，`qtype 65`，並提取 SVCB `ech` 參數。
+明確指定的 `resolve_with` 與上游 endpoint 的 `resolve_records` 會跳過此鉤子。先用設定的解析器，再依序嘗試已啟用的行動平台備援清單、`/etc/hosts` 和 `/etc/resolv.conf` 中首個數字 nameserver。不呼叫 libc NSS，不附加搜尋字尾。socket 保護遭拒時立即停止。
+
+每輪查詢帶 bypass mark，在呼叫端截止時間內最多用 3 秒。UDP 在同一 socket 上於 0、400、1200 ms 送出封包。忽略不相符的封包，不延長等待。只有相符且明確截斷的回應才允許用剩餘時間改走 TCP。兩者都核對 ID、回應位元、opcode 和唯一的問題。只接受問題名稱或其 CNAME 鏈上的 IN 位址。首個非空答案抵達後，等次選族最多 500 ms，等偏好族最多 1000 ms。ECH 的 HTTPS 記錄查詢也走這條有時限的交換路徑。
 
 解析完成後，`src/address_race.rs` 為代理伺服器的 TCP `connect_marked` 和共享
 QUIC `QuicClient` 安排連線嘗試。IPv4 和 IPv6 穩定交錯，最多同時 race 兩個位址。

@@ -14,10 +14,14 @@
 //! Every DNS socket is bypass-marked; libc NSS/search-suffix resolution is
 //! deliberately not used.
 
+mod wire;
+use honk_config::dns::DnsStrategy;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
+use wire::*;
 
 /// A direct DNS server used to resolve proxy-server hostnames.
 #[derive(Debug, Clone, Copy)]
@@ -100,7 +104,7 @@ pub fn set_node_host_resolver(resolver: Option<Arc<dyn NodeHostResolver>>) {
 /// to the system nameserver.
 pub async fn resolve(host: &str) -> io::Result<Vec<IpAddr>> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if crate::runtime::pinned_server_address(bare).is_none() && bare.parse::<IpAddr>().is_err() {
+    if local_ip(bare, DnsStrategy::Both).is_none() {
         let resolver = NODE_HOSTS
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -116,99 +120,120 @@ pub async fn resolve(host: &str) -> io::Result<Vec<IpAddr>> {
 ///
 /// Generation-owned callers use this path so a later [`set_global`] cannot
 /// change the resolver selected by an in-flight or lazily initialized dial.
-pub fn resolve_with<'a>(
-    resolver: Option<BootstrapResolver>,
-    host: &'a str,
-) -> impl Future<Output = io::Result<Vec<IpAddr>>> + Send + use<'a> {
-    resolve_with_inner(resolver, host, None, || std::future::ready(Ok(())))
-}
-
-/// Resolve with socket admission only around configured or system DNS queries.
-/// Local answers need no guard; admission errors never trigger resolver fallback.
-pub fn resolve_with_admission<'a, Admit, Admission, Guard>(
-    resolver: Option<BootstrapResolver>,
-    host: &'a str,
-    deadline: tokio::time::Instant,
-    admit: Admit,
-) -> impl Future<Output = io::Result<Vec<IpAddr>>> + use<'a, Admit, Admission, Guard>
-where
-    Admit: FnMut() -> Admission,
-    Admission: Future<Output = io::Result<Guard>>,
-{
-    resolve_with_inner(resolver, host, Some(deadline), admit)
-}
-
-async fn resolve_with_inner<Admit, Admission, Guard>(
+pub async fn resolve_with(
     resolver: Option<BootstrapResolver>,
     host: &str,
-    deadline: Option<tokio::time::Instant>,
-    mut admit: Admit,
-) -> io::Result<Vec<IpAddr>>
+) -> io::Result<Vec<IpAddr>> {
+    Ok(resolve_records(
+        resolver,
+        host,
+        DnsStrategy::Both,
+        None,
+        || std::future::ready(Ok(())),
+        &|| Ok(()),
+    )
+    .await?
+    .ips)
+}
+
+#[derive(Debug, Default)]
+pub struct Records {
+    pub ips: Vec<IpAddr>,
+    pub min_ttl: Option<u32>,
+}
+
+fn allowed(strategy: DnsStrategy, ip: IpAddr) -> bool {
+    match strategy {
+        DnsStrategy::Ipv4Only => ip.is_ipv4(),
+        DnsStrategy::Ipv6Only => ip.is_ipv6(),
+        _ => true,
+    }
+}
+
+/// A caller pin is private to this dial, never a shared DNS answer.
+pub fn local_ip(host: &str, strategy: DnsStrategy) -> Option<io::Result<IpAddr>> {
+    let host = host.trim_matches(['[', ']']);
+    let ip = crate::runtime::pinned_server_address(host).or_else(|| host.parse().ok())?;
+    Some(allowed(strategy, ip).then_some(ip).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("bootstrap resolve '{host}' returned no addresses allowed by {strategy:?}"),
+        )
+    }))
+}
+
+type Charge<'a> = &'a (dyn Fn() -> io::Result<()> + Sync);
+
+fn terminal(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::QuotaExceeded || crate::util::socket_protection_refused(error)
+}
+
+fn remaining(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|d| d <= Instant::now()) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+/// Admit one resolver round at a time. Charge each send (QuotaExceeded stops all fallback).
+pub async fn resolve_records<F, G>(
+    resolver: Option<BootstrapResolver>,
+    host: &str,
+    strategy: DnsStrategy,
+    deadline: Option<Instant>,
+    mut admit: impl FnMut() -> F,
+    charge: Charge<'_>,
+) -> io::Result<Records>
 where
-    Admit: FnMut() -> Admission,
-    Admission: Future<Output = io::Result<Guard>>,
+    F: Future<Output = io::Result<G>>,
 {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    if let Some(ip) = crate::runtime::pinned_server_address(host) {
-        return Ok(vec![ip]);
+    let host = host.trim_matches(['[', ']']);
+    if let Some(ip) = local_ip(host, strategy) {
+        return Ok(Records {
+            ips: vec![ip?],
+            min_ttl: None,
+        });
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![ip]);
-    }
-    if let Some(resolver) = resolver {
-        let result = {
-            let _guard = admit().await?;
-            resolver.query_with_deadline(host, deadline).await
-        };
-        match result {
-            Ok(ips) if !ips.is_empty() => return Ok(ips),
-            Ok(_) => tracing::debug!("bootstrap resolver returned no records for '{}'", host),
-            Err(e) if crate::util::socket_protection_refused(&e) => return Err(e),
-            Err(e) => tracing::debug!("bootstrap resolution of '{}' failed: {}", host, e),
-        }
-    }
+    let servers = resolver.into_iter();
     #[cfg(feature = "socket-protect")]
-    {
-        let fallback = FALLBACK.read().clone();
-        for &server in fallback.as_deref().unwrap_or_default() {
-            let _guard = admit().await?;
-            match (BootstrapResolver {
-                server,
-                use_tcp: false,
-            })
-            .query_with_deadline(host, deadline)
-            .await
-            {
-                Ok(ips) if !ips.is_empty() => return Ok(ips),
-                Err(error) if crate::util::socket_protection_refused(&error) => return Err(error),
-                _ => {}
-            }
+    let fallback = FALLBACK.read().clone();
+    #[cfg(feature = "socket-protect")]
+    let servers = servers.chain(
+        fallback
+            .iter()
+            .flat_map(|list| list.iter().copied().map(udp)),
+    );
+    for server in servers {
+        remaining(deadline)?;
+        let _guard = admit().await?;
+        match server.round(deadline, charge).query(host, strategy).await {
+            Ok(records) if !records.ips.is_empty() => return Ok(records),
+            Err(e) if terminal(&e) || e.kind() == io::ErrorKind::InvalidInput => return Err(e),
+            result => tracing::debug!(?result, host, "bootstrap resolver gave no usable answer"),
         }
     }
     if let Ok(contents) = tokio::fs::read_to_string("/etc/hosts").await {
-        let addrs = hosts_addresses(&contents, host);
-        if !addrs.is_empty() {
+        let mut ips = hosts_addresses(&contents, host);
+        ips.retain(|ip| allowed(strategy, *ip));
+        if !ips.is_empty() {
             if let Some(mut observation) =
                 LookupObservation::start(host, "UNKNOWN", LookupOrigin::Hosts)
             {
-                observation.finish(Ok::<_, &io::Error>(addrs.iter().copied()));
+                observation.finish(Ok::<_, &io::Error>(ips.iter().copied()));
             }
-            return Ok(addrs);
+            return Ok(Records { ips, min_ttl: None });
         }
     }
-    let server = system_nameserver().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::NotFound, "no numeric system DNS nameserver")
-    })?;
-    let resolver = BootstrapResolver {
-        server,
-        use_tcp: false,
-    };
+    remaining(deadline)?;
+    let system = system_nameserver().await;
+    remaining(deadline)?;
+    let server = system.ok_or(io::ErrorKind::NotFound)?;
     let _guard = admit().await?;
-    let addrs = resolver.query_with_deadline(host, deadline).await?;
-    if addrs.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "no DNS addresses"));
+    let records = server.round(deadline, charge).query(host, strategy).await?;
+    if records.ips.is_empty() {
+        return Err(io::ErrorKind::NotFound.into());
     }
-    Ok(addrs)
+    Ok(records)
 }
 
 fn hosts_addresses(contents: &str, host: &str) -> Vec<IpAddr> {
@@ -232,55 +257,85 @@ fn hosts_addresses(contents: &str, host: &str) -> Vec<IpAddr> {
     addrs
 }
 
-/// Budget for one address family's exchange, connect included.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 
+struct Round<'a> {
+    resolver: BootstrapResolver,
+    deadline: Instant,
+    charge: Charge<'a>,
+}
+
 impl BootstrapResolver {
-    async fn query_with_deadline(
-        &self,
-        host: &str,
-        deadline: Option<tokio::time::Instant>,
-    ) -> io::Result<Vec<IpAddr>> {
-        match deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, self.query(host))
-                .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "bootstrap DNS resolution timed out",
-                    )
-                })?,
-            None => self.query(host).await,
+    fn round(self, deadline: Option<Instant>, charge: Charge<'_>) -> Round<'_> {
+        let cap = Instant::now() + QUERY_TIMEOUT;
+        Round {
+            resolver: self,
+            deadline: deadline.map_or(cap, |d| d.min(cap)),
+            charge,
         }
     }
 
-    /// Query A and AAAA records for `host` directly from the configured
-    /// server over bypass-marked sockets, without a system-resolver fallback.
+    /// Direct A and AAAA queries without resolver fallback.
     pub async fn query(&self, host: &str) -> io::Result<Vec<IpAddr>> {
-        // Separate budgets: a stalled or failing family must not discard the other's answer.
-        match tokio::join!(self.query_family(host, 1), self.query_family(host, 28)) {
-            (Err(e), _) | (_, Err(e)) if crate::util::socket_protection_refused(&e) => Err(e),
-            (Err(e), Err(_)) => Err(e),
-            (a, aaaa) => Ok([a.unwrap_or_default(), aaaa.unwrap_or_default()].concat()),
+        Ok(self
+            .round(None, &|| Ok(()))
+            .query(host, DnsStrategy::Both)
+            .await?
+            .ips)
+    }
+}
+
+impl Round<'_> {
+    async fn query(&self, host: &str, strategy: DnsStrategy) -> io::Result<Records> {
+        let (preferred, alternate) = match strategy {
+            DnsStrategy::Ipv4Only => return self.query_family(host, 1).await,
+            DnsStrategy::Ipv6Only => return self.query_family(host, 28).await,
+            DnsStrategy::PreferIpv6 => (28, 1),
+            _ => (1, 28),
+        };
+        let mut primary = std::pin::pin!(self.query_family(host, preferred));
+        let mut secondary = std::pin::pin!(self.query_family(host, alternate));
+        let (first, other, primary_first) = tokio::select! {
+            biased;
+            result = &mut primary => (result, secondary, true),
+            result = &mut secondary => (result, primary, false),
+        };
+        if first.as_ref().is_err_and(terminal) {
+            return first;
+        }
+        let second = if first.as_ref().is_ok_and(|r| !r.ips.is_empty()) {
+            let grace = Duration::from_millis(if primary_first { 500 } else { 1000 });
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(grace) => Ok(Records::default()),
+                result = other => result,
+            }
+        } else {
+            other.await
+        };
+        if second.as_ref().is_err_and(terminal) {
+            return second;
+        }
+        match if primary_first {
+            (first, second)
+        } else {
+            (second, first)
+        } {
+            (Ok(mut a), Ok(b)) => {
+                a.ips.extend(b.ips);
+                a.min_ttl = a.min_ttl.into_iter().chain(b.min_ttl).min();
+                Ok(a)
+            }
+            (Ok(a), _) | (_, Ok(a)) => Ok(a),
+            (Err(e), _) => Err(e),
         }
     }
 
-    async fn query_family(&self, host: &str, qtype: u16) -> io::Result<Vec<IpAddr>> {
-        let mut observation = LookupObservation::start(
-            host,
-            qtype_name(qtype),
-            LookupOrigin::Upstream(self.server, if self.use_tcp { "tcp" } else { "udp" }),
-        );
+    async fn query_family(&self, host: &str, qtype: u16) -> io::Result<Records> {
+        let mut observation = self.observe(host, qtype);
         let child = observation.as_ref().map(LookupObservation::child);
         let result = async {
-            let msg = tokio::time::timeout(
-                QUERY_TIMEOUT,
-                self.query_raw(host, qtype, observation.as_mut()),
-            )
-            .await
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "bootstrap DNS query timed out")
-            })??;
+            let msg = self.query_raw(host, qtype, observation.as_mut()).await?;
             parse_answers(&msg, qtype)
         };
         let result = match child {
@@ -288,185 +343,174 @@ impl BootstrapResolver {
             None => result.await,
         };
         if let Some(observation) = &mut observation {
-            observation.finish(result.as_ref().map(|addresses| addresses.iter().copied()));
+            observation.finish(result.as_ref().map(|r| r.ips.iter().copied()));
         }
         result
     }
 
-    /// Send a single query and return the raw response that answers it.
+    fn observe(&self, host: &str, qtype: u16) -> Option<LookupObservation> {
+        let transport = if self.resolver.use_tcp { "tcp" } else { "udp" };
+        LookupObservation::start(
+            host,
+            qtype_name(qtype),
+            LookupOrigin::Upstream(self.resolver.server, transport),
+        )
+    }
+
+    fn charge(&self) -> io::Result<()> {
+        remaining(Some(self.deadline))?;
+        (self.charge)()
+    }
+
     async fn query_raw(
         &self,
         host: &str,
         qtype: u16,
         observation: Option<&mut LookupObservation>,
     ) -> io::Result<Vec<u8>> {
-        let query = build_query(host, qtype);
-        if !self.use_tcp {
-            let response = self.exchange_udp(&query).await?;
-            // A truncated answer may omit records; libc's resolver retries it over TCP.
-            if response[2] & 0x02 == 0 {
-                return Ok(response);
+        let query = build_query(host, qtype)?;
+        timeout_at(self.deadline, async {
+            remaining(Some(self.deadline))?;
+            if !self.resolver.use_tcp {
+                let response = self.exchange_udp(&query).await?;
+                if response[2] & 2 == 0 {
+                    return Ok(response);
+                }
+                if let Some(observation) = observation {
+                    observation.data.upstream_transport = Some("tcp");
+                    observation.data.carrier_transport = Some("tcp");
+                }
             }
-            if let Some(observation) = observation {
-                observation.data.upstream_transport = Some("tcp");
-                observation.data.carrier_transport = Some("tcp");
-            }
-        }
-        self.exchange_tcp(&query).await
+            self.exchange_tcp(&query).await
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
     }
 
     async fn exchange_tcp(&self, query: &[u8]) -> io::Result<Vec<u8>> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        self.charge()?;
         let mut stream = crate::util::connect_marked_addr(
-            self.server,
+            self.resolver.server,
             Some(crate::util::bypass_mark()),
-            QUERY_TIMEOUT,
+            self.deadline.saturating_duration_since(Instant::now()),
         )
         .await?;
         stream
-            .write_all(&(query.len() as u16).to_be_bytes())
+            .write_u16(u16::try_from(query.len()).map_err(|_| bad())?)
             .await?;
         stream.write_all(query).await?;
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await?;
-        let len = u16::from_be_bytes(len_buf) as usize;
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await?;
-        if !answers_query(query, &buf) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "DNS response does not match query",
-            ));
-        }
-        Ok(buf)
+        let frame = async {
+            let mut buf = vec![0; usize::from(stream.read_u16().await?)];
+            stream.read_exact(&mut buf).await?;
+            if !answers_query(query, &buf) || buf[2] & 2 != 0 {
+                return Err(bad());
+            }
+            Ok(buf)
+        };
+        frame.await.map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                bad()
+            } else {
+                e
+            }
+        })
     }
 
     async fn exchange_udp(&self, query: &[u8]) -> io::Result<Vec<u8>> {
-        let bind: SocketAddr = if self.server.is_ipv4() {
+        let server = self.resolver.server;
+        let bind = if server.is_ipv4() {
             (Ipv4Addr::UNSPECIFIED, 0).into()
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        let socket = tokio::net::UdpSocket::from_std(
-            crate::util::udp_bind_for_peer(bind, self.server).await?,
-        )?;
-        socket.connect(self.server).await?;
-        socket.send(query).await?;
-        let mut buf = [0u8; 1500];
-        // Stray and off-path spoofed datagrams are skipped; the caller's deadline bounds the wait.
-        loop {
-            let n = socket.recv(&mut buf).await?;
-            if answers_query(query, &buf[..n]) {
-                return Ok(buf[..n].to_vec());
+        let socket =
+            tokio::net::UdpSocket::from_std(crate::util::udp_bind_for_peer(bind, server).await?)?;
+        socket.connect(server).await?;
+        let start = Instant::now();
+        let mut buf = [0; 1501];
+        for ms in [400, 1200, 3000] {
+            self.charge()?;
+            socket.send(query).await?;
+            let until = self.deadline.min(start + Duration::from_millis(ms));
+            let mut timer = std::pin::pin!(tokio::time::sleep_until(until));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut timer => break,
+                    n = socket.recv(&mut buf) => {
+                        let n = n?;
+                        if n < buf.len() && answers_query(query, &buf[..n]) {
+                            return Ok(buf[..n].to_vec());
+                        }
+                    }
+                }
             }
         }
+        Err(io::ErrorKind::TimedOut.into())
     }
 }
 
-/// Whether `resp` answers `query` (as built by [`build_query`]): same ID, QR
-/// set, same opcode and exactly the sent question. Names are case-insensitive
-/// in DNS, so only the name ignores ASCII case; type and class must match exactly.
-fn answers_query(query: &[u8], resp: &[u8]) -> bool {
-    let (name, type_class) = query[12..].split_at(query.len() - 16);
-    resp.len() >= 12
-        && resp[..2] == query[..2]
-        && resp[2] & 0x80 != 0
-        && (resp[2] ^ query[2]) & 0x78 == 0
-        && resp[4..6] == [0, 1]
-        && resp
-            .get(12..12 + name.len())
-            .is_some_and(|n| n.eq_ignore_ascii_case(name))
-        && resp.get(12 + name.len()..query.len()) == Some(type_class)
-}
-
-/// First nameserver from /etc/resolv.conf (UDP, port 53). Used for record
-/// lookups (e.g. ECH discovery) when no `bootstrap_resolver` is configured.
-fn system_nameserver() -> Option<SocketAddr> {
-    let contents = std::fs::read_to_string("/etc/resolv.conf").ok()?;
-    for line in contents.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        if fields.next() == Some("nameserver")
-            && let Some(ip) = fields.next().and_then(|ip| ip.parse::<IpAddr>().ok())
-        {
-            return Some(SocketAddr::new(ip, 53));
-        }
+fn udp(server: SocketAddr) -> BootstrapResolver {
+    BootstrapResolver {
+        server,
+        use_tcp: false,
     }
-    None
 }
 
-/// DNS qtype for HTTPS service-binding records (RFC 9460).
-const QTYPE_HTTPS: u16 = 65;
-/// SVCB SvcParam key carrying the ECHConfigList.
-const SVCB_KEY_ECH: u16 = 5;
+async fn system_nameserver() -> Option<BootstrapResolver> {
+    tokio::fs::read_to_string("/etc/resolv.conf")
+        .await
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            if fields.next()? != "nameserver" {
+                return None;
+            }
+            Some(udp(SocketAddr::new(fields.next()?.parse().ok()?, 53)))
+        })
+}
 
-/// Look up the ECHConfigList for `host` via DNS HTTPS records (RFC 9460).
-///
-/// Queries the configured bootstrap resolver, or the first system nameserver
-/// when none is configured. Returns the ECHConfigList and the record TTL, or
-/// `None` when no usable HTTPS record exists.
+/// Look up ECHConfigList via HTTPS records without invoking node-host rules.
 pub async fn query_ech_config(host: &str) -> io::Result<Option<(Vec<u8>, u32)>> {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.trim_matches(['[', ']']);
     if host.parse::<IpAddr>().is_ok() {
         return Ok(None);
     }
+    let configured = global();
     #[cfg(feature = "socket-protect")]
     let fallback = FALLBACK.read().clone();
-    #[cfg(feature = "socket-protect")]
+    #[cfg(not(feature = "socket-protect"))]
+    let fallback: Option<Arc<[SocketAddr]>> = None;
     if let Some(servers) = fallback {
-        let configured = global();
-        for resolver in
-            configured
-                .into_iter()
-                .chain(servers.iter().map(|&server| BootstrapResolver {
-                    server,
-                    use_tcp: false,
-                }))
+        for resolver in configured
+            .into_iter()
+            .chain(servers.iter().copied().map(udp))
         {
             match query_ech_with(resolver, host).await {
                 Ok(Some(answer)) => return Ok(Some(answer)),
-                Err(error) if crate::util::socket_protection_refused(&error) => return Err(error),
+                Err(e) if terminal(&e) => return Err(e),
                 _ => {}
             }
         }
-        return match system_nameserver() {
-            Some(server) => {
-                query_ech_with(
-                    BootstrapResolver {
-                        server,
-                        use_tcp: false,
-                    },
-                    host,
-                )
-                .await
-            }
-            None => Ok(None),
-        };
+    } else if let Some(resolver) = configured {
+        return query_ech_with(resolver, host).await;
     }
-    let Some(resolver) = global().or_else(|| {
-        system_nameserver().map(|server| BootstrapResolver {
-            server,
-            use_tcp: false,
-        })
-    }) else {
-        return Ok(None);
-    };
-    query_ech_with(resolver, host).await
+    match system_nameserver().await {
+        Some(server) => query_ech_with(server, host).await,
+        None => Ok(None),
+    }
 }
 
 async fn query_ech_with(
     resolver: BootstrapResolver,
     host: &str,
 ) -> io::Result<Option<(Vec<u8>, u32)>> {
-    let mut observation = LookupObservation::start(
-        host,
-        "HTTPS",
-        LookupOrigin::Upstream(
-            resolver.server,
-            if resolver.use_tcp { "tcp" } else { "udp" },
-        ),
-    );
+    let round = resolver.round(None, &|| Ok(()));
+    let mut observation = round.observe(host, QTYPE_HTTPS);
     let child = observation.as_ref().map(LookupObservation::child);
-    let operation = resolver.query_raw(host, QTYPE_HTTPS, observation.as_mut());
+    let operation = round.query_raw(host, QTYPE_HTTPS, observation.as_mut());
     let result = match child {
         Some(child) => child.scope(operation).await,
         None => operation.await,
@@ -475,161 +519,6 @@ async fn query_ech_with(
         observation.finish(result.as_ref().map(|_| std::iter::empty()));
     }
     Ok(parse_https_rr_ech(&result?))
-}
-
-/// Extract the ECHConfigList and TTL from the first ServiceMode HTTPS RR in
-/// a DNS response. AliasMode records (priority != 0) carry no SvcParams and
-/// are skipped.
-fn parse_https_rr_ech(msg: &[u8]) -> Option<(Vec<u8>, u32)> {
-    if msg.len() < 12 {
-        return None;
-    }
-    let qd = u16::from_be_bytes([msg[4], msg[5]]) as usize;
-    let an = u16::from_be_bytes([msg[6], msg[7]]) as usize;
-    let mut pos = 12;
-    for _ in 0..qd {
-        pos = skip_name(msg, pos).ok()?;
-        pos = pos.checked_add(4)?;
-    }
-    for _ in 0..an {
-        pos = skip_name(msg, pos).ok()?;
-        if pos + 10 > msg.len() {
-            return None;
-        }
-        let rtype = u16::from_be_bytes([msg[pos], msg[pos + 1]]);
-        let ttl = u32::from_be_bytes([msg[pos + 4], msg[pos + 5], msg[pos + 6], msg[pos + 7]]);
-        let rdlen = u16::from_be_bytes([msg[pos + 8], msg[pos + 9]]) as usize;
-        pos += 10;
-        if pos + rdlen > msg.len() {
-            return None;
-        }
-        if rtype == QTYPE_HTTPS
-            && rdlen >= 3
-            && let Some(ech) = parse_svcb_ech_param(&msg[pos..pos + rdlen])
-        {
-            return Some((ech, ttl));
-        }
-        pos += rdlen;
-    }
-    None
-}
-
-/// Parse SVCB/HTTPS RDATA for the `ech` SvcParam (key 5). Only ServiceMode
-/// records (SvcPriority >= 1) carry SvcParams; AliasMode (priority 0) has
-/// just a TargetName and is skipped.
-fn parse_svcb_ech_param(rdata: &[u8]) -> Option<Vec<u8>> {
-    let priority = u16::from_be_bytes([rdata[0], rdata[1]]);
-    if priority == 0 {
-        return None; // AliasMode has no SvcParams
-    }
-    let mut pos = skip_name(rdata, 2).ok()?;
-    while pos + 4 <= rdata.len() {
-        let key = u16::from_be_bytes([rdata[pos], rdata[pos + 1]]);
-        let len = u16::from_be_bytes([rdata[pos + 2], rdata[pos + 3]]) as usize;
-        pos += 4;
-        if pos + len > rdata.len() {
-            return None;
-        }
-        if key == SVCB_KEY_ECH {
-            return Some(rdata[pos..pos + len].to_vec());
-        }
-        pos += len;
-    }
-    None
-}
-
-/// Build a minimal DNS query (RD set, single question).
-fn build_query(host: &str, qtype: u16) -> Vec<u8> {
-    let mut q = Vec::with_capacity(host.len() + 18);
-    q.extend_from_slice(&rand::random::<u16>().to_be_bytes()); // id
-    q.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
-    q.extend_from_slice(&1u16.to_be_bytes()); // qdcount
-    q.extend_from_slice(&[0; 6]); // an/ns/ar = 0
-    for label in host.trim_end_matches('.').split('.') {
-        q.push(label.len() as u8);
-        q.extend_from_slice(label.as_bytes());
-    }
-    q.push(0);
-    q.extend_from_slice(&qtype.to_be_bytes());
-    q.extend_from_slice(&1u16.to_be_bytes()); // IN
-    q
-}
-
-/// Extract A/AAAA answer addresses from a DNS response.
-fn parse_answers(msg: &[u8], qtype: u16) -> io::Result<Vec<IpAddr>> {
-    if msg.len() < 12 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "short DNS message",
-        ));
-    }
-    let qd = u16::from_be_bytes([msg[4], msg[5]]) as usize;
-    let an = u16::from_be_bytes([msg[6], msg[7]]) as usize;
-    let mut pos = 12;
-    for _ in 0..qd {
-        pos = skip_name(msg, pos)?;
-        pos = pos.checked_add(4).ok_or_else(bad)?; // qtype + qclass
-    }
-    let mut ips = Vec::new();
-    for _ in 0..an {
-        pos = skip_name(msg, pos)?;
-        if pos + 10 > msg.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated answer",
-            ));
-        }
-        let rtype = u16::from_be_bytes([msg[pos], msg[pos + 1]]);
-        let rdlen = u16::from_be_bytes([msg[pos + 8], msg[pos + 9]]) as usize;
-        pos += 10;
-        if pos + rdlen > msg.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated rdata",
-            ));
-        }
-        if rtype == qtype {
-            match (rtype, rdlen) {
-                (1, 4) => ips.push(IpAddr::V4(Ipv4Addr::new(
-                    msg[pos],
-                    msg[pos + 1],
-                    msg[pos + 2],
-                    msg[pos + 3],
-                ))),
-                (28, 16) => {
-                    let mut octets = [0u8; 16];
-                    octets.copy_from_slice(&msg[pos..pos + 16]);
-                    ips.push(IpAddr::V6(Ipv6Addr::from(octets)));
-                }
-                _ => {}
-            }
-        }
-        pos += rdlen;
-    }
-    Ok(ips)
-}
-
-fn bad() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "bad DNS message")
-}
-
-/// Skip a (possibly compressed) domain name, returning the offset after it.
-fn skip_name(msg: &[u8], mut pos: usize) -> io::Result<usize> {
-    loop {
-        let Some(&len) = msg.get(pos) else {
-            return Err(bad());
-        };
-        if len & 0xC0 == 0xC0 {
-            return Ok(pos + 2);
-        }
-        if len == 0 {
-            return Ok(pos + 1);
-        }
-        pos += 1 + len as usize;
-        if pos > msg.len() {
-            return Err(bad());
-        }
-    }
 }
 
 /// Human-readable qtype name for logs and flow observations.

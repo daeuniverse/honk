@@ -174,6 +174,10 @@ A prefer-family sibling query changes only the first question's QTYPE. Transacti
 
 The strategy also orders bootstrap-resolved upstream dial targets. `both` uses IPv4-first compatibility order; preference modes put their family first while retaining the other family. Stream and QUIC transports walk the ordered candidates. Direct UDP keeps the existing two-attempt bound: after the first candidate fails, its retry selects the other family before another address of the same family and caches the winner.
 
+A named upstream shares the execution's **12 wire attempts**. The outer exchange still costs one. Only the bootstrap leader spends extra attempts: one per family send, UDP retransmission, TCP attempt (including truncation fallback) or send to another resolver. A speculative refund never returns bootstrap sends. Every resolver round reserves **two socket credits** together, even for one family. Hits, followers, literals, caller pins and local answers spend no extra network attempts.
+
+Each `UpstreamPool` starts empty. A lowercase hostname without its final dot identifies a single flight or positive entry, not a route, port, path or SNI. The pool holds at most 128 keys including loads, 256 followers per flight and eight distinct IPs per host with room for both families. Only positive DNS records qualify. The minimum address and CNAME TTL is clamped to 5–300 s; hits never extend it. There is no stale use, negative caching or persistence. UDP prefers a live socket only while the same unexpired entry still lists its IP.
+
 Typed local packet refusals, including capacity, are not availability failures.
 DoH3/DoQ and proxied reusable-session initialization preserve the same
 `SharedError` cause for the builder and every waiter. The outer route loop and

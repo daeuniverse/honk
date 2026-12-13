@@ -1743,24 +1743,156 @@ async fn ecs_probe_unlocks_reload_and_rejects_stale_snapshot() {
     assert!(guard.is_none(), "late ECS result survived a new generation");
 }
 
+fn bootstrap_config(peer: &tokio::net::UdpSocket) -> Config {
+    let mut config = changed_routing_config();
+    config.global.bootstrap_resolver = peer.local_addr().unwrap().to_string();
+    config.dns.strategy = honk_config::dns::DnsStrategy::Ipv4Only;
+    config.dns.upstream[0].address = "reload.example:53".into();
+    config
+}
+
 #[tokio::test]
 async fn bootstrap_installed_before_generation_is_released() {
-    const NAME: &str = "control::reload_tests::bootstrap_installed_before_generation_is_released";
-    if crate::test_support::run_exact_in_child("HONK_DNS_BOOTSTRAP_FENCE_CHILD", NAME) {
+    use crate::dns::fixtures::{before_resolution, bootstrap_peer, bootstrap_reply};
+    let Some(previous) = bootstrap_peer().await else {
         return;
-    }
+    };
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let cp = test_cp().await;
-    let mut candidate = changed_routing_config();
-    candidate.global.bootstrap_resolver = "127.0.0.1:15353".into();
-    let expected = candidate.global.bootstrap_resolver.parse().unwrap();
-    let _hook = cp.set_pre_dns_publication_hook(move |_| {
-        assert_eq!(honk_outbound::bootstrap::global_server(), Some(expected))
-    });
+    let drain = DrainTracker::new();
     assert!(
-        cp.apply_runtime_config(candidate, Default::default(), &DrainTracker::new())
+        cp.apply_runtime_config(bootstrap_config(&previous), Default::default(), &drain)
             .await
             .accepted()
     );
+    let lease = cp.dns_controller.runtime_provider().try_acquire().unwrap();
+    let old = &lease.runtime().resources().pool;
+    let mut candidate = bootstrap_config(&peer);
+    let name = candidate.dns.upstream[0].name.clone();
+    let mut lookup = Box::pin(old.bootstrap_peer_addr(&name));
+    let mut buf = [0; 512];
+    let (n, from) = before_resolution(&mut lookup, previous.recv_from(&mut buf))
+        .await
+        .unwrap();
+    let q = honk_dns::query::QueryContext::parse(&buf[..n]).unwrap();
+    let ip = std::net::IpAddr::from([127, 0, 0, 1]);
+    let answer = honk_dns::response::make_address_response(&buf[..n], &q, &[ip], 60);
+    let expected = peer.local_addr().unwrap();
+    previous.writable().await.unwrap();
+    let previous = Arc::new(previous);
+    let old_peer = previous.clone();
+    let hook = cp.set_pre_dns_publication_hook(move |_| {
+        assert_eq!(honk_outbound::bootstrap::global_server(), Some(expected));
+        previous.try_send_to(&answer, from).unwrap();
+    });
+    assert!(
+        cp.apply_runtime_config(candidate.clone(), Default::default(), &drain)
+            .await
+            .accepted()
+    );
+    drop(hook);
+    let active = cp.dns_controller.resources();
+    let new_ip = std::net::IpAddr::from([127, 0, 0, 2]);
+    let (new, ()) = tokio::join!(
+        active.pool.bootstrap_peer_addr(&name),
+        bootstrap_reply(&peer, std::slice::from_ref(&new_ip))
+    );
+    assert_eq!(new.unwrap().ip(), new_ip);
+    assert_eq!(lookup.await.unwrap().ip(), ip);
+    old.invalidate();
+    let cold = old.bootstrap_peer_addr(&name);
+    let reply = async {
+        tokio::select! {
+            () = bootstrap_reply(&old_peer, std::slice::from_ref(&ip)) => (),
+            () = bootstrap_reply(&peer, std::slice::from_ref(&new_ip)) => panic!("old lease read replacement resolver"),
+        }
+    };
+    let (retired, ()) = tokio::join!(cold, reply);
+    assert_eq!(retired.unwrap().ip(), ip);
+    candidate.dns.upstream[0].address = "[not-ipv6]:853".into();
+    assert!(
+        !cp.apply_runtime_config(candidate, Default::default(), &drain)
+            .await
+            .accepted()
+    );
+    assert!(Arc::ptr_eq(
+        &active.pool,
+        &cp.dns_controller.resources().pool
+    ));
+    assert_eq!(
+        active.pool.bootstrap_peer_addr(&name).await.unwrap().ip(),
+        new_ip
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_commands_cut_pending_resolution_before_drain() {
+    use crate::dns::fixtures::{before_resolution, bootstrap_peer, bootstrap_reply};
+    use honk_outbound::proxy::{PacketRejection, packet_rejection};
+    for (ecs, conflict) in [(false, false), (true, false), (true, true)] {
+        let Some(peer) = bootstrap_peer().await else {
+            return;
+        };
+        let mut config = bootstrap_config(&peer);
+        let name = config.dns.upstream[0].name.clone();
+        if ecs {
+            config.dns.client_subnet = "auto(127.0.0.1)".into();
+            config.dns.resolved_client_subnet = Some("192.0.2.0/24".parse().unwrap());
+        }
+        let mut cp = control_plane(config);
+        let resources = cp.dns_controller.resources();
+        let pool = &resources.pool;
+        let ips = [[127, 0, 0, 1].into()];
+        let mut pending = Box::pin(pool.bootstrap_peer_addr(&name));
+        before_resolution(&mut pending, bootstrap_reply(&peer, &ips)).await;
+        let drain = DrainTracker::new();
+        let mut auth = crate::subscription::SubscriptionAuthorizations::new(&[]).unwrap();
+        let published = cp.published.clone();
+        let mut command = Box::pin(cp.dispatch_control_command(
+            ControlCommand::NetworkChanged,
+            &drain,
+            &mut auth,
+        ));
+        if conflict {
+            assert!(futures::poll!(&mut command).is_pending());
+            assert_eq!(
+                packet_rejection(&pending.await.unwrap_err()),
+                Some(PacketRejection::Cancelled)
+            );
+            pending = Box::pin(pool.bootstrap_peer_addr(&name));
+            before_resolution(&mut pending, bootstrap_reply(&peer, &ips)).await;
+            published.publish((*published.load()).clone());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(4), command)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            packet_rejection(&pending.await.unwrap_err()),
+            Some(PacketRejection::Cancelled)
+        );
+        let active = cp.dns_controller.resources();
+        let mut fresh = Box::pin(active.pool.bootstrap_peer_addr(&name));
+        before_resolution(&mut fresh, bootstrap_reply(&peer, &ips)).await;
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if !ecs {
+            // A valid session without a health loop competing for the bootstrap peer.
+            cp.embedded = Some(embedded::Session {
+                authorizations: None,
+                standby_udp: cp.udp_pool.clone(),
+                hooks: Default::default(),
+            });
+            let (tx, ack) = tokio::sync::oneshot::channel();
+            let cmd = ControlCommand::Embedded(embedded::Command::Flush(tx));
+            assert!(cp.dispatch_control_command(cmd, &drain, &mut auth).await);
+            ack.await.unwrap().unwrap();
+            assert_eq!(
+                packet_rejection(&fresh.await.unwrap_err()),
+                Some(PacketRejection::Cancelled)
+            );
+        }
+    }
 }
 
 #[tokio::test]

@@ -399,6 +399,8 @@ In a preference mode, both families remain queryable. For a non-preferred A/AAAA
 
 ### Bootstrap dial order
 
+Put only an IPv6 literal inside brackets, for example `[2001:db8::1]:853`. Named upstreams in one pool reuse positive addresses for 5–300 s. Bootstrap sends and retries count toward the same 12-attempt execution limit as the DNS exchange; one resolver round reserves two socket credits even in a single-family mode.
+
 The same strategy orders bootstrap-resolved addresses for an upstream hostname. `both` and `preferipv4` dial IPv4 first; `preferipv6` dials IPv6 first. TCP, DoT, DoH, DoQ, DoH3, and proxied DNS try subsequent addresses after a failed dial. Direct UDP uses its one retry for the other family before another address in the same family, then reuses the successful socket. The compatibility-only `ipv4only` and `ipv6only` strategies filter upstream dial candidates to that family.
 
 ## Cache and fixed TTL

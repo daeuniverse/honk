@@ -10,7 +10,7 @@ use super::routing::DnsDialRoute;
 use crate::dns::transport::{IdlePressureRelease, RouteFailures, UdpPool, UdpPoolCapacity};
 use honk_dns::ecs::EcsQuery;
 use honk_dns::executor::{
-    ExchangeError, ExchangeReply, ExchangeRequest, ExchangeTarget, UpstreamExchange,
+    ExchangeBudget, ExchangeError, ExchangeReply, ExchangeRequest, ExchangeTarget, UpstreamExchange,
 };
 use honk_dns::ir::EcsPolicy;
 use honk_dns::query::IngressProfile;
@@ -43,7 +43,7 @@ fn udp_attempt_addresses(
     Some([first, retry])
 }
 
-fn failure(error: anyhow::Error) -> ExchangeError {
+pub(super) fn failure(error: anyhow::Error) -> ExchangeError {
     if error.is::<honk_outbound::group::SpeculativeIneligible>() {
         return ExchangeError::SpeculativeIneligible;
     }
@@ -52,7 +52,7 @@ fn failure(error: anyhow::Error) -> ExchangeError {
     ExchangeError::upstream(error, terminal)
 }
 
-fn network_changed() -> anyhow::Error {
+pub(super) fn network_changed() -> anyhow::Error {
     anyhow::Error::new(honk_outbound::proxy::PacketRejection::Cancelled)
         .context("DNS attempt aborted by network change")
 }
@@ -64,6 +64,8 @@ pub struct PoolAttempt {
     feedback: Option<AttemptFeedback>,
     receipt: Option<SpeculativeSettlement>,
     failures: RouteFailures,
+    epoch: Option<u64>,
+    answer: Option<Arc<super::addr_cache::Answer>>,
     addresses: Option<Vec<SocketAddr>>,
     tcp: bool,
     truncated: bool,
@@ -281,46 +283,52 @@ impl UpstreamPool {
     }
 
     async fn admit_query(&self) -> anyhow::Result<AdmissionPermit<&AdmissionGate>> {
-        let admission = self
-            .admission
-            .admit()
-            .ok_or_else(|| anyhow::anyhow!("DNS upstream pool is closed"))?;
+        let admission = self.admission.admit().ok_or_else(|| {
+            anyhow::Error::new(honk_outbound::proxy::PacketRejection::Cancelled)
+                .context("DNS upstream pool is closed")
+        })?;
         #[cfg(test)]
         self.pause_after_admission_for_test().await;
         Ok(admission)
     }
 
-    pub(super) async fn resolve_addrs(
+    async fn resolve_target(
         &self,
         entry: &UpstreamEntry,
-    ) -> anyhow::Result<Vec<SocketAddr>> {
-        entry.check_explicit_block()?;
-        entry
-            .endpoint
-            .resolve_addrs_budgeted(
-                &self.socket_budget,
-                tokio::time::Instant::now() + self.dns_dial_timeout,
-            )
-            .await
-    }
-
-    /// Boxed so a direct UDP query, which normally reuses its current
-    /// address, does not reserve the resolver's state in its future.
-    async fn resolve_observed_addrs(
-        &self,
-        entry: &UpstreamEntry,
-    ) -> (
-        anyhow::Result<Vec<SocketAddr>>,
-        Option<honk_outbound::runtime::flow_observation::LookupSelection>,
-    ) {
-        Box::pin(async {
-            let resolve = honk_outbound::runtime::flow_observation::observe_resolution(
-                self.resolve_addrs(entry),
-            );
-            let resolve = std::pin::pin!(resolve);
-            crate::observe::flows::dns::scope_purpose("proxy_server", resolve).await
-        })
-        .await
+        state: &mut PoolAttempt,
+        epoch: u64,
+        budget: &ExchangeBudget,
+        address: u8,
+    ) -> Result<SocketAddr, ExchangeError> {
+        entry.check_explicit_block().map_err(failure)?;
+        if let Some(local) = entry.endpoint.local_addr().map_err(failure)? {
+            return Ok(local);
+        }
+        let udp = entry.protocol == DnsProtocol::Udp;
+        if state.addresses.is_some() {
+            return select_address(state, udp, address);
+        }
+        // Numeric targets never need to reserve resolver state in their futures.
+        let deadline = tokio::time::Instant::now() + self.dns_dial_timeout;
+        let (answer, witness) = Box::pin(self.resolve_host(entry, epoch, budget, deadline)).await?;
+        let addresses = entry.endpoint.addresses(&answer.ips);
+        let mut selected = addresses[0];
+        if udp {
+            let shards = entry.udp.lock();
+            if let Some(current) = shards.current_address()
+                && shards.version.ptr_eq(&Arc::downgrade(&answer))
+                && addresses.contains(&current)
+                && self.addr_cache.live(epoch, &entry.host_key, &answer)
+            {
+                selected = current;
+            }
+        }
+        if let Some(witness) = witness {
+            witness.selected_ip(selected.ip());
+        }
+        state.answer = Some(answer);
+        state.addresses = Some(addresses);
+        Ok(selected)
     }
 
     #[cfg(test)]
@@ -328,11 +336,15 @@ impl UpstreamPool {
         &self,
         entry: &UpstreamEntry,
     ) -> anyhow::Result<SocketAddr> {
-        self.resolve_addrs(entry)
-            .await?
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("DNS upstream resolved to no addresses"))
+        self.resolve_target(
+            entry,
+            &mut PoolAttempt::default(),
+            self.addr_cache.epoch(),
+            &ExchangeBudget::default(),
+            0,
+        )
+        .await
+        .map_err(Into::into)
     }
 
     /// Boxed so a direct UDP query, which takes this path only for a TC
@@ -403,26 +415,12 @@ impl UpstreamPool {
         let state = &mut *req.state;
         let entry = self.entries.get(name).ok_or(ExchangeError::UnknownTarget)?;
         let udp = entry.protocol == DnsProtocol::Udp;
+        let epoch = *state.epoch.get_or_insert_with(|| self.addr_cache.epoch());
+        self.addr_cache.check(epoch)?;
         let chosen = if !retry {
-            let current = (udp && address == 0)
-                .then(|| entry.udp.lock().current_address())
-                .flatten();
-            let target = if let Some(address) = current {
-                address
-            } else {
-                if state.addresses.is_none() {
-                    let (addresses, witness) = self.resolve_observed_addrs(entry).await;
-                    let addresses = addresses.map_err(failure)?;
-                    state.addresses = Some(addresses);
-                    let selected = select_address(state, udp, address)?;
-                    if let Some(witness) = witness {
-                        witness.selected_ip(selected.ip());
-                    }
-                    selected
-                } else {
-                    select_address(state, udp, address)?
-                }
-            };
+            let target = self
+                .resolve_target(entry, state, epoch, req.budget, address)
+                .await?;
             Some(
                 self.resolve_dial_route_for_address(
                     entry,
@@ -437,6 +435,7 @@ impl UpstreamPool {
             None
         };
         let _admission = self.admit_query().await.map_err(failure)?;
+        self.addr_cache.check(epoch)?;
         if let Some(route) = chosen {
             state.admit(&route, speculative).map_err(failure)?;
             state.tcp = !udp || route.node.is_some();
@@ -490,6 +489,10 @@ impl UpstreamPool {
             )
             .await
         };
+        // Graceful close lets an admitted exchange finish, but not renew preference.
+        if self.addr_cache.epoch() != epoch && self.admission.is_open() {
+            return Err(failure(network_changed()));
+        }
         match outcome {
             Ok(response) if !state.tcp && !retry && honk_dns::response::is_truncated(&response) => {
                 state.truncated = true;
@@ -498,7 +501,18 @@ impl UpstreamPool {
             }
             Ok(response) => {
                 if udp && route.node.is_none() {
-                    entry.udp.lock().mark_current(route.target);
+                    let mut shards = entry.udp.lock();
+                    if self.addr_cache.epoch() == epoch
+                        && state.answer.as_ref().map_or_else(
+                            || entry.endpoint.host.parse::<std::net::IpAddr>().is_ok(),
+                            |a| {
+                                a.ips.contains(&route.target.ip())
+                                    && self.addr_cache.live(epoch, &entry.host_key, a)
+                            },
+                        )
+                    {
+                        shards.mark_current(route.target, state.answer.as_ref());
+                    }
                 }
                 match injected {
                     Some(ecs) => ecs

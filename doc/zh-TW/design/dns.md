@@ -178,6 +178,10 @@ Bootstrap hook 透過別名或選中的 `subtag()` 規則接管原始網域。�
 
 這個策略也決定 bootstrap 解析出的上游撥號目標順序。`both` 用 IPv4 優先的相容順序；偏好模式把對應位址族放前面，同時保留另一個位址族。stream 和 QUIC transport 會依次嘗試候選位址。直連 UDP 保持現有的兩次嘗試上限：首個候選失敗後，唯一的一次重試先換另一個位址族，再考慮同族其他位址，並快取成功的 socket。
 
+具名上游與本次執行共用 **12 次網路嘗試**。外層交換仍扣一次。只有 bootstrap 發起者額外扣費：每族首發、每次 UDP 重傳、TCP 嘗試（含截斷升級）或改向其他解析器送出封包，各扣一次。投機退票不退已送出的 bootstrap 請求。每輪解析器即使只查單族也要一次預留 **兩個 socket 額度**。快取命中、跟隨者、字面值、呼叫端指定的 IP 和本機答案不額外消耗網路嘗試。
+
+每個 `UpstreamPool` 從空表啟動。去掉結尾點並轉為小寫的主機名稱只用於合併解析和快取正向位址，不共用路由、連接埠、路徑或 SNI。含進行中的解析最多 128 個鍵，每次解析最多 256 個跟隨者，每個主機最多八個不同 IP，雙棧時兩族都保留。只快取 DNS 正向回應，取位址與 CNAME 鏈最小 TTL，限制在 5–300 秒。命中不續期，不用過期結果，不快取負向回應，不寫入持久儲存。只有同一版本仍有效且仍包含該 IP 時，UDP 才優先使用活躍 socket。
+
 包括 capacity 在內的型別化 local packet refusal 不算 availability failure。
 DoH3/DoQ 和代理 reusable-session 初始化，給 builder 和每個 waiter 保留同一個
 `SharedError` cause。外層 route loop 和位址族 aggregation 不會把它變成另一條

@@ -345,6 +345,7 @@ impl UpstreamPool {
     }
 
     async fn drain_network_transports(&self, grace: Duration) {
+        self.invalidate();
         // Admission is closed. Previously admitted queries cannot install another builder.
         let mut builders = Vec::new();
         for entry in self.entries.values() {

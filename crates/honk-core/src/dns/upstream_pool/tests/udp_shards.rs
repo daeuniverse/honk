@@ -154,6 +154,7 @@ async fn reset_between_protocol_attempts_never_enters_the_reopened_pool() {
                         ecs: EcsPolicy::Inherit,
                         address: 0,
                         retry: false,
+                        budget: &Default::default(),
                         submitted: Default::default(),
                     })
                     .await;

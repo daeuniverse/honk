@@ -174,6 +174,10 @@ Bootstrap hook 通过别名或选中的 `subtag()` 规则接管原始域名。�
 
 这个策略也决定 bootstrap 解析出的上游拨号目标顺序。`both` 用 IPv4 优先的兼容顺序；偏好模式把对应地址族放前面，同时保留另一个地址族。stream 和 QUIC transport 会依次尝试候选地址。直连 UDP 保持现有的两次尝试上限：首个候选失败后，唯一的一次重试先换另一个地址族，再考虑同族其他地址，并缓存成功的 socket。
 
+具名上游与当前执行共用 **12 次网络尝试**。外层交换仍扣一次。只有 bootstrap 的发起者额外扣费：每族首发、每次 UDP 重传、TCP 尝试（含截断升级）或改向其他解析器发包，各扣一次。投机退票不退已发的 bootstrap 请求。每轮解析器即使只查单族也要一次预留 **两个 socket 额度**。缓存命中、跟随者、字面量、调用方指定的 IP 和本地答案不额外消耗网络尝试。
+
+每个 `UpstreamPool` 从空表启动。去掉末尾点并转为小写的主机名只用于合并解析和缓存正地址，不共享路由、端口、路径或 SNI。含在途解析最多 128 个键，每次解析最多 256 个跟随者，每主机最多八个不同 IP，双栈时两族都保留。只缓存 DNS 正答，取地址与 CNAME 链最小 TTL，限制在 5–300 秒。命中不续期，不用过期结果，不缓存负答，不持久化。只有同一版本仍有效且仍包含该 IP 时，UDP 才优先使用活跃 socket。
+
 包括 capacity 在内的类型化 local packet refusal 不算 availability failure。
 DoH3/DoQ 和代理 reusable-session 初始化，给 builder 和每个 waiter 保留同一个
 `SharedError` cause。外层 route loop 和地址族 aggregation 不会把它变成另一条

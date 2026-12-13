@@ -995,6 +995,8 @@ DNS 查询、缓存和日志的完整 JSON 响应上限都是 262144 字节。�
 
 `DELETE /dns/cache/{entry_id}` 不接受请求体或查询参数，返回 `{deleted}`。`DELETE /dns/cache?name=...&type=A` 不接受请求体，返回 `{matched,deleted}`，省略 `type` 时选择该名称的全部类型。`POST /dns/cache/flush` 接受空请求体或 JSON `{}`，返回 `{matched,deleted}`。
 
+全量清空（`All`）还会在 O(1) 时间内使现役上游池的 bootstrap 地址与在途解析失效，即使答案表为空也生效。这些地址不计入删除条数。按名称或条目 ID 删除不会清除它们。
+
 名称、类型和过期筛选在快照的字节 admission 与复制之前就完成；没选中的缓存记录不占本次快照预算。负应答优先级和过期筛选使用同一个观测时刻。
 
 每页还带 `usage {entries, entry_capacity}`，描述快照那一刻的整个运行时缓存，不受过滤器影响。`entry_capacity` 是 `max_cache_size` 钳制到 1–100,000 之后的值。两个值都是十进制字符串，在所有分片同时加锁时读取。

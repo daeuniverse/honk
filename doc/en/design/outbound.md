@@ -452,16 +452,19 @@ codec.
 
 `resolve` first offers the host to core's process-wide `NodeHostResolver`, which
 claims only hosts a DNS [`subtag()` rule](../reference/dns.md#node-server-hosts)
-routes in the current DNS generation. `resolve_with*` (DNS upstream endpoints)
-skips it, so an upstream's own name cannot recurse. Otherwise `resolve` queries
-the configured bootstrap resolver over bypass-marked UDP/TCP. On failure, it
-falls back to `/etc/hosts` and marked DNS to the first numeric nameserver in
-`/etc/resolv.conf`, without libc NSS or search suffixes. A and AAAA queries run
-concurrently, each within its own 3 s budget. The resolver accepts only
-responses that match the random query ID and exact question, and retries a
-truncated UDP answer over marked TCP. `tls::discover_ech_config` uses
-`query_ech_config` for DNS HTTPS records (`qtype 65`) and extracts the SVCB
-`ech` parameter through the same raw-query path.
+routes in the current DNS generation. Explicit `resolve_with` and endpoint
+`resolve_records` bypass that hook. After the configured resolver, try mobile
+fallbacks where enabled, `/etc/hosts`, then the first numeric nameserver in
+`/etc/resolv.conf`. Never use libc NSS or search suffixes. Protection refusal
+stops fallback.
+
+Each marked round has at most 3 s within the caller's deadline. UDP sends
+on the same socket at 0, 400 and 1200 ms. Ignore mismatches without extending
+the deadline. Only a matching truncated reply permits TCP with the remaining
+time. Match ID, response bit, opcode and the single question. Accept IN
+addresses only for the queried name or its CNAME chain. After the first
+nonempty answer, wait up to 500 ms for the secondary family or 1000 ms for
+the preferred family. HTTPS records for ECH use the same bounded exchange.
 
 After resolution, `src/address_race.rs` schedules proxy-server TCP
 `connect_marked` and shared QUIC `QuicClient` attempts with stable IPv4/IPv6

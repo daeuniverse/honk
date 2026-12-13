@@ -76,7 +76,11 @@ impl DnsService {
             Some(w) => Some(w.reserve_invalidation().await?),
             None => None,
         };
-        let cache = self.cache();
+        let resources = self.resources();
+        if matches!(selection, CacheInvalidation::All) {
+            resources.pool.invalidate();
+        }
+        let cache = &resources.cache;
         self.flush_generation
             .send_modify(|generation| *generation = generation.saturating_add(1));
         let exact = Cell::<Option<CacheKey>>::new(None);
@@ -100,7 +104,7 @@ impl DnsService {
             },
             |epoch| {
                 pending = reserved.map(|r| {
-                    let fence = Fence::new(&cache, epoch);
+                    let fence = Fence::new(cache, epoch);
                     let selection = match &selection {
                         CacheInvalidation::All => PersistInvalidation::All,
                         CacheInvalidation::Name { name, types } => PersistInvalidation::Name {

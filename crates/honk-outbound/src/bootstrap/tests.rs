@@ -15,20 +15,40 @@ fn test_parse_resolver() {
 
 #[test]
 fn test_build_and_parse_roundtrip() {
-    let query = build_query("example.com", 1);
-    let mut resp = query.clone();
-    resp[2] = 0x81;
-    resp[3] = 0x80;
-    resp[6] = 0;
-    resp[7] = 1; // ancount = 1
-    resp.extend_from_slice(&[0xC0, 0x0C]); // name pointer
-    resp.extend_from_slice(&1u16.to_be_bytes()); // A
-    resp.extend_from_slice(&1u16.to_be_bytes()); // IN
-    resp.extend_from_slice(&60u32.to_be_bytes()); // TTL
-    resp.extend_from_slice(&4u16.to_be_bytes()); // rdlen
-    resp.extend_from_slice(&[93, 184, 216, 34]);
-    let ips = parse_answers(&resp, 1).unwrap();
-    assert_eq!(ips, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    let max = [
+        "x".repeat(63),
+        "y".repeat(63),
+        "z".repeat(63),
+        "a".repeat(61),
+    ]
+    .join(".");
+    assert_eq!(build_query(&max, 1).unwrap().len(), 271);
+    for invalid in ["", "a..b", "bad..", &"a".repeat(64), &format!("{max}a")] {
+        assert!(build_query(invalid, 1).is_err());
+    }
+    let q = build_query("a.", 1).unwrap();
+    let ip = IpAddr::from([93, 184, 216, 34]);
+    let mut resp = addr_response(&q, &[ip, ip]);
+    let offset = q.len();
+    for pos in [offset + 16, offset] {
+        resp.splice(pos..pos + 2, [1, b'b']);
+        resp.insert(pos + 2, 0);
+    }
+    resp[7] = 4;
+    resp.extend_from_slice(&[1, b'c', 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 1, 2, 3, 4]);
+    resp.extend_from_slice(&[192, 12, 0, 5, 0, 1, 0, 0, 0, 3, 0, 2, 192, offset as u8]);
+    let parsed = parse_answers(&resp, 1).unwrap();
+    assert_eq!(parsed.ips, [ip]);
+    assert_eq!(parsed.min_ttl, Some(3));
+    for (index, value) in [(3, 1), (1, 255), (1, 12)] {
+        let mut bad = resp.clone();
+        bad[resp.len() - index] = value;
+        assert!(parse_answers(&bad, 1).is_err());
+    }
+    resp[3] = 3;
+    assert!(parse_answers(&resp, 1).unwrap().ips.is_empty());
+    resp[3] = 2;
+    assert!(parse_answers(&resp, 1).is_err());
 }
 
 #[tokio::test]
@@ -45,30 +65,31 @@ async fn local_answers_bypass_network_admission_even_after_its_deadline() {
     let localhost = hosts_addresses(&hosts, "localhost");
     assert!(!localhost.is_empty());
     let refuse = || std::future::ready(Err::<(), _>(io::Error::from(PacketRejection::Capacity)));
+    let local = |host| {
+        resolve_records(
+            None,
+            host,
+            DnsStrategy::Both,
+            Some(Instant::now()),
+            refuse,
+            &|| panic!(),
+        )
+    };
     for (host, expected) in [
         ("192.0.2.1", vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]),
         ("[2001:db8::1]", vec!["2001:db8::1".parse().unwrap()]),
         ("localhost", localhost),
     ] {
-        assert_eq!(
-            resolve_with_admission(None, host, tokio::time::Instant::now(), refuse)
-                .await
-                .unwrap(),
-            expected
-        );
+        assert_eq!(local(host).await.unwrap().ips, expected);
     }
     {
         let registry = crate::runtime::OutboundRuntimeRegistry::build(&[]).unwrap();
         let address = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
         let resolved = registry
-            .scope_pinned_dials(
-                "pinned.invalid",
-                address,
-                resolve_with_admission(None, "pinned.invalid", tokio::time::Instant::now(), refuse),
-            )
+            .scope_pinned_dials("pinned.invalid", address, local("pinned.invalid"))
             .await
             .unwrap();
-        assert_eq!(resolved, vec![address]);
+        assert_eq!(resolved.ips, vec![address]);
     }
 }
 
@@ -79,14 +100,16 @@ async fn configured_admission_refusal_cannot_fall_back_to_hosts() {
     let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let resolver = BootstrapResolver::parse(&format!("udp://{}", silent.local_addr().unwrap()));
     let mut admissions = 0;
-    let error = resolve_with_admission(
+    let error = resolve_records(
         resolver,
         "localhost",
-        tokio::time::Instant::now() + Duration::from_secs(1),
+        DnsStrategy::Both,
+        Some(Instant::now() + Duration::from_secs(1)),
         || {
             admissions += 1;
             std::future::ready(Err::<(), _>(io::Error::from(PacketRejection::Capacity)))
         },
+        &|| panic!(),
     )
     .await
     .unwrap_err();
@@ -214,24 +237,83 @@ async fn claimed_node_host_replaces_bootstrap_only_on_the_global_path() {
     set_node_host_resolver(None);
 }
 
-#[tokio::test]
-async fn silent_aaaa_keeps_a_answer_within_family_budget() {
-    let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 44));
-    let server = spawn_udp_stub(move |query| match qtype(query) {
-        1 => vec![addr_response(query, &[a])],
-        _ => Vec::new(),
-    })
-    .await;
-    let resolver = BootstrapResolver::parse(&format!("udp://{server}"));
+#[tokio::test(start_paused = true)]
+async fn asymmetric_grace_and_fixed_resends() {
+    use tokio::time::advance;
+    for (ty, ms) in [(1, 500), (28, 1000), (0, 3000)] {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let round = udp(socket.local_addr().unwrap()).round(None, &|| Ok(()));
+        let start = Instant::now();
+        let strategy = if ty == 0 {
+            DnsStrategy::Ipv4Only
+        } else {
+            DnsStrategy::Both
+        };
+        let mut op = Box::pin(round.query("clock.test", strategy));
+        let mut seen = Vec::new();
+        let mut buf = [0; 512];
+        // Keep virtual time still while loopback I/O becomes ready.
+        let runnable = tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        });
+        for at in [0, 399, 401, 1199, 1201].into_iter().filter(|at| *at < ms) {
+            advance(start + Duration::from_millis(at) - Instant::now()).await;
+            for _ in 0..32 {
+                assert!(futures_util::poll!(&mut op).is_pending());
+                if let Ok((n, peer)) = socket.try_recv_from(&mut buf) {
+                    let q = &buf[..n];
+                    let ip = if ty == 28 {
+                        IpAddr::from([1; 16])
+                    } else {
+                        IpAddr::from([1; 4])
+                    };
+                    let mut r = addr_response(q, &[ip]);
+                    if qtype(q) != ty {
+                        seen.push((at, peer, q.to_vec()));
+                        r[0] ^= 1;
+                    }
+                    socket.send_to(&r, peer).await.unwrap();
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        runnable.abort();
+        let result = op.await;
+        assert_eq!(result.is_ok(), ty != 0);
+        assert_eq!(start.elapsed().as_millis(), ms.into());
+        let expected = &[0, 401, 1201][..if ty == 0 { 3 } else { 2 }];
+        assert_eq!(seen.iter().map(|v| v.0).collect::<Vec<_>>(), expected);
+        assert!(seen.iter().all(|v| v.1 == seen[0].1 && v.2 == seen[0].2));
+    }
+}
 
-    let ips = tokio::time::timeout(
-        QUERY_TIMEOUT + Duration::from_secs(2),
-        resolve_with(resolver, "a-only.invalid"),
-    )
-    .await
-    .expect("resolution finishes within one family budget")
-    .unwrap();
-    assert_eq!(ips, vec![a]);
+#[tokio::test]
+async fn invalid_tcp_frames_are_terminal() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let resolver = BootstrapResolver {
+        server: listener.local_addr().unwrap(),
+        use_tcp: true,
+    };
+    for index in [0, 2, 13] {
+        let round = resolver.round(None, &|| Ok(()));
+        let server = async {
+            let (mut io, _) = listener.accept().await.unwrap();
+            let mut q = vec![0; io.read_u16().await.unwrap().into()];
+            io.read_exact(&mut q).await.unwrap();
+            q[2] = 0x80;
+            q[index] ^= 2;
+            if index == 0 {
+                q.truncate(11);
+            }
+            io.write_u16(q.len() as u16).await.unwrap();
+            io.write_all(&q).await.unwrap();
+        };
+        let (r, ()) = tokio::join!(round.query_family("tcp.test", 1), server);
+        assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
 }
 
 #[tokio::test]
@@ -241,25 +323,15 @@ async fn truncated_udp_answer_retries_over_tcp() {
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53));
-    let (tcp, udp) = async {
-        const MAX_ATTEMPTS: usize = 8;
-        let mut last_error = None;
-        for _ in 0..MAX_ATTEMPTS {
-            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            match tokio::net::UdpSocket::bind(tcp.local_addr().unwrap()).await {
-                Ok(udp) => return (tcp, udp),
-                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                    last_error = Some(error);
-                }
-                Err(error) => panic!("bind UDP DNS stub: {error}"),
-            }
+    let mut retries = 7;
+    let (tcp, udp) = loop {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        match tokio::net::UdpSocket::bind(tcp.local_addr().unwrap()).await {
+            Ok(udp) => break (tcp, udp),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && retries > 0 => retries -= 1,
+            Err(error) => panic!("bind UDP DNS stub: {error}"),
         }
-        panic!(
-            "could not reserve TCP/UDP DNS stub after {MAX_ATTEMPTS} attempts: {}",
-            last_error.unwrap()
-        );
-    }
-    .await;
+    };
     // UDP only returns an empty truncated reply; the answer exists only over TCP.
     let server = spawn_udp_stub_on(udp, |query| {
         let mut truncated = addr_response(query, &[]);
@@ -319,12 +391,14 @@ async fn truncated_udp_answer_retries_over_tcp() {
         assert_eq!(ech.unwrap(), None);
 
         stall.store(true, std::sync::atomic::Ordering::Release);
+        let round = resolver.round(None, &|| Ok(()));
         let error = observer
-            .scope(resolver.query_family("timeout.invalid", 1))
+            .scope(round.query_family("timeout.invalid", 1))
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        let mut cancelled = Box::pin(observer.scope(resolver.query_family("cancel.invalid", 1)));
+        let round = resolver.round(None, &|| Ok(()));
+        let mut cancelled = Box::pin(observer.scope(round.query_family("cancel.invalid", 1)));
         tokio::select! {
             result = &mut cancelled => panic!("silent TCP peer completed: {result:?}"),
             _ = tcp_started.notified() => {}
@@ -362,14 +436,25 @@ async fn truncated_udp_answer_retries_over_tcp() {
     }
 }
 
-/// Replies to `query` that must be rejected: a wrong ID, and the right ID
-/// for a different name.
 fn mismatched_replies(query: &[u8], ip: IpAddr) -> Vec<Vec<u8>> {
-    let mut wrong_id = addr_response(query, &[ip]);
-    wrong_id[0] ^= 0xff;
-    let mut wrong_name = addr_response(query, &[ip]);
-    wrong_name[13] ^= 0x01;
-    vec![wrong_id, wrong_name]
+    let n = query.len();
+    let mut large = addr_response(query, &[ip]);
+    large.resize(1501, 0);
+    let mut wrong = vec![large];
+    for (index, mask) in [
+        (0, 1),
+        (2, 128),
+        (2, 8),
+        (5, 1),
+        (13, 1),
+        (n - 3, 1),
+        (n - 1, 1),
+    ] {
+        let mut reply = addr_response(query, &[ip]);
+        reply[index] ^= mask;
+        wrong.push(reply);
+    }
+    wrong
 }
 
 #[tokio::test]
@@ -394,7 +479,9 @@ async fn udp_exchange_accepts_only_the_reply_matching_the_query() {
     let resolver = BootstrapResolver::parse(&format!("udp://{spoof_only}")).unwrap();
     let accepted = tokio::time::timeout(
         Duration::from_millis(300),
-        resolver.query_raw("node.example.com", 1, None),
+        resolver
+            .round(None, &|| Ok(()))
+            .query_raw("node.example.com", 1, None),
     )
     .await;
     assert!(
@@ -430,7 +517,7 @@ fn make_https_response(query: &[u8], priority: u16, ech: Option<&[u8]>, ttl: u32
 
 #[test]
 fn test_parse_https_rr_ech() {
-    let query = build_query("example.com", 65);
+    let query = build_query("example.com", 65).unwrap();
     let ech = b"\x00\x01fake-ech-config";
     // ServiceMode (priority >= 1) with an ech param.
     let resp = make_https_response(&query, 1, Some(ech), 300);
@@ -495,28 +582,21 @@ async fn observed_bootstrap_lookup_preserves_source_lineage_and_cancellation() {
         Arc::new(move |context, event| captured.lock().push((context, event))),
     );
     let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let address = server.local_addr().unwrap();
-    let resolver = BootstrapResolver {
-        server: address,
-        use_tcp: false,
-    };
+    let resolver = udp(server.local_addr().unwrap());
     let peer = tokio::spawn(async move {
         let mut buf = [0; 512];
         let (size, peer) = server.recv_from(&mut buf).await.unwrap();
-        let mut response = buf[..size].to_vec();
-        response[2] = 0x81;
-        response[3] = 0x80;
-        response[7] = 1;
-        response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 9]);
+        let response = addr_response(&buf[..size], &[[127, 0, 0, 9].into()]);
         server.send_to(&response, peer).await.unwrap();
         server
     });
+    let round = resolver.round(None, &|| Ok(()));
     let (addresses, selection) = observer
         .scope(crate::runtime::flow_observation::observe_resolution(
-            resolver.query_family("target.example", 1),
+            round.query_family("target.example", 1),
         ))
         .await;
-    let addresses = addresses.unwrap();
+    let addresses = addresses.unwrap().ips;
     assert_eq!(addresses, ["127.0.0.9".parse::<IpAddr>().unwrap()]);
     assert!(events.lock().iter().all(|(_, event)| match event {
         FlowEvent::Dns(lookup) => lookup.selected_ip.is_none(),
@@ -524,7 +604,7 @@ async fn observed_bootstrap_lookup_preserves_source_lineage_and_cancellation() {
     }));
     selection.unwrap().selected_ip(addresses[0]);
     let server = peer.await.unwrap();
-    let mut cancelled = Box::pin(observer.scope(resolver.query_family("cancel.example", 28)));
+    let mut cancelled = Box::pin(observer.scope(round.query_family("cancel.example", 28)));
     let mut query = [0; 512];
     tokio::select! {
         result = &mut cancelled => panic!("silent DNS peer unexpectedly completed: {result:?}"),

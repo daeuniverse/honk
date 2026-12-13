@@ -66,14 +66,6 @@ fn normalize_path(raw: &str) -> String {
 }
 
 fn split_hostport_path(address: &str) -> (&str, &str) {
-    // Prefer splitting on the first `/` that is not inside an IPv6 bracket.
-    if let Some(bracket_end) = address.find(']') {
-        let after_bracket = &address[bracket_end + 1..];
-        if let Some(pos) = after_bracket.find('/') {
-            return (&address[..bracket_end + 1 + pos], &after_bracket[pos..]);
-        }
-        return (address, "");
-    }
     if let Some(pos) = address.find('/') {
         (&address[..pos], &address[pos..])
     } else {
@@ -88,6 +80,7 @@ fn split_host_port(hostport: &str) -> anyhow::Result<(String, Option<u16>)> {
         let (inside, after) = rest
             .split_once(']')
             .ok_or_else(|| anyhow::anyhow!("unclosed IPv6 bracket in '{hostport}'"))?;
+        inside.parse::<std::net::Ipv6Addr>()?;
         let port = if let Some(p) = after.strip_prefix(':') {
             Some(
                 p.parse::<u16>()
@@ -101,6 +94,10 @@ fn split_host_port(hostport: &str) -> anyhow::Result<(String, Option<u16>)> {
         return Ok((inside.to_string(), port));
     }
 
+    anyhow::ensure!(
+        !hostport.contains(['[', ']']),
+        "stray DNS authority bracket"
+    );
     if hostport.parse::<IpAddr>().is_ok() {
         return Ok((hostport.to_string(), None));
     }

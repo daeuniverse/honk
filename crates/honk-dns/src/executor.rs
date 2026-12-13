@@ -43,6 +43,8 @@ pub struct ExchangeRequest<'a, S = ()> {
     pub ecs: EcsPolicy,
     pub address: u8,
     pub retry: bool,
+    /// Nested bootstrap sends share the execution limit, not the submission witness.
+    pub budget: &'a ExchangeBudget,
     pub submitted: Submission<'a>,
 }
 
@@ -247,10 +249,15 @@ pub async fn exchange_attempts<S: Default + Send, E: UpstreamExchange<S>>(
                         speculative,
                         address,
                         retry,
+                        budget,
                         submitted: Submission(Some(&attempt.sent)),
                     })
                     .await;
                 match result {
+                    Err(ExchangeError::BudgetExceeded) => {
+                        attempt.trace.events.exchange_budget_exceeded += 1;
+                        return Err(ExchangeError::BudgetExceeded);
+                    }
                     Err(ExchangeError::SpeculativeIneligible) => {
                         budget.refund();
                         return Err(ExchangeError::SpeculativeIneligible);
@@ -276,7 +283,7 @@ impl Default for ExchangeBudget {
 }
 
 impl ExchangeBudget {
-    fn charge(&self) -> Result<(), ExchangeError> {
+    pub fn charge(&self) -> Result<(), ExchangeError> {
         self.0
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .map(|_| ())

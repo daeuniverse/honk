@@ -125,6 +125,7 @@ impl ControlPlane {
             }
             Command::Flush(reply) => {
                 let _reload = self.reload_lock.lock().await;
+                self.dns_controller.resources().pool.invalidate();
                 let current = self.published.load();
                 let out = current
                     .runtime_registry
