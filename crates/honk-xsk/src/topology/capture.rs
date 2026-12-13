@@ -1072,7 +1072,23 @@ mod tests {
 
     #[test]
     fn capture_watch_subscribes_only_to_link_and_address_notifications() {
-        let watch = CaptureWatch::new(&[], &MemoryBudget::new(RTNL_BUFFER_BYTES)).unwrap();
+        let budget = MemoryBudget::new(RTNL_BUFFER_BYTES);
+        let guest = std::env::var_os("HONK_CI_VM_LANE").is_some();
+        let watch = if guest {
+            // The guest gate runs the full constructor in an empty network namespace.
+            CaptureWatch::new(&[], &budget).unwrap()
+        } else {
+            // Check the real subscription without admitting the host's broadcast routes.
+            CaptureWatch {
+                fd: route_socket(RouteWatch::LinkAndAddr).unwrap(),
+                buffer: CaptureBuffer::new(&budget).unwrap(),
+                links: Vec::new(),
+                programs: Vec::new(),
+                invalidated: false,
+                ipv4_broadcasts: [Ipv4Addr::UNSPECIFIED; MAX_BROADCASTS],
+                broadcast_count: 0,
+            }
+        };
         let mut len = size_of::<libc::sockaddr_nl>() as libc::socklen_t;
         // SAFETY: getsockname writes into a live, fully sized, zero-initialized address.
         let address = unsafe {
@@ -1089,6 +1105,9 @@ mod tests {
         };
         assert_eq!(len as usize, size_of::<libc::sockaddr_nl>());
         assert_eq!(address.nl_groups, 0x111);
+        if guest {
+            eprintln!("CAPTURE_WATCH_CONSTRUCTOR_EXECUTED");
+        }
     }
 
     #[test]

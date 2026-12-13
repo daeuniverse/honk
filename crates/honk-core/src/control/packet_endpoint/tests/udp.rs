@@ -240,6 +240,7 @@ async fn standalone_tun_admits_dns_without_gateway_hold_credit() {
 #[tokio::test]
 async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
     use crate::control::netstack::{CAPTURE_MEMORY, capture_tun_realm};
+    use socket2::{Domain, Socket, Type};
     use std::future::poll_fn;
 
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -247,6 +248,22 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
             config.routing.default_outbound = "direct".into();
         })
         .await;
+        // This mock plane permits an unmarked socket, but the queue requires proof.
+        let mark = honk_outbound::util::bypass_mark();
+        assert_ne!(mark, 0);
+        let probe = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let expected = match probe.set_mark(mark) {
+            Ok(()) => {
+                assert_eq!(probe.mark().unwrap(), mark);
+                "queue_direct"
+            }
+            Err(error) => {
+                assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+                assert_eq!(probe.mark().unwrap(), 0);
+                "flow_driver"
+            }
+        };
+        drop(probe);
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
         let (realm, owners) =
             capture_tun_realm(1500, 1, honk_netstack::TxCaps::NONE, &budget).unwrap();
@@ -286,7 +303,7 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
             };
             assert_eq!(&buf[..n], data);
             let flow = endpoints.shared.udp_pool.get(scope, client, dst).unwrap();
-            assert_eq!(flow.executor_name(), "queue_direct");
+            assert_eq!(flow.executor_name(), expected);
         }
         driver.close_tun_direct();
         endpoints.close();
@@ -298,6 +315,7 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
         .await
         .unwrap();
         owner.run().await.unwrap();
+        eprintln!("DIRECT_FIRST_FLIGHT_EXECUTOR={expected}");
     })
     .await
     .unwrap();
