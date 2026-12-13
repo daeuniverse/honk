@@ -151,7 +151,10 @@ impl Fixture {
     }
 
     fn reload(&self, config: Config) {
-        assert!(self.runtime.block_on(reload(&self.control_plane, config)));
+        // Don't charge Tokio's automatic boxing of the benchmark's root future to reload.
+        // Passing a large API future by value to block_on can still allocate.
+        let future = std::pin::pin!(reload(&self.control_plane, config));
+        assert!(self.runtime.block_on(future));
     }
 
     fn observation(&self) -> Observation {
