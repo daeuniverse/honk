@@ -12,20 +12,37 @@ fn raw(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> bpf_insn {
     }
 }
 
-fn invalid(
+fn rejection(
     mut b: GatewayBuilder,
+    routing: &[bpf_insn],
+    shadow: bool,
+    calls: &[usize],
+) -> AssemblyError {
+    b.calls[..calls.len()].copy_from_slice(calls);
+    b.call_count = calls.len();
+    b.finish(routing, shadow)
+        .err()
+        .expect("invalid assembly accepted")
+}
+
+fn invalid(
+    b: GatewayBuilder,
     routing: &[bpf_insn],
     shadow: bool,
     calls: &[usize],
     message: &'static str,
 ) {
-    b.calls[..calls.len()].copy_from_slice(calls);
-    b.call_count = calls.len();
-    let error = b
-        .finish(routing, shadow)
-        .err()
-        .expect("invalid assembly accepted");
-    assert_eq!(error, AssemblyError::Invalid(message));
+    assert_eq!(
+        rejection(b, routing, shadow, calls),
+        AssemblyError::Invalid(message)
+    );
+}
+
+fn unbound_branch() -> GatewayBuilder {
+    let mut b = GatewayBuilder::new();
+    let target = b.target();
+    b.goto(target);
+    b
 }
 
 #[test]
@@ -110,10 +127,13 @@ fn rejects_invalid_assembly_without_budget_fallback() {
             &[],
             "missing gateway wrapper",
         );
-        let mut b = GatewayBuilder::new();
-        let unbound = b.target();
-        b.goto(unbound);
-        invalid(b, &exit, shadow, &[], "unresolved gateway branch");
+        invalid(
+            unbound_branch(),
+            &exit,
+            shadow,
+            &[],
+            "unresolved gateway branch",
+        );
         for insn in [
             Insn::new(EXIT, 0, 1, 0, 0),
             Insn::new(CALL, 1, 1, 0, 0),
@@ -264,18 +284,12 @@ fn load_errors_preserve_precedence_and_shadow_reason() {
     use std::io;
     let exit = [raw(EXIT, 0, 0, 0, 0)];
     for shadow in [false, true] {
-        let check = |mut b: GatewayBuilder,
+        let check = |b: GatewayBuilder,
                      routing: &[bpf_insn],
                      calls: &[usize],
                      message: &str,
                      budget: bool| {
-            b.calls[..calls.len()].copy_from_slice(calls);
-            b.call_count = calls.len();
-            let error = b
-                .finish(routing, shadow)
-                .map_err(|e| e.into_load_error(shadow))
-                .err()
-                .unwrap();
+            let error = rejection(b, routing, shadow, calls).into_load_error(shadow);
             let tagged = shadow && budget;
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(
@@ -300,34 +314,19 @@ fn load_errors_preserve_precedence_and_shadow_reason() {
             "gateway instruction count exceeds limit",
             true,
         );
-        check(
-            GatewayBuilder::new(),
-            &[],
-            &[],
-            "missing gateway wrapper",
-            false,
-        );
-        let unbound = || {
-            let mut b = GatewayBuilder::new();
-            let target = b.target();
-            b.goto(target);
-            b
-        };
-        check(
-            unbound(),
-            &[],
-            &[0],
-            "invalid gateway routing instruction count",
-            false,
-        );
-        check(
-            unbound(),
-            &exit,
-            &[0],
-            "invalid gateway routing call",
-            false,
-        );
-        check(unbound(), &exit, &[], "unresolved gateway branch", false);
+        let empty = GatewayBuilder::new();
+        check(empty, &[], &[], "missing gateway wrapper", false);
+        for (route, calls, message) in [
+            (
+                &[][..],
+                &[0][..],
+                "invalid gateway routing instruction count",
+            ),
+            (&exit, &[0], "invalid gateway routing call"),
+            (&exit, &[], "unresolved gateway branch"),
+        ] {
+            check(unbound_branch(), route, calls, message, false);
+        }
         let mut far = GatewayBuilder::new();
         let target = far.target();
         far.goto(target);

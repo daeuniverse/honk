@@ -1,3 +1,4 @@
+use super::fixtures::{assert_stream, fixture, routing};
 use super::*;
 
 // Numeric roles from the pre-extraction Linux fixtures. No descriptor is opened or borrowed here.
@@ -19,15 +20,6 @@ const CT: GatewayCt = GatewayCt {
     },
     tcp_state: 37,
 };
-
-pub(super) fn routing() -> [bpf_insn; 2] {
-    [(0xb7, 1), (0x95, 0)].map(|(code, imm)| bpf_insn {
-        code,
-        _bitfield_1: bpf_insn::new_bitfield_1(0, 0),
-        off: 0,
-        imm,
-    })
-}
 
 fn xdp(data: bool, vlan: bool) -> Ingress<'static> {
     const BROADCASTS: &[Ipv4Addr] = &[Ipv4Addr::new(192, 0, 2, 255)];
@@ -52,58 +44,16 @@ fn inputs(routing: &[bpf_insn]) -> GatewayOperands<'_> {
     }
 }
 
-pub(super) fn assert_stream(program: &Program, expected: &[u8], routing_len: usize, case: &str) {
-    if std::env::var_os("HONK_GATEWAY_DUMP").is_some() {
-        println!(
-            "{case} flags={} shadow={}\n{}",
-            program.flags,
-            program.dns_shadow,
-            diagnostics::listing(program)
-        );
-    }
-    let (slots, tail) = expected.as_chunks::<8>();
-    assert!(!slots.is_empty() && tail.is_empty());
-    assert_eq!(program.len, slots.len());
-    assert_eq!(program.insns.len(), slots.len());
-    for (pc, (insn, want)) in program.insns.iter().zip(slots).enumerate() {
-        let mut bytes = [insn.code, insn.regs, 0, 0, 0, 0, 0, 0];
-        bytes[2..4].copy_from_slice(&insn.off.to_le_bytes());
-        bytes[4..].copy_from_slice(&insn.imm.to_le_bytes());
-        assert_eq!(
-            &bytes,
-            want,
-            "{case} flags={} {}",
-            program.flags,
-            diagnostics::describe(program, pc)
-        );
-    }
-    assert!(program.kfunc_btf.is_none());
-    let route = program.routing_subprog.as_ref().unwrap();
-    let start = (slots.len() - routing_len) as u32;
-    assert_eq!(
-        (route.insn_off, route.input_size, route.output_size),
-        (start, 128, 376)
-    );
-    assert_eq!(
-        route.func_info().map(|f| (f.insn_off, f.type_id)),
-        [(0, 12), (start, 14)]
-    );
-}
-
 #[test]
 fn physical_xdp_matches_linux_boot_and_data_slots() {
-    let boot = include_bytes!("../../../../tests/fixtures/gateway/boot.bin");
-    let data = include_bytes!("../../../../tests/fixtures/gateway/data.bin");
-    let boot_vlan = include_bytes!("../../../../tests/fixtures/gateway/boot-vlan.bin");
-    let data_vlan = include_bytes!("../../../../tests/fixtures/gateway/data-vlan.bin");
     let routing = routing();
     for (active, vlan, shadow, expected) in [
-        (false, false, false, boot.as_slice()),
-        (true, false, false, data.as_slice()),
-        (false, true, false, boot_vlan.as_slice()),
-        (true, true, false, data_vlan.as_slice()),
+        (false, false, false, fixture!("boot")),
+        (true, false, false, fixture!("data")),
+        (false, true, false, fixture!("boot-vlan")),
+        (true, true, false, fixture!("data-vlan")),
         // A WAN candidate can have no DNS maps and only one routing call.
-        (true, false, true, data.as_slice()),
+        (true, false, true, fixture!("data")),
     ] {
         let gateway = GatewayOperands {
             shadow,
@@ -176,20 +126,14 @@ fn managed_dns_replay_targets_one_route_and_keeps_map_roles() {
         },
         broadcasts: &[],
     };
-    // The extra AArch64 scratch exchange also changes subsequent branch offsets.
-    #[cfg(target_arch = "aarch64")]
-    let (physical, auxiliary) = (
-        include_bytes!("../../../../tests/fixtures/gateway/managed-xdp-aarch64.bin").as_slice(),
-        include_bytes!("../../../../tests/fixtures/gateway/managed-aux-aarch64.bin").as_slice(),
-    );
-    #[cfg(target_arch = "x86_64")]
-    let (physical, auxiliary) = (
-        include_bytes!("../../../../tests/fixtures/gateway/managed-xdp-x86_64.bin").as_slice(),
-        include_bytes!("../../../../tests/fixtures/gateway/managed-aux-x86_64.bin").as_slice(),
-    );
     for (ingress, expected, flags, case) in [
-        (xdp(true, false), physical, 32, "managed XDP"),
-        (aux, auxiliary, 0, "managed auxiliary"),
+        (
+            xdp(true, false),
+            fixture!("managed-xdp", arch),
+            32,
+            "managed XDP",
+        ),
+        (aux, fixture!("managed-aux", arch), 0, "managed auxiliary"),
     ] {
         let p = emit_ingress(ingress, &gateway, CT).unwrap();
         assert_stream(&p, expected, routing.len(), case);

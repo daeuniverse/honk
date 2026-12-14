@@ -1,33 +1,15 @@
-use super::super::ingress_tests::{assert_stream, routing};
+use super::super::fixtures::{assert_stream, fixture, routing};
 use super::*;
 
 #[test]
 fn host_framing_and_dns_match_linux_slots() {
     use HostFraming::*;
-    #[cfg(target_arch = "aarch64")]
-    let dns = include_bytes!("../../../../../tests/fixtures/gateway/host-probe-dns-aarch64.bin")
-        .as_slice();
-    #[cfg(target_arch = "x86_64")]
-    let dns = include_bytes!("../../../../../tests/fixtures/gateway/host-probe-dns-x86_64.bin")
-        .as_slice();
     let routing = routing();
     for (framing, enabled, expected) in [
-        (
-            Ethernet,
-            false,
-            include_bytes!("../../../../../tests/fixtures/gateway/host-ethernet.bin").as_slice(),
-        ),
-        (
-            BareIp,
-            false,
-            include_bytes!("../../../../../tests/fixtures/gateway/host-bare.bin").as_slice(),
-        ),
-        (
-            RawIpProbe,
-            false,
-            include_bytes!("../../../../../tests/fixtures/gateway/host-probe.bin").as_slice(),
-        ),
-        (RawIpProbe, true, dns),
+        (Ethernet, false, fixture!("host-ethernet")),
+        (BareIp, false, fixture!("host-bare")),
+        (RawIpProbe, false, fixture!("host-probe")),
+        (RawIpProbe, true, fixture!("host-probe-dns", arch)),
     ] {
         let host = HostOperands {
             hook: auxiliary::Ingress {

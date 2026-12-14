@@ -973,83 +973,27 @@ struct GatewayOperands<'a> {
     arbitration: Option<GuardOperands>,
 }
 
-// Preserve the original label order across emission phases.
-struct IngressTargets {
-    drop: Target,
-    bad: Target,
-    unknown: Target,
-    foreign: Target,
-    pass: Target,
-    xsk: Target,
-    final_pass: Target,
-    final_xsk: Target,
-    ipv4: Target,
-    ipv6: Target,
-    parsed4: Target,
-    parsed6: Target,
-    parsed: Target,
-    later: Target,
-    transport: Target,
-    quote: Target,
-    quoted: Target,
-    quote_unresolved: Target,
-    held: Target,
-    ct_miss: Target,
-    ct_error: Target,
-    ct_original: Target,
-    ct_reply: Target,
-    non_transport: Target,
-    local: Target,
-    non_syn: Target,
-    d1: Target,
-    d1_pass: Target,
-    new_flow: Target,
-    insert_failed: Target,
-    fragment_miss: Target,
-    fragment_pass: Target,
-    fragment_xsk: Target,
-    nd: Target,
+// The declaration order is also the label allocation order.
+macro_rules! ingress_targets {
+    ($($name:ident),+ $(,)?) => {
+        struct IngressTargets { $($name: Target),+ }
+
+        impl IngressTargets {
+            fn new(b: &mut GatewayBuilder) -> Self {
+                Self { $($name: b.target()),+ }
+            }
+        }
+    };
 }
 
-impl IngressTargets {
-    fn new(b: &mut GatewayBuilder) -> Self {
-        Self {
-            drop: b.target(),
-            bad: b.target(),
-            unknown: b.target(),
-            foreign: b.target(),
-            pass: b.target(),
-            xsk: b.target(),
-            final_pass: b.target(),
-            final_xsk: b.target(),
-            ipv4: b.target(),
-            ipv6: b.target(),
-            parsed4: b.target(),
-            parsed6: b.target(),
-            parsed: b.target(),
-            later: b.target(),
-            transport: b.target(),
-            quote: b.target(),
-            quoted: b.target(),
-            quote_unresolved: b.target(),
-            held: b.target(),
-            ct_miss: b.target(),
-            ct_error: b.target(),
-            ct_original: b.target(),
-            ct_reply: b.target(),
-            non_transport: b.target(),
-            local: b.target(),
-            non_syn: b.target(),
-            d1: b.target(),
-            d1_pass: b.target(),
-            new_flow: b.target(),
-            insert_failed: b.target(),
-            fragment_miss: b.target(),
-            fragment_pass: b.target(),
-            fragment_xsk: b.target(),
-            nd: b.target(),
-        }
-    }
+ingress_targets! {
+    drop, bad, unknown, foreign,
+    pass, xsk, final_pass, final_xsk,
+    ipv4, ipv6, parsed4, parsed6, parsed,
+    later, transport, quote, quoted, quote_unresolved,
+    held, ct_miss, ct_error, ct_original, ct_reply,
+    non_transport, local, non_syn, d1, d1_pass, new_flow,
+    insert_failed, fragment_miss, fragment_pass, fragment_xsk, nd,
 }
 
 fn emit_ingress(
@@ -1570,6 +1514,12 @@ fn emit_terminal(
 #[cfg(test)]
 mod finish_tests;
 
+#[cfg(all(
+    test,
+    target_endian = "little",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod fixtures;
 #[cfg(all(
     test,
     target_endian = "little",
