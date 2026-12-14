@@ -24,9 +24,10 @@ tests=(
     bpf::general::gateway::finish_tests::enforces_inclusive_branch_and_instruction_limits
     bpf::general::gateway::finish_tests::backward_displacement_includes_negative_i16_limit
 )
-case $(uname -s) in
-    Darwin) expected=18 ;;
-    Linux)
+platform="$(uname -s):$(uname -m)"
+case $platform in
+    Darwin:arm64) expected=18 ;;
+    Linux:x86_64|Linux:aarch64)
         tests+=(
             bpf::general::gateway::tests::epoch_index_matches_all_canonical_address_words
             bpf::general::gateway::finish_tests::load_errors_preserve_precedence_and_shadow_reason
@@ -34,7 +35,7 @@ case $(uname -s) in
             bpf::tests::only_shadow_e2big_is_a_program_verifier_budget_failure
         )
         expected=22 ;;
-    *) fail 2 'requires Linux or Apple Silicon' ;;
+    *) fail 2 "unsupported Gateway test platform: $platform" ;;
 esac
 [[ ${#tests[@]} == "$expected" && $(printf '%s\n' "${tests[@]}" | sort -u | grep -c .) == "$expected" ]] ||
     fail 1 "expected $expected distinct cases"
@@ -55,11 +56,15 @@ for feature in default host; do
     args=(cargo test --locked -p honk-xsk --lib)
     [[ $feature == default ]] || args+=(--features host)
     # Reuse Cargo's exact artifact, never a glob that could pick a stale feature build.
-    exe=$("${args[@]}" --no-run --message-format=json-render-diagnostics | jq -ser '
+    artifact=$("${args[@]}" --no-run --message-format=json-render-diagnostics | jq -ser '
         [.[] | select(.reason == "compiler-artifact" and .profile.test and
-          .target.name == "honk_xsk" and .target.kind == ["lib"] and .executable != null) | .executable]
+          .target.name == "honk_xsk" and .target.kind == ["lib"] and .executable != null)]
         | if length == 1 then .[0] else error("missing or ambiguous honk-xsk test binary") end
     ') || fail 2 "cannot build $feature tests"
+    jq -e --arg feature "$feature" '
+        (.features | type == "array") and ((.features | index("host") != null) == ($feature == "host"))
+    ' <<<"$artifact" >/dev/null || fail 1 "unexpected Cargo features for $feature tests"
+    exe=$(jq -er '.executable' <<<"$artifact") || fail 2 "missing $feature executable"
     run "$exe" --list --format terse
     list=$output
     for test in "${tests[@]}"; do
