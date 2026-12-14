@@ -56,6 +56,18 @@ impl GatewayBuilder {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn mark(&mut self, region: &'static str) {
+        let pc = self.program.insns.len();
+        if let Some(last) = self.program.regions.last_mut()
+            && last.0 == pc
+        {
+            last.1 = region;
+        } else {
+            self.program.regions.push((pc, region));
+        }
+    }
+
     pub(super) fn emit(&mut self, code: u8, dst: u8, src: u8, off: i16, imm: i32) -> usize {
         let at = self.program.insns.len();
         self.program.insns.push(Insn::new(code, dst, src, off, imm));

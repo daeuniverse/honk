@@ -314,6 +314,8 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.load(LDX_DW, 0, 10, DECISION);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.bind(new_flow);
+    #[cfg(test)]
+    b.mark("host.route");
     snapshot_identity(b, conflict);
     routing_call(b, &host.maps, hook.scratch, conflict, Some(IDENTITY));
     let stale = b.target();
@@ -331,6 +333,8 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
         b.word(VERDICT, VERDICT_PASS);
         b.reason(GatewayReason::PassDnsD1, publish);
     }
+    #[cfg(test)]
+    b.mark("host.publish");
     b.bind(native);
     b.word(VERDICT, VERDICT_PASS);
     b.reason(GatewayReason::PassD1, publish);

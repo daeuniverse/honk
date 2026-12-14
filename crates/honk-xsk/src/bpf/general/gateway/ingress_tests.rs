@@ -53,6 +53,14 @@ fn inputs(routing: &[bpf_insn]) -> GatewayOperands<'_> {
 }
 
 pub(super) fn assert_stream(program: &Program, expected: &[u8], routing_len: usize, case: &str) {
+    if std::env::var_os("HONK_GATEWAY_DUMP").is_some() {
+        println!(
+            "{case} flags={} shadow={}\n{}",
+            program.flags,
+            program.dns_shadow,
+            diagnostics::listing(program)
+        );
+    }
     let (slots, tail) = expected.as_chunks::<8>();
     assert!(!slots.is_empty() && tail.is_empty());
     assert_eq!(program.len, slots.len());
@@ -61,7 +69,13 @@ pub(super) fn assert_stream(program: &Program, expected: &[u8], routing_len: usi
         let mut bytes = [insn.code, insn.regs, 0, 0, 0, 0, 0, 0];
         bytes[2..4].copy_from_slice(&insn.off.to_le_bytes());
         bytes[4..].copy_from_slice(&insn.imm.to_le_bytes());
-        assert_eq!(&bytes, want, "{case} flags={} PC {pc}", program.flags);
+        assert_eq!(
+            &bytes,
+            want,
+            "{case} flags={} {}",
+            program.flags,
+            diagnostics::describe(program, pc)
+        );
     }
     assert!(program.kfunc_btf.is_none());
     let route = program.routing_subprog.as_ref().unwrap();
@@ -191,4 +205,28 @@ fn managed_dns_replay_targets_one_route_and_keeps_map_roles() {
             .collect();
         assert_eq!(calls, [route, route]);
     }
+}
+
+#[test]
+fn reports_real_gateway_regions_and_statistics() {
+    let routing = routing();
+    let p = emit_ingress(xdp(true, false), &inputs(&routing), CT).unwrap();
+    assert_eq!(
+        p.regions.iter().map(|r| r.1).collect::<Vec<_>>(),
+        [
+            "ingress.parse",
+            "icmp.quote",
+            "ownership.ct",
+            "route.cold",
+            "ownership.insert",
+            "fragments",
+            "verdict",
+            "route.body"
+        ]
+    );
+    let text = diagnostics::listing(&p);
+    assert!(text.contains("total [0..2474): slots=2474"));
+    assert!(text.contains("route.body [2472..2474): slots=2 insns=2"));
+    assert!(diagnostics::describe(&p, 2302).contains("[route.cold] 2302: call pseudo PC 2472"));
+    assert_eq!(text.lines().filter(|s| s.contains("; code=")).count(), 2474);
 }
