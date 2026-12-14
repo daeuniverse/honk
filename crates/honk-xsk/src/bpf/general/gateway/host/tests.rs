@@ -1,15 +1,22 @@
-use super::super::fixtures::{assert_stream, fixture, routing};
+use super::super::fixtures::{assert_route_calls, assert_stream, fixture, map_fds, routing};
 use super::*;
 
 #[test]
 fn host_framing_and_dns_match_linux_slots() {
     use HostFraming::*;
     let routing = routing();
-    for (framing, enabled, expected) in [
-        (Ethernet, false, fixture!("host-ethernet")),
-        (BareIp, false, fixture!("host-bare")),
-        (RawIpProbe, false, fixture!("host-probe")),
-        (RawIpProbe, true, fixture!("host-probe-dns", arch)),
+    for (framing, pid, dns, reference) in [
+        (Ethernet, None, false, Some(fixture!("host-ethernet"))),
+        (BareIp, None, false, Some(fixture!("host-bare"))),
+        (RawIpProbe, None, false, Some(fixture!("host-probe"))),
+        (
+            RawIpProbe,
+            Some(789),
+            true,
+            Some(fixture!("host-probe-dns", arch)),
+        ),
+        (RawIpProbe, Some(789), false, None),
+        (RawIpProbe, None, true, None),
     ] {
         let host = HostOperands {
             hook: auxiliary::Ingress {
@@ -23,7 +30,7 @@ fn host_framing_and_dns_match_linux_slots() {
             binding: 0x1234567811112222,
             framing,
             bypass_mark: 128,
-            honk_pid: enabled.then_some(789),
+            honk_pid: pid,
             identity: 26,
             decision: 27,
             layout: &HostLayout {
@@ -67,17 +74,25 @@ fn host_framing_and_dns_match_linux_slots() {
                 scratch: 14,
                 mode_flags: 15,
             },
-            dns: enabled.then_some(DnsOperands {
+            dns: dns.then_some(DnsOperands {
                 facts: 18,
                 epochs: 20,
             }),
         };
-        let p = emit_host(&host, &routing, enabled).unwrap();
-        assert_stream(
-            &p,
-            expected,
-            &format!("Host framing={framing:?} vlan=n/a pid={:?}", host.honk_pid),
-        );
-        assert_eq!((p.dns_shadow, p.flags, p.ifindex), (enabled, 0, 0));
+        let p = emit_host(&host, &routing, dns).unwrap();
+        let case = format!("Host framing={framing:?} vlan=n/a pid={pid:?} dns={dns}");
+        if let Some(reference) = reference {
+            assert_stream(&p, reference, &case);
+        }
+        assert_eq!((p.dns_shadow, p.flags, p.ifindex), (dns, 0, 0), "{case}");
+        let self_check = p
+            .insns
+            .iter()
+            .filter(|i| (i.code, i.regs, i.imm) == (0x16, 0, 789))
+            .count();
+        assert_eq!(self_check, usize::from(pid.is_some()), "{case}");
+        let fds = map_fds(&p);
+        assert_eq!((fds.contains(&18), fds.contains(&20)), (dns, dns), "{case}");
+        assert_route_calls(&p, if dns { 2 } else { 1 });
     }
 }

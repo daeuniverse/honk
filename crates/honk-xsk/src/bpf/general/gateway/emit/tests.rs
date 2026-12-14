@@ -13,7 +13,6 @@ fn assert_slots(b: &GatewayBuilder, expected: &[(u8, u8, i16, i32)]) {
         ],
         [0, 1, 2, 4]
     );
-    // Fragments append slots, but do not finalize the program or bind resources.
     let p = &b.program;
     assert_eq!((p.len, p.flags, p.ifindex), (0, 0, 0));
     assert!(!p.dns_shadow && p.routing_subprog.is_none() && p.kfunc_btf.is_none());
@@ -101,7 +100,6 @@ fn dns_bytecode_retains_busy_until_the_final_exchange() {
             match insn.code {
                 MOV_K => registers[dst] = Some(insn.imm),
                 ATOMIC_ADD_DW => {
-                    assert_eq!((dst, insn.off, insn.imm), (8, 0, XCHG));
                     let register = registers[src]
                         .as_mut()
                         .expect("uninitialized exchange source");

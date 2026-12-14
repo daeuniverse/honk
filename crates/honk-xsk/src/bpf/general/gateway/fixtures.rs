@@ -33,6 +33,27 @@ pub(super) fn routing() -> [bpf_insn; 2] {
     })
 }
 
+pub(super) fn map_fds(program: &Program) -> std::collections::BTreeSet<i32> {
+    program
+        .insns
+        .iter()
+        .filter(|i| i.code == 0x18 && i.regs >> 4 == 1)
+        .map(|i| i.imm)
+        .collect()
+}
+
+pub(super) fn assert_route_calls(program: &Program, count: usize) {
+    let start = (program.insns.len() - routing().len()) as i64;
+    let targets: Vec<_> = program
+        .insns
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.code == 0x85 && i.regs == 0x10)
+        .map(|(pc, i)| pc as i64 + 1 + i64::from(i.imm))
+        .collect();
+    assert_eq!(targets, vec![start; count]);
+}
+
 // PCs belong to the frozen Linux streams, not the candidate. A changed emitter
 // must not be able to move the diagnostic boundary along with its first bad slot.
 pub(super) fn regions(name: &str) -> Vec<(usize, &'static str)> {

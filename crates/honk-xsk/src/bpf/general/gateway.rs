@@ -1717,13 +1717,14 @@ mod tests {
     #[test]
     fn conntrack_calls_keep_independent_module_offsets() {
         for (lookup_offset, release_offset) in [(0, 1), (1, 0)] {
-            let ct = ConntrackKfuncs {
+            let mut ct = ConntrackKfuncs {
                 lookup: 713,
                 release: 729,
                 lookup_offset,
                 release_offset,
                 btf: Some(std::fs::File::open("/dev/null").unwrap().into()),
             };
+            assert!(ct.has_call_authority());
             let mut b = GatewayBuilder::new();
             let [miss, error, original, reply] = b.targets();
             conntrack(
@@ -1745,6 +1746,11 @@ mod tests {
                 .map(|instruction| (instruction.imm, instruction.off))
                 .collect();
             assert_eq!(calls, [(713, lookup_offset), (729, release_offset)]);
+            ct.btf = None;
+            assert!(!ct.has_call_authority());
+            ct.lookup_offset = 0;
+            ct.release_offset = 0;
+            assert!(ct.has_call_authority());
         }
     }
 }

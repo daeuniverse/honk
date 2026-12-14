@@ -1,4 +1,4 @@
-use super::fixtures::{assert_stream, fixture, routing};
+use super::fixtures::{assert_route_calls, assert_stream, fixture, map_fds, routing};
 use super::*;
 
 // Numeric roles from the pre-extraction Linux fixtures. No descriptor is opened or borrowed here.
@@ -52,7 +52,7 @@ fn physical_xdp_matches_linux_boot_and_data_slots() {
         (true, false, false, fixture!("data")),
         (false, true, false, fixture!("boot-vlan")),
         (true, true, false, fixture!("data-vlan")),
-        // A WAN candidate can have no DNS maps and only one routing call.
+        // Without arbitration, shadow only changes load metadata.
         (true, false, true, fixture!("data")),
     ] {
         let gateway = GatewayOperands {
@@ -143,16 +143,35 @@ fn managed_dns_replay_targets_one_route_and_keeps_map_roles() {
         assert_stream(&p, expected, case);
         assert_eq!((p.flags, p.ifindex), (flags, 0));
         assert!(p.dns_shadow);
-        let route = p.routing_subprog.unwrap().insn_off as i64;
-        let calls: Vec<_> = p
-            .insns
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.code == 0x85 && i.regs == 0x10)
-            .map(|(pc, i)| pc as i64 + 1 + i64::from(i.imm))
-            .collect();
-        assert_eq!(calls, [route, route]);
+        assert_route_calls(&p, 2);
     }
+
+    // WAN shares arbitration but never gets the LAN facts. Static downshift
+    // retains that arbitration while native-pending rows still exist.
+    let wan = GatewayOperands {
+        dns: None,
+        ..gateway
+    };
+    let pending = GatewayOperands {
+        shadow: false,
+        ..wan
+    };
+    let shadow = emit_ingress(xdp(true, false), &wan, CT).unwrap();
+    let downshift = emit_ingress(xdp(true, false), &pending, CT).unwrap();
+    assert!(shadow.dns_shadow && !downshift.dns_shadow);
+    for program in [&shadow, &downshift] {
+        let fds = map_fds(program);
+        assert!(
+            fds.contains(&14) && fds.contains(&15),
+            "missing guards/control: {fds:?}"
+        );
+        assert!(
+            !fds.contains(&12) && !fds.contains(&13),
+            "unexpected DNS maps: {fds:?}"
+        );
+        assert_route_calls(program, 1);
+    }
+    assert_eq!(shadow.insns, downshift.insns);
 }
 
 #[test]

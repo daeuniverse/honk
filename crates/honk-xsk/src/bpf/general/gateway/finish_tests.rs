@@ -61,43 +61,40 @@ fn patches_calls_branches_and_routing_suffix() {
             let program = b.finish(&routing, shadow).unwrap();
 
             // Both calls target the same route; the conditional skips to the wrapper EXIT.
-            let (start, call_imm, jump_off) = if two_calls { (5, 4, 2) } else { (4, 3, 1) };
-            let mut expected = vec![
-                Insn::new(CALL, 0, 1, 0, call_imm),
-                Insn::new(JEQ_K, 0, 0, jump_off, 7),
-                Insn::new(MOV_K, 0, 0, 0, 9),
-            ];
-            if two_calls {
-                expected.push(Insn::new(CALL, 0, 1, 0, 1));
-            }
-            expected.extend([
-                Insn::new(EXIT, 0, 0, 0, 0),
-                Insn::new(LD_MAP, 3, 0, 0, 0x89ab_cdef_u32 as i32),
-                Insn::new(0, 0, 0, 0, 0x1234_5678),
-                Insn::new(MOV_X, 0, 3, 0, 0),
-                Insn::new(JA, 0, 0, 1, 0),
-                Insn::new(CALL, 0, 0, 0, 1),
-                Insn::new(EXIT, 0, 0, 0, 0),
-            ]);
-            assert_eq!(program.len, expected.len());
-            assert_eq!(program.insns.len(), expected.len());
-            for (pc, (actual, want)) in program.insns.iter().zip(expected).enumerate() {
+            let start = if two_calls { 5 } else { 4 };
+            let (wrapper, suffix) = program.insns.split_at(start);
+            assert_eq!(program.len, start + routing.len());
+            assert_eq!(suffix.len(), routing.len());
+            for (slot, raw) in suffix.iter().zip(routing) {
+                let (lo, hi) = (slot.regs & 15, slot.regs >> 4);
+                let (dst, src) = if cfg!(target_endian = "little") {
+                    (lo, hi)
+                } else {
+                    (hi, lo)
+                };
                 assert_eq!(
-                    *actual, want,
-                    "PC {pc}, two_calls={two_calls}, shadow={shadow}"
+                    (slot.code, dst, src, slot.off, slot.imm),
+                    (raw.code, raw.dst_reg(), raw.src_reg(), raw.off, raw.imm)
                 );
             }
+            assert_eq!(wrapper[0], Insn::new(CALL, 0, 1, 0, start as i32 - 1));
+            assert_eq!(wrapper[1], Insn::new(JEQ_K, 0, 0, start as i16 - 3, 7));
+            assert_eq!(wrapper[2], Insn::new(MOV_K, 0, 0, 0, 9));
+            if two_calls {
+                assert_eq!(wrapper[3], Insn::new(CALL, 0, 1, 0, 1));
+            }
+            assert_eq!(wrapper[start - 1], Insn::new(EXIT, 0, 0, 0, 0));
             assert_eq!((program.flags, program.ifindex), (17, 23));
             assert_eq!(program.dns_shadow, shadow);
             assert!(program.kfunc_btf.is_none());
             let route = program.routing_subprog.unwrap();
             assert_eq!(
                 (route.insn_off, route.input_size, route.output_size),
-                (start, 128, 376)
+                (start as u32, 128, 376)
             );
             assert_eq!(
                 route.func_info().map(|f| (f.insn_off, f.type_id)),
-                [(0, 12), (start, 14)]
+                [(0, 12), (start as u32, 14)]
             );
         }
     }
