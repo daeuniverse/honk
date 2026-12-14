@@ -1,4 +1,4 @@
-use super::encoding::{TCP_CLOSE, TCP_TIME_WAIT};
+use super::encoding::{HostLayout, TCP_CLOSE, TCP_TIME_WAIT};
 use super::{bpf, bpf_fd, invalid_data, object_info};
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use std::io::{self, Read as _};
@@ -158,19 +158,9 @@ pub struct ConntrackKfuncs {
 
 /// Running-kernel fields used for the association attached to this outgoing skb.
 pub struct HostConntrack {
-    pub(super) cast: i32,
-    pub(super) sk: i16,
-    pub(super) nfct: i16,
-    pub(super) zone: Option<i16>,
-    skb_shared_info_size: usize,
-    pub(super) skb_truesize: i16,
-    pub(super) skb_end: i16,
+    pub(super) layout: HostLayout,
     pub(super) lookup: SkbConntrackKfuncs,
-    pub(super) disconnects: i32,
-    pub(super) kernel_socket: (i32, i32),
-    pub(super) mac_header: i16,
-    pub(super) network_header: i16,
-    pub(super) encapsulation: (i16, i32),
+    skb_shared_info_size: usize,
 }
 
 impl HostConntrack {
@@ -230,26 +220,28 @@ impl HostConntrack {
         }
         let cast = types.named("bpf_cast_to_kern_ctx", 12)?.0;
         Ok(Self {
-            cast: i32::try_from(cast).map_err(|_| invalid_data("BTF function ID overflow"))?,
-            nfct: i16::try_from(types.field(skb, "_nfct", 8)?)
-                .map_err(|_| invalid_data("skb CT offset overflow"))?,
-            mac_header: i16::try_from(types.field(skb, "mac_header", 2)?)
-                .map_err(|_| invalid_data("skb MAC offset overflow"))?,
-            network_header: i16::try_from(types.field(skb, "network_header", 2)?)
-                .map_err(|_| invalid_data("skb network offset overflow"))?,
-            encapsulation: (encap, mask),
-            sk: i16::try_from(types.field(skb, "sk", 8)?)
-                .map_err(|_| invalid_data("skb socket offset overflow"))?,
             lookup,
-            zone: types.ct_zone_offset(ct)?,
             skb_shared_info_size,
-            skb_truesize: i16::try_from(types.field(skb, "truesize", 4)?)
-                .map_err(|_| invalid_data("skb truesize offset overflow"))?,
-            skb_end: i16::try_from(types.field(skb, "end", 4)?)
-                .map_err(|_| invalid_data("skb end offset overflow"))?,
-            disconnects: i32::try_from(types.field(sock, "sk_disconnects", 4)?)
-                .map_err(|_| invalid_data("TCP disconnect offset overflow"))?,
-            kernel_socket: types.bit(sock, "sk_kern_sock")?,
+            layout: HostLayout {
+                cast: i32::try_from(cast).map_err(|_| invalid_data("BTF function ID overflow"))?,
+                nfct: i16::try_from(types.field(skb, "_nfct", 8)?)
+                    .map_err(|_| invalid_data("skb CT offset overflow"))?,
+                mac_header: i16::try_from(types.field(skb, "mac_header", 2)?)
+                    .map_err(|_| invalid_data("skb MAC offset overflow"))?,
+                network_header: i16::try_from(types.field(skb, "network_header", 2)?)
+                    .map_err(|_| invalid_data("skb network offset overflow"))?,
+                encapsulation: (encap, mask),
+                sk: i16::try_from(types.field(skb, "sk", 8)?)
+                    .map_err(|_| invalid_data("skb socket offset overflow"))?,
+                zone: types.ct_zone_offset(ct)?,
+                skb_truesize: i16::try_from(types.field(skb, "truesize", 4)?)
+                    .map_err(|_| invalid_data("skb truesize offset overflow"))?,
+                skb_end: i16::try_from(types.field(skb, "end", 4)?)
+                    .map_err(|_| invalid_data("skb end offset overflow"))?,
+                disconnects: i32::try_from(types.field(sock, "sk_disconnects", 4)?)
+                    .map_err(|_| invalid_data("TCP disconnect offset overflow"))?,
+                kernel_socket: types.bit(sock, "sk_kern_sock")?,
+            },
         })
     }
 }
@@ -276,6 +268,14 @@ impl SkbConntrackKfuncs {
 }
 
 impl ConntrackKfuncs {
+    pub(super) fn has_call_authority(&self) -> bool {
+        self.lookup != 0
+            && self.release != 0
+            && [self.lookup_offset, self.release_offset]
+                .into_iter()
+                .all(|i| i == 0 || (i == 1 && self.btf.is_some()))
+    }
+
     /// Resolve the running kernel's XDP conntrack lookup and release ABI.
     pub fn read() -> io::Result<Self> {
         Self::read_lookup(Bounds::read()?, "bpf_xdp_ct_lookup", "xdp_md")

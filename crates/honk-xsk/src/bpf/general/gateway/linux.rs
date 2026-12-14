@@ -37,6 +37,15 @@ impl From<&crate::GatewayDnsMaps> for DnsOperands {
     }
 }
 
+impl From<&crate::GatewayArbitration> for GuardOperands {
+    fn from(arb: &crate::GatewayArbitration) -> Self {
+        Self {
+            guards: arb.guards.as_raw_fd(),
+            control: arb.control.as_raw_fd(),
+        }
+    }
+}
+
 impl From<&ConntrackKfuncs> for CtCalls {
     fn from(ct: &ConntrackKfuncs) -> Self {
         Self {
@@ -107,22 +116,14 @@ pub(in crate::bpf::general) fn build_auxiliary(
 fn build_ingress(
     ingress: Ingress<'_>,
     gateway: &GatewayLoad<'_>,
-    conntrack_kfuncs: &ConntrackKfuncs,
+    ct: &ConntrackKfuncs,
 ) -> io::Result<Program> {
-    if conntrack_kfuncs.lookup == 0
-        || conntrack_kfuncs.release == 0
-        || [
-            conntrack_kfuncs.lookup_offset,
-            conntrack_kfuncs.release_offset,
-        ]
-        .iter()
-        .any(|offset| !matches!(*offset, 0 | 1) || (*offset == 1 && conntrack_kfuncs.btf.is_none()))
-    {
+    if !ct.has_call_authority() {
         return Err(invalid_data("invalid gateway capture or kfunc authority"));
     }
     let gateway_ct = GatewayCt {
-        funcs: conntrack_kfuncs.into(),
-        tcp_state: conntrack_kfuncs.tcp_state_offset()?,
+        funcs: ct.into(),
+        tcp_state: ct.tcp_state_offset()?,
     };
     let maps = MapOperands::from(gateway.maps);
     let inputs = GatewayOperands {
@@ -130,10 +131,7 @@ fn build_ingress(
         routing: gateway.routing,
         shadow: gateway.shadow_candidate(),
         dns: gateway.dns.map(DnsOperands::from),
-        arbitration: gateway.arbitration.map(|arb| GuardOperands {
-            guards: arb.guards.as_raw_fd(),
-            control: arb.control.as_raw_fd(),
-        }),
+        arbitration: gateway.arbitration.map(GuardOperands::from),
     };
     emit_ingress(ingress, &inputs, gateway_ct).map_err(|e| e.into_load_error(inputs.shadow))
 }

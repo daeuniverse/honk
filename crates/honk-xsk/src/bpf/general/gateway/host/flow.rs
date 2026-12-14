@@ -10,18 +10,12 @@ pub(super) fn remove(b: &mut GatewayBuilder, fd: RawFd) {
 }
 
 // TUPLE is dead between the connection lookup and DNS classification.
-fn require_origin_gate(
-    b: &mut GatewayBuilder,
-    bindings: RawFd,
-    devices: RawFd,
-    realm: u32,
-    conflict: Target,
-) {
+fn require_origin_gate(b: &mut GatewayBuilder, host: &HostOperands<'_>, conflict: Target) {
     b.word(TUPLE + 4, 0);
     let local = b.target();
     b.load(LDX_W, 0, 10, TUPLE);
-    b.jump(JEQ32_K, 0, 0, realm as i32, local);
-    b.lookup(devices, TUPLE);
+    b.jump(JEQ32_K, 0, 0, host.hook.realm as i32, local);
+    b.lookup(host.tables.devices, TUPLE);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.mov(6, 0);
     for slot in [OUTER_SLOT, INNER_SLOT] {
@@ -34,7 +28,7 @@ fn require_origin_gate(
         b.jump(JEQ_K, 1, 0, 0, conflict);
     }
     b.bind(local);
-    b.lookup(bindings, TUPLE);
+    b.lookup(host.tables.bindings, TUPLE);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.mov(1, 0);
     b.word(INDEX, 0);
@@ -45,14 +39,7 @@ fn require_origin_gate(
     b.jump(JNE_K, 1, 0, 1, conflict);
 }
 
-fn socket_decision(
-    b: &mut GatewayBuilder,
-    host: &HostOperands<'_>,
-    bindings: RawFd,
-    devices: RawFd,
-    realm: u32,
-    conflict: Target,
-) {
+fn socket_decision(b: &mut GatewayBuilder, host: &HostOperands<'_>, conflict: Target) {
     let done = b.target();
     b.emit(ST_DW, 10, 0, DECISION, 0);
     b.emit(ST_DW, 10, 0, COOKIE, 0);
@@ -69,8 +56,8 @@ fn socket_decision(
     // __sk_buff.sk has socket-common type for storage. For a kernel struct member read
     // take the same skb's native sock pointer, while the fullsock proof is still live.
     b.mov(1, 9);
-    b.emit(CALL, 0, 2, 0, host.ct.cast);
-    b.load(LDX_DW, 3, 0, host.ct.sk);
+    b.emit(CALL, 0, 2, 0, host.layout.cast);
+    b.load(LDX_DW, 3, 0, host.layout.sk);
     b.jump(JEQ_K, 3, 0, 0, conflict);
     // Linux uses a kernel-created SOCK_RAW/IPPROTO_TCP for orphan control replies.
     // A userspace raw socket has no TCP connection incarnation.
@@ -80,18 +67,18 @@ fn socket_decision(
     b.load(LDX_W, 1, 7, 8); // bpf_sock.type
     b.jump(JEQ_K, 1, 0, uapi::SOCK_STREAM, stream);
     b.jump(JNE_K, 1, 0, uapi::SOCK_RAW, conflict);
-    b.add(3, host.ct.kernel_socket.0);
+    b.add(3, host.layout.kernel_socket.0);
     b.address(1, INDEX);
     b.imm(2, 1);
     b.helper(bpf_func_id::BPF_FUNC_probe_read_kernel as i32);
     b.jump(JNE_K, 0, 0, 0, conflict);
     b.load(LDX_B, 0, 10, INDEX);
-    b.emit(AND_K, 0, 0, 0, host.ct.kernel_socket.1);
+    b.emit(AND_K, 0, 0, 0, host.layout.kernel_socket.1);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.emit(ST_DW, 10, 0, COOKIE, 0);
     b.goto(done);
     b.bind(stream);
-    b.add(3, host.ct.disconnects);
+    b.add(3, host.layout.disconnects);
     b.address(1, DISCONNECTS);
     b.imm(2, 4);
     b.helper(bpf_func_id::BPF_FUNC_probe_read_kernel as i32);
@@ -150,7 +137,7 @@ fn socket_decision(
     b.jump(JNE_K, 0, 0, HOST_SK_DIRECT as i32, conflict);
     b.load(LDX_DW, 0, 7, offset_of!(HostSkDecision, binding) as i16);
     b.store(STX_DW, 10, TUPLE + 8, 0);
-    require_origin_gate(b, bindings, devices, realm, conflict);
+    require_origin_gate(b, host, conflict);
     b.goto(authorized);
     b.bind(local);
     b.constant(0, host.binding);
@@ -225,22 +212,14 @@ fn retire_reconnected_direct(b: &mut GatewayBuilder, binding: u64, slots: RawFd,
 pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Target, drop: Target) {
     let hook = host.hook;
     let realm = hook.realm;
-    let HostTables {
-        meta,
-        hold,
-        slots,
-        bindings,
-        devices,
-        realms,
-    } = host.tables;
-    let guards = host.arbitration.guards;
+    let tables = &host.tables;
     let [conflict, failure, unlock, held, inserted, new_flow] = b.targets();
     let [native, endpoint, publish, store_hold, guard, cached] = b.targets();
     let [missed, full, record, tcp_owner, tcp_store, tcp_failed] = b.targets();
     b.word(KEY, 0);
     b.word(INDEX, 1);
     for _ in 0..2 {
-        b.update(guards, KEY, INDEX, 1);
+        b.update(host.arbitration.guards, KEY, INDEX, 1);
         b.jump(JEQ_K, 0, 0, 0, guard);
         b.jump(JNE32_K, 0, 0, -uapi::EEXIST, missed);
     }
@@ -252,16 +231,16 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.bind(guard);
     b.word(GUARDED, 1);
     b.word(KEY, realm as i32);
-    socket_decision(b, host, bindings, devices, realm, conflict);
+    socket_decision(b, host, conflict);
     b.emit(ST_DW, 10, 0, TCP_SLOT, 0);
     b.word(TCP_SLOT_REALM, 0);
     let scan_hold = b.target();
     b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JNE_K, 0, 0, 6, scan_hold);
-    for &candidate in realms {
+    for &candidate in tables.realms {
         let absent = b.target();
         b.word(KEY, candidate as i32);
-        b.lookup(slots, KEY);
+        b.lookup(tables.slots, KEY);
         b.jump(JEQ_K, 0, 0, 0, absent);
         b.load(LDX_W, 1, 10, TCP_SLOT_REALM);
         b.jump(JNE_K, 1, 0, 0, conflict);
@@ -270,13 +249,13 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
         b.bind(absent);
     }
     b.bind(scan_hold);
-    for other in realms.iter().copied().filter(|other| *other != realm) {
+    for &other in tables.realms.iter().filter(|&&id| id != realm) {
         b.word(KEY, other as i32);
-        b.lookup(hold, KEY);
+        b.lookup(tables.hold, KEY);
         b.jump(JNE_K, 0, 0, 0, held);
     }
     b.word(KEY, realm as i32);
-    b.lookup(hold, KEY);
+    b.lookup(tables.hold, KEY);
     b.jump(JNE_K, 0, 0, 0, held);
     b.load(LDX_W, 0, 10, TCP_SLOT_REALM);
     let vacant = b.target();
@@ -288,7 +267,7 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.jump(JNE_K, 1, 0, 0, tcp_owner);
     b.load(LDX_DW, 0, 10, TCP_SLOT);
     b.jump(JEQ_K, 0, 0, 0, conflict);
-    retire_reconnected_direct(b, host.binding, slots, conflict);
+    retire_reconnected_direct(b, host.binding, tables.slots, conflict);
     b.goto(new_flow);
     b.bind(vacant);
     b.load(LDX_W, 0, 10, MATCHED);
@@ -397,10 +376,10 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.store(STX_DW, 10, TUPLE, 1);
     b.helper(5);
     b.store(STX_DW, 10, TUPLE + 8, 0);
-    b.update(slots, KEY, TUPLE, 1);
+    b.update(tables.slots, KEY, TUPLE, 1);
     b.jump(JEQ_K, 0, 0, 0, record);
     b.jump(JNE32_K, 0, 0, -uapi::EEXIST, tcp_failed);
-    b.lookup(slots, KEY);
+    b.lookup(tables.slots, KEY);
     b.jump(JEQ_K, 0, 0, 0, tcp_failed);
     b.store(STX_DW, 10, TCP_SLOT, 0);
     b.copy(10, TCP_SLOT_REALM, 10, KEY, 4);
@@ -414,11 +393,11 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.store(STX_DW, 10, TUPLE + 16, 1);
     b.constant(1, host.binding);
     b.store(STX_DW, 10, TUPLE + 24, 1);
-    b.update(hold, KEY, TUPLE, 1);
+    b.update(tables.hold, KEY, TUPLE, 1);
     b.jump(JEQ_K, 0, 0, 0, inserted);
     b.jump(JEQ32_K, 0, 0, -uapi::E2BIG, full);
     b.jump(JNE32_K, 0, 0, -uapi::EEXIST, failure);
-    b.lookup(hold, KEY);
+    b.lookup(tables.hold, KEY);
     b.jump(JNE_K, 0, 0, 0, held);
     b.goto(failure);
     b.bind(full);
@@ -441,10 +420,10 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.store(STX_DW, 10, HOST_META, 1);
     b.constant(1, host.binding);
     b.store(STX_DW, 10, HOST_META + 8, 1);
-    b.update(meta, KEY, HOST_META, 1);
+    b.update(tables.meta, KEY, HOST_META, 1);
     b.jump(JEQ_K, 0, 0, 0, record);
     // A stale sidecar must never authorize this new stamp. No reader can enter until unlock.
-    remove(b, hold);
+    remove(b, tables.hold);
     b.word(VERDICT, VERDICT_DROP);
     b.reason(GatewayReason::HostMetaInsertFailed, unlock);
     b.bind(record);
@@ -514,7 +493,7 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.load(LDX_DW, 1, 8, offset_of!(HostFlowOwner, binding) as i16);
     b.constant(2, host.binding);
     b.jump(JNE_X, 1, 2, 0, conflict);
-    b.lookup(meta, KEY);
+    b.lookup(tables.meta, KEY);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.load(LDX_DW, 1, 0, 0);
     b.jump(JNE_X, 1, 6, 0, conflict);
@@ -567,7 +546,7 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.bind(foreign);
     b.copy(10, TUPLE, 10, KEY, 4);
     b.store(STX_DW, 10, TUPLE + 8, 7);
-    require_origin_gate(b, bindings, devices, realm, conflict);
+    require_origin_gate(b, host, conflict);
     b.word(VERDICT, VERDICT_PASS);
     b.word(REASON, GatewayReason::PassD1 as i32);
     b.bind(refresh);
@@ -620,7 +599,7 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.bind(authorized);
     b.copy(10, TUPLE, 10, KEY, 4);
     b.store(STX_DW, 10, TUPLE + 8, 7);
-    require_origin_gate(b, bindings, devices, realm, conflict);
+    require_origin_gate(b, host, conflict);
     b.word(VERDICT, VERDICT_PASS);
     b.word(REASON, GatewayReason::PassD1 as i32);
     b.mov(0, 8);

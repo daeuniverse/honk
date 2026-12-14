@@ -74,6 +74,21 @@ pub(super) const TCP_CLOSE: i32 = 8;
 pub(super) const OUTER_SLOT: i32 = 0;
 pub(super) const INNER_SLOT: i32 = 1;
 
+// Resolved BTF fields are shared by the Host gateway and its TCX delay filter.
+pub(super) struct HostLayout {
+    pub(super) cast: i32,
+    pub(super) sk: i16,
+    pub(super) nfct: i16,
+    pub(super) zone: Option<i16>,
+    pub(super) skb_truesize: i16,
+    pub(super) skb_end: i16,
+    pub(super) disconnects: i32,
+    pub(super) kernel_socket: (i32, i32),
+    pub(super) mac_header: i16,
+    pub(super) network_header: i16,
+    pub(super) encapsulation: (i16, i32),
+}
+
 pub(super) struct Program {
     #[cfg(test)]
     pub(super) regions: Vec<(usize, &'static str)>,

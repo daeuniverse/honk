@@ -761,13 +761,13 @@ fn host_delay_filter(
     b.emit(Insn::new(LDX_W, 0, 6, 0, 0));
     b.jump(Insn::new(JGT_K, 0, 0, 0, 65536), Label::Malformed);
     b.emit(Insn::new(MOV_X, 1, 6, 0, 0));
-    b.emit(Insn::new(CALL, 0, 2, 0, ct.cast)); // typed sk_buff, validated kernel offsets
-    b.emit(Insn::new(LDX_W, 1, 0, ct.skb_end, 0));
+    b.emit(Insn::new(CALL, 0, 2, 0, ct.layout.cast)); // typed sk_buff, validated kernel offsets
+    b.emit(Insn::new(LDX_W, 1, 0, ct.layout.skb_end, 0));
     b.jump(
         Insn::new(JGT_K, 1, 0, 0, ct.skb_end_limit()?),
         Label::Malformed,
     );
-    b.emit(Insn::new(LDX_W, 1, 0, ct.skb_truesize, 0));
+    b.emit(Insn::new(LDX_W, 1, 0, ct.layout.skb_truesize, 0));
     b.jump(
         Insn::new(JGT_K, 1, 0, 0, HOST_SKB_CHARGE_MAX as i32),
         Label::Malformed,

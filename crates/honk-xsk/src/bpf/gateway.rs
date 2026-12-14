@@ -64,13 +64,7 @@ impl GatewayLoad<'_> {
         let conntrack = self
             .conntrack
             .ok_or_else(|| invalid_data("physical gateway requires XDP conntrack"))?;
-        if conntrack.lookup == 0
-            || conntrack.release == 0
-            || ![0, 1].contains(&conntrack.lookup_offset)
-            || ![0, 1].contains(&conntrack.release_offset)
-            || (conntrack.btf.is_none()
-                && (conntrack.lookup_offset != 0 || conntrack.release_offset != 0))
-        {
+        if !conntrack.has_call_authority() {
             return Err(invalid_data("invalid gateway conntrack FD-array authority"));
         }
         retained.reserve(10);

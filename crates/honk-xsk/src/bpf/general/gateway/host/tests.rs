@@ -26,25 +26,25 @@ fn host_framing_and_dns_match_linux_slots() {
             honk_pid: enabled.then_some(789),
             identity: 26,
             decision: 27,
-            ct: HostCt {
+            layout: &HostLayout {
                 cast: 719,
                 sk: 24,
                 nfct: 96,
                 zone: Some(20),
                 skb_truesize: 224,
                 skb_end: 192,
-                end_limit: 126976,
-                lookup: CtCalls {
-                    lookup: 713,
-                    release: 729,
-                    lookup_offset: 0,
-                    release_offset: 0,
-                },
                 disconnects: 132,
                 kernel_socket: (72, 8),
                 mac_header: 180,
                 network_header: 178,
                 encapsulation: (129, 4),
+            },
+            end_limit: 126976,
+            lookup: CtCalls {
+                lookup: 713,
+                release: 729,
+                lookup_offset: 0,
+                release_offset: 0,
             },
             tables: HostTables {
                 meta: 6,

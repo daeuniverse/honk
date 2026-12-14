@@ -51,11 +51,11 @@ const OR_X: u8 = 0x4f;
 
 const _: () = assert!(size_of::<HostFlowMeta>() == 88 && size_of::<HostSkIdentity>() == 56);
 
-fn attached_reply(b: &mut GatewayBuilder, ct: &HostCt, reply: Target, bad: Target) {
+fn attached_reply(b: &mut GatewayBuilder, host: &HostOperands<'_>, reply: Target, bad: Target) {
     let [done, tracked_reply] = b.targets();
     b.mov(1, 9);
-    b.emit(CALL, 0, 2, 0, ct.cast);
-    b.load(LDX_DW, 3, 0, ct.nfct);
+    b.emit(CALL, 0, 2, 0, host.layout.cast);
+    b.load(LDX_DW, 3, 0, host.layout.nfct);
     b.mov(1, 3);
     b.emit(AND_K, 1, 0, 0, 7);
     b.jump(JEQ_K, 1, 0, 3, tracked_reply); // IP_CT_ESTABLISHED_REPLY
@@ -68,12 +68,12 @@ fn attached_reply(b: &mut GatewayBuilder, ct: &HostCt, reply: Target, bad: Targe
     b.mov(6, 3);
     for reverse in [false, true] {
         let [missing, release, retry] = b.targets();
-        lookup_conntrack(b, ct.lookup, reverse);
+        lookup_conntrack(b, host.lookup, reverse);
         b.jump(JEQ_K, 0, 0, 0, missing);
         b.mov(1, 0);
         b.imm(7, 1);
         b.jump(JNE_X, 1, 6, 0, release);
-        if let Some(zone) = ct.zone {
+        if let Some(zone) = host.layout.zone {
             b.load(LDX_H, 7, 1, zone);
         } else {
             b.imm(7, 0);
@@ -83,8 +83,8 @@ fn attached_reply(b: &mut GatewayBuilder, ct: &HostCt, reply: Target, bad: Targe
             CALL,
             0,
             2,
-            ct.lookup.release_offset,
-            ct.lookup.release as i32,
+            host.lookup.release_offset,
+            host.lookup.release as i32,
         );
         b.jump(JEQ_K, 7, 0, 0, reply);
         b.goto(retry);
@@ -276,7 +276,6 @@ pub(super) fn check_record_length(b: &mut GatewayBuilder, framing: HostFraming, 
     );
 }
 
-#[derive(Clone, Copy)]
 struct HostTables<'a> {
     meta: RawFd,
     hold: RawFd,
@@ -284,22 +283,6 @@ struct HostTables<'a> {
     bindings: RawFd,
     devices: RawFd,
     realms: &'a [u32],
-}
-
-struct HostCt {
-    cast: i32,
-    sk: i16,
-    nfct: i16,
-    zone: Option<i16>,
-    skb_truesize: i16,
-    skb_end: i16,
-    end_limit: i32,
-    lookup: CtCalls,
-    disconnects: i32,
-    kernel_socket: (i32, i32),
-    mac_header: i16,
-    network_header: i16,
-    encapsulation: (i16, i32),
 }
 
 struct HostOperands<'a> {
@@ -311,7 +294,9 @@ struct HostOperands<'a> {
     honk_pid: Option<u32>,
     identity: RawFd,
     decision: RawFd,
-    ct: HostCt,
+    layout: &'a HostLayout,
+    lookup: CtCalls,
+    end_limit: i32,
     tables: HostTables<'a>,
     arbitration: GuardOperands,
     maps: MapOperands,
@@ -344,13 +329,13 @@ fn emit_host(
     // __dev_queue_xmit resets the MAC header to data. Redirect to IFF_TUN strips
     // skb_network_offset, which must agree with the frame actually being parsed.
     b.mov(1, 9);
-    b.emit(CALL, 0, 2, 0, host.ct.cast);
-    b.load(LDX_B, 1, 0, host.ct.encapsulation.0);
-    b.jump(JSET_K, 1, 0, host.ct.encapsulation.1, next);
+    b.emit(CALL, 0, 2, 0, host.layout.cast);
+    b.load(LDX_B, 1, 0, host.layout.encapsulation.0);
+    b.jump(JSET_K, 1, 0, host.layout.encapsulation.1, next);
     frame_header(
         &mut b,
         host.framing,
-        (host.ct.mac_header, host.ct.network_header),
+        (host.layout.mac_header, host.layout.network_header),
         hook,
         next,
         stale,
@@ -386,7 +371,7 @@ fn emit_host(
     #[cfg(test)]
     b.mark("host.identity");
     identify_socket(&mut b, host, pass);
-    attached_reply(&mut b, &host.ct, reply, bad);
+    attached_reply(&mut b, host, reply, bad);
     #[cfg(test)]
     b.mark("host.ownership");
     flow::emit(&mut b, host, finish, drop);
@@ -440,8 +425,8 @@ fn emit_host(
     b.jump(JNE_K, 0, 0, VERDICT_ENDPOINT, within_capacity);
     check_record_length(&mut b, host.framing, queue_capacity);
     b.mov(1, 9);
-    b.emit(CALL, 0, 2, 0, host.ct.cast);
-    b.load(LDX_W, 1, 0, host.ct.skb_truesize);
+    b.emit(CALL, 0, 2, 0, host.layout.cast);
+    b.load(LDX_W, 1, 0, host.layout.skb_truesize);
     b.jump(
         JGT_K,
         1,
@@ -449,8 +434,8 @@ fn emit_host(
         honk_ebpf_common::xdp_gateway::HOST_SKB_CHARGE_MAX as i32,
         queue_capacity,
     );
-    b.load(LDX_W, 1, 0, host.ct.skb_end);
-    b.jump(JGT_K, 1, 0, host.ct.end_limit, queue_capacity);
+    b.load(LDX_W, 1, 0, host.layout.skb_end);
+    b.jump(JGT_K, 1, 0, host.end_limit, queue_capacity);
     b.bind(within_capacity);
     auxiliary::check_endpoint_gso(&mut b, bad);
     let completed = b.target();
