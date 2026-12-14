@@ -28,6 +28,8 @@ WG_PEER_ALLOWED_IPS = '10.79.0.1/32,fd00:79::1/128,198.51.100.0/24,fd00:2::/64'
 WG_PEER_ENDPOINT = '10.78.0.1:51820'
 TARGETS = ((dns.TARGET4, dns.TARGET6), (dns.EXPIRING, 'fd00:2::4'))
 STATIC, NEXT_STATIC = dns.STATIC, '198.51.100.8'
+# The held flow must miss both static policies and the DNS facts that survive rebind.
+HELD_UDP_TARGET = '198.51.100.10'
 ROLLBACK = 'xdp::tests::driven_kernel::gateway::kernel_gateway_auxiliary_mixed_rollback'
 SOCKET_TIMEOUT = 8
 UDP_SEGMENT, UDP_SEGMENT_SIZE, UDP_SEGMENTS = 103, 1181, 24
@@ -123,7 +125,7 @@ def topology(owned, workers):
             ip('server', 'route', 'add', f'{address}/{plen}', 'via', UPLINK[lane], 'dev', 'su')
         targets = [pair[lane] for pair in TARGETS]
         if lane == 0:
-            targets.extend((STATIC, NEXT_STATIC, dns.DNS[0]))
+            targets.extend((STATIC, NEXT_STATIC, HELD_UDP_TARGET, dns.DNS[0]))
         for address in targets:
             ip('client', 'route', 'add', f'{address}/{plen}', 'dev', 'c0')
             ip('client', 'neigh', 'add', address, 'lladdr', '02:00:00:00:00:10', 'nud', 'permanent', 'dev', 'c0')
@@ -1033,7 +1035,7 @@ def late_reply(server, peer, target, *, payload=None):
 
 
 def held_udp(owned, hold, current):
-    server = socket_at(owned, 'server', (TARGETS[0][0], 0), socket.SOCK_DGRAM)
+    server = socket_at(owned, 'server', (HELD_UDP_TARGET, 0), socket.SOCK_DGRAM)
     client = socket_at(owned, 'wgpeer', (WG[0], 0), socket.SOCK_DGRAM)
     origin, target = client.getsockname(), server.getsockname()
     client.connect(target)
