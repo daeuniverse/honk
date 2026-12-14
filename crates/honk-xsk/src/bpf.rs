@@ -15,6 +15,7 @@ use crate::{Capture, Protocol};
 mod attachment;
 mod ct;
 mod encoding;
+mod routing;
 pub use attachment::{Attachment, OwnedXdpLink};
 use encoding::*;
 pub mod gateway;
@@ -64,7 +65,6 @@ const BPF_MAP_DELETE_ELEM: u32 = 3;
 const BPF_PROG_LOAD: u32 = 5;
 const BPF_OBJ_GET_INFO_BY_FD: u32 = 15;
 const BPF_BTF_LOAD: u32 = 18;
-const MAX_INSNS: usize = 1_000_000;
 const BPF_LINK_CREATE: u32 = 28;
 const BPF_LINK_UPDATE: u32 = 29;
 const BPF_PROG_TYPE_XDP: u32 = 6;
@@ -958,7 +958,6 @@ const JNE_K: u8 = 0x55;
 const JNE_X: u8 = 0x5d;
 const JNE32_K: u8 = 0x56;
 const JLT_K: u8 = 0xa5;
-const EXIT: u8 = 0x95;
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -1265,7 +1264,7 @@ mod tests {
                 if retain {
                     gateway::retain_routing(v).map(drop)
                 } else {
-                    gateway::validate_routing(v)
+                    routing::validate_routing(v).map_err(invalid_data)
                 }
             };
             validate(&good).unwrap();
@@ -1288,7 +1287,7 @@ mod tests {
             assert!(validate(&[i(CALL, 0, 1, 1), i(EXIT, 0, 0, 0)]).is_err());
         }
         let scalar = [i(LD_MAP, 0, 0, 0), i(0, 0, 0, 42), i(EXIT, 0, 0, 0)];
-        gateway::validate_routing(&scalar).unwrap();
+        routing::validate_routing(&scalar).unwrap();
         assert!(gateway::retain_routing(&scalar).is_err());
     }
 

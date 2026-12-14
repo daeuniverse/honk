@@ -96,44 +96,8 @@ impl GatewayLoad<'_> {
     }
 }
 
-pub(super) fn validate_routing(routing: &[bpf_insn]) -> io::Result<()> {
-    if routing.is_empty() || routing.len() > MAX_INSNS {
-        return Err(invalid_data("invalid gateway routing instruction count"));
-    }
-    let mut at = 0;
-    while let Some(i) = routing.get(at) {
-        if i.dst_reg() > 10 || i.src_reg() > 10 {
-            return Err(invalid_data("invalid gateway routing register"));
-        }
-        if i.code == LD_MAP {
-            if routing.get(at + 1).is_none_or(|high| high.code != 0)
-                || i.src_reg() > 2
-                || (i.src_reg() != 0 && i.imm < 0)
-            {
-                return Err(invalid_data("invalid gateway routing immediate"));
-            }
-            at += 1;
-        } else if i.code == CALL {
-            if i.src_reg() != 0 || i.off != 0 || i.imm != 1 {
-                return Err(invalid_data(
-                    "gateway routing may only call map lookup helpers",
-                ));
-            }
-        } else if matches!(i.code & 7, 5 | 6) && i.code != EXIT {
-            let target = (at + 1)
-                .checked_add_signed(isize::from(i.off))
-                .and_then(|t| routing.get(t));
-            if target.is_none_or(|i| i.code == 0) {
-                return Err(invalid_data("invalid gateway branch target"));
-            }
-        }
-        at += 1;
-    }
-    Ok(())
-}
-
 pub(super) fn retain_routing(routing: &[bpf_insn]) -> io::Result<Vec<OwnedFd>> {
-    validate_routing(routing)?;
+    super::routing::validate_routing(routing).map_err(invalid_data)?;
     let mut retained = Vec::new();
     let mut map_fds = Vec::new();
     for pair in routing.windows(2).filter(|p| p[0].code == LD_MAP) {

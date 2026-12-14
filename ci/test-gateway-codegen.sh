@@ -11,18 +11,22 @@ tests=(
     bpf::general::gateway::emit::tests::cold_route_call_clears_parser_history_before_passing_scratch
     bpf::general::gateway::emit::tests::dns_bytecode_retains_busy_until_the_final_exchange
     bpf::encoding::tests::gateway_function_btf_has_two_global_typed_entry_points
+    bpf::general::gateway::finish_tests::cold_call_and_branch_land_after_scratch_release
+    bpf::general::gateway::finish_tests::patches_calls_branches_and_routing_suffix
+    bpf::general::gateway::finish_tests::rejects_invalid_assembly_without_budget_fallback
+    bpf::general::gateway::finish_tests::enforces_inclusive_branch_and_instruction_limits
+    bpf::general::gateway::finish_tests::backward_displacement_includes_negative_i16_limit
 )
 case $(uname -s) in
-    Darwin) expected=6 ;;
+    Darwin) expected=11 ;;
     Linux)
         tests+=(
             bpf::general::gateway::tests::epoch_index_matches_all_canonical_address_words
-            bpf::general::gateway::finish_tests::cold_call_and_branch_land_after_scratch_release
-            bpf::general::gateway::finish_tests::patches_calls_branches_and_routing_suffix
-            bpf::general::gateway::finish_tests::rejects_invalid_assembly_without_budget_fallback
-            bpf::general::gateway::finish_tests::enforces_inclusive_branch_and_instruction_limits
+            bpf::general::gateway::finish_tests::load_errors_preserve_precedence_and_shadow_reason
+            bpf::tests::gateway_routing_validation_preserves_branches_and_map_authority
+            bpf::tests::only_shadow_e2big_is_a_program_verifier_budget_failure
         )
-        expected=11 ;;
+        expected=15 ;;
     *) fail 2 'requires Linux or Apple Silicon' ;;
 esac
 [[ ${#tests[@]} == "$expected" && $(printf '%s\n' "${tests[@]}" | sort -u | grep -c .) == "$expected" ]] ||

@@ -4,7 +4,7 @@
 //! UMEM mappings and their budget charges deliberately survive close and Drop until process
 //! exit: socket close does not acknowledge deferred kernel/NIC pool release.
 
-// On Apple Silicon compile only the same private encoder leaves as Linux, for unit tests.
+// On Apple Silicon compile the private Linux encoder and assembler for unit tests only.
 #[cfg(all(
     test,
     target_os = "macos",
@@ -13,9 +13,12 @@
 ))]
 mod bpf {
     mod encoding;
+    mod routing;
     mod general {
         mod gateway {
+            mod assembly;
             mod emit;
+            mod finish_tests;
         }
     }
 }

@@ -1,4 +1,7 @@
-use super::*;
+use super::assembly::AssemblyError;
+use super::emit::{GatewayBuilder, emit_cold_route_call, release_dns_scratch};
+use crate::bpf::encoding::*;
+use aya_obj::generated::bpf_insn;
 
 fn raw(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> bpf_insn {
     bpf_insn {
@@ -9,14 +12,18 @@ fn raw(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> bpf_insn {
     }
 }
 
-fn invalid(b: GatewayBuilder, routing: &[bpf_insn], shadow: bool, calls: &[usize], message: &str) {
+fn invalid(
+    b: GatewayBuilder,
+    routing: &[bpf_insn],
+    shadow: bool,
+    calls: &[usize],
+    message: &'static str,
+) {
     let error = b
         .finish(routing, shadow, calls.iter().copied())
         .err()
         .expect("invalid assembly accepted");
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert_eq!(error.to_string(), message);
-    assert_eq!(crate::gateway_dns_load_failure(&error), None);
+    assert_eq!(error, AssemblyError::Invalid(message));
 }
 
 #[test]
@@ -151,15 +158,6 @@ fn rejects_invalid_assembly_without_budget_fallback() {
     }
 }
 
-fn assert_budget(error: io::Error, shadow: bool, message: &str) {
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(error.to_string().contains(message), "{error}");
-    assert_eq!(
-        crate::gateway_dns_load_failure(&error),
-        shadow.then_some("verifier_budget")
-    );
-}
-
 #[test]
 fn enforces_inclusive_branch_and_instruction_limits() {
     let exit = [raw(EXIT, 0, 0, 0, 0)];
@@ -178,7 +176,10 @@ fn enforces_inclusive_branch_and_instruction_limits() {
                 assert_eq!(program.insns[0], Insn::new(JA, 0, 0, 32_767, 0));
                 assert_eq!(program.insns[32_768], Insn::new(EXIT, 0, 0, 0, 0));
             } else {
-                assert_budget(result.err().unwrap(), shadow, "gateway branch exceeds i16");
+                assert_eq!(
+                    result.err().unwrap(),
+                    AssemblyError::Budget("gateway branch exceeds i16")
+                );
             }
         }
         // Include the one-slot routing suffix in the million-slot budget.
@@ -193,10 +194,9 @@ fn enforces_inclusive_branch_and_instruction_limits() {
                 assert_eq!(program.insns[999_999], Insn::new(EXIT, 0, 0, 0, 0));
                 assert_eq!(program.routing_subprog.unwrap().insn_off, 999_999);
             } else {
-                assert_budget(
+                assert_eq!(
                     result.err().unwrap(),
-                    shadow,
-                    "gateway instruction count exceeds limit",
+                    AssemblyError::Budget("gateway instruction count exceeds limit")
                 );
             }
         }
@@ -227,7 +227,30 @@ fn cold_call_and_branch_land_after_scratch_release() {
 }
 
 #[test]
+fn backward_displacement_includes_negative_i16_limit() {
+    let exit = [raw(EXIT, 0, 0, 0, 0)];
+    for pc in [32_767, 32_768] {
+        let mut b = GatewayBuilder::new();
+        let first = b.target();
+        b.bind(first);
+        b.program.insns.resize(pc, Insn::new(MOV_K, 0, 0, 0, 0));
+        b.goto(first);
+        let result = b.finish(&exit, true, std::iter::empty());
+        if pc == 32_767 {
+            assert_eq!(result.unwrap().insns[pc].off, i16::MIN);
+        } else {
+            assert_eq!(
+                result.err().unwrap(),
+                AssemblyError::Budget("gateway branch exceeds i16")
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn load_errors_preserve_precedence_and_shadow_reason() {
+    use std::io;
     let exit = [raw(EXIT, 0, 0, 0, 0)];
     for shadow in [false, true] {
         let check = |b: GatewayBuilder,
@@ -236,7 +259,7 @@ fn load_errors_preserve_precedence_and_shadow_reason() {
                      message: &str,
                      budget: bool| {
             let error = b
-                .finish(routing, shadow, calls.iter().copied())
+                .finish_for_load(routing, shadow, calls.iter().copied())
                 .err()
                 .unwrap();
             let tagged = shadow && budget;
@@ -297,23 +320,5 @@ fn load_errors_preserve_precedence_and_shadow_reason() {
         far.program.insns.resize(32_769, Insn::default());
         far.bind(target);
         check(far, &exit, &[], "gateway branch exceeds i16", true);
-    }
-}
-
-#[test]
-fn backward_displacement_includes_negative_i16_limit() {
-    let exit = [raw(EXIT, 0, 0, 0, 0)];
-    for pc in [32_767, 32_768] {
-        let mut b = GatewayBuilder::new();
-        let first = b.target();
-        b.bind(first);
-        b.program.insns.resize(pc, Insn::new(MOV_K, 0, 0, 0, 0));
-        b.goto(first);
-        let result = b.finish(&exit, true, std::iter::empty());
-        if pc == 32_767 {
-            assert_eq!(result.unwrap().insns[pc].off, i16::MIN);
-        } else {
-            assert_budget(result.err().unwrap(), true, "gateway branch exceeds i16");
-        }
     }
 }

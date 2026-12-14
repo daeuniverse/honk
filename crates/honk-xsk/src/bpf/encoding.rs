@@ -49,6 +49,7 @@ pub(super) const MOV_X: u8 = 0xbf;
 pub(super) const ADD_K: u8 = 0x07;
 pub(super) const JA: u8 = 0x05;
 pub(super) const CALL: u8 = 0x85;
+pub(super) const EXIT: u8 = 0x95;
 
 pub(super) struct Program {
     pub(super) insns: Vec<Insn>,

@@ -479,7 +479,7 @@ pub(in crate::bpf::general) fn build(
     b.bind(exit);
     b.mov(0, 6);
     b.emit(EXIT, 0, 0, 0, 0);
-    b.finish(
+    b.finish_for_load(
         gateway.routing,
         gateway.shadow_candidate(),
         calls.into_iter().flatten(),
