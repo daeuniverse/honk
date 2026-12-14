@@ -139,13 +139,11 @@ pub(super) fn config(mtu: u32, budget: &Arc<MemoryBudget>) -> io::Result<Config>
     cfg.mode = Mode::Transparent {
         exclude: Default::default(),
     };
-    // Price additional slots from the same immutable child grant on every rebind.
-    let extra = budget
-        .limit()
-        .saturating_sub(BASE_GRANT)
-        .div_ceil(112 << 10);
-    cfg.max_flows = 16 + extra.min(240) as u32;
-    cfg.memory_limit = cfg.max_flows as usize * (32 << 10);
+    // Only live flows need a TCP floor. Leave space in the pool for shared windows.
+    let extra_bytes = budget.limit().saturating_sub(BASE_GRANT);
+    let extra_flows = extra_bytes.div_ceil(112 << 10).min(240);
+    cfg.max_flows = 32 + extra_flows as u32;
+    cfg.memory_limit = (512 << 10) + extra_flows * (32 << 10);
     cfg.fragment_limits.max_entries = 8;
     cfg.fragment_limits.max_bytes = 256 << 10;
     cfg.shared_budget = Some(Arc::clone(budget));
@@ -161,11 +159,13 @@ pub(crate) fn auxiliary_scope(
     let grant = (root.limit() / 96).clamp(BASE_GRANT, 32 << 20);
     let budget = root.child(grant).ok_or_else(capacity)?;
     let cfg = config(mtu, &budget)?;
-    let slots = cfg.max_flows as usize;
+    // Compact TIME_WAIT entries still need slab slots, not full-size TUN frames.
+    let slots = grant / (32 << 10);
+    let live = cfg.max_flows as usize;
     let limits = RuntimeLimits {
         max_slots: slots,
-        control_frames: 2 + (slots - 16) / 32,
-        bulk_frames: 6 + (slots - 16) / 8,
+        control_frames: 1 + live / 32,
+        bulk_frames: 2 + live / 8,
         max_waiters: slots * 2,
     };
     let memory = budget

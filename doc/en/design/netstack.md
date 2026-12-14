@@ -226,7 +226,15 @@ The larger single-frame tier requires one gateway member, one logical realm, 1â€
 
 The larger optimized Port and scope reservations reduce startup headroom for many selected queues/realms under the active capture budget (384 MiB default; scaled up to 4 GiB on larger hosts). Successfully mapped UMEM remains charged until process exit, including after a later startup failure, and also counts against the unchanged 512 MiB process-wide retained-UMEM ceiling. Restarting capture in the same process does not reclaim it.
 
-Each auxiliary raw-IP interface in `datapath.xdp.lan` reserves a separate `(root_limit / 96).clamp(4 MiB, 32 MiB)` slice of the same capture budget, even while it waits for its device. Up through a 384 MiB root, that slice is 4 MiB with 16 TCP slots (including retained TIME_WAIT), a 512 KiB TCP pool, 2 control and 6 bulk CPU frames, and 32 waiters; above 384 MiB it scales proportionally up to 32 MiB with 256 TCP slots, an 8 MiB TCP pool, scaled control/bulk frames, and 512 waiters (`resume_auxiliary` rebuilds with the same derived limits). The full TUN receive record and pending output array consume this slice. Device maps, links and program generations are charged separately to the shared root. These are capacity limits, not throughput claims or a measurement of kernel RSS.
+Each auxiliary raw-IP interface in `datapath.xdp.lan` and each Host egress interface reserves a separate `(root_limit / 96).clamp(4 MiB, 32 MiB)` slice of the capture budget, even while it waits for its device. Each full 32 KiB of the grant funds one TCP slab slot and two waiters. Compact `TIME_WAIT` entries retain a slot for 60 seconds but require neither a live TCP buffer floor nor a dedicated TUN frame. `resume_auxiliary` preserves both the total slot limit and the live flow limit.
+
+| Capture budget | Total slots | Live TCP flows | TCP pool | Control / bulk CPU frames |
+| --- | ---: | ---: | ---: | ---: |
+| Up to 384 MiB | 128 | 32 | 512 KiB | 2 / 6 |
+| 512 MiB | 170 | 45 | 928 KiB | 2 / 7 |
+| 3 GiB and above | 1,024 | 272 | 8 MiB | 9 / 36 |
+
+The full TUN receive record and pending output array consume this slice. Device maps, the TUN guard, return link and program generations are charged separately to the shared root. These are capacity limits, not throughput claims or a measurement of kernel RSS.
 
 Single-queue TUN reserves 128 bulk frames and uses its configured logical MTU (default 1500). It uses a plain realm and, with HostFacts, a separate Host realm. Each scope funds 160 CPU frames of 65,535 bytes (10,485,600 bytes). With 2â€“8 queues, a single nonphysical realm partitions the Stack among its owners and reserves 64 bulk frames per queue (`64 * queues` total). Half-open TCP, pending UDP and ICMP limits are shared within the realm. Each worker's RX buffer and bounded FIFO are prepaid from the same capture budget. FIFO slots are sized for maximum IP records plus metadata. MSS/PMTU and ordinary UDP MTU are unchanged.
 

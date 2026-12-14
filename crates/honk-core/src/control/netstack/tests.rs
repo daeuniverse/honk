@@ -285,7 +285,8 @@ fn handshake_with_class(
 ) -> (FlowIo, u32) {
     assert_eq!(
         scope.receive(&segment(client, seq, 0, tcp::SYN, &[]), now),
-        Rx::Consumed
+        Rx::Consumed,
+        "SYN from {client}"
     );
     let (syn, io) = scope.poll_accept().expect("new passive TCP flow");
     assert_eq!(syn.client, client);
@@ -897,6 +898,45 @@ fn export_final_ack(scope: &PacketScope, io: &mut FlowIo, now: Instant) -> Outpu
     let final_ack = output(scope);
     assert_eq!(final_ack.flow_id(), Some(io.flow_id()));
     final_ack
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn auxiliary_short_connections_share_one_timewait_window() -> anyhow::Result<()> {
+    for limit in [CAPTURE_MEMORY, 512 << 20] {
+        let root = MemoryBudget::new(limit);
+        let (scope, owner) = auxiliary_scope(1420, &root)?;
+        let mut driver = owner.hand_off();
+        driver.resume_auxiliary(1420, || true)?;
+        let now = Instant::now();
+        let mut ports = 40000..40128;
+        // Fill the old slab with compact entries before the next burst of SYNs.
+        for batch in [16, 16, 32, 32, 32] {
+            let flows: Vec<_> = ports
+                .by_ref()
+                .take(batch)
+                .map(|port| {
+                    let client = ([192, 0, 2, 1], port).into();
+                    let class = scope.0.protocol().unwrap().next_tx;
+                    handshake_with_class(&scope, now, client, 100, class).0
+                })
+                .collect();
+            assert_eq!(scope.stats().unwrap().flows as usize, batch);
+            for mut flow in flows {
+                export_final_ack(&scope, &mut flow, now).release();
+            }
+            scope.drive(now);
+            assert_eq!(scope.stats().unwrap().timewait_entries, 128 - ports.len());
+        }
+        scope.drive(now + Duration::from_secs(59));
+        let stats = scope.stats().unwrap();
+        assert_eq!(stats.flows, 0);
+        assert_eq!(stats.timewait_entries, 128);
+        assert_eq!(stats.drops[DropReason::Capacity as usize], 0);
+        scope.drive(now + Duration::from_secs(61));
+        assert_eq!(scope.stats().unwrap().timewait_entries, 0);
+    }
+    Ok(())
 }
 
 #[test]
@@ -2165,12 +2205,13 @@ async fn auxiliary_capture_grant_survives_stack_rebuild() -> anyhow::Result<()> 
     ) {
         return Ok(());
     }
-    for (mib, slots, frames) in [
-        (4, 16, 8),
-        (32, 16, 8),
-        (384, 16, 8),
-        (2048, 175, 31),
-        (4096, 256, 45),
+    for (mib, slots, live, pool_kib, frames) in [
+        (4, 128, 32, 512, 8),
+        (32, 128, 32, 512, 8),
+        (384, 128, 32, 512, 8),
+        (512, 170, 45, 928, 9),
+        (2048, 682, 191, 5600, 31),
+        (4096, 1024, 272, 8192, 45),
     ] {
         let root = MemoryBudget::new(mib << 20);
         let region = Region::new(&INSTRUMENTED_SYSTEM);
@@ -2187,13 +2228,16 @@ async fn auxiliary_capture_grant_survives_stack_rebuild() -> anyhow::Result<()> 
             root.used()
         );
         let mut driver = owner.hand_off();
-        for mtu in [1500, 9000] {
+        for mtu in [1500, 1280, 1420, 9000] {
             driver.resume_auxiliary(mtu, || true)?;
             let mut cfg = auxiliary::config(mtu, child)?;
-            assert_eq!(cfg.max_flows as usize, slots);
-            assert_eq!(cfg.memory_limit, slots * (32 << 10));
+            assert_eq!(cfg.max_flows as usize, live);
+            assert_eq!(cfg.memory_limit, pool_kib << 10);
+            let charged = child.used();
+            assert!(charged + cfg.memory_limit + cfg.fragment_limits.max_bytes <= child.limit());
             cfg.shared_budget = Some(MemoryBudget::new(child.limit()));
             let expected = Stack::new_accounted(cfg, Instant::now(), slots)?;
+            assert!(live * expected.passive_floor_bytes() + (224 << 10) <= pool_kib << 10);
             {
                 let inner = scope.0.protocol().unwrap();
                 assert_eq!(inner.frames.len(), frames);
@@ -2205,6 +2249,7 @@ async fn auxiliary_capture_grant_survives_stack_rebuild() -> anyhow::Result<()> 
             }
             driver.begin_auxiliary_pause()?;
             driver.drain_auxiliary().await?;
+            assert_eq!(child.used() + expected.overhead_reserved(), charged);
         }
         drop(driver);
         owner.reclaim().await;
