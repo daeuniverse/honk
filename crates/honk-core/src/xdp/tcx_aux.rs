@@ -1142,6 +1142,7 @@ mod tests {
         let (scope, owner) = auxiliary_scope(1500, &root)?;
         let auxiliary = scope.auxiliary_budget().unwrap();
         let _records = Records::new(auxiliary, "honk-host-0".len() + "up".len())?;
+        assert_eq!(root.used(), 4 << 20);
         let fifo_budget = reserve_host_fifo_budget(&root, 1, "up")?;
         let mut fifo = HostFifo::reserve(&fifo_budget)?;
         assert_eq!(fifo.slots(), 4);
@@ -1164,7 +1165,7 @@ mod tests {
         .await?;
         endpoints.resume_auxiliary(driver, 1500)?;
 
-        for mtu in [12_274, 1500, 1400, 1280] {
+        for mtu in [12_274, 1500, 1420, 1400, 1280, 9000] {
             let previous = scope.binding();
             drop(fifo);
             endpoints.pause_auxiliary(driver).await?;
@@ -1175,7 +1176,12 @@ mod tests {
             assert!(scope.binding() > previous);
             assert_eq!(fifo.slots(), 4);
             let headroom = auxiliary.limit() - auxiliary.used();
-            assert!(headroom >= 2 << 20, "MTU {mtu}: {headroom} bytes available");
+            // The kernel charges for the guard and return link come from the root.
+            let handles = size_of::<AuxTunGuard>() + size_of::<AuxReturnLink>();
+            assert!(
+                headroom >= (2 << 20) + handles,
+                "MTU {mtu}: {headroom} bytes available"
+            );
             println!(
                 "MTU {mtu}: {} FIFO slots, {headroom} bytes available",
                 fifo.slots()

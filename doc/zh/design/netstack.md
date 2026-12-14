@@ -226,7 +226,15 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 
 优化后的 Port 与 scope 预留更大，因此在当前捕获预算（默认 384 MiB，大内存主机按有效内存放大至最高 4 GiB）下，大量所选 queue/realm 的启动余量会降低。成功映射的 UMEM 会持续计费直到进程退出，即使后续启动步骤失败也不归还，并继续占用原有进程级 512 MiB retained-UMEM 上限。在同一进程中重启 capture 不会回收它。
 
-每个 `datapath.xdp.lan` 中的辅助裸 IP 接口从同一捕获预算独立预留 `(root_limit / 96).clamp(4 MiB, 32 MiB)` 份额，等待设备时也保留。根预算 `<= 384 MiB` 时仍为 4 MiB、16 个 TCP 槽（包括保留的 TIME_WAIT）、512 KiB TCP 池、2 个 control 和 6 个 bulk CPU 帧，以及 32 个等待者；超过 `384 MiB` 时按比例放宽至最高 32 MiB、256 个 TCP 槽、8 MiB TCP 池、同步放大的帧数与 512 个等待者（`resume_auxiliary` 按同一派生上限重建）。完整 TUN 接收记录与待写输出数组也在该份额内。设备 map、link 与程序各代另计入共享根预算。这些是容量界限，不是吞吐或内核 RSS 的实测值。
+`datapath.xdp.lan` 中的辅助裸 IP 接口和 Host 出口接口各自从同一捕获预算预留 `(root_limit / 96).clamp(4 MiB, 32 MiB)` 份额，等待设备时也保留。份额每满 32 KiB 配置一个 TCP 槽和两个等待者。压缩后的 `TIME_WAIT` 条目保留槽位 60 秒，但不需要活跃连接的 TCP 缓冲保底额度或专用 TUN 帧。`resume_auxiliary` 重建时保持总槽位和活跃连接两项上限不变。
+
+| 捕获预算 | 总槽位 | 活跃 TCP 连接 | TCP 池 | control / bulk CPU 帧 |
+| --- | ---: | ---: | ---: | ---: |
+| 不超过 384 MiB | 128 | 32 | 512 KiB | 2 / 6 |
+| 512 MiB | 170 | 45 | 928 KiB | 2 / 7 |
+| 3 GiB 及以上 | 1,024 | 272 | 8 MiB | 9 / 36 |
+
+完整 TUN 接收记录与待写输出数组也在该份额内。设备 map、TUN guard、回程 link 与程序各代另计入共享根预算。这些是容量界限，不是吞吐或内核 RSS 的实测值。
 
 单队列 TUN 预留 128 个 bulk 帧，使用配置的逻辑 MTU（默认 1500）和一个 plain realm。启用 HostFacts 时另设独立 Host realm。每个 scope 的 160 个 CPU 帧各计费 65,535 字节（共 10,485,600 字节）。2–8 个队列共用一个非物理 realm，各自驱动 Stack 分片，每队列预留 64 个 bulk 帧（总计 `64 * queues`）。半开 TCP、待处理 UDP 和 ICMP 限额在 realm 内共享。每个任务的 RX buffer 与有界 FIFO 均向同一个捕获预算预先计费。FIFO 槽按最大 IP 记录加元数据计费。MSS/PMTU 和普通 UDP MTU 保持原值。
 
