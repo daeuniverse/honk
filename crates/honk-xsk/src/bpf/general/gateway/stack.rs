@@ -26,40 +26,16 @@ pub(super) const fn fits(base: i16, bytes: i16, slots: &[(i16, i16, i16)]) -> bo
     true
 }
 
+// Declare each slot once so its checked extent cannot disappear from the layout.
+macro_rules! slots {
+    ($base:expr, $bytes:expr; $($name:ident = $offset:expr, $size:expr, $align:expr;)+) => {
+        $(const $name: i16 = $offset;)+
+        const _: () = assert!(stack::fits($base, $bytes, &[$(($name, $size, $align)),+]));
+    };
+}
+pub(super) use slots;
+
 const _: () = {
-    assert!(fits(
-        -512,
-        512,
-        &[
-            (REALM, 16, 4),
-            (KEY, 48, 8),
-            (FRAGMENT, 48, 4),
-            (VALUE, 16, 8),
-            (META, 32, 8),
-            (INDEX, 4, 4),
-            (LOCAL, 20, 4),
-            (TUPLE, 36, 8),
-            (OPTS, 16, 4),
-            (FRAG_STATE, 4, 4),
-            (REMAIN, 4, 4),
-            (DSCP, 4, 4),
-            (TCP_FLAGS, 4, 4),
-            (EXT_BYTES, 4, 4),
-            (L2_LEN, 4, 4),
-            (FULL_LEN, 4, 4),
-            (IS_QUOTE, 4, 4),
-            (HOP_LIMIT, 4, 4),
-            (auxiliary::TARGET_IFINDEX, 4, 4),
-            (CT_OPEN_FLAGS, 4, 4),
-            (REASON, 4, 4),
-            (VERDICT, 4, 4),
-            (MAC, 8, 2),
-            (INNER_FRAG, 4, 4),
-            (INNER_REMAIN, 4, 4),
-            (CURSOR, 4, 4),
-            (QUOTE_AVAILABLE, 4, 4),
-        ]
-    ));
     // After local lookup the guarded path can use LOCAL. CT releases before
     // DNS stages its key; on a retry CT can overwrite TUPLE again.
     assert!(fits(

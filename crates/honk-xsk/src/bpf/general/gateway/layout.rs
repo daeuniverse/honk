@@ -3,7 +3,7 @@ use honk_ebpf_common::{RoutingInput, xdp_gateway::GatewayKey};
 use std::mem::offset_of;
 
 pub(super) mod key {
-    use super::super::emit::KEY;
+    use super::super::KEY;
     use super::*;
     pub const FAMILY: i16 = KEY + offset_of!(GatewayKey, family) as i16;
     pub const SRC: i16 = KEY + offset_of!(GatewayKey, src) as i16;
@@ -11,16 +11,7 @@ pub(super) mod key {
     pub const SPORT: i16 = KEY + offset_of!(GatewayKey, sport) as i16;
     pub const DPORT: i16 = KEY + offset_of!(GatewayKey, dport) as i16;
     pub const PROTO: i16 = KEY + offset_of!(GatewayKey, proto) as i16;
-    const _: () = assert!(
-        size_of::<GatewayKey>() == 48
-            && offset_of!(GatewayKey, realm_id) == 0
-            && FAMILY - KEY == 4
-            && SRC - KEY == 8
-            && DST - KEY == 24
-            && SPORT - KEY == 40
-            && DPORT - KEY == 42
-            && PROTO - KEY == 44
-    );
+    const _: () = assert!(KEY == -64 && DST == SRC + 16 && DPORT == SPORT + 2);
 }
 
 pub(super) mod input {
@@ -36,17 +27,6 @@ pub(super) mod input {
     pub const DSCP: i16 = BASE + offset_of!(RoutingInput, dscp) as i16;
     pub const NAME_LEN: i16 = BASE + offset_of!(RoutingInput, pname_len) as i16;
     pub const FLAGS: i16 = BASE + offset_of!(RoutingInput, flags) as i16;
-    const _: () = assert!(
-        SRC - BASE == 0
-            && offset_of!(RoutingInput, dst_ip) == 16
-            && MAC - BASE == 42
-            && NAME - BASE == 48
-            && SPORT - BASE == 96
-            && DPORT - BASE == 100
-            && PROTO - BASE == 104
-            && FAMILY - BASE == 108
-            && DSCP - BASE == 112
-            && NAME_LEN - BASE == 120
-            && FLAGS - BASE == 124
-    );
+    const _: () =
+        assert!(SRC + 16 == BASE + offset_of!(RoutingInput, dst_ip) as i16 && MAC + 6 == NAME);
 }

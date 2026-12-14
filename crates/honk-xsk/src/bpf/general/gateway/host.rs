@@ -17,26 +17,30 @@ pub(in crate::bpf::general) use resolve::build;
 ))]
 mod tests;
 
-const HOST_META: i16 = QUOTE_AVAILABLE - size_of::<HostFlowMeta>() as i16;
+stack::slots! {
+    -480, 480 + QUOTE_AVAILABLE;
+    HOST_META = QUOTE_AVAILABLE - size_of::<HostFlowMeta>() as i16, 88, 8;
+    DECISION = HOST_META - 8, 8, 8;
+    OLD_STATE = DECISION - 4, 4, 4;
+    DISCONNECTS = OLD_STATE - 4, 4, 4;
+    ISN = DISCONNECTS - 4, 4, 4;
+    PURE_SYN = ISN - 4, 4, 4;
+    MATCHED = PURE_SYN - 4, 4, 4;
+    STAMP = MATCHED - 12, 8, 8;
+    FULL_SOCKET = STAMP - 8, 8, 8;
+    CLASSIFIED_NS = FULL_SOCKET - 8, 8, 8;
+    IDENTITY_PTR = CLASSIFIED_NS - 8, 8, 8;
+    GUARDED = IDENTITY_PTR - 4, 4, 4;
+}
 const IDENTITY: i16 = HOST_META + offset_of!(HostFlowMeta, pid) as i16;
-const DECISION: i16 = HOST_META - 8;
-const OLD_STATE: i16 = DECISION - 4;
-const DISCONNECTS: i16 = OLD_STATE - 4;
-const ISN: i16 = DISCONNECTS - 4;
-const PURE_SYN: i16 = ISN - 4;
-const MATCHED: i16 = PURE_SYN - 4;
-const STAMP: i16 = MATCHED - 12;
-const FULL_SOCKET: i16 = STAMP - 8;
-const CLASSIFIED_NS: i16 = FULL_SOCKET - 8;
-const IDENTITY_PTR: i16 = CLASSIFIED_NS - 8;
-const GUARDED: i16 = IDENTITY_PTR - 4;
+const _: () = assert!(stack::fits(HOST_META, 88, &[(IDENTITY, 56, 4)]));
 // Host does not use the physical XDP metadata staging area.
-const TCP_SLOT: i16 = META;
-const TCP_SLOT_REALM: i16 = META + 8;
-const HOST_L2_LEN: i16 = META + 12;
-const _: () = assert!(
-    TCP_SLOT + 8 <= TCP_SLOT_REALM && TCP_SLOT_REALM + 4 <= HOST_L2_LEN && HOST_L2_LEN + 4 <= VALUE
-);
+stack::slots! {
+    META, 32;
+    HOST_L2_LEN = META + 12, 4, 4;
+    TCP_SLOT_REALM = META + 8, 4, 4;
+    TCP_SLOT = META, 8, 8;
+}
 const SKB_MARK: i16 = 8;
 const SKB_PRIORITY: i16 = 32;
 const TC_ACT_REDIRECT: i32 = 7;
@@ -46,37 +50,6 @@ const ATOMIC_W: u8 = 0xc3;
 const OR_X: u8 = 0x4f;
 
 const _: () = assert!(size_of::<HostFlowMeta>() == 88 && size_of::<HostSkIdentity>() == 56);
-const _: () = {
-    assert!(stack::fits(
-        -480,
-        480 + QUOTE_AVAILABLE,
-        &[
-            (HOST_META, 88, 8),
-            (DECISION, 8, 8),
-            (OLD_STATE, 4, 4),
-            (DISCONNECTS, 4, 4),
-            (ISN, 4, 4),
-            (PURE_SYN, 4, 4),
-            (MATCHED, 4, 4),
-            (STAMP, 8, 8),
-            (FULL_SOCKET, 8, 8),
-            (CLASSIFIED_NS, 8, 8),
-            (IDENTITY_PTR, 8, 8),
-            (GUARDED, 4, 4),
-        ]
-    ));
-    assert!(stack::fits(HOST_META, 88, &[(IDENTITY, 56, 4)]));
-    assert!(stack::fits(
-        META,
-        32,
-        &[
-            (HOST_L2_LEN, 4, 4),
-            (TCP_SLOT_REALM, 4, 4),
-            (TCP_SLOT, 8, 8)
-        ]
-    ));
-};
-const _: () = assert!(HOST_META + size_of::<HostFlowMeta>() as i16 <= QUOTE_AVAILABLE);
 
 fn attached_reply(b: &mut GatewayBuilder, ct: &HostCt, reply: Target, bad: Target) {
     let [done, tracked_reply] = b.targets();
@@ -117,7 +90,7 @@ fn attached_reply(b: &mut GatewayBuilder, ct: &HostCt, reply: Target, bad: Targe
         b.goto(retry);
         b.bind(missing);
         b.load(LDX_W, 0, 10, OPTS + 4);
-        b.jump(JNE32_K, 0, 0, -ENOENT, bad);
+        b.jump(JNE32_K, 0, 0, -uapi::ENOENT, bad);
         b.bind(retry);
     }
     b.bind(done);

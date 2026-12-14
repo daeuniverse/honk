@@ -9,7 +9,6 @@ pub(super) const SKB_DATA: i16 = 76;
 pub(super) const SKB_DATA_END: i16 = 80;
 const SKB_GSO_SIZE: i16 = 176;
 pub(super) const SKB_PULL_DATA: i32 = bpf_func_id::BPF_FUNC_skb_pull_data as i32;
-pub(super) const TARGET_IFINDEX: i16 = -280;
 pub(super) const TCX_NEXT: i32 = -1;
 pub(super) const TCX_DROP: i32 = 2;
 

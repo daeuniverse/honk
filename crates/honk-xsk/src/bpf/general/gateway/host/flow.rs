@@ -1,14 +1,4 @@
 use super::*;
-#[cfg(target_os = "linux")]
-use libc::{E2BIG, IPPROTO_TCP, SOCK_RAW, SOCK_STREAM};
-#[cfg(target_os = "macos")]
-const E2BIG: i32 = 7;
-#[cfg(target_os = "macos")]
-const IPPROTO_TCP: i32 = 6;
-#[cfg(target_os = "macos")]
-const SOCK_STREAM: i32 = 1;
-#[cfg(target_os = "macos")]
-const SOCK_RAW: i32 = 3;
 
 const BUSY: i32 = 3;
 const COOKIE: i16 = HOST_META + offset_of!(HostFlowMeta, socket_cookie) as i16;
@@ -86,10 +76,10 @@ fn socket_decision(
     // A userspace raw socket has no TCP connection incarnation.
     let stream = b.target();
     b.load(LDX_W, 1, 7, 12); // bpf_sock.protocol
-    b.jump(JNE_K, 1, 0, IPPROTO_TCP, conflict);
+    b.jump(JNE_K, 1, 0, uapi::IPPROTO_TCP, conflict);
     b.load(LDX_W, 1, 7, 8); // bpf_sock.type
-    b.jump(JEQ_K, 1, 0, SOCK_STREAM, stream);
-    b.jump(JNE_K, 1, 0, SOCK_RAW, conflict);
+    b.jump(JEQ_K, 1, 0, uapi::SOCK_STREAM, stream);
+    b.jump(JNE_K, 1, 0, uapi::SOCK_RAW, conflict);
     b.add(3, host.ct.kernel_socket.0);
     b.address(1, INDEX);
     b.imm(2, 1);
@@ -252,7 +242,7 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     for _ in 0..2 {
         b.update(guards, KEY, INDEX, 1);
         b.jump(JEQ_K, 0, 0, 0, guard);
-        b.jump(JNE32_K, 0, 0, -EEXIST, missed);
+        b.jump(JNE32_K, 0, 0, -uapi::EEXIST, missed);
     }
     b.stat(&host.maps, GatewayReason::DropHoldContention);
     b.goto(drop);
@@ -409,7 +399,7 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.store(STX_DW, 10, TUPLE + 8, 0);
     b.update(slots, KEY, TUPLE, 1);
     b.jump(JEQ_K, 0, 0, 0, record);
-    b.jump(JNE32_K, 0, 0, -EEXIST, tcp_failed);
+    b.jump(JNE32_K, 0, 0, -uapi::EEXIST, tcp_failed);
     b.lookup(slots, KEY);
     b.jump(JEQ_K, 0, 0, 0, tcp_failed);
     b.store(STX_DW, 10, TCP_SLOT, 0);
@@ -426,8 +416,8 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.store(STX_DW, 10, TUPLE + 24, 1);
     b.update(hold, KEY, TUPLE, 1);
     b.jump(JEQ_K, 0, 0, 0, inserted);
-    b.jump(JEQ32_K, 0, 0, -E2BIG, full);
-    b.jump(JNE32_K, 0, 0, -EEXIST, failure);
+    b.jump(JEQ32_K, 0, 0, -uapi::E2BIG, full);
+    b.jump(JNE32_K, 0, 0, -uapi::EEXIST, failure);
     b.lookup(hold, KEY);
     b.jump(JNE_K, 0, 0, 0, held);
     b.goto(failure);

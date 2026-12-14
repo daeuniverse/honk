@@ -1,29 +1,11 @@
 //! Gateway fragments that need only instruction slots and pending branches.
 use std::net::Ipv4Addr;
 
-use super::{
-    key,
-    typed::{Reg::*, Width::Word, fp},
-};
-use crate::bpf::encoding::*;
+use super::*;
 
 #[cfg(all(test, target_endian = "little"))]
 mod tests;
 
-pub(super) const KEY: i16 = -64;
-pub(super) const INDEX: i16 = -164;
-pub(super) const REMAIN: i16 = -248;
-pub(super) const DSCP: i16 = -252;
-pub(super) const TCP_FLAGS: i16 = -256;
-pub(super) const EXT_BYTES: i16 = -260;
-pub(super) const L2_LEN: i16 = -264;
-pub(super) const FULL_LEN: i16 = -268;
-pub(super) const IS_QUOTE: i16 = -272;
-pub(super) const HOP_LIMIT: i16 = -276;
-pub(super) const INNER_FRAG: i16 = -308;
-pub(super) const INNER_REMAIN: i16 = -312;
-pub(super) const QUOTE_AVAILABLE: i16 = -320;
-pub(super) const CURSOR: i16 = -316;
 pub(super) const SCRATCH_INPUT: i16 = 8;
 pub(super) const SCRATCH_OUTPUT: i16 = 136;
 pub(super) const XCHG: i32 = 0xe1;
@@ -116,9 +98,9 @@ impl GatewayBuilder {
         self.emit(ST_W, 10, 0, offset, value);
     }
     pub(super) fn scratch_args(&mut self) {
-        self.move_reg(R1, R8);
+        self.mov(1, 8);
         self.add(1, i32::from(SCRATCH_INPUT));
-        self.move_reg(R2, R8);
+        self.mov(2, 8);
         self.add(2, i32::from(SCRATCH_OUTPUT));
     }
     pub(super) fn address(&mut self, dst: u8, offset: i16) {
@@ -171,9 +153,9 @@ pub(super) fn special_ipv4(b: &mut GatewayBuilder, broadcasts: &[Ipv4Addr], pass
 }
 
 pub(super) fn emit_dns_epoch_index(b: &mut GatewayBuilder) {
-    b.read(Word, R0, fp(key::DST));
+    b.load(LDX_W, 0, 10, key::DST);
     for offset in [4, 8, 12] {
-        b.read(Word, R1, fp(key::DST + offset));
+        b.load(LDX_W, 1, 10, key::DST + offset);
         b.emit(XOR32_X, 0, 1, 0, 0);
     }
     for shift in [16, 8, 6] {
@@ -182,7 +164,7 @@ pub(super) fn emit_dns_epoch_index(b: &mut GatewayBuilder) {
         b.emit(XOR32_X, 0, 1, 0, 0);
     }
     b.emit(AND32_K, 0, 0, 0, 63);
-    b.write(Word, fp(INDEX), R0);
+    b.store(STX_W, 10, INDEX, 0);
 }
 
 pub(super) fn emit_cold_route_call(b: &mut GatewayBuilder) {

@@ -65,7 +65,7 @@ impl Owner {
         for _ in 0..2 {
             b.update(self.arb.guards, KEY, INDEX, 1);
             b.jump(JEQ_K, 0, 0, 0, acquired);
-            b.jump(JNE32_K, 0, 0, -EEXIST, unavailable);
+            b.jump(JNE32_K, 0, 0, -uapi::EEXIST, unavailable);
         }
         b.stat(maps, GatewayReason::DropHoldContention);
         b.goto(drop);
@@ -269,7 +269,7 @@ impl Owner {
             b.update(gateway.maps.hold, KEY, VALUE, 1);
             b.jump(JEQ_K, 0, 0, 0, inserted);
             refund(b);
-            b.jump(JEQ32_K, 0, 0, -EEXIST, raced);
+            b.jump(JEQ32_K, 0, 0, -uapi::EEXIST, raced);
             // No row received the allocated sequence, so the Endpoint can use it.
             b.load(LDX_DW, 1, 10, VALUE);
             b.constant(2, HOLD_NATIVE);
@@ -284,7 +284,7 @@ impl Owner {
         }
         b.bind(endpoint);
         b.update(gateway.maps.hold, KEY, VALUE, 1);
-        b.jump(JEQ32_K, 0, 0, -EEXIST, raced);
+        b.jump(JEQ32_K, 0, 0, -uapi::EEXIST, raced);
         b.jump(JNE_K, 0, 0, 0, failed);
         self.verdict(b, GatewayReason::XskNewFlow, VERDICT_ENDPOINT);
 

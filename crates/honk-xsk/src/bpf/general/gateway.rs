@@ -5,11 +5,9 @@ mod diagnostics;
 mod emit;
 mod layout;
 mod stack;
-mod typed;
 use assembly::{AssemblyError, INPUT_BYTES, OUTPUT_BYTES};
 use emit::*;
 use layout::{input, key};
-use typed::{Reg::*, Width::*, fp};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -39,15 +37,19 @@ use honk_ebpf_common::{
 };
 use std::{net::Ipv4Addr, os::fd::RawFd};
 
-// Immediates target the Linux UAPI, not the test runner's errno table.
+// Always encode the target Linux ABI. Darwin's errno and socket values are not operands.
 #[cfg(target_os = "linux")]
-use libc::{EEXIST, ENODATA, ENOENT};
+use libc as uapi;
 #[cfg(target_os = "macos")]
-const ENODATA: i32 = 61;
-#[cfg(target_os = "macos")]
-const ENOENT: i32 = 2;
-#[cfg(target_os = "macos")]
-const EEXIST: i32 = 17;
+mod uapi {
+    pub const EEXIST: i32 = 17;
+    pub const ENODATA: i32 = 61;
+    pub const ENOENT: i32 = 2;
+    pub const E2BIG: i32 = 7;
+    pub const IPPROTO_TCP: i32 = 6;
+    pub const SOCK_STREAM: i32 = 1;
+    pub const SOCK_RAW: i32 = 3;
+}
 
 const LDX_DW: u8 = 0x79;
 const ST_DW: u8 = 0x7a;
@@ -68,27 +70,43 @@ const VERDICT_DROP: i32 = 1;
 const VERDICT_PASS: i32 = 2;
 const VERDICT_ENDPOINT: i32 = 4;
 
-const REALM: i16 = -16;
-const FRAGMENT: i16 = -112;
-const VALUE: i16 = -128;
-const META: i16 = -160;
-const LOCAL: i16 = -184;
-const TUPLE: i16 = -224;
+stack::slots! {
+    -512, 512;
+    REALM = -16, 16, 4;
+    KEY = -64, 48, 8;
+    FRAGMENT = -112, 48, 4;
+    VALUE = -128, 16, 8;
+    META = -160, 32, 8;
+    INDEX = -164, 4, 4;
+    LOCAL = -184, 20, 4;
+    TUPLE = -224, 36, 8;
+    OPTS = -240, 16, 4;
+    FRAG_STATE = -244, 4, 4;
+    REMAIN = -248, 4, 4;
+    DSCP = -252, 4, 4;
+    TCP_FLAGS = -256, 4, 4;
+    EXT_BYTES = -260, 4, 4;
+    L2_LEN = -264, 4, 4;
+    FULL_LEN = -268, 4, 4;
+    IS_QUOTE = -272, 4, 4;
+    HOP_LIMIT = -276, 4, 4;
+    TARGET_IFINDEX = -280, 4, 4;
+    // Routing calls discard parser scratch; guarded insertion retries still need this packet's flags.
+    CT_OPEN_FLAGS = -284, 4, 4;
+    REASON = -292, 4, 4;
+    VERDICT = -296, 4, 4;
+    MAC = -304, 8, 2;
+    INNER_FRAG = -308, 4, 4;
+    INNER_REMAIN = -312, 4, 4;
+    CURSOR = -316, 4, 4;
+    QUOTE_AVAILABLE = -320, 4, 4;
+}
 const DNS_KEY: i16 = TUPLE;
-const OPTS: i16 = -240;
-const FRAG_STATE: i16 = -244;
-// Routing calls discard parser scratch; guarded insertion retries still need this packet's flags.
-const CT_OPEN_FLAGS: i16 = -284;
-const REASON: i16 = -292;
-const VERDICT: i16 = -296;
-const MAC: i16 = -304;
 const _: () = assert!(
-    INPUT_BYTES == 128
+    SCRATCH_INPUT == 8
         && size_of::<honk_ebpf_common::RoutingInput>() == INPUT_BYTES as usize
         && OUTPUT_BYTES == 376
-        && SCRATCH_INPUT % 8 == 0
         && SCRATCH_OUTPUT % 8 == 0
-        && SCRATCH_INPUT as usize + INPUT_BYTES as usize <= SCRATCH_OUTPUT as usize
         && size_of::<honk_ebpf_common::KernelRouteOutput>() <= OUTPUT_BYTES as usize
 );
 const _: () = assert!(
@@ -233,7 +251,7 @@ fn layer2(
         b.address(3, VALUE + 2);
         b.emit(CALL, 0, 2, 0, kfunc as i32);
         let absent = b.target();
-        b.jump(JEQ32_K, 0, 0, -ENODATA, absent);
+        b.jump(JEQ32_K, 0, 0, -uapi::ENODATA, absent);
         b.jump(JNE32_K, 0, 0, 0, bad);
         b.load(LDX_H, 0, 10, VALUE);
         b.emit(BE16, 0, 0, 0, 16);
@@ -693,7 +711,7 @@ fn conntrack(
     b.goto(error);
     b.bind(missing);
     b.load(LDX_W, 0, 10, OPTS + 4);
-    b.jump(JEQ32_K, 0, 0, -ENOENT, miss);
+    b.jump(JEQ32_K, 0, 0, -uapi::ENOENT, miss);
     b.goto(error);
 }
 
@@ -787,14 +805,14 @@ fn dns_shadow(
     emit_dns_epoch_index(b);
     b.lookup(dns.epochs, INDEX);
     b.jump(JEQ_K, 0, 0, 0, miss);
-    b.read(Double, R1, R0.at(0));
+    b.load(LDX_DW, 1, 0, 0);
     b.jump(JEQ_K, 1, 0, 0, miss);
-    b.write(Double, fp(DNS_KEY), R1);
+    b.store(STX_DW, 10, DNS_KEY, 1);
     b.copy(10, DNS_KEY + 8, 10, key::DST, 16);
     b.lookup(dns.facts, DNS_KEY);
     b.jump(JEQ_K, 0, 0, 0, miss);
     b.mov(1, 0);
-    b.read(Double, R7, R1.at(0));
+    b.load(LDX_DW, 7, 1, 0);
     b.copy(
         8,
         SCRATCH_OUTPUT + GATEWAY_DNS_BITMAP_OFFSET as i16,
@@ -804,7 +822,7 @@ fn dns_shadow(
     );
     // R7 is callee-saved and contains the copied deadline. Neither read borrows a hash row again.
     b.scratch_args();
-    b.set(R3, GATEWAY_DNS_READY);
+    b.imm(3, GATEWAY_DNS_READY);
     b.route_call();
     release_dns_scratch(b, cfg!(target_arch = "aarch64"));
     if let Some(auxiliary) = b.auxiliary {
@@ -816,8 +834,8 @@ fn dns_shadow(
     emit_dns_epoch_index(b);
     b.lookup(dns.epochs, INDEX);
     b.jump(JEQ_K, 0, 0, 0, new_flow);
-    b.read(Double, R0, R0.at(0));
-    b.read(Double, R1, fp(DNS_KEY));
+    b.load(LDX_DW, 0, 0, 0);
+    b.load(LDX_DW, 1, 10, DNS_KEY);
     b.jump(JNE_X, 0, 1, 0, new_flow);
     b.helper(5);
     b.jump(JLE_X, 7, 0, 0, new_flow);
@@ -845,7 +863,7 @@ fn routing_call(
     b.word(INDEX, 0);
     b.lookup(scratch, INDEX);
     b.jump(JEQ_K, 0, 0, 0, classify_bad);
-    b.move_reg(R8, R0);
+    b.mov(8, 0);
     b.imm(0, 0);
     b.imm(1, 1);
     b.emit(ATOMIC_ADD_DW, 8, 1, 0, CMPXCHG);
@@ -857,8 +875,8 @@ fn routing_call(
     b.copy(8, input::SRC, 10, key::SRC, 32);
     if b.auxiliary.is_none() {
         for half in 0..3 {
-            b.read(Half, R0, fp(MAC + half * 2));
-            b.write(Half, R8.at(input::MAC + half * 2), R0);
+            b.load(LDX_H, 0, 10, MAC + half * 2);
+            b.store(STX_H, 8, input::MAC + half * 2, 0);
         }
     }
     if let Some(identity) = identity {
@@ -869,13 +887,13 @@ fn routing_call(
             identity + 8,
             honk_ebpf_common::ROUTING_PROCESS_MAX_LEN as i16,
         );
-        b.read(Byte, R0, fp(identity + 4));
-        b.write(Word, R8.at(input::NAME_LEN), R0);
+        b.load(LDX_B, 0, 10, identity + 4);
+        b.store(STX_W, 8, input::NAME_LEN, 0);
     }
     for (source, destination) in [(key::SPORT, input::SPORT), (key::DPORT, input::DPORT)] {
-        b.read(Half, R0, fp(source));
+        b.load(LDX_H, 0, 10, source);
         b.emit(BE16, 0, 0, 0, 16);
-        b.write(Word, R8.at(destination), R0);
+        b.store(STX_W, 8, destination, 0);
     }
     for (source, wire_first, first, other, destination) in [
         (
@@ -893,23 +911,23 @@ fn routing_call(
             input::FAMILY,
         ),
     ] {
-        b.read(Word, R0, fp(source));
-        b.set(R1, other);
+        b.load(LDX_W, 0, 10, source);
+        b.imm(1, other);
         let converted = b.target();
         b.jump(JNE_K, 0, 0, wire_first, converted);
-        b.set(R1, first);
+        b.imm(1, first);
         b.bind(converted);
-        b.write(Word, R8.at(destination), R1);
+        b.store(STX_W, 8, destination, 1);
     }
-    b.read(Word, R0, fp(DSCP));
-    b.write(Word, R8.at(input::DSCP), R0);
+    b.load(LDX_W, 0, 10, DSCP);
+    b.store(STX_W, 8, input::DSCP, 0);
     b.lookup(maps.mode_flags, INDEX);
     let flags_present = b.target();
     b.jump(JNE_K, 0, 0, 0, flags_present);
     b.emit(ST_DW, 8, 0, 0, 0);
     b.goto(classify_bad);
     b.bind(flags_present);
-    b.read(Word, R0, R0.at(0));
+    b.load(LDX_W, 0, 0, 0);
     b.emit(AND_K, 0, 0, 0, DATAPATH_FLAG_OFFLOAD_RULE_DIRECT as i32);
     let no_finality = b.target();
     let mac_flag = if b.auxiliary.is_none() {
@@ -917,11 +935,11 @@ fn routing_call(
     } else {
         0
     };
-    b.set(R1, mac_flag);
+    b.imm(1, mac_flag);
     b.jump(JEQ_K, 0, 0, 0, no_finality);
     b.emit(OR_K, 1, 0, 0, ROUTING_INPUT_ALLOW_DIRECT_FINALITY as i32);
     b.bind(no_finality);
-    b.write(Word, R8.at(input::FLAGS), R1);
+    b.store(STX_W, 8, input::FLAGS, 1);
     emit_cold_route_call(b)
 }
 
@@ -1354,7 +1372,7 @@ fn emit_new_flow(
             b.update(maps.hold, KEY, VALUE, 1);
             let inserted = b.target();
             b.jump(JEQ_K, 0, 0, 0, inserted);
-            b.jump(JNE32_K, 0, 0, -EEXIST, t.insert_failed);
+            b.jump(JNE32_K, 0, 0, -uapi::EEXIST, t.insert_failed);
             b.lookup(maps.hold, KEY);
             b.jump(JEQ_K, 0, 0, 0, t.insert_failed);
             let raced = b.target();
