@@ -1,4 +1,14 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use libc::{E2BIG, IPPROTO_TCP, SOCK_RAW, SOCK_STREAM};
+#[cfg(target_os = "macos")]
+const E2BIG: i32 = 7;
+#[cfg(target_os = "macos")]
+const IPPROTO_TCP: i32 = 6;
+#[cfg(target_os = "macos")]
+const SOCK_STREAM: i32 = 1;
+#[cfg(target_os = "macos")]
+const SOCK_RAW: i32 = 3;
 
 const BUSY: i32 = 3;
 const COOKIE: i16 = HOST_META + offset_of!(HostFlowMeta, socket_cookie) as i16;
@@ -47,7 +57,7 @@ fn require_origin_gate(
 
 fn socket_decision(
     b: &mut GatewayBuilder,
-    host: &HostGatewayLoad<'_>,
+    host: &HostOperands<'_>,
     bindings: RawFd,
     devices: RawFd,
     realm: u32,
@@ -76,10 +86,10 @@ fn socket_decision(
     // A userspace raw socket has no TCP connection incarnation.
     let stream = b.target();
     b.load(LDX_W, 1, 7, 12); // bpf_sock.protocol
-    b.jump(JNE_K, 1, 0, libc::IPPROTO_TCP, conflict);
+    b.jump(JNE_K, 1, 0, IPPROTO_TCP, conflict);
     b.load(LDX_W, 1, 7, 8); // bpf_sock.type
-    b.jump(JEQ_K, 1, 0, libc::SOCK_STREAM, stream);
-    b.jump(JNE_K, 1, 0, libc::SOCK_RAW, conflict);
+    b.jump(JEQ_K, 1, 0, SOCK_STREAM, stream);
+    b.jump(JNE_K, 1, 0, SOCK_RAW, conflict);
     b.add(3, host.ct.kernel_socket.0);
     b.address(1, INDEX);
     b.imm(2, 1);
@@ -222,42 +232,23 @@ fn retire_reconnected_direct(b: &mut GatewayBuilder, binding: u64, slots: RawFd,
     b.emit(ST_DW, 10, 0, TCP_SLOT, 0);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     b: &mut GatewayBuilder,
-    realm: u32,
-    hook: auxiliary::Ingress,
-    gateway: &GatewayLoad<'_>,
-    host: &HostGatewayLoad<'_>,
+    host: &HostOperands<'_>,
     finish: Target,
     drop: Target,
-) -> io::Result<[Option<usize>; 2]> {
-    let maps = gateway.maps;
-    let operands = MapOperands::from(maps);
-    let arb = gateway
-        .arbitration
-        .ok_or_else(|| invalid_data("Host gateway requires tuple arbitration"))?;
-    let meta = maps
-        .host_meta_fd()
-        .ok_or_else(|| invalid_data("missing Host flow metadata map"))?
-        .as_raw_fd();
-    let hold = maps
-        .host_hold_fd()
-        .ok_or_else(|| invalid_data("missing Host hold table"))?
-        .as_raw_fd();
-    let slots = maps
-        .host_direct_tcp_fd()
-        .ok_or_else(|| invalid_data("missing Host Direct TCP slots"))?
-        .as_raw_fd();
-    let bindings = maps
-        .host_bindings_fd()
-        .ok_or_else(|| invalid_data("missing Host origin gates"))?
-        .as_raw_fd();
-    let devices = maps
-        .host_devices_fd()
-        .ok_or_else(|| invalid_data("missing Host origin devices"))?
-        .as_raw_fd();
-    let guards = arb.guards.as_raw_fd();
+) -> [Option<usize>; 2] {
+    let hook = host.hook;
+    let realm = hook.realm;
+    let HostTables {
+        meta,
+        hold,
+        slots,
+        bindings,
+        devices,
+        realms,
+    } = host.tables;
+    let guards = host.arbitration.guards;
     let [conflict, failure, unlock, held, inserted, new_flow] = b.targets();
     let [native, endpoint, publish, store_hold, guard, cached] = b.targets();
     let [missed, full, record, tcp_owner, tcp_store, tcp_failed] = b.targets();
@@ -266,12 +257,12 @@ pub(super) fn emit(
     for _ in 0..2 {
         b.update(guards, KEY, INDEX, 1);
         b.jump(JEQ_K, 0, 0, 0, guard);
-        b.jump(JNE32_K, 0, 0, -libc::EEXIST, missed);
+        b.jump(JNE32_K, 0, 0, -EEXIST, missed);
     }
-    b.stat(&operands, GatewayReason::DropHoldContention);
+    b.stat(&host.maps, GatewayReason::DropHoldContention);
     b.goto(drop);
     b.bind(missed);
-    b.stat(&operands, GatewayReason::DropHoldUnavailable);
+    b.stat(&host.maps, GatewayReason::DropHoldUnavailable);
     b.goto(drop);
     b.bind(guard);
     b.word(GUARDED, 1);
@@ -282,7 +273,7 @@ pub(super) fn emit(
     let scan_hold = b.target();
     b.load(LDX_B, 0, 10, KEY + 44);
     b.jump(JNE_K, 0, 0, 6, scan_hold);
-    for &candidate in maps.host_realms() {
+    for &candidate in realms {
         let absent = b.target();
         b.word(KEY, candidate as i32);
         b.lookup(slots, KEY);
@@ -294,12 +285,7 @@ pub(super) fn emit(
         b.bind(absent);
     }
     b.bind(scan_hold);
-    for other in maps
-        .host_realms()
-        .iter()
-        .copied()
-        .filter(|other| *other != realm)
-    {
+    for other in realms.iter().copied().filter(|other| *other != realm) {
         b.word(KEY, other as i32);
         b.lookup(hold, KEY);
         b.jump(JNE_K, 0, 0, 0, held);
@@ -334,26 +320,18 @@ pub(super) fn emit(
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.bind(new_flow);
     snapshot_identity(b, conflict);
-    let call = routing_call(b, &operands, hook.scratch, conflict, Some(IDENTITY));
+    let call = routing_call(b, &host.maps, hook.scratch, conflict, Some(IDENTITY));
     let stale = b.target();
     hook.after_policy(b, stale);
-    let replay = gateway.dns.map(|_| b.target());
+    let replay = host.dns.map(|_| b.target());
     classify_route(b, replay, native, endpoint, conflict);
     b.bind(stale);
     b.emit(ST_DW, 8, 0, 0, 0);
     b.goto(conflict);
-    let dns_call = gateway.dns.zip(replay).map(|(dns, replay)| {
+    let dns_call = host.dns.zip(replay).map(|(dns, replay)| {
         let proved = b.target();
         b.bind(replay);
-        let call = dns_shadow(
-            b,
-            dns.into(),
-            None,
-            Some(proved),
-            endpoint,
-            conflict,
-            conflict,
-        );
+        let call = dns_shadow(b, dns, None, Some(proved), endpoint, conflict, conflict);
         b.bind(proved);
         b.word(VERDICT, VERDICT_PASS);
         b.reason(GatewayReason::PassDnsD1, publish);
@@ -368,7 +346,7 @@ pub(super) fn emit(
     b.bind(publish);
     b.word(KEY, realm as i32);
     b.word(INDEX, 0);
-    b.lookup(arb.control.as_raw_fd(), INDEX);
+    b.lookup(host.arbitration.control, INDEX);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.mov(8, 0);
     ownership::issue_sequence(b, conflict);
@@ -433,7 +411,7 @@ pub(super) fn emit(
     b.store(STX_DW, 10, TUPLE + 8, 0);
     b.update(slots, KEY, TUPLE, 1);
     b.jump(JEQ_K, 0, 0, 0, record);
-    b.jump(JNE32_K, 0, 0, -libc::EEXIST, tcp_failed);
+    b.jump(JNE32_K, 0, 0, -EEXIST, tcp_failed);
     b.lookup(slots, KEY);
     b.jump(JEQ_K, 0, 0, 0, tcp_failed);
     b.store(STX_DW, 10, TCP_SLOT, 0);
@@ -450,8 +428,8 @@ pub(super) fn emit(
     b.store(STX_DW, 10, TUPLE + 24, 1);
     b.update(hold, KEY, TUPLE, 1);
     b.jump(JEQ_K, 0, 0, 0, inserted);
-    b.jump(JEQ32_K, 0, 0, -libc::E2BIG, full);
-    b.jump(JNE32_K, 0, 0, -libc::EEXIST, failure);
+    b.jump(JEQ32_K, 0, 0, -E2BIG, full);
+    b.jump(JNE32_K, 0, 0, -EEXIST, failure);
     b.lookup(hold, KEY);
     b.jump(JNE_K, 0, 0, 0, held);
     b.goto(failure);
@@ -678,7 +656,7 @@ pub(super) fn emit(
     b.load(LDX_W, 0, 10, VERDICT);
     b.jump(JNE_K, 0, 0, VERDICT_DROP, finish);
     b.copy(10, INDEX, 10, REASON, 4);
-    b.stat_index(maps.stats.as_raw_fd());
+    b.stat_index(host.maps.stats);
     b.goto(drop);
-    Ok([Some(call), dns_call])
+    [Some(call), dns_call]
 }

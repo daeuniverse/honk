@@ -20,7 +20,7 @@ const CT: GatewayCt = GatewayCt {
     tcp_state: 37,
 };
 
-fn routing() -> [bpf_insn; 2] {
+pub(super) fn routing() -> [bpf_insn; 2] {
     [(0xb7, 1), (0x95, 0)].map(|(code, imm)| bpf_insn {
         code,
         _bitfield_1: bpf_insn::new_bitfield_1(0, 0),
@@ -52,7 +52,7 @@ fn inputs(routing: &[bpf_insn]) -> GatewayOperands<'_> {
     }
 }
 
-fn assert_stream(program: &Program, expected: &[u8], routing_len: usize, case: &str) {
+pub(super) fn assert_stream(program: &Program, expected: &[u8], routing_len: usize, case: &str) {
     let (slots, tail) = expected.as_chunks::<8>();
     assert!(!slots.is_empty() && tail.is_empty());
     assert_eq!(program.len, slots.len());

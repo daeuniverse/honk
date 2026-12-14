@@ -19,6 +19,17 @@ mod bpf {
     }
 }
 
+#[cfg(all(
+    test,
+    target_os = "macos",
+    target_arch = "aarch64",
+    target_endian = "little"
+))]
+mod topology {
+    mod framing;
+    pub use framing::HostFraming;
+}
+
 #[cfg(target_os = "linux")]
 mod bpf;
 #[cfg(target_os = "linux")]

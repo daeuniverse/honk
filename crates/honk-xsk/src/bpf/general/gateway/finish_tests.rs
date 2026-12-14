@@ -259,7 +259,8 @@ fn load_errors_preserve_precedence_and_shadow_reason() {
                      message: &str,
                      budget: bool| {
             let error = b
-                .finish_for_load(routing, shadow, calls.iter().copied())
+                .finish(routing, shadow, calls.iter().copied())
+                .map_err(|e| e.into_load_error(shadow))
                 .err()
                 .unwrap();
             let tagged = shadow && budget;

@@ -30,3 +30,12 @@ two calls into a single routing suffix.
 
 Do not refresh from a candidate to make a comparison pass. Investigate the PC
 and resource role against the reference before accepting any new instruction.
+
+## Host egress
+
+The Host reference is `26e8a6d4`. The isolated Linux probe used two Host realms
+(7 and 9), a guest veth pair, real Host/arbiter maps and two BTF-backed SK_STORAGE
+maps (identity 26 and decision 27). The kernel layout and kfunc operands were
+fixed inputs, as recorded in `host/tests.rs`. Static Ethernet, bare-IP and raw-IP
+probe framing match across architectures. The raw-IP DNS replay case has a
+separate stream per architecture. No programs were loaded or attached.

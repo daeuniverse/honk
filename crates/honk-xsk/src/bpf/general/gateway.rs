@@ -9,7 +9,6 @@ mod linux;
 pub(in crate::bpf) use linux::build;
 #[cfg(target_os = "linux")]
 pub(super) use linux::build_auxiliary;
-#[cfg(target_os = "linux")]
 mod host;
 #[cfg(target_os = "linux")]
 pub(super) use host::build as build_host;

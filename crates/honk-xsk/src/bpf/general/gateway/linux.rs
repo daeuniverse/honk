@@ -2,7 +2,7 @@
 use super::*;
 
 impl AssemblyError {
-    fn into_load_error(self, shadow: bool) -> io::Error {
+    pub(super) fn into_load_error(self, shadow: bool) -> io::Error {
         match self {
             AssemblyError::Budget(message) if shadow => {
                 crate::bpf::gateway::dns_load_error("verifier_budget", invalid_data(message))
@@ -11,18 +11,6 @@ impl AssemblyError {
                 invalid_data(message)
             }
         }
-    }
-}
-
-impl GatewayBuilder {
-    pub(super) fn finish_for_load(
-        self,
-        routing: &[bpf_insn],
-        shadow: bool,
-        calls: impl Iterator<Item = usize>,
-    ) -> io::Result<Program> {
-        self.finish(routing, shadow, calls)
-            .map_err(|e| e.into_load_error(shadow))
     }
 }
 

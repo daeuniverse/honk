@@ -18,13 +18,6 @@ const RTM_DELNEXTHOPBUCKET: u16 = 117;
 const ARPHRD_IP6GRE: u16 = 823;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HostFraming {
-    Ethernet,
-    BareIp,
-    RawIpProbe,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AuxLinkInfo {
     pub ifindex: u32,
     pub mtu: u32,

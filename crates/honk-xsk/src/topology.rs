@@ -23,8 +23,10 @@ mod auxiliary;
 mod capture;
 mod tun;
 
-pub use auxiliary::{AuxLinkInfo, AuxLinkWatch, HostFraming, HostLinkChange};
+mod framing;
+pub use auxiliary::{AuxLinkInfo, AuxLinkWatch, HostLinkChange};
 pub use capture::*;
+pub use framing::HostFraming;
 pub use tun::*;
 
 const ARPHRD_RAWIP: u16 = 519;
