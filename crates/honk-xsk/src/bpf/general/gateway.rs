@@ -991,7 +991,6 @@ struct GatewayOperands<'a> {
     arbitration: Option<GuardOperands>,
 }
 
-// The declaration order is also the label allocation order.
 macro_rules! ingress_targets {
     ($($name:ident),+ $(,)?) => {
         struct IngressTargets { $($name: Target),+ }
