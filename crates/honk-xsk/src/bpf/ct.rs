@@ -1,3 +1,4 @@
+use super::encoding::{TCP_CLOSE, TCP_TIME_WAIT};
 use super::{bpf, bpf_fd, invalid_data, object_info};
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use std::io::{self, Read as _};
@@ -11,9 +12,6 @@ const VMLINUX: &str = "/sys/kernel/btf/vmlinux";
 const CONNTRACK: &str = "/sys/kernel/btf/nf_conntrack";
 static TCX_STRUCT_SIZES: OnceLock<[usize; 3]> = OnceLock::new();
 static CT_TCP_STATE: OnceLock<i16> = OnceLock::new();
-
-pub(super) const TCP_TIME_WAIT: i32 = 7;
-pub(super) const TCP_CLOSE: i32 = 8;
 
 struct Bounds {
     base: usize,

@@ -10,6 +10,9 @@ tests=(
     bpf::general::gateway::emit::tests::labels_count_both_scalar_slots_and_stack_operations
     bpf::general::gateway::emit::tests::cold_route_call_clears_parser_history_before_passing_scratch
     bpf::general::gateway::emit::tests::dns_bytecode_retains_busy_until_the_final_exchange
+    bpf::general::gateway::ingress_tests::physical_xdp_matches_linux_boot_and_data_slots
+    bpf::general::gateway::ingress_tests::xdp_preserves_independent_kfunc_indices
+    bpf::general::gateway::ingress_tests::managed_dns_replay_targets_one_route_and_keeps_map_roles
     bpf::encoding::tests::gateway_function_btf_has_two_global_typed_entry_points
     bpf::general::gateway::finish_tests::cold_call_and_branch_land_after_scratch_release
     bpf::general::gateway::finish_tests::patches_calls_branches_and_routing_suffix
@@ -18,7 +21,7 @@ tests=(
     bpf::general::gateway::finish_tests::backward_displacement_includes_negative_i16_limit
 )
 case $(uname -s) in
-    Darwin) expected=11 ;;
+    Darwin) expected=14 ;;
     Linux)
         tests+=(
             bpf::general::gateway::tests::epoch_index_matches_all_canonical_address_words
@@ -26,7 +29,7 @@ case $(uname -s) in
             bpf::tests::gateway_routing_validation_preserves_branches_and_map_authority
             bpf::tests::only_shadow_e2big_is_a_program_verifier_budget_failure
         )
-        expected=15 ;;
+        expected=18 ;;
     *) fail 2 'requires Linux or Apple Silicon' ;;
 esac
 [[ ${#tests[@]} == "$expected" && $(printf '%s\n' "${tests[@]}" | sort -u | grep -c .) == "$expected" ]] ||

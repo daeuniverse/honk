@@ -15,14 +15,15 @@ pub(super) const TCX_DROP: i32 = 2;
 
 #[derive(Clone, Copy)]
 pub(super) struct Ingress {
-    devices: RawFd,
-    gate: RawFd,
-    realms: RawFd,
+    pub(super) devices: RawFd,
+    pub(super) gate: RawFd,
+    pub(super) realms: RawFd,
     pub(super) scratch: RawFd,
-    realm: u32,
+    pub(super) realm: u32,
 }
 
 impl Ingress {
+    #[cfg(target_os = "linux")]
     pub(super) fn new(pair: &crate::AuxDevicePair, maps: &GatewayMaps, realm: u32) -> Self {
         Self {
             devices: pair.device_fd(),
@@ -49,8 +50,6 @@ impl Ingress {
     }
 
     pub(super) fn authorize(self, b: &mut GatewayBuilder, foreign: Target, stale: Target) {
-        use crate::bpf::tcx_aux::{INNER_SLOT, OUTER_SLOT};
-
         // An attachment racing numeric ifindex reuse has no authority on its new device.
         b.word(INDEX, OUTER_SLOT);
         b.lookup(self.devices, INDEX);
@@ -122,5 +121,5 @@ pub(super) fn special_ipv6(b: &mut GatewayBuilder, pass: Target) {
     }
 }
 
-#[cfg(all(test, target_endian = "little"))]
+#[cfg(all(test, target_os = "linux", target_endian = "little"))]
 pub(super) mod tests;

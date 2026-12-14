@@ -51,6 +51,29 @@ pub(super) const JA: u8 = 0x05;
 pub(super) const CALL: u8 = 0x85;
 pub(super) const EXIT: u8 = 0x95;
 
+pub(super) const XDP_DROP: i32 = 1;
+pub(super) const XDP_PASS: i32 = 2;
+pub(super) const LDX_H: u8 = 0x69;
+pub(super) const ADD_X: u8 = 0x0f;
+pub(super) const LSH_K: u8 = 0x67;
+pub(super) const RSH_K: u8 = 0x77;
+pub(super) const BE16: u8 = 0xdc;
+pub(super) const JGT_K: u8 = 0x25;
+pub(super) const JGT_X: u8 = 0x2d;
+pub(super) const JGE_K: u8 = 0x35;
+pub(super) const JSET_K: u8 = 0x45;
+pub(super) const JNE_K: u8 = 0x55;
+pub(super) const JNE_X: u8 = 0x5d;
+pub(super) const JNE32_K: u8 = 0x56;
+pub(super) const JLT_K: u8 = 0xa5;
+pub(super) const ST_H: u8 = 0x6a;
+pub(super) const STX_H: u8 = 0x6b;
+pub(super) const OR_K: u8 = 0x47;
+pub(super) const TCP_TIME_WAIT: i32 = 7;
+pub(super) const TCP_CLOSE: i32 = 8;
+pub(super) const OUTER_SLOT: i32 = 0;
+pub(super) const INNER_SLOT: i32 = 1;
+
 pub(super) struct Program {
     pub(super) insns: Vec<Insn>,
     pub(super) len: usize,

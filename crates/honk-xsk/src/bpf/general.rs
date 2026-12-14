@@ -4,10 +4,6 @@ use honk_ebpf_common::xdp::{
     HIDDEN_VLAN, INLINE_VLAN, METADATA_LEN, METADATA_VERSION, RX_VLAN_CHECKED,
 };
 
-const ST_H: u8 = 0x6a;
-const STX_H: u8 = 0x6b;
-const OR_K: u8 = 0x47;
-
 fn patch(b: &mut Builder, at: usize) {
     let offset = b
         .program

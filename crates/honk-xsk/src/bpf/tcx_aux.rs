@@ -10,8 +10,6 @@ use honk_netstack::{MemoryBudget, MemoryReservation};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) const OUTER_SLOT: i32 = 0;
-pub(super) const INNER_SLOT: i32 = 1;
 const TCX_INGRESS: u32 = 46;
 const TCX_EGRESS: u32 = 47;
 const SCHED_CLS: u32 = 3;

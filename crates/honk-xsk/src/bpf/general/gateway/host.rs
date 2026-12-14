@@ -59,7 +59,7 @@ fn attached_reply(b: &mut GatewayBuilder, ct: &crate::HostConntrack, reply: Targ
         let missing = b.target();
         let release = b.target();
         let retry = b.target();
-        lookup_conntrack(b, &ct.lookup.0, reverse);
+        lookup_conntrack(b, (&ct.lookup.0).into(), reverse);
         b.jump(JEQ_K, 0, 0, 0, missing);
         b.mov(1, 0);
         b.imm(7, 1);
@@ -280,6 +280,7 @@ pub(in crate::bpf::general) fn build(
         .guards
         .as_raw_fd();
     let maps = gateway.maps;
+    let operands = MapOperands::from(maps);
     let hook = auxiliary::Ingress::new(pair, maps, realm);
     let mut b = GatewayBuilder::new();
     b.host_broadcasts = Some(pair.host_broadcasts_fd()?.as_raw_fd());
@@ -381,7 +382,7 @@ pub(in crate::bpf::general) fn build(
     b.bind(frag_pass);
     b.reason(GatewayReason::PassFragment, finish);
     b.bind(miss);
-    b.stat(maps, GatewayReason::FragmentMiss);
+    b.stat(&operands, GatewayReason::FragmentMiss);
     b.goto(drop);
     for (label, reason) in [
         (pass, GatewayReason::PassNonTransport),
@@ -426,7 +427,7 @@ pub(in crate::bpf::general) fn build(
     b.jump(JGT_X, 0, 1, 0, drop);
     b.update(maps.fragments.as_raw_fd(), FRAGMENT, VALUE, 0);
     b.jump(JEQ_K, 0, 0, 0, completed);
-    b.stat(maps, GatewayReason::FragmentVerdictInsertFailed);
+    b.stat(&operands, GatewayReason::FragmentVerdictInsertFailed);
     b.goto(drop);
     b.bind(completed);
     b.copy(10, INDEX, 10, REASON, 4);
@@ -454,13 +455,13 @@ pub(in crate::bpf::general) fn build(
     b.imm(6, TC_ACT_REDIRECT);
     b.goto(release);
     b.bind(queue_capacity);
-    b.stat(maps, GatewayReason::HostQueueCapacity);
+    b.stat(&operands, GatewayReason::HostQueueCapacity);
     b.goto(drop);
     b.bind(bad);
-    b.stat(maps, GatewayReason::UnclassifiableHeader);
+    b.stat(&operands, GatewayReason::UnclassifiableHeader);
     b.goto(drop);
     b.bind(stale);
-    b.stat(maps, GatewayReason::UnknownRealm);
+    b.stat(&operands, GatewayReason::UnknownRealm);
     b.bind(drop);
     b.imm(6, auxiliary::TCX_DROP);
     b.bind(release);
@@ -474,7 +475,7 @@ pub(in crate::bpf::general) fn build(
     b.store(STX_W, 9, SKB_MARK, 7);
     b.store(STX_W, 9, SKB_PRIORITY, 8);
     b.bind(release_failed);
-    b.stat(maps, GatewayReason::HoldGuardReleaseFailed);
+    b.stat(&operands, GatewayReason::HoldGuardReleaseFailed);
     b.imm(6, auxiliary::TCX_DROP);
     b.bind(exit);
     b.mov(0, 6);

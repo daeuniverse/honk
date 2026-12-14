@@ -4,6 +4,7 @@ on:
     branches: [main, dev]
     paths: &paths
       - 'crates/honk-xsk/**'
+      - 'crates/honk-ebpf-common/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain*'

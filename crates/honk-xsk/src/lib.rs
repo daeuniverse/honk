@@ -15,11 +15,7 @@ mod bpf {
     mod encoding;
     mod routing;
     mod general {
-        mod gateway {
-            mod assembly;
-            mod emit;
-            mod finish_tests;
-        }
+        mod gateway;
     }
 }
 

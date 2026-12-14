@@ -76,8 +76,6 @@ const XDP_FLAGS_UPDATE_IF_NOEXIST: u32 = 1;
 #[cfg(test)]
 const XDP_FLAGS_REPLACE: u32 = 1 << 4;
 const XDP_FLAGS_DRV_MODE: u32 = 4;
-const XDP_DROP: i32 = 1;
-const XDP_PASS: i32 = 2;
 const MAX_QUEUES: u32 = 256;
 
 #[repr(C)]
@@ -944,20 +942,6 @@ fn parse_link_messages(bytes: &[u8], sequence: u32, ifindex: u32) -> io::Result<
     }
     Ok(found)
 }
-
-const LDX_H: u8 = 0x69;
-const ADD_X: u8 = 0x0f;
-const LSH_K: u8 = 0x67;
-const RSH_K: u8 = 0x77;
-const BE16: u8 = 0xdc;
-const JGT_K: u8 = 0x25;
-const JGT_X: u8 = 0x2d;
-const JGE_K: u8 = 0x35;
-const JSET_K: u8 = 0x45;
-const JNE_K: u8 = 0x55;
-const JNE_X: u8 = 0x5d;
-const JNE32_K: u8 = 0x56;
-const JLT_K: u8 = 0xa5;
 
 #[derive(Clone, Copy)]
 #[repr(usize)]

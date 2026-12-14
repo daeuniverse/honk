@@ -24,10 +24,7 @@ fn require_origin_gate(
     b.lookup(devices, TUPLE);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.mov(6, 0);
-    for slot in [
-        crate::bpf::tcx_aux::OUTER_SLOT,
-        crate::bpf::tcx_aux::INNER_SLOT,
-    ] {
+    for slot in [OUTER_SLOT, INNER_SLOT] {
         b.mov(1, 6);
         b.word(INDEX, slot);
         b.address(2, INDEX);
@@ -238,6 +235,7 @@ pub(super) fn emit(
     drop: Target,
 ) -> io::Result<[Option<usize>; 2]> {
     let maps = gateway.maps;
+    let operands = MapOperands::from(maps);
     let arb = gateway
         .arbitration
         .ok_or_else(|| invalid_data("Host gateway requires tuple arbitration"))?;
@@ -287,10 +285,10 @@ pub(super) fn emit(
         b.jump(JEQ_K, 0, 0, 0, guard);
         b.jump(JNE32_K, 0, 0, -libc::EEXIST, missed);
     }
-    b.stat(maps, GatewayReason::DropHoldContention);
+    b.stat(&operands, GatewayReason::DropHoldContention);
     b.goto(drop);
     b.bind(missed);
-    b.stat(maps, GatewayReason::DropHoldUnavailable);
+    b.stat(&operands, GatewayReason::DropHoldUnavailable);
     b.goto(drop);
     b.bind(guard);
     b.word(GUARDED, 1);
@@ -353,7 +351,7 @@ pub(super) fn emit(
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.bind(new_flow);
     snapshot_identity(b, conflict);
-    let call = routing_call(b, maps, hook.scratch, conflict, Some(IDENTITY));
+    let call = routing_call(b, &operands, hook.scratch, conflict, Some(IDENTITY));
     let stale = b.target();
     hook.after_policy(b, stale);
     let replay = gateway.dns.map(|_| b.target());
@@ -364,7 +362,15 @@ pub(super) fn emit(
     let dns_call = gateway.dns.zip(replay).map(|(dns, replay)| {
         let proved = b.target();
         b.bind(replay);
-        let call = dns_shadow(b, dns, None, Some(proved), endpoint, conflict, conflict);
+        let call = dns_shadow(
+            b,
+            dns.into(),
+            None,
+            Some(proved),
+            endpoint,
+            conflict,
+            conflict,
+        );
         b.bind(proved);
         b.word(VERDICT, VERDICT_PASS);
         b.reason(GatewayReason::PassDnsD1, publish);

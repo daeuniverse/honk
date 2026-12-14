@@ -31,9 +31,7 @@ pub(super) struct GatewayBuilder {
     pub(super) program: Program,
     pub(super) labels: Vec<Option<usize>>,
     pub(super) jumps: Vec<(usize, Target)>,
-    #[cfg(target_os = "linux")]
     pub(super) auxiliary: Option<super::auxiliary::Ingress>,
-    #[cfg(target_os = "linux")]
     pub(super) host_broadcasts: Option<std::os::fd::RawFd>,
 }
 
@@ -43,9 +41,7 @@ impl GatewayBuilder {
             program: Program::new(),
             labels: Vec::new(),
             jumps: Vec::new(),
-            #[cfg(target_os = "linux")]
             auxiliary: None,
-            #[cfg(target_os = "linux")]
             host_broadcasts: None,
         }
     }
