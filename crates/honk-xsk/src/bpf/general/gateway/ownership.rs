@@ -4,14 +4,14 @@ use honk_ebpf_common::xdp_gateway::{
 };
 
 // These slots are dead after the local-address check. CT reuses TUPLE on a lost insertion.
-const DNS_EPOCH: i16 = LOCAL;
-const PENDING: i16 = LOCAL + 8;
+pub(super) const DNS_EPOCH: i16 = LOCAL;
+pub(super) const PENDING: i16 = LOCAL + 8;
 const JEQ_X: u8 = 0x1d;
 const FETCH_ADD: i32 = 1;
 
-pub(super) struct Owner<'a> {
-    arb: &'a crate::GatewayArbitration,
-    ct: GatewayCt<'a>,
+pub(super) struct Owner {
+    arb: GuardOperands,
+    ct: GatewayCt,
     pub(super) bad: Target,
     pub(super) stale: Option<Target>,
     pub(super) qualified: Target,
@@ -24,12 +24,8 @@ pub(super) struct Owner<'a> {
     unlock: Target,
 }
 
-impl<'a> Owner<'a> {
-    pub(super) fn new(
-        b: &mut GatewayBuilder,
-        arb: &'a crate::GatewayArbitration,
-        ct: GatewayCt<'a>,
-    ) -> Self {
+impl Owner {
+    pub(super) fn new(b: &mut GatewayBuilder, arb: GuardOperands, ct: GatewayCt) -> Self {
         Self {
             arb,
             ct,
@@ -58,17 +54,16 @@ impl<'a> Owner<'a> {
 
     fn control(&self, b: &mut GatewayBuilder, unavailable: Target) {
         b.word(INDEX, 0);
-        b.lookup(self.arb.control.as_raw_fd(), INDEX);
+        b.lookup(self.arb.control, INDEX);
         b.jump(JEQ_K, 0, 0, 0, unavailable);
         b.mov(8, 0);
     }
 
-    fn acquire(&self, b: &mut GatewayBuilder, maps: &GatewayMaps, drop: Target) {
-        let acquired = b.target();
-        let unavailable = b.target();
+    fn acquire(&self, b: &mut GatewayBuilder, maps: &MapOperands, drop: Target) {
+        let [acquired, unavailable] = b.targets();
         b.word(INDEX, 1);
         for _ in 0..2 {
-            b.update(self.arb.guards.as_raw_fd(), KEY, INDEX, 1);
+            b.update(self.arb.guards, KEY, INDEX, 1);
             b.jump(JEQ_K, 0, 0, 0, acquired);
             b.jump(JNE32_K, 0, 0, -libc::EEXIST, unavailable);
         }
@@ -81,10 +76,10 @@ impl<'a> Owner<'a> {
     }
 
     // Only pointers obtained under our own exact-key guard reach either timestamp write.
-    fn read_owner(&self, b: &mut GatewayBuilder, maps: &GatewayMaps) {
+    fn read_owner(&self, b: &mut GatewayBuilder, maps: &MapOperands) {
         let ct = b.target();
         b.word(PENDING, 0);
-        b.lookup(maps.hold.as_raw_fd(), KEY);
+        b.lookup(maps.hold, KEY);
         b.jump(JEQ_K, 0, 0, 0, ct);
         b.load(LDX_DW, 1, 0, 0);
         b.emit(RSH_K, 1, 0, 0, HOLD_NATIVE.trailing_zeros() as i32);
@@ -101,17 +96,14 @@ impl<'a> Owner<'a> {
     pub(super) fn observe(
         &self,
         b: &mut GatewayBuilder,
-        gateway: &GatewayLoad<'_>,
+        gateway: &GatewayOperands<'_>,
         data: bool,
         d1: Target,
         pass: Target,
         drop: Target,
     ) {
-        let guard = b.target();
-        let original = b.target();
-        let reply = b.target();
-        let error = b.target();
-        b.lookup(gateway.maps.hold.as_raw_fd(), KEY);
+        let [guard, original, reply, error] = b.targets();
+        b.lookup(gateway.maps.hold, KEY);
         b.jump(JNE_K, 0, 0, 0, guard);
         // Established native traffic needs no guard update and no second lookup.
         conntrack(b, self.ct, guard, error, original, reply);
@@ -154,7 +146,7 @@ impl<'a> Owner<'a> {
         if b.auxiliary.is_some() && reject_pending {
             self.pending_conflicts(b);
         }
-        b.load(LDX_B, 0, 10, KEY + 44);
+        b.load(LDX_B, 0, 10, key::PROTO);
         b.jump(JEQ_K, 0, 0, 17, d1);
         b.load(LDX_W, 0, 10, TCP_FLAGS);
         b.emit(AND_K, 0, 0, 0, 0x17);
@@ -171,7 +163,7 @@ impl<'a> Owner<'a> {
     pub(super) fn finish(
         &self,
         b: &mut GatewayBuilder,
-        gateway: &GatewayLoad<'_>,
+        gateway: &GatewayOperands<'_>,
         data: bool,
         final_pass: Target,
         drop: Target,
@@ -187,9 +179,7 @@ impl<'a> Owner<'a> {
         b.bind(refreshed);
         self.verdict(b, GatewayReason::XskEndpointHold, VERDICT_ENDPOINT);
 
-        let hit = b.target();
-        let pass = b.target();
-        let retire_failed = b.target();
+        let [hit, pass, retire_failed] = b.targets();
         b.bind(self.ct_original);
         b.reason(GatewayReason::PassCtOriginal, hit);
         b.bind(self.ct_reply);
@@ -198,7 +188,7 @@ impl<'a> Owner<'a> {
         b.load(LDX_W, 0, 10, PENDING);
         b.jump(JEQ_K, 0, 0, 0, pass);
         self.control(b, retire_failed);
-        delete(b, gateway.maps.hold.as_raw_fd());
+        delete(b, gateway.maps.hold);
         b.jump(JNE_K, 0, 0, 0, retire_failed);
         // No other legitimate refund can consume this deleted row's still-outstanding credit.
         b.load(LDX_DW, 0, 8, 0);
@@ -228,7 +218,7 @@ impl<'a> Owner<'a> {
         }
 
         b.bind(self.unlock);
-        delete(b, self.arb.guards.as_raw_fd());
+        delete(b, self.arb.guards);
         let released = b.target();
         b.jump(JEQ_K, 0, 0, 0, released);
         b.stat(gateway.maps, GatewayReason::HoldGuardReleaseFailed);
@@ -238,21 +228,17 @@ impl<'a> Owner<'a> {
         b.jump(JNE_K, 0, 0, VERDICT_DROP, final_pass);
         b.load(LDX_W, 0, 10, REASON);
         b.store(STX_W, 10, INDEX, 0);
-        b.stat_index(gateway.maps.stats.as_raw_fd());
+        b.stat_index(gateway.maps.stats);
         b.goto(drop);
     }
 
-    fn insert(&self, b: &mut GatewayBuilder, gateway: &GatewayLoad<'_>) {
-        let allocate = b.target();
-        let endpoint = b.target();
-        let raced = b.target();
-        let failed = b.target();
-        let retry = b.target();
+    fn insert(&self, b: &mut GatewayBuilder, gateway: &GatewayOperands<'_>) {
+        let [allocate, endpoint, raced, failed, retry] = b.targets();
         if gateway.dns.is_some() {
             let unauthorized = b.target();
             b.goto(unauthorized);
             b.bind(self.qualified);
-            b.load(LDX_H, 0, 10, KEY + 42);
+            b.load(LDX_H, 0, 10, key::DPORT);
             b.jump(JEQ_K, 0, 0, u16::from_be(53) as i32, unauthorized);
             b.load(LDX_W, 0, 10, PENDING);
             b.jump(JNE_K, 0, 0, 0, retry);
@@ -272,8 +258,7 @@ impl<'a> Owner<'a> {
         b.helper(5);
         b.store(STX_DW, 10, VALUE + 8, 0);
         if gateway.dns.is_some() {
-            let capped = b.target();
-            let inserted = b.target();
+            let [capped, inserted] = b.targets();
             b.load(LDX_DW, 0, 10, DNS_EPOCH);
             b.jump(JEQ_K, 0, 0, 0, endpoint);
             increment_below(b, 0, NATIVE_PENDING_CAP, capped, endpoint);
@@ -281,7 +266,7 @@ impl<'a> Owner<'a> {
             b.constant(2, HOLD_NATIVE);
             b.emit(ADD_X, 1, 2, 0, 0);
             b.store(STX_DW, 10, VALUE, 1);
-            b.update(gateway.maps.hold.as_raw_fd(), KEY, VALUE, 1);
+            b.update(gateway.maps.hold, KEY, VALUE, 1);
             b.jump(JEQ_K, 0, 0, 0, inserted);
             refund(b);
             b.jump(JEQ32_K, 0, 0, -libc::EEXIST, raced);
@@ -298,7 +283,7 @@ impl<'a> Owner<'a> {
             b.stat(gateway.maps, GatewayReason::DnsNativePendingCapped);
         }
         b.bind(endpoint);
-        b.update(gateway.maps.hold.as_raw_fd(), KEY, VALUE, 1);
+        b.update(gateway.maps.hold, KEY, VALUE, 1);
         b.jump(JEQ32_K, 0, 0, -libc::EEXIST, raced);
         b.jump(JNE_K, 0, 0, 0, failed);
         self.verdict(b, GatewayReason::XskNewFlow, VERDICT_ENDPOINT);
@@ -322,7 +307,7 @@ impl<'a> Owner<'a> {
             b.load(LDX_DW, 6, 10, DNS_EPOCH);
             b.jump(JEQ_K, 6, 0, 0, self.conflict);
             emit_dns_epoch_index(b);
-            b.lookup(dns.epochs.as_raw_fd(), INDEX);
+            b.lookup(dns.epochs, INDEX);
             b.jump(JEQ_K, 0, 0, 0, self.conflict);
             b.load(LDX_DW, 0, 0, 0);
             b.jump(JNE_X, 0, 6, 0, self.conflict);
@@ -386,8 +371,7 @@ mod tests {
 
     fn allocation(mut cell: u64, writes: &[u64]) -> (i32, u64) {
         let mut b = GatewayBuilder::new();
-        let full = b.target();
-        let busy = b.target();
+        let [full, busy] = b.targets();
         increment_below(&mut b, 0, NATIVE_PENDING_CAP, full, busy);
         b.imm(0, 1);
         b.emit(EXIT, 0, 0, 0, 0);
@@ -506,7 +490,7 @@ mod tests {
             .unwrap();
         let proto = frame
             .len()
-            .checked_add_signed(isize::from(KEY + 44))
+            .checked_add_signed(isize::from(key::PROTO))
             .unwrap();
         for (protocol, state, allowed) in [
             (17, 0u32, 1),

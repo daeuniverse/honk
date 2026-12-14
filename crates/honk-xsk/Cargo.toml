@@ -8,7 +8,7 @@ repository.workspace = true
 [features]
 host = []
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 aya-obj.workspace = true
 honk-ebpf-common.workspace = true

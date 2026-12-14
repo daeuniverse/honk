@@ -1,0 +1,42 @@
+name: Gateway codegen
+on:
+  push:
+    branches: [main, dev]
+    paths: &paths
+      - 'crates/honk-xsk/**'
+      - 'crates/honk-ebpf-common/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain*'
+      - '.cargo/**'
+      - 'ci/test-gateway-codegen.sh'
+      - '.github/workflows/gateway-codegen.yml'
+  pull_request:
+    branches: [main, dev]
+    paths: *paths
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('ci-{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  gateway-codegen:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install workspace toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Test Linux Gateway code generation
+        run: |
+          case "${{ matrix.runner }}" in
+            ubuntu-24.04) test "$(uname -m)" = x86_64 ;;
+            ubuntu-24.04-arm) test "$(uname -m)" = aarch64 ;;
+          esac
+          bash ci/test-gateway-codegen.sh

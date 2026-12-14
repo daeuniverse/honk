@@ -6,27 +6,39 @@ use honk_ebpf_common::xdp_gateway::{HOLD_MANAGED, HOLD_NATIVE, HostFlowMeta, Hos
 use std::mem::offset_of;
 
 mod flow;
+mod resolve;
+pub(in crate::bpf::general) use resolve::build;
+#[cfg(all(
+    test,
+    target_endian = "little",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod tests;
 
-const HOST_META: i16 = QUOTE_AVAILABLE - size_of::<HostFlowMeta>() as i16;
+stack::slots! {
+    -480, 480 + QUOTE_AVAILABLE;
+    HOST_META = QUOTE_AVAILABLE - size_of::<HostFlowMeta>() as i16, 88, 8;
+    DECISION = HOST_META - 8, 8, 8;
+    OLD_STATE = DECISION - 4, 4, 4;
+    DISCONNECTS = OLD_STATE - 4, 4, 4;
+    ISN = DISCONNECTS - 4, 4, 4;
+    PURE_SYN = ISN - 4, 4, 4;
+    MATCHED = PURE_SYN - 4, 4, 4;
+    STAMP = MATCHED - 12, 8, 8;
+    FULL_SOCKET = STAMP - 8, 8, 8;
+    CLASSIFIED_NS = FULL_SOCKET - 8, 8, 8;
+    IDENTITY_PTR = CLASSIFIED_NS - 8, 8, 8;
+    GUARDED = IDENTITY_PTR - 4, 4, 4;
+}
 const IDENTITY: i16 = HOST_META + offset_of!(HostFlowMeta, pid) as i16;
-const DECISION: i16 = HOST_META - 8;
-const OLD_STATE: i16 = DECISION - 4;
-const DISCONNECTS: i16 = OLD_STATE - 4;
-const ISN: i16 = DISCONNECTS - 4;
-const PURE_SYN: i16 = ISN - 4;
-const MATCHED: i16 = PURE_SYN - 4;
-const STAMP: i16 = MATCHED - 12;
-const FULL_SOCKET: i16 = STAMP - 8;
-const CLASSIFIED_NS: i16 = FULL_SOCKET - 8;
-const IDENTITY_PTR: i16 = CLASSIFIED_NS - 8;
-const GUARDED: i16 = IDENTITY_PTR - 4;
+const _: () = assert!(stack::fits(HOST_META, 88, &[(IDENTITY, 56, 4)]));
 // Host does not use the physical XDP metadata staging area.
-const TCP_SLOT: i16 = META;
-const TCP_SLOT_REALM: i16 = META + 8;
-const HOST_L2_LEN: i16 = META + 12;
-const _: () = assert!(
-    TCP_SLOT + 8 <= TCP_SLOT_REALM && TCP_SLOT_REALM + 4 <= HOST_L2_LEN && HOST_L2_LEN + 4 <= VALUE
-);
+stack::slots! {
+    META, 32;
+    HOST_L2_LEN = META + 12, 4, 4;
+    TCP_SLOT_REALM = META + 8, 4, 4;
+    TCP_SLOT = META, 8, 8;
+}
 const SKB_MARK: i16 = 8;
 const SKB_PRIORITY: i16 = 32;
 const TC_ACT_REDIRECT: i32 = 7;
@@ -36,15 +48,12 @@ const ATOMIC_W: u8 = 0xc3;
 const OR_X: u8 = 0x4f;
 
 const _: () = assert!(size_of::<HostFlowMeta>() == 88 && size_of::<HostSkIdentity>() == 56);
-const _: () = assert!(GUARDED >= -480);
-const _: () = assert!(HOST_META + size_of::<HostFlowMeta>() as i16 <= QUOTE_AVAILABLE);
 
-fn attached_reply(b: &mut GatewayBuilder, ct: &crate::HostConntrack, reply: Target, bad: Target) {
-    let done = b.target();
-    let tracked_reply = b.target();
+fn attached_reply(b: &mut GatewayBuilder, host: &HostOperands<'_>, reply: Target, bad: Target) {
+    let [done, tracked_reply] = b.targets();
     b.mov(1, 9);
-    b.emit(CALL, 0, 2, 0, ct.cast);
-    b.load(LDX_DW, 3, 0, ct.nfct);
+    b.emit(CALL, 0, 2, 0, host.layout.cast);
+    b.load(LDX_DW, 3, 0, host.layout.nfct);
     b.mov(1, 3);
     b.emit(AND_K, 1, 0, 0, 7);
     b.jump(JEQ_K, 1, 0, 3, tracked_reply); // IP_CT_ESTABLISHED_REPLY
@@ -56,15 +65,13 @@ fn attached_reply(b: &mut GatewayBuilder, ct: &crate::HostConntrack, reply: Targ
     // reference, including zone.id (directional zones can also match a zone-zero lookup).
     b.mov(6, 3);
     for reverse in [false, true] {
-        let missing = b.target();
-        let release = b.target();
-        let retry = b.target();
-        lookup_conntrack(b, &ct.lookup.0, reverse);
+        let [missing, release, retry] = b.targets();
+        lookup_conntrack(b, host.lookup, reverse);
         b.jump(JEQ_K, 0, 0, 0, missing);
         b.mov(1, 0);
         b.imm(7, 1);
         b.jump(JNE_X, 1, 6, 0, release);
-        if let Some(zone) = ct.zone {
+        if let Some(zone) = host.layout.zone {
             b.load(LDX_H, 7, 1, zone);
         } else {
             b.imm(7, 0);
@@ -74,8 +81,8 @@ fn attached_reply(b: &mut GatewayBuilder, ct: &crate::HostConntrack, reply: Targ
             CALL,
             0,
             2,
-            ct.lookup.0.release_offset,
-            ct.lookup.0.release as i32,
+            host.lookup.release_offset,
+            host.lookup.release as i32,
         );
         b.jump(JEQ_K, 7, 0, 0, reply);
         b.goto(retry);
@@ -87,15 +94,15 @@ fn attached_reply(b: &mut GatewayBuilder, ct: &crate::HostConntrack, reply: Targ
     b.bind(done);
 }
 
-fn storage(b: &mut GatewayBuilder, fd: BorrowedFd<'_>, socket: u8, create: bool) {
+fn storage(b: &mut GatewayBuilder, fd: RawFd, socket: u8, create: bool) {
     b.mov(2, socket);
-    b.map(1, fd.as_raw_fd());
+    b.map(1, fd);
     b.imm(3, 0);
     b.imm(4, i32::from(create));
     b.helper(bpf_func_id::BPF_FUNC_sk_storage_get as i32);
 }
 
-fn identify_socket(b: &mut GatewayBuilder, host: &HostGatewayLoad<'_>, own: Target) {
+fn identify_socket(b: &mut GatewayBuilder, host: &HostOperands<'_>, own: Target) {
     let done = b.target();
     b.emit(ST_DW, 10, 0, IDENTITY_PTR, 0);
     b.emit(ST_DW, 10, 0, FULL_SOCKET, 0);
@@ -134,10 +141,9 @@ fn snapshot_identity(b: &mut GatewayBuilder, bad: Target) {
     b.bind(done);
 }
 
-fn transport(b: &mut GatewayBuilder, maps: &GatewayMaps, pass: Target, local: Target, bad: Target) {
-    let udp = b.target();
-    let ports = b.target();
-    b.store(STX_W, 10, KEY + 44, 5);
+fn transport(b: &mut GatewayBuilder, maps: &MapOperands, pass: Target, local: Target, bad: Target) {
+    let [udp, ports] = b.targets();
+    b.store(STX_W, 10, key::PROTO, 5);
     b.word(PURE_SYN, 0);
     b.word(ISN, 0);
     b.jump(JEQ_K, 5, 0, 17, udp);
@@ -175,14 +181,14 @@ fn transport(b: &mut GatewayBuilder, maps: &GatewayMaps, pass: Target, local: Ta
         }
     }
     b.bind(ports);
-    b.copy(10, KEY + 40, 6, 0, 4);
+    b.copy(10, key::SPORT, 6, 0, 4);
     let remote = b.target();
-    b.load(LDX_H, 0, 10, KEY + 42);
+    b.load(LDX_H, 0, 10, key::DPORT);
     b.jump(JEQ_K, 0, 0, i32::from(u16::from_be(53)), remote);
-    b.copy(10, LOCAL, 10, KEY + 4, 4);
-    b.copy(10, LOCAL + 4, 10, KEY + 24, 16);
+    b.copy(10, LOCAL, 10, key::FAMILY, 4);
+    b.copy(10, LOCAL + 4, 10, key::DST, 16);
     b.word(INDEX, 0);
-    b.lookup(maps.local_root.as_raw_fd(), INDEX);
+    b.lookup(maps.local_root, INDEX);
     b.jump(JEQ_K, 0, 0, 0, bad);
     b.mov(1, 0);
     b.address(2, LOCAL);
@@ -268,38 +274,46 @@ pub(super) fn check_record_length(b: &mut GatewayBuilder, framing: HostFraming, 
     );
 }
 
-pub(in crate::bpf::general) fn build(
-    pair: &crate::AuxDevicePair,
-    realm: u32,
-    gateway: &GatewayLoad<'_>,
-    host: &HostGatewayLoad<'_>,
-) -> io::Result<Program> {
-    let guards = gateway
-        .arbitration
-        .ok_or_else(|| invalid_data("Host gateway requires tuple arbitration"))?
-        .guards
-        .as_raw_fd();
-    let maps = gateway.maps;
-    let hook = auxiliary::Ingress::new(pair, maps, realm);
+struct HostTables<'a> {
+    meta: RawFd,
+    hold: RawFd,
+    slots: RawFd,
+    bindings: RawFd,
+    devices: RawFd,
+    realms: &'a [u32],
+}
+
+struct HostOperands<'a> {
+    hook: auxiliary::Ingress,
+    broadcasts: RawFd,
+    binding: u64,
+    framing: HostFraming,
+    bypass_mark: u32,
+    honk_pid: Option<u32>,
+    identity: RawFd,
+    decision: RawFd,
+    layout: &'a HostLayout,
+    lookup: CtCalls,
+    end_limit: i32,
+    tables: HostTables<'a>,
+    arbitration: GuardOperands,
+    maps: MapOperands,
+    dns: Option<DnsOperands>,
+}
+
+fn emit_host(
+    host: &HostOperands<'_>,
+    routing: &[bpf_insn],
+    shadow: bool,
+) -> Result<Program, AssemblyError> {
+    let maps = &host.maps;
+    let hook = host.hook;
     let mut b = GatewayBuilder::new();
-    b.host_broadcasts = Some(pair.host_broadcasts_fd()?.as_raw_fd());
+    b.host_broadcasts = Some(host.broadcasts);
     b.auxiliary = Some(hook);
-    let next = b.target();
-    let bad = b.target();
-    let drop = b.target();
-    let queue_capacity = b.target();
-    let stale = b.target();
-    let ipv4 = b.target();
-    let ipv6 = b.target();
-    let parsed = b.target();
-    let later = b.target();
-    let pass = b.target();
-    let local = b.target();
-    let reply = b.target();
-    let finish = b.target();
-    let forward = b.target();
-    let release = b.target();
-    let exit = b.target();
+    let [next, bad, drop, queue_capacity, stale, ipv4] = b.targets();
+    let [ipv6, parsed, later, pass, local, reply] = b.targets();
+    let [finish, forward, release, exit] = b.targets();
     b.mov(9, 1);
     b.word(GUARDED, 0);
     b.load(LDX_W, 0, 9, 36);
@@ -311,13 +325,13 @@ pub(in crate::bpf::general) fn build(
     // __dev_queue_xmit resets the MAC header to data. Redirect to IFF_TUN strips
     // skb_network_offset, which must agree with the frame actually being parsed.
     b.mov(1, 9);
-    b.emit(CALL, 0, 2, 0, host.ct.cast);
-    b.load(LDX_B, 1, 0, host.ct.encapsulation.0);
-    b.jump(JSET_K, 1, 0, host.ct.encapsulation.1, next);
+    b.emit(CALL, 0, 2, 0, host.layout.cast);
+    b.load(LDX_B, 1, 0, host.layout.encapsulation.0);
+    b.jump(JSET_K, 1, 0, host.layout.encapsulation.1, next);
     frame_header(
         &mut b,
         host.framing,
-        (host.ct.mac_header, host.ct.network_header),
+        (host.layout.mac_header, host.layout.network_header),
         hook,
         next,
         stale,
@@ -351,8 +365,8 @@ pub(in crate::bpf::general) fn build(
     b.bind(parsed);
     transport(&mut b, maps, pass, local, bad);
     identify_socket(&mut b, host, pass);
-    attached_reply(&mut b, host.ct, reply, bad);
-    let calls = flow::emit(&mut b, realm, hook, gateway, host, finish, drop)?;
+    attached_reply(&mut b, host, reply, bad);
+    flow::emit(&mut b, host, finish, drop);
     b.bind(later);
     // An IPv6 extension after Fragment may precede the transport header even in a later fragment.
     b.load(LDX_B, 0, 10, FRAGMENT + 44);
@@ -362,7 +376,7 @@ pub(in crate::bpf::general) fn build(
     }
     b.goto(pass);
     b.bind(tracked);
-    b.lookup(maps.fragments.as_raw_fd(), FRAGMENT);
+    b.lookup(maps.fragments, FRAGMENT);
     let miss = b.target();
     b.jump(JEQ_K, 0, 0, 0, miss);
     b.mov(8, 0);
@@ -399,8 +413,8 @@ pub(in crate::bpf::general) fn build(
     b.jump(JNE_K, 0, 0, VERDICT_ENDPOINT, within_capacity);
     check_record_length(&mut b, host.framing, queue_capacity);
     b.mov(1, 9);
-    b.emit(CALL, 0, 2, 0, host.ct.cast);
-    b.load(LDX_W, 1, 0, host.ct.skb_truesize);
+    b.emit(CALL, 0, 2, 0, host.layout.cast);
+    b.load(LDX_W, 1, 0, host.layout.skb_truesize);
     b.jump(
         JGT_K,
         1,
@@ -408,8 +422,8 @@ pub(in crate::bpf::general) fn build(
         honk_ebpf_common::xdp_gateway::HOST_SKB_CHARGE_MAX as i32,
         queue_capacity,
     );
-    b.load(LDX_W, 1, 0, host.ct.skb_end);
-    b.jump(JGT_K, 1, 0, host.ct.skb_end_limit()?, queue_capacity);
+    b.load(LDX_W, 1, 0, host.layout.skb_end);
+    b.jump(JGT_K, 1, 0, host.end_limit, queue_capacity);
     b.bind(within_capacity);
     auxiliary::check_endpoint_gso(&mut b, bad);
     let completed = b.target();
@@ -424,13 +438,13 @@ pub(in crate::bpf::general) fn build(
     b.emit(SUB_X, 0, 1, 0, 0);
     b.constant(1, FRAGMENT_TTL_NS);
     b.jump(JGT_X, 0, 1, 0, drop);
-    b.update(maps.fragments.as_raw_fd(), FRAGMENT, VALUE, 0);
+    b.update(maps.fragments, FRAGMENT, VALUE, 0);
     b.jump(JEQ_K, 0, 0, 0, completed);
     b.stat(maps, GatewayReason::FragmentVerdictInsertFailed);
     b.goto(drop);
     b.bind(completed);
     b.copy(10, INDEX, 10, REASON, 4);
-    b.stat_index(maps.stats.as_raw_fd());
+    b.stat_index(maps.stats);
     b.load(LDX_W, 0, 10, VERDICT);
     b.jump(JEQ_K, 0, 0, VERDICT_ENDPOINT, forward);
     b.bind(next);
@@ -467,7 +481,7 @@ pub(in crate::bpf::general) fn build(
     b.load(LDX_W, 0, 10, GUARDED);
     b.jump(JEQ_K, 0, 0, 0, exit);
     b.word(KEY, 0);
-    flow::remove(&mut b, guards);
+    flow::remove(&mut b, host.arbitration.guards);
     b.jump(JEQ_K, 0, 0, 0, exit);
     let release_failed = b.target();
     b.jump(JNE_K, 6, 0, TC_ACT_REDIRECT, release_failed);
@@ -479,9 +493,5 @@ pub(in crate::bpf::general) fn build(
     b.bind(exit);
     b.mov(0, 6);
     b.emit(EXIT, 0, 0, 0, 0);
-    b.finish(
-        gateway.routing,
-        gateway.shadow_candidate(),
-        calls.into_iter().flatten(),
-    )
+    b.finish(routing, shadow)
 }

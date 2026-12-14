@@ -10,8 +10,6 @@ use honk_netstack::{MemoryBudget, MemoryReservation};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) const OUTER_SLOT: i32 = 0;
-pub(super) const INNER_SLOT: i32 = 1;
 const TCX_INGRESS: u32 = 46;
 const TCX_EGRESS: u32 = 47;
 const SCHED_CLS: u32 = 3;
@@ -763,13 +761,13 @@ fn host_delay_filter(
     b.emit(Insn::new(LDX_W, 0, 6, 0, 0));
     b.jump(Insn::new(JGT_K, 0, 0, 0, 65536), Label::Malformed);
     b.emit(Insn::new(MOV_X, 1, 6, 0, 0));
-    b.emit(Insn::new(CALL, 0, 2, 0, ct.cast)); // typed sk_buff, validated kernel offsets
-    b.emit(Insn::new(LDX_W, 1, 0, ct.skb_end, 0));
+    b.emit(Insn::new(CALL, 0, 2, 0, ct.layout.cast)); // typed sk_buff, validated kernel offsets
+    b.emit(Insn::new(LDX_W, 1, 0, ct.layout.skb_end, 0));
     b.jump(
         Insn::new(JGT_K, 1, 0, 0, ct.skb_end_limit()?),
         Label::Malformed,
     );
-    b.emit(Insn::new(LDX_W, 1, 0, ct.skb_truesize, 0));
+    b.emit(Insn::new(LDX_W, 1, 0, ct.layout.skb_truesize, 0));
     b.jump(
         Insn::new(JGT_K, 1, 0, 0, HOST_SKB_CHARGE_MAX as i32),
         Label::Malformed,

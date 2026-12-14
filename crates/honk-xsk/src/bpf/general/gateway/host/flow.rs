@@ -10,24 +10,15 @@ pub(super) fn remove(b: &mut GatewayBuilder, fd: RawFd) {
 }
 
 // TUPLE is dead between the connection lookup and DNS classification.
-fn require_origin_gate(
-    b: &mut GatewayBuilder,
-    bindings: RawFd,
-    devices: RawFd,
-    realm: u32,
-    conflict: Target,
-) {
+fn require_origin_gate(b: &mut GatewayBuilder, host: &HostOperands<'_>, conflict: Target) {
     b.word(TUPLE + 4, 0);
     let local = b.target();
     b.load(LDX_W, 0, 10, TUPLE);
-    b.jump(JEQ32_K, 0, 0, realm as i32, local);
-    b.lookup(devices, TUPLE);
+    b.jump(JEQ32_K, 0, 0, host.hook.realm as i32, local);
+    b.lookup(host.tables.devices, TUPLE);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.mov(6, 0);
-    for slot in [
-        crate::bpf::tcx_aux::OUTER_SLOT,
-        crate::bpf::tcx_aux::INNER_SLOT,
-    ] {
+    for slot in [OUTER_SLOT, INNER_SLOT] {
         b.mov(1, 6);
         b.word(INDEX, slot);
         b.address(2, INDEX);
@@ -37,7 +28,7 @@ fn require_origin_gate(
         b.jump(JEQ_K, 1, 0, 0, conflict);
     }
     b.bind(local);
-    b.lookup(bindings, TUPLE);
+    b.lookup(host.tables.bindings, TUPLE);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.mov(1, 0);
     b.word(INDEX, 0);
@@ -48,14 +39,7 @@ fn require_origin_gate(
     b.jump(JNE_K, 1, 0, 1, conflict);
 }
 
-fn socket_decision(
-    b: &mut GatewayBuilder,
-    host: &HostGatewayLoad<'_>,
-    bindings: RawFd,
-    devices: RawFd,
-    realm: u32,
-    conflict: Target,
-) {
+fn socket_decision(b: &mut GatewayBuilder, host: &HostOperands<'_>, conflict: Target) {
     let done = b.target();
     b.emit(ST_DW, 10, 0, DECISION, 0);
     b.emit(ST_DW, 10, 0, COOKIE, 0);
@@ -67,13 +51,13 @@ fn socket_decision(
     b.helper(bpf_func_id::BPF_FUNC_get_socket_cookie as i32);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.store(STX_DW, 10, COOKIE, 0);
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JNE_K, 0, 0, 6, done);
     // __sk_buff.sk has socket-common type for storage. For a kernel struct member read
     // take the same skb's native sock pointer, while the fullsock proof is still live.
     b.mov(1, 9);
-    b.emit(CALL, 0, 2, 0, host.ct.cast);
-    b.load(LDX_DW, 3, 0, host.ct.sk);
+    b.emit(CALL, 0, 2, 0, host.layout.cast);
+    b.load(LDX_DW, 3, 0, host.layout.sk);
     b.jump(JEQ_K, 3, 0, 0, conflict);
     // Linux uses a kernel-created SOCK_RAW/IPPROTO_TCP for orphan control replies.
     // A userspace raw socket has no TCP connection incarnation.
@@ -83,25 +67,24 @@ fn socket_decision(
     b.load(LDX_W, 1, 7, 8); // bpf_sock.type
     b.jump(JEQ_K, 1, 0, libc::SOCK_STREAM, stream);
     b.jump(JNE_K, 1, 0, libc::SOCK_RAW, conflict);
-    b.add(3, host.ct.kernel_socket.0);
+    b.add(3, host.layout.kernel_socket.0);
     b.address(1, INDEX);
     b.imm(2, 1);
     b.helper(bpf_func_id::BPF_FUNC_probe_read_kernel as i32);
     b.jump(JNE_K, 0, 0, 0, conflict);
     b.load(LDX_B, 0, 10, INDEX);
-    b.emit(AND_K, 0, 0, 0, host.ct.kernel_socket.1);
+    b.emit(AND_K, 0, 0, 0, host.layout.kernel_socket.1);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.emit(ST_DW, 10, 0, COOKIE, 0);
     b.goto(done);
     b.bind(stream);
-    b.add(3, host.ct.disconnects);
+    b.add(3, host.layout.disconnects);
     b.address(1, DISCONNECTS);
     b.imm(2, 4);
     b.helper(bpf_func_id::BPF_FUNC_probe_read_kernel as i32);
     b.jump(JNE_K, 0, 0, 0, conflict);
     b.load(LDX_W, 0, 10, PURE_SYN);
-    let existing = b.target();
-    let found = b.target();
+    let [existing, found] = b.targets();
     b.jump(JEQ_K, 0, 0, 0, existing);
     storage(b, host.decision, 7, true);
     b.jump(JEQ_K, 0, 0, 0, conflict);
@@ -137,7 +120,7 @@ fn socket_decision(
     b.load(LDX_W, 0, 1, 72); // bpf_sock.state
     b.jump(JNE_K, 0, 0, 7, done);
     b.bind(connection);
-    b.load(LDX_W, 0, 10, KEY + 4);
+    b.load(LDX_W, 0, 10, key::FAMILY);
     b.load(LDX_W, 1, 7, 4);
     b.jump(JNE_X, 0, 1, 0, conflict);
     for off in (8..48).step_by(8) {
@@ -145,8 +128,7 @@ fn socket_decision(
         b.load(LDX_DW, 1, 7, off);
         b.jump(JNE_X, 0, 1, 0, conflict);
     }
-    let local = b.target();
-    let authorized = b.target();
+    let [local, authorized] = b.targets();
     b.load(LDX_W, 0, 7, 0);
     b.load(LDX_W, 1, 10, KEY);
     b.jump(JEQ_X, 0, 1, 0, local);
@@ -155,7 +137,7 @@ fn socket_decision(
     b.jump(JNE_K, 0, 0, HOST_SK_DIRECT as i32, conflict);
     b.load(LDX_DW, 0, 7, offset_of!(HostSkDecision, binding) as i16);
     b.store(STX_DW, 10, TUPLE + 8, 0);
-    require_origin_gate(b, bindings, devices, realm, conflict);
+    require_origin_gate(b, host, conflict);
     b.goto(authorized);
     b.bind(local);
     b.constant(0, host.binding);
@@ -227,84 +209,38 @@ fn retire_reconnected_direct(b: &mut GatewayBuilder, binding: u64, slots: RawFd,
     b.emit(ST_DW, 10, 0, TCP_SLOT, 0);
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit(
-    b: &mut GatewayBuilder,
-    realm: u32,
-    hook: auxiliary::Ingress,
-    gateway: &GatewayLoad<'_>,
-    host: &HostGatewayLoad<'_>,
-    finish: Target,
-    drop: Target,
-) -> io::Result<[Option<usize>; 2]> {
-    let maps = gateway.maps;
-    let arb = gateway
-        .arbitration
-        .ok_or_else(|| invalid_data("Host gateway requires tuple arbitration"))?;
-    let meta = maps
-        .host_meta_fd()
-        .ok_or_else(|| invalid_data("missing Host flow metadata map"))?
-        .as_raw_fd();
-    let hold = maps
-        .host_hold_fd()
-        .ok_or_else(|| invalid_data("missing Host hold table"))?
-        .as_raw_fd();
-    let slots = maps
-        .host_direct_tcp_fd()
-        .ok_or_else(|| invalid_data("missing Host Direct TCP slots"))?
-        .as_raw_fd();
-    let bindings = maps
-        .host_bindings_fd()
-        .ok_or_else(|| invalid_data("missing Host origin gates"))?
-        .as_raw_fd();
-    let devices = maps
-        .host_devices_fd()
-        .ok_or_else(|| invalid_data("missing Host origin devices"))?
-        .as_raw_fd();
-    let guards = arb.guards.as_raw_fd();
-    let conflict = b.target();
-    let failure = b.target();
-    let unlock = b.target();
-    let held = b.target();
-    let inserted = b.target();
-    let new_flow = b.target();
-    let native = b.target();
-    let endpoint = b.target();
-    let publish = b.target();
-    let store_hold = b.target();
-    let guard = b.target();
-    let cached = b.target();
-    let missed = b.target();
-    let full = b.target();
-    let record = b.target();
-    let tcp_owner = b.target();
-    let tcp_store = b.target();
-    let tcp_failed = b.target();
+pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Target, drop: Target) {
+    let hook = host.hook;
+    let realm = hook.realm;
+    let tables = &host.tables;
+    let [conflict, failure, unlock, held, inserted, new_flow] = b.targets();
+    let [native, endpoint, publish, store_hold, guard, cached] = b.targets();
+    let [missed, full, record, tcp_owner, tcp_store, tcp_failed] = b.targets();
     b.word(KEY, 0);
     b.word(INDEX, 1);
     for _ in 0..2 {
-        b.update(guards, KEY, INDEX, 1);
+        b.update(host.arbitration.guards, KEY, INDEX, 1);
         b.jump(JEQ_K, 0, 0, 0, guard);
         b.jump(JNE32_K, 0, 0, -libc::EEXIST, missed);
     }
-    b.stat(maps, GatewayReason::DropHoldContention);
+    b.stat(&host.maps, GatewayReason::DropHoldContention);
     b.goto(drop);
     b.bind(missed);
-    b.stat(maps, GatewayReason::DropHoldUnavailable);
+    b.stat(&host.maps, GatewayReason::DropHoldUnavailable);
     b.goto(drop);
     b.bind(guard);
     b.word(GUARDED, 1);
     b.word(KEY, realm as i32);
-    socket_decision(b, host, bindings, devices, realm, conflict);
+    socket_decision(b, host, conflict);
     b.emit(ST_DW, 10, 0, TCP_SLOT, 0);
     b.word(TCP_SLOT_REALM, 0);
     let scan_hold = b.target();
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JNE_K, 0, 0, 6, scan_hold);
-    for &candidate in maps.host_realms() {
+    for &candidate in tables.realms {
         let absent = b.target();
         b.word(KEY, candidate as i32);
-        b.lookup(slots, KEY);
+        b.lookup(tables.slots, KEY);
         b.jump(JEQ_K, 0, 0, 0, absent);
         b.load(LDX_W, 1, 10, TCP_SLOT_REALM);
         b.jump(JNE_K, 1, 0, 0, conflict);
@@ -313,18 +249,13 @@ pub(super) fn emit(
         b.bind(absent);
     }
     b.bind(scan_hold);
-    for other in maps
-        .host_realms()
-        .iter()
-        .copied()
-        .filter(|other| *other != realm)
-    {
+    for &other in tables.realms.iter().filter(|&&id| id != realm) {
         b.word(KEY, other as i32);
-        b.lookup(hold, KEY);
+        b.lookup(tables.hold, KEY);
         b.jump(JNE_K, 0, 0, 0, held);
     }
     b.word(KEY, realm as i32);
-    b.lookup(hold, KEY);
+    b.lookup(tables.hold, KEY);
     b.jump(JNE_K, 0, 0, 0, held);
     b.load(LDX_W, 0, 10, TCP_SLOT_REALM);
     let vacant = b.target();
@@ -336,12 +267,12 @@ pub(super) fn emit(
     b.jump(JNE_K, 1, 0, 0, tcp_owner);
     b.load(LDX_DW, 0, 10, TCP_SLOT);
     b.jump(JEQ_K, 0, 0, 0, conflict);
-    retire_reconnected_direct(b, host.binding, slots, conflict);
+    retire_reconnected_direct(b, host.binding, tables.slots, conflict);
     b.goto(new_flow);
     b.bind(vacant);
     b.load(LDX_W, 0, 10, MATCHED);
     b.jump(JNE_K, 0, 0, 0, cached);
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JEQ_K, 0, 0, 17, new_flow);
     b.load(LDX_W, 0, 10, PURE_SYN);
     let syn = b.target();
@@ -353,23 +284,21 @@ pub(super) fn emit(
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.bind(new_flow);
     snapshot_identity(b, conflict);
-    let call = routing_call(b, maps, hook.scratch, conflict, Some(IDENTITY));
+    routing_call(b, &host.maps, hook.scratch, conflict, Some(IDENTITY));
     let stale = b.target();
     hook.after_policy(b, stale);
-    let replay = gateway.dns.map(|_| b.target());
-    classify_route(b, replay, native, endpoint, conflict);
+    let replay = classify_route(b, host.dns, native, endpoint, conflict);
     b.bind(stale);
     b.emit(ST_DW, 8, 0, 0, 0);
     b.goto(conflict);
-    let dns_call = gateway.dns.zip(replay).map(|(dns, replay)| {
+    if let Some((dns, replay)) = replay {
         let proved = b.target();
         b.bind(replay);
-        let call = dns_shadow(b, dns, None, Some(proved), endpoint, conflict, conflict);
+        dns_shadow(b, dns, None, Some(proved), endpoint, conflict, conflict);
         b.bind(proved);
         b.word(VERDICT, VERDICT_PASS);
         b.reason(GatewayReason::PassDnsD1, publish);
-        call
-    });
+    }
     b.bind(native);
     b.word(VERDICT, VERDICT_PASS);
     b.reason(GatewayReason::PassD1, publish);
@@ -379,7 +308,7 @@ pub(super) fn emit(
     b.bind(publish);
     b.word(KEY, realm as i32);
     b.word(INDEX, 0);
-    b.lookup(arb.control.as_raw_fd(), INDEX);
+    b.lookup(host.arbitration.control, INDEX);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.mov(8, 0);
     ownership::issue_sequence(b, conflict);
@@ -393,7 +322,7 @@ pub(super) fn emit(
     b.store(STX_DW, 10, STAMP, 2);
     b.load(LDX_W, 0, 10, VERDICT);
     b.jump(JNE_K, 0, 0, VERDICT_PASS, store_hold);
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JEQ_K, 0, 0, 6, tcp_store);
     b.goto(store_hold);
     b.bind(cached);
@@ -412,8 +341,7 @@ pub(super) fn emit(
         7,
         offset_of!(HostSkDecision, identity_present) as i16,
     );
-    let absent = b.target();
-    let ready = b.target();
+    let [absent, ready] = b.targets();
     b.jump(JEQ_K, 0, 0, 0, absent);
     snapshot_identity(b, conflict);
     b.load(LDX_W, 0, 10, IDENTITY);
@@ -443,10 +371,10 @@ pub(super) fn emit(
     b.store(STX_DW, 10, TUPLE, 1);
     b.helper(5);
     b.store(STX_DW, 10, TUPLE + 8, 0);
-    b.update(slots, KEY, TUPLE, 1);
+    b.update(tables.slots, KEY, TUPLE, 1);
     b.jump(JEQ_K, 0, 0, 0, record);
     b.jump(JNE32_K, 0, 0, -libc::EEXIST, tcp_failed);
-    b.lookup(slots, KEY);
+    b.lookup(tables.slots, KEY);
     b.jump(JEQ_K, 0, 0, 0, tcp_failed);
     b.store(STX_DW, 10, TCP_SLOT, 0);
     b.copy(10, TCP_SLOT_REALM, 10, KEY, 4);
@@ -460,15 +388,15 @@ pub(super) fn emit(
     b.store(STX_DW, 10, TUPLE + 16, 1);
     b.constant(1, host.binding);
     b.store(STX_DW, 10, TUPLE + 24, 1);
-    b.update(hold, KEY, TUPLE, 1);
+    b.update(tables.hold, KEY, TUPLE, 1);
     b.jump(JEQ_K, 0, 0, 0, inserted);
     b.jump(JEQ32_K, 0, 0, -libc::E2BIG, full);
     b.jump(JNE32_K, 0, 0, -libc::EEXIST, failure);
-    b.lookup(hold, KEY);
+    b.lookup(tables.hold, KEY);
     b.jump(JNE_K, 0, 0, 0, held);
     b.goto(failure);
     b.bind(full);
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JNE_K, 0, 0, 17, failure);
     b.load(LDX_W, 0, 10, VERDICT);
     b.jump(JNE_K, 0, 0, VERDICT_PASS, failure);
@@ -487,10 +415,10 @@ pub(super) fn emit(
     b.store(STX_DW, 10, HOST_META, 1);
     b.constant(1, host.binding);
     b.store(STX_DW, 10, HOST_META + 8, 1);
-    b.update(meta, KEY, HOST_META, 1);
+    b.update(tables.meta, KEY, HOST_META, 1);
     b.jump(JEQ_K, 0, 0, 0, record);
     // A stale sidecar must never authorize this new stamp. No reader can enter until unlock.
-    remove(b, hold);
+    remove(b, tables.hold);
     b.word(VERDICT, VERDICT_DROP);
     b.reason(GatewayReason::HostMetaInsertFailed, unlock);
     b.bind(record);
@@ -537,14 +465,13 @@ pub(super) fn emit(
     b.emit(LSH_K, 1, 0, 0, 2);
     b.jump(JEQ_K, 1, 0, 0, conflict);
     b.load(LDX_W, 1, 10, MATCHED);
-    let verify_hold = b.target();
-    let unmatched = b.target();
+    let [verify_hold, unmatched] = b.targets();
     b.jump(JEQ_K, 1, 0, 0, unmatched);
     b.load(LDX_DW, 1, 10, STAMP);
     b.jump(JNE_X, 6, 1, 0, conflict);
     b.goto(verify_hold);
     b.bind(unmatched);
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JEQ_K, 0, 0, 17, verify_hold);
     b.load(LDX_W, 0, 10, PURE_SYN);
     b.jump(JNE_K, 0, 0, 0, conflict);
@@ -561,7 +488,7 @@ pub(super) fn emit(
     b.load(LDX_DW, 1, 8, offset_of!(HostFlowOwner, binding) as i16);
     b.constant(2, host.binding);
     b.jump(JNE_X, 1, 2, 0, conflict);
-    b.lookup(meta, KEY);
+    b.lookup(tables.meta, KEY);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.load(LDX_DW, 1, 0, 0);
     b.jump(JNE_X, 1, 6, 0, conflict);
@@ -578,7 +505,7 @@ pub(super) fn emit(
     b.jump(JNE_X, 1, 2, 0, conflict);
     let verified = b.target();
     b.load(LDX_DW, 2, 10, COOKIE);
-    b.load(LDX_B, 1, 10, KEY + 44);
+    b.load(LDX_B, 1, 10, key::PROTO);
     b.jump(JEQ_K, 1, 0, 17, verified);
     let held_endpoint = b.target();
     b.jump(JEQ_K, 2, 0, 0, held_endpoint);
@@ -591,7 +518,7 @@ pub(super) fn emit(
     let refresh = b.target();
     b.goto(refresh);
     b.bind(held_native);
-    b.load(LDX_B, 1, 10, KEY + 44);
+    b.load(LDX_B, 1, 10, key::PROTO);
     b.jump(JNE_K, 1, 0, 17, conflict);
     b.load(LDX_DW, 7, 8, offset_of!(HostFlowOwner, binding) as i16);
     b.load(
@@ -614,7 +541,7 @@ pub(super) fn emit(
     b.bind(foreign);
     b.copy(10, TUPLE, 10, KEY, 4);
     b.store(STX_DW, 10, TUPLE + 8, 7);
-    require_origin_gate(b, bindings, devices, realm, conflict);
+    require_origin_gate(b, host, conflict);
     b.word(VERDICT, VERDICT_PASS);
     b.word(REASON, GatewayReason::PassD1 as i32);
     b.bind(refresh);
@@ -643,8 +570,7 @@ pub(super) fn emit(
     b.constant(1, host.binding);
     b.jump(JNE_X, 1, 7, 0, conflict);
     b.bind(original);
-    let orphan = b.target();
-    let authorized = b.target();
+    let [orphan, authorized] = b.targets();
     b.load(LDX_DW, 1, 10, COOKIE);
     b.jump(JEQ_K, 1, 0, 0, orphan);
     b.jump(JNE_X, 1, 2, 0, conflict);
@@ -668,7 +594,7 @@ pub(super) fn emit(
     b.bind(authorized);
     b.copy(10, TUPLE, 10, KEY, 4);
     b.store(STX_DW, 10, TUPLE + 8, 7);
-    require_origin_gate(b, bindings, devices, realm, conflict);
+    require_origin_gate(b, host, conflict);
     b.word(VERDICT, VERDICT_PASS);
     b.word(REASON, GatewayReason::PassD1 as i32);
     b.mov(0, 8);
@@ -692,7 +618,6 @@ pub(super) fn emit(
     b.load(LDX_W, 0, 10, VERDICT);
     b.jump(JNE_K, 0, 0, VERDICT_DROP, finish);
     b.copy(10, INDEX, 10, REASON, 4);
-    b.stat_index(maps.stats.as_raw_fd());
+    b.stat_index(host.maps.stats);
     b.goto(drop);
-    Ok([Some(call), dns_call])
 }

@@ -9,17 +9,16 @@ pub(super) const SKB_DATA: i16 = 76;
 pub(super) const SKB_DATA_END: i16 = 80;
 const SKB_GSO_SIZE: i16 = 176;
 pub(super) const SKB_PULL_DATA: i32 = bpf_func_id::BPF_FUNC_skb_pull_data as i32;
-const TARGET_IFINDEX: i16 = -280;
 pub(super) const TCX_NEXT: i32 = -1;
 pub(super) const TCX_DROP: i32 = 2;
 
 #[derive(Clone, Copy)]
 pub(super) struct Ingress {
-    devices: RawFd,
-    gate: RawFd,
-    realms: RawFd,
+    pub(super) devices: RawFd,
+    pub(super) gate: RawFd,
+    pub(super) realms: RawFd,
     pub(super) scratch: RawFd,
-    realm: u32,
+    pub(super) realm: u32,
 }
 
 impl Ingress {
@@ -49,8 +48,6 @@ impl Ingress {
     }
 
     pub(super) fn authorize(self, b: &mut GatewayBuilder, foreign: Target, stale: Target) {
-        use crate::bpf::tcx_aux::{INNER_SLOT, OUTER_SLOT};
-
         // An attachment racing numeric ifindex reuse has no authority on its new device.
         b.word(INDEX, OUTER_SLOT);
         b.lookup(self.devices, INDEX);
