@@ -4,6 +4,12 @@ set -uo pipefail
 export LC_ALL=C CARGO_TERM_COLOR=never
 fail() { echo "$2" >&2; exit "$1"; }
 
+platform="$(uname -s):$(uname -m)"
+case $platform in
+    Linux:x86_64|Linux:aarch64) ;;
+    *) fail 2 "unsupported Gateway test platform: $platform" ;;
+esac
+
 tests=(
     bpf::general::gateway::emit::tests::special_ipv4_preserves_broadcast_bytes_and_pending_targets
     bpf::general::gateway::emit::tests::dns_epoch_index_encodes_four_words_and_three_folds
@@ -23,20 +29,12 @@ tests=(
     bpf::general::gateway::finish_tests::rejects_invalid_assembly_without_budget_fallback
     bpf::general::gateway::finish_tests::enforces_inclusive_branch_and_instruction_limits
     bpf::general::gateway::finish_tests::backward_displacement_includes_negative_i16_limit
+    bpf::general::gateway::tests::epoch_index_matches_all_canonical_address_words
+    bpf::general::gateway::finish_tests::load_errors_preserve_precedence_and_shadow_reason
+    bpf::tests::gateway_routing_validation_preserves_branches_and_map_authority
+    bpf::tests::only_shadow_e2big_is_a_program_verifier_budget_failure
 )
-platform="$(uname -s):$(uname -m)"
-case $platform in
-    Darwin:arm64) expected=18 ;;
-    Linux:x86_64|Linux:aarch64)
-        tests+=(
-            bpf::general::gateway::tests::epoch_index_matches_all_canonical_address_words
-            bpf::general::gateway::finish_tests::load_errors_preserve_precedence_and_shadow_reason
-            bpf::tests::gateway_routing_validation_preserves_branches_and_map_authority
-            bpf::tests::only_shadow_e2big_is_a_program_verifier_budget_failure
-        )
-        expected=22 ;;
-    *) fail 2 "unsupported Gateway test platform: $platform" ;;
-esac
+expected=22
 [[ ${#tests[@]} == "$expected" && $(printf '%s\n' "${tests[@]}" | sort -u | grep -c .) == "$expected" ]] ||
     fail 1 "expected $expected distinct cases"
 

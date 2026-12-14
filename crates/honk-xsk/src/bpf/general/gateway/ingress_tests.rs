@@ -96,7 +96,7 @@ fn xdp_preserves_independent_kfunc_indices() {
             kfuncs,
             [(751, 0), (713, lookup_offset), (729, release_offset)]
         );
-        assert_eq!(p.insns[36].imm, -61); // Linux ENODATA, not Darwin's -96.
+        assert_eq!(p.insns[36].imm, -libc::ENODATA);
     }
 }
 

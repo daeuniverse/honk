@@ -258,7 +258,6 @@ fn backward_displacement_includes_negative_i16_limit() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn load_errors_preserve_precedence_and_shadow_reason() {
     use std::io;

@@ -6,9 +6,7 @@ use honk_ebpf_common::xdp_gateway::{HOLD_MANAGED, HOLD_NATIVE, HostFlowMeta, Hos
 use std::mem::offset_of;
 
 mod flow;
-#[cfg(target_os = "linux")]
 mod resolve;
-#[cfg(target_os = "linux")]
 pub(in crate::bpf::general) use resolve::build;
 #[cfg(all(
     test,
@@ -90,7 +88,7 @@ fn attached_reply(b: &mut GatewayBuilder, host: &HostOperands<'_>, reply: Target
         b.goto(retry);
         b.bind(missing);
         b.load(LDX_W, 0, 10, OPTS + 4);
-        b.jump(JNE32_K, 0, 0, -uapi::ENOENT, bad);
+        b.jump(JNE32_K, 0, 0, -libc::ENOENT, bad);
         b.bind(retry);
     }
     b.bind(done);

@@ -22,7 +22,6 @@ pub(super) struct Ingress {
 }
 
 impl Ingress {
-    #[cfg(target_os = "linux")]
     pub(super) fn new(pair: &crate::AuxDevicePair, maps: &GatewayMaps, realm: u32) -> Self {
         Self {
             devices: pair.device_fd(),

@@ -3,30 +3,15 @@ mod auxiliary;
 #[cfg(all(test, target_endian = "little"))]
 mod diagnostics;
 mod emit;
+mod host;
 mod layout;
+mod linux;
+mod ownership;
 mod stack;
+
+use super::*;
 use assembly::{AssemblyError, GatewayBuilder, INPUT_BYTES, OUTPUT_BYTES, Target};
 use emit::*;
-use layout::{input, key};
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-pub(in crate::bpf) use linux::build;
-#[cfg(target_os = "linux")]
-pub(super) use linux::build_auxiliary;
-mod host;
-#[cfg(target_os = "linux")]
-pub(super) use host::build as build_host;
-mod ownership;
-
-#[cfg(target_os = "linux")]
-use super::*;
-#[cfg(target_os = "macos")]
-use crate::bpf::encoding::*;
-use aya_obj::generated::bpf_insn;
-use honk_ebpf_common::xdp::{
-    HIDDEN_VLAN, INLINE_VLAN, METADATA_LEN, METADATA_VERSION, RX_VLAN_CHECKED,
-};
 use honk_ebpf_common::xdp_gateway::{
     FRAGMENT_TTL_NS, GATEWAY_DNS_BITMAP_OFFSET, GATEWAY_DNS_READY, GATEWAY_ROUTE_NEED_DNS,
     GatewayReason, HOLD_REFRESH_NS,
@@ -35,21 +20,10 @@ use honk_ebpf_common::{
     DATAPATH_FLAG_OFFLOAD_RULE_DIRECT, IpVersionType, L4ProtoType,
     ROUTING_INPUT_ALLOW_DIRECT_FINALITY, ROUTING_INPUT_MAC_PRESENT,
 };
-use std::{net::Ipv4Addr, os::fd::RawFd};
-
-// Always encode the target Linux ABI. Darwin's errno and socket values are not operands.
-#[cfg(target_os = "linux")]
-use libc as uapi;
-#[cfg(target_os = "macos")]
-mod uapi {
-    pub const EEXIST: i32 = 17;
-    pub const ENODATA: i32 = 61;
-    pub const ENOENT: i32 = 2;
-    pub const E2BIG: i32 = 7;
-    pub const IPPROTO_TCP: i32 = 6;
-    pub const SOCK_STREAM: i32 = 1;
-    pub const SOCK_RAW: i32 = 3;
-}
+pub(super) use host::build as build_host;
+use layout::{input, key};
+pub(in crate::bpf) use linux::build;
+pub(super) use linux::build_auxiliary;
 
 const LDX_DW: u8 = 0x79;
 const ST_DW: u8 = 0x7a;
@@ -251,7 +225,7 @@ fn layer2(
         b.address(3, VALUE + 2);
         b.emit(CALL, 0, 2, 0, kfunc as i32);
         let absent = b.target();
-        b.jump(JEQ32_K, 0, 0, -uapi::ENODATA, absent);
+        b.jump(JEQ32_K, 0, 0, -libc::ENODATA, absent);
         b.jump(JNE32_K, 0, 0, 0, bad);
         b.load(LDX_H, 0, 10, VALUE);
         b.emit(BE16, 0, 0, 0, 16);
@@ -711,7 +685,7 @@ fn conntrack(
     b.goto(error);
     b.bind(missing);
     b.load(LDX_W, 0, 10, OPTS + 4);
-    b.jump(JEQ32_K, 0, 0, -uapi::ENOENT, miss);
+    b.jump(JEQ32_K, 0, 0, -libc::ENOENT, miss);
     b.goto(error);
 }
 
@@ -1360,7 +1334,7 @@ fn emit_new_flow(
             b.update(maps.hold, KEY, VALUE, 1);
             let inserted = b.target();
             b.jump(JEQ_K, 0, 0, 0, inserted);
-            b.jump(JNE32_K, 0, 0, -uapi::EEXIST, t.insert_failed);
+            b.jump(JNE32_K, 0, 0, -libc::EEXIST, t.insert_failed);
             b.lookup(maps.hold, KEY);
             b.jump(JEQ_K, 0, 0, 0, t.insert_failed);
             let raced = b.target();
@@ -1529,7 +1503,7 @@ mod fixtures;
 ))]
 mod ingress_tests;
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

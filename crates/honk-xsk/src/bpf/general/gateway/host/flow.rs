@@ -63,10 +63,10 @@ fn socket_decision(b: &mut GatewayBuilder, host: &HostOperands<'_>, conflict: Ta
     // A userspace raw socket has no TCP connection incarnation.
     let stream = b.target();
     b.load(LDX_W, 1, 7, 12); // bpf_sock.protocol
-    b.jump(JNE_K, 1, 0, uapi::IPPROTO_TCP, conflict);
+    b.jump(JNE_K, 1, 0, libc::IPPROTO_TCP, conflict);
     b.load(LDX_W, 1, 7, 8); // bpf_sock.type
-    b.jump(JEQ_K, 1, 0, uapi::SOCK_STREAM, stream);
-    b.jump(JNE_K, 1, 0, uapi::SOCK_RAW, conflict);
+    b.jump(JEQ_K, 1, 0, libc::SOCK_STREAM, stream);
+    b.jump(JNE_K, 1, 0, libc::SOCK_RAW, conflict);
     b.add(3, host.layout.kernel_socket.0);
     b.address(1, INDEX);
     b.imm(2, 1);
@@ -221,7 +221,7 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     for _ in 0..2 {
         b.update(host.arbitration.guards, KEY, INDEX, 1);
         b.jump(JEQ_K, 0, 0, 0, guard);
-        b.jump(JNE32_K, 0, 0, -uapi::EEXIST, missed);
+        b.jump(JNE32_K, 0, 0, -libc::EEXIST, missed);
     }
     b.stat(&host.maps, GatewayReason::DropHoldContention);
     b.goto(drop);
@@ -373,7 +373,7 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.store(STX_DW, 10, TUPLE + 8, 0);
     b.update(tables.slots, KEY, TUPLE, 1);
     b.jump(JEQ_K, 0, 0, 0, record);
-    b.jump(JNE32_K, 0, 0, -uapi::EEXIST, tcp_failed);
+    b.jump(JNE32_K, 0, 0, -libc::EEXIST, tcp_failed);
     b.lookup(tables.slots, KEY);
     b.jump(JEQ_K, 0, 0, 0, tcp_failed);
     b.store(STX_DW, 10, TCP_SLOT, 0);
@@ -390,8 +390,8 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     b.store(STX_DW, 10, TUPLE + 24, 1);
     b.update(tables.hold, KEY, TUPLE, 1);
     b.jump(JEQ_K, 0, 0, 0, inserted);
-    b.jump(JEQ32_K, 0, 0, -uapi::E2BIG, full);
-    b.jump(JNE32_K, 0, 0, -uapi::EEXIST, failure);
+    b.jump(JEQ32_K, 0, 0, -libc::E2BIG, full);
+    b.jump(JNE32_K, 0, 0, -libc::EEXIST, failure);
     b.lookup(tables.hold, KEY);
     b.jump(JNE_K, 0, 0, 0, held);
     b.goto(failure);

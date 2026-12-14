@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
@@ -33,10 +33,9 @@ jobs:
           persist-credentials: false
       - name: Install workspace toolchain
         run: rustup toolchain install --no-self-update
-      - name: Test native gateway encoding
+      - name: Test Linux Gateway code generation
         run: |
           case "${{ matrix.runner }}" in
-            macos-15) test "$(uname -m)" = arm64 ;;
             ubuntu-24.04) test "$(uname -m)" = x86_64 ;;
             ubuntu-24.04-arm) test "$(uname -m)" = aarch64 ;;
           esac
