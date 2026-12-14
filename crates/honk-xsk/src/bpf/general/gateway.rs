@@ -1,4 +1,6 @@
 mod auxiliary;
+#[cfg(all(test, target_endian = "little"))]
+mod encoding_tests;
 mod host;
 pub(super) use host::build as build_host;
 mod ownership;
@@ -1755,26 +1757,35 @@ mod tests {
             LDX_W | XOR32_X | MOV32_X | RSH32_K | AND32_K | STX_W
         )));
         b.emit(EXIT, 0, 0, 0, 0);
-        for i in 0..128u8 {
+        let addresses = (0..128u8).flat_map(|i| {
             let v4 = Ipv4Addr::new(198, 51, i, i.wrapping_mul(53));
             let v6 = Ipv6Addr::from(std::array::from_fn::<_, 16, _>(|j| {
                 i.rotate_left((j % 8) as u32).wrapping_add((17 * j) as u8)
             }));
-            for ip in [IpAddr::V4(v4), v4.to_ipv6_mapped().into(), v6.into()] {
-                let addr = LocalAddressKey::from(ip).address;
-                let mut frame = [0xa5; 512];
-                let pos = |offset: i16| (512 + i32::from(offset)) as usize;
-                frame[pos(KEY + 24)..pos(KEY + 40)].copy_from_slice(&addr);
-                let mut expected = frame;
-                expected[pos(INDEX)..pos(INDEX) + 4]
-                    .copy_from_slice(&gateway_dns_epoch_shard(&addr).to_le_bytes());
-                let mut regs = std::array::from_fn(|r| u64::MAX - r as u64);
-                regs[10] = 512;
-                let saved = regs;
-                auxiliary::tests::execute(&b, &mut regs, &mut frame, (&[], 0, false, 0, None, 0));
-                assert_eq!(frame, expected);
-                assert_eq!(regs[2..], saved[2..]);
-            }
+            [IpAddr::V4(v4), v4.to_ipv6_mapped().into(), v6.into()]
+        });
+        let single_word = (0..4).map(|word| {
+            let mut addr = Ipv6Addr::LOCALHOST.octets();
+            addr[word * 4] = 1;
+            IpAddr::V6(addr.into())
+        });
+        for ip in addresses
+            .chain([IpAddr::V6(Ipv6Addr::LOCALHOST)])
+            .chain(single_word)
+        {
+            let addr = LocalAddressKey::from(ip).address;
+            let mut frame = [0xa5; 512];
+            let pos = |offset: i16| (512 + i32::from(offset)) as usize;
+            frame[pos(KEY + 24)..pos(KEY + 40)].copy_from_slice(&addr);
+            let mut expected = frame;
+            expected[pos(INDEX)..pos(INDEX) + 4]
+                .copy_from_slice(&gateway_dns_epoch_shard(&addr).to_le_bytes());
+            let mut regs = std::array::from_fn(|r| u64::MAX - r as u64);
+            regs[10] = 512;
+            let saved = regs;
+            auxiliary::tests::execute(&b, &mut regs, &mut frame, (&[], 0, false, 0, None, 0));
+            assert_eq!(frame, expected);
+            assert_eq!(regs[2..], saved[2..]);
         }
     }
 
