@@ -97,8 +97,7 @@ fn socket_decision(
     b.helper(bpf_func_id::BPF_FUNC_probe_read_kernel as i32);
     b.jump(JNE_K, 0, 0, 0, conflict);
     b.load(LDX_W, 0, 10, PURE_SYN);
-    let existing = b.target();
-    let found = b.target();
+    let [existing, found] = b.targets();
     b.jump(JEQ_K, 0, 0, 0, existing);
     storage(b, host.decision, 7, true);
     b.jump(JEQ_K, 0, 0, 0, conflict);
@@ -142,8 +141,7 @@ fn socket_decision(
         b.load(LDX_DW, 1, 7, off);
         b.jump(JNE_X, 0, 1, 0, conflict);
     }
-    let local = b.target();
-    let authorized = b.target();
+    let [local, authorized] = b.targets();
     b.load(LDX_W, 0, 7, 0);
     b.load(LDX_W, 1, 10, KEY);
     b.jump(JEQ_X, 0, 1, 0, local);
@@ -260,24 +258,9 @@ pub(super) fn emit(
         .ok_or_else(|| invalid_data("missing Host origin devices"))?
         .as_raw_fd();
     let guards = arb.guards.as_raw_fd();
-    let conflict = b.target();
-    let failure = b.target();
-    let unlock = b.target();
-    let held = b.target();
-    let inserted = b.target();
-    let new_flow = b.target();
-    let native = b.target();
-    let endpoint = b.target();
-    let publish = b.target();
-    let store_hold = b.target();
-    let guard = b.target();
-    let cached = b.target();
-    let missed = b.target();
-    let full = b.target();
-    let record = b.target();
-    let tcp_owner = b.target();
-    let tcp_store = b.target();
-    let tcp_failed = b.target();
+    let [conflict, failure, unlock, held, inserted, new_flow] = b.targets();
+    let [native, endpoint, publish, store_hold, guard, cached] = b.targets();
+    let [missed, full, record, tcp_owner, tcp_store, tcp_failed] = b.targets();
     b.word(KEY, 0);
     b.word(INDEX, 1);
     for _ in 0..2 {
@@ -418,8 +401,7 @@ pub(super) fn emit(
         7,
         offset_of!(HostSkDecision, identity_present) as i16,
     );
-    let absent = b.target();
-    let ready = b.target();
+    let [absent, ready] = b.targets();
     b.jump(JEQ_K, 0, 0, 0, absent);
     snapshot_identity(b, conflict);
     b.load(LDX_W, 0, 10, IDENTITY);
@@ -543,8 +525,7 @@ pub(super) fn emit(
     b.emit(LSH_K, 1, 0, 0, 2);
     b.jump(JEQ_K, 1, 0, 0, conflict);
     b.load(LDX_W, 1, 10, MATCHED);
-    let verify_hold = b.target();
-    let unmatched = b.target();
+    let [verify_hold, unmatched] = b.targets();
     b.jump(JEQ_K, 1, 0, 0, unmatched);
     b.load(LDX_DW, 1, 10, STAMP);
     b.jump(JNE_X, 6, 1, 0, conflict);
@@ -649,8 +630,7 @@ pub(super) fn emit(
     b.constant(1, host.binding);
     b.jump(JNE_X, 1, 7, 0, conflict);
     b.bind(original);
-    let orphan = b.target();
-    let authorized = b.target();
+    let [orphan, authorized] = b.targets();
     b.load(LDX_DW, 1, 10, COOKIE);
     b.jump(JEQ_K, 1, 0, 0, orphan);
     b.jump(JNE_X, 1, 2, 0, conflict);

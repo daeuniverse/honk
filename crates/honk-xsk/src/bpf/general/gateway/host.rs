@@ -40,8 +40,7 @@ const _: () = assert!(GUARDED >= -480);
 const _: () = assert!(HOST_META + size_of::<HostFlowMeta>() as i16 <= QUOTE_AVAILABLE);
 
 fn attached_reply(b: &mut GatewayBuilder, ct: &crate::HostConntrack, reply: Target, bad: Target) {
-    let done = b.target();
-    let tracked_reply = b.target();
+    let [done, tracked_reply] = b.targets();
     b.mov(1, 9);
     b.emit(CALL, 0, 2, 0, ct.cast);
     b.load(LDX_DW, 3, 0, ct.nfct);
@@ -56,9 +55,7 @@ fn attached_reply(b: &mut GatewayBuilder, ct: &crate::HostConntrack, reply: Targ
     // reference, including zone.id (directional zones can also match a zone-zero lookup).
     b.mov(6, 3);
     for reverse in [false, true] {
-        let missing = b.target();
-        let release = b.target();
-        let retry = b.target();
+        let [missing, release, retry] = b.targets();
         lookup_conntrack(b, (&ct.lookup.0).into(), reverse);
         b.jump(JEQ_K, 0, 0, 0, missing);
         b.mov(1, 0);
@@ -135,8 +132,7 @@ fn snapshot_identity(b: &mut GatewayBuilder, bad: Target) {
 }
 
 fn transport(b: &mut GatewayBuilder, maps: &GatewayMaps, pass: Target, local: Target, bad: Target) {
-    let udp = b.target();
-    let ports = b.target();
+    let [udp, ports] = b.targets();
     b.store(STX_W, 10, KEY + 44, 5);
     b.word(PURE_SYN, 0);
     b.word(ISN, 0);
@@ -285,22 +281,9 @@ pub(in crate::bpf::general) fn build(
     let mut b = GatewayBuilder::new();
     b.host_broadcasts = Some(pair.host_broadcasts_fd()?.as_raw_fd());
     b.auxiliary = Some(hook);
-    let next = b.target();
-    let bad = b.target();
-    let drop = b.target();
-    let queue_capacity = b.target();
-    let stale = b.target();
-    let ipv4 = b.target();
-    let ipv6 = b.target();
-    let parsed = b.target();
-    let later = b.target();
-    let pass = b.target();
-    let local = b.target();
-    let reply = b.target();
-    let finish = b.target();
-    let forward = b.target();
-    let release = b.target();
-    let exit = b.target();
+    let [next, bad, drop, queue_capacity, stale, ipv4] = b.targets();
+    let [ipv6, parsed, later, pass, local, reply] = b.targets();
+    let [finish, forward, release, exit] = b.targets();
     b.mov(9, 1);
     b.word(GUARDED, 0);
     b.load(LDX_W, 0, 9, 36);

@@ -58,6 +58,10 @@ impl GatewayBuilder {
         target
     }
 
+    pub(super) fn targets<const N: usize>(&mut self) -> [Target; N] {
+        std::array::from_fn(|_| self.target())
+    }
+
     pub(super) fn jump(&mut self, code: u8, dst: u8, src: u8, imm: i32, target: Target) {
         let at = self.emit(code, dst, src, 0, imm);
         self.jumps.push((at, target));
@@ -88,6 +92,12 @@ impl GatewayBuilder {
     }
     pub(super) fn word(&mut self, offset: i16, value: i32) {
         self.emit(ST_W, 10, 0, offset, value);
+    }
+    pub(super) fn scratch_args(&mut self) {
+        self.mov(1, 8);
+        self.add(1, i32::from(SCRATCH_INPUT));
+        self.mov(2, 8);
+        self.add(2, i32::from(SCRATCH_OUTPUT));
     }
     pub(super) fn address(&mut self, dst: u8, offset: i16) {
         self.mov(dst, 10);
@@ -167,10 +177,7 @@ pub(super) fn emit_cold_route_call(b: &mut GatewayBuilder) -> usize {
     for register in 0..=7 {
         b.imm(register, 0);
     }
-    b.mov(1, 8);
-    b.add(1, i32::from(SCRATCH_INPUT));
-    b.mov(2, 8);
-    b.add(2, i32::from(SCRATCH_OUTPUT));
+    b.scratch_args();
     b.emit(CALL, 0, 1, 0, 0)
 }
 

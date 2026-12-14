@@ -252,8 +252,7 @@ fn layer2(
     b.emit(BE16, 5, 0, 0, 16);
     b.add(6, 14);
     for tag in 0..2 {
-        let tagged = b.target();
-        let next = b.target();
+        let [tagged, next] = b.targets();
         b.jump(JEQ_K, 5, 0, 0x8100, tagged);
         b.jump(JNE_K, 5, 0, 0x88a8, next);
         b.bind(tagged);
@@ -420,11 +419,7 @@ fn parse_ip(
         b.imm(2, 40);
         b.advance_cursor(2, bad);
         for _ in 0..MAX_EXTENSION_HEADERS {
-            let options = b.target();
-            let auth = b.target();
-            let fragment = b.target();
-            let advance = b.target();
-            let next = b.target();
+            let [options, auth, fragment, advance, next] = b.targets();
             for protocol in [0, 43, 60] {
                 b.jump(JEQ_K, 5, 0, protocol, options);
             }
@@ -671,8 +666,7 @@ fn conntrack(
     let missing = b.target();
     b.jump(JEQ_K, 0, 0, 0, missing);
     b.mov(1, 0);
-    let release = b.target();
-    let terminal = b.target();
+    let [release, terminal] = b.targets();
     b.load(LDX_B, 2, 10, OPTS + 9);
     b.jump(JNE_K, 2, 0, 0, release);
     b.load(LDX_W, 3, 10, CT_OPEN_FLAGS);
@@ -702,8 +696,7 @@ fn lookup_conntrack(b: &mut GatewayBuilder, ct: CtCalls, reverse: bool) {
     b.word(OPTS, -1);
     b.load(LDX_B, 0, 10, KEY + 44);
     b.store(STX_B, 10, OPTS + 8, 0);
-    let ipv6 = b.target();
-    let ready = b.target();
+    let [ipv6, ready] = b.targets();
     b.load(LDX_W, 0, 10, KEY + 4);
     b.jump(JEQ_K, 0, 0, 6, ipv6);
     let (src, dst) = if reverse { (24, 8) } else { (8, 24) };
@@ -797,10 +790,7 @@ fn dns_shadow(
         32,
     );
     // R7 is callee-saved and contains the copied deadline. Neither read borrows a hash row again.
-    b.mov(1, 8);
-    b.add(1, i32::from(SCRATCH_INPUT));
-    b.mov(2, 8);
-    b.add(2, i32::from(SCRATCH_OUTPUT));
+    b.scratch_args();
     b.imm(3, GATEWAY_DNS_READY);
     let call = b.emit(CALL, 0, 1, 0, 0);
     release_dns_scratch(b, cfg!(target_arch = "aarch64"));
@@ -985,40 +975,19 @@ fn emit_ingress(
         Ingress::Auxiliary { hook, broadcasts } => (true, hook.scratch, broadcasts, Some(hook)),
     };
     b.auxiliary = auxiliary;
-    let drop = b.target();
-    let bad = b.target();
-    let unknown = b.target();
-    let foreign = b.target();
-    let pass = b.target();
-    let xsk = b.target();
-    let final_pass = b.target();
-    let final_xsk = b.target();
-    let ipv4 = b.target();
-    let ipv6 = b.target();
-    let parsed4 = b.target();
-    let parsed6 = b.target();
-    let parsed = b.target();
-    let later = b.target();
-    let transport = b.target();
-    let quote = b.target();
-    let quoted = b.target();
-    let quote_unresolved = b.target();
-    let held = b.target();
-    let ct_miss = b.target();
-    let ct_error = b.target();
-    let ct_original = b.target();
-    let ct_reply = b.target();
-    let non_transport = b.target();
-    let local = b.target();
-    let non_syn = b.target();
-    let d1 = b.target();
-    let d1_pass = b.target();
-    let new_flow = b.target();
-    let insert_failed = b.target();
-    let fragment_miss = b.target();
-    let fragment_pass = b.target();
-    let fragment_xsk = b.target();
-    let nd = b.target();
+    let [drop, bad, unknown, foreign] = b.targets();
+    let [pass, xsk, final_pass, final_xsk] = b.targets();
+    let [ipv4, ipv6, parsed4, parsed6, parsed] = b.targets();
+    let [later, transport, quote, quoted, quote_unresolved] = b.targets();
+    let [held, ct_miss, ct_error, ct_original, ct_reply] = b.targets();
+    let [non_transport, local, non_syn, d1, d1_pass, new_flow] = b.targets();
+    let [
+        insert_failed,
+        fragment_miss,
+        fragment_pass,
+        fragment_xsk,
+        nd,
+    ] = b.targets();
     let owner = gateway
         .arbitration
         .map(|arb| ownership::Owner::new(&mut b, arb, gateway_ct));
@@ -1088,8 +1057,7 @@ fn emit_ingress(
     b.store(STX_W, 10, KEY + 44, 5);
     b.jump(JEQ_K, 5, 0, 6, transport);
     b.jump(JEQ_K, 5, 0, 17, transport);
-    let icmp4 = b.target();
-    let icmp6 = b.target();
+    let [icmp4, icmp6] = b.targets();
     b.load(LDX_W, 0, 10, KEY + 4);
     b.jump(JEQ_K, 0, 0, 6, icmp6);
     b.jump(JNE_K, 5, 0, 1, non_transport);
@@ -1117,8 +1085,7 @@ fn emit_ingress(
     b.goto(non_transport);
 
     b.bind(transport);
-    let udp = b.target();
-    let ports = b.target();
+    let [udp, ports] = b.targets();
     b.jump(JEQ_K, 5, 0, 17, udp);
     b.prefix(14, REMAIN, bad);
     b.load(LDX_B, 0, 6, 12);
@@ -1184,8 +1151,7 @@ fn emit_ingress(
     b.bound(1, quote_unresolved);
     b.load(LDX_B, 0, 6, 0);
     b.emit(AND_K, 0, 0, 0, 0xf0);
-    let inner4 = b.target();
-    let inner6 = b.target();
+    let [inner4, inner6] = b.targets();
     b.jump(JEQ_K, 0, 0, 0x40, inner4);
     b.jump(JEQ_K, 0, 0, 0x60, inner6);
     b.goto(quote_unresolved);
@@ -1258,8 +1224,7 @@ fn emit_ingress(
         .unwrap_or(unknown);
     let routing_call = routing_call(&mut b, maps, scratch, classify_bad, None);
     if let Some(auxiliary) = auxiliary {
-        let stale = b.target();
-        let active = b.target();
+        let [stale, active] = b.targets();
         auxiliary.after_policy(&mut b, stale);
         b.goto(active);
         b.bind(stale);
@@ -1406,8 +1371,7 @@ fn emit_ingress(
                 b.mov(1, 9);
                 b.imm(2, -(METADATA_LEN as i32));
                 b.helper(54);
-                let metadata_failed = b.target();
-                let metadata_ready = b.target();
+                let [metadata_failed, metadata_ready] = b.targets();
                 b.jump(JNE_K, 0, 0, 0, metadata_failed);
                 b.load(LDX_W, 6, 9, 8);
                 b.load(LDX_W, 7, 9, 0);
@@ -1511,7 +1475,7 @@ mod tests {
     fn wan_need_dns_reaches_new_flow() {
         for with_maps in [false, true] {
             let mut b = GatewayBuilder::new();
-            let [endpoint, direct, bad, replay] = std::array::from_fn(|_| b.target());
+            let [endpoint, direct, bad, replay] = b.targets();
             classify_route(&mut b, with_maps.then_some(replay), direct, endpoint, bad);
             for (v, t) in [endpoint, direct, bad, replay].into_iter().enumerate() {
                 b.bind(t);
@@ -1556,7 +1520,7 @@ mod tests {
             tcp_state: 37,
         };
         let mut b = GatewayBuilder::new();
-        let [miss, error, original, reply] = std::array::from_fn(|_| b.target());
+        let [miss, error, original, reply] = b.targets();
         conntrack(&mut b, ct, miss, error, original, reply);
         for (code, target) in [miss, error, original, reply].into_iter().enumerate() {
             b.bind(target);
@@ -1645,10 +1609,7 @@ mod tests {
                 btf: Some(std::fs::File::open("/dev/null").unwrap().into()),
             };
             let mut b = GatewayBuilder::new();
-            let miss = b.target();
-            let error = b.target();
-            let original = b.target();
-            let reply = b.target();
+            let [miss, error, original, reply] = b.targets();
             conntrack(
                 &mut b,
                 GatewayCt {

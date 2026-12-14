@@ -60,8 +60,7 @@ impl Owner {
     }
 
     fn acquire(&self, b: &mut GatewayBuilder, maps: &MapOperands, drop: Target) {
-        let acquired = b.target();
-        let unavailable = b.target();
+        let [acquired, unavailable] = b.targets();
         b.word(INDEX, 1);
         for _ in 0..2 {
             b.update(self.arb.guards, KEY, INDEX, 1);
@@ -103,10 +102,7 @@ impl Owner {
         pass: Target,
         drop: Target,
     ) {
-        let guard = b.target();
-        let original = b.target();
-        let reply = b.target();
-        let error = b.target();
+        let [guard, original, reply, error] = b.targets();
         b.lookup(gateway.maps.hold, KEY);
         b.jump(JNE_K, 0, 0, 0, guard);
         // Established native traffic needs no guard update and no second lookup.
@@ -183,9 +179,7 @@ impl Owner {
         b.bind(refreshed);
         self.verdict(b, GatewayReason::XskEndpointHold, VERDICT_ENDPOINT);
 
-        let hit = b.target();
-        let pass = b.target();
-        let retire_failed = b.target();
+        let [hit, pass, retire_failed] = b.targets();
         b.bind(self.ct_original);
         b.reason(GatewayReason::PassCtOriginal, hit);
         b.bind(self.ct_reply);
@@ -239,11 +233,7 @@ impl Owner {
     }
 
     fn insert(&self, b: &mut GatewayBuilder, gateway: &GatewayOperands<'_>) {
-        let allocate = b.target();
-        let endpoint = b.target();
-        let raced = b.target();
-        let failed = b.target();
-        let retry = b.target();
+        let [allocate, endpoint, raced, failed, retry] = b.targets();
         if gateway.dns.is_some() {
             let unauthorized = b.target();
             b.goto(unauthorized);
@@ -268,8 +258,7 @@ impl Owner {
         b.helper(5);
         b.store(STX_DW, 10, VALUE + 8, 0);
         if gateway.dns.is_some() {
-            let capped = b.target();
-            let inserted = b.target();
+            let [capped, inserted] = b.targets();
             b.load(LDX_DW, 0, 10, DNS_EPOCH);
             b.jump(JEQ_K, 0, 0, 0, endpoint);
             increment_below(b, 0, NATIVE_PENDING_CAP, capped, endpoint);
@@ -382,8 +371,7 @@ mod tests {
 
     fn allocation(mut cell: u64, writes: &[u64]) -> (i32, u64) {
         let mut b = GatewayBuilder::new();
-        let full = b.target();
-        let busy = b.target();
+        let [full, busy] = b.targets();
         increment_below(&mut b, 0, NATIVE_PENDING_CAP, full, busy);
         b.imm(0, 1);
         b.emit(EXIT, 0, 0, 0, 0);
