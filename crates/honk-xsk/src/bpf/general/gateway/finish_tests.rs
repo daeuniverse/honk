@@ -1,0 +1,204 @@
+use super::*;
+
+fn raw(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> bpf_insn {
+    bpf_insn {
+        code,
+        _bitfield_1: bpf_insn::new_bitfield_1(dst, src),
+        off,
+        imm,
+    }
+}
+
+fn invalid(b: GatewayBuilder, routing: &[bpf_insn], shadow: bool, calls: &[usize], message: &str) {
+    let error = b
+        .finish(routing, shadow, calls.iter().copied())
+        .err()
+        .expect("invalid assembly accepted");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), message);
+    assert_eq!(crate::gateway_dns_load_failure(&error), None);
+}
+
+#[test]
+fn patches_calls_branches_and_routing_suffix() {
+    // A scalar LD_IMM64, never a map FD. Both slots must survive appending.
+    let routing = [
+        raw(LD_MAP, 3, 0, 0, 0x89ab_cdef_u32 as i32),
+        raw(0, 0, 0, 0, 0x1234_5678),
+        raw(MOV_X, 0, 3, 0, 0),
+        raw(JA, 0, 0, 1, 0),
+        raw(CALL, 0, 0, 0, 1),
+        raw(EXIT, 0, 0, 0, 0),
+    ];
+    for shadow in [false, true] {
+        for two_calls in [false, true] {
+            let mut b = GatewayBuilder::new();
+            let end = b.target();
+            let first = b.emit(CALL, 0, 1, 0, 0);
+            b.jump(JEQ_K, 0, 0, 7, end);
+            b.imm(0, 9);
+            let second = two_calls.then(|| b.emit(CALL, 0, 1, 0, 0));
+            b.bind(end);
+            b.emit(EXIT, 0, 0, 0, 0);
+            b.program.flags = 17;
+            b.program.ifindex = 23;
+            b.program.dns_shadow = !shadow;
+            let program = b
+                .finish(&routing, shadow, std::iter::once(first).chain(second))
+                .unwrap();
+
+            // Both calls target the same route; the conditional skips to the wrapper EXIT.
+            let (start, call_imm, jump_off) = if two_calls { (5, 4, 2) } else { (4, 3, 1) };
+            let mut expected = vec![
+                Insn::new(CALL, 0, 1, 0, call_imm),
+                Insn::new(JEQ_K, 0, 0, jump_off, 7),
+                Insn::new(MOV_K, 0, 0, 0, 9),
+            ];
+            if two_calls {
+                expected.push(Insn::new(CALL, 0, 1, 0, 1));
+            }
+            expected.extend([
+                Insn::new(EXIT, 0, 0, 0, 0),
+                Insn::new(LD_MAP, 3, 0, 0, 0x89ab_cdef_u32 as i32),
+                Insn::new(0, 0, 0, 0, 0x1234_5678),
+                Insn::new(MOV_X, 0, 3, 0, 0),
+                Insn::new(JA, 0, 0, 1, 0),
+                Insn::new(CALL, 0, 0, 0, 1),
+                Insn::new(EXIT, 0, 0, 0, 0),
+            ]);
+            assert_eq!(program.len, expected.len());
+            assert_eq!(program.insns.len(), expected.len());
+            for (pc, (actual, want)) in program.insns.iter().zip(expected).enumerate() {
+                assert_eq!(
+                    *actual, want,
+                    "PC {pc}, two_calls={two_calls}, shadow={shadow}"
+                );
+            }
+            assert_eq!((program.flags, program.ifindex), (17, 23));
+            assert_eq!(program.dns_shadow, shadow);
+            assert!(program.kfunc_btf.is_none());
+            let route = program.routing_subprog.unwrap();
+            assert_eq!(
+                (route.insn_off, route.input_size, route.output_size),
+                (start, 128, 376)
+            );
+            assert_eq!(
+                route.func_info().map(|f| (f.insn_off, f.type_id)),
+                [(0, 12), (start, 14)]
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_invalid_assembly_without_budget_fallback() {
+    let exit = [raw(EXIT, 0, 0, 0, 0)];
+    for shadow in [false, true] {
+        invalid(
+            GatewayBuilder::new(),
+            &exit,
+            shadow,
+            &[],
+            "missing gateway wrapper",
+        );
+        let mut b = GatewayBuilder::new();
+        let unbound = b.target();
+        b.goto(unbound);
+        invalid(b, &exit, shadow, &[], "unresolved gateway branch");
+        for insn in [
+            Insn::new(EXIT, 0, 1, 0, 0),
+            Insn::new(CALL, 1, 1, 0, 0),
+            Insn::new(CALL, 0, 0, 0, 0),
+            Insn::new(CALL, 0, 1, 1, 0),
+            Insn::new(CALL, 0, 1, 0, 1),
+        ] {
+            let mut b = GatewayBuilder::new();
+            b.program.insns.push(insn);
+            invalid(b, &exit, shadow, &[0], "invalid gateway routing call");
+        }
+        let mut b = GatewayBuilder::new();
+        b.emit(CALL, 0, 1, 0, 0);
+        invalid(b, &exit, shadow, &[1], "invalid gateway routing call");
+        for (routing, message) in [
+            (vec![], "invalid gateway routing instruction count"),
+            (
+                vec![raw(MOV_K, 11, 0, 0, 0)],
+                "invalid gateway routing register",
+            ),
+            (
+                vec![raw(LD_MAP, 0, 0, 0, 1)],
+                "invalid gateway routing immediate",
+            ),
+            (
+                vec![raw(CALL, 0, 1, 0, 0)],
+                "gateway routing may only call map lookup helpers",
+            ),
+            // PC 0 targets PC 2, the high half of the scalar at PC 1.
+            (
+                vec![
+                    raw(JA, 0, 0, 1, 0),
+                    raw(LD_MAP, 0, 0, 0, 1),
+                    raw(0, 0, 0, 0, 2),
+                    exit[0],
+                ],
+                "invalid gateway branch target",
+            ),
+        ] {
+            let mut b = GatewayBuilder::new();
+            b.emit(EXIT, 0, 0, 0, 0);
+            invalid(b, &routing, shadow, &[], message);
+        }
+    }
+}
+
+fn assert_budget(error: io::Error, shadow: bool, message: &str) {
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains(message), "{error}");
+    assert_eq!(
+        crate::gateway_dns_load_failure(&error),
+        shadow.then_some("verifier_budget")
+    );
+}
+
+#[test]
+fn enforces_inclusive_branch_and_instruction_limits() {
+    let exit = [raw(EXIT, 0, 0, 0, 0)];
+    let pad = Insn::new(MOV_K, 0, 0, 0, 0);
+    for shadow in [false, true] {
+        for displacement in [32_767, 32_768] {
+            let mut b = GatewayBuilder::new();
+            let end = b.target();
+            b.goto(end);
+            b.program.insns.resize(displacement + 1, pad);
+            b.bind(end);
+            b.emit(EXIT, 0, 0, 0, 0);
+            let result = b.finish(&exit, shadow, std::iter::empty());
+            if displacement == 32_767 {
+                let program = result.unwrap();
+                assert_eq!(program.insns[0], Insn::new(JA, 0, 0, 32_767, 0));
+                assert_eq!(program.insns[32_768], Insn::new(EXIT, 0, 0, 0, 0));
+            } else {
+                assert_budget(result.err().unwrap(), shadow, "gateway branch exceeds i16");
+            }
+        }
+        // Include the one-slot routing suffix in the million-slot budget.
+        for total in [1_000_000, 1_000_001] {
+            let mut b = GatewayBuilder::new();
+            b.program.insns.reserve_exact(total);
+            b.program.insns.resize(total - 1, pad);
+            let result = b.finish(&exit, shadow, std::iter::empty());
+            if total == 1_000_000 {
+                let program = result.unwrap();
+                assert_eq!((program.len, program.insns.len()), (total, total));
+                assert_eq!(program.insns[999_999], Insn::new(EXIT, 0, 0, 0, 0));
+                assert_eq!(program.routing_subprog.unwrap().insn_off, 999_999);
+            } else {
+                assert_budget(
+                    result.err().unwrap(),
+                    shadow,
+                    "gateway instruction count exceeds limit",
+                );
+            }
+        }
+    }
+}

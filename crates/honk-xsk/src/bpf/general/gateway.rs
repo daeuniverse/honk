@@ -1603,67 +1603,11 @@ fn build_ingress(
 }
 
 #[cfg(test)]
+mod finish_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn shared_gateway_finish_distinguishes_budgets_from_invalid_assembly() {
-        let exit = [bpf_insn {
-            code: EXIT,
-            _bitfield_1: bpf_insn::new_bitfield_1(0, 0),
-            off: 0,
-            imm: 0,
-        }];
-        for shadow in [false, true] {
-            let mut b = GatewayBuilder::new();
-            let call = b.emit(CALL, 0, 1, 0, 0);
-            b.emit(EXIT, 0, 0, 0, 0);
-            let program = b.finish(&exit, shadow, [call].into_iter()).unwrap();
-            assert_eq!(program.insns[call].imm, 1);
-            let route = program.routing_subprog.unwrap();
-            assert_eq!(
-                (route.insn_off, route.input_size, route.output_size),
-                (2, 128, 376)
-            );
-            assert_eq!(program.dns_shadow, shadow);
-            let mut b = GatewayBuilder::new();
-            let label = b.target();
-            b.goto(label);
-            assert!(
-                crate::gateway_dns_load_failure(
-                    &b.finish(&exit, shadow, std::iter::empty()).err().unwrap()
-                )
-                .is_none()
-            );
-            let failure = |builder: GatewayBuilder, calls: &[usize]| {
-                crate::gateway_dns_load_failure(
-                    &builder
-                        .finish(&exit, shadow, calls.iter().copied())
-                        .err()
-                        .unwrap(),
-                )
-            };
-            for (off, call) in [(0, 1), (1, 0)] {
-                let mut b = GatewayBuilder::new();
-                b.emit(CALL, 0, 1, off, 0);
-                assert_eq!(failure(b, &[call]), None);
-            }
-            let mut b = GatewayBuilder::new();
-            b.program.insns.resize(MAX_INSNS, Insn::default());
-            assert_eq!(failure(b, &[]), shadow.then_some("verifier_budget"));
-            let mut b = GatewayBuilder::new();
-            let far = b.target();
-            b.goto(far);
-            b.program.insns.resize(32769, Insn::default());
-            b.bind(far);
-            assert_eq!(
-                crate::gateway_dns_load_failure(
-                    &b.finish(&exit, shadow, std::iter::empty()).err().unwrap()
-                ),
-                shadow.then_some("verifier_budget")
-            );
-        }
-    }
 
     #[test]
     #[cfg(target_endian = "little")]
