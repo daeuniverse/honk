@@ -143,7 +143,7 @@ fn snapshot_identity(b: &mut GatewayBuilder, bad: Target) {
 
 fn transport(b: &mut GatewayBuilder, maps: &MapOperands, pass: Target, local: Target, bad: Target) {
     let [udp, ports] = b.targets();
-    b.store(STX_W, 10, KEY + 44, 5);
+    b.store(STX_W, 10, key::PROTO, 5);
     b.word(PURE_SYN, 0);
     b.word(ISN, 0);
     b.jump(JEQ_K, 5, 0, 17, udp);
@@ -181,12 +181,12 @@ fn transport(b: &mut GatewayBuilder, maps: &MapOperands, pass: Target, local: Ta
         }
     }
     b.bind(ports);
-    b.copy(10, KEY + 40, 6, 0, 4);
+    b.copy(10, key::SPORT, 6, 0, 4);
     let remote = b.target();
-    b.load(LDX_H, 0, 10, KEY + 42);
+    b.load(LDX_H, 0, 10, key::DPORT);
     b.jump(JEQ_K, 0, 0, i32::from(u16::from_be(53)), remote);
-    b.copy(10, LOCAL, 10, KEY + 4, 4);
-    b.copy(10, LOCAL + 4, 10, KEY + 24, 16);
+    b.copy(10, LOCAL, 10, key::FAMILY, 4);
+    b.copy(10, LOCAL + 4, 10, key::DST, 16);
     b.word(INDEX, 0);
     b.lookup(maps.local_root, INDEX);
     b.jump(JEQ_K, 0, 0, 0, bad);
@@ -381,7 +381,7 @@ fn emit_host(
     transport(&mut b, maps, pass, local, bad);
     identify_socket(&mut b, host, pass);
     attached_reply(&mut b, &host.ct, reply, bad);
-    let calls = flow::emit(&mut b, host, finish, drop);
+    flow::emit(&mut b, host, finish, drop);
     b.bind(later);
     // An IPv6 extension after Fragment may precede the transport header even in a later fragment.
     b.load(LDX_B, 0, 10, FRAGMENT + 44);
@@ -508,5 +508,5 @@ fn emit_host(
     b.bind(exit);
     b.mov(0, 6);
     b.emit(EXIT, 0, 0, 0, 0);
-    b.finish(routing, shadow, calls.into_iter().flatten())
+    b.finish(routing, shadow)
 }

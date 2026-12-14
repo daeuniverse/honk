@@ -1,8 +1,12 @@
 mod assembly;
 mod auxiliary;
 mod emit;
+mod layout;
+mod typed;
 use assembly::{AssemblyError, INPUT_BYTES, OUTPUT_BYTES};
 use emit::*;
+use layout::{input, key};
+use typed::{Reg::*, Width::*, fp};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -350,13 +354,13 @@ fn parse_ip(
         b.load(LDX_B, 0, 6, 0);
         b.emit(AND_K, 0, 0, 0, 0xf0);
         b.jump(JNE_K, 0, 0, 0x60, bad);
-        b.word(KEY + 4, 6);
+        b.word(key::FAMILY, 6);
         for (src, dst) in if quote {
-            [(24, 8), (8, 24)]
+            [(24, key::SRC), (8, key::DST)]
         } else {
-            [(8, 8), (24, 24)]
+            [(8, key::SRC), (24, key::DST)]
         } {
-            b.copy(10, KEY + dst, 6, src, 16);
+            b.copy(10, dst, 6, src, 16);
         }
         b.load(LDX_H, 0, 6, 4);
         b.emit(BE16, 0, 0, 0, 16);
@@ -383,7 +387,7 @@ fn parse_ip(
             b.store(STX_W, 10, DSCP, 0);
             b.load(LDX_B, 0, 6, 7);
             b.store(STX_W, 10, HOP_LIMIT, 0);
-            b.copy(10, FRAGMENT + 4, 10, KEY + 4, 36);
+            b.copy(10, FRAGMENT + 4, 10, key::FAMILY, 36);
             b.word(FRAGMENT + 44, 0);
             for offset in [8, 24] {
                 let other = b.target();
@@ -534,24 +538,24 @@ fn parse_ip(
         if !quote {
             check_packet_length(b, bad);
         }
-        b.word(KEY + 4, 4);
+        b.word(key::FAMILY, 4);
         for (src, dst) in if quote {
-            [(16, 8), (12, 24)]
+            [(16, key::SRC), (12, key::DST)]
         } else {
-            [(12, 8), (16, 24)]
+            [(12, key::SRC), (16, key::DST)]
         } {
-            b.emit(ST_DW, 10, 0, KEY + dst, 0);
-            b.word(KEY + dst + 8, u32::from_ne_bytes([0, 0, 255, 255]) as i32);
+            b.emit(ST_DW, 10, 0, dst, 0);
+            b.word(dst + 8, u32::from_ne_bytes([0, 0, 255, 255]) as i32);
             b.load(LDX_W, 0, 6, src);
-            b.store(STX_W, 10, KEY + dst + 12, 0);
+            b.store(STX_W, 10, dst + 12, 0);
         }
         b.load(LDX_B, 5, 6, 9);
-        b.store(STX_W, 10, KEY + 44, 5);
+        b.store(STX_W, 10, key::PROTO, 5);
         if !quote {
             b.load(LDX_B, 0, 6, 1);
             b.emit(RSH_K, 0, 0, 0, 2);
             b.store(STX_W, 10, DSCP, 0);
-            b.copy(10, FRAGMENT + 4, 10, KEY + 4, 36);
+            b.copy(10, FRAGMENT + 4, 10, key::FAMILY, 36);
             b.store(STX_W, 10, FRAGMENT + 44, 5);
             b.load(LDX_H, 0, 6, 4);
             b.store(STX_W, 10, FRAGMENT + 40, 0);
@@ -582,11 +586,11 @@ fn parse_ip(
                     b.lookup(root, INDEX);
                     b.jump(JEQ_K, 0, 0, 0, bad);
                     b.mov(1, 0);
-                    b.address(2, KEY + 36);
+                    b.address(2, key::DST + 12);
                     b.helper(1);
                     b.jump(JNE_K, 0, 0, 0, targets.pass);
                     b.mov(2, 8);
-                    b.load(LDX_W, 5, 10, KEY + 44);
+                    b.load(LDX_W, 5, 10, key::PROTO);
                 }
             }
         }
@@ -693,20 +697,24 @@ fn lookup_conntrack(b: &mut GatewayBuilder, ct: CtCalls, reverse: bool) {
     b.zero(TUPLE, 36);
     b.zero(OPTS, 16);
     b.word(OPTS, -1);
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.store(STX_B, 10, OPTS + 8, 0);
     let [ipv6, ready] = b.targets();
-    b.load(LDX_W, 0, 10, KEY + 4);
+    b.load(LDX_W, 0, 10, key::FAMILY);
     b.jump(JEQ_K, 0, 0, 6, ipv6);
-    let (src, dst) = if reverse { (24, 8) } else { (8, 24) };
-    b.copy(10, TUPLE, 10, KEY + src + 12, 4);
-    b.copy(10, TUPLE + 4, 10, KEY + dst + 12, 4);
+    let (src, dst) = if reverse {
+        (key::DST, key::SRC)
+    } else {
+        (key::SRC, key::DST)
+    };
+    b.copy(10, TUPLE, 10, src + 12, 4);
+    b.copy(10, TUPLE + 4, 10, dst + 12, 4);
     copy_ct_ports(b, TUPLE + 8, reverse);
     b.imm(3, 12);
     b.goto(ready);
     b.bind(ipv6);
-    b.copy(10, TUPLE, 10, KEY + src, 16);
-    b.copy(10, TUPLE + 16, 10, KEY + dst, 16);
+    b.copy(10, TUPLE, 10, src, 16);
+    b.copy(10, TUPLE + 16, 10, dst, 16);
     copy_ct_ports(b, TUPLE + 32, reverse);
     b.imm(3, 36);
     b.bind(ready);
@@ -719,12 +727,12 @@ fn lookup_conntrack(b: &mut GatewayBuilder, ct: CtCalls, reverse: bool) {
 
 fn copy_ct_ports(b: &mut GatewayBuilder, output: i16, reverse: bool) {
     if reverse {
-        for (from, to) in [(42, 0), (40, 2)] {
-            b.load(LDX_H, 0, 10, KEY + from);
+        for (from, to) in [(key::DPORT, 0), (key::SPORT, 2)] {
+            b.load(LDX_H, 0, 10, from);
             b.store(STX_H, 10, output + to, 0);
         }
     } else {
-        b.copy(10, output, 10, KEY + 40, 4);
+        b.copy(10, output, 10, key::SPORT, 4);
     }
 }
 
@@ -732,7 +740,7 @@ fn skip_incomplete_udp(b: &mut GatewayBuilder, miss: Target) {
     let eligible = b.target();
     b.load(LDX_W, 0, 10, FRAG_STATE);
     b.jump(JEQ_K, 0, 0, 0, eligible);
-    b.load(LDX_B, 1, 10, KEY + 44);
+    b.load(LDX_B, 1, 10, key::PROTO);
     b.jump(JNE_K, 1, 0, 17, eligible);
     // Only an IPv6 atomic fragment header describes a complete fragmented-form datagram.
     b.jump(JNE_K, 0, 0, 4, miss);
@@ -764,7 +772,7 @@ fn dns_shadow(
     new_flow: Target,
     bad: Target,
     stale: Target,
-) -> usize {
+) {
     // CT has released its reference; its tuple buffer is now private stack space for the DNS key.
     let miss = b.target();
     if qualified.is_some() {
@@ -773,14 +781,14 @@ fn dns_shadow(
     emit_dns_epoch_index(b);
     b.lookup(dns.epochs, INDEX);
     b.jump(JEQ_K, 0, 0, 0, miss);
-    b.load(LDX_DW, 1, 0, 0);
+    b.read(Double, R1, R0.at(0));
     b.jump(JEQ_K, 1, 0, 0, miss);
-    b.store(STX_DW, 10, TUPLE, 1);
-    b.copy(10, TUPLE + 8, 10, KEY + 24, 16);
+    b.write(Double, fp(TUPLE), R1);
+    b.copy(10, TUPLE + 8, 10, key::DST, 16);
     b.lookup(dns.facts, TUPLE);
     b.jump(JEQ_K, 0, 0, 0, miss);
     b.mov(1, 0);
-    b.load(LDX_DW, 7, 1, 0);
+    b.read(Double, R7, R1.at(0));
     b.copy(
         8,
         SCRATCH_OUTPUT + GATEWAY_DNS_BITMAP_OFFSET as i16,
@@ -790,8 +798,8 @@ fn dns_shadow(
     );
     // R7 is callee-saved and contains the copied deadline. Neither read borrows a hash row again.
     b.scratch_args();
-    b.imm(3, GATEWAY_DNS_READY);
-    let call = b.emit(CALL, 0, 1, 0, 0);
+    b.set(R3, GATEWAY_DNS_READY);
+    b.route_call();
     release_dns_scratch(b, cfg!(target_arch = "aarch64"));
     if let Some(auxiliary) = b.auxiliary {
         auxiliary.after_policy(b, stale);
@@ -802,8 +810,8 @@ fn dns_shadow(
     emit_dns_epoch_index(b);
     b.lookup(dns.epochs, INDEX);
     b.jump(JEQ_K, 0, 0, 0, new_flow);
-    b.load(LDX_DW, 0, 0, 0);
-    b.load(LDX_DW, 1, 10, TUPLE);
+    b.read(Double, R0, R0.at(0));
+    b.read(Double, R1, fp(TUPLE));
     b.jump(JNE_X, 0, 1, 0, new_flow);
     b.helper(5);
     b.jump(JLE_X, 7, 0, 0, new_flow);
@@ -818,7 +826,6 @@ fn dns_shadow(
     b.bind(miss);
     b.emit(ST_DW, 8, 0, 0, 0);
     b.goto(new_flow);
-    call
 }
 
 fn routing_call(
@@ -827,76 +834,76 @@ fn routing_call(
     scratch: RawFd,
     classify_bad: Target,
     identity: Option<i16>,
-) -> usize {
+) {
     b.stat(maps, GatewayReason::D1Evaluated);
     b.word(INDEX, 0);
     b.lookup(scratch, INDEX);
     b.jump(JEQ_K, 0, 0, 0, classify_bad);
-    b.mov(8, 0);
+    b.move_reg(R8, R0);
     b.imm(0, 0);
     b.imm(1, 1);
     b.emit(ATOMIC_ADD_DW, 8, 1, 0, CMPXCHG);
     b.jump(JNE_K, 0, 0, 0, classify_bad);
     // Only cold classification initializes the canonical input. The callee owns output initialization.
-    for offset in (0..128).step_by(4) {
+    for offset in (0..INPUT_BYTES as i16).step_by(4) {
         b.emit(ST_W, 8, 0, SCRATCH_INPUT + offset, 0);
     }
-    b.copy(8, SCRATCH_INPUT, 10, KEY + 8, 32);
+    b.copy(8, input::SRC, 10, key::SRC, 32);
     if b.auxiliary.is_none() {
         for half in 0..3 {
-            b.load(LDX_H, 0, 10, MAC + half * 2);
-            b.store(STX_H, 8, SCRATCH_INPUT + 42 + half * 2, 0);
+            b.read(Half, R0, fp(MAC + half * 2));
+            b.write(Half, R8.at(input::MAC + half * 2), R0);
         }
     }
     if let Some(identity) = identity {
         b.copy(
             8,
-            SCRATCH_INPUT + 48,
+            input::NAME,
             10,
             identity + 8,
             honk_ebpf_common::ROUTING_PROCESS_MAX_LEN as i16,
         );
-        b.load(LDX_B, 0, 10, identity + 4);
-        b.store(STX_W, 8, SCRATCH_INPUT + 120, 0);
+        b.read(Byte, R0, fp(identity + 4));
+        b.write(Word, R8.at(input::NAME_LEN), R0);
     }
-    for (source, destination) in [(KEY + 40, 96), (KEY + 42, 100)] {
-        b.load(LDX_H, 0, 10, source);
+    for (source, destination) in [(key::SPORT, input::SPORT), (key::DPORT, input::DPORT)] {
+        b.read(Half, R0, fp(source));
         b.emit(BE16, 0, 0, 0, 16);
-        b.store(STX_W, 8, SCRATCH_INPUT + destination, 0);
+        b.write(Word, R8.at(destination), R0);
     }
     for (source, wire_first, first, other, destination) in [
         (
-            KEY + 44,
+            key::PROTO,
             6,
             L4ProtoType::Tcp as i32,
             L4ProtoType::Udp as i32,
-            104,
+            input::PROTO,
         ),
         (
-            KEY + 4,
+            key::FAMILY,
             4,
             IpVersionType::V4 as i32,
             IpVersionType::V6 as i32,
-            108,
+            input::FAMILY,
         ),
     ] {
-        b.load(LDX_W, 0, 10, source);
-        b.imm(1, other);
+        b.read(Word, R0, fp(source));
+        b.set(R1, other);
         let converted = b.target();
         b.jump(JNE_K, 0, 0, wire_first, converted);
-        b.imm(1, first);
+        b.set(R1, first);
         b.bind(converted);
-        b.store(STX_W, 8, SCRATCH_INPUT + destination, 1);
+        b.write(Word, R8.at(destination), R1);
     }
-    b.load(LDX_W, 0, 10, DSCP);
-    b.store(STX_W, 8, SCRATCH_INPUT + 112, 0);
+    b.read(Word, R0, fp(DSCP));
+    b.write(Word, R8.at(input::DSCP), R0);
     b.lookup(maps.mode_flags, INDEX);
     let flags_present = b.target();
     b.jump(JNE_K, 0, 0, 0, flags_present);
     b.emit(ST_DW, 8, 0, 0, 0);
     b.goto(classify_bad);
     b.bind(flags_present);
-    b.load(LDX_W, 0, 0, 0);
+    b.read(Word, R0, R0.at(0));
     b.emit(AND_K, 0, 0, 0, DATAPATH_FLAG_OFFLOAD_RULE_DIRECT as i32);
     let no_finality = b.target();
     let mac_flag = if b.auxiliary.is_none() {
@@ -904,11 +911,11 @@ fn routing_call(
     } else {
         0
     };
-    b.imm(1, mac_flag);
+    b.set(R1, mac_flag);
     b.jump(JEQ_K, 0, 0, 0, no_finality);
     b.emit(OR_K, 1, 0, 0, ROUTING_INPUT_ALLOW_DIRECT_FINALITY as i32);
     b.bind(no_finality);
-    b.store(STX_W, 8, SCRATCH_INPUT + 124, 1);
+    b.write(Word, R8.at(input::FLAGS), R1);
     emit_cold_route_call(b)
 }
 
@@ -1043,7 +1050,7 @@ fn emit_ingress(
         }
     }
     if auxiliary.is_none() {
-        b.load(LDX_B, 0, 10, KEY + 24);
+        b.load(LDX_B, 0, 10, key::DST);
         b.jump(JNE_K, 0, 0, 0xff, parsed);
         b.jump(JNE_K, 5, 0, 58, non_transport);
         b.prefix(2, REMAIN, bad);
@@ -1053,11 +1060,11 @@ fn emit_ingress(
         b.goto(nd);
     }
     b.bind(parsed);
-    b.store(STX_W, 10, KEY + 44, 5);
+    b.store(STX_W, 10, key::PROTO, 5);
     b.jump(JEQ_K, 5, 0, 6, transport);
     b.jump(JEQ_K, 5, 0, 17, transport);
     let [icmp4, icmp6] = b.targets();
-    b.load(LDX_W, 0, 10, KEY + 4);
+    b.load(LDX_W, 0, 10, key::FAMILY);
     b.jump(JEQ_K, 0, 0, 6, icmp6);
     b.jump(JNE_K, 5, 0, 1, non_transport);
     b.prefix(2, REMAIN, bad);
@@ -1114,13 +1121,13 @@ fn emit_ingress(
     b.jump(JGT_X, 0, 1, 0, bad);
     b.bind(udp_fragment);
     b.bind(ports);
-    b.copy(10, KEY + 40, 6, 0, 4);
+    b.copy(10, key::SPORT, 6, 0, 4);
     let hold_lookup = b.target();
-    b.load(LDX_H, 0, 10, KEY + 42);
+    b.load(LDX_H, 0, 10, key::DPORT);
     b.jump(JEQ_K, 0, 0, u16::from_be(53) as i32, hold_lookup);
-    b.load(LDX_W, 0, 10, KEY + 4);
+    b.load(LDX_W, 0, 10, key::FAMILY);
     b.store(STX_W, 10, LOCAL, 0);
-    b.copy(10, LOCAL + 4, 10, KEY + 24, 16);
+    b.copy(10, LOCAL + 4, 10, key::DST, 16);
     b.word(INDEX, 0);
     b.lookup(maps.local_root, INDEX);
     b.jump(JEQ_K, 0, 0, 0, bad);
@@ -1171,16 +1178,16 @@ fn emit_ingress(
         );
     }
     b.bind(quoted);
-    b.store(STX_W, 10, KEY + 44, 5);
+    b.store(STX_W, 10, key::PROTO, 5);
     let quoted_transport = b.target();
     b.jump(JEQ_K, 5, 0, 6, quoted_transport);
     b.jump(JNE_K, 5, 0, 17, non_transport);
     b.bind(quoted_transport);
     b.prefix(4, INNER_REMAIN, quote_unresolved);
     b.load(LDX_H, 0, 6, 0);
-    b.store(STX_H, 10, KEY + 42, 0);
+    b.store(STX_H, 10, key::DPORT, 0);
     b.load(LDX_H, 0, 6, 2);
-    b.store(STX_H, 10, KEY + 40, 0);
+    b.store(STX_H, 10, key::SPORT, 0);
     if let Some(owner) = &owner {
         b.bind(ct);
         owner.observe(&mut b, gateway, data, d1, pass, drop);
@@ -1193,7 +1200,7 @@ fn emit_ingress(
         b.bind(ct_miss);
         b.load(LDX_W, 0, 10, IS_QUOTE);
         b.jump(JNE_K, 0, 0, 0, quote_unresolved);
-        b.load(LDX_B, 0, 10, KEY + 44);
+        b.load(LDX_B, 0, 10, key::PROTO);
         b.jump(JEQ_K, 0, 0, 17, d1);
         b.load(LDX_W, 0, 10, TCP_FLAGS);
         b.emit(AND_K, 0, 0, 0, 0x17);
@@ -1221,7 +1228,7 @@ fn emit_ingress(
         .as_ref()
         .and_then(|owner| owner.stale)
         .unwrap_or(unknown);
-    let routing_call = routing_call(&mut b, maps, scratch, classify_bad, None);
+    routing_call(&mut b, maps, scratch, classify_bad, None);
     if let Some(auxiliary) = auxiliary {
         let [stale, active] = b.targets();
         auxiliary.after_policy(&mut b, stale);
@@ -1239,7 +1246,7 @@ fn emit_ingress(
     } else {
         b.reason(GatewayReason::PassD1, pass);
     }
-    let dns_call = gateway.dns.zip(replay).map(|(dns, target)| {
+    if let Some((dns, target)) = gateway.dns.zip(replay) {
         b.bind(target);
         let qualified = owner.as_ref().filter(|_| data).map(|owner| owner.qualified);
         dns_shadow(
@@ -1250,8 +1257,8 @@ fn emit_ingress(
             new_flow,
             classify_bad,
             classify_stale,
-        )
-    });
+        );
+    }
     b.bind(new_flow);
     if let Some(owner) = &owner {
         owner.finish(&mut b, gateway, data, final_pass, drop);
@@ -1403,11 +1410,7 @@ fn emit_ingress(
     };
     b.imm(0, drop_action);
     b.emit(EXIT, 0, 0, 0, 0);
-    b.finish(
-        gateway.routing,
-        gateway.shadow,
-        std::iter::once(routing_call).chain(dns_call),
-    )
+    b.finish(gateway.routing, gateway.shadow)
 }
 
 #[cfg(test)]

@@ -146,7 +146,7 @@ impl Owner {
         if b.auxiliary.is_some() && reject_pending {
             self.pending_conflicts(b);
         }
-        b.load(LDX_B, 0, 10, KEY + 44);
+        b.load(LDX_B, 0, 10, key::PROTO);
         b.jump(JEQ_K, 0, 0, 17, d1);
         b.load(LDX_W, 0, 10, TCP_FLAGS);
         b.emit(AND_K, 0, 0, 0, 0x17);
@@ -238,7 +238,7 @@ impl Owner {
             let unauthorized = b.target();
             b.goto(unauthorized);
             b.bind(self.qualified);
-            b.load(LDX_H, 0, 10, KEY + 42);
+            b.load(LDX_H, 0, 10, key::DPORT);
             b.jump(JEQ_K, 0, 0, u16::from_be(53) as i32, unauthorized);
             b.load(LDX_W, 0, 10, PENDING);
             b.jump(JNE_K, 0, 0, 0, retry);
@@ -490,7 +490,7 @@ mod tests {
             .unwrap();
         let proto = frame
             .len()
-            .checked_add_signed(isize::from(KEY + 44))
+            .checked_add_signed(isize::from(key::PROTO))
             .unwrap();
         for (protocol, state, allowed) in [
             (17, 0u32, 1),

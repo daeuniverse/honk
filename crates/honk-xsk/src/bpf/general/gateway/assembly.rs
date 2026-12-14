@@ -18,7 +18,6 @@ impl GatewayBuilder {
         mut self,
         routing: &[bpf_insn],
         shadow: bool,
-        calls: impl Iterator<Item = usize>,
     ) -> Result<Program, AssemblyError> {
         let start = self.program.insns.len();
         let count = start
@@ -31,7 +30,11 @@ impl GatewayBuilder {
             return Err(AssemblyError::Invalid("missing gateway wrapper"));
         }
         validate_routing(routing).map_err(AssemblyError::Invalid)?;
-        for call in calls {
+        let calls = self
+            .calls
+            .get(..self.call_count)
+            .ok_or(AssemblyError::Invalid("invalid gateway routing call"))?;
+        for &call in calls {
             let insn = self
                 .program
                 .insns

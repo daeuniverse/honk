@@ -156,7 +156,7 @@ fn labels_count_both_scalar_slots_and_stack_operations() {
 fn cold_route_call_clears_parser_history_before_passing_scratch() {
     let mut b = GatewayBuilder::new();
     b.imm(3, -1);
-    let call = emit_cold_route_call(&mut b);
+    emit_cold_route_call(&mut b);
     let mut expected = vec![(0xb7, 3, 0, -1)];
     for offset in [
         -248, -260, -264, -268, -272, -276, -256, -252, -308, -312, -320, -316,
@@ -172,6 +172,6 @@ fn cold_route_call_clears_parser_history_before_passing_scratch() {
         (0x85, 0x10, 0, 0),
     ]);
     assert_slots(&b, &expected);
-    assert_eq!(call, 25);
+    assert_eq!(&b.calls[..b.call_count], &[25]);
     assert!(b.labels.is_empty() && b.jumps.is_empty());
 }

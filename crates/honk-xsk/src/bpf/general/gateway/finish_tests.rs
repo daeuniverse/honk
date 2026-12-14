@@ -13,14 +13,16 @@ fn raw(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> bpf_insn {
 }
 
 fn invalid(
-    b: GatewayBuilder,
+    mut b: GatewayBuilder,
     routing: &[bpf_insn],
     shadow: bool,
     calls: &[usize],
     message: &'static str,
 ) {
+    b.calls[..calls.len()].copy_from_slice(calls);
+    b.call_count = calls.len();
     let error = b
-        .finish(routing, shadow, calls.iter().copied())
+        .finish(routing, shadow)
         .err()
         .expect("invalid assembly accepted");
     assert_eq!(error, AssemblyError::Invalid(message));
@@ -41,18 +43,18 @@ fn patches_calls_branches_and_routing_suffix() {
         for two_calls in [false, true] {
             let mut b = GatewayBuilder::new();
             let end = b.target();
-            let first = b.emit(CALL, 0, 1, 0, 0);
+            b.route_call();
             b.jump(JEQ_K, 0, 0, 7, end);
             b.imm(0, 9);
-            let second = two_calls.then(|| b.emit(CALL, 0, 1, 0, 0));
+            if two_calls {
+                b.route_call();
+            }
             b.bind(end);
             b.emit(EXIT, 0, 0, 0, 0);
             b.program.flags = 17;
             b.program.ifindex = 23;
             b.program.dns_shadow = !shadow;
-            let program = b
-                .finish(&routing, shadow, std::iter::once(first).chain(second))
-                .unwrap();
+            let program = b.finish(&routing, shadow).unwrap();
 
             // Both calls target the same route; the conditional skips to the wrapper EXIT.
             let (start, call_imm, jump_off) = if two_calls { (5, 4, 2) } else { (4, 3, 1) };
@@ -126,6 +128,14 @@ fn rejects_invalid_assembly_without_budget_fallback() {
         let mut b = GatewayBuilder::new();
         b.emit(CALL, 0, 1, 0, 0);
         invalid(b, &exit, shadow, &[1], "invalid gateway routing call");
+        let mut overflow = GatewayBuilder::new();
+        for _ in 0..3 {
+            overflow.route_call();
+        }
+        assert_eq!(
+            overflow.finish(&exit, shadow).err().unwrap(),
+            AssemblyError::Invalid("invalid gateway routing call")
+        );
         for (routing, message) in [
             (vec![], "invalid gateway routing instruction count"),
             (
@@ -170,7 +180,7 @@ fn enforces_inclusive_branch_and_instruction_limits() {
             b.program.insns.resize(displacement + 1, pad);
             b.bind(end);
             b.emit(EXIT, 0, 0, 0, 0);
-            let result = b.finish(&exit, shadow, std::iter::empty());
+            let result = b.finish(&exit, shadow);
             if displacement == 32_767 {
                 let program = result.unwrap();
                 assert_eq!(program.insns[0], Insn::new(JA, 0, 0, 32_767, 0));
@@ -187,7 +197,7 @@ fn enforces_inclusive_branch_and_instruction_limits() {
             let mut b = GatewayBuilder::new();
             b.program.insns.reserve_exact(total);
             b.program.insns.resize(total - 1, pad);
-            let result = b.finish(&exit, shadow, std::iter::empty());
+            let result = b.finish(&exit, shadow);
             if total == 1_000_000 {
                 let program = result.unwrap();
                 assert_eq!((program.len, program.insns.len()), (total, total));
@@ -210,11 +220,12 @@ fn cold_call_and_branch_land_after_scratch_release() {
         let mut b = GatewayBuilder::new();
         let done = b.target();
         b.goto(done);
-        let call = emit_cold_route_call(&mut b);
+        emit_cold_route_call(&mut b);
+        let call = b.calls[0];
         release_dns_scratch(&mut b, double);
         b.bind(done);
         b.emit(EXIT, 0, 0, 0, 0);
-        let program = b.finish(&exit, false, std::iter::once(call)).unwrap();
+        let program = b.finish(&exit, false).unwrap();
         assert_eq!(call, 25);
         assert_eq!(program.len, wrapper_slots + 1);
         assert_eq!(program.insns[0].off as usize + 1, wrapper_slots - 1);
@@ -235,7 +246,7 @@ fn backward_displacement_includes_negative_i16_limit() {
         b.bind(first);
         b.program.insns.resize(pc, Insn::new(MOV_K, 0, 0, 0, 0));
         b.goto(first);
-        let result = b.finish(&exit, true, std::iter::empty());
+        let result = b.finish(&exit, true);
         if pc == 32_767 {
             assert_eq!(result.unwrap().insns[pc].off, i16::MIN);
         } else {
@@ -253,13 +264,15 @@ fn load_errors_preserve_precedence_and_shadow_reason() {
     use std::io;
     let exit = [raw(EXIT, 0, 0, 0, 0)];
     for shadow in [false, true] {
-        let check = |b: GatewayBuilder,
+        let check = |mut b: GatewayBuilder,
                      routing: &[bpf_insn],
                      calls: &[usize],
                      message: &str,
                      budget: bool| {
+            b.calls[..calls.len()].copy_from_slice(calls);
+            b.call_count = calls.len();
             let error = b
-                .finish(routing, shadow, calls.iter().copied())
+                .finish(routing, shadow)
                 .map_err(|e| e.into_load_error(shadow))
                 .err()
                 .unwrap();

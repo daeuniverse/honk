@@ -1,6 +1,10 @@
 //! Gateway fragments that need only instruction slots and pending branches.
 use std::net::Ipv4Addr;
 
+use super::{
+    key,
+    typed::{Reg::*, Width::Word, fp},
+};
 use crate::bpf::encoding::*;
 
 #[cfg(all(test, target_endian = "little"))]
@@ -31,6 +35,10 @@ pub(super) struct GatewayBuilder {
     pub(super) program: Program,
     pub(super) labels: Vec<Option<usize>>,
     pub(super) jumps: Vec<(usize, Target)>,
+    // At most one cold classification and one DNS replay. Overflow is reported
+    // at finish, after the same count and routing checks as other bad calls.
+    pub(super) calls: [usize; 2],
+    pub(super) call_count: usize,
     pub(super) auxiliary: Option<super::auxiliary::Ingress>,
     pub(super) host_broadcasts: Option<std::os::fd::RawFd>,
 }
@@ -41,6 +49,8 @@ impl GatewayBuilder {
             program: Program::new(),
             labels: Vec::new(),
             jumps: Vec::new(),
+            calls: [0; 2],
+            call_count: 0,
             auxiliary: None,
             host_broadcasts: None,
         }
@@ -94,14 +104,21 @@ impl GatewayBuilder {
         self.emit(ST_W, 10, 0, offset, value);
     }
     pub(super) fn scratch_args(&mut self) {
-        self.mov(1, 8);
+        self.move_reg(R1, R8);
         self.add(1, i32::from(SCRATCH_INPUT));
-        self.mov(2, 8);
+        self.move_reg(R2, R8);
         self.add(2, i32::from(SCRATCH_OUTPUT));
     }
     pub(super) fn address(&mut self, dst: u8, offset: i16) {
         self.mov(dst, 10);
         self.add(dst, i32::from(offset));
+    }
+    pub(super) fn route_call(&mut self) {
+        let pc = self.emit(CALL, 0, 1, 0, 0);
+        if let Some(slot) = self.calls.get_mut(self.call_count) {
+            *slot = pc;
+        }
+        self.call_count += 1;
     }
     pub(super) fn helper(&mut self, id: i32) {
         self.emit(CALL, 0, 0, 0, id);
@@ -142,9 +159,9 @@ pub(super) fn special_ipv4(b: &mut GatewayBuilder, broadcasts: &[Ipv4Addr], pass
 }
 
 pub(super) fn emit_dns_epoch_index(b: &mut GatewayBuilder) {
-    b.load(LDX_W, 0, 10, KEY + 24);
-    for offset in [28, 32, 36] {
-        b.load(LDX_W, 1, 10, KEY + offset);
+    b.read(Word, R0, fp(key::DST));
+    for offset in [4, 8, 12] {
+        b.read(Word, R1, fp(key::DST + offset));
         b.emit(XOR32_X, 0, 1, 0, 0);
     }
     for shift in [16, 8, 6] {
@@ -153,10 +170,10 @@ pub(super) fn emit_dns_epoch_index(b: &mut GatewayBuilder) {
         b.emit(XOR32_X, 0, 1, 0, 0);
     }
     b.emit(AND32_K, 0, 0, 0, 63);
-    b.store(STX_W, 10, INDEX, 0);
+    b.write(Word, fp(INDEX), R0);
 }
 
-pub(super) fn emit_cold_route_call(b: &mut GatewayBuilder) -> usize {
+pub(super) fn emit_cold_route_call(b: &mut GatewayBuilder) {
     // Discard parser history before calling route(input, output, ready = 0).
     for slot in [
         REMAIN,
@@ -178,7 +195,7 @@ pub(super) fn emit_cold_route_call(b: &mut GatewayBuilder) -> usize {
         b.imm(register, 0);
     }
     b.scratch_args();
-    b.emit(CALL, 0, 1, 0, 0)
+    b.route_call();
 }
 
 pub(super) fn release_dns_scratch(b: &mut GatewayBuilder, double_exchange: bool) {

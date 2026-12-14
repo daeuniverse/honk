@@ -74,7 +74,7 @@ fn socket_decision(
     b.helper(bpf_func_id::BPF_FUNC_get_socket_cookie as i32);
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.store(STX_DW, 10, COOKIE, 0);
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JNE_K, 0, 0, 6, done);
     // __sk_buff.sk has socket-common type for storage. For a kernel struct member read
     // take the same skb's native sock pointer, while the fullsock proof is still live.
@@ -143,7 +143,7 @@ fn socket_decision(
     b.load(LDX_W, 0, 1, 72); // bpf_sock.state
     b.jump(JNE_K, 0, 0, 7, done);
     b.bind(connection);
-    b.load(LDX_W, 0, 10, KEY + 4);
+    b.load(LDX_W, 0, 10, key::FAMILY);
     b.load(LDX_W, 1, 7, 4);
     b.jump(JNE_X, 0, 1, 0, conflict);
     for off in (8..48).step_by(8) {
@@ -232,12 +232,7 @@ fn retire_reconnected_direct(b: &mut GatewayBuilder, binding: u64, slots: RawFd,
     b.emit(ST_DW, 10, 0, TCP_SLOT, 0);
 }
 
-pub(super) fn emit(
-    b: &mut GatewayBuilder,
-    host: &HostOperands<'_>,
-    finish: Target,
-    drop: Target,
-) -> [Option<usize>; 2] {
+pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Target, drop: Target) {
     let hook = host.hook;
     let realm = hook.realm;
     let HostTables {
@@ -271,7 +266,7 @@ pub(super) fn emit(
     b.emit(ST_DW, 10, 0, TCP_SLOT, 0);
     b.word(TCP_SLOT_REALM, 0);
     let scan_hold = b.target();
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JNE_K, 0, 0, 6, scan_hold);
     for &candidate in realms {
         let absent = b.target();
@@ -308,7 +303,7 @@ pub(super) fn emit(
     b.bind(vacant);
     b.load(LDX_W, 0, 10, MATCHED);
     b.jump(JNE_K, 0, 0, 0, cached);
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JEQ_K, 0, 0, 17, new_flow);
     b.load(LDX_W, 0, 10, PURE_SYN);
     let syn = b.target();
@@ -320,7 +315,7 @@ pub(super) fn emit(
     b.jump(JEQ_K, 0, 0, 0, conflict);
     b.bind(new_flow);
     snapshot_identity(b, conflict);
-    let call = routing_call(b, &host.maps, hook.scratch, conflict, Some(IDENTITY));
+    routing_call(b, &host.maps, hook.scratch, conflict, Some(IDENTITY));
     let stale = b.target();
     hook.after_policy(b, stale);
     let replay = host.dns.map(|_| b.target());
@@ -328,15 +323,14 @@ pub(super) fn emit(
     b.bind(stale);
     b.emit(ST_DW, 8, 0, 0, 0);
     b.goto(conflict);
-    let dns_call = host.dns.zip(replay).map(|(dns, replay)| {
+    if let Some((dns, replay)) = host.dns.zip(replay) {
         let proved = b.target();
         b.bind(replay);
-        let call = dns_shadow(b, dns, None, Some(proved), endpoint, conflict, conflict);
+        dns_shadow(b, dns, None, Some(proved), endpoint, conflict, conflict);
         b.bind(proved);
         b.word(VERDICT, VERDICT_PASS);
         b.reason(GatewayReason::PassDnsD1, publish);
-        call
-    });
+    }
     b.bind(native);
     b.word(VERDICT, VERDICT_PASS);
     b.reason(GatewayReason::PassD1, publish);
@@ -360,7 +354,7 @@ pub(super) fn emit(
     b.store(STX_DW, 10, STAMP, 2);
     b.load(LDX_W, 0, 10, VERDICT);
     b.jump(JNE_K, 0, 0, VERDICT_PASS, store_hold);
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JEQ_K, 0, 0, 6, tcp_store);
     b.goto(store_hold);
     b.bind(cached);
@@ -434,7 +428,7 @@ pub(super) fn emit(
     b.jump(JNE_K, 0, 0, 0, held);
     b.goto(failure);
     b.bind(full);
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JNE_K, 0, 0, 17, failure);
     b.load(LDX_W, 0, 10, VERDICT);
     b.jump(JNE_K, 0, 0, VERDICT_PASS, failure);
@@ -509,7 +503,7 @@ pub(super) fn emit(
     b.jump(JNE_X, 6, 1, 0, conflict);
     b.goto(verify_hold);
     b.bind(unmatched);
-    b.load(LDX_B, 0, 10, KEY + 44);
+    b.load(LDX_B, 0, 10, key::PROTO);
     b.jump(JEQ_K, 0, 0, 17, verify_hold);
     b.load(LDX_W, 0, 10, PURE_SYN);
     b.jump(JNE_K, 0, 0, 0, conflict);
@@ -543,7 +537,7 @@ pub(super) fn emit(
     b.jump(JNE_X, 1, 2, 0, conflict);
     let verified = b.target();
     b.load(LDX_DW, 2, 10, COOKIE);
-    b.load(LDX_B, 1, 10, KEY + 44);
+    b.load(LDX_B, 1, 10, key::PROTO);
     b.jump(JEQ_K, 1, 0, 17, verified);
     let held_endpoint = b.target();
     b.jump(JEQ_K, 2, 0, 0, held_endpoint);
@@ -556,7 +550,7 @@ pub(super) fn emit(
     let refresh = b.target();
     b.goto(refresh);
     b.bind(held_native);
-    b.load(LDX_B, 1, 10, KEY + 44);
+    b.load(LDX_B, 1, 10, key::PROTO);
     b.jump(JNE_K, 1, 0, 17, conflict);
     b.load(LDX_DW, 7, 8, offset_of!(HostFlowOwner, binding) as i16);
     b.load(
@@ -658,5 +652,4 @@ pub(super) fn emit(
     b.copy(10, INDEX, 10, REASON, 4);
     b.stat_index(host.maps.stats);
     b.goto(drop);
-    [Some(call), dns_call]
 }
