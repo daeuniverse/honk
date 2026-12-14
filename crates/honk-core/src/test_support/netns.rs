@@ -1,8 +1,7 @@
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
 
-/// Enters private net/mount namespaces with their own sysfs, bpffs and cgroup2.
-pub(crate) fn enter_lab_namespaces() -> anyhow::Result<()> {
+pub(crate) fn require_disposable_vm() -> anyhow::Result<()> {
     let expected_kernel = std::env::var("HONK_CI_EXPECTED_KERNEL").unwrap_or_default();
     anyhow::ensure!(
         std::env::var_os("HONK_CI_VM_LANE").is_some()
@@ -10,6 +9,12 @@ pub(crate) fn enter_lab_namespaces() -> anyhow::Result<()> {
             && std::fs::read_to_string("/proc/sys/kernel/osrelease")?.trim() == expected_kernel,
         "root-cgroup datapath fixtures require the disposable kernel VM gate"
     );
+    Ok(())
+}
+
+/// Enters private net/mount namespaces with their own sysfs, bpffs and cgroup2.
+pub(crate) fn enter_lab_namespaces() -> anyhow::Result<()> {
+    require_disposable_vm()?;
     unshare(CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWNS)?;
     mount(
         None::<&str>,

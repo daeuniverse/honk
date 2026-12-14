@@ -864,14 +864,14 @@ fn udp_reply_sndbuf_obeys_the_kernel_ceiling_for_each_tier() {
 #[test]
 #[ignore = "requires the disposable netns VM and a 16 MiB kernel send buffer ceiling"]
 fn netns_udp_and_dns_reply_socket_sndbuf() -> anyhow::Result<()> {
-    std::thread::spawn(|| -> anyhow::Result<()> {
+    // wmem_max is shared but read-only in a child netns on both CI kernels.
+    const CEILING: &str = "/proc/sys/net/core/wmem_max";
+    crate::test_support::netns::require_disposable_vm()?;
+    let previous = std::fs::read_to_string(CEILING)?;
+    std::fs::write(CEILING, "16777216")?;
+    let result = std::thread::spawn(|| -> anyhow::Result<()> {
         crate::test_support::netns::enter_with_loopback()?;
-        let ceiling = "/proc/sys/net/core/wmem_max";
-        // The kernel may expose this sysctl only in the guest's initial namespace.
-        if std::path::Path::new(ceiling).exists() {
-            std::fs::write(ceiling, "16777216")?;
-            assert_eq!(std::fs::read_to_string(ceiling)?.trim(), "16777216");
-        }
+        assert_eq!(std::fs::read_to_string(CEILING)?.trim(), "16777216");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .build()?;
@@ -891,6 +891,7 @@ fn netns_udp_and_dns_reply_socket_sndbuf() -> anyhow::Result<()> {
         }
         Ok(())
     })
-    .join()
-    .expect("isolated UDP reply socket namespace")
+    .join();
+    std::fs::write(CEILING, previous)?;
+    result.expect("isolated UDP reply socket namespace")
 }
