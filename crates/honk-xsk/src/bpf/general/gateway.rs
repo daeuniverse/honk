@@ -1,6 +1,6 @@
 mod auxiliary;
-#[cfg(all(test, target_endian = "little"))]
-mod encoding_tests;
+mod emit;
+use emit::*;
 mod host;
 pub(super) use host::build as build_host;
 mod ownership;
@@ -36,11 +36,9 @@ const VERDICT_PASS: i32 = 2;
 const VERDICT_ENDPOINT: i32 = 4;
 
 const REALM: i16 = -16;
-const KEY: i16 = -64;
 const FRAGMENT: i16 = -112;
 const VALUE: i16 = -128;
 const META: i16 = -160;
-const INDEX: i16 = -164;
 const LOCAL: i16 = -184;
 const TUPLE: i16 = -224;
 const OPTS: i16 = -240;
@@ -82,47 +80,9 @@ const _: () = assert!(
         <= size_of::<[u64; 64]>()
 );
 
-#[derive(Clone, Copy)]
-struct Target(usize);
-
-struct GatewayBuilder {
-    program: Program,
-    labels: Vec<Option<usize>>,
-    jumps: Vec<(usize, Target)>,
-    auxiliary: Option<auxiliary::Ingress>,
-    host_broadcasts: Option<RawFd>,
-}
-
 impl GatewayBuilder {
-    fn new() -> Self {
-        Self {
-            program: Builder::new().program,
-            labels: Vec::new(),
-            jumps: Vec::new(),
-            auxiliary: None,
-            host_broadcasts: None,
-        }
-    }
-
-    fn emit(&mut self, code: u8, dst: u8, src: u8, off: i16, imm: i32) -> usize {
-        let at = self.program.insns.len();
-        self.program.insns.push(Insn::new(code, dst, src, off, imm));
-        at
-    }
-
-    fn target(&mut self) -> Target {
-        let target = Target(self.labels.len());
-        self.labels.push(None);
-        target
-    }
-
     fn bind(&mut self, target: Target) {
         self.labels[target.0] = Some(self.program.insns.len());
-    }
-
-    fn jump(&mut self, code: u8, dst: u8, src: u8, imm: i32, target: Target) {
-        let at = self.emit(code, dst, src, 0, imm);
-        self.jumps.push((at, target));
     }
 
     fn goto(&mut self, target: Target) {
@@ -136,12 +96,6 @@ impl GatewayBuilder {
     }
     fn add(&mut self, dst: u8, value: i32) {
         self.emit(ADD_K, dst, 0, 0, value);
-    }
-    fn load(&mut self, code: u8, dst: u8, base: u8, offset: i16) {
-        self.emit(code, dst, base, offset, 0);
-    }
-    fn store(&mut self, code: u8, base: u8, offset: i16, src: u8) {
-        self.emit(code, base, src, offset, 0);
     }
     fn word(&mut self, offset: i16, value: i32) {
         self.emit(ST_W, 10, 0, offset, value);
@@ -756,24 +710,6 @@ fn parse_ip(
     }
 }
 
-fn special_ipv4(b: &mut GatewayBuilder, broadcasts: &[Ipv4Addr], pass: Target) {
-    b.load(LDX_W, 0, 6, 16);
-    b.jump(JEQ_K, 0, 0, 0, pass);
-    b.jump(JEQ32_K, 0, 0, -1, pass);
-    for address in broadcasts {
-        b.jump(
-            JEQ32_K,
-            0,
-            0,
-            u32::from_ne_bytes(address.octets()) as i32,
-            pass,
-        );
-    }
-    b.load(LDX_B, 0, 6, 16);
-    b.emit(AND_K, 0, 0, 0, 0xf0);
-    b.jump(JEQ_K, 0, 0, 0xe0, pass);
-}
-
 fn check_packet_length(b: &mut GatewayBuilder, bad: Target) {
     b.load(LDX_W, 1, 10, FULL_LEN);
     b.load(LDX_W, 4, 10, L2_LEN);
@@ -900,21 +836,6 @@ fn skip_incomplete_udp(b: &mut GatewayBuilder, miss: Target) {
     // Only an IPv6 atomic fragment header describes a complete fragmented-form datagram.
     b.jump(JNE_K, 0, 0, 4, miss);
     b.bind(eligible);
-}
-
-fn emit_dns_epoch_index(b: &mut GatewayBuilder) {
-    b.load(LDX_W, 0, 10, KEY + 24);
-    for offset in [28, 32, 36] {
-        b.load(LDX_W, 1, 10, KEY + offset);
-        b.emit(XOR32_X, 0, 1, 0, 0);
-    }
-    for shift in [16, 8, 6] {
-        b.emit(MOV32_X, 1, 0, 0, 0);
-        b.emit(RSH32_K, 1, 0, 0, shift);
-        b.emit(XOR32_X, 0, 1, 0, 0);
-    }
-    b.emit(AND32_K, 0, 0, 0, 63);
-    b.store(STX_W, 10, INDEX, 0);
 }
 
 fn classify_route(

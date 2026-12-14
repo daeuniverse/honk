@@ -14,7 +14,9 @@ use aya_obj::{
 use crate::{Capture, Protocol};
 mod attachment;
 mod ct;
+mod encoding;
 pub use attachment::{Attachment, OwnedXdpLink};
+use encoding::*;
 pub mod gateway;
 pub use gateway::HostCleanupProgress;
 mod general;
@@ -136,33 +138,6 @@ struct BtfLoadAttr {
     btf_log_size: u32,
     btf_log_level: u32,
     btf_log_true_size: u32,
-}
-
-#[repr(C)]
-struct FuncInfo {
-    insn_off: u32,
-    type_id: u32,
-}
-
-struct RoutingSubprog {
-    insn_off: u32,
-    input_size: u32,
-    output_size: u32,
-}
-
-impl RoutingSubprog {
-    fn func_info(&self) -> [FuncInfo; 2] {
-        [
-            FuncInfo {
-                insn_off: 0,
-                type_id: 12,
-            },
-            FuncInfo {
-                insn_off: self.insn_off,
-                type_id: 14,
-            },
-        ]
-    }
 }
 
 #[repr(C)]
@@ -585,52 +560,6 @@ fn load_program(program: &Program, name: &[u8], log: &mut [u8]) -> io::Result<(O
     load_typed_program(program, name, log, BPF_PROG_TYPE_XDP, BPF_XDP)
 }
 
-fn build_gateway_btf(input_size: u32, output_size: u32) -> Vec<u8> {
-    use BtfKind::{Array, Func, FuncProto, Int, Ptr, Struct};
-    let mut strings = vec![0];
-    let mut name = |s: &str| {
-        let off = strings.len() as u32;
-        strings.extend(s.bytes().chain([0]));
-        off
-    };
-    let [words, ctx, input, output, ready] =
-        ["words", "ctx", "input", "output", "ready"].map(&mut name);
-    // IDs are one-based and local to this table; func_info names the FUNC, not its prototype.
-    let mut types = Vec::new();
-    let mut record = |name: u32, kind: BtfKind, vlen: u32, size: u32, payload: &[u32]| {
-        types.extend([name, (kind as u32) << 24 | vlen, size]);
-        types.extend_from_slice(payload);
-    };
-    record(name("int"), Int, 0, 4, &[1 << 24 | 32]);
-    record(name("u32"), Int, 0, 4, &[32]);
-    record(name("u64"), Int, 0, 8, &[64]);
-    for (id, size, tag) in [
-        (4, input_size, "honk_gw_in"),
-        (7, output_size, "honk_gw_out"),
-    ] {
-        record(0, Array, 0, 0, &[3, 2, size / 8]);
-        record(name(tag), Struct, 1, size, &[words, id, 0]);
-        record(0, Ptr, 0, id + 1, &[]);
-    }
-    record(0, Ptr, 0, 0, &[]);
-    record(0, FuncProto, 1, 1, &[ctx, 10]);
-    record(name("honk_gw_main"), Func, 1, 11, &[]);
-    record(0, FuncProto, 3, 1, &[input, 6, output, 9, ready, 2]);
-    record(name("honk_gw_route"), Func, 1, 13, &[]);
-    let len = (types.len() * 4) as u32;
-    let mut bytes = Vec::with_capacity(24 + len as usize + strings.len());
-    bytes.extend(0xeb9fu16.to_ne_bytes());
-    bytes.extend([1, 0]);
-    bytes.extend(
-        [24, 0, len, len, strings.len() as u32]
-            .into_iter()
-            .chain(types)
-            .flat_map(u32::to_ne_bytes),
-    );
-    bytes.extend(strings);
-    bytes
-}
-
 fn resource_errno(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
@@ -1016,52 +945,18 @@ fn parse_link_messages(bytes: &[u8], sequence: u32, ifindex: u32) -> io::Result<
     Ok(found)
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Insn {
-    code: u8,
-    regs: u8,
-    off: i16,
-    imm: i32,
-}
-
-impl Insn {
-    const fn new(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> Self {
-        let regs = if cfg!(target_endian = "little") {
-            dst | src << 4
-        } else {
-            dst << 4 | src
-        };
-        Self {
-            code,
-            regs,
-            off,
-            imm,
-        }
-    }
-}
-
 const LD_MAP: u8 = 0x18;
-const LDX_W: u8 = 0x61;
 const LDX_H: u8 = 0x69;
-const LDX_B: u8 = 0x71;
 const ST_W: u8 = 0x62;
-const STX_W: u8 = 0x63;
 const ATOMIC_ADD_DW: u8 = 0xdb;
 const MOV_K: u8 = 0xb7;
 const MOV_X: u8 = 0xbf;
-const MOV32_X: u8 = 0xbc;
-const XOR32_X: u8 = 0xac;
-const RSH32_K: u8 = 0x74;
-const AND32_K: u8 = 0x54;
 const ADD_K: u8 = 0x07;
 const ADD_X: u8 = 0x0f;
-const AND_K: u8 = 0x57;
 const LSH_K: u8 = 0x67;
 const RSH_K: u8 = 0x77;
 const BE16: u8 = 0xdc;
 const JA: u8 = 0x05;
-const JEQ_K: u8 = 0x15;
 const JGT_K: u8 = 0x25;
 const JGT_X: u8 = 0x2d;
 const JGE_K: u8 = 0x35;
@@ -1087,16 +982,6 @@ enum Label {
     Selected,
 }
 
-struct Program {
-    insns: Vec<Insn>,
-    len: usize,
-    flags: u32,
-    dns_shadow: bool,
-    ifindex: u32,
-    routing_subprog: Option<RoutingSubprog>,
-    pub(super) kfunc_btf: Option<OwnedFd>,
-}
-
 struct Builder {
     program: Program,
     labels: [usize; 9],
@@ -1108,15 +993,7 @@ struct Builder {
 impl Builder {
     fn new() -> Self {
         Self {
-            program: Program {
-                insns: Vec::with_capacity(4096),
-                len: 0,
-                flags: 0,
-                dns_shadow: false,
-                ifindex: 0,
-                routing_subprog: None,
-                kfunc_btf: None,
-            },
+            program: Program::new(),
             labels: [usize::MAX; 9],
             jumps: [(0, Label::Pass); 512],
             jump_count: 0,
@@ -1347,85 +1224,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gateway_function_btf_has_two_global_typed_entry_points() {
-        use std::ffi::CStr;
-        let bytes = build_gateway_btf(128, 376);
-        let btf = Btf::parse(&bytes, Default::default()).unwrap();
-        let records = RoutingSubprog {
-            insn_off: 37,
-            input_size: 128,
-            output_size: 376,
-        }
-        .func_info();
-        assert_eq!(
-            records.map(|r| (r.insn_off, r.type_id)),
-            [(0, 12), (37, 14)]
-        );
-        for (name, id) in [("honk_gw_main", 12), ("honk_gw_route", 14)] {
-            assert_eq!(btf.id_by_type_name_kind(name, BtfKind::Func).unwrap(), id);
-        }
-        assert_eq!(u16::from_ne_bytes(bytes[..2].try_into().unwrap()), 0xeb9f);
-        assert_eq!(&bytes[2..4], &[1, 0]);
-        let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
-        assert_eq!((word(4), word(8), word(12)), (24, 0, word(16)));
-        let end = 24 + word(12) as usize;
-        let strings = &bytes[end..];
-        assert_eq!(strings.len(), word(20) as usize);
-        assert_eq!((strings.first(), strings.last()), (Some(&0), Some(&0)));
-        let name = |off: u32| {
-            CStr::from_bytes_until_nul(&strings[off as usize..])
-                .unwrap()
-                .to_str()
-                .unwrap()
-        };
-        let (words, tail) = bytes[24..end].as_chunks::<4>();
-        assert!(tail.is_empty());
-        let types: Vec<_> = words.iter().copied().map(u32::from_ne_bytes).collect();
-        assert_eq!(24 + 4 * types.len(), end);
-        let mut cursor = types.as_slice();
-        let mut record = |tag: &str, kind: u32, vlen: u32, size: u32, payload: usize| {
-            let (r, rest) = cursor.split_at(3 + payload);
-            cursor = rest;
-            assert_eq!((name(r[0]), r[1], r[2]), (tag, (kind << 24) | vlen, size));
-            &r[3..]
-        };
-        assert_eq!(record("int", 1, 0, 4, 1), [0x01000020]);
-        assert_eq!(record("u32", 1, 0, 4, 1), [32]);
-        assert_eq!(record("u64", 1, 0, 8, 1), [64]);
-        for (id, count, tag) in [(4, 16, "honk_gw_in"), (7, 47, "honk_gw_out")] {
-            assert_eq!(record("", 3, 0, 0, 3), [3, 2, count]);
-            let member = record(tag, 4, 1, count * 8, 3);
-            assert_eq!((name(member[0]), member[1], member[2]), ("words", id, 0));
-            record("", 2, 0, id + 1, 0);
-        }
-        record("", 2, 0, 0, 0);
-        let main = record("", 13, 1, 1, 2);
-        assert_eq!((name(main[0]), main[1]), ("ctx", 10));
-        record("honk_gw_main", 12, 1, 11, 0);
-        let route = record("", 13, 3, 1, 6);
-        assert_eq!(
-            route
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|p| (name(p[0]), p[1]))
-                .collect::<Vec<_>>(),
-            [("input", 6), ("output", 9), ("ready", 2)]
-        );
-        record("honk_gw_route", 12, 1, 13, 0);
-        assert!(cursor.is_empty());
-    }
-
-    #[test]
     fn gateway_load_attributes_match_uapi_prefixes() {
         use std::mem::offset_of;
         assert_eq!(
-            [
-                size_of::<BtfLoadAttr>(),
-                size_of::<FuncInfo>(),
-                size_of::<ProgLoadAttr>()
-            ],
-            [32, 8, 128]
+            [size_of::<BtfLoadAttr>(), size_of::<ProgLoadAttr>()],
+            [32, 128]
         );
         assert_eq!(
             [
@@ -1437,13 +1240,6 @@ mod tests {
                 offset_of!(BtfLoadAttr, btf_log_true_size)
             ],
             [0, 8, 16, 20, 24, 28]
-        );
-        assert_eq!(
-            [
-                offset_of!(FuncInfo, insn_off),
-                offset_of!(FuncInfo, type_id)
-            ],
-            [0, 4]
         );
         assert_eq!(
             [

@@ -6,7 +6,6 @@ use honk_ebpf_common::xdp::{
 
 const ST_H: u8 = 0x6a;
 const STX_H: u8 = 0x6b;
-const JEQ32_K: u8 = 0x16;
 const OR_K: u8 = 0x47;
 
 fn patch(b: &mut Builder, at: usize) {
