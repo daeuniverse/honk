@@ -991,7 +991,7 @@ def classifier_control(daemon, config, pins, artifacts, state):
         reload_policy(process, log, static, published, 1)
         current = binding(process, log, 0, 1420)
         assert all(current[k] == bound[k] for k in ('index', 'inner', 'realm', 'pair', 'inner_chain'))
-        assert current['outer_chain'][0][0] == bound['outer_chain'][0][0] and current['outer_chain'][0][1] != bound['outer_chain'][0][1]
+        assert current['outer_chain'][0] == bound['outer_chain'][0] and current['outer_chain'][1] != bound['outer_chain'][1]
         program, maps, _ = physical()
         assert not dns.SHADOW_MAPS.intersection(maps)
         trial('static-only-reload-new-rule', 'wgpeer', NEXT_STATIC, socket.SOCK_STREAM, 'static')
