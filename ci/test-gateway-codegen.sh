@@ -9,7 +9,20 @@ tests=(
     bpf::general::gateway::emit::tests::dns_epoch_index_encodes_four_words_and_three_folds
     bpf::encoding::tests::gateway_function_btf_has_two_global_typed_entry_points
 )
-[[ ${#tests[@]} == 3 && $(printf '%s\n' "${tests[@]}" | sort -u | grep -c .) == 3 ]] || fail 1 'expected three distinct cases'
+case $(uname -s) in
+    Darwin) expected=3 ;;
+    Linux)
+        tests+=(
+            bpf::general::gateway::tests::epoch_index_matches_all_canonical_address_words
+            bpf::general::gateway::finish_tests::patches_calls_branches_and_routing_suffix
+            bpf::general::gateway::finish_tests::rejects_invalid_assembly_without_budget_fallback
+            bpf::general::gateway::finish_tests::enforces_inclusive_branch_and_instruction_limits
+        )
+        expected=7 ;;
+    *) fail 2 'requires Linux or Apple Silicon' ;;
+esac
+[[ ${#tests[@]} == "$expected" && $(printf '%s\n' "${tests[@]}" | sort -u | grep -c .) == "$expected" ]] ||
+    fail 1 "expected $expected distinct cases"
 
 run() {
     echo "+ $*"
@@ -26,13 +39,19 @@ run() {
 for feature in default host; do
     args=(cargo test --locked -p honk-xsk --lib)
     [[ $feature == default ]] || args+=(--features host)
-    run "${args[@]}" -- --list --format terse
+    # Reuse Cargo's exact artifact, never a glob that could pick a stale feature build.
+    exe=$("${args[@]}" --no-run --message-format=json-render-diagnostics | jq -ser '
+        [.[] | select(.reason == "compiler-artifact" and .profile.test and
+          .target.name == "honk_xsk" and .target.kind == ["lib"] and .executable != null) | .executable]
+        | if length == 1 then .[0] else error("missing or ambiguous honk-xsk test binary") end
+    ') || fail 2 "cannot build $feature tests"
+    run "$exe" --list --format terse
     list=$output
     for test in "${tests[@]}"; do
         [[ $(grep -Fxc "$test: test" <<<"$list") == 1 ]] || fail 1 "missing or duplicate case: $test"
-        run "${args[@]}" -- --exact "$test"
+        run "$exe" --exact "$test"
         grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' <<<"$output" || fail 1 "not exactly one nonignored pass: $test"
     done
-    run "${args[@]}"
+    run "$exe"
     grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed;' <<<"$output" || fail 1 'empty or unsuccessful library suite'
 done
