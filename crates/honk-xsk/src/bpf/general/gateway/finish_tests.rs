@@ -225,3 +225,95 @@ fn cold_call_and_branch_land_after_scratch_release() {
         );
     }
 }
+
+#[test]
+fn load_errors_preserve_precedence_and_shadow_reason() {
+    let exit = [raw(EXIT, 0, 0, 0, 0)];
+    for shadow in [false, true] {
+        let check = |b: GatewayBuilder,
+                     routing: &[bpf_insn],
+                     calls: &[usize],
+                     message: &str,
+                     budget: bool| {
+            let error = b
+                .finish(routing, shadow, calls.iter().copied())
+                .err()
+                .unwrap();
+            let tagged = shadow && budget;
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                crate::gateway_dns_load_failure(&error),
+                tagged.then_some("verifier_budget")
+            );
+            let source = error.get_ref().and_then(|e| e.source());
+            assert_eq!(
+                source.map(ToString::to_string),
+                tagged.then(|| message.to_owned())
+            );
+            let prefix = if tagged { "verifier_budget: " } else { "" };
+            assert_eq!(error.to_string(), format!("{prefix}{message}"));
+        };
+        // Each stage must win over a simultaneous failure at the next stage.
+        let mut oversized = GatewayBuilder::new();
+        oversized.program.insns.resize(1_000_000, Insn::default());
+        check(
+            oversized,
+            &[raw(LD_MAP, 0, 0, 0, 0)],
+            &[],
+            "gateway instruction count exceeds limit",
+            true,
+        );
+        check(
+            GatewayBuilder::new(),
+            &[],
+            &[],
+            "missing gateway wrapper",
+            false,
+        );
+        let unbound = || {
+            let mut b = GatewayBuilder::new();
+            let target = b.target();
+            b.goto(target);
+            b
+        };
+        check(
+            unbound(),
+            &[],
+            &[0],
+            "invalid gateway routing instruction count",
+            false,
+        );
+        check(
+            unbound(),
+            &exit,
+            &[0],
+            "invalid gateway routing call",
+            false,
+        );
+        check(unbound(), &exit, &[], "unresolved gateway branch", false);
+        let mut far = GatewayBuilder::new();
+        let target = far.target();
+        far.goto(target);
+        far.program.insns.resize(32_769, Insn::default());
+        far.bind(target);
+        check(far, &exit, &[], "gateway branch exceeds i16", true);
+    }
+}
+
+#[test]
+fn backward_displacement_includes_negative_i16_limit() {
+    let exit = [raw(EXIT, 0, 0, 0, 0)];
+    for pc in [32_767, 32_768] {
+        let mut b = GatewayBuilder::new();
+        let first = b.target();
+        b.bind(first);
+        b.program.insns.resize(pc, Insn::new(MOV_K, 0, 0, 0, 0));
+        b.goto(first);
+        let result = b.finish(&exit, true, std::iter::empty());
+        if pc == 32_767 {
+            assert_eq!(result.unwrap().insns[pc].off, i16::MIN);
+        } else {
+            assert_budget(result.err().unwrap(), true, "gateway branch exceeds i16");
+        }
+    }
+}
