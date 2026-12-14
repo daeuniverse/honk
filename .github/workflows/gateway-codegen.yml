@@ -1,0 +1,31 @@
+name: Gateway codegen
+on:
+  push:
+    branches: [main, dev]
+    paths: &paths
+      - 'crates/honk-xsk/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain*'
+      - '.cargo/**'
+      - 'ci/test-gateway-codegen.sh'
+      - '.github/workflows/gateway-codegen.yml'
+  pull_request:
+    branches: [main, dev]
+    paths: *paths
+permissions:
+  contents: read
+jobs:
+  gateway-codegen:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install workspace toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Test native gateway encoding
+        run: |
+          test "$(uname -m)" = arm64
+          bash ci/test-gateway-codegen.sh
