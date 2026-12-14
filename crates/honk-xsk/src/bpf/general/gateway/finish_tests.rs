@@ -202,3 +202,26 @@ fn enforces_inclusive_branch_and_instruction_limits() {
         }
     }
 }
+
+#[test]
+fn cold_call_and_branch_land_after_scratch_release() {
+    let exit = [raw(EXIT, 0, 0, 0, 0)];
+    for (double, wrapper_slots) in [(false, 29), (true, 31)] {
+        let mut b = GatewayBuilder::new();
+        let done = b.target();
+        b.goto(done);
+        let call = emit_cold_route_call(&mut b);
+        release_dns_scratch(&mut b, double);
+        b.bind(done);
+        b.emit(EXIT, 0, 0, 0, 0);
+        let program = b.finish(&exit, false, std::iter::once(call)).unwrap();
+        assert_eq!(call, 25);
+        assert_eq!(program.len, wrapper_slots + 1);
+        assert_eq!(program.insns[0].off as usize + 1, wrapper_slots - 1);
+        assert_eq!(program.insns[call].imm as usize + call + 1, wrapper_slots);
+        assert_eq!(
+            program.routing_subprog.unwrap().insn_off as usize,
+            wrapper_slots
+        );
+    }
+}

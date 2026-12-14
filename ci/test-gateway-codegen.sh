@@ -7,18 +7,22 @@ fail() { echo "$2" >&2; exit "$1"; }
 tests=(
     bpf::general::gateway::emit::tests::special_ipv4_preserves_broadcast_bytes_and_pending_targets
     bpf::general::gateway::emit::tests::dns_epoch_index_encodes_four_words_and_three_folds
+    bpf::general::gateway::emit::tests::labels_count_both_scalar_slots_and_stack_operations
+    bpf::general::gateway::emit::tests::cold_route_call_clears_parser_history_before_passing_scratch
+    bpf::general::gateway::emit::tests::dns_bytecode_retains_busy_until_the_final_exchange
     bpf::encoding::tests::gateway_function_btf_has_two_global_typed_entry_points
 )
 case $(uname -s) in
-    Darwin) expected=3 ;;
+    Darwin) expected=6 ;;
     Linux)
         tests+=(
             bpf::general::gateway::tests::epoch_index_matches_all_canonical_address_words
+            bpf::general::gateway::finish_tests::cold_call_and_branch_land_after_scratch_release
             bpf::general::gateway::finish_tests::patches_calls_branches_and_routing_suffix
             bpf::general::gateway::finish_tests::rejects_invalid_assembly_without_budget_fallback
             bpf::general::gateway::finish_tests::enforces_inclusive_branch_and_instruction_limits
         )
-        expected=7 ;;
+        expected=11 ;;
     *) fail 2 'requires Linux or Apple Silicon' ;;
 esac
 [[ ${#tests[@]} == "$expected" && $(printf '%s\n' "${tests[@]}" | sort -u | grep -c .) == "$expected" ]] ||

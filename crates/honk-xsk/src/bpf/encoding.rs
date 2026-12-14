@@ -41,6 +41,14 @@ pub(super) const AND32_K: u8 = 0x54;
 pub(super) const AND_K: u8 = 0x57;
 pub(super) const JEQ_K: u8 = 0x15;
 pub(super) const JEQ32_K: u8 = 0x16;
+pub(super) const LD_MAP: u8 = 0x18;
+pub(super) const ST_W: u8 = 0x62;
+pub(super) const ATOMIC_ADD_DW: u8 = 0xdb;
+pub(super) const MOV_K: u8 = 0xb7;
+pub(super) const MOV_X: u8 = 0xbf;
+pub(super) const ADD_K: u8 = 0x07;
+pub(super) const JA: u8 = 0x05;
+pub(super) const CALL: u8 = 0x85;
 
 pub(super) struct Program {
     pub(super) insns: Vec<Insn>,

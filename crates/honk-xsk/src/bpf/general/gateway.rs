@@ -24,7 +24,6 @@ const JLT_X: u8 = 0xad;
 const JLE_X: u8 = 0xbd;
 const JLE_K: u8 = 0xb5;
 const CMPXCHG: i32 = 0xf1;
-const XCHG: i32 = 0xe1;
 const MAX_EXTENSION_HEADERS: usize = 8;
 const MAX_EXTENSION_BYTES: i32 = 256;
 const MAX_PACKET_CURSOR: i32 = 22 + 40 + MAX_EXTENSION_BYTES + 8 + 40 + MAX_EXTENSION_BYTES;
@@ -43,25 +42,11 @@ const LOCAL: i16 = -184;
 const TUPLE: i16 = -224;
 const OPTS: i16 = -240;
 const FRAG_STATE: i16 = -244;
-const REMAIN: i16 = -248;
-const DSCP: i16 = -252;
-const TCP_FLAGS: i16 = -256;
-const EXT_BYTES: i16 = -260;
-const L2_LEN: i16 = -264;
-const FULL_LEN: i16 = -268;
-const IS_QUOTE: i16 = -272;
-const HOP_LIMIT: i16 = -276;
 // Routing calls discard parser scratch; guarded insertion retries still need this packet's flags.
 const CT_OPEN_FLAGS: i16 = -284;
 const REASON: i16 = -292;
 const VERDICT: i16 = -296;
 const MAC: i16 = -304;
-const INNER_FRAG: i16 = -308;
-const INNER_REMAIN: i16 = -312;
-const QUOTE_AVAILABLE: i16 = -320;
-const CURSOR: i16 = -316;
-const SCRATCH_INPUT: i16 = 8;
-const SCRATCH_OUTPUT: i16 = 136;
 const INPUT_BYTES: u32 = (SCRATCH_OUTPUT - SCRATCH_INPUT) as u32;
 const OUTPUT_BYTES: u32 = (size_of::<[u64; 64]>() - SCRATCH_OUTPUT as usize) as u32;
 const _: () = assert!(
@@ -81,39 +66,9 @@ const _: () = assert!(
 );
 
 impl GatewayBuilder {
-    fn bind(&mut self, target: Target) {
-        self.labels[target.0] = Some(self.program.insns.len());
-    }
-
-    fn goto(&mut self, target: Target) {
-        self.jump(JA, 0, 0, 0, target);
-    }
-    fn mov(&mut self, dst: u8, src: u8) {
-        self.emit(MOV_X, dst, src, 0, 0);
-    }
-    fn imm(&mut self, dst: u8, value: i32) {
-        self.emit(MOV_K, dst, 0, 0, value);
-    }
-    fn add(&mut self, dst: u8, value: i32) {
-        self.emit(ADD_K, dst, 0, 0, value);
-    }
-    fn word(&mut self, offset: i16, value: i32) {
-        self.emit(ST_W, 10, 0, offset, value);
-    }
-    fn address(&mut self, dst: u8, offset: i16) {
-        self.mov(dst, 10);
-        self.add(dst, i32::from(offset));
-    }
-    fn helper(&mut self, id: i32) {
-        self.emit(CALL, 0, 0, 0, id);
-    }
     fn map(&mut self, dst: u8, fd: RawFd) {
         self.emit(LD_MAP, dst, 1, 0, fd);
         self.emit(0, 0, 0, 0, 0);
-    }
-    fn constant(&mut self, dst: u8, value: u64) {
-        self.emit(LD_MAP, dst, 0, 0, value as u32 as i32);
-        self.emit(0, 0, 0, 0, (value >> 32) as u32 as i32);
     }
     fn lookup(&mut self, fd: RawFd, key: i16) {
         self.map(1, fd);
@@ -126,17 +81,6 @@ impl GatewayBuilder {
         self.address(3, value);
         self.imm(4, flags);
         self.helper(2);
-    }
-    fn copy(&mut self, dst: u8, dst_offset: i16, src: u8, src_offset: i16, bytes: i16) {
-        for word in (0..bytes).step_by(4) {
-            self.load(LDX_W, 0, src, src_offset + word);
-            self.store(STX_W, dst, dst_offset + word, 0);
-        }
-    }
-    fn zero(&mut self, offset: i16, bytes: i16) {
-        for word in (0..bytes).step_by(4) {
-            self.word(offset + word, 0);
-        }
     }
     fn load_remaining(&mut self, dst: u8, offset: i16, bad: Target) {
         self.load(LDX_W, dst, 10, offset);
@@ -817,16 +761,6 @@ fn copy_ct_ports(b: &mut GatewayBuilder, output: i16, reverse: bool) {
     }
 }
 
-fn release_dns_scratch(b: &mut GatewayBuilder, double_exchange: bool) {
-    b.imm(1, 0);
-    if double_exchange {
-        // Hold busy across both exchanges. XCHG returns the old value in its source register.
-        b.imm(2, 1);
-        b.emit(ATOMIC_ADD_DW, 8, 2, 0, XCHG);
-    }
-    b.emit(ATOMIC_ADD_DW, 8, 1, 0, XCHG);
-}
-
 fn skip_incomplete_udp(b: &mut GatewayBuilder, miss: Target) {
     let eligible = b.target();
     b.load(LDX_W, 0, 10, FRAG_STATE);
@@ -1011,31 +945,7 @@ fn routing_call(
     b.emit(OR_K, 1, 0, 0, ROUTING_INPUT_ALLOW_DIRECT_FINALITY as i32);
     b.bind(no_finality);
     b.store(STX_W, 8, SCRATCH_INPUT + 124, 1);
-    // Discard parser history before calling route(input, output, ready = 0).
-    for slot in [
-        REMAIN,
-        EXT_BYTES,
-        L2_LEN,
-        FULL_LEN,
-        IS_QUOTE,
-        HOP_LIMIT,
-        TCP_FLAGS,
-        DSCP,
-        INNER_FRAG,
-        INNER_REMAIN,
-        QUOTE_AVAILABLE,
-        CURSOR,
-    ] {
-        b.word(slot, 0);
-    }
-    for register in 0..=7 {
-        b.imm(register, 0);
-    }
-    b.mov(1, 8);
-    b.add(1, i32::from(SCRATCH_INPUT));
-    b.mov(2, 8);
-    b.add(2, i32::from(SCRATCH_OUTPUT));
-    b.emit(CALL, 0, 1, 0, 0)
+    emit_cold_route_call(b)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1686,35 +1596,6 @@ mod tests {
                 assert_eq!(action, expected, "with_maps={with_maps}, route={decision}");
                 assert_eq!(frame[..8], if expected == 3 { [0xa5; 8] } else { [0; 8] });
             }
-        }
-    }
-
-    #[test]
-    #[cfg(target_endian = "little")]
-    fn dns_bytecode_retains_busy_until_the_final_exchange() {
-        for (double_exchange, expected) in [(false, &[0][..]), (true, &[1, 0][..])] {
-            let mut builder = GatewayBuilder::new();
-            release_dns_scratch(&mut builder, double_exchange);
-            let mut registers = [None; 11];
-            let mut busy = 1;
-            let mut writes = Vec::new();
-            for insn in builder.program.insns {
-                let dst = usize::from(insn.regs & 15);
-                let src = usize::from(insn.regs >> 4);
-                match insn.code {
-                    MOV_K => registers[dst] = Some(insn.imm),
-                    ATOMIC_ADD_DW => {
-                        assert_eq!((dst, insn.off, insn.imm), (8, 0, XCHG));
-                        let register = registers[src]
-                            .as_mut()
-                            .expect("uninitialized exchange source");
-                        std::mem::swap(&mut busy, register);
-                        writes.push(busy);
-                    }
-                    _ => panic!("unexpected DNS release instruction {insn:?}"),
-                }
-            }
-            assert_eq!(writes, expected);
         }
     }
 

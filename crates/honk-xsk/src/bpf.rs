@@ -945,18 +945,11 @@ fn parse_link_messages(bytes: &[u8], sequence: u32, ifindex: u32) -> io::Result<
     Ok(found)
 }
 
-const LD_MAP: u8 = 0x18;
 const LDX_H: u8 = 0x69;
-const ST_W: u8 = 0x62;
-const ATOMIC_ADD_DW: u8 = 0xdb;
-const MOV_K: u8 = 0xb7;
-const MOV_X: u8 = 0xbf;
-const ADD_K: u8 = 0x07;
 const ADD_X: u8 = 0x0f;
 const LSH_K: u8 = 0x67;
 const RSH_K: u8 = 0x77;
 const BE16: u8 = 0xdc;
-const JA: u8 = 0x05;
 const JGT_K: u8 = 0x25;
 const JGT_X: u8 = 0x2d;
 const JGE_K: u8 = 0x35;
@@ -965,7 +958,6 @@ const JNE_K: u8 = 0x55;
 const JNE_X: u8 = 0x5d;
 const JNE32_K: u8 = 0x56;
 const JLT_K: u8 = 0xa5;
-const CALL: u8 = 0x85;
 const EXIT: u8 = 0x95;
 
 #[derive(Clone, Copy)]
