@@ -2,6 +2,7 @@ mod assembly;
 mod auxiliary;
 mod emit;
 mod layout;
+mod stack;
 mod typed;
 use assembly::{AssemblyError, INPUT_BYTES, OUTPUT_BYTES};
 use emit::*;
@@ -71,6 +72,7 @@ const VALUE: i16 = -128;
 const META: i16 = -160;
 const LOCAL: i16 = -184;
 const TUPLE: i16 = -224;
+const DNS_KEY: i16 = TUPLE;
 const OPTS: i16 = -240;
 const FRAG_STATE: i16 = -244;
 // Routing calls discard parser scratch; guarded insertion retries still need this packet's flags.
@@ -783,9 +785,9 @@ fn dns_shadow(
     b.jump(JEQ_K, 0, 0, 0, miss);
     b.read(Double, R1, R0.at(0));
     b.jump(JEQ_K, 1, 0, 0, miss);
-    b.write(Double, fp(TUPLE), R1);
-    b.copy(10, TUPLE + 8, 10, key::DST, 16);
-    b.lookup(dns.facts, TUPLE);
+    b.write(Double, fp(DNS_KEY), R1);
+    b.copy(10, DNS_KEY + 8, 10, key::DST, 16);
+    b.lookup(dns.facts, DNS_KEY);
     b.jump(JEQ_K, 0, 0, 0, miss);
     b.mov(1, 0);
     b.read(Double, R7, R1.at(0));
@@ -811,7 +813,7 @@ fn dns_shadow(
     b.lookup(dns.epochs, INDEX);
     b.jump(JEQ_K, 0, 0, 0, new_flow);
     b.read(Double, R0, R0.at(0));
-    b.read(Double, R1, fp(TUPLE));
+    b.read(Double, R1, fp(DNS_KEY));
     b.jump(JNE_X, 0, 1, 0, new_flow);
     b.helper(5);
     b.jump(JLE_X, 7, 0, 0, new_flow);
@@ -967,6 +969,85 @@ struct GatewayOperands<'a> {
     arbitration: Option<GuardOperands>,
 }
 
+// Allocate before any phase emits. Only the transport-to-CT edge is bound later.
+struct IngressTargets {
+    drop: Target,
+    bad: Target,
+    unknown: Target,
+    foreign: Target,
+    pass: Target,
+    xsk: Target,
+    final_pass: Target,
+    final_xsk: Target,
+    ipv4: Target,
+    ipv6: Target,
+    parsed4: Target,
+    parsed6: Target,
+    parsed: Target,
+    later: Target,
+    transport: Target,
+    quote: Target,
+    quoted: Target,
+    quote_unresolved: Target,
+    held: Target,
+    ct_miss: Target,
+    ct_error: Target,
+    ct_original: Target,
+    ct_reply: Target,
+    non_transport: Target,
+    local: Target,
+    non_syn: Target,
+    d1: Target,
+    d1_pass: Target,
+    new_flow: Target,
+    insert_failed: Target,
+    fragment_miss: Target,
+    fragment_pass: Target,
+    fragment_xsk: Target,
+    nd: Target,
+}
+
+impl IngressTargets {
+    fn new(b: &mut GatewayBuilder) -> Self {
+        Self {
+            drop: b.target(),
+            bad: b.target(),
+            unknown: b.target(),
+            foreign: b.target(),
+            pass: b.target(),
+            xsk: b.target(),
+            final_pass: b.target(),
+            final_xsk: b.target(),
+            ipv4: b.target(),
+            ipv6: b.target(),
+            parsed4: b.target(),
+            parsed6: b.target(),
+            parsed: b.target(),
+            later: b.target(),
+            transport: b.target(),
+            quote: b.target(),
+            quoted: b.target(),
+            quote_unresolved: b.target(),
+            held: b.target(),
+            ct_miss: b.target(),
+            ct_error: b.target(),
+            ct_original: b.target(),
+            ct_reply: b.target(),
+            non_transport: b.target(),
+            local: b.target(),
+            non_syn: b.target(),
+            d1: b.target(),
+            d1_pass: b.target(),
+            new_flow: b.target(),
+            insert_failed: b.target(),
+            fragment_miss: b.target(),
+            fragment_pass: b.target(),
+            fragment_xsk: b.target(),
+            nd: b.target(),
+        }
+    }
+}
+
 fn emit_ingress(
     ingress: Ingress<'_>,
     gateway: &GatewayOperands<'_>,
@@ -981,22 +1062,28 @@ fn emit_ingress(
         Ingress::Auxiliary { hook, broadcasts } => (true, hook.scratch, broadcasts, Some(hook)),
     };
     b.auxiliary = auxiliary;
-    let [drop, bad, unknown, foreign] = b.targets();
-    let [pass, xsk, final_pass, final_xsk] = b.targets();
-    let [ipv4, ipv6, parsed4, parsed6, parsed] = b.targets();
-    let [later, transport, quote, quoted, quote_unresolved] = b.targets();
-    let [held, ct_miss, ct_error, ct_original, ct_reply] = b.targets();
-    let [non_transport, local, non_syn, d1, d1_pass, new_flow] = b.targets();
-    let [
-        insert_failed,
-        fragment_miss,
-        fragment_pass,
-        fragment_xsk,
-        nd,
-    ] = b.targets();
+    let t = IngressTargets::new(&mut b);
     let owner = gateway
         .arbitration
         .map(|arb| ownership::Owner::new(&mut b, arb, gateway_ct));
+    let ct = emit_parse(&mut b, &t, ingress, maps, ipv4_broadcasts, owner.is_some());
+    emit_quote(&mut b, &t);
+    emit_ownership(&mut b, &t, gateway, gateway_ct, ct, data, owner.as_ref());
+    emit_classification(&mut b, &t, gateway, scratch, data, owner.as_ref());
+    emit_new_flow(&mut b, &t, gateway, data, owner.as_ref());
+    emit_fragments(&mut b, &t, maps);
+    emit_terminal(&mut b, &t, ingress, maps, data);
+    b.finish(gateway.routing, gateway.shadow)
+}
+
+fn emit_parse(
+    b: &mut GatewayBuilder,
+    t: &IngressTargets,
+    ingress: Ingress<'_>,
+    maps: &MapOperands,
+    ipv4_broadcasts: &[Ipv4Addr],
+    managed: bool,
+) -> Target {
     b.word(CT_OPEN_FLAGS, 0);
     b.mov(9, 1);
     match ingress {
@@ -1011,98 +1098,98 @@ fn emit_ingress(
                 b.program.ifindex = ifindex;
             }
             b.load(LDX_W, 0, 9, 12);
-            b.jump(JNE32_K, 0, 0, ifindex as i32, unknown);
+            b.jump(JNE32_K, 0, 0, ifindex as i32, t.unknown);
             b.mov(1, 9);
             b.helper(188); // Total XDP length includes SG payload; data_end bounds only headers.
             b.store(STX_W, 10, FULL_LEN, 0);
-            layer2(&mut b, ifindex, maps, vlan_kfunc, bad, unknown);
-            b.jump(JEQ_K, 5, 0, 0x0806, non_transport);
+            layer2(b, ifindex, maps, vlan_kfunc, t.bad, t.unknown);
+            b.jump(JEQ_K, 5, 0, 0x0806, t.non_transport);
         }
-        Ingress::Auxiliary { hook, .. } => hook.prologue(&mut b, foreign, unknown),
+        Ingress::Auxiliary { hook, .. } => hook.prologue(b, t.foreign, t.unknown),
     }
-    b.jump(JEQ_K, 5, 0, 0x0800, ipv4);
-    b.jump(JEQ_K, 5, 0, 0x86dd, ipv6);
-    if auxiliary.is_some() {
-        b.goto(non_transport);
+    b.jump(JEQ_K, 5, 0, 0x0800, t.ipv4);
+    b.jump(JEQ_K, 5, 0, 0x86dd, t.ipv6);
+    if b.auxiliary.is_some() {
+        b.goto(t.non_transport);
     } else {
         b.load(LDX_W, 0, 10, DSCP);
-        b.jump(JNE_K, 0, 0, 0, non_transport);
-        b.goto(drop);
+        b.jump(JNE_K, 0, 0, 0, t.non_transport);
+        b.goto(t.drop);
     }
-    for (label, done, v6) in [(ipv4, parsed4, false), (ipv6, parsed6, true)] {
+    for (label, done, v6) in [(t.ipv4, t.parsed4, false), (t.ipv6, t.parsed6, true)] {
         b.bind(label);
         parse_ip(
-            &mut b,
+            b,
             false,
             v6,
             ipv4_broadcasts,
             &ParseTargets {
-                bad,
-                later,
+                bad: t.bad,
+                later: t.later,
                 done,
-                pass: non_transport,
-                drop,
+                pass: t.non_transport,
+                drop: t.drop,
             },
         );
         b.bind(done);
         if !v6 {
-            b.goto(parsed);
+            b.goto(t.parsed);
         }
     }
-    if auxiliary.is_none() {
+    if b.auxiliary.is_none() {
         b.load(LDX_B, 0, 10, key::DST);
-        b.jump(JNE_K, 0, 0, 0xff, parsed);
-        b.jump(JNE_K, 5, 0, 58, non_transport);
-        b.prefix(2, REMAIN, bad);
+        b.jump(JNE_K, 0, 0, 0xff, t.parsed);
+        b.jump(JNE_K, 5, 0, 58, t.non_transport);
+        b.prefix(2, REMAIN, t.bad);
         b.load(LDX_B, 0, 6, 0);
-        b.jump(JLT_K, 0, 0, 133, non_transport);
-        b.jump(JGT_K, 0, 0, 137, non_transport);
-        b.goto(nd);
+        b.jump(JLT_K, 0, 0, 133, t.non_transport);
+        b.jump(JGT_K, 0, 0, 137, t.non_transport);
+        b.goto(t.nd);
     }
-    b.bind(parsed);
+    b.bind(t.parsed);
     b.store(STX_W, 10, key::PROTO, 5);
-    b.jump(JEQ_K, 5, 0, 6, transport);
-    b.jump(JEQ_K, 5, 0, 17, transport);
+    b.jump(JEQ_K, 5, 0, 6, t.transport);
+    b.jump(JEQ_K, 5, 0, 17, t.transport);
     let [icmp4, icmp6] = b.targets();
     b.load(LDX_W, 0, 10, key::FAMILY);
     b.jump(JEQ_K, 0, 0, 6, icmp6);
-    b.jump(JNE_K, 5, 0, 1, non_transport);
-    b.prefix(2, REMAIN, bad);
+    b.jump(JNE_K, 5, 0, 1, t.non_transport);
+    b.prefix(2, REMAIN, t.bad);
     b.load(LDX_B, 0, 6, 0);
     for kind in [3, 4, 11, 12] {
-        b.jump(JEQ_K, 0, 0, kind, quote);
+        b.jump(JEQ_K, 0, 0, kind, t.quote);
     }
-    b.goto(non_transport);
+    b.goto(t.non_transport);
     b.bind(icmp6);
-    b.jump(JNE_K, 5, 0, 58, non_transport);
-    b.prefix(2, REMAIN, bad);
+    b.jump(JNE_K, 5, 0, 58, t.non_transport);
+    b.prefix(2, REMAIN, t.bad);
     b.load(LDX_B, 0, 6, 0);
-    b.jump(JLT_K, 0, 0, 1, non_transport);
+    b.jump(JLT_K, 0, 0, 1, t.non_transport);
     b.jump(JGT_K, 0, 0, 4, icmp4);
-    b.goto(quote);
+    b.goto(t.quote);
     b.bind(icmp4);
-    b.jump(JLT_K, 0, 0, 133, non_transport);
-    b.jump(JGT_K, 0, 0, 137, non_transport);
-    b.bind(nd);
+    b.jump(JLT_K, 0, 0, 133, t.non_transport);
+    b.jump(JGT_K, 0, 0, 137, t.non_transport);
+    b.bind(t.nd);
     b.load(LDX_W, 0, 10, HOP_LIMIT);
-    b.jump(JNE_K, 0, 0, 255, bad);
+    b.jump(JNE_K, 0, 0, 255, t.bad);
     b.load(LDX_B, 0, 6, 1);
-    b.jump(JNE_K, 0, 0, 0, bad);
-    b.goto(non_transport);
+    b.jump(JNE_K, 0, 0, 0, t.bad);
+    b.goto(t.non_transport);
 
-    b.bind(transport);
+    b.bind(t.transport);
     let [udp, ports] = b.targets();
     b.jump(JEQ_K, 5, 0, 17, udp);
-    b.prefix(14, REMAIN, bad);
+    b.prefix(14, REMAIN, t.bad);
     b.load(LDX_B, 0, 6, 12);
     b.emit(RSH_K, 0, 0, 0, 4);
-    b.jump(JLT_K, 0, 0, 5, bad);
+    b.jump(JLT_K, 0, 0, 5, t.bad);
     b.emit(LSH_K, 0, 0, 0, 2);
-    b.load_remaining(1, REMAIN, bad);
+    b.load_remaining(1, REMAIN, t.bad);
     b.load(LDX_W, 2, 10, FRAG_STATE);
     let tcp_fragment = b.target();
     b.jump(JSET_K, 2, 0, 1, tcp_fragment);
-    b.jump(JGT_X, 0, 1, 0, bad);
+    b.jump(JGT_X, 0, 1, 0, t.bad);
     b.bind(tcp_fragment);
     b.load(LDX_B, 0, 6, 13);
     b.store(STX_W, 10, TCP_FLAGS, 0);
@@ -1110,15 +1197,15 @@ fn emit_ingress(
     b.store(STX_W, 10, CT_OPEN_FLAGS, 0);
     b.goto(ports);
     b.bind(udp);
-    b.prefix(8, REMAIN, bad);
+    b.prefix(8, REMAIN, t.bad);
     b.load(LDX_H, 0, 6, 4);
     b.emit(BE16, 0, 0, 0, 16);
-    b.jump(JLT_K, 0, 0, 8, bad);
+    b.jump(JLT_K, 0, 0, 8, t.bad);
     b.load(LDX_W, 1, 10, FRAG_STATE);
     let udp_fragment = b.target();
     b.jump(JSET_K, 1, 0, 1, udp_fragment);
-    b.load_remaining(1, REMAIN, bad);
-    b.jump(JGT_X, 0, 1, 0, bad);
+    b.load_remaining(1, REMAIN, t.bad);
+    b.jump(JGT_X, 0, 1, 0, t.bad);
     b.bind(udp_fragment);
     b.bind(ports);
     b.copy(10, key::SPORT, 6, 0, 4);
@@ -1130,108 +1217,137 @@ fn emit_ingress(
     b.copy(10, LOCAL + 4, 10, key::DST, 16);
     b.word(INDEX, 0);
     b.lookup(maps.local_root, INDEX);
-    b.jump(JEQ_K, 0, 0, 0, bad);
+    b.jump(JEQ_K, 0, 0, 0, t.bad);
     b.mov(1, 0);
     b.address(2, LOCAL);
     b.helper(1);
-    b.jump(JNE_K, 0, 0, 0, local);
+    b.jump(JNE_K, 0, 0, 0, t.local);
     b.bind(hold_lookup);
-    if owner.is_none() {
+    if !managed {
         b.lookup(maps.hold, KEY);
-        b.jump(JNE_K, 0, 0, 0, held);
+        b.jump(JNE_K, 0, 0, 0, t.held);
     }
     let ct = b.target();
     b.goto(ct);
+    ct
+}
 
-    b.bind(quote);
-    b.prefix(8, REMAIN, quote_unresolved);
-    b.load_remaining(0, REMAIN, quote_unresolved);
+fn emit_quote(b: &mut GatewayBuilder, t: &IngressTargets) {
+    b.bind(t.quote);
+    b.prefix(8, REMAIN, t.quote_unresolved);
+    b.load_remaining(0, REMAIN, t.quote_unresolved);
     b.add(0, -8);
-    b.jump(JGT_K, 0, 0, 0xffff, quote_unresolved);
+    b.jump(JGT_K, 0, 0, 0xffff, t.quote_unresolved);
     b.emit(AND_K, 0, 0, 0, 0xffff);
     b.store(STX_W, 10, QUOTE_AVAILABLE, 0);
-    b.jump(JLT_K, 0, 0, 1, quote_unresolved);
+    b.jump(JLT_K, 0, 0, 1, t.quote_unresolved);
     b.imm(2, 8);
-    b.advance_cursor(2, quote_unresolved);
+    b.advance_cursor(2, t.quote_unresolved);
     b.word(IS_QUOTE, 1);
-    b.bound(1, quote_unresolved);
+    b.bound(1, t.quote_unresolved);
     b.load(LDX_B, 0, 6, 0);
     b.emit(AND_K, 0, 0, 0, 0xf0);
     let [inner4, inner6] = b.targets();
     b.jump(JEQ_K, 0, 0, 0x40, inner4);
     b.jump(JEQ_K, 0, 0, 0x60, inner6);
-    b.goto(quote_unresolved);
+    b.goto(t.quote_unresolved);
     for (label, v6) in [(inner4, false), (inner6, true)] {
         b.bind(label);
         parse_ip(
-            &mut b,
+            b,
             true,
             v6,
             &[],
             &ParseTargets {
-                bad: quote_unresolved,
-                later: quote_unresolved,
-                done: quoted,
-                pass: non_transport,
-                drop: quote_unresolved,
+                bad: t.quote_unresolved,
+                later: t.quote_unresolved,
+                done: t.quoted,
+                pass: t.non_transport,
+                drop: t.quote_unresolved,
             },
         );
     }
-    b.bind(quoted);
+    b.bind(t.quoted);
     b.store(STX_W, 10, key::PROTO, 5);
     let quoted_transport = b.target();
     b.jump(JEQ_K, 5, 0, 6, quoted_transport);
-    b.jump(JNE_K, 5, 0, 17, non_transport);
+    b.jump(JNE_K, 5, 0, 17, t.non_transport);
     b.bind(quoted_transport);
-    b.prefix(4, INNER_REMAIN, quote_unresolved);
+    b.prefix(4, INNER_REMAIN, t.quote_unresolved);
     b.load(LDX_H, 0, 6, 0);
     b.store(STX_H, 10, key::DPORT, 0);
     b.load(LDX_H, 0, 6, 2);
     b.store(STX_H, 10, key::SPORT, 0);
-    if let Some(owner) = &owner {
+}
+
+fn emit_ownership(
+    b: &mut GatewayBuilder,
+    t: &IngressTargets,
+    gateway: &GatewayOperands<'_>,
+    gateway_ct: GatewayCt,
+    ct: Target,
+    data: bool,
+    owner: Option<&ownership::Owner>,
+) {
+    let maps = gateway.maps;
+    if let Some(owner) = owner {
         b.bind(ct);
-        owner.observe(&mut b, gateway, data, d1, pass, drop);
+        owner.observe(b, gateway, data, t.d1, t.pass, t.drop);
     } else {
         b.lookup(maps.hold, KEY);
-        b.jump(JNE_K, 0, 0, 0, held);
+        b.jump(JNE_K, 0, 0, 0, t.held);
         b.goto(ct);
         b.bind(ct);
-        conntrack(&mut b, gateway_ct, ct_miss, ct_error, ct_original, ct_reply);
-        b.bind(ct_miss);
+        conntrack(
+            b,
+            gateway_ct,
+            t.ct_miss,
+            t.ct_error,
+            t.ct_original,
+            t.ct_reply,
+        );
+        b.bind(t.ct_miss);
         b.load(LDX_W, 0, 10, IS_QUOTE);
-        b.jump(JNE_K, 0, 0, 0, quote_unresolved);
+        b.jump(JNE_K, 0, 0, 0, t.quote_unresolved);
         b.load(LDX_B, 0, 10, key::PROTO);
-        b.jump(JEQ_K, 0, 0, 17, d1);
+        b.jump(JEQ_K, 0, 0, 17, t.d1);
         b.load(LDX_W, 0, 10, TCP_FLAGS);
         b.emit(AND_K, 0, 0, 0, 0x17);
-        b.jump(JNE_K, 0, 0, 2, non_syn);
-        b.goto(d1);
-        b.bind(held);
+        b.jump(JNE_K, 0, 0, 2, t.non_syn);
+        b.goto(t.d1);
+        b.bind(t.held);
         let refreshed = b.target();
-        refresh_hold(&mut b, refreshed);
+        refresh_hold(b, refreshed);
         b.bind(refreshed);
-        b.reason(GatewayReason::XskEndpointHold, xsk);
-        b.bind(ct_original);
-        b.reason(GatewayReason::PassCtOriginal, pass);
-        b.bind(ct_reply);
-        b.reason(GatewayReason::PassCtReply, pass);
-        b.bind(ct_error);
+        b.reason(GatewayReason::XskEndpointHold, t.xsk);
+        b.bind(t.ct_original);
+        b.reason(GatewayReason::PassCtOriginal, t.pass);
+        b.bind(t.ct_reply);
+        b.reason(GatewayReason::PassCtReply, t.pass);
+        b.bind(t.ct_error);
         b.stat(maps, GatewayReason::CtLookupError);
-        b.goto(drop);
-        b.bind(non_syn);
-        b.reason(GatewayReason::PassTcpNonSynMiss, pass);
+        b.goto(t.drop);
+        b.bind(t.non_syn);
+        b.reason(GatewayReason::PassTcpNonSynMiss, t.pass);
     }
+}
 
-    b.bind(d1);
-    let classify_bad = owner.as_ref().map_or(bad, |owner| owner.bad);
-    let classify_stale = owner
-        .as_ref()
-        .and_then(|owner| owner.stale)
-        .unwrap_or(unknown);
-    routing_call(&mut b, maps, scratch, classify_bad, None);
-    if let Some(auxiliary) = auxiliary {
+fn emit_classification(
+    b: &mut GatewayBuilder,
+    t: &IngressTargets,
+    gateway: &GatewayOperands<'_>,
+    scratch: RawFd,
+    data: bool,
+    owner: Option<&ownership::Owner>,
+) {
+    let maps = gateway.maps;
+    b.bind(t.d1);
+    let classify_bad = owner.map_or(t.bad, |owner| owner.bad);
+    let classify_stale = owner.and_then(|owner| owner.stale).unwrap_or(t.unknown);
+    routing_call(b, maps, scratch, classify_bad, None);
+    if let Some(auxiliary) = b.auxiliary {
         let [stale, active] = b.targets();
-        auxiliary.after_policy(&mut b, stale);
+        auxiliary.after_policy(b, stale);
         b.goto(active);
         b.bind(stale);
         b.emit(ST_DW, 8, 0, 0, 0);
@@ -1239,29 +1355,39 @@ fn emit_ingress(
         b.bind(active);
     }
     let replay = gateway.dns.map(|_| b.target());
-    classify_route(&mut b, replay, d1_pass, new_flow, classify_bad);
-    b.bind(d1_pass);
-    if let Some(owner) = &owner {
-        owner.static_pass(&mut b);
+    classify_route(b, replay, t.d1_pass, t.new_flow, classify_bad);
+    b.bind(t.d1_pass);
+    if let Some(owner) = owner {
+        owner.static_pass(b);
     } else {
-        b.reason(GatewayReason::PassD1, pass);
+        b.reason(GatewayReason::PassD1, t.pass);
     }
     if let Some((dns, target)) = gateway.dns.zip(replay) {
         b.bind(target);
-        let qualified = owner.as_ref().filter(|_| data).map(|owner| owner.qualified);
+        let qualified = owner.filter(|_| data).map(|owner| owner.qualified);
         dns_shadow(
-            &mut b,
+            b,
             dns,
             data.then_some(maps),
             qualified,
-            new_flow,
+            t.new_flow,
             classify_bad,
             classify_stale,
         );
     }
-    b.bind(new_flow);
-    if let Some(owner) = &owner {
-        owner.finish(&mut b, gateway, data, final_pass, drop);
+}
+
+fn emit_new_flow(
+    b: &mut GatewayBuilder,
+    t: &IngressTargets,
+    gateway: &GatewayOperands<'_>,
+    data: bool,
+    owner: Option<&ownership::Owner>,
+) {
+    let maps = gateway.maps;
+    b.bind(t.new_flow);
+    if let Some(owner) = owner {
+        owner.finish(b, gateway, data, t.final_pass, t.drop);
     } else {
         if data {
             b.helper(5);
@@ -1270,71 +1396,82 @@ fn emit_ingress(
             b.update(maps.hold, KEY, VALUE, 1);
             let inserted = b.target();
             b.jump(JEQ_K, 0, 0, 0, inserted);
-            b.jump(JNE32_K, 0, 0, -EEXIST, insert_failed);
+            b.jump(JNE32_K, 0, 0, -EEXIST, t.insert_failed);
             b.lookup(maps.hold, KEY);
-            b.jump(JEQ_K, 0, 0, 0, insert_failed);
+            b.jump(JEQ_K, 0, 0, 0, t.insert_failed);
             let raced = b.target();
-            refresh_hold(&mut b, raced);
+            refresh_hold(b, raced);
             b.bind(raced);
             b.bind(inserted);
         }
-        b.reason(GatewayReason::XskNewFlow, xsk);
+        b.reason(GatewayReason::XskNewFlow, t.xsk);
         if data {
-            b.bind(insert_failed);
+            b.bind(t.insert_failed);
             b.stat(maps, GatewayReason::HoldInsertFailed);
-            b.goto(drop);
+            b.goto(t.drop);
         }
     }
+}
 
-    b.bind(later);
+fn emit_fragments(b: &mut GatewayBuilder, t: &IngressTargets, maps: &MapOperands) {
+    b.bind(t.later);
     b.lookup(maps.fragments, FRAGMENT);
-    b.jump(JEQ_K, 0, 0, 0, fragment_miss);
+    b.jump(JEQ_K, 0, 0, 0, t.fragment_miss);
     b.mov(8, 0);
     b.helper(5);
     b.load(LDX_DW, 1, 8, 8);
-    b.jump(JLT_X, 0, 1, 0, fragment_miss);
+    b.jump(JLT_X, 0, 1, 0, t.fragment_miss);
     b.emit(SUB_X, 0, 1, 0, 0);
     b.constant(1, FRAGMENT_TTL_NS);
-    b.jump(JGT_X, 0, 1, 0, fragment_miss);
+    b.jump(JGT_X, 0, 1, 0, t.fragment_miss);
     b.load(LDX_W, 0, 8, 0);
-    b.jump(JEQ_K, 0, 0, VERDICT_PASS, fragment_pass);
-    b.jump(JEQ_K, 0, 0, VERDICT_ENDPOINT, fragment_xsk);
-    b.goto(fragment_miss);
-    b.bind(fragment_pass);
-    b.reason(GatewayReason::PassFragment, pass);
-    b.bind(fragment_xsk);
-    b.reason(GatewayReason::XskFragment, xsk);
-    b.bind(fragment_miss);
+    b.jump(JEQ_K, 0, 0, VERDICT_PASS, t.fragment_pass);
+    b.jump(JEQ_K, 0, 0, VERDICT_ENDPOINT, t.fragment_xsk);
+    b.goto(t.fragment_miss);
+    b.bind(t.fragment_pass);
+    b.reason(GatewayReason::PassFragment, t.pass);
+    b.bind(t.fragment_xsk);
+    b.reason(GatewayReason::XskFragment, t.xsk);
+    b.bind(t.fragment_miss);
     b.stat(maps, GatewayReason::FragmentMiss);
-    b.goto(drop);
-    b.bind(non_transport);
-    b.reason(GatewayReason::PassNonTransport, pass);
-    b.bind(local);
-    b.reason(GatewayReason::PassLocal, pass);
-    b.bind(quote_unresolved);
-    if auxiliary.is_some() {
+    b.goto(t.drop);
+    b.bind(t.non_transport);
+    b.reason(GatewayReason::PassNonTransport, t.pass);
+    b.bind(t.local);
+    b.reason(GatewayReason::PassLocal, t.pass);
+    b.bind(t.quote_unresolved);
+    if b.auxiliary.is_some() {
         b.stat(maps, GatewayReason::IcmpQuoteUnresolved);
-        b.goto(drop);
+        b.goto(t.drop);
     } else {
-        b.reason(GatewayReason::IcmpQuoteUnresolved, xsk);
+        b.reason(GatewayReason::IcmpQuoteUnresolved, t.xsk);
     }
-    b.bind(bad);
+    b.bind(t.bad);
     b.stat(maps, GatewayReason::UnclassifiableHeader);
-    b.goto(drop);
-    b.bind(unknown);
+    b.goto(t.drop);
+    b.bind(t.unknown);
     b.stat(maps, GatewayReason::UnknownRealm);
-    b.goto(drop);
+    b.goto(t.drop);
 
-    b.bind(pass);
+    b.bind(t.pass);
     b.word(VERDICT, VERDICT_PASS);
-    b.goto(final_pass);
-    b.bind(xsk);
+    b.goto(t.final_pass);
+    b.bind(t.xsk);
     b.word(VERDICT, VERDICT_ENDPOINT);
-    b.goto(final_pass);
-    b.bind(final_pass);
-    if let Some(auxiliary) = auxiliary {
-        auxiliary.authorize(&mut b, unknown, unknown);
-        auxiliary::check_endpoint_gso(&mut b, bad);
+    b.goto(t.final_pass);
+}
+
+fn emit_terminal(
+    b: &mut GatewayBuilder,
+    t: &IngressTargets,
+    ingress: Ingress<'_>,
+    maps: &MapOperands,
+    data: bool,
+) {
+    b.bind(t.final_pass);
+    if let Some(auxiliary) = b.auxiliary {
+        auxiliary.authorize(b, t.unknown, t.unknown);
+        auxiliary::check_endpoint_gso(b, t.bad);
     }
     b.load(LDX_W, 0, 10, FRAG_STATE);
     let no_fragment = b.target();
@@ -1353,16 +1490,16 @@ fn emit_ingress(
     b.store(STX_W, 10, INDEX, 0);
     b.stat_index(maps.stats);
     b.load(LDX_W, 0, 10, VERDICT);
-    b.jump(JNE_K, 0, 0, VERDICT_PASS, final_xsk);
-    let native_action = if auxiliary.is_some() {
+    b.jump(JNE_K, 0, 0, VERDICT_PASS, t.final_xsk);
+    let native_action = if b.auxiliary.is_some() {
         auxiliary::TCX_NEXT
     } else {
         XDP_PASS
     };
-    b.bind(foreign);
+    b.bind(t.foreign);
     b.imm(0, native_action);
     b.emit(EXIT, 0, 0, 0, 0);
-    b.bind(final_xsk);
+    b.bind(t.final_xsk);
     match ingress {
         Ingress::Xdp {
             vlan_kfunc,
@@ -1372,7 +1509,7 @@ fn emit_ingress(
             ..
         } => {
             b.load(LDX_W, 8, 9, 16);
-            b.jump(JGE_K, 8, 0, queues as i32, drop);
+            b.jump(JGE_K, 8, 0, queues as i32, t.drop);
             if data && vlan_kfunc.is_some() {
                 b.mov(1, 9);
                 b.imm(2, -(METADATA_LEN as i32));
@@ -1387,7 +1524,7 @@ fn emit_ingress(
                 b.bind(metadata_failed);
                 b.word(INDEX, (queues + 3) as i32);
                 b.stat_index(counters);
-                b.goto(drop);
+                b.goto(t.drop);
                 b.bind(metadata_ready);
             }
             b.store(STX_W, 10, INDEX, 8);
@@ -1400,17 +1537,16 @@ fn emit_ingress(
                 b.emit(EXIT, 0, 0, 0, 0);
             }
         }
-        Ingress::Auxiliary { .. } => auxiliary::Ingress::redirect(&mut b),
+        Ingress::Auxiliary { .. } => auxiliary::Ingress::redirect(b),
     }
-    b.bind(drop);
-    let drop_action = if auxiliary.is_some() {
+    b.bind(t.drop);
+    let drop_action = if b.auxiliary.is_some() {
         auxiliary::TCX_DROP
     } else {
         XDP_DROP
     };
     b.imm(0, drop_action);
     b.emit(EXIT, 0, 0, 0, 0);
-    b.finish(gateway.routing, gateway.shadow)
 }
 
 #[cfg(test)]

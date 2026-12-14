@@ -46,7 +46,36 @@ const ATOMIC_W: u8 = 0xc3;
 const OR_X: u8 = 0x4f;
 
 const _: () = assert!(size_of::<HostFlowMeta>() == 88 && size_of::<HostSkIdentity>() == 56);
-const _: () = assert!(GUARDED >= -480);
+const _: () = {
+    assert!(stack::fits(
+        -480,
+        480 + QUOTE_AVAILABLE,
+        &[
+            (HOST_META, 88, 8),
+            (DECISION, 8, 8),
+            (OLD_STATE, 4, 4),
+            (DISCONNECTS, 4, 4),
+            (ISN, 4, 4),
+            (PURE_SYN, 4, 4),
+            (MATCHED, 4, 4),
+            (STAMP, 8, 8),
+            (FULL_SOCKET, 8, 8),
+            (CLASSIFIED_NS, 8, 8),
+            (IDENTITY_PTR, 8, 8),
+            (GUARDED, 4, 4),
+        ]
+    ));
+    assert!(stack::fits(HOST_META, 88, &[(IDENTITY, 56, 4)]));
+    assert!(stack::fits(
+        META,
+        32,
+        &[
+            (HOST_L2_LEN, 4, 4),
+            (TCP_SLOT_REALM, 4, 4),
+            (TCP_SLOT, 8, 8)
+        ]
+    ));
+};
 const _: () = assert!(HOST_META + size_of::<HostFlowMeta>() as i16 <= QUOTE_AVAILABLE);
 
 fn attached_reply(b: &mut GatewayBuilder, ct: &HostCt, reply: Target, bad: Target) {

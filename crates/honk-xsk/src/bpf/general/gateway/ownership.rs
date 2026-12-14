@@ -4,8 +4,8 @@ use honk_ebpf_common::xdp_gateway::{
 };
 
 // These slots are dead after the local-address check. CT reuses TUPLE on a lost insertion.
-const DNS_EPOCH: i16 = LOCAL;
-const PENDING: i16 = LOCAL + 8;
+pub(super) const DNS_EPOCH: i16 = LOCAL;
+pub(super) const PENDING: i16 = LOCAL + 8;
 const JEQ_X: u8 = 0x1d;
 const FETCH_ADD: i32 = 1;
 
