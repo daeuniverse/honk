@@ -1062,19 +1062,28 @@ mod tests {
         }
     }
 
+    // stats_alloc counts the entire process. Even with --test-threads=1, libtest
+    // allocates its result-channel waiter after spawning the test thread. Wait
+    // for the child process's main thread to park before measuring either path.
+    fn wait_for_libtest() {
+        let futex = format!("{} ", libc::SYS_futex);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !std::fs::read_to_string("/proc/self/syscall")
+            .unwrap()
+            .starts_with(&futex)
+        {
+            assert!(Instant::now() < deadline, "libtest did not park");
+            std::thread::yield_now();
+        }
+    }
+
     #[tokio::test]
     async fn warmed_reply_slots_allocate_nothing_and_wake_unlocked() {
-        const CHILD: &str = "HONK_UDP_REPLY_ALLOC_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let result = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "control::netstack::local::replies::tests::warmed_reply_slots_allocate_nothing_and_wake_unlocked", "--nocapture"]).env(CHILD, "1").output().unwrap();
-            assert!(
-                result.status.success()
-                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
+        let name = "control::netstack::local::replies::tests::warmed_reply_slots_allocate_nothing_and_wake_unlocked";
+        if crate::test_support::run_exact_in_child("HONK_UDP_REPLY_ALLOC_CHILD", name) {
             return;
         }
+        wait_for_libtest();
         let (scope, owner, mut driver) = physical();
         let (sender, client) = sender(&scope);
         let shared = scope.0.local.get().unwrap();
@@ -1148,6 +1157,7 @@ mod tests {
         if crate::test_support::run_exact_in_child("HONK_PHYSICAL_PIPE_ALLOC_CHILD", name) {
             return;
         }
+        wait_for_libtest();
         let (scope, owner, driver) = physical();
         let shared = scope.0.local.get().unwrap();
         let client = "192.0.2.1:1234".parse().unwrap();
