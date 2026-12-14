@@ -1,438 +1,289 @@
-use std::future::Future;
-use std::net::SocketAddr;
-use std::ops::Deref;
-use std::sync::Arc;
-use std::time::Duration;
-
-use honk_outbound::SharedError;
-use parking_lot::Mutex;
-use tokio::sync::watch;
-use tokio::time::Instant;
-
-use crate::dns::endpoint::ResolvedEndpointAddrs;
-
-const MIN_BOOTSTRAP_TTL: Duration = Duration::from_secs(30);
-const MAX_BOOTSTRAP_TTL: Duration = Duration::from_secs(300);
-const DEFAULT_BOOTSTRAP_TTL: Duration = Duration::from_secs(60);
-const STALE_RETENTION: Duration = Duration::from_secs(600);
-const STALE_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
-const FORCED_INVALIDATE_COOLDOWN: Duration = Duration::from_secs(5);
-
-/// Resolved upstream candidates with zero heap allocation on static literals and
-/// cached domain hits.
-#[derive(Clone)]
-pub(super) enum ResolvedAddrs {
-    Single(SocketAddr),
-    Shared(Arc<[SocketAddr]>),
-}
-
-impl Deref for ResolvedAddrs {
-    type Target = [SocketAddr];
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Single(addr) => std::slice::from_ref(addr),
-            Self::Shared(addrs) => addrs,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct ResolvedCandidates {
-    pub(super) addresses: ResolvedAddrs,
-    pub(super) cache_generation: Option<u64>,
-    pub(super) invalidation_epoch: u64,
-}
-
-#[derive(Clone)]
-enum FlightOutcome {
-    Resolved(ResolvedCandidates),
-    Failed(SharedError),
-    Cancelled,
-}
-
-type FlightSender = Arc<watch::Sender<Option<FlightOutcome>>>;
-
-struct CachedAddrs {
-    addresses: Arc<[SocketAddr]>,
-    refresh_after: Instant,
-    stale_until: Instant,
-    generation: u64,
-    retry_after: Option<Instant>,
-}
-
-#[derive(Default)]
-struct CacheState {
-    cached: Option<CachedAddrs>,
-    preferred: [Option<SocketAddr>; 2],
-    last_forced_invalidate: Option<Instant>,
-    in_flight: Option<FlightSender>,
-    invalidation_epoch: u64,
-}
-
-impl CacheState {
-    fn try_hit(&self, now: Instant) -> Option<ResolvedCandidates> {
-        let cached = self.cached.as_ref()?;
-        let fresh = now < cached.refresh_after;
-        let cooldown_stale =
-            cached.retry_after.is_some_and(|retry| now < retry) && now < cached.stale_until;
-        (fresh || cooldown_stale).then(|| ResolvedCandidates {
-            addresses: ResolvedAddrs::Shared(Arc::clone(&cached.addresses)),
-            cache_generation: Some(cached.generation),
-            invalidation_epoch: self.invalidation_epoch,
-        })
-    }
-}
-
-/// Endpoint resolution returns strictly partitioned `[primary..., secondary...]`
-/// addresses, so affinity promotion operates within each family slice in place
-/// without repeating `DnsStrategy` matching.
-fn promote_preferred(addresses: &mut [SocketAddr], preferred: [Option<SocketAddr>; 2]) {
-    let Some(first) = addresses.first() else {
-        return;
-    };
-    let first_is_v6 = first.is_ipv6();
-    let split = addresses.partition_point(|addr| addr.is_ipv6() == first_is_v6);
-    promote_in_slice(&mut addresses[..split], preferred[usize::from(first_is_v6)]);
-    promote_in_slice(
-        &mut addresses[split..],
-        preferred[usize::from(!first_is_v6)],
-    );
-}
-
-fn promote_in_slice(slice: &mut [SocketAddr], preferred: Option<SocketAddr>) {
-    if let Some(target) = preferred
-        && let Some(pos) = slice.iter().position(|addr| *addr == target)
-        && pos > 0
-    {
-        slice[..=pos].rotate_right(1);
-    }
-}
-
-enum FlightAction {
-    Lead {
-        flight: FlightSender,
-        invalidation_epoch: u64,
+//! Only the root tagged with `epoch` is address authority. Invalidation never
+//! locks it; the next data-side election retires the one detached root.
+use super::{
+    UpstreamPool,
+    entries::UpstreamEntry,
+    query::{failure, network_changed},
+};
+use honk_dns::executor::{ExchangeBudget, ExchangeError};
+use honk_outbound::{
+    SharedError,
+    bootstrap::Records,
+    runtime::flow_observation::{LookupSelection, observe_resolution},
+};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
     },
-    Wait(watch::Receiver<Option<FlightOutcome>>),
-}
+    time::Duration,
+};
+use tokio::{
+    sync::broadcast,
+    time::{Instant, timeout_at},
+};
 
-struct ResolveGuard<'a> {
-    cache: &'a UpstreamAddrCache,
-    flight: Option<FlightSender>,
-    invalidation_epoch: u64,
-}
-
-impl<'a> ResolveGuard<'a> {
-    fn new(cache: &'a UpstreamAddrCache, flight: FlightSender, invalidation_epoch: u64) -> Self {
-        Self {
-            cache,
-            flight: Some(flight),
-            invalidation_epoch,
-        }
-    }
-
-    fn clear_in_flight(state: &mut CacheState, flight: &FlightSender) {
-        if state
-            .in_flight
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, flight))
-        {
-            state.in_flight = None;
-        }
-    }
-
-    fn publish(
-        mut self,
-        mut addresses: Vec<SocketAddr>,
-        min_ttl: Option<u32>,
-        now: Instant,
-    ) -> ResolvedCandidates {
-        let flight = self
-            .flight
-            .take()
-            .expect("resolve guard finished more than once");
-        let ttl = min_ttl.map_or(DEFAULT_BOOTSTRAP_TTL, |secs| {
-            Duration::from_secs(u64::from(secs)).clamp(MIN_BOOTSTRAP_TTL, MAX_BOOTSTRAP_TTL)
-        });
-        let (shared, generation) = {
-            let mut state = self.cache.state.lock();
-            promote_preferred(&mut addresses, state.preferred);
-            let shared: Arc<[SocketAddr]> = Arc::from(addresses);
-            let generation = state
-                .cached
-                .as_ref()
-                .map_or(0, |cached| cached.generation)
-                .wrapping_add(1);
-            let refresh_after = if state.invalidation_epoch == self.invalidation_epoch {
-                now + ttl
-            } else {
-                now
-            };
-            let stale_until = refresh_after + STALE_RETENTION;
-            state.cached = Some(CachedAddrs {
-                addresses: Arc::clone(&shared),
-                refresh_after,
-                stale_until,
-                generation,
-                retry_after: None,
-            });
-            Self::clear_in_flight(&mut state, &flight);
-            (shared, generation)
-        };
-        let candidates = ResolvedCandidates {
-            addresses: ResolvedAddrs::Shared(shared),
-            cache_generation: Some(generation),
-            invalidation_epoch: self.invalidation_epoch,
-        };
-        flight.send_replace(Some(FlightOutcome::Resolved(candidates.clone())));
-        candidates
-    }
-
-    fn fail(
-        mut self,
-        upstream: &str,
-        error: anyhow::Error,
-        now: Instant,
-    ) -> anyhow::Result<ResolvedCandidates> {
-        let flight = self
-            .flight
-            .take()
-            .expect("resolve guard finished more than once");
-        let is_rejection = honk_outbound::proxy::is_packet_rejection(&error);
-        let outcome = {
-            let mut state = self.cache.state.lock();
-            Self::clear_in_flight(&mut state, &flight);
-            let current_epoch = state.invalidation_epoch;
-            if !is_rejection
-                && let Some(cached) = state.cached.as_mut()
-                && now < cached.stale_until
-            {
-                if current_epoch == self.invalidation_epoch {
-                    cached.retry_after = Some(now + STALE_RETRY_COOLDOWN);
-                }
-                let candidates = ResolvedCandidates {
-                    addresses: ResolvedAddrs::Shared(Arc::clone(&cached.addresses)),
-                    cache_generation: Some(cached.generation),
-                    invalidation_epoch: self.invalidation_epoch,
-                };
-                Ok((candidates, error))
-            } else {
-                Err(SharedError::fanout(error))
-            }
-        };
-        match &outcome {
-            Ok((candidates, _)) => {
-                flight.send_replace(Some(FlightOutcome::Resolved(candidates.clone())));
-            }
-            Err(shared) => {
-                flight.send_replace(Some(FlightOutcome::Failed(shared.clone())));
-            }
-        }
-        match outcome {
-            Ok((candidates, error)) => {
-                crate::logging::warn_throttled!(
-                    upstream,
-                    error = %error,
-                    "DNS upstream bootstrap refresh failed; serving stale cached addresses"
-                );
-                Ok(candidates)
-            }
-            Err(shared) => Err(anyhow::Error::new(shared)),
-        }
-    }
-}
-
-impl Drop for ResolveGuard<'_> {
-    fn drop(&mut self) {
-        let Some(flight) = self.flight.take() else {
-            return;
-        };
-        {
-            let mut state = self.cache.state.lock();
-            Self::clear_in_flight(&mut state, &flight);
-        }
-        flight.send_replace(Some(FlightOutcome::Cancelled));
-    }
-}
-
-/// Per-generation domain-upstream address cache with pure inline singleflight.
 #[derive(Default)]
-pub(super) struct UpstreamAddrCache {
-    state: Mutex<CacheState>,
+pub(super) struct AddrCache {
+    epoch: AtomicU64,
+    root: parking_lot::Mutex<Root>,
 }
 
-impl UpstreamAddrCache {
-    pub(super) fn try_hit(&self, now: Instant) -> Option<ResolvedCandidates> {
-        self.state.lock().try_hit(now)
+#[derive(Default)]
+struct Root {
+    epoch: u64,
+    slots: HashMap<String, Slot>,
+}
+
+enum Slot {
+    Ready(Arc<Answer>),
+    Loading(broadcast::WeakSender<Delivery>),
+}
+
+type Delivery = Result<Arc<Answer>, SharedError>;
+
+#[derive(Debug)]
+pub(super) struct Answer {
+    pub(super) ips: Vec<IpAddr>,
+    expires: Option<Instant>,
+}
+
+impl Answer {
+    fn new(Records { mut ips, min_ttl }: Records) -> Self {
+        // Records are distinct and preferred-family first. Reserve a secondary seat.
+        if ips.len() > 8 {
+            if let Some(&other) = ips.iter().find(|ip| ip.is_ipv4() != ips[0].is_ipv4())
+                && !ips[..8].contains(&other)
+            {
+                ips[7] = other;
+            }
+            ips.truncate(8);
+        }
+        let expires =
+            min_ttl.map(|ttl| Instant::now() + Duration::from_secs(ttl.clamp(5, 300).into()));
+        Self { ips, expires }
     }
 
-    pub(super) fn record_preferred(&self, address: SocketAddr) {
-        let mut state = self.state.lock();
-        let slot = &mut state.preferred[usize::from(address.is_ipv6())];
-        if *slot == Some(address) {
+    fn fresh(&self) -> bool {
+        self.expires.is_some_and(|until| Instant::now() < until)
+    }
+}
+
+enum Role<'a> {
+    Hit(Arc<Answer>),
+    Join(broadcast::Receiver<Delivery>),
+    Lead(Leader<'a>),
+}
+
+struct Leader<'a> {
+    cache: &'a AddrCache,
+    epoch: u64,
+    key: &'a str,
+    tx: broadcast::Sender<Delivery>,
+    delivery: Option<Delivery>,
+}
+
+impl Drop for Leader<'_> {
+    fn drop(&mut self) {
+        let mut root = self.cache.root.lock();
+        if root.epoch != self.epoch || self.cache.epoch() != self.epoch {
             return;
         }
-        *slot = Some(address);
-        let preferred = state.preferred;
-        if let Some(cached) = state.cached.as_mut() {
-            let mut reordered = cached.addresses.to_vec();
-            promote_preferred(&mut reordered, preferred);
-            cached.addresses = Arc::from(reordered);
-        }
-    }
-
-    pub(super) fn mark_dirty_on_all_failed(&self, observed_generation: Option<u64>, now: Instant) {
-        let Some(observed_generation) = observed_generation else {
+        let Some(Slot::Loading(id)) = root.slots.get(self.key) else {
             return;
         };
-        let mut state = self.state.lock();
-        if state
-            .last_forced_invalidate
-            .is_some_and(|last| now.saturating_duration_since(last) < FORCED_INVALIDATE_COOLDOWN)
+        if !id.upgrade().is_some_and(|tx| tx.same_channel(&self.tx)) {
+            return;
+        }
+        if let Some(Ok(answer)) = &self.delivery
+            && answer.fresh()
         {
-            return;
+            root.slots
+                .insert(self.key.to_owned(), Slot::Ready(answer.clone()));
+        } else {
+            root.slots.remove(self.key);
         }
-        let Some(cached) = state.cached.as_mut() else {
-            return;
-        };
-        if cached.generation != observed_generation {
-            return;
+        drop(root);
+        // Dropping the only sender without a delivery reopens election.
+        if let Some(result) = self.delivery.take() {
+            let _ = self.tx.send(result);
         }
-        cached.refresh_after = now;
-        cached.retry_after = None;
-        state.last_forced_invalidate = Some(now);
+    }
+}
+
+impl AddrCache {
+    pub(super) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
     }
 
-    pub(super) fn invalidate(&self, now: Instant) -> u64 {
-        let mut state = self.state.lock();
-        state.invalidation_epoch = state.invalidation_epoch.wrapping_add(1);
-        state.last_forced_invalidate = None;
-        if let Some(cached) = state.cached.as_mut() {
-            cached.refresh_after = now;
-            cached.retry_after = None;
+    pub(super) fn check(&self, epoch: u64) -> Result<(), ExchangeError> {
+        if epoch != self.epoch() {
+            return Err(failure(network_changed()));
         }
-        state.invalidation_epoch
+        Ok(())
     }
 
-    pub(super) async fn resolve_or_wait<F, Fut, W>(
+    pub(super) fn live(&self, epoch: u64, key: &str, answer: &Arc<Answer>) -> bool {
+        let root = self.root.lock();
+        root.epoch == epoch
+            && self.epoch() == epoch
+            && answer.fresh()
+            && matches!(root.slots.get(key), Some(Slot::Ready(a)) if Arc::ptr_eq(a, answer))
+    }
+
+    fn elect<'a>(&'a self, epoch: u64, key: &'a str) -> Result<Role<'a>, ExchangeError> {
+        // Declared first so the retired table is dropped after the lock.
+        let _retired;
+        let mut root = self.root.lock();
+        self.check(epoch)?;
+        if root.epoch != epoch {
+            _retired = std::mem::take(&mut *root);
+            root.epoch = epoch;
+        }
+        let slots = &mut root.slots;
+        match slots.get(key) {
+            Some(Slot::Ready(a)) if a.fresh() => return Ok(Role::Hit(a.clone())),
+            Some(Slot::Loading(id)) => {
+                let tx = id
+                    .upgrade()
+                    .expect("current leader removes its slot before drop");
+                if tx.receiver_count() >= 256 {
+                    return Err(ExchangeError::Overloaded);
+                }
+                return Ok(Role::Join(tx.subscribe()));
+            }
+            Some(_) => {
+                slots.remove(key);
+            }
+            None => {}
+        }
+        if slots.len() >= 128 {
+            let victim = slots
+                .iter()
+                .filter_map(|(key, slot)| match slot {
+                    Slot::Ready(answer) => Some((answer.expires, key)),
+                    Slot::Loading(_) => None,
+                })
+                .min()
+                .ok_or(ExchangeError::Overloaded)?
+                .1
+                .clone();
+            slots.remove(&victim);
+        }
+        // Channel identity is the flight ID. Only the leader retains it strongly.
+        let (tx, _) = broadcast::channel(1);
+        slots.insert(key.to_owned(), Slot::Loading(tx.downgrade()));
+        Ok(Role::Lead(Leader {
+            cache: self,
+            epoch,
+            key,
+            tx,
+            delivery: None,
+        }))
+    }
+}
+
+impl UpstreamPool {
+    pub(crate) fn invalidate(&self) {
+        self.addr_cache.epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) async fn resolve_host(
         &self,
-        upstream: &str,
-        host: &str,
+        entry: &UpstreamEntry,
+        epoch: u64,
+        attempts: &ExchangeBudget,
         deadline: Instant,
-        is_open: impl Fn() -> bool,
-        mut resolve: F,
-    ) -> (anyhow::Result<ResolvedCandidates>, Option<W>)
-    where
-        F: FnMut(Instant) -> Fut,
-        Fut: Future<Output = (anyhow::Result<ResolvedEndpointAddrs>, Option<W>)>,
-    {
+    ) -> Result<(Arc<Answer>, Option<LookupSelection>), ExchangeError> {
+        let cache = &self.addr_cache;
         loop {
-            let action = {
-                let now = Instant::now();
-                let mut state = self.state.lock();
-                if !is_open() {
-                    return (Err(super::pool_closed_error().into()), None);
-                }
-                if let Some(hit) = state.try_hit(now) {
-                    return (Ok(hit), None);
-                }
-                if let Some(flight) = state.in_flight.as_ref() {
-                    FlightAction::Wait(flight.subscribe())
-                } else {
-                    if now >= deadline {
-                        return (
-                            Err(anyhow::anyhow!("bootstrap resolve '{host}' timed out")),
-                            None,
-                        );
+            cache.check(epoch)?;
+            if Instant::now() >= deadline {
+                return Err(ExchangeError::Timeout);
+            }
+            let role = cache.elect(epoch, &entry.host_key)?;
+            cache.check(epoch)?;
+            let (delivery, witness) = match role {
+                Role::Hit(answer) => return Ok((answer, None)),
+                Role::Join(mut rx) => {
+                    let result = timeout_at(deadline, rx.recv()).await;
+                    cache.check(epoch)?;
+                    if Instant::now() >= deadline {
+                        return Err(ExchangeError::Timeout);
                     }
-                    let (tx, _rx) = watch::channel(None);
-                    let flight = Arc::new(tx);
-                    state.in_flight = Some(Arc::clone(&flight));
-                    FlightAction::Lead {
-                        flight,
-                        invalidation_epoch: state.invalidation_epoch,
+                    let Ok(answer) = result.map_err(|_| ExchangeError::Timeout)? else {
+                        continue;
+                    };
+                    if let Ok(answer) = &answer
+                        && answer.expires.is_some()
+                        && !answer.fresh()
+                    {
+                        continue;
                     }
+                    (answer, None)
+                }
+                Role::Lead(mut leader) => {
+                    // The inner future (including both socket credits) drops before Leader.
+                    let lookup =
+                        entry
+                            .endpoint
+                            .records(&self.socket_budget, deadline, Some(attempts));
+                    let (result, witness) = crate::observe::flows::dns::scope_purpose(
+                        "proxy_server",
+                        std::pin::pin!(observe_resolution(lookup)),
+                    )
+                    .await;
+                    cache.check(epoch)?;
+                    let result = match result {
+                        Ok(records) => Ok(Arc::new(Answer::new(records))),
+                        Err(e) if e.is::<ExchangeError>() => return Err(e.downcast().unwrap()),
+                        Err(e) => Err(SharedError::fanout(e)),
+                    };
+                    leader.delivery = Some(result.clone());
+                    (result, witness)
                 }
             };
-
-            match action {
-                FlightAction::Lead {
-                    flight,
-                    invalidation_epoch,
-                } => {
-                    // Declare guard before awaiting `resolve` so cancellation drops
-                    // the bootstrap future (and its socket credits) before
-                    // ResolveGuard wakes surviving waiters.
-                    let guard = ResolveGuard::new(self, flight, invalidation_epoch);
-                    let (result, witness) = resolve(deadline).await;
-                    let now = Instant::now();
-                    return match result {
-                        Ok(resolved) => (
-                            Ok(guard.publish(resolved.addresses, resolved.min_ttl, now)),
-                            witness,
-                        ),
-                        Err(error) => (guard.fail(upstream, error, now), None),
-                    };
-                }
-                FlightAction::Wait(mut rx) => {
-                    let outcome = match tokio::time::timeout_at(
-                        deadline,
-                        rx.wait_for(|outcome| outcome.is_some()),
-                    )
-                    .await
-                    {
-                        Ok(Ok(outcome)) => outcome
-                            .as_ref()
-                            .expect("wait_for matched Some outcome")
-                            .clone(),
-                        Ok(Err(_)) => FlightOutcome::Cancelled,
-                        Err(_) => {
-                            return (
-                                Err(anyhow::anyhow!(
-                                    "bootstrap resolve '{host}' timed out waiting for in-flight lookup"
-                                )),
-                                None,
-                            );
-                        }
-                    };
-                    match outcome {
-                        FlightOutcome::Resolved(candidates) => return (Ok(candidates), None),
-                        FlightOutcome::Failed(shared) => {
-                            return (Err(anyhow::Error::new(shared)), None);
-                        }
-                        FlightOutcome::Cancelled => continue,
-                    }
-                }
-            }
+            cache.check(epoch)?;
+            return Ok((delivery.map_err(|e| failure(e.into()))?, witness));
         }
     }
+}
 
-    #[cfg(test)]
-    pub(super) fn is_in_flight(&self) -> bool {
-        self.state.lock().in_flight.is_some()
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    #[cfg(test)]
-    pub(super) fn cache_timestamps(
-        &self,
-    ) -> Option<(Instant, Instant, Option<Instant>, Option<Instant>)> {
-        let state = self.state.lock();
-        let cached = state.cached.as_ref()?;
-        Some((
-            cached.refresh_after,
-            cached.stale_until,
-            cached.retry_after,
-            state.last_forced_invalidate,
-        ))
-    }
-
-    #[cfg(test)]
-    pub(super) fn expire_for_test(&self, now: Instant, retry_after: Option<Instant>) {
-        let mut state = self.state.lock();
-        if let Some(cached) = state.cached.as_mut() {
-            cached.refresh_after = now;
-            cached.retry_after = retry_after;
+    #[tokio::test(start_paused = true)]
+    async fn bounded_slots_family_reserve_and_ttl_edges() {
+        let cache = AddrCache::default();
+        let elect = |key| cache.elect(0, key);
+        let keys: Vec<_> = (0..128).map(|i| i.to_string()).collect();
+        let mut flights: Vec<_> = keys.iter().map(|k| elect(k).unwrap()).collect();
+        assert!(matches!(elect("overflow"), Err(ExchangeError::Overloaded)));
+        let joins: Vec<_> = (0..256).map(|_| elect("0").unwrap()).collect();
+        assert!(matches!(elect("0"), Err(ExchangeError::Overloaded)));
+        drop(joins);
+        drop(flights.pop());
+        let mut ips: Vec<_> = (0..10).map(|i| IpAddr::from([127, 0, 0, i])).collect();
+        ips.push(IpAddr::from([1; 16]));
+        for (ttl, seconds) in [(0, 5), (4, 5), (5, 5), (300, 300), (301, 300)] {
+            let Role::Lead(mut lead) = elect("ttl").unwrap() else {
+                panic!()
+            };
+            let answer = Arc::new(Answer::new(Records {
+                ips: ips.clone(),
+                min_ttl: Some(ttl),
+            }));
+            assert_eq!(answer.ips.len(), 8);
+            assert!(answer.ips[7].is_ipv6());
+            lead.delivery = Some(Ok(answer));
+            drop(lead);
+            tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+            assert!(matches!(elect("ttl"), Ok(Role::Hit(_))));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(matches!(elect("ttl"), Ok(Role::Lead(_))));
         }
     }
 }

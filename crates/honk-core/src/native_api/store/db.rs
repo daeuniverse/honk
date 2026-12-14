@@ -31,7 +31,7 @@ pub(crate) const MAX_REVISIONS: usize = 50;
 const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NAME_BYTES: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum StoreError {
     #[error("configuration database is unavailable")]
     Unavailable,
@@ -45,6 +45,8 @@ pub(crate) enum StoreError {
     NotEmpty,
     #[error("configuration revision is invalid")]
     Invalid,
+    #[error("configuration revision is invalid: {0}")]
+    InvalidConfig(#[source] DetailedConfigError),
     #[error("configuration revision declares a listener secret")]
     SecretSource,
     #[error("configuration revision contains a listener secret")]
@@ -89,6 +91,7 @@ impl Origin {
 pub(crate) struct RevisionInfo {
     pub(crate) number: i64,
     pub(crate) parent: Option<i64>,
+    pub(crate) name: Option<String>,
     pub(crate) created_at: i64,
     pub(crate) principal: String,
     pub(crate) origin: String,
@@ -96,6 +99,29 @@ pub(crate) struct RevisionInfo {
     pub(crate) bytes: i64,
     /// `(name, sha256)` in loader preorder.
     pub(crate) sources: Vec<(String, String)>,
+}
+
+const REVISION_ROWS: &str =
+    "SELECT number,parent,name,created_at,principal,origin,content_sha256,bytes,sources
+    FROM revision WHERE number BETWEEN ?1 AND ?2 ORDER BY number DESC";
+
+impl RevisionInfo {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Self, String)> {
+        Ok((
+            Self {
+                number: row.get(0)?,
+                parent: row.get(1)?,
+                name: row.get(2)?,
+                created_at: row.get(3)?,
+                principal: row.get(4)?,
+                origin: row.get(5)?,
+                content_sha256: row.get(6)?,
+                bytes: row.get(7)?,
+                sources: Vec::new(),
+            },
+            row.get(8)?,
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -122,11 +148,11 @@ pub(crate) struct Pending {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredSource {
-    name: String,
-    parent: Option<usize>,
-    content: String,
-    sha256: String,
+pub(crate) struct StoredSource {
+    pub(crate) name: String,
+    pub(crate) parent: Option<usize>,
+    pub(crate) content: String,
+    pub(crate) sha256: String,
 }
 
 struct Revision {
@@ -155,16 +181,67 @@ impl DbStore {
     /// Opens or creates the db. `entry` names the main source when the db is still
     /// empty; otherwise the active revision's own entry wins.
     pub(crate) fn open(state: Arc<StateDb>, entry: &Path) -> Result<Self, StoreError> {
+        Self::open_for(state, entry, super::super::AdmissionProfile::Daemon)
+    }
+
+    pub(crate) fn open_for(
+        state: Arc<StateDb>,
+        entry: &Path,
+        profile: super::super::AdmissionProfile,
+    ) -> Result<Self, StoreError> {
         let import_entry = lexical(entry)?;
         let (root_entry, head, secrets) = {
             let connection = state.strict();
-            let root_entry = match active_revision(&connection)? {
+            let active = match active_revision(&connection) {
+                Ok(revision) => revision,
+                Err(StoreError::Corrupt) if profile.in_process() => None,
+                Err(e) => return Err(e),
+            };
+            let active = if active.is_none() && profile.in_process() {
+                let mut stmt = connection
+                    .prepare("SELECT number FROM revision ORDER BY number DESC")
+                    .map_err(sql)?;
+                let mut valid = None;
+                for number in stmt.query_map([], |r| r.get::<_, i64>(0)).map_err(sql)? {
+                    let n = number.map_err(sql)?;
+                    match revision(&connection, n) {
+                        Ok(Some((root, r))) => {
+                            valid = Some((n, root, r));
+                            break;
+                        }
+                        Err(StoreError::Corrupt) => continue,
+                        Err(e) => return Err(e),
+                        Ok(None) => return Err(StoreError::Corrupt),
+                    }
+                }
+                valid
+            } else {
+                active
+            };
+            let root_entry = match active {
                 Some((_, root, revision)) => root.join(&revision.sources[0].name),
                 None => import_entry.clone(),
             };
             (
                 root_entry,
-                head_and_parent(&connection)?,
+                if profile.in_process() {
+                    head(&connection)?
+                        .map(|n| -> Result<_, StoreError> {
+                            let parent = connection
+                                .query_row(
+                                    "SELECT parent FROM revision WHERE number=?1",
+                                    [n],
+                                    |r| r.get::<_, Option<i64>>(0),
+                                )
+                                .optional()
+                                .map_err(sql)?
+                                .flatten();
+                            Ok((n, parent))
+                        })
+                        .transpose()?
+                } else {
+                    head_and_parent(&connection)?
+                },
                 listener_secrets(&connection)?,
             )
         };
@@ -239,47 +316,66 @@ impl DbStore {
 
     /// The durable head and its revision list, newest first, from one read transaction.
     pub(crate) fn revisions(&self) -> Result<(Option<i64>, Vec<RevisionInfo>), StoreError> {
+        self.revision_rows(false)
+    }
+
+    pub(crate) fn revision_rows(
+        &self,
+        tolerate_corrupt_sources: bool,
+    ) -> Result<(Option<i64>, Vec<RevisionInfo>), StoreError> {
         let mut connection = self.state.strict();
         let transaction = connection.transaction().map_err(sql)?;
         let active = head(&transaction)?;
-        let mut statement = transaction
-            .prepare(
-                "SELECT number, parent, created_at, principal, origin, content_sha256, bytes, sources
-                 FROM revision ORDER BY number DESC",
-            )
-            .map_err(sql)?;
+        let mut statement = transaction.prepare_cached(REVISION_ROWS).map_err(sql)?;
         let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    RevisionInfo {
-                        number: row.get(0)?,
-                        parent: row.get(1)?,
-                        created_at: row.get(2)?,
-                        principal: row.get(3)?,
-                        origin: row.get(4)?,
-                        content_sha256: row.get(5)?,
-                        bytes: row.get(6)?,
-                        sources: Vec::new(),
-                    },
-                    row.get::<_, String>(7)?,
-                ))
-            })
+            .query_map([i64::MIN, i64::MAX], RevisionInfo::read)
             .map_err(sql)?;
-        let mut revisions = Vec::new();
-        for row in rows {
-            let (mut info, sources) = row.map_err(sql)?;
-            if digest(sources.as_bytes()) != info.content_sha256 {
-                return Err(StoreError::Corrupt);
-            }
-            let sources: Vec<StoredSource> =
-                serde_json::from_str(&sources).map_err(|_| StoreError::Corrupt)?;
-            info.sources = sources
-                .into_iter()
-                .map(|source| (source.name, source.sha256))
-                .collect();
-            revisions.push(info);
-        }
+        let revisions = rows
+            .map(|row| {
+                let (mut info, sources) = row.map_err(sql)?;
+                let sources = match checked_sources(&sources, &info.content_sha256, info.bytes) {
+                    Err(StoreError::Corrupt) if tolerate_corrupt_sources => return Ok(info),
+                    result => result?,
+                };
+                info.sources = sources
+                    .into_iter()
+                    .map(|source| (source.name, source.sha256))
+                    .collect();
+                Ok(info)
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
         Ok((active, revisions))
+    }
+
+    pub(crate) fn revision_detail(
+        &self,
+        number: i64,
+    ) -> Result<Option<(RevisionInfo, Vec<StoredSource>)>, StoreError> {
+        revision_detail(&self.state.strict(), number)
+    }
+
+    pub(crate) fn rename_revision(
+        &self,
+        number: i64,
+        name: Option<&str>,
+    ) -> Result<Option<RevisionInfo>, StoreError> {
+        let mut connection = self.state.strict();
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        if tx
+            .execute(
+                "UPDATE revision SET name = ?1 WHERE number = ?2",
+                params![name, number],
+            )
+            .map_err(sql)?
+            == 0
+        {
+            return Ok(None);
+        }
+        let (info, _) = revision_detail(&tx, number)?.ok_or(StoreError::Corrupt)?;
+        tx.commit().map_err(sql)?;
+        Ok(Some(info))
     }
 
     /// Loads revision `number` as the loader sees it, secrets re-applied.
@@ -305,7 +401,27 @@ impl DbStore {
             .collect();
         self.load_sources(&sources, &secrets, diagnostics)
             .map(Some)
-            .map_err(|_| StoreError::Invalid)
+            .map_err(StoreError::InvalidConfig)
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) fn restore_head(
+        &self,
+        expected: Option<i64>,
+        selected: i64,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.state.strict();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql)?;
+        if head(&tx)? != expected || revision(&tx, selected)?.is_none() {
+            return Err(StoreError::Invalid);
+        }
+        tx.execute("INSERT INTO head(id,active) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET active=excluded.active",[selected]).map_err(sql)?;
+        let restored = head_and_parent(&tx)?;
+        tx.commit().map_err(sql)?;
+        *self.head.lock() = restored;
+        Ok(())
     }
 
     /// A candidate that did not come from editing one pinned source.
@@ -614,23 +730,28 @@ impl DbStore {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if json_len(&stored) > MAX_RETAINED_BYTES {
-            return Err(StoreError::TooLarge);
-        }
+        crate::api::encoded_len(&stored, MAX_RETAINED_BYTES).map_err(|_| StoreError::TooLarge)?;
         Ok(stored)
     }
 }
 
-/// The active revision as one runnable document, read without writing the db
-/// whether or not a daemon holds it open.
-pub(crate) fn export(data_dir: &Path, with_secrets: bool) -> Result<String, StoreError> {
-    let (_directory, mut connection) = crate::state::open_read_only(data_dir)?;
-    let (root, revision, secrets) = {
-        let transaction = connection.transaction().map_err(sql)?;
-        let (_, root, revision) = active_revision(&transaction)?.ok_or(StoreError::Invalid)?;
-        let secrets = listener_secrets(&transaction)?;
-        transaction.commit().map_err(sql)?;
-        (root, revision, secrets)
+fn read_raw_active(
+    data_dir: &Path,
+) -> Result<Option<(PathBuf, Revision, StoredSecrets)>, StoreError> {
+    let (_directory, mut connection) = crate::state::reader::open_read_only(data_dir)?;
+    let transaction = connection.transaction().map_err(sql)?;
+    let Some((_, root, revision)) = active_revision(&transaction)? else {
+        return Ok(None);
+    };
+    let secrets = listener_secrets(&transaction)?;
+    transaction.commit().map_err(sql)?;
+    Ok(Some((root, revision, secrets)))
+}
+
+/// Check the active configuration before claiming write ownership. Only an empty head imports `-c`.
+pub(super) fn read_active(data_dir: &Path) -> Result<Option<LoadedConfig>, StoreError> {
+    let Some((root, revision, _)) = read_raw_active(data_dir)? else {
+        return Ok(None);
     };
     let entry = root.join(&revision.sources[0].name);
     let sources = revision
@@ -638,14 +759,36 @@ pub(crate) fn export(data_dir: &Path, with_secrets: bool) -> Result<String, Stor
         .into_iter()
         .map(|source| (root.join(source.name), Arc::from(source.content)))
         .collect();
-    let loaded = Config::from_dae_sources_in_memory(
-        &entry,
-        &sources,
-        SourceLimits::DEFAULT,
-        &mut Vec::new(),
-    )
-    .map_err(|_| StoreError::Corrupt)?;
-    let text = inline_sources(&loaded.sources).map_err(|_| StoreError::Corrupt)?;
+    Config::from_dae_sources_in_memory(&entry, &sources, SourceLimits::DEFAULT, &mut Vec::new())
+        .map(Some)
+        .map_err(StoreError::InvalidConfig)
+}
+
+/// Export the stored preorder even when the current schema no longer admits the configuration.
+pub(crate) fn export(data_dir: &Path, with_secrets: bool) -> Result<String, StoreError> {
+    let (root, revision, secrets) = read_raw_active(data_dir)?.ok_or(StoreError::Invalid)?;
+    let labels = DiagnosticSources::new(Some(root.join(&revision.sources[0].name)));
+    let loaded_at = SystemTime::now();
+    let sources: Vec<_> = revision
+        .sources
+        .into_iter()
+        .map(|stored| {
+            let path = root.join(stored.name);
+            let source = match stored.parent {
+                None => labels.root(),
+                Some(parent) => labels.add(Some(path.clone()), Some(parent)),
+            };
+            SourceSnapshot {
+                path,
+                content: stored.content.into(),
+                parent: stored.parent,
+                source,
+                contains_api_secret: false,
+                loaded_at,
+            }
+        })
+        .collect();
+    let text = inline_sources(&sources).map_err(|_| StoreError::Corrupt)?;
     if with_secrets {
         restore_listener_secrets(&text, &secrets.native_api, &secrets.clash_api)
             .map_err(|_| StoreError::Corrupt)
@@ -726,6 +869,25 @@ fn active_revision(
     Ok(Some((number, root, revision)))
 }
 
+fn revision_detail(
+    connection: &Connection,
+    number: i64,
+) -> Result<Option<(RevisionInfo, Vec<StoredSource>)>, StoreError> {
+    connection
+        .query_row(REVISION_ROWS, [number, number], RevisionInfo::read)
+        .optional()
+        .map_err(sql)?
+        .map(|(mut info, text)| {
+            let files = checked_sources(&text, &info.content_sha256, info.bytes)?;
+            info.sources = files
+                .iter()
+                .map(|file| (file.name.clone(), file.sha256.clone()))
+                .collect();
+            Ok((info, files))
+        })
+        .transpose()
+}
+
 fn revision(
     connection: &Connection,
     number: i64,
@@ -743,14 +905,24 @@ fn revision(
         return Ok(None);
     };
     let root = lexical(Path::new(&root)).map_err(|_| StoreError::Corrupt)?;
+    let sources = checked_sources(&sources, &content_sha256, bytes)?;
+    Ok(Some((root, Revision { sources })))
+}
+
+fn checked_sources(
+    sources: &str,
+    content_sha256: &str,
+    bytes: i64,
+) -> Result<Vec<StoredSource>, StoreError> {
     if digest(sources.as_bytes()) != content_sha256 {
         return Err(StoreError::Corrupt);
     }
     let sources: Vec<StoredSource> =
-        serde_json::from_str(&sources).map_err(|_| StoreError::Corrupt)?;
+        serde_json::from_str(sources).map_err(|_| StoreError::Corrupt)?;
     let total: usize = sources.iter().map(|source| source.content.len()).sum();
     if sources.is_empty()
         || sources.len() > MAX_SOURCES
+        || total > MAX_SOURCE_BYTES
         || i64::try_from(total).ok() != Some(bytes)
         || sources.iter().enumerate().any(|(index, source)| {
             valid_name(Path::new(&source.name)).is_err()
@@ -763,7 +935,7 @@ fn revision(
     {
         return Err(StoreError::Corrupt);
     }
-    Ok(Some((root, Revision { sources })))
+    Ok(sources)
 }
 
 fn listener_secrets(connection: &Connection) -> Result<StoredSecrets, StoreError> {
@@ -837,25 +1009,6 @@ fn prune(connection: &Connection, active: i64) -> rusqlite::Result<()> {
         }
     }
     Ok(())
-}
-
-/// The length `insert` will store, without building the text.
-fn json_len(sources: &[StoredSource]) -> usize {
-    struct Count(usize);
-    impl std::io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len());
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    match serde_json::to_writer(&mut count, sources) {
-        Ok(()) => count.0,
-        Err(_) => usize::MAX,
-    }
 }
 
 fn valid_name(name: &Path) -> Result<(), StoreError> {

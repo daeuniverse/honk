@@ -29,13 +29,11 @@ impl LeafWalk {
     };
 }
 
-#[cfg(feature = "flow-observation")]
 pub struct GroupSelection<'a> {
     pub member: GroupMember<'a>,
     pub leaf: Option<&'a Node>,
 }
 
-#[cfg(feature = "flow-observation")]
 impl GroupManager {
     /// Apply the same last-definition and cycle rules as the runtime graph.
     pub fn effective_groups(groups: &[Group]) -> HashMap<String, Group> {
@@ -177,7 +175,7 @@ impl GroupManager {
                 let candidate = self.pick_candidate_for_target(
                     group,
                     &context,
-                    &mut Vec::new(),
+                    (&mut Vec::new(), None),
                     depth,
                     SelectionEffects::Peek,
                     score::selection::ScoreSelectionRules::default(),
@@ -227,14 +225,14 @@ impl GroupManager {
         effects: SelectionEffects,
     ) -> Option<&'a Node> {
         self.pick_candidate_for_entry(
-            &entry.group,
+            (&entry.group, &entry.group.name),
             Some(&entry.idle_activity),
             &ScoreSelectionContext::aggregate(
                 SelectionNetwork::from_probe_domain(domain),
                 domain,
                 ipver,
             ),
-            visited,
+            (visited, None),
             depth,
             effects,
             score::selection::ScoreSelectionRules {
@@ -266,7 +264,7 @@ impl GroupManager {
                 domain,
                 ipver,
             ),
-            visited,
+            (visited, None),
             depth,
             effects,
             score::selection::ScoreSelectionRules {
@@ -298,7 +296,7 @@ impl GroupManager {
                 domain,
                 ipver,
             ),
-            visited,
+            (visited, None),
             depth,
             effects,
             score::selection::ScoreSelectionRules::default(),
@@ -769,7 +767,7 @@ impl GroupManager {
     }
 }
 
-#[cfg(all(test, feature = "flow-observation"))]
+#[cfg(test)]
 mod native_probe_tests {
     use super::*;
     use honk_config::node::OutboundConfig;
@@ -872,7 +870,11 @@ mod native_probe_tests {
             .collect();
         assert_eq!(leaves, [nodes[0].id, nodes[1].id, nodes[0].id]);
         for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-            alive.report_unavailable_forced(nodes[0].id, domain, IpVersion::V4);
+            alive.apply_signal(crate::alive::HealthSignal::ForceDown(
+                nodes[0].id,
+                domain,
+                IpVersion::V4,
+            ));
             assert_eq!(
                 manager
                     .probe_leaf(GroupMember::Node(&nodes[0]), domain, IpVersion::V4)
@@ -936,12 +938,12 @@ mod native_probe_tests {
                 .probe_leaf(member, ProbeDomain::DataUdp, IpVersion::V6)
                 .is_none()
         );
-        alive.record_probe_latency(
+        alive.apply_signal(crate::alive::HealthSignal::ProbeSuccess(
             nodes[1].id,
             ProbeDomain::DataUdp,
             IpVersion::V6,
             Duration::from_millis(10),
-        );
+        ));
         assert_eq!(
             manager
                 .probe_leaf(member, ProbeDomain::DataUdp, IpVersion::V6)
@@ -959,7 +961,11 @@ mod native_probe_tests {
             None
         );
         for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-            alive.report_unavailable_forced(nodes[1].id, domain, IpVersion::V4);
+            alive.apply_signal(crate::alive::HealthSignal::ForceDown(
+                nodes[1].id,
+                domain,
+                IpVersion::V4,
+            ));
         }
         assert_eq!(
             manager
@@ -968,7 +974,11 @@ mod native_probe_tests {
             Some(nodes[0].id)
         );
         for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-            alive.report_unavailable_forced(nodes[0].id, domain, IpVersion::V4);
+            alive.apply_signal(crate::alive::HealthSignal::ForceDown(
+                nodes[0].id,
+                domain,
+                IpVersion::V4,
+            ));
         }
         assert!(
             manager

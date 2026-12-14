@@ -210,10 +210,9 @@ async fn dial_over_relays_through_the_carrier() {
     assert_eq!(server.await.unwrap(), EXAMPLE_COM_80);
 }
 
-#[cfg(feature = "flow-observation")]
 mod request_observation {
     use super::*;
-    use crate::proxy::request_observation_support::{DeferringCarrier, milestones, observed};
+    use crate::proxy::request_observation_support::{milestones, observed};
     use crate::runtime::flow_observation::{FlowEvent, Milestone};
 
     #[tokio::test]
@@ -251,10 +250,9 @@ mod request_observation {
     }
 
     #[tokio::test]
-    async fn request_sent_waits_for_a_deferring_carrier() {
+    async fn tunneled_handshake_reports_local_request_and_positive_reply() {
         let (client, server) = tokio::io::duplex(4096);
         let server = tokio::spawn(serve_test_socks5(server));
-        let (carrier, request) = DeferringCarrier::new(client);
         let mut node = Node {
             name: "socks5-observed-tunnel".into(),
             address: "198.51.100.1:1080".into(),
@@ -269,7 +267,7 @@ mod request_observation {
         let _stream = observer
             .scope(Socks5Handler::new().dial_over(
                 runtime,
-                Box::new(carrier),
+                Box::new(client),
                 "93.184.216.34:80".parse().unwrap(),
                 None,
                 TunnelDialOptions::new(std::time::Duration::from_secs(3)),
@@ -277,13 +275,7 @@ mod request_observation {
             .await
             .unwrap();
         server.await.unwrap();
-        assert_eq!(
-            milestones(&events.lock(), Milestone::TargetRequestSent),
-            0,
-            "published before delivery"
-        );
-        let (request, _) = request.lock().take().unwrap();
-        request.confirm();
+        assert_eq!(milestones(&events.lock(), Milestone::TargetConfirmed), 1);
         assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
     }
 }

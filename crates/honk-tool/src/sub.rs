@@ -532,7 +532,7 @@ async fn probe_urltest(
         Ok(guard) => guard,
         Err(_) => return Some(Err(ProbeFailureKind::Admission)),
     };
-    let measured = urltest_node(&guard.runtime(), entry.tcp.as_ref(), url, timeout).await;
+    let measured = urltest_node(&guard.runtime(), entry, url, timeout).await;
     if let Err(error) = guard.close().await {
         eprintln!("probe runtime cleanup failed: {error}");
     }
@@ -558,7 +558,7 @@ impl ProbeOutcome {
     fn timed_out(registry: &ProxyRegistry, node: &Node, targets: &ProbeTargets) -> Self {
         let packet_available = registry
             .find(node.protocol())
-            .and_then(|entry| entry.packet.as_ref())
+            .filter(|entry| entry.has_packet())
             .is_some()
             && honk_outbound::descriptor::carries_udp(honk_outbound::descriptor::UdpPath::Own(
                 node,
@@ -639,14 +639,9 @@ async fn probe_family(
         Ok(guard) => guard,
         Err(_) => return Some(Err(ProbeFailureKind::Admission)),
     };
-    let measured = honk_outbound::urltest::urltest_node_addr(
-        &guard.runtime(),
-        entry.tcp.as_ref(),
-        &url,
-        addr,
-        timeout,
-    )
-    .await;
+    let measured =
+        honk_outbound::urltest::urltest_node_addr(&guard.runtime(), entry, &url, addr, timeout)
+            .await;
     if let Err(error) = guard.close().await {
         eprintln!("probe runtime cleanup failed: {error}");
     }

@@ -123,6 +123,17 @@ impl<'a> Source<'a> {
         (line, offset - self.line_starts[line - 1] + 1)
     }
 
+    pub(super) fn locate(&self, diagnostic: &mut DetailedDiagnostic, span: Span) {
+        if self.text().as_bytes().get(span.start..span.end).is_none() {
+            return;
+        }
+        let (line, column) = self.location(span.start);
+        diagnostic.line = Some(line);
+        diagnostic.byte_column = Some(column);
+        diagnostic.span = Some(span.start..span.end);
+        diagnostic.span_end = Some(self.location(span.end));
+    }
+
     pub fn diagnostic(
         &self,
         span: Span,
@@ -137,10 +148,7 @@ impl<'a> Source<'a> {
             SafeValue::Redacted,
             message,
         );
-        let (line, column) = self.location(span.start);
-        diagnostic.span = Some(span.start..span.end);
-        diagnostic.line = Some(line);
-        diagnostic.byte_column = Some(column);
+        self.locate(&mut diagnostic, span);
         diagnostic.severity = severity;
         diagnostic
     }

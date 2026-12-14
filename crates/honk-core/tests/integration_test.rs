@@ -3,7 +3,6 @@
 use honk_config::{Config, node, routing};
 use honk_core::{
     control::ControlPlane,
-    dns::{self, DnsResolver},
     ebpf::mock::MockEbpfBackend,
     proxy::ProxyRegistry,
     routing::{ConnectionInfo, Router},
@@ -11,36 +10,6 @@ use honk_core::{
 };
 use std::sync::Arc;
 
-/// Build a minimal DnsForwarder for integration tests.
-fn test_dns_forwarder() -> Arc<dns::forwarder::DnsForwarder> {
-    let cache = Arc::new(tokio::sync::Mutex::new(dns::cache::DnsCache::new(100)));
-    let router = Arc::new(
-        dns::routing::DnsRouter::new(&honk_config::dns::DnsRouting {
-            rules: vec![],
-            fallback: "default".into(),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let upstream_pool = Arc::new(
-        dns::upstream_pool::UpstreamPool::new(
-            &[honk_config::dns::DnsUpstream {
-                name: "default".into(),
-                address: "8.8.8.8:53".into(),
-                protocol: honk_config::types::DnsProtocol::Udp,
-                tls_server_name: None,
-                outbound: None,
-            }],
-            router.clone(),
-        )
-        .unwrap(),
-    );
-    Arc::new(dns::forwarder::DnsForwarder::new(
-        upstream_pool as Arc<dyn dns::forwarder::DnsUpstreamPool>,
-        cache,
-        router,
-    ))
-}
 use honk_ebpf_common::OutboundIndex;
 #[test]
 fn test_router_empty_config() {
@@ -73,7 +42,7 @@ fn test_router_domain_suffix_routing() {
             outbound: routing::RoutingOutbound::Simple("us-proxy".into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         },
         routing::RoutingRule {
             name: "china-direct".into(),
@@ -84,7 +53,7 @@ fn test_router_domain_suffix_routing() {
             outbound: routing::RoutingOutbound::Simple("direct".into()),
             priority: 10,
             must: false,
-            mark: 0,
+            mark: None,
         },
     ];
 
@@ -148,7 +117,7 @@ fn test_router_ip_cidr_routing() {
         outbound: routing::RoutingOutbound::Simple("direct".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "proxy").unwrap();
@@ -329,14 +298,13 @@ async fn test_reload_rebuilds_group_manager_preserving_choices() {
         Box::new(MockEbpfBackend::new()),
         Router::new(&[], "direct").unwrap(),
         std::sync::Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
-        test_dns_forwarder(),
     )
     .unwrap();
 
     // Runtime selector choice made before the reload.
-    cp.group_manager()
-        .read()
+    cp.published()
+        .load()
+        .group_manager
         .set_selector_choice("proxy", "b", honk_outbound::group::SelectorNetworks::Both)
         .unwrap();
 
@@ -349,12 +317,12 @@ async fn test_reload_rebuilds_group_manager_preserving_choices() {
         groups: vec![selector("proxy", &[&a, &b]), selector("extra", &[&c]), ut],
         ..Default::default()
     };
-    *cp.config_handle().write().await = Arc::new(config_v2);
-    cp.reload_group_manager().await.unwrap();
+    cp.reload_group_manager(&cp.published().load().config, Arc::new(config_v2))
+        .await
+        .unwrap();
 
     {
-        let gm = cp.group_manager();
-        let gm = gm.read();
+        let gm = cp.published().load().group_manager.clone();
         // The old runtime choice migrated to the rebuilt manager.
         assert_eq!(
             gm.get_selector_choice("proxy", honk_outbound::group::SelectionNetwork::Tcp),
@@ -380,12 +348,12 @@ async fn test_reload_rebuilds_group_manager_preserving_choices() {
         groups: vec![selector("proxy", &[&a])],
         ..Default::default()
     };
-    *cp.config_handle().write().await = Arc::new(config_v3);
-    cp.reload_group_manager().await.unwrap();
+    cp.reload_group_manager(&cp.published().load().config, Arc::new(config_v3))
+        .await
+        .unwrap();
 
     {
-        let gm = cp.group_manager();
-        let gm = gm.read();
+        let gm = cp.published().load().group_manager.clone();
         assert_eq!(
             gm.get_selector_choice("proxy", honk_outbound::group::SelectionNetwork::Tcp),
             None
@@ -463,7 +431,7 @@ async fn test_merge_subscription_nodes_full_pipeline() {
         outbound: routing::RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
     let rules = config.routing.rules.clone();
 
@@ -472,8 +440,6 @@ async fn test_merge_subscription_nodes_full_pipeline() {
         Box::new(MockEbpfBackend::new()),
         Router::new(&rules, "direct").unwrap(),
         std::sync::Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
-        test_dns_forwarder(),
     )
     .unwrap();
     cp.set_mode_state(std::sync::Arc::new(parking_lot::RwLock::new(
@@ -495,8 +461,7 @@ async fn test_merge_subscription_nodes_full_pipeline() {
 
     // The merged config replaces only this subscription's nodes.
     {
-        let config = cp.config_handle();
-        let config = config.read().await;
+        let config = cp.published().load().config.clone();
         let names: Vec<&str> = config.nodes.iter().map(|n| n.name.as_str()).collect();
         assert_eq!(names, vec!["static", "other-sub", "sub-new-1", "sub-new-2"]);
         // Group membership was pruned of dangling UUIDs and re-resolved:
@@ -514,8 +479,7 @@ async fn test_merge_subscription_nodes_full_pipeline() {
     // The rebuilt group manager sees the new nodes and no longer selects
     // the replaced ones.
     {
-        let gm = cp.group_manager();
-        let gm = gm.read();
+        let gm = cp.published().load().group_manager.clone();
         let mut members = gm.node_names_in_group("proxy");
         members.sort();
         assert_eq!(
@@ -545,8 +509,7 @@ async fn test_merge_subscription_nodes_full_pipeline() {
     cp.merge_subscription_nodes(sub_id, vec![refresh1, refresh2], Vec::new())
         .await;
     {
-        let config = cp.config_handle();
-        let config = config.read().await;
+        let config = cp.published().load().config.clone();
         assert_eq!(config.nodes.len(), 4);
         assert_eq!(config.groups[0].nodes.len(), 4);
     }
@@ -578,7 +541,7 @@ fn test_routing_edge_cases() {
         outbound: routing::RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
     let router = Router::new(&rules, "direct").unwrap();
     assert_eq!(router.route(&conn), "direct"); // Should not match empty rule
@@ -763,4 +726,92 @@ fn test_mode_command_rejects_dae_without_rewriting() {
         "unexpected mode error: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[cfg(all(feature = "packet-ebpf", not(feature = "legacy-tc")))]
+#[tokio::test]
+async fn packet_only_daemon_returns_exit_one_before_side_effects() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = root.path().join("config.dae");
+    let data = root.path().join("unused-data");
+    let tc = "TC backend is unavailable in this packet-only build; select xdp or tun, or rebuild with --features ebpf";
+    let tun = "datapath {\n tun {\n name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n capture { 0.0.0.0/0 }\n }\n}";
+    let xdp = "datapath { xdp { lan: eth0 }\n}";
+    async fn refused(
+        entry: &std::path::Path,
+        data: &std::path::Path,
+        args: &[&str],
+        expected: &str,
+    ) {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_honk-core"));
+        command
+            .kill_on_drop(true)
+            .arg("-c")
+            .arg(entry)
+            .arg("--data-dir")
+            .arg(data)
+            .args(args);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+            .await
+            .expect("rejected configuration must exit")
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!data.exists(), "refusal created a runtime directory");
+    }
+    for source in [xdp, tun] {
+        let mut diagnostics = Vec::new();
+        let config = honk_config::parser::parse_dae_config_with_detailed_diagnostics(
+            source,
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert!(!config.global.nfqueue_enable);
+        assert_eq!(
+            diagnostics
+                .iter()
+                .filter(|d| d.code == "datapath-nfqueue-auto-disabled")
+                .count(),
+            1
+        );
+    }
+    for flag in ["-b", "--bpf-object"] {
+        refused(
+            &entry,
+            &data,
+            &[flag, "/unread-object"],
+            "--bpf-object requires legacy-tc support",
+        )
+        .await;
+    }
+    for (global, datapath, error) in [
+        ("lan_interface: lan0\n wan_interface: wan0", "", tc),
+        ("nfqueue_enable: false", "datapath { tc {} }", tc),
+        (
+            "nfqueue_enable: true",
+            tun,
+            "TUN requires global.nfqueue_enable: false",
+        ),
+        (
+            "nfqueue_enable: true",
+            xdp,
+            "XDP requires global.nfqueue_enable: false; NFQUEUE is not an XDP fallback",
+        ),
+    ] {
+        std::fs::write(
+            &entry,
+            format!(
+                "global {{\n data_dir: '{}'\n {global}\n}}\n{datapath}\n",
+                data.display()
+            ),
+        )
+        .unwrap();
+        refused(&entry, &data, &[], error).await;
+        if error == tc {
+            refused(&entry, &data, &["--mock-ebpf"], tc).await;
+        }
+        #[cfg(feature = "native-api")]
+        refused(&entry, &data, &["--store", "db"], error).await;
+    }
 }

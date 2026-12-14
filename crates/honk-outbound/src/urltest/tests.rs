@@ -1,10 +1,11 @@
 mod http2;
-#[cfg(feature = "flow-observation")]
 mod native;
 mod score;
 
 use super::exchange::MAX_HTTP_RESPONSE_HEAD;
 use super::*;
+use crate::alive::HealthSignal::ProbeSuccess;
+use crate::alive::{IpVersion, ProbeDomain};
 use crate::proxy::ProxyStream;
 use honk_config::types::NodeProtocol;
 use std::net::SocketAddr;
@@ -28,11 +29,7 @@ impl TcpOutbound for MockHandler {
             return Err(anyhow!("simulated dial failure"));
         }
         let stream = tokio::net::TcpStream::connect(target).await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(|s| s.to_string()),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 }
 
@@ -51,11 +48,7 @@ impl TcpOutbound for DelayedDialHandler {
     ) -> anyhow::Result<ProxyStream> {
         tokio::time::sleep(self.delay).await;
         let stream = tokio::net::TcpStream::connect(target).await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 }
 
@@ -162,7 +155,7 @@ fn try_probe_runtime_reuses_only_warm_or_stateless_nodes() {
 }
 
 #[test]
-fn vless_probe_runtime_keeps_cold_udp_pool_ephemeral_without_penalizing_tcp() {
+fn vless_probe_guard_exists_only_for_an_enabled_cold_udp_pool() {
     use std::num::NonZeroU16;
 
     let mut node = reusable_node("vless-udp-probe", NodeProtocol::VLess);
@@ -184,8 +177,9 @@ fn vless_probe_runtime_keeps_cold_udp_pool_ephemeral_without_penalizing_tcp() {
     assert!(tcp_guard.is_none());
     let (udp, udp_guard) =
         try_probe_runtime(&generation, &node, crate::proxy::WarmRequirement::Udp).unwrap();
-    assert!(!Arc::ptr_eq(&udp, &generation.get(&node.id).unwrap()));
-    assert!(udp_guard.is_some());
+    let cold_pool = cfg!(feature = "rprx");
+    assert_eq!(Arc::ptr_eq(&udp, &tcp), !cold_pool);
+    assert_eq!(udp_guard.is_some(), cold_pool);
 }
 
 async fn assert_cold_reusable_transport_warms_before_measurement(node: Node) {
@@ -341,11 +335,7 @@ impl TcpOutbound for RecordingHandler {
             bytes.truncate(size);
             let _ = client_hellos.send(bytes);
         });
-        Ok(ProxyStream {
-            stream: Box::new(client),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(client), target, target_domain))
     }
 }
 
@@ -406,7 +396,7 @@ async fn urltest_distinguishes_domain_and_address_targets() {
             .unwrap();
     });
     let request = http_probe_request("http://localhost/", "").unwrap();
-    exchange_http1(&mut client, &request, &None, Duration::from_secs(5), false)
+    exchange_http1(&mut client, &request, None, Duration::from_secs(5), false)
         .await
         .unwrap();
     server.await.unwrap();
@@ -501,7 +491,7 @@ async fn http1_uses_configured_method_target_and_authority() {
         "GET",
     )
     .unwrap();
-    exchange_http1(&mut client, &request, &None, Duration::from_secs(1), false)
+    exchange_http1(&mut client, &request, None, Duration::from_secs(1), false)
         .await
         .unwrap();
     peer.await.unwrap();
@@ -527,7 +517,7 @@ async fn partial_measured_response_timeout_is_not_a_fallback_success() {
     let result = exchange_http1(
         &mut client,
         &request,
-        &None,
+        None,
         Duration::from_millis(50),
         false,
     )
@@ -563,7 +553,7 @@ async fn malformed_truncated_or_oversized_response_is_not_a_fallback_success() {
         });
         let request = http_probe_request("http://probe.example/health", "HEAD").unwrap();
         assert!(
-            exchange_http1(&mut client, &request, &None, Duration::from_secs(1), false)
+            exchange_http1(&mut client, &request, None, Duration::from_secs(1), false)
                 .await
                 .is_err()
         );
@@ -672,7 +662,7 @@ async fn test_exchange_http1_falls_back_when_server_closes() {
     let request = http_probe_request("http://localhost/", "").unwrap();
     let addr = spawn_close_after_response_server().await;
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    exchange_http1(&mut stream, &request, &None, Duration::from_secs(5), false)
+    exchange_http1(&mut stream, &request, None, Duration::from_secs(5), false)
         .await
         .expect("single-response server must fall back to the warm sample");
 }
@@ -700,7 +690,7 @@ async fn test_exchange_http1_reports_warm_round_trip() {
     });
     let request = http_probe_request("http://localhost/", "").unwrap();
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let measured = exchange_http1(&mut stream, &request, &None, Duration::from_secs(5), false)
+    let measured = exchange_http1(&mut stream, &request, None, Duration::from_secs(5), false)
         .await
         .unwrap();
     assert!(
@@ -732,7 +722,7 @@ async fn test_exchange_http1_reports_the_second_round_trip() {
     });
     let request = http_probe_request("http://localhost/", "").unwrap();
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let measured = exchange_http1(&mut stream, &request, &None, Duration::from_secs(5), false)
+    let measured = exchange_http1(&mut stream, &request, None, Duration::from_secs(5), false)
         .await
         .unwrap();
     assert!(
@@ -765,7 +755,7 @@ async fn test_exchange_http1_bad_status_on_second_request_fails() {
     let request = http_probe_request("http://localhost/", "").unwrap();
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     assert!(
-        exchange_http1(&mut stream, &request, &None, Duration::from_secs(5), false)
+        exchange_http1(&mut stream, &request, None, Duration::from_secs(5), false)
             .await
             .is_err()
     );
@@ -797,7 +787,7 @@ async fn test_exchange_http1_slow_second_request_falls_back() {
     let measured = exchange_http1(
         &mut stream,
         &request,
-        &None,
+        None,
         Duration::from_millis(100),
         false,
     )
@@ -893,13 +883,13 @@ async fn test_urltest_group_does_not_penalize_resolver_rejection() {
     let published = crate::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&member))
         .unwrap()
         .into_shared();
+    alive_set.bind_test_registry(&published);
     let runtime = published.read().clone();
 
     for _ in 0..2 {
         let results = urltest_group_impl(
             &members,
             &runtime,
-            &published,
             &registry,
             &alive_set,
             "https://rejected.invalid/",
@@ -915,7 +905,9 @@ async fn test_urltest_group_does_not_penalize_resolver_rejection() {
 
     assert!(!alive_set.is_failure_demoted(member.id, ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(
-        alive_set.get_last_latency(member.id, ProbeDomain::Tcp, IpVersion::V4),
+        alive_set
+            .store()
+            .get_last_latency(member.id, ProbeDomain::Tcp, IpVersion::V4),
         None
     );
 }
@@ -934,16 +926,17 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
     let members = vec![make_node("good"), make_node("bad")];
     for member in &members {
         alive_set.register_node(member.id, member.name.clone(), Some(member.address.clone()));
-        alive_set.record_probe_latency(
+        alive_set.apply_signal(ProbeSuccess(
             member.id,
             ProbeDomain::Tcp,
             IpVersion::V4,
             Duration::from_millis(999),
-        );
+        ));
     }
     let published = crate::runtime::OutboundRuntimeRegistry::build(&members)
         .unwrap()
         .into_shared();
+    alive_set.bind_test_registry(&published);
     let runtime = published.read().clone();
     let tickets: Vec<_> = members
         .iter()
@@ -953,7 +946,6 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
         let results = urltest_group_impl(
             &tickets,
             &runtime,
-            &published,
             &registry,
             &alive_set,
             &url,
@@ -968,10 +960,16 @@ async fn urltest_group_failures_do_not_advance_real_dial_streaks() {
         assert!(results.iter().all(|(_, result)| result.is_err()));
     }
     for member in &members {
-        assert!(alive_set.is_alive_for(member.id, ProbeDomain::Tcp, IpVersion::V4));
+        assert!(
+            alive_set
+                .store()
+                .is_alive_for(member.id, ProbeDomain::Tcp, IpVersion::V4)
+        );
         assert!(!alive_set.is_failure_demoted(member.id, ProbeDomain::Tcp, IpVersion::V4));
         assert_eq!(
-            alive_set.get_last_latency(member.id, ProbeDomain::Tcp, IpVersion::V4),
+            alive_set
+                .store()
+                .get_last_latency(member.id, ProbeDomain::Tcp, IpVersion::V4),
             Some(Duration::from_millis(999)),
         );
         alive_set.record_dial_failure(member.id, ProbeDomain::Tcp, IpVersion::V4);

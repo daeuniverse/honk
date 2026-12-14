@@ -1,6 +1,6 @@
 use super::dial::source_path as source_path_in;
 use super::*;
-use crate::control::udp_endpoint::SourcePath;
+use crate::control::udp_endpoint::SharedSourceKey;
 use honk_config::node::OutboundConfig;
 use honk_config::types::NodeProtocol;
 
@@ -11,9 +11,10 @@ fn node(protocol: NodeProtocol) -> Node {
     }
 }
 
-fn source_path(registry: &ProxyRegistry, node: &Node, port: u16) -> Option<SourcePath> {
-    let empty = honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap();
-    source_path_in(registry, &empty, node, port)
+fn source_path(registry: &ProxyRegistry, node: &Node, port: u16) -> Option<SharedSourceKey> {
+    registry
+        .find(node.protocol())?
+        .leaf_shared_source_key(node, port)
 }
 
 fn production() -> ProxyRegistry {
@@ -35,67 +36,145 @@ fn socks5_registry(shared: bool) -> ProxyRegistry {
 }
 
 #[test]
+fn initializer_preserves_capability_refusal_through_context() {
+    use honk_outbound::{
+        fault::LocalRefusal,
+        proxy::{MissingProtocolHandler, TunnelUnsupported},
+    };
+    for cause in [
+        anyhow::Error::new(LocalRefusal::Capability),
+        TunnelUnsupported("udp").into(),
+        MissingProtocolHandler(NodeProtocol::Socks5).into(),
+    ] {
+        assert!(
+            initializer_failure(Some(&cause.context("initialization failed")))
+                == UdpTerminal::LocalRefusal,
+            "expected local_refusal rather than setup_failed"
+        );
+    }
+    assert!(
+        initializer_failure(Some(&anyhow::anyhow!("ordinary failure"))) == UdpTerminal::SetupFailed
+    );
+    assert!(initializer_failure(None) == UdpTerminal::InitializerCancelled);
+}
+
+#[cfg(not(feature = "legacy-tc"))]
+#[tokio::test]
+async fn staged_lease_without_tc_is_rejected_before_routing() -> anyhow::Result<()> {
+    use crate::control::tests::support::control_plane;
+    use crate::control::udp_endpoint::{EndpointReservation, queue_now};
+    let plane = control_plane(Config::default());
+    let handle = plane.spawn_handle();
+    let pool = &handle.udp_pool;
+    let EndpointReservation::Initializing(lease) = pool.reserve_or_enqueue_at(
+        honk_datapath::ScopeId::HOST,
+        "127.0.0.1:10001".parse()?,
+        "127.0.0.1:10002".parse()?,
+        b"first",
+        None,
+        crate::ebpf::UdpFlowOwner::new(1, Some(1))?,
+        pool.initialization_epoch(),
+        Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned()?,
+        queue_now(),
+        &handle.stats,
+    ) else {
+        panic!("expected a fresh lease")
+    };
+    let error = handle.serve_udp_connection(lease).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "staged UDP lease requires the ebpf feature"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn only_stock_direct_can_prepare_an_owned_udp_socket() {
+    use honk_outbound::group::{ExitCollapse, OwnedTarget};
+    let mut config = Config::default();
+    config.ensure_builtin_nodes();
+    let generation =
+        Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap());
+    let direct = config
+        .nodes
+        .into_iter()
+        .find(|n| n.protocol() == NodeProtocol::Direct)
+        .unwrap();
+    let registry = production();
+    let dst = "127.0.0.1:14443".parse().unwrap();
+    for protocol in [
+        NodeProtocol::Socks5,
+        NodeProtocol::WireGuard,
+        NodeProtocol::Tuic,
+        NodeProtocol::Hysteria2,
+        NodeProtocol::Chain,
+        NodeProtocol::Block,
+    ] {
+        let mut target = OwnedTarget::node(node(protocol));
+        target.node.name = "direct".into();
+        assert!(
+            registry
+                .prepare_direct_udp(generation.clone(), &target, dst, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let mut target = OwnedTarget::node(direct);
+    assert!(
+        ProxyRegistry::new()
+            .prepare_direct_udp(generation.clone(), &target, dst, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    target.collapse = ExitCollapse::Member;
+    assert!(
+        registry
+            .prepare_direct_udp(generation, &target, dst, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn source_path_selects_shared_exactly_for_the_registered_slots() {
     let registry = production();
     for (protocol, shared) in [
         (NodeProtocol::SS, true),
         (NodeProtocol::Trojan, true),
-        (NodeProtocol::VMess, cfg!(feature = "rprx")),
+        (NodeProtocol::VMess, false),
         (NodeProtocol::Socks5, true),
         (NodeProtocol::Juicity, true),
         (NodeProtocol::AnyTLS, true),
+        (NodeProtocol::WireGuard, true),
         (NodeProtocol::Direct, false),
         (NodeProtocol::Block, false),
     ] {
         assert_eq!(
             source_path(&registry, &node(protocol), 443),
-            shared.then_some(SourcePath::Shared),
+            shared.then_some(SharedSourceKey::Shared),
             "{protocol:?}"
         );
     }
 }
 
-#[tokio::test]
-async fn vmess_uot_requires_an_enabled_node_even_with_a_shared_slot() {
-    let vmess = exit_node(
-        "vmess",
-        9,
-        OutboundConfig::Vmess(honk_config::node::VmessConfig {
-            uuid: Some("00000000-0000-4000-8000-000000000001".into()),
-            ..Default::default()
-        }),
-    );
-    let generation =
-        honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&vmess))
-            .unwrap();
+#[test]
+fn vmess_shared_source_requires_uot_and_permission() {
     let registry = production();
-    let target = "127.0.0.1:53".parse().unwrap();
-    let timeout = Duration::from_secs(1);
-    let direct = registry
-        .dial_udp_transport(&vmess, target, None, timeout)
-        .await
-        .unwrap_err();
-    let shared = registry
-        .prepare_shared_source(
-            generation.get(&vmess.id).unwrap(),
-            target,
-            None,
-            timeout,
-            false,
-        )
-        .await
-        .unwrap_err();
-    for error in [direct, shared] {
-        if cfg!(feature = "rprx") {
-            assert!(error.to_string().contains("UDP not supported"), "{error:#}");
-        } else {
-            assert!(
-                error.is::<honk_outbound::proxy::MissingProtocolHandler>(),
-                "{error:#}"
-            );
-        }
+    let mut n = node(NodeProtocol::VMess);
+    for (enabled, network) in [(false, None), (true, Some("tcp")), (true, None)] {
+        let v = n.vmess_mut().unwrap();
+        v.udp_over_tcp = enabled;
+        v.network = network.map(Into::into);
+        let expected = enabled && network.is_none() && cfg!(feature = "rprx");
+        assert_eq!(
+            source_path(&registry, &n, 53),
+            expected.then_some(SharedSourceKey::Shared)
+        );
     }
-    generation.shutdown().await;
 }
 
 #[test]
@@ -108,7 +187,7 @@ fn the_registered_slot_alone_selects_the_shared_path() {
     );
     assert_eq!(
         source_path(&socks5_registry(true), &socks5, 443),
-        Some(SourcePath::Shared)
+        Some(SharedSourceKey::Shared)
     );
     assert_eq!(
         source_path(&ProxyRegistry::new(), &socks5, 443),
@@ -151,7 +230,7 @@ fn vless_shares_explicit_uot_and_h2_but_keeps_xudp_and_native_apart() {
         ] {
             assert_eq!(
                 source_path(&registry, &node, port),
-                Some(SourcePath::Shared),
+                Some(SharedSourceKey::Shared),
                 "{port}"
             );
         }
@@ -175,7 +254,7 @@ fn vless_shares_explicit_uot_and_h2_but_keeps_xudp_and_native_apart() {
     );
     assert_eq!(
         source_path(&registry, &vless(VlessUdpEncoding::Xudp, off, None), 5301),
-        Some(SourcePath::Vless(VlessUdpPath::Xudp))
+        Some(SharedSourceKey::Vless(VlessUdpPath::Xudp))
     );
     // Reject and the capability gate keep their terminal meaning.
     let rejecting = vless(
@@ -186,7 +265,7 @@ fn vless_shares_explicit_uot_and_h2_but_keeps_xudp_and_native_apart() {
     assert_eq!(source_path(&registry, &rejecting, 443), None);
     assert_eq!(
         source_path(&registry, &rejecting, 5301),
-        Some(SourcePath::Shared)
+        Some(SharedSourceKey::Shared)
     );
     assert_eq!(
         source_path(
@@ -199,14 +278,14 @@ fn vless_shares_explicit_uot_and_h2_but_keeps_xudp_and_native_apart() {
 }
 
 #[test]
-fn quic_sources_keep_their_concrete_paths() {
+fn quic_sources_use_the_shared_registry_path() {
     assert_eq!(
         source_path(&production(), &node(NodeProtocol::Hysteria2), 443),
-        Some(SourcePath::Hysteria2)
+        Some(SharedSourceKey::Shared)
     );
     assert_eq!(
         source_path(&production(), &node(NodeProtocol::Tuic), 443),
-        Some(SourcePath::Tuic)
+        Some(SharedSourceKey::Shared)
     );
 }
 
@@ -267,7 +346,10 @@ fn a_chain_shares_a_source_only_when_configured_with_a_shared_exit() {
     ])
     .unwrap();
     let registry = production();
-    for (node, path) in [(&via_trojan, Some(SourcePath::Shared)), (&via_vless, None)] {
+    for (node, path) in [
+        (&via_trojan, Some(SharedSourceKey::Shared)),
+        (&via_vless, None),
+    ] {
         assert_eq!(
             source_path_in(&registry, &generation, node, 443),
             path,
@@ -310,6 +392,7 @@ async fn one_client_shares_one_chain_association_across_destinations() {
     for target in ["192.0.2.1:53", "192.0.2.2:53"] {
         let preparation = pool
             .prepare_source(
+                honk_datapath::ScopeId::HOST,
                 &registry,
                 Arc::clone(&generation),
                 generation.get(&via.id).unwrap(),
@@ -323,6 +406,7 @@ async fn one_client_shares_one_chain_association_across_destinations() {
                 Arc::clone(&stats),
                 IpVersion::V4,
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -348,12 +432,16 @@ async fn prepare_plan(
     destination: &str,
 ) -> anyhow::Result<
     Option<(
-        honk_outbound::group::OwnedTarget,
+        crate::control::reload::ResolvedCandidate,
         super::dial::PreparedEndpoint,
     )>,
 > {
     handle
         .prepare_udp_candidates(
+            honk_datapath::ScopeId::HOST,
+            None,
+            #[cfg(packet_datapath)]
+            false,
             plan,
             None,
             "127.0.0.1:40000".parse().unwrap(),
@@ -363,7 +451,6 @@ async fn prepare_plan(
             tokio::time::Instant::now() + Duration::from_secs(5),
             generation,
             manager,
-            #[cfg(feature = "native-api")]
             &super::super::observation::ConnectionObservation::default(),
         )
         .await
@@ -411,9 +498,9 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
         IpVersion::V4,
     );
     let check = async |generation| -> anyhow::Result<()> {
-        let manager = handle.group_manager.read().clone();
+        let manager = handle.published.load().group_manager.clone();
         let name = {
-            let owned = handle.config.read().await;
+            let owned = handle.published.load().config.clone();
             let backend = handle.ebpf.read().await;
             assert_eq!(backend.routing_policy_generation(), generation);
             assert_eq!(
@@ -424,7 +511,7 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
                 handle.staged_udp_outbound(&owned, &manager, "south", OutboundConstraint::Group)?,
                 base + 1
             );
-            handle.resolve_udp_handoff_group(backend.as_ref(), base, generation)?
+            handle.resolve_udp_handoff_group(backend.tc().unwrap(), base, generation)?
         };
         assert_eq!(name, "north");
         let info = build_connection_info(
@@ -454,21 +541,21 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
                 },
                 ..Default::default()
             });
-            let mut route = handle
-                .prepare_routing(
-                    DialMode::Ip,
-                    &info,
-                    false,
-                    Some(&handoff),
-                    Some(name.as_str()),
-                    #[cfg(feature = "native-api")]
-                    false,
-                )
-                .await;
-            let decision = handle
-                .apply_mode_override(&mut route, OutboundConstraint::Group)
-                .await;
-            let active = handle.config.read().await;
+            let (mut route, _) = handle.prepare_routing(
+                &handle.published.load(),
+                DialMode::Ip,
+                &info,
+                false,
+                Some(&handoff),
+                Some(name.as_str()),
+                false,
+            );
+            let decision = handle.apply_mode_override(
+                &handle.published.load(),
+                &mut route,
+                OutboundConstraint::Group,
+            );
+            let active = handle.published.load().config.clone();
             let plan = resolve_outbound_plan_for_target(
                 &active,
                 &manager,
@@ -476,7 +563,9 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
                 &context,
                 decision.constraint,
             );
-            assert!(matches!(plan.targets.as_slice(), [target] if target.node.id == expected_id));
+            assert!(
+                matches!(plan.candidates.as_slice(), [row] if row.target.node.id == expected_id)
+            );
             assert_eq!(
                 handle.staged_udp_outbound(
                     &active,
@@ -496,12 +585,12 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
         name: "third".into(),
         ..Default::default()
     });
-    *cp.config.write().await = Arc::new(config.clone());
-    cp.reload_group_manager().await?;
+    cp.reload_group_manager(&cp.published().load().config, Arc::new(config.clone()))
+        .await?;
     check(generation).await?;
     assert_udp_handoff_generations(&handle, base + 2, "third", &[], &[generation]).await;
     {
-        let manager = cp.group_manager.read();
+        let manager = cp.published.load().group_manager.clone();
         assert!(
             handle
                 .staged_udp_outbound(&config, &manager, "third", OutboundConstraint::Group)
@@ -519,10 +608,10 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
     );
     check(generation + 1).await?;
     config.groups.retain(|group| group.name != "north");
-    *cp.config.write().await = Arc::new(config.clone());
-    cp.reload_group_manager().await?;
+    cp.reload_group_manager(&cp.published().load().config, Arc::new(config.clone()))
+        .await?;
     assert_udp_handoff_generations(&handle, base, "north", &[], &[generation + 1]).await;
-    let manager = cp.group_manager.read();
+    let manager = cp.published.load().group_manager.clone();
     assert!(
         handle
             .staged_udp_outbound(&config, &manager, "north", OutboundConstraint::Group)
@@ -535,7 +624,7 @@ async fn ordinary_udp_handoff_and_staged_mapping_use_the_committed_group_owner()
         &context,
         OutboundConstraint::Group,
     );
-    assert!(plan.targets.is_empty());
+    assert!(plan.candidates.is_empty());
     Ok(())
 }
 
@@ -583,8 +672,8 @@ async fn apply_udp_slot_config(cp: &ControlPlane, config: &Config) {
 }
 
 async fn reload_udp_slot_manager(cp: &ControlPlane, config: &Config) -> anyhow::Result<()> {
-    *cp.config.write().await = Arc::new(config.clone());
-    cp.reload_group_manager().await
+    cp.reload_group_manager(&cp.published().load().config, Arc::new(config.clone()))
+        .await
 }
 
 async fn assert_udp_handoff_generations(
@@ -596,7 +685,7 @@ async fn assert_udp_handoff_generations(
 ) {
     let backend = handle.ebpf.read().await;
     for &generation in accepted {
-        let result = handle.resolve_udp_handoff_group(backend.as_ref(), slot, generation);
+        let result = handle.resolve_udp_handoff_group(backend.tc().unwrap(), slot, generation);
         assert_eq!(
             result.as_deref().ok(),
             Some(group),
@@ -604,12 +693,39 @@ async fn assert_udp_handoff_generations(
         );
     }
     for &generation in rejected {
-        let result = handle.resolve_udp_handoff_group(backend.as_ref(), slot, generation);
+        let result = handle.resolve_udp_handoff_group(backend.tc().unwrap(), slot, generation);
         assert!(
             result.is_err(),
             "slot {slot}, generation {generation}: {result:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn udp_revalidation_reads_the_manager_under_the_plan_guard() {
+    let (config, _) = udp_slot_config();
+    let plane = crate::control::tests::support::control_plane(config.clone());
+    let handle = plane.spawn_handle();
+    let proof = handle.capture_udp_group(OWNER_SLOT, 0, 0).unwrap();
+    handle.revalidate_udp_group(&proof).unwrap();
+    let old = handle.published.load();
+    let new = Arc::new(GroupManager::new(&config.groups[..1], &config.nodes));
+    let mut plan = handle.active_routing_plan.write();
+    let (start, entered) = std::sync::mpsc::sync_channel(0);
+    std::thread::scope(|threads| {
+        let reader = threads.spawn(|| {
+            start.send(()).unwrap();
+            handle.revalidate_udp_group(&proof)
+        });
+        entered.recv().unwrap();
+        plan.rebind_manager(&old.group_manager, &new);
+        // A flat slot still names its original group; only the new manager rejects it.
+        assert_eq!(plan.cold_udp_group(OWNER_SLOT, 0), Some("owner"));
+        handle.published.update_for_test(|p| p.group_manager = new);
+        drop(plan);
+        let err = reader.join().unwrap().unwrap_err();
+        assert!(honk_outbound::proxy::is_packet_rejection(&err));
+    });
 }
 
 #[tokio::test]
@@ -664,7 +780,10 @@ async fn udp_handoff_full_capability_flips_publish_fresh_roots() -> anyhow::Resu
     let (root, initial) = udp_routing_root(&handle).await;
     let mut chained = flat.clone();
     chained.groups[1].nodes[0] = chain;
-    *cp.config.write().await = Arc::new(chained.clone());
+    cp.published
+        .update_for_test(|g| g.config = Arc::new(chained.clone()));
+    // Exercise full publication despite the prewritten group configuration.
+    chained.global.check_tolerance_ms += 1;
     apply_udp_slot_config(&cp, &chained).await;
     let (chain_root, chain_floor) = udp_routing_root(&handle).await;
     assert_eq!((chain_root, chain_floor), (root ^ 1, initial + 2));
@@ -895,6 +1014,7 @@ async fn udp_handoff_missing_auxiliary_cannot_skip_the_cached_group_cutoff() -> 
             &key(port),
             &ConnState {
                 incarnation: u64::from(port),
+                mac: [2, 0, 0, 0, 0, 17],
                 meta: RoutingMeta {
                     raw: u64::from(slot)
                         | if published {
@@ -907,29 +1027,28 @@ async fn udp_handoff_missing_auxiliary_cannot_skip_the_cached_group_cutoff() -> 
             },
         )?;
     }
-    let cp = ControlPlane::new(
+    let cp = ControlPlane::new_with_dns(
         config.clone(),
         Box::new(backend),
         Router::from_config(&config.routing)?,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&config.dns)?,
         test_dns_forwarder(),
     )?;
     let handle = cp.spawn_handle();
-    #[cfg(feature = "native-api")]
     let observation = ConnectionObservation::default();
     let lookup = async |port, incarnation| {
         handle
             .lookup_udp_handoff(
                 &key(port),
                 UdpFlowOwner::new(0, incarnation).unwrap(),
-                #[cfg(feature = "native-api")]
                 &observation,
+                None,
             )
             .await
     };
-    let (handoff, group) = lookup(53000, Some(53000)).await?;
+    let (handoff, group, mac) = lookup(53000, Some(53000)).await?;
     assert!(handoff.is_none());
+    assert_eq!(mac, Some([2, 0, 0, 0, 0, 17]));
     assert_eq!(group.as_ref().map(|group| group.name()), Some("owner"));
 
     config.groups[1].nodes[0] = chain;
@@ -939,11 +1058,15 @@ async fn udp_handoff_missing_auxiliary_cannot_skip_the_cached_group_cutoff() -> 
         .err()
         .expect("expired group proof");
     assert!(honk_outbound::proxy::is_packet_rejection(&refused));
-    assert!(matches!(lookup(53001, Some(53001)).await?, (None, None)));
-    let (handoff, group) = lookup(53002, Some(53002)).await?;
+    assert!(matches!(
+        lookup(53001, Some(53001)).await?,
+        (None, None, Some([2, 0, 0, 0, 0, 17]))
+    ));
+    let (handoff, group, mac) = lookup(53002, Some(53002)).await?;
     assert!(handoff.is_none());
+    assert_eq!(mac, Some([2, 0, 0, 0, 0, 17]));
     assert_eq!(group.as_ref().map(|group| group.name()), Some("neighbor"));
-    assert!(matches!(lookup(53003, None).await?, (None, None)));
+    assert!(matches!(lookup(53003, None).await?, (None, None, None)));
     Ok(())
 }
 
@@ -962,22 +1085,21 @@ async fn udp_handoff_revalidates_the_original_group_after_a_mode_replacement() -
     let handle = cp.spawn_handle();
     let capture = async |generation| {
         let backend = handle.ebpf.read().await;
-        handle.capture_udp_group(backend.as_ref(), OWNER_SLOT, generation)
+        handle.capture_udp_group(OWNER_SLOT, generation, backend.routing_policy_generation())
     };
-    let revalidate = |proof| handle.revalidate_udp_group(&handle.group_manager.read(), proof);
+    let revalidate = |proof| handle.revalidate_udp_group(proof);
     let choose = async |proof: &UdpGroupProof| {
         let mut route = RoutingDecision {
             outbound: proof.name().to_owned(),
             must: false,
             mark: None,
-            matched_rule: None,
-            reroute_by_sniffed_domain: false,
-            #[cfg(feature = "native-api")]
-            native_route: None,
+            ..Default::default()
         };
-        handle
-            .apply_mode_override(&mut route, OutboundConstraint::Group)
-            .await
+        handle.apply_mode_override(
+            &handle.published.load(),
+            &mut route,
+            OutboundConstraint::Group,
+        )
     };
 
     let original = capture(0).await?;
@@ -1028,7 +1150,7 @@ impl RouteFixture {
             groups,
             ..Default::default()
         });
-        let generation = control.runtime_registry.read().clone();
+        let generation = control.published.load().runtime_registry.clone();
         Self {
             control,
             generation,
@@ -1040,8 +1162,8 @@ impl RouteFixture {
         handle: &ControlPlaneHandle,
         root: &str,
     ) -> (Arc<GroupManager>, crate::control::reload::ResolvedScorePlan) {
-        let config = handle.config.read().await;
-        let manager = handle.group_manager.read().clone();
+        let config = handle.published.load().config.clone();
+        let manager = handle.published.load().group_manager.clone();
         let plan = crate::control::reload::resolve_outbound_plan_for_target(
             &config,
             &manager,
@@ -1063,12 +1185,12 @@ impl RouteFixture {
         destination: &str,
     ) -> anyhow::Result<
         Option<(
-            honk_outbound::group::OwnedTarget,
+            crate::control::reload::ResolvedCandidate,
             super::dial::PreparedEndpoint,
         )>,
     > {
         let (manager, plan) = Self::plan(handle, root).await;
-        assert!(!plan.targets.is_empty());
+        assert!(!plan.candidates.is_empty());
         prepare_plan(handle, plan, &manager, &self.generation, destination).await
     }
 
@@ -1114,7 +1236,7 @@ async fn fifty_front_connection_refusals_disable_only_its_udp_carrier_role() {
     let handle = fixture.control.spawn_handle();
     // This fixture models an exit-only physical hop without a periodic probe registration.
     handle.alive_set.remove_node(hops[0]);
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     for _ in 0..50 {
         assert!(manager.udp_route_path_available(
             hops[0],
@@ -1186,12 +1308,13 @@ async fn route_udp_preparation_does_not_credit_any_hop() {
     let handle = fixture.control.spawn_handle();
     let fail_all = || {
         for node in &fixture.nodes {
-            crate::control::report_dial_failure_if_current(
+            crate::control::report_dial_failure_origin_if_current(
                 &fixture.generation,
                 &handle.alive_set,
                 node.id,
                 ProbeDomain::DataUdp,
                 IpVersion::V4,
+                &std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
             );
         }
     };
@@ -1256,22 +1379,20 @@ async fn cold_udp_tries_distinct_routes_and_keeps_the_winner_path() {
     let (manager, mut plan) = RouteFixture::plan(&handle, "first").await;
     plan.mode = crate::group::SelectionPlanMode::ColdUrlTest;
     for root in ["duplicate", "winner"] {
-        let (_, mut other) = RouteFixture::plan(&handle, root).await;
-        plan.targets.append(&mut other.targets);
-        plan.feedback.append(&mut other.feedback);
-        plan.selection_chains.append(&mut other.selection_chains);
-        plan.final_owners.append(&mut other.final_owners);
+        let (_, other) = RouteFixture::plan(&handle, root).await;
+        plan.candidates.extend(other.candidates);
     }
-    assert_eq!(plan.targets[0].key(), plan.targets[1].key());
-    let expected = plan.targets[2].key();
-    let selection_chains = plan.selection_chains.clone();
-    let (target, prepared) =
-        prepare_plan(&handle, plan, &manager, &fixture.generation, "192.0.2.1:53")
-            .await
-            .unwrap()
-            .unwrap();
-    assert_eq!(target.key(), expected);
-    assert_eq!(prepared.chain, selection_chains[2]);
+    assert_eq!(
+        plan.candidates[0].target.key(),
+        plan.candidates[1].target.key()
+    );
+    let expected = &plan.candidates[2];
+    let expected = (expected.target.key(), expected.selection_chain.clone());
+    let (winner, _) = prepare_plan(&handle, plan, &manager, &fixture.generation, "192.0.2.1:53")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((winner.target.key(), winner.selection_chain), expected);
     let requests = relay.requests.lock();
     assert_eq!(requests.len(), requested.len());
     assert!(requested.iter().all(|peer| requests.contains(peer)));
@@ -1318,22 +1439,26 @@ async fn selected_block_after_ready_prevents_the_first_trojan_datagram() {
     let permit = Arc::new(tokio::sync::Semaphore::new(1))
         .try_acquire_owned()
         .unwrap();
-    let EndpointReservation::Initializing(mut lease) =
-        handle
-            .udp_pool
-            .reserve_or_enqueue(client, dst, b"no replay", permit, &handle.stats)
-    else {
+    let EndpointReservation::Initializing(mut lease) = handle.udp_pool.reserve_or_enqueue(
+        honk_datapath::ScopeId::HOST,
+        client,
+        dst,
+        b"no replay",
+        permit,
+        &handle.stats,
+    ) else {
         panic!("fresh lease");
     };
     assert!(lease.bind_selected(fixture.nodes[1].id, prepared.evidence));
     let mut driver = handle.udp_pool.spawn_driver(
+        honk_datapath::ScopeId::HOST,
         client,
         dst,
         lease.generation(),
         lease.decision_token(),
         Arc::clone(&endpoint),
         lease.take_queue_receiver().unwrap(),
-        Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+        crate::control::udp_endpoint::ReplySocket::loopback(lease.scope()).await,
         Arc::clone(&handle.alive_set),
         Arc::clone(&handle.stats),
         handle
@@ -1343,8 +1468,9 @@ async fn selected_block_after_ready_prevents_the_first_trojan_datagram() {
     driver.wait_ready().await.unwrap();
     assert!(lease.commit_ready(Arc::clone(&endpoint)));
     handle
+        .published
+        .load()
         .group_manager
-        .read()
         .set_selector_choice("g", "block", crate::group::SelectorNetworks::Udp)
         .unwrap();
     driver.start(lease.take_first().unwrap()).unwrap();
@@ -1413,4 +1539,159 @@ async fn a_route_checks_the_port_policy_of_its_exit() {
             .unwrap()
             .is_ok()
     );
+}
+
+struct UdpRtts(std::sync::Weak<GroupManager>, uuid::Uuid);
+impl honk_outbound::alive::UdpProber for UdpRtts {
+    fn probe_udp(
+        &self,
+        id: uuid::Uuid,
+        _: honk_outbound::alive::UdpProbeDomains,
+        _: Duration,
+        cancel: honk_outbound::alive::ProbeCancellation,
+    ) -> std::pin::Pin<Box<dyn Future<Output = honk_outbound::alive::UdpProbeOutcome> + Send>> {
+        let latency = Duration::from_millis(if id == self.1 { 5 } else { 100 });
+        cancel.measured(
+            &self.0.upgrade().unwrap(),
+            id,
+            (
+                ProbeDomain::DataUdp,
+                "127.0.0.1:443".parse().unwrap(),
+                "local",
+                "QUIC",
+            ),
+            std::time::Instant::now(),
+            Some(latency),
+        );
+        Box::pin(async move {
+            honk_outbound::alive::UdpProbeOutcome {
+                dns: None,
+                data_path: Some(Ok(latency)),
+                observations: [None; 2],
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn udp_deadline_only_settles_started_dials_after_ready_refusals() {
+    use honk_outbound::proxy::{PacketOutbound, PacketRejection, PacketTransport, ProtocolEntry};
+    use tokio::sync::Notify;
+    struct Hold {
+        addr: SocketAddr,
+        entered: Notify,
+        release: Notify,
+    }
+    #[async_trait::async_trait]
+    impl PacketOutbound for Hold {
+        async fn dial_udp_transport(
+            &self,
+            _: &Node,
+            _: SocketAddr,
+            _: Option<&str>,
+            timeout: Duration,
+        ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+            let _socket =
+                honk_outbound::util::connect_marked_resolved(&[self.addr], None, timeout).await?;
+            self.entered.notify_one();
+            self.release.notified().await;
+            Err(PacketRejection::Capacity.into())
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hold = Arc::new(Hold {
+        addr: listener.local_addr().unwrap(),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let mut registry = ProxyRegistry::new();
+    registry.register(
+        ProtocolEntry::new(
+            NodeProtocol::Socks5,
+            Arc::new(honk_outbound::proxy::socks5::Socks5Handler::new()),
+        )
+        .with_packet(hold.clone()),
+    );
+    let a = socks5_hop("a", 1081);
+    let b = socks5_hop("b", 1082);
+    let group = Group {
+        name: "score".into(),
+        nodes: vec![a.id, b.id],
+        policy: GroupPolicy::Score,
+        tcp_udp_affinity: false,
+        ..Default::default()
+    };
+    let fixture = RouteFixture::new(vec![a.clone(), b.clone()], vec![group]);
+    let mut handle = fixture.control.spawn_handle();
+    handle.proxy_registry = Arc::new(registry);
+    let manager = handle.published.load().group_manager.clone();
+    let alive = &handle.alive_set;
+    for n in [&a, &b] {
+        alive.register_node(n.id, n.name.clone(), None);
+    }
+    alive.set_udp_probe(Arc::new(UdpRtts(Arc::downgrade(&manager), b.id)));
+    let winner = || {
+        manager
+            .get_score_selection_for_network("score", SelectionNetwork::Udp)
+            .unwrap()
+    };
+    let (_, plan) = RouteFixture::plan(&handle, "score").await;
+    assert_eq!(plan.candidates[0].target.node.id, a.id);
+    for _ in 0..2 {
+        alive
+            .run_health_check_cycle_concurrent(Duration::from_secs(1), 2)
+            .await;
+    }
+    assert_eq!(winner(), "b", "two waves must promote the UDP canary");
+    let generation = &fixture.generation;
+    for case in ["queued", "ready refusal", "pending"] {
+        let mut held = Vec::new();
+        if case == "queued" {
+            for _ in 0..generation.dial_limit() {
+                held.push(generation.acquire_dial_permit().await);
+            }
+        }
+        let (_, plan) = RouteFixture::plan(&handle, "score").await;
+        assert!(plan.candidates[0].feedback.is_some());
+        assert_eq!(plan.candidates[0].target.node.id, b.id);
+        let mut op = std::pin::pin!(prepare_plan(
+            &handle,
+            plan,
+            &manager,
+            generation,
+            "192.0.2.1:53"
+        ));
+        if case == "queued" {
+            assert!(futures::poll!(&mut op).is_pending());
+        } else {
+            tokio::select! {
+                _ = hold.entered.notified() => (),
+                _ = &mut op => panic!("physical dial did not start"),
+            }
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        if case == "ready refusal" {
+            hold.release.notify_one();
+        }
+        let result = op.await;
+        tokio::time::resume();
+        if case == "ready refusal" {
+            assert!(
+                result.is_err_and(|e| honk_outbound::proxy::packet_rejection(&e)
+                    == Some(PacketRejection::Capacity))
+            );
+        } else {
+            assert!(result.unwrap().is_none());
+        }
+        let expired = case == "pending";
+        assert_eq!(
+            manager
+                .score_runtime_telemetry("score", std::time::Instant::now())
+                .canary_rollbacks,
+            u64::from(expired),
+            "deadline settlement: {case}"
+        );
+        assert_eq!(winner(), if expired { "a" } else { "b" });
+    }
 }

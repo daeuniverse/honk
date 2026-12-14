@@ -30,26 +30,27 @@ fn query_parameters_reject_semantic_duplicates_and_name_wire_overflow() {
 
 #[tokio::test]
 async fn cache_snapshot_filters_before_budget_admission_and_freezes_selected_pages() {
-    use crate::dns::cache::{CacheInvalidation, CacheKey, OperationKind};
-    use crate::dns::forwarder::build_dns_query;
-    use crate::dns::planner::RequestScope;
-    use crate::dns::query::QueryContext;
+    use crate::dns::service::cache_control::CacheInvalidation;
+    use honk_dns::query::QueryContext;
+    use honk_dns::wire::build_dns_query;
 
     let mut config = honk_config::Config::default();
     // The ~10 MiB fixture must exceed the 8 MiB snapshot budget, so the cache's
     // 1 KiB-per-entry byte budget has to retain all of it.
     config.dns.cache.max_size = 100_000;
     let state = dns_state(config).await;
-    let service = state.dns.cache().lock().await.service();
-    let scope = RequestScope::Upstream(UpstreamTag::new("default").unwrap());
+    let service = state.dns.cache();
+    let pipeline = state.dns.resources();
     for index in 0..320 {
         let mut response = build_dns_query(&format!("bulk-{index}.example"), 16);
-        let key = CacheKey::new(
-            &QueryContext::parse(&response).unwrap(),
-            None,
-            scope.clone(),
-            OperationKind::Resolve,
-        );
+        let key = pipeline
+            .pipeline
+            .cache_key(
+                &QueryContext::parse(&response).unwrap(),
+                pipeline.pipeline.resolve_cache_id("default").unwrap(),
+                honk_dns::query::DnsRequestMeta::EMPTY,
+            )
+            .unwrap();
         response[2..4].copy_from_slice(&[0x81, 0x80]);
         response[6..8].copy_from_slice(&1u16.to_be_bytes());
         response.extend_from_slice(&[0xc0, 0x0c, 0, 16, 0, 1, 0, 0, 1, 44]);
@@ -58,20 +59,22 @@ async fn cache_snapshot_filters_before_budget_admission_and_freezes_selected_pag
             response.push(255);
             response.extend_from_slice(&[b'x'; 255]);
         }
-        service.put_exact(key, response, 300, None);
+        crate::dns::fixtures::put(&service, &key, response);
     }
     let mut expected_ids = Vec::new();
     for ingress in [IngressProfile::Internal, IngressProfile::Tcp] {
         let mut response = build_dns_query("Selected.Example", 1);
-        let key = CacheKey::new(
-            &QueryContext::parse_with_profile(&response, ingress).unwrap(),
-            None,
-            scope.clone(),
-            OperationKind::Resolve,
-        );
+        let key = pipeline
+            .pipeline
+            .cache_key(
+                &QueryContext::parse_with_profile(&response, ingress).unwrap(),
+                pipeline.pipeline.resolve_cache_id("default").unwrap(),
+                honk_dns::query::DnsRequestMeta::EMPTY,
+            )
+            .unwrap();
         response[2..4].copy_from_slice(&[0x81, 0x80]);
-        service.put_exact(key.clone(), response, 300, None);
-        expected_ids.push(service.entry_id(&key).unwrap());
+        let revision = crate::dns::fixtures::put(&service, &key, response);
+        expected_ids.push(service.entry_id(revision));
     }
     expected_ids.sort();
 
@@ -98,7 +101,11 @@ async fn cache_snapshot_filters_before_budget_admission_and_freezes_selected_pag
     assert_eq!(first["entries"][0]["entry_id"], expected_ids[0]);
     assert_eq!(first["entries"][0]["type"], "A");
     let cursor = first["next_cursor"].as_str().unwrap();
-    service.invalidate(CacheInvalidation::All).await.unwrap();
+    state
+        .dns
+        .invalidate_cache(CacheInvalidation::All)
+        .await
+        .unwrap();
     let (status, second) = cache_page(&state, &format!("{filters}&cursor={cursor}")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(second["total"], 2);
@@ -130,24 +137,24 @@ async fn cache_snapshot_filters_before_budget_admission_and_freezes_selected_pag
 
 #[tokio::test]
 async fn cache_pages_end_early_at_the_response_budget_and_walk_every_entry_once() {
-    use crate::dns::cache::{CacheKey, OperationKind};
-    use crate::dns::forwarder::build_dns_query;
-    use crate::dns::planner::RequestScope;
-    use crate::dns::query::QueryContext;
+    use honk_dns::query::QueryContext;
+    use honk_dns::wire::build_dns_query;
 
     let mut config = honk_config::Config::default();
     config.dns.cache.max_size = 8192;
     let state = dns_state(config).await;
-    let service = state.dns.cache().lock().await.service();
-    let scope = RequestScope::Upstream(UpstreamTag::new("default").unwrap());
+    let service = state.dns.cache();
+    let pipeline = state.dns.resources();
     let put = |name: &str, qtype: u16, rdata: &[u8]| {
         let mut response = build_dns_query(name, qtype);
-        let key = CacheKey::new(
-            &QueryContext::parse(&response).unwrap(),
-            None,
-            scope.clone(),
-            OperationKind::Resolve,
-        );
+        let key = pipeline
+            .pipeline
+            .cache_key(
+                &QueryContext::parse(&response).unwrap(),
+                pipeline.pipeline.resolve_cache_id("default").unwrap(),
+                honk_dns::query::DnsRequestMeta::EMPTY,
+            )
+            .unwrap();
         response[2..4].copy_from_slice(&[0x81, 0x80]);
         response[6..8].copy_from_slice(&1u16.to_be_bytes());
         response.extend_from_slice(&[0xc0, 0x0c]);
@@ -155,7 +162,7 @@ async fn cache_pages_end_early_at_the_response_budget_and_walk_every_entry_once(
         response.extend_from_slice(&[0, 1, 0, 0, 1, 44]);
         response.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
         response.extend_from_slice(rdata);
-        service.put_exact(key, response, 300, None);
+        crate::dns::fixtures::put(&service, &key, response);
     };
     for index in 0..600 {
         put(&format!("small-{index}.example"), 1, &[192, 0, 2, 1]);
@@ -208,19 +215,21 @@ async fn cache_pages_end_early_at_the_response_budget_and_walk_every_entry_once(
         ]
         .join(".");
         let mut response = build_dns_query(&domain, 5);
-        let key = CacheKey::new(
-            &QueryContext::parse(&response).unwrap(),
-            None,
-            scope.clone(),
-            OperationKind::Resolve,
-        );
+        let key = pipeline
+            .pipeline
+            .cache_key(
+                &QueryContext::parse(&response).unwrap(),
+                pipeline.pipeline.resolve_cache_id("default").unwrap(),
+                honk_dns::query::DnsRequestMeta::EMPTY,
+            )
+            .unwrap();
         let count: u16 = if index == 1 { 2000 } else { 1 };
         response[2..4].copy_from_slice(&[0x81, 0x80]);
         response[6..8].copy_from_slice(&count.to_be_bytes());
         for _ in 0..count {
             response.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 1, 44, 0, 2, 0xc0, 12]);
         }
-        service.put_exact(key, response, 300, None);
+        crate::dns::fixtures::put(&service, &key, response);
     }
     let mut sizes = Vec::new();
     let mut cursor: Option<String> = None;
@@ -262,13 +271,12 @@ async fn dns_state(mut config: honk_config::Config) -> NativeState {
     config.experimental.native_api.allow_anonymous_loopback = true;
     config.ensure_builtin_nodes();
     let resolver = crate::dns::DnsResolver::new(&config.dns).unwrap();
-    let forwarder = resolver.forwarder();
-    let mut control = crate::control::ControlPlane::new(
+    let forwarder = resolver.service().resources();
+    let mut control = crate::control::ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         crate::routing::Router::new(&[], "direct").unwrap(),
         Arc::new(crate::proxy::ProxyRegistry::default_resolver().unwrap()),
-        resolver,
         forwarder,
     )
     .unwrap();
@@ -321,6 +329,7 @@ async fn root_query_replays_lists_and_invalidates_only_root() {
         outbound: None,
     }];
     let state = dns_state(config).await;
+    state.observation.core.flows.set_recording(false);
     let id = RequestId("root-dns".into());
     for name in ["", "..", "ordinary..example"] {
         let request = query_request("", json!({"domain": name, "type": ["NS"]}));
@@ -336,7 +345,14 @@ async fn root_query_replays_lists_and_invalidates_only_root() {
         ("OrDiNaRy.Example.", "ordinary.example.", false),
         ("ordinary.example", "ordinary.example.", true),
     ] {
-        let request = query_request("?detail=full", json!({"domain": name, "type": ["NS"]}));
+        let mut body = json!({"domain": name, "type": ["NS"]});
+        let route_source = if expected == "." {
+            "default"
+        } else {
+            body["upstream"] = json!(if cached { "default" } else { "DeFaUlT" });
+            "forced"
+        };
+        let request = query_request("?detail=full", body);
         let response = tokio::time::timeout(Duration::from_secs(2), query(&state, request, &id))
             .await
             .unwrap()
@@ -353,6 +369,10 @@ async fn root_query_replays_lists_and_invalidates_only_root() {
             json!({"name":expected,"type":"NS","class":"IN"})
         );
         assert_eq!(result["status"], "NOERROR");
+        assert_eq!(
+            result["route"],
+            json!({"source": route_source, "rule": null})
+        );
         assert_eq!(result["cached"], cached);
         assert_eq!(
             result["upstream"],
@@ -461,9 +481,11 @@ async fn rule_limit_never_hides_a_running_list() {
         conditions: Vec::new(),
         action: honk_config::dns::DnsResponseAction::Accept,
     };
-    let mut config = (**state.config.read().await).clone();
+    let mut config = (*state.published.load().config.clone()).clone();
     config.dns.routing.response.rules = vec![rule; 4096];
-    *state.config.write().await = std::sync::Arc::new(config);
+    state
+        .published
+        .update_for_test(|g| g.config = std::sync::Arc::new(config));
     let list = rules::snapshot(
         &state,
         std::time::Instant::now() + Duration::from_secs(5),
@@ -472,14 +494,16 @@ async fn rule_limit_never_hides_a_running_list() {
     .await
     .unwrap();
     assert_eq!(json!(list)["response"].as_array().unwrap().len(), 4097);
-    let routing = &state.config.read().await.dns.routing;
-    assert_eq!(rules_capability(routing)["max_rules"], 4097);
+    assert_eq!(
+        rules_capability(&state.published.load().config.dns)["max_rules"],
+        4097
+    );
 }
 
 #[tokio::test]
 async fn rules_lock_wait_past_deadline_is_retryable_snapshot_unavailable() {
     let state = crate::native_api::tests::state().await;
-    let _reload = state.config.write().await;
+    let _reload = state.backend.write().await;
     let error = rules::snapshot(
         &state,
         std::time::Instant::now() + Duration::from_millis(20),
@@ -494,14 +518,11 @@ async fn rules_lock_wait_past_deadline_is_retryable_snapshot_unavailable() {
 
 #[tokio::test]
 async fn query_cache_and_log_mask_listener_secrets_but_keep_identity() {
-    use crate::dns::cache::{CacheKey, OperationKind};
-    use crate::dns::forwarder::build_dns_query;
-    use crate::dns::outcome::{
-        DnsOutcome, EffectiveExpiry, OutcomeParts, OutcomeStatus, Provenance, ResponseClass,
-    };
-    use crate::dns::planner::RequestScope;
-    use crate::dns::query::QueryContext;
-    use crate::dns::response::build_dns_refused;
+    use honk_dns::executor::DnsOutcome;
+
+    use honk_dns::query::QueryContext;
+    use honk_dns::response::build_dns_refused;
+    use honk_dns::wire::build_dns_query;
 
     const SECRET: &str = "clash-listener-token";
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -541,17 +562,20 @@ async fn query_cache_and_log_mask_listener_secrets_but_keep_identity() {
     let value: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(value["results"][0]["upstream"], "<redacted>");
 
-    let service = state.dns.cache().lock().await.service();
+    let service = state.dns.cache();
+    let pipeline = state.dns.resources();
     let mut response = build_dns_query(&format!("canary.{SECRET}.example"), 1);
-    let key = CacheKey::new(
-        &QueryContext::parse(&response).unwrap(),
-        None,
-        RequestScope::Upstream(UpstreamTag::new("default").unwrap()),
-        OperationKind::Resolve,
-    );
+    let key = pipeline
+        .pipeline
+        .cache_key(
+            &QueryContext::parse(&response).unwrap(),
+            pipeline.pipeline.resolve_cache_id(SECRET).unwrap(),
+            honk_dns::query::DnsRequestMeta::EMPTY,
+        )
+        .unwrap();
     response[2..4].copy_from_slice(&[0x81, 0x80]);
-    service.put_exact(key.clone(), response, 300, None);
-    let entry_id = service.entry_id(&key).unwrap();
+    let revision = crate::dns::fixtures::put(&service, &key, response);
+    let entry_id = service.entry_id(revision);
     let (status, page) = cache_page(&state, &format!("?domain={SECRET}")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!page.to_string().contains(SECRET));
@@ -560,31 +584,32 @@ async fn query_cache_and_log_mask_listener_secrets_but_keep_identity() {
     assert_eq!(page["entries"][0]["domain"], "canary.<redacted>.example.");
 
     let query_wire = build_dns_query(&format!("canary.{SECRET}.example"), 1);
-    let outcome = DnsOutcome::new(OutcomeParts {
-        status: OutcomeStatus::Accepted,
-        response_class: ResponseClass::Servfail,
-        provenance: Provenance::Upstream,
-        domain: format!("canary.{SECRET}.example").into(),
+    let rendered = build_dns_refused(&query_wire);
+    let parsed = QueryContext::parse(&query_wire).unwrap();
+    let answer = crate::dns::fixtures::answer(&parsed, rendered.clone(), Some(SECRET));
+    let outcome = DnsOutcome {
+        domain: format!("canary.{SECRET}.example"),
         qtype: 1,
-        answer_ips: Vec::new(),
-        expiry: EffectiveExpiry::do_not_cache(),
-        logical_upstream: None,
-        final_upstream: Some(SECRET.into()),
-        requery_history: Vec::new(),
-        reusable: Default::default(),
-        rendered: Vec::new(),
-        template: None,
-        policy_id: None,
-    });
-    state.observation.dns.set_log_limit(64);
-    state.observation.dns.set_recording(true);
-    state.observation.dns.recorder.history().capture(
-        &query_wire,
-        IngressProfile::Udp {
-            advertised_size: 512,
-        },
+        source: honk_dns::executor::Source::Upstream,
+        view: answer.winning_view,
+        projection: answer.projection.clone(),
+        answer,
+        rendered,
+        refresh: None,
+        request_source: Default::default(),
+    };
+    state.observation.dns.recorder.set_limit(64);
+    state.observation.dns.recorder.set_recording(true);
+    state.observation.dns.recorder.capture(
+        &crate::observe::DnsTelemetry::new(
+            &query_wire,
+            IngressProfile::Udp {
+                advertised_size: 512,
+            },
+            false,
+        ),
         Some("192.0.2.7:5353".parse().unwrap()),
-        Some(&outcome),
+        (Some(&outcome), Default::default()),
         &build_dns_refused(&query_wire),
         Duration::from_millis(3),
     );
@@ -606,4 +631,24 @@ async fn query_cache_and_log_mask_listener_secrets_but_keep_identity() {
     );
     assert_eq!(page["records"][0]["upstream"], "<redacted>");
     state.dns.provider().unwrap().shutdown().await;
+}
+
+#[tokio::test]
+async fn paused_dns_rejects_a_named_resolver_before_any_exchange() {
+    let cfg = honk_config::parser::parse_dae_config("dns { resolver { local: reply(192.0.2.6) } }")
+        .unwrap();
+    let state = dns_state(cfg).await;
+    let provider = state.dns.provider().unwrap();
+    provider.begin_pause();
+    let err = query(
+        &state,
+        query_request("", json!({"domain":"paused.test","resolver":"local"})),
+        &RequestId("paused".into()),
+    )
+    .await
+    .unwrap_err()
+    .into_response();
+    assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err.headers()["retry-after"], "1");
+    provider.finish_pause().await.unwrap();
 }

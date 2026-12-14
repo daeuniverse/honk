@@ -85,21 +85,18 @@ fn tcp_health_applies_to_fresh_admission_not_cached_packets_while_udp_stays_gate
     });
 }
 
-#[cfg(feature = "native-api")]
 #[test]
 #[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT; disposable VM only"]
 fn accepted_prefix_failure_updates_real_tc_admission() {
     in_routed_health_vm(check_routed_tcp_health);
 }
 
-#[cfg(feature = "native-api")]
 #[test]
 #[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT; disposable VM only"]
 fn accepted_udp_prefix_failure_updates_real_tc_admission() {
     in_routed_health_vm(check_routed_udp_health);
 }
 
-#[cfg(feature = "native-api")]
 fn in_routed_health_vm<F: Future<Output = ()> + 'static>(test: fn() -> F) {
     let kernel = std::env::var("HONK_CI_EXPECTED_KERNEL").unwrap_or_default();
     assert!(
@@ -123,7 +120,6 @@ fn in_routed_health_vm<F: Future<Output = ()> + 'static>(test: fn() -> F) {
     });
 }
 
-#[cfg(feature = "native-api")]
 async fn refuse_socks_connects(listener: tokio::net::TcpListener, port: u16, attempts: usize) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -144,7 +140,6 @@ async fn refuse_socks_connects(listener: tokio::net::TcpListener, port: u16, att
     }
 }
 
-#[cfg(feature = "native-api")]
 async fn check_routed_tcp_health() {
     use crate::control::ControlPlane;
     use crate::test_support::socks5_relay;
@@ -240,7 +235,7 @@ async fn check_routed_tcp_health() {
     listeners.publish(&mut real).unwrap();
     let programs = real.programs.clone().unwrap();
     let (plane, stop_updates) = ControlPlane::tc_health_fixture(config, real).unwrap();
-    let backend = plane.ebpf_handle();
+    let backend = plane.policy_backend_handle();
     backend.write().await.set_datapath_ready(true).unwrap();
     let src = "192.0.2.84".parse().unwrap();
     let dst = "198.51.100.84".parse().unwrap();
@@ -257,11 +252,13 @@ async fn check_routed_tcp_health() {
         backend
             .read()
             .await
+            .tc()
+            .unwrap()
             .routing_handoff_lookup(&tuple(src, dst, src_port, dst_port, IPPROTO_TCP))
             .unwrap()
     };
     let alive = plane.alive_set();
-    let manager = plane.group_manager().read().clone();
+    let manager = plane.published().load().group_manager.clone();
     let context =
         ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
     let plan = |name| manager.dial_plan_for_target(name, &context, None);
@@ -306,7 +303,7 @@ async fn check_routed_tcp_health() {
     let route = attempt.route().unwrap();
     assert_eq!(route.hops(), [first_id, exit_id]);
     let registry = plane.proxy_registry();
-    let generation = plane.runtime_registry().read().clone();
+    let generation = plane.published().load().runtime_registry.clone();
     for _ in 0..FAILURE_COUNT {
         let stamp = revision.admit();
         let Err(error) = registry
@@ -338,7 +335,7 @@ async fn check_routed_tcp_health() {
     assert!(select("gated").is_empty());
     for id in [first_id, exit_id] {
         for family in [IpVersion::V4, IpVersion::V6] {
-            assert!(alive.is_alive_for(id, ProbeDomain::Tcp, family));
+            assert!(alive.store().is_alive_for(id, ProbeDomain::Tcp, family));
             assert!(!alive.is_failure_demoted(id, ProbeDomain::Tcp, family));
         }
     }
@@ -421,7 +418,6 @@ async fn check_routed_tcp_health() {
     stop_updates.await.unwrap();
 }
 
-#[cfg(feature = "native-api")]
 async fn check_routed_udp_health() {
     use crate::control::ControlPlane;
     use crate::test_support::routed_udp::{PASSWORD, Peer, dns_reply, front, trojan_peer};
@@ -560,7 +556,7 @@ async fn check_routed_udp_health() {
     listeners.publish(&mut real).unwrap();
     let programs = real.programs.clone().unwrap();
     let (plane, stop_updates) = ControlPlane::tc_health_fixture(config, real).unwrap();
-    let backend = plane.ebpf_handle();
+    let backend = plane.policy_backend_handle();
     let slot = async |id, domain: ProbeDomain, family: IpVersion| {
         backend
             .read()
@@ -587,7 +583,7 @@ async fn check_routed_udp_health() {
             "initial UDPv4 slot {id} for {group}"
         );
     }
-    let manager = plane.group_manager().read().clone();
+    let manager = plane.published().load().group_manager.clone();
     manager
         .set_selector_choice("gated", "second", SelectorNetworks::Tcp)
         .unwrap();
@@ -596,7 +592,7 @@ async fn check_routed_udp_health() {
         .unwrap();
     let alive = plane.alive_set();
     let registry = plane.proxy_registry();
-    let generation = plane.runtime_registry().read().clone();
+    let generation = plane.published().load().runtime_registry.clone();
     let context = ScoreSelectionContext::aggregate(SelectionNetwork::Udp, DOMAIN, FAMILY);
     let plan = |group| manager.dial_plan_for_target(group, &context, None);
     let src = "192.0.2.84".parse().unwrap();

@@ -100,21 +100,38 @@ async fn discovery_withholds_detail_from_callers_without_a_credential() {
             "config_export": "/api/v1/x-honk/config/export",
             "config_import": "/api/v1/x-honk/config/import",
             "config_revisions": "/api/v1/x-honk/config/revisions",
+            "config_revision": "/api/v1/x-honk/config/revisions/{number}",
+            "node_share_link": "/api/v1/x-honk/nodes/{node_id}/share-link",
+            "provider_edit": "/api/v1/x-honk/providers/{provider_id}",
+            "runtime_usage": "/api/v1/x-honk/runtime/usage",
+            "runtime_mode": "/api/v1/x-honk/runtime/mode",
         })
     );
     assert!(full["links"].get("config_export").is_none());
     let resources =
         response_json(app.get("/api/v1/capabilities").send().await.unwrap()).await["resources"]
             .take();
-    for key in [
-        "config_export",
-        "config_import",
-        "config_revisions",
-        "runtime_mode",
-    ] {
+    for key in full["links"]["x-honk"].as_object().unwrap().keys() {
         assert!(resources.get(key).is_none(), "{key}");
-        assert!(resources["x-honk"][key]["available"].is_boolean(), "{key}");
+        if !matches!(
+            key.as_str(),
+            "node_share_link" | "runtime_mode" | "runtime_usage"
+        ) {
+            assert!(resources["x-honk"][key]["available"].is_boolean(), "{key}");
+        }
     }
+    assert_eq!(
+        resources["x-honk"]["node_share_link"],
+        serde_json::json!({"available": true})
+    );
+    assert_eq!(
+        resources["x-honk"]["runtime_mode"],
+        json!({"available":false,"writable":false})
+    );
+    assert_eq!(
+        resources["x-honk"]["runtime_usage"],
+        serde_json::json!({"available":false,"retention_days":90})
+    );
     assert!(resources["config"].get("store").is_none());
     assert_eq!(resources["config"]["x-honk"]["store"], "file");
     let version = response_json(app.get("/api/v1/version").send().await.unwrap()).await;
@@ -482,15 +499,12 @@ async fn native_and_clash_tokens_do_not_cross_authorize() {
     app.control.set_mode_state(mode.clone());
     app.control.start_datapath_flags_coordinator().unwrap();
     let state = Arc::new(ClashState {
-        config: app.control.config_handle(),
-        diagnostics: app.control.diagnostics_handle(),
+        published: app.control.published(),
         stats: app.control.stats_handle(),
         alive_set: app.control.alive_set(),
-        group_manager: app.control.group_manager(),
         cache_db: None,
         connection_tracker: app.control.connection_tracker(),
         proxy_registry: app.control.proxy_registry(),
-        runtime_registry: app.control.runtime_registry(),
         mode_state: mode,
         datapath_flags: app.control.datapath_flags_handle().unwrap(),
         control: Some(app.control.control_client()),
@@ -498,7 +512,6 @@ async fn native_and_clash_tokens_do_not_cross_authorize() {
         secret: "clash-test-only-secret".into(),
         connection_pool: app.control.connection_pool(),
         external_ui: String::new(),
-        router: app.control.traffic_router(),
         log_handle: clash_api::logs::layer::<tracing_subscriber::Registry>().1,
         dns_service: app.control.dns_service(),
         stream_samplers: Arc::new(clash_api::StreamSamplers::new()),

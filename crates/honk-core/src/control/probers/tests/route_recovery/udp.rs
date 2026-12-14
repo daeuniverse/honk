@@ -83,16 +83,15 @@ fn routing_rule(name: &str, address: SocketAddr) -> RoutingRule {
         outbound: RoutingOutbound::Simple(name.into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }
 }
 
 fn selection(plane: &ControlPlane, group: &str, family: IpVersion) -> Option<OwnedTarget> {
-    let managers = plane.group_manager();
-    let manager = managers.read();
+    let manager = plane.published().load().group_manager.clone();
     let context =
         ScoreSelectionContext::aggregate(SelectionNetwork::Udp, ProbeDomain::DataUdp, family);
-    let mut plan = manager.selection_plan_for_target_with_health_fallback(group, &context, None);
+    let mut plan = manager.dial_plan_for_target(group, &context, None).0;
     assert!(plan.entries.len() <= 1);
     let entry = plan.entries.pop()?;
     Some(manager.own_target(Target {
@@ -105,10 +104,14 @@ async fn initialize(handle: &ControlPlaneHandle, client: SocketAddr, target: Soc
     let permit = Arc::new(tokio::sync::Semaphore::new(1))
         .try_acquire_owned()
         .unwrap();
-    let reservation =
-        handle
-            .udp_pool
-            .reserve_or_enqueue(client, target, BUSINESS_REQUEST, permit, &handle.stats);
+    let reservation = handle.udp_pool.reserve_or_enqueue(
+        honk_datapath::ScopeId::HOST,
+        client,
+        target,
+        BUSINESS_REQUEST,
+        permit,
+        &handle.stats,
+    );
     let EndpointReservation::Initializing(lease) = reservation else {
         panic!("expected a fresh UDP initializer");
     };
@@ -129,7 +132,13 @@ async fn business(handle: &ControlPlaneHandle, origin: &UdpSocket) {
     );
     let (len, _) = client.recv_from(&mut buffer).await.unwrap();
     assert_eq!(&buffer[..len], BUSINESS_REPLY);
-    assert!(handle.udp_pool.get(src, dst).unwrap().has_reply());
+    assert!(
+        handle
+            .udp_pool
+            .get(honk_datapath::ScopeId::HOST, src, dst)
+            .unwrap()
+            .has_reply()
+    );
 }
 
 async fn slot(plane: &ControlPlane, group: &str, family: IpVersion) -> bool {
@@ -193,13 +202,13 @@ fn extended_rcode(query: &[u8], reply: &mut Vec<u8>) {
     reply[11] = 1;
     // OPT with extended RCODE 1 and header RCODE 0 is BADVERS (16).
     reply.extend_from_slice(&[0, 0, 41, 4, 208, 1, 0, 0, 0, 0, 0]);
-    assert_eq!(crate::dns::response::response_rcode(reply).unwrap(), 16);
-    let context = crate::dns::query::QueryContext::parse_with_profile(
+    assert_eq!(honk_dns::response::response_rcode(reply).unwrap(), 16);
+    let context = honk_dns::query::QueryContext::parse_with_profile(
         query,
-        crate::dns::query::IngressProfile::Tcp,
+        honk_dns::query::IngressProfile::Tcp,
     )
     .unwrap();
-    crate::dns::response::ResponseTemplate::check(&context, reply).unwrap();
+    honk_dns::response::ResponseTemplate::check(&context, reply).unwrap();
 }
 
 async fn check_recovery(response: Recovery) {
@@ -297,12 +306,11 @@ async fn check_recovery(response: Recovery) {
         routing_rule("only-a", targets[1]),
         routing_rule("bare", targets[2]),
     ];
-    let mut plane = ControlPlane::new(
+    let mut plane = ControlPlane::new_with_dns(
         config.clone(),
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         Router::from_config(&config.routing).unwrap(),
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&config.dns).unwrap(),
         crate::control::tests::support::udp_test_forwarder(),
     )
     .unwrap();
@@ -337,21 +345,18 @@ async fn check_recovery(response: Recovery) {
         })
     });
     let prober = ProxyHttpProber::new(
-        plane.config_handle(),
+        plane.published().downgrade(),
         plane.proxy_registry(),
-        plane.runtime_registry(),
         "HEAD".into(),
-        plane.group_manager(),
     )
     .with_udp_recovery_resolver(resolver);
     alive.set_route_http_probe(Arc::new(prober));
     // Drive the real publisher from health notifications, without starting the
     // listener epoch. Slot writes still come from the admitted routing plan.
     let publisher = Arc::new(OutboundHealthPublisher::new(
-        plane.ebpf_handle(),
-        plane.config_handle(),
+        plane.policy_backend_handle(),
+        plane.published().downgrade(),
         Arc::clone(&plane.active_routing_plan),
-        plane.group_manager(),
         Arc::clone(&alive),
     ));
     let (changed, mut updates) = mpsc::unbounded_channel();
@@ -371,10 +376,10 @@ async fn check_recovery(response: Recovery) {
     let mut clients = Vec::with_capacity(STRIKES);
     for strike in 1..=STRIKES {
         if late != 0 && strike == STRIKES {
-            let manager = plane.group_manager().read().clone();
+            let manager = plane.published().load().group_manager.clone();
             let (target, token) = capture_in_flight(&manager);
             let proxy = plane.proxy_registry();
-            let generation = plane.runtime_registry().read().clone();
+            let generation = plane.published().load().runtime_registry.clone();
             delayed = Some(tokio::spawn(async move {
                 let error = proxy
                     .dial_udp_route(
@@ -397,7 +402,12 @@ async fn check_recovery(response: Recovery) {
         let client = loopback_udp().await;
         let src = client.local_addr().unwrap();
         initialize(&handle, src, targets[1]).await;
-        assert!(handle.udp_pool.get(src, targets[1]).is_none());
+        assert!(
+            handle
+                .udp_pool
+                .get(honk_datapath::ScopeId::HOST, src, targets[1])
+                .is_none()
+        );
         assert_eq!(a_peer.count(), strike + usize::from(delayed.is_some()));
         assert_eq!(b_peer.count(), 0);
         assert_eq!(exit_peer.count(), 0);
@@ -455,16 +465,20 @@ async fn check_recovery(response: Recovery) {
         match response {
             Recovery::OtherGeneration => {
                 // Leave the manager and ticket valid. Only the registry identity changes.
-                let runtimes = plane.runtime_registry();
+                let published = plane.published();
                 let replacement = Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap());
-                let current_manager = plane.group_manager().read().clone();
-                let original = std::mem::replace(&mut *runtimes.write(), replacement);
+                let current_manager = plane.published().load().group_manager.clone();
+                let original = published
+                    .update_for_test(|g| std::mem::replace(&mut g.runtime_registry, replacement));
                 assert!(!original.is_shutdown());
-                assert!(Arc::ptr_eq(&current_manager, &plane.group_manager().read()));
+                assert!(Arc::ptr_eq(
+                    &current_manager,
+                    &plane.published().load().group_manager.clone()
+                ));
                 replaced_registry = Some(original);
             }
             Recovery::OtherSelector => {
-                let manager = plane.group_manager().read().clone();
+                let manager = plane.published().load().group_manager.clone();
                 manager
                     .set_selector_choice("only-a", &b.name, SelectorNetworks::Udp)
                     .unwrap();
@@ -502,13 +516,16 @@ async fn check_recovery(response: Recovery) {
     }
     cycle.await.unwrap();
     if let Some(original) = replaced_registry {
-        let replacement = std::mem::replace(&mut *plane.runtime_registry().write(), original);
+        let replacement = plane
+            .published()
+            .update_for_test(|g| std::mem::replace(&mut g.runtime_registry, original));
         replacement.shutdown().await;
     }
     if response == Recovery::OtherSelector {
         plane
-            .group_manager()
-            .read()
+            .published()
+            .load()
+            .group_manager
             .set_selector_choice("only-a", &a.name, SelectorNetworks::Udp)
             .unwrap();
     }
@@ -656,13 +673,13 @@ async fn collapsed_udp_recovery_rechecks_a_pending_native_send() {
         let mut registry = ProxyRegistry::new();
         registry.register(ProtocolEntry::new(node.protocol(), native.clone()).with_packet(native));
         let generation = OutboundRuntimeRegistry::build(&config.nodes).unwrap();
-        let prober = ProxyHttpProber::new(
-            Arc::new(RwLock::new(Arc::new(config))),
-            Arc::new(registry),
-            Arc::new(parking_lot::RwLock::new(Arc::new(generation))),
-            "HEAD".into(),
-            Arc::new(parking_lot::RwLock::new(Arc::clone(&manager))),
+        let published = PublishedGenerationHandle::fixture(
+            Arc::new(config),
+            Arc::new(Router::new(&[], "direct").unwrap()),
+            Arc::clone(&manager),
+            Arc::new(generation),
         );
+        let prober = ProxyHttpProber::new(published.downgrade(), Arc::new(registry), "HEAD".into());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let probe = prober.probe_route_udp(&alive, &ticket, deadline, ProbeCancellation::default());
         let control = async {
@@ -695,39 +712,50 @@ struct QueuedDnsProbe {
     response: tokio::sync::Mutex<oneshot::Receiver<Vec<u8>>>,
 }
 
-#[async_trait::async_trait]
 impl honk_outbound::proxy::PacketTransport for QueuedDnsProbe {
     fn relay_addr(&self) -> SocketAddr {
         self.peer
     }
 
-    async fn send_packet(&self, _: &[u8]) -> std::io::Result<()> {
-        panic!("composed recovery used an unchecked send");
+    fn start_send<'a>(
+        &'a self,
+        send: honk_outbound::proxy::PacketSend<'a>,
+    ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+        honk_outbound::proxy::SendUdpFuture::stateful(async move {
+            let Some(current) = send.current else {
+                panic!("composed recovery used an unchecked send")
+            };
+            let query = send.data;
+            let permit = self.requests.reserve().await.unwrap();
+            if !current() {
+                return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
+            }
+            permit.send(query.to_vec());
+            Ok(())
+        })
     }
 
-    async fn send_packet_checked(
-        &self,
-        query: &[u8],
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        let permit = self.requests.reserve().await.unwrap();
-        if !current() {
-            return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
-        }
-        permit.send(query.to_vec());
-        Ok(())
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let reply = (&mut *self.response.lock().await).await.unwrap();
-        buf[..reply.len()].copy_from_slice(&reply);
-        Ok((reply.len(), self.peer))
+    fn receive<'a>(
+        &'a self,
+        mut slots: honk_outbound::proxy::PacketSlots<'a>,
+    ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+        honk_outbound::proxy::RecvUdpFuture::new(async move {
+            let buf = slots.first()?;
+            let result: std::io::Result<(usize, std::net::SocketAddr)> = async {
+                let reply = (&mut *self.response.lock().await).await.unwrap();
+                buf[..reply.len()].copy_from_slice(&reply);
+                Ok((reply.len(), self.peer))
+            }
+            .await;
+            Ok(slots.filled(result?))
+        })
     }
 }
 
 #[tokio::test]
 async fn composed_udp_recovery_rechecks_its_ticket_at_queue_admission() {
-    use crate::dns::forwarder::{UdpProbeSend, udp_dns_probe_exchange};
+    use crate::dns::probe::UdpProbeSend;
+    use crate::dns::probe::udp_dns_probe_exchange;
     use honk_outbound::group::DialKey;
     use honk_outbound::proxy::{
         ChainHopFailure, DialRef, NodeFailure, PacketRejection, packet_rejection,

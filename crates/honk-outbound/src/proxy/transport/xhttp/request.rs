@@ -35,9 +35,7 @@ impl RequestTemplate {
             .as_deref()
             .or(tls.sni.as_deref())
             .unwrap_or(node.host());
-        let authority = http::uri::Authority::try_from(
-            super::super::bracket_ipv6_host(host, false).into_owned(),
-        )?;
+        let authority = super::super::bracket_ipv6_host(host).parse()?;
         let (prefix, query) = options
             .path
             .split_once('?')

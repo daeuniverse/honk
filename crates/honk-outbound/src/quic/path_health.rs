@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use quinn::{Connection, VarInt};
+use super::{QuicConnStats, QuicConnection};
 
 use super::metrics::{record_quic_path_stall, record_quic_session_rx_drop};
 use super::{QUIC_SAMPLE_INTERVAL, QuicPathHealth};
@@ -32,19 +32,17 @@ pub(super) fn path_state(epoch: u64, waiting: bool) -> u64 {
 }
 
 impl QuicPathHealth {
-    pub(crate) fn new(conn: &Connection) -> Arc<Self> {
+    pub(crate) fn new(conn: &QuicConnection) -> Arc<Self> {
         let stats = conn.stats();
         let now = path_now_millis();
-        let rtt = stats.path.rtt;
+        let rtt = stats.rtt;
         Arc::new(Self {
             ack_state: AtomicU64::new(0),
-            last_acked_packets: AtomicU64::new(stats.path.acked_ack_eliciting_packets),
-            sampled_acked_packets: AtomicU64::new(stats.path.acked_ack_eliciting_packets),
-            sampled_sent_ack_eliciting_packets: AtomicU64::new(
-                stats.path.sent_ack_eliciting_packets,
-            ),
-            waiting_sent_baseline: AtomicU64::new(stats.path.sent_ack_eliciting_packets),
-            waiting_acked_baseline: AtomicU64::new(stats.path.acked_ack_eliciting_packets),
+            last_acked_packets: AtomicU64::new(stats.acknowledged),
+            sampled_acked_packets: AtomicU64::new(stats.acknowledged),
+            sampled_sent_ack_eliciting_packets: AtomicU64::new(stats.sent_ack_eliciting),
+            waiting_sent_baseline: AtomicU64::new(stats.sent_ack_eliciting),
+            waiting_acked_baseline: AtomicU64::new(stats.acknowledged),
             unacked_since_ms: AtomicU64::new(0),
             last_sample_ms: AtomicU64::new(now),
             send_timeout_ms: AtomicU64::new(duration_millis(bounded_quic_send_timeout(rtt))),
@@ -53,6 +51,7 @@ impl QuicPathHealth {
             )),
             path_stalled: AtomicBool::new(false),
             telemetry_enabled: AtomicBool::new(false),
+            carrier_fault: Default::default(),
         })
     }
 
@@ -180,25 +179,25 @@ impl QuicPathHealth {
         }
     }
 
-    fn apply_sample(&self, stats: quinn::ConnectionStats, now: u64) -> u64 {
+    fn apply_sample(&self, stats: QuicConnStats, now: u64) -> u64 {
         // A newer sampler may have claimed the next interval while this
-        // snapshot was waiting for Quinn's state lock; never publish its
+        // snapshot was waiting for the connection lock; never publish its
         // older RTT after that sampler.
         if self.last_sample_ms.load(Ordering::Acquire) <= now {
-            self.refresh_timing_from_rtt(stats.path.rtt);
+            self.refresh_timing_from_rtt(stats.rtt);
         }
         self.last_sample_ms.fetch_max(now, Ordering::Release);
         self.sampled_acked_packets
-            .fetch_max(stats.path.acked_ack_eliciting_packets, Ordering::Release);
+            .fetch_max(stats.acknowledged, Ordering::Release);
         self.sampled_sent_ack_eliciting_packets
-            .fetch_max(stats.path.sent_ack_eliciting_packets, Ordering::Release);
+            .fetch_max(stats.sent_ack_eliciting, Ordering::Release);
         let current = self.sampled_acked_packets.load(Ordering::Acquire);
         self.note_ack_progress(current);
         self.refresh_unacked_since();
         current
     }
-    /// Refresh Quinn statistics at most once per second on packet send paths.
-    fn refresh_sample(&self, conn: &Connection) -> u64 {
+    /// Refresh statistics at most once per second on packet send paths.
+    fn refresh_sample(&self, conn: &QuicConnection) -> u64 {
         let now = path_now_millis();
         let last = self.last_sample_ms.load(Ordering::Acquire);
         if now.saturating_sub(last) >= QUIC_SAMPLE_INTERVAL.as_millis() as u64
@@ -212,7 +211,7 @@ impl QuicPathHealth {
         self.sampled_acked_packets.load(Ordering::Acquire)
     }
 
-    pub(crate) fn record_send_started(&self, conn: &Connection) -> crate::proxy::QuicSendToken {
+    pub(crate) fn record_send_started(&self, conn: &QuicConnection) -> crate::proxy::QuicSendToken {
         self.refresh_sample(conn);
         loop {
             if self.path_stalled.load(Ordering::Acquire) {
@@ -306,7 +305,7 @@ impl QuicPathHealth {
     pub(crate) fn record_send_success(
         &self,
         token: crate::proxy::QuicSendToken,
-        conn: &Connection,
+        conn: &QuicConnection,
     ) {
         let observed = self.refresh_sample(conn);
         self.complete_send(token, observed);
@@ -315,7 +314,7 @@ impl QuicPathHealth {
     pub(crate) fn record_send_timeout(
         &self,
         token: crate::proxy::QuicSendToken,
-        conn: &Connection,
+        conn: &QuicConnection,
     ) -> bool {
         let observed = self.refresh_sample(conn);
         self.complete_send(token, observed) && self.telemetry_enabled()
@@ -329,7 +328,7 @@ impl QuicPathHealth {
         }
     }
 
-    fn check_stalled(&self, conn: &Connection) -> bool {
+    fn check_stalled(&self, conn: &QuicConnection) -> bool {
         if conn.close_reason().is_some() {
             return false;
         }
@@ -368,30 +367,37 @@ impl QuicPathHealth {
         // An ACK may arrive between the last sample and the claim. Recheck
         // while the mutation bit blocks send completions and ACK samplers.
         let latest = conn.stats();
-        if latest.path.acked_ack_eliciting_packets > self.last_acked_packets.load(Ordering::Acquire)
-        {
+        if latest.acknowledged > self.last_acked_packets.load(Ordering::Acquire) {
             self.sampled_acked_packets
-                .fetch_max(latest.path.acked_ack_eliciting_packets, Ordering::Release);
+                .fetch_max(latest.acknowledged, Ordering::Release);
             self.sampled_sent_ack_eliciting_packets
-                .fetch_max(latest.path.sent_ack_eliciting_packets, Ordering::Release);
+                .fetch_max(latest.sent_ack_eliciting, Ordering::Release);
             self.last_acked_packets
-                .store(latest.path.acked_ack_eliciting_packets, Ordering::Release);
+                .store(latest.acknowledged, Ordering::Release);
             self.waiting_sent_baseline.store(
                 self.sampled_sent_ack_eliciting_packets
                     .load(Ordering::Acquire),
                 Ordering::Release,
             );
             self.waiting_acked_baseline
-                .store(latest.path.acked_ack_eliciting_packets, Ordering::Release);
+                .store(latest.acknowledged, Ordering::Release);
             self.unacked_since_ms.store(0, Ordering::Release);
             let next_epoch = path_epoch(state).wrapping_add(1) & PATH_EPOCH_MASK;
             self.ack_state
                 .store(path_state(next_epoch, false), Ordering::Release);
             return false;
         }
+        self.carrier_fault.record_stall();
         self.path_stalled.store(true, Ordering::Release);
-        conn.close(VarInt::from_u32(0), b"QUIC path stalled");
+        conn.close(0, b"QUIC path stalled");
         true
+    }
+
+    pub(crate) fn stall_episode(&self) -> Option<u64> {
+        if !self.is_stalled() {
+            return None;
+        }
+        crate::proxy::node_failure_episode(&self.carrier_fault.get()?).flatten()
     }
 
     fn path_stall_timeout(&self) -> Duration {
@@ -436,10 +442,10 @@ fn quic_path_stall_timeout_from_rtt(rtt: Duration) -> Duration {
 
 /// Close a shared QUIC path only after a full no-ACK grace period with at
 /// least [`PATH_MIN_UNACKED_SENDS`] unacknowledged ack-eliciting sends. A
-/// local send deadline is congestion queueing, not path evidence: Quinn
+/// local send deadline is congestion queueing, not path evidence: QUIC
 /// parks the send until congestion control frees capacity. Any new packet
 /// acknowledgement clears the clock.
-pub(crate) fn spawn_quic_path_watchdog(conn: Connection, health: Arc<QuicPathHealth>) {
+pub(crate) fn spawn_quic_path_watchdog(conn: QuicConnection, health: Arc<QuicPathHealth>) {
     let _ = crate::runtime::spawn_owned(async move {
         let mut ticker = tokio::time::interval_at(
             tokio::time::Instant::now() + PATH_WATCH_INTERVAL,
@@ -460,4 +466,25 @@ pub(crate) fn spawn_quic_path_watchdog(conn: Connection, health: Arc<QuicPathHea
             }
         }
     });
+}
+
+#[cfg(test)]
+impl Default for QuicPathHealth {
+    fn default() -> Self {
+        Self {
+            ack_state: AtomicU64::new(0),
+            last_acked_packets: AtomicU64::new(0),
+            sampled_acked_packets: AtomicU64::new(0),
+            sampled_sent_ack_eliciting_packets: AtomicU64::new(0),
+            waiting_sent_baseline: AtomicU64::new(0),
+            waiting_acked_baseline: AtomicU64::new(0),
+            unacked_since_ms: AtomicU64::new(0),
+            last_sample_ms: AtomicU64::new(path_now_millis()),
+            send_timeout_ms: AtomicU64::new(1_000),
+            path_stall_timeout_ms: AtomicU64::new(10_000),
+            path_stalled: AtomicBool::new(false),
+            telemetry_enabled: AtomicBool::new(false),
+            carrier_fault: Default::default(),
+        }
+    }
 }

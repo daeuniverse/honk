@@ -1,5 +1,5 @@
-use super::{Session, VmessHandler, VmessStream, uuid};
-use crate::proxy::uot::{self, StreamUotTransport};
+use super::{CHUNK_MAX_LEN, FrameBudget, Session, VmessHandler, VmessStream, uuid};
+use crate::proxy::uot::{self, stream::StreamUotTransport};
 use crate::proxy::{
     AsyncReadWrite, MultiTargetTransport, PacketOutbound, PacketRejection, PacketTransport,
     PreparedUdpTransport, SharedSourceOutbound, TunnelDialOptions, TunnelUnsupported, chain,
@@ -13,41 +13,71 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-impl VmessStream {
-    pub(super) fn start_uot(
-        stream: Box<dyn AsyncReadWrite>,
-        request: (Vec<u8>, Session),
-        gate: Option<oneshot::Receiver<()>>,
+/// Validate the complete destination before acquiring a carrier. Only the
+/// magic-address header is sent at open; setup belongs to the first datagram.
+struct UotRequest {
+    header: (Vec<u8>, Session),
+    target: SocketAddr,
+    domain: Option<Box<str>>,
+    setup: bytes::Bytes,
+}
+
+impl UotRequest {
+    fn new(
+        node: &Node,
+        target: SocketAddr,
+        domain: Option<&str>,
+        tunneled: bool,
     ) -> anyhow::Result<Self> {
-        Self::spawn(stream, request, Some(Box::default()), gate)
+        let setup = uot::request(false, target, domain)?;
+        let header = VmessHandler::request_header(
+            uuid(node)?.as_bytes(),
+            SocketAddr::from(([0; 4], 0)),
+            Some(uot::MAGIC_ADDRESS),
+            tunneled,
+        )?;
+        Ok(Self {
+            header,
+            target,
+            domain: domain.map(Into::into),
+            setup,
+        })
     }
 
-    pub(super) fn commit_uot(
+    fn start(
+        self,
         carrier: Box<dyn AsyncReadWrite>,
-        header: (Vec<u8>, Session),
-        publish: impl FnOnce() -> anyhow::Result<()>,
-    ) -> anyhow::Result<Self> {
+        handoff: Option<bool>,
+        exit: Option<chain::UdpExit>,
+        preparation: transport::TransportPreparation,
+    ) -> anyhow::Result<Arc<StreamUotTransport>> {
+        let budget = Arc::new(FrameBudget::new(usize::from(u16::MAX) * CHUNK_MAX_LEN));
         let (start, gate) = oneshot::channel();
-        let stream = Self::start_uot(carrier, header, Some(gate))?;
+        let stream = VmessStream::spawn(carrier, self.header, Some(budget.clone()), Some(gate))?;
         if start.is_closed() {
             return Err(PacketRejection::Cancelled.into());
         }
-        publish()?;
+        // A rejected publication drops both the start sender and the owned relay.
+        preparation.commit()?;
         start.send(()).map_err(|_| PacketRejection::Cancelled)?;
-        Ok(stream)
+        let mut stream: Box<dyn AsyncReadWrite> = Box::new(stream);
+        if let Some(exit) = exit {
+            stream = chain::hop_carrier(exit.index, stream, true, false);
+        }
+        Ok(Arc::new(
+            StreamUotTransport::new(
+                stream,
+                self.target,
+                self.domain,
+                self.setup,
+                exit.map(|e| e.tls_handoff).or(handoff),
+            )
+            .bounded(budget, exit),
+        ))
     }
 }
 
 impl VmessHandler {
-    fn uot_header(node: &Node, ambiguous_header_io: bool) -> anyhow::Result<(Vec<u8>, Session)> {
-        Self::request_header(
-            uuid(node)?.as_bytes(),
-            SocketAddr::from(([0; 4], 0)),
-            Some(uot::MAGIC_ADDRESS),
-            ambiguous_header_io,
-        )
-    }
-
     async fn prepare_uot_stream<T: ?Sized + Send + Sync + 'static>(
         node: &Node,
         runtime: Option<&Arc<NodeRuntime>>,
@@ -60,49 +90,31 @@ impl VmessHandler {
             node.vmess().unwrap().udp_enabled(),
             "UDP not supported for this VMess node"
         );
-        let header = Self::uot_header(node, false)?;
-        let request = uot::request(false, target, domain)?;
+        let request = UotRequest::new(node, target, domain, false)?;
         let (carrier, preparation) =
             transport::prepare_transport(node, runtime, None, timeout).await?;
         let handoff = chain::native_udp_writer_handoff(node);
-        let domain = domain.map(Box::<str>::from);
         Ok(PreparedUdpTransport::new(async move {
-            let stream = VmessStream::commit_uot(carrier, header, || preparation.commit())?;
-            Ok(project(Arc::new(StreamUotTransport::new(
-                Box::new(stream),
-                target,
-                domain,
-                request,
-                handoff,
-                None,
-            ))))
+            request
+                .start(carrier, handoff, None, preparation)
+                .map(project)
         }))
     }
 
-    async fn open_uot_over(
+    pub(in crate::proxy) async fn open_uot_over(
         node: &Node,
         carrier: Box<dyn AsyncReadWrite>,
         target: SocketAddr,
         domain: Option<&str>,
         options: TunnelDialOptions,
+        exit: Option<chain::UdpExit>,
     ) -> anyhow::Result<Arc<StreamUotTransport>> {
         if !node.supports_tunneled_udp() {
             return Err(TunnelUnsupported("vmess udp").into());
         }
-        let header = Self::uot_header(node, true)?;
-        let request = uot::request(false, target, domain)?;
+        let request = UotRequest::new(node, target, domain, true)?;
         let carrier = transport::wrap_tunnel(node, carrier, options).await?;
-        let exit = chain::UDP_EXIT_HOP.try_with(|exit| *exit).ok();
-        let stream = VmessStream::start_uot(carrier, header, None)?;
-        let stream = chain::locate_udp_exit_stream(Box::new(stream));
-        Ok(Arc::new(StreamUotTransport::new(
-            stream,
-            target,
-            domain.map(Box::from),
-            request,
-            None,
-            exit,
-        )))
+        request.start(carrier, None, exit, transport::TransportPreparation::none())
     }
 }
 
@@ -162,7 +174,7 @@ impl PacketOutbound for VmessHandler {
         domain: Option<&str>,
         options: TunnelDialOptions,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        Ok(Self::open_uot_over(&runtime.node, carrier, target, domain, options).await?)
+        Ok(Self::open_uot_over(&runtime.node, carrier, target, domain, options, None).await?)
     }
 }
 
@@ -175,6 +187,7 @@ impl SharedSourceOutbound for VmessHandler {
         domain: Option<&str>,
         timeout: Duration,
         _speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         Self::prepare_uot_stream(
             &runtime.node,
@@ -195,6 +208,6 @@ impl SharedSourceOutbound for VmessHandler {
         domain: Option<&str>,
         options: TunnelDialOptions,
     ) -> anyhow::Result<Arc<dyn MultiTargetTransport>> {
-        Ok(Self::open_uot_over(&runtime.node, carrier, target, domain, options).await?)
+        Ok(Self::open_uot_over(&runtime.node, carrier, target, domain, options, None).await?)
     }
 }

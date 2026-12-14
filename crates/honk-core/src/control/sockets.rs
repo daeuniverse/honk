@@ -1,11 +1,33 @@
 use super::*;
 
+/// Proves the bypass mark sticks on real TCP and UDP sockets and returns the
+/// cookie of the namespace they were created in.
 #[cfg(target_os = "linux")]
-const IPV6_ORIGDSTADDR_OPT: libc::c_int = 74;
-#[cfg(all(feature = "ebpf", feature = "native-api", target_os = "linux"))]
+pub(crate) fn probe_socket_marks(mark: u32) -> anyhow::Result<u64> {
+    use anyhow::Context as _;
+    use socket2::{Domain, Protocol, Socket, Type};
+    use std::os::fd::AsFd as _;
+
+    let mut cookie = 0;
+    for (label, kind, protocol) in [
+        ("TCP", Type::STREAM, Protocol::TCP),
+        ("UDP", Type::DGRAM, Protocol::UDP),
+    ] {
+        let socket = Socket::new(Domain::IPV4, kind, Some(protocol))
+            .with_context(|| format!("create {label} SO_MARK probe"))?;
+        honk_outbound::util::set_mark_verified(&socket, mark).with_context(|| {
+            format!("capture requires SO_MARK {mark:#x} on {label} sockets (CAP_NET_ADMIN)")
+        })?;
+        cookie = honk_xsk::rtnl::netns_cookie(socket.as_fd())
+            .context("read SO_NETNS_COOKIE (Linux 5.14 or newer)")?;
+    }
+    Ok(cookie)
+}
+
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 const SO_RCVPRIORITY_OPT: libc::c_int = 82;
 
-#[cfg(all(feature = "ebpf", feature = "native-api", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 pub(super) fn set_so_recvpriority(socket: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     let enabled: libc::c_int = 1;
     let status = unsafe {
@@ -41,30 +63,39 @@ pub(super) fn bind_tproxy_tcp(
     addr: SocketAddr,
     _mark: u32,
 ) -> anyhow::Result<std::net::TcpListener> {
-    #[cfg(target_os = "linux")]
+    Ok(in_listener_namespace(
+        "bind TPROXY TCP listener",
+        |transparent| build_tproxy_tcp(addr, transparent),
+    )?)
+}
+
+pub(super) fn daens_netns_exists() -> bool {
+    #[cfg(all(target_os = "linux", feature = "legacy-tc"))]
+    {
+        crate::daens::DAENS_READY.load(std::sync::atomic::Ordering::Acquire)
+    }
+    #[cfg(not(all(target_os = "linux", feature = "legacy-tc")))]
+    {
+        false
+    }
+}
+
+fn in_listener_namespace<T>(
+    _operation: &str,
+    build: impl FnOnce(bool) -> io::Result<T>,
+) -> io::Result<T> {
+    #[cfg(all(target_os = "linux", feature = "legacy-tc"))]
     if daens_netns_exists() {
-        return crate::daens::with_daens_netns("bind TPROXY TCP listener", || {
-            build_tproxy_tcp(addr, true)
+        return crate::daens::with_daens_netns(_operation, || Ok(build(true)?)).map_err(|error| {
+            error
+                .downcast::<io::Error>()
+                .unwrap_or_else(io::Error::other)
         });
     }
-    build_tproxy_tcp(addr, false)
+    build(false)
 }
 
-/// Whether the daens namespace is fully set up (FD-owned namespace +
-/// policy routing live). Only real eBPF mode creates it (mock mode and
-/// tests stay entirely in the host netns), so this flag is the switch
-/// between "bind inside daens" and "bind here".
-#[cfg(target_os = "linux")]
-pub(super) fn daens_netns_exists() -> bool {
-    crate::daens::DAENS_READY.load(std::sync::atomic::Ordering::Acquire)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn daens_netns_exists() -> bool {
-    false
-}
-
-fn build_tproxy_tcp(addr: SocketAddr, transparent: bool) -> anyhow::Result<std::net::TcpListener> {
+fn build_tproxy_tcp(addr: SocketAddr, transparent: bool) -> io::Result<std::net::TcpListener> {
     let domain = if addr.is_ipv4() {
         Domain::IPV4
     } else {
@@ -96,11 +127,9 @@ fn build_tproxy_tcp(addr: SocketAddr, transparent: bool) -> anyhow::Result<std::
 }
 
 // A dead client is reaped after IDLE + INTERVAL * RETRIES = about an hour of silence.
-const CLIENT_KEEPALIVE_IDLE: Duration = Duration::from_secs(3600);
-#[cfg(target_os = "linux")]
-const CLIENT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
-#[cfg(target_os = "linux")]
-const CLIENT_KEEPALIVE_RETRIES: u32 = 4;
+pub(in crate::control) const CLIENT_KEEPALIVE_IDLE: Duration = Duration::from_secs(3600);
+pub(in crate::control) const CLIENT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub(in crate::control) const CLIENT_KEEPALIVE_RETRIES: u8 = 4;
 
 /// Accepted sockets inherit these. A client that vanishes without FIN/RST
 /// otherwise pins its relay and both sockets until the upstream closes; a
@@ -110,7 +139,7 @@ fn set_client_keepalive(socket: &Socket) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let keepalive = keepalive
         .with_interval(CLIENT_KEEPALIVE_INTERVAL)
-        .with_retries(CLIENT_KEEPALIVE_RETRIES);
+        .with_retries(u32::from(CLIENT_KEEPALIVE_RETRIES));
     socket.set_tcp_keepalive(&keepalive)
 }
 
@@ -143,25 +172,22 @@ pub(super) fn bind_tproxy_udp_listeners(
     addr: SocketAddr,
     count: usize,
 ) -> anyhow::Result<Vec<UdpSocket>> {
-    #[cfg(target_os = "linux")]
-    if daens_netns_exists() {
-        return crate::daens::with_daens_netns("bind TPROXY UDP listener group", || {
+    Ok(in_listener_namespace(
+        "bind TPROXY UDP listener group",
+        |transparent| {
             (0..count)
-                .map(|_| build_tproxy_udp(addr, true, true))
+                .map(|_| build_tproxy_udp(addr, true, transparent))
                 .collect()
-        });
-    }
-    (0..count)
-        .map(|_| build_tproxy_udp(addr, true, false))
-        .collect()
+        },
+    )?)
 }
 
-pub(super) fn new_udp_listener_socket(domain: Domain, reuse_port: bool) -> io::Result<Socket> {
+pub(super) fn new_udp_listener_socket(domain: Domain, _reuse_port: bool) -> io::Result<Socket> {
     let socket = Socket::new(domain, Type::DGRAM, None)?;
     socket.set_nonblocking(true)?;
     socket.set_cloexec(true)?;
     #[cfg(target_os = "linux")]
-    if reuse_port {
+    if _reuse_port {
         socket.set_reuse_port(true)?;
     }
     socket.set_reuse_address(true)?;
@@ -194,7 +220,7 @@ fn build_tproxy_udp(
     addr: SocketAddr,
     reuse_port: bool,
     transparent: bool,
-) -> anyhow::Result<UdpSocket> {
+) -> io::Result<UdpSocket> {
     let domain = if addr.is_ipv4() {
         Domain::IPV4
     } else {
@@ -247,7 +273,7 @@ fn build_tproxy_udp(
     let _ = transparent;
 
     socket.bind(&addr.into())?;
-    Ok(UdpSocket::from_std(socket.into())?)
+    UdpSocket::from_std(socket.into())
 }
 
 /// Send a UDP reply for a TPROXY-received datagram using the original
@@ -265,34 +291,22 @@ pub(super) async fn send_udp_reply_from_orig_dst(
     // the original destination with port 53. Anything else (or a failure to
     // create the cached socket) falls through to the one-shot socket below.
     #[cfg(target_os = "linux")]
-    if original_dst.port() == 53 {
-        match send_dns_reply_cached(data, client_addr, original_dst).await {
-            Some(Ok(n)) => {
-                let fallback = &DNS_REPLY_FALLBACK[usize::from(original_dst.is_ipv6())];
-                if fallback.load(std::sync::atomic::Ordering::Relaxed)
-                    && fallback.swap(false, std::sync::atomic::Ordering::Relaxed)
-                {
-                    info!("cached DNS reply socket recovered");
-                }
-                debug!(
-                    "UDP reply sent to {} from {} ({} bytes)",
-                    client_addr, original_dst, n
-                );
-                return Ok(n);
-            }
-            Some(Err(e)) => {
-                debug!(
-                    "UDP reply to {} from {} failed: {}",
-                    client_addr, original_dst, e
-                );
-                return Err(e);
-            }
-            None => { /* cached socket unavailable — one-shot fallback */ }
+    let cached = if original_dst.port() == DNS_REPLY_SOURCE_PORT {
+        send_dns_reply_cached(data, client_addr, original_dst).await
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let cached = None;
+    let sent = match cached {
+        Some(result) => result,
+        None => {
+            new_udp_reply_socket(original_dst)?
+                .send_to(data, client_addr)
+                .await
         }
-    }
-
-    let udp = new_udp_reply_socket(original_dst)?;
-    match udp.send_to(data, client_addr).await {
+    };
+    match sent {
         Ok(n) => {
             debug!(
                 "UDP reply sent to {} from {} ({} bytes)",
@@ -320,46 +334,31 @@ pub(super) async fn send_udp_reply_from_orig_dst(
 /// in, so after creation it may be used from any (host-netns) worker thread.
 /// In mock mode there is no daens and the socket is created in the current
 /// (host) netns.
-#[cfg(target_os = "linux")]
 pub(super) fn new_udp_reply_socket(original_dst: SocketAddr) -> io::Result<UdpSocket> {
-    if daens_netns_exists() {
-        return crate::daens::with_daens_netns("create UDP reply socket", || {
-            build_udp_reply_socket(original_dst).map_err(anyhow::Error::from)
-        })
-        .map_err(into_io_error);
-    }
-    build_udp_reply_socket(original_dst)
+    in_listener_namespace("create UDP reply socket", |_| {
+        build_udp_reply_socket(original_dst, false)
+    })
 }
 
-/// Non-Linux fallback: no daens netns exists; create the socket in the
-/// current namespace.
-#[cfg(not(target_os = "linux"))]
-pub(super) fn new_udp_reply_socket(original_dst: SocketAddr) -> io::Result<UdpSocket> {
-    build_udp_reply_socket(original_dst)
-}
-
-/// Flatten a `with_daens_netns` error back into an `io::Error`, preserving
-/// the original `io::Error` (and its kind) when the scoped closure produced
-/// one.
 #[cfg(target_os = "linux")]
-fn into_io_error(e: anyhow::Error) -> io::Error {
-    e.downcast::<io::Error>()
-        .unwrap_or_else(|e| io::Error::other(e.to_string()))
+fn configure_udp_reply_sndbuf(socket: &Socket, cached_dns: bool) {
+    let _ = socket.set_send_buffer_size(if cached_dns { 2 << 20 } else { 512 << 10 });
 }
 
-fn build_udp_reply_socket(original_dst: SocketAddr) -> io::Result<UdpSocket> {
-    let domain = if original_dst.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-    let socket = Socket::new(domain, Type::DGRAM, None)?;
+fn build_udp_reply_socket(original_dst: SocketAddr, cached_dns: bool) -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::for_address(original_dst), Type::DGRAM, None)?;
     socket.set_nonblocking(true)?;
     socket.set_reuse_address(true)?;
-
     #[cfg(target_os = "linux")]
-    set_ip_transparent(&socket, original_dst.is_ipv6())?;
-
+    {
+        if cached_dns && original_dst.is_ipv6() {
+            socket.set_only_v6(true)?;
+        }
+        configure_udp_reply_sndbuf(&socket, cached_dns);
+        set_ip_transparent(&socket, original_dst.is_ipv6())?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cached_dns;
     socket.bind(&original_dst.into())?;
     UdpSocket::from_std(socket.into())
 }
@@ -381,30 +380,17 @@ fn build_udp_reply_socket(original_dst: SocketAddr) -> io::Result<UdpSocket> {
 // netns it was created in no matter which worker thread sends through it —
 // creation in daens, use from anywhere.
 #[cfg(target_os = "linux")]
-static DNS_REPLY_SOCK_V4: Mutex<Option<Arc<UdpSocket>>> = Mutex::new(None);
-#[cfg(target_os = "linux")]
-static DNS_REPLY_SOCK_V6: Mutex<Option<Arc<UdpSocket>>> = Mutex::new(None);
+static DNS_REPLY_SOCKETS: [Mutex<Option<Arc<UdpSocket>>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// Per-family flag set while cached DNS replies fall back to one-shot
 /// sockets, so a persistent failure warns once per episode, not per reply.
 #[cfg(target_os = "linux")]
-static DNS_REPLY_FALLBACK: [std::sync::atomic::AtomicBool; 2] = [
-    std::sync::atomic::AtomicBool::new(false),
-    std::sync::atomic::AtomicBool::new(false),
-];
+static DNS_REPLY_FALLBACK: [std::sync::atomic::AtomicBool; 2] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 2];
 
 /// Source port every DNS reply is sent from (the port clients send queries to).
 #[cfg(target_os = "linux")]
 const DNS_REPLY_SOURCE_PORT: u16 = 53;
-
-#[cfg(target_os = "linux")]
-fn dns_reply_socket_cache(is_v6: bool) -> &'static Mutex<Option<Arc<UdpSocket>>> {
-    if is_v6 {
-        &DNS_REPLY_SOCK_V6
-    } else {
-        &DNS_REPLY_SOCK_V4
-    }
-}
 
 /// Create the cached transparent UDP reply socket for one address family.
 /// Same socket setup as the one-shot path, but bound to :53 so the per-send
@@ -416,47 +402,26 @@ fn dns_reply_socket_cache(is_v6: bool) -> &'static Mutex<Option<Arc<UdpSocket>>>
 /// Mock mode has no daens and creates the socket in the current netns.
 #[cfg(target_os = "linux")]
 fn new_dns_reply_socket(is_v6: bool) -> io::Result<UdpSocket> {
-    if daens_netns_exists() {
-        return crate::daens::with_daens_netns("create cached DNS reply socket", || {
-            build_dns_reply_socket(is_v6).map_err(anyhow::Error::from)
-        })
-        .map_err(into_io_error);
-    }
-    build_dns_reply_socket(is_v6)
-}
-
-#[cfg(target_os = "linux")]
-fn build_dns_reply_socket(is_v6: bool) -> io::Result<UdpSocket> {
-    let domain = if is_v6 { Domain::IPV6 } else { Domain::IPV4 };
-    let socket = Socket::new(domain, Type::DGRAM, None)?;
-    socket.set_nonblocking(true)?;
-    socket.set_reuse_address(true)?;
-    if is_v6 {
-        socket.set_only_v6(true)?;
-    }
-
-    set_ip_transparent(&socket, is_v6)?;
-
-    let bind_addr = if is_v6 {
-        SocketAddr::new(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-            DNS_REPLY_SOURCE_PORT,
+    in_listener_namespace("create cached DNS reply socket", |_| {
+        build_udp_reply_socket(
+            SocketAddr::new(
+                if is_v6 {
+                    std::net::Ipv6Addr::UNSPECIFIED.into()
+                } else {
+                    std::net::Ipv4Addr::UNSPECIFIED.into()
+                },
+                DNS_REPLY_SOURCE_PORT,
+            ),
+            true,
         )
-    } else {
-        SocketAddr::new(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-            DNS_REPLY_SOURCE_PORT,
-        )
-    };
-    socket.bind(&bind_addr.into())?;
-    UdpSocket::from_std(socket.into())
+    })
 }
 
 /// Get the cached DNS reply socket for the family, creating it lazily on
 /// first use.
 #[cfg(target_os = "linux")]
 fn get_dns_reply_socket(is_v6: bool) -> io::Result<Arc<UdpSocket>> {
-    let cache = dns_reply_socket_cache(is_v6);
+    let cache = &DNS_REPLY_SOCKETS[usize::from(is_v6)];
     if let Some(sock) = cache.lock().unwrap().as_ref() {
         return Ok(Arc::clone(sock));
     }
@@ -464,11 +429,7 @@ fn get_dns_reply_socket(is_v6: bool) -> io::Result<Arc<UdpSocket>> {
     // and drop ours.
     let new_sock = Arc::new(new_dns_reply_socket(is_v6)?);
     let mut guard = cache.lock().unwrap();
-    if let Some(sock) = guard.as_ref() {
-        return Ok(Arc::clone(sock));
-    }
-    *guard = Some(Arc::clone(&new_sock));
-    Ok(new_sock)
+    Ok(Arc::clone(guard.get_or_insert(new_sock)))
 }
 
 /// Replace the cached socket after a send failure — unless another thread
@@ -477,7 +438,7 @@ fn get_dns_reply_socket(is_v6: bool) -> io::Result<Arc<UdpSocket>> {
 /// with the returned socket before reporting an error.
 #[cfg(target_os = "linux")]
 fn replace_dns_reply_socket(is_v6: bool, old: &Arc<UdpSocket>) -> io::Result<Arc<UdpSocket>> {
-    let cache = dns_reply_socket_cache(is_v6);
+    let cache = &DNS_REPLY_SOCKETS[usize::from(is_v6)];
     let mut guard = cache.lock().unwrap();
     if let Some(cur) = guard.as_ref()
         && !Arc::ptr_eq(cur, old)
@@ -523,23 +484,31 @@ async fn send_dns_reply_cached(
     original_dst: SocketAddr,
 ) -> Option<io::Result<usize>> {
     let is_v6 = original_dst.is_ipv6();
-    let sock = match get_dns_reply_socket(is_v6) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::logging::warn_on_entry!(
-                !DNS_REPLY_FALLBACK[usize::from(is_v6)]
-                    .swap(true, std::sync::atomic::Ordering::Relaxed),
-                "cached DNS reply socket unavailable ({}); falling back to one-shot",
-                e
-            );
-            return None;
-        }
+    use std::sync::atomic::Ordering::Relaxed;
+    let fallback = &DNS_REPLY_FALLBACK[usize::from(is_v6)];
+    let available = |result: io::Result<Arc<UdpSocket>>, operation: &str| {
+        result
+            .inspect_err(|error| {
+                crate::logging::warn_on_entry!(
+                    !fallback.swap(true, Relaxed),
+                    "cached DNS reply socket {operation} ({error}); falling back to one-shot"
+                );
+            })
+            .ok()
     };
-    let first = sock
-        .async_io(Interest::WRITABLE, || {
-            sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
-        })
-        .await;
+    let sock = available(get_dns_reply_socket(is_v6), "unavailable")?;
+    let send = async |sock: &UdpSocket| {
+        let n = sock
+            .async_io(Interest::WRITABLE, || {
+                pktinfo::sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
+            })
+            .await?;
+        if fallback.load(Relaxed) && fallback.swap(false, Relaxed) {
+            info!("cached DNS reply socket recovered");
+        }
+        Ok(n)
+    };
+    let first = send(&sock).await;
     match first {
         Ok(n) => return Some(Ok(n)),
         Err(e) if send_error_is_destination_specific(&e) => {
@@ -553,110 +522,12 @@ async fn send_dns_reply_cached(
             );
         }
     }
-    let sock = match replace_dns_reply_socket(is_v6, &sock) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::logging::warn_on_entry!(
-                !DNS_REPLY_FALLBACK[usize::from(is_v6)]
-                    .swap(true, std::sync::atomic::Ordering::Relaxed),
-                "cached DNS reply socket rebuild failed ({}); falling back to one-shot",
-                e
-            );
-            return None;
-        }
-    };
-    Some(
-        sock.async_io(Interest::WRITABLE, || {
-            sendmsg_with_src(sock.as_raw_fd(), data, original_dst.ip(), 0, client_addr)
-        })
-        .await,
-    )
+    let sock = available(replace_dns_reply_socket(is_v6, &sock), "rebuild failed")?;
+    Some(send(&sock).await)
 }
 
-/// Send a datagram to `dst` with `src_ip` as the source address via pktinfo
-/// ancillary data. The source port is the socket's bound port (53).
-#[cfg(target_os = "linux")]
-fn sendmsg_with_src(
-    fd: RawFd,
-    data: &[u8],
-    src_ip: std::net::IpAddr,
-    src_ifindex: u32,
-    dst: SocketAddr,
-) -> io::Result<usize> {
-    let dst_addr = socket2::SockAddr::from(dst);
-    let mut iov = libc::iovec {
-        iov_base: data.as_ptr() as *mut libc::c_void,
-        iov_len: data.len(),
-    };
-    let mut cmsg_buf = CmsgStorage::new();
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = dst_addr.as_ptr() as *mut libc::c_void;
-    msg.msg_namelen = dst_addr.len();
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.bytes.as_mut_ptr() as *mut libc::c_void;
-
-    let payload_len = match src_ip {
-        std::net::IpAddr::V4(_) => std::mem::size_of::<libc::in_pktinfo>(),
-        std::net::IpAddr::V6(_) => std::mem::size_of::<libc::in6_pktinfo>(),
-    };
-    // Exact control length for a single cmsg (a receive buffer would use the
-    // full buffer length instead).
-    msg.msg_controllen = unsafe { libc::CMSG_SPACE(payload_len as _) } as _;
-
-    unsafe {
-        let hdr = libc::CMSG_FIRSTHDR(&msg);
-        if hdr.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "pktinfo cmsg buffer too small",
-            ));
-        }
-        match src_ip {
-            std::net::IpAddr::V4(ip) => {
-                (*hdr).cmsg_level = libc::IPPROTO_IP;
-                (*hdr).cmsg_type = libc::IP_PKTINFO;
-                (*hdr).cmsg_len = libc::CMSG_LEN(payload_len as _) as _;
-                let pktinfo = libc::CMSG_DATA(hdr) as *mut libc::in_pktinfo;
-                (*pktinfo).ipi_ifindex = src_ifindex as libc::c_int;
-                (*pktinfo).ipi_spec_dst = libc::in_addr {
-                    s_addr: u32::from(ip).to_be(),
-                };
-                (*pktinfo).ipi_addr = libc::in_addr { s_addr: 0 };
-            }
-            std::net::IpAddr::V6(ip) => {
-                (*hdr).cmsg_level = libc::IPPROTO_IPV6;
-                (*hdr).cmsg_type = libc::IPV6_PKTINFO;
-                (*hdr).cmsg_len = libc::CMSG_LEN(payload_len as _) as _;
-                let pktinfo = libc::CMSG_DATA(hdr) as *mut libc::in6_pktinfo;
-                (*pktinfo).ipi6_addr = libc::in6_addr {
-                    s6_addr: ip.octets(),
-                };
-                (*pktinfo).ipi6_ifindex = src_ifindex;
-            }
-        }
-        let n = libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT);
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(n as usize)
-    }
-}
-
-pub(super) async fn send_to_with_src(
-    socket: &UdpSocket,
-    data: &[u8],
-    src_ip: std::net::IpAddr,
-    src_ifindex: u32,
-    dst: SocketAddr,
-) -> io::Result<usize> {
-    socket
-        .async_io(Interest::WRITABLE, || {
-            sendmsg_with_src(socket.as_raw_fd(), data, src_ip, src_ifindex, dst)
-        })
-        .await
-}
-
+#[cfg(packet_datapath)]
+pub(super) mod pktinfo;
 // Accommodate IPv6 ORIGDST, PKTINFO, packet mark and optional priority records.
 // Capacity is validated when each batch is built.
 const CMSG_CONTROL_CAPACITY: usize = 256;
@@ -712,7 +583,6 @@ pub(super) struct UdpRecvMeta {
     pub(super) packet_dst_ip: Option<std::net::IpAddr>,
     pub(super) packet_ifindex: Option<u32>,
     pub(super) packet_mark: Option<u32>,
-    #[cfg(any(feature = "native-api", test))]
     pub(super) packet_priority: Option<u32>,
     pub(super) local_addr: SocketAddr,
 }
@@ -746,7 +616,7 @@ pub(super) struct UdpRecvBatch {
     results: [Option<io::Result<UdpRecvPacket>>; UDP_RECV_BATCH_SIZE],
     received: usize,
     limit: usize,
-    #[cfg(all(feature = "ebpf", feature = "native-api", target_os = "linux"))]
+    #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
     trace: Option<crate::ebpf::real::receive_trace::ReceiveRegistration>,
 }
 
@@ -782,12 +652,12 @@ impl UdpRecvBatch {
             results: std::array::from_fn(|_| None),
             received: 0,
             limit: UDP_RECV_BATCH_SIZE,
-            #[cfg(all(feature = "ebpf", feature = "native-api", target_os = "linux"))]
+            #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
             trace: None,
         })
     }
 
-    #[cfg(all(feature = "ebpf", feature = "native-api", target_os = "linux"))]
+    #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
     pub(super) fn enable_trace(
         &mut self,
         socket: &UdpSocket,
@@ -800,7 +670,7 @@ impl UdpRecvBatch {
         self.register_trace(socket, &trace)
     }
 
-    #[cfg(all(feature = "ebpf", feature = "native-api", target_os = "linux"))]
+    #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
     fn register_trace(
         &mut self,
         socket: &UdpSocket,
@@ -851,7 +721,7 @@ impl UdpRecvBatch {
             message.msg_controllen = CMSG_CONTROL_CAPACITY as _;
         }
 
-        #[cfg(all(feature = "ebpf", feature = "native-api", target_os = "linux"))]
+        #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
         let trace_armed = self.trace.as_mut().is_some_and(|trace| trace.begin(fd));
 
         // SAFETY: every mmsghdr points to live, disjoint storage above and the
@@ -866,7 +736,7 @@ impl UdpRecvBatch {
             )
         };
         let receive_error = (count < 0).then(io::Error::last_os_error);
-        #[cfg(all(feature = "ebpf", feature = "native-api", target_os = "linux"))]
+        #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
         let trace_packets = self
             .trace
             .as_mut()
@@ -928,7 +798,7 @@ impl UdpRecvBatch {
                     message.msg_hdr.msg_flags,
                     local_addr,
                 )?;
-                #[cfg(all(feature = "ebpf", feature = "native-api", target_os = "linux"))]
+                #[cfg(all(feature = "legacy-tc", target_os = "linux"))]
                 let meta = if let Some(packets) = trace_packets {
                     UdpRecvMeta {
                         packet_priority: crate::ebpf::real::receive_trace::packet_priority(
@@ -987,9 +857,7 @@ pub(super) fn parse_cmsg_control(
     let mut packet_dst_ip = None;
     let mut packet_ifindex = None;
     let mut packet_mark = None;
-    #[cfg(any(feature = "native-api", test))]
     let mut packet_priority = None;
-    #[cfg(any(feature = "native-api", test))]
     let mut priority_seen = false;
     while offset < control.len() {
         if control.len() - offset < header_len {
@@ -1030,7 +898,7 @@ pub(super) fn parse_cmsg_control(
                     io::Error::new(io::ErrorKind::InvalidData, "malformed IPv4 ORIGDST cmsg")
                 })?;
             original_dst_cmsg = Some(original_dst);
-        } else if cmsg.cmsg_level == libc::SOL_IPV6 && cmsg.cmsg_type == IPV6_ORIGDSTADDR_OPT {
+        } else if cmsg.cmsg_level == libc::SOL_IPV6 && cmsg.cmsg_type == libc::IPV6_ORIGDSTADDR {
             if original_dst_cmsg.is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1073,7 +941,6 @@ pub(super) fn parse_cmsg_control(
             // SAFETY: the exact native-u32 payload length was checked above.
             packet_mark = Some(unsafe { std::ptr::read_unaligned(data.as_ptr().cast::<u32>()) });
         } else if cmsg.cmsg_level == libc::SOL_SOCKET && cmsg.cmsg_type == libc::SO_PRIORITY {
-            #[cfg(any(feature = "native-api", test))]
             {
                 packet_priority = if priority_seen {
                     None
@@ -1106,7 +973,6 @@ pub(super) fn parse_cmsg_control(
         packet_dst_ip,
         packet_ifindex,
         packet_mark,
-        #[cfg(any(feature = "native-api", test))]
         packet_priority,
         local_addr,
     })
@@ -1131,7 +997,7 @@ fn original_dst_from_cmsg(
             u16::from_be(sin.sin_port),
         ));
     }
-    if cmsg_level == libc::SOL_IPV6 && cmsg_type == IPV6_ORIGDSTADDR_OPT {
+    if cmsg_level == libc::SOL_IPV6 && cmsg_type == libc::IPV6_ORIGDSTADDR {
         if data.len() != std::mem::size_of::<libc::sockaddr_in6>() {
             return None;
         }
@@ -1172,9 +1038,13 @@ fn packet_info_from_cmsg(
         }
         let pktinfo =
             unsafe { std::ptr::read_unaligned(data.as_ptr().cast::<libc::in6_pktinfo>()) };
+        #[cfg(target_os = "android")]
+        let ifindex = u32::try_from(pktinfo.ipi6_ifindex).ok()?;
+        #[cfg(not(target_os = "android"))]
+        let ifindex = pktinfo.ipi6_ifindex;
         return Some((
             std::net::IpAddr::V6(std::net::Ipv6Addr::from(pktinfo.ipi6_addr.s6_addr)),
-            pktinfo.ipi6_ifindex,
+            ifindex,
         ));
     }
     None

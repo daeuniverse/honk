@@ -152,13 +152,8 @@ struct ProbeRequest {
     transport: Vec<Transport>,
     ip_version: RequestedFamily,
     warmth: Warmth,
-    #[serde(default, deserialize_with = "present_members")]
+    #[serde(default, deserialize_with = "super::body::present")]
     members: Option<Members>,
-}
-fn present_members<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Members>, D::Error> {
-    Members::deserialize(deserializer).map(Some)
 }
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

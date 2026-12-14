@@ -1,12 +1,11 @@
-use super::udp_dial::{UdpPrepare, UdpStaggerCallbacks, prepare_udp_plan};
+use super::udp_dial::{UdpStaggerCallbacks, prepare_udp_plan};
 use super::*;
 use crate::control::retirement_worker::RetirementPort;
 use crate::control::udp_endpoint::UdpEndpoint;
-use crate::dns::query::{IngressProfile, is_exact_dns_query, validate_exact_dns_query};
-#[cfg(feature = "native-api")]
-pub(super) mod reload_harness;
-pub(super) mod support;
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+use honk_dns::query::{IngressProfile, is_exact_dns_query, validate_exact_dns_query};
+use honk_outbound::alive::HealthSignal::{ForceDown, ProbeFailure, ProbeSuccess};
+pub(crate) mod support;
+#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
 use support::KernelUdpReplySocketFactory;
 use support::{
     FailingUdpTestReplySocketFactory, UdpTestHandler, UdpTestMode, addr, assert_udp_outbound,
@@ -16,22 +15,65 @@ use support::{
 };
 
 mod admission;
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 mod bond_binding;
 mod diagnostics;
 mod dns_tcp_ownership;
 mod dns_udp_ownership;
 mod health;
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 mod nfqueue_retirement;
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 mod tcp_binding;
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 mod tcp_tuple_reuse;
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 mod udp_fullcone;
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+mod verification;
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 mod vlan_frames;
+
+#[tokio::test]
+async fn shutdown_intent_wakes_all_waiters_before_a_blocked_command_send() {
+    let plane = control_plane(Config::default());
+    let signal = plane.shutdown_intent();
+    let commands = plane.command_sender();
+    let _reserved = commands
+        .reserve_many(commands.max_capacity())
+        .await
+        .unwrap();
+    let (ready, mut registered) = tokio::sync::mpsc::channel(2);
+    let mut waiters = tokio::task::JoinSet::new();
+    for _ in 0..2 {
+        let signal = Arc::clone(&signal);
+        let ready = ready.clone();
+        waiters.spawn(async move {
+            let notified = signal.wait();
+            tokio::pin!(notified);
+            assert!(futures::poll!(&mut notified).is_pending());
+            ready.send(()).await.unwrap();
+            notified.await;
+        });
+    }
+    for _ in 0..2 {
+        registered.recv().await.unwrap();
+    }
+    let request = async {
+        signal.request();
+        commands.send(ControlCommand::Shutdown).await.unwrap();
+    };
+    tokio::pin!(request);
+    assert!(futures::poll!(&mut request).is_pending());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        for _ in 0..2 {
+            waiters.join_next().await.unwrap().unwrap();
+        }
+        signal.wait().await;
+    })
+    .await
+    .expect("all current and late shutdown waiters progress while command admission is blocked");
+    assert!(futures::poll!(&mut request).is_pending());
+}
 
 #[tokio::test]
 async fn health_push_re_resolves_after_reload_writer() {
@@ -61,40 +103,43 @@ async fn health_push_re_resolves_after_reload_writer() {
         ],
     );
     let old_config = Arc::new(old_config);
-    let config = Arc::new(RwLock::new(Arc::clone(&old_config)));
-    let group_manager: SharedGroupManager = Arc::new(parking_lot::RwLock::new(Arc::new(
-        GroupManager::new(&old_config.groups, &old_config.nodes),
-    )));
+    let published = PublishedGenerationHandle::for_config((*old_config).clone());
+    let group_manager: Arc<parking_lot::RwLock<Arc<GroupManager>>> =
+        Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
+            &old_config.groups,
+            &old_config.nodes,
+        ))));
     let compile = |config: &Arc<Config>, generation| {
         let router = Router::from_config(&config.routing).unwrap();
         let plan = Arc::new(ControlPlane::compile_routing_plan(config, &router).unwrap());
-        routing_matcher::ActiveRoutingPlan::new(plan, &group_manager.read(), generation, config)
+        routing_matcher::ActiveRoutingPlan::new(plan, &group_manager.read(), generation)
     };
     let routing_plan = Arc::new(parking_lot::RwLock::new(compile(&old_config, 1)));
     let alive_set = Arc::new(AliveDialerSet::new());
-    let ebpf: Arc<RwLock<Box<dyn EbpfBackend>>> = Arc::new(RwLock::new(Box::new(
+    let ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> = Arc::new(RwLock::new(Box::new(
         crate::ebpf::mock::MockEbpfBackend::new(),
     )));
     let health_publisher = Arc::new(runtime::OutboundHealthPublisher::new(
         Arc::clone(&ebpf),
-        Arc::clone(&config),
+        published.downgrade(),
         Arc::clone(&routing_plan),
-        Arc::clone(&group_manager),
         Arc::clone(&alive_set),
     ));
 
-    let mut config_writer = config.write().await;
     let mut backend_writer = ebpf.write().await;
     backend_writer.set_outbound_alive(2, 1, 0, false).unwrap();
     backend_writer.set_outbound_alive(3, 1, 0, false).unwrap();
-    *config_writer = Arc::new(new_config.clone());
     *group_manager.write() = Arc::new(GroupManager::new(&new_config.groups, &new_config.nodes));
-    *routing_plan.write() = compile(&config_writer, 2);
+    let new_config = Arc::new(new_config);
+    *routing_plan.write() = compile(&new_config, 2);
 
     let update = tokio::spawn(Arc::clone(&health_publisher).publish(Some(node.id), Some((1, 0))));
     tokio::task::yield_now().await;
     assert!(!update.is_finished());
-    drop(config_writer);
+    published.update_for_test(|g| {
+        g.config = new_config;
+        g.group_manager = group_manager.read().clone();
+    });
     tokio::task::yield_now().await;
     assert!(!update.is_finished());
     drop(backend_writer);
@@ -105,7 +150,7 @@ async fn health_push_re_resolves_after_reload_writer() {
     assert!(backend.get_outbound_alive(3, 1, 0).unwrap());
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 #[test]
 fn nfqueue_actor_queue_bounds_small_and_max_payloads() {
     let stats = Arc::new(StatsManager::new());
@@ -140,7 +185,7 @@ fn nfqueue_actor_queue_bounds_small_and_max_payloads() {
     assert_eq!(empty.actor_oldest_age_nanos, 0);
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 #[tokio::test]
 async fn nfqueue_startup_degradation_clears_config_and_effective_flag() {
     use honk_ebpf_common::{DATAPATH_FLAG_NFQ_ENABLED, DATAPATH_FLAG_NFQ_READY};
@@ -149,12 +194,11 @@ async fn nfqueue_startup_degradation_clears_config_and_effective_flag() {
     config.global.nfqueue_enable = true;
     let backend = crate::ebpf::mock::MockEbpfBackend::new();
     let writes = backend.datapath_flags_writes.clone();
-    let mut control = ControlPlane::new(
+    let mut control = ControlPlane::new_with_dns(
         config,
         Box::new(backend),
         Router::new(&[], "direct").unwrap(),
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap();
@@ -170,7 +214,7 @@ async fn nfqueue_startup_degradation_clears_config_and_effective_flag() {
         .await;
 
     assert!(!enabled);
-    assert!(!control.config_handle().read().await.global.nfqueue_enable);
+    assert!(!control.published().load().config.global.nfqueue_enable);
     control
         .datapath_flags_handle()
         .expect("datapath flags coordinator")
@@ -183,7 +227,7 @@ async fn nfqueue_startup_degradation_clears_config_and_effective_flag() {
         0
     );
 
-    let current = control.config_handle().read().await.clone();
+    let current = control.published().load().config.clone();
     let mut candidate = current.as_ref().clone();
     candidate.global.nfqueue_enable = true;
     candidate.global.check_tolerance_ms += 1;
@@ -201,7 +245,7 @@ async fn nfqueue_startup_degradation_clears_config_and_effective_flag() {
             .reload_runtime_config(candidate.clone(), Default::default())
             .await
     );
-    let active = control.config_handle().read().await.clone();
+    let active = control.published().load().config.clone();
     assert!(!active.global.nfqueue_enable);
     assert_eq!(
         active.global.check_tolerance_ms,
@@ -209,7 +253,7 @@ async fn nfqueue_startup_degradation_clears_config_and_effective_flag() {
     );
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 #[test]
 fn nfqueue_actor_acquires_slow_permits_only_at_dequeue() {
     let limit = Arc::new(tokio::sync::Semaphore::new(1));
@@ -226,7 +270,7 @@ fn nfqueue_actor_acquires_slow_permits_only_at_dequeue() {
     assert!(queue.dequeue(0, true).is_some());
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 #[test]
 fn nfqueue_token_retry_backoff_caps_at_thirty_seconds() {
     let mut backoff = NfqueueTokenRetryBackoff::default();
@@ -270,12 +314,11 @@ async fn startup_failure_drops_saturated_control_receiver() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut config = Config::default();
     config.dns.bind = format!("tcp://{}", listener.local_addr().unwrap());
-    let mut control_plane = ControlPlane::new(
+    let mut control_plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         Router::new(&[], "direct").unwrap(),
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap();
@@ -454,7 +497,7 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
     config.global.nfqueue_enable = false;
     config.global.tcp_check_url = vec!["https://quic.example.test:9443/generate_204".into()];
     let cp = control_plane(config.clone());
-    let manager = cp.group_manager();
+    let manager = cp.published().load().group_manager.clone();
     let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handler = Arc::new(UdpTestHandler {
         mode: UdpTestMode::DnsResponse {
@@ -466,7 +509,6 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
         honk_outbound::proxy::ProtocolEntry::new(node.protocol(), handler.clone())
             .with_packet(handler),
     );
-    let runtime = cp.runtime_registry();
     let resolver: crate::outbound::ResolveHook = Arc::new(|_host, port| {
         Box::pin(async move { Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]) })
     });
@@ -474,27 +516,21 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
         config.global.tcp_check_url[0].clone(),
         Some(resolver),
         Arc::default(),
+        true,
     );
-    let context =
-        probers::quic_probe_context(quic_target.resolve().await.unwrap().as_ref().unwrap());
-    assert_eq!(context.network, SelectionNetwork::Udp);
-    assert_eq!(context.probe_domain, ProbeDomain::DataUdp);
-    assert_eq!(context.target_family, Some(IpVersion::V4));
+    let target = quic_target.resolve().await.unwrap().unwrap();
+    assert_eq!(target.addr, "127.0.0.1:9443".parse().unwrap());
     assert_eq!(
-        context.target,
-        Some(ScoreTarget::domain("quic.example.test", 9443))
+        target.identity,
+        ScoreTarget::domain("quic.example.test", 9443)
     );
-    let budget_before = manager
-        .read()
-        .score_budget_counters("score", SelectionNetwork::Udp);
+    let budget_before = manager.score_budget_counters("score", SelectionNetwork::Udp);
     let prober = probers::ProxyUdpProber::new(
-        cp.config_handle(),
+        cp.published().downgrade(),
         Arc::new(registry),
-        runtime,
         cp.stats_handle(),
         probers::UdpDnsProbeTarget::new(vec!["127.0.0.1:53".into()], None),
         Some(Arc::new(quic_target)),
-        manager.clone(),
     );
     let mut candidate = config.clone();
     candidate.global.tcp_check_url = vec!["https://changed.example.test:9444/new".into()];
@@ -505,6 +541,7 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
     let result = honk_outbound::alive::UdpProber::probe_udp(
         &prober,
         node.id,
+        honk_outbound::alive::UdpProbeDomains::BOTH,
         Duration::from_millis(30),
         Default::default(),
     )
@@ -519,14 +556,12 @@ async fn quic_failure_trains_score_without_failing_dns_udp_health() {
     );
     assert_eq!(dials.load(std::sync::atomic::Ordering::Relaxed), 2);
     assert_eq!(
-        manager
-            .read()
-            .score_budget_counters("score", SelectionNetwork::Udp),
+        manager.score_budget_counters("score", SelectionNetwork::Udp),
         budget_before,
         "configured probes must not become business outcomes or fund trials",
     );
     assert!(!accepted);
-    assert_eq!(cp.config_handle().read().await.as_ref(), &config);
+    assert_eq!(cp.published().load().config.as_ref(), &config);
 }
 
 #[tokio::test]
@@ -547,9 +582,9 @@ async fn quic_probe_still_runs_when_dns_target_resolution_is_refused() {
         groups: vec![group.clone()],
         ..Config::default()
     };
-    let manager: SharedGroupManager = Arc::new(parking_lot::RwLock::new(Arc::new(
-        GroupManager::new(&[group], std::slice::from_ref(&node)),
-    )));
+    let manager: Arc<parking_lot::RwLock<Arc<GroupManager>>> = Arc::new(parking_lot::RwLock::new(
+        Arc::new(GroupManager::new(&[group], std::slice::from_ref(&node))),
+    ));
     let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handler = Arc::new(UdpTestHandler {
         mode: UdpTestMode::CountDialError {
@@ -565,23 +600,38 @@ async fn quic_probe_still_runs_when_dns_target_resolution_is_refused() {
         honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
             .unwrap(),
     )));
-    let resolver: crate::outbound::ResolveHook = Arc::new(|_host, port| {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let dns_gate = Arc::clone(&release);
+    let resumed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dns_resumed = Arc::clone(&resumed);
+    let resolver: crate::outbound::ResolveHook = Arc::new(move |_host, port| {
+        release.notify_one();
         Box::pin(async move { Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]) })
     });
     let quic_target = probers::QuicScoreProbeTarget::new(
         "https://quic.example.test:9443/generate_204".into(),
         Some(resolver),
         Arc::default(),
+        true,
+    );
+    let published = PublishedGenerationHandle::fixture(
+        Arc::new(config),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        manager.clone().read().clone(),
+        runtime.read().clone(),
     );
     let prober = probers::ProxyUdpProber::new(
-        Arc::new(RwLock::new(Arc::new(config))),
+        published.downgrade(),
         Arc::new(registry),
-        runtime,
         Arc::new(StatsManager::new()),
         probers::UdpDnsProbeTarget::new(
             vec!["denied.example:53".into()],
-            Some(Arc::new(|_, _| {
-                Box::pin(async {
+            Some(Arc::new(move |_, _| {
+                let gate = Arc::clone(&dns_gate);
+                let resumed = Arc::clone(&dns_resumed);
+                Box::pin(async move {
+                    gate.notified().await;
+                    resumed.store(true, std::sync::atomic::Ordering::Relaxed);
                     Err(anyhow::Error::new(
                         honk_outbound::proxy::PacketRejection::Capacity,
                     ))
@@ -589,17 +639,21 @@ async fn quic_probe_still_runs_when_dns_target_resolution_is_refused() {
             })),
         ),
         Some(Arc::new(quic_target)),
-        manager.clone(),
     );
 
     let result = honk_outbound::alive::UdpProber::probe_udp(
         &prober,
         node.id,
-        Duration::from_millis(30),
+        honk_outbound::alive::UdpProbeDomains::BOTH,
+        Duration::from_secs(1),
         Default::default(),
     )
     .await;
     assert!(result.dns.is_none(), "DNS health result: {result:?}");
+    assert!(
+        resumed.load(std::sync::atomic::Ordering::Relaxed),
+        "QUIC resolution blocked behind DNS"
+    );
     assert!(
         matches!(result.data_path, Some(Err(_))),
         "the Score QUIC probe must be attempted despite DNS initialization refusal: {result:?}"
@@ -618,14 +672,22 @@ async fn ready_udp_endpoint(
     let slow_permit = Arc::new(tokio::sync::Semaphore::new(1))
         .try_acquire_owned()
         .unwrap();
-    let mut lease = match pool.reserve_or_enqueue(client, dst, b"bootstrap", slow_permit, stats) {
+    let mut lease = match pool.reserve_or_enqueue(
+        honk_datapath::ScopeId::HOST,
+        client,
+        dst,
+        b"bootstrap",
+        slow_permit,
+        stats,
+    ) {
         crate::control::udp_endpoint::EndpointReservation::Initializing(lease) => lease,
         _ => panic!("test endpoint must reserve a fresh lease"),
     };
     let endpoint = Arc::new(UdpEndpoint::new(transport, relay, udp_test_node().id));
     let queue_rx = lease.take_queue_receiver().unwrap();
-    let reply_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let reply_socket = super::udp_endpoint::ReplySocket::loopback(lease.scope()).await;
     let mut driver = pool.spawn_driver(
+        honk_datapath::ScopeId::HOST,
         client,
         dst,
         lease.generation(),
@@ -669,7 +731,10 @@ async fn routing_reload_retires_direct_udp_sockets_but_unrelated_reload_preserve
         .unwrap()
         .unwrap();
     assert_eq!(&packet[..len], b"first");
-    let first = plane.udp_pool.get(client, target).unwrap();
+    let first = plane
+        .udp_pool
+        .get(honk_datapath::ScopeId::HOST, client, target)
+        .unwrap();
     assert!(
         plane
             .reload_runtime_config(config.clone(), Default::default())
@@ -701,14 +766,19 @@ async fn routing_reload_retires_direct_udp_sockets_but_unrelated_reload_preserve
             outbound: honk_config::routing::RoutingOutbound::Simple("direct".into()),
             priority: 0,
             must: false,
-            mark: 0x321,
+            mark: Some(0x321),
         });
     assert!(
         plane
             .reload_runtime_config(config, Default::default())
             .await
     );
-    assert!(plane.udp_pool.get(client, target).is_none());
+    assert!(
+        plane
+            .udp_pool
+            .get(honk_datapath::ScopeId::HOST, client, target)
+            .is_none()
+    );
     serve_test_udp_to(&handle, client, target, b"new mark")
         .await
         .unwrap();
@@ -719,7 +789,10 @@ async fn routing_reload_retires_direct_udp_sockets_but_unrelated_reload_preserve
     assert_eq!(&packet[..len], b"new mark");
     assert!(!Arc::ptr_eq(
         &first,
-        &plane.udp_pool.get(client, target).unwrap()
+        &plane
+            .udp_pool
+            .get(honk_datapath::ScopeId::HOST, client, target)
+            .unwrap()
     ));
     assert!(plane.udp_pool.shutdown().await.joined);
 }
@@ -861,19 +934,19 @@ fn strict_dns_query_requires_forwarder_parseable_question() {
     // The wire's empty label chain is the root, not a malformed empty domain.
     let root = dns_query_with_qname(&[0x00]);
     assert_eq!(
-        crate::dns::forwarder::parse_dns_question(&root),
+        honk_dns::wire::parse_dns_question(&root),
         Some((".".into(), 1))
     );
     assert!(is_exact_dns_query(&root));
 
     // Non-UTF8 / binary label is wire-shaped but not consumer-parseable.
     let binary = dns_query_with_qname(&[0x01, 0xff, 0x00]);
-    assert!(crate::dns::forwarder::parse_dns_question(&binary).is_none());
+    assert!(honk_dns::wire::parse_dns_question(&binary).is_none());
     assert!(!is_exact_dns_query(&binary));
 
     // Ordinary UTF-8 name remains accepted by both.
     let ok = dns_query_payload();
-    assert!(crate::dns::forwarder::parse_dns_question(&ok).is_some());
+    assert!(honk_dns::wire::parse_dns_question(&ok).is_some());
     assert!(is_exact_dns_query(&ok));
 }
 
@@ -1225,10 +1298,10 @@ fn dae0_internal_addr_covers_real_dae0_addresses() {
     // addresses assigned by the netns setup; this pins the crate-root
     // DAENS_* strings to the DAE0_* constants in honk-ebpf-common.
     for s in [
-        crate::daens::DAENS_HOST_IPV6,
-        crate::daens::DAENS_PEER_IPV6,
-        crate::daens::DAENS_HOST_IP,
-        crate::daens::DAENS_PEER_IP,
+        crate::dae0_addresses::DAENS_HOST_IPV6,
+        crate::dae0_addresses::DAENS_PEER_IPV6,
+        crate::dae0_addresses::DAENS_HOST_IP,
+        crate::dae0_addresses::DAENS_PEER_IP,
     ] {
         let ip: std::net::IpAddr = s.parse().unwrap();
         assert!(
@@ -1335,11 +1408,11 @@ fn domain_reality_exact_match_same_family() {
     let v4: std::net::IpAddr = "104.20.22.25".parse().unwrap();
     let v6: std::net::IpAddr = "2606:4700:10::6814:1619".parse().unwrap();
     assert_eq!(
-        domain_reality_outcome(v4, &[v4], &[]),
+        domain_reality_outcome(v4, &[v4], &[], false),
         RealityOutcome::ExactMatch
     );
     assert_eq!(
-        domain_reality_outcome(v6, &[], &[v6]),
+        domain_reality_outcome(v6, &[], &[v6], false),
         RealityOutcome::ExactMatch
     );
 }
@@ -1351,7 +1424,7 @@ fn domain_reality_ipv6_conn_ipv4_only_answers_trusts_sni() {
     let a1: std::net::IpAddr = "172.66.165.79".parse().unwrap();
     let a2: std::net::IpAddr = "104.20.22.25".parse().unwrap();
     assert_eq!(
-        domain_reality_outcome(conn_v6, &[a1, a2], &[]),
+        domain_reality_outcome(conn_v6, &[a1, a2], &[], false),
         RealityOutcome::OtherFamilyOnly
     );
 }
@@ -1361,12 +1434,12 @@ fn domain_reality_same_family_wrong_ip_is_mismatch() {
     let conn: std::net::IpAddr = "1.2.3.4".parse().unwrap();
     let other: std::net::IpAddr = "8.8.8.8".parse().unwrap();
     assert_eq!(
-        domain_reality_outcome(conn, &[other], &[]),
+        domain_reality_outcome(conn, &[other], &[], false),
         RealityOutcome::Mismatch
     );
     // Empty both families → mismatch (resolve returned nothing useful).
     assert_eq!(
-        domain_reality_outcome(conn, &[], &[]),
+        domain_reality_outcome(conn, &[], &[], false),
         RealityOutcome::Mismatch
     );
 }
@@ -1383,8 +1456,8 @@ fn source_routed_dns_resolver(
     }
 
     #[async_trait::async_trait]
-    impl crate::dns::forwarder::DnsUpstreamPool for SourceRoutedUpstream {
-        async fn query(&self, upstream_name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    impl crate::dns::fixtures::WireFixture for SourceRoutedUpstream {
+        async fn answer(&self, upstream_name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
             self.queries
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let ip = if upstream_name == "selected" {
@@ -1420,24 +1493,25 @@ fn source_routed_dns_resolver(
         },
         ..Default::default()
     };
-    let router = Arc::new(crate::dns::routing::DnsRouter::new_from_dns_config(
-        &config,
-    )?);
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
     let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let forwarder = Arc::new(
-        crate::dns::forwarder::DnsForwarder::new(
+    let forwarder = {
+        let mut dns = (*(router)).clone();
+        dns.cache.enabled = false;
+        dns.cache.max_size = 1;
+        crate::dns::fixtures::scripted(
+            dns,
             Arc::new(SourceRoutedUpstream {
                 selected_ip,
                 fallback_ip,
                 queries: Arc::clone(&queries),
             }),
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(1))),
-            router,
         )
-        .with_cache_enabled(false)
-        .with_policy_from_config(&config)?,
-    );
-    Ok((DnsResolver::with_forwarder(&config, forwarder)?, queries))
+    };
+    Ok((
+        DnsResolver::with_service(crate::dns::DnsService::standalone(forwarder)),
+        queries,
+    ))
 }
 
 fn tls_client_hello(sni: &str) -> Vec<u8> {
@@ -1460,14 +1534,20 @@ pub(in crate::control) async fn store_active_tcp_flow(
         client_addr.port(),
         6,
     );
-    handle.ebpf.write().await.tcp_conn_state_store(
-        &tuples,
-        &honk_ebpf_common::conn::ConnState {
-            state: honk_ebpf_common::conn::TcpState::TcpStateActive as u8,
-            last_seen_ns: 1,
-            ..Default::default()
-        },
-    )?;
+    handle
+        .ebpf
+        .write()
+        .await
+        .tc_mut()
+        .unwrap()
+        .tcp_conn_state_store(
+            &tuples,
+            &honk_ebpf_common::conn::ConnState {
+                state: honk_ebpf_common::conn::TcpState::TcpStateActive as u8,
+                last_seen_ns: 1,
+                ..Default::default()
+            },
+        )?;
     Ok(())
 }
 
@@ -1574,7 +1654,9 @@ async fn udp_domain_reality_uses_client_source() -> anyhow::Result<()> {
         .next()
         .expect("ready UDP endpoint must be tracked");
     assert_eq!(tracked.domain.as_deref(), Some("source.test"));
-    handle.udp_pool.remove(client, original_dst);
+    handle
+        .udp_pool
+        .remove(honk_datapath::ScopeId::HOST, client, original_dst);
     Ok(())
 }
 
@@ -1610,7 +1692,9 @@ async fn udp_domain_plus_passes_sniffed_proxy_target_without_rerouting() -> anyh
         .expect("UDP transport dial was captured");
     assert_eq!(target, original_dst);
     assert_eq!(domain.as_deref(), Some("source.test"));
-    handle.udp_pool.remove(client, original_dst);
+    handle
+        .udp_pool
+        .remove(honk_datapath::ScopeId::HOST, client, original_dst);
     Ok(())
 }
 
@@ -1668,13 +1752,12 @@ async fn tcp_proxy_protocols_pass_domain_without_local_resolution() -> anyhow::R
             "127.0.0.2".parse()?,
             "127.0.0.3".parse()?,
         )?;
-        let dns_forwarder = dns_resolver.forwarder();
-        let plane = ControlPlane::new(
+        let dns_forwarder = dns_resolver.service().resources();
+        let plane = ControlPlane::new_with_dns(
             config,
             Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
             router,
             Arc::new(registry),
-            dns_resolver,
             dns_forwarder,
         )?;
         let handle = plane.spawn_handle();
@@ -1753,17 +1836,17 @@ async fn tcp_flow_over_a_chain_crosses_every_hop() -> anyhow::Result<()> {
         ..Default::default()
     });
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?;
     plane
-        .group_manager()
-        .read()
+        .published()
+        .load()
+        .group_manager
         .set_selector_choice("G", "via", honk_outbound::group::SelectorNetworks::Both)
         .unwrap();
     let handle = plane.spawn_handle();
@@ -1795,7 +1878,7 @@ async fn tcp_flow_over_a_chain_crosses_every_hop() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
+async fn tcp_accounting_updates_before_close_without_a_listener() -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -1811,58 +1894,20 @@ async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
         nodes: config.nodes.iter().map(|node| node.id).collect(),
         ..Default::default()
     });
-    #[cfg(feature = "native-api")]
-    {
-        config.experimental.native_api.enabled = true;
-        config.experimental.native_api.allow_anonymous_loopback = true;
-    }
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?;
     plane
-        .group_manager()
-        .read()
+        .published()
+        .load()
+        .group_manager
         .set_selector_choice("G", "direct", honk_outbound::group::SelectorNetworks::Both)
         .unwrap();
-    #[cfg(feature = "native-api")]
-    let mut plane = plane;
-    #[cfg(feature = "native-api")]
-    let (native, api_url, http) = {
-        plane.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
-            4,
-            Arc::new(support::UdpTestReplySocketFactory),
-        ));
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let address = listener.local_addr()?;
-        let state = crate::native_api::NativeState::new(
-            &mut plane,
-            address,
-            std::time::SystemTime::now(),
-            std::time::Instant::now(),
-        )
-        .await?;
-        let server = crate::native_api::NativeServer::start(listener, Arc::new(state));
-        let url = format!("http://{address}/api/v1/runtime");
-        let http = reqwest::Client::builder().no_proxy().build()?;
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let body: serde_json::Value =
-                    http.get(&url).send().await.unwrap().json().await.unwrap();
-                if body["traffic"]["sampled_at"].is_string() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        (server, url, http)
-    };
     let handle = plane.spawn_handle();
     let retirement = support::TestRetirement::start(&handle);
     handle.connection_tracker.disable_api();
@@ -1883,44 +1928,6 @@ async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
     assert!(!task.is_finished());
     let totals = handle.stats.snapshot();
     assert_eq!((totals["G"].tx_bytes, totals["G"].rx_bytes), (6, 8));
-    #[cfg(feature = "native-api")]
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let body: serde_json::Value = http
-                .get(&api_url)
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            if body["traffic"]["rates"]["upload_bytes_per_second"]
-                .as_str()
-                .is_some_and(|rate| rate.parse::<u64>().unwrap() > 0)
-            {
-                assert_eq!(body["traffic"]["bytes"]["upload"], "6");
-                assert_eq!(body["traffic"]["bytes"]["download"], "8");
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
-    #[cfg(feature = "native-api")]
-    {
-        let url = api_url.replace("runtime", "connections");
-        let before: serde_json::Value = http.get(&url).send().await?.json().await?;
-        assert_eq!(before["tcp"][0]["outbound"], "G");
-        handle
-            .group_manager
-            .read()
-            .set_selector_choice("G", "block", honk_outbound::group::SelectorNetworks::Both)
-            .unwrap();
-        let after: serde_json::Value = http.get(&url).send().await?.json().await?;
-        assert_eq!(after["tcp"][0]["id"], before["tcp"][0]["id"]);
-        assert_eq!(after["tcp"][0]["outbound"], "G");
-    }
-
     client.shutdown().await?;
     upstream.shutdown().await?;
     drop(client);
@@ -1928,46 +1935,6 @@ async fn native_tcp_accounting_updates_before_close() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(5), task).await???;
     let totals = handle.stats.snapshot();
     assert_eq!((totals["G"].tx_bytes, totals["G"].rx_bytes), (6, 8));
-    #[cfg(feature = "native-api")]
-    {
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        let body: serde_json::Value = http.get(&api_url).send().await?.json().await?;
-        assert_eq!(body["traffic"]["rates"]["upload_bytes_per_second"], "0");
-        assert_eq!(body["traffic"]["rates"]["download_bytes_per_second"], "0");
-        assert_eq!(body["traffic"]["bytes"]["upload"], "6");
-        handle
-            .group_manager
-            .read()
-            .set_selector_choice("G", "direct", honk_outbound::group::SelectorNetworks::Both)
-            .unwrap();
-        let echo = UdpSocket::bind("127.0.0.1:0").await?;
-        let udp_client = UdpSocket::bind("127.0.0.1:0").await?;
-        let source = udp_client.local_addr()?;
-        let target = echo.local_addr()?;
-        serve_test_udp_to(&handle, source, target, b"packet").await?;
-        let mut packet = [0; 16];
-        let (size, sender) =
-            tokio::time::timeout(Duration::from_secs(3), echo.recv_from(&mut packet)).await??;
-        assert_eq!(&packet[..size], b"packet");
-        echo.send_to(&packet[..size], sender).await?;
-        let (size, _) =
-            tokio::time::timeout(Duration::from_secs(3), udp_client.recv_from(&mut packet))
-                .await??;
-        assert_eq!(&packet[..size], b"packet");
-        let body: serde_json::Value = http
-            .get(api_url.replace("runtime", "connections?type=udp"))
-            .send()
-            .await?
-            .json()
-            .await?;
-        assert_eq!(body["udp"][0]["outbound"], "G");
-        assert_eq!(body["udp"][0]["upload_bytes"], "6");
-        assert_eq!(body["udp"][0]["download_bytes"], "6");
-        let totals = handle.stats.snapshot();
-        assert_eq!((totals["G"].tx_bytes, totals["G"].rx_bytes), (12, 14));
-        handle.udp_pool.remove(source, target);
-        native.shutdown().await;
-    }
     retirement.join(&handle).await?;
     Ok(())
 }
@@ -2021,12 +1988,11 @@ async fn tcp_idle_relay_survives_conn_state_sweep() -> anyhow::Result<()> {
     config.global.dial_mode = "ip".to_string();
     config.routing.default_outbound = "direct".to_string();
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(mock),
         router,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?;
     let handle = plane.spawn_handle();
@@ -2049,7 +2015,10 @@ async fn tcp_idle_relay_survives_conn_state_sweep() -> anyhow::Result<()> {
     .await?;
 
     let synthetic_now = TCP_CONN_STATE_ESTABLISHED_TIMEOUT_NS + stale_timestamp + 1;
-    let janitor = BpfJanitor::new(handle.ebpf.clone(), handle.tcp_flow_pins.clone());
+    let janitor = BpfJanitor::new(
+        handle.tc_kernel.clone().unwrap(),
+        handle.tcp_flow_pins.clone(),
+    );
     assert_eq!(
         janitor.cleanup_conn_state_for_test(synthetic_now).await,
         (0, 1)
@@ -2059,7 +2028,9 @@ async fn tcp_idle_relay_survives_conn_state_sweep() -> anyhow::Result<()> {
         (0, 1)
     );
     {
-        let backend = handle.ebpf.read().await;
+        let backend = tokio::sync::RwLockReadGuard::map(handle.ebpf.read().await, |backend| {
+            backend.tc().unwrap()
+        });
         assert!(backend.conn_state_lookup(&tuples)?.is_some());
         assert!(backend.redirect_track_lookup(&redirect_key)?.is_some());
     }
@@ -2090,7 +2061,9 @@ async fn tcp_idle_relay_survives_conn_state_sweep() -> anyhow::Result<()> {
     handler_result??;
 
     {
-        let backend = handle.ebpf.read().await;
+        let backend = tokio::sync::RwLockReadGuard::map(handle.ebpf.read().await, |backend| {
+            backend.tc().unwrap()
+        });
         assert!(backend.conn_state_lookup(&tuples)?.is_none());
     }
     assert!(handle.tcp_flow_pins.snapshot().is_empty());
@@ -2111,8 +2084,8 @@ async fn tcp_dns_write_error_is_returned_without_tcp_fallthrough() -> anyhow::Re
     }
 
     #[async_trait::async_trait]
-    impl crate::dns::forwarder::DnsUpstreamPool for BlockingUpstream {
-        async fn query(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    impl crate::dns::fixtures::WireFixture for BlockingUpstream {
+        async fn answer(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
             self.entered.notify_one();
             self.release.notified().await;
             Ok(dns_response_payload())
@@ -2161,12 +2134,11 @@ async fn tcp_dns_write_error_is_returned_without_tcp_fallthrough() -> anyhow::Re
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
 
-    let mut plane = ControlPlane::new(
+    let mut plane = ControlPlane::new_with_dns(
         config,
         Box::new(backend),
         router,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?;
     plane.dns_controller = production_dns_controller_with_upstream(Arc::new(BlockingUpstream {
@@ -2245,12 +2217,11 @@ async fn tcp_marked_direct_handoff_relays_and_balances_stats() -> anyhow::Result
     config.global.dial_mode = "ip".into();
     config.routing.default_outbound = "direct".into();
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(backend),
         router,
         Arc::new(ProxyRegistry::default_resolver()?),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
         udp_test_forwarder(),
     )?;
     let handle = plane.spawn_handle();
@@ -2314,7 +2285,7 @@ async fn tcp_setup_timeout_releases_admitted_candidate() -> anyhow::Result<()> {
     task.await??;
 
     assert!(handle.connection_tracker.snapshot().is_empty());
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     let permit =
         tokio::time::timeout(Duration::from_millis(100), generation.acquire_dial_permit()).await?;
     drop(permit);
@@ -2383,14 +2354,20 @@ async fn tcp_tracker_keeps_the_dial_selection_snapshot() -> anyhow::Result<()> {
         client_addr.port(),
         6,
     );
-    handle.ebpf.write().await.tcp_conn_state_store(
-        &tuples,
-        &honk_ebpf_common::conn::ConnState {
-            state: honk_ebpf_common::conn::TcpState::TcpStateActive as u8,
-            last_seen_ns: 1,
-            ..Default::default()
-        },
-    )?;
+    handle
+        .ebpf
+        .write()
+        .await
+        .tc_mut()
+        .unwrap()
+        .tcp_conn_state_store(
+            &tuples,
+            &honk_ebpf_common::conn::ConnState {
+                state: honk_ebpf_common::conn::TcpState::TcpStateActive as u8,
+                last_seen_ns: 1,
+                ..Default::default()
+            },
+        )?;
     let task_handle = handle.clone();
     let mut task =
         tokio::spawn(async move { task_handle.serve_connection(accepted, client_addr).await });
@@ -2403,12 +2380,17 @@ async fn tcp_tracker_keeps_the_dial_selection_snapshot() -> anyhow::Result<()> {
         }
     }
     assert_eq!(
-        handle.group_manager.read().selection_chain("devops"),
+        handle
+            .published
+            .load()
+            .group_manager
+            .selection_chain("devops"),
         vec!["devops", "hk-140"]
     );
     handle
+        .published
+        .load()
         .group_manager
-        .read()
         .set_selector_choice(
             "devops",
             "us-163",
@@ -2416,7 +2398,11 @@ async fn tcp_tracker_keeps_the_dial_selection_snapshot() -> anyhow::Result<()> {
         )
         .unwrap();
     assert_eq!(
-        handle.group_manager.read().selection_chain("devops"),
+        handle
+            .published
+            .load()
+            .group_manager
+            .selection_chain("devops"),
         vec!["devops", "us-163"]
     );
 
@@ -2470,6 +2456,7 @@ async fn udp_tracker_uses_the_udp_selection_snapshot() -> anyhow::Result<()> {
         "traffic",
         vec![tcp_node.clone(), udp_node.clone()],
         vec![Group {
+            tcp_udp_affinity: false,
             name: "traffic".into(),
             policy: honk_config::group::GroupPolicy::URLTest,
             nodes: vec![tcp_node.id, udp_node.id],
@@ -2477,34 +2464,35 @@ async fn udp_tracker_uses_the_udp_selection_snapshot() -> anyhow::Result<()> {
         }],
     );
     let handle = udp_test_handle(config, UdpTestMode::Success, 1);
-    handle.alive_set.record_probe_latency(
+    handle.alive_set.apply_signal(ProbeSuccess(
         tcp_node.id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(10),
-    );
-    handle.alive_set.record_probe_latency(
+    ));
+    handle.alive_set.apply_signal(ProbeSuccess(
         udp_node.id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(100),
-    );
-    handle.alive_set.record_probe_latency(
+    ));
+    handle.alive_set.apply_signal(ProbeSuccess(
         tcp_node.id,
         ProbeDomain::DataUdp,
         IpVersion::V4,
         Duration::from_millis(100),
-    );
-    handle.alive_set.record_probe_latency(
+    ));
+    handle.alive_set.apply_signal(ProbeSuccess(
         udp_node.id,
         ProbeDomain::DataUdp,
         IpVersion::V4,
         Duration::from_millis(10),
-    );
+    ));
     assert_eq!(
         handle
+            .published
+            .load()
             .group_manager
-            .read()
             .select_node_for_domain("traffic", ProbeDomain::Tcp, IpVersion::V4)
             .expect("TCP selection")
             .name,
@@ -2512,8 +2500,9 @@ async fn udp_tracker_uses_the_udp_selection_snapshot() -> anyhow::Result<()> {
     );
     assert_eq!(
         handle
+            .published
+            .load()
             .group_manager
-            .read()
             .select_node_for_domain("traffic", ProbeDomain::DataUdp, IpVersion::V4)
             .expect("UDP selection")
             .name,
@@ -2521,15 +2510,17 @@ async fn udp_tracker_uses_the_udp_selection_snapshot() -> anyhow::Result<()> {
     );
     assert_eq!(
         handle
+            .published
+            .load()
             .group_manager
-            .read()
             .selection_chain_for_network("traffic", crate::group::SelectionNetwork::Tcp),
         vec!["traffic", "tcp-node"]
     );
     assert_eq!(
         handle
+            .published
+            .load()
             .group_manager
-            .read()
             .selection_chain_for_network("traffic", crate::group::SelectionNetwork::Udp),
         vec!["traffic", "udp-node"]
     );
@@ -2543,9 +2534,11 @@ async fn udp_tracker_uses_the_udp_selection_snapshot() -> anyhow::Result<()> {
         .expect("ready UDP endpoint must be tracked");
     assert_eq!(tracked.proxy, "udp-node");
     assert_eq!(tracked.chains, vec!["udp-node", "traffic"]);
-    handle
-        .udp_pool
-        .remove(addr("10.0.0.2:53000"), addr("203.0.113.2:443"));
+    handle.udp_pool.remove(
+        honk_datapath::ScopeId::HOST,
+        addr("10.0.0.2:53000"),
+        addr("203.0.113.2:443"),
+    );
     Ok(())
 }
 
@@ -2935,11 +2928,11 @@ async fn udp_node_dead_before_production_dial_has_zero_dials_and_sends() {
         crate::outbound::ProbeDomain::DataUdp,
         crate::outbound::ProbeDomain::DnsUdp,
     ] {
-        handle.alive_set.report_unavailable_forced(
+        handle.alive_set.apply_signal(ForceDown(
             udp_test_node().id,
             domain,
             crate::outbound::IpVersion::V4,
-        );
+        ));
     }
     serve_test_udp(&handle).await.unwrap();
 
@@ -2961,11 +2954,11 @@ async fn udp_dns_udp_liveness_keeps_explicit_node_selectable_in_production() {
         1,
     );
 
-    handle.alive_set.report_unavailable_forced(
+    handle.alive_set.apply_signal(ForceDown(
         udp_test_node().id,
         crate::outbound::ProbeDomain::DataUdp,
         crate::outbound::IpVersion::V4,
-    );
+    ));
     serve_test_udp(&handle).await.unwrap();
 
     assert_eq!(dials.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -3060,17 +3053,26 @@ async fn udp_production_death_during_unbound_preparation_prevents_send() {
     // TCP death triggers the production removal callback; both UDP domains
     // becoming unavailable ensure the scheduler's completion recheck rejects
     // the transport before it can become a winner.
-    handle.alive_set.report_unavailable_forced(
+    handle.alive_set.apply_signal(ForceDown(
         udp_test_node().id,
         crate::outbound::ProbeDomain::DataUdp,
         crate::outbound::IpVersion::V4,
-    );
-    handle.alive_set.report_unavailable_forced(
+    ));
+    handle.alive_set.apply_signal(ForceDown(
         udp_test_node().id,
         crate::outbound::ProbeDomain::DnsUdp,
         crate::outbound::IpVersion::V4,
-    );
-    handle.alive_set.mark_dead(udp_test_node().id);
+    ));
+    for ipver in [
+        crate::outbound::IpVersion::V4,
+        crate::outbound::IpVersion::V6,
+    ] {
+        handle.alive_set.apply_signal(ProbeFailure(
+            udp_test_node().id,
+            crate::outbound::ProbeDomain::Tcp,
+            ipver,
+        ));
+    }
     assert!(
         !handle.udp_pool.is_empty(),
         "speculative transport preparation must not bind its lease before a winner exists"
@@ -3157,7 +3159,7 @@ fn production_dns_controller(
     upstream_calls: Arc<std::sync::atomic::AtomicUsize>,
     response: Vec<u8>,
 ) -> Arc<crate::control::dns_control::DnsController> {
-    use crate::dns::forwarder::{DnsForwarder, DnsUpstreamPool};
+    use crate::dns::fixtures::WireFixture;
 
     struct CountingUpstream {
         calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -3165,8 +3167,8 @@ fn production_dns_controller(
     }
 
     #[async_trait::async_trait]
-    impl DnsUpstreamPool for CountingUpstream {
-        async fn query(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    impl WireFixture for CountingUpstream {
+        async fn answer(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.response.clone())
         }
@@ -3176,23 +3178,15 @@ fn production_dns_controller(
         calls: upstream_calls,
         response,
     });
-    let router =
-        Arc::new(
-            crate::dns::routing::DnsRouter::new_from_dns_config(
-                &honk_config::dns::DnsConfig::default(),
-            )
-            .unwrap(),
-        );
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            upstream,
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(
-                16,
-            ))),
-            router,
-        )
-        .with_cache_enabled(false),
-    );
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(
+        &honk_config::dns::DnsConfig::default(),
+    ));
+    let forwarder = {
+        let mut dns = (*(router)).clone();
+        dns.cache.enabled = false;
+        dns.cache.max_size = 16;
+        crate::dns::fixtures::scripted(dns, upstream)
+    };
     Arc::new(crate::control::dns_control::DnsController::new(
         forwarder,
         Arc::new(tokio::sync::RwLock::new(Box::new(
@@ -3213,25 +3207,17 @@ fn dns_response_payload() -> Vec<u8> {
 }
 
 fn production_dns_controller_with_upstream(
-    upstream: Arc<dyn crate::dns::forwarder::DnsUpstreamPool>,
+    upstream: Arc<dyn crate::dns::fixtures::WireFixture>,
 ) -> Arc<crate::control::dns_control::DnsController> {
-    let router =
-        Arc::new(
-            crate::dns::routing::DnsRouter::new_from_dns_config(
-                &honk_config::dns::DnsConfig::default(),
-            )
-            .unwrap(),
-        );
-    let forwarder = Arc::new(
-        crate::dns::forwarder::DnsForwarder::new(
-            upstream,
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(
-                16,
-            ))),
-            router,
-        )
-        .with_cache_enabled(false),
-    );
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(
+        &honk_config::dns::DnsConfig::default(),
+    ));
+    let forwarder = {
+        let mut dns = (*(router)).clone();
+        dns.cache.enabled = false;
+        dns.cache.max_size = 16;
+        crate::dns::fixtures::scripted(dns, upstream)
+    };
     Arc::new(crate::control::dns_control::DnsController::new(
         forwarder,
         Arc::new(tokio::sync::RwLock::new(Box::new(
@@ -3252,8 +3238,8 @@ async fn udp_dns_dispatch_registers_connection_guard_before_task_poll() {
     }
 
     #[async_trait::async_trait]
-    impl crate::dns::forwarder::DnsUpstreamPool for BlockingUpstream {
-        async fn query(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+    impl crate::dns::fixtures::WireFixture for BlockingUpstream {
+        async fn answer(&self, _name: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
             self.entered.notify_one();
             self.release.notified().await;
             Ok(dns_response_payload())
@@ -3275,12 +3261,11 @@ async fn udp_dns_dispatch_registers_connection_guard_before_task_poll() {
         )
         .with_packet(handler),
     );
-    let mut plane = ControlPlane::new(
+    let mut plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(registry),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap();
@@ -3414,9 +3399,7 @@ async fn udp_dns_with_ready_endpoint_uses_controller_not_queue() {
         &stats,
         &slow,
         Some((dns.as_ref(), validated)),
-        client,
-        dst,
-        &query,
+        super::udp_ingress::IngressDatagram::new(client, dst, &query),
         None,
         crate::ebpf::UdpFlowOwner::new(0, None).unwrap(),
         pool.initialization_epoch(),
@@ -3428,8 +3411,15 @@ async fn udp_dns_with_ready_endpoint_uses_controller_not_queue() {
             validated,
             ..
         } => {
-            dns.handle_udp_dns_admitted(&admission, &data, client, dst, validated, None)
-                .await;
+            dns.handle_udp_dns_admitted(
+                &admission,
+                &data,
+                (client, dst),
+                (validated, None),
+                super::send_udp_reply_from_orig_dst,
+                &|| false,
+            )
+            .await;
         }
         _ => panic!("strict DNS must not enter the Ready endpoint queue"),
     }
@@ -3459,7 +3449,14 @@ async fn udp_dns_with_initializing_endpoint_uses_controller_not_queue() {
     let init_permit = Arc::new(tokio::sync::Semaphore::new(1))
         .try_acquire_owned()
         .unwrap();
-    let lease = match pool.reserve_or_enqueue(client, dst, b"bootstrap", init_permit, &stats) {
+    let lease = match pool.reserve_or_enqueue(
+        honk_datapath::ScopeId::HOST,
+        client,
+        dst,
+        b"bootstrap",
+        init_permit,
+        &stats,
+    ) {
         crate::control::udp_endpoint::EndpointReservation::Initializing(lease) => lease,
         _ => panic!("DNS+Initializing fixture must reserve"),
     };
@@ -3493,8 +3490,15 @@ async fn udp_dns_with_initializing_endpoint_uses_controller_not_queue() {
             validated,
             ..
         } => {
-            dns.handle_udp_dns_admitted(&admission, &data, client, dst, validated, None)
-                .await;
+            dns.handle_udp_dns_admitted(
+                &admission,
+                &data,
+                (client, dst),
+                (validated, None),
+                super::send_udp_reply_from_orig_dst,
+                &|| false,
+            )
+            .await;
         }
         _ => panic!("strict DNS must not enter the Initializing endpoint queue"),
     }
@@ -3521,7 +3525,14 @@ async fn udp_initializing_follower_requires_slow_permit_via_shared_helper() {
     let init_permit = Arc::new(tokio::sync::Semaphore::new(1))
         .try_acquire_owned()
         .unwrap();
-    let lease = match pool.reserve_or_enqueue(client, dst, b"first", init_permit, &stats) {
+    let lease = match pool.reserve_or_enqueue(
+        honk_datapath::ScopeId::HOST,
+        client,
+        dst,
+        b"first",
+        init_permit,
+        &stats,
+    ) {
         crate::control::udp_endpoint::EndpointReservation::Initializing(lease) => lease,
         _ => panic!("follower fixture must initialize"),
     };
@@ -3555,7 +3566,7 @@ async fn udp_initializing_follower_requires_slow_permit_via_shared_helper() {
         super::UdpSlowPathWork::Dns { .. } | super::UdpSlowPathWork::DnsRefused { .. } => {
             panic!("non-DNS follower must not take the DNS branch")
         }
-        #[cfg(feature = "ebpf")]
+        #[cfg(feature = "legacy-tc")]
         super::UdpSlowPathWork::QueuedDatagram { .. } => {
             panic!("socket follower must not defer queue publication")
         }
@@ -3612,7 +3623,7 @@ fn resolve_selector_refusal_uses_only_explicit_final() {
     let alive = Arc::new(AliveDialerSet::new());
     for ipver in [IpVersion::V4, IpVersion::V6] {
         for domain in [ProbeDomain::Tcp, ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(selected.id, domain, ipver);
+            alive.apply_signal(ForceDown(selected.id, domain, ipver));
         }
     }
     let config = udp_test_config(
@@ -3635,7 +3646,7 @@ fn resolve_selector_refusal_uses_only_explicit_final() {
                 &context,
                 crate::control::reload::OutboundConstraint::Any
             )
-            .targets
+            .candidates
             .is_empty()
         );
         let plan = resolve_outbound_plan_for_target(
@@ -3647,13 +3658,16 @@ fn resolve_selector_refusal_uses_only_explicit_final() {
         );
         assert_eq!(plan.mode, crate::group::SelectionPlanMode::Authoritative);
         assert_eq!(
-            plan.targets
+            plan.candidates
                 .iter()
-                .map(|target| target.node.name.as_str())
+                .map(|row| row.target.node.name.as_str())
                 .collect::<Vec<_>>(),
             ["block"]
         );
-        assert_eq!(plan.selection_chains, [vec!["selector-final", "block"]]);
+        assert_eq!(
+            plan.candidates[0].selection_chain,
+            ["selector-final", "block"]
+        );
     }
 }
 
@@ -3694,51 +3708,24 @@ fn resolve_udp_score_plan_preserves_terminal_provenance() {
     );
     let manager = GroupManager::new(&config.groups, &config.nodes);
 
-    let direct = resolve_udp_score_plan(&config, &manager, "direct", IpVersion::V4);
-    assert_eq!(direct.mode, crate::group::SelectionPlanMode::Authoritative);
-    assert_eq!(
-        direct
-            .targets
-            .iter()
-            .map(|target| target.node.name.as_str())
-            .collect::<Vec<_>>(),
-        ["direct"]
-    );
-
-    let node = resolve_udp_score_plan(&config, &manager, "first", IpVersion::V4);
-    assert_eq!(node.mode, crate::group::SelectionPlanMode::Authoritative);
-    assert_eq!(
-        node.targets
-            .iter()
-            .map(|target| target.node.name.as_str())
-            .collect::<Vec<_>>(),
-        ["first"]
-    );
-
-    let nested = resolve_udp_score_plan(&config, &manager, "nested-parent", IpVersion::V4);
-    assert_eq!(nested.mode, crate::group::SelectionPlanMode::Authoritative);
-    assert_eq!(
-        nested
-            .targets
-            .iter()
-            .map(|target| target.node.name.as_str())
-            .collect::<Vec<_>>(),
-        ["first"]
-    );
-
-    let final_plan = resolve_udp_score_plan(&config, &manager, "empty-final", IpVersion::V4);
-    assert_eq!(
-        final_plan.mode,
-        crate::group::SelectionPlanMode::ColdUrlTest
-    );
-    assert_eq!(
-        final_plan
-            .targets
-            .iter()
-            .map(|target| target.node.name.as_str())
-            .collect::<Vec<_>>(),
-        ["first", "second"]
-    );
+    use crate::group::SelectionPlanMode::{Authoritative, ColdUrlTest};
+    for (outbound, mode, names) in [
+        ("direct", Authoritative, &["direct"][..]),
+        ("first", Authoritative, &["first"]),
+        ("nested-parent", Authoritative, &["first"]),
+        ("empty-final", ColdUrlTest, &["first", "second"]),
+    ] {
+        let plan = resolve_udp_score_plan(&config, &manager, outbound, IpVersion::V4);
+        assert_eq!(plan.mode, mode, "{outbound}");
+        assert_eq!(
+            plan.candidates
+                .iter()
+                .map(|row| row.target.node.name.as_str())
+                .collect::<Vec<_>>(),
+            names,
+            "{outbound}"
+        );
+    }
 }
 
 #[test]
@@ -3782,8 +3769,8 @@ fn resolve_udp_score_plan_tracks_v4_fallback_and_final_resolution_guards() {
     let v4_only_id = v4_only.id;
     let config = udp_test_config("direct", vec![v4_only], groups);
     let alive = Arc::new(AliveDialerSet::new());
-    alive.report_unavailable_forced(v4_only_id, ProbeDomain::DataUdp, IpVersion::V6);
-    alive.report_unavailable_forced(v4_only_id, ProbeDomain::DnsUdp, IpVersion::V6);
+    alive.apply_signal(ForceDown(v4_only_id, ProbeDomain::DataUdp, IpVersion::V6));
+    alive.apply_signal(ForceDown(v4_only_id, ProbeDomain::DnsUdp, IpVersion::V6));
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive));
 
     let v4_fallback = resolve_udp_score_plan(&config, &manager, "v4-group", IpVersion::V6);
@@ -3794,36 +3781,36 @@ fn resolve_udp_score_plan_tracks_v4_fallback_and_final_resolution_guards() {
     assert_eq!(v4_fallback.health_family, IpVersion::V4);
     assert_eq!(
         v4_fallback
-            .targets
+            .candidates
             .iter()
-            .map(|target| target.node.name.as_str())
+            .map(|row| row.target.node.name.as_str())
             .collect::<Vec<_>>(),
         ["v4-only"]
     );
 
     let empty = resolve_udp_score_plan(&config, &manager, "empty", IpVersion::V4);
-    assert!(empty.targets.is_empty());
+    assert!(empty.candidates.is_empty());
     assert_eq!(empty.mode, crate::group::SelectionPlanMode::Authoritative);
 
     let missing = resolve_udp_score_plan(&config, &manager, "missing-final", IpVersion::V4);
     assert!(
-        missing.targets.is_empty(),
+        missing.candidates.is_empty(),
         "an unresolved final must not bypass group policy"
     );
 
     let unknown = resolve_udp_score_plan(&config, &manager, "not-configured", IpVersion::V4);
     assert_eq!(
         unknown
-            .targets
+            .candidates
             .iter()
-            .map(|target| target.node.name.as_str())
+            .map(|row| row.target.node.name.as_str())
             .collect::<Vec<_>>(),
         ["direct"]
     );
 
     let cycle = resolve_udp_score_plan(&config, &manager, "cycle-a", IpVersion::V4);
     assert!(
-        cycle.targets.is_empty(),
+        cycle.candidates.is_empty(),
         "final cycles fail closed instead of bypassing policy"
     );
 }
@@ -3845,7 +3832,7 @@ fn resolve_udp_score_plan_explicit_node_falls_back_to_v4_through_final() {
     let config = udp_test_config("direct", vec![node], vec![final_group]);
     let alive = Arc::new(AliveDialerSet::new());
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_unavailable_forced(node_id, domain, IpVersion::V6);
+        alive.apply_signal(ForceDown(node_id, domain, IpVersion::V6));
     }
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive.clone()));
 
@@ -3854,9 +3841,9 @@ fn resolve_udp_score_plan_explicit_node_falls_back_to_v4_through_final() {
         assert_eq!(plan.mode, crate::group::SelectionPlanMode::Authoritative);
         assert_eq!(plan.health_family, IpVersion::V4, "{outbound}");
         assert_eq!(
-            plan.targets
+            plan.candidates
                 .iter()
-                .map(|target| target.node.name.as_str())
+                .map(|row| row.target.node.name.as_str())
                 .collect::<Vec<_>>(),
             ["v4-explicit"],
             "{outbound}"
@@ -3867,21 +3854,21 @@ fn resolve_udp_score_plan_explicit_node_falls_back_to_v4_through_final() {
         let plan = resolve_udp_score_plan(&config, &manager, outbound, IpVersion::V6);
         assert_eq!(plan.health_family, IpVersion::V6, "{outbound}");
         assert_eq!(
-            plan.targets
+            plan.candidates
                 .iter()
-                .map(|target| target.node.name.as_str())
+                .map(|row| row.target.node.name.as_str())
                 .collect::<Vec<_>>(),
             [outbound]
         );
     }
 
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_unavailable_forced(node_id, domain, IpVersion::V4);
+        alive.apply_signal(ForceDown(node_id, domain, IpVersion::V4));
     }
     for outbound in ["v4-explicit", "final-to-explicit"] {
         assert!(
             resolve_udp_score_plan(&config, &manager, outbound, IpVersion::V6)
-                .targets
+                .candidates
                 .is_empty(),
             "{outbound} must stay empty when neither family is selectable"
         );
@@ -3894,13 +3881,13 @@ fn resolve_udp_score_plan_excludes_unselectable_explicit_node() {
     let config = udp_test_config("udp-test", vec![node], vec![]);
     let alive = Arc::new(AliveDialerSet::new());
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_unavailable_forced(udp_test_node().id, domain, IpVersion::V4);
+        alive.apply_signal(ForceDown(udp_test_node().id, domain, IpVersion::V4));
     }
     let manager = GroupManager::with_alive_set(&config.groups, &config.nodes, Some(alive));
 
     let plan = resolve_udp_score_plan(&config, &manager, "udp-test", IpVersion::V4);
 
-    assert!(plan.targets.is_empty());
+    assert!(plan.candidates.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -3910,69 +3897,20 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let max_active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let release_first = Arc::new(tokio::sync::Notify::new());
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stats = Arc::new(StatsManager::new());
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let winners = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<String, Node> = {
-        let starts = starts.clone();
-        let active = active.clone();
-        let max_active = max_active.clone();
-        let release_first = release_first.clone();
-        Arc::new(move |_: usize, node: Node| {
-            let starts = starts.clone();
-            let active = active.clone();
-            let max_active = max_active.clone();
-            let release_first = release_first.clone();
-            Box::pin(async move {
-                let now_active = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                max_active.fetch_max(now_active, std::sync::atomic::Ordering::SeqCst);
-                starts.lock().unwrap().push((
-                    node.name.clone(),
-                    tokio::time::Instant::now().duration_since(start),
-                ));
-                match node.name.as_str() {
-                    "first-error" => {
-                        release_first.notified().await;
-                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        Err(anyhow::anyhow!("scripted dial error"))
-                    }
-                    "winner" => {
-                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                        Ok(node.name)
-                    }
-                    _ => std::future::pending::<anyhow::Result<String>>().await,
-                }
-            })
-        })
-    };
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
         on_dial_error: {
             let errors = errors.clone();
-            Arc::new(move |_, _| {
+            move |_: &Node, _: &anyhow::Error| {
                 errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
+            }
         },
-        on_attempt: {
-            let attempts = attempts.clone();
-            Arc::new(move || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_winner: {
-            let winners = winners.clone();
-            Arc::new(move || {
-                winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_cancellation: {
-            let cancellations = cancellations.clone();
-            Arc::new(move || {
-                cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
+        stats: stats.clone(),
     };
     let candidates = [
         "first-error",
@@ -3988,13 +3926,43 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
         ..udp_test_node()
     })
     .collect();
-    let task = tokio::spawn(prepare_udp_plan(
-        crate::group::SelectionPlanMode::ColdUrlTest,
-        candidates,
-        tokio::time::Instant::now() + Duration::from_secs(10),
-        prepare,
-        callbacks,
-    ));
+    let task = {
+        let starts = starts.clone();
+        let active = active.clone();
+        let max_active = max_active.clone();
+        let release_first = release_first.clone();
+        tokio::spawn(async move {
+            let prepare = async |_: usize, node: &Node| {
+                let now_active = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                max_active.fetch_max(now_active, std::sync::atomic::Ordering::SeqCst);
+                starts.lock().unwrap().push((
+                    node.name.clone(),
+                    tokio::time::Instant::now().duration_since(start),
+                ));
+                match node.name.as_str() {
+                    "first-error" => {
+                        release_first.notified().await;
+                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        Err(anyhow::anyhow!("scripted dial error"))
+                    }
+                    "winner" => {
+                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(node.name.clone())
+                    }
+                    _ => std::future::pending::<anyhow::Result<String>>().await,
+                }
+            };
+            let rows: Vec<Node> = candidates;
+            prepare_udp_plan(
+                crate::group::SelectionPlanMode::ColdUrlTest,
+                &rows,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                prepare,
+                callbacks,
+            )
+            .await
+        })
+    };
 
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(30)).await;
@@ -4015,12 +3983,12 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
     );
 
     release_first.notify_one();
-    let (winner, _) = task
+    let (_, winner) = task
         .await
         .unwrap()
         .expect("scheduler succeeds")
         .expect("the first successful preparation wins");
-    assert_eq!(winner.name, "winner");
+    assert_eq!(winner, "winner");
     let starts = starts.lock().unwrap();
     assert_eq!(
         starts
@@ -4035,15 +4003,15 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
         ]
     );
     assert_eq!(max_active.load(std::sync::atomic::Ordering::SeqCst), 3);
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(stats.udp_snapshot().stagger_attempts, 4);
     assert_eq!(
         errors.load(std::sync::atomic::Ordering::SeqCst),
         1,
         "only a real dial Err changes health"
     );
-    assert_eq!(winners.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(stats.udp_snapshot().stagger_winners, 1);
     assert_eq!(
-        cancellations.load(std::sync::atomic::Ordering::SeqCst),
+        stats.udp_snapshot().stagger_cancellations,
         2,
         "only started losers are cancelled"
     );
@@ -4052,48 +4020,20 @@ async fn udp_stagger_uses_absolute_offsets_bounds_inflight_and_drains_losers() {
 #[tokio::test(start_paused = true)]
 async fn udp_stagger_drain_counts_error_but_rejection_prevents_winner() {
     let release = Arc::new(tokio::sync::Notify::new());
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stats = Arc::new(StatsManager::new());
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<String, Node> = {
-        let release = release.clone();
-        Arc::new(move |_: usize, node: Node| {
-            let release = release.clone();
-            Box::pin(async move {
-                release.notified().await;
-                match node.name.as_str() {
-                    "winner" => Ok(node.name),
-                    "completed-error" => Err(anyhow::anyhow!("scripted dial error")),
-                    "completed-rejection" => Err(anyhow::Error::new(
-                        honk_outbound::proxy::PacketRejection::Policy,
-                    )),
-                    _ => unreachable!(),
-                }
-            })
-        })
-    };
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
         on_dial_error: {
             let errors = errors.clone();
-            Arc::new(move |_, _| {
+            move |_: &Node, _: &anyhow::Error| {
                 errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
+            }
         },
-        on_attempt: {
-            let attempts = attempts.clone();
-            Arc::new(move || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_winner: Arc::new(|| {}),
-        on_cancellation: {
-            let cancellations = cancellations.clone();
-            Arc::new(move || {
-                cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
+        stats: stats.clone(),
     };
     let candidates = ["winner", "completed-error", "completed-rejection"]
         .into_iter()
@@ -4103,70 +4043,69 @@ async fn udp_stagger_drain_counts_error_but_rejection_prevents_winner() {
             ..udp_test_node()
         })
         .collect();
-    let task = tokio::spawn(prepare_udp_plan(
-        crate::group::SelectionPlanMode::ColdUrlTest,
-        candidates,
-        tokio::time::Instant::now() + Duration::from_secs(10),
-        prepare,
-        callbacks,
-    ));
+    let task = {
+        let release = release.clone();
+        tokio::spawn(async move {
+            let prepare = async |_: usize, node: &Node| {
+                release.notified().await;
+                match node.name.as_str() {
+                    "winner" => Ok(node.name.clone()),
+                    "completed-error" => Err(anyhow::anyhow!("scripted dial error")),
+                    "completed-rejection" => Err(anyhow::Error::new(
+                        honk_outbound::proxy::PacketRejection::Policy,
+                    )),
+                    _ => unreachable!(),
+                }
+            };
+            let rows: Vec<Node> = candidates;
+            prepare_udp_plan(
+                crate::group::SelectionPlanMode::ColdUrlTest,
+                &rows,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                prepare,
+                callbacks,
+            )
+            .await
+        })
+    };
 
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(30)).await;
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(50)).await;
     tokio::task::yield_now().await;
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(stats.udp_snapshot().stagger_attempts, 3);
 
     release.notify_waiters();
     let error = task.await.unwrap().unwrap_err();
     assert!(honk_outbound::proxy::is_packet_rejection(&error));
     assert_eq!(errors.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(cancellations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(stats.udp_snapshot().stagger_cancellations, 0);
 }
 
 #[tokio::test(start_paused = true)]
 async fn udp_stagger_authoritative_prepares_only_the_current_node_without_delay() {
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let winners = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<String, Node> =
-        Arc::new(|_: usize, node: Node| Box::pin(async move { Ok(node.name) }));
+    let stats = Arc::new(StatsManager::new());
+    let prepare = async |_: usize, node: &Node| Ok(node.name.clone());
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
-        on_dial_error: Arc::new(|_, _| panic!("authoritative success must not report an error")),
-        on_attempt: {
-            let attempts = attempts.clone();
-            Arc::new(move || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
+        on_dial_error: |_: &Node, _: &anyhow::Error| {
+            panic!("authoritative success must not report an error")
         },
-        on_winner: {
-            let winners = winners.clone();
-            Arc::new(move || {
-                winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_cancellation: {
-            let cancellations = cancellations.clone();
-            Arc::new(move || {
-                cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
+        stats: stats.clone(),
     };
-    let candidates = ["authoritative", "must-not-start"]
-        .into_iter()
-        .map(|name| Node {
-            id: uuid::Uuid::new_v4(),
-            name: name.into(),
-            ..udp_test_node()
-        })
-        .collect();
+    let candidates = ["authoritative", "must-not-start"].map(|name| Node {
+        id: uuid::Uuid::new_v4(),
+        name: name.into(),
+        ..udp_test_node()
+    });
 
-    let (winner, _) = prepare_udp_plan(
+    let (_, winner) = prepare_udp_plan(
         crate::group::SelectionPlanMode::Authoritative,
-        candidates,
+        &candidates,
         tokio::time::Instant::now() + Duration::from_secs(10),
         prepare,
         callbacks,
@@ -4174,49 +4113,37 @@ async fn udp_stagger_authoritative_prepares_only_the_current_node_without_delay(
     .await
     .expect("scheduler succeeds")
     .expect("authoritative candidate should start at offset zero");
-    assert_eq!(winner.name, "authoritative");
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(winners.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(cancellations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(winner, "authoritative");
+    let snapshot = stats.udp_snapshot();
+    assert_eq!(
+        (
+            snapshot.stagger_attempts,
+            snapshot.stagger_winners,
+            snapshot.stagger_cancellations
+        ),
+        (0, 0, 0)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn udp_stagger_authoritative_failure_preserves_fixed_metric_zeros() {
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stats = Arc::new(StatsManager::new());
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let winners = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<(), Node> =
-        Arc::new(|_: usize, _: Node| Box::pin(async { Err(anyhow::anyhow!("dial failed")) }));
+    let prepare = async |_: usize, _: &Node| Err::<(), _>(anyhow::anyhow!("dial failed"));
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
         on_dial_error: {
             let errors = errors.clone();
-            Arc::new(move |_, _| {
+            move |_: &Node, _: &anyhow::Error| {
                 errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
+            }
         },
-        on_attempt: {
-            let attempts = attempts.clone();
-            Arc::new(move || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_winner: {
-            let winners = winners.clone();
-            Arc::new(move || {
-                winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_cancellation: {
-            let cancellations = cancellations.clone();
-            Arc::new(move || {
-                cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
+        stats: stats.clone(),
     };
-    let candidates = vec![Node {
+    let candidates = [Node {
         id: uuid::Uuid::new_v4(),
         name: "authoritative-failure".into(),
         ..udp_test_node()
@@ -4225,7 +4152,7 @@ async fn udp_stagger_authoritative_failure_preserves_fixed_metric_zeros() {
     assert!(
         prepare_udp_plan(
             crate::group::SelectionPlanMode::Authoritative,
-            candidates,
+            &candidates,
             tokio::time::Instant::now() + Duration::from_secs(10),
             prepare,
             callbacks,
@@ -4235,40 +4162,34 @@ async fn udp_stagger_authoritative_failure_preserves_fixed_metric_zeros() {
         .is_none()
     );
     assert_eq!(errors.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(winners.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(cancellations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let snapshot = stats.udp_snapshot();
+    assert_eq!(
+        (
+            snapshot.stagger_attempts,
+            snapshot.stagger_winners,
+            snapshot.stagger_cancellations
+        ),
+        (0, 0, 0)
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn udp_stagger_all_dial_failures_report_health_without_cancellation() {
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stats = Arc::new(StatsManager::new());
     let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let cancellations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<(), Node> =
-        Arc::new(|_: usize, _: Node| Box::pin(async { Err(anyhow::anyhow!("dial failed")) }));
+    let prepare = async |_: usize, _: &Node| Err::<(), _>(anyhow::anyhow!("dial failed"));
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
         on_dial_error: {
             let errors = errors.clone();
-            Arc::new(move |_, _| {
+            move |_: &Node, _: &anyhow::Error| {
                 errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
+            }
         },
-        on_attempt: {
-            let attempts = attempts.clone();
-            Arc::new(move || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_winner: Arc::new(|| {}),
-        on_cancellation: {
-            let cancellations = cancellations.clone();
-            Arc::new(move || {
-                cancellations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
+        stats: stats.clone(),
     };
     let candidates = ["first", "second"]
         .into_iter()
@@ -4278,55 +4199,40 @@ async fn udp_stagger_all_dial_failures_report_health_without_cancellation() {
             ..udp_test_node()
         })
         .collect();
-    let task = tokio::spawn(prepare_udp_plan(
-        crate::group::SelectionPlanMode::ColdUrlTest,
-        candidates,
-        tokio::time::Instant::now() + Duration::from_secs(10),
-        prepare,
-        callbacks,
-    ));
+    let task = tokio::spawn(async move {
+        let rows: Vec<Node> = candidates;
+        prepare_udp_plan(
+            crate::group::SelectionPlanMode::ColdUrlTest,
+            &rows,
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            prepare,
+            callbacks,
+        )
+        .await
+    });
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(30)).await;
     assert!(task.await.unwrap().unwrap().is_none());
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(stats.udp_snapshot().stagger_attempts, 2);
     assert_eq!(errors.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert_eq!(cancellations.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(stats.udp_snapshot().stagger_cancellations, 0);
 }
 
 #[tokio::test(start_paused = true)]
 async fn udp_stagger_rechecks_eligibility_before_accepting_prepared_transport() {
     let became_ineligible = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let prepare: UdpPrepare<String, Node> = {
-        let became_ineligible = became_ineligible.clone();
-        Arc::new(move |_: usize, node: Node| {
-            let became_ineligible = became_ineligible.clone();
-            Box::pin(async move {
-                if node.name == "became-ineligible" {
-                    became_ineligible.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                Ok(node.name)
-            })
-        })
-    };
+    let eligibility = Arc::clone(&became_ineligible);
+    let stats = Arc::new(StatsManager::new());
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_: &Node| true),
-        is_eligible: {
-            let became_ineligible = became_ineligible.clone();
-            Arc::new(move |node| {
-                node.name != "became-ineligible"
-                    || !became_ineligible.load(std::sync::atomic::Ordering::SeqCst)
-            })
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: |_: &Node| true,
+        is_eligible: move |node: &Node| {
+            node.name != "became-ineligible"
+                || !eligibility.load(std::sync::atomic::Ordering::SeqCst)
         },
-        on_dial_error: Arc::new(|_, _| panic!("prepared success is not a dial error")),
-        on_attempt: {
-            let attempts = attempts.clone();
-            Arc::new(move || {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            })
-        },
-        on_winner: Arc::new(|| {}),
-        on_cancellation: Arc::new(|| {}),
+        on_dial_error: |_: &Node, _: &anyhow::Error| panic!("prepared success is not a dial error"),
+        stats: stats.clone(),
     };
     let candidates = ["became-ineligible", "eligible-winner"]
         .into_iter()
@@ -4336,22 +4242,34 @@ async fn udp_stagger_rechecks_eligibility_before_accepting_prepared_transport() 
             ..udp_test_node()
         })
         .collect();
-    let task = tokio::spawn(prepare_udp_plan(
-        crate::group::SelectionPlanMode::ColdUrlTest,
-        candidates,
-        tokio::time::Instant::now() + Duration::from_secs(10),
-        prepare,
-        callbacks,
-    ));
+    let task = {
+        tokio::spawn(async move {
+            let prepare = async |_: usize, node: &Node| {
+                if node.name == "became-ineligible" {
+                    became_ineligible.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(node.name.clone())
+            };
+            let rows: Vec<Node> = candidates;
+            prepare_udp_plan(
+                crate::group::SelectionPlanMode::ColdUrlTest,
+                &rows,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+                prepare,
+                callbacks,
+            )
+            .await
+        })
+    };
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(30)).await;
-    let (winner, _) = task
+    let (_, winner) = task
         .await
         .unwrap()
         .expect("scheduler succeeds")
         .expect("eligible candidate should still win");
-    assert_eq!(winner.name, "eligible-winner");
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(winner, "eligible-winner");
+    assert_eq!(stats.udp_snapshot().stagger_attempts, 2);
 }
 
 fn preconnect_test_node(name: &str, protocol: NodeProtocol) -> Node {
@@ -4366,6 +4284,7 @@ fn preconnect_test_node(name: &str, protocol: NodeProtocol) -> Node {
 
 fn preconnect_test_group(name: &str, policy: GroupPolicy, ids: Vec<uuid::Uuid>) -> Group {
     Group {
+        tcp_udp_affinity: true,
         id: uuid::Uuid::new_v4(),
         name: name.into(),
         icon: None,
@@ -4492,18 +4411,17 @@ fn preconnect_candidates_auto_caps_at_eight() {
 }
 
 fn link_lifecycle_cp(backend: crate::ebpf::mock::MockEbpfBackend) -> ControlPlane {
-    ControlPlane::new(
+    ControlPlane::new_with_dns(
         Config::default(),
         Box::new(backend),
         Router::new(&[], "direct").unwrap(),
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap()
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 #[tokio::test]
 async fn exhausted_udp_tokens_wait_for_a_rollback_safe_generation() {
     use honk_ebpf_common::conn::{ConnState, UdpDecisionState};
@@ -4539,6 +4457,8 @@ async fn exhausted_udp_tokens_wait_for_a_rollback_safe_generation() {
             .ebpf
             .read()
             .await
+            .tc()
+            .unwrap()
             .udp_decision_sequence_status()
             .unwrap()
             .exhausted()
@@ -4546,7 +4466,10 @@ async fn exhausted_udp_tokens_wait_for_a_rollback_safe_generation() {
 
     for index in [2, 3] {
         {
-            let mut backend = control.ebpf.write().await;
+            let mut backend =
+                tokio::sync::RwLockWriteGuard::map(control.ebpf.write().await, |backend| {
+                    backend.tc_mut().unwrap()
+                });
             let expected = backend.conn_state_lookup(&keys[index]).unwrap().unwrap();
             backend
                 .retire_batch(
@@ -4572,6 +4495,8 @@ async fn exhausted_udp_tokens_wait_for_a_rollback_safe_generation() {
             .ebpf
             .read()
             .await
+            .tc()
+            .unwrap()
             .udp_decision_sequence_status()
             .unwrap(),
         crate::ebpf::UdpDecisionSequenceStatus {
@@ -4620,7 +4545,7 @@ async fn reload_and_merge_never_touch_ebpf_hooks() {
         0,
         "reload/merge must never reconcile interface bindings"
     );
-    cp.datapath_flags.as_ref().unwrap().disable().await.unwrap();
+    cp.datapath_flags.get().unwrap().disable().await.unwrap();
 }
 
 /// Startup rollback skips connection grace even when waiting is enabled.
@@ -4630,9 +4555,11 @@ async fn shutdown_detaches_hooks_and_stays_bounded_with_stuck_flow() {
     let backend = crate::ebpf::mock::MockEbpfBackend::new();
     let detach = backend.detach_calls.clone();
     let mut cp = link_lifecycle_cp(backend);
-    Arc::make_mut(&mut *cp.config.write().await)
-        .global
-        .shutdown_wait_connections = true;
+    cp.published.update_for_test(|g| {
+        Arc::make_mut(&mut g.config)
+            .global
+            .shutdown_wait_connections = true
+    });
 
     cp.drain_tracker.increment();
 
@@ -4667,14 +4594,15 @@ async fn retirement_worker_retires_legacy_token_zero_conn_state() {
         },
     )
     .unwrap();
-    let backend: Arc<RwLock<Box<dyn EbpfBackend>>> = Arc::new(RwLock::new(Box::new(mock)));
+    let backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> =
+        Arc::new(RwLock::new(Box::new(mock)));
     let pool = Arc::new(UdpEndpointPool::new());
     let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::unbounded_channel();
     let pins = Arc::new(connection::handoff::TcpFlowPins::default());
     let port = Arc::new(RetirementPort::default());
     let removal_task = spawn_retirement_worker(
         Arc::clone(&pool),
-        Arc::clone(&backend),
+        crate::control::TcKernelController::for_test(Arc::clone(&backend)),
         Arc::new(ConnectionTracker::new()),
         fatal_tx,
         Arc::clone(&pins),
@@ -4684,6 +4612,7 @@ async fn retirement_worker_retires_legacy_token_zero_conn_state() {
         .try_acquire_owned()
         .unwrap();
     let lease = match pool.reserve_or_enqueue(
+        honk_datapath::ScopeId::HOST,
         client,
         dst,
         b"legacy first datagram",
@@ -4701,6 +4630,8 @@ async fn retirement_worker_retires_legacy_token_zero_conn_state() {
         backend
             .read()
             .await
+            .tc()
+            .unwrap()
             .conn_state_lookup(&key)
             .unwrap()
             .is_none()
@@ -4729,20 +4660,22 @@ async fn retirement_worker_acknowledges_superseding_token() {
         },
     )
     .unwrap();
-    let backend: Arc<RwLock<Box<dyn EbpfBackend>>> = Arc::new(RwLock::new(Box::new(mock)));
+    let backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> =
+        Arc::new(RwLock::new(Box::new(mock)));
     let pool = Arc::new(UdpEndpointPool::new());
     let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::unbounded_channel();
     let pins = Arc::new(connection::handoff::TcpFlowPins::default());
     let port = Arc::new(RetirementPort::default());
     let removal_task = spawn_retirement_worker(
         Arc::clone(&pool),
-        Arc::clone(&backend),
+        crate::control::TcKernelController::for_test(Arc::clone(&backend)),
         Arc::new(ConnectionTracker::new()),
         fatal_tx,
         Arc::clone(&pins),
         Arc::clone(&port),
     );
     let lease = match pool.reserve_owned_or_enqueue(
+        honk_datapath::ScopeId::HOST,
         client,
         dst,
         Bytes::from_static(b"held datagram"),
@@ -4764,6 +4697,8 @@ async fn retirement_worker_acknowledges_superseding_token() {
         backend
             .read()
             .await
+            .tc()
+            .unwrap()
             .conn_state_lookup(&key)
             .unwrap()
             .unwrap()
@@ -4802,20 +4737,22 @@ async fn retirement_worker_escalates_auxiliary_token_mismatch() {
         },
     )
     .unwrap();
-    let backend: Arc<RwLock<Box<dyn EbpfBackend>>> = Arc::new(RwLock::new(Box::new(mock)));
+    let backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> =
+        Arc::new(RwLock::new(Box::new(mock)));
     let pool = Arc::new(UdpEndpointPool::new());
     let (fatal_tx, mut fatal_rx) = tokio::sync::mpsc::unbounded_channel();
     let pins = Arc::new(connection::handoff::TcpFlowPins::default());
     let port = Arc::new(RetirementPort::default());
     let removal_task = spawn_retirement_worker(
         Arc::clone(&pool),
-        Arc::clone(&backend),
+        crate::control::TcKernelController::for_test(Arc::clone(&backend)),
         Arc::new(ConnectionTracker::new()),
         fatal_tx,
         Arc::clone(&pins),
         Arc::clone(&port),
     );
     let lease = match pool.reserve_owned_or_enqueue(
+        honk_datapath::ScopeId::HOST,
         client,
         dst,
         Bytes::from_static(b"held datagram"),
@@ -4841,6 +4778,8 @@ async fn retirement_worker_escalates_auxiliary_token_mismatch() {
         backend
             .read()
             .await
+            .tc()
+            .unwrap()
             .conn_state_lookup(&key)
             .unwrap()
             .unwrap()
@@ -4852,7 +4791,7 @@ async fn retirement_worker_escalates_auxiliary_token_mismatch() {
     removal_task.await.unwrap();
 }
 
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 fn fresh_test_netns() -> std::os::fd::OwnedFd {
     std::thread::spawn(|| {
         nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).expect("unshare test netns");
@@ -4864,7 +4803,7 @@ fn fresh_test_netns() -> std::os::fd::OwnedFd {
     .expect("create test netns")
 }
 
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 fn in_test_netns<T>(netns: &std::os::fd::OwnedFd, f: impl FnOnce() -> T) -> T {
     let current = std::fs::File::open("/proc/thread-self/ns/net").expect("open current netns");
     nix::sched::setns(netns, nix::sched::CloneFlags::CLONE_NEWNET).expect("enter test netns");
@@ -4876,10 +4815,10 @@ fn in_test_netns<T>(netns: &std::os::fd::OwnedFd, f: impl FnOnce() -> T) -> T {
     }
 }
 
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 const NETNS_TEST_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 fn wait_for_test_address(address: std::net::IpAddr) {
     let std::net::IpAddr::V6(address) = address else {
         return;
@@ -4908,7 +4847,7 @@ fn wait_for_test_address(address: std::net::IpAddr) {
     }
 }
 
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 fn configure_test_edge(
     netns: &std::os::fd::OwnedFd,
     interface: &str,
@@ -4985,7 +4924,7 @@ fn configure_test_edge(
     })
 }
 
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
 #[test]
 #[ignore = "requires root, bpffs, nftables, and eBPF TC support"]
 fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
@@ -4996,7 +4935,6 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
         let client_netns = fresh_test_netns();
         let server_netns = fresh_test_netns();
         let mut netlink = crate::netlink::NlSock::new()?;
-        #[cfg(feature = "native-api")]
         {
             let (loopback, _) = netlink.get_link("lo")?;
             netlink.set_link_up(loopback, true)?;
@@ -5084,7 +5022,6 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
             config.global.dial_mode = "domain++".into();
             config.global.wan_interface = vec!["honk-wan0".into()];
             config.global.nfqueue_enable = true;
-            #[cfg(feature = "native-api")]
             {
                 config.experimental.native_api.enabled = true;
                 config.experimental.native_api.allow_anonymous_loopback = true;
@@ -5103,7 +5040,7 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
                     ),
                     priority: 0,
                     must: false,
-                    mark: 0,
+                    mark: None,
                 });
             config
                 .routing
@@ -5119,18 +5056,16 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
                     ),
                     priority: 0,
                     must: false,
-                    mark: 0,
+                    mark: None,
                 });
             let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-            let mut control = ControlPlane::new(
+            let mut control = ControlPlane::new_with_dns(
                 config,
                 Box::new(backend),
                 router,
                 Arc::new(registry),
-                DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
                 udp_test_forwarder(),
             )?;
-            #[cfg(feature = "native-api")]
             let (api_address, api_server) = {
                 let listener = TcpListener::bind("127.0.0.1:0").await?;
                 let address = listener.local_addr()?;
@@ -5173,7 +5108,7 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
             let (removal_fatal_tx, mut removal_fatal_rx) = mpsc::unbounded_channel();
             let removal_task = spawn_retirement_worker(
                 Arc::clone(&control.udp_pool),
-                Arc::clone(&control.ebpf),
+                control.tc_kernel.clone().unwrap(),
                 Arc::clone(&control.connection_tracker),
                 removal_fatal_tx,
                 Arc::clone(&control.tcp_flow_pins),
@@ -5184,7 +5119,6 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
             let server_direct = UdpSocket::from_std(server_direct)?;
             let server_proxy = UdpSocket::from_std(server_proxy)?;
             let exercise = async {
-                #[cfg(feature = "native-api")]
                 reqwest::Client::builder()
                     .no_proxy()
                     .build()?
@@ -5284,7 +5218,6 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
                 anyhow::ensure!(proxy_stats.proxy_copied == 1);
                 anyhow::ensure!(proxy_stats.proxy_dropped == 1);
                 anyhow::ensure!(removal_fatal_rx.try_recv().is_err());
-                #[cfg(feature = "native-api")]
                 {
                     let http = reqwest::Client::builder().no_proxy().build()?;
                     let root = format!("http://{api_address}/api/v1");
@@ -5330,10 +5263,9 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
                 Ok::<_, anyhow::Error>(())
             }
             .await;
-            #[cfg(feature = "native-api")]
             api_server.shutdown().await;
 
-            if let Some(flags) = control.datapath_flags.as_ref() {
+            if let Some(flags) = control.datapath_flags.get() {
                 let _ = flags.fence_nfqueue().await;
             }
             let _ = control.ebpf.write().await.set_datapath_ready(false);
@@ -5374,15 +5306,15 @@ fn nfqueue_tc_netns_direct_proxy_contract() -> anyhow::Result<()> {
     .map_err(|_| anyhow::anyhow!("NFQUEUE network test thread panicked"))?
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 struct NfqueueRuntimeFixture {
     runtime: NfqueueRuntime,
     listener_fatal_tx: tokio::sync::oneshot::Sender<honk_nfqueue::FatalError>,
     pending: Arc<nfqueue::PendingUdpVerdicts>,
-    ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
+    ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 fn stop_waiting_task(stop: &tokio::sync::watch::Sender<bool>) -> tokio::task::JoinHandle<()> {
     let mut rx = stop.subscribe();
     tokio::spawn(async move {
@@ -5390,7 +5322,7 @@ fn stop_waiting_task(stop: &tokio::sync::watch::Sender<bool>) -> tokio::task::Jo
     })
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 fn nfqueue_runtime_fixture(
     watchdog: tokio::task::JoinHandle<()>,
     ingest_worker: tokio::task::JoinHandle<()>,
@@ -5398,7 +5330,7 @@ fn nfqueue_runtime_fixture(
     stop: tokio::sync::watch::Sender<bool>,
 ) -> NfqueueRuntimeFixture {
     let stats = Arc::new(StatsManager::new());
-    let ebpf: Arc<RwLock<Box<dyn EbpfBackend>>> = Arc::new(RwLock::new(Box::new(
+    let ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> = Arc::new(RwLock::new(Box::new(
         crate::ebpf::mock::MockEbpfBackend::new(),
     )));
     let (pending, pending_fatal) = nfqueue::PendingUdpVerdicts::new(
@@ -5433,7 +5365,7 @@ fn nfqueue_runtime_fixture(
     }
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 #[tokio::test]
 async fn nfqueue_watchdog_exit_completes_shutdown_without_double_join() {
     let (stop, _) = tokio::sync::watch::channel(false);
@@ -5461,7 +5393,7 @@ async fn nfqueue_watchdog_exit_completes_shutdown_without_double_join() {
     assert!(!fixture.listener_fatal_tx.is_closed());
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 #[tokio::test]
 async fn nfqueue_ingest_actor_exit_completes_shutdown_without_double_join() {
     let (stop, _) = tokio::sync::watch::channel(false);
@@ -5489,7 +5421,7 @@ async fn nfqueue_ingest_actor_exit_completes_shutdown_without_double_join() {
     assert!(!fixture.listener_fatal_tx.is_closed());
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 #[tokio::test]
 async fn nfqueue_stats_sampler_exit_completes_shutdown_without_double_join() {
     let (stop, _) = tokio::sync::watch::channel(false);

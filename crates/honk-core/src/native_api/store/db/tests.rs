@@ -48,10 +48,10 @@ fn initialized(fixture: &Fixture) -> DbStore {
         native_api: "native-token".into(),
         clash_api: String::new(),
     };
-    assert_eq!(
-        store.initialize(&main, &ListenerSecrets::empty(), &secrets, "startup"),
-        Ok(1)
-    );
+    let number = store
+        .initialize(&main, &ListenerSecrets::empty(), &secrets, "startup")
+        .unwrap();
+    assert_eq!(number, 1);
     store
 }
 
@@ -64,11 +64,69 @@ fn write(store: &DbStore, content: &str) -> Pending {
 }
 
 #[test]
+fn cache_writes_stop_at_the_budget_so_a_large_revision_still_commits() {
+    use crate::state::cache::{CacheDb, MAX_DNS_ROWS};
+
+    let directory = tempfile::tempdir().unwrap();
+    // 32 MiB ceiling: an 8 MiB budget for cache writes and 24 MiB for strict ones.
+    let state = Arc::new(StateDb::open_for_test(directory.path(), 8192));
+    let db = CacheDb::open(Arc::clone(&state)).unwrap();
+    // Rows with a 64-hex key and an entry near 4 KiB spill to an overflow
+    // page: 4096 of them take about 18 MiB.
+    for batch in 0..8u64 {
+        let rows = (0..512u64)
+            .map(|index| {
+                (
+                    format!("{batch:032x}{index:032x}"),
+                    10_000 + index,
+                    vec![7; 4050],
+                )
+            })
+            .collect();
+        db.write_dns(rows).unwrap();
+    }
+
+    let entry = directory.path().join("etc/config.dae");
+    let store = DbStore::open(Arc::clone(&state), &entry).unwrap();
+    let initial = parse_dae_sources(
+        &[(entry.clone(), Arc::from("global {}\n"))],
+        SourceLimits::default(),
+        &mut Vec::new(),
+    )
+    .unwrap()
+    .sources;
+    let none = crate::native_api::secrets::ListenerSecrets::new(&[], "");
+    store
+        .initialize(&initial, &none, &Default::default(), "startup")
+        .unwrap();
+    // Just under 16 MiB of stored JSON once every quote is escaped.
+    let content = format!("global {{}}\n# {}\n", "\"".repeat(8_380_000));
+    let candidate = parse_dae_sources(
+        &[(entry.clone(), Arc::from(content.as_str()))],
+        SourceLimits::default(),
+        &mut Vec::new(),
+    )
+    .unwrap()
+    .sources;
+    let pin = store.pin(&entry).unwrap();
+    let pending = store
+        .commit(pin, &content, &candidate, "control", Box::new(|| Ok(())))
+        .unwrap();
+    assert_eq!(store.promote(pending), Ok(2));
+    let rows: i64 = state
+        .strict()
+        .query_row("SELECT count(*) FROM dns_answer", [], |row| row.get(0))
+        .unwrap();
+    assert!(rows < MAX_DNS_ROWS, "the budget prunes DNS rows: {rows}");
+}
+
+#[test]
 fn an_open_db_keeps_the_entry_of_its_active_revision() {
     let fixture = fixture();
     let store = DbStore::open_in(&fixture.data_dir, &fixture.entry).unwrap();
     assert!(db_path(&fixture).is_file());
-    assert_eq!(store.head(), Ok(None));
+    assert_eq!(store.head().unwrap(), None);
+    assert!(read_active(&fixture.data_dir).unwrap().is_none());
     drop(store);
 
     let reopened = initialized(&fixture);
@@ -116,7 +174,7 @@ fn promote_on_a_moved_head_conflicts() {
     let second = write(&store, "global { log_level: warn }\n");
     assert_eq!(store.promote(first), Ok(2));
     assert_eq!(store.promote(second), Err(WriteError::Conflict));
-    assert_eq!(store.head(), Ok(Some(2)));
+    assert_eq!(store.head().unwrap(), Some(2));
 
     let fixture = self::fixture();
     let store = initialized(&fixture);
@@ -176,10 +234,97 @@ fn retention_keeps_fifty_revisions_and_the_active_one() {
         })
         .unwrap();
     assert_eq!(parent, None);
-    assert_eq!(head(&connection), Ok(Some(56)));
+    assert_eq!(head(&connection).unwrap(), Some(56));
     drop(connection);
     let loaded = store.load(&HashMap::new(), &mut Vec::new()).unwrap();
     assert_eq!(loaded.config.global.tproxy_port, 20054);
+}
+
+#[test]
+fn raw_export_survives_rejected_active_config() {
+    use honk_config::parser::source_edit::strip_listener_secrets;
+
+    let fixture = fixture();
+    let store = initialized(&fixture);
+    let main = "include { a.dae }\n# entry first\n";
+    let child = "datapath {\n host { xsk_mode: copy }\n}\nexperimental {\n native_api {\n }\n}\n";
+    let files =
+        [("config.dae", None, main), ("a.dae", Some(0), child)].map(|(name, parent, content)| {
+            StoredSource {
+                name: name.into(),
+                parent,
+                content: content.into(),
+                sha256: digest(content.as_bytes()),
+            }
+        });
+    let connection = store.state.strict();
+    let number = insert(
+        &connection,
+        Some(1),
+        &store.root,
+        &files,
+        "test",
+        Origin::Write,
+    )
+    .unwrap();
+    connection
+        .execute("UPDATE head SET active = ?1", [number])
+        .unwrap();
+    drop(connection);
+
+    let expected = format!("# entry first\n{child}");
+    assert_eq!(
+        export(&fixture.data_dir, false).unwrap(),
+        format!("# listener secrets omitted\n{expected}")
+    );
+    let restored = export(&fixture.data_dir, true).unwrap();
+    assert!(restored.contains("native-token"));
+    assert_eq!(strip_listener_secrets(&restored).unwrap(), expected);
+    let StoreError::InvalidConfig(error) = read_active(&fixture.data_dir).unwrap_err() else {
+        panic!("expected a configuration diagnostic")
+    };
+    assert_eq!(error.diagnostic.code, "removed-host-xsk-mode");
+    assert_eq!(
+        error.diagnostic.setting.to_string(),
+        "datapath.host.xsk_mode"
+    );
+
+    store
+        .state
+        .strict()
+        .execute(
+            "UPDATE revision SET content_sha256 = '' WHERE number = ?1",
+            [number],
+        )
+        .unwrap();
+    assert!(matches!(
+        read_active(&fixture.data_dir),
+        Err(StoreError::Corrupt)
+    ));
+    assert!(matches!(
+        export(&fixture.data_dir, false),
+        Err(StoreError::Corrupt)
+    ));
+}
+
+#[test]
+fn verified_revision_cannot_exceed_the_source_byte_budget() {
+    for size in [MAX_SOURCE_BYTES, MAX_SOURCE_BYTES + 1] {
+        let content = "x".repeat(size);
+        let encoded = serde_json::to_string(&[StoredSource {
+            name: "config.dae".into(),
+            parent: None,
+            sha256: digest(content.as_bytes()),
+            content,
+        }])
+        .unwrap();
+        let result = checked_sources(&encoded, &digest(encoded.as_bytes()), size as i64);
+        if size == MAX_SOURCE_BYTES {
+            assert_eq!(result.unwrap()[0].content.len(), size);
+        } else {
+            assert!(matches!(result, Err(StoreError::Corrupt)));
+        }
+    }
 }
 
 #[test]
@@ -217,7 +362,7 @@ fn cli_export_restores_secrets_into_a_new_private_file() {
             .to_string_lossy()
             .ends_with(".tmp")
     }));
-    assert_eq!(store.head(), Ok(Some(1)));
+    assert_eq!(store.head().unwrap(), Some(1));
 }
 
 #[test]
@@ -241,8 +386,8 @@ fn head_cache_and_existence_follow_promote() {
     let pending = write(&store, "global { log_level: debug }\n");
     assert_eq!(store.promote(pending), Ok(2));
     assert_eq!(store.cached_head(), Some((2, Some(1))));
-    assert_eq!(store.revision_exists(1), Ok(true));
-    assert_eq!(store.revision_exists(9), Ok(false));
+    assert!(store.revision_exists(1).unwrap());
+    assert!(!store.revision_exists(9).unwrap());
 }
 
 #[test]
@@ -363,4 +508,15 @@ fn export_closing_last_leaves_the_wal_in_place() {
             .contains("log_level: info")
     );
     assert_eq!(fs::read(state.join("honk.db-wal")).unwrap(), wal);
+}
+
+#[test]
+fn export_reads_each_previous_schema_without_migrating_it() {
+    for (directory, _, _, content) in crate::state::tests::previous_databases() {
+        assert!(
+            export(directory.path(), false)
+                .unwrap()
+                .contains(content.trim())
+        );
+    }
 }

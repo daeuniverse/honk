@@ -2,7 +2,8 @@
 
 use std::net::SocketAddr;
 
-use crate::dns::{outcome::DnsOutcome, query::IngressProfile};
+use honk_dns::executor::DnsOutcome;
+use honk_dns::query::IngressProfile;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct DnsAudit;

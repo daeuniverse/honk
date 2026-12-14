@@ -93,7 +93,7 @@ async fn literal_doq_and_doh3_handshakes_record_actual_success_and_failure() {
         for succeeds in [true, false] {
             let (server, address) = quic_server_endpoint(if succeeds { alpn } else { b"mismatch" });
             let dial = direct(address, protocol);
-            let endpoint = SharedQuicEndpoint::new();
+            let endpoint = dns_drivers();
             let config = insecure_quic_config(alpn).await;
             let (observer, events) = capture();
             let (client, accepted) = tokio::time::timeout(Duration::from_secs(3), async {
@@ -112,10 +112,10 @@ async fn literal_doq_and_doh3_handshakes_record_actual_success_and_failure() {
             .await
             .unwrap();
             if succeeds {
-                let (connection, _owner) = client.unwrap();
+                let connection = client.unwrap();
                 let accepted = accepted.unwrap();
-                connection.close(0_u32.into(), b"done");
-                accepted.close(0_u32.into(), b"done");
+                connection.close(0, b"done");
+                accepted.close(0, b"done");
             } else {
                 assert!(client.is_err());
                 assert!(accepted.is_err());
@@ -127,7 +127,7 @@ async fn literal_doq_and_doh3_handshakes_record_actual_success_and_failure() {
                 if succeeds { "succeeded" } else { "failed" },
             );
             endpoint.close().await;
-            server.close(0_u32.into(), b"done");
+            server.close(0, b"done");
         }
     }
 }
@@ -141,7 +141,7 @@ async fn literal_doq_and_doh3_cancel_after_wire_start_keep_parent_and_lookup() {
         let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let address = sink.local_addr().unwrap();
         let dial = direct(address, protocol);
-        let endpoint = SharedQuicEndpoint::new();
+        let endpoint = dns_drivers();
         let config = insecure_quic_config(alpn).await;
         let (observer, events) = capture();
         {

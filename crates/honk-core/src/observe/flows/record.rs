@@ -44,14 +44,14 @@ struct DnsLookupWire {
 }
 
 #[derive(Clone, Serialize)]
-pub(super) struct Summary {
+pub(crate) struct Summary {
     pub id: String,
     pub instance_id: String,
     pub revision: u64,
     pub network: Network,
     pub state: ConnectionState,
     pub pname: Option<String>,
-    pub connection_id: Option<String>,
+    pub connection_id: Option<uuid::Uuid>,
     pub outbound: Option<String>,
     pub chain: Vec<String>,
     pub chain_source: &'static str,
@@ -74,7 +74,6 @@ impl Summary {
             + self.started_at.capacity()
             + optional_bytes([
                 &self.pname,
-                &self.connection_id,
                 &self.outbound,
                 &self.rule_id,
                 &self.rule_generation_id,
@@ -93,6 +92,7 @@ pub(crate) struct Input {
     pub domain: Option<String>,
     pub domain_source: Option<DomainSource>,
     pub pid: Option<u32>,
+    pub uid: Option<u32>,
     pub process_path: (),
     pub src_mac: Option<String>,
     pub ingress: (),
@@ -140,7 +140,7 @@ pub(crate) struct RouteInput {
 }
 
 impl RouteInput {
-    fn heap_bytes(&self) -> usize {
+    pub(crate) fn heap_bytes(&self) -> usize {
         optional_bytes([&self.domain, &self.pname, &self.src_mac])
             + self.domain_rule_ids.as_ref().map_or(0, |ids| {
                 ids.capacity() * size_of::<String>()
@@ -159,7 +159,7 @@ impl From<&crate::routing::ConnectionInfo> for RouteInput {
             dst_port: input.dst_port,
             domain: input.domain.clone(),
             pname: input.process_name.clone(),
-            src_mac: input.mac.clone(),
+            src_mac: input.mac.map(crate::routing::mac_string),
             dscp: input.dscp,
             mark: (),
             ingress: None,
@@ -246,13 +246,8 @@ pub(crate) struct SelectionDecision {
 pub(crate) struct SelectionCandidate {
     pub member_id: String,
     pub member_name: Option<String>,
-    pub leaf_node_id: Option<String>,
-    pub leaf_node_name: Option<String>,
-    pub eligible: Option<bool>,
-    pub sorting_latency_ms: Option<f64>,
-    pub score: Option<f64>,
-    pub selected: bool,
-    pub reason: &'static str,
+    #[serde(flatten)]
+    pub facts: honk_outbound::group::observation::CandidateFacts,
 }
 
 impl Selection {
@@ -271,8 +266,7 @@ impl Selection {
                             candidate.member_id.capacity()
                                 + optional_bytes([
                                     &candidate.member_name,
-                                    &candidate.leaf_node_id,
-                                    &candidate.leaf_node_name,
+                                    &candidate.facts.leaf_node_name,
                                 ])
                         })
                         .sum::<usize>()
@@ -297,6 +291,7 @@ pub(crate) struct OutboundAttempt {
     pub target_kind: &'static str,
     pub dial_ip: Option<IpAddr>,
     pub server_addr: Option<SocketAddr>,
+    #[serde(serialize_with = "resolution_location")]
     pub resolution_location: ResolutionLocation,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lookup_id: Option<String>,
@@ -322,20 +317,21 @@ impl OutboundAttempt {
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FlowError {
     PolicyBlock,
     DialFailed,
     DialTimeout,
     LocalRefusal,
+    TargetFault,
     UdpPrepareFailed,
     Cancelled,
     #[serde(untagged)]
     Code(&'static str),
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "stage", content = "data", rename_all = "snake_case")]
 pub(crate) enum StepData {
     Input {
@@ -350,11 +346,19 @@ pub(crate) enum StepData {
         rules: Vec<RuleEvaluation>,
         outbound: Option<String>,
         must: Option<bool>,
+        mark_kind: Option<u32>,
         mark: Option<u32>,
         input: Option<EvaluationInput>,
         dns_action: Option<&'static str>,
     },
     Dns(#[serde(with = "DnsLookupWire")] DnsLookup),
+    DnsPolicy {
+        name: String,
+        event: &'static str,
+        lookup_id: Option<uuid::Uuid>,
+        attempt_id: Option<uuid::Uuid>,
+        steps: Vec<honk_dns::outcome::StepTrace>,
+    },
     Datapath {
         plane: Plane,
         action: &'static str,
@@ -379,6 +383,7 @@ pub(crate) enum StepData {
         attempt_id: String,
         #[serde(flatten)]
         attempt: OutboundAttempt,
+        #[serde(serialize_with = "transport_status")]
         status: TransportStatus,
         error: Option<FlowError>,
     },
@@ -398,30 +403,17 @@ pub(crate) enum StepData {
     },
 }
 
-#[derive(Serialize)]
-pub(super) struct Step {
+#[derive(Clone, Serialize)]
+pub(crate) struct Step {
     pub seq: usize,
     #[serde(serialize_with = "rfc3339")]
     pub observed_at: SystemTime,
-    pub elapsed_us: Option<u64>,
+    #[serde(rename = "elapsed_us", serialize_with = "crate::json::elapsed_us")]
+    pub elapsed: std::time::Duration,
     pub generation_id: Option<String>,
     pub evidence: &'static str,
     #[serde(flatten)]
     pub data: StepData,
-}
-
-#[derive(Serialize)]
-pub(super) struct SnapshotRow {
-    #[serde(flatten)]
-    pub summary: Summary,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input: Option<Input>,
-}
-
-impl SnapshotRow {
-    pub(super) fn heap_bytes(&self) -> usize {
-        self.summary.heap_bytes() + self.input.as_ref().map_or(0, Input::heap_bytes)
-    }
 }
 
 impl Step {
@@ -449,6 +441,19 @@ impl StepData {
                     + input.as_ref().map_or(0, EvaluationInput::heap_bytes)
                     + rules.capacity() * size_of::<RuleEvaluation>()
                     + rules.iter().map(RuleEvaluation::heap_bytes).sum::<usize>()
+            }
+            Self::DnsPolicy { name, steps, .. } => {
+                use honk_dns::outcome::StepTrace;
+                name.capacity()
+                    + steps.capacity() * size_of::<StepTrace>()
+                    + steps
+                        .iter()
+                        .map(|s| match s {
+                            StepTrace::Response { resolver, .. } => resolver.capacity(),
+                            StepTrace::NodeHost { target, .. } => optional_bytes([target]),
+                            _ => 0,
+                        })
+                        .sum::<usize>()
             }
             Self::Dns(data) => {
                 data.name.capacity()
@@ -561,6 +566,23 @@ impl StepData {
                             "upstream" | "asis" | "accept" | "reject" | "requery"
                         )
                     })
+            }
+            Self::DnsPolicy { name, steps, .. } => {
+                use honk_dns::outcome::StepTrace;
+                *name = super::bounded_display(name, redacted, overflow).unwrap_or_default();
+                for step in steps {
+                    match step {
+                        StepTrace::Response { resolver, .. } => {
+                            *resolver = super::bounded_display(resolver, redacted, overflow)
+                                .unwrap_or_default();
+                        }
+                        StepTrace::NodeHost { target, .. } => {
+                            redact_display(target, redacted, overflow)
+                        }
+                        _ => {}
+                    }
+                }
+                display_text(name)
             }
             Self::Dns(data) => {
                 if data.addresses.len() > MAX_RULE_VALUES
@@ -771,12 +793,14 @@ fn sanitize_selections(
             }
             for candidate in &mut selection.candidates {
                 redact_display(&mut candidate.member_name, redacted, overflow);
-                redact_display(&mut candidate.leaf_node_name, redacted, overflow);
+                redact_display(&mut candidate.facts.leaf_node_name, redacted, overflow);
                 if !safe_text(&candidate.member_id)
-                    || !safe_text(candidate.reason)
-                    || !candidate.leaf_node_id.as_deref().is_none_or(safe_text)
-                    || !candidate.sorting_latency_ms.is_none_or(f64::is_finite)
-                    || !candidate.score.is_none_or(f64::is_finite)
+                    || !safe_text(candidate.facts.reason)
+                    || !candidate
+                        .facts
+                        .sorting_latency_ms
+                        .is_none_or(f64::is_finite)
+                    || !candidate.facts.score.is_none_or(f64::is_finite)
                 {
                     return false;
                 }
@@ -814,4 +838,17 @@ fn x_honk_mode_override<S: serde::Serializer>(
 
 fn rfc3339<S: serde::Serializer>(time: &SystemTime, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&crate::observe::timestamp(*time))
+}
+
+fn resolution_location<S: serde::Serializer>(
+    value: &ResolutionLocation,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.serialize_str(value.as_str())
+}
+fn transport_status<S: serde::Serializer>(
+    value: &TransportStatus,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.serialize_str(value.as_str())
 }

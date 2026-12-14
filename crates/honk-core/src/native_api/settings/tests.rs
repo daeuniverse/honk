@@ -1,4 +1,5 @@
 use super::*;
+use crate::observe::Events;
 
 #[test]
 fn invalid_cross_recorder_patch_is_atomic_and_activation_restores_config() {
@@ -71,7 +72,7 @@ fn invalid_cross_recorder_patch_is_atomic_and_activation_restores_config() {
             .is_ok()
     );
     forbidden.settings.renew(&forbidden, Demand::FLOWS);
-    assert!(!forbidden.settings.flow_recording());
+    assert!(!forbidden.core.flows.recording());
     assert_eq!(forbidden.settings.flow_recording_policy(), "off");
     assert_eq!(
         forbidden.settings.snapshot()["recording"]["flows"]["active"],
@@ -242,7 +243,7 @@ async fn attachment_gate_and_grace_expiry_control_requested_recorders() {
     };
     active(false);
     assert!(owner.events.buffered_kinds().is_empty());
-    owner.events.publish("runtime.updated", json!({}), None);
+    owner.events.runtime_updated();
     assert!(owner.events.buffered_kinds().is_empty());
     let mut first = stream(&owner, Demand::FLOWS);
     let ready = first.next().await.unwrap().unwrap();
@@ -297,16 +298,12 @@ async fn attachment_gate_and_grace_expiry_control_requested_recorders() {
 #[tokio::test(start_paused = true)]
 async fn unpolled_and_overflowed_subscriptions_release_attachment_once() {
     let owner = NativeObservation::new(&Config::default());
-    let demand = Demand {
-        flows: true,
-        logs: true,
-        dns_log: true,
-    };
+    let demand = Demand([true; 3]);
     let unpolled = stream(&owner, demand);
     drop(unpolled);
     tokio::time::advance(Duration::from_secs(60)).await;
     owner.settings.maintain(&owner);
-    assert!(!owner.settings.flow_recording());
+    assert!(!owner.core.flows.recording());
     for recorder in ["flows", "logs", "dns_log", "events"] {
         assert_eq!(
             owner.settings.snapshot()["recording"][recorder]["active"],
@@ -315,7 +312,7 @@ async fn unpolled_and_overflowed_subscriptions_release_attachment_once() {
     }
     let overflow = stream(&owner, demand);
     for _ in 0..65 {
-        owner.events.publish("runtime.updated", json!({}), None);
+        owner.events.runtime_updated();
     }
     assert_eq!(
         owner.settings.snapshot()["recording"]["grace_remaining_seconds"],
@@ -323,7 +320,7 @@ async fn unpolled_and_overflowed_subscriptions_release_attachment_once() {
     );
     tokio::time::advance(Duration::from_secs(60)).await;
     owner.settings.maintain(&owner);
-    assert!(!owner.settings.flow_recording());
+    assert!(!owner.core.flows.recording());
     for recorder in ["flows", "logs", "dns_log", "events"] {
         assert_eq!(
             owner.settings.snapshot()["recording"][recorder]["active"],
@@ -343,14 +340,14 @@ async fn flow_demand_expires_independently_of_activity_and_dns_polls() {
     let owner = NativeObservation::new(&Config::default());
     let mut activity = stream(&owner, Demand::NONE);
     activity.next().await.unwrap().unwrap();
-    owner.events.publish("runtime.updated", json!({}), None);
+    owner.events.runtime_updated();
     let update = activity.next().await.unwrap().unwrap();
     assert!(
         std::str::from_utf8(&update)
             .unwrap()
             .starts_with("event: runtime.updated\n")
     );
-    assert!(!owner.settings.flow_recording());
+    assert!(!owner.core.flows.recording());
     assert!(
         owner
             .core
@@ -374,12 +371,12 @@ async fn flow_demand_expires_independently_of_activity_and_dns_polls() {
             "127.0.0.2:443".parse().unwrap(),
         )
         .unwrap();
-    assert!(owner.core.flows.connection_evidence(flow.id()).is_some());
+    assert!(owner.core.flows.with_summary(&flow.key, |_| ()).is_some());
     drop(first);
     drop(logs);
     tokio::time::advance(Duration::from_secs(61)).await;
     owner.settings.maintain(&owner);
-    assert!(owner.settings.flow_recording());
+    assert!(owner.core.flows.recording());
     assert_eq!(
         owner.settings.snapshot()["recording"]["logs"]["active"],
         false
@@ -392,25 +389,25 @@ async fn flow_demand_expires_independently_of_activity_and_dns_polls() {
     tokio::time::advance(Duration::from_secs(59)).await;
     owner.settings.renew(&owner, Demand::DNS_LOG);
     owner.settings.maintain(&owner);
-    assert!(owner.core.flows.connection_evidence(flow.id()).is_some());
+    assert!(owner.core.flows.with_summary(&flow.key, |_| ()).is_some());
     tokio::time::advance(Duration::from_secs(1)).await;
     owner.settings.maintain(&owner);
-    assert!(!owner.settings.flow_recording());
-    assert!(owner.core.flows.connection_evidence(flow.id()).is_none());
+    assert!(!owner.core.flows.recording());
+    assert!(owner.core.flows.with_summary(&flow.key, |_| ()).is_none());
     let settings = owner.settings.snapshot();
     assert_eq!(settings["recording"]["logs"]["active"], false);
     assert_eq!(settings["recording"]["dns_log"]["active"], true);
     assert_eq!(settings["recording"]["events"]["active"], true);
     owner.settings.renew(&owner, Demand::FLOWS);
-    assert!(owner.settings.flow_recording());
+    assert!(owner.core.flows.recording());
     tokio::time::advance(Duration::from_secs(59)).await;
     owner.settings.renew(&owner, Demand::FLOWS);
     tokio::time::advance(Duration::from_secs(59)).await;
     owner.settings.maintain(&owner);
-    assert!(owner.settings.flow_recording());
+    assert!(owner.core.flows.recording());
     tokio::time::advance(Duration::from_secs(1)).await;
     owner.settings.maintain(&owner);
-    assert!(!owner.settings.flow_recording());
+    assert!(!owner.core.flows.recording());
     drop(activity);
 }
 

@@ -3,6 +3,7 @@
 //! Local mock servers exercise the real UDP, TCP, TLS, HTTP/2, QUIC, and
 //! HTTP/3 wire paths.
 
+use honk_outbound::alive::HealthSignal::{ForceDown, TrafficSuccess};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -18,11 +19,13 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs
 use tokio_rustls::rustls::{self, ServerConfig};
 
 use crate::dns::endpoint::DnsEndpoint;
-use crate::dns::forwarder::{DnsForwarder, DnsUpstreamPool, build_dns_query, parse_dns_question};
-use crate::dns::routing::DnsRouter;
+use crate::dns::fixtures::TestExchange;
+use honk_dns::wire::build_dns_query;
+use honk_dns::wire::parse_dns_question;
+
+use crate::dns::DnsResolver;
 use crate::dns::transport::{DialContext, ProxyDial, TcpPool};
 use crate::dns::upstream_pool::UpstreamPool;
-use crate::dns::{DnsResolver, cache::DnsCache};
 use crate::proxy::{PacketOutbound, PacketTransport, ProtocolEntry, ProxyStream, TcpOutbound};
 
 mod quic_lifecycle;
@@ -87,17 +90,6 @@ fn make_upstream(name: &str, addr: &str, protocol: DnsProtocol) -> DnsUpstream {
     }
 }
 
-fn empty_router() -> Arc<DnsRouter> {
-    Arc::new(
-        DnsRouter::new(&honk_config::dns::DnsRouting {
-            rules: vec![],
-            fallback: "default".into(),
-            ..Default::default()
-        })
-        .unwrap(),
-    )
-}
-
 fn ensure_crypto_provider() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
@@ -141,34 +133,52 @@ impl Drop for TrackedUdpTransport {
     }
 }
 
-#[async_trait::async_trait]
 impl PacketTransport for TrackedUdpTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.remote
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.socket.send(data).await?;
-        Ok(())
+    fn start_send<'a>(
+        &'a self,
+        send: honk_outbound::proxy::PacketSend<'a>,
+    ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return honk_outbound::proxy::SendUdpFuture::Rejected(
+                honk_outbound::proxy::PacketRejection::Policy,
+            );
+        }
+        honk_outbound::proxy::SendUdpFuture::stateful(async move {
+            let data = send.data;
+            self.socket.send(data).await?;
+            Ok(())
+        })
     }
 
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let _teardown = self.fault.as_ref().and_then(|fault| {
-            fault.entered.notify_one();
-            assert!(
-                !fault.panic.swap(false, Ordering::AcqRel),
-                "injected adapter panic"
-            );
-            fault
-                .release
-                .lock()
-                .take()
-                .map(|release| PacketWorkerTeardown {
-                    fault: Arc::clone(fault),
-                    release,
-                })
-        });
-        Ok((self.socket.recv(buf).await?, self.remote))
+    fn receive<'a>(
+        &'a self,
+        mut slots: honk_outbound::proxy::PacketSlots<'a>,
+    ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+        honk_outbound::proxy::RecvUdpFuture::new(async move {
+            let _teardown = self.fault.as_ref().and_then(|fault| {
+                fault.entered.notify_one();
+                assert!(
+                    !fault.panic.swap(false, Ordering::AcqRel),
+                    "injected adapter panic"
+                );
+                fault
+                    .release
+                    .lock()
+                    .take()
+                    .map(|release| PacketWorkerTeardown {
+                        fault: Arc::clone(fault),
+                        release,
+                    })
+            });
+            let mut buf = tokio::io::ReadBuf::new(slots.first()?);
+            std::future::poll_fn(|cx| self.socket.poll_recv(cx, &mut buf)).await?;
+            let packet = (buf.filled().len(), self.remote);
+            Ok(slots.filled(packet))
+        })
     }
 }
 
@@ -189,7 +199,8 @@ struct PacketWorkerTeardown {
 impl Drop for PacketWorkerTeardown {
     fn drop(&mut self) {
         self.fault.dropping.notify_one();
-        let _ = self.release.recv_timeout(Duration::from_secs(5));
+        // Keep the worker's resources until explicit release, without starving Tokio's timers.
+        let _ = tokio::task::block_in_place(|| self.release.recv());
         self.fault.completed.store(true, Ordering::Release);
     }
 }
@@ -317,9 +328,12 @@ fn proxied_quic_fixture_for_protocol(
     }
 }
 
-pub(super) async fn insecure_quic_config(alpn: &[u8]) -> quinn::ClientConfig {
+pub(super) async fn insecure_quic_config(
+    alpn: &[u8],
+) -> Arc<honk_outbound::quic::QuicClientConfig> {
     honk_outbound::quic::client_config(
         &Node {
+            host: "localhost".into(),
             outbound: honk_config::node::OutboundConfig::Hysteria2(
                 honk_config::node::Hysteria2Config {
                     quic: honk_config::node::QuicOptions {
@@ -335,28 +349,23 @@ pub(super) async fn insecure_quic_config(alpn: &[u8]) -> quinn::ClientConfig {
             ..Default::default()
         },
         &[alpn],
-        honk_outbound::quic::QuicClientOptions::default(),
+        honk_outbound::quic::QuicClientOptions {
+            usage: if alpn == b"doq" {
+                honk_outbound::quic::QuicUsage::Doq
+            } else {
+                honk_outbound::quic::QuicUsage::Doh3
+            },
+            ..Default::default()
+        },
     )
     .await
     .unwrap()
 }
 
-pub(super) fn quic_server_endpoint(alpn: &[u8]) -> (quinn::Endpoint, SocketAddr) {
-    let (endpoint, address, _) = quic_server_with_roots(alpn);
-    (endpoint, address)
-}
-
-fn quic_server_with_roots(alpn: &[u8]) -> (quinn::Endpoint, SocketAddr, rustls::RootCertStore) {
-    let (mut tls, roots) = self_signed_server_config();
-    tls.alpn_protocols = vec![alpn.to_vec()];
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
-    let endpoint = quinn::Endpoint::server(
-        quinn::ServerConfig::with_crypto(Arc::new(crypto)),
-        "127.0.0.1:0".parse().unwrap(),
-    )
-    .unwrap();
-    let address = endpoint.local_addr().unwrap();
-    (endpoint, address, roots)
+pub(super) fn quic_server_endpoint(
+    alpn: &[u8],
+) -> (honk_outbound::quic::testutil::ServerEndpoint, SocketAddr) {
+    honk_outbound::quic::testutil::server_endpoint(&[alpn], false).unwrap()
 }
 
 pub(super) fn spawn_doq_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -371,7 +380,7 @@ pub(super) fn spawn_doq_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     (address, task)
 }
 
-async fn serve_one_doq_response(connection: &quinn::Connection) -> Vec<u8> {
+async fn serve_one_doq_response(connection: &honk_outbound::quic::QuicConnection) -> Vec<u8> {
     let (mut send, mut recv) = connection.accept_bi().await.unwrap();
     let mut length = [0; 2];
     recv.read_exact(&mut length).await.unwrap();
@@ -436,7 +445,6 @@ async fn quic_dns_queries_distinguish_exit_refusals_from_packet_dials() {
         let manager = Arc::new(GroupManager::new(&groups, &nodes));
         let pool = UpstreamPool::new_with_proxy(
             &upstreams,
-            empty_router(),
             Some(proxy.registry),
             nodes,
             Vec::from(groups),
@@ -469,35 +477,26 @@ async fn quic_dns_queries_distinguish_exit_refusals_from_packet_dials() {
             "{protocol:?}: an exit refusal reached the QUIC peer"
         );
 
-        let (result, handshakes) = tokio::time::timeout(Duration::from_secs(6), async {
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(6), async {
             tokio::join!(pool.query("fallback", &query), async {
-                let mut connections = [None, None];
-                for slot in &mut connections {
-                    let connection = slot.insert(peer.accept().await.unwrap().accept().unwrap());
-                    let handshake = connection
-                        .handshake_data()
-                        .await
-                        .unwrap()
-                        .downcast::<quinn::crypto::rustls::HandshakeData>()
-                        .unwrap();
-                    assert_eq!(handshake.protocol.as_deref(), Some(alpn));
+                // Both handshakes reach the independent UDP listener before certificate rejection.
+                for _ in 0..2 {
+                    let incoming = peer.accept().await.unwrap();
+                    assert!(incoming.await.is_err());
                 }
-                connections
             })
         })
         .await
         .expect("the eligible packet sibling must reach the peer and retry once");
         // TLS unknown_ca (48) from the ordinary production certificate check.
-        let unknown_ca = quinn::TransportErrorCode::crypto(48);
         let error = result.expect_err("server certificate must be verified");
         assert!(
             error.chain().any(|cause| matches!(
-                cause.downcast_ref::<quinn::ConnectionError>(),
-                Some(quinn::ConnectionError::TransportError(error)) if error.code == unknown_ca
+                cause.downcast_ref::<honk_outbound::quic::ConnectionError>(),
+                Some(honk_outbound::quic::ConnectionError::TlsAlert(48))
             )),
             "{protocol:?}: {error:#}"
         );
-        drop(handshakes);
         assert_eq!(fixture.runtime_dials.load(Ordering::SeqCst), 2);
         assert_eq!(pool.lifecycle_stats().init_count, 1);
         pool.close().await;
@@ -516,7 +515,20 @@ async fn packet_dns_returns_verified_replies_via_selected_sibling_and_native_col
         (DnsProtocol::Quic, b"doq".as_slice()),
         (DnsProtocol::H3, b"h3".as_slice()),
     ] {
-        let (endpoint, address, roots) = quic_server_with_roots(alpn);
+        let mut server_config =
+            honk_outbound::quic::testutil::server_config(&[alpn], false).unwrap();
+        server_config.options.usage = if protocol == DnsProtocol::Quic {
+            honk_outbound::quic::QuicUsage::Doq
+        } else {
+            honk_outbound::quic::QuicUsage::Doh3
+        };
+        let config = server_config.trusted_client("localhost", 443).unwrap();
+        let endpoint = honk_outbound::quic::testutil::ServerEndpoint::server(
+            server_config,
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let address = endpoint.local_addr().unwrap();
         let mut query = build_dns_query("example.com", 1);
         query[..2].copy_from_slice(&[0x12, 0x34]);
         let mut expected = query.clone();
@@ -530,10 +542,7 @@ async fn packet_dns_returns_verified_replies_via_selected_sibling_and_native_col
                 let received = if protocol == DnsProtocol::Quic {
                     serve_one_doq_response(&conn).await
                 } else {
-                    h3 = h3::server::builder()
-                        .build(h3_quinn::Connection::new(conn.clone()))
-                        .await
-                        .unwrap();
+                    h3 = honk_outbound::quic::testutil::H3Server::new(conn.clone()).unwrap();
                     super::doh3::tests::respond_h3(&mut h3, 200, answer.clone()).await
                 };
                 assert_eq!(received, expected);
@@ -590,7 +599,6 @@ async fn packet_dns_returns_verified_replies_via_selected_sibling_and_native_col
         let manager = Arc::new(GroupManager::new(&groups, &nodes));
         let pool = UpstreamPool::new_with_proxy(
             &upstreams,
-            empty_router(),
             Some(Arc::new(
                 crate::proxy::ProxyRegistry::default_resolver().unwrap(),
             )),
@@ -602,17 +610,6 @@ async fn packet_dns_returns_verified_replies_via_selected_sibling_and_native_col
         .with_timeouts(Duration::from_secs(2), Duration::from_secs(2));
         pool.set_runtime_generation(generation).unwrap();
 
-        let mut tls = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::aws_lc_rs::default_provider().into(),
-        )
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        tls.alpn_protocols = vec![alpn.to_vec()];
-        let config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
-        ));
         for upstream in ["sibling", "collapse"] {
             let dial = pool
                 .selected_dial_context_for_test(upstream, address)
@@ -624,16 +621,12 @@ async fn packet_dns_returns_verified_replies_via_selected_sibling_and_native_col
             let response = if protocol == DnsProtocol::Quic {
                 let client = super::DoqClient::with_quic_config(dial, config.clone());
                 let result = client.exchange(&query, None).await;
-                client.close().await;
+                client.close(Duration::MAX).await;
                 result
             } else {
-                let client = super::Doh3Client::with_quic_config(
-                    dial,
-                    config.clone(),
-                    Arc::new(AtomicUsize::new(0)),
-                );
+                let client = super::Doh3Client::with_quic_config(dial, config.clone());
                 let result = client.exchange(&query, None).await;
-                client.close().await;
+                client.close(Duration::MAX).await;
                 result
             }
             .unwrap();
@@ -704,7 +697,7 @@ async fn packet_dns_configured_chain_scores_only_attributed_setup_failures_hard(
             let nodes = vec![entry, exit, chain, sibling];
             let alive = Arc::new(AliveDialerSet::new());
             for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-                alive.report_unavailable_forced(sibling_id, domain, IpVersion::V4);
+                alive.apply_signal(ForceDown(sibling_id, domain, IpVersion::V4));
             }
             let groups = [group];
             let manager = Arc::new(GroupManager::with_alive_set(
@@ -719,7 +712,6 @@ async fn packet_dns_configured_chain_scores_only_attributed_setup_failures_hard(
             let generation = Arc::new(OutboundRuntimeRegistry::build(&nodes).unwrap());
             let pool = UpstreamPool::new_with_proxy(
                 &[upstream],
-                empty_router(),
                 Some(Arc::new(
                     crate::proxy::ProxyRegistry::default_resolver().unwrap(),
                 )),
@@ -744,7 +736,11 @@ async fn packet_dns_configured_chain_scores_only_attributed_setup_failures_hard(
                     .business_starts,
                 3
             );
-            alive.report_available_traffic(sibling_id, ProbeDomain::DataUdp, IpVersion::V4);
+            alive.apply_signal(TrafficSuccess(
+                sibling_id,
+                ProbeDomain::DataUdp,
+                IpVersion::V4,
+            ));
             let exclusions = || manager.score_reason_snapshot()[0].udp.fail_streak_excluded;
             let before = exclusions();
             let context = ScoreSelectionContext::aggregate(
@@ -814,7 +810,6 @@ async fn packet_dns_collapse_scores_exit_refusal_by_selected_member() {
         });
         let pool = UpstreamPool::new_with_proxy(
             &upstreams,
-            empty_router(),
             Some(Arc::new(
                 crate::proxy::ProxyRegistry::default_resolver().unwrap(),
             )),
@@ -919,7 +914,7 @@ async fn udp_and_tcp_via_upstream_pool() {
         make_upstream("u", &udp_addr.to_string(), DnsProtocol::Udp),
         make_upstream("t", &tcp_addr.to_string(), DnsProtocol::Tcp),
     ];
-    let pool = UpstreamPool::new(&ups, empty_router()).unwrap();
+    let pool = UpstreamPool::new(&ups).unwrap();
     let q = build_dns_query("example.com", 1);
 
     let ru = pool.query("u", &q).await.unwrap();
@@ -1128,12 +1123,14 @@ async fn forwarder_cache_hit_all_protocols_udp() {
         &addr.to_string(),
         DnsProtocol::Udp,
     )];
-    let pool = Arc::new(UpstreamPool::new(&ups, empty_router()).unwrap());
-    let cache = Arc::new(tokio::sync::Mutex::new(DnsCache::new(100)));
-    let fw = DnsForwarder::new(pool, cache, empty_router());
+    let pool = Arc::new(UpstreamPool::new(&ups).unwrap());
+    let fw = {
+        let dns = honk_config::dns::DnsConfig::default();
+        crate::dns::fixtures::bound(dns, pool)
+    };
     let q = build_dns_query("example.com", 1);
-    let r1 = fw.resolve(&q).await.unwrap();
-    let r2 = fw.resolve(&q).await.unwrap();
+    let r1 = crate::dns::fixtures::run(&fw, &q).await.unwrap().rendered;
+    let r2 = crate::dns::fixtures::run(&fw, &q).await.unwrap().rendered;
     assert_eq!(r1.len(), r2.len());
     // Second resolve must be cache hit → only one upstream query.
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1217,13 +1214,12 @@ fn encrypted_endpoint_defaults() {
 #[tokio::test]
 #[ignore = "live network: Google DoH"]
 async fn live_google_doh_request_path() {
-    use crate::dns::cache::DnsCache;
-    use crate::dns::forwarder::{DnsForwarder, build_dns_query, extract_answer_ips};
-    use crate::dns::routing::DnsRouter;
+    use honk_dns::wire::build_dns_query;
+    use honk_dns::wire::extract_ips_from_dns_response;
+
     use crate::dns::upstream_pool::UpstreamPool;
     use honk_config::dns::{DnsRequestAction, DnsRequestRouting, DnsRouting, DnsUpstream};
     use std::time::Instant;
-    use tokio::sync::Mutex;
 
     eprintln!("\n=== Google DoH live request path ===");
 
@@ -1267,26 +1263,28 @@ async fn live_google_doh_request_path() {
         tls_server_name: None,
         outbound: None,
     };
-    let router = Arc::new(
-        DnsRouter::new(&DnsRouting {
+    let router = Arc::new(honk_config::dns::DnsConfig {
+        routing: honk_config::dns::DnsRouting::clone(&DnsRouting {
             request: DnsRequestRouting {
                 rules: vec![],
                 fallback: DnsRequestAction::Upstream("google".into()),
             },
             fallback: "google".into(),
             ..Default::default()
-        })
-        .unwrap(),
-    );
+        }),
+        ..Default::default()
+    });
     let pool = Arc::new(
-        UpstreamPool::new(&[upstream], router.clone())
+        UpstreamPool::new(&[upstream])
             .unwrap()
             .with_timeouts(Duration::from_secs(5), Duration::from_secs(10)),
     );
-    let cache = Arc::new(Mutex::new(DnsCache::new(64)));
-    let forwarder = DnsForwarder::new(pool.clone(), cache.clone(), router)
-        .with_strategy(honk_config::dns::DnsStrategy::Both)
-        .with_cache_ttl(0); // keep answer TTL for inspection
+    let forwarder = {
+        let mut dns = (*(router)).clone();
+        dns.strategy = honk_config::dns::DnsStrategy::Both;
+        dns.cache.ttl = 0;
+        crate::dns::fixtures::bound(dns, pool.clone())
+    }; // keep answer TTL for inspection
 
     // 4) First query — full cold path: bootstrap (cached by OS) + TCP + TLS + H2 + POST
     let query = build_dns_query("example.com", 1);
@@ -1296,7 +1294,7 @@ async fn live_google_doh_request_path() {
         .await
         .expect("pool DoH query #1");
     let d1 = t2.elapsed();
-    let ips1 = extract_answer_ips(&resp1);
+    let ips1 = extract_ips_from_dns_response(&resp1);
     eprintln!(
         "[3] cold UpstreamPool.query  bytes={} ips={:?}  ({:?})",
         resp1.len(),
@@ -1316,7 +1314,7 @@ async fn live_google_doh_request_path() {
     eprintln!(
         "[4] warm UpstreamPool.query  bytes={} ips={:?}  ({:?})  reuse_ratio={:.1}x",
         resp2.len(),
-        extract_answer_ips(&resp2),
+        extract_ips_from_dns_response(&resp2),
         d2,
         d1.as_secs_f64() / d2.as_secs_f64().max(1e-6)
     );
@@ -1324,27 +1322,27 @@ async fn live_google_doh_request_path() {
 
     // 6) Full forwarder path (request route → upstream → response accept → cache)
     let t4 = Instant::now();
-    let f1 = forwarder
-        .resolve(&build_dns_query("cloudflare.com", 1))
+    let f1 = crate::dns::fixtures::run(&forwarder, &build_dns_query("cloudflare.com", 1))
         .await
-        .expect("forwarder resolve #1");
+        .expect("forwarder resolve #1")
+        .rendered;
     let fd1 = t4.elapsed();
-    let fips = extract_answer_ips(&f1);
+    let fips = extract_ips_from_dns_response(&f1);
     eprintln!("[5] forwarder.resolve (miss)  ips={:?}  ({:?})", fips, fd1);
     assert!(!fips.is_empty());
 
     let t5 = Instant::now();
-    let f2 = forwarder
-        .resolve(&build_dns_query("cloudflare.com", 1))
+    let f2 = crate::dns::fixtures::run(&forwarder, &build_dns_query("cloudflare.com", 1))
         .await
-        .expect("forwarder resolve #2 cache hit");
+        .expect("forwarder resolve #2 cache hit")
+        .rendered;
     let fd2 = t5.elapsed();
     eprintln!(
         "[6] forwarder.resolve (hit)   ips={:?}  ({:?})",
-        extract_answer_ips(&f2),
+        extract_ips_from_dns_response(&f2),
         fd2
     );
-    assert_eq!(extract_answer_ips(&f2), fips);
+    assert_eq!(extract_ips_from_dns_response(&f2), fips);
     assert!(fd2 < Duration::from_millis(50), "cache hit should be µs–ms");
 
     eprintln!("=== path OK ===\n");

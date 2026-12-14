@@ -551,6 +551,16 @@ async fn stale_remote_fin_after_overflow_kill_is_reset() {
         .expect("stale FIN read")
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    assert_eq!(
+        crate::fault::local_refusal(&error),
+        Some(crate::fault::LocalRefusal::SlowConsumerHol)
+    );
+    assert!(!crate::proxy::io_node_failure(&error));
+    assert_eq!(
+        crate::group::ScoreOutcome::from_io_error(&error),
+        crate::group::ScoreOutcome::Rejected
+    );
+    assert!(crate::proxy::io_packet_rejection(&error).is_none());
     assert!(!session.killed_streams.lock().unwrap().contains(&sid));
     session.close();
 }

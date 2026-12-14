@@ -59,10 +59,7 @@ pub(super) fn scalar_error(
         scalar_path(setting),
         message,
     );
-    let (line, column) = text.source.location(text.span.start);
-    error.diagnostic.line = Some(line);
-    error.diagnostic.span = Some(text.span.start..text.span.end);
-    error.diagnostic.byte_column = Some(column);
+    text.source.locate(&mut error.diagnostic, text.span);
     error
 }
 
@@ -602,11 +599,8 @@ pub(super) fn parse_global_section(
     crate::check::validate_dns_check_targets(cfg.effective_udp_check_dns()).map_err(
         |mut error| {
             if let Some(value) = settings.get("udp_check_dns") {
-                let (line, column) = value.source.location(value.span.start);
                 error.diagnostic.source = value.source.reference();
-                error.diagnostic.line = Some(line);
-                error.diagnostic.span = Some(value.span.start..value.span.end);
-                error.diagnostic.byte_column = Some(column);
+                value.source.locate(&mut error.diagnostic, value.span);
             } else {
                 error.diagnostic.source = diagnostics.source();
             }

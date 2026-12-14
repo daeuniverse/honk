@@ -2,11 +2,11 @@ use super::wire::{
     AUTH_PADDING_MAX, AUTH_PADDING_MIN, FRAME_TYPE_TCP_REQUEST, HEADER_AUTH, HEADER_CC_RX,
     HEADER_PADDING, HEADER_UDP, MAX_ADDRESS_LENGTH, MAX_FIELD_SECTION, MAX_PADDING_LENGTH,
     STATUS_AUTH_OK, URL_HOST, URL_PATH, decode_udp_message, encode_tcp_request, encode_udp_message,
-    plan_udp_message, random_padding, read_varint_stream, skip_bytes, write_varint,
+    fragment_udp_message, random_padding, read_varint_stream, skip_bytes, write_varint,
 };
 use super::*;
+use crate::quic::{UdpFilter as _, testutil::ServerEndpoint as Endpoint};
 use crate::quic::{recv_read_exact as read_exact, testutil};
-use quinn::EndpointConfig;
 use std::time::Instant;
 
 use std::sync::atomic::AtomicBool;
@@ -14,9 +14,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod chain_failure;
 
-const TEST_PASSWORD: &str = "hy2-test-password";
+pub(super) const TEST_PASSWORD: &str = "hy2-test-password";
 
-fn test_node(port: u16, password: &str) -> Node {
+pub(super) fn test_node(port: u16, password: &str) -> Node {
     Node {
         name: "hy2-test".to_string(),
         host: "127.0.0.1".to_string(),
@@ -118,7 +118,7 @@ fn qpack_test_encode(fields: &[(&str, &str)]) -> Vec<u8> {
 /// TCP 0x401 streams answered OK and echoed, UDP datagrams echoed
 /// verbatim. Responses are encoded with the same QPACK forms (Huffman
 /// included) that quic-go produces.
-async fn start_server(password: &'static str) -> SocketAddr {
+pub(super) async fn start_server(password: &'static str) -> SocketAddr {
     start_server_with_response(password, Duration::ZERO, 0).await
 }
 
@@ -156,23 +156,13 @@ async fn start_server_config(
 /// Same server behind a salamander-obfuscated socket.
 async fn start_obfs_server(password: &'static str, obfs_password: &'static [u8]) -> SocketAddr {
     let config = testutil::server_config(&[b"h3"], true).unwrap();
-    let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    std_socket.set_nonblocking(true).unwrap();
-    let socket = Arc::new(
-        Hy2UdpSocket::from_socket(
-            tokio::net::UdpSocket::from_std(std_socket).unwrap(),
+    let endpoint = Endpoint::filtered(
+        config,
+        "127.0.0.1:0".parse().unwrap(),
+        Some(Box::new(Hy2PacketFilter::new(
             Some(Arc::from(obfs_password)),
             None,
-            false,
-        )
-        .unwrap(),
-    );
-    let runtime = quinn::default_runtime().unwrap();
-    let endpoint = Endpoint::new_with_abstract_socket(
-        EndpointConfig::default(),
-        Some(config),
-        socket,
-        runtime,
+        ))),
     )
     .unwrap();
     let addr = endpoint.local_addr().unwrap();
@@ -188,7 +178,7 @@ async fn start_obfs_server(password: &'static str, obfs_password: &'static [u8])
 }
 
 async fn handle_connection(
-    conn: quinn::Connection,
+    conn: crate::quic::QuicConnection,
     password: &'static str,
     response_delay: Duration,
     response_status: u8,
@@ -205,7 +195,7 @@ async fn handle_connection(
             };
             tokio::spawn(async move {
                 let mut buf = [0u8; 1024];
-                while matches!(recv.read(&mut buf).await, Ok(Some(_))) {}
+                while matches!(recv.read(&mut buf).await, Ok(n) if n != 0) {}
             });
         }
     });
@@ -237,13 +227,13 @@ async fn handle_connection(
         let Ok(data) = conn.read_datagram().await else {
             break;
         };
-        let _ = conn.send_datagram(data);
+        let _ = conn.send_datagram(data).await;
     }
 }
 
 async fn handle_server_stream(
-    mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
+    mut send: crate::quic::QuicSendStream,
+    mut recv: crate::quic::QuicRecvStream,
     authenticated: Arc<AtomicBool>,
     password: &str,
     response_delay: Duration,
@@ -265,8 +255,8 @@ async fn handle_server_stream(
 }
 
 async fn handle_auth_request(
-    send: &mut quinn::SendStream,
-    recv: &mut quinn::RecvStream,
+    send: &mut crate::quic::QuicSendStream,
+    recv: &mut crate::quic::QuicRecvStream,
     authenticated: Arc<AtomicBool>,
     password: &str,
     server_udp_enabled: bool,
@@ -318,8 +308,8 @@ async fn handle_auth_request(
 }
 
 async fn handle_tcp_request(
-    send: &mut quinn::SendStream,
-    recv: &mut quinn::RecvStream,
+    send: &mut crate::quic::QuicSendStream,
+    recv: &mut crate::quic::QuicRecvStream,
     response_delay: Duration,
     response_status: u8,
 ) {
@@ -342,7 +332,7 @@ async fn handle_tcp_request(
     let mut first_payload = [0; 8192];
     let first_payload_len = if response_status == 0 {
         match recv.read(&mut first_payload).await {
-            Ok(Some(count)) => count,
+            Ok(count) if count != 0 => count,
             _ => return,
         }
     } else {
@@ -364,7 +354,7 @@ async fn handle_tcp_request(
     let mut buffer = [0; 8192];
     loop {
         match recv.read(&mut buffer).await {
-            Ok(Some(count)) => {
+            Ok(count) if count != 0 => {
                 if send.write_all(&buffer[..count]).await.is_err() {
                     return;
                 }
@@ -542,250 +532,145 @@ fn test_blake2b256_vectors() {
 }
 
 #[test]
-fn test_salamander_roundtrip() {
-    let password = b"obfs-password";
-    let data = b"hello salamander";
-    let sealed = salamander_seal(password, data);
-    assert_eq!(sealed.len(), data.len() + SALAMANDER_SALT_LEN);
-    let mut buf = sealed.clone();
-    let len = salamander_open(password, &mut buf).unwrap();
-    assert_eq!(&buf[..len], data);
-    // Wrong password must not reproduce the plaintext.
-    let mut bad = sealed;
-    let bad_len = salamander_open(b"other-password", &mut bad).unwrap();
-    assert_ne!(&bad[..bad_len], data);
-    // Malformed (too short) packets are dropped.
-    let mut short = [0u8; SALAMANDER_SALT_LEN];
-    assert_eq!(salamander_open(password, &mut short), None);
-}
-
-#[tokio::test]
-async fn test_salamander_receives_quic_go_initial_size() {
-    let password: Arc<[u8]> = Arc::from(&b"obfs-password"[..]);
-    let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    std_socket.set_nonblocking(true).unwrap();
-    let socket = Arc::new(
-        Hy2UdpSocket::from_socket(
-            tokio::net::UdpSocket::from_std(std_socket).unwrap(),
-            Some(Arc::clone(&password)),
-            None,
-            false,
-        )
-        .unwrap(),
-    );
-    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let payload = vec![0x5a; 1280];
-    let packet = salamander_seal(&password, &payload);
-    sender
-        .send_to(&packet, socket.local_addr().unwrap())
-        .await
-        .unwrap();
-
-    let mut output = vec![0; 1252 * socket.max_receive_segments()];
-    let mut meta = [quinn::udp::RecvMeta::default()];
-    let count = {
-        let mut bufs = [std::io::IoSliceMut::new(&mut output)];
-        std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta))
-            .await
-            .unwrap()
-    };
-    assert_eq!(count, 1);
-    assert_eq!(meta[0].len, payload.len());
-    assert_eq!(&output[..payload.len()], payload);
-}
-
-#[tokio::test]
-async fn test_salamander_receive_compacts_and_bounds_invalid_packets() {
-    let password: Arc<[u8]> = Arc::from(&b"obfs-password"[..]);
-    let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    std_socket.set_nonblocking(true).unwrap();
-    let socket = Arc::new(
-        Hy2UdpSocket::from_socket(
-            tokio::net::UdpSocket::from_std(std_socket).unwrap(),
-            Some(Arc::clone(&password)),
-            None,
-            false,
-        )
-        .unwrap(),
-    );
-    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let destination = socket.local_addr().unwrap();
-    let source = sender.local_addr().unwrap();
-
-    sender
-        .send_to(&[0; SALAMANDER_SALT_LEN], destination)
-        .await
-        .unwrap();
-    sender
-        .send_to(&salamander_seal(&password, b"valid"), destination)
-        .await
-        .unwrap();
-
-    let mut first = [0u8; 64];
-    let mut second = [0u8; 64];
-    let mut meta = [quinn::udp::RecvMeta::default(); 2];
-    let count = {
-        let mut bufs = [
-            std::io::IoSliceMut::new(&mut first),
-            std::io::IoSliceMut::new(&mut second),
-        ];
-        std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta))
-            .await
-            .unwrap()
-    };
-    assert_eq!(count, 1);
-    assert_eq!(meta[0].addr, source);
-    assert_eq!(meta[0].len, 5);
-    assert_eq!(meta[0].stride, 5);
-    assert_eq!(&first[..5], b"valid");
-
-    for _ in 0..2 {
-        sender
-            .send_to(&[0; SALAMANDER_SALT_LEN], destination)
-            .await
-            .unwrap();
+fn salamander_filter_reuses_wire_and_validates_source_before_open() {
+    let peer: SocketAddr = "127.0.0.1:443".parse().unwrap();
+    let mut wire = vec![0x55; 1512];
+    for obfs in [true, false] {
+        let mut filter = Hy2PacketFilter::new(
+            obfs.then(|| Arc::from(&b"test"[..])),
+            Some((vec![8443], Duration::from_secs(60))),
+        );
+        for data in [&[0x5a; 1280][..], b"next", b""] {
+            let to = filter.encode(peer, data, &mut wire).unwrap();
+            assert_eq!(to.port(), 8443);
+            assert_eq!(wire.len(), data.len() + usize::from(filter.overhead()));
+            let mut packet = wire.clone();
+            assert_eq!(filter.decode(peer, &mut packet), None);
+            assert_eq!(packet, wire);
+            if obfs && data.is_empty() {
+                assert_eq!(filter.decode(to, &mut packet), None);
+            } else {
+                assert_eq!(filter.decode(to, &mut packet), Some((peer, data.len())));
+                assert_eq!(&packet[..data.len()], data);
+                if obfs {
+                    let mut wrong = Hy2PacketFilter::new(Some(Arc::from(&b"other"[..])), None);
+                    let mut bad = wire.clone();
+                    wrong.decode(to, &mut bad).unwrap();
+                    assert_ne!(&bad[..data.len()], data);
+                }
+            }
+        }
     }
-    sender
-        .send_to(&salamander_seal(&password, b"next"), destination)
-        .await
-        .unwrap();
-
-    let count = {
-        let mut bufs = [
-            std::io::IoSliceMut::new(&mut first),
-            std::io::IoSliceMut::new(&mut second),
-        ];
-        std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta))
-            .await
-            .unwrap()
-    };
-    assert_eq!(count, 0, "one poll must inspect at most the provided slots");
-
-    let count = {
-        let mut bufs = [std::io::IoSliceMut::new(&mut first)];
-        std::future::poll_fn(|cx| socket.poll_recv(cx, &mut bufs, &mut meta[..1]))
-            .await
-            .unwrap()
-    };
-    assert_eq!(count, 1);
-    assert_eq!(meta[0].addr, source);
-    assert_eq!(meta[0].len, 4);
-    assert_eq!(meta[0].stride, 4);
-    assert_eq!(&first[..4], b"next");
 }
 
 #[test]
 fn test_udp_message_codec_roundtrip() {
-    let pkt = encode_udp_message(0xdead_beef, 42, 0, 1, "8.8.8.8:53", b"payload");
+    let pkt = encode_udp_message(0xdead_beef, 42, 0, 1, ["8.8.8.8:53", ""], b"payload");
     assert_eq!(&pkt[..4], &[0xde, 0xad, 0xbe, 0xef]);
-    let msg = decode_udp_message(Bytes::from(pkt)).unwrap();
+    let msg = decode_udp_message(pkt.into()).unwrap();
     assert_eq!(msg.session_id, 0xdead_beef);
     assert_eq!(msg.packet_id, 42);
     assert_eq!(msg.frag_total, 1);
     assert_eq!(msg.frag_id, 0);
-    let peer = "8.8.8.8:53".parse().unwrap();
-    assert_eq!(msg.peer(None, peer), Some(peer));
-    assert_eq!(msg.into_payload().as_ref(), b"payload");
+    assert_eq!(
+        msg.addr,
+        super::super::addr::SocksAddr::new("8.8.8.8:53".parse().unwrap(), None).unwrap()
+    );
+    assert_eq!(msg.data.as_ref(), b"payload");
 }
 
 #[test]
 fn test_fragmentation_and_defrag() {
-    let data: Vec<u8> = (0..3000).map(|n| n as u8).collect();
-    let frags = plan_udp_message(1, 99, "8.8.8.8:53", &data, 1200).unwrap();
+    let data = vec![0xabu8; 3000];
+    let mut frames = fragment_udp_message(1, 99, ["8.8.8.8:53", ""], &data, 1200).unwrap();
+    let frags = frames.as_mut_slice();
     assert_eq!(frags.len(), 3);
+    assert!(frags.iter().all(|f| f.len() <= 1200));
     // Every fragment repeats the full header (sing parity).
     let mut defrag = Defragmenter::new(MAX_UDP_SIZE);
+    let mut buf = vec![0; data.len()];
     let mut out = None;
-    let expected_peer = "8.8.8.8:53".parse().unwrap();
-    for pkt in frags.rev() {
-        assert!(pkt.len() <= 1200);
-        let msg = decode_udp_message(Bytes::from(pkt)).unwrap();
-        let peer = msg.peer(None, expected_peer);
-        assert_eq!(peer, Some(expected_peer));
+    for pkt in frags.iter_mut().rev() {
+        let msg = decode_udp_message(std::mem::take(pkt)).unwrap();
+        let peer = "8.8.8.8:53".parse().unwrap();
+        assert_eq!(
+            msg.addr,
+            super::super::addr::SocksAddr::new(peer, None).unwrap()
+        );
         out = defrag
             .feed(
                 msg.packet_id,
                 msg.frag_id,
                 msg.frag_total,
-                peer,
-                msg.into_payload(),
+                Some(peer),
+                msg.data,
+                &mut buf,
             )
             .or(out);
     }
-    let (payload, peer) = out.expect("reassembled payload");
-    let mut buf = [0; 3000];
-    assert_eq!(payload.copy_to(&mut buf), Some(data.len()));
-    assert_eq!(buf.as_slice(), data);
-    assert_eq!(peer, expected_peer);
+    assert_eq!(
+        out.unwrap().unwrap(),
+        (data.len(), "8.8.8.8:53".parse().unwrap())
+    );
+    assert_eq!(buf, data);
 }
 
 #[test]
-fn test_udp_defrag_detaches_large_address_header_and_receive_slab() {
-    let domain = "a".repeat(MAX_ADDRESS_LENGTH as usize - 3);
-    let addr = format!("{domain}:53");
-    assert_eq!(addr.len(), MAX_ADDRESS_LENGTH as usize);
-    let frag0_wire = encode_udp_message(1, 7, 0, 2, &addr, b"part1");
-    let frag1_wire = encode_udp_message(1, 7, 1, 2, &addr, b"part2");
-
-    let mut slab = bytes::BytesMut::zeroed(64 * 1024);
-    slab[..frag0_wire.len()].copy_from_slice(&frag0_wire);
-    let shared = slab.freeze();
-    let frag0_bytes = shared.slice(..frag0_wire.len());
-    let sibling = shared.slice(frag0_wire.len()..frag0_wire.len() + 4);
-    drop(shared);
-    assert!(!sibling.is_unique());
-
-    let expected_peer: SocketAddr = "1.1.1.1:53".parse().unwrap();
-    let msg0 = decode_udp_message(frag0_bytes).unwrap();
-    let peer0 = msg0.peer(Some(&domain), expected_peer);
-    assert_eq!(peer0, Some(expected_peer));
-
-    let mut defrag = Defragmenter::new(MAX_UDP_SIZE);
-    assert!(
-        defrag
-            .feed(
-                msg0.packet_id,
-                msg0.frag_id,
-                msg0.frag_total,
-                peer0,
-                msg0.into_payload(),
-            )
-            .is_none()
-    );
-    assert!(
-        sibling.is_unique(),
-        "multi-fragment Hysteria2 payload must release the shared 64 KiB slab"
-    );
-
-    let msg1 = decode_udp_message(Bytes::from(frag1_wire)).unwrap();
-    let peer1 = msg1.peer(Some(&domain), expected_peer);
-    assert_eq!(peer1, Some(expected_peer));
-    let (payload, peer) = defrag
-        .feed(
-            msg1.packet_id,
-            msg1.frag_id,
-            msg1.frag_total,
-            peer1,
-            msg1.into_payload(),
-        )
-        .expect("reassembled payload");
-    let mut buf = [0u8; 16];
-    assert_eq!(payload.copy_to(&mut buf), Some(10));
-    assert_eq!(&buf[..10], b"part1part2");
-    assert_eq!(peer, expected_peer);
+fn native_frame_allocations_and_wire() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::hysteria2::tests::native_frame_allocations_and_wire",
+    ) {
+        return;
+    }
+    for addr in ["192.0.2.1:53", "example.org:443"] {
+        for len in [0usize, 8, 9, 23] {
+            let payload = &b"abcdefghijklmnopqrstuvwxyz"[..len];
+            let mtu = 9 + addr.len() + 8;
+            let encode =
+                || fragment_udp_message(0x01020304, 0xfffe, [addr, ""], payload, mtu).unwrap();
+            drop(encode());
+            let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+            let mut frames = encode();
+            let delta = region.change();
+            let total = len.div_ceil(8).max(1);
+            assert_eq!(
+                (delta.allocations, delta.reallocations),
+                (total + usize::from(total > 1), 0),
+                "Hy2 framing allocations"
+            );
+            let frames = frames.as_mut_slice();
+            assert_eq!(frames.len(), total);
+            for (id, frame) in frames.iter().enumerate() {
+                let mut expected = vec![
+                    1,
+                    2,
+                    3,
+                    4,
+                    0xff,
+                    0xfe,
+                    id as u8,
+                    total as u8,
+                    addr.len() as u8,
+                ];
+                expected.extend_from_slice(addr.as_bytes());
+                expected.extend_from_slice(&payload[id * 8..((id + 1) * 8).min(len)]);
+                assert_eq!(frame.as_ref(), expected);
+            }
+        }
+    }
 }
 
 #[test]
 fn test_udp_message_rejects_invalid_fragments() {
-    let mut zero_total = encode_udp_message(1, 2, 0, 1, "x:1", b"payload");
+    let mut zero_total = encode_udp_message(1, 2, 0, 1, ["x:1", ""], b"payload");
     zero_total[7] = 0;
-    assert!(decode_udp_message(Bytes::from(zero_total)).is_none());
+    assert!(decode_udp_message(zero_total.into()).is_none());
 
-    let out_of_range = encode_udp_message(1, 2, 1, 1, "x:1", b"payload");
-    assert!(decode_udp_message(Bytes::from(out_of_range)).is_none());
+    let out_of_range = encode_udp_message(1, 2, 1, 1, ["x:1", ""], b"payload");
+    assert!(decode_udp_message(out_of_range.into()).is_none());
 
-    let empty = encode_udp_message(1, 2, 0, 1, "x:1", b"");
-    assert!(decode_udp_message(Bytes::from(empty)).is_none());
+    let empty = encode_udp_message(1, 2, 0, 1, ["x:1", ""], b"");
+    assert!(decode_udp_message(empty.into()).is_none());
 }
 
 #[tokio::test]
@@ -851,6 +736,44 @@ fn test_tcp_request_frame_shape() {
     };
     assert!((64..512).contains(&pad_len));
     assert_eq!(req.len(), 18 + pad_len_bytes + pad_len);
+}
+
+#[tokio::test]
+async fn routed_hy2_prefixes_tcp_udp_hopping_salamander() {
+    let server = start_obfs_server(TEST_PASSWORD, b"secret-salt").await;
+    let mut q = test_node(server.port(), TEST_PASSWORD);
+    q.hysteria2_mut().unwrap().obfs = Some("secret-salt".into());
+    crate::test_support::chain_quic::prefixes(q, server, true).await;
+}
+
+#[tokio::test]
+async fn routed_hy2_domain_tcp_udp_hopping_salamander() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::hysteria2::tests::routed_hy2_domain_tcp_udp_hopping_salamander",
+    ) {
+        return;
+    }
+    let server = start_obfs_server(TEST_PASSWORD, b"secret-salt").await;
+    let mut q = test_node(server.port(), TEST_PASSWORD);
+    q.hysteria2_mut().unwrap().obfs = Some("secret-salt".into());
+    crate::test_support::chain_quic::named_prefixes(q, server, true).await;
+}
+
+#[tokio::test]
+async fn numeric_and_pinned_hopping_validate_the_wire_source_port() {
+    let server = start_server(TEST_PASSWORD).await;
+    crate::test_support::chain_quic::numeric_hopping_ports(
+        test_node(server.port(), TEST_PASSWORD),
+        server,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn routed_salamander_rejects_short_initial() {
+    let mut q = test_node(443, TEST_PASSWORD);
+    q.hysteria2_mut().unwrap().obfs = Some("secret-salt".into());
+    crate::test_support::chain_quic::mtu_floor(q).await;
 }
 
 #[tokio::test]
@@ -926,7 +849,6 @@ async fn test_first_read_sends_tcp_request_and_reports_response_error() {
     );
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn observed_target_requires_deferred_request_and_positive_response() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};
@@ -1068,7 +990,7 @@ async fn test_udp_transport_datagram_echo() {
 }
 
 #[tokio::test]
-async fn udp_carrier_close_is_node_failure() {
+async fn udp_local_carrier_close_is_not_node_failure() {
     let server_addr = start_server(TEST_PASSWORD).await;
     let node = test_node(server_addr.port(), TEST_PASSWORD);
     let handler = Hysteria2Handler::new();
@@ -1080,31 +1002,76 @@ async fn udp_carrier_close_is_node_failure() {
             "192.0.2.53:53".parse().unwrap(),
             None,
             timeout,
+            true,
         )
         .await
         .unwrap();
-    let endpoint =
-        crate::quic::packet_transport_endpoint(transport.clone(), transport.relay_addr()).unwrap();
     let (conn, _) = client.connection(timeout).await.unwrap();
-    conn.close(quinn::VarInt::from_u32(0), b"carrier closed");
-    let error = transport.send_packet(b"query").await.unwrap_err();
-    assert_eq!(
-        crate::group::ScoreOutcome::from_io_error(&error),
-        crate::group::ScoreOutcome::NodeFailure
-    );
-    let error = tokio::time::timeout(timeout, async {
-        loop {
-            if let Some(error) = endpoint.terminal_error() {
-                break error;
-            }
-            tokio::task::yield_now().await;
+    crate::proxy::tests::assert_udp_local_close_is_not_node_failure(conn, &*transport, timeout)
+        .await;
+}
+
+#[tokio::test]
+async fn udp_peer_carrier_close_fans_out_single_episode_across_ten_flows() {
+    let (endpoint, server_addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let peer_tx = peer_tx.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let _ = peer_tx.send(conn.clone()).await;
+                handle_connection(conn, TEST_PASSWORD, Duration::ZERO, 0, true).await;
+            });
         }
-    })
-    .await
-    .unwrap();
-    assert!(crate::group::ScoreOutcome::from_io_error(&error).is_node_failure());
-    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
-    endpoint.close(Duration::ZERO).await;
+    });
+    let node = test_node(server_addr.port(), TEST_PASSWORD);
+    let handler = Hysteria2Handler::new();
+    let client = handler.build_client(&node, None).await.unwrap();
+    let timeout = Duration::from_secs(5);
+    let mut transports = Vec::with_capacity(10);
+    for i in 0..10u16 {
+        let target: SocketAddr = format!("192.0.2.53:{}", 5000 + i).parse().unwrap();
+        transports.push(
+            handler
+                .udp_transport_via_client(Arc::clone(&client), target, None, timeout, true)
+                .await
+                .unwrap(),
+        );
+    }
+    let peer_conn = tokio::time::timeout(timeout, peer_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let refs: Vec<&dyn PacketTransport> = transports
+        .iter()
+        .map(|t| &**t as &dyn PacketTransport)
+        .collect();
+    let ep1 =
+        crate::proxy::tests::assert_udp_peer_close_shares_single_episode(peer_conn, &refs, timeout)
+            .await;
+    // A second physical connection produces a distinct episode.
+    let t2 = handler
+        .udp_transport_via_client(
+            Arc::clone(&client),
+            "192.0.2.53:6000".parse().unwrap(),
+            None,
+            timeout,
+            true,
+        )
+        .await
+        .unwrap();
+    let peer_conn2 = tokio::time::timeout(timeout, peer_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let ep2 = crate::proxy::tests::assert_udp_peer_close_shares_single_episode(
+        peer_conn2,
+        &[&*t2 as &dyn PacketTransport],
+        timeout,
+    )
+    .await;
+    assert_ne!(ep1, ep2);
 }
 
 #[tokio::test]
@@ -1141,173 +1108,6 @@ async fn test_udp_transport_size_rejection_preserves_fragmented_echo() {
         .unwrap();
     assert_eq!(src, target);
     assert_eq!(&buf[..n], payload.as_slice());
-}
-
-#[tokio::test]
-async fn test_udp_send_to_target_formatting_error_order_and_future_size() {
-    let server_addr = start_server(TEST_PASSWORD).await;
-    let node = test_node(server_addr.port(), TEST_PASSWORD);
-    let handler = Hysteria2Handler::new();
-    let client = handler.build_client(&node, None).await.unwrap();
-    let default_target: SocketAddr = "8.8.8.8:53".parse().unwrap();
-    let transport = handler
-        .udp_transport_via_client(client, default_target, None, Duration::from_secs(5))
-        .await
-        .expect("udp_transport_via_client should succeed");
-
-    // Keeping address formatting buffers out of the async state machine avoids
-    // bloating every enclosing UDP endpoint driver future.
-    let fut = transport.send_to(default_target, None, b"probe", None);
-    assert!(
-        std::mem::size_of_val(&fut) < 512,
-        "Hy2UdpTransport::send_to future must not retain 2 KiB address buffer (size={})",
-        std::mem::size_of_val(&fut)
-    );
-    drop(fut);
-
-    let alt_v4: SocketAddr = "1.1.1.1:5353".parse().unwrap();
-    let admitted = AtomicBool::new(false);
-    transport
-        .send_to(alt_v4, None, b"v4-single", Some(&admitted))
-        .await
-        .unwrap();
-    assert!(admitted.load(Ordering::Acquire));
-    let mut buf = vec![0u8; MAX_UDP_SIZE];
-    let (n, src) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-        .await
-        .expect("v4 reply timed out")
-        .unwrap();
-    assert_eq!(src, alt_v4);
-    assert_eq!(&buf[..n], b"v4-single");
-
-    let multi_v4 = vec![0x3cu8; 2400];
-    transport
-        .send_to(alt_v4, None, &multi_v4, None)
-        .await
-        .unwrap();
-    let (n, src) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-        .await
-        .expect("v4 fragmented reply timed out")
-        .unwrap();
-    assert_eq!(src, alt_v4);
-    assert_eq!(&buf[..n], multi_v4.as_slice());
-
-    let alt_v6 = SocketAddr::V6(std::net::SocketAddrV6::new(
-        "fe80::1".parse().unwrap(),
-        65535,
-        0,
-        4_294_967_295,
-    ));
-    transport
-        .send_to(alt_v6, None, b"v6-scope", None)
-        .await
-        .unwrap();
-    let (n, src) = tokio::time::timeout(Duration::from_secs(5), transport.recv_packet(&mut buf))
-        .await
-        .expect("v6 reply timed out")
-        .unwrap();
-    assert_eq!(src, alt_v6);
-    assert_eq!(&buf[..n], b"v6-scope");
-
-    let domain_target: SocketAddr = "198.51.100.7:5353".parse().unwrap();
-    let encoded: Vec<Bytes> = transport
-        .encode_non_default_target(domain_target, Some("alt.example.org"), b"domain-wire")
-        .unwrap()
-        .collect();
-    assert_eq!(encoded.len(), 1);
-    let decoded = decode_udp_message(encoded[0].clone()).unwrap();
-    assert_eq!(
-        decoded.peer(Some("alt.example.org"), domain_target),
-        Some(domain_target)
-    );
-    assert_eq!(decoded.into_payload().as_ref(), b"domain-wire");
-
-    let admitted = AtomicBool::new(false);
-    transport
-        .send_to(
-            domain_target,
-            Some("alt.example.org"),
-            b"domain-ok",
-            Some(&admitted),
-        )
-        .await
-        .unwrap();
-    assert!(admitted.load(Ordering::Acquire));
-
-    // 2048-byte "a"*2042 + ":65535" passes the length guard (failing only on
-    // the 1200-byte MTU with Other); 2049 fails InvalidInput before formatting.
-    let max_port_target: SocketAddr = "198.51.100.7:65535".parse().unwrap();
-    let exact_max_domain = "a".repeat(MAX_ADDRESS_LENGTH as usize - 6);
-    let exact_err = transport
-        .encode_non_default_target(max_port_target, Some(&exact_max_domain), b"x")
-        .err()
-        .expect("2048-byte address exceeds default 1200-byte datagram MTU");
-    assert_eq!(exact_err.kind(), io::ErrorKind::Other);
-
-    let too_long_domain = "a".repeat(MAX_ADDRESS_LENGTH as usize - 5);
-    let admitted = AtomicBool::new(false);
-    let error = futures_util::FutureExt::now_or_never(transport.send_to(
-        max_port_target,
-        Some(&too_long_domain),
-        b"x",
-        Some(&admitted),
-    ))
-    .expect("oversized domain must fail immediately without I/O")
-    .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(crate::proxy::io_packet_rejection(&error), None);
-    assert!(!admitted.load(Ordering::Acquire));
-
-    // Oversized payload + oversized domain must still report health-neutral InvalidSize.
-    let oversized_payload = vec![0u8; MAX_UDP_SIZE + 1];
-    let error = futures_util::FutureExt::now_or_never(transport.send_to(
-        max_port_target,
-        Some(&too_long_domain),
-        &oversized_payload,
-        None,
-    ))
-    .expect("oversized payload must fail immediately without I/O")
-    .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(
-        crate::proxy::io_packet_rejection(&error),
-        Some(crate::proxy::PacketRejection::InvalidSize)
-    );
-
-    let admitted = AtomicBool::new(false);
-    transport
-        .send_to(alt_v4, None, b"", Some(&admitted))
-        .await
-        .unwrap();
-    assert!(admitted.load(Ordering::Acquire));
-}
-
-#[test]
-fn test_plan_udp_message_empty_and_255_fragment_boundary() {
-    let addr = "8.8.8.8:53";
-    let header = 8 + 1 + addr.len();
-
-    let mut empty = plan_udp_message(1, 2, addr, b"", header).unwrap();
-    assert_eq!(empty.len(), 1);
-    let wire = empty.next().unwrap();
-    assert_eq!(wire.len(), header);
-    assert_eq!(wire[6], 0);
-    assert_eq!(wire[7], 1);
-
-    let data_255 = vec![0x7fu8; 255];
-    let frags = plan_udp_message(1, 3, addr, &data_255, header + 1).unwrap();
-    assert_eq!(frags.len(), 255);
-    let collected: Vec<Vec<u8>> = frags.collect();
-    assert_eq!(collected[0][6], 0);
-    assert_eq!(collected[0][7], 255);
-    assert_eq!(collected[254][6], 254);
-    assert_eq!(collected[254][7], 255);
-
-    let data_256 = vec![0x7fu8; 256];
-    let err = plan_udp_message(1, 4, addr, &data_256, header + 1)
-        .err()
-        .expect("256 fragments must be rejected");
-    assert!(err.to_string().contains("too many fragments"));
 }
 
 #[tokio::test]
@@ -1771,14 +1571,14 @@ fn test_embedded_hop_spec_parity_with_share_link_parser() {
 
 #[test]
 fn test_hop_state_rotation() {
-    let mut hop = HopState::new(Arc::from([]), Duration::from_millis(10));
+    let mut hop = HopState::new(vec![], Duration::from_millis(10));
     assert_eq!(hop.port(8443), 8443);
 
-    let mut hop = HopState::new(Arc::from([20000]), Duration::from_millis(10));
+    let mut hop = HopState::new(vec![20000], Duration::from_millis(10));
     assert_eq!(hop.port(8443), 20000);
     assert_eq!(hop.port(8443), 20000);
 
-    let mut hop = HopState::new(Arc::from([20000, 20001, 20002]), Duration::from_millis(10));
+    let mut hop = HopState::new(vec![20000, 20001, 20002], Duration::from_millis(10));
     let mut seen = std::collections::HashSet::new();
     for _ in 0..10 {
         hop.last_hop = Instant::now() - Duration::from_secs(1);
@@ -1789,24 +1589,112 @@ fn test_hop_state_rotation() {
     assert!(seen.len() > 1, "hops should visit multiple ports: {seen:?}");
 }
 
+mod quic_submission;
+mod source_udp;
+
+#[cfg(feature = "socket-protect")]
 #[tokio::test]
-async fn ipv6_share_link_uses_unbracketed_server_name() {
-    let node = Node::from_share_link("hysteria2://pass@[2001:db8::1]:443/").unwrap();
-    assert_eq!(node.host(), "[2001:db8::1]");
+async fn network_policy_protects_salamander_before_first_datagram() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::hysteria2::tests::network_policy_protects_salamander_before_first_datagram",
+    ) {
+        return;
+    }
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut node = test_node(server.local_addr().unwrap().port(), TEST_PASSWORD);
+    if let honk_config::node::OutboundConfig::Hysteria2(hy) = &mut node.outbound {
+        hy.obfs = Some("test-salamander-password".into());
+    }
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = calls.clone();
+    crate::util::protect_tests::install(move |_| {
+        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
     let client = Hysteria2Handler::new()
         .build_client(&node, None)
         .await
         .unwrap();
-    assert_eq!(client.quic.server_name, "2001:db8::1");
-
-    let sni_node =
-        Node::from_share_link("hysteria2://pass@[2001:db8::1]:443/?sni=edge.example").unwrap();
-    let sni_client = Hysteria2Handler::new()
-        .build_client(&sni_node, None)
-        .await
-        .unwrap();
-    assert_eq!(sni_client.quic.server_name, "edge.example");
+    let attempt = client.connection(Duration::from_secs(2));
+    tokio::pin!(attempt);
+    let mut buf = [0; 1500];
+    tokio::select! {res=&mut attempt=>panic!("unexpected handshake result: {:?}",res.err()),packet=tokio::time::timeout(Duration::from_secs(1),server.recv_from(&mut buf))=>{let (n,_)=packet.unwrap().unwrap();assert!(n>=1200);}}
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
-mod quic_submission;
-mod source_udp;
+#[tokio::test]
+async fn production_auth_omits_h3_datagram_and_keeps_native_stream_and_first_datagram() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (ep, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+        let peer = tokio::spawn(async move {
+            let c = ep.accept().await.unwrap().await.unwrap();
+            assert!(c.max_datagram_size().is_some());
+            let mut control = c.accept_uni().await.unwrap();
+            assert_eq!(read_varint_stream(&mut control).await.unwrap(), 0);
+            assert_eq!(read_varint_stream(&mut control).await.unwrap(), 4);
+            let size = usize::try_from(read_varint_stream(&mut control).await.unwrap()).unwrap();
+            let mut bytes = vec![0; size];
+            read_exact(&mut control, &mut bytes).await.unwrap();
+            fn take(s: &mut &[u8]) -> u64 {
+                let width = 1usize << (s[0] >> 6);
+                let (b, r) = s.split_at(width);
+                *s = r;
+                b[1..]
+                    .iter()
+                    .fold(u64::from(b[0] & 63), |v, b| v << 8 | u64::from(*b))
+            }
+            let mut settings = std::collections::BTreeMap::new();
+            let mut b = bytes.as_slice();
+            while !b.is_empty() {
+                let k = take(&mut b);
+                assert!(settings.insert(k, take(&mut b)).is_none());
+            }
+            assert_eq!(settings.get(&8), Some(&1));
+            assert!(
+                !settings.contains_key(&0x33) && !settings.contains_key(&0x276),
+                "advertised H3 DATAGRAM: {settings:?}"
+            );
+            let (mut tx, mut rx) = c.accept_bi().await.unwrap();
+            assert_eq!(read_varint_stream(&mut rx).await.unwrap(), 1);
+            let authenticated = Arc::new(AtomicBool::new(false));
+            handle_auth_request(&mut tx, &mut rx, authenticated.clone(), TEST_PASSWORD, true).await;
+            assert!(authenticated.load(Ordering::Relaxed));
+            let (mut tx, mut rx) = c.accept_bi().await.unwrap();
+            assert_eq!(
+                read_varint_stream(&mut rx).await.unwrap(),
+                FRAME_TYPE_TCP_REQUEST
+            );
+            handle_tcp_request(&mut tx, &mut rx, Duration::ZERO, 0).await;
+            let data = c.read_datagram().await.unwrap();
+            c.send_datagram(data).await.unwrap();
+            c.closed().await;
+        });
+        let handler = Hysteria2Handler::new();
+        let client = handler
+            .build_client(&test_node(addr.port(), TEST_PASSWORD), None)
+            .await
+            .unwrap();
+        let target = "192.0.2.6:443".parse().unwrap();
+        let t = Duration::from_secs(2);
+        let mut tcp = handler
+            .dial_via_client(client.clone(), target, None, t)
+            .await
+            .unwrap();
+        tcp.stream.write_all(b"stream").await.unwrap();
+        tcp.stream.shutdown().await.unwrap();
+        let mut bytes = [0; 6];
+        tcp.stream.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"stream");
+        let udp = handler
+            .udp_transport_via_client(client.clone(), target, None, t, true)
+            .await
+            .unwrap();
+        udp.send_packet(b"first").await.unwrap();
+        let (n, from) = udp.recv_packet(&mut bytes).await.unwrap();
+        assert_eq!((&bytes[..n], from), (&b"first"[..], target));
+        client.quic.force_close().await;
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

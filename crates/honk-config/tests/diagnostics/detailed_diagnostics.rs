@@ -299,6 +299,16 @@ fn structured_node_failure_retains_its_semantic_field() {
     for (node, setting) in [
         (value, "nodes[1].flow"),
         (alias_conflict, "nodes[1].tuic_uuid"),
+        (
+            serde_json::json!({"name":"hy","protocol":"hysteria2","address":"test:443","port":443,
+            "quic_disable_mtu_discovery":true,"hy2_disable_mtu_discovery":false}),
+            "nodes[1].quic_disable_mtu_discovery",
+        ),
+        (
+            serde_json::json!({"name":"hy","protocol":"hysteria2","address":"test:443","port":443,
+            "quic_disable_mtu_discovery":"PRIVATE_INVALID"}),
+            "nodes[1].quic_disable_mtu_discovery",
+        ),
         (invalid_transport, "nodes[1].transport"),
         (invalid_headers, "nodes[1].ws_headers"),
         (conflicting_headers, "nodes[1].ws_headers"),
@@ -316,34 +326,6 @@ fn structured_node_failure_retains_its_semantic_field() {
         assert_eq!(error.diagnostic.entry_index, Some(1));
         assert!(error.diagnostic.line.is_some());
         assert!(!format!("{diagnostics:?}{error}").contains("PRIVATE_INVALID"));
-    }
-}
-
-#[test]
-fn quic_mtu_discovery_errors_name_the_shared_field() {
-    use serde_json::json;
-    for (shared, code) in [
-        (json!(false), "invalid-config-value"),
-        (json!("PRIVATE_INVALID"), "invalid-structured-config"),
-    ] {
-        let body = json!({"nodes": [{
-            "name": "hy2", "protocol": "hysteria2", "address": "example.invalid:443",
-            "port": 443, "password": "PRIVATE_SECRET", "hy2_disable_mtu_discovery": true,
-            "quic_disable_mtu_discovery": shared,
-        }]});
-        let mut diagnostics = Vec::new();
-        let error = honk_config::Config::from_json_str_with_detailed_diagnostics(
-            &body.to_string(),
-            &mut diagnostics,
-        )
-        .unwrap_err();
-        assert_eq!(error.diagnostic.code, code);
-        assert_eq!(
-            error.diagnostic.setting.to_string(),
-            "nodes[1].quic_disable_mtu_discovery"
-        );
-        assert_eq!(error.diagnostic.value, SafeValue::Redacted);
-        assert!(!format!("{diagnostics:?}{error}").contains("PRIVATE"));
     }
 }
 

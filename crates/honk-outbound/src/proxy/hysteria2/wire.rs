@@ -1,12 +1,11 @@
 use std::io;
 use std::net::SocketAddr;
-use std::ops::Range;
 
 use bytes::Bytes;
 use rand::RngExt;
 
-use crate::proxy::addr::dialed_domain_peer;
-use crate::quic::recv_read_exact as read_exact;
+use crate::proxy::addr::SocksAddr;
+use crate::quic::{DatagramFrames, recv_read_exact as read_exact};
 
 /// Auth request target: `POST https://hysteria/auth` (`protocol/http.go:8-10`).
 pub(super) const URL_HOST: &str = "hysteria";
@@ -64,7 +63,7 @@ pub(super) fn write_varint(out: &mut Vec<u8>, value: u64) {
     }
 }
 
-pub(super) async fn read_varint_stream(recv: &mut quinn::RecvStream) -> io::Result<u64> {
+pub(super) async fn read_varint_stream(recv: &mut crate::quic::QuicRecvStream) -> io::Result<u64> {
     let mut first = [0u8; 1];
     read_exact(recv, &mut first).await?;
     let len = 1usize << (first[0] >> 6);
@@ -77,7 +76,10 @@ pub(super) async fn read_varint_stream(recv: &mut quinn::RecvStream) -> io::Resu
     Ok(value)
 }
 
-pub(super) async fn skip_bytes(recv: &mut quinn::RecvStream, mut n: u64) -> io::Result<()> {
+pub(super) async fn skip_bytes(
+    recv: &mut crate::quic::QuicRecvStream,
+    mut n: u64,
+) -> io::Result<()> {
     let mut buf = [0u8; 512];
     while n > 0 {
         let chunk = n.min(buf.len() as u64) as usize;
@@ -111,44 +113,39 @@ pub(super) fn encode_tcp_request(addr: &str) -> Vec<u8> {
     out
 }
 
-#[derive(Debug)]
-enum UdpPeer {
-    Ip(SocketAddr),
-    Domain { host: Range<usize>, port: u16 },
+pub(super) type UdpInbound = crate::quic::defrag::Inbound<u32, SocksAddr>;
+
+#[derive(Default)]
+pub(super) struct AddrCache {
+    raw: Vec<u8>,
+    parsed: Option<SocksAddr>,
 }
 
-/// One decoded inbound UDP message datagram, see `protocol/proxy.go:162-169`.
-#[derive(Debug)]
-pub(super) struct UdpInbound {
-    pub(super) session_id: u32,
-    pub(super) packet_id: u16,
-    pub(super) frag_id: u8,
-    pub(super) frag_total: u8,
-    peer: UdpPeer,
-    payload_offset: usize,
-    data: Bytes,
-}
-
-impl UdpInbound {
-    #[inline]
-    pub(super) fn peer(&self, dialed: Option<&str>, target: SocketAddr) -> Option<SocketAddr> {
-        match &self.peer {
-            UdpPeer::Ip(peer) => Some(*peer),
-            UdpPeer::Domain { host, port } => {
-                dialed_domain_peer(dialed, target, &self.data[host.clone()], *port)
+fn parse_udp_addr(raw: &[u8]) -> Option<SocksAddr> {
+    let addr = std::str::from_utf8(raw).ok()?;
+    Some(match addr.parse::<SocketAddr>() {
+        Ok(SocketAddr::V4(addr)) => SocksAddr::V4(addr),
+        Ok(SocketAddr::V6(addr)) => SocksAddr::V6(addr),
+        Err(_) => {
+            let (host, port) = addr.rsplit_once(':')?;
+            if host.is_empty() || host.contains([':', '[', ']']) {
+                return None;
             }
+            SocksAddr::Domain(host.to_owned(), port.parse().ok()?)
         }
-    }
+    })
+}
 
-    #[inline]
-    pub(super) fn into_payload(mut self) -> Bytes {
-        bytes::Buf::advance(&mut self.data, self.payload_offset);
-        self.data
-    }
+#[cfg(test)]
+pub(super) fn decode_udp_message(data: Bytes) -> Option<UdpInbound> {
+    decode_udp_message_cached(data, None)
 }
 
 /// Decode a UDP message datagram (`protocol/proxy.go:195-221`).
-pub(super) fn decode_udp_message(data: Bytes) -> Option<UdpInbound> {
+pub(super) fn decode_udp_message_cached(
+    data: Bytes,
+    cache: Option<&mut AddrCache>,
+) -> Option<UdpInbound> {
     if data.len() < 9 {
         return None;
     }
@@ -179,29 +176,38 @@ pub(super) fn decode_udp_message(data: Bytes) -> Option<UdpInbound> {
     if data.len() <= end {
         return None;
     }
-    let addr = std::str::from_utf8(&data[start..end]).ok()?;
-    let peer = match addr.parse::<SocketAddr>() {
-        Ok(peer) => UdpPeer::Ip(peer),
-        Err(_) => {
-            let (host, port) = addr.rsplit_once(':')?;
-            if host.is_empty() || host.contains([':', '[', ']']) {
-                return None;
-            }
-            UdpPeer::Domain {
-                host: start..start + host.len(),
-                port: port.parse().ok()?,
-            }
+    let raw = &data[start..end];
+    let addr = if let Some(cache) = cache {
+        if cache.raw == raw
+            && let Some(parsed) = &cache.parsed
+        {
+            parsed.clone()
+        } else {
+            let parsed = parse_udp_addr(raw)?;
+            cache.raw.clear();
+            cache.raw.extend_from_slice(raw);
+            cache.parsed = Some(parsed.clone());
+            parsed
         }
+    } else {
+        parse_udp_addr(raw)?
     };
     Some(UdpInbound {
         session_id,
         packet_id,
         frag_id,
         frag_total,
-        peer,
-        payload_offset: end,
-        data,
+        addr,
+        data: crate::quic::defrag::compact_payload(data, end),
     })
+}
+
+/// A cached address or a borrowed host and its formatted port suffix.
+pub(super) type UdpAddress<'a> = [&'a str; 2];
+
+pub(super) fn udp_header_len(addr: UdpAddress<'_>) -> usize {
+    let len = addr[0].len() + addr[1].len();
+    8 + varint_len(len as u64) + len
 }
 
 /// Encode one UDP message datagram (`protocol/proxy.go:180-193`).
@@ -210,44 +216,100 @@ pub(super) fn encode_udp_message(
     packet_id: u16,
     frag_id: u8,
     frag_total: u8,
-    addr: &str,
+    addr: UdpAddress<'_>,
     data: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + varint_len(addr.len() as u64) + addr.len() + data.len());
+    let mut out = Vec::with_capacity(udp_header_len(addr) + data.len());
     out.extend_from_slice(&session_id.to_be_bytes());
     out.extend_from_slice(&packet_id.to_be_bytes());
     out.push(frag_id);
     out.push(frag_total);
-    write_varint(&mut out, addr.len() as u64);
-    out.extend_from_slice(addr.as_bytes());
+    write_varint(&mut out, (addr[0].len() + addr[1].len()) as u64);
+    for part in addr {
+        out.extend_from_slice(part.as_bytes());
+    }
     out.extend_from_slice(data);
     out
 }
 
-/// Every fragment repeats the full header, including the address (`packet.go:87-116`).
-pub(super) fn plan_udp_message<'a>(
+/// Build the datagram sequence for one UDP payload, fragmenting like sing's
+/// `fragUDPMessage` (`packet.go:87-116`): every fragment repeats the full
+/// header (address included — the no-address optimization is marked
+/// "not work in hysteria" upstream).
+pub(super) fn fragment_udp_message(
     session_id: u32,
     packet_id: u16,
-    addr: &'a str,
-    data: &'a [u8],
+    addr: UdpAddress<'_>,
+    data: &[u8],
     max_datagram: usize,
-) -> anyhow::Result<impl DoubleEndedIterator<Item = Vec<u8>> + ExactSizeIterator + 'a> {
-    let header = 8 + varint_len(addr.len() as u64) + addr.len();
-    let (chunk, total) = if header + data.len() <= max_datagram {
-        (data.len(), 1)
-    } else {
-        let chunk = max_datagram.saturating_sub(header);
-        if chunk == 0 {
-            anyhow::bail!("datagram MTU {max_datagram} too small for the UDP message header");
-        }
-        let total = u8::try_from(data.len().div_ceil(chunk)).map_err(|_| {
-            anyhow::anyhow!("UDP payload {} bytes needs too many fragments", data.len())
-        })?;
-        (chunk, total)
-    };
-    Ok((0..total).map(move |frag_id| {
-        let start = usize::from(frag_id) * chunk;
-        let piece = &data[start..data.len().min(start + chunk)];
-        encode_udp_message(session_id, packet_id, frag_id, total, addr, piece)
-    }))
+) -> anyhow::Result<DatagramFrames> {
+    let header = udp_header_len(addr);
+    if header + data.len() <= max_datagram {
+        let frame = encode_udp_message(session_id, packet_id, 0, 1, addr, data);
+        return Ok(DatagramFrames::One(frame.into()));
+    }
+    let chunk = max_datagram.saturating_sub(header);
+    if chunk == 0 {
+        anyhow::bail!("datagram MTU {max_datagram} too small for the UDP message header");
+    }
+    let frag_total = data.len().div_ceil(chunk);
+    if frag_total > u8::MAX as usize {
+        anyhow::bail!("UDP payload {} bytes needs too many fragments", data.len());
+    }
+    let mut out = Vec::with_capacity(frag_total);
+    for (frag_id, piece) in data.chunks(chunk).enumerate() {
+        let frame = encode_udp_message(
+            session_id,
+            packet_id,
+            frag_id as u8,
+            frag_total as u8,
+            addr,
+            piece,
+        );
+        out.push(frame.into());
+    }
+    Ok(DatagramFrames::Many(out))
+}
+
+#[cfg(test)]
+#[test]
+fn cached_addresses_keep_unique_payload_in_place() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::hysteria2::wire::cached_addresses_keep_unique_payload_in_place",
+    ) {
+        return;
+    }
+    let mut cache = AddrCache::default();
+    for (address, expected_allocs) in [
+        ("192.0.2.1:53", 0),
+        ("[2001:db8::1]:54", 0),
+        ("example.org:55", 1),
+    ] {
+        let wire = encode_udp_message(1, 2, 0, 1, [address, ""], b"udp");
+        let expected = parse_udp_addr(address.as_bytes()).unwrap();
+        assert_eq!(
+            decode_udp_message_cached(Bytes::copy_from_slice(&wire), Some(&mut cache))
+                .unwrap()
+                .addr,
+            expected
+        );
+        let bad = encode_udp_message(1, 2, 0, 1, ["bad:addr:port", ""], b"x");
+        assert!(decode_udp_message_cached(bad.into(), Some(&mut cache)).is_none());
+        assert_eq!(cache.raw, address.as_bytes());
+        assert_eq!(cache.parsed.as_ref(), Some(&expected));
+        let frame = Bytes::copy_from_slice(&wire);
+        assert!(frame.is_unique());
+        let payload = frame.as_ptr().wrapping_add(frame.len() - 3);
+        let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+        let msg = decode_udp_message_cached(frame, Some(&mut cache)).unwrap();
+        let delta = region.change();
+        assert_eq!(
+            (delta.allocations, delta.reallocations),
+            (expected_allocs, 0),
+            "cached decode allocations for {address}"
+        );
+        assert_eq!(msg.addr, expected);
+        assert_eq!(msg.data.as_ptr(), payload);
+        assert_eq!(msg.data.as_ref(), b"udp");
+    }
 }

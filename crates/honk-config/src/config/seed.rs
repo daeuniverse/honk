@@ -1,7 +1,10 @@
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use super::Config;
+use super::{Config, GlobalInput};
+use crate::datapath::{
+    DatapathConfig, DecodedDatapath, REMOVED_DATAPATH_CODE, REMOVED_HOST_XSK_MODE_CODE,
+};
 use crate::diagnostic::{
     DetailedDiagnostic, DiagnosticSources, SettingPath, SourceRef, report_detailed_diagnostics,
 };
@@ -16,6 +19,7 @@ pub(crate) const CONFIG_FIELDS: &[&str] = &[
     "subscriptions",
     "experimental",
     "assets",
+    "datapath",
 ];
 
 /// Public data-only adapter. Its serde errors are always redacted.
@@ -41,6 +45,7 @@ enum Field {
     Subscriptions,
     Experimental,
     Assets,
+    Datapath,
     #[serde(other)]
     Ignore,
 }
@@ -49,12 +54,25 @@ impl<'de> DeserializeSeed<'de> for ConfigSeed<'_> {
     type Value = Config;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Config, D::Error> {
-        RawConfigSeed {
+        let start = self.diagnostics.len();
+        let result = RawConfigSeed {
             diagnostics: self.diagnostics,
             source: self.source,
         }
-        .deserialize(deserializer)
-        .map_err(|_| D::Error::custom("invalid configuration fields"))
+        .deserialize(deserializer);
+        result.map_err(|_| {
+            let reason = self.diagnostics[start..]
+                .iter()
+                .find_map(|d| match d.code {
+                    REMOVED_DATAPATH_CODE
+                    | REMOVED_HOST_XSK_MODE_CODE
+                    | "invalid-datapath-config" => Some(d.message),
+                    "dns-name-conflict" => Some(d.code),
+                    _ => None,
+                })
+                .unwrap_or("invalid configuration fields");
+            D::Error::custom(reason)
+        })
     }
 }
 
@@ -66,14 +84,59 @@ impl<'de> DeserializeSeed<'de> for RawConfigSeed<'_> {
     }
 }
 
+impl RawConfigSeed<'_> {
+    fn datapath<E: serde::de::Error>(
+        &mut self,
+        input: Option<DecodedDatapath>,
+    ) -> Result<Option<DatapathConfig>, E> {
+        input
+            .map(|i| {
+                i.0.map_err(|m| {
+                    self.diagnostics
+                        .push(*m.error(self.source.clone()).diagnostic);
+                    E::custom(m.message)
+                })
+            })
+            .transpose()
+    }
+
+    fn finish<E: serde::de::Error>(
+        self,
+        mut config: Config,
+        nfqueue_enable_present: bool,
+    ) -> Result<Config, E> {
+        config.normalize_nfqueue(nfqueue_enable_present, &self.source, self.diagnostics);
+        if let Err(e) = config.validate_packet_nfqueue(&self.source) {
+            let message = e.diagnostic.message;
+            self.diagnostics.push(*e.diagnostic);
+            return Err(E::custom(message));
+        }
+        config
+            .dns
+            .validate_pipeline(
+                &self.source,
+                !config.global.bootstrap_resolver.is_empty(),
+                |d| self.diagnostics.push(d),
+            )
+            .map_err(|e| {
+                let message = e.diagnostic.message;
+                self.diagnostics.push(*e.diagnostic);
+                E::custom(message)
+            })?;
+        Ok(config)
+    }
+}
+
 impl<'de> Visitor<'de> for RawConfigSeed<'_> {
     type Value = Config;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a configuration")
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Config, A::Error> {
+
+    fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Config, A::Error> {
         let mut config = Config::default();
-        let mut seen = 0u8;
+        let mut nfqueue_enable_present = false;
+        let mut seen = 0u16;
         while let Some(field) = map.next_key::<Field>()? {
             if matches!(field, Field::Ignore) {
                 map.next_value::<serde::de::IgnoredAny>()?;
@@ -85,8 +148,11 @@ impl<'de> Visitor<'de> for RawConfigSeed<'_> {
             }
             seen |= bit;
             match field {
-                Field::Global => config.global = map.next_value()?,
-                Field::Dns => config.dns = map.next_value()?,
+                Field::Global => {
+                    (config.global, nfqueue_enable_present) =
+                        map.next_value::<GlobalInput>()?.into_config()
+                }
+                Field::Dns => config.dns = map.next_value::<crate::dns::DnsInput>()?.normalized(),
                 Field::Routing => config.routing = map.next_value()?,
                 Field::Nodes => {
                     config.nodes = map.next_value_seed(RawNodesSeed {
@@ -123,15 +189,23 @@ impl<'de> Visitor<'de> for RawConfigSeed<'_> {
                     }
                 }
                 Field::Assets => config.assets = map.next_value()?,
+                Field::Datapath => config.datapath = self.datapath(map.next_value()?)?,
                 Field::Ignore => unreachable!(),
             }
         }
-        Ok(config)
+        self.finish(config, nfqueue_enable_present)
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Config, A::Error> {
+
+    fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Config, A::Error> {
         // Derived Config serde also accepts sequences in declaration order.
-        let global = seq.next_element()?.unwrap_or_default();
-        let dns = seq.next_element()?.unwrap_or_default();
+        let (global, nfqueue_enable_present) = seq
+            .next_element::<GlobalInput>()?
+            .map(GlobalInput::into_config)
+            .unwrap_or_default();
+        let dns = seq
+            .next_element::<crate::dns::DnsInput>()?
+            .map(crate::dns::DnsInput::normalized)
+            .unwrap_or_default();
         let routing = seq.next_element()?.unwrap_or_default();
         let nodes = seq
             .next_element_seed(RawNodesSeed {
@@ -144,6 +218,7 @@ impl<'de> Visitor<'de> for RawConfigSeed<'_> {
         let input: ExperimentalInput = seq.next_element()?.unwrap_or_default();
         let experimental = input.into_config(self.diagnostics, &self.source);
         let assets = seq.next_element()?.unwrap_or_default();
+        let datapath = self.datapath(seq.next_element()?.unwrap_or_default())?;
         if experimental.legacy_udp_nfqueue.is_some() {
             self.diagnostics
                 .push(crate::diagnostic::legacy_nfqueue_warning(
@@ -163,16 +238,20 @@ impl<'de> Visitor<'de> for RawConfigSeed<'_> {
         {
             self.diagnostics.push(diagnostic);
         }
-        Ok(Config {
-            global,
-            dns,
-            routing,
-            nodes,
-            groups,
-            subscriptions,
-            experimental,
-            assets,
-        })
+        self.finish(
+            Config {
+                global,
+                dns,
+                routing,
+                nodes,
+                groups,
+                subscriptions,
+                experimental,
+                assets,
+                datapath,
+            },
+            nfqueue_enable_present,
+        )
     }
 }
 
@@ -247,6 +326,7 @@ impl<'de> Visitor<'de> for RawNodesSeed<'_> {
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a node sequence")
     }
+
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut nodes = Vec::new();
         while let Some(node) = seq.next_element_seed(RawNodeSeed {

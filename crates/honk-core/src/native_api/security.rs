@@ -264,12 +264,45 @@ fn public_route(method: &Method, path: &str) -> bool {
     }
 }
 
+async fn bounded_body(
+    request: Request,
+    header_bytes: usize,
+    request_id: &str,
+) -> Result<Request, ApiError> {
+    let (parts, body) = request.into_parts();
+    let bytes = read_body(body, header_bytes, request_id).await?;
+    if matches!(parts.method, Method::GET | Method::HEAD) && !bytes.is_empty() {
+        return Err(invalid_request(
+            request_id,
+            json!({"field":"body","kind":"not_allowed"}),
+        ));
+    }
+    Ok(Request::from_parts(parts, Body::from(bytes.freeze())))
+}
+
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) async fn in_process_boundary(
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let size = check_bounds(&request, &id)?;
+    let mut request = bounded_body(request, size, &id).await?;
+    request.extensions_mut().insert(RequestId(id));
+    request.extensions_mut().insert(Admitted);
+    Ok(next.run(request).await)
+}
+
 pub(super) async fn boundary(
     State(state): State<Arc<NativeState>>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let started = Instant::now();
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    if state.observation.configuration.profile.in_process() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let request_id = uuid::Uuid::new_v4().to_string();
     let method = request.method().clone();
     let path = request.uri().path();
@@ -309,15 +342,7 @@ pub(super) async fn boundary(
                 Err(error) if !public || carries_credential(&request) => return Err(error),
                 Err(_) => {}
             }
-            let (parts, body) = request.into_parts();
-            let bytes = read_body(body, header_bytes, &request_id).await?;
-            if matches!(method, Method::GET | Method::HEAD) && !bytes.is_empty() {
-                return Err(invalid_request(
-                    &request_id,
-                    json!({"field":"body","kind":"not_allowed"}),
-                ));
-            }
-            request = Request::from_parts(parts, Body::from(bytes.freeze()));
+            request = bounded_body(request, header_bytes, &request_id).await?;
         }
         Ok(next.run(request).await)
     }

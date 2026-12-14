@@ -7,6 +7,7 @@ use tokio::{net::TcpStream, sync::Notify};
 use super::runtime::{Peer, Phase};
 use super::{MAX_CARRIERS, XhttpRuntime, XhttpSession};
 use crate::runtime::NodeRuntime;
+use crate::runtime::flow_observation::{self, FlowObserver};
 use crate::session::{
     DetachedSessionReservation, ManagedSession, SessionPermit, SessionState, SpeculativeCheckout,
 };
@@ -130,7 +131,7 @@ impl PreparationState {
                 }
             }
             let checkout = tokio::select! {
-                result = self.peer.pool.checkout_speculative() => result?,
+                result = flow_observation::without(self.peer.pool.checkout_speculative()) => result?,
                 error = self.cancellation_error() => return Err(error),
                 _ = &mut changed => continue,
                 _ = wakeups.next(), if !wakeups.is_empty() => continue,
@@ -181,14 +182,36 @@ impl PreparationState {
 pub(crate) struct XhttpPreparation {
     transport: Arc<XhttpRuntime>,
     states: Vec<Arc<PreparationState>>,
+    reused_upload: Option<(FlowObserver, Option<std::net::SocketAddr>)>,
 }
 
 impl XhttpPreparation {
     /// Each state publishes into its own peer's pool.
     pub(super) fn new(transport: Arc<XhttpRuntime>, states: Vec<Arc<PreparationState>>) -> Self {
-        Self { transport, states }
+        Self {
+            transport,
+            states,
+            reused_upload: None,
+        }
     }
-    pub(crate) fn commit(self) -> anyhow::Result<()> {
+    pub(super) fn select_upload(
+        &mut self,
+        preparation: &PreparationState,
+        carrier: &Arc<XhttpSession>,
+    ) {
+        if let Some(observer) = flow_observation::current()
+            && !preparation
+                .state
+                .lock()
+                .sessions
+                .iter()
+                .any(|(private, _)| Arc::ptr_eq(private, carrier))
+        {
+            self.reused_upload = Some((observer, carrier.peer));
+        }
+    }
+
+    pub(crate) fn commit(mut self) -> anyhow::Result<()> {
         // The lifecycle lock fences publication against retirement and shutdown.
         let lifecycle = self.transport.lifecycle.lock();
         anyhow::ensure!(!lifecycle.is_retired(), "XHTTP runtime retired");
@@ -210,6 +233,10 @@ impl XhttpPreparation {
         drop(states);
         for state in &self.states {
             state.changed.notify_waiters();
+        }
+        drop(lifecycle);
+        if let Some((observer, peer)) = self.reused_upload.take() {
+            observer.attached(peer);
         }
         Ok(())
     }

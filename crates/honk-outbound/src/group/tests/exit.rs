@@ -1,4 +1,5 @@
 use super::*;
+use crate::alive::HealthSignal::{ForceDown, ProbeSuccess, TrafficSuccess};
 use honk_config::types::NodeProtocol;
 
 fn exit_group(name: &str, ids: Vec<uuid::Uuid>, exit: &str) -> Group {
@@ -144,7 +145,7 @@ fn a_final_back_to_an_exit_ancestor_keeps_the_routes_below_it() {
         .unwrap();
     assert_eq!(tcp_plan(&manager, "proxy"), [routed("a", &["a", "land"])]);
 
-    alive.report_unavailable_forced(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nid("a"), ProbeDomain::Tcp, IpVersion::V4));
     assert!(tcp_plan(&manager, "proxy").is_empty());
     manager
         .set_selector_choice("proxy", "us", SelectorNetworks::Tcp)
@@ -178,9 +179,9 @@ fn a_selector_write_during_selection_keeps_each_route_with_its_own_revision() {
         .set_selector_choice("pin", "a", SelectorNetworks::Tcp)
         .unwrap();
     assert_eq!(manager.select_node("switch").unwrap().name, "first");
-    alive.report_unavailable_forced(nid("first"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nid("first"), ProbeDomain::Tcp, IpVersion::V4));
     for name in ["first", "second", "a", "b"] {
-        alive.report_unavailable_forced(nid(name), ProbeDomain::Tcp, IpVersion::V6);
+        alive.apply_signal(ForceDown(nid(name), ProbeDomain::Tcp, IpVersion::V6));
     }
 
     // Switching the first subgroup's fallback commits B before the same walk visits `pin`.
@@ -516,7 +517,7 @@ fn urltest_retry_caps_distinct_executable_routes_after_composition() {
         exit_group("fourth", vec![nid("c")], "far"),
     ];
     let manager = GroupManager::new(&groups, &nodes(&["a", "b", "c", "near", "far"]));
-    let plan = manager.urltest_retry_plan_for_target("g", &tcp_context(), None);
+    let plan = manager.urltest_retry_dial_plan("g", &tcp_context(), None).0;
     let expected = [
         ("first", &["a", "near", "far"][..]),
         ("second", &["a", "far"][..]),
@@ -608,12 +609,12 @@ fn a_dead_exit_makes_the_group_fall_back_to_its_final() {
         &nodes(&["a", "b", "land"]),
         Some(Arc::clone(&alive)),
     );
-    alive.report_unavailable_forced(nid("land"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nid("land"), ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(tcp_plan(&manager, "g"), [direct("block")]);
     // Registering keeps the state reported before it.
     alive.register_node(nid("land"), "land".into(), Some("192.0.2.1:443".into()));
     assert_eq!(tcp_plan(&manager, "g"), [direct("block")]);
-    alive.report_available_traffic(nid("land"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(TrafficSuccess(nid("land"), ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(tcp_plan(&manager, "g"), [routed("a", &["a", "land"])]);
 }
 
@@ -638,7 +639,7 @@ fn a_dead_exit_drops_a_final_through_it() {
     );
     let plans = || ["to-node", "to-group", "to-direct"].map(|group| tcp_plan(&manager, group));
     alive.register_node(nid("land"), "land".into(), Some("192.0.2.1:443".into()));
-    alive.report_available_traffic(nid("land"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(TrafficSuccess(nid("land"), ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(
         plans(),
         [
@@ -647,7 +648,7 @@ fn a_dead_exit_drops_a_final_through_it() {
             vec![direct("land")],
         ]
     );
-    alive.report_unavailable_forced(nid("land"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nid("land"), ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(plans(), [vec![], vec![], vec![]]);
 }
 
@@ -661,7 +662,7 @@ fn an_unprobed_exit_marked_dead_activates_the_explicit_final() {
     let manager =
         GroupManager::with_alive_set(&[group], &nodes(&["a", "land"]), Some(Arc::clone(&alive)));
     for _ in 0..64 {
-        alive.report_unavailable_forced(nid("land"), ProbeDomain::Tcp, IpVersion::V4);
+        alive.apply_signal(ForceDown(nid("land"), ProbeDomain::Tcp, IpVersion::V4));
     }
     assert!(!alive.is_registered(nid("land")));
     assert_eq!(tcp_plan(&manager, "g"), [direct("block")]);
@@ -681,7 +682,7 @@ fn a_dead_exit_keeps_a_block_member() {
         Some(Arc::clone(&alive)),
     );
     alive.register_node(nid("land"), "land".into(), Some("192.0.2.1:443".into()));
-    alive.report_unavailable_forced(nid("land"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nid("land"), ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(tcp_plan(&manager, "g"), [direct("block")]);
 }
 
@@ -696,8 +697,12 @@ fn a_root_sole_leaf_stays_its_last_resort_through_a_dead_exit() {
         Some(Arc::clone(&alive)),
     );
     alive.register_node(nid("land"), "land".into(), Some("192.0.2.1:443".into()));
-    alive.report_unavailable_forced(nid("land"), ProbeDomain::Tcp, IpVersion::V4);
-    assert!(!alive.is_alive_for(nid("land"), ProbeDomain::Tcp, IpVersion::V4));
+    alive.apply_signal(ForceDown(nid("land"), ProbeDomain::Tcp, IpVersion::V4));
+    assert!(
+        !alive
+            .store()
+            .is_alive_for(nid("land"), ProbeDomain::Tcp, IpVersion::V4)
+    );
     assert_eq!(tcp_plan(&manager, "g"), [routed("a", &["a", "land"])]);
 }
 
@@ -719,7 +724,7 @@ fn only_the_authorized_root_can_use_a_nested_sole_leaf_with_its_exits() {
         &nodes(&["a", "near", "far"]),
         Some(alive.clone()),
     );
-    alive.report_unavailable_forced(nid("near"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nid("near"), ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(
         tcp_plan(&manager, "root"),
         [routed("a", &["a", "near", "far"])]
@@ -743,7 +748,7 @@ fn only_the_authorized_root_can_use_a_nested_sole_leaf_with_its_exits() {
         }
         let gm =
             GroupManager::with_alive_set(&groups, &nodes(&["a", "far"]), Some(Arc::clone(&alive)));
-        alive.report_unavailable_forced(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
+        alive.apply_signal(ForceDown(nid("a"), ProbeDomain::Tcp, IpVersion::V4));
         assert_eq!(
             tcp_plan(&gm, "plain-root"),
             [direct("a")],
@@ -903,7 +908,7 @@ fn a_final_into_an_exit_group_routes_a_dead_member() {
         Some(Arc::clone(&alive)),
     );
     alive.register_node(nid("a"), "a".into(), Some("192.0.2.1:443".into()));
-    alive.report_unavailable_forced(nid("a"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nid("a"), ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(tcp_plan(&manager, "hk"), [routed("b", &["b", "land"])]);
 }
 
@@ -955,7 +960,7 @@ fn a_parent_never_picks_a_route_through_a_dead_exit_over_a_healthy_sibling() {
     ] {
         let (alive, manager) = balanced_parent(children);
         alive.register_node(nid("land"), "land".into(), Some("192.0.2.1:443".into()));
-        alive.report_unavailable_forced(nid("land"), ProbeDomain::Tcp, IpVersion::V4);
+        alive.apply_signal(ForceDown(nid("land"), ProbeDomain::Tcp, IpVersion::V4));
         assert_eq!(
             parent_picks(&manager, ProbeDomain::Tcp),
             vec![vec!["h".to_owned()]; 4],
@@ -1364,8 +1369,8 @@ fn a_route_needs_the_leaf_udp_alive() {
         Some(Arc::clone(&alive)),
     );
     assert_eq!(udp_plan(&manager, "g"), [routed("a", &["a", "land"])]);
-    alive.report_unavailable_forced(nid("a"), ProbeDomain::DataUdp, IpVersion::V4);
-    alive.report_unavailable_forced(nid("a"), ProbeDomain::DnsUdp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nid("a"), ProbeDomain::DataUdp, IpVersion::V4));
+    alive.apply_signal(ForceDown(nid("a"), ProbeDomain::DnsUdp, IpVersion::V4));
     assert!(udp_plan(&manager, "g").is_empty());
 }
 
@@ -1383,10 +1388,10 @@ fn a_dead_exit_sends_udp_to_the_final() {
         alive.register_node(nid("land"), "land".into(), Some("192.0.2.1:443".into()));
         assert_eq!(udp_plan(&manager, "g"), [routed("a", &["a", "land"])]);
         if udp_state {
-            alive.report_unavailable_forced(nid("land"), ProbeDomain::DataUdp, IpVersion::V4);
-            alive.report_unavailable_forced(nid("land"), ProbeDomain::DnsUdp, IpVersion::V4);
+            alive.apply_signal(ForceDown(nid("land"), ProbeDomain::DataUdp, IpVersion::V4));
+            alive.apply_signal(ForceDown(nid("land"), ProbeDomain::DnsUdp, IpVersion::V4));
         } else {
-            alive.report_unavailable_forced(nid("land"), ProbeDomain::Tcp, IpVersion::V4);
+            alive.apply_signal(ForceDown(nid("land"), ProbeDomain::Tcp, IpVersion::V4));
         }
         assert_eq!(udp_plan(&manager, "g"), [direct("block")], "{udp_state}");
     }
@@ -1416,7 +1421,7 @@ fn a_dead_exit_drops_a_udp_final_through_it() {
     );
     let plans =
         || ["to-node", "to-group", "to-direct", "to-block"].map(|group| udp_plan(&manager, group));
-    alive.report_available_traffic(nid("land"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(TrafficSuccess(nid("land"), ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(
         plans(),
         [
@@ -1426,7 +1431,7 @@ fn a_dead_exit_drops_a_udp_final_through_it() {
             vec![direct("block")],
         ]
     );
-    alive.report_unavailable_forced(nid("land"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nid("land"), ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(plans(), [vec![], vec![], vec![], vec![direct("block")]]);
 }
 
@@ -1462,7 +1467,7 @@ fn a_tcp_only_leaf_carries_udp_through_an_exit_that_tunnels_it() {
         Some(Arc::clone(&alive)),
     );
     alive.register_node(nid("m"), "m".into(), Some("192.0.2.2:443".into()));
-    alive.report_available_traffic(nid("m"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(TrafficSuccess(nid("m"), ProbeDomain::Tcp, IpVersion::V4));
     for group in ["member", "final-only"] {
         assert_eq!(
             udp_plan(&manager, group),
@@ -1487,7 +1492,7 @@ fn a_tcp_only_leaf_carries_udp_through_an_exit_that_tunnels_it() {
     assert!(selectable("member"));
     assert!(!selectable("plain"));
     // Health stays on the leaf.
-    alive.report_unavailable_forced(nid("m"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nid("m"), ProbeDomain::Tcp, IpVersion::V4));
     assert!(udp_plan(&manager, "member").is_empty());
     assert!(!selectable("member"));
 }
@@ -1529,12 +1534,12 @@ fn an_inner_exit_needs_only_the_stream_for_udp() {
         Some(Arc::clone(&alive)),
     );
     alive.register_node(nid("mid"), "mid".into(), Some("192.0.2.3:443".into()));
-    alive.report_available_traffic(nid("mid"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(TrafficSuccess(nid("mid"), ProbeDomain::Tcp, IpVersion::V4));
     assert_eq!(
         udp_plan(&manager, "outer"),
         [routed("a", &["a", "mid", "land"])]
     );
-    alive.report_unavailable_forced(nid("mid"), ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nid("mid"), ProbeDomain::Tcp, IpVersion::V4));
     assert!(udp_plan(&manager, "outer").is_empty());
 }
 
@@ -1599,16 +1604,17 @@ fn udp_filtering_allocates_nothing_without_an_exit_on_the_path() {
         &all,
     );
     let candidate = |name: &'static str, node| Candidate {
+        trace_row: None,
+        child_trace: Default::default(),
         via: None,
         node,
         attribution: Vec::new(),
-        pool_bound: 0,
         selection_chain: vec![name],
         exit_on_path: false,
+        ephemeral_pick: false,
         final_owners: Vec::new(),
-        score_work: Vec::new(),
     };
-    for (group, members, ancestors) in [
+    for (group, mut members, ancestors) in [
         (
             "plain",
             vec![candidate("a", &all[0]), candidate("b", &all[1])],
@@ -1620,15 +1626,15 @@ fn udp_filtering_allocates_nothing_without_an_exit_on_the_path() {
         let count = members.len();
         let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
         let kept = manager.filter_alive_candidates(
-            members,
+            &mut members,
             ProbeDomain::DataUdp,
             IpVersion::V4,
             group,
-            ancestors,
+            (ancestors, None),
             crate::group::score::selection::ScoreSelectionRules::default(),
         );
         let change = region.change();
-        assert_eq!(kept.len(), count, "{}", group.name);
+        assert_eq!(kept, count, "{}", group.name);
         assert_eq!(
             (change.allocations, change.reallocations),
             (0, 0),
@@ -1649,6 +1655,7 @@ fn node_packet_dns_preserves_warm_udp_policy_pins() {
     ] {
         let all = [make_node(nid("front"), "front"), trojan("land")];
         let group = Group {
+            tcp_udp_affinity: !mirrored,
             policy,
             interrupt_connections: true,
             ..exit_group("g", all.iter().map(|node| node.id).collect(), "land")
@@ -1656,12 +1663,12 @@ fn node_packet_dns_preserves_warm_udp_policy_pins() {
         let alive = Arc::new(AliveDialerSet::new());
         let tcp_latencies = if mirrored { [150, 5] } else { [5, 150] };
         for (node, ms) in all.iter().zip(tcp_latencies) {
-            alive.record_probe_latency(
+            alive.apply_signal(ProbeSuccess(
                 node.id,
                 ProbeDomain::Tcp,
                 IpVersion::V4,
                 Duration::from_millis(ms),
-            );
+            ));
         }
         let parent = make_subgroup("parent", GroupPolicy::Selector, &["g"]);
         let manager =
@@ -1682,20 +1689,20 @@ fn node_packet_dns_preserves_warm_udp_policy_pins() {
         };
         if mirrored {
             assert_eq!(tcp_plan(&manager, "g"), [direct("land")]);
-            alive.record_probe_latency(
+            alive.apply_signal(ProbeSuccess(
                 nid("front"),
                 ProbeDomain::DataUdp,
                 IpVersion::V4,
                 Duration::from_millis(5),
-            );
+            ));
         } else {
             for (node, ms) in all.iter().zip([5, 150]) {
-                alive.record_probe_latency(
+                alive.apply_signal(ProbeSuccess(
                     node.id,
                     ProbeDomain::DnsUdp,
                     IpVersion::V4,
                     Duration::from_millis(ms),
-                );
+                ));
             }
             assert_eq!(
                 udp_plan(&manager, "g"),
@@ -1912,7 +1919,7 @@ fn group_can_compose_udp_ignores_health_selector_and_score() {
         .set_selector_choice("selector", "block", SelectorNetworks::Udp)
         .unwrap();
     for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-        alive.report_unavailable_forced(nid("land"), domain, IpVersion::V4);
+        alive.apply_signal(ForceDown(nid("land"), domain, IpVersion::V4));
     }
     assert!(manager.group_can_compose_udp("selector"));
     assert!(manager.group_can_compose_udp("score"));

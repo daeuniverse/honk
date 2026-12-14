@@ -22,7 +22,7 @@
 //!
 //! Go ref: `tcp_copy_linux.go` (340L), `tcp_copy_engine.go` (118L)
 
-use super::{RelayStats, relay_tcp};
+use super::RelayStats;
 use std::io;
 use std::net::SocketAddr;
 use std::os::unix::io::{AsRawFd, OwnedFd};
@@ -199,22 +199,7 @@ async fn pump(
     upload: bool,
 ) -> Result<u64, super::RelayError> {
     let mut total = 0u64;
-    let counter = if upload {
-        &progress.upload
-    } else {
-        &progress.download
-    };
-    let aggregate = if upload {
-        &progress.outbound_upload
-    } else {
-        &progress.outbound_download
-    };
-    let mut first_response = if upload {
-        None
-    } else {
-        progress.first_response.as_ref()
-    };
-
+    let mut direction = super::RelayIo::direction(src, Some(progress), upload);
     loop {
         if staged == 0 {
             staged = src
@@ -229,7 +214,7 @@ async fn pump(
                 return Ok(total);
             }
         } else {
-            if let Some(callback) = first_response.take() {
+            if let Some(callback) = direction.on_progress.take() {
                 callback();
             }
             let n = dst
@@ -256,17 +241,8 @@ async fn pump(
             }
             staged -= n;
             total += n as u64;
-            counter.fetch_add(n as u64, Ordering::Relaxed);
-            if let Some(counter) = aggregate {
-                counter.fetch_add(n as u64, Ordering::Relaxed);
-            }
-            if let Some(callback) = &progress.on_transfer {
-                if upload {
-                    callback(n as u64, 0);
-                } else {
-                    callback(0, n as u64);
-                }
-            }
+            direction.read_bytes(n as u64);
+            direction.transferred(n);
         }
     }
 }
@@ -312,8 +288,7 @@ pub(super) async fn run(
     let mut progress = progress.unwrap_or_else(|| super::RelayProgress {
         upload: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         download: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        outbound_upload: None,
-        outbound_download: None,
+        outbound: None,
         first_response: None,
         on_transfer: None,
     });
@@ -343,6 +318,9 @@ pub(super) async fn run(
         Ok(b) => b,
         Err(e) => return Err(SpliceError::Io(e)),
     };
+    if !c2p_first {
+        progress.upstream_eof();
+    }
     let (survivor, survivor_cnt) = if c2p_first {
         (&mut p2c, &progress.download)
     } else {
@@ -350,7 +328,7 @@ pub(super) async fn run(
     };
     tokio::select! {
         result = survivor => { result.map_err(SpliceError::Io)?; }
-        _ = super::drain_idle(0, || survivor_cnt.load(Ordering::Relaxed)) => {}
+        _ = super::drain_idle(|| survivor_cnt.load(Ordering::Relaxed)) => {}
     }
     Ok((
         progress.upload.load(Ordering::Relaxed) - baseline.0,
@@ -451,8 +429,8 @@ pub async fn relay_splice(
 /// socket or a TLS-wrapped stream. When `progress` is provided, byte totals
 /// are updated live through the shared counters.
 pub async fn relay_auto<S1, S2>(
-    client: S1,
-    proxy: S2,
+    mut client: S1,
+    mut proxy: S2,
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     progress: super::OptionalRelayProgress,
@@ -461,13 +439,14 @@ where
     S1: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
     S2: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin,
 {
-    match progress {
-        Some(progress) => {
-            let (client, proxy) = super::relay_io_pair(client, proxy, &progress);
-            relay_tcp(client, proxy, client_addr, target_addr).await
-        }
-        None => relay_tcp(client, proxy, client_addr, target_addr).await,
-    }
+    use futures::FutureExt;
+    use tokio::io::AsyncWriteExt;
+    let start = tokio::time::Instant::now();
+    let result = super::copy_phase(&mut client, &mut proxy, None, progress.as_ref()).await;
+    // Poll borrowed sockets once even when the codec's shutdown is backpressured.
+    let _ = client.shutdown().now_or_never();
+    let _ = proxy.shutdown().now_or_never();
+    super::relay_outcome(result, start, client_addr, target_addr)
 }
 
 /// Deterministic capability and partial-write failures around real splice I/O.

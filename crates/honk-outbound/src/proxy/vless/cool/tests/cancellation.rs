@@ -190,7 +190,7 @@ async fn carrier_failure_precedes_child_fanout_for_pending_tcp_and_udp() {
             entered: Mutex::new(Some(entered)),
             release: Mutex::new(resumed),
         }));
-        let capacity = session.capacity.acquire();
+        let capacity = session.lease.capacity.acquire();
         tokio::pin!(capacity);
         assert!(
             capacity

@@ -111,13 +111,12 @@ impl Fixture {
         }
         let (config, mut subscriptions) = timeout(WAIT, preparation).await.unwrap().unwrap();
         let resolver = DnsResolver::new(&config.dns).unwrap();
-        let forwarder = resolver.forwarder();
-        let mut control = ControlPlane::new(
+        let forwarder = resolver.service().resources();
+        let mut control = ControlPlane::new_with_dns(
             config,
             Box::new(MockEbpfBackend::new()),
             Router::new(&[], "direct").unwrap(),
             Arc::new(crate::proxy::ProxyRegistry::default_resolver().unwrap()),
-            resolver,
             forwarder,
         )
         .unwrap();
@@ -135,8 +134,11 @@ impl Fixture {
         );
         let commands = control.command_sender();
         let (merge_tx, merges) = mpsc::channel(16);
-        subscriptions.start(merge_tx);
-        state.observation.providers.attach(subscriptions.handle());
+        let caches = subscriptions.start(merge_tx);
+        state
+            .observation
+            .providers
+            .attach(subscriptions.handle(), caches);
         let control = tokio::spawn(async move {
             control
                 .run_native_config_test_commands(

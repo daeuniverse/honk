@@ -1,8 +1,10 @@
 use std::sync::Weak;
 
+use crate::group::ScorePin;
 use crate::runtime::OutboundRuntimeRegistry;
-use crate::transport_quality::{TransportPressure, TransportQuality};
+use crate::transport_quality::{PressureReason::*, TransportPressure, TransportQuality};
 
+use super::model::TcpWaveTarget;
 use super::*;
 
 pub(in crate::group) struct TransportQualitySource {
@@ -35,9 +37,13 @@ impl GroupManager {
                     node_id: runtime.node.id,
                     groups,
                     udp_carried: runtime.udp_capable
+                        && crate::proxy::ProxyRegistry::builtin_protocol_available(
+                            runtime.node.protocol(),
+                        )
                         && matches!(
                             runtime.node.protocol(),
                             honk_config::types::NodeProtocol::Trojan
+                                | honk_config::types::NodeProtocol::VMess
                                 | honk_config::types::NodeProtocol::VLess
                                 | honk_config::types::NodeProtocol::AnyTLS
                                 | honk_config::types::NodeProtocol::Hysteria2
@@ -54,106 +60,92 @@ impl GroupManager {
     /// Consume advisory carrier episodes without crediting or failing a flow.
     pub fn observe_transport_quality(&self) {
         let now = Instant::now();
+        let mut wake = false;
         for source in self.transport_quality.read().iter() {
             let Some(quality) = source.quality.upgrade() else {
                 continue;
             };
             let observations = quality.snapshot();
-            self.score_state.observe_carrier_pressure(
-                &self.score_authority,
-                source.node_id,
-                &source.groups,
-                source.udp_carried,
-                observations,
-                now,
-            );
+            if observations.iter().all(Option::is_none) {
+                continue;
+            }
+            for group in &source.groups {
+                let since = self
+                    .alive_set
+                    .as_ref()
+                    .and_then(|a| a.group_active_since(group));
+                if self.alive_set.is_some() && since.is_none() {
+                    continue;
+                }
+                let entry = &self.groups[group];
+                // Serialize both sides of a pin publication without nesting the shard locks.
+                let _pins = self.selector_choice.read();
+                let id = source.node_id;
+                for shard in entry.score.iter().flatten() {
+                    let mut s = shard.lock();
+                    if !s.current(&self.score_authority) {
+                        break;
+                    }
+                    wake |= accept(&mut s, id, observations, since, now);
+                    if !source.udp_carried
+                        || entry.group.tcp_udp_affinity
+                            && match s.wave_target(now) {
+                                TcpWaveTarget::OpaquePin => true,
+                                TcpWaveTarget::Leaf(w) => w == id,
+                                TcpWaveTarget::None => false,
+                            }
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        if wake && let Some(alive) = &self.alive_set {
+            alive.wake_score_wave();
         }
     }
 }
 
-impl ScorePolicyState {
-    pub(super) fn observe_carrier_pressure(
-        &self,
-        authority: &Arc<ScoreAuthority>,
-        node_id: Uuid,
-        groups: &[String],
-        udp_carried: bool,
-        observations: [Option<TransportPressure>; 2],
-        now: Instant,
-    ) {
-        if !observations.iter().flatten().any(|pressure| {
-            pressure.observed_at <= now
-                && now.duration_since(pressure.observed_at) < CARRIER_PRESSURE_TTL
-        }) {
-            return;
-        }
-        let mut inner = self.inner.lock();
-        if !inner
-            .active_authority
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, authority))
-        {
-            return;
-        }
-        let Some(published_at) = inner.published_at else {
-            return;
-        };
-        for group in groups {
-            if !inner.valid.contains(&(group.clone(), node_id)) {
-                continue;
-            }
-            for network in [SelectionNetwork::Tcp, SelectionNetwork::Udp] {
-                if network == SelectionNetwork::Udp && !udp_carried {
-                    continue;
-                }
-                let key = AggregateKey {
-                    group: group.clone(),
-                    network,
-                    family: None,
-                    node_id,
-                };
-                let Some(stats) = inner.aggregate.peek_mut(&key) else {
-                    continue;
-                };
-                let mut accepted = 0_u64;
-                let mut rtt_episodes = 0_u64;
-                let mut loss_episodes = 0_u64;
-                for (family, observation) in observations.iter().enumerate() {
-                    let Some(observation) = observation else {
-                        continue;
-                    };
-                    let at = observation.observed_at;
-                    if at <= published_at
-                        || at > now
-                        || now.duration_since(at) >= CARRIER_PRESSURE_TTL
-                        || stats.carrier_pressure[family]
-                            .is_some_and(|previous| previous.observed_at >= at)
-                    {
-                        continue;
-                    }
-                    stats.carrier_pressure[family] = Some(*observation);
-                    accepted += 1;
-                    match observation.reason {
-                        crate::transport_quality::PressureReason::Rtt => rtt_episodes += 1,
-                        crate::transport_quality::PressureReason::Loss => loss_episodes += 1,
-                        crate::transport_quality::PressureReason::Both => {
-                            rtt_episodes += 1;
-                            loss_episodes += 1;
-                        }
-                    }
-                }
-                if accepted != 0 {
-                    let counts = inner
-                        .selection_reasons
-                        .entry(SelectionReasonKey::new(group, network))
-                        .or_default();
-                    counts.carrier_pressure = counts.carrier_pressure.saturating_add(accepted);
-                    counts.carrier_rtt_pressure =
-                        counts.carrier_rtt_pressure.saturating_add(rtt_episodes);
-                    counts.carrier_loss_pressure =
-                        counts.carrier_loss_pressure.saturating_add(loss_episodes);
-                }
-            }
-        }
+fn accept(
+    s: &mut Score,
+    id: Uuid,
+    samples: [Option<TransportPressure>; 2],
+    since: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if let Some(at) = since
+        && at > s.pressure_fence
+    {
+        s.fence_pressure(at);
     }
+    if s.winner != Some(id) || s.dial_only || !matches!(s.pin, ScorePin::Unpinned) {
+        return false;
+    }
+    let Some(m) = s.members.get_mut(&id) else {
+        return false;
+    };
+    let (mut loss, mut rtt) = (None, false);
+    for (last, p) in m.pressure.iter_mut().zip(samples) {
+        let Some(p) = p else { continue };
+        let at = p.observed_at;
+        if at <= s.pressure_fence
+            || at > now
+            || now - at >= Duration::from_secs(60)
+            || last.is_some_and(|old| old >= at)
+        {
+            continue;
+        }
+        *last = Some(at);
+        if matches!(p.reason, Loss | Both) {
+            loss = loss.max(Some(at));
+        }
+        rtt |= matches!(p.reason, Rtt | Both);
+    }
+    if !(loss.is_some() || rtt) || !s.pressure(id, loss, now) {
+        return false;
+    }
+    s.counts.carrier_pressure += 1;
+    s.counts.carrier_loss_pressure += u64::from(loss.is_some());
+    s.counts.carrier_rtt_pressure += u64::from(rtt);
+    true
 }

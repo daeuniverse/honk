@@ -16,14 +16,19 @@ bench = false
 
 [dependencies]
 honk-config.workspace = true
+honk-dns.workspace = true
+honk-matcher.workspace = true
 honk-ebpf-common.workspace = true
+honk-datapath.workspace = true
+honk-netstack.workspace = true
 honk-outbound.workspace = true
 honk-nfqueue = { workspace = true, optional = true }
 
+aya-obj.workspace = true
 # eBPF (optional; enable with the `ebpf` feature)
 aya = { workspace = true, optional = true }
-aya-obj = { workspace = true, optional = true }
 aya-log = { workspace = true, optional = true }
+object = { version = "0.40", default-features = false, features = ["read_core", "elf"], optional = true }
 
 # Async runtime
 tokio.workspace = true
@@ -50,11 +55,10 @@ clap.workspace = true
 toml.workspace = true
 
 # Networking
-reqwest.workspace = true
+url.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 tokio-rustls.workspace = true
-rustls-platform-verifier.workspace = true
 socket2.workspace = true
 bytes.workspace = true
 pin-project-lite.workspace = true
@@ -74,10 +78,6 @@ aho-corasick.workspace = true
 # DNS transports (DoH H2 / DoQ / DoH3)
 h2.workspace = true
 http.workspace = true
-quinn.workspace = true
-# Distinguish endpoint loss from H3 response errors without parsing error text.
-h3 = { workspace = true, features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
-h3-quinn.workspace = true
 
 # Persistence (state database)
 rusqlite.workspace = true
@@ -94,6 +94,7 @@ parking_lot.workspace = true
 dashmap.workspace = true
 nix.workspace = true
 sha2.workspace = true
+boring.workspace = true
 aes-gcm.workspace = true
 hkdf.workspace = true
 
@@ -110,16 +111,33 @@ flate2 = { workspace = true, optional = true }
 # External UI auto-download (clash-api)
 zip = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-root-certs.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rustls-platform-verifier.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+honk-io.workspace = true
+nix = { workspace = true, features = ["event"] }
+crossbeam-utils = "0.8.23"
+
 [target.'cfg(target_os = "linux")'.dependencies]
+honk-xsk.workspace = true
 libsystemd.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+honk-io = { workspace = true, features = ["uring-test-support"] }
 
 [features]
 default = ["clash-api", "jemalloc", "rprx"]
-# Enable real eBPF support (requires Linux kernel 6.12+)
-ebpf = ["aya", "aya-obj", "aya-log", "dep:honk-nfqueue"]
+# Backward-compatible full Linux datapath, including traditional TC and NFQUEUE.
+ebpf = ["legacy-tc"]
+legacy-tc = ["packet-ebpf", "dep:honk-nfqueue", "dep:aya-log"]
+packet-ebpf = ["dep:aya", "dep:object", "honk-ebpf-common/aya-pod", "honk-xsk/host"]
 # Enable the Clash-compatible REST API (experimental.clash_api)
 clash-api = ["dep:axum", "axum/ws", "dep:tower-http", "dep:zip"]
-native-api = ["dep:axum", "dep:tower", "dep:tower-http", "dep:subtle", "dep:hmac", "dep:serde_path_to_error", "honk-outbound/flow-observation", "honk-outbound/owned-tasks"]
+native-api = ["dep:axum", "dep:tower", "dep:tower-http", "dep:subtle", "dep:hmac", "dep:serde_path_to_error"]
 # Embed pinned doona from HONK_DOONA_DIR and doona lite from its -lite sibling.
 native-ui = ["native-api", "dep:brotli", "dep:flate2"]
 # Route the shipped binary's allocations through jemalloc (see main.rs)
@@ -130,6 +148,8 @@ jemalloc-stats = ["jemalloc", "tikv-jemallocator/stats"]
 rprx = ["honk-outbound/rprx"]
 # Compile optional client DNS syslog auditing.
 dns-syslog = []
+socket-protect = ["honk-outbound/socket-protect"]
+embedded = ["native-api", "socket-protect"]
 dns-bench = []
 udp-bench = []
 reload-bench = []
@@ -142,25 +162,27 @@ brotli = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 
 [dev-dependencies]
+honk-outbound = { workspace = true, features = ["quic-test-support"] }
 aya-ebpf-bindings.workspace = true
 # Independent Shadowsocks AEAD key schedule in the full-cone fixtures.
 md-5.workspace = true
 sha1.workspace = true
 nix = { workspace = true, features = ["signal"] }
 # Test utilities
+reqwest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 tokio-tungstenite.workspace = true
 rcgen.workspace = true
-boring.workspace = true
 tokio-boring.workspace = true
 rustls-pemfile.workspace = true
+webpki-root-certs.workspace = true
 webpki-roots.workspace = true
 brotli.workspace = true
-criterion = { version = "0.8", features = ["async_tokio", "html_reports"] }
-futures-util = "0.3"
-stats_alloc = "0.1.10"
+criterion = { workspace = true, features = ["async_tokio"] }
+stats_alloc.workspace = true
 jsonschema = { version = "0.64", default-features = false }
+
 
 [[bench]]
 name = "dns"
@@ -170,6 +192,7 @@ required-features = ["dns-bench"]
 [[bench]]
 name = "udp"
 harness = false
+required-features = ["udp-bench"]
 
 [[bench]]
 name = "udp_io"

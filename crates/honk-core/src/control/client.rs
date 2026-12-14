@@ -1,73 +1,115 @@
 //! Shared command client for state changes that must serialize with reload.
 
-#[cfg(feature = "native-api")]
 use honk_outbound::group::SelectorMember;
-#[cfg(any(feature = "native-api", feature = "clash-api"))]
 use honk_outbound::group::SelectorNetworks;
 use std::sync::Arc;
 use tokio::sync::mpsc;
-#[cfg(any(feature = "native-api", feature = "clash-api"))]
 use tokio::sync::oneshot;
 
 #[derive(Clone)]
 pub struct ControlClient {
-    sender: mpsc::Sender<super::ControlCommand>,
+    pub(crate) sender: mpsc::Sender<super::ControlCommand>,
 }
 
-#[cfg(all(feature = "native-api", feature = "clash-api"))]
+#[derive(Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum NativeModeTarget {
+    Group { id: String },
+    Node { id: String },
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeModeRequest {
+    pub(crate) mode: String,
+    pub(crate) target: Option<NativeModeTarget>,
+}
+impl From<NativeModeRequest> for ModeRequest {
+    fn from(request: NativeModeRequest) -> Self {
+        Self::Native(request)
+    }
+}
+
 #[derive(Debug)]
-pub(crate) enum ModeRequest {
+pub(crate) enum ModeRequest<N = NativeModeRequest> {
+    Native(N),
     ClashMode(String),
     ClashSelection(String),
 }
 
-#[cfg(any(feature = "native-api", feature = "clash-api"))]
+#[derive(Debug)]
+pub(crate) struct IdentitySelection {
+    pub(crate) group_id: String,
+    pub(crate) member_id: Option<String>,
+    pub(crate) networks: SelectorNetworks,
+}
+impl From<IdentitySelection> for SelectionRequest {
+    fn from(selection: IdentitySelection) -> Self {
+        Self::Identity(selection)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum SelectionRequest {
     #[cfg(feature = "clash-api")]
-    Name { group: String, member: String },
-    #[cfg(feature = "native-api")]
-    Native {
-        group_id: String,
-        member_id: String,
-        networks: SelectorNetworks,
+    Name {
+        group: String,
+        member: String,
     },
-    #[cfg(feature = "native-api")]
-    ClearOverride {
-        group_id: String,
-        networks: SelectorNetworks,
-    },
+    Identity(IdentitySelection),
 }
 
-#[cfg(any(feature = "native-api", feature = "clash-api"))]
-#[derive(Debug)]
-pub(crate) struct SelectionResult {
-    #[cfg(feature = "native-api")]
-    pub(crate) revision: u64,
-    #[cfg(feature = "native-api")]
-    pub(crate) interrupted: bool,
-    /// The group is automatic, so the choice is a runtime pin.
-    #[cfg(feature = "native-api")]
-    pub(crate) overridden: bool,
-    /// A cleared group's selections, read under the same reload lock as the
-    /// clear so they match `revision`.
-    #[cfg(feature = "native-api")]
-    pub(crate) selection: Option<serde_json::Value>,
-}
+/// Published revision, confirmed interruption, selection authority, and (on a clear) the pinned selection.
+pub(crate) type SelectionResult = (
+    u64,
+    bool,
+    crate::observe::catalog::SelectionSource,
+    Option<crate::observe::catalog::RuntimeSelection>,
+);
 
-#[cfg(any(feature = "native-api", feature = "clash-api"))]
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 pub(crate) enum ControlError {
     #[error("resource not found")]
     NotFound,
-    #[error("selection is unsupported")]
+    #[error("unsupported control value")]
     Unsupported,
-    #[error("a selector has no override to clear")]
+    #[error("control request conflicts with the current state")]
     Conflict,
     #[error("control owner is unavailable")]
     Unavailable,
     #[error("transport interruption could not be confirmed")]
     InterruptionFailed,
+}
+
+impl
+    From<(
+        SelectionRequest,
+        oneshot::Sender<Result<SelectionResult, ControlError>>,
+    )> for super::ControlCommand
+{
+    fn from(
+        (request, reply): (
+            SelectionRequest,
+            oneshot::Sender<Result<SelectionResult, ControlError>>,
+        ),
+    ) -> Self {
+        Self::SetSelector { request, reply }
+    }
+}
+impl
+    From<(
+        ModeRequest,
+        oneshot::Sender<Result<crate::mode::ModeState, ControlError>>,
+    )> for super::ControlCommand
+{
+    fn from(
+        (request, reply): (
+            ModeRequest,
+            oneshot::Sender<Result<crate::mode::ModeState, ControlError>>,
+        ),
+    ) -> Self {
+        Self::SetRuntimeMode { request, reply }
+    }
 }
 
 impl ControlClient {
@@ -80,30 +122,6 @@ impl ControlClient {
     pub(crate) fn new(sender: mpsc::Sender<super::ControlCommand>) -> Self {
         Self { sender }
     }
-
-    #[cfg(any(feature = "native-api", feature = "clash-api"))]
-    pub(crate) async fn select(
-        &self,
-        request: SelectionRequest,
-    ) -> Result<SelectionResult, ControlError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(super::ControlCommand::SetSelector { request, reply })
-            .map_err(|_| ControlError::Unavailable)?;
-        response.await.map_err(|_| ControlError::Unavailable)?
-    }
-
-    #[cfg(all(feature = "native-api", feature = "clash-api"))]
-    pub(crate) async fn mode(
-        &self,
-        request: ModeRequest,
-    ) -> Result<crate::mode::ModeState, ControlError> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .try_send(super::ControlCommand::SetRuntimeMode { request, reply })
-            .map_err(|_| ControlError::Unavailable)?;
-        response.await.map_err(|_| ControlError::Unavailable)?
-    }
 }
 
 impl super::ControlPlane {
@@ -114,7 +132,7 @@ impl super::ControlPlane {
             .take()
             .ok_or_else(|| anyhow::anyhow!("control command receiver is already owned"))?;
         let mut authorizations = crate::subscription::SubscriptionAuthorizations::new(
-            &self.config.read().await.subscriptions,
+            &self.published.load().config.subscriptions,
         )?;
         let drain = Arc::clone(&self.drain_tracker);
         while let Some(command) = receiver.recv().await {
@@ -127,21 +145,20 @@ impl super::ControlPlane {
         }
         Ok(())
     }
-    #[cfg(any(feature = "native-api", feature = "clash-api"))]
     pub(super) async fn apply_selector_request(
         &self,
         request: SelectionRequest,
     ) -> Result<SelectionResult, ControlError> {
         let _reload = self.reload_lock.lock().await;
-        #[cfg(feature = "native-api")]
         if self.native.is_some() {
             match self.phase.as_ref().map(|phase| *phase.borrow()) {
-                Some(super::EnginePhase::Running) if self.is_datapath_healthy() => {}
+                Some(phase) if phase.serves_management() && self.is_datapath_healthy() => {}
                 _ => return Err(ControlError::Unavailable),
             }
         }
-        let config = self.config.read().await;
-        let manager = self.group_manager.read().clone();
+        let current = self.published.load();
+        let config = &current.config;
+        let manager = &current.group_manager;
         let (name, member, networks) = match request {
             #[cfg(feature = "clash-api")]
             SelectionRequest::Name { group, member } => {
@@ -150,37 +167,34 @@ impl super::ControlPlane {
                     .map_err(selection_error)?;
                 (group, Some(selected), SelectorNetworks::Both)
             }
-            #[cfg(feature = "native-api")]
-            SelectionRequest::Native {
+            SelectionRequest::Identity(IdentitySelection {
                 group_id,
                 member_id,
                 networks,
-            } => {
+            }) => {
                 let catalog = self.native_catalog()?;
                 let name = native_group_name(&catalog, &group_id)?;
-                let selected = manager
-                    .group_members(&name)
-                    .find_map(|member| match member {
-                        honk_outbound::group::GroupMember::Node(node)
-                            if node.id.to_string() == member_id =>
-                        {
-                            Some(SelectorMember::Node(node.id))
-                        }
-                        honk_outbound::group::GroupMember::Group(group)
-                            if catalog.groups.get(&group.name) == Some(&member_id) =>
-                        {
-                            Some(SelectorMember::Group(group.name.clone()))
-                        }
-                        _ => None,
+                let selected = member_id
+                    .map(|id| {
+                        manager
+                            .group_members(&name)
+                            .find_map(|member| match member {
+                                honk_outbound::group::GroupMember::Node(node)
+                                    if node.id.to_string() == id =>
+                                {
+                                    Some(SelectorMember::Node(node.id))
+                                }
+                                honk_outbound::group::GroupMember::Group(group)
+                                    if catalog.groups.get(&group.name) == Some(&id) =>
+                                {
+                                    Some(SelectorMember::Group(group.name.clone()))
+                                }
+                                _ => None,
+                            })
+                            .ok_or(ControlError::Unsupported)
                     })
-                    .ok_or(ControlError::Unsupported)?;
-                (name, Some(selected), networks)
-            }
-            #[cfg(feature = "native-api")]
-            SelectionRequest::ClearOverride { group_id, networks } => {
-                let catalog = self.native_catalog()?;
-                let name = native_group_name(&catalog, &group_id)?;
-                (name, None, networks)
+                    .transpose()?;
+                (name, selected, networks)
             }
         };
         let group = config
@@ -189,8 +203,6 @@ impl super::ControlPlane {
             .rev()
             .find(|group| group.name == name)
             .ok_or(ControlError::NotFound)?;
-        let group_id = group.id.to_string();
-        #[cfg(feature = "native-api")]
         let group_id = if let Some(native) = &self.native {
             native
                 .catalog
@@ -200,7 +212,7 @@ impl super::ControlPlane {
                 .cloned()
                 .ok_or(ControlError::NotFound)?
         } else {
-            group_id
+            group.id.to_string()
         };
         let mut selected = Vec::new();
         if group.interrupt_connections {
@@ -224,19 +236,16 @@ impl super::ControlPlane {
             None => manager.clear_override(&name, networks),
         }
         .map_err(selection_error)?;
-        #[cfg(feature = "native-api")]
         let revision = update.revision;
-        #[cfg(feature = "native-api")]
         let selection = match (&member, &self.native) {
             (None, Some(native)) => Some(crate::observe::catalog::runtime_selection(
-                &manager,
+                manager,
                 &native.catalog.snapshot(),
                 &name,
             )),
             _ => None,
         };
         let changed = update.changed_networks.clone();
-        drop(config);
         update.run_callbacks_without_interrupt();
         use futures::StreamExt;
         let mut pending: futures::stream::FuturesUnordered<_> = selected
@@ -245,16 +254,15 @@ impl super::ControlPlane {
             .flat_map(|(_, connections)| connections)
             .map(|connection| self.connection_tracker.start_close(connection).wait())
             .collect();
-        #[cfg(feature = "native-api")]
+        // Exact close requests retain their owners; no publication lock belongs
+        // to a downstream transport/CQ acknowledgement.
+        drop(_reload);
         let mut interrupted = false;
         let mut uncertain = false;
         while let Some(outcome) = pending.next().await {
             match outcome {
                 crate::connection_tracker::CloseOutcome::Closed => {
-                    #[cfg(feature = "native-api")]
-                    {
-                        interrupted = true;
-                    }
+                    interrupted = true;
                 }
                 crate::connection_tracker::CloseOutcome::Gone => {}
                 _ => uncertain = true,
@@ -263,19 +271,19 @@ impl super::ControlPlane {
         if uncertain {
             return Err(ControlError::InterruptionFailed);
         }
-        Ok(SelectionResult {
-            #[cfg(feature = "native-api")]
+        use crate::observe::catalog::SelectionSource;
+        Ok((
             revision,
-            #[cfg(feature = "native-api")]
             interrupted,
-            #[cfg(feature = "native-api")]
-            overridden,
-            #[cfg(feature = "native-api")]
+            if overridden {
+                SelectionSource::Override
+            } else {
+                SelectionSource::Runtime
+            },
             selection,
-        })
+        ))
     }
 
-    #[cfg(feature = "native-api")]
     fn native_catalog(
         &self,
     ) -> Result<Arc<crate::observe::catalog::CatalogIdentity>, ControlError> {
@@ -288,20 +296,16 @@ impl super::ControlPlane {
     }
 }
 
-#[cfg(feature = "native-api")]
 fn native_group_name(
     catalog: &crate::observe::catalog::CatalogIdentity,
     group_id: &str,
 ) -> Result<String, ControlError> {
     catalog
-        .groups
-        .iter()
-        .find(|(_, id)| **id == group_id)
-        .map(|(name, _)| name.clone())
+        .group_name(group_id)
+        .map(str::to_owned)
         .ok_or(ControlError::NotFound)
 }
 
-#[cfg(any(feature = "native-api", feature = "clash-api"))]
 fn selection_error(error: honk_outbound::group::SelectorError) -> ControlError {
     match error {
         honk_outbound::group::SelectorError::GroupNotFound => ControlError::NotFound,

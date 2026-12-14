@@ -17,6 +17,30 @@ const MAX_DICTIONARIES: usize = 16;
 const MAX_DICTIONARY_BYTES: usize = 128 * 1024;
 pub(super) const MAX_RETAINED_BYTES: usize = 2 * 1024 * 1024;
 
+honk_outbound::wire_enum! {
+    #[repr(u8)]
+    pub enum KernelRouteGap {
+        Unsupported => "kernel_trace_unsupported",
+        NotCaptured => "kernel_trace_not_captured",
+        Lost => "kernel_trace_lost",
+        LookupFailed => "kernel_trace_lookup_failed",
+        SidecarMissing => "kernel_trace_sidecar_missing",
+        IdentityMismatch => "kernel_trace_identity_mismatch",
+        InputMismatch => "kernel_trace_input_mismatch",
+        ActionMismatch => "kernel_trace_action_mismatch",
+        DictionaryMissing => "kernel_trace_dictionary_missing",
+        Incomplete => "kernel_trace_incomplete",
+        InvalidOutcome => "kernel_trace_invalid_outcome",
+        OutboundBindingMissing => "kernel_trace_outbound_binding_missing",
+        Truncated => "kernel_trace_truncated",
+        ConnIncarnationMismatch => "kernel_trace_conn_incarnation_mismatch",
+        HandoffAmbiguous => "kernel_handoff_ambiguous",
+        TcpHistoryAmbiguous => "kernel_tcp_history_ambiguous",
+        ReceiveMetadataUnavailable => "receive_metadata_unavailable",
+    }
+}
+const _: () = assert!(size_of::<Option<KernelRouteGap>>() == 1);
+
 #[derive(Debug, Clone, Copy)]
 pub struct KernelRouteReference {
     pub trace_id: u32,
@@ -61,6 +85,7 @@ impl KernelTraceDictionary {
     ) -> Option<Self> {
         let layout = plan.trace_layout()?;
         let mut rules = Vec::new();
+        let mut rule_bytes = 0;
         for slot in &layout.slots {
             if rules.iter().any(|(id, _)| *id == slot.rule_id) {
                 continue;
@@ -68,7 +93,7 @@ impl KernelTraceDictionary {
             let id = rule_id(instance, generation, slot.rule_id);
             let compiled = slot
                 .rule_id
-                .and_then(|id| router.compiled_routes().iter().find(|rule| rule.id == id));
+                .and_then(|id| router.compiled_routes().get(id as usize));
             let conditions = compiled
                 .map(|rule| {
                     rule.conditions
@@ -82,7 +107,7 @@ impl KernelTraceDictionary {
                         })
                         .map(|(ordinal, _)| RuleCondition {
                             id: format!("{id}/condition:{ordinal}"),
-                            expression: rule.condition_expressions[ordinal].clone(),
+                            expression: rule.condition_expression::<true>(ordinal),
                             result: "indeterminate",
                             missing_inputs: Vec::new(),
                         })
@@ -90,24 +115,18 @@ impl KernelTraceDictionary {
                 })
                 .unwrap_or_default();
             let expression = compiled
-                .map(|rule| rule.expression.clone())
+                .map(crate::routing::CompiledRoute::expression)
                 .unwrap_or_else(|| "fallback".into());
-            rules.push((
-                slot.rule_id,
-                RuleEvaluation {
-                    rule_id: id,
-                    expression,
-                    result: "indeterminate",
-                    missing_inputs: Vec::new(),
-                    conditions,
-                },
-            ));
-            if rules
-                .iter()
-                .map(|(_, row)| row.heap_bytes() + size_of::<RuleEvaluation>())
-                .sum::<usize>()
-                > MAX_DICTIONARY_BYTES
-            {
+            let row = RuleEvaluation {
+                rule_id: id,
+                expression,
+                result: "indeterminate",
+                missing_inputs: Vec::new(),
+                conditions,
+            };
+            rule_bytes += row.heap_bytes();
+            rules.push((slot.rule_id, row));
+            if rule_bytes + rules.len() * size_of::<RuleEvaluation>() > MAX_DICTIONARY_BYTES {
                 return None;
             }
         }
@@ -129,7 +148,7 @@ impl KernelTraceDictionary {
             + layout.slots.capacity()
                 * size_of::<crate::control::routing_matcher::KernelTraceSlot>()
             + rules.capacity() * size_of::<(Option<u32>, RuleEvaluation)>()
-            + rules.iter().map(|(_, row)| row.heap_bytes()).sum::<usize>()
+            + rule_bytes
             + outbounds.capacity() * size_of::<(u8, String)>()
             + outbounds
                 .iter()
@@ -264,19 +283,20 @@ impl KernelTraceDictionary {
             outbound,
             effective_outbound,
             must: output.decision.must != 0,
+            mark_kind: output.mark_kind,
             mark: output.decision.mark,
             truncated,
             ambiguous,
             gap: if !complete {
-                Some("kernel_trace_incomplete")
+                Some(KernelRouteGap::Incomplete)
             } else if invalid {
-                Some("kernel_trace_invalid_outcome")
+                Some(KernelRouteGap::InvalidOutcome)
             } else if missing_binding {
-                Some("kernel_trace_outbound_binding_missing")
+                Some(KernelRouteGap::OutboundBindingMissing)
             } else if ambiguous {
-                Some("kernel_tcp_history_ambiguous")
+                Some(KernelRouteGap::TcpHistoryAmbiguous)
             } else if truncated {
-                Some("kernel_trace_truncated")
+                Some(KernelRouteGap::Truncated)
             } else {
                 None
             },
@@ -303,10 +323,11 @@ pub struct CapturedKernelRoute {
     pub(crate) outbound: Option<String>,
     pub(crate) effective_outbound: Option<String>,
     pub(crate) must: bool,
+    pub(crate) mark_kind: u32,
     pub(crate) mark: u32,
     pub(crate) truncated: bool,
     pub(crate) ambiguous: bool,
-    pub(crate) gap: Option<&'static str>,
+    pub(crate) gap: Option<KernelRouteGap>,
     pub(crate) fact_state: u32,
     pub(crate) domain_bitmap: [u32; 8],
 }
@@ -350,7 +371,7 @@ impl KernelTraceDictionaries {
         witness: &KernelRouteWitness,
         key: &TuplesKey,
         reference: KernelRouteReference,
-    ) -> Result<CapturedKernelRoute, &'static str> {
+    ) -> Result<CapturedKernelRoute, KernelRouteGap> {
         let KernelRouteReference {
             trace_id,
             decision_token: token,
@@ -360,10 +381,10 @@ impl KernelTraceDictionaries {
             must,
         } = reference;
         if trace_id == 0 {
-            return Err("kernel_trace_not_captured");
+            return Err(KernelRouteGap::NotCaptured);
         }
         if trace_id == ROUTE_TRACE_LOST {
-            return Err("kernel_trace_lost");
+            return Err(KernelRouteGap::Lost);
         }
         let output = &witness.output;
         if witness.capture_id != trace_id
@@ -378,7 +399,7 @@ impl KernelTraceDictionaries {
             || output.flags & ROUTE_TRACE_VERSION_MASK != ROUTE_TRACE_VERSION
             || output.flags & ROUTE_TRACE_ENABLED == 0
         {
-            return Err("kernel_trace_identity_mismatch");
+            return Err(KernelRouteGap::IdentityMismatch);
         }
         let input = &output.input;
         if input.src_ip != *key.src_ip.as_bytes()
@@ -389,13 +410,15 @@ impl KernelTraceDictionaries {
             || input.pname_len as usize > input.pname.len()
             || output.decision.outbound > u8::MAX as u32
             || output.decision.must > 1
+            || !matches!(output.mark_kind, ROUTING_MARK_KEEP | ROUTING_MARK_SET)
+            || (output.mark_kind == ROUTING_MARK_KEEP && output.decision.mark != 0)
         {
-            return Err("kernel_trace_input_mismatch");
+            return Err(KernelRouteGap::InputMismatch);
         }
         let mut decision = output.decision;
         if output.flags & ROUTE_TRACE_DNS_OVERRIDE != 0 {
             if key.dst_port != 53 || decision.must != 0 {
-                return Err("kernel_trace_action_mismatch");
+                return Err(KernelRouteGap::ActionMismatch);
             }
             decision.outbound = 0xfd;
         }
@@ -403,14 +426,14 @@ impl KernelTraceDictionaries {
             || mark.is_some_and(|mark| mark != decision.mark)
             || must.is_some_and(|must| u32::from(must) != decision.must)
         {
-            return Err("kernel_trace_action_mismatch");
+            return Err(KernelRouteGap::ActionMismatch);
         }
         let dictionary = self
             .owners
             .iter()
             .find(|(id, _)| *id == output.policy_id)
             .map(|(_, dictionary)| dictionary)
-            .ok_or("kernel_trace_dictionary_missing")?;
+            .ok_or(KernelRouteGap::DictionaryMissing)?;
         Ok(dictionary.decode(witness, effective))
     }
 }

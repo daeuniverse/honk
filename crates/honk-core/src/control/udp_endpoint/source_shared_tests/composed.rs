@@ -45,11 +45,12 @@ async fn composed_source_installation_drops_a_second_prepared_carrier() {
         let stats = Arc::new(StatsManager::new());
         let prepare = |port| {
             pool.prepare_source(
+                honk_datapath::ScopeId::HOST,
                 &proxy,
                 Arc::clone(&generation),
                 Arc::clone(&runtime),
                 "127.0.0.1:12345".parse().unwrap(),
-                SourcePath::Shared,
+                SharedSourceKey::Shared,
                 None,
                 SocketAddr::from(([192, 0, 2, 2], port)),
                 None,
@@ -58,6 +59,7 @@ async fn composed_source_installation_drops_a_second_prepared_carrier() {
                 Arc::clone(&stats),
                 IpVersion::V4,
                 true,
+                None,
             )
         };
         let (a, mut wire_a) = tokio::join!(prepare(53), accept_association(&listener));
@@ -70,14 +72,14 @@ async fn composed_source_installation_drops_a_second_prepared_carrier() {
 
         let SourcePreparation::Fresh {
             scope,
-            prepared: PreparedSourceTransport::Shared(prepared),
+            prepared,
             source_permit,
             runtime,
             alive_set,
             stats,
             node_id,
-            node_name,
             health_family,
+            packet_source,
             evidence,
         } = b
         else {
@@ -87,19 +89,19 @@ async fn composed_source_installation_drops_a_second_prepared_carrier() {
         let (release, released) = tokio::sync::oneshot::channel();
         let b = SourcePreparation::Fresh {
             scope,
-            prepared: PreparedSourceTransport::Shared(PreparedUdpTransport::new(async move {
+            prepared: PreparedUdpTransport::new(async move {
                 let transport = prepared.commit().await?;
                 enter.send(()).unwrap();
                 released.await.unwrap();
                 Ok(transport)
-            })),
+            }),
             source_permit,
             runtime,
             alive_set,
             stats,
             node_id,
-            node_name,
             health_family,
+            packet_source,
             evidence,
         };
         let (a, b) = tokio::join!(
@@ -190,13 +192,14 @@ async fn collapsed_first_datagram_uses_the_selecting_view_until_admission() {
                 .set_selector_choice("g", &selected.name, SelectorNetworks::Udp)
                 .unwrap();
             let plan = resolve_group_outbound_plan_for_target(&manager, "g", &context);
-            assert_eq!(plan.targets[0].collapse, collapse);
+            let row = &plan.candidates[0];
+            assert_eq!(row.target.collapse, collapse);
             let evidence = UdpTrafficEvidence::capture_route(
                 &manager,
                 &generation,
-                &plan.targets[0],
-                &plan.selection_chains[0],
-                &plan.final_owners[0],
+                &row.target,
+                &row.selection_chain,
+                &row.final_owners,
                 plan.route_revision,
                 plan.health_family,
             )
@@ -207,7 +210,12 @@ async fn collapsed_first_datagram_uses_the_selecting_view_until_admission() {
                     attachment,
                     target,
                     None,
-                    Arc::new(fixture.pool.create_reply_socket(target).unwrap()),
+                    Arc::new(
+                        fixture
+                            .pool
+                            .create_reply_socket(honk_datapath::ScopeId::HOST, target, None)
+                            .unwrap(),
+                    ),
                     fixture
                         .stats
                         .outbound_tracker(&exit.name, crate::stats::OutboundKind::Node),

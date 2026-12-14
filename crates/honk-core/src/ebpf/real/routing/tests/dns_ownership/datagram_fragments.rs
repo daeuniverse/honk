@@ -251,7 +251,7 @@ fn an_expired_fragment_record_does_not_affect_a_reused_datagram_id() {
     isolated(|| {
         // A fresh VM may have less uptime than the record TTL. Wait once for a
         // genuine old monotonic timestamp, rather than wrapping the backdated age.
-        let wait_ns = (FRAGMENT_TTL_NS + 2_000_000_000).saturating_sub(monotonic_ns());
+        let wait_ns = (FRAGMENT_TTL_NS + 2_000_000_000).saturating_sub(super::now_ns());
         if wait_ns != 0 {
             std::thread::sleep(std::time::Duration::from_nanos(wait_ns));
         }
@@ -273,17 +273,8 @@ fn an_expired_fragment_record_does_not_affect_a_reused_datagram_id() {
         let keys: Vec<_> = map.keys().map(Result::unwrap).collect();
         assert_eq!(keys.len(), 1);
         let mut aged = map.get(&keys[0], 0).unwrap();
-        aged.ktime_ns = monotonic_ns() - FRAGMENT_TTL_NS - 1_000_000_000;
+        aged.ktime_ns = super::now_ns() - FRAGMENT_TTL_NS - 1_000_000_000;
         map.insert(&keys[0], &aged, 0).unwrap();
         assert_eq!(verdict(&backend, "lan_ingress_l2", &later), TC_ACT_OK);
     });
-}
-
-fn monotonic_ns() -> u64 {
-    let mut time: libc::timespec = unsafe { mem::zeroed() };
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) },
-        0
-    );
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }

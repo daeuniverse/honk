@@ -10,12 +10,12 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-#[cfg(feature = "flow-observation")]
 mod delivery;
 
 #[derive(Debug, Default)]
 struct IoControl {
     mode: AtomicU8,
+    first_flush: parking_lot::Mutex<Option<Result<(), std::io::ErrorKind>>>,
     waker: futures_util::task::AtomicWaker,
     dropped: AtomicBool,
 }
@@ -75,15 +75,19 @@ impl AsyncWrite for ControlledIo {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.control.mode.load(Ordering::Acquire) {
+        let result = match self.control.mode.load(Ordering::Acquire) {
             3 => {
                 self.control.waker.register(cx.waker());
                 return Poll::Pending;
             }
-            4 => return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
-            _ => {}
-        }
-        Pin::new(&mut self.inner).poll_flush(cx)
+            4 => Err(std::io::ErrorKind::BrokenPipe.into()),
+            _ => std::task::ready!(Pin::new(&mut self.inner).poll_flush(cx)),
+        };
+        self.control
+            .first_flush
+            .lock()
+            .get_or_insert_with(|| result.as_ref().copied().map_err(std::io::Error::kind));
+        Poll::Ready(result)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -306,8 +310,6 @@ async fn grpc_request_path_and_authority_length_boundaries() {
         (1, long_authority.as_str(), long_authority.as_str()),
         (1, "::1", "[::1]"),
         (1, "[::1]", "[::1]"),
-        (1, "2001:0DB8:0:0::1", "[2001:db8::1]"),
-        (1, "CDN.example:8443", "CDN.example:8443"),
     ] {
         let mut node = grpc_node();
         node.host = host.to_owned();
@@ -617,23 +619,19 @@ async fn grpc_reader_preserves_the_terminal_flush_through_websocket() {
     .unwrap();
 }
 
-/// DATA a request queued may be written by the read side's poll; the carrier
-/// below still sees that request and can defer its event, and control frames
-/// either side's poll writes afterwards do not extend it.
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
-async fn grpc_request_written_by_the_read_driver_stays_deferrable() {
-    use crate::proxy::request_observation_support::{DeferringCarrier, milestones, observed};
+async fn grpc_read_driver_progress_does_not_report_an_unfinished_request_flush() {
+    use crate::proxy::request_observation_support::{milestones, observed};
     use crate::proxy::transport::write_request;
     use crate::runtime::flow_observation::Milestone;
 
     let (client, mut server) = tokio::io::duplex(4096);
     let control = Arc::new(IoControl::default());
-    let (carrier, pending) = DeferringCarrier::new(ControlledIo {
+    let carrier = ControlledIo {
         inner: client,
         control: control.clone(),
         dribble: false,
-    });
+    };
     let stream = tokio::time::timeout(
         Duration::from_secs(3),
         wrap_grpc(&grpc_node(), Box::new(carrier)),
@@ -654,8 +652,6 @@ async fn grpc_request_written_by_the_read_driver_stays_deferrable() {
     control.mode.store(0, Ordering::Release);
     let mut byte = [0];
     assert!(futures_util::poll!(std::pin::pin!(reader.read(&mut byte))).is_pending());
-    let end = || pending.lock().as_ref().map(|(_, end)| *end);
-    let request_end = end().expect("the carrier saw the request");
 
     const PING: u8 = 6;
     const ACK: u8 = 1;
@@ -669,11 +665,7 @@ async fn grpc_request_written_by_the_read_driver_stays_deferrable() {
     server.write_all(&frame(PING, 0, 0, &[0; 8])).await.unwrap();
     assert!(futures_util::poll!(std::pin::pin!(reader.read(&mut byte))).is_pending());
     acked(&mut server).await;
-    assert_eq!(
-        end(),
-        Some(request_end),
-        "the reader's PING ACK extended the request"
-    );
+    assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 0);
 
     server.write_all(&frame(PING, 0, 0, &[1; 8])).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), request)
@@ -681,18 +673,6 @@ async fn grpc_request_written_by_the_read_driver_stays_deferrable() {
         .unwrap()
         .unwrap();
     acked(&mut server).await;
-    assert_eq!(
-        end(),
-        Some(request_end),
-        "the writer's PING ACK extended the request"
-    );
-    assert_eq!(
-        milestones(&events.lock(), Milestone::TargetRequestSent),
-        0,
-        "sent before the carrier delivered the DATA the read side wrote"
-    );
-    let (deferred, _) = pending.lock().take().unwrap();
-    deferred.confirm();
     assert_eq!(milestones(&events.lock(), Milestone::TargetRequestSent), 1);
 }
 

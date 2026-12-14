@@ -668,7 +668,7 @@ pub(super) fn h3_headers_frame(field_section: &[u8]) -> Vec<u8> {
 /// decode its field section (unknown frame types are skipped per RFC 9114
 /// §7.2.8).
 pub(super) async fn read_h3_response_headers(
-    recv: &mut quinn::RecvStream,
+    recv: &mut crate::quic::QuicRecvStream,
 ) -> io::Result<Vec<(String, String)>> {
     loop {
         let frame_type = read_varint_stream(recv).await?;

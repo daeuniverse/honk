@@ -42,6 +42,7 @@ group {
 | `tolerance` | `50` | URLTest switch threshold in milliseconds; see [`tolerance`](#tolerance). |
 | `idle_timeout` | `null` | Seconds without a selection after which a group pauses member probes; see [`idle_timeout`](#idle_timeout). |
 | `interrupt_connections` | `false` | Closes affected live transports when the selection changes; see [`interrupt_connections`](#interrupt_connections). |
+| `tcp_udp_affinity` | `true` | When eligible, UDP prefers the group’s TCP choice. [`tcp_udp_affinity`](#tcp_udp_affinity) |
 | `icon` | `null` | Group icon served by native group reads; see [`icon`](#icon). |
 | — (`check_interval`, not in dae) | `null` | Per-group interval field in seconds. The current runtime does not consult it and uses the global interval. |
 | — (`id`, not in dae) | random UUID | Internal group identity generated when the field is absent. |
@@ -144,6 +145,14 @@ group {
 }
 ```
 
+### tcp_udp_affinity
+
+URLTest, Fallback and Score prefer the current TCP choice for **new UDP selections**, even if a different UDP member is faster. A TCP-only pin can supply the preference; a UDP pin always wins. Selector and LoadBalance ignore this setting. Nested groups apply their own settings. This does not guarantee the same public IP or migrate existing flows.
+
+The member must support the complete UDP path and pass health checks. URLTest skips a failure-demoted choice and bypasses the cold race on a hit. Score respects open circuits, destination avoidance, retries and slow-flow cooldown. When the preference cannot be used, normal UDP selection continues. Eligible warm-up candidates follow the same preference.
+
+Set `tcp_udp_affinity: false` inside a group for the previous behavior: separate Fallback and Score winners, and URLTest mirroring TCP only without UDP ranking evidence. The default is `true`. Use the same strict boolean spellings as `interrupt_connections`.
+
 ### icon
 
 Group icon served by native group reads.
@@ -168,10 +177,10 @@ group {
 | Canonical name | Accepted dae spellings | Behavior |
 | -------------- | ---------------------- | -------- |
 | `selector` | `selector`, `select`, `fixed`, `fixed(0)` | For TCP and UDP independently, the group uses that network's runtime choice, then `default`, then the first existing member before health filtering. Health never replaces a valid choice with a sibling. The choice may be a direct node or nested group. |
-| `urltest` | `urltest`, `min_moving_avg`, `min_avg10`, `min_last_delay` | Selects the alive member with the lowest halving moving average `(prev + sample) / 2`; members with recent unrecovered failures rank after all others. `tolerance` limits switching. TCP and UDP selections are independent. |
+| `urltest` | `urltest`, `min_moving_avg`, `min_avg10`, `min_last_delay` | Selects the alive member with the lowest halving moving average `(prev + sample) / 2`; members with recent unrecovered failures rank after all others. `tolerance` limits switching. When eligible, UDP prefers the group’s TCP choice. |
 | `loadbalance` | `loadbalance`, `roundrobin`, `round_robin`, `balance` | Round-robins over alive members, with independent counters per group and TCP/UDP network. Consecutive connections to one destination leave through different nodes, and TCP and UDP rotate separately. A service that ties a session to the client address loses the session: sign-ins end, and Cloudflare clearances are challenged again. Use `urltest` or `score` when sessions must persist. |
-| `fallback` | `fallback` | Pins the first alive member in member order independently for TCP and UDP; recovery of an earlier member does not immediately fail back. |
-| `score` | `score` | Always compiled; chooses one alive member using observed reliability, fresh target quality and bounded validation. TCP/UDP and target IPv4/IPv6 evidence remain separate. |
+| `fallback` | `fallback` | Keeps the first alive member until it fails or UDP follows a different eligible TCP choice. |
+| `score` | `score` | Selects one eligible hot-pool leaf per network; repeated target failures can steer a request away from the incumbent. |
 
 Policy matching is ASCII case-insensitive. Before matching, the parser removes any parenthesized suffix, so it accepts `fixed(0)`. honk maps an unrecognized policy to `selector` and emits a diagnostic naming the group. Legacy `honk` is invalid; use `score`.
 
@@ -194,7 +203,7 @@ group {
 }
 ```
 
-TCP ranks by TCP probe latency, or by the group's `check_url` probes when set. UDP ranks by data UDP probe latency, then DNS UDP; a member without UDP measurements ranks last instead of borrowing its TCP latency. `check_url` does not affect UDP. Until any member has a UDP measurement, UDP reuses the group's TCP choice.
+TCP ranks by TCP probe latency, or by the group's `check_url` probes when set. Without an affinity hit, UDP ranks by data UDP probe latency, then DNS UDP; a member without UDP measurements ranks last instead of borrowing its TCP latency. `check_url` does not supply UDP measurements.
 
 Only missing or no-longer-member choices fall through to `default` or the first declared member. An existing chosen member without an eligible leaf does not fall back to a sibling, on either TCP or UDP: the only continuations are an explicit `final` or the same-leaf TCP last-resort rule below. A chosen nested group still applies its own policy, so URLTest may select another leaf inside that group.
 
@@ -209,66 +218,23 @@ If a group has exactly one unique leaf, no `final`, and that leaf is excluded by
 
 Every configured Selector TCP proxy leaf stays warm. After resolving its TCP choice, honk retains a reusable multiplexed session, a QUIC client, or one bare server TCP connection according to the leaf protocol. `direct` and `block` need no warm resource. The separate UDP warm set follows UDP selection.
 
-Native `PUT /api/v1/groups/{groupId}/selection` accepts a direct `member_id` and a required `network: "tcp"|"udp"|"both"`. A both-network change validates and publishes in one step, and a TCP write does not change UDP. A Clash selection writes both networks and displays TCP. Both writers share the `control/reload` owner, per-network persistence and warm-up callbacks. Per-network choices survive reload and persistence, and interruption is acknowledged only after the actual closes. On an automatic group, the same write pins the member until DELETE selection or the next configuration activation clears it.
+Native `PUT /api/v1/groups/{groupId}/selection` accepts a direct `member_id` and a required `network: "tcp"|"udp"|"both"`. A both-network change validates and publishes in one step, and a TCP write leaves UDP pins intact but may steer automatic UDP selection. A Clash selection writes both networks and displays TCP. Both writers share the `control/reload` owner, per-network persistence and warm-up callbacks. Per-network choices survive reload and persistence, and interruption is acknowledged only after the actual closes. On an automatic group, the same write pins the member until DELETE selection or the next configuration activation clears it.
 
-Restricted native Group PATCH edits parser-owned source spans, but only when the group's accepted source is writable. It supports policy, default member, final, tolerance, idle timeout, interruption and check URL; it does not support icon, name or filters. Other source bytes are unchanged. It uses the quoted accepted group/config revision, checked independently of source disk hashes; a request must carry a strong `If-Match` for the group ETag. Full validation, durable write and reload still apply, and a write is not activation success. If activation is rejected after the write, the disk contents are not rolled back. See the [group API contract](./api.md#nodes-and-groups).
+Restricted native Group PATCH edits parser-owned source spans, but only when the group's accepted source is writable. It supports policy, name (cross-source rename), static direct membership (`member_ids`), default member, final, exit, tolerance, idle timeout, interruption, `tcp_udp_affinity` and check URL; it does not support icon or dynamic filters. Other source bytes are unchanged. It uses the quoted accepted group/config revision, checked independently of source disk hashes; a request must carry a strong `If-Match` for the group ETag. Full validation, durable write and reload still apply, and a write is not activation success. If activation is rejected after the write, the disk contents are not rolled back. See the [group API contract](./api.md#nodes-and-groups).
 
 ### URLTest cold start
 
-Before any member has a latency measurement, a connection routed to a URLTest group races members and keeps the first that connects. TCP starts at most three members, 200 ms apart. UDP starts members at 0, 30, 80 and 160 ms, then every further 80 ms, with at most three attempts at once, and sends no application data until one wins. A cold URLTest group nested in another group contributes one member and does not race.
+If URLTest has neither an affinity hit nor a measured latency, a connection races members and keeps the first that connects. TCP starts at most three members, 200 ms apart. UDP starts members at 0, 30, 80 and 160 ms, then every further 80 ms, with at most three attempts at once, and sends no application data until one wins. A cold URLTest group nested in another group contributes one member and does not race.
 
 ### Score policy
 
-`policy: score` explicitly enables Score. Score is always compiled and has no runtime tuning fields. An omitted policy remains `selector`. Reliability protects admission, but extra historical successes alone do not exclude a less-sampled, validated faster node.
+Set `policy: score` to use Score v2. It needs no feature flag or tuning fields; omitting the policy still selects `selector`. TCP and UDP keep separate state. Live traffic can move the winner before a circuit opens. A repeated failure for one destination can steer that destination elsewhere without declaring the leaf dead.
 
-Score chooses one authoritative leaf after ordinary health filtering. Proxy-health family is independent of business-target family. First-choice utility and its `WeightedMean` performance heuristic stay unchanged. Once a candidate has enough observations, comparison uses its actual failure risk rather than the most-sampled node's lower bound. Sparse evidence gets bounded trials. Configured probe quality supplies a baseline that fresh, trustworthy target evidence can override. Equal values fall back to declaration order and stable identity. Healthy-incumbent promotion uses separate bounded comparison evidence, not the heuristic alone.
+A small share of new TCP relay connections may use a different direct member for comparison. UDP never runs these comparisons. Even with `tcp_udp_affinity: true`, TCP and UDP may temporarily use different exit addresses. This is not a fixed percentage or a guarantee of session affinity.
 
-Optional trials use a budget for each retained `(group, TCP/UDP, target family)` scope:
+Regular waves compare probe RTTs. With `idle_timeout: 0`, TCP compares fresh dial RTTs instead. Promotions have a short canary period; a hard failure can restore the previous eligible winner. A pin overrides automatic choice without manufacturing switch evidence. See the [lifecycle](../design/groups.md#score-scoring-and-lifecycle) for thresholds, recovery and pool limits.
 
-- Initial allowance: the scope freezes member count `n` and cold allowance `B`. `B` covers all members up to four; otherwise it is `ceil(sqrt(n)) + 1`.
-- Earned credit: each original business start (counted in `N`) adds `1/q`, normally with `q = 16`. It uses `q = 8` only while two conditions hold. The group's recent original business on that network (five-minute half-life) must imply at least two flows per second, and the scope must have at least three recent optional-trial outcomes with at least 80% success (ten-minute half-life; decayed weight above 2.5). Evidence needs a fixed number of trials, so busy groups whose trials pay off fund it sooner. Quiet groups keep the smaller share. Target refusals do not count as trial outcomes, and reload clears these outcomes.
-- Low-yield pause: two or more recent failures pause optional trials until those failures decay. The pause applies while the ordinary selection is observed usable and every scope behind a read has recent outcomes under 20% success. With one recent failure, trials proceed one at a time. Each candidate refused by a paused scope counts in `budgetBlocked` and reads as a `budget` wait, just like exhausted credit. A member with a trial already in flight still reads `inFlight`. Without a usable selection, exploration continues so Score can escape. Recovery continuations are unaffected.
-- Budget ceiling: spent trials `V` plus unbegun reservations `R` never exceed `B` plus the whole earned credit. Unspent earned credit is capped at eight.
-- Counting: `N` includes chosen trials, but retries, clones and repeated nested attribution cannot multiply it. The root count deduplicates nested groups. Time, reads, new targets and evidence expiry grant no credit. Retained scopes preserve currency through reload and membership changes.
-- Spending and refunds: node-specific work spends credit before DNS/admission waits, separately from the physical/logical reporter start. Releasing the last reference before work begins refunds a reservation; cancellation after work begins does not. Recovery retries are separate, budget-neutral work.
-- In-flight limit: each member has at most one unanswered trial for its open question on a target. Except for recovery, a member is dispatched only while its completions plus unfinished work stay below the selection's completions.
-- Failure handling: trials do not become ordinary incumbents. Real failures retain exponential backoff and three-failure normal exclusion; recovery remains possible after backoff expires.
-
-Business reliability keeps its 30-minute half-life. Heuristic performance confidence ages on its own and expires after 120 seconds, whatever the sample count. Setup and first response publish immediately. Accepted transfer progress uses nonoverlapping 1–10 second windows, with at least 64 KiB in the measured direction, bidirectional flow progress and a response. Windows never multiply terminal outcomes. Goodput depends on the workload, not on link capacity, and silence is not congestion. Mature switching protection stays at `0.005` after eight effective completions, using the maximum separately decayed support across applicable layers. Ineligible incumbents and unresolved business failures bypass holding. Recovered historical failure mass alone does not.
-
-Only a real switch to another leaf takes priority over optional validation. A failed incumbent that stays selected does not block a funded, actionable challenger trial, and the trial does not clear the failure or its backoff.
-
-Promotion compares every eligible challenger in the shared serving pool against one fixed incumbent. Pool capacity k follows demand, with a √n ceiling for larger groups. Every ordinary or trial selection is in-pool, and no extra winner slot exists (see [conditional verification](../design/groups.md#conditional-verification)).
-
-The comparison uses paired exact targets: at most eight common targets, canonically selected and response-qualified, or the same current configured-probe cohort. Common-target qualification runs before the cap and never selects by measured value. Skipped unqualified or capped matched targets leave only a partial comparison, and that member's response gap stays pending. Directional metrics intersect over the same selected response cohort.
-
-Business proof uses four shared 15-second blocks, expiring at block start plus 60 seconds. Configured probes use four blocks of `max(15s, 2I)` for their actual interval `I`, with expiry capped by the weaker side's latest support plus `max(60s, 2I)`. Each metric still needs four distinct reporters per side, and a changed cadence cannot inherit earlier probe support.
-
-Directional gain requires at least 10% improvement, no more than 10% regression in another known direction, response no more than 10% slower, and equal or better qualified terminal reliability. Unknown directions stay unknown. Opposing changes are reported as a tradeoff instead of being hidden by a best-direction score. Paired response and qualified reliability gains still feed the existing hold-margin decision. honk adds no Score tuning field; see [the lifecycle design](../design/groups.md#score-scoring-and-lifecycle).
-
-Readonly pairwise relations are separate from that switching decision. They compare actual response values with symmetric 10% practical equivalence, not completion maturity or a millisecond floor, and they describe response time only. Reliability and directional protections stay with switching. A missing pair response requests budgeted comparable business traffic, not bandwidth testing. See [conditional verification](../design/groups.md#conditional-verification).
-
-Targeted Traffic RX after setup/TX can open budgeted half-open recovery before a flow ends. Four distinct reporters in the exact cell's uninterrupted post-failure cohort clear its hard episode and grant a current 60-second qualification lease. Neither one reply nor another target's recovered aggregate suffices. Historical failures remain in utility and promotion, and no terminal successes are invented. Initial cold qualification still requires four effective useful completions. RX may renew an earned lease, but a reload alone does not grant recovery. Publication is event-driven: at most once per second per reporter, after the first eligible RX. Target-path failures affect only exact-target hard state, while numeric aggregate outcomes remain. Explicit carrier/proxy faults and unknown pre-setup failures remain node-scoped and fence dependent evidence. See [scoped recovery and optional validation](../design/groups.md#score-scoring-and-lifecycle).
-
-Business scores remain scoped by group, transport, target family, normalized target and node identity. honk blends global, family and exact reliability without adding overlapping completions. Target performance overrides its baseline only while fresh and comparable. Probe RTT keeps separate protocol/family and normalized HTTP URI/method identity, and warm-up supplies setup quality only. Nested paths attribute a real outcome once to every traversed Score group.
-
-Transparent TCP/UDP, supported DNS exchanges and UI downloads report actual business attempts. Configured HTTP/UDP/QUIC probes provide fresh quality without adding business successes or clearing traffic streaks. Manual Clash delay measurements keep their Alive/API history, but they do not feed a configured Score baseline or turn arbitrary target failure into real-dial demotion. Actual preparation remains warm-up evidence. Independent Score QUIC handshakes preserve existing DataUdp health recovery without inventing byte volume.
-
-Sustained measured carrier pressure may reopen bounded comparison without adding business failures or directly changing the winner. This is honk-to-proxy advisory evidence, not end-to-end UDP loss or a first-request guarantee. Unsupported paths remain unknown. See [carrier-pressure scope](../design/groups.md#score-scoring-and-lifecycle).
-
-Score state is memory-only and process-local, with one 4,096-entry LRU for exact node-target cells and another 4,096-entry LRU for aggregate cells. Exact-target evidence measures observed transport quality, not whether a service is semantically unlocked. When that coarse cohort is needed, use existing routing or geosite rules to select a dedicated service-specific Score group. A successful in-process reload shares the same state and removes cells for deleted groups or members; a process restart clears it. Score cells and scorer-only domain/IP keys are never logged, persisted, or returned by Clash APIs. Established connection metadata is unaffected.
-
-For Clash compatibility, Score remains automatic but is represented as `type: "url_test"`; `now` is the current aggregate TCP winner, and `PUT /proxies/{name}` is rejected.
-
-The separate comparison store has at most 512 cells and a 1 MiB logical-allocation limit, including owned key and vector capacity. This is not a process RSS limit; allocator overhead and other state sit outside it. Missing or evicted support remains unknown.
-
-After a retryable TCP setup failure, a Score-owned request may try one different permitted leaf, even when ordinary ranking still prefers the failed node. Both attempts share a deadline and existing dial admission. Selector boundaries and actual primary final-edge provenance remain authoritative; honk adds no direct/final route and replays no application payload. A committed reload invalidates probe baselines but retains valid in-flight business evidence, and neutral cells stay within the existing bounded LRUs.
-
-Each authorized applied multi-candidate rank records exactly one reason: `coldExplore`, `periodicExplore`, `incumbentIneligible`, `freshFailureBypass`, `insufficientEvidenceHeld`, `directionalTradeoffHeld`, `incumbentHeld`, `reliabilityWinner` or `performanceWinner`. `ordinarySwitch` counts committed same-scope A→B changes, excluding first choices and trials. `switchFlap` counts the subset that returns to the previous winner within eight ordinary choices. Candidate filtering and backoff counters stay separate. Peek and display/API reads are neutral. Authenticated `/stats.score.groups[]` exposes fixed group/network reason, verification and budget fields, and `/stats.score.cache` describes evidence and comparison storage. Trial outcomes and setup/elapsed costs are observations, not causal extra failure or overhead estimates. See [API reason semantics](./api.md#score-selection-reason-fields); honk exports no scorer-private node or target identities.
-
-Sampling resolves availability, response, ordinary qualification and recovery gaps within the shared budget. Fresh equivalent cohorts stop forced sampling once qualification and recovery gaps also close. Missing transfer waits for real offered load. `scoreVerification` distinguishes provisional forwarding, observed usability, fresh pairwise `challengers` relations, the evidence `question` and `waitReason`. Aggregate reads inspect retained IPv4/IPv6 waits without spending credit. See [API verification](./api.md#score-verification). Relations are retractable empirical observations, not a guarantee of best-arm identification or future network behavior.
-
-Each challenger's pair with the selection is judged on its own shared blocks; there is no joint alignment across challengers. One dispatch order serves optional work: untrained members first, then the most progress toward a member's open question, then the least recently selected member. Trials preserve business currency and in-flight bounds and never replay requests. Readonly `question`, `nextAction` and `waitReason` report the first member of that order without exposing target identities.
+[Native group detail](./api.md#nodes-and-groups) reports the actual switch and rollback history, leaf RTT, failure streak, directional rates and the number of avoided targets. It never lists business destinations. Clash keeps its automatic `url_test` representation and read-only `scoreVerification` projection.
 
 ## Declarations
 
@@ -329,7 +295,7 @@ A group with `exit: E` dials its selected leaf as a route: the leaf, then the ex
 
 ### UDP through an exit
 
-- A multi-hop UDP route follows the [chain requirements](./nodes.md#proxy-chains). Every physical hop, including the entry, must be eligible as a later TCP hop, and the exit must also support tunneled UDP. A route that collapses to one node, for example with `final: direct`, uses that node's ordinary UDP transport, including source sharing where supported. Explicit `block` is an eligible terminal member and opens no carrier, including under an exit.
+- A multi-hop UDP route follows the [chain carrier and exit requirements](./nodes.md#proxy-chains). A one-node collapse keeps native UDP and source sharing. Explicit `block` remains terminal and opens no carrier.
 - UDP selection checks the selected leaf, the framing exit, the TCP health of preceding physical hops, and matching UDP hop and prefix health. A proxy needs no independent direct probe to serve as an exit. Existing health and confirmed routed faults still gate its eligibility. Automatic policies can choose another eligible member. A Selector's unavailable choice can proceed only through a configured `final`.
 - A synthesized multi-hop route opens one UDP transport per flow. Honk checks the selected path at bind. If the path changes before the transport accepts the first datagram, honk cancels that send, including on a one-node collapse. Once the writer has accepted bytes or taken ownership of the datagram, it can finish the same send within its original deadline. UDP warm-up targets reusable node transports.
 - A typed hop failure counts against the operation that failed on the physical proxy, either carrying the stream or framing UDP. A refusal to reach the next hop counts against the ordered prefix through that hop. Fifty independent qualifying `DataUdp` failures in the same scope and health address family make it unavailable. A shared fault counts once per scope. An ambiguous disconnect ends the affected flow. Final-target refusals, local refusals and cancellation are neutral for routed UDP health.

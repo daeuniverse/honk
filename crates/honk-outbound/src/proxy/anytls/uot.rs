@@ -1,3 +1,4 @@
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use async_trait::async_trait;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -6,8 +7,8 @@ use tokio::sync::mpsc;
 
 use super::writer::seal_data_frame;
 use super::*;
-use crate::proxy::uot::AddrFraming;
-use crate::proxy::{MultiTargetTransport, PacketTransport};
+use crate::proxy::uot::{AddrFraming, release_drained_jumbo};
+use crate::proxy::{DatagramSlot, MultiTargetTransport, PacketTransport};
 
 #[cfg(test)]
 use super::{
@@ -33,12 +34,14 @@ pub(crate) struct AnyTlsUotTransport {
     pub(super) session: Arc<AnyTlsSession>,
     pub(super) sid: u32,
     pub(super) receive: tokio::sync::Mutex<UotReceiveState>,
+    pub(super) backlog: AtomicBool,
     /// UoT v2 request, atomically consumed when its first datagram is queued.
     pub(super) setup: tokio::sync::Mutex<Option<bytes::Bytes>>,
     /// The open-time destination: the default for ordinary sends and the only
     /// domain a reply source may project back to.
     pub(super) target: SocketAddr,
     pub(super) target_domain: Option<String>,
+    pub(super) reply_ports: crate::proxy::addr::ReplyPorts,
     /// Stream-slot capacity, held for the transport's life.
     pub(super) _permit: crate::session::SessionPermit<AnyTlsSession>,
 }
@@ -47,6 +50,7 @@ pub(super) struct UotReceiveState {
     rx: mpsc::Receiver<StreamEvent>,
     buffered: bytes::BytesMut,
     credit: Option<tokio::sync::OwnedSemaphorePermit>,
+    deferred: Option<std::io::Error>,
 }
 
 impl UotReceiveState {
@@ -55,23 +59,119 @@ impl UotReceiveState {
             rx,
             buffered: bytes::BytesMut::new(),
             credit: None,
+            deferred: None,
         }
     }
 
     /// Return the pool credit of `bytes` consumed from `buffered`.
-    fn release(&mut self, bytes: usize) {
-        let credit = self
-            .credit
+    fn release(credit: &mut Option<tokio::sync::OwnedSemaphorePermit>, bytes: usize) {
+        let held = credit
             .as_mut()
             .expect("buffered UoT bytes own payload credit");
-        drop(
-            credit
-                .split(bytes)
-                .expect("UoT credit covers consumed frame"),
-        );
-        if credit.num_permits() == 0 {
-            self.credit = None;
+        drop(held.split(bytes).expect("UoT credit covers consumed frame"));
+        if held.num_permits() == 0 {
+            *credit = None;
         }
+    }
+
+    fn append(
+        &mut self,
+        event: Option<StreamEvent>,
+        session: &AnyTlsSession,
+    ) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        let data = match event {
+            Some(StreamEvent::Data(data)) => data,
+            Some(StreamEvent::Fin) => {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "UoT stream closed by server",
+                ));
+            }
+            Some(StreamEvent::Error(error)) => {
+                return Err(Error::new(ErrorKind::ConnectionReset, error));
+            }
+            None => {
+                return Err(session.session_error(ErrorKind::UnexpectedEof, "UoT stream closed"));
+            }
+        };
+        if self.buffered.len().saturating_add(data.len()) > UOT_MAX_BUFFERED_BYTES {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "UoT stream frame exceeds buffer limit",
+            ));
+        }
+        let (data, credit) = data.into_parts();
+        self.buffered.extend_from_slice(&data);
+        if let Some(held) = self.credit.as_mut() {
+            held.merge(credit);
+        } else {
+            self.credit = Some(credit);
+        }
+        Ok(())
+    }
+
+    async fn first(
+        &mut self,
+        owner: &AnyTlsUotTransport,
+        buf: &mut [u8],
+    ) -> std::io::Result<(usize, SocketAddr)> {
+        if let Some(error) = self.deferred.take() {
+            return Err(error);
+        }
+        loop {
+            if let Some(frame) = AddrFraming::UOT_V1.take_frame(
+                &mut self.buffered,
+                buf,
+                owner.target,
+                owner.reply_ports.bind(owner.target_domain.as_deref()),
+            )? {
+                Self::release(&mut self.credit, frame.wire_len);
+                if let Some(packet) = frame.packet {
+                    return Ok(packet);
+                }
+            } else {
+                let event = self.rx.recv().await;
+                self.append(event, &owner.session)?;
+            }
+        }
+    }
+
+    fn tail(&mut self, owner: &AnyTlsUotTransport, slots: &mut [DatagramSlot]) -> usize {
+        let mut filled = 0;
+        while !AddrFraming::UOT_V1
+            .drain_tail(
+                &mut self.buffered,
+                slots,
+                &mut filled,
+                owner.target,
+                owner.reply_ports.bind(owner.target_domain.as_deref()),
+                |bytes| {
+                    Self::release(&mut self.credit, bytes);
+                    Ok(())
+                },
+            )
+            .expect("refunding UoT payload credit is infallible")
+        {
+            let event = match self.rx.try_recv() {
+                Ok(event) => Some(event),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => None,
+            };
+            if let Err(error) = self.append(event, &owner.session) {
+                self.deferred = Some(error);
+                break;
+            }
+        }
+        filled
+    }
+
+    fn publish_backlog(&mut self, backlog: &AtomicBool) {
+        release_drained_jumbo(&mut self.buffered);
+        backlog.store(
+            !self.buffered.is_empty() || !self.rx.is_empty(),
+            Ordering::Release,
+        );
     }
 }
 
@@ -84,9 +184,8 @@ const UOT_MAX_BUFFERED_BYTES: usize =
 // UoT packet makes the reference server close the logical stream.
 const UOT_MAX_PACKET_SIZE: usize = 16 * 1024;
 
-/// Per-stream UoT demux queue depth. At ~1.2KB per datagram, 4096 entries
-/// absorb a ~40ms burst at 100k pps while the reply handler drains. A full
-/// queue retires only this sid; arbitrary chunks cannot be dropped safely.
+/// Each sid queues up to 4096 AnyTLS PSH frames, subject to the pool's shared 12 MiB UoT byte budget.
+/// A full queue retires only that sid: dropping an arbitrary chunk would corrupt the byte stream.
 pub(super) const UOT_DRAIN_QUEUE_CAP: usize = 4096;
 
 impl Drop for AnyTlsUotTransport {
@@ -197,8 +296,14 @@ fn admit(admitted: Option<&AtomicBool>) {
     }
 }
 
-#[async_trait]
 impl PacketTransport for AnyTlsUotTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+    fn max_payload_size(&self) -> u16 {
+        UOT_MAX_PACKET_SIZE as u16
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }
@@ -209,94 +314,44 @@ impl PacketTransport for AnyTlsUotTransport {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_inner(
-            self.target,
-            self.target_domain.as_deref(),
-            data,
-            false,
-            None,
-        )
-        .await
-    }
-
-    async fn send_packet_confirmed(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_inner(self.target, self.target_domain.as_deref(), data, true, None)
-            .await
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let mut receive = self.receive.lock().await;
-        loop {
-            if let Some(frame) = AddrFraming::UOT_V1.take_frame(
-                &mut receive.buffered,
-                buf,
-                self.target,
-                self.target_domain.as_deref(),
-            )? {
-                receive.release(frame.wire_len);
-                if let Some(packet) = frame.packet {
-                    return Ok(packet);
-                }
-                continue;
-            }
-
-            let event = receive.rx.recv().await.ok_or_else(|| {
-                self.session
-                    .session_error(std::io::ErrorKind::UnexpectedEof, "UoT stream closed")
-            })?;
-            match event {
-                StreamEvent::Data(data) => {
-                    if receive.buffered.len().saturating_add(data.len()) > UOT_MAX_BUFFERED_BYTES {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "UoT stream frame exceeds buffer limit",
-                        ));
-                    }
-                    let (data, credit) = data.into_parts();
-                    receive.buffered.extend_from_slice(&data);
-                    if let Some(held) = receive.credit.as_mut() {
-                        held.merge(credit);
-                    } else {
-                        receive.credit = Some(credit);
-                    }
-                }
-                StreamEvent::Fin => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "UoT stream closed by server",
-                    ));
-                }
-                StreamEvent::Error(error) => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionReset,
-                        error,
-                    ));
-                }
-            }
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
         }
+        let (target, domain) = send.target(self.target, self.target_domain.as_deref());
+        let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
+        SendUdpFuture::stateful(self.send_inner(
+            target,
+            domain,
+            send.data,
+            send.confirmed,
+            send.admitted,
+        ))
+    }
+
+    fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        RecvUdpFuture::new(async move {
+            let (first, rest) = slots.split()?;
+            let mut receive = self.receive.lock().await;
+            let result = receive
+                .first(self, first)
+                .await
+                .map(|(len, peer)| (1 + receive.tail(self, rest), (len, peer)));
+            receive.publish_backlog(&self.backlog);
+            let (count, packet) = result?;
+            slots.filled(packet);
+            Ok((count, Some(packet)))
+        })
+    }
+
+    fn receive_backlog(&self) -> bool {
+        self.backlog.load(Ordering::Acquire)
     }
 }
 
-#[async_trait]
 impl MultiTargetTransport for AnyTlsUotTransport {
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        let domain = crate::proxy::addr::dialed_name(self.target_domain.as_deref(), domain);
-        self.send_inner(target, domain, data, confirmed, admitted)
-            .await?;
-        // The stream's own observation belongs to whoever opened it; each
-        // flow sharing the stream reports its own first flush in its context.
-        if confirmed && let Some(observer) = crate::runtime::flow_observation::current() {
-            observer.milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);
-        }
-        Ok(())
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
     }
 }
 
@@ -366,45 +421,16 @@ impl AnyTlsHandler {
         connect_timeout: Duration,
     ) -> anyhow::Result<Arc<AnyTlsUotTransport>> {
         let pool = runtime.anytls_pool()?;
-        let node = Arc::clone(&runtime.node);
-        if !crate::descriptor::network_allows_udp(&node) {
-            anyhow::bail!("node '{}' does not allow UDP", node.name);
+        if !crate::descriptor::network_allows_udp(&runtime.node) {
+            anyhow::bail!("node '{}' does not allow UDP", runtime.node.name);
         }
 
         if !runtime.is_ephemeral() {
-            Self::ensure_janitor(&node, &pool, Some(Arc::clone(&runtime)));
+            Self::ensure_janitor(&runtime.node, &pool, Some(Arc::clone(&runtime)));
         }
-        let dial_node = Arc::clone(&node);
-        let dial_runtime = Arc::clone(&runtime);
-        let dial_addr = format!("{}:{}", node.host(), node.port);
-        let padding_state = pool.padding_state();
-        let inbound_payload_budget = pool.inbound_payload_budget();
         pool.open_with(
-            move || {
-                let node = Arc::clone(&dial_node);
-                let runtime = Arc::clone(&dial_runtime);
-                let addr = dial_addr.clone();
-                let padding_state = Arc::clone(&padding_state);
-                let inbound_payload_budget = Arc::clone(&inbound_payload_budget);
-                async move {
-                    let tls_connector = runtime.anytls_tls_connector()?;
-                    runtime
-                        .transport_quality()
-                        .scope(dial_session(
-                            &node,
-                            &addr,
-                            connect_timeout,
-                            Some(tls_connector),
-                            padding_state,
-                            inbound_payload_budget,
-                        ))
-                        .await
-                }
-            },
-            move |session, permit| {
-                let domain = target_domain.map(str::to_string);
-                async move { session.open_packet(permit, target, domain.as_deref()).await }
-            },
+            move || dial_runtime_session(runtime, connect_timeout),
+            move |session, permit| session.open_packet(permit, target, target_domain),
         )
         .await
     }
@@ -417,11 +443,6 @@ impl AnyTlsHandler {
     ) -> anyhow::Result<PreparedUdpTransport<AnyTlsUotTransport>> {
         let pool = runtime.anytls_pool()?;
         let node = Arc::clone(&runtime.node);
-        let dial_node = Arc::clone(&node);
-        let dial_runtime = Arc::clone(&runtime);
-        let dial_addr = format!("{}:{}", node.host(), node.port);
-        let padding_state = pool.padding_state();
-        let inbound_payload_budget = pool.inbound_payload_budget();
         runtime
             .scope_tasks(Self::dial_udp_transport_speculative_for_pool_with(
                 node.as_ref(),
@@ -429,57 +450,9 @@ impl AnyTlsHandler {
                 target,
                 target_domain,
                 Some(Arc::clone(&runtime)),
-                move || async move {
-                    let tls_connector = dial_runtime.anytls_tls_connector()?;
-                    let padding_state = Arc::clone(&padding_state);
-                    let inbound_payload_budget = Arc::clone(&inbound_payload_budget);
-                    dial_runtime
-                        .transport_quality()
-                        .scope(dial_session(
-                            dial_node.as_ref(),
-                            &dial_addr,
-                            connect_timeout,
-                            Some(tls_connector),
-                            padding_state,
-                            inbound_payload_budget,
-                        ))
-                        .await
-                },
+                || dial_runtime_session(runtime.clone(), connect_timeout),
             ))
             .await
-    }
-
-    /// One UoT stream for every destination of a client source, on the
-    /// node's own pool: ordinary checkout, or the provisional reservation
-    /// that publishes only at commit. A dropped preparation unregisters its
-    /// stream.
-    pub(crate) async fn prepare_udp_source(
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-        speculative: bool,
-    ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
-        // The open-time flow observation would credit every later flow's
-        // first flush to the opener; confirmed sends report in their own
-        // context instead.
-        let source = |transport: Arc<AnyTlsUotTransport>| -> Arc<dyn MultiTargetTransport> {
-            transport.session.end_observation(transport.sid);
-            transport
-        };
-        if speculative {
-            let prepared = Self::dial_udp_transport_speculative_typed(
-                runtime,
-                target,
-                target_domain,
-                connect_timeout,
-            )
-            .await?;
-            return Ok(erase_prepared(prepared, source));
-        }
-        let transport =
-            Self::dial_udp_transport_typed(runtime, target, target_domain, connect_timeout).await?;
-        Ok(PreparedUdpTransport::ready(source(transport)))
     }
 }
 
@@ -501,8 +474,29 @@ impl SharedSourceOutbound for AnyTlsHandler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
         speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
-        Self::prepare_udp_source(runtime, target, target_domain, connect_timeout, speculative).await
+        let open = async {
+            if speculative {
+                let prepared = Self::dial_udp_transport_speculative_typed(
+                    runtime,
+                    target,
+                    target_domain,
+                    connect_timeout,
+                )
+                .await?;
+                return Ok(erase_prepared(prepared, |transport| {
+                    transport as Arc<dyn MultiTargetTransport>
+                }));
+            }
+            let transport =
+                Self::dial_udp_transport_typed(runtime, target, target_domain, connect_timeout)
+                    .await?;
+            Ok(PreparedUdpTransport::ready(
+                transport as Arc<dyn MultiTargetTransport>,
+            ))
+        };
+        crate::runtime::flow_observation::without_target_milestones(std::pin::pin!(open)).await
     }
 }
 
@@ -551,5 +545,165 @@ impl PacketOutbound for AnyTlsHandler {
         Ok(erase_prepared(prepared, |transport| {
             transport as Arc<dyn PacketTransport>
         }))
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    async fn association(limit: usize) -> (Arc<AnyTlsUotTransport>, tokio::io::DuplexStream) {
+        let (client, server) = tokio::io::duplex(1 << 17);
+        let (read, write) = tokio::io::split(client);
+        let session = AnyTlsSession::establish(
+            "batch",
+            Box::new(read),
+            Box::new(write),
+            &[],
+            bytes::Bytes::from_static(b"v=2"),
+            Arc::new(PaddingState::default()),
+            InboundPayloadBudget::new(limit),
+        )
+        .await
+        .unwrap();
+        let udp = Arc::clone(&session)
+            .open_packet(
+                session.try_reserve().unwrap(),
+                "192.0.2.1:53".parse().unwrap(),
+                None,
+            )
+            .await
+            .unwrap_or_else(|_| panic!("UDP open"));
+        (udp, server)
+    }
+
+    #[tokio::test]
+    async fn queued_frames_return_prefix_credit_and_deferred_terminal() {
+        use std::io::ErrorKind;
+        for (terminal, body, error) in [
+            (CMD_FIN, &b""[..], ErrorKind::UnexpectedEof),
+            (CMD_SYNACK, &b"refused"[..], ErrorKind::ConnectionReset),
+        ] {
+            let frame = |i| [0, 192, 0, 2, 1, 0, 53, 0, 1, i];
+            let dropped = [2, 1, b'x', 0, 53, 0, 1, 9];
+            let limit = 3 * frame(0).len() + dropped.len();
+            let (udp, mut server) = association(limit).await;
+            write_frame(&mut server, CMD_PSH, udp.sid, &frame(1))
+                .await
+                .unwrap();
+            write_frame(
+                &mut server,
+                CMD_PSH,
+                udp.sid,
+                &[dropped.as_slice(), &frame(2), &frame(3)].concat(),
+            )
+            .await
+            .unwrap();
+            write_frame(&mut server, terminal, udp.sid, body)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while udp.receive.lock().await.rx.len() < 3 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let budget = &udp.session.inbound_payload_budget;
+            assert!(budget.try_acquire(1).is_err());
+            let mut slots: [_; 4] = std::array::from_fn(|_| DatagramSlot::new(1));
+            assert_eq!(udp.recv_packets(&mut slots[..1]).await.unwrap(), 1);
+            assert!(udp.receive_backlog(), "another PSH is queued");
+            assert!(budget.try_acquire(frame(1).len()).is_ok());
+            assert!(budget.try_acquire(frame(1).len() + 1).is_err());
+            assert_eq!(
+                udp.recv_packets(&mut slots[1..]).await.unwrap(),
+                2,
+                "queued datagrams precede FIN/error"
+            );
+            for (slot, byte) in slots.iter_mut().zip(1..=3) {
+                assert_eq!(slot.take_packet().unwrap(), Some((&[byte][..], udp.target)));
+            }
+            assert!(!udp.receive_backlog());
+            assert!(
+                budget.try_acquire(limit).is_ok(),
+                "including unprojectable frame credit"
+            );
+            let received = udp.recv_packet(&mut [0]).await.unwrap_err();
+            assert_eq!(received.kind(), error);
+            if terminal == CMD_SYNACK {
+                assert!(crate::group::ScoreOutcome::from_io_error(&received).is_node_failure());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn saturation_warns_and_keeps_sibling_tcp_readable() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let sink = log.clone();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || sink.clone())
+                .finish(),
+        );
+        for (limit, reason, count) in [
+            (1, "budget_exhausted", 2),
+            (
+                UOT_DRAIN_QUEUE_CAP + 1,
+                "queue_full",
+                UOT_DRAIN_QUEUE_CAP + 1,
+            ),
+        ] {
+            let (udp, mut server) = association(limit).await;
+            let session = &udp.session;
+            let mut tcp = Arc::clone(session)
+                .open_stream(session.try_reserve().unwrap(), udp.target, None)
+                .await
+                .unwrap_or_else(|_| panic!("TCP open"));
+            for _ in 0..count {
+                write_frame(&mut server, CMD_PSH, udp.sid, b"x")
+                    .await
+                    .unwrap();
+            }
+            write_frame(&mut server, CMD_PSH, tcp.sid, b"t")
+                .await
+                .unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), tcp.read_u8())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                b't'
+            );
+            assert!(!session.streams.lock().unwrap().contains_key(&udp.sid));
+            let bytes = std::mem::take(&mut *log.0.lock().unwrap());
+            let text = String::from_utf8(bytes).unwrap();
+            let line = text
+                .lines()
+                .find(|line| line.contains(reason))
+                .expect("saturated sid must warn");
+            for field in [
+                "WARN".into(),
+                format!("session_seq={}", session.seq),
+                format!("sid={}", udp.sid),
+                "payload_len=1".into(),
+            ] {
+                assert!(line.contains(&field), "{line}");
+            }
+        }
     }
 }

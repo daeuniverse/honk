@@ -1,5 +1,4 @@
-//! Closed flow vocabularies; shared by the recorder and its inert twin so
-//! engine call sites name the same types in every build.
+//! Closed flow vocabularies shared by the recorder and its producers.
 
 use honk_outbound::wire_enum;
 
@@ -24,17 +23,6 @@ wire_enum! {
 }
 
 impl ConnectionState {
-    pub(crate) const ALL: [Self; 8] = [
-        Self::Observed,
-        Self::Routing,
-        Self::Dialing,
-        Self::Active,
-        Self::Closed,
-        Self::Blocked,
-        Self::Failed,
-        Self::Unknown,
-    ];
-
     pub(crate) const fn is_terminal(self) -> bool {
         matches!(self, Self::Closed | Self::Blocked | Self::Failed)
     }
@@ -109,3 +97,18 @@ impl From<RoutingSource> for RuleSource {
         }
     }
 }
+
+macro_rules! serialize_vocab {
+    ($($ty:ty),+) => { $(impl serde::Serialize for $ty {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { s.serialize_str(self.as_str()) }
+    })+ };
+}
+serialize_vocab!(
+    Network,
+    ConnectionState,
+    ConnectionMilestone,
+    Plane,
+    DomainSource,
+    RoutingSource,
+    RuleSource
+);

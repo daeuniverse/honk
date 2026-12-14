@@ -12,6 +12,7 @@ struct Location {
     source: SourceRef,
     line: Option<usize>,
     span: Option<std::ops::Range<usize>>,
+    span_end: Option<(usize, usize)>,
     byte_column: Option<usize>,
 }
 
@@ -21,6 +22,7 @@ fn locate_entry(location: &Location, entry: Option<usize>, diagnostic: &mut Deta
     diagnostic.source = location.source.clone();
     diagnostic.line = location.line;
     diagnostic.span = location.span.clone();
+    diagnostic.span_end = location.span_end;
     diagnostic.byte_column = location.byte_column;
     diagnostic.entry_index = entry;
     if let Some(SettingSegment::Field(root)) = diagnostic.setting.0.first_mut()
@@ -72,6 +74,7 @@ impl<'a> ParserDiagnostics<'a> {
                 source,
                 line: None,
                 span: None,
+                span_end: None,
                 byte_column: None,
             },
             fields: HashMap::new(),
@@ -125,6 +128,7 @@ impl<'a> ParserDiagnostics<'a> {
             source,
             line: None,
             span: None,
+            span_end: None,
             byte_column: None,
         };
         self.fields.clear();
@@ -136,6 +140,7 @@ impl<'a> ParserDiagnostics<'a> {
             source: text.source.reference(),
             line: Some(line),
             span: Some(text.span.start..text.span.end),
+            span_end: Some(text.source.location(text.span.end)),
             byte_column: Some(column),
         }
     }
@@ -265,6 +270,7 @@ impl<'a> ParserDiagnostics<'a> {
             diagnostic.line = location.line;
         }
         diagnostic.span = location.span;
+        diagnostic.span_end = location.span_end;
         diagnostic.byte_column = location.byte_column;
         self.output.push(diagnostic);
     }
@@ -303,6 +309,7 @@ impl<'a> ParserDiagnostics<'a> {
             diagnostic.source = location.source.clone();
             diagnostic.line = location.line;
             diagnostic.span = location.span.clone();
+            diagnostic.span_end = location.span_end;
             diagnostic.byte_column = location.byte_column;
         }
         diagnostic.entry_index = self.entry;
@@ -376,6 +383,7 @@ impl<'a> ParserDiagnostics<'a> {
         error.diagnostic.source = location.source.clone();
         error.diagnostic.line = location.line;
         error.diagnostic.span = location.span.clone();
+        error.diagnostic.span_end = location.span_end;
         error.diagnostic.byte_column = location.byte_column;
         if error.diagnostic.code == "unknown-traffic-predicate"
             && let Some(index) = self.entry

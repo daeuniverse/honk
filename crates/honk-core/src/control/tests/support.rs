@@ -1,7 +1,7 @@
 use crate::control::retirement_worker::RetirementWorker;
 use crate::control::udp_endpoint::UdpEndpointPool;
 use crate::control::{ControlPlane, ControlPlaneHandle};
-use crate::dns::{self, DnsResolver};
+use crate::dns::{self};
 use crate::ebpf::mock::MockEbpfBackend;
 use crate::proxy::ProxyRegistry;
 use crate::routing::Router;
@@ -9,18 +9,18 @@ use crate::stats::StatsManager;
 use honk_config::Config;
 use honk_config::node::{Group, GroupPolicy, Node, OutboundConfig};
 use honk_config::types::NodeProtocol;
-#[cfg(feature = "ebpf")]
+#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
 use honk_ebpf_common::DAE_BYPASS_MARK;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
 
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
-pub(super) mod netns;
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
+pub(crate) mod netns;
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 pub(super) mod shared_udp;
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 pub(super) mod wire;
 
 pub(in crate::control) struct TestRetirement {
@@ -33,7 +33,7 @@ impl TestRetirement {
         let (fatal_tx, fatal) = tokio::sync::mpsc::unbounded_channel();
         let task = crate::control::spawn_retirement_worker(
             Arc::clone(&handle.udp_pool),
-            Arc::clone(&handle.ebpf),
+            handle.tc_kernel.clone().unwrap(),
             Arc::clone(&handle.connection_tracker),
             fatal_tx,
             Arc::clone(&handle.tcp_flow_pins),
@@ -79,7 +79,7 @@ pub(in crate::control) type CapturedTcpTarget =
 
 #[derive(Debug, Clone)]
 pub(in crate::control) enum UdpTestMode {
-    #[cfg(feature = "ebpf")]
+    #[cfg(feature = "legacy-tc")]
     TcpConnect,
     DialError,
     SendError,
@@ -122,7 +122,7 @@ pub(in crate::control) enum UdpTestMode {
         hold_reply: bool,
     },
     DnsResponseCaptureTarget(Arc<parking_lot::Mutex<Option<SocketAddr>>>),
-    #[cfg(feature = "ebpf")]
+    #[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
     KernelSocket(Arc<UdpSocket>),
     TcpHold {
         entered: Arc<tokio::sync::Notify>,
@@ -155,89 +155,109 @@ struct UdpTestTransport {
     sent: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
-#[async_trait::async_trait]
 impl honk_outbound::proxy::PacketTransport for UdpTestTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.relay
     }
 
-    async fn send_packet(&self, _data: &[u8]) -> std::io::Result<()> {
-        match &self.mode {
-            UdpTestMode::SendError => Err(std::io::Error::other("first UDP send failed")),
-            UdpTestMode::CountSends(sends) => {
-                sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
+    fn start_send<'a>(
+        &'a self,
+        send: honk_outbound::proxy::PacketSend<'a>,
+    ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return honk_outbound::proxy::SendUdpFuture::Rejected(
+                honk_outbound::proxy::PacketRejection::Policy,
+            );
+        }
+        honk_outbound::proxy::SendUdpFuture::stateful(async move {
+            let _data = send.data;
+            match &self.mode {
+                UdpTestMode::SendError => Err(std::io::Error::other("first UDP send failed")),
+                UdpTestMode::CountSends(sends) => {
+                    sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
+                UdpTestMode::CountFirstSendError { sends, .. } => {
+                    sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err(std::io::Error::other("ambiguous first UDP send failure"))
+                }
+                UdpTestMode::CountDialAndSend { sends, .. }
+                | UdpTestMode::HoldAndCountDialAndSend { sends, .. }
+                | UdpTestMode::PreparedCommitError { sends, .. }
+                | UdpTestMode::PreparedCommitHold { sends, .. } => {
+                    sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
+                #[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
+                UdpTestMode::KernelSocket(socket) => {
+                    socket.send_to(_data, self.relay).await?;
+                    Ok(())
+                }
+                UdpTestMode::GatedDnsResponse {
+                    entered,
+                    release,
+                    sends,
+                    hold_reply,
+                } => {
+                    if !hold_reply {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    *self.sent.lock().expect("sent query") = Some(_data.to_vec());
+                    sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }
+                UdpTestMode::DnsResponse { .. } | UdpTestMode::DnsResponseCaptureTarget(_) => {
+                    *self.sent.lock().expect("sent query") = Some(_data.to_vec());
+                    Ok(())
+                }
+                _ => Ok(()),
             }
-            UdpTestMode::CountFirstSendError { sends, .. } => {
-                sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Err(std::io::Error::other("ambiguous first UDP send failure"))
-            }
-            UdpTestMode::CountDialAndSend { sends, .. }
-            | UdpTestMode::HoldAndCountDialAndSend { sends, .. }
-            | UdpTestMode::PreparedCommitError { sends, .. }
-            | UdpTestMode::PreparedCommitHold { sends, .. } => {
-                sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            #[cfg(feature = "ebpf")]
-            UdpTestMode::KernelSocket(socket) => {
-                socket.send_to(_data, self.relay).await?;
-                Ok(())
-            }
-            UdpTestMode::GatedDnsResponse {
-                entered,
-                release,
-                sends,
-                hold_reply,
-            } => {
-                if !hold_reply {
+        })
+    }
+
+    fn receive<'a>(
+        &'a self,
+        mut slots: honk_outbound::proxy::PacketSlots<'a>,
+    ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+        honk_outbound::proxy::RecvUdpFuture::new(Box::pin(async move {
+            let buf = slots.first()?;
+            let result: std::io::Result<(usize, std::net::SocketAddr)> = async {
+                #[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
+                if let UdpTestMode::KernelSocket(socket) = &self.mode {
+                    let (size, _) = socket.recv_from(buf).await?;
+                    return Ok((size, self.relay));
+                }
+                if let UdpTestMode::GatedDnsResponse {
+                    entered,
+                    release,
+                    hold_reply: true,
+                    ..
+                } = &self.mode
+                {
                     entered.notify_one();
                     release.notified().await;
                 }
-                *self.sent.lock().expect("sent query") = Some(_data.to_vec());
-                sends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
+                if matches!(
+                    self.mode,
+                    UdpTestMode::DnsResponse { .. }
+                        | UdpTestMode::DnsResponseCaptureTarget(_)
+                        | UdpTestMode::GatedDnsResponse { .. }
+                ) {
+                    // Echo the query as a NOERROR answer (QR set, question intact).
+                    let sent = self.sent.lock().expect("sent query").take();
+                    if let Some(mut response) = sent {
+                        response[2] |= 0x80;
+                        buf[..response.len()].copy_from_slice(&response);
+                        return Ok((response.len(), self.relay));
+                    }
+                    return std::future::pending().await;
+                }
+                Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
             }
-            UdpTestMode::DnsResponse { .. } | UdpTestMode::DnsResponseCaptureTarget(_) => {
-                *self.sent.lock().expect("sent query") = Some(_data.to_vec());
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        #[cfg(feature = "ebpf")]
-        if let UdpTestMode::KernelSocket(socket) = &self.mode {
-            let (size, _) = socket.recv_from(buf).await?;
-            return Ok((size, self.relay));
-        }
-        if let UdpTestMode::GatedDnsResponse {
-            entered,
-            release,
-            hold_reply: true,
-            ..
-        } = &self.mode
-        {
-            entered.notify_one();
-            release.notified().await;
-        }
-        if matches!(
-            self.mode,
-            UdpTestMode::DnsResponse { .. }
-                | UdpTestMode::DnsResponseCaptureTarget(_)
-                | UdpTestMode::GatedDnsResponse { .. }
-        ) {
-            // Echo the query as a NOERROR answer (QR set, question intact).
-            let sent = self.sent.lock().expect("sent query").take();
-            if let Some(mut response) = sent {
-                response[2] |= 0x80;
-                buf[..response.len()].copy_from_slice(&response);
-                return Ok((response.len(), self.relay));
-            }
-            return std::future::pending().await;
-        }
-        Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+            .await;
+            Ok(slots.filled(result?))
+        }))
     }
 }
 
@@ -245,20 +265,42 @@ impl honk_outbound::proxy::PacketTransport for UdpTestTransport {
 pub(in crate::control) struct UdpTestReplySocketFactory;
 
 impl crate::control::udp_endpoint::UdpReplySocketFactory for UdpTestReplySocketFactory {
-    fn create(&self, _original_dst: SocketAddr) -> std::io::Result<UdpSocket> {
+    fn create(
+        &self,
+        scope: honk_datapath::ScopeId,
+        _original_dst: SocketAddr,
+        _packet_source: Option<&crate::control::netstack::SourceWork>,
+    ) -> std::io::Result<crate::control::udp_endpoint::ReplySocketFd> {
+        if scope != honk_datapath::ScopeId::HOST {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unreserved test scope",
+            ));
+        }
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
         socket.set_nonblocking(true)?;
-        UdpSocket::from_std(socket)
+        UdpSocket::from_std(socket).map(crate::control::udp_endpoint::ReplySocketFd::Kernel)
     }
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
 #[derive(Debug)]
 pub(super) struct KernelUdpReplySocketFactory;
 
-#[cfg(feature = "ebpf")]
+#[cfg(all(feature = "legacy-tc", feature = "native-api", target_os = "linux"))]
 impl crate::control::udp_endpoint::UdpReplySocketFactory for KernelUdpReplySocketFactory {
-    fn create(&self, original_dst: SocketAddr) -> std::io::Result<UdpSocket> {
+    fn create(
+        &self,
+        scope: honk_datapath::ScopeId,
+        original_dst: SocketAddr,
+        _packet_source: Option<&crate::control::netstack::SourceWork>,
+    ) -> std::io::Result<crate::control::udp_endpoint::ReplySocketFd> {
+        if scope != honk_datapath::ScopeId::HOST {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "kernel replies require HOST scope",
+            ));
+        }
         let domain = if original_dst.is_ipv4() {
             socket2::Domain::IPV4
         } else {
@@ -274,7 +316,7 @@ impl crate::control::udp_endpoint::UdpReplySocketFactory for KernelUdpReplySocke
         }
         socket.set_mark(DAE_BYPASS_MARK)?;
         socket.bind(&original_dst.into())?;
-        UdpSocket::from_std(socket.into())
+        UdpSocket::from_std(socket.into()).map(crate::control::udp_endpoint::ReplySocketFd::Kernel)
     }
 }
 
@@ -282,7 +324,18 @@ impl crate::control::udp_endpoint::UdpReplySocketFactory for KernelUdpReplySocke
 pub(super) struct FailingUdpTestReplySocketFactory;
 
 impl crate::control::udp_endpoint::UdpReplySocketFactory for FailingUdpTestReplySocketFactory {
-    fn create(&self, _original_dst: SocketAddr) -> std::io::Result<UdpSocket> {
+    fn create(
+        &self,
+        scope: honk_datapath::ScopeId,
+        _original_dst: SocketAddr,
+        _packet_source: Option<&crate::control::netstack::SourceWork>,
+    ) -> std::io::Result<crate::control::udp_endpoint::ReplySocketFd> {
+        if scope != honk_datapath::ScopeId::HOST {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "unreserved test scope",
+            ));
+        }
         Err(std::io::Error::other("scripted anyfrom setup failure"))
     }
 }
@@ -302,7 +355,7 @@ impl honk_outbound::proxy::TcpOutbound for UdpTestHandler {
         _connect_timeout: Duration,
     ) -> anyhow::Result<honk_outbound::proxy::ProxyStream> {
         let stream = match &self.mode {
-            #[cfg(feature = "ebpf")]
+            #[cfg(feature = "legacy-tc")]
             UdpTestMode::TcpConnect => TcpStream::connect(target).await?,
             UdpTestMode::TcpHold { entered, release } => {
                 let stream = honk_outbound::util::connect_marked(
@@ -322,11 +375,11 @@ impl honk_outbound::proxy::TcpOutbound for UdpTestHandler {
             }
             _ => anyhow::bail!("TCP dial is not used by the UDP lifecycle tests"),
         };
-        Ok(honk_outbound::proxy::ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(honk_outbound::proxy::ProxyStream::new(
+            Box::new(stream),
+            target,
+            target_domain,
+        ))
     }
 }
 
@@ -444,23 +497,24 @@ impl honk_outbound::proxy::PacketOutbound for UdpTestHandler {
     }
 }
 
-pub(in crate::control) fn udp_test_forwarder() -> Arc<crate::dns::forwarder::DnsForwarder> {
-    let router = Arc::new(
-        crate::dns::routing::DnsRouter::new(&honk_config::dns::DnsRouting {
+pub(in crate::control) fn udp_test_forwarder() -> Arc<crate::dns::DnsResources> {
+    let router = Arc::new(honk_config::dns::DnsConfig {
+        routing: honk_config::dns::DnsRouting::clone(&honk_config::dns::DnsRouting {
             rules: vec![],
             fallback: "default".into(),
             ..Default::default()
-        })
-        .unwrap(),
-    );
-    Arc::new(
-        crate::dns::forwarder::DnsForwarder::new(
-            Arc::new(crate::dns::upstream_pool::UpstreamPool::new(&[], router.clone()).unwrap()),
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(1))),
-            router,
+        }),
+        ..Default::default()
+    });
+    {
+        let mut dns = (*(router)).clone();
+        dns.cache.enabled = false;
+        dns.cache.max_size = 1;
+        crate::dns::fixtures::bound(
+            dns,
+            Arc::new(crate::dns::upstream_pool::UpstreamPool::new(&[]).unwrap()),
         )
-        .with_cache_enabled(false),
-    )
+    }
 }
 pub(super) fn udp_test_config(
     default_outbound: &str,
@@ -520,6 +574,10 @@ pub(super) fn udp_test_handle_with_default_pool(
     config: Config,
     mode: UdpTestMode,
 ) -> ControlPlaneHandle {
+    udp_test_plane(config, mode).spawn_handle()
+}
+
+pub(super) fn udp_test_plane(config: Config, mode: UdpTestMode) -> ControlPlane {
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound).unwrap();
     let mut registry = honk_outbound::proxy::ProxyRegistry::new();
     let handler = Arc::new(UdpTestHandler { mode });
@@ -530,16 +588,14 @@ pub(super) fn udp_test_handle_with_default_pool(
         )
         .with_packet(handler),
     );
-    ControlPlane::new(
+    ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(registry),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         udp_test_forwarder(),
     )
     .unwrap()
-    .spawn_handle()
 }
 
 pub(super) fn udp_test_handle_with_reply_factory(
@@ -548,25 +604,7 @@ pub(super) fn udp_test_handle_with_reply_factory(
     capacity: usize,
     reply_socket_factory: Arc<dyn crate::control::udp_endpoint::UdpReplySocketFactory>,
 ) -> ControlPlaneHandle {
-    let router = Router::new(&config.routing.rules, &config.routing.default_outbound).unwrap();
-    let mut registry = honk_outbound::proxy::ProxyRegistry::new();
-    let handler = Arc::new(UdpTestHandler { mode });
-    registry.register(
-        honk_outbound::proxy::ProtocolEntry::new(
-            honk_config::types::NodeProtocol::Socks5,
-            handler.clone(),
-        )
-        .with_packet(handler),
-    );
-    let mut control_plane = ControlPlane::new(
-        config,
-        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
-        router,
-        Arc::new(registry),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
-        udp_test_forwarder(),
-    )
-    .unwrap();
+    let mut control_plane = udp_test_plane(config, mode);
     control_plane.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
         capacity,
         reply_socket_factory,
@@ -588,7 +626,7 @@ pub(super) async fn serve_test_udp(handle: &ControlPlaneHandle) -> anyhow::Resul
     .await
 }
 
-pub(super) async fn serve_test_udp_to(
+pub(in crate::control) async fn serve_test_udp_to(
     handle: &ControlPlaneHandle,
     client: SocketAddr,
     dst: SocketAddr,
@@ -597,10 +635,14 @@ pub(super) async fn serve_test_udp_to(
     let slow_permit = Arc::new(tokio::sync::Semaphore::new(1))
         .try_acquire_owned()
         .expect("test slow permit");
-    let reservation =
-        handle
-            .udp_pool
-            .reserve_or_enqueue(client, dst, payload, slow_permit, &handle.stats);
+    let reservation = handle.udp_pool.reserve_or_enqueue(
+        honk_datapath::ScopeId::HOST,
+        client,
+        dst,
+        payload,
+        slow_permit,
+        &handle.stats,
+    );
     match reservation {
         crate::control::udp_endpoint::EndpointReservation::Initializing(lease) => {
             handle.serve_udp_connection(lease).await
@@ -647,44 +689,44 @@ pub(in crate::control) fn canonical_socks5(
     node
 }
 
-pub(in crate::control) fn control_plane(config: Config) -> ControlPlane {
+pub(crate) fn control_plane(config: Config) -> ControlPlane {
     ControlPlane::new(
         config,
         Box::new(MockEbpfBackend::new()),
         Router::new(&[], "direct").expect("test router"),
         Arc::new(ProxyRegistry::default_resolver().expect("test proxy registry")),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).expect("test DNS resolver"),
-        test_dns_forwarder(),
     )
     .expect("test control plane")
 }
 
-pub(in crate::control) fn test_dns_forwarder() -> Arc<dns::forwarder::DnsForwarder> {
-    let cache = Arc::new(tokio::sync::Mutex::new(dns::cache::DnsCache::new(100)));
-    let router = Arc::new(
-        dns::routing::DnsRouter::new(&honk_config::dns::DnsRouting {
+pub(crate) fn tcp_slots(plane: &ControlPlane) -> Arc<tokio::sync::Semaphore> {
+    Arc::clone(&plane.concurrency_limit)
+}
+
+pub(in crate::control) fn test_dns_forwarder() -> Arc<dns::DnsResources> {
+    let router = Arc::new(honk_config::dns::DnsConfig {
+        routing: honk_config::dns::DnsRouting::clone(&honk_config::dns::DnsRouting {
             rules: vec![],
             fallback: "default".into(),
             ..Default::default()
-        })
-        .unwrap(),
-    );
+        }),
+        ..Default::default()
+    });
     let upstream_pool = Arc::new(
-        dns::upstream_pool::UpstreamPool::new(
-            &[honk_config::dns::DnsUpstream {
-                name: "default".into(),
-                address: "8.8.8.8:53".into(),
-                protocol: honk_config::types::DnsProtocol::Udp,
-                tls_server_name: None,
-                outbound: None,
-            }],
-            router.clone(),
-        )
+        dns::upstream_pool::UpstreamPool::new(&[honk_config::dns::DnsUpstream {
+            name: "default".into(),
+            address: "8.8.8.8:53".into(),
+            protocol: honk_config::types::DnsProtocol::Udp,
+            tls_server_name: None,
+            outbound: None,
+        }])
         .unwrap(),
     );
-    dns::forwarder::DnsForwarder::new(upstream_pool, cache, router)
-        .with_cache_enabled(false)
-        .into()
+    {
+        let mut dns = (*(router)).clone();
+        dns.cache.enabled = false;
+        crate::dns::fixtures::bound(dns, upstream_pool)
+    }
 }
 
 pub(in crate::control) fn changed_routing_config() -> Config {
@@ -701,7 +743,7 @@ pub(in crate::control) fn changed_routing_config() -> Config {
             outbound: honk_config::routing::RoutingOutbound::Simple("direct".into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         });
     config
 }
@@ -732,7 +774,7 @@ pub(in crate::control) fn score_reload_config(revision: u64) -> Config {
             outbound: honk_config::routing::RoutingOutbound::Simple("direct".into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         });
     config.nodes = nodes.to_vec();
     config.groups = vec![Group {
@@ -744,70 +786,47 @@ pub(in crate::control) fn score_reload_config(revision: u64) -> Config {
     config
 }
 
-#[cfg(feature = "native-api")]
-pub(in crate::control) struct NativeFlowApi {
-    pub(in crate::control) flows: Arc<crate::observe::flows::FlowStore>,
-    addr: SocketAddr,
-    client: reqwest::Client,
-    server: crate::native_api::NativeServer,
-}
-
-#[cfg(feature = "native-api")]
-impl NativeFlowApi {
-    pub(in crate::control) async fn new() -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let mut config = Config::default();
-        config.global.nfqueue_enable = false;
-        config.global.store_subscribe = false;
-        config.experimental.native_api.enabled = true;
-        config.experimental.native_api.listen = addr.to_string();
-        config.experimental.native_api.secret = "native-flow-test".into();
-        config.ensure_builtin_nodes();
-        let mut control = control_plane(config);
-        let state = Arc::new(
-            crate::native_api::NativeState::new(
-                &mut control,
-                addr,
-                std::time::SystemTime::now(),
-                std::time::Instant::now(),
-            )
-            .await
-            .unwrap(),
-        );
-        let native = Arc::clone(&state.observation);
-        native.attach_for_test();
-        let flows = Arc::clone(&native.core.flows);
-        Self {
-            flows,
-            addr,
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(3))
-                .build()
-                .unwrap(),
-            server: crate::native_api::NativeServer::start(listener, state),
-        }
-    }
-
-    pub(in crate::control) async fn detail(&self, id: &str) -> serde_json::Value {
-        self.client
-            .get(format!("http://{}/api/v1/flows/{id}", self.addr))
-            .bearer_auth("native-flow-test")
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap()
-    }
-
-    pub(in crate::control) async fn shutdown(self) {
-        self.server.shutdown().await;
-    }
-}
-
 mod quic;
 pub(in crate::control) use quic::{QuicStreamHold, QuicUdpMode, QuicUdpPacket, QuicUdpPeer};
+
+#[derive(Clone, Default)]
+pub(in crate::control) struct UdpDecisionLog(Arc<parking_lot::Mutex<Vec<u8>>>);
+
+impl std::io::Write for UdpDecisionLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl UdpDecisionLog {
+    pub(in crate::control) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+    pub(in crate::control) fn matching(&self, message: &str) -> Vec<serde_json::Value> {
+        self.0
+            .lock()
+            .split(|b| *b == b'\n')
+            .filter(|row| !row.is_empty())
+            .map(|row| serde_json::from_slice::<serde_json::Value>(row).unwrap())
+            .filter(|row| {
+                row["level"] == "DEBUG"
+                    && row["fields"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with(message))
+            })
+            .map(|row| row["fields"].clone())
+            .collect()
+    }
+}

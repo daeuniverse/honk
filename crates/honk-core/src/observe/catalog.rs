@@ -8,7 +8,8 @@ use honk_config::{
 };
 use honk_outbound::group::{GroupManager, GroupMember, SelectionNetwork};
 use parking_lot::RwLock;
-use serde_json::{Value, json};
+use serde::{Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub(crate) struct CatalogIdentity {
@@ -16,29 +17,35 @@ pub(crate) struct CatalogIdentity {
     pub(crate) groups: HashMap<String, String>,
 }
 
+impl CatalogIdentity {
+    pub(crate) fn group_name(&self, group_id: &str) -> Option<&str> {
+        self.groups
+            .iter()
+            .find(|(_, id)| id.as_str() == group_id)
+            .map(|(name, _)| name.as_str())
+    }
+}
+
 pub(crate) struct Catalog {
     identity: RwLock<Arc<CatalogIdentity>>,
 }
 
-impl Catalog {
-    pub(crate) fn new(config: &Config) -> Self {
-        let catalog = Self {
-            identity: RwLock::new(Arc::new(CatalogIdentity {
-                revision: String::new(),
-                groups: HashMap::new(),
-            })),
-        };
-        catalog.install(config);
-        catalog
+impl From<&Config> for Catalog {
+    fn from(config: &Config) -> Self {
+        Self {
+            identity: RwLock::new(Self::prepare_identity(config, None)),
+        }
     }
+}
 
+impl Catalog {
+    #[cfg(test)]
     pub(crate) fn install(&self, config: &Config) {
-        let mut identity = self.identity.write();
-        *identity = Self::prepare_identity(config, &identity);
+        self.install_prepared(self.prepare(config));
     }
 
     pub(crate) fn prepare(&self, config: &Config) -> Arc<CatalogIdentity> {
-        Self::prepare_identity(config, &self.identity.read())
+        Self::prepare_identity(config, Some(&self.identity.read()))
     }
 
     /// The configuration publisher installs the same identity bound to its DNS runtime.
@@ -46,18 +53,20 @@ impl Catalog {
         *self.identity.write() = identity;
     }
 
-    fn prepare_identity(config: &Config, identity: &Arc<CatalogIdentity>) -> Arc<CatalogIdentity> {
+    fn prepare_identity(
+        config: &Config,
+        previous: Option<&Arc<CatalogIdentity>>,
+    ) -> Arc<CatalogIdentity> {
         let effective = GroupManager::effective_groups(&config.groups);
         let revision = config_revision(config, &effective);
-        if identity.revision == revision {
+        if let Some(identity) = previous.filter(|id| id.revision == revision) {
             return Arc::clone(identity);
         }
         let groups = effective
             .keys()
             .map(|name| {
-                let id = identity
-                    .groups
-                    .get(name)
+                let id = previous
+                    .and_then(|id| id.groups.get(name))
                     .cloned()
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
                 (name.clone(), id)
@@ -79,14 +88,7 @@ pub(crate) fn check_url(group: &Group) -> Option<String> {
         .map(|target| probed_url(&target))
 }
 
-/// A single check URL in the form GET reports and PATCH writes.
-pub(crate) fn normalized_check_url(value: &str) -> Option<String> {
-    honk_config::check::decode_http_check_target(value, false)
-        .ok()
-        .map(|target| probed_url(&target))
-}
-
-fn probed_url(target: &honk_config::check::HttpCheckTarget) -> String {
+pub(crate) fn probed_url(target: &honk_config::check::HttpCheckTarget) -> String {
     format!(
         "{}://{}{}",
         if target.is_https() { "https" } else { "http" },
@@ -110,49 +112,61 @@ pub(crate) fn interrupt_connections(group: &Group) -> Option<bool> {
         .then_some(group.interrupt_connections)
 }
 
-pub(crate) fn revision_for(config: &Config) -> String {
-    config_revision(config, &GroupManager::effective_groups(&config.groups))
+pub(crate) fn tcp_udp_affinity(group: &Group) -> Option<bool> {
+    group.own.tcp_udp_affinity.then_some(group.tcp_udp_affinity)
 }
 
-fn config_revision(config: &Config, groups: &HashMap<String, Group>) -> String {
+pub(crate) fn config_revision(config: &Config, groups: &HashMap<String, Group>) -> String {
     let nodes: HashMap<_, _> = config.nodes.iter().map(|node| (node.id, node)).collect();
     let mut ordered: Vec<_> = groups.values().collect();
     ordered.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    let canonical: Vec<_> = ordered
-        .into_iter()
-        .map(|group| {
-            let nodes: Vec<_> = group
-                .nodes
-                .iter()
-                .filter_map(|id| nodes.get(id))
-                .map(|node| (node.id, &node.name))
-                .collect();
-            let children: Vec<_> = group
-                .groups
-                .iter()
-                .filter(|name| groups.contains_key(*name))
-                .collect();
-            let mut filters: Vec<_> = group.filters.iter().collect();
-            filters.sort_unstable();
-            filters.dedup();
-            json!([
-                group.name,
-                group.icon,
-                group.policy.as_str(),
-                nodes,
-                children,
-                filters,
-                group.default,
-                group.final_outbound,
-                check_url(group),
-                group.check_interval,
-                tolerance(group),
-                group.idle_timeout,
-                interrupt_connections(group)
-            ])
-        })
-        .collect();
-    crate::configuration::digest(&serde_json::to_vec(&canonical).expect("catalog values serialize"))
+    let mut hash = DigestWriter(Sha256::new());
+    let rows = ordered.iter().copied().map(|g| {
+        let mut filters: Vec<_> = g.filters.iter().collect();
+        filters.sort_unstable();
+        filters.dedup();
+        (
+            &g.name,
+            &g.icon,
+            g.policy.as_str(),
+            Array(
+                g.nodes
+                    .iter()
+                    .filter_map(|id| nodes.get(id).map(|n| (n.id, &n.name))),
+            ),
+            Array(g.groups.iter().filter(|name| groups.contains_key(*name))),
+            filters,
+            &g.default,
+            &g.final_outbound,
+            &g.exit,
+            check_url(g),
+            g.check_interval,
+            tolerance(g),
+            g.idle_timeout,
+            interrupt_connections(g),
+            tcp_udp_affinity(g),
+        )
+    });
+    serde_json::to_writer(&mut hash, &Array(rows)).expect("catalog values serialize");
+    crate::configuration::encode_digest(&hash.0.finalize())
+}
+
+struct Array<I>(I);
+impl<I: Iterator<Item: Serialize> + Clone> Serialize for Array<I> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.0.clone())
+    }
+}
+
+struct DigestWriter(Sha256);
+impl std::io::Write for DigestWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(crate) fn member_id(member: GroupMember<'_>, identity: &CatalogIdentity) -> Option<String> {
@@ -162,19 +176,38 @@ pub(crate) fn member_id(member: GroupMember<'_>, identity: &CatalogIdentity) -> 
     }
 }
 
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SelectionSource {
+    Override,
+    Runtime,
+    Health,
+    Policy,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct MemberSelection {
+    pub(crate) member_id: String,
+    resolved_leaf_node_id: Option<String>,
+    source: SelectionSource,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct RuntimeSelection {
+    tcp: Option<MemberSelection>,
+    udp: Option<MemberSelection>,
+}
+
 /// A group's current `{tcp, udp}` selections, `null` where none is formed.
 pub(crate) fn runtime_selection(
     manager: &GroupManager,
     identity: &CatalogIdentity,
     group_name: &str,
-) -> Value {
+) -> RuntimeSelection {
     let group = manager.group(group_name);
-    let [tcp, udp] = [SelectionNetwork::Tcp, SelectionNetwork::Udp].map(|network| {
-        group.map_or(Value::Null, |group| {
-            selection(manager, group, network, identity)
-        })
-    });
-    json!({ "tcp": tcp, "udp": udp })
+    let [tcp, udp] = [SelectionNetwork::Tcp, SelectionNetwork::Udp]
+        .map(|n| group.and_then(|g| selection(manager, g, n, identity)));
+    RuntimeSelection { tcp, udp }
 }
 
 pub(crate) fn selection(
@@ -182,22 +215,17 @@ pub(crate) fn selection(
     group: &Group,
     network: SelectionNetwork,
     identity: &CatalogIdentity,
-) -> Value {
-    let Some(selection) = manager.peek_selection(&group.name, network) else {
-        return Value::Null;
-    };
-    let Some(member_id) = member_id(selection.member, identity) else {
-        return Value::Null;
-    };
-    json!({
-        "member_id": member_id,
-        "resolved_leaf_node_id": selection.leaf.map(|node| node.id.to_string()),
-        "source": match group.policy {
-            _ if manager.has_override(&group.name, network) => "override",
-            GroupPolicy::Selector => "runtime",
-            GroupPolicy::URLTest => "health",
-            _ => "policy",
-        }
+) -> Option<MemberSelection> {
+    let choice = manager.peek_selection(&group.name, network)?;
+    Some(MemberSelection {
+        member_id: member_id(choice.member, identity)?,
+        resolved_leaf_node_id: choice.leaf.map(|node| node.id.to_string()),
+        source: match group.policy {
+            _ if manager.has_override(&group.name, network) => SelectionSource::Override,
+            GroupPolicy::Selector => SelectionSource::Runtime,
+            GroupPolicy::URLTest => SelectionSource::Health,
+            _ => SelectionSource::Policy,
+        },
     })
 }
 

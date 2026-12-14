@@ -18,7 +18,6 @@ pub(super) fn is_terminator() -> bool {
     TERMINATOR.try_with(|marked| *marked).unwrap_or(false)
 }
 
-#[cfg(feature = "rprx")]
 pub(super) fn drive<T>(marked: bool, poll: impl FnOnce() -> T) -> T {
     TERMINATOR.sync_scope(marked, poll)
 }
@@ -28,13 +27,12 @@ pub(super) type MarkerSlot = OnceLock<parking_lot::Mutex<Option<Marker>>>;
 
 #[derive(Debug)]
 pub(in crate::proxy) struct Reader {
-    request: crate::runtime::flow_observation::RelayedPipe,
-    marker: Option<Arc<MarkerSlot>>,
+    marker: Arc<MarkerSlot>,
 }
 
 impl Reader {
     fn terminator(&self, through: u64) -> Option<oneshot::Sender<()>> {
-        let mut marker = self.marker.as_ref()?.get()?.lock();
+        let mut marker = self.marker.get()?.lock();
         if marker.as_ref()?.0 > through {
             return None;
         }
@@ -46,54 +44,40 @@ impl Reader {
         through: u64,
         frame: impl FnOnce(bool) -> F,
     ) -> Result<(), E> {
-        let ack = self.terminator(through);
-        let request = self.request.take(through);
-        let frame = frame(ack.is_some() || request.is_some());
-        let write = async {
-            match request {
-                Some(request) => request.write(std::pin::pin!(frame)).await,
-                None => frame.await,
-            }
-        };
-        if let Some(ack) = ack {
-            scope(write).await?;
+        if let Some(ack) = self.terminator(through) {
+            scope(frame(true)).await?;
             let _ = ack.send(());
             Ok(())
         } else {
-            write.await
+            frame(false).await
         }
     }
 }
 
 #[derive(Debug)]
 pub(in crate::proxy) struct Writer {
-    request: crate::runtime::flow_observation::RelayedPipe,
     marker: Weak<MarkerSlot>,
     accepted: u64,
     pending: Option<oneshot::Receiver<()>>,
 }
 
 pub(in crate::proxy) fn pipe() -> (Writer, Reader) {
-    let request = crate::runtime::flow_observation::RelayedPipe::new();
-    // Only VMess (rprx) emits these writes. The worker owns the marker so
+    // The worker owns the marker so
     // aborting it fails any outstanding acknowledgment even if the pipe lives.
-    let marker = cfg!(feature = "rprx").then(Arc::<MarkerSlot>::default);
+    let marker = Arc::<MarkerSlot>::default();
     let writer = Writer {
-        request: request.clone(),
-        marker: marker.as_ref().map(Arc::downgrade).unwrap_or_default(),
+        marker: Arc::downgrade(&marker),
         accepted: 0,
         pending: None,
     };
-    (writer, Reader { request, marker })
+    (writer, Reader { marker })
 }
 
 impl Writer {
-    #[cfg(feature = "rprx")]
     pub(super) fn owner(&self) -> Weak<MarkerSlot> {
         self.marker.clone()
     }
 
-    #[cfg(feature = "rprx")]
     pub(super) fn unforwarded(&self, forwarded: u64) -> Option<u64> {
         self.accepted.checked_sub(forwarded)
     }
@@ -113,11 +97,8 @@ impl Writer {
         cx: &mut Context<'_>,
         write: impl FnOnce(&mut Context<'_>) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
-        if !cfg!(feature = "rprx") {
-            return self.request.poll_write(|| write(cx));
-        }
         if !is_terminator() {
-            let n = ready!(self.request.poll_write(|| write(cx)))?;
+            let n = ready!(write(cx))?;
             self.accepted += n as u64;
             return Poll::Ready(Ok(n));
         }
@@ -128,7 +109,7 @@ impl Writer {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
         let mut marker = slot.get_or_init(Default::default).lock();
-        let n = ready!(self.request.poll_write(|| write(cx)))?;
+        let n = ready!(write(cx))?;
         if n != 0 {
             self.accepted += n as u64;
             let (ack, rx) = oneshot::channel();
@@ -136,5 +117,103 @@ impl Writer {
             self.pending = Some(rx);
         }
         Poll::Ready(Ok(n))
+    }
+}
+
+#[path = "ws_close_wire.rs"]
+mod ws_close_wire;
+use super::{AsyncReadWrite, ObservedWs, WsCarrier, WsError};
+
+pub(super) async fn wrap_node_ws(
+    node: &honk_config::node::Node,
+    io: Box<dyn AsyncReadWrite>,
+) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
+    if node.protocol() == honk_config::types::NodeProtocol::VMess {
+        super::wrap_ws(node, ws_close_wire::WsCloseWire::new(io), false).await
+    } else {
+        super::wrap_ws(node, io, false).await
+    }
+}
+
+type FlatVmessWire = ws_close_wire::WsCloseWire<Box<dyn AsyncReadWrite>>;
+
+#[derive(Debug, Default, Copy, Clone)]
+struct FlatWsEnd {
+    forwarded: Option<u64>,
+    rejected_terminator: bool,
+}
+
+impl WsCarrier for FlatVmessWire {
+    type End = FlatWsEnd;
+    const TRACK_PEER_END: bool = true;
+
+    fn finish_upgrade(&mut self) {
+        ws_close_wire::WsCloseWire::finish_upgrade(self);
+    }
+
+    fn completion(&self, clean: bool, forwarded: u64, rejected_terminator: bool) -> FlatWsEnd {
+        FlatWsEnd {
+            forwarded: (clean && self.eligible_close()).then_some(forwarded),
+            rejected_terminator,
+        }
+    }
+
+    fn shutdown_result(end: FlatWsEnd) -> io::Result<()> {
+        if end.rejected_terminator {
+            use tokio_tungstenite::tungstenite::error::ProtocolError;
+            return Err(io::Error::other(WsError::Protocol(
+                ProtocolError::SendAfterClosing,
+            )));
+        }
+        Ok(())
+    }
+
+    fn omission(end: FlatWsEnd, pipe: &Writer) -> Option<io::Error> {
+        let unforwarded = pipe.unforwarded(end.forwarded?)?;
+        Some(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            WsOmission {
+                owner: WsPeerEnd(pipe.owner()),
+                unforwarded,
+            },
+        ))
+    }
+    fn restore_reset(error: io::Error) -> io::Error {
+        ws_close_wire::restore_reset(error)
+    }
+}
+
+#[derive(Debug)]
+pub(in crate::proxy) struct WsPeerEnd(std::sync::Weak<MarkerSlot>);
+
+#[derive(Debug, thiserror::Error)]
+#[error("WebSocket peer closed with {unforwarded} accepted bytes unsent")]
+struct WsOmission {
+    owner: WsPeerEnd,
+    unforwarded: u64,
+}
+
+impl WsPeerEnd {
+    pub(in crate::proxy) fn for_stream(stream: &dyn AsyncReadWrite) -> Option<Self> {
+        let ws = stream
+            .as_any()
+            .downcast_ref::<ObservedWs<FlatVmessWire>>()?;
+        Some(Self(ws.pipe.owner()))
+    }
+
+    pub(in crate::proxy) fn omitted(
+        &self,
+        error: &io::Error,
+        accepted_terminator_bytes: usize,
+    ) -> bool {
+        // Only this immediate socket can issue the error. Walking the source
+        // chain could use a buffered descendant's completion as our own.
+        error
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<WsOmission>())
+            .is_some_and(|end| {
+                self.0.ptr_eq(&end.owner.0)
+                    && usize::try_from(end.unforwarded) == Ok(accepted_terminator_bytes)
+            })
     }
 }

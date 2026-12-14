@@ -14,6 +14,7 @@ pub enum NodeProtocol {
     Tuic,
     Juicity,
     AnyTLS,
+    WireGuard,
     /// Built-in bypass outbound; reserved, not a configurable protocol.
     Direct,
     /// Built-in reject outbound; reserved, not a configurable protocol.
@@ -22,7 +23,30 @@ pub enum NodeProtocol {
     Chain,
 }
 
+/// Intrinsic option families, independent of a dialect's accepted spellings and defaults.
+#[derive(Debug, Clone, Copy)]
+pub struct ProtocolCapabilities {
+    pub tls: bool,
+    pub stream: bool,
+    pub quic: bool,
+}
+
 impl NodeProtocol {
+    pub const fn capabilities(self) -> ProtocolCapabilities {
+        let (tls, stream, quic) = match self {
+            Self::Trojan | Self::VMess | Self::VLess => (true, true, false),
+            Self::Hysteria2 | Self::Tuic | Self::Juicity => (true, false, true),
+            Self::AnyTLS => (true, false, false),
+            Self::SS
+            | Self::Socks5
+            | Self::WireGuard
+            | Self::Direct
+            | Self::Block
+            | Self::Chain => (false, false, false),
+        };
+        ProtocolCapabilities { tls, stream, quic }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             NodeProtocol::SS => "ss",
@@ -34,6 +58,7 @@ impl NodeProtocol {
             NodeProtocol::Tuic => "tuic",
             NodeProtocol::Juicity => "juicity",
             NodeProtocol::AnyTLS => "anytls",
+            NodeProtocol::WireGuard => "wireguard",
             NodeProtocol::Direct => "direct",
             NodeProtocol::Block => "block",
             NodeProtocol::Chain => "chain",
@@ -55,6 +80,7 @@ impl std::str::FromStr for NodeProtocol {
             "tuic" => Ok(NodeProtocol::Tuic),
             "juicity" => Ok(NodeProtocol::Juicity),
             "anytls" => Ok(NodeProtocol::AnyTLS),
+            "wireguard" | "wg" => Ok(NodeProtocol::WireGuard),
             "direct" => Ok(NodeProtocol::Direct),
             "block" => Ok(NodeProtocol::Block),
             "chain" => Ok(NodeProtocol::Chain),

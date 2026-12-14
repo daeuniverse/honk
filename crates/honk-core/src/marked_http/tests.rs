@@ -1,5 +1,16 @@
 use std::time::Duration;
 
+#[test]
+fn android_download_roots_match_the_published_trust_anchors() {
+    let roots = super::android_download_roots().unwrap();
+    let expected = webpki_roots::TLS_SERVER_ROOTS;
+    assert_eq!(roots.len(), expected.len());
+    for anchor in expected {
+        assert!(roots.roots.iter().any(|root| root.subject == anchor.subject
+            && root.subject_public_key_info == anchor.subject_public_key_info));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires root and an isolated network namespace"]
@@ -26,7 +37,7 @@ fn marked_downloads_netns() {
         return;
     }
     nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
-    honk_outbound::util::init_bypass_mark(0x200).unwrap();
+    honk_outbound::util::init_dae_socket_mark(0x200, false).unwrap();
     for args in [
         vec!["link", "set", "lo", "up"],
         vec!["addr", "add", "198.18.0.1/32", "dev", "lo"],
@@ -100,10 +111,8 @@ fn marked_downloads_netns() {
             let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
             let target = std::net::SocketAddr::new(address.parse().unwrap(), listener.local_addr().unwrap().port());
             assert!(tokio::net::TcpStream::connect(target).await.is_err(), "unmarked dial must have no route");
-            // The direct fetch, the routed fetch when built, and the archive download.
-            let requests = if cfg!(feature = "native-api") { 3 } else { 2 };
             let server = tokio::spawn(async move {
-                for _ in 0..requests {
+                for _ in 0..3 {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let mut headers = Vec::new();
                     let mut byte = [0];
@@ -120,14 +129,13 @@ fn marked_downloads_netns() {
             let nodes = crate::subscription::SubscriptionManager::new().unwrap().fetch(&sub).await.unwrap();
             assert_eq!(nodes[0].name, "marked");
             // An empty detour leaves the fetch to routing, whose fallback here is `direct`.
-            #[cfg(feature = "native-api")]
             {
                 let manager = crate::subscription::SubscriptionManager::new().unwrap();
                 manager.route_through(direct_routing());
                 let sub = honk_config::subscription::Subscription { download_detour: String::new(), ..sub };
                 assert_eq!(manager.fetch(&sub).await.unwrap()[0].name, "marked");
             }
-            let url = reqwest::Url::parse(&format!("http://{target}/archive")).unwrap();
+            let url = url::Url::parse(&format!("http://{target}/archive")).unwrap();
             let response = super::Client::new().unwrap().get(&url, &http::HeaderMap::new(), Duration::from_secs(1)).await.unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
             let reply = super::read(response, |_, _| true, deadline.into(), 64).await.unwrap();
@@ -137,22 +145,27 @@ fn marked_downloads_netns() {
     });
 }
 
-#[cfg(all(target_os = "linux", feature = "native-api"))]
+#[cfg(target_os = "linux")]
 fn direct_routing() -> crate::download_route::SharedOutbounds {
     use std::sync::Arc;
     let config = honk_config::Config::default();
     crate::download_route::SharedOutbounds {
-        router: Arc::new(tokio::sync::RwLock::new(
-            crate::routing::Router::new(&[], "direct").unwrap(),
-        )),
-        group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(
-            honk_outbound::group::GroupManager::new(&config.groups, &config.nodes),
-        ))),
-        config: Arc::new(tokio::sync::RwLock::new(Arc::new(config))),
+        published: {
+            let router = Arc::new(crate::routing::Router::new(&[], "direct").unwrap());
+            let groups = Arc::new(honk_outbound::group::GroupManager::new(
+                &config.groups,
+                &config.nodes,
+            ));
+            let runtime =
+                Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap());
+            crate::control::PublishedGenerationHandle::fixture(
+                Arc::new(config),
+                router,
+                groups,
+                runtime,
+            )
+        },
         proxy_registry: Arc::new(honk_outbound::proxy::ProxyRegistry::new()),
-        runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(
-            honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap(),
-        ))),
     }
 }
 
@@ -174,7 +187,7 @@ async fn credential_request(headers: &http::HeaderMap) -> String {
             .unwrap();
         String::from_utf8(request).unwrap()
     });
-    let url = reqwest::Url::parse(&format!("http://us%40er:p%3Ass@127.0.0.1:{port}/sub")).unwrap();
+    let url = url::Url::parse(&format!("http://us%40er:p%3Ass@127.0.0.1:{port}/sub")).unwrap();
     let response = super::Client::new()
         .unwrap()
         .get(&url, headers, Duration::from_secs(5))
@@ -233,7 +246,7 @@ async fn capped(response: &'static [u8]) -> Result<std::sync::Arc<[u8]>, &'stati
         }
         let _ = server.write_all(response).await;
     });
-    let url = reqwest::Url::parse("http://capped.example/file").unwrap();
+    let url = url::Url::parse("http://capped.example/file").unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let prepared = super::Client::new()
         .unwrap()
@@ -267,4 +280,27 @@ async fn a_body_may_fill_the_cap_but_not_pass_it() {
         let body = body.as_deref().map_err(|stage| *stage);
         assert_eq!(body, expected, "{}", String::from_utf8_lossy(response));
     }
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_policy_refuses_download() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_SOCKET_PROTECT_TEST_CHILD",
+        "marked_http::tests::network_policy_refuses_download",
+    ) {
+        return;
+    }
+    let calls = crate::test_support::socket_protect::recorder(true);
+    let uri = "http://192.0.2.1:80/sub".parse().unwrap();
+    let e = super::Client::plain()
+        .connect(&uri, std::time::Duration::from_secs(1))
+        .await
+        .err()
+        .unwrap();
+    assert!(e.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(honk_outbound::util::socket_protection_refused)
+    }));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

@@ -293,7 +293,6 @@ impl std::ops::Deref for AnyTlsPool {
 /// tune by load test).
 pub(crate) const MAX_STREAMS_PER_SESSION: usize = 128;
 
-#[cfg(feature = "flow-observation")]
 struct StreamObservation {
     observer: crate::runtime::flow_observation::FlowObserver,
     uot: bool,
@@ -358,6 +357,10 @@ pub(crate) struct AnyTlsSession {
     /// active_streams counter — a permit outlives the counter's races).
     stream_permits: Arc<tokio::sync::Semaphore>,
     capacity_notify: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    after_acquire: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    drain_checked: tokio::sync::Notify,
     /// Shared across every physical session retained or draining under the
     /// originating node pool.
     inbound_payload_budget: Arc<InboundPayloadBudget>,
@@ -371,7 +374,6 @@ pub(crate) struct AnyTlsSession {
     rx_frame_seq: AtomicU64,
     silence: parking_lot::Mutex<Option<(u64, crate::SharedError)>>,
     task_scope: crate::runtime::TaskScope,
-    #[cfg(feature = "flow-observation")]
     observations: parking_lot::Mutex<HashMap<u32, StreamObservation>>,
 }
 
@@ -413,13 +415,16 @@ impl AnyTlsSession {
             stream_permits: Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_SESSION)),
             idle: crate::session::IdleClock::new(),
             capacity_notify: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            after_acquire: Default::default(),
+            #[cfg(test)]
+            drain_checked: Default::default(),
             inbound_payload_budget,
             inbound_budget_epoch: AtomicU64::new(0),
             demux: Mutex::new(None),
             rx_frame_seq: AtomicU64::new(0),
             silence: parking_lot::Mutex::new(None),
             task_scope: crate::runtime::TaskScope::capture(),
-            #[cfg(feature = "flow-observation")]
             observations: parking_lot::Mutex::new(HashMap::new()),
         });
         session.inbound_payload_budget.register(&session);
@@ -442,7 +447,6 @@ impl AnyTlsSession {
         Ok(session)
     }
 
-    #[cfg(feature = "flow-observation")]
     fn observe_request(&self, sid: u32, uot: bool) {
         let mut observations = self.observations.lock();
         let Some(observation) = observations.get_mut(&sid) else {
@@ -465,7 +469,6 @@ impl AnyTlsSession {
         }
     }
 
-    #[cfg(feature = "flow-observation")]
     fn observe_synack(&self, sid: u32, accepted: bool) {
         let mut observations = self.observations.lock();
         let Some(observation) = observations.get_mut(&sid) else {
@@ -486,22 +489,9 @@ impl AnyTlsSession {
         }
     }
 
-    #[cfg(feature = "flow-observation")]
     fn end_observation(&self, sid: u32) {
         self.observations.lock().remove(&sid);
     }
-
-    #[cfg(not(feature = "flow-observation"))]
-    #[inline]
-    fn observe_request(&self, _sid: u32, _uot: bool) {}
-
-    #[cfg(not(feature = "flow-observation"))]
-    #[inline]
-    fn observe_synack(&self, _sid: u32, _accepted: bool) {}
-
-    #[cfg(not(feature = "flow-observation"))]
-    #[inline]
-    fn end_observation(&self, _sid: u32) {}
 
     #[cfg(test)]
     fn flush_initial_settings_for_test(&self) -> std::io::Result<()> {
@@ -792,8 +782,7 @@ impl AnyTlsSession {
             anyhow::bail!("AnyTLS session {} is closed", self.seq);
         }
         let sid = self.next_sid.fetch_add(1, Ordering::Relaxed) + 1;
-        #[cfg(feature = "flow-observation")]
-        if let Some(observer) = crate::runtime::flow_observation::current() {
+        if let Some(observer) = crate::runtime::flow_observation::target_observer() {
             self.observations.lock().insert(
                 sid,
                 StreamObservation {
@@ -1085,7 +1074,6 @@ impl AnyTlsSession {
             handle.abort();
         }
         self.clear_synack_pending();
-        #[cfg(feature = "flow-observation")]
         self.observations.lock().clear();
         self.writer_q.close();
         if let Some(notify) = self.capacity_notify.get() {
@@ -1206,7 +1194,12 @@ fn server_synack_setting(data: &[u8]) -> Option<bool> {
 
 impl crate::session::ManagedSession for AnyTlsSession {
     fn active_streams(&self) -> usize {
-        MAX_STREAMS_PER_SESSION - self.stream_permits.available_permits()
+        let count = self.active_streams();
+        #[cfg(test)]
+        if count != 0 && self.state() == crate::session::SessionState::Draining {
+            self.drain_checked.notify_one();
+        }
+        count
     }
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
@@ -1258,8 +1251,15 @@ impl crate::session::ManagedSession for AnyTlsSession {
             return None;
         }
         let permit = Arc::clone(&self.stream_permits).try_acquire_owned().ok()?;
+        #[cfg(test)]
+        if let Some(hook) = self.after_acquire.get() {
+            hook();
+        }
         if self.state() != SessionState::Active {
             drop(permit);
+            if let Some(notify) = self.capacity_notify.get() {
+                notify.notify_waiters();
+            }
             return None;
         }
         self.idle.stream_opened();
@@ -1333,9 +1333,11 @@ impl super::MuxSession for AnyTlsSession {
                 session: self,
                 sid,
                 receive: tokio::sync::Mutex::new(UotReceiveState::new(rx)),
+                backlog: AtomicBool::new(false),
                 setup: tokio::sync::Mutex::new(Some(setup)),
                 target,
                 target_domain: target_domain.map(str::to_string),
+                reply_ports: Default::default(),
                 _permit: permit,
             }))
         }
@@ -1371,6 +1373,26 @@ async fn dial_session(
     })
     .await
     .map_err(|_| anyhow::anyhow!("AnyTLS session dial timed out after {timeout:?}"))?
+}
+
+async fn dial_runtime_session(
+    runtime: Arc<crate::runtime::NodeRuntime>,
+    timeout: Duration,
+) -> anyhow::Result<Arc<AnyTlsSession>> {
+    let node = &runtime.node;
+    let pool = runtime.anytls_pool()?;
+    let addr = format!("{}:{}", node.host(), node.port);
+    runtime
+        .transport_quality()
+        .scope(dial_session(
+            node,
+            &addr,
+            timeout,
+            Some(runtime.anytls_tls_connector()?),
+            pool.padding_state(),
+            pool.inbound_payload_budget(),
+        ))
+        .await
 }
 
 fn authentication_payload(password: &str, padding: &PaddingScheme) -> Vec<u8> {
@@ -1663,25 +1685,8 @@ impl WarmableOutbound for AnyTlsHandler {
         connect_timeout: Duration,
         _requirement: WarmRequirement,
     ) -> anyhow::Result<()> {
-        let node = Arc::clone(&runtime.node);
-        let addr = format!("{}:{}", node.host(), node.port);
-        let dial_runtime = Arc::clone(&runtime);
-        let pool = runtime.anytls_pool()?;
-        let padding_state = pool.padding_state();
-        let inbound_payload_budget = pool.inbound_payload_budget();
-        Self::warm_pool_with(runtime, move || async move {
-            let tls_connector = dial_runtime.anytls_tls_connector()?;
-            dial_runtime
-                .transport_quality()
-                .scope(dial_session(
-                    &node,
-                    &addr,
-                    connect_timeout,
-                    Some(tls_connector),
-                    padding_state,
-                    inbound_payload_budget,
-                ))
-                .await
+        Self::warm_pool_with(runtime.clone(), move || {
+            dial_runtime_session(runtime, connect_timeout)
         })
         .await
     }
@@ -1711,50 +1716,16 @@ impl TcpOutbound for AnyTlsHandler {
         connect_timeout: Duration,
     ) -> anyhow::Result<ProxyStream> {
         let pool = runtime.anytls_pool()?;
-        let node = Arc::clone(&runtime.node);
         if !runtime.is_ephemeral() {
-            Self::ensure_janitor(&node, &pool, Some(Arc::clone(&runtime)));
+            Self::ensure_janitor(&runtime.node, &pool, Some(Arc::clone(&runtime)));
         }
-        let dial_node = Arc::clone(&node);
-        let dial_addr = format!("{}:{}", node.host(), node.port);
-        let dial_runtime = Arc::clone(&runtime);
-        let padding_state = pool.padding_state();
-        let inbound_payload_budget = pool.inbound_payload_budget();
-        let domain = target_domain.map(str::to_string);
         let stream = pool
             .open_with(
-                move || {
-                    let node = Arc::clone(&dial_node);
-                    let addr = dial_addr.clone();
-                    let runtime = Arc::clone(&dial_runtime);
-                    let padding_state = Arc::clone(&padding_state);
-                    let inbound_payload_budget = Arc::clone(&inbound_payload_budget);
-                    async move {
-                        let tls_connector = runtime.anytls_tls_connector()?;
-                        runtime
-                            .transport_quality()
-                            .scope(dial_session(
-                                &node,
-                                &addr,
-                                connect_timeout,
-                                Some(tls_connector),
-                                padding_state,
-                                inbound_payload_budget,
-                            ))
-                            .await
-                    }
-                },
-                move |session, permit| {
-                    let domain = domain.clone();
-                    async move { session.open_stream(permit, target, domain.as_deref()).await }
-                },
+                move || dial_runtime_session(runtime, connect_timeout),
+                move |session, permit| session.open_stream(permit, target, target_domain),
             )
             .await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 }
 

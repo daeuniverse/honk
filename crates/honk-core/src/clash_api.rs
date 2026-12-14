@@ -31,8 +31,8 @@ use honk_config::group::GroupPolicy;
 use honk_config::node::{Group, Node};
 use honk_config::types::NodeProtocol;
 use honk_outbound::alive::{AliveDialerSet, HealthCheckError, IpVersion, ProbeDomain, ProbeTicket};
+use honk_outbound::group::GroupManager;
 use honk_outbound::group::SelectionNetwork;
-use honk_outbound::group::{GroupManager, SharedGroupManager};
 use honk_outbound::urltest::{
     urltest_group_with_feedback, urltest_node_in_generation_with_feedback,
 };
@@ -76,21 +76,12 @@ impl Default for StreamSamplers {
 use crate::mode::{DatapathFlagsHandle, ModeState, SharedModeState};
 
 pub struct ClashState {
-    pub config: Arc<tokio::sync::RwLock<Arc<Config>>>,
-    /// Access only while holding `config`; reload publishes both under that lock.
-    pub diagnostics: crate::config_diagnostics::SharedDiagnostics,
+    pub published: crate::control::PublishedGenerationHandle,
     pub stats: Arc<crate::stats::StatsManager>,
     pub alive_set: Arc<AliveDialerSet>,
-    /// Hot-swappable group manager cell; a config reload swaps the inner
-    /// manager and this API sees the new groups on the next request.
-    pub group_manager: SharedGroupManager,
     pub cache_db: Option<Arc<crate::state::cache::CacheDb>>,
     pub connection_tracker: Arc<crate::connection_tracker::ConnectionTracker>,
     pub proxy_registry: Arc<honk_outbound::proxy::ProxyRegistry>,
-    /// Hot-swappable runtime generation cell; delay measurements resolve
-    /// their node's runtime through it so session protocols probe over the
-    /// same generation-warm session the data path uses.
-    pub runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     /// Shared clash mode + GLOBAL selection (also held by the control
     /// plane, which applies the mode override on the outbound path).
     pub mode_state: SharedModeState,
@@ -104,9 +95,6 @@ pub struct ClashState {
     pub connection_pool: Arc<crate::pool::ConnectionPool>,
     /// External UI directory (`experimental.clash_api.external_ui`).
     pub external_ui: String,
-    /// Traffic router; the external-UI download routes its fetch through it
-    /// like user traffic.
-    pub router: Arc<tokio::sync::RwLock<crate::routing::Router>>,
     /// Active-level handle for the Clash API tracing layer.
     pub log_handle: logs::ClashLogHandle,
     pub dns_service: crate::dns::DnsService,
@@ -157,11 +145,8 @@ pub fn router(state: Arc<ClashState>) -> Router {
         {
             *owner = Some(ui::spawn_ui_download_if_needed(ui::UiDownloadContext {
                 external_ui: state.external_ui.clone(),
-                router: state.router.clone(),
-                config: state.config.clone(),
-                group_manager: state.group_manager.clone(),
+                published: state.published.clone(),
                 proxy_registry: state.proxy_registry.clone(),
-                runtime_registry: state.runtime_registry.clone(),
             }));
         }
         app = app
@@ -188,11 +173,14 @@ pub fn router(state: Arc<ClashState>) -> Router {
         .with_state(state)
 }
 
-async fn bind_listener(
+fn bind_listener(
     listen: std::net::SocketAddr,
+    config: &Config,
     connection_tracker: &crate::connection_tracker::ConnectionTracker,
 ) -> Option<tokio::net::TcpListener> {
-    match tokio::net::TcpListener::bind(listen).await {
+    match honk_outbound::util::bind_tcp_listener(listen, config.required_socket_mark())
+        .and_then(tokio::net::TcpListener::from_std)
+    {
         Ok(listener) => {
             connection_tracker.enable();
             Some(listener)
@@ -205,7 +193,12 @@ async fn bind_listener(
 }
 
 pub async fn serve(state: Arc<ClashState>, listen: std::net::SocketAddr) {
-    let Some(listener) = bind_listener(listen, &state.connection_tracker).await else {
+    let listener = {
+        let published = state.published.load();
+        let config = &published.config;
+        bind_listener(listen, config, &state.connection_tracker)
+    };
+    let Some(listener) = listener else {
         return;
     };
     let app = router(state.clone());
@@ -337,10 +330,29 @@ async fn version() -> Json<serde_json::Value> {
 
 /// GET /configs — current configuration snapshot in Clash-compatible format.
 async fn get_configs(State(s): State<Arc<ClashState>>) -> Json<serde_json::Value> {
-    // Reload publishes settings and diagnostic provenance under this lock.
-    let config = s.config.read().await;
+    // Mode is mutable and must correspond to the same completed publication.
+    let _flags = s.datapath_flags.publication().await;
+    let published = s.published.load();
+    let config = &published.config;
     let mode = s.mode_state.read().mode.clone();
-    let diagnostics = s.diagnostics.read().snapshot(&config.subscriptions);
+    let diagnostics = published
+        .diagnostics
+        .snapshot(published.generation, &config.subscriptions);
+    let tun = config
+        .datapath
+        .as_ref()
+        .and_then(honk_config::datapath::DatapathConfig::tun);
+    let tun_config = tun.map_or_else(
+        || serde_json::json!({"enable": false}),
+        |tun| {
+            serde_json::json!({
+                "enable": true,
+                "device": tun.name,
+                "mtu": tun.mtu,
+                "stack": "honk",
+            })
+        },
+    );
     Json(serde_json::json!({
         "mode": mode,
         "mode-list": ["Rule", "Global", "Direct"],
@@ -348,10 +360,10 @@ async fn get_configs(State(s): State<Arc<ClashState>>) -> Json<serde_json::Value
         "socks-port": 0,
         "mixed-port": 0,
         "allow-lan": false,
-        "ipv6": false,
+        "ipv6": tun.is_none_or(|tun| tun.address6.is_some()),
         "bind-address": "*",
         "log-level": config.global.log_level,
-        "tun": {"enable": false},
+        "tun": tun_config,
         "honk-diagnostics": diagnostics,
     }))
 }
@@ -389,6 +401,9 @@ async fn patch_configs(State(s): State<Arc<ClashState>>, body: Bytes) -> Respons
                 .await
             {
                 Ok(_) => StatusCode::NO_CONTENT.into_response(),
+                Err(crate::control::client::ControlError::Unsupported) => {
+                    error_response(StatusCode::BAD_REQUEST, "mode target is unsupported")
+                }
                 Err(_) => error_response(StatusCode::SERVICE_UNAVAILABLE, "mode transition failed"),
             };
         }
@@ -416,6 +431,7 @@ fn clash_protocol_type(protocol: NodeProtocol) -> &'static str {
         NodeProtocol::Tuic => "Tuic",
         NodeProtocol::Juicity => "Juicity",
         NodeProtocol::AnyTLS => "AnyTLS",
+        NodeProtocol::WireGuard => "WireGuard",
         NodeProtocol::Direct => "Direct",
         NodeProtocol::Block => "Reject",
         NodeProtocol::Chain => "Chain",
@@ -501,8 +517,6 @@ fn build_group_proxy_info(
 ///
 /// Includes the per-node delay history (clash `{time, delay}` shape) so
 /// dashboards can render per-node latencies — group members included.
-/// `alive` is the TCP health of the address families that have a result,
-/// so a single-stack node reads as its one family.
 fn build_node_proxy_info(
     node: &Node,
     alive: &AliveDialerSet,
@@ -512,7 +526,7 @@ fn build_node_proxy_info(
         "name": node.name,
         "type": clash_protocol_type(node.protocol()),
         "udp": true,
-        "alive": alive.tcp_alive_any_measured(node.id),
+        "alive": alive.store().tcp_alive_any_measured(node.id),
         "history": [],
     });
     if let Some((latency, at)) = alive.clash_node_latency(node.id, registry) {
@@ -561,56 +575,57 @@ fn build_global_proxy_info(config: &Config, global_selection: &str) -> serde_jso
 }
 
 async fn get_proxies(State(s): State<Arc<ClashState>>) -> Json<serde_json::Value> {
-    let config = s.config.read().await;
+    let published = s.published.load();
+    let config = &published.config;
     let global_selection = s.mode_state.read().global_selection().to_owned();
-    let group_manager = s.group_manager.read().clone();
+    let group_manager = &published.group_manager;
     let mut proxies = serde_json::Map::new();
 
     // Emit every node as a top-level proxy — including group members. Clash
     // dashboards resolve group members through these entries to display node
     // names and per-node delay history (real Clash behaves the same way).
-    let registry = s.runtime_registry.read();
+    let registry = &published.runtime_registry;
     for node in &config.nodes {
         proxies.insert(
             node.name.clone(),
-            build_node_proxy_info(node, &s.alive_set, &registry),
+            build_node_proxy_info(node, &s.alive_set, registry),
         );
     }
-    drop(registry);
 
     for group in &config.groups {
         proxies.insert(
             group.name.clone(),
-            build_group_proxy_info(group, &group_manager, &s.alive_set),
+            build_group_proxy_info(group, group_manager, &s.alive_set),
         );
     }
 
     proxies.insert(
         "GLOBAL".to_string(),
-        build_global_proxy_info(&config, &global_selection),
+        build_global_proxy_info(config, &global_selection),
     );
 
     Json(serde_json::json!({"proxies": proxies}))
 }
 
 async fn get_proxy(State(s): State<Arc<ClashState>>, Path(name): Path<String>) -> Response {
-    let config = s.config.read().await;
-    let group_manager = s.group_manager.read().clone();
+    let published = s.published.load();
+    let config = &published.config;
+    let group_manager = &published.group_manager;
 
     if name == "GLOBAL" {
         let global_selection = s.mode_state.read().global_selection().to_owned();
-        return Json(build_global_proxy_info(&config, &global_selection)).into_response();
+        return Json(build_global_proxy_info(config, &global_selection)).into_response();
     }
 
     if let Some(group) = config.groups.iter().find(|g| g.name == name) {
-        return Json(build_group_proxy_info(group, &group_manager, &s.alive_set)).into_response();
+        return Json(build_group_proxy_info(group, group_manager, &s.alive_set)).into_response();
     }
 
     if let Some(node) = config.nodes.iter().find(|n| n.name == name) {
         return Json(build_node_proxy_info(
             node,
             &s.alive_set,
-            &s.runtime_registry.read(),
+            &published.runtime_registry,
         ))
         .into_response();
     }
@@ -662,10 +677,10 @@ async fn put_proxy(
                 ),
             };
         }
-        let config = s.config.read().await;
+        let published = s.published.load();
+        let config = &published.config;
         let valid = config.groups.iter().any(|g| g.name == body.name)
             || config.nodes.iter().any(|n| n.name == body.name);
-        drop(config);
         if !valid {
             return error_response(StatusCode::BAD_REQUEST, "unknown proxy name");
         }
@@ -747,13 +762,13 @@ fn capture_delay_leaves<'a>(
         .collect()
 }
 
-fn reselect_urltest(s: &ClashState, captured: &Arc<GroupManager>, name: &str) {
+async fn reselect_urltest(s: &ClashState, captured: &Arc<GroupManager>, name: &str) {
     if captured.get_group_policy(name) != Some(GroupPolicy::URLTest) {
         return;
     }
-    // Keep the manager published through selection and its activity update.
-    let published = s.group_manager.read();
-    if Arc::ptr_eq(&published, captured) {
+    let _mode = s.datapath_flags.publication().await;
+    let published = s.published.load();
+    if Arc::ptr_eq(&published.group_manager, captured) {
         let _ = captured.select_node_for_domain(name, ProbeDomain::Tcp, IpVersion::V4);
     }
 }
@@ -779,42 +794,38 @@ async fn proxy_delay(
     query: DelayQuery,
     cancel: honk_outbound::alive::ProbeCancellation,
 ) -> Response {
-    let config = s.config.read().await;
-
-    if let Some(node) = config.nodes.iter().find(|n| n.name == name).cloned() {
-        let (group_manager, generation, ticket) = {
-            let manager = s.group_manager.read();
-            let (generation, ticket) = s.alive_set.clash_node_ticket(&node, &s.runtime_registry);
-            (Arc::clone(&manager), generation, ticket)
-        };
-        drop(config);
+    let published = s.published.load();
+    if let Some(node) = published
+        .config
+        .nodes
+        .iter()
+        .find(|n| n.name == name)
+        .cloned()
+    {
+        let group_manager = &published.group_manager;
+        let generation = &published.runtime_registry;
+        let ticket = s.alive_set.clash_node_ticket(&node, generation);
         let Some(entry) = s.proxy_registry.find(node.protocol()) else {
             return error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no handler for the node protocol",
             );
         };
-        let tcp = entry.tcp.clone();
-        let warmable = entry.warmable.clone();
         let measured = urltest_node_in_generation_with_feedback(
-            &generation,
+            generation,
             &node,
-            tcp.as_ref(),
-            warmable.as_deref(),
+            entry,
+            entry.has_warmable().then_some(entry),
             &query.url,
             query.timeout(),
-            &group_manager,
+            group_manager,
             cancel.clone(),
         )
         .await;
         return match measured {
             Ok(measurement) => {
-                s.alive_set.record_urltest_latency(
-                    &s.runtime_registry,
-                    &generation,
-                    &ticket,
-                    measurement,
-                );
+                s.alive_set
+                    .record_urltest_latency(generation, &ticket, measurement);
                 Json(serde_json::json!({"delay": delay_ms(measurement.latency)})).into_response()
             }
             Err(e) => error_response(
@@ -824,7 +835,15 @@ async fn proxy_delay(
         };
     }
 
-    group_delay(&s, config, &name, &query, cancel, GroupDelayView::Selected).await
+    group_delay(
+        &s,
+        published,
+        &name,
+        &query,
+        cancel,
+        GroupDelayView::Selected,
+    )
+    .await
 }
 
 /// GET /group/{name}/delay — clash-meta group delay test: measures every
@@ -840,8 +859,16 @@ async fn get_group_delay(
     let owner = Arc::clone(&s.alive_set);
     owner
         .run_external_probe(move |cancel| async move {
-            let config = s.config.read().await;
-            group_delay(&s, config, &name, &query, cancel, GroupDelayView::Members).await
+            let published = s.published.load();
+            group_delay(
+                &s,
+                published,
+                &name,
+                &query,
+                cancel,
+                GroupDelayView::Members,
+            )
+            .await
         })
         .await
         .unwrap_or_else(health_probe_error)
@@ -854,47 +881,45 @@ enum GroupDelayView {
 
 async fn group_delay(
     s: &ClashState,
-    config: tokio::sync::RwLockReadGuard<'_, Arc<Config>>,
+    published: Arc<crate::control::PublishedGeneration>,
     name: &str,
     query: &DelayQuery,
     cancel: honk_outbound::alive::ProbeCancellation,
     view: GroupDelayView,
 ) -> Response {
-    if !config.groups.iter().any(|group| group.name == name) {
+    if !published
+        .config
+        .groups
+        .iter()
+        .any(|group| group.name == name)
+    {
         let reason = match view {
             GroupDelayView::Selected => "proxy not found",
             GroupDelayView::Members => "group not found",
         };
         return error_response(StatusCode::NOT_FOUND, reason);
     }
-    let members;
-    let (group_manager, generation, leaves) = {
-        let manager = s.group_manager.read();
-        let registry = s.runtime_registry.read();
-        members = manager.delay_test_members(name);
-        let leaves = capture_delay_leaves(&s.alive_set, &members);
-        (Arc::clone(&manager), Arc::clone(&registry), leaves)
-    };
+    let group_manager = &published.group_manager;
+    let members = group_manager.delay_test_members(name);
+    let leaves = capture_delay_leaves(&s.alive_set, &members);
     if members.is_empty() && matches!(view, GroupDelayView::Selected) {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "group has no members");
     }
-    drop(config);
     let results = urltest_group_with_feedback(
         &leaves,
-        &generation,
-        &s.runtime_registry,
+        &published.runtime_registry,
         &s.proxy_registry,
         &s.alive_set,
         &query.url,
         query.timeout(),
-        Arc::clone(&group_manager),
+        Arc::clone(group_manager),
         cancel.clone(),
     )
     .await;
     if cancel.is_cancelled() {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "delay test was cancelled");
     }
-    reselect_urltest(s, &group_manager, name);
+    reselect_urltest(s, group_manager, name).await;
     if matches!(view, GroupDelayView::Selected) {
         // The selected tag may name a subgroup; the latency belongs to its leaf.
         let current = group_manager
@@ -923,7 +948,8 @@ async fn group_delay(
 }
 
 async fn get_rules(State(s): State<Arc<ClashState>>) -> Json<serde_json::Value> {
-    let config = s.config.read().await;
+    let published = s.published.load();
+    let config = &published.config;
     let rules = config
         .routing
         .rules
@@ -957,7 +983,8 @@ fn udp_histogram_json(histogram: &crate::stats::UdpLatencyHistogramSnapshot) -> 
 /// standard; handy for headless ops.
 async fn get_outbound_stats(State(s): State<Arc<ClashState>>) -> Json<serde_json::Value> {
     let snap = s.stats.snapshot();
-    let group_manager = s.group_manager.read().clone();
+    let published = s.published.load();
+    let group_manager = &published.group_manager;
     let score_cache = group_manager.score_cache_snapshot();
     let score_groups: Vec<_> = group_manager
         .score_reason_snapshot()
@@ -1019,11 +1046,21 @@ async fn get_outbound_stats(State(s): State<Arc<ClashState>>) -> Json<serde_json
     let dns = crate::stats::dns::dns_snapshot();
     let warm = s
         .stats
-        .warm_snapshot(&s.runtime_registry.read().clone(), &s.connection_pool);
+        .warm_snapshot(&published.runtime_registry, &s.connection_pool);
     let quic = honk_outbound::quic::quic_stats_snapshot();
     Json(serde_json::json!({
         "outbounds": per_outbound,
+        "xdp": s.stats.xdp_json(true),
         "dns": {
+            "exchange_budget_exceeded": dns.exchange_budget_exceeded,
+            "parallel_loser_cancelled": dns.parallel_loser_cancelled,
+            "fallback_hedged": dns.fallback_hedged,
+            "persistence_oversize_dropped": dns.persistence_oversize_dropped,
+            "swr_refresh_dropped": dns.swr_refresh_dropped,
+            "swr_refresh_failed": dns.swr_refresh_failed,
+            "node_host_lookup_failed": dns.node_host_lookup_failed,
+            "cache_bypassed": dns.cache_bypassed,
+            "projection_suppressed": dns.projection_suppressed,
             "socketAdmission": {
                 "refused": dns.socket_admission_refused,
                 "timeouts": dns.socket_admission_timeout,
@@ -1388,10 +1425,7 @@ fn spawn_connection_sampler(
 async fn delete_connections(State(s): State<Arc<ClashState>>) -> StatusCode {
     let summary = s
         .connection_tracker
-        .close_matching(
-            &crate::connection_tracker::ConnectionFilter::default(),
-            usize::MAX,
-        )
+        .close_matching(Default::default(), usize::MAX)
         .await
         .expect("all current tracked entries fit usize");
     if summary.failed {
@@ -1688,10 +1722,10 @@ async fn get_dns_query(
         },
     };
 
-    let query = crate::dns::forwarder::build_dns_query(&name, qtype);
+    let query = honk_dns::wire::build_dns_query(&name, qtype);
     let result = s
         .dns_service
-        .resolve(&query, crate::dns::query::IngressProfile::Api)
+        .resolve(&query, honk_dns::query::IngressProfile::Api)
         .await;
     match result {
         Ok(resp) => Json(doh::response_json(&name, qtype, &resp)).into_response(),
@@ -1734,10 +1768,11 @@ async fn flush_dns(State(s): State<Arc<ClashState>>) -> StatusCode {
 /// sub-groups appear under their own tag (their representative leaf
 /// supplies the delay history), matching the `all` member list.
 async fn get_proxy_providers(State(s): State<Arc<ClashState>>) -> Json<serde_json::Value> {
-    let config = s.config.read().await;
-    let gm = s.group_manager.read().clone();
+    let published = s.published.load();
+    let config = &published.config;
+    let gm = &published.group_manager;
     let mut providers = serde_json::Map::new();
-    let registry = s.runtime_registry.read();
+    let registry = &published.runtime_registry;
 
     for group in &config.groups {
         let members = gm.delay_test_members(&group.name);
@@ -1748,7 +1783,7 @@ async fn get_proxy_providers(State(s): State<Arc<ClashState>>) -> Json<serde_jso
         let proxies: Vec<serde_json::Value> = members
             .iter()
             .map(|(tag, leaf)| {
-                let mut info = build_node_proxy_info(leaf, &s.alive_set, &registry);
+                let mut info = build_node_proxy_info(leaf, &s.alive_set, registry);
                 info["name"] = serde_json::Value::String(tag.clone());
                 info
             })
@@ -1782,11 +1817,58 @@ mod sampler_tests {
         let tracker = crate::connection_tracker::ConnectionTracker::new();
 
         assert!(
-            bind_listener(occupied.local_addr().unwrap(), &tracker)
-                .await
-                .is_none()
+            bind_listener(occupied.local_addr().unwrap(), &Config::default(), &tracker).is_none()
         );
         assert!(!tracker.is_enabled());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+    #[test]
+    #[ignore = "requires real SO_MARK in the disposable VM; run via just test-netns"]
+    fn netns_tun_listener_marks_accepted_sockets() {
+        std::thread::spawn(|| {
+            crate::test_support::netns::enter_with_loopback().unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut config = honk_config::parser::parse_dae_config(
+                        "global { nfqueue_enable: false }\n\
+                         datapath {\n tun {\n\
+                         name: honk0\n address4: 198.18.0.1/32\n table: 202\n\
+                         rule_priority: 10000\n capture { 0.0.0.0/0 }\n }\n }",
+                    )
+                    .unwrap();
+                    config.global.so_mark_from_dae = 0x37ff_ffff;
+                    for listen in ["127.0.0.1:0", "[::1]:0"] {
+                        let tracker = crate::connection_tracker::ConnectionTracker::new();
+                        let listener =
+                            bind_listener(listen.parse().unwrap(), &config, &tracker).unwrap();
+                        assert!(tracker.is_enabled());
+                        assert_eq!(
+                            socket2::SockRef::from(&listener).mark().unwrap(),
+                            config.global.effective_so_mark()
+                        );
+                        tokio::time::timeout(Duration::from_secs(2), async {
+                            let client =
+                                tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                                    .await
+                                    .unwrap();
+                            let (accepted, _) = listener.accept().await.unwrap();
+                            assert_eq!(
+                                socket2::SockRef::from(&accepted).mark().unwrap(),
+                                config.global.effective_so_mark()
+                            );
+                            drop(client);
+                        })
+                        .await
+                        .unwrap();
+                    }
+                });
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

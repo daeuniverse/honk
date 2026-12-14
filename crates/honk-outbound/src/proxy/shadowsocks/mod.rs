@@ -26,26 +26,30 @@
 //! <https://shadowsocks.org/doc/sip022.html>
 
 mod aead2022;
+mod datagram;
 mod stream;
 
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use async_trait::async_trait;
 use hkdf::Hkdf;
 use honk_config::node::Node;
 use rand::Rng;
 use sha1::Sha1;
 use std::fmt;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncWriteExt;
+use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tracing::debug;
 
 use super::addr;
-use super::packet::send_with_admission_check;
+use super::datagram as wire;
 use super::{
-    AsyncReadWrite, MultiTargetTransport, PacketOutbound, PacketTransport, PreparedUdpTransport,
-    ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound, TunnelDialOptions,
+    AsyncReadWrite, BufferedDuplex, MultiTargetTransport, PacketOutbound, PacketTransport,
+    PreparedUdpTransport, ProbeableOutbound, ProxyStream, SharedSourceOutbound, TcpOutbound,
+    TunnelDialOptions,
 };
 use aead2022::{Ss2022Method, Ss2022UdpSession};
 
@@ -62,30 +66,64 @@ pub(crate) fn is_2022_method(method: &str) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CipherKind {
+    Aes128,
+    Aes256,
+    ChaCha,
+}
+
+impl CipherKind {
+    fn parse(method: &str) -> anyhow::Result<Self> {
+        match method.to_ascii_lowercase().as_str() {
+            "aes-128-gcm" | "2022-blake3-aes-128-gcm" => Ok(Self::Aes128),
+            "aes-256-gcm" | "2022-blake3-aes-256-gcm" => Ok(Self::Aes256),
+            "chacha20-ietf-poly1305" | "chacha20-poly1305" | "2022-blake3-chacha20-poly1305" => {
+                Ok(Self::ChaCha)
+            }
+            _ => anyhow::bail!("unsupported Shadowsocks cipher: {}", method),
+        }
+    }
+
+    fn key_len(self) -> usize {
+        if self == Self::Aes128 { 16 } else { 32 }
+    }
+
+    fn keyed(self, key: &[u8]) -> anyhow::Result<AeadCipher> {
+        use boring::aead::{AeadCtx, Algorithm};
+        Ok(match self {
+            Self::Aes128 => {
+                AeadCipher::Aes128Gcm(AeadCtx::new_default_tag(&Algorithm::aes_128_gcm(), key)?)
+            }
+            Self::Aes256 => {
+                AeadCipher::Aes256Gcm(AeadCtx::new_default_tag(&Algorithm::aes_256_gcm(), key)?)
+            }
+            Self::ChaCha => AeadCipher::ChaCha20Poly1305(AeadCtx::new_default_tag(
+                &Algorithm::chacha20_poly1305(),
+                key,
+            )?),
+        })
+    }
+}
+
 /// Cipher configuration shared by all supported AEAD methods.
 pub(crate) struct CipherConf {
     pub(crate) key_len: usize,
     pub(crate) salt_len: usize,
     pub(crate) nonce_len: usize,
+    #[cfg(test)]
     pub(crate) tag_len: usize,
 }
 
 impl CipherConf {
     pub(crate) fn for_method(method: &str) -> anyhow::Result<Self> {
-        let key_len = match method.to_lowercase().as_str() {
-            "aes-128-gcm" | "2022-blake3-aes-128-gcm" => 16,
-            "aes-256-gcm"
-            | "chacha20-ietf-poly1305"
-            | "chacha20-poly1305"
-            | "2022-blake3-aes-256-gcm"
-            | "2022-blake3-chacha20-poly1305" => 32,
-            _ => anyhow::bail!("unsupported Shadowsocks cipher: {}", method),
-        };
+        let key_len = CipherKind::parse(method)?.key_len();
         Ok(Self {
             key_len,
             salt_len: key_len,
             nonce_len: 12,
-            tag_len: 16,
+            #[cfg(test)]
+            tag_len: aead2022::TAG_LEN,
         })
     }
 }
@@ -111,33 +149,7 @@ fn aead_err(_: boring::error::ErrorStack) -> aes_gcm::aead::Error {
 
 impl AeadCipher {
     pub(crate) fn new(method: &str, key: &[u8]) -> anyhow::Result<Self> {
-        use boring::aead::Algorithm;
-        match method.to_lowercase().as_str() {
-            "aes-128-gcm" | "2022-blake3-aes-128-gcm" => Ok(AeadCipher::Aes128Gcm(
-                boring::aead::AeadCtx::new_default_tag(&Algorithm::aes_128_gcm(), key)?,
-            )),
-            "aes-256-gcm" | "2022-blake3-aes-256-gcm" => Ok(AeadCipher::Aes256Gcm(
-                boring::aead::AeadCtx::new_default_tag(&Algorithm::aes_256_gcm(), key)?,
-            )),
-            "chacha20-ietf-poly1305" | "chacha20-poly1305" | "2022-blake3-chacha20-poly1305" => {
-                Ok(AeadCipher::ChaCha20Poly1305(
-                    boring::aead::AeadCtx::new_default_tag(&Algorithm::chacha20_poly1305(), key)?,
-                ))
-            }
-            _ => anyhow::bail!("unsupported Shadowsocks cipher: {}", method),
-        }
-    }
-
-    #[cfg(feature = "rprx")]
-    pub(crate) fn new_vless(use_aes: bool, key: &[u8]) -> anyhow::Result<Self> {
-        Self::new(
-            if use_aes {
-                "aes-256-gcm"
-            } else {
-                "chacha20-poly1305"
-            },
-            key,
-        )
+        CipherKind::parse(method)?.keyed(key)
     }
 
     /// XChaCha20-Poly1305 with a 24-byte nonce, used by the Shadowsocks 2022
@@ -212,25 +224,30 @@ impl AeadCipher {
         aad: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), aes_gcm::aead::Error> {
+        let start = out.len();
+        out.extend_from_slice(plaintext);
+        out.resize(out.len() + 16, 0);
+        self.seal_in_place(nonce, &mut out[start..], aad)
+    }
+
+    fn seal_in_place(
+        &self,
+        nonce: &[u8],
+        frame: &mut [u8],
+        aad: &[u8],
+    ) -> Result<(), aes_gcm::aead::Error> {
+        let (body, tag) = frame.split_at_mut(frame.len() - 16);
         match self {
-            AeadCipher::Aes128Gcm(c)
-            | AeadCipher::Aes256Gcm(c)
-            | AeadCipher::ChaCha20Poly1305(c) => boring_seal_into(c, nonce, plaintext, aad, out),
-            AeadCipher::XChaCha20Poly1305(c) => {
+            Self::Aes128Gcm(c) | Self::Aes256Gcm(c) | Self::ChaCha20Poly1305(c) => {
+                c.seal_in_place(nonce, body, tag, aad).map_err(aead_err)?;
+            }
+            Self::XChaCha20Poly1305(c) => {
                 use aes_gcm::aead::AeadInOut;
-                out.extend_from_slice(plaintext);
-                let start = out.len() - plaintext.len();
-                let nonce: &chacha20poly1305::XNonce =
-                    nonce.try_into().map_err(|_| aes_gcm::aead::Error)?;
-                let tag = c.encrypt_inout_detached(
-                    nonce,
-                    aad,
-                    aes_gcm::aead::inout::InOutBuf::from(&mut out[start..]),
-                )?;
-                out.extend_from_slice(&tag);
-                Ok(())
+                let nonce = nonce.try_into().map_err(|_| aes_gcm::aead::Error)?;
+                tag.copy_from_slice(&c.encrypt_inout_detached(nonce, aad, body.into())?);
             }
         }
+        Ok(())
     }
 
     /// Decrypt `buf` in place (ciphertext+tag → plaintext, tag stripped) and
@@ -282,23 +299,6 @@ impl AeadCipher {
     }
 }
 
-/// BoringSSL in-place seal appending to `out` (shared by the three
-/// BoringSSL-backed variants).
-fn boring_seal_into(
-    ctx: &boring::aead::AeadCtx,
-    nonce: &[u8],
-    plaintext: &[u8],
-    aad: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<(), aes_gcm::aead::Error> {
-    out.extend_from_slice(plaintext);
-    out.resize(out.len() + 16, 0);
-    let start = out.len() - plaintext.len() - 16;
-    let (body, tag) = out[start..].split_at_mut(plaintext.len());
-    ctx.seal_in_place(nonce, body, tag, aad).map_err(aead_err)?;
-    Ok(())
-}
-
 impl fmt::Debug for AeadCipher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -313,6 +313,15 @@ impl fmt::Debug for AeadCipher {
 /// Shadowsocks proxy handler.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ShadowsocksHandler;
+
+pub(super) fn buffered_duplex(io: &mut dyn AsyncReadWrite) -> Option<&mut dyn BufferedDuplex> {
+    let any = io.as_any_mut()?;
+    if any.is::<stream::SsStream<TcpStream>>() {
+        Some(any.downcast_mut::<stream::SsStream<TcpStream>>()?)
+    } else {
+        Some(any.downcast_mut::<stream::SsStream<Box<dyn AsyncReadWrite>>>()?)
+    }
+}
 
 impl ShadowsocksHandler {
     pub fn new() -> Self {
@@ -346,52 +355,40 @@ impl ShadowsocksHandler {
         target: SocketAddr,
         target_domain: Option<&str>,
     ) -> anyhow::Result<ProxyStream> {
-        let prologue = async {
-            let stream: Box<dyn AsyncReadWrite> = if is_2022_method(method) {
-                let method_2022 = Ss2022Method::new(method, password)?;
-                Box::new(aead2022::dial_stream(server, method_2022, header).await?)
-            } else {
-                let conf = CipherConf::for_method(method)?;
-                let master_key = Self::master_key(password, conf.key_len);
-                let mut server = server;
+        let stream = if is_2022_method(method) {
+            let method_2022 = Ss2022Method::new(method, password)?;
+            aead2022::dial_stream(server, method_2022, header).await?
+        } else {
+            let conf = CipherConf::for_method(method)?;
+            let master_key = Self::master_key(password, conf.key_len);
+            let mut server = server;
 
-                // Legacy prologue: send salt and the header chunk, then return.
-                // The response salt is read from the read path (2022 parity) —
-                // servers may delay it until the first target payload, so
-                // reading it here would deadlock dial().
-                let mut send_salt = vec![0u8; conf.salt_len];
-                rand::rng().fill_bytes(&mut send_salt);
-                let mut send_subkey = vec![0u8; conf.key_len];
-                hkdf_sha1_derive(&master_key, &send_salt, &mut send_subkey);
-                let send_cipher = AeadCipher::new(method, &send_subkey)?;
-                server.write_all(&send_salt).await?;
+            // Legacy prologue: send salt and the header chunk, then return.
+            // The response salt is read from the read path (2022 parity) —
+            // servers may delay it until the first target payload, so
+            // reading it here would deadlock dial().
+            let mut send_salt = vec![0u8; conf.salt_len];
+            rand::rng().fill_bytes(&mut send_salt);
+            let mut send_subkey = vec![0u8; conf.key_len];
+            hkdf_sha1_derive(&master_key, &send_salt, &mut send_subkey);
+            let send_cipher = AeadCipher::new(method, &send_subkey)?;
+            server.write_all(&send_salt).await?;
 
-                let mut send_nonce = vec![0u8; conf.nonce_len];
-                stream::write_all_sealed(&mut server, &send_cipher, &mut send_nonce, &header)
-                    .await?;
-                server.flush().await?;
+            let mut send_nonce = vec![0u8; conf.nonce_len];
+            stream::write_all_sealed(&mut server, &send_cipher, &mut send_nonce, &header).await?;
+            server.flush().await?;
 
-                let prologue = stream::LegacyPrologue {
-                    conf,
-                    master_key,
-                    method: method.to_string(),
-                };
-                Box::new(stream::SsStream::new_legacy(
-                    server,
-                    send_cipher,
-                    send_nonce,
-                    prologue,
-                ))
+            let prologue = stream::LegacyPrologue {
+                conf,
+                master_key,
+                method: method.to_string(),
             };
-            anyhow::Ok(stream)
+            stream::SsStream::new_legacy(server, send_cipher, send_nonce, prologue)
         };
-        let stream =
-            crate::runtime::flow_observation::request_write(std::pin::pin!(prologue)).await?;
-        Ok(ProxyStream {
-            stream,
-            target_addr: target,
-            target_domain: target_domain.map(|s| s.to_string()),
-        })
+        crate::runtime::flow_observation::milestone(
+            crate::runtime::flow_observation::Milestone::TargetRequestSent,
+        );
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 }
 
@@ -471,13 +468,17 @@ impl SharedSourceOutbound for ShadowsocksHandler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
         speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let _ = speculative;
         // Nothing outside the transport owns its socket, so a losing
         // preparation closes it by dropping.
         let transport =
             Self::udp_transport(&runtime.node, target, target_domain, connect_timeout).await?;
-        Ok(PreparedUdpTransport::ready(Arc::new(transport)))
+        let transport = Arc::new(transport);
+        #[cfg(test)]
+        tests::native::observe_preparation(&transport);
+        Ok(PreparedUdpTransport::ready(transport))
     }
 }
 
@@ -543,7 +544,9 @@ impl ShadowsocksHandler {
         } else {
             "[::]:0".parse().expect("hardcoded IPv6 bind address")
         };
-        let outbound = crate::util::udp_marked_bind(bind_addr).await?;
+        let outbound = tokio::net::UdpSocket::from_std(
+            crate::util::udp_bind_for_peer(bind_addr, server_addr).await?,
+        )?;
         outbound.connect(server_addr).await?;
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TransportReady,
@@ -554,11 +557,12 @@ impl ShadowsocksHandler {
         );
         Ok(SsUdpTransport {
             socket: outbound,
-            crypto: tokio::sync::Mutex::new(crypto),
-            recv_buf: tokio::sync::Mutex::new(None),
+            crypto,
+            recv_buf: Default::default(),
             socks,
             target,
             target_domain: target_domain.map(Box::from),
+            reply_ports: Default::default(),
             server_addr,
         })
     }
@@ -572,12 +576,13 @@ impl ShadowsocksHandler {
 /// authenticated inner address names the real remote peer.
 struct SsUdpTransport {
     socket: tokio::net::UdpSocket,
-    crypto: tokio::sync::Mutex<SsUdpCrypto>,
-    recv_buf: tokio::sync::Mutex<Option<Vec<u8>>>,
+    crypto: SsUdpCrypto,
+    recv_buf: tokio::sync::Mutex<Option<Box<[u8]>>>,
     /// Pre-encoded address of the default `target`.
     socks: Vec<u8>,
     target: SocketAddr,
     target_domain: Option<Box<str>>,
+    reply_ports: addr::ReplyPorts,
     server_addr: SocketAddr,
 }
 
@@ -630,78 +635,46 @@ fn encode_socks_addr(
 }
 
 impl SsUdpTransport {
-    /// The one send path of both trait entry points: seal under the shared
-    /// crypto state, release it, then send.
-    async fn send_sealed(
-        &self,
-        socks: &[u8],
-        target_port: u16,
-        data: &[u8],
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        // The endpoint driver already serializes this flow's sends. Receive
-        // holds the shared cipher only for one decrypt, so awaiting that
-        // short critical section preserves datagrams without an unobservable
-        // overload drop or a per-packet task.
-        let mut crypto = self.crypto.lock().await;
-        let packet = crypto
-            .seal(socks, target_port, data)
-            .map_err(std::io::Error::other)?;
-        drop(crypto);
-        let sent = self
-            .socket
-            .send(&packet)
-            .await
-            .map_err(crate::proxy::send_size_refusal)?;
-        if sent != packet.len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "partial Shadowsocks UDP datagram send",
-            ));
-        }
-        if let Some(admitted) = admitted {
-            admitted.store(true, Ordering::Release);
-        }
-        Ok(())
-    }
-
-    async fn send(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        let domain = addr::dialed_name(self.target_domain.as_deref(), domain);
-        if target == self.target && domain == self.target_domain.as_deref() {
-            return self
-                .send_sealed(&self.socks, target.port(), data, admitted)
-                .await;
-        }
-        let mut socks = [0u8; MAX_SOCKS_ADDR_LEN];
-        let len = encode_socks_addr(target, domain, &mut socks)?;
-        self.send_sealed(&socks[..len], target.port(), data, admitted)
-            .await
-    }
-
-    /// The reply source a decoded inner address stands for, or `None` for a
-    /// domain other than the dialed one (never resolved: it names no IP).
-    fn reply_peer(&self, peer: &addr::SocksAddr) -> Option<SocketAddr> {
-        match peer {
-            addr::SocksAddr::V4(peer) => Some(SocketAddr::V4(*peer)),
-            addr::SocksAddr::V6(peer) => Some(match peer.ip().to_ipv4_mapped() {
-                Some(ip) => SocketAddr::new(ip.into(), peer.port()),
-                None => SocketAddr::V6(*peer),
-            }),
-            addr::SocksAddr::Domain(domain, port) => {
-                addr::dialed_domain_peer(self.target_domain.as_deref(), self.target, domain, *port)
+    fn decode(&self, wire: &mut [u8]) -> Option<(std::ops::Range<usize>, SocketAddr)> {
+        let n = wire.len();
+        let datagram = match self.crypto.open(wire) {
+            Ok(d) => d,
+            Err(e) => {
+                debug!(length = n, error = %e, "dropping invalid Shadowsocks UDP datagram");
+                return None;
             }
-        }
+        };
+        // Syntactically valid addresses have already spent their authenticated replay ID.
+        let peer = match datagram.peer {
+            addr::WireAddr::Ip(SocketAddr::V6(v6)) if v6.ip().to_ipv4_mapped().is_some() => {
+                SocketAddr::new(v6.ip().to_canonical(), v6.port())
+            }
+            addr::WireAddr::Ip(peer) => peer,
+            addr::WireAddr::Domain(name, port) => self
+                .reply_ports
+                .bind(self.target_domain.as_deref())
+                .peer(self.target, name, port)?,
+        };
+        let end = n - aead2022::TAG_LEN;
+        Some((end - datagram.payload.len()..end, peer))
     }
 }
 
-#[async_trait]
 impl PacketTransport for SsUdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+    fn max_payload_size(&self) -> u16 {
+        let header = match &self.crypto {
+            SsUdpCrypto::Legacy(c) => c.master_key.len(),
+            SsUdpCrypto::V2022(s) => s.header_len(),
+        };
+        65_507usize.saturating_sub(header + self.socks.len() + aead2022::TAG_LEN) as u16
+    }
+
+    fn receive_backlog(&self) -> bool {
+        super::datagram::backlog(&self.socket)
+    }
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }
@@ -712,93 +685,33 @@ impl PacketTransport for SsUdpTransport {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_sealed(&self.socks, self.target.port(), data, None)
-            .await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if send.current.is_some() && send.destination.is_none() {
+            return SendUdpFuture::Rejected(crate::proxy::PacketRejection::Policy);
+        }
+        let (target, domain) = send.target(self.target, self.target_domain.as_deref());
+        SendUdpFuture::Atomic(self, target, domain, send)
     }
 
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let mut recv_buf = self.recv_buf.lock().await;
-        // Core already supplies a full datagram buffer; only smaller callers
-        // need reusable ciphertext scratch separate from their plaintext output.
-        let mut scratch = if buf.len() >= UDP_PACKET_BUFFER_SIZE {
-            None
-        } else {
-            Some(recv_buf.get_or_insert_with(|| vec![0u8; UDP_PACKET_BUFFER_SIZE]))
-        };
-        // A datagram that fails to open (short, wrong key, replayed, bad
-        // address) or names an unprojectable source is that datagram's
-        // problem: the session and the endpoint stay valid, so drop it and
-        // keep receiving. Only the socket ends the transport.
-        loop {
-            let wire = match scratch.as_deref_mut() {
-                Some(scratch) => scratch.as_mut_slice(),
-                None => &mut *buf,
-            };
-            let n = self.socket.recv(wire).await?;
-            let opened = self.crypto.lock().await.open(&wire[..n]);
-            let datagram = match opened {
-                Ok(datagram) => datagram,
-                Err(error) => {
-                    debug!(
-                        "Shadowsocks UDP: dropping {} byte datagram for {}: {}",
-                        n, self.target, error
-                    );
-                    continue;
-                }
-            };
-            let Some(peer) = self.reply_peer(&datagram.peer) else {
-                debug!(
-                    "Shadowsocks UDP: dropping datagram from unmapped source {:?} for {}",
-                    datagram.peer, self.target
-                );
-                continue;
-            };
-            let payload = datagram.payload();
-            if payload.len() > buf.len() {
-                debug!(
-                    "Shadowsocks UDP: dropping {} byte payload for {} that exceeds the {} byte buffer",
-                    payload.len(),
-                    self.target,
-                    buf.len()
-                );
-                continue;
-            }
-            buf[..payload.len()].copy_from_slice(payload);
-            return Ok((payload.len(), peer));
-        }
+    fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        super::datagram::receive_packets(
+            &self.socket,
+            &self.recv_buf,
+            slots,
+            |_| Ok(()),
+            |wire| Ok(self.decode(wire)),
+            || Ok(()),
+        )
     }
 }
 
-#[async_trait]
 impl MultiTargetTransport for SsUdpTransport {
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        _confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        self.send(target, domain, data, admitted).await
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
     }
 
-    async fn send_to_checked(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&AtomicBool>,
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        let local_admitted = AtomicBool::new(false);
-        let admitted = admitted.unwrap_or(&local_admitted);
-        send_with_admission_check(
-            self.send(target, domain, data, Some(admitted)),
-            admitted,
-            current,
-        )
-        .await
+    fn atomic_datagrams(&self) -> Option<&dyn super::AtomicDatagrams> {
+        Some(self)
     }
 
     fn carrier_addr(&self) -> Option<SocketAddr> {
@@ -838,26 +751,22 @@ pub(crate) fn seal_chunks_into(
     Ok(())
 }
 
-/// Batched chunk-decrypting reader: reads whatever is available into
-/// `buf`, decrypts complete chunks in place, and compacts plaintext at the
-/// front; returns `(plaintext_len, carry)` — the first `plaintext_len`
-/// bytes of `buf` are ready for the client, and `carry` bytes after them
-/// hold an incomplete chunk to prepend to the next batch.
-///
-/// `pending_len` carries the already-decrypted length of an incomplete
-/// chunk across feeds: the length field is only ever decrypted once (the
-/// nonce must advance exactly once per chunk part).
-pub(crate) fn decrypt_chunks_in_place(
+#[cfg(test)]
+thread_local! { static CARRY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+// A caller's ReadBuf can publish only a prefix. Staging can serve the first
+// authenticated payload at its wire offset. In both layouts the tail stays put.
+fn decrypt_batch<const STAGED: bool>(
     cipher: &AeadCipher,
     nonce: &mut [u8],
     pending_len: &mut Option<u16>,
     buf: &mut [u8],
-    total: usize,
     tag_len: usize,
-) -> anyhow::Result<(usize, usize)> {
+) -> anyhow::Result<(usize, usize, usize, usize)> {
+    let total = buf.len();
     let len_field = 2 + tag_len;
     let mut pos = 0;
-    let mut out_len = 0;
+    let (mut plain_start, mut plain_end) = (0, 0);
     loop {
         let len = match *pending_len {
             Some(len) => len as usize,
@@ -883,18 +792,23 @@ pub(crate) fn decrypt_chunks_in_place(
             .map_err(|e| anyhow::anyhow!("decrypt payload failed: {:?}", e))?;
         increment_nonce(nonce);
         *pending_len = None;
-        // Compact plaintext to the front (out_len < pos always holds, since
-        // plaintext is shorter than ciphertext).
-        buf.copy_within(pos + len_field..pos + len_field + len, out_len);
-        out_len += len;
+        if len != 0 {
+            let start = pos + len_field;
+            if STAGED && plain_end == 0 {
+                plain_start = start;
+                plain_end = start;
+            } else {
+                buf.copy_within(start..start + len, plain_end);
+                #[cfg(test)]
+                if STAGED {
+                    tests::PLAIN_COMPACTION.set(tests::PLAIN_COMPACTION.get() + len);
+                }
+            }
+            plain_end += len;
+        }
         pos = chunk_end;
     }
-    // Move the unparsed remainder behind the plaintext.
-    let carry = total - pos;
-    if carry > 0 && pos != out_len {
-        buf.copy_within(pos..total, out_len);
-    }
-    Ok((out_len, carry))
+    Ok((plain_start, plain_end, pos, total - pos))
 }
 
 /// Derive a per-session subkey with HKDF-SHA1.
@@ -918,106 +832,116 @@ pub(crate) fn increment_nonce(nonce: &mut [u8]) {
 
 /// Legacy AEAD UDP encapsulation: `salt | AEAD(subkey)(addr | payload)`
 /// with a fresh random salt and an all-zero nonce per datagram.
-pub(crate) struct LegacyUdpCrypto {
-    method: String,
+struct LegacyUdpCrypto {
+    kind: CipherKind,
     master_key: Vec<u8>,
-    conf: CipherConf,
+}
+
+fn reserve_frame(wire: &mut Vec<u8>, overhead: usize, payload: usize) -> io::Result<()> {
+    let len = overhead
+        .checked_add(payload)
+        .filter(|n| *n < UDP_PACKET_BUFFER_SIZE)
+        .and_then(|n| wire.len().checked_add(n))
+        .filter(|n| *n <= UDP_PACKET_BUFFER_SIZE)
+        .ok_or(crate::proxy::PacketRejection::InvalidSize)?;
+    if len > wire.capacity() {
+        wire.reserve_exact(len.next_power_of_two() - wire.len());
+    }
+    Ok(())
 }
 
 impl LegacyUdpCrypto {
-    pub(crate) fn new(method: &str, password: &str) -> anyhow::Result<Self> {
-        let conf = CipherConf::for_method(method)?;
+    fn new(method: &str, password: &str) -> anyhow::Result<Self> {
+        let kind = CipherKind::parse(method)?;
         Ok(Self {
-            method: method.to_string(),
-            master_key: ShadowsocksHandler::master_key(password, conf.key_len),
-            conf,
+            kind,
+            master_key: ShadowsocksHandler::master_key(password, kind.key_len()),
         })
     }
 
-    pub(crate) fn seal(&self, socks: &[u8], payload: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let mut salt = vec![0u8; self.conf.salt_len];
-        rand::rng().fill_bytes(&mut salt);
-        let mut subkey = vec![0u8; self.conf.key_len];
-        hkdf_sha1_derive(&self.master_key, &salt, &mut subkey);
-        let cipher = AeadCipher::new(&self.method, &subkey)?;
-        let nonce = vec![0u8; self.conf.nonce_len];
-
-        let mut body = Vec::with_capacity(socks.len() + payload.len());
-        body.extend_from_slice(socks);
-        body.extend_from_slice(payload);
-        let sealed = cipher
-            .seal(&nonce, &body)
-            .map_err(|e| anyhow::anyhow!("seal UDP packet failed: {:?}", e))?;
-
-        let mut out = salt;
-        out.extend_from_slice(&sealed);
-        Ok(out)
+    fn packet_cipher(&self, salt: &[u8]) -> anyhow::Result<AeadCipher> {
+        let mut key = [0; 32];
+        let key = &mut key[..self.master_key.len()];
+        hkdf_sha1_derive(&self.master_key, salt, key);
+        self.kind.keyed(key)
     }
 
-    pub(crate) fn open(&self, packet: &[u8]) -> anyhow::Result<UdpDatagram> {
-        if packet.len() < self.conf.salt_len + self.conf.tag_len {
-            anyhow::bail!("UDP packet too short");
-        }
-        let (salt, ciphertext) = packet.split_at(self.conf.salt_len);
-        let mut subkey = vec![0u8; self.conf.key_len];
-        hkdf_sha1_derive(&self.master_key, salt, &mut subkey);
-        let cipher = AeadCipher::new(&self.method, &subkey)?;
-        let nonce = vec![0u8; self.conf.nonce_len];
-        let body = cipher
-            .open(&nonce, ciphertext)
-            .map_err(|e| anyhow::anyhow!("open UDP packet failed: {:?}", e))?;
-        UdpDatagram::new(body, 0)
+    fn seal(&self, wire: &mut Vec<u8>, socks: &[u8], payload: &[u8]) -> io::Result<()> {
+        let salt_len = self.master_key.len();
+        reserve_frame(
+            wire,
+            salt_len + socks.len() + aead2022::TAG_LEN,
+            payload.len(),
+        )?;
+        let start = wire.len();
+        wire.resize(start + salt_len, 0);
+        let salt = &mut wire[start..];
+        rand::rng().fill_bytes(salt);
+        let cipher = self.packet_cipher(salt).map_err(io::Error::other)?;
+        let body = wire.len();
+        wire.extend_from_slice(socks);
+        wire.extend_from_slice(payload);
+        wire.resize(wire.len() + aead2022::TAG_LEN, 0);
+        cipher
+            .seal_in_place(&[0; 12], &mut wire[body..], &[])
+            .map_err(io::Error::other)
+    }
+
+    fn open<'a>(&self, wire: &'a mut [u8]) -> anyhow::Result<UdpDatagram<'a>> {
+        anyhow::ensure!(
+            wire.len() >= self.master_key.len() + aead2022::TAG_LEN,
+            "UDP packet too short"
+        );
+        let (salt, body) = wire.split_at_mut(self.master_key.len());
+        let len = self.packet_cipher(salt)?.open_in_place(&[0; 12], body)?;
+        UdpDatagram::parse(&body[..len])
     }
 }
 
-/// One authenticated datagram: the remote peer the server names and the
-/// payload behind that address.
-pub(crate) struct UdpDatagram {
-    pub(crate) peer: addr::SocksAddr,
-    body: Vec<u8>,
-    payload_at: usize,
+struct UdpDatagram<'a> {
+    peer: addr::WireAddr<'a>,
+    payload: &'a [u8],
 }
 
-impl UdpDatagram {
-    /// Decode the address at `body[address_at..]`. Callers that commit state
-    /// on success must build this first, so a bad address changes nothing.
-    pub(crate) fn new(body: Vec<u8>, address_at: usize) -> anyhow::Result<Self> {
-        let mut rest = &body[address_at..];
-        let peer = addr::SocksAddr::decode_with(&mut rest, addr::ATYP_SOCKS5)?;
-        let payload_at = body.len() - rest.len();
+impl<'a> UdpDatagram<'a> {
+    fn parse(mut body: &'a [u8]) -> anyhow::Result<Self> {
+        let peer = addr::WireAddr::decode(&mut body, addr::ATYP_SOCKS5)?;
         Ok(Self {
             peer,
-            body,
-            payload_at,
+            payload: body,
         })
-    }
-
-    pub(crate) fn payload(&self) -> &[u8] {
-        &self.body[self.payload_at..]
     }
 }
 
 /// UDP encapsulation for the two Shadowsocks cipher families.
-pub(crate) enum SsUdpCrypto {
+enum SsUdpCrypto {
     Legacy(LegacyUdpCrypto),
     V2022(Box<Ss2022UdpSession>),
 }
 
 impl SsUdpCrypto {
-    fn seal(&mut self, socks: &[u8], target_port: u16, payload: &[u8]) -> anyhow::Result<Vec<u8>> {
+    fn seal(
+        &self,
+        wire: &mut Vec<u8>,
+        socks: &[u8],
+        target_port: u16,
+        payload: &[u8],
+    ) -> io::Result<()> {
         match self {
-            SsUdpCrypto::Legacy(c) => c.seal(socks, payload),
-            SsUdpCrypto::V2022(s) => s.seal_packet(socks, target_port, payload),
+            SsUdpCrypto::Legacy(c) => c.seal(wire, socks, payload),
+            SsUdpCrypto::V2022(s) => s.seal_packet(wire, socks, target_port, payload),
         }
     }
 
-    fn open(&mut self, packet: &[u8]) -> anyhow::Result<UdpDatagram> {
+    fn open<'a>(&self, packet: &'a mut [u8]) -> anyhow::Result<UdpDatagram<'a>> {
         match self {
             SsUdpCrypto::Legacy(c) => c.open(packet),
-            SsUdpCrypto::V2022(s) => s.open_packet(packet),
+            SsUdpCrypto::V2022(s) => s.open_packet_at(packet, aead2022::unix_timestamp()),
         }
     }
 }
 
+#[cfg(test)]
+pub(crate) use tests::decrypt_chunks_in_place;
 #[cfg(test)]
 mod tests;

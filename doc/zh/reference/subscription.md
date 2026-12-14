@@ -256,13 +256,19 @@ socks5://user:password@127.0.0.1:1080#local
 vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 ```
 
-空行、注释和 Shadowrocket 的 `REMARKS=`、`STATUS=` 元信息行，honk 会忽略，也不产生节点 warning。其余每行交给 `Node::from_share_link` 解析；不支持或格式错误的行会跳过并记 warning，格式错误或不受支持的 ECH 条目（例如无效的 Base64/RFC 9849 载荷、冲突的 ECH 查询参数或不受支持的 `ech=` 解析器 URL）会逐条跳过（`malformed-subscription-entry`），不会拒绝同一订阅中的正常节点。honk 不执行代理插件，所以带非空插件值的分享链接也跳过。正文里没有一个受支持的节点 URI 时，包括只有元信息的正文，honk 拒绝整个正文。规范的分享链接字段和协议见[节点参考](./nodes.md)。
+空行、注释和 Shadowrocket 的 `REMARKS=`、`STATUS=` 元信息行，honk 会忽略，也不产生节点 warning。其余每行交给 `Node::from_share_link` 解析；不支持或格式错误的行会跳过并记 warning。honk 不执行代理插件，所以带非空插件值的分享链接也跳过。正文里没有一个受支持的节点 URI 时，包括只有元信息的正文，honk 拒绝整个正文。规范的分享链接字段和协议见[节点参考](./nodes.md)。
 
 ### Clash YAML 与 JSON
 
+Hysteria2、TUIC 和 Juicity 接受 `disable-mtu-discovery`、`disable_mtu_discovery`、`disable-path-mtu-discovery`、`disable_path_mtu_discovery`、`disablePathMTUDiscovery`。
+各布尔值必须一致，`null` 视为未指定。其他协议（含 WireGuard）拒绝启用该项，不影响 WireGuard 自身的 `mtu`。
+
+`ech-opts` 用 `enable: true` 而非 `enabled` 启用。未启用的块忽略。启用时必须使用 TLS，可提供 Base64 `config`，否则自动发现。
+静态列表优先于 `query-server-name`。仅发现时指定此覆盖项、未知活动设置或错误列表都只跳过当前条目。
+
 完整配置或 provider 正文必须包含顶层 `proxies` 序列。缺少受支持的 `type`、服务器地址、有效非零端口或必需凭据的条目，honk 会跳过。端口可以是整数，也可以是数字字符串。JSON 用原生解码，支持显示名称里的 UTF-16 代理对转义。
 
-可接受的 `type` 有 `socks5`、`ss`/`shadowsocks`、`trojan`、`vmess`、`vless`、`hysteria2`/`hysteria`、`tuic`、`juicity` 和 `anytls`。无关的客户端元信息，honk 会忽略；不支持的线协议传输、代理插件，以及相互矛盾的安全设置，也不会被悄悄替换。
+接受的 `type` 值包括 `socks5`、`ss`/`shadowsocks`、`trojan`、`vmess`、`vless`、`hysteria2`/`hysteria`、`tuic`、`juicity`、`anytls` 与 `wireguard`。无关的客户端元信息会被忽略；不支持的线协议传输、代理插件和相互矛盾的安全设置不会被静默替换。
 
 #### 通用代理字段
 
@@ -280,26 +286,40 @@ vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 | `skip-cert-verify`、`skip_cert_verify`、`insecure` | `skip_cert_verify` | 须使用原生布尔值；已提供的别名必须一致。 |
 | `fingerprint`、`pin-sha256`、`pin_sha256` | `tls_pin_sha256` | 叶证书 SHA-256 固定值，十六进制，忽略冒号和空白；它取代 PKI 与主机名校验。所有 TLS 协议都会导入 Clash 的 `fingerprint`，不带 TLS 的协议则跳过该条目。已提供的别名必须一致。 |
 | `alpn` | `tls_alpn` | raw TCP TLS 的有序字符串列表或逗号分隔字符串；XHTTP 只接受 H2，省略时规范化为 `["h2"]`。QUIC 保留下文的协议专属规则。 |
-| `ech-opts` | `ech_enabled`、`ech_config` | 包含布尔值 `enable`、可选静态 Base64 `config`（省略或为空时开启 DNS 发现）与 `query-server-name` 的映射。关闭或 null 的块即使出现在非 TLS 协议上也会被忽略。活跃的 `enable: true` 会拒绝非 TLS 协议、未知的活跃子键以及仅用于发现的 `query-server-name`（`unsupported-subscription-entry`；静态 `config` 优先于 `query-server-name`），并拒绝 `tls: false` 或无效的类型／`config`（`malformed-subscription-entry`）。 |
 | `disable-sni`, `disable_sni` | — | `true` 时跳过该条目；`false` 可以接受。 |
 
 #### 协议专属选项
 
 支持的拼写别名会在派生节点身份前规范化。
 
+WireGuard 使用独立的单 peer adapter，接受仅含一个元素的 Mihomo `peers` 数组。父条目与 peer 声明在类型转换后必须相同；空/多 peer、无效 key/地址/MTU/reserved 及空 allowed-IP 列表仅拒绝该条目。`udp: false` 映射为 `network: tcp`。WARP `reserved` 接受三个整数字节或 base64，不会丢弃该值。有效的 AmneziaWG 参数、stream/TLS wrapper 和 `dialer-proxy` 链式代理会拒绝，不会替换成普通 WireGuard 或直连。
+
+| 含义 | Clash/Mihomo | sing-box 旧 outbound | sing-box endpoint |
+| --- | --- | --- | --- |
+| 本地私钥 | `private-key` | `private_key` | `private_key` |
+| Peer 端点 | 父条目或唯一 peer 的 `server`、`port` | 父条目或唯一 peer 的 `server`、`server_port` | 唯一 peer 的 `address`、`port` |
+| Peer 公钥 / PSK | 父条目或唯一 peer 的 `public-key`、`pre-shared-key` | `peer_public_key`、`pre_shared_key`，或唯一 peer 的 `public_key`、`pre_shared_key` | 唯一 peer 的 `public_key`、`pre_shared_key` |
+| 本地地址 | `ip`、`ipv6`，或 `local-address`/`local_address`/`address` 字符串/列表 | `local_address` 字符串/列表 | `address` 字符串/列表 |
+| MTU | `mtu` | `mtu` | `mtu` |
+| Keepalive 秒数 | 父条目或唯一 peer 的 `persistent-keepalive` | 父条目或唯一 peer 的 `persistent_keepalive_interval` | 唯一 peer 的 `persistent_keepalive_interval` |
+| WARP 客户端标识 | 父条目或唯一 peer 的 `reserved` | 父条目或唯一 peer 的 `reserved` | 唯一 peer 的 `reserved` |
+| Allowed IPs | 父条目或唯一 peer 的 `allowed-ips` | 父条目或唯一 peer 的 `allowed_ips` | 唯一 peer 的 `allowed_ips` |
+| UDP 权限 | `udp`，或与其一致的数据包 `network` | 数据包 `network` | 数据包 `network` |
+
+Key 解码、接口前缀移除、allowed-IP 规范化与 MTU 范围和 [WireGuard 分享链接及扁平节点](./nodes.md#wireguard) 共用实现。省略 allowed IPs 时使用两个全路由前缀；不会合成隧道地址。URI 列表调用同一个规范解析器。Surge 的 WireGuard section 引用不是 URI 分享链接，仍不受支持。
+
 | 协议 | 导入的选项 |
 | --- | --- |
 | Hysteria2 | `password`/`auth`，以及 `obfs: salamander` 与 `obfs-password`。支持上传/下载带宽、`ports`/`mport`/`port-hopping`/`port_hopping` 跳跃端口范围、`hop-interval`/`mhop`、接收窗口、MTU 与 MTU 发现设置。 |
-| TUIC | UUID 和密码、拥塞控制、ALPN、接收窗口、MTU 和路径 MTU 发现。 |
-| Juicity | UUID 和密码、MTU 和路径 MTU 发现。 |
+| TUIC | UUID/密码、拥塞控制、ALPN、接收窗口、MTU。 |
 | AnyTLS | `idle-session-check-interval`、`idle-session-timeout`、`min-idle-session`。 |
 | VMess | `udp-over-tcp` 和 `udp_over_tcp` 均接受布尔值或对象。`true` 或 `{enabled: true, version: 2}` 开启 UoT v2，版本可省略或设为 `0`、`2`。启用其他数据包编码、逐包地址封装或多路复用会导致条目被拒绝。 |
-
-Hysteria2、TUIC 和 Juicity 接受 `disable-mtu-discovery`、`disable_mtu_discovery`、`disable-path-mtu-discovery`、`disable_path_mtu_discovery` 和 `disablePathMTUDiscovery`。设为 `true` 即可关闭路径 MTU 发现。Clash 忽略 `null`，其余已设置的别名必须使用相同的布尔值。对于其他协议，活跃值会使条目以 `unsupported-subscription-entry` 被拒绝。`false`、`null`、`0` 和 `""` 等非活跃值会被忽略。
 
 显式关闭的 feature block 按禁用处理，honk 不会把它当成已启用的不支持的 feature。VMess 单独设置 `udp: true` 时仍仅启用 TCP。`udp: false` 即使在开启 UoT v2 时也会禁用 UDP。节点模型保留不了显式 UDP 限制时，honk 拒绝导入。
 
 启用 VMess UoT 时，非零 `alterId`（别名为 `alter_id`、`alter-id`）或 UoT 对象中生效的未知选项会使条目以 `unsupported-subscription-entry` 跳过。非整数 `version`（包括字符串 `"2"`）会得到 `malformed-subscription-entry`。关闭 UoT 时，带旧版 `alterId` 的 Clash 条目仍可作为纯 TCP 节点导入。v2rayN JSON 导入器仍忽略 `aid`。
+
+sing-box 的 VMess UoT 对象启用后拒绝额外字段，即使值为 false。具名记录和 Quantumult X 记录不接受启用的 UoT。
 
 TUIC 允许省略密码或使用空密码。Hysteria2 和 Juicity 接受与运行时固定选择一致的 `h3` ALPN。
 
@@ -389,6 +409,11 @@ VLESS 字段会在派生节点身份前应用：
 
 ### SIP008 与 sing-box JSON 或 YAML
 
+Hysteria2、TUIC 和 Juicity 最多指定一个布尔键：`disable_path_mtu_discovery` 或 `disable_mtu_discovery`。同时指定即使同值也拒绝，字符串和 `null` 也拒绝。
+
+`tls.ech.enabled: true` 要求已启用 TLS。`config` 接受字符串或行数组形式的单个 `ECH CONFIGS` PEM 块。省略或留空表示自动发现。
+空块、头字段、多块、尾随数据、非空 `config_path`、未知活动选项或仅发现时的 `query_server_name` 会使该条目被拒。
+
 SIP008 和 sing-box 正文可以是 JSON，也可以是等价的 YAML。SIP008 的 `{"servers":[...]}` 封装和裸服务器数组会导入 Shadowsocks 的 `server`、`server_port`、`method`、`password` 和 `remarks`。封装里的 `version` 必须是整数 `1` 或 `2`。空的插件字段不会导致拒绝；有效的插件配置仍不受支持。
 
 sing-box 配置从 `outbounds` 导入受支持的条目：
@@ -407,11 +432,11 @@ TLS/SNI、REALITY、WebSocket/gRPC 升级 header、VLESS 数据包选项，以�
 | VLESS 未启用 H2MUX/UoT 封装，且没有显式 `packet_encoding` 选择其他路径 | 使用 Single XUDP 并允许 UDP。这是 sing-box 导入的默认值，不是 Auto 的全局含义。 |
 | gRPC 服务名为空或省略 | 保留 sing-box 的空服务名，不使用 honk 的 `GunService` 默认值。 |
 | Hysteria2 提供 `server_ports`，未提供 `server_port` | 以第一个跳跃端口作为名义 endpoint。 |
-| Hysteria2、TUIC 或 Juicity 的 `disable_path_mtu_discovery` / `disable_mtu_discovery` | 可选；提供时任选一个键并填写布尔值。`true` 关闭路径 MTU 发现。同时提供两个键（即使值相同），或填写 `null` 等非布尔值时，honk 会跳过该条目。 |
-| `tls.ech` | 包含布尔值 `enabled`、可选 `config`（单个 `-----BEGIN ECH CONFIGS-----` PEM 字符串或行数组；省略或为空时开启 DNS 发现）、`config_path` 与 `query_server_name` 的对象。非活跃块（`enabled` 缺失、`null` 或 `false`）会被忽略。`tls.enabled: false` 与活跃 `ech.enabled: true` 的组合、活跃的 `config_path`、仅用于发现的 `query_server_name`（静态 `config` 优先）、非 `ECH CONFIGS`／多块／带头行／尾部多余内容的 PEM、无效的 Base64/RFC 9849 载荷以及未知的活跃 ECH 子字段都会以 `malformed-subscription-entry` 跳过该条目。 |
 | 节点级 uTLS 指纹提示 | 不覆盖 honk 的进程级 TLS 选择。 |
 
 不支持的链式代理、wire feature 或认证要求，honk 会报错，不会直接忽略。
+
+WireGuard 还可从旧 `type: wireguard` outbound 和新的 `endpoints` 数组导入。一个配置可以同时包含 `outbounds` 与 `endpoints`；两个列表中的有效条目都可在无效邻居存在时保留，诊断保留原 section 和从 1 开始的位置。Endpoint 必须恰好一个 peer。`system: true`、`system_interface: true`、非零 `listen_port`、peer 线协议扩展及 detour 链式代理不受支持；honk 隧道由用户态管理。Worker 数量提示不改变协议模型。
 
 在 sing-box 输入里，`network` 表示数据包网络 capability，不是流传输类型；流传输方式由 `transport.type` 选择。`h2` 这类不支持的名称，honk 会拒绝，不会把它当成裸 TCP。
 
@@ -423,13 +448,14 @@ TLS/SNI、REALITY、WebSocket/gRPC 升级 header、VLESS 数据包选项，以�
 
 ### Surge、Surfboard、Loon 与 Quantumult X
 
+QUIC 记录接受 Clash 的五种 MTU 探测开关写法，不区分大小写。`1/true/yes/on` 关闭探测，`0/false/no/off` 保持启用。
+空值、非法值或冲突值会使该条记录被拒。形似赋值的位置凭据应加引号。这些记录不导入 ECH。
+
 导入器接受 Surge/Surfboard/Loon 的具名逗号分隔记录，也接受 Quantumult X 的 `protocol=endpoint,...,tag=name` 记录。完整配置用 `[Proxy]` 或 `[server_local]`；其他配置段 honk 忽略。带引号的名称和密码可以包含逗号、等号、转义引号，以及有意保留的首尾空格。
 
 显式凭据和加密方法别名在转换前必须一致。具名记录只有在对应的具名值缺失时，才使用位置参数；有效的显式值不会因为位置参数不同而冲突。Quantumult X 不用位置参数回退。显式空凭据也参与别名比较，不会触发回退。
 
 允许为空的可选记录凭据会逐字节保留空字符串和带引号的空白，包括 SOCKS 用户名和密码、Hysteria2 认证值、TUIC 密码。显式空值仍优先于位置参数；要求非空凭据的协议仍然拒绝空值。
-
-`hysteria2`、`tuic` 和 `juicity` 文本记录接受 [Clash 的五个 MTU 发现别名](#协议专属选项)，参数名和值均不区分大小写。`1`、`true`、`yes`、`on` 关闭发现，`0`、`false`、`no`、`off` 保持开启。任一值为空或无效，或重复设置的值转换后不一致时，honk 会跳过该条记录。
 
 honk 在赋值前比较记录里的 `transport`/`network` 流传输声明，重复 key 也比。空文本和 `tcp` 都表示裸 TCP。声明冲突或含不支持的传输方式时，honk 拒绝该条目。
 
@@ -443,7 +469,7 @@ Surge 的 `server-cert-fingerprint-sha256` 映射到 honk 的叶证书 pin，两
 
 honk 在赋值前比较记录里的 `skip-cert-verify`、`allow-insecure`、`insecure`，以及取反后的 `tls-verification`。`tls-verification=false,insecure=true` 算一致；`tls-verification=true,insecure=true` 时，honk 拒绝该条目。记录文本只接受不区分大小写的 `true/yes/1/on` 和 `false/no/0/off`；空文本和 `t/y/f/n` 仍是无效值。证书固定规则的限制不变。
 
-Quantumult X 里有效的 `tls-cert-sha256` / `tls-pubkey-sha256` 固定证书设置，honk 会拒绝：honk 的叶证书 pin 替代 PKI，不能替换一个尚未确认等价的外部验证约定。显式设置 `tls-verification=false` 时，QX 会忽略这两类 pin，导入后保留这种禁用验证的行为。有效的 QX REALITY 会按[官方配置](https://github.com/crossutility/Quantumult-X/blob/master/sample.conf)忽略自定义的 `tls-alpn` 和 session-ticket 设置；普通 TLS 没有这个例外。旧 VMess `aead=false`、启用的 Shadowsocks UoT/SSR、不支持的 TLS ALPN，以及禁用 TLS session 复用，honk 都会拒绝，不会直接忽略。客户端记录不支持 ECH；活跃的 ECH 选项仍会拒绝该记录。
+Quantumult X 里有效的 `tls-cert-sha256` / `tls-pubkey-sha256` 固定证书设置，honk 会拒绝：honk 的叶证书 pin 替代 PKI，不能替换一个尚未确认等价的外部验证约定。显式设置 `tls-verification=false` 时，QX 会忽略这两类 pin，导入后保留这种禁用验证的行为。有效的 QX REALITY 会按[官方配置](https://github.com/crossutility/Quantumult-X/blob/master/sample.conf)忽略自定义的 `tls-alpn` 和 session-ticket 设置；普通 TLS 没有这个例外。旧 VMess `aead=false`、启用的 Shadowsocks UoT/SSR、不支持的 TLS ALPN，以及禁用 TLS session 复用，honk 都会拒绝，不会直接忽略。
 
 ## 离线解析与探测
 

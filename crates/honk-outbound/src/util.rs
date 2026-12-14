@@ -1,5 +1,15 @@
 //! Low-level outbound networking helpers.
 
+mod network;
+#[cfg(all(test, feature = "socket-protect"))]
+pub(crate) mod protect_tests;
+pub use network::{
+    NetworkEpoch, SocketAdmission, current_network_epoch, has_socket_protection_error,
+    open_outbound_socket, socket_protection_refused,
+};
+#[cfg(feature = "socket-protect")]
+pub use network::{ProtectPolicy, SocketProtector, advance_network_epoch, set_protect_policy};
+
 use std::io;
 use std::net::SocketAddr;
 use std::sync::OnceLock;
@@ -8,19 +18,46 @@ use tokio::net::TcpStream;
 
 const EINPROGRESS: i32 = libc::EINPROGRESS;
 
+#[inline]
+pub(crate) fn retry_interrupted<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match call() {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+/// Retry only a syscall that committed nothing; even a short positive prefix is final.
+#[inline]
+pub fn datagram_syscall(mut call: impl FnMut() -> isize) -> io::Result<usize> {
+    retry_interrupted(|| match call() {
+        n if n < 0 => Err(io::Error::last_os_error()),
+        n => Ok(n as usize),
+    })
+}
+
 /// A failed TCP connect to the proxy endpoint, before any proxy handshake.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct ProxyConnectFailure(#[source] io::Error);
 
-static BYPASS_MARK: OnceLock<u32> = OnceLock::new();
+static BYPASS_MARK: OnceLock<(u32, bool)> = OnceLock::new();
 
-/// Process-wide mark for originated sockets; initialize before startup network I/O.
-pub fn init_bypass_mark(mark: u32) -> io::Result<()> {
-    if *BYPASS_MARK.get_or_init(|| mark) != mark {
+/// Process-wide mark and enforcement policy; initialize before startup network I/O.
+pub fn init_dae_socket_mark(mark: u32, required: bool) -> io::Result<()> {
+    if mark == 0
+        || mark & (honk_ebpf_common::SKB_MARK_RESERVED_MASK | honk_ebpf_common::TPROXY_MARK) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socket bypass mark must be nonzero and exclude datapath-reserved and TPROXY bits",
+        ));
+    }
+    if *BYPASS_MARK.get_or_init(|| (mark, required)) != (mark, required) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "socket bypass mark is already initialized to a different value",
+            "socket bypass mark or enforcement policy is already initialized differently",
         ));
     }
     Ok(())
@@ -30,17 +67,15 @@ pub fn init_bypass_mark(mark: u32) -> io::Result<()> {
 pub fn bypass_mark() -> u32 {
     BYPASS_MARK
         .get()
-        .copied()
-        .unwrap_or(honk_ebpf_common::DAE_BYPASS_MARK)
+        .map_or(honk_ebpf_common::DAE_BYPASS_MARK, |&(mark, _)| mark)
 }
 
-/// Set `SO_MARK` best-effort. In production honk runs as root (eBPF load
-/// requires it) so the mark always applies; unprivileged environments (CI,
-/// local tests) get EPERM, where we log once and continue unmarked — the
-/// bypass is irrelevant there because no eBPF datapath is loaded.
-/// Non-EPERM errors are real failures and propagate.
+/// Set `SO_MARK`, tolerating permission denial only when the process mark is optional.
 #[cfg(target_os = "linux")]
 pub fn set_mark_best_effort(socket: &socket2::Socket, mark: u32) -> io::Result<()> {
+    if BYPASS_MARK.get().is_some_and(|&(_, required)| required) {
+        return set_mark_verified(socket, mark);
+    }
     set_mark_result_best_effort(socket.set_mark(mark))
 }
 
@@ -50,7 +85,10 @@ pub fn set_mark_best_effort(socket: &socket2::Socket, mark: u32) -> io::Result<(
 pub fn set_mark_result_best_effort(result: io::Result<()>) -> io::Result<()> {
     match result {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && !BYPASS_MARK.get().is_some_and(|&(_, required)| required) =>
+        {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::debug!("SO_MARK denied (unprivileged); continuing without bypass mark");
@@ -61,12 +99,55 @@ pub fn set_mark_result_best_effort(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
+/// Set and read back the complete `SO_MARK`; every error or mismatch is fatal.
+#[cfg(target_os = "linux")]
+pub fn set_mark_verified(socket: &socket2::Socket, mark: u32) -> io::Result<()> {
+    socket.set_mark(mark)?;
+    let actual = socket.mark()?;
+    if actual != mark {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("SO_MARK readback mismatch: expected {mark:#x}, received {actual:#x}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Bind a nonblocking TCP listener, verifying an optional mark before bind/listen.
+pub fn bind_tcp_listener(
+    address: SocketAddr,
+    egress_mark: Option<u32>,
+) -> io::Result<std::net::TcpListener> {
+    let domain = if address.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(target_os = "linux")]
+    if let Some(mark) = egress_mark {
+        set_mark_verified(&socket, mark)?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    if egress_mark.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "required socket marks need Linux",
+        ));
+    }
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
 /// Apply TCP keepalive tuning (idle 15s, interval 10s, 3 probes) via
 /// socket2's safe API — no raw setsockopt. The first probe must fire well
 /// inside a server's idle-kill window (AnyTLS servers drop idle sessions
 /// around 30s): with a 60s first probe, warm mux sessions silently became
 /// corpses that only a real flow would discover (mihomo #1891).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn apply_tcp_keepalive(socket: &socket2::Socket) -> io::Result<()> {
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
@@ -78,24 +159,31 @@ fn apply_tcp_keepalive(socket: &socket2::Socket) -> io::Result<()> {
 /// Create a nonblocking TCP socket for `addr`, nodelay + keepalive tuned,
 /// optionally `SO_MARK`ed so the eBPF datapath treats it as control-plane
 /// traffic and does not re-route it.
-fn new_tcp_socket(addr: &SocketAddr, mark: Option<u32>) -> io::Result<socket2::Socket> {
+async fn new_tcp_socket(
+    addr: &SocketAddr,
+    _mark: Option<u32>,
+) -> io::Result<(socket2::Socket, SocketAdmission)> {
     let domain = if addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
         socket2::Domain::IPV6
     };
-    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
+    let (socket, admission) =
+        open_outbound_socket(Some(addr.ip()), domain, socket2::Type::STREAM, None).await?;
     socket.set_nonblocking(true)?;
     socket.set_tcp_nodelay(true)?;
     socket.set_keepalive(true)?;
     #[cfg(target_os = "linux")]
     {
-        if let Some(mark) = mark {
+        if !admission.uses_protector()
+            && let Some(mark) = _mark
+        {
             set_mark_best_effort(&socket, mark)?;
         }
-        apply_tcp_keepalive(&socket)?;
     }
-    Ok(socket)
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    apply_tcp_keepalive(&socket)?;
+    Ok((socket, admission))
 }
 
 /// Create a TCP stream to `addr`, optionally setting `SO_MARK` before the
@@ -143,7 +231,7 @@ async fn connect_marked_addr_inner(
     connect_timeout: Duration,
     proxy: bool,
 ) -> io::Result<TcpStream> {
-    let socket = new_tcp_socket(&addr, mark)?;
+    let (socket, admission) = new_tcp_socket(&addr, mark).await?;
     let connect_error = |error: io::Error| {
         if proxy
             && matches!(
@@ -160,7 +248,7 @@ async fn connect_marked_addr_inner(
             error
         }
     };
-    match socket.connect(&addr.into()) {
+    let stream = match socket.connect(&addr.into()) {
         Ok(()) => {
             let std_stream: std::net::TcpStream = socket.into();
             TcpStream::from_std(std_stream)
@@ -181,7 +269,9 @@ async fn connect_marked_addr_inner(
             Ok(stream)
         }
         Err(e) => Err(connect_error(e)),
-    }
+    }?;
+    admission.epoch.check()?;
+    Ok(stream)
 }
 
 /// Resolve `addr` (`host:port`) and connect to the first available address
@@ -212,7 +302,6 @@ async fn connect_marked_inner(
     let resolution = crate::bootstrap::resolve(host);
     // Lookup observation enlarges the resolver future embedded by every dial
     // wrapper above this one; inert builds keep their unboxed resolver.
-    #[cfg(feature = "flow-observation")]
     let resolution = Box::pin(resolution);
     let (resolution, selection) =
         crate::runtime::flow_observation::observe_resolution(resolution).await;
@@ -222,7 +311,7 @@ async fn connect_marked_inner(
         .collect();
     // Address fallback stays inside one authoritative node; policy selection
     // and its dial-admission accounting remain unchanged.
-    crate::address_race::race_resolved_addrs(&addrs, |addr| {
+    crate::address_race::race_resolved_addrs(&addrs, socket_protection_refused, |addr| {
         let selection = &selection;
         async move {
             if let Some(selection) = selection {
@@ -247,7 +336,7 @@ pub async fn connect_marked_resolved(
     mark: Option<u32>,
     connect_timeout: Duration,
 ) -> io::Result<TcpStream> {
-    crate::address_race::race_resolved_addrs(addrs, |addr| {
+    crate::address_race::race_resolved_addrs(addrs, socket_protection_refused, |addr| {
         connect_marked_addr(addr, mark, connect_timeout)
     })
     .await
@@ -283,40 +372,171 @@ pub(crate) async fn connect_proxy_addr(
 /// relay sockets, direct UDP, DNS upstream — otherwise `wan_egress` would
 /// classify and redirect the packets back into daens, creating a loop.
 /// Single bypass-mark implementation shared with `quic::marked_udp_socket`.
-pub fn marked_udp_socket(bind_addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
-    marked_udp_socket_with_mark(bind_addr, bypass_mark())
+pub async fn marked_udp_socket(bind_addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+    marked_udp_socket_with_dual_stack(bind_addr, false).await
 }
 
-pub(crate) fn marked_udp_socket_with_mark(
+pub(crate) async fn marked_udp_socket_with_dual_stack(
     bind_addr: SocketAddr,
-    mark: u32,
+    dual_stack: bool,
 ) -> io::Result<std::net::UdpSocket> {
+    Ok(
+        bind_marked_udp_socket(bind_addr, None, bypass_mark(), dual_stack)
+            .await?
+            .0,
+    )
+}
+
+pub(crate) async fn marked_udp_socket_with_mark(
+    bind_addr: SocketAddr,
+    peer: Option<std::net::IpAddr>,
+    mark: u32,
+) -> io::Result<(std::net::UdpSocket, SocketAdmission)> {
+    bind_marked_udp_socket(bind_addr, peer, mark, false).await
+}
+
+async fn bind_marked_udp_socket(
+    bind_addr: SocketAddr,
+    peer: Option<std::net::IpAddr>,
+    _mark: u32,
+    dual_stack: bool,
+) -> io::Result<(std::net::UdpSocket, SocketAdmission)> {
     let domain = if bind_addr.is_ipv4() {
         socket2::Domain::IPV4
     } else {
         socket2::Domain::IPV6
     };
-    let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, None)?;
+    let (socket, admission) =
+        open_outbound_socket(peer, domain, socket2::Type::DGRAM, None).await?;
     socket.set_nonblocking(true)?;
     #[cfg(target_os = "linux")]
-    set_mark_best_effort(&socket, mark)?;
+    if !admission.uses_protector() {
+        set_mark_best_effort(&socket, _mark)?;
+    }
     // QUIC throughput is buffer-bound: the default 208 KiB rmem caps a
     // ~1ms-RTT path at ~2 Gbps (quic-go sets ~7 MiB and lands dae at ~3
     // Gbps). Request 8 MiB; the kernel clamps to 2×rmem_max, and honk-core
     // raises rmem_max/wmem_max at startup when auto-config is enabled.
     // Best-effort: sockets that don't need it (DNS queries) waste nothing
     // because buffers grow on demand.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         const QUIC_SOCK_BUF: usize = 8 << 20;
         let _ = socket.set_recv_buffer_size(QUIC_SOCK_BUF);
         let _ = socket.set_send_buffer_size(QUIC_SOCK_BUF);
     }
-    socket.bind(&bind_addr.into())?;
-    Ok(socket.into())
+    bind_udp_socket(&socket, bind_addr, dual_stack)?;
+    Ok((socket.into(), admission))
+}
+
+fn bind_udp_socket(
+    socket: &socket2::Socket,
+    bind_addr: SocketAddr,
+    dual_stack: bool,
+) -> io::Result<()> {
+    if dual_stack {
+        socket.set_only_v6(false)?;
+    }
+    socket.bind(&bind_addr.into())
+}
+
+pub async fn udp_bind_for_peer(
+    bind: SocketAddr,
+    peer: SocketAddr,
+) -> io::Result<std::net::UdpSocket> {
+    Ok(
+        marked_udp_socket_with_mark(bind, Some(peer.ip()), bypass_mark())
+            .await?
+            .0,
+    )
 }
 
 /// [`marked_udp_socket`] as a tokio socket.
 pub async fn udp_marked_bind(bind_addr: SocketAddr) -> io::Result<tokio::net::UdpSocket> {
-    tokio::net::UdpSocket::from_std(marked_udp_socket(bind_addr)?)
+    tokio::net::UdpSocket::from_std(marked_udp_socket(bind_addr).await?)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_bind_keeps_ipv6_only_unless_dual_stack_is_requested() {
+        let bind_addr = SocketAddr::from(([0u16; 8], 0));
+        for dual_stack in [false, true] {
+            let socket =
+                socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None).unwrap();
+            socket.set_only_v6(true).unwrap();
+            bind_udp_socket(&socket, bind_addr, dual_stack).unwrap();
+            assert_eq!(socket.only_v6().unwrap(), !dual_stack);
+        }
+    }
+
+    fn assert_mark_policy(required: bool) {
+        init_dae_socket_mark(0x200, required).unwrap();
+        init_dae_socket_mark(0x200, required).unwrap();
+        assert_eq!(bypass_mark(), 0x200);
+        for (mark, required) in [(0x201, required), (0x200, !required)] {
+            assert_eq!(
+                init_dae_socket_mark(mark, required).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+        }
+        let denied = set_mark_result_best_effort(Err(io::Error::from_raw_os_error(libc::EPERM)));
+        if required {
+            assert_eq!(denied.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        } else {
+            denied.unwrap();
+        }
+        assert_eq!(
+            set_mark_result_best_effort(Err(io::Error::from_raw_os_error(libc::EINVAL)))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        set_mark_result_best_effort(Ok(())).unwrap();
+    }
+
+    #[test]
+    fn required_mark_rejects_permission_denial_and_policy_changes() {
+        if crate::bootstrap::run_global_test_in_child(
+            "util::tests::required_mark_rejects_permission_denial_and_policy_changes",
+        ) {
+            return;
+        }
+        assert_mark_policy(true);
+    }
+
+    #[test]
+    fn optional_mark_keeps_legacy_permission_denial_contract() {
+        if crate::bootstrap::run_global_test_in_child(
+            "util::tests::optional_mark_keeps_legacy_permission_denial_contract",
+        ) {
+            return;
+        }
+        assert_mark_policy(false);
+    }
+
+    #[test]
+    fn invalid_process_marks_do_not_claim_initialization() {
+        if crate::bootstrap::run_global_test_in_child(
+            "util::tests::invalid_process_marks_do_not_claim_initialization",
+        ) {
+            return;
+        }
+        for mark in [
+            0,
+            honk_ebpf_common::CLASSIFIED_MARK | 0x100,
+            honk_ebpf_common::NFQUEUE_PENDING_MARK | 0x100,
+            honk_ebpf_common::TPROXY_MARK | 0x100,
+        ] {
+            assert_eq!(
+                init_dae_socket_mark(mark, true).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let mark = !(honk_ebpf_common::SKB_MARK_RESERVED_MASK | honk_ebpf_common::TPROXY_MARK);
+        init_dae_socket_mark(mark, true).unwrap();
+        assert_eq!(bypass_mark(), mark);
+    }
 }

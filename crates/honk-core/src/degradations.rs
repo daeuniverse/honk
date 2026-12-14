@@ -12,34 +12,18 @@ use parking_lot::Mutex;
 pub(crate) enum Component {
     Persistence,
     StateCache,
-    #[cfg_attr(not(feature = "ebpf"), allow(dead_code))]
+    #[cfg_attr(not(feature = "legacy-tc"), allow(dead_code))]
     IfaceWatch,
     PnameRouting,
-    #[cfg_attr(
-        not(all(feature = "native-api", feature = "ebpf", target_os = "linux")),
-        allow(dead_code)
-    )]
+    #[cfg_attr(not(all(feature = "legacy-tc", target_os = "linux")), allow(dead_code))]
     UdpTrace,
     QuicProbe,
-    #[cfg_attr(not(feature = "ebpf"), allow(dead_code))]
+    #[cfg_attr(not(feature = "legacy-tc"), allow(dead_code))]
     InterfaceBinding,
 }
 
 impl Component {
     const COUNT: usize = 7;
-
-    #[cfg_attr(not(feature = "native-api"), allow(dead_code))]
-    pub(crate) fn id(self) -> &'static str {
-        match self {
-            Self::Persistence => "persistence",
-            Self::StateCache => "state_cache",
-            Self::IfaceWatch => "iface_watch",
-            Self::PnameRouting => "pname_routing",
-            Self::UdpTrace => "udp_trace",
-            Self::QuicProbe => "quic_probe",
-            Self::InterfaceBinding => "interface_binding",
-        }
-    }
 }
 
 /// What is reduced. The message never carries operator-supplied names or
@@ -51,7 +35,6 @@ pub(crate) struct Issue {
     pub(crate) reason: &'static str,
 }
 
-#[cfg_attr(not(feature = "native-api"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Degradation {
     pub(crate) component: Component,
@@ -61,13 +44,13 @@ pub(crate) struct Degradation {
     pub(crate) since: SystemTime,
 }
 
-type Notify = Box<dyn Fn() + Send + Sync>;
+pub(crate) type Notify = Box<dyn Fn() + Send + Sync>;
 
 /// One entry per component, so the list is bounded by `Component::COUNT`.
 #[derive(Default)]
 pub(crate) struct Degradations {
-    entries: Mutex<[Option<Degradation>; Component::COUNT]>,
-    notify: Mutex<Option<Notify>>,
+    pub(crate) entries: Mutex<[Option<Degradation>; Component::COUNT]>,
+    pub(crate) notify: Mutex<Option<Notify>>,
 }
 
 impl Degradations {
@@ -114,25 +97,11 @@ impl Degradations {
         }
     }
 
-    #[cfg(any(
-        test,
-        all(feature = "native-api", feature = "ebpf", target_os = "linux")
-    ))]
+    #[cfg(any(test, all(feature = "legacy-tc", target_os = "linux")))]
     pub(crate) fn get(&self, component: Component) -> Option<Issue> {
         self.entries.lock()[component as usize]
             .as_ref()
             .map(|entry| entry.issue)
-    }
-
-    #[cfg_attr(not(feature = "native-api"), allow(dead_code))]
-    pub(crate) fn snapshot(&self) -> Vec<Degradation> {
-        self.entries.lock().iter().flatten().cloned().collect()
-    }
-
-    /// Runs `notify` after every change; it must not call back into the registry.
-    #[cfg_attr(not(feature = "native-api"), allow(dead_code))]
-    pub(crate) fn set_notify(&self, notify: Notify) {
-        *self.notify.lock() = Some(notify);
     }
 
     fn changed(&self) {

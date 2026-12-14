@@ -2,7 +2,6 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    io::{self, Write},
     sync::{Arc, Weak},
     time::{Duration, SystemTime},
 };
@@ -20,14 +19,17 @@ use super::{
     ApiError, ErrorCode, NativeState, error, full_detail, invalid_query, secrets::ListenerSecrets,
     timestamp, types::RequestId,
 };
-use crate::dns::{
-    DiagnosticError, DiagnosticFailure,
-    forwarder::{CacheAccess, ResolveOptions},
-    outcome::RequestRoute,
-    planner::UpstreamTag,
-    query::IngressProfile,
+use crate::dns::service::name_resolution::diagnostic::{
+    DiagnosticError, DiagnosticFailure, DiagnosticOptions, DiagnosticTarget,
 };
 use crate::observe::{DnsRecorder, flows::FlowStore};
+use honk_dns::{executor::CacheAccess, outcome::RouteSource, query::IngressProfile};
+
+#[derive(Serialize)]
+struct RequestRoute<'a> {
+    source: &'a RouteSource,
+    rule: (),
+}
 
 mod cache;
 pub(super) mod log;
@@ -43,27 +45,27 @@ const MAX_QUERY_TYPES: usize = 8;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 const TYPES: &[u16] = &[1, 2, 5, 6, 12, 15, 16, 28, 33, 64, 65, 257];
 
+fn elapsed_ms(elapsed: Duration) -> u64 {
+    elapsed.as_millis().min(u128::from(super::MAX_SAFE_UINT)) as u64
+}
+
 pub(crate) struct DnsApi {
     rate: super::security::RequestRate,
     snapshots: tokio::sync::Mutex<VecDeque<cache::Snapshot>>,
+    log_allowed: bool,
     pub(crate) recorder: Arc<DnsRecorder>,
 }
 
 impl DnsApi {
     pub(crate) fn new(instance_id: String, recording: bool, flows: Weak<FlowStore>) -> Self {
         Self {
+            log_allowed: recording,
             recorder: Arc::new(DnsRecorder::new(instance_id, flows, recording)),
             rate: super::security::RequestRate::new(),
             snapshots: tokio::sync::Mutex::new(VecDeque::new()),
         }
     }
 
-    pub(crate) fn set_log_limit(&self, limit: usize) {
-        self.recorder.history().set_limit(limit);
-    }
-    pub(crate) fn set_recording(&self, recording: bool) {
-        self.recorder.history().set_recording(recording);
-    }
     pub(crate) fn query_capability(&self) -> Value {
         json!({"available":true,"record_types":TYPES.iter().map(|&value| records::record_type(value)).collect::<Vec<_>>(),
             "limits":{"max_types_per_request":MAX_QUERY_TYPES,"query_timeout_ms":QUERY_TIMEOUT.as_millis(),"max_response_bytes":MAX_RESPONSE_BYTES,
@@ -71,13 +73,6 @@ impl DnsApi {
     }
     pub(crate) fn cache_capability(&self) -> Value {
         json!({"available":true,"read":true,"delete_entry":true,"delete_name":true,"flush":true,"entry_kinds":["positive","negative"]})
-    }
-    pub(crate) fn log_capability(&self) -> Value {
-        log::capability(self.recorder.history())
-    }
-    #[cfg(test)]
-    pub(crate) fn log_page_for_test(&self) -> Response {
-        log::page_for_test(self.recorder.history())
     }
 }
 
@@ -142,8 +137,20 @@ struct QueryBody {
     domain: String,
     #[serde(rename = "type")]
     types: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "target_name")]
     upstream: Option<String>,
+    #[serde(default, deserialize_with = "target_name")]
+    resolver: Option<String>,
     cache_mode: Option<String>,
+}
+
+fn target_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let mut name = String::deserialize(d)?;
+    if name.is_empty() {
+        return Err(serde::de::Error::custom("empty DNS target"));
+    }
+    name.make_ascii_lowercase();
+    Ok(Some(name))
 }
 
 pub(super) async fn query(
@@ -202,19 +209,20 @@ pub(super) async fn query(
         ));
     }
     let cache_mode = body.cache_mode.as_deref().unwrap_or("normal");
-    let options = ResolveOptions {
+    if body.upstream.is_some() && body.resolver.is_some() {
+        return Err(invalid());
+    }
+    let options = DiagnosticOptions {
         cache: match cache_mode {
             "normal" => CacheAccess::Normal,
             "bypass" => CacheAccess::Bypass,
             _ => return Err(invalid()),
         },
-        forced_upstream: body
-            .upstream
-            .as_deref()
-            .map(UpstreamTag::new)
-            .transpose()
-            .map_err(|_| invalid())?,
-        node_host: false,
+        target: match (body.upstream, body.resolver) {
+            (Some(name), _) => Some(DiagnosticTarget::Upstream(name)),
+            (_, Some(name)) => Some(DiagnosticTarget::Resolver(name)),
+            _ => None,
+        },
     };
     state.require_running().map_err(|_| unavailable(id))?;
     state.observation.dns.rate.admit(id)?;
@@ -229,7 +237,7 @@ pub(super) async fn query(
         )
         .await
         .map_err(|error| match error {
-            DiagnosticError::UnknownUpstream => error_response_upstream(id),
+            DiagnosticError::UnknownTarget => error_response_target(id),
             DiagnosticError::Unavailable => unavailable(id),
         })?;
     let mut budget = MAX_RESPONSE_BYTES.saturating_sub(4096);
@@ -237,24 +245,37 @@ pub(super) async fn query(
     for result in results {
         let question =
             records::question(&result.query, IngressProfile::Api).map_err(|_| unavailable(id))?;
-        let mut row = json!({"type": question.rtype, "question": question, "elapsed_ms": result.elapsed.as_millis().min(u128::from(crate::observe::MAX_SAFE_UINT)) as u64});
+        let mut row = json!({"type": question.rtype, "question": question, "elapsed_ms": elapsed_ms(result.elapsed)});
         match result.outcome {
             Ok(outcome) => {
                 let cached = outcome.is_cached();
                 row["cached"] = json!(cached);
-                row["cache_entry_id"] = json!(outcome.cache_entry_id());
+                row["resolver"] = json!(match (&options.target, outcome.request_source) {
+                    (Some(DiagnosticTarget::Resolver(name)), RouteSource::Forced) => name.as_str(),
+                    _ => outcome.answer.resolver.as_ref(),
+                });
+                row["cache_entry_id"] = json!(
+                    outcome
+                        .answer
+                        .fresh
+                        .revision
+                        .map(|rev| state.dns.cache().entry_id(rev))
+                );
                 row["upstream"] = json!(if cached {
                     None
                 } else {
                     outcome.final_upstream()
                 });
-                row["route"] = json!(outcome.request_route());
-                row["status"] = json!(records::status(outcome.rendered()));
+                row["route"] = json!(RequestRoute {
+                    source: &outcome.request_source,
+                    rule: ()
+                });
+                row["status"] = json!(records::status(&outcome.rendered));
                 if full {
                     row["answers"] = json!(
                         records::project(
                             &result.query,
-                            outcome.rendered(),
+                            &outcome.rendered,
                             IngressProfile::Api,
                             &mut budget
                         )
@@ -265,10 +286,11 @@ pub(super) async fn query(
             Err(failure) => {
                 row["cached"] = json!(false);
                 row["cache_entry_id"] = Value::Null;
+                row["resolver"] = Value::Null;
                 row["upstream"] = Value::Null;
                 row["route"] = json!(RequestRoute {
-                    source: result.route,
-                    rule: None
+                    source: &result.route,
+                    rule: (),
                 });
                 row["status"] = json!(match failure {
                     DiagnosticFailure::Timeout => "TIMEOUT",
@@ -289,11 +311,11 @@ pub(super) async fn query(
     )
 }
 
-fn error_response_upstream(id: &RequestId) -> ApiError {
+fn error_response_target(id: &RequestId) -> ApiError {
     error(
         StatusCode::UNPROCESSABLE_ENTITY,
         ErrorCode::UnsupportedValue,
-        "Unknown configured DNS upstream",
+        "Unknown configured DNS target",
         id,
     )
 }
@@ -308,19 +330,6 @@ fn unavailable(id: &RequestId) -> ApiError {
     .with_retry_after(1)
 }
 
-struct BoundedJson(Vec<u8>, usize);
-impl Write for BoundedJson {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.0.len().saturating_add(bytes.len()) > self.1 {
-            return Err(io::Error::other("DNS response budget exceeded"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 fn bounded_response(
     state: &NativeState,
     value: &impl Serialize,
@@ -337,11 +346,10 @@ fn json_response(
 ) -> Result<Response, ApiError> {
     let mut value = serde_json::to_value(value).map_err(|_| unavailable(id))?;
     secrets.mask_value(&mut value);
-    let mut writer = BoundedJson(Vec::new(), cap);
-    serde_json::to_writer(&mut writer, &value).map_err(|_| unavailable(id))?;
+    let bytes = super::body::serialize_bounded(&value, cap).map_err(|_| unavailable(id))?;
     Ok((
         [(header::CONTENT_TYPE, "application/json")],
-        Body::from(writer.0),
+        Body::from(bytes),
     )
         .into_response())
 }
@@ -384,7 +392,7 @@ pub(super) async fn delete_name(
     empty_body(request, false, id).await?;
     let result = state
         .dns
-        .invalidate_cache(crate::dns::cache::CacheInvalidation::Name { name, types })
+        .invalidate_cache((name, types).into())
         .await
         .map_err(|_| unavailable(id))?;
     bounded_response(
@@ -404,9 +412,7 @@ pub(super) async fn delete_entry(
     empty_body(request, false, id).await?;
     let result = state
         .dns
-        .invalidate_cache(crate::dns::cache::CacheInvalidation::Id(
-            entry_id.to_owned(),
-        ))
+        .invalidate_cache(entry_id.into())
         .await
         .map_err(|_| unavailable(id))?;
     bounded_response(state, &json!({"deleted":result.deleted}), id)
@@ -421,7 +427,7 @@ pub(super) async fn flush(
     empty_body(request, true, id).await?;
     let result = state
         .dns
-        .invalidate_cache(crate::dns::cache::CacheInvalidation::All)
+        .invalidate_cache(crate::dns::service::cache_control::CacheInvalidation::All)
         .await
         .map_err(|_| unavailable(id))?;
     bounded_response(

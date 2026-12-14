@@ -1,15 +1,12 @@
-#![cfg_attr(all(test, not(feature = "rprx")), allow(dead_code))]
-
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
-use async_trait::async_trait;
 use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -18,8 +15,7 @@ use tokio::time::Instant;
 
 use crate::proxy::{AsyncReadWrite, MuxSession, PacketTransport};
 use crate::session::{
-    IdleClock, ManagedSession, OpenError, SessionPermit, SessionPool, SessionPoolConfig,
-    SessionState,
+    ManagedSession, OpenError, SessionPermit, SessionPool, SessionPoolConfig, SessionState,
 };
 
 mod child;
@@ -28,7 +24,6 @@ mod codec;
 #[cfg(test)]
 use child::StreamOperation;
 pub use child::VlessXudpTransport;
-#[cfg(any(feature = "rprx", test))]
 pub(crate) use child::connect_single_xudp;
 pub(crate) use child::open_xudp;
 use child::{VlessCoolStream, open_tcp};
@@ -234,6 +229,7 @@ struct Datagram {
 struct UdpDestination {
     peer: SocketAddr,
     target_domain: Option<Arc<str>>,
+    hopping: bool,
 }
 
 enum ChildSink {
@@ -267,13 +263,7 @@ impl ChildSink {
 }
 
 pub struct VlessCoolSession {
-    state: AtomicU8,
-    created_at: Instant,
-    /// Idle bookkeeping for the pool janitor, stamped at stream open and close.
-    idle: IdleClock,
-    capacity: Arc<tokio::sync::Semaphore>,
-    capacity_notify: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
-    active_limit: usize,
+    lease: super::SessionLease,
     receive_budget: Arc<tokio::sync::Semaphore>,
     next_id: AtomicU16,
     zero_id_issued: AtomicBool,
@@ -391,9 +381,7 @@ impl VlessCoolSession {
         if self.writer.failure.set(failure.clone()).is_err() {
             return;
         }
-        self.state
-            .store(SessionState::Closed as u8, Ordering::Release);
-        self.capacity.close();
+        self.lease.close();
         let children = std::mem::take(&mut *self.children.lock());
         for child in children.values() {
             child.set_failure(failure.clone());
@@ -401,9 +389,7 @@ impl VlessCoolSession {
         for task in self.tasks.lock().drain(..) {
             task.abort();
         }
-        if let Some(notify) = self.capacity_notify.get() {
-            notify.notify_waiters();
-        }
+        self.lease.notify();
     }
 
     fn allocate_id(&self) -> Result<u16, OpenError> {
@@ -510,6 +496,7 @@ impl VlessCoolSession {
         enum Delivery {
             Tcp(mpsc::Sender<QueuedPayload>),
             Udp(mpsc::Sender<Datagram>, SocketAddr),
+            DiscardDatagram,
         }
         // A KEEP frame whose UDP metadata cannot be read, or that arrives
         // before its child committed a destination, is that child's failure:
@@ -535,11 +522,15 @@ impl VlessCoolSession {
                             parse_keep_peer(
                                 &frame.metadata,
                                 destination.peer,
-                                destination.target_domain.as_deref(),
+                                crate::proxy::addr::ReplyDomain {
+                                    name: destination.target_domain.as_deref(),
+                                    hopping: destination.hopping,
+                                },
                             )
                         });
                     match peer {
-                        Ok(peer) => Some(Delivery::Udp(tx.clone(), peer)),
+                        Ok(Some(peer)) => Some(Delivery::Udp(tx.clone(), peer)),
+                        Ok(None) => Some(Delivery::DiscardDatagram),
                         Err(error) => {
                             drop(children);
                             self.fail_child(
@@ -562,6 +553,8 @@ impl VlessCoolSession {
             return Ok(());
         };
         match delivery {
+            // Dropping a datagram must still honor an END on the same frame.
+            Delivery::DiscardDatagram => {}
             Delivery::Tcp(_) if payload.is_empty() => {}
             Delivery::Tcp(tx) => {
                 let deadline = Instant::now() + RECEIVE_BACKPRESSURE_WAIT;
@@ -645,86 +638,16 @@ impl Drop for VlessCoolSession {
     }
 }
 
-impl ManagedSession for VlessCoolSession {
-    fn active_streams(&self) -> usize {
-        self.active_limit - self.capacity.available_permits()
-    }
-    fn is_closed(&self) -> bool {
-        self.state() == SessionState::Closed
+impl super::LeaseOwner for VlessCoolSession {
+    fn lease(&self) -> &super::SessionLease {
+        &self.lease
     }
 
-    fn close(&self) {
+    fn close_carrier(&self) {
         self.fail(Failure::new(
             io::ErrorKind::ConnectionAborted,
             "Mux.Cool carrier closed",
         ));
-    }
-
-    fn bind_capacity_notify(&self, notify: Arc<tokio::sync::Notify>) {
-        if let Err(notify) = self.capacity_notify.set(notify) {
-            assert!(
-                Arc::ptr_eq(self.capacity_notify.get().unwrap(), &notify),
-                "session cannot belong to multiple pools"
-            );
-        }
-    }
-
-    fn state(&self) -> SessionState {
-        match self.state.load(Ordering::Acquire) {
-            value if value == SessionState::Active as u8 => SessionState::Active,
-            value if value == SessionState::Draining as u8 => SessionState::Draining,
-            _ => SessionState::Closed,
-        }
-    }
-
-    fn created_at(&self) -> Instant {
-        self.created_at
-    }
-
-    fn begin_drain(&self) {
-        if self
-            .state
-            .compare_exchange(
-                SessionState::Active as u8,
-                SessionState::Draining as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            if let Some(notify) = self.capacity_notify.get() {
-                notify.notify_waiters();
-            }
-            if self.active_streams() == 0 {
-                self.close();
-            }
-        }
-    }
-
-    fn permit_released(&self) {
-        let active = self.active_streams();
-        self.idle.stream_released(active);
-        if self.state() == SessionState::Draining && active == 0 {
-            self.close();
-        }
-    }
-
-    fn idle_since(&self) -> Option<Instant> {
-        self.idle.idle_since()
-    }
-
-    fn try_reserve(self: &Arc<Self>) -> Option<SessionPermit<Self>> {
-        if self.state() != SessionState::Active {
-            return None;
-        }
-        let permit = Arc::clone(&self.capacity).try_acquire_owned().ok()?;
-        self.idle.stream_opened();
-        let permit = SessionPermit::new(Arc::clone(self), permit);
-        if self.state() != SessionState::Active {
-            drop(permit);
-            return None;
-        }
-        Some(permit)
     }
 }
 
@@ -815,12 +738,7 @@ pub(crate) fn connect(
     let (reader, writer) = tokio::io::split(stream);
     let (tx, rx) = mpsc::channel(WRITER_QUEUE_CAPACITY);
     let session = Arc::new(VlessCoolSession {
-        state: AtomicU8::new(SessionState::Active as u8),
-        created_at: Instant::now(),
-        idle: IdleClock::new(),
-        capacity: Arc::new(tokio::sync::Semaphore::new(active_limit)),
-        capacity_notify: std::sync::OnceLock::new(),
-        active_limit,
+        lease: super::SessionLease::new(active_limit),
         next_id: AtomicU16::new(1),
         zero_id_issued: AtomicBool::new(false),
         writer: CarrierWriter {

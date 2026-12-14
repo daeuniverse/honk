@@ -387,15 +387,15 @@ async fn tcp_echo(registry: &ProxyRegistry, name: &str, node: &Node, target: Soc
             .await
             .unwrap_or_else(|error| panic!("dial {name}: {error:#}"));
         stream
-            .stream
+            .io_mut()
             .write_all(message.as_bytes())
             .await
             .expect("send TCP echo");
-        stream.stream.flush().await.expect("flush TCP echo");
+        stream.io_mut().flush().await.expect("flush TCP echo");
 
         let mut echoed = vec![0; message.len()];
         stream
-            .stream
+            .io_mut()
             .read_exact(&mut echoed)
             .await
             .expect("receive TCP echo");
@@ -430,7 +430,7 @@ async fn tls_tcp_echo(
         let mut stream = connector
             .connect(
                 tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap(),
-                proxy.stream,
+                proxy.into_boxed_io(),
             )
             .await
             .expect("complete inner TLS handshake through VLESS");
@@ -546,6 +546,54 @@ async fn udp_size_contract(
     .await;
 }
 
+fn sing_box_command(temp: &TempDir, bin: &Path, sing_box_port: u16) -> Command {
+    let sing_box_config = temp.join("sing-box.json");
+    std::fs::write(&sing_box_config, serde_json::json!({
+        "log": {"level": "warn"},
+        "inbounds": [{"type": "vless", "tag": "vless", "listen": "127.0.0.1", "listen_port": sing_box_port, "users": [{"uuid": UUID}], "multiplex": {"enabled": true}}],
+        "outbounds": [{"type": "direct", "tag": "direct"}], "route": {"final": "direct"}
+    }).to_string()).expect("write sing-box config");
+    let mut cmd = Command::new(bin);
+    cmd.current_dir(&temp.0)
+        .args(["run", "--disable-color", "-c"])
+        .arg(sing_box_config);
+    cmd
+}
+
+#[tokio::test]
+#[ignore = "requires explicit HONK_SING_BOX_BIN official executable"]
+async fn sing_box_native_cmd_udp_size_and_echo() {
+    let bin = required_executable("HONK_SING_BOX_BIN");
+    let temp = TempDir::new();
+    let (ports, reservations) = reserve_ports(1);
+    let port = ports[0];
+    let cmd = sing_box_command(&temp, &bin, port);
+    drop(reservations);
+    let mut server = Server::spawn("sing-box", cmd, temp.join("sing-box.log"));
+    wait_ready(&mut server, &ports).await;
+    let socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let target = socket.local_addr().unwrap();
+    let node = canonical_node(port, "cmd-udp", "&security=none&packetEncoding=none");
+    assert_eq!(
+        node.vless().unwrap().udp_path(target.port()),
+        Some(VlessUdpPath::Native)
+    );
+    let echo = tokio::spawn(async move {
+        let mut buf = [0; NATIVE_MAX];
+        for expected in [1, NATIVE_MAX, b"after-local-size-rejection".len()] {
+            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, expected);
+            socket.send_to(&buf[..n], from).await.unwrap();
+        }
+    });
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    udp_size_contract(&registry, "CMD_UDP", &node, target, None, NATIVE_MAX).await;
+    bounded("native echo join", echo).await.unwrap();
+    server.assert_alive();
+}
+
 /// Run with absolute paths to pinned official executables:
 /// `HONK_XRAY_BIN=/path/to/xray HONK_SING_BOX_BIN=/path/to/sing-box cargo test -p honk-outbound --features rprx --test vless_udp -- --ignored --nocapture`
 ///
@@ -645,26 +693,7 @@ async fn official_xray_and_sing_box_vless_udp_loopback_interop() {
     )
     .expect("write Xray config");
 
-    let sing_box_config = temp.join("sing-box.json");
-    std::fs::write(
-        &sing_box_config,
-        format!(
-            r#"{{
-  "log": {{ "level": "warn" }},
-  "inbounds": [{{
-    "type": "vless",
-    "tag": "vless",
-    "listen": "127.0.0.1",
-    "listen_port": {sing_box_port},
-    "users": [{{ "uuid": "{UUID}" }}],
-    "multiplex": {{ "enabled": true }}
-  }}],
-  "outbounds": [{{ "type": "direct", "tag": "direct" }}],
-  "route": {{ "final": "direct" }}
-}}"#
-        ),
-    )
-    .expect("write sing-box config");
+    let sing_box_command = sing_box_command(&temp, &sing_box_bin, sing_box_port);
     drop(reservations);
 
     let mut xray_command = Command::new(&xray_bin);
@@ -674,11 +703,6 @@ async fn official_xray_and_sing_box_vless_udp_loopback_interop() {
         .arg(&xray_config);
     let mut xray = Server::spawn("Xray", xray_command, temp.join("xray.log"));
 
-    let mut sing_box_command = Command::new(&sing_box_bin);
-    sing_box_command
-        .current_dir(&temp.0)
-        .args(["run", "--disable-color", "-c"])
-        .arg(&sing_box_config);
     let mut sing_box = Server::spawn("sing-box", sing_box_command, temp.join("sing-box.log"));
 
     wait_ready(

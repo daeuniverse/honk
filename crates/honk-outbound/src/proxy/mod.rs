@@ -1,11 +1,10 @@
-//! Registry-based outbound dispatch: a static protocol descriptor plus
-//! per-capability trait objects (`TcpOutbound`, `PacketOutbound`,
-//! `WarmableOutbound`, `ProbeableOutbound`).
+//! Fixed-slot dispatch for built-in protocols and explicitly registered custom handlers.
 
 pub(crate) mod addr;
 pub mod anytls;
 pub mod block;
 mod chain;
+mod datagram;
 pub mod direct;
 pub mod hysteria2;
 pub mod juicity;
@@ -15,39 +14,48 @@ pub(crate) mod transport;
 pub mod trojan;
 pub mod tuic;
 pub(crate) mod uot;
-#[cfg(any(feature = "rprx", test))]
+#[cfg(feature = "rprx")]
 pub mod vless;
 #[cfg(feature = "rprx")]
 pub mod vmess;
+pub mod wireguard;
 
 mod error;
 mod outbound;
 mod packet;
+mod registered;
 mod registry;
 
+pub(crate) use chain::PacketPrefix;
 pub use direct::DirectMark;
+pub(crate) use error::HopIoFailure;
+#[cfg(test)]
+pub(crate) use error::io_node_failure;
 pub use error::{
     ChainHopFailure, DialFailureScope, FrameInterrupted, MissingProtocolHandler, NodeFailure,
     PacketErrorClass, PacketRejection, TargetFailure, TunnelUnsupported, dial_failure_scope,
-    failed_hop, is_frame_interrupted, is_packet_rejection, node_failure, packet_error_class,
-    packet_rejection, target_failure, tunnel_unsupported,
+    failed_hop, is_frame_interrupted, is_packet_rejection, is_source_drained, node_failure,
+    packet_error_class, packet_rejection, source_drained, target_failure, tunnel_unsupported,
 };
 pub(crate) use error::{
-    io_packet_rejection, io_target_failure, node_failure_cause, node_failure_episode,
-    quic_carrier_error, quic_carrier_io_error, retain_typed_io_error, send_size_refusal,
-    shared_failure_cause,
+    QuicCarrierFault, find_cause, io_packet_rejection, io_target_failure, is_target_failure,
+    node_failure_cause, node_failure_episode, quic_carrier_error, quic_carrier_io_error,
+    retain_typed_io_error, send_size_refusal, shared_failure_cause,
 };
 pub use outbound::{
-    PacketOutbound, ProbeableOutbound, SharedSourceOutbound, TcpOutbound, TunnelDialOptions,
-    WarmOutcome, WarmRequirement, WarmableOutbound,
+    PacketOutbound, ProbeableOutbound, SharedSourceContext, SharedSourceKey, SharedSourceOutbound,
+    TcpOutbound, TunnelDialOptions, WarmOutcome, WarmRequirement, WarmableOutbound,
 };
 use packet::prepare_detached_quic_transport;
-pub(crate) use packet::{FramePoison, MuxSession};
 pub use packet::{
-    MultiTargetTransport, PacketTransport, PreparedUdpTransport, QuicSendAttempt, QuicSendToken,
-    UdpSocketTransport, packet_transport_with_owner,
+    AtomicDatagrams, BatchSendError, DatagramSlot, MAX_NATIVE_DATAGRAMS, MultiTargetTransport,
+    PacketAuthority, PacketOperation, PacketSend, PacketSlots, PacketTransport,
+    PreparedUdpTransport, QuicSendAttempt, QuicSendToken, RecvUdpFuture, SendUdpFuture,
+    SourceSendReadiness, UdpSocketTransport, packet_transport_with_owner,
 };
-pub use registry::{DialRef, ProtocolEntry, ProxyRegistry};
+pub(crate) use packet::{FramePoison, MuxSession, submit_prefix, while_current};
+pub use registered::{ProtocolEntry, RegisteredProtocol};
+pub use registry::{DialRef, ProxyRegistry};
 
 #[cfg(test)]
 pub(crate) fn test_prefix_refusal(next: usize) -> anyhow::Error {
@@ -73,7 +81,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite};
 
 /// Trait object-compatible combination of async I/O traits used for proxy streams.
 ///
@@ -87,6 +95,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Send + Unpin + Debug {
     /// Borrow this stream as `Any` for type checks.
     fn as_any(&self) -> &dyn std::any::Any;
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
     /// Consume this boxed stream as `Any` for owned downcasts.
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any>;
 }
@@ -99,10 +110,19 @@ where
         self
     }
 
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
         self
     }
 }
+
+/// A duplex stream that can lend its next readable bytes without a caller buffer.
+pub trait BufferedDuplex: AsyncBufRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncBufRead + AsyncWrite + Send + Unpin> BufferedDuplex for T {}
 
 /// Keeps an owner alive until after the inner I/O is dropped.
 ///
@@ -134,6 +154,19 @@ impl<S: AsyncRead + Unpin, T: Unpin> AsyncRead for RuntimeOwnedIo<S, T> {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncBufRead + Unpin, T: Unpin> AsyncBufRead for RuntimeOwnedIo<S, T> {
+    fn poll_fill_buf(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<&[u8]>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_fill_buf(cx)
+    }
+
+    fn consume(self: std::pin::Pin<&mut Self>, amt: usize) {
+        std::pin::Pin::new(&mut self.get_mut().inner).consume(amt);
     }
 }
 
@@ -173,16 +206,64 @@ impl<S: AsyncWrite + Unpin, T: Unpin> AsyncWrite for RuntimeOwnedIo<S, T> {
     }
 }
 
-#[derive(Debug)]
 pub struct ProxyStream {
     /// Boxed so it can hold either a plain TCP or TLS-wrapped stream.
-    pub stream: Box<dyn AsyncReadWrite>,
+    stream: Box<dyn AsyncReadWrite>,
+    // Fields drop in declaration order: release the I/O before its admission owner.
+    _owner: Option<Box<dyn Send + Unpin>>,
     pub target_addr: SocketAddr,
     /// Domain-based routing support.
     pub target_domain: Option<String>,
 }
 
+impl std::fmt::Debug for ProxyStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyStream")
+            .field("stream", &self.stream)
+            .field("target_addr", &self.target_addr)
+            .field("target_domain", &self.target_domain)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ProxyStream {
+    #[cfg(not(feature = "rprx"))]
+    fn is_vision_splice_stream(_: &dyn std::any::Any) -> bool {
+        false
+    }
+
+    pub fn new(
+        stream: Box<dyn AsyncReadWrite>,
+        target_addr: SocketAddr,
+        target_domain: Option<&str>,
+    ) -> Self {
+        Self {
+            stream,
+            _owner: None,
+            target_addr,
+            target_domain: target_domain.map(str::to_owned),
+        }
+    }
+
+    pub fn io_mut(&mut self) -> &mut dyn AsyncReadWrite {
+        self.stream.as_mut()
+    }
+
+    pub fn is_unowned_tcp(&self) -> bool {
+        self._owner.is_none() && (*self.stream).as_any().is::<tokio::net::TcpStream>()
+    }
+
+    pub fn into_parts(self) -> (Box<dyn AsyncReadWrite>, impl Send + Unpin) {
+        (self.stream, self._owner)
+    }
+
+    pub fn into_boxed_io(self) -> Box<dyn AsyncReadWrite> {
+        match self._owner {
+            Some(owner) => Box::new(RuntimeOwnedIo::new(self.stream, owner)),
+            None => self.stream,
+        }
+    }
+
     /// If the dialled stream is a plain `TcpStream` (direct/bypass
     /// connections), return it as an owned socket so the relay can use the
     /// zero-copy `splice(2)` path. Returns `self` unchanged for wrapped
@@ -194,7 +275,7 @@ impl ProxyStream {
         // AsyncReadWrite>` (tokio implements AsyncRead/AsyncWrite for
         // Box<T>, so the Box itself satisfies the blanket bound), and the
         // returned `Any` would wrap the Box — every downcast would fail.
-        if !(*self.stream).as_any().is::<tokio::net::TcpStream>() {
+        if !self.is_unowned_tcp() {
             return Err(self);
         }
         let Self { stream, .. } = self;
@@ -205,37 +286,46 @@ impl ProxyStream {
         }
     }
 
-    /// Borrowed file descriptor of the underlying TCP socket, if directly reachable.
-    /// Returns `None` for non-TCP carriers; callers must treat `None` conservatively.
-    pub fn borrowed_fd(&self) -> Option<std::os::unix::io::BorrowedFd<'_>> {
-        use std::os::unix::io::AsFd;
-        // Vtable dispatch required — see into_tcp_stream.
-        let any = (*self.stream).as_any();
-        if let Some(tcp) = any.downcast_ref::<tokio::net::TcpStream>() {
-            return Some(tcp.as_fd());
+    /// Borrow the physical socket for a pool probe without transferring its owner.
+    /// Opaque carriers cannot be probed at the fd level.
+    pub fn borrowed_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        use crate::tls::{BatchRead, TlsStream};
+        use std::os::fd::{AsFd, BorrowedFd};
+
+        fn project<T: AsFd + 'static>(io: &dyn std::any::Any) -> Option<BorrowedFd<'_>> {
+            if let Some(tcp) = io.downcast_ref::<T>() {
+                return Some(tcp.as_fd());
+            }
+            let tls = io.downcast_ref::<TlsStream<T>>().or_else(|| {
+                io.downcast_ref::<BatchRead<TlsStream<T>>>()
+                    .map(BatchRead::get_ref)
+            })?;
+            Some(tls.get_ref().as_fd())
         }
-        if let Some(tcp) = any.downcast_ref::<crate::transport_quality::tcp::ObservedTcp>() {
-            return Some(tcp.as_fd());
-        }
-        if let Some(batched) =
-            any.downcast_ref::<crate::tls::BatchRead<
-                crate::tls::TlsStream<crate::transport_quality::tcp::ObservedTcp>,
-            >>()
-        {
-            return Some(batched.get_ref().get_ref().as_fd());
-        }
-        None
+
+        let io = (*self.stream).as_any();
+        project::<tokio::net::TcpStream>(io)
+            .or_else(|| project::<crate::transport_quality::tcp::ObservedTcp>(io))
     }
+
+    /// Projects a known buffered codec without unwrapping opaque carriers or losing their owners.
+    pub fn buffered_duplex_mut(&mut self) -> Option<&mut dyn BufferedDuplex> {
+        shadowsocks::buffered_duplex(&mut *self.stream)
+    }
+
     pub(crate) fn with_owner<T>(mut self, owner: T) -> Self
     where
         T: Send + Unpin + 'static,
     {
-        self.stream = Box::new(RuntimeOwnedIo::new(self.stream, owner));
+        self._owner = Some(match self._owner.take() {
+            Some(previous) => Box::new((previous, owner)),
+            None => Box::new(owner),
+        });
         self
     }
 }
 
-#[cfg(all(test, feature = "flow-observation"))]
+#[cfg(test)]
 mod request_observation_support;
 #[cfg(test)]
 mod tests;
@@ -261,6 +351,22 @@ mod runtime_owned_io_tests {
                 "stream socket must close before its credit is released"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn buffered_read_forwards_the_slice_and_keeps_its_owner() {
+        use tokio::io::AsyncBufReadExt;
+
+        let data = b"buffered reply".as_slice();
+        let capacity = Arc::new(Semaphore::new(1));
+        let permit = capacity.clone().acquire_owned().await.unwrap();
+        let mut io = RuntimeOwnedIo::new(data, permit);
+        assert_eq!(io.fill_buf().await.unwrap().as_ptr(), data.as_ptr());
+        io.consume(3);
+        assert_eq!(io.fill_buf().await.unwrap(), &data[3..]);
+        assert_eq!(capacity.available_permits(), 0);
+        drop(io);
+        assert_eq!(capacity.available_permits(), 1);
     }
 
     #[tokio::test]

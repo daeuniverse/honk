@@ -1,3 +1,4 @@
+use honk_config::options::OptionReader;
 use honk_config::options::vocab::{coalesce_equal, optional_text, port_hopping_ranges};
 use serde_yaml::{Mapping, Value};
 
@@ -20,12 +21,8 @@ fn parsed_alias<T: PartialEq>(
     keys: &[&str],
     parse: impl Fn(&Value) -> Result<Option<T>, &'static str>,
 ) -> Result<Option<T>, &'static str> {
-    coalesce_equal(
-        keys.iter()
-            .filter_map(|key| yaml_value(mapping, key))
-            .map(parse),
-        "conflicting aliases",
-    )
+    OptionReader(keys.iter().filter_map(|key| yaml_value(mapping, key)))
+        .read(parse, "conflicting aliases")
 }
 
 pub(super) fn text(value: &Value) -> Result<Option<String>, &'static str> {
@@ -89,7 +86,7 @@ pub(super) fn bool_alias(mapping: &Mapping, keys: &[&str]) -> Result<Option<bool
     })
 }
 
-fn u64_value(value: &Value) -> Result<u64, &'static str> {
+pub(in crate::subscription) fn u64_value(value: &Value) -> Result<u64, &'static str> {
     match value {
         Value::Number(value) => value.as_u64().ok_or("field must be a non-negative integer"),
         Value::String(value) => value
@@ -110,32 +107,34 @@ pub(super) fn u64_alias(mapping: &Mapping, keys: &[&str]) -> Result<Option<u64>,
 pub(in crate::subscription) fn duration_secs(value: &Value) -> Result<u64, &'static str> {
     match value {
         Value::Number(_) => u64_value(value),
-        Value::String(raw) => {
-            let raw = raw.trim();
-            let (number, multiplier) = if let Some(value) = raw.strip_suffix("ms") {
-                (value, 0)
-            } else if let Some(value) = raw.strip_suffix('s') {
-                (value, 1)
-            } else if let Some(value) = raw.strip_suffix('m') {
-                (value, 60)
-            } else if let Some(value) = raw.strip_suffix('h') {
-                (value, 3600)
-            } else {
-                (raw, 1)
-            };
-            let number: u64 = number
-                .trim()
-                .parse()
-                .map_err(|_| "field must be a duration")?;
-            if multiplier == 0 {
-                Ok(number / 1000 + u64::from(!number.is_multiple_of(1000)))
-            } else {
-                number
-                    .checked_mul(multiplier)
-                    .ok_or("duration is too large")
-            }
-        }
+        Value::String(raw) => duration_text(raw),
         _ => Err("field must be a duration"),
+    }
+}
+
+pub(in crate::subscription) fn duration_text(raw: &str) -> Result<u64, &'static str> {
+    let raw = raw.trim();
+    let (number, multiplier) = if let Some(value) = raw.strip_suffix("ms") {
+        (value, 0)
+    } else if let Some(value) = raw.strip_suffix('s') {
+        (value, 1)
+    } else if let Some(value) = raw.strip_suffix('m') {
+        (value, 60)
+    } else if let Some(value) = raw.strip_suffix('h') {
+        (value, 3600)
+    } else {
+        (raw, 1)
+    };
+    let number: u64 = number
+        .trim()
+        .parse()
+        .map_err(|_| "field must be a duration")?;
+    if multiplier == 0 {
+        Ok(number / 1000 + u64::from(!number.is_multiple_of(1000)))
+    } else {
+        number
+            .checked_mul(multiplier)
+            .ok_or("duration is too large")
     }
 }
 
@@ -149,10 +148,14 @@ pub(super) fn duration_alias(
     })
 }
 
-fn rate_mbps(value: &Value) -> Result<Option<u32>, &'static str> {
-    let Some(raw) = text(value)? else {
-        return Ok(None);
-    };
+pub(in crate::subscription) fn rate_mbps(value: &Value) -> Result<Option<u32>, &'static str> {
+    if let Value::String(raw) = value {
+        return rate_text(raw).map(Some);
+    }
+    text(value)?.as_deref().map(rate_text).transpose()
+}
+
+pub(in crate::subscription) fn rate_text(raw: &str) -> Result<u32, &'static str> {
     let raw = raw.trim();
     let raw = raw
         .strip_suffix("Mbps")
@@ -160,14 +163,14 @@ fn rate_mbps(value: &Value) -> Result<Option<u32>, &'static str> {
         .or_else(|| raw.strip_suffix("Mb/s"))
         .unwrap_or(raw)
         .trim();
-    raw.parse().map(Some).map_err(|_| "field must be Mbps")
+    raw.parse().map_err(|_| "field must be Mbps")
 }
 
 pub(super) fn rate_alias(mapping: &Mapping, keys: &[&str]) -> Result<Option<u32>, &'static str> {
     parsed_alias(mapping, keys, rate_mbps)
 }
 
-fn list_text(value: &Value) -> Result<Option<String>, &'static str> {
+pub(in crate::subscription) fn list_text(value: &Value) -> Result<Option<String>, &'static str> {
     match value {
         Value::Null => Ok(None),
         Value::Sequence(values) => {
@@ -231,25 +234,47 @@ fn port_hopping_claim(value: &Value) -> Result<Option<PortHoppingClaim>, &'stati
     let Some(raw) = list_text(value)? else {
         return Ok(None);
     };
-    let mut normalized = String::new();
-    for part in raw
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-    {
-        if !normalized.is_empty() {
-            normalized.push(',');
-        }
-        for character in part.chars() {
-            normalized.push(if character == ':' { '-' } else { character });
-        }
+    parse_hopping_text(raw).map(Some)
+}
+
+pub(in crate::subscription) fn checked_hopping_text(
+    raw: String,
+) -> Result<Option<String>, &'static str> {
+    if raw.trim().is_empty() {
+        return Ok(None);
     }
+    parse_hopping_text(raw).map(|claim| Some(claim.normalized))
+}
+
+fn parse_hopping_text(raw: String) -> Result<PortHoppingClaim, &'static str> {
+    let normalized = if !raw.contains(':')
+        && raw
+            .split(',')
+            .all(|part| !part.is_empty() && part.len() == part.trim().len())
+    {
+        raw
+    } else {
+        let mut normalized = String::with_capacity(raw.len());
+        for part in raw
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
+            if !normalized.is_empty() {
+                normalized.push(',');
+            }
+            for character in part.chars() {
+                normalized.push(if character == ':' { '-' } else { character });
+            }
+        }
+        normalized
+    };
     if normalized.is_empty() {
         return Err("port range is empty");
     }
     let ranges =
         port_hopping_ranges(&normalized).ok_or("Hysteria2 port hopping range is invalid")?;
-    Ok(Some(PortHoppingClaim { normalized, ranges }))
+    Ok(PortHoppingClaim { normalized, ranges })
 }
 
 pub(super) fn port_hopping_alias(mapping: &Mapping) -> Result<Option<String>, &'static str> {
@@ -261,6 +286,13 @@ pub(super) fn port_hopping_alias(mapping: &Mapping) -> Result<Option<String>, &'
         "Hysteria2 port hopping aliases conflict",
     )
     .map(|claim| claim.map(|claim| claim.normalized))
+}
+
+pub(in crate::subscription) fn quic_mtu(value: u64) -> Result<u16, &'static str> {
+    u16::try_from(value)
+        .ok()
+        .filter(|mtu| (1200..=65527).contains(mtu))
+        .ok_or("QUIC MTU is invalid")
 }
 
 pub(super) fn active(value: &Value) -> bool {
@@ -282,6 +314,16 @@ pub(super) fn active(value: &Value) -> bool {
 }
 
 pub(super) fn active_for_key(key: &str, value: &Value) -> bool {
+    if key == "ech-opts" {
+        return match value {
+            Value::Null => false,
+            Value::Mapping(opts) => !matches!(
+                opts.get("enable"),
+                None | Some(Value::Null | Value::Bool(false))
+            ),
+            _ => true,
+        };
+    }
     if matches!(key, "pin-sha256" | "pin_sha256" | "fingerprint") {
         return !matches!(value, Value::Null);
     }
@@ -290,16 +332,6 @@ pub(super) fn active_for_key(key: &str, value: &Value) -> bool {
             Value::Null => false,
             Value::String(value) => !matches!(value.trim(), "" | "none" | "legacy"),
             _ => active(value),
-        };
-    }
-    if key == "ech-opts" {
-        return match value {
-            Value::Null => false,
-            Value::Mapping(map) => !matches!(
-                yaml_value(map, "enable"),
-                None | Some(Value::Null | Value::Bool(false))
-            ),
-            _ => true,
         };
     }
     active(value)

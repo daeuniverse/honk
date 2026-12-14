@@ -1,4 +1,5 @@
 use super::*;
+use crate::alive::HealthSignal::{ForceDown, ProbeSuccess};
 use crate::group::observation::ObservedMember;
 use crate::runtime::flow_observation::{FlowContext, FlowObserver};
 
@@ -73,13 +74,13 @@ fn capture_preserves_policy_choices_and_score_budgets() {
                 decision
                     .candidates
                     .iter()
-                    .map(|row| row.leaf_node_id)
+                    .map(|row| row.facts.leaf_node_id)
                     .collect::<Vec<_>>(),
                 [Some(nodes[0].id), Some(nodes[1].id)]
             );
             if actual.mode == SelectionPlanMode::ColdUrlTest {
                 assert!(decision.selected_member.is_none());
-                assert!(decision.candidates.iter().all(|row| !row.selected));
+                assert!(decision.candidates.iter().all(|row| !row.facts.selected));
             } else {
                 assert_eq!(
                     member_id(&decision.selected_member),
@@ -89,7 +90,7 @@ fn capture_preserves_policy_choices_and_score_budgets() {
                     decision
                         .candidates
                         .iter()
-                        .filter(|row| row.selected)
+                        .filter(|row| row.facts.selected)
                         .count(),
                     1
                 );
@@ -99,7 +100,7 @@ fn capture_preserves_policy_choices_and_score_budgets() {
                     decision
                         .candidates
                         .iter()
-                        .all(|row| row.score.is_some_and(f64::is_finite))
+                        .all(|row| row.facts.score.is_none())
                 );
             }
         }
@@ -123,18 +124,18 @@ fn urltest_freezes_actual_latency_tolerance_and_previous_member() {
         nodes.iter().map(|node| node.id).collect(),
     );
     let alive = Arc::new(AliveDialerSet::new());
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         nodes[0].id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(10),
-    );
-    alive.record_probe_latency(
+    ));
+    alive.apply_signal(ProbeSuccess(
         nodes[1].id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(80),
-    );
+    ));
     let manager = GroupManager::with_alive_set(&[group], &nodes, Some(Arc::clone(&alive)));
     let context = context(SelectionNetwork::Tcp, IpVersion::V4);
     assert_eq!(
@@ -143,12 +144,12 @@ fn urltest_freezes_actual_latency_tolerance_and_previous_member() {
             .id,
         nodes[0].id
     );
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         nodes[0].id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(190),
-    );
+    ));
     let plan = observer().sync_scope(|| manager.selection_plan_for_target("g", &context));
     let facts = plan.observation.unwrap();
     let decision = &facts.decisions[0];
@@ -159,11 +160,11 @@ fn urltest_freezes_actual_latency_tolerance_and_previous_member() {
         decision
             .candidates
             .iter()
-            .map(|row| row.sorting_latency_ms)
+            .map(|row| row.facts.sorting_latency_ms)
             .collect::<Vec<_>>(),
         [Some(100.0), Some(80.0)]
     );
-    alive.report_unavailable_forced(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4));
     let replacement = observer().sync_scope(|| manager.selection_plan_for_target("g", &context));
     assert_eq!(replacement.entries[0].node.id, nodes[1].id);
     assert_eq!(
@@ -171,8 +172,8 @@ fn urltest_freezes_actual_latency_tolerance_and_previous_member() {
         Some(nodes[0].id)
     );
     assert_eq!(member_id(&decision.selected_member), Some(nodes[0].id));
-    assert_eq!(decision.candidates[0].eligible, Some(true));
-    assert_eq!(decision.candidates[0].sorting_latency_ms, Some(100.0));
+    assert_eq!(decision.candidates[0].facts.eligible, Some(true));
+    assert_eq!(decision.candidates[0].facts.sorting_latency_ms, Some(100.0));
 }
 
 #[test]
@@ -203,16 +204,6 @@ fn score_previous_leaf_is_not_reconstructed_as_a_subgroup_member() {
             target_family: Some(IpVersion::V4),
             ..context(SelectionNetwork::Tcp, IpVersion::V4)
         };
-        for node in &nodes {
-            let feedback = manager.feedback_for_node(node.id, context.clone()).unwrap();
-            for _ in 0..20 {
-                let reporter = feedback.start();
-                reporter.setup_succeeded();
-                reporter.tx(1);
-                reporter.rx(1);
-                reporter.finish(ScoreOutcome::Success);
-            }
-        }
         let previous = manager.selection_plan_for_target("root", &context).entries[0]
             .node
             .id;
@@ -274,13 +265,17 @@ fn score_does_not_attach_utility_to_a_health_filtered_alias() {
                 }
         })
         .unwrap();
-    assert_eq!(excluded.eligible, Some(false));
-    assert!(!excluded.selected);
-    assert_eq!(excluded.score, None);
-    assert_eq!(excluded.reason, "custom_url_unavailable");
-    let selected = decision.candidates.iter().find(|row| row.selected).unwrap();
-    assert_eq!(selected.eligible, Some(true));
-    assert!(selected.score.is_some_and(f64::is_finite));
+    assert_eq!(excluded.facts.eligible, Some(false));
+    assert!(!excluded.facts.selected);
+    assert_eq!(excluded.facts.score, None);
+    assert_eq!(excluded.facts.reason, "custom_url_unavailable");
+    let selected = decision
+        .candidates
+        .iter()
+        .find(|row| row.facts.selected)
+        .unwrap();
+    assert_eq!(selected.facts.eligible, Some(true));
+    assert_eq!(selected.facts.score, None, "no measured probe");
 }
 
 #[test]
@@ -339,9 +334,9 @@ fn selected_subgroup_empty_members_and_final_selection_remain_distinct() {
         facts.decisions[0]
             .candidates
             .iter()
-            .any(|row| row.reason == "empty_member"
-                && row.eligible == Some(false)
-                && row.leaf_node_id.is_none())
+            .any(|row| row.facts.reason == "empty_member"
+                && row.facts.eligible == Some(false)
+                && row.facts.leaf_node_id.is_none())
     );
     assert_eq!(
         facts.decisions[0].selected_member,
@@ -359,13 +354,12 @@ fn rejected_family_and_final_preflight_survive_ipv4_fallback() {
     let alive = Arc::new(AliveDialerSet::new());
     for node in &nodes {
         for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-            alive.report_unavailable_forced(node.id, domain, IpVersion::V6);
+            alive.apply_signal(ForceDown(node.id, domain, IpVersion::V6));
         }
     }
     let manager = GroupManager::with_alive_set(&[group], &nodes, Some(alive));
     let context = context(SelectionNetwork::Udp, IpVersion::V6);
-    let plan = observer()
-        .sync_scope(|| manager.selection_plan_for_target_with_health_fallback("g", &context, None));
+    let plan = observer().sync_scope(|| manager.dial_plan_for_target("g", &context, None).0);
     assert_eq!(plan.health_family, IpVersion::V4);
     assert_eq!(plan.entries[0].node.id, nodes[0].id);
     let facts = plan.observation.unwrap();
@@ -386,7 +380,7 @@ fn rejected_family_and_final_preflight_survive_ipv4_fallback() {
         facts.decisions[0]
             .candidates
             .iter()
-            .all(|row| row.eligible == Some(false))
+            .all(|row| row.facts.eligible == Some(false))
     );
     assert!(facts.decisions[0].selected_member.is_none());
     assert_eq!(
@@ -412,13 +406,13 @@ fn fallback_reports_dead_incumbent_without_reconstructing_it_after_mutation() {
             .id,
         nodes[0].id
     );
-    alive.report_unavailable_forced(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4));
     let plan = observer().sync_scope(|| manager.selection_plan_for_target("g", &context));
     let facts = plan.observation.unwrap();
     let decision = &facts.decisions[0];
     assert_eq!(member_id(&decision.previous_member), Some(nodes[0].id));
     assert_eq!(member_id(&decision.selected_member), Some(nodes[1].id));
-    assert_eq!(decision.candidates[0].eligible, Some(false));
+    assert_eq!(decision.candidates[0].facts.eligible, Some(false));
     assert_eq!(decision.reason, "first_alive");
     let later = observer().sync_scope(|| manager.selection_plan_for_target("g", &context));
     assert_eq!(
@@ -509,7 +503,7 @@ fn unsafe_display_names_are_omitted_without_changing_node_identity() {
         facts.decisions[0]
             .candidates
             .iter()
-            .all(|row| row.leaf_node_name.is_none()
+            .all(|row| row.facts.leaf_node_name.is_none()
                 && matches!(row.member, ObservedMember::Node { name: None, .. }))
     );
     assert_eq!(plan.entries[0].node.id, nodes[0].id);
@@ -530,16 +524,16 @@ fn retry_plan_keeps_evaluated_candidates_beyond_the_attempt_limit() {
     );
     let alive = Arc::new(AliveDialerSet::new());
     for (index, node) in nodes.iter().enumerate() {
-        alive.record_probe_latency(
+        alive.apply_signal(ProbeSuccess(
             node.id,
             ProbeDomain::Tcp,
             IpVersion::V4,
             Duration::from_millis((4 - index) as u64),
-        );
+        ));
     }
     let manager = GroupManager::with_alive_set(&[group], &nodes, Some(alive));
     let context = context(SelectionNetwork::Tcp, IpVersion::V4);
-    let plan = observer().sync_scope(|| manager.urltest_retry_plan_for_target("g", &context, None));
+    let plan = observer().sync_scope(|| manager.urltest_retry_dial_plan("g", &context, None).0);
     assert_eq!(
         plan.entries
             .iter()
@@ -551,12 +545,12 @@ fn retry_plan_keeps_evaluated_candidates_beyond_the_attempt_limit() {
     let decision = &facts.decisions[0];
     assert!(!decision.applied);
     assert!(decision.selected_member.is_none());
-    assert!(decision.candidates.iter().all(|row| !row.selected));
+    assert!(decision.candidates.iter().all(|row| !row.facts.selected));
     assert_eq!(
         decision
             .candidates
             .iter()
-            .map(|row| row.leaf_node_id)
+            .map(|row| row.facts.leaf_node_id)
             .collect::<Vec<_>>(),
         [
             Some(nodes[3].id),
@@ -569,7 +563,7 @@ fn retry_plan_keeps_evaluated_candidates_beyond_the_attempt_limit() {
         decision
             .candidates
             .iter()
-            .map(|row| row.sorting_latency_ms)
+            .map(|row| row.facts.sorting_latency_ms)
             .collect::<Vec<_>>(),
         [Some(1.0), Some(2.0), Some(3.0), Some(4.0)]
     );
@@ -604,7 +598,7 @@ fn cold_final_reports_candidates_without_inventing_a_winner() {
             .decisions
             .iter()
             .all(|decision| decision.selected_member.is_none()
-                && decision.candidates.iter().all(|row| !row.selected))
+                && decision.candidates.iter().all(|row| !row.facts.selected))
     );
 }
 
@@ -631,4 +625,193 @@ fn cached_tag_ambiguity_does_not_fabricate_a_previous_member_identity() {
         member_id(&facts.decisions[0].selected_member),
         Some(nodes[0].id)
     );
+}
+
+#[test]
+fn affinity_packet_initial_family_limits_bootstrap_and_warm_peek_commits() {
+    let nodes: Vec<_> = (0..8)
+        .map(|i| make_node(uuid::Uuid::from_u128(i + 1), &i.to_string()))
+        .collect();
+    let land = Node {
+        outbound: honk_config::node::OutboundConfig::Trojan(Default::default()),
+        ..make_node(nid("land"), "land")
+    };
+    let mut g = make_group(
+        "g",
+        GroupPolicy::Score,
+        nodes.iter().map(|n| n.id).collect(),
+    );
+    g.groups.push("routed".into());
+    let mut child = make_group("routed", GroupPolicy::Selector, vec![nodes[0].id]);
+    child.exit = Some("land".into());
+    let up = Arc::new(AliveDialerSet::new());
+    let mut all = nodes.clone();
+    all.push(land);
+    let m = GroupManager::with_alive_set(&[g, child], &all, Some(up.clone()));
+    let pick = |f, spec| {
+        observer().sync_scope(|| {
+            m.dial_plan_with_routes("g", &context(SelectionNetwork::Udp, f), None, true, spec)
+                .0
+        })
+    };
+    let pin = |i: usize| {
+        m.publish_override(
+            "g",
+            &SelectorMember::Node(nodes[i].id),
+            SelectorNetworks::Tcp,
+        )
+        .unwrap()
+        .run_callbacks()
+    };
+    let snapshot = || {
+        let s = m.shard("g", SelectionNetwork::Udp).unwrap().lock();
+        (s.epoch, s.coverage, s.counts.fail_streak_excluded, s.winner)
+    };
+    pick(IpVersion::V4, false);
+    pin(1);
+    let before = snapshot();
+    assert_eq!(pick(IpVersion::V4, true).entries[0].node.id, nodes[1].id);
+    assert_eq!(snapshot(), before);
+    assert_eq!(pick(IpVersion::V4, false).entries[0].node.id, nodes[1].id);
+    assert_eq!(snapshot().3, Some(nodes[1].id));
+    assert_eq!(snapshot().1, before.1);
+    pin(7);
+    for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        for n in &nodes {
+            up.apply_signal(ForceDown(n.id, domain, IpVersion::V6));
+        }
+    }
+    let before = snapshot();
+    for spec in [true, false, false] {
+        let result = pick(IpVersion::V6, spec);
+        assert_eq!(result.health_family, IpVersion::V4);
+        assert_ne!(result.entries[0].node.id, nodes[7].id);
+        let facts = result.observation.unwrap();
+        assert_eq!(
+            facts
+                .decisions
+                .iter()
+                .filter(|d| d.group_name == "g")
+                .count(),
+            2
+        );
+        assert_eq!(snapshot(), before);
+    }
+    assert_eq!(pick(IpVersion::V4, false).entries[0].node.id, nodes[7].id);
+    assert_eq!(snapshot().3, Some(nodes[7].id));
+}
+
+#[test]
+fn affinity_packet_ordinary_miss_leaves_coverage_and_membership_untouched() {
+    let front = make_node(nid("front"), "front");
+    let land = Node {
+        outbound: honk_config::node::OutboundConfig::Trojan(Default::default()),
+        ..make_node(nid("land"), "land")
+    };
+    let other = make_node(nid("other"), "other");
+    let mut child = make_group("child", GroupPolicy::Fallback, vec![front.id, land.id]);
+    child.exit = Some("land".into());
+    let mut g = make_subgroup("g", GroupPolicy::Score, &["child"]);
+    g.nodes.push(other.id);
+    let m = GroupManager::new(&[g, child], &[front.clone(), land.clone(), other.clone()]);
+    let ctx = context(SelectionNetwork::Udp, IpVersion::V4);
+    m.selection_plan_for_target("g", &ctx);
+    m.publish_override(
+        "g",
+        &SelectorMember::Group("child".into()),
+        SelectorNetworks::Tcp,
+    )
+    .unwrap()
+    .run_callbacks();
+    let capture = || {
+        let s = m.shard("g", SelectionNetwork::Udp).unwrap().lock();
+        (s.epoch, s.coverage, s.counts.fail_streak_excluded, s.winner)
+    };
+    let before = capture();
+    let packet = observer().sync_scope(|| m.node_packet_dial_plan("g", &ctx, None).0);
+    assert_eq!(packet.entries[0].node.id, other.id);
+    assert!(
+        packet
+            .observation
+            .unwrap()
+            .decisions
+            .iter()
+            .any(|d| d.group_name == "g" && !d.applied)
+    );
+    assert_eq!(capture(), before);
+    assert!(
+        m.shard("g", SelectionNetwork::Udp)
+            .unwrap()
+            .lock()
+            .contains(front.id)
+    );
+}
+
+#[test]
+fn affinity_records_previous_udp_member_before_cache_update() {
+    let [a, b] = [nid("a"), nid("b")];
+    for policy in [GroupPolicy::URLTest, GroupPolicy::Fallback] {
+        let nodes = [make_node(a, "a"), make_node(b, "b")];
+        let m = GroupManager::new(&[make_group("g", policy, vec![a, b])], &nodes);
+        let ctx = context(SelectionNetwork::Udp, IpVersion::V4);
+        for (previous, next) in [(None, b), (Some(b), a)] {
+            m.publish_override("g", &SelectorMember::Node(next), SelectorNetworks::Tcp)
+                .unwrap()
+                .run_callbacks();
+            let plan = observer().sync_scope(|| m.selection_plan_for_target("g", &ctx));
+            let facts = plan.observation.unwrap();
+            assert_eq!(facts.decisions[0].reason, "udp_tcp_affinity");
+            assert_eq!(member_id(&facts.decisions[0].previous_member), previous);
+            assert_eq!(plan.entries[0].node.id, next);
+        }
+    }
+}
+
+#[test]
+fn avoided_child_trace_keeps_parent_incumbent_and_actual_reply_distinct() {
+    let nodes = [make_node(nid("a"), "a"), make_node(nid("b"), "b")];
+    let [a, b] = nodes.each_ref().map(|n| n.id);
+    let manager = GroupManager::new(
+        &[
+            make_subgroup("root", GroupPolicy::Score, &["child"]),
+            make_group("child", GroupPolicy::Score, vec![a, b]),
+        ],
+        &nodes,
+    );
+    let ctx = ScoreSelectionContext {
+        target: Some(ScoreTarget::domain("one.example", 443)),
+        target_family: Some(IpVersion::V4),
+        ..context(SelectionNetwork::Tcp, IpVersion::V4)
+    };
+    assert_eq!(
+        manager.selection_plan_for_target("root", &ctx).entries[0]
+            .node
+            .id,
+        a
+    );
+    let now = Instant::now();
+    for _ in 0..2 {
+        manager
+            .score_route_for_group("child", a, ctx.clone())
+            .unwrap()
+            .admit(now)
+            .unwrap()
+            .finish(ScoreOutcome::TargetFailure, true, false, now);
+    }
+    let plan = observer().sync_scope(|| manager.selection_plan_for_target("root", &ctx));
+    let trace = plan.observation.unwrap();
+    let row = trace
+        .decisions
+        .iter()
+        .find(|d| d.group_name == "root")
+        .unwrap();
+    assert_eq!(row.previous_leaf_node_id, Some(a));
+    let selected = &row
+        .candidates
+        .iter()
+        .find(|r| r.facts.selected)
+        .unwrap()
+        .facts;
+    assert_eq!(selected.leaf_node_id, Some(b));
+    assert_eq!(selected.reason, "score_ordinary_eligible");
 }

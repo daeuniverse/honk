@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashMap;
 
-pub(super) fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
+fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
     let path = directory.join("config.dae");
     let text = format!(
         "global {{ data_dir: '{}'\n nfqueue_enable: false\n dial_mode: ip }}\nrouting {{ fallback: direct }}\n{extra}",
@@ -17,10 +17,7 @@ pub(super) fn fixture(directory: &Path, extra: &str) -> LoadedConfig {
     .unwrap()
 }
 
-pub(super) fn admit(
-    loaded: LoadedConfig,
-    active: &Config,
-) -> Result<ValidatedConfig, DetailedConfigError> {
+fn admit(loaded: LoadedConfig, active: &Config) -> Result<ValidatedConfig, DetailedConfigError> {
     admit_with_limits(loaded, active, SourceLimits::default())
 }
 
@@ -36,6 +33,83 @@ fn admit_with_limits(
         limits,
         &mut Vec::new(),
     )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tun_offline_admission_uses_the_runtime_policy_validator() {
+    use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
+
+    let temp = tempfile::tempdir().unwrap();
+    let loaded = fixture(
+        temp.path(),
+        "datapath {\n tun {\n name: honk0\n address4: 198.18.0.1/32\n table: 202\n rule_priority: 10000\n capture { 0.0.0.0/0 }\n }\n }",
+    );
+    let active = loaded.config.clone();
+    admit(loaded.clone(), &active)
+        .expect("valid Endpoint TUN needs no live device for offline admission");
+    for fact in [
+        "default_mark",
+        "rule_mark",
+        "pname",
+        "not_pname",
+        "mac",
+        "not_mac",
+        "nfqueue",
+        "lan",
+        "wan",
+    ] {
+        let mut candidate = loaded.clone();
+        let mut rule = RoutingRule {
+            name: "unsupported-tun-fact".into(),
+            condition: RoutingCondition::default(),
+            outbound: RoutingOutbound::Simple("direct".into()),
+            priority: 0,
+            must: false,
+            mark: None,
+        };
+        match fact {
+            "default_mark" => candidate.config.routing.default_mark = Some(1),
+            "rule_mark" => rule.mark = Some(1),
+            "pname" => rule.condition.process_name = vec!["curl".into()],
+            "not_pname" => rule.condition.not.process_name = vec!["curl".into()],
+            "mac" => rule.condition.mac = vec!["02:00:00:00:00:01".into()],
+            "not_mac" => rule.condition.not.mac = vec!["02:00:00:00:00:01".into()],
+            "nfqueue" => candidate.config.global.nfqueue_enable = true,
+            "lan" => candidate.config.global.lan_interface = vec!["eth0".into()],
+            "wan" => candidate.config.global.wan_interface = vec!["eth0".into()],
+            _ => unreachable!(),
+        }
+        candidate.config.routing.rules.push(rule);
+        let error = admit(candidate, &active)
+            .err()
+            .expect("unavailable TUN facts must fail offline admission");
+        assert_eq!(error.diagnostic.code, "invalid-datapath-config", "{fact}");
+    }
+    for negated in [false, true] {
+        let mut candidate = loaded.clone();
+        candidate
+            .config
+            .datapath
+            .as_mut()
+            .unwrap()
+            .tun_mut()
+            .unwrap()
+            .host_facts = true;
+        let condition = honk_config::parser::parse_dae_config(&format!(
+            "routing {{ {}pname(curl) -> block\n fallback: direct }}",
+            if negated { "!" } else { "" }
+        ))
+        .unwrap()
+        .routing;
+        candidate.config.routing = condition;
+        assert_eq!(
+            admit(candidate, &active).is_ok(),
+            cfg!(feature = "packet-ebpf"),
+            "offline Host process admission must use the executable's real build boundary"
+        );
+    }
+    assert!(!temp.path().join("state").exists());
 }
 
 #[test]
@@ -219,6 +293,7 @@ fn unused_submissions_share_exact_materialization_byte_and_count_limits() {
     };
     let validate = |limits| {
         validate_for_coordinator(
+            crate::native_api::AdmissionProfile::Daemon,
             loaded.clone(),
             loaded.sources[0].path.parent(),
             &active,
@@ -475,6 +550,65 @@ fn external_hosts_require_active_authorization_including_symlink_targets() {
     assert_eq!(
         admitted.dependencies[0].path,
         fs::canonicalize(external).unwrap()
+    );
+}
+
+#[test]
+fn ech_is_bounded_and_inline_material_wins_without_opening_a_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut loaded = fixture(
+        temp.path(),
+        "node { tls: 'trojan://credential@127.0.0.1:443#tls' }",
+    );
+    let ech = temp.path().join("private.ech");
+    let tls = loaded.config.nodes[0].tls_mut().unwrap();
+    tls.ech_config_path = Some(ech.to_string_lossy().into_owned());
+    loaded.config.nodes[0].id = loaded.config.nodes[0].derive_id();
+    let active = loaded.config.clone();
+    assert_eq!(
+        admit(loaded.clone(), &active)
+            .err()
+            .unwrap()
+            .diagnostic
+            .code,
+        "missing-offline-dependency"
+    );
+    fs::write(&ech, "not base64!!").unwrap();
+    let error = admit(loaded.clone(), &active).err().unwrap();
+    assert_eq!(error.diagnostic.code, "invalid-tls-config");
+    assert!(!error.to_string().contains("credential"));
+    assert!(!error.to_string().contains("private.ech"));
+    let text = format!("{}\n", crate::test_support::VALID_ECH_CONFIG_B64);
+    fs::write(&ech, &text).unwrap();
+    let admitted = admit(loaded.clone(), &active).unwrap();
+    assert_eq!(admitted.dependencies[0].bytes, text.len());
+    assert_eq!(
+        admitted.dependencies,
+        admitted
+            .recapture_dependencies(
+                &active,
+                Path::new(&active.global.data_dir),
+                SourceLimits::default(),
+                &[],
+            )
+            .unwrap()
+    );
+    fs::remove_file(&ech).unwrap();
+    loaded.config.nodes[0].tls_mut().unwrap().ech_config =
+        Some(crate::test_support::VALID_ECH_CONFIG_B64.into());
+    loaded.config.nodes[0].id = loaded.config.nodes[0].derive_id();
+    let admitted = admit(loaded, &active).unwrap();
+    assert!(admitted.dependencies.is_empty());
+    assert!(
+        admitted
+            .recapture_dependencies(
+                &active,
+                Path::new(&active.global.data_dir),
+                SourceLimits::default(),
+                &[],
+            )
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -799,7 +933,7 @@ fn geodata_overlay_compiles_and_retains_verified_bytes_instead_of_disk() {
     fs::write(&path, b"invalid live disk").unwrap();
     let requirements = GeoRequirements::for_traffic(&active.routing.rules);
     let bytes = geoip_dat("lab", 2);
-    let expected = crate::routing::GeoAssetSnapshot {
+    let expected = crate::routing::geo::GeoAssetSnapshot {
         kind: "geoip",
         path: Some(path),
         sha256: crate::configuration::digest(&bytes),
@@ -810,6 +944,7 @@ fn geodata_overlay_compiles_and_retains_verified_bytes_instead_of_disk() {
         GeoSourceSet::from_assets(&requirements, vec![(expected.clone(), bytes.into())]).unwrap();
     assert!(admit(loaded.clone(), &active).is_err());
     let admitted = validate_for_coordinator(
+        crate::native_api::AdmissionProfile::Daemon,
         loaded.clone(),
         loaded.sources[0].path.parent(),
         &active,
@@ -865,4 +1000,80 @@ fn a_sized_read_keeps_whatever_the_file_holds_when_its_length_changed() {
     assert_eq!(&*read_sized(&bytes[..], 4).unwrap(), bytes);
     assert_eq!(&*read_sized(&bytes[..], 64).unwrap(), bytes);
     assert!(read_sized(&[][..], 0).unwrap().is_empty());
+}
+
+#[cfg(all(feature = "packet-ebpf", not(feature = "legacy-tc")))]
+#[test]
+fn packet_only_offline_rejects_an_implicit_tc_backend() {
+    let temp = tempfile::tempdir().unwrap();
+    let loaded = fixture(temp.path(), "");
+    let active = loaded.config.clone();
+    let error = admit(loaded, &active)
+        .err()
+        .expect("TC must fail offline admission");
+    assert_eq!(error.diagnostic.message, crate::TC_BUILD_ERROR);
+    assert!(!temp.path().join("state").exists());
+}
+
+#[test]
+fn implicit_quic_ech_checks_files_and_only_authorizes_used_paths() {
+    use crate::test_support::VALID_ECH_CONFIG_B64;
+    let tmp = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let path = external.path().join("PRIVATE.ech");
+    let uuid = "11111111-1111-4111-8111-111111111111";
+    for auth in [
+        "hy2://p".into(),
+        format!("tuic://{uuid}:p"),
+        format!("juicity://{uuid}:p"),
+        "anytls://p".into(),
+    ] {
+        let mut loaded = fixture(
+            tmp.path(),
+            &format!("node {{ n: '{auth}@127.0.0.1:443#n' }}"),
+        );
+        let tls = loaded.config.nodes[0].tls_mut().unwrap();
+        tls.enabled = false;
+        tls.ech_config_path = Some(path.to_string_lossy().into_owned());
+        let active = loaded.config.clone();
+        fs::write(&path, "AA==").unwrap();
+        let err = admit(loaded.clone(), &active).err().unwrap();
+        assert_eq!(err.diagnostic.code, "invalid-tls-config");
+        assert!(!format!("{err:?}").contains("PRIVATE"));
+        fs::write(&path, VALID_ECH_CONFIG_B64).unwrap();
+        let admitted = admit(loaded.clone(), &active).unwrap();
+        assert_eq!(admitted.dependencies[0].bytes, VALID_ECH_CONFIG_B64.len());
+        let mut inline = active.clone();
+        inline.nodes[0].tls_mut().unwrap().ech_config = Some(VALID_ECH_CONFIG_B64.into());
+        let mut reality = fixture(
+            tmp.path(),
+            "node { r: 'trojan://p@127.0.0.1:443?security=reality&pbk=key#r' }",
+        );
+        reality.config.nodes[0].tls_mut().unwrap().ech_config_path =
+            Some(path.to_string_lossy().into_owned());
+        assert!(
+            admit(reality.clone(), &active)
+                .unwrap()
+                .dependencies
+                .is_empty()
+        );
+        for unused in [&inline, &reality.config] {
+            assert_eq!(
+                admit(loaded.clone(), unused).err().unwrap().diagnostic.code,
+                "offline-dependency-denied"
+            );
+        }
+        fs::write(&path, format!("{VALID_ECH_CONFIG_B64}\n")).unwrap();
+        assert_ne!(
+            admitted.dependencies,
+            admitted
+                .recapture_dependencies(
+                    &active,
+                    Path::new(&active.global.data_dir),
+                    SourceLimits::default(),
+                    &[]
+                )
+                .unwrap()
+        );
+    }
 }

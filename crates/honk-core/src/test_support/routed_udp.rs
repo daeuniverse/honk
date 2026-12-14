@@ -212,13 +212,13 @@ pub(crate) async fn trojan_quic_peer(stream: TcpStream, target: SocketAddr) {
 
 pub(crate) fn dns_reply(query: &[u8]) -> Vec<u8> {
     assert_eq!(
-        crate::dns::forwarder::parse_dns_question(query),
+        honk_dns::wire::parse_dns_question(query),
         Some(("google.com".into(), 1))
     );
     let mut reply = query.to_vec();
     reply[2..4].copy_from_slice(&[0x81, 0x80]);
     reply[6..8].copy_from_slice(&1_u16.to_be_bytes());
     reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 192, 0, 2, 1]);
-    crate::dns::forwarder::validate_dns_probe_response(query, &reply).unwrap();
+    crate::dns::probe::validate_dns_probe_response(query, &reply).unwrap();
     reply
 }

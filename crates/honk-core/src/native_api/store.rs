@@ -135,6 +135,63 @@ impl SourceStore {
         }
     }
 
+    /// Publish a set of already validated edits. All temporary files are durable before the
+    /// first rename. Once any name has changed, a later conflict is a partial write, not stale.
+    pub(super) fn commit_group(
+        &self,
+        pins: Vec<(Pin, &str, &SourceSnapshot)>,
+        candidate: &[SourceSnapshot],
+        principal: &str,
+        mut recheck: impl FnMut() -> Result<(), WriteError>,
+    ) -> Result<Committed, WriteError> {
+        if let Self::Db(db) = self {
+            let pending = db.stage(candidate, principal, db::Origin::Write)?;
+            recheck()?;
+            pins.iter().try_for_each(|(pin, _, _)| pin.recheck())?;
+            return Ok(Committed::Pending(pending));
+        }
+        let mut staged =
+            std::collections::VecDeque::<super::config_write::StagedFile>::with_capacity(
+                pins.len(),
+            );
+        for (pin, expected, source) in pins {
+            let Pin::File(file) = pin else {
+                return Err(WriteError::Conflict);
+            };
+            if staged.iter().any(|other| other.same_target(&file)) {
+                return Err(WriteError::Conflict);
+            }
+            staged.push_back(file.stage(expected, source.content.as_bytes())?);
+        }
+        let mut installed: Vec<SourceFile> = Vec::with_capacity(staged.len());
+        while let Some(next) = staged.pop_front() {
+            let result = next.replace(|| {
+                recheck()?;
+                staged
+                    .iter()
+                    .try_for_each(super::config_write::StagedFile::recheck)?;
+                installed.iter().try_for_each(SourceFile::recheck)
+            });
+            match result {
+                Ok(file) if file.durability_confirmed => installed.push(file.file),
+                Ok(_) | Err(WriteError::ChangedButNotDurable) => {
+                    return Err(if installed.is_empty() && staged.is_empty() {
+                        WriteError::ChangedButNotDurable
+                    } else {
+                        WriteError::PartialReplacement
+                    });
+                }
+                Err(error) if installed.is_empty() => return Err(error),
+                Err(_) => return Err(WriteError::PartialReplacement),
+            }
+        }
+        installed
+            .iter()
+            .try_for_each(SourceFile::recheck)
+            .map_err(|_| WriteError::PartialReplacement)?;
+        Ok(Committed::Written)
+    }
+
     /// Adds `path` holding `content`, never replacing a source already there.
     /// `before` runs after the last precondition and must recheck the candidate.
     pub(crate) fn create(

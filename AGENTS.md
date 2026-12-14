@@ -1,6 +1,6 @@
 # AGENTS.md — honk
 
-Agent guide to understanding, building, testing, and modifying honk. Repository layout/conventions last verified against the tree on 2026-08-09.
+Agent guide to understanding, building, testing, and modifying honk.
 
 A rule is in force only while it is in context: re-read this file and the routed rules file when a conversation grows long or context is trimmed. Claims rest on current code and command output, not on memory or resemblance.
 
@@ -12,10 +12,13 @@ A rule is in force only while it is in context: re-read this file and the routed
 | any change | this file; also `.agents/skills/honk-change/SKILL.md` (the loop every PR here follows) |
 | honk-config, honk-tool, `doc/*/reference`, `dialect.md`, or a core/outbound consumer of `Config`, `Node`, `derive_id`, group filters, DNS routing | `.agents/rules/configuration.md`; skill [`honk-config-change`](.agents/skills/honk-config-change/SKILL.md) |
 | outbound protocols and transports (gRPC, XHTTP, VLESS runtime, shared UDP sources), TCP/UDP connection establishment | `.agents/rules/outbound.md` |
-| group policy, Score, health or traffic feedback into Score | `.agents/rules/score.md` |
+| group policy, Score v2 hot pools, health or traffic feedback and Score telemetry | `.agents/rules/score.md` |
 | native API server, observation (`crate::observe`), log targets | `.agents/rules/native-api.md` |
 | kernel/userspace ABI, marks, netns, NFQUEUE, token states, or any item under Runtime invariants | `.agents/rules/datapath.md` |
 | real-kernel or eBPF work, `crates/honk-ebpf*`, `crates/honk-core/src/ebpf/`, mock-eBPF development | `.agents/rules/real-ebpf.md`; skill [`honk-real-ebpf-tests`](.agents/skills/honk-real-ebpf-tests/SKILL.md) |
+| `crates/honk-netstack`, `crates/honk-outbound/src/proxy/wireguard/`, WireGuard node runtime or tunnel behavior | `.agents/rules/netstack.md`; `doc/en/design/netstack.md`; `just outbound-ci` |
+| XDP gateway, TUN Endpoint, Host egress capture, `datapath.xdp.lan` raw-IP auxiliary TCX/TUN capture or hot rebind | `.agents/rules/netstack.md`; `.agents/rules/real-ebpf.md`; `doc/en/design/datapath.md` |
+| `honk-io`, Direct UDP completion ownership or backend selection | `.agents/rules/netstack.md`; `.agents/rules/test-locations.md` |
 | placing or finding tests, benchmarks | `.agents/rules/test-locations.md` |
 | releases, CI workflows | `.agents/rules/release.md`; skill [`honk-release`](.agents/skills/honk-release/SKILL.md) |
 | deployment, security-sensitive paths | `.agents/rules/deployment.md`, `.agents/rules/security.md` |
@@ -27,13 +30,14 @@ Maintaining this guide: a rule that binds every change goes in this file; a subs
 
 ## Project overview
 
-`honk` is a Rust transparent-proxy engine for Linux, **inspired by** [dae](https://github.com/daeuniverse/dae) (eBPF datapath and configuration surface) and [sing-box](https://github.com/SagerNet/sing-box) (outbound groups, multi-protocol dialers, Clash-compatible API). It is not a line-for-line port of either: the kernel path uses TC hooks with a restricted native-BPF routing policy compiled from userspace, while the userspace outbound/control stack follows sing-box-oriented designs.
+`honk` is a Rust transparent-proxy engine for Linux, **inspired by** [dae](https://github.com/daeuniverse/dae) (eBPF datapath and configuration surface) and [sing-box](https://github.com/SagerNet/sing-box) (outbound groups, multi-protocol dialers, Clash-compatible API). It is not a line-for-line port of either: the default kernel path uses TC hooks with a restricted native-BPF routing policy compiled from userspace, while the userspace outbound/control stack follows sing-box-oriented designs.
 
-- `honk-core` intercepts via TC redirect and userspace proxy relay. Ambiguous LAN UDP uses default-on NFQUEUE 320 when prerequisites pass (`global.nfqueue_enable: false` disables; see `.agents/rules/configuration.md`). Its owned nftables table/chain installs no global `iptables` TPROXY rules.
+- Omitted `datapath` or `datapath { tc {} }` selects TC: redirect and userspace relay, with NFQUEUE 320 for ambiguous LAN UDP when prerequisites pass. Its owned nftables table/chain installs no global `iptables` TPROXY rules. `datapath.xdp` and `datapath.tun` disable omitted NFQUEUE with `datapath-nfqueue-auto-disabled` Info and reject explicit enablement. See [configuration rules](.agents/rules/configuration.md).
 - `honk-config` provides shared types/parsers for original dae `{ section { ... } }`, the primary and only documented config syntax.
 - Status: **experimental alpha**. Expect breaking changes.
 - License: **GPL-3.0-only**. Repository: <https://github.com/daeuniverse/honk>
-- Docs: `README.md` / `README.zh.md` (bilingual overview, feature checklist, TODO list); matching `doc/en/` / `doc/zh/` / `doc/zh-TW/` trees under `doc/`, indexed by `doc/README.md`. Each has `configuration.md`, `design/` (overview/datapath/routing/nfqueue/control-plane/dns/outbound/groups), `reference/` (global/nodes/groups/routing/dns/subscription/assets/experimental/api/cli), and `operations/` runbooks; per-release configuration changes that affect an existing configuration live in `doc/migration/{en,zh}/<tag>.md` (one file per release tag). Lab benchmark tooling, evidence, and bilingual docs live only on `bench`.
+- Docs: `README.md` / `README.zh.md` give the project overview. [doc/README.md](doc/README.md) indexes the guides, design, reference and operations pages in `en/`, `zh/` and `zh-TW/`. Keep migration guides paired under `doc/migration/{en,zh}/` by release or feature and add both links to the index. See the [V2.3 upgrade guide](doc/migration/en/refactor-layer.md). Lab benchmark tooling, evidence, and bilingual docs live only on `bench`.
+- `honk-dns` owns the compiled policy, exact cache and branch-local execution facts. `honk-core` owns transport (including each `UpstreamPool` bootstrap address cache), persistence, routing projection and HTTP observation; diagnostics never publish client routing facts.
 
 ## Repository layout
 
@@ -48,16 +52,25 @@ Maintaining this guide: a rule that binds every change goes in this file; a subs
 ├── config.dae                # Full-featured example config (production-leaning)
 ├── config.min.dae            # Minimal example (good for --mock-ebpf dev)
 ├── example.dae               # Annotated example (Chinese comments)
-├── doc/                      # en/ + zh/ doc trees: guide, design/, reference/, operations/; migration/{en,zh}/<tag>.md
+├── doc/                      # README.md, en/, zh/, zh-TW/ and migration/{en,zh}/
+├── changes/                  # Changelog fragments; see changes/README.md
+├── tools/dae-parse/          # Go oracle for parser conformance
+├── fuzz/                     # Separate cargo-fuzz workspace and saved inputs
 ├── ci/                       # musl-builder.Dockerfile + build-musl.sh (alpine:3.24 static musl builds), fetch-doona.sh, CI gates and smoke scripts
 ├── .github/workflows/        # release.yml: tag-triggered test + native x86_64/aarch64 builds + GitHub Release
 └── crates/
     ├── honk-config           # Config schema + dae-syntax parser + share links (workspace member)
+    ├── honk-matcher          # Shared domain, IP, geodata and predicate evaluation algorithms (workspace member)
+    ├── honk-dns              # Transport-independent DNS policy compiler, executor and answer cache (workspace member)
     ├── honk-ebpf-common      # no_std shared eBPF/userspace types (workspace member)
     ├── honk-nfqueue          # Raw-netlink NFQUEUE 320 + owned nftables table/chain (workspace member)
+    ├── honk-netstack         # Sans-I/O IPv4/IPv6 TCP/UDP: WireGuard Endpoint and explicit core packet termination; consumed by outbound, datapath and core (workspace member)
+    ├── honk-io               # Protocol-neutral, budgeted UDP batch I/O for readiness owners (workspace member)
+    ├── honk-datapath         # Scoped frame ownership and L2 output headers; device authority stays in adapters (workspace member)
+    ├── honk-xsk              # Linux XDP/AF_XDP device primitives for explicit consumers and the configured daemon; UMEM retained until process exit (workspace member)
     ├── honk-outbound         # Proxy handlers, groups, health checks (workspace member)
     ├── honk-core             # eBPF proxy engine, library + `honk-core` binary (workspace member)
-    ├── honk-tool             # `honk-tool` CLI toolbox: `sub` subscription/node probing (workspace member)
+    ├── honk-tool             # CLI: sub, bpf, diagnose, geosite and geoip (workspace member)
     └── honk-ebpf             # Kernel eBPF programs (EXCLUDED from workspace, own Cargo.lock)
 ```
 
@@ -65,21 +78,23 @@ Notable absences (referenced by older docs but **not in this tree**): `Makefile`
 
 ## Technology stack
 
-- **Language:** Rust, edition 2024 (workspace-wide, including the eBPF crate).
+- **Language:** Rust, edition 2024 in the workspace and the separate eBPF crate.
 - **Async runtime:** Tokio (`full`).
+- **Direct UDP I/O:** eligible native Linux XDP workers try one `io_uring` per owned realm shard; plain TUN uses epoll. Backend fallback occurs only during setup, never to replay in-flight sends.
 - **Allocator:** default-on `jemalloc` makes **jemalloc** global in shipped `honk-core` (musl malloc is slow under contention). Static musl builds compile `tikv-jemallocator` natively in `alpine:3.24` via `ci/build-musl.sh` (Rust uses jemalloc, C/C++ such as BoringSSL uses musl `mallocng`; `-stock` uses pure `mallocng`). `tikv-jemalloc-sys` lists `musl` in `NO_BG_THREAD_TARGETS`, so runtime `background_thread` stays off and unsupported on musl. Linux `main.rs` disables THP before Tokio, builds the runtime explicitly, and dispatches the top-level future onto a worker. jemalloc returns unused pages on its own decay schedule (no worker park hook or idle sweep); tune via `_RJEM_MALLOC_CONF` (`MALLOC_CONF` is ignored because symbols are `_rjem_`-prefixed).
 - **eBPF:** userspace [aya](https://github.com/aya-rs/aya) 0.16 (optional `ebpf` feature in `honk-core`); kernel side `aya-ebpf` 0.3 targeting `bpfel-unknown-none` (nightly + `-Zbuild-std=core` + `bpf-linker`).
 - **NFQUEUE:** `honk-nfqueue` uses raw `NETLINK_NETFILTER` for one fixed queue and its nftables transaction; no libnetfilter_queue/libmnl/libnftnl or firewall subprocess.
-- **HTTP APIs:** axum 0.8 + tower-http 0.7. Default-on `clash-api` enables WebSockets; independent opt-in `native-api` (build with `--features native-api` or `native-ui`; release builds include it) owns Hyper HTTP/1.1 and observation, config, probe, DNS, lifecycle and source-owned management, with its listener disabled until configured. Limits, ownership, observation and the embedded UI: `.agents/rules/native-api.md`. Config/auth: `.agents/rules/configuration.md`, `.agents/rules/security.md`.
-- **QUIC:** quinn 0.11 (TUIC/Juicity/Hysteria2 outbounds, DoQ/DoH3 DNS); congestion `bbr` builds the fork's BBRv3 or quinn's original BBR per `HONK_QUIC_BBR` (`quic.rs::congestion_factory`), and Brutal drives the fork's rate pacer through `pacer_rate`; `h3`/`h3-quinn` for DoH3 only — Hysteria2 ships its own minimal HTTP/3+QPACK layer. Core opts into h3's third-party-backend error visibility so DNS can distinguish typed endpoint loss from deterministic H3 response errors without parsing text. Keep that version-sensitive inspection private in `dns/transport/quic.rs`; upgrades must retain its failure-scope regression.
-- **TLS:** [boring](https://github.com/cloudflare/boring) 5.2.0 + tokio-boring 5.2.0 for proxy/DNS TCP TLS and QUIC via custom `quinn_proto::crypto` in `honk-outbound/src/quic/boring.rs`; webpki-root-certs CA roots. rustls supplies loopback wire interop tests and preserves the existing platform-verifier policy for HTTP downloads only. boring-sys builds BoringSSL from source with `cmake`, C compiler, `libclang` (bindgen). Pin all three Boring crates to 5.2.0; patch boring-sys to `https://github.com/Glassyiris/boring-sys`, revision `3beb573b65ecaa69b7eefe3c2fecd074b97facd2`, branch `boring-sys-5.2`. The fork adds REALITY-required `SSL_set1_client_x25519_private_key` and `SSL_set_client_hello_fixup_cb`. Rebase it before upgrading the stack.
-- **Persistence:** rusqlite 0.40 (`bundled`) for the state db (`state.rs`, `<data_dir>/state/honk.db`): the `--store db` revisions (`native_api/store/db.rs`), the runtime-state cache tables (`state/cache.rs`), subscription bodies (`subscription/store.rs`), the password-mode administrator (`native_api/auth.rs`) and the geodata sources (`native_api/geodata/sources.rs`); each except the revisions and the geodata sources imports its pre-state-db file once.
+- **HTTP APIs:** axum 0.8 + tower-http 0.7. Default-on `clash-api` enables WebSockets. The engine owns observation evidence in every build; recording requires an attached recorder. Opt-in `native-api` exposes evidence, config, probes, DNS and lifecycle management over HTTP/1.1 and SSE. The listener stays off until configured; `native-ui` also embeds the UI. See `.agents/rules/native-api.md` and `.agents/rules/security.md`.
+- **QUIC:** TUIC, Juicity, Hysteria2, DoQ and DoH3 share [Glassyiris/quiche](https://github.com/Glassyiris/quiche) (pinned in root `Cargo.toml`) with BoringSSL. `DirectUdp` batches marked socket I/O through `honk-io`; routed DNS uses the selected `PacketTransport`. DoH3 uses `quiche::h3`; `hysteria2/h3.rs` omits `SETTINGS_H3_DATAGRAM` for official quic-go peers. `bbr` uses `Bbr2Gcongestion` with BBRv3 parameters; requesting v1 warns and keeps that controller. Positive Hy2 upload rates select Brutal. Preserve typed carrier loss separately from stream and H3 response errors.
+- **WireGuard:** boringtun 0.7.1 (`default-features = false`, Noise transport only) plus `honk-netstack` (sans-I/O inner TCP/UDP stack) in `honk-outbound/src/proxy/wireguard/`; the outer socket uses `honk-io` for GRO/GSO. One peer per node.
+- **TLS:** [boring](https://github.com/cloudflare/boring) 5.2.0 + tokio-boring 5.2.0 for proxy/DNS TCP TLS and the same BoringSSL for QUIC through quiche; webpki-root-certs CA roots. rustls supplies loopback wire interop tests and preserves the existing platform-verifier policy for HTTP downloads only. boring-sys builds BoringSSL from source with `cmake`, C compiler, `libclang` (bindgen). Pin all three Boring crates to 5.2.0; patch boring-sys to `https://github.com/Glassyiris/boring-sys`, revision `3beb573b65ecaa69b7eefe3c2fecd074b97facd2`, branch `boring-sys-5.2`. The fork adds REALITY-required `SSL_set1_client_x25519_private_key` and `SSL_set_client_hello_fixup_cb`. Rebase it before upgrading the stack.
+- **Persistence:** rusqlite 0.43 (`bundled`) for the state db (`state.rs`, `<data_dir>/state/honk.db`, schema v4): `--store db` revisions with editable display names (`native_api/store/db.rs`), runtime-state cache tables and 90-day hourly usage (`state/cache.rs`, `native_api/usage.rs`), subscription bodies and auto-update settings (`subscription/store.rs`, `subscription/settings.rs`), the password-mode administrator (`native_api/auth.rs`) and geodata sources (`native_api/geodata/sources.rs`); the cache, subscription bodies and administrator each import their pre-state-db file once.
 - **Serialization:** serde, toml 1, serde_json, serde_yaml.
 - **Logging:** tracing + tracing-subscriber (`env-filter`, `json`); also `log`. Levels: Code style guidelines; quiet targets and `RUST_LOG` precedence: `.agents/rules/native-api.md` (Logs).
-- **HTTP downloads:** marked TCP or a routed tunnel + Hyper HTTP/1 + tokio-rustls/platform verifier for subscriptions, geodata and external UI downloads (one GET in `marked_http`); reqwest 0.13 supplies URL types and API test clients. Keep platform CA roots and SAN validation, redirect credential stripping, proxy authentication precedence, body caps and cancellation-owned connection drivers.
+- **HTTP downloads:** marked TCP or a routed tunnel + Hyper HTTP/1 + tokio-rustls/platform verifier for subscriptions, geodata and external UI downloads (one GET in `marked_http`); `url` supplies URL types and the `reqwest` 0.13 dev-dependency supplies API test clients. Keep platform CA roots and SAN validation, redirect credential stripping, proxy authentication precedence, body caps and cancellation-owned connection drivers.
 - **Error handling:** anyhow + thiserror 2.
 - **Misc:** socket2, ipnet, aho-corasick, lru, dashmap, parking_lot, h2 0.4 (urltest probes + DoH), tokio-tungstenite (WS transport), zip (external-UI download only), libsystemd (only `sd_notify`), nix (POSIX/Linux syscall wrappers), aes-gcm/chacha20poly1305/blake3/sha1/sha2/hmac/hkdf/md-5.
-- **Dev/test:** tempfile, tokio-test, rcgen 0.14, tokio-tungstenite, criterion 0.8 (DNS and UDP benchmarks).
+- **Dev/test:** tempfile, rcgen 0.14, tokio-tungstenite, criterion 0.8 (including DNS, UDP and reload benchmarks).
 
 See [design docs](doc/en/design/overview.md).
 
@@ -91,7 +106,7 @@ See [design docs](doc/en/design/overview.md).
 cargo check
 cargo build --release                 # whole workspace (needs cmake + C compiler + libclang for boring-sys)
 cargo build --release -p honk-core    # engine (default features: clash-api, jemalloc, rprx; mock eBPF)
-cargo test --all                      # full suite (see current validation guidance below)
+cargo test --all                      # default-feature workspace suite (see current validation guidance below)
 ```
 
 The root `rust-toolchain.toml` pins the host compiler; `crates/honk-ebpf/rust-toolchain.toml` pins the eBPF compiler and components. Real-eBPF and standalone eBPF builds: `.agents/rules/real-ebpf.md`. CI and releases consume the same files: `.agents/rules/release.md`.
@@ -102,23 +117,24 @@ The root `rust-toolchain.toml` pins the host compiler; `crates/honk-ebpf/rust-to
 | ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `build` / `check` / `lint` / `fmt` / `fmt-check`                                              | `cargo build --release` / `check` / `clippy --all --all-targets --features honk-core/native-ui,honk-core/dns-syslog,honk-core/udp-bench,honk-core/dns-bench -- -D warnings` / `fmt --all` / `fmt --all -- --check`                                                                                                                                  |
 | `test-routing` | Complete pre-provisioned floor-kernel VM gate, including compiled routing goldens and failed-publication preservation; prerequisites in `honk-real-ebpf-tests` |
-| `test` / `test-ci` / `test-core` / `test-config` / `test-ebpf` | Test suites (`test` = full workspace; `test-ci` = nextest CI profile with `honk-core/native-ui,honk-core/dns-syslog`, per-test timeouts and JUnit; `test-core` = core + outbound unit/integration tests; `test-config` = config unit/integration tests; `test-ebpf` = honk-ebpf-common only) |
+| `test` / `test-ci` / `test-core` / `test-config` / `test-ebpf` | Test suites (`test` = default-feature workspace; `test-ci` = nextest CI profile with `honk-core/native-ui,honk-core/dns-syslog`, per-test timeouts and JUnit; `test-core` = core + outbound + netstack unit/integration tests; `test-config` = config unit/integration tests; `test-ebpf` = honk-ebpf-common only) |
 | `test-netns` | Depends on `test-routing`, sharing its single disposable-VM run of routing, real NFQUEUE/eBPF, ownership, lifecycle and exact SO_MARK tests |
-| `outbound-ci` / `outbound-ci-e2e`                                               | honk-outbound gate (`ci/outbound-ci.sh`: fmt + clippy + honk-config & honk-outbound suites; `...-e2e` adds live hy2 e2e via `HONK_HY2_SERVER=`) — run after every outbound change                                                            |
-| `dns-ci`                                                                        | DNS subsystem gate (`ci/dns-ci.sh`: fmt + clippy + honk-config + honk-core dns/control + honk-outbound suites) — run after every DNS-path change                                                                                             |
-| `build-core` / `build-core-ebpf`                                                | honk-core with `ebpf` feature                                                                                                                                                                                                                |
+| `outbound-ci` / `outbound-ci-e2e`                                               | honk-outbound gate (`ci/outbound-ci.sh`: fmt + clippy + honk-config, honk-netstack & honk-outbound suites; `...-e2e` adds live hy2 e2e via `HONK_HY2_SERVER=`) — run after every outbound or netstack change                                                            |
+| `dns-ci` | DNS gate (`ci/dns-ci.sh`): fmt, Clippy, matcher, DNS, config, core DNS/control/audit and outbound library tests |
+| `parser-ci` / `fuzz-replay` | Compare with the pinned dae parser (Go, Python and network required) / replay saved config and netstack inputs on stable Rust |
+| `build-core` / `build-all` | Build `honk-core` with `ebpf` (`legacy-tc` includes `packet-ebpf`) |
 | `build-musl` / `build-musl-native` / `build-musl-embedded-ui` / `build-musl-tool` | Static host-arch (`x86_64`/`aarch64`) musl builds via `ci/build-musl.sh` (`alpine:3.24`, needs `docker`/`podman`; checks zero `INTERP`/`NEEDED` and `--version`). `build-musl` takes `features` (default `ebpf,native-api`, running `build-ebpf` if `ebpf` is set); `-native` builds exact `ebpf,native-api,rprx,jemalloc`; `-embedded-ui` fetches doona unless `HONK_DOONA_DIR` is set (`ebpf,native-ui`); `-tool` builds `honk-tool` |
-| `build-ebpf`                                                                    | eBPF object standalone (nightly, `bpfel-unknown-none`) — warns when `RUSTFLAGS` is set (it overrides the crate's `--btf` rustflags) and verifies the object actually has `.BTF` (aya refuses BTF-less objects)                               |
+| `build-ebpf` | Build and verify the `legacy-tc` (default) or `packet-ebpf` objects, BTF and receipts via `ci/ebpf-objects.sh` |
 | `run-debug`                                                                     | Build with ebpf, clean previous state, run with `config.dae` + external object                                                                                                                                                               |
 | `run-dae`                                                                       | Run with `config.dae` + `--mock-ebpf`                                                                                                                                                                                                        |
 | `debug-status` / `debug-config` / `debug-alive` / `debug-stats` / `watch-debug` | Query the clash HTTP API on :9090 (`/version`, `/configs`, `/proxies`, `/group/{n}/delay`, `/stats`, `/connections`)                                                                                                                         |
 | `bpf-progs` / `bpf-maps`                                                        | Inspect loaded BPF programs and pinned maps                                                                                                                                                                                                  |
 | `deploy-vyos HOST=...`                                                          | musl build + scp to a VyOS router                                                                                                                                                                                                            |
-| `clean` / `clean-all`                                                           | `cargo clean` / stop honk-core, remove `dae0`/`daens`, ephemeral BPF pins and policy routes while preserving `UDP_DECISION_SEQUENCE`                                                                                                         |
+| `clean` / `clean-all`                                                           | `cargo clean` / stop honk-core, remove `dae0`/`daens`, ephemeral BPF pins and policy routes while preserving `UDP_DECISION_SEQUENCE` and `ROUTING_GENERATION_SEQUENCE`                                                                                                         |
 | `cycle`                                                                         | `clean-all` + `build-core`                                                                                                                                                                                                                   |
 | `watch-core`                                                                    | `cargo watch` rebuild                                                                                                                                                                                                                        |
 
-`outbound-ci` runs all-target Clippy and crate test suites in separate `rprx`-off and `rprx`-on invocations; the config suite runs once. The weekly/manual `public-vless-loopback` lane separately runs the three public ignored `vless_udp` official-peer cases, the ignored official Vision uplink Direct case and the ignored shared-source sing-box matrix with pinned executables, not the legacy external-mask test.
+`outbound-ci` runs all-target Clippy and crate test suites in separate `rprx`-off and `rprx`-on invocations; the config and netstack suites run once. The weekly/manual `public-vless-loopback` lane separately runs the three public ignored `vless_udp` official-peer cases, the ignored official Vision uplink Direct case and the ignored shared-source sing-box matrix with pinned executables, not the legacy external-mask test.
 
 ## Current validation guidance
 
@@ -128,7 +144,9 @@ DNS syslog auditing is a default-off `dns-syslog` feature, independent of API
 features. Builds without it use zero-sized audit hooks and reject enabled audit
 at startup. Wire contract: `doc/en/design/dns-syslog.md`; implementation rules: `.agents/rules/configuration.md`.
 
-`just test-ci` requires `cargo-nextest` and selects `.config/nextest.toml`'s `ci` profile: no retries, a three-minute per-test timeout and no fail-fast. JUnit is written to `target/nextest/ci/junit.xml`; CI uploads it on failure. Plain `cargo test` remains supported.
+`just test-ci` requires `cargo-nextest` and selects `.config/nextest.toml`'s `ci` profile: no retries, a three-minute per-test timeout and no fail-fast. The recipe also runs the no-default-feature audit tests with `dns-syslog` off and on. JUnit is written to `target/nextest/ci/junit.xml`; CI uploads it on failure. Plain `cargo test` remains supported.
+
+Run `just dns-ci` after DNS changes. When editing a reference example, check `crates/honk-config/conformance/manifest.toml`: `fence` counts only `dae` blocks, starting at 1. Preserve each case’s input and wrapper. `just test-config` skips the feature-gated suites. Run `cargo test -p honk-config --features conformance --test conformance -- --nocapture` for local acceptance and diagnostics without the Go oracle, or `just parser-ci` for the full comparison.
 
 ```bash
 env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
@@ -136,7 +154,7 @@ env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
 cargo clippy --workspace --all-targets --features honk-core/udp-bench,honk-core/dns-bench -- -D warnings
 ```
 
-Group-policy/scorer changes should run `cargo test -p honk-config group_policy`, `cargo test -p honk-outbound group::score`, and focused core Score/Clash tests before the workspace gate (Score needs no feature flag).
+Group-policy and Score changes should run `cargo test -p honk-config group_policy`, `cargo test -p honk-outbound group::score`, and focused Native group detail and Clash compatibility tests before the workspace gate. Score needs no feature flag.
 
 For UDP, run focused `honk-outbound` SOCKS5/group, `honk-nfqueue` parser/verdict/rule,
 and `honk-core` control/NFQUEUE/token-transition/endpoint/reload/warm-up/Clash `/stats`
@@ -196,7 +214,7 @@ Stop and ask before touching an area `CONTRIBUTING.md` §2 reserves, before anyt
 - Use `tracing` macros for logging; prefer structured fields (`info!(network = "tcp", outbound = %name, ...)`). Levels follow frequency × actionability: ERROR only when configured function is lost until an operator acts (committed-degraded activation, process exit, permanent subsystem death, invariant breach); WARN once per entered degraded state (fallback, ceiling, node/group unavailable, rejected candidate with the old config intact); INFO for low-rate lifecycle, operator outcomes and recovery; DEBUG for single connection/request/query outcomes and periodic maintenance. Log a failure once, at the layer that owns its stats/Score/recovery; repeat a persisting state at DEBUG, not per tick. A failure that repeats per query with no episode boundary (DNS SERVFAIL, singleflight saturation) uses `logging::warn_throttled!`: WARN at most every 10 s per site. Native `/api/v1/logs`, Clash `/logs` and the console all receive these levels.
 - Use `tokio` async/await and `tokio::select!` for long-lived loops.
 - Kernel/userspace structs belong in `honk-ebpf-common`; follow its stable `#[repr(C)]` layout and coordinated `honk-ebpf`/`honk-core` map-writer change rules.
-- Follow `cargo fmt --all` and keep `just lint` (all targets with `honk-core/native-ui,honk-core/udp-bench,honk-core/dns-bench`) and `cargo clippy --workspace --all-targets --no-default-features --features honk-core/udp-bench,honk-core/dns-bench -- -D warnings` clean.
+- Follow `cargo fmt --all` and keep `just lint` (all targets with `honk-core/native-ui,honk-core/dns-syslog,honk-core/udp-bench,honk-core/dns-bench`) and `cargo clippy --workspace --all-targets --no-default-features --features honk-core/udp-bench,honk-core/dns-bench -- -D warnings` clean.
 - Match the surrounding file's idioms; make minimal, scoped changes (no opportunistic cleanups).
 
 ## Commits and pull requests
@@ -240,7 +258,7 @@ Behaviour that looks like a defect but is deliberate. Reviewers skip these unles
 | Listener-secret values shorter than eight bytes are neither masked nor refused | not recorded | `.agents/rules/security.md` (Native source writes) |
 | A partial multi-asset geodata replacement is reported, not rolled back | after rename the new bytes are visible, so no rollback is claimed | `.agents/rules/security.md` (Native entry management) |
 | `MALLOC_CONF` has no effect; `_RJEM_MALLOC_CONF` tunes jemalloc | the crate prefixes jemalloc symbols and the variable | Technology stack |
-| Default logs silence `quinn::endpoint` | its driver-death ERROR duplicates the failure honk reports with context | `.agents/rules/native-api.md` (Logs) |
+| Default logs silence `boringtun` | the WireGuard driver reports handshake and expiry with the node name | `.agents/rules/native-api.md` (Logs) |
 | `honk-core proxy <group> <node>` persists nothing; `delay` times raw TCP | local-only commands that do not talk to the running engine | `.agents/rules/configuration.md` (CLI) |
 | `just test-routing` runs the complete VM gate, same as `test-netns` | routing contains root-cgroup cases | `.agents/skills/honk-real-ebpf-tests/SKILL.md` |
 
@@ -251,6 +269,11 @@ Configuration contracts (settings, dialect, `honk-tool`): `.agents/rules/configu
 - Choose commands for the owning crate: workspace `cargo` skips `honk-ebpf`, which has separate `Cargo.lock` and nightly-only target.
 - Before behavior changes, read `doc/en/design/overview.md` and subsystem siblings in `doc/en/design/`, plus config guide/reference `doc/en/configuration.md` / `doc/en/reference/`. Update both `doc/en/` and `doc/zh/` for behavior changes.
 - If you add or remove workspace crates, update this file and the root `Cargo.toml` `[workspace] members` list.
+- `honk-netstack` and WireGuard (detail: `.agents/rules/netstack.md`): the stack stays sans-I/O — no clock, I/O, locks, `unsafe`, or dependency beyond `blake3`/`thiserror`; one owner drives `&mut Stack`, pending output is flow state pulled by `poll_transmit`, and a receive batch shares one ingress `Instant`. `Mode::Endpoint` (default) is the WireGuard behavior and must not change; `Mode::Transparent` is consumed by the explicit core packet-endpoint API and configured Linux XDP/TUN Endpoint owners; the execution profile does not change WireGuard defaults. Endpoint RX checksum verification is unconditional; only transparent `receive_reported` accepts a local-device driver's `Csum::Valid`/`Partial`, never WireGuard, and IPv4 headers, ICMP and reassembled datagrams always verify. Never advertise a window beyond committed memory or below the per-flow progress floor. The WireGuard driver keeps one tunnel per (private key, peer key, endpoint host, endpoint port) per tunnel registry — the registry belongs to the `OutboundRuntimeRegistry` chain of one control plane, so its reload successors and DNS forks share it and two planes never do; runtime-less dials use a separate process-wide registry nothing closes — behind one `Mutex<Inner>` and a registry-owned owner task that `OutboundRuntimeRegistry::shutdown_wireguard_tunnels()` joins at that plane's terminal teardown (never another plane's tunnels): register wakers under the lock and call `take_tx_wakeup()` after every application call. Targets are numeric and must lie inside the allowed IPs both ways; keep target vs node failure provenance typed (a tunnel closed by its owner fails flows with `RuntimeClosed`, never `NodeFailure`; a waiter's handshake timeout never fails the shared tunnel; unauthenticated datagrams are dropped silently). Tunnel memory comes from the process share set by `init_memory_share` (fixed slice per tunnel, capped tunnel count).
+- Packet scope identity is not kernel capture or HostFacts authority. Endpoint/source/reply/sniffer indices retain scope, while kernel UDP retirement requires captured kernel ownership and HOST domain. `control/netstack` retains original FlowId output owners through protocol/app retirement; local buffer release is not NIC CQ. `PacketEndpoints` owns the shared joined supervisor; configured XDP/TUN supply explicit capture owners, never implicit TC/NFQUEUE fallback. TUN uses one nonpersistent FD per configured queue, CPU output leases, required marks and exact RPDB/blackhole/receipt containment. Single-queue authenticated socket HostFacts use a separate scope under the shared budget; witnessed plain input is not proved Transit. Standalone DNS shares routing facts, not HostFacts identity. TUN Direct creates new outbound sockets without original-operation, pre-NAT or TTL equivalence. Capture and RX retention share the one `CAPTURE_MEMORY` budget. Standalone TUN retains its own receipt and guards. XDP Host instead owns an FD-managed TCX egress and nonpersistent TUN for each configured interface. Accounted Stack reservations are not whole-process RSS.
+- Standalone TUN allows 1–8 queues. Verify all workers and FDs before publishing capture routes, and close whole-device admission on any fatal queue error. See [.agents/rules/netstack.md](.agents/rules/netstack.md) for ownership and [.agents/rules/real-ebpf.md](.agents/rules/real-ebpf.md) for separate native and VM evidence.
+- Physical XDP Endpoint uses FD-owned links, with process exit restoring kernel forwarding; Host keeps separate execution bindings within the control plane’s shared DNS projection. A proved Direct UDP packet may pass unrecorded only on actual hold exhaustion; no fallback from uncertainty or Endpoint capacity. Static D1 remains stateless. DNS-derived native forwarding requires a pure TCP SYN or complete UDP datagram, a live shared DNS fact on an eligible ingress and exact-key arbitration; a pending record alone never authorizes PASS. A true UDP first fragment neither creates nor renews a DNS-native owner. Endpoint holds precede CT; confirmed zone-0 CT is independent of the successful retirement of matching pending state. Bond member identity stays separate from logical peer identity and exported output. Local non-53 passes; port 53 follows policy including static `direct(must)`, never DNS-derived native forwarding.
+- Physical XDP uses dedicated queue owners 0 through W−1; a Host-only plane has none. The async coordinator fences admission before reclaiming its single blocking maintenance job. Live owners and returned startup queues share one pre-detach deadline. Preserve real CQ ownership after timeout or detach; see `.agents/rules/netstack.md`.
 - README authorship disclosure: the maintainer focuses on eBPF; most userspace subsystems were largely AI-authored with partial review. Review userspace changes accordingly.
 
 ### Runtime invariants
@@ -270,5 +293,5 @@ Each item is an invariant named in this file for the High risk class and `CONTRI
   - **Reserved outbound indices:** `0 Direct | 1 Block | 2+ user groups | 0xFC MustRules | 0xFD ControlPlaneRouting | 0xFE OR | 0xFF AND`.
 - **UDP transport invariant** and VLESS carrier ownership: [`.agents/rules/outbound.md`](.agents/rules/outbound.md#udp-transport-invariant); gRPC and XHTTP replay no application bytes ([gRPC and XHTTP](.agents/rules/outbound.md#grpc-and-xhttp)).
 - **Node identity and group filters:** `Node::derive_id()` is the sole identity source ([configuration](.agents/rules/configuration.md#node-identity-and-group-filters)).
-- **Score** evidence, serving pool and currency: [`.agents/rules/score.md`](.agents/rules/score.md).
+- **Score v2** hot-pool membership, fault attribution, breaker recovery, canary and target-private telemetry: [`.agents/rules/score.md`](.agents/rules/score.md).
 - **Native observation evidence** is source evidence of what executed, not a reconstruction from current state: [`.agents/rules/native-api.md`](.agents/rules/native-api.md#observation).

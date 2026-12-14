@@ -1,0 +1,1980 @@
+use super::*;
+use crate::control::tests::support::{canonical_socks5, dns_query_payload};
+use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+
+struct Peer {
+    group: String,
+    node: honk_config::node::Node,
+    seen: mpsc::Receiver<Vec<u8>>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Peer {
+    async fn start(name: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        let node = canonical_socks5(
+            &format!("node-{name}"),
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            None,
+        );
+        let (events, seen) = mpsc::channel(32);
+        let (stop, mut stopping) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut controls = tokio::task::JoinSet::new();
+            let mut packet = vec![0; 65_536];
+            loop {
+                tokio::select! {
+                    _ = &mut stopping => break,
+                    Some(result) = controls.join_next(), if !controls.is_empty() => { result.unwrap(); },
+                    accepted = listener.accept() => {
+                        let (mut stream, _) = accepted.unwrap();
+                        controls.spawn(async move {
+                            let mut greeting = [0; 3];
+                            if stream.read_exact(&mut greeting).await.is_err() { return; }
+                            assert_eq!(greeting, [5, 1, 0]);
+                            stream.write_all(&[5, 0]).await.unwrap();
+                            let mut request = [0; 4];
+                            stream.read_exact(&mut request).await.unwrap();
+                            assert_eq!(&request[..3], &[5, 3, 0]);
+                            let address_length = match request[3] {
+                                1 => 6,
+                                4 => 18,
+                                3 => usize::from(stream.read_u8().await.unwrap()) + 2,
+                                other => panic!("unexpected associate address {other}"),
+                            };
+                            stream.read_exact(&mut vec![0; address_length]).await.unwrap();
+                            let mut response = vec![5, 0, 0, 1, 127, 0, 0, 1];
+                            response.extend_from_slice(&relay_port.to_be_bytes());
+                            stream.write_all(&response).await.unwrap();
+                            let _ = stream.read(&mut [0; 1]).await;
+                        });
+                    }
+                    received = relay.recv_from(&mut packet) => {
+                        let (length, client) = received.unwrap();
+                        assert_eq!(&packet[..3], &[0, 0, 0]);
+                        let offset = match packet[3] {
+                            1 => 10,
+                            4 => 22,
+                            3 => usize::from(packet[4]) + 7,
+                            other => panic!("unexpected UDP address {other}"),
+                        };
+                        assert!(length >= offset);
+                        let port = u16::from_be_bytes(packet[offset - 2..offset].try_into().unwrap());
+                        if port == 53 {
+                            events.send(packet[offset..length].to_vec()).await.unwrap();
+                        } else if length >= offset + 12 {
+                            packet[offset + 2] |= 0x80;
+                        }
+                        relay.send_to(&packet[..length], client).await.unwrap();
+                    }
+                }
+            }
+            controls.abort_all();
+            while let Some(result) = controls.join_next().await {
+                assert!(result.is_ok() || result.unwrap_err().is_cancelled());
+            }
+        });
+        Self {
+            group: name.to_owned(),
+            node,
+            seen,
+            stop,
+            task,
+        }
+    }
+
+    async fn close(self) {
+        let _ = self.stop.send(());
+        self.task.await.unwrap();
+    }
+}
+
+fn config(peers: &[&Peer]) -> honk_config::Config {
+    let mut config = honk_config::Config::default();
+    config.ensure_builtin_nodes();
+    config.global.dial_mode = "ip".into();
+    config.global.tcp_check_url.clear();
+    config.global.udp_check_dns = Some(vec!["127.0.0.1:9".into()]);
+    config.global.preconnect_node_count = 0;
+    config.global.udp_warm_node_count = 0;
+    for peer in peers {
+        config.nodes.push(peer.node.clone());
+        config.groups.push(honk_config::node::Group {
+            name: peer.group.clone(),
+            nodes: vec![peer.node.id],
+            ..Default::default()
+        });
+    }
+    config
+}
+
+async fn plane(config: honk_config::Config) -> (ControlPlane, TcpListener) {
+    let resolver = crate::dns::DnsResolver::new(&config.dns).unwrap();
+    let forwarder = resolver.service().resources();
+    let router = crate::routing::Router::from_config(&config.routing).unwrap();
+    let plane = ControlPlane::new_with_dns(
+        config,
+        Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
+        router,
+        Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap()),
+        forwarder,
+    )
+    .unwrap();
+    let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    plane
+        .alive_set
+        .set_direct_check_addr(health.local_addr().unwrap().to_string());
+    (plane, health)
+}
+
+fn packet(source: SocketAddr, destination: SocketAddr, dscp: u8, payload: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0; payload.len() + 64];
+    let length = wire::udp::emit_packet(&mut packet, source, destination, payload).unwrap();
+    packet.truncate(length);
+    assert!(source.is_ipv4());
+    packet[1] = dscp << 2;
+    packet[10..12].fill(0);
+    let mut sum: u32 = packet[..20]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|word| u32::from(u16::from_be_bytes(*word)))
+        .sum();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    packet
+}
+
+async fn reply_payload(
+    scope: &PacketScope,
+    source: SocketAddr,
+    destination: SocketAddr,
+) -> Vec<u8> {
+    let output = scope.next_output().await.unwrap();
+    let payload = wire_reply_payload(output.packet(), source, destination).to_vec();
+    output.release();
+    payload
+}
+
+pub(super) fn wire_reply_payload(
+    packet: &[u8],
+    source: SocketAddr,
+    destination: SocketAddr,
+) -> &[u8] {
+    let ip = wire::parse_ip(packet).unwrap();
+    assert_eq!((ip.src, ip.dst), (destination.ip(), source.ip()));
+    let udp = &packet[ip.payload];
+    assert!(wire::udp::verify_checksum(ip.src, ip.dst, udp));
+    let (from, to, payload) = wire::udp::parse(udp).unwrap();
+    assert_eq!((from, to), (destination.port(), source.port()));
+    &udp[payload]
+}
+
+async fn reply(scope: &PacketScope, source: SocketAddr, destination: SocketAddr, expected: &[u8]) {
+    assert_eq!(reply_payload(scope, source, destination).await, expected);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn standalone_tun_admits_dns_without_gateway_hold_credit() {
+    use crate::control::netstack::{capture_realm, capture_scope_with_output};
+    let budget = MemoryBudget::new(64 << 20);
+    let (tun, tun_owner) = capture_scope_with_output(
+        1280,
+        2,
+        2,
+        u16::MAX as usize,
+        honk_netstack::TxCaps::NONE,
+        &budget,
+    )
+    .unwrap();
+    let (realm, mut owners) = capture_realm(1280, 2, 2, 1, 2, &budget).unwrap();
+    let physical = realm.owner(0).unwrap().clone();
+    let (plane, _health) = local_plane().await;
+    let (endpoints, owner) = PacketEndpoints::new(
+        plane,
+        vec![
+            (tun.clone(), tun_owner),
+            (physical.clone(), owners.pop().unwrap()),
+        ],
+        2,
+    )
+    .await
+    .unwrap();
+    let client = "192.0.2.1:41000".parse().unwrap();
+    let dns = "198.51.100.53:53".parse().unwrap();
+    let other = "198.51.100.54:53".parse().unwrap();
+    let query = dns_query_payload();
+    let body = FundedDatagram::copy_from(&query, &budget).unwrap();
+    // Only the DNS index would need new credit: the datagram already owns its bytes.
+    let pressure = budget.reserve(budget.limit() - budget.used()).unwrap();
+    let admitted = endpoints.queue_datagram(&tun, client, dns, 0, None, None, None, |_| Some(body));
+    assert!(
+        matches!(admitted, Ok((false, true))),
+        "standalone TUN DNS admission required gateway hold credit: {admitted:?}"
+    );
+    assert!(!endpoints.retains_gateway_flow(tun.scope(), client, dns, wire::PROTO_UDP));
+    drop(pressure);
+    endpoints
+        .queue_datagram(&physical, client, dns, 0, None, None, None, |b| {
+            FundedDatagram::copy_from(&query, b)
+        })
+        .unwrap();
+    assert!(endpoints.retains_gateway_flow(physical.scope(), client, dns, wire::PROTO_UDP));
+    assert!(!endpoints.retains_gateway_flow(physical.scope(), client, other, wire::PROTO_UDP));
+    endpoints.shutdown().await.unwrap();
+    owner.run().await.unwrap();
+    drop((endpoints, realm, tun, physical));
+    assert_eq!(budget.used(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
+    use crate::control::netstack::{CAPTURE_MEMORY, capture_tun_realm};
+    use socket2::{Domain, Socket, Type};
+    use std::future::poll_fn;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (plane, _health) = local_plane_with(|config| {
+            config.routing.default_outbound = "direct".into();
+        })
+        .await;
+        // This mock plane permits an unmarked socket, but the queue requires proof.
+        let mark = honk_outbound::util::bypass_mark();
+        assert_ne!(mark, 0);
+        let probe = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let expected = match probe.set_mark(mark) {
+            Ok(()) => {
+                assert_eq!(probe.mark().unwrap(), mark);
+                "queue_direct"
+            }
+            Err(error) => {
+                assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+                assert_eq!(probe.mark().unwrap(), 0);
+                "flow_driver"
+            }
+        };
+        drop(probe);
+        let budget = MemoryBudget::new(CAPTURE_MEMORY);
+        let (realm, owners) =
+            capture_tun_realm(1500, 1, honk_netstack::TxCaps::NONE, &budget).unwrap();
+        let scope = realm.scope();
+        let (endpoints, mut owner, mut drivers) =
+            PacketEndpoints::start_driven(plane, vec![(realm, owners)], 4, None, ScopeId::HOST)
+                .await
+                .unwrap();
+        let _fence = PacketDriver::prepare_tun_direct(&mut drivers, &budget)
+            .unwrap()
+            .unwrap();
+        let driver = &mut drivers[0];
+        poll_fn(|cx| {
+            driver.service(cx, Instant::now());
+            owner.poll_ready(cx)
+        })
+        .await
+        .unwrap();
+        endpoints.capture_ready().unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst = server.local_addr().unwrap();
+        let initial = crate::control::quic::test_utils::rfc9001_client_initial();
+        for (i, data) in [b"\xc8".as_slice(), &initial, b""].into_iter().enumerate() {
+            let client = SocketAddr::from(([192, 0, 2, 10], 41000 + i as u16));
+            endpoints
+                .receive(scope, &packet(client, dst, 0, data), Instant::now())
+                .unwrap();
+            let mut buf = [0; 1500];
+            let (n, _) = {
+                let mut rx = std::pin::pin!(server.recv_from(&mut buf));
+                poll_fn(|cx| {
+                    driver.service_tun_direct(cx, Instant::now()).unwrap();
+                    rx.as_mut().poll(cx)
+                })
+                .await
+                .unwrap()
+            };
+            assert_eq!(&buf[..n], data);
+            let flow = endpoints.shared.udp_pool.get(scope, client, dst).unwrap();
+            assert_eq!(flow.executor_name(), expected);
+        }
+        driver.close_tun_direct();
+        endpoints.close();
+        let mut shutdown = std::pin::pin!(endpoints.shutdown());
+        poll_fn(|cx| {
+            driver.service_closing(cx, Instant::now());
+            shutdown.as_mut().poll(cx)
+        })
+        .await
+        .unwrap();
+        owner.run().await.unwrap();
+        eprintln!("DIRECT_FIRST_FLIGHT_EXECUTOR={expected}");
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sharded_udp_client_keeps_one_mapping_and_receives_foreign_replies() {
+    use crate::control::netstack::{CAPTURE_MEMORY, capture_tun_realm};
+    use crate::control::tests::support::{QuicUdpMode, QuicUdpPeer};
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for (queues, bind, client_ip) in [
+            (4, "127.0.0.1:0", "192.0.2.10"),
+            (8, "[::1]:0", "2001:db8::10"),
+        ] {
+            let bind: SocketAddr = bind.parse().unwrap();
+            let mut peer = QuicUdpPeer::start(QuicUdpMode::TuicDatagram, bind)
+                .await
+                .unwrap();
+            let (plane, _health) = local_plane_with(|config| {
+                // The peer's FIFO is the oracle for this application's two destinations.
+                config.global.udp_check_dns = Some(Vec::new());
+                config.nodes.push(peer.node.clone());
+                config.groups.push(honk_config::node::Group {
+                    name: "eim".into(),
+                    nodes: vec![peer.node.id],
+                    ..Default::default()
+                });
+                config.routing.default_outbound = "eim".into();
+            })
+            .await;
+            let budget = MemoryBudget::new(CAPTURE_MEMORY);
+            let (realm, owners) =
+                capture_tun_realm(1280, queues, honk_netstack::TxCaps::NONE, &budget).unwrap();
+            let worker = queues - 1;
+            let client = udp_client_on(&realm, client_ip.parse().unwrap(), worker);
+            let (endpoints, mut supervisor, _) = PacketEndpoints::start(
+                &mut Some(plane),
+                vec![(realm.clone(), owners)],
+                4,
+                false,
+                None,
+                ScopeId::HOST,
+            )
+            .await
+            .unwrap();
+            std::future::poll_fn(|cx| supervisor.poll_ready(cx))
+                .await
+                .unwrap();
+            let a = UdpSocket::bind(bind).await.unwrap();
+            let b = UdpSocket::bind(bind).await.unwrap();
+            let foreign = UdpSocket::bind(bind).await.unwrap();
+            let mut mapping = None;
+            for (socket, payload) in [(&a, b"first".as_slice()), (&b, b"second")] {
+                let destination = socket.local_addr().unwrap();
+                let mut packet = [0; 128];
+                let n = wire::udp::emit_packet(&mut packet, client, destination, payload).unwrap();
+                endpoints
+                    .receive(realm.scope(), &packet[..n], Instant::now())
+                    .unwrap();
+                let Some(event) = peer.packets.recv().await else {
+                    panic!(
+                        "{queues}-queue TUIC peer closed before forwarding to {destination}: {:?}",
+                        peer.close().await
+                    );
+                };
+                assert_eq!(
+                    (event.target, event.payload.as_slice()),
+                    (destination, payload)
+                );
+                let mut incoming = [0; 32];
+                let (len, source) = socket.recv_from(&mut incoming).await.unwrap();
+                assert_eq!((&incoming[..len], source), (payload, event.mapping));
+                let identity = (event.connection, event.session, source);
+                assert_eq!(
+                    *mapping.get_or_insert(identity),
+                    identity,
+                    "a new destination changed the source association"
+                );
+                socket.send_to(payload, source).await.unwrap();
+                reply(realm.owner(worker).unwrap(), client, destination, payload).await;
+            }
+            foreign
+                .send_to(b"unsolicited", mapping.unwrap().2)
+                .await
+                .unwrap();
+            reply(
+                realm.owner(worker).unwrap(),
+                client,
+                foreign.local_addr().unwrap(),
+                b"unsolicited",
+            )
+            .await;
+            assert!(!endpoints.retained_transport(
+                realm.scope(),
+                client,
+                foreign.local_addr().unwrap(),
+                wire::PROTO_UDP
+            ));
+            endpoints.shutdown().await.unwrap();
+            supervisor.run().await.unwrap();
+            peer.close().await.unwrap();
+        }
+    })
+    .await
+    .expect("shared-source traffic must reach the selected worker and join");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
+    use crate::control::netstack::{CAPTURE_MEMORY, capture_realm};
+    use crate::xdp::{ReturnPath, worker::PeerAuthority};
+    use honk_datapath::buffer::TxClass;
+    use std::future::poll_fn;
+    use std::task::Poll;
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (mut plane, _health) = local_plane_with(|config| {
+            config.dns.upstream = vec![honk_config::dns::DnsUpstream {
+                name: "loopback".into(),
+                address: dns.local_addr().unwrap().to_string(),
+                protocol: honk_config::types::DnsProtocol::Udp,
+                tls_server_name: None,
+                outbound: None,
+            }];
+            config.dns.routing.fallback = "loopback".into();
+        })
+        .await;
+        let native = crate::observe::test_support::attach(&mut plane).await;
+        native.flows.set_recording(true);
+        let budget = MemoryBudget::new(CAPTURE_MEMORY);
+        let (realm, owners) = capture_realm(1280, 1, 1, 1, 1, &budget).unwrap();
+        let gate = Arc::new(AtomicBool::new(false));
+        realm.install_admission_fence(Arc::clone(&gate)).unwrap();
+        let peers = PeerAuthority::new(Arc::clone(&gate), Default::default(), &budget).unwrap();
+        let (endpoints, mut owner, mut drivers) =
+            PacketEndpoints::start_driven(plane, vec![(realm, owners)], 2, None, ScopeId::HOST)
+                .await
+                .unwrap();
+        let mut driver = drivers.pop().unwrap();
+        driver.make_local(1).unwrap();
+        let scope = driver.owner_scope().clone();
+        poll_fn(|cx| {
+            driver.service(cx, Instant::now());
+            owner.poll_ready(cx)
+        })
+        .await
+        .unwrap();
+        gate.store(true, Ordering::Release);
+        endpoints.capture_ready().unwrap();
+
+        let receive = |driver: &mut PacketDriver, source, destination, path, payload: &[u8]| {
+            let now = Instant::now();
+            let packet = packet(source, destination, 0, payload);
+            let (selected, claim) = endpoints
+                .execution_owner(scope.scope(), wire::PacketView::from_slice(&packet))
+                .unwrap();
+            assert!(claim.is_none() && selected.same_owner(driver.owner_scope()));
+            let report = endpoints
+                .receive_local_on_timed(driver, &packet, now, now, false, |source, pending| {
+                    peers.retain(scope.scope(), source, path, now, pending)
+                })
+                .unwrap();
+            assert!(report.taken_over);
+            report.qualified_rx
+        };
+        let take_reply = async |driver: &mut PacketDriver| {
+            poll_fn(|cx| {
+                driver.service(cx, Instant::now());
+                let mut output = [None];
+                match driver.poll_outputs_class(cx, TxClass::Bulk, &mut output) {
+                    Poll::Ready(Some(1)) => Poll::Ready(output[0].take().unwrap()),
+                    Poll::Pending => Poll::Pending,
+                    _ => panic!("expected one local UDP reply"),
+                }
+            })
+            .await
+        };
+
+        let client: SocketAddr = "192.0.2.10:41000".parse().unwrap();
+        let target = upstream.local_addr().unwrap();
+        let path = ReturnPath {
+            realm: 1,
+            device: 0,
+            mac: [2, 0, 0, 0, 0, 1],
+            vlan_tci: [0; 2],
+            vlan_proto: [0; 2],
+            vlan_count: 0,
+        };
+        let payload = b"driver UDP echo\0\xff";
+        assert!(!receive(&mut driver, client, target, path, payload));
+        let mut bytes = [0; 1024];
+        let (length, sender) = upstream.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(&bytes[..length], payload);
+        upstream.send_to(&bytes[..length], sender).await.unwrap();
+        let udp_reply = take_reply(&mut driver).await;
+        assert_eq!(udp_reply.peer_hold().unwrap().original_path(), path);
+        assert_eq!(
+            wire_reply_payload(udp_reply.packet(), client, target),
+            payload
+        );
+        assert!(receive(&mut driver, client, target, path, payload));
+        let (length, _) = upstream.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(&bytes[..length], payload);
+
+        let dns_client: SocketAddr = "192.0.2.11:41001".parse().unwrap();
+        let dns_target = "198.51.100.53:53".parse().unwrap();
+        let dns_path = ReturnPath {
+            mac: [2, 0, 0, 0, 0, 2],
+            ..path
+        };
+        let query = dns_query_payload();
+        assert!(!receive(
+            &mut driver,
+            dns_client,
+            dns_target,
+            dns_path,
+            &query
+        ));
+        let (length, sender) = dns.recv_from(&mut bytes).await.unwrap();
+        assert!(endpoints.retains_gateway_flow(scope.scope(), dns_client, dns_target, 17));
+        assert!(!endpoints.retains_gateway_flow(
+            scope.scope(),
+            dns_client,
+            "198.51.100.54:53".parse().unwrap(),
+            17
+        ));
+        let question = honk_dns::wire::parse_dns_question(&query);
+        assert_eq!(
+            honk_dns::wire::parse_dns_question(&bytes[..length]),
+            question
+        );
+        let mut response = bytes[..length].to_vec();
+        response[2..4].copy_from_slice(&[0x81, 0x80]);
+        response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 99]);
+        dns.send_to(&response, sender).await.unwrap();
+
+        // The DNS reply cannot use the sole bulk frame until the UDP consumer releases it.
+        udp_reply.release();
+        let dns_reply = take_reply(&mut driver).await;
+        assert_eq!(dns_reply.peer_hold().unwrap().original_path(), dns_path);
+        let received = wire_reply_payload(dns_reply.packet(), dns_client, dns_target);
+        assert_eq!(&received[..2], &query[..2]);
+        assert_ne!(received[2] & 0x80, 0);
+        assert_eq!(received[3] & 0x0f, 0);
+        assert_eq!(honk_dns::wire::parse_dns_question(received), question);
+        assert_eq!(
+            honk_dns::wire::extract_ips_from_dns_response(received),
+            vec!["203.0.113.99".parse::<std::net::IpAddr>().unwrap()]
+        );
+        let filters =
+            crate::observe::flows::read::Filters::new("udp".into(), "all".into(), None, true, 2);
+        let page = native.flows.page(filters, None).unwrap();
+        for (source, expected) in [
+            (client, "02:00:00:00:00:01"),
+            (dns_client, "02:00:00:00:00:02"),
+        ] {
+            let input = page
+                .flows
+                .iter()
+                .filter_map(|row| row.input.as_ref())
+                .find(|input| input.src == source)
+                .unwrap();
+            assert_eq!(input.src_mac.as_deref(), Some(expected), "{source}");
+        }
+        endpoints.close();
+        {
+            let mut shutdown = std::pin::pin!(endpoints.shutdown());
+            assert!(scope.retains_source(dns_client.ip()));
+            assert!(futures::poll!(&mut shutdown).is_pending());
+            dns_reply.release();
+            poll_fn(|cx| {
+                driver.service_closing(cx, Instant::now());
+                shutdown.as_mut().poll(cx)
+            })
+            .await
+            .unwrap();
+        }
+        owner.run().await.unwrap();
+        assert!(!scope.retains_source(dns_client.ip()));
+        assert!(!scope.retains_source(client.ip()));
+        drop((driver, scope, peers, endpoints));
+        assert_eq!(budget.used(), 0);
+    })
+    .await
+    .expect("local UDP and DNS owners must retire with their reply credit");
+}
+
+#[tokio::test]
+async fn raw_udp53_dscp_change_cannot_reuse_the_previous_outbound() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut alpha = Peer::start("alpha").await;
+        let beta = Peer::start("beta").await;
+        let mut config = config(&[&alpha, &beta]);
+        config.routing.default_outbound = "alpha".into();
+        config.routing.rules.push(RoutingRule {
+            name: "dscp-beta".into(),
+            condition: RoutingCondition {
+                dscp: vec!["46".into()],
+                ..Default::default()
+            },
+            outbound: RoutingOutbound::Simple("beta".into()),
+            priority: 0,
+            must: false,
+            mark: None,
+        });
+        let (plane, _health) = plane(config).await;
+        let stats = Arc::clone(&plane.stats);
+        let budget = MemoryBudget::new(32 << 20);
+        let (scope, scope_owner) = scope(&budget);
+        let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 4)
+            .await
+            .unwrap();
+        let source = "192.0.2.10:41000".parse().unwrap();
+        let destination = "198.51.100.53:53".parse().unwrap();
+        endpoints
+            .receive(
+                scope.scope(),
+                &packet(source, destination, 0, b"first"),
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(alpha.seen.recv().await.unwrap(), b"first");
+        reply(&scope, source, destination, b"first").await;
+        endpoints
+            .receive(
+                scope.scope(),
+                &packet(source, destination, 46, b"wrong-owner"),
+                Instant::now(),
+            )
+            .unwrap();
+        endpoints
+            .receive(
+                scope.scope(),
+                &packet(source, destination, 0, b"same-owner"),
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(alpha.seen.recv().await.unwrap(), b"same-owner");
+        reply(&scope, source, destination, b"same-owner").await;
+        let counts = stats.udp_snapshot();
+        assert_eq!(
+            (counts.endpoint_hits, counts.endpoint_misses),
+            (1, 1),
+            "raw :53 first lookup; mismatched route is neutral"
+        );
+        let ordinary: SocketAddr = "198.51.100.53:5353".parse().unwrap();
+        for data in [b"cold".as_slice(), b"warm"] {
+            endpoints
+                .receive(
+                    scope.scope(),
+                    &packet(source, ordinary, 0, data),
+                    Instant::now(),
+                )
+                .unwrap();
+            reply(&scope, source, ordinary, data).await;
+        }
+        let counts = stats.udp_snapshot();
+        assert_eq!((counts.endpoint_hits, counts.endpoint_misses), (2, 2));
+        let refused = endpoints
+            .queue_datagram(&scope, source, ordinary, 0, None, None, None, |_| None)
+            .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+        let counts = stats.udp_snapshot();
+        assert_eq!((counts.endpoint_hits, counts.endpoint_misses), (2, 2));
+        let slots = &endpoints.shared.udp_slots;
+        let held = slots
+            .clone()
+            .try_acquire_many_owned(slots.available_permits().try_into().unwrap())
+            .unwrap();
+        let cold = SocketAddr::new(ordinary.ip(), ordinary.port() + 1);
+        let queue = |dst| {
+            endpoints
+                .queue_datagram(&scope, source, dst, 0, None, None, None, |budget| {
+                    FundedDatagram::copy_from(b"q", budget)
+                })
+                .unwrap()
+        };
+        assert_eq!(queue(cold), (false, false));
+        drop(held);
+        let counts = stats.udp_snapshot();
+        assert_eq!((counts.endpoint_hits, counts.endpoint_misses), (2, 3));
+        let mut accepted = 0;
+        while queue(ordinary) == (true, true) {
+            accepted += 1;
+            assert!(accepted < 1024);
+        }
+        let full = stats.udp_snapshot();
+        assert!(accepted > 0);
+        assert_eq!(
+            (full.endpoint_hits, full.endpoint_misses, full.queue_full),
+            (3 + accepted, 3, counts.queue_full + 1)
+        );
+        endpoints.shared.udp_pool.close_packet_admission();
+        assert_eq!(queue(ordinary), (false, false));
+        let closed = stats.udp_snapshot();
+        assert_eq!(
+            (
+                closed.endpoint_hits,
+                closed.endpoint_misses,
+                closed.queue_closed
+            ),
+            (full.endpoint_hits, 3, full.queue_closed + 1)
+        );
+        endpoints.shutdown().await.unwrap();
+        owner.run().await.unwrap();
+        alpha.close().await;
+        beta.close().await;
+    })
+    .await
+    .expect("raw DNS route identity must reject a changed DSCP decision");
+}
+
+#[tokio::test]
+async fn nonfinal_raw_udp53_keeps_sniffing_but_cannot_alias_a_must_route() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let alpha = Peer::start("alpha").await;
+        let mut beta = Peer::start("beta").await;
+        let mut config = config(&[&alpha, &beta]);
+        config.global.dial_mode = "domain++".into();
+        config.routing.default_outbound = "alpha".into();
+        config.routing.rules.push(RoutingRule {
+            name: "must-alpha".into(),
+            condition: RoutingCondition {
+                dscp: vec!["46".into()],
+                ..Default::default()
+            },
+            outbound: RoutingOutbound::Simple("alpha".into()),
+            priority: 0,
+            must: true,
+            mark: None,
+        });
+        config.routing.rules.push(RoutingRule {
+            name: "sniff-beta".into(),
+            condition: RoutingCondition {
+                domain: vec!["example.com".into()],
+                ..Default::default()
+            },
+            outbound: RoutingOutbound::Simple("beta".into()),
+            priority: 1,
+            must: false,
+            mark: None,
+        });
+        let (plane, _health) = plane(config).await;
+        let budget = MemoryBudget::new(32 << 20);
+        let (scope, scope_owner) = scope(&budget);
+        let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 4)
+            .await
+            .unwrap();
+        let source = "192.0.2.10:41000".parse().unwrap();
+        let destination = "198.51.100.53:53".parse().unwrap();
+        let initial = crate::control::quic::test_utils::rfc9001_client_initial();
+        endpoints
+            .receive(
+                scope.scope(),
+                &packet(source, destination, 0, &initial),
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(beta.seen.recv().await.unwrap(), initial);
+        reply(&scope, source, destination, &initial).await;
+        endpoints
+            .receive(
+                scope.scope(),
+                &packet(source, destination, 46, b"must-alpha"),
+                Instant::now(),
+            )
+            .unwrap();
+        endpoints
+            .receive(
+                scope.scope(),
+                &packet(source, destination, 0, b"still-beta"),
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(beta.seen.recv().await.unwrap(), b"still-beta");
+        reply(&scope, source, destination, b"still-beta").await;
+        endpoints.shutdown().await.unwrap();
+        owner.run().await.unwrap();
+        alpha.close().await;
+        beta.close().await;
+    })
+    .await
+    .expect("fallback identity must preserve sniffing and must finality");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dns_reply_credit_precedes_optional_flow_evidence() {
+    let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client: SocketAddr = "192.0.2.10:41000".parse().unwrap();
+    let destination = "198.51.100.53:53".parse().unwrap();
+    let query = dns_query_payload();
+    let exchange = async |record: bool, rules: usize, headroom: Option<usize>| {
+        let (mut plane, _health) = local_plane_with(|config| {
+            config.dns.upstream = vec![honk_config::dns::DnsUpstream {
+                name: "loopback".into(),
+                address: upstream.local_addr().unwrap().to_string(),
+                protocol: honk_config::types::DnsProtocol::Udp,
+                tls_server_name: None,
+                outbound: None,
+            }];
+            config.dns.routing.fallback = "loopback".into();
+            config.routing.default_outbound = "direct".into();
+            config.routing.rules = (0..rules)
+                .map(|i| RoutingRule {
+                    name: format!("non-dns-{i}"),
+                    condition: RoutingCondition {
+                        port: vec!["54".into()],
+                        ..Default::default()
+                    },
+                    outbound: RoutingOutbound::Simple("block".into()),
+                    priority: i as u32,
+                    must: false,
+                    mark: None,
+                })
+                .collect();
+        })
+        .await;
+        let native = crate::observe::test_support::attach(&mut plane).await;
+        native.flows.set_recording(record);
+        let budget = MemoryBudget::new(32 << 20);
+        let (scope, scope_owner) = scope(&budget);
+        let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 2)
+            .await
+            .unwrap();
+        assert!(
+            endpoints
+                .receive_with_source(
+                    scope.scope(),
+                    &packet(client, destination, 0, &query),
+                    Instant::now(),
+                    false,
+                    |_, _| true
+                )
+                .unwrap()
+                .taken_over
+        );
+        assert!(scope.retains_source(client.ip()));
+        // No yield since enqueue: the payload is already funded and the dispatcher has not run.
+        let available = budget.limit() - budget.used();
+        let hold = headroom.map(|bytes| budget.reserve(available - bytes).unwrap());
+        let initial = budget.used();
+        let mut response = [0; 512];
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                biased;
+                msg = upstream.recv_from(&mut response) => Some(msg.unwrap()),
+                () = async { while scope.retains_source(client.ip()) { tokio::task::yield_now().await; } } => None,
+            }
+        }).await.expect("query must reach the upstream or release its actual source owner");
+        let work = budget.used().saturating_sub(initial);
+        let answer = if let Some((n, peer)) = result {
+            assert_eq!(
+                honk_dns::wire::parse_dns_question(&response[..n]),
+                Some(("a.com".into(), 1))
+            );
+            response[2..4].copy_from_slice(&[0x81, 0x80]);
+            response[6..8].copy_from_slice(&1u16.to_be_bytes());
+            let rr = [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 99];
+            response[n..n + rr.len()].copy_from_slice(&rr);
+            upstream
+                .send_to(&response[..n + rr.len()], peer)
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(
+                Duration::from_secs(5),
+                reply_payload(&scope, client, destination),
+            )
+            .await
+            .expect("client must receive the complete answer under pressure");
+            assert_eq!(&reply[..2], &query[..2]);
+            assert_ne!(reply[2] & 0x80, 0);
+            assert_eq!(reply[3] & 15, 0);
+            assert_eq!(
+                honk_dns::wire::extract_ips_from_dns_response(&reply),
+                vec!["203.0.113.99".parse::<std::net::IpAddr>().unwrap()]
+            );
+            if record {
+                let flows = &native.flows;
+                let page = flows
+                    .page(
+                        crate::observe::flows::read::Filters::new(
+                            "udp".into(),
+                            "all".into(),
+                            None,
+                            false,
+                            1,
+                        ),
+                        None,
+                    )
+                    .unwrap();
+                let detail = flows.test_detail(&page.flows[0].summary.id);
+                assert!(detail["input"]["src_mac"].is_null());
+                let steps = detail["trace"]["steps"].as_array().unwrap();
+                assert!(
+                    steps
+                        .iter()
+                        .any(|s| s["stage"] == "route" && s["data"]["outbound"] == "direct")
+                );
+                assert!(steps.iter().any(|s| s["stage"] == "dns"));
+                assert!(
+                    steps
+                        .iter()
+                        .any(|s| s["data"]["reason"] == "dns_query_completed")
+                );
+            }
+            Some(reply)
+        } else {
+            None
+        };
+        eprintln!(
+            "DNS53 record={record} rules={rules} headroom={headroom:?} held={} resident_work={work} slow_accepted={} answered={}",
+            hold.as_ref().map_or(0, MemoryReservation::bytes),
+            endpoints.shared.stats.udp_snapshot().slow_permit_accepted,
+            answer.is_some()
+        );
+        drop(hold);
+        endpoints.shutdown().await.unwrap();
+        owner.run().await.unwrap();
+        drop((endpoints, scope, native));
+        assert_eq!(budget.used(), 0);
+        (work, answer)
+    };
+    let mut paired = Vec::new();
+    for rules in [0, 48] {
+        let (necessary, reference) = exchange(false, rules, None).await;
+        assert!(necessary >= 65536 && reference.is_some());
+        for record in [false, true] {
+            assert!(exchange(record, rules, Some(65535)).await.1.is_none());
+            let answer = exchange(record, rules, Some(necessary)).await.1;
+            paired.push((record, rules, answer == reference));
+        }
+    }
+    assert!(
+        paired.iter().all(|p| p.2),
+        "recording displaced a real DNS answer: {paired:?}"
+    );
+}
+
+#[tokio::test]
+async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
+    // Other tests install tracing subscribers concurrently. Isolate the DEBUG capture,
+    // not the control suite, and keep all seven cases in the same child.
+    if crate::test_support::run_exact_in_child(
+        "HONK_UDP_DECISION_LOG_CHILD",
+        "control::packet_endpoint::tests::udp::packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership",
+    ) {
+        return;
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for disposition in ["controller", "block", "must", "quota", "runtime_capacity", "pname_raw", "missing_pname_controller"] {
+            let (decisions, _guard) = crate::control::tests::support::UdpDecisionLog::capture();
+            let mut proxy = Peer::start("dns-raw").await;
+            let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut config = config(&[&proxy]);
+            config.dns.upstream = vec![honk_config::dns::DnsUpstream {
+                name: "loopback".into(),
+                address: dns.local_addr().unwrap().to_string(),
+                protocol: honk_config::types::DnsProtocol::Udp,
+                tls_server_name: None,
+                outbound: None,
+            }];
+            config.dns.routing.fallback = "loopback".into();
+            config.routing.default_outbound = if disposition == "block" {
+                "block"
+            } else {
+                "direct"
+            }
+            .into();
+            config.routing.rules.push(RoutingRule {
+                name: "projected-domain".into(),
+                condition: RoutingCondition {
+                    domain: vec!["a.com".into()],
+                    ..Default::default()
+                },
+                outbound: RoutingOutbound::Simple("direct".into()),
+                priority: 0,
+                must: false,
+                mark: None,
+            });
+            if disposition == "must" {
+                config.routing.rules.push(RoutingRule {
+                    name: "raw-must".into(),
+                    condition: RoutingCondition {
+                        protocol: vec!["udp".into()],
+                        ..Default::default()
+                    },
+                    outbound: RoutingOutbound::Simple("dns-raw".into()),
+                    priority: 0,
+                    must: true,
+                    mark: None,
+                });
+            }
+            if matches!(disposition, "pname_raw" | "missing_pname_controller") {
+                config.routing = honk_config::parser::parse_dae_config(
+                    "routing {\n pname(curl) -> dns-raw(must)\n !pname(curl) -> direct\n fallback: block\n}",
+                ).unwrap().routing;
+            }
+            let (plane, _health) = plane(config).await;
+            let (plane, recorded) = {
+                let mut plane = plane;
+                let handle = if disposition == "controller" {
+                    let native = crate::observe::test_support::attach(&mut plane).await;
+                    native.flows.set_recording(true);
+                    Some(plane.spawn_handle())
+                } else { None };
+                (plane, handle)
+            };
+            let backend = Arc::clone(&plane.ebpf);
+            let projection = plane.dns_controller.routing_projection();
+            let stats = Arc::clone(&plane.stats);
+            let drain = Arc::clone(&plane.drain_tracker);
+            let dns_api = {
+                let api = Arc::new(crate::observe::DnsRecorder::new("packet-dns".into(), std::sync::Weak::new(), true));
+                plane
+                    .dns_controller
+                    .dns_service()
+                    .observer.attach(&api);
+                api
+            };
+            let held_queries: Vec<_> = match disposition {
+                "quota" => (0..crate::control::dns_control::MAX_UDP_CLIENT_QUERIES)
+                    .map(|_| plane.dns_controller.try_admit_query(true).unwrap())
+                    .collect(),
+                "runtime_capacity" => (0..2048)
+                    .map(|_| plane.dns_controller.try_admit_query(false).unwrap())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let budget = MemoryBudget::new(32 << 20);
+            let (scope, scope_owner) = scope(&budget);
+            let (endpoints, owner) =
+                PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 2)
+                    .await
+                    .unwrap();
+            let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
+            let destination = "198.51.100.53:53".parse().unwrap();
+            let query = dns_query_payload();
+            if matches!(disposition, "pname_raw" | "missing_pname_controller") {
+                let name = if disposition == "pname_raw" { "curl" } else { "" };
+                let process = crate::control::netstack::ProcessMeta::test_gateway(417, name);
+                let work = scope.hold_udp_source(source).unwrap().with_process_input(process);
+                let received = endpoints.queue_datagram(&scope, source, destination, 0, None,
+                    Some(PacketSource::Completed(work)), None,
+                    |budget| FundedDatagram::copy_from(&query, budget),
+                ).unwrap();
+                assert_eq!(received, (false, true));
+            } else {
+                let packet = packet(source, destination, 0, &query);
+                let admission = if let Some(handle) = &recorded {
+                    let held = budget.reserve(budget.limit() - budget.used() - 64).unwrap();
+                    let snapshot = handle.prepare_packet_routing_snapshot(Some(&scope), source, destination, "udp", 0, None, None, (true, Some(&budget))).await.unwrap();
+                    assert!(snapshot.decision.trace_overflow);
+                    drop(held);
+                    Some(EndpointAdmission::new(snapshot, &budget).unwrap())
+                } else { None };
+                let received = match admission {
+                    Some(admission) => endpoints.receive_admitted_with_source(scope.scope(), &packet, Instant::now(), admission, false, |_, _| true),
+                    None => endpoints.receive_with_source(scope.scope(), &packet, Instant::now(), false, |_, _| true),
+                }.unwrap();
+                assert!(received.taken_over, "actual DNS queue owns {disposition} work");
+                assert!(!received.qualified_rx, "DNS policy is unresolved at queue takeover");
+            }
+            if matches!(disposition, "controller" | "missing_pname_controller") {
+                let mut response = [0; 1024];
+                let (length, sender) = dns.recv_from(&mut response).await.unwrap();
+                assert_eq!(stats.udp_snapshot().slow_permit_accepted, 1);
+                assert_eq!(drain.active_count(), 1);
+                assert!(endpoints.retains_source(scope.scope(), source.ip()));
+                assert_eq!(
+                    honk_dns::wire::parse_dns_question(&response[..length]),
+                    Some(("a.com".to_owned(), 1)),
+                );
+                response[2] = 0x81;
+                response[3] = 0x80;
+                response[6..8].copy_from_slice(&1u16.to_be_bytes());
+                let answer = [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 99];
+                response[length..length + answer.len()].copy_from_slice(&answer);
+                dns.send_to(&response[..length + answer.len()], sender)
+                    .await
+                    .unwrap();
+                let received = reply_payload(&scope, source, destination).await;
+                assert_eq!(&received[..2], &query[..2]);
+                assert_ne!(received[2] & 0x80, 0);
+                assert_eq!(received[3] & 0x0f, 0);
+                assert_eq!(
+                    honk_dns::wire::parse_dns_question(&received),
+                    Some(("a.com".to_owned(), 1))
+                );
+                assert_eq!(
+                    honk_dns::wire::extract_ips_from_dns_response(&received),
+                    vec!["203.0.113.99".parse::<std::net::IpAddr>().unwrap()]
+                );
+            } else if matches!(disposition, "must" | "pname_raw") {
+                let mut unexpected = [0; 1024];
+                tokio::select! {
+                    received = proxy.seen.recv() => assert_eq!(received.unwrap(), query),
+                    received = dns.recv_from(&mut unexpected) => {
+                        panic!("must UDP query reached the DNS controller: {received:?}");
+                    }
+                }
+                reply(&scope, source, destination, &query).await;
+            } else if disposition == "runtime_capacity" {
+                let received = reply_payload(&scope, source, destination).await;
+                assert_eq!(&received[..2], &query[..2]);
+                assert_eq!(received[3] & 0x0f, 5);
+            } else {
+                // Block and quota produce no reply. The queued datagram holds its source
+                // until dispatch finishes; silence alone does not prove a decision was made.
+                assert!(scope.retains_source(source.ip()));
+                tokio::select! {
+                    biased;
+                    _ = scope.next_output() => panic!("unexpected UDP reply for {disposition}"),
+                    () = async {
+                        while scope.retains_source(source.ip()) {
+                            tokio::task::yield_now().await;
+                        }
+                    } => {}
+                }
+            }
+            let blocked = decisions.matching("UDP blocked:");
+            assert_eq!(blocked.len(), usize::from(disposition == "block"));
+            if let Some(row) = blocked.first() {assert_eq!(row["dscp"], "Some(0)");assert_eq!(row["domain_verification"], "not_required");assert_eq!(row["ip"], destination.to_string());}
+            assert!(dns.try_recv_from(&mut [0; 1024]).is_err());
+            crate::dns::projection::flush_for_test(&projection, &backend).await;
+            let rows = backend.read().await.projection_map_snapshot();
+            if disposition == "controller" {
+                let answer = "203.0.113.99".parse().unwrap();
+                let key = crate::ebpf::maps::lpm_key_bytes(&crate::ebpf::maps::ip_addr_to_lpm_key(answer));
+                assert!(matches!(rows.as_slice(), [(ip, bits)] if *ip == key && bits.bitmap[0] != 0));
+            } else {
+                assert!(rows.is_empty(), "unexpected domain projection for {disposition}");
+            }
+            assert_eq!(
+                stats.udp_snapshot().slow_permit_accepted,
+                u64::from(matches!(
+                    disposition,
+                    "controller" | "must" | "runtime_capacity" | "pname_raw" | "missing_pname_controller"
+                ))
+            );
+            assert_eq!(
+                stats.udp_snapshot().slow_permit_rejected,
+                u64::from(disposition == "quota")
+            );
+            let counts = stats.udp_snapshot();
+            assert_eq!((counts.endpoint_hits, counts.endpoint_misses), (0, u64::from(matches!(disposition, "must" | "pname_raw"))));
+            drop(held_queries);
+            endpoints.shutdown().await.unwrap();
+            owner.run().await.unwrap();
+            if matches!(disposition, "controller" | "runtime_capacity") {
+                let log = dns_api.view();
+                assert_eq!(log.len(), 1);
+                assert_eq!(log[log.len()-1].source.unwrap().to_string(), source.to_string());
+                assert_eq!(
+                    honk_dns::response::presentation::answers::status(&log[log.len()-1].response),
+                    if disposition == "controller" {
+                        "NOERROR"
+                    } else {
+                        "REFUSED"
+                    }
+                );
+            }
+            assert_eq!(drain.active_count(), 0);
+            proxy.close().await;
+        }
+    })
+    .await
+    .expect("UDP53 policy must precede controller and raw transport admission");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = config(&[]);
+        config.dns.upstream = vec![honk_config::dns::DnsUpstream {
+            name: "loopback".into(),
+            address: upstream.local_addr().unwrap().to_string(),
+            protocol: honk_config::types::DnsProtocol::Udp,
+            tls_server_name: None,
+            outbound: None,
+        }];
+        config.dns.routing.fallback = "loopback".into();
+        config.routing.default_outbound = "direct".into();
+        let (plane, _health) = plane(config).await;
+        let budget = MemoryBudget::new(32 << 20);
+        let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &budget).unwrap();
+        let id = scope.scope();
+        let (endpoints, mut supervisor, mut drivers) =
+            PacketEndpoints::start_driven(plane, vec![(scope, owner)], 2, None, ScopeId::HOST)
+                .await
+                .unwrap();
+        let driver = drivers.first_mut().unwrap();
+        std::future::poll_fn(|cx| {
+            driver.service(cx, Instant::now());
+            supervisor.poll_ready(cx)
+        })
+        .await
+        .unwrap();
+        endpoints.resume_auxiliary(driver, 1500).unwrap();
+
+        let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
+        let destination = "198.51.100.53:53".parse().unwrap();
+        let query = packet(source, destination, 0, &dns_query_payload());
+        endpoints.receive(id, &query, Instant::now()).unwrap();
+        upstream.recv_from(&mut [0; 512]).await.unwrap();
+        assert!(endpoints.retains_source(id, source.ip()));
+        assert!(endpoints.retains_gateway_flow(id, source, destination, wire::PROTO_UDP));
+        assert!(!endpoints.retains_gateway_flow(
+            id,
+            source,
+            "198.51.100.54:53".parse().unwrap(),
+            wire::PROTO_UDP
+        ));
+
+        tokio::time::timeout(Duration::from_secs(1), endpoints.pause_auxiliary(driver))
+            .await
+            .expect("the old DNS application must exit before the unanswered exchange times out")
+            .unwrap();
+        assert!(!endpoints.retains_source(id, source.ip()));
+        assert!(!endpoints.retains_gateway_flow(id, source, destination, wire::PROTO_UDP));
+
+        endpoints.close();
+        let (_, result) = std::future::poll_fn(|cx| {
+            driver.service(cx, Instant::now());
+            supervisor.poll_join_plane(cx)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+    })
+    .await
+    .expect("the upstream must receive the real auxiliary DNS query");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let destination: SocketAddr = "198.51.100.20:40000".parse().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_port = relay.local_addr().unwrap().port().to_be_bytes();
+        let node = canonical_socks5(
+            "numeric-peer",
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            None,
+        );
+        let controls = tokio::spawn(async move {
+            use futures::{StreamExt, stream::FuturesUnordered};
+            let mut associations = FuturesUnordered::new();
+            loop {
+                let (mut stream, _) = tokio::select! {
+                    accepted = listener.accept() => accepted.unwrap(),
+                    Some(()) = associations.next(), if !associations.is_empty() => continue,
+                };
+                associations.push(async move {
+                    let mut greeting = [0; 3];
+                    if stream.read_exact(&mut greeting).await.is_err() {
+                        return;
+                    }
+                    assert_eq!(greeting, [5, 1, 0]);
+                    stream.write_all(&[5, 0]).await.unwrap();
+                    let mut request = [0; 10];
+                    stream.read_exact(&mut request).await.unwrap();
+                    assert_eq!(request, [5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+                    stream
+                        .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, relay_port[0], relay_port[1]])
+                        .await
+                        .unwrap();
+                    let _ = stream.read(&mut [0]).await;
+                });
+            }
+        });
+        let recv = async |buf: &mut [u8]| {
+            let (n, sender) = relay.recv_from(buf).await.unwrap();
+            let packet = &buf[..n];
+            assert_eq!(&packet[..8], &[0, 0, 0, 1, 198, 51, 100, 20]);
+            assert_eq!(packet[8..10], destination.port().to_be_bytes());
+            (n, sender)
+        };
+        let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = config(&[]);
+        // Probe datagrams are not observations of the four application flows.
+        config.global.udp_check_dns = Some(Vec::new());
+        config.groups.push(honk_config::node::Group {
+            name: "fallback-peer".into(),
+            nodes: vec![node.id],
+            ..Default::default()
+        });
+        config.nodes.push(node);
+        config.routing.default_outbound = "fallback-peer".into();
+        config.dns.upstream = vec![honk_config::dns::DnsUpstream {
+            name: "loopback".into(),
+            address: dns.local_addr().unwrap().to_string(),
+            protocol: honk_config::types::DnsProtocol::Udp,
+            tls_server_name: None,
+            outbound: Some("direct".into()),
+        }];
+        config.dns.routing.fallback = "loopback".into();
+        config.routing.rules = vec![
+            RoutingRule {
+                name: "ordered-direct".into(),
+                condition: RoutingCondition {
+                    dscp: vec!["46".into()],
+                    ..Default::default()
+                },
+                outbound: RoutingOutbound::Simple("fallback-peer".into()),
+                priority: 0,
+                must: true,
+                mark: None,
+            },
+            RoutingRule {
+                name: "learned-block".into(),
+                condition: RoutingCondition {
+                    domain: vec!["a.com".into()],
+                    port: vec![destination.port().to_string()],
+                    ..Default::default()
+                },
+                outbound: RoutingOutbound::Simple("block".into()),
+                priority: 1,
+                must: false,
+                mark: None,
+            },
+        ];
+        let (plane, _health) = plane(config).await;
+        let projection = plane.packet_routing_projection();
+        let current = Arc::clone(
+            plane
+                .dns_controller
+                .runtime_provider()
+                .current()
+                .routing_projection(),
+        );
+        let bank =
+            crate::xdp::gateway::dns::GatewayDnsBank::in_memory([0; 32], projection.structure());
+        assert!(projection.activate_gateway_dns(
+            Some(Arc::clone(&bank)),
+            current.generation(),
+            || true
+        ));
+        let budget = MemoryBudget::new(64 << 20);
+        let physical = |role| {
+            let (realm, mut owners) = crate::control::netstack::capture_realm_for_workers(
+                1280,
+                2,
+                8,
+                1,
+                2,
+                false,
+                role,
+                honk_netstack::TxCaps::NONE,
+                &budget,
+            )
+            .unwrap();
+            (realm.owner(0).unwrap().clone(), owners.pop().unwrap())
+        };
+        let first = physical(crate::xdp::InterfaceRole::Lan);
+        let second = physical(crate::xdp::InterfaceRole::Wan);
+        let learned = first.0.clone();
+        let unrelated = second.0.clone();
+        let (endpoints, owner) = PacketEndpoints::new(plane, vec![first, second], 8)
+            .await
+            .unwrap();
+        let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
+        endpoints
+            .receive(
+                learned.scope(),
+                &packet(source, destination, 0, b"before-dns"),
+                Instant::now(),
+            )
+            .unwrap();
+        let mut received = [0; 1024];
+        let (length, sender) = recv(&mut received).await;
+        assert_eq!(&received[10..length], b"before-dns");
+        relay.send_to(&received[..length], sender).await.unwrap();
+        reply(&learned, source, destination, b"before-dns").await;
+
+        let dns_destination = "198.51.100.53:53".parse().unwrap();
+        let query = dns_query_payload();
+        let sentinel = std::net::IpAddr::from([198, 51, 100, 2]);
+        let mut wan_query = query.clone();
+        wan_query[13] = b'w';
+        endpoints
+            .receive(
+                unrelated.scope(),
+                &packet(source, dns_destination, 0, &wan_query),
+                Instant::now(),
+            )
+            .unwrap();
+        let (n, sender) = dns.recv_from(&mut received).await.unwrap();
+        received[2..4].copy_from_slice(&[0x81, 0x80]);
+        received[6..8].copy_from_slice(&1u16.to_be_bytes());
+        let rr = [0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 2];
+        received[n..n + rr.len()].copy_from_slice(&rr);
+        dns.send_to(&received[..n + rr.len()], sender)
+            .await
+            .unwrap();
+        assert_eq!(
+            honk_dns::wire::extract_ips_from_dns_response(
+                &reply_payload(&unrelated, source, dns_destination).await
+            ),
+            [sentinel]
+        );
+        assert!(
+            !projection
+                .project(&current)
+                .iter()
+                .any(|(ip, _)| *ip == sentinel),
+            "physical WAN DNS created a routing fact"
+        );
+        assert!(bank.live_fact(sentinel).is_none());
+        endpoints
+            .receive(
+                learned.scope(),
+                &packet(source, dns_destination, 0, &query),
+                Instant::now(),
+            )
+            .unwrap();
+        let (length, sender) = dns.recv_from(&mut received).await.unwrap();
+        assert_eq!(
+            honk_dns::wire::parse_dns_question(&received[..length]),
+            Some(("a.com".to_owned(), 1)),
+        );
+        received[2] = 0x81;
+        received[3] = 0x80;
+        received[6..8].copy_from_slice(&1u16.to_be_bytes());
+        let answer = [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 198, 51, 100, 20];
+        received[length..length + answer.len()].copy_from_slice(&answer);
+        dns.send_to(&received[..length + answer.len()], sender)
+            .await
+            .unwrap();
+        let response = reply_payload(&learned, source, dns_destination).await;
+        assert_eq!(&response[..2], &query[..2]);
+        assert_eq!(
+            honk_dns::wire::extract_ips_from_dns_response(&response),
+            vec![destination.ip()],
+        );
+
+        let fresh = SocketAddr::new(source.ip(), source.port() + 1);
+        let ordered = SocketAddr::new(source.ip(), source.port() + 2);
+        for (scope, client, dscp, payload) in [
+            (&learned, fresh, 0, b"must-block".as_slice()),
+            (&learned, source, 0, b"retained-owner".as_slice()),
+            (&unrelated, fresh, 0, b"other-scope".as_slice()),
+            (&learned, ordered, 46, b"ordered-direct".as_slice()),
+        ] {
+            endpoints
+                .receive(
+                    scope.scope(),
+                    &packet(client, destination, dscp, payload),
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+        let mut delivered = Vec::new();
+        for _ in 0..3 {
+            let (length, sender) = recv(&mut received).await;
+            assert_ne!(
+                &received[10..length],
+                b"must-block",
+                "a learned DNS domain must select Block instead of the fallback peer",
+            );
+            delivered.push((received[..length].to_vec(), sender));
+        }
+        delivered.sort_by(|left, right| left.0.cmp(&right.0));
+        for ((frame, sender), (scope, client, expected)) in delivered.iter().zip([
+            (&learned, ordered, b"ordered-direct".as_slice()),
+            (&unrelated, fresh, b"other-scope".as_slice()),
+            (&learned, source, b"retained-owner".as_slice()),
+        ]) {
+            assert_eq!(&frame[10..], expected);
+            relay.send_to(frame, sender).await.unwrap();
+            reply(scope, client, destination, expected).await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), recv(&mut received))
+                .await
+                .is_err(),
+            "the blocked numeric datagram must not arrive after the positive controls",
+        );
+        endpoints
+            .receive(
+                unrelated.scope(),
+                &packet(source, dns_destination, 0, &query),
+                Instant::now(),
+            )
+            .unwrap();
+        let cached = reply_payload(&unrelated, source, dns_destination).await;
+        assert_eq!(
+            honk_dns::wire::extract_ips_from_dns_response(&cached),
+            vec![destination.ip()]
+        );
+        assert!(
+            dns.try_recv_from(&mut received).is_err(),
+            "WAN answers a real cache hit without learning"
+        );
+        let cached_fresh = SocketAddr::new(source.ip(), source.port() + 3);
+        for (client, payload) in [
+            (cached_fresh, b"wan-direct".as_slice()),
+            (fresh, b"retained-after-cache".as_slice()),
+        ] {
+            endpoints
+                .receive(
+                    unrelated.scope(),
+                    &packet(client, destination, 0, payload),
+                    Instant::now(),
+                )
+                .unwrap();
+        }
+        let mut delivered = Vec::new();
+        for _ in 0..2 {
+            let (length, _) = recv(&mut received).await;
+            delivered.push(received[10..length].to_vec());
+        }
+        delivered.sort();
+        assert_eq!(
+            delivered,
+            [b"retained-after-cache".to_vec(), b"wan-direct".to_vec()]
+        );
+        assert!(bank.live_fact(destination.ip()).is_some());
+        let shard = honk_ebpf_common::xdp_gateway::gateway_dns_epoch_shard(
+            &honk_ebpf_common::xdp_gateway::LocalAddressKey::from(destination.ip()).address,
+        );
+        bank.renew(shard, bank.ticket_for_shard(shard).unwrap())
+            .unwrap();
+        let fresh = SocketAddr::new(source.ip(), source.port() + 4);
+        endpoints
+            .receive(
+                unrelated.scope(),
+                &packet(fresh, destination, 0, b"no-hot-fill"),
+                Instant::now(),
+            )
+            .unwrap();
+        let (n, _) = recv(&mut received).await;
+        assert_eq!(&received[10..n], b"no-hot-fill");
+        assert!(!bank.has_fills());
+        assert!(bank.live_fact(destination.ip()).is_none());
+        endpoints.shutdown().await.unwrap();
+        owner.run().await.unwrap();
+        controls.abort();
+        assert!(controls.await.unwrap_err().is_cancelled());
+    })
+    .await
+    .expect("learned domain routing must preserve the fallback controls");
+}
+
+fn fragments(source: SocketAddr, destination: SocketAddr, payload: &[u8]) -> Vec<Vec<u8>> {
+    let now = Instant::now();
+    let mut config = StackConfig::new([91; 32]);
+    config.mode = Mode::Transparent {
+        exclude: ExcludeSet::default(),
+    };
+    config.mtu = 1280;
+    let mut sender = honk_netstack::Stack::new(config, now);
+    let mut output = [0; 1280];
+    let first = sender
+        .udp_send_from(source, destination, payload, &mut output)
+        .unwrap();
+    let mut packets = vec![output[..first].to_vec()];
+    while let Some(length) = sender.poll_transmit(now, &mut output) {
+        packets.push(output[..length].to_vec());
+    }
+    packets
+}
+
+#[test]
+fn owned_reassembly_bytes_outlive_initializer_pool_and_stack_without_copy() {
+    let budget = MemoryBudget::new(32 << 20);
+    let (scope, owner) = scope(&budget);
+    let source = "192.0.2.10:41000".parse().unwrap();
+    let destination = "198.51.100.1:443".parse().unwrap();
+    let body = vec![0x5a; 4000];
+    let now = Instant::now();
+    let mut completed = None;
+    for packet in fragments(source, destination, &body) {
+        match scope.receive(&packet, now) {
+            Rx::Consumed => {}
+            Rx::TransparentOwned {
+                packet, payload, ..
+            } => completed = Some((packet, payload)),
+            other => panic!("unexpected reassembly result {other:?}"),
+        }
+    }
+    let (packet, payload) = completed.unwrap();
+    let packet_bytes = packet.len();
+    let original = packet[payload.clone()].as_ptr();
+    let data = FundedDatagram::from_packet(packet, payload, &budget).unwrap();
+    let pool = Arc::new(
+        UdpEndpointPool::with_packet_reply_factory(
+            1,
+            Arc::new(Replies(Arc::from([
+                PacketRealm::singleton(scope.clone()).unwrap()
+            ]))),
+            Arc::clone(&budget),
+        )
+        .unwrap(),
+    );
+    let (removed, mut removals) = mpsc::channel(1);
+    pool.set_remove_sink(removed);
+    let stats = crate::stats::StatsManager::new();
+    let EndpointReservation::Initializing(lease) = pool.reserve_payload_or_enqueue_at(
+        scope.scope(),
+        source,
+        destination,
+        DatagramPayload::Funded(data),
+        None,
+        crate::ebpf::UdpFlowOwner::packet(),
+        pool.initialization_epoch(),
+        Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap(),
+        super::super::super::udp_endpoint::queue_now(),
+        &stats,
+        None,
+    ) else {
+        panic!("owned packet admission refused")
+    };
+    let retained = lease.first_payload();
+    assert_eq!(retained.as_ptr(), original);
+    drop(lease);
+    pool.finish_removal(&removals.try_recv().unwrap(), true);
+    drop(pool);
+    drop(owner);
+    drop(scope);
+    assert_eq!(retained.as_ref(), body);
+    assert!(budget.used() >= packet_bytes);
+    let clone = retained.clone();
+    drop(retained);
+    assert!(budget.used() >= packet_bytes);
+    drop(clone);
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn fragmented_packet_udp_reaches_real_outbound_and_returns_every_byte() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = upstream.local_addr().unwrap();
+        let source = "192.0.2.10:41000".parse().unwrap();
+        let body: Vec<u8> = (0..4000).map(|index| (index % 251) as u8).collect();
+        let budget = MemoryBudget::new(32 << 20);
+        let (scope, scope_owner) = scope(&budget);
+        let (plane, _health) = local_plane().await;
+        let projection = plane.dns_controller.routing_projection();
+        let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 1)
+            .await
+            .unwrap();
+        let now = Instant::now();
+        for packet in fragments(source, destination, &body) {
+            let result = endpoints
+                .receive_with_source(scope.scope(), &packet, now, false, |_, _| true)
+                .unwrap();
+            assert!(
+                !result.qualified_rx,
+                "incomplete fragments and a new initializer never qualify"
+            );
+        }
+        let mut received = [0; 8192];
+        let (length, peer) = upstream.recv_from(&mut received).await.unwrap();
+        assert_eq!(&received[..length], body);
+        upstream.send_to(&received[..length], peer).await.unwrap();
+        let mut config = StackConfig::new([92; 32]);
+        config.mode = Mode::Transparent {
+            exclude: ExcludeSet::default(),
+        };
+        let mut receiver = honk_netstack::Stack::new(config, Instant::now());
+        loop {
+            let output = scope.next_output().await.unwrap();
+            let result = receiver.receive(Instant::now(), output.packet());
+            output.release();
+            match result {
+                Rx::Consumed => {}
+                Rx::TransparentOwned {
+                    src,
+                    dst,
+                    packet,
+                    payload,
+                    ..
+                } => {
+                    assert_eq!((src, dst), (destination, source));
+                    assert_eq!(&packet[payload], body);
+                    break;
+                }
+                other => panic!("unexpected reply fragment {other:?}"),
+            }
+        }
+        let fragments = fragments(source, destination, &body);
+        for (index, packet) in fragments.iter().enumerate() {
+            let result = endpoints
+                .receive_with_source(scope.scope(), packet, now, false, |_, _| true)
+                .unwrap();
+            let complete = index + 1 == fragments.len();
+            assert_eq!(result.source.is_some(), complete);
+            assert_eq!(
+                result.qualified_rx, complete,
+                "only Ready-owned completion qualifies"
+            );
+        }
+        let (length, _) = upstream.recv_from(&mut received).await.unwrap();
+        assert_eq!(&received[..length], body);
+        endpoints.shutdown().await.unwrap();
+        owner.run().await.unwrap();
+        drop(endpoints);
+        drop(scope);
+        projection.shutdown(Duration::from_secs(1)).await;
+        drop(projection);
+        assert_eq!(budget.used(), 0);
+    })
+    .await
+    .expect("owned reassembly must traverse the actual UDP dispatcher");
+}
+
+#[tokio::test]
+async fn admitted_udp_keeps_route_and_mode_after_publication() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let budget = MemoryBudget::new(32 << 20);
+        let (scope, scope_owner) = scope(&budget);
+        let (mut plane, _health) = local_plane().await;
+        let mode = Arc::new(parking_lot::RwLock::new(crate::mode::ModeState::new(
+            "Rule", "block",
+        )));
+        plane.set_mode_state(Arc::clone(&mode));
+        let hold = {
+            let native = crate::observe::test_support::attach(&mut plane).await;
+            native.flows.set_recording(true);
+            budget.reserve(budget.limit() - budget.used() - 64).unwrap()
+        };
+        let handle = plane.spawn_handle();
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let source = "192.0.2.10:41000".parse().unwrap();
+        let destination = upstream.local_addr().unwrap();
+        let mut snapshot = handle
+            .prepare_packet_routing_snapshot(
+                Some(&scope),
+                source,
+                destination,
+                "udp",
+                0,
+                None,
+                None,
+                (true, Some(&budget)),
+            )
+            .await
+            .unwrap();
+        {
+            assert!(snapshot.decision.trace_overflow);
+            drop(hold);
+        }
+        snapshot.admission_final = true;
+        let admission = EndpointAdmission::new(snapshot, &budget).unwrap();
+        let mut next = (*handle.published.load().config.clone()).clone();
+        next.routing.default_outbound = "block".into();
+        handle.published.update_for_test(|g| {
+            g.router = Arc::new(crate::routing::Router::from_config(&next.routing).unwrap())
+        });
+        handle
+            .published
+            .update_for_test(|g| g.config = Arc::new(next));
+        *mode.write() = crate::mode::ModeState::new("Global", "block");
+        let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 1)
+            .await
+            .unwrap();
+        let owner = tokio::spawn(owner.run());
+        let mut packet = [0; 128];
+        let length = wire::udp::emit_packet(&mut packet, source, destination, b"admitted").unwrap();
+        endpoints
+            .receive_admitted_with_source(
+                scope.scope(),
+                &packet[..length],
+                Instant::now(),
+                admission,
+                false,
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(
+            endpoints.retains(scope.scope(), source, destination, 17),
+            "ordinary UDP owns execution before any async dispatch"
+        );
+        assert!(!endpoints.retains(ScopeId::HOST, source, destination, 17));
+        assert!(!endpoints.retains(scope.scope(), destination, source, 17));
+        let mut bytes = [0; 32];
+        let (length, _) = upstream.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(&bytes[..length], b"admitted");
+        endpoints.shutdown().await.unwrap();
+        assert!(
+            !endpoints.retains(scope.scope(), source, destination, 17),
+            "joined retirement releases tuple ownership"
+        );
+        owner.await.unwrap().unwrap();
+    })
+    .await
+    .expect("delayed UDP must retain its admitted execution");
+}
+
+#[tokio::test]
+async fn queued_udp_owner_is_exactly_retired_on_close_and_not_created_on_queue_refusal() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let budget = MemoryBudget::new(32 << 20);
+        let (scope, scope_owner) = scope(&budget);
+        let (plane, _health) = local_plane().await;
+        let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 1)
+            .await
+            .unwrap();
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = upstream.local_addr().unwrap();
+        let source = "192.0.2.10:41000".parse().unwrap();
+        let mut packet = [0; 128];
+        let length = wire::udp::emit_packet(&mut packet, source, destination, b"queued").unwrap();
+        let producers: Vec<_> = (0..INGRESS_CAPACITY)
+            .map(|_| endpoints.sender.try_reserve().unwrap())
+            .collect();
+        let mut validated = false;
+        let error = endpoints
+            .receive_with_source(
+                scope.scope(),
+                &packet[..length],
+                Instant::now(),
+                false,
+                |_, _| {
+                    validated = true;
+                    true
+                },
+            )
+            .unwrap_err();
+        assert!(validated);
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(!endpoints.retains(scope.scope(), source, destination, 17));
+        drop(producers);
+        endpoints
+            .receive(scope.scope(), &packet[..length], Instant::now())
+            .unwrap();
+        assert!(endpoints.retains(scope.scope(), source, destination, 17));
+        endpoints.close();
+        assert!(endpoints.retains(scope.scope(), source, destination, 17));
+        endpoints.shutdown().await.unwrap();
+        assert!(!endpoints.retains(scope.scope(), source, destination, 17));
+        owner.run().await.unwrap();
+    })
+    .await
+    .expect("closing queued UDP joins the original lease retirement");
+}
+
+#[tokio::test]
+async fn admitted_udp_keeps_route_after_fact_withdrawal() {
+    use crate::dns::projection::{ProjectionObservation, RoutingProjectionSnapshot};
+    use honk_outbound::alive::IpVersion;
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let budget = MemoryBudget::new(32 << 20);
+        let (scope, scope_owner) = scope(&budget);
+        let config = honk_config::parser::parse_dae_config(
+            "routing { domain(suffix: admitted.test) -> direct\n fallback: block }",
+        )
+        .unwrap();
+        let (plane, _health) = local_plane_with(|current| current.routing = config.routing).await;
+        let projection = plane.dns_controller.routing_projection();
+        let current = {
+            let router = plane.published.load().router.clone();
+            let generation = plane.published.load().generation.checked_add(1).unwrap();
+            let current = Arc::new(RoutingProjectionSnapshot::new(generation, router));
+            plane
+                .published
+                .update_for_test(|g| g.generation = generation);
+            plane
+                .dns_controller
+                .prepare_projection_publication()
+                .commit(Arc::clone(&current), None);
+            current
+        };
+        let handle = plane.spawn_handle();
+        let (endpoints, owner) = PacketEndpoints::new(plane, vec![(scope.clone(), scope_owner)], 1)
+            .await
+            .unwrap();
+        let owner = tokio::spawn(owner.run());
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let source = "192.0.2.10:41000".parse().unwrap();
+        let destination = upstream.local_addr().unwrap();
+        projection.submit(
+            Arc::clone(&current),
+            ProjectionObservation::Positive {
+                domain: "admitted.test",
+                family: IpVersion::V4,
+                ips: &[destination.ip()],
+                expires_at: tokio::time::Instant::now() + Duration::from_secs(30),
+                source: Default::default(),
+            },
+        );
+        let mut snapshot = handle
+            .prepare_packet_routing_snapshot(
+                Some(&scope),
+                source,
+                destination,
+                "udp",
+                0,
+                None,
+                None,
+                (false, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.decision.outbound, "direct");
+        snapshot.admission_final = true;
+        let admission = EndpointAdmission::new(snapshot, &budget).unwrap();
+        projection.submit(
+            current,
+            ProjectionObservation::Clear {
+                domain: "admitted.test",
+                family: IpVersion::V4,
+            },
+        );
+        let fresh = handle
+            .prepare_packet_routing_snapshot(
+                Some(&scope),
+                source,
+                destination,
+                "udp",
+                0,
+                None,
+                None,
+                (false, None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fresh.decision.outbound, "block");
+        drop(fresh);
+        let mut packet = [0; 128];
+        let length = wire::udp::emit_packet(&mut packet, source, destination, b"admitted").unwrap();
+        endpoints
+            .receive_admitted_with_source(
+                scope.scope(),
+                &packet[..length],
+                Instant::now(),
+                admission,
+                false,
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(endpoints.retains(scope.scope(), source, destination, 17));
+        let mut bytes = [0; 32];
+        let (length, _) = upstream.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(&bytes[..length], b"admitted");
+        endpoints.shutdown().await.unwrap();
+        owner.await.unwrap().unwrap();
+        drop(endpoints);
+        drop(scope);
+        projection.shutdown(Duration::from_secs(1)).await;
+        drop(handle);
+        drop(projection);
+        assert_eq!(budget.used(), 0);
+    })
+    .await
+    .expect("already committed UDP must not be re-decided after fact withdrawal");
+}

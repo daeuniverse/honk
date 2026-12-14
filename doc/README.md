@@ -35,12 +35,14 @@ Field-by-field configuration and API reference. / 逐字段的配置与 API 参�
 
 ## Migration / 迁移
 
-Per-release configuration changes that affect an existing configuration. One file per release tag, named after the tag. / 每个发行版中会影响已有配置的变更；每个发行 tag 一个文件，以 tag 命名。
+Migrate an existing configuration by release tag or by feature. / 按发行标签或功能查找已有配置的迁移说明。
 
-| Release | English | 简体中文 | 正體中文 |
+| Release or feature | English | 简体中文 | 正體中文 |
 | --------- | --------- | ------ | ------ |
 | `v0.1.0-beta.1` | [en/v0.1.0-beta.1.md](./migration/en/v0.1.0-beta.1.md) | [zh/v0.1.0-beta.1.md](./migration/zh/v0.1.0-beta.1.md) | — |
 | `v0.1.0-beta.3` | [en/v0.1.0-beta.3.md](./migration/en/v0.1.0-beta.3.md) | [zh/v0.1.0-beta.3.md](./migration/zh/v0.1.0-beta.3.md) | — |
+| V2.3 upgrade / 升级（PR #483） | [English](./migration/en/refactor-layer.md) | [简体中文](./migration/zh/refactor-layer.md) | — |
+| Datapath backend blocks / 数据路径后端子块 | [English](./migration/en/datapath-v2.md) | [简体中文](./migration/zh/datapath-v2.md) | — |
 
 ## Operations / 运维
 
@@ -64,6 +66,7 @@ How honk works, by subsystem. / honk 的工作原理，按子系统划分。
 | Client DNS audit over TCP syslog / 客户端 DNS TCP syslog 审计 | [en/design/dns-syslog.md](./en/design/dns-syslog.md) | [zh/design/dns-syslog.md](./zh/design/dns-syslog.md) | [zh-TW/design/dns-syslog.md](./zh-TW/design/dns-syslog.md) |
 | Outbound stack | [en/design/outbound.md](./en/design/outbound.md) | [zh/design/outbound.md](./zh/design/outbound.md) | [zh-TW/design/outbound.md](./zh-TW/design/outbound.md) |
 | Groups, health, warm-up | [en/design/groups.md](./en/design/groups.md) | [zh/design/groups.md](./zh/design/groups.md) | [zh-TW/design/groups.md](./zh-TW/design/groups.md) |
+| Userspace network stack and WireGuard tunnel | [en/design/netstack.md](./en/design/netstack.md) | [zh/design/netstack.md](./zh/design/netstack.md) | — |
 
 ---
 

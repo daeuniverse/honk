@@ -15,6 +15,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::AsyncReadExt;
 
 /// SOCKS5 (RFC 1928) ATYP bytes.
@@ -39,14 +40,6 @@ pub(crate) const ATYP_SOCKS5: AtypScheme = AtypScheme {
     ipv6: ATYP_IPV6,
 };
 
-/// V2Ray numbering used by VMess.
-#[cfg(feature = "rprx")]
-pub(crate) const ATYP_VMESS: AtypScheme = AtypScheme {
-    ipv4: 0x01,
-    domain: 0x02,
-    ipv6: 0x03,
-};
-
 /// sing socksaddr numbering used by TUIC.
 pub(crate) const ATYP_SING: AtypScheme = AtypScheme {
     ipv4: 0x01,
@@ -63,7 +56,75 @@ pub(crate) enum SocksAddr {
     Domain(String, u16),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum WireAddr<'a> {
+    Ip(SocketAddr),
+    Domain(&'a str, u16),
+}
+
+impl<'a> WireAddr<'a> {
+    pub(super) fn decode(cursor: &mut &'a [u8], scheme: AtypScheme) -> io::Result<Self> {
+        let atyp = take(cursor, 1)?[0];
+        Self::body(atyp, cursor, scheme)
+    }
+
+    fn body(atyp: u8, cursor: &mut &'a [u8], scheme: AtypScheme) -> io::Result<Self> {
+        if atyp == scheme.domain {
+            let len = take(cursor, 1)?[0] as usize;
+            if len == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "proxy wire domain is empty",
+                ));
+            }
+            let name = std::str::from_utf8(take(cursor, len)?)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            return Ok(Self::Domain(
+                name,
+                u16::from_be_bytes(take(cursor, 2)?.try_into().unwrap()),
+            ));
+        }
+        let ip = if atyp == scheme.ipv4 {
+            Ipv4Addr::from(<[u8; 4]>::try_from(take(cursor, 4)?).unwrap()).into()
+        } else if atyp == scheme.ipv6 {
+            Ipv6Addr::from(<[u8; 16]>::try_from(take(cursor, 16)?).unwrap()).into()
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown address type {atyp:#x}"),
+            ));
+        };
+        Ok(Self::Ip(SocketAddr::new(
+            ip,
+            u16::from_be_bytes(take(cursor, 2)?.try_into().unwrap()),
+        )))
+    }
+}
+
+impl From<WireAddr<'_>> for SocksAddr {
+    fn from(value: WireAddr<'_>) -> Self {
+        match value {
+            WireAddr::Ip(SocketAddr::V4(ip)) => Self::V4(ip),
+            WireAddr::Ip(SocketAddr::V6(ip)) => Self::V6(ip),
+            WireAddr::Domain(name, port) => Self::Domain(name.to_owned(), port),
+        }
+    }
+}
+
 impl SocksAddr {
+    pub(crate) fn reply_peer(
+        &self,
+        dialed: Option<&str>,
+        target: SocketAddr,
+        ports: &ReplyPorts,
+    ) -> Option<SocketAddr> {
+        match self {
+            Self::V4(peer) => Some((*peer).into()),
+            Self::V6(peer) => Some((*peer).into()),
+            Self::Domain(name, port) => ports.bind(dialed).peer(target, name, *port),
+        }
+    }
+
     /// A domain override takes precedence over the IP form; the port always
     /// comes from `target`.
     pub(crate) fn new(target: SocketAddr, target_domain: Option<&str>) -> io::Result<Self> {
@@ -132,45 +193,7 @@ impl SocksAddr {
     /// Decode an address under the given ATYP numbering, advancing the
     /// cursor past it.
     pub(crate) fn decode_with(cursor: &mut &[u8], scheme: AtypScheme) -> io::Result<Self> {
-        let atyp = take(cursor, 1)?[0];
-        Self::decode_body(atyp, cursor, scheme)
-    }
-
-    /// Decode the body (everything after the ATYP byte) from `cursor`.
-    fn decode_body(atyp: u8, cursor: &mut &[u8], scheme: AtypScheme) -> io::Result<Self> {
-        if atyp == scheme.ipv4 {
-            let ip: [u8; 4] = take(cursor, 4)?.try_into().expect("slice length checked");
-            let port = u16::from_be_bytes(take(cursor, 2)?.try_into().expect("len checked"));
-            Ok(SocksAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), port)))
-        } else if atyp == scheme.ipv6 {
-            let ip: [u8; 16] = take(cursor, 16)?.try_into().expect("slice length checked");
-            let port = u16::from_be_bytes(take(cursor, 2)?.try_into().expect("len checked"));
-            Ok(SocksAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::from(ip),
-                port,
-                0,
-                0,
-            )))
-        } else if atyp == scheme.domain {
-            let len = take(cursor, 1)?[0] as usize;
-            if len == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "proxy wire domain is empty",
-                ));
-            }
-            let domain = take(cursor, len)?;
-            let domain = std::str::from_utf8(domain)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-                .to_string();
-            let port = u16::from_be_bytes(take(cursor, 2)?.try_into().expect("len checked"));
-            Ok(SocksAddr::Domain(domain, port))
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unknown address type {atyp:#x}"),
-            ))
-        }
+        WireAddr::decode(cursor, scheme).map(Into::into)
     }
 
     /// Read the body of an address whose ATYP byte was already consumed,
@@ -180,31 +203,22 @@ impl SocksAddr {
         rd: &mut R,
         scheme: AtypScheme,
     ) -> io::Result<Self> {
-        // Read the remaining bytes, then reuse the slice decoder so the
-        // bounds checks live in exactly one place.
-        let body = if atyp == scheme.ipv4 {
-            let mut body = vec![0u8; 4 + 2];
-            rd.read_exact(&mut body).await?;
-            body
+        let mut body = [0u8; 1 + u8::MAX as usize + 2];
+        let (start, end) = if atyp == scheme.ipv4 {
+            (0, 6)
         } else if atyp == scheme.ipv6 {
-            let mut body = vec![0u8; 16 + 2];
-            rd.read_exact(&mut body).await?;
-            body
+            (0, 18)
         } else if atyp == scheme.domain {
-            let mut len = [0u8; 1];
-            rd.read_exact(&mut len).await?;
-            let mut body = vec![0u8; 1 + len[0] as usize + 2];
-            body[0] = len[0];
-            rd.read_exact(&mut body[1..]).await?;
-            body
+            body[0] = rd.read_u8().await?;
+            (1, 1 + usize::from(body[0]) + 2)
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown address type {atyp:#x}"),
             ));
         };
-        let mut cursor = &body[..];
-        Self::decode_body(atyp, &mut cursor, scheme)
+        rd.read_exact(&mut body[start..end]).await?;
+        WireAddr::body(atyp, &mut &body[..end], scheme).map(Into::into)
     }
 }
 
@@ -253,47 +267,46 @@ pub(crate) fn dialed_domain_peer(
         .then_some(target)
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("unknown address type {0:#x}")]
-pub(super) struct UnknownReplyAddressType(u8);
+#[derive(Debug, Default)]
+pub(crate) struct ReplyPorts(AtomicBool);
 
-/// Read a SOCKS5 reply address without validating a domain before its frame
-/// can be drained. Only the captured domain/port projects to `target`; an
-/// unknown ATYP stays terminal.
-pub(crate) async fn read_reply_source<R: AsyncReadExt + Unpin>(
-    rd: &mut R,
-    dialed: Option<&str>,
-    target: SocketAddr,
-) -> io::Result<Option<SocketAddr>> {
-    match rd.read_u8().await? {
-        ATYP_IPV4 => {
-            let mut ip = [0u8; 4];
-            rd.read_exact(&mut ip).await?;
-            let port = rd.read_u16().await?;
-            Ok(Some(SocketAddr::new(Ipv4Addr::from(ip).into(), port)))
+impl ReplyPorts {
+    pub(crate) fn enable(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn bind<'a>(&self, name: Option<&'a str>) -> ReplyDomain<'a> {
+        ReplyDomain {
+            name,
+            hopping: self.0.load(Ordering::Relaxed),
         }
-        ATYP_IPV6 => {
-            let mut ip = [0u8; 16];
-            rd.read_exact(&mut ip).await?;
-            let port = rd.read_u16().await?;
-            Ok(Some(SocketAddr::new(
-                Ipv6Addr::from(ip).to_canonical(),
-                port,
-            )))
-        }
-        ATYP_DOMAIN => {
-            let len = usize::from(rd.read_u8().await?);
-            let mut name = [0u8; u8::MAX as usize];
-            rd.read_exact(&mut name[..len]).await?;
-            let port = rd.read_u16().await?;
-            Ok(dialed_domain_peer(dialed, target, &name[..len], port))
-        }
-        atyp => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            UnknownReplyAddressType(atyp),
-        )),
     }
 }
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReplyDomain<'a> {
+    pub(crate) name: Option<&'a str>,
+    pub(crate) hopping: bool,
+}
+
+impl ReplyDomain<'_> {
+    pub(crate) fn peer(
+        self,
+        mut target: SocketAddr,
+        domain: impl AsRef<[u8]>,
+        port: u16,
+    ) -> Option<SocketAddr> {
+        // The hopping filter checks the wire port before normalizing its QUIC peer.
+        if self.hopping {
+            target.set_port(port);
+        }
+        dialed_domain_peer(self.name, target, domain, port)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("unknown address type {0:#x}")]
+pub(super) struct UnknownReplyAddressType(pub(super) u8);
 
 #[cfg(test)]
 mod tests {
@@ -360,6 +373,7 @@ mod tests {
     #[test]
     #[cfg(feature = "rprx")]
     fn test_encode_vmess_atyp() {
+        use crate::proxy::vmess::ATYP_VMESS;
         // VMess uses the V2Ray ATYP numbering: domain = 0x02, IPv6 = 0x03.
         let domain = SocksAddr::Domain("example.com".to_string(), 443);
         let mut buf = Vec::new();
@@ -417,6 +431,71 @@ mod tests {
         assert!(decode_socks5(&mut &[0x05, 1, 2][..]).is_err());
         assert!(decode_socks5(&mut &[][..]).is_err());
         assert!(decode_socks5(&mut &[0x03, 0, 0, 0][..]).is_err());
+    }
+
+    #[tokio::test]
+    async fn stream_numeric_address_no_heap() {
+        if crate::bootstrap::run_global_test_in_child(
+            "proxy::addr::tests::stream_numeric_address_no_heap",
+        ) {
+            return;
+        }
+        for scheme in [ATYP_SOCKS5, ATYP_SING] {
+            for address in [
+                v4_addr(),
+                SocksAddr::V6("[2001:db8::17]:853".parse().unwrap()),
+            ] {
+                let mut encoded = Vec::new();
+                address.encode_with(&mut encoded, scheme);
+                encoded.push(0xae);
+                let mut src = &encoded[1..];
+                let region = stats_alloc::Region::new(crate::test_support::ALLOCATOR);
+                let got = SocksAddr::read_body(encoded[0], &mut src, scheme)
+                    .await
+                    .unwrap();
+                let delta = region.change();
+                assert_eq!(
+                    (delta.allocations, delta.reallocations),
+                    (0, 0),
+                    "numeric stream address allocated"
+                );
+                assert_eq!(got, address);
+                assert_eq!(src, &[0xae]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_sing_addresses_preserve_length_and_errors() {
+        let scheme = ATYP_SING;
+        let address = SocksAddr::Domain("a".repeat(255), 65535);
+        let mut wire = address.to_vec();
+        wire.push(0xfa);
+        let mut rd = &wire[1..];
+        assert_eq!(
+            SocksAddr::read_body(scheme.domain, &mut rd, scheme)
+                .await
+                .unwrap(),
+            address
+        );
+        assert_eq!(rd, &[0xfa]);
+        for (atyp, mut body, kind) in [
+            (scheme.ipv4, &[0; 5][..], io::ErrorKind::UnexpectedEof),
+            (scheme.ipv6, &[0; 17], io::ErrorKind::UnexpectedEof),
+            (scheme.domain, &[], io::ErrorKind::UnexpectedEof),
+            (scheme.domain, &[1, b'x', 0], io::ErrorKind::UnexpectedEof),
+            (scheme.domain, &[0, 0, 0], io::ErrorKind::InvalidData),
+            (scheme.domain, &[1, 0xff, 0, 1], io::ErrorKind::InvalidData),
+            (0x83, &[], io::ErrorKind::InvalidData),
+        ] {
+            assert_eq!(
+                SocksAddr::read_body(atyp, &mut body, scheme)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                kind
+            );
+        }
     }
 
     #[tokio::test]

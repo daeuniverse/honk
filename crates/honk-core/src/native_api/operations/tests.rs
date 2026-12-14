@@ -414,13 +414,12 @@ async fn events_describe_only_accepted_transitions_in_order() {
     config.experimental.native_api.allow_anonymous_loopback = true;
     config.ensure_builtin_nodes();
     let resolver = crate::dns::DnsResolver::new(&config.dns).unwrap();
-    let forwarder = resolver.forwarder();
-    let mut control = crate::control::ControlPlane::new(
+    let forwarder = resolver.service().resources();
+    let mut control = crate::control::ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         crate::routing::Router::new(&[], "direct").unwrap(),
         Arc::new(crate::proxy::ProxyRegistry::default_resolver().unwrap()),
-        resolver,
         forwarder,
     )
     .unwrap();

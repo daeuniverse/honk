@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use honk_config::dns::DnsStrategy;
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore};
 
 use super::{address_response, resolver_with_config, resolver_with_strategy};
-use crate::dns::cache::DnsCache;
-use crate::dns::forwarder::{DnsForwarder, DnsUpstreamPool, parse_dns_question};
-use crate::dns::routing::DnsRouter;
+use crate::dns::fixtures::WireFixture;
+use honk_dns::wire::parse_dns_question;
+
 use crate::dns::service::DnsService;
 
 #[derive(Clone, Copy)]
@@ -65,8 +65,8 @@ impl ScriptedPool {
 }
 
 #[async_trait]
-impl DnsUpstreamPool for ScriptedPool {
-    async fn query(&self, _upstream_name: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for ScriptedPool {
+    async fn answer(&self, _upstream_name: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
         let (_, qtype) = parse_dns_question(query).ok_or_else(|| anyhow::anyhow!("question"))?;
         let index = match qtype {
             1 => 0,
@@ -101,20 +101,19 @@ fn empty_response(query: &[u8], nxdomain: bool) -> Vec<u8> {
     response
 }
 
-fn service(strategy: DnsStrategy, pool: Arc<dyn DnsUpstreamPool>) -> DnsService {
+fn service(strategy: DnsStrategy, pool: Arc<dyn WireFixture>) -> DnsService {
     let config = honk_config::dns::DnsConfig {
         strategy,
         ..Default::default()
     };
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            pool,
-            Arc::new(Mutex::new(DnsCache::new(32))),
-            Arc::new(DnsRouter::new_from_dns_config(&config).expect("router")),
-        )
-        .with_strategy(config.strategy),
-    );
-    DnsService::with_forwarder(forwarder)
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(&config);
+        dns.strategy = config.strategy;
+        dns.cache.max_size = 32;
+        dns.cache.ttl = 0;
+        crate::dns::fixtures::scripted(dns, pool)
+    };
+    DnsService::standalone(forwarder)
 }
 
 #[tokio::test]
@@ -165,55 +164,75 @@ async fn one_usable_family_survives_sibling_failure_or_nxdomain() {
 
 #[tokio::test]
 async fn fallback_runs_once_only_when_both_families_are_unusable() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let fallback_calls = Arc::clone(&calls);
-    let result = service(
-        DnsStrategy::Both,
-        ScriptedPool::new(Reply::Empty, Reply::Failure),
-    )
-    .resolve_name_with_fallback("example.com", move |_| async move {
-        fallback_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(vec![
-            "198.51.100.8".parse::<IpAddr>().expect("IPv4"),
-            "2001:db8::8".parse::<IpAddr>().expect("IPv6"),
-        ])
-    })
-    .await
-    .expect("fallback success");
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!([result.ipv4.len(), result.ipv6.len()], [1, 1]);
-    assert_eq!(result.min_ttl, 60);
-
-    let error = service(
-        DnsStrategy::Both,
-        ScriptedPool::new(Reply::Failure, Reply::Nxdomain),
-    )
-    .resolve_name_with_fallback("example.com", |_| async {
-        anyhow::bail!("bootstrap unavailable")
-    })
-    .await
-    .expect_err("fallback failure");
-    assert!(error.to_string().contains("bootstrap unavailable"));
-
-    let empty = service(
-        DnsStrategy::Both,
-        ScriptedPool::new(Reply::Empty, Reply::Empty),
-    )
-    .resolve_name_with_fallback("example.com", |_| async { Ok(Vec::new()) })
-    .await
-    .expect_err("empty fallback");
-    assert!(empty.to_string().contains("no A/AAAA records"));
-
-    let filtered = service(
-        DnsStrategy::Ipv4Only,
-        ScriptedPool::new(Reply::Empty, Reply::Failure),
-    )
-    .resolve_name_with_fallback("example.com", |_| async {
-        Ok(vec!["2001:db8::9".parse::<IpAddr>().expect("IPv6")])
-    })
-    .await
-    .expect_err("ineligible fallback family");
-    assert!(filtered.to_string().contains("no A/AAAA records"));
+    use honk_outbound::bootstrap::{self, BootstrapResolver, NodeHostLookup, NodeHostResolver};
+    let Some(peer) = crate::dns::fixtures::bootstrap_peer().await else {
+        return;
+    };
+    // An authoritative empty/error lookup cannot escape to /etc/resolv.conf.
+    struct Claimed(BootstrapResolver);
+    impl NodeHostResolver for Claimed {
+        fn lookup(&self, host: &str) -> Option<NodeHostLookup> {
+            if !matches!(host, "empty.test" | "malformed.test") {
+                return None;
+            }
+            let host = host.to_owned();
+            let resolver = self.0;
+            Some(Box::pin(async move { resolver.query(&host).await }))
+        }
+    }
+    bootstrap::set_node_host_resolver(Some(Arc::new(Claimed(bootstrap::global().unwrap()))));
+    for (domain, strategy, reply) in [
+        ("answers.test", DnsStrategy::Both, Reply::Empty),
+        ("malformed.test", DnsStrategy::Both, Reply::Failure),
+        ("empty.test", DnsStrategy::Both, Reply::Nxdomain),
+        ("ipv6-only.test", DnsStrategy::Ipv4Only, Reply::Empty),
+    ] {
+        let svc = service(strategy, ScriptedPool::new(reply, Reply::Failure));
+        let serve = async {
+            let mut types = Vec::new();
+            for _ in 0..2 {
+                let mut wire = [0; 512];
+                let (len, addr) = peer.recv_from(&mut wire).await.unwrap();
+                let query = &wire[..len];
+                let (name, ty) = parse_dns_question(query).unwrap();
+                assert_eq!(name.trim_end_matches('.'), domain);
+                types.push(ty);
+                let response = match (domain, ty) {
+                    ("malformed.test", _) => {
+                        let mut r = address_response(query, ty, 60);
+                        r.pop();
+                        r
+                    }
+                    ("empty.test", _) | ("ipv6-only.test", 1) => empty_response(query, false),
+                    _ => address_response(query, ty, 60),
+                };
+                peer.send_to(&response, addr).await.unwrap();
+            }
+            types.sort();
+            assert_eq!(types, [1, 28]);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(svc.resolve_name(domain), serve)
+        })
+        .await
+        .unwrap();
+        match domain {
+            "answers.test" => {
+                let a = result.unwrap();
+                assert_eq!((a.ipv4.len(), a.ipv6.len(), a.min_ttl), (1, 1, 60));
+            }
+            "malformed.test" => {
+                assert!(format!("{:#}", result.unwrap_err()).contains("truncated rdata"))
+            }
+            _ => assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no A/AAAA records")
+            ),
+        }
+        assert!(peer.try_recv_from(&mut [0; 512]).is_err());
+    }
 }
 
 #[tokio::test]
@@ -241,36 +260,22 @@ async fn packet_rejection_survives_no_fallback_and_source_resolution() {
 async fn shared_packet_rejection_skips_bootstrap_fallback() {
     let pool = ScriptedPool::blocked_rejection();
     let service = service(DnsStrategy::Both, pool.clone());
-    let flights = service.forwarder().singleflight().clone();
-    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let flights = service.cache().flights.clone();
+    let Some(peer) = crate::dns::fixtures::bootstrap_peer().await else {
+        return;
+    };
     let both_entered = pool.entered.notified();
     tokio::pin!(both_entered);
 
     let first_service = service.clone();
-    let first_calls = fallback_calls.clone();
-    let first = tokio::spawn(async move {
-        first_service
-            .resolve_name_with_fallback("example.com", move |_| async move {
-                first_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            })
-            .await
-    });
+    let first = tokio::spawn(async move { first_service.resolve_name("example.test").await });
     tokio::time::timeout(Duration::from_secs(1), &mut both_entered)
         .await
         .expect("both family exchanges entered");
 
-    let second_calls = fallback_calls.clone();
-    let second = tokio::spawn(async move {
-        service
-            .resolve_name_with_fallback("example.com", move |_| async move {
-                second_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(Vec::new())
-            })
-            .await
-    });
+    let second = tokio::spawn(async move { service.resolve_name("example.test").await });
     tokio::time::timeout(Duration::from_secs(1), async {
-        while flights.counters().waiters < 2 {
+        while flights.followers_total() < 2 {
             tokio::task::yield_now().await;
         }
     })
@@ -291,7 +296,10 @@ async fn shared_packet_rejection_skips_bootstrap_fallback() {
             .expect("second lookup task")
             .expect_err("shared rejection"),
     ];
-    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        peer.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     assert!(errors.iter().all(honk_outbound::proxy::is_packet_rejection));
     assert_eq!(pool.counts(), [1, 1]);
     assert!(
@@ -379,7 +387,7 @@ async fn parent_cancellation_drops_both_flights_and_waiters() {
     let both_entered = pool.entered.notified();
     tokio::pin!(both_entered);
     let service = service(DnsStrategy::Both, pool.clone());
-    let flights = service.forwarder().singleflight().clone();
+    let flights = service.cache().flights.clone();
     let lookup_service = service.clone();
     let lookup = tokio::spawn(async move { lookup_service.resolve_name("example.com").await });
     tokio::time::timeout(Duration::from_secs(1), &mut both_entered)
@@ -395,18 +403,19 @@ async fn parent_cancellation_drops_both_flights_and_waiters() {
 #[tokio::test]
 async fn literal_ip_skips_dns_and_fallback() {
     let pool = ScriptedPool::new(Reply::Failure, Reply::Failure);
-    let fallback_calls = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&fallback_calls);
+    let Some(peer) = crate::dns::fixtures::bootstrap_peer().await else {
+        return;
+    };
     let resolved = service(DnsStrategy::Both, pool.clone())
-        .resolve_name_with_fallback("192.0.2.44", move |_| async move {
-            observed.fetch_add(1, Ordering::SeqCst);
-            Ok(Vec::new())
-        })
+        .resolve_name("192.0.2.44")
         .await
         .expect("literal");
     assert_eq!(resolved.ipv4.len(), 1);
     assert_eq!(pool.counts(), [0, 0]);
-    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        peer.try_recv_from(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[tokio::test]
@@ -414,8 +423,8 @@ async fn node_host_lookup_uses_its_subtag_upstream_without_response_requery_or_c
     struct NamedPool(std::sync::Mutex<Vec<String>>);
 
     #[async_trait]
-    impl DnsUpstreamPool for NamedPool {
-        async fn query(&self, upstream_name: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+    impl WireFixture for NamedPool {
+        async fn answer(&self, upstream_name: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
             self.0.lock().unwrap().push(upstream_name.to_owned());
             let (_, qtype) =
                 parse_dns_question(query).ok_or_else(|| anyhow::anyhow!("question"))?;
@@ -432,31 +441,34 @@ async fn node_host_lookup_uses_its_subtag_upstream_without_response_requery_or_c
     .dns;
     config.strategy = DnsStrategy::Ipv4Only;
     let pool = Arc::new(NamedPool(std::sync::Mutex::default()));
-    let router = Arc::new(DnsRouter::new_from_dns_config(&config).expect("router"));
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            pool.clone(),
-            Arc::new(Mutex::new(DnsCache::new(32))),
-            router.clone(),
-        )
-        .with_strategy(config.strategy)
-        .with_node_hosts(
-            [
-                ("node.private.example", vec!["MyAirport"]),
-                ("shared.private.example", vec!["Shared", "MyAirport"]),
-                ("node.public.example", vec!["MyAirport"]),
-                ("other.private.example", vec!["Other"]),
-            ]
-            .into_iter()
-            .map(|(host, tags)| {
-                (
-                    host.to_owned(),
-                    tags.into_iter().map(str::to_owned).collect(),
-                )
-            })
-            .collect(),
-        ),
-    );
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
+    let forwarder = {
+        let mut dns = (*(router.clone())).clone();
+        dns.strategy = config.strategy;
+        dns.cache.max_size = 32;
+        dns.cache.ttl = 0;
+        let mut r = crate::dns::fixtures::scripted(dns, pool.clone());
+        let tags: std::collections::HashMap<String, Vec<String>> = [
+            ("node.private.example", vec!["MyAirport"]),
+            ("shared.private.example", vec!["Shared", "MyAirport"]),
+            ("node.public.example", vec!["MyAirport"]),
+            ("other.private.example", vec!["Other"]),
+        ]
+        .into_iter()
+        .map(|(host, tags)| {
+            (
+                host.to_owned(),
+                tags.into_iter().map(str::to_owned).collect(),
+            )
+        })
+        .collect();
+        let hosts = crate::dns::node_host::compile(
+            tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+            &r.pipeline,
+        );
+        Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+        r
+    };
     use crate::dns::runtime::{
         DnsRuntime, DnsRuntimeParts, DnsServiceProvider, RoutingProjectionSnapshot,
         RuntimeGeneration,
@@ -464,20 +476,17 @@ async fn node_host_lookup_uses_its_subtag_upstream_without_response_requery_or_c
     let runtime = |generation, forwarder| {
         DnsRuntime::new(DnsRuntimeParts {
             generation: RuntimeGeneration::new(generation),
-            forwarder,
+            resources: forwarder,
             routing_projection: Arc::new(RoutingProjectionSnapshot::new(
                 generation,
                 Arc::new(crate::routing::Router::new(&[], "direct").unwrap()),
             )),
             outbound_runtime: None,
-            transport: Arc::new(
-                crate::dns::upstream_pool::UpstreamPool::new(&[], router.clone()).unwrap(),
-            ),
+            transport: Arc::new(crate::dns::upstream_pool::UpstreamPool::new(&[]).unwrap()),
         })
     };
     let provider = Arc::new(DnsServiceProvider::new(runtime(1, forwarder)));
     let service = DnsService::with_provider(provider.clone());
-    #[cfg(feature = "native-api")]
     let pinned = service.pin_name_resolution(None).unwrap();
 
     for _ in 0..2 {
@@ -512,24 +521,27 @@ async fn node_host_lookup_uses_its_subtag_upstream_without_response_requery_or_c
     assert_eq!(pool.0.lock().unwrap().len(), 4);
 
     let pending = service.resolve_node_host("node.private.example");
-    let replacement = Arc::new(
-        DnsForwarder::new(
-            pool.clone(),
-            Arc::new(Mutex::new(DnsCache::new(32))),
-            router.clone(),
-        )
-        .with_strategy(config.strategy)
-        .with_node_hosts(
-            [
-                ("node.private.example".to_owned(), vec!["Other".to_owned()]),
-                (
-                    "shared.private.example".to_owned(),
-                    vec!["Shared".to_owned()],
-                ),
-            ]
-            .into(),
-        ),
-    );
+    let replacement = {
+        let mut dns = (*(router.clone())).clone();
+        dns.strategy = config.strategy;
+        dns.cache.max_size = 32;
+        dns.cache.ttl = 0;
+        let mut r = crate::dns::fixtures::scripted(dns, pool.clone());
+        let tags: std::collections::HashMap<String, Vec<String>> = [
+            ("node.private.example".to_owned(), vec!["Other".to_owned()]),
+            (
+                "shared.private.example".to_owned(),
+                vec!["Shared".to_owned()],
+            ),
+        ]
+        .into();
+        let hosts = crate::dns::node_host::compile(
+            tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+            &r.pipeline,
+        );
+        Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+        r
+    };
     provider.publish(runtime(2, replacement));
     assert!(pending.await.unwrap().is_none());
     let hook = crate::dns::node_host::resolver(&service);
@@ -543,11 +555,10 @@ async fn node_host_lookup_uses_its_subtag_upstream_without_response_requery_or_c
             .is_some()
     );
     assert_eq!(pool.0.lock().unwrap().last().unwrap(), "shared");
-    #[cfg(feature = "native-api")]
     {
         assert_eq!(
             pinned
-                .resolve_node_server("node.private.example")
+                .resolve_node_server("node.private.example", false)
                 .await
                 .unwrap()
                 .len(),
@@ -571,18 +582,25 @@ async fn claimed_node_host_reports_the_exchange_failure_not_an_empty_answer() {
         ([Reply::Empty, Reply::Failure], "scripted 28 failure"),
         ([Reply::Empty, Reply::Empty], "no A/AAAA records"),
     ] {
-        let forwarder = DnsForwarder::new(
-            ScriptedPool::new(replies[0], replies[1]),
-            Arc::new(Mutex::new(DnsCache::new(32))),
-            Arc::new(DnsRouter::new_from_dns_config(&config).expect("router")),
-        )
-        .with_strategy(DnsStrategy::Both)
-        .with_node_hosts(
-            [("node.example".to_owned(), vec!["MyAirport".to_owned()])]
-                .into_iter()
-                .collect(),
-        );
-        let error = DnsService::with_forwarder(Arc::new(forwarder))
+        let forwarder = {
+            let mut dns = honk_config::dns::DnsConfig::clone(&config);
+            dns.strategy = DnsStrategy::Both;
+            dns.cache.max_size = 32;
+            dns.cache.ttl = 0;
+            let mut r =
+                crate::dns::fixtures::scripted(dns, ScriptedPool::new(replies[0], replies[1]));
+            let tags: std::collections::HashMap<String, Vec<String>> =
+                [("node.example".to_owned(), vec!["MyAirport".to_owned()])]
+                    .into_iter()
+                    .collect();
+            let hosts = crate::dns::node_host::compile(
+                tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+                &r.pipeline,
+            );
+            Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+            r
+        };
+        let error = DnsService::standalone(forwarder)
             .resolve_node_host("node.example")
             .await
             .expect_err("a claimed lookup without addresses fails");
@@ -598,18 +616,24 @@ async fn claimed_node_host_keeps_both_families_under_a_prefer_strategy() {
     .unwrap()
     .dns;
     let pool = ScriptedPool::new(Reply::Address(300), Reply::Address(300));
-    let forwarder = DnsForwarder::new(
-        pool.clone(),
-        Arc::new(Mutex::new(DnsCache::new(32))),
-        Arc::new(DnsRouter::new_from_dns_config(&config).expect("router")),
-    )
-    .with_strategy(DnsStrategy::PreferIpv4)
-    .with_node_hosts(
-        [("node.example".to_owned(), vec!["MyAirport".to_owned()])]
-            .into_iter()
-            .collect(),
-    );
-    let addresses = DnsService::with_forwarder(Arc::new(forwarder))
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(&config);
+        dns.strategy = DnsStrategy::PreferIpv4;
+        dns.cache.max_size = 32;
+        dns.cache.ttl = 0;
+        let mut r = crate::dns::fixtures::scripted(dns, pool.clone());
+        let tags: std::collections::HashMap<String, Vec<String>> =
+            [("node.example".to_owned(), vec!["MyAirport".to_owned()])]
+                .into_iter()
+                .collect();
+        let hosts = crate::dns::node_host::compile(
+            tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+            &r.pipeline,
+        );
+        Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+        r
+    };
+    let addresses = DnsService::standalone(forwarder)
         .resolve_node_host("node.example")
         .await
         .expect("node host lookup")
@@ -621,4 +645,38 @@ async fn claimed_node_host_keeps_both_families_under_a_prefer_strategy() {
         "{addresses:?}"
     );
     assert_eq!(pool.counts(), [1, 1]);
+}
+#[tokio::test]
+async fn node_alias_addresses_follow_the_configured_family_order() {
+    use std::net::IpAddr;
+    let v4: IpAddr = "192.0.2.1".parse().unwrap();
+    let v6: IpAddr = "2001:db8::1".parse().unwrap();
+    for (strategy, input, want) in [
+        (DnsStrategy::Ipv4Only, [v6, v4], vec![v4]),
+        (DnsStrategy::PreferIpv6, [v4, v6], vec![v6, v4]),
+    ] {
+        let hosts = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            hosts.path(),
+            format!(
+                "full:entry.test target.test\nfull:target.test {} {}\n",
+                input[0], input[1]
+            ),
+        )
+        .unwrap();
+        let dns = honk_config::dns::DnsConfig {
+            strategy,
+            hosts: vec![hosts.path().to_str().unwrap().to_owned()],
+            ..Default::default()
+        };
+        let service = DnsService::standalone(crate::dns::DnsResources::for_config(&dns).unwrap());
+        assert_eq!(
+            service
+                .resolve_node_host("entry.test")
+                .await
+                .unwrap()
+                .unwrap(),
+            want
+        );
+    }
 }

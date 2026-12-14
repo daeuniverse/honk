@@ -21,8 +21,8 @@ use parking_lot::RwLock;
 use rand::{Rng as _, RngExt as _};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-use crate::proxy::AsyncReadWrite;
 use crate::proxy::shadowsocks::AeadCipher;
+use crate::proxy::{AsyncReadWrite, NodeFailure};
 
 const X25519_KEY_LEN: usize = 32;
 const MLKEM_PUBLIC_KEY_LEN: usize = 1184;
@@ -295,16 +295,19 @@ impl ClientConfig {
             nfs_aead.open_with_nonce(&MAX_NONCE, &mut encrypted_server_key, b"")?;
         anyhow::ensure!(
             server_key_len == PFS_SERVER_KEY_LEN,
-            "invalid VLESS Encryption server key length"
+            NodeFailure(anyhow::anyhow!(
+                "invalid VLESS Encryption server key length"
+            ))
         );
         let server_key = &encrypted_server_key[..server_key_len];
         let mlkem_shared = mlkem_private
             .decapsulate(&server_key[..MLKEM_CIPHERTEXT_LEN])
-            .context("invalid VLESS Encryption server ML-KEM ciphertext")?;
+            .context("invalid VLESS Encryption server ML-KEM ciphertext")
+            .map_err(NodeFailure)?;
         let server_x25519: &[u8; X25519_KEY_LEN] = server_key[MLKEM_CIPHERTEXT_LEN..]
             .try_into()
             .expect("checked server X25519 key length");
-        let x_shared = x25519(&x_private, server_x25519)?;
+        let x_shared = x25519(&x_private, server_x25519).map_err(NodeFailure)?;
         let mut pfs_key = [0u8; 64];
         pfs_key[..32].copy_from_slice(&mlkem_shared);
         pfs_key[32..].copy_from_slice(&x_shared);
@@ -319,7 +322,7 @@ impl ClientConfig {
         let ticket_len = recv.open(&mut encrypted_ticket, b"")?;
         anyhow::ensure!(
             ticket_len == TICKET_LEN,
-            "invalid VLESS Encryption ticket length"
+            NodeFailure(anyhow::anyhow!("invalid VLESS Encryption ticket length"))
         );
         let ticket: [u8; TICKET_LEN] = encrypted_ticket[..ticket_len]
             .try_into()
@@ -333,19 +336,7 @@ impl ClientConfig {
             });
         }
 
-        let mut encrypted_padding_len = vec![0u8; 18];
-        stream.read_exact(&mut encrypted_padding_len).await?;
-        let padding_len_plain = recv.open(&mut encrypted_padding_len, b"")?;
-        anyhow::ensure!(
-            padding_len_plain == 2,
-            "invalid VLESS Encryption padding length"
-        );
-        let peer_padding_len =
-            u16::from_be_bytes([encrypted_padding_len[0], encrypted_padding_len[1]]) as usize;
-        anyhow::ensure!(
-            (TAG_LEN..=u16::MAX as usize).contains(&peer_padding_len),
-            "invalid VLESS Encryption peer padding length"
-        );
+        let peer_padding_len = recv.read_peer_padding_len(&mut *stream).await?;
         let send_xor = (self.mode == XorMode::Random).then(|| AesCtr::new(&united_key, &iv));
         let recv_xor = (self.mode == XorMode::Random).then(|| AesCtr::new(&united_key, &ticket));
 
@@ -580,7 +571,14 @@ struct StreamAead {
 impl StreamAead {
     fn new(context: &[u8], key: &[u8], use_aes: bool) -> anyhow::Result<Self> {
         Ok(Self {
-            cipher: AeadCipher::new_vless(use_aes, &derive_key(context, key))?,
+            cipher: AeadCipher::new(
+                if use_aes {
+                    "aes-256-gcm"
+                } else {
+                    "chacha20-poly1305"
+                },
+                &derive_key(context, key),
+            )?,
             nonce: [0; NONCE_LEN],
         })
     }
@@ -590,6 +588,26 @@ impl StreamAead {
         self.cipher
             .seal_with_aad_into(&nonce, plaintext, aad, output)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "VLESS Encryption seal failed"))
+    }
+
+    async fn read_peer_padding_len(
+        &mut self,
+        stream: &mut (impl AsyncRead + Unpin + ?Sized),
+    ) -> anyhow::Result<usize> {
+        let mut field = [0; 2 + TAG_LEN];
+        stream.read_exact(&mut field).await?;
+        let len = self.open(&mut field, b"")?;
+        let bytes = field[..len]
+            .try_into()
+            .map_err(|_| NodeFailure(anyhow::anyhow!("invalid VLESS Encryption padding length")))?;
+        let padding = usize::from(u16::from_be_bytes(bytes));
+        anyhow::ensure!(
+            padding >= TAG_LEN,
+            NodeFailure(anyhow::anyhow!(
+                "invalid VLESS Encryption peer padding length"
+            ))
+        );
+        Ok(padding)
     }
 
     fn open(&mut self, ciphertext: &mut [u8], aad: &[u8]) -> io::Result<usize> {
@@ -608,7 +626,9 @@ impl StreamAead {
             .map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "VLESS Encryption authentication failed",
+                    crate::proxy::NodeFailure(anyhow::anyhow!(
+                        "VLESS Encryption authentication failed"
+                    )),
                 )
             })
     }
@@ -948,12 +968,9 @@ impl AsyncRead for EncryptedStream {
                         .as_mut()
                         .expect("1-RTT has receive AEAD")
                         .open(&mut wire, b"");
-                    if result.is_err() {
+                    if let Err(error) = result {
                         self.invalidate_ticket();
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "invalid VLESS Encryption peer padding",
-                        )));
+                        return Poll::Ready(Err(error));
                     }
                     self.read_phase = ReadPhase::Header;
                     self.read_wire = vec![0; FRAME_HEADER_LEN];
@@ -973,7 +990,7 @@ impl AsyncRead for EncryptedStream {
                         self.invalidate_ticket();
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "invalid VLESS Encryption frame header",
+                            NodeFailure(anyhow::anyhow!("invalid VLESS Encryption frame header")),
                         )));
                     }
                     self.read_phase = ReadPhase::Body {
@@ -1006,12 +1023,12 @@ impl AsyncRead for EncryptedStream {
                         .as_mut()
                         .expect("receive AEAD initialized")
                         .open(&mut wire, &header);
-                    let Ok(plaintext_len) = result else {
-                        self.invalidate_ticket();
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "VLESS Encryption frame authentication failed",
-                        )));
+                    let plaintext_len = match result {
+                        Ok(len) => len,
+                        Err(error) => {
+                            self.invalidate_ticket();
+                            return Poll::Ready(Err(error));
+                        }
                     };
                     debug_assert_eq!(plaintext_len + TAG_LEN, ciphertext_len);
                     if let Some(context) = rekey_context {

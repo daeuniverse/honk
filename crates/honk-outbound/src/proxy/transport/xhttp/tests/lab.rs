@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::proxy::ProxyRegistry;
+use crate::proxy::{PacketOutbound as _, TcpOutbound as _};
 
 fn lab_env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is required"))
@@ -15,11 +16,8 @@ async fn echo(
     let entry = registry
         .find(runtime.node.protocol())
         .expect("handler is registered; VLESS needs --features rprx");
-    let stream = entry
-        .tcp
-        .dial_runtime(runtime, target, None, DEADLINE)
-        .await?;
-    let (mut reader, mut writer) = tokio::io::split(stream.stream);
+    let stream = entry.dial_runtime(runtime, target, None, DEADLINE).await?;
+    let (mut reader, mut writer) = tokio::io::split(stream.into_boxed_io());
     let sent: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
     let mut received = vec![0; sent.len()];
     tokio::try_join!(
@@ -54,7 +52,7 @@ async fn lab_split_peers_roundtrip_and_an_untrusted_download_fails_closed() {
         // Speculative UDP is the path whose winner commit publishes both peers.
         let udp = registry
             .find(node.protocol())
-            .and_then(|entry| entry.packet.clone())
+            .filter(|entry| entry.has_packet())
             .expect("UDP handler is registered")
             .dial_udp_transport_speculative_runtime(lab.runtime(), target, None, DEADLINE)
             .await

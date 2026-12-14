@@ -2,7 +2,8 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    path::{Component, Path, PathBuf},
+    io::Read,
+    path::Path,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -14,15 +15,18 @@ use axum::{
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::json;
-use tokio::io::AsyncReadExt;
 
+use super::MAX_SAFE_UINT;
 use super::{
     ApiError, ErrorCode, NativeState, error, invalid_query, parse_query, timestamp,
     types::{RequestId, TrafficSummary},
 };
-use crate::observe::MAX_SAFE_UINT;
+use crate::control::resource_budget::{bounded_read, cgroup_limit, process_cgroup, unsigned};
 
-pub(super) const RETENTION: Duration = Duration::from_secs(600);
+pub(super) const TRAFFIC_RETENTION: Duration = Duration::from_secs(3600);
+pub(super) const MEMORY_RETENTION: Duration = Duration::from_secs(600);
+const TRAFFIC_CAPACITY: usize = 3600;
+const MEMORY_CAPACITY: usize = 600;
 pub(super) const MAX_POINTS: usize = 600;
 
 pub(crate) struct Telemetry {
@@ -52,15 +56,27 @@ struct Sample<T> {
     value: T,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Serialize)]
 struct TrafficPoint {
     sampled_at: String,
-    upload_bytes_per_second: Option<String>,
-    download_bytes_per_second: Option<String>,
+    #[serde(serialize_with = "decimal_rate")]
+    upload_bytes_per_second: Option<u64>,
+    #[serde(serialize_with = "decimal_rate")]
+    download_bytes_per_second: Option<u64>,
     connections: Option<u64>,
 }
 
-#[derive(Clone, Serialize)]
+pub(super) fn decimal_rate<S: serde::Serializer>(
+    value: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(bytes) => serializer.collect_str(bytes),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[derive(Serialize)]
 struct MemoryPoint {
     sampled_at: String,
     rss_bytes: Option<String>,
@@ -127,12 +143,13 @@ impl Telemetry {
         let mut samples = self.state.lock();
         samples.learn(&reading);
         if let Some(ring) = &mut samples.traffic {
-            prune(ring, now);
+            prune(ring, now, TRAFFIC_RETENTION);
             if let Some(sampled_at) = &traffic.sampled_at
                 && let Ok(sample_time) = chrono::DateTime::parse_from_rfc3339(sampled_at)
             {
                 push(
                     ring,
+                    TRAFFIC_CAPACITY,
                     Sample {
                         at: sample_time.into(),
                         recorded: now,
@@ -141,11 +158,11 @@ impl Telemetry {
                             upload_bytes_per_second: traffic
                                 .rates
                                 .as_ref()
-                                .and_then(|rates| rates.upload_bytes_per_second.clone()),
+                                .and_then(|rates| rates.upload_bytes_per_second),
                             download_bytes_per_second: traffic
                                 .rates
                                 .as_ref()
-                                .and_then(|rates| rates.download_bytes_per_second.clone()),
+                                .and_then(|rates| rates.download_bytes_per_second),
                             connections: traffic
                                 .connections
                                 .total
@@ -156,9 +173,10 @@ impl Telemetry {
             }
         }
         if let Some(ring) = &mut samples.memory {
-            prune(ring, now);
+            prune(ring, now, MEMORY_RETENTION);
             push(
                 ring,
+                MEMORY_CAPACITY,
                 Sample {
                     at,
                     recorded: now,
@@ -179,49 +197,58 @@ impl Telemetry {
     }
 }
 
-fn prune<T>(ring: &mut VecDeque<Sample<T>>, now: Instant) {
+fn prune<T>(ring: &mut VecDeque<Sample<T>>, now: Instant, retention: Duration) {
     while ring
         .front()
-        .is_some_and(|sample| now.saturating_duration_since(sample.recorded) >= RETENTION)
+        .is_some_and(|sample| now.saturating_duration_since(sample.recorded) >= retention)
     {
         ring.pop_front();
     }
 }
 
-fn push<T>(ring: &mut VecDeque<Sample<T>>, sample: Sample<T>) {
-    if ring.len() == MAX_POINTS {
+fn push<T>(ring: &mut VecDeque<Sample<T>>, capacity: usize, sample: Sample<T>) {
+    if ring.len() == capacity {
         ring.pop_front();
     }
     ring.push_back(sample);
 }
 
-fn history<T: Clone>(
+fn window_samples<T>(
     ring: &VecDeque<Sample<T>>,
     observed_at: SystemTime,
     window: u64,
-    max_points: usize,
-) -> (usize, Vec<T>) {
+    now: Instant,
+    retention: Duration,
+) -> Vec<&Sample<T>> {
     let start = observed_at
         .checked_sub(Duration::from_secs(window))
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut selected: Vec<_> = ring
         .iter()
-        .filter(|sample| sample.at > start && sample.at <= observed_at)
+        .filter(|sample| {
+            sample.at > start
+                && sample.at <= observed_at
+                && now.saturating_duration_since(sample.recorded) < retention
+        })
         .collect();
     // Wall-clock corrections must not invert the contract's oldest-first order.
     selected.sort_by_key(|sample| sample.at);
-    let stride = selected.len().div_ceil(max_points).max(1);
-    let mut values: Vec<_> = selected
+    selected
+}
+
+fn thin<T>(samples: Vec<&Sample<T>>, max_points: usize) -> (usize, Vec<&T>) {
+    let stride = samples.len().div_ceil(max_points).max(1);
+    let first = samples.len().saturating_sub(1) % stride;
+    let values = samples
         .into_iter()
-        .rev()
+        .skip(first)
         .step_by(stride)
-        .map(|sample| sample.value.clone())
+        .map(|sample| &sample.value)
         .collect();
-    values.reverse();
     (stride, values)
 }
 
-fn history_query(uri: &Uri, id: &RequestId) -> Result<(u64, usize), ApiError> {
+fn history_query(uri: &Uri, id: &RequestId, retention: Duration) -> Result<(u64, usize), ApiError> {
     let values = parse_query(uri, &["window_seconds", "max_points"], id)?;
     let number = |name: &str, max: usize| -> Result<usize, ApiError> {
         let Some(value) = values.get(name) else {
@@ -237,7 +264,7 @@ fn history_query(uri: &Uri, id: &RequestId) -> Result<(u64, usize), ApiError> {
         Ok(value)
     };
     Ok((
-        number("window_seconds", RETENTION.as_secs() as usize)? as u64,
+        number("window_seconds", retention.as_secs() as usize)? as u64,
         number("max_points", MAX_POINTS)?,
     ))
 }
@@ -256,17 +283,32 @@ pub(super) async fn traffic_history(
     uri: &Uri,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
-    let telemetry = &state.observation.telemetry;
-    if !telemetry.record_traffic() {
-        return Err(disabled(id));
-    }
-    let (window, points) = history_query(uri, id)?;
-    let observed_at = SystemTime::now();
-    let mut samples = telemetry.state.lock();
-    let ring = samples.traffic.as_mut().ok_or_else(|| disabled(id))?;
-    prune(ring, Instant::now());
-    let (stride, values) = history(ring, observed_at, window, points);
-    Ok(Json(json!({"observed_at": timestamp(observed_at), "window_seconds": window, "sampled_every_seconds": stride, "samples": values})).into_response())
+    let samples = state.observation.telemetry.state.lock();
+    let ring = samples.traffic.as_ref().ok_or_else(|| disabled(id))?;
+    let (window, points) = history_query(uri, id, TRAFFIC_RETENTION)?;
+    let value = traffic_window(ring, SystemTime::now(), Instant::now(), window, points);
+    drop(samples);
+    Ok(Json(value).into_response())
+}
+
+fn traffic_window(
+    ring: &VecDeque<Sample<TrafficPoint>>,
+    observed_at: SystemTime,
+    now: Instant,
+    window: u64,
+    points: usize,
+) -> serde_json::Value {
+    let samples = window_samples(ring, observed_at, window, now, TRAFFIC_RETENTION);
+    let (upload, download) = samples.iter().fold((None, None), |(up, down), sample| {
+        (
+            up.max(sample.value.upload_bytes_per_second),
+            down.max(sample.value.download_bytes_per_second),
+        )
+    });
+    let (stride, values) = thin(samples, points);
+    json!({"observed_at": timestamp(observed_at), "window_seconds": window, "sampled_every_seconds": stride,
+        "peak_upload_bytes_per_second": upload.map(|value| value.to_string()),
+        "peak_download_bytes_per_second": download.map(|value| value.to_string()), "samples": values})
 }
 
 pub(super) async fn memory_history(
@@ -274,17 +316,17 @@ pub(super) async fn memory_history(
     uri: &Uri,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
-    let telemetry = &state.observation.telemetry;
-    if !telemetry.record_memory() {
-        return Err(disabled(id));
-    }
-    let (window, points) = history_query(uri, id)?;
+    let samples = state.observation.telemetry.state.lock();
+    let ring = samples.memory.as_ref().ok_or_else(|| disabled(id))?;
+    let (window, points) = history_query(uri, id, MEMORY_RETENTION)?;
     let observed_at = SystemTime::now();
-    let mut samples = telemetry.state.lock();
-    let ring = samples.memory.as_mut().ok_or_else(|| disabled(id))?;
-    prune(ring, Instant::now());
-    let (stride, values) = history(ring, observed_at, window, points);
-    Ok(Json(json!({"observed_at": timestamp(observed_at), "window_seconds": window, "sampled_every_seconds": stride, "samples": values})).into_response())
+    let (stride, values) = thin(
+        window_samples(ring, observed_at, window, Instant::now(), MEMORY_RETENTION),
+        points,
+    );
+    let value = json!({"observed_at": timestamp(observed_at), "window_seconds": window, "sampled_every_seconds": stride, "samples": values});
+    drop(samples);
+    Ok(Json(value).into_response())
 }
 
 pub(super) async fn memory(
@@ -331,7 +373,7 @@ pub(super) async fn outbounds(
     }).collect::<Result<Vec<_>, ApiError>>()?;
     let value = super::config::administrative_projection(
         state,
-        json!({"observed_at": timestamp(SystemTime::now()), "counter_since": timestamp(state.stats.counter_since()), "outbounds": rows}),
+        json!({"observed_at": timestamp(SystemTime::now()), "counter_since": timestamp(*state.stats.counters.as_ref()), "outbounds": rows}),
     )?;
     Ok(Json(value).into_response())
 }
@@ -363,84 +405,10 @@ impl MemoryReading {
     }
 }
 
-async fn bounded_read(path: impl AsRef<Path>, limit: usize) -> Option<String> {
-    let file = tokio::fs::File::open(path).await.ok()?;
-    let mut bytes = Vec::new();
-    file.take((limit + 1) as u64)
-        .read_to_end(&mut bytes)
-        .await
-        .ok()?;
-    if bytes.len() > limit {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
-
-fn unsigned(value: &str) -> Option<u64> {
-    let value = value.trim();
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok()
-}
-
 fn rss(status: &str) -> Option<u64> {
     status.lines().find_map(|line| {
         unsigned(line.strip_prefix("VmRSS:")?.trim().strip_suffix(" kB")?)?.checked_mul(1024)
     })
-}
-
-fn mount_path(value: &str) -> Option<PathBuf> {
-    let mut bytes = Vec::with_capacity(value.len());
-    let mut source = value.as_bytes().iter().copied();
-    while let Some(byte) = source.next() {
-        bytes.push(if byte == b'\\' {
-            match [source.next()?, source.next()?, source.next()?] {
-                [b'0', b'4', b'0'] => b' ',
-                [b'0', b'1', b'1'] => b'\t',
-                [b'0', b'1', b'2'] => b'\n',
-                [b'1', b'3', b'4'] => b'\\',
-                _ => return None,
-            }
-        } else {
-            byte
-        });
-    }
-    use std::os::unix::ffi::OsStringExt;
-    let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
-    safe_absolute(&path).then_some(path)
-}
-
-fn safe_absolute(path: &Path) -> bool {
-    path.is_absolute()
-        && path
-            .components()
-            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
-}
-
-fn cgroup_directory(membership: &str, mountinfo: &str) -> Option<PathBuf> {
-    let mut memberships = membership
-        .lines()
-        .filter_map(|line| line.strip_prefix("0::"));
-    let member = Path::new(memberships.next()?);
-    if memberships.next().is_some() || !safe_absolute(member) {
-        return None;
-    }
-    mountinfo
-        .lines()
-        .filter_map(|line| {
-            let (left, right) = line.split_once(" - ")?;
-            if right.split_whitespace().next()? != "cgroup2" {
-                return None;
-            }
-            let mut fields = left.split_whitespace();
-            let root = mount_path(fields.nth(3)?)?;
-            let mount = mount_path(fields.next()?)?;
-            let relative = member.strip_prefix(&root).ok()?;
-            Some((root.components().count(), mount.join(relative)))
-        })
-        .max_by_key(|(depth, _)| *depth)
-        .map(|(_, path)| path)
 }
 
 fn cgroup_events(contents: &str) -> [Option<u64>; 3] {
@@ -463,31 +431,28 @@ fn cgroup_events(contents: &str) -> [Option<u64>; 3] {
 }
 
 /// `service` only when honk is alone in a leaf cgroup, so the cgroup's memory is honk's own.
-async fn cgroup_scope(directory: &Path) -> &'static str {
-    let Ok(file) = tokio::fs::File::open(directory.join("cgroup.procs")).await else {
+fn cgroup_scope(directory: &Path) -> &'static str {
+    let Ok(file) = std::fs::File::open(directory.join("cgroup.procs")) else {
         return "unknown";
     };
     // A lone PID line fits in 16 bytes; a longer file already lists another process.
     let mut head = Vec::new();
-    if file.take(16).read_to_end(&mut head).await.is_err() || head.is_empty() {
+    if file.take(16).read_to_end(&mut head).is_err() || head.is_empty() {
         return "unknown";
     }
     if head != format!("{}\n", std::process::id()).into_bytes() {
         return "shared";
     }
-    let Ok(mut entries) = tokio::fs::read_dir(directory).await else {
+    let Ok(entries) = std::fs::read_dir(directory) else {
         return "unknown";
     };
-    loop {
-        match entries.next_entry().await {
-            Ok(Some(entry)) if entry.file_type().await.is_ok_and(|kind| kind.is_dir()) => {
-                return "shared";
-            }
-            Ok(Some(_)) => {}
-            Ok(None) => return "service",
-            Err(_) => return "unknown",
+    for entry in entries {
+        let Ok(entry) = entry else { return "unknown" };
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            return "shared";
         }
     }
+    "service"
 }
 
 /// The object an fdinfo describes, as (kind, kernel id), and the memlock it is charged.
@@ -530,44 +495,38 @@ fn ebpf_bytes(proc_self: &Path) -> Option<u64> {
 }
 
 async fn read_memory(proc_self: &Path) -> MemoryReading {
-    let fds = proc_self.to_path_buf();
-    let (status, membership, mounts, ebpf) = tokio::join!(
-        bounded_read(proc_self.join("status"), 64 * 1024),
-        bounded_read(proc_self.join("cgroup"), 64 * 1024),
-        bounded_read(proc_self.join("mountinfo"), 256 * 1024),
-        tokio::task::spawn_blocking(
-            move || ebpf_bytes(&fds).map(|bytes| (bytes, SystemTime::now()))
-        ),
-    );
-    let mut reading = MemoryReading {
-        rss: status.as_deref().and_then(rss),
-        cgroup: None,
-        ebpf: ebpf.ok().flatten(),
-    };
-    let Some(directory) = membership
+    let proc_self = proc_self.to_path_buf();
+    match tokio::task::spawn_blocking(move || read_memory_sync(&proc_self)).await {
+        Ok(reading) => reading,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => MemoryReading::default(),
+    }
+}
+
+fn read_memory_sync(proc_self: &Path) -> MemoryReading {
+    let rss = bounded_read(proc_self.join("status"), 64 * 1024)
         .as_deref()
-        .zip(mounts.as_deref())
-        .and_then(|(membership, mounts)| cgroup_directory(membership, mounts))
-    else {
+        .and_then(rss);
+    let mut reading = MemoryReading {
+        rss,
+        cgroup: None,
+        ebpf: ebpf_bytes(proc_self).map(|bytes| (bytes, SystemTime::now())),
+    };
+    let Some((directory, _)) = process_cgroup(proc_self) else {
         return reading;
     };
-    let (current, limit, events, scope) = tokio::join!(
-        bounded_read(directory.join("memory.current"), 128),
-        bounded_read(directory.join("memory.max"), 128),
-        bounded_read(directory.join("memory.events"), 16 * 1024),
-        cgroup_scope(&directory),
-    );
+    let current = bounded_read(directory.join("memory.current"), 128);
+    let limit = cgroup_limit(&directory);
+    let events = bounded_read(directory.join("memory.events"), 16 * 1024);
+    let scope = cgroup_scope(&directory);
     let current = current.as_deref().and_then(unsigned);
-    let limit_value = limit.as_deref().and_then(unsigned);
-    let limit_readable =
-        limit_value.is_some() || limit.as_deref().is_some_and(|value| value.trim() == "max");
     let events = events.as_deref().map(cgroup_events).unwrap_or([None; 3]);
-    if current.is_some() || limit_readable || events.iter().any(Option::is_some) {
+    if current.is_some() || limit.is_some() || events.iter().any(Option::is_some) {
         reading.cgroup = Some(CgroupReading {
             scope,
             current,
-            limit: limit_value,
-            limit_readable,
+            limit: limit.flatten(),
+            limit_readable: limit.is_some(),
             events,
         });
     }

@@ -1,46 +1,40 @@
 //! Subscription manager for fetching and parsing proxy subscription URLs.
 //!
 //! Downloaded bodies, persisted bodies and local tool inputs share format
-//! detection. Foreign JSON and client records normalize through the Clash node
-//! builder; URI lists use [`Node::from_share_link`] from honk-config.
+//! detection and indexed admission. Wire dialects decode directly into typed node drafts.
 
 use honk_config::diagnostic::{
     DetailedDiagnostic, DiagnosticSources, SafeValue, SettingPath, SettingSegment, Severity,
     finish_attempt, report_detailed_diagnostics,
 };
 use honk_config::error::{DetailedConfigError, ErrorCategory};
-use honk_config::node::Node;
+use honk_config::node::{DraftError, Node, NodeDraft, OutboundConfig};
+use honk_config::options::base64_decode_flexible;
 use honk_config::subscription::Subscription;
-use honk_config::types::SubscriptionType;
+use honk_config::types::{NodeProtocol, SubscriptionType};
 
 mod clash;
 mod json;
-#[cfg(feature = "native-api")]
 mod network;
 mod records;
-mod route;
-mod store;
-mod supervisor;
+pub(crate) mod route;
+mod settings;
+pub(crate) mod store;
+pub(crate) mod supervisor;
 
-#[cfg(feature = "native-api")]
-pub(crate) use store::StoredBodies;
+pub(crate) use settings::SubscriptionSettings;
+
 pub use store::SubscriptionStore;
 pub(crate) use store::same_subscription_fetch_identity;
 pub(crate) use store::{LegacySubscriptionStore, legacy_store_roots, prune_bodies};
 
-#[cfg(all(test, feature = "native-api"))]
-pub(crate) use route::FetchFailure;
 pub(crate) use route::{failure_code, failure_stage};
 pub(crate) use supervisor::SubscriptionMergeReply;
-#[cfg(feature = "native-api")]
-pub(crate) use supervisor::same_subscription_source_spec;
 pub(crate) use supervisor::{
     AuthorizedSubscription, SubscriptionAuthorizations, SubscriptionSupervisor,
     SubscriptionSupervisorHandle, drop_nodes_published_elsewhere, same_subscription_worker_set,
     validate_subscription_ids,
 };
-#[cfg(feature = "native-api")]
-pub(crate) use supervisor::{ProviderLoad, RefreshRefusal, RefreshReport};
 
 /// Bounds what a hostile or broken origin can make honk buffer before parsing.
 const MAX_SUBSCRIPTION_BYTES: usize = 8 * 1024 * 1024;
@@ -49,6 +43,132 @@ const MAX_SUBSCRIPTION_REDIRECTS: usize = 5;
 
 /// How long a whole subscription fetch, its redirects included, may take.
 const SUBSCRIPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SubscriptionFormat {
+    Clash,
+    SingBox,
+    Sip008,
+    Uri,
+    Records,
+}
+
+struct ParsedSubscription {
+    nodes: Vec<Node>,
+    format: SubscriptionFormat,
+}
+
+type FieldError = (Option<&'static str>, &'static str);
+
+fn physical_draft(name: String, server: String, port: u16, outbound: OutboundConfig) -> NodeDraft {
+    let address = format!("{server}:{port}");
+    let name = if name.trim().is_empty() {
+        format!("{}-{address}", outbound.protocol().as_str())
+    } else {
+        name
+    };
+    NodeDraft(Node {
+        name,
+        host: server,
+        address,
+        port,
+        outbound,
+        ..Node::default()
+    })
+}
+
+fn finish_import(
+    mut draft: NodeDraft,
+    subscription_id: Option<uuid::Uuid>,
+) -> Result<Node, FieldError> {
+    draft.0.subscription_id = subscription_id;
+    let wireguard = draft.0.wireguard().is_some();
+    draft.finish_with(
+        |node| {
+            if let Some(config) = node.wireguard() {
+                config.check().map_err(|(_, reason)| (None, reason))?;
+                return Ok(());
+            }
+            let (password, cipher) = match &node.outbound {
+                OutboundConfig::Shadowsocks(c) => (Some(&c.password), Some(&c.encryption)),
+                OutboundConfig::Trojan(c) => (Some(&c.password), None),
+                OutboundConfig::Juicity(c) => (Some(&c.password), None),
+                OutboundConfig::AnyTls(c) => (Some(&c.password), None),
+                _ => (None, None),
+            };
+            if [password, cipher]
+                .into_iter()
+                .flatten()
+                .any(|v| v.as_deref().is_none_or(|s| s.trim().is_empty()))
+            {
+                return Err((None, "required proxy credential is missing"));
+            }
+            Ok(())
+        },
+        |error| match error {
+            DraftError::Field(field, reason) => (Some(field), reason),
+            DraftError::Invalid(_) if wireguard => (None, "invalid WireGuard endpoint settings"),
+            DraftError::Invalid(_) => (None, "invalid imported node protocol settings"),
+        },
+    )
+}
+
+const QUIC_DISABLE_MTU_KEYS: &[&str] = &[
+    "disable-mtu-discovery",
+    "disable_mtu_discovery",
+    "disable-path-mtu-discovery",
+    "disable_path_mtu_discovery",
+    "disablePathMTUDiscovery",
+];
+
+fn requires_tls(protocol: NodeProtocol) -> bool {
+    matches!(
+        protocol,
+        NodeProtocol::Trojan
+            | NodeProtocol::Hysteria2
+            | NodeProtocol::Tuic
+            | NodeProtocol::Juicity
+            | NodeProtocol::AnyTLS
+    )
+}
+
+// Decode every dialect claim before reporting admission failure. Multiple invalid settings
+// retain schema order, not whichever field happened to be consumed first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum AdmissionField {
+    Plugin,
+    TlsSupport,
+    Udp,
+    Server,
+    Port,
+    MandatoryTls,
+    Credential,
+    Packet,
+    Network,
+    Reality,
+    Alpn,
+    Window,
+    Mtu,
+}
+
+#[derive(Default)]
+struct AdmissionError(Option<(AdmissionField, &'static str)>);
+
+impl AdmissionError {
+    fn reject(&mut self, field: AdmissionField, reason: &'static str) {
+        if self.0.is_none_or(|(first, _)| field < first) {
+            self.0 = Some((field, reason));
+        }
+    }
+
+    fn field<T>(&mut self, field: AdmissionField, parsed: Result<T, &'static str>) -> Option<T> {
+        parsed.map_err(|reason| self.reject(field, reason)).ok()
+    }
+
+    fn finish(self) -> Result<(), &'static str> {
+        self.0.map_or(Ok(()), |(_, reason)| Err(reason))
+    }
+}
 
 /// One source entry retained only until the common admission pass consumes it.
 #[derive(Debug)]
@@ -238,6 +358,7 @@ impl<'a> AdmissionOwner<'a> {
                     diagnostic.entry_index = Some(ordinal);
                     diagnostic.line = line;
                     diagnostic.span = None;
+                    diagnostic.span_end = None;
                     diagnostic.byte_column = None;
                     self.diagnostics.push(diagnostic);
                 }
@@ -297,7 +418,7 @@ impl<'a> AdmissionOwner<'a> {
 
 /// A hostname that resolves to a private address is not detected here; this
 /// only refuses a destination the redirect states outright.
-fn has_private_literal_host(url: &reqwest::Url) -> bool {
+fn has_private_literal_host(url: &url::Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -324,10 +445,7 @@ fn has_private_literal_host(url: &reqwest::Url) -> bool {
     }
 }
 
-fn subscription_redirect_error(
-    previous: &reqwest::Url,
-    next: &reqwest::Url,
-) -> Option<&'static str> {
+fn subscription_redirect_error(previous: &url::Url, next: &url::Url) -> Option<&'static str> {
     if previous.scheme() == "https" && next.scheme() != "https" {
         Some("subscription redirected from https to plaintext")
     } else if has_private_literal_host(next) && !has_private_literal_host(previous) {
@@ -342,8 +460,8 @@ fn subscription_redirect_error(
 /// a configured Host; the previous URL becomes the Referer unless the hop
 /// goes from https to http.
 fn follow_subscription_redirect(
-    previous: &reqwest::Url,
-    next: &reqwest::Url,
+    previous: &url::Url,
+    next: &url::Url,
     headers: &mut http::HeaderMap,
 ) {
     use http::header;
@@ -448,7 +566,7 @@ async fn fetch_following(
     mut hop: route::Hop<'_>,
 ) -> anyhow::Result<(Vec<u8>, SubscriptionUserinfo)> {
     let deadline = tokio::time::Instant::now() + SUBSCRIPTION_TIMEOUT;
-    let mut url = reqwest::Url::parse(&sub.url)?;
+    let mut url = url::Url::parse(&sub.url)?;
     let mut headers = subscription_request_headers(sub)?;
     // Userinfo becomes Basic auth unless a configured Authorization wins.
     crate::marked_http::normalize_url(&mut url, &mut headers)?;
@@ -491,7 +609,6 @@ async fn fetch_following(
 
 enum SubscriptionHttp {
     Shared(crate::marked_http::Client),
-    #[cfg(feature = "native-api")]
     Owned(network::SubscriptionNetwork),
 }
 
@@ -510,7 +627,6 @@ impl SubscriptionManager {
         })
     }
 
-    #[cfg(feature = "native-api")]
     async fn new_owned() -> anyhow::Result<Self> {
         let network = network::SubscriptionNetwork::new()?;
         network.ready().await?;
@@ -526,7 +642,6 @@ impl SubscriptionManager {
     }
 
     async fn pause_network(&self) -> anyhow::Result<()> {
-        #[cfg(feature = "native-api")]
         if let SubscriptionHttp::Owned(network) = &self.http {
             network.pause().await?;
         }
@@ -558,20 +673,19 @@ impl SubscriptionManager {
         diagnostics: &mut Vec<DetailedDiagnostic>,
     ) -> anyhow::Result<Vec<Node>> {
         let start = diagnostics.len();
-        let (nodes, content, _) = self.fetch_content(sub, diagnostics).await?;
+        let (parsed, content, _) = self.fetch_content(sub, diagnostics).await?;
         Self::persist_content(sub, store, content, diagnostics, start).await;
-        Ok(nodes)
+        Ok(parsed.nodes)
     }
 
     async fn fetch_content(
         &self,
         sub: &Subscription,
         diagnostics: &mut Vec<DetailedDiagnostic>,
-    ) -> anyhow::Result<(Vec<Node>, String, SubscriptionUserinfo)> {
+    ) -> anyhow::Result<(ParsedSubscription, String, SubscriptionUserinfo)> {
         let (body, userinfo) = if route::direct(sub) {
             match &self.http {
                 SubscriptionHttp::Shared(client) => fetch_body(client, sub).await?,
-                #[cfg(feature = "native-api")]
                 SubscriptionHttp::Owned(network) => network.fetch(sub).await?,
             }
         } else {
@@ -593,8 +707,8 @@ impl SubscriptionManager {
             }),
             diagnostics,
         )?;
-        let nodes = parse_subscription_content_with_diagnostics(sub, &content, diagnostics)?;
-        Ok((nodes, content, userinfo))
+        let parsed = parse_subscription(sub, &content, diagnostics)?;
+        Ok((parsed, content, userinfo))
     }
 
     async fn persist_content(
@@ -636,6 +750,14 @@ pub fn parse_subscription_content_with_diagnostics(
     content: &str,
     diagnostics: &mut Vec<DetailedDiagnostic>,
 ) -> Result<Vec<Node>, DetailedConfigError> {
+    parse_subscription(sub, content, diagnostics).map(|parsed| parsed.nodes)
+}
+
+fn parse_subscription(
+    sub: &Subscription,
+    content: &str,
+    diagnostics: &mut Vec<DetailedDiagnostic>,
+) -> Result<ParsedSubscription, DetailedConfigError> {
     let source = DiagnosticSources::new(None).root();
     let result = parse_subscription_content_attempt(sub, content, &source, diagnostics);
     finish_attempt(result, diagnostics)
@@ -646,13 +768,13 @@ fn parse_subscription_content_attempt(
     content: &str,
     source: &honk_config::diagnostic::SourceRef,
     diagnostics: &mut Vec<DetailedDiagnostic>,
-) -> Result<Vec<Node>, DetailedConfigError> {
+) -> Result<ParsedSubscription, DetailedConfigError> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let decoded = if matches!(
         sub.sub_type,
         SubscriptionType::Simple | SubscriptionType::Custom
     ) {
-        decode_base64_flexible(content).ok()
+        decode_subscription_body(content)
     } else {
         None
     };
@@ -674,16 +796,20 @@ fn parse_subscription_content_attempt(
         }
         SubscriptionType::Clash => {
             parse_clash_subscription(content, Some(sub.id), |outcome| owner.emit(outcome))
+                .map(|()| SubscriptionFormat::Clash)
         }
         SubscriptionType::Simple | SubscriptionType::Custom => {
             parse_auto_subscription(content, Some(sub.id), |outcome| owner.emit(outcome))
         }
     };
-    if result.is_err() {
+    let format = result.map_err(|_| {
         owner.finish_diagnostics();
-        return Err(subscription_error(source, "invalid-subscription-body"));
-    }
-    owner.finish()
+        subscription_error(source, "invalid-subscription-body")
+    })?;
+    Ok(ParsedSubscription {
+        nodes: owner.finish()?,
+        format,
+    })
 }
 
 fn subscription_error(
@@ -724,7 +850,7 @@ fn parse_sip008_subscription(
     content: &str,
     subscription_id: Option<uuid::Uuid>,
     emit: impl FnMut(IndexedOutcome),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SubscriptionFormat> {
     let value = parse_structured_value(content)?;
     match &value {
         serde_yaml::Value::Sequence(_) => {
@@ -733,6 +859,7 @@ fn parse_sip008_subscription(
         serde_yaml::Value::Mapping(root)
             if yaml_value(root, "servers").is_some()
                 && yaml_value(root, "outbounds").is_none()
+                && yaml_value(root, "endpoints").is_none()
                 && yaml_value(root, "proxies").is_none() =>
         {
             json::emit_json_subscription(value, subscription_id, emit)
@@ -751,12 +878,12 @@ fn parse_auto_subscription(
     text: &str,
     subscription_id: Option<uuid::Uuid>,
     mut emit: impl FnMut(IndexedOutcome),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SubscriptionFormat> {
     if text.trim().is_empty() {
         anyhow::bail!("empty subscription body");
     }
-    if parse_structured_subscription(text, subscription_id, &mut emit)? {
-        return Ok(());
+    if let Some(format) = parse_structured_subscription(text, subscription_id, &mut emit)? {
+        return Ok(format);
     }
     let has_uri = text.lines().map(str::trim).any(|line| {
         line.split_once("://").is_some_and(|(scheme, _)| {
@@ -767,9 +894,10 @@ fn parse_auto_subscription(
         })
     });
     if has_uri {
-        parse_uri_subscription(text, subscription_id, emit)
+        parse_uri_subscription(text, subscription_id, emit).map(|()| SubscriptionFormat::Uri)
     } else {
         records::parse_record_subscription(text, subscription_id, emit)
+            .map(|()| SubscriptionFormat::Records)
     }
 }
 
@@ -777,7 +905,7 @@ fn parse_structured_subscription(
     text: &str,
     subscription_id: Option<uuid::Uuid>,
     emit: &mut impl FnMut(IndexedOutcome),
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<SubscriptionFormat>> {
     let Ok(value) = parse_structured_value(text) else {
         let first = text
             .lines()
@@ -797,26 +925,25 @@ fn parse_structured_subscription(
             });
         if first.starts_with('{')
             || (first.starts_with('[') && !ini_header)
-            || ["proxies:", "outbounds:", "servers:"]
+            || ["proxies:", "outbounds:", "endpoints:", "servers:"]
                 .iter()
                 .any(|key| first.starts_with(key))
         {
             anyhow::bail!("malformed structured subscription");
         }
-        return Ok(false);
+        return Ok(None);
     };
     if let serde_yaml::Value::Mapping(root) = &value
         && let Some(proxies) = yaml_value(root, "proxies").and_then(serde_yaml::Value::as_sequence)
     {
         emit_clash_proxies(proxies, subscription_id, &mut *emit);
-        return Ok(true);
+        return Ok(Some(SubscriptionFormat::Clash));
     }
     match value {
         serde_yaml::Value::Mapping(_) | serde_yaml::Value::Sequence(_) => {
-            json::emit_json_subscription(value, subscription_id, &mut *emit)?;
-            Ok(true)
+            json::emit_json_subscription(value, subscription_id, &mut *emit).map(Some)
         }
-        _ => Ok(false),
+        _ => Ok(None),
     }
 }
 fn parse_uri_subscription(
@@ -880,8 +1007,7 @@ fn parse_uri_subscription(
     Ok(())
 }
 
-fn decode_base64_flexible(input: &str) -> anyhow::Result<Vec<u8>> {
-    use base64::Engine;
+fn decode_subscription_body(input: &str) -> Option<Vec<u8>> {
     use std::borrow::Cow;
 
     let input = input.trim();
@@ -890,7 +1016,7 @@ fn decode_base64_flexible(input: &str) -> anyhow::Result<Vec<u8>> {
             && !byte.is_ascii_whitespace()
             && !matches!(byte, b'+' | b'/' | b'-' | b'_' | b'=')
     }) {
-        anyhow::bail!("invalid base64 subscription body");
+        return None;
     }
     let compact: Cow<'_, str> = if input.bytes().any(|byte| byte.is_ascii_whitespace()) {
         Cow::Owned(
@@ -902,17 +1028,7 @@ fn decode_base64_flexible(input: &str) -> anyhow::Result<Vec<u8>> {
     } else {
         Cow::Borrowed(input)
     };
-    for engine in [
-        &base64::engine::general_purpose::STANDARD,
-        &base64::engine::general_purpose::STANDARD_NO_PAD,
-        &base64::engine::general_purpose::URL_SAFE,
-        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-    ] {
-        if let Ok(data) = engine.decode(compact.as_bytes()) {
-            return Ok(data);
-        }
-    }
-    anyhow::bail!("invalid base64 subscription body")
+    base64_decode_flexible(&compact)
 }
 
 fn yaml_value<'a>(mapping: &'a serde_yaml::Mapping, key: &str) -> Option<&'a serde_yaml::Value> {
@@ -950,7 +1066,7 @@ fn emit_clash_proxies(
             Some(mapping) => IndexedOutcome::parsed(
                 ordinal,
                 "proxies",
-                clash::parse_clash_proxy(mapping, subscription_id, Some("h3")),
+                clash::parse_clash_proxy(mapping, subscription_id),
             ),
         };
         emit(outcome);

@@ -1,8 +1,8 @@
 use super::*;
 
-pub(super) async fn wait_for_close(close: Option<&CloseCompletion>) {
+pub(super) async fn wait_for_close(close: Option<&Arc<CloseSignal>>) {
     match close {
-        Some(close) => close.0.cancelled().await,
+        Some(close) => close.cancelled().await,
         None => std::future::pending().await,
     }
 }
@@ -25,7 +25,6 @@ pub(super) async fn write_sniff_prefix(
 }
 
 /// How an observed TCP connection ended.
-#[cfg(feature = "native-api")]
 #[derive(Clone, Copy)]
 pub(super) enum TcpTerminal {
     DnsInterceptCompleted,
@@ -39,7 +38,6 @@ pub(super) enum TcpTerminal {
     ConnectionFailed,
 }
 
-#[cfg(feature = "native-api")]
 impl TcpTerminal {
     pub(super) fn outcome(self) -> (crate::observe::vocab::ConnectionState, &'static str) {
         use crate::observe::vocab::ConnectionState::{Blocked, Closed, Failed};

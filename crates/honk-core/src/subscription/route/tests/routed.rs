@@ -1,6 +1,5 @@
 use super::super::failure_code;
 use super::*;
-#[cfg(feature = "native-api")]
 use crate::subscription::{SubscriptionStore, SubscriptionSupervisor};
 
 #[tokio::test]
@@ -89,15 +88,19 @@ async fn a_fetch_through_a_chain_crosses_every_hop() {
             ..Default::default()
         };
         let routing = SharedOutbounds {
-            router: Arc::new(RwLock::new(Router::new(&[], "direct").unwrap())),
-            group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
-                &config.groups,
-                &config.nodes,
-            )))),
-            runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(
-                honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap(),
-            ))),
-            config: Arc::new(RwLock::new(Arc::new(config))),
+            published: {
+                let router = Arc::new(Router::new(&[], "direct").unwrap());
+                let groups = Arc::new(GroupManager::new(&config.groups, &config.nodes));
+                let runtime = Arc::new(
+                    honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap(),
+                );
+                crate::control::PublishedGenerationHandle::fixture(
+                    Arc::new(config),
+                    router,
+                    groups,
+                    runtime,
+                )
+            },
             proxy_registry: Arc::new(ProxyRegistry::default_resolver().unwrap()),
         };
         let fetched = manager(routing)
@@ -132,13 +135,13 @@ async fn accept_prefix_request(listener: &TcpListener, exit: SocketAddr) -> toki
 
 #[tokio::test]
 async fn dns_and_downloads_share_current_prefix_failures_without_double_charging_retries() {
-    use crate::dns::forwarder::{DnsUpstreamPool, build_dns_query};
-    use crate::dns::routing::DnsRouter;
+    use crate::dns::fixtures::TestExchange;
     use crate::dns::upstream_pool::UpstreamPool;
     use crate::test_support::{socks5_chain, socks5_relay};
-    use honk_config::dns::{DnsRouting, DnsUpstream};
+    use honk_config::dns::DnsUpstream;
     use honk_config::group::GroupPolicy;
     use honk_config::types::DnsProtocol;
+    use honk_dns::wire::build_dns_query;
     use honk_outbound::alive::AliveDialerSet;
     use honk_outbound::runtime::OutboundRuntimeRegistry;
 
@@ -177,10 +180,17 @@ async fn dns_and_downloads_share_current_prefix_failures_without_double_charging
         let registry = Arc::new(ProxyRegistry::default_resolver().unwrap());
         let generation = Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap());
         let routing = SharedOutbounds {
-            router: Arc::new(RwLock::new(Router::new(&[], "direct").unwrap())),
-            group_manager: Arc::new(parking_lot::RwLock::new(publish())),
-            runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::clone(&generation))),
-            config: Arc::new(RwLock::new(Arc::clone(&config))),
+            published: {
+                let router = Arc::new(Router::new(&[], "direct").unwrap());
+                let groups = publish();
+                let runtime = Arc::clone(&generation);
+                crate::control::PublishedGenerationHandle::fixture(
+                    Arc::clone(&config),
+                    router,
+                    groups,
+                    runtime,
+                )
+            },
             proxy_registry: Arc::clone(&registry),
         };
         let client = manager(routing.clone());
@@ -197,7 +207,9 @@ async fn dns_and_downloads_share_current_prefix_failures_without_double_charging
                 drop(fetch);
                 assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
             } else {
-                *routing.group_manager.write() = publish();
+                routing
+                    .published
+                    .update_for_test(|g| g.group_manager = publish());
                 peer.write_all(&REFUSED).await.unwrap();
                 assert!(
                     fetch
@@ -218,13 +230,12 @@ async fn dns_and_downloads_share_current_prefix_failures_without_double_charging
                 tls_server_name: None,
                 outbound: Some("control".into()),
             }],
-            Arc::new(DnsRouter::new(&DnsRouting::default()).unwrap()),
             Some(registry),
             config.nodes.clone(),
             config.groups.clone(),
         )
         .unwrap()
-        .with_group_manager_snapshot(routing.group_manager.read().clone());
+        .with_group_manager_snapshot(routing.published.load().group_manager.clone().clone());
         dns.set_runtime_generation(generation).unwrap();
         let query = build_dns_query("control.example", 1);
         let (answer, ()) = tokio::join!(dns.query("dns", &query), async {
@@ -306,16 +317,19 @@ fn scored_routing() -> (SharedOutbounds, Arc<AtomicUsize>, [Node; 2]) {
         }),
     ));
     let routing = SharedOutbounds {
-        router: Arc::new(RwLock::new(Router::new(&[], "direct").unwrap())),
-        group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
-            &config.groups,
-            &config.nodes,
-        )))),
-        config: Arc::new(RwLock::new(Arc::new(config))),
+        published: {
+            let router = Arc::new(Router::new(&[], "direct").unwrap());
+            let groups = Arc::new(GroupManager::new(&config.groups, &config.nodes));
+            let runtime =
+                Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap());
+            crate::control::PublishedGenerationHandle::fixture(
+                Arc::new(config),
+                router,
+                groups,
+                runtime,
+            )
+        },
         proxy_registry: Arc::new(proxy_registry),
-        runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(
-            honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap(),
-        ))),
     };
     (routing, dials, nodes)
 }
@@ -361,8 +375,9 @@ async fn a_score_group_fetch_is_admitted_and_rotates_the_next_selection() {
     );
     let starts = || {
         routing
+            .published
+            .load()
             .group_manager
-            .read()
             .score_state()
             .root_business_starts()
     };
@@ -397,8 +412,9 @@ async fn a_redirect_chain_is_one_score_business() {
     assert_eq!(dials.load(Ordering::SeqCst), 2);
     assert_eq!(
         routing
+            .published
+            .load()
             .group_manager
-            .read()
             .score_state()
             .root_business_starts(),
         1
@@ -501,7 +517,6 @@ async fn a_route_with_no_usable_node_fails_specifically_and_never_goes_direct() 
 /// Routing starts after the first fetch grace period, so a routed
 /// subscription restores its cache there and fetches once routing is handed
 /// over. A failure then is recorded for the provider and the cache stays.
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn cached_content_keeps_working_while_the_route_cannot_carry_the_fetch() {
     let (address, requests) = server().await;
@@ -536,7 +551,7 @@ async fn cached_content_keeps_working_while_the_route_cannot_carry_the_fetch() {
     let handle = supervisor.handle();
     let load = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let load = handle.observation(&sub);
+            let load = crate::subscription::supervisor::ProviderLoad::from((handle.as_ref(), &sub));
             if load.error.is_some() {
                 return load;
             }

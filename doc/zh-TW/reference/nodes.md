@@ -38,8 +38,8 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `tls_alpn` | string[] | `[]` | AnyTLS 與 TCP 傳輸的 Trojan/VMess/VLESS 使用的裸 TCP TLS ALPN 名稱。見 [`tls_alpn`](#tls_alpn)。 |
 | `skip_cert_verify` | bool | `false` | 由 `allowInsecure`、`allow_insecure` 和 `insecure` 宣告得出的憑證驗證旁路。見 [`skip_cert_verify`](#skip_cert_verify)。 |
 | `ech_enabled` | bool | `false` | 存在靜態 ECH 設定，或 `ech=1`/`true`。 |
-| `ech_config` | string? | `null` | 來自 `ech_config`、`echconfig` 或 `ech=<base64>` 的 Base64 編碼 RFC 9849 `ECHConfigList`（解碼後最多 65,537 位元組）。 |
-| `ech_config_path` | string? | `null` | 結構化 loader 中指向 Base64 編碼 RFC 9849 `ECHConfigList` 的路徑；不是分享連結查詢參數。 |
+| `ech_config` | string? | `null` | 來自 `ech_config` 或 `echconfig` 的 Base64 ECHConfigList。 |
+| `ech_config_path` | string? | `null` | 結構化 loader 中指向 base64 ECHConfigList 的路徑；不是分享連結查詢參數。 |
 | `reality_public_key` | string? | `null` | 來自 `pbk` 的 REALITY X25519 public key。 |
 | `reality_short_id` | string? | `null` | 來自 `sid` 的 REALITY short ID。 |
 | `reality_spider_x` | string? | `null` | 儲存的 `spx`；REALITY 連結預設設為 `/`。 |
@@ -54,8 +54,8 @@ Node 模型包含下列欄位。分享連結會從協定方案、userinfo、位�
 | `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | Hysteria2 brutal 傳送端與接收端頻寬提示。 |
 | `hy2_port_hopping` / `hy2_hop_interval` | string? / u64? | `null` | Hysteria2 `mport` 埠清單與 `mhop` 跳躍秒數。見 [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval)。 |
 | `hy2_init_stream_recv_window` / `hy2_init_conn_recv_window` | u64? | `null` | Hysteria2 QUIC 接收視窗。見 [`hy2_init_stream_recv_window` / `hy2_init_conn_recv_window`](#hy2_init_stream_recv_window--hy2_init_conn_recv_window)。 |
-| `hy2_disable_mtu_discovery` | bool? | `null` | Hysteria2 專用的 `quic_disable_mtu_discovery` 相容別名。兩個布林值衝突時，honk 會拒絕該節點。值為 `true` 時輸出兩個鍵。值為 `false` 時，JSON 和 YAML 只輸出值為 `null` 的舊鍵，TOML 省略兩個鍵。 |
-| `quic_disable_mtu_discovery` | bool | `false`（輸出時省略） | 停用 Hysteria2、TUIC 和 Juicity 的 QUIC 路徑 MTU 探索。 |
+| `hy2_disable_mtu_discovery` | bool? | `null` | Hysteria2 相容別名，對應 `quic_disable_mtu_discovery`。 |
+| `quic_disable_mtu_discovery` | bool | `false` | 停止 Hysteria2、TUIC 和 Juicity 的路徑 MTU 探測。 |
 | `quic_mtu` | u16? | `null` | 來自 `mtu` 的 QUIC UDP 酬載大小。見 [`quic_mtu`](#quic_mtu)。 |
 | `tls_pin_sha256` | string? | `null` | 來自 `pinSHA256` 或 `pin_sha256` 的葉憑證 SHA-256 pin。見 [`tls_pin_sha256`](#tls_pin_sha256)。 |
 | `tuic_uuid` / `tuic_password` | string? | `null` | TUIC 憑據；扁平欄位須與 `username` / `password` 一致。 |
@@ -144,15 +144,19 @@ conn 視窗同時是每連線記憶體預算，因此慢消費者最多緩衝約
 
 ### `quic_mtu`
 
-用 `mtu` 設定 QUIC UDP 酬載大小。取 1200 到 65527 之間的整數。通告的接收大小預設為 `1252`，範圍相同。
+省略 `mtu` 時，直連 QUIC socket 的傳送初值為 1252 位元組，接收通告上限為 65527 位元組（使用 Hysteria2 Salamander 混淆時為 65519）。明確設定 `mtu`（1200–65527）會同時限制傳送初值與接收通告；Salamander 為 8 位元組的鹽值保留空間，兩者均不超過 65519。路徑 MTU 探索可能限制實際傳送大小。透過資料包載體時，收送均取設定預算（省略時為 1252）與載體上限的較小值，再扣除過濾器額外用量；無法容納 1200 位元組 QUIC Initial 的載體會遭拒。
 
-預設傳送 MTU 從 1200 位元組開始，可透過路徑 MTU 探索增大。明確設定 `mtu` 會同時指定初始 UDP 酬載大小與探索上限。將 `quic_disable_mtu_discovery` 設為 `true` 後，用戶端會停止傳送路徑 MTU 探測封包。
+`quic_disable_mtu_discovery` 只控制探測，不改變接收上限或 GSO 啟用條件。
+Hysteria2 的新舊扁平欄位必須一致。為真時輸出兩個欄位；為假時省略新欄位，舊欄位在 JSON/YAML 中保留 `null`，在 TOML 中省略。
+TUIC 和 Juicity 忽略舊欄位並警告。其他協定捨棄兩個欄位，即使明確設為 `false` 也會警告。
 
-大於 1252 時在常規 socket 上啟用 GSO；在 Linux 上也對 Hysteria2 混淆和跳埠 socket 啟用 GSO（受最多 16 個 segment 和 65,507 位元組 UDP 批次上限雙重限制，不支援時自動回退為單封包傳送）。`HONK_QUIC_GSO=0` 強制關閉 GSO。
+分享連結依序尋找 `disablePathMTUDiscovery`、`disable_mtu_discovery`、`disable-mtu-discovery`。
+採用首個存在的鍵，同名鍵採用最後一次。只有 `1` 或不分大小寫的 `true` 關閉探測，不移除空格。
+僅在關閉探測時匯出 `disablePathMTUDiscovery=1`。切換此選項不改變節點 ID，但會重建執行階段。
+
+大於 1252 時在常規 socket 上啟用 GSO，但不包括 Hysteria2 混淆和跳埠 socket。`HONK_QUIC_GSO=0` 強制關閉 GSO。GSO 回報 `EMSGSIZE` 後，該連線改以不分段方式傳送。
 
 分享連結裡格式錯誤或超出範圍的 `mtu` 會被忽略，不會使連結被拒絕。
-
-Hysteria2、TUIC 和 Juicity 分享連結依序檢查 `disablePathMTUDiscovery`、`disable_mtu_discovery` 和 `disable-mtu-discovery`。優先採用第一個存在的參數名稱，同名參數取最後一次出現的值。值為 `1` 或 `true` 時停用探索，`true` 不區分 ASCII 大小寫。其他值均視為 `false` 並接受連結，包括空字串及前後帶有空白的 `true`。
 
 ```dae
 node {
@@ -186,18 +190,16 @@ VMess 和 VLESS 從 `password` 讀取使用者 UUID；`id` 是節點身分，不
 
 VLESS 扁平輸入已刪除 `vless_mode`，改用 `network` 表示 packet permission、`packet_encoding` 表示回退、`multiplex` 表示 carrier 選擇。只要原始輸入中出現該欄位，節點就會被拒絕，包括值為 `null` 或任一舊版已知拼寫。唯一保留的 `vless_mode: "legacy"` 是非 VLESS 扁平格式序列化時使用的相容佔位欄位。它不設定 VLESS，非 VLESS 行為與身分保持不變。
 
-honk 會在移除不相容欄位前比對以下扁平欄位別名。
+扁平憑據別名在移除不相容欄位前比較：
 
 | 協定 | 必須一致的別名 |
 | --- | --- |
-| Hysteria2 | `hy2_auth` / `password`，`hy2_disable_mtu_discovery` / `quic_disable_mtu_discovery` |
+| Hysteria2 | `hy2_auth` / `password` |
 | TUIC | `tuic_uuid` / `username`；`tuic_password` / `password` |
 | Juicity | `juicity_uuid` / `username`；`juicity_password` / `password` |
 | AnyTLS | `password` / `anytls_password` |
 
 缺失或 null 表示未提供。已提供的字串須逐位元組一致，空字串和首尾空格也參與比較。空憑據仍須滿足對應協定的要求。扁平憑據欄位仍須使用字串；數字轉換僅適用於訂閱匯入。
-
-TUIC 和 Juicity 會移除 `hy2_disable_mtu_discovery`。非 QUIC 協定會移除兩個 MTU 探索欄位。即使欄位值為 `false`，`incompatible-node-fields` 警告也會列出移除的布林欄位。
 
 新增 `tls_alpn` 欄位不沿用舊欄位剝離規則；見 [`tls_alpn`](#tls_alpn)。
 
@@ -405,7 +407,7 @@ Shadowsocks UDP（傳統 AEAD 與 2022）為每個用戶端源的所有目的地
 
 `type`、`network` 與相容的 `obfs` 傳輸選擇宣告必須一致，重複的選擇參數也須一致。`h2`、`kcp` 等不支援的名稱在解析時被拒絕。`sni` 獨立生效。除 XHTTP 外，分享連結的 `alpn` 仍只為相容而接受，不會儲存。
 
-XHTTP 以外，重複的查詢 key 取最後一個值，`serviceName` 和 `pinSHA256` 分別優先於 `service_name` 和 `pin_sha256`；ECH 查詢依 `ech_config` > `echconfig` > `ech` 生效，並拒絕與 `ech=0`/`false` 的衝突（見 [TLS 指紋與 ECH](#tls-指紋與-ech)）。TLS、SNI、憑證驗證與 VMess 加密方式的宣告仍須一致。編碼位址形式的 VMess 拒絕值不同的重複 key。XHTTP 要求重複的 `host`、`path`、`mode`、`alpn` 和 `extra` 一致。
+XHTTP 以外，重複的查詢 key 取最後一個值，`serviceName`、`pinSHA256` 和 `ech_config` 分別優先於 `service_name`、`pin_sha256` 和 `echconfig`。TLS、SNI、憑證驗證與 VMess 加密方式的宣告仍須一致。編碼位址形式的 VMess 拒絕值不同的重複 key。XHTTP 要求重複的 `host`、`path`、`mode`、`alpn` 和 `extra` 一致。
 
 WebSocket 路徑和 gRPC 服務名稱裡無法直接放進 URI 的字元會做百分號編碼，例如空格和非 ASCII 文字。已有的 `%XX` 轉義和查詢分隔符保持不變；查詢值裡的空格和非 ASCII 文字也會編碼，例如 `?tag=a b` 變成 `?tag=a%20b`。XHTTP 沿用下文的轉義規則。
 
@@ -429,6 +431,8 @@ v2rayN JSON 形式要求 `add`、UUID 格式的 `id`，以及 1 到 65535 之間
 用 Base64 編碼整個物件，接在 `vmess://` 之後。Base64 後再接 `?query` 或 `#fragment` 會使連結無效；節點名稱用 `ps` 或 dae 標籤指定。
 
 VMess JSON 的 `net` 與 Shadowrocket 的傳輸參數只選擇串流傳輸方式。v2rayN JSON 可用 honk 擴充欄位 `"udp_over_tcp": true` 啟用 UoT。省略或設為 `false` 時停用，其他型別（含 `null`）會使連結遭拒。Shadowrocket 的編碼位址連結用 `packetEncoding=uot-v2` 啟用 UoT，`packetEncoding=none` 維持停用。即使已啟用 UoT，`udp=0` 仍會停用 UDP。單獨設定 `udp=1` 或 Clash 的 `udp: true` 都不會啟用 UoT。
+
+啟用 UoT 的 VMess 匯出帶 `packetEncoding=uot-v2` 的編碼 authority，即使 `udp=0` 也保留該項。重複的 `udp` 可使用等值寫法（`1`/`true`、`0`/`false`）。無法完整表示時匯出失敗，不退回 JSON。VMess 不能承載啟用連接埠跳躍的 Hysteria2 跳點。
 
 既有的有效空傳輸欄位保留原始寫法。非 XHTTP 傳輸會忽略無關的匯出欄位 `mode`、`extra`。傳輸宣告明確衝突時仍會拒絕節點。
 
@@ -592,7 +596,7 @@ Clash 匯入會比較 `servername`、`server-name` 和 `sni`；記錄格式還�
 | `mport` / `mhop` | `hy2_port_hopping` / `hy2_hop_interval`；見 [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval)。 |
 | `pinSHA256` | `tls_pin_sha256`，替代 PKI/主機名稱驗證 |
 | `initStreamReceiveWindow` / `initConnReceiveWindow` | QUIC 接收視窗覆蓋值，單位為位元組 |
-| `disablePathMTUDiscovery`（及別名） | 設定 `quic_disable_mtu_discovery`；見 [`quic_mtu`](#quic_mtu)。 |
+| `disablePathMTUDiscovery` | 值為 `1`/`true` 時關閉 QUIC 路徑 MTU 探索 |
 | `mtu` | 共用 QUIC UDP-payload 上限；只接受 1200–65527 |
 | `sni` / `peer`、insecure 別名、ECH 參數 | 共用 TLS 行為；非空的明確 SNI 別名必須一致 |
 
@@ -609,14 +613,13 @@ node {
 | 協定 | 連結輸入 | 節點欄位 / 行為 |
 | --- | --- | --- |
 | TUIC | `uuid:password` userinfo | 通用 `username` / `password`；供 `tuic_uuid` / `tuic_password` 的 handler 回退使用 |
-| TUIC | `congestion_control` | `cubic`、`new_reno` 或 `bbr`；`bbr` 即 quinn 原有的 BBR 或 BBRv3，由 `HONK_QUIC_BBR` 選擇。省略時為 `cubic`；未知值產生 warning 並回退到 cubic |
+| TUIC | `congestion_control` | `cubic`、`new_reno` 或 `bbr`；`bbr` 使用帶有 BBRv3 參數的 quiche `Bbr2Gcongestion`。省略時為 `cubic`；未知值產生 warning 並回退到 cubic |
 | TUIC | `alpn` | 逗號分隔的 ALPN 覆蓋值；分享連結預設 `tuic`；原始 Clash/Mihomo 匯入使用下述來源預設值 |
 | TUIC | `initStreamReceiveWindow` / `initConnReceiveWindow` | 接收視窗覆蓋值 |
 | Juicity | `uuid:password` userinfo | 通用 `username` / `password`；供 `juicity_uuid` / `juicity_password` 的 handler 回退使用 |
 | Juicity | 協定預設值 | ALPN `h3`、BBR，以及 8 MiB / 8 MiB 的初始接收視窗（共享自適應流控可使其增長） |
 | Juicity | UDP | 每個用戶端源一條 QUIC bi 流承載所有目的地；回覆傳回真實的遠端 peer，取決於伺服器端自身的 UDP socket 與出口策略 |
-| 兩者 | `mtu`、`sni`、insecure 別名、pin、ECH | 共用 QUIC/TLS 參數 |
-| 兩者 | `disablePathMTUDiscovery`（及別名） | 設定 `quic_disable_mtu_discovery`；見 [`quic_mtu`](#quic_mtu)。 |
+| 兩者 | `mtu`、`disablePathMTUDiscovery`、`sni`、insecure 別名、pin、ECH | 共用 QUIC/TLS 參數 |
 
 ```dae
 node {
@@ -625,7 +628,7 @@ node {
 }
 ```
 
-`HONK_QUIC_BBR` 選擇 `congestion_control=bbr` 使用的 BBR 版本，見[環境變數](cli.md#環境變數)。
+`HONK_QUIC_BBR=v1` 會記錄警告，仍使用 `Bbr2Gcongestion`；見[環境變數](cli.md#環境變數)。
 
 原始 Clash/Mihomo `proxies` 條目中的 TUIC `alpn` 缺失或為 null 時，會補為 `h3`。明確非空清單保留順序；明確空清單或空白字串繼續使用 honk 既有的 `tuic` 回退，並不表示不傳送 ALPN。該來源預設值不適用於原生分享連結、扁平節點、sing-box `outbounds` 或文字記錄格式。
 
@@ -817,23 +820,21 @@ REALITY 不使用 CA 驗證或 `skip_cert_verify`。目標 TLS 記錄的緩衝�
 
 | 輸入 | 行為 |
 | --- | --- |
-| `ech_config=<base64>` / `echconfig=<base64>` | 靜態 RFC 9849 `ECHConfigList`；隱含 `ech_enabled` 且優先於 `ech`。空值以及與 `ech=0`/`false` 的衝突會被拒絕。 |
-| `ech_config_path` | 結構化 loader 檔案路徑，指向 Base64 編碼的 RFC 9849 `ECHConfigList`；兩者同時存在時 `ech_config` 優先。 |
-| `ech=1` / `ech=true` | 沒有靜態設定時開啟 DNS HTTPS-RR 探索。 |
-| `ech=0` / `ech=false` / `ech=` | 停用 ECH。 |
-| `ech=<base64>` | 靜態 RFC 9849 `ECHConfigList`；隱含 `ech_enabled`。`ech=https://...`、`ech=name+https://...` 等不支援的形式會拒絕該條目。 |
+| `ech_config=<base64>` / `echconfig=<base64>` | 靜態 ECHConfigList；隱含 `ech_enabled` 且優先 |
+| `ech_config_path` | 結構化 loader 檔案路徑；兩者同時存在時 `ech_config` 優先 |
+| `ech=1` / `ech=true` | 沒有靜態設定時開啟 DNS HTTPS-RR 發現 |
 
-**破壞性變更：** 分享連結中無法識別的 `ech=...` 值（例如 `ech=https://...` 或 `ech=name+https://...` 這類解析器 URL 形式）現在會 fail-closed 拒絕該條目，不再像先前那樣靜默視為停用。
+`ech_config` 和 `ech_config_path` 檔案的內容是 Base64 文字，標準或 URL-safe 均可，填充可選；檔案不能是二進位 ECHConfigList。讀取或解碼失敗會使節點被拒絕，不會回退到發現。
 
-分享連結的 ECH 查詢參數（`ech_config`、`echconfig`、`ech`）在原始查詢值中保留字面 `+`（`%2B` 等價於 `+`；`%20` 維持為空格）。優先順序為 `ech_config` > `echconfig` > `ech`，同名鍵重複出現時取最後一個值。靜態設定值會先去除首尾 ASCII 空白再儲存，並在 `Node` admission 階段完成單次 Base64 與 RFC 9849 線格式驗證。
+清單必須通過結構驗證，Base64 最多 87,384 個字元，解碼後最多 65,537 位元組。只忽略首尾 ASCII 空白，不可混用兩種字母表。
 
-`ech_config`、`echconfig` 和 `ech_config_path` 檔案儲存 Base64 編碼的 RFC 9849 `ECHConfigList` 文字（標準或 URL-safe 均可，填充可選，解碼後最多 65,537 位元組；不能是原始二進位資料）。Base64 與 RFC 9849 結構化線格式均依 fail-closed 驗證：內聯 `ech_config` 在 `Node` admission 階段驗證，`ech_config_path` 在檔案載入或預檢階段驗證。讀取、解碼或語法錯誤都會拒絕該條目，不會回退到探索或明文 SNI。
+- `ech_config` 優先於 `echconfig`，再到 `ech`。明確指定空清單或與 `ech=0`、`ech=false` 並用會遭拒。
+- `ech=<base64>` 也能指定靜態清單。空 `ech`、`0` 和 `false` 關閉探索，不支援解析器 URL。
+- 這三個參數值中的 `+` 與 `%2B` 都表示加號，`%20` 表示空格。其他參數值仍按表單解碼。
 
-明文節點（非 QUIC、非 AnyTLS 且非 REALITY 的 `tls: false` 節點）帶有活躍 ECH 欄位時會被拒絕。REALITY 使用自己的交握流程並忽略一般 TLS pin 與 ECH（包括預檢與離線驗證階段未使用的 `ech_config_path`），僅在 `utls` 模式下傳送 Chrome ECH GREASE。
-
-靜態設定會提供真實 ECH；伺服器端拒絕 ECH 時，交握 fail-closed。探索走 bootstrap resolver，未設定時使用系統第一個 nameserver，依網域名稱快取結果，並保持盡力而為且 fail-open：格式錯誤的 DNS HTTPS RR `ech` 酬載會被忽略並負快取 5 分鐘，既不快取為有效值，也不會導致交握失敗。在 Chrome（`utls`）模式下，只要沒有選中受支援的真實 ECH 參數，ECH GREASE 就會保持啟用，包括探索未傳回結果或有效 `ECHConfigList` 不含受支援參數的情況。
-
-QUIC 與 AnyTLS 節點即使 `tls` 為 `false`，也與一般非 REALITY TCP TLS 共用相同的 `Node::uses_tls()` 預檢與離線依賴驗證（原生離線驗證僅在符合 `node.uses_tls()` 且未設定內聯 `ech_config` 時授權已生效節點上的 `ech_config_path`）；QUIC 協定還與 TCP TLS 共用 `uses_ech_discovery()` 判定與 `tls_server_name()`。
+明文串流不能啟用 ECH。QUIC 與 AnyTLS 即使扁平欄位 `tls` 為假也使用 TLS。REALITY 忽略外部 ECH 檔案，但仍驗證內嵌內容。
+真正的 ECH 遭拒後交握失敗，不降級重試。無法選出支援的設定時，`utls` 傳送 ECH GREASE。
+探索使用引導解析器或系統第一部名稱伺服器，IP 位址略過探索。格式錯誤的回覆視為查無記錄並快取五分鐘，通訊端保護遭拒仍會中止撥號。
 
 ## 鏈式節點
 
@@ -872,28 +873,29 @@ honk 像連線到其他節點一樣連線到入口的伺服器。之後每一跳
 
 跳只能是節點。訂閱重新整理後，若依參照名稱找不到節點或出現多個同名節點，重新整理會遭拒。
 
-| TCP 位置 | 支援的節點 |
+| 鏈位置 | 支援的節點 |
 | --- | --- |
 | 入口 | 任意代理節點，依原方式撥號 |
 | 之後各跳，包括出口 | SOCKS5；Shadowsocks；不使用 XHTTP 的 Trojan 與 VMess；不使用 Vision、Encryption、XHTTP 或 TCP 多路複用（`mux=h2mux` 或 Mux.Cool）的 VLESS |
+| 經資料報的後續跳點 | Hysteria2、TUIC 或 Juicity；前綴須能轉送 UDP，Hy2 跳埠還須支援多目的地收發 |
 
-在 TCP 鏈中，Hysteria2、TUIC、Juicity 與 AnyTLS 只能作為入口。VMess 與 VLESS 各跳須啟用 `rprx` 才能撥號。入口之後，一般 TLS 拒絕需要本機 DNS 查詢的 ECH 自動探索。靜態 ECH 設定以及有效 TLS 伺服器名稱為 IP 字面值的情況都無須進行該查詢，REALITY 則採用自己的交握路徑。各跳仍須符合上表的協定條件。
+AnyTLS 和 WireGuard 只能作為入口。VMess 與 VLESS 各跳須啟用 `rprx`。後續跳點拒絕依網域名稱探索 ECH；靜態 ECH、IP 字面值 TLS 伺服器名稱和 REALITY 不需要該查詢。
 
 鏈式節點沒有自己的伺服器位址、連接埠、憑據或分享連結。dae 宣告和扁平 JSON、YAML、TOML 的 `hops` 清單都依入口到出口的順序參照 2–4 個節點名稱。設定組裝後，從協定 `chain` 和依序解析出的各實體節點 ID 衍生鏈 ID。只更改鏈名，或只更改某一跳的名稱並同步更新參照，都會保留鏈 ID。替換任一跳且使該跳的實體節點 ID 改變（例如更新位址、憑據或協定），或改變各跳 ID 的順序、數量，都會產生新的鏈 ID。兩條鏈的各跳 ID 及順序相同時，設定會以 `duplicate-node-id` 遭拒。
 
 限制：
 
-- 多跳 UDP 的每個實體跳點都必須符合上文對 **TCP 後續跳點**的要求，入口也適用。一般 TLS 依網域名稱探索 ECH 設定也受相同限制。僅支援 TCP 的鏈只要每個實體跳點都符合這些要求，就可以作為[群組出口路由](./groups.md#經出口的-udp)的前綴。
-- 出口還必須能封裝 UDP。可用出口包括允許 UDP 的 Trojan、啟用 UoT v2 且允許 UDP 的 VMess，以及允許 UDP、關閉多工且編碼為 `auto` 或 `native` 的 VLESS。VMess 出口須能經由隧道撥號，因此不能使用 XHTTP 或需要依主機名稱探索 ECH 設定的 TLS。
+- 純串流的多跳 UDP 保留對入口及後續跳點的原有限制。資料報跳點必須使用前一跳實際提供的 UDP 載體；固定目的地的載體不支援跳埠。
+- UDP 出口可用允許 UDP 的 Trojan、允許 UDP 的 VMess UoT v2、關閉多工且編碼為 `auto` 或 `native` 的 VLESS、Hysteria2、TUIC 或 Juicity。
 - VLESS 隧道出口即使設定為 `auto`，也會對所有獲准的連接埠使用原生 UDP。每條流各自開啟傳輸，只接受來自該流目的對端的回覆。
-- 設定鏈使用 Trojan 或符合條件的 VMess UoT v2 出口時，在同一條鏈的執行階段和同一回覆位址模式下，同一用戶端來源的多個目的地可以共用一個關聯和接收器。由群組出口組成的多跳路由會為每條流各自開啟傳輸。折疊成單一節點的路由會使用該節點的一般 UDP 傳輸。
-- 鏈本身沒有連線池，也不預熱。每次撥號都會經入口開啟新的邏輯串流，入口仍可依自身協定重用現有實體工作階段。後續各跳（包括出口）會重新交握。
-- 入口伺服器依一般節點的規則解析。後續跳的伺服器網域名稱隨連線請求交給前一跳的伺服器解析，honk 不會在本機查詢這些位址。
+- 設定鏈使用 Trojan 或 VMess UoT v2 出口時，在同一條鏈的執行階段和同一回覆位址模式下，同一用戶端來源的多個目的地可以共用一個關聯和接收器。由群組出口組成的多跳路由會為每條流各自開啟傳輸。折疊成單一節點的路由會使用該節點的一般 UDP 傳輸。
+- 鏈不預熱。後置 QUIC 連線僅在同一世代的相同有序前綴上重用。
+- 串流後續跳點的伺服器網域名稱由前一跳解析。後置 QUIC 經過應用層代理時，由該代理在遠端解析伺服器網域名稱，跳埠時亦然；經過 WireGuard 入口時，必須使用 IP 字面值或明確指定的固定位址。兩種路徑都不會退回本機 DNS 或直接連線。
 - dae 中既無節點篩選條件、也無子群組的群組預設納入全部代理節點，其中也包括鏈和各實體跳。出口無法直接連線時，用 `filter` 將它排除。
 - 訂閱重新整理前後只要有一份設定含鏈，明確指定且無節點篩選條件的成員清單只會重新繫結或移除成員，不會自動加入無關節點。前後均無鏈時，沒有篩選條件也沒有子群組的群組沿用原行為，也會納入新增的一般節點；這次重新整理不會讓該群組日後自動納入鏈。
 - TCP 撥號結果與一般 TCP 健康狀態歸屬於鏈自己的 ID。策略選定鏈時，Score 使用該鏈作為選定的葉節點。重新載入產生新鏈 ID 時，新鏈不會承接舊鏈的健康狀態。設定 HTTP 檢查目標時，TCP 探測會經過整條鏈。缺少 HTTP 檢查目標時，原始 TCP 探測不會為沒有伺服器端點的鏈記錄樣本，兩種位址族的 TCP 健康狀態都維持原狀。一般扁平節點即使 `address` 為空，仍依原有規則處理。仍能透過失效鏈成功連線的 TCP 流量或符合復原條件的 HTTP 探測，可以復原 TCP 健康狀態。另見[原生探測](./api.md#有界探測)與 [Clash 延遲測量](./api.md#延遲測量)。
 - 路由 UDP 健康狀態依繫結的實體跳點及有序前綴記錄。實際送達的 UDP 回覆可以確認路徑。故障歸屬和復原條件見[出口存活](./groups.md#出口存活)。
-- 鏈式流量的 transport quality 證據記在各跳自己的節點上，不記在鏈式節點上。因此鏈式流量可能給入口節點帶來壓力，而包含該鏈式節點的 Score 群組看不到它的傳輸壓力。
+- 鏈式流量可能對實體入口節點造成傳輸壓力。後置 QUIC 跳點的壓力只記在本世代通往該跳點的有序前綴上，不計入該跳點的獨立節點，也不彙總至整條鏈。
 - 原生 API 的節點介面只能用分享連結建立節點，也拒絕刪除鏈式節點；請在設定中管理鏈式節點。
 - Clash 連線的 `chains` 先列出各跳（出口在前），再列出鏈式節點及其所在的群組。
 

@@ -2,6 +2,14 @@
 
 `routing { ... }` 按顺序匹配流量，再把命中的流量交给指定的出站。
 
+## XDP Endpoint 网关
+
+D1 遵循配置的规则顺序。静态放行要求终态 Direct：普通 Direct 需要 Rule mode、目的端口非 53 且 direct finality 成立；可静态决定的 `direct(must)` 也可覆盖 53。不能越过更早命中的 block/proxy。遇到实际可达的 domain/geosite 条件时，静态求值停止；此后只有[来自可信入口的共享 DNS 投影](./global.md#xdp-endpoint-dns-投影)可授权纯 TCP SYN 或完整 UDP 数据报走内核路由，绝不授权目的端口 53。源 MAC、IP、端口、协议及 DSCP 可用；LAN pname 为 Missing，正向不匹配、否定匹配。未启用 Host 时 pname 规则通过 `pname_routing` 报告降级，本机发起的流留在内核。mode 在运行时读取。
+
+命中 DNS 事实后，Rule 模式的普通无 mark `direct` 在 `ip`、`domain`、`domain+`、`domain++` 下均可走内核路由。静态判定不变；DNS 事实不能放行目的端口 53。
+
+本机 DNS listener 需要接收流量时，可在域名规则前配置合适的静态规则，例如 `dip(10.10.10.1) && dport(53) -> direct(must)`；honk 不自动生成此规则。
+
 ## 完整示例
 
 ```dae
@@ -87,6 +95,8 @@ routing {
 `pname(...)` 把子串模式按 15 字节规范化，再匹配 `argv[0]` 里可执行文件的 basename。
 
 运行时没有 BTF 偏移，或没有 verifier 允许的内核 argv 访问方式时，cgroup hook 同步改用调用线程的 `comm`。只匹配 honk 所在主机上的进程，不匹配 LAN 客户端上的应用。
+
+TUN 中使用 `pname` 或其否定形式，要求同时配置 `host_facts: true` 与 `queues: 1`。进程事实来自确有该信息的已认证应用 socket Host 记录。plain 或单条记录缺失时只匹配否定谓词。plain 可以包含两种流量，即本机发起和转发流量。参见 [Linux TUN Endpoint](./global.md#linux-tun-endpoint)。
 
 ```dae
 routing {
@@ -174,11 +184,27 @@ honk 只嗅探数据路径交给控制面的流量；TC hook 留在 Linux 原生
 
 ## 策略路由 mark
 
-`direct(mark: 512)` 与 `direct(mark: 0x200)` 选择相同的直连 mark。无前缀数字按十进制解析，包括前导零；`0x`/`0X` 前缀表示十六进制。范围为 `0..=0x3fffffff`；`0xc0000000` 位属于数据路径，不供用户策略使用。二进制/八进制前缀、下划线、正负号、溢出、未知选项以及重复的 `mark`/`must` 选项均拒绝配置；与全局 mark 标量不同，格式错误的直连 mark 不会静默变为零。mark 只支持 `direct`，不支持代理目标和组目标。
+`direct(mark: 512)` 与 `direct(mark: 0x200)` 选择相同的直连 mark。
+无前缀数字按十进制解析（包括前导零），`0x`/`0X` 前缀表示十六进制。
+解析保留完整 `u32` 范围，并区分省略 mark（`Keep`）与显式 `mark: 0`（`Set(0)`）。
+实际 backend 仍拒绝不支持的动作：TC 保留 `0xc0000000`，packet Endpoint
+保持原有非零 mark 限制。二进制/八进制前缀、下划线、正负号、溢出、未知选项
+以及重复的 `mark`/`must` 选项均拒绝配置；格式错误的直连 mark 不会静默变为零。
+mark 只支持 `direct`，不支持代理/组目标。
 
-`direct(mark: 0x200, must)` 与 `direct(must, mark: 0x200)` 等价，直连选项列表内部允许空白。`fallback:` 及其别名 `default:` 接受相同形式。合并 include 后，最后出现的 fallback 会替换整个回退动作，普通 `direct` 不保留 mark 与 `must`。fallback 只在全部普通规则之后生效，即使源文件里有些规则声明在它后面。
+`direct(mark: 0x200, must)` 与 `direct(must, mark: 0x200)` 等价，
+直连选项列表内部允许空白。`fallback:` 及其别名 `default:` 接受相同形式。
+合并 include 后最后出现的 fallback 替换整个回退动作（普通 `direct` 会清除 mark 与 `must`），
+且只在全部普通规则之后生效，即使部分规则在该 fallback 后面声明。
 
-在 IPv4/IPv6 的 TCP 和 UDP 上，非零直连 mark 替换全局 socket mark 的策略有效位，**不与 `so_mark_from_dae` 或 `0x100` 按位 OR**。原生直连、NFQUEUE 批准的直连以及用户态直连 socket，会在低 30 位策略值之外额外保留 `CLASSIFIED_MARK`，这个位是 `0x40000000`。例如配置 `0x200` 时可观测到 `0x40000200`，Linux 策略路由规则必须用掩码排除保留位。`mark: 0` 表示未指定：用户态发起的直连 socket 使用全局 mark，原生直连不添加用户 mark。代理 carrier、bootstrap 和 DNS 控制器上游使用全局值，不继承被拦截流量规则的 mark。
+在既有 TC/NFQUEUE 和用户态直连套接字路径中，非零直连 mark 替换全局
+套接字 mark 的策略有效位，**不会与 `so_mark_from_dae` 或 `0x100` 按位 OR**。
+这些路径在低 30 位策略值之外保留 `CLASSIFIED_MARK`（`0x40000000`）。例如
+配置 `0x200` 时可观测到 `0x40000200`，Linux 策略路由规则必须用掩码排除保留位。
+仅在这个 legacy 执行边界，显式零与省略 mark 效果相同：用户态发起的直连
+套接字使用全局 mark，TC 直连不添加用户 mark。配置和 canonical 路由结果
+仍保留两者区别。
+代理承载连接、bootstrap 和 DNS 控制器上游使用全局值，不继承流量规则的 mark。
 
 例如，选择两个由用户配置的 WAN 路由表：
 
@@ -259,6 +285,8 @@ LAN 入站和 WAN 出站的 TCP、UDP 目的端口 `53` 豁免健康检查丢包
 - 添加 `dip(geoip: private) -> direct(must)`，让私有网络流量不依赖代理健康状态。这条规则也会绕过 LAN 私网 DNS，要保留接管就显式加上 `&& !dport(53)`。
 - 让 `fallback:` 指向至少包含两个节点的 [`fallback` 代理组](./groups.md)，而不是单个节点。
 - 至少保留一个走直连路径的 DNS 上游。
+
+在 [`datapath.xdp` 或 `datapath.tun`](./global.md#捕获后端选择) 下，交给 Endpoint 的 `direct` 流用新套接字中继；这与 XDP 准入后交给内核原生转发的包不同。
 
 ## 相关文档
 

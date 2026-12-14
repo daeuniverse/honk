@@ -7,6 +7,26 @@ use honk_config::conformance::project;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+#[test]
+fn dns_pipeline_projection_uses_folded_stages() {
+    let result = project(
+        "dns {\n cache {}\n resolver { Example: default\n  |> response { fallback: accept } }\n node_host {}\n routing { fallback: Example }\n}",
+    );
+    assert!(result.accepted, "{:?}", result.error);
+    let document = result.document.unwrap();
+    let items = &document["sections"][0]["items"];
+    assert_eq!(items[0]["section"]["policy"]["ttl"], 0);
+    assert_eq!(
+        items[1]["section"]["policy"]["example"][1]["response"]["fallback"],
+        json!(["accept"])
+    );
+    assert_eq!(items[2]["section"]["policy"]["rules"], json!([]));
+    assert_eq!(
+        items[3]["section"]["policy"]["fallback"],
+        json!([{"forward":"example"}])
+    );
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {

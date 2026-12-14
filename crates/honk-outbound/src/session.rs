@@ -925,13 +925,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
             // A cold offer has already fired this one-shot hook on admission.
             crate::runtime::start_scoped_dial();
             if let Some(observer) = crate::runtime::flow_observation::current() {
-                observer.publish(
-                    crate::runtime::flow_observation::FlowEvent::TransportAttached {
-                        server_addr: None,
-                        resolution_location:
-                            crate::runtime::flow_observation::ResolutionLocation::Unknown,
-                    },
-                );
+                observer.attached(None);
             }
             let observation = ObservedSessionOpen::start();
             let result = open(Arc::clone(&session), permit).await;

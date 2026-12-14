@@ -174,6 +174,7 @@ async fn dns_rules_without_dns_routing_list_only_default_fallbacks() {
         rules,
         json!({
             "generation_id": generation,
+            "routing": [], "node_host": [], "resolvers": [],
             "request": [{
                 "rule_id": format!("{generation}:dns_request:fallback"),
                 "index": 0,
@@ -193,6 +194,38 @@ async fn dns_rules_without_dns_routing_list_only_default_fallbacks() {
                 "kind": "fallback",
             }],
         })
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn included_pipeline_rules_keep_original_byte_ranges() {
+    let source = "dns {\n upstream { local: 'udp://127.0.0.1:53' -> direct }\n resolver {\n checked: local\n -> response {\n rcode(3) -> reject(nodata)\n fallback: accept\n }\n }\n node_host { qname(full: peer.test) -> local }\n routing {\n qtype(a) -> checked\n -> project(off)\n fallback: local\n }\n}\n";
+    let fixture = Fixture::new_custom(Access::Metadata, false, |_, files| {
+        files.insert("locked.dae", source.into());
+    })
+    .await;
+    let list = fixture.get("/api/v1/dns/rules").await;
+    for (row, expected) in [
+        (&list["routing"][0], "qtype(a)"),
+        (&list["node_host"][0], "qname(full: peer.test)"),
+        (&list["resolvers"][0]["response"][0], "rcode(3)"),
+    ] {
+        let loc = &row["source"];
+        assert_eq!(loc["file"], "locked.dae");
+        let span = &loc["span"];
+        assert!(
+            source
+                [span["start"].as_u64().unwrap() as usize..span["end"].as_u64().unwrap() as usize]
+                .starts_with(expected)
+        );
+    }
+    assert_eq!(
+        list["routing"][0]["source"]["segments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
     );
     fixture.shutdown().await;
 }

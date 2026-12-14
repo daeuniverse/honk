@@ -4,36 +4,36 @@ use std::{
     collections::VecDeque,
     mem::size_of,
     net::SocketAddr,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Weak, atomic::AtomicBool},
     time::{Duration, Instant, SystemTime},
 };
 
 use parking_lot::Mutex;
-use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Events, MAX_SAFE_UINT, timestamp};
+use super::{Events, TraceMask, timestamp};
 
 pub(crate) mod dns;
 pub(crate) mod kernel;
 pub(crate) mod producer;
+#[cfg(any(test, feature = "native-api"))]
+pub(crate) mod read;
 pub(crate) mod record;
+mod slots;
 use honk_outbound::runtime::flow_observation::{GapReason, TransportStatus};
-use record::{Input, InputValues, SnapshotRow, Step, StepData, Summary};
+use record::{Input, InputValues, Step, StepData, Summary};
 
-use super::vocab::{ConnectionState, DomainSource, Network, Plane, RuleSource};
+use super::vocab::{ConnectionState, Network, Plane, RuleSource};
 
 pub(crate) const MAX_RECORDS: usize = 1024;
+const MAX_REVISION: u64 = (1 << 53) - 1;
 pub(crate) const MAX_STEPS: usize = 64;
 pub(crate) const MAX_RULE_VALUES: usize = 256;
+const _: () = assert!(MAX_STEPS <= u64::BITS as usize);
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Listings keep this much of the budget for their snapshots, so a ring that
 /// has grown to its own limit still leaves room to page through it.
 const SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SNAPSHOTS: usize = 8;
 pub(crate) const TERMINAL_TTL: Duration = Duration::from_secs(300);
 pub(crate) const SNAPSHOT_TTL: Duration = Duration::from_secs(30);
 /// Records leave the ring one at a time as flows end, newer ones need the room
@@ -49,7 +49,7 @@ const OWNER_BYTES: usize = 256 * 1024 + kernel::MAX_RETAINED_BYTES;
 pub(crate) struct FlowStore {
     instance_id: String,
     events: Arc<dyn Events>,
-    recording: AtomicBool,
+    pub(crate) trace: Arc<TraceMask>,
     inner: Mutex<Store>,
 }
 
@@ -58,7 +58,7 @@ struct Store {
     max_records: usize,
     retention: Duration,
     earliest_ended: Option<Instant>,
-    records: VecDeque<Record>,
+    records: slots::RecordSlots,
     snapshots: Vec<Snapshot>,
     tombstones: VecDeque<(String, Instant)>,
     record_bytes: usize,
@@ -71,6 +71,8 @@ struct Record {
     summary: Summary,
     input: Input,
     steps: Vec<Step>,
+    step_bytes: usize,
+    open_operations: u64,
     started: Instant,
     ended: Option<Instant>,
     redacted: bool,
@@ -89,72 +91,25 @@ enum Missing {
     StartedLate = 2,
 }
 
-impl Missing {
-    const ALL: [Self; 2] = [Self::NotInstrumented, Self::StartedLate];
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::NotInstrumented => "not_instrumented",
-            Self::StartedLate => "started_late",
-        }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Filters {
-    network: String,
-    state: String,
-    connection_id: Option<String>,
-    full: bool,
-    limit: usize,
-}
-
 struct Snapshot {
-    token: String,
-    filters: Filters,
-    rows: Vec<SnapshotRow>,
-    observed_at: String,
-    dropped: String,
+    #[cfg(any(test, feature = "native-api"))]
+    page: read::PageData,
     created: Instant,
     bytes: usize,
 }
 
 pub(crate) struct FlowGuard {
     store: Weak<FlowStore>,
+    pub(crate) key: Uuid,
+    #[cfg(test)]
     id: String,
     replied: AtomicBool,
     sent: AtomicBool,
 }
 
-pub(crate) struct ConnectionEvidence {
-    pub(crate) chain: Vec<String>,
-    pub(crate) chain_source: &'static str,
-    pub(crate) rule_id: Option<String>,
-    pub(crate) rule_expression: Option<String>,
-    pub(crate) rule_source: RuleSource,
-    pub(crate) domain_source: Option<DomainSource>,
-    pub(crate) started_at: String,
-}
-
 impl Store {
-    fn new(recording: bool) -> Self {
-        Self {
-            recording,
-            max_records: MAX_RECORDS,
-            retention: TERMINAL_TTL,
-            earliest_ended: None,
-            records: VecDeque::new(),
-            snapshots: Vec::new(),
-            tombstones: VecDeque::new(),
-            record_bytes: 0,
-            snapshot_bytes: 0,
-            dropped: 0,
-            evicted_gap_at: None,
-        }
-    }
-
     fn retained_record_bytes(&self) -> usize {
-        self.record_bytes + (self.records.capacity() - self.records.len()) * size_of::<Record>()
+        self.record_bytes + self.records.overhead()
     }
 
     /// Everything the owner holds; the records' own share is bounded in
@@ -166,51 +121,8 @@ impl Store {
 }
 
 impl FlowStore {
-    pub(crate) fn new(instance_id: String, events: Arc<dyn Events>) -> Self {
-        Self {
-            instance_id,
-            events,
-            recording: AtomicBool::new(true),
-            inner: Mutex::new(Store::new(true)),
-        }
-    }
-
-    pub(crate) fn set_recording(&self, enabled: bool) {
-        let mut store = self.inner.lock();
-        if store.recording == enabled {
-            return;
-        }
-        let max_records = store.max_records;
-        let retention = store.retention;
-        *store = Store::new(enabled);
-        store.max_records = max_records;
-        store.retention = retention;
-        self.recording.store(enabled, Ordering::Release);
-        self.gap(&store, "recording_changed");
-    }
-
-    pub(crate) fn set_limits(&self, max_records: usize, retention_seconds: u64) {
-        let mut store = self.inner.lock();
-        if max_records < store.max_records
-            || Duration::from_secs(retention_seconds) < store.retention
-        {
-            store.snapshots.clear();
-            store.snapshot_bytes = 0;
-        }
-        store.max_records = max_records;
-        store.retention = Duration::from_secs(retention_seconds);
-        let now = Instant::now();
-        self.prune(&mut store, now);
-        self.enforce_limit(&mut store, now);
-        store.records.shrink_to_fit();
-        store.snapshots.shrink_to_fit();
-    }
-
-    pub(crate) fn maintain(&self) {
-        if !self.recording.load(Ordering::Acquire) {
-            return;
-        }
-        self.prune(&mut self.inner.lock(), Instant::now());
+    pub(crate) fn recording(&self) -> bool {
+        self.trace.active(TraceMask::FLOWS)
     }
 
     pub(crate) fn begin(
@@ -219,7 +131,7 @@ impl FlowStore {
         src: SocketAddr,
         dst: SocketAddr,
     ) -> Option<FlowGuard> {
-        if !self.recording.load(Ordering::Acquire) {
+        if !self.recording() {
             return None;
         }
         let mut store = self.inner.lock();
@@ -227,10 +139,10 @@ impl FlowStore {
             return None;
         }
         let now = Instant::now();
-        let id = Uuid::new_v4().to_string();
+        let key = Uuid::new_v4();
         let mut record = Record {
             summary: Summary {
-                id: id.clone(),
+                id: key.to_string(),
                 instance_id: self.instance_id.clone(),
                 revision: 1,
                 network,
@@ -257,6 +169,7 @@ impl FlowStore {
                 domain: None,
                 domain_source: None,
                 pid: None,
+                uid: None,
                 process_path: (),
                 src_mac: None,
                 ingress: (),
@@ -265,6 +178,8 @@ impl FlowStore {
                 mark: None,
             },
             steps: Vec::new(),
+            step_bytes: 0,
+            open_operations: 0,
             started: now,
             ended: None,
             redacted: false,
@@ -288,41 +203,32 @@ impl FlowStore {
         record.bytes = record.retained_bytes();
         store.record_bytes += record.bytes;
         self.updated(&record);
-        store.records.push_back(record);
+        store.records.insert(key, record);
         self.enforce_limit(&mut store, now);
         Some(FlowGuard {
             store: Arc::downgrade(self),
-            id,
+            key,
+            #[cfg(test)]
+            id: key.to_string(),
             replied: AtomicBool::new(false),
             sent: AtomicBool::new(false),
         })
     }
 
-    pub(crate) fn connection_evidence(&self, flow_id: &str) -> Option<ConnectionEvidence> {
-        let mut store = self.inner.lock();
-        self.prune(&mut store, Instant::now());
-        let record = store.records.iter().find(|record| record.id() == flow_id)?;
-        let summary = &record.summary;
-        Some(ConnectionEvidence {
-            chain: summary.chain.clone(),
-            chain_source: summary.chain_source,
-            rule_id: summary.rule_id.clone(),
-            rule_expression: summary.rule_expression.clone(),
-            rule_source: summary.rule_source,
-            domain_source: summary.domain_source,
-            started_at: summary.started_at.clone(),
-        })
+    pub(crate) fn set_uid(&self, id: &Uuid, uid: u32) {
+        if uid != crate::connection_tracker::NO_UID {
+            self.mutate(id, |record| record.input.uid.replace(uid) != Some(uid));
+        }
     }
 
     /// Expiry stays with the sampler tick; the connection path only pays for
-    /// its own record, which is usually near the back of the ring.
-    fn mutate(&self, id: &str, change: impl FnOnce(&mut Record) -> bool) -> bool {
+    /// its own record.
+    fn mutate(&self, id: &Uuid, change: impl FnOnce(&mut Record) -> bool) -> bool {
         let mut store = self.inner.lock();
         let now = Instant::now();
-        let Some(index) = store.records.iter().rposition(|record| record.id() == id) else {
+        let Some(record) = store.records.get_mut(id) else {
             return false;
         };
-        let record = &mut store.records[index];
         if record.ended.is_some() {
             return false;
         }
@@ -331,7 +237,8 @@ impl FlowStore {
             return false;
         }
         let revision = record.summary.revision;
-        if revision == MAX_SAFE_UINT {
+        if revision == MAX_REVISION {
+            let index = store.records.position(id).expect("retained record");
             self.evict(&mut store, index, now, "buffer_overflow");
             return false;
         }
@@ -350,20 +257,35 @@ impl FlowStore {
             );
         }
         if self.enforce_limit(&mut store, now) {
-            store.records.iter().any(|record| record.id() == id)
+            store.records.get(id).is_some()
         } else {
             true
         }
     }
 
-    pub(crate) fn record_step(&self, id: &str, generation: Option<u64>, data: StepData) -> bool {
+    pub(crate) fn record_step(&self, id: &Uuid, generation: Option<u64>, data: StepData) -> bool {
         self.record_with(id, generation, |_| Some(data))
+    }
+
+    #[cfg(packet_datapath)]
+    fn record_step_at(&self, id: &Uuid, data: StepData, at: (Instant, SystemTime)) -> bool {
+        self.record_with_at(id, None, Some(at), |_| Some(data))
     }
 
     fn record_with(
         &self,
-        id: &str,
+        id: &Uuid,
         generation: Option<u64>,
+        build: impl FnOnce(&Record) -> Option<StepData>,
+    ) -> bool {
+        self.record_with_at(id, generation, None, build)
+    }
+
+    fn record_with_at(
+        &self,
+        id: &Uuid,
+        generation: Option<u64>,
+        at: Option<(Instant, SystemTime)>,
         build: impl FnOnce(&Record) -> Option<StepData>,
     ) -> bool {
         let mut accepted = false;
@@ -390,9 +312,10 @@ impl FlowStore {
             record.redacted |= redacted;
             record.overflow |= overflow;
             let previous_count = record.steps.len();
-            let pushed = record.push_step(
+            let pushed = record.push_step_at(
                 generation.map(|generation| format!("{}:{generation}", self.instance_id)),
                 data,
+                at,
             );
             accepted = record.steps.len() != previous_count;
             pushed || changed
@@ -400,7 +323,7 @@ impl FlowStore {
         accepted && retained
     }
 
-    pub(crate) fn mark_gap(&self, id: &str, reason: GapReason) {
+    pub(crate) fn mark_gap(&self, id: &Uuid, reason: GapReason) {
         self.mutate(id, |record| record.mark_gap(reason));
     }
 
@@ -413,17 +336,11 @@ impl FlowStore {
     /// longer holds. A record that truncated its own steps shows that through
     /// its `overflow` flag and `flow.updated` instead.
     fn gap(&self, store: &Store, reason: &'static str) {
-        self.events.publish(
-            "flow.gap",
-            json!({
-                "resource_id": null, "reason": reason, "dropped_records": store.dropped.to_string()
-            }),
-            None,
-        );
+        self.events.flow_gap(None, reason, store.dropped);
     }
 
     fn evict(&self, store: &mut Store, index: usize, now: Instant, reason: &'static str) {
-        let record = store.records.remove(index).expect("known record index");
+        let record = store.records.remove(index);
         store.record_bytes -= record.bytes;
         store.dropped = store.dropped.saturating_add(1);
         if store
@@ -486,7 +403,7 @@ impl FlowStore {
         let mut earliest_ended: Option<Instant> = None;
         let mut index = 0;
         while index < store.records.len() {
-            let Some(ended) = store.records[index].ended else {
+            let Some(ended) = store.records.at(index).ended else {
                 index += 1;
                 continue;
             };
@@ -499,137 +416,6 @@ impl FlowStore {
         }
         store.earliest_ended = earliest_ended;
     }
-
-    pub(crate) fn page(
-        &self,
-        filters: Filters,
-        cursor: Option<&str>,
-    ) -> Result<Value, PageRefusal> {
-        let mut store = self.inner.lock();
-        self.prune(&mut store, Instant::now());
-        if let Some(cursor) = cursor {
-            let (token, offset) = cursor.rsplit_once('.').ok_or(PageRefusal::Expired)?;
-            let offset = offset.parse::<usize>().map_err(|_| PageRefusal::Expired)?;
-            let snapshot = store
-                .snapshots
-                .iter()
-                .find(|snapshot| snapshot.token == token)
-                .ok_or(PageRefusal::Expired)?;
-            if offset == 0 || offset >= snapshot.rows.len() || offset % snapshot.filters.limit != 0
-            {
-                return Err(PageRefusal::Expired);
-            }
-            if snapshot.filters != filters {
-                return Err(PageRefusal::Mismatch);
-            }
-            return Ok(self.snapshot_page(snapshot, offset, store.recording));
-        }
-        let count = store
-            .records
-            .iter()
-            .filter(|record| filters.matches(record))
-            .count();
-        // Only a walk that continues past this page keeps a snapshot; a result
-        // that fits in one page is answered from the records and costs no budget.
-        let retained = count > filters.limit;
-        let mut snapshot = Snapshot {
-            token: Uuid::new_v4().to_string(),
-            filters,
-            rows: Vec::with_capacity(count),
-            observed_at: timestamp(SystemTime::now()),
-            dropped: store.dropped.to_string(),
-            created: Instant::now(),
-            bytes: size_of::<Snapshot>() + count * size_of::<SnapshotRow>() + 8192,
-        };
-        for record in store
-            .records
-            .iter()
-            .rev()
-            .filter(|record| snapshot.filters.matches(record))
-        {
-            let row = SnapshotRow {
-                summary: record.summary.clone(),
-                input: snapshot.filters.full.then(|| record.input.clone()),
-            };
-            snapshot.bytes += row.heap_bytes();
-            if retained && snapshot.bytes > SNAPSHOT_BYTES {
-                return Err(PageRefusal::Busy);
-            }
-            snapshot.rows.push(row);
-        }
-        if retained {
-            // Older snapshots make room before a new walk is refused: a reader
-            // still on one of those cursors gets `snapshot_expired` and starts
-            // over, which the ttl would have given it thirty seconds later.
-            while !store.snapshots.is_empty()
-                && (store.snapshots.len() == MAX_SNAPSHOTS
-                    || store.snapshot_bytes + snapshot.bytes > SNAPSHOT_BYTES)
-            {
-                let oldest = store
-                    .snapshots
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, snapshot)| snapshot.created)
-                    .map(|(index, _)| index)
-                    .expect("a non-empty snapshot table has an oldest entry");
-                let stale = store.snapshots.remove(oldest);
-                store.snapshot_bytes -= stale.bytes;
-            }
-        }
-        let page = self.snapshot_page(&snapshot, 0, store.recording);
-        if retained {
-            store.snapshot_bytes += snapshot.bytes;
-            store.snapshots.push(snapshot);
-        }
-        Ok(page)
-    }
-
-    fn snapshot_page(&self, snapshot: &Snapshot, offset: usize, recording: bool) -> Value {
-        let end = (offset + snapshot.filters.limit).min(snapshot.rows.len());
-        json!({
-            "instance_id": self.instance_id, "observed_at": snapshot.observed_at,
-            "coverage": coverage(recording), "dropped_records": snapshot.dropped,
-            "flows": &snapshot.rows[offset..end],
-            "next_cursor": (end < snapshot.rows.len()).then(|| format!("{}.{}", snapshot.token, end))
-        })
-    }
-
-    pub(crate) fn get(&self, flow_id: &str) -> Result<Value, FlowMissing> {
-        let mut store = self.inner.lock();
-        self.prune(&mut store, Instant::now());
-        if let Some(record) = store.records.iter().find(|record| record.id() == flow_id) {
-            return Ok(record.project());
-        }
-        if store
-            .tombstones
-            .iter()
-            .any(|(expired, _)| expired == flow_id)
-        {
-            Err(FlowMissing::Expired)
-        } else {
-            Err(FlowMissing::NotFound)
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_detail(&self, flow_id: &str) -> Value {
-        self.get(flow_id).unwrap()
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PageRefusal {
-    /// The cursor is unknown, expired or past its snapshot.
-    Expired,
-    /// The cursor belongs to a walk under other filters or page size.
-    Mismatch,
-    Busy,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FlowMissing {
-    Expired,
-    NotFound,
 }
 
 impl Record {
@@ -643,7 +429,7 @@ impl Record {
             + self.selected_attempt.as_ref().map_or(0, String::capacity)
             + self.input.heap_bytes()
             + self.steps.capacity() * size_of::<Step>()
-            + self.steps.iter().map(Step::heap_bytes).sum::<usize>()
+            + self.step_bytes
     }
 
     /// The generation of the latest traffic-route step that carries `rule_id`.
@@ -658,7 +444,16 @@ impl Record {
             .and_then(|step| step.generation_id.clone())
     }
 
-    fn push_step(&mut self, generation_id: Option<String>, mut data: StepData) -> bool {
+    fn push_step(&mut self, generation_id: Option<String>, data: StepData) -> bool {
+        self.push_step_at(generation_id, data, None)
+    }
+
+    fn push_step_at(
+        &mut self,
+        generation_id: Option<String>,
+        mut data: StepData,
+        at: Option<(Instant, SystemTime)>,
+    ) -> bool {
         if self.steps.len() == MAX_STEPS {
             return !std::mem::replace(&mut self.overflow, true);
         }
@@ -699,15 +494,46 @@ impl Record {
             };
             self.mode_recorded = false;
         }
-        let elapsed = self.started.elapsed().as_micros();
-        self.steps.push(Step {
+        let (monotonic, observed_at) = at.unwrap_or_else(|| (Instant::now(), SystemTime::now()));
+        let elapsed = monotonic.saturating_duration_since(self.started);
+        let step = Step {
             seq: self.steps.len() + 1,
-            observed_at: SystemTime::now(),
-            elapsed_us: (elapsed <= u128::from(MAX_SAFE_UINT)).then_some(elapsed as u64),
+            observed_at,
+            elapsed,
             generation_id,
             evidence: "observed",
             data,
-        });
+        };
+        self.step_bytes += step.heap_bytes();
+        self.steps.push(step);
+        let index = self.steps.len() - 1;
+        let end = &self.steps[index].data;
+        match end {
+            StepData::Outbound {
+                status: TransportStatus::Started,
+                ..
+            } => self.open_operations |= 1 << index,
+            StepData::Dns(d) if d.status == "started" => self.open_operations |= 1 << index,
+            StepData::Dns(d) if d.status == "joined" => (),
+            StepData::Outbound { .. } | StepData::Dns(_) => {
+                let mut open = self.open_operations;
+                while open != 0 {
+                    let i = open.trailing_zeros();
+                    open &= open - 1;
+                    if match (&self.steps[i as usize].data, end) {
+                        (
+                            StepData::Outbound { attempt_id: a, .. },
+                            StepData::Outbound { attempt_id: b, .. },
+                        ) => a == b,
+                        (StepData::Dns(a), StepData::Dns(b)) => a.lookup_id == b.lookup_id,
+                        _ => false,
+                    } {
+                        self.open_operations &= !(1 << i);
+                    }
+                }
+            }
+            _ => (),
+        }
         true
     }
 
@@ -766,6 +592,17 @@ impl Record {
                         .as_ref()
                         .is_none_or(|id| Uuid::try_parse(id).is_ok_and(lookup))
             }
+            StepData::DnsPolicy {
+                lookup_id,
+                attempt_id,
+                ..
+            } => {
+                lookup_id.is_none_or(lookup)
+                    && attempt_id.is_none_or(|id| {
+                        let mut text = Uuid::encode_buffer();
+                        attempt(id.hyphenated().encode_lower(&mut text))
+                    })
+            }
             StepData::Dns(data) => {
                 data.parent_lookup_id.is_none_or(lookup)
                     && data.attempt_id.is_none_or(|id| {
@@ -786,41 +623,6 @@ impl Record {
             }
             _ => true,
         }
-    }
-
-    fn has_open_operations(&self) -> bool {
-        self.steps.iter().enumerate().any(|(index, step)| match &step.data {
-            StepData::Outbound { attempt_id, status: TransportStatus::Started, .. } => {
-                !self.steps[index + 1..].iter().any(|later| {
-                    matches!(&later.data, StepData::Outbound { attempt_id: id, status, .. } if id == attempt_id && *status != TransportStatus::Started)
-                })
-            }
-            StepData::Dns(data) if data.status == "started" => {
-                !self.steps[index + 1..].iter().any(|later| {
-                    matches!(&later.data, StepData::Dns(later) if later.lookup_id == data.lookup_id && !matches!(later.status, "started" | "joined"))
-                })
-            }
-            _ => false,
-        })
-    }
-
-    fn project(&self) -> Value {
-        let mut row = json!(self.summary);
-        row["input"] = json!(self.input);
-        let mut missing: Vec<_> = Missing::ALL
-            .into_iter()
-            .filter(|flag| self.missing & *flag as u8 != 0)
-            .map(Missing::as_str)
-            .collect();
-        if self.overflow {
-            missing.push("buffer_overflow");
-        }
-        if self.redacted {
-            missing.push("redacted");
-        }
-        row["trace"] =
-            json!({"status": self.summary.trace_status, "missing": missing, "steps": self.steps});
-        row
     }
 }
 
@@ -860,39 +662,6 @@ fn missing_source_evidence(data: &StepData) -> bool {
         StepData::Connection { selections, .. } => incomplete_selection(selections),
         _ => false,
     }
-}
-
-impl Filters {
-    pub(crate) fn new(
-        network: String,
-        state: String,
-        connection_id: Option<String>,
-        full: bool,
-        limit: usize,
-    ) -> Self {
-        Self {
-            network,
-            state,
-            connection_id,
-            full,
-            limit,
-        }
-    }
-
-    fn matches(&self, record: &Record) -> bool {
-        (self.network == "all" || record.summary.network.as_str() == self.network)
-            && (self.state == "all" || record.summary.state.as_str() == self.state)
-            && self
-                .connection_id
-                .as_ref()
-                .is_none_or(|id| record.summary.connection_id.as_ref() == Some(id))
-    }
-}
-
-fn coverage(recording: bool) -> Value {
-    let userspace = if recording { "partial" } else { "none" };
-    json!({"userspace_tcp": userspace, "userspace_udp": userspace, "kernel_direct": "none",
-        "kernel_block": "none", "dns_intercept": userspace, "kernel_bypass": "none"})
 }
 
 fn display_text(value: &str) -> bool {

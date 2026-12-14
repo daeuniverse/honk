@@ -299,10 +299,10 @@ async fn trojan_grpc_tls_negotiates_h2_and_exchanges_payload() {
                     handler.dial(&node, target, None, Duration::from_secs(5)).await
                 }
                 .unwrap();
-                stream.stream.write_all(b"ping").await.unwrap();
-                stream.stream.flush().await.unwrap();
+                stream.io_mut().write_all(b"ping").await.unwrap();
+                stream.io_mut().flush().await.unwrap();
                 let mut reply = [0; 4];
-                stream.stream.read_exact(&mut reply).await.unwrap();
+                stream.io_mut().read_exact(&mut reply).await.unwrap();
                 assert_eq!(&reply, b"pong");
                 drop(stream);
                 server.await.unwrap();
@@ -355,7 +355,7 @@ async fn direct_tcp_dial_rejects_ignored_alpn() {
 async fn raw_websocket_dials_reject_invalid_headers_before_io() {
     use futures_util::FutureExt;
     use honk_config::types::NodeProtocol;
-    use honk_outbound::proxy::ProxyRegistry;
+    use honk_outbound::proxy::{ProxyRegistry, TcpOutbound};
     use tokio::io::AsyncReadExt;
 
     let registry = ProxyRegistry::default_resolver().unwrap();
@@ -414,7 +414,7 @@ async fn raw_websocket_dials_reject_invalid_headers_before_io() {
             let (mut peer, _) = peer.unwrap();
             let error = tokio::time::timeout(
                 deadline,
-                registry.find(protocol).unwrap().tcp.dial_with_tcp(
+                registry.find(protocol).unwrap().dial_with_tcp(
                     &candidate,
                     address,
                     None,

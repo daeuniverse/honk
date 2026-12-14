@@ -1,161 +1,5 @@
 use super::*;
-#[test]
-fn normalizes_domain_key_and_keeps_target_dimensions_independent() {
-    let nodes = [node("a"), node("b")];
-    let manager = super::super::super::GroupManager::new(&[group("score", &nodes)], &nodes);
-
-    let a = context("EXAMPLE.COM.", IpVersion::V4);
-    finish_success(&manager.selection_plan_for_target("score", &a));
-    let normalized = context("example.com", IpVersion::V4);
-    assert!(
-        manager
-            .score_state()
-            .has_exact("score", &normalized, nodes[0].id)
-    );
-    assert!(!manager.score_state().has_exact(
-        "score",
-        &context("example.com", IpVersion::V6),
-        nodes[0].id,
-    ));
-    assert!(!manager.score_state().has_exact(
-        "score",
-        &context("other.example", IpVersion::V4),
-        nodes[0].id,
-    ));
-}
-
-#[test]
-fn cold_exploration_is_deterministic_and_cancelled_loser_is_neutral() {
-    let nodes = [node("a"), node("b")];
-    let manager = super::super::super::GroupManager::new(&[group("score", &nodes)], &nodes);
-    let context = context("example.com", IpVersion::V4);
-    let first = manager.selection_plan_for_target("score", &context);
-    assert_eq!(first.entries[0].node.id, nodes[0].id);
-    drop(
-        first.entries[0]
-            .feedback
-            .as_ref()
-            .unwrap()
-            .begin()
-            .unwrap()
-            .start(),
-    );
-    assert_eq!(
-        manager
-            .score_state()
-            .exact_stats("score", &context, nodes[0].id),
-        Some((0, 0))
-    );
-    assert_eq!(
-        manager
-            .score_state()
-            .peek_rank(
-                "score",
-                &context,
-                &nodes.iter().collect::<Vec<_>>(),
-                Default::default()
-            )
-            .unwrap(),
-        0
-    );
-    let next = manager.selection_plan_for_target("score", &context);
-    // A trial never outpaces the selection's evidence, so exploration waits for its completion.
-    assert_eq!(next.entries[0].node.id, nodes[0].id);
-    finish_success(&next);
-    let explore = manager.selection_plan_for_target("score", &context);
-    assert_eq!(explore.entries[0].node.id, nodes[1].id);
-}
-
-#[test]
-fn rejected_exact_attempt_is_neutral() {
-    let nodes = [node("a"), node("b")];
-    let manager = super::super::super::GroupManager::new(&[group("score", &nodes)], &nodes);
-    let context = context("rejected.example", IpVersion::V4);
-    let first = manager.selection_plan_for_target("score", &context);
-    assert_eq!(first.entries[0].node.id, nodes[0].id);
-    first.entries[0]
-        .feedback
-        .as_ref()
-        .unwrap()
-        .begin()
-        .unwrap()
-        .start()
-        .setup_failed(ScoreOutcome::Rejected);
-
-    assert_eq!(
-        manager
-            .score_state()
-            .exact_stats("score", &context, nodes[0].id)
-            .unwrap_or_default(),
-        (0, 0)
-    );
-    assert_eq!(
-        manager
-            .score_state()
-            .peek_rank(
-                "score",
-                &context,
-                &nodes.iter().collect::<Vec<_>>(),
-                Default::default()
-            )
-            .unwrap(),
-        0
-    );
-}
-
-#[test]
-fn cancelled_exact_attempt_does_not_hide_aggregate_failure() {
-    let nodes = [node("a"), node("b")];
-    let manager = super::super::super::GroupManager::new(&[group("score", &nodes)], &nodes);
-    manager
-        .feedback_for_group_node(
-            "score",
-            nodes[0].id,
-            ScoreSelectionContext::aggregate(
-                SelectionNetwork::Tcp,
-                ProbeDomain::Tcp,
-                IpVersion::V4,
-            ),
-        )
-        .unwrap()
-        .start()
-        .setup_failed(ScoreOutcome::Timeout);
-
-    let context = context("cancelled.example", IpVersion::V4);
-    drop(
-        manager
-            .feedback_for_group_node("score", nodes[0].id, context.clone())
-            .unwrap()
-            .start(),
-    );
-
-    assert_eq!(
-        manager
-            .score_state()
-            .exact_stats("score", &context, nodes[0].id)
-            .unwrap_or_default(),
-        (0, 0)
-    );
-    assert_eq!(selected(&manager, &context), nodes[1].id);
-}
-
-#[test]
-fn reload_reuses_state_and_prunes_removed_members() {
-    let nodes = [node("a"), node("b")];
-    let old = super::super::super::GroupManager::new(&[group("score", &nodes)], &nodes);
-    let context = context("example.com", IpVersion::V4);
-    finish_success(&old.selection_plan_for_target("score", &context));
-    let state = old.score_state();
-    let replacement = super::super::super::GroupManager::with_alive_set_and_score_state(
-        &[group("score", &nodes[1..])],
-        &nodes[1..],
-        None,
-        Arc::clone(&state),
-    );
-    replacement.publish_score_membership();
-    assert!(!state.has_exact("score", &context, nodes[0].id));
-}
-
+use crate::alive::HealthSignal::ForceDown;
 #[test]
 fn nested_score_groups_keep_the_target_and_complete_attribution_path() {
     let nodes = [node("a"), node("b")];
@@ -172,23 +16,97 @@ fn nested_score_groups_keep_the_target_and_complete_attribution_path() {
     assert_eq!(
         feedback
             .attributions()
-            .iter()
             .map(|attribution| attribution.group.as_str())
             .collect::<Vec<_>>(),
         ["parent", "child"]
     );
-    finish_success(&plan);
+    let f = feedback.admit(Instant::now()).unwrap();
+    f.replied(Instant::now());
+    f.finish(ScoreOutcome::Success, true, true, Instant::now());
     for group in ["parent", "child"] {
-        assert!(
+        assert_eq!(
             manager
-                .score_state()
-                .has_exact(group, &context, nodes[0].id)
+                .score_budget_counters(group, SelectionNetwork::Tcp)
+                .business_starts,
+            1
         );
     }
+    assert_eq!(manager.score_state().root_business_starts(), 1);
 }
 
 #[test]
-fn feedback_for_node_merges_nested_score_memberships_once() {
+fn speculative_settlement_requires_closed_published_nested_members() {
+    let nodes = [node("leaf")];
+    let child = group("child", &nodes);
+    let mut parent = group("parent", &[]);
+    parent.groups.push("child".into());
+    let manager = GroupManager::new(&[child, parent], &nodes);
+    let ctx = context("resolver.example", IpVersion::V4);
+    let route = |speculative| {
+        manager
+            .dial_plan_with_routes("parent", &ctx, None, false, speculative)
+            .0
+            .entries
+            .remove(0)
+            .feedback
+            .unwrap()
+    };
+    let now = Instant::now();
+    assert!(
+        route(true).speculate(now).is_err(),
+        "preview installed or authorized a temporary pool"
+    );
+    drop(route(false));
+    let receipt = || route(true).speculate(now);
+    drop(receipt().unwrap());
+    assert_eq!(manager.score_state().root_business_starts(), 0);
+    assert!(
+        receipt()
+            .unwrap()
+            .settle(ScoreOutcome::Success, Some(now), Some(now), Some(now), now)
+    );
+    assert_eq!(manager.score_state().root_business_starts(), 1);
+    let stale = receipt().unwrap();
+    assert!(
+        receipt()
+            .unwrap()
+            .settle(ScoreOutcome::NodeFailure, None, None, None, now)
+    );
+    let shard = manager.shard("child", SelectionNetwork::Tcp).unwrap();
+    assert_eq!(shard.lock().members[&nodes[0].id].failures, 1);
+    assert_eq!(manager.score_state().root_business_starts(), 1);
+    let selected = route(true);
+    for _ in 0..2 {
+        assert!(selected.speculate(now).unwrap().settle(
+            ScoreOutcome::NodeFailure,
+            None,
+            None,
+            None,
+            now
+        ));
+    }
+    let recovery_due = now + Duration::from_secs(301);
+    assert!(shard.lock().members[&nodes[0].id].due(recovery_due));
+    assert!(
+        selected.speculate(recovery_due).is_err(),
+        "non-closed child received speculative admission"
+    );
+    assert!(
+        shard.lock().members[&nodes[0].id].due(recovery_due),
+        "speculation consumed the recovery lease"
+    );
+    shard
+        .lock()
+        .members
+        .get_mut(&nodes[0].id)
+        .unwrap()
+        .incarnation += 1;
+    assert!(!stale.settle(ScoreOutcome::NodeFailure, None, None, None, now));
+    assert_eq!(shard.lock().members[&nodes[0].id].failures, 3);
+}
+
+#[test]
+fn score_route_for_node_merges_nested_score_memberships_once() {
     let leaf = node("leaf");
     let other = node("other");
     let child = group("child", std::slice::from_ref(&leaf));
@@ -207,7 +125,7 @@ fn feedback_for_node_merges_nested_score_memberships_once() {
     );
 
     let feedback = manager
-        .feedback_for_node(
+        .score_route_for_node(
             leaf.id,
             ScoreSelectionContext::aggregate(
                 SelectionNetwork::Tcp,
@@ -218,7 +136,6 @@ fn feedback_for_node_merges_nested_score_memberships_once() {
         .expect("nested Honk memberships must produce feedback");
     let mut groups = feedback
         .attributions()
-        .iter()
         .map(|attribution| attribution.group.as_str())
         .collect::<Vec<_>>();
     groups.sort_unstable();
@@ -235,7 +152,7 @@ fn nested_final_feedback_reaches_score_ancestors_and_probe_membership() {
     let outer = group_with_children("outer", &[], &["bridge"]);
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
     for domain in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
-        alive.report_unavailable_forced(nodes[0].id, domain, IpVersion::V4);
+        alive.apply_signal(ForceDown(nodes[0].id, domain, IpVersion::V4));
     }
     let manager = super::super::super::GroupManager::with_alive_set(
         &[
@@ -259,22 +176,31 @@ fn nested_final_feedback_reaches_score_ancestors_and_probe_membership() {
         plan.entries[0].selection_chain,
         ["outer", "bridge", "child", "terminal", "backup"]
     );
-    finish_success(&plan);
+    let flow = plan.entries[0]
+        .feedback
+        .as_ref()
+        .unwrap()
+        .admit(Instant::now())
+        .unwrap();
+    flow.replied(Instant::now());
+    flow.finish(ScoreOutcome::Success, true, true, Instant::now());
     for name in ["outer", "child", "terminal"] {
-        assert!(
-            manager.score_state().has_exact(name, &target, nodes[1].id),
-            "{name}"
+        assert_eq!(
+            manager
+                .score_budget_counters(name, SelectionNetwork::Udp)
+                .business_starts,
+            1
         );
     }
-    assert!(
-        !manager
-            .score_state()
-            .has_exact("unrelated", &target, nodes[1].id)
+    assert_eq!(
+        manager
+            .score_budget_counters("unrelated", SelectionNetwork::Udp)
+            .business_starts,
+        0
     );
-    let feedback = manager.feedback_for_node(nodes[1].id, target).unwrap();
+    let feedback = manager.score_route_for_node(nodes[1].id, target).unwrap();
     let mut groups: Vec<_> = feedback
         .attributions()
-        .iter()
         .map(|entry| entry.group.as_str())
         .collect();
     groups.sort_unstable();
@@ -284,7 +210,7 @@ fn nested_final_feedback_reaches_score_ancestors_and_probe_membership() {
 fn nested_score_last_resort_keeps_child_attribution() {
     let leaf = node("leaf");
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(leaf.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(leaf.id, ProbeDomain::Tcp, IpVersion::V4));
     let child = group("child", std::slice::from_ref(&leaf));
     let mut parent = group("parent", &[]);
     parent.groups.push(child.name.clone());
@@ -302,7 +228,6 @@ fn nested_score_last_resort_keeps_child_attribution() {
             .as_ref()
             .unwrap()
             .attributions()
-            .iter()
             .map(|attribution| attribution.group.as_str())
             .collect::<Vec<_>>(),
         ["parent", "child"]
@@ -313,7 +238,7 @@ fn nested_score_last_resort_keeps_child_attribution() {
 fn deep_score_last_resort_keeps_every_attribution() {
     let leaf = node("leaf");
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(leaf.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(leaf.id, ProbeDomain::Tcp, IpVersion::V4));
     let child = group("child", std::slice::from_ref(&leaf));
     let mut middle = group("middle", &[]);
     middle.groups.push(child.name.clone());
@@ -336,7 +261,6 @@ fn deep_score_last_resort_keeps_every_attribution() {
             .as_ref()
             .unwrap()
             .attributions()
-            .iter()
             .map(|attribution| attribution.group.as_str())
             .collect::<Vec<_>>(),
         ["outer", "middle", "child"]
@@ -347,7 +271,7 @@ fn deep_score_last_resort_keeps_every_attribution() {
 fn selector_tcp_last_resort_keeps_the_chosen_member_chain() {
     let leaf = node("leaf");
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(leaf.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(leaf.id, ProbeDomain::Tcp, IpVersion::V4));
     let child = group("child", std::slice::from_ref(&leaf));
     let mut parent = selector_with_children("parent", std::slice::from_ref(&leaf), &["child"]);
     parent.default = Some("child".into());
@@ -365,7 +289,6 @@ fn selector_tcp_last_resort_keeps_the_chosen_member_chain() {
             .as_ref()
             .unwrap()
             .attributions()
-            .iter()
             .map(|attribution| attribution.group.as_str())
             .collect::<Vec<_>>(),
         ["child"],
@@ -376,7 +299,7 @@ fn selector_tcp_last_resort_keeps_the_chosen_member_chain() {
 fn duplicate_direct_leaf_stays_direct_on_last_resort() {
     let leaf = node("leaf");
     let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(leaf.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(leaf.id, ProbeDomain::Tcp, IpVersion::V4));
     let child = group("child", std::slice::from_ref(&leaf));
     let mut parent = group("parent", std::slice::from_ref(&leaf));
     parent.groups.push(child.name.clone());
@@ -395,197 +318,9 @@ fn duplicate_direct_leaf_stays_direct_on_last_resort() {
             .as_ref()
             .unwrap()
             .attributions()
-            .iter()
             .map(|attribution| attribution.group.as_str())
             .collect::<Vec<_>>(),
         ["parent"]
-    );
-}
-
-#[test]
-fn duplicate_leaf_paths_do_not_change_score_rank() {
-    let nodes = [node("a"), node("b")];
-    let mut bridge = group("bridge", std::slice::from_ref(&nodes[0]));
-    bridge.policy = GroupPolicy::Selector;
-    let mut parent = group("score", &nodes);
-    parent.groups.push(bridge.name.clone());
-    let manager = super::super::super::GroupManager::new(&[parent, bridge], &nodes);
-    let context = context("duplicate.example", IpVersion::V4);
-    finish_failure(&manager.selection_plan_for_target("score", &context));
-    assert_eq!(selected(&manager, &context), nodes[1].id);
-}
-
-#[test]
-fn aggregate_feedback_completion_and_cancellation_are_accounted_once() {
-    let leaf = node("leaf");
-    let manager = super::super::super::GroupManager::new(
-        &[group("score", std::slice::from_ref(&leaf))],
-        std::slice::from_ref(&leaf),
-    );
-    let feedback = manager
-        .feedback_for_node(
-            leaf.id,
-            ScoreSelectionContext::aggregate(
-                SelectionNetwork::Tcp,
-                ProbeDomain::Tcp,
-                IpVersion::V4,
-            ),
-        )
-        .unwrap();
-
-    drop(feedback.start());
-    assert_eq!(
-        manager
-            .score_state()
-            .aggregate_stats("score", SelectionNetwork::Tcp, leaf.id)
-            .unwrap_or_default(),
-        (0, 0)
-    );
-    let reporter = feedback.start();
-    reporter.setup_succeeded();
-    reporter.finish(ScoreOutcome::Success);
-    assert_eq!(
-        manager
-            .score_state()
-            .aggregate_stats("score", SelectionNetwork::Tcp, leaf.id),
-        Some((1, 0))
-    );
-}
-
-#[test]
-fn setup_only_success_does_not_become_usefulness_failure() {
-    let leaf = node("leaf");
-    let manager = super::super::super::GroupManager::new(
-        &[group("score", std::slice::from_ref(&leaf))],
-        std::slice::from_ref(&leaf),
-    );
-    let context = context("prepared.example", IpVersion::V4);
-    let feedback = manager.selection_plan_for_target("score", &context).entries[0]
-        .feedback
-        .clone()
-        .unwrap();
-    let reporter = feedback.begin().unwrap().start();
-    reporter.setup_succeeded();
-    reporter.finish_setup_only();
-    assert_eq!(
-        manager
-            .score_state()
-            .exact_useful_failures("score", &context, leaf.id),
-        Some(0)
-    );
-
-    let related = reporter.start_warmup(context.clone());
-    related.setup_succeeded();
-    related.finish_setup_only();
-
-    assert_eq!(
-        manager
-            .score_state()
-            .exact_useful_failures("score", &context, leaf.id),
-        Some(0)
-    );
-}
-
-#[test]
-fn setup_only_exact_samples_keep_aggregate_reliability() {
-    let nodes = [node("a"), node("b")];
-    let manager = super::super::super::GroupManager::new(&[group("score", &nodes)], &nodes);
-    for index in 0..8 {
-        let reporter = manager
-            .feedback_for_group_node(
-                "score",
-                nodes[0].id,
-                context(&format!("a-{index}.example"), IpVersion::V4),
-            )
-            .unwrap()
-            .start();
-        reporter.setup_succeeded();
-        reporter.tx(1);
-        reporter.rx(1);
-        reporter.finish(ScoreOutcome::Success);
-    }
-    let reporter = manager
-        .feedback_for_group_node("score", nodes[1].id, context("b.example", IpVersion::V4))
-        .unwrap()
-        .start();
-    reporter.setup_succeeded();
-    reporter.tx(1);
-    reporter.rx(1);
-    reporter.finish(ScoreOutcome::Success);
-
-    let target = context("prepared.example", IpVersion::V4);
-    for _ in 0..8 {
-        let reporter = manager
-            .feedback_for_group_node("score", nodes[0].id, target.clone())
-            .unwrap()
-            .start();
-        reporter.setup_succeeded();
-        reporter.finish_setup_only();
-    }
-
-    assert_eq!(
-        manager
-            .score_state()
-            .peek_rank(
-                "score",
-                &target,
-                &[&nodes[0], &nodes[1]],
-                Default::default()
-            )
-            .unwrap(),
-        0
-    );
-}
-
-#[test]
-fn setup_only_family_samples_keep_global_reliability() {
-    let nodes = [node("a"), node("b")];
-    let manager = super::super::super::GroupManager::new(&[group("score", &nodes)], &nodes);
-    for index in 0..8 {
-        let reporter = manager
-            .feedback_for_group_node(
-                "score",
-                nodes[0].id,
-                context(&format!("a-{index}.example"), IpVersion::V6),
-            )
-            .unwrap()
-            .start();
-        reporter.setup_succeeded();
-        reporter.tx(1);
-        reporter.rx(1);
-        reporter.finish(ScoreOutcome::Success);
-    }
-    let reporter = manager
-        .feedback_for_group_node("score", nodes[1].id, context("b.example", IpVersion::V6))
-        .unwrap()
-        .start();
-    reporter.setup_succeeded();
-    reporter.tx(1);
-    reporter.rx(1);
-    reporter.finish(ScoreOutcome::Success);
-
-    let reporter = manager
-        .feedback_for_group_node(
-            "score",
-            nodes[0].id,
-            context("prepared.example", IpVersion::V4),
-        )
-        .unwrap()
-        .start();
-    reporter.setup_succeeded();
-    reporter.finish_setup_only();
-
-    assert_eq!(
-        manager
-            .score_state()
-            .peek_rank(
-                "score",
-                &context("fresh.example", IpVersion::V4),
-                &[&nodes[0], &nodes[1]],
-                Default::default(),
-            )
-            .unwrap(),
-        0
     );
 }
 
@@ -608,365 +343,6 @@ fn compact_outcome_finds_nested_io_errors() {
 }
 
 #[test]
-fn exact_cache_has_a_hard_lru_bound() {
-    let node = node("a");
-    let manager = super::super::super::GroupManager::new(
-        &[group("score", std::slice::from_ref(&node))],
-        std::slice::from_ref(&node),
-    );
-    for index in 0..=EXACT_CAPACITY {
-        finish_success(&manager.selection_plan_for_target(
-            "score",
-            &context(&format!("{index}.example"), IpVersion::V4),
-        ));
-    }
-    assert_eq!(manager.score_state().exact_len(), EXACT_CAPACITY);
-}
-
-#[test]
-fn setup_failure_switches_to_the_other_candidate() {
-    let nodes = [node("a"), node("b")];
-    let manager = super::super::super::GroupManager::new(&[group("score", &nodes)], &nodes);
-    let context = context("failure.example", IpVersion::V4);
-
-    let first = manager.selection_plan_for_target("score", &context);
-    assert_eq!(first.entries[0].node.id, nodes[0].id);
-    finish_failure(&first);
-    assert_eq!(selected(&manager, &context), nodes[1].id);
-}
-
-#[test]
-fn inflight_exact_attempt_does_not_mask_aggregate_reliability() {
-    let nodes = [node("a"), node("b")];
-    let manager = super::super::super::GroupManager::new(&[group("score", &nodes)], &nodes);
-    let aggregate =
-        ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
-    manager
-        .feedback_for_group_node("score", nodes[0].id, aggregate.clone())
-        .unwrap()
-        .start()
-        .setup_failed(ScoreOutcome::Other);
-    let good = manager
-        .feedback_for_group_node("score", nodes[1].id, aggregate)
-        .unwrap()
-        .start();
-    good.setup_succeeded();
-    good.finish_setup_only();
-    let target = context("inflight.example", IpVersion::V4);
-    let inflight = manager
-        .feedback_for_group_node("score", nodes[0].id, target.clone())
-        .unwrap()
-        .start();
-
-    assert_eq!(selected(&manager, &target), nodes[1].id);
-
-    drop(inflight);
-}
-
-#[test]
-fn network_target_and_family_buckets_are_isolated() {
-    let nodes = [node("a"), node("b")];
-    let manager = super::super::super::GroupManager::new(&[group("score", &nodes)], &nodes);
-    let tcp_a_v4 = context("a.example", IpVersion::V4);
-    finish_failure(&manager.selection_plan_for_target("score", &tcp_a_v4));
-
-    let mut udp_a_v4 = tcp_a_v4.clone();
-    udp_a_v4.network = SelectionNetwork::Udp;
-    udp_a_v4.probe_domain = ProbeDomain::DataUdp;
-    let tcp_b_v4 = context("b.example", IpVersion::V4);
-    let tcp_a_v6 = context("a.example", IpVersion::V6);
-    let state = manager.score_state();
-
-    assert_eq!(
-        state.exact_stats("score", &tcp_a_v4, nodes[0].id),
-        Some((0, 1))
-    );
-    for untouched in [&udp_a_v4, &tcp_b_v4, &tcp_a_v6] {
-        assert_eq!(state.exact_stats("score", untouched, nodes[0].id), None);
-    }
-    finish_success(&manager.selection_plan_for_target("score", &tcp_b_v4));
-    assert_eq!(
-        state.exact_stats("score", &tcp_b_v4, nodes[1].id),
-        Some((1, 0))
-    );
-    assert_eq!(state.exact_stats("score", &tcp_a_v4, nodes[1].id), None);
-}
-
-#[test]
-fn dead_candidate_is_excluded_before_scoring() {
-    let nodes = [node("a"), node("b")];
-    let alive = Arc::new(super::super::super::AliveDialerSet::new());
-    alive.report_unavailable_forced(nodes[0].id, ProbeDomain::Tcp, IpVersion::V4);
-    let manager = super::super::super::GroupManager::with_alive_set(
-        &[group("score", &nodes)],
-        &nodes,
-        Some(alive),
-    );
-
-    assert_eq!(
-        selected(&manager, &context("dead.example", IpVersion::V4)),
-        nodes[1].id
-    );
-}
-
-#[test]
-fn aggregate_cache_has_a_hard_lru_bound() {
-    let state = ScorePolicyState::default();
-    let node_id = node("a").id;
-    let context =
-        ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
-    let memberships: Vec<_> = (0..=AGGREGATE_CAPACITY)
-        .map(|index| (format!("group-{index}"), node_id))
-        .collect();
-    state.publish_membership(memberships.iter().cloned());
-    for (group, node_id) in memberships {
-        drop(state.start(&context, &[ScoreAttribution { group, node_id }]));
-    }
-    assert_eq!(state.inner.lock().aggregate.len(), AGGREGATE_CAPACITY);
-    assert_eq!(state.inner.lock().aggregate_evictions, 1);
-    assert_eq!(state.inner.lock().exact_evictions, 0);
-}
-
-#[test]
-fn stale_exact_completion_does_not_mutate_recreated_cell() {
-    let node = node("a");
-    let manager = super::super::super::GroupManager::new(
-        &[group("score", std::slice::from_ref(&node))],
-        std::slice::from_ref(&node),
-    );
-    let evicted = context("evicted.example", IpVersion::V4);
-    let reporter = manager.selection_plan_for_target("score", &evicted).entries[0]
-        .feedback
-        .as_ref()
-        .unwrap()
-        .begin()
-        .unwrap()
-        .start();
-    for index in 0..EXACT_CAPACITY {
-        let context = context(&format!("{index}.example"), IpVersion::V4);
-        finish_success(&manager.selection_plan_for_target("score", &context));
-    }
-    let replacement = manager.selection_plan_for_target("score", &evicted).entries[0]
-        .feedback
-        .as_ref()
-        .unwrap()
-        .begin()
-        .unwrap()
-        .start();
-    reporter.setup_succeeded();
-    reporter.tx(1);
-    reporter.rx(1);
-    reporter.finish(ScoreOutcome::Success);
-    assert_eq!(
-        manager
-            .score_state()
-            .exact_stats("score", &evicted, node.id),
-        Some((0, 0))
-    );
-    replacement.setup_succeeded();
-    replacement.tx(1);
-    replacement.rx(1);
-    replacement.finish(ScoreOutcome::Success);
-    assert_eq!(
-        manager
-            .score_state()
-            .exact_stats("score", &evicted, node.id),
-        Some((1, 0))
-    );
-}
-
-#[test]
-fn stale_aggregate_completion_does_not_mutate_recreated_cell() {
-    let state = ScorePolicyState::default();
-    let node_id = node("a").id;
-    let context =
-        ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
-    let memberships: Vec<_> = (0..=AGGREGATE_CAPACITY)
-        .map(|index| (format!("group-{index}"), node_id))
-        .collect();
-    state.publish_membership(memberships.iter().cloned());
-    let evicted = ScoreAttribution {
-        group: memberships[0].0.clone(),
-        node_id,
-    };
-    let mut stale_cells = state.start(&context, std::slice::from_ref(&evicted));
-    for (group, node_id) in memberships.iter().skip(1) {
-        drop(state.start(
-            &context,
-            &[ScoreAttribution {
-                group: group.clone(),
-                node_id: *node_id,
-            }],
-        ));
-    }
-    let mut current_cells = state.start(&context, std::slice::from_ref(&evicted));
-    let rx_at = Instant::now();
-    let sample = FlowSample {
-        outcome: ScoreOutcome::Success,
-        setup: Some(Duration::ZERO),
-        source: ScoreSource::Traffic,
-        tx: 1,
-        rx: 1,
-        eligible_rx_at: Some(rx_at),
-        count_usefulness: true,
-    };
-    state.finish(
-        &context,
-        std::slice::from_ref(&evicted),
-        &mut stale_cells,
-        &sample,
-    );
-    assert_eq!(state.inner.lock().aggregate.len(), AGGREGATE_CAPACITY);
-    assert_eq!(
-        state.aggregate_stats(&evicted.group, SelectionNetwork::Tcp, node_id),
-        Some((0, 0))
-    );
-    state.finish(
-        &context,
-        std::slice::from_ref(&evicted),
-        &mut current_cells,
-        &sample,
-    );
-    assert_eq!(
-        state.aggregate_stats(&evicted.group, SelectionNetwork::Tcp, node_id),
-        Some((1, 0))
-    );
-}
-
-#[test]
-fn builtin_direct_final_is_valid_feedback_membership() {
-    let mut outer = group("outer", &[]);
-    outer.final_outbound = Some(honk_config::Config::BUILTIN_DIRECT_NODE.into());
-    let manager = super::super::super::GroupManager::new(&[outer], &[]);
-    let context = context("final-direct.example", IpVersion::V4);
-    let feedback = manager
-        .feedback_for_group_node(
-            "outer",
-            honk_config::config::DIRECT_NODE_ID,
-            context.clone(),
-        )
-        .unwrap();
-    let reporter = feedback.start();
-    reporter.setup_succeeded();
-    reporter.tx(1);
-    reporter.rx(1);
-    reporter.finish(ScoreOutcome::Success);
-    assert!(manager.score_state().has_exact(
-        "outer",
-        &context,
-        honk_config::config::DIRECT_NODE_ID
-    ));
-}
-
-#[test]
-fn aggregate_display_does_not_advance_nested_load_balance() {
-    let nodes = [node("a"), node("b")];
-    let mut child = group("child", &nodes);
-    child.policy = GroupPolicy::LoadBalance;
-    let mut parent = group("parent", &[]);
-    parent.groups.push(child.name.clone());
-    let manager = super::super::super::GroupManager::new(&[parent, child], &nodes);
-
-    assert_eq!(
-        manager.get_score_selection_for_network("parent", SelectionNetwork::Tcp),
-        Some("child".into())
-    );
-    assert_eq!(manager.select_node("child").unwrap().id, nodes[0].id);
-}
-
-#[test]
-fn late_completion_keeps_extant_member_and_drops_deleted_member() {
-    let nodes = [node("a"), node("b")];
-    let old = super::super::super::GroupManager::new(&[group("score", &nodes)], &nodes);
-    let context = context("reload.example", IpVersion::V4);
-    let reporter_a = old.selection_plan_for_target("score", &context).entries[0]
-        .feedback
-        .as_ref()
-        .unwrap()
-        .begin()
-        .unwrap()
-        .start();
-    finish_success(&old.selection_plan_for_target("score", &context));
-    let reporter_b = old.selection_plan_for_target("score", &context).entries[0]
-        .feedback
-        .as_ref()
-        .unwrap()
-        .begin()
-        .unwrap()
-        .start();
-    let state = old.score_state();
-    let replacement = super::super::super::GroupManager::with_alive_set_and_score_state(
-        &[group("score", &nodes[..1])],
-        &nodes[..1],
-        None,
-        Arc::clone(&state),
-    );
-    replacement.publish_score_membership();
-
-    for reporter in [&reporter_a, &reporter_b] {
-        reporter.setup_succeeded();
-        reporter.tx(1);
-        reporter.rx(1);
-        reporter.finish(ScoreOutcome::Success);
-    }
-    assert!(state.has_exact("score", &context, nodes[0].id));
-    assert!(!state.has_exact("score", &context, nodes[1].id));
-}
-
-#[test]
-fn final_outbound_late_completion_keeps_extant_leaf_and_drops_deleted_leaf() {
-    let leaves = [node("final-a"), node("final-b")];
-    let mut final_group = group("final-group", &leaves);
-    final_group.policy = GroupPolicy::Selector;
-    let mut outer = group("outer", &[]);
-    outer.final_outbound = Some(final_group.name.clone());
-    let old =
-        super::super::super::GroupManager::new(&[outer.clone(), final_group.clone()], &leaves);
-    let context = context("final.example", IpVersion::V4);
-    let reporter_a = old
-        .feedback_for_group_node("outer", leaves[0].id, context.clone())
-        .unwrap()
-        .start();
-    let reporter_b = old
-        .feedback_for_group_node("outer", leaves[1].id, context.clone())
-        .unwrap()
-        .start();
-    let state = old.score_state();
-    assert!(
-        state
-            .inner
-            .lock()
-            .valid
-            .contains(&("outer".into(), leaves[0].id))
-    );
-    assert!(
-        state
-            .inner
-            .lock()
-            .valid
-            .contains(&("outer".into(), leaves[1].id))
-    );
-
-    final_group.nodes.retain(|node_id| *node_id == leaves[0].id);
-    let replacement = super::super::super::GroupManager::with_alive_set_and_score_state(
-        &[outer, final_group],
-        std::slice::from_ref(&leaves[0]),
-        None,
-        Arc::clone(&state),
-    );
-    replacement.publish_score_membership();
-    for reporter in [&reporter_a, &reporter_b] {
-        reporter.setup_succeeded();
-        reporter.tx(1);
-        reporter.rx(1);
-        reporter.finish(ScoreOutcome::Success);
-    }
-
-    assert!(state.has_exact("outer", &context, leaves[0].id));
-    assert!(!state.has_exact("outer", &context, leaves[1].id));
-}
-
-#[test]
 fn urltest_retry_plan_keeps_the_group_in_the_selection_chain() {
     let nodes = [node("a"), node("b")];
     let mut auto = group("auto", &nodes);
@@ -975,13 +351,186 @@ fn urltest_retry_plan_keeps_the_group_in_the_selection_chain() {
 
     let context = context("retry.example", IpVersion::V4);
     let ordinary = manager.selection_plan_for_target("auto", &context);
-    let retry = manager.urltest_retry_plan_for_target("auto", &context, None);
+    let retry = manager.urltest_retry_dial_plan("auto", &context, None).0;
 
     assert_eq!(ordinary.entries[0].selection_chain[0], "auto");
     for entry in &retry.entries {
         assert_eq!(
             entry.selection_chain[0], "auto",
             "the retry plan promises the same chain as an ordinary plan"
+        );
+    }
+}
+
+#[test]
+fn affinity_projected_child_rejects_speculation_even_for_a_committed_leaf() {
+    use crate::alive::{AliveDialerSet, HealthSignal::ForceDown};
+    use crate::group::{
+        SelectionNetwork::{Tcp, Udp},
+        SelectorMember, SelectorNetworks,
+    };
+    let nodes = [node("a"), node("b"), node("c")];
+    let alive = Arc::new(AliveDialerSet::new());
+    let m = GroupManager::with_alive_set(
+        &[
+            group_with_children("parent", &[], &["child"]),
+            group("child", &nodes),
+        ],
+        &nodes,
+        Some(alive.clone()),
+    );
+    let ctx = ScoreSelectionContext::aggregate(Udp, ProbeDomain::DataUdp, IpVersion::V4);
+    let route = |spec| {
+        m.dial_plan_with_routes("parent", &ctx, None, false, spec)
+            .0
+            .entries[0]
+            .feedback
+            .clone()
+            .unwrap()
+    };
+    let now = Instant::now();
+    m.selection_plan_for_target("parent", &context("web", IpVersion::V4));
+    assert!(route(true).speculate(now).is_err());
+    for name in ["parent", "child"] {
+        assert!(m.shard(name, Udp).unwrap().lock().hot.is_empty());
+    }
+    route(false).admit(now).unwrap();
+    assert!(route(true).speculate(now).is_ok());
+    for d in [ProbeDomain::DataUdp, ProbeDomain::DnsUdp] {
+        alive.apply_signal(ForceDown(nodes[2].id, d, IpVersion::V4));
+    }
+    let snapshot = || {
+        ["parent", "child"].map(|name| {
+            let s = m.shard(name, Udp).unwrap().lock();
+            (s.epoch, s.winner, s.coverage, s.counts, s.starts)
+        })
+    };
+    let before = snapshot();
+    assert!(route(true).speculate(now).is_err());
+    assert_eq!(snapshot(), before);
+    m.publish_override(
+        "child",
+        &SelectorMember::Node(nodes[1].id),
+        SelectorNetworks::Tcp,
+    )
+    .unwrap()
+    .run_callbacks();
+    let plan = m.dial_plan_with_routes("parent", &ctx, None, false, true).0;
+    assert_eq!(plan.entries[0].node.id, nodes[1].id);
+    assert_eq!(snapshot(), before);
+    route(false).admit(now).unwrap();
+    assert_eq!(
+        m.shard("child", Udp).unwrap().lock().winner,
+        Some(nodes[1].id)
+    );
+    assert_eq!(
+        m.shard("parent", Tcp).unwrap().lock().winner,
+        Some(nodes[0].id)
+    );
+}
+
+#[test]
+fn temporary_child_choice_requires_the_original_parent_slot() {
+    let nodes = [node("a"), node("b")];
+    let [a, b] = nodes.each_ref().map(|n| n.id);
+    let groups = [
+        group_with_children("parent", &[], &["child"]),
+        group("child", &nodes),
+    ];
+    let manager = GroupManager::new(&groups, &nodes);
+    let ctx = context("avoid.example", IpVersion::V4);
+    let select = || manager.selection_plan_for_target("parent", &ctx);
+    assert_eq!(select().entries[0].node.id, a);
+    let parent = manager.shard("parent", ctx.network).unwrap();
+    let epoch = parent.lock().epoch;
+    let now = Instant::now();
+    for _ in 0..2 {
+        manager
+            .score_route_for_group("child", a, ctx.clone())
+            .unwrap()
+            .admit(now)
+            .unwrap()
+            .finish(ScoreOutcome::TargetFailure, true, false, now);
+    }
+    let pick = || {
+        let entry = select().entries.pop().unwrap();
+        assert_eq!(entry.selection_chain, ["parent", "child", "b"]);
+        let route = entry.feedback.unwrap();
+        assert_eq!(
+            route
+                .attributions()
+                .map(|a| (a.group.as_str(), a.node_id))
+                .collect::<Vec<_>>(),
+            [("parent", b), ("child", b)]
+        );
+        route
+    };
+    let held = pick();
+    let admitted = pick().admit(now).unwrap();
+    admitted.replied(now);
+    let rebound = admitted.origin().rebind(ctx.clone()).unwrap();
+    admitted.finish(ScoreOutcome::Success, true, true, now);
+    let before = parent.lock().coverage;
+    assert!(pick().speculate(now).is_err());
+    {
+        let mut s = parent.lock();
+        assert_eq!(s.coverage.usable_selections, before.usable_selections + 1);
+        assert_eq!((s.hot.len(), s.epoch, s.winner), (1, epoch, Some(a)));
+        assert!(s.contains(a) && !s.contains(b));
+        // Revoke just the parent anchor. The child and both circuits remain available.
+        s.install(Vec::new(), None, now);
+    }
+    assert!(
+        held.admit(now).is_err(),
+        "withdrawn anchor admitted the temporary leaf"
+    );
+    assert!(rebound.admit(now).is_err());
+    assert_eq!(pick().admit(now).unwrap().origin().attributions().len(), 2);
+}
+
+#[test]
+fn temporary_child_choice_rechecks_both_circuits_and_parent_avoidance() {
+    let nodes = [node("a"), node("b")];
+    let [a, b] = nodes.each_ref().map(|n| n.id);
+    for (blocked, outcome) in [
+        (a, ScoreOutcome::NodeFailure),
+        (b, ScoreOutcome::NodeFailure),
+        (b, ScoreOutcome::TargetFailure),
+    ] {
+        let manager = GroupManager::new(
+            &[group_with_children("p", &[], &["c"]), group("c", &nodes)],
+            &nodes,
+        );
+        let ctx = context("avoid.example", IpVersion::V4);
+        let now = Instant::now();
+        let pick = || manager.selection_plan_for_target("p", &ctx);
+        assert_eq!(pick().entries[0].node.id, a);
+        for _ in 0..2 {
+            manager
+                .score_route_for_group("c", a, ctx.clone())
+                .unwrap()
+                .admit(now)
+                .unwrap()
+                .finish(ScoreOutcome::TargetFailure, true, false, now);
+        }
+        let held = pick().entries.pop().unwrap().feedback.unwrap();
+        for _ in 0..3 {
+            manager
+                .score_route_for_group("p", blocked, ctx.clone())
+                .unwrap()
+                .admit(now)
+                .unwrap()
+                .finish(outcome, true, false, now);
+        }
+        assert!(held.admit(now + Duration::from_secs(301)).is_err());
+        assert!(pick().entries.is_empty());
+        assert_eq!(
+            manager
+                .shard("p", ctx.network)
+                .unwrap()
+                .lock()
+                .recovery_starts,
+            0
         );
     }
 }

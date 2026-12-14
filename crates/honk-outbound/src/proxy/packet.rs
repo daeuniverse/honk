@@ -1,9 +1,124 @@
-use async_trait::async_trait;
 use std::fmt::Debug;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::task::{Context, Poll};
 
 use super::AsyncReadWrite;
+
+pub(super) mod frames;
+mod operation;
+pub use operation::PacketOperation;
+
+pub type PacketAuthority<'a> = Option<&'a (dyn Fn() -> bool + Send + Sync)>;
+
+pub(crate) async fn while_current<T>(
+    current: PacketAuthority<'_>,
+    operation: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    let Some(current) = current else {
+        return operation.await;
+    };
+    let mut operation = std::pin::pin!(operation);
+    std::future::poll_fn(|cx| {
+        if current() {
+            operation.as_mut().poll(cx)
+        } else {
+            Poll::Ready(Err(super::PacketRejection::Cancelled.into()))
+        }
+    })
+    .await
+}
+
+/// A checked first packet retains its original selection authority through handoff.
+#[derive(Clone, Copy)]
+pub struct PacketSend<'a> {
+    pub destination: Option<(SocketAddr, Option<&'a str>)>,
+    pub data: &'a [u8],
+    pub confirmed: bool,
+    pub admitted: Option<&'a AtomicBool>,
+    pub current: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+}
+
+impl<'a> PacketSend<'a> {
+    pub(super) fn refusal(&self, supports_checked: bool) -> Option<super::PacketRejection> {
+        let current = self.current?;
+        if !supports_checked {
+            Some(super::PacketRejection::Policy)
+        } else {
+            (!current()).then_some(super::PacketRejection::Cancelled)
+        }
+    }
+
+    pub(super) fn target(
+        self,
+        addr: SocketAddr,
+        domain: Option<&'a str>,
+    ) -> (SocketAddr, Option<&'a str>) {
+        self.destination.unwrap_or((addr, domain))
+    }
+
+    fn fixed(data: &'a [u8], confirmed: bool) -> Self {
+        Self {
+            destination: None,
+            data,
+            confirmed,
+            admitted: None,
+            current: None,
+        }
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stateful sends must remain allocation-free across Pending"
+)]
+pub enum SendUdpFuture<'a> {
+    Atomic(
+        &'a dyn AtomicDatagrams,
+        SocketAddr,
+        Option<&'a str>,
+        PacketSend<'a>,
+    ),
+    Stateful(PacketOperation<'a, io::Result<()>>),
+    Rejected(super::PacketRejection),
+}
+
+impl<'a> SendUdpFuture<'a> {
+    pub fn stateful(op: impl Future<Output = io::Result<()>> + Send + 'a) -> Self {
+        Self::Stateful(PacketOperation::new(op))
+    }
+}
+
+impl Future for SendUdpFuture<'_> {
+    type Output = io::Result<()>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        use std::task::{Poll, ready};
+        // SAFETY: inline operations stay pinned in their variant; no arm is moved or replaced.
+        match unsafe { self.get_unchecked_mut() } {
+            Self::Stateful(op) => unsafe { Pin::new_unchecked(op) }.poll(cx),
+            Self::Rejected(reason) => Poll::Ready(Err((*reason).into())),
+            Self::Atomic(io, target, domain, send) => {
+                if send.current.is_some_and(|authority| !authority()) {
+                    return Poll::Ready(Err(super::PacketRejection::Cancelled.into()));
+                }
+                let n = ready!(io.poll_send_batch(cx, *target, *domain, &[send.data])).map_err(
+                    |e| match e {
+                        BatchSendError::Io(e) => e,
+                        BatchSendError::Fragmented => io::Error::new(io::ErrorKind::Unsupported, e),
+                    },
+                )?;
+                assert_eq!(n, 1, "invalid atomic UDP prefix");
+                if let Some(admitted) = send.admitted {
+                    admitted.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
 
 /// Snapshot identifying one asynchronous QUIC packet send.
 ///
@@ -91,7 +206,6 @@ impl Drop for QuicSendAttempt<'_> {
 /// protocols wrap a real `UdpSocket`; tunnel protocols implement their
 /// framing directly on the tunnel instead of bouncing datagrams through a
 /// loopback socket pair (extra FD + 1–2 copies per packet).
-#[async_trait]
 pub trait PacketTransport: Send + Sync + Debug {
     /// The relay target a flow reports as its destination.
     fn relay_addr(&self) -> SocketAddr;
@@ -100,25 +214,52 @@ pub trait PacketTransport: Send + Sync + Debug {
     fn allows_full_cone_replies(&self) -> bool {
         false
     }
+    /// Present only when sends can name an independent wire destination.
+    fn multi_target(&self) -> Option<&dyn MultiTargetTransport> {
+        None
+    }
+    /// Maximum application datagram the carrier can accept for its relay target.
+    fn max_payload_size(&self) -> u16 {
+        65_507
+    }
+    fn quic_path(&self) -> Option<crate::quic::QuicPathRef<'_>> {
+        None
+    }
     /// Per-packet send deadline. QUIC transports derive this from SRTT;
     /// non-QUIC transports retain the five-second driver default.
     fn send_timeout(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(5)
+        self.quic_path()
+            .map_or(std::time::Duration::from_secs(5), |p| p.0.send_timeout())
     }
     /// Capture the ACK baseline before an asynchronous QUIC send begins.
     fn record_quic_send_started(&self) -> QuicSendToken {
-        QuicSendToken::INACTIVE
+        self.quic_path()
+            .map_or(QuicSendToken::INACTIVE, |p| p.0.record_send_started(p.1))
     }
     /// Record a packet accepted by the QUIC transport; the path watchdog
     /// waits for its ACK before declaring a black hole.
-    fn record_quic_send_success(&self, _token: QuicSendToken) {}
+    fn record_quic_send_success(&self, token: QuicSendToken) {
+        if let Some(path) = self.quic_path() {
+            path.0.record_send_success(token, path.1);
+        }
+    }
     /// Record a QUIC packet wait that reached its deadline.
-    fn record_quic_send_timeout(&self, _token: QuicSendToken) {}
+    fn record_quic_send_timeout(&self, token: QuicSendToken) {
+        if let Some(path) = self.quic_path()
+            && path.0.record_send_timeout(token, path.1)
+        {
+            crate::quic::record_quic_send_timeout();
+        }
+    }
     /// Record a non-timeout send failure so a failed send cannot arm a path wait.
-    fn record_quic_send_failure(&self, _token: QuicSendToken) {}
-    /// Whether this transport's shared QUIC path was retired by the watchdog.
-    fn quic_path_stalled(&self) -> bool {
-        false
+    fn record_quic_send_failure(&self, token: QuicSendToken) {
+        if let Some(path) = self.quic_path() {
+            path.0.record_send_failure(token);
+        }
+    }
+    /// A watchdog-confirmed stall, not a later close or an unrelated stream error.
+    fn quic_stall_episode(&self) -> Option<u64> {
+        self.quic_path().and_then(|path| path.0.stall_episode())
     }
     /// Whether a driver send deadline is packet-local congestion rather than
     /// evidence that the tunnel died. Stream-framed transports keep the safe
@@ -126,52 +267,268 @@ pub trait PacketTransport: Send + Sync + Debug {
     fn send_timeout_is_congestion(&self) -> bool {
         false
     }
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()>;
-    /// Stronger admission for a flow's first datagram. Queue-backed tunnels
-    /// override this to complete only after their writer flushes the packet.
-    async fn send_packet_confirmed(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_packet(data).await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a>;
+
+    fn send_packet<'a>(&'a self, data: &'a [u8]) -> SendUdpFuture<'a> {
+        self.start_send(PacketSend::fixed(data, false))
     }
-    /// Admit the first datagram under its selecting route's authority.
-    async fn send_packet_checked(
-        &self,
-        _data: &[u8],
-        _current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        Err(super::PacketRejection::Policy.into())
+
+    fn send_packet_confirmed<'a>(&'a self, data: &'a [u8]) -> SendUdpFuture<'a> {
+        self.start_send(PacketSend::fixed(data, true))
     }
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)>;
+
+    fn send_packet_checked<'a>(
+        &'a self,
+        data: &'a [u8],
+        current: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> SendUdpFuture<'a> {
+        self.start_send(PacketSend {
+            current: Some(current),
+            ..PacketSend::fixed(data, true)
+        })
+    }
+    fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a>;
+    fn recv_packet<'a>(&'a self, buf: &'a mut [u8]) -> RecvPacket<'a> {
+        RecvPacket(self.receive(PacketSlots::One(buf)))
+    }
+    fn recv_packets<'a>(&'a self, slots: &'a mut [DatagramSlot]) -> RecvDatagrams<'a> {
+        use futures_util::FutureExt;
+        let n = slots.len().min(MAX_NATIVE_DATAGRAMS);
+        self.receive(PacketSlots::Batch(&mut slots[..n]))
+            .map(|r| r.map(|(n, _)| n))
+    }
+    /// A backlog hint, not proof that another complete datagram is ready.
+    fn receive_backlog(&self) -> bool {
+        false
+    }
 }
 
+pub struct RecvPacket<'a>(RecvUdpFuture<'a>);
+
+impl Future for RecvPacket<'_> {
+    type Output = io::Result<(usize, SocketAddr)>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: the newtype does not move or replace the pinned receive operation.
+        unsafe { self.map_unchecked_mut(|op| &mut op.0) }
+            .poll_recv_batch(cx)
+            .map_ok(|(_, peer)| peer.expect("scalar receive reports its peer"))
+    }
+}
+
+pub type RecvDatagrams<'a> = futures_util::future::Map<
+    RecvUdpFuture<'a>,
+    fn(io::Result<ReceivedBatch>) -> io::Result<usize>,
+>;
+
+pub enum PacketSlots<'a> {
+    One(&'a mut [u8]),
+    Batch(&'a mut [DatagramSlot]),
+}
+
+pub type ReceivedBatch = (usize, Option<(usize, SocketAddr)>);
+pub type RecvUdpFuture<'a> = PacketOperation<'a, io::Result<ReceivedBatch>, 288>;
+
+impl PacketSlots<'_> {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::One(_) => 1,
+            Self::Batch(s) => s.len().min(MAX_NATIVE_DATAGRAMS),
+        }
+    }
+    pub(crate) fn split(&mut self) -> io::Result<(&mut [u8], &mut [DatagramSlot])> {
+        match self {
+            Self::One(buf) => Ok((buf, &mut [])),
+            Self::Batch(slots) => {
+                let n = slots.len().min(MAX_NATIVE_DATAGRAMS);
+                let (first, rest) = slots[..n]
+                    .split_first_mut()
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                Ok((&mut first.wire, rest))
+            }
+        }
+    }
+    pub fn first(&mut self) -> io::Result<&mut [u8]> {
+        self.split().map(|(first, _)| first)
+    }
+
+    pub fn filled(&mut self, packet: (usize, SocketAddr)) -> ReceivedBatch {
+        if let Self::Batch(slots) = self {
+            slots[0].packet = Ok(Some((0..packet.0, packet.1)));
+        }
+        (1, Some(packet))
+    }
+
+    pub(super) fn tail(
+        &mut self,
+        first: (usize, SocketAddr),
+        mut take: impl FnMut(&mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>>,
+    ) -> ReceivedBatch {
+        let mut result = self.filled(first);
+        if let Self::Batch(slots) = self {
+            for slot in slots.iter_mut().take(MAX_NATIVE_DATAGRAMS).skip(1) {
+                slot.packet = match take(&mut slot.wire) {
+                    Ok(Some((len, peer))) => Ok(Some((0..len, peer))),
+                    Ok(None) => break,
+                    Err(error) => {
+                        result.0 += 1;
+                        slot.packet = Err(error);
+                        break;
+                    }
+                };
+                result.0 += 1;
+            }
+        }
+        result
+    }
+}
+
+impl RecvUdpFuture<'_> {
+    pub fn poll_recv_batch(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<ReceivedBatch>> {
+        self.poll(cx)
+    }
+}
+
+/// One caller-owned wire buffer. A batch preserves each datagram's decode result in arrival order.
+#[derive(Debug)]
+pub struct DatagramSlot {
+    pub wire: Box<[u8]>,
+    pub packet: io::Result<Option<(std::ops::Range<usize>, SocketAddr)>>,
+}
+
+impl DatagramSlot {
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            wire: vec![0; bytes].into_boxed_slice(),
+            packet: Ok(None),
+        }
+    }
+    pub fn take_packet(&mut self) -> io::Result<Option<(&[u8], SocketAddr)>> {
+        let Some((range, peer)) = std::mem::replace(&mut self.packet, Ok(None))? else {
+            return Ok(None);
+        };
+        let payload = self.wire.get(range).ok_or(io::ErrorKind::InvalidData)?;
+        Ok(Some((payload, peer)))
+    }
+}
+
+/// Maximum number of datagrams submitted in one native I/O turn.
+pub const MAX_NATIVE_DATAGRAMS: usize = 16;
+#[derive(Debug, thiserror::Error)]
+pub enum BatchSendError {
+    /// Nothing was submitted. Resume this application datagram through its stateful sender.
+    #[error("head requires multiple datagram frames")]
+    Fragmented,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// Atomic same-view datagrams: one serialized sender and one receiver per association.
+/// On success the nonempty prefix is committed; Pending and Err commit nothing.
+pub trait AtomicDatagrams: Send + Sync {
+    fn poll_send_batch(
+        &self,
+        cx: &mut Context<'_>,
+        target: SocketAddr,
+        domain: Option<&str>,
+        payloads: &[&[u8]],
+    ) -> Poll<Result<usize, BatchSendError>>;
+}
+
+pub type SourceSendReadiness<'a> =
+    futures_util::future::Either<std::future::Ready<bool>, PacketOperation<'a, bool, 192>>;
+
+#[cfg(test)]
+impl dyn AtomicDatagrams + '_ {
+    pub fn send_one<'a>(
+        &'a self,
+        target: SocketAddr,
+        domain: Option<&'a str>,
+        data: &'a [u8],
+        admitted: Option<&'a AtomicBool>,
+        current: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    ) -> SendUdpFuture<'a> {
+        SendUdpFuture::Atomic(
+            self,
+            target,
+            domain,
+            PacketSend {
+                destination: Some((target, domain)),
+                data,
+                confirmed: true,
+                admitted,
+                current,
+            },
+        )
+    }
+}
 /// One logical UDP association that can address any destination, the unit a
 /// core source scope shares across a client's destinations. Replies must carry
 /// the real peer from [`PacketTransport::recv_packet`], never a captured target.
-///
-/// Implementors give `send_packet` and `send_to` one unboxed inherent helper so
-/// the ordinary path pays no second `async_trait` boxing.
-#[async_trait]
 pub trait MultiTargetTransport: PacketTransport {
+    /// Keep the echoed port of the dialed name for a hopping QUIC association's source filter.
+    fn enable_dialed_domain_reply_ports(&self);
+
+    fn rejects_empty_first_datagram(&self) -> bool {
+        false
+    }
+    fn is_interruption(&self, error: &io::Error) -> bool {
+        super::is_frame_interrupted(error)
+    }
+    fn reuse_attachment(&self) -> Option<Option<SocketAddr>> {
+        Some(self.carrier_addr())
+    }
+    /// This association spent its finite stream budget; a fresh session may replace it.
+    fn budget_exhausted(&self) -> bool {
+        false
+    }
+    fn send_usable(&self) -> SourceSendReadiness<'_> {
+        futures_util::future::Either::Left(std::future::ready(
+            !self.frame_stream_torn() && !self.budget_exhausted(),
+        ))
+    }
+
+    /// Optional atomic wire I/O; joined stream carriers retain their original send future.
+    fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
+        None
+    }
     /// `domain` is the name the flow was dialed by, when any. `confirmed`
     /// requests the first-datagram admission of [`PacketTransport::send_packet_confirmed`];
     /// `admitted` is set once the datagram reached the wire path.
-    async fn send_to(
-        &self,
+    fn send_to<'a>(
+        &'a self,
         target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
+        domain: Option<&'a str>,
+        data: &'a [u8],
         confirmed: bool,
-        admitted: Option<&std::sync::atomic::AtomicBool>,
-    ) -> std::io::Result<()>;
-    /// Admit the first datagram of a routed view on this shared source.
-    async fn send_to_checked(
-        &self,
-        _target: SocketAddr,
-        _domain: Option<&str>,
-        _data: &[u8],
-        _admitted: Option<&std::sync::atomic::AtomicBool>,
-        _current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        Err(super::PacketRejection::Policy.into())
+        admitted: Option<&'a AtomicBool>,
+    ) -> SendUdpFuture<'a> {
+        self.start_send(PacketSend {
+            destination: Some((target, domain)),
+            data,
+            confirmed,
+            admitted,
+            current: None,
+        })
+    }
+
+    fn send_to_checked<'a>(
+        &'a self,
+        target: SocketAddr,
+        domain: Option<&'a str>,
+        data: &'a [u8],
+        admitted: Option<&'a AtomicBool>,
+        current: &'a (dyn Fn() -> bool + Send + Sync),
+    ) -> SendUdpFuture<'a> {
+        self.start_send(PacketSend {
+            destination: Some((target, domain)),
+            data,
+            confirmed: true,
+            admitted,
+            current: Some(current),
+        })
     }
     /// Server address reported when a shared association is reused.
     fn carrier_addr(&self) -> Option<SocketAddr> {
@@ -184,21 +541,24 @@ pub trait MultiTargetTransport: PacketTransport {
     }
 }
 
-/// A single send owns `admitted`. After the backend takes custody, poll the
-/// same future through its acknowledgement even if the selection changes.
-pub(crate) async fn send_with_admission_check(
-    send: impl Future<Output = std::io::Result<()>>,
-    admitted: &std::sync::atomic::AtomicBool,
-    current: &(dyn Fn() -> bool + Send + Sync),
-) -> std::io::Result<()> {
-    let mut send = std::pin::pin!(send);
-    std::future::poll_fn(|cx| {
-        if !admitted.load(std::sync::atomic::Ordering::Acquire) && !current() {
-            return std::task::Poll::Ready(Err(super::PacketRejection::Cancelled.into()));
-        }
-        send.as_mut().poll(cx)
-    })
-    .await
+pub(super) const RETAINED_FRAME_BYTES: usize = 8 * 1024;
+
+/// A jumbo belongs to this send, not to the idle association (including after cancellation).
+pub(super) fn frame_storage<'a>(
+    retained: &'a mut Vec<u8>,
+    jumbo: &'a mut Vec<u8>,
+    size: usize,
+) -> &'a mut Vec<u8> {
+    let (buf, capacity) = if size <= RETAINED_FRAME_BYTES {
+        (retained, size.next_power_of_two())
+    } else {
+        (jumbo, size)
+    };
+    buf.clear();
+    if buf.capacity() < size {
+        buf.reserve_exact(capacity);
+    }
+    buf
 }
 
 /// Poison flag of a reliable stream that carries every destination's frames.
@@ -207,11 +567,11 @@ pub(crate) async fn send_with_admission_check(
 /// stays set until the frame completes; dropping the guard never clears it.
 /// Callers already hold the stream's writer lock, so `begin` is not a CAS.
 #[derive(Debug, Default)]
-pub(crate) struct FramePoison(std::sync::atomic::AtomicBool);
+pub(crate) struct FramePoison(AtomicBool);
 
 impl FramePoison {
     /// Fails fast on a torn stream without marking a new write in flight.
-    pub(crate) fn check(&self) -> std::io::Result<()> {
+    pub(crate) fn check(&self) -> io::Result<()> {
         if self.is_set() {
             return Err(super::FrameInterrupted.into());
         }
@@ -221,10 +581,7 @@ impl FramePoison {
     /// Marks a frame write in flight. From here the write can leave a partial
     /// frame, so the datagram is `admitted`: a later deadline tears the stream
     /// rather than staying packet-local congestion.
-    pub(crate) fn begin(
-        &self,
-        admitted: Option<&std::sync::atomic::AtomicBool>,
-    ) -> std::io::Result<FrameWrite<'_>> {
+    pub(crate) fn begin(&self, admitted: Option<&AtomicBool>) -> io::Result<FrameWrite<'_>> {
         self.check()?;
         self.0.store(true, std::sync::atomic::Ordering::Release);
         if let Some(admitted) = admitted {
@@ -236,35 +593,40 @@ impl FramePoison {
     /// The caller serializes the frame writer. TLS can take custody on its
     /// first poll even if it returns Pending. A byte-counting socket or queue
     /// takes custody only when it reports a positive write.
-    pub(crate) async fn write_checked<W: tokio::io::AsyncWrite + Unpin>(
+    pub(crate) async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
         &self,
         writer: &mut W,
         frame: &[u8],
-        admitted: Option<&std::sync::atomic::AtomicBool>,
-        tls_handoff: bool,
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
+        admitted: Option<&AtomicBool>,
+        tls_handoff: Option<bool>,
+        current: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> io::Result<()> {
         use std::io::{Error, ErrorKind};
         use tokio::io::AsyncWriteExt;
 
-        self.check()?;
-        let accepted = if tls_handoff {
+        let accepted = if let Some(current) = current {
+            let tls = tls_handoff.ok_or(super::PacketRejection::Policy)?;
             if !current() {
                 return Err(super::PacketRejection::Cancelled.into());
             }
-            0
-        } else {
-            let n = std::future::poll_fn(|cx| {
-                if !current() {
-                    return std::task::Poll::Ready(Err(super::PacketRejection::Cancelled.into()));
+            self.check()?;
+            if tls {
+                0
+            } else {
+                let n = std::future::poll_fn(|cx| {
+                    if !current() {
+                        return Poll::Ready(Err(super::PacketRejection::Cancelled.into()));
+                    }
+                    Pin::new(&mut *writer).poll_write(cx, frame)
+                })
+                .await?;
+                if n == 0 {
+                    return Err(Error::from(ErrorKind::WriteZero));
                 }
-                std::pin::Pin::new(&mut *writer).poll_write(cx, frame)
-            })
-            .await?;
-            if n == 0 {
-                return Err(Error::from(ErrorKind::WriteZero));
+                n
             }
-            n
+        } else {
+            0
         };
         let write = self.begin(admitted)?;
         writer.write_all(&frame[accepted..]).await?;
@@ -279,7 +641,7 @@ impl FramePoison {
 }
 
 #[must_use]
-pub(crate) struct FrameWrite<'a>(&'a std::sync::atomic::AtomicBool);
+pub(crate) struct FrameWrite<'a>(&'a AtomicBool);
 
 impl FrameWrite<'_> {
     pub(crate) fn complete(self) {
@@ -290,20 +652,6 @@ impl FrameWrite<'_> {
 pub(crate) trait MuxSession: crate::session::ManagedSession + Sized + 'static {
     type Stream: AsyncReadWrite + 'static;
     type Packet: PacketTransport + 'static;
-    #[cfg(any(feature = "rprx", test))]
-    fn check_ready(
-        self: Arc<Self>,
-    ) -> impl Future<Output = Result<(), crate::session::OpenError>> + Send {
-        std::future::ready(match self.state() {
-            crate::session::SessionState::Active => Ok(()),
-            crate::session::SessionState::Draining => Err(crate::session::OpenError::Draining(
-                anyhow::anyhow!("mux carrier is draining"),
-            )),
-            crate::session::SessionState::Closed => Err(crate::session::OpenError::Session(
-                anyhow::anyhow!("mux carrier is closed"),
-            )),
-        })
-    }
 
     fn open_stream(
         self: Arc<Self>,
@@ -332,13 +680,21 @@ impl<T> std::fmt::Debug for RuntimeOwnedPacketTransport<T> {
     }
 }
 
-#[async_trait]
 impl<T: Send + Sync> PacketTransport for RuntimeOwnedPacketTransport<T> {
     fn relay_addr(&self) -> SocketAddr {
         self.inner.relay_addr()
     }
+    fn multi_target(&self) -> Option<&dyn MultiTargetTransport> {
+        self.inner.multi_target()
+    }
+    fn max_payload_size(&self) -> u16 {
+        self.inner.max_payload_size()
+    }
     fn allows_full_cone_replies(&self) -> bool {
         self.inner.allows_full_cone_replies()
+    }
+    fn quic_path(&self) -> Option<crate::quic::QuicPathRef<'_>> {
+        self.inner.quic_path()
     }
     fn send_timeout(&self) -> std::time::Duration {
         self.inner.send_timeout()
@@ -355,31 +711,23 @@ impl<T: Send + Sync> PacketTransport for RuntimeOwnedPacketTransport<T> {
     fn record_quic_send_failure(&self, token: QuicSendToken) {
         self.inner.record_quic_send_failure(token);
     }
-    fn quic_path_stalled(&self) -> bool {
-        self.inner.quic_path_stalled()
+    fn quic_stall_episode(&self) -> Option<u64> {
+        self.inner.quic_stall_episode()
     }
     fn send_timeout_is_congestion(&self) -> bool {
         self.inner.send_timeout_is_congestion()
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.inner.send_packet(data).await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        self.inner.start_send(send)
     }
 
-    async fn send_packet_confirmed(&self, data: &[u8]) -> std::io::Result<()> {
-        self.inner.send_packet_confirmed(data).await
+    fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        self.inner.receive(slots)
     }
 
-    async fn send_packet_checked(
-        &self,
-        data: &[u8],
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        self.inner.send_packet_checked(data, current).await
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        self.inner.recv_packet(buf).await
+    fn receive_backlog(&self) -> bool {
+        self.inner.receive_backlog()
     }
 }
 
@@ -404,7 +752,7 @@ where
 /// preparation; protocol-specific resources then clean themselves up via
 /// normal RAII. Commit failure drops the transport and returns no value.
 pub struct PreparedUdpTransport<T: ?Sized = dyn PacketTransport> {
-    commit: std::pin::Pin<Box<dyn Future<Output = anyhow::Result<Arc<T>>> + Send>>,
+    commit: Pin<Box<dyn Future<Output = anyhow::Result<Arc<T>>> + Send>>,
 }
 
 impl<T: ?Sized> std::fmt::Debug for PreparedUdpTransport<T> {
@@ -467,6 +815,65 @@ where
     )))
 }
 
+// All three QUIC handlers open a target view or a shared association on the same client.
+// Only target views own request observation; speculative clients publish at commit.
+macro_rules! quic_udp_outbound {
+    ($vis:vis $handler:ident, $packet:ty) => {
+        impl $handler {
+            async fn detached_udp<P: ?Sized + PacketTransport + 'static>(
+                &self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr,
+                domain: Option<&str>, timeout: Duration, observe: bool, project: fn(Arc<$packet>) -> Arc<P>,
+            ) -> anyhow::Result<super::PreparedUdpTransport<P>> {
+                let slot = runtime.quic()?;
+                let client = self.build_client(&runtime.node, Some(slot)).await?;
+                super::prepare_detached_quic_transport(runtime, client, |client| async move {
+                    self.udp_transport_via_client(client, target, domain, timeout, observe).await.map(project)
+                }).await
+            }
+
+            $vis async fn prepare_udp_source(
+                &self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr,
+                domain: Option<&str>, timeout: Duration, speculative: bool,
+            ) -> anyhow::Result<super::PreparedUdpTransport<dyn super::MultiTargetTransport>> {
+                if speculative {
+                    return self.detached_udp::<dyn super::MultiTargetTransport>(runtime, target, domain, timeout, false, |p| p).await;
+                }
+                let client = self.client_for_runtime(&runtime).await?;
+                let source = self.udp_transport_via_client(client, target, domain, timeout, false).await?;
+                Ok(super::PreparedUdpTransport::ready(source))
+            }
+        }
+
+        #[async_trait]
+        impl super::SharedSourceOutbound for $handler {
+            async fn prepare_shared_source(
+                &self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr, domain: Option<&str>,
+                timeout: Duration, speculative: bool, _: super::SharedSourceContext,
+            ) -> anyhow::Result<super::PreparedUdpTransport<dyn super::MultiTargetTransport>> {
+                self.prepare_udp_source(runtime, target, domain, timeout, speculative).await
+            }
+        }
+
+        #[async_trait]
+        impl PacketOutbound for $handler {
+            async fn dial_udp_transport(&self, node: &Node, target: SocketAddr, domain: Option<&str>, timeout: Duration) -> anyhow::Result<Arc<dyn PacketTransport>> {
+                let client = self.build_client(node, None).await?;
+                Ok(self.udp_transport_via_client(client, target, domain, timeout, true).await?)
+            }
+
+            async fn dial_udp_transport_runtime(&self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr, domain: Option<&str>, timeout: Duration) -> anyhow::Result<Arc<dyn PacketTransport>> {
+                let client = self.client_for_runtime(&runtime).await?;
+                Ok(self.udp_transport_via_client(client, target, domain, timeout, true).await?)
+            }
+
+            async fn dial_udp_transport_speculative_runtime(&self, runtime: Arc<crate::runtime::NodeRuntime>, target: SocketAddr, domain: Option<&str>, timeout: Duration) -> anyhow::Result<super::PreparedUdpTransport> {
+                self.detached_udp::<dyn PacketTransport>(runtime, target, domain, timeout, true, |p| p).await
+            }
+        }
+    };
+}
+pub(super) use quic_udp_outbound;
+
 /// Adapter presenting a raw `UdpSocket` (e.g. the direct handler's
 /// bypass-marked socket) as a [`PacketTransport`].
 #[derive(Debug)]
@@ -481,7 +888,42 @@ impl UdpSocketTransport {
     }
 }
 
-#[async_trait]
+impl AtomicDatagrams for UdpSocketTransport {
+    fn poll_send_batch(
+        &self,
+        cx: &mut Context<'_>,
+        target: SocketAddr,
+        _: Option<&str>,
+        payloads: &[&[u8]],
+    ) -> Poll<Result<usize, BatchSendError>> {
+        submit_prefix(payloads, |data| {
+            self.socket
+                .poll_send_to(cx, data, target)
+                .map_ok(|_| ())
+                .map_err(Into::into)
+        })
+    }
+}
+
+pub(crate) fn submit_prefix<E: From<io::Error>>(
+    payloads: &[&[u8]],
+    mut submit: impl FnMut(&[u8]) -> Poll<Result<(), E>>,
+) -> Poll<Result<usize, E>> {
+    use std::task::Poll;
+    let n = payloads.len().min(MAX_NATIVE_DATAGRAMS);
+    if n == 0 {
+        return Poll::Ready(Err(io::Error::from(io::ErrorKind::InvalidInput).into()));
+    }
+    for (i, data) in payloads[..n].iter().enumerate() {
+        match submit(data) {
+            Poll::Ready(Ok(())) => {}
+            failed if i == 0 => return failed.map(|r| r.map(|()| 1)),
+            _ => return Poll::Ready(Ok(i)),
+        }
+    }
+    Poll::Ready(Ok(n))
+}
+
 impl PacketTransport for UdpSocketTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.relay_addr
@@ -489,12 +931,33 @@ impl PacketTransport for UdpSocketTransport {
     fn send_timeout_is_congestion(&self) -> bool {
         true
     }
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.socket.send_to(data, self.relay_addr).await?;
-        Ok(())
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return SendUdpFuture::Rejected(super::PacketRejection::Policy);
+        }
+        SendUdpFuture::Atomic(self, self.relay_addr, None, send)
     }
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        self.socket.recv_from(buf).await
+    fn receive<'a>(
+        &'a self,
+        mut slots: crate::proxy::PacketSlots<'a>,
+    ) -> crate::proxy::RecvUdpFuture<'a> {
+        crate::proxy::RecvUdpFuture::new(async move {
+            let buf = slots.first()?;
+            let mut buf = tokio::io::ReadBuf::new(buf);
+            let peer = std::future::poll_fn(|cx| self.socket.poll_recv_from(cx, &mut buf)).await?;
+            let packet = (buf.filled().len(), peer);
+            Ok(
+                slots.tail(packet, |buf| match self.socket.try_recv_from(buf) {
+                    Ok(next) => Ok(Some(next)),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                    Err(e) => Err(e),
+                }),
+            )
+        })
+    }
+
+    fn receive_backlog(&self) -> bool {
+        super::datagram::backlog(&self.socket)
     }
 }
 

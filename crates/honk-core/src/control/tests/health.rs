@@ -5,6 +5,7 @@ use crate::control::{
     ControlPlane, drain::DrainTracker, probers::UdpDnsProbeTarget, reload::sync_health_check_nodes,
 };
 use honk_config::{Config, node::Node, parser::parse_dae_config, types::NodeProtocol};
+use honk_outbound::alive::HealthSignal::ProbeSuccess;
 use honk_outbound::alive::{
     AliveDialerSet, HttpProbeOutcome, HttpProbeResult, HttpProber, IpVersion, ProbeDomain,
     UdpProber,
@@ -37,11 +38,11 @@ impl TcpOutbound for DirectConnectHandler {
         domain: Option<&str>,
         timeout: Duration,
     ) -> anyhow::Result<ProxyStream> {
-        Ok(ProxyStream {
-            stream: Box::new(tokio::time::timeout(timeout, TcpStream::connect(target)).await??),
-            target_addr: target,
-            target_domain: domain.map(str::to_owned),
-        })
+        Ok(ProxyStream::new(
+            Box::new(tokio::time::timeout(timeout, TcpStream::connect(target)).await??),
+            target,
+            domain,
+        ))
     }
 }
 
@@ -80,6 +81,7 @@ async fn raw_health_only_skips_virtual_chains() {
 
     for check_url in [None, Some("")] {
         let alive = Arc::new(AliveDialerSet::new());
+        alive.enable_health_history();
         let (http_attempts, mut probed) = tokio::sync::mpsc::unbounded_channel();
         if let Some(url) = check_url {
             alive
@@ -108,16 +110,32 @@ async fn raw_health_only_skips_virtual_chains() {
             .await;
         assert!(probed.try_recv().is_err());
         for family in [IpVersion::V4, IpVersion::V6] {
-            assert!(alive.is_alive_for(chain_id, ProbeDomain::Tcp, family));
             assert!(
                 alive
-                    .get_probe_history(chain_id, ProbeDomain::Tcp, family)
-                    .is_empty()
+                    .store()
+                    .is_alive_for(chain_id, ProbeDomain::Tcp, family)
+            );
+            assert!(
+                !alive
+                    .store()
+                    .has_probe_sample(chain_id, ProbeDomain::Tcp, family)
             );
             for node in &config.nodes[..2] {
-                let history = alive.get_probe_history(node.id, ProbeDomain::Tcp, family);
-                assert_eq!(history.len(), 1, "{} {family:?} {check_url:?}", node.name);
-                assert!(!history[0].success);
+                assert!(
+                    alive
+                        .store()
+                        .has_probe_sample(node.id, ProbeDomain::Tcp, family),
+                    "{} {family:?} {check_url:?}",
+                    node.name
+                );
+                let samples = alive.health_samples(node.id);
+                assert!(
+                    samples
+                        .iter()
+                        .any(|(obs, _)| obs.ip_version == family && obs.latency.is_none()),
+                    "{} {family:?} {check_url:?}: {samples:?}",
+                    node.name
+                );
             }
         }
     }
@@ -162,7 +180,7 @@ async fn c28_health_reload_retains_old_period_after_rejection() {
         observations.recv().await.unwrap() - first,
         Duration::from_secs(30)
     );
-    assert_eq!(cp.config_handle().read().await.as_ref(), &old);
+    assert_eq!(cp.published().load().config.as_ref(), &old);
     alive.shutdown_health_checks().await.unwrap();
     task.await.unwrap();
 }
@@ -212,11 +230,9 @@ async fn http_fixture() -> (
         Arc::new(DirectConnectHandler),
     ));
     let prober = Arc::new(crate::control::probers::http::ProxyHttpProber::new(
-        cp.config_handle(),
+        cp.published().downgrade(),
         Arc::new(registry),
-        cp.runtime_registry(),
         "HEAD".into(),
-        cp.group_manager(),
     ));
     cp.alive_set()
         .set_http_probe(prober, old.global.tcp_check_url[0].clone(), "HEAD".into())
@@ -226,7 +242,7 @@ async fn http_fixture() -> (
 
 async fn reject_http_change(change: fn(&mut Config)) {
     let (cp, requests, task) = http_fixture().await;
-    let old = cp.config_handle().read().await.clone();
+    let old = cp.published().load().config.clone();
     let mut candidate = old.as_ref().clone();
     change(&mut candidate);
     assert!(
@@ -237,7 +253,7 @@ async fn reject_http_change(change: fn(&mut Config)) {
     cp.alive_set()
         .run_health_check_cycle(Duration::from_secs(1))
         .await;
-    assert_eq!(cp.config_handle().read().await.as_ref(), old.as_ref());
+    assert_eq!(cp.published().load().config.as_ref(), old.as_ref());
     let requests = requests.lock();
     assert!(!requests.is_empty(), "real HTTP probe made no request");
     assert!(
@@ -289,7 +305,7 @@ async fn c28_effectively_equal_health_inputs_remain_admissible() {
             cp.reload_runtime_config(candidate.clone(), Default::default())
                 .await
         );
-        assert_eq!(cp.config_handle().read().await.as_ref(), &candidate);
+        assert_eq!(cp.published().load().config.as_ref(), &candidate);
     }
     let mut old = health_config(String::new());
     let cp = control_plane(old.clone());
@@ -361,24 +377,27 @@ async fn c28_udp_reload_preserves_the_configured_probe_target() {
                 .with_packet(handler),
         );
         let prober = crate::control::probers::ProxyUdpProber::new(
-            cp.config_handle(),
+            cp.published().downgrade(),
             Arc::new(registry),
-            cp.runtime_registry(),
             cp.stats_handle(),
             dns_probe,
             None,
-            cp.group_manager(),
         );
-        let generation = cp.runtime_registry().read().generation();
+        let generation = cp.published().load().runtime_registry.generation();
         let mut candidate = config.clone();
         candidate.global.udp_check_dns = Some(new_raw.into_iter().map(str::to_owned).collect());
         let accepted = cp
             .apply_runtime_config(candidate.clone(), Default::default(), &DrainTracker::new())
             .await
             .accepted();
-        let outcome =
-            UdpProber::probe_udp(&prober, node.id, Duration::from_secs(1), Default::default())
-                .await;
+        let outcome = UdpProber::probe_udp(
+            &prober,
+            node.id,
+            honk_outbound::alive::UdpProbeDomains::BOTH,
+            Duration::from_secs(1),
+            Default::default(),
+        )
+        .await;
         assert!(matches!(outcome.dns, Some(Ok(_))), "{outcome:?}");
         assert_eq!(
             *capture.lock(),
@@ -387,11 +406,14 @@ async fn c28_udp_reload_preserves_the_configured_probe_target() {
         assert_eq!(resolver_calls.load(Ordering::SeqCst), calls_before);
         assert_eq!(accepted, should_accept, "configured UDP target: {old_raw}");
         assert_eq!(
-            cp.config_handle().read().await.as_ref(),
+            cp.published().load().config.as_ref(),
             if should_accept { &candidate } else { &config },
         );
         if !should_accept {
-            assert_eq!(cp.runtime_registry().read().generation(), generation);
+            assert_eq!(
+                cp.published().load().runtime_registry.generation(),
+                generation
+            );
         }
     }
 }
@@ -406,13 +428,11 @@ fn udp_dns_prober(
     let mut registry = ProxyRegistry::new();
     registry.register(ProtocolEntry::new(node.protocol(), handler.clone()).with_packet(handler));
     Arc::new(crate::control::probers::ProxyUdpProber::new(
-        cp.config_handle(),
+        cp.published().downgrade(),
         Arc::new(registry),
-        cp.runtime_registry(),
         cp.stats_handle(),
         dns_probe,
         None,
-        cp.group_manager(),
     ))
 }
 
@@ -461,7 +481,7 @@ async fn udp_dns_target_recovers_after_capacity_refusal_and_pins_success() {
 
     assert!(!alive.probe_node_udp(node.id, Duration::from_secs(1)).await);
     assert!(
-        !alive.has_udp_state(node.id),
+        !alive.store().has_udp_state(node.id),
         "local refusal is not node evidence"
     );
     assert_eq!(
@@ -475,7 +495,7 @@ async fn udp_dns_target_recovers_after_capacity_refusal_and_pins_success() {
     let expected = Some("127.0.0.2:5301".parse::<SocketAddr>().unwrap());
     assert_eq!(*capture.lock(), expected);
     for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-        assert!(alive.is_alive_for(node.id, domain, IpVersion::V4));
+        assert!(alive.store().is_alive_for(node.id, domain, IpVersion::V4));
     }
 
     let _held_again = capacity.acquire_owned().await.unwrap();
@@ -532,7 +552,7 @@ async fn udp_dns_initialization_timeout_is_neutral_and_retryable() {
         .expect("DNS initialization must honor the probe deadline")
     );
     assert!(
-        !alive.has_udp_state(node.id),
+        !alive.store().has_udp_state(node.id),
         "local resolution timeout is neutral"
     );
     assert_eq!(*capture.lock(), None);
@@ -578,6 +598,7 @@ async fn udp_dns_resolution_and_transport_share_one_deadline() {
     let outcome = prober
         .probe_udp(
             node.id,
+            honk_outbound::alive::UdpProbeDomains::BOTH,
             Duration::from_millis(50),
             honk_outbound::alive::ProbeCancellation::default(),
         )
@@ -621,30 +642,32 @@ async fn c28_dae_tolerance_reload_changes_real_urltest_selection() {
     let alive = cp.alive_set();
     // Establish the incumbent through the real URLTest policy before the
     // challenger has a measurement.
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         a_id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(100),
-    );
+    ));
     assert_eq!(
-        cp.group_manager()
-            .read()
+        cp.published()
+            .load()
+            .group_manager
             .select_node_for_domain("url", ProbeDomain::Tcp, IpVersion::V4)
             .unwrap()
             .name,
         "a"
     );
     // The challenger is now faster, but the old 100ms tolerance retains a.
-    alive.record_probe_latency(
+    alive.apply_signal(ProbeSuccess(
         b_id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(60),
-    );
+    ));
     assert_eq!(
-        cp.group_manager()
-            .read()
+        cp.published()
+            .load()
+            .group_manager
             .select_node_for_domain("url", ProbeDomain::Tcp, IpVersion::V4)
             .unwrap()
             .name,
@@ -658,8 +681,9 @@ async fn c28_dae_tolerance_reload_changes_real_urltest_selection() {
         .accepted();
     assert!(accepted, "dae tolerance-only reload must remain admissible");
     assert_eq!(
-        cp.group_manager()
-            .read()
+        cp.published()
+            .load()
+            .group_manager
             .select_node_for_domain("url", ProbeDomain::Tcp, IpVersion::V4)
             .unwrap()
             .name,
@@ -755,17 +779,16 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
         outbound: RoutingOutbound::Simple(outbound.into()),
         priority: 0,
         must: true,
-        mark: 0,
+        mark: None,
     })
     .into();
     let config = config.assemble(|_, _, _| {}).unwrap();
     let router = crate::routing::Router::new(&config.routing.rules, "g").unwrap();
-    let mut plane = ControlPlane::new(
+    let mut plane = ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        crate::dns::DnsResolver::new(&Default::default()).unwrap(),
         super::support::test_dns_forwarder(),
     )
     .unwrap();
@@ -791,9 +814,19 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
         .unwrap();
     assert_eq!(relay.requests.lock()[..], [land_addr]);
     plane.udp_pool.remove_by_node(front.id);
-    assert!(plane.udp_pool.get(client, retired).is_some());
+    assert!(
+        plane
+            .udp_pool
+            .get(honk_datapath::ScopeId::HOST, client, retired)
+            .is_some()
+    );
     plane.udp_pool.remove_by_node(land.id);
-    assert!(plane.udp_pool.get(client, retired).is_none());
+    assert!(
+        plane
+            .udp_pool
+            .get(honk_datapath::ScopeId::HOST, client, retired)
+            .is_none()
+    );
     drop(accepted.recv().await.unwrap());
 
     let protected = [
@@ -819,13 +852,23 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
             .unwrap();
         assert_eq!(&reply[..len], b"alive");
     }
-    let original_endpoints = protected.map(|target| plane.udp_pool.get(client, target).unwrap());
+    let original_endpoints = protected.map(|target| {
+        plane
+            .udp_pool
+            .get(honk_datapath::ScopeId::HOST, client, target)
+            .unwrap()
+    });
     for seq in 0u8..50 {
         let dst = SocketAddr::new(retired.ip(), 6000 + u16::from(seq));
         super::support::serve_test_udp_to(&handle, client, dst, &[seq])
             .await
             .unwrap();
-        assert!(plane.udp_pool.get(client, dst).is_some());
+        assert!(
+            plane
+                .udp_pool
+                .get(honk_datapath::ScopeId::HOST, client, dst)
+                .is_some()
+        );
         let mut stream = tokio::time::timeout(Duration::from_secs(3), accepted.recv())
             .await
             .unwrap()
@@ -837,7 +880,11 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
         stream.write_all(&[1, 192]).await.unwrap();
         drop(stream);
         tokio::time::timeout(Duration::from_secs(3), async {
-            while plane.udp_pool.get(client, dst).is_some() {
+            while plane
+                .udp_pool
+                .get(honk_datapath::ScopeId::HOST, client, dst)
+                .is_some()
+            {
                 tokio::task::yield_now().await;
             }
         })
@@ -849,7 +896,10 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
     for (target, original) in protected.into_iter().zip(original_endpoints) {
         assert!(Arc::ptr_eq(
             &original,
-            &plane.udp_pool.get(client, target).unwrap()
+            &plane
+                .udp_pool
+                .get(honk_datapath::ScopeId::HOST, client, target)
+                .unwrap()
         ));
         super::support::serve_test_udp_to(&handle, client, target, b"")
             .await
@@ -935,8 +985,8 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
     ));
     assert!(accepted.try_recv().is_err());
 
-    let manager = handle.group_manager.read().clone();
-    let generation = handle.runtime_registry.read().clone();
+    let manager = handle.published.load().group_manager.clone();
+    let generation = handle.published.load().runtime_registry.clone();
     let mut bound = Vec::new();
     for (port, family) in [(5201, IpVersion::V4), (5202, IpVersion::V6)] {
         let context = crate::group::ScoreSelectionContext::aggregate(
@@ -944,7 +994,7 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
             ProbeDomain::DataUdp,
             family,
         );
-        let config = handle.config.read().await;
+        let config = handle.published.load().config.clone();
         let plan = crate::control::reload::resolve_outbound_plan_for_target(
             &config,
             &manager,
@@ -956,9 +1006,9 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
         let evidence = crate::control::udp_endpoint::UdpTrafficEvidence::capture_route(
             &manager,
             &generation,
-            &plan.targets[0],
-            &plan.selection_chains[0],
-            &plan.final_owners[0],
+            &plan.candidates[0].target,
+            &plan.candidates[0].selection_chain,
+            &plan.candidates[0].final_owners,
             plan.route_revision,
             family,
         )
@@ -967,9 +1017,15 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
             .try_acquire_owned()
             .unwrap();
         let dst = SocketAddr::new(retired.ip(), port);
-        let crate::control::udp_endpoint::EndpointReservation::Initializing(lease) = plane
-            .udp_pool
-            .reserve_or_enqueue(client, dst, b"waiting", permit, &handle.stats)
+        let crate::control::udp_endpoint::EndpointReservation::Initializing(lease) =
+            plane.udp_pool.reserve_or_enqueue(
+                honk_datapath::ScopeId::HOST,
+                client,
+                dst,
+                b"waiting",
+                permit,
+                &handle.stats,
+            )
         else {
             panic!("fresh reservation");
         };
@@ -992,47 +1048,80 @@ async fn fifty_ambiguous_udp_closures_preserve_sibling_route_and_bare_exit() {
         assert_eq!(wire[79], seq);
         stream.write_all(&[9]).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
-            while plane.udp_pool.get(client, dst).is_some() {
+            while plane
+                .udp_pool
+                .get(honk_datapath::ScopeId::HOST, client, dst)
+                .is_some()
+            {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("typed bad record must terminate its flow");
         for live in protected.into_iter().chain(shared_dest) {
-            assert!(plane.udp_pool.get(client, live).is_some());
+            assert!(
+                plane
+                    .udp_pool
+                    .get(honk_datapath::ScopeId::HOST, client, live)
+                    .is_some()
+            );
         }
     }
     // One receiver settles the fiftieth independent fault for both of its
     // bound views; the death callback also retires other affected owners.
     shared_wire.write_all(&[9]).await.unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
-        while plane.udp_pool.get(client, protected[1]).is_some() {
+        while plane
+            .udp_pool
+            .get(honk_datapath::ScopeId::HOST, client, protected[1])
+            .is_some()
+        {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("the shared receiver must publish its typed framing failure");
     for dead in protected.into_iter().chain(shared_dest) {
-        assert!(plane.udp_pool.get(client, dead).is_none());
+        assert!(
+            plane
+                .udp_pool
+                .get(honk_datapath::ScopeId::HOST, client, dead)
+                .is_none()
+        );
     }
-    assert!(plane.udp_pool.get(mixed_addr, creator).is_some());
-    assert!(plane.udp_pool.get(mixed_addr, reused).is_none());
+    assert!(
+        plane
+            .udp_pool
+            .get(honk_datapath::ScopeId::HOST, mixed_addr, creator)
+            .is_some()
+    );
+    assert!(
+        plane
+            .udp_pool
+            .get(honk_datapath::ScopeId::HOST, mixed_addr, reused)
+            .is_none()
+    );
     assert!(!bound[0].still_initializing());
     assert!(bound[1].still_initializing());
     drop(bound);
-    assert!(!handle.group_manager.read().is_node_selectable_for_domain(
-        land.id,
-        ProbeDomain::DataUdp,
-        IpVersion::V4
-    ));
-    assert!(handle.group_manager.read().is_node_selectable_for_domain(
-        land.id,
-        ProbeDomain::DataUdp,
-        IpVersion::V6
-    ));
+    assert!(
+        !handle
+            .published
+            .load()
+            .group_manager
+            .is_node_selectable_for_domain(land.id, ProbeDomain::DataUdp, IpVersion::V4)
+    );
+    assert!(
+        handle
+            .published
+            .load()
+            .group_manager
+            .is_node_selectable_for_domain(land.id, ProbeDomain::DataUdp, IpVersion::V6)
+    );
     assert!(
         handle
             .alive_set
+            .store()
             .is_alive_for(land.id, ProbeDomain::Tcp, IpVersion::V4)
     );
     retirement.join(&handle).await.unwrap();
@@ -1084,8 +1173,9 @@ async fn control_plane_idle_probe_lifecycle_startup_restore_reload_and_timeout_h
         let mut seeded = control_plane(build_config(&[&n_sel1, &n_sel2], &[&n_auto1], Some(1800)));
         seeded.init_cache_db(Some(Arc::clone(&state)), None).await;
         seeded
-            .group_manager()
-            .read()
+            .published()
+            .load()
+            .group_manager
             .set_selector_choice(
                 "proxy",
                 "sel2",
@@ -1124,14 +1214,14 @@ async fn control_plane_idle_probe_lifecycle_startup_restore_reload_and_timeout_h
     let plane = Arc::new(plane);
     let next = build_config(&[&n_sel1], &[&n_auto1, &n_new], Some(0));
     let warm_guard = plane.udp_warm_task.lock().await;
-    let generation = plane.runtime_registry.read().generation();
+    let generation = plane.published.load().runtime_registry.generation();
     let reload_plane = Arc::clone(&plane);
     let reload = tokio::spawn(async move {
         reload_plane
             .reload_runtime_config(next, Default::default())
             .await
     });
-    while plane.runtime_registry.read().generation() == generation {
+    while plane.published.load().runtime_registry.generation() == generation {
         assert!(!reload.is_finished(), "reload exited before publication");
         tokio::task::yield_now().await;
     }
@@ -1155,8 +1245,10 @@ async fn control_plane_idle_probe_lifecycle_startup_restore_reload_and_timeout_h
 
     // Manager-only rebuild switches Selector membership and wakes the new selection.
     let rebuilt = build_config(&[&n_sel2], &[&n_auto1], Some(1800));
-    *plane.config_handle().write().await = Arc::new(rebuilt);
-    plane.reload_group_manager().await.unwrap();
+    plane
+        .reload_group_manager(&plane.published().load().config, Arc::new(rebuilt))
+        .await
+        .unwrap();
     assert!(!plane.alive_set().is_probe_suspended(n_sel2.id));
     assert_eq!(trigger_rx.try_recv(), Ok(n_sel2.id));
 }
@@ -1278,8 +1370,9 @@ async fn control_plane_selector_isolates_unselected_members_and_registers_recove
     let plane = control_plane(config);
     assert_eq!(
         plane
-            .group_manager()
-            .read()
+            .published()
+            .load()
+            .group_manager
             .select_node("proxy")
             .map(|n| n.id),
         Some(sel_a.id)
@@ -1293,8 +1386,9 @@ async fn control_plane_selector_isolates_unselected_members_and_registers_recove
 
     // Switching Selector to `auto_jp` wakes only `auto_jp` on traffic.
     plane
-        .group_manager()
-        .read()
+        .published()
+        .load()
+        .group_manager
         .set_selector_choice(
             "proxy",
             "auto_jp",
@@ -1303,8 +1397,9 @@ async fn control_plane_selector_isolates_unselected_members_and_registers_recove
         .unwrap();
     assert_eq!(
         plane
-            .group_manager()
-            .read()
+            .published()
+            .load()
+            .group_manager
             .select_node("proxy")
             .map(|n| n.id),
         Some(jp1.id)
@@ -1344,28 +1439,22 @@ async fn control_plane_custom_url_selection_under_group_manager_read_does_not_de
     ];
 
     let plane = control_plane(config);
-    let gm_cell = plane.group_manager().clone();
-
-    // Hold a read guard while a writer parks on the write-preferring RwLock.
-    // Reentering `group_manager.read()` from `mark_group_active` would self-deadlock here.
-    let (writer_ready_tx, writer_ready_rx) = std::sync::mpsc::channel();
-    let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
-    let gm_read = gm_cell.read();
-    let writer_cell = Arc::clone(&gm_cell);
+    let generation = plane.published.load();
+    let published = plane.published();
+    let (ready, started) = std::sync::mpsc::channel();
     let writer = std::thread::spawn(move || {
-        writer_ready_tx.send(()).unwrap();
-        let _guard = writer_cell.write();
-        let _ = writer_done_tx.send(());
+        published.update_for_test(|g| g.config = Arc::new((*g.config).clone()));
+        ready.send(()).unwrap();
     });
-    writer_ready_rx.recv().unwrap();
-    std::thread::sleep(Duration::from_millis(20));
-
-    assert!(gm_read.select_node("custom_auto").is_some());
-    drop(gm_read);
-
-    writer_done_rx
+    started
         .recv_timeout(Duration::from_secs(5))
-        .expect("writer must acquire group_manager lock without deadlock");
+        .expect("holding the selected manager must not block publication");
+    assert!(
+        generation
+            .group_manager
+            .select_node("custom_auto")
+            .is_some()
+    );
     writer.join().unwrap();
     assert!(!plane.alive_set().is_group_idle("custom_auto"));
 }
@@ -1399,8 +1488,9 @@ async fn control_plane_noop_reload_clears_override_and_runs_callbacks_after_conf
     assert!(plane.alive_set().is_probe_suspended(a1.id));
 
     plane
-        .group_manager()
-        .read()
+        .published()
+        .load()
+        .group_manager
         .publish_override(
             "auto",
             &honk_outbound::group::SelectorMember::Node(a1.id),
@@ -1411,8 +1501,9 @@ async fn control_plane_noop_reload_clears_override_and_runs_callbacks_after_conf
     assert!(!plane.alive_set().is_probe_suspended(a1.id));
     assert!(
         plane
-            .group_manager()
-            .read()
+            .published()
+            .load()
+            .group_manager
             .has_override("auto", honk_outbound::group::SelectionNetwork::Tcp)
     );
 
@@ -1420,29 +1511,31 @@ async fn control_plane_noop_reload_clears_override_and_runs_callbacks_after_conf
     let config_unlocked = Arc::new(AtomicBool::new(false));
     let fired_cb = Arc::clone(&callback_fired);
     let unlocked_cb = Arc::clone(&config_unlocked);
-    let config_handle = plane.config_handle().clone();
+    let published = plane.published();
     plane
-        .group_manager()
-        .read()
+        .published()
+        .load()
+        .group_manager
         .set_selector_change_callback(Some(Arc::new(move || {
             fired_cb.store(true, Ordering::Release);
-            unlocked_cb.store(config_handle.try_read().is_ok(), Ordering::Release);
+            unlocked_cb.store(published.leaf_unlocked_for_test(), Ordering::Release);
         })));
 
-    let gen_before = plane.runtime_registry.read().generation();
+    let gen_before = plane.published.load().runtime_registry.generation();
     let reloaded = plane
         .reload_runtime_config(config, Default::default())
         .await;
     assert!(reloaded, "NOOP reload must succeed");
     assert_eq!(
-        plane.runtime_registry.read().generation(),
+        plane.published.load().runtime_registry.generation(),
         gen_before,
         "identical config must take the NOOP reload path without advancing generation"
     );
     assert!(
         !plane
-            .group_manager()
-            .read()
+            .published()
+            .load()
+            .group_manager
             .has_override("auto", honk_outbound::group::SelectionNetwork::Tcp)
     );
     assert!(plane.alive_set().is_probe_suspended(a1.id));

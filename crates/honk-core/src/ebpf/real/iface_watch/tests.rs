@@ -167,8 +167,8 @@ impl Stub {
 }
 
 struct Fixture {
-    ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
-    config: Arc<RwLock<Arc<honk_config::Config>>>,
+    ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
+    config: crate::control::PublishedGenerationHandle,
     commits: Arc<AtomicU64>,
     degradations: Arc<Degradations>,
     stub: Stub,
@@ -182,7 +182,7 @@ fn fixture(lan: &[&str], wan: &[&str]) -> Fixture {
     config.global.wan_interface = wan.iter().map(|name| name.to_string()).collect();
     Fixture {
         ebpf: Arc::new(RwLock::new(Box::new(backend))),
-        config: Arc::new(RwLock::new(Arc::new(config))),
+        config: crate::control::PublishedGenerationHandle::for_config(config),
         commits,
         degradations: Arc::default(),
         stub: Stub::default(),
@@ -208,6 +208,8 @@ impl Fixture {
         self.ebpf
             .read()
             .await
+            .tc()
+            .unwrap()
             .interface_binding_snapshot()
             .unwrap()
             .owned
@@ -226,10 +228,11 @@ impl Fixture {
     }
 
     async fn set_interfaces(&self, lan: &[&str], wan: &[&str]) {
-        let mut config = self.config.write().await;
-        let global = &mut Arc::make_mut(&mut config).global;
-        global.lan_interface = lan.iter().map(|name| name.to_string()).collect();
-        global.wan_interface = wan.iter().map(|name| name.to_string()).collect();
+        self.config.update_for_test(|g| {
+            let global = &mut Arc::make_mut(&mut g.config).global;
+            global.lan_interface = lan.iter().map(|name| name.to_string()).collect();
+            global.wan_interface = wan.iter().map(|name| name.to_string()).collect();
+        });
     }
 }
 
@@ -252,6 +255,10 @@ fn link_messages_are_recognised_inside_a_datagram() {
     assert!(has_link_message(&message(RTM_NEWLINK, 16)));
     // A malformed length ends the scan instead of looping.
     assert!(!has_link_message(&message(24, 0)));
+    assert!(has_link_message(&message(RTM_NEWLINK, 0)));
+    let mut oversized = message(RTM_DELLINK, 16);
+    oversized[..4].copy_from_slice(&64u32.to_ne_bytes());
+    assert!(has_link_message(&oversized));
     assert!(!has_link_message(&[]));
 }
 

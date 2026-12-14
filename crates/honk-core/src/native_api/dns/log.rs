@@ -8,13 +8,16 @@ use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use super::RequestRoute;
 use super::records::{self, DnsAnswer, DnsQuestion, MAX_JSON_BYTES};
-use crate::dns::outcome::RequestRoute;
 use crate::native_api::{
     ApiError, ErrorCode, NativeState, error, invalid_query, parse_query, secrets::ListenerSecrets,
     timestamp, types::RequestId,
 };
-use crate::observe::dns::history::{DnsHistory, Entry, MAX_RECORDS};
+use crate::observe::dns::history::{
+    DnsRecorder,
+    management::{Entry, MAX_RECORDS},
+};
 
 pub(crate) const MAX_PAGE_SIZE: usize = 500;
 
@@ -56,7 +59,7 @@ fn issued(instance: &str, sequence: u64) -> String {
 }
 
 fn page(
-    history: &DnsHistory,
+    history: &DnsRecorder,
     filter: Filter,
     limit: usize,
     cursor: Option<&str>,
@@ -72,12 +75,12 @@ fn page(
             .next()
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or_else(expired)?;
-        if parts.next() != Some(issued(history.instance(), sequence).as_str())
+        if parts.next() != Some(issued(&history.instance, sequence).as_str())
             || !entries.iter().any(|entry| entry.sequence == sequence)
         {
             return Err(expired());
         }
-        if self::cursor(history.instance(), sequence, &filter, limit) != cursor {
+        if self::cursor(&history.instance, sequence, &filter, limit) != cursor {
             return Err(invalid_query(id));
         }
         sequence
@@ -94,17 +97,20 @@ fn page(
     let mut full = false;
     for entry in selected.by_ref().take(limit) {
         let meta = Metadata {
-            id: format!("{}:dns:{}", history.instance(), entry.sequence),
+            id: format!("{}:dns:{}", history.instance, entry.sequence),
             observed_at: timestamp(entry.observed_at),
             src: entry.source,
             question: &entry.question,
             status: records::status(&entry.response),
             cached: entry.cached,
             upstream: entry.upstream.as_deref(),
-            route: &entry.route,
-            elapsed_ms: entry.elapsed_ms,
+            route: RequestRoute {
+                source: &entry.route,
+                rule: (),
+            },
+            elapsed_ms: super::elapsed_ms(entry.elapsed),
         };
-        let charge = records::json_size(&meta)
+        let charge = crate::api::encoded_len(&meta, usize::MAX)
             .map_err(|_| unavailable(id))?
             .saturating_add(size_of::<Row<'_>>() + 16);
         let first = rows.is_empty();
@@ -117,9 +123,8 @@ fn page(
             }
         }
         let Some(answers) = records::page_row(
-            &entry.query,
+            entry.fact.context.as_ref().map_err(|_| unavailable(id))?,
             &entry.response,
-            entry.ingress,
             &mut budget,
             first,
         )
@@ -137,24 +142,22 @@ fn page(
         total: entries.len(),
         next_cursor: last
             .filter(|_| more)
-            .map(|sequence| self::cursor(history.instance(), sequence, &filter, limit)),
+            .map(|sequence| self::cursor(&history.instance, sequence, &filter, limit)),
         records: rows,
     };
     let multiple = page.records.len() > 1;
     let mut page = serde_json::to_value(&page).map_err(|_| unavailable(id))?;
     secrets.mask_value(&mut page);
-    let bytes = records::json_size(&page).map_err(|_| unavailable(id))?;
     // A single record is served whole; see `records::page_row`.
-    if bytes > MAX_JSON_BYTES && multiple {
-        return Err(unavailable(id));
-    }
+    let limit = if multiple { MAX_JSON_BYTES } else { usize::MAX };
+    let bytes = crate::api::encoded_len(&page, limit).map_err(|_| unavailable(id))?;
     let mut body = Vec::with_capacity(bytes);
     serde_json::to_writer(&mut body, &page).map_err(|_| unavailable(id))?;
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
-pub(super) fn capability(history: &DnsHistory) -> serde_json::Value {
-    serde_json::json!({"available": history.allowed(), "min_records": crate::native_api::settings::MIN_RECORDS, "max_records": MAX_RECORDS, "max_page_size": MAX_PAGE_SIZE})
+pub(in crate::native_api) fn capability(api: &super::DnsApi) -> serde_json::Value {
+    serde_json::json!({"available": api.log_allowed, "min_records": crate::native_api::settings::MIN_RECORDS, "max_records": MAX_RECORDS, "max_page_size": MAX_PAGE_SIZE})
 }
 
 #[derive(Default)]
@@ -192,7 +195,7 @@ struct Metadata<'a> {
     status: String,
     cached: bool,
     upstream: Option<&'a str>,
-    route: &'a RequestRoute,
+    route: RequestRoute<'a>,
     elapsed_ms: u64,
 }
 
@@ -226,8 +229,8 @@ pub(super) async fn serve(
     uri: &Uri,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
-    let history = state.observation.dns.recorder.history();
-    if !history.allowed() {
+    let history = &state.observation.dns.recorder;
+    if !state.observation.dns.log_allowed {
         return Err(error(
             StatusCode::NOT_FOUND,
             ErrorCode::CapabilityNotSupported,
@@ -278,7 +281,7 @@ pub(super) async fn serve(
 }
 
 #[cfg(test)]
-pub(super) fn page_for_test(history: &DnsHistory) -> Response {
+pub(super) fn page_for_test(history: &DnsRecorder) -> Response {
     page(
         history,
         Filter::default(),
@@ -295,21 +298,24 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    use crate::dns::query::IngressProfile;
+    use honk_dns::query::IngressProfile;
 
     fn no_secrets() -> ListenerSecrets {
         ListenerSecrets::new(&[], "")
     }
-    fn capture(store: &DnsHistory, name: &str, source: Option<SocketAddr>) {
-        let query = crate::dns::forwarder::build_dns_query(name, 1);
-        let response = crate::dns::response::build_dns_refused(&query);
+    fn capture(store: &DnsRecorder, name: &str, source: Option<SocketAddr>) {
+        let query = honk_dns::wire::build_dns_query(name, 1);
+        let response = honk_dns::response::build_dns_refused(&query);
         store.capture(
-            &query,
-            IngressProfile::Udp {
-                advertised_size: 512,
-            },
+            &crate::observe::DnsTelemetry::new(
+                &query,
+                IngressProfile::Udp {
+                    advertised_size: 512,
+                },
+                false,
+            ),
             source,
-            None,
+            (None, Default::default()),
             &response,
             Duration::from_millis(7),
         );
@@ -324,7 +330,7 @@ mod tests {
 
     #[tokio::test]
     async fn ipv6_socket_filter_and_cursor_are_bound_to_retained_records() {
-        let store = DnsHistory::new("first-instance".into(), true);
+        let store = DnsRecorder::new("first-instance".into(), std::sync::Weak::new(), true);
         let source: SocketAddr = "[2001:db8::12]:53210".parse().unwrap();
         capture(&store, "older.example", Some(source));
         capture(&store, "newer.example", Some(source));
@@ -374,7 +380,7 @@ mod tests {
             )),
             StatusCode::GONE
         );
-        let other = DnsHistory::new("second-instance".into(), true);
+        let other = DnsRecorder::new("second-instance".into(), std::sync::Weak::new(), true);
         capture(&other, "older.example", Some(source));
         capture(&other, "newer.example", Some(source));
         assert_eq!(
@@ -393,7 +399,7 @@ mod tests {
     async fn disabled_diagnostic_and_background_calls_do_not_enter_history() {
         let owner =
             crate::native_api::observation::NativeObservation::new(&honk_config::Config::default());
-        let store = owner.dns.recorder.history();
+        let store = &owner.dns.recorder;
         capture(store, "disabled.example", None);
         owner
             .settings
@@ -410,31 +416,28 @@ mod tests {
         owner
             .settings
             .renew(&owner, crate::native_api::settings::Demand::DNS_LOG);
-        let query = crate::dns::forwarder::build_dns_query("diagnostic.example", 1);
-        let response = crate::dns::response::build_dns_refused(&query);
+        let query = honk_dns::wire::build_dns_query("diagnostic.example", 1);
+        let response = honk_dns::response::build_dns_refused(&query);
         let mapped: SocketAddr = "[::ffff:192.0.2.1]:53000".parse().unwrap();
         store.capture(
-            &query,
-            IngressProfile::Api,
+            &crate::observe::DnsTelemetry::new(&query, IngressProfile::Api, false),
             Some(mapped),
-            None,
+            (None, Default::default()),
             &response,
             Duration::ZERO,
         );
         store.capture(
-            &query,
-            IngressProfile::Internal,
+            &crate::observe::DnsTelemetry::new(&query, IngressProfile::Internal, false),
             None,
-            None,
+            (None, Default::default()),
             &response,
             Duration::ZERO,
         );
         assert_eq!(value(page_for_test(store)).await["total"], 0);
         store.capture(
-            &query,
-            IngressProfile::Internal,
+            &crate::observe::DnsTelemetry::new(&query, IngressProfile::Internal, false),
             Some(mapped),
-            None,
+            (None, Default::default()),
             &response,
             Duration::ZERO,
         );
@@ -485,8 +488,8 @@ mod tests {
 
     #[tokio::test]
     async fn byte_eviction_retains_whole_unknown_records_and_never_clips_projection() {
-        let store = DnsHistory::new("instance".into(), true);
-        let query = crate::dns::forwarder::build_dns_query("large.example", 65000);
+        let store = DnsRecorder::new("instance".into(), std::sync::Weak::new(), true);
+        let query = honk_dns::wire::build_dns_query("large.example", 65000);
         let mut response = query.clone();
         response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
         response[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -495,10 +498,9 @@ mod tests {
         response.resize(response.len() + 60000, 0xab);
         for _ in 0..150 {
             store.capture(
-                &query,
-                IngressProfile::Tcp,
+                &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
                 None,
-                None,
+                (None, Default::default()),
                 &response,
                 Duration::ZERO,
             );
@@ -516,8 +518,8 @@ mod tests {
 
     #[tokio::test]
     async fn pages_end_early_at_the_projection_budget_and_walk_every_record_once() {
-        let store = DnsHistory::new("instance".into(), true);
-        let query = crate::dns::forwarder::build_dns_query("large.example", 65000);
+        let store = DnsRecorder::new("instance".into(), std::sync::Weak::new(), true);
+        let query = honk_dns::wire::build_dns_query("large.example", 65000);
         let mut response = query.clone();
         response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
         response[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -526,10 +528,9 @@ mod tests {
         response.resize(response.len() + 60000, 0xab);
         for _ in 0..7 {
             store.capture(
-                &query,
-                IngressProfile::Tcp,
+                &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
                 None,
-                None,
+                (None, Default::default()),
                 &response,
                 Duration::ZERO,
             );
@@ -571,7 +572,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_record_larger_than_any_page_is_served_alone_and_the_walk_continues() {
-        let store = DnsHistory::new("instance".into(), true);
+        let store = DnsRecorder::new("instance".into(), std::sync::Weak::new(), true);
         let domain = [
             "a".repeat(63),
             "b".repeat(63),
@@ -579,7 +580,7 @@ mod tests {
             "d".repeat(61),
         ]
         .join(".");
-        let query = crate::dns::forwarder::build_dns_query(&domain, 5);
+        let query = honk_dns::wire::build_dns_query(&domain, 5);
         let mut response = query.clone();
         response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
         response[6..8].copy_from_slice(&2000u16.to_be_bytes());
@@ -588,10 +589,9 @@ mod tests {
         }
         capture(&store, "older.example", None);
         store.capture(
-            &query,
-            IngressProfile::Tcp,
+            &crate::observe::DnsTelemetry::new(&query, IngressProfile::Tcp, false),
             None,
-            None,
+            (None, Default::default()),
             &response,
             Duration::ZERO,
         );

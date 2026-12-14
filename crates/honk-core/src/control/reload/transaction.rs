@@ -1,5 +1,77 @@
+use super::connectivity::{GroupConnectivity, installed_group_connectivity};
 use super::*;
 use crate::config_diagnostics::DiagnosticUpdate;
+use crate::dns::projection::{PreparedProjectionPublication, RoutingProjectionSnapshot};
+use crate::ebpf::PolicyBackend;
+#[cfg(target_os = "linux")]
+use crate::ebpf::userspace::GatewayReload;
+use crate::mode::{DatapathFlagsHandle, DatapathFlagsPublication};
+use crate::observe::flows::kernel::KernelTraceDictionary;
+use honk_ebpf_common::DomainRouting;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    net::IpAddr,
+};
+
+use crate::configuration::{PreparedAcceptance, SourceUpdate};
+use crate::dns::runtime::{DnsRuntime, DnsRuntimeParts, RuntimeGeneration};
+#[cfg(test)]
+use crate::ebpf::DatapathFlagsWriteOrigin;
+use crate::routing::{GeoRequirements, GeoSourceSet, SharedMatchers};
+use crate::subscription::SubscriptionAuthorizations;
+use honk_config::error::DetailedConfigError;
+use honk_config::{config::DIRECT_NODE_ID, diagnostic::DiagnosticSources};
+use honk_outbound::bootstrap::BootstrapResolver;
+use honk_outbound::group::{
+    SelectedProbeWake,
+    SelectionNetwork::{Tcp, Udp},
+    SelectorNetworks::Both,
+};
+use honk_outbound::runtime::OutboundRuntimeRegistry;
+use std::sync::atomic::Ordering::Release;
+
+#[derive(Clone, Copy)]
+struct GatewayFacts {
+    auxiliary: bool,
+    #[cfg(target_os = "linux")]
+    dns: bool,
+}
+
+// After the first real flags write, cancellation must force the next reload through full
+// publication. Only that writer may restore flags and reopen the previous or committed generation.
+struct ReloadFenceGuard<'a> {
+    plane: &'a ControlPlane,
+    drain: &'a DrainTracker,
+    flags: &'a DatapathFlagsHandle,
+    armed: bool,
+    #[cfg(target_os = "linux")]
+    gateway: GatewayFacts,
+}
+
+impl ReloadFenceGuard<'_> {
+    fn finish(mut self, outcome: ReloadOutcome) -> ReloadOutcome {
+        self.armed = false;
+        outcome
+    }
+}
+
+impl Drop for ReloadFenceGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let (plane, request) = (self.plane, self.drain);
+            // The publisher checks health and replaces its neutral TCX program under this
+            // same gate. If shutdown has already started, no future bind can acquire it.
+            #[cfg(packet_datapath)]
+            let _start = plane.shutdown_requested.lock_capture_start().ok();
+            plane.datapath_healthy.store(false, Release);
+            #[cfg(target_os = "linux")]
+            if self.gateway.dns {
+                plane.packet_routing_projection().close_gateway_dns();
+            }
+            plane.reject_reload(request);
+        }
+    }
+}
 
 #[cfg(test)]
 pub(in crate::control) struct PreDnsPublicationHookGuard<'a> {
@@ -16,10 +88,9 @@ impl Drop for PreDnsPublicationHookGuard<'_> {
 pub(crate) fn rebase_subscription_nodes(
     current: &Config,
     candidate: &mut Config,
-) -> std::collections::HashSet<uuid::Uuid> {
+) -> HashSet<uuid::Uuid> {
     let mut static_nodes = Vec::with_capacity(candidate.nodes.len());
-    let mut candidate_subscription_nodes =
-        std::collections::HashMap::<uuid::Uuid, Vec<Node>>::new();
+    let mut candidate_subscription_nodes = HashMap::<uuid::Uuid, Vec<Node>>::new();
     for node in std::mem::take(&mut candidate.nodes) {
         if let Some(subscription_id) = node.subscription_id {
             candidate_subscription_nodes
@@ -30,8 +101,8 @@ pub(crate) fn rebase_subscription_nodes(
             static_nodes.push(node);
         }
     }
-    let mut matched_previous = std::collections::HashSet::new();
-    let mut retained_providers = std::collections::HashSet::new();
+    let mut matched_previous = HashSet::new();
+    let mut retained_providers = HashSet::new();
 
     for subscription in candidate.subscriptions.iter_mut().filter(|sub| sub.enabled) {
         let candidate_id = subscription.id;
@@ -64,6 +135,62 @@ pub(crate) fn rebase_subscription_nodes(
     retained_providers
 }
 
+struct Candidate<'a> {
+    _serial: &'a tokio::sync::MutexGuard<'a, ()>,
+    prefixes: Arc<crate::dns::runtime::Prefixes>,
+    config: Config,
+    diagnostics: DiagnosticUpdate,
+    authorizations: Option<&'a mut SubscriptionAuthorizations>,
+    sources: Option<&'a SourceUpdate>,
+}
+
+enum EarlyExit {
+    Noop(ReloadOutcome),
+    Rejected,
+    Invalid(DetailedConfigError),
+}
+
+impl From<DetailedConfigError> for EarlyExit {
+    fn from(error: DetailedConfigError) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+struct Prepared<'a> {
+    next: Arc<PublishedGeneration>,
+    current: Arc<PublishedGeneration>,
+    runtime: Arc<DnsRuntime>,
+    cache: Arc<honk_dns::cache::DnsCacheService>,
+    old_projection: Arc<RoutingProjectionSnapshot>,
+    routing_changed: bool,
+    marked_direct_changed: bool,
+    plan: Arc<routing_matcher::RoutingPushPlan>,
+    #[cfg(feature = "legacy-tc")]
+    reuse_routing: bool,
+    reused: HashSet<uuid::Uuid>,
+    dictionary: Option<KernelTraceDictionary>,
+    sources: Option<PreparedAcceptance>,
+    replaces_sources: bool,
+    authorizations: Option<&'a mut SubscriptionAuthorizations>,
+    gateway: GatewayFacts,
+}
+
+struct Fenced<'a> {
+    admission: ReloadFenceGuard<'a>,
+    work: Prepared<'a>,
+}
+
+struct Published<'a> {
+    admission: ReloadFenceGuard<'a>,
+    next: &'a PublishedGeneration,
+    old: Arc<PublishedGeneration>,
+    wake: SelectedProbeWake,
+    marked_direct_changed: bool,
+    #[cfg(feature = "legacy-tc")]
+    reuse_routing: bool,
+    verdict: CommittedDatapath,
+}
+
 impl ControlPlane {
     #[cfg(test)]
     pub(in crate::control) fn set_pre_dns_publication_hook(
@@ -75,6 +202,59 @@ impl ControlPlane {
             hook: &self.pre_dns_publication_hook,
         }
     }
+
+    pub(in crate::control) async fn resolve_ecs<'a>(
+        &'a self,
+        serial: tokio::sync::MutexGuard<'a, ()>,
+        candidate: &mut Config,
+        discover: impl AsyncFnOnce(
+            &mut honk_config::dns::DnsConfig,
+        ) -> Arc<crate::dns::runtime::Prefixes>,
+    ) -> Option<(
+        tokio::sync::MutexGuard<'a, ()>,
+        Arc<crate::dns::runtime::Prefixes>,
+    )> {
+        use honk_config::dns::DnsClientSubnet;
+        let mode = candidate.dns.client_subnet_mode().ok()?;
+        let targets = crate::dns::ecs_probe::targets(&candidate.dns);
+        let snapshot = self.published.load();
+        let old = self.dns_controller.resources().prefixes.clone();
+        let mut serial = serial;
+        let prefixes = if targets.is_subset(&crate::dns::ecs_probe::targets(&snapshot.config.dns)) {
+            if old.keys().all(|t| targets.contains(t)) {
+                old
+            } else {
+                Arc::new(
+                    old.iter()
+                        .filter(|(t, _)| targets.contains(*t))
+                        .map(|(t, n)| (*t, *n))
+                        .collect(),
+                )
+            }
+        } else {
+            drop(serial);
+            let mut found = discover(&mut candidate.dns).await;
+            serial = self.reload_lock.lock().await;
+            if !Arc::ptr_eq(&snapshot, &self.published.load())
+                || targets != crate::dns::ecs_probe::targets(&candidate.dns)
+            {
+                return None;
+            }
+            for (t, n) in old.iter() {
+                if targets.contains(t) && !found.contains_key(t) {
+                    Arc::make_mut(&mut found).insert(*t, *n);
+                }
+            }
+            found
+        };
+        candidate.dns.resolved_client_subnet = match mode {
+            Some(DnsClientSubnet::Auto { target }) => prefixes.get(&target).copied(),
+            Some(DnsClientSubnet::Preset(net)) => Some(net),
+            None => None,
+        };
+        Some((serial, prefixes))
+    }
+
     /// Atomically publish a rebuilt router, config, group manager, outbound
     /// runtime generation, DNS runtime, and exact eBPF routing plan. Build
     /// failures leave the current generation untouched; an eBPF publication
@@ -86,18 +266,25 @@ impl ControlPlane {
         diagnostics: crate::config_diagnostics::DiagnosticBuckets,
         drain: &DrainTracker,
     ) -> ReloadOutcome {
-        let _reload = self.reload_lock.lock().await;
-        // The previous subnet only lets ECS log a change rather than every re-resolution.
-        new_config.dns.resolved_client_subnet = self.config.read().await.dns.resolved_client_subnet;
-        crate::dns::ecs::resolve_client_subnet(&mut new_config.dns).await;
+        let serial = self.reload_lock.lock().await;
+        let Some((_reload, prefixes)) = self
+            .resolve_ecs(
+                serial,
+                &mut new_config,
+                crate::dns::ecs_probe::resolve_client_subnet,
+            )
+            .await
+        else {
+            return ReloadOutcome::Rejected;
+        };
         let update = DiagnosticUpdate::Replace(diagnostics);
         match self
             .apply_resolved_runtime_config_locked(
-                new_config,
+                &_reload,
+                (new_config, prefixes),
                 drain,
                 update,
                 None,
-                #[cfg(feature = "native-api")]
                 None,
             )
             .await
@@ -109,44 +296,53 @@ impl ControlPlane {
             }
         }
     }
+
     pub(in crate::control) async fn apply_sighup_config(
         &self,
         mut new_config: Config,
         diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
         drain: &DrainTracker,
         authorizations: &mut crate::subscription::SubscriptionAuthorizations,
-        #[cfg(feature = "native-api")] sources: Option<&crate::configuration::SourceUpdate>,
-        #[cfg(feature = "native-api")] expected_group_revision: Option<&str>,
-    ) -> Result<ReloadOutcome, honk_config::error::DetailedConfigError> {
-        let _reload = self.reload_lock.lock().await;
-        #[cfg(feature = "native-api")]
-        if let Some(expected) = expected_group_revision
-            && self
-                .configuration
-                .as_ref()
-                .and_then(|configuration| configuration.revision())
-                .as_deref()
-                != Some(expected)
-        {
+        sources: Option<&crate::configuration::SourceUpdate>,
+        expected_group_revision: Option<&str>,
+    ) -> Result<ReloadOutcome, DetailedConfigError> {
+        let serial = self.reload_lock.lock().await;
+        let revision_current = || {
+            expected_group_revision.is_none_or(|expected| {
+                self.configuration
+                    .as_ref()
+                    .and_then(|configuration| configuration.revision())
+                    .as_deref()
+                    == Some(expected)
+            })
+        };
+        if !revision_current() {
             return Ok(ReloadOutcome::Rejected);
         }
-        let current_guard = self.config.read().await;
-        let current = Arc::clone(&current_guard);
-        let retained_providers = rebase_subscription_nodes(&current, &mut new_config);
-        drop(current_guard);
-        // The previous subnet only lets ECS log a change rather than every re-resolution.
-        new_config.dns.resolved_client_subnet = current.dns.resolved_client_subnet;
-        crate::dns::ecs::resolve_client_subnet(&mut new_config.dns).await;
+        let current = self.published.load();
+        let retained_providers = rebase_subscription_nodes(&current.config, &mut new_config);
+        let Some((_reload, prefixes)) = self
+            .resolve_ecs(
+                serial,
+                &mut new_config,
+                crate::dns::ecs_probe::resolve_client_subnet,
+            )
+            .await
+        else {
+            return Ok(ReloadOutcome::Rejected);
+        };
+        if !revision_current() {
+            return Ok(ReloadOutcome::Rejected);
+        }
         let declared = new_config
             .subscriptions
             .iter()
-            .filter(|subscription| retained_providers.contains(&subscription.id))
-            .filter_map(|subscription| {
-                Some((subscription.id, subscription.source.as_ref()?.0.clone()))
-            })
+            .filter(|s| retained_providers.contains(&s.id))
+            .filter_map(|s| Some((s.id, s.source.as_ref()?.0.clone())))
             .collect();
         self.apply_resolved_runtime_config_locked(
-            new_config,
+            &_reload,
+            (new_config, prefixes),
             drain,
             DiagnosticUpdate::Rebase {
                 static_diagnostics: diagnostics,
@@ -154,7 +350,6 @@ impl ControlPlane {
                 declared,
             },
             Some(authorizations),
-            #[cfg(feature = "native-api")]
             sources,
         )
         .await
@@ -177,476 +372,56 @@ impl ControlPlane {
         // A candidate equal to the admitted active configuration has already
         // passed exactly these checks; re-deriving 512 node identities on an
         // identical SIGHUP is the cost the reload benchmark guards against.
-        let unchanged = *self.config.read().await.as_ref() == new_config;
+        let unchanged = *self.published.load().config.as_ref() == new_config;
         if !unchanged && let Err(error) = new_config.validate_detailed() {
             crate::report_runtime_admission_error(&error);
             return false;
         }
-        let drain = Arc::clone(&self.drain_tracker);
-        self.apply_runtime_config(new_config, diagnostics, &drain)
+        self.apply_runtime_config(new_config, diagnostics, &self.drain_tracker)
             .await
             .accepted()
     }
 
     pub(in crate::control) async fn apply_resolved_runtime_config_locked(
         &self,
-        mut new_config: Config,
+        serial: &tokio::sync::MutexGuard<'_, ()>,
+        (new_config, prefixes): (Config, Arc<crate::dns::runtime::Prefixes>),
         drain: &DrainTracker,
         diagnostic_update: DiagnosticUpdate,
-        authorizations: Option<&mut crate::subscription::SubscriptionAuthorizations>,
-        #[cfg(feature = "native-api")] sources: Option<&crate::configuration::SourceUpdate>,
-    ) -> Result<ReloadOutcome, honk_config::error::DetailedConfigError> {
-        #[cfg(feature = "native-api")]
-        let native = self.native.clone();
-        #[cfg(feature = "native-api")]
-        let _reloading = native
+        authorizations: Option<&mut SubscriptionAuthorizations>,
+        sources: Option<&SourceUpdate>,
+    ) -> Result<ReloadOutcome, DetailedConfigError> {
+        let _reloading = self
+            .native
             .as_deref()
             .map(crate::observe::Observation::begin_reload);
-        #[cfg(feature = "native-api")]
-        let replaces_sources = matches!(
-            &diagnostic_update,
-            DiagnosticUpdate::Replace(_) | DiagnosticUpdate::Rebase { .. }
-        );
-        if let DiagnosticUpdate::Replace(buckets) = &diagnostic_update
-            && buckets.providers.len() > 1
-        {
-            let mut provider_ids =
-                std::collections::HashSet::with_capacity(buckets.providers.len());
-            if buckets
-                .providers
-                .iter()
-                .any(|(id, _)| !provider_ids.insert(*id))
-            {
-                warn!("reload rejected: duplicate provider diagnostic buckets");
-                return Ok(ReloadOutcome::Rejected);
-            }
-        }
-        if let Err(error) =
-            crate::subscription::validate_subscription_ids(&new_config.subscriptions)
-        {
-            warn!(%error, "reload rejected: invalid subscription ids");
-            return Ok(ReloadOutcome::Rejected);
-        }
-        self.startup_downgrades.apply(&mut new_config);
-        let current_router = self.router.read().await.clone();
-        let current_config = self.config.read().await.clone();
-        let admitted_udp_check_dns = self.alive_set.admitted_udp_check_dns();
-        let admitted_udp_check_dns = admitted_udp_check_dns.as_deref();
-        let udp_recovery_unchanged =
-            admitted_udp_check_dns == new_config.global.udp_check_dns.as_deref();
-        #[cfg(feature = "native-api")]
-        let prepared_sources = sources.and_then(|sources| {
-            self.configuration
-                .as_ref()
-                .map(|configuration| configuration.prepare_accept(sources))
-        });
-        if authorizations.is_none()
-            && !crate::subscription::same_subscription_worker_set(
-                &current_config.subscriptions,
-                &new_config.subscriptions,
-            )
-        {
-            warn!("reload rejected: subscription worker changes require the control command path");
-            return Ok(ReloadOutcome::Rejected);
-        }
-        // Equality covers the private chain binding as well as the public node ID.
-        let (old_plan, manager_matches_config) = {
-            let active = self.active_routing_plan.read();
-            (
-                Arc::clone(&active.plan),
-                active.manager_matches(&current_config),
-            )
+        let candidate = Candidate {
+            _serial: serial,
+            prefixes,
+            config: new_config,
+            diagnostics: diagnostic_update,
+            authorizations,
+            sources,
         };
-        if new_config != *current_config.as_ref()
-            || !udp_recovery_unchanged
-            || !manager_matches_config
-        {
-            match &diagnostic_update {
-                DiagnosticUpdate::Rebase { .. } => {
-                    new_config = new_config.assemble(honk_config::parser::resolve_group_filters)?;
-                }
-                DiagnosticUpdate::Replace(_)
-                    if new_config
-                        .nodes
-                        .iter()
-                        .any(|node| node.chain_hops().is_some()) =>
-                {
-                    new_config =
-                        new_config.assemble(honk_config::parser::resolve_programmatic_groups)?;
-                }
-                DiagnosticUpdate::Replace(_)
-                | DiagnosticUpdate::Preserve
-                | DiagnosticUpdate::ReplaceProvider { .. } => {
-                    new_config.validate_assembled()?;
-                }
-            }
-        }
-
-        let config_unchanged = effective_config_unchanged(current_config.as_ref(), &mut new_config);
-        let group_slots_reusable = old_plan.matches_group_slots(&new_config.groups);
-        let prepare_manager = |config: &Config| {
-            let score = self.group_manager.read().score_state();
-            Arc::new(GroupManager::with_alive_set_and_score_state(
-                &config.groups,
-                &config.nodes,
-                Some(Arc::clone(&self.alive_set)),
-                score,
-            ))
+        let prepared = match candidate.prepare(self, drain).await {
+            Ok(prepared) => prepared,
+            Err(EarlyExit::Invalid(error)) => return Err(error),
+            Err(EarlyExit::Noop(outcome)) => return Ok(outcome),
+            Err(EarlyExit::Rejected) => return Ok(ReloadOutcome::Rejected),
         };
-        let mut prewritten_manager = None;
-        let mut uncommitted_composition = false;
-        if config_unchanged && group_slots_reusable && !manager_matches_config {
-            // The public config handle may have been edited without rebuilding a manager.
-            let manager = prepare_manager(&new_config);
-            let capable = routing_matcher::ActiveRoutingPlan::composition(&old_plan, &manager);
-            uncommitted_composition = self
-                .active_routing_plan
-                .read()
-                .needs_udp_publication(&capable);
-            prewritten_manager = Some(manager);
-        }
-        #[cfg(feature = "native-api")]
-        let prepared_catalog = self
-            .native
-            .as_ref()
-            .map(|native| native.catalog.prepare(&new_config));
-        let current_dns_forwarder = self.dns_controller.forwarder();
-        let current_dns_router = current_dns_forwarder.routing_snapshot();
-        #[cfg(feature = "native-api")]
-        let supplied_geo_sources = sources.and_then(|sources| sources.geo_sources.as_ref());
-        if config_unchanged
-            && udp_recovery_unchanged
-            && group_slots_reusable
-            && !uncommitted_composition
-            && self.is_datapath_healthy()
-        {
-            let traffic_geo = current_router.geo_requirements();
-            let dns_geo = current_dns_router.geo_requirements_snapshot();
-            #[cfg(feature = "native-api")]
-            let probed_geo_sources;
-            #[cfg(feature = "native-api")]
-            let geo_probe = match supplied_geo_sources {
-                Some(sources) => sources,
-                None => {
-                    probed_geo_sources =
-                        crate::routing::GeoSourceSet::probe_union(traffic_geo, dns_geo);
-                    &probed_geo_sources
-                }
-            };
-            #[cfg(not(feature = "native-api"))]
-            let geo_probe = crate::routing::GeoSourceSet::probe_union(traffic_geo, dns_geo);
-            let traffic_geo_fingerprint = geo_probe.fingerprint_for(traffic_geo);
-            let dns_geo_fingerprint = geo_probe.fingerprint_for(dns_geo);
-            let hosts_fingerprint =
-                match crate::dns::forwarder::HostsSourceSet::probe_fingerprint(&new_config.dns) {
-                    Ok(fingerprint) => fingerprint,
-                    Err(error) => {
-                        warn!(%error, "Failed to fingerprint DNS hosts snapshot");
-                        self.stop_reload_rejection_if_healthy(drain);
-                        return Ok(ReloadOutcome::Rejected);
-                    }
-                };
-            let mut config = self.config.write().await;
-            if Arc::ptr_eq(&config, &current_config)
-                && current_router.geo_fingerprint() == traffic_geo_fingerprint
-                && current_dns_router.geo_fingerprint() == dns_geo_fingerprint
-                && current_dns_forwarder.policy_id().is_some_and(|policy| {
-                    policy.matches_artifacts(&hosts_fingerprint, &dns_geo_fingerprint)
-                })
-                && !self.active_routing_plan.read().rebind_requires_commit()
-            {
-                #[cfg(feature = "native-api")]
-                if let Some(prepared) = &prepared_sources
-                    && self
-                        .configuration
-                        .as_ref()
-                        .is_some_and(|configuration| !configuration.can_accept(prepared))
-                {
-                    return Ok(ReloadOutcome::Rejected);
-                }
-                #[cfg(feature = "native-api")]
-                if replaces_sources && let Some(flags) = &self.datapath_flags {
-                    let mut mode = flags.publication().await;
-                    let mut backend = self.ebpf.write().await;
-                    if let Err(error) = mode.reset_for_activation(backend.as_mut()) {
-                        warn!(%error, "reload rejected: runtime mode reset failed");
-                        return Ok(ReloadOutcome::Rejected);
-                    }
-                }
-                let generation = self.diagnostics.read().generation;
-                if !matches!(&diagnostic_update, DiagnosticUpdate::Preserve) {
-                    self.diagnostics.write().buckets.apply(diagnostic_update);
-                    #[cfg(feature = "native-api")]
-                    if let Some(native) = &self.native {
-                        native
-                            .catalog
-                            .install_prepared(prepared_catalog.expect("native candidate catalog"));
-                    }
-                }
-                #[cfg(feature = "native-api")]
-                if let Some(configuration) = &self.configuration {
-                    if let Some(prepared) = prepared_sources {
-                        configuration.accept(prepared, generation);
-                    } else if replaces_sources {
-                        configuration.invalidate();
-                    }
-                }
-                #[cfg(feature = "native-api")]
-                if let Some(owner) = &self.native_owner
-                    && replaces_sources
-                {
-                    owner.activate(&new_config);
-                }
-                let sources_replaced =
-                    declaring_sources_replaced(current_config.as_ref(), &new_config);
-                if sources_replaced {
-                    *config = Arc::new(new_config);
-                }
-                if sources_replaced || !manager_matches_config {
-                    self.active_routing_plan
-                        .write()
-                        .note_manager_config(&config);
-                }
-                let group_manager = self.group_manager.read().clone();
-                let cleared: Vec<_> = config
-                    .groups
-                    .iter()
-                    // An unpinned group needs no write lock or update; this keeps the
-                    // identical reload allocation-free.
-                    .filter(|group| {
-                        [
-                            honk_outbound::group::SelectionNetwork::Tcp,
-                            honk_outbound::group::SelectionNetwork::Udp,
-                        ]
-                        .into_iter()
-                        .any(|network| group_manager.has_override(&group.name, network))
-                    })
-                    .filter_map(|group| {
-                        group_manager
-                            .clear_override(
-                                &group.name,
-                                honk_outbound::group::SelectorNetworks::Both,
-                            )
-                            .ok()
-                    })
-                    .collect();
-                drop(config);
-                for update in cleared {
-                    update.run_callbacks_without_interrupt();
-                }
-                info!("Configuration unchanged — retaining active runtime generation");
-                return Ok(ReloadOutcome::Noop { generation });
-            }
-        }
-        let restart_required =
-            if current_config.global.udp_check_dns.as_deref() == admitted_udp_check_dns {
-                restart_required_fields(
-                    &current_config,
-                    &new_config,
-                    &self.log_files,
-                    &self.startup_downgrades,
-                )
-            } else {
-                // A caller may prewrite Config before a manager-only rebind. The
-                // effective ordinary probe target still belongs to the accepted runtime.
-                super::policy::restart_required_fields_with_udp_dns(
-                    &current_config,
-                    &new_config,
-                    &self.log_files,
-                    &self.startup_downgrades,
-                    admitted_udp_check_dns.unwrap_or_default(),
-                )
-            };
-        if !restart_required.is_empty() {
-            warn!(
-                fields = ?restart_required.iter().map(|field| field.path).collect::<Vec<_>>(),
-                "reload rejected: changed fields require process restart"
-            );
-            return Ok(ReloadOutcome::Rejected);
-        }
-
-        #[cfg(feature = "reload-bench-counters")]
-        self.reload_slow_path_entries
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-        let traffic_geo = crate::routing::GeoRequirements::for_traffic(&new_config.routing.rules);
-        let dns_geo = crate::dns::routing::DnsRouter::geo_requirements(&new_config.dns);
-        #[cfg(feature = "native-api")]
-        let loaded_geo_sources;
-        #[cfg(feature = "native-api")]
-        let geo_sources = match supplied_geo_sources {
-            Some(sources) => sources,
-            None => {
-                loaded_geo_sources =
-                    crate::routing::GeoSourceSet::load(&traffic_geo.union(&dns_geo));
-                &loaded_geo_sources
-            }
-        };
-        #[cfg(not(feature = "native-api"))]
-        let geo_requirements = traffic_geo.union(&dns_geo);
-        #[cfg(not(feature = "native-api"))]
-        let geo_sources = &crate::routing::GeoSourceSet::load(&geo_requirements);
-        let traffic_geo_fingerprint = geo_sources.fingerprint_for(&traffic_geo);
-        let dns_geo_fingerprint = geo_sources.fingerprint_for(&dns_geo);
-        let Some((hosts_sources, candidate_dns_policy)) =
-            super::dns::load_hosts_and_policy(&new_config, &dns_geo_fingerprint)
-        else {
-            self.stop_reload_rejection_if_healthy(drain);
-            return Ok(ReloadOutcome::Rejected);
-        };
-        let old_has_direct_marks = current_router.has_direct_marks();
-        let reuse_routing_state = group_slots_reusable
-            && routing_state_reusable(&current_config, &new_config)
-            && current_router.geo_fingerprint() == traffic_geo_fingerprint;
-        // Build the candidate completely before mutating live state. Network lists
-        // the live traffic router already holds keep its matchers, even when only
-        // the DNS router rebuilds.
-        let mut shared = crate::routing::SharedMatchers::default();
-        shared.offer(current_router.ip_matchers());
-        let new_router = if reuse_routing_state {
-            current_router
-        } else {
-            match Router::from_config_sharing(&new_config.routing, geo_sources, &mut shared) {
-                Ok(router) => router,
-                Err(error) => {
-                    warn!(%error, "Failed to build new router");
-                    self.stop_reload_rejection_if_healthy(drain);
-                    return Ok(ReloadOutcome::Rejected);
-                }
-            }
-        };
-        let pinned_router = Arc::new(new_router.clone());
-        let new_has_direct_marks = new_router.has_direct_marks();
-        let old_group_manager = self.group_manager.read().clone();
-        let new_group_manager = prewritten_manager.unwrap_or_else(|| prepare_manager(&new_config));
-        new_group_manager.migrate_selector_choices_from(&old_group_manager);
-        // Build the outbound generation before DNS so every new runtime
-        // snapshot captures its own immutable node/session ownership.
-        // Nodes whose config survived the reload unchanged reuse the
-        // current generation's runtime (live sessions stay up); the
-        // transfer is recorded on the old generation only at the commit
-        // point below, so an aborted build leaves its ownership untouched.
-        let dial_limit = self
-            .resource_budget
-            .clamp_dials(new_config.global.max_concurrent_dials);
-        let (new_runtime_registry, reused_runtime_ids) =
-            match honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
-                &new_config.nodes,
-                dial_limit,
-                self.resource_budget.transient_dials,
-                self.resource_budget.vless_carriers,
-                new_config.experimental.native_api.enabled,
-                Some(&self.runtime_registry.read()),
-            ) {
-                Ok((registry, reused)) => (Arc::new(registry), reused),
-                Err(e) => {
-                    warn!("Failed to build runtime registry (reload aborted): {}", e);
-                    self.stop_reload_rejection_if_healthy(drain);
-                    return Ok(ReloadOutcome::Rejected);
-                }
-            };
-        new_group_manager.bind_transport_quality(&new_runtime_registry);
-        let Some(dns_router) = super::dns::reuse_or_build_dns_router(
-            &current_config,
-            &new_config,
-            current_dns_router,
-            dns_geo_fingerprint,
-            geo_sources,
-            &mut shared,
-        ) else {
-            self.stop_reload_rejection_if_healthy(drain);
-            return Ok(ReloadOutcome::Rejected);
-        };
-        let Some(hosts_snapshot) =
-            super::dns::reuse_or_parse_hosts(hosts_sources, current_dns_forwarder.hosts_snapshot())
-        else {
-            self.stop_reload_rejection_if_healthy(drain);
-            return Ok(ReloadOutcome::Rejected);
-        };
-        let (new_dns_forwarder, new_upstream_pool) = match self
-            .build_dns_forwarder(
-                &new_config,
-                Arc::clone(&pinned_router),
-                Arc::clone(&new_group_manager),
-                Arc::clone(&new_runtime_registry),
-                candidate_dns_policy,
-                dns_router,
-                hosts_snapshot,
-            )
-            .await
-        {
-            Ok(runtime) => runtime,
-            Err(e) => {
-                warn!("Failed to build DNS forwarder: {}", e);
-                self.stop_reload_rejection_if_healthy(drain);
-                return Ok(ReloadOutcome::Rejected);
-            }
-        };
-        let mut new_outbound_id_map = build_outbound_id_map(&new_config);
-        let health_targets = health_registrations(&new_config, &new_outbound_id_map);
-        let idle_groups = idle_group_registrations(&new_config);
-        let check_urls = group_check_url_registrations(&new_config);
-        extend_route_health_dependencies(&new_config, &new_group_manager, &mut new_outbound_id_map);
-        let bootstrap = new_config.global.bootstrap_resolver.clone();
-        let direct_target = super::direct_check_addr(&bootstrap);
-        let bootstrap_resolver = honk_outbound::bootstrap::BootstrapResolver::parse(&bootstrap);
-        let new_plan = if reuse_routing_state {
-            Arc::clone(&old_plan)
-        } else {
-            match Self::compile_routing_plan(&new_config, &new_router) {
-                Ok(plan) => Arc::new(plan),
-                Err(error) => {
-                    warn!(%error, "Failed to compile routing publication");
-                    self.stop_reload_rejection_if_healthy(drain);
-                    return Ok(ReloadOutcome::Rejected);
-                }
-            }
-        };
-        let new_composition =
-            routing_matcher::ActiveRoutingPlan::composition(&new_plan, &new_group_manager);
-        let generation = crate::dns::runtime::RuntimeGeneration::new(
-            self.dns_controller
-                .runtime_provider()
-                .current_generation()
-                .get()
-                .saturating_add(1),
-        );
-        #[cfg(feature = "native-api")]
-        let prepared_dictionary = self.native.as_ref().and_then(|native| {
-            crate::observe::flows::kernel::KernelTraceDictionary::prepare(
-                &native.instance_id,
-                generation.get(),
-                &new_router,
-                &new_config,
-                &new_plan,
-            )
-        });
-        let old_projection_snapshot = {
-            let current = self.dns_controller.runtime_provider().current();
-            Arc::clone(current.routing_projection())
-        };
-        let projection_snapshot = Arc::new(crate::dns::runtime::RoutingProjectionSnapshot::new(
-            generation.get(),
-            Arc::clone(&pinned_router),
-        ));
-        let new_runtime =
-            crate::dns::runtime::DnsRuntime::new(crate::dns::runtime::DnsRuntimeParts {
-                generation,
-                forwarder: Arc::clone(&new_dns_forwarder),
-                routing_projection: Arc::clone(&projection_snapshot),
-                outbound_runtime: Some(Arc::clone(&new_runtime_registry)),
-                transport: new_upstream_pool,
-            });
-        #[cfg(feature = "native-api")]
-        if let Some(identity) = &prepared_catalog {
-            new_runtime.bind_flow_catalog(Arc::clone(identity));
-        }
-
-        let route_count = new_router.route_count();
-        let datapath_flags = if let Some(handle) = self.datapath_flags.clone() {
+        let next = Arc::clone(&prepared.next);
+        let mut outbound = build_outbound_id_map(&next.config);
+        let targets = health_registrations(&next.config, &outbound);
+        extend_route_health_dependencies(&next.config, &next.group_manager, &mut outbound);
+        let idle = idle_group_registrations(&next.config);
+        let urls = group_check_url_registrations(&next.config);
+        let composition =
+            routing_matcher::ActiveRoutingPlan::composition(&prepared.plan, &next.group_manager);
+        let scoped_flags;
+        let datapath_flags = if let Some(handle) = self.datapath_flags.get() {
             handle
         } else {
-            if current_config.global.nfqueue_enable || new_config.global.nfqueue_enable {
+            if prepared.current.config.global.nfqueue_enable || next.config.global.nfqueue_enable {
                 error!("datapath flags writer is unavailable during NFQUEUE reload");
                 return Ok(ReloadOutcome::Rejected);
             }
@@ -655,398 +430,883 @@ impl ControlPlane {
                     "Rule", "Proxy",
                 )))
             });
-            let handle =
-                crate::mode::DatapathFlagsHandle::new(Arc::clone(&self.ebpf), mode_state, None);
-            if let Err(error) = handle.initialize(false, false).await {
+            scoped_flags = DatapathFlagsHandle::new(Arc::clone(&self.ebpf), mode_state, None);
+            if let Err(error) = scoped_flags.initialize(false, false).await {
                 error!(%error, "failed to initialize reload-scoped datapath flags writer");
                 return Ok(ReloadOutcome::Rejected);
             }
-            handle
+            &scoped_flags
         };
-        #[cfg(test)]
-        self.ebpf
-            .write()
-            .await
-            .mark_datapath_flags_write_origin(crate::ebpf::DatapathFlagsWriteOrigin::FenceNfqueue);
-        if let Err(error) = datapath_flags.fence_nfqueue().await {
-            error!(error = %format_args!("{error:#}"), "failed to fence NFQUEUE before reload");
-            self.close_and_drain_pending_udp_admission().await;
-            // Nothing was torn down yet: restore the old flags and keep
-            // serving instead of rejecting new connections forever.
-            self.restore_datapath_flags_after_rejected_reload(&datapath_flags, drain)
-                .await;
-            return Ok(ReloadOutcome::Rejected);
-        }
-        drain.start_rejecting();
-        #[cfg(feature = "ebpf")]
-        if let Some(pending) = self.pending_udp_verdicts.as_ref() {
-            pending.cancel_all().await;
-        }
-        if !self.udp_pool.cancel_initializers_and_wait().await {
-            warn!("UDP initializers did not drain before reload commit");
-            self.restore_datapath_flags_after_rejected_reload(&datapath_flags, drain)
-                .await;
-            return Ok(ReloadOutcome::Rejected);
-        }
-        #[cfg(feature = "ebpf")]
-        if let Some(pending) = self.pending_udp_verdicts.as_ref() {
-            pending.wait_empty().await;
-        }
-        if !self.udp_pool.wait_for_retirements().await {
-            warn!("UDP endpoint retirements did not drain before reload commit");
-            self.restore_datapath_flags_after_rejected_reload(&datapath_flags, drain)
-                .await;
-            return Ok(ReloadOutcome::Rejected);
-        }
-        #[cfg(feature = "native-api")]
-        let mut mode_reset_failed = false;
-        let old_registry_result = {
+        let fenced = match prepared.fence(self, drain, datapath_flags).await {
+            Ok(fenced) => fenced,
+            Err(outcome) => return Ok(outcome),
+        };
+        let publication = {
             #[cfg(all(test, feature = "clash-api"))]
             let _after_unlock = self.clash_publication_pause.lock().take();
-            let mut router_guard = self.router.write().await;
-            let mut config_guard = self.config.write().await;
-            #[cfg(feature = "native-api")]
-            let mut mode_publication = if replaces_sources {
-                Some(datapath_flags.publication().await)
-            } else {
-                None
+            #[cfg(test)]
+            let _before_root = match &self.before_root {
+                Some(gate) => Some(gate.write().await),
+                None => None,
             };
-            let mut ebpf = self.ebpf.write().await;
-            let projection_publication = self.dns_controller.prepare_projection_publication();
-            let mut group_guard = self.group_manager.write();
-            let mut outbound_guard = self.outbound_id_map.write();
-            let mut plan_guard = self.active_routing_plan.write();
-            let mut runtime_guard = self.runtime_registry.write();
-            'publication: {
-                #[cfg(feature = "native-api")]
-                if let Some(prepared) = &prepared_sources
-                    && self
-                        .configuration
-                        .as_ref()
-                        .is_some_and(|configuration| !configuration.can_accept(prepared))
-                {
-                    break 'publication Err(());
-                }
-                let transition_group_count = plan_guard
-                    .plan
-                    .group_slots
-                    .len()
-                    .max(new_config.groups.len());
-                // A manager-only rebind can change liveness without writing the slots.
-                // Restore the installed values on rejection, even when names match.
-                let old_connectivity = match super::connectivity::installed_group_connectivity(
-                    ebpf.as_ref(),
-                    transition_group_count,
-                ) {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        warn!(%error, "Failed to snapshot committed group connectivity");
-                        break 'publication Err(());
-                    }
-                };
-                let old_projection = projection_publication.project(&old_projection_snapshot);
-                let new_projection = projection_publication.project(&projection_snapshot);
-                // Recover a degraded runtime with a complete generation before reopening admission.
-                let routing_publication_needed = !self.is_datapath_healthy()
-                    || plan_guard.needs_udp_publication(&new_composition)
-                    || !old_plan.semantically_eq(&new_plan)
-                    || !old_projection
-                        .iter()
-                        .map(|(ip, bitmap)| (ip, &bitmap.bitmap))
-                        .eq(new_projection
-                            .iter()
-                            .map(|(ip, bitmap)| (ip, &bitmap.bitmap)));
-                drop(old_projection);
-                let provider = self.dns_controller.runtime_provider();
-
-                if let Err(error) = open_group_connectivity(ebpf.as_mut(), transition_group_count) {
-                    let restore = publish_group_connectivity(ebpf.as_mut(), &old_connectivity);
-                    error!(%error, ?restore, "Failed to open group connectivity for reload transition");
-                    break 'publication Err(());
-                }
-                if routing_publication_needed {
-                    let mut new_domain_routes = new_projection
-                        .iter()
-                        .map(|(ip, bitmap)| (crate::ebpf::maps::ip_addr_to_lpm_key(*ip), *bitmap))
-                        .collect::<Vec<_>>();
-                    new_domain_routes
-                        .sort_unstable_by_key(|(key, _)| crate::ebpf::maps::lpm_key_bytes(key));
-                    if let Err(error) = ebpf.publish_routing_plan(&new_plan, &new_domain_routes) {
-                        match publish_group_connectivity(ebpf.as_mut(), &old_connectivity) {
-                            Ok(()) => error!(
-                                %error,
-                                "Compiled routing publication failed; active generation retained"
-                            ),
-                            Err(restore_error) => {
-                                error!(
-                                    %error,
-                                    %restore_error,
-                                    "Routing publication rejected but health restoration failed"
-                                );
-                                self.datapath_healthy
-                                    .store(false, std::sync::atomic::Ordering::Release);
-                                self.drain_tracker.start_rejecting();
-                                drain.start_rejecting();
-                            }
-                        }
-                        break 'publication Err(());
-                    }
-                }
-                #[cfg(feature = "native-api")]
-                if let Some(mode) = &mut mode_publication
-                    && let Err(error) = mode.reset_for_activation(ebpf.as_mut())
-                {
-                    error!(%error, "configuration committed but runtime mode reset failed");
-                    mode_reset_failed = true;
-                }
-
-                // Fence DNS admission for authority changes, not the preceding map staging.
-                let publication = provider.prepare_publication(new_runtime);
-                let old_registry =
-                    std::mem::replace(&mut *runtime_guard, Arc::clone(&new_runtime_registry));
-                new_runtime_registry.activate_background_dial_admission();
-                // A node can retain its runtime while leaving all health-checked groups.
-                // Publish its idle/probe state and registration under the same fence as
-                // the runtime swap so newly registered idle nodes are suspended at once.
-                let probe_wake = publish_group_probe_state(
-                    &self.alive_set,
-                    &new_group_manager,
-                    &idle_groups,
-                    &check_urls,
-                );
-                self.alive_set.sync_registrations_retaining_routes(
-                    health_targets,
-                    |id| reused_runtime_ids.contains(id),
-                    |id| {
-                        new_outbound_id_map.contains_key(id)
-                            || new_group_manager.retains_udp_route_health_node(*id)
-                    },
-                );
-                // Commit point for runtime reuse: only now, with the successor
-                // published, does the old generation record the transfer and
-                // skip those runtimes at drain/shutdown.
-                old_registry.mark_moved_out(reused_runtime_ids);
-                install_interrupt_callback(
-                    &new_group_manager,
-                    &new_config.groups,
-                    &self.connection_tracker,
-                    &self.diagnostics,
-                    generation.get(),
-                    #[cfg(feature = "native-api")]
-                    self.native.as_ref(),
-                );
-                install_selector_warm_callback(
-                    &new_group_manager,
-                    &self.selector_warm_notify,
-                    &self.alive_set,
-                );
-                if let Some(ref db) = self.cache_db {
-                    let db_cb = Arc::clone(db);
-                    new_group_manager.set_persist_callback(Some(Arc::new(
-                        move |group, network, member| {
-                            db_cb.save_network_selector(group, network, member);
-                        },
-                    )));
-                }
-                new_group_manager.publish_score_membership();
-                new_group_manager
-                    .publish_route_health_with_udp(new_config.global.udp_check_dns.as_deref());
-                let new_connectivity =
-                    group_connectivity_snapshot(&new_config, &new_group_manager, &self.alive_set);
-                if let Err(error) = publish_group_connectivity(ebpf.as_mut(), &new_connectivity) {
-                    warn!(
-                        %error,
-                        "Failed to publish exact group connectivity after reload; remaining slots stay fail-open"
+            let mut mode_guard = datapath_flags.publication().await;
+            let mut backend = self.ebpf.write().await;
+            fenced.publish(
+                &next,
+                &mut mode_guard,
+                backend.as_mut(),
+                &composition,
+                |reused| {
+                    let wake = publish_group_probe_state(
+                        &self.alive_set,
+                        &next.group_manager,
+                        &idle,
+                        &urls,
                     );
-                }
-                #[cfg(test)]
-                if let Some(hook) = {
-                    let mut hook = self.pre_dns_publication_hook.lock();
-                    hook.take()
-                } {
-                    hook(&new_group_manager);
-                }
-                publication.commit();
-                *router_guard = new_router;
-                crate::ebpf::record_pname_routing(&router_guard, &**ebpf, &self.degradations);
-                *config_guard = Arc::new(new_config);
-                match &self.quic_score_target {
-                    Some(target) => {
-                        target.set_needed(crate::control::probers::needs_quic_probe(&config_guard))
-                    }
-                    None => crate::control::probers::report_quic_probe_restart(
-                        &self.degradations,
-                        &config_guard,
-                    ),
-                }
-                {
-                    let mut active_diagnostics = self.diagnostics.write();
-                    #[cfg(feature = "native-api")]
-                    let previous_generation = active_diagnostics.generation;
-                    active_diagnostics.generation = generation.get();
-                    #[cfg(feature = "native-api")]
-                    if let Some(configuration) = &self.configuration {
-                        if let Some(prepared) = prepared_sources {
-                            configuration.accept(prepared, generation.get());
-                        } else if replaces_sources {
-                            configuration.invalidate();
-                        }
-                    }
-                    active_diagnostics.buckets.apply(diagnostic_update);
-                    #[cfg(feature = "native-api")]
-                    if let Some(native) = &self.native {
-                        self.alive_set.invalidate_group_health_observations();
-                        if replaces_sources && let Some(owner) = &self.native_owner {
-                            owner.activate(&config_guard);
-                        }
-                        native.committed(
-                            prepared_catalog.expect("native candidate catalog"),
-                            previous_generation,
-                            generation.get(),
-                        );
-                    }
-                }
-                if let Some(authorizations) = authorizations {
-                    authorizations
-                        .publish(&current_config.subscriptions, &config_guard.subscriptions);
-                }
-                *group_guard = Arc::clone(&new_group_manager);
-                *outbound_guard = new_outbound_id_map;
-                plan_guard.publish(
-                    routing_publication_needed.then_some(&new_plan),
-                    &new_composition,
-                    ebpf.routing_policy_generation(),
-                    &config_guard,
-                );
-                #[cfg(feature = "native-api")]
-                if routing_publication_needed && let Some(dictionary) = prepared_dictionary {
-                    ebpf.bind_kernel_trace_dictionary(dictionary);
-                }
-                // The projection worker takes eBPF before its generation fence;
-                // publish under both locks so an old batch cannot enter this snapshot.
-                projection_publication.commit(
-                    projection_snapshot,
-                    routing_publication_needed.then_some(new_projection),
-                );
-                Ok((old_registry, probe_wake))
-            }
+                    self.alive_set.sync_registrations_retaining_routes(
+                        targets,
+                        |id| reused.contains(id),
+                        |id| {
+                            outbound.contains_key(id)
+                                || next.group_manager.retains_udp_route_health_node(*id)
+                        },
+                    );
+                    (wake, outbound)
+                },
+            )
         };
-        let (old_registry, probe_wake) = match old_registry_result {
-            Ok(committed) => committed,
-            Err(()) => {
-                self.restore_datapath_flags_after_rejected_reload(&datapath_flags, drain)
-                    .await;
-                return Ok(ReloadOutcome::Rejected);
-            }
-        };
-        probe_wake.wake();
-        if !old_plan.semantically_eq(&new_plan) && (old_has_direct_marks || new_has_direct_marks) {
-            // Direct sockets retain their policy mark for life, including raw DNS.
-            self.udp_pool
-                .remove_by_node(honk_config::config::DIRECT_NODE_ID);
-        }
-
-        honk_outbound::bootstrap::set_global(bootstrap_resolver);
-        self.alive_set.set_direct_check_addr(direct_target);
-        // No new generation-owned work may start on the old snapshot. Its
-        // DNS runtime still owns it until old leases and transports retire;
-        // only then do the pools enter graceful session drain.
-        old_registry.begin_retirement();
-        self.connection_pool
-            .retire_generation(old_registry.generation());
-        self.stop_udp_warm_coordinator().await;
-        self.stop_selector_warm_coordinator().await;
-        self.start_udp_warm_coordinator(Arc::clone(&new_runtime_registry))
-            .await;
-        self.start_selector_warm_coordinator(new_runtime_registry)
-            .await;
-        #[cfg(feature = "native-api")]
-        if mode_reset_failed {
-            self.datapath_healthy
-                .store(false, std::sync::atomic::Ordering::Release);
-            drain.start_rejecting();
-            self.drain_tracker.start_rejecting();
-            return Ok(ReloadOutcome::CommittedDegraded {
-                generation: generation.get(),
-            });
-        }
-        self.open_pending_udp_admission();
-        #[cfg(test)]
-        self.ebpf
-            .write()
-            .await
-            .mark_datapath_flags_write_origin(crate::ebpf::DatapathFlagsWriteOrigin::ReopenNfqueue);
-        if let Err(error) = datapath_flags.reopen_nfqueue().await {
-            error!(%error, "failed to reopen NFQUEUE after reload");
-            self.close_and_drain_pending_udp_admission().await;
-            self.datapath_healthy
-                .store(false, std::sync::atomic::Ordering::Release);
-            drain.start_rejecting();
-            self.drain_tracker.start_rejecting();
-            return Ok(ReloadOutcome::CommittedDegraded {
-                generation: generation.get(),
-            });
-        }
-        info!("Configuration applied — {} routes active", route_count);
-        #[cfg(feature = "ebpf")]
-        if !reuse_routing_state {
-            self.warn_lan_self_protection().await;
-        }
-
-        // A completed slow path has republished everything a latch could
-        // have torn; re-arm.
-        self.datapath_healthy
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.stop_reload_rejection_if_healthy(drain);
-        Ok(ReloadOutcome::Committed {
-            generation: generation.get(),
+        Ok(match publication {
+            Ok(published) => published.finish().await,
+            Err(rollback) => rollback.await,
         })
     }
+}
 
-    async fn restore_datapath_flags_after_rejected_reload(
-        &self,
-        datapath_flags: &crate::mode::DatapathFlagsHandle,
+impl<'a> Candidate<'a> {
+    async fn prepare(
+        self,
+        plane: &ControlPlane,
         drain: &DrainTracker,
-    ) {
-        if !self.is_datapath_healthy() {
-            drain.start_rejecting();
-            self.drain_tracker.start_rejecting();
-            return;
+    ) -> Result<Prepared<'a>, EarlyExit> {
+        let Self {
+            mut config,
+            prefixes,
+            diagnostics,
+            authorizations,
+            sources,
+            ..
+        } = self;
+        let reject_build = || {
+            plane.stop_reload_rejection_if_healthy(drain);
+            EarlyExit::Rejected
+        };
+        let replaces_sources = matches!(
+            &diagnostics,
+            DiagnosticUpdate::Replace(_) | DiagnosticUpdate::Rebase { .. }
+        );
+        if let DiagnosticUpdate::Replace(buckets) = &diagnostics
+            && buckets.providers.len() > 1
+        {
+            let mut provider_ids = HashSet::with_capacity(buckets.providers.len());
+            if buckets
+                .providers
+                .iter()
+                .any(|(id, _)| !provider_ids.insert(*id))
+            {
+                warn!("reload rejected: duplicate provider diagnostic buckets");
+                return Err(EarlyExit::Rejected);
+            }
         }
-        self.open_pending_udp_admission();
+        if let Err(error) = crate::subscription::validate_subscription_ids(&config.subscriptions) {
+            warn!(%error, "reload rejected: invalid subscription ids");
+            return Err(EarlyExit::Rejected);
+        }
+        plane.startup_downgrades.apply(&mut config);
+        let current = plane.published.load();
+        let router = &current.router;
+        let active = &current.config;
+        let auxiliary = plane.ebpf.read().await.has_gateway_auxiliary();
+        let gateway = GatewayFacts {
+            auxiliary,
+            #[cfg(target_os = "linux")]
+            dns: auxiliary
+                || active
+                    .datapath
+                    .as_ref()
+                    .and_then(|dp| dp.xdp())
+                    .is_some_and(|x| x.effective_dns_projection()),
+        };
+        if !active.same_device_setup(&config) {
+            warn!("reload rejected: datapath backend and device setup require restart");
+            return Err(EarlyExit::Rejected);
+        }
+        if let Err(cause) = crate::DatapathProfile::for_capture(plane.reversible_capture())
+            .validate(&config, || DiagnosticSources::new(None).root())
+        {
+            use crate::DatapathProfileError::*;
+            match cause {
+                #[cfg(target_os = "linux")]
+                Xdp(error) => {
+                    warn!(%error, "reload rejected: unsupported XDP policy facts or execution profile")
+                }
+                #[cfg(target_os = "linux")]
+                Tun(error) => {
+                    warn!(%error, "reload rejected: unsupported TUN policy facts or execution profile")
+                }
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                Embedded(error) => {
+                    warn!(%error, "reload rejected: unsupported embedded TUN setting")
+                }
+                #[cfg(not(target_os = "linux"))]
+                TunRequiresLinux => warn!("reload rejected: TUN requires Linux"),
+            }
+            return Err(EarlyExit::Rejected);
+        }
+        let admitted = plane.alive_set.admitted_udp_check_dns();
+        let admitted_udp_check_dns = admitted.as_deref();
+        let udp_recovery_unchanged =
+            admitted_udp_check_dns == config.global.udp_check_dns.as_deref();
+        let acceptance = plane
+            .configuration
+            .as_ref()
+            .zip(sources)
+            .map(|(owner, update)| owner.prepare_accept(update));
+        if authorizations.is_none()
+            && !crate::subscription::same_subscription_worker_set(
+                &active.subscriptions,
+                &config.subscriptions,
+            )
+        {
+            warn!("reload rejected: subscription worker changes require the control command path");
+            return Err(EarlyExit::Rejected);
+        }
+        // Equality covers the private chain binding as well as the public node ID.
+        let old_plan = Arc::clone(&plane.active_routing_plan.read().plan);
+        if config != *active.as_ref() || !udp_recovery_unchanged {
+            match &diagnostics {
+                DiagnosticUpdate::Rebase { .. } => {
+                    config = config.assemble(honk_config::parser::resolve_group_filters)?;
+                }
+                DiagnosticUpdate::Replace(_)
+                    if config.nodes.iter().any(|node| node.chain_hops().is_some()) =>
+                {
+                    config = config.assemble(honk_config::parser::resolve_programmatic_groups)?;
+                }
+                DiagnosticUpdate::Replace(_)
+                | DiagnosticUpdate::Preserve
+                | DiagnosticUpdate::ReplaceProvider { .. } => config.validate_assembled()?,
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(reason) = plane.prepare_polling_config(&config) {
+            warn!(reason, "reload rejected: process polling policy mismatch");
+            return Err(EarlyExit::Rejected);
+        }
+
+        let config_unchanged = effective_config_unchanged(active.as_ref(), &mut config);
+        let group_slots_reusable = old_plan.matches_group_slots(&config.groups);
+        let prepared_catalog = plane
+            .native
+            .as_ref()
+            .map(|native| native.catalog.prepare(&config));
+        let resources = plane.dns_controller.resources();
+        let supplied_geo = sources.and_then(|sources| sources.geo_sources.as_ref());
+        if config_unchanged
+            && udp_recovery_unchanged
+            && group_slots_reusable
+            && plane.is_datapath_healthy()
+        {
+            let traffic_geo = &router.geo().requirements;
+            let dns_geo = &resources.geo.requirements;
+            let probed = std::cell::OnceCell::new();
+            let geo_probe = supplied_geo.unwrap_or_else(|| {
+                probed.get_or_init(|| GeoSourceSet::probe_union(traffic_geo, dns_geo))
+            });
+            let traffic_fingerprint = geo_probe.fingerprint_for(traffic_geo);
+            let dns_fingerprint = geo_probe.fingerprint_for(dns_geo);
+            let hosts_fingerprint =
+                match crate::dns::hosts::HostsSourceSet::probe_fingerprint(&config.dns) {
+                    Ok(fingerprint) => fingerprint,
+                    Err(error) => {
+                        warn!(%error, "Failed to fingerprint DNS hosts snapshot");
+                        return Err(reject_build());
+                    }
+                };
+            if Arc::ptr_eq(&plane.published.load().config, active)
+                && router.geo().fingerprint == traffic_fingerprint
+                && resources.geo.fingerprint == dns_fingerprint
+                && resources.hosts_digest == hosts_fingerprint
+                && *resources.prefixes == *prefixes
+                && !plane.active_routing_plan.read().rebind_requires_commit()
+            {
+                if !plane.can_accept_reload(acceptance.as_ref()) {
+                    return Err(EarlyExit::Rejected);
+                }
+                let generation = current.generation;
+                let reset = plane.datapath_flags.get().filter(|_| replaces_sources);
+                if reset.is_some() || gateway.auxiliary {
+                    let mut mode = match reset {
+                        Some(flags) => Some(flags.publication().await),
+                        None => None,
+                    };
+                    let mut backend = plane.ebpf.write().await;
+                    let mut datapath = DatapathReloadTx {
+                        backend: backend.as_mut(),
+                    };
+                    let verified = datapath.verify_unchanged(
+                        gateway.auxiliary.then(|| {
+                            (
+                                plane.active_routing_plan.read().plan.fingerprint,
+                                generation,
+                            )
+                        }),
+                        mode.as_mut(),
+                    );
+                    if let Err(error) = verified {
+                        warn!(%error, "unchanged reload failed gateway verification or mode reset");
+                        #[cfg(target_os = "linux")]
+                        if gateway.auxiliary {
+                            datapath.degrade_gateway_dns();
+                            plane.datapath_healthy.store(false, Release);
+                            plane.stop_reload_rejection_if_healthy(drain);
+                        }
+                        return Err(EarlyExit::Rejected);
+                    }
+                }
+                let sources_replaced = declaring_sources_replaced(active.as_ref(), &config);
+                let diagnostics = current.updated_diagnostics(diagnostics);
+                let catalog_changed = prepared_catalog.as_ref().is_some_and(|new| {
+                    current
+                        .catalog
+                        .as_ref()
+                        .is_none_or(|old| !Arc::ptr_eq(old, new))
+                });
+                let changes = sources_replaced
+                    || catalog_changed
+                    || !Arc::ptr_eq(&diagnostics, &current.diagnostics);
+                let _backend = if changes || replaces_sources {
+                    Some(plane.ebpf.write().await)
+                } else {
+                    None
+                };
+                if catalog_changed
+                    && let (Some(native), Some(catalog)) = (&plane.native, &prepared_catalog)
+                {
+                    native.catalog.install_prepared(Arc::clone(catalog));
+                }
+                plane.publish_reload_sources(acceptance, replaces_sources, generation);
+                if let Some(owner) = &plane.native_owner
+                    && replaces_sources
+                {
+                    owner.activate(&config);
+                }
+                #[cfg(target_os = "linux")]
+                plane.publish_polling_config(&config);
+                if changes {
+                    plane.published.publish(PublishedGeneration {
+                        config: if sources_replaced {
+                            Arc::new(config)
+                        } else {
+                            Arc::clone(active)
+                        },
+                        diagnostics,
+                        catalog: prepared_catalog,
+                        ..(*current).clone()
+                    });
+                }
+                drop(_backend);
+                let group_manager = &current.group_manager;
+                let cleared: Vec<_> = active
+                    .groups
+                    .iter()
+                    .map(|group| group.name.as_str())
+                    .filter(|name| {
+                        [Tcp, Udp]
+                            .into_iter()
+                            .any(|network| group_manager.has_override(name, network))
+                    })
+                    .filter_map(|name| group_manager.clear_override(name, Both).ok())
+                    .collect();
+                for update in cleared {
+                    update.run_callbacks_without_interrupt();
+                }
+                info!("Configuration unchanged — retaining active runtime generation");
+                return Err(EarlyExit::Noop(ReloadOutcome::Noop { generation }));
+            }
+        }
+        // A manager-only rebind can prewrite Config without changing the admitted probe target.
+        let (logs, downgrades) = (&plane.log_files, &plane.startup_downgrades);
+        let restart_required = if active.global.udp_check_dns.as_deref() == admitted_udp_check_dns {
+            restart_required_fields(active, &config, logs, downgrades)
+        } else {
+            super::policy::restart_required_fields_with_udp_dns(
+                active,
+                &config,
+                logs,
+                downgrades,
+                admitted_udp_check_dns.unwrap_or_default(),
+            )
+        };
+        if !restart_required.is_empty() {
+            warn!(
+                fields = ?restart_required.iter().map(|field| field.path).collect::<Vec<_>>(),
+                "reload rejected: changed fields require process restart"
+            );
+            return Err(EarlyExit::Rejected);
+        }
+
+        #[cfg(feature = "reload-bench-counters")]
+        plane
+            .reload_slow_path_entries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let traffic_geo = GeoRequirements::for_traffic(&config.routing.rules);
+        let dns_geo = GeoRequirements::for_dns(&config.dns);
+        let loaded = std::cell::OnceCell::new();
+        let geo_sources = supplied_geo.unwrap_or_else(|| {
+            loaded.get_or_init(|| GeoSourceSet::load(&traffic_geo.union(&dns_geo)))
+        });
+        let traffic_fingerprint = geo_sources.fingerprint_for(&traffic_geo);
+        let reuse_routing_state = group_slots_reusable
+            && routing_state_reusable(active, &config)
+            && router.geo().fingerprint == traffic_fingerprint;
+        // Unchanged traffic matchers can also serve the rebuilt DNS router.
+        let mut shared = SharedMatchers::default();
+        shared.offer(router.ip_matchers());
+        let next_router = if reuse_routing_state {
+            router.clone()
+        } else {
+            Arc::new(
+                Router::from_config_sharing(&config.routing, geo_sources, &mut shared).map_err(
+                    |error| {
+                        warn!(%error, "Failed to build new router");
+                        reject_build()
+                    },
+                )?,
+            )
+        };
+
+        let groups = Arc::new(GroupManager::with_alive_set_and_score_state(
+            &config.groups,
+            &config.nodes,
+            Some(plane.alive_set.clone()),
+            current.group_manager.score_state(),
+        ));
+        groups.migrate_selector_choices_from(&current.group_manager);
+        // Reuse is provisional until publication transfers the old registry's ownership.
+        let dial_limit = plane
+            .resource_budget
+            .clamp_dials(config.global.max_concurrent_dials);
+        let (registry, reused) = match OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
+            &config.nodes,
+            dial_limit,
+            plane.resource_budget.transient_dials,
+            plane.resource_budget.vless_carriers,
+            config.experimental.native_api.enabled || plane.reversible_capture(),
+            Some(&current.runtime_registry),
+        ) {
+            Ok((registry, reused)) => (Arc::new(registry), reused),
+            Err(e) => {
+                warn!("Failed to build runtime registry (reload aborted): {}", e);
+                return Err(reject_build());
+            }
+        };
+        groups.bind_transport_quality(&registry);
+        let next_dns = plane
+            .prepare_dns(
+                &config,
+                active,
+                &resources,
+                Arc::clone(&next_router),
+                Arc::clone(&groups),
+                Arc::clone(&registry),
+                geo_sources,
+                &mut shared,
+                prefixes,
+            )
+            .map_err(|error| {
+                warn!(%error,"Failed to prepare DNS generation");
+                reject_build()
+            })?;
+
+        let plan = if reuse_routing_state {
+            Arc::clone(&old_plan)
+        } else {
+            Arc::new(
+                ControlPlane::compile_routing_plan(&config, &next_router).map_err(|error| {
+                    warn!(%error, "Failed to compile routing publication");
+                    reject_build()
+                })?,
+            )
+        };
+
+        let provider = plane.dns_controller.runtime_provider();
+        let generation =
+            RuntimeGeneration::new(provider.current_generation().get().saturating_add(1));
+        let dictionary = plane.native.as_ref().and_then(|native| {
+            KernelTraceDictionary::prepare(
+                native.instance_id(),
+                generation.get(),
+                &next_router,
+                &config,
+                &plan,
+            )
+        });
+
+        let projection_snapshot = Arc::new(RoutingProjectionSnapshot::new(
+            generation.get(),
+            Arc::clone(&next_router),
+        ));
+        let cache = next_dns.cache.clone();
+        let new_upstream_pool = next_dns.pool.clone();
+        let runtime = DnsRuntime::with_bootstrap(
+            DnsRuntimeParts {
+                generation,
+                resources: next_dns,
+                routing_projection: projection_snapshot,
+                outbound_runtime: Some(Arc::clone(&registry)),
+                transport: new_upstream_pool,
+            },
+            BootstrapResolver::parse(&config.global.bootstrap_resolver),
+        );
+        if let Some(identity) = &prepared_catalog {
+            runtime.bind_flow_catalog(Arc::clone(identity));
+        }
+
+        let routing_changed = !Arc::ptr_eq(&old_plan, &plan) && !old_plan.semantically_eq(&plan);
+        let marked_direct_changed =
+            routing_changed && (router.has_direct_marks() || next_router.has_direct_marks());
+        let next = Arc::new(PublishedGeneration {
+            generation: generation.get(),
+            config: Arc::new(config),
+            router: next_router,
+            group_manager: groups,
+            runtime_registry: registry,
+            diagnostics: current.updated_diagnostics(diagnostics),
+            catalog: prepared_catalog,
+        });
+        Ok(Prepared {
+            next,
+            current,
+            cache,
+            runtime,
+            routing_changed,
+            marked_direct_changed,
+            old_projection: Arc::clone(provider.current().routing_projection()),
+            plan,
+            #[cfg(feature = "legacy-tc")]
+            reuse_routing: reuse_routing_state,
+            reused,
+            dictionary,
+            sources: acceptance,
+            replaces_sources,
+            authorizations,
+            gateway,
+        })
+    }
+}
+impl<'a> Prepared<'a> {
+    async fn fence<'f>(
+        self,
+        plane: &'f ControlPlane,
+        drain: &'f DrainTracker,
+        flags: &'f DatapathFlagsHandle,
+    ) -> Result<Fenced<'f>, ReloadOutcome>
+    where
+        'a: 'f,
+    {
         #[cfg(test)]
-        self.ebpf
+        plane
+            .ebpf
             .write()
             .await
-            .mark_datapath_flags_write_origin(crate::ebpf::DatapathFlagsWriteOrigin::ReopenNfqueue);
-        if let Err(error) = datapath_flags.reopen_nfqueue().await {
-            error!(%error, "failed to reopen NFQUEUE after rejected reload");
-            self.close_and_drain_pending_udp_admission().await;
-            self.datapath_healthy
-                .store(false, std::sync::atomic::Ordering::Release);
-            drain.start_rejecting();
-            self.drain_tracker.start_rejecting();
-            return;
+            .mark_datapath_flags_write_origin(DatapathFlagsWriteOrigin::FenceNfqueue);
+        let admission = ReloadFenceGuard {
+            plane,
+            drain,
+            flags,
+            armed: true,
+            #[cfg(target_os = "linux")]
+            gateway: self.gateway,
+        };
+        if let Err(error) = flags.fence_nfqueue().await {
+            error!(error = %format_args!("{error:#}"), "failed to fence NFQUEUE before reload");
+            plane.close_and_drain_pending_udp_admission().await;
+            return Err(admission.reject().await);
         }
-        drain.stop_rejecting();
+        drain.start_rejecting();
+        #[cfg(feature = "legacy-tc")]
+        if let Some(pending) = plane.pending_udp_verdicts.as_ref() {
+            pending.cancel_all().await;
+        }
+        if !plane.udp_pool.cancel_initializers_and_wait().await {
+            warn!("UDP initializers did not drain before reload commit");
+            return Err(admission.reject().await);
+        }
+        #[cfg(feature = "legacy-tc")]
+        if let Some(pending) = plane.pending_udp_verdicts.as_ref() {
+            pending.wait_empty().await;
+        }
+        if !plane.udp_pool.wait_for_retirements().await {
+            warn!("UDP endpoint retirements did not drain before reload commit");
+            return Err(admission.reject().await);
+        }
+        Ok(Fenced {
+            admission,
+            work: self,
+        })
+    }
+}
+
+impl<'a> Fenced<'a> {
+    fn publish<H>(
+        self,
+        next: &'a PublishedGeneration,
+        mode: &mut DatapathFlagsPublication<'_>,
+        backend: &mut dyn PolicyBackend,
+        composition: &[bool; routing_matcher::USER_SLOTS],
+        install_health: H,
+    ) -> Result<Published<'a>, impl Future<Output = ReloadOutcome> + use<'a, H>>
+    where
+        H: FnOnce(&HashSet<uuid::Uuid>) -> (SelectedProbeWake, OutboundHealthIndex),
+    {
+        let p = &self.work;
+        let plane = self.admission.plane;
+        let projection = plane.dns_controller.prepare_projection_publication();
+        let mut outbound = plane.outbound_id_map.write();
+        let mut plan = plane.active_routing_plan.write();
+        if !plane.can_accept_reload(p.sources.as_ref()) {
+            return Err(self.rollback(None));
+        }
+        let mut datapath = DatapathReloadTx { backend };
+        let snapshot = Arc::clone(p.runtime.routing_projection());
+        let published = match datapath.publish_routing(
+            plan.plan.group_slots.len().max(next.config.groups.len()),
+            &p.plan,
+            &projection,
+            [&p.old_projection, &snapshot],
+            || {
+                !plane.is_datapath_healthy()
+                    || plan.needs_udp_publication(composition)
+                    || p.routing_changed
+            },
+            p.gateway,
+        ) {
+            Ok(published) => published,
+            Err(installed) => return Err(self.rollback(Some((datapath.backend, installed)))),
+        };
+        let Fenced { admission, work: p } = self;
+        let generation = next.generation;
+        let verdict = if p.replaces_sources
+            && let Err(error) = mode.reset_for_activation(datapath.backend)
+        {
+            error!(%error, "configuration committed but runtime mode reset failed");
+            CommittedDatapath::Degrade
+        } else {
+            CommittedDatapath::Activate {
+                #[cfg(target_os = "linux")]
+                publication: (generation, p.plan.fingerprint),
+            }
+        };
+        let provider = plane.dns_controller.runtime_provider();
+        let bootstrap = p.runtime.bootstrap;
+        let policy = Some(p.runtime.resources().pipeline.policy);
+        let publication = provider.prepare_publication(p.runtime);
+        next.runtime_registry.activate_background_dial_admission();
+        let (wake, index) = install_health(&p.reused);
+        p.current.runtime_registry.mark_moved_out(p.reused);
+
+        install_interrupt_callback(
+            &next.group_manager,
+            &plane.connection_tracker,
+            &plane.published,
+            generation,
+        );
+        install_selector_warm_callback(
+            &next.group_manager,
+            &plane.selector_warm_notify,
+            &plane.alive_set,
+        );
+        if let Some(db) = &plane.cache_db {
+            let db_cb = Arc::clone(db);
+            next.group_manager.set_persist_callback(Some(Arc::new(
+                move |group, network, member| {
+                    db_cb.save_network_selector(group, network, member);
+                },
+            )));
+        }
+        next.group_manager.publish_score_membership();
+        next.group_manager
+            .publish_route_health_with_udp(next.config.global.udp_check_dns.as_deref());
+        datapath.publish_final_connectivity(&next.config, &next.group_manager, &plane.alive_set);
+        p.cache.publish_policy(policy);
+        honk_outbound::bootstrap::set_global(bootstrap);
+        #[cfg(test)]
+        let hook = plane.pre_dns_publication_hook.lock().take();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook(&next.group_manager);
+        }
+        if plane.native.is_some() {
+            plane
+                .connection_tracker
+                .reset_rule_traffic(generation, next.router.route_count() + 1);
+        }
+        crate::ebpf::record_pname_routing(&next.router, datapath.backend, &plane.degradations);
+        #[cfg(target_os = "linux")]
+        plane.publish_polling_config(&next.config);
+        if let Some(target) = &plane.quic_score_target {
+            target.set_needed(crate::control::probers::needs_quic_probe(&next.config));
+        }
+        plane.publish_reload_sources(p.sources, p.replaces_sources, generation);
+        if let Some(native) = &plane.native {
+            plane.alive_set.invalidate_group_health_observations();
+            if p.replaces_sources
+                && let Some(owner) = &plane.native_owner
+            {
+                owner.activate(&next.config);
+            }
+            native.committed(
+                Arc::clone(next.catalog.as_ref().expect("native candidate catalog")),
+                p.current.generation,
+                generation,
+            );
+        }
+        if let Some(authorizations) = p.authorizations {
+            authorizations.publish(&p.current.config.subscriptions, &next.config.subscriptions);
+        }
+        *outbound = index;
+        plan.publish(
+            published.is_some().then_some(&p.plan),
+            composition,
+            datapath.backend.routing_policy_generation(),
+        );
+        plane.published.publish(p.next);
+        publication.commit();
+        datapath.commit_projection(projection, snapshot, published, p.dictionary, p.gateway);
+        Ok(Published {
+            admission,
+            next,
+            marked_direct_changed: p.marked_direct_changed,
+            old: p.current,
+            wake,
+            #[cfg(feature = "legacy-tc")]
+            reuse_routing: p.reuse_routing,
+            verdict,
+        })
+    }
+}
+
+impl Published<'_> {
+    async fn finish(self) -> ReloadOutcome {
+        let admission = self.admission;
+        let next = self.next;
+        let verdict = self.verdict;
+        let plane = admission.plane;
+        let generation = next.generation;
+        self.wake.wake();
+        if self.marked_direct_changed {
+            plane.udp_pool.remove_by_node(DIRECT_NODE_ID);
+        }
+        let bootstrap = &next.config.global.bootstrap_resolver;
+        plane
+            .alive_set
+            .set_direct_check_addr(super::direct_check_addr(bootstrap));
+        self.old.runtime_registry.begin_retirement();
+        plane
+            .connection_pool
+            .retire_generation(self.old.runtime_registry.generation());
+        plane.stop_udp_warm_coordinator().await;
+        plane.stop_selector_warm_coordinator().await;
+        plane
+            .start_udp_warm_coordinator(Arc::clone(&next.runtime_registry))
+            .await;
+        plane
+            .start_selector_warm_coordinator(Arc::clone(&next.runtime_registry))
+            .await;
+        let verdict = if matches!(verdict, CommittedDatapath::Degrade) {
+            verdict
+        } else if let Err(error) = admission.reopen().await {
+            error!(%error, "failed to reopen NFQUEUE after reload");
+            plane.close_and_drain_pending_udp_admission().await;
+            CommittedDatapath::Degrade
+        } else {
+            info!(
+                "Configuration applied — {} routes active",
+                next.router.route_count()
+            );
+            #[cfg(feature = "legacy-tc")]
+            if !self.reuse_routing {
+                plane.warn_lan_self_protection().await;
+            }
+            verdict
+        };
+        let activating = matches!(verdict, CommittedDatapath::Activate { .. });
+        let ready = admission.settle(verdict).await;
+        if activating {
+            plane.stop_reload_rejection_if_healthy(admission.drain);
+            if !ready {
+                plane.close_and_drain_pending_udp_admission().await;
+            }
+        } else {
+            plane.reject_reload(admission.drain);
+        }
+        admission.finish(if ready {
+            ReloadOutcome::Committed { generation }
+        } else {
+            ReloadOutcome::CommittedDegraded { generation }
+        })
+    }
+}
+
+impl<'a> Fenced<'a> {
+    // Undo staged map writes before releasing the writer; only the flags recovery may suspend.
+    fn rollback(
+        self,
+        installed: Option<(&mut dyn PolicyBackend, Vec<GroupConnectivity>)>,
+    ) -> impl Future<Output = ReloadOutcome> + use<'a> {
+        let Self { admission, work } = self;
+        if let Some((backend, slots)) = installed
+            && let Err(error) = publish_group_connectivity(backend, &slots)
+        {
+            error!(%error, "Routing publication rejected but health restoration failed");
+            admission.plane.datapath_healthy.store(false, Release);
+            admission.plane.reject_reload(admission.drain);
+        }
+        async move {
+            let rejected = admission.reject().await;
+            drop(work);
+            rejected
+        }
+    }
+}
+
+impl ReloadFenceGuard<'_> {
+    async fn reopen(&self) -> anyhow::Result<()> {
+        self.plane.open_pending_udp_admission();
+        #[cfg(test)]
+        self.plane
+            .ebpf
+            .write()
+            .await
+            .mark_datapath_flags_write_origin(DatapathFlagsWriteOrigin::ReopenNfqueue);
+        self.flags.reopen_nfqueue().await
     }
 
+    async fn reject(self) -> ReloadOutcome {
+        let plane = self.plane;
+        if !plane.is_datapath_healthy() {
+            #[cfg(target_os = "linux")]
+            self.close_degraded_gateway_dns().await;
+            plane.reject_reload(self.drain);
+            return self.finish(ReloadOutcome::Rejected);
+        }
+        if let Err(error) = self.reopen().await {
+            error!(%error, "failed to reopen NFQUEUE after rejected reload");
+            #[cfg(target_os = "linux")]
+            self.close_degraded_gateway_dns().await;
+            plane.close_and_drain_pending_udp_admission().await;
+            plane.datapath_healthy.store(false, Release);
+            plane.reject_reload(self.drain);
+            return self.finish(ReloadOutcome::Rejected);
+        }
+        #[cfg(target_os = "linux")]
+        if self.gateway.auxiliary {
+            let mut ebpf = plane.ebpf.write().await;
+            let generation = plane.published.load().generation;
+            let fingerprint = plane.active_routing_plan.read().plan.fingerprint;
+            let mut datapath = DatapathReloadTx {
+                backend: ebpf.as_mut(),
+            };
+            if !datapath.restore_rejected_auxiliary(fingerprint, generation) {
+                plane.datapath_healthy.store(false, Release);
+                plane.reject_reload(self.drain);
+                drop(ebpf);
+                plane.close_and_drain_pending_udp_admission().await;
+                return self.finish(ReloadOutcome::Rejected);
+            }
+        }
+        self.drain.stop_rejecting();
+        self.finish(ReloadOutcome::Rejected)
+    }
+}
+
+impl ControlPlane {
+    fn can_accept_reload(&self, prepared: Option<&PreparedAcceptance>) -> bool {
+        self.configuration
+            .as_ref()
+            .zip(prepared)
+            .is_none_or(|(owner, prepared)| owner.can_accept(prepared))
+    }
+
+    fn publish_reload_sources(
+        &self,
+        prepared: Option<PreparedAcceptance>,
+        replaces: bool,
+        generation: u64,
+    ) {
+        if let Some(owner) = &self.configuration {
+            if let Some(prepared) = prepared {
+                owner.accept(prepared, generation);
+            } else if replaces {
+                owner.invalidate();
+            }
+        }
+    }
+}
+
+impl ReloadFenceGuard<'_> {
+    async fn settle(&self, verdict: CommittedDatapath) -> bool {
+        #[cfg(target_os = "linux")]
+        let mut backend = if self.gateway.dns {
+            Some(self.plane.ebpf.write().await)
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(backend) = backend.as_mut() {
+            let mut datapath = DatapathReloadTx {
+                backend: backend.as_mut(),
+            };
+            if !datapath.settle_committed_gateway(&verdict, self.gateway.auxiliary) {
+                self.plane.datapath_healthy.store(false, Release);
+                return false;
+            }
+        }
+        let ready = matches!(verdict, CommittedDatapath::Activate { .. });
+        self.plane.datapath_healthy.store(ready, Release);
+        ready
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn close_degraded_gateway_dns(&self) {
+        if self.gateway.dns {
+            let mut backend = self.plane.ebpf.write().await;
+            DatapathReloadTx {
+                backend: backend.as_mut(),
+            }
+            .degrade_gateway_dns();
+        }
+    }
+}
+
+impl ControlPlane {
     fn open_pending_udp_admission(&self) {
-        #[cfg(feature = "ebpf")]
+        #[cfg(feature = "legacy-tc")]
         if let Some(pending) = self.pending_udp_verdicts.as_ref() {
             pending.open_admission();
         }
     }
 
     async fn close_and_drain_pending_udp_admission(&self) {
-        #[cfg(feature = "ebpf")]
+        #[cfg(feature = "legacy-tc")]
         if let Some(pending) = self.pending_udp_verdicts.as_ref() {
             pending.cancel_all().await;
         }
         if !self.udp_pool.cancel_initializers_and_wait().await {
             warn!("UDP initializers did not drain during admission teardown");
         }
-        #[cfg(feature = "ebpf")]
+        #[cfg(feature = "legacy-tc")]
         if let Some(pending) = self.pending_udp_verdicts.as_ref() {
             pending.wait_empty().await;
         }
@@ -1055,14 +1315,212 @@ impl ControlPlane {
         }
     }
 
+    fn reject_reload(&self, drain: &DrainTracker) {
+        self.drain_tracker.start_rejecting();
+        drain.start_rejecting();
+    }
     /// End reload admission once the datapath is known healthy.
     fn stop_reload_rejection_if_healthy(&self, drain: &DrainTracker) {
         if self.is_datapath_healthy() {
             drain.stop_rejecting();
             self.drain_tracker.stop_rejecting();
         } else {
-            drain.start_rejecting();
-            self.drain_tracker.start_rejecting();
+            self.reject_reload(drain);
+        }
+    }
+}
+
+enum CommittedDatapath {
+    Activate {
+        #[cfg(target_os = "linux")]
+        publication: (u64, [u8; 32]),
+    },
+    Degrade,
+}
+
+/// The synchronous publication steps borrow the writer held by the caller.
+struct DatapathReloadTx<'a> {
+    backend: &'a mut dyn PolicyBackend,
+}
+
+impl DatapathReloadTx<'_> {
+    fn publish_routing(
+        &mut self,
+        group_count: usize,
+        plan: &routing_matcher::RoutingPushPlan,
+        projection: &PreparedProjectionPublication<'_>,
+        [old_snapshot, new_snapshot]: [&RoutingProjectionSnapshot; 2],
+        requires_new_routing: impl FnOnce() -> bool,
+        _gateway: GatewayFacts,
+    ) -> Result<Option<BTreeMap<IpAddr, DomainRouting>>, Vec<GroupConnectivity>> {
+        // A manager-only rebind can change liveness without writing the slots.
+        // Restore the installed values on rejection, even when names match.
+        let old_connectivity = match installed_group_connectivity(self.backend, group_count) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                warn!(%error, "Failed to snapshot committed group connectivity");
+                return Err(Vec::new());
+            }
+        };
+        let projections = self.backend.projects_tc_domain_map().then(|| {
+            (
+                projection.project(old_snapshot),
+                projection.project(new_snapshot),
+            )
+        });
+        let routing_publication_needed =
+            requires_new_routing() || projections.as_ref().is_some_and(|(old, new)| old != new);
+        #[cfg(target_os = "linux")]
+        if _gateway.auxiliary
+            && let Some(gateway) = self.backend.gateway_reload()
+        {
+            gateway.pause_gateway_auxiliary();
+        }
+        if let Err(error) = open_group_connectivity(self.backend, group_count) {
+            error!(%error, "Failed to open group connectivity for reload transition");
+            return Err(old_connectivity);
+        }
+        if !routing_publication_needed {
+            return Ok(None);
+        }
+
+        let (new_projection, new_domain_routes) =
+            projections.map_or_else(Default::default, |(_, new)| {
+                let mut routes: Vec<_> = new
+                    .iter()
+                    .map(|(ip, bitmap)| (crate::ebpf::maps::ip_addr_to_lpm_key(*ip), *bitmap))
+                    .collect();
+                routes.sort_unstable_by_key(|(key, _)| crate::ebpf::maps::lpm_key_bytes(key));
+                (new, routes)
+            });
+        if let Err(error) = self.backend.publish_routing_plan(plan, &new_domain_routes) {
+            error!(%error, "Compiled routing publication failed; active generation retained");
+            return Err(old_connectivity);
+        }
+        Ok(Some(new_projection))
+    }
+
+    fn publish_final_connectivity(
+        &mut self,
+        config: &Config,
+        manager: &GroupManager,
+        alive_set: &AliveDialerSet,
+    ) {
+        let connectivity = group_connectivity_snapshot(config, manager, alive_set);
+        if let Err(error) = publish_group_connectivity(self.backend, &connectivity) {
+            warn!(
+                %error,
+                "Failed to publish exact group connectivity after reload; remaining slots stay fail-open"
+            );
+        }
+    }
+
+    fn commit_projection(
+        &mut self,
+        projection: PreparedProjectionPublication<'_>,
+        snapshot: Arc<RoutingProjectionSnapshot>,
+        published: Option<BTreeMap<IpAddr, DomainRouting>>,
+        dictionary: Option<KernelTraceDictionary>,
+        _gateway: GatewayFacts,
+    ) {
+        if published.is_some()
+            && let Some(dictionary) = dictionary
+        {
+            self.backend.bind_kernel_trace_dictionary(dictionary);
+        }
+        #[cfg(target_os = "linux")]
+        let generation = snapshot.generation();
+        // The worker takes eBPF before its generation fence. Commit the snapshot
+        // under both locks before staging DNS for the final flags verdict.
+        projection.commit(snapshot, published);
+        #[cfg(target_os = "linux")]
+        if _gateway.dns
+            && let Some(gateway) = self.backend.gateway_reload()
+        {
+            gateway.stage_gateway_dns_reload(generation);
+        }
+    }
+
+    fn verify_unchanged(
+        &mut self,
+        _auxiliary: Option<([u8; 32], u64)>,
+        mode: Option<&mut DatapathFlagsPublication<'_>>,
+    ) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some((fingerprint, generation)) = _auxiliary {
+            self.require_gateway_auxiliary()?
+                .verify_gateway_auxiliary(fingerprint, generation)?;
+        }
+        if let Some(mode) = mode {
+            mode.reset_for_activation(self.backend)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl DatapathReloadTx<'_> {
+    fn require_gateway_auxiliary(&mut self) -> anyhow::Result<&mut dyn GatewayReload> {
+        self.backend
+            .gateway_reload()
+            .ok_or_else(|| anyhow::anyhow!("policy backend is not the userspace backend"))
+    }
+
+    fn restore_rejected_auxiliary(&mut self, fingerprint: [u8; 32], generation: u64) -> bool {
+        let restored = self.require_gateway_auxiliary().and_then(|gateway| {
+            gateway.restore_gateway_auxiliary()?;
+            gateway
+                .verify_gateway_auxiliary(fingerprint, generation)
+                .map_err(Into::into)
+        });
+        if let Err(error) = restored {
+            error!(%error, "rejected gateway reload could not restore prior authority");
+            self.degrade_gateway_dns();
+            return false;
+        }
+        true
+    }
+
+    fn settle_committed_gateway(
+        &mut self,
+        verdict: &CommittedDatapath,
+        gateway_auxiliary: bool,
+    ) -> bool {
+        let result = match self.backend.gateway_reload() {
+            Some(gateway) => match *verdict {
+                CommittedDatapath::Activate {
+                    publication: (generation, fingerprint),
+                } => gateway
+                    .finish_gateway_dns_reload(generation, fingerprint)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|published| {
+                        anyhow::ensure!(
+                            published || !gateway_auxiliary,
+                            "gateway final verdict has no matching staged generation"
+                        );
+                        Ok(())
+                    }),
+                CommittedDatapath::Degrade => {
+                    gateway.degrade_gateway_dns();
+                    Ok(())
+                }
+            },
+            None if gateway_auxiliary => Err(anyhow::anyhow!(
+                "policy backend is not the userspace backend"
+            )),
+            None => Ok(()),
+        };
+        if let Err(error) = result {
+            error!(%error, "committed gateway failed final verification");
+            self.degrade_gateway_dns();
+            return false;
+        }
+        true
+    }
+
+    fn degrade_gateway_dns(&mut self) {
+        if let Some(gateway) = self.backend.gateway_reload() {
+            gateway.degrade_gateway_dns();
         }
     }
 }

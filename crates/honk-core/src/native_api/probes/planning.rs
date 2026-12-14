@@ -1,5 +1,5 @@
 use super::*;
-use crate::dns::PinnedNameResolver;
+use crate::dns::service::name_resolution::diagnostic::PinnedNameResolver;
 use crate::observe::catalog::member_id;
 use honk_config::group::GroupPolicy;
 use honk_outbound::runtime::PinnedServers;
@@ -86,23 +86,20 @@ pub(super) fn validate(request: &ProbeRequest) -> Result<(), ApiError> {
 }
 
 pub(super) async fn capture(state: &NativeState, request: ProbeRequest) -> Result<Plan, ApiError> {
-    // Publication holds router before config; all later owner snapshots are synchronous.
-    let router = state.traffic_router.read().await;
-    let config_guard = state.config.read().await;
-    let config = Arc::clone(&config_guard);
-    let manager = state.group_manager.read().clone();
-    let registry = state.runtime_registry.read().clone();
-    let identity = state.observation.core.catalog.snapshot();
+    // Pin DNS admission under the same backend fence as software publication.
+    let _backend = state.backend.read().await;
+    let current = state.published.load();
+    let config = Arc::clone(&current.config);
+    let manager = Arc::clone(&current.group_manager);
+    let registry = Arc::clone(&current.runtime_registry);
+    let identity = current.catalog.clone().expect("attached observation");
     let dns = state
         .dns
         .pin_name_resolution(honk_outbound::bootstrap::BootstrapResolver::parse(
             &config.global.bootstrap_resolver,
         ))
         .map_err(|_| state.require_running().err().unwrap_or_else(unavailable))?;
-    let result = plan(state, request, config, manager, registry, identity, dns);
-    drop(config_guard);
-    drop(router);
-    result
+    plan(state, request, config, manager, registry, identity, dns)
 }
 
 fn plan(
@@ -257,7 +254,7 @@ fn plan(
                                     json!({"field":"kind","allowed":["tcp_connect"]}),
                                 )
                             })?;
-                        if transport == Transport::Udp && entry.packet.is_none() {
+                        if transport == Transport::Udp && !entry.has_packet() {
                             return Err(tcp_only());
                         }
                     }
@@ -467,7 +464,13 @@ pub(super) async fn prepare(plan: Plan) -> Result<PreparedPlan, ApiError> {
                 json!({"check":"port"}),
             ));
         }
-        let ips = resolve_destination(&context.dns, &mut resolved, host).await?;
+        let ips = resolve_destination(
+            &context.dns,
+            &mut resolved,
+            host,
+            context.spec.kind == Kind::TcpConnect,
+        )
+        .await?;
         let addr = ips
             .iter()
             .copied()
@@ -557,6 +560,7 @@ async fn resolve_destination<'a>(
     dns: &PinnedNameResolver,
     resolved: &'a mut ResolvedHosts,
     host: &str,
+    alias_first: bool,
 ) -> Result<&'a [IpAddr], ApiError> {
     if !resolved.ordinary.contains_key(host) {
         let addresses = if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
@@ -564,7 +568,7 @@ async fn resolve_destination<'a>(
         } else {
             resolution_result(
                 host,
-                dns.resolve_node_server(host).await,
+                dns.resolve_node_server(host, alias_first).await,
                 "Resolving the probe destination was refused locally",
             )?
         };
@@ -614,5 +618,35 @@ fn resolution_result<T: Default>(
             tracing::warn!(host, error = %format_args!("{error:#}"), "probe target resolution failed");
             Ok(T::default())
         }
+    }
+}
+
+impl PinnedNameResolver {
+    pub(crate) async fn resolve_physical_server(
+        &self,
+        host: &str,
+        destination_ip: Option<IpAddr>,
+    ) -> anyhow::Result<Option<IpAddr>> {
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<IpAddr>() {
+            return Ok(Some(ip.to_canonical()));
+        }
+        // Only a hosts alias can give a shared hostname different DNS authority
+        // from its lookup as a destination.
+        if let Some(ip) = destination_ip
+            && !self.resources.pipeline.hosts.has_aliases()
+        {
+            return Ok(Some(ip));
+        }
+        let domain = crate::dns::service::name_resolution::normalize_domain(host)?;
+        if let Ok(ip) = domain.parse::<IpAddr>() {
+            return Ok(Some(ip.to_canonical()));
+        }
+        if let Some(ip) = destination_ip
+            && !self.resources.pipeline.hosts.is_alias(&domain)
+        {
+            return Ok(Some(ip));
+        }
+        let addresses = self.resolve_domain(&domain, true).await?;
+        Ok(addresses.first().map(IpAddr::to_canonical))
     }
 }

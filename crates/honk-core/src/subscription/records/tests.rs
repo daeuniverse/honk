@@ -207,95 +207,6 @@ fn tuic_empty_password_and_h3_alpn_are_returned() {
 }
 
 #[test]
-fn record_mtu_discovery_folds_all_boolean_claims() {
-    for protocol in ["hysteria2", "tuic", "juicity"] {
-        let credentials = if protocol == "hysteria2" {
-            "password=p"
-        } else {
-            "uuid=11111111-1111-4111-8111-111111111111,password=p"
-        };
-        for header in [
-            format!("named={protocol},edge.example,443,{credentials}"),
-            format!("{protocol}=edge.example:443,{credentials},tag=qx"),
-        ] {
-            for (options, expected) in [
-                (
-                    "disable-mtu-discovery=YES,disable_mtu_discovery=1",
-                    Ok(true),
-                ),
-                (
-                    "disablePathMTUDiscovery=on,disable-path-mtu-discovery=true,disable_path_mtu_discovery=1",
-                    Ok(true),
-                ),
-                (
-                    "disable_mtu_discovery=no,disable-mtu-discovery=0",
-                    Ok(false),
-                ),
-                (
-                    "disable_mtu_discovery=1,disable-mtu-discovery=off",
-                    Err("record boolean aliases conflict"),
-                ),
-                (
-                    "disable_mtu_discovery=invalid,disable_mtu_discovery=false",
-                    Err("record boolean option is invalid"),
-                ),
-            ] {
-                let body = format!("{header},{options}\nsurvivor=socks5,other.example,1080");
-                let mut diagnostics = Vec::new();
-                let mut nodes = crate::subscription::parse_subscription_content_with_diagnostics(
-                    &Default::default(),
-                    &body,
-                    &mut diagnostics,
-                )
-                .unwrap();
-                assert_eq!(nodes.pop().unwrap().name, "survivor");
-                let actual = match (nodes.as_slice(), diagnostics.as_slice()) {
-                    ([node], []) => Ok(node.quic().unwrap().disable_mtu_discovery),
-                    ([], [error]) => {
-                        assert_eq!(error.code, "malformed-subscription-entry");
-                        Err(error.message)
-                    }
-                    _ => panic!("unexpected nodes or diagnostics for {header},{options}"),
-                };
-                assert_eq!(actual, expected, "{header},{options}");
-            }
-        }
-    }
-}
-
-#[test]
-fn empty_mtu_assignment_is_rejected_and_quoted_credentials_survive() {
-    let body = r#"named=hysteria2,edge.example,443,password=p,disablePathMTUDiscovery=
-hysteria2=qx.example:443,password=p,disablePathMTUDiscovery=,tag=qx
-quoted=hysteria2,other.example,443,"disablePathMTUDiscovery=""#;
-    let mut diagnostics = Vec::new();
-    let nodes = crate::subscription::parse_subscription_content_with_diagnostics(
-        &Default::default(),
-        body,
-        &mut diagnostics,
-    )
-    .unwrap();
-    assert_eq!(
-        nodes
-            .iter()
-            .map(|node| node.name.as_str())
-            .collect::<Vec<_>>(),
-        ["quoted"]
-    );
-    assert_eq!(
-        nodes[0].hysteria2().unwrap().auth.as_deref(),
-        Some("disablePathMTUDiscovery=")
-    );
-    assert_eq!(
-        diagnostics
-            .iter()
-            .map(|d| (d.line, d.code))
-            .collect::<Vec<_>>(),
-        [1, 2].map(|line| (Some(line), "malformed-subscription-entry"))
-    );
-}
-
-#[test]
 fn reality_does_not_override_explicit_tls_disable() {
     let nodes = parse_records_subscription(
             "vless=example.com:443,password=33333333-3333-4333-8333-333333333333,obfs=over-tls,tls=false,reality-base64-pubkey=key,reality-hex-shortid=sid,tag=contradiction\n\
@@ -736,8 +647,8 @@ fn record_vless_mode_is_rejected_before_disabled_value_cleanup() {
     )
     .unwrap();
     assert_eq!(
-        parse_record(&fields).unwrap_err(),
-        "VLESS vless_mode was removed"
+        parse_record(&fields).err(),
+        Some("VLESS vless_mode was removed")
     );
     let nodes = parse_records_subscription(
         r#"null=vless,null.example,443,00000000-0000-4000-8000-000000000061,vless_mode=
@@ -768,4 +679,30 @@ fn b4_record_repeated_duration_cannot_hide_invalid_claim() {
     let invalid =
         B4_RECORD_DURATION_CONFLICT.replace("mhop=1s,hop_interval=2s", "mhop=bad,mhop=1s");
     assert!(parse_records_subscription(&invalid, None).is_err());
+}
+
+#[test]
+fn quic_pmtud_records_do_not_confuse_empty_claims_and_credentials() {
+    let uuid = "22222222-2222-4222-8222-222222222222";
+    let records = format!(
+        r#"named = hysteria2, first.example, 443, secret, disablePathMTUDiscovery=on, disable-mtu-discovery=1
+quoted = hysteria2, second.example, 443, "disablePathMTUDiscovery="
+tuic=third.example:443,uuid={uuid},password=p,disable_path_mtu_discovery=yes,tag=tuic
+juicity=fourth.example:443,uuid={uuid},password=p,DISABLE_MTU_DISCOVERY=true,disable-path-mtu-discovery=on,tag=juicity
+empty = hysteria2, bad.example, 443, disablePathMTUDiscovery=
+conflict = hysteria2, bad.example, 444, disable-mtu-discovery=no, disable_mtu_discovery=on
+tuic=bad.example:445,uuid={uuid},password=p,disable_mtu_discovery=x,disable_mtu_discovery=no,tag=bad"#
+    );
+    let nodes = parse_records_subscription(&records, None).unwrap();
+    assert_eq!(nodes.len(), 4);
+    for node in &nodes {
+        assert_eq!(
+            node.outbound.quic().unwrap().disable_mtu_discovery,
+            node.name != "quoted"
+        );
+    }
+    assert_eq!(
+        nodes[1].hysteria2().unwrap().auth.as_deref(),
+        Some("disablePathMTUDiscovery=")
+    );
 }

@@ -16,12 +16,13 @@ use anyhow::Context as _;
 use honk_config::diagnostic::{DetailedDiagnostic, report_detailed_diagnostics};
 use honk_config::node::Node;
 use honk_config::subscription::Subscription;
-use nix::fcntl::{OFlag, open, openat};
+use nix::fcntl::OFlag;
 use nix::sys::stat::Mode;
 use rusqlite::{Connection, MAIN_DB, OptionalExtension as _, TransactionBehavior, params};
 use sha2::{Digest as _, Sha256};
 
-use super::{SUBSCRIPTION_STORE_DIR, parse_subscription_content_with_diagnostics};
+use super::{ParsedSubscription, SUBSCRIPTION_STORE_DIR, parse_subscription};
+use crate::fs_guard::PinnedDir;
 use crate::state::{StateDb, effective_uid};
 
 /// All stored bodies together.
@@ -83,6 +84,17 @@ impl SubscriptionStore {
         sub: &Subscription,
         diagnostics: &mut Vec<DetailedDiagnostic>,
     ) -> anyhow::Result<Option<Vec<Node>>> {
+        Ok(self
+            .load_parsed(sub, diagnostics)
+            .await?
+            .map(|parsed| parsed.nodes))
+    }
+
+    pub(super) async fn load_parsed(
+        &self,
+        sub: &Subscription,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) -> anyhow::Result<Option<ParsedSubscription>> {
         if !sub.cache {
             return Ok(None);
         }
@@ -95,7 +107,7 @@ impl SubscriptionStore {
             return Ok(None);
         };
         let content = String::from_utf8(body).context("stored subscription body is not UTF-8")?;
-        parse_subscription_content_with_diagnostics(sub, &content, diagnostics)
+        parse_subscription(sub, &content, diagnostics)
             .map(Some)
             .map_err(|error| anyhow::anyhow!(error.to_string()))
     }
@@ -159,77 +171,9 @@ impl SubscriptionStore {
     }
 }
 
-/// Stored bodies read through a read-only connection, for offline validation.
-#[cfg(feature = "native-api")]
-pub(crate) struct StoredBodies {
-    data_dir: PathBuf,
-    connection: Connection,
-    _directory: File,
-}
-
-#[cfg(feature = "native-api")]
-impl StoredBodies {
-    /// `None` when `data_dir` has no state db: nothing was ever stored.
-    pub(crate) fn open(data_dir: &Path) -> io::Result<Option<Self>> {
-        let path = data_dir
-            .join(crate::state::STATE_DIR)
-            .join(crate::state::DB_FILE);
-        match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-            Ok(_) => {}
-        }
-        let (directory, connection) =
-            crate::state::open_read_only(data_dir).map_err(io::Error::other)?;
-        Ok(Some(Self {
-            data_dir: data_dir.to_path_buf(),
-            connection,
-            _directory: directory,
-        }))
-    }
-
-    /// The stored body, not yet read, so its length can be checked first.
-    pub(crate) fn find(&self, sub: &Subscription) -> io::Result<Option<StoredBody<'_>>> {
-        if !sub.cache {
-            return Ok(None);
-        }
-        let key = subscription_filename(sub);
-        let Some((blob, length)) = open_body(&self.connection, &key).map_err(io::Error::other)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(StoredBody {
-            label: self
-                .data_dir
-                .join(format!("state/honk.db#subscription/{key}")),
-            length,
-            blob,
-        }))
-    }
-}
-
-#[cfg(feature = "native-api")]
-pub(crate) struct StoredBody<'a> {
-    /// The dependency label naming the body.
-    pub(crate) label: PathBuf,
-    pub(crate) length: usize,
-    blob: rusqlite::blob::Blob<'a>,
-}
-
-#[cfg(feature = "native-api")]
-impl StoredBody<'_> {
-    /// Allocated once at its final size and filled in place.
-    pub(crate) fn read(mut self) -> io::Result<Arc<[u8]>> {
-        let mut body: Arc<[u8]> = std::iter::repeat_n(0, self.length).collect();
-        self.blob
-            .read_exact(Arc::get_mut(&mut body).expect("a new Arc is unique"))?;
-        Ok(body)
-    }
-}
-
 /// The body's blob handle and length, so the caller reads it straight into
 /// its final buffer.
-fn open_body<'a>(
+pub(crate) fn open_body<'a>(
     connection: &'a Connection,
     key: &str,
 ) -> rusqlite::Result<Option<(rusqlite::blob::Blob<'a>, usize)>> {
@@ -368,7 +312,7 @@ pub(crate) fn prune_bodies(
 /// after the instance lock by `remove`.
 pub(crate) struct LegacySubscriptionStore {
     root: PathBuf,
-    directory: File,
+    directory: PinnedDir,
     /// Files whose body the state db now holds.
     copied: HashSet<String>,
 }
@@ -407,19 +351,13 @@ impl LegacySubscriptionStore {
     /// locations are not touched.
     pub(crate) fn remove(self) {
         let result = (|| -> io::Result<()> {
-            use std::os::fd::AsRawFd as _;
             // The listing goes through the held FD, so a replaced path is not read.
-            let listing =
-                std::fs::read_dir(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))?;
-            for entry in listing {
+            let directory = self.directory.as_ref();
+            for entry in directory.read_dir()? {
                 let name = entry?.file_name().to_string_lossy().into_owned();
                 if self.copied.contains(&name) || (name.starts_with('.') && name.ends_with(".tmp"))
                 {
-                    nix::unistd::unlinkat(
-                        &self.directory,
-                        name.as_str(),
-                        nix::unistd::UnlinkatFlags::NoRemoveDir,
-                    )?;
+                    directory.unlink_file(name.as_str())?;
                 }
             }
             self.directory.sync_all()
@@ -440,7 +378,7 @@ impl LegacySubscriptionStore {
 /// The keys of the enabled bodies the state db holds after the copy.
 fn copy_legacy(
     state: &StateDb,
-    directory: &File,
+    directory: &PinnedDir,
     subscriptions: &[Subscription],
 ) -> Result<HashSet<String>, PutError> {
     let mut connection = state.strict();
@@ -505,7 +443,7 @@ pub(crate) fn same_subscription_fetch_identity(a: &Subscription, b: &Subscriptio
         && a.headers == b.headers
 }
 
-fn subscription_filename(sub: &Subscription) -> String {
+pub(crate) fn subscription_filename(sub: &Subscription) -> String {
     fn add_part(hasher: &mut Sha256, value: &[u8]) {
         hasher.update((value.len() as u64).to_be_bytes());
         hasher.update(value);
@@ -525,17 +463,11 @@ fn subscription_filename(sub: &Subscription) -> String {
     )
 }
 
-fn open_store_directory(root: &Path) -> io::Result<File> {
-    open(
-        root,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(io::Error::from)
+fn open_store_directory(root: &Path) -> io::Result<PinnedDir> {
+    PinnedDir::open_final(root).map_err(io::Error::from)
 }
 
-fn inspect_store_directory(directory: &File) -> io::Result<()> {
+fn inspect_store_directory(directory: &PinnedDir) -> io::Result<()> {
     let metadata = directory.metadata()?;
     if !metadata.is_dir() || metadata.uid() != effective_uid() || metadata.mode() & 0o022 != 0 {
         return Err(io::Error::new(
@@ -546,15 +478,11 @@ fn inspect_store_directory(directory: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn open_store_file(directory: &File, filename: &str) -> io::Result<File> {
-    let descriptor = openat(
-        directory,
-        filename,
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(io::Error::from)?;
-    let file = File::from(descriptor);
+fn open_store_file(directory: &PinnedDir, filename: &str) -> io::Result<File> {
+    let file = directory
+        .as_ref()
+        .open_file(filename, OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty())
+        .map_err(io::Error::from)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::other("subscription cache is not a regular file"));

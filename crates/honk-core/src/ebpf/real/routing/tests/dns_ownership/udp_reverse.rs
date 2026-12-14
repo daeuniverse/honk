@@ -1,11 +1,6 @@
 use super::*;
 use honk_ebpf_common::conn::BpfStatsKey;
 
-fn clock_ns() -> u64 {
-    let time = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).unwrap();
-    time.tv_sec() as u64 * 1_000_000_000 + time.tv_nsec() as u64
-}
-
 fn addresses() -> [(IpAddr, IpAddr); 2] {
     [
         (
@@ -37,7 +32,7 @@ fn reverse_udp_pressure_keeps_existing_entries_without_learning_new_ones() {
                 );
                 let mut old = backend.conn_state_lookup(&key).unwrap().unwrap();
                 assert_eq!(old.is_wan_ingress_direction, 1);
-                old.last_seen_ns = clock_ns() - 2_000_000_000;
+                old.last_seen_ns = super::now_ns() - 2_000_000_000;
                 backend.flow_insert("CONN_STATE_MAP", &key, &old).unwrap();
                 backend.set_admission_pressure(true).unwrap();
                 assert_eq!(
@@ -108,7 +103,7 @@ fn reverse_udp_observation_never_overwrites_forward_authority() {
                         meta: RoutingMeta {
                             raw: 0x0100_0000_002a_0002,
                         },
-                        last_seen_ns: clock_ns(),
+                        last_seen_ns: super::now_ns(),
                         ..Default::default()
                     };
                     backend

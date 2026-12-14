@@ -18,9 +18,9 @@ async fn native_tcp_success_keeps_decision_path_after_selector_change() -> anyho
         let catalog = fixture.handle.native.as_ref().unwrap().catalog.snapshot();
         let leaf_id = fixture
             .handle
+            .published
+            .load()
             .config
-            .read()
-            .await
             .nodes
             .iter()
             .find(|node| node.name == "peer")
@@ -161,8 +161,9 @@ async fn native_tcp_success_keeps_decision_path_after_selector_change() -> anyho
         );
         fixture
             .handle
+            .published
+            .load()
             .group_manager
-            .read()
             .set_selector_choice(
                 "inner",
                 "block",
@@ -180,6 +181,7 @@ async fn native_tcp_success_keeps_decision_path_after_selector_change() -> anyho
             .json()
             .await?;
         assert_eq!(connections["tcp"][0]["flow_id"], before["id"]);
+        assert_eq!(connections["tcp"][0]["id"], before["id"]);
         assert_eq!(connections["tcp"][0]["rule_id"], rule_id);
         assert_eq!(connections["tcp"][0]["rule_source"], "recomputed");
         fixture.client.shutdown().await?;
@@ -453,7 +455,7 @@ async fn native_tcp_cancelled_attempt_keeps_pre_reload_generation_and_name() -> 
         let before = fixture.flow("dialing").await?;
         let attempt = leaf_attempts(&before).pop().unwrap();
         assert_eq!(attempt["data"]["status"], "started");
-        let mut replacement = fixture.handle.config.read().await.as_ref().clone();
+        let mut replacement = fixture.handle.published.load().config.as_ref().clone();
         replacement
             .nodes
             .iter_mut()
@@ -706,7 +708,7 @@ async fn native_tcp_overall_deadline_retains_cancelled_started_attempt() -> anyh
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut fixture = Fixture::new("block", "ip").await?;
         (&mut fixture.task).await??;
-        let config = fixture.handle.config.read().await.clone();
+        let config = fixture.handle.published.load().config.clone();
         let native = fixture.handle.native.as_ref().unwrap();
         let node = config
             .nodes
@@ -714,23 +716,21 @@ async fn native_tcp_overall_deadline_retains_cancelled_started_attempt() -> anyh
             .find(|node| node.name == "peer")
             .unwrap();
         let target = fixture.listener.local_addr()?;
-        let mut observation = ConnectionObservation::begin(
+        let mut observation = ConnectionObservation::begin_in(
             Some(native),
             crate::observe::vocab::Network::Tcp,
             fixture.client.local_addr()?,
             target,
+            None,
         );
         observation.pin_selection(
-            fixture.handle.diagnostics.read().generation,
+            fixture.handle.published.load().generation,
             &native.catalog.snapshot(),
             &config,
         );
-        let generation = fixture.handle.runtime_registry.read().clone();
-        let manager = fixture.handle.group_manager.read().clone();
-        let candidate = honk_outbound::group::OwnedTarget::node(node.clone());
-        let candidates = [&candidate];
-        let feedback = HashMap::new();
-        let chains = HashMap::new();
+        let generation = fixture.handle.published.load().runtime_registry.clone();
+        let manager = fixture.handle.published.load().group_manager.clone();
+        let candidates = [ResolvedCandidate::unscored(OwnedTarget::node(node.clone()))];
         let race = fixture.handle.race_candidates(
             &candidates,
             target,
@@ -740,13 +740,11 @@ async fn native_tcp_overall_deadline_retains_cancelled_started_attempt() -> anyh
             None,
             Duration::from_secs(5),
             tokio::time::Instant::now() + Duration::from_millis(100),
-            generation,
+            &generation,
             &manager,
             IpVersion::V4,
             Default::default(),
-            &feedback,
             false,
-            &chains,
             &observation,
         );
         let (result, peer) = tokio::join!(race, async {
@@ -797,7 +795,7 @@ async fn a_routed_flow_reports_the_captured_leaf() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut fixture = Fixture::new("block", "ip").await?;
         (&mut fixture.task).await??;
-        let config = fixture.handle.config.read().await.clone();
+        let config = fixture.handle.published.load().config.clone();
         let native = fixture.handle.native.as_ref().unwrap();
         let peer = config
             .nodes
@@ -819,37 +817,36 @@ async fn a_routed_flow_reports_the_captured_leaf() -> anyhow::Result<()> {
             collapse: crate::group::ExitCollapse::None,
         };
         let target = fixture.listener.local_addr()?;
-        let mut observation = ConnectionObservation::begin(
+        let mut observation = ConnectionObservation::begin_in(
             Some(native),
             crate::observe::vocab::Network::Tcp,
             fixture.client.local_addr()?,
             target,
+            None,
         );
         observation.pin_selection(
-            fixture.handle.diagnostics.read().generation,
+            fixture.handle.published.load().generation,
             &native.catalog.snapshot(),
             &config,
         );
-        let generation = fixture.handle.runtime_registry.read().clone();
-        let manager = fixture.handle.group_manager.read().clone();
+        let generation = fixture.handle.published.load().runtime_registry.clone();
+        let manager = fixture.handle.published.load().group_manager.clone();
         let result = fixture
             .handle
             .race_candidates(
-                &[&candidate],
+                &[ResolvedCandidate::unscored(candidate)],
                 target,
-                Some("example.com".to_owned()),
+                Some("example.com"),
                 "outer",
                 crate::stats::OutboundKind::Group,
                 None,
                 Duration::from_secs(5),
                 tokio::time::Instant::now() + Duration::from_secs(5),
-                generation,
+                &generation,
                 &manager,
                 IpVersion::V4,
                 manager.route_health_revision("outer"),
-                &HashMap::new(),
                 false,
-                &HashMap::new(),
                 &observation,
             )
             .await;

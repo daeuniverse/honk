@@ -7,7 +7,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::dns::forwarder::DnsUpstreamPool;
+use crate::dns::fixtures::TestExchange;
 use crate::dns::transport::{DnsSocketBudget, UdpPool};
 use crate::test_support::run_exact_in_child;
 
@@ -15,14 +15,11 @@ const CHILD: &str = "HONK_DNS_EXTRA_SHARD_CHILD";
 
 fn pool(address: SocketAddr, budget: &DnsSocketBudget) -> Arc<UpstreamPool> {
     Arc::new(
-        UpstreamPool::new(
-            &[make_upstream(
-                "shards",
-                &address.to_string(),
-                DnsProtocol::Udp,
-            )],
-            make_router(),
-        )
+        UpstreamPool::new(&[make_upstream(
+            "shards",
+            &address.to_string(),
+            DnsProtocol::Udp,
+        )])
         .unwrap()
         .with_socket_budget(budget.clone())
         .with_timeouts(Duration::from_secs(60), Duration::from_secs(2)),
@@ -126,12 +123,109 @@ async fn pending_pressure_expands_before_saturation_without_replaying_packets() 
 }
 
 #[tokio::test]
+async fn reset_between_protocol_attempts_never_enters_the_reopened_pool() {
+    use honk_dns::executor::{ExchangeError, ExchangeRequest, ExchangeTarget, UpstreamExchange};
+    use honk_dns::{ir::EcsPolicy, query::IngressProfile};
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let pool = Arc::new(
+        UpstreamPool::new(&[make_upstream(
+            "dns",
+            &peer.local_addr().unwrap().to_string(),
+            DnsProtocol::Udp,
+        )])
+        .unwrap(),
+    );
+    let (sent, pause) = tokio::sync::oneshot::channel();
+    let (resume, next) = tokio::sync::oneshot::channel();
+    let requester = pool.clone();
+    let leaf = tokio::spawn(async move {
+        let wire = mock_dns_query(42);
+        let target = ExchangeTarget::Named("dns");
+        requester
+            .scope_leaf(target, &wire, false, async {
+                let mut state = Default::default();
+                let result = requester
+                    .exchange(ExchangeRequest {
+                        state: &mut state,
+                        target,
+                        wire: &wire,
+                        ingress: IngressProfile::Internal,
+                        speculative: false,
+                        ecs: EcsPolicy::Inherit,
+                        address: 0,
+                        retry: false,
+                        budget: &Default::default(),
+                        submitted: Default::default(),
+                    })
+                    .await;
+                assert!(matches!(result, Err(ExchangeError::Retry)));
+                sent.send(()).unwrap();
+                let _ = next.await;
+                panic!("old leaf entered its retry after reset");
+            })
+            .await
+    });
+    let mut raw = [0; 512];
+    let (_, from) = peer.recv_from(&mut raw).await.unwrap();
+    let mut answer = mock_dns_response(u16::from_be_bytes([raw[0], raw[1]]));
+    answer[2] |= 2;
+    peer.send_to(&answer, from).await.unwrap();
+    pause.await.unwrap();
+    pool.invalidate_for_network_change().await.unwrap();
+    let _ = resume.send(());
+    let Err(ExchangeError::Upstream { terminal: true, .. }) = leaf.await.unwrap() else {
+        panic!("old leaf was not terminal")
+    };
+    pool.close().await;
+}
+#[tokio::test]
+async fn admitted_udp_budget_wait_survives_close_but_not_network_reset() {
+    for reset in [false, true] {
+        let (address, mut seen, echo) = echo().await;
+        let budget = DnsSocketBudget::new(1);
+        let held = budget.try_acquire().unwrap();
+        let pool = pool(address, &budget);
+        let wire = mock_dns_query(23);
+        let mut query = Box::pin(pool.query("shards", &wire));
+        assert!(futures::poll!(&mut query).is_pending());
+        assert!(
+            pool.entries["shards"].udp.lock().pools[0].is_some(),
+            "query did not reach the budget wait"
+        );
+        if reset {
+            let (result, outcome) = tokio::time::timeout(Duration::from_millis(200), async {
+                tokio::join!(pool.invalidate_for_network_change(), query)
+            })
+            .await
+            .expect("budget wait outlived network reset");
+            result.unwrap();
+            assert_eq!(
+                honk_outbound::proxy::packet_rejection(&outcome.unwrap_err()),
+                Some(honk_outbound::proxy::PacketRejection::Cancelled)
+            );
+            assert!(seen.try_recv().is_err());
+            drop(held);
+        } else {
+            let mut close = Box::pin(pool.close());
+            assert!(futures::poll!(&mut close).is_pending());
+            drop(held);
+            let (outcome, ()) = tokio::join!(query, close);
+            assert_eq!(outcome.unwrap(), mock_dns_response(23));
+            assert!(seen.try_recv().is_ok());
+        }
+        assert_eq!(budget.available_sockets(), 1);
+        echo.abort();
+        let _ = echo.await;
+    }
+}
+#[tokio::test]
 async fn cancelling_a_blocked_creator_does_not_spend_or_publish_extra_sockets() {
     let (address, mut peers, echo) = echo().await;
     let budget = DnsSocketBudget::new(1);
     let held = budget.try_acquire().unwrap();
     let pool = pool(address, &budget);
-    let mut cancelled = Box::pin(pool.udp_pool(&pool.entries["shards"], address));
+    let mut cancelled =
+        Box::pin(pool.select_udp_pool(&pool.entries["shards"], address, &[], false));
     assert!(futures::poll!(cancelled.as_mut()).is_pending());
     drop(cancelled);
     let mut queries = tokio::task::JoinSet::new();
@@ -237,10 +331,16 @@ async fn replaced_active_pool_stays_owned_until_exchange_ends_and_close_joins_it
     let budget = DnsSocketBudget::new(2);
     let pool = pool(old_address, &budget);
     let entry = &pool.entries["shards"];
-    let old = pool.udp_pool(entry, old_address).await.unwrap();
+    let old = pool
+        .select_udp_pool(entry, old_address, &[], false)
+        .await
+        .unwrap();
     peer_for(&old, &mut old_peers).await;
     let in_flight = Arc::clone(&old);
-    let replacement = pool.udp_pool(entry, new_address).await.unwrap();
+    let replacement = pool
+        .select_udp_pool(entry, new_address, &[], false)
+        .await
+        .unwrap();
     peer_for(&replacement, &mut new_peers).await;
     assert_eq!(pool.retiring_transports.lock().udp_pools.len(), 1);
     assert_eq!(budget.available_sockets(), 0);
@@ -309,7 +409,8 @@ async fn retiring_last_exchange_wakes_replacement_without_a_maintenance_tick() {
             tokio::spawn(async move { query_pool.query("shards", &mock_dns_query(0x4321)).await });
         let mut old_wire = [0; 512];
         let (_, old_peer) = old_server.recv_from(&mut old_wire).await.unwrap();
-        let mut creator = Box::pin(pool.udp_pool(&pool.entries["shards"], new_address));
+        let mut creator =
+            Box::pin(pool.select_udp_pool(&pool.entries["shards"], new_address, &[], false));
         assert!(futures::poll!(creator.as_mut()).is_pending());
         assert_eq!(budget.available_sockets(), 0);
 
@@ -363,7 +464,7 @@ async fn process_extra_shards_stay_bounded_across_generations() {
     for generation in 0..17 {
         let pool = pool(address, &budget);
         let primary = pool
-            .udp_pool(&pool.entries["shards"], address)
+            .select_udp_pool(&pool.entries["shards"], address, &[], false)
             .await
             .unwrap();
         let primary_source = peer_for(&primary, &mut peers).await;

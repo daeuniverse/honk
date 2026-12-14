@@ -1,3 +1,4 @@
+use honk_outbound::alive::HealthSignal::TrafficSuccess;
 use std::hint::black_box;
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ fn node(name: &str) -> Node {
 
 fn group(name: &str, policy: GroupPolicy, nodes: &[Node]) -> Group {
     Group {
+        tcp_udp_affinity: true,
         id: Uuid::new_v5(&NODE_ID_NAMESPACE, name.as_bytes()),
         name: name.to_owned(),
         icon: None,
@@ -46,7 +48,11 @@ fn bench_group_selection(c: &mut Criterion) {
     ];
     let alive = Arc::new(AliveDialerSet::new());
     let manager = GroupManager::with_alive_set(&groups, &nodes, Some(Arc::clone(&alive)));
-    alive.report_available_traffic(nodes[0].id, ProbeDomain::DataUdp, IpVersion::V4);
+    alive.apply_signal(TrafficSuccess(
+        nodes[0].id,
+        ProbeDomain::DataUdp,
+        IpVersion::V4,
+    ));
 
     let score_nodes: Vec<_> = (0..64)
         .map(|index| node(&format!("score-{index}")))
@@ -99,13 +105,38 @@ fn bench_group_selection(c: &mut Criterion) {
             )
         });
     });
+    let ids: Vec<_> = (1..=100).map(Uuid::from_u128).collect();
+    let score = honk_outbound::group::Score::new(SelectionNetwork::Tcp, ids.iter().copied());
+    let context = honk_outbound::group::ScoreSelectionContext::aggregate(
+        SelectionNetwork::Tcp,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+    );
+    let hot = &ids[..12];
+    let now = std::time::Instant::now();
+    assert_eq!(score.rank(hot, &context, now), Some(ids[0]));
+    group.bench_function("score_v2_rank_100_12", |b| {
+        b.iter(|| black_box(score.rank(black_box(hot), black_box(&context), black_box(now))))
+    });
+    let context = honk_outbound::group::ScoreSelectionContext {
+        target_family: Some(IpVersion::V6),
+        health_family: IpVersion::V6,
+        target: Some(honk_outbound::group::ScoreTarget::domain(
+            "cdn.example.org",
+            443,
+        )),
+        ..context
+    };
+    group.bench_function("score_v2_rank_100_12_v6_targeted", |b| {
+        b.iter(|| black_box(score.rank(black_box(hot), black_box(&context), black_box(now))))
+    });
     group.bench_function("clean_health_success", |b| {
         b.iter(|| {
-            alive.report_available_traffic(
+            alive.apply_signal(TrafficSuccess(
                 black_box(nodes[0].id),
                 ProbeDomain::DataUdp,
                 IpVersion::V4,
-            );
+            ));
         });
     });
     group.finish();

@@ -1,0 +1,549 @@
+//! PacketDriver can travel before binding. Only its native issuer has access to the
+//! non-Send ring; the producer queue carries neither an SQ pointer nor a ring handle.
+
+use super::*;
+use honk_io::udp::{RingEvent, SocketHandle, UdpRing, UdpTxMeta};
+use std::{
+    cell::RefCell,
+    os::fd::{AsFd, BorrowedFd},
+    thread::ThreadId,
+};
+
+pub(super) const TOKEN: u64 = UDP_INDEX_BIT | (1 << 30);
+
+// The worker token has seven realm bits. Separate registry entries also support two
+// independent dispatchers sharing a thread without confusing their realm zero.
+thread_local! {static RINGS:RefCell<[Option<Box<Native>>;128]>=const{RefCell::new([const{None};128])};}
+
+#[derive(Clone, Copy)]
+pub(super) struct Place {
+    thread: ThreadId,
+    index: usize,
+}
+
+impl Place {
+    pub fn with<T>(self, f: impl FnOnce(&mut Native) -> T) -> T {
+        assert_eq!(self.thread, std::thread::current().id());
+        RINGS.with_borrow_mut(|slots| f(slots[self.index].as_deref_mut().expect("live issuer")))
+    }
+}
+
+pub(super) struct Owner(pub Place);
+
+impl Owner {
+    pub fn open(
+        budget: &Arc<MemoryBudget>,
+        live_cap: Option<&Arc<MemoryBudget>>,
+        epoll: &Arc<BudgetedEpollFd>,
+        tag: u64,
+        slots: usize,
+    ) -> io::Result<Self> {
+        RINGS.with_borrow_mut(|rings| {
+            let index = rings
+                .iter()
+                .position(Option::is_none)
+                .ok_or(io::ErrorKind::OutOfMemory)?;
+            let mut buffers = slots.next_power_of_two().clamp(BUFFERS, 64);
+            let fixed = size_of::<Native>()
+                + size_of::<Option<Box<Native>>>()
+                + slots * size_of::<Entry>()
+                + WATCH_BYTES;
+            let (credit, io) = loop {
+                let reserve = |bytes| reserve_with_cap(budget, live_cap, bytes);
+                let attempt = reserve(fixed + buffers * size_of::<Buffer>())
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))
+                    .and_then(|credit| {
+                        Ok((
+                            credit,
+                            UdpRing::new(reserve, slots, buffers, budget::RECEIVE_BYTES)?,
+                        ))
+                    });
+                match attempt {
+                    Ok(owner) => break owner,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::OutOfMemory && buffers > BUFFERS =>
+                    {
+                        buffers /= 2
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let entries = (0..slots).map(|_| Entry::default()).collect();
+            epoll.add(io.ring_fd(), libc::EPOLLIN as u32, tag | TOKEN)?;
+            rings[index] = Some(Box::new(Native {
+                io,
+                buffers,
+                entries,
+                epoll: epoll.clone(),
+                tag,
+                readable: false,
+                failed: false,
+                drive_status: DriveStatus::Idle,
+                _credit: credit,
+            }));
+            Ok(Self(Place {
+                thread: std::thread::current().id(),
+                index,
+            }))
+        })
+    }
+
+    pub(super) fn buffer_count(&self) -> usize {
+        self.0.with(|r| r.buffers)
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        assert_eq!(self.0.thread, std::thread::current().id());
+        let native = RINGS.with_borrow_mut(|rings| rings[self.0.index].take());
+        drop(native);
+    }
+}
+
+impl AsFd for Socket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.candidate.socket().as_fd()
+    }
+}
+
+impl AsRef<[u8]> for QueuedDatagram {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+#[derive(Default)]
+pub(in crate::control::udp_endpoint) struct Entry {
+    handle: Option<SocketHandle>,
+    pub offered: usize,
+    pub received: usize,
+    pub carrying_rx: bool,
+    pub rx_error: Option<io::Error>,
+    pub finished: bool,
+    pub timed_out: bool,
+}
+
+enum DriveStatus {
+    Idle,
+    Progress,
+    RetryAt(Instant),
+}
+
+impl DriveStatus {
+    fn run(&mut self, now: Instant, drive: impl FnOnce() -> io::Result<bool>) -> io::Result<()> {
+        if matches!(self, Self::RetryAt(at) if now < *at) {
+            return Ok(());
+        }
+        *self = match drive() {
+            Ok(true) => Self::Progress,
+            Ok(false) => Self::Idle,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) => {
+                Self::RetryAt(now + Duration::from_millis(1))
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(())
+    }
+
+    fn schedule(&self, deadline: &mut Option<Instant>) -> bool {
+        if let Self::RetryAt(at) = *self {
+            *deadline = Some(deadline.map_or(at, |d| d.min(at)));
+        }
+        matches!(self, Self::Progress)
+    }
+}
+
+pub(in crate::control::udp_endpoint) struct Native {
+    io: UdpRing<Arc<Socket>, QueuedDatagram>,
+    buffers: usize,
+    entries: Box<[Entry]>,
+    epoll: Arc<BudgetedEpollFd>,
+    tag: u64,
+    pub(super) readable: bool,
+    failed: bool,
+    drive_status: DriveStatus,
+    _credit: MemoryCharge,
+}
+
+impl Native {
+    pub fn entry(&mut self, s: &Socket) -> &mut Entry {
+        &mut self.entries[s.watch.signal.index]
+    }
+
+    pub fn attach(&mut self, s: &Arc<Socket>, rx_capacity: usize) -> io::Result<()> {
+        let i = s.watch.signal.index;
+        if self.entries[i].handle.is_none() {
+            debug_assert!(rx_capacity >= self.buffers);
+            self.entries[i].handle = Some(self.io.register(i, s.clone(), false)?);
+        }
+        Ok(())
+    }
+
+    pub fn submit(
+        &mut self,
+        s: &Socket,
+        q: &mut VecDeque<QueuedDatagram>,
+        limit: usize,
+    ) -> io::Result<(usize, usize)> {
+        let e = &mut self.entries[s.watch.signal.index];
+        let (n, bytes) = self.io.send(
+            e.handle.unwrap(),
+            UdpTxMeta::new(s.destination.clone()),
+            q,
+            limit,
+        )?;
+        e.offered = n;
+        Ok((n, bytes))
+    }
+
+    pub fn collect(
+        &mut self,
+        s: &Socket,
+        q: &mut VecDeque<QueuedDatagram>,
+    ) -> Option<(usize, io::Result<usize>)> {
+        let e = &mut self.entries[s.watch.signal.index];
+        if e.offered == 0 {
+            return None;
+        }
+        let result = self.io.take_send(e.handle?, q)?;
+        Some((std::mem::take(&mut e.offered), result))
+    }
+
+    pub fn cancel_send(&mut self, s: &Socket) {
+        if let Some(h) = self.entry(s).handle {
+            self.io.cancel_send(h);
+        }
+    }
+
+    pub fn send_drained(&self, s: &Socket) -> bool {
+        self.entries[s.watch.signal.index]
+            .handle
+            .is_none_or(|h| self.io.send_drained(h))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_link_cancelled_send(&mut self) {
+        self.io.test_link_cancelled_send();
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_tx_receipt(&mut self, s: &Socket, receipt_first: bool) -> i32 {
+        let h = self.entry(s).handle.unwrap();
+        self.io.test_tx_receipt(h, receipt_first)
+    }
+
+    pub fn retire(&mut self, s: &Socket) {
+        if let Some(h) = self.entry(s).handle {
+            self.io.retire(h)
+        }
+    }
+
+    pub(super) fn cancelling_timeout(&self, i: usize) -> bool {
+        self.entries[i].timed_out
+    }
+
+    pub(super) fn retain(&mut self, i: usize) -> bool {
+        let e = &mut self.entries[i];
+        e.finished = true;
+        e.carrying_rx = false;
+        e.received = 0;
+        if let Some(h) = e.handle {
+            self.io.retire(h);
+            if self.io.retained(h) {
+                return true;
+            }
+        }
+        *e = Entry::default();
+        false
+    }
+
+    fn fail(&mut self, error: io::Error) -> ! {
+        self.failed = true;
+        self.io.abandon();
+        panic!("active UDP issuer failed; no replay on another backend: {error}");
+    }
+
+    #[cfg(test)]
+    pub(super) fn inject_drive_error(&mut self, now: Instant, errno: i32) {
+        self.drive_with(now, |_, _| Err(io::Error::from_raw_os_error(errno)));
+    }
+
+    fn drive(&mut self, now: Instant) {
+        self.drive_with(now, UdpRing::drive);
+    }
+
+    fn drive_with(
+        &mut self,
+        now: Instant,
+        drive: impl FnOnce(&mut UdpRing<Arc<Socket>, QueuedDatagram>, bool) -> io::Result<bool>,
+    ) {
+        let was_masked = matches!(self.drive_status, DriveStatus::RetryAt(_));
+        if let Err(error) = self
+            .drive_status
+            .run(now, || drive(&mut self.io, self.readable))
+        {
+            self.fail(error);
+        }
+        let masked = matches!(self.drive_status, DriveStatus::RetryAt(_));
+        if was_masked != masked {
+            let events = if masked { 0 } else { libc::EPOLLIN as u32 };
+            if let Err(error) = self
+                .epoll
+                .modify(self.io.ring_fd(), events, self.tag | TOKEN)
+            {
+                self.fail(error);
+            }
+        }
+        if !masked {
+            self.readable = false;
+        }
+    }
+
+    pub(super) fn prepare(&mut self, now: Instant) {
+        if self.readable || matches!(self.drive_status, DriveStatus::RetryAt(at) if now >= at) {
+            self.drive(now);
+        }
+    }
+
+    pub(super) fn harvest(&mut self, q: &Queue) {
+        let cap = DirectUdpFlow::flow_rx_cap(self.buffers);
+        let reserve = DirectUdpFlow::resident_rx_reserve(self.buffers);
+        let mut accepted = 0;
+        for _ in 0..self.buffers {
+            if accepted == cap {
+                break;
+            }
+            let Some(event) = self.io.next_event() else {
+                break;
+            };
+            let h = match &event {
+                RingEvent::Received(h, ..)
+                | RingEvent::ReceiveError(h, _)
+                | RingEvent::Ready(h) => *h,
+            };
+            let i = h.slot as usize;
+            let e = &mut self.entries[i];
+            assert_eq!(e.handle, Some(h));
+            let mut table = q.table.lock();
+            let slot = &mut table.slots[i];
+            if let Some(flow) = slot.flow.as_deref_mut() {
+                match event {
+                    RingEvent::Received(_, b, _) => {
+                        let limit = if e.carrying_rx && self.io.available_buffers() < reserve {
+                            0
+                        } else {
+                            cap
+                        };
+                        if let Err(cell) = flow.borrow_mut().try_queue_selected(b, limit) {
+                            drop(table);
+                            self.io.recycle(cell);
+                            continue;
+                        }
+                        e.received += 1;
+                        accepted += 1;
+                    }
+                    RingEvent::ReceiveError(_, err) => e.rx_error = Some(err),
+                    RingEvent::Ready(_) => {}
+                }
+                if !std::mem::replace(&mut slot.queued, true) {
+                    table.ready.push_back(i);
+                }
+            } else if let RingEvent::Received(_, b, _) = event {
+                drop(table);
+                self.io.recycle(b);
+            }
+        }
+    }
+
+    pub(super) fn settle_rx(&mut self, i: usize, flow: &mut DirectUdpFlow, buffers: &mut Buffers) {
+        let entry = &mut self.entries[i];
+        if !entry.carrying_rx && flow.selected_count() != 0 {
+            let available = self.io.available_buffers() + buffers.free.len();
+            let excess = DirectUdpFlow::resident_rx_reserve(self.buffers).saturating_sub(available);
+            let dropped = flow.trim_resident_rx(excess, buffers);
+            // A pending sink can leave the newest slabs unchecked by read_batch.
+            entry.received = entry.received.saturating_sub(dropped);
+        }
+        entry.carrying_rx = flow.selected_count() != 0;
+    }
+
+    pub(super) fn settle_unserviced(&mut self, table: &mut Table, buffers: &mut Buffers) {
+        if self.io.available_buffers() + buffers.free.len() == self.buffers {
+            return;
+        }
+        // An earlier slot may have spent the whole turn before a new borrower ran.
+        for &i in &table.ready {
+            let e = &self.entries[i];
+            if !e.carrying_rx && e.received != 0 {
+                let flow = table.slots[i].flow.as_deref_mut().expect("queued RX owner");
+                self.settle_rx(i, flow.borrow_mut(), buffers);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn ring_fd(&self) -> std::os::fd::RawFd {
+        self.io.ring_fd()
+    }
+
+    pub(super) fn flush(
+        &mut self,
+        buffers: Option<&mut Buffers>,
+        now: Instant,
+        deadline: &mut Option<Instant>,
+    ) -> bool {
+        if let Some(b) = buffers {
+            for cell in b.free.drain(..) {
+                self.io.recycle(cell);
+            }
+        }
+        self.drive(now);
+        self.drive_status.schedule(deadline)
+    }
+
+    fn collect_closing(&mut self, q: &Queue, i: usize, turn: &Turn) {
+        if self.entries[i].offered != 0 {
+            let flow = q.table.lock().slots[i].flow.take();
+            if let Some(mut f) = flow {
+                f.as_mut().borrow_mut().settle_closing(self, turn);
+                q.table.lock().slots[i].flow = Some(f);
+            }
+        }
+    }
+
+    pub(super) fn drain(&mut self, q: &Queue) {
+        if self.failed || std::thread::panicking() {
+            self.io.abandon();
+            return;
+        }
+        let turn = Turn {
+            now: Instant::now(),
+            ns: monotonic_nanos(),
+            packets: 0,
+            bytes: 0,
+        };
+        for i in 0..self.entries.len() {
+            if let Some(h) = self.entries[i].handle {
+                self.io.retire(h);
+                self.collect_closing(q, i, &turn);
+            }
+        }
+        let mut retries = 0;
+        while self
+            .entries
+            .iter()
+            .filter_map(|s| s.handle)
+            .any(|h| self.io.retained(h))
+        {
+            let event = match self.io.wait_event() {
+                Ok(event) => {
+                    retries = 0;
+                    event
+                }
+                Err(e)
+                    if retries < 8
+                        && matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) =>
+                {
+                    retries += 1;
+                    std::thread::yield_now();
+                    continue;
+                }
+                Err(e) => self.fail(e),
+            };
+            let h = match event {
+                RingEvent::Received(h, b, _) => {
+                    self.io.recycle(b);
+                    h
+                }
+                RingEvent::ReceiveError(h, _) | RingEvent::Ready(h) => h,
+            };
+            self.collect_closing(q, h.slot as usize, &turn);
+        }
+    }
+}
+
+impl Drop for Native {
+    fn drop(&mut self) {
+        if let Err(error) = self.epoll.delete(&self.io) {
+            tracing::error!(%error,"failed to remove Direct UDP ring watch");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_cq_backpressure_retries_at_deadline_without_spinning() {
+        let now = Instant::now();
+        let retry = now + Duration::from_millis(1);
+        for errno in [libc::EAGAIN, libc::EBUSY] {
+            let mut status = DriveStatus::Idle;
+            status
+                .run(now, || Err(io::Error::from_raw_os_error(errno)))
+                .unwrap();
+            let mut deadline = None;
+            assert!(!status.schedule(&mut deadline));
+            assert_eq!(deadline, Some(retry));
+            let earlier = retry - Duration::from_micros(1);
+            status
+                .run(earlier, || panic!("retried before deadline"))
+                .unwrap();
+            let mut flow_deadline = Some(earlier);
+            assert!(!status.schedule(&mut flow_deadline));
+            assert_eq!(flow_deadline, Some(earlier));
+            status.run(retry, || Ok(true)).unwrap();
+            let mut deadline = None;
+            assert!(status.schedule(&mut deadline));
+            assert_eq!(deadline, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_issuer_survives_reactor_drop_after_unwind() {
+        let name = "control::udp_endpoint::direct::ring::tests::failed_issuer_survives_reactor_drop_after_unwind";
+        if crate::test_support::run_exact_in_child("HONK_UDP_FAILED_RING_CHILD", name) {
+            return;
+        }
+        let (mut device, sender) = super::super::tests::Device::new(
+            0,
+            "192.0.2.1:41000".parse().unwrap(),
+            "127.0.0.1:9".parse().unwrap(),
+            false,
+        );
+        if !super::super::tests::native_available(&device.scopes[0]) {
+            drop(sender);
+            device.stop().await;
+            return;
+        }
+        let budget = device.scopes[0].budget();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            device.drivers[0]
+                .direct_udp_for_test()
+                .native
+                .as_ref()
+                .unwrap()
+                .0
+                .with(|n| {
+                    n.drive_with(Instant::now(), |_, _| {
+                        Err(io::Error::from_raw_os_error(libc::EBADF))
+                    })
+                });
+        }))
+        .unwrap_err();
+        assert!(
+            panic
+                .downcast_ref::<String>()
+                .unwrap()
+                .contains("active UDP issuer failed")
+        );
+        drop(sender);
+        device.stop().await;
+        assert!(
+            budget.used() > 0,
+            "failed issuer storage was released after catch_unwind"
+        );
+    }
+}

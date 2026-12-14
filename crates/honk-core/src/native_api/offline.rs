@@ -1,6 +1,7 @@
 //! Offline admission consumes captured bytes; it never starts runtime owners.
 
 mod admission;
+use super::AdmissionProfile;
 
 use std::fs::{self, File};
 use std::io::{self, Read as _};
@@ -15,13 +16,12 @@ use honk_config::diagnostic::{
 use honk_config::error::{DetailedConfigError, ErrorCategory};
 use honk_config::parser::{LoadedConfig, SourceLimits, SourceSnapshot};
 
-use crate::configuration::{DependencyReader, DependencySnapshot};
 use crate::control::ControlPlane;
-use crate::dns::forwarder::HostsSourceSet;
-use crate::dns::policy::PolicyId;
-use crate::dns::routing::DnsRouter;
+use crate::dns::hosts::HostsSourceSet;
 use crate::routing::{GeoRequirements, GeoSourceSet, Router};
-use crate::subscription::{StoredBodies, parse_subscription_content_with_diagnostics};
+use crate::state::reader::StoredBodies;
+use crate::subscription::parse_subscription_content_with_diagnostics;
+use crate::{configuration::DependencySnapshot, management::sources::DependencyReader};
 
 /// Upper bound for one standard asset read during offline validation. A
 /// `geoip.dat` is tens of megabytes; this only guards against a runaway file.
@@ -49,6 +49,7 @@ pub(crate) struct CapturedConfig {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_for_coordinator(
+    profile: AdmissionProfile,
     loaded: LoadedConfig,
     dependency_root: Option<&Path>,
     active: &Config,
@@ -59,6 +60,7 @@ pub(crate) fn capture_for_coordinator(
     geo: Option<&GeoSourceSet>,
 ) -> Result<CapturedConfig, DetailedConfigError> {
     let result = capture_inner(
+        profile,
         loaded,
         dependency_root,
         active,
@@ -74,6 +76,7 @@ pub(crate) fn capture_for_coordinator(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_for_coordinator(
+    profile: AdmissionProfile,
     loaded: LoadedConfig,
     dependency_root: Option<&Path>,
     active: &Config,
@@ -85,6 +88,7 @@ pub(crate) fn validate_for_coordinator(
     submitted: &[(PathBuf, Arc<str>)],
 ) -> Result<ValidatedConfig, DetailedConfigError> {
     let result = capture_inner(
+        profile,
         loaded,
         dependency_root,
         active,
@@ -95,7 +99,7 @@ pub(crate) fn validate_for_coordinator(
         deferred,
         submitted,
     )
-    .and_then(CapturedConfig::validate);
+    .and_then(|captured| captured.validate_for(profile));
     finish_attempt(result, diagnostics)
 }
 
@@ -113,6 +117,7 @@ pub(crate) fn validate_with_data_dir(
         .and_then(|source| source.path.parent())
         .map(Path::to_path_buf);
     let result = capture_inner(
+        AdmissionProfile::Daemon,
         loaded,
         entry_dir.as_deref(),
         active,
@@ -123,12 +128,13 @@ pub(crate) fn validate_with_data_dir(
         &[],
         &[],
     )
-    .and_then(CapturedConfig::validate);
+    .and_then(|captured| captured.validate_for(AdmissionProfile::Daemon));
     finish_attempt(result, diagnostics)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn capture_inner(
+    profile: AdmissionProfile,
     loaded: LoadedConfig,
     dependency_root: Option<&Path>,
     active: &Config,
@@ -143,6 +149,7 @@ fn capture_inner(
         mut config,
         sources,
     } = loaded;
+    profile.configure_listener(&mut config);
     let Some(entry) = sources.first() else {
         return Err(error(
             &honk_config::diagnostic::DiagnosticSources::new(None).root(),
@@ -162,11 +169,22 @@ fn capture_inner(
     )
     .map_err(|cause| dependency_error(source, "config", cause))?;
     config.append_diagnostics(source.clone(), diagnostics);
+
     config.validate_detailed().map_err(|mut error| {
-        error.diagnostic.source = validated_subscription(&config, &error)
-            .and_then(|subscription| declaring_source(&sources, subscription))
-            .unwrap_or(source)
-            .clone();
+        let origin = &error.diagnostic.source;
+        if !source.same_table(origin)
+            && origin
+                .sources()
+                .metadata()
+                .get(origin.index())
+                .is_some_and(|meta| meta.path.is_none())
+            && error.diagnostic.line.is_none()
+            && error.diagnostic.span.is_none()
+            && let Some(declared) = validated_subscription(&config, &error)
+                .and_then(|subscription| declaring_source(&sources, subscription))
+        {
+            error.diagnostic.source = declared.clone();
+        }
         error
     })?;
     crate::subscription::validate_subscription_ids(&config.subscriptions).map_err(|_| {
@@ -191,7 +209,7 @@ fn capture_inner(
         {
             let declared = declaring_source(&sources, subscription).unwrap_or(source);
             if deferred.iter().any(|owner| {
-                crate::subscription::same_subscription_source_spec(owner, subscription)
+                crate::subscription::supervisor::same_subscription_source_spec(owner, subscription)
             }) {
                 continue;
             }
@@ -252,15 +270,10 @@ fn capture_inner(
         }
     }
     // Match the runtime's exact choice: same-fetch active nodes win over cached candidates.
-    crate::control::reload::rebase_subscription_nodes(active, &mut config);
-    let config = config
-        .assemble(honk_config::parser::resolve_group_filters)
-        .map_err(|mut error| {
-            error.diagnostic.source = source.clone();
-            error
-        })?;
+    crate::control::reload::transaction::rebase_subscription_nodes(active, &mut config);
+    let config = config.assemble(honk_config::parser::resolve_group_filters)?;
 
-    let dns_requirements = DnsRouter::geo_requirements(&config.dns);
+    let dns_requirements = GeoRequirements::for_dns(&config.dns);
     let requirements = GeoRequirements::for_traffic(&config.routing.rules).union(&dns_requirements);
     let data_dir = capture.data_dir.clone();
     let geo = match geo_override {
@@ -405,11 +418,19 @@ fn declaring_source<'a>(
     sources: &'a [SourceSnapshot],
     subscription: &honk_config::subscription::Subscription,
 ) -> Option<&'a SourceRef> {
-    let index = subscription.source.as_ref()?.0.index();
+    let declared = &subscription.source.as_ref()?.0;
+    if let Some(snapshot) = sources
+        .iter()
+        .find(|snapshot| snapshot.source.same_source(declared))
+    {
+        return Some(&snapshot.source);
+    }
+    let metadata = declared.sources().metadata();
+    let path = metadata.get(declared.index())?.path.as_ref()?;
     sources
         .iter()
+        .find(|snapshot| &snapshot.path == path)
         .map(|snapshot| &snapshot.source)
-        .find(|source| source.index() == index)
 }
 
 fn error(
@@ -518,16 +539,15 @@ impl Capture {
             .hosts
             .iter()
             .map(String::as_str)
-            .chain(active.nodes.iter().filter_map(|node| {
-                if !node.uses_tls() {
-                    return None;
-                }
-                let tls = node.tls()?;
-                if tls.ech_config.is_some() {
-                    return None;
-                }
-                tls.ech_config_path.as_deref()
-            }))
+            .chain(
+                active
+                    .nodes
+                    .iter()
+                    .filter(|node| node.uses_tls())
+                    .filter_map(|node| node.tls())
+                    .filter(|tls| tls.ech_config.is_none())
+                    .filter_map(|tls| tls.ech_config_path.as_deref()),
+            )
             .chain(std::iter::once(honk_config::dns::SYSTEM_HOSTS_PATH))
             .filter_map(|path| {
                 fs::canonicalize(honk_config::paths::resolve_dependency_path_from(
@@ -668,9 +688,6 @@ impl Capture {
         Ok(bytes)
     }
 }
-
-#[cfg(test)]
-mod ech_tests;
 
 #[cfg(test)]
 mod tests;

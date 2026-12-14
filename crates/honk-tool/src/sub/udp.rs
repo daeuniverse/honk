@@ -1,3 +1,4 @@
+use honk_outbound::proxy::PacketOutbound as _;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -127,14 +128,14 @@ pub(super) async fn probe_udp_dns(
     if !honk_outbound::descriptor::udp_target_allowed(node, target.port()) {
         return None;
     }
-    let packet = entry.packet.as_ref()?;
+    let packet = entry.has_packet().then_some(entry)?;
     let result = tokio::time::timeout(timeout, async {
         let dns_server = resolve_udp_check_target(target, resolver).await?;
         let transport = packet
             .dial_udp_transport(node, dns_server, None, timeout)
             .await
             .map_err(|_| ProbeFailureKind::Exchange)?;
-        honk_core::dns::forwarder::udp_dns_probe(&*transport)
+        honk_core::dns::probe::udp_dns_probe(transport.as_ref())
             .await
             .map(|sample| sample.latency)
             .map_err(|_| ProbeFailureKind::Exchange)
@@ -166,7 +167,7 @@ pub(super) async fn probe_udp_quic(
     if !honk_outbound::descriptor::udp_target_allowed(node, url_port) {
         return None;
     }
-    let packet = entry.packet.as_ref()?;
+    let packet = entry.has_packet().then_some(entry)?;
     let addr = match tokio::net::lookup_host((url_host, url_port)).await {
         Ok(mut addrs) => addrs.find(SocketAddr::is_ipv4)?,
         Err(_) => return Some(Err(ProbeFailureKind::Resolve)),
@@ -177,6 +178,8 @@ pub(super) async fn probe_udp_quic(
     };
 
     let probe_node = Node {
+        host: url_host.to_owned(),
+        port: url_port,
         outbound: honk_config::node::OutboundConfig::Hysteria2(
             honk_config::node::Hysteria2Config {
                 quic: honk_config::node::QuicOptions {
@@ -207,8 +210,7 @@ pub(super) async fn probe_udp_quic(
         honk_outbound::quic::quic_handshake_probe(
             transport,
             addr,
-            url_host,
-            &config,
+            config,
             timeout,
             honk_outbound::alive::ProbeCancellation::default(),
         )

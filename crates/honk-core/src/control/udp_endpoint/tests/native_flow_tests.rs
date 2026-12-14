@@ -1,5 +1,221 @@
 use super::*;
-use crate::control::tests::support::NativeFlowApi;
+struct NativeFlowApi {
+    flows: Arc<crate::observe::flows::FlowStore>,
+    addr: SocketAddr,
+    client: reqwest::Client,
+    server: crate::native_api::NativeServer,
+}
+
+impl NativeFlowApi {
+    async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut config = honk_config::Config::default();
+        config.global.nfqueue_enable = false;
+        config.global.store_subscribe = false;
+        config.experimental.native_api.enabled = true;
+        config.experimental.native_api.listen = addr.to_string();
+        config.experimental.native_api.secret = "native-flow-test".into();
+        config.ensure_builtin_nodes();
+        let mut control = crate::control::tests::support::control_plane(config);
+        let state = Arc::new(
+            crate::native_api::NativeState::new(
+                &mut control,
+                addr,
+                std::time::SystemTime::now(),
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap(),
+        );
+        let native = Arc::clone(&state.observation);
+        native.attach_for_test();
+        let flows = Arc::clone(&native.core.flows);
+        Self {
+            flows,
+            addr,
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap(),
+            server: crate::native_api::NativeServer::start(listener, state),
+        }
+    }
+
+    async fn detail(&self, id: &str) -> serde_json::Value {
+        self.client
+            .get(format!("http://{}/api/v1/flows/{id}", self.addr))
+            .bearer_auth("native-flow-test")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn shutdown(self) {
+        self.server.shutdown().await;
+    }
+}
+use honk_netstack::MemoryBudget;
+use honk_outbound::alive::HealthSignal::TrafficFailure;
+
+#[tokio::test]
+async fn unfunded_terminal_preserves_udp_payload_and_marks_only_its_flow() {
+    let budget = MemoryBudget::new(4 << 20);
+    let pool = Arc::new(
+        UdpEndpointPool::with_packet_reply_factory(
+            1,
+            Arc::new(SystemUdpReplySocketFactory),
+            budget.clone(),
+        )
+        .unwrap(),
+    );
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dst = peer.local_addr().unwrap();
+    let client = make_addr("127.0.0.1", 41000);
+    let api = NativeFlowApi::new().await;
+    let EndpointReservation::Initializing(mut lease) = pool.reserve_or_enqueue(
+        ScopeId::HOST,
+        client,
+        dst,
+        b"forwarded",
+        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        &StatsManager::new(),
+    ) else {
+        panic!("data admission")
+    };
+    let flow = Arc::new(
+        api.flows
+            .begin(crate::observe::vocab::Network::Udp, client, dst)
+            .unwrap(),
+    );
+    let hold = budget
+        .reserve(budget.limit() - budget.used() - (observation::NativeUdpTerminal::BYTES - 1))
+        .unwrap();
+    assert!(lease.set_native_flow(Some(flow.clone())).is_none());
+    drop(hold);
+    assert!(
+        lease.set_native_flow(Some(flow.clone())).is_none(),
+        "a refused initializer cannot re-mint its observation"
+    );
+    let endpoint = Arc::new(UdpEndpoint::new(
+        transport(test_reply_socket().await, dst),
+        dst,
+        TEST_NODE_ID,
+    ));
+    assert!(lease.commit_ready(endpoint.clone()));
+    let first = lease.take_first().unwrap();
+    endpoint.send_packet(first.payload(), false).await.unwrap();
+    let mut bytes = [0; 32];
+    let (len, _) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes[..len], b"forwarded");
+    let detail = api.flows.test_detail(flow.id());
+    assert_eq!(detail["state"], "unknown");
+    assert_eq!(detail["trace_status"], "partial");
+    assert!(
+        detail["trace"]["missing"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("buffer_overflow"))
+    );
+    drop((first, lease, endpoint, pool));
+    assert_eq!(budget.used(), 0);
+    api.shutdown().await;
+}
+
+#[tokio::test]
+async fn native_udp_observation_charge_follows_the_last_endpoint_owner() {
+    let budget = MemoryBudget::new(4 << 20);
+    let pool = Arc::new(
+        UdpEndpointPool::with_packet_reply_factory(
+            1,
+            Arc::new(SystemUdpReplySocketFactory),
+            Arc::clone(&budget),
+        )
+        .unwrap(),
+    );
+    let baseline = budget.used();
+    let api = NativeFlowApi::new().await;
+    let client = make_addr("127.0.0.1", 40000);
+    let dst = make_addr("127.0.0.1", 15353);
+    let EndpointReservation::Initializing(mut lease) = pool.reserve_or_enqueue(
+        ScopeId::HOST,
+        client,
+        dst,
+        b"first",
+        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        &StatsManager::new(),
+    ) else {
+        panic!("expected an initializing UDP endpoint")
+    };
+    let flow = Arc::new(
+        api.flows
+            .begin(crate::observe::vocab::Network::Udp, client, dst)
+            .unwrap(),
+    );
+    let id = flow.id().to_owned();
+    let observer = flow.observer(7, None, "dial_target").unwrap();
+    let bytes = observation::NativeUdpTerminal::BYTES;
+    let before = budget.used();
+    let hold = budget.reserve(budget.limit() - before - bytes).unwrap();
+    let terminal = lease.set_native_flow(Some(Arc::clone(&flow))).unwrap();
+    assert_eq!(budget.used(), budget.limit());
+    let mut initializer = terminal.initializer();
+    let mut endpoint =
+        UdpEndpoint::new(transport(test_reply_socket().await, dst), dst, TEST_NODE_ID);
+
+    endpoint.native = EndpointObservation::new(Some(Arc::clone(&terminal)), Some(observer));
+    assert!(endpoint.native.flow().is_some());
+    assert!(Arc::ptr_eq(endpoint.native.terminal().unwrap(), &terminal));
+    assert!(endpoint.native.observer().is_some());
+    assert!(!endpoint.native.received_reply());
+    endpoint.native.reply_received();
+    assert!(endpoint.native.received_reply());
+    assert_eq!(budget.used(), budget.limit());
+    drop(hold);
+
+    let endpoint = Arc::new(endpoint);
+    let last_owner = Arc::clone(&endpoint);
+    assert!(lease.commit_ready(Arc::clone(&endpoint)));
+    drop(lease);
+    pool.advance_initialization_epoch(true);
+    endpoint.native.finish(UdpTerminal::TransportError);
+    pool.remove(ScopeId::HOST, client, dst);
+    assert!(pool.is_empty());
+    assert_eq!(budget.used(), baseline + bytes);
+
+    assert!(api.flows.test_detail(&id)["ended_at"].is_null());
+    initializer.complete();
+    drop(initializer);
+    assert!(api.flows.test_detail(&id)["ended_at"].is_string());
+    terminal.cleaned(true);
+    terminal.outcome(UdpTerminal::DriverCancelled);
+    let detail = api.flows.test_detail(&id);
+    let outcomes: Vec<_> = detail["trace"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| step["data"]["milestone"] == "terminal")
+        .collect();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0]["data"]["reason"], "shutdown");
+    drop(terminal);
+
+    drop(endpoint);
+    drop(pool);
+    assert_eq!(budget.used(), bytes);
+    drop(last_owner);
+    assert_eq!(budget.used(), 0);
+    api.shutdown().await;
+}
 
 #[tokio::test]
 async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
@@ -28,7 +244,14 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
         );
         let id = flow.id().to_owned();
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let mut lease = match pool.reserve_or_enqueue(client, dst, b"first", permit, &stats) {
+        let mut lease = match pool.reserve_or_enqueue(
+            honk_datapath::ScopeId::HOST,
+            client,
+            dst,
+            b"first",
+            permit,
+            &stats,
+        ) {
             EndpointReservation::Initializing(lease) => lease,
             _ => panic!("retired tuple must allow a new initializer"),
         };
@@ -38,7 +261,7 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
         let transport = Arc::new(ScriptedPacketTransport::with_receive_actions(
             dst,
             [if reason == "transport_error" {
-                DriverSendAction::Error
+                DriverSendAction::CarrierLost
             } else {
                 DriverSendAction::Ok
             }],
@@ -52,7 +275,9 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
             },
         ));
         let mut endpoint = UdpEndpoint::new(transport, dst, TEST_NODE_ID);
-        endpoint.native.set_flow(Some(flow), &pool, None);
+        let terminal = lease.set_native_flow(Some(flow)).unwrap();
+        terminal.initializer().complete();
+        endpoint.native = EndpointObservation::new(Some(terminal), None);
         let endpoint = Arc::new(endpoint);
         let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
         let death_called = Arc::new(AtomicBool::new(false));
@@ -64,22 +289,23 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
                 callback_pool.remove_by_node(node);
             })));
             for _ in 0..49 {
-                alive.report_unavailable_traffic(
+                alive.apply_signal(TrafficFailure(
                     TEST_NODE_ID,
                     honk_outbound::alive::ProbeDomain::DataUdp,
                     honk_outbound::alive::IpVersion::V4,
-                );
+                ));
             }
         }
         let queue = lease.take_queue_receiver().unwrap();
         let mut driver = pool.spawn_driver(
+            honk_datapath::ScopeId::HOST,
             client,
             dst,
             lease.generation(),
             lease.decision_token(),
             Arc::clone(&endpoint),
             queue,
-            test_reply_socket().await,
+            ReplySocket::loopback(ScopeId::HOST).await,
             alive,
             Arc::clone(&stats),
             stats.outbound_tracker("test-node", crate::stats::OutboundKind::Node),
@@ -125,7 +351,7 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
                 recv_and_ack(&pool, &mut removed_rx).await.unwrap();
             }
             "intentional_retirement" => {
-                pool.remove(client, dst);
+                pool.remove(honk_datapath::ScopeId::HOST, client, dst);
                 recv_and_ack(&pool, &mut removed_rx).await.unwrap();
             }
             "shutdown" => {
@@ -175,6 +401,62 @@ async fn native_udp_terminal_evidence_survives_retirement_and_tuple_reuse() {
             usize::from(reply)
         );
     }
+    api.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn auxiliary_pause_before_udp_ready_commit_preserves_retirement_reason() {
+    let api = NativeFlowApi::new().await;
+    let budget = honk_netstack::MemoryBudget::new(4 << 20);
+    let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &budget).unwrap();
+    let mut driver = owner.hand_off();
+    driver.resume_auxiliary(1500, || true).unwrap();
+    let pool = Arc::new(UdpEndpointPool::with_capacity_limit(1));
+    let client = make_addr("192.0.2.1", 40000);
+    let dst = make_addr("198.51.100.1", 443);
+    let source = scope.hold_udp_source(client).unwrap();
+    let EndpointReservation::Initializing(mut lease) = pool.reserve_payload_or_enqueue_at(
+        scope.scope(),
+        client,
+        dst,
+        DatagramPayload::Borrowed(b"first"),
+        None,
+        UdpFlowOwner::packet(),
+        pool.initialization_epoch(),
+        Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        queue_now(),
+        &StatsManager::new(),
+        Some(source.clone()),
+    ) else {
+        panic!("expected an initializing auxiliary tuple")
+    };
+    let flow = Arc::new(
+        api.flows
+            .begin(crate::observe::vocab::Network::Udp, client, dst)
+            .unwrap(),
+    );
+    let id = flow.id().to_owned();
+    let terminal = lease.set_native_flow(Some(flow)).unwrap();
+    let initializer = terminal.initializer();
+    let mut endpoint =
+        UdpEndpoint::new(transport(test_reply_socket().await, dst), dst, TEST_NODE_ID);
+    endpoint.bind_packet_source(Some(source)).unwrap();
+    driver.begin_auxiliary_pause().unwrap();
+    assert!(lease.still_initializing());
+    assert!(!lease.commit_ready(Arc::new(endpoint)));
+    terminal.outcome(UdpTerminal::InitializerCancelled);
+    drop(initializer);
+    drop(lease);
+    let detail = api.detail(&id).await;
+    assert_eq!(detail["state"], "closed");
+    let steps = detail["trace"]["steps"].as_array().unwrap();
+    assert!(
+        steps
+            .iter()
+            .any(|step| step["data"]["milestone"] == "terminal"
+                && step["data"]["reason"] == "intentional_retirement")
+    );
     api.shutdown().await;
 }
 
@@ -235,13 +517,11 @@ async fn assert_native_udp_builtin_plan(selector_block: bool) {
     let router =
         crate::routing::Router::new(&config.routing.rules, &config.routing.default_outbound)
             .unwrap();
-    let resolver = crate::dns::DnsResolver::new(&config.dns).unwrap();
-    let mut control = crate::control::ControlPlane::new(
+    let mut control = crate::control::ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         router,
         Arc::new(honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap()),
-        resolver,
         test_dns_forwarder(),
     )
     .unwrap();
@@ -273,6 +553,7 @@ async fn assert_native_udp_builtin_plan(selector_block: bool) {
     );
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
     let lease = match handle.udp_pool.reserve_or_enqueue(
+        honk_datapath::ScopeId::HOST,
         client_addr,
         destination,
         &packet,
@@ -294,7 +575,10 @@ async fn assert_native_udp_builtin_plan(selector_block: bool) {
                 .unwrap()
                 .unwrap();
         assert_eq!(&received[..length], packet.as_slice());
-        let endpoint = handle.udp_pool.get(client_addr, destination).unwrap();
+        let endpoint = handle
+            .udp_pool
+            .get(honk_datapath::ScopeId::HOST, client_addr, destination)
+            .unwrap();
         assert_eq!(
             endpoint.byte_counters().0.load(Ordering::Relaxed),
             packet.len() as u64
@@ -464,26 +748,35 @@ async fn native_udp_received_reply_survives_client_send_failure_until_cleanup() 
         );
         let id = flow.id().to_owned();
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let mut lease =
-            match pool.reserve_or_enqueue(client, destination, b"request", permit, &stats) {
-                EndpointReservation::Initializing(lease) => lease,
-                _ => panic!("new loopback flow must be admitted"),
-            };
+        let mut lease = match pool.reserve_or_enqueue(
+            honk_datapath::ScopeId::HOST,
+            client,
+            destination,
+            b"request",
+            permit,
+            &stats,
+        ) {
+            EndpointReservation::Initializing(lease) => lease,
+            _ => panic!("new loopback flow must be admitted"),
+        };
         let (removed_tx, mut removed_rx) = mpsc::channel(1);
         pool.set_remove_sink(removed_tx);
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let mut endpoint =
             UdpEndpoint::new(transport(socket, destination), destination, TEST_NODE_ID);
-        endpoint.native.set_flow(Some(flow), &pool, None);
+        let terminal = lease.set_native_flow(Some(flow)).unwrap();
+        terminal.initializer().complete();
+        endpoint.native = EndpointObservation::new(Some(terminal), None);
         let endpoint = Arc::new(endpoint);
         let mut driver = pool.spawn_driver(
+            honk_datapath::ScopeId::HOST,
             client,
             destination,
             lease.generation(),
             lease.decision_token(),
             Arc::clone(&endpoint),
             lease.take_queue_receiver().unwrap(),
-            test_reply_socket().await,
+            ReplySocket::loopback(ScopeId::HOST).await,
             Arc::new(honk_outbound::alive::AliveDialerSet::new()),
             Arc::clone(&stats),
             stats.outbound_tracker("loopback", crate::stats::OutboundKind::Node),
@@ -548,10 +841,12 @@ async fn native_udp_received_reply_survives_client_send_failure_until_cleanup() 
         );
         if !cleanup_succeeded {
             assert!(pool.complete_removal(
+                removal.scope,
                 removal.client,
                 removal.dst,
                 removal.owner,
-                removal.generation
+                removal.generation,
+                removal.packet_lineage,
             ));
         }
         assert!(pool.shutdown().await.joined);
@@ -562,7 +857,7 @@ async fn native_udp_received_reply_survives_client_send_failure_until_cleanup() 
 #[tokio::test]
 async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
     use crate::control::tests::support::{UdpTestReplySocketFactory, control_plane};
-    use crate::ebpf::{EbpfBackend, mock::MockEbpfBackend};
+    use crate::ebpf::{EbpfBackend, PolicyBackend, mock::MockEbpfBackend};
     use honk_ebpf_common::*;
     for recreated in [false, true] {
         let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -589,7 +884,7 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
         .unwrap();
         plan.enable_trace(true);
         let mut plane = control_plane(config.clone());
-        plane.diagnostics.write().generation = 17;
+        plane.published.update_for_test(|g| g.generation = 17);
         plane.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
             2,
             Arc::new(UdpTestReplySocketFactory),
@@ -608,6 +903,7 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
             .unwrap(),
         );
         let server = crate::native_api::NativeServer::start(api_listener, state);
+        let pause = plane.pause_routing_for_test();
         let ingress = crate::control::udp_ingress::UdpLoopState::new(&plane, true);
         let tuples = crate::control::connection::build_tuples_key(
             destination.ip(),
@@ -620,7 +916,7 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
         backend.publish_routing_plan(&plan, &[]).unwrap();
         backend.bind_kernel_trace_dictionary(
             crate::observe::flows::kernel::KernelTraceDictionary::prepare(
-                &native.core.instance_id,
+                native.core.instance_id(),
                 17,
                 &router,
                 &config,
@@ -666,13 +962,14 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
                         ..reference
                     },
                 )
-                .unwrap_err(),
+                .unwrap_err()
+                .as_str(),
             "kernel_trace_action_mismatch"
         );
         let captured = backend.capture_kernel_route(&tuples, reference).unwrap();
         assert_eq!(captured.gap, None);
         assert_eq!(captured.rules[0].result, "matched");
-        let config_guard = plane.config.write().await;
+        let config_guard = pause.write().await;
         ingress
             .dispatch_datagram_at(
                 b"queued-original",
@@ -709,6 +1006,7 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
                 trace_id: current_id,
                 routing_generation: descriptor.generation,
                 result: RoutingResult {
+                    mac: [2; 6],
                     dscp: if recreated { 46 } else { 8 },
                     ..Default::default()
                 },
@@ -729,30 +1027,32 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
             io::ErrorKind::WouldBlock
         );
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let page: serde_json::Value = http
-            .get(format!("http://{api_addr}/api/v1/flows"))
-            .bearer_auth("udp-lineage-test")
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let get = async |resource: &str| {
+            http.get(format!("http://{api_addr}/api/v1/{resource}"))
+                .bearer_auth("udp-lineage-test")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        let entries = get("connections?detail=full").await;
+        assert_eq!(entries["total_udp"], 1);
+        let mac = (!recreated).then_some("02:02:02:02:02:02");
+        assert_eq!(
+            entries["udp"][0].get("src_mac"),
+            Some(&serde_json::json!(mac))
+        );
+        let filtered = get("connections?mac=020202020202").await;
+        assert_eq!(filtered["total_udp"], usize::from(!recreated));
+        let page = get("flows").await;
         assert_eq!(page["flows"].as_array().unwrap().len(), 1);
         let id = page["flows"][0]["id"].as_str().unwrap();
-        let detail: serde_json::Value = http
-            .get(format!("http://{api_addr}/api/v1/flows/{id}"))
-            .bearer_auth("udp-lineage-test")
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let detail = get(&format!("flows/{id}")).await;
+        assert_eq!(detail["input"]["src_mac"], serde_json::json!(mac));
         let steps = detail["trace"]["steps"].as_array().unwrap();
         let kernel_routes: Vec<_> = steps
             .iter()
@@ -774,186 +1074,10 @@ async fn native_udp_queued_packet_cannot_borrow_recreated_token_zero_witness() {
             assert_eq!(kernel_routes[0]["data"]["rules"][0]["result"], "matched");
             assert_eq!(
                 kernel_routes[0]["data"]["evaluation_id"],
-                format!("{}:kernel:{first_id}", native.core.instance_id)
+                format!("{}:kernel:{first_id}", native.core.instance_id())
             );
         }
         assert!(plane.udp_pool.shutdown().await.joined);
-        server.shutdown().await;
-    }
-}
-
-#[tokio::test]
-async fn native_udp_handoff_mac_propagates_without_recording_and_bulk_closes() {
-    use crate::control::tests::support::{UdpTestReplySocketFactory, control_plane};
-    use crate::ebpf::{EbpfBackend, mock::MockEbpfBackend};
-    use honk_ebpf_common::*;
-
-    for handoff_mac in [
-        Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
-        Some([0; 6]),
-        None,
-    ] {
-        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api_addr = api_listener.local_addr().unwrap();
-        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let destination = upstream.local_addr().unwrap();
-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let client_addr = client.local_addr().unwrap();
-
-        let mut config = honk_config::Config::default();
-        config.global.nfqueue_enable = false;
-        config.global.store_subscribe = false;
-        config.global.dial_mode = "ip".into();
-        config.routing.default_outbound = "direct".into();
-        config.experimental.native_api.enabled = true;
-        config.experimental.native_api.record_flows = false;
-        config.experimental.native_api.allow_anonymous_loopback = true;
-        config.experimental.native_api.listen = api_addr.to_string();
-        config.ensure_builtin_nodes();
-
-        let mut plane = control_plane(config);
-        plane.udp_pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
-            2,
-            Arc::new(UdpTestReplySocketFactory),
-        ));
-        let state = crate::native_api::NativeState::new(
-            &mut plane,
-            api_addr,
-            std::time::SystemTime::now(),
-            Instant::now(),
-        )
-        .await
-        .unwrap();
-        let server = crate::native_api::NativeServer::start(api_listener, Arc::new(state));
-        let (fatal_tx, mut removal_errors) = mpsc::unbounded_channel();
-        let removals = crate::control::spawn_retirement_worker(
-            Arc::clone(&plane.udp_pool),
-            Arc::clone(&plane.ebpf),
-            Arc::clone(&plane.connection_tracker),
-            fatal_tx,
-            Arc::clone(&plane.tcp_flow_pins),
-            Arc::clone(&plane.retirement),
-        );
-
-        let tuples = crate::control::connection::build_tuples_key(
-            destination.ip(),
-            destination.port(),
-            client_addr.ip(),
-            client_addr.port(),
-            17,
-        );
-        let mut backend = MockEbpfBackend::new();
-        backend
-            .udp_conn_state_store(
-                &tuples,
-                &ConnState {
-                    state: UdpDecisionState::Proxy as u8,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        if let Some(mac) = handoff_mac {
-            let key = *backend.udp_conn_states.keys().next().unwrap();
-            backend.routing_handoffs.lock().insert(
-                key,
-                RoutingHandoffEntry {
-                    result: RoutingResult {
-                        mac,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            );
-        }
-        *plane.ebpf.write().await = Box::new(backend);
-
-        let ingress = crate::control::udp_ingress::UdpLoopState::new(&plane, true);
-        ingress
-            .dispatch_datagram_at(
-                b"udp-mac",
-                client_addr,
-                &crate::control::sockets::UdpRecvMeta {
-                    original_dst_cmsg: Some(destination),
-                    packet_dst_ip: Some(destination.ip()),
-                    packet_ifindex: Some(1),
-                    packet_mark: Some(TPROXY_MARK),
-                    packet_priority: None,
-                    local_addr: make_addr("0.0.0.0", 15000),
-                },
-                crate::control::udp_endpoint::queue_now(),
-            )
-            .await;
-
-        let mut received = [0; 32];
-        let (length, _) =
-            tokio::time::timeout(Duration::from_secs(2), upstream.recv_from(&mut received))
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(&received[..length], b"udp-mac");
-
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let base = format!("http://{api_addr}/api/v1/connections");
-        let expected = handoff_mac
-            .filter(|mac| *mac != [0; 6])
-            .map(|_| serde_json::json!("aa:bb:cc:dd:ee:ff"))
-            .unwrap_or(serde_json::Value::Null);
-        let full: serde_json::Value = http
-            .get(format!("{base}?detail=full"))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(full["total_udp"], 1);
-        assert_eq!(full["udp"][0]["src_mac"], expected);
-
-        if expected.is_string() {
-            let filtered: serde_json::Value = http
-                .get(format!("{base}?mac=AA-BB-CC-DD-EE-FF"))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            assert_eq!(filtered["total_udp"], 1);
-            assert_eq!(filtered["udp"][0]["src_mac"], "aa:bb:cc:dd:ee:ff");
-            let closed: serde_json::Value = http
-                .delete(format!("{base}?mac=aabb.ccdd.eeff"))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            assert_eq!(closed, serde_json::json!({"closed": 1, "skipped": 0}));
-            assert!(plane.connection_tracker.snapshot().is_empty());
-        } else {
-            let zero: serde_json::Value = http
-                .get(format!("{base}?mac=00:00:00:00:00:00"))
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            assert_eq!(zero["total_udp"], 0);
-        }
-
-        assert!(plane.udp_pool.shutdown().await.joined);
-        plane.retirement.sink.lock().take();
-        removals.await.unwrap();
-        assert!(removal_errors.try_recv().is_err());
         server.shutdown().await;
     }
 }

@@ -747,7 +747,7 @@ impl ProxyStream {
     /// Vision TLS/REALITY stream owned by nothing else.
     pub fn into_vision_splice(self) -> Result<VisionSplice, Self> {
         // Vtable dispatch required — see `into_tcp_stream`.
-        if !Self::is_vision_splice_stream((*self.stream).as_any()) {
+        if self._owner.is_some() || !Self::is_vision_splice_stream((*self.stream).as_any()) {
             return Err(self);
         }
         let stream = self

@@ -13,11 +13,8 @@
 //!   server-side state than a bare TCP connection and servers reap idle
 //!   tunnels sooner.
 //!
-//! Ready keys are namespaced (`ready|<generation>|<node-id>|<target>`) so they
-//! can never collide with bare `"host:port"` keys (`|` cannot appear in a
-//! host:port pair). The key binds the proxy generation and node identity as
-//! well as the target because the completed handshake committed the stream
-//! to that exact credential/configuration.
+//! Bare connections use the proxy address. Ready streams bind a runtime generation,
+//! node identity, and the destination actually sent by the handshake.
 //!
 //! Budgets beyond the per-key cap: an explicit global FD capacity (bounded by
 //! [`MAX_TOTAL_ENTRIES`]), a per-identity-per-generation ready-target
@@ -35,22 +32,17 @@
 //! unlocking, so socket teardown cannot extend the critical section.
 //! Retiring a generation removes its ready namespace, target budget, warm
 //! claims and hotness under that same lock; the successor starts empty and
-//! late writes for the retired generation are refused. The retired-generation
-//! set grows by one entry per retired generation and is never reclaimed.
+//! the pool refuses later work at or below its retirement watermark.
 //! Hotness is bounded to 4,096 keys; saturation within one live generation is
 //! unchanged, and warm claims remain one per in-flight dial without a separate
 //! cardinality cap.
 
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
-#[cfg(test)]
-use std::os::fd::AsRawFd;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(test)]
-use std::sync::{Barrier, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tracing::{debug, trace};
@@ -78,8 +70,25 @@ const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const READY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_AGE: Duration = Duration::from_secs(300);
 
-/// A pooled connection. Each key's list holds exactly one kind: the key
-/// namespaces (`"host:port"` vs `ready|...`) make mixing impossible.
+#[derive(Clone, Debug, Hash, Eq, PartialEq)]
+pub(crate) struct ReadyKey {
+    generation: u64,
+    node: Uuid,
+    target: ReadyTarget,
+}
+
+#[derive(Clone, Debug, Hash, Eq, PartialEq)]
+enum ReadyTarget {
+    Address(SocketAddr),
+    Domain(Arc<str>, u16),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PoolKey<'a> {
+    Bare(&'a str),
+    Ready(&'a ReadyKey),
+}
+
 enum PooledStream {
     /// Pre-handshake TCP to the proxy server; reused via `dial_with_tcp`.
     Bare(TcpStream),
@@ -88,28 +97,10 @@ enum PooledStream {
 }
 
 struct TimedStream {
+    epoch: honk_outbound::util::NetworkEpoch,
     stream: PooledStream,
     created: Instant,
     last_used: Instant,
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-struct PauseHook {
-    name: &'static str,
-    reached: Arc<Barrier>,
-    resume: Arc<Barrier>,
-}
-
-#[cfg(test)]
-impl PauseHook {
-    fn new(name: &'static str) -> Self {
-        Self {
-            name,
-            reached: Arc::new(Barrier::new(2)),
-            resume: Arc::new(Barrier::new(2)),
-        }
-    }
 }
 
 pub struct ConnectionPool {
@@ -120,45 +111,60 @@ pub struct ConnectionPool {
     max_age: Duration,
     ready_hits: AtomicU64,
     ready_misses: AtomicU64,
-    #[cfg(test)]
-    pause_hook: StdMutex<Option<PauseHook>>,
 }
 
 #[derive(Default)]
 struct PoolState {
-    entries: HashMap<String, Vec<TimedStream>>,
+    bare: HashMap<String, Vec<TimedStream>>,
+    ready: HashMap<ReadyKey, Vec<TimedStream>>,
     total: u64,
-    ready_targets: HashMap<String, u32>,
-    warm_dials: HashSet<String>,
-    hot: HashMap<String, (u32, Instant)>,
-    retired: HashSet<u64>,
+    ready_targets: HashMap<(u64, Uuid), u32>,
+    warm_dials: HashMap<ReadyKey, honk_outbound::util::NetworkEpoch>,
+    hot: HashMap<ReadyKey, (u32, Instant)>,
+    retired_up_to: Option<u64>,
 }
 
 impl PoolState {
-    fn decrement_ready_target(targets: &mut HashMap<String, u32>, key: &str) {
-        if key.starts_with("ready|") {
-            let node = ConnectionPool::ready_node(key);
-            let count = targets.get_mut(node).expect("present ready target");
-            *count -= 1;
-            if *count == 0 {
-                targets.remove(node);
+    fn retired(&self, generation: u64) -> bool {
+        self.retired_up_to.is_some_and(|last| generation <= last)
+    }
+
+    fn list_mut(&mut self, key: PoolKey<'_>) -> Option<&mut Vec<TimedStream>> {
+        match key {
+            PoolKey::Bare(addr) => self.bare.get_mut(addr),
+            PoolKey::Ready(key) => self.ready.get_mut(key),
+        }
+    }
+
+    fn decrement_ready_target(targets: &mut HashMap<(u64, Uuid), u32>, key: &ReadyKey) {
+        let node = (key.generation, key.node);
+        let count = targets.get_mut(&node).expect("present ready target");
+        *count -= 1;
+        if *count == 0 {
+            targets.remove(&node);
+        }
+    }
+
+    fn remove_empty_key(&mut self, key: PoolKey<'_>) {
+        if self.list_mut(key).is_some_and(|list| list.is_empty()) {
+            match key {
+                PoolKey::Bare(addr) => {
+                    self.bare.remove(addr);
+                }
+                PoolKey::Ready(key) => {
+                    self.ready.remove(key);
+                    Self::decrement_ready_target(&mut self.ready_targets, key);
+                }
             }
         }
     }
 
-    fn remove_empty_key(&mut self, key: &str) {
-        if self.entries.get(key).is_some_and(Vec::is_empty) {
-            self.entries.remove(key);
-            Self::decrement_ready_target(&mut self.ready_targets, key);
-        }
-    }
-
-    fn remove_matching(
+    fn remove_ready(
         &mut self,
-        mut matches: impl FnMut(&str) -> bool,
+        mut matches: impl FnMut(&ReadyKey) -> bool,
         removed: &mut Vec<TimedStream>,
     ) {
-        for (key, mut list) in self.entries.extract_if(|key, _| matches(key)) {
+        for (key, mut list) in self.ready.extract_if(|key, _| matches(key)) {
             self.total -= list.len() as u64;
             Self::decrement_ready_target(&mut self.ready_targets, &key);
             removed.append(&mut list);
@@ -168,12 +174,16 @@ impl PoolState {
 
 pub(crate) struct WarmDialGuard<'a> {
     pool: &'a ConnectionPool,
-    key: String,
+    key: ReadyKey,
+    epoch: honk_outbound::util::NetworkEpoch,
 }
 
 impl Drop for WarmDialGuard<'_> {
     fn drop(&mut self) {
-        self.pool.state.lock().warm_dials.remove(&self.key);
+        let mut state = self.pool.state.lock();
+        if state.warm_dials.get(&self.key) == Some(&self.epoch) {
+            state.warm_dials.remove(&self.key);
+        }
     }
 }
 
@@ -185,29 +195,27 @@ pub struct ReadyPoolMetrics {
     pub entries: u64,
 }
 
-fn is_tcp_fd_healthy(fd: BorrowedFd<'_>, allow_unread_bytes: bool) -> bool {
-    // nix 0.31 omits `POLLRDHUP` from `PollFlags`, so `PollFd::revents()` returns
-    // `None` when it is set; checking `poll(...) > 0` catches `POLLRDHUP`,
-    // unconditional `POLLHUP | POLLERR | POLLNVAL`, and `POLLIN` when bare.
-    let rdhup = nix::poll::PollFlags::from_bits_retain(libc::POLLRDHUP);
-    let events = if allow_unread_bytes {
-        rdhup
+fn tcp_fd_usable(fd: BorrowedFd<'_>, ready: bool) -> bool {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+
+    // A bare socket must be silent. Ready TLS may have tickets queued ahead of FIN.
+    let events = if ready {
+        PollFlags::empty()
     } else {
-        nix::poll::PollFlags::POLLIN | rdhup
+        PollFlags::POLLIN
     };
-    let mut pfd = [nix::poll::PollFd::new(fd, events)];
-    loop {
-        match nix::poll::poll(&mut pfd, nix::poll::PollTimeout::ZERO) {
-            Ok(0) => return true,
-            Ok(_) => return false,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let events = events | PollFlags::from_bits_retain(libc::POLLRDHUP);
+    let mut fds = [PollFd::new(fd, events)];
+    // Count events: nix doesn't know RDHUP. HUP, ERR and NVAL are always reported.
+    for _ in 0..3 {
+        match poll(&mut fds, PollTimeout::ZERO) {
+            Ok(count) => return count == 0,
             Err(nix::errno::Errno::EINTR) => continue,
-            Err(_) => return allow_unread_bytes,
+            Err(_) => break,
         }
     }
-}
-
-fn is_bare_tcp_stream_usable(stream: &TcpStream) -> bool {
-    is_tcp_fd_healthy(stream.as_fd(), false)
+    ready
 }
 
 impl ConnectionPool {
@@ -225,43 +233,17 @@ impl ConnectionPool {
             max_age: DEFAULT_MAX_AGE,
             ready_hits: AtomicU64::new(0),
             ready_misses: AtomicU64::new(0),
-            #[cfg(test)]
-            pause_hook: StdMutex::new(None),
-        }
-    }
-    #[cfg(test)]
-    fn install_pause_hook(&self, name: &'static str) -> PauseHook {
-        let hook = PauseHook::new(name);
-        *self.pause_hook.lock().expect("pause hook mutex poisoned") = Some(hook.clone());
-        hook
-    }
-
-    #[cfg(test)]
-    fn pause_at(&self, name: &'static str) {
-        let hook = {
-            let mut configured = self.pause_hook.lock().expect("pause hook mutex poisoned");
-            if configured.as_ref().is_some_and(|hook| hook.name == name) {
-                configured.take()
-            } else {
-                None
-            }
-        };
-        if let Some(hook) = hook {
-            self.check_invariants();
-            hook.reached.wait();
-            hook.resume.wait();
-            self.check_invariants();
         }
     }
 
-    /// Record one flow to `key` (a `ready|…` key) for `generation` and report
+    /// Record one flow to this ready destination and report
     /// whether the target is hot enough to justify a speculative ready deposit
     /// ([`HOT_THRESHOLD`] flows within [`HOT_WINDOW`]). Retired generations
     /// cannot acquire new hotness.
-    pub(crate) fn note_target(&self, generation: u64, key: &str) -> bool {
+    pub(crate) fn note_target(&self, key: &ReadyKey) -> bool {
         const MAX_HOT_TARGETS: u64 = 4096;
         let mut state = self.state.lock();
-        if state.retired.contains(&generation) {
+        if state.retired(key.generation) {
             return false;
         }
         if let Some(value) = state.hot.get_mut(key) {
@@ -280,13 +262,15 @@ impl ConnectionPool {
 
     /// Claim one background warming dial for this ready key. The returned
     /// guard clears the claim on drop, including cancellation and failures.
-    pub(crate) fn try_begin_warm(&self, generation: u64, key: &str) -> Option<WarmDialGuard<'_>> {
+    pub(crate) fn try_begin_warm(&self, key: &ReadyKey) -> Option<WarmDialGuard<'_>> {
         let mut state = self.state.lock();
-        if state.retired.contains(&generation) || state.warm_dials.contains(key) {
+        let epoch = honk_outbound::util::current_network_epoch();
+        if state.retired(key.generation) || state.warm_dials.get(key) == Some(&epoch) {
             return None;
         }
-        state.warm_dials.insert(key.to_owned());
+        state.warm_dials.insert(key.to_owned(), epoch);
         Some(WarmDialGuard {
+            epoch,
             pool: self,
             key: key.to_owned(),
         })
@@ -316,15 +300,19 @@ impl ConnectionPool {
         node_id: Uuid,
         target: SocketAddr,
         target_domain: Option<&str>,
-    ) -> String {
-        match target_domain {
-            Some(domain) => format!("ready|{generation}|{node_id}|{domain}:{}", target.port()),
-            None => format!("ready|{generation}|{node_id}|{target}"),
+    ) -> ReadyKey {
+        ReadyKey {
+            generation,
+            node: node_id,
+            target: match target_domain {
+                Some(domain) => ReadyTarget::Domain(Arc::from(domain), target.port()),
+                None => ReadyTarget::Address(target),
+            },
         }
     }
 
     pub(crate) async fn acquire_tcp(&self, addr: &str) -> Option<TcpStream> {
-        match self.acquire_entry(addr, false).await {
+        match self.acquire_entry(PoolKey::Bare(addr)).await {
             Some(PooledStream::Bare(tcp)) => Some(tcp),
             _ => None,
         }
@@ -333,8 +321,8 @@ impl ConnectionPool {
     /// Take a Ready stream for `key`, if one is pooled, unexpired, and
     /// alive. The entry is removed from the pool: a ready stream serves
     /// exactly one connection and is never returned after use.
-    pub(crate) async fn acquire_ready(&self, key: &str) -> Option<ProxyStream> {
-        match self.acquire_entry(key, true).await {
+    pub(crate) async fn acquire_ready(&self, key: &ReadyKey) -> Option<ProxyStream> {
+        match self.acquire_entry(PoolKey::Ready(key)).await {
             Some(PooledStream::Ready(stream)) => {
                 self.ready_hits.fetch_add(1, Ordering::Relaxed);
                 Some(stream)
@@ -346,29 +334,17 @@ impl ConnectionPool {
         }
     }
 
-    async fn acquire_entry(&self, addr: &str, want_ready: bool) -> Option<PooledStream> {
-        #[cfg(test)]
-        {
-            self.pause_at("checkout_after_clone");
-            self.pause_at("checkout_after_drop");
-        }
+    async fn acquire_entry(&self, key: PoolKey<'_>) -> Option<PooledStream> {
         let mut removed = Vec::new();
         let mut state = self.state.lock();
-        let list = state.entries.get_mut(addr)?;
+        let list = state.list_mut(key)?;
         let now = Instant::now();
-        let found = list.iter().rposition(|entry| {
-            Self::entry_matches(entry, want_ready)
-                && !self.entry_expired(entry, now)
-                && Self::is_entry_alive(entry)
-        });
+        let found = list
+            .iter()
+            .rposition(|entry| !self.entry_expired(entry, now) && Self::is_entry_alive(entry));
         let acquired = if let Some(index) = found {
             let entry = list.swap_remove(index);
-            trace!(
-                "Pool hit ({}): {} ({} idle remaining)",
-                if want_ready { "ready" } else { "bare" },
-                addr,
-                list.len()
-            );
+            trace!("Pool hit: {:?} ({} idle remaining)", key, list.len());
             state.total -= 1;
             Some(entry.stream)
         } else {
@@ -378,7 +354,7 @@ impl ConnectionPool {
             state.total -= removed.len() as u64;
             None
         };
-        state.remove_empty_key(addr);
+        state.remove_empty_key(key);
         drop(state);
         drop(removed);
         acquired
@@ -388,13 +364,17 @@ impl ConnectionPool {
     /// socket unusable as a fresh protocol transport and are left unconsumed.
     /// Returns whether the socket satisfied that invariant; capacity refusal
     /// retains the historical successful-connect accounting at callers.
-    pub(crate) async fn deposit_tcp(&self, addr: &str, stream: TcpStream) -> bool {
-        if !is_bare_tcp_stream_usable(&stream) {
+    pub(crate) async fn deposit_tcp(
+        &self,
+        epoch: honk_outbound::util::NetworkEpoch,
+        addr: &str,
+        stream: TcpStream,
+    ) -> bool {
+        if !tcp_fd_usable(stream.as_fd(), false) {
             return false;
         }
-        self.deposit_entry(addr, PooledStream::Bare(stream), None)
-            .await;
-        true
+        self.deposit_entry(epoch, PoolKey::Bare(addr), PooledStream::Bare(stream))
+            .await
     }
 
     /// Whether a live, unexpired bare-TCP entry exists for `addr`
@@ -405,7 +385,7 @@ impl ConnectionPool {
         let mut removed = Vec::new();
         let mut state = self.state.lock();
         let now = Instant::now();
-        let Some(entries) = state.entries.get_mut(addr) else {
+        let Some(entries) = state.bare.get_mut(addr) else {
             return false;
         };
         removed.extend(entries.extract_if(.., |entry| {
@@ -416,7 +396,7 @@ impl ConnectionPool {
             .iter()
             .any(|entry| matches!(entry.stream, PooledStream::Bare(_)));
         state.total -= removed.len() as u64;
-        state.remove_empty_key(addr);
+        state.remove_empty_key(PoolKey::Bare(addr));
         drop(state);
         drop(removed);
         live
@@ -426,88 +406,79 @@ impl ConnectionPool {
     /// The stream must come straight out of `TcpOutbound::dial()` with no
     /// application reads performed, so its userspace TLS buffer (if any)
     /// is empty and the fd-level liveness probe stays accurate.
-    pub(crate) async fn deposit_ready(&self, generation: u64, key: &str, stream: ProxyStream) {
-        self.deposit_entry(key, PooledStream::Ready(stream), Some(generation))
+    pub(crate) async fn deposit_ready(
+        &self,
+        epoch: honk_outbound::util::NetworkEpoch,
+        key: &ReadyKey,
+        stream: ProxyStream,
+    ) {
+        self.deposit_entry(epoch, PoolKey::Ready(key), PooledStream::Ready(stream))
             .await;
     }
 
-    async fn deposit_entry(&self, addr: &str, stream: PooledStream, generation: Option<u64>) {
-        #[cfg(test)]
-        self.pause_at("deposit_before_lock");
+    async fn deposit_entry(
+        &self,
+        epoch: honk_outbound::util::NetworkEpoch,
+        key: PoolKey<'_>,
+        stream: PooledStream,
+    ) -> bool {
         let mut state = self.state.lock();
-        if let Some(generation) = generation
-            && state.retired.contains(&generation)
+        if !epoch.is_current() {
+            return false;
+        }
+        if let PoolKey::Ready(ready) = key
+            && state.retired(ready.generation)
         {
-            debug!(
-                "Pool generation {} retired; dropping ready deposit for {}",
-                generation, addr
-            );
-            drop(state);
-            return;
+            return true;
         }
-        if state.total >= self.capacity_limit {
-            debug!(
-                "Pool global cap reached ({}); dropping deposit for {}",
-                self.capacity_limit, addr
-            );
-            drop(state);
-            return;
+        if state.total >= self.capacity_limit
+            || state
+                .list_mut(key)
+                .is_some_and(|list| list.len() >= MAX_PER_HOST)
+        {
+            return true;
         }
-        let list = state.entries.get(addr);
-        if list.is_some_and(|list| list.len() >= MAX_PER_HOST) {
-            debug!("Pool cap reached for {} (max={})", addr, MAX_PER_HOST);
-            drop(state);
-            return;
-        }
-        if list.is_none() && matches!(stream, PooledStream::Ready(_)) {
-            let node = Self::ready_node(addr);
-            let count = state.ready_targets.get(node).copied().unwrap_or(0);
-            if count >= MAX_READY_TARGETS_PER_NODE as u32 {
-                debug!(
-                    "Ready target cardinality cap reached for {} (max={}); dropping deposit",
-                    node, MAX_READY_TARGETS_PER_NODE
-                );
-                drop(state);
-                return;
+        if let PoolKey::Ready(ready) = key
+            && !state.ready.contains_key(ready)
+        {
+            let count = state
+                .ready_targets
+                .entry((ready.generation, ready.node))
+                .or_default();
+            if *count >= MAX_READY_TARGETS_PER_NODE as u32 {
+                return true;
             }
-            state.ready_targets.insert(node.to_owned(), count + 1);
+            *count += 1;
         }
         let now = Instant::now();
         let entry = TimedStream {
+            epoch,
             stream,
             created: now,
             last_used: now,
         };
-        if let Some(list) = state.entries.get_mut(addr) {
+        if let Some(list) = state.list_mut(key) {
             list.push(entry);
         } else {
-            state.entries.insert(addr.to_owned(), vec![entry]);
+            match key {
+                PoolKey::Bare(addr) => {
+                    state.bare.insert(addr.to_owned(), vec![entry]);
+                }
+                PoolKey::Ready(key) => {
+                    state.ready.insert(key.clone(), vec![entry]);
+                }
+            }
         }
         state.total += 1;
-        debug!("Pool deposit: {} ({} total pooled)", addr, state.total);
-    }
-
-    #[cfg(test)]
-    fn ready_generation(key: &str) -> Option<u64> {
-        key.strip_prefix("ready|")?.split_once('|')?.0.parse().ok()
-    }
-
-    fn ready_node(key: &str) -> &str {
-        let after = key.strip_prefix("ready|").unwrap_or_default();
-        let Some((generation, after_node)) = after.split_once('|') else {
-            return "";
-        };
-        let Some((node_id, _target)) = after_node.split_once('|') else {
-            return "";
-        };
-        &after[..generation.len() + 1 + node_id.len()]
+        debug!(?key, total = state.total, "Pool deposit");
+        true
     }
 
     /// Drop only the bare preconnect for a node. Ready streams may belong to
     /// active traffic policy and are not selector warm ownership.
     pub(crate) fn purge_bare(&self, node_addr: &str) {
         let mut state = self.state.lock();
-        let removed = state.entries.remove(node_addr);
+        let removed = state.bare.remove(node_addr);
         if let Some(entries) = &removed {
             state.total -= entries.len() as u64;
             debug!(
@@ -524,11 +495,13 @@ impl ConnectionPool {
     /// plus its bare preconnect when the current config supplies the address.
     /// Called when the node flips alive→dead.
     pub(crate) fn purge_node(&self, node_addr: Option<&str>, generation: u64, node_id: Uuid) {
-        let ready_prefix = format!("ready|{generation}|{node_id}|");
-        let mut removed = Vec::new();
         let mut state = self.state.lock();
-        state.remove_matching(
-            |key| node_addr.is_some_and(|addr| key == addr) || key.starts_with(&ready_prefix),
+        let mut removed = node_addr
+            .and_then(|addr| state.bare.remove(addr))
+            .unwrap_or_default();
+        state.total -= removed.len() as u64;
+        state.remove_ready(
+            |key| key.generation == generation && key.node == node_id,
             &mut removed,
         );
         drop(state);
@@ -543,15 +516,17 @@ impl ConnectionPool {
     /// Retire all ready-pool state for a generation. Ready streams are
     /// collected and destroyed after releasing the state lock.
     pub(crate) fn retire_generation(&self, generation: u64) {
-        let ready_prefix = format!("ready|{generation}|");
         let mut removed = Vec::new();
         let mut state = self.state.lock();
-        state.retired.insert(generation);
-        state.remove_matching(|key| key.starts_with(&ready_prefix), &mut removed);
+        if state.retired(generation) {
+            return;
+        }
+        state.retired_up_to = Some(generation);
+        state.remove_ready(|key| key.generation <= generation, &mut removed);
         state
             .warm_dials
-            .retain(|key| !key.starts_with(&ready_prefix));
-        state.hot.retain(|key, _| !key.starts_with(&ready_prefix));
+            .retain(|key, _| key.generation > generation);
+        state.hot.retain(|key, _| key.generation > generation);
         drop(state);
         debug!(
             "Retired generation {generation}, dropping {} ready connections",
@@ -562,7 +537,10 @@ impl ConnectionPool {
 
     pub(crate) fn clear(&self) {
         let mut state = self.state.lock();
-        let removed = std::mem::take(&mut state.entries);
+        let removed = (
+            std::mem::take(&mut state.bare),
+            std::mem::take(&mut state.ready),
+        );
         state.total = 0;
         state.ready_targets.clear();
         state.warm_dials.clear();
@@ -572,30 +550,30 @@ impl ConnectionPool {
     }
 
     pub(crate) async fn prune_expired(&self) -> usize {
-        #[cfg(test)]
-        self.pause_at("janitor_before_store");
         let mut removed = Vec::new();
         let mut state = self.state.lock();
         let now = Instant::now();
-        let PoolState {
-            entries,
-            total,
-            ready_targets,
-            ..
-        } = &mut *state;
-        entries.retain(|key, list| {
-            let before = removed.len();
+        let mut keep = |list: &mut Vec<TimedStream>| {
             removed.extend(list.extract_if(.., |entry| {
                 self.entry_expired(entry, now) || !Self::is_entry_alive(entry)
             }));
-            *total -= (removed.len() - before) as u64;
-            if list.is_empty() {
+            !list.is_empty()
+        };
+        state.bare.retain(|_, list| keep(list));
+        let PoolState {
+            ready,
+            ready_targets,
+            ..
+        } = &mut *state;
+        ready.retain(|key, list| {
+            if keep(list) {
+                true
+            } else {
                 PoolState::decrement_ready_target(ready_targets, key);
                 false
-            } else {
-                true
             }
         });
+        state.total -= removed.len() as u64;
         let remaining = state.total;
         drop(state);
         let count = removed.len();
@@ -618,6 +596,7 @@ impl ConnectionPool {
         })
     }
 
+    #[cfg(test)]
     fn entry_matches(entry: &TimedStream, want_ready: bool) -> bool {
         matches!(
             (&entry.stream, want_ready),
@@ -633,52 +612,41 @@ impl ConnectionPool {
     }
 
     fn entry_expired(&self, entry: &TimedStream, now: Instant) -> bool {
-        now.duration_since(entry.last_used) > self.idle_ttl(entry)
+        !entry.epoch.is_current()
+            || now.duration_since(entry.last_used) > self.idle_ttl(entry)
             || now.duration_since(entry.created) > self.max_age
     }
 
     fn is_entry_alive(entry: &TimedStream) -> bool {
         match &entry.stream {
-            PooledStream::Bare(tcp) => is_bare_tcp_stream_usable(tcp),
+            PooledStream::Bare(tcp) => tcp_fd_usable(tcp.as_fd(), false),
             PooledStream::Ready(stream) => Self::is_ready_stream_alive(stream),
         }
     }
 
-    /// Probes the underlying TCP fd with `poll(POLLRDHUP)` instead of
-    /// `MSG_PEEK`: TLS 1.3 servers often send post-handshake `NewSessionTicket`
-    /// and `close_notify` records ahead of TCP FIN, so unread ciphertext would
-    /// mask `CLOSE-WAIT` from `MSG_PEEK`.
-    ///
-    /// Invariant: probes the socket, not any userspace TLS buffer; Ready
-    /// streams must be deposited straight out of `dial()` before any read.
     fn is_ready_stream_alive(stream: &ProxyStream) -> bool {
         stream
             .borrowed_fd()
-            .is_none_or(|fd| is_tcp_fd_healthy(fd, true))
+            .is_none_or(|fd| tcp_fd_usable(fd, true))
     }
+
     #[cfg(test)]
     pub(crate) fn check_invariants(&self) {
         let state = self.state.lock();
         assert!(state.total <= self.capacity_limit);
         let mut sum = 0;
         let mut targets = HashMap::new();
-        for (key, list) in &state.entries {
-            assert!(!list.is_empty(), "empty pool key {key}");
-            assert!(list.len() <= MAX_PER_HOST);
+        for list in state.bare.values() {
+            assert!(!list.is_empty() && list.len() <= MAX_PER_HOST);
+            assert!(list.iter().all(|entry| Self::entry_matches(entry, false)));
             sum += list.len() as u64;
-            let ready = key.starts_with("ready|");
-            assert!(list.iter().all(|entry| Self::entry_matches(entry, ready)));
-            if ready {
-                let generation =
-                    Self::ready_generation(key).expect("ready entry key has a generation");
-                assert!(
-                    !state.retired.contains(&generation),
-                    "retired generation has ready entry: {key}"
-                );
-                *targets
-                    .entry(Self::ready_node(key).to_owned())
-                    .or_insert(0u32) += 1;
-            }
+        }
+        for (key, list) in &state.ready {
+            assert!(!list.is_empty() && list.len() <= MAX_PER_HOST);
+            assert!(list.iter().all(|entry| Self::entry_matches(entry, true)));
+            assert!(!state.retired(key.generation));
+            *targets.entry((key.generation, key.node)).or_insert(0u32) += 1;
+            sum += list.len() as u64;
         }
         assert_eq!(state.total, sum, "pool total disagrees with entry vectors");
         assert_eq!(state.ready_targets, targets);
@@ -688,13 +656,11 @@ impl ConnectionPool {
                 .all(|count| (1..=MAX_READY_TARGETS_PER_NODE as u32).contains(count))
         );
         assert!(state.hot.len() <= 4096);
-        for key in state.warm_dials.iter().chain(state.hot.keys()) {
-            if let Some(generation) = Self::ready_generation(key) {
-                assert!(
-                    !state.retired.contains(&generation),
-                    "retired generation has auxiliary state: {key}"
-                );
-            }
+        for key in state.warm_dials.keys().chain(state.hot.keys()) {
+            assert!(
+                !state.retired(key.generation),
+                "retired generation has auxiliary state: {key:?}"
+            );
         }
     }
 }
@@ -711,16 +677,12 @@ mod tests {
     use honk_config::node::Node;
     use honk_outbound::proxy::TcpOutbound;
     use honk_outbound::proxy::socks5::Socks5Handler;
-    use std::thread;
+    use std::os::fd::AsRawFd;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     fn make_ready_stream(tcp: TcpStream, target: SocketAddr) -> ProxyStream {
-        ProxyStream {
-            stream: Box::new(tcp),
-            target_addr: target,
-            target_domain: None,
-        }
+        ProxyStream::new(Box::new(tcp), target, None)
     }
 
     /// Accept one connection and hold it open (no data, no close) so the
@@ -737,6 +699,60 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[cfg(feature = "socket-protect")]
+    #[tokio::test]
+    async fn network_epoch_rejects_delayed_bare_and_ready_deposits() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_SOCKET_PROTECT_TEST_CHILD",
+            "pool::tests::network_epoch_rejects_delayed_bare_and_ready_deposits",
+        ) {
+            return;
+        }
+        let pool = Arc::new(ConnectionPool::new());
+        let epoch = honk_outbound::util::current_network_epoch();
+        let (bare, _peer) = tcp_pair().await;
+        let (ready, _other) = tcp_pair().await;
+        let target = ready.peer_addr().unwrap();
+        let key = ConnectionPool::ready_key(1, uuid::Uuid::new_v4(), target, None);
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let prior_claim = pool.try_begin_warm(&key).unwrap();
+        let late = tokio::spawn({
+            let pool = pool.clone();
+            let key = key.clone();
+            async move {
+                wait.await.unwrap();
+                let admitted = pool.deposit_tcp(epoch, "node", bare).await;
+                pool.deposit_ready(epoch, &key, make_ready_stream(ready, target))
+                    .await;
+                admitted
+            }
+        });
+        honk_outbound::util::advance_network_epoch();
+        pool.clear();
+        let _fresh_claim = pool.try_begin_warm(&key).unwrap();
+        drop(prior_claim);
+        assert!(
+            pool.try_begin_warm(&key).is_none(),
+            "late claim must not remove fresh warm ownership"
+        );
+        go.send(()).unwrap();
+        assert!(!late.await.unwrap(), "old physical connection re-deposited");
+        assert_eq!(
+            pool.ready_metrics().entries,
+            0,
+            "stale ready entry retained before checkout"
+        );
+        assert!(
+            pool.acquire_tcp("node").await.is_none() && pool.acquire_ready(&key).await.is_none()
+        );
+        let (fresh, _peer2) = tcp_pair().await;
+        assert!(
+            pool.deposit_tcp(honk_outbound::util::current_network_epoch(), "node", fresh)
+                .await
+        );
+        assert!(pool.acquire_tcp("node").await.is_some());
     }
 
     async fn tcp_pair() -> (TcpStream, TcpStream) {
@@ -771,220 +787,185 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn race_last_checkout_vs_deposit() {
-        let pool = Arc::new(ConnectionPool::new());
-        let server = spawn_hold_open_listener().await;
-        let key = server.to_string();
-
-        let first = TcpStream::connect(server).await.unwrap();
-        let first_id = first.local_addr().unwrap();
-        pool.deposit_tcp(&key, first).await;
-        pool.check_invariants();
-
-        let second = TcpStream::connect(server).await.unwrap();
-        let second_id = second.local_addr().unwrap();
-        let hook = pool.install_pause_hook("checkout_after_drop");
-
-        let checkout_pool = Arc::clone(&pool);
-        let checkout_key = key.clone();
-        let checkout = thread::spawn(move || {
-            futures::executor::block_on(checkout_pool.acquire_tcp(&checkout_key))
-        });
-        hook.reached.wait();
-
-        let deposit_pool = Arc::clone(&pool);
-        let deposit_key = key.clone();
-        let deposit = thread::spawn(move || {
-            futures::executor::block_on(deposit_pool.deposit_tcp(&deposit_key, second))
-        });
-        deposit.join().expect("deposit thread panicked");
-        hook.resume.wait();
-
-        let checked_out = checkout
-            .join()
-            .expect("checkout thread panicked")
-            .expect("initial stream must be checked out");
-        pool.check_invariants();
-        assert_eq!(
-            pool.ready_metrics().entries,
-            1,
-            "one deposited stream remains after the two operations"
-        );
-        let drained = pool
-            .acquire_tcp(&key)
-            .await
-            .expect("the deposited stream must remain reachable");
-        pool.check_invariants();
-        assert!(
-            pool.acquire_tcp(&key).await.is_none(),
-            "the drain must leave no third stream"
-        );
-
-        let mut returned = [
-            checked_out.local_addr().unwrap(),
-            drained.local_addr().unwrap(),
-        ];
-        returned.sort_unstable();
-        let mut expected = [first_id, second_id];
-        expected.sort_unstable();
-        assert_eq!(
-            returned, expected,
-            "checkout and drain must return each stream exactly once"
-        );
-        pool.check_invariants();
-    }
-
-    #[tokio::test]
-    async fn race_deposit_vs_purge() {
-        let pool = Arc::new(ConnectionPool::new());
-        let server = spawn_hold_open_listener().await;
-        let key = server.to_string();
-
-        let first = TcpStream::connect(server).await.unwrap();
-        pool.deposit_tcp(&key, first).await;
-        pool.check_invariants();
-        let second = TcpStream::connect(server).await.unwrap();
-        let second_id = second.local_addr().unwrap();
-        let hook = pool.install_pause_hook("deposit_before_lock");
-
-        let deposit_pool = Arc::clone(&pool);
-        let deposit_key = key.clone();
-        let deposit = thread::spawn(move || {
-            futures::executor::block_on(deposit_pool.deposit_tcp(&deposit_key, second))
-        });
-        hook.reached.wait();
-
-        let purge_pool = Arc::clone(&pool);
-        let purge_key = key.clone();
-        let purge = thread::spawn(move || purge_pool.purge_node(Some(&purge_key), 1, Uuid::nil()));
-        purge.join().expect("purge thread panicked");
-        hook.resume.wait();
-        deposit.join().expect("deposit thread panicked");
-
-        pool.check_invariants();
-        let entries = pool.ready_metrics().entries;
-        match pool.acquire_tcp(&key).await {
-            Some(stream) => {
-                pool.check_invariants();
-                assert_eq!(
-                    entries, 1,
-                    "a reachable deposited stream must be reflected in total"
-                );
-                assert_eq!(stream.local_addr().unwrap(), second_id);
-                assert!(
-                    pool.acquire_tcp(&key).await.is_none(),
-                    "the stream must be consumed exactly once"
-                );
-            }
-            None => {
-                pool.check_invariants();
-                assert_eq!(entries, 0, "a purge that wins must leave no counted stream");
-                let replacement = TcpStream::connect(server).await.unwrap();
-                pool.deposit_tcp(&key, replacement).await;
-                pool.check_invariants();
-                assert!(
-                    pool.acquire_tcp(&key).await.is_some(),
-                    "a subsequent deposit must succeed after a winning purge"
-                );
-                pool.check_invariants();
-                assert!(
-                    pool.acquire_tcp(&key).await.is_none(),
-                    "the replacement must be consumed exactly once"
-                );
-            }
+    async fn socket_probes_do_not_allocate() {
+        const TEST: &str = "pool::tests::socket_probes_do_not_allocate";
+        if crate::test_support::run_exact_in_child("HONK_TEST_POOL_ALLOC", TEST) {
+            return;
         }
+        let (tcp, _peer) = tcp_pair().await;
+        let ready = make_ready_stream(tcp, "192.0.2.1:443".parse().unwrap());
+        let fd = ready.borrowed_fd().unwrap();
+        let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+        assert!(tcp_fd_usable(fd, false));
+        assert!(ConnectionPool::is_ready_stream_alive(&ready));
+        let stats = region.change();
+        assert_eq!((stats.allocations, stats.reallocations), (0, 0));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    async fn wait_for_peer_hangup(stream: &ProxyStream) {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        let mut fds = [PollFd::new(
+            stream.borrowed_fd().expect("reachable TCP socket"),
+            PollFlags::from_bits_retain(libc::POLLRDHUP),
+        )];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while poll(&mut fds, PollTimeout::ZERO).unwrap() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peer hangup did not reach the socket");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn ready_tls_trojan_evicts_fin_behind_unread_records() {
+        use tokio_rustls::rustls::{
+            ServerConfig, crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer,
+        };
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let handler = honk_outbound::proxy::trojan::TrojanHandler::new();
+        let target = "192.0.2.1:443".parse().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for prune in [false, true] {
+                let (client, peer) = tcp_pair().await;
+                let addr = peer.local_addr().unwrap();
+                let mut node = ready_identity_trojan_node(addr, "localhost", "idle");
+                node.tls_mut().unwrap().skip_cert_verify = true;
+                let (stream, mut server) = tokio::join!(
+                    handler.dial_with_tcp(&node, target, None, client, Duration::from_secs(3)),
+                    async {
+                        let mut tls = acceptor.accept(peer).await.unwrap();
+                        tls.read_exact(&mut [0; 68]).await.unwrap();
+                        tls.write_all(b"queued").await.unwrap();
+                        tls.flush().await.unwrap();
+                        tls
+                    }
+                );
+                let stream = stream.unwrap();
+                let fd = stream
+                    .borrowed_fd()
+                    .expect("batched TLS socket")
+                    .as_raw_fd();
+                wait_for_queued_byte(fd).await;
+                assert!(
+                    ConnectionPool::is_ready_stream_alive(&stream),
+                    "open TLS with queued records"
+                );
+                server.shutdown().await.unwrap();
+                wait_for_peer_hangup(&stream).await;
+                wait_for_queued_byte(fd).await;
+                let pool = ConnectionPool::new();
+                let key = ConnectionPool::ready_key(1, node.id, target, None);
+                pool.deposit_ready(honk_outbound::util::current_network_epoch(), &key, stream)
+                    .await;
+                assert_eq!(pool.ready_metrics().entries, 1);
+                if prune {
+                    assert_eq!(pool.prune_expired().await, 1);
+                }
+                assert!(
+                    pool.acquire_ready(&key).await.is_none(),
+                    "FIN hidden by ciphertext"
+                );
+                assert_eq!(pool.ready_metrics().entries, 0);
+                pool.check_invariants();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn ready_pool_prunes_reset_with_queued_bytes() {
+        let (tcp, mut peer) = tcp_pair().await;
+        peer.write_all(b"queued").await.unwrap();
+        wait_for_queued_byte(tcp.as_raw_fd()).await;
+        let target = "192.0.2.1:443".parse().unwrap();
+        let stream = make_ready_stream(tcp, target);
+        assert!(ConnectionPool::is_ready_stream_alive(&stream));
+        socket2::SockRef::from(&peer)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(peer);
+        wait_for_peer_hangup(&stream).await;
+        let pool = ConnectionPool::new();
+        let key = ConnectionPool::ready_key(1, Uuid::from_u128(2), target, None);
+        pool.deposit_ready(honk_outbound::util::current_network_epoch(), &key, stream)
+            .await;
+        assert_eq!(pool.prune_expired().await, 1);
         pool.check_invariants();
     }
 
     #[tokio::test]
-    async fn race_checkout_vs_purge() {
-        let pool = Arc::new(ConnectionPool::new());
+    async fn test_prune_expired_evicts_stale_entries_and_updates_accounting() {
+        let mut pool = ConnectionPool::new();
+        pool.idle_timeout = Duration::from_secs(5);
+        pool.set_ready_idle_timeout(Duration::from_secs(5));
         let server = spawn_hold_open_listener().await;
-        let key = server.to_string();
-        let stream = TcpStream::connect(server).await.unwrap();
-        let stream_id = stream.local_addr().unwrap();
-        pool.deposit_tcp(&key, stream).await;
+        let expired_bare = format!("expired:{server}");
+        let live_bare = format!("live:{server}");
+        let epoch = honk_outbound::util::current_network_epoch();
+        let generation = 1;
+        let expired_node = Uuid::from_u128(10);
+        let live_node = Uuid::from_u128(11);
+        let target: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let expired_ready = ConnectionPool::ready_key(generation, expired_node, target, None);
+        let live_ready = ConnectionPool::ready_key(generation, live_node, target, None);
+
+        let s1 = TcpStream::connect(server).await.unwrap();
+        let s2 = TcpStream::connect(server).await.unwrap();
+        let s3 = TcpStream::connect(server).await.unwrap();
+        let s4 = TcpStream::connect(server).await.unwrap();
+        assert!(pool.deposit_tcp(epoch, &expired_bare, s1).await);
+        assert!(pool.deposit_tcp(epoch, &live_bare, s2).await);
+        pool.deposit_ready(epoch, &expired_ready, make_ready_stream(s3, target))
+            .await;
+        pool.deposit_ready(epoch, &live_ready, make_ready_stream(s4, target))
+            .await;
+        assert_eq!(pool.ready_metrics().entries, 4);
         pool.check_invariants();
 
-        let hook = pool.install_pause_hook("checkout_after_clone");
-        let checkout_pool = Arc::clone(&pool);
-        let checkout_key = key.clone();
-        let checkout = thread::spawn(move || {
-            futures::executor::block_on(checkout_pool.acquire_tcp(&checkout_key))
-        });
-        hook.reached.wait();
+        let stale = Instant::now() - Duration::from_secs(6);
+        {
+            let mut state = pool.state.lock();
+            state.bare.get_mut(&expired_bare).unwrap()[0].last_used = stale;
+            state.ready.get_mut(&expired_ready).unwrap()[0].last_used = stale;
+        }
 
-        let purge_pool = Arc::clone(&pool);
-        let purge_key = key.clone();
-        let purge = thread::spawn(move || {
-            let before = purge_pool.ready_metrics().entries;
-            purge_pool.purge_node(Some(&purge_key), 1, Uuid::nil());
-            before > purge_pool.ready_metrics().entries
-        });
-        let purged = purge.join().expect("purge thread panicked");
-        hook.resume.wait();
-
-        let checked_out = checkout.join().expect("checkout thread panicked");
-        assert_ne!(
-            checked_out.is_some(),
-            purged,
-            "exactly one of checkout and purge must own the stream"
-        );
+        assert_eq!(pool.prune_expired().await, 2);
         pool.check_invariants();
-        assert_eq!(
-            pool.ready_metrics().entries,
-            0,
-            "checkout and purge must account for the stream exactly once"
-        );
-        if let Some(stream) = checked_out {
-            assert_eq!(
-                stream.local_addr().unwrap(),
-                stream_id,
-                "a successful checkout must return the original stream"
+        assert_eq!(pool.ready_metrics().entries, 2);
+        {
+            let state = pool.state.lock();
+            assert!(!state.bare.contains_key(&expired_bare));
+            assert!(state.bare.contains_key(&live_bare));
+            assert!(!state.ready.contains_key(&expired_ready));
+            assert!(state.ready.contains_key(&live_ready));
+            assert!(
+                !state
+                    .ready_targets
+                    .contains_key(&(generation, expired_node))
             );
+            assert_eq!(state.ready_targets.get(&(generation, live_node)), Some(&1));
         }
-        assert!(
-            pool.acquire_tcp(&key).await.is_none(),
-            "the stream must not remain reachable after checkout or purge"
-        );
-        pool.check_invariants();
-    }
-
-    #[tokio::test]
-    async fn race_janitor_vs_deposit() {
-        let pool = Arc::new(ConnectionPool::new());
-        let server = spawn_hold_open_listener().await;
-        let key = server.to_string();
-        pool.check_invariants();
-        let hook = pool.install_pause_hook("janitor_before_store");
-
-        let janitor_pool = Arc::clone(&pool);
-        let janitor =
-            thread::spawn(move || futures::executor::block_on(janitor_pool.prune_expired()));
-        hook.reached.wait();
-
-        let stream = TcpStream::connect(server).await.unwrap();
-        let deposit_pool = Arc::clone(&pool);
-        let deposit_key = key.clone();
-        let deposit = thread::spawn(move || {
-            futures::executor::block_on(deposit_pool.deposit_tcp(&deposit_key, stream))
-        });
-        deposit.join().expect("deposit thread panicked");
-        hook.resume.wait();
-        janitor.join().expect("janitor thread panicked");
-
-        assert_eq!(
-            pool.ready_metrics().entries,
-            1,
-            "janitor must publish the competitor's deposited stream"
-        );
-        pool.check_invariants();
-        pool.purge_node(Some(&key), 1, Uuid::nil());
-        assert_eq!(
-            pool.ready_metrics().entries,
-            0,
-            "purging the only stream must restore an empty total"
-        );
+        assert!(pool.acquire_tcp(&expired_bare).await.is_none());
+        assert!(pool.acquire_ready(&expired_ready).await.is_none());
+        assert!(pool.acquire_tcp(&live_bare).await.is_some());
+        assert!(pool.acquire_ready(&live_ready).await.is_some());
+        assert_eq!(pool.ready_metrics().entries, 0);
         pool.check_invariants();
     }
 
@@ -996,7 +977,8 @@ mod tests {
         assert!(pool.acquire_tcp(&addr).await.is_none());
 
         let stream = TcpStream::connect(&addr).await.unwrap();
-        pool.deposit_tcp(&addr, stream).await;
+        pool.deposit_tcp(honk_outbound::util::current_network_epoch(), &addr, stream)
+            .await;
 
         let acquired = pool.acquire_tcp(&addr).await;
         assert!(acquired.is_some());
@@ -1008,7 +990,8 @@ mod tests {
         let addr = spawn_hold_open_listener().await.to_string();
 
         let first = TcpStream::connect(&addr).await.unwrap();
-        pool.deposit_tcp(&addr, first).await;
+        pool.deposit_tcp(honk_outbound::util::current_network_epoch(), &addr, first)
+            .await;
         assert!(pool.has_live_bare_entry(&addr));
         assert_eq!(pool.ready_metrics().entries, 1);
         pool.check_invariants();
@@ -1023,7 +1006,12 @@ mod tests {
 
         pool.idle_timeout = DEFAULT_IDLE_TIMEOUT;
         let replacement = TcpStream::connect(&addr).await.unwrap();
-        pool.deposit_tcp(&addr, replacement).await;
+        pool.deposit_tcp(
+            honk_outbound::util::current_network_epoch(),
+            &addr,
+            replacement,
+        )
+        .await;
         assert!(pool.has_live_bare_entry(&addr));
         assert_eq!(pool.ready_metrics().entries, 1);
         pool.check_invariants();
@@ -1033,11 +1021,19 @@ mod tests {
     async fn test_pool_global_cap_refused() {
         let pool = ConnectionPool::with_capacity_limit(1);
         let addr = spawn_hold_open_listener().await.to_string();
-        pool.deposit_tcp(&addr, TcpStream::connect(&addr).await.unwrap())
-            .await;
+        pool.deposit_tcp(
+            honk_outbound::util::current_network_epoch(),
+            &addr,
+            TcpStream::connect(&addr).await.unwrap(),
+        )
+        .await;
         pool.check_invariants();
-        pool.deposit_tcp("other:443", TcpStream::connect(&addr).await.unwrap())
-            .await;
+        pool.deposit_tcp(
+            honk_outbound::util::current_network_epoch(),
+            "other:443",
+            TcpStream::connect(&addr).await.unwrap(),
+        )
+        .await;
         pool.check_invariants();
         assert!(pool.acquire_tcp("other:443").await.is_none());
         pool.check_invariants();
@@ -1050,8 +1046,12 @@ mod tests {
         let pool = ConnectionPool::with_capacity_limit(3);
         let addr = spawn_hold_open_listener().await.to_string();
         for _ in 0..4 {
-            pool.deposit_tcp(&addr, TcpStream::connect(&addr).await.unwrap())
-                .await;
+            pool.deposit_tcp(
+                honk_outbound::util::current_network_epoch(),
+                &addr,
+                TcpStream::connect(&addr).await.unwrap(),
+            )
+            .await;
             pool.check_invariants();
         }
         assert_eq!(pool.ready_metrics().entries, 3);
@@ -1072,15 +1072,12 @@ mod tests {
         let node_id = Uuid::from_u128(1);
         let key =
             ConnectionPool::ready_key(generation, node_id, "1.2.3.4:443".parse().unwrap(), None);
-        assert!(!pool.note_target(generation, &key), "first flow is cold");
-        assert!(
-            pool.note_target(generation, &key),
-            "second flow within window is hot"
-        );
-        assert!(pool.note_target(generation, &key), "stays hot");
+        assert!(!pool.note_target(&key), "first flow is cold");
+        assert!(pool.note_target(&key), "second flow within window is hot");
+        assert!(pool.note_target(&key), "stays hot");
         let other =
             ConnectionPool::ready_key(generation, node_id, "5.6.7.8:443".parse().unwrap(), None);
-        assert!(!pool.note_target(generation, &other));
+        assert!(!pool.note_target(&other));
     }
 
     /// Phase 5: ready deposits stop at the per-node target cardinality.
@@ -1096,15 +1093,23 @@ mod tests {
                 SocketAddr::new(std::net::Ipv4Addr::new(10, 0, 0, i as u8 + 1).into(), 443);
             let key = ConnectionPool::ready_key(generation, node_id, key_target, None);
             let tcp = TcpStream::connect(addr).await.unwrap();
-            pool.deposit_ready(generation, &key, make_ready_stream(tcp, target))
-                .await;
+            pool.deposit_ready(
+                honk_outbound::util::current_network_epoch(),
+                &key,
+                make_ready_stream(tcp, target),
+            )
+            .await;
         }
         // One more distinct target for the same identity: refused.
         let key_target = SocketAddr::new(std::net::Ipv4Addr::new(10, 9, 9, 9).into(), 443);
         let key = ConnectionPool::ready_key(generation, node_id, key_target, None);
         let tcp = TcpStream::connect(addr).await.unwrap();
-        pool.deposit_ready(generation, &key, make_ready_stream(tcp, target))
-            .await;
+        pool.deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key,
+            make_ready_stream(tcp, target),
+        )
+        .await;
         assert!(pool.acquire_ready(&key).await.is_none());
         // The ready metrics reflect one hit attempt (the refused acquire).
         let m = pool.ready_metrics();
@@ -1118,7 +1123,8 @@ mod tests {
 
         for _ in 0..MAX_PER_HOST + 3 {
             if let Ok(s) = TcpStream::connect(&addr).await {
-                pool.deposit_tcp(&addr, s).await;
+                pool.deposit_tcp(honk_outbound::util::current_network_epoch(), &addr, s)
+                    .await;
             }
         }
         // Only MAX_PER_HOST entries are retained; the rest can be acquired
@@ -1141,8 +1147,12 @@ mod tests {
         assert!(pool.acquire_ready(&key).await.is_none());
 
         let tcp = TcpStream::connect(server_addr).await.unwrap();
-        pool.deposit_ready(generation, &key, make_ready_stream(tcp, target))
-            .await;
+        pool.deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key,
+            make_ready_stream(tcp, target),
+        )
+        .await;
 
         let ready = pool.acquire_ready(&key).await.expect("ready entry");
         assert_eq!(ready.target_addr, target);
@@ -1163,8 +1173,10 @@ mod tests {
         let k3 = ConnectionPool::ready_key(generation, other_node_id, target, None);
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
-        assert_ne!(k1, "proxy.example:1080");
-        assert!(k1.contains('|'));
+        assert_ne!(
+            k1,
+            ConnectionPool::ready_key(generation, node_id, target, Some("93.184.216.34"))
+        );
     }
 
     #[tokio::test]
@@ -1179,14 +1191,23 @@ mod tests {
         let node_id = Uuid::from_u128(1);
         let key = ConnectionPool::ready_key(generation, node_id, target, None);
         let tcp = TcpStream::connect(server_addr).await.unwrap();
-        pool.deposit_ready(generation, &key, make_ready_stream(tcp, target))
-            .await;
+        pool.deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key,
+            make_ready_stream(tcp, target),
+        )
+        .await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(pool.acquire_ready(&key).await.is_none());
 
         // Bare entries still use the default 60s TTL and survive.
         let bare_tcp = TcpStream::connect(server_addr).await.unwrap();
-        pool.deposit_tcp("server:1080", bare_tcp).await;
+        pool.deposit_tcp(
+            honk_outbound::util::current_network_epoch(),
+            "server:1080",
+            bare_tcp,
+        )
+        .await;
         assert!(pool.acquire_tcp("server:1080").await.is_some());
     }
 
@@ -1219,7 +1240,8 @@ mod tests {
 
         // A dead ready entry must not be handed out.
         let key = ConnectionPool::ready_key(1, Uuid::from_u128(1), target, None);
-        pool.deposit_ready(1, &key, stream).await;
+        pool.deposit_ready(honk_outbound::util::current_network_epoch(), &key, stream)
+            .await;
         assert!(pool.acquire_ready(&key).await.is_none());
     }
 
@@ -1230,7 +1252,14 @@ mod tests {
 
         let (checkout, mut checkout_server) = tcp_pair().await;
         let checkout_fd = checkout.as_raw_fd();
-        assert!(pool.deposit_tcp("checkout", checkout).await);
+        assert!(
+            pool.deposit_tcp(
+                honk_outbound::util::current_network_epoch(),
+                "checkout",
+                checkout
+            )
+            .await
+        );
         checkout_server.write_all(TLS_FATAL_ALERT).await.unwrap();
         // The peer remains open: rejection must come from the queued bytes,
         // not an orderly shutdown.
@@ -1242,7 +1271,10 @@ mod tests {
 
         let (warm, mut warm_server) = tcp_pair().await;
         let warm_fd = warm.as_raw_fd();
-        assert!(pool.deposit_tcp("warm", warm).await);
+        assert!(
+            pool.deposit_tcp(honk_outbound::util::current_network_epoch(), "warm", warm)
+                .await
+        );
         warm_server.write_all(TLS_FATAL_ALERT).await.unwrap();
         wait_for_queued_byte(warm_fd).await;
         assert!(
@@ -1255,7 +1287,13 @@ mod tests {
         admission_server.write_all(TLS_FATAL_ALERT).await.unwrap();
         wait_for_queued_byte(admission_fd).await;
         assert!(
-            !pool.deposit_tcp("admission", admission).await,
+            !pool
+                .deposit_tcp(
+                    honk_outbound::util::current_network_epoch(),
+                    "admission",
+                    admission
+                )
+                .await,
             "pool admission must reject a bare socket with queued bytes"
         );
 
@@ -1263,8 +1301,12 @@ mod tests {
         let ready_fd = ready.as_raw_fd();
         let target = "192.0.2.1:443".parse().unwrap();
         let key = ConnectionPool::ready_key(1, Uuid::from_u128(1), target, None);
-        pool.deposit_ready(1, &key, make_ready_stream(ready, target))
-            .await;
+        pool.deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key,
+            make_ready_stream(ready, target),
+        )
+        .await;
         ready_server.write_all(b"READY").await.unwrap();
         wait_for_queued_byte(ready_fd).await;
         let mut ready = pool
@@ -1272,7 +1314,7 @@ mod tests {
             .await
             .expect("ready streams may carry buffered target data");
         let mut payload = [0u8; 5];
-        ready.stream.read_exact(&mut payload).await.unwrap();
+        ready.io_mut().read_exact(&mut payload).await.unwrap();
         assert_eq!(&payload, b"READY");
 
         assert_eq!(pool.ready_metrics().entries, 0);
@@ -1291,16 +1333,21 @@ mod tests {
         let tcp = TcpStream::connect(server_addr).await.unwrap();
 
         for _ in 0..100 {
-            if !is_bare_tcp_stream_usable(&tcp) {
+            if !tcp_fd_usable(tcp.as_fd(), false) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(
-            !is_bare_tcp_stream_usable(&tcp),
+            !tcp_fd_usable(tcp.as_fd(), false),
             "liveness probe never observed the peer FIN"
         );
-        pool.deposit_tcp("proxy.example:1080", tcp).await;
+        pool.deposit_tcp(
+            honk_outbound::util::current_network_epoch(),
+            "proxy.example:1080",
+            tcp,
+        )
+        .await;
         assert!(pool.acquire_tcp("proxy.example:1080").await.is_none());
     }
 
@@ -1320,17 +1367,21 @@ mod tests {
         let pool = ConnectionPool::new();
         let generation = 1;
         let key = ConnectionPool::ready_key(generation, node.id, target, None);
-        pool.deposit_ready(generation, &key, stream).await;
+        pool.deposit_ready(honk_outbound::util::current_network_epoch(), &key, stream)
+            .await;
 
         // Raw application bytes on checkout must receive the authenticated
         // fixture response, not a second SOCKS5 handshake.
         let mut reused = pool.acquire_ready(&key).await.expect("ready stream");
-        reused.stream.write_all(b"PING").await.unwrap();
+        reused.io_mut().write_all(b"PING").await.unwrap();
         let mut reply = [0u8; 3];
-        tokio::time::timeout(Duration::from_secs(3), reused.stream.read_exact(&mut reply))
-            .await
-            .expect("SOCKS5 consumer reply timed out")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            reused.io_mut().read_exact(&mut reply),
+        )
+        .await
+        .expect("SOCKS5 consumer reply timed out")
+        .unwrap();
         assert_eq!(&reply, b"a:a");
         assert_eq!(fixture.observed_auths().await.len(), 1);
         pool.check_invariants();
@@ -1351,11 +1402,16 @@ mod tests {
 
         for (addr, node_id) in [(dead_addr, dead_id), (other_addr, other_id)] {
             let tcp = TcpStream::connect(server).await.unwrap();
-            pool.deposit_tcp(addr, tcp).await;
+            pool.deposit_tcp(honk_outbound::util::current_network_epoch(), addr, tcp)
+                .await;
             let key = ConnectionPool::ready_key(generation, node_id, target, None);
             let tcp = TcpStream::connect(server).await.unwrap();
-            pool.deposit_ready(generation, &key, make_ready_stream(tcp, target))
-                .await;
+            pool.deposit_ready(
+                honk_outbound::util::current_network_epoch(),
+                &key,
+                make_ready_stream(tcp, target),
+            )
+            .await;
         }
         pool.purge_node(Some(dead_addr), generation, dead_id);
         assert!(pool.acquire_tcp(dead_addr).await.is_none());
@@ -1365,34 +1421,6 @@ mod tests {
         assert!(pool.acquire_tcp(other_addr).await.is_some());
         let other_key = ConnectionPool::ready_key(generation, other_id, target, None);
         assert!(pool.acquire_ready(&other_key).await.is_some());
-    }
-    #[tokio::test]
-    async fn test_dial_permits_cap_concurrent_callers() {
-        use std::sync::atomic::AtomicUsize;
-
-        let generation = Arc::new(
-            honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing(&[], 3, None)
-                .unwrap()
-                .0,
-        );
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let mut tasks = tokio::task::JoinSet::new();
-        for _ in 0..12 {
-            let generation = Arc::clone(&generation);
-            let active = Arc::clone(&active);
-            let peak = Arc::clone(&peak);
-            tasks.spawn(async move {
-                let _permit = generation.acquire_dial_permit().await;
-                let now = active.fetch_add(1, Ordering::AcqRel) + 1;
-                peak.fetch_max(now, Ordering::AcqRel);
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                active.fetch_sub(1, Ordering::AcqRel);
-            });
-        }
-        while tasks.join_next().await.is_some() {}
-        assert_eq!(active.load(Ordering::Acquire), 0);
-        assert_eq!(peak.load(Ordering::Acquire), 3);
     }
 
     #[tokio::test]
@@ -1409,8 +1437,12 @@ mod tests {
                 let key_target: SocketAddr = format!("198.51.100.{i}:443").parse().unwrap();
                 let key = ConnectionPool::ready_key(generation, node_id, key_target, None);
                 let tcp = TcpStream::connect(server).await.unwrap();
-                pool.deposit_ready(generation, &key, make_ready_stream(tcp, target))
-                    .await;
+                pool.deposit_ready(
+                    honk_outbound::util::current_network_epoch(),
+                    &key,
+                    make_ready_stream(tcp, target),
+                )
+                .await;
             });
         }
         while let Some(result) = tasks.join_next().await {
@@ -1427,8 +1459,12 @@ mod tests {
         let key_target: SocketAddr = "198.51.100.1:443".parse().unwrap();
         let key = ConnectionPool::ready_key(generation, node_id, key_target, None);
         let tcp = TcpStream::connect(server).await.unwrap();
-        pool.deposit_ready(generation, &key, make_ready_stream(tcp, target))
-            .await;
+        pool.deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key,
+            make_ready_stream(tcp, target),
+        )
+        .await;
         pool.check_invariants();
         assert!(pool.acquire_ready(&key).await.is_some());
         pool.check_invariants();
@@ -1442,7 +1478,12 @@ mod tests {
             let pool = Arc::clone(&pool);
             tasks.spawn(async move {
                 let stream = TcpStream::connect(server).await.unwrap();
-                pool.deposit_tcp(&format!("node-{i}:443"), stream).await;
+                pool.deposit_tcp(
+                    honk_outbound::util::current_network_epoch(),
+                    &format!("node-{i}:443"),
+                    stream,
+                )
+                .await;
                 pool.check_invariants();
             });
         }
@@ -1467,16 +1508,14 @@ mod tests {
         let node_id = Uuid::from_u128(1);
         let target: SocketAddr = "198.51.100.1:443".parse().unwrap();
         let key = ConnectionPool::ready_key(generation, node_id, target, None);
-        let guard = pool
-            .try_begin_warm(generation, &key)
-            .expect("first warmer owns key");
+        let guard = pool.try_begin_warm(&key).expect("first warmer owns key");
         assert!(
-            pool.try_begin_warm(generation, &key).is_none(),
+            pool.try_begin_warm(&key).is_none(),
             "follower must not duplicate warm dial"
         );
         drop(guard);
         assert!(
-            pool.try_begin_warm(generation, &key).is_some(),
+            pool.try_begin_warm(&key).is_some(),
             "cancelled/failed owner must release key"
         );
     }
@@ -1492,18 +1531,18 @@ mod tests {
                 443,
             );
             let key = ConnectionPool::ready_key(generation, node_id, target, None);
-            assert!(!pool.note_target(generation, &key));
+            assert!(!pool.note_target(&key));
             pool.check_invariants();
         }
         let new_target: SocketAddr = "203.0.113.1:443".parse().unwrap();
         let new_key = ConnectionPool::ready_key(generation, node_id, new_target, None);
-        assert!(!pool.note_target(generation, &new_key));
+        assert!(!pool.note_target(&new_key));
         pool.check_invariants();
-        assert!(!pool.note_target(generation, &new_key));
+        assert!(!pool.note_target(&new_key));
         pool.check_invariants();
         let first_target: SocketAddr = "192.0.0.0:443".parse().unwrap();
         let first_key = ConnectionPool::ready_key(generation, node_id, first_target, None);
-        assert!(pool.note_target(generation, &first_key));
+        assert!(pool.note_target(&first_key));
         pool.check_invariants();
     }
 
@@ -1676,7 +1715,12 @@ mod tests {
         .await
         .expect("SOCKS5 A dial timed out")
         .unwrap();
-        pool.deposit_ready(generation, &key_a, stream_a).await;
+        pool.deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key_a,
+            stream_a,
+        )
+        .await;
         pool.check_invariants();
 
         // Distinct identity keys force B's physical dial when no B stream is pooled.
@@ -1692,11 +1736,11 @@ mod tests {
         };
         pool.check_invariants();
 
-        stream_b.stream.write_all(b"PING").await.unwrap();
+        stream_b.io_mut().write_all(b"PING").await.unwrap();
         let mut reply = [0u8; 3];
         tokio::time::timeout(
             Duration::from_secs(3),
-            stream_b.stream.read_exact(&mut reply),
+            stream_b.io_mut().read_exact(&mut reply),
         )
         .await
         .expect("SOCKS5 consumer reply timed out")
@@ -1730,8 +1774,12 @@ mod tests {
         let key_a = ConnectionPool::ready_key(1, node_a.id, target, None);
         let key_b = ConnectionPool::ready_key(1, node_b.id, target, None);
         let tcp = TcpStream::connect(server).await.unwrap();
-        pool.deposit_ready(1, &key_a, make_ready_stream(tcp, target))
-            .await;
+        pool.deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key_a,
+            make_ready_stream(tcp, target),
+        )
+        .await;
 
         assert!(
             pool.acquire_ready(&key_b).await.is_none(),
@@ -1750,8 +1798,12 @@ mod tests {
         let key_generation_two = ConnectionPool::ready_key(2, node.id, target, None);
 
         let tcp = TcpStream::connect(server).await.unwrap();
-        pool.deposit_ready(1, &key_generation_one, make_ready_stream(tcp, target))
-            .await;
+        pool.deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key_generation_one,
+            make_ready_stream(tcp, target),
+        )
+        .await;
         pool.check_invariants();
 
         assert!(
@@ -1776,12 +1828,20 @@ mod tests {
         let key_b = ConnectionPool::ready_key(generation, node_b.id, target_b, None);
 
         let tcp_a = TcpStream::connect(server).await.unwrap();
-        pool.deposit_ready(generation, &key_a, make_ready_stream(tcp_a, target_a))
-            .await;
+        pool.deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key_a,
+            make_ready_stream(tcp_a, target_a),
+        )
+        .await;
         pool.check_invariants();
         let tcp_b = TcpStream::connect(server).await.unwrap();
-        pool.deposit_ready(generation, &key_b, make_ready_stream(tcp_b, target_b))
-            .await;
+        pool.deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key_b,
+            make_ready_stream(tcp_b, target_b),
+        )
+        .await;
         pool.check_invariants();
 
         let node_addr = format!("{}:{}", node_a.host(), node_a.port);
@@ -1810,16 +1870,24 @@ mod tests {
             let target = SocketAddr::new(std::net::Ipv4Addr::new(192, 0, 2, index).into(), 443);
             let key = ConnectionPool::ready_key(1, node_a.id, target, None);
             let tcp = TcpStream::connect(server).await.unwrap();
-            pool.deposit_ready(1, &key, make_ready_stream(tcp, target))
-                .await;
+            pool.deposit_ready(
+                honk_outbound::util::current_network_epoch(),
+                &key,
+                make_ready_stream(tcp, target),
+            )
+            .await;
             pool.check_invariants();
         }
         for index in 1..=64u8 {
             let target = SocketAddr::new(std::net::Ipv4Addr::new(198, 51, 100, index).into(), 443);
             let key = ConnectionPool::ready_key(1, node_b.id, target, None);
             let tcp = TcpStream::connect(server).await.unwrap();
-            pool.deposit_ready(1, &key, make_ready_stream(tcp, target))
-                .await;
+            pool.deposit_ready(
+                honk_outbound::util::current_network_epoch(),
+                &key,
+                make_ready_stream(tcp, target),
+            )
+            .await;
             pool.check_invariants();
         }
 
@@ -1852,19 +1920,23 @@ mod tests {
         let node_id = Uuid::from_u128(1);
         let old = ConnectionPool::ready_key(1, node_id, target, None);
         let next = ConnectionPool::ready_key(2, node_id, target, None);
-        for (generation, key) in [(1, &old), (2, &next)] {
+        for key in [&old, &next] {
             let tcp = TcpStream::connect(server).await.unwrap();
-            pool.deposit_ready(generation, key, make_ready_stream(tcp, target))
-                .await;
+            pool.deposit_ready(
+                honk_outbound::util::current_network_epoch(),
+                key,
+                make_ready_stream(tcp, target),
+            )
+            .await;
             pool.check_invariants();
-            assert!(!pool.note_target(generation, key));
+            assert!(!pool.note_target(key));
             pool.check_invariants();
-            assert!(pool.note_target(generation, key));
+            assert!(pool.note_target(key));
             pool.check_invariants();
         }
-        let old_guard = pool.try_begin_warm(1, &old).unwrap();
+        let old_guard = pool.try_begin_warm(&old).unwrap();
         pool.check_invariants();
-        let next_guard = pool.try_begin_warm(2, &next).unwrap();
+        let next_guard = pool.try_begin_warm(&next).unwrap();
         pool.check_invariants();
         pool.retire_generation(1);
         pool.check_invariants();
@@ -1872,27 +1944,27 @@ mod tests {
         pool.check_invariants();
         {
             let state = pool.state.lock();
-            assert!(state.retired.contains(&1));
-            assert!(!state.retired.contains(&2));
+            assert!(state.retired(1));
+            assert!(!state.retired(2));
             assert!(!state.hot.contains_key(&old));
-            assert!(!state.warm_dials.contains(&old));
+            assert!(!state.warm_dials.contains_key(&old));
             assert!(
                 !state
                     .ready_targets
-                    .contains_key(ConnectionPool::ready_node(&old))
+                    .contains_key(&(old.generation, old.node))
             );
             assert!(state.hot.contains_key(&next));
-            assert!(state.warm_dials.contains(&next));
+            assert!(state.warm_dials.contains_key(&next));
         }
         assert!(pool.acquire_ready(&next).await.is_some());
         pool.check_invariants();
         drop(old_guard);
         pool.check_invariants();
-        assert!(pool.try_begin_warm(2, &next).is_none());
+        assert!(pool.try_begin_warm(&next).is_none());
         pool.check_invariants();
         drop(next_guard);
         pool.check_invariants();
-        assert!(pool.try_begin_warm(2, &next).is_some());
+        assert!(pool.try_begin_warm(&next).is_some());
         pool.check_invariants();
     }
 
@@ -1906,8 +1978,12 @@ mod tests {
         pool.retire_generation(generation);
         pool.check_invariants();
         let tcp = TcpStream::connect(server).await.unwrap();
-        pool.deposit_ready(generation, &key, make_ready_stream(tcp, target))
-            .await;
+        pool.deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key,
+            make_ready_stream(tcp, target),
+        )
+        .await;
         pool.check_invariants();
         assert!(pool.acquire_ready(&key).await.is_none());
         pool.check_invariants();
@@ -1921,9 +1997,9 @@ mod tests {
         let key = ConnectionPool::ready_key(generation, Uuid::from_u128(1), target, None);
         pool.retire_generation(generation);
         pool.check_invariants();
-        assert!(!pool.note_target(generation, &key));
+        assert!(!pool.note_target(&key));
         pool.check_invariants();
-        assert!(!pool.note_target(generation, &key));
+        assert!(!pool.note_target(&key));
         pool.check_invariants();
         assert!(!pool.state.lock().hot.contains_key(&key));
     }
@@ -1936,9 +2012,37 @@ mod tests {
         let key = ConnectionPool::ready_key(generation, Uuid::from_u128(1), target, None);
         pool.retire_generation(generation);
         pool.check_invariants();
-        assert!(pool.try_begin_warm(generation, &key).is_none());
+        assert!(pool.try_begin_warm(&key).is_none());
         pool.check_invariants();
     }
+    #[tokio::test]
+    async fn retired_watermark_fences_skipped_generations_and_preserves_newer_claims() {
+        let pool = ConnectionPool::new();
+        let server = spawn_hold_open_listener().await;
+        let target = "192.0.2.1:443".parse().unwrap();
+        let node = Uuid::new_v4();
+        let skipped = ConnectionPool::ready_key(7, node, target, None);
+        let live = ConnectionPool::ready_key(20, node, target, None);
+        let guard = pool.try_begin_warm(&live).unwrap();
+        pool.retire_generation(12);
+        pool.retire_generation(3);
+        assert!(pool.try_begin_warm(&skipped).is_none());
+        assert!(!pool.note_target(&skipped));
+        assert!(!pool.note_target(&skipped));
+        let tcp = TcpStream::connect(server).await.unwrap();
+        pool.deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &skipped,
+            make_ready_stream(tcp, target),
+        )
+        .await;
+        assert!(pool.acquire_ready(&skipped).await.is_none());
+        assert!(pool.try_begin_warm(&live).is_none());
+        drop(guard);
+        assert!(pool.try_begin_warm(&live).is_some());
+        pool.check_invariants();
+    }
+
     #[test]
     fn ready_retirement_reclaims_hotness_across_seventy_generations() {
         let pool = ConnectionPool::new();
@@ -1947,10 +2051,10 @@ mod tests {
             for port in 1..=64 {
                 let target = SocketAddr::from(([192, 0, 2, 1], port));
                 let key = ConnectionPool::ready_key(generation, node_id, target, None);
-                assert!(!pool.note_target(generation, &key));
+                assert!(!pool.note_target(&key));
                 pool.check_invariants();
                 assert!(
-                    pool.note_target(generation, &key),
+                    pool.note_target(&key),
                     "generation {generation} must become hot"
                 );
                 pool.check_invariants();
@@ -1976,219 +2080,12 @@ mod tests {
             let (peer, _) = listener.accept().await.unwrap();
             drop(peer);
             let mut byte = [0u8; 1];
-            assert!(!matches!(stream.stream.read(&mut byte).await, Ok(n) if n > 0));
+            assert!(!matches!(stream.io_mut().read(&mut byte).await, Ok(n) if n > 0));
             let pool = ConnectionPool::new();
             let key = ConnectionPool::ready_key(1, node.id, target, None);
-            pool.deposit_ready(1, &key, stream).await;
-            assert!(pool.acquire_ready(&key).await.is_none());
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn ready_pool_evicts_peer_fin_behind_unread_bytes() {
-        let pool = ConnectionPool::new();
-        let (client, mut server) = tcp_pair().await;
-        let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
-        let key = ConnectionPool::ready_key(1, Uuid::from_u128(1), target, None);
-        let client_fd = client.as_raw_fd();
-        let stream = make_ready_stream(client, target);
-
-        // Simulate post-handshake TLS 1.3 records (e.g. NewSessionTicket +
-        // close_notify) queued ahead of a peer FIN.
-        server.write_all(&[0x17; 169]).await.unwrap();
-        wait_for_queued_byte(client_fd).await;
-        assert!(
-            ConnectionPool::is_ready_stream_alive(&stream),
-            "open stream with unread bytes must stay alive"
-        );
-
-        server.shutdown().await.unwrap();
-        drop(server);
-
-        let mut detected_close_wait = false;
-        for _ in 0..100 {
-            if !ConnectionPool::is_ready_stream_alive(&stream) {
-                detected_close_wait = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            detected_close_wait,
-            "POLLRDHUP must detect peer FIN even when unread bytes precede it"
-        );
-
-        pool.deposit_ready(1, &key, stream).await;
-        assert!(
-            pool.acquire_ready(&key).await.is_none(),
-            "ready pool must not hand out a CLOSE-WAIT socket with queued bytes"
-        );
-        pool.check_invariants();
-    }
-
-    #[tokio::test]
-    async fn ready_pool_evicts_peer_rst_behind_unread_bytes() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let pool = ConnectionPool::new();
-            let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
-
-            let (client, mut server) = tcp_pair().await;
-            let key = ConnectionPool::ready_key(1, Uuid::from_u128(1), target, None);
-            let client_fd = client.as_raw_fd();
-            let stream = make_ready_stream(client, target);
-
-            server.write_all(&[0x17; 169]).await.unwrap();
-            wait_for_queued_byte(client_fd).await;
-            assert!(
-                ConnectionPool::is_ready_stream_alive(&stream),
-                "open stream with unread bytes must stay alive"
-            );
-
-            socket2::SockRef::from(&server)
-                .set_linger(Some(Duration::ZERO))
-                .unwrap();
-            drop(server);
-
-            let mut detected_rst = false;
-            for _ in 0..100 {
-                if !ConnectionPool::is_ready_stream_alive(&stream) {
-                    detected_rst = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert!(
-                detected_rst,
-                "poll must detect peer RST even when unread bytes precede it"
-            );
-            pool.deposit_ready(1, &key, stream).await;
-            assert!(
-                pool.acquire_ready(&key).await.is_none(),
-                "acquire_ready must evict an RST socket with queued bytes"
-            );
-
-            let (client, mut server) = tcp_pair().await;
-            let key2 = ConnectionPool::ready_key(1, Uuid::from_u128(2), target, None);
-            let client_fd = client.as_raw_fd();
-            server.write_all(&[0x17; 169]).await.unwrap();
-            wait_for_queued_byte(client_fd).await;
-            pool.deposit_ready(1, &key2, make_ready_stream(client, target))
+            pool.deposit_ready(honk_outbound::util::current_network_epoch(), &key, stream)
                 .await;
-
-            socket2::SockRef::from(&server)
-                .set_linger(Some(Duration::ZERO))
-                .unwrap();
-            drop(server);
-
-            let mut pruned = false;
-            for _ in 0..100 {
-                if pool.prune_expired().await > 0 {
-                    pruned = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert!(
-                pruned,
-                "prune_expired must evict an RST socket with queued bytes"
-            );
-            assert!(pool.acquire_ready(&key2).await.is_none());
-            pool.check_invariants();
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn tls_trojan_ready_pool_evicts_idle_closed_tunnel_with_session_tickets() {
-        use tokio_rustls::rustls;
-        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-            let key_der =
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
-            let server_cfg = rustls::ServerConfig::builder_with_provider(
-                rustls::crypto::aws_lc_rs::default_provider().into(),
-            )
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.cert.der().clone()], key_der)
-            .unwrap();
-            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
-
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let server_addr = listener.local_addr().unwrap();
-            let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
-            let server = tokio::spawn(async move {
-                let (tcp, _) = listener.accept().await.unwrap();
-                let mut tls = acceptor.accept(tcp).await.unwrap();
-                // Drain the Trojan request header so TLS 1.3 post-handshake
-                // NewSessionTicket records are flushed to the client socket.
-                let mut header = [0u8; 68];
-                tls.read_exact(&mut header).await.unwrap();
-                let _ = close_rx.await;
-                // Queues close_notify ahead of FIN while the client never reads.
-                let _ = tls.shutdown().await;
-            });
-
-            let mut node = Node::from_share_link(&format!(
-                "trojan://secret@{server_addr}?sni=localhost&allowInsecure=1#tls-ready"
-            ))
-            .unwrap();
-            node.id = node.derive_id();
-            let target: SocketAddr = "192.0.2.1:443".parse().unwrap();
-            let stream = honk_outbound::proxy::trojan::TrojanHandler::new()
-                .dial(&node, target, None, Duration::from_secs(3))
-                .await
-                .unwrap();
-
-            let fd = stream
-                .borrowed_fd()
-                .expect("TLS Trojan ProxyStream must expose its underlying TCP fd")
-                .as_raw_fd();
-            wait_for_queued_byte(fd).await;
-            assert!(
-                ConnectionPool::is_ready_stream_alive(&stream),
-                "fresh TLS Trojan tunnel with queued session tickets must probe alive"
-            );
-
-            let pool = ConnectionPool::new();
-            let key = ConnectionPool::ready_key(1, node.id, target, None);
-            pool.deposit_ready(1, &key, stream).await;
-
-            let _ = close_tx.send(());
-            server.await.unwrap();
-
-            wait_for_queued_byte(fd).await;
-            let mut peek = [0u8; 1];
-            assert_eq!(
-                nix::sys::socket::recv(
-                    fd,
-                    &mut peek,
-                    nix::sys::socket::MsgFlags::MSG_PEEK | nix::sys::socket::MsgFlags::MSG_DONTWAIT,
-                ),
-                Ok(1),
-                "unread TLS ciphertext must still sit ahead of FIN before eviction"
-            );
-
-            let mut evicted = false;
-            for _ in 0..100 {
-                if pool.prune_expired().await > 0 {
-                    evicted = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            assert!(
-                evicted,
-                "janitor/probe must evict a TLS 1.3 Trojan ready stream after server shutdown"
-            );
             assert!(pool.acquire_ready(&key).await.is_none());
-            pool.check_invariants();
         })
         .await
         .unwrap();

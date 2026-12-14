@@ -54,7 +54,7 @@ impl IntermediateTargetFailure {
     }
 
     pub(super) fn dial(hop: usize, error: anyhow::Error) -> anyhow::Error {
-        if !is_local_dial_rejection(error.as_ref())
+        if !crate::fault::is_local_refusal(error.as_ref())
             && target_failure(&error)
             && intermediate_target_hop(error.as_ref()).is_none()
             && hop_io_failure(error.as_ref()).is_none()
@@ -67,7 +67,7 @@ impl IntermediateTargetFailure {
 
     /// Preserve typed causes while the intermediate boundary owns the I/O error.
     pub(super) fn io(hop: usize, error: io::Error) -> io::Error {
-        if is_local_dial_rejection(&error) {
+        if crate::fault::is_local_refusal(&error) {
             return error;
         }
         if io_target_failure(&error) {
@@ -100,15 +100,15 @@ impl IntermediateTargetFailure {
 /// A typed carrier fault located at the hop whose codec produced it.
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("{cause}")]
-pub(super) struct HopIoFailure {
+pub(crate) struct HopIoFailure {
     hop: usize,
     #[source]
     cause: Arc<io::Error>,
 }
 
 impl HopIoFailure {
-    pub(super) fn io(hop: usize, error: io::Error, targets_next_hop: bool) -> io::Error {
-        if is_local_dial_rejection(&error)
+    pub(crate) fn io(hop: usize, error: io::Error, targets_next_hop: bool) -> io::Error {
+        if crate::fault::is_local_refusal(&error)
             || intermediate_target_hop(&error).is_some()
             || hop_io_failure(&error).is_some()
             || find_cause::<ChainHopFailure>(&error).is_some()
@@ -166,7 +166,7 @@ fn next_cause<'a>(
     error.source()
 }
 
-fn find_cause<'a, T: std::error::Error + 'static>(
+pub(crate) fn find_cause<'a, T: std::error::Error + 'static>(
     mut error: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a T> {
     loop {
@@ -187,12 +187,6 @@ pub(crate) fn shared_failure_cause<'a>(
         .last()
 }
 
-fn is_local_dial_rejection(error: &(dyn std::error::Error + 'static)) -> bool {
-    find_cause::<PacketRejection>(error).is_some()
-        || find_cause::<MissingProtocolHandler>(error).is_some()
-        || find_cause::<TunnelUnsupported>(error).is_some()
-}
-
 /// Carrier provenance, with the episode of the innermost fanned-out failure delivering it.
 /// Recipients of one fanned-out failure must not report separate node failures, while
 /// independently constructed failures stay separate however they settle.
@@ -200,19 +194,15 @@ pub(crate) fn node_failure_cause<'a>(
     mut error: &'a (dyn std::error::Error + 'static),
 ) -> Option<Option<&'a crate::SharedError>> {
     let mut episode = None;
-    let mut node = None;
+    let mut has_node = false;
     let mut intermediate = false;
     loop {
-        // Codecs can add node context before the original shared refusal.
-        // Keep its episode when the target was another hop of the chain.
+        // An intermediate target refusal identifies the failing chain prefix.
         intermediate |= error.is::<IntermediateTargetFailure>();
-        if intermediate && error.is::<TargetFailure>() {
-            return Some(episode);
+        if error.is::<TargetFailure>() && !intermediate {
+            return None;
         }
-        // A codec can also wrap a lower node marker that owns the actual episode.
-        if error.is::<NodeFailure>() {
-            node = Some(episode);
-        }
+        has_node |= error.is::<NodeFailure>() || (intermediate && error.is::<TargetFailure>());
         if let Some(fanout) = error
             .downcast_ref::<crate::SharedError>()
             .filter(|cause| cause.episode().is_some())
@@ -220,7 +210,7 @@ pub(crate) fn node_failure_cause<'a>(
             episode = Some(fanout);
         }
         let Some(cause) = next_cause(error) else {
-            return node;
+            return has_node.then_some(episode);
         };
         error = cause;
     }
@@ -232,7 +222,7 @@ pub(crate) fn node_failure_episode(
     node_failure_cause(error).map(|cause| cause.and_then(crate::SharedError::episode))
 }
 
-fn is_target_failure(mut error: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn is_target_failure(mut error: &(dyn std::error::Error + 'static)) -> bool {
     loop {
         if error.is::<TargetFailure>() {
             return true;
@@ -286,7 +276,7 @@ pub enum DialFailureScope {
 
 /// Classify a dial or relay error through its typed causes.
 pub fn dial_failure_scope(error: &(dyn std::error::Error + 'static)) -> DialFailureScope {
-    if is_local_dial_rejection(error) {
+    if crate::fault::is_local_refusal(error) {
         DialFailureScope::LocalRejection
     } else if let Some(hop) = intermediate_target_hop(error) {
         DialFailureScope::Prefix(hop)
@@ -348,6 +338,9 @@ pub(crate) fn retain_typed_io_error(error: &io::Error) -> Option<io::Error> {
         if let Some(rejection) = source.downcast_ref::<PacketRejection>() {
             return Some(io::Error::new(kind, *rejection));
         }
+        if let Some(refusal) = source.downcast_ref::<crate::fault::LocalRefusal>() {
+            return Some(io::Error::new(kind, *refusal));
+        }
         source = next_cause(source)?;
     }
 }
@@ -358,10 +351,27 @@ pub fn tunnel_unsupported(error: &anyhow::Error) -> bool {
     find_cause::<TunnelUnsupported>(error.as_ref()).is_some()
 }
 
+fn is_proxy_carrier_loss(error: &(dyn std::error::Error + 'static)) -> bool {
+    use crate::quic::ConnectionError::*;
+    !crate::fault::is_local_refusal(error)
+        && !is_target_failure(error)
+        && matches!(
+            find_cause::<crate::quic::ConnectionError>(error),
+            Some(
+                TlsAlert(_)
+                    | TimedOut
+                    | ApplicationClosed { .. }
+                    | TransportError { .. }
+                    | CarrierLost(_)
+                    | Quic(_)
+            )
+        )
+}
+
 // Only proxy-owned QUIC carriers may add node provenance. End-to-end QUIC
 // (for example DoQ through a packet proxy) belongs to the requested target.
 pub(crate) fn quic_carrier_error(error: anyhow::Error) -> anyhow::Error {
-    if !node_failure(&error) && find_cause::<quinn::ConnectionError>(error.as_ref()).is_some() {
+    if !node_failure(&error) && is_proxy_carrier_loss(error.as_ref()) {
         NodeFailure(error).into()
     } else {
         error
@@ -369,10 +379,96 @@ pub(crate) fn quic_carrier_error(error: anyhow::Error) -> anyhow::Error {
 }
 
 pub(crate) fn quic_carrier_io_error(error: std::io::Error) -> std::io::Error {
-    if !io_node_failure(&error) && find_cause::<quinn::ConnectionError>(&error).is_some() {
+    if !io_node_failure(&error) && is_proxy_carrier_loss(&error) {
         std::io::Error::new(error.kind(), NodeFailure(error.into()))
     } else {
         error
+    }
+}
+
+/// Only a causal loss of this proxy connection may initialize its fanout episode.
+#[derive(Debug, Default)]
+pub(crate) struct QuicCarrierFault(std::sync::OnceLock<crate::SharedError>);
+
+impl QuicCarrierFault {
+    pub(crate) fn get(&self) -> Option<crate::SharedError> {
+        self.0.get().cloned()
+    }
+
+    pub(crate) fn record_stall(&self) {
+        self.0.get_or_init(|| {
+            crate::SharedError::fanout(NodeFailure(anyhow::anyhow!("QUIC path stalled")).into())
+        });
+    }
+
+    fn shared(&self, error: &(dyn std::error::Error + 'static)) -> Option<crate::SharedError> {
+        let reason = find_cause::<crate::quic::ConnectionError>(error)?;
+        if crate::fault::is_local_refusal(error) || is_target_failure(error) {
+            return None;
+        }
+        if matches!(reason, crate::quic::ConnectionError::LocallyClosed) {
+            return self.get();
+        }
+        Some(
+            self.0
+                .get_or_init(|| match node_failure_cause(reason).flatten() {
+                    Some(shared) if node_failure_cause(shared).is_some() => shared.clone(),
+                    Some(_) => crate::SharedError::new(NodeFailure(reason.clone().into()).into()),
+                    None => crate::SharedError::fanout(NodeFailure(reason.clone().into()).into()),
+                })
+                .clone(),
+        )
+    }
+
+    pub(crate) fn classify_error(&self, error: anyhow::Error) -> anyhow::Error {
+        self.shared(error.as_ref())
+            .map_or(error, anyhow::Error::new)
+    }
+
+    pub(crate) fn classify_io_error(&self, error: io::Error) -> io::Error {
+        let Some(shared) = self.shared(&error) else {
+            return error;
+        };
+        Self::lost_io(error.kind(), shared)
+    }
+
+    fn lost_io(kind: io::ErrorKind, shared: crate::SharedError) -> io::Error {
+        let kind = match kind {
+            io::ErrorKind::Other => io::ErrorKind::ConnectionAborted,
+            kind => kind,
+        };
+        io::Error::new(kind, shared)
+    }
+
+    pub(crate) fn classify_anyhow_io_error(&self, error: anyhow::Error) -> io::Error {
+        if let Some(refusal) = crate::fault::local_refusal(error.as_ref()) {
+            return match refusal {
+                crate::fault::LocalRefusal::Packet(r) => r.into(),
+                _ => io::Error::new(
+                    find_cause::<io::Error>(error.as_ref())
+                        .map_or(io::ErrorKind::Unsupported, io::Error::kind),
+                    crate::SharedError::new(error),
+                ),
+            };
+        }
+        let kind =
+            find_cause::<io::Error>(error.as_ref()).map_or(io::ErrorKind::Other, io::Error::kind);
+        match self.shared(error.as_ref()) {
+            Some(shared) => Self::lost_io(kind, shared),
+            None => io::Error::new(kind, crate::SharedError::new(error)),
+        }
+    }
+
+    pub(crate) fn classify_demux_closed(
+        &self,
+        reason: Option<crate::quic::ConnectionError>,
+        missing: &'static str,
+    ) -> io::Error {
+        let kind = io::ErrorKind::ConnectionAborted;
+        match reason {
+            Some(reason) => self.classify_io_error(io::Error::new(kind, reason)),
+            None => io::Error::new(kind, missing),
+        }
     }
 }
 
@@ -399,6 +495,22 @@ impl From<PacketRejection> for std::io::Error {
         };
         Self::new(kind, rejection)
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("packet source budget exhausted")]
+struct SourceDrained(#[source] PacketRejection);
+
+/// Local retirement, distinguishable from a cancelled view through relay wrappers.
+pub fn source_drained() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        SourceDrained(PacketRejection::Cancelled),
+    )
+}
+
+pub fn is_source_drained(error: &io::Error) -> bool {
+    find_cause::<SourceDrained>(error).is_some()
 }
 
 /// A frame write on a stream shared by every destination of a source was
@@ -458,7 +570,7 @@ pub enum PacketErrorClass {
 
 /// Classify an error returned by a [`super::PacketTransport`] operation.
 pub fn packet_error_class(error: &std::io::Error) -> PacketErrorClass {
-    if io_packet_rejection(error).is_some() {
+    if crate::fault::is_local_refusal(error) {
         return PacketErrorClass::Rejected;
     }
     if matches!(
@@ -469,13 +581,12 @@ pub fn packet_error_class(error: &std::io::Error) -> PacketErrorClass {
         return PacketErrorClass::Congestion;
     }
 
-    if let Some(quic_error) = find_cause::<quinn::SendDatagramError>(error) {
+    if let Some(quic_error) = find_cause::<crate::quic::SendDatagramError>(error) {
         return match quic_error {
-            quinn::SendDatagramError::ConnectionLost(_) => PacketErrorClass::ConnectionDead,
-            quinn::SendDatagramError::TooLarge => PacketErrorClass::Congestion,
-            quinn::SendDatagramError::UnsupportedByPeer | quinn::SendDatagramError::Disabled => {
-                PacketErrorClass::Other
-            }
+            crate::quic::SendDatagramError::ConnectionLost(_) => PacketErrorClass::ConnectionDead,
+            crate::quic::SendDatagramError::TooLarge => PacketErrorClass::Congestion,
+            crate::quic::SendDatagramError::UnsupportedByPeer
+            | crate::quic::SendDatagramError::Disabled => PacketErrorClass::Other,
         };
     }
 
@@ -494,5 +605,132 @@ pub fn packet_error_class(error: &std::io::Error) -> PacketErrorClass {
         PacketErrorClass::ConnectionDead
     } else {
         PacketErrorClass::Other
+    }
+}
+
+#[cfg(test)]
+mod quic_attribution {
+    use super::*;
+    use crate::quic::{ConnectionError as C, H3Error, StreamError};
+    #[test]
+    fn proxy_tls_alert_keeps_typed_scope_while_local_refusals_stay_neutral() {
+        for cause in [
+            C::TlsAlert(48),
+            C::TimedOut,
+            C::ApplicationClosed {
+                error_code: 19,
+                reason: bytes::Bytes::from_static(b"closed"),
+            },
+        ] {
+            let target = anyhow::Error::new(H3Error::Connection(cause.clone()));
+            assert!(!node_failure(&target));
+            let proxy = quic_carrier_error(target);
+            assert!(node_failure(&proxy), "{cause:?}");
+            let recovered = find_cause::<C>(proxy.as_ref()).unwrap();
+            assert!(match (&cause, recovered) {
+                (C::TlsAlert(48), C::TlsAlert(48)) | (C::TimedOut, C::TimedOut) => true,
+                (
+                    C::ApplicationClosed {
+                        error_code: a,
+                        reason: x,
+                    },
+                    C::ApplicationClosed {
+                        error_code: b,
+                        reason: y,
+                    },
+                ) => a == b && x == y,
+                _ => false,
+            });
+        }
+        let rejection =
+            quic_carrier_error(C::CarrierLost(Arc::new(PacketRejection::Capacity.into())).into());
+        assert_eq!(
+            packet_rejection(&rejection),
+            Some(PacketRejection::Capacity)
+        );
+        assert!(!node_failure(&rejection));
+        let reset = quic_carrier_io_error(StreamError::Reset(7).into());
+        assert!(!io_node_failure(&reset));
+        assert_eq!(reset.kind(), io::ErrorKind::ConnectionReset);
+    }
+
+    #[test]
+    fn protocol_refusals_keep_their_cause_and_do_not_create_carrier_episodes() {
+        for cause in [
+            anyhow::Error::new(TunnelUnsupported("packet")),
+            MissingProtocolHandler(honk_config::types::NodeProtocol::Socks5).into(),
+            crate::fault::LocalRefusal::Capability.into(),
+        ] {
+            let carrier = QuicCarrierFault::default();
+            let e = carrier.classify_anyhow_io_error(cause.context("opening packet carrier"));
+            assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(packet_error_class(&e), PacketErrorClass::Rejected);
+            assert_eq!(
+                crate::fault::local_refusal(&e),
+                Some(crate::fault::LocalRefusal::Capability)
+            );
+            assert!(carrier.get().is_none());
+        }
+    }
+
+    #[test]
+    fn node_failure_cause_preserves_inner_shared_episode_under_outer_node_marker() {
+        let inner =
+            crate::SharedError::fanout(NodeFailure(anyhow::anyhow!("inner carrier drop")).into());
+        let expected_ep = inner.episode().expect("fanout has episode");
+        // Outer un-episoded NodeFailure wrapping inner SharedError(ep) must keep ep.
+        let wrapped = anyhow::Error::new(NodeFailure(
+            anyhow::Error::new(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                inner.clone(),
+            ))
+            .context("outer codec"),
+        ));
+        assert_eq!(
+            node_failure_episode(wrapped.as_ref()),
+            Some(Some(expected_ep))
+        );
+        assert_eq!(
+            crate::group::ScoreOutcome::from_error(&wrapped),
+            crate::group::ScoreOutcome::SharedNodeFailure(expected_ep)
+        );
+
+        // Ordinary TargetFailure takes precedence over lower node/shared causes.
+        let target = anyhow::Error::new(TargetFailure(wrapped));
+        assert_eq!(node_failure_episode(target.as_ref()), None);
+        assert_eq!(
+            crate::group::ScoreOutcome::from_error(&target),
+            crate::group::ScoreOutcome::TargetFailure
+        );
+
+        // Bare SharedError without NodeFailure/IntermediateTargetFailure does not promote.
+        let bare_shared = crate::SharedError::fanout(anyhow::anyhow!("bare shared"));
+        assert_eq!(node_failure_episode(&bare_shared), None);
+
+        // Standalone NodeFailure without SharedError stays Some(None).
+        let plain_node = anyhow::Error::new(NodeFailure(anyhow::anyhow!("plain node")));
+        assert_eq!(node_failure_episode(plain_node.as_ref()), Some(None));
+
+        // IntermediateTargetFailure wrapping TargetFailure + SharedError keeps Prefix & episode.
+        let intermediate = IntermediateTargetFailure::dial(
+            1,
+            anyhow::Error::new(TargetFailure(anyhow::Error::new(inner))),
+        );
+        assert_eq!(
+            dial_failure_scope(intermediate.as_ref()),
+            DialFailureScope::Prefix(1)
+        );
+        assert_eq!(
+            node_failure_episode(intermediate.as_ref()),
+            Some(Some(expected_ep))
+        );
+
+        // LocallyClosed is excluded from proxy carrier loss.
+        let local_close = quic_carrier_error(C::LocallyClosed.into());
+        assert!(!node_failure(&local_close));
+        let local_close_io = quic_carrier_io_error(io::Error::from(StreamError::ConnectionLost(
+            C::LocallyClosed,
+        )));
+        assert!(!io_node_failure(&local_close_io));
     }
 }

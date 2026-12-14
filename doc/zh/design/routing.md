@@ -11,6 +11,20 @@ IR；受限编译器把同一份 IR 编译成原生 eBPF 比较代码。内核�
 `RoutingInput -> RoutingDecision`。采用编译策略不代表 honk 把每个首包都送到用户
 态；native-direct 和已有流缓存路径仍在内核执行。
 
+物理 XDP Endpoint 也从同一规范有序策略生成 D1。hold/CT miss 后仅对 TCP 纯 SYN 或 UDP 求值。非 must Direct 只在 Rule mode、非 53 且 direct finality 成立时放行；`direct(must)` 的全部谓词可静态决定时也可放行 53。更早的 block/proxy 决策及无法静态决定的 domain/geosite 条件构成屏障；动态 group 不是终局 Direct。源 MAC 等静态事实可用，但 LAN pname 为 Missing：正向不匹配，否定匹配。mode 在运行时读取。见[网关参考](../reference/routing.md#xdp-endpoint-网关)。
+
+所有入口共用发布读栅栏。未来代等待对应快照提交，旧代不能修改状态。用户态后端不写 TC 域名表，重载不预填该表；仍发布路由计划、处理过期并维护网关表。
+
+## 网关验证与延迟绑定
+
+物理 XDP、辅助入口和 Host 出口程序自带 BTF。验证器将 `honk_gw_route` 作为 `BTF_FUNC_GLOBAL` 子程序独立验证一次，不再沿各条调用路径重复验证。路由函数的类型不依赖外部 `vmlinux` BTF。kfunc 仍需查找内核类型，OpenWrt 上的 TC 加载流程不变。
+
+`emit_process_names` 分块比较子串。仅 x86-64 和 AArch64 使用非对齐宽加载，其他架构按自然边界对齐。每个候选名称都将进程名长度重新载入 `R4`。输入过短时跳过该候选的剩余偏移，路径汇合时不再依赖 `R4` 的旧值。
+
+延迟绑定辅助接口或 Host 时，如果可选的 DNS 影子程序加载失败，`bind_member` 沿用重载的错误分类。`BPF_PROG_LOAD` 的错误中，只有影子候选的 `E2BIG` 归为 `verifier_budget`。文件描述符耗尽、内存不足、JIT 未启用和映射身份不符各有独立原因。设备消失或权限错误不会触发降级。
+
+发布器先关闭 DNS 纪元，等待读取者退出并保留未决仲裁，再将**所有成员**切换到静态路由。WAN 始终不接收 DNS 映射。切换完成前，内存和文件描述符预算必须能同时容纳两代资源。准备失败且链路控制权完好时，旧映射组以新纪元重新开放；失去链路控制权则停止捕获。切换成功后释放旧代并重试绑定一次。重试失败时，该成员保持未绑定，网关继续使用静态路由。
+
 ## 规则语义
 
 规范化的 IR 保存有序 RuleId、展示信息、条件和 outbound/mark/must 动作。priority

@@ -1,6 +1,7 @@
 use super::*;
 use honk_config::types::NodeProtocol;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
@@ -115,7 +116,7 @@ struct UdpAssociateTestServer {
     proxy_addr: SocketAddr,
     relay: tokio::net::UdpSocket,
     control_closed: oneshot::Receiver<()>,
-    close_control: Option<oneshot::Sender<()>>,
+    close_control: Option<oneshot::Sender<Option<u8>>>,
 }
 
 impl UdpAssociateTestServer {
@@ -123,7 +124,7 @@ impl UdpAssociateTestServer {
         self.close_control
             .take()
             .expect("control close signal may only be sent once")
-            .send(())
+            .send(None)
             .expect("SOCKS5 test control task is still running");
     }
 }
@@ -205,7 +206,9 @@ async fn run_udp_associate_test_server(mut reply: Vec<u8>) -> UdpAssociateTestSe
 
         let mut probe = [0u8; 1];
         tokio::select! {
-            _ = &mut close_control_rx => {}
+            signal = &mut close_control_rx => {
+                if let Ok(Some(byte))=signal { stream.write_all(&[byte]).await.unwrap(); }
+            }
             result = stream.read(&mut probe) => {
                 assert_eq!(result.unwrap(), 0, "control channel must only close");
             }
@@ -887,4 +890,36 @@ async fn target_refusals_are_scoped_only_to_valid_connect_replies() {
 }
 
 mod connect;
+mod datagram;
 mod shared_source;
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_policy_refuses_physical_udp_relay() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::socks5::tests::network_policy_refuses_physical_udp_relay",
+    ) {
+        return;
+    }
+    let server =
+        run_udp_associate_test_server(socks5_udp_associate_reply("192.0.2.1:41".parse().unwrap()))
+            .await;
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = count.clone();
+    crate::util::protect_tests::install(move |_| {
+        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+    });
+    let err = Socks5Handler::udp_association(
+        &socks5_test_node(server.proxy_addr),
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(err.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(crate::util::socket_protection_refused)
+    }));
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

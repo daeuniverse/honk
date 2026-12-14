@@ -60,7 +60,7 @@ The five rows whose Key is `— (not settable in dae syntax)` are internal field
 | `lan_interface` | `lan_interface` | `[]` | Comma-separated LAN interfaces whose hooks intercept forwarded traffic; see [Interface semantics](#interface-semantics). |
 | `wan_interface` | `wan_interface` | `[]` | Comma-separated WAN interfaces whose hooks intercept host-originated TCP and UDP; see [Interface semantics](#interface-semantics). |
 | `auto_config_kernel_parameter` | `auto_config_kernel_parameter` | `false` | Compatibility switch for automatic sysctl setup; see [`auto_config_kernel_parameter`](#auto_config_kernel_parameter). |
-| `nfqueue_enable` | `nfqueue_enable` | `true` | NFQUEUE hold for ambiguous LAN-forwarded UDP; see [`nfqueue_enable`](#nfqueue_enable). |
+| `nfqueue_enable` | `nfqueue_enable` | TC: `true`; XDP/TUN: `false` | NFQUEUE hold for ambiguous LAN-forwarded UDP; see [`nfqueue_enable`](#nfqueue_enable). |
 | `data_dir` | `data_dir` | `"/var/lib/honk"` | Root for generated state and relative runtime assets; see [Data directory and asset paths](#data-directory-and-asset-paths). |
 | `store_subscribe` | `store_subscribe` | `true` | Persist each last valid subscription body in `data_dir/state/honk.db` for startup recovery; reload carries active nodes without reading stored bodies. |
 | `tcp_check_url` | `tcp_check_url` | `["https://www.gstatic.com/generate_204"]` | TCP/HTTP health-check URLs; see [`tcp_check_url`](#tcp_check_url). |
@@ -109,6 +109,8 @@ Sets the startup log filter in `RUST_LOG` syntax, such as `info` or `'info,honk_
 A valid `RUST_LOG` takes precedence, followed by `--debug`, then this value.
 
 `info` covers runtime state: startup, reloads, health and subscriptions. The per-connection routing lines (`TCP connection`, `UDP connection`, eBPF offload) are `debug`, so a router's syslog is not flooded by traffic.
+
+UDP connection and offload decisions include `dscp` when known and `domain_verification`. `UDP blocked` identifies a policy block, including packet DNS on port 53; it is not a dial failure. `reason=auxiliary_retired` means the reply binding retired before the first send was confirmed. On Linux TC, ordinary UDP reply sockets request a 512 KiB send buffer; the shared port-53 socket for each family requests 2 MiB. The kernel may cap either request.
 
 A SIGHUP change requires a restart. A native API `log.level` PATCH replaces the filter until the next activation.
 
@@ -164,13 +166,15 @@ Hosts running systemd-networkd should prefer the explicit `IPv6AcceptRA=yes` in 
 
 Holds ambiguous LAN-forwarded UDP originals in NFQUEUE until userspace reaches a terminal decision. The setting requires the real eBPF backend.
 
-The startup downgrade logs `NFQUEUE is unavailable at startup; continuing with NFQUEUE staging disabled` with a `reason` field: `the mock eBPF backend was selected`, `honk-core was built without the ebpf feature`, or the fixed-queue preflight error. honk leaves the configuration file unchanged and keeps the setting off for the process.
+On XDP/TUN, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`.
+
+On TC, the startup downgrade logs `NFQUEUE is unavailable at startup; continuing with NFQUEUE staging disabled` with a `reason` field: `the mock eBPF backend was selected`, `honk-core was built without the ebpf feature`, or the fixed-queue preflight error. honk leaves the configuration file unchanged and keeps the setting off for the process.
 
 After the singleton instance handoff, honk logs a warning and disables the setting for the process, without rewriting the configuration, when the fixed queue is unavailable or a pre-admission queue, rules or health check fails. Installing the queue reclaims the reserved nftables table.
 
 Persistent token-generation recovery failures and [post-admission failures](../design/nfqueue.md#activation-and-scope) remain fatal.
 
-`experimental.udp_nfqueue.enabled` is deprecated; use `nfqueue_enable` instead. The old spelling is accepted with a migration warning, and `nfqueue_enable` wins when both are present.
+`experimental.udp_nfqueue.enabled` is deprecated; use `nfqueue_enable` instead. The old spelling is accepted with a migration warning, and on TC `nfqueue_enable` wins when both are present.
 
 A write or reload may still request `nfqueue_enable: true` while the effective value stays disabled, but only after an actual downgrade. A request that omits the key counts too, because its default is `true`. The downgrade is either an early startup downgrade (mock, no `ebpf` feature, or a failed fixed-queue preflight) or a late queue, rules or health downgrade before datapath admission. The requested source stays unchanged, but effective `false` persists for the process lifetime. Nothing retries activation automatically, so a restart is required to try again. Without a downgrade, toggles remain restart-only. [Common reload normalization](../design/control-plane.md#reload-and-runtime-generations) runs before fingerprint/no-op checks; native pre-write checks apply the same rule.
 
@@ -326,15 +330,23 @@ HTTP probes count any final status `200–499` as success, so a redirect or `404
 
 ## Shutdown
 
-Setting `shutdown_wait_connections: true` gives accepted connections up to five seconds to finish on an ordinary, healthy shutdown with an active runtime epoch. honk then closes and joins the remaining connections. Other cases skip this grace, which does not distinguish short and long connections.
+On the TC backend, setting `shutdown_wait_connections: true` gives accepted connections up to five seconds to finish on ordinary, healthy shutdown with an active runtime epoch; remaining connections are then closed and joined. Other cases skip this grace. It does not distinguish short and long connections.
 
 Shutdown uses the latest accepted configuration; rejected reloads preserve the previous value. The flag does not change reload retirement, DNS/state persistence, NFQUEUE/eBPF cleanup or the native API's independent [five-second HTTP grace](./api.md#native-api).
+
+
+The XDP backend closes capture admission and detaches its physical links before joining packet endpoint output/CQ teardown. This flag does not provide natural-completion grace for XDP packet TCP connections.
+
+TUN closes admission and removes its active capture routes before joined Endpoint
+cleanup, retaining blackhole guards throughout the drain. Normal confirmed stop
+then removes owned policy resources; failure keeps guards and the setup receipt.
+This flag supplies no natural-completion grace for TUN packet connections.
 
 This is neither a graceful restart nor a total exit deadline: [owned cleanup and blocking work](../design/control-plane.md#runtime-teardown) still have to finish.
 
 ## Socket marks
 
-`so_mark_from_dae: 0` (or omission) retains the historical effective mark `0x100`. A nonzero value replaces `0x100` instead of OR-ing with it. honk applies the mark exactly before connect/send, including proxy carriers, bootstrap/DNS traffic, health checks, subscriptions and UI downloads. The datapath bypass compares this exact configured value: merely containing bit `0x100` is not an exemption. Transparent listeners use the same mark for socket recognition; accepted TCP client sockets have it cleared. Standalone `dns.bind` ingress stays an ordinary unmarked local service.
+`so_mark_from_dae: 0` (or omission) retains the historical effective mark `0x100`. A nonzero value replaces `0x100` instead of OR-ing with it. honk applies the mark exactly before connect/send, including proxy carriers, bootstrap/DNS traffic, health checks, subscriptions and UI downloads. The datapath bypass compares this exact configured value: merely containing bit `0x100` is not an exemption. TC clears the inherited mark on accepted transparent TCP sockets. TUN and XDP Host set and verify the bypass mark on DNS, Clash and native API listeners before binding; accepted service sockets keep it. Required physical egress sockets propagate mark failures, including permission errors.
 
 The dae global scalar keeps honk's hexadecimal-first lexical parsing: `10` and `0x10` both mean 16. Malformed or overflowing text produces a diagnostic and falls back to raw `0`, hence effective `0x100`. Prefer explicit `0x` notation. This differs from [direct rule marks](./routing.md#policy-routing-marks), where unprefixed values are decimal and malformed values reject the configuration.
 
@@ -354,20 +366,20 @@ honk captures these inputs at startup. It rejects a reload that changes their ef
 
 DAE `check_tolerance` still updates URLTest group tolerances on reload. Group-specific check URLs and direct checks retain their existing live-update paths. Reloading `utls_imitate` stores the compatibility value but does not change the fingerprint.
 
-Score groups also run a QUIC handshake probe against the first `tcp_check_url`. It needs a URL starting with lowercase `https://`; otherwise the probe is off, Score uses its other probes, and the `quic_probe` degradation reports it. The QUIC target is built only at startup, so a reload that adds the first Score group reports reason `restart_required` until the next restart.
+Score groups also probe the first `tcp_check_url` with a QUIC handshake. Adding the first Score group by reload enables these probes without restarting. The URL must start with lowercase `https://`; otherwise Score uses its other probes and reports the `quic_probe` degradation.
 
 honk starts UDP DNS target initialization at startup, within the health-check timeout. A local refusal or an initialization timeout leaves the configured target pending for a later health cycle. There is no default substitution and no node-health penalty, and independent QUIC checks can continue. The first successfully resolved address stays pinned. Deferred resolution and the DNS exchange share one probe deadline. Ordinary resolution failures keep the existing default fallback.
 
 ## Traffic entry and interception
 
-honk receives traffic through eBPF TC hooks on the configured interfaces, not through a proxy port that clients connect to.
+TC is the default interception backend. Opt in to [Linux TUN Endpoint](#linux-tun-endpoint) through datapath configuration.
 
 - `lan_interface` hooks intercept traffic that LAN clients send through the host, for example clients that use it as their gateway.
 - `wan_interface` hooks intercept TCP and UDP that the host itself originates.
 - The datapath sends flows that need userspace handling through `dae0` into the `daens` namespace. There, `sk_lookup` assigns them to the transparent TCP or UDP listener on `tproxy_port`. NFQUEUE staging (`nfqueue_enable`) holds ambiguous LAN-forwarded UDP instead.
-- Interception requires the real eBPF backend; the mock backend intercepts nothing.
+- The mock backend intercepts nothing.
 
-honk has no TUN inbound, no `mixed-port`, no `redir-port`, and no HTTP or SOCKS inbound. The Clash API's `GET /configs` reports `port`, `socks-port` and `mixed-port` as `0` and `tun.enable` as `false`. Besides the transparent listeners, honk listens only on the optional [`dns.bind`](./dns.md#standalone-listener-bind) address and on the API listeners configured in [`experimental`](./experimental.md). The [packet walk](../design/overview.md#packet-walk) follows a flow through the hooks.
+honk provides no `mixed-port`, `redir-port`, HTTP or SOCKS proxy listeners. The Clash API's `GET /configs` reports `port`, `socks-port` and `mixed-port` as `0`. Its `tun` object reports the accepted TUN configuration, including `enable`. Readiness is reported separately. Besides transparent listeners, honk listens only on the optional [DNS listener](./dns.md#standalone-listener-bind) and the API listeners configured in [experimental](./experimental.md). See the [TC packet walk](../design/overview.md#packet-walk).
 
 ## Interface semantics
 
@@ -441,6 +453,316 @@ Other relative runtime paths preserve legacy installations as follows. Except fo
 ## Warm-up and dial budget
 
 `preconnect_node_count`, `udp_warm_node_count` and `max_concurrent_dials` take nonnegative integers such as `4`; `preconnect_node_count` also takes `auto` in any letter case. Anything else rejects the configuration with `invalid-config-value`. The three keys follow [Group design](../design/groups.md) for their group interaction.
+
+## Capture backend selection
+
+Omit `datapath` to keep the daemon on TC, or select TC explicitly with `datapath { tc {} }`. Select Linux XDP with an `xdp` block:
+
+```dae
+global {
+    dial_mode: ip
+}
+datapath {
+    xdp {
+        lan: lan0
+        wan: wan0
+    }
+}
+```
+
+Endpoint terminates relayed Direct TCP/UDP locally and opens new outbound sockets; selecting XDP does not make every packet a relay. See [migrating a flat datapath configuration](../../migration/en/datapath-v2.md).
+
+Interface roles are trusted ingress LAN/WAN zones, not execution dispositions;
+every discovered RX queue is required.
+Do not also set `global.lan_interface` or `global.wan_interface` for XDP.
+The backend, ordered LAN/WAN/Host lists (including LAN `?`) and effective device settings require restart. Unknown settings and unsupported traffic marks are rejected. `wan` is physical only; `lan` accepts physical roots or [auxiliary raw-IP links](#auxiliary-l3-lan).
+
+`datapath.xdp.xsk` accepts `copy`, `zerocopy`, or `auto` for physical capture. Omission remains forced ZeroCopy; Auto selects per member from its capabilities and required segments. Every bind is read back; a failed selected bind does not retry another mode. Omitted and explicit `zerocopy` are equivalent for reload; changing mode requires restart. TC and TUN reject an explicit mode. Host uses no AF_XDP queue.
+
+`datapath.xdp.workers` accepts `1` (default), `2`, `3` or `4` on XDP only. Changing the effective count requires a restart.
+For `W > 1`, at least one physical member must have `W` bidirectional queues and the inherited CPU affinity must contain at least `W` CPUs. Queues on different members do not add up. Host and auxiliary LANs do not supply physical queues.
+Each physical worker owns its queues and Stack shards. A separate async coordinator manages Host capture; Host-only capture starts no physical workers. Physical workers share the memory and flow limits and one optional Busy grant. Calibration covers every worker’s queue and CPU context.
+
+If the old deployment depended on Copy, set `xsk: copy` inside `xdp` before upgrading; omitted `xsk` does not fall back to Copy.
+
+JSON, TOML and YAML use one non-null backend object under `datapath`. An empty object or multiple backend keys is invalid; explicit TC is `{"datapath":{"tc":{}}}`. Interface lists are arrays of strings. These three examples select the same devices:
+
+```json
+{"datapath":{"xdp":{"lan":["eth1","wg0?"],"xsk":"auto"}}}
+```
+
+```toml
+[datapath.xdp]
+lan = ["eth1", "wg0?"]
+xsk = "auto"
+```
+
+```yaml
+datapath:
+  xdp:
+    lan: [eth1, "wg0?"]
+    xsk: auto
+```
+
+Domain predicates use the shared projection on trusted ingress. Physical ingress supplies the source MAC but no authenticated process fact. Without Host capture, pname uses Missing semantics and reports the existing `pname_routing` degradation; router-originated flows remain in the kernel. Endpoint permits numbered Ethernet and bond interfaces and checks all default routes for captured outputs at startup; the operator must maintain that condition at runtime. Physical FD-owned links detach on process exit; VLAN RX stripping bits changed by honk are restored on normal stop or startup failure, but remain off after SIGKILL. See [Full-XDP startup and limitations](../design/datapath.md).
+
+### Auxiliary L3 LAN
+
+```dae
+datapath {
+    xdp { lan: eth1, wg0? }
+}
+```
+
+`xdp.lan` can add a raw-IP ingress alongside at least one physical XDP LAN or WAN.
+Configure up to eight distinct auxiliary names. They do not count as physical
+workers or RX queues. The interface must actually carry bare IP (`ARPHRD_NONE`),
+have an MTU of at least 1280, and not be used by a default route. An Ethernet,
+PPP or GRE device is not admitted merely because of its name. The role is not
+available with TC or TUN. Host egress interfaces must be distinct. A physical
+interface that fails XDP admission never falls back to TCX.
+
+A missing `wg0?` starts in `waiting_link`; missing `wg0` or a present Ethernet `eth1?` rejects startup. A present, eligible but down link may wait with either spelling. After readiness both spellings rebind on recreation, but never to an incompatible replacement. An active binding uses TCX ingress
+and its own unnumbered, nonpersistent `honk-l3-<n>` TUN. Do not use those
+generated names for configured interfaces. honk creates no routes, policy
+rules or addresses for the internal TUN. It does not remove existing ingress
+filters: if Endpoint redirection would skip an existing legacy classifier,
+the auxiliary cannot bind. A WireGuard server listening on UDP port 53 on a
+*physical capture interface* needs an explicit static `direct(must)` traffic
+rule for that listener; the local-service exemption does not include port 53.
+
+### XDP Endpoint DNS projection
+
+`datapath.xdp.dns_projection` is an optional boolean for XDP with at least one `lan` or `host` interface. Omission and `true` enable projection; `false` disables it. A
+change to the effective value requires a restart. TC, TUN and XDP
+Endpoint without an eligible interface require omission. Either explicit boolean is
+rejected in those configurations. Duplicate declarations across merged sections
+or includes and explicit null in structured input are also rejected.
+
+LAN, auxiliary L3 LAN, Host, TUN, TC and the configured `dns.bind` listener share DNS routing facts within one control plane. Physical XDP WAN can answer port 53 but neither publishes nor consults these facts; a VLAN inherits its root role.
+
+A pure TCP SYN or complete UDP datagram to a port other than 53 can take the kernel route when the ordered policy selects unmarked `direct(must)`, or ordinary unmarked `direct` in Rule mode in any `dial_mode`. Missing, expired or conflicting facts do not authorize a new native flow; static D1 rules, including `:53 direct(must)`, are unchanged.
+
+A complete UDP datagram may have an empty payload or an IPv6 atomic fragment header. A first fragment that actually needs reassembly cannot acquire or renew DNS-native ownership: a new flow takes the Endpoint path, and an existing native-pending flow without a conntrack match drops that packet. Later fragments have no ports and follow the existing fragment verdict, not a new DNS decision. Static Direct and confirmed conntrack matches keep their original behavior.
+
+TCP and UDP share at most 8,192 DNS-native flows awaiting matching conntrack evidence. At capacity, a fresh flow competes for Endpoint ownership instead. Until conntrack takes over, a repeated SYN or subsequent datagram must still qualify under the current policy; loss of permission drops that packet rather than splitting a flow. If bounded checks cannot determine the owner during a same-flow race, only that packet is dropped. A matching conntrack entry or collection after 30 seconds of inactivity can retire a pending record; 30 seconds is not a guaranteed deletion time.
+
+With DNS projection enabled, observing `notrack` warns once per capture and sets [`notrack_observed`](./api.md); it does not disable projection. Unreachable or loopback-only rules and Host egress are unaffected. If a rule prevents conntrack on captured LAN or auxiliary L3 LAN traffic, non-SYN TCP can drop and distinct unconfirmed tuples can accumulate toward the 8,192 limit. Set `datapath.xdp.dns_projection: false` and restart in that case. Nonzero or unprovable zones remain fatal at startup and during periodic checks.
+
+### XDP Host Endpoint
+
+Use a build with `packet-ebpf` (also included by `ebpf`) to classify locally originated TCP/UDP on explicit egress interfaces:
+
+```dae
+datapath {
+    xdp { host: eth0 }
+}
+```
+
+Configure 1–4 distinct names. `lo`, `auto`, overlap with physical capture (including bond members and VLANs) or with an auxiliary LAN are rejected. See the [migration note](../../migration/en/gateway-host.md). A Host-only configuration needs no physical queue; a Host-only configuration therefore requires the default of one worker. Changing the interface list requires a restart.
+
+A supported Ethernet, VLAN, bridge or raw-IP egress (for example WireGuard) needs MTU 1280–65535 and ordinary GRO/GSO sizes. A missing device waits for a link; an incompatible device cannot acquire a hook. Each active egress owns one unnumbered, nonpersistent `honk-host-<n>` TUN. Do not add addresses, routes or packet-rewriting programs to these private devices. honk does not change main routes or require the host firewall to be empty.
+
+`ARPHRD_RAWIP` accepts an absent, empty or six-byte link address. Each transmitted IP packet may have no link header or one verified 14-byte Ethernet header; replies are always bare IP. Keep any carrier outside the capture tree, including carriers the device does not expose. Point-to-point `ipip`, `ip6tnl`, `sit` and IPv4 `gre` require fixed unicast endpoints and an explicit, nonoverlapping carrier in the same network namespace. `ip6gre`, multipoint or metadata GRE, GRE tap/ERSPAN, automatic SIT and `vti`/`vti6`/`bareudp` are not admitted. These rules do not widen auxiliary raw-IP LAN admission.
+
+Fixed tunnels do not support FOU/GUE. A carrier cannot be loopback, an unverifiable device (including a private TUN), or another configured Host interface; sibling VLANs may share an uncaptured lower interface.
+
+A PPP egress such as `pppoe0` must report `ARPHRD_PPP`, kind `ppp`, `POINTOPOINT` without `BROADCAST`, no hardware address or separate parent, MTU 1280–65535, and no BIG TCP. Keep its carrier, including its VLAN and master, out of both physical and auxiliary capture: RTNL does not identify the device behind the PPP channel. Deletion/recreation or a change of ifindex, administrative state or MTU triggers rebinding. An IP address change alone does not. Established TCP connections do not migrate to the replacement binding.
+
+Packets already proved Direct continue on the original socket. Endpoint traffic stays on its original binding; replies enter Linux on that egress. Process names are socket observations, not evidence of the caller of every `sendmsg`. In Host mode honk requires its effective bypass mark on originated sockets and management/DNS listeners. See [capture and ownership](../design/datapath.md#host-source-custody) for capacity and delayed packets. `datapath.tun` has its own independent `host_facts` contract.
+
+### Linux TUN Endpoint
+
+Select TUN explicitly with `datapath.tun`. honk creates and
+owns a new, nonpersistent Linux TUN. The resources below are chosen by the operator.
+
+```dae
+global {
+    so_mark_from_dae: 0x100
+    dial_mode: ip
+}
+datapath {
+    tun {
+        name: honk0
+        mtu: 1500
+        queues: 1
+        host_facts: true
+        address4: 198.18.0.1/32
+        address6: fd00:686f:6e6b:100::1/128
+        table: 202
+        rule_priority: 10000
+        capture {
+            0.0.0.0/0
+            ::/0
+        }
+    }
+}
+routing {
+    fallback: direct
+}
+```
+
+| `tun` field | Required value and admission |
+| --- | --- |
+| `name` | Required; 1–15 ASCII bytes from `[A-Za-z0-9_.-]`. `.`, `..`, `lo` and case-insensitive `auto` are rejected. The name must be unused in this network namespace; existing links are never adopted or replaced. |
+| `mtu` | Optional, default `1500`; integer `1280..=65535`. |
+| `queues` | Optional integer from 1 through 8, including non-powers of two. Defaults to 1. Counts above 1 require `host_facts: false`. Changes require restart. |
+| `address4` / `address6` | At least one required; exact host prefixes `/32` and `/128`. Unspecified, multicast, broadcast, mapped IPv6, link-local and duplicate local addresses are rejected. |
+| `table` | Required; `1..=0xfffffffe`, excluding `253..=255`. No existing route or rule may use this dedicated table. |
+| `rule_priority` | Required first priority P; `P >= 1` and checked `P+4 < 32766`. All five priorities `[P,P+4]` must be unused. |
+| `host_facts` | Optional strict boolean, default `false`. `true` requires `queues: 1`, a `packet-ebpf` build and real source capture. Changes require restart. |
+| `capture { ... }` | Required, 1–64 canonical CIDR networks in configured address families. Host bits and mutually containing redundant prefixes are rejected; entries are sorted and deduplicated. Only bare prefixes are accepted, without keyed entries or nested blocks. |
+
+TUN rejects XDP interface, binding and polling settings. Dae includes may extend the same `tun` block with distinct settings; a repeated field or `capture` block is an error. Structured input takes one `tun` object.
+
+Run on Linux with `/dev/net/tun`, permission to create/configure TUN and apply
+`SO_MARK`, and no `--mock-ebpf`. Leave NFQUEUE omitted or false and keep
+`global.lan_interface`/`wan_interface` empty. Nonzero traffic-rule/default marks
+and MAC predicates (including negations) are unsupported. Process-name predicates
+require single-queue HostFacts. All four dial modes remain available. See [pname](./routing.md#pname).
+
+For every enabled address family honk validates the standard priority-0 local
+rule and installs exactly five owned RPDB rules, where M is the effective
+`global.so_mark_from_dae`, T is `tun.table`, and P is `tun.rule_priority`:
+
+| Priority | Exact match | Action |
+| --- | --- | --- |
+| P | `fwmark M/0xffffffff` | `lookup main` |
+| P+1 | `fwmark M/0xffffffff` | `prohibit` |
+| P+2 | `iif <tun.name>` | `lookup main` |
+| P+3 | `iif <tun.name>` | `prohibit` |
+| P+4 | All traffic | `lookup T` |
+
+The system local rule runs first; ordinary system main/default rules at
+32766/32767 remain. Each capture prefix gets a static blackhole guard in T with
+metric 32760, then a metric-1024 unicast route through TUN only after Endpoint startup.
+No main-table copy or private-subnet exemption is synthesized. Daemon sockets
+escape through P/P+1; replies written to TUN enter the kernel as new interface
+ingress and use P+2/P+3. Missing main routes terminate instead of looping.
+
+Active capture uses metric 1024 for both families because Linux normalizes IPv6
+metric 0 and treats IPv4 delete metric 0 as a wildcard. This is a deliberate
+Linux representation adjustment from the initial metric-0 design. Exclusive
+creation, readback and deletion use the full route key: table, address family,
+prefix, output interface and metric. Blackhole guards remain metric 32760.
+
+The operator owns main/default routes, WAN/LAN addresses, NAT, firewall and
+forwarding switches, and must keep that topology stable. Each enabled family
+needs a usable source and non-TUN main uplink; main/default paths through TUN,
+extra local rules, rules before P, VRF/l3mdev, unknown selectors/actions and other
+references to T are rejected. Capture/reply legs must preserve the L3 policy
+input; external NAT equivalence is not established. Topology changes or lost
+notifications close capture; the watcher is not an atomic fence against a
+concurrent privileged route writer. Only the owned TUN gets `rp_filter=0` and
+explicit IPv6 NODAD addresses with automatic address generation/RA disabled.
+
+When IPv4 is enabled, TUN startup reads `net.ipv4.conf.all.rp_filter` before
+creating any resources. Values `0` and `2` are accepted; strict mode (`1`),
+unknown values and read failures reject startup. Set it to `0` or `2` before
+starting honk. Linux validates the source of locally delivered replies with a
+reverse lookup using `iif=lo` and the packet's mark (`0` for unmarked physical
+carrier replies). Under the TUN capture RPDB, that lookup reaches the capture
+route through TUN instead of the real ingress, so strict mode drops proxy/direct
+carrier replies. The effective setting is `max(all, interface)`, so the owned
+TUN's `0` cannot lower global `1`. honk never writes the global value or changes
+WAN/LAN `rp_filter` values. A later operator change to strict mode is not detected
+at runtime. IPv6-only TUN neither reads nor rejects this IPv4 setting; IPv6 has
+no equivalent `rp_filter` setting.
+
+Setup writes a create-new, nonsymlink, mode-0600 receipt at
+`<data_dir>/state/tun-<netns_cookie>-<instance_nonce>.json`. It records full source
+SHA, PID/starttime, namespace cookie, link/attachment identity and exact
+address/route/rule keys. Intent is persisted before each external mutation;
+ACK and Removed states are persisted and fsynced. It is evidence for exact
+operator cleanup, never authority to replay setup, adopt resources or delete an
+ambiguous object. See [TUN setup and teardown](../design/datapath.md#linux-tun-endpoint).
+
+Direct TCP/UDP is an explicit Endpoint relay: real TUN FD read → scoped Stack →
+canonical Router → new direct/proxy outbound → generated reply → the owning shard's FD.
+With `host_facts: true`, authenticated application-socket records carry their
+original source facts into a separate Host scope; witnessed unattributed records
+remain plain, not proven Transit. Process names are available only for authenticated
+Host sources when present: Missing does not match a positive predicate but matches
+its negation. Both scopes share one 384 MiB capture budget. Standalone and transparent DNS share routing facts. Source admission requires real support and fails closed;
+it does not fall back to plain on source errors. The original source expiry is not
+refreshed by read delay. Generated replies provide no original operation or
+pre-NAT/TTL equivalence.
+
+Changing the backend or any canonical TUN device setting, including `queues` and
+`host_facts`, requires a restart. Omission is equivalent to MTU 1500,
+`queues: 1` and `host_facts: false`. Policy/group/DNS/subscription/mode updates retain
+the FDs and scopes. Semantic `dns.bind` changes still require restart. Normal joined stop
+removes capture first, drains actual owners, then removes owned rules/guards and
+the receipt to restore main routing. Failure or unconfirmed cleanup retains
+blackholes, rules and receipt for stop-source inspection and exact cleanup;
+there is no automatic reopen, adoption or backend fallback.
+
+`/configs.tun` reports accepted configuration (`enable`, `device`, `mtu`,
+`stack: "honk"`); its IPv6 projection follows `address6`. These fields do not
+prove readiness. Readiness follows `capture_ready()`, lifecycle Running,
+`TUN datapath ready` and sd_notify; native datapath visibility remains unknown.
+
+### Bounded adaptive polling
+
+For XDP, `datapath.xdp.poll_mode` accepts `event` or `adaptive`. Omission selects the adaptive
+**policy**, not Busy operation: the owner starts in Event. Explicit `event` forbids
+active polling and can retain the identical complete tuning/calibration block for
+an Event-versus-adaptive comparison. TC/TUN reject either explicit mode (even `event`)
+and any `busy_poll` block. Polling and calibration changes are reloadable without
+changing device setup; they reset local qualification, not process quota or debt.
+
+`datapath.xdp.busy_poll` is an optional singleton block. When present, all nine integers
+below are required; there are no calibrated PPS defaults. Values use unsigned
+decimal integers, not duration strings or floating-point values.
+
+| Field | Type | Accepted safety/representation bounds |
+| --- | --- | --- |
+| `pps_enter` | `u32` | `1..=4294967295` |
+| `pps_exit` | `u32` | `0 <= pps_exit < pps_enter` |
+| `observation_window_us` | `u32` | `1..=60000000` microseconds |
+| `enter_windows` | `u16` | `2..=65535` consecutive complete windows |
+| `exit_windows` | `u16` | `1..=65535` consecutive complete windows |
+| `max_busy_us` | `u32` | `1..=1000` microseconds and `<= budget_us` |
+| `empty_rounds` | `u16` | `1..=65535` complete empty device rounds |
+| `budget_window_us` | `u32` | `1..=60000000` microseconds (W) |
+| `budget_us` | `u32` | `0 < budget_us < budget_window_us` (B) |
+
+The only optional child is `datapath.xdp.busy_poll.calibration`, also a singleton. All
+its fields are required when present: positive `schema: u16`, positive
+`counting_revision: u32`, `executable_sha256`, `context_sha256`, `parameter_sha256`,
+`status: candidate | qualified`, and `evidence_manifest_sha256`. Each of the four
+digests is exactly 64 lowercase hexadecimal characters. The consumer expects schema
+1/counting revision 1; well-formed other revisions remain Event with a mismatch
+reason, rather than being assumed compatible.
+
+For `candidate`, `evidence_manifest_sha256` binds the **already preregistered
+experiment manifest**, not a future empty promise of results. Candidate eligibility
+also requires the explicit process-start calibration-experiment opt-in; configuration
+reload cannot enable it. For `qualified`, the digest binds the reviewed completed
+qualification evidence manifest. Both statuses require exact executable, actual
+device/context and parameter binding. A digest/status is not a signature, fetched
+measurement, or proof of benefit; configuration supplies no manifest path or URL.
+
+Unknown keys/blocks, duplicate fields/blocks (including merged sections/includes),
+partial blocks, signs, fractions, overflow and invalid bounds reject admission.
+Typed adapters reject explicit `null` for optional XDP fields, including `xsk`.
+There is no global/top-level calibration alias or per-interface quota.
+
+Missing tuning/calibration, mismatched evidence, unavailable required context or
+unproven shared process accounting leave normal Event networking available with an
+eligibility reason. Busy additionally requires sustained separately measured RX or
+TX PPS, concrete pollable device obligations and process credit. RX counts proven
+admitted outcomes, not source receipts; TX counts complete producer publications,
+not descriptors/CQ events. One process ledger permits at most one Busy interval,
+starts with zero credit, charges full BOOTTIME elapsed (including stalls), retains
+debt across reloads and forfeits refill grants crossed by an outstanding interval.
+Busy ends at its bounds/deadlines and yields before reevaluation; quota alone never
+wakes an idle owner. Event processing is not a cap on useful work or total CPU.
+
+These are cooperative safety bounds, not measured thresholds or hard realtime
+guarantees. Clock continuity observations cannot exclude suspend below the retained
+non-atomic-read/resolution uncertainty. No throughput, latency, CPU or energy benefit
+is claimed without completed, reviewed evidence for the exact bound context.
 
 ## Related docs
 

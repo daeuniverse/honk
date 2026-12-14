@@ -23,7 +23,7 @@ use std::{
 use tokio::{net::TcpStream, sync::Semaphore, time::Instant};
 
 pub(super) struct UploadLane {
-    session: Arc<XhttpSession>,
+    pub(super) session: Arc<XhttpSession>,
     _permit: SessionPermit<XhttpSession>,
     available: Arc<Semaphore>,
 }
@@ -130,7 +130,7 @@ pub(super) async fn take_batch(
             }
             let bytes = state.bytes.split().freeze();
             drop(state);
-            flow.write.wake();
+            flow.wakers.write.wake();
             return Ok(Some(bytes));
         }
         if shutdown {

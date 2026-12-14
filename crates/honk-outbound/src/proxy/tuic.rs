@@ -1,26 +1,39 @@
 //! TUIC v5 proxy handler (QUIC)
 
+use crate::proxy::{
+    AtomicDatagrams, BatchSendError, PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture,
+};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow};
 use async_trait::async_trait;
+use bytes::{Buf, Bytes};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use honk_config::node::Node;
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt as _},
+    sync::mpsc,
+    time::Instant,
+};
 use tracing::debug;
 
-use crate::quic::defrag::Defragmenter;
-use crate::quic::{QuicClient, QuicConnState, now_secs, recv_read_exact as read_exact};
+use crate::quic::defrag::{
+    DATAGRAM_BATCH_SIZE, Defragmenter, DispatchOutcome, ReceiveMutex, SessionDispatch,
+    UDP_SESSION_QUEUE_CAP, compact_payload,
+};
+use crate::quic::{DatagramFrames, QuicClient, QuicConnState, now_secs};
 use crate::transport_quality::TransportQuality;
 
 use super::addr::{self, SocksAddr};
 use super::{
-    PacketOutbound, PacketTransport, ProbeableOutbound, ProxyStream, QuicSendToken, TcpOutbound,
-    WarmableOutbound,
+    PacketOutbound, PacketTransport, ProbeableOutbound, ProxyStream, TcpOutbound, WarmableOutbound,
 };
 
 const TUIC_VERSION: u8 = 0x05;
@@ -31,6 +44,10 @@ const CMD_DISSOCIATE: u8 = 0x03;
 const CMD_HEARTBEAT: u8 = 0x04;
 
 const ATYP_NONE: u8 = 0xff;
+const UNI_PAYLOAD_INIT_CAP: usize = 4096;
+const MAX_INFLIGHT_UNI_STREAMS: usize = 128;
+const UNI_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const UNI_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// sing-quic default heartbeat interval (`client.go:55-57`).
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -64,6 +81,10 @@ impl TuicAddr {
         }
     }
 
+    fn packet_header(&self) -> usize {
+        10 + self.encoded_len()
+    }
+
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
             TuicAddr::None => out.push(ATYP_NONE),
@@ -82,9 +103,9 @@ impl TuicAddr {
 
     /// Read an address from a QUIC stream (used for inbound UDP-over-stream
     /// packets).
-    async fn read_from_stream(recv: &mut quinn::RecvStream) -> io::Result<TuicAddr> {
+    async fn read_from_stream(recv: &mut (impl AsyncReadExt + Unpin)) -> io::Result<TuicAddr> {
         let mut atyp = [0u8; 1];
-        read_exact(recv, &mut atyp).await?;
+        recv.read_exact(&mut atyp).await?;
         if atyp[0] == ATYP_NONE {
             return Ok(TuicAddr::None);
         }
@@ -94,19 +115,10 @@ impl TuicAddr {
     }
 }
 
-/// An inbound UDP packet delivered to a session bridge.
-#[derive(Debug)]
-struct UdpInbound {
-    session_id: u16,
-    packet_id: u16,
-    frag_total: u8,
-    frag_id: u8,
-    addr: TuicAddr,
-    data: Vec<u8>,
-}
+type UdpInbound = crate::quic::defrag::Inbound<u16, TuicAddr>;
 
 /// Decode a PACKET frame body (everything after `[version, command]`).
-fn decode_udp_message(data: &[u8]) -> io::Result<UdpInbound> {
+fn decode_udp_message(data: Bytes) -> io::Result<UdpInbound> {
     if data.len() < 8 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -126,28 +138,37 @@ fn decode_udp_message(data: &[u8]) -> io::Result<UdpInbound> {
             "UDP message length mismatch",
         ));
     }
+    let payload_start = data.len() - size;
     Ok(UdpInbound {
         session_id,
         packet_id,
         frag_total,
         frag_id,
         addr,
-        data: cursor.to_vec(),
+        data: compact_payload(data, payload_start),
     })
 }
 
 /// Read a full PACKET frame (after `[version, command]`) from a uni stream.
-async fn read_udp_message_stream(recv: &mut quinn::RecvStream) -> io::Result<UdpInbound> {
+async fn read_udp_message_stream(recv: &mut (impl AsyncReadExt + Unpin)) -> io::Result<UdpInbound> {
     let mut fixed = [0u8; 8];
-    read_exact(recv, &mut fixed).await?;
+    recv.read_exact(&mut fixed).await?;
     let session_id = u16::from_be_bytes(fixed[0..2].try_into().expect("array length"));
     let packet_id = u16::from_be_bytes(fixed[2..4].try_into().expect("array length"));
     let frag_total = fixed[4];
     let frag_id = fixed[5];
     let size = u16::from_be_bytes(fixed[6..8].try_into().expect("array length")) as usize;
     let addr = TuicAddr::read_from_stream(recv).await?;
-    let mut data = vec![0u8; size];
-    read_exact(recv, &mut data).await?;
+    let data = if size == 0 {
+        Bytes::new()
+    } else {
+        let mut data = Vec::with_capacity(size.min(UNI_PAYLOAD_INIT_CAP));
+        recv.take(size as u64).read_to_end(&mut data).await?;
+        if data.len() != size {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        data.into()
+    };
     Ok(UdpInbound {
         session_id,
         packet_id,
@@ -156,6 +177,15 @@ async fn read_udp_message_stream(recv: &mut quinn::RecvStream) -> io::Result<Udp
         addr,
         data,
     })
+}
+
+async fn read_uni_packet(mut recv: impl AsyncReadExt + Unpin) -> Option<UdpInbound> {
+    let mut head = [0; 2];
+    recv.read_exact(&mut head).await.ok()?;
+    if head != [TUIC_VERSION, CMD_PACKET] {
+        return None;
+    }
+    read_udp_message_stream(&mut recv).await.ok()
 }
 
 /// Encode one PACKET frame (including the `[version, command]` head).
@@ -167,7 +197,7 @@ fn encode_udp_packet(
     addr: &TuicAddr,
     data: &[u8],
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(10 + addr.encoded_len() + data.len());
+    let mut out = Vec::with_capacity(addr.packet_header() + data.len());
     out.push(TUIC_VERSION);
     out.push(CMD_PACKET);
     out.extend_from_slice(&session_id.to_be_bytes());
@@ -189,14 +219,13 @@ fn fragment_udp_packets(
     addr: &TuicAddr,
     data: &[u8],
     max_datagram: usize,
-) -> anyhow::Result<Vec<Vec<u8>>> {
-    let first_header = 10 + addr.encoded_len();
+) -> anyhow::Result<DatagramFrames> {
+    let first_header = addr.packet_header();
     if first_header + data.len() <= max_datagram {
-        return Ok(vec![encode_udp_packet(
-            session_id, packet_id, 1, 0, addr, data,
-        )]);
+        let frame = encode_udp_packet(session_id, packet_id, 1, 0, addr, data);
+        return Ok(DatagramFrames::One(frame.into()));
     }
-    let cont_header = 10 + TuicAddr::None.encoded_len();
+    let cont_header = TuicAddr::None.packet_header();
     let first_cap = max_datagram.saturating_sub(first_header);
     let cont_cap = max_datagram.saturating_sub(cont_header);
     if first_cap == 0 || cont_cap == 0 {
@@ -212,28 +241,25 @@ fn fragment_udp_packets(
         let cap = if frag_id == 0 { first_cap } else { cont_cap };
         let end = (offset + cap).min(data.len());
         let frag_addr = if frag_id == 0 { addr } else { &TuicAddr::None };
-        out.push(encode_udp_packet(
+        let frame = encode_udp_packet(
             session_id,
             packet_id,
             frag_total as u8,
             frag_id as u8,
             frag_addr,
             &data[offset..end],
-        ));
+        );
+        out.push(frame.into());
         offset = end;
     }
-    Ok(out)
+    Ok(DatagramFrames::Many(out))
 }
 
 type SessionMap = Arc<parking_lot::Mutex<HashMap<u16, mpsc::Sender<UdpInbound>>>>;
 
-/// Per-session inbound queue depth. UDP semantics: when the bridge falls
-/// behind, excess datagrams are dropped (never queue unboundedly).
-const UDP_SESSION_QUEUE_CAP: usize = 256;
-
 /// Per-QUIC-connection protocol state (demux maps, counters, task set).
 struct TuicConnState {
-    conn: quinn::Connection,
+    conn: crate::quic::QuicConnection,
     /// UDP-over-stream fallback: the peer did not negotiate QUIC datagrams.
     udp_over_stream: bool,
     sessions: SessionMap,
@@ -257,10 +283,13 @@ impl QuicConnState for TuicConnState {
     fn enable_telemetry(&self) {
         self.path_health.enable_telemetry();
     }
+    fn path_health(&self) -> &Arc<crate::quic::QuicPathHealth> {
+        &self.path_health
+    }
 }
 
 impl TuicConnState {
-    fn new(conn: quinn::Connection) -> Self {
+    fn new(conn: crate::quic::QuicConnection) -> Self {
         let sessions: SessionMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let path_health = crate::quic::QuicPathHealth::new(&conn);
         let state = Self {
@@ -295,14 +324,8 @@ impl TuicConnState {
             if state.udp_over_stream {
                 None
             } else {
-                Some(Box::new(|conn: &quinn::Connection| {
-                    !matches!(
-                        conn.send_datagram(bytes::Bytes::from_static(&[
-                            TUIC_VERSION,
-                            CMD_HEARTBEAT,
-                        ])),
-                        Err(quinn::SendDatagramError::ConnectionLost(_))
-                    )
+                Some(Box::new(|conn: &crate::quic::QuicConnection| {
+                    conn.try_heartbeat(bytes::Bytes::from_static(&[TUIC_VERSION, CMD_HEARTBEAT]))
                 }))
             },
         );
@@ -321,71 +344,97 @@ impl TuicConnState {
     /// Inbound QUIC datagrams: PACKET frames are demultiplexed by session id
     /// (sing `loopMessages`, `client_packet.go:12-50`).
     async fn datagram_loop(
-        conn: quinn::Connection,
+        conn: crate::quic::QuicConnection,
         sessions: SessionMap,
         path_health: Arc<crate::quic::QuicPathHealth>,
     ) {
-        loop {
-            let data = match conn.read_datagram().await {
-                Ok(data) => data,
-                Err(_) => break,
-            };
-            if data.len() < 2 || data[0] != TUIC_VERSION {
-                continue;
-            }
-            match data[1] {
-                CMD_PACKET => {
-                    if let Ok(msg) = decode_udp_message(&data[2..]) {
-                        let tx = sessions.lock().get(&msg.session_id).cloned();
-                        if let Some(tx) = tx
-                            && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-                                tx.try_send(msg)
+        let mut batch = Vec::with_capacity(DATAGRAM_BATCH_SIZE);
+        let mut dispatch = SessionDispatch::default();
+        while conn
+            .read_datagrams(&mut batch, DATAGRAM_BATCH_SIZE)
+            .await
+            .is_ok()
+        {
+            for mut data in batch.drain(..) {
+                if data.len() < 2 || data[0] != TUIC_VERSION {
+                    continue;
+                }
+                match data[1] {
+                    CMD_PACKET => {
+                        data.advance(2);
+                        if let Ok(msg) = decode_udp_message(data)
+                            && dispatch.dispatch(&sessions, msg.session_id, msg)
+                                == DispatchOutcome::DroppedFull
                         {
                             path_health.record_session_rx_drop();
                         }
                     }
+                    CMD_HEARTBEAT => {}
+                    other => debug!("TUIC: ignoring unknown datagram command {other:#x}"),
                 }
-                CMD_HEARTBEAT => {}
-                other => debug!("TUIC: ignoring unknown datagram command {other:#x}"),
             }
         }
         // Connection died: drop all session senders so bridges terminate.
+        dispatch.clear();
         sessions.lock().clear();
     }
 
     /// Inbound uni streams carry one PACKET frame each in UDP-over-stream
     /// mode (sing `loopUniStreams`, `client_packet.go:52-93`).
     async fn uni_stream_loop(
-        conn: quinn::Connection,
+        conn: crate::quic::QuicConnection,
         sessions: SessionMap,
         path_health: Arc<crate::quic::QuicPathHealth>,
     ) {
+        Self::uni_stream_loop_with_timeout(conn, sessions, path_health, UNI_STREAM_READ_TIMEOUT)
+            .await;
+    }
+
+    async fn uni_stream_loop_with_timeout(
+        conn: crate::quic::QuicConnection,
+        sessions: SessionMap,
+        path_health: Arc<crate::quic::QuicPathHealth>,
+        read_timeout: Duration,
+    ) {
+        let mut dispatch = SessionDispatch::default();
+        let mut in_flight = FuturesUnordered::new();
+        let mut next_full_log = Instant::now();
+        let mut next_timeout_log = next_full_log;
+        let mut timeouts = 0u64;
         loop {
-            let mut recv = match conn.accept_uni().await {
-                Ok(recv) => recv,
-                Err(_) => break,
-            };
-            let sessions = Arc::clone(&sessions);
-            let path_health = Arc::clone(&path_health);
-            let _ = crate::runtime::spawn_owned(async move {
-                let mut head = [0u8; 2];
-                if read_exact(&mut recv, &mut head).await.is_err() {
-                    return;
-                }
-                if head[0] != TUIC_VERSION || head[1] != CMD_PACKET {
-                    return;
-                }
-                if let Ok(msg) = read_udp_message_stream(&mut recv).await {
-                    let tx = sessions.lock().get(&msg.session_id).cloned();
-                    if let Some(tx) = tx
-                        && let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
-                            tx.try_send(msg)
-                    {
-                        path_health.record_session_rx_drop();
+            tokio::select! {
+                biased;
+                _ = conn.closed() => break,
+                Some(outcome) = in_flight.next(), if !in_flight.is_empty() => match outcome {
+                    Ok(Some(msg)) => {
+                        let msg: UdpInbound = msg;
+                        if dispatch.dispatch(&sessions, msg.session_id, msg) == DispatchOutcome::DroppedFull {
+                            path_health.record_session_rx_drop();
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(_) => {
+                        timeouts += 1;
+                        let now = Instant::now();
+                        if now >= next_timeout_log {
+                            let expired = std::mem::take(&mut timeouts);
+                            debug!(expired, "TUIC inbound uni stream read timed out");
+                            next_timeout_log = now + UNI_LOG_INTERVAL;
+                        }
+                    }
+                },
+                accept = conn.accept_uni(), if in_flight.len() < MAX_INFLIGHT_UNI_STREAMS => {
+                    let Ok(recv) = accept else { break };
+                    in_flight.push(tokio::time::timeout(read_timeout, read_uni_packet(recv)));
+                    if in_flight.len() == MAX_INFLIGHT_UNI_STREAMS && Instant::now() >= next_full_log {
+                        tracing::warn!(limit = MAX_INFLIGHT_UNI_STREAMS, "TUIC inbound uni stream limit reached");
+                        next_full_log = Instant::now() + UNI_LOG_INTERVAL;
                     }
                 }
-            });
+            }
         }
+        drop(in_flight);
+        dispatch.clear();
     }
 }
 
@@ -418,7 +467,10 @@ impl TuicClient {
     async fn connection(
         &self,
         connect_timeout: Duration,
-    ) -> anyhow::Result<(quinn::Connection, Arc<TuicConnState>)> {
+    ) -> anyhow::Result<(
+        crate::quic::QuicConnection,
+        Arc<crate::quic::TrackedState<TuicConnState>>,
+    )> {
         let uuid = self.uuid;
         let password = &self.password;
         self.quic
@@ -444,7 +496,7 @@ impl TuicHandler {
     async fn build_client(
         &self,
         node: &Node,
-        profiles: Option<Arc<crate::quic::AdaptiveFlowProfiles>>,
+        slot: Option<&crate::runtime::QuicRuntime>,
     ) -> anyhow::Result<Arc<TuicClient>> {
         let tuic = node.tuic().unwrap();
         let uuid_str = tuic
@@ -454,7 +506,6 @@ impl TuicHandler {
         let uuid = uuid::Uuid::parse_str(uuid_str)
             .with_context(|| format!("TUIC node '{}': invalid uuid", node.name))?;
         let password = tuic.password.as_deref().unwrap_or("").to_string();
-        let server_name = node.tls_server_name().into_owned();
         // ALPN override from the share link (`alpn=h3`, comma-separated);
         // servers configured without `tuic` in their ALPN list reject the
         // handshake at the TLS layer otherwise.
@@ -471,19 +522,18 @@ impl TuicHandler {
             alpn.push(b"tuic");
         }
         let options = crate::quic::QuicClientOptions {
-            congestion: Some(crate::quic::congestion_factory(tuic.congestion.as_deref())),
+            congestion: crate::quic::QuicCongestion::named(tuic.congestion.as_deref()),
             // Keep both protocol and QUIC PING liveness in fallback mode.
             keep_alive: Some(HEARTBEAT_INTERVAL),
-            stream_receive_window: Some(tuic.init_stream_recv_window.unwrap_or(8 << 20)),
-            conn_receive_window: Some(tuic.init_conn_recv_window.unwrap_or(8 << 20)),
-            disable_mtu_discovery: tuic.quic.disable_mtu_discovery,
+            stream_window: tuic.init_stream_recv_window.unwrap_or(8 << 20),
+            conn_window: tuic.init_conn_recv_window.unwrap_or(8 << 20),
             max_udp_payload_size: tuic.quic.mtu,
+            disable_pmtud: tuic.quic.disable_mtu_discovery,
+            ..Default::default()
         };
         let config = crate::quic::client_config(node, &alpn, options).await?;
         Ok(Arc::new(TuicClient {
-            quic: QuicClient::new(node.host().to_string(), node.port, server_name, config)
-                .with_flow_control_profiles(profiles)
-                .with_max_udp_payload_size(tuic.quic.mtu.unwrap_or(1252)),
+            quic: QuicClient::for_runtime(node.host(), node.port, config, slot),
             uuid: *uuid.as_bytes(),
             password,
         }))
@@ -493,9 +543,9 @@ impl TuicHandler {
         &self,
         runtime: &crate::runtime::NodeRuntime,
     ) -> anyhow::Result<Arc<TuicClient>> {
-        let profiles = runtime.quic_flow_control_profiles()?;
+        let slot = runtime.quic()?;
         runtime
-            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(profiles)))
+            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(slot)))
             .await
     }
 
@@ -522,14 +572,9 @@ impl TuicHandler {
                     header.push(TUIC_VERSION);
                     header.push(CMD_CONNECT);
                     addr.encode(&mut header);
-                    send.write_all(&header)
+                    super::transport::write_request(&mut send, &header)
                         .await
                         .context("TUIC: send CONNECT")?;
-                    if let Some(observer) = crate::runtime::flow_observation::current() {
-                        observer.milestone_once(
-                            crate::runtime::flow_observation::Milestone::TargetRequestSent,
-                        );
-                    }
                     Ok((send, recv))
                 }
             },
@@ -537,11 +582,7 @@ impl TuicHandler {
             "TUIC",
         )
         .await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 
     async fn udp_transport_via_client(
@@ -550,6 +591,7 @@ impl TuicHandler {
         target: SocketAddr,
         target_domain: Option<&str>,
         connect_timeout: Duration,
+        observe_request: bool,
     ) -> anyhow::Result<Arc<TuicUdpTransport>> {
         let target_addr = TuicAddr::new(target, target_domain)?;
         loop {
@@ -569,89 +611,42 @@ impl TuicHandler {
                 state,
                 session_id,
                 packet_id: AtomicU16::new(0),
-                rx: tokio::sync::Mutex::new(rx),
-                defrag: tokio::sync::Mutex::new(Defragmenter::new(u16::MAX as usize)),
+                rx: ReceiveMutex::new((rx, Defragmenter::new(u16::MAX as usize))),
+                backlog: AtomicBool::new(false),
                 target_addr,
+                reply_ports: Default::default(),
                 target,
-                request_observer: parking_lot::Mutex::new(
-                    crate::runtime::flow_observation::current(),
-                ),
+                request_observer: observe_request
+                    .then(crate::runtime::flow_observation::target_observer)
+                    .flatten(),
             }));
         }
     }
 
-    pub async fn prepare_udp_source(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-        speculative: bool,
-    ) -> anyhow::Result<super::PreparedUdpTransport<TuicUdpTransport>> {
-        if !speculative {
-            let client = self.client_for_runtime(&runtime).await?;
-            let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout)
-                .await?;
-            *transport.request_observer.lock() = None;
-            return Ok(super::PreparedUdpTransport::ready(transport));
-        }
-        let profiles = runtime.quic_flow_control_profiles()?;
-        let client = self
-            .build_client(runtime.node.as_ref(), Some(profiles))
-            .await?;
-        super::prepare_detached_quic_transport(runtime, client, |client| async move {
-            let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout)
-                .await?;
-            *transport.request_observer.lock() = None;
-            Ok(transport)
-        })
-        .await
-    }
-
-    async fn send_udp(
-        state: &TuicConnState,
-        session_id: u16,
-        packet_id: u16,
-        addr: &TuicAddr,
-        data: &[u8],
+    async fn send_udp_stream(
+        conn: &crate::quic::QuicConnection,
+        pkt: &[u8],
         admitted: Option<&AtomicBool>,
+        mut current: crate::proxy::PacketAuthority<'_>,
     ) -> anyhow::Result<()> {
-        state.touch();
-        if state.udp_over_stream {
-            // One uni stream per packet (sing `writePacket` udpStream branch).
-            let pkt = encode_udp_packet(session_id, packet_id, 1, 0, addr, data);
-            let mut stream = state.conn.open_uni().await?;
-            let mut remaining = pkt.as_slice();
-            while !remaining.is_empty() {
-                let written = stream.write(remaining).await?;
-                if written == 0 {
-                    return Err(io::Error::from(io::ErrorKind::WriteZero).into());
-                }
-                if let Some(admitted) = admitted {
-                    admitted.store(true, Ordering::Release);
-                }
-                remaining = &remaining[written..];
+        let mut stream = conn.open_uni().await?;
+        let mut remaining = pkt;
+        while !remaining.is_empty() {
+            let written =
+                crate::proxy::while_current(current.take(), stream.write(remaining)).await?;
+            if written == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero).into());
             }
-            stream.finish()?;
-            return Ok(());
-        }
-        let max_datagram = state.conn.max_datagram_size().unwrap_or(1200);
-        for pkt in fragment_udp_packets(session_id, packet_id, addr, data, max_datagram)? {
-            state
-                .conn
-                .send_datagram_wait(bytes::Bytes::from(pkt))
-                .await
-                .map_err(io::Error::other)?;
             if let Some(admitted) = admitted {
                 admitted.store(true, Ordering::Release);
             }
+            remaining = &remaining[written..];
         }
+        stream.finish()?;
         Ok(())
     }
 
-    async fn send_dissociate(conn: &quinn::Connection, session_id: u16) {
+    async fn send_dissociate(conn: &crate::quic::QuicConnection, session_id: u16) {
         if let Ok(mut stream) = conn.open_uni().await {
             let mut buf = Vec::with_capacity(4);
             buf.push(TUIC_VERSION);
@@ -680,6 +675,8 @@ impl WarmableOutbound for TuicHandler {
         warm.await
     }
 }
+
+super::packet::quic_udp_outbound!(TuicHandler, TuicUdpTransport);
 
 #[async_trait]
 impl TcpOutbound for TuicHandler {
@@ -720,54 +717,6 @@ impl TcpOutbound for TuicHandler {
 }
 
 #[async_trait]
-impl PacketOutbound for TuicHandler {
-    async fn dial_udp_transport(
-        &self,
-        node: &Node,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        let client = self.build_client(node, None).await?;
-        Ok(self
-            .udp_transport_via_client(client, target, target_domain, connect_timeout)
-            .await?)
-    }
-
-    async fn dial_udp_transport_runtime(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        let client = self.client_for_runtime(&runtime).await?;
-        Ok(self
-            .udp_transport_via_client(client, target, target_domain, connect_timeout)
-            .await?)
-    }
-
-    async fn dial_udp_transport_speculative_runtime(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<super::PreparedUdpTransport> {
-        let profiles = runtime.quic_flow_control_profiles()?;
-        let client = self
-            .build_client(runtime.node.as_ref(), Some(profiles))
-            .await?;
-        super::prepare_detached_quic_transport(runtime, client, |client| async move {
-            Ok(self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout)
-                .await? as Arc<dyn PacketTransport>)
-        })
-        .await
-    }
-}
-
-#[async_trait]
 impl ProbeableOutbound for TuicHandler {
     async fn test_connectivity(&self, node: &Node) -> bool {
         match self.build_client(node, None).await {
@@ -788,14 +737,15 @@ impl ProbeableOutbound for TuicHandler {
 /// not negotiated) and inbound frames arrive through the connection's
 /// session demux queue.
 pub struct TuicUdpTransport {
-    state: Arc<TuicConnState>,
+    state: Arc<crate::quic::TrackedState<TuicConnState>>,
     session_id: u16,
     packet_id: AtomicU16,
-    rx: tokio::sync::Mutex<mpsc::Receiver<UdpInbound>>,
-    defrag: tokio::sync::Mutex<Defragmenter>,
+    rx: ReceiveMutex<(mpsc::Receiver<UdpInbound>, Defragmenter)>,
+    backlog: AtomicBool,
     target_addr: TuicAddr,
+    reply_ports: super::addr::ReplyPorts,
     target: SocketAddr,
-    request_observer: parking_lot::Mutex<Option<crate::runtime::flow_observation::FlowObserver>>,
+    request_observer: Option<crate::runtime::flow_observation::FlowObserver>,
 }
 
 impl std::fmt::Debug for TuicUdpTransport {
@@ -809,6 +759,9 @@ impl std::fmt::Debug for TuicUdpTransport {
 
 impl Drop for TuicUdpTransport {
     fn drop(&mut self) {
+        self.state
+            .conn
+            .forget_datagram_writer(u32::from(self.session_id));
         self.state.sessions.lock().remove(&self.session_id);
         self.state.open.fetch_sub(1, Ordering::Relaxed);
         let conn = self.state.conn.clone();
@@ -819,95 +772,84 @@ impl Drop for TuicUdpTransport {
     }
 }
 
-#[async_trait]
+impl crate::proxy::MultiTargetTransport for TuicUdpTransport {
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
+    }
+
+    fn atomic_datagrams(&self) -> Option<&dyn AtomicDatagrams> {
+        (!self.state.udp_over_stream).then_some(self)
+    }
+
+    fn carrier_addr(&self) -> Option<std::net::SocketAddr> {
+        Some(self.server_addr())
+    }
+    fn is_interruption(&self, _: &std::io::Error) -> bool {
+        false
+    }
+}
+
+impl AtomicDatagrams for TuicUdpTransport {
+    fn poll_send_batch(
+        &self,
+        cx: &mut Context<'_>,
+        target: SocketAddr,
+        domain: Option<&str>,
+        payloads: &[&[u8]],
+    ) -> Poll<Result<usize, BatchSendError>> {
+        let addr = self.address(target, domain)?;
+        self.state.udp_path().poll_applications(
+            cx,
+            self.session_id.into(),
+            payloads,
+            addr.packet_header(),
+            u16::MAX.into(),
+            |data| encode_udp_packet(self.session_id, self.next_packet(), 1, 0, &addr, data).into(),
+        )
+    }
+}
+
 impl PacketTransport for TuicUdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }
     fn allows_full_cone_replies(&self) -> bool {
         true
     }
-    fn send_timeout(&self) -> Duration {
-        self.state.path_health.send_timeout()
-    }
-    fn record_quic_send_started(&self) -> QuicSendToken {
-        self.state.path_health.record_send_started(&self.state.conn)
-    }
-    fn record_quic_send_success(&self, token: QuicSendToken) {
-        self.state
-            .path_health
-            .record_send_success(token, &self.state.conn);
-    }
-    fn record_quic_send_timeout(&self, token: QuicSendToken) {
-        if self
-            .state
-            .path_health
-            .record_send_timeout(token, &self.state.conn)
-        {
-            crate::quic::record_quic_send_timeout();
-        }
-    }
-    fn record_quic_send_failure(&self, token: QuicSendToken) {
-        self.state.path_health.record_send_failure(token);
-    }
-
-    fn quic_path_stalled(&self) -> bool {
-        self.state.path_health.is_stalled()
+    fn quic_path(&self) -> Option<crate::quic::QuicPathRef<'_>> {
+        Some(self.state.udp_path())
     }
     fn send_timeout_is_congestion(&self) -> bool {
         !self.state.udp_over_stream
     }
 
-    async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        self.send_to(self.target, self.target_domain(), data, None)
-            .await
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        let (target, domain) = send.target(self.target, self.target_domain());
+        self.send_to(target, domain, send.data, send.admitted, send.current)
     }
 
-    async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        loop {
-            let msg = self.rx.lock().await.recv().await.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    super::NodeFailure(
-                        self.state
-                            .conn
-                            .close_reason()
-                            .map(anyhow::Error::new)
-                            .unwrap_or_else(|| anyhow::anyhow!("TUIC connection closed")),
-                    ),
-                )
-            })?;
-            let peer = match &msg.addr {
-                TuicAddr::Addr(SocksAddr::V4(peer)) => Some((*peer).into()),
-                TuicAddr::Addr(SocksAddr::V6(peer)) => Some((*peer).into()),
-                TuicAddr::Addr(SocksAddr::Domain(domain, port)) => {
-                    let Some(peer) = super::addr::dialed_domain_peer(
-                        self.target_domain(),
-                        self.target,
-                        domain,
-                        *port,
-                    ) else {
-                        continue;
-                    };
-                    Some(peer)
-                }
-                TuicAddr::None if msg.frag_id != 0 => None,
-                _ => continue,
-            };
-            let complete = self.defrag.lock().await.feed(
-                msg.packet_id,
-                msg.frag_id,
-                msg.frag_total,
-                peer,
-                msg.data,
-            );
-            if let Some((data, peer)) = complete {
-                let len = data.copy_to(buf).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "TUIC packet exceeds buffer")
-                })?;
-                return Ok((len, peer));
-            }
-        }
+    fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        crate::quic::defrag::receive(
+            &self.rx,
+            &self.backlog,
+            slots,
+            move |addr, frag| match addr {
+                TuicAddr::Addr(addr) => addr
+                    .reply_peer(self.target_domain(), self.target, &self.reply_ports)
+                    .map(Some),
+                TuicAddr::None => (frag != 0).then_some(None),
+            },
+            "TUIC packet exceeds buffer",
+            move || self.state.udp_path().demux_closed("TUIC connection closed"),
+        )
+    }
+
+    fn receive_backlog(&self) -> bool {
+        self.backlog.load(Ordering::Acquire)
     }
 }
 
@@ -923,44 +865,81 @@ impl TuicUdpTransport {
         }
     }
 
-    pub async fn send_to(
-        &self,
+    fn address(&self, target: SocketAddr, domain: Option<&str>) -> io::Result<Cow<'_, TuicAddr>> {
+        if target == self.target && domain == self.target_domain() {
+            Ok(Cow::Borrowed(&self.target_addr))
+        } else {
+            TuicAddr::new(target, domain).map(Cow::Owned)
+        }
+    }
+
+    fn next_packet(&self) -> u16 {
+        self.state.touch();
+        self.packet_id
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1)
+    }
+
+    pub fn send_to<'a>(
+        &'a self,
         target: SocketAddr,
         target_domain: Option<&str>,
         data: &[u8],
-        admitted: Option<&AtomicBool>,
-    ) -> io::Result<()> {
-        if data.len() > u16::MAX as usize {
-            return Err(super::PacketRejection::InvalidSize.into());
-        }
-        let stored_domain = self.target_domain();
-        let address;
-        let addr = if target == self.target && target_domain == stored_domain {
-            &self.target_addr
-        } else {
-            address = TuicAddr::new(target, target_domain)?;
-            &address
+        admitted: Option<&'a AtomicBool>,
+        current: crate::proxy::PacketAuthority<'a>,
+    ) -> SendUdpFuture<'a> {
+        let prepare = || -> io::Result<_> {
+            if data.len() > u16::MAX as usize {
+                return Err(super::PacketRejection::InvalidSize.into());
+            }
+            let addr = self.address(target, target_domain)?;
+            let packet_id = self.next_packet();
+            if self.state.udp_over_stream {
+                return Ok(Err(encode_udp_packet(
+                    self.session_id,
+                    packet_id,
+                    1,
+                    0,
+                    &addr,
+                    data,
+                )));
+            }
+            let max = self.state.conn.max_datagram_size().unwrap_or(1200);
+            fragment_udp_packets(self.session_id, packet_id, &addr, data, max)
+                .map(Ok)
+                .map_err(|e| {
+                    self.state
+                        .path_health
+                        .carrier_fault
+                        .classify_anyhow_io_error(e)
+                })
         };
-        let packet_id = self
-            .packet_id
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        TuicHandler::send_udp(
-            &self.state,
-            self.session_id,
-            packet_id,
-            addr,
-            data,
-            admitted,
-        )
-        .await
-        .map_err(|error| io::Error::other(crate::SharedError::new(error)))
-        .map_err(super::quic_carrier_io_error)?;
-        let captured = self.request_observer.lock().take();
-        if let Some(observer) = crate::runtime::flow_observation::current().or(captured) {
-            observer.milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);
+        match prepare() {
+            Ok(Ok(frames)) => frames.send(
+                &self.state.conn,
+                &self.state.path_health,
+                admitted,
+                self.request_observer.as_ref(),
+                current,
+            ),
+            Ok(Err(frame)) => SendUdpFuture::stateful(async move {
+                TuicHandler::send_udp_stream(&self.state.conn, &frame, admitted, current)
+                    .await
+                    .map_err(|e| {
+                        self.state
+                            .path_health
+                            .carrier_fault
+                            .classify_anyhow_io_error(e)
+                    })?;
+                if let Some(observer) = &self.request_observer {
+                    observer.milestone_once(
+                        crate::runtime::flow_observation::Milestone::TargetRequestSent,
+                    );
+                }
+                Ok(())
+            }),
+            Err(e) => SendUdpFuture::stateful(std::future::ready(Err(e))),
         }
-        Ok(())
     }
 }
 

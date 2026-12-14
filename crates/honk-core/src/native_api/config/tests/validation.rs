@@ -1,6 +1,75 @@
 use super::*;
 
 #[tokio::test]
+async fn config_sources_report_the_direct_parent_only_in_the_listing() {
+    let fixture = Fixture::new_custom(Access::Admin, false, |_, files| {
+        let main = files.get_mut("main.dae").unwrap();
+        *main = main.replace(" 'locked.dae'\n", "");
+        files.insert("editable.dae", "include { 'locked.dae' }\n".into());
+    })
+    .await;
+    let config = fixture.get(CONFIG).await;
+    let main = source(&config, &fixture.originals["main.dae"]);
+    let child = source(&config, &fixture.originals["editable.dae"]);
+    let leaf = source(&config, &fixture.originals["locked.dae"]);
+    assert_eq!(main.get("parent_source_id"), Some(&Value::Null));
+    assert_eq!(child["parent_source_id"], main["id"]);
+    assert_eq!(leaf["parent_source_id"], child["id"]);
+    assert!(
+        fixture
+            .get(&source_path(leaf))
+            .await
+            .get("parent_source_id")
+            .is_none()
+    );
+    fixture.shutdown().await;
+}
+
+#[test]
+fn diagnostic_spans_use_original_utf8_bytes_and_exclusive_end_positions() {
+    use honk_config::diagnostic::{DetailedDiagnostic, SafeValue, SettingPath};
+
+    let path = PathBuf::from("source.dae");
+    let text = "#猫\r\n#é\r\nglobal {}\r\n";
+    let loaded = honk_config::parser::parse_dae_sources(
+        &[(path.clone(), Arc::from(text))],
+        SourceLimits::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let ids = HashMap::from([(path, "original".to_owned())]);
+    let mut diag = DetailedDiagnostic::warning(
+        "test",
+        loaded.sources[0].source.clone(),
+        SettingPath::new("config"),
+        SafeValue::Redacted,
+        "test",
+    );
+    diag.entry_index = Some(99);
+    let project =
+        |d: &DetailedDiagnostic| super::super::project_diagnostic(d, &loaded.sources, &ids, None);
+    for (start, end, coords) in [
+        (1, 9, [1, 2, 2, 4]),
+        (9, 9, [2, 4, 2, 4]),
+        (text.len(), text.len(), [4, 1, 4, 1]),
+    ] {
+        diag.span = Some(start..end);
+        let row = project(&diag);
+        let [sl, sc, el, ec] = coords;
+        assert_eq!(
+            row["span"],
+            json!({"start_line":sl,"start_column":sc,"end_line":el,"end_column":ec})
+        );
+        assert_eq!((&row["line"], &row["column"]), (&json!(sl), &json!(sc)));
+    }
+    for (start, end) in [(9, 1), (0, text.len() + 1)] {
+        diag.span = Some(start..end);
+        let row = project(&diag);
+        assert!(row["span"].is_null() && row["line"].is_null() && row["column"].is_null());
+    }
+}
+
+#[tokio::test]
 async fn validation_is_offline_readonly_and_distinguishes_syntax_from_full_admission() {
     let fixture = Fixture::new(Access::Admin, false).await;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -280,7 +349,7 @@ async fn failed_reload_reports_the_diagnostics_of_the_file_on_disk() {
     let before = fixture.get(CONFIG).await;
     std::fs::write(
         fixture.path("locked.dae"),
-        "group {\n  broken {\n    policy: honk\n  }\n}\n",
+        "group {\r\n  broken {\r\n\u{3000}policy: honk\r\n  }\r\n}\r\n",
     )
     .unwrap();
     let operation = accepted(fixture.request(Method::POST, RELOAD).send().await.unwrap()).await;
@@ -293,6 +362,11 @@ async fn failed_reload_reports_the_diagnostics_of_the_file_on_disk() {
     let row = rows.iter().find(|row| row["level"] == "error").unwrap();
     assert_eq!(row["code"], "unsupported-policy", "{row}");
     assert_eq!(row["line"], 3, "{row}");
+    assert_eq!(row["column"], 12, "{row}");
+    assert_eq!(
+        row["span"],
+        json!({"start_line":3,"start_column":12,"end_line":3,"end_column":16})
+    );
     assert_eq!(
         row["source_id"],
         source(&before, &fixture.originals["locked.dae"])["id"],
@@ -325,4 +399,277 @@ async fn failed_reload_keeps_the_error_rows_when_warnings_overflow_details() {
     assert!(rows.iter().any(|row| row["code"] == "unsupported-policy"));
     fixture.assert_last_reload(&terminal).await;
     fixture.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+const XDP: &str = "\ndatapath { xdp { lan: eth0 }\n}\n";
+
+#[cfg(target_os = "linux")]
+async fn xdp_fixture(database: bool, datapath: &str) -> Fixture {
+    let setup = |_: &Path, sources: &mut HashMap<&'static str, String>| {
+        sources.get_mut("main.dae").unwrap().push_str(datapath);
+    };
+    if database {
+        Fixture::new_db_custom(Access::Admin, setup).await
+    } else {
+        Fixture::new_custom(Access::Admin, false, setup).await
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn xdp_policy_rejection_preserves_files_database_and_runtime() {
+    for database in [false, true] {
+        let fixture = xdp_fixture(database, XDP).await;
+        let original = &fixture.originals["main.dae"];
+        let before = fixture.get(CONFIG).await;
+        let main = source(&before, original);
+        let tree = fixture.path(if database { "etc" } else { "" });
+        let before_disk = disk(&tree);
+        let before_rules = fixture.get("/api/v1/rules").await;
+        let before_revisions = if database {
+            Some(fixture.get("/api/v1/x-honk/config/revisions").await)
+        } else {
+            None
+        };
+        let mut candidates: Vec<_> = ["dport(443) -> direct(mark: 512)"]
+            .into_iter()
+            .map(|rule| original.replace("fallback: direct", &format!("{rule}\n fallback: direct")))
+            .collect();
+        candidates.extend([
+            original.replace("fallback: direct", "fallback: direct(mark: 512)"),
+            original.replace("nfqueue_enable: false", "nfqueue_enable: true"),
+            original.replace("dial_mode: ip", "dial_mode: ip\n lan_interface: eth9"),
+            original.replace("dial_mode: ip", "dial_mode: ip\n wan_interface: eth9"),
+        ]);
+        let first_removed = candidates.len();
+        candidates.extend([
+            original.replace("datapath {", "datapath {\n direct: core"),
+            original.replace("datapath {", "datapath {\n firewall {}"),
+            original.replace("datapath {", "datapath {\n nat {}"),
+        ]);
+        for (index, candidate) in candidates.iter().enumerate() {
+            let semantic = index < first_removed;
+            let syntax = ok(fixture.validate("syntax", candidate).send().await.unwrap()).await;
+            assert_eq!(syntax["valid"], semantic, "{syntax}");
+            let full = ok(fixture.validate("full", candidate).send().await.unwrap()).await;
+            assert_eq!(full["valid"], false, "{full}");
+            assert!(full["diagnostics"].as_array().unwrap().iter().any(|row| {
+                (!semantic || row["code"] == "invalid-datapath-config")
+                    && row["source_id"] == "candidate"
+            }));
+            let failure = error(
+                fixture.replace(main, candidate).send().await.unwrap(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unsupported_value",
+            )
+            .await;
+            assert!(
+                failure["error"]["details"]["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| {
+                        (!semantic || row["code"] == "invalid-datapath-config")
+                            && row["source_id"] == main["id"]
+                    })
+            );
+            assert_eq!(disk(&tree), before_disk);
+            assert_eq!(fixture.get(CONFIG).await, before);
+            assert_eq!(fixture.get("/api/v1/rules").await, before_rules);
+            if let Some(revisions) = &before_revisions {
+                assert_eq!(
+                    fixture.get("/api/v1/x-honk/config/revisions").await,
+                    *revisions
+                );
+                std::fs::write(tree.join("main.dae"), candidate).unwrap();
+                let import_disk = disk(&tree);
+                error(
+                    fixture
+                        .request(Method::POST, "/api/v1/x-honk/config/import")
+                        .header("idempotency-key", format!("xdp-policy-{index}"))
+                        .json(&json!({"replace":true}))
+                        .send()
+                        .await
+                        .unwrap(),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "unsupported_value",
+                )
+                .await;
+                assert_eq!(disk(&tree), import_disk);
+                assert_eq!(
+                    fixture.get("/api/v1/x-honk/config/revisions").await,
+                    *revisions
+                );
+                assert_eq!(fixture.database.as_ref().unwrap().head().unwrap(), Some(1));
+                assert_eq!(fixture.get(CONFIG).await, before);
+                assert_eq!(fixture.get("/api/v1/rules").await, before_rules);
+                std::fs::write(tree.join("main.dae"), original).unwrap();
+            }
+            assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+        }
+        for rule in [
+            "domain(example.com) -> direct",
+            "!domain(example.com) -> direct",
+        ] {
+            let candidate =
+                original.replace("fallback: direct", &format!("{rule}\n fallback: direct"));
+            let full = ok(fixture.validate("full", &candidate).send().await.unwrap()).await;
+            assert_eq!(full["valid"], true, "{full}");
+        }
+        let endpoint = original
+            .replace("dial_mode: ip", "dial_mode: domain")
+            .replace(
+                "fallback: direct",
+                "domain(example.com) -> direct\n fallback: direct",
+            );
+        let full = ok(fixture.validate("full", &endpoint).send().await.unwrap()).await;
+        assert_eq!(full["valid"], true, "{full}");
+        assert_eq!(fixture.get(CONFIG).await, before);
+        assert_eq!(disk(&tree), before_disk);
+        assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+        fixture.shutdown().await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn xdp_device_changes_reject_before_persistence_but_effective_mode_and_policy_commit() {
+    let pair = XDP.replace("lan: eth0", "lan: eth0\n workers: 2");
+    for database in [false, true] {
+        let fixture = xdp_fixture(database, &pair).await;
+        let original = &fixture.originals["main.dae"];
+        let before = fixture.get(CONFIG).await;
+        let main = source(&before, original);
+        let tree = fixture.path(if database { "etc" } else { "" });
+        let before_disk = disk(&tree);
+        let before_rules = fixture.get("/api/v1/rules").await;
+        for candidate in [
+            original.replace(&pair, ""),
+            original.replace("workers: 2", "workers: 3"),
+            original.replace("workers: 2", "workers: 4"),
+            original.replace("lan: eth0", "lan: eth1"),
+            original.replace("lan: eth0", "wan: eth0"),
+            original.replace("lan: eth0", "lan: eth0\n xsk: copy"),
+        ] {
+            let full = ok(fixture.validate("full", &candidate).send().await.unwrap()).await;
+            assert_eq!(full["valid"], true, "{full}");
+            assert!(full["diagnostics"].as_array().unwrap().iter().any(|row| {
+                row["code"] == "restart-required"
+                    && row["level"] == "warning"
+                    && row["source_id"] == "candidate"
+            }));
+            let failure = error(
+                fixture.replace(main, &candidate).send().await.unwrap(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unsupported_value",
+            )
+            .await;
+            assert!(
+                failure["error"]["details"]["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| {
+                        row["code"] == "restart-required"
+                            && row["level"] == "error"
+                            && row["source_id"] == main["id"]
+                    })
+            );
+            assert_eq!(disk(&tree), before_disk);
+            assert_eq!(fixture.get(CONFIG).await, before);
+            assert_eq!(fixture.get("/api/v1/rules").await, before_rules);
+            assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+            if let Some(store) = &fixture.database {
+                assert_eq!(store.head().unwrap(), Some(1));
+                assert_eq!(
+                    fixture.get("/api/v1/x-honk/config/revisions").await["revisions"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+        }
+        let equivalent = original.replace("lan: eth0", "lan: eth0\n xsk: zerocopy");
+        let policy = equivalent.replace("fallback: direct", "fallback: block");
+        for (index, candidate) in [equivalent, policy].iter().enumerate() {
+            let full = ok(fixture.validate("full", candidate).send().await.unwrap()).await;
+            assert_eq!(full["valid"], true, "{full}");
+            assert!(
+                !full["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["code"] == "restart-required")
+            );
+            let current = fixture.get(CONFIG).await;
+            let current_main = current["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == main["id"])
+                .unwrap();
+            let operation = accepted(
+                fixture
+                    .replace(current_main, candidate)
+                    .send()
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let terminal = fixture.terminal(&operation).await;
+            assert_eq!(terminal["status"], "succeeded", "{terminal}");
+            let after = fixture.get(CONFIG).await;
+            assert_ne!(after["revision"], current["revision"]);
+            assert_eq!(source(&after, candidate)["id"], main["id"]);
+            if let Some(store) = &fixture.database {
+                assert_eq!(store.head().unwrap(), Some(index as i64 + 2));
+                assert_eq!(
+                    std::fs::read_to_string(tree.join("main.dae")).unwrap(),
+                    *original
+                );
+            } else {
+                assert_eq!(
+                    std::fs::read_to_string(tree.join("main.dae")).unwrap(),
+                    *candidate
+                );
+            }
+        }
+        let trace = ok(fixture
+            .request(Method::POST, "/api/v1/routing/trace")
+            .json(&json!({"input":{"network":"tcp","dst_ip":"198.51.100.20","dst_port":443}}))
+            .send()
+            .await
+            .unwrap())
+        .await;
+        assert_eq!(trace["evaluations"][0]["outbound"], "block");
+        assert_eq!(fixture.reloads.load(Ordering::SeqCst), 2);
+        fixture.shutdown().await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn xdp_endpoint_domain_rules_pass_public_configuration_activation() {
+    for database in [false, true] {
+        let fixture = xdp_fixture(database, XDP).await;
+        let original = &fixture.originals["main.dae"];
+        let before = fixture.get(CONFIG).await;
+        let main = source(&before, original);
+        let candidate = original.replace(
+            "fallback: direct",
+            "domain(example.com) -> block\n fallback: direct",
+        );
+        let full = ok(fixture.validate("full", &candidate).send().await.unwrap()).await;
+        assert_eq!(full["valid"], true, "{full}");
+        let operation = accepted(fixture.replace(main, &candidate).send().await.unwrap()).await;
+        let terminal = fixture.terminal(&operation).await;
+        assert_eq!(terminal["status"], "succeeded", "{terminal}");
+        let after = fixture.get(CONFIG).await;
+        assert_ne!(after["revision"], before["revision"]);
+        assert_eq!(source(&after, &candidate)["id"], main["id"]);
+        assert_eq!(fixture.reloads.load(Ordering::SeqCst), 1);
+        fixture.shutdown().await;
+    }
 }

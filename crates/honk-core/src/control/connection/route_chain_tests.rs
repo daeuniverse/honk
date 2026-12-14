@@ -38,6 +38,34 @@ async fn race(
     assert!(!won, "the route must fail");
 }
 
+async fn race_rows(
+    handle: &ControlPlaneHandle,
+    rows: &[ResolvedCandidate],
+    generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    target: SocketAddr,
+    connect: Duration,
+) -> anyhow::Result<Option<dial::TcpDialWinner>> {
+    let manager = handle.published.load().group_manager.clone();
+    handle
+        .race_candidates(
+            rows,
+            target,
+            None,
+            "proxy",
+            crate::stats::OutboundKind::Group,
+            None,
+            connect,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+            generation,
+            &manager,
+            IpVersion::V4,
+            manager.route_health_revision("proxy"),
+            false,
+            &ConnectionObservation::default(),
+        )
+        .await
+}
+
 /// Whether the route wins; a failed route returns no winner, not an error.
 async fn race_to(
     handle: &ControlPlaneHandle,
@@ -45,29 +73,14 @@ async fn race_to(
     generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     target: std::net::SocketAddr,
 ) -> bool {
-    let manager = handle.group_manager.read().clone();
-    let result = handle
-        .race_candidates(
-            &[route],
-            target,
-            None,
-            "proxy",
-            crate::stats::OutboundKind::Group,
-            None,
-            Duration::from_millis(500),
-            tokio::time::Instant::now() + Duration::from_secs(5),
-            Arc::clone(generation),
-            &manager,
-            IpVersion::V4,
-            manager.route_health_revision("proxy"),
-            &HashMap::new(),
-            false,
-            #[cfg(feature = "native-api")]
-            &HashMap::new(),
-            #[cfg(feature = "native-api")]
-            &ConnectionObservation::default(),
-        )
-        .await;
+    let result = race_rows(
+        handle,
+        &[ResolvedCandidate::unscored(route.clone())],
+        generation,
+        target,
+        Duration::from_millis(500),
+    )
+    .await;
     assert!(result.is_ok(), "a route dial reports no error");
     matches!(result, Ok(Some(_)))
 }
@@ -120,7 +133,7 @@ async fn a_first_hop_failure_counts_against_the_leaf_only() {
     }
     assert!(!demoted(&handle, &front) && !demoted(&handle, &land));
 
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     for _ in 0..2 {
         race(&handle, &route, &generation).await;
     }
@@ -155,18 +168,19 @@ async fn a_collapsed_exit_counts_only_its_proxy_socket_refusal() {
             config.ensure_builtin_nodes();
             let plane = crate::control::tests::support::control_plane(config);
             let handle = plane.spawn_handle();
-            let manager = handle.group_manager.read().clone();
-            let generation = handle.runtime_registry.read().clone();
+            let manager = handle.published.load().group_manager.clone();
+            let generation = handle.published.load().runtime_registry.clone();
             let selected = crate::control::reload::resolve_outbound_plan_for_target(
-                handle.config.read().await.as_ref(),
+                handle.published.load().config.as_ref(),
                 &manager,
                 "proxy",
                 &tcp_score_context(destination, None, IpVersion::V4),
                 crate::control::reload::OutboundConstraint::Any,
             )
-            .targets
+            .candidates
             .pop()
-            .unwrap();
+            .unwrap()
+            .target;
             assert_eq!(selected.collapse, collapse);
             assert_eq!(selected.node.id, exit.id);
 
@@ -230,7 +244,7 @@ async fn downstream_eof_without_a_typed_cause_does_not_demote_either_hop() {
     let front = socks5("front", relay.addr.port());
     let route = route(&front, &land);
     let (_control, handle) = control(&[&front, &land], &[&front], &land);
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     for _ in 0..2 {
         race(&handle, &route, &generation).await;
     }
@@ -266,7 +280,7 @@ async fn a_front_refusal_does_not_demote_the_exit_for_another_front() {
     let good = socks5("good", good_relay.addr.port());
     let bad_route = route(&front, &land);
     let (_control, handle) = control(&[&front, &good, &land], &[&front, &good], &land);
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     let select = |family| {
         let context = crate::group::ScoreSelectionContext::aggregate(
             crate::group::SelectionNetwork::Tcp,
@@ -276,7 +290,7 @@ async fn a_front_refusal_does_not_demote_the_exit_for_another_front() {
         manager.selection_plan_for_target("proxy", &context)
     };
     assert_eq!(select(IpVersion::V4).entries[0].node.id, front.id);
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     for _ in 0..10 {
         race(&handle, &bad_route, &generation).await;
     }
@@ -335,7 +349,7 @@ async fn a_staggered_route_cannot_recover_health_after_its_selector_changes() {
     };
     let plane = crate::control::tests::support::control_plane(config.clone());
     let handle = plane.spawn_handle();
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     let set_pin = |member| {
         manager
             .set_selector_choice("pin", member, SelectorNetworks::Tcp)
@@ -351,28 +365,26 @@ async fn a_staggered_route_cannot_recover_health_after_its_selector_changes() {
     assert!(!demoted(&handle, &land));
 
     let context = tcp_score_context(dst, None, IpVersion::V4);
-    let plan = resolve_outbound_plan_for_target(
+    let mut plan = resolve_outbound_plan_for_target(
         &config,
         &manager,
         "proxy",
         &context,
         OutboundConstraint::Any,
     );
-    let (targets, mode, feedback, _chains, _, family, revision) = unpack_tcp_score_plan(plan);
-    assert_eq!(mode, SelectionPlanMode::ColdUrlTest);
-    let [immediate, delayed] = targets.as_slice() else {
+    retain_tcp_candidates(&mut plan.candidates, 3, None);
+    assert_eq!(plan.mode, SelectionPlanMode::ColdUrlTest);
+    let [immediate, delayed] = plan.candidates.as_slice() else {
         panic!("expected two cold candidates");
     };
-    assert_eq!(immediate.node.id, first.id);
-    assert_eq!(delayed.route().unwrap().hops(), [a.id, land.id]);
+    assert_eq!(immediate.target.node.id, first.id);
+    assert_eq!(delayed.target.route().unwrap().hops(), [a.id, land.id]);
 
-    let candidates = [immediate, delayed];
-    let generation = handle.runtime_registry.read().clone();
-    #[cfg(feature = "native-api")]
+    let generation = handle.published.load().runtime_registry.clone();
     let observation = ConnectionObservation::default();
     tokio::time::pause();
     let race = handle.race_candidates(
-        &candidates,
+        &plan.candidates,
         dst,
         None,
         "proxy",
@@ -380,15 +392,11 @@ async fn a_staggered_route_cannot_recover_health_after_its_selector_changes() {
         None,
         Duration::from_secs(1),
         tokio::time::Instant::now() + Duration::from_secs(5),
-        generation,
+        &generation,
         &manager,
-        family,
-        revision,
-        &feedback,
+        plan.health_family,
+        plan.route_revision,
         true,
-        #[cfg(feature = "native-api")]
-        &_chains,
-        #[cfg(feature = "native-api")]
         &observation,
     );
     tokio::pin!(race);
@@ -397,7 +405,10 @@ async fn a_staggered_route_cannot_recover_health_after_its_selector_changes() {
     tokio::time::resume();
 
     let winner = race.await.unwrap().unwrap();
-    assert_eq!(winner.target.key(), delayed.key());
+    assert_eq!(
+        plan.candidates[winner.index].target.key(),
+        delayed.target.key()
+    );
     assert!(
         winner
             .route_traffic
@@ -433,7 +444,7 @@ async fn a_write_only_exit_does_not_clear_failure_streaks_at_open() {
     exit.id = exit.derive_id();
     let path = route(&front, &exit);
     let (_control, handle) = control(&[&front, &exit], &[&front], &exit);
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     let strike = || {
         handle
             .alive_set
@@ -474,14 +485,16 @@ async fn a_routed_score_deadline_preserves_observed_leaf_availability() {
         ..Default::default()
     });
     let handle = plane.spawn_handle();
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     let dst = "127.0.0.1:443".parse().unwrap();
     let context = tcp_score_context(dst, None, IpVersion::V4);
-    let source = manager
-        .feedback_for_node(front.id, context.clone())
-        .unwrap();
+    let source = || {
+        manager
+            .score_route_for_node(front.id, context.clone())
+            .unwrap()
+    };
     for _ in 0..4 {
-        let report = source.start();
+        let report = crate::observe::meter::CoreFlowMeter::admit(&source()).unwrap();
         report.setup_succeeded();
         report.tx(1);
         report.rx(1);
@@ -496,11 +509,12 @@ async fn a_routed_score_deadline_preserves_observed_leaf_availability() {
     };
     assert_eq!(state(), ScoreVerificationState::ObservedUsable);
     let before = manager.score_state().root_business_starts();
-    let generation = handle.runtime_registry.read().clone();
-    let feedback = HashMap::from([(path.key(), source.business())]);
-    let paths = [&path];
-    #[cfg(feature = "native-api")]
-    let (chains, observer) = (HashMap::new(), ConnectionObservation::default());
+    let generation = handle.published.load().runtime_registry.clone();
+    let paths = [ResolvedCandidate {
+        feedback: Some(source()),
+        ..ResolvedCandidate::unscored(path)
+    }];
+    let observer = ConnectionObservation::default();
     let dial = handle.race_candidates(
         &paths,
         dst,
@@ -510,15 +524,11 @@ async fn a_routed_score_deadline_preserves_observed_leaf_availability() {
         None,
         Duration::from_secs(10),
         tokio::time::Instant::now() + Duration::from_secs(2),
-        generation,
+        &generation,
         &manager,
         IpVersion::V4,
         manager.route_health_revision("score"),
-        &feedback,
         false,
-        #[cfg(feature = "native-api")]
-        &chains,
-        #[cfg(feature = "native-api")]
         &observer,
     );
     tokio::pin!(dial);
@@ -572,36 +582,28 @@ async fn a_reset_after_a_routed_reply_does_not_invalidate_the_selected_leaf() ->
             config.routing.default_outbound = "scored".into();
             config.global.dial_mode = "ip".into();
             let router = Router::from_config(&config.routing)?;
-            let plane = ControlPlane::new(
+            let plane = ControlPlane::new_with_dns(
                 config,
                 Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
                 router,
                 Arc::new(ProxyRegistry::default_resolver()?),
-                DnsResolver::new(&Default::default())?,
                 test_dns_forwarder(),
             )?;
             let handle = plane.spawn_handle();
             let retirement = TestRetirement::start(&handle);
-            let manager = handle.group_manager.read().clone();
+            let manager = handle.published.load().group_manager.clone();
             let context = tcp_score_context(dst, None, IpVersion::V4);
-            let feedback = manager
-                .feedback_for_node(front.id, context.clone())
-                .unwrap();
+            let feedback = || {
+                manager
+                    .score_route_for_node(front.id, context.clone())
+                    .unwrap()
+            };
             for _ in 0..4 {
-                let sample = feedback.start();
+                let sample = crate::observe::meter::CoreFlowMeter::admit(&feedback()).unwrap();
                 sample.setup_succeeded();
                 sample.tx(1);
                 sample.rx(1);
                 sample.finish(ScoreOutcome::Cancelled);
-            }
-            // Qualify the ordinary choice so the routed front gets a funded trial.
-            let seed = manager.feedback_for_node(exit.id, context.clone()).unwrap();
-            for _ in 0..5 {
-                let sample = seed.start();
-                sample.setup_succeeded();
-                sample.tx(1);
-                sample.rx(1);
-                sample.finish(ScoreOutcome::Success);
             }
             let usable_selections = || {
                 manager
@@ -652,18 +654,10 @@ async fn a_reset_after_a_routed_reply_does_not_invalidate_the_selected_leaf() ->
             bridge.await??;
             assert_eq!(*land.requests.lock(), [dst]);
             assert_eq!(manager.score_state().root_business_starts(), before + 1);
-            assert_eq!(handle.stats.snapshot()["scored"].errors, 1);
+            assert_eq!(handle.stats.snapshot()["scored"].errors, 0);
             let budget = manager.score_budget_counters("scored", SelectionNetwork::Tcp);
-            assert_eq!(budget.spent, 1, "the routed front must run a funded trial");
-            assert_eq!(
-                (
-                    budget.trial_success,
-                    budget.trial_failure,
-                    budget.trial_cancelled,
-                ),
-                (0, u64::from(!reset_client), u64::from(reset_client)),
-                "upstream reset fails the business and client reset cancels it"
-            );
+            assert_eq!(budget.trial_starts, 0);
+            assert_eq!(budget.spent, 0);
             assert_eq!(usable_selections(), usable_before + 1);
             let next = manager.selection_plan_for_target("scored", &context);
             assert_eq!(next.entries[0].node.id, front.id);
@@ -698,14 +692,15 @@ async fn a_route_success_clears_the_leaf_failure_streak() {
     let land = socks5("land", land_relay.addr.port());
     let route = route(&front, &land);
     let (_control, handle) = control(&[&front, &land], &[&front], &land);
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     let fail = |node: &Node| {
-        super::super::report_dial_failure_if_current(
+        super::super::report_dial_failure_origin_if_current(
             &generation,
             &handle.alive_set,
             node.id,
             ProbeDomain::Tcp,
             IpVersion::V4,
+            &std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
         )
     };
 
@@ -752,14 +747,15 @@ async fn a_chain_leaf_ending_at_the_exit_reports_its_success() {
         collapse: crate::group::ExitCollapse::None,
     };
     let (_control, handle) = control(&[&front, &land, &chain], &[&chain], &land);
-    let generation = handle.runtime_registry.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
     let fail = |node: &Node| {
-        super::super::report_dial_failure_if_current(
+        super::super::report_dial_failure_origin_if_current(
             &generation,
             &handle.alive_set,
             node.id,
             ProbeDomain::Tcp,
             IpVersion::V4,
+            &std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into(),
         )
     };
 
@@ -836,36 +832,19 @@ async fn a_losing_route_deposits_nothing_for_its_leaf() -> anyhow::Result<()> {
         let exit = socks5("exit", exit_addr.port());
         let route = route(&leaf, &exit);
         let (_control, handle) = control(&[&win, &leaf, &exit], &[&leaf], &exit);
-        let generation = handle.runtime_registry.read().clone();
-        let manager = handle.group_manager.read().clone();
+        let generation = handle.published.load().runtime_registry.clone();
         let tasks_before = tokio::runtime::Handle::current()
             .metrics()
             .num_alive_tasks();
 
-        let raced = async {
-            handle
-                .race_candidates(
-                    &[&route, &OwnedTarget::node(win.clone())],
-                    target_addr,
-                    None,
-                    "proxy",
-                    crate::stats::OutboundKind::Group,
-                    None,
-                    Duration::from_secs(2),
-                    tokio::time::Instant::now() + Duration::from_secs(5),
-                    Arc::clone(&generation),
-                    &manager,
-                    IpVersion::V4,
-                    manager.route_health_revision("proxy"),
-                    &HashMap::new(),
-                    false,
-                    #[cfg(feature = "native-api")]
-                    &HashMap::new(),
-                    #[cfg(feature = "native-api")]
-                    &ConnectionObservation::default(),
-                )
-                .await
-        };
+        let rows = [route, OwnedTarget::node(win.clone())].map(ResolvedCandidate::unscored);
+        let raced = race_rows(
+            &handle,
+            &rows,
+            &generation,
+            target_addr,
+            Duration::from_secs(2),
+        );
         let peers = async {
             let mut loser = accept_socks_connect(&leaf_peer, exit_addr).await?;
             let mut winner = accept_socks_connect(&win_peer, target_addr).await?;
@@ -883,8 +862,8 @@ async fn a_losing_route_deposits_nothing_for_its_leaf() -> anyhow::Result<()> {
         };
         let (winner, _winner_peer) = tokio::try_join!(raced, peers)?;
         let winner = winner.expect("the plain node must win");
-        assert_eq!(winner.target.node.id, win.id);
-        assert!(winner.target.route.is_none());
+        assert_eq!(rows[winner.index].target.node.id, win.id);
+        assert!(rows[winner.index].target.route.is_none());
         assert_eq!(handle.stats.snapshot()["proxy"].errors, 1);
 
         let refill = finish_ready_refill(&leaf_peer, target_addr, tasks_before).await?;
@@ -942,23 +921,22 @@ async fn a_route_relay_replenishes_no_pool() -> anyhow::Result<()> {
             config.global.dial_mode = "ip".into();
             config.global.max_concurrent_dials = 1;
             let router = Router::from_config(&config.routing)?;
-            let control = ControlPlane::new(
+            let control = ControlPlane::new_with_dns(
                 config,
                 Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
                 router,
                 Arc::new(ProxyRegistry::default_resolver()?),
-                DnsResolver::new(&Default::default())?,
                 test_dns_forwarder(),
             )?;
             let handle = control.spawn_handle();
             let retirement = TestRetirement::start(&handle);
-            let generation = handle.runtime_registry.read().clone();
+            let generation = handle.published.load().runtime_registry.clone();
             assert_eq!(generation.dial_limit(), 1);
             let pool = &handle.connection_pool;
             let generation_id = generation.generation();
             let key = ConnectionPool::ready_key(generation_id, leaf.id, destination, None);
             // Both paths can fund the same target-bound refill as soon as the relay ends.
-            assert!(!pool.note_target(generation_id, &key));
+            assert!(!pool.note_target(&key));
 
             let mut client = TcpStream::connect(destination).await?;
             let (socket, src) = ingress.accept().await?;
@@ -1026,7 +1004,7 @@ async fn a_route_relay_replenishes_no_pool() -> anyhow::Result<()> {
                     .await
                     .expect("refill in the leaf's pool");
                 peer.write_u8(b'w').await?;
-                assert_eq!(pooled.stream.read_u8().await?, b'w');
+                assert_eq!(pooled.io_mut().read_u8().await?, b'w');
             }
             generation.shutdown().await;
             assert!(!generation.tasks_failed());

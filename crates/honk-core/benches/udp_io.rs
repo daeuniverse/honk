@@ -15,7 +15,6 @@
 //! A new transport shape adds one workload fn that builds an [`IoHarness`]
 //! through an `install_*` constructor and returns a [`Workload`].
 
-use async_trait::async_trait;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use honk_core::control::udp_endpoint::bench_support::real_io::{Enqueue, IoHarness};
 use honk_outbound::proxy::{MultiTargetTransport, PacketTransport};
@@ -158,43 +157,53 @@ impl EchoTransport {
     }
 }
 
-#[async_trait]
 impl MultiTargetTransport for EchoTransport {
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        _domain: Option<&str>,
-        data: &[u8],
-        _confirmed: bool,
-        admitted: Option<&AtomicBool>,
-    ) -> std::io::Result<()> {
-        self.echo(target, data).await?;
-        if let Some(admitted) = admitted {
-            admitted.store(true, Ordering::Release);
-        }
-        Ok(())
-    }
+    fn enable_dialed_domain_reply_ports(&self) {}
 }
 
-#[async_trait]
 impl PacketTransport for EchoTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.relay
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.echo(self.relay, data).await
+    fn start_send<'a>(
+        &'a self,
+        send: honk_outbound::proxy::PacketSend<'a>,
+    ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return honk_outbound::proxy::SendUdpFuture::Rejected(
+                honk_outbound::proxy::PacketRejection::Policy,
+            );
+        }
+        honk_outbound::proxy::SendUdpFuture::stateful(async move {
+            let target = send.destination.map_or(self.relay, |(target, _)| target);
+            self.echo(target, send.data).await?;
+            if let Some(admitted) = send.admitted {
+                admitted.store(true, Ordering::Release);
+            }
+            Ok(())
+        })
     }
 
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        loop {
-            let next = self.queue.lock().expect("echo queue").pop_front();
-            if let Some((len, packet, peer)) = next {
-                buf[..len].copy_from_slice(&packet[..len]);
-                return Ok((len, peer));
+    fn receive<'a>(
+        &'a self,
+        mut slots: honk_outbound::proxy::PacketSlots<'a>,
+    ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+        honk_outbound::proxy::RecvUdpFuture::new(async move {
+            let buf = slots.first()?;
+            let result: std::io::Result<(usize, std::net::SocketAddr)> = async {
+                loop {
+                    let next = self.queue.lock().expect("echo queue").pop_front();
+                    if let Some((len, packet, peer)) = next {
+                        buf[..len].copy_from_slice(&packet[..len]);
+                        return Ok((len, peer));
+                    }
+                    self.ready.notified().await;
+                }
             }
-            self.ready.notified().await;
-        }
+            .await;
+            Ok(slots.filled(result?))
+        })
     }
 }
 

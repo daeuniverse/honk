@@ -1578,14 +1578,26 @@ wrap = ""
 layer = "structure"
 honk = "accept"
 dae = "reject"
+honk_diagnostics = ["datapath-nfqueue-auto-disabled"]
+compare = "equal"
+unknown_sections = 0
+reason = "the pinned dae lexer rejects the unquoted optional LAN suffix '?'."
+
+[[case]]
+id = "honk-doc-en-configuration-06"
+source = { file = "doc/en/configuration.md", fence = 3 }
+wrap = ""
+layer = "structure"
+honk = "accept"
+dae = "reject"
 honk_diagnostics = []
 compare = "equal"
 unknown_sections = 0
-reason = "honk accepts its documented dialect; the pinned dae parser rejects this input: ^^: no viable alternative at input '->'"
+reason = "The pinned dae parser rejects the routed DNS upstream arrow in the basic configuration example."
 
 [[case]]
 id = "honk-doc-en-configuration-03"
-source = { file = "doc/en/configuration.md", fence = 3 }
+source = { file = "doc/en/configuration.md", fence = 4 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -1597,7 +1609,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-en-configuration-04"
-source = { file = "doc/en/configuration.md", fence = 5 }
+source = { file = "doc/en/configuration.md", fence = 6 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -1609,7 +1621,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-en-configuration-05"
-source = { file = "doc/en/configuration.md", fence = 4 }
+source = { file = "doc/en/configuration.md", fence = 5 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -1675,7 +1687,7 @@ unknown_sections = 0
 
 [[case]]
 id = "honk-doc-en-reference-dns-01"
-source = { file = "doc/en/reference/dns.md", fence = 3 }
+source = { file = "doc/en/reference/dns.md", fence = 4 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -1686,7 +1698,7 @@ unknown_sections = 0
 
 [[case]]
 id = "honk-doc-en-reference-dns-02"
-source = { file = "doc/en/reference/dns.md", fence = 5 }
+source = { file = "doc/en/reference/dns.md", fence = 6 }
 wrap = "dns"
 layer = "structure"
 honk = "accept"
@@ -1698,7 +1710,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-en-reference-dns-03"
-source = { file = "doc/en/reference/dns.md", fence = 7 }
+source = { file = "doc/en/reference/dns.md", fence = 8 }
 wrap = "dns.upstream"
 layer = "structure"
 honk = "accept"
@@ -1709,7 +1721,7 @@ unknown_sections = 0
 
 [[case]]
 id = "honk-doc-en-reference-dns-04"
-source = { file = "doc/en/reference/dns.md", fence = 16 }
+source = { file = "doc/en/reference/dns.md", fence = 17 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -1732,7 +1744,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-en-reference-dns-06"
-source = { file = "doc/en/reference/dns.md", fence = 10 }
+source = { file = "doc/en/reference/dns.md", fence = 11 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -1744,7 +1756,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-en-reference-dns-07"
-source = { file = "doc/en/reference/dns.md", fence = 4 }
+source = { file = "doc/en/reference/dns.md", fence = 5 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -1755,7 +1767,7 @@ unknown_sections = 0
 
 [[case]]
 id = "honk-doc-en-reference-dns-08"
-source = { file = "doc/en/reference/dns.md", fence = 6 }
+source = { file = "doc/en/reference/dns.md", fence = 7 }
 wrap = "dns"
 layer = "structure"
 honk = "accept"
@@ -1766,7 +1778,7 @@ unknown_sections = 0
 
 [[case]]
 id = "honk-doc-en-reference-dns-09"
-source = { file = "doc/en/reference/dns.md", fence = 8 }
+source = { file = "doc/en/reference/dns.md", fence = 9 }
 wrap = "dns"
 layer = "structure"
 honk = "accept"
@@ -1778,7 +1790,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-en-reference-dns-10"
-source = { file = "doc/en/reference/dns.md", fence = 9 }
+source = { file = "doc/en/reference/dns.md", fence = 10 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -2042,14 +2054,26 @@ wrap = ""
 layer = "structure"
 honk = "accept"
 dae = "reject"
+honk_diagnostics = ["datapath-nfqueue-auto-disabled"]
+compare = "equal"
+unknown_sections = 0
+reason = "the pinned dae lexer rejects the unquoted optional LAN suffix '?'."
+
+[[case]]
+id = "honk-doc-zh-configuration-06"
+source = { file = "doc/zh/configuration.md", fence = 3 }
+wrap = ""
+layer = "structure"
+honk = "accept"
+dae = "reject"
 honk_diagnostics = []
 compare = "equal"
 unknown_sections = 0
-reason = "honk accepts its documented dialect; the pinned dae parser rejects this input: ^^: no viable alternative at input '->'"
+reason = "The pinned dae parser rejects the routed DNS upstream arrow in the basic configuration example."
 
 [[case]]
 id = "honk-doc-zh-configuration-03"
-source = { file = "doc/zh/configuration.md", fence = 3 }
+source = { file = "doc/zh/configuration.md", fence = 4 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -2061,7 +2085,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-zh-configuration-04"
-source = { file = "doc/zh/configuration.md", fence = 5 }
+source = { file = "doc/zh/configuration.md", fence = 6 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -2073,7 +2097,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-zh-configuration-05"
-source = { file = "doc/zh/configuration.md", fence = 4 }
+source = { file = "doc/zh/configuration.md", fence = 5 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -2139,7 +2163,7 @@ unknown_sections = 0
 
 [[case]]
 id = "honk-doc-zh-reference-dns-01"
-source = { file = "doc/zh/reference/dns.md", fence = 3 }
+source = { file = "doc/zh/reference/dns.md", fence = 4 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -2150,7 +2174,7 @@ unknown_sections = 0
 
 [[case]]
 id = "honk-doc-zh-reference-dns-02"
-source = { file = "doc/zh/reference/dns.md", fence = 5 }
+source = { file = "doc/zh/reference/dns.md", fence = 6 }
 wrap = "dns"
 layer = "structure"
 honk = "accept"
@@ -2162,7 +2186,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-zh-reference-dns-03"
-source = { file = "doc/zh/reference/dns.md", fence = 7 }
+source = { file = "doc/zh/reference/dns.md", fence = 8 }
 wrap = "dns.upstream"
 layer = "structure"
 honk = "accept"
@@ -2173,7 +2197,7 @@ unknown_sections = 0
 
 [[case]]
 id = "honk-doc-zh-reference-dns-04"
-source = { file = "doc/zh/reference/dns.md", fence = 16 }
+source = { file = "doc/zh/reference/dns.md", fence = 17 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -2196,7 +2220,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-zh-reference-dns-06"
-source = { file = "doc/zh/reference/dns.md", fence = 10 }
+source = { file = "doc/zh/reference/dns.md", fence = 11 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -2208,7 +2232,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-zh-reference-dns-07"
-source = { file = "doc/zh/reference/dns.md", fence = 4 }
+source = { file = "doc/zh/reference/dns.md", fence = 5 }
 wrap = ""
 layer = "structure"
 honk = "accept"
@@ -2219,7 +2243,7 @@ unknown_sections = 0
 
 [[case]]
 id = "honk-doc-zh-reference-dns-08"
-source = { file = "doc/zh/reference/dns.md", fence = 6 }
+source = { file = "doc/zh/reference/dns.md", fence = 7 }
 wrap = "dns"
 layer = "structure"
 honk = "accept"
@@ -2230,7 +2254,7 @@ unknown_sections = 0
 
 [[case]]
 id = "honk-doc-zh-reference-dns-09"
-source = { file = "doc/zh/reference/dns.md", fence = 8 }
+source = { file = "doc/zh/reference/dns.md", fence = 9 }
 wrap = "dns"
 layer = "structure"
 honk = "accept"
@@ -2242,7 +2266,7 @@ reason = "honk accepts its documented dialect; the pinned dae parser rejects thi
 
 [[case]]
 id = "honk-doc-zh-reference-dns-10"
-source = { file = "doc/zh/reference/dns.md", fence = 9 }
+source = { file = "doc/zh/reference/dns.md", fence = 10 }
 wrap = ""
 layer = "structure"
 honk = "accept"

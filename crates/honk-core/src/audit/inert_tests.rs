@@ -1,5 +1,5 @@
 use crate::audit::{DnsAudit, DnsAuditQuery, DnsAuditWorker};
-use crate::dns::query::IngressProfile;
+use honk_dns::query::IngressProfile;
 
 #[test]
 fn disabled_feature_uses_zero_sized_inert_hooks() {

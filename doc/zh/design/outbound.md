@@ -4,6 +4,8 @@
 
 ## 范围
 
+启用 `socket-protect` 后，嵌入方可要求每个物理出站套接字在绑定或连接前获得许可。拒绝即关闭；仅已知的环回对端可豁免，共享或可漫游的套接字始终需要保护。切换网络时淘汰缓存传输和旧预连接。Linux 守护进程默认沿用原有套接字标记。
+
 路由和代理组选择确定叶节点 `Node` 后，出站栈接手后续工作：按 capability 分派 handler、
 维护可复用的协议状态、建立 transport、完成 TLS 与 REALITY 握手以及代理 framing。
 建立好的 TCP 或 UDP 对象由它返回给控制面。
@@ -16,7 +18,9 @@
 - `ProxyStream`：已经建立并绑定目标的 TCP 字节流。
 - `Arc<dyn PacketTransport>`：已经建立、面向一个 UDP 目标的分帧报文路径。
 
-推测式 UDP 拨号先返回 `PreparedUdpTransport<T>`。commit 可能失败；成功时只返回被选中值的 `Arc<T>`，未选中的 preparation 在 drop 时回滚。VLESS XUDP/Mux.Cool、Hysteria2、TUIC 和所有 `MultiTargetTransport` 都属于来源共享协议，它们把 transport 提交给 core 所有的 source attachment，同一 source scope 下的多个五元组因此共用同一个 receiver。
+推测式 UDP 拨号先返回 `PreparedUdpTransport<T>`。commit 可能失败；成功时只返回被选中值的 `Arc<T>`，未选中的 preparation 在 drop 时回滚。VLESS XUDP/Mux.Cool、Hysteria2、TUIC 等来源共享协议都使用 `MultiTargetTransport`，它们把 transport 提交给 core 所有的 source attachment，同一 source scope 下的多个五元组因此共用同一个 receiver。
+
+唯一的接收者在等待后继续轮询同一个栈内操作。只有收满一批、传输报告积压且内存预算批准时，接收槽才从 1 个扩到 4 个、再到 16 个。原子发送只提交非空前缀，按完整应用报文计数，不按 QUIC 分片计数。Hysteria2 和 TUIC 会批量提交各自能装进一个 QUIC 帧的报文；队首报文需要分片时，从首个未提交的分片继续。流式写入保留进度直到刷新。消除的是逐包 future 装箱，不是协议缓冲区分配。
 
 `direct` 不使用代理协议，直接连接目标。`block` 终止请求。其他 handler 根据选定节
 点，生成代理服务器能理解的协议字节。
@@ -25,15 +29,13 @@
 
 ## 实现模块归属
 
-公开的 `proxy::*`、`quic::*` 与 `quic_boring::*` import 路径仍受支持。实现按职责
-拆成普通 Rust 模块：
+公开传输类型位于 `proxy` 和 `quic`；旧的 `quic_boring` 接口已移除。各模块职责如下：
 
 | 范围 | 实现模块 |
 | --- | --- |
 | Proxy 契约 | `proxy/{error,packet,outbound,registry}.rs` |
 | 协议族 | `proxy/shadowsocks/{mod,aead2022,stream}.rs`；`proxy/vless/{mod,handler,mux,cool,encryption}.rs` |
-| VMess | `proxy/vmess/uot.rs` 准备 UoT 流，`proxy/vmess/relay.rs` 中继加密记录。VMess 与 Trojan 共用 `transport::prepare_transport` 建立底层连接。 |
-| QUIC | `quic/{path_health,flow_control,metrics,endpoint,client,stream,boring}.rs` |
+| QUIC | `quic/{path_health,flow_control,metrics,client,stream}.rs`；`quic/engine/` |
 | AnyTLS | `proxy/anytls/{padding,writer,overflow}.rs` |
 | Score 与健康 | `group/score/{evidence,ranking,feedback}.rs`；`alive/{health,urltest}.rs` |
 | Session pool | `session/{maintenance,speculative}.rs` |
@@ -43,16 +45,15 @@
 共享状态仍留在共同的父模块里，子模块不公开这些字段。REALITY、TLS、stream
 transport 和 UoT 仍由多个协议共用，不归 VLESS 独占。既有的测试名称保留在对应协议
 族内。物理文件、行号和定义模块的 metadata 会随归属变化；公开 reexport 不会保留
-`type_name` 或默认 tracing target。旧的 `quic_boring`、`vless_mux`、
-`shadowsocks_2022` 日志过滤目标，应改成 `honk_outbound::` 前缀下的
-`quic::boring`、`proxy::vless::mux`、`proxy::shadowsocks::aead2022`。
+`type_name` 或默认 tracing target。`vless_mux` 和 `shadowsocks_2022` 的日志过滤目标现为
+`honk_outbound::proxy::vless::mux` 和 `honk_outbound::proxy::shadowsocks::aead2022`。
 
 ## Registry 与 capability 模型
 
 ```mermaid
 flowchart LR
     G[Selected leaf Node] --> R[OutboundRuntimeRegistry]
-    G --> P[ProxyRegistry / ProtocolEntry]
+    G --> P[ProxyRegistry / RegisteredProtocol]
     R --> N[NodeRuntime / ProtocolRuntime]
     P --> T[TcpOutbound]
     P --> U[PacketOutbound]
@@ -64,10 +65,7 @@ flowchart LR
     K --> B
 ```
 
-`ProxyRegistry` 只做协议分派，不持有 session。每个 `ProtocolEntry` 包含一个
-`ProtocolDescriptor`、一个必需的 TCP handler，以及可选的 packet、warm 和 probe
-capability 槽。槽为 `None` 表示协议没有实现该 capability，分派会直接拒绝，不会静
-默换成别的实现。
+`ProxyRegistry` 按协议固定槽选择最先注册的实现。内建协议静态分派，只有自定义处理器使用能力对象；缺少能力直接拒绝。
 
 `src/proxy/mod.rs` 里，`ProxyStream::into_tcp_stream` 保持 zero-copy splice 的
 downcast 不变量。`proxy/vless/handler/stream.rs` 的
@@ -163,7 +161,8 @@ capability 拒绝，调用方可以继续回退到配置中的冷候选。显式
 | `anytls` | AnyTLS 逻辑 stream | UoT v2 逻辑 stream |
 | `tuic` | TUIC v5 QUIC stream | QUIC datagram 或 uni-stream fallback |
 | `juicity` | Juicity QUIC stream | 每个客户端源一条长度分帧 QUIC bi stream，承载所有目的地 |
-| `chain` | 经各跳的处理器逐跳拨号。见[链式节点](#链式节点)。 | 符合条件的 Trojan、VMess UoT v2 和原生 UDP VLESS 出口使用 `dial_udp_over`。配置链的 Trojan 或 VMess UoT v2 出口也支持 `prepare_shared_source_over`。 |
+| `wireguard` | WireGuard 用户态隧道内的 TCP 流 | 每个客户端 source 一个隧道内 UDP socket，可寻址所有被允许的目的地 |
+| `chain` | 各跳使用前缀提供的流或数据报，见[链式节点](#链式节点) | UDP 出口支持 Trojan、VMess UoT v2、原生 VLESS 及 QUIC；配置链的 Trojan 或 VMess UoT v2 出口还支持共享源 |
 
 Shadowsocks 的传统 AEAD 和 2022 版本用一个 `MultiTargetTransport` 承载同一客户端
 source 的所有目的地。它只有一个连到服务端的带 mark socket 和一份加密状态。2022
@@ -179,7 +178,7 @@ source 的所有目的地。它只有一个连到服务端的带 mark socket 和
 
 `honk-core` 和 `honk-tool` 默认启用 `rprx`。关闭后仍可解析 VMess 和 VLESS 节点。
 普通 UDP 组选路会跳过这些叶子节点，直接拨号会返回 `MissingProtocolHandler`。
-该构建不会分配 VLESS 运行时池或载体信号量。`cfg(test)` 保留后端单元测试，功能边界集成测试链接常规构建的库。
+该构建不会分配 VLESS 运行时池或载体信号量。后端单元测试需要 `rprx`，功能边界集成测试链接常规构建的库。
 
 ## Runtime 所有权与 reload
 
@@ -292,7 +291,7 @@ TCP -> optional TLS or REALITY -> optional WebSocket, gRPC or XHTTP -> protocol 
 以边缘 IP 为地址，分发域名只出现在该 header 中。因此，同一条共享路径为 Trojan、
 VMess 和 VLESS 提供一致的 TLS、REALITY、WS、gRPC 和 XHTTP 建立过程。
 
-VMess 和 VLESS 共用 `src/proxy/uot.rs` 中的 `StreamUotTransport` 来处理非连接模式 UoT v2。首次写入合并 UoT 请求和带目的地址的首个数据报。需要确认的 VMess 发送会等到中继对直接下层写入端完成整帧的 `flush`。各条流分别记录自己的请求。单跳 XHTTP 选定候选后，先准入中继任务并发布连接，再发送 VMess 请求头。
+VMess 和 VLESS 共用 `src/proxy/uot/stream.rs` 中的 `StreamUotTransport` 来处理非连接模式 UoT v2。首次写入合并 UoT 请求和带目的地址的首个数据报。需要确认的 VMess 发送会等到中继对直接下层写入端完成整帧的 `flush`。各条流分别记录自己的请求。单跳 XHTTP 选定候选后，先准入中继任务并发布连接，再发送 VMess 请求头。
 
 如果物理 WebSocket 连接的对端先正常关闭，VMess 就无法再发送空的上行结束记录。
 只有在完整响应通过校验、所有业务字节都已转发时，中继才将其视为正常结束。
@@ -343,6 +342,8 @@ VMess 在关闭 duplex 半边前记录 relay 返回的错误，使响应头及�
 失败传递到流 owner，而不是变成 EOF。
 VMess TCP 流和 UoT 关联的每个方向最多可用 65,536 个 AES-GCM 记录 nonce。用完后，下一条需要 nonce 的记录会返回 `BrokenPipe`。继续传输需要建立新会话，使用新密钥。
 
+上传保留序号 65,535 给唯一的空终止块，下载可使用全部 65,536 个序号。交接前检查整帧预算。耗尽时中性退役共享源，不重放、不惩罚节点。WebSocket 对端先关闭时最多缓冲 81,902 字节明文。
+
 #### XHTTP carrier 与逻辑流所有权
 
 `proxy/transport/xhttp.rs` 把原始 H2 body 适配成已有的 stream 契约，并持有节点级 `SessionPool`。它不是新的代理协议，也不是 loopback relay。开启下载后会多一个 peer：它有自己的 pool 和拨号节点，只承载 GET。调用方传入的 socket 始终属于上传 peer。winner commit 在同一次 lifecycle 锁内同时持有两个 pool 锁，先校验两侧的 private carrier，再发布；任何一侧的 carrier 已经断开，两侧都不会发布。每个 pool 最多保留两条可复用物理 carrier。draining carrier 可以在既有的进程 FD/VLESS-carrier gate 下与 replacement 短暂重叠。物理 driver 拥有 socket、观测和 carrier permit；HTTP 请求和逻辑代理流使用独立的 reservation。对端公布的并发 stream 上限保持权威，包括零、一和后续的缩小。
@@ -379,13 +380,20 @@ idle maintenance 负责，没有新增协议 janitor，也不产生逐包 teleme
 - `connect_outbound` 对代理服务器 TCP 应用 bypass mark。
 - `udp_marked_bind` 和 `marked_udp_socket` 创建带 bypass mark 的 UDP socket。
 
-控制面 socket 使用进程级 `global.so_mark_from_dae`，值为零时选 `DAE_BYPASS_MARK`，
-即 `0x100`。非零直连规则 mark 改用 `rule_mark | CLASSIFIED_MARK`，不会把覆盖值传
-给 bootstrap 或代理 carrier。WAN egress 识别这两类标记。只有在没有生产 datapath
-的非特权 `EPERM` 环境里，mark 应用才是 best-effort；其他错误都会向上传播。
+控制面 socket 使用进程级 `global.so_mark_from_dae`；零值选择
+`DAE_BYPASS_MARK`（`0x100`）。TC 非零直连规则改用 `rule_mark | CLASSIFIED_MARK`，
+不会把覆盖值传给 bootstrap 或代理载体，WAN egress 识别两类。TUN 拒绝非零
+traffic mark，以 `required=true` 调用 `init_dae_socket_mark(mark, required)`。
+原进程 OnceLock 保留一致的二元组，startup/bootstrap 重复初始化必须相同。
+Required 模式传播全部 mark 错误，包括 EPERM；启动在 capture 前用真实 TCP/UDP
+socket set/readback 核对。后续 physical TCP/UDP/QUIC/DNS/bootstrap/health/
+download socket 通过共享 setter 保持 required。其他后端使用 `required=false`，
+保留既有 best-effort EPERM 行为，其他错误传播。TUN DNS 与管理 listener 同样
+在 bind/listen 前设置并回读精确 mark，让 accepted child 与远端回复从握手时起
+就经旁路路由。
 
-订阅和直连 UI 下载也走同样的带 mark TCP 拨号，之后用 Hyper HTTP/1 处理帧，并沿用
-既有的 rustls/platform-verifier TLS 策略。挂接 eBPF 之前的首次订阅抓取也一样。
+订阅和直连 UI 下载使用带 mark 的 TCP 拨号和 Hyper HTTP/1，包括挂接 eBPF 前的首次抓取。
+下载 TLS 在 Android 上使用内置 Mozilla 根证书，无需 JNI 初始化；其他平台仍使用平台验证器。
 TLS 初始化失败会返回下载错误，不会 panic。订阅 URL 里的凭据会转成标记为敏感的
 Basic Authorization header；显式配置的 Authorization 优先。同源重定向保留认证信
 息；host、端口或 scheme 一旦变化，认证信息就永久移除，即使之后又跳回原始源也不会
@@ -397,9 +405,9 @@ Basic Authorization header；显式配置的 Authorization 优先。同源重定
 `lookup_host`；否则代理主机名解析会和 honk 自己拦截的 DNS 路径形成死锁。
 `resolve` 先交给 core 的进程级 `NodeHostResolver`。它只接管当前 DNS generation
 中由 [`subtag()` 规则](../reference/dns.md#节点服务器域名)路由的主机名。
-`resolve_with*` 用于 DNS 上游 endpoint，会跳过它，因此上游自己的域名不会递归。其
-余情况下，配置的 bootstrap resolver 通过带 bypass mark 的 UDP/TCP 发出查询。查询
-失败时回退到 `/etc/hosts` 及异步读取的 `/etc/resolv.conf` 中第一个数字 nameserver；DNS socket 同样带 mark，不调用 libc NSS，也不追加搜索后缀。UDP 查询复用单个已连接的带 mark socket 并按单调时钟重传（`400 ms`、`1,200 ms`，最多 3 次），只接受与随机查询 ID 及原问题完全匹配的响应，校验头部 RCODE（`0` 提取地址与最小 RR TTL，`3` 返回空结果以保留回退，其余码失败），并在剩余查询预算内将截断（`TC=1`）应答改用带 mark 的 TCP 重试。双栈 A/AAAA 并发查询，各自享有 3 s 预算并采用非对称完成窗口（偏好族优先 `500 ms`、非偏好族优先 `1,000 ms`），deadline 到期时不丢弃已取得的非空地址族；单族模式只查询该地址族。`query_ech_config` 在同样的 3 s 查询超时内通过同一 raw 路径查询 DNS HTTPS 记录（`qtype 65`），并提取 SVCB `ech` 参数。
+显式 `resolve_with` 与上游 endpoint 的 `resolve_records` 跳过该钩子。先用配置的解析器，再依次尝试已启用的移动平台备用列表、`/etc/hosts` 和 `/etc/resolv.conf` 中首个数字 nameserver。不调用 libc NSS，不追加搜索后缀。socket 保护拒绝时立即停止。
+
+每轮查询带 bypass mark，在调用方截止时间内最多用 3 秒。UDP 在同一 socket 上于 0、400、1200 ms 发包。忽略不匹配的包，不延长等待。仅匹配且明确截断的响应允许用剩余时间改走 TCP。双方都校验 ID、响应位、opcode 和唯一的问题。只接收问题名或其 CNAME 链上的 IN 地址。首个非空答案到达后，等次选族最多 500 ms，等偏好族最多 1000 ms。ECH 的 HTTPS 记录查询也用这条有时限的交换路径。
 
 解析完成后，`src/address_race.rs` 为代理服务器的 TCP `connect_marked` 和共享
 QUIC `QuicClient` 安排连接尝试。IPv4 和 IPv6 稳定交错，最多同时 race 两个地址。
@@ -416,7 +424,7 @@ socket mark 和安全配置保持一致。TCP TLS 建立与 QUIC 协议初始化
 ## TLS、指纹、ECH 与 pin
 
 出站和 DNS transport 栈里的生产 TLS 全部使用 BoringSSL。TCP 用 `boring` 和
-`tokio-boring`；QUIC 用自定义的 `quinn-proto` crypto backend。信任库由
+`tokio-boring`；QUIC 用基于同一 BoringSSL 的 quiche。信任库由
 `webpki-root-certs` 构建。显式 no-verify connector 只用于配置的不安全模式和
 REALITY；REALITY 用自己的握手后检查替代 PKI。
 
@@ -436,7 +444,7 @@ REALITY；REALITY 用自己的握手后检查替代 PKI。
 - h2 ALPS 使用历史 `0x4469` codepoint；本次核对的[uTLS Chrome_133
   profile](https://github.com/refraction-networking/utls/blob/aa6edf4b11af/u_parrots.go)
   使用 `0x44cd`；
-- 正交启用的 ECH GREASE（未选中真实 ECHConfig 时由 BoringSSL 发送 GREASE，包括有效 `ECHConfigList` 不含受支持参数的情况）。
+- 未选出支持的配置时发送 ECH GREASE，包括列表只有未知版本的情况。
 
 其他 `utls_imitate` 名称会记录 warning，并使用这个 profile。
 `tls_implementation = "tls"` 保持普通的 BoringSSL ClientHello。两者都不承诺完整
@@ -444,9 +452,19 @@ REALITY；REALITY 用自己的握手后检查替代 PKI。
 
 ### ECH 与证书 pin
 
-节点可以内联（`ech_config`）或通过文件（`ech_config_path`）提供静态 Base64 编码的 RFC 9849 `ECHConfigList`。`honk-config` 在 `Node` admission 阶段对内联值执行 Base64 解码（解码后最多 65,537 字节）和零分配的 RFC 9849 结构化校验，其语义与 BoringSSL 的 `ssl_is_valid_ech_config_list` 一致；TCP TLS 和 QUIC 在文件加载与 registry 预检（`Node::uses_tls()`，覆盖 QUIC、AnyTLS 与普通非 REALITY TLS，REALITY 忽略普通 TLS pin 与 ECH）时复用同一校验器。在 QUIC crypto 路径上，`BoringQuicClientConfig::new` 会在 `SslContextBuilder` 之前先用零分配结构化校验器快速拒绝非法列表，再通过 BoringSSL 做权威校验，确保所有调用方在 `start_session` 前对格式错误字节 fail-closed。服务端返回 `ECH_REJECTED` 时 fail-closed；服务端提供的 retry config 会记录日志，但不持久化。
+TCP 和 QUIC 在 BoringSSL 选择配置前共用列表和已知条目的结构校验，按长度跳过未知版本。
+QUIC 在准备 TLS 前加载显式配置，校验有效服务器名称后才尝试发现。IP 字面量不触发发现。
+离线校验只捕获握手实际使用的文件。内联列表遮蔽文件，REALITY 不授权读取。
 
-只启用 ECH discovery 时（TCP TLS 和 QUIC 共用 `uses_ech_discovery()` 与 `node.tls_server_name()`），connector 会在连接期间通过 bootstrap 路径查询 DNS HTTPS 记录。正结果在按受限的记录 TTL 缓存前先经过结构化校验；格式错误的 HTTPS RR `ech` 载荷在 `DEBUG` 级别忽略并负缓存五分钟，与查询未命中一致。discovery 是 best-effort，采用 fail-open：查询失败或记录格式错误时，这条连接不使用真实 ECH。在 Chrome（`utls`）模式下，TCP TLS 与 QUIC 均与 `set_ech_config_list` 正交地启用 ECH GREASE，因此在未发现配置或有效 `ECHConfigList` 不含受支持参数时，BoringSSL 仍会发送 GREASE。
+节点可以内联提供静态 ECHConfigList，也可以通过文件提供。显式配置无效时，registry
+构建会失败。服务端返回 `ECH_REJECTED` 时 fail-closed；服务端提供的 retry config
+会记录日志，但不持久化。
+
+只启用 ECH discovery 时，connector 会在连接期间通过 bootstrap 路径查询 DNS HTTPS
+记录。正结果采用受限的记录 TTL，负结果缓存五分钟。discovery 是 best-effort，采用
+fail-open：查询失败时，这条连接不使用真实 ECH，Chrome 模式仍可发送 ECH GREASE。
+
+HTTPS 记录中的畸形列表按未命中缓存 300 秒。套接字保护拒绝会向上传递，不走回退。
 
 `pinSHA256`，对应 `tls_pin_sha256`，会比较叶证书的 SHA-256 digest，并替代 PKI
 chain 校验和主机名校验。无效 pin 一律 fail-closed。TCP TLS 和 QUIC crypto
@@ -608,9 +626,7 @@ Hysteria2 和 TUIC 的两种接收模式都用既有的有界重组器保留实�
 foreign IP。TUIC 的零长度 payload 仍是 datagram；Hysteria2 保留既有的空入站
 payload 拒绝。保留来源并不保证远端 NAT 的映射或过滤行为。
 
-`MultiTargetTransport` 是 Shadowsocks、Juicity、SOCKS5、Trojan、AnyTLS、VMess UoT v2 和 VLESS
-UoT v2/H2MUX 共用的通用 source transport。Hysteria2、TUIC 和 VLESS XUDP/Mux.Cool
-保留具体分支，使发送路径不被装箱。每个客户端源为其所有目的地持有一条逻辑
+所有来源共享协议统一使用 `MultiTargetTransport`，包括 Hysteria2、TUIC 和 VLESS XUDP/Mux.Cool；各协议保留自己的首发、取消与复用语义。每个客户端源为其所有目的地持有一条逻辑
 association：一个 Shadowsocks socket 与加密 session、一条 Juicity 双向流、一条
 SOCKS5 控制连接加一个中继 socket、一条 Trojan associate 流、一条 non-connect UoT
 v2 流，或一条 H2MUX PacketAddr 流。对 Shadowsocks 来说，SS2022 不会因为目的地变
@@ -627,8 +643,8 @@ datagram 上传给 transport 时设置；`admitted` 在 datagram 进入线路或
 时对整个 source 仍是终止性的，因此共用一条流的各目的地也共享队头阻塞和失败命运。
 H2MUX 只有在第一个分块交给 h2 时才 admit 该 datagram，并开始标记中毒。因此，任何
 字节入队前的流控等待超时属于包局部拥塞，流仍可继续使用。包局部拥塞只在 source 仍
-能 admit datagram 时成立。一串未 admit 的超时如果没有被任何 admit 的 datagram 打
-断，不管彼此间隔多远，持续满 30 秒后就会像其他传输失败一样让 source 失败。所以回
+能 admit datagram 时成立。只有非 QUIC source 才会因实际发送尝试持续满 30 秒未获准入而失败，
+不论各次超时间隔多久，期间一旦获准入就重新计时，未尝试发送的突发尾包不计入。所以回
 包无法让卡死的上行一直存活，而什么都不发的空闲 source 也不会被误判。
 
 写到一半被取消的帧会让该流带着类型化的 `FrameInterrupted` 中毒：下一次发送失败，
@@ -761,43 +777,22 @@ raw socket。random-mode Direct 每次 write 最多确认并复制 8 KiB。Heade
 
 ## QUIC 栈
 
-TUIC、Juicity 和 Hysteria2 使用 quinn 0.11。`src/quic.rs` 负责 transport 调优、
-带 mark endpoint、连接 single-flight、rotation、stream wrapper 和共享分片支持。
-协议 handler 把节点设置转换成 `QuicClientOptions`，共享层不读取协议特有字段。
+TUIC、Juicity、Hysteria2、DoQ 和 DoH3 使用 `Glassyiris/quiche` 和 BoringSSL。`DirectUdp` 通过 `honk-io` 驱动带 mark 的 socket；代理 DNS 使用选定的 `PacketTransport`。DoH3 使用内置的 `quiche::h3`。Hysteria2 保留专用的 `hysteria2/h3.rs` 认证交换，省略 `SETTINGS_H3_DATAGRAM`，以兼容官方 quic-go 服务端。
 
-异步的 `client_config(node, alpn, QuicClientOptions)` 可以发现 ECH，并用 BoringSSL crypto backend 构建 quinn ClientConfig。选项包括 `congestion_factory`、keep-alive、stream 和 conn 接收窗口，以及 MTU discovery；`congestion_factory` 可取 cubic/new_reno/bbr，hy2 定速时用 `BrutalConfig`。client `Endpoint` 使用带 `SO_MARK` 的 UDP socket。本模块还提供 `QuicBiStream`，以及 `#[cfg(test)] testutil` 中基于 rustls 的进程内互通服务端。
+`client_config(node, alpn, QuicClientOptions)` 准备 ECH、保活、拥塞控制、接收窗口和路径 MTU。`bbr` 使用带 BBRv3 参数的 `Bbr2Gcongestion`；请求 v1 时记录一次警告，仍使用同一控制器。Hysteria2 设置正值上传速率时改用 Brutal。见 [QUIC socket 调优](../reference/cli.md#honk_quic_gso)。
 
 ### BoringSSL crypto backend
 
-`src/quic/boring.rs` 通过 BoringSSL QUIC API 实现 client 侧的
-`quinn_proto::crypto::Session`，用到 `SSL_set_quic_method`、
-`SSL_provide_quic_data` 和 `SSL_export_keying_material`。它提供：
+quiche 处理报文保护和 TLS 1.3 握手。握手完成后，`QuicConnection::handshake_data()` 返回 `QuicHandshakeData { cipher_suite, session_reused, early_data_accepted }`。
 
-- TLS 1.3 握手字节与 traffic-secret 交付；
-- RFC 9001 initial、handshake 与 1-RTT packet key；
-- 通过 `boring::aead` 实现 AES-GCM 与 ChaCha20-Poly1305 packet protection；
-- 通过 `aes` 与 `chacha20` 实现 AES 或 ChaCha20 header protection；
-- key update 与 Retry integrity；
-- QUIC transport-parameter 交换。
-
-Header protection 会感知 packet-number 长度。接收时先 unmask 第一字节，再推导一
-到四字节的 packet-number 长度，只 mask 或 unmask 相应数量的字节。如果把所有
-packet number 都当成四字节，就会破坏短 packet number 后面的 payload；和存在同样
-错误的对端互测时，错误会相互抵消。
-
-进程级的有界 `SESSION_TICKETS` cache 按 ticket key 保存 BoringSSL TLS 1.3
+进程级的有界 `TICKETS` cache 按 ticket key 保存 BoringSSL TLS 1.3
 session。代理 key 包含 host、port、SNI 和有序 ALPN，且所有 key 都按
 `skip_cert_verify` 分区，开启与跳过证书验证的连接绝不共享 ticket。BoringSSL 没有
 隐式客户端缓存，session 恢复要求显式调用 `SSL_set_session`。`pinSHA256` 节点既不
 resume，也不保存 ticket，因为 PSK 握手会绕过证书 pin。被拒绝的缓存 session 会被
 淘汰，但不会删除并发连接写入的更新 ticket。
 
-这个 backend 可以为 hy2、juicity、tuic、DoQ 和 DoH3 承载真实 ECH 和 Chrome QUIC
-ClientHello。代理出站不向 quinn 暴露 early packet key，因此不会发送 0-RTT early
-payload。互通检查中，受支持的官方 TUIC、Juicity 或 Hysteria2 服务端也都没有接受
-这类 early data。
-
-`rtt_probe` 做服务端探测时发现，quic-go 支持 session 恢复，官方 tuic-server 不发 ticket。rustls 缺少 client ECH；quiche 缺少逐连接 ECH hook。
+该分支支持为每条连接配置 ECH 和 Chrome QUIC ClientHello。生产客户端仅用 TLS 票据恢复 1-RTT，不沿用上次连接的 QUIC 传输限制，也不发送早期应用数据。真实 0-RTT 仅用于测试。
 
 ### 共享 client 所有权
 
@@ -809,14 +804,13 @@ rotation 天然重叠：每个流各自持有一个 `(Connection, protocol state
 是 `(Connection, Arc<C>)`。holder 替换已关闭或失效的连接时，新工作使用
 replacement，现有流可以在旧 clone 上完成。移除最后一份 warm 所有权只会去掉未来的
 复用，不会切断 active 流。IPv4 和 IPv6 各自的有界流控 profile 属于 runtime，不属
-于可选的 client 槽；profile 包含自适应接收/发送下限和冷却期。因此 warm 释放、重
-建和 speculative client 会复用同一份已经学到的路径画像。
+于可选的 client 槽；profile 保存已学习的连接与流接收下限及各自的冷却期。因此 warm
+释放、重建和 speculative client 会复用同一份已经学到的路径画像。
 
-每条池化的 QUIC connection 每秒采样一次 Quinn 路径和 UDP I/O 计数器，汇总到 `/stats` 的 `quic` 字段。临时的 URL 和健康探测连接明确排除。采样使用 honk 的 Quinn fork 中应用已交付/对端已确认的 stream 计数器、connection-credit gauge 和 stream-blocked frame，驱动按地址族保存的流控 profile。
+每条池化的 QUIC 连接每秒采样一次 quiche 路径和 UDP I/O 计数器，汇总到 `/stats`
+的 `quic` 字段，不包含临时的 URL 和健康探测连接。计数器和窗口策略见 [QUIC 字段](../reference/api.md#quic-字段)。
 
-收发方向使用 10 秒 goodput EWMA。SRTT 大于等于 80 ms，且连续三个样本确认高 BDP 时，会把 connection 的接收或发送下限朝 `2 x BDP` 提高。对端发来 `DATA_BLOCKED` 时，connection 接收样本不必再满足 RTT 条件即可合格，接收下限的目标改为 `max(adaptive_window(BDP), 2 × current_window)`，因为按受限速率算出的 `2 x BDP` 不会让窗口增长。这仍需连续三个样本，并遵守每个下限五分钟的升档冷却。stream 接收下限由 `STREAM_DATA_BLOCKED` 单独触发加倍，不要求连续三个样本，因为 connection 的聚合 goodput 判断不了单条 stream 的需求。每个下限最大 32 MiB，各自执行五分钟升档冷却，不会自动缩小。不需要重连，就能更新当前 connection 以及当前和后续 stream。只有对应的 connection credit 仍受压时，零进度样本才会保留未完成的升档 streak。
-
-原生 TUIC 和 Hysteria2 UDP endpoint 的单次发送 deadline 是 `clamp(4 × SRTT, 1 s, 5 s)`。仅发送超时不会关闭 connection，因为 Quinn 会在拥塞控制占用容量时挂起发送。只有当最近一次确认之后发出的 ack-eliciting 报文至少还有三个未确认，且超过 `max(8 × SRTT, 10 s)` 没有新的 QUIC 报文被确认时，路径 watchdog 才会关闭该 connection，退役 endpoint，让下一条流重新拨号。确认有进展就会重置这个时钟；已尝试的 UDP 报文绝不重放。TUIC 还启用 Quinn PING 保活，包括无法发送协议心跳数据报的 UDP-over-stream 回退路径。
+原生 TUIC 和 Hysteria2 UDP endpoint 的单次发送 deadline 是 `clamp(4 × SRTT, 1 s, 5 s)`。仅发送超时不会关闭 connection，因为 拥塞控制限制容量时发送可能等待。只有当最近一次确认之后发出的 ack-eliciting 报文至少还有三个未确认，且超过 `max(8 × SRTT, 10 s)` 没有新的 QUIC 报文被确认时，路径 watchdog 才会关闭该 connection，退役 endpoint，让下一条流重新拨号。确认有进展就会重置这个时钟；已尝试的 UDP 报文绝不重放。TUIC 还启用 QUIC PING 保活，包括无法发送协议心跳数据报的 UDP-over-stream 回退路径。
 
 ### 协议契约
 
@@ -824,7 +818,7 @@ replacement，现有流可以在旧 clone 上完成。移除最后一份 warm �
 | --- | --- | --- | --- |
 | TUIC v5（`src/proxy/tuic.rs`） | uni stream 上的 TLS-exporter 认证；每个流一条 TCP bi stream | QUIC datagram、分片，以及没有 datagram 时的 uni-stream fallback | 10 秒 heartbeat；默认 8 MiB stream 与 8 MiB connection 接收窗口，后者自动调整至最多 32 MiB，可由节点覆盖 |
 | Juicity（`src/proxy/juicity.rs`，已验证与 juicity-rs 服务端互通） | ALPN `h3`；TLS-exporter 认证；bi-stream header `[network][trojanc metadata]` | 每个客户端源一条 bi stream；打开时写一次 `[network=3][metadata]`，之后双向均为 `[metadata][u16 length][payload]` record，每条各自标明目的地或来源 | 上游 juicity/juicity-rs 默认 BBR；8 MiB stream 与 8 MiB connection 接收窗口，后者自动调整至最多 32 MiB |
-| Hysteria2（`src/proxy/hysteria2/`、`mod.rs`） | ALPN `h3`；最小 `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`，成功状态 `233` | Native Hysteria2 QUIC datagram 与分片 | 正值 `hy2_up_mbps` 选择 `quic::BrutalConfig`（窗口 = max(速率×RTT, 10×MTU)，忽略丢包），否则 BBR；`hy2_down_mbps` 按 bytes/s 写入 `Hysteria-CC-RX`；同样默认 8/8 MiB 接收窗口，connection 窗口同样自动调整 |
+| Hysteria2（`src/proxy/hysteria2/`、`mod.rs`） | ALPN `h3`；最小 `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`，成功状态 `233` | Native Hysteria2 QUIC datagram 与分片 | 正值 `hy2_up_mbps` 选择 该分支的定速 Brutal 控制器，否则 BBR；`hy2_down_mbps` 按 bytes/s 写入 `Hysteria-CC-RX`；同样默认 8/8 MiB 接收窗口，connection 窗口同样自动调整 |
 
 Go 版 `juicity-server` v0.4.3 有一个实现层面的 UDP relay 限制。它申请 1,500 字节
 buffer，池会把它扩成 2,048 字节，于是服务端会截断更大的分帧数据包。互操作实测中，
@@ -847,21 +841,16 @@ Hysteria2 的 HTTP/3 层刻意做得小，而且只在本模块内实现：contr
 
 Hysteria2 沿用 sing-quic 的 lazy TCP 建立方式：打开双向流后，拨号就返回；首次写入合并请求和载荷，首次读取校验并移除响应，从而省下一次 RTT。
 
-`salamander.rs` 配合 `salamander/cipher.rs` 和 `salamander/linux.rs` 实现自带的
-Salamander 混淆与批量 UDP I/O：`cipher.rs` 预计算 BLAKE2b-256 密码前缀状态，在每
-个 wire datagram 前面加 8 字节随机 salt，并以 32 字节分块用重复的
-`BLAKE2b-256(password || salt)` 与 payload 做 XOR。客户端跳端口由
-`hy2_port_hopping` 和 `hy2_hop_interval` 控制，从第一次发送起按出站批次选择配置
-的目标端口（未开启跳端口时不加锁）。服务端必须把这个端口范围 DNAT 到 listener。
-接收 metadata 会把回包源端口重写成 nominal remote 端口，让 QUIC 只看到一个稳定的
-peer。在 Linux 上，`salamander/linux.rs` 通过临时探针 socket 初始化
-`quinn::udp::UdpSocketState`（保持流量 socket 原有分片与 mark 选项不变），提供
-`recvmmsg` 批量接收与受 16 个 segment 和 65,507 字节双重上限约束的 GSO `sendmsg`
-发送，在运行时 GSO 或 `recvmmsg` 失败时锁存降级为单包 I/O 并记一次 warning。共享
-的 `quic/defrag.rs` 直接把重组结果拷入调用方接收缓冲：单片 `Bytes` 保持零拷贝，
-多片在入表时转为紧凑自有缓冲，避免共享接收 slab 绕过单会话内存上限。
+每个过滤器预计算密码的完整块。发送时先清空复用的输出缓冲区，接收时先校验跳跃端口再还原对端端口。
+UDP 封帧借用缓存的目标地址，或把域名和端口后缀直接写入各分片。数字地址只需 64 字节临时缓冲区。
 
-quinn 的 1.25 MiB 窗口会让 stream 在 100 ms RTT 下大约受限于 12.5 MB/s。connection window 也限制内存；处理缓慢的接收方会缓冲约三倍 connection window 的数据。窗口从 8 MiB 起步，honk 的 quinn fork 通过 `TransportConfig::receive_window_autotune` 按 quic-go 的方式增长：一个 epoch 内，应用读走超过半个窗口，且读走这部分耗时少于 `4 × 比例 × RTT` 时，窗口翻倍。上限取 32 MiB 和配置窗口中较大的那个。增长只由应用实际读走的字节驱动，处理缓慢的接收方不会放大窗口，窗口也不会缩小。可以用 `tuic_init_stream_recv_window`/`tuic_init_conn_recv_window` 以及 hy2 的 `hy2_init_*` 覆盖默认值。
+`salamander.rs` 实现自带的 Salamander 混淆。它在每个 wire datagram 前面加 8 字节
+随机 salt，并用重复的 `BLAKE2b-256(password || salt)` 和 payload 做 XOR。client
+端口跳跃由 `hy2_port_hopping` 和 `hy2_hop_interval` 控制，从第一次发送起就选择配
+置的目标端口。服务端必须把这个端口范围 DNAT 到 listener。接收 metadata 会把回包
+源端口重写成 nominal remote 端口，让 QUIC 只看到一个稳定的 peer。
+
+连接接收窗口默认从 8 MiB 起步，quiche 的增长上限取 32 MiB 和配置窗口中的较大值。可用 `tuic_init_stream_recv_window`、`tuic_init_conn_recv_window` 和 Hysteria2 的 `hy2_init_*` 覆盖初始窗口。
 
 ## AnyTLS session 引擎
 
@@ -1015,26 +1004,22 @@ SID 的所有目的地。域名目标流，即 `RewriteTo`，仍按原始目的�
 runtime 准入校验这些绑定。`build_reusing_with_admission` 先构建或复用实体节点，再按绑定的 ID 取本代 runtime 组装链。
 每代都重建链的 runtime，DNS runtime 分叉走同一路径。没有 generation runtime 的普通 `dial` 拒绝链式节点。
 
-`ChainHandler::dial_runtime` 逐跳拨号：
+后置流协议在前一跳提供的流上握手，后置 Hysteria2、TUIC 和 Juicity 则通过前一跳的 UDP 关联握手。应用代理从协议帧中取得 QUIC 服务器域名并解析；Hysteria2 切换端口时仍发送同一域名。WireGuard 入口只能承载 IP 地址：没有 IP 字面量或显式固定的地址时，拨号在入口 I/O 前失败。两条路径都不在本地解析后置服务器，也不回退直连。只有出口请求应用目的地。
 
-1. 入口用它原本的 `dial_runtime` 连接第二跳的服务器。服务器是 IP 时直接作为地址传入；
-   是域名时放进 `target_domain`，地址只携带端口、IP 为未指定地址，由入口的服务器解析，与其他经代理的目标域名相同。
-2. 之后每一跳在前面各跳建立的 stream 上调用 `dial_over`。只有最后一跳以真正的目的地为目标。
-3. 每跳的任务和传输质量证据归该跳的 runtime。入口可按原协议复用会话，后续各跳使用传入的流，因此只有入口可能新建物理连接并占用物理拨号额度。链自身的 `TransportQuality` 为空。
+配置链与组出口按配置代和有序实体前缀（含 QUIC 跳）复用连接，与其他入口及直连隔离。溢出路由不入缓存。Hy2 跳频按编码后的端口发送，先解码回复再检查逻辑对端。Salamander 扣除 8 字节后不足 1200 字节则拒发 Initial。数据报载体禁用 GSO 和线上 PMTUD，关停时给已接管的写入最多 2 秒收尾。
 
 整条链及其重试共用从首次尝试开始计算的绝对期限 `connect_timeout × 3`，与调用方的单候选上限相同。传入每跳的基础预算为剩余时间与 `connect_timeout` 中较小者。协议仍可应用自身规则，例如 REALITY 的三倍预算，外层期限继续约束整个链拨号。超期返回超时 I/O 错误。
 
 链在 `without_target_milestones` 中运行出口之前的各跳，屏蔽它们的 `TargetRequestSent` 和 `TargetConfirmed`，保留 `TransportAttached`、`TransportReady` 等传输事件。`TransportAttached` 对应实体入口的物理连接。
-末跳的 `TargetRequestSent` 跟随请求穿过 WS、VMess 中继和 gRPC 驱动。入口为 Hysteria2、TUIC 或 Juicity 时，必须确认本请求在该 QUIC 流上已接受的所有字节区间都已提交给本地 UDP 套接字；对端 ACK 或其他流的数据报不能替代这项证据。若提交结果不确定（包括与请求交错写出的控制帧），即使对端收到了数据，也可能没有这条记录；不会因此重发。首跳 AnyTLS、VLESS 多路复用和 XHTTP 仍可在会话写入器接受字节时报告交付。`TargetConfirmed` 仍须由协议确认目标。
-启用观测时，Hysteria2 仍在一次写入中提交待写的协议头和首段负载。回执只跟踪已接受的负载字节；仅发出协议头不能算作末跳请求已发送。
+末跳将协议请求完整写入其流并成功刷新后，才记录 `TargetRequestSent`。中继仍可能缓存这些字节；该事件不证明本地 UDP 提交或对端确认。观测不会触发重发。只有肯定的协议响应才产生 `TargetConfirmed`。Hysteria2 可合并写入请求头和首段负载；发生短写时，仅向调用方返回已接受的负载字节数。
+
+复用 WireGuard 隧道或选中的 XHTTP 上传连接时，只记录实际对端，不重复记录握手就绪。WireGuard 仅在内层 TCP 连接建立后确认目标，绑定 UDP 端口不代表目标确认。共享 UDP 源上的每条流分别记录自己的首个成功发送的数据报，空载荷也算。
 
 出口之前的某一跳拒绝连接下一跳时，失败归于链式节点。即使拒绝延迟到后续的读、写、刷新缓冲区或关闭流时才返回，也会保留出错的跳、原始 I/O 错误及同一次共享失败的标识。出口对实际目的地的拒绝仍是目标失败。本地策略拒绝、容量不足和取消保留各自的分类。
 
 只有经隧道拨号的一跳返回 `RealityMaskCertificate` 才触发整链重拨。从入口重试一次，关闭 hybrid key share。失败尝试交还载体和它所持的物理拨号额度，下一次尝试独立获取和持有额度，并沿用原始拨号的准入范围、固定地址、开始时间、进度和绝对期限。入口自身的 REALITY 重试仍由它的 `dial_runtime` 处理。
 
-UDP 复用 `dial_chain` 的逐跳拨号，把最后一跳的载体交给 `PacketOutbound::dial_udp_over` 或 `SharedSourceOutbound::prepare_shared_source_over`。封装节点检查 UDP 目的端口，并执行协议自己的回复校验。符合条件的隧道 VLESS 即使用 `auto` 也采用原生封装。
-
-`descriptor::carries_udp(UdpPath)` 对普通节点和单跳折叠用 `Own(node)`，通过 `Tunneled { exit }` 检查多跳路径的出口封装能力。前序每个实体跳（包括入口）都必须满足 `Node::supports_tunneled_dial()`，绑定路径上的处理器也必须可执行。配置链的 Trojan 或符合条件的 VMess UoT v2 出口提供 `tunneled_shared` 槽，安装后的源关联持有唯一接收器和建立时的路径准入，各端点视图结算各自的 Score。组出口多跳路由和隧道 VLESS 按流建立传输。单跳折叠沿用节点自己的源关联规则，路径证据仍归选中该路径的视图。
+UDP 出口可以在流上使用 Trojan、VMess UoT v2 或原生 VLESS 封装，也可以在前缀 QUIC 连接上建立协议自身的 UDP 关联。纯流链保留对入口的原有限制。配置链的 Trojan 或 VMess UoT v2 出口可共享源关联；组出口多跳路由按流建立传输，单跳折叠沿用节点自己的规则。
 
 UDP 健康跟随准入的实体路径、健康域和地址族。准备及发送完成都不会给出 UDP 成功证据，交付回复才确认路径。类型化传输故障可以定位到实体跳或有序前缀，见[出口存活](../reference/groups.md#出口存活)。
 
@@ -1046,6 +1031,92 @@ UDP 健康跟随准入的实体路径、健康域和地址族。准备及发送�
 `ProxyRegistry::dial_ref` 把 `DialRef::Route` 交给 `ChainHandler::dial_route_tcp`，`ProxyRegistry::dial_udp_route` 把 UDP 交给 `ChainHandler::dial_route_udp`，两者都在 `RouteRuntime`（`src/runtime/route.rs`）上拨号，
 `RouteRuntime` 借用发起拨号的 generation 中各跳的 runtime。每个 generation 最多缓存 `MAX_ROUTE_RUNTIMES`（4096）个，超出后用不缓存的 runtime 拨号。
 上述逐跳规则同样适用。路由不存入连接池，也不触发补充。
+
+## WireGuard 隧道
+
+WireGuard（`proxy/wireguard/`）是三层用户态隧道：boringtun 0.7.1 提供 Noise 传输，`honk-netstack` 提供隧道内的 TCP/UDP 栈。
+二者位于每条隧道一把的 `Mutex<Inner { stack, tunn, .. }>` 之后：应用流（TCP 为 `FlowIo`，
+UDP 为 `WgUdpTransport`）直接加锁调用 `tcp_read`/`tcp_write`/`udp_send`，在同一把锁内登记 waker，并在
+`take_tx_wakeup()` 表示产生了待发送内容时通过 `Notify` 唤醒 owner 任务。
+
+### Driver
+
+每条隧道一个 owner 任务，负责外层 socket、解密、transmit 拉取与定时器：
+
+- 外层 socket 是带 bypass mark 的 UDP socket（`util::marked_udp_socket`），通过 `honk-io` 使用 `recvmmsg` 批量接收、GRO 接收与 GSO 发送；
+  连续等长的密文合并为一次 GSO 发送。
+- 接收队列请求为进程内存份额（一条隧道的窗口所能占用的上限），最多 64 MiB（`SO_RCVBUFFORCE`，内核实际按两倍即 128 MiB 执行；无
+  `CAP_NET_ADMIN` 时退回普通选项，受 `rmem_max` 限制）。所有流共用这一个 socket，它们的接收窗口合计可远超带 mark socket
+  初始的 8 MiB：200 个并发 16 MiB 下载曾使其溢出（丢掉 1.4–2.4 % 的数据报，每次都是对随机某条流的丢包信号，丢 SYN 则停顿一秒），
+  64 MiB 时仅丢 0–0.6 %。上限同时约束了未认证垃圾包能占用的内核内存（`FORCE` 无视 `rmem_max`）与 owner 饱和时的常驻延迟
+  （128 MiB 队列满时在 5 Gbit/s 下约 150 ms；请求 256 MiB 虽不丢包，但排队 200 ms 以上）。生效大小以 debug 级别记录。
+- 每个接收批次只取一次 `Instant`，该批次所有 `Stack::receive` 共用它。逐个数据报 `decapsulate`（遇 `WriteToNetwork` 循环），
+  内层源地址必须落在 peer 的 allowed IPs 内，随后进入栈。`Rx::Datagram` 载荷被复制到关联自己的有界队列（256 个数据报，满则丢弃，缓冲复用）。
+  两个方向每次持锁最多处理 64 个包。
+- 批次之后 owner 排空 `poll_event` 唤醒流的 waker，拉取 `poll_transmit`（每轮最多 64 个），加密到同一块连续输出缓冲后发送；
+  睡眠到栈的 `poll_timeout()` 与下一次 250 ms boringtun 定时器 tick 中较早者。
+- WARP reserved 字节在加密之后写入每个外发数据报的头部第 1..3 字节，并在每个入站数据报 `decapsulate` 之前清零；Noise MAC 从不看到它们。
+- 来自新源地址且通过认证的数据报会更新外层端点（漫游）。握手 cookie reply（负载过高时对仅 mac1 有效的消息回复）既不回应，也不算认证。
+- 会话建立之前，owner 在第一次发送后 1 秒、再过 2 秒重发 initiation，之后交给 boringtun（`REKEY_TIMEOUT` 5 秒，总共 90 秒）。
+  这是对 boringtun 首次重试在 5 秒的刻意偏离，使一个丢失的数据报不会让 3 秒的默认拨号失败；速率最多每秒一个 initiation，
+  在 boringtun 的节奏恢复前每次尝试最多三个。所有解析出的端点地址都是候选（地址族交替；双栈 IPv6 socket 以映射地址承载 IPv4 peer），
+  每次重发发往下一个。没有会话且握手超时的隧道，在下一次获取时重新解析域名。会话有效期 180 秒；超过后 `is_warm` 为假，`warm` 重新握手。
+- Allowed IPs 在隧道创建时聚合为每个地址族有序、不相交的网络，并以二分查找判定，入站（持隧道锁时）与每个出站 UDP 包都是如此。
+- scratch、输出与接收缓冲复用，因此稳态路径每包零分配。
+
+### 隧道 registry
+
+同密钥、同 peer 的两个 WireGuard 会话会使彼此的握手失效，所以隧道 registry 对（本地私钥，peer 公钥，端点主机，端点端口）恰好保留一条活动隧道。
+registry 归 runtime 的所有者：control plane 的第一个 `OutboundRuntimeRegistry` 创建它，其重载后继代（`build_reusing*`）、DNS fork（`fork_for_dns`）与冷探测 runtime 继承它，
+所以单个 plane 内与过去的进程级表完全一样地共享隧道。同一进程中的两个 plane（嵌入方、测试）互不可见，也不会关闭对方的隧道；不带 runtime 的拨号（honk-tool、手工构造的节点）共用一个单独的进程级 registry。
+下文的内存预算仍是进程级的，隧道数量上限则按 registry 计。订阅列表常常在许多端点之间复用同一对密钥（WARP 风格），它们是不同的 peer，各有自己的隧道。runtime 获取隧道时，设置完全相同则共享现有隧道，
+否则替换它：旧隧道被关闭，其上的流看到 `RuntimeClosed` 而不是 `NodeFailure`（只改 MTU 或 keepalive 的重载保持节点 ID，
+上一代还在排空的流不应记到该节点头上）。“设置”是除 `network`（只限制 UDP 流）以外的全部内容：端点、密钥、地址、MTU、keepalive、reserved 字节与 allowed IPs。
+
+这里刻意包含重载后继代与 DNS fork runtime（它们对其他协议拥有全新的协议状态）：fork 另开会话会把业务 runtime 的隧道顶掉。
+owner 任务属于 registry 而不属于任何节点的 task owner（无论是否启用 `owned-tasks`）：它在失败、被替换、该 plane 的 `shutdown_wireguard_tunnels`、
+最后一个使用它的 runtime 关闭且没有可承载数据的流时（立即），或 120 秒内没有流且没有 warm 持有者时结束。
+`NodeRuntime` 持有缓存隧道的 slot，并被记为该隧道的使用者。warm 保留会持有隧道（计数持有，因此把同一隧道再次装入 slot 不会丢失钉住），
+空闲的 warm 隧道不会过期；最后一次保留释放时丢弃持有与 slot，但不切断流。关闭 runtime（包括丢弃临时 runtime guard）只会以 `RuntimeClosed`
+使该 runtime 打开的流失败。为已在期间关闭的 runtime 获取的隧道会立即释放。
+
+一个 plane 的终止流程（`ControlPlane::shutdown_runtime`，在 runtime registry 关闭之后）对其当前 runtime registry 调用 `OutboundRuntimeRegistry::shutdown_wireguard_tunnels()`：
+关闭该 plane 的 registry 中所有隧道，其上的流以 `RuntimeClosed` 失败，并 join 全部 owner 任务（含被替换的）。只在终止路径调用：候选 epoch 的清理不能结束正在运行的那一代的隧道；它也绝不会关闭或等待另一个 plane 的隧道。进程级的 standalone registry 没有所有者，不会被关闭：其隧道靠空闲超时结束，生产环境只有不带 runtime 的拨号会用到它。
+
+### 流与失败归因
+
+- TCP 拨号连接数字目标。目标在 allowed IPs 之外时，在发送任何报文之前以 `TargetFailure` 拒绝；对 SYN 的隧道内 RST 或 ICMP 不可达同样是
+  `TargetFailure`。SYN 超时仅当 peer 在拨号期间送达过其他隧道内报文时才是 `TargetFailure`，否则保持无类型超时，由 Score 按节点保守处理。
+  `dial_with_tcp` 被拒绝：没有 TCP 池。
+- UDP 使用 `with_shared`：每个已准备的 source 一个隧道内 socket 服务所有目的地，接收返回真实的隧道内对端；超大为 `InvalidSize`，
+  流表耗尽为 `Capacity`。目标在 allowed IPs 之外，或所在地址族没有隧道地址时，打开关联时与 TCP 一样是 `TargetFailure`（`HostUnreachable`）；
+  之后对其他不被允许目的地的逐包发送是 `Policy` 拒绝。`confirmed` 发送会等到 owner 把数据报交给 socket 才完成，并在此时设置 `admitted`
+  （非 confirmed 发送在入队时设置）。speculative preparation 会获取隧道，但只在 `commit` 时才把它发布到 runtime。
+- 等待者自己的预算在握手完成前耗尽时得到节点失败，但隧道本身不失败：它继续为预算更长的等待者重试。同一次握手尝试上超时的等待者共享一个
+  `SharedError::fanout` episode（新尝试开始或会话建立时清除）。存在流时 boringtun 会话过期以及 owner 任务意外结束会让隧道对所有等待者失败。
+  认证失败的数据报被静默丢弃，与内核一致（源地址可伪造，大量垃圾包不能结束隧道）。本地资源耗尽（`FlowLimit`、`Memory`、`AddrInUse`）是
+  `Capacity` 拒绝而不是节点失败。隧道被其所有者关闭（runtime 关闭、设置被替换、进程关闭）时，其上的流以 `RuntimeClosed`
+  （`ConnectionAborted`，绝不是节点失败）失败。handler 自己不上报 Score 或健康状态。
+- `warm` 完成握手。`test_connectivity` 执行真实握手，而不是 TCP 连接。
+
+### 限制
+
+每流限制沿用 `Stack` 默认值：8 MiB 接收与 6 MiB 发送缓冲；空闲流每方向最多持有一个惰性分配的 chunk。栈的 `max_flows`（4096，TCP 与 UDP 共享）
+还受进程预算里能放下的每流 floor（各约 33 KiB）数限制。外层输出缓冲每轮最多承载 256 个数据报，并限制在 256 KiB，大 MTU 不会让每条隧道固定占用数 MB。
+
+内存在进程级有界。honk-core 启动时设置一次份额（`proxy::wireguard::init_memory_share`，取自 `ResourceBudget.wireguard_memory`：
+内存的 1/8，限制在 64 MiB..4 GiB，内存未知时 256 MiB）。该份额成为一个 `honk_netstack::MemoryBudget`，所有隧道的栈都使用它
+（`Config::shared_budget`），每个栈自己的 `memory_limit` 也等于份额：流无论位于哪条隧道，都无锁地向预算计费，因此一条繁忙的隧道可以用满它，
+许多空闲隧道只占各自的 floor，各栈的承诺之和永远不会超过份额。预算内被接纳的流保有自己的 floor，预算耗尽时仍能推进；
+此后的新流以本地 `Capacity` 拒绝失败。
+
+预算看不到的是隧道的固定开销，所以 registry 另把活动隧道数限制为 `share / 4 MiB`，并夹在 1 到 128 之间。该开销按代码计算：接收 scratch（64 KiB）、
+GRO 批次（8 x 64 KiB）、输出批次（64 x 约 1.5 KiB）与分段表合计约 0.7 MiB，没有流的栈不再持有其他东西，4 MiB 为 socket、任务与隧道状态留出余量。
+即 64 MiB 最小份额下 16 条，256 MiB 下 64 条，512 MiB 起 128 条（设上限是因为每条隧道在控制面描述符分区之外占用一个描述符）。
+内核接收队列不计入：它是上限而不是分配，诚实 peer 的在途数据又受预算约束。来自网络的垃圾包可以把它填满，每条隧道最多 128 MiB 内核内存
+（64 MiB 的请求被内核按两倍执行），这是不丢弃合法突发流量的代价。到达隧道上限时，最旧的未使用隧道（没有还能承载数据的流、没有 warm 持有者、
+没有缓存它的 runtime）被回收让位；所有隧道都在使用时，新的拨号以本地 `Capacity` 拒绝失败。未初始化份额时（嵌入方、测试），份额为栈默认的 256 MiB。
+每条隧道一把锁；若 profile 显示竞争，升级路径是按流暂存。
 
 ## 冷 URLTest speculative preparation
 

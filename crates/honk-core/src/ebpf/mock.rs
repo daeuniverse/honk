@@ -1,6 +1,6 @@
 //! Mock eBPF backend for testing.
 //!
-//! This backend implements the `EbpfBackend` trait using in-memory
+//! This backend models `PolicyBackend` publication and TC `EbpfBackend` ownership using in-memory
 //! data structures instead of real kernel eBPF. All operations use
 //! HashMap storage.
 
@@ -14,10 +14,12 @@ use super::retirement::{
     Owners, RedirectEffect, account_retirement, plan_retirement, plan_udp_commit, retire_staged_udp,
 };
 #[cfg(test)]
-use super::{DatapathFlagsWriteOrigin, DatapathFlagsWriteTrace, ProjectionMapOperation};
 use super::{
-    EbpfBackend, RoutingPushPhase, UdpDecisionCommitResult, UdpDecisionSequenceStatus,
-    UdpDecisionTransition, validate_udp_decision_transition,
+    DatapathFlagsWriteOrigin, DatapathFlagsWriteTrace, ProjectionMapOperation, RoutingPushPhase,
+};
+use super::{
+    DomainProjectionSink, EbpfBackend, PolicyBackend, UdpDecisionCommitResult,
+    UdpDecisionSequenceStatus, UdpDecisionTransition, validate_udp_decision_transition,
 };
 use super::{
     FlowExpiryHint, RETIRE_BATCH_CAPACITY, RetireCounts, RetireError, RetireOutcome, RetireRequest,
@@ -71,20 +73,13 @@ pub struct MockRoutingSnapshot {
     pub domain: Vec<([u8; 20], [u32; ROUTING_BITMAP_WORDS])>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MockRoutingPublicationWrite {
     FactMaps(u32),
     Program(u32),
     Attach(u32),
     Root(u32),
-}
-
-#[derive(Debug, Clone)]
-struct MockRoutingGeneration {
-    fingerprint: [u8; 32],
-    rule_count: usize,
-    facts: crate::control::routing_matcher::RoutingFactMaps,
-    domain: HashMap<[u32; 4], DomainRouting>,
 }
 
 #[cfg(test)]
@@ -98,14 +93,13 @@ pub struct MockTelemetryFaults {
 /// In-memory transactional routing backend used by control-plane tests.
 #[derive(Debug, Default)]
 pub struct MockEbpfBackend {
-    /// Only the generation selected by the stable root remains resident.
-    routing_generation: Option<MockRoutingGeneration>,
-    active_slot: u32,
-    descriptor: RoutingPolicyDescriptor,
-    next_generation: u64,
-    next_domain_map_id: u32,
-    next_trace_policy: u32,
-    #[cfg(feature = "native-api")]
+    policy: super::policy_state::PolicyState,
+    #[cfg(test)]
+    pub(crate) has_gateway_auxiliary: bool,
+    #[cfg(all(test, feature = "legacy-tc"))]
+    pub(crate) daens_hooks: Vec<&'static str>,
+    #[cfg(all(test, feature = "legacy-tc"))]
+    pub(crate) fail_peer_ingress: bool,
     trace_dictionaries: crate::observe::flows::kernel::KernelTraceDictionaries,
     pub route_witnesses: HashMap<u32, KernelRouteWitness>,
     next_trace_id: u32,
@@ -141,8 +135,6 @@ pub struct MockEbpfBackend {
     pub commit_trace: std::sync::Arc<parking_lot::Mutex<Vec<(u32, UdpDecisionTransition)>>>,
     #[cfg(test)]
     pub retire_fault_after: Option<usize>,
-    /// Outbound alive bitmap: (outbound*6 + domain*2 + ipver) → 0|1
-    pub outbound_alive: HashMap<u32, u32>,
     /// BPF statistics overflow counters
     pub bpf_stats: HashMap<u32, u64>,
     #[cfg(test)]
@@ -160,16 +152,18 @@ pub struct MockEbpfBackend {
     /// Interface-binding commits received; reload and merge must leave it at 0.
     pub binding_commits: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Bindings recorded by commits (no real links: `/dev/null` stand-in fds).
-    #[cfg(feature = "ebpf")]
+    #[cfg(feature = "legacy-tc")]
     pub(crate) bound_interfaces: Vec<(crate::ebpf::interface::Binding, u32, std::os::fd::OwnedFd)>,
+    #[cfg(test)]
     pub routing_publication_order: Vec<MockRoutingPublicationWrite>,
-    #[cfg(feature = "reload-bench-counters")]
+    #[cfg(any(test, feature = "reload-bench-counters"))]
     routing_map_writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     #[cfg(feature = "reload-bench-counters")]
     outbound_alive_writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Persistent allocator state; cleanup intentionally leaves this intact.
     pub udp_decision_sequence_next: u32,
     pub udp_decision_sequence_generation: u32,
+    #[cfg(test)]
     routing_fault: Option<(RoutingPushPhase, usize)>,
     #[cfg(test)]
     projection_fault: Option<(ProjectionMapOperation, usize, bool)>,
@@ -191,7 +185,7 @@ pub struct MockEbpfBackend {
     datapath_flags_write_trace: Vec<DatapathFlagsWriteTrace>,
     #[cfg(test)]
     pub datapath_observation_fixture: Option<super::DatapathObservation>,
-    #[cfg(all(test, feature = "ebpf"))]
+    #[cfg(all(test, feature = "legacy-tc"))]
     pub(crate) tc_program_preparation: super::real::programs::TcProgramPreparationFixture,
     #[cfg(test)]
     pub pname_support: super::PnameSupport,
@@ -222,7 +216,7 @@ impl MockEbpfBackend {
         id
     }
 
-    #[cfg(feature = "reload-bench-counters")]
+    #[cfg(any(test, feature = "reload-bench-counters"))]
     pub fn routing_map_write_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
         std::sync::Arc::clone(&self.routing_map_writes)
     }
@@ -234,7 +228,7 @@ impl MockEbpfBackend {
 
     #[inline]
     fn count_routing_writes(&self, count: u64) {
-        #[cfg(feature = "reload-bench-counters")]
+        #[cfg(any(test, feature = "reload-bench-counters"))]
         self.routing_map_writes
             .fetch_add(count, std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(feature = "reload-bench-counters"))]
@@ -369,6 +363,7 @@ impl MockEbpfBackend {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn fail_next_routing_phase(&mut self, phase: RoutingPushPhase) {
         self.routing_fault = Some((phase, 1));
     }
@@ -385,7 +380,7 @@ impl MockEbpfBackend {
     }
 
     pub fn routing_snapshot(&self) -> MockRoutingSnapshot {
-        let generation = self.routing_generation.as_ref();
+        let generation = self.policy.routing_generation.as_ref();
         let (fingerprint, rule_count, facts, mut domain) =
             generation.map_or(([0; 32], 0, None, Vec::new()), |generation| {
                 let domain = generation
@@ -420,8 +415,8 @@ impl MockEbpfBackend {
             },
         );
         MockRoutingSnapshot {
-            active_slot: self.active_slot,
-            descriptor: self.descriptor,
+            active_slot: self.policy.active_slot,
+            descriptor: self.policy.descriptor,
             plan_fingerprint: fingerprint,
             rule_count,
             destination_v4,
@@ -431,16 +426,6 @@ impl MockEbpfBackend {
             mac,
             domain,
         }
-    }
-
-    fn take_routing_fault(&mut self, phase: RoutingPushPhase) -> anyhow::Result<()> {
-        if let Some((configured, remaining)) = self.routing_fault
-            && configured == phase
-        {
-            self.routing_fault = (remaining > 1).then_some((configured, remaining - 1));
-            anyhow::bail!("injected routing push failure at {phase:?}");
-        }
-        Ok(())
     }
 
     #[cfg(test)]

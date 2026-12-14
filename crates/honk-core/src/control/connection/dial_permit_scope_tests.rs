@@ -1,5 +1,33 @@
 use super::*;
-use honk_outbound::group::DialKey;
+
+async fn scored_dial(
+    handle: &ControlPlaneHandle,
+    generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
+    manager: &GroupManager,
+    row: &ResolvedCandidate,
+    target: SocketAddr,
+    connect: Duration,
+    overall: Duration,
+) -> anyhow::Result<Option<dial::TcpDialWinner>> {
+    handle
+        .race_candidates(
+            std::slice::from_ref(row),
+            target,
+            None,
+            "score",
+            crate::stats::OutboundKind::Group,
+            None,
+            connect,
+            tokio::time::Instant::now() + overall,
+            generation,
+            manager,
+            IpVersion::V4,
+            Default::default(),
+            false,
+            &ConnectionObservation::default(),
+        )
+        .await
+}
 
 #[tokio::test]
 async fn dns_wait_timeout_remains_retryable_with_free_admission() {
@@ -34,12 +62,6 @@ async fn dns_wait_timeout_remains_retryable_with_free_admission() {
     honk_outbound::bootstrap::set_global(honk_outbound::bootstrap::BootstrapResolver::parse(
         &dns.local_addr().unwrap().to_string(),
     ));
-    let candidate = OwnedTarget::node(node.clone());
-    let candidates = [&candidate];
-    #[cfg(feature = "native-api")]
-    let selection_chains = HashMap::new();
-    #[cfg(feature = "native-api")]
-    let observation = ConnectionObservation::default();
     let score_group = honk_config::group::Group {
         name: "score".into(),
         policy: honk_config::group::GroupPolicy::Score,
@@ -47,37 +69,24 @@ async fn dns_wait_timeout_remains_retryable_with_free_admission() {
         ..Default::default()
     };
     let manager = crate::group::GroupManager::new(&[score_group], std::slice::from_ref(&node));
-    let feedback = HashMap::from([(
-        DialKey::Node(node.id),
-        manager
-            .feedback_for_group_node(
-                "score",
-                node.id,
-                tcp_score_context(target, None, IpVersion::V4),
-            )
-            .unwrap()
-            .business(),
-    )]);
-    let (result, ()) = tokio::join!(
-        handle.race_candidates(
-            &candidates,
-            target,
-            None,
+    let scored = ResolvedCandidate {
+        feedback: manager.score_route_for_group(
             "score",
-            crate::stats::OutboundKind::Group,
-            None,
-            Duration::from_millis(100),
-            tokio::time::Instant::now() + Duration::from_secs(10),
-            Arc::clone(&generation),
+            node.id,
+            tcp_score_context(target, None, IpVersion::V4),
+        ),
+        ..ResolvedCandidate::unscored(OwnedTarget::node(node.clone()))
+    };
+    assert!(scored.feedback.is_some());
+    let (result, ()) = tokio::join!(
+        scored_dial(
+            &handle,
+            &generation,
             &manager,
-            IpVersion::V4,
-            Default::default(),
-            &feedback,
-            false,
-            #[cfg(feature = "native-api")]
-            &selection_chains,
-            #[cfg(feature = "native-api")]
-            &observation,
+            &scored,
+            target,
+            Duration::from_millis(100),
+            Duration::from_secs(10)
         ),
         async {
             let mut packet = [0; 512];
@@ -132,13 +141,9 @@ async fn ready_pool_hit_does_not_wait_for_physical_dial_permit() {
     let pool = ConnectionPool::new();
     let key = ConnectionPool::ready_key(generation.generation(), node.id, target, None);
     pool.deposit_ready(
-        generation.generation(),
+        honk_outbound::util::current_network_epoch(),
         &key,
-        crate::proxy::ProxyStream {
-            stream: Box::new(tcp),
-            target_addr: target,
-            target_domain: None,
-        },
+        crate::proxy::ProxyStream::new(Box::new(tcp), target, None),
     )
     .await;
     let registry = ProxyRegistry::default_resolver().unwrap();
@@ -230,33 +235,26 @@ async fn feedback_does_not_start_while_waiting_for_dial_admission() {
         ..Default::default()
     });
     let handle = control.spawn_handle();
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     let context = tcp_score_context(target, None, IpVersion::V4);
-    let feedback = manager.feedback_for_node(node.id, context.clone()).unwrap();
     for _ in 0..2 {
-        let feedback = HashMap::from([(DialKey::Node(node.id), feedback.business())]);
-        let result = handle
-            .race_candidates(
-                &[&OwnedTarget::node(node.clone())],
-                target,
-                None,
-                "score",
-                crate::stats::OutboundKind::Group,
-                None,
-                Duration::from_millis(5),
-                tokio::time::Instant::now() + Duration::from_secs(1),
-                Arc::clone(&generation),
-                &manager,
-                IpVersion::V4,
-                Default::default(),
-                &feedback,
-                false,
-                #[cfg(feature = "native-api")]
-                &HashMap::new(),
-                #[cfg(feature = "native-api")]
-                &ConnectionObservation::default(),
-            )
-            .await;
+        let route = manager
+            .score_route_for_node(node.id, context.clone())
+            .unwrap();
+        let scored = ResolvedCandidate {
+            feedback: Some(route),
+            ..ResolvedCandidate::unscored(OwnedTarget::node(node.clone()))
+        };
+        let result = scored_dial(
+            &handle,
+            &generation,
+            &manager,
+            &scored,
+            target,
+            Duration::from_millis(5),
+            Duration::from_secs(1),
+        )
+        .await;
         let error = match result {
             Err(error) => error,
             Ok(_) => panic!("unstarted admission expiry must be terminal, not retryable"),
@@ -307,26 +305,133 @@ fn retired_generation_dial_failures_do_not_poison_health() {
     let live = honk_outbound::alive::AliveDialerSet::new();
     let retired = honk_outbound::alive::AliveDialerSet::new();
     let node_id = uuid::Uuid::new_v4();
+    let error = std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into();
 
     for _ in 0..50 {
-        report_dial_failure_if_current(
+        report_dial_failure_origin_if_current(
             &live_generation,
             &live,
             node_id,
             ProbeDomain::DataUdp,
             IpVersion::V4,
+            &error,
         );
-        report_dial_failure_if_current(
+        report_dial_failure_origin_if_current(
             &retired_generation,
             &retired,
             node_id,
             ProbeDomain::DataUdp,
             IpVersion::V4,
+            &error,
         );
     }
 
-    assert!(!live.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
-    assert!(retired.is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4));
+    assert!(
+        !live
+            .store()
+            .is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4)
+    );
+    assert!(
+        retired
+            .store()
+            .is_alive_for(node_id, ProbeDomain::DataUdp, IpVersion::V4)
+    );
+    assert!(!retired.is_failure_demoted(node_id, ProbeDomain::DataUdp, IpVersion::V4));
+}
+
+#[test]
+fn bare_dial_fanout_counts_one_failure_toward_demotion() {
+    use honk_outbound::{SharedError, alive::AliveDialerSet, proxy::NodeFailure};
+
+    let generation = honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap();
+    let loss = || {
+        SharedError::fanout(
+            NodeFailure(std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()).into(),
+        )
+    };
+    let first = loss();
+    let independent = loss();
+    for in_grace in [false, true] {
+        let alive = AliveDialerSet::new();
+        let node = uuid::Uuid::new_v4();
+        if in_grace {
+            alive.register_node(node, "proxy".into(), None);
+        }
+        for (domain, family) in [
+            (ProbeDomain::Tcp, IpVersion::V4),
+            (ProbeDomain::Tcp, IpVersion::V6),
+            (ProbeDomain::DataUdp, IpVersion::V4),
+        ] {
+            let report = |cause: &SharedError| {
+                report_dial_failure_origin_if_current(
+                    &generation,
+                    &alive,
+                    node,
+                    domain,
+                    family,
+                    &cause.clone().into(),
+                )
+            };
+            let counts = || alive.store().failure_counts(node, domain, family).1;
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    start.wait();
+                    report(&first);
+                });
+                start.wait();
+                report(&first);
+            });
+            assert!(
+                !alive.is_failure_demoted(node, domain, family),
+                "one carrier loss demoted the node"
+            );
+            assert_eq!(counts(), u32::from(!in_grace));
+            report(&independent);
+            assert!(
+                alive.is_failure_demoted(node, domain, family),
+                "two independent dial failures must demote"
+            );
+            report(&first);
+            assert_eq!(counts(), 2 * u32::from(!in_grace));
+            assert_eq!(
+                alive.store().latency_sample_count(node, domain, family),
+                1,
+                "late fanout added another ranking strike"
+            );
+        }
+    }
+}
+
+#[test]
+fn settled_udp_loss_does_not_request_an_emergency_probe_on_dial_replay() {
+    use honk_outbound::{
+        FaultOrigin, FaultPhase, SharedError, alive::AliveDialerSet, proxy::NodeFailure,
+    };
+
+    let generation = honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap();
+    let alive = AliveDialerSet::new();
+    let mut probes = alive.take_trigger_rx().unwrap();
+    let (node, domain, family) = (uuid::Uuid::new_v4(), ProbeDomain::DataUdp, IpVersion::V4);
+    let error = SharedError::fanout(NodeFailure(anyhow::anyhow!("carrier lost")).into()).into();
+    let effect = FaultOrigin::from_error(&error, FaultPhase::PostReply).bare_health_effect();
+    alive.apply_bare_health_effect(node, domain, family, effect);
+    let report = |error| {
+        report_dial_failure_origin_if_current(&generation, &alive, node, domain, family, error)
+    };
+    report(&error);
+    assert!(matches!(
+        probes.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    let independent = std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into();
+    report(&independent);
+    assert_eq!(probes.try_recv(), Ok(node));
+    assert!(
+        !alive.is_failure_demoted(node, domain, family),
+        "ordinary UDP failure is not a dial strike"
+    );
+    assert_eq!(alive.store().failure_counts(node, domain, family).1, 2);
 }
 
 struct HeldMarkedDirect {
@@ -356,11 +461,11 @@ impl honk_outbound::proxy::TcpOutbound for HeldMarkedDirect {
     ) -> anyhow::Result<crate::proxy::ProxyStream> {
         self.marks.send(mark.get()).unwrap();
         self.release.notified().await;
-        Ok(crate::proxy::ProxyStream {
-            stream: Box::new(tokio::io::duplex(1).0),
-            target_addr: target,
-            target_domain: None,
-        })
+        Ok(crate::proxy::ProxyStream::new(
+            Box::new(tokio::io::duplex(1).0),
+            target,
+            None,
+        ))
     }
 }
 
@@ -393,8 +498,12 @@ async fn marked_direct_dial_skips_bare_pool_and_rejects_retired_completion() {
         .unwrap();
     let (_peer, _) = listener.accept().await.unwrap();
     assert!(
-        pool.deposit_tcp(&format!("{}:{}", node.host(), node.port), unmarked)
-            .await
+        pool.deposit_tcp(
+            honk_outbound::util::current_network_epoch(),
+            &format!("{}:{}", node.host(), node.port),
+            unmarked
+        )
+        .await
     );
     let scope = generation.dial_scope(|| {});
 
@@ -440,8 +549,8 @@ async fn direct_race_preserves_per_flow_marks() {
         .clone();
     let control = crate::control::tests::support::control_plane(config);
     let handle = control.spawn_handle();
-    let generation = handle.runtime_registry.read().clone();
-    let manager = handle.group_manager.read().clone();
+    let generation = handle.published.load().runtime_registry.clone();
+    let manager = handle.published.load().group_manager.clone();
     for ip in ["127.0.0.1", "::1"] {
         let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip.parse().unwrap(), 0))
             .await
@@ -455,7 +564,7 @@ async fn direct_race_preserves_per_flow_marks() {
         ] {
             let winner = handle
                 .race_candidates(
-                    &[&OwnedTarget::node(node.clone())],
+                    &[ResolvedCandidate::unscored(OwnedTarget::node(node.clone()))],
                     target,
                     None,
                     "direct",
@@ -463,7 +572,7 @@ async fn direct_race_preserves_per_flow_marks() {
                     direct_mark,
                     Duration::from_secs(1),
                     tokio::time::Instant::now() + Duration::from_secs(2),
-                    Arc::clone(&generation),
+                    &generation,
                     &manager,
                     if target.is_ipv4() {
                         IpVersion::V4
@@ -471,23 +580,14 @@ async fn direct_race_preserves_per_flow_marks() {
                         IpVersion::V6
                     },
                     Default::default(),
-                    &HashMap::new(),
                     false,
-                    #[cfg(feature = "native-api")]
-                    &HashMap::new(),
-                    #[cfg(feature = "native-api")]
                     &ConnectionObservation::default(),
                 )
                 .await
                 .unwrap()
                 .unwrap();
-            let stream = winner.stream;
-            let socket = stream
-                .stream
-                .as_ref()
-                .as_any()
-                .downcast_ref::<tokio::net::TcpStream>()
-                .unwrap();
+            let stream = winner.stream.into_tcp_stream().unwrap();
+            let socket = &stream;
             assert_eq!(
                 socket2::SockRef::from(socket).mark().unwrap(),
                 direct_mark.map_or_else(
@@ -498,13 +598,7 @@ async fn direct_race_preserves_per_flow_marks() {
             let (peer, _) = listener.accept().await.unwrap();
             live.push((stream, peer));
         }
-        let socket = live[0]
-            .0
-            .stream
-            .as_ref()
-            .as_any()
-            .downcast_ref::<tokio::net::TcpStream>()
-            .unwrap();
+        let socket = &live[0].0;
         assert_eq!(
             socket2::SockRef::from(socket).mark().unwrap(),
             honk_ebpf_common::CLASSIFIED_MARK | 0x321

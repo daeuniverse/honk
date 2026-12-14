@@ -165,7 +165,7 @@ async fn ready_stream_upload_refusal_precedes_shutdown_completion() {
         let runtime = owner.runtime();
         let tcp = TcpStream::connect(peer.address).await.unwrap();
         tcp.set_nodelay(true).unwrap();
-        let session = connect(Box::new(tcp)).await.unwrap();
+        let session = connect(Box::new(tcp), Some(peer.address)).await.unwrap();
         peer.settings
             .recv()
             .await
@@ -241,7 +241,9 @@ async fn ready_stream_upload_refusal_precedes_shutdown_completion() {
                 .chain()
                 .any(|cause| cause.downcast_ref::<StatusFailure>().is_some())
         );
-        flow.write.register(futures_util::task::noop_waker_ref());
+        flow.wakers
+            .write
+            .register(futures_util::task::noop_waker_ref());
         drop(observer);
         assert!(driver.await.unwrap_err().is_cancelled());
     })

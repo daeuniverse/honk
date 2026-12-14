@@ -39,7 +39,7 @@ fn source_and_management_admission_share_disabled_and_unavailable_priority() {
         };
         assert_eq!(service.write_refusal(), Some(reason));
         assert_eq!(
-            service.manage_admission().unwrap_err().into_details(),
+            service.manage_admission().err().unwrap().into_details(),
             Some(json!({"reason":reason.as_str()}))
         );
     }
@@ -85,7 +85,7 @@ fn source_and_management_admission_agree_when_the_receiver_is_closed() {
         Some(WriteRefusal::ConfigurationUnavailable)
     );
     assert_eq!(
-        service.manage_admission().unwrap_err().into_details(),
+        service.manage_admission().err().unwrap().into_details(),
         Some(json!({"reason":"configuration_unavailable"}))
     );
 }
@@ -105,6 +105,7 @@ fn candidate_secret_refusals_precede_listener_settings_changes() {
         .accept(owner.configuration.sources.prepare_accept(&update), 0);
     let accepted = owner.configuration.sources.accepted.read().clone().unwrap();
     let check = CandidateCheck {
+        profile: crate::native_api::AdmissionProfile::Daemon,
         store: SourceStore::File(entry.clone().into()),
         secrets: ListenerSecrets::from_config(&loaded.config),
         active: Arc::new(loaded.config),
@@ -199,5 +200,5 @@ fn db_import_secret_copy_keeps_its_status_details_and_reason() {
             json!({"resource":"/x-honk/config/import", "check":"secret_copy", "reason":"listener_secret_in_content"})
         )
     );
-    assert_eq!(startup.store.head(), Ok(Some(1)));
+    assert_eq!(startup.store.head().unwrap(), Some(1));
 }

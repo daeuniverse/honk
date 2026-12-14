@@ -1,12 +1,53 @@
 //! Transparent UDP provenance, bounded admission, and receive-loop dispatch.
 
+use super::connection::observation::{ConnectionObservation, PacketRouteSlot};
 use super::udp_endpoint::{DatagramPayload, RawDnsRoute};
 use super::*;
 use crate::ebpf::UdpFlowOwner;
+use crate::observe::flows::kernel::KernelRouteGap;
+use futures::FutureExt;
 
-#[cfg(feature = "native-api")]
-pub(in crate::control) type PacketRoute =
-    Result<crate::observe::flows::kernel::CapturedKernelRoute, &'static str>;
+/// A synchronous view of the accepted bytes; the queue or lease keeps their ownership.
+#[derive(Clone, Copy)]
+pub(super) struct IngressDatagram<'a> {
+    pub(super) source: SocketAddr,
+    pub(super) destination: SocketAddr,
+    pub(super) payload: &'a [u8],
+    pub(super) packet_source: Option<&'a super::netstack::SourceWork>,
+}
+
+impl<'a> IngressDatagram<'a> {
+    pub(super) fn new(source: SocketAddr, destination: SocketAddr, payload: &'a [u8]) -> Self {
+        Self {
+            source,
+            destination,
+            payload,
+            packet_source: None,
+        }
+    }
+
+    pub(super) fn validate_dns(&self) -> Option<ValidatedDnsQuery> {
+        (self.destination.port() == 53)
+            .then(|| validate_exact_dns_query(self.payload))
+            .flatten()
+    }
+
+    pub(super) fn observe(
+        &self,
+        handle: &ControlPlaneHandle,
+        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
+    ) -> ConnectionObservation {
+        let observation = ConnectionObservation::begin_in(
+            handle.native.as_deref(),
+            crate::observe::vocab::Network::Udp,
+            self.source,
+            self.destination,
+            budget,
+        );
+        observation.packet_mac(self.packet_source.and_then(|source| source.source_mac()));
+        observation
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct UdpOriginalDst {
@@ -39,51 +80,73 @@ pub(super) fn udp_original_dst(meta: &UdpRecvMeta, data: &[u8]) -> Option<UdpOri
     })
 }
 
+/// REFUSED echoes the query except its flags. A borrowed packet needs no second copy unless a recorder actually consumes it.
+pub(super) struct RefusedQuery {
+    original: Option<Bytes>,
+    flags: [u8; 2],
+}
+
+impl RefusedQuery {
+    fn new(data: DatagramPayload<'_>) -> Self {
+        let flags = [data.as_slice()[2], data.as_slice()[3]];
+        let original = match data {
+            DatagramPayload::Borrowed(_) => None,
+            owned => Some(owned.into_bytes()),
+        };
+        Self { original, flags }
+    }
+
+    fn wire(&mut self, response: &[u8]) -> &[u8] {
+        self.original.get_or_insert_with(|| {
+            let mut query = response.to_vec();
+            query[2..4].copy_from_slice(&self.flags);
+            query.into()
+        })
+    }
+}
+
 /// Owns admitted work after routing publication guards have been released.
 pub(super) enum UdpSlowPathWork {
     Initialize(UdpInitLease),
-    #[cfg(feature = "ebpf")]
+    #[cfg(feature = "legacy-tc")]
     QueuedDatagram {
         data: Bytes,
         raw_dns_route: Option<RawDnsRoute>,
         expected_epoch: u64,
         enqueued_at: u32,
         permit: tokio::sync::OwnedSemaphorePermit,
-        #[cfg(feature = "native-api")]
-        packet_route: Option<PacketRoute>,
+        packet_route: PacketRouteSlot,
     },
     Dns {
         admission: crate::control::dns_control::AdmittedDnsQuery,
         data: Bytes,
         validated: ValidatedDnsQuery,
         audit: Option<crate::audit::DnsAuditQuery>,
-        #[cfg(feature = "native-api")]
-        packet_route: Option<PacketRoute>,
+        packet_route: PacketRouteSlot,
     },
     DnsRefused {
         runtime: crate::dns::runtime::RuntimeLease,
         udp_permit: tokio::sync::OwnedSemaphorePermit,
         response: Vec<u8>,
         audit: Option<crate::audit::DnsAuditQuery>,
-        #[cfg(feature = "native-api")]
-        query: Bytes,
-        #[cfg(feature = "native-api")]
-        ingress: crate::dns::query::IngressProfile,
-        #[cfg(feature = "native-api")]
-        packet_route: Option<PacketRoute>,
+        query: RefusedQuery,
+        ingress: honk_dns::query::IngressProfile,
+        packet_route: PacketRouteSlot,
     },
     Done,
 }
 
-#[cfg(feature = "native-api")]
+const _: () =
+    assert!(size_of::<UdpSlowPathWork>() <= size_of::<UdpInitLease>() + align_of::<UdpInitLease>());
+
 impl UdpSlowPathWork {
-    fn with_packet_route(mut self, capture: Option<PacketRoute>) -> Self {
+    fn with_packet_route(mut self, capture: impl FnOnce() -> PacketRouteSlot) -> Self {
         match &mut self {
-            Self::Initialize(lease) => lease.set_packet_route(capture),
-            #[cfg(feature = "ebpf")]
-            Self::QueuedDatagram { packet_route, .. } => *packet_route = capture,
+            Self::Initialize(lease) => lease.set_packet_route(capture()),
+            #[cfg(feature = "legacy-tc")]
+            Self::QueuedDatagram { packet_route, .. } => *packet_route = capture(),
             Self::Dns { packet_route, .. } | Self::DnsRefused { packet_route, .. } => {
-                *packet_route = capture
+                *packet_route = capture();
             }
             Self::Done => {}
         }
@@ -109,9 +172,7 @@ pub(super) fn begin_udp_slow_path(
         stats,
         concurrency_limit,
         dns,
-        src_addr,
-        original_dst,
-        data,
+        IngressDatagram::new(src_addr, original_dst, data),
         None,
         UdpFlowOwner::new(0, None).expect("model UDP owner"),
         pool.initialization_epoch(),
@@ -129,14 +190,18 @@ pub(super) fn begin_udp_slow_path_at(
         &crate::control::dns_control::DnsController,
         ValidatedDnsQuery,
     )>,
-    src_addr: SocketAddr,
-    original_dst: SocketAddr,
-    data: &[u8],
+    input: IngressDatagram<'_>,
     raw_dns_route: Option<RawDnsRoute<&str>>,
     owner: UdpFlowOwner,
     expected_epoch: u64,
     enqueued_at: u32,
 ) -> UdpSlowPathWork {
+    let IngressDatagram {
+        source: src_addr,
+        destination: original_dst,
+        payload: data,
+        ..
+    } = input;
     if original_dst.port() == 53
         && let Some((dns_controller, validated)) = dns
     {
@@ -152,6 +217,7 @@ pub(super) fn begin_udp_slow_path_at(
         return UdpSlowPathWork::Done;
     };
     match pool.reserve_or_enqueue_at(
+        honk_datapath::ScopeId::HOST,
         src_addr,
         original_dst,
         data,
@@ -192,14 +258,11 @@ fn begin_udp_dns_query(
                 return UdpSlowPathWork::DnsRefused {
                     runtime,
                     udp_permit,
-                    response: crate::dns::response::build_dns_refused(data.as_slice()),
+                    response: honk_dns::response::build_dns_refused(data.as_slice()),
                     audit,
-                    #[cfg(feature = "native-api")]
-                    query: data.into_bytes(),
-                    #[cfg(feature = "native-api")]
+                    query: RefusedQuery::new(data),
                     ingress: validated.ingress(),
-                    #[cfg(feature = "native-api")]
-                    packet_route: None,
+                    packet_route: PacketRouteSlot::ABSENT,
                 };
             }
             stats.record_udp_slow_permit_rejected();
@@ -214,8 +277,7 @@ fn begin_udp_dns_query(
         data: data.into_bytes(),
         validated,
         audit,
-        #[cfg(feature = "native-api")]
-        packet_route: None,
+        packet_route: PacketRouteSlot::ABSENT,
     }
 }
 
@@ -266,7 +328,8 @@ impl UdpLoopState {
             return;
         };
         let original_dst = destination.address;
-        let work = if self.requires_dns_route_mark && original_dst.port() == 53 {
+        let input = IngressDatagram::new(src_addr, original_dst, data);
+        let mut work = if self.requires_dns_route_mark && original_dst.port() == 53 {
             let Some(route) = recv_meta.packet_mark.and_then(UdpDnsRoute::from_mark) else {
                 debug!(%src_addr, %original_dst, "Dropping UDP/53 without a valid route mark");
                 return;
@@ -277,41 +340,21 @@ impl UdpLoopState {
                 original_dst,
                 route,
                 enqueued_at,
-                #[cfg(feature = "native-api")]
                 recv_meta.packet_priority,
             )
             .await
         } else {
-            let validated_dns = if original_dst.port() == 53 {
-                destination
-                    .validated_dns
-                    .or_else(|| validate_exact_dns_query(data))
-            } else {
-                destination.validated_dns
-            };
-            self.admit_datagram_at(
-                data,
-                src_addr,
-                original_dst,
-                validated_dns,
-                None,
-                None,
-                enqueued_at,
-            )
-            .await
+            let validated_dns = destination.validated_dns.or_else(|| input.validate_dns());
+            self.admit_datagram_at(input, validated_dns, enqueued_at)
+                .await
         };
-        #[cfg(feature = "native-api")]
-        let work = {
-            let mut work = work;
-            if let UdpSlowPathWork::Initialize(lease) = &mut work {
-                lease.set_packet_trace_id(
-                    (recv_meta.packet_mark == Some(honk_ebpf_common::TPROXY_MARK))
-                        .then_some(recv_meta.packet_priority)
-                        .flatten(),
-                );
-            }
-            work
-        };
+        if let UdpSlowPathWork::Initialize(lease) = &mut work {
+            lease.set_packet_trace_id(
+                (recv_meta.packet_mark == Some(honk_ebpf_common::TPROXY_MARK))
+                    .then_some(recv_meta.packet_priority)
+                    .flatten(),
+            );
+        }
         self.spawn_work(src_addr, original_dst, work);
     }
 
@@ -322,28 +365,28 @@ impl UdpLoopState {
         original_dst: SocketAddr,
         route: UdpDnsRoute,
         enqueued_at: u32,
-        #[cfg(feature = "native-api")] packet_priority: Option<u32>,
+        packet_priority: Option<u32>,
     ) -> UdpSlowPathWork {
         if original_dst.port() != 53 {
             return UdpSlowPathWork::Done;
         }
         let expected_epoch = self.udp_pool.initialization_epoch();
-        // Match reload's router -> config -> backend publication order.
-        let router = if route.direct_mark_index().is_some() {
-            Some(self.handle.router.read().await)
-        } else {
-            None
+        let backend = match self.handle.udp_admission().await {
+            Ok(guard) => guard,
+            Err(error) => {
+                debug!(%src_addr, %original_dst, %error, "Dropping routed UDP/53 without TC authority");
+                return UdpSlowPathWork::Done;
+            }
         };
-        let config = self.handle.config.read().await;
-        let backend = self.handle.ebpf.read().await;
-        if backend.routing_policy_generation() != u64::from(route.generation()) {
+        if backend.generation() != u64::from(route.generation()) {
             debug!(%src_addr, %original_dst, packet_generation = route.generation(),
                 "Dropping UDP/53 from a stale routing generation");
             return UdpSlowPathWork::Done;
         }
-        let group_manager;
+        let current = self.handle.published.load();
+        let config = &current.config;
         let raw_dns_route = if let Some(index) = route.direct_mark_index() {
-            let Some(mark) = router.as_ref().and_then(|router| router.direct_mark(index)) else {
+            let Some(mark) = current.router.direct_mark(index) else {
                 debug!(%src_addr, %original_dst, index, "Dropping UDP/53 with no direct mark owner");
                 return UdpSlowPathWork::Done;
             };
@@ -351,10 +394,9 @@ impl UdpLoopState {
         } else if route.outbound() == OutboundIndex::ControlPlaneRouting as u8 {
             None
         } else {
-            group_manager = self.handle.group_manager.read();
             let Some(group) = self
                 .handle
-                .committed_udp_group(&group_manager, route.outbound())
+                .committed_udp_group(&current.group_manager, route.outbound())
             else {
                 debug!(%src_addr, %original_dst, outbound = route.outbound(),
                     "Dropping UDP/53 with no current route owner");
@@ -369,14 +411,15 @@ impl UdpLoopState {
         if udp_ingress_excluded(src_addr, original_dst) {
             return UdpSlowPathWork::Done;
         }
-        #[cfg(feature = "native-api")]
-        let packet_route = self
+        let captured_route = self
             .handle
             .native
             .as_ref()
-            .filter(|_| config.experimental.native_api.record_flows)
+            .filter(|native| {
+                config.experimental.native_api.record_flows && native.flows.recording()
+            })
             .map(|_| match packet_priority {
-                Some(trace_id) => backend.capture_kernel_route(
+                Some(trace_id) => backend.capture_route(
                     &crate::control::connection::build_tuples_key(
                         original_dst.ip(),
                         original_dst.port(),
@@ -393,8 +436,10 @@ impl UdpLoopState {
                         must: None,
                     },
                 ),
-                None => Err("receive_metadata_unavailable"),
+                None => Err(KernelRouteGap::ReceiveMetadataUnavailable),
             });
+        let packet_route =
+            move || captured_route.map_or(PacketRouteSlot::ABSENT, PacketRouteSlot::from_capture);
         drop(backend);
         let validated_dns = raw_dns_route
             .is_none()
@@ -405,24 +450,22 @@ impl UdpLoopState {
         if let Some(validated) = validated_dns {
             let work =
                 begin_udp_dns_query(&self.dns_controller, &self.stats, data, validated, src_addr);
-            #[cfg(feature = "native-api")]
             let work = work.with_packet_route(packet_route);
             return work;
         }
         let work = match data {
-            DatagramPayload::Borrowed(data) => {
+            data @ (DatagramPayload::Borrowed(_) | DatagramPayload::Funded(_)) => {
                 if self.drain.should_reject()
                     || !self.udp_pool.initialization_epoch_is(expected_epoch)
                 {
                     self.stats.record_udp_slow_permit_closed();
                     return UdpSlowPathWork::Done;
                 }
+                let input = IngressDatagram::new(src_addr, original_dst, data.as_slice());
                 if udp_fast_path_at(
                     &self.udp_pool,
                     &self.stats,
-                    data,
-                    src_addr,
-                    original_dst,
+                    input,
                     None,
                     raw_dns_route,
                     enqueued_at,
@@ -434,16 +477,14 @@ impl UdpLoopState {
                     &self.stats,
                     &self.udp_concurrency_limit,
                     None,
-                    src_addr,
-                    original_dst,
-                    data,
+                    input,
                     raw_dns_route,
                     UdpFlowOwner::new(0, None).expect("stateless UDP owner"),
                     expected_epoch,
                     enqueued_at,
                 )
             }
-            #[cfg(feature = "ebpf")]
+            #[cfg(feature = "legacy-tc")]
             DatagramPayload::Owned(data) => {
                 let Some(permit) =
                     try_admit_udp_slow_path(&self.stats, &self.udp_concurrency_limit)
@@ -457,56 +498,60 @@ impl UdpLoopState {
                     expected_epoch,
                     enqueued_at,
                     permit,
-                    #[cfg(feature = "native-api")]
-                    packet_route: None,
+                    packet_route: PacketRouteSlot::ABSENT,
                 }
             }
-            #[cfg(all(test, not(feature = "ebpf")))]
+            #[cfg(all(test, not(feature = "legacy-tc")))]
             DatagramPayload::Owned(_) => unreachable!("queued DNS requires NFQUEUE"),
         };
-        #[cfg(feature = "native-api")]
-        let work = work.with_packet_route(packet_route);
-        drop(config);
-        work
+
+        work.with_packet_route(packet_route)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn admit_datagram_at(
         &self,
-        data: &[u8],
-        src_addr: SocketAddr,
-        original_dst: SocketAddr,
+        input: IngressDatagram<'_>,
         validated_dns: Option<ValidatedDnsQuery>,
-        raw_dns_route: Option<RawDnsRoute<&str>>,
-        expected_epoch: Option<u64>,
         enqueued_at: u32,
     ) -> UdpSlowPathWork {
-        if self.drain.should_reject()
-            || expected_epoch.is_some_and(|epoch| !self.udp_pool.initialization_epoch_is(epoch))
-        {
+        let IngressDatagram {
+            source: src_addr,
+            destination: original_dst,
+            ..
+        } = input;
+        if self.drain.should_reject() {
             self.stats.record_udp_slow_permit_closed();
             return UdpSlowPathWork::Done;
         }
         if udp_fast_path_at(
             &self.udp_pool,
             &self.stats,
-            data,
-            src_addr,
-            original_dst,
+            input,
             validated_dns,
-            raw_dns_route,
+            None,
             enqueued_at,
         ) {
             return UdpSlowPathWork::Done;
         }
-        let expected_epoch = expected_epoch.unwrap_or_else(|| self.udp_pool.initialization_epoch());
-        let backend =
-            if honk_ebpf_common::conn::is_stateless_udp_ports(src_addr.port(), original_dst.port())
-            {
-                None
-            } else {
-                Some(self.handle.ebpf.read().await)
-            };
+        let expected_epoch = self.udp_pool.initialization_epoch();
+        let backend = if honk_ebpf_common::conn::is_stateless_udp_ports(
+            src_addr.port(),
+            original_dst.port(),
+        ) {
+            None
+        } else {
+            match self.handle.udp_admission().await {
+                Ok(guard) => Some(guard),
+                Err(error) => {
+                    debug!(%src_addr, %original_dst, %error, "Dropping UDP without kernel flow ownership");
+                    return UdpSlowPathWork::Done;
+                }
+            }
+        };
+        if self.drain.should_reject() || !self.udp_pool.initialization_epoch_is(expected_epoch) {
+            self.stats.record_udp_slow_permit_closed();
+            return UdpSlowPathWork::Done;
+        }
         let owner = if let Some(backend) = backend.as_ref() {
             let key = crate::control::connection::build_tuples_key(
                 original_dst.ip(),
@@ -515,10 +560,7 @@ impl UdpLoopState {
                 src_addr.port(),
                 17,
             );
-            match backend
-                .conn_state_lookup(&key)
-                .and_then(|state| backend.udp_flow_owner(0, state))
-            {
+            match backend.owner(&key) {
                 Ok(owner) => owner,
                 Err(error) => {
                     debug!(%src_addr, %original_dst, %error, "Dropping UDP without kernel flow ownership");
@@ -533,10 +575,8 @@ impl UdpLoopState {
             &self.stats,
             &self.udp_concurrency_limit,
             validated_dns.map(|validated| (self.dns_controller.as_ref(), validated)),
-            src_addr,
-            original_dst,
-            data,
-            raw_dns_route,
+            input,
+            None,
             owner,
             expected_epoch,
             enqueued_at,
@@ -549,16 +589,28 @@ impl UdpLoopState {
         original_dst: SocketAddr,
         work: UdpSlowPathWork,
     ) {
+        let dns_observation = |packet_route| {
+            let mut observation = ConnectionObservation::begin_in(
+                self.handle.native.as_deref(),
+                crate::observe::vocab::Network::Udp,
+                src_addr,
+                original_dst,
+                None,
+            );
+            observation.packet_route(packet_route);
+            let observer =
+                observation.observer(|| self.handle.published.load().generation, "client_dns");
+            (observation, observer)
+        };
         match work {
             UdpSlowPathWork::Done => {}
-            #[cfg(feature = "ebpf")]
+            #[cfg(feature = "legacy-tc")]
             UdpSlowPathWork::QueuedDatagram {
                 data,
                 raw_dns_route,
                 expected_epoch,
                 enqueued_at,
                 permit,
-                #[cfg(feature = "native-api")]
                 packet_route,
             } => {
                 if self.drain.should_reject()
@@ -567,8 +619,9 @@ impl UdpLoopState {
                     self.stats.record_udp_slow_permit_closed();
                     return;
                 }
-                if let EndpointReservation::Initializing(lease) =
+                if let EndpointReservation::Initializing(mut lease) =
                     self.udp_pool.reserve_payload_or_enqueue_at(
+                        honk_datapath::ScopeId::HOST,
                         src_addr,
                         original_dst,
                         DatagramPayload::Owned(data),
@@ -578,11 +631,9 @@ impl UdpLoopState {
                         permit,
                         enqueued_at,
                         &self.stats,
+                        None,
                     )
                 {
-                    #[cfg(feature = "native-api")]
-                    let mut lease = lease;
-                    #[cfg(feature = "native-api")]
                     lease.set_packet_route(packet_route);
                     self.spawn_work(src_addr, original_dst, UdpSlowPathWork::Initialize(lease));
                 }
@@ -602,140 +653,118 @@ impl UdpLoopState {
                 data,
                 validated,
                 audit,
-                #[cfg(feature = "native-api")]
                 packet_route,
             } => {
                 let guard = ConnectionGuard::new(Arc::clone(&self.drain));
                 let dns_controller = Arc::clone(&self.dns_controller);
-                #[cfg(feature = "native-api")]
-                let mut observation =
-                    crate::control::connection::observation::ConnectionObservation::begin(
-                        self.handle.native.as_deref(),
-                        crate::observe::vocab::Network::Udp,
-                        src_addr,
-                        original_dst,
+                let (observation, observer) = dns_observation(packet_route);
+                let operation = async move {
+                    dns_controller
+                        .handle_udp_dns_admitted(
+                            &admission,
+                            &data,
+                            (src_addr, original_dst),
+                            (validated, audit),
+                            send_udp_reply_from_orig_dst,
+                            &|| false,
+                        )
+                        .await;
+                };
+                let finish = move |()| {
+                    observation.finish(
+                        crate::observe::vocab::ConnectionState::Closed,
+                        "dns_query_completed",
                     );
-                #[cfg(feature = "native-api")]
-                if let Some(capture) = packet_route {
-                    observation.packet_route(capture);
+                    drop(guard);
+                };
+                if let Some(observer) = observer {
+                    self.udp_pool
+                        .spawn_slow_path(observer.scope(operation).map(finish));
+                } else {
+                    self.udp_pool.spawn_slow_path(operation.map(finish));
                 }
-                #[cfg(feature = "native-api")]
-                let observer = observation
-                    .observer(|| self.handle.diagnostics.read().generation, "client_dns");
-                self.udp_pool.spawn_slow_path(async move {
-                    let _guard = guard;
-                    let operation = async {
-                        dns_controller
-                            .handle_udp_dns_admitted(
-                                &admission,
-                                &data,
-                                src_addr,
-                                original_dst,
-                                validated,
-                                audit,
-                            )
-                            .await;
-                    };
-                    #[cfg(feature = "native-api")]
-                    {
-                        match observer {
-                            Some(observer) => observer.scope(operation).await,
-                            None => operation.await,
-                        }
-                        observation.finish(
-                            crate::observe::vocab::ConnectionState::Closed,
-                            "dns_query_completed",
-                        );
-                    }
-                    #[cfg(not(feature = "native-api"))]
-                    operation.await;
-                });
             }
             UdpSlowPathWork::DnsRefused {
                 runtime,
                 udp_permit,
                 response,
                 audit,
-                #[cfg(feature = "native-api")]
-                query,
-                #[cfg(feature = "native-api")]
+                mut query,
                 ingress,
-                #[cfg(feature = "native-api")]
                 packet_route,
             } => {
                 let guard = ConnectionGuard::new(Arc::clone(&self.drain));
-                #[cfg(feature = "native-api")]
                 let dns_controller = Arc::clone(&self.dns_controller);
-                #[cfg(feature = "native-api")]
-                let mut observation =
-                    crate::control::connection::observation::ConnectionObservation::begin(
-                        self.handle.native.as_deref(),
-                        crate::observe::vocab::Network::Udp,
-                        src_addr,
-                        original_dst,
-                    );
-                #[cfg(feature = "native-api")]
-                if let Some(capture) = packet_route {
-                    observation.packet_route(capture);
-                }
-                #[cfg(feature = "native-api")]
-                let observer = observation
-                    .observer(|| self.handle.diagnostics.read().generation, "client_dns");
+                let (observation, observer) = dns_observation(packet_route);
                 if let Some(audit) = audit {
                     audit.finish(&response, None);
                 }
-                self.udp_pool.spawn_slow_path(async move {
-                    let _guard = guard;
-                    let _permit = udp_permit;
-                    #[cfg(feature = "native-api")]
-                    let started = std::time::Instant::now();
-                    let operation = async {
-                        crate::observe::flows::dns::decision("rejected", Some("admission_refused"));
-                        let result = runtime
-                            .run_reply(send_udp_reply_from_orig_dst(
-                                &response,
-                                src_addr,
-                                original_dst,
-                            ))
-                            .await;
-                        crate::observe::flows::dns::reply_delivery(
-                            &result,
-                            |length| *length == response.len(),
-                            "client_send_failed",
-                        );
-                    };
-                    #[cfg(feature = "native-api")]
-                    {
-                        let operation = std::pin::pin!(operation);
-                        let operation = crate::observe::flows::dns::client_scope(
-                            &query,
-                            ingress,
-                            crate::dns::query::DnsRequestMeta::new(
-                                Some(src_addr.ip()),
-                                Some(original_dst),
-                            ),
-                            operation,
-                        );
-                        match observer {
-                            Some(observer) => observer.scope(operation).await,
-                            None => operation.await,
-                        }
+                use std::time::Instant;
+                let reply = async move |response: &[u8]| {
+                    crate::observe::flows::dns::decision("rejected", Some("admission_refused"));
+                    let result = runtime
+                        .run_reply(send_udp_reply_from_orig_dst(
+                            response,
+                            src_addr,
+                            original_dst,
+                        ))
+                        .await;
+                    crate::observe::flows::dns::reply_delivery(
+                        &result,
+                        response.len(),
+                        "client_send_failed",
+                    );
+                };
+                let finish =
+                    move |query: &mut RefusedQuery, response: &[u8], started: Instant, shared| {
                         observation.finish(
                             crate::observe::vocab::ConnectionState::Closed,
                             "dns_refusal_completed",
                         );
-                        dns_controller.dns_service().observer.observe_client(
-                            &query,
-                            ingress,
-                            Some(src_addr),
-                            None,
-                            &response,
-                            started.elapsed(),
-                        );
-                    }
-                    #[cfg(not(feature = "native-api"))]
-                    operation.await;
-                });
+                        let history = dns_controller.dns_service();
+                        if history.observer.recording() {
+                            history.observer.observe_client(
+                                &crate::observe::DnsTelemetry {
+                                    wire: query.wire(response),
+                                    ingress,
+                                    shared,
+                                },
+                                Some(src_addr),
+                                (None, Default::default()),
+                                response,
+                                started.elapsed(),
+                            );
+                        }
+                        drop((udp_permit, guard));
+                    };
+                // Keep the lookup scope out of the unrecorded Tokio task's allocation.
+                if let Some(observer) = observer {
+                    self.udp_pool.spawn_slow_path(async move {
+                        let started = Instant::now();
+                        let operation = std::pin::pin!(reply(&response));
+                        let telemetry =
+                            crate::observe::DnsTelemetry::new(query.wire(&response), ingress, true);
+                        observer
+                            .scope(crate::observe::flows::dns::client_scope(
+                                &telemetry,
+                                honk_dns::query::DnsRequestMeta::new(
+                                    Some(src_addr.ip()),
+                                    Some(original_dst),
+                                )
+                                .with_origin(honk_dns::query::DnsRequestOrigin::Transparent),
+                                operation,
+                            ))
+                            .await;
+                        let shared = telemetry.shared;
+                        finish(&mut query, &response, started, shared);
+                    });
+                } else {
+                    self.udp_pool.spawn_slow_path(async move {
+                        let started = Instant::now();
+                        reply(&response).await;
+                        finish(&mut query, &response, started, None);
+                    });
+                }
             }
         }
     }
@@ -824,7 +853,7 @@ pub(super) fn reserve_udp_slow_path(
         data,
     ) {
         UdpSlowPathWork::Initialize(lease) => Some(lease),
-        #[cfg(feature = "ebpf")]
+        #[cfg(feature = "legacy-tc")]
         UdpSlowPathWork::QueuedDatagram { .. } => {
             unreachable!("socket admission cannot produce queued-only work")
         }
@@ -862,9 +891,7 @@ pub(super) fn udp_fast_path(
     udp_fast_path_at(
         udp_pool,
         stats,
-        data,
-        client_addr,
-        original_dst,
+        IngressDatagram::new(client_addr, original_dst, data),
         validated_dns,
         None,
         udp_endpoint::queue_now(),
@@ -889,13 +916,17 @@ fn udp_ingress_excluded(client_addr: SocketAddr, original_dst: SocketAddr) -> bo
 fn udp_fast_path_at(
     udp_pool: &UdpEndpointPool,
     stats: &StatsManager,
-    data: &[u8],
-    client_addr: SocketAddr,
-    original_dst: SocketAddr,
+    input: IngressDatagram<'_>,
     validated_dns: Option<ValidatedDnsQuery>,
     raw_dns_route: Option<RawDnsRoute<&str>>,
     enqueued_at: u32,
 ) -> bool {
+    let IngressDatagram {
+        source: client_addr,
+        destination: original_dst,
+        payload: data,
+        ..
+    } = input;
     if udp_ingress_excluded(client_addr, original_dst) {
         return true;
     }
@@ -903,6 +934,7 @@ fn udp_fast_path_at(
         return false;
     }
     let Some(result) = udp_pool.fast_path_enqueue_at(
+        honk_datapath::ScopeId::HOST,
         client_addr,
         original_dst,
         data,
@@ -930,3 +962,99 @@ fn udp_fast_path_at(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    #[tokio::test]
+    async fn admission_rechecks_drain_and_epoch_before_claiming_an_owner() {
+        let plane = crate::control::tests::support::control_plane(Config::default());
+        let state = UdpLoopState::new(&plane, false);
+        let data = IngressDatagram::new(
+            "192.0.2.4:41000".parse().unwrap(),
+            "198.51.100.1:443".parse().unwrap(),
+            b"payload",
+        );
+        for cause in ["drain", "epoch", "open"] {
+            let before = state.stats.udp_snapshot().slow_permit_closed;
+            let writer = plane.ebpf.write().await;
+            let mut work =
+                std::pin::pin!(state.admit_datagram_at(data, None, udp_endpoint::queue_now()));
+            assert!(futures::poll!(&mut work).is_pending());
+            match cause {
+                "drain" => state.drain.start_rejecting(),
+                "epoch" => assert!(state.udp_pool.cancel_initializers_and_wait().await),
+                _ => (),
+            }
+            drop(writer);
+            match work.await {
+                UdpSlowPathWork::Done if cause != "open" => {
+                    assert_eq!(state.stats.udp_snapshot().slow_permit_closed, before + 1);
+                    assert!(state.udp_pool.is_empty());
+                }
+                UdpSlowPathWork::Initialize(_) if cause == "open" => (),
+                _ => panic!("unexpected cold admission after {cause}"),
+            }
+            state.drain.stop_rejecting();
+        }
+    }
+
+    #[tokio::test]
+    async fn borrowed_dns_refusal_retains_only_the_reply_until_a_recorder_reads_it() {
+        const TEST: &str = "control::udp_ingress::refusal_tests::borrowed_dns_refusal_retains_only_the_reply_until_a_recorder_reads_it";
+        if crate::test_support::run_exact_in_child("HONK_DNS_REFUSAL_ALLOCATION_CHILD", TEST) {
+            return;
+        }
+        let plane = crate::control::tests::support::control_plane(honk_config::Config::default());
+        let controller = &plane.dns_controller;
+        let runtime = controller.runtime_provider().current();
+        let _occupied: Vec<_> = std::iter::from_fn(|| runtime.try_acquire_query().ok()).collect();
+        let wire = honk_dns::wire::build_dns_query("refused.test", 28);
+        let validated = validate_exact_dns_query(&wire).unwrap();
+        let source = "127.0.0.1:53001".parse().unwrap();
+        let refuse = || {
+            begin_udp_dns_query(
+                controller,
+                &plane.stats,
+                DatagramPayload::Borrowed(&wire),
+                validated,
+                source,
+            )
+        };
+        let region = || stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+        let admission = region();
+        let UdpSlowPathWork::DnsRefused {
+            response,
+            mut query,
+            ..
+        } = refuse()
+        else {
+            panic!("saturated runtime must still admit a refusal reply")
+        };
+        let allocated = admission.change();
+        assert_eq!(
+            (allocated.allocations, allocated.reallocations),
+            (1, 0),
+            "only the returned wire buffer"
+        );
+        assert_eq!(response, honk_dns::response::build_dns_refused(&wire));
+        assert_eq!(query.wire(&response), wire.as_slice());
+
+        let state = UdpLoopState::new(&plane, false);
+        let destination = "127.0.0.1:53".parse().unwrap();
+        let plain = || assert!(state.udp_pool.spawn_slow_path(std::future::ready(())));
+        plain();
+        let enrollment = region();
+        plain();
+        let expected = enrollment.change();
+        let work = refuse();
+        let dispatch = region();
+        state.spawn_work(source, destination, work);
+        let actual = dispatch.change();
+        assert_eq!(
+            (actual.allocations, actual.reallocations),
+            (expected.allocations, expected.reallocations),
+            "an unrecorded refusal must allocate no more than an ordinary tracked task"
+        );
+    }
+}

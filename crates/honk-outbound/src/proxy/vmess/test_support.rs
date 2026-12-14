@@ -1,7 +1,5 @@
 use super::Session;
-#[cfg(feature = "flow-observation")]
 use super::{AsyncReadWrite, BodyChunks, CHUNK_MAX_LEN, GCM_TAG_LEN, VmessStream};
-#[cfg(feature = "flow-observation")]
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(super) fn hex(s: &str) -> Vec<u8> {
@@ -27,10 +25,8 @@ pub(super) fn fixed_session() -> Session {
     }
 }
 
-#[cfg(feature = "flow-observation")]
 pub(in crate::proxy) struct UploadPeer(BodyChunks);
 
-#[cfg(feature = "flow-observation")]
 impl UploadPeer {
     pub(in crate::proxy) const CHUNK_LEN: usize = CHUNK_MAX_LEN;
     pub(in crate::proxy) const FULL_WIRE_LEN: usize = CHUNK_MAX_LEN + 2 + GCM_TAG_LEN;
@@ -53,6 +49,6 @@ impl UploadPeer {
         let mut len = [0; 2];
         wire.read_exact(&mut len).await.unwrap();
         let length = self.0.decode_len(len) as usize;
-        self.0.read_chunk(wire, length).await.unwrap()
+        self.0.open_chunk(wire, length).await.unwrap()
     }
 }

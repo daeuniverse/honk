@@ -1,6 +1,9 @@
 use super::*;
-use crate::dns::{DnsService, forwarder::parse_dns_question, runtime::DnsServiceProvider};
+use crate::dns::DnsService;
+use crate::dns::runtime::DnsServiceProvider;
+use honk_dns::wire::parse_dns_question;
 use honk_outbound::bootstrap::{NodeHostLookup, NodeHostResolver};
+use honk_outbound::proxy::WarmableOutbound as _;
 use sha2::{Digest, Sha256};
 use std::{io::ErrorKind, net::Ipv4Addr};
 use tokio::{
@@ -25,8 +28,8 @@ struct ProbeDns {
 }
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for ProbeDns {
-    async fn query(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for ProbeDns {
+    async fn answer(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
         let (name, qtype) = parse_dns_question(query).unwrap();
         let ip = match name.trim_end_matches('.') {
             ENTRY => self.entry,
@@ -263,14 +266,12 @@ async fn captured_chain_probes_use_and_close_private_physical_entry_sessions() {
     )));
     state.dns = DnsService::with_provider(Arc::clone(&probe_dns));
     honk_outbound::bootstrap::set_node_host_resolver(Some(Arc::new(LiveBootstrap)));
-    let registry = state.runtime_registry.read().clone();
+    let registry = state.published.load().runtime_registry.clone();
     let live_front = registry.get(&front_id).unwrap();
     let warm = state
         .proxy_registry
         .find(live_front.node.protocol())
-        .unwrap()
-        .warmable
-        .as_ref()
+        .filter(|entry| entry.has_warmable())
         .unwrap();
     tokio::time::timeout(
         TIMEOUT,
@@ -323,7 +324,9 @@ async fn captured_chain_probes_use_and_close_private_physical_entry_sessions() {
         ));
         let (cancel, receiver) = watch::channel(false);
         let deadline = Instant::now() + TIMEOUT;
-        let origin_exchange = async {
+        // Keep probe execution and the peer's reload out of the timeout's inline state.
+        let probe = Box::pin(execute(&state, &mut plan, deadline, receiver));
+        let origin_exchange = Box::pin(async {
             let (socket, _) = origin.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
             let methods: &[&str] = if warmth == "warm" {
@@ -348,7 +351,7 @@ async fn captured_chain_probes_use_and_close_private_physical_entry_sessions() {
                         break;
                     }
                     Completion::Obsolete => {
-                        let mut updated = state.config.read().await.as_ref().clone();
+                        let mut updated = state.published.load().config.as_ref().clone();
                         let land = updated.nodes.iter_mut().find(|node| node.id == land_id);
                         *land.unwrap() = replacement_land.clone();
                         assert!(
@@ -366,15 +369,13 @@ async fn captured_chain_probes_use_and_close_private_physical_entry_sessions() {
                 socket.get_mut().write_all(response).await.unwrap();
             }
             assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
-        };
-        let (result, ()) = tokio::time::timeout(TIMEOUT * 2, async {
-            tokio::join!(
-                execute(&state, &mut plan, deadline, receiver),
-                origin_exchange
-            )
-        })
-        .await
-        .expect("the probe must reach the pinned origin through the private entry and close it");
+        });
+        let (result, ()) =
+            tokio::time::timeout(TIMEOUT * 2, async { tokio::join!(probe, origin_exchange) })
+                .await
+                .expect(
+                    "the probe must reach the pinned origin through the private entry and close it",
+                );
         result.unwrap();
         let (status, error) = match completion {
             Completion::Success | Completion::Obsolete => ("healthy", None),
@@ -400,11 +401,11 @@ async fn captured_chain_probes_use_and_close_private_physical_entry_sessions() {
     tokio::time::timeout(TIMEOUT, old_control_dns.wait_closed())
         .await
         .unwrap();
-    let current = state.runtime_registry.read().clone();
+    let current = state.published.load().runtime_registry.clone();
     let current_id = state
+        .published
+        .load()
         .config
-        .read()
-        .await
         .nodes
         .iter()
         .find(|node| node.name == "via")
@@ -425,8 +426,8 @@ async fn captured_chain_probes_use_and_close_private_physical_entry_sessions() {
     .unwrap()
     .expect("the idle production entry carrier must still accept business traffic");
     tokio::time::timeout(TIMEOUT, async {
-        live.stream.write_u8(b'A').await.unwrap();
-        assert_eq!(live.stream.read_u8().await.unwrap(), b'A');
+        live.io_mut().write_u8(b'A').await.unwrap();
+        assert_eq!(live.io_mut().read_u8().await.unwrap(), b'A');
     })
     .await
     .unwrap();

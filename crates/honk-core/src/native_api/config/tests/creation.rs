@@ -188,7 +188,17 @@ async fn failed_activation_keeps_the_created_file() {
         .reject_reloads
         .store(ReloadBehavior::Degraded as u8, Ordering::SeqCst);
     let other = "config.d/other.dae";
-    let operation = accepted(fixture.create(other, CONTENT).send().await.unwrap()).await;
+    let operation = accepted(
+        fixture
+            .create(
+                other,
+                "routing {\n domain(full:activation.test) -> block\n}\n",
+            )
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
     let failed = fixture.terminal(&operation).await;
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["error"]["details"]["written"], true);

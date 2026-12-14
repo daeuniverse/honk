@@ -51,7 +51,7 @@ impl ControlPlane {
         state: Option<Arc<StateDb>>,
         legacy: Option<crate::state::import::LegacyCache>,
     ) {
-        let cache_cfg = self.config.read().await.experimental.cache_file.clone();
+        let cache_cfg = self.published.load().config.experimental.cache_file.clone();
         let Some(state) = state else {
             return;
         };
@@ -62,7 +62,7 @@ impl ControlPlane {
         }
         if let Some(legacy) = legacy {
             let scope = {
-                let config = self.config.read().await;
+                let config = self.published.load().config.clone();
                 crate::state::import::ImportScope {
                     selector_groups: config
                         .groups
@@ -96,8 +96,9 @@ impl ControlPlane {
         // Restore persisted selector choices before wiring the persist
         // callback so restoration does not rewrite the same values.
         {
-            let groups = self.config.read().await.groups.clone();
-            let group_manager = self.group_manager.read().clone();
+            let current = self.published.load();
+            let groups = &current.config.groups;
+            let group_manager = &current.group_manager;
             for group in groups
                 .iter()
                 .filter(|group| group.policy == GroupPolicy::Selector)
@@ -122,8 +123,9 @@ impl ControlPlane {
         }
 
         let db_cb = db.clone();
-        self.group_manager
-            .read()
+        self.published
+            .load()
+            .group_manager
             .set_persist_callback(Some(Arc::new(move |group, network, member| {
                 db_cb.save_network_selector(group, network, member);
             })));
@@ -140,7 +142,7 @@ impl ControlPlane {
             // generation's NodeIds — samples for nodes no longer configured
             // are dropped.
             let id_by_name: std::collections::HashMap<String, uuid::Uuid> = {
-                let config = self.config.read().await;
+                let config = self.published.load().config.clone();
                 config
                     .nodes
                     .iter()
@@ -152,7 +154,7 @@ impl ControlPlane {
                 let Some(node_id) = id_by_name.get(node.as_str()).copied() else {
                     continue;
                 };
-                self.alive_set.restore_latency(
+                self.alive_set.store().restore_latency(
                     node_id,
                     std::time::Duration::from_millis(delay_ms),
                     std::time::UNIX_EPOCH + std::time::Duration::from_secs(measured_at),
@@ -170,17 +172,30 @@ impl ControlPlane {
         // runs before the persister is installed so restored entries are
         // not immediately re-persisted.
         if cache_cfg.stores_dns() {
-            let dns_cache = self.dns_controller.cache().await;
+            let service = self.dns_controller.dns_service();
+            let resources = service.resources();
             let persister = crate::dns::persist::DnsCachePersister::spawn(db.clone());
-            let policy = self.dns_controller.forwarder().policy_id();
-            match persister.restore_cache(&dns_cache, policy).await {
-                Ok(restored) if restored > 0 => {
-                    info!("state db: restored {} persisted DNS answer(s)", restored);
+            if self
+                .published
+                .load()
+                .config
+                .dns
+                .cache
+                .policy
+                .is_none_or(|p| p.persist)
+            {
+                match persister
+                    .restore(resources.cache.clone(), resources.pipeline.clone())
+                    .await
+                {
+                    Ok(restored) if restored > 0 => {
+                        info!("state db: restored {} persisted DNS answer(s)", restored);
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "state db DNS restore failed"),
                 }
-                Ok(_) => {}
-                Err(error) => warn!(%error, "state db DNS restore failed"),
             }
-            dns_cache.lock().await.set_persister(Some(persister));
+            service.set_persister(Some(persister));
         }
         // Startup prune, after restore: only the age and expiry rules.
         if let Err(error) = db.maintain(Maintenance {
@@ -198,7 +213,7 @@ impl ControlPlane {
 
     fn start_state_tick(&mut self, state: Arc<StateDb>, db: Option<Arc<CacheDb>>) {
         let alive = self.alive_set.clone();
-        let config = self.config.clone();
+        let published = self.published();
         let (stop_tx, mut stop) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let mut missing = Missing::default();
@@ -206,9 +221,9 @@ impl ControlPlane {
             interval.tick().await;
             loop {
                 let (live, owners, names) = {
-                    let config = config.read().await;
+                    let config = &published.load().config;
                     (
-                        Live::of(&config),
+                        Live::of(config),
                         TickOwners {
                             store_dns: config.experimental.cache_file.stores_dns(),
                             store_subscribe: config.global.store_subscribe,
@@ -222,6 +237,7 @@ impl ControlPlane {
                 };
                 let samples = if db.is_some() {
                     alive
+                        .store()
                         .latency_snapshot()
                         .into_iter()
                         .filter_map(|(node_id, latency, at)| {
@@ -262,12 +278,6 @@ impl ControlPlane {
         });
         self.state_tick.stop = Some(stop_tx);
         self.state_tick.task = Some(task);
-    }
-
-    /// The state database, when `init_cache_db` had one.
-    #[cfg(feature = "native-api")]
-    pub(crate) fn state_db(&self) -> Option<Arc<StateDb>> {
-        self.state_db.clone()
     }
 
     /// Shared handle to the persistent cache database (clash API, etc.).
@@ -369,16 +379,18 @@ mod tests {
         };
         let selected = |plane: &ControlPlane| {
             plane
+                .published
+                .load()
                 .group_manager
-                .read()
                 .select_node("proxy")
                 .map(|node| node.name.clone())
         };
 
         let plane = restart(config(&[("a", 9), ("b", 10)])).await;
         plane
+            .published
+            .load()
             .group_manager
-            .read()
             .set_selector_choice("proxy", "b", honk_outbound::group::SelectorNetworks::Both)
             .unwrap();
         stop(plane);
@@ -481,12 +493,12 @@ mod tests {
             let db = plane.cache_db().unwrap();
             let alive = plane.alive_set();
             let record = |delay| {
-                alive.record_probe_latency(
+                alive.apply_signal(honk_outbound::alive::HealthSignal::ProbeSuccess(
                     node_id,
                     ProbeDomain::Tcp,
                     IpVersion::V4,
                     Duration::from_millis(delay),
-                );
+                ));
             };
             let persisted = || {
                 db.load_delay_samples(

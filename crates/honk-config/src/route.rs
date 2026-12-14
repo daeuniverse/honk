@@ -48,6 +48,22 @@ impl Route {
         &self.hops[..usize::from(self.len)]
     }
 
+    pub fn compatible<'a>(
+        &self,
+        mut node: impl FnMut(&Uuid) -> Option<&'a crate::node::Node>,
+    ) -> bool {
+        let mut hops = self.hops().iter().map(&mut node);
+        let Some(Some(mut front)) = hops.next() else {
+            return false;
+        };
+        hops.enumerate().all(|(i, next)| {
+            let Some(next) = next else { return false };
+            let accepts = next.accepts_chain_from(front, i == 0);
+            front = next;
+            accepts
+        })
+    }
+
     /// How many leading hops belong to the leaf: 1 for a plain node, its hop
     /// count for a configured chain, 0 for `direct`.
     pub fn leaf_hops(&self) -> usize {

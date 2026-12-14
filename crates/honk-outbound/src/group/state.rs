@@ -11,9 +11,7 @@ pub(super) struct UrlTestEntry {
     pub(super) latency: Duration,
 }
 
-/// Per-group URLTest selections, one per network. The UDP selection is
-/// ranked by UDP probe data; when no UDP measurements exist it mirrors
-/// the TCP selection (sing-box `Now()` fallback semantics).
+/// Per-network URLTest caches. UDP affinity never overwrites the TCP entry.
 #[derive(Debug, Default)]
 pub(super) struct UrlTestSelections {
     pub(super) tcp: Option<UrlTestEntry>,
@@ -409,8 +407,30 @@ impl GroupManager {
                 .checked_add(1)
                 .ok_or(SelectorError::RevisionExhausted)?;
             let mut pins = pins;
-            for network in &changed_networks {
-                pins[network.slot()] = member.cloned();
+            let fence_udp =
+                group.tcp_udp_affinity && changed_networks.contains(&SelectionNetwork::Tcp);
+            for network in [SelectionNetwork::Tcp, SelectionNetwork::Udp] {
+                let changed = changed_networks.contains(&network);
+                if changed {
+                    pins[network.slot()] = member.cloned();
+                } else if network != SelectionNetwork::Udp || !fence_udp {
+                    continue;
+                }
+                let Some(shard) = self.shard(&group.name, network) else {
+                    continue;
+                };
+                let mut s = shard.lock();
+                if s.current(&self.score_authority) {
+                    s.fence_pressure(Instant::now());
+                    if changed {
+                        s.reset_epoch();
+                        s.pin = match member {
+                            None => ScorePin::Unpinned,
+                            Some(SelectorMember::Node(id)) => ScorePin::Node(*id),
+                            Some(SelectorMember::Group(_)) => ScorePin::Subgroup,
+                        };
+                    }
+                }
             }
             let state = state.make_mut();
             if pins.iter().any(Option::is_some) {

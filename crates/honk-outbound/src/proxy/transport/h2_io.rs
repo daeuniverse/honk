@@ -8,6 +8,19 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+#[derive(Debug, Default)]
+pub(super) struct SplitWaker {
+    pub(super) read: futures_util::task::AtomicWaker,
+    pub(super) write: futures_util::task::AtomicWaker,
+}
+
+impl SplitWaker {
+    pub(super) fn wake(&self) {
+        self.read.wake();
+        self.write.wake();
+    }
+}
+
 pub(crate) trait FlushProgress {
     fn writing(&self);
     fn flushed(&self);

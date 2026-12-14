@@ -624,7 +624,7 @@ fn optional_priority_cmsg_cannot_reject_or_relabel_packet_marks() {
     }
 }
 
-#[cfg(all(feature = "ebpf", feature = "native-api", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 #[test]
 #[ignore = "requires Linux 6.12+ and root; run in the eBPF VM"]
 fn netns_udp_receive_trace_preserves_batch_slots_and_lifetime() -> anyhow::Result<()> {
@@ -736,7 +736,7 @@ fn netns_udp_receive_trace_preserves_batch_slots_and_lifetime() -> anyhow::Resul
     .expect("receive trace namespace thread")
 }
 
-#[cfg(all(feature = "ebpf", target_os = "linux"))]
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
 #[test]
 #[ignore = "requires an isolated root network namespace; run via just test-netns"]
 fn netns_transparent_udp_batches_preserve_queued_packet_marks() -> anyhow::Result<()> {
@@ -831,10 +831,67 @@ fn accepted_client_sockets_detect_a_vanished_peer() {
 
     let socket = socket2::SockRef::from(&accepted);
     assert!(socket.keepalive().unwrap(), "probes must be enabled");
-    let silence = socket.tcp_keepalive_time().unwrap()
-        + socket.tcp_keepalive_interval().unwrap() * socket.tcp_keepalive_retries().unwrap();
-    assert!(
-        silence <= std::time::Duration::from_secs(2 * 3600),
-        "a dead peer must be detected within 2 hours, got {silence:?}"
+    assert_eq!(
+        socket.tcp_keepalive_time().unwrap(),
+        Duration::from_secs(3600)
     );
+    assert_eq!(
+        socket.tcp_keepalive_interval().unwrap(),
+        Duration::from_secs(15)
+    );
+    assert_eq!(socket.tcp_keepalive_retries().unwrap(), 4);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn udp_reply_sndbuf_obeys_the_kernel_ceiling_for_each_tier() {
+    let maximum: usize = std::fs::read_to_string("/proc/sys/net/core/wmem_max")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+    for (cached, request) in [(false, 512 << 10), (true, 2 << 20)] {
+        socket.set_send_buffer_size(4096).unwrap();
+        let expected = 2 * request.min(maximum);
+        assert_ne!(socket.send_buffer_size().unwrap(), expected);
+        configure_udp_reply_sndbuf(&socket, cached);
+        assert_eq!(socket.send_buffer_size().unwrap(), expected);
+    }
+}
+
+#[cfg(all(feature = "legacy-tc", target_os = "linux"))]
+#[test]
+#[ignore = "requires the disposable netns VM and a 16 MiB kernel send buffer ceiling"]
+fn netns_udp_and_dns_reply_socket_sndbuf() -> anyhow::Result<()> {
+    // wmem_max is shared but read-only in a child netns on both CI kernels.
+    const CEILING: &str = "/proc/sys/net/core/wmem_max";
+    crate::test_support::netns::require_disposable_vm()?;
+    let previous = std::fs::read_to_string(CEILING)?;
+    std::fs::write(CEILING, "16777216")?;
+    let result = std::thread::spawn(|| -> anyhow::Result<()> {
+        crate::test_support::netns::enter_with_loopback()?;
+        assert_eq!(std::fs::read_to_string(CEILING)?.trim(), "16777216");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?;
+        let _reactor = runtime.enter();
+        for addr in [addr("127.0.0.1:0"), addr("[::1]:0")] {
+            let probe = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
+            probe.set_send_buffer_size(32 << 20)?;
+            assert_eq!(probe.send_buffer_size()?, 2 * (16 << 20));
+            let ordinary = new_udp_reply_socket(addr)?;
+            let dns = new_dns_reply_socket(addr.is_ipv6())?;
+            assert_eq!(
+                socket2::SockRef::from(&ordinary).send_buffer_size()?,
+                1 << 20
+            );
+            assert_eq!(socket2::SockRef::from(&dns).send_buffer_size()?, 4 << 20);
+            assert_eq!(dns.local_addr()?.port(), 53);
+        }
+        Ok(())
+    })
+    .join();
+    std::fs::write(CEILING, previous)?;
+    result.expect("isolated UDP reply socket namespace")
 }

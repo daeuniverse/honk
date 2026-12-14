@@ -1,6 +1,27 @@
 use super::*;
 mod chain_membership;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_gateway_reload_capability_fails_required_auxiliary() {
+    let mut backend = crate::ebpf::mock::MockEbpfBackend::new();
+    assert!(!backend.has_gateway_auxiliary());
+    backend.has_gateway_auxiliary = true;
+    let mut datapath = DatapathReloadTx {
+        backend: &mut backend,
+    };
+    let fingerprint = [0; 32];
+    let verdict = CommittedDatapath::Activate {
+        publication: (1, fingerprint),
+    };
+
+    assert!(datapath.settle_committed_gateway(&verdict, false));
+    let required = datapath.backend.has_gateway_auxiliary();
+    assert!(required);
+    assert!(!datapath.settle_committed_gateway(&verdict, required));
+    assert!(!datapath.restore_rejected_auxiliary(fingerprint, 1));
+}
+
 fn subscription(id: u128, name: &str, ua: Option<&str>) -> honk_config::subscription::Subscription {
     honk_config::subscription::Subscription {
         id: uuid::Uuid::from_u128(id),
@@ -89,12 +110,11 @@ fn rebase_treats_changed_headers_as_a_new_subscription() {
     assert!(candidate.nodes.is_empty());
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
     use crate::configuration::SourceUpdate;
-    use crate::dns::routing::DnsRequestDecision;
-    use crate::routing::{GeoAssetSnapshot, GeoRequirements, GeoSourceSet};
+
+    use crate::routing::{GeoRequirements, GeoSourceSet, geo::GeoAssetSnapshot};
 
     let mut cp = crate::control::tests::support::control_plane(Config::default());
     cp.set_mode_state(Arc::new(parking_lot::RwLock::new(
@@ -108,9 +128,8 @@ async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
     )
     .unwrap();
     config.ensure_builtin_nodes();
-    let requirements = GeoRequirements::for_traffic(&config.routing.rules).union(
-        &crate::dns::routing::DnsRouter::geo_requirements(&config.dns),
-    );
+    let requirements = GeoRequirements::for_traffic(&config.routing.rules)
+        .union(&crate::routing::GeoRequirements::for_dns(&config.dns));
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("geosite.dat");
     let old = b"\x0a\x13\x0a\x03lab\x12\x0c\x08\x02\x12\x08old.test";
@@ -154,11 +173,16 @@ async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
     assert!(matches!(applied, ReloadOutcome::Committed { .. }));
     let generation = applied.generation().unwrap();
     assert_eq!(
-        cp.dns_controller
-            .forwarder()
-            .routing_snapshot()
-            .select_request("old.test", 1),
-        DnsRequestDecision::Reject,
+        crate::dns::fixtures::policy_answer(
+            &cp.dns_controller.resources().pipeline,
+            "old.test",
+            1,
+            &[],
+            None
+        )
+        .unwrap()
+        .0,
+        honk_dns::outcome::OutcomeStatus::Rejected,
     );
     assert_eq!(
         cp.apply_sighup_config(
@@ -186,18 +210,23 @@ async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
         .unwrap(),
         ReloadOutcome::Committed { .. },
     ));
-    let live_assets = cp.router.read().await.geo_assets().to_vec();
+    let live_assets = cp.published.load().router.geo().as_ref().to_vec();
     assert_eq!(live_assets[0].sha256, crate::configuration::digest(new));
     let service = crate::dns::DnsService::with_provider(cp.dns_controller.runtime_provider());
-    assert_eq!(service.geo_assets(), live_assets);
-    let dns_router = service.forwarder().routing_snapshot();
+    assert_eq!(service.resources().geo.as_ref(), live_assets);
+    let dns_router = service.resources().pipeline.clone();
     assert_eq!(
-        dns_router.select_request("new.test", 1),
-        DnsRequestDecision::Reject
+        crate::dns::fixtures::policy_answer(&dns_router, "new.test", 1, &[], None)
+            .unwrap()
+            .0,
+        honk_dns::outcome::OutcomeStatus::Rejected
     );
     assert_eq!(
-        dns_router.select_request("old.test", 1),
-        DnsRequestDecision::AsIs
+        crate::dns::fixtures::policy_answer(&dns_router, "old.test", 1, &[], None)
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("asis")
     );
 
     config.global.tproxy_port += 1;
@@ -214,21 +243,20 @@ async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
         .unwrap(),
         ReloadOutcome::Rejected,
     );
-    assert_eq!(cp.router.read().await.geo_assets(), live_assets);
-    assert_eq!(service.geo_assets(), live_assets);
+    assert_eq!(cp.published.load().router.geo().as_ref(), live_assets);
+    assert_eq!(service.resources().geo.as_ref(), live_assets);
     let provider = cp.dns_controller.runtime_provider();
     provider.begin_pause();
     provider.finish_pause().await.unwrap();
-    assert_eq!(service.geo_assets(), live_assets);
+    assert_eq!(service.resources().geo.as_ref(), live_assets);
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn shared_geoip_matchers_follow_reload_ownership() {
     use crate::configuration::SourceUpdate;
-    use crate::dns::routing::{DnsResponseDecision, DnsRouter};
+
     use crate::routing::{
-        BinaryLpmTrie, CompiledPredicate, GeoAssetSnapshot, GeoRequirements, GeoSourceSet,
+        BinaryLpmTrie, CompiledPredicate, GeoRequirements, GeoSourceSet, geo::GeoAssetSnapshot,
     };
 
     let mut cp = crate::control::tests::support::control_plane(Config::default());
@@ -244,7 +272,7 @@ async fn shared_geoip_matchers_follow_reload_ownership() {
     .unwrap();
     config.ensure_builtin_nodes();
     let requirements = GeoRequirements::for_traffic(&config.routing.rules)
-        .union(&DnsRouter::geo_requirements(&config.dns));
+        .union(&crate::routing::GeoRequirements::for_dns(&config.dns));
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("geoip.dat");
     // `lab` holds 198.51.100.0/24, then 203.0.113.0/24.
@@ -286,8 +314,8 @@ async fn shared_geoip_matchers_follow_reload_ownership() {
         .unwrap()
     };
     let live = async |cp: &ControlPlane| {
-        let router = cp.router.read().await.clone();
-        let dns = cp.dns_controller.forwarder().routing_snapshot();
+        let router = cp.published.load().router.clone();
+        let dns = cp.dns_controller.resources().pipeline.clone();
         let routed = router.compiled_routes()[0].conditions[0].predicate.clone();
         let CompiledPredicate::DestinationIp(routed) = routed else {
             panic!("expected a destination IP condition");
@@ -310,9 +338,11 @@ async fn shared_geoip_matchers_follow_reload_ownership() {
             dscp: None,
         }) == "block"
     };
-    let rejects = |dns: &DnsRouter, ip: &str| {
-        dns.select_response("lab.test", 1, &[ip.parse().unwrap()], "")
-            == DnsResponseDecision::Reject
+    let rejects = |dns: &honk_dns::ir::CompiledPipeline, ip: &str| {
+        crate::dns::fixtures::policy_answer(dns, "lab.test", 1, &[ip.parse().unwrap()], None)
+            .unwrap()
+            .0
+            == honk_dns::outcome::OutcomeStatus::Rejected
     };
     let shared = |a: &Arc<BinaryLpmTrie>, b: &Arc<BinaryLpmTrie>| Arc::ptr_eq(a, b);
 
@@ -378,12 +408,11 @@ async fn shared_geoip_matchers_follow_reload_ownership() {
     assert!(!rejects(&dns, "198.51.100.1"));
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn shared_geosite_matchers_follow_reload_ownership() {
     use crate::configuration::SourceUpdate;
-    use crate::dns::routing::{DnsResponseDecision, DnsRouter};
-    use crate::routing::{GeoAssetSnapshot, GeoRequirements, GeoSourceSet, GeositeMatcher};
+
+    use crate::routing::{GeoRequirements, GeoSourceSet, GeositeMatcher, geo::GeoAssetSnapshot};
 
     let mut cp = crate::control::tests::support::control_plane(Config::default());
     cp.set_mode_state(Arc::new(parking_lot::RwLock::new(
@@ -398,7 +427,7 @@ async fn shared_geosite_matchers_follow_reload_ownership() {
     .unwrap();
     config.ensure_builtin_nodes();
     let requirements = GeoRequirements::for_traffic(&config.routing.rules)
-        .union(&DnsRouter::geo_requirements(&config.dns));
+        .union(&crate::routing::GeoRequirements::for_dns(&config.dns));
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("geosite.dat");
     // `lab` holds the domain `old.test`, then `new.test`.
@@ -440,8 +469,8 @@ async fn shared_geosite_matchers_follow_reload_ownership() {
         .unwrap()
     };
     let live = async |cp: &ControlPlane| {
-        let router = cp.router.read().await.clone();
-        let dns = cp.dns_controller.forwarder().routing_snapshot();
+        let router = cp.published.load().router.clone();
+        let dns = cp.dns_controller.resources().pipeline.clone();
         let routed = Arc::clone(router.geosite_matchers()[0]);
         let answered = Arc::clone(dns.geosite_matchers()[0]);
         (router, dns, routed, answered)
@@ -459,8 +488,11 @@ async fn shared_geosite_matchers_follow_reload_ownership() {
             dscp: None,
         }) == "block"
     };
-    let rejects = |dns: &DnsRouter, domain: &str| {
-        dns.select_response(domain, 1, &[], "") == DnsResponseDecision::Reject
+    let rejects = |dns: &honk_dns::ir::CompiledPipeline, domain: &str| {
+        crate::dns::fixtures::policy_answer(dns, domain, 1, &[], None)
+            .unwrap()
+            .0
+            == honk_dns::outcome::OutcomeStatus::Rejected
     };
     let shared = |a: &Arc<GeositeMatcher>, b: &Arc<GeositeMatcher>| Arc::ptr_eq(a, b);
 
@@ -524,4 +556,19 @@ async fn shared_geosite_matchers_follow_reload_ownership() {
     assert!(!shared(&live_answered, &routed));
     assert!(blocks(&router, "new.test") && rejects(&dns, "new.test"));
     assert!(!rejects(&dns, "old.test"));
+}
+
+#[test]
+fn dns_geo_requirements_include_node_responses_and_branch_accept() {
+    use crate::routing::GeoRequirements;
+    let dns=honk_config::parser::parse_dae_config("dns {\n upstream {\n a: 'udp://192.0.2.1:53' -> direct\n b: 'udp://192.0.2.2:53' -> direct\n }\n node_host {\n qname(geosite:nodes) -> a\n }\n resolver {\n mixed: parallel(a, b, accept: resp_ip(geoip: acceptnet))\n checked: a\n -> response {\n resp_ip(geoip: replynet) -> b\n fallback: accept\n }\n }\n routing {\n qname(geosite:clients) -> mixed\n fallback: checked\n }\n}\n").unwrap().dns;
+    let needed = GeoRequirements::for_dns(&dns);
+    let mut want = GeoRequirements::default();
+    for c in ["clients", "nodes"] {
+        want.add_geosite(c);
+    }
+    for c in ["acceptnet", "replynet"] {
+        want.add_geoip(c);
+    }
+    assert_eq!(needed, want);
 }

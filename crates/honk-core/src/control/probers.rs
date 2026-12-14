@@ -1,60 +1,12 @@
 use super::*;
-use honk_outbound::alive::{HealthMeasurement, HealthObservation, ProbeMeasurement};
-use honk_outbound::group::{
-    ScoreFeedback, ScoreOutcome, ScoreReporter, ScoreSelectionContext, ScoreSource, ScoreTarget,
-    SelectionNetwork,
+use honk_outbound::alive::{
+    HealthMeasurement, HealthObservation, ProbeMeasurement, UdpProbeDomains,
 };
+use honk_outbound::fault::is_local_refusal;
+use honk_outbound::group::ScoreTarget;
+use honk_outbound::proxy::PacketOutbound as _;
 
 pub(super) mod http;
-
-type ProbeReporter = Option<ScoreReporter>;
-
-fn probe_feedback(
-    manager: &SharedGroupManager,
-    node_id: uuid::Uuid,
-    context: ScoreSelectionContext,
-    interval: Duration,
-) -> Option<ScoreFeedback> {
-    manager
-        .read()
-        .feedback_for_node(node_id, context)
-        .map(|feedback| {
-            feedback
-                .with_source(ScoreSource::HealthProbe)
-                .with_probe_interval(interval)
-        })
-}
-
-fn start_probe_feedback(
-    manager: &SharedGroupManager,
-    node_id: uuid::Uuid,
-    context: ScoreSelectionContext,
-    interval: Duration,
-) -> ProbeReporter {
-    probe_feedback(manager, node_id, context, interval).map(|feedback| feedback.start())
-}
-
-fn probe_finish(reporter: &ProbeReporter, outcome: ScoreOutcome) {
-    if let Some(reporter) = reporter {
-        reporter.finish(outcome);
-    }
-}
-
-fn udp_probe_local_refusal(error: &anyhow::Error) -> bool {
-    use honk_outbound::proxy::{DialFailureScope, dial_failure_scope};
-
-    dial_failure_scope(error.as_ref()) == DialFailureScope::LocalRejection
-}
-
-fn finish_udp_probe_error(reporter: &ProbeReporter, error: anyhow::Error) -> Option<anyhow::Error> {
-    // Packet refusals are consumed by the existing neutral probe outcome path.
-    if udp_probe_local_refusal(&error) && !honk_outbound::proxy::is_packet_rejection(&error) {
-        probe_finish(reporter, ScoreOutcome::Rejected);
-        return None;
-    }
-    probe_finish(reporter, ScoreOutcome::from_error(&error));
-    Some(error)
-}
 
 fn target_family(addr: SocketAddr) -> IpVersion {
     if addr.is_ipv6() {
@@ -84,10 +36,10 @@ pub(super) const DEFAULT_UDP_CHECK_DNS: SocketAddr = SocketAddr::V4(std::net::So
 
 #[derive(Clone)]
 pub(super) struct QuicScoreTarget {
-    addr: SocketAddr,
+    pub(in crate::control) addr: SocketAddr,
     host: String,
-    identity: ScoreTarget,
-    config: quinn::ClientConfig,
+    pub(in crate::control) identity: ScoreTarget,
+    config: Arc<honk_outbound::quic::QuicClientConfig>,
 }
 
 pub(super) struct QuicScoreProbeTarget {
@@ -104,11 +56,11 @@ pub(super) struct QuicScoreProbeTarget {
 }
 
 impl QuicScoreProbeTarget {
-    /// Lists `quic_probe` in `degradations` while the probes are disabled.
     pub(super) fn new(
         url: String,
         resolver: Option<crate::outbound::ResolveHook>,
         degradations: Arc<crate::degradations::Degradations>,
+        needed: bool,
     ) -> Self {
         let port = honk_config::check::decode_health_http_target(&url)
             .ok()
@@ -119,11 +71,15 @@ impl QuicScoreProbeTarget {
             port,
             resolver,
             resolved: tokio::sync::OnceCell::new(),
-            needed: parking_lot::Mutex::new(true),
+            needed: parking_lot::Mutex::new(needed),
             degradations,
         };
         target.report();
         target
+    }
+
+    pub(super) fn is_needed(&self) -> bool {
+        *self.needed.lock()
     }
 
     pub(super) async fn resolve(&self) -> anyhow::Result<Option<&QuicScoreTarget>> {
@@ -131,7 +87,6 @@ impl QuicScoreProbeTarget {
             .resolved
             .get_or_try_init(|| resolve_quic_score_target(&self.url, self.resolver.clone()))
             .await?;
-        // A usable target never becomes disabled, and `new` already published that.
         if target.is_err() {
             self.report();
         }
@@ -169,7 +124,7 @@ impl QuicScoreProbeTarget {
     }
 }
 
-/// QUIC probes feed Score groups only.
+/// Whether the applied configuration contains at least one Score group.
 pub(super) fn needs_quic_probe(config: &Config) -> bool {
     config
         .groups
@@ -177,29 +132,15 @@ pub(super) fn needs_quic_probe(config: &Config) -> bool {
         .any(|group| group.policy == honk_config::node::GroupPolicy::Score)
 }
 
-/// The URL a QUIC probe target is built from at startup, if any: QUIC probes
-/// feed Score groups only and follow the first `tcp_check_url`.
+/// First configured `tcp_check_url`, bound at startup even when dormant so a
+/// reload introducing the first Score group activates QUIC probes immediately.
 pub(super) fn quic_probe_url(config: &Config) -> Option<String> {
     config
         .global
         .tcp_check_url
         .first()
-        .filter(|url| !url.is_empty() && needs_quic_probe(config))
+        .filter(|url| !url.is_empty())
         .cloned()
-}
-
-/// Without a startup target, a reload that adds a Score group cannot start
-/// QUIC probes; that stays listed until a restart builds the target.
-pub(super) fn report_quic_probe_restart(
-    degradations: &crate::degradations::Degradations,
-    config: &Config,
-) {
-    let component = crate::degradations::Component::QuicProbe;
-    if quic_probe_url(config).is_some() {
-        degradations.set(component, quic_probe_disabled("restart_required"));
-    } else {
-        degradations.clear(component);
-    }
 }
 
 fn quic_probe_disabled(reason: &'static str) -> crate::degradations::Issue {
@@ -254,57 +195,30 @@ impl UdpDnsProbeTarget {
     }
 }
 
-/// UDP health check prober that routes a minimal DNS query through the
-/// proxy node's UDP data path.
-///
-/// Implements `UdpProber` for `AliveDialerSet` (Go: `Dialer.UdpCheck`):
-/// resolves the node, opens its UDP channel via the handler's
-/// `dial_udp_transport` (real UDP, UoT, QUIC datagrams — whatever the
-/// protocol provides), sends one DNS query to the configured check DNS
-/// server, and awaits the answer. Nodes whose server or protocol cannot
-/// carry UDP (e.g. an AnyTLS server without UoT support) fail here even
-/// while their TCP probe succeeds — exactly the signal the UDP alive
-/// domains need.
+/// Runs only the requested, protocol-eligible UDP measurements.
 pub(super) struct ProxyUdpProber {
-    config: Arc<RwLock<Arc<Config>>>,
+    published: WeakPublishedGeneration,
     proxy_registry: Arc<ProxyRegistry>,
-    runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     stats: Arc<StatsManager>,
     dns_probe: Arc<UdpDnsProbeTarget>,
-    group_manager: SharedGroupManager,
     quic_score_target: Option<Arc<QuicScoreProbeTarget>>,
 }
 
 impl ProxyUdpProber {
     pub(super) fn new(
-        config: Arc<RwLock<Arc<Config>>>,
+        published: WeakPublishedGeneration,
         proxy_registry: Arc<ProxyRegistry>,
-        runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
         stats: Arc<StatsManager>,
         dns_probe: UdpDnsProbeTarget,
         quic_score_target: Option<Arc<QuicScoreProbeTarget>>,
-        group_manager: SharedGroupManager,
     ) -> Self {
         Self {
-            config,
+            published,
             proxy_registry,
-            runtime_registry,
             stats,
             dns_probe: Arc::new(dns_probe),
-            group_manager,
             quic_score_target,
         }
-    }
-
-    /// Find the exact admitted node; display names need not be unique.
-    fn find_node(&self, node_id: uuid::Uuid) -> Option<Node> {
-        self.config
-            .try_read()
-            .ok()?
-            .nodes
-            .iter()
-            .find(|n| n.id == node_id)
-            .cloned()
     }
 }
 
@@ -312,6 +226,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
     fn probe_udp(
         &self,
         node_id: uuid::Uuid,
+        domains: UdpProbeDomains,
         timeout: Duration,
         cancel: honk_outbound::alive::ProbeCancellation,
     ) -> std::pin::Pin<
@@ -321,13 +236,10 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                 + 'static,
         >,
     > {
-        let node = self.find_node(node_id);
+        let binding = self.published.upgrade();
         let registry = self.proxy_registry.clone();
-        let generation = self.runtime_registry.read().clone();
-        let config = self.config.clone();
         let stats = self.stats.clone();
         let dns_probe = self.dns_probe.clone();
-        let group_manager = self.group_manager.clone();
         let quic_score_target = self.quic_score_target.clone();
 
         Box::pin(async move {
@@ -336,161 +248,157 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                 data_path: None,
                 observations: [None, None],
             };
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || (!domains.dns && !domains.data) {
                 return skipped();
             }
-            let Some(node) = node else {
+            let Some(binding) = binding else {
                 return skipped();
             };
-            let Ok((packet, terminal)) = registry.udp_probe_target(&generation, &node) else {
+            let (config, manager, generation) = (
+                &binding.config,
+                &binding.group_manager,
+                &binding.runtime_registry,
+            );
+            let Some(node) = config.nodes.iter().find(|node| node.id == node_id) else {
+                return skipped();
+            };
+            let Ok((packet, terminal)) = registry.udp_probe_target(generation, node) else {
                 return skipped();
             };
             let allows_port = |port| honk_outbound::descriptor::udp_target_allowed(terminal, port);
-            let dns_allowed = allows_port(dns_probe.port());
-            let data_allowed = quic_score_target
-                .as_ref()
-                .and_then(|target| target.port)
-                .is_some_and(allows_port);
+            let dns_allowed = domains.dns && allows_port(dns_probe.port());
+            let data_allowed = domains.data
+                && quic_score_target.as_ref().is_some_and(|target| {
+                    target.port.is_some_and(allows_port)
+                        && (!domains.dns
+                            || (target.is_needed()
+                                && config.groups.iter().any(|g| {
+                                    g.policy == GroupPolicy::Score
+                                        && manager.group_reaches_node(&g.name, node.id)
+                                })))
+                });
             if !dns_allowed && !data_allowed {
                 return skipped();
             }
-            let (connect_timeout, probe_interval) = {
-                let Ok(config) = config.try_read() else {
-                    return skipped();
-                };
-                (
-                    Duration::from_millis(config.global.connect_timeout_ms),
-                    Duration::from_secs(config.global.check_interval_secs),
-                )
-            };
+            let connect_timeout = Duration::from_millis(config.global.connect_timeout_ms);
             let (runtime, ephemeral) = match honk_outbound::urltest::try_probe_runtime(
-                &generation,
-                &node,
+                generation,
+                node,
                 honk_outbound::proxy::WarmRequirement::Udp,
             ) {
                 Ok(runtime) => runtime,
                 Err(_) => return skipped(),
             };
-            let dns_deadline = tokio::time::Instant::now() + timeout;
-            let dns_target = if dns_allowed {
-                // Resolving the shared check target is local setup, not node evidence.
-                cancel
+            let deadline = tokio::time::Instant::now() + timeout;
+            let mut dns_observation = None;
+            let dns = async {
+                if !dns_allowed {
+                    return None;
+                }
+                let (dns_target, dns_identity) = cancel
                     .run(tokio::time::timeout_at(
-                        dns_deadline,
+                        deadline,
                         cancel.scope_resolution(dns_probe.resolve()),
                     ))
-                    .await
-                    .and_then(Result::ok)
-                    .and_then(Result::ok)
-            } else {
-                None
-            };
-            let mut dns_observation = None;
-            let dns = if let Some((dns_target, dns_identity)) = dns_target.filter(|(target, _)| {
-                tokio::time::Instant::now() < dns_deadline && allows_port(target.port())
-            }) {
-                let reporter = start_probe_feedback(
-                    &group_manager,
-                    node.id,
-                    ScoreSelectionContext {
-                        network: SelectionNetwork::Udp,
-                        probe_domain: ProbeDomain::DnsUdp,
-                        target_family: Some(target_family(*dns_target)),
-                        health_family: target_family(*dns_target),
-                        target: Some(dns_identity.clone()),
-                    },
-                    probe_interval,
-                );
+                    .await?
+                    .ok()?
+                    .ok()?;
+                if !allows_port(dns_target.port()) {
+                    return None;
+                }
+                let io = cancel.acquire_io(deadline).await.ok()?;
+                if generation.is_shutdown() {
+                    return None;
+                }
                 let start = std::time::Instant::now();
                 let mut measurement = HealthMeasurement::Mixed;
                 let attempt = async {
                     let transport = runtime
                         .scope_tasks(generation.scope_dials(packet.dial_udp_transport_runtime(
-                            Arc::clone(&runtime),
+                            runtime.clone(),
                             *dns_target,
                             None,
                             connect_timeout,
                         )))
                         .await?;
                     measurement = HealthMeasurement::DnsRoundTrip;
-                    let elapsed = crate::dns::forwarder::udp_dns_probe(&*transport).await?;
-                    drop(transport);
-                    Ok::<ProbeMeasurement, anyhow::Error>(elapsed)
+                    crate::dns::probe::udp_dns_probe(&*transport).await
                 };
-                if let Some(result) = cancel
-                    .run(tokio::time::timeout_at(dns_deadline, attempt))
-                    .await
-                {
-                    if !matches!(&result, Ok(Err(error)) if udp_probe_local_refusal(error)) {
-                        let sample = result.as_ref().ok().and_then(|result| result.as_ref().ok());
-                        dns_observation = Some(HealthObservation::probe(
-                            ProbeDomain::DnsUdp,
-                            measurement,
-                            target_family(*dns_target),
-                            sample.map(|sample| sample.latency),
-                            sample.map_or_else(std::time::SystemTime::now, |sample| {
-                                sample.observed_at
-                            }),
-                        ));
-                    }
-                    match result {
-                        Ok(Ok(_)) => {
-                            let elapsed = start.elapsed();
-                            if let Some(reporter) = &reporter {
-                                reporter.probe_latency(elapsed);
-                            }
-                            probe_finish(&reporter, ScoreOutcome::Success);
-                            Some(Ok(elapsed))
-                        }
-                        Ok(Err(error)) => finish_udp_probe_error(&reporter, error)
-                            .map(|error| Err(error.context("UDP probe failed"))),
-                        Err(_) => {
-                            probe_finish(&reporter, ScoreOutcome::Timeout);
-                            Some(Err(anyhow::anyhow!("UDP probe timeout")))
-                        }
-                    }
-                } else {
-                    None
+                let result = cancel
+                    .run(tokio::time::timeout_at(deadline, attempt))
+                    .await?;
+                drop(io);
+                let elapsed = start.elapsed();
+                if !matches!(&result, Ok(Err(e)) if is_local_refusal(e.as_ref())) {
+                    let sample = result.as_ref().ok().and_then(|r| r.as_ref().ok());
+                    let latency = sample.map(|s| s.latency);
+                    dns_observation = Some(HealthObservation::probe(
+                        ProbeDomain::DnsUdp,
+                        measurement,
+                        target_family(*dns_target),
+                        latency,
+                        sample.map_or_else(std::time::SystemTime::now, |s| s.observed_at),
+                    ));
+                    let host = match dns_identity {
+                        ScoreTarget::Domain { host, .. } => host.as_ref(),
+                        ScoreTarget::Socket(_) => "",
+                    };
+                    cancel.measured(
+                        manager,
+                        node.id,
+                        (ProbeDomain::DnsUdp, *dns_target, host, "DNS"),
+                        start,
+                        latency,
+                    );
                 }
-            } else {
-                None
+                Some(match result {
+                    Ok(r) => r
+                        .map(|_| elapsed)
+                        .map_err(|e| e.context("UDP probe failed")),
+                    Err(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "UDP probe timeout",
+                    )
+                    .into()),
+                })
             };
             let mut data_observation = None;
-            let data_path = match quic_score_target.as_ref() {
-                Some(target) if data_allowed => {
-                    let deadline = tokio::time::Instant::now() + timeout;
-                    match cancel
-                        .run(tokio::time::timeout_at(
-                            deadline,
-                            cancel.scope_resolution(target.resolve()),
-                        ))
-                        .await
-                    {
-                        Some(Ok(Ok(Some(target))))
-                            if tokio::time::Instant::now() < deadline
-                                && allows_port(target.addr.port()) =>
-                        {
-                            score_quic_probe(
-                                packet,
-                                &generation,
-                                Arc::clone(&runtime),
-                                &node,
-                                target,
-                                &group_manager,
-                                probe_interval,
-                                connect_timeout,
-                                deadline.saturating_duration_since(tokio::time::Instant::now()),
-                                &mut data_observation,
-                                &cancel,
-                            )
-                            .await
-                        }
-                        Some(Ok(Err(error))) => Some(Err(error)),
-                        Some(Ok(Ok(_)) | Err(_)) | None => None,
-                    }
+            let data = async {
+                let target = quic_score_target.as_ref().filter(|_| data_allowed)?;
+                let target = match cancel
+                    .run(tokio::time::timeout_at(
+                        deadline,
+                        cancel.scope_resolution(target.resolve()),
+                    ))
+                    .await
+                {
+                    Some(Ok(Ok(Some(target)))) if allows_port(target.addr.port()) => target,
+                    Some(Ok(Err(error))) => return Some(Err(error)),
+                    _ => return None,
+                };
+                let result = quic_data_probe(
+                    packet,
+                    generation,
+                    runtime.clone(),
+                    target,
+                    connect_timeout,
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    &mut data_observation,
+                    &cancel,
+                )
+                .await?;
+                if let Some((o, at)) = data_observation {
+                    cancel.measured(
+                        manager,
+                        node.id,
+                        (ProbeDomain::DataUdp, target.addr, &target.host, "QUIC"),
+                        at,
+                        o.latency,
+                    );
                 }
-                Some(_) | None => None,
+                Some(result)
             };
+            let (dns, data_path) = tokio::join!(dns, data);
             if ephemeral.is_none() && (dns_observation.is_some() || data_observation.is_some()) {
                 stats.mark_warm(node.id, crate::stats::WarmReason::Health);
             }
@@ -498,51 +406,34 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
             honk_outbound::alive::UdpProbeOutcome {
                 dns,
                 data_path,
-                observations: [dns_observation, data_observation],
+                observations: [dns_observation, data_observation.map(|(o, _)| o)],
             }
         })
     }
 }
 
-pub(super) fn quic_probe_context(target: &QuicScoreTarget) -> ScoreSelectionContext {
-    let family = target_family(target.addr);
-    ScoreSelectionContext {
-        network: SelectionNetwork::Udp,
-        probe_domain: ProbeDomain::DataUdp,
-        target_family: Some(family),
-        health_family: family,
-        target: Some(target.identity.clone()),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-async fn score_quic_probe(
-    packet: &dyn honk_outbound::proxy::PacketOutbound,
+async fn quic_data_probe(
+    packet: &(impl honk_outbound::proxy::PacketOutbound + ?Sized),
     generation: &Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     runtime: Arc<honk_outbound::runtime::NodeRuntime>,
-    node: &Node,
     target: &QuicScoreTarget,
-    group_manager: &SharedGroupManager,
-    probe_interval: Duration,
     connect_timeout: Duration,
     timeout: Duration,
-    observation: &mut Option<HealthObservation>,
+    observation: &mut Option<(HealthObservation, std::time::Instant)>,
     cancel: &honk_outbound::alive::ProbeCancellation,
 ) -> Option<anyhow::Result<Duration>> {
-    // Nodes outside Score groups create no reporter and are not probed.
-    let reporter = start_probe_feedback(
-        group_manager,
-        node.id,
-        quic_probe_context(target),
-        probe_interval,
-    )?;
-    let reporter = Some(reporter);
     let target_domain = match &target.identity {
         ScoreTarget::Domain { .. } => Some(target.host.as_str()),
         ScoreTarget::Socket(_) => None,
     };
-    let start = std::time::Instant::now();
+    let family = target_family(target.addr);
     let deadline = tokio::time::Instant::now() + timeout;
+    let io = cancel.acquire_io(deadline).await.ok()?;
+    if generation.is_shutdown() {
+        return None;
+    }
+    let start = std::time::Instant::now();
     let mut measurement = HealthMeasurement::Mixed;
     let attempt = async {
         let Some(transport) = cancel
@@ -562,20 +453,20 @@ async fn score_quic_probe(
         let transport = transport.map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "QUIC probe dial timed out")
         })??;
+        let dial_elapsed = start.elapsed();
         measurement = HealthMeasurement::QuicHandshake;
         honk_outbound::quic::quic_handshake_probe(
             transport,
             target.addr,
-            &target.host,
-            &target.config,
+            target.config.clone(),
             deadline.saturating_duration_since(tokio::time::Instant::now()),
             cancel.clone(),
         )
         .await
-        .map(Some)
+        .map(|sample| Some((sample, dial_elapsed)))
     };
     let result = match attempt.await {
-        Ok(Some(sample)) => Ok(sample),
+        Ok(Some(measured)) => Ok(measured),
         Ok(None) => return None,
         Err(error)
             if error
@@ -586,27 +477,21 @@ async fn score_quic_probe(
         }
         Err(error) => Err(error),
     };
-    if !matches!(&result, Err(error) if udp_probe_local_refusal(error)) {
-        let sample = result.as_ref().ok();
-        *observation = Some(HealthObservation::probe(
-            ProbeDomain::DataUdp,
-            measurement,
-            target_family(target.addr),
-            sample.map(|sample| sample.latency),
-            sample.map_or_else(std::time::SystemTime::now, |sample| sample.observed_at),
+    drop(io);
+    if !matches!(&result, Err(error) if is_local_refusal(error.as_ref())) {
+        let sample = result.as_ref().ok().map(|(sample, _)| sample);
+        *observation = Some((
+            HealthObservation::probe(
+                ProbeDomain::DataUdp,
+                measurement,
+                family,
+                sample.map(|sample| sample.latency),
+                sample.map_or_else(std::time::SystemTime::now, |sample| sample.observed_at),
+            ),
+            start,
         ));
     }
-    match result {
-        Ok(_) => {
-            let elapsed = start.elapsed();
-            if let Some(reporter) = &reporter {
-                reporter.probe_latency(elapsed);
-            }
-            probe_finish(&reporter, ScoreOutcome::Success);
-            Some(Ok(elapsed))
-        }
-        Err(error) => finish_udp_probe_error(&reporter, error).map(Err),
-    }
+    Some(result.map(|(sample, dial_elapsed)| dial_elapsed + sample.latency))
 }
 
 /// Resolve the UDP health check target from `global.udp_check_dns`
@@ -629,7 +514,7 @@ pub(super) async fn resolve_udp_check_target(
         let addrs = match resolver {
             Some(resolve) => match resolve(host.to_string(), port).await {
                 Ok(addrs) => addrs,
-                Err(error) if honk_outbound::proxy::is_packet_rejection(&error) => {
+                Err(error) if is_local_refusal(error.as_ref()) => {
                     return Err(error);
                 }
                 Err(_) => Vec::new(),
@@ -686,7 +571,7 @@ async fn resolve_quic_score_target(
         match resolver {
             Some(resolve) => match resolve(host.clone(), port).await {
                 Ok(addrs) => addrs,
-                Err(error) if honk_outbound::proxy::is_packet_rejection(&error) => {
+                Err(error) if is_local_refusal(error.as_ref()) => {
                     return Err(error);
                 }
                 Err(_) => {
@@ -715,6 +600,8 @@ async fn resolve_quic_score_target(
         .parse::<std::net::IpAddr>()
         .map_or_else(|_| ScoreTarget::domain(&host, port), |_| addr.into());
     let tls_node = Node {
+        host: host.clone(),
+        port,
         outbound: honk_config::node::OutboundConfig::Hysteria2(
             honk_config::node::Hysteria2Config {
                 quic: honk_config::node::QuicOptions {

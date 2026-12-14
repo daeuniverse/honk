@@ -18,11 +18,7 @@ impl TcpOutbound for PinnedHandler {
         assert_eq!(target_domain, None);
         tokio::time::sleep(self.delay).await;
         let stream = tokio::net::TcpStream::connect(target).await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: None,
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, None))
     }
 }
 
@@ -207,7 +203,6 @@ async fn native_https_keeps_request_sni_on_pinned_dial() {
     guard.close().await.unwrap();
 }
 
-#[cfg(feature = "owned-tasks")]
 #[test]
 fn native_cold_runtime_preserves_admission_and_generation_carrier_ceiling() {
     let node = make_node("native-runtime");
@@ -220,19 +215,22 @@ fn native_cold_runtime_preserves_admission_and_generation_carrier_ceiling() {
         None,
     )
     .unwrap();
-    let guard = generation.try_ephemeral_guarded(&node).unwrap();
-    let held = generation
-        .get(&node.id)
-        .unwrap()
-        .acquire_vless_carrier()
-        .unwrap();
-    let error = guard.runtime().acquire_vless_carrier().unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<crate::proxy::PacketRejection>(),
-        Some(crate::proxy::PacketRejection::Capacity)
-    ));
-    drop(held);
-    drop(guard.runtime().acquire_vless_carrier().unwrap());
+    #[cfg(feature = "rprx")]
+    {
+        let guard = generation.try_ephemeral_guarded(&node).unwrap();
+        let held = generation
+            .get(&node.id)
+            .unwrap()
+            .acquire_vless_carrier()
+            .unwrap();
+        let error = guard.runtime().acquire_vless_carrier().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::proxy::PacketRejection>(),
+            Some(crate::proxy::PacketRejection::Capacity)
+        ));
+        drop(held);
+        drop(guard.runtime().acquire_vless_carrier().unwrap());
+    }
     let mut stale = node;
     stale.port = 8443;
     assert!(matches!(

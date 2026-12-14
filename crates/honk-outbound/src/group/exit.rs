@@ -294,6 +294,9 @@ impl GroupManager {
             }
         });
         let route = compose(leaf.id, leaf_hops, edges);
+        if let Composed::Routed(path) = route {
+            available &= path.compatible(|id| self.nodes.get(id));
+        }
         available.then_some(route)
     }
 

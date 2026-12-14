@@ -1,3 +1,4 @@
+use crate::observe::meter::CoreFlowMeter;
 use std::{error::Error, sync::Arc};
 
 use honk_outbound::{
@@ -5,7 +6,7 @@ use honk_outbound::{
         IpVersion, ProbeDomain, RouteHealthRevision, UdpBareReply, UdpHealthNotifications,
         UdpHopRole, UdpRouteAdmission,
     },
-    group::{ExitCollapse, GroupManager, OwnedTarget, ScoreOutcome, ScoreReporter},
+    group::{ExitCollapse, GroupManager, OwnedTarget, ScoreOutcome},
     proxy::DialFailureScope,
     runtime::OutboundRuntimeRegistry,
 };
@@ -90,8 +91,8 @@ impl UdpTrafficEvidence {
 
     pub(in crate::control) fn publish_score(
         evidence: Option<&Self>,
-        reporter: &ScoreReporter,
-        publish: impl FnOnce(&ScoreReporter),
+        reporter: &CoreFlowMeter,
+        publish: impl FnOnce(&CoreFlowMeter),
     ) {
         if let Some(Self {
             manager,
@@ -103,7 +104,7 @@ impl UdpTrafficEvidence {
                 if current && !generation.is_shutdown() {
                     publish(reporter);
                 } else {
-                    reporter.finish_stale();
+                    reporter.discard();
                 }
             });
         } else {
@@ -187,7 +188,7 @@ impl UdpTrafficEvidence {
             {
                 outcome
             }
-            _ => ScoreOutcome::RouteFailure,
+            _ => honk_outbound::FaultOrigin::RouteFault { scope, collapse }.to_score_outcome(),
         }
     }
 }

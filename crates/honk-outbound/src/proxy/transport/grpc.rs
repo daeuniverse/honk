@@ -1,11 +1,11 @@
 //! gRPC gun framing over a connection-owned HTTP/2 client.
 
 use super::AsyncReadWrite;
-use super::h2_io::{DataProgress, FlushProgress};
+use super::h2_io::{DataProgress, FlushProgress, SplitWaker};
 type TrackedIo = super::h2_io::TrackedIo<IoProgress>;
 type QueuedData = super::h2_io::QueuedData<Arc<IoProgress>>;
 use bytes::{Buf, Bytes, BytesMut};
-use futures_util::task::{ArcWake, AtomicWaker, waker_ref};
+use futures_util::task::{ArcWake, waker_ref};
 use honk_config::node::Node;
 use std::future::{Future, poll_fn};
 use std::io;
@@ -35,8 +35,10 @@ pub(super) async fn wrap_grpc(
     } else {
         "http"
     };
-    let authority =
-        http::uri::Authority::try_from(super::bracket_ipv6_host(node.host(), true).into_owned())?;
+    let authority = match node.host().parse::<std::net::Ipv6Addr>() {
+        Ok(address) => http::uri::Authority::try_from(format!("[{address}]"))?,
+        Err(_) => http::uri::Authority::try_from(node.host())?,
+    };
     let uri = http::Uri::builder()
         .scheme(scheme)
         .authority(authority)
@@ -78,14 +80,13 @@ pub(super) async fn wrap_grpc(
         read_result: None,
         write_closed: false,
         write_pending: false,
-        #[cfg(feature = "rprx")]
+
         terminal_data: false,
         failure: None,
-        request: crate::runtime::flow_observation::DriverRequest::new(),
     };
     // The protocol request body may be needed before the peer sends response headers.
     poll_fn(|cx| {
-        stream.progress.write.register(cx.waker());
+        stream.progress.wakers.write.register(cx.waker());
         let progress = stream.progress.clone();
         let waker = waker_ref(&progress);
         let cx = &mut Context::from_waker(&waker);
@@ -108,15 +109,13 @@ const DISCARDED: u8 = 2;
 struct IoProgress {
     data: AtomicU8,
     flushed: AtomicBool,
-    read: AtomicWaker,
-    write: AtomicWaker,
+    wakers: SplitWaker,
     carrier_error: OnceLock<Option<Arc<io::Error>>>,
 }
 
 impl ArcWake for IoProgress {
     fn wake_by_ref(this: &Arc<Self>) {
-        this.read.wake();
-        this.write.wake();
+        this.wakers.wake();
     }
 }
 
@@ -126,7 +125,7 @@ impl FlushProgress for IoProgress {
     }
     fn flushed(&self) {
         if !self.flushed.swap(true, Ordering::AcqRel) {
-            self.write.wake();
+            self.wakers.write.wake();
         }
     }
 
@@ -140,13 +139,9 @@ impl FlushProgress for IoProgress {
 
 impl DataProgress for Arc<IoProgress> {
     fn released(&self, remaining: usize) {
-        let state = if cfg!(any(feature = "rprx", feature = "flow-observation")) && remaining != 0 {
-            DISCARDED
-        } else {
-            RELEASED
-        };
+        let state = if remaining != 0 { DISCARDED } else { RELEASED };
         self.data.store(state, Ordering::Release);
-        self.write.wake();
+        self.wakers.write.wake();
     }
 }
 
@@ -165,12 +160,9 @@ struct GrpcStream {
     write_closed: bool,
     // h2 can release a copied DATA buffer before flushing its encoded bytes.
     write_pending: bool,
-    #[cfg(feature = "rprx")]
+
     terminal_data: bool,
     failure: Option<Arc<io::Error>>,
-    // Either side of a split stream may drive the connection that writes
-    // queued DATA.
-    request: crate::runtime::flow_observation::DriverRequest,
 }
 
 impl std::fmt::Debug for GrpcStream {
@@ -187,11 +179,7 @@ impl GrpcStream {
     }
 
     fn fail(&mut self, error: io::Error) -> io::Error {
-        #[cfg(feature = "rprx")]
-        {
-            self.terminal_data = false;
-        }
-        self.request.discard();
+        self.terminal_data = false;
         let error = self.failure.get_or_insert_with(|| Arc::new(error));
         io::Error::new(error.kind(), error.clone())
     }
@@ -207,16 +195,8 @@ impl GrpcStream {
 
     fn poll_connection(&mut self, cx: &mut Context<'_>) {
         if let Some(connection) = &mut self.connection
-            && let Poll::Ready(result) = self.request.drive(|| {
-                #[cfg(feature = "rprx")]
-                {
-                    super::relay_upload::drive(self.terminal_data, || connection.as_mut().poll(cx))
-                }
-                #[cfg(not(feature = "rprx"))]
-                {
-                    connection.as_mut().poll(cx)
-                }
-            })
+            && let Poll::Ready(result) =
+                super::relay_upload::drive(self.terminal_data, || connection.as_mut().poll(cx))
         {
             if let Err(error) = result {
                 self.connection_error.get_or_insert_with(|| {
@@ -237,21 +217,16 @@ impl GrpcStream {
         {
             self.connection_error = Some(Arc::new(h2_error(error)));
         }
-        let data = self.progress.data.load(Ordering::Acquire);
-        // Codec shutdown can flush the last DATA and finish the driver in the same poll.
-        if data == RELEASED && self.progress.flushed.load(Ordering::Acquire) {
-            #[cfg(feature = "rprx")]
+
+        if self.terminal_data {
+            let data = self.progress.data.load(Ordering::Acquire);
+            if data == RELEASED && self.progress.flushed.load(Ordering::Acquire)
+                || data == DISCARDED
+                || self.connection.is_none()
+                || self.connection_error.is_some()
             {
                 self.terminal_data = false;
             }
-            self.request.release();
-        } else if data == DISCARDED || self.connection.is_none() || self.connection_error.is_some()
-        {
-            #[cfg(feature = "rprx")]
-            {
-                self.terminal_data = false;
-            }
-            self.request.discard();
         }
     }
 
@@ -485,7 +460,7 @@ impl AsyncRead for GrpcStream {
             return Poll::Ready(Ok(()));
         }
         let this = self.get_mut();
-        this.progress.read.register(cx.waker());
+        this.progress.wakers.read.register(cx.waker());
         let progress = this.progress.clone();
         let waker = waker_ref(&progress);
         let result = this.poll_read_inner(&mut Context::from_waker(&waker), buf);
@@ -510,7 +485,7 @@ impl AsyncWrite for GrpcStream {
             return Poll::Ready(Ok(0));
         }
         let this = self.get_mut();
-        this.progress.write.register(cx.waker());
+        this.progress.wakers.write.register(cx.waker());
         let progress = this.progress.clone();
         let waker = waker_ref(&progress);
         let cx = &mut Context::from_waker(&waker);
@@ -545,17 +520,14 @@ impl AsyncWrite for GrpcStream {
         push_varint(&mut message, len);
         message.extend_from_slice(&buf[..len]);
         this.queue(message.into(), false)?;
-        this.request.capture();
-        #[cfg(feature = "rprx")]
-        {
-            this.terminal_data = super::relay_upload::is_terminator();
-        }
+
+        this.terminal_data = super::relay_upload::is_terminator();
         Poll::Ready(Ok(len))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.progress.write.register(cx.waker());
+        this.progress.wakers.write.register(cx.waker());
         let progress = this.progress.clone();
         let waker = waker_ref(&progress);
         let cx = &mut Context::from_waker(&waker);
@@ -565,7 +537,7 @@ impl AsyncWrite for GrpcStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        this.progress.write.register(cx.waker());
+        this.progress.wakers.write.register(cx.waker());
         let progress = this.progress.clone();
         let waker = waker_ref(&progress);
         let cx = &mut Context::from_waker(&waker);

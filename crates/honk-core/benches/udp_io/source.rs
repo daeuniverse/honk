@@ -6,8 +6,7 @@
 //! write stalls all destinations (Mux.Cool head-of-line). A destination-
 //! specific *send* block therefore cannot be expressed here; the closest
 //! destination-specific condition is a destination whose replies never
-//! return (`b_sink`). Per-target send blocking belongs to the future
-//! `MultiTargetTransport` mock workload (same harness, new constructor).
+//! return (`b_sink`). The shared mock workload measures per-target send blocking.
 
 use super::{Workload, bench_workload, runtime};
 use criterion::Criterion;

@@ -23,7 +23,6 @@ pub(in crate::control) struct SelectorWarmResources {
     pub(in crate::control) generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     pub(in crate::control) proxy_registry: Arc<ProxyRegistry>,
     pub(in crate::control) connection_pool: Arc<ConnectionPool>,
-    pub(in crate::control) group_manager: crate::group::SharedGroupManager,
     pub(in crate::control) stats: Arc<StatsManager>,
     pub(in crate::control) selected_ids:
         Arc<parking_lot::Mutex<std::collections::HashSet<uuid::Uuid>>>,
@@ -32,8 +31,7 @@ pub(in crate::control) struct SelectorWarmResources {
 }
 
 pub(super) struct SelectorWarmCoordinator {
-    pub(super) config: Arc<tokio::sync::RwLock<Arc<Config>>>,
-    pub(super) group_manager: crate::group::SharedGroupManager,
+    pub(super) published: PublishedGenerationHandle,
     pub(super) notify: Arc<tokio::sync::Notify>,
     pub(super) resources: SelectorWarmResources,
     pub(super) stop: tokio::sync::watch::Receiver<bool>,
@@ -73,8 +71,7 @@ pub(in crate::control) fn selector_warm_candidates(
 
 pub(super) async fn run_selector_warm_coordinator(context: SelectorWarmCoordinator) {
     let SelectorWarmCoordinator {
-        config,
-        group_manager,
+        published,
         notify,
         resources,
         mut stop,
@@ -87,11 +84,12 @@ pub(super) async fn run_selector_warm_coordinator(context: SelectorWarmCoordinat
             return;
         }
         let (connect_timeout, candidates) = {
-            let config = config.read().await;
-            let manager = group_manager.read().clone();
+            let current = published.load();
+            let config = &current.config;
+            let manager = &current.group_manager;
             (
                 Duration::from_millis(config.global.connect_timeout_ms),
-                selector_warm_candidates(&config, &manager, &resources.generation),
+                selector_warm_candidates(config, manager, &resources.generation),
             )
         };
         reconcile_selector_warm(candidates, &resources, connect_timeout, &mut stop).await;
@@ -191,7 +189,6 @@ pub(in crate::control) async fn warm_selector_candidate(
             generation,
             proxy_registry,
             connection_pool,
-            group_manager,
             stats,
             bare_warm,
             ..
@@ -215,30 +212,11 @@ pub(in crate::control) async fn warm_selector_candidate(
         }
 
         if descriptor.supports_warm(&node, honk_outbound::proxy::WarmRequirement::Session) {
-            let reporter = group_manager
-                .read()
-                .feedback_for_node(
-                    node.id,
-                    crate::group::ScoreSelectionContext::aggregate(
-                        crate::group::SelectionNetwork::Tcp,
-                        ProbeDomain::Tcp,
-                        IpVersion::V4,
-                    ),
-                )
-                .map(|feedback| {
-                    feedback
-                        .with_source(crate::group::ScoreSource::Warmup)
-                        .start()
-                });
             match proxy_registry
                 .warm_session(Arc::clone(&generation), node.id, connect_timeout)
                 .await
             {
                 Ok(honk_outbound::proxy::WarmOutcome::Ready) => {
-                    if let Some(reporter) = &reporter {
-                        reporter.setup_succeeded();
-                        reporter.finish_setup_only();
-                    }
                     if let Some(addr) = bare_warm.lock().remove(&node.id) {
                         connection_pool.purge_bare(&addr);
                     }
@@ -247,20 +225,10 @@ pub(in crate::control) async fn warm_selector_candidate(
                 }
                 Ok(honk_outbound::proxy::WarmOutcome::NotApplicable) => {}
                 Err(error) if generation.is_shutdown() => {
-                    if let Some(reporter) = &reporter {
-                        reporter.finish(crate::group::ScoreOutcome::Shutdown);
-                    }
                     debug!(node = %node.name, %error, "Selector warm generation ended");
                     return;
                 }
                 Err(error) => {
-                    if let Some(reporter) = &reporter {
-                        reporter.setup_failed(if error.is::<tokio::time::error::Elapsed>() {
-                            crate::group::ScoreOutcome::Timeout
-                        } else {
-                            crate::group::ScoreOutcome::from_error(&error)
-                        });
-                    }
                     debug!(node = %node.name, %error, "Selector warm session failed");
                     return;
                 }
@@ -271,21 +239,7 @@ pub(in crate::control) async fn warm_selector_candidate(
             return;
         };
         if !connection_pool.has_live_bare_entry(&addr) {
-            let reporter = group_manager
-                .read()
-                .feedback_for_node(
-                    node.id,
-                    crate::group::ScoreSelectionContext::aggregate(
-                        crate::group::SelectionNetwork::Tcp,
-                        ProbeDomain::Tcp,
-                        IpVersion::V4,
-                    ),
-                )
-                .map(|feedback| {
-                    feedback
-                        .with_source(crate::group::ScoreSource::Warmup)
-                        .start()
-                });
+            let epoch = honk_outbound::util::current_network_epoch();
             let stream = match generation
                 .scope_dials(honk_outbound::util::connect_outbound(
                     &addr,
@@ -294,35 +248,15 @@ pub(in crate::control) async fn warm_selector_candidate(
                 .await
             {
                 Ok(_) if generation.is_shutdown() => {
-                    if let Some(reporter) = &reporter {
-                        reporter.finish(crate::group::ScoreOutcome::Shutdown);
-                    }
                     return;
                 }
                 Ok(stream) => stream,
                 Err(error) => {
-                    if let Some(reporter) = &reporter {
-                        reporter.setup_failed(if error.kind() == io::ErrorKind::TimedOut {
-                            crate::group::ScoreOutcome::Timeout
-                        } else {
-                            crate::group::ScoreOutcome::from_io_error(&error)
-                        });
-                    }
                     debug!(node = %node.name, %error, "Selector warm bare TCP failed");
                     return;
                 }
             };
-            if connection_pool.deposit_tcp(&addr, stream).await {
-                if let Some(reporter) = &reporter {
-                    reporter.setup_succeeded();
-                    reporter.finish_setup_only();
-                }
-            } else {
-                if let Some(reporter) = &reporter {
-                    reporter.setup_failed(crate::group::ScoreOutcome::Io(
-                        io::ErrorKind::ConnectionAborted,
-                    ));
-                }
+            if !connection_pool.deposit_tcp(epoch, &addr, stream).await {
                 return;
             }
         }
@@ -433,8 +367,7 @@ pub(super) async fn reconcile_udp_warm_retention(
 /// disabled or the generation turns terminal (reload/shutdown replaces it).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_udp_warm_coordinator<F, Fut>(
-    config: Arc<tokio::sync::RwLock<Arc<Config>>>,
-    group_manager: crate::group::SharedGroupManager,
+    published: PublishedGenerationHandle,
     generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     stats: Arc<StatsManager>,
     dispatch: Arc<F>,
@@ -456,11 +389,11 @@ pub(super) async fn run_udp_warm_coordinator<F, Fut>(
             return;
         }
         let (interval, has_work, candidates) = {
-            let cfg = config.read().await.clone();
+            let current = published.load();
+            let cfg = &current.config;
             let count = cfg.global.udp_warm_node_count;
             let interval = Duration::from_secs(cfg.global.check_interval_secs.max(10));
-            let manager = group_manager.read().clone();
-            let candidates = udp_warm_candidates(&cfg, &manager, &generation, count);
+            let candidates = udp_warm_candidates(cfg, &current.group_manager, &generation, count);
             (interval, count != 0, candidates)
         };
         tokio::select! {
@@ -579,83 +512,30 @@ impl ControlPlane {
         if generation.is_shutdown() {
             return;
         }
-        let has_work = self.config.read().await.global.udp_warm_node_count != 0;
+        let has_work = self.published.load().config.global.udp_warm_node_count != 0;
         if !has_work {
             reconcile_udp_warm_retention(&[], &generation, &self.stats, &self.udp_warm_ids).await;
             return;
         }
         let connect_timeout = {
-            let config = self.config.read().await;
+            let config = self.published.load().config.clone();
             Duration::from_millis(config.global.connect_timeout_ms)
         };
         let proxy_registry = self.proxy_registry.clone();
-        let group_manager = self.group_manager.clone();
         let dispatch = Arc::new(
             move |generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
                   node_id: uuid::Uuid| {
                 let proxy_registry = proxy_registry.clone();
-                let group_manager = group_manager.clone();
                 async move {
-                    let reporter = generation
-                        .get(&node_id)
-                        .filter(|runtime| {
-                            honk_outbound::descriptor::descriptor(runtime.node.protocol())
-                                .supports_warm(
-                                    &runtime.node,
-                                    honk_outbound::proxy::WarmRequirement::Udp,
-                                )
-                        })
-                        .and_then(|_| {
-                            group_manager.read().feedback_for_node(
-                                node_id,
-                                crate::group::ScoreSelectionContext::aggregate(
-                                    crate::group::SelectionNetwork::Udp,
-                                    ProbeDomain::DataUdp,
-                                    IpVersion::V4,
-                                ),
-                            )
-                        })
-                        .map(|feedback| {
-                            feedback
-                                .with_source(crate::group::ScoreSource::Warmup)
-                                .start()
-                        });
-                    let result = proxy_registry
-                        .warm_udp(generation.clone(), node_id, connect_timeout)
-                        .await;
-                    match &result {
-                        Ok(honk_outbound::proxy::WarmOutcome::Ready) => {
-                            if let Some(reporter) = &reporter {
-                                reporter.setup_succeeded();
-                                reporter.finish_setup_only();
-                            }
-                        }
-                        Ok(honk_outbound::proxy::WarmOutcome::NotApplicable) => {}
-                        Err(_) if generation.is_shutdown() => {
-                            if let Some(reporter) = &reporter {
-                                reporter.finish(crate::group::ScoreOutcome::Shutdown);
-                            }
-                        }
-                        Err(error) => {
-                            if let Some(reporter) = &reporter {
-                                reporter.setup_failed(
-                                    if error.is::<tokio::time::error::Elapsed>() {
-                                        crate::group::ScoreOutcome::Timeout
-                                    } else {
-                                        crate::group::ScoreOutcome::from_error(error)
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    result
+                    proxy_registry
+                        .warm_udp(generation, node_id, connect_timeout)
+                        .await
                 }
             },
         );
         let (stop, stopping) = tokio::sync::watch::channel(false);
         let handle = tokio::spawn(run_udp_warm_coordinator(
-            self.config.clone(),
-            self.group_manager.clone(),
+            self.published(),
             generation,
             self.stats.clone(),
             dispatch,
@@ -691,15 +571,13 @@ impl ControlPlane {
         }
         let (stop, stopping) = tokio::sync::watch::channel(false);
         let handle = tokio::spawn(run_selector_warm_coordinator(SelectorWarmCoordinator {
-            config: self.config.clone(),
-            group_manager: self.group_manager.clone(),
+            published: self.published(),
             notify: self.selector_warm_notify.clone(),
             stop: stopping,
             resources: SelectorWarmResources {
                 generation,
                 proxy_registry: self.proxy_registry.clone(),
                 connection_pool: self.connection_pool.clone(),
-                group_manager: self.group_manager.clone(),
                 stats: self.stats.clone(),
                 selected_ids: self.selector_warm_ids.clone(),
                 bare_warm: self.selector_bare_warm.clone(),

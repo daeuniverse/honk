@@ -104,7 +104,17 @@ fn section_value(
                 }
                 if child.is_block() {
                     let name = child.header();
+                    if context == "dns"
+                        && let Some(policy) = super::dns_pipeline::projection(&child, sink)
+                    {
+                        items.push(json!({"section":{"name":name,"policy":policy}}));
+                        continue;
+                    }
                     let next = match (context, name) {
+                        ("datapath", "xdp" | "tc" | "tun")
+                        | ("xdp", "busy_poll")
+                        | ("busy_poll", "calibration")
+                        | ("tun", "capture") => Some(name),
                         ("group", _) => Some("group-fields"),
                         ("node" | "subscription", _) => Some(context),
                         ("dns", "upstream") => Some("upstream"),

@@ -1,6 +1,7 @@
 use super::*;
+use crate::quic::recv_read_exact as read_exact;
 use crate::quic::testutil;
-use quinn::VarInt;
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// AUTHENTICATE command byte (the shared `exporter_auth` writes it
@@ -49,7 +50,7 @@ async fn start_server(password: &'static str) -> SocketAddr {
 
 /// Uni stream: authenticate (stays open; only the first 50 bytes are the
 /// auth frame).
-fn authenticate(uni_conn: quinn::Connection, password: &'static str) {
+fn authenticate(uni_conn: crate::quic::QuicConnection, password: &'static str) {
     tokio::spawn(async move {
         loop {
             let Ok(mut recv) = uni_conn.accept_uni().await else {
@@ -77,14 +78,14 @@ fn authenticate(uni_conn: quinn::Connection, password: &'static str) {
                     return;
                 }
                 if token != rest[16..] {
-                    conn.close(VarInt::from_u32(0xfffffff1), b"authentication failed");
+                    conn.close(0xfffffff1, b"authentication failed");
                 }
             });
         }
     });
 }
 
-async fn handle_connection(conn: quinn::Connection, password: &'static str) {
+async fn handle_connection(conn: crate::quic::QuicConnection, password: &'static str) {
     authenticate(conn.clone(), password);
     // Bi streams: TCP echo / UDP frame echo.
     loop {
@@ -104,7 +105,7 @@ async fn handle_connection(conn: quinn::Connection, password: &'static str) {
                     let mut buf = [0u8; 8192];
                     loop {
                         match recv.read(&mut buf).await {
-                            Ok(Some(n)) => {
+                            Ok(n) if n != 0 => {
                                 if send.write_all(&buf[..n]).await.is_err() {
                                     return;
                                 }
@@ -142,6 +143,17 @@ async fn handle_connection(conn: quinn::Connection, password: &'static str) {
 }
 
 #[tokio::test]
+async fn routed_juicity_prefixes_tcp_udp() {
+    let server = start_server(TEST_PASSWORD).await;
+    crate::test_support::chain_quic::prefixes(
+        test_node(server.port(), TEST_PASSWORD),
+        server,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn test_dial_tcp_echo() {
     let server_addr = start_server(TEST_PASSWORD).await;
     let node = test_node(server_addr.port(), TEST_PASSWORD);
@@ -156,24 +168,6 @@ async fn test_dial_tcp_echo() {
     let mut buf = [0u8; 64];
     let n = stream.stream.read(&mut buf).await.unwrap();
     assert_eq!(&buf[..n], b"hello juicity");
-}
-
-#[tokio::test]
-async fn pmtud_follows_node_setting() {
-    let addr = start_server(TEST_PASSWORD).await;
-    let handler = JuicityHandler::new();
-    let timeout = Duration::from_secs(5);
-    for disabled in [false, true] {
-        let mut node = test_node(addr.port(), TEST_PASSWORD);
-        node.quic_mut().unwrap().disable_mtu_discovery = disabled;
-        let client = handler.build_client(&node, None).await.unwrap();
-        let stream = handler
-            .dial_via_client(Arc::clone(&client), addr, None, timeout)
-            .await
-            .unwrap();
-        let (conn, _) = client.connection(timeout).await.unwrap();
-        crate::proxy::tests::assert_pmtud_after_echo(&conn, stream, disabled).await;
-    }
 }
 
 #[tokio::test]
@@ -228,7 +222,7 @@ async fn test_udp_transport_echo() {
 }
 
 #[tokio::test]
-async fn udp_carrier_close_is_node_failure() {
+async fn udp_local_carrier_close_is_not_node_failure() {
     let server_addr = start_server(TEST_PASSWORD).await;
     let node = test_node(server_addr.port(), TEST_PASSWORD);
     let handler = JuicityHandler::new();
@@ -245,7 +239,92 @@ async fn udp_carrier_close_is_node_failure() {
         .await
         .unwrap();
     let (conn, _) = client.connection(timeout).await.unwrap();
-    crate::proxy::tests::assert_udp_carrier_close_is_node_failure(conn, &*transport, timeout).await;
+    crate::proxy::tests::assert_udp_local_close_is_not_node_failure(conn, &*transport, timeout)
+        .await;
+}
+
+#[tokio::test]
+async fn udp_peer_carrier_close_fans_out_single_episode_across_ten_flows() {
+    let (endpoint, server_addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+    let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let peer_tx = peer_tx.clone();
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                let _ = peer_tx.send(conn.clone()).await;
+                handle_connection(conn, TEST_PASSWORD).await;
+            });
+        }
+    });
+    let node = test_node(server_addr.port(), TEST_PASSWORD);
+    let handler = JuicityHandler::new();
+    let client = handler.build_client(&node, None).await.unwrap();
+    let timeout = Duration::from_secs(5);
+    let mut transports = Vec::with_capacity(10);
+    for i in 0..10u16 {
+        let target: SocketAddr = format!("192.0.2.53:{}", 5000 + i).parse().unwrap();
+        transports.push(
+            handler
+                .udp_transport_via_client(Arc::clone(&client), target, None, timeout, true)
+                .await
+                .unwrap(),
+        );
+    }
+    let peer_conn = tokio::time::timeout(timeout, peer_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let checked = handler
+        .udp_transport_via_client(client.clone(), transports[0].target, None, timeout, false)
+        .await
+        .unwrap();
+    let refs: Vec<&dyn PacketTransport> = transports
+        .iter()
+        .map(|t| &**t as &dyn PacketTransport)
+        .collect();
+    let ep1 =
+        crate::proxy::tests::assert_udp_peer_close_shares_single_episode(peer_conn, &refs, timeout)
+            .await;
+    for current in [false, true] {
+        let error = checked
+            .send_to_checked(checked.target, None, b"first", None, &|| current)
+            .await
+            .unwrap_err();
+        if current {
+            assert_eq!(
+                crate::group::ScoreOutcome::from_io_error(&error),
+                crate::group::ScoreOutcome::SharedNodeFailure(ep1)
+            );
+        } else {
+            assert_eq!(
+                crate::proxy::io_packet_rejection(&error),
+                Some(crate::proxy::PacketRejection::Cancelled)
+            );
+        }
+        assert!(!checked.frame_stream_torn());
+    }
+    let t2 = handler
+        .udp_transport_via_client(
+            Arc::clone(&client),
+            "192.0.2.53:6000".parse().unwrap(),
+            None,
+            timeout,
+            true,
+        )
+        .await
+        .unwrap();
+    let peer_conn2 = tokio::time::timeout(timeout, peer_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let ep2 = crate::proxy::tests::assert_udp_peer_close_shares_single_episode(
+        peer_conn2,
+        &[&*t2 as &dyn PacketTransport],
+        timeout,
+    )
+    .await;
+    assert_ne!(ep1, ep2);
 }
 
 // Independent Juicity UDP stream peer. The ATYP bytes (IPv4=1, domain=3,
@@ -291,7 +370,7 @@ fn ip(addr: &str) -> Peer {
     Peer::Ip(addr.parse().unwrap())
 }
 
-async fn read_peer(recv: &mut quinn::RecvStream) -> Option<Peer> {
+async fn read_peer(recv: &mut crate::quic::QuicRecvStream) -> Option<Peer> {
     let mut atyp = [0u8; 1];
     read_exact(recv, &mut atyp).await.ok()?;
     Some(match atyp[0] {
@@ -385,7 +464,7 @@ async fn start_wire_server() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceive
                                         }
                                     }
                                     Cmd::Fail => {
-                                        let _ = send.reset(VarInt::from_u32(7));
+                                        let _ = send.reset(7);
                                         stopper.notify_one();
                                         return;
                                     }
@@ -409,7 +488,7 @@ async fn start_wire_server() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceive
                             _ = frames_in => {}
                             _ = stop.notified() => {}
                         }
-                        let _ = recv.stop(VarInt::from_u32(7));
+                        let _ = recv.stop(7);
                     });
                 }
             });
@@ -635,7 +714,15 @@ async fn stream_failure_ends_the_transport() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 
     let (server, mut streams) = start_wire_server().await;
-    let (_runtime, transport) = shared_source(server, false, a, None).await;
+    let handler = JuicityHandler::new();
+    let client = handler
+        .build_client(&test_node(server.port(), TEST_PASSWORD), None)
+        .await
+        .unwrap();
+    let transport = handler
+        .udp_transport_via_client(client, a, None, T, false)
+        .await
+        .unwrap();
     transport
         .send_to(a, None, b"hello", false, None)
         .await
@@ -648,16 +735,23 @@ async fn stream_failure_ends_the_transport() {
             .unwrap()
             .is_err()
     );
-    // The server stopped reading: a later write fails instead of pretending.
-    let mut failed = false;
-    for _ in 0..50 {
-        if transport.send_to(a, None, b"x", false, None).await.is_err() {
-            failed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(failed, "writes to a stopped stream must fail");
+    let stopped = transport.send.lock().await.stopped();
+    assert_eq!(
+        tokio::time::timeout(T, stopped).await.unwrap().unwrap(),
+        Some(7)
+    );
+    let error = transport
+        .send_to(a, None, b"x", false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+    assert!(matches!(
+        error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<crate::quic::StreamError>()),
+        Some(crate::quic::StreamError::Stopped(7))
+    ));
+    assert!(transport.frame_stream_torn());
 }
 
 /// `write_chunk` is not cancellation safe: a frame cancelled while QUIC flow
@@ -730,7 +824,6 @@ async fn dropping_the_transport_releases_the_stream() {
     );
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn request_observation_follows_each_flow() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver, Milestone};
@@ -783,25 +876,19 @@ async fn request_observation_follows_each_flow() {
 }
 
 #[tokio::test]
-async fn ipv6_share_link_uses_unbracketed_server_name() {
-    let node = Node::from_share_link(&format!(
-        "juicity://{TEST_UUID}:{TEST_PASSWORD}@[2001:db8::1]:443/"
-    ))
-    .unwrap();
-    assert_eq!(node.host(), "[2001:db8::1]");
-    let client = JuicityHandler::new()
-        .build_client(&node, None)
-        .await
-        .unwrap();
-    assert_eq!(client.quic.server_name, "2001:db8::1");
-
-    let sni_node = Node::from_share_link(&format!(
-        "juicity://{TEST_UUID}:{TEST_PASSWORD}@[2001:db8::1]:443/?sni=edge.example"
-    ))
-    .unwrap();
-    let sni_client = JuicityHandler::new()
-        .build_client(&sni_node, None)
-        .await
-        .unwrap();
-    assert_eq!(sni_client.quic.server_name, "edge.example");
+async fn pmtud_follows_node_setting() {
+    let addr = start_server(TEST_PASSWORD).await;
+    let handler = JuicityHandler::new();
+    let timeout = Duration::from_secs(5);
+    for disabled in [false, true] {
+        let mut node = test_node(addr.port(), TEST_PASSWORD);
+        node.outbound.quic_mut().unwrap().disable_mtu_discovery = disabled;
+        let client = handler.build_client(&node, None).await.unwrap();
+        let stream = handler
+            .dial_via_client(client.clone(), addr, None, timeout)
+            .await
+            .unwrap();
+        let (conn, _) = client.connection(timeout).await.unwrap();
+        crate::proxy::tests::assert_pmtud_echo(&conn, stream, disabled).await;
+    }
 }

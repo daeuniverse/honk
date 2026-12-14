@@ -1,18 +1,17 @@
 use super::*;
-use crate::dns::forwarder::build_dns_query;
-use crate::dns::query::IngressProfile;
 use crate::dns::runtime::DnsPauseError;
 use crate::dns::service::DnsService;
 use crate::dns::upstream_pool::UpstreamPool;
 use honk_config::dns::DnsUpstream;
 use honk_config::types::DnsProtocol;
+use honk_dns::query::IngressProfile;
+use honk_dns::wire::build_dns_query;
 use tokio::io::AsyncReadExt;
 
 fn wire_runtime(
     generation: u64,
     address: std::net::SocketAddr,
     protocol: DnsProtocol,
-    cache: Arc<Mutex<DnsCache>>,
 ) -> (Arc<DnsRuntime>, Arc<UpstreamPool>) {
     let mut config = Config::default();
     config.dns.routing.fallback = "default".to_owned();
@@ -23,14 +22,13 @@ fn wire_runtime(
         tls_server_name: None,
         outbound: None,
     }];
-    let dns_router = Arc::new(DnsRouter::new_from_dns_config(&config.dns).unwrap());
-    let pool = Arc::new(UpstreamPool::new(&config.dns.upstream, Arc::clone(&dns_router)).unwrap());
-    let forwarder = Arc::new(DnsForwarder::new(pool.clone(), cache, dns_router));
+    let pool = Arc::new(UpstreamPool::new(&config.dns.upstream).unwrap());
+    let forwarder = crate::dns::fixtures::bound(config.dns, pool.clone());
     let router = Arc::new(Router::new(&[], "direct").unwrap());
     (
         DnsRuntime::new(DnsRuntimeParts {
             generation: RuntimeGeneration::new(generation),
-            forwarder,
+            resources: forwarder,
             routing_projection: Arc::new(RoutingProjectionSnapshot::new(generation, router)),
             outbound_runtime: None,
             transport: pool.clone(),
@@ -70,6 +68,9 @@ async fn pause_wins_over_query_completion_but_not_completed_reply() {
 
 #[tokio::test]
 async fn pause_closes_wire_query_but_waits_for_its_lease() {
+    let Some(bootstrap_peer) = crate::dns::fixtures::bootstrap_peer().await else {
+        return;
+    };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (entered, wire_entered) = tokio::sync::oneshot::channel();
@@ -85,16 +86,25 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
             "paused DNS socket closes at peer"
         );
     });
-    let cache = Arc::new(Mutex::new(DnsCache::new(32)));
-    let saved = answer(&build_dns_query("saved.example", 1), [192, 0, 2, 1]);
-    cache
-        .lock()
-        .await
-        .put("saved".to_owned(), saved.clone(), 60);
-    let (old, _) = wire_runtime(1, address, DnsProtocol::Tcp, Arc::clone(&cache));
+    let (old, _) = wire_runtime(1, address, DnsProtocol::Tcp);
+    let cache = old.cache();
+    let wire = build_dns_query("saved.example", 1);
+    let saved = answer(&wire, [192, 0, 2, 1]);
+    let key = old
+        .resources()
+        .pipeline
+        .cache_key(
+            &honk_dns::query::QueryContext::parse(&wire).unwrap(),
+            old.resources()
+                .pipeline
+                .resolve_cache_id("default")
+                .unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+    crate::dns::fixtures::put(&cache, &key, saved.clone());
     let provider = Arc::new(DnsServiceProvider::new(Arc::clone(&old)));
     let service = DnsService::with_provider(Arc::clone(&provider));
-    #[cfg(feature = "native-api")]
     provider.enable_lifecycle();
     let lease = provider.try_acquire().unwrap();
     let release = Arc::new(Notify::new());
@@ -105,9 +115,12 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
         let result = query_service
             .resolve_client_outcome_with_runtime(
                 &lease,
-                &build_dns_query("blocked.example", 1),
-                crate::dns::query::DnsRequestMeta::EMPTY,
-                IngressProfile::Api,
+                &crate::observe::DnsTelemetry::new(
+                    &build_dns_query("blocked.example", 1),
+                    IngressProfile::Api,
+                    false,
+                ),
+                honk_dns::query::DnsRequestMeta::EMPTY,
                 None,
             )
             .await;
@@ -140,65 +153,72 @@ async fn pause_closes_wire_query_but_waits_for_its_lease() {
     drop(waiting);
     assert_eq!(old.lease_count(), 1);
     assert!(provider.try_acquire().is_err());
-    assert!(
-        service
-            .resolve_name_with_fallback("paused.example", |_| async {
-                panic!("paused queries must not enter bootstrap fallback");
-            })
-            .await
-            .is_err()
-    );
+    assert!(service.resolve_name("paused.example").await.is_err());
     assert!(
         service
             .resolve_name_for_source("paused.example", "192.0.2.1:53".parse().unwrap())
             .await
             .is_err()
     );
-    #[cfg(feature = "native-api")]
     assert!(matches!(
         service
             .diagnostic(
                 "paused.example",
                 &[1],
-                &crate::dns::forwarder::ResolveOptions::default(),
+                &crate::dns::service::name_resolution::diagnostic::DiagnosticOptions::default(),
                 tokio::time::Instant::now() + Duration::from_secs(1)
             )
             .await,
-        Err(crate::dns::service::DiagnosticError::Unavailable)
+        Err(crate::dns::service::name_resolution::diagnostic::DiagnosticError::Unavailable)
     ));
+    assert_eq!(
+        bootstrap_peer
+            .try_recv_from(&mut [0; 512])
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     release.notify_one();
     query.await.unwrap();
     provider.finish_pause().await.unwrap();
     assert_eq!(old.lease_count(), 0);
     assert!(Arc::ptr_eq(&cache, &service.cache()));
     assert_eq!(
-        service.cache().lock().await.get("saved").unwrap().response,
+        service
+            .cache()
+            .lookup(&key, tokio::time::Instant::now())
+            .unwrap()
+            .0
+            .template
+            .bytes(),
         saved
     );
     service.flush_cache().await.unwrap();
-    assert!(cache.lock().await.is_empty());
+    assert!(cache.snapshot(|_, _| true, 1).is_empty());
 }
 
 #[tokio::test]
 async fn pause_cancels_bootstrap_fallback_under_the_original_query_lease() {
     let (current, _) = runtime(1, 0);
     let provider = Arc::new(DnsServiceProvider::new(Arc::clone(&current)));
-    #[cfg(feature = "native-api")]
     provider.enable_lifecycle();
     let service = DnsService::with_provider(Arc::clone(&provider));
-    let entered = Arc::new(Notify::new());
-    let fallback_entered = Arc::clone(&entered);
-    let query = tokio::spawn(async move {
-        service
-            .resolve_name_with_fallback("fallback.example", |_| async move {
-                fallback_entered.notify_one();
-                std::future::pending::<anyhow::Result<Vec<std::net::IpAddr>>>().await
-            })
-            .await
-    });
-    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+    let Some(server) = crate::dns::fixtures::bootstrap_peer().await else {
+        return;
+    };
+    let query = tokio::spawn(async move { service.resolve_name("fallback.example").await });
+    let mut wire = [0; 512];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(2), server.recv_from(&mut wire))
         .await
+        .unwrap()
         .unwrap();
+    assert_eq!(
+        honk_dns::wire::parse_dns_question(&wire[..n])
+            .unwrap()
+            .0
+            .trim_end_matches('.'),
+        "fallback.example"
+    );
     assert_eq!(current.lease_count(), 1);
     provider.begin_pause();
     let error = query.await.unwrap().unwrap_err();
@@ -225,19 +245,22 @@ fn node_host_runtime(generation: u64) -> (tempfile::NamedTempFile, Arc<DnsRuntim
     .unwrap()
     .dns;
     dns.hosts = vec![file.path().to_string_lossy().into_owned()];
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            Arc::new(UnusedPool),
-            Arc::new(Mutex::new(DnsCache::new(8))),
-            Arc::new(DnsRouter::new_from_dns_config(&dns).unwrap()),
-        )
-        .with_node_hosts([("node.example".to_owned(), vec!["MyAirport".to_owned()])].into())
-        .with_hosts_from_config(&dns)
-        .unwrap(),
-    );
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(&dns);
+        dns.cache.max_size = 8;
+        let mut r = crate::dns::fixtures::scripted(dns, Arc::new(UnusedPool));
+        let tags: std::collections::HashMap<String, Vec<String>> =
+            [("node.example".to_owned(), vec!["MyAirport".to_owned()])].into();
+        let hosts = crate::dns::node_host::compile(
+            tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+            &r.pipeline,
+        );
+        Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+        r
+    };
     let runtime = DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(generation),
-        forwarder,
+        resources: forwarder,
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(
             generation,
             Arc::new(Router::new(&[], "direct").unwrap()),
@@ -264,7 +287,6 @@ async fn paused_and_stopped_dns_refuse_literal_and_bootstrap_aliases() {
     for stopped in [false, true] {
         let (_file, current) = node_host_runtime(1);
         let provider = Arc::new(DnsServiceProvider::new(Arc::clone(&current)));
-        #[cfg(feature = "native-api")]
         provider.enable_lifecycle();
         let service = DnsService::with_provider(Arc::clone(&provider));
         honk_outbound::bootstrap::set_node_host_resolver(Some(crate::dns::node_host::resolver(
@@ -314,7 +336,6 @@ async fn paused_and_stopped_dns_refuse_literal_and_bootstrap_aliases() {
     honk_outbound::bootstrap::set_global(None);
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn pinned_probe_fallback_ends_when_its_dns_lease_is_cancelled() {
     let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -330,7 +351,7 @@ async fn pinned_probe_fallback_ends_when_its_dns_lease_is_cancelled() {
             .try_acquire_many(current.query_limit.available_permits() as u32)
             .unwrap();
         let error = pinned
-            .resolve_node_server("bootstrap-alias.example")
+            .resolve_node_server("bootstrap-alias.example", false)
             .await
             .unwrap_err();
         assert_eq!(
@@ -342,14 +363,15 @@ async fn pinned_probe_fallback_ends_when_its_dns_lease_is_cancelled() {
             std::io::ErrorKind::WouldBlock
         );
         drop(held);
-        let query =
-            tokio::spawn(
-                async move { pinned.resolve_node_server("bootstrap-alias.example").await },
-            );
+        let query = tokio::spawn(async move {
+            pinned
+                .resolve_node_server("bootstrap-alias.example", false)
+                .await
+        });
         for _ in 0..2 {
             let mut wire = [0; 512];
             let (n, _) = server.recv_from(&mut wire).await.unwrap();
-            let (name, _) = crate::dns::forwarder::parse_dns_question(&wire[..n]).unwrap();
+            let (name, _) = honk_dns::wire::parse_dns_question(&wire[..n]).unwrap();
             assert_eq!(name.trim_end_matches('.'), "bootstrap-target.example");
         }
         provider.begin_pause();
@@ -387,13 +409,13 @@ async fn hosts_alias_bootstrap_uses_target_and_pause_cancels_admitted_query() {
             let mut wire = [0; 512];
             let (length, address) = server.recv_from(&mut wire).await.unwrap();
             let wire = &wire[..length];
-            let query = crate::dns::query::QueryContext::parse(wire).unwrap();
+            let query = honk_dns::query::QueryContext::parse(wire).unwrap();
             let qtype = query.qtype().unwrap().get();
             queries.push((query.qname().unwrap().to_domain_name().unwrap(), qtype));
             let response = if qtype == 1 {
                 answer(wire, [192, 0, 2, 91])
             } else {
-                crate::dns::forwarder::make_empty_response(wire, &query)
+                honk_dns::response::make_empty_response(wire, &query)
             };
             if index < 2 {
                 server.send_to(&response, address).await.unwrap();
@@ -414,7 +436,6 @@ async fn hosts_alias_bootstrap_uses_target_and_pause_cancels_admitted_query() {
     });
     let (_file, current) = node_host_runtime(1);
     let provider = Arc::new(DnsServiceProvider::new(Arc::clone(&current)));
-    #[cfg(feature = "native-api")]
     provider.enable_lifecycle();
     let service = DnsService::with_provider(Arc::clone(&provider));
     honk_outbound::bootstrap::set_node_host_resolver(Some(crate::dns::node_host::resolver(
@@ -462,7 +483,6 @@ async fn hosts_alias_bootstrap_uses_target_and_pause_cancels_admitted_query() {
 async fn paused_dns_fails_claimed_node_hosts_and_reload_releases_them() {
     let (_file, current) = node_host_runtime(1);
     let provider = Arc::new(DnsServiceProvider::new(current));
-    #[cfg(feature = "native-api")]
     provider.enable_lifecycle();
     let service = DnsService::with_provider(Arc::clone(&provider));
     let hook = crate::dns::node_host::resolver(&service);
@@ -509,7 +529,7 @@ async fn pause_retains_evicted_lease_cleanup_and_deadline_failure_after_wait_can
     let provider = DnsServiceProvider::with_deadline(Arc::clone(&oldest), Duration::from_secs(1));
     let lease = provider.try_acquire().unwrap();
     oldest
-        .forwarder()
+        .resources()
         .prefetch(&["background.example".to_owned()]);
     transport.entered.notified().await;
     for generation in 2..=6 {
@@ -555,7 +575,6 @@ async fn cleanup_task_failure_does_not_acknowledge_pause() {
     assert!(provider.try_acquire().is_err());
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn pause_joins_started_blocking_lookup_work_after_waiter_cancellation() {
     let (current, _) = runtime(1, 0);

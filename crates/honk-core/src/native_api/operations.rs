@@ -2,7 +2,6 @@
 
 use std::{
     collections::VecDeque,
-    io::{self, Write},
     sync::{Arc, Weak},
     time::{Duration, SystemTime},
 };
@@ -45,7 +44,7 @@ pub(crate) enum OperationResult {
         datapath_generation_id: Option<String>,
     },
     Probe(super::probes::ProbeResult),
-    ProviderRefresh(super::providers::Provider),
+    ProviderRefresh(Box<super::providers::Provider>),
     Geodata(super::geodata::GeoData),
     GroupUpdate {
         group_id: String,
@@ -245,6 +244,10 @@ impl OperationStore {
         state.reservation(principal, &replay)
     }
 
+    pub(crate) fn has_active(&self, kind: OperationKind) -> bool {
+        self.state.lock().has_active(kind)
+    }
+
     pub(crate) fn reserve(
         self: &Arc<Self>,
         principal: &str,
@@ -271,12 +274,7 @@ impl OperationStore {
         {
             return Ok(reservation);
         }
-        if kind == OperationKind::GeodataUpdate
-            && state
-                .records
-                .iter()
-                .any(|record| record.kind == kind && record.terminal_at.is_none())
-        {
+        if kind == OperationKind::GeodataUpdate && state.has_active(kind) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 ErrorCode::StateConflict,
@@ -364,7 +362,7 @@ impl OperationStore {
     }
 
     pub(crate) fn succeed(&self, id: &str, result: OperationResult) -> bool {
-        if serde_json::to_writer(DetailsBudget(MAX_RESULT_BYTES), &result).is_err() {
+        if crate::api::encoded_len(&result, MAX_RESULT_BYTES).is_err() {
             return self.fail(
                 id,
                 "result_too_large",
@@ -405,7 +403,7 @@ impl OperationStore {
     ) -> bool {
         let details = serde_json::to_value(result)
             .ok()
-            .filter(|value| serde_json::to_writer(DetailsBudget(MAX_RESULT_BYTES), value).is_ok());
+            .filter(|value| crate::api::encoded_len(value, MAX_RESULT_BYTES).is_ok());
         self.finish(
             id,
             Err(SafeError {
@@ -494,15 +492,18 @@ impl OperationStore {
 
     fn publish(&self, id: &str, status: Status) {
         // Keep publication inside the state lock: concurrent transitions must not reorder events.
-        self.events.publish(
-            "operation.updated",
-            json!({"resource_id": id, "status": status}),
-            None,
-        );
+        self.events
+            .operation_updated(json!({"resource_id": id, "status": status}));
     }
 }
 
 impl State {
+    fn has_active(&self, kind: OperationKind) -> bool {
+        self.records
+            .iter()
+            .any(|record| record.kind == kind && record.terminal_at.is_none())
+    }
+
     fn reservation(
         &self,
         principal: &str,
@@ -623,23 +624,7 @@ fn not_found() -> ApiError {
 
 /// Whether `details` is an object that fits an operation error.
 pub(crate) fn error_details_fit(details: &Value) -> bool {
-    details.is_object() && serde_json::to_writer(DetailsBudget(MAX_ERROR_DETAILS), details).is_ok()
-}
-
-struct DetailsBudget(usize);
-
-impl Write for DetailsBudget {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0 = self
-            .0
-            .checked_sub(bytes.len())
-            .ok_or(io::ErrorKind::InvalidData)?;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    details.is_object() && crate::api::encoded_len(details, MAX_ERROR_DETAILS).is_ok()
 }
 
 #[cfg(test)]

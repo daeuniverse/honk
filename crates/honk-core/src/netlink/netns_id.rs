@@ -53,25 +53,21 @@ impl NlSock {
     }
 }
 
-fn netns_id_reply(mut data: &[u8], sequence: u32) -> io::Result<Option<i32>> {
+fn netns_id_reply(data: &[u8], sequence: u32) -> io::Result<Option<i32>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "malformed namespace ID reply");
-    while !data.is_empty() {
-        if data.len() < 16 {
-            return Err(invalid());
-        }
-        let length = u32::from_ne_bytes(data[..4].try_into().unwrap()) as usize;
-        if length < 16 || length > data.len() {
-            return Err(invalid());
-        }
-        let kind = u16::from_ne_bytes(data[4..6].try_into().unwrap());
-        let seq = u32::from_ne_bytes(data[8..12].try_into().unwrap());
-        if seq == sequence {
-            match kind {
+    for message in rtnl::messages(data, TailPolicy::StrictPadding) {
+        let message = message.map_err(|_| invalid())?;
+        if message.seq == sequence {
+            match message.kind {
                 NLMSG_ERROR => {
-                    if length < 20 {
-                        return Err(invalid());
-                    }
-                    let error = i32::from_ne_bytes(data[16..20].try_into().unwrap());
+                    let error = i32::from_ne_bytes(
+                        message
+                            .body
+                            .get(..4)
+                            .ok_or_else(invalid)?
+                            .try_into()
+                            .unwrap(),
+                    );
                     if error < 0 {
                         return Err(io::Error::from_raw_os_error(
                             error.checked_neg().ok_or_else(invalid)?,
@@ -82,38 +78,27 @@ fn netns_id_reply(mut data: &[u8], sequence: u32) -> io::Result<Option<i32>> {
                     }
                 }
                 RTM_NEWNSID => {
-                    if length < 20 {
-                        return Err(invalid());
-                    }
-                    let mut attrs = &data[20..length];
+                    let attrs = message.body.get(4..).ok_or_else(invalid)?;
                     let mut id = None;
-                    while !attrs.is_empty() {
-                        if attrs.len() < 4 {
-                            return Err(invalid());
-                        }
-                        let size = u16::from_ne_bytes(attrs[..2].try_into().unwrap()) as usize;
-                        let kind = u16::from_ne_bytes(attrs[2..4].try_into().unwrap());
-                        if size < 4 || size > attrs.len() {
-                            return Err(invalid());
-                        }
-                        if kind == NETNSA_NSID {
-                            if size != 8 || id.is_some() {
+                    for attr in rtnl::attrs(attrs, TailPolicy::StrictPadding) {
+                        let attr = attr.map_err(|_| invalid())?;
+                        if attr.raw_kind == NETNSA_NSID {
+                            let raw: [u8; 4] = attr.value.try_into().map_err(|_| invalid())?;
+                            if id.is_some() {
                                 return Err(invalid());
                             }
-                            let value = i32::from_ne_bytes(attrs[4..8].try_into().unwrap());
+                            let value = i32::from_ne_bytes(raw);
                             if value < -1 {
                                 return Err(invalid());
                             }
                             id = Some(value);
                         }
-                        attrs = attrs.get(align(size)..).ok_or_else(invalid)?;
                     }
                     return id.map(Some).ok_or_else(invalid);
                 }
                 _ => return Err(invalid()),
             }
         }
-        data = data.get(align(length)..).ok_or_else(invalid)?;
     }
     Ok(None)
 }

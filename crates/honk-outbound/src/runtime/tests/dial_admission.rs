@@ -283,6 +283,7 @@ async fn one_dial_permit_serializes_real_tcp_fallbacks() {
                     crate::address_race::race_resolved_addrs_with_stagger(
                         &addrs,
                         Duration::ZERO,
+                        |_| false,
                         move |addr| {
                             let release_first = Arc::clone(&release_first);
                             let first_started = Arc::clone(&first_started);
@@ -374,6 +375,7 @@ async fn overlapping_generations_bound_physical_address_attempts() {
                 .scope_dials(crate::address_race::race_resolved_addrs_with_stagger(
                     &addrs,
                     Duration::ZERO,
+                    |_| false,
                     move |addr| {
                         let active = Arc::clone(&active);
                         let peak = Arc::clone(&peak);
@@ -449,7 +451,6 @@ async fn nested_physical_setups_share_progress_but_release_independent_permits()
     assert_eq!(starts.load(Ordering::SeqCst), 1);
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn captured_factory_keeps_pinned_server_address_outside_initial_scope() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

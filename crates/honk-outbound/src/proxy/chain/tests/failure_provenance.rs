@@ -104,16 +104,8 @@ fn two_carriers(error: SharedError) -> Box<dyn AsyncReadWrite> {
         if index != 0 {
             stream = Box::new(crate::proxy::RuntimeOwnedIo::new(stream, ()));
         }
-        stream = intermediate_carrier(
-            index,
-            Ok(ProxyStream {
-                stream,
-                target_addr: target(),
-                target_domain: None,
-            }),
-            true,
-        )
-        .unwrap();
+        stream = intermediate_carrier(index, Ok(ProxyStream::new(stream, target(), None)), true)
+            .unwrap();
     }
     stream
 }

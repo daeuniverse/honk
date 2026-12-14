@@ -82,8 +82,7 @@ async fn copy(
     progress: &RelayProgress,
     park: Option<&Park<'_>>,
 ) -> Result<(u64, u64), RelayError> {
-    let (mut client, mut proxy) = super::relay_io_pair(client, proxy, &phase_progress(progress));
-    super::copy_phase(&mut client, &mut proxy, park).await
+    super::copy_phase(client, proxy, park, Some(&phase_progress(progress))).await
 }
 
 /// Splices the lent socket while sampling its carrier pressure whenever the

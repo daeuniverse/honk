@@ -1,5 +1,6 @@
 //! Shared-source UDP against REAL sing-box inbounds (Shadowsocks legacy and
-//! 2022, Trojan, SOCKS5, AnyTLS, VLESS UoT v2 and H2MUX, and Trojan through a
+//! 2022, Trojan, SOCKS5, AnyTLS, VLESS UoT v2 and H2MUX, VMess UoT v2, and
+//! Trojan and VMess through a
 //! chain fronted by the SOCKS5 inbound), through the public
 //! `ProxyRegistry::prepare_shared_source` entry. Needs only `sing-box` (`HONK_SING_BOX_BIN`
 //! or PATH); every listener and peer is loopback.
@@ -336,7 +337,19 @@ async fn open(
 ) -> Result<Arc<dyn MultiTargetTransport>, String> {
     ProxyRegistry::default_resolver()
         .unwrap()
-        .prepare_shared_source(Arc::clone(runtime), target, domain, SETUP_TIMEOUT, false)
+        .prepare_shared_source(
+            Arc::clone(runtime),
+            target,
+            domain,
+            SETUP_TIMEOUT,
+            false,
+            honk_outbound::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
+        )
         .await
         .map_err(|error| format!("prepare: {error:#}"))?
         .commit()

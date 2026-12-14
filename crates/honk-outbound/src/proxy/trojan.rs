@@ -1,12 +1,18 @@
 //! Trojan proxy handler.
 //! https://github.com/trojan-gfw/trojan
 
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use async_trait::async_trait;
+#[cfg(test)]
+use futures_util::FutureExt;
 use honk_config::node::Node;
 use sha2::{Digest, Sha224};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 
 use super::addr;
@@ -69,11 +75,7 @@ impl TrojanHandler {
         target_domain: Option<&str>,
     ) -> anyhow::Result<ProxyStream> {
         super::transport::write_request(&mut stream, header).await?;
-        Ok(ProxyStream {
-            stream,
-            target_addr: target,
-            target_domain: target_domain.map(|s| s.to_string()),
-        })
+        Ok(ProxyStream::new(stream, target, target_domain))
     }
 
     async fn dial_udp_stream(
@@ -113,8 +115,10 @@ impl TrojanHandler {
         domain: Option<&str>,
         timeout: std::time::Duration,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
-        let (transport, preparation) =
-            Self::open_udp_stream(&runtime.node, Some(runtime), target, domain, timeout).await?;
+        let (transport, preparation) = crate::runtime::flow_observation::without_target_milestones(
+            Self::open_udp_stream(&runtime.node, Some(runtime), target, domain, timeout),
+        )
+        .await?;
         Ok(Self::commit_udp_stream(
             transport as Arc<dyn MultiTargetTransport>,
             preparation,
@@ -140,23 +144,25 @@ impl TrojanHandler {
         let (control, preparation) =
             super::transport::prepare_transport(node, runtime, None, timeout).await?;
         let tls_handoff = super::chain::native_udp_writer_handoff(node);
-        let transport = Self::finish_udp_stream(node, target, domain, control, tls_handoff).await?;
+        let transport =
+            Self::finish_udp_stream(node, target, domain, control, None, tls_handoff).await?;
         Ok((transport, preparation))
     }
 
     /// The UDP associate over `carrier`, a stream tunneled through earlier hops.
-    async fn open_udp_over(
+    pub(super) async fn open_udp_over(
         node: &Node,
         carrier: Box<dyn AsyncReadWrite>,
         target: SocketAddr,
         domain: Option<&str>,
         options: TunnelDialOptions,
+        exit: Option<super::chain::UdpExit>,
     ) -> anyhow::Result<Arc<TrojanUdpTransport>> {
         if !node.supports_tunneled_udp() {
             return Err(super::TunnelUnsupported("trojan udp").into());
         }
         let control = super::transport::wrap_tunnel(node, carrier, options).await?;
-        Self::finish_udp_stream(node, target, domain, control, None).await
+        Self::finish_udp_stream(node, target, domain, control, exit, None).await
     }
 
     fn commit_udp_stream<T: ?Sized + Send + Sync + 'static>(
@@ -174,6 +180,7 @@ impl TrojanHandler {
         target: SocketAddr,
         target_domain: Option<&str>,
         mut control: Box<dyn AsyncReadWrite>,
+        exit: Option<super::chain::UdpExit>,
         native_tls_handoff: Option<bool>,
     ) -> anyhow::Result<Arc<TrojanUdpTransport>> {
         let password = node.trojan().unwrap().password.as_deref().unwrap_or("");
@@ -186,18 +193,14 @@ impl TrojanHandler {
         header.extend_from_slice(CRLF);
         super::transport::write_request(&mut control, &header).await?;
 
-        let (rd, wr) = tokio::io::split(control);
-        let exit = super::chain::UDP_EXIT_HOP.try_with(|exit| *exit).ok();
-        Ok(Arc::new(TrojanUdpTransport {
-            writer: tokio::sync::Mutex::new(wr),
-            poison: super::FramePoison::default(),
-            reader: tokio::sync::Mutex::new(rd),
+        Ok(Arc::new(TrojanUdpTransport::new(
+            control,
             addr_header,
-            domain: target_domain.map(Box::from),
-            relay_addr: target,
-            tls_handoff: exit.map(|exit| exit.tls_handoff).or(native_tls_handoff),
+            target,
+            target_domain,
             exit,
-        }))
+            exit.map(|hop| hop.tls_handoff).or(native_tls_handoff),
+        )))
     }
 }
 
@@ -275,6 +278,7 @@ impl SharedSourceOutbound for TrojanHandler {
         target_domain: Option<&str>,
         connect_timeout: std::time::Duration,
         speculative: bool,
+        _context: crate::proxy::SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
         let _ = speculative;
         Self::prepare_udp_source(&runtime, target, target_domain, connect_timeout).await
@@ -288,7 +292,17 @@ impl SharedSourceOutbound for TrojanHandler {
         target_domain: Option<&str>,
         options: TunnelDialOptions,
     ) -> anyhow::Result<Arc<dyn MultiTargetTransport>> {
-        Ok(Self::open_udp_over(&runtime.node, carrier, target, target_domain, options).await?)
+        Ok(
+            crate::runtime::flow_observation::without_target_milestones(Self::open_udp_over(
+                &runtime.node,
+                carrier,
+                target,
+                target_domain,
+                options,
+                None,
+            ))
+            .await?,
+        )
     }
 }
 
@@ -346,7 +360,10 @@ impl PacketOutbound for TrojanHandler {
         target_domain: Option<&str>,
         options: TunnelDialOptions,
     ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        Ok(Self::open_udp_over(&runtime.node, carrier, target, target_domain, options).await?)
+        Ok(
+            Self::open_udp_over(&runtime.node, carrier, target, target_domain, options, None)
+                .await?,
+        )
     }
 }
 
@@ -584,18 +601,27 @@ mod tests {
     }
 }
 
+struct TrojanUdpWriter {
+    stream: WriteHalf<Box<dyn AsyncReadWrite>>,
+    scratch: Vec<u8>,
+}
+
 /// Framed UDP-associate transport over the Trojan control stream: packets
 /// are framed directly onto the associate stream
 /// (`addr | u16 len | CRLF | payload`), each frame naming its own peer.
-struct TrojanUdpTransport {
-    writer: tokio::sync::Mutex<WriteHalf<Box<dyn AsyncReadWrite>>>,
+pub(super) struct TrojanUdpTransport {
+    writer: tokio::sync::Mutex<TrojanUdpWriter>,
     /// Poisoned by a write cancelled halfway, so no sibling destination can
     /// append a frame to a torn one.
     poison: super::FramePoison,
-    reader: tokio::sync::Mutex<ReadHalf<Box<dyn AsyncReadWrite>>>,
+    reader: tokio::sync::Mutex<
+        crate::proxy::packet::frames::SocksFrames<ReadHalf<Box<dyn AsyncReadWrite>>>,
+    >,
+    buffered_backlog: AtomicBool,
     /// Encoded `relay_addr`/`domain`: the destination of `send_packet`.
     addr_header: Vec<u8>,
     domain: Option<Box<str>>,
+    reply_ports: addr::ReplyPorts,
     relay_addr: SocketAddr,
     exit: Option<super::chain::UdpExit>,
     tls_handoff: Option<bool>,
@@ -610,6 +636,35 @@ impl std::fmt::Debug for TrojanUdpTransport {
 }
 
 impl TrojanUdpTransport {
+    fn new(
+        control: Box<dyn AsyncReadWrite>,
+        addr_header: Vec<u8>,
+        target: SocketAddr,
+        domain: Option<&str>,
+        exit: Option<super::chain::UdpExit>,
+        tls_handoff: Option<bool>,
+    ) -> Self {
+        let (rd, wr) = tokio::io::split(control);
+        Self {
+            writer: tokio::sync::Mutex::new(TrojanUdpWriter {
+                stream: wr,
+                scratch: Vec::new(),
+            }),
+            reader: tokio::sync::Mutex::new(crate::proxy::packet::frames::SocksFrames::new(
+                rd,
+                32 << 10,
+            )),
+            buffered_backlog: AtomicBool::new(false),
+            poison: super::FramePoison::default(),
+            addr_header,
+            domain: domain.map(Box::from),
+            reply_ports: Default::default(),
+            relay_addr: target,
+            exit,
+            tls_handoff,
+        }
+    }
+
     async fn send_frame(
         &self,
         target: SocketAddr,
@@ -632,35 +687,41 @@ impl TrojanUdpTransport {
                 "trojan UDP writer is busy",
             ));
         };
-        let mut frame;
-        if target == self.relay_addr && domain == self.domain.as_deref() {
-            frame = Vec::with_capacity(self.addr_header.len() + 4 + data.len());
+        let cached =
+            domain == self.domain.as_deref() && (domain.is_some() || target == self.relay_addr);
+        let numeric = if cached {
+            None
+        } else {
+            Some(addr::SocksAddr::new(target, None)?)
+        };
+        let addr_len = numeric
+            .as_ref()
+            .map_or(self.addr_header.len(), addr::SocksAddr::encoded_len);
+        let TrojanUdpWriter { stream, scratch } = &mut *writer;
+        let mut jumbo = Vec::new();
+        let frame = super::packet::frame_storage(scratch, &mut jumbo, addr_len + 4 + data.len());
+        if let Some(address) = numeric {
+            address.encode(frame);
+        } else if target.port() == self.relay_addr.port() {
             frame.extend_from_slice(&self.addr_header);
         } else {
-            let address = addr::SocksAddr::new(target, domain)?;
-            frame = Vec::with_capacity(address.encoded_len() + 4 + data.len());
-            address.encode(&mut frame);
+            frame.extend_from_slice(&self.addr_header[..addr_len - 2]);
+            frame.extend_from_slice(&target.port().to_be_bytes());
         }
         frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
         frame.extend_from_slice(CRLF);
         frame.extend_from_slice(data);
-        if let Some(current) = current {
-            let tls_handoff = self.tls_handoff.ok_or(super::PacketRejection::Policy)?;
-            return self
-                .poison
-                .write_checked(&mut *writer, &frame, admitted, tls_handoff, current)
-                .await;
-        }
-        let write = self.poison.begin(admitted)?;
-        writer.write_all(&frame).await?;
-        writer.flush().await?;
-        write.complete();
-        Ok(())
+        self.poison
+            .write_frame(stream, frame, admitted, self.tls_handoff, current)
+            .await
     }
 }
 
-#[async_trait]
 impl PacketTransport for TrojanUdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.relay_addr
     }
@@ -669,106 +730,54 @@ impl PacketTransport for TrojanUdpTransport {
         true
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.send_frame(self.relay_addr, self.domain.as_deref(), data, None, None)
-            .await
-    }
-
-    async fn send_packet_checked(
-        &self,
-        data: &[u8],
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        self.send_frame(
-            self.relay_addr,
-            self.domain.as_deref(),
-            data,
-            None,
-            Some(current),
-        )
-        .await
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        let mut rd = self.reader.lock().await;
-        let framing_error = |error: std::io::Error| match self.exit {
-            Some(exit) => {
-                let error = std::io::Error::new(error.kind(), super::NodeFailure(error.into()));
-                super::error::HopIoFailure::io(exit.index, error, false)
-            }
-            None => error,
-        };
-        loop {
-            // Only the dialed name projects back and no other is resolved; an
-            // unknown ATYP has no derivable length, so it stays terminal.
-            let peer = addr::read_reply_source(&mut *rd, self.domain.as_deref(), self.relay_addr)
-                .await
-                .map_err(|error| {
-                    if error
-                        .get_ref()
-                        .is_some_and(|cause| cause.is::<addr::UnknownReplyAddressType>())
-                    {
-                        framing_error(error)
-                    } else {
-                        error
-                    }
-                })?;
-            let mut head = [0u8; 4];
-            rd.read_exact(&mut head).await?;
-            if &head[2..] != CRLF {
-                return Err(framing_error(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid trojan udp frame delimiter",
-                )));
-            }
-            let len = u16::from_be_bytes([head[0], head[1]]) as usize;
-            if let Some(peer) = peer {
-                if len > buf.len() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "trojan udp frame exceeds buffer",
-                    ));
-                }
-                rd.read_exact(&mut buf[..len]).await?;
-                return Ok((len, peer));
-            }
-            // The dropped frame must be consumed so the next one decodes.
-            let mut left = len;
-            let mut discard = [0u8; 512];
-            while left > 0 {
-                let chunk = left.min(discard.len());
-                rd.read_exact(&mut discard[..chunk]).await?;
-                left -= chunk;
-            }
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        if let Some(reason) = send.refusal(self.tls_handoff.is_some()) {
+            return SendUdpFuture::Rejected(reason);
         }
+        let (target, domain) = send.target(self.relay_addr, self.domain.as_deref());
+        let domain = crate::proxy::addr::dialed_name(self.domain.as_deref(), domain);
+        SendUdpFuture::stateful(self.send_frame(
+            target,
+            domain,
+            send.data,
+            send.admitted,
+            send.current,
+        ))
+    }
+
+    fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        RecvUdpFuture::new(async move {
+            let mut rd = self.reader.lock().await;
+            let result = std::future::poll_fn(|cx| {
+                rd.poll_recv_batch::<true>(
+                    cx,
+                    &mut slots,
+                    self.relay_addr,
+                    self.reply_ports.bind(self.domain.as_deref()),
+                    |error| match self.exit {
+                        Some(exit) => super::error::HopIoFailure::io(
+                            exit.index,
+                            std::io::Error::new(error.kind(), super::NodeFailure(error.into())),
+                            false,
+                        ),
+                        None => error,
+                    },
+                )
+            })
+            .await;
+            self.buffered_backlog.store(rd.backlog(), Ordering::Release);
+            result
+        })
+    }
+
+    fn receive_backlog(&self) -> bool {
+        self.buffered_backlog.load(Ordering::Acquire)
     }
 }
 
-#[async_trait]
 impl MultiTargetTransport for TrojanUdpTransport {
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        _confirmed: bool,
-        admitted: Option<&std::sync::atomic::AtomicBool>,
-    ) -> std::io::Result<()> {
-        let domain = addr::dialed_name(self.domain.as_deref(), domain);
-        self.send_frame(target, domain, data, admitted, None).await
-    }
-
-    async fn send_to_checked(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&std::sync::atomic::AtomicBool>,
-        current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> std::io::Result<()> {
-        let domain = addr::dialed_name(self.domain.as_deref(), domain);
-        self.send_frame(target, domain, data, admitted, Some(current))
-            .await
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
     }
 
     fn frame_stream_torn(&self) -> bool {

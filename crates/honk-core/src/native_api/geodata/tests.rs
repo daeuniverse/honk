@@ -10,7 +10,6 @@ use honk_outbound::group::GroupManager;
 use honk_outbound::proxy::{ProtocolEntry, ProxyRegistry, ProxyStream, TcpOutbound};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
 
 use super::*;
 use crate::download_route::Outbounds;
@@ -71,20 +70,17 @@ impl TcpOutbound for Tunnel {
         if self.refused.contains(&target.port()) {
             anyhow::bail!("proxy refused");
         }
-        Ok(ProxyStream {
-            stream: Box::new(tokio::net::TcpStream::connect(target).await?),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(ProxyStream::new(
+            Box::new(tokio::net::TcpStream::connect(target).await?),
+            target,
+            target_domain,
+        ))
     }
 }
 
 struct World {
-    router: RwLock<Router>,
-    config: RwLock<Arc<Config>>,
-    group_manager: honk_outbound::group::SharedGroupManager,
+    published: crate::control::PublishedGenerationHandle,
     proxy_registry: ProxyRegistry,
-    runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     dials: Arc<AtomicUsize>,
 }
 
@@ -132,21 +128,21 @@ fn world_with(outbound: Arc<impl TcpOutbound + 'static>, dials: Arc<AtomicUsize>
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
     let mut proxy_registry = ProxyRegistry::new();
     proxy_registry.register(ProtocolEntry::new(NodeProtocol::Socks5, outbound));
     World {
-        router: RwLock::new(Router::new(&rules, "direct").unwrap()),
-        group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
-            &config.groups,
-            &config.nodes,
-        )))),
-        config: RwLock::new(Arc::new(config)),
+        published: {
+            let manager = Arc::new(GroupManager::new(&config.groups, &config.nodes));
+            crate::control::PublishedGenerationHandle::fixture(
+                Arc::new(config),
+                Arc::new(Router::new(&rules, "direct").unwrap()),
+                manager,
+                Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap()),
+            )
+        },
         proxy_registry,
-        runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(
-            honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap(),
-        ))),
         dials,
     }
 }
@@ -166,11 +162,8 @@ impl World {
             bootstrap: "udp://127.0.0.1:9",
             route: &route,
             outbounds: Outbounds {
-                router: &self.router,
-                config: &self.config,
-                group_manager: &self.group_manager,
+                published: &self.published,
                 proxy_registry: &self.proxy_registry,
-                runtime_registry: &self.runtime_registry,
             },
         };
         fetch("geosite", urls, &egress, 1024, verify_checksum).await
@@ -365,11 +358,7 @@ impl TcpOutbound for Slow {
             }
             let _ = server.shutdown().await;
         });
-        Ok(ProxyStream {
-            stream: Box::new(client),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(ProxyStream::new(Box::new(client), target, target_domain))
     }
 }
 

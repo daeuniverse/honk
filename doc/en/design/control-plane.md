@@ -6,7 +6,7 @@ The `honk-core` userspace engine connects the kernel datapath to the outbound st
 
 The control plane owns transparent ingress, kernel handoff consumption, userspace routing, sniffing, outbound selection, relay, resource admission, and runtime publication. [Datapath design](./datapath.md) describes kernel flow delivery, [Group design](./groups.md) describes group policy and health-driven selection, and [DNS design](./dns.md) describes DNS runtime behavior.
 
-The main implementation is `crates/honk-core/src/control/`. It consumes `EbpfBackend` state and hands TCP streams or the `PacketTransport` UDP contract to `honk-outbound`.
+The main implementation is `crates/honk-core/src/control/`. It shares one `PolicyBackend` publication cell and hands TCP streams or the `PacketTransport` UDP contract to `honk-outbound`. TC-specific operations borrow an `EbpfBackend` capability from that same cell while retaining the original backend guard.
 
 Module map:
 
@@ -31,7 +31,7 @@ Module map:
 
 honk collects configuration diagnostics before it sets up tracing. If loading or operator validation fails early, honk writes the diagnostics collected before the failure to stderr once, then returns the redacted terminal cause. Successful loading defers diagnostics to the configured tracing subscriber. Later runtime fatal errors keep their existing log-file mirror.
 
-Startup keeps kernel admission closed until userspace can receive every redirected flow:
+The following startup sequence describes TC. Configured XDP/TUN instead use the packet supervisor below and their [capture setup](./datapath.md); TUN also takes the real instance lock without the `ebpf` feature. Startup keeps admission closed until the selected consumer can receive every captured flow:
 
 1. Real mode takes `/run/honk-core.lock`, waiting up to 240 seconds for a previous instance to exit, and publishes the process PID in the locked file; `honk-core reload` reads that PID and sends `SIGHUP`. A successor that cannot take the lock exits before it reads the configuration or opens the state db. Mock mode does not take the process-global lock.
 2. Load and validate the configuration, select `global.data_dir`, initialize the process bypass mark before any network I/O, raise `RLIMIT_NOFILE`, and take one immutable descriptor-budget snapshot.
@@ -46,11 +46,27 @@ Startup keeps kernel admission closed until userspace can receive every redirect
 
 `RealEbpfBackend` owns aya programs, maps, links, persistent allocator handling, and real NFQUEUE integration. `MockEbpfBackend` provides the same control-plane interface without privileged kernel resources. A requested NFQUEUE path that cannot pass the post-lock fixed-queue preflight or later pre-admission queue/rules/health checks is disabled with a warning; that startup downgrade remains effective across reloads ([global reference](../reference/global.md)). Persistent token-generation recovery failures and failures after the service is admitted remain fatal.
 
+Compiled routing, learned-domain maps, connectivity, mode flags, admission and cleanup use the common interface. The software backend rejects TC capability with `Unsupported`; shared policy publication grants no HostFacts. The TUN owner optionally supplies authenticated application-socket facts, only after real source readiness.
+
+The configured XDP and TUN daemons share the packet supervisor, mode/flags coordinator, subscription authorizations and complete control-command dispatch. Software flags initialize with NFQUEUE disabled before scope admission; restored mode is preserved, and publication failure enters joined startup cleanup. These paths create no TC listeners or NFQUEUE helpers. The original `PacketEndpoints::new()` embedding lifecycle remains unchanged.
+
+TUN and XDP with Host prepare configured DNS bind candidates before capture. XDP without Host needs no prepared bind address. Both device runtimes keep the unique `PacketDriver` servicing while `owner.poll_ready` or failed-startup cleanup is pending. Supervisor readiness alone is not capture readiness: `capture_ready()` follows the real device/topology commit and only then permits lifecycle Running. TUN's setup/FD owner and [guarded stop ordering](./datapath.md#stop-and-failure-custody) remain outside the shared policy backend.
+
+Startup refuses foreign physical XDP and does not adopt old objects or readers; physical links are owned by FDs. Host egress uses FD-owned TCX links and a private TUN per live binding; persistent setup receipts belong to the standalone TUN backend.
+
+Physical XDP Endpoint policy reload prepares candidates and replaces each member link before software Router/config publication. Existing retained flows keep their owners, and reload targets new flows; publication is not atomic across devices or with software. Concurrent first packets of one new tuple during policy update can split between kernel and Endpoint. Rollback does not undo holds or CT created in the window. UDP without CT (including NOTRACK or unconfirmed CT) can change executor as DSCP/MAC or policy changes even without reload. The hold collector can also reread an idle unretained entry, race with a new XDP hit, then delete it: that new flow's first packet enters Endpoint and later packets may go to the kernel. An RX owner or worker stalled for about 29 seconds before Endpoint retention can likewise lose a hold. These are accepted limits.
+
+For TUN, the effective process mark is required: initialization stores one consistent `(mark, required)` pair, probes actual TCP/UDP mark readback, and propagates later mark failures. Standalone DNS and both management API listeners set/read back M before bind/listen, so handshake-time accepted children inherit it; transparent TC accepted-socket mark clearing does not apply to these ordinary TUN service sockets. Clash bind/mark failure reports API unavailable; native API failure rejects startup. Authorization is unchanged. `/configs.tun` projects the accepted backend/device/MTU/stack and address6-derived IPv6 flag, not runtime health; `PacketUserspace` native datapath summary reports `kind: "userspace"`, `visibility: "partial"`, `ebpf: null`, and `x-honk.routing` (`active`/`disabled`/`degraded`/`unknown`).
+
+XDP optional polling has a distinct process-start resource beside immutable `ResourceBudget` sizing. Its one non-Clone publisher derives shared participant handles; public embedding constructors create no quota. The process slot cannot be reinitialized by reload, owner replacement or dropping every handle. The finite mutex ledger permits one outstanding synchronous Busy interval across the process; no lock spans device/policy work or await. Whole BOOTTIME elapsed is charged, including useful work and stalls; unknown settlement disables Busy rather than refunding it. Crossed active refill frontiers are forfeited, while debt remains.
+
+Polling publication follows the existing local configuration commit. The sole publisher advances an idle ledger through publication time under its old/already-staged policy **before** staging new W/B; it preserves the resulting future frontier and never grants a reload bonus. An active interval is not advanced/refilled by publication. A participant known to mismatch may reject before commit; if a publisher races after preparation, the participant's local commit remains accepted but actual state is Event/mismatch, without ledger mutation. Local revision, independent process revision and publisher closure are rechecked at reserve and every bounded Busy segment. These revisions govern optional scheduling, not scoped flow/fact authority. Parameter publication clears qualification without migrating flows or restarting TCP.
+
 Object admission rejects implicit `ByName` map pinning before the process-name probe or any Aya loader runs. External objects must declare unpinned maps; core supplies all pin paths explicitly, including the persistent allocators, so no loader-created alias can escape startup rollback.
 
 If real-backend startup fails after pinning maps, a startup guard removes only the transient pins this attempt successfully created. Pins it could not replace and unrelated pre-existing pins are not claimed. `UDP_DECISION_SEQUENCE` and `ROUTING_GENERATION_SEQUENCE` survive failed startup as well as ordinary cleanup; a successful start transfers the transient pin ownership to backend cleanup.
 
-Shutdown releases ownership in reverse order before resources disappear: fence NFQUEUE, close datapath admission, reject new userspace work, cancel and drain held verdicts and UDP initializers, stop UDP drivers and removal processing, stop and join the interface watcher (including any in-flight blocking batch), and detach BPF hooks. It then applies the optional [business-connection grace](../reference/global.md#shutdown), closes remaining connections, retires the outbound runtime, stops NFQUEUE, stops the DNS controller and persistence, and cleans up generation-owned BPF state. Ordinary cleanup preserves the pinned allocator. Listener and `daens`/link-pair ownership then falls out of scope.
+Shutdown reverses ownership before resources disappear: fence NFQUEUE, close datapath admission, reject new userspace work, cancel and drain held verdicts and UDP initializers, stop UDP drivers and removal processing, stop and join the interface watcher (including any in-flight blocking batch), detach TC-backend BPF hooks, apply the optional [business-connection grace](../reference/global.md#shutdown), close remaining connections, retire the outbound runtime, stop NFQUEUE, stop the DNS controller and persistence, and clean up generation-owned BPF state. Ordinary TC-backend cleanup preserves the pinned allocator. Listener and `daens`/link-pair ownership then falls out of scope.
 
 When UDP receive-priority ancillary metadata is unavailable, the real backend owns the receive-trace fallback's links and maps. Each family requires its complete enter/exit pair: failure detaches that pair without disabling the other family. Both require the shared hook on `__skb_recv_udp`; failure there disables both. Registration checks the socket family, so a listener without its pair reports unavailable instead of silently registering without evidence. The fallback is attempted once per backend, including failed or partial attachment. Listener reload re-evaluates native ancillary support and registrations but does not retry attachment. Restart honk after changing kernel or BTF support. Missing tracing affects recorded kernel route evidence, not routing or UDP delivery. `cleanup()` detaches ingress hooks, joins its ring consumers and drops `receive_trace` before dropping the BPF object, even if the backend itself stays alive; ordinary cleanup still preserves both persistent sequence pins.
 
@@ -110,8 +126,7 @@ Malformed controller-owned UDP53 retains compatible controller handoff facts for
 ### Transport and transaction
 
 Ordinary transports use `PacketTransport`; native handlers wrap a real socket
-and tunnels frame packets directly. Source-shared protocols (concrete VLESS XUDP/Mux.Cool, Hysteria2 and TUIC, and every
-`MultiTargetTransport`) commit typed source attachments whose endpoint views share
+and tunnels frame packets directly. Source-shared protocols (`MultiTargetTransport`, including VLESS XUDP/Mux.Cool, Hysteria2 and TUIC) commit typed source attachments whose endpoint views share
 one transport receiver. The control plane creates no loopback bridge.
 
 Endpoint creation is transactional:
@@ -180,7 +195,7 @@ remaining budget determines UDP endpoint count. At the cap the fixed partition i
 | Accepted TCP flows | 16,384 | 6 each = 98,304 |
 | Retained TCP pool | 2048 | 1 each = 2048 |
 | Transient outbound dials | 1024 | 1 each = 1024 |
-| DNS-owned sockets | 256 | 1 credit per socket; endpoint network bootstrap reserves 1 (single-family) or 2 (dual-stack) (raw proxy-node resolver sockets are uncharged, see [DNS admission](./dns.md#resolution-pipeline)) |
+| DNS-owned sockets | 256 | 1 credit per socket; endpoint network bootstrap reserves 2 (raw proxy-node resolver sockets are uncharged, see [DNS admission](./dns.md#resolution-pipeline)) |
 | VLESS physical carriers | 8192 | 1 each = 8192 |
 | UDP endpoints | 32,768 | 10 each = 327,680 |
 | **Total** |  | **437,760** |
@@ -191,11 +206,13 @@ eight reply sockets per endpoint of capacity. One TCP flow budgets the accepted
 and outbound sockets plus two two-FD splice pipes. Smaller limits use the same
 saturating partition; a zero VLESS-carrier result stays zero.
 
-Startup also caps UDP endpoints at a quarter of `MemTotal`, budgeting 64 KiB per
+Startup also caps UDP endpoints at a quarter of effective memory (`min(MemTotal, visible cgroup v2 memory.max)` from the process leaf up to its matched cgroup2 mount point), budgeting 64 KiB per
 endpoint: 8,192 at 2 GiB and the 32,768 hard cap from 8 GiB. A Shadowsocks shared
 source measured about 35 KiB and each further destination about 11 KiB, so the
-budget leaves room for transports with more per-flow state. A cgroup memory
-limit is not consulted.
+budget leaves room for transports with more per-flow state. The same effective
+memory input also drives `dns_udp_queries`, `wireguard_memory`, and the XDP/TUN
+capture memory budget (`1/8` of effective memory within `384 MiB..4 GiB`, bounded
+by half of tight cgroup limits; `384 MiB` when memory is unreadable).
 
 The process VLESS-carrier semaphore is shared by traffic generations and DNS
 runtime forks. A carrier holds its permit during actual I/O through provisional,
@@ -248,7 +265,7 @@ after 60–120 s with no reads and writes flushed (re-expanding on a full read) 
 buffer on EOF before drain; idle and chatty flows settle at 16 KiB, not 128 KiB. Buffering never
 requires the application to send another request or close before its current request leaves.
 
-The copy relay starts a 30-second idle window at the first source EOF, before the final flush and write-side shutdown. It samples copy progress every 100 ms but measures idle time with a monotonic clock. If polling is delayed past the deadline, the next poll ends the drain unless it observes a nonempty read or a destination-accepted write. Either renews the window; activity inside a pending transport flush does not. On expiry the totals include only destination-accepted bytes, and cleanup does not wait again for graceful shutdown. Native splice keeps its existing half-close and idle-drain policy.
+The copy relay starts a 30-second idle window at the first source EOF, before the final flush and write-side shutdown. It samples copy progress every 100 ms but measures idle time with a monotonic clock. If polling is delayed past the deadline, the next poll ends the drain unless it observes a nonempty read or a destination-accepted write. Either renews the window; activity inside a pending transport flush does not. On expiry the totals include only destination-accepted bytes, and cleanup does not wait again for graceful shutdown. Native splice uses the same clock after half-close. Only new bytes accepted by the surviving direction's destination socket renew its window.
 
 A client that disappears without FIN or RST is bounded separately: the TPROXY TCP listeners enable TCP keepalive (3600 s idle, 15 s interval, 4 probes) and accepted sockets inherit it. A silent client ends its relay after about an hour; a live idle client answers the probes, so long idle connections stay open. Its error is a client-side `TimedOut`, or `HostUnreachable`/`NetworkUnreachable` when the kernel had a pending ICMP/ARP soft error; all settle Score as cancellation.
 
@@ -269,6 +286,8 @@ After a real relay completes, the TCP owner settles its actual Score outcome and
 `relay_auto` copies TLS or protocol-wrapped streams in userspace. A Direct Vision carrier can lend its socket to the same bidirectional splice engine. UDP uses `UdpEndpointPool`.
 
 ## Reload and runtime generations
+
+`NetworkChanged` cuts the captured pool's bootstrap epoch before ECS discovery and the current pool's epoch under the reload lock, including retries and rejected changes. It does not flush client answers. Embedded network flush cuts the epoch before awaiting outbound retirement. Transport drain cuts it again before joining builders or waiting for idle. The O(1) increment detaches both cached addresses and in-flight loads; the data path reclaims the old table. A new pool never inherits results from an old lease.
 
 SIGHUP uses an attempt-local diagnostic list. Load and operator-validation warnings are reported once on either outcome; a rejected attempt reports one redacted cause and never reaches runtime publication. Attempt reporting does not replace active runtime state or introduce a last-failed-attempt cache.
 
@@ -315,6 +334,7 @@ The current process-scoped consumers reject a SIGHUP reload when any of these va
 | Area | Restart-required fields |
 | --- | --- |
 | Listener/datapath | `global.tproxy_port`, `global.tproxy_mark`, `global.tproxy_port_protect`, `global.pprof_port`, `global.so_mark_from_dae`, `global.lan_interface`, `global.wan_interface`, `global.auto_config_kernel_parameter` |
+| Capture device | Backend, Direct profile, canonical TUN setup (all `tun` values), XDP interface/zone setup and effective XSK mode; polling policy/calibration retain their separate reloadable contract |
 | Process state | `global.log_level`, `global.data_dir`, `global.store_subscribe` |
 | DNS listener | Semantic `dns.bind` endpoint or transport change |
 | Clash API | `experimental.clash_api.external_controller`, `external_ui`, `secret`, `default_mode`; effective `assets.ui.url` and `assets.ui.route` |
@@ -324,6 +344,8 @@ The current process-scoped consumers reject a SIGHUP reload when any of these va
 | Health probes and TLS | `global.check_interval`, the effective first `global.tcp_check_url`, `global.tcp_check_http_method` when HTTP probing is enabled, the selected `global.udp_check_dns` target, or a native TLS/uTLS mode change ([health-check reload semantics](../reference/global.md#reloading-health-checks-and-tls-mode)) |
 
 The effective UI and geodata settings include the fallback from `assets.route`; changing that fallback requires restart when it changes either startup-owned download route. `assets.subscription` defaults and individual subscription options are handled by subscription reconciliation.
+
+TUN startup, SIGHUP and native offline/save use the same runtime-policy validator. `same_device_setup` compares the whole canonical `TunConfig`, including `host_facts`, backend and Direct profile; effective changes require restart. Omitted and explicit false are equal, as are omitted MTU and 1500. Policy updates retain the FD and scopes; rejected candidates preserve the active generation. Semantic `dns.bind` changes remain restart-required.
 
 Semantic comparison of `dns.bind` uses the parsed bind endpoint when both old and new values parse, so spelling-only changes that describe the same endpoint do not force a restart.
 
@@ -349,7 +371,7 @@ Body acceptance and runtime publication are reported separately. A collection-ad
 
 The independent, opt-in `native-api` feature supplies a default-off listener that binds before control-plane admission when enabled. Build it with `--features native-api` or `native-ui`; the full and `-native-api` release artifacts include it. Its optional phase watch reports running only after admission opens, and draining before shutdown fencing. The existing health handle can refine running to degraded. Reads hold the config publication barrier through generation and health observation without changing publication lock order. HTTP availability is not datapath health.
 
-`native_api/server.rs` owns its listener, 64-connection JoinSet, one one-second sampler and native tracker consumer through joined shutdown. The header budget is five seconds. The 30-second read-idle deadline applies only while no request is in flight on that connection; a request is in flight from the end of its body until its response resolves. Stalled writes have an independent 30-second deadline. Healthy SSE and slow handlers can therefore outlive 30 seconds. Accept errors are logged and retried, backing off 100 ms on EMFILE/ENFILE/ENOBUFS/ENOMEM; a failed connection task is logged, never fatal to the server. Shutdown has one five-second HTTP connection grace budget, followed by the actual join of any admitted blocking credential job. `crate::observe` (`observe.rs` `Observation`, flows, rules, catalog identity, `DnsRecorder`) retains process identity and bounded engine-side stores independently of clients; `native_api` holds only the HTTP projection. Without `native-api` the observation hooks compile as zero-cost inert twins. Actual TCP/UDP/DNS producer hooks capture immutable source evidence; accepted publication emits generation events under existing barriers. Per-flow completeness describes the captured execution frontier, independently of lifecycle and global coverage. Native-only final handoffs still avoid legacy rule recomputation. Traffic/memory histories share the sampler, skip missed ticks and retain at most 600 points/600 seconds; unreadable RSS/cgroup fields remain null. Backend-owned datapath observations are partial, never full kernel transparency or kernel-memory accounting.
+`native_api/server.rs` owns its listener, 64-connection JoinSet, one one-second sampler and native tracker consumer through joined shutdown. The header budget is five seconds. The 30-second read-idle deadline applies only while no request is in flight on that connection; a request is in flight from the end of its body until its response resolves. Stalled writes have an independent 30-second deadline. Healthy SSE and slow handlers can therefore outlive 30 seconds. Accept errors are logged and retried, backing off 100 ms on EMFILE/ENFILE/ENOBUFS/ENOMEM; a failed connection task is logged, never fatal to the server. Shutdown has one five-second HTTP connection grace budget, followed by the actual join of any admitted blocking credential job. `crate::observe` (`observe.rs` `Observation`, flows, rules, catalog identity, `DnsRecorder`) retains process identity and bounded engine-side stores independently of clients; `native_api` holds only the HTTP projection. Without `native-api` the observation hooks compile as zero-cost inert twins. Actual TCP/UDP/DNS producer hooks capture immutable source evidence; accepted publication emits generation events under existing barriers. Per-flow completeness describes the captured execution frontier, independently of lifecycle and global coverage. Native-only final handoffs still avoid legacy rule recomputation. Traffic/memory histories share the sampler and skip missed ticks, retaining at most 3600 points/3600 seconds for traffic and 600 points/600 seconds for memory; unreadable RSS/cgroup fields remain null. Backend-owned datapath observations are partial, never full kernel transparency or kernel-memory accounting.
 
 `native_api/handlers.rs` registers each resource's methods once; the shared security boundary still precedes method and resource validation. `observe/flows/record.rs` owns typed summaries, inputs and evidence steps; retention counts owned heap capacity, snapshots and the bounded kernel-dictionary reservation, and JSON projection stays at the wire boundary. Core lifecycle and mode commands return typed outcomes rather than HTTP errors or JSON.
 
@@ -368,6 +390,11 @@ TCP copy reads and successful splice writes increment the existing per-outbound 
 For a captured `.dae` startup, `configuration/accepted.rs` owns the accepted source snapshot and publication fences; `native_api/config.rs` supplies permission and HTTP projections. The native coordinator serializes source writes and API/SIGHUP loading before disk parsing, while `configuration::Activation` owns the common reload/reply/subscription-reconciliation sequence for both native and nonnative callers. The daemon, not HTTP, owns admitted work; the shared operation store also serves probes, provider refresh, group updates and lifecycle requests. Offline validation reads authorized local dependencies without network, filesystem mutation, workers or publication. Source PUT validates the overlay, rechecks disk hashes/dependencies, then replaces and syncs before 202. Restricted Group PATCH checks accepted revision before writing and again under the reload lock before activation. A racing publication can reject activation after replacement (`written:true,committed:false`); neither this nor post-rename sync failure rolls back files. No-op may accept comments without a new generation; committed-degraded retains the new generation while reporting failure. Native file settings/credentials still require local edits and restart.
 
 `native_api/config/http.rs` owns the source HTTP adapters. Database recording stays with the coordinator through an awaited blocking promotion, including HTTP cancellation and shutdown; pending accepted sources are not falsely labeled as the old durable revision.
+
+Selector publication captures its revision, selection and exact connection owners
+under the reload guard, then releases that guard before awaiting transport/driver
+close completion. The control command remains serialized and reports its captured
+outcome; a CQ-held close must not retain a publication lock needed by shutdown.
 
 Main-source create/delete uses the same coordinator, parser spans, revision fence and reload reply, but waits for actual activation before returning 201/200. The subscription supervisor owns identity-bound initial deferrals, and all offline admission carries those exclusions plus the effective runtime data directory. Geodata work stages and validates all assets before FD-relative replacement; a transient immutable `SourceUpdate.geo_sources` feeds both reload paths and is dropped from accepted source metadata afterward. Retained Router/DnsRouter metadata describes actual loaded bytes; observation takes router before config and never rereads disk. Partial file replacement and committed degradation remain explicit, not rollback.
 
@@ -391,11 +418,13 @@ Native cold/warm HTTP probes share dial/TLS/ALPN and H1/H2 exchanges with URLTes
 
 Network maintenance belongs to `RuntimeEpoch`. The cache delay writer is process-owned and is joined only at terminal shutdown.
 
+TUN retains the FD, driver, watcher and blackhole containment until its original packet supervisor returns the real joined plane/result. It withdraws capture routes before abort/drain; ordinary confirmed stop removes P+4, then remaining owned routing resources and receipt. Failure or ambiguous cleanup preserves guards/rules/receipt and reports failure. Driver Drop only returns driving rights, never acknowledges join or netlink deletion; cancellation must keep the original runtime alive for cleanup. See [TUN stop and failure custody](./datapath.md#stop-and-failure-custody).
+
 Shutdown's optional [business-connection grace](../reference/global.md#shutdown) precedes joined teardown. Cleanup/fence ambiguity is fatal. Generic cleanup/join stages use the 10-second `STAGE_TIMEOUT`; timed-out joined async tasks are aborted and teardown reports failure. `control/cache.rs::StateTick` is an exception: after ten seconds it warns and continues joining the actual maintenance task, including its in-flight blocking SQLite write, without aborting it. A cancelled join leaves the handle with the owner for another wait; dropping the owner signals stop while the outer task retains its blocking write. Total shutdown can therefore exceed ten seconds. A panicking TCP connection task is logged and reaped; it does not stop the engine. Mock operation success does not establish real-kernel forwarding correctness.
 
 The health-check owner also waits for its real drain, including health-owned blocking resolver jobs, after its five-second deadline, then returns the deadline error. A child failure observed during that late cleanup takes precedence over the deadline error.
 
-When native is enabled, the engine and Clash share one transient mode/target/origin owner: startup and accepted explicit activation (including no-op) reset rule/settings; provider/network refresh preserves them. A backend mode-reset failure retains previous mode/source: before commit it rejects activation; after routing commit it reports committed-degraded and fences admission. Settings still reset at accepted commit. Global mode retains stable identity and fails closed if that target disappears. With native disabled, existing Clash cached/default mode behavior is unchanged. Native mode remains gated.
+When native is enabled, the engine and Clash share one transient mode/target/origin owner: startup and accepted explicit activation (including no-op) reset rule/settings; provider/network refresh preserves them. A backend mode-reset failure retains previous mode/source: before commit it rejects activation; after routing commit it reports committed-degraded and fences admission. Settings still reset at accepted commit. Global mode retains stable identity and fails closed if that target disappears. With native disabled, existing Clash cached/default mode behavior is unchanged. `GET/PUT /api/v1/x-honk/runtime/mode` exposes this shared typed mode and target directly.
 
 ## Clash API and cache DB
 

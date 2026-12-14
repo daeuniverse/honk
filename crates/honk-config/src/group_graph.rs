@@ -100,7 +100,7 @@ impl<'a> GroupGraph<'a> {
                 exit: group.exit.as_deref().map(|name| {
                     unique(name)
                         .and_then(|id| by_id.get(&id))
-                        .filter(|node| node.chain_hops().is_none() && node.supports_tunneled_dial())
+                        .filter(|node| node.accepts_chain_ingress())
                         .map_or(ExitEdge::Unresolved, |node| ExitEdge::Node(node.id))
                 }),
             })

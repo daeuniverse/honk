@@ -15,7 +15,7 @@ pub(super) async fn run(
     tail: &mut Vec<u8>,
     fence: Option<&RelayFence>,
 ) -> anyhow::Result<()> {
-    let peer_end = transport::WsPeerEnd::for_stream(server.as_ref());
+    let peer_end = transport::relay_upload::WsPeerEnd::for_stream(server.as_ref());
     let omitted = AtomicBool::new(false);
     let (mut server_read, mut server_write) = tokio::io::split(server);
     let (mut client_read, mut client_write) = tokio::io::split(client);
@@ -31,13 +31,13 @@ pub(super) async fn run(
         let mut body = BodyChunks::new(&session.req_key, &session.req_iv)?;
         let mut buf = vec![0u8; CHUNK_MAX_LEN];
         let mut relayed = 0u64;
+        let mut left = 0;
         loop {
             let n = match client_read.read(&mut buf).now_or_never() {
                 Some(read) => read?,
                 None => {
-                    server_write.flush().await?;
-                    if let Some(fence) = fence {
-                        fence.advance(relayed);
+                    if fence.is_none() {
+                        server_write.flush().await?;
                     }
                     client_read.read(&mut buf).await?
                 }
@@ -45,6 +45,23 @@ pub(super) async fn run(
             if n == 0 {
                 break;
             }
+            // The writer holds its lock through the flush acknowledgement. Even a
+            // frame wider than the duplex consumes exactly ceil(len / CHUNK_MAX_LEN)
+            // nonces: coalesce short reads, but never wait for the next packet.
+            let n = if let Some(fence) = fence {
+                if left == 0 {
+                    left = fence.budget.declared.load(Ordering::Acquire);
+                }
+                let full = left.min(CHUNK_MAX_LEN);
+                anyhow::ensure!(n <= full, "VMess relay exceeded declared UoT frame");
+                if n < full {
+                    client_read.read_exact(&mut buf[n..full]).await?;
+                }
+                left -= full;
+                full
+            } else {
+                n
+            };
             relayed += n as u64;
             let chunk = body.seal_chunk(&buf[..n])?;
             let writer = &mut server_write;
@@ -53,13 +70,21 @@ pub(super) async fn run(
                 writer.write_all(bytes).await?;
                 if flush {
                     writer.flush().await?;
-                    if let Some(fence) = fence {
-                        fence.advance(relayed);
-                    }
                 }
                 Ok::<_, std::io::Error>(())
             })
             .await?;
+            if left == 0
+                && let Some(fence) = fence
+            {
+                server_write.flush().await?;
+                let remaining = u16::MAX - body.next.unwrap_or(u16::MAX);
+                fence
+                    .budget
+                    .remaining
+                    .store(usize::from(remaining) * CHUNK_MAX_LEN, Ordering::Release);
+                fence.advance(relayed);
+            }
         }
         let term = body.seal_chunk(&[])?;
         let mut remaining = term.as_slice();
@@ -112,7 +137,7 @@ pub(super) async fn run(
                 )
                 .into());
             }
-            let chunk = body.read_chunk(&mut server_read, chunk_len).await?;
+            let chunk = body.open_chunk(&mut server_read, chunk_len).await?;
             let mut remaining = chunk.as_slice();
             while tail.is_empty() && !remaining.is_empty() {
                 let write = std::future::poll_fn(|cx| {
@@ -123,8 +148,6 @@ pub(super) async fn run(
                 })
                 .await;
                 let Some(write) = write else {
-                    // Only the current record and the closed WS duplex can remain.
-                    tail.reserve_exact(remaining.len() + 65536);
                     break;
                 };
                 let written = write?;
@@ -133,7 +156,16 @@ pub(super) async fn run(
                 }
                 remaining = &remaining[written..];
             }
-            tail.extend_from_slice(remaining);
+            if !remaining.is_empty() {
+                append_tail(tail, remaining)?;
+            }
+            if body.next.is_none()
+                && let Some(fence) = fence
+            {
+                // Deliver the last authenticated chunk before refusing new sends.
+                fence.budget.remaining.store(0, Ordering::Release);
+                return Err(crate::proxy::source_drained().into());
+            }
         };
         if !omitted.load(Ordering::Relaxed) {
             client_write.shutdown().await?;
@@ -181,5 +213,19 @@ pub(super) async fn run(
                 })?;
         }
     }
+    Ok(())
+}
+
+// After a proved WS close, at most one plaintext record plus the closed duplex remains.
+pub(super) fn append_tail(tail: &mut Vec<u8>, bytes: &[u8]) -> anyhow::Result<()> {
+    const LIMIT: usize = 65536 + CHUNK_MAX_LEN;
+    anyhow::ensure!(
+        bytes.len() <= LIMIT.saturating_sub(tail.len()),
+        "VMess response tail exceeds closed WebSocket"
+    );
+    if tail.is_empty() {
+        tail.reserve_exact(LIMIT);
+    }
+    tail.extend_from_slice(bytes);
     Ok(())
 }

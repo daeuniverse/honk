@@ -1,8 +1,6 @@
 //! Shared configuration activation; native HTTP only projects its typed completion.
 
-#[cfg(feature = "native-api")]
 mod accepted;
-#[cfg(feature = "native-api")]
 pub(crate) use accepted::*;
 
 use honk_config::{Config, diagnostic::DetailedDiagnostic};
@@ -15,17 +13,13 @@ use crate::subscription::SubscriptionSupervisorHandle;
 pub(crate) struct ActivationRequest {
     pub(crate) candidate: Config,
     pub(crate) diagnostics: Vec<DetailedDiagnostic>,
-    #[cfg(feature = "native-api")]
     pub(crate) sources: Option<SourceUpdate>,
-    #[cfg(feature = "native-api")]
     pub(crate) expected_group_revision: Option<String>,
-    #[cfg(feature = "native-api")]
     pub(crate) deferred_provider: Option<uuid::Uuid>,
 }
 
 pub(crate) struct PendingActivation {
     reply: oneshot::Receiver<ReloadReply>,
-    #[cfg(feature = "native-api")]
     deferred_provider: Option<uuid::Uuid>,
 }
 
@@ -70,16 +64,13 @@ impl Activation {
                 config: Box::new(request.candidate),
                 diagnostics: request.diagnostics,
                 result,
-                #[cfg(feature = "native-api")]
                 sources: request.sources.map(std::sync::Arc::new),
-                #[cfg(feature = "native-api")]
                 expected_group_revision: request.expected_group_revision,
             })
             .await
             .map_err(|_| ActivationFailure::EngineUnavailable)?;
         Ok(PendingActivation {
             reply,
-            #[cfg(feature = "native-api")]
             deferred_provider: request.deferred_provider,
         })
     }
@@ -90,7 +81,6 @@ impl Activation {
             .await
             .map_err(|_| ActivationFailure::Unconfirmed)?;
         if reply.outcome.accepted() {
-            #[cfg(feature = "native-api")]
             let reconciliation = match pending.deferred_provider {
                 Some(provider) => {
                     self.subscriptions
@@ -99,8 +89,6 @@ impl Activation {
                 }
                 None => self.subscriptions.reconcile(reply.authorized).await,
             };
-            #[cfg(not(feature = "native-api"))]
-            let reconciliation = self.subscriptions.reconcile(reply.authorized).await;
             if reconciliation.is_err() {
                 let _ = self.commands.send(ControlCommand::Shutdown).await;
                 return Err(ActivationFailure::Reconciliation(

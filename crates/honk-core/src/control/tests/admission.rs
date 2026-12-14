@@ -20,7 +20,7 @@ async fn assert_public_merge_rejected(
     cp.merge_subscription_nodes(subscription_id, nodes, Vec::new())
         .await;
     assert_eq!(
-        cp.config_handle().read().await.as_ref(),
+        cp.published().load().config.as_ref(),
         &before,
         "{case} must preserve the active assembled configuration"
     );
@@ -74,7 +74,7 @@ async fn c20_public_merge_rejects_stale_id_before_noop_and_preserves_membership(
     cp.merge_subscription_nodes(subscription_id, vec![canonical.clone()], Vec::new())
         .await;
     assert_eq!(
-        cp.config_handle().read().await.as_ref(),
+        cp.published().load().config.as_ref(),
         &before,
         "canonical refresh remains a no-op"
     );
@@ -85,7 +85,7 @@ async fn c20_public_merge_rejects_stale_id_before_noop_and_preserves_membership(
         .await;
 
     assert_eq!(
-        cp.config_handle().read().await.as_ref(),
+        cp.published().load().config.as_ref(),
         &before,
         "stale endpoint IDs must be rejected before replacing nodes or memberships"
     );
@@ -105,7 +105,7 @@ async fn c20_public_merge_rejects_two_ids_for_one_endpoint() {
         .await;
 
     assert_eq!(
-        cp.config_handle().read().await.as_ref(),
+        cp.published().load().config.as_ref(),
         &before,
         "one endpoint cannot be admitted under two supplied IDs"
     );
@@ -169,8 +169,7 @@ async fn c20_public_merge_rebuilds_filters_and_prunes_removed_direct_ids() {
     cp.merge_subscription_nodes(subscription_id, vec![replacement.clone()], Vec::new())
         .await;
 
-    let config_handle = cp.config_handle();
-    let after = config_handle.read().await;
+    let after = cp.published().load().config.clone();
     assert!(!after.nodes.iter().any(|node| node.id == old.id));
     assert!(after.nodes.iter().any(|node| node.id == replacement.id));
     assert!(after.groups[1].nodes.contains(&keeper.id));
@@ -190,7 +189,7 @@ async fn c20_public_merge_sets_missing_provider_provenance() {
         .await;
 
     assert_eq!(
-        cp.config_handle().read().await.as_ref(),
+        cp.published().load().config.as_ref(),
         &before,
         "missing provenance is filled from the requested provider before equality"
     );
@@ -224,7 +223,7 @@ async fn c20_authorized_refresh_rejects_conflicting_provider_before_noop() {
         .is_err()
     );
     assert_eq!(
-        cp.config_handle().read().await.as_ref(),
+        cp.published().load().config.as_ref(),
         &before,
         "an authorized refresh from another provider must preserve the active generation"
     );
@@ -266,8 +265,7 @@ async fn c20_authorized_refresh_admits_reserved_provider_name() {
         .unwrap()
         .accepted()
     );
-    let handle = cp.config_handle();
-    let after = handle.read().await;
+    let after = cp.published().load().config.clone();
     let provider = after
         .nodes
         .iter()
@@ -287,7 +285,7 @@ async fn c20_public_reload_rejects_stale_config_before_side_effects() {
     stale.nodes[0].address = "192.0.2.21".into();
     assert!(!cp.reload_runtime_config(stale, Default::default()).await);
     assert_eq!(
-        cp.config_handle().read().await.as_ref(),
+        cp.published().load().config.as_ref(),
         &config,
         "a public reload rejection preserves the old Config"
     );
@@ -308,12 +306,11 @@ async fn c20_startup_post_prepare_rejects_stale_node_identity() {
         &config.subscriptions,
     );
 
-    let result = ControlPlane::new(
+    let result = ControlPlane::new_with_dns(
         config,
         Box::new(MockEbpfBackend::new()),
         Router::new(&[], "direct").expect("test router"),
         Arc::new(ProxyRegistry::default_resolver().expect("test proxy registry")),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).expect("test DNS resolver"),
         test_dns_forwarder(),
     );
     assert!(
@@ -364,8 +361,7 @@ async fn c20_startup_post_prepare_admits_reserved_provider_name() {
         .expect("startup subscription preparation");
     server.await.unwrap();
     let cp = control_plane(config);
-    let handle = cp.config_handle();
-    let after = handle.read().await;
+    let after = cp.published().load().config.clone();
     let provider = after
         .nodes
         .iter()

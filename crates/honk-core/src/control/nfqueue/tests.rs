@@ -8,6 +8,7 @@ mod retirement;
 
 fn identity(token: u32, generation: u64) -> PendingUdpIdentity {
     PendingUdpIdentity::new(
+        honk_datapath::ScopeId::HOST,
         FlowKey::new(
             "192.0.2.10:40000".parse().unwrap(),
             "198.51.100.20:443".parse().unwrap(),
@@ -164,7 +165,7 @@ fn held_guards_preserve_fifo_without_retaining_payloads() {
 
 struct DecisionFixture {
     pending: Arc<PendingUdpVerdicts>,
-    backend: Arc<RwLock<Box<dyn EbpfBackend>>>,
+    backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
     lease: UdpInitLease,
     identity: PendingUdpIdentity,
     sink: Arc<Mutex<Vec<TestVerdict>>>,
@@ -192,7 +193,16 @@ fn pending_fixture_with(
             ..ConnState::default()
         },
     );
-    let backend: Arc<RwLock<Box<dyn EbpfBackend>>> = Arc::new(RwLock::new(Box::new(mock)));
+    staged_decision_fixture(token, mock)
+}
+
+fn staged_decision_fixture(
+    token: u32,
+    mock: crate::ebpf::mock::MockEbpfBackend,
+) -> DecisionFixture {
+    let key = identity(token, 0).key;
+    let backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> =
+        Arc::new(RwLock::new(Box::new(mock)));
     let endpoints = Arc::new(UdpEndpointPool::new());
     let stats = Arc::new(StatsManager::new());
     let (pending, fatal) = PendingUdpVerdicts::new(
@@ -202,6 +212,7 @@ fn pending_fixture_with(
     );
     pending.open_admission();
     let lease = match endpoints.reserve_owned_or_enqueue(
+        honk_datapath::ScopeId::HOST,
         key.client,
         key.destination,
         bytes::Bytes::from_static(b"first"),
@@ -236,6 +247,22 @@ fn pending_fixture_with(
         stats,
         fatal,
     }
+}
+
+#[tokio::test]
+async fn foreign_scope_cannot_cancel_a_host_pending_decision() {
+    let fixture = pending_fixture(51);
+    let mut foreign = fixture.identity;
+    foreign.scope = honk_datapath::ScopeId::allocate().unwrap();
+    assert!(matches!(
+        fixture.pending.cancel(foreign).await,
+        Err(PendingUdpDecisionError::StaleIdentity)
+    ));
+    assert!(fixture.lease.still_initializing());
+    assert!(fixture.sink.lock().is_empty());
+    fixture.pending.cancel(fixture.identity).await.unwrap();
+    assert!(!fixture.lease.still_initializing());
+    assert_eq!(*fixture.sink.lock(), vec![TestVerdict::Drop { id: 1 }]);
 }
 
 #[test]
@@ -343,7 +370,8 @@ async fn correlator_flow_slots_fail_closed_at_the_hard_cap() {
             ..ConnState::default()
         },
     );
-    let backend: Arc<RwLock<Box<dyn EbpfBackend>>> = Arc::new(RwLock::new(Box::new(mock)));
+    let backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> =
+        Arc::new(RwLock::new(Box::new(mock)));
     let stats = Arc::new(StatsManager::new());
     let (pending, _fatal) = PendingUdpVerdicts::new(
         backend,
@@ -400,7 +428,8 @@ async fn armed_direct_backend_wait_is_bounded_by_hold_deadline() {
         mut fatal,
         ..
     } = pending_fixture(26);
-    let initial_reader = backend.read().await;
+    let initial_reader =
+        tokio::sync::RwLockReadGuard::map(backend.read().await, |backend| backend.tc().unwrap());
     let activation_pending = Arc::clone(&pending);
     let activation = tokio::spawn(async move {
         activation_pending
@@ -472,7 +501,8 @@ async fn wait_empty_includes_cleanup_blocked_on_backend() {
         &identity.tuples(),
         retained(27, UdpDecisionState::Pending, 0),
     );
-    let backend: Arc<RwLock<Box<dyn EbpfBackend>>> = Arc::new(RwLock::new(Box::new(mock)));
+    let backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> =
+        Arc::new(RwLock::new(Box::new(mock)));
     let (pending, _fatal) = PendingUdpVerdicts::new(
         Arc::clone(&backend),
         Arc::new(UdpEndpointPool::new()),
@@ -506,6 +536,8 @@ async fn wait_empty_includes_cleanup_blocked_on_backend() {
         backend
             .read()
             .await
+            .tc()
+            .unwrap()
             .conn_state_lookup(&identity.tuples())
             .unwrap()
             .is_none()
@@ -575,6 +607,8 @@ async fn direct_arms_accepts_fifo_then_activates_without_copying_payload() {
         .backend
         .read()
         .await
+        .tc()
+        .unwrap()
         .conn_state_lookup(&fixture.identity.tuples())
         .unwrap()
         .unwrap();
@@ -609,6 +643,8 @@ async fn proxy_commits_before_dropping_original_and_retains_copied_payload() {
         .backend
         .read()
         .await
+        .tc()
+        .unwrap()
         .conn_state_lookup(&fixture.identity.tuples())
         .unwrap()
         .unwrap();
@@ -641,6 +677,8 @@ async fn block_commits_then_drops_original_and_retires_initializer() {
         .backend
         .read()
         .await
+        .tc()
+        .unwrap()
         .conn_state_lookup(&fixture.identity.tuples())
         .unwrap()
         .unwrap();
@@ -690,7 +728,8 @@ async fn backend_write_lock_cannot_extend_packet_hold_deadline() {
             ..ConnState::default()
         },
     );
-    let backend: Arc<RwLock<Box<dyn EbpfBackend>>> = Arc::new(RwLock::new(Box::new(mock)));
+    let backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> =
+        Arc::new(RwLock::new(Box::new(mock)));
     let stats = Arc::new(StatsManager::new());
     let (pending, _fatal) = PendingUdpVerdicts::new(
         Arc::clone(&backend),
@@ -800,7 +839,8 @@ async fn rejected_dns_carrier_never_aborts_an_ordinary_token_incarnation() {
             },
         );
     }
-    let backend: Arc<RwLock<Box<dyn EbpfBackend>>> = Arc::new(RwLock::new(Box::new(mock)));
+    let backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> =
+        Arc::new(RwLock::new(Box::new(mock)));
     let (pending, mut fatal) = PendingUdpVerdicts::new(
         Arc::clone(&backend),
         Arc::new(UdpEndpointPool::new()),
@@ -819,7 +859,8 @@ async fn rejected_dns_carrier_never_aborts_an_ordinary_token_incarnation() {
         );
     }
     pending.drain_scheduled_cleanups().await;
-    let backend = backend.read().await;
+    let backend =
+        tokio::sync::RwLockReadGuard::map(backend.read().await, |backend| backend.tc().unwrap());
     assert_eq!(
         backend
             .conn_state_lookup(&dns.tuples())
@@ -877,4 +918,95 @@ fn fixed_deadlines_match_the_held_packet_contract() {
     assert_eq!(TERMINAL_GRACE, Duration::from_millis(500));
     assert_eq!(WATCHDOG_INTERVAL, Duration::from_millis(100));
     assert_eq!(HARD_HOLD_TIMEOUT, Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn verification_udp_debug_staged_reports_only_committed_verdicts() -> anyhow::Result<()> {
+    use crate::control::tests::support::{UdpDecisionLog, bytes_of, control_plane};
+    for (outbound, fail) in [
+        (OutboundIndex::Block, false),
+        (OutboundIndex::Direct, false),
+        (OutboundIndex::Block, true),
+    ] {
+        let token = 91;
+        let key = identity(token, 0).tuples();
+        let mut mock = crate::ebpf::mock::MockEbpfBackend::new();
+        mock.seed_staged_udp_flow(
+            &key,
+            retained(
+                token,
+                UdpDecisionState::Pending,
+                ROUTING_META_FLAG_PUBLISHED,
+            ),
+        );
+        {
+            let key: &[u8; 40] = bytes_of(&key).try_into().unwrap();
+            let mut map = mock.routing_handoffs.lock();
+            let entry = map.get_mut(key).unwrap();
+            entry.result.outbound = outbound as u8;
+            entry.result.dscp = 42;
+        }
+        mock.commit_barrier_fault = fail;
+        let DecisionFixture {
+            pending,
+            backend,
+            lease,
+            sink,
+            stats,
+            mut fatal,
+            ..
+        } = staged_decision_fixture(token, mock);
+        let mut config = honk_config::Config::default();
+        config.global.dial_mode = "ip".into();
+        let mut handle = control_plane(config).spawn_handle();
+        handle.tc_kernel = Some(crate::control::tc_kernel::TcKernelController::for_test(
+            backend.clone(),
+        ));
+        handle.ebpf = backend;
+        handle.udp_pool = pending.endpoints.clone();
+        handle.stats = stats;
+        handle.pending_udp_verdicts = Some(pending);
+        let (log, _guard) = UdpDecisionLog::capture();
+        let result = handle.serve_udp_connection(lease).await;
+        if fail {
+            // Dropping the uncommitted lease can wake cancellation before the error reply.
+            let fault = fatal.try_recv()?;
+            assert_eq!(fault.operation, "commit batch");
+            assert_eq!(fault.detail, "injected UDP commit barrier failure");
+            let nfqueue = handle.stats.udp_snapshot().nfqueue;
+            assert_eq!((nfqueue.cancel, nfqueue.block), (1, 0));
+        } else {
+            result?;
+        }
+        assert!(matches!(
+            fatal.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let block = log.matching("UDP blocked:");
+        let pass = log.matching("UDP offloaded to eBPF:");
+        assert_eq!(
+            block.len(),
+            usize::from(!fail && matches!(outbound, OutboundIndex::Block))
+        );
+        assert_eq!(
+            pass.len(),
+            usize::from(!fail && matches!(outbound, OutboundIndex::Direct))
+        );
+        for row in block.iter().chain(&pass) {
+            assert_eq!(row["dscp"], "Some(42)");
+            assert_eq!(row["domain_verification"], "not_required");
+        }
+        assert!(log.matching("UDP connection:").is_empty());
+        let verdict = if matches!(outbound, OutboundIndex::Direct) {
+            TestVerdict::Accept {
+                id: 1,
+                mark: CLASSIFIED_MARK,
+            }
+        } else {
+            TestVerdict::Drop { id: 1 }
+        };
+        assert_eq!(*sink.lock(), [verdict]);
+        assert!(handle.udp_pool.shutdown().await.joined);
+    }
+    Ok(())
 }

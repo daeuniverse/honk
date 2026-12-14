@@ -51,11 +51,12 @@ pub(crate) async fn write_request<W: tokio::io::AsyncWrite + Unpin + ?Sized>(
     request: &[u8],
 ) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let write = async {
-        stream.write_all(request).await?;
-        stream.flush().await
-    };
-    crate::runtime::flow_observation::request_write(std::pin::pin!(write)).await
+    stream.write_all(request).await?;
+    stream.flush().await?;
+    crate::runtime::flow_observation::milestone(
+        crate::runtime::flow_observation::Milestone::TargetRequestSent,
+    );
+    Ok(())
 }
 
 /// Connect if needed, then apply TLS and `node.transport` wrapping.
@@ -127,11 +128,7 @@ pub(crate) async fn wrap_after_tls(
 ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
     match node.transport().unwrap().transport.as_str() {
         "" | "tcp" => Ok(stream), // raw TCP/TLS
-        #[cfg(feature = "rprx")]
-        "ws" if node.protocol() == honk_config::types::NodeProtocol::VMess => {
-            wrap_ws(node, ws_close_wire::WsCloseWire::new(stream), false).await
-        }
-        "ws" => wrap_ws(node, stream, false).await,
+        "ws" => relay_upload::wrap_node_ws(node, stream).await,
         "grpc" => wrap_grpc(node, stream).await,
         // Unknown transport must not silently degrade to raw TCP — a
         // mistyped transport means a different protocol than intended.
@@ -151,10 +148,9 @@ pub(crate) async fn maybe_tls_wrap(
     tcp: Option<TcpStream>,
     connect_timeout: std::time::Duration,
 ) -> anyhow::Result<Box<dyn AsyncReadWrite>> {
-    match maybe_tls_wrap_concrete(node, tcp, connect_timeout).await? {
-        MaybeTls::Tls(stream) => Ok(Box::new(crate::tls::BatchRead::new(stream))),
-        MaybeTls::Plain(stream) => Ok(stream),
-    }
+    Ok(maybe_tls_wrap_concrete(node, tcp, connect_timeout)
+        .await?
+        .boxed())
 }
 
 /// [`maybe_tls_wrap`] without erasing the concrete stream type: the XTLS
@@ -163,6 +159,14 @@ pub(crate) async fn maybe_tls_wrap(
 pub(crate) enum MaybeTls {
     Tls(crate::tls::TlsStream<ObservedTcp>),
     Plain(Box<ObservedTcp>),
+}
+impl MaybeTls {
+    fn boxed(self) -> Box<dyn AsyncReadWrite> {
+        match self {
+            Self::Tls(stream) => Box::new(crate::tls::BatchRead::new(stream)),
+            Self::Plain(stream) => stream,
+        }
+    }
 }
 
 /// Run the protocol validator when the node sets a TLS ALPN or WebSocket
@@ -187,24 +191,19 @@ pub(crate) async fn maybe_tls_wrap_concrete(
     validate_stream_options(node)?;
     let cold = tcp.is_none();
     let initial_tcp = async {
-        match tcp {
-            Some(tcp) => {
-                if let Some(observer) = crate::runtime::flow_observation::current() {
-                    observer.publish(
-                        crate::runtime::flow_observation::FlowEvent::TransportAttached {
-                            server_addr: tcp.peer_addr().ok(),
-                            resolution_location:
-                                crate::runtime::flow_observation::ResolutionLocation::Unknown,
-                        },
-                    );
-                }
-                Ok(tcp)
-            }
+        let tcp = match tcp {
+            Some(tcp) => tcp,
             None => {
                 let addr = format!("{}:{}", node.host(), node.port);
-                crate::util::connect_proxy(&addr, connect_timeout).await
+                crate::util::connect_proxy(&addr, connect_timeout).await?
             }
+        };
+        if (!cold || node.is_xhttp())
+            && let Some(observer) = crate::runtime::flow_observation::current()
+        {
+            observer.attached(tcp.peer_addr().ok());
         }
+        Ok::<_, std::io::Error>(tcp)
     };
     if let Some(reality) = crate::reality::parse_reality_config(node)? {
         let deadline = tokio::time::Instant::now() + connect_timeout * 3;
@@ -334,12 +333,11 @@ pub(crate) async fn wrap_tunnel(
     wrap_after_tls(node, stream).await
 }
 
-fn bracket_ipv6_host(host: &str, canonical: bool) -> Cow<'_, str> {
-    match host.parse::<std::net::Ipv6Addr>() {
-        // gRPC has always formatted the parsed address; WS and XHTTP keep its spelling.
-        Ok(ip) if canonical => format!("[{ip}]").into(),
-        Ok(_) => format!("[{host}]").into(),
-        Err(_) => host.into(),
+fn bracket_ipv6_host(host: &str) -> Cow<'_, str> {
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]").into()
+    } else {
+        host.into()
     }
 }
 
@@ -374,55 +372,16 @@ trait WsCarrier:
     fn shutdown_result(_end: Self::End) -> io::Result<()> {
         Ok(())
     }
-    #[cfg(feature = "rprx")]
-    fn forwarded(_end: Self::End) -> Option<u64> {
+    fn omission(_end: Self::End, _pipe: &relay_upload::Writer) -> Option<io::Error> {
         None
+    }
+    fn restore_reset(error: io::Error) -> io::Error {
+        error
     }
 }
 
 impl<S: AsyncReadWrite + ?Sized + 'static> WsCarrier for Box<S> {
     type End = ();
-}
-
-#[cfg(feature = "rprx")]
-type FlatVmessWire = ws_close_wire::WsCloseWire<Box<dyn AsyncReadWrite>>;
-
-#[cfg(feature = "rprx")]
-#[derive(Debug, Default, Copy, Clone)]
-struct FlatWsEnd {
-    forwarded: Option<u64>,
-    rejected_terminator: bool,
-}
-
-#[cfg(feature = "rprx")]
-impl WsCarrier for FlatVmessWire {
-    type End = FlatWsEnd;
-    const TRACK_PEER_END: bool = true;
-
-    fn finish_upgrade(&mut self) {
-        ws_close_wire::WsCloseWire::finish_upgrade(self);
-    }
-
-    fn completion(&self, clean: bool, forwarded: u64, rejected_terminator: bool) -> FlatWsEnd {
-        FlatWsEnd {
-            forwarded: (clean && self.eligible_close()).then_some(forwarded),
-            rejected_terminator,
-        }
-    }
-
-    fn shutdown_result(end: FlatWsEnd) -> io::Result<()> {
-        if end.rejected_terminator {
-            use tokio_tungstenite::tungstenite::error::ProtocolError;
-            return Err(io::Error::other(WsError::Protocol(
-                ProtocolError::SendAfterClosing,
-            )));
-        }
-        Ok(())
-    }
-
-    fn forwarded(end: FlatWsEnd) -> Option<u64> {
-        end.forwarded
-    }
 }
 
 /// Upgrade an already-connected (optionally TLS-wrapped) stream to
@@ -438,17 +397,11 @@ async fn wrap_ws<S: WsCarrier>(
     let transport = node.transport().unwrap();
     let ws_path = transport.ws_path.as_deref().unwrap_or("/");
     let slash = if ws_path.starts_with('/') { "" } else { "/" };
-    let host = bracket_ipv6_host(node.host(), false);
+    let host = bracket_ipv6_host(node.host());
 
-    // Build the request from the URI so tungstenite generates the full
-    // handshake header set (Sec-WebSocket-Key, Upgrade, ...); a bare
-    // `http::Request` passed to `client_async` is sent as-is and real
-    // servers reject the missing key.
-    let uri = format!(
-        "ws://{host}:{}{slash}{}",
-        node.port,
-        encode_uri_path(ws_path)
-    );
+    // IntoClientRequest supplies the required tungstenite handshake headers.
+    let path = encode_uri_path(ws_path);
+    let uri = format!("ws://{host}:{}{slash}{path}", node.port);
     let mut request = uri
         .into_client_request()
         .map_err(|e| anyhow::anyhow!("WebSocket request build failed: {}", e))?;
@@ -456,7 +409,7 @@ async fn wrap_ws<S: WsCarrier>(
         .ws_host
         .as_deref()
         .filter(|name| !name.is_empty())
-        .map_or(host, |name| bracket_ipv6_host(name, false));
+        .map_or(host, bracket_ipv6_host);
     request.headers_mut().insert(
         tokio_tungstenite::tungstenite::http::header::HOST,
         ws_host
@@ -577,44 +530,11 @@ impl WsRelayFailure {
     }
 }
 
-#[cfg(feature = "rprx")]
-#[derive(Debug)]
-pub(super) struct WsPeerEnd(std::sync::Weak<relay_upload::MarkerSlot>);
-
-#[cfg(feature = "rprx")]
-#[derive(Debug, thiserror::Error)]
-#[error("WebSocket peer closed with {unforwarded} accepted bytes unsent")]
-struct WsOmission {
-    owner: WsPeerEnd,
-    unforwarded: u64,
-}
-
-#[cfg(feature = "rprx")]
-impl WsPeerEnd {
-    pub(super) fn for_stream(stream: &dyn AsyncReadWrite) -> Option<Self> {
-        let ws = stream
-            .as_any()
-            .downcast_ref::<ObservedWs<FlatVmessWire>>()?;
-        Some(Self(ws.pipe.owner()))
-    }
-
-    pub(super) fn omitted(&self, error: &io::Error, accepted_terminator_bytes: usize) -> bool {
-        // Only this immediate socket can issue the error. Walking the source
-        // chain could use a buffered descendant's completion as our own.
-        error
-            .get_ref()
-            .and_then(|cause| cause.downcast_ref::<WsOmission>())
-            .is_some_and(|end| {
-                self.0.ptr_eq(&end.owner.0)
-                    && usize::try_from(end.unforwarded) == Ok(accepted_terminator_bytes)
-            })
-    }
-}
-
 #[derive(Debug)]
 struct ObservedWs<S: WsCarrier> {
     _relay: RelayTask,
     inner: tokio::io::DuplexStream,
+
     pipe: relay_upload::Writer,
     failure: Option<WsRelayResult>,
     finished: UploadEnd<S::End>,
@@ -626,7 +546,7 @@ impl<S: WsCarrier> ObservedWs<S> {
         retain_carrier_failure: bool,
     ) -> anyhow::Result<Self> {
         let (inner, server) = tokio::io::duplex(65536);
-        // A later observed hop may write its request over this stream.
+
         let (pipe, reader) = relay_upload::pipe();
         let failure = retain_carrier_failure.then(Arc::default);
         let relay = ws_bridge_relay(ws, server, reader, failure.clone());
@@ -636,6 +556,7 @@ impl<S: WsCarrier> ObservedWs<S> {
         })?;
         Ok(Self {
             inner,
+
             pipe,
             failure,
             _relay: task,
@@ -653,18 +574,11 @@ impl<S: WsCarrier> ObservedWs<S> {
         error: io::Error,
     ) -> Poll<io::Result<T>> {
         let end = std::task::ready!(self.finished.poll(cx))?;
-        #[cfg(feature = "rprx")]
         if S::TRACK_PEER_END
             && relay_upload::is_terminator()
-            && let Some(unforwarded) = S::forwarded(end).and_then(|n| self.pipe.unforwarded(n))
+            && let Some(omission) = S::omission(end, &self.pipe)
         {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                WsOmission {
-                    owner: WsPeerEnd(self.pipe.owner()),
-                    unforwarded,
-                },
-            )));
+            return Poll::Ready(Err(omission));
         }
         S::shutdown_result(end)?;
         Poll::Ready(Err(error))
@@ -678,12 +592,15 @@ impl<S: WsCarrier> ObservedWs<S> {
             &mut Context<'_>,
         ) -> Poll<io::Result<usize>>,
     ) -> Poll<io::Result<usize>> {
-        let inner = &mut self.inner;
-        match self.pipe.poll_write(cx, |cx| write(Pin::new(inner), cx)) {
+        let result = self
+            .pipe
+            .poll_write(cx, |cx| write(Pin::new(&mut self.inner), cx));
+        match result {
             Poll::Ready(Err(error)) => {
                 if let Some(failure) = self.relay_failure() {
                     return Poll::Ready(Err(failure.io_error()));
                 }
+
                 if S::TRACK_PEER_END && relay_upload::is_terminator() {
                     return self.poll_upload_error(cx, error);
                 }
@@ -752,6 +669,7 @@ impl<S: WsCarrier> tokio::io::AsyncWrite for ObservedWs<S> {
         if let Some(failure) = self.relay_failure() {
             return Poll::Ready(Err(failure.io_error()));
         }
+
         if let Err(error) = std::task::ready!(self.pipe.poll_flush(cx)) {
             return self.poll_upload_error(cx, error);
         }
@@ -825,6 +743,7 @@ async fn ws_bridge_relay<S: WsCarrier>(
 
     let mut relayed = 0u64;
     let mut certain = true;
+
     let mut rejected_terminator = false;
     let result = async {
         let mut download = std::pin::pin!(download);
@@ -843,23 +762,26 @@ async fn ws_bridge_relay<S: WsCarrier>(
             }
             let through = relayed + n as u64;
             let send = async {
-                // Start the frame before a Pong or Close can flush its remainder
-                // from a read poll. Both halves then drive the same request.
+                // A Pong or Close can flush an already-started binary frame from a read poll.
                 tokio::select! {
                     biased;
                     result = ws_sink.send(Message::Binary(buf[..n].to_vec().into())) => {
-                        // This direct codec error precedes queuing the Binary. An I/O
-                        // error with the same nested source never establishes that.
-                        rejected_terminator = S::TRACK_PEER_END
-                            && matches!(result, Err(WsError::Protocol(ProtocolError::SendAfterClosing)))
-                            && normal_close.load(Ordering::Relaxed)
-                            && relay_upload::is_terminator();
+
+                        {
+                            // Only a direct prequeue rejection proves which bytes were omitted.
+                            rejected_terminator = S::TRACK_PEER_END
+                                && matches!(result, Err(WsError::Protocol(ProtocolError::SendAfterClosing)))
+                                && normal_close.load(Ordering::Relaxed)
+                                && relay_upload::is_terminator();
+                        }
                         result
                     },
                     result = download.as_mut() => result,
                 }
             };
-            if let Err(error) = pipe.forward(through, |_| send).await {
+
+            let send = pipe.forward(through, |_| send);
+            if let Err(error) = send.await {
                 // The reader can flush part of an interrupted send. Only a
                 // direct prequeue rejection leaves its wire extent known.
                 certain = rejected_terminator;
@@ -901,12 +823,7 @@ async fn ws_bridge_relay<S: WsCarrier>(
         Err(WsError::Io(error)) => error,
         Err(error) => return Err(io::Error::other(error)),
     };
-    #[cfg(feature = "rprx")]
-    let error = if S::TRACK_PEER_END {
-        ws_close_wire::restore_reset(error)
-    } else {
-        error
-    };
+    let error = S::restore_reset(error);
     if let Some(failure) = failure {
         let error = if super::error::io_node_failure(&error) || super::io_target_failure(&error) {
             // We own the error and can keep provenance outside a shared cause too.
@@ -929,11 +846,13 @@ async fn ws_bridge_relay<S: WsCarrier>(
 
 mod grpc;
 mod h2_io;
+#[cfg(feature = "rprx")]
+pub(super) mod relay_upload;
+#[cfg(not(feature = "rprx"))]
+#[path = "transport/relay_upload/off.rs"]
 pub(super) mod relay_upload;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tunnel_tests;
-#[cfg(feature = "rprx")]
-mod ws_close_wire;
 pub(crate) mod xhttp;

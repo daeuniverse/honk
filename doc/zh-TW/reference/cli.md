@@ -167,6 +167,8 @@ honk-core config export --out PATH [--without-secrets]
 
 建置時需要包含 `native-api`。把設定資料庫目前的修訂版本寫成一份 `.dae` 檔案；沒給 `--without-secrets` 時，把 listener secret 補回去。
 
+匯出讀取已驗證摘要的原始檔，不要求這些檔案通過目前的設定驗證。若升級後 `--store db` 無法啟動，請先[匯出並手動遷移](../../migration/zh/datapath-v2.md)，再匯入或以檔案模式啟動。`InvalidConfig` 不代表資料庫毀損。
+
 不論常駐程式是否正在執行，都會透過一個以讀寫方式開啟的 query-only 連線讀取資料庫。關閉這個連線不會執行檢查點，也不會刪除 `honk.db-wal`；除了 SQLite 可能建立的 `-shm` 索引，唯一可能的寫入是回滾崩潰遺留的日誌。
 
 檔案寫完後才會發布。以 0600 權限新建 `PATH`，已存在的檔案會被拒絕。
@@ -205,8 +207,9 @@ honk-core delay <node> [-u|--url HOST:PORT]
 | `NO_COLOR` | 省略，未設定 | `honk-core` 主控台：非空值關閉 ANSI 顏色。否則只在 stdout 是終端機時啟用顏色。 |
 | `HONK_UI_DOWNLOAD_URL` | 省略，未設定 | 優先順序最高的 dashboard ZIP URL，覆寫 `assets.ui.url`。見 [`HONK_UI_DOWNLOAD_URL`](#honk_ui_download_url)。 |
 | `HONK_POOL_DISABLE` | 省略，未設定 | 繞過 Ready 流和裸 TCP 兩類池。見 [`HONK_POOL_DISABLE`](#honk_pool_disable)。 |
+| `HONK_UDP_IO_BACKEND` | `auto` | 私有 Direct UDP：`auto` 在 Linux 原生 XDP 工作執行緒上嘗試 `io_uring`，否則使用 epoll。`epoll` 略過環形佇列的建立。明確選擇 `io_uring` 但啟動時無法使用，會記錄警告並改用 epoll；不移轉處理中的請求。TUN 一律使用 epoll。 |
 | `HONK_QUIC_GSO` | 省略，未設定 | 強制開啟或關閉 QUIC 出站的 UDP GSO。見 [`HONK_QUIC_GSO`](#honk_quic_gso)。 |
-| `HONK_QUIC_BBR` | 省略，`v3` | 選擇 `congestion_control: bbr` 背後的 BBR 實作。見 [`HONK_QUIC_BBR`](#honk_quic_bbr)。 |
+| `HONK_QUIC_BBR` | 省略 | 相容舊的 BBR v1 要求，見 [`HONK_QUIC_BBR`](#honk_quic_bbr)。 |
 | `TOKIO_WORKER_THREADS` | 省略，核心數 | `honk-core` 的 Tokio worker 數量。見 [`TOKIO_WORKER_THREADS`](#tokio_worker_threads)。 |
 | `HONK_VMLINUX_BTF` | 省略，`/sys/kernel/btf/vmlinux`，其次 `/usr/lib/debug/boot/vmlinux` | 覆寫行程名路由和原生 UDP 接收追蹤共用的原始核心 BTF。見 [`HONK_VMLINUX_BTF`](#honk_vmlinux_btf)。 |
 | `DAE_LOCATION_ASSET` | 省略，未設定 | `honk-core` 和 `honk-tool` 最先檢查其中 `geoip.dat` 和 `geosite.dat` 的目錄。 |
@@ -235,9 +238,9 @@ HONK_POOL_DISABLE=1 honk-core
 HONK_QUIC_GSO=1 honk-core
 ```
 
-`1` 或不區分大小寫的 `true` 強制開啟 UDP GSO；其他任何值都強制關閉，空值也一樣。該值第一次使用後快取。
+`1` 或不區分大小寫的 `true` 要求在一般 socket 上開啟 GSO，其餘值均關閉。覆寫值在首次使用後快取。Hysteria2 混淆與連接埠跳躍一律停用 GSO。
 
-未覆寫時，GSO 在保守的 1252 位元組 MTU 下保持關閉。明確設定更大的 `mtu` 時，honk 會自動開啟 GSO，並把批次限制在最多 16 個 segment；Linux 上的 Hysteria2 混淆和跳埠 socket 還會額外受 65,507 位元組 UDP 上限限制，不支援時自動回退為單封包傳送。
+未覆寫時，`max_udp_payload_size` 預設為 1252 位元組，GSO 關閉；較大的 `mtu` 啟用最多 16 段的批次傳送。GSO 傳送回報 `EMSGSIZE` 時，驅動程式會為該連線關閉 GSO，改以不分段方式傳送尚未送出的資料包。
 
 ### HONK_QUIC_BBR
 
@@ -245,11 +248,7 @@ HONK_QUIC_GSO=1 honk-core
 HONK_QUIC_BBR=v1 honk-core
 ```
 
-選擇 `bbr` 擁塞控制背後的實作，適用於 TUIC 的 `congestion_control: bbr`、Juicity，以及沒有設定上傳速率的 Hysteria2。
-
-`v3` 是 BBRv3。`v1` 是 quinn 原有的 BBR，不會對封包遺失做出反應；在高頻寬延遲乘積路徑上，quinn-proto 0.11.16 及以上的接收端可能以 `too many gaps in stream buffer` 中止它的上傳。
-
-預設 `v3`；其他值會觸發 warning，並保持預設。
+TUIC 的 `congestion_control: bbr`、Juicity 和未設定上傳速率的 Hysteria2 都使用 quiche 的 `Bbr2Gcongestion`，採用 BBRv3 參數。`v1` 會記錄一次警告並退回同一控制器，不會啟用 BBR v1。
 
 ### TOKIO_WORKER_THREADS
 
@@ -277,7 +276,7 @@ HONK_VMLINUX_BTF=/path/to/vmlinux.btf honk-core
 
 ### UDP NFQUEUE
 
-UDP NFQUEUE 沒有環境變數開關，由 `global.nfqueue_enable` 控制，預設開啟；設為 `false` 即可關閉。見[全域設定參考](./global.md)和 [NFQUEUE 設計](../design/nfqueue.md)。
+UDP NFQUEUE 沒有環境變數開關，由 `global.nfqueue_enable` 控制，在 TC 上預設開啟；設為 `false` 即可關閉。見[全域設定參考](./global.md)和 [NFQUEUE 設計](../design/nfqueue.md)。
 
 ## eBPF 與執行期路徑
 
@@ -292,6 +291,8 @@ UDP NFQUEUE 沒有環境變數開關，由 `global.nfqueue_enable` 控制，預�
 ### eBPF 物件檔
 
 啟用 `ebpf` feature 時，`build.rs` 透過 `include_bytes!` 內嵌物件檔。`--bpf-object` 會在執行期替換這些位元組。
+
+`packet-ebpf` 建置支援 XDP/TUN，須明確設定 XDP 或 TUN （可省略 `global.nfqueue_enable`，明確設為 `true` 則拒絕）。此建置拒絕 `--bpf-object`（`-b`）。`legacy-tc` 與相容入口 `ebpf` 均包含三個物件。
 
 honk 在 probe/loading 之前就拒絕物件宣告的 `ByName` pinning：要用未 pin 的 map 重新建置，把 pin 路徑交給 core 管理。沒有啟用 `ebpf` 的建置使用 mock 後端。
 

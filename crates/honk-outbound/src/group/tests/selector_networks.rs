@@ -1,4 +1,5 @@
 use super::*;
+use crate::alive::HealthSignal::ForceDown;
 
 #[test]
 fn split_selector_drives_routes_peeks_score_finals_and_warmth() {
@@ -64,7 +65,6 @@ fn split_selector_drives_routes_peeks_score_finals_and_warmth() {
             manager.selection_chain_for_network("parent", network),
             ["parent", "child", if expected == a.id { "a" } else { "b" }]
         );
-        #[cfg(feature = "flow-observation")]
         assert_eq!(
             manager
                 .peek_selection("parent", network)
@@ -74,7 +74,7 @@ fn split_selector_drives_routes_peeks_score_finals_and_warmth() {
         );
     }
 
-    alive.report_unavailable_forced(b.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(b.id, ProbeDomain::Tcp, IpVersion::V4));
     for group in ["child", "parent", "score", "final"] {
         assert!(
             manager
@@ -119,7 +119,7 @@ fn udp_choice_cannot_open_tcp_empty_path_or_replace_sole_dead_leaf() {
     selector.default = Some("empty".into());
     let parent = make_subgroup("parent", GroupPolicy::Selector, &["selector"]);
     let alive = Arc::new(AliveDialerSet::new());
-    alive.report_unavailable_forced(leaf.id, ProbeDomain::Tcp, IpVersion::V4);
+    alive.apply_signal(ForceDown(leaf.id, ProbeDomain::Tcp, IpVersion::V4));
     let manager = GroupManager::with_alive_set(
         &[empty, selector, parent],
         std::slice::from_ref(&leaf),
@@ -304,7 +304,6 @@ fn exact_selector_identity_survives_duplicate_tags_and_reload() {
             .map(|node| node.id),
         Some(leaf.id)
     );
-    #[cfg(feature = "flow-observation")]
     {
         assert!(
             matches!(manager.peek_selection("parent", SelectionNetwork::Tcp).unwrap().member, GroupMember::Node(node) if node.id == second.id)
@@ -436,20 +435,19 @@ fn automatic_group_pins_act_as_selector_choices_until_replaced() {
                 let plan = manager.selection_plan_for_target("auto", &context);
                 assert_eq!(plan.entries[0].node.id, expected);
                 let attempt = plan.entries[0].feedback.as_ref().unwrap();
-                let _admitted = attempt.begin().unwrap();
-                assert_eq!(attempt.attributions()[0].node_id, expected);
+                let _admitted = attempt.admit(Instant::now()).unwrap();
+                assert_eq!(attempt.attributions().next().unwrap().node_id, expected);
             }
         }
         assert_eq!(
             manager.selection_chain_for_network("auto", SelectionNetwork::Udp),
             ["auto", "child", "leaf"]
         );
-        #[cfg(feature = "flow-observation")]
         assert!(
             matches!(manager.peek_selection("auto", SelectionNetwork::Tcp).unwrap().member, GroupMember::Node(node) if node.id == b.id)
         );
 
-        alive.report_unavailable_forced(b.id, ProbeDomain::Tcp, IpVersion::V4);
+        alive.apply_signal(ForceDown(b.id, ProbeDomain::Tcp, IpVersion::V4));
         assert!(
             manager.select_node("auto").is_none(),
             "{policy:?}: an unavailable pin must not fall back to a sibling"
@@ -561,7 +559,8 @@ fn pinned_urltest_retry_never_reaches_an_unchosen_sibling() {
         ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
     let retry = || {
         manager
-            .urltest_retry_plan_for_target("auto", &tcp, None)
+            .urltest_retry_dial_plan("auto", &tcp, None)
+            .0
             .entries
             .into_iter()
             .map(|entry| entry.node.id)

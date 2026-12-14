@@ -104,7 +104,7 @@ async fn run_full_cone_socks5_server() -> FullConeSocks5Server {
 }
 
 /// The production dispatch path: runtime-pinned preparation, then commit.
-async fn prepare_shared_test_transport(
+pub(super) async fn prepare_shared_test_transport(
     proxy_addr: SocketAddr,
     target: SocketAddr,
     target_domain: Option<&str>,
@@ -120,6 +120,12 @@ async fn prepare_shared_test_transport(
             target_domain,
             std::time::Duration::from_secs(1),
             true,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
         )
         .await
         .unwrap()

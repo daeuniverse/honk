@@ -1,5 +1,60 @@
 use super::*;
 
+impl AdmissionProfile {
+    pub(crate) fn configure_listener(self, config: &mut Config) {
+        if self.in_process() {
+            let listener = &mut config.experimental.native_api;
+            listener.enabled = false;
+            listener.config_write = false;
+            listener.password_auth = false;
+            listener.ui.clear();
+        }
+    }
+
+    pub(crate) fn validate_datapath(
+        self,
+        config: &Config,
+        source: &SourceRef,
+    ) -> Result<(), DetailedConfigError> {
+        use crate::DatapathProfileError::*;
+        if self == Self::Daemon {
+            crate::validate_packet_build(config, source)?;
+        }
+        crate::DatapathProfile::for_capture(self.in_process())
+            .validate(config, || source.clone())
+            .map_err(|cause| {
+                let message = match cause {
+                    #[cfg(target_os = "linux")]
+                    Xdp(_) | Tun(_) => "datapath policy is unsupported by its execution profile",
+                    #[cfg(not(target_os = "linux"))]
+                    TunRequiresLinux => "TUN requires Linux",
+                    #[cfg(all(feature = "embedded", packet_datapath))]
+                    Embedded(error) => return error,
+                };
+                error(source, "datapath", "invalid-datapath-config", message)
+            })
+    }
+
+    pub(crate) fn admit_operator(
+        self,
+        mut config: Config,
+        source: SourceRef,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) -> Result<Config, DetailedConfigError> {
+        self.configure_listener(&mut config);
+        match self {
+            Self::Daemon => crate::admit_operator_config(config, source, diagnostics),
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            Self::EmbeddedBareTun => crate::admit_operator_with(
+                config,
+                source,
+                diagnostics,
+                crate::tun::admission::validate_embedded_tun_config,
+            ),
+        }
+    }
+}
+
 impl CapturedConfig {
     /// Drops the captured asset bytes that [`Self::with_geo`] replaces, so a
     /// geodata update does not hold the loaded files beside the downloads.
@@ -9,7 +64,7 @@ impl CapturedConfig {
 
     pub(crate) fn with_geo(mut self, geo: GeoSourceSet) -> Result<Self, DetailedConfigError> {
         let requirements = GeoRequirements::for_traffic(&self.config.routing.rules)
-            .union(&DnsRouter::geo_requirements(&self.config.dns));
+            .union(&GeoRequirements::for_dns(&self.config.dns));
         let source = &self.sources[0].source;
         self.dependencies.retain(|dependency| !dependency.asset);
         self.dependencies.extend(
@@ -22,7 +77,10 @@ impl CapturedConfig {
         Ok(self)
     }
 
-    pub(crate) fn validate(self) -> Result<ValidatedConfig, DetailedConfigError> {
+    pub(crate) fn validate_for(
+        self,
+        profile: AdmissionProfile,
+    ) -> Result<ValidatedConfig, DetailedConfigError> {
         let Self {
             config,
             sources,
@@ -34,11 +92,13 @@ impl CapturedConfig {
             dependency_root,
         } = self;
         let source = &sources[0].source;
-        let dns_requirements = DnsRouter::geo_requirements(&config.dns);
+        profile.validate_datapath(&config, source)?;
+        let dns_requirements = GeoRequirements::for_dns(&config.dns);
         let requirements =
             GeoRequirements::for_traffic(&config.routing.rules).union(&dns_requirements);
         geo.validate(&requirements)
             .map_err(|cause| dependency_error(source, "routing", cause))?;
+        let hosts_digest = hosts.fingerprint();
         let hosts = hosts
             .parse()
             .map_err(|cause| dependency_error(source, "dns", cause))?;
@@ -58,18 +118,14 @@ impl CapturedConfig {
                 "routing configuration cannot be compiled",
             )
         })?;
-        DnsRouter::new_with_geo_sources(&config.dns, &geo).map_err(|_| {
-            error(
-                source,
-                "dns",
-                "invalid-dns-config",
-                "DNS routing configuration cannot be compiled",
-            )
-        })?;
-        PolicyId::from_config_with_artifacts(
+        honk_dns::compiler::compile(
             &config.dns,
-            &hosts.fingerprint(),
-            &geo.fingerprint_for(&dns_requirements),
+            &geo.assets(&dns_requirements),
+            &mut Default::default(),
+            hosts,
+            &crate::dns::ecs_probe::known_prefixes(&config.dns),
+            hosts_digest,
+            geo.fingerprint_for(&dns_requirements),
         )
         .map_err(|_| {
             error(
@@ -121,7 +177,10 @@ impl ValidatedConfig {
                 .filter(|(_, subscription)| subscription.enabled)
             {
                 if deferred.iter().any(|owner| {
-                    crate::subscription::same_subscription_source_spec(owner, subscription)
+                    crate::subscription::supervisor::same_subscription_source_spec(
+                        owner,
+                        subscription,
+                    )
                 }) {
                     continue;
                 }
@@ -139,7 +198,7 @@ impl ValidatedConfig {
             }
         }
         let requirements = GeoRequirements::for_traffic(&self.config.routing.rules)
-            .union(&DnsRouter::geo_requirements(&self.config.dns));
+            .union(&GeoRequirements::for_dns(&self.config.dns));
         let mut dependencies = if let Some(geo) = &self.geo_sources {
             geo_dependencies(geo, &requirements)?
         } else {
@@ -157,5 +216,103 @@ impl ValidatedConfig {
         dependencies.extend(capture.files.into_iter().map(|(snapshot, _)| snapshot));
         dependencies.sort_unstable();
         Ok(dependencies)
+    }
+}
+
+#[cfg(all(test, feature = "embedded", packet_datapath))]
+mod tests {
+    use super::*;
+    use crate::tun::admission::validate_embedded_tun_config as validate;
+    use honk_config::{datapath::DatapathConfig, diagnostic::DiagnosticSources};
+
+    fn config() -> Config {
+        honk_config::parser::parse_dae_config(
+            r#"
+        global { nfqueue_enable: false }
+        datapath { tun { name: honk0
+                address4: 198.18.0.1/32
+                table: 202
+                rule_priority: 10000
+                capture { 0.0.0.0/0 }
+            }
+        }
+        routing { fallback: direct }
+    "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn embedded_bare_tun_accepts_absent_or_explicit_tun_without_a_mark() {
+        let source = DiagnosticSources::new(None).root();
+        let mut config = config();
+        config.global.so_mark_from_dae = 0xc8000000;
+        validate(&config, &source).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(crate::tun::validate_config(&config).is_err());
+            let mut allowed = config.clone();
+            allowed.global.so_mark_from_dae = 0x100;
+            crate::tun::validate_config(&allowed).unwrap();
+        }
+        config.datapath = None;
+        config.routing.default_mark = Some(0);
+        validate(&config, &source).unwrap();
+    }
+
+    #[test]
+    fn embedded_bare_tun_refuses_each_unavailable_authority_with_its_setting() {
+        let source = DiagnosticSources::new(None).root();
+        let rejected = |c: &Config, path: &str| {
+            let e = validate(c, &source).unwrap_err();
+            assert_eq!(e.category, ErrorCategory::Validation);
+            assert_eq!(e.diagnostic.code, "unsupported-embedded-tun-setting");
+            assert_eq!(e.diagnostic.setting.to_string(), path);
+            assert!(e.diagnostic.source.same_source(&source));
+        };
+        for backend in [
+            DatapathConfig::Tc(Default::default()),
+            DatapathConfig::Xdp(Default::default()),
+        ] {
+            let mut c = config();
+            c.datapath = Some(backend);
+            rejected(&c, "datapath");
+        }
+        for queues in [0, 2, 8] {
+            let mut c = config();
+            c.datapath.as_mut().unwrap().tun_mut().unwrap().queues = queues;
+            rejected(&c, "datapath.tun.queues");
+        }
+        let mut c = config();
+        c.datapath.as_mut().unwrap().tun_mut().unwrap().host_facts = true;
+        rejected(&c, "datapath.tun.host_facts");
+        let mut c = config();
+        c.global.nfqueue_enable = true;
+        rejected(&c, "global.nfqueue_enable");
+        let mut c = config();
+        c.global.lan_interface.push("lan0".into());
+        rejected(&c, "global.lan_interface");
+        let mut c = config();
+        c.global.wan_interface.push("wan0".into());
+        rejected(&c, "global.wan_interface");
+        let mut c = config();
+        c.routing.default_mark = Some(1);
+        rejected(&c, "routing.default_mark");
+        for (pred, path) in [
+            ("pname(curl)", "process_name"),
+            ("!pname(curl)", "not.process_name"),
+            ("mac(02:00:00:00:00:01)", "mac"),
+            ("!mac(02:00:00:00:00:01)", "not.mac"),
+        ] {
+            let mut c = config();
+            c.routing = honk_config::parser::parse_dae_config(&format!(
+                "routing {{\n {pred} -> direct\n fallback: direct\n }}"
+            ))
+            .unwrap()
+            .routing;
+            rejected(&c, &format!("routing.rules[1].{path}"));
+            c.routing.rules[0].mark = Some(2);
+            rejected(&c, "routing.rules[1].mark");
+        }
     }
 }

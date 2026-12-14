@@ -37,6 +37,7 @@ fn snapshot(
         question: ScoreEvidenceQuestion::None,
         wait_reason: ScoreWaitReason::None,
         challengers: Vec::new(),
+        members: Vec::new(),
         candidate_count: 0,
         evaluated_count: 0,
         pending_count: 0,
@@ -121,6 +122,8 @@ fn challenger(value: &ScoreChallenger) -> serde_json::Value {
 }
 
 pub(super) fn budget(value: ScoreBudgetCounters) -> serde_json::Value {
+    // Only business starts and half-open TCP admissions (sources.recovery) have v2 counters.
+    // The remaining v1 trial and budget keys retain their zero values for wire compatibility.
     serde_json::json!({
         "businessStarts": value.business_starts,
         "sources": { "cold": value.cold_trial_starts, "periodic": value.periodic_trial_starts, "recovery": value.recovery_starts },

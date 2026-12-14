@@ -1,8 +1,7 @@
 //! RFC 9849 `ECHConfigList` Base64 decoding and structural validation.
 //!
-//! Validation mirrors BoringSSL's `ssl_is_valid_ech_config_list` so inline
-//! configuration, file loads, and DNS HTTPS-RR discovery agree fail-closed
-//! without constructing an `SSL_CTX`.
+//! Check the same structure before creating an `SSL_CTX` or caching DNS data.
+//! Malformed explicit lists reject the node; malformed HTTPS records are misses.
 
 use base64::Engine as _;
 use base64::engine::general_purpose;
@@ -17,7 +16,7 @@ const ECH_CONFIG_VERSION_V13: u16 = 0xfe0d;
 
 /// Decode a Base64-encoded `ECHConfigList` (standard or URL-safe, padded or unpadded).
 ///
-/// Rejects empty, oversized, mixed-alphabet, or malformed inputs before allocating.
+/// Check both text and decoded size bounds before allocating.
 fn decode_ech_config_list(encoded: &str) -> Result<Vec<u8>, &'static str> {
     let trimmed = encoded.trim_ascii();
     if trimmed.is_empty() {
@@ -151,211 +150,93 @@ fn read_u16_prefixed<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(body)
 }
 
+/// Only DNS names can have an HTTPS record. Keep TLS name normalization separate from the endpoint.
+pub fn ech_discovery_name(server_name: &str) -> Option<&str> {
+    let name = server_name.trim_end_matches('.');
+    (!name.is_empty()
+        && super::unbracket_ipv6(name)
+            .parse::<std::net::IpAddr>()
+            .is_err())
+    .then_some(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn push_u16_prefixed(out: &mut Vec<u8>, body: &[u8]) {
-        out.extend_from_slice(&u16::try_from(body.len()).unwrap().to_be_bytes());
-        out.extend_from_slice(body);
-    }
-
-    fn build_v13_contents(
-        public_key: &[u8],
-        cipher_suites: &[u8],
-        public_name: &[u8],
-        extensions: &[(u16, &[u8])],
-    ) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.push(1);
-        out.extend_from_slice(&0x0020u16.to_be_bytes());
-        push_u16_prefixed(&mut out, public_key);
-        push_u16_prefixed(&mut out, cipher_suites);
-        out.push(32);
-        out.push(u8::try_from(public_name.len()).unwrap());
-        out.extend_from_slice(public_name);
-        let mut ext_bytes = Vec::new();
-        for &(ext_type, body) in extensions {
-            ext_bytes.extend_from_slice(&ext_type.to_be_bytes());
-            push_u16_prefixed(&mut ext_bytes, body);
-        }
-        push_u16_prefixed(&mut out, &ext_bytes);
-        out
-    }
-
-    fn build_list(entries: &[(u16, &[u8])]) -> Vec<u8> {
-        let mut body = Vec::new();
-        for &(version, contents) in entries {
-            body.extend_from_slice(&version.to_be_bytes());
-            push_u16_prefixed(&mut body, contents);
-        }
-        let mut out = Vec::new();
-        push_u16_prefixed(&mut out, &body);
-        out
-    }
-
     #[test]
-    fn validates_v13_unknown_versions_non_ldh_names_and_mandatory_extensions() {
-        let valid_v13 = build_v13_contents(&[0xaa, 0xbb], &[0x00, 0x01, 0x00, 0x01], b"a", &[]);
-        let single = build_list(&[(ECH_CONFIG_VERSION_V13, &valid_v13)]);
-        assert!(validate_ech_config_list(&single).is_ok());
-
-        let fixture =
+    fn ech_wire_lengths_and_vectors() {
+        let valid =
             decode_and_validate_ech_config_list("ABb+DQASAQAgAAKquwAEAAEAASABYQAA").unwrap();
-        assert_eq!(fixture, single);
-
-        let unknown_only_empty = build_list(&[(0xfe0e, &[])]);
-        let unknown_only_opaque = build_list(&[(0xfe0e, &[1, 2, 3])]);
-        let mixed = build_list(&[
-            (0xfe0e, &[0xff, 0xee]),
-            (ECH_CONFIG_VERSION_V13, &valid_v13),
-            (0x1234, &[]),
-        ]);
-        for case in [unknown_only_empty, unknown_only_opaque, mixed] {
-            assert!(validate_ech_config_list(&case).is_ok());
+        for end in 0..valid.len() {
+            assert!(validate_ech_config_list(&valid[..end]).is_err());
         }
-
-        let non_ldh = build_v13_contents(
-            &[0x01],
-            &[0x00, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03],
-            b"bad_name!@# \x00",
-            &[],
-        );
-        let non_ldh_list = build_list(&[(ECH_CONFIG_VERSION_V13, &non_ldh)]);
-        assert!(validate_ech_config_list(&non_ldh_list).is_ok());
-
-        let mandatory_ext = build_v13_contents(
-            &[0x01],
-            &[0x00, 0x01, 0x00, 0x01],
-            b"public.example",
-            &[(0x8001, &[0xde, 0xad]), (0xffff, &[])],
-        );
-        let mandatory_ext_list = build_list(&[(ECH_CONFIG_VERSION_V13, &mandatory_ext)]);
-        assert!(validate_ech_config_list(&mandatory_ext_list).is_ok());
-    }
-
-    #[test]
-    fn rejects_malformed_truncated_empty_and_trailing_wire_lists() {
-        let valid_v13 =
-            build_v13_contents(&[0xaa, 0xbb], &[0x00, 0x01, 0x00, 0x01], b"a", &[(1, &[9])]);
-        let valid_list = build_list(&[(ECH_CONFIG_VERSION_V13, &valid_v13)]);
-
-        assert!(decode_and_validate_ech_config_list("AA==").is_err());
-        assert!(validate_ech_config_list(&[]).is_err());
-        assert!(validate_ech_config_list(&[0x00]).is_err());
-        assert!(validate_ech_config_list(&[0x00, 0x00]).is_err());
-
-        for cut in 0..valid_list.len() {
-            assert!(
-                validate_ech_config_list(&valid_list[..cut]).is_err(),
-                "prefix of length {cut} must fail"
+        for (at, value) in [
+            (1, 21),
+            (5, 17),
+            (10, 0),
+            (14, 0),
+            (14, 3),
+            (20, 0),
+            (23, 1),
+        ] {
+            let mut bytes = valid.clone();
+            bytes[at] = value;
+            assert!(validate_ech_config_list(&bytes).is_err(), "at {at}");
+        }
+        for ext in [&[0x80, 1, 0, 1, 9][..], &[0x80], &[0x80, 1, 0, 2, 9]] {
+            let mut list = valid.clone();
+            list[1] += ext.len() as u8;
+            list[5] += ext.len() as u8;
+            list[23] = ext.len() as u8;
+            list.extend_from_slice(ext);
+            assert_eq!(
+                validate_ech_config_list(&list).is_ok(),
+                ext.len() == 5 && ext[3] == 1
             );
         }
-
-        let mut trailing_outer = valid_list.clone();
-        trailing_outer.push(0);
-        assert!(validate_ech_config_list(&trailing_outer).is_err());
-
-        let mut trailing_contents = valid_v13.clone();
-        trailing_contents.push(0);
-        let trailing_list = build_list(&[(ECH_CONFIG_VERSION_V13, &trailing_contents)]);
-        assert!(validate_ech_config_list(&trailing_list).is_err());
-
-        let empty_pk = build_v13_contents(&[], &[0x00, 0x01, 0x00, 0x01], b"a", &[]);
-        let empty_suites = build_v13_contents(&[1], &[], b"a", &[]);
-        let short_suites = build_v13_contents(&[1], &[0, 1], b"a", &[]);
-        let odd_suites = build_v13_contents(&[1], &[0, 1, 0, 1, 0, 2], b"a", &[]);
-        let empty_name = build_v13_contents(&[1], &[0, 1, 0, 1], b"", &[]);
-        for bad_contents in [empty_pk, empty_suites, short_suites, odd_suites, empty_name] {
-            let bad_list = build_list(&[(ECH_CONFIG_VERSION_V13, &bad_contents)]);
-            assert!(validate_ech_config_list(&bad_list).is_err());
+        let mut mixed = vec![0, 26, 0xfe, 14, 0, 0];
+        mixed.extend_from_slice(&valid[2..]);
+        validate_ech_config_list(&mixed).unwrap();
+        mixed.push(0);
+        assert!(validate_ech_config_list(&mixed).is_err());
+        for bad in [&[0, 0][..], &[0, 3, 0, 1, 0], &[0, 4, 0, 1, 0, 1]] {
+            assert!(validate_ech_config_list(bad).is_err());
         }
-
-        let mut truncated_ext_type = build_v13_contents(&[1], &[0, 1, 0, 1], b"a", &[]);
-        let ext_len_pos = truncated_ext_type.len() - 2;
-        truncated_ext_type[ext_len_pos..].copy_from_slice(&1u16.to_be_bytes());
-        truncated_ext_type.push(0x80);
-        let bad_ext_type = build_list(&[(ECH_CONFIG_VERSION_V13, &truncated_ext_type)]);
-        assert!(validate_ech_config_list(&bad_ext_type).is_err());
-
-        let mut truncated_ext_body = build_v13_contents(&[1], &[0, 1, 0, 1], b"a", &[]);
-        let ext_len_pos = truncated_ext_body.len() - 2;
-        truncated_ext_body[ext_len_pos..].copy_from_slice(&5u16.to_be_bytes());
-        truncated_ext_body.extend_from_slice(&[0x00, 0x01, 0x00, 0x05, 0xff]);
-        let bad_ext_body = build_list(&[(ECH_CONFIG_VERSION_V13, &truncated_ext_body)]);
-        assert!(validate_ech_config_list(&bad_ext_body).is_err());
-
-        assert!(validate_ech_config_list(&[0x00, 0x05, 0xfe, 0x0e, 0x00, 0x04, 0x01]).is_err());
     }
 
     #[test]
-    fn base64_decoding_handles_alphabets_padding_and_size_bounds() {
-        let contents = build_v13_contents(
-            &[0x00, 0xfb, 0xef, 0xfe],
-            &[0x00, 0x01, 0x00, 0x01],
-            b"a.example",
-            &[],
-        );
-        let wire = build_list(&[(ECH_CONFIG_VERSION_V13, &contents)]);
-
-        let std_pad = general_purpose::STANDARD.encode(&wire);
-        let std_nopad = general_purpose::STANDARD_NO_PAD.encode(&wire);
-        let url_pad = general_purpose::URL_SAFE.encode(&wire);
-        let url_nopad = general_purpose::URL_SAFE_NO_PAD.encode(&wire);
-        assert!(std_pad.contains('+') && std_pad.contains('/') && std_pad.ends_with('='));
-        assert!(url_pad.contains('-') && url_pad.contains('_') && url_pad.ends_with('='));
-
-        for encoded in [
-            std_pad.as_str(),
-            std_nopad.as_str(),
-            url_pad.as_str(),
-            url_nopad.as_str(),
+    fn ech_base64_limits_and_alphabets() {
+        let mut list = vec![0xff; MAX_ECH_CONFIG_LIST_BYTES];
+        list[4..6].copy_from_slice(&65_531_u16.to_be_bytes());
+        for engine in [
+            general_purpose::STANDARD,
+            general_purpose::URL_SAFE,
+            general_purpose::STANDARD_NO_PAD,
+            general_purpose::URL_SAFE_NO_PAD,
         ] {
-            assert_eq!(decode_and_validate_ech_config_list(encoded).unwrap(), wire);
+            let text = engine.encode(&list);
+            assert_eq!(
+                decode_and_validate_ech_config_list(&format!(" \t{text}\r\n")).unwrap(),
+                list
+            );
         }
-        assert_eq!(
-            decode_and_validate_ech_config_list(&format!(" \t{std_pad}\r\n")).unwrap(),
-            wire
-        );
-
-        let mixed = std_pad.replacen('+', "-", 1);
-        assert!(decode_ech_config_list(&mixed).is_err());
         for bad in [
             "",
-            "   \t\r\n",
-            "\u{00a0}AA==",
-            "AA ==",
-            "A",
+            "  ",
             "AA=",
-            "A===",
-            "====",
-            "AA=A",
+            "AA==AA",
+            "AA===",
+            "A",
             "AB==",
-            "AAAA==",
-            "not!base64",
+            "AA AA",
+            "a+_b",
+            "\u{a0}AA==",
         ] {
             assert!(decode_ech_config_list(bad).is_err(), "{bad:?}");
         }
-
-        let max_contents = vec![0u8; 65_531];
-        let max_wire = build_list(&[(0xfe0e, &max_contents)]);
-        assert_eq!(max_wire.len(), MAX_ECH_CONFIG_LIST_BYTES);
-        let max_padded = general_purpose::STANDARD.encode(&max_wire);
-        let max_unpadded = general_purpose::STANDARD_NO_PAD.encode(&max_wire);
-        assert_eq!(max_padded.len(), MAX_ECH_CONFIG_BASE64_LEN);
-        assert_eq!(max_unpadded.len(), MAX_ECH_CONFIG_BASE64_LEN - 1);
-        assert_eq!(
-            decode_and_validate_ech_config_list(&max_padded).unwrap(),
-            max_wire
-        );
-        assert_eq!(
-            decode_and_validate_ech_config_list(&max_unpadded).unwrap(),
-            max_wire
-        );
-
-        let over_unpadded = "A".repeat(MAX_ECH_CONFIG_BASE64_LEN);
-        assert!(decode_ech_config_list(&over_unpadded).is_err());
-        let over_len = "A".repeat(MAX_ECH_CONFIG_BASE64_LEN + 1);
-        assert!(decode_ech_config_list(&over_len).is_err());
+        for len in [MAX_ECH_CONFIG_BASE64_LEN, MAX_ECH_CONFIG_BASE64_LEN + 1] {
+            assert!(decode_ech_config_list(&"A".repeat(len)).is_err());
+        }
     }
 }

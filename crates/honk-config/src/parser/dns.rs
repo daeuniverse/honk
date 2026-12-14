@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use super::cursor::Segment;
+use super::dns_pipeline::{Index, Reader, Table, routing_shape};
 use super::lexer::quoted_end;
 use super::read::{self, Text};
 use super::scalars;
@@ -16,10 +17,11 @@ fn children<'d, 'a>(
     lines: &mut Vec<Text<'d, 'a>>,
     blocks: &mut Vec<Segment<'d, 'a>>,
     diagnostics: &mut ParserDiagnostics<'_>,
-) {
+) -> Result<(), DetailedConfigError> {
     if let Some(body) = section.body() {
         for child in body {
             if let Some(header) = read::block_header(&child) {
+                terminal_scalar_quote(header, diagnostics)?;
                 if recognized.contains(&header.raw()) {
                     blocks.push(child);
                 } else {
@@ -35,8 +37,10 @@ fn children<'d, 'a>(
             }
         }
     }
+    Ok(())
 }
-fn terminal_scalar_quote(
+
+pub(super) fn terminal_scalar_quote(
     line: Text<'_, '_>,
     diagnostics: &mut ParserDiagnostics<'_>,
 ) -> Result<(), DetailedConfigError> {
@@ -68,7 +72,7 @@ fn terminal_scalar_quote(
     })
 }
 
-fn dns_error(
+pub(super) fn dns_error(
     text: Text<'_, '_>,
     code: &'static str,
     field: &'static str,
@@ -81,10 +85,7 @@ fn dns_error(
         SettingPath::new("dns").field(field),
         message,
     );
-    let (line, column) = text.source.location(text.span.start);
-    error.diagnostic.line = Some(line);
-    error.diagnostic.span = Some(text.span.start..text.span.end);
-    error.diagnostic.byte_column = Some(column);
+    text.source.locate(&mut error.diagnostic, text.span);
     error
 }
 
@@ -105,6 +106,14 @@ fn raw_fields<'d, 'a>(
             );
             continue;
         };
+        if matches!(key.raw(), "node_host" | "resolver" | "routing" | "cache") {
+            return Err(dns_error(
+                key,
+                "invalid-dns-pipeline",
+                "pipeline",
+                "this DNS setting requires a block",
+            ));
+        }
         if ![
             "bind",
             "hosts_file",
@@ -141,16 +150,31 @@ pub(super) fn parse_section(
     section: &[Segment<'_, '_>],
     diagnostics: &mut ParserDiagnostics<'_>,
 ) -> Result<DnsConfig, super::ParseFailure> {
+    parse_section_indexed(section, diagnostics, &mut |_, _, _, _| {})
+}
+
+pub(super) fn parse_section_indexed<'d, 'a>(
+    section: &[Segment<'d, 'a>],
+    diagnostics: &mut ParserDiagnostics<'_>,
+    index: &mut Index<'_, 'd, 'a>,
+) -> Result<DnsConfig, super::ParseFailure> {
     let mut lines = Vec::new();
     let mut dns_subs = Vec::new();
     for root in section {
         children(
             root,
-            &["upstream", "routing", "fixed_domain_ttl"],
+            &[
+                "upstream",
+                "routing",
+                "fixed_domain_ttl",
+                "cache",
+                "node_host",
+                "resolver",
+            ],
             &mut lines,
             &mut dns_subs,
             diagnostics,
-        );
+        )?;
     }
     let (settings, hosts) = raw_fields(lines, diagnostics)?;
     let mut cfg = DnsConfig::default();
@@ -247,16 +271,92 @@ pub(super) fn parse_section(
         });
     }
 
+    let pipeline = dns_subs.iter().any(|s| {
+        matches!(s.header(), "resolver" | "cache" | "node_host")
+            || (s.header() == "routing" && routing_shape(s).1)
+    });
+    let mut legacy = false;
+    let mut reader = Reader {
+        diagnostics,
+        sources: &mut cfg.pipeline_sources,
+        index,
+    };
     for sub in dns_subs {
         match read::block_header(&sub).unwrap().raw() {
+            field @ ("cache" | "resolver" | "node_host") => {
+                let field = match field {
+                    "cache" => "cache",
+                    "resolver" => "resolver",
+                    _ => "node_host",
+                };
+                let header = Text::segment(&sub);
+                reader.record(field, None, header);
+                match field {
+                    "cache" => {
+                        if cfg.cache.policy.is_some()
+                            || settings.keys().any(|k| {
+                                matches!(
+                                    *k,
+                                    "optimistic_cache"
+                                        | "optimistic_cache_ttl"
+                                        | "optimistic_stale_reply_ttl"
+                                        | "max_cache_size"
+                                )
+                            })
+                        {
+                            return Err(dns_error(header, "mixed-dns-cache", "cache", "DNS cache may be declared only once and not with legacy cache settings").into());
+                        }
+                        cfg.cache = reader.cache(&sub)?;
+                    }
+                    "resolver" => {
+                        reader.resolvers(&sub, cfg.resolver.get_or_insert_with(Default::default))?
+                    }
+                    _ => reader.table(
+                        &sub,
+                        cfg.node_host.get_or_insert_with(Default::default),
+                        Table::NodeHost,
+                        0,
+                    )?,
+                }
+            }
             "upstream" => {
                 if !saw_upstream {
                     cfg.upstream.clear();
                     saw_upstream = true;
                 }
-                cfg.upstream.extend(parse_dns_upstreams(&sub, diagnostics));
+                let base = cfg.upstream.len();
+                let upstreams = parse_dns_upstreams(&sub, reader.diagnostics, |i, t| {
+                    reader.sources.record(
+                        crate::dns::pipeline::Place("upstream", Some(base + i)),
+                        t.source,
+                        t.span,
+                        t.source.reference(),
+                    );
+                })?;
+                cfg.upstream.extend(upstreams);
             }
             "routing" => {
+                let (old, flat) = routing_shape(&sub);
+                if (old || legacy) && (flat || cfg.routing.flat.is_some()) {
+                    return Err(dns_error(
+                        Text::segment(&sub),
+                        "mixed-dns-routing",
+                        "routing",
+                        "flat and legacy DNS routing cannot be combined",
+                    )
+                    .into());
+                }
+                legacy |= old;
+                if flat {
+                    reader.record("routing", None, Text::segment(&sub));
+                    reader.table(
+                        &sub,
+                        cfg.routing.flat.get_or_insert_with(Default::default),
+                        Table::Routing,
+                        0,
+                    )?;
+                    continue;
+                }
                 let mut blocks = Vec::new();
                 let mut lines = Vec::new();
                 children(
@@ -264,35 +364,63 @@ pub(super) fn parse_section(
                     &["request", "response"],
                     &mut lines,
                     &mut blocks,
-                    diagnostics,
-                );
+                    reader.diagnostics,
+                )?;
                 for line in lines {
                     line.notice(
-                        diagnostics,
+                        reader.diagnostics,
                         Severity::Warning,
                         "unknown-statement",
                         "DNS routing requires request or response blocks",
                     );
                 }
                 for block in blocks {
-                    parse_dns_routing(&block, &mut cfg.routing, diagnostics, &mut |_, _, _| {});
+                    parse_dns_routing(
+                        &block,
+                        &mut cfg.routing,
+                        reader.diagnostics,
+                        &mut |response, i, t| {
+                            let (field, table) = if response {
+                                ("response", Table::Response)
+                            } else {
+                                ("request", Table::Request)
+                            };
+                            if pipeline {
+                                reader.sources.record(
+                                    crate::dns::pipeline::Place(field, i),
+                                    t.source,
+                                    t.span,
+                                    t.source.reference(),
+                                );
+                            }
+                            (reader.index)(table, i, t, &[]);
+                        },
+                    );
                 }
             }
             "fixed_domain_ttl" => {
                 cfg.fixed_domain_ttl
-                    .extend(parse_fixed_domain_ttl(&sub, diagnostics));
+                    .extend(parse_fixed_domain_ttl(&sub, reader.diagnostics));
             }
             _ => {}
         }
     }
 
+    cfg.fold_upstream_names();
     Ok(cfg)
 }
 
-fn parse_dns_upstreams(
-    section: &Segment<'_, '_>,
+pub(super) fn upstream_detour_separator(rest: Text<'_, '_>) -> Option<(usize, usize)> {
+    rest.find("->")
+        .map(|offset| (offset, 2))
+        .or_else(|| rest.find("outbound:").map(|offset| (offset, 9)))
+}
+
+fn parse_dns_upstreams<'d, 'a>(
+    section: &Segment<'d, 'a>,
     diagnostics: &mut ParserDiagnostics<'_>,
-) -> Vec<crate::dns::DnsUpstream> {
+    mut record: impl FnMut(usize, Text<'d, 'a>),
+) -> Result<Vec<crate::dns::DnsUpstream>, DetailedConfigError> {
     let mut upstreams = Vec::new();
     for (index, line) in
         read::child_statements(section, diagnostics, super::cursor::BodySyntax::Statements)
@@ -314,10 +442,31 @@ fn parse_dns_upstreams(
                 "upstream comments start at an unquoted token-head `#`",
             );
         }
-        let separator = rest
-            .find("->")
-            .map(|offset| (offset, 2))
-            .or_else(|| rest.find("outbound:").map(|offset| (offset, 9)));
+        if rest.find("|>").is_some() {
+            return Err(dns_error(
+                rest,
+                "invalid-dns-detour",
+                "upstream",
+                "use -> between an upstream URI and its outbound",
+            ));
+        }
+        record(upstreams.len(), name);
+        let separator = upstream_detour_separator(rest);
+        if let Some((i, 2)) = separator {
+            let bytes = rest.raw().as_bytes();
+            if i == 0
+                || !bytes[i - 1].is_ascii_whitespace()
+                || !bytes.get(i + 2).is_some_and(u8::is_ascii_whitespace)
+                || rest.sub(i + 2, bytes.len()).find("->").is_some()
+            {
+                return Err(dns_error(
+                    rest,
+                    "invalid-dns-detour",
+                    "upstream",
+                    "separate the URI and its outbound with a single spaced ->",
+                ));
+            }
+        }
         let legacy_separator = rest
             .raw()
             .find("->")
@@ -351,7 +500,7 @@ fn parse_dns_upstreams(
             outbound,
         });
     }
-    upstreams
+    Ok(upstreams)
 }
 
 fn parse_upstream_uri(uri: &str) -> (crate::types::DnsProtocol, String) {
@@ -513,48 +662,11 @@ fn legacy_comment_has_unquoted_slash(comment: Text<'_, '_>) -> bool {
     false
 }
 
-/// Parse `dns { routing { … } }` blocks in `parse_section` order and report the
-/// statement of each kept rule and fallback: whether it is a response rule, its
-/// index in that list or `None` for the fallback, and its text.
-pub(super) fn parse_routing_indexed(
-    section: &[Segment<'_, '_>],
-    diagnostics: &mut ParserDiagnostics<'_>,
-    mut location: impl FnMut(bool, Option<usize>, Text<'_, '_>),
-) {
-    let mut routing = crate::dns::DnsRouting::default();
-    for root in section {
-        let mut subs = Vec::new();
-        children(
-            root,
-            &["upstream", "routing", "fixed_domain_ttl"],
-            &mut Vec::new(),
-            &mut subs,
-            diagnostics,
-        );
-        for sub in subs
-            .iter()
-            .filter(|sub| read::block_header(sub).unwrap().raw() == "routing")
-        {
-            let mut blocks = Vec::new();
-            children(
-                sub,
-                &["request", "response"],
-                &mut Vec::new(),
-                &mut blocks,
-                diagnostics,
-            );
-            for block in blocks {
-                parse_dns_routing(&block, &mut routing, diagnostics, &mut location);
-            }
-        }
-    }
-}
-
-fn parse_dns_routing(
-    section: &Segment<'_, '_>,
+fn parse_dns_routing<'d, 'a>(
+    section: &Segment<'d, 'a>,
     routing: &mut crate::dns::DnsRouting,
     diagnostics: &mut ParserDiagnostics<'_>,
-    location: &mut impl FnMut(bool, Option<usize>, Text<'_, '_>),
+    location: &mut impl FnMut(bool, Option<usize>, Text<'d, 'a>),
 ) {
     let is_response = read::block_header(section).unwrap().raw() == "response";
     let kind = if is_response { "response" } else { "request" };
@@ -767,7 +879,10 @@ fn parse_dns_conditions(
             }
             "upstream" => crate::dns::DnsCond::Upstream {
                 not,
-                names: args.into_iter().map(|arg| arg.raw().to_owned()).collect(),
+                names: args
+                    .into_iter()
+                    .map(|arg| arg.raw().to_ascii_lowercase())
+                    .collect(),
             },
             "ip" => {
                 let (cidrs, geoip) = parse_dns_ip_args(&args);
@@ -833,7 +948,7 @@ fn validate_dns_networks(
 }
 
 /// Parse qname(args) into a list of domain matchers.
-fn parse_dns_qname_args(args: &[Text<'_, '_>]) -> Vec<crate::dns::DnsDomainMatcher> {
+pub(super) fn parse_dns_qname_args(args: &[Text<'_, '_>]) -> Vec<crate::dns::DnsDomainMatcher> {
     let mut matchers = Vec::new();
     for a in args {
         let a = a.trim();
@@ -863,7 +978,7 @@ fn parse_dns_qname_args(args: &[Text<'_, '_>]) -> Vec<crate::dns::DnsDomainMatch
 
 /// Parse subtag(args) like the group filter: exact, `keyword:` or `regex:`.
 /// Arguments keep their quotes so a quoted argument is an exact tag.
-fn parse_dns_subtag_args(arguments: Text<'_, '_>) -> Vec<crate::dns::DnsTagMatcher> {
+pub(super) fn parse_dns_subtag_args(arguments: Text<'_, '_>) -> Vec<crate::dns::DnsTagMatcher> {
     use crate::dns::DnsTagMatcher;
     let mut tags = Vec::new();
     for a in arguments.split(",") {
@@ -886,7 +1001,7 @@ fn parse_dns_subtag_args(arguments: Text<'_, '_>) -> Vec<crate::dns::DnsTagMatch
 }
 
 /// Parse ip(...) args into (cidrs, geoip_codes).
-fn parse_dns_ip_args(args: &[Text<'_, '_>]) -> (Vec<String>, Vec<String>) {
+pub(super) fn parse_dns_ip_args(args: &[Text<'_, '_>]) -> (Vec<String>, Vec<String>) {
     let mut cidrs = Vec::new();
     let mut geoip = Vec::new();
     for a in args {

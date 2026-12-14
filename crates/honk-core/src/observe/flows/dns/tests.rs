@@ -1,13 +1,10 @@
 use super::*;
-use crate::dns::{
-    DnsService,
-    cache::DnsCache,
-    forwarder::{DnsForwarder, build_dns_query},
-    routing::DnsRouter,
-    upstream_pool::UpstreamPool,
-};
-use crate::native_api::events::EventHub;
+use crate::dns::DnsService;
+use honk_dns::wire::build_dns_query;
+
+use crate::dns::upstream_pool::UpstreamPool;
 use crate::observe::flows::{FlowGuard, FlowStore};
+use crate::observe::test_support::EventCounts;
 use honk_config::{
     dns::{DnsCond, DnsConfig, DnsRequestAction, DnsRequestRule, DnsUpstream},
     types::DnsProtocol,
@@ -72,21 +69,21 @@ async fn fixture() -> (
         },
     ];
     config.routing.request.fallback = DnsRequestAction::Upstream("loopback".into());
-    let router = Arc::new(DnsRouter::new_from_dns_config(&config).unwrap());
-    let pool = Arc::new(UpstreamPool::new(&config.upstream, router.clone()).unwrap());
-    let forwarder = Arc::new(DnsForwarder::new(
-        pool,
-        Arc::new(tokio::sync::Mutex::new(DnsCache::new(64))),
-        router,
-    ));
-    let service = DnsService::with_forwarder(forwarder);
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
+    let pool = Arc::new(UpstreamPool::new(&config.upstream).unwrap());
+    let forwarder = {
+        let mut dns = (*(router)).clone();
+        dns.cache.max_size = 64;
+        crate::dns::fixtures::bound(dns, pool)
+    };
+    let service = DnsService::standalone(forwarder);
     let instance = Uuid::new_v4().to_string();
     let store = Arc::new(FlowStore::new(
         instance.clone(),
-        Arc::new(EventHub::new(instance.clone())),
+        Arc::new(EventCounts::default()),
     ));
     let api = recorder(instance, &store);
-    service.attach_observer(Arc::downgrade(&api));
+    service.observer.attach(&api);
     (service, store, api, gate, received, server)
 }
 
@@ -105,7 +102,7 @@ fn observer(store: &Arc<FlowStore>) -> (Arc<FlowGuard>, FlowObserver) {
 }
 
 fn detail(store: &FlowStore, flow: &FlowGuard) -> serde_json::Value {
-    store.get(flow.id()).unwrap()
+    store.test_detail(flow.id())
 }
 fn dns_rows(detail: &serde_json::Value) -> Vec<&serde_json::Value> {
     detail["trace"]["steps"]
@@ -118,7 +115,7 @@ fn dns_rows(detail: &serde_json::Value) -> Vec<&serde_json::Value> {
 }
 
 #[tokio::test]
-async fn node_subtag_selection_marks_only_executed_predicates_partial() {
+async fn node_host_claim_records_the_generation_decision_and_authoritative_failure() {
     use crate::dns::runtime::{
         DnsRuntime, DnsRuntimeParts, DnsServiceProvider, RoutingProjectionSnapshot,
         RuntimeGeneration,
@@ -127,38 +124,38 @@ async fn node_subtag_selection_marks_only_executed_predicates_partial() {
     let instance = Uuid::new_v4().to_string();
     let store = Arc::new(FlowStore::new(
         instance.clone(),
-        Arc::new(EventHub::new(instance)),
+        Arc::new(EventCounts::default()),
     ));
     let config = honk_config::parser::parse_dae_config(
-        "dns {\n routing {\n  request {\n   subtag(MyAirport) && qname(suffix: private.example) -> providerdoh\n  }\n }\n}\n",
+        "dns {\n upstream {\n default: 'udp://127.0.0.1:53' -> direct\n providerdoh: 'udp://127.0.0.1:53' -> direct\n }\n routing {\n  request {\n   subtag(MyAirport) && qname(suffix: private.example) -> providerdoh\n  }\n }\n}\n",
     )
     .unwrap()
     .dns;
-    let router = Arc::new(DnsRouter::new_from_dns_config(&config).unwrap());
-    let pool = Arc::new(UpstreamPool::new(&[], router.clone()).unwrap());
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
+    let pool = Arc::new(UpstreamPool::new(&[]).unwrap());
     let (compile_flow, compile_observation) = observer(&store);
     let forwarder = compile_observation.sync_scope(|| {
-        Arc::new(
-            DnsForwarder::new(
-                pool.clone(),
-                Arc::new(tokio::sync::Mutex::new(DnsCache::new(8))),
-                router,
-            )
-            .with_node_hosts(
-                [
-                    ("node.private.example", "MyAirport"),
-                    ("node.public.example", "MyAirport"),
-                    ("other.private.example", "Other"),
-                ]
-                .map(|(host, tag)| (host.to_owned(), vec![tag.to_owned()]))
-                .into(),
-            ),
-        )
+        let mut dns = (*(router)).clone();
+        dns.cache.max_size = 8;
+        let mut r = crate::dns::fixtures::bound(dns, pool.clone());
+        let tags: std::collections::HashMap<String, Vec<String>> = [
+            ("node.private.example", "MyAirport"),
+            ("node.public.example", "MyAirport"),
+            ("other.private.example", "Other"),
+        ]
+        .map(|(host, tag)| (host.to_owned(), vec![tag.to_owned()]))
+        .into();
+        let hosts = crate::dns::node_host::compile(
+            tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+            &r.pipeline,
+        );
+        Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+        r
     });
     assert_eq!(detail(&store, &compile_flow)["trace_status"], "complete");
     let runtime = DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(7),
-        forwarder,
+        resources: forwarder,
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(
             7,
             Arc::new(crate::routing::Router::new(&[], "direct").unwrap()),
@@ -168,6 +165,8 @@ async fn node_subtag_selection_marks_only_executed_predicates_partial() {
     });
     let provider = Arc::new(DnsServiceProvider::new(runtime));
     let service = DnsService::with_provider(provider.clone());
+    let api = recorder(instance.clone(), &store);
+    service.observer.attach(&api);
     let pinned = service.pin_name_resolution(None).unwrap();
     let hook = crate::dns::node_host::resolver(&service);
 
@@ -197,7 +196,7 @@ async fn node_subtag_selection_marks_only_executed_predicates_partial() {
                 "pinned" => {
                     assert!(
                         observation
-                            .scope(pinned.resolve_node_server(host))
+                            .scope(pinned.resolve_node_server(host, false))
                             .await
                             .is_err()
                     );
@@ -205,17 +204,35 @@ async fn node_subtag_selection_marks_only_executed_predicates_partial() {
                 _ => unreachable!(),
             }
             let view = detail(&store, &flow);
-            let expected = if evaluated { "partial" } else { "complete" };
-            assert_eq!(view["trace_status"], expected, "{host} {path}: {view:#}");
-            assert_eq!(view["trace"]["status"], expected);
+            assert_eq!(view["trace_status"], "complete", "{host} {path}: {view:#}");
+            let steps = view["trace"]["steps"].as_array().unwrap();
+            let facts: Vec<_> = steps
+                .iter()
+                .filter(|s| s["data"]["event"] == "node_host_claim")
+                .collect();
             assert_eq!(
-                view["trace"]["missing"],
-                if evaluated {
-                    serde_json::json!(["not_instrumented"])
-                } else {
-                    serde_json::json!([])
-                },
+                facts.len(),
+                usize::from(evaluated),
+                "{host} {path}: {view:#}"
             );
+            if let Some(fact) = facts.first() {
+                assert_eq!(fact["data"]["name"], host);
+                assert_eq!(fact["data"]["steps"].as_array().unwrap().len(), 2);
+                for step in fact["data"]["steps"].as_array().unwrap() {
+                    assert_eq!(
+                        step["value"]["target"].as_str(),
+                        claimed.then_some("providerdoh")
+                    );
+                    assert_eq!(step["value"]["rule"].as_u64(), claimed.then_some(0));
+                }
+            }
+            if path == "paused" && claimed {
+                assert!(
+                    steps
+                        .iter()
+                        .any(|s| s["data"]["event"] == "node_host_failed")
+                );
+            }
         }
     }
     drop(pinned);
@@ -226,28 +243,32 @@ async fn node_subtag_selection_marks_only_executed_predicates_partial() {
 async fn node_hosts_without_subtag_rules_keep_complete_evidence() {
     for rules in ["", "qname(suffix: example) -> ordinary"] {
         let config = honk_config::parser::parse_dae_config(&format!(
-            "dns {{\n routing {{\n  request {{\n   {rules}\n  }}\n }}\n}}\n"
+            "dns {{\n upstream {{\n default: 'udp://127.0.0.1:53' -> direct\n ordinary: 'udp://127.0.0.1:53' -> direct\n }}\n routing {{\n  request {{\n   {rules}\n  }}\n }}\n}}\n"
         ))
         .unwrap()
         .dns;
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),
-            Arc::new(EventHub::new(instance)),
+            Arc::new(EventCounts::default()),
         ));
         let (flow, observation) = observer(&store);
         let service = observation.sync_scope(|| {
-            let router = Arc::new(DnsRouter::new_from_dns_config(&config).unwrap());
-            DnsService::with_forwarder(Arc::new(
-                DnsForwarder::new(
-                    Arc::new(UpstreamPool::new(&[], router.clone()).unwrap()),
-                    Arc::new(tokio::sync::Mutex::new(DnsCache::new(8))),
-                    router,
-                )
-                .with_node_hosts(
-                    [("node.example".to_owned(), vec!["MyAirport".to_owned()])].into(),
-                ),
-            ))
+            let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
+            DnsService::standalone({
+                let mut dns = (*(router)).clone();
+                dns.cache.max_size = 8;
+                let mut r =
+                    crate::dns::fixtures::bound(dns, Arc::new(UpstreamPool::new(&[]).unwrap()));
+                let tags: std::collections::HashMap<String, Vec<String>> =
+                    [("node.example".to_owned(), vec!["MyAirport".to_owned()])].into();
+                let hosts = crate::dns::node_host::compile(
+                    tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+                    &r.pipeline,
+                );
+                Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+                r
+            })
         });
         let hook = crate::dns::node_host::resolver(&service);
         assert!(
@@ -463,10 +484,10 @@ async fn foreign_dns_sink_cannot_publish_unresolved_rule_references() {
     let other_instance = Uuid::new_v4().to_string();
     let other_store = Arc::new(FlowStore::new(
         other_instance.clone(),
-        Arc::new(EventHub::new(other_instance.clone())),
+        Arc::new(EventCounts::default()),
     ));
     let foreign_api = recorder(other_instance, &other_store);
-    service.attach_observer(Arc::downgrade(&foreign_api));
+    service.observer.attach(&foreign_api);
     let (flow, observer) = observer(&store);
     gate.add_permits(1);
     observer
@@ -508,19 +529,22 @@ async fn suppressed_resolution_cannot_mutate_the_parent_lookup() {
     let query = build_dns_query("parent.example", 1);
     gate.add_permits(1);
     observer
-        .scope(client_scope(
-            &query,
-            IngressProfile::Internal,
-            DnsRequestMeta::EMPTY,
-            std::pin::pin!(async {
-                flow_observation::without(service.resolve(
-                    &build_dns_query("background.example", 1),
-                    IngressProfile::Internal,
-                ))
-                .await
-                .unwrap();
-            }),
-        ))
+        .scope(async {
+            let query = crate::observe::DnsTelemetry::new(&query, IngressProfile::Internal, false);
+            client_scope(
+                &query,
+                DnsRequestMeta::EMPTY,
+                std::pin::pin!(async {
+                    flow_observation::without(service.resolve(
+                        &build_dns_query("background.example", 1),
+                        IngressProfile::Internal,
+                    ))
+                    .await
+                    .unwrap();
+                }),
+            )
+            .await
+        })
         .await;
     calls.recv().await.unwrap();
     let view = detail(&store, &flow);
@@ -555,7 +579,7 @@ async fn selection_evidence_keeps_the_consumed_catalog_after_group_recreation() 
         ],
         ..Default::default()
     });
-    let catalog = crate::observe::catalog::Catalog::new(&config);
+    let catalog = crate::observe::catalog::Catalog::from(&config);
     let consumed = catalog.snapshot();
     let manager = GroupManager::new(&config.groups, &config.nodes);
     let mut removed = config.clone();
@@ -569,17 +593,16 @@ async fn selection_evidence_keeps_the_consumed_catalog_after_group_recreation() 
     let instance = Uuid::new_v4().to_string();
     let store = Arc::new(FlowStore::new(
         instance.clone(),
-        Arc::new(EventHub::new(instance.clone())),
+        Arc::new(EventCounts::default()),
     ));
     let api = recorder(instance, &store);
     let (flow, observer) = observer(&store);
-    scope_api(
-        Arc::downgrade(&api),
-        scope_catalog(
-            Some(consumed.clone()),
-            observer.scope(async {
-                let plan = observer.sync_scope(|| {
-                    manager.selection_plan_for_target_with_health_fallback(
+    DnsContext::default()
+        .bind(Arc::downgrade(&api), Some(consumed.clone()))
+        .scope(observer.scope(async {
+            let plan = observer.sync_scope(|| {
+                manager
+                    .dial_plan_for_target(
                         "dns-root",
                         &ScoreSelectionContext {
                             network: SelectionNetwork::Tcp,
@@ -590,21 +613,19 @@ async fn selection_evidence_keeps_the_consumed_catalog_after_group_recreation() 
                         },
                         None,
                     )
-                });
-                let rows = selection_evaluated(plan.observation.as_deref());
-                assert_eq!(rows[0].group_id, consumed.groups["dns-root"]);
-                let picked = plan.entries.first().unwrap();
-                let dialed = honk_outbound::group::OwnedTarget::node(picked.node.clone());
-                let path =
-                    selection_path(&rows, &picked.selection_chain, &dialed, plan.health_family);
-                assert_eq!(
-                    path[0].member_id.as_deref(),
-                    Some(picked.node.id.to_string().as_str())
-                );
-            }),
-        ),
-    )
-    .await;
+                    .0
+            });
+            let rows = selection_evaluated(plan.observation.as_deref());
+            assert_eq!(rows[0].group_id, consumed.groups["dns-root"]);
+            let picked = plan.entries.first().unwrap();
+            let dialed = honk_outbound::group::OwnedTarget::node(picked.node.clone());
+            let path = selection_path(&rows, &picked.selection_chain, &dialed, plan.health_family);
+            assert_eq!(
+                path[0].member_id.as_deref(),
+                Some(picked.node.id.to_string().as_str())
+            );
+        }))
+        .await;
     let view = detail(&store, &flow);
     let decision = view["trace"]["steps"]
         .as_array()
@@ -665,24 +686,24 @@ async fn tcp_wire_retry_keeps_distinct_lookup_ids_and_physical_parentage() {
             ..Default::default()
         };
         config.routing.request.fallback = DnsRequestAction::Upstream("retry".into());
-        let router = Arc::new(DnsRouter::new_from_dns_config(&config).unwrap());
+        let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
         let pool = Arc::new(
-            UpstreamPool::new(&config.upstream, router.clone())
+            UpstreamPool::new(&config.upstream)
                 .unwrap()
                 .with_timeouts(Duration::from_secs(2), Duration::from_secs(2)),
         );
-        let service = DnsService::with_forwarder(Arc::new(DnsForwarder::new(
-            pool.clone(),
-            Arc::new(tokio::sync::Mutex::new(DnsCache::new(64))),
-            router,
-        )));
+        let service = DnsService::standalone({
+            let mut dns = (*(router)).clone();
+            dns.cache.max_size = 64;
+            crate::dns::fixtures::bound(dns, pool.clone())
+        });
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),
-            Arc::new(EventHub::new(instance.clone())),
+            Arc::new(EventCounts::default()),
         ));
         let api = recorder(instance, &store);
-        service.attach_observer(Arc::downgrade(&api));
+        service.observer.attach(&api);
         let (flow, observer) = observer(&store);
         let resolve = tokio::spawn(async move {
             observer
@@ -775,6 +796,90 @@ async fn tcp_wire_retry_keeps_distinct_lookup_ids_and_physical_parentage() {
 }
 
 #[tokio::test]
+async fn history_retains_the_lookup_question_even_without_a_business_name() {
+    let config = honk_config::Config::default();
+    let plane = crate::observe::test_support::observation(&config);
+    plane.dns.set_recording(true);
+    plane.flows.set_recording(true);
+    let service = crate::observe::DnsObserver::default();
+    service.attach(&plane.dns);
+    let mut wire = build_dns_query("a.example", 1);
+    let profile = IngressProfile::Udp {
+        advertised_size: 512,
+    };
+    for label in [b'a', 0xff] {
+        wire[13] = label;
+        let response = honk_dns::response::build_dns_refused(&wire);
+        let (_flow, observer) = observer(&plane.flows);
+        observer
+            .scope(async {
+                let query = crate::observe::DnsTelemetry::new(&wire, profile, true);
+                let fact = query.shared.as_ref().unwrap();
+                let was_recorded = client_scope(
+                    &query,
+                    DnsRequestMeta::EMPTY,
+                    std::pin::pin!(async {
+                        let recorded =
+                            with_lookup(|lookup| Arc::ptr_eq(&lookup.fact, fact)).unwrap_or(false);
+                        service.observe_client(
+                            &query,
+                            Some("127.0.0.1:5300".parse().unwrap()),
+                            (None, Default::default()),
+                            &response,
+                            Duration::ZERO,
+                        );
+                        recorded
+                    }),
+                )
+                .await;
+                let view = plane.dns.view();
+                let row = view.back().unwrap();
+                assert!(Arc::ptr_eq(&row.fact, fact));
+                assert_eq!(was_recorded, label == b'a');
+                assert_eq!(
+                    row.question.name,
+                    if label == b'a' {
+                        "a.example."
+                    } else {
+                        "\\255.example."
+                    }
+                );
+            })
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn headless_dns_skips_observation_storage() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_DNS_FACT_ALLOCATION_CHILD",
+        "observe::flows::dns::tests::headless_dns_skips_observation_storage",
+    ) {
+        return;
+    }
+    let wire = build_dns_query("unobserved.example", 1);
+    let observer = crate::observe::DnsObserver::default();
+    observer
+        .run(
+            None,
+            std::pin::pin!(async {
+                let measure = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+                let query = crate::observe::DnsTelemetry::new(
+                    &wire,
+                    IngressProfile::Internal,
+                    observer.recording(),
+                );
+                let cost = measure.change();
+                assert_eq!((cost.allocations, cost.bytes_allocated), (0, 0));
+                assert!(LOOKUP.try_with(|_| ()).is_err());
+                assert!(query.shared.is_none());
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn non_utf8_query_cannot_claim_complete_trace() {
     let (service, store, _api, _gate, mut calls, server) = fixture().await;
     let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -859,7 +964,7 @@ async fn dns_proxy_hostname_and_warm_tcp_keep_query_purpose_and_lineage() {
             nodes: vec![node.clone()],
             ..Default::default()
         };
-        let catalogs = crate::observe::catalog::Catalog::new(&outbound_config);
+        let catalogs = crate::observe::catalog::Catalog::from(&outbound_config);
         let catalog = catalogs.snapshot();
         let manager = collapsed.then(|| {
             let manager = Arc::new(honk_outbound::group::GroupManager::new(
@@ -895,11 +1000,10 @@ async fn dns_proxy_hostname_and_warm_tcp_keep_query_purpose_and_lineage() {
             ..Default::default()
         };
         config.routing.request.fallback = DnsRequestAction::Upstream("wire".into());
-        let router = Arc::new(DnsRouter::new_from_dns_config(&config).unwrap());
+        let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
         let pool = Arc::new(
             UpstreamPool::new_with_proxy(
                 &config.upstream,
-                router.clone(),
                 Some(Arc::new(
                     crate::proxy::ProxyRegistry::default_resolver().unwrap(),
                 )),
@@ -911,34 +1015,33 @@ async fn dns_proxy_hostname_and_warm_tcp_keep_query_purpose_and_lineage() {
         if let Some(manager) = manager {
             pool.set_group_manager_snapshot(manager);
         }
-        let service = DnsService::with_forwarder(Arc::new(DnsForwarder::new(
-            pool.clone(),
-            Arc::new(tokio::sync::Mutex::new(DnsCache::new(64))),
-            router,
-        )));
+        let service = DnsService::standalone({
+            let mut dns = (*(router)).clone();
+            dns.cache.max_size = 64;
+            crate::dns::fixtures::bound(dns, pool.clone())
+        });
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),
-            Arc::new(EventHub::new(instance.clone())),
+            Arc::new(EventCounts::default()),
         ));
         let api = recorder(instance, &store);
-        service.attach_observer(Arc::downgrade(&api));
+        service.observer.attach(&api);
         for (index, name) in ["cold.example", "warm.example"].into_iter().enumerate() {
             let (flow, _) = observer(&store);
             let observation = flow.observer(7, None, "intercepted_query").unwrap();
             let query = build_dns_query(name, 1);
             let response = tokio::time::timeout(
                 Duration::from_secs(3),
-                scope_catalog(
-                    Some(catalog.clone()),
-                    observation.scope(service.resolve(&query, IngressProfile::Internal)),
-                ),
+                DnsContext::default()
+                    .bind(Arc::downgrade(&api), Some(catalog.clone()))
+                    .scope(observation.scope(service.resolve(&query, IngressProfile::Internal))),
             )
             .await
             .unwrap()
             .unwrap();
             assert!(
-                crate::dns::response::ResponseTemplate::check(
+                honk_dns::response::ResponseTemplate::check(
                     &QueryContext::parse(&query).unwrap(),
                     &response,
                 )
@@ -1078,20 +1181,20 @@ async fn truncated_udp_keeps_both_wire_lookups_and_tcp_fallback_reason() {
             ..Default::default()
         };
         config.routing.request.fallback = DnsRequestAction::Upstream("truncated".into());
-        let router = Arc::new(DnsRouter::new_from_dns_config(&config).unwrap());
-        let pool = Arc::new(UpstreamPool::new(&config.upstream, router.clone()).unwrap());
-        let service = DnsService::with_forwarder(Arc::new(DnsForwarder::new(
-            pool.clone(),
-            Arc::new(tokio::sync::Mutex::new(DnsCache::new(64))),
-            router,
-        )));
+        let router = Arc::new(honk_config::dns::DnsConfig::clone(&config));
+        let pool = Arc::new(UpstreamPool::new(&config.upstream).unwrap());
+        let service = DnsService::standalone({
+            let mut dns = (*(router)).clone();
+            dns.cache.max_size = 64;
+            crate::dns::fixtures::bound(dns, pool.clone())
+        });
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),
-            Arc::new(EventHub::new(instance.clone())),
+            Arc::new(EventCounts::default()),
         ));
         let api = recorder(instance, &store);
-        service.attach_observer(Arc::downgrade(&api));
+        service.observer.attach(&api);
         let (flow, observer) = observer(&store);
         let query = build_dns_query("truncated.example", 1);
         let response = tokio::time::timeout(
@@ -1232,25 +1335,27 @@ async fn a_routed_dns_flow_reports_the_leaf_not_the_route() {
     let instance = Uuid::new_v4().to_string();
     let store = Arc::new(FlowStore::new(
         instance.clone(),
-        Arc::new(EventHub::new(instance.clone())),
+        Arc::new(EventCounts::default()),
     ));
     let api = recorder(instance, &store);
     let (_flow, observer) = observer(&store);
     let target: SocketAddr = "192.0.2.53:53".parse().unwrap();
-    let evidence = scope_api(
-        Arc::downgrade(&api),
-        observer.scope(async {
-            let plan = manager.selection_plan_for_target_with_health_fallback(
-                "dns-root",
-                &ScoreSelectionContext {
-                    network: SelectionNetwork::Tcp,
-                    probe_domain: ProbeDomain::Tcp,
-                    target_family: Some(IpVersion::V4),
-                    health_family: IpVersion::V4,
-                    target: None,
-                },
-                None,
-            );
+    let evidence = DnsContext::default()
+        .bind(Arc::downgrade(&api), None)
+        .scope(observer.scope(async {
+            let plan = manager
+                .dial_plan_for_target(
+                    "dns-root",
+                    &ScoreSelectionContext {
+                        network: SelectionNetwork::Tcp,
+                        probe_domain: ProbeDomain::Tcp,
+                        target_family: Some(IpVersion::V4),
+                        health_family: IpVersion::V4,
+                        target: None,
+                    },
+                    None,
+                )
+                .0;
             let picked = plan.entries.into_iter().next().unwrap();
             let dialed = manager.own_target(Target {
                 node: picked.node,
@@ -1265,10 +1370,9 @@ async fn a_routed_dns_flow_reports_the_leaf_not_the_route() {
                 target,
                 Default::default(),
             )
-        }),
-    )
-    .await
-    .unwrap();
+        }))
+        .await
+        .unwrap();
     assert_eq!(
         evidence.leaf_node_id.as_deref(),
         Some(honk_config::config::DIRECT_NODE_ID.to_string().as_str())
@@ -1292,7 +1396,7 @@ async fn a_routed_direct_leaf_dials_as_a_proxy_server() {
     let instance = Uuid::new_v4().to_string();
     let store = Arc::new(FlowStore::new(
         instance.clone(),
-        Arc::new(EventHub::new(instance)),
+        Arc::new(EventCounts::default()),
     ));
     let (_flow, observer) = observer(&store);
     let purpose = |routed: bool| {
@@ -1306,4 +1410,59 @@ async fn a_routed_direct_leaf_dials_as_a_proxy_server() {
     };
     assert_eq!(purpose(true).await, Some("proxy_server"));
     assert_ne!(purpose(false).await, Some("proxy_server"));
+}
+
+#[tokio::test]
+async fn flat_rule_and_resolver_response_are_bound_to_the_executing_branch() {
+    let (_, store, api, _, _, server) = fixture().await;
+    server.abort();
+    let _ = server.await;
+    let config=honk_config::parser::parse_dae_config("dns {\n upstream { local: 'udp://127.0.0.1:53' -> direct }\n resolver {\n checked: local\n -> response {\n rcode(0) -> accept\n fallback: reject(nodata)\n }\n }\n routing {\n qtype(a) -> parallel(checked, local)\n fallback: local\n }\n}").unwrap();
+    struct Reply;
+    #[async_trait::async_trait]
+    impl crate::dns::fixtures::WireFixture for Reply {
+        async fn answer(&self, _: &str, wire: &[u8]) -> anyhow::Result<Vec<u8>> {
+            let q = QueryContext::parse(wire)?;
+            Ok(honk_dns::response::make_address_response(
+                wire,
+                &q,
+                &["192.0.2.3".parse()?],
+                30,
+            ))
+        }
+    }
+    let service =
+        DnsService::standalone(crate::dns::fixtures::scripted(config.dns, Arc::new(Reply)));
+    service.observer.attach(&api);
+    let (flow, obs) = observer(&store);
+    obs.scope(service.resolve(
+        &build_dns_query("observed.test", 1),
+        IngressProfile::Internal,
+    ))
+    .await
+    .unwrap();
+    let view = detail(&store, &flow);
+    let event = view["trace"]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["data"]["event"] == "query")
+        .unwrap();
+    let steps = event["data"]["steps"].as_array().unwrap();
+    assert!(event["data"]["lookup_id"].is_string());
+    assert_eq!(steps[0], serde_json::json!({"step":"rule","value":0}));
+    let lane = steps
+        .iter()
+        .position(|s| s["step"] == "enter" && s["value"]["lane"] == 0)
+        .unwrap();
+    let within = &steps[lane + 1..];
+    let end = within.iter().position(|s| s["step"] == "leave").unwrap();
+    assert!(within[..end].iter().any(|s| s["step"] == "response"
+        && s["value"]["resolver"] == "checked"
+        && s["value"]["rule"] == 0
+        && s["value"]["table"].is_u64()));
+    assert_eq!(
+        steps.last().unwrap(),
+        &serde_json::json!({"step":"branch","value":0})
+    );
 }

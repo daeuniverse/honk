@@ -74,12 +74,6 @@ impl std::os::fd::AsFd for ObservedTcp {
     }
 }
 
-impl std::os::fd::AsRawFd for ObservedTcp {
-    fn as_raw_fd(&self) -> std::os::fd::RawFd {
-        std::os::fd::AsRawFd::as_raw_fd(&self.inner)
-    }
-}
-
 impl ObservedTcp {
     pub(crate) fn new(inner: TcpStream) -> Self {
         let pressure = TcpPressure::new(&inner);
@@ -90,20 +84,21 @@ impl ObservedTcp {
         }
     }
 
+    pub(crate) fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.inner.peer_addr().ok()
+    }
+
     pub(crate) fn activate(&mut self) {
         self.active = true;
         self.pressure.observe(&self.inner);
     }
 
     fn observe(&mut self) {
-        if self.active {
-            self.pressure.observe(&self.inner);
-        }
+        self.raw_parts().1.observe();
     }
 
     /// Lends the socket to a relay that bypasses this wrapper's I/O while
     /// keeping its pressure sampler attached to the same carrier.
-    #[cfg(feature = "rprx")]
     pub(crate) fn raw_parts(&mut self) -> (&TcpStream, RawObserver<'_>) {
         let Self {
             inner,
@@ -122,14 +117,12 @@ impl ObservedTcp {
 }
 
 /// Pressure sampling for I/O performed directly on a lent [`ObservedTcp`] socket.
-#[cfg(feature = "rprx")]
 pub struct RawObserver<'a> {
     socket: &'a TcpStream,
     pressure: &'a mut TcpPressure,
     active: bool,
 }
 
-#[cfg(feature = "rprx")]
 impl RawObserver<'_> {
     /// Call after the lent socket made progress; sampling keeps its one-second gate.
     pub fn observe(&mut self) {

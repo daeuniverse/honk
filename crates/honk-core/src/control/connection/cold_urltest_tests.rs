@@ -1,40 +1,38 @@
 use super::score::COLD_URLTEST_STAGGER;
 use super::*;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 #[tokio::test(start_paused = true)]
 async fn cold_urltest_releases_candidates_progressively_and_cancels_waiters() {
-    let started = Arc::new(AtomicUsize::new(0));
-    let mut tasks = tokio::task::JoinSet::new();
-    for index in 0..3 {
-        let started = Arc::clone(&started);
-        tasks.spawn(async move {
-            wait_for_cold_urltest_release(index).await;
-            started.fetch_add(1, Ordering::AcqRel);
-        });
+    let started = std::sync::atomic::AtomicUsize::new(0);
+    let deadline = tokio::time::Instant::now() + COLD_URLTEST_STAGGER * 4;
+    let race = crate::control::race::race_staggered(
+        3,
+        deadline,
+        |i| score::tcp_release(i, true),
+        |_| true,
+        |_| {
+            Ok(async {
+                started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::future::pending::<()>().await
+            })
+        },
+        |_, (), _| Ok(None::<()>),
+        |_| {},
+    );
+    let mut race = Box::pin(race);
+    for expected in [1, 2] {
+        assert!(futures::poll!(&mut race).is_pending());
+        assert_eq!(started.load(std::sync::atomic::Ordering::Relaxed), expected);
+        if expected == 1 {
+            tokio::time::advance(COLD_URLTEST_STAGGER).await;
+        }
     }
-    tokio::task::yield_now().await;
-    assert_eq!(
-        started.load(Ordering::Acquire),
-        1,
-        "only the first candidate is immediate"
-    );
-    tokio::time::advance(COLD_URLTEST_STAGGER).await;
-    tokio::task::yield_now().await;
-    assert_eq!(
-        started.load(Ordering::Acquire),
-        2,
-        "the second candidate releases after one delay"
-    );
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    drop(race);
     tokio::time::advance(COLD_URLTEST_STAGGER * 2).await;
-    tokio::task::yield_now().await;
     assert_eq!(
-        started.load(Ordering::Acquire),
+        started.load(std::sync::atomic::Ordering::Relaxed),
         2,
-        "cancelled unreleased candidate must not start"
+        "unreleased loser must not start"
     );
 }
 
@@ -55,7 +53,7 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
     };
     let control = crate::control::tests::support::control_plane(config);
     let mut handle = control.spawn_handle();
-    let manager = handle.group_manager.read().clone();
+    let manager = handle.published.load().group_manager.clone();
     let generation = Arc::new(
         honk_outbound::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
             &nodes, 1, 4, 0, false, None,
@@ -67,10 +65,9 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
     for _ in 0..2 {
         let result = handle
             .race_candidates(
-                &[
-                    &OwnedTarget::node(blocked.clone()),
-                    &OwnedTarget::node(alternate.clone()),
-                ],
+                &nodes
+                    .clone()
+                    .map(|n| ResolvedCandidate::unscored(OwnedTarget::node(n))),
                 "192.0.2.1:443".parse().unwrap(),
                 None,
                 "proxy",
@@ -78,21 +75,18 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
                 None,
                 Duration::from_millis(50),
                 tokio::time::Instant::now() + Duration::from_secs(1),
-                Arc::clone(&generation),
+                &generation,
                 &manager,
                 IpVersion::V4,
                 Default::default(),
-                &HashMap::new(),
                 true,
-                #[cfg(feature = "native-api")]
-                &HashMap::new(),
-                #[cfg(feature = "native-api")]
                 &ConnectionObservation::default(),
             )
             .await;
         assert!(
             handle
                 .alive_set
+                .store()
                 .is_alive_for(blocked.id, ProbeDomain::Tcp, IpVersion::V4)
         );
         let Err(error) = result else {
@@ -109,8 +103,6 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
             .await
             .is_err()
     );
-    // The real pool factory needs scheduling; an uncompleted refusal may lose.
-    // Return its completed error synchronously to exercise the winner veto.
     struct CompletedRefusal(parking_lot::Mutex<Option<anyhow::Error>>);
 
     #[async_trait::async_trait]
@@ -122,6 +114,16 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
             _target_domain: Option<&str>,
             _connect_timeout: Duration,
         ) -> anyhow::Result<crate::proxy::ProxyStream> {
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut yielded, true) {
+                    std::task::Poll::Ready(())
+                } else {
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                }
+            })
+            .await;
             Err(self.0.lock().take().expect("one completed refusal"))
         }
     }
@@ -143,21 +145,17 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
     handle
         .connection_pool
         .deposit_ready(
-            generation.generation(),
+            honk_outbound::util::current_network_epoch(),
             &key,
-            crate::proxy::ProxyStream {
-                stream: Box::new(tcp),
-                target_addr: target,
-                target_domain: None,
-            },
+            crate::proxy::ProxyStream::new(Box::new(tcp), target, None),
         )
         .await;
+    // Poll the refusal first so it wakes behind the pooled alternate. The drain must
+    // then veto the provisional winner and drop its stream, not start a new dial.
     let result = handle
         .race_candidates(
-            &[
-                &OwnedTarget::node(alternate.clone()),
-                &OwnedTarget::node(blocked.clone()),
-            ],
+            &[blocked.clone(), alternate.clone()]
+                .map(|n| ResolvedCandidate::unscored(OwnedTarget::node(n))),
             target,
             None,
             "proxy",
@@ -165,15 +163,11 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
             None,
             Duration::from_millis(50),
             tokio::time::Instant::now() + Duration::from_secs(1),
-            Arc::clone(&generation),
+            &generation,
             &manager,
             IpVersion::V4,
             Default::default(),
-            &HashMap::new(),
             false,
-            #[cfg(feature = "native-api")]
-            &HashMap::new(),
-            #[cfg(feature = "native-api")]
             &ConnectionObservation::default(),
         )
         .await;
@@ -187,6 +181,7 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
     assert!(
         handle
             .alive_set
+            .store()
             .is_alive_for(blocked.id, ProbeDomain::Tcp, IpVersion::V4)
     );
     assert!(handle.connection_pool.acquire_ready(&key).await.is_none());
@@ -200,5 +195,44 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
         .unwrap(),
         0,
     );
+    let mut registry = ProxyRegistry::new();
+    registry.register(honk_outbound::proxy::ProtocolEntry::new(
+        alternate.protocol(),
+        Arc::new(honk_outbound::proxy::socks5::Socks5Handler::new()),
+    ));
+    handle.proxy_registry = Arc::new(registry);
+    let tcp = tokio::net::TcpStream::connect(server).await.unwrap();
+    let (_peer, _) = listener.accept().await.unwrap();
+    handle
+        .connection_pool
+        .deposit_ready(
+            honk_outbound::util::current_network_epoch(),
+            &key,
+            crate::proxy::ProxyStream::new(Box::new(tcp), target, None),
+        )
+        .await;
+    let rows = nodes.map(|n| ResolvedCandidate::unscored(OwnedTarget::node(n)));
+    let winner = handle
+        .race_candidates(
+            &rows,
+            target,
+            None,
+            "proxy",
+            crate::stats::OutboundKind::Group,
+            None,
+            Duration::from_millis(100),
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            &generation,
+            &manager,
+            IpVersion::V4,
+            Default::default(),
+            true,
+            &ConnectionObservation::default(),
+        )
+        .await
+        .unwrap()
+        .expect("a missing handler must not veto the sibling");
+    assert_eq!(winner.index, 1);
+    drop(winner);
     generation.shutdown().await;
 }

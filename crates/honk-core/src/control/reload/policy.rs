@@ -100,12 +100,25 @@ pub(crate) fn restart_required_changes(
     current_udp_check_dns: &[String],
 ) -> Vec<RestartField> {
     let mut changed = Vec::new();
+    if !current.same_device_setup(candidate) {
+        changed.push(field!("datapath"));
+    }
     let dns_bind_changed = match (current.dns.bind_endpoint(), candidate.dns.bind_endpoint()) {
         (Ok(current), Ok(candidate)) => current != candidate,
         _ => current.dns.bind != candidate.dns.bind,
     };
     if dns_bind_changed {
         changed.push(field!("dns.bind"));
+    }
+    let capacity = |config: &Config| {
+        config
+            .dns
+            .cache
+            .max_size
+            .clamp(1, honk_dns::cache::MAX_CACHE_ENTRIES)
+    };
+    if capacity(current) != capacity(candidate) {
+        changed.push(field!("dns.cache.size"));
     }
     let old_global = &current.global;
     let new_global = &candidate.global;
@@ -254,6 +267,26 @@ fn udp_probe_input_changed(current: &[String], candidate: &[String]) -> bool {
 #[cfg(test)]
 mod syslog_tests {
     use super::*;
+
+    #[test]
+    fn effective_dns_cache_size_is_restart_only() {
+        let current = Config::default();
+        let check = |current: &Config, size| {
+            let mut next = current.clone();
+            next.dns.cache.max_size = size;
+            restart_required_changes(
+                current,
+                &next,
+                None,
+                None,
+                current.global.effective_udp_check_dns(),
+            )
+        };
+        assert_eq!(check(&current, 42), [field!("dns.cache.size")]);
+        let mut current = current;
+        current.dns.cache.max_size = usize::MAX;
+        assert!(check(&current, honk_dns::cache::MAX_CACHE_ENTRIES).is_empty());
+    }
 
     #[test]
     fn dns_syslog_settings_require_restart() {

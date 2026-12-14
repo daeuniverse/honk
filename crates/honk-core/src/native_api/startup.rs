@@ -6,6 +6,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
+use anyhow::Context;
+
 use tokio::sync::mpsc;
 use tracing::info;
 
@@ -16,12 +18,140 @@ use super::observation::NativeObservation;
 use super::store::{DatabaseStartup, SourceStore};
 use super::{NativeServer, NativeState};
 use crate::configuration::SourceUpdate;
-use crate::control::{ControlCommand, ControlPlane, EnginePhase};
+use crate::control::{ControlCommand, ControlPlane};
 use crate::subscription::SubscriptionSupervisorHandle;
+
+pub(crate) struct DaemonSurface {
+    source: super::store::startup::DaemonSource,
+    binding: LogBinding,
+    engine: EngineLevel,
+    observation: Option<Arc<NativeObservation>>,
+    runtime: Option<NativeRuntime>,
+}
+
+impl DaemonSurface {
+    pub(crate) fn install<S, C: 'static, F: 'static>(
+        source: super::store::startup::DaemonSource,
+        registry: S,
+        console: tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, C>,
+        file: Option<tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, F>>,
+        filter: tracing_subscriber::EnvFilter,
+    ) -> Self
+    where
+        S: tracing::Subscriber
+            + for<'a> tracing_subscriber::registry::LookupSpan<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        use tracing_subscriber::prelude::*;
+        let (layer, binding) = super::logs::tracing_layer();
+        let mut engine = EngineLevel::default();
+        engine.push(console, filter.clone());
+        if let Some(file) = file {
+            engine.push(file, filter);
+        }
+        registry.with(layer).init();
+        Self {
+            source,
+            binding,
+            engine,
+            observation: None,
+            runtime: None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::DaemonManagement for DaemonSurface {
+    fn database(&self) -> Option<(Arc<crate::state::StateDb>, &Path)> {
+        self.source
+            .database
+            .as_ref()
+            .map(|db| (db.store.state(), db.store.entry()))
+    }
+    fn record_database(&mut self) -> anyhow::Result<()> {
+        if let Some(db) = &mut self.source.database {
+            db.record()?;
+        }
+        Ok(())
+    }
+    async fn observation(
+        &mut self,
+        plane: &ControlPlane,
+    ) -> (
+        Arc<crate::observe::Observation>,
+        Arc<dyn crate::observe::Owner>,
+    ) {
+        let observation =
+            NativeObservation::for_plane(plane, super::AdmissionProfile::Daemon).await;
+        self.observation = Some(observation.clone());
+        (observation.core.clone(), observation)
+    }
+    fn attach_provider(&self, auto_update: Arc<std::sync::atomic::AtomicBool>) {
+        *self
+            .observation
+            .as_ref()
+            .expect("source recorders attached")
+            .providers
+            .auto_update
+            .write() = Some(auto_update);
+    }
+    async fn start(&mut self, plane: &mut ControlPlane) -> anyhow::Result<()> {
+        let observation = self
+            .observation
+            .take()
+            .expect("native observation attached before binding");
+        self.runtime = Some(
+            NativeRuntime::start(
+                plane,
+                observation,
+                self.source.started_at,
+                self.source.started,
+                std::mem::take(&mut self.engine),
+                &self.binding,
+            )
+            .await?,
+        );
+        Ok(())
+    }
+    async fn configuration(
+        &mut self,
+        plane: &mut ControlPlane,
+        entry: &Path,
+        commands: mpsc::Sender<ControlCommand>,
+        subscriptions: SubscriptionSupervisorHandle,
+        caches: bool,
+    ) -> Box<dyn Fn() -> bool + Send> {
+        let service = self
+            .runtime
+            .as_mut()
+            .expect("native listener bound before configuration")
+            .start_configuration(
+                plane,
+                self.source.database.take(),
+                self.source.sources.take(),
+                entry,
+                commands,
+                (subscriptions, caches),
+            )
+            .await;
+        Box::new(move || service.request_sighup().is_ok())
+    }
+    async fn shutdown(&mut self, failed: Option<&ControlPlane>) {
+        self.runtime
+            .take()
+            .expect("native listener bound before shutdown")
+            .shutdown(failed)
+            .await;
+    }
+}
 
 /// The native listener and, once started, the configuration coordinator.
 pub(crate) struct NativeRuntime {
     server: NativeServer,
+    #[cfg(test)]
+    pub(crate) listen: std::net::SocketAddr,
     observation: Arc<NativeObservation>,
     /// The coordinator's shutdown; its type is private to `config`.
     stop_configuration: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
@@ -37,17 +167,10 @@ impl NativeRuntime {
         engine_level: EngineLevel,
         log_binding: &LogBinding,
     ) -> anyhow::Result<Self> {
-        let listen = control_plane
-            .config_handle()
-            .read()
-            .await
-            .experimental
-            .native_api
-            .listen
-            .clone();
-        let listener = tokio::net::TcpListener::bind(&listen)
-            .await
-            .map_err(|_| anyhow::anyhow!("native API listener bind failed"))?;
+        let listener = {
+            let config = control_plane.published().load().config.clone();
+            bind_listener(&config).context("native API listener bind failed")?
+        };
         let listen = listener.local_addr()?;
         let state = NativeState::with_observation(
             control_plane,
@@ -64,6 +187,8 @@ impl NativeRuntime {
         info!(target: "honk_core", %listen, message = "native API listener ready");
         Ok(Self {
             server,
+            #[cfg(test)]
+            listen,
             observation,
             stop_configuration: None,
         })
@@ -77,10 +202,10 @@ impl NativeRuntime {
         sources: Option<SourceUpdate>,
         config_path: &Path,
         commands: mpsc::Sender<ControlCommand>,
-        subscriptions: SubscriptionSupervisorHandle,
+        (subscriptions, caches): (SubscriptionSupervisorHandle, bool),
     ) -> Arc<ConfigService> {
         let observation = &self.observation;
-        observation.providers.attach(subscriptions.clone());
+        observation.providers.attach(subscriptions.clone(), caches);
         let service = observation.configuration.clone();
         remove_stale_temporaries(sources.as_ref(), config_path);
         let store = match database {
@@ -98,10 +223,9 @@ impl NativeRuntime {
                 store,
                 sources,
                 honk_config::paths::data_dir().to_path_buf(),
-                control_plane.config_handle(),
+                control_plane.published(),
                 control_plane.log_files(),
                 control_plane.startup_downgrades(),
-                control_plane.diagnostics_handle(),
                 commands,
                 subscriptions,
             )
@@ -111,21 +235,24 @@ impl NativeRuntime {
     }
 
     /// Stops the coordinator, publishes a failed run, then stops the listener.
-    pub(crate) async fn shutdown(native: Option<Self>, control_plane: &ControlPlane, failed: bool) {
-        let (server, stop_configuration) = match native {
-            Some(native) => (Some(native.server), native.stop_configuration),
-            None => (None, None),
-        };
-        if let Some(stop) = stop_configuration {
+    pub(crate) async fn shutdown(self, failed: Option<&ControlPlane>) {
+        if let Some(stop) = self.stop_configuration {
             stop.await;
         }
-        if failed {
-            control_plane.publish_phase(EnginePhase::Failed);
-        }
-        if let Some(server) = server {
-            server.shutdown().await;
-        }
+        crate::publish_failure(failed).await;
+        self.server.shutdown().await;
     }
+}
+
+fn bind_listener(config: &honk_config::Config) -> std::io::Result<tokio::net::TcpListener> {
+    let listen = config
+        .experimental
+        .native_api
+        .listen
+        .parse::<std::net::SocketAddr>()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    honk_outbound::util::bind_tcp_listener(listen, config.required_socket_mark())
+        .and_then(tokio::net::TcpListener::from_std)
 }
 
 /// Sweeps every directory a configuration or geodata write stages into; runs before the
@@ -152,5 +279,56 @@ fn remove_stale_temporaries(sources: Option<&SourceUpdate>, config_path: &Path) 
         for path in config_write::remove_stale_temporaries(directory) {
             info!(target: "honk_core", path = %path.display(), message = "removed stale configuration write temporary file");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "packet-ebpf"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires real SO_MARK in the disposable VM; run via just test-netns"]
+    fn netns_tun_listener_marks_accepted_sockets() {
+        std::thread::spawn(|| {
+            crate::test_support::netns::enter_with_loopback().unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut config = honk_config::parser::parse_dae_config(
+                        "global { nfqueue_enable: false }\n\
+                         datapath {\n tun {\n\
+                         name: honk0\n address4: 198.18.0.1/32\n table: 202\n\
+                         rule_priority: 10000\n capture { 0.0.0.0/0 }\n }\n }",
+                    )
+                    .unwrap();
+                    config.global.so_mark_from_dae = 0x37ff_ffff;
+                    for listen in ["127.0.0.1:0", "[::1]:0"] {
+                        config.experimental.native_api.listen = listen.into();
+                        let listener = bind_listener(&config).unwrap();
+                        assert_eq!(
+                            socket2::SockRef::from(&listener).mark().unwrap(),
+                            config.global.effective_so_mark()
+                        );
+                        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                            let client =
+                                tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                                    .await
+                                    .unwrap();
+                            let (accepted, _) = listener.accept().await.unwrap();
+                            assert_eq!(
+                                socket2::SockRef::from(&accepted).mark().unwrap(),
+                                config.global.effective_so_mark()
+                            );
+                            drop(client);
+                        })
+                        .await
+                        .unwrap();
+                    }
+                });
+        })
+        .join()
+        .unwrap();
     }
 }

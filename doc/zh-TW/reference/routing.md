@@ -2,6 +2,8 @@
 
 `routing { ... }` 按順序匹配流量，再把命中的流量交給指定的出站。
 
+XDP 閘道命中可信入口共用的 DNS 事實後，Rule 模式的一般無 mark `direct` 在 `ip`、`domain`、`domain+`、`domain++` 下均可將純 TCP SYN 或完整 UDP 資料包交給核心路由。目的埠 53 不接受這種放行；可靜態判定的 `direct(must)` 不變。
+
 ## 完整範例
 
 ```dae
@@ -87,6 +89,8 @@ routing {
 `pname(...)` 把子串模式按 15 位元組正規化，再匹配 `argv[0]` 裡執行檔的 basename。
 
 執行時沒有 BTF 偏移，或沒有 verifier 允許的核心 argv 存取方式時，cgroup hook 同步改用呼叫執行緒的 `comm`。只匹配 honk 所在主機上的行程，不匹配 LAN 用戶端上的應用。
+
+TUN 中使用 `pname` 或其否定形式，須同時設定 `host_facts: true` 與 `queues: 1`。行程事實來自確有該資訊的已驗證應用程式 socket Host 紀錄。純封包與缺少該項事實的紀錄只符合否定條件。純封包可包含本機發起或轉送的流量。請參閱 [Linux TUN Endpoint](./global.md#linux-tun-endpoint)。
 
 ```dae
 routing {

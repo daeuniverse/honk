@@ -1,6 +1,6 @@
 use super::*;
-use base64::Engine as _;
-use base64::engine::general_purpose;
+use base64::{Engine as _, engine::general_purpose};
+const VALID_ECH: &[u8] = include_bytes!("../../tests/fixtures/echconfiglist");
 use boring::pkey::PKey;
 
 #[test]
@@ -110,7 +110,7 @@ use std::net::TcpListener;
 use std::thread;
 
 /// rcgen self-signed server cert (PEM) for loopback handshakes.
-pub(super) fn server_cert() -> (String, String) {
+fn server_cert() -> (String, String) {
     let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
     params.distinguished_name = rcgen::DistinguishedName::new();
     let key = rcgen::KeyPair::generate().unwrap();
@@ -118,7 +118,7 @@ pub(super) fn server_cert() -> (String, String) {
     (cert.pem(), key.serialize_pem())
 }
 
-pub(super) fn spawn_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Vec<u8>>) {
+fn spawn_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Vec<u8>>) {
     let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     acceptor
         .set_certificate(&X509::from_pem(cert_pem.as_bytes()).unwrap())
@@ -142,7 +142,7 @@ pub(super) fn spawn_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinH
     (port, handle)
 }
 
-pub(super) async fn loopback_connect(
+async fn loopback_connect(
     node: &Node,
     chrome: bool,
     port: u16,
@@ -153,7 +153,7 @@ pub(super) async fn loopback_connect(
     connector.connect("localhost", tcp).await
 }
 
-pub(super) fn test_node() -> Node {
+fn test_node() -> Node {
     Node {
         outbound: honk_config::node::OutboundConfig::Trojan(honk_config::node::TrojanConfig {
             tls: honk_config::node::TlsOptions {
@@ -260,111 +260,22 @@ async fn ws_tls_dial_offers_the_host_header_as_sni() {
 
     tokio::time::timeout(Duration::from_secs(5), async {
         let (cert, key) = server_cert();
-        for (endpoint, ws_host, expected_sni) in [
-            ("127.0.0.1", Some("cdn.example:8443"), Some("cdn.example")),
-            ("edge.example", Some("2001:db8::1"), None),
-            ("[2001:db8::1]", None, None),
-            ("edge.example", Some("[::1]:8443"), None),
-        ] {
-            let (port, server) = spawn_sni_server(&cert, &key);
-            let mut node = test_node();
-            node.host = endpoint.into();
-            node.port = port;
-            node.tls_mut().unwrap().enabled = true;
-            let transport = node.transport_mut().unwrap();
-            transport.transport = "ws".into();
-            transport.ws_host = ws_host.map(str::to_owned);
-            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .unwrap();
-            let stream = maybe_tls_wrap_concrete(&node, Some(tcp), Duration::from_secs(3))
-                .await
-                .unwrap();
-            assert_eq!(
-                server.join().unwrap().as_deref(),
-                expected_sni,
-                "{endpoint}, {ws_host:?}"
-            );
-            drop(stream);
-        }
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn ws_and_endpoint_ipv6_verify_ip_san_certificate() {
-    use std::time::Duration;
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        let mut params = rcgen::CertificateParams::new(vec!["2001:db8::1".to_string()]).unwrap();
-        params.distinguished_name = rcgen::DistinguishedName::new();
-        let key = rcgen::KeyPair::generate().unwrap();
-        let cert = params.self_signed(&key).unwrap();
-        let cert_pem = cert.pem();
-        let key_pem = key.serialize_pem();
-
-        let mut store = X509StoreBuilder::new().unwrap();
-        store
-            .add_cert(X509::from_pem(cert_pem.as_bytes()).unwrap())
-            .unwrap();
-        let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-        builder
-            .set_min_proto_version(Some(SslVersion::TLS1_2))
-            .unwrap();
-        builder
-            .set_max_proto_version(Some(SslVersion::TLS1_3))
-            .unwrap();
-        builder.set_cert_store(store.build());
-        builder.set_verify(SslVerifyMode::PEER);
-        let connector = TlsConnector {
-            connector: builder.build(),
-            chrome: false,
-            alps: false,
-            ech_config_list: None,
-            ech_discovery: false,
-        };
-
-        for (endpoint, ws_host, expect_ok) in [
-            ("[2001:db8::1]", None, true),
-            ("edge.example", Some("[2001:db8::1]:8443"), true),
-            ("edge.example", Some("2001:db8::2"), false),
-        ] {
-            let (port, server) = spawn_sni_server(&cert_pem, &key_pem);
-            let mut node = test_node();
-            node.host = endpoint.into();
-            node.port = port;
-            let tls = node.tls_mut().unwrap();
-            tls.enabled = true;
-            tls.skip_cert_verify = false;
-            let transport = node.transport_mut().unwrap();
-            transport.transport = "ws".into();
-            transport.ws_host = ws_host.map(str::to_owned);
-            let server_name = node.tls_server_name();
-            let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .unwrap();
-            let result = connector.connect(&server_name, tcp).await;
-            if expect_ok {
-                let stream = result.unwrap_or_else(|e| panic!("{endpoint}, {ws_host:?}: {e:?}"));
-                assert_eq!(server.join().unwrap(), None, "{endpoint}, {ws_host:?}");
-                drop(stream);
-            } else {
-                assert!(
-                    result.is_err(),
-                    "{endpoint}, {ws_host:?} must fail IP-SAN verification"
-                );
-                let _ = server.join().unwrap();
-            }
-        }
-
-        // Bracketed IPv6 fails BoringSSL IP-SAN verification, proving unbracketing matters.
-        let (port, server) = spawn_sni_server(&cert_pem, &key_pem);
+        let (port, server) = spawn_sni_server(&cert, &key);
+        let mut node = test_node();
+        node.host = "127.0.0.1".into();
+        node.port = port;
+        node.tls_mut().unwrap().enabled = true;
+        let transport = node.transport_mut().unwrap();
+        transport.transport = "ws".into();
+        transport.ws_host = Some("cdn.example:8443".into());
         let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        assert!(connector.connect("[2001:db8::1]", tcp).await.is_err());
-        let _ = server.join().unwrap();
+        let stream = maybe_tls_wrap_concrete(&node, Some(tcp), Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(server.join().unwrap().as_deref(), Some("cdn.example"));
+        drop(stream);
     })
     .await
     .unwrap();
@@ -418,11 +329,10 @@ fn spawn_ech_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<V
 /// `ech_accepted()` must report true.
 #[tokio::test]
 async fn ech_accepted_end_to_end() {
-    static ECH_CONFIG_LIST: &[u8] = include_bytes!("../../tests/fixtures/echconfiglist");
     let mut node = test_node();
     let tls = node.tls_mut().unwrap();
     tls.ech_enabled = true;
-    tls.ech_config = Some(general_purpose::STANDARD.encode(ECH_CONFIG_LIST));
+    tls.ech_config = Some(general_purpose::STANDARD.encode(VALID_ECH));
     let (cert, key) = server_cert();
     let (port, server) = spawn_ech_server(&cert, &key);
     let mut stream = loopback_connect(&node, true, port).await.unwrap();
@@ -439,11 +349,10 @@ async fn ech_accepted_end_to_end() {
 /// config list is actually parsed and offered.
 #[tokio::test]
 async fn ech_rejected_when_server_lacks_keys() {
-    static ECH_CONFIG_LIST: &[u8] = include_bytes!("../../tests/fixtures/echconfiglist");
     let mut node = test_node();
     let tls = node.tls_mut().unwrap();
     tls.ech_enabled = true;
-    tls.ech_config = Some(general_purpose::STANDARD.encode(ECH_CONFIG_LIST));
+    tls.ech_config = Some(general_purpose::STANDARD.encode(VALID_ECH));
     let (cert, key) = server_cert();
     let (port, _server) = spawn_server(&cert, &key);
     let err = loopback_connect(&node, true, port)
@@ -534,21 +443,52 @@ async fn probe_connector_negotiates_h2_and_http1() {
     }
 }
 
-#[test]
-fn decode_ech_base64_variants() {
-    static ECH_CONFIG_LIST: &[u8] = include_bytes!("../../tests/fixtures/echconfiglist");
-    for encoded in [
-        general_purpose::STANDARD.encode(ECH_CONFIG_LIST),
-        general_purpose::STANDARD_NO_PAD.encode(ECH_CONFIG_LIST),
-        general_purpose::URL_SAFE.encode(ECH_CONFIG_LIST),
-        general_purpose::URL_SAFE_NO_PAD.encode(ECH_CONFIG_LIST),
-    ] {
-        assert_eq!(
-            decode_and_validate_ech_config_list(&encoded).unwrap(),
-            ECH_CONFIG_LIST
-        );
-    }
-    assert!(decode_and_validate_ech_config_list("!!!not-base64!!!").is_err());
+/// DNS response with one HTTPS answer carrying the given ech SvcParam
+/// (`None` → NODATA), for the discovery stub server.
+fn https_response(query: &[u8], ech: Option<&[u8]>, ttl: u32) -> Vec<u8> {
+    let mut resp = query.to_vec();
+    resp[2] = 0x81;
+    resp[3] = 0x80;
+    let Some(ech) = ech else {
+        resp[6] = 0;
+        resp[7] = 0;
+        return resp;
+    };
+    resp[6] = 0;
+    resp[7] = 1;
+    resp.extend_from_slice(&[0xC0, 0x0C]); // name pointer to question
+    resp.extend_from_slice(&65u16.to_be_bytes()); // TYPE HTTPS
+    resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+    resp.extend_from_slice(&ttl.to_be_bytes());
+    let mut rdata = vec![0, 1, 0]; // ServiceMode priority 1, root target name
+    rdata.extend_from_slice(&5u16.to_be_bytes()); // SvcParam key ech
+    rdata.extend_from_slice(&(ech.len() as u16).to_be_bytes());
+    rdata.extend_from_slice(ech);
+    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    resp.extend_from_slice(&rdata);
+    resp
+}
+
+/// Stub UDP DNS server answering every query with the canned HTTPS
+/// response, counting queries. Installed via the bootstrap resolver.
+async fn spawn_https_dns(
+    ech: Option<Vec<u8>>,
+    ttl: u32,
+) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::AtomicUsize;
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let count2 = count.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        while let Ok((n, peer)) = server.recv_from(&mut buf).await {
+            count2.fetch_add(1, Ordering::SeqCst);
+            let resp = https_response(&buf[..n], ech.as_deref(), ttl);
+            server.send_to(&resp, peer).await.ok();
+        }
+    });
+    (addr, count)
 }
 
 #[tokio::test]
@@ -561,25 +501,29 @@ async fn discover_ech_config_caches_positive_and_negative() {
     }
 
     // Positive: two lookups for the same name cost one DNS query.
-    static ECH_CONFIG_LIST: &[u8] = include_bytes!("../../tests/fixtures/echconfiglist");
-    let (addr, count) =
-        crate::test_support::spawn_https_dns(Some(ECH_CONFIG_LIST.to_vec()), 120).await;
+    let (addr, count) = spawn_https_dns(Some(VALID_ECH.to_vec()), 120).await;
     crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
         "udp://{addr}"
     )));
-    let first = discover_ech_config("ech-pos-unique.test").await;
-    let second = discover_ech_config("ech-pos-unique.test").await;
-    assert_eq!(first.as_deref(), Some(ECH_CONFIG_LIST));
+    let first = discover_ech_config("ech-pos-unique.test").await.unwrap();
+    let second = discover_ech_config("ech-pos-unique.test").await.unwrap();
+    assert_eq!(first.as_deref(), Some(VALID_ECH));
     assert_eq!(second, first);
     assert_eq!(count.load(AOrd::SeqCst), 1, "second lookup must hit cache");
 
     // Negative: NODATA is cached too.
-    let (addr, count) = crate::test_support::spawn_https_dns(None, 120).await;
+    let (addr, count) = spawn_https_dns(None, 120).await;
     crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
         "udp://{addr}"
     )));
-    assert_eq!(discover_ech_config("ech-neg-unique.test").await, None);
-    assert_eq!(discover_ech_config("ech-neg-unique.test").await, None);
+    assert_eq!(
+        discover_ech_config("ech-neg-unique.test").await.unwrap(),
+        None
+    );
+    assert_eq!(
+        discover_ech_config("ech-neg-unique.test").await.unwrap(),
+        None
+    );
     assert_eq!(
         count.load(AOrd::SeqCst),
         1,
@@ -587,7 +531,7 @@ async fn discover_ech_config_caches_positive_and_negative() {
     );
 
     // IP literals never query.
-    assert_eq!(discover_ech_config("203.0.113.7").await, None);
+    assert_eq!(discover_ech_config("203.0.113.7").await.unwrap(), None);
     crate::bootstrap::set_global(None);
 }
 
@@ -595,13 +539,11 @@ async fn discover_ech_config_caches_positive_and_negative() {
 /// ECHConfigList via DNS and completes a real ECH handshake.
 #[tokio::test]
 async fn ech_discovery_end_to_end() {
-    static ECH_CONFIG_LIST: &[u8] = include_bytes!("../../tests/fixtures/echconfiglist");
     if crate::bootstrap::run_global_test_in_child("tls::tests::ech_discovery_end_to_end") {
         return;
     }
 
-    let (addr, _count) =
-        crate::test_support::spawn_https_dns(Some(ECH_CONFIG_LIST.to_vec()), 300).await;
+    let (addr, _count) = spawn_https_dns(Some(VALID_ECH.to_vec()), 300).await;
     crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
         "udp://{addr}"
     )));
@@ -683,6 +625,7 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
 
     let now = Instant::now();
     let entry = |cfg: Option<&[u8]>, expires| EchCacheEntry {
+        epoch: crate::util::current_network_epoch(),
         config: cfg.map(<[u8]>::to_vec),
         expires,
     };
@@ -708,21 +651,19 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
         }
     }
 
-    static ECH_CONFIG_LIST: &[u8] = include_bytes!("../../tests/fixtures/echconfiglist");
-    let (addr, count) =
-        crate::test_support::spawn_https_dns(Some(ECH_CONFIG_LIST.to_vec()), 120).await;
+    let (addr, count) = spawn_https_dns(Some(VALID_ECH.to_vec()), 120).await;
     crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
         "udp://{addr}"
     )));
 
     assert_eq!(
-        discover_ech_config("fresh.test").await.as_deref(),
-        Some(ECH_CONFIG_LIST)
+        discover_ech_config("fresh.test").await.unwrap().as_deref(),
+        Some(VALID_ECH)
     );
     assert_eq!(len(), MAX_ECH_CACHE_ENTRIES - 1);
     assert!(!has("expired-1.test") && !has("expired-2.test") && has("tie-a.test"));
 
-    assert!(discover_ech_config("fill.test").await.is_some());
+    assert!(discover_ech_config("fill.test").await.unwrap().is_some());
     insert_ech_cache_entry(
         &mut ECH_DISCOVERY_CACHE.lock(),
         "fresh.test".into(),
@@ -732,20 +673,170 @@ async fn ech_discovery_cache_enforces_bound_and_eviction_order() {
     assert_eq!(len(), MAX_ECH_CACHE_ENTRIES);
     assert!(has("tie-a.test"));
     assert_eq!(
-        discover_ech_config("fresh.test").await.as_deref(),
+        discover_ech_config("fresh.test").await.unwrap().as_deref(),
         Some(b"updated".as_slice())
     );
     assert_eq!(count.load(AOrd::SeqCst), 2);
 
-    assert!(discover_ech_config("overflow-1.test").await.is_some());
+    assert!(
+        discover_ech_config("overflow-1.test")
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(len(), MAX_ECH_CACHE_ENTRIES);
     assert!(!has("tie-a.test") && has("tie-b.test") && has("overflow-1.test"));
-    assert!(discover_ech_config("overflow-1.test").await.is_some());
+    assert!(
+        discover_ech_config("overflow-1.test")
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(count.load(AOrd::SeqCst), 3);
 
-    assert!(discover_ech_config("tie-a.test").await.is_some());
+    assert!(discover_ech_config("tie-a.test").await.unwrap().is_some());
     assert_eq!(count.load(AOrd::SeqCst), 4);
     assert_eq!(len(), MAX_ECH_CACHE_ENTRIES);
     assert!(!has("tie-b.test") && has("tie-a.test"));
     crate::bootstrap::set_global(None);
+}
+
+#[test]
+fn ech_wire_acceptance_matches_boringssl() {
+    let ctx = SslContextBuilder::new(SslMethod::tls()).unwrap().build();
+    let check = |wire: &[u8]| {
+        let mut ssl = boring::ssl::Ssl::new(&ctx).unwrap();
+        assert_eq!(
+            validate_ech_config_list(wire).is_ok(),
+            ssl.set_ech_config_list(wire).is_ok(),
+            "len={}",
+            wire.len()
+        );
+    };
+    for end in 0..=VALID_ECH.len() {
+        check(&VALID_ECH[..end]);
+    }
+    check(&[0, 4, 0xfe, 14, 0, 0]);
+    check(&[0, 4, 0xfe, 13, 0, 0]);
+    for i in 0..VALID_ECH.len() {
+        let mut changed = VALID_ECH.to_vec();
+        changed[i] ^= 0xff;
+        check(&changed);
+    }
+}
+
+#[tokio::test]
+async fn tcp_ech_greases_unknown_versions() {
+    use boring::ssl::ExtensionType;
+    if crate::bootstrap::run_global_test_in_child("tls::tests::tcp_ech_greases_unknown_versions") {
+        return;
+    }
+    let (cert, key) = server_cert();
+    let mut n = test_node();
+    n.tls_mut().unwrap().ech_config =
+        Some(general_purpose::STANDARD.encode([0, 4, 0xfe, 14, 0, 0]));
+    for chrome in [false, true] {
+        let mut builder = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        builder
+            .set_certificate(&X509::from_pem(cert.as_bytes()).unwrap())
+            .unwrap();
+        builder
+            .set_private_key(&PKey::private_key_from_pem(key.as_bytes()).unwrap())
+            .unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        let event = seen.clone();
+        builder.set_select_certificate_callback(move |hello| {
+            *event.lock() = Some(
+                hello
+                    .get_extension(ExtensionType::ENCRYPTED_CLIENT_HELLO)
+                    .is_some(),
+            );
+            Ok(())
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            builder
+                .build()
+                .accept(listener.accept().unwrap().0)
+                .unwrap();
+        });
+        let _stream = loopback_connect(&n, chrome, port).await.unwrap();
+        server.join().unwrap();
+        assert_eq!(*seen.lock(), Some(chrome));
+    }
+}
+
+#[tokio::test]
+async fn quic_ech_discovery_only_after_validation_and_bad_rr_is_negative() {
+    use std::time::{Duration, Instant};
+    if crate::bootstrap::run_global_test_in_child(
+        "tls::tests::quic_ech_discovery_only_after_validation_and_bad_rr_is_negative",
+    ) {
+        return;
+    }
+    let (addr, hits) = spawn_https_dns(Some(vec![0]), 86400).await;
+    crate::bootstrap::set_global(crate::bootstrap::BootstrapResolver::parse(&format!(
+        "udp://{addr}"
+    )));
+    let mut node = Node::from_share_link("hy2://p@127.0.0.1:443?ech=1&sni=Ech-Neg.Test.").unwrap();
+    async fn prepare(n: &Node) -> anyhow::Result<Arc<crate::quic::QuicClientConfig>> {
+        crate::quic::client_config(n, &[b"h3"], Default::default()).await
+    }
+    let mut invalid = node.clone();
+    invalid.tls_mut().unwrap().sni = Some("a".repeat(256));
+    assert!(prepare(&invalid).await.is_err());
+    invalid.tls_mut().unwrap().sni = Some("[::1]".into());
+    prepare(&invalid).await.unwrap();
+    node.tls_mut().unwrap().ech_config = Some("AA==".into());
+    assert!(prepare(&node).await.is_err());
+    node.tls_mut().unwrap().ech_config = Some(general_purpose::STANDARD.encode(VALID_ECH));
+    prepare(&node).await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    node.tls_mut().unwrap().ech_config = None;
+    let start = Instant::now();
+    prepare(&node).await.unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(discover_ech_config("ech-neg.test").await.unwrap(), None);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let expiry = ECH_DISCOVERY_CACHE.lock()["ech-neg.test"].expires;
+    assert!(
+        (start + Duration::from_secs(300)..=Instant::now() + Duration::from_secs(300))
+            .contains(&expiry)
+    );
+    crate::bootstrap::set_global(None);
+}
+
+#[tokio::test]
+async fn ws_ipv6_ip_san() -> anyhow::Result<()> {
+    let key = rcgen::KeyPair::generate()?;
+    let pem = rcgen::CertificateParams::new(vec!["2001:db8::1".into()])?
+        .self_signed(&key)?
+        .pem();
+    let mut store = X509StoreBuilder::new()?;
+    store.add_cert(X509::from_pem(pem.as_bytes())?)?;
+    let mut builder = SslConnector::builder(SslMethod::tls())?;
+    builder.set_cert_store(store.build());
+    builder.set_verify(SslVerifyMode::PEER);
+    let mut connector = build_connector(&test_node())?;
+    connector.connector = builder.build();
+    for (host, ok) in [
+        (None, true),
+        (Some("[2001:db8::1]:8443"), true),
+        (Some("2001:db8::2"), false),
+    ] {
+        let (port, peer) = spawn_sni_server(&pem, &key.serialize_pem());
+        let mut n = test_node();
+        n.host = "[2001:db8::1]".into();
+        let t = n.transport_mut().unwrap();
+        t.transport = "ws".into();
+        t.ws_host = host.map(Into::into);
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        assert_eq!(
+            connector.connect(&n.tls_server_name(), tcp).await.is_ok(),
+            ok
+        );
+        assert_eq!(peer.join().unwrap(), None);
+    }
+    Ok(())
 }

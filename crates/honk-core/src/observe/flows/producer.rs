@@ -9,7 +9,7 @@ use honk_outbound::runtime::flow_observation::{
 use uuid::Uuid;
 
 use super::{
-    FlowGuard, MAX_RULE_VALUES, MAX_STEPS, MAX_TEXT, bounded_display,
+    FlowGuard, MAX_STEPS, MAX_TEXT, bounded_display,
     record::{FlowError, Input, InputValues, OutboundAttempt, Selection, StepData},
     safe_optional, safe_text, timestamp,
 };
@@ -29,12 +29,12 @@ impl FlowGuard {
             .inner
             .lock()
             .records
-            .iter()
-            .any(|record| record.id() == self.id && record.ended.is_none())
+            .get(&self.key)
+            .is_some_and(|record| record.ended.is_none())
         {
             return None;
         }
-        let flow_id = self.id.parse().expect("recorder UUID");
+        let flow_id = self.key;
         let weak = Arc::downgrade(self);
         Some(FlowObserver::new(
             FlowContext {
@@ -59,7 +59,7 @@ impl FlowGuard {
             return;
         };
         match event {
-            FlowEvent::Gap(reason) => store.mark_gap(&self.id, reason),
+            FlowEvent::Gap(reason) => store.mark_gap(&self.key, reason),
             FlowEvent::Dns(data) => {
                 if data.attempt_id != context.attempt_id
                     || (context.lookup_id != Some(data.lookup_id)
@@ -69,7 +69,7 @@ impl FlowGuard {
                     self.mark_gap(GapReason::NotInstrumented);
                     return;
                 }
-                store.record_step(&self.id, Some(context.generation), StepData::Dns(data));
+                store.record_step(&self.key, Some(context.generation), StepData::Dns(data));
             }
             FlowEvent::Transport {
                 attempt_id,
@@ -82,7 +82,7 @@ impl FlowGuard {
                     self.mark_gap(GapReason::NotInstrumented);
                     return;
                 }
-                store.record_with(&self.id, Some(context.generation), |record| {
+                store.record_with(&self.key, Some(context.generation), |record| {
                     let parent_id = context.attempt_id.map(|id| id.to_string());
                     let parent = parent_id.as_ref().and_then(|parent| {
                         record.steps.iter().rev().find_map(|step| match &step.data {
@@ -140,7 +140,7 @@ impl FlowGuard {
                 });
             }
             FlowEvent::TransportAttached { server_addr, .. } => {
-                store.record_with(&self.id, Some(context.generation), |record| {
+                store.record_with(&self.key, Some(context.generation), |record| {
                     Some(StepData::Connection {
                         state: record.summary.state,
                         reason: if context.lookup_id.is_some() {
@@ -159,7 +159,7 @@ impl FlowGuard {
                 });
             }
             FlowEvent::Session(event) => {
-                store.record_with(&self.id, Some(context.generation), |record| {
+                store.record_with(&self.key, Some(context.generation), |record| {
                     Some(StepData::Connection {
                         state: record.summary.state,
                         reason: event.reason(),
@@ -182,7 +182,7 @@ impl FlowGuard {
                     (true, Milestone::TargetRequestSent) => "dns_request_sent",
                     (true, Milestone::TargetConfirmed) => "dns_target_confirmed",
                 };
-                store.record_with(&self.id, Some(context.generation), |record| {
+                store.record_with(&self.key, Some(context.generation), |record| {
                     Some(StepData::Connection {
                         state: record.summary.state,
                         reason,
@@ -204,7 +204,7 @@ impl FlowGuard {
             return;
         }
         if let Some(store) = self.store.upgrade() {
-            store.record_with(&self.id, Some(generation), |record| {
+            store.record_with(&self.key, Some(generation), |record| {
                 Some(StepData::Connection {
                     state: record.summary.state,
                     reason: "selection_evaluated",
@@ -225,7 +225,7 @@ impl FlowGuard {
             return;
         }
         if let Some(store) = self.store.upgrade() {
-            store.record_with(&self.id, None, |record| {
+            store.record_with(&self.key, None, |record| {
                 Some(StepData::Connection {
                     state: record.summary.state,
                     reason: "application_send_accepted",
@@ -243,8 +243,13 @@ impl FlowGuard {
 }
 
 impl FlowGuard {
+    #[cfg(test)]
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    pub(crate) fn uid_target(&self) -> (Uuid, std::sync::Weak<super::FlowStore>) {
+        (self.key, self.store.clone())
     }
 
     /// Returns true only for the first observed reply; callers need not record every packet.
@@ -263,7 +268,7 @@ impl FlowGuard {
         {
             *reply_received |= self.replied.load(Ordering::Relaxed);
         }
-        store.record_step(&self.id, generation, data);
+        store.record_step(&self.key, generation, data);
     }
 
     pub(crate) fn datapath(
@@ -284,9 +289,29 @@ impl FlowGuard {
         );
     }
 
+    #[cfg(packet_datapath)]
+    pub(crate) fn udp_queue_drop_at(
+        &self,
+        reason: &'static str,
+        at: (std::time::Instant, std::time::SystemTime),
+    ) {
+        if let Some(store) = self.store.upgrade() {
+            store.record_step_at(
+                &self.key,
+                StepData::Datapath {
+                    plane: crate::observe::vocab::Plane::Userspace,
+                    action: "drop",
+                    reason,
+                    error: None,
+                },
+                at,
+            );
+        }
+    }
+
     pub(crate) fn mark_gap(&self, reason: GapReason) {
         if let Some(store) = self.store.upgrade() {
-            store.mark_gap(&self.id, reason);
+            store.mark_gap(&self.key, reason);
         }
     }
 
@@ -296,7 +321,7 @@ impl FlowGuard {
 
     pub(crate) fn select_attempt(&self, attempt: &str) {
         if let Some(store) = self.store.upgrade() {
-            store.mutate(&self.id, |record| {
+            store.mutate(&self.key, |record| {
                 if !safe_text(attempt) {
                     return record.mark_gap(GapReason::Redacted);
                 }
@@ -323,7 +348,7 @@ impl FlowGuard {
         let Some(store) = self.store.upgrade() else {
             return;
         };
-        store.mutate(&self.id, |record| {
+        store.mutate(&self.key, |record| {
             let mut redacted = record.redacted;
             let domain = domain
                 .and_then(|value| bounded_display(value, &mut redacted, &mut record.overflow));
@@ -339,6 +364,7 @@ impl FlowGuard {
                 domain,
                 domain_source: source,
                 pid,
+                uid: record.input.uid,
                 process_path: (),
                 src_mac,
                 ingress: (),
@@ -384,7 +410,7 @@ impl FlowGuard {
         let Some(store) = self.store.upgrade() else {
             return;
         };
-        store.mutate(&self.id, |record| {
+        store.mutate(&self.key, |record| {
             let mut redacted = record.redacted;
             let outbound = bounded_display(outbound, &mut redacted, &mut record.overflow);
             let rule_id = safe_optional(rule_id, &mut redacted);
@@ -445,7 +471,7 @@ impl FlowGuard {
         let Some(store) = self.store.upgrade() else {
             return;
         };
-        store.mutate(&self.id, |record| {
+        store.mutate(&self.key, |record| {
             if chain.len() > MAX_STEPS {
                 return record.mark_gap(GapReason::BufferOverflow);
             }
@@ -464,20 +490,12 @@ impl FlowGuard {
         });
     }
 
-    pub(crate) fn attach_connection(&self, id: &str) {
-        let Some(store) = self.store.upgrade() else {
-            return;
-        };
-        store.mutate(&self.id, |record| {
-            if !safe_text(id) {
-                return !std::mem::replace(&mut record.redacted, true);
-            }
-            if record.summary.connection_id.as_deref() == Some(id) {
-                return false;
-            }
-            record.summary.connection_id = Some(id.to_owned());
-            true
-        });
+    pub(crate) fn attach_connection(&self) {
+        if let Some(store) = self.store.upgrade() {
+            store.mutate(&self.key, |record| {
+                record.summary.connection_id.replace(self.key).is_none()
+            });
+        }
     }
 
     pub(crate) fn transition(
@@ -490,7 +508,7 @@ impl FlowGuard {
         let Some(store) = self.store.upgrade() else {
             return;
         };
-        store.mutate(&self.id, |record| {
+        store.mutate(&self.key, |record| {
             let redacted = !safe_text(reason);
             let reason = if redacted { "redacted" } else { reason };
             let changed = record.summary.state != state
@@ -500,7 +518,7 @@ impl FlowGuard {
             record.redacted |= redacted;
             record.summary.state = state;
             if milestone == ConnectionMilestone::Terminal || state.is_terminal() {
-                if state == ConnectionState::Unknown || record.has_open_operations() {
+                if state == ConnectionState::Unknown || record.open_operations != 0 {
                     record.mark_gap(GapReason::NotInstrumented);
                 }
                 record.ended = Some(Instant::now());
@@ -586,91 +604,74 @@ pub(crate) fn captured_selection<'a>(
         .or_else(|| decisions.iter().rev().find(compatible))
 }
 
-pub(crate) fn map_selection_observation(
-    observation: &honk_outbound::group::observation::SelectionObservation,
-    catalog: &crate::observe::catalog::CatalogIdentity,
-    observer: &FlowObserver,
-) -> Vec<super::record::Selection> {
-    use honk_outbound::group::observation::ObservedMember;
-    fn member(
-        value: &ObservedMember,
-        catalog: &crate::observe::catalog::CatalogIdentity,
+impl crate::observe::catalog::CatalogIdentity {
+    pub(crate) fn selections(
+        &self,
+        trace: &honk_outbound::group::observation::SelectionObservation,
         observer: &FlowObserver,
-    ) -> Option<(String, Option<String>)> {
-        match value {
-            ObservedMember::Node { id, name } => {
-                Some((id.to_string(), name.as_deref().map(bounded)))
-            }
-            ObservedMember::Group { name } => match catalog.groups.get(name) {
-                Some(id) => Some((id.clone(), Some(bounded(name)))),
-                None => {
-                    observer.publish(FlowEvent::Gap(GapReason::NotInstrumented));
-                    None
-                }
-            },
-        }
-    }
-    if observation.truncated || observation.decisions.len() > 64 {
-        observer.publish(FlowEvent::Gap(GapReason::BufferOverflow));
-    }
-    let mut remaining = MAX_RULE_VALUES;
-    observation
-        .decisions
-        .iter()
-        .take(64)
-        .filter_map(|decision| {
-            let Some(group_id) = catalog.groups.get(&decision.group_name) else {
+    ) -> Vec<super::record::Selection> {
+        use honk_outbound::group::observation::ObservedMember;
+        let group = |name: &str| {
+            self.groups.get(name).cloned().or_else(|| {
                 observer.publish(FlowEvent::Gap(GapReason::NotInstrumented));
-                return None;
-            };
-            let selected = decision
-                .selected_member
-                .as_ref()
-                .and_then(|value| member(value, catalog, observer));
-            let previous = decision
-                .previous_member
-                .as_ref()
-                .and_then(|value| member(value, catalog, observer));
-            let count = decision.candidates.len().min(remaining);
-            remaining -= count;
-            if count != decision.candidates.len() {
-                observer.publish(FlowEvent::Gap(GapReason::BufferOverflow));
-            }
-            let candidates = decision
-                .candidates
-                .iter()
-                .take(count)
-                .filter_map(|candidate| {
-                    let (member_id, member_name) = member(&candidate.member, catalog, observer)?;
-                    Some(super::record::SelectionCandidate {
-                        member_id,
-                        member_name,
-                        leaf_node_id: candidate.leaf_node_id.map(|id| id.to_string()),
-                        leaf_node_name: candidate.leaf_node_name.as_deref().map(bounded),
-                        eligible: candidate.eligible,
-                        sorting_latency_ms: candidate.sorting_latency_ms,
-                        score: candidate.score,
-                        selected: candidate.selected,
-                        reason: candidate.reason,
-                    })
-                })
-                .collect();
-            Some(super::record::Selection {
-                group_id: group_id.clone(),
-                member_id: selected.as_ref().map(|(id, _)| id.clone()),
-                member_name: selected.and_then(|(_, name)| name),
-                policy: decision.policy,
-                reason: decision.reason,
-                health_family: Some(ip_family(decision.health_family)),
-                applied: Some(decision.applied),
-                selection: Some(super::record::SelectionDecision {
-                    previous_member_id: previous.map(|(id, _)| id),
-                    metric: decision.metric,
-                    previous_leaf_node_id: decision.previous_leaf_node_id.map(|id| id.to_string()),
-                    tolerance_ms: decision.tolerance_ms,
-                    candidates,
-                }),
+                None
             })
-        })
-        .collect()
+        };
+        let member = |m: &ObservedMember| {
+            Some(match m {
+                ObservedMember::Node { id, name } => (id.to_string(), name.as_deref().map(bounded)),
+                ObservedMember::Group { name } => (group(name)?, Some(bounded(name))),
+            })
+        };
+        if trace.truncated || trace.decisions.len() > super::MAX_STEPS {
+            observer.publish(FlowEvent::Gap(GapReason::BufferOverflow));
+        }
+        let mut remaining = super::MAX_RULE_VALUES;
+        trace
+            .decisions
+            .iter()
+            .take(super::MAX_STEPS)
+            .filter_map(|d| {
+                let group_id = group(&d.group_name)?;
+                let count = d.candidates.len().min(remaining);
+                remaining -= count;
+                if count < d.candidates.len() {
+                    observer.publish(FlowEvent::Gap(GapReason::BufferOverflow));
+                }
+                let (member_id, member_name) = d.selected_member.as_ref().and_then(member).unzip();
+                Some(super::record::Selection {
+                    group_id,
+                    member_id,
+                    member_name: member_name.flatten(),
+                    policy: d.policy,
+                    reason: d.reason,
+                    health_family: Some(ip_family(d.health_family)),
+                    applied: Some(d.applied),
+                    selection: Some(super::record::SelectionDecision {
+                        previous_member_id: d
+                            .previous_member
+                            .as_ref()
+                            .and_then(member)
+                            .map(|m| m.0),
+                        previous_leaf_node_id: d.previous_leaf_node_id.map(|id| id.to_string()),
+                        metric: d.metric,
+                        tolerance_ms: d.tolerance_ms,
+                        candidates: d
+                            .candidates
+                            .iter()
+                            .take(count)
+                            .filter_map(|c| {
+                                let (member_id, member_name) = member(&c.member)?;
+                                Some(super::record::SelectionCandidate {
+                                    member_id,
+                                    member_name,
+                                    facts: c.facts.clone(),
+                                })
+                            })
+                            .collect(),
+                    }),
+                })
+            })
+            .collect()
+    }
 }

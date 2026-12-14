@@ -5,15 +5,14 @@ use super::super::idle_pool::{IdlePoolState, close_idle_pool, idle_pool_exchange
 use super::*;
 use std::time::Duration;
 
-use honk_config::dns::{DnsRouting, DnsUpstream};
+use honk_config::dns::DnsUpstream;
 use honk_config::node::Node;
 use honk_config::types::DnsProtocol;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::dns::forwarder::DnsUpstreamPool;
-use crate::dns::routing::DnsRouter;
+use crate::dns::fixtures::TestExchange;
 use crate::dns::upstream_pool::UpstreamPool;
 use crate::routing::Router;
 
@@ -33,7 +32,7 @@ async fn acquisition_initializes_once_when_128_callers_race() {
         let gate = Arc::clone(&gate);
         callers.spawn(async move {
             gate.wait().await;
-            slot.acquire(|| async {
+            slot.acquire(|| async move {
                 initializations.fetch_add(1, Ordering::SeqCst);
                 tokio::task::yield_now().await;
                 Ok::<_, anyhow::Error>(7_u8)
@@ -56,56 +55,92 @@ async fn acquisition_initializes_once_when_128_callers_race() {
 }
 
 #[tokio::test]
-async fn builder_abort_wakes_waiters_and_allows_recovery() {
-    // Given
+async fn cancelling_first_waiter_preserves_the_second_under_pressure() {
     let slot = Arc::new(LifecycleSlot::new());
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-    let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-    let leader_slot = Arc::clone(&slot);
-    let leader = tokio::spawn(async move {
-        leader_slot
-            .acquire(|| async move {
-                let _ = started_tx.send(());
-                let _ = release_rx.await;
-                Ok::<_, anyhow::Error>(1_u8)
+    let (release, start) = tokio::sync::oneshot::channel();
+    let mut first = Box::pin(slot.acquire(|| async move {
+        start.await?;
+        Ok(7_u8)
+    }));
+    assert!(futures::poll!(&mut first).is_pending());
+    let mut second = Box::pin(slot.acquire(|| async { panic!("unexpected replacement builder") }));
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(first);
+    assert!(
+        slot.retire_idle(None, |_| async {}).is_none(),
+        "pressure aborted a foreground builder"
+    );
+    release.send(()).unwrap();
+    let (value, reused) = second.await.unwrap();
+    assert_eq!(*value, 7);
+    assert!(reused);
+    assert_eq!(slot.init_count(), 1);
+}
+
+#[tokio::test]
+async fn cancelled_cold_waiter_detaches_its_physical_observer() {
+    use honk_outbound::runtime::flow_observation::{
+        self, FlowContext, FlowEvent, FlowObserver, Milestone, ResolutionLocation, TransportStatus,
+    };
+    let slot = LifecycleSlot::new();
+    let count = Arc::new(AtomicUsize::new(0));
+    let target = count.clone();
+    let observer = FlowObserver::new(
+        FlowContext {
+            flow_id: uuid::Uuid::new_v4(),
+            generation: 1,
+            attempt_id: None,
+            lookup_id: None,
+            dns_purpose: "dns",
+        },
+        Arc::new(move |_, _| {
+            target.fetch_add(1, Ordering::Relaxed);
+        }),
+    );
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let mut caller = Box::pin(observer.scope(slot.acquire(|| async move {
+        let sink = flow_observation::current().expect("cold observation");
+        let attempt_id = uuid::Uuid::new_v4();
+        let emit = |status| {
+            sink.publish(FlowEvent::Transport {
+                attempt_id,
+                status,
+                error: None,
+                server_addr: None,
+                resolution_location: ResolutionLocation::Unknown,
             })
+        };
+        emit(TransportStatus::Started);
+        started.send(()).unwrap();
+        resume.await?;
+        emit(TransportStatus::Succeeded);
+        sink.milestone_once(Milestone::TransportReady);
+        Ok(7)
+    })));
+    assert!(futures::poll!(&mut caller).is_pending());
+    ready.await.unwrap();
+    drop(caller);
+    release.send(()).unwrap();
+    assert_eq!(
+        *slot
+            .acquire(|| async { panic!("lost shared build") })
             .await
-            .map(|(value, _)| value)
-    });
-    started_rx.await.expect("builder started");
-    let gate = Arc::new(tokio::sync::Barrier::new(129));
-    let mut waiters = tokio::task::JoinSet::new();
-    for _ in 0..128 {
-        let slot = Arc::clone(&slot);
-        let gate = Arc::clone(&gate);
-        waiters.spawn(async move {
-            gate.wait().await;
-            slot.acquire(|| async { Ok::<_, anyhow::Error>(2_u8) })
-                .await
-                .map(|(value, _)| value)
-        });
-    }
-    gate.wait().await;
-    tokio::task::yield_now().await;
-
-    // When
-    leader.abort();
-    let _ = leader.await;
-
-    // Then
-    while let Some(result) = waiters.join_next().await {
-        let error = result
-            .expect("waiter task")
-            .expect_err("cancelled generation fails");
-        assert!(error.to_string().contains("cancelled"));
-    }
-    let recovered = slot
-        .acquire(|| async { Ok::<_, anyhow::Error>(3_u8) })
-        .await
-        .map(|(value, _)| value)
-        .expect("retry succeeds");
-    assert_eq!(*recovered, 3);
-    assert_eq!(slot.init_count(), 2);
+            .unwrap()
+            .0,
+        7
+    );
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        1,
+        "detached observer received a late event"
+    );
+    observer.milestone_once(Milestone::TransportReady);
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        2,
+        "abandoned builder consumed the caller's milestone"
+    );
 }
 
 #[tokio::test]
@@ -222,6 +257,10 @@ async fn repeated_builder_interruption_never_leaves_a_stale_slot() {
         started_rx.await.expect("builder started");
         builder.abort();
         let _ = builder.await;
+        assert_eq!(slot.state(), LifecycleState::Building);
+        slot.retire_idle(None, |_| async {})
+            .expect("zero-waiter builder must yield to pressure")
+            .await;
         assert_eq!(slot.state(), LifecycleState::Closed);
     }
     let value = slot
@@ -282,8 +321,9 @@ async fn cancelled_close_allows_acquire_to_finish_original_teardown() {
     assert!(futures::poll!(closing.as_mut()).is_pending());
     drop(closing);
 
-    let mut acquiring = Box::pin(slot.acquire(|| async {
-        assert_eq!(resource.load(Ordering::SeqCst), 1, "cleanup precedes build");
+    let previous = resource.clone();
+    let mut acquiring = Box::pin(slot.acquire(|| async move {
+        assert_eq!(previous.load(Ordering::SeqCst), 1, "cleanup precedes build");
         Ok::<_, anyhow::Error>(AtomicUsize::new(0))
     }));
     assert!(futures::poll!(acquiring.as_mut()).is_pending());
@@ -307,14 +347,15 @@ async fn retained_failure_does_not_keep_driver_alive() {
     let active = Arc::new(AtomicUsize::new(0));
     let (started, running) = tokio::sync::oneshot::channel();
     let slot = LifecycleSlot::new();
+    let count = active.clone();
     let session = slot
-        .acquire(|| async {
+        .acquire(|| async move {
             Ok(OwnedTask::spawn(
                 async move {
                     started.send(()).unwrap();
                     std::future::pending::<()>().await;
                 },
-                Arc::clone(&active),
+                count,
             ))
         })
         .await
@@ -479,7 +520,7 @@ async fn assert_close_excludes_inflight_return() {
             &exchange_lifecycle,
             &exchange_idle,
             || async { Ok::<_, anyhow::Error>(client) },
-            &[0_u8; 12],
+            (&[0_u8; 12], Default::default()),
             Duration::from_secs(1),
             None,
             false,
@@ -514,7 +555,7 @@ async fn assert_close_excludes_inflight_return() {
         &lifecycle,
         &idle,
         || async { Ok::<_, anyhow::Error>(tokio::io::duplex(64).0) },
-        &[0_u8; 12],
+        (&[0_u8; 12], Default::default()),
         Duration::from_secs(1),
         None,
         false,
@@ -563,24 +604,14 @@ async fn tcp_transport_lifecycle_is_single_flight_and_closes_once() {
             connection.expect("connection task");
         }
     });
-    let router = Arc::new(
-        DnsRouter::new(&DnsRouting {
-            fallback: "tcp".to_string(),
-            ..Default::default()
-        })
-        .expect("router"),
-    );
     let pool = Arc::new(
-        UpstreamPool::new(
-            &[DnsUpstream {
-                name: "tcp".to_string(),
-                address: address.to_string(),
-                protocol: DnsProtocol::Tcp,
-                tls_server_name: None,
-                outbound: None,
-            }],
-            router,
-        )
+        UpstreamPool::new(&[DnsUpstream {
+            name: "tcp".to_string(),
+            address: address.to_string(),
+            protocol: DnsProtocol::Tcp,
+            tls_server_name: None,
+            outbound: None,
+        }])
         .expect("pool"),
     );
     let query = Arc::new(vec![
@@ -627,15 +658,7 @@ async fn proxied_quic_without_registry_fails_closed() {
         outbound: Some("proxy".into()),
     };
     let proxy = Node::from_share_link("socks5://127.0.0.1:9#proxy").unwrap();
-    let router = Arc::new(
-        DnsRouter::new(&DnsRouting {
-            fallback: "doq".into(),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    let pool =
-        UpstreamPool::new_with_proxy(&[upstream], router, None, vec![proxy], vec![]).unwrap();
+    let pool = UpstreamPool::new_with_proxy(&[upstream], None, vec![proxy], vec![]).unwrap();
 
     let error = pool.query("doq", &[0; 12]).await.unwrap_err();
     let error_chain = format!("{error:#}");
@@ -673,22 +696,13 @@ async fn overlapping_close_waits_for_inflight_query_drain() {
         stream.write_all(&response).await.expect("response");
     });
     let pool = Arc::new(
-        UpstreamPool::new(
-            &[DnsUpstream {
-                name: "tcp".to_string(),
-                address: address.to_string(),
-                protocol: DnsProtocol::Tcp,
-                tls_server_name: None,
-                outbound: None,
-            }],
-            Arc::new(
-                DnsRouter::new(&DnsRouting {
-                    fallback: "tcp".to_string(),
-                    ..Default::default()
-                })
-                .expect("router"),
-            ),
-        )
+        UpstreamPool::new(&[DnsUpstream {
+            name: "tcp".to_string(),
+            address: address.to_string(),
+            protocol: DnsProtocol::Tcp,
+            tls_server_name: None,
+            outbound: None,
+        }])
         .expect("pool"),
     );
     let query_pool = Arc::clone(&pool);
@@ -741,45 +755,32 @@ async fn query_paused_in_leaf_routing_cannot_publish_after_close() {
         stream.write_all(&response).await.expect("response");
     });
     let pool = Arc::new(
-        UpstreamPool::new(
-            &[DnsUpstream {
-                name: "tcp".to_string(),
-                address: address.to_string(),
-                protocol: DnsProtocol::Tcp,
-                tls_server_name: None,
-                outbound: None,
-            }],
-            Arc::new(
-                DnsRouter::new(&DnsRouting {
-                    fallback: "tcp".to_string(),
-                    ..Default::default()
-                })
-                .expect("dns router"),
-            ),
-        )
+        UpstreamPool::new(&[DnsUpstream {
+            name: "tcp".to_string(),
+            address: address.to_string(),
+            protocol: DnsProtocol::Tcp,
+            tls_server_name: None,
+            outbound: None,
+        }])
         .expect("pool"),
     );
-    let traffic = Arc::new(tokio::sync::RwLock::new(
+    pool.set_traffic_router_snapshot(Arc::new(
         Router::new(&[], "direct").expect("traffic router"),
     ));
-    pool.set_traffic_router(Some(Arc::clone(&traffic)));
-    let baseline_refs = Arc::strong_count(&traffic);
-    let write_guard = traffic.write().await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *pool.routing_pause.lock() = Some((entered.clone(), release.clone()));
     let query_pool = Arc::clone(&pool);
     let query = tokio::spawn(async move { query_pool.query("tcp", &[0_u8; 12]).await });
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while Arc::strong_count(&traffic) == baseline_refs {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("query paused in leaf routing");
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .expect("query paused in leaf routing");
 
     // When
     tokio::time::timeout(Duration::from_secs(1), pool.close())
         .await
         .expect("leaf routing must not hold a query-admission permit");
-    drop(write_guard);
+    release.notify_one();
     let result = query.await.expect("query task");
     server.abort();
     let _ = server.await;
@@ -813,22 +814,13 @@ async fn stalled_tls_setups_use_dial_timeout_for_dot_and_doh() {
             DnsProtocol::Https => format!("localhost:{}/dns-query", address.port()),
             _ => address.to_string(),
         };
-        let pool = UpstreamPool::new(
-            &[DnsUpstream {
-                name: "tls".to_string(),
-                address: endpoint,
-                protocol,
-                tls_server_name: Some("localhost".to_string()),
-                outbound: None,
-            }],
-            Arc::new(
-                DnsRouter::new(&DnsRouting {
-                    fallback: "tls".to_string(),
-                    ..Default::default()
-                })
-                .expect("router"),
-            ),
-        )
+        let pool = UpstreamPool::new(&[DnsUpstream {
+            name: "tls".to_string(),
+            address: endpoint,
+            protocol,
+            tls_server_name: Some("localhost".to_string()),
+            outbound: None,
+        }])
         .expect("pool")
         .with_timeouts(Duration::from_secs(5), Duration::from_millis(20));
 

@@ -9,7 +9,8 @@ use honk_config::assets::GeodataDefaults;
 use honk_config::cron::Cron;
 use honk_config::experimental::{MAX_GEODATA_URL_BYTES, NativeApiConfig, parse_geodata_url};
 use parking_lot::Mutex;
-use rusqlite::{OptionalExtension as _, TransactionBehavior};
+use rusqlite::OptionalExtension as _;
+use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -531,12 +532,12 @@ impl Sources {
         settings: &NativeApiConfig,
         file: &GeodataDefaults,
     ) -> Result<Self, Error> {
-        let record: Option<String> = db
+        let record = db
             .strict()
             .query_row(
                 "SELECT record FROM geodata_settings WHERE id = 1",
                 [],
-                |row| row.get(0),
+                |row| row.get::<_, String>(0),
             )
             .optional()?;
         let stored = record.map_or_else(Stored::default, |record| {
@@ -710,14 +711,10 @@ impl Sources {
         let mut connection = self.db.strict();
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if *stored == Stored::default() {
-            transaction.execute("DELETE FROM geodata_settings", [])?;
+            transaction.execute("DELETE FROM geodata_settings WHERE id = 1", [])?;
         } else {
             let record = serde_json::to_string(stored).expect("stored settings serialize");
-            transaction.execute(
-                "INSERT INTO geodata_settings (id, record) VALUES (1, ?1)
-                 ON CONFLICT(id) DO UPDATE SET record = excluded.record",
-                [&record],
-            )?;
+            transaction.execute("INSERT INTO geodata_settings (id, record) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET record = excluded.record", [record])?;
         }
         transaction.commit()
     }
@@ -795,11 +792,7 @@ impl Sources {
 
     fn write_status(&self, status: &StoredStatus) -> rusqlite::Result<()> {
         let record = serde_json::to_string(status).expect("stored status serializes");
-        self.db.strict().execute(
-            "INSERT INTO geodata_status (id, record) VALUES (1, ?1)
-             ON CONFLICT(id) DO UPDATE SET record = excluded.record",
-            [&record],
-        )?;
+        self.db.strict().execute("INSERT INTO geodata_status (id, record) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET record = excluded.record", [record])?;
         Ok(())
     }
 

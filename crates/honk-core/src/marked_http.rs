@@ -58,7 +58,7 @@ impl From<&'static str> for Error {
 /// The existing GET inputs after its connection and any TLS are ready.
 pub(crate) struct Prepared<'a> {
     stream: Stream,
-    url: std::borrow::Cow<'a, reqwest::Url>,
+    url: std::borrow::Cow<'a, url::Url>,
     target: http::Uri,
     headers: http::HeaderMap,
 }
@@ -104,19 +104,35 @@ pub(crate) struct Client {
     tls: Option<TlsConnector>,
 }
 
+#[cfg(any(test, target_os = "android"))]
+fn android_download_roots() -> Result<rustls::RootCertStore, rustls::Error> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .roots
+        .reserve_exact(webpki_root_certs::TLS_SERVER_ROOT_CERTS.len());
+    for der in webpki_root_certs::TLS_SERVER_ROOT_CERTS {
+        roots.add(der.clone())?;
+    }
+    Ok(roots)
+}
+
 impl Client {
     /// Fallible where `reqwest::Client::new` panics: a TLS setup failure must
     /// fail the download, not the task running it.
     pub(crate) fn new() -> anyhow::Result<Self> {
+        #[cfg(not(target_os = "android"))]
         use rustls_platform_verifier::BuilderVerifierExt;
 
         let provider = rustls::crypto::CryptoProvider::get_default()
             .cloned()
             .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-        let mut config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
-            .with_platform_verifier()?
-            .with_no_client_auth();
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?;
+        #[cfg(not(target_os = "android"))]
+        let builder = builder.with_platform_verifier()?;
+        #[cfg(target_os = "android")]
+        let builder = builder.with_root_certificates(android_download_roots()?);
+        let mut config = builder.with_no_client_auth();
         config.alpn_protocols.push(b"http/1.1".to_vec());
         Ok(Self {
             tls: Some(TlsConnector::from(Arc::new(config))),
@@ -146,8 +162,19 @@ impl Client {
             } else {
                 80
             });
-        let stream =
-            honk_outbound::util::connect_outbound(&format!("{host}:{port}"), timeout).await?;
+        let addresses =
+            honk_outbound::bootstrap::resolve_with(honk_outbound::bootstrap::global(), host)
+                .await?;
+        let addresses: Vec<_> = addresses
+            .into_iter()
+            .map(|ip| std::net::SocketAddr::new(ip, port))
+            .collect();
+        let stream = honk_outbound::util::connect_marked_resolved(
+            &addresses,
+            Some(honk_outbound::util::bypass_mark()),
+            timeout,
+        )
+        .await?;
         self.tls(Box::new(stream), uri).await
     }
 
@@ -174,7 +201,7 @@ impl Client {
     /// Execute one GET; the caller owns redirects and the whole-body deadline.
     pub(crate) async fn get(
         &self,
-        url: &reqwest::Url,
+        url: &url::Url,
         headers: &http::HeaderMap,
         timeout: Duration,
     ) -> anyhow::Result<Response> {
@@ -186,7 +213,7 @@ impl Client {
     /// Prepare the direct GET, including environment proxy CONNECT and TLS.
     pub(crate) async fn prepare(
         &self,
-        url: &reqwest::Url,
+        url: &url::Url,
         headers: &http::HeaderMap,
         timeout: Duration,
     ) -> anyhow::Result<Prepared<'static>> {
@@ -256,7 +283,7 @@ impl Client {
     pub(crate) async fn prepare_over<'a>(
         &self,
         stream: Stream,
-        url: &'a reqwest::Url,
+        url: &'a url::Url,
         headers: &http::HeaderMap,
         by: Instant,
     ) -> Result<Prepared<'a>, Error> {
@@ -448,7 +475,7 @@ pub(crate) fn followed_redirect(status: http::StatusCode) -> bool {
 
 /// Move initial URL credentials into headers before a caller follows redirects.
 pub(crate) fn normalize_url(
-    url: &mut reqwest::Url,
+    url: &mut url::Url,
     headers: &mut http::HeaderMap,
 ) -> anyhow::Result<()> {
     if (!url.username().is_empty() || url.password().is_some())

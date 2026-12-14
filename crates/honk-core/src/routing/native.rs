@@ -1,10 +1,7 @@
 //! Inspection and bounded source-time capture of the accepted compiled routing policy.
 
-use std::{fmt::Write, time::Instant};
-
 use super::{
-    CompiledCondition, CompiledPredicate, ConnectionInfo, DomainRouting, PredicateInput,
-    RouteMatch, Router,
+    CompiledCondition, CompiledPredicate, ConnectionInfo, DomainRouting, RouteMatch, Router,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,15 +12,34 @@ pub(crate) enum MatchResult {
     Skipped,
 }
 
+impl From<Option<bool>> for MatchResult {
+    fn from(value: Option<bool>) -> Self {
+        match value {
+            Some(true) => Self::Matched,
+            Some(false) => Self::NotMatched,
+            None => Self::Indeterminate,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EvaluatedRule {
     pub(crate) result: MatchResult,
     pub(crate) conditions: Vec<MatchResult>,
 }
 
-pub(crate) struct Evaluation<'a> {
-    pub(crate) outbound: Option<&'a str>,
-    pub(crate) rules: Vec<EvaluatedRule>,
+impl honk_matcher::eval::TraceSink<CompiledCondition> for [EvaluatedRule] {
+    fn condition(&mut self, rule: usize, index: usize, value: Option<bool>) {
+        if let Some(slot) = self.get_mut(rule).and_then(|r| r.conditions.get_mut(index)) {
+            *slot = value.into();
+        }
+    }
+
+    fn rule_result(&mut self, rule: usize, value: Option<bool>) {
+        if let Some(row) = self.get_mut(rule) {
+            row.result = value.into();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -33,12 +49,6 @@ pub(crate) struct ObservedRoute<'a> {
     pub(crate) truncated: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum TraceError {
-    Steps,
-    Deadline,
-}
-
 impl Router {
     pub(crate) fn route_full_observed(
         &self,
@@ -46,8 +56,17 @@ impl Router {
         bitmap: Option<&DomainRouting>,
         max_steps: usize,
     ) -> ObservedRoute<'_> {
-        // Reserve only evidence slots, never evaluate predicates here. Budget exhaustion
-        // omits a suffix but cannot short-circuit the production decision below.
+        let (mut rules, truncated) = self.trace_slots(max_steps);
+        let matched = self.route_with_sink(conn, bitmap, rules.as_mut_slice());
+        ObservedRoute {
+            matched,
+            rules,
+            truncated,
+        }
+    }
+
+    // Budgets bound evidence slots, not the routing decision.
+    pub(crate) fn trace_slots(&self, max_steps: usize) -> (Vec<EvaluatedRule>, bool) {
         let mut remaining = max_steps;
         let mut rules = Vec::with_capacity(max_steps.min(self.routes.len().saturating_add(1)));
         let mut truncated = false;
@@ -79,60 +98,22 @@ impl Router {
             }
         }
 
-        let matched = self.route_full_with_observer(conn, bitmap, |rule, condition, matched| {
-            let Some(evaluated) = rules.get_mut(rule) else {
-                return;
-            };
-            let result = if matched {
-                MatchResult::Matched
-            } else {
-                MatchResult::NotMatched
-            };
-            if let Some(condition) = condition {
-                if let Some(recorded) = evaluated.conditions.get_mut(condition) {
-                    *recorded = result;
-                }
-            } else {
-                evaluated.result = result;
-            }
-        });
-        if matched.is_none()
-            && let Some(fallback) = rules.get_mut(self.routes.len())
-        {
-            fallback.result = MatchResult::Matched;
-        }
-        ObservedRoute {
-            matched,
-            rules,
-            truncated,
-        }
+        (rules, truncated)
     }
+}
 
-    pub(crate) fn condition_display(
-        &self,
+#[derive(Debug, Clone)]
+pub(super) struct SourceCondition {
+    not: bool,
+    kind: &'static str,
+    values: Box<[(&'static str, Box<str>)]>,
+}
+
+impl SourceCondition {
+    pub(super) fn new(
         compiled: &CompiledCondition,
         configured: &honk_config::routing::RoutingCondition,
-    ) -> String {
-        condition_display(compiled, configured)
-    }
-}
-
-pub(super) fn configured_rule_expression(
-    conditions: &[CompiledCondition],
-    configured: &honk_config::routing::RoutingCondition,
-) -> String {
-    join_expressions(
-        conditions
-            .iter()
-            .map(|condition| condition_display(condition, configured)),
-    )
-}
-
-pub(super) fn condition_display(
-    compiled: &CompiledCondition,
-    configured: &honk_config::routing::RoutingCondition,
-) -> String {
-    {
+    ) -> Self {
         macro_rules! field {
             ($name:ident) => {
                 if compiled.not {
@@ -165,133 +146,44 @@ pub(super) fn condition_display(
             CompiledPredicate::ProcessName(_) => ("pname", &[("", field!(process_name))]),
             CompiledPredicate::Mac(_) => ("mac", &[("", field!(mac))]),
         };
-        let mut display = String::new();
-        if compiled.not {
-            display.push('!');
+        Self {
+            not: compiled.not,
+            kind,
+            values: fields
+                .iter()
+                .flat_map(|(prefix, values)| {
+                    values.iter().map(move |v| (*prefix, v.as_str().into()))
+                })
+                .collect(),
         }
-        display.push_str(kind);
-        display.push('(');
-        let mut separator = "";
-        for (prefix, values) in fields {
-            for value in *values {
-                write!(display, "{separator}{prefix}{value}").unwrap();
-                separator = ", ";
-            }
-        }
-        display.push(')');
-        display
+    }
+
+    fn parts(&self) -> impl Iterator<Item = &str> + Clone {
+        [if self.not { "!" } else { "" }, self.kind, "("]
+            .into_iter()
+            .chain(
+                self.values.iter().enumerate().flat_map(|(i, (prefix, v))| {
+                    [if i == 0 { "" } else { ", " }, *prefix, v.as_ref()]
+                }),
+            )
+            .chain([")"])
     }
 }
 
-impl Router {
-    pub(crate) fn configured_rule_expression(
-        &self,
-        conditions: &[CompiledCondition],
-        configured: &honk_config::routing::RoutingCondition,
-    ) -> String {
-        configured_rule_expression(conditions, configured)
+impl super::CompiledRoute {
+    pub(crate) fn condition_expression<const BOUNDED: bool>(&self, i: usize) -> String {
+        render::<BOUNDED>(self.source[i].parts())
     }
 
-    /// Steps `simulate` charges for the whole policy: the fallback plus every route and its conditions.
-    pub(crate) fn trace_steps(&self) -> usize {
-        1 + self
-            .routes
-            .iter()
-            .map(|route| 1 + route.conditions.len())
-            .sum::<usize>()
-    }
-
-    pub(crate) fn simulate(
-        &self,
-        input: PredicateInput<'_>,
-        max_steps: usize,
-        deadline: Instant,
-    ) -> Result<Evaluation<'_>, TraceError> {
-        // Charge skipped evidence too: the response must never hide a suffix of the policy.
-        let mut remaining = max_steps.checked_sub(1).ok_or(TraceError::Steps)?;
-        for route in self.routes.iter() {
-            check_deadline(deadline)?;
-            remaining = remaining
-                .checked_sub(1)
-                .and_then(|n| n.checked_sub(route.conditions.len()))
-                .ok_or(TraceError::Steps)?;
+    pub(crate) fn expression(&self) -> String {
+        if self.source.is_empty() {
+            return "empty rule (never matches)".into();
         }
-        let mut rules = Vec::with_capacity(self.routes.len() + 1);
-        let mut stopped = false;
-        let mut candidate = None;
-        let mut disagreement = false;
-        for route in self.routes.iter() {
-            check_deadline(deadline)?;
-            let mut result = if stopped {
-                MatchResult::Skipped
-            } else if route.conditions.is_empty() {
-                MatchResult::NotMatched
-            } else {
-                MatchResult::Matched
-            };
-            let mut conditions = Vec::with_capacity(route.conditions.len());
-            for condition in &route.conditions {
-                check_deadline(deadline)?;
-                let next = if matches!(result, MatchResult::NotMatched | MatchResult::Skipped) {
-                    MatchResult::Skipped
-                } else {
-                    match self.evaluate_predicate::<true>(
-                        &condition.predicate,
-                        input,
-                        None,
-                        Some(deadline),
-                    ) {
-                        Some(value) if value != condition.not => MatchResult::Matched,
-                        Some(_) => MatchResult::NotMatched,
-                        None => MatchResult::Indeterminate,
-                    }
-                };
-                check_deadline(deadline)?;
-                conditions.push(next);
-                match next {
-                    MatchResult::NotMatched => result = MatchResult::NotMatched,
-                    MatchResult::Indeterminate => result = MatchResult::Indeterminate,
-                    MatchResult::Matched | MatchResult::Skipped => {}
-                }
-            }
-            if matches!(result, MatchResult::Matched | MatchResult::Indeterminate) {
-                add_candidate(&mut candidate, &mut disagreement, &route.action.outbound);
-            }
-            stopped |= result == MatchResult::Matched;
-            rules.push(EvaluatedRule { result, conditions });
-        }
-        if !stopped {
-            add_candidate(&mut candidate, &mut disagreement, &self.fallback().outbound);
-        }
-        rules.push(EvaluatedRule {
-            result: if stopped {
-                MatchResult::Skipped
-            } else {
-                MatchResult::Matched
-            },
-            conditions: Vec::new(),
-        });
-        check_deadline(deadline)?;
-        Ok(Evaluation {
-            outbound: if disagreement { None } else { candidate },
-            rules,
-        })
-    }
-}
-
-fn add_candidate<'a>(candidate: &mut Option<&'a str>, disagreement: &mut bool, next: &'a str) {
-    if let Some(previous) = candidate {
-        *disagreement |= *previous != next;
-    } else {
-        *candidate = Some(next);
-    }
-}
-
-pub(crate) fn check_deadline(deadline: Instant) -> Result<(), TraceError> {
-    if Instant::now() >= deadline {
-        Err(TraceError::Deadline)
-    } else {
-        Ok(())
+        render::<true>(
+            self.source.iter().enumerate().flat_map(|(i, c)| {
+                std::iter::once(if i == 0 { "" } else { " && " }).chain(c.parts())
+            }),
+        )
     }
 }
 
@@ -309,33 +201,23 @@ pub(crate) fn missing_input(predicate: &CompiledPredicate) -> &'static str {
     }
 }
 
-pub(super) fn bounded_expression(mut expression: String) -> String {
-    if expression.len() > 512 {
-        let mut end = 512;
-        // Truncated displays must stay above the recorder's byte cap, including UTF-8 cuts.
-        while !expression.is_char_boundary(end) {
-            end += 1;
+fn render<'a, const BOUNDED: bool>(parts: impl Iterator<Item = &'a str> + Clone) -> String {
+    // Dictionaries charge capacity, so size the frozen string without formatting it twice.
+    let size = parts.clone().try_fold(0, |len, s| {
+        if BOUNDED && s.len() > 512 - len {
+            Err(len + s.ceil_char_boundary(512 - len) + '…'.len_utf8())
+        } else {
+            Ok(len + s.len())
         }
-        expression.truncate(end);
-        expression.push('…');
-    }
-    expression
-}
-
-pub(super) fn join_expressions(expressions: impl Iterator<Item = impl AsRef<str>>) -> String {
-    let mut joined = String::new();
-    for expression in expressions {
-        if !joined.is_empty() {
-            joined.push_str(" && ");
+    });
+    let mut text = String::with_capacity(size.unwrap_or_else(|len| len));
+    for part in parts {
+        if BOUNDED && part.len() > 512 - text.len() {
+            text.push_str(&part[..part.ceil_char_boundary(512 - text.len())]);
+            text.push('…');
+            break;
         }
-        joined.push_str(expression.as_ref());
-        if joined.len() > 512 {
-            return bounded_expression(joined);
-        }
+        text.push_str(part);
     }
-    if joined.is_empty() {
-        "empty rule (never matches)".into()
-    } else {
-        joined
-    }
+    text
 }

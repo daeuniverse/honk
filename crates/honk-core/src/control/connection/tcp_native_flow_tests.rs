@@ -7,10 +7,320 @@ use crate::control::tests::{
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "tcp_native_flow_tests/accounting.rs"]
+mod accounting;
 #[path = "tcp_native_flow_tests/closure.rs"]
 mod closure;
 #[path = "tcp_native_flow_tests/recording.rs"]
 mod recording;
+
+#[path = "tcp_rule_bytes_tests.rs"]
+mod rule_traffic_tests;
+
+#[tokio::test]
+async fn native_mode_http_reports_owner_state_and_refuses_conflicting_phase() {
+    use crate::control::connection::handoff::mode_decision;
+    use crate::control::tests::support::{canonical_socks5, control_plane};
+    use crate::native_api::{NativeServer, NativeState};
+    use reqwest::{Method, RequestBuilder};
+    use serde_json::{Value, json};
+    use std::sync::atomic::Ordering;
+
+    async fn response(request: RequestBuilder, status: u16) -> Value {
+        let reply = request.send().await.unwrap();
+        let actual = reply.status().as_u16();
+        let body: Value = reply.json().await.unwrap();
+        assert_eq!(actual, status, "{body}");
+        body
+    }
+    let refused = async |request, status, code: &str| {
+        assert_eq!(response(request, status).await["error"]["code"], code);
+    };
+
+    const SECRET: &str = "native-mode-test-secret";
+    const PATH: &str = "/api/v1/x-honk/runtime/mode";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let node = canonical_socks5(SECRET, "127.0.0.1", 1080, None);
+    let mut config = Config::default();
+    config.experimental.native_api.enabled = true;
+    config.experimental.native_api.secret = SECRET.into();
+    config.experimental.native_api.record_flows = false;
+    config.experimental.native_api.listen = address.to_string();
+    config.global.nfqueue_enable = false;
+    config
+        .nodes
+        .push(canonical_socks5(SECRET, "127.0.0.1", 1081, None));
+    config.nodes.push(node.clone());
+    config.ensure_builtin_nodes();
+    let direct_id = honk_config::config::DIRECT_NODE_ID;
+    config.groups.push(Group {
+        name: "Egress".into(),
+        nodes: vec![direct_id],
+        ..Default::default()
+    });
+    let mut plane = control_plane(config);
+    let state = NativeState::new(
+        &mut plane,
+        address,
+        std::time::SystemTime::now(),
+        std::time::Instant::now(),
+    )
+    .await
+    .unwrap();
+    let catalog = Arc::clone(&state.observation.core.catalog);
+    let group_id = catalog.snapshot().groups["Egress"].clone();
+    let server = NativeServer::start(listener, Arc::new(state));
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let request = |method, path: &str| {
+        http.request(method, format!("http://{address}{path}"))
+            .bearer_auth(SECRET)
+    };
+    let get_mode = || request(Method::GET, PATH);
+    let put = |body: Value| request(Method::PUT, PATH).json(&body);
+    let runtime = || request(Method::GET, "/api/v1/runtime");
+    let capability = async || {
+        response(request(Method::GET, "/api/v1/capabilities"), 200).await["resources"]["x-honk"]["runtime_mode"].clone()
+    };
+    assert_eq!(
+        response(runtime(), 200).await.get("mode"),
+        Some(&Value::Null)
+    );
+    refused(get_mode(), 404, "capability_not_supported").await;
+
+    let flags = plane.ensure_datapath_flags_coordinator().unwrap();
+    let handle = plane.spawn_handle();
+    let phase = plane.phase.as_ref().unwrap().clone();
+    let healthy = plane.datapath_health_handle();
+    let commands = plane.command_sender();
+    let publication = plane.published();
+    let backend = plane.policy_backend_handle();
+    let rule = || put(json!({"mode":"rule"}));
+    assert_eq!(
+        capability().await,
+        json!({"available":true,"writable":false})
+    );
+    refused(rule(), 409, "state_conflict").await;
+    plane.publish_phase(EnginePhase::Running);
+    refused(rule(), 503, "temporarily_unavailable").await;
+    flags.initialize(false, false).await.unwrap();
+    let reserved = commands.try_reserve_many(commands.max_capacity()).unwrap();
+    refused(rule(), 503, "temporarily_unavailable").await;
+    drop(reserved);
+    let control = plane.control_client();
+    let serving = tokio::spawn(async move {
+        plane.serve_control_commands().await.unwrap();
+        plane
+    });
+    let initial =
+        json!({"mode":"rule","source":"config","revision":0,"writable":true,"target":null});
+    assert_eq!(response(get_mode(), 200).await, initial);
+    assert_eq!(
+        capability().await,
+        json!({"available":true,"writable":true})
+    );
+    let head = request(Method::HEAD, PATH).send().await.unwrap();
+    assert_eq!(head.status(), 200);
+    assert!(head.bytes().await.unwrap().is_empty());
+    refused(
+        request(Method::GET, &format!("{PATH}?extra=1")),
+        400,
+        "invalid_request",
+    )
+    .await;
+    refused(
+        request(Method::PUT, PATH).body("{}"),
+        415,
+        "unsupported_media_type",
+    )
+    .await;
+    refused(
+        request(Method::PUT, PATH)
+            .header("content-type", "application/json")
+            .body("{"),
+        400,
+        "invalid_request",
+    )
+    .await;
+    for body in [
+        json!({"mode":"rule","extra":true}),
+        json!({"mode":"global","target":{"kind":"group","id":group_id,"extra":true}}),
+    ] {
+        refused(put(body), 400, "invalid_request").await;
+    }
+    for body in [
+        json!({"mode":"Direct"}),
+        json!({"mode":"global","target":{"kind":"node","id":"missing"}}),
+        json!({"mode":"global","target":{"kind":"group","id":node.id}}),
+    ] {
+        refused(put(body), 422, "unsupported_value").await;
+    }
+    assert_eq!(response(get_mode(), 200).await, initial);
+    let direct = response(put(json!({"mode":"direct"})), 200).await;
+    assert_eq!(
+        direct,
+        json!({"mode":"direct","source":"runtime","revision":1,"writable":true,"target":null})
+    );
+    assert_eq!(response(runtime(), 200).await["mode"], "direct");
+
+    for (kind, id, name, display, leaf, revision) in [
+        ("group", group_id, "Egress", "Egress", direct_id, 2),
+        (
+            "node",
+            node.id.to_string(),
+            SECRET,
+            "<redacted>",
+            node.id,
+            3,
+        ),
+    ] {
+        let published = response(
+            put(json!({"mode":"global","target":{"kind":kind,"id":id}})),
+            200,
+        )
+        .await;
+        assert_eq!(
+            published,
+            json!({"mode":"global","source":"runtime","revision":revision,"writable":true,"target":{"kind":kind,"id":id,"name":display,"available":true}})
+        );
+        assert_eq!(
+            response(put(json!({"mode":"global","target":null})), 200).await,
+            published
+        );
+        assert_eq!(response(runtime(), 200).await["mode"], "global");
+        let active = publication.load().config.clone();
+        let identity = catalog.snapshot();
+        let snapshot = flags.snapshot();
+        let packet = |name: &str, must| {
+            mode_decision(Some(&snapshot), &active, Some(&identity), name.into(), must)
+        };
+        for (name, must, expected) in [
+            ("ordinary", false, name),
+            ("ordinary", true, "ordinary"),
+            ("block", false, "block"),
+        ] {
+            let mut route = crate::control::connection::routing::RoutingDecision {
+                outbound: name.into(),
+                must,
+                ..Default::default()
+            };
+            let handoff = handle.apply_mode_override(
+                &handle.published.load(),
+                &mut route,
+                OutboundConstraint::Any,
+            );
+            for routed in [packet(name, must), handoff] {
+                assert_eq!(
+                    routed.name, expected,
+                    "{kind} target, route {name}, must={must}"
+                );
+                if !must && name != "block" {
+                    let context = crate::group::ScoreSelectionContext::aggregate(
+                        honk_outbound::group::SelectionNetwork::Tcp,
+                        ProbeDomain::Tcp,
+                        IpVersion::V4,
+                    );
+                    let plan = resolve_outbound_plan_for_target(
+                        &active,
+                        &handle.published.load().group_manager.clone(),
+                        &routed.name,
+                        &context,
+                        routed.constraint,
+                    );
+                    assert_eq!(
+                        plan.candidates.first().map(|row| row.target.node.id),
+                        Some(leaf)
+                    );
+                }
+            }
+        }
+    }
+    let pinned = response(get_mode(), 200).await;
+    for conflicting in [
+        EnginePhase::Starting,
+        EnginePhase::Draining,
+        EnginePhase::Failed,
+    ] {
+        phase.send_replace(conflicting);
+        refused(rule(), 409, "state_conflict").await;
+        assert_eq!(response(get_mode(), 200).await["writable"], false);
+    }
+    phase.send_replace(EnginePhase::Running);
+    healthy.store(false, Ordering::Release);
+    refused(rule(), 503, "temporarily_unavailable").await;
+    healthy.store(true, Ordering::Release);
+    backend
+        .write()
+        .await
+        .arm_datapath_flags_write_fault(1)
+        .unwrap();
+    refused(rule(), 503, "temporarily_unavailable").await;
+    assert_eq!(response(get_mode(), 200).await, pinned);
+    let accepted = publication.load().config.clone();
+    publication.update_for_test(|g| {
+        let active = &mut g.config;
+        let active = Arc::make_mut(active);
+        active.experimental.clash_api.secret = "active-only-mode-key".into();
+        active
+            .nodes
+            .iter_mut()
+            .find(|member| member.id == node.id)
+            .unwrap()
+            .name = "node-active-only-mode-key".into();
+    });
+    assert_eq!(
+        response(get_mode(), 200).await["target"]["name"],
+        "node-<redacted>"
+    );
+    publication.update_for_test(|g| {
+        let active = &mut g.config;
+        Arc::make_mut(active)
+            .nodes
+            .retain(|member| member.id != node.id);
+        catalog.install(active);
+        g.catalog = Some(catalog.snapshot());
+    });
+    let missing = response(get_mode(), 200).await;
+    assert_eq!(missing["target"]["available"], false);
+    assert_eq!(missing["target"]["name"], "<redacted>");
+    refused(put(json!({"mode":"global"})), 422, "unsupported_value").await;
+    publication.update_for_test(|g| {
+        let active = &mut g.config;
+        *active = Arc::clone(&accepted);
+        catalog.install(active);
+        g.catalog = Some(catalog.snapshot());
+    });
+    let runtime_rule = response(rule(), 200).await;
+    assert_eq!(runtime_rule["mode"], "rule");
+    assert_eq!(runtime_rule["source"], "runtime");
+    assert_eq!(runtime_rule["revision"], 4);
+    let (result, receipt) = tokio::sync::oneshot::channel();
+    commands
+        .send(ControlCommand::ReloadConfig {
+            request_id: 1,
+            config: Box::new((*accepted).clone()),
+            diagnostics: Vec::new(),
+            sources: None,
+            expected_group_revision: None,
+            result,
+        })
+        .await
+        .unwrap();
+    assert!(receipt.await.unwrap().outcome.accepted());
+    let mut reset = initial;
+    reset["revision"] = json!(5);
+    assert_eq!(response(get_mode(), 200).await, reset);
+    control.shutdown().await.unwrap();
+    let _plane = serving.await.unwrap();
+    refused(rule(), 503, "temporarily_unavailable").await;
+    reset["writable"] = json!(false);
+    assert_eq!(response(get_mode(), 200).await, reset);
+    server.shutdown().await;
+}
 
 struct Fixture {
     plane: ControlPlane,
@@ -44,23 +354,14 @@ impl Fixture {
         recording: bool,
         configure: impl FnOnce(&mut Config),
     ) -> anyhow::Result<Self> {
-        Self::build(selected, dial_mode, recording, None, configure).await
+        Self::start(selected, dial_mode, recording, None, configure).await
     }
 
-    async fn with_handoff_mac(
+    async fn start(
         selected: &str,
         dial_mode: &str,
         recording: bool,
-        handoff_mac: Option<[u8; 6]>,
-    ) -> anyhow::Result<Self> {
-        Self::build(selected, dial_mode, recording, handoff_mac, |_| {}).await
-    }
-
-    async fn build(
-        selected: &str,
-        dial_mode: &str,
-        recording: bool,
-        handoff_mac: Option<[u8; 6]>,
+        mac: Option<[u8; 6]>,
         configure: impl FnOnce(&mut Config),
     ) -> anyhow::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -98,28 +399,22 @@ impl Fixture {
         config.experimental.native_api.allow_anonymous_loopback = true;
         configure(&mut config);
         let router = Router::new(&config.routing.rules, &config.routing.default_outbound)?;
-        let mut backend = crate::ebpf::mock::MockEbpfBackend::new();
-        if let Some(mac) = handoff_mac {
-            let tuples = build_tuples_key(
+        let backend = crate::ebpf::mock::MockEbpfBackend::new();
+        if let Some(mac) = mac {
+            use crate::control::tests::support::bytes_of;
+            use honk_ebpf_common::{RoutingHandoffEntry, RoutingResult};
+            let key = build_tuples_key(
                 destination.ip(),
                 destination.port(),
                 source.ip(),
                 source.port(),
                 6,
             );
-            backend.tcp_conn_state_store(
-                &tuples,
-                &honk_ebpf_common::conn::ConnState {
-                    state: honk_ebpf_common::conn::TcpState::TcpStateActive as u8,
-                    last_seen_ns: 1,
-                    ..Default::default()
-                },
-            )?;
-            let key = *backend.tcp_conn_states.keys().next().unwrap();
             backend.routing_handoffs.lock().insert(
-                key,
+                bytes_of(&key).try_into().unwrap(),
                 RoutingHandoffEntry {
                     result: RoutingResult {
+                        outbound: OutboundIndex::ControlPlaneRouting as u8,
                         mac,
                         ..Default::default()
                     },
@@ -127,12 +422,11 @@ impl Fixture {
                 },
             );
         }
-        let mut plane = ControlPlane::new(
+        let mut plane = ControlPlane::new_with_dns(
             config,
             Box::new(backend),
             router,
             Arc::new(ProxyRegistry::default_resolver()?),
-            DnsResolver::new(&honk_config::dns::DnsConfig::default())?,
             test_dns_forwarder(),
         )?;
         let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -156,7 +450,7 @@ impl Fixture {
         let (fatal_tx, removal_errors) = mpsc::unbounded_channel();
         let removals = spawn_retirement_worker(
             Arc::clone(&plane.udp_pool),
-            Arc::clone(&handle.ebpf),
+            handle.tc_kernel.clone().unwrap(),
             Arc::clone(&handle.connection_tracker),
             fatal_tx,
             Arc::clone(&handle.tcp_flow_pins),
@@ -235,27 +529,4 @@ fn leaf_attempts(flow: &Value) -> Vec<Value> {
         .into_iter()
         .filter(|step| step["data"]["kind"] == "leaf")
         .collect()
-}
-
-#[tokio::test]
-async fn pinned_tcp_dns_route_keeps_kernel_route_observation() -> anyhow::Result<()> {
-    let mut fixture = Fixture::new("direct", "ip").await?;
-    let generation = fixture.handle.ebpf.read().await.routing_policy_generation();
-    let handoff = super::super::handoff::HandoffResult::from(RoutingHandoffEntry {
-        routing_generation: generation,
-        result: RoutingResult {
-            outbound: OutboundIndex::Direct as u8,
-            must: 1,
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    let route = fixture.handle.pin_tcp_dns_route(&handoff, true).await?;
-    assert!(route.decision.native_route.is_some());
-    let route = fixture.handle.pin_tcp_dns_route(&handoff, false).await?;
-    assert!(route.decision.native_route.is_none());
-    fixture.task.abort();
-    fixture.finish_removals().await?;
-    fixture.server.shutdown().await;
-    Ok(())
 }

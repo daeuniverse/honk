@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use honk_config::parser::{SourceLimits, SourceSnapshot};
 use parking_lot::{Mutex, RwLock};
@@ -12,21 +11,14 @@ pub(crate) const MAX_SOURCE_BYTES: usize = SourceLimits::DEFAULT.max_bytes;
 pub(crate) const MAX_SOURCES: usize = SourceLimits::DEFAULT.max_sources;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum DependencyReader {
-    Hosts(usize, String),
-    Ech(usize, String),
-    Subscription(usize),
-    Geo(&'static str),
-}
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DependencySnapshot {
     pub(crate) path: PathBuf,
     pub(crate) sha256: String,
     pub(crate) bytes: usize,
     /// Runtime assets remain fingerprinted but do not consume the operator source budget.
     pub(crate) asset: bool,
-    pub(crate) readers: Vec<DependencyReader>,
+    #[cfg(any(test, feature = "native-api"))]
+    pub(crate) readers: Vec<crate::management::sources::DependencyReader>,
 }
 
 impl std::fmt::Debug for DependencySnapshot {
@@ -44,6 +36,11 @@ pub(crate) struct SourceUpdate {
     pub(crate) geo_sources: Option<crate::routing::GeoSourceSet>,
 }
 
+type SourceIndices = (
+    HashMap<String, usize>,
+    honk_config::parser::source_edit::RuleSourceIndex,
+);
+
 #[derive(Clone)]
 pub(crate) struct Accepted {
     pub(crate) update: Arc<SourceUpdate>,
@@ -52,9 +49,8 @@ pub(crate) struct Accepted {
     pub(crate) revision: String,
     config_key: String,
     pub(crate) generation: u64,
-    pub(crate) group_sources: HashMap<String, usize>,
-    pub(crate) rule_sources: honk_config::parser::source_edit::RuleSourceIndex,
-    pub(crate) accepted_at: SystemTime,
+    /// Frozen parser positions and the time this source snapshot was accepted.
+    pub(crate) indexed: (Arc<SourceIndices>, std::time::SystemTime),
 }
 
 #[derive(Default)]
@@ -90,9 +86,6 @@ impl AcceptedSources {
             .map(|accepted| accepted.revision.clone())
     }
 
-    pub(crate) fn available(&self) -> bool {
-        self.accepted.read().is_some()
-    }
     pub(crate) fn prepare_accept(&self, update: &SourceUpdate) -> PreparedAcceptance {
         let current = self.accepted.read().clone();
         let expected = current
@@ -122,20 +115,12 @@ impl AcceptedSources {
                 accepted: None,
             };
         }
-        let Ok((group_sources, rule_sources)) =
-            honk_config::parser::source_edit::source_indices(&update.sources)
-        else {
-            return PreparedAcceptance {
-                expected,
-                accepted: None,
-            };
-        };
         let hashes: Vec<_> = update
             .sources
             .iter()
             .map(|source| digest(source.content.as_bytes()))
             .collect();
-        let same = current.as_ref().is_some_and(|current| {
+        let unchanged = current.as_ref().filter(|current| {
             current.hashes == hashes
                 && current
                     .update
@@ -160,10 +145,17 @@ impl AcceptedSources {
                 (source.path.clone(), id)
             })
             .collect();
-        let revision = if same {
-            current.as_ref().unwrap().revision.clone()
+        let (revision, indices) = if let Some(current) = unchanged {
+            (current.revision.clone(), Arc::clone(&current.indexed.0))
         } else {
-            uuid::Uuid::new_v4().to_string()
+            let Ok(indices) = honk_config::parser::source_edit::source_indices(&update.sources)
+            else {
+                return PreparedAcceptance {
+                    expected,
+                    accepted: None,
+                };
+            };
+            (uuid::Uuid::new_v4().to_string(), Arc::new(indices))
         };
         let config_key = current
             .as_ref()
@@ -182,9 +174,7 @@ impl AcceptedSources {
                 revision,
                 config_key,
                 generation: 0,
-                group_sources,
-                rule_sources,
-                accepted_at: SystemTime::now(),
+                indexed: (indices, std::time::SystemTime::now()),
             }),
         }
     }

@@ -11,8 +11,9 @@ use serde_json::Value;
 
 // Derived from api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f via
 // doona contract/api-standardize/openapi.yaml, with local extensions including
-// read_only_reason, geodata cron schedules, and connection src_mac/mac filter.
-// Local fixture SHA-256: 08f2ffcd5338a1d970581be20aaafd8c708ec1c632d1e89ebf5d7fd17e673c90.
+// read_only_reason, geodata cron schedules, Score detail, group TCP/UDP affinity
+// and full-detail connection src_mac with a shared mac filter.
+// Local fixture SHA-256: 1ded31e895cc0990b7afc6045ca636b972baf7347d716330597aa2c95bc33819.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -359,6 +360,32 @@ fn check_value(label: &str, pointer: &str, instance: &Value) {
     );
 }
 
+#[test]
+fn connection_mac_filter_and_optional_full_detail_are_in_the_contract() {
+    let path = &DOCUMENT["paths"]["/api/v1/connections"];
+    for method in ["get", "delete"] {
+        assert!(
+            path[method]["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["$ref"] == "#/components/parameters/Mac")
+        );
+    }
+    let connection = &DOCUMENT["components"]["schemas"]["Connection"];
+    assert!(
+        !connection["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "src_mac")
+    );
+    assert_eq!(
+        connection["properties"]["src_mac"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+}
+
 /// Reads the suite's scenario tests never reach still have to match the contract.
 #[tokio::test]
 async fn every_parameterless_read_matches_the_contract() {
@@ -369,4 +396,122 @@ async fn every_parameterless_read_matches_the_contract() {
         }
     }
     app.shutdown().await;
+}
+
+#[tokio::test]
+async fn writable_affinity_patch_matches_openapi() {
+    use serde_json::json;
+    use std::{fs, net::TcpListener, time::Duration};
+    use tokio::time::{sleep, timeout};
+
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.dae");
+    let editable = dir.path().join("groups.dae");
+    let api = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = api.local_addr().unwrap();
+    let proxy = TcpListener::bind("[::]:0").unwrap();
+    fs::write(&main, format!("include {{ 'groups.dae' }}\nglobal {{\n data_dir: '{}'\n tproxy_port: {}\n nfqueue_enable: false\n store_subscribe: false\n preconnect_node_count: 0\n tcp_check_url: 'http://127.0.0.1:1/'\n udp_check_dns: '127.0.0.1:53'\n}}\nexperimental {{ native_api {{\n enabled: true\n listen: '{addr}'\n secret: '{}'\n config_write: true\n}} }}\nrouting {{ fallback: direct }}\n", dir.path().join("state").display(), proxy.local_addr().unwrap().port(), super::SECRET)).unwrap();
+    fs::write(
+        &editable,
+        "group { G {\n policy: score\n final: direct\n} }\n",
+    )
+    .unwrap();
+    let client = ContractClient(
+        Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(super::IO_TIMEOUT)
+            .build()
+            .unwrap(),
+    );
+    let get = |path: &str| {
+        client
+            .get(format!("http://{addr}{path}"))
+            .bearer_auth(super::SECRET)
+    };
+    drop((api, proxy));
+    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_honk-core"))
+        .arg("--config")
+        .arg(&main)
+        .arg("--mock-ebpf")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(20), async {
+        // The catalog is readable before the configuration coordinator starts.
+        loop {
+            assert_eq!(daemon.try_wait().unwrap(), None, "mock daemon exited");
+            match get("/api/v1/capabilities").send().await {
+                Ok(response) => {
+                    let resources = &super::response_json(response).await["resources"];
+                    let writable = resources["config"]["writable"].as_bool().unwrap();
+                    let patch = resources["groups"]["config_patch"].as_bool().unwrap();
+                    if writable && patch {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let error = anyhow::Error::new(error);
+                    let cause = error.root_cause().downcast_ref::<std::io::Error>();
+                    assert_eq!(
+                        cause.map(std::io::Error::kind),
+                        Some(std::io::ErrorKind::ConnectionRefused),
+                        "{error:#}"
+                    );
+                }
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+        let groups = super::response_json(get("/api/v1/groups").send().await.unwrap()).await;
+        let detail = format!("/api/v1/groups/{}", groups[0]["id"].as_str().unwrap());
+        let config = format!("{detail}/config");
+        for path in [&detail, &config] {
+            let response = get(path).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            let doc: Value = response.json().await.unwrap();
+            assert_eq!(doc["config"].get("tcp_udp_affinity"), Some(&Value::Null));
+        }
+        let etag = get(&config).send().await.unwrap().headers()["etag"].clone();
+        let path = "/config/tcp_udp_affinity";
+        let other = "/config/interrupt_connections";
+        let body = json!([
+            {"op":"test","path":path,"value":null}, {"op":"add","path":path,"value":true},
+            {"op":"copy","from":path,"path":other}, {"op":"remove","path":path},
+            {"op":"move","from":other,"path":path}, {"op":"test","path":path,"value":true},
+            {"op":"replace","path":path,"value":null}, {"op":"replace","path":path,"value":false}
+        ]);
+        check_value("affinity patch", "/components/schemas/JsonPatch", &body);
+        let response = client
+            .patch(format!("http://{addr}{config}"))
+            .bearer_auth(super::SECRET)
+            .header("if-match", etag)
+            .header(CONTENT_TYPE, "application/json-patch+json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 202);
+        let location = response.headers()["location"].clone();
+        let accepted: Value = response.json().await.unwrap();
+        let href = accepted["href"].as_str().unwrap();
+        assert_eq!(location, href);
+        loop {
+            let op: Value = get(href).send().await.unwrap().json().await.unwrap();
+            match op["status"].as_str().unwrap() {
+                "queued" | "running" => sleep(Duration::from_millis(25)).await,
+                "succeeded" => break,
+                _ => panic!("{op}"),
+            }
+        }
+        let after: Value = get(&config).send().await.unwrap().json().await.unwrap();
+        assert_eq!(after["config"]["tcp_udp_affinity"], false);
+        assert!(
+            fs::read_to_string(editable)
+                .unwrap()
+                .contains("tcp_udp_affinity: 'false'")
+        );
+    })
+    .await
+    .unwrap();
+    daemon.kill().await.unwrap();
 }

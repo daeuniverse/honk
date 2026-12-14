@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::Instant;
 
-use super::{ProjectionObservation, RoutingProjectionSnapshot, or_bitmap};
+use super::{ProjectionObservation, ProjectionSource, RoutingProjectionSnapshot, or_bitmap};
 type OwnerKey = Arc<str>;
+
 /// A name's owner within one address-family slot. A mapped-IPv6 AAAA answer
 /// shares its IPv4 key, so one IP may belong to both families of a name.
 type FamilyOwner = (OwnerKey, usize);
@@ -83,7 +84,7 @@ fn insert_bounded(
     zero_ips: &mut BTreeSet<IpAddr>,
     ip: IpAddr,
     bitmap: DomainRouting,
-) -> Option<IpAddr> {
+) -> Option<(IpAddr, DomainRouting)> {
     entries.insert(ip, bitmap);
     if bitmap.bitmap == [0; 8] {
         zero_ips.insert(ip);
@@ -99,11 +100,10 @@ fn insert_bounded(
     } else {
         None
     };
-    if let Some(evicted) = evicted {
-        entries.remove(&evicted);
-        zero_ips.remove(&evicted);
-    }
-    evicted
+    evicted.map(|victim| {
+        zero_ips.remove(&victim);
+        (victim, entries.remove(&victim).unwrap())
+    })
 }
 
 #[derive(Debug)]
@@ -113,6 +113,7 @@ pub(super) struct DomainOwner {
     /// domain predicate exists, unlike a present-zero bitmap.
     pub(super) bitmap: Option<DomainRouting>,
     pub(super) expires_at: Instant,
+    pub(super) cache_revision: Option<u64>,
     pub(super) sequence: u64,
     // Queued entries survive refreshes; these fence removed/re-added owners.
     expiry_sequence: u64,
@@ -150,7 +151,6 @@ pub(super) struct DesiredState {
     pub(super) capacity: usize,
     pub(super) sequence: u64,
     pub(super) snapshot: Arc<RoutingProjectionSnapshot>,
-    /// Indexed by `IpVersion`; one owner per name and family.
     pub(super) owners: [HashMap<OwnerKey, DomainOwner>; 2],
     pub(super) reverse: BTreeMap<IpAddr, IpOwners>,
     pub(super) desired: BTreeMap<IpAddr, DomainRouting>,
@@ -164,10 +164,17 @@ pub(super) struct DesiredState {
     /// Advances whenever an owner is added, removed, re-keyed or rebuilt, so
     /// cache-hit hints can detect owner changes without taking the state lock.
     pub(super) structure: Arc<AtomicU64>,
+    pub(super) projects_tc_domain_map: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) gateway_bank: Option<Arc<super::GatewayDnsBank>>,
 }
 
 impl DesiredState {
-    pub(super) fn new(snapshot: Arc<RoutingProjectionSnapshot>, capacity: usize) -> Self {
+    pub(super) fn new(
+        snapshot: Arc<RoutingProjectionSnapshot>,
+        capacity: usize,
+        projects_tc_domain_map: bool,
+    ) -> Self {
         Self {
             capacity,
             sequence: 0,
@@ -183,16 +190,102 @@ impl DesiredState {
             expiry_deadlines: BinaryHeap::new(),
             eviction_order: BinaryHeap::new(),
             structure: Arc::new(AtomicU64::new(0)),
+            projects_tc_domain_map,
+            #[cfg(target_os = "linux")]
+            gateway_bank: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn close_gateway_dns(&mut self) -> Option<Arc<super::GatewayDnsBank>> {
+        let bank = self.gateway_bank.take()?;
+        bank.close();
+        Some(bank)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn gateway_fact(
+        &self,
+        ip: IpAddr,
+        now: Instant,
+    ) -> Option<(DomainRouting, Instant)> {
+        let key = ip.to_canonical();
+        let bitmap = *self.desired.get(&key)?;
+        self.gateway_expiry(key, bitmap, now)
+            .map(|until| (bitmap, until))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn gateway_expiry(
+        &self,
+        key: IpAddr,
+        bitmap: DomainRouting,
+        now: Instant,
+    ) -> Option<Instant> {
+        let owners = self.reverse.get(&key)?;
+        let [(shared, count)] = owners.contributions.as_slice() else {
+            return None;
+        };
+        if !(1..=32).contains(&owners.members.len())
+            || *count as usize != owners.members.len()
+            || *shared != bitmap
+        {
+            return None;
+        }
+        let until = self.fact_expiry(owners)?;
+        (now < until).then_some(until)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fact_expiry(&self, owners: &IpOwners) -> Option<Instant> {
+        owners
+            .members
+            .iter()
+            .map(|(domain, family)| {
+                self.owners[*family]
+                    .get(domain)
+                    .map(|owner| owner.expires_at)
+            })
+            .min()
+            .flatten()
     }
 
     pub(super) fn update_snapshot(&mut self, snapshot: &Arc<RoutingProjectionSnapshot>) -> bool {
         if snapshot.generation() <= self.snapshot.generation() {
             return snapshot.generation() == self.snapshot.generation();
         }
+        #[cfg(target_os = "linux")]
+        debug_assert!(
+            self.gateway_bank.is_none(),
+            "gateway authority must be withdrawn before rebuilding"
+        );
         self.snapshot = Arc::clone(snapshot);
         self.rebuild_all();
         true
+    }
+
+    pub(super) fn observe_cache_hit(
+        &mut self,
+        mut observation: ProjectionObservation<'_>,
+        now: Instant,
+    ) -> u64 {
+        if let ProjectionObservation::Positive {
+            domain,
+            family,
+            ips,
+            ref mut expires_at,
+            source: ProjectionSource::CacheEntry(revision),
+        } = observation
+            && *expires_at > now
+            && let Some(owner) = self.owners[family as usize].get(domain)
+            && owner.cache_revision == Some(revision)
+            && owner.expires_at != *expires_at
+            && same_address_set(owner.ips.iter(), ips)
+        {
+            // An exact fresh hit can refresh recency, but it cannot move the entry's original deadline.
+            *expires_at = owner.expires_at;
+        }
+        self.observe(observation, now)
     }
 
     pub(super) fn observe(&mut self, observation: ProjectionObservation<'_>, now: Instant) -> u64 {
@@ -203,22 +296,30 @@ impl DesiredState {
                 family,
                 ips,
                 expires_at,
+                source,
             } => {
                 if expires_at > now {
-                    self.replace(family as usize, domain, ips, expires_at)
+                    self.replace(
+                        family as usize,
+                        domain,
+                        ips,
+                        expires_at,
+                        source.cache_revision(),
+                        now,
+                    )
                 } else {
                     // Reload prefill can run before the expiry worker does.
-                    self.remove_owner(family as usize, domain);
+                    self.remove_owner(family as usize, domain, now, true);
                     0
                 }
             }
             ProjectionObservation::Clear { domain, family } => {
-                self.remove_owner(family as usize, domain);
+                self.remove_owner(family as usize, domain, now, true);
                 0
             }
             ProjectionObservation::ClearName { domain } => {
-                self.remove_owner(IpVersion::V4 as usize, domain);
-                self.remove_owner(IpVersion::V6 as usize, domain);
+                self.remove_owner(IpVersion::V4 as usize, domain, now, true);
+                self.remove_owner(IpVersion::V6 as usize, domain, now, true);
                 0
             }
             ProjectionObservation::Retain => 0,
@@ -229,22 +330,36 @@ impl DesiredState {
         self.owners.iter().map(HashMap::len).sum()
     }
 
-    fn replace(&mut self, family: usize, domain: &str, ips: &[IpAddr], expires_at: Instant) -> u64 {
+    fn unchanged_owner(&self, family: usize, domain: &str, ips: &[IpAddr]) -> Option<&DomainOwner> {
+        self.owners[family].get(domain).filter(|owner| {
+            same_address_set(owner.ips.iter(), ips)
+                && owner.ips.iter().all(|ip| self.fully_admitted(ip))
+        })
+    }
+
+    fn replace(
+        &mut self,
+        family: usize,
+        domain: &str,
+        ips: &[IpAddr],
+        expires_at: Instant,
+        cache_revision: Option<u64>,
+        now: Instant,
+    ) -> u64 {
         self.sequence = self.sequence.wrapping_add(1);
         let sequence = self.sequence;
         // Cache hits re-submit an unchanged set; avoid rebuilding it. With the
         // same members, recompute changes nothing unless an address was left
         // out of `desired` by capacity, which the general path re-admits.
-        let unchanged = self.owners[family].get(domain).is_some_and(|owner| {
-            same_address_set(owner.ips.iter(), ips)
-                && owner.ips.iter().all(|ip| self.fully_admitted(ip))
-        });
+        let unchanged = self.unchanged_owner(family, domain, ips).is_some();
         if unchanged {
             let (key, owner) = self.owners[family]
                 .get_key_value(domain)
                 .expect("refreshed projection owner disappeared");
             let key = Arc::clone(key);
             let shortened = expires_at < owner.expires_at;
+            #[cfg(target_os = "linux")]
+            let before = shortened.then(|| self.gateway_before(owner.ips.iter().copied(), now));
             let owner = self.owners[family]
                 .get_mut(domain)
                 .expect("refreshed projection owner disappeared");
@@ -252,6 +367,7 @@ impl DesiredState {
                 owner.expiry_sequence = sequence;
             }
             owner.expires_at = expires_at;
+            owner.cache_revision = cache_revision;
             owner.sequence = sequence;
             if shortened {
                 self.expiry_deadlines.push(Reverse(DeadlineEntry {
@@ -260,6 +376,10 @@ impl DesiredState {
                     domain: key,
                     sequence,
                 }));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(before) = before {
+                self.revoke_weakened(before, now);
             }
             self.compact_owner_heaps_if_needed();
             return 0;
@@ -275,7 +395,7 @@ impl DesiredState {
                 let removed = owner.ips.difference(&ips).copied().collect::<Vec<_>>();
                 let added = ips
                     .iter()
-                    .filter(|ip| !owner.ips.contains(ip) || !self.desired.contains_key(ip))
+                    .filter(|ip| !owner.ips.contains(ip) || !self.desired.contains_key(*ip))
                     .copied()
                     .collect::<Vec<_>>();
                 (Arc::clone(key), owner.bitmap, removed, added)
@@ -288,16 +408,37 @@ impl DesiredState {
                 None => (Arc::<str>::from(domain), self.snapshot.bitmap_for(domain)),
             },
         };
+        #[cfg(target_os = "linux")]
+        let before = match &existing {
+            Some((_, _, removed, added)) => {
+                let owner = &self.owners[family][domain];
+                self.gateway_before(
+                    removed
+                        .iter()
+                        .chain(added)
+                        .chain(
+                            owner
+                                .ips
+                                .intersection(&ips)
+                                .filter(|_| expires_at < owner.expires_at),
+                        )
+                        .copied(),
+                    now,
+                )
+            }
+            None => self.gateway_before(ips.iter().copied(), now),
+        };
         let member: FamilyOwner = (Arc::clone(&owner_key), family);
         let mut affected = Vec::new();
         let mut schedule_expiry = true;
         if let Some((_, _, removed, added)) = &existing {
             affected.reserve(removed.len() + added.len());
             for ip in removed {
-                if let Some(owners) = self.reverse.get_mut(ip) {
+                let key = *ip;
+                if let Some(owners) = self.reverse.get_mut(&key) {
                     owners.remove(&member, bitmap);
                     if owners.members.is_empty() {
-                        self.reverse.remove(ip);
+                        self.reverse.remove(&key);
                     }
                 }
                 affected.push(*ip);
@@ -319,6 +460,7 @@ impl DesiredState {
                 owner.expiry_sequence = sequence;
             }
             owner.expires_at = expires_at;
+            owner.cache_revision = cache_revision;
             owner.sequence = sequence;
         } else {
             affected.reserve(ips.len());
@@ -335,6 +477,7 @@ impl DesiredState {
                     ips,
                     bitmap,
                     expires_at,
+                    cache_revision,
                     sequence,
                     expiry_sequence: sequence,
                     eviction_sequence: sequence,
@@ -354,7 +497,9 @@ impl DesiredState {
             self.eviction_order
                 .push(Reverse((sequence, family, Arc::clone(&owner_key))));
         }
-        self.recompute_ips(affected);
+        self.recompute_ips(affected, now);
+        #[cfg(target_os = "linux")]
+        self.revoke_weakened(before, now);
         self.compact_owner_heaps_if_needed();
         if self.owner_count() <= self.capacity {
             return 0;
@@ -382,32 +527,75 @@ impl DesiredState {
                 .push(Reverse((current_sequence, candidate_family, candidate)));
         };
         if let Some((evicted_family, evicted)) = evicted {
-            self.remove_owner(evicted_family, &evicted);
+            self.remove_owner(evicted_family, &evicted, now, true);
             1
         } else {
             0
         }
     }
 
-    fn remove_owner(&mut self, family: usize, domain: &str) {
+    #[cfg(target_os = "linux")]
+    fn gateway_before(
+        &self,
+        ips: impl Iterator<Item = IpAddr>,
+        now: Instant,
+    ) -> Vec<(IpAddr, Option<(DomainRouting, Instant)>)> {
+        if self.gateway_bank.is_none() {
+            return Vec::new();
+        }
+        ips.map(|ip| (ip, self.gateway_fact(ip, now))).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn revoke_weakened(
+        &self,
+        before: Vec<(IpAddr, Option<(DomainRouting, Instant)>)>,
+        now: Instant,
+    ) {
+        if let Some(bank) = &self.gateway_bank {
+            for (ip, before) in before {
+                let after = self.gateway_fact(ip, now);
+                if gateway_fact_weakened(before, after) {
+                    bank.revoke_ip(ip);
+                }
+            }
+        }
+    }
+
+    fn remove_owner(&mut self, family: usize, domain: &str, now: Instant, _revoke: bool) {
+        #[cfg(target_os = "linux")]
+        let before = _revoke.then(|| {
+            self.gateway_before(
+                self.owners[family]
+                    .get(domain)
+                    .into_iter()
+                    .flat_map(|o| o.ips.iter().copied()),
+                now,
+            )
+        });
         let Some((owner_key, owner)) = self.owners[family].remove_entry(domain) else {
             return;
         };
         self.structure.fetch_add(1, Ordering::Release);
         let member: FamilyOwner = (owner_key, family);
         for ip in &owner.ips {
-            if let Some(owners) = self.reverse.get_mut(ip) {
+            let key = *ip;
+            if let Some(owners) = self.reverse.get_mut(&key) {
                 owners.remove(&member, owner.bitmap);
                 if owners.members.is_empty() {
-                    self.reverse.remove(ip);
+                    self.reverse.remove(&key);
                 }
             }
         }
-        self.recompute_ips(owner.ips);
+        self.recompute_ips(owner.ips, now);
+        #[cfg(target_os = "linux")]
+        if let Some(before) = before {
+            self.revoke_weakened(before, now);
+        }
         self.compact_owner_heaps_if_needed();
     }
 
-    fn recompute_ips(&mut self, ips: impl IntoIterator<Item = IpAddr>) {
+    fn recompute_ips(&mut self, ips: impl IntoIterator<Item = IpAddr>, _now: Instant) {
         for ip in ips {
             let next = self.reverse.get(&ip).and_then(IpOwners::aggregate);
             let unchanged = match (self.desired.get(&ip), next.as_ref()) {
@@ -419,7 +607,18 @@ impl DesiredState {
                 continue;
             }
             let evicted = if let Some(next) = next {
-                insert_bounded(&mut self.desired, &mut self.zero_ips, ip, next)
+                insert_bounded(&mut self.desired, &mut self.zero_ips, ip, next).map(
+                    |(victim, _bitmap)| {
+                        #[cfg(target_os = "linux")]
+                        if victim != ip
+                            && let Some(bank) = &self.gateway_bank
+                            && self.gateway_expiry(victim, _bitmap, _now).is_some()
+                        {
+                            bank.revoke_ip(victim);
+                        }
+                        victim
+                    },
+                )
             } else {
                 self.desired.remove(&ip);
                 self.zero_ips.remove(&ip);
@@ -433,32 +632,34 @@ impl DesiredState {
                 );
                 self.capacity_warning_emitted = true;
             }
-            if evicted != Some(ip) || self.applied.contains_key(&ip) {
+            if self.projects_tc_domain_map
+                && (evicted != Some(ip) || self.applied.contains_key(&ip))
+            {
                 self.dirty_ips.insert(ip);
             }
-            if let Some(evicted) = evicted.filter(|evicted| *evicted != ip) {
+            if let Some(evicted) =
+                evicted.filter(|evicted| *evicted != ip && self.projects_tc_domain_map)
+            {
                 self.dirty_ips.insert(evicted);
             }
         }
     }
 
-    pub(super) fn rebuild_all(&mut self) {
+    fn rebuild_all(&mut self) {
         self.structure.fetch_add(1, Ordering::Release);
         self.refresh_owner_bitmaps();
         let desired = self.project_by(IpOwners::aggregate);
-        let ips = self
-            .desired
-            .keys()
-            .chain(desired.keys())
-            .chain(self.applied.keys())
-            .copied()
-            .collect::<BTreeSet<_>>();
-        for ip in ips {
-            let next = desired.get(&ip).map(|entry| entry.bitmap);
-            if self.desired.get(&ip).map(|entry| entry.bitmap) != next
-                || self.applied.get(&ip).map(|entry| entry.bitmap) != next
+        if self.projects_tc_domain_map {
+            for ip in self
+                .desired
+                .keys()
+                .chain(desired.keys())
+                .chain(self.applied.keys())
             {
-                self.dirty_ips.insert(ip);
+                let next = desired.get(ip);
+                if self.desired.get(ip) != next || self.applied.get(ip) != next {
+                    self.dirty_ips.insert(*ip);
+                }
             }
         }
         self.zero_ips = desired
@@ -512,9 +713,11 @@ impl DesiredState {
     fn refresh_owner_bitmaps(&mut self) {
         let [v4, v6] = &mut self.owners;
         for (domain, owner) in v4.iter_mut() {
+            owner.cache_revision = None;
             owner.bitmap = self.snapshot.bitmap_for(domain);
         }
         for (domain, owner) in v6.iter_mut() {
+            owner.cache_revision = None;
             owner.bitmap = v4.get(domain).map_or_else(
                 || self.snapshot.bitmap_for(domain),
                 |sibling| sibling.bitmap,
@@ -570,6 +773,7 @@ impl DesiredState {
         }
         entries
     }
+
     pub(super) fn expire(&mut self, now: Instant) {
         self.prune_stale_expiry_heads();
         while let Some(Reverse(deadline)) = self.expiry_deadlines.peek() {
@@ -585,7 +789,7 @@ impl DesiredState {
                 && owner.expiry_sequence == deadline.sequence
             {
                 if owner.expires_at <= now {
-                    self.remove_owner(deadline.family, &deadline.domain);
+                    self.remove_owner(deadline.family, &deadline.domain, now, false);
                 } else {
                     self.expiry_deadlines.push(Reverse(DeadlineEntry {
                         at: owner.expires_at,
@@ -598,22 +802,14 @@ impl DesiredState {
         self.compact_owner_heaps_if_needed();
     }
 
-    /// The live owner's key, exact canonical address set and expiry, for a
-    /// cache-hit hint that skips the projection fence and state lock. Owners with
-    /// capacity-omitted addresses are excluded so refreshes keep retrying admission.
-    pub(super) fn cache_hit_hint(
+    pub(super) fn cache_hit_owner(
         &self,
         family: usize,
         domain: &str,
-    ) -> Option<(OwnerKey, Box<[IpAddr]>, Instant)> {
-        let (key, owner) = self.owners[family].get_key_value(domain)?;
-        owner.ips.iter().all(|ip| self.fully_admitted(ip)).then(|| {
-            (
-                Arc::clone(key),
-                owner.ips.iter().copied().collect(),
-                owner.expires_at,
-            )
-        })
+    ) -> Option<(&OwnerKey, &DomainOwner)> {
+        self.owners[family]
+            .get_key_value(domain)
+            .filter(|(_, o)| o.ips.iter().all(|ip| self.fully_admitted(ip)))
     }
 
     /// True unless capacity left this address out of `desired` although its
@@ -621,6 +817,11 @@ impl DesiredState {
     fn fully_admitted(&self, ip: &IpAddr) -> bool {
         self.desired.contains_key(ip)
             || self.reverse.get(ip).and_then(IpOwners::aggregate).is_none()
+    }
+
+    pub(super) fn bitmap(&mut self, ip: IpAddr) -> Option<DomainRouting> {
+        self.expire(Instant::now());
+        self.desired.get(&ip.to_canonical()).copied()
     }
 
     #[cfg(test)]
@@ -635,15 +836,22 @@ impl DesiredState {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn gateway_fact_weakened(
+    before: Option<(DomainRouting, Instant)>,
+    after: Option<(DomainRouting, Instant)>,
+) -> bool {
+    before.is_some_and(|(old, until)| after.is_none_or(|(new, next)| new != old || next < until))
+}
+
 /// Whether `ips` canonicalizes to exactly the ascending set `known`.
 pub(super) fn same_address_set<'a>(
     known: impl ExactSizeIterator<Item = &'a IpAddr> + Clone,
     ips: &[IpAddr],
 ) -> bool {
-    // Answers are usually tiny; a large one sorts once instead of comparing
-    // quadratically. Duplicates break the strict ascending match.
+    // Answers are usually tiny; a large one sorts once instead of comparing quadratically.
     const SMALL_SET: usize = 16;
-    if known.len() != ips.len() {
+    if known.len() > ips.len() {
         return false;
     }
     if ips.len() <= SMALL_SET {
@@ -656,5 +864,6 @@ pub(super) fn same_address_set<'a>(
     }
     let mut sorted = ips.iter().map(IpAddr::to_canonical).collect::<Vec<_>>();
     sorted.sort_unstable();
+    sorted.dedup();
     sorted.iter().eq(known)
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::alive::HealthSignal::{ForceDown, ProbeSuccess, TrafficFailure, TrafficSuccess};
 
 const DATA: ProbeDomain = ProbeDomain::DataUdp;
 const DNS: ProbeDomain = ProbeDomain::DnsUdp;
@@ -15,8 +16,7 @@ fn udp_pick(
     domain: ProbeDomain,
     family: IpVersion,
 ) -> Option<UdpRouteAdmission> {
-    let context = ScoreSelectionContext::aggregate(SelectionNetwork::Udp, domain, family);
-    let (plan, revision) = gm.dial_plan_for_target(root, &context, None);
+    let (plan, revision) = gm.dial_plan_aggregate(root, SelectionNetwork::Udp, domain, family);
     let entry = plan.entries.into_iter().next()?;
     let mut target = gm.own_target(Target {
         node: entry.node,
@@ -89,7 +89,7 @@ fn udp_prefix_uses_fifty_distinct_flows_and_only_its_own_reply() {
     assert!(gm.udp_route_current(&sibling));
     assert!(gm.udp_route_current(&other_family));
     assert!(gm.udp_route_current(&dns));
-    assert!(alive.is_alive_for(nodes[2].id, DATA, V4));
+    assert!(alive.store().is_alive_for(nodes[2].id, DATA, V4));
     let tcp = pick(&gm, "A");
     gm.report_route_response(
         "A",
@@ -138,15 +138,15 @@ fn named_udp_chain_charges_physical_hop_and_rejects_default_probe_recovery() {
         assert!(gm.report_udp_route_failure(&capture(), &fault));
     }
     assert!(!gm.udp_route_current(&token));
-    assert!(!alive.is_alive_for(exit, DATA, V4));
-    assert!(alive.is_alive_for(chain.id, DATA, V4));
-    assert!(alive.is_alive_for(exit, DATA, V6));
-    alive.record_probe_latency(exit, DATA, V4, Duration::from_millis(2));
-    alive.report_available_traffic(exit, TCP, V4);
+    assert!(!alive.store().is_alive_for(exit, DATA, V4));
+    assert!(alive.store().is_alive_for(chain.id, DATA, V4));
+    assert!(alive.store().is_alive_for(exit, DATA, V6));
+    alive.apply_signal(ProbeSuccess(exit, DATA, V4, Duration::from_millis(2)));
+    alive.apply_signal(TrafficSuccess(exit, TCP, V4));
     gm.report_udp_bare_reply(&old_bare);
-    assert!(!alive.is_alive_for(exit, DATA, V4));
+    assert!(!alive.store().is_alive_for(exit, DATA, V4));
     gm.report_udp_bare_reply(&gm.capture_udp_bare_reply(exit, V4).unwrap());
-    assert!(alive.is_alive_for(exit, DATA, V4));
+    assert!(alive.store().is_alive_for(exit, DATA, V4));
     assert!(gm.udp_route_current(&token));
     let successor = manager(&alive, &[], &nodes);
     successor.publish_route_health();
@@ -175,11 +175,7 @@ fn nested_udp_selector_rejects_fabricated_path_and_old_revision() {
     assert!(!gm.report_udp_route_failure(&chosen, crate::proxy::test_prefix_refusal(1).as_ref()));
     let tcp_pick = pick(&gm, "outer");
     assert_eq!(tcp_pick.node.id, nodes[0].id);
-    let (_, revision) = gm.dial_plan_for_target(
-        "outer",
-        &ScoreSelectionContext::aggregate(SelectionNetwork::Udp, DATA, V4),
-        None,
-    );
+    let (_, revision) = gm.dial_plan_aggregate("outer", SelectionNetwork::Udp, DATA, V4);
     assert!(
         gm.capture_udp_route(
             &tcp_pick,
@@ -310,7 +306,7 @@ async fn udp_dns_witness_requires_explicit_target_matching_family_and_current_pi
     gm.set_selector_choice("root", "a", crate::group::SelectorNetworks::Udp)
         .unwrap();
     assert!(udp_pick(&gm, "root", DATA, V4).is_none());
-    for row in alive.route_health.write().rows.values_mut() {
+    for row in alive.store.route_health.write().rows.values_mut() {
         row.due = Instant::now();
     }
     complete_udp(&alive.take_route_probe().unwrap());
@@ -366,7 +362,7 @@ fn physical_udp_retirement_uses_exact_domain_family_and_no_prefix_sweep() {
     drop(ticket);
     complete_udp(&alive.take_route_probe().unwrap());
     assert!(gm.udp_route_current(&last));
-    assert!(alive.is_alive_for(exit, DATA, V4));
+    assert!(alive.store().is_alive_for(exit, DATA, V4));
 }
 
 #[tokio::test]
@@ -442,7 +438,7 @@ fn udp_recovery_timeout_backs_off_once_per_current_claim() {
         assert!(ticket.is_current());
         ticket.settle_udp(false, expired, &cancel).notify();
         ticket.settle_udp(false, expired, &cancel).notify();
-        let mut state = alive.route_health.write();
+        let mut state = alive.store.route_health.write();
         let row = state.rows.get_mut(&claim).unwrap();
         assert_eq!(row.misses, misses);
         assert!(row.due >= before + probe_backoff(alive.base_cooldown, alive.max_cooldown, misses));
@@ -452,7 +448,7 @@ fn udp_recovery_timeout_backs_off_once_per_current_claim() {
     let successor = manager(&alive, &groups, &nodes);
     successor.republish_route_health();
     stale.settle_udp(false, expired, &cancel).notify();
-    assert_eq!(alive.route_health.read().rows[&stale.key].misses, 2);
+    assert_eq!(alive.store.route_health.read().rows[&stale.key].misses, 2);
     drop(stale);
     assert!(udp_pick(&successor, "A", DATA, V4).is_none());
     successor.publish_route_health_with_udp(Some(&[]));
@@ -477,16 +473,18 @@ fn udp_final_cannot_probe_past_a_nested_selected_block() {
     };
     nodes.push(block);
     let mut root = group("root", &nodes[1]);
-    alive.report_unavailable_forced(nodes[1].id, TCP, V4);
+    alive.apply_signal(ForceDown(nodes[1].id, TCP, V4));
     root.policy = GroupPolicy::Selector;
     root.groups.push(child.name.clone());
     root.final_outbound = Some(nodes[0].name.clone());
     let gm = manager(&alive, &[root, child], &nodes);
     gm.publish_route_health_with_udp(Some(&["127.0.0.1:5300".into()]));
     let refusal = crate::proxy::test_prefix_refusal(1);
-    let context = ScoreSelectionContext::aggregate(SelectionNetwork::Udp, DATA, V4);
     assert_eq!(
-        gm.dial_plan_for_target("root", &context, None).0.entries[0].final_owners,
+        gm.dial_plan_aggregate("root", SelectionNetwork::Udp, DATA, V4)
+            .0
+            .entries[0]
+            .final_owners,
         ["root"]
     );
     for _ in 0..50 {
@@ -496,7 +494,9 @@ fn udp_final_cannot_probe_past_a_nested_selected_block() {
     gm.set_selector_choice("root", "child", crate::group::SelectorNetworks::Udp)
         .unwrap();
     assert_eq!(
-        gm.dial_plan_for_target("root", &context, None).0.entries[0]
+        gm.dial_plan_aggregate("root", SelectionNetwork::Udp, DATA, V4)
+            .0
+            .entries[0]
             .node
             .id,
         honk_config::config::BLOCK_NODE_ID
@@ -526,10 +526,13 @@ fn removing_the_original_path_drops_its_active_framing_witness() {
         assert!(gm.report_udp_route_failure(&udp_pick(&gm, "A", DATA, V4).unwrap(), &fault));
     }
     // Independent native framing evidence and a later carrier reply on E -> far.
-    alive.report_unavailable_traffic(e, DATA, V4);
+    alive.apply_signal(TrafficFailure(e, DATA, V4));
     gm.report_udp_route_reply(&udp_pick(&gm, "carrier", DATA, V4).unwrap());
     assert_eq!(
-        alive.read_state(e, alive_index(DATA, V4)).traffic_failures,
+        alive
+            .store
+            .read_state(e, alive_index(DATA, V4))
+            .traffic_failures,
         1
     );
     assert!(!alive.routed_udp_node_available(e, DATA, V4));
@@ -606,7 +609,7 @@ fn a_framing_reply_cannot_recover_a_carrier_fault_on_the_same_udp_uuid() {
     }
     let framer = udp_pick(&gm, "framer", DATA, V4).unwrap();
     gm.report_udp_route_reply(&framer);
-    assert!(alive.is_alive_for(e, DATA, V4));
+    assert!(alive.store().is_alive_for(e, DATA, V4));
     assert!(!gm.udp_route_current(&carrier));
     assert!(gm.udp_route_current(&framer));
 }
@@ -644,7 +647,7 @@ fn shared_udp_prefix_does_not_transfer_active_checks_to_another_suffix_or_root()
     successor.republish_route_health();
     // Keep the A -> exit prefix down without transferring outer's probe to inner.
     assert!(udp_pick(&successor, "inner", DATA, V4).is_none());
-    for row in alive.route_health.write().rows.values_mut() {
+    for row in alive.store.route_health.write().rows.values_mut() {
         row.due = Instant::now();
     }
     assert!(alive.take_route_probe().is_none());
@@ -753,15 +756,14 @@ fn removing_an_exit_discards_its_collapsed_udp_witness_even_if_the_dial_key_surv
         inner.exit = None;
         let successor = manager(&alive, &[inner, outer], &nodes);
         successor.republish_route_health();
-        let context = ScoreSelectionContext::aggregate(SelectionNetwork::Udp, DATA, V6);
-        let (plan, _) = successor.dial_plan_for_target("outer", &context, None);
+        let (plan, _) = successor.dial_plan_aggregate("outer", SelectionNetwork::Udp, DATA, V6);
         assert_eq!(plan.entries[0].node.id, exit);
         assert!(plan.entries[0].route.is_none());
         assert_eq!(
             plan.entries[0].collapse != crate::group::ExitCollapse::None,
             duplicate_exit,
         );
-        for row in alive.route_health.write().rows.values_mut() {
+        for row in alive.store.route_health.write().rows.values_mut() {
             row.due = Instant::now();
         }
         assert!(alive.take_route_probe().is_none());

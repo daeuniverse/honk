@@ -1,4 +1,5 @@
 use super::*;
+use honk_outbound::alive::HealthSignal::TrafficFailure;
 const OTHER_SCORE_NODE_ID: uuid::Uuid = uuid::Uuid::from_u128(0x5c07e);
 
 #[tokio::test(flavor = "current_thread")]
@@ -15,7 +16,10 @@ async fn queued_source_view_timeout_is_local_congestion() {
     let target_c = raw_c.local_addr().unwrap();
     let pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
         3,
-        Arc::new(SourceReplySocketFactory::new([raw_a, raw_b, raw_c])),
+        Arc::new(SourceReplySocketFactory::new(
+            [ScopeId::HOST],
+            [raw_a, raw_b, raw_c],
+        )),
     ));
     let stats = Arc::new(StatsManager::new());
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
@@ -57,9 +61,11 @@ async fn queued_source_view_timeout_is_local_congestion() {
     assert!(Arc::ptr_eq(&owner, &attachment_b.owner()));
     assert!(Arc::ptr_eq(&owner, &attachment_c.owner()));
     let scope = SourceScope::new(
+        honk_datapath::ScopeId::HOST,
         &runtime,
         client_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
+        None,
         None,
     );
     let endpoint_a = install_source(&pool, lease_a, attachment_a, target_a, &stats, node.id);
@@ -67,11 +73,11 @@ async fn queued_source_view_timeout_is_local_congestion() {
     let endpoint_c = source_endpoint(&pool, attachment_c, target_c, &stats, node.id, None);
 
     for _ in 0..49 {
-        alive.report_unavailable_traffic(
+        alive.apply_signal(TrafficFailure(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
-        );
+        ));
     }
     let a_endpoint = Arc::clone(&endpoint_a);
     let mut send_a = Box::pin(async move { a_endpoint.send_packet(b"from-a", true).await });
@@ -88,6 +94,7 @@ async fn queued_source_view_timeout_is_local_congestion() {
 
     let queue_rx = lease_c.take_queue_receiver().unwrap();
     let mut driver = pool.spawn_driver(
+        honk_datapath::ScopeId::HOST,
         client_addr,
         target_c,
         lease_c.generation(),
@@ -107,7 +114,7 @@ async fn queued_source_view_timeout_is_local_congestion() {
     let queued_error = driver.wait_first_ack().await.unwrap_err();
     assert_eq!(queued_error.kind(), io::ErrorKind::WouldBlock);
     assert_eq!(endpoint_c.upload.load(Ordering::Relaxed), 0);
-    assert!(alive.is_alive_for(
+    assert!(alive.store().is_alive_for(
         node.id,
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,
@@ -134,7 +141,7 @@ async fn queued_source_view_timeout_is_local_congestion() {
     );
 
     for target in [target_a, target_b, target_c] {
-        pool.remove(client_addr, target);
+        pool.remove(honk_datapath::ScopeId::HOST, client_addr, target);
     }
 
     drop(endpoint_a);
@@ -157,7 +164,7 @@ async fn admitted_source_transport_timeout_still_demotes_health() {
     let target = raw.local_addr().unwrap();
     let pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
         1,
-        Arc::new(SourceReplySocketFactory::new([raw])),
+        Arc::new(SourceReplySocketFactory::new([ScopeId::HOST], [raw])),
     ));
     let stats = Arc::new(StatsManager::new());
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
@@ -180,11 +187,11 @@ async fn admitted_source_transport_timeout_still_demotes_health() {
     assert!(lease.commit_ready(Arc::clone(&endpoint)));
     drop(lease);
     for _ in 0..49 {
-        alive.report_unavailable_traffic(
+        alive.apply_signal(TrafficFailure(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
-        );
+        ));
     }
 
     // Advance the deadline without running the current-thread carrier writer.
@@ -211,7 +218,7 @@ async fn admitted_source_transport_timeout_still_demotes_health() {
             first,
             followers: Vec::new(),
         },
-        first_ack_tx,
+        |result| drop(first_ack_tx.send(result)),
     ));
     {
         let _timer_context = timer_runtime.enter();
@@ -238,7 +245,7 @@ async fn admitted_source_transport_timeout_still_demotes_health() {
         io::ErrorKind::TimedOut
     );
     assert_eq!(endpoint.upload.load(Ordering::Relaxed), 0);
-    assert!(!alive.is_alive_for(
+    assert!(!alive.store().is_alive_for(
         node.id,
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,
@@ -264,7 +271,10 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
     let target_b = raw_b.local_addr().unwrap();
     let pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
         2,
-        Arc::new(SourceReplySocketFactory::new([raw_a, raw_b])),
+        Arc::new(SourceReplySocketFactory::new(
+            [ScopeId::HOST],
+            [raw_a, raw_b],
+        )),
     ));
     let stats = Arc::new(StatsManager::new());
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
@@ -282,11 +292,12 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
     let endpoint_a = install_source(&pool, lease_a, attachment_a, target_a, &stats, node.id);
     let stale = pool
         .prepare_source(
-            &honk_outbound::proxy::ProxyRegistry::new(),
+            honk_datapath::ScopeId::HOST,
+            &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
             Arc::clone(&generation),
             Arc::clone(&runtime),
             client_addr,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
             None,
             target_b,
             None,
@@ -295,13 +306,16 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
             Arc::clone(&stats),
             honk_outbound::alive::IpVersion::V4,
             false,
+            None,
         )
         .await
         .unwrap();
     let scope = SourceScope::new(
+        honk_datapath::ScopeId::HOST,
         &runtime,
         client_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
+        None,
         None,
     );
 
@@ -321,16 +335,19 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
     let context = score_context(target_b);
     let before = manager
         .get_score_selection_for_network("score", honk_outbound::group::SelectionNetwork::Udp);
-    let reporter = manager.feedback_for_node(node.id, context).unwrap().start();
+    let reporter = crate::observe::meter::CoreFlowMeter::admit(
+        &(manager.score_route_for_node(node.id, context).unwrap()),
+    )
+    .unwrap();
 
     for _ in 0..49 {
-        alive.report_unavailable_traffic(
+        alive.apply_signal(TrafficFailure(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
-        );
+        ));
     }
-    pool.remove(client_addr, target_a);
+    pool.remove(honk_datapath::ScopeId::HOST, client_addr, target_a);
     drop(endpoint_a);
     assert!(pool.shutdown().await.joined);
     wait_source_removed(&pool, &scope).await;
@@ -347,7 +364,7 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
             .get_score_selection_for_network("score", honk_outbound::group::SelectionNetwork::Udp),
         before,
     );
-    assert!(alive.is_alive_for(
+    assert!(alive.store().is_alive_for(
         node.id,
         honk_outbound::alive::ProbeDomain::DataUdp,
         honk_outbound::alive::IpVersion::V4,
@@ -371,24 +388,16 @@ async fn retired_source_preparation_is_typed_and_score_neutral() {
 fn train_score_context(
     manager: &honk_outbound::group::GroupManager,
     preferred: uuid::Uuid,
-    other: uuid::Uuid,
+    _other: uuid::Uuid,
     context: &honk_outbound::group::ScoreSelectionContext,
 ) {
-    for _ in 0..8 {
-        let preferred_reporter = manager
-            .feedback_for_node(preferred, context.clone())
+    for _ in 0..2 {
+        let route = manager
+            .score_route_for_node(preferred, context.clone())
+            .unwrap();
+        crate::observe::meter::CoreFlowMeter::admit(&route)
             .unwrap()
-            .start();
-        preferred_reporter.setup_succeeded();
-        preferred_reporter.finish_setup_only();
-
-        let other_reporter = manager
-            .feedback_for_node(other, context.clone())
-            .unwrap()
-            .start();
-        std::thread::sleep(Duration::from_millis(1));
-        other_reporter.setup_succeeded();
-        other_reporter.finish_setup_only();
+            .finish(ScoreOutcome::NodeFailure);
     }
     assert_eq!(
         manager
@@ -411,7 +420,10 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
     let target_b = raw_b.local_addr().unwrap();
     let pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
         2,
-        Arc::new(SourceReplySocketFactory::new([raw_a, raw_b])),
+        Arc::new(SourceReplySocketFactory::new(
+            [ScopeId::HOST],
+            [raw_a, raw_b],
+        )),
     ));
     let stats = Arc::new(StatsManager::new());
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
@@ -438,15 +450,19 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
     let context_b = score_context(target_b);
     train_score_context(&manager_a, node.id, other_id, &context_a);
     train_score_context(&manager_b, node.id, other_id, &context_b);
-    let reporter_a = manager_a
-        .feedback_for_node(node.id, context_a.clone())
-        .unwrap()
-        .start();
+    let reporter_a = crate::observe::meter::CoreFlowMeter::admit(
+        &(manager_a
+            .score_route_for_node(node.id, context_a.clone())
+            .unwrap()),
+    )
+    .unwrap();
     reporter_a.setup_succeeded();
-    let reporter_b = manager_b
-        .feedback_for_node(node.id, context_b.clone())
-        .unwrap()
-        .start();
+    let reporter_b = crate::observe::meter::CoreFlowMeter::admit(
+        &(manager_b
+            .score_route_for_node(node.id, context_b.clone())
+            .unwrap()),
+    )
+    .unwrap();
     reporter_b.setup_succeeded();
 
     let mut lease_a = reserve_source(&pool, &stats, client_addr, target_a, node.id);
@@ -492,6 +508,7 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
     let queue_a = lease_a.take_queue_receiver().unwrap();
     let queue_b = lease_b.take_queue_receiver().unwrap();
     let mut driver_a = pool.spawn_driver(
+        honk_datapath::ScopeId::HOST,
         client_addr,
         target_a,
         lease_a.generation(),
@@ -504,6 +521,7 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
         stats.outbound_tracker(&node.name, crate::stats::OutboundKind::Node),
     );
     let mut driver_b = pool.spawn_driver(
+        honk_datapath::ScopeId::HOST,
         client_addr,
         target_b,
         lease_b.generation(),
@@ -536,7 +554,14 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
     assert_eq!(first.connection, second.connection);
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
     assert!(matches!(
-        pool.reserve_or_enqueue(client_addr, target_a, b"second-a", permit, &stats),
+        pool.reserve_or_enqueue(
+            honk_datapath::ScopeId::HOST,
+            client_addr,
+            target_a,
+            b"second-a",
+            permit,
+            &stats
+        ),
         EndpointReservation::Enqueued
     ));
     let followup = next_data_frame(&mut events, &mut replies).await;
@@ -574,13 +599,15 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
         callback_pool.remove_by_node(node_id);
     })));
     for _ in 0..49 {
-        alive.report_unavailable_traffic(
+        alive.apply_signal(TrafficFailure(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
-        );
+        ));
     }
-    owner.fail(honk_outbound::group::ScoreOutcome::NodeFailure, None);
+    owner.fail(&io::Error::other(honk_outbound::proxy::NodeFailure(
+        anyhow::anyhow!("source failed"),
+    )));
     assert_eq!(deaths.load(Ordering::Relaxed), 1);
     assert_eq!(
         manager_a
@@ -608,9 +635,11 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
     );
 
     let scope = SourceScope::new(
+        honk_datapath::ScopeId::HOST,
         &runtime,
         client_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
+        None,
         None,
     );
     drop(endpoint_a);
@@ -625,8 +654,6 @@ async fn shared_source_failure_finishes_every_flow_before_death_cleanup() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn post_admission_view_cancel_is_health_neutral() {
-    use honk_outbound::PacketTransport;
-
     for repeated_consumers in [false, true] {
         let (server, mut events, wire_task) = start_wire_peer().await;
         let (node, generation, runtime) = source_runtime(server, 2);
@@ -638,7 +665,10 @@ async fn post_admission_view_cancel_is_health_neutral() {
         let target_b = raw_b.local_addr().unwrap();
         let pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
             2,
-            Arc::new(SourceReplySocketFactory::new([raw_a, raw_b])),
+            Arc::new(SourceReplySocketFactory::new(
+                [ScopeId::HOST],
+                [raw_a, raw_b],
+            )),
         ));
         let stats = Arc::new(StatsManager::new());
         let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
@@ -649,11 +679,12 @@ async fn post_admission_view_cancel_is_health_neutral() {
         let lease_b = reserve_source(&pool, &stats, client_addr, target_b, node.id);
         let prepared_a = pool
             .prepare_source(
-                &honk_outbound::proxy::ProxyRegistry::new(),
+                honk_datapath::ScopeId::HOST,
+                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
                 Arc::clone(&generation),
                 Arc::clone(&runtime),
                 client_addr,
-                SourcePath::Vless(VlessUdpPath::Xudp),
+                SharedSourceKey::Vless(VlessUdpPath::Xudp),
                 None,
                 target_a,
                 None,
@@ -662,18 +693,19 @@ async fn post_admission_view_cancel_is_health_neutral() {
                 Arc::clone(&stats),
                 honk_outbound::alive::IpVersion::V4,
                 false,
+                None,
             )
             .await
             .unwrap();
         let SourcePreparation::Fresh {
             scope: prepared_scope,
-            prepared: source::PreparedSourceTransport::Vless(prepared),
+            prepared,
             source_permit,
+            packet_source,
             runtime: prepared_runtime,
             alive_set,
             stats: prepared_stats,
             node_id,
-            node_name,
             health_family,
             evidence,
         } = prepared_a
@@ -683,15 +715,13 @@ async fn post_admission_view_cancel_is_health_neutral() {
         let transport = prepared.commit().await.unwrap();
         let attachment_a = SourcePreparation::Fresh {
             scope: prepared_scope,
-            prepared: source::PreparedSourceTransport::Vless(
-                honk_outbound::proxy::PreparedUdpTransport::ready(Arc::clone(&transport)),
-            ),
+            prepared: honk_outbound::proxy::PreparedUdpTransport::ready(Arc::clone(&transport)),
             source_permit,
+            packet_source,
             runtime: prepared_runtime,
             alive_set,
             stats: prepared_stats,
             node_id,
-            node_name,
             health_family,
             evidence,
         }
@@ -711,9 +741,11 @@ async fn post_admission_view_cancel_is_health_neutral() {
         let owner = attachment_a.owner();
         assert!(Arc::ptr_eq(&owner, &attachment_b.owner()));
         let scope = SourceScope::new(
+            honk_datapath::ScopeId::HOST,
             &runtime,
             client_addr,
-            SourcePath::Vless(VlessUdpPath::Xudp),
+            SharedSourceKey::Vless(VlessUdpPath::Xudp),
+            None,
             None,
         );
         let endpoint_a = install_source(&pool, lease_a, attachment_a, target_a, &stats, node.id);
@@ -730,13 +762,13 @@ async fn post_admission_view_cancel_is_health_neutral() {
             (b"healthy".to_vec(), target_a)
         );
         for _ in 0..49 {
-            alive.report_unavailable_traffic(
+            alive.apply_signal(TrafficFailure(
                 node.id,
                 honk_outbound::alive::ProbeDomain::DataUdp,
                 honk_outbound::alive::IpVersion::V4,
-            );
+            ));
         }
-        assert!(alive.is_alive_for(
+        assert!(alive.store().is_alive_for(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
@@ -753,14 +785,14 @@ async fn post_admission_view_cancel_is_health_neutral() {
         );
         let identity_b = endpoint_identity(&pool, client_addr, target_b).unwrap();
         assert!(pool.retire_if_same(
-            EndpointKey::new(client_addr, target_b),
+            EndpointKey::new(honk_datapath::ScopeId::HOST, client_addr, target_b, None),
             identity_b.0,
             identity_b.1,
         ));
         drop(pending_send);
         if repeated_consumers {
             let send_error = transport
-                .send_to(target_a, None, b"sibling-after-cancel", None)
+                .send_to(target_a, None, b"sibling-after-cancel", false, None)
                 .await
                 .unwrap_err();
             let receive_error = transport.recv_packet(&mut [0; 1]).await.unwrap_err();
@@ -775,7 +807,7 @@ async fn post_admission_view_cancel_is_health_neutral() {
                 .expect_err("cancelled source must refuse the sibling send");
         }
         wait_source_removed(&pool, &scope).await;
-        assert!(alive.is_alive_for(
+        assert!(alive.store().is_alive_for(
             node.id,
             honk_outbound::alive::ProbeDomain::DataUdp,
             honk_outbound::alive::IpVersion::V4,
@@ -783,10 +815,12 @@ async fn post_admission_view_cancel_is_health_neutral() {
         for _ in 0..2 {
             let removed = removed_rx.recv().await.unwrap();
             assert!(pool.complete_removal(
+                removed.scope,
                 removed.client,
                 removed.dst,
                 removed.owner,
                 removed.generation,
+                removed.packet_lineage,
             ));
         }
         drop(endpoint_a);
@@ -813,7 +847,7 @@ async fn shared_source_failure_wins_late_cleanup_but_preserves_local_cancellatio
         .map(|socket| socket.local_addr().unwrap());
     let pool = Arc::new(UdpEndpointPool::with_reply_socket_factory(
         3,
-        Arc::new(SourceReplySocketFactory::new(sockets)),
+        Arc::new(SourceReplySocketFactory::new([ScopeId::HOST], sockets)),
     ));
     let stats = Arc::new(StatsManager::new());
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
@@ -849,10 +883,12 @@ async fn shared_source_failure_wins_late_cleanup_but_preserves_local_cancellatio
             &stats,
         )
         .await;
-        let reporter = managers[index]
-            .feedback_for_node(node.id, contexts[index].clone())
-            .unwrap()
-            .start();
+        let reporter = crate::observe::meter::CoreFlowMeter::admit(
+            &(managers[index]
+                .score_route_for_node(node.id, contexts[index].clone())
+                .unwrap()),
+        )
+        .unwrap();
         reporter.setup_succeeded();
         let endpoint = source_endpoint(&pool, attachment, target, &stats, node.id, Some(reporter));
         if index < 3 {
@@ -870,9 +906,11 @@ async fn shared_source_failure_wins_late_cleanup_but_preserves_local_cancellatio
     let second = next_data_frame(&mut events, &mut replies).await;
     assert_eq!(first.connection, second.connection);
     let scope = SourceScope::new(
+        honk_datapath::ScopeId::HOST,
         &runtime,
         client_addr,
-        SourcePath::Vless(VlessUdpPath::Xudp),
+        SharedSourceKey::Vless(VlessUdpPath::Xudp),
+        None,
         None,
     );
     let owner = Arc::clone(pool.sources.get(&scope).unwrap().value());
@@ -909,7 +947,9 @@ async fn shared_source_failure_wins_late_cleanup_but_preserves_local_cancellatio
             // without blocking a different endpoint's local finalizer.
             let first_binding = first.hold_binding_for_test();
             let retirer = threads.spawn(|| {
-                owner.fail(ScoreOutcome::NodeFailure, None);
+                owner.fail(&io::Error::other(honk_outbound::proxy::NodeFailure(
+                    anyhow::anyhow!("source failed"),
+                )));
             });
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(wait_source_removed(&pool, &scope));

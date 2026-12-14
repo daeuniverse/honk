@@ -1,7 +1,7 @@
 //! Independent, opt-in native observation API.
 
 pub(crate) mod auth;
-mod body;
+pub(crate) mod body;
 pub(crate) mod catalog;
 pub(crate) mod config;
 mod config_write;
@@ -16,6 +16,7 @@ mod handlers;
 mod hashed_asset;
 pub(crate) mod logs;
 mod management;
+mod mode;
 pub(crate) mod observation;
 pub(crate) mod offline;
 pub(crate) mod operations;
@@ -24,7 +25,7 @@ pub(crate) mod probes;
 pub(crate) mod providers;
 pub(crate) mod routing;
 pub(crate) mod secrets;
-mod security;
+pub(crate) mod security;
 mod server;
 mod settings;
 mod startup;
@@ -32,10 +33,15 @@ pub(crate) mod store;
 pub(crate) mod telemetry;
 mod types;
 mod ui;
+mod usage;
 
 pub use server::NativeServer;
+pub(crate) use startup::DaemonSurface;
+#[cfg(test)]
 pub(crate) use startup::NativeRuntime;
 pub use types::{ApiError, ErrorCode};
+
+use crate::json::MAX_SAFE_UINT;
 
 use std::collections::{BinaryHeap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -47,7 +53,9 @@ use axum::extract::{Extension, Query, Request, State};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use honk_config::{Config, experimental::NativeApiConfig};
+#[cfg(any(test, all(feature = "embedded", packet_datapath)))]
+use honk_config::Config;
+use honk_config::experimental::NativeApiConfig;
 use tokio::sync::{RwLock, watch};
 
 use crate::connection_tracker::{ConnectionEntry, ConnectionTracker};
@@ -55,6 +63,48 @@ use crate::control::{ControlPlane, EnginePhase};
 use crate::observe::timestamp;
 use crate::stats::StatsManager;
 use types::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdmissionProfile {
+    Daemon,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    EmbeddedBareTun,
+}
+
+impl AdmissionProfile {
+    fn in_process(self) -> bool {
+        match self {
+            Self::Daemon => false,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            Self::EmbeddedBareTun => true,
+        }
+    }
+
+    fn credentialed(self, settings: &NativeApiConfig) -> bool {
+        self.in_process() || settings.credentialed()
+    }
+
+    fn can_write(self, settings: &NativeApiConfig) -> bool {
+        (self.in_process() || settings.config_write) && self.credentialed(settings)
+    }
+}
+
+/// Keeps connection tracking and per-rule accounting active for this consumer.
+#[must_use = "dropping the guard stops native connection tracking"]
+pub struct ConnectionTrackingGuard(Arc<ConnectionTracker>);
+
+impl ConnectionTrackingGuard {
+    pub(crate) fn new(tracker: &Arc<ConnectionTracker>) -> Self {
+        tracker.enable_native();
+        Self(Arc::clone(tracker))
+    }
+}
+
+impl Drop for ConnectionTrackingGuard {
+    fn drop(&mut self) {
+        self.0.disable_native();
+    }
+}
 
 /// Process-owned handles; constructing a router never starts observers or I/O.
 pub struct NativeState {
@@ -64,23 +114,22 @@ pub struct NativeState {
     pub(crate) auth: Option<Arc<auth::Auth>>,
     /// Stored geodata sources and the update schedule; absent without a state db.
     pub(crate) geodata: Option<Arc<geodata::Sources>>,
+    usage: Option<usage::Usage>,
+    subscription_db: Option<Arc<crate::state::StateDb>>,
     ui: Option<ui::Ui>,
     instance_id: String,
     started_at: SystemTime,
     started: Instant,
-    config: Arc<RwLock<Arc<Config>>>,
-    diagnostics: crate::config_diagnostics::SharedDiagnostics,
+    published: crate::control::PublishedGenerationHandle,
     stats: Arc<StatsManager>,
     tracker: Arc<ConnectionTracker>,
     pub(crate) observation: Arc<observation::NativeObservation>,
     alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
-    group_manager: honk_outbound::group::SharedGroupManager,
     dns: crate::dns::DnsService,
-    traffic_router: Arc<RwLock<crate::routing::Router>>,
-    backend: Arc<RwLock<Box<dyn crate::ebpf::EbpfBackend>>>,
-    datapath_flags: Option<crate::mode::DatapathFlagsHandle>,
+    backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
+    datapath_flags: Arc<std::sync::OnceLock<crate::mode::DatapathFlagsHandle>>,
+    shutdown: Arc<crate::control::ShutdownIntent>,
     control_tx: tokio::sync::mpsc::Sender<crate::control::ControlCommand>,
-    runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     proxy_registry: Arc<crate::proxy::ProxyRegistry>,
     phase: watch::Receiver<EnginePhase>,
     healthy: Arc<AtomicBool>,
@@ -108,9 +157,10 @@ impl NativeState {
         started_at: SystemTime,
         started: Instant,
     ) -> anyhow::Result<Self> {
-        let config = control.config_handle();
+        let published = control.published();
         let (settings, geodata_file, clash_secret, data_dir) = {
-            let config = config.read().await;
+            let current = published.load();
+            let config = &current.config;
             (
                 config.experimental.native_api.clone(),
                 config.assets.geodata.clone(),
@@ -130,9 +180,10 @@ impl NativeState {
                 );
             }
         }
+        let state_db = control.state_db();
         // Password mode needs its record before the listener answers anything.
         let auth = if settings.password_auth {
-            let db = control.state_db();
+            let db = state_db.clone();
             Some(Arc::new(
                 tokio::task::spawn_blocking(move || {
                     let db = match db {
@@ -156,7 +207,15 @@ impl NativeState {
         } else {
             None
         };
-        let geodata = match control.state_db() {
+        let subscription_db = state_db.clone();
+        if let Some(db) = subscription_db.as_ref()
+            && !observation.providers.has_auto_update()
+        {
+            let flag =
+                crate::subscription::SubscriptionSettings::load(Some(Arc::clone(db))).await?;
+            observation.providers.init_auto_update(flag);
+        }
+        let geodata = match state_db.clone() {
             Some(db) => match geodata::Sources::open(db, &settings, &geodata_file) {
                 Ok(sources) => Some(Arc::new(sources)),
                 Err(error @ geodata::SourcesError::ScheduleUnavailable) => return Err(error.into()),
@@ -170,6 +229,30 @@ impl NativeState {
             },
             None => None,
         };
+        let cache = match (state_db, control.cache_db()) {
+            (Some(_), Some(cache)) => Some(cache),
+            (Some(db), None) => {
+                match tokio::task::spawn_blocking(move || crate::state::cache::CacheDb::open(db))
+                    .await?
+                {
+                    Ok(cache) => Some(Arc::new(cache)),
+                    Err(error) => {
+                        tracing::warn!(%error, "traffic usage storage is unavailable");
+                        None
+                    }
+                }
+            }
+            (None, _) => None,
+        };
+        let stats = control.stats_handle();
+        let usage = cache.map(|db| {
+            usage::Usage::new(
+                db,
+                stats.traffic_totals(),
+                chrono::Utc::now().timestamp(),
+                Instant::now(),
+            )
+        });
         observation.telemetry.discover().await;
         let phase = control.observe_phase();
         observation.configuration.attach_phase(phase.clone());
@@ -177,24 +260,23 @@ impl NativeState {
             security: security::Security::new(&settings, listen),
             auth,
             geodata,
+            subscription_db,
+            usage,
             ui: ui::load(&settings.ui).await?,
             settings,
-            instance_id: observation.core.instance_id.clone(),
+            instance_id: observation.core.instance_id().to_owned(),
             observation,
             alive_set: control.alive_set(),
-            group_manager: control.group_manager(),
             dns: control.dns_service(),
-            traffic_router: control.traffic_router(),
-            backend: control.ebpf_handle(),
-            datapath_flags: control.datapath_flags_handle(),
+            backend: control.policy_backend_handle(),
+            datapath_flags: Arc::clone(&control.datapath_flags),
+            shutdown: control.shutdown_intent(),
             control_tx: control.command_sender(),
-            runtime_registry: control.runtime_registry(),
             proxy_registry: control.proxy_registry(),
             started_at,
             started,
-            config,
-            diagnostics: control.diagnostics_handle(),
-            stats: control.stats_handle(),
+            published,
+            stats,
             tracker: control.connection_tracker(),
             phase,
             #[cfg(test)]
@@ -205,14 +287,50 @@ impl NativeState {
         })
     }
 
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) async fn active_config(&self) -> Arc<Config> {
+        self.published.load().config.clone()
+    }
+
+    /// Enable tracking without starting an HTTP listener. Each caller owns an independent guard.
+    pub fn enable_connection_tracking(&self) -> ConnectionTrackingGuard {
+        ConnectionTrackingGuard::new(&self.tracker)
+    }
+
+    /// Sample visible traffic for an embedded runtime that drives its own timer.
+    pub async fn sample_usage_now(&self) -> anyhow::Result<()> {
+        if let Some(usage) = &self.usage {
+            let at = Instant::now();
+            usage
+                .sample(
+                    self.stats.traffic_totals(),
+                    chrono::Utc::now().timestamp(),
+                    at,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Capture the last delta and wait for the cache writer's commit acknowledgement.
+    pub async fn flush_usage(&self) -> anyhow::Result<()> {
+        if let Some(usage) = &self.usage {
+            let at = Instant::now();
+            usage
+                .flush(
+                    self.stats.traffic_totals(),
+                    chrono::Utc::now().timestamp(),
+                    at,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Who owns the operations this listener's callers start: the administrator when a credential protects the
     /// listener, the anonymous loopback caller otherwise. Sessions are not principals: an operation survives logout.
     pub(crate) fn principal(&self) -> &'static str {
-        if self.settings.credentialed() {
-            "control"
-        } else {
-            "anonymous"
-        }
+        self.observation.configuration.principal()
     }
 
     /// The bearer token a request carries, for the endpoints that need to name a session.
@@ -241,7 +359,7 @@ impl NativeState {
 
     pub(crate) fn require_running(&self) -> Result<(), ApiError> {
         match *self.phase.borrow() {
-            EnginePhase::Running if self.healthy.load(Ordering::Acquire) => Ok(()),
+            phase if phase.serves_management() && self.healthy.load(Ordering::Acquire) => Ok(()),
             _ => Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 ErrorCode::TemporarilyUnavailable,
@@ -268,6 +386,20 @@ impl Peer {
             }
         }
     }
+}
+
+/// Local capability; no listener constructs the state or serves this router.
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) fn router_in_process(state: Arc<NativeState>) -> Router {
+    assert!(state.observation.configuration.profile.in_process());
+    handlers::routes()
+        .fallback(not_found)
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            observation_request,
+        ))
+        .layer(axum::middleware::from_fn(security::in_process_boundary))
+        .with_state(state)
 }
 
 pub fn router(state: Arc<NativeState>) -> Router {
@@ -393,6 +525,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
     let full = full_detail(&query, id)?;
     let (
         generation,
+        mode,
         phase,
         healthy,
         reloading,
@@ -402,8 +535,8 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
         datapath_observation,
         degradations,
     ) = {
-        let _config = state.config.read().await;
-        let generation = state.diagnostics.read().generation;
+        let backend = state.backend.read().await;
+        let generation = state.published.load().generation;
         #[cfg(test)]
         {
             let hook = state.after_generation.lock().take();
@@ -414,19 +547,24 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
         let phase = *state.phase.borrow();
         (
             generation,
+            state
+                .datapath_flags
+                .get()
+                .map(|flags| flags.with_mode(crate::mode::ModeState::api_mode)),
             phase,
             state.healthy.load(Ordering::Acquire),
             state.observation.core.reloading(),
             state.observation.core.activated_at(generation),
             state.observation.configuration.sources.revision(),
             state.observation.configuration.last_reload(),
-            state.backend.read().await.observe_datapath(),
-            // Reload updates these under the config writer, like the generation.
+            backend.observe_datapath(),
             state.observation.degradations.snapshot(),
         )
     };
     let lifecycle = match phase {
         EnginePhase::Starting => "starting",
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        EnginePhase::Standby => "standby",
         EnginePhase::Running if !healthy => "degraded",
         EnginePhase::Running if reloading => "reloading",
         EnginePhase::Running => "running",
@@ -440,7 +578,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
         .unwrap_or_else(|| TrafficSummary {
             scope: "visible",
             observed_by: "userspace",
-            counter_since: Some(timestamp(state.stats.counter_since())),
+            counter_since: Some(timestamp(*state.stats.counters.as_ref())),
             sampled_at: None,
             connections: TrafficConnections {
                 tcp: None,
@@ -456,6 +594,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
     Ok(Json(Runtime {
         observed_at: timestamp(SystemTime::now()),
         instance_id: state.instance_id.clone(),
+        mode,
         lifecycle: Lifecycle {
             state: lifecycle,
             started_at: Some(timestamp(state.started_at)),
@@ -493,6 +632,7 @@ async fn runtime(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respo
 
 struct Candidate {
     observed: Instant,
+    started_at: SystemTime,
     tcp: bool,
     value: Connection,
 }
@@ -516,40 +656,26 @@ impl Ord for Candidate {
     }
 }
 
-fn connection(state: &NativeState, entry: &ConnectionEntry, full: bool) -> Connection {
-    let evidence = entry
-        .native_flow_id
-        .as_deref()
-        .and_then(|id| state.observation.core.flows.connection_evidence(id));
+fn connection(entry: &ConnectionEntry, full: bool) -> Connection {
     Connection {
-        id: entry.id.clone(),
-        flow_id: entry.native_flow_id.clone(),
+        id: entry.id,
+        flow_id: entry.has_flow.then_some(entry.id),
+        owner_uid: entry.owner_uid(),
         pname: entry.process.clone(),
         state: "active",
-        src: full.then(|| entry.source.clone()),
-        src_mac: entry.src_mac.map(crate::routing::format_mac),
-        dst: full.then(|| entry.destination.clone()),
+        src: full.then(|| entry.source.to_string()),
+        src_mac: full.then(|| entry.src_mac.map(crate::routing::mac_string)),
+        dst: full.then(|| entry.destination.to_string()),
         domain: full.then(|| entry.domain.clone()),
         outbound: entry.routed_outbound.clone(),
-        chain: evidence
-            .as_ref()
-            .map(|value| value.chain.clone())
-            .unwrap_or_default(),
-        chain_source: evidence
-            .as_ref()
-            .map_or("unknown", |value| value.chain_source),
-        rule_id: evidence.as_ref().and_then(|value| value.rule_id.clone()),
-        rule_expression: evidence
-            .as_ref()
-            .and_then(|value| value.rule_expression.clone()),
-        rule_source: evidence
-            .as_ref()
-            .map_or(crate::observe::vocab::RuleSource::Unknown, |value| {
-                value.rule_source
-            }),
+        chain: Vec::new(),
+        chain_source: "unknown",
+        rule_id: None,
+        rule_expression: None,
+        rule_source: crate::observe::vocab::RuleSource::Unknown,
         ingress: None,
-        domain_source: evidence.as_ref().and_then(|value| value.domain_source),
-        started_at: evidence.map(|value| value.started_at),
+        domain_source: None,
+        started_at: None,
         observed_by: "userspace",
         upload_bytes: Some(entry.upload.load(Ordering::Relaxed).to_string()),
         download_bytes: Some(entry.download.load(Ordering::Relaxed).to_string()),
@@ -567,7 +693,7 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
     let mut total_udp = 0;
     let mut selected: BinaryHeap<Candidate> = BinaryHeap::with_capacity(limit);
     state.tracker.visit(|entry| {
-        let tcp = match entry.network.as_str() {
+        let tcp = match entry.network {
             "tcp" => true,
             "udp" => false,
             _ => return,
@@ -591,14 +717,31 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
         }
         selected.push(Candidate {
             observed: entry.start_time,
+            started_at: entry.started_at,
             tcp,
-            value: connection(state, entry, full),
+            value: connection(entry, full),
         });
     });
     let truncated = total_tcp + total_udp > selected.len() as u64;
     let mut tcp = Vec::new();
     let mut udp = Vec::new();
-    for entry in selected.into_sorted_vec() {
+    for mut entry in selected.into_sorted_vec() {
+        // A tracker guard must be released before reading the flow recorder.
+        let value = &mut entry.value;
+        let found = value.flow_id.as_ref().and_then(|id| {
+            state.observation.core.flows.with_summary(id, |summary| {
+                value.chain.clone_from(&summary.chain);
+                value.chain_source = summary.chain_source;
+                value.rule_id.clone_from(&summary.rule_id);
+                value.rule_expression.clone_from(&summary.rule_expression);
+                value.rule_source = summary.rule_source;
+                value.domain_source = summary.domain_source;
+                value.started_at = Some(summary.started_at.clone());
+            })
+        });
+        if found.is_none() {
+            value.started_at = Some(timestamp(entry.started_at));
+        }
         if entry.tcp {
             tcp.push(entry.value);
         } else {
@@ -620,6 +763,19 @@ fn connections(state: &NativeState, uri: &Uri, id: &RequestId) -> Result<Respons
         serde_json::json!(response),
     )?)
     .into_response())
+}
+
+impl ControlPlane {
+    pub(crate) fn degradations_handle(&self) -> Arc<crate::degradations::Degradations> {
+        Arc::clone(&self.degradations)
+    }
+    pub(crate) fn log_files(&self) -> crate::control::LogFiles {
+        self.log_files.clone()
+    }
+    /// The state database, when `init_cache_db` had one.
+    pub(crate) fn state_db(&self) -> Option<Arc<crate::state::StateDb>> {
+        self.state_db.clone()
+    }
 }
 
 #[cfg(test)]
@@ -658,13 +814,12 @@ mod tests {
         config.experimental.native_api.allow_anonymous_loopback = true;
         config.ensure_builtin_nodes();
         let resolver = crate::dns::DnsResolver::new(&config.dns).unwrap();
-        let forwarder = resolver.forwarder();
-        let mut control = ControlPlane::new(
+        let forwarder = resolver.service().resources();
+        let mut control = ControlPlane::new_with_dns(
             config,
             Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
             crate::routing::Router::new(&[], "direct").unwrap(),
             Arc::new(crate::proxy::ProxyRegistry::default_resolver().unwrap()),
-            resolver,
             forwarder,
         )
         .unwrap();
@@ -712,8 +867,8 @@ mod tests {
         assert_eq!(during["generation"]["activated_at"], started.as_str());
         drop(reloading);
         {
-            let _writer = state.config.write().await;
-            state.diagnostics.write().generation = 1;
+            let _writer = state.backend.write().await;
+            state.published.update_for_test(|g| g.generation = 1);
         }
         let uncommitted = runtime_body(&state).await;
         assert!(uncommitted["generation"]["activated_at"].is_null());
@@ -766,7 +921,7 @@ mod tests {
     }
 
     /// The documented API shape of an interface binding degradation.
-    #[cfg(feature = "ebpf")]
+    #[cfg(feature = "legacy-tc")]
     #[tokio::test]
     async fn runtime_projects_the_interface_binding_degradation() {
         let state = state().await;
@@ -795,8 +950,8 @@ mod tests {
         let reader = tokio::spawn(async move { runtime_body(&read_state).await });
         entered_rx.await.unwrap();
         let commit = async {
-            let writer = state.config.write().await;
-            state.diagnostics.write().generation = 1;
+            let writer = state.backend.write().await;
+            state.published.update_for_test(|g| g.generation = 1);
             drop(writer);
             state.healthy.store(false, Ordering::Release);
         };
@@ -829,17 +984,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn native_sampler_reset_and_overflow_are_unknown() {
         let state = state().await;
-        let (upload, _) = state
+        let tracker = state
             .stats
-            .byte_counters("first", crate::stats::OutboundKind::Node);
-        upload.store(100, Ordering::Relaxed);
+            .outbound_tracker("first", crate::stats::OutboundKind::Node);
+        tracker.tx_bytes.store(100, Ordering::Relaxed);
         let (stop, receiver) = watch::channel(false);
         let sampler = tokio::spawn(sample_traffic(state.clone(), receiver));
         while state.sample.read().is_none() {
             tokio::task::yield_now().await;
         }
         assert!(state.sample.read().as_ref().unwrap().rates.is_none());
-        upload.store(50, Ordering::Relaxed);
+        tracker.tx_bytes.store(50, Ordering::Relaxed);
         tokio::time::advance(Duration::from_secs(1)).await;
         while state
             .sample

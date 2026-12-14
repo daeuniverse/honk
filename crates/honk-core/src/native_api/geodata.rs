@@ -14,7 +14,7 @@ use super::operations::{OperationKind, Reservation};
 use super::{ApiError, ErrorCode, NativeState, config, parse_query, timestamp, types::RequestId};
 use crate::download_route::{self, Detour, Failed, Outbounds};
 use crate::marked_http::Deadline;
-use crate::routing::{GeoAssetSnapshot, GeoRequirements};
+use crate::routing::{GeoRequirements, geo::GeoAssetSnapshot};
 
 mod sources;
 #[cfg(test)]
@@ -38,6 +38,7 @@ const MAX_CHECKSUM_BYTES: usize = 1024;
 #[derive(Serialize)]
 pub(crate) struct GeoData {
     observed_at: String,
+    updating: bool,
     assets: Vec<GeoAsset>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     status: Option<Value>,
@@ -72,7 +73,6 @@ impl std::fmt::Debug for GeoData {
 }
 
 pub(crate) struct GeoUpdatePlan {
-    pub(crate) traffic_router: Arc<tokio::sync::RwLock<crate::routing::Router>>,
     pub(crate) dns: crate::dns::DnsService,
     pub(crate) assets: Vec<GeoAssetSnapshot>,
     pub(crate) revision: String,
@@ -83,9 +83,7 @@ pub(crate) struct GeoUpdatePlan {
     /// Whether each file has to match its published sha256, resolved when the
     /// update was queued.
     pub(crate) verify_checksum: bool,
-    pub(crate) group_manager: honk_outbound::group::SharedGroupManager,
     pub(crate) proxy_registry: Arc<crate::proxy::ProxyRegistry>,
-    pub(crate) runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     pub(crate) catalog: Arc<crate::observe::catalog::Catalog>,
     pub(crate) sources: Option<Arc<Sources>>,
 }
@@ -101,19 +99,30 @@ pub(crate) struct Egress<'a> {
 pub(crate) async fn capture(
     state: &NativeState,
 ) -> Result<(Vec<GeoAssetSnapshot>, Arc<honk_config::Config>), ApiError> {
-    capture_assets(&state.traffic_router, &state.config, &state.dns).await
+    let _backend = state.backend.read().await;
+    capture_assets(&state.published, &state.dns).await
 }
 
 pub(crate) async fn capture_assets(
-    traffic_router: &tokio::sync::RwLock<crate::routing::Router>,
-    config: &tokio::sync::RwLock<Arc<honk_config::Config>>,
+    published: &crate::control::PublishedGenerationHandle,
     dns: &crate::dns::DnsService,
 ) -> Result<(Vec<GeoAssetSnapshot>, Arc<honk_config::Config>), ApiError> {
-    // Reload publishes under the same router-before-config lock order.
-    let router = traffic_router.read().await;
-    let config = config.read().await;
-    let mut assets = router.geo_assets().to_vec();
-    for asset in dns.geo_assets() {
+    let (current, forwarder) = dns.provider().map_or_else(
+        || (published.load(), dns.resources()),
+        |p| p.with_current(|runtime| (published.load(), Arc::clone(runtime.resources()))),
+    );
+    Ok((
+        loaded_assets(&current, &forwarder)?,
+        Arc::clone(&current.config),
+    ))
+}
+
+fn loaded_assets(
+    current: &crate::control::PublishedGeneration,
+    resources: &crate::dns::DnsResources,
+) -> Result<Vec<GeoAssetSnapshot>, ApiError> {
+    let mut assets = current.router.geo().as_ref().to_vec();
+    for asset in resources.geo.as_ref().iter().cloned() {
         if let Some(previous) = assets
             .iter_mut()
             .find(|previous| previous.kind == asset.kind)
@@ -132,7 +141,7 @@ pub(crate) async fn capture_assets(
         }
     }
     assets.sort_by_key(|asset| if asset.kind == "geosite" { 0 } else { 1 });
-    Ok((assets, Arc::clone(&config)))
+    Ok(assets)
 }
 
 /// The configuration file's download URL for `kind`, empty when it names none.
@@ -253,13 +262,13 @@ pub(crate) fn project(
     geodata: Option<&Sources>,
     active: &honk_config::Config,
     sources: &config::ConfigService,
+    updating: bool,
     group_id: impl Fn(&str) -> Option<String>,
 ) -> GeoData {
     let secrets = sources.secrets_with(active);
     let status = geodata.map(|geodata| {
-        let requirements = GeoRequirements::for_traffic(&active.routing.rules).union(
-            &crate::dns::routing::DnsRouter::geo_requirements(&active.dns),
-        );
+        let requirements = GeoRequirements::for_traffic(&active.routing.rules)
+            .union(&crate::routing::GeoRequirements::for_dns(&active.dns));
         let mut status = geodata.status_json(timestamp);
         status["required_codes"] = assets
             .iter()
@@ -270,6 +279,7 @@ pub(crate) fn project(
     });
     GeoData {
         observed_at: timestamp(SystemTime::now()),
+        updating,
         assets: assets
             .into_iter()
             .map(|asset| {
@@ -316,10 +326,13 @@ fn updatable(state: &NativeState, settings: &NativeApiConfig, assets: &[GeoAsset
         })
 }
 
-pub(super) async fn capability(state: &NativeState) -> Value {
-    match capture(state).await {
-        Ok((assets, active)) => {
-            let can_update = updatable(state, &active.experimental.native_api, &assets);
+pub(super) fn capability(
+    state: &NativeState,
+    current: &crate::control::PublishedGeneration,
+) -> Value {
+    match loaded_assets(current, &state.dns.resources()) {
+        Ok(assets) => {
+            let can_update = updatable(state, &current.config.experimental.native_api, &assets);
             let mut value = json!({"available": true, "can_update": can_update,
                 "assets": assets.iter().map(|asset| asset.kind).collect::<Vec<_>>(),
                 "checksum": "sha256sum"});
@@ -350,6 +363,10 @@ pub(super) async fn get(
         state.geodata.as_deref(),
         &active,
         &state.observation.configuration,
+        state
+            .observation
+            .operations
+            .has_active(OperationKind::GeodataUpdate),
         |name| group_id(&state.observation.core.catalog, name),
     ))
     .into_response())
@@ -404,7 +421,6 @@ async fn queue(state: &Arc<NativeState>, reservation: Reservation) -> bool {
             .ok_or_else(unsupported)?;
         let sources = state.geodata.clone();
         Ok::<_, ApiError>(GeoUpdatePlan {
-            traffic_router: Arc::clone(&state.traffic_router),
             dns: state.dns.clone(),
             urls: assets
                 .iter()
@@ -414,9 +430,7 @@ async fn queue(state: &Arc<NativeState>, reservation: Reservation) -> bool {
             verify_checksum: sources
                 .as_deref()
                 .is_none_or(|sources| sources.effective().verify_checksum),
-            group_manager: Arc::clone(&state.group_manager),
             proxy_registry: Arc::clone(&state.proxy_registry),
-            runtime_registry: Arc::clone(&state.runtime_registry),
             catalog: Arc::clone(&state.observation.core.catalog),
             assets,
             revision,

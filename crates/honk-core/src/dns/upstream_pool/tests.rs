@@ -13,18 +13,6 @@ use honk_config::node::{Group, Node};
 use honk_config::types::DnsProtocol;
 
 use super::*;
-use crate::dns::routing::DnsRouter;
-
-fn make_router() -> Arc<DnsRouter> {
-    Arc::new(
-        DnsRouter::new(&honk_config::dns::DnsRouting {
-            rules: vec![],
-            fallback: "default".into(),
-            ..Default::default()
-        })
-        .unwrap(),
-    )
-}
 
 fn make_upstream(name: &str, address: &str, protocol: DnsProtocol) -> DnsUpstream {
     DnsUpstream {
@@ -37,66 +25,15 @@ fn make_upstream(name: &str, address: &str, protocol: DnsProtocol) -> DnsUpstrea
 }
 
 fn mock_dns_response(transaction_id: u16) -> Vec<u8> {
-    vec![
-        (transaction_id >> 8) as u8,
-        transaction_id as u8,
-        0x81,
-        0x80,
-        0x00,
-        0x01,
-        0x00,
-        0x01,
-        0x00,
-        0x00,
-        0x00,
-        0x00,
-        0x07,
-        b'e',
-        b'x',
-        b'a',
-        b'm',
-        b'p',
-        b'l',
-        b'e',
-        0x03,
-        b'c',
-        b'o',
-        b'm',
-        0x00,
-        0x00,
-        0x01,
-        0x00,
-        0x01,
-        0xc0,
-        0x0c,
-        0x00,
-        0x01,
-        0x00,
-        0x01,
-        0x00,
-        0x00,
-        0x00,
-        0x3c,
-        0x00,
-        0x04,
-        0x7f,
-        0x00,
-        0x00,
-        0x01,
-    ]
+    let wire = mock_dns_query(transaction_id);
+    let context = honk_dns::query::QueryContext::parse(&wire).unwrap();
+    honk_dns::response::make_address_response(&wire, &context, &[[127, 0, 0, 1].into()], 60)
 }
 
 fn mock_dns_query(transaction_id: u16) -> Vec<u8> {
-    let mut query = Vec::new();
-    query.extend_from_slice(&transaction_id.to_be_bytes());
-    query.extend_from_slice(&[0x01, 0x00, 0x00, 0x01]);
-    query.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-    query.push(0x07);
-    query.extend_from_slice(b"example");
-    query.push(0x03);
-    query.extend_from_slice(b"com");
-    query.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
-    query
+    let mut q = honk_dns::wire::build_dns_query("example.com", 1);
+    q[..2].copy_from_slice(&transaction_id.to_be_bytes());
+    q
 }
 
 fn test_node(name: &str) -> Node {
@@ -113,6 +50,7 @@ fn test_group(
     node_ids: Vec<uuid::Uuid>,
 ) -> Group {
     Group {
+        tcp_udp_affinity: true,
         id: uuid::Uuid::new_v4(),
         name: name.into(),
         icon: None,

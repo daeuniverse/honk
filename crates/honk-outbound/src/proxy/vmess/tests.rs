@@ -2,6 +2,7 @@ use super::test_support::{HEADER_WIRE, fixed_session, hex};
 use super::*;
 use futures_util::FutureExt;
 use std::io;
+use std::sync::atomic::Ordering;
 
 // Byte-level regression vectors produced by running the actual
 // Xray-core/sing-vmess Go code (aead/kdf.go, aead/authid.go,
@@ -101,7 +102,7 @@ async fn test_response_decode_vectors() {
         let mut len_buf = [0u8; 2];
         cursor.read_exact(&mut len_buf).await.unwrap();
         let chunk_len = body.decode_len(len_buf) as usize;
-        out.extend(body.read_chunk(&mut cursor, chunk_len).await.unwrap());
+        out.extend(body.open_chunk(&mut cursor, chunk_len).await.unwrap());
     }
     assert_eq!(out, b"HTTP/1.1 200 OKHTTP/1.1 200 OK");
     assert!(cursor.is_empty());
@@ -169,48 +170,9 @@ async fn test_body_chunk_roundtrip() {
         let wire = tx.seal_chunk(payload).unwrap();
         let len = rx.decode_len([wire[0], wire[1]]) as usize;
         assert_eq!(len, payload.len() + GCM_TAG_LEN);
-        let plain = rx.read_chunk(&mut &wire[2..], len).await.unwrap();
+        let plain = rx.open_chunk(&mut &wire[2..], len).await.unwrap();
         assert_eq!(plain, payload);
     }
-}
-
-#[tokio::test]
-async fn vmess_last_nonce_covers_data_and_termination_without_reuse() {
-    let session = fixed_session();
-    let last = || {
-        let mut body = BodyChunks::new(&session.req_key, &session.req_iv).unwrap();
-        body.next = Some(u16::MAX);
-        body
-    };
-    let mut tx = last();
-    let wire = tx.seal_chunk(b"last").unwrap();
-    let mut rx = last();
-    let len = rx.decode_len(wire[..2].try_into().unwrap()) as usize;
-    assert_eq!(rx.read_chunk(&mut &wire[2..], len).await.unwrap(), b"last");
-    for payload in [&b"next"[..], b""] {
-        assert_eq!(
-            tx.seal_chunk(payload).unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
-        );
-    }
-    let mut unread = &wire[2..];
-    let exhausted = rx.read_chunk(&mut unread, len).await.unwrap_err();
-    assert_eq!(unread, &wire[2..]);
-    assert_eq!(
-        exhausted.downcast_ref::<io::Error>().unwrap().kind(),
-        io::ErrorKind::BrokenPipe
-    );
-    assert!(!crate::proxy::node_failure(&exhausted));
-    let exhausted = rx.into_terminator().err().unwrap();
-    assert_eq!(exhausted.kind(), io::ErrorKind::BrokenPipe);
-    assert!(!crate::proxy::node_failure(&exhausted.into()));
-
-    let term = last().seal_chunk(&[]).unwrap();
-    let (nonce, decoder) = last().into_terminator().unwrap();
-    assert_eq!(nonce, chunk_nonce(&session.req_iv, u16::MAX));
-    decoder
-        .open_in_place(&nonce, &mut [], &term[2..], b"")
-        .unwrap();
 }
 
 #[tokio::test]
@@ -348,7 +310,7 @@ async fn upload_batches_a_queued_burst_and_flushes_when_input_goes_idle() {
             let length = body.decode_len(wire[..2].try_into().unwrap()) as usize;
             wire = &wire[2..];
             decoded.extend(
-                body.read_chunk(&mut wire, length)
+                body.open_chunk(&mut wire, length)
                     .now_or_never()
                     .unwrap()
                     .unwrap(),
@@ -367,25 +329,13 @@ async fn upload_batches_a_queued_burst_and_flushes_when_input_goes_idle() {
     assert!(relay.await.unwrap_err().is_cancelled());
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn runtime_shutdown_joins_vmess_relay_with_live_stream() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = listener.local_addr()?;
     let physical = TcpStream::connect(endpoint).await?;
     let (mut peer, _) = listener.accept().await?;
-    let mut node = Node {
-        name: "owned-vmess".into(),
-        address: endpoint.to_string(),
-        host: endpoint.ip().to_string(),
-        port: endpoint.port(),
-        outbound: honk_config::node::OutboundConfig::Vmess(honk_config::node::VmessConfig {
-            uuid: Some(UUID.into()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    node.id = node.derive_id();
+    let node = vmess_at(endpoint, false);
     let (registry, _) = crate::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
         std::slice::from_ref(&node),
         1,
@@ -434,63 +384,28 @@ async fn test_vmess_dial_over_ws_handshake() {
     use futures_util::StreamExt;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let uuid_str = "b831381d-6324-4d53-ad4f-8cda48b30811";
-
+    let endpoint = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
 
-        let uuid = uuid::Uuid::parse_str(uuid_str).unwrap();
-        let cmd_key = VmessHandler::derive_cmd_key(uuid.as_bytes());
-
-        // auth_id(16) | enc_len(18) | conn_nonce(8) | enc_header(N+16);
-        // the bridge may coalesce or split writes across messages.
-        let mut data = Vec::new();
-        let header_plain = loop {
-            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
-                .await
-                .expect("message within timeout")
-                .expect("stream open")
-                .expect("message ok");
-            data.extend_from_slice(&msg.into_data());
-
-            if data.len() < 16 + 18 + 8 + 4 + GCM_TAG_LEN {
-                continue;
-            }
-            let auth_id: [u8; 16] = data[..16].try_into().unwrap();
-            let conn_nonce: [u8; 8] = data[34..42].try_into().unwrap();
-            let extra: [&[u8]; 2] = [&auth_id, &conn_nonce];
-            let len_key = kdf16(&cmd_key, KDF_SALT_HEADER_LEN_KEY, &extra);
-            let len_nonce = kdf12(&cmd_key, KDF_SALT_HEADER_LEN_IV, &extra);
-            let Ok(len_plain) =
-                VmessHandler::open_aad(&len_key, &len_nonce, &data[16..34], &auth_id)
-            else {
-                continue;
-            };
-            let hdr_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
-            if data.len() < 42 + hdr_len + GCM_TAG_LEN {
-                continue;
-            }
-            let hdr_key = kdf16(&cmd_key, KDF_SALT_HEADER_KEY, &extra);
-            let hdr_nonce = kdf12(&cmd_key, KDF_SALT_HEADER_IV, &extra);
-            let plain = VmessHandler::open_aad(
-                &hdr_key,
-                &hdr_nonce,
-                &data[42..42 + hdr_len + GCM_TAG_LEN],
-                &auth_id,
-            )
-            .expect("header decrypts");
-            break plain;
+        // WebSocket messages need not be aligned with the AEAD header.
+        let (mut input, mut output) = tokio::io::duplex(4096);
+        let header_plain = tokio::select! {
+            header = read_request_header(&mut input) => header,
+            () = async {
+                while let Some(Ok(frame)) = ws.next().await {
+                    output.write_all(&frame.into_data()).await.unwrap();
+                }
+            } => panic!("incomplete WS header"),
         };
-
         assert_eq!(header_plain[0], VMESS_VERSION);
         assert_eq!(header_plain[34], REQUEST_OPTION);
         assert_eq!(header_plain[35] & 0x0f, SECURITY_AES128_GCM);
         assert_eq!(header_plain[37], CMD_TCP);
         // port first, then ATYP + address (V2Ray WriteAddressPort).
         assert_eq!(&header_plain[38..40], &[0x00, 0x50]);
-        assert_eq!(header_plain[40], addr::ATYP_VMESS.ipv4);
+        assert_eq!(header_plain[40], ATYP_VMESS.ipv4);
         assert_eq!(&header_plain[41..45], &[93, 184, 216, 34]);
         // fnv1a checksum over everything before it.
         let payload_end = header_plain.len() - 4;
@@ -498,22 +413,11 @@ async fn test_vmess_dial_over_ws_handshake() {
         assert_eq!(sum, fnv1a32(&header_plain[..payload_end]));
     });
 
-    let node = Node {
-        name: "vmess-ws".into(),
-        address: format!("127.0.0.1:{port}"),
-        host: "127.0.0.1".into(),
-        port,
-        outbound: honk_config::node::OutboundConfig::Vmess(honk_config::node::VmessConfig {
-            uuid: Some(uuid_str.into()),
-            transport: honk_config::node::StreamTransportOptions {
-                transport: "ws".into(),
-                ws_path: Some("/vmess".into()),
-                ..Default::default()
-            },
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let mut node = vmess_at(endpoint, false);
+    let ws = node.transport_mut().unwrap();
+    ws.transport = "ws".into();
+    ws.ws_path = Some("/vmess".into());
+    node.id = node.derive_id();
     let target: SocketAddr = "93.184.216.34:80".parse().unwrap();
     let _ps = VmessHandler::new()
         .dial(&node, target, None, std::time::Duration::from_secs(3))
@@ -759,7 +663,6 @@ async fn response_chunk_length_preserves_typed_carrier_failures_after_payload() 
     }
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn deferred_request_observation_follows_relay_write_not_stream_construction() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};
@@ -852,7 +755,7 @@ async fn read_upload_chunk(
     let mut len = [0u8; 2];
     wire.read_exact(&mut len).await.unwrap();
     let length = upload.decode_len(len) as usize;
-    upload.read_chunk(wire, length).await.unwrap()
+    upload.open_chunk(wire, length).await.unwrap()
 }
 
 fn response_wire(header: &[u8], payload: &[u8]) -> Vec<u8> {
@@ -890,7 +793,7 @@ async fn dial_over_relays_through_the_carrier() {
         let header = read_request_header(&mut server).await;
         assert_eq!(
             &header[37..45],
-            &[CMD_TCP, 0x00, 0x50, addr::ATYP_VMESS.ipv4, 93, 184, 216, 34]
+            &[CMD_TCP, 0x00, 0x50, ATYP_VMESS.ipv4, 93, 184, 216, 34]
         );
         assert_eq!(read_first_chunk(&mut server, &header).await, *b"ping");
 
@@ -902,17 +805,8 @@ async fn dial_over_relays_through_the_carrier() {
         server.read_to_end(&mut rest).await.ok();
     });
 
-    let mut node = Node {
-        name: "vmess-tunnel".into(),
-        address: "198.51.100.1:443".into(),
-        host: "must-not-resolve.invalid".into(),
-        port: 443,
-        outbound: honk_config::node::OutboundConfig::Vmess(honk_config::node::VmessConfig {
-            uuid: Some(UUID.into()),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
+    let mut node = vmess_at("198.51.100.1:443".parse().unwrap(), false);
+    node.host = "must-not-resolve.invalid".into();
     node.id = node.derive_id();
     let runtime = crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
     let mut stream = VmessHandler::new()
@@ -941,6 +835,16 @@ async fn dial_over_relays_through_the_carrier() {
         .await
         .unwrap()
         .unwrap();
+}
+
+fn vmess_at(address: SocketAddr, uot: bool) -> Node {
+    let mut node = chain_vmess_node();
+    node.host = address.ip().to_string();
+    node.address = address.to_string();
+    node.port = address.port();
+    node.vmess_mut().unwrap().udp_over_tcp = uot;
+    node.id = node.derive_id();
+    node
 }
 
 fn chain_vmess_node() -> Node {
@@ -1030,7 +934,7 @@ async fn vmess_header_reset_after_open_respects_configured_chain_ownership() {
             let header = read_request_header(&mut stream).await;
             assert_eq!(
                 &header[37..45],
-                &[CMD_TCP, 31, 144, addr::ATYP_VMESS.ipv4, 127, 0, 0, 1]
+                &[CMD_TCP, 31, 144, ATYP_VMESS.ipv4, 127, 0, 0, 1]
             );
             assert_eq!(read_first_chunk(&mut stream, &header).await, *b"ping");
             stream.set_zero_linger().unwrap();
@@ -1085,7 +989,7 @@ async fn three_hop_vmess_attributes_a_bad_header_but_not_a_socks_carrier_reset()
             let header = read_request_header(&mut stream).await;
             assert_eq!(
                 &header[37..45],
-                &[CMD_TCP, 4, 57, addr::ATYP_VMESS.ipv4, 192, 0, 2, 2]
+                &[CMD_TCP, 4, 57, ATYP_VMESS.ipv4, 192, 0, 2, 2]
             );
             // The final SOCKS handler is awaiting its greeting reply, not writing.
             assert_eq!(read_first_chunk(&mut stream, &header).await, [5, 1, 0]);

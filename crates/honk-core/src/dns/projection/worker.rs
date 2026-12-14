@@ -1,20 +1,20 @@
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::{RwLock, mpsc};
 use tokio::time::Instant;
 
-use super::{ProjectionCounters, RoutingProjection};
-use crate::ebpf::{EbpfBackend, maps};
+use super::RoutingProjection;
+use crate::ebpf::{DomainProjectionSink, maps};
 
 const WARN_INTERVAL: Duration = Duration::from_secs(5);
 
-pub(super) async fn run(
+pub(super) async fn run<S: DomainProjectionSink + ?Sized>(
     projection: std::sync::Weak<RoutingProjection>,
     mut receiver: mpsc::Receiver<()>,
-    ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
-    counters: Arc<ProjectionCounters>,
+    ebpf: Arc<RwLock<Box<S>>>,
 ) {
     let mut last_warning = None;
     loop {
@@ -48,33 +48,47 @@ pub(super) async fn run(
         if received_wake {
             active.clear_worker_wake();
         }
-        flush(&active, &ebpf, &counters, &mut last_warning).await;
+        flush(&active, &ebpf, &mut last_warning, || {}).await;
     }
 }
 
-async fn flush(
+async fn flush<S: DomainProjectionSink + ?Sized>(
     projection: &RoutingProjection,
-    ebpf: &RwLock<Box<dyn EbpfBackend>>,
-    counters: &ProjectionCounters,
-    last_warning: &mut Option<Instant>,
-) {
-    flush_after_snapshot(projection, ebpf, counters, last_warning, || {}).await;
-}
-
-async fn flush_after_snapshot(
-    projection: &RoutingProjection,
-    ebpf: &RwLock<Box<dyn EbpfBackend>>,
-    counters: &ProjectionCounters,
+    ebpf: &RwLock<Box<S>>,
     last_warning: &mut Option<Instant>,
     after_snapshot: impl FnOnce(),
 ) {
     let now = Instant::now();
+    #[cfg(target_os = "linux")]
+    let gateway;
     let batch = {
         let mut state = projection.state.lock();
         state.expire(now);
-        state.batch(now)
+        #[cfg(target_os = "linux")]
+        {
+            gateway = state.gateway_bank.clone();
+        }
+        state.projects_tc_domain_map.then(|| state.batch(now))
     };
     after_snapshot();
+    #[cfg(target_os = "linux")]
+    if let Some(bank) = gateway {
+        for _ in 0..32 {
+            let Some((fill, work)) = bank.take_fill() else {
+                break;
+            };
+            projection.write_gateway_dns_batch(&bank, &mut [Some(fill)], &|| {
+                work.as_ref().is_some_and(|w| !w.is_active())
+            });
+        }
+        bank.reclaim();
+        if bank.has_fills() {
+            projection.notify_worker();
+        }
+    }
+    let Some(batch) = batch else {
+        return;
+    };
     if batch.sets.is_empty() && batch.removes.is_empty() {
         return;
     }
@@ -88,7 +102,11 @@ async fn flush_after_snapshot(
         if batch.generation != projection.state.lock().snapshot.generation() {
             drop(publication);
             drop(backend);
-            counters.generation_rebuilds.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            projection
+                .counters
+                .generation_rebuilds
+                .fetch_add(1, Ordering::Relaxed);
             crate::stats::record_dns_event(crate::stats::DnsStatEvent::ProjectionStaleGeneration);
             tracing::debug!(
                 reason = "generation_changed_before_write",
@@ -124,11 +142,16 @@ async fn flush_after_snapshot(
         projection.notify_worker();
     }
     for (_, error) in failures {
-        counters.write_failures.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        projection
+            .counters
+            .write_failures
+            .fetch_add(1, Ordering::Relaxed);
         crate::stats::record_dns_event(crate::stats::DnsStatEvent::ProjectionWriteFailure);
         crate::stats::record_dns_event(crate::stats::DnsStatEvent::ProjectionRetry);
+        #[cfg(test)]
         if error.is_map_full() {
-            counters.map_full.fetch_add(1, Ordering::Relaxed);
+            projection.counters.map_full.fetch_add(1, Ordering::Relaxed);
         }
         let should_warn = last_warning.is_none_or(|last| now.duration_since(last) >= WARN_INTERVAL);
         if should_warn {
@@ -144,27 +167,25 @@ async fn flush_after_snapshot(
 }
 
 #[cfg(test)]
-pub(super) async fn flush_for_test(
+pub(crate) async fn flush_for_test<S: DomainProjectionSink + ?Sized>(
     projection: &RoutingProjection,
-    ebpf: &RwLock<Box<dyn EbpfBackend>>,
+    ebpf: &RwLock<Box<S>>,
 ) {
-    let mut last_warning = None;
-    flush(projection, ebpf, &projection.counters, &mut last_warning).await;
+    {
+        let state = projection.state.lock();
+        assert!(
+            state.projects_tc_domain_map || state.dirty_ips.is_empty(),
+            "userspace backend accumulated TC writes"
+        );
+    }
+    flush(projection, ebpf, &mut None, || {}).await;
 }
 
 #[cfg(test)]
-pub(super) async fn flush_for_test_after_snapshot(
+pub(super) async fn flush_for_test_after_snapshot<S: DomainProjectionSink + ?Sized>(
     projection: &RoutingProjection,
-    ebpf: &RwLock<Box<dyn EbpfBackend>>,
+    ebpf: &RwLock<Box<S>>,
     after_snapshot: impl FnOnce(),
 ) {
-    let mut last_warning = None;
-    flush_after_snapshot(
-        projection,
-        ebpf,
-        &projection.counters,
-        &mut last_warning,
-        after_snapshot,
-    )
-    .await;
+    flush(projection, ebpf, &mut None, after_snapshot).await;
 }

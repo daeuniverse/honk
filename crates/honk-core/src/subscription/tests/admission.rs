@@ -585,25 +585,24 @@ fn vmess_uot_subscription_keeps_distinct_ids_and_salvages_valid_entries() {
         &mut diagnostics,
     )
     .unwrap();
+    let names: Vec<_> = nodes.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["old", "uot", "restricted"]);
+    assert!(!nodes[2].vmess().unwrap().udp_enabled());
+    let codes: Vec<_> = diagnostics
+        .iter()
+        .map(|d| (d.entry_index.unwrap(), d.code))
+        .collect();
+    let bad = "unsupported-subscription-entry";
+    let malformed = "malformed-subscription-entry";
     assert_eq!(
-        nodes
-            .iter()
-            .map(|node| node.name.as_str())
-            .collect::<Vec<_>>(),
-        ["old", "uot", "restricted"]
-    );
-    assert_eq!(
-        diagnostics
-            .iter()
-            .map(|d| (d.entry_index, d.code))
-            .collect::<Vec<_>>(),
+        codes,
         [
-            (Some(2), "unsupported-subscription-entry"),
-            (Some(4), "duplicate-subscription-entry"),
-            (Some(6), "unsupported-subscription-entry"),
-            (Some(7), "unsupported-subscription-entry"),
-            (Some(8), "malformed-subscription-entry"),
-            (Some(9), "malformed-subscription-entry"),
+            (2, bad),
+            (4, "duplicate-subscription-entry"),
+            (6, bad),
+            (7, bad),
+            (8, malformed),
+            (9, malformed)
         ]
     );
 }
@@ -656,7 +655,7 @@ fn split_download_exports() -> (String, String) {
             "xhttpSettings":{"path":"/down","mode":"auto","host":null}});
         let extra = serde_json::json!({"xmux":serde_json::from_str::<serde_json::Value>(XMUX_FILLED).unwrap(),
             "noSSEHeader":false,"scMaxBufferedPosts":60,"scStreamUpServerSecs":"5-10","downloadSettings":download});
-        let mut link = reqwest::Url::parse(&format!("vless://{uuid}@{up}:443")).unwrap();
+        let mut link = url::Url::parse(&format!("vless://{uuid}@{up}:443")).unwrap();
         link.set_fragment(Some(name));
         link.query_pairs_mut()
             .append_pair("encryption", "mlkem768x25519plus.test")
@@ -811,7 +810,7 @@ fn ignored_xhttp_options_are_type_checked_alike_in_both_spellings() {
         assert!(!clash_accepts(bad), "{clash}");
         let Some(uri) = uri else { continue };
         let uri_accepts = |value: &str| {
-            let mut url = reqwest::Url::parse("http://x/").unwrap();
+            let mut url = url::Url::parse("http://x/").unwrap();
             url.query_pairs_mut()
                 .append_pair("type", "xhttp")
                 .append_pair("security", "tls")
@@ -824,5 +823,371 @@ fn ignored_xhttp_options_are_type_checked_alike_in_both_spellings() {
         };
         assert!(uri_accepts(good), "{uri}");
         assert!(!uri_accepts(bad), "{uri}");
+    }
+}
+
+fn wireguard_key(byte: u8) -> String {
+    base64::engine::general_purpose::STANDARD.encode([byte; 32])
+}
+
+#[test]
+fn wireguard_clash_and_both_sing_box_forms_match_uri_identity() {
+    use serde_json::json;
+    let private = wireguard_key(1);
+    let public = wireguard_key(2);
+    let psk = wireguard_key(3);
+    let canonical = Node::from_share_link(&format!(
+        "wireguard://{private}@peer.example:51820?publickey={public}&presharedkey={psk}&address=10.20.30.4/24,fd00::2/64&reserved=1,2,255&allowedips=10.4.5.99/24,2001:db8::42/64&mtu=1400&keepalive=25&udp=0#tunnel"
+    )).unwrap();
+    let bodies = [
+        json!({"proxies":[{"type":"wireguard", "name":"tunnel", "server":"peer.example", "port":"51820", "private-key":private, "public-key":public, "pre-shared-key":psk, "ip":"10.20.30.4/24", "ipv6":"fd00::2/64", "reserved":[1,2,255], "allowed-ips":["2001:db8::42/64","10.4.5.99/24"], "mtu":1400, "persistent-keepalive":25, "udp":false}]}),
+        json!({"proxies":[{"type":"wireguard", "name":"tunnel", "private-key":private, "ip":"10.20.30.4/32", "ipv6":"fd00::2/128", "mtu":1400, "udp":false, "peers":[{"server":"peer.example", "port":51820, "public-key":public, "pre-shared-key":psk, "reserved":"AQL/", "allowed-ips":["10.4.5.0/24","2001:db8::/64"], "persistent-keepalive":"25s"}]}]}),
+        json!({"outbounds":[{"type":"wireguard", "tag":"tunnel", "server":"peer.example", "server_port":51820, "private_key":private, "peer_public_key":public, "pre_shared_key":psk, "local_address":["10.20.30.4/24","fd00::2/64"], "reserved":[1,2,255], "allowed_ips":["10.4.5.0/24","2001:db8::/64"], "mtu":1400, "persistent_keepalive_interval":25, "network":"tcp", "system_interface":false}]}),
+        json!({"endpoints":[{"type":"wireguard", "tag":"tunnel", "private_key":private, "address":["10.20.30.4/24","fd00::2/64"], "mtu":1400, "network":"tcp", "system":false, "peers":[{"address":"peer.example", "port":51820, "public_key":public, "pre_shared_key":psk, "reserved":[1,2,255], "allowed_ips":["10.4.5.0/24","2001:db8::/64"], "persistent_keepalive_interval":25}]}]}),
+    ];
+    for body in bodies {
+        let mut diagnostics = Vec::new();
+        let nodes = parse_subscription_content_with_diagnostics(
+            &Subscription::default(),
+            &body.to_string(),
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].outbound, canonical.outbound);
+        assert_eq!(nodes[0].id, canonical.id);
+    }
+    let yaml = format!(
+        "proxies:\n  - type: wireguard\n    name: yaml\n    server: peer.example\n    port: 51820\n    private-key: {private}\n    public-key: {public}\n    ip: 10.0.0.2/24\n"
+    );
+    let nodes = parse_subscription_content(
+        &Subscription {
+            sub_type: SubscriptionType::Clash,
+            ..Subscription::default()
+        },
+        &yaml,
+    )
+    .unwrap();
+    assert_eq!(
+        nodes[0].wireguard().unwrap().local_v4.unwrap().to_string(),
+        "10.0.0.2"
+    );
+    assert_eq!(nodes[0].wireguard().unwrap().allowed_ips.len(), 2);
+    assert_eq!(nodes[0].wireguard().unwrap().mtu, 1420);
+    assert_eq!(nodes[0].network(), None);
+}
+
+#[test]
+fn wireguard_multiple_peers_reject_only_their_entries_in_mixed_sing_box_profiles() {
+    use serde_json::json;
+    let peer = json!({"address":"peer.example", "port":51820, "public_key":wireguard_key(2), "allowed_ips":["0.0.0.0/0","::/0"]});
+    let endpoint = json!({"type":"wireguard", "tag":"endpoint", "private_key":wireguard_key(1), "address":["10.0.0.2/32"], "peers":[peer]});
+    let mut multi = endpoint.clone();
+    multi["tag"] = json!("PRIVATE_NAME");
+    multi["peers"] = json!([peer, peer]);
+    let body = json!({
+        "outbounds":[
+            {"type":"socks", "tag":"neighbor", "server":"127.0.0.1", "server_port":1080},
+            multi,
+        ],
+        "endpoints":[multi, endpoint]
+    });
+    let mut diagnostics = Vec::new();
+    let nodes = parse_subscription_content_with_diagnostics(
+        &Subscription::default(),
+        &body.to_string(),
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        ["neighbor", "endpoint"]
+    );
+    assert_eq!(diagnostics.len(), 2);
+    for (diagnostic, path) in diagnostics.iter().zip(["outbounds[2]", "endpoints[1]"]) {
+        assert_eq!(diagnostic.code, "malformed-subscription-entry");
+        assert_eq!(diagnostic.setting.to_string(), path);
+        assert!(diagnostic.message.contains("exactly one peer"));
+        assert!(!diagnostic.terminal);
+        let rendered = format!("{diagnostic:?}");
+        assert!(!rendered.contains("PRIVATE_NAME"));
+        assert!(!rendered.contains(&wireguard_key(1)));
+        assert!(!rendered.contains("peer.example"));
+    }
+}
+
+#[test]
+fn wireguard_invalid_foreign_fields_and_conflicting_peer_claims_salvage_neighbors() {
+    use serde_json::json;
+    let valid = json!({"type":"wireguard", "name":"tunnel", "server":"peer.example", "port":51820, "private-key":wireguard_key(1), "public-key":wireguard_key(2), "ip":"10.0.0.2/24"});
+    let mut invalid = Vec::new();
+    for (field, value) in [
+        ("private-key", json!("PRIVATE_SECRET")),
+        ("public-key", json!("AA==")),
+        ("ip", json!("10.0.0.2/33")),
+        ("ipv6", json!("10.0.0.3/32")),
+        ("mtu", json!(575)),
+        ("mtu", json!(65536)),
+        ("reserved", json!([1, 2, 256])),
+        ("reserved", json!("AQI=")),
+        ("allowed-ips", json!([])),
+        ("persistent-keepalive", json!(-1)),
+        ("persistent-keepalive", json!(65536)),
+        ("peers", json!([])),
+        (
+            "peers",
+            json!([{"server":"peer.example", "port":51820}, {"server":"peer.example", "port":51821}]),
+        ),
+        (
+            "peers",
+            json!([{"server":"different.example", "port":51820, "public-key":wireguard_key(2)}]),
+        ),
+        (
+            "peers",
+            json!([{"server":"peer.example", "port":51820, "public-key":wireguard_key(3)}]),
+        ),
+        ("network", json!("tcp,quic")),
+        ("amnezia-wg-option", json!({"jc":4})),
+    ] {
+        let mut record = valid.clone();
+        record[field] = value;
+        invalid.push(record);
+    }
+    let count = invalid.len();
+    invalid.push(valid);
+    let mut diagnostics = Vec::new();
+    let nodes = parse_subscription_content_with_diagnostics(
+        &Subscription::default(),
+        &json!({"proxies":invalid}).to_string(),
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].name, "tunnel");
+    assert_eq!(diagnostics.len(), count);
+    assert!(
+        diagnostics
+            .iter()
+            .enumerate()
+            .all(
+                |(index, diagnostic)| diagnostic.entry_index == Some(index + 1)
+                    && !diagnostic.terminal
+            )
+    );
+}
+
+#[test]
+fn wireguard_uri_subscriptions_preserve_valid_siblings_and_udp_restrictions() {
+    let body = format!(
+        "wireguard://{}@peer.example:51820?publickey={}&address=10.0.0.2/32&udp=0\nwg://bad.example:51820?pk=PRIVATE_SECRET&peer_pk={}&local_address=10.0.0.3\nsocks5://127.0.0.1:1080#neighbor",
+        wireguard_key(1),
+        wireguard_key(2),
+        wireguard_key(2)
+    );
+    let mut diagnostics = Vec::new();
+    let nodes = parse_subscription_content_with_diagnostics(
+        &Subscription::default(),
+        &body,
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].protocol(), NodeProtocol::WireGuard);
+    assert_eq!(nodes[0].network(), Some("tcp"));
+    assert_eq!(nodes[1].name, "neighbor");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(
+        diagnostics[0].setting.to_string(),
+        "entries[2].wg_private_key"
+    );
+    assert!(!format!("{:?}", diagnostics[0]).contains("PRIVATE_SECRET"));
+}
+
+#[test]
+fn wireguard_sing_box_peer_port_aliases_compare_numeric_claims() {
+    use serde_json::{Value, json};
+    for (port, server_port, accepted) in [
+        (json!(51820), json!("51820"), true),
+        (json!("51820"), json!(51820), true),
+        (Value::Null, json!(51820), true),
+        (json!(51820), Value::Null, true),
+        (json!(51820), json!(51821), false),
+        (json!("bad"), json!(51820), false),
+        (Value::Null, Value::Null, false),
+    ] {
+        let body = json!({"outbounds":[{"type":"socks", "tag":"neighbor", "server":"127.0.0.1", "server_port":1080}],
+            "endpoints":[{"type":"wireguard", "tag":"tunnel", "private_key":wireguard_key(1), "address":["10.0.0.2/32"],
+                "peers":[{"address":"peer.example", "port":port, "server_port":server_port, "public_key":wireguard_key(2)}]}]});
+        let mut diagnostics = Vec::new();
+        let nodes = parse_subscription_content_with_diagnostics(
+            &Subscription::default(),
+            &body.to_string(),
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert_eq!(nodes.len(), 1 + usize::from(accepted));
+        assert_eq!(diagnostics.len(), usize::from(!accepted));
+        if accepted {
+            assert_eq!(nodes[1].port, 51820);
+        }
+    }
+}
+
+#[test]
+fn quic_pmtud_sing_box_requires_one_boolean() {
+    use serde_json::json;
+    for proto in ["hysteria2", "tuic", "juicity"] {
+        let mut entries = Vec::new();
+        for (i, mut options) in [
+            json!({"disable_mtu_discovery":true}),
+            json!({"disable_path_mtu_discovery":false}),
+            json!({"disable_mtu_discovery":null}),
+            json!({"disable_path_mtu_discovery":"true"}),
+            json!({"disable_mtu_discovery":true,"disable_path_mtu_discovery":true}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut entry = json!({"type":proto,"server":format!("node-{i}.test"),"server_port":443,"tls":{"enabled":true},"uuid":"11111111-1111-4111-8111-111111111111","password":"secret"});
+            entry
+                .as_object_mut()
+                .unwrap()
+                .append(options.as_object_mut().unwrap());
+            entries.push(entry);
+        }
+        let mut diagnostics = vec![];
+        let nodes = parse_subscription_content_with_diagnostics(
+            &Subscription::default(),
+            &json!({"outbounds":entries}).to_string(),
+            &mut diagnostics,
+        )
+        .unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].outbound.quic().unwrap().disable_mtu_discovery);
+        assert!(!nodes[1].outbound.quic().unwrap().disable_mtu_discovery);
+        assert_eq!(diagnostics.len(), 3);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.code == "malformed-subscription-entry")
+        );
+    }
+}
+
+#[test]
+fn ech_sing_box_pem_and_discovery_are_isolated_per_entry() {
+    use serde_json::json;
+    let b64 = crate::test_support::VALID_ECH_CONFIG_B64;
+    let begin = "-----BEGIN ECH CONFIGS-----";
+    let end = "-----END ECH CONFIGS-----";
+    let pem = format!("{begin}\r\n{b64}\r\n{end}");
+    let mut entries = vec![];
+    for (i,ech) in [
+        json!({"enabled":true,"config":[begin,&b64[..20],&b64[20..],end],"query_server_name":"ignored"}),
+        json!({"enabled":true,"config":pem}),json!({"enabled":true,"config":[]}),
+        json!({"enabled":false,"config_path":"PRIVATE"}),
+        json!({"enabled":true,"config_path":"PRIVATE","config":pem}),
+        json!({"enabled":true,"query_server_name":"PRIVATE"}),json!({"enabled":true,"unknown":true}),
+        json!({"enabled":true,"config":[begin,end]}),json!({"enabled":true,"config":[begin,1,end]}),
+        json!({"enabled":true,"config":[begin,"Header: PRIVATE",b64,end]}),
+        json!({"enabled":true,"config":[pem,pem]}),json!({"enabled":true,"config":[pem,"PRIVATE"]}),
+        json!({"enabled":true,"config":[begin,"AA==",end]}),json!({"enabled":"true"}),
+    ].into_iter().enumerate() {
+        entries.push(json!({"type":"tuic","server":format!("e{i}.test"),"server_port":443,"uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":true,"ech":ech}}));
+    }
+    for protocol in ["socks", "shadowsocks", "vmess"] {
+        entries.push(json!({"type":protocol,"server":"bad.test","server_port":443,"method":"aes-128-gcm","password":"PRIVATE","uuid":"11111111-1111-4111-8111-111111111111","tls":{"enabled":false,"ech":{"enabled":true}}}));
+    }
+    let mut diagnostics = Vec::new();
+    let nodes = parse_subscription_content_with_diagnostics(
+        &Subscription::default(),
+        &json!({"outbounds":entries}).to_string(),
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert_eq!(nodes.len(), 4);
+    for n in &nodes[..2] {
+        assert_eq!(n.tls().unwrap().ech_config.as_deref(), Some(b64));
+    }
+    assert!(nodes[2].tls().unwrap().uses_ech_discovery());
+    assert!(!nodes[3].tls().unwrap().ech_enabled);
+    assert_eq!(diagnostics.len(), entries.len() - 4);
+    for (i, d) in diagnostics.iter().enumerate() {
+        assert_eq!(d.code, "malformed-subscription-entry");
+        assert_eq!(d.entry_index, Some(i + 5));
+        assert!(!format!("{d:?}").contains("PRIVATE"));
+    }
+}
+
+#[test]
+fn ech_clash_activation_and_diagnostics() {
+    use serde_json::json;
+    let b64 = crate::test_support::VALID_ECH_CONFIG_B64;
+    let wg = json!({"type":"wireguard","server":"t.test","port":51820,"private-key":wireguard_key(1),"public-key":wireguard_key(2),"ip":"10.0.0.2/24","mtu":1400});
+    let mut entries = vec![wg.clone()];
+    entries[0]["ech-opts"] = json!({"enable":false,"config":"PRIVATE"});
+    for (i, (proto, options)) in [
+        (
+            "trojan",
+            json!({"enable":true,"config":b64,"query-server-name":"ignored"}),
+        ),
+        ("trojan", json!({"enable":true})),
+        ("socks5", json!({"enabled":true})),
+        ("socks5", json!({"enable":true})),
+        ("trojan", json!({"enable":true,"extra":1})),
+        (
+            "trojan",
+            json!({"enable":true,"query-server-name":"PRIVATE"}),
+        ),
+        ("trojan", json!({"enable":true,"config":"AA=="})),
+        ("trojan", json!({"enable":"true"})),
+        ("trojan", json!({"enable":true,"config":1})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        entries.push(json!({"type":proto,"server":format!("n{i}.test"),"port":443,"password":"PRIVATE","ech-opts":options}));
+    }
+    let mut reality = json!({"type":"vless","server":"r.test","port":443,"uuid":"11111111-1111-4111-8111-111111111111","reality-opts":{"public-key":"key"},"ech-opts":{"enable":true}});
+    entries.push(reality.clone());
+    reality["tls"] = json!(false);
+    entries.push(reality);
+    for field in ["ech-opts", "disable_mtu_discovery"] {
+        let mut bad = wg.clone();
+        bad[field] = if field == "ech-opts" {
+            json!({"enable":true})
+        } else {
+            json!(true)
+        };
+        entries.push(bad);
+    }
+    let mut diagnostics = Vec::new();
+    let nodes = parse_subscription_content_with_diagnostics(
+        &Subscription::default(),
+        &json!({"proxies":entries}).to_string(),
+        &mut diagnostics,
+    )
+    .unwrap();
+    assert_eq!(nodes.len(), 5);
+    assert_eq!(nodes[0].wireguard().unwrap().mtu, 1400);
+    assert_eq!(nodes[1].tls().unwrap().ech_config.as_deref(), Some(b64));
+    assert!(nodes[2].tls().unwrap().uses_ech_discovery());
+    assert!(nodes[4].tls().unwrap().ech_enabled && !nodes[4].uses_tls());
+    assert_eq!(diagnostics.len(), 9);
+    for (d, ordinal) in diagnostics.iter().zip([5, 6, 7, 8, 9, 10, 12, 13, 14]) {
+        assert_eq!(d.entry_index, Some(ordinal));
+        assert_eq!(
+            d.code,
+            if matches!(ordinal, 5..=7 | 13 | 14) {
+                "unsupported-subscription-entry"
+            } else {
+                "malformed-subscription-entry"
+            }
+        );
+        assert!(!format!("{d:?}").contains("PRIVATE"));
     }
 }

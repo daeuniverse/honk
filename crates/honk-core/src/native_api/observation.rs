@@ -2,11 +2,10 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use honk_config::Config;
-use serde_json::json;
 
 use super::{catalog::NodePages, events::EventHub};
 use crate::control::ControlPlane;
-use crate::observe::{Observation, Owner, catalog::Catalog, flows::FlowStore};
+use crate::observe::{Events, Observation, Owner, catalog::Catalog, flows::FlowStore};
 
 pub(crate) struct NativeObservation {
     pub(crate) core: Arc<Observation>,
@@ -27,23 +26,38 @@ pub(crate) struct NativeObservation {
 impl NativeObservation {
     #[cfg(test)]
     pub(crate) fn new(config: &Config) -> Self {
-        Self::with_degradations(config, Arc::default())
+        Self::with_degradations(config, Arc::default(), super::AdmissionProfile::Daemon)
     }
 
     /// Builds the observation for `control` and wires the engine to record into it.
     pub(crate) async fn attach(control: &mut ControlPlane) -> Arc<Self> {
-        let config = Arc::clone(&*control.config_handle().read().await);
-        let native = Arc::new(Self::with_degradations(
-            &config,
-            control.degradations_handle(),
-        ));
+        Self::attach_for(control, super::AdmissionProfile::Daemon).await
+    }
+
+    pub(crate) async fn attach_for(
+        control: &mut ControlPlane,
+        profile: super::AdmissionProfile,
+    ) -> Arc<Self> {
+        let native = Self::for_plane(control, profile).await;
         control
             .attach_observation(
                 Arc::clone(&native.core),
-                Arc::clone(&native) as Arc<dyn Owner>,
+                Some(Arc::clone(&native) as Arc<dyn Owner>),
             )
             .await;
         native
+    }
+
+    pub(crate) async fn for_plane(
+        control: &ControlPlane,
+        profile: super::AdmissionProfile,
+    ) -> Arc<Self> {
+        let config = Arc::clone(&control.published().load().config);
+        Arc::new(Self::with_degradations(
+            &config,
+            control.degradations_handle(),
+            profile,
+        ))
     }
 
     /// `degradations` may already hold startup entries; every later change
@@ -51,6 +65,7 @@ impl NativeObservation {
     pub(crate) fn with_degradations(
         config: &Config,
         degradations: Arc<crate::degradations::Degradations>,
+        profile: super::AdmissionProfile,
     ) -> Self {
         let instance_id = uuid::Uuid::new_v4().to_string();
         let events = Arc::new(EventHub::new(instance_id.clone()));
@@ -64,6 +79,7 @@ impl NativeObservation {
             Arc::clone(&events),
         ));
         let configuration = Arc::new(super::config::ConfigService::new(
+            profile,
             config.experimental.native_api.clone(),
             config.experimental.clash_api.secret.clone(),
             instance_id.clone(),
@@ -84,13 +100,12 @@ impl NativeObservation {
         let hub = Arc::downgrade(&events);
         degradations.set_notify(Box::new(move || {
             if let Some(hub) = hub.upgrade() {
-                hub.publish("runtime.updated", json!({}), None);
+                hub.runtime_updated();
             }
         }));
         let core = Arc::new(Observation::new(
-            instance_id,
             flows,
-            Arc::new(Catalog::new(config)),
+            Arc::new(Catalog::from(config)),
             Arc::clone(&dns.recorder),
             Arc::clone(&events) as Arc<dyn crate::observe::Events>,
             Arc::clone(&configuration.sources),

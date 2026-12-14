@@ -18,8 +18,7 @@ fn observed_progress() -> (crate::relay::RelayProgress, Arc<(AtomicU64, AtomicU6
     let progress = crate::relay::RelayProgress {
         upload: Arc::new(AtomicU64::new(0)),
         download: Arc::new(AtomicU64::new(0)),
-        outbound_upload: None,
-        outbound_download: None,
+        outbound: None,
         first_response: None,
         on_transfer: Some(Arc::new(move |up, down| {
             assert!(up == 0 || down == 0);
@@ -298,10 +297,10 @@ async fn test_relay_splice_live_progress_matches_stats() {
         let (up, down) = (progress.upload.clone(), progress.download.clone());
         up.store(11, Ordering::Relaxed);
         down.store(13, Ordering::Relaxed);
-        let aggregate_up = Arc::new(AtomicU64::new(101));
-        let aggregate_down = Arc::new(AtomicU64::new(103));
-        progress.outbound_upload = Some(aggregate_up.clone());
-        progress.outbound_download = Some(aggregate_down.clone());
+        let aggregate = Arc::new(crate::stats::OutboundTracker::new());
+        aggregate.tx_bytes.store(101, Ordering::Relaxed);
+        aggregate.rx_bytes.store(103, Ordering::Relaxed);
+        progress.outbound = Some(aggregate.clone());
         let relay = tokio::spawn(async move {
             let (mut client, client_addr) = listener.accept().await.unwrap();
             let upstream = TcpStream::connect(echo).await.unwrap();
@@ -315,11 +314,11 @@ async fn test_relay_splice_live_progress_matches_stats() {
         assert_eq!(received, payload);
         assert!(!relay.is_finished());
         assert_eq!(
-            aggregate_up.load(Ordering::Relaxed),
+            aggregate.tx_bytes.load(Ordering::Relaxed),
             101 + payload.len() as u64
         );
         assert_eq!(
-            aggregate_down.load(Ordering::Relaxed),
+            aggregate.rx_bytes.load(Ordering::Relaxed),
             103 + payload.len() as u64
         );
         assert_eq!(accepted.0.load(Ordering::Relaxed), payload.len() as u64);
@@ -335,11 +334,11 @@ async fn test_relay_splice_live_progress_matches_stats() {
         assert_eq!(up.load(Ordering::Relaxed), 11 + stats.client_to_proxy);
         assert_eq!(down.load(Ordering::Relaxed), 13 + stats.proxy_to_client);
         assert_eq!(
-            aggregate_up.load(Ordering::Relaxed),
+            aggregate.tx_bytes.load(Ordering::Relaxed),
             101 + stats.client_to_proxy
         );
         assert_eq!(
-            aggregate_down.load(Ordering::Relaxed),
+            aggregate.rx_bytes.load(Ordering::Relaxed),
             103 + stats.proxy_to_client
         );
         assert_eq!(accepted.0.load(Ordering::Relaxed), stats.client_to_proxy);
@@ -743,4 +742,38 @@ async fn splice_transfer_counts_only_accepted_partial_writes_before_error() {
     })
     .await
     .expect("splice partial-write failure did not complete");
+}
+
+#[tokio::test]
+async fn live_splice_marks_only_the_first_upstream_eof() {
+    let _lock = TEST_LOCK.lock().await;
+    let _state = StateGuard::new();
+    for upstream in [true, false] {
+        let (mut client, mut app) = tcp_pair().await;
+        let (proxy, mut peer) = tcp_pair().await;
+        let (mut progress, _) = observed_progress();
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        progress.on_transfer = Some(Arc::new(move |tx, rx| {
+            if (tx, rx) == (0, 0) {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        let addr = client.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            relay_splice(&mut client, proxy, addr, addr, Some(progress)).await
+        });
+        app.write_all(b"x").await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), b'x');
+        let (first, last) = if upstream {
+            (&mut peer, &mut app)
+        } else {
+            (&mut app, &mut peer)
+        };
+        first.shutdown().await.unwrap();
+        assert_eq!(last.read(&mut [0]).await.unwrap(), 0);
+        last.shutdown().await.unwrap();
+        assert_eq!(server.await.unwrap().unwrap().client_to_proxy, 1);
+        assert_eq!(count.load(Ordering::Relaxed), usize::from(upstream));
+    }
 }

@@ -17,23 +17,34 @@ impl Drop for ConnectionGuard {
     }
 }
 
+impl ControlPlaneHandle {
+    pub(in crate::control) async fn udp_admission(
+        &self,
+    ) -> anyhow::Result<tc_kernel::UdpAdmission<'_>> {
+        TcKernelController::require(&self.tc_kernel)?
+            .udp_admission()
+            .await
+    }
+}
+
 /// Shared context passed to every connection handler. Each field is its own
 /// shared handle, so cloning the bundle bumps one reference count per field.
 #[derive(Clone)]
 pub(in crate::control) struct ControlPlaneHandle {
-    pub(in crate::control) config: Arc<RwLock<Arc<Config>>>,
-    pub(in crate::control) diagnostics: crate::config_diagnostics::SharedDiagnostics,
+    pub(in crate::control) published: PublishedGenerationHandle,
+    #[cfg(test)]
+    pub(in crate::control) routing_pause: Option<Arc<tokio::sync::RwLock<()>>>,
+    #[cfg(target_os = "linux")]
+    pub(in crate::control) buffered_tun_scope: Option<honk_datapath::ScopeId>,
     pub(in crate::control) native: Option<Arc<crate::observe::Observation>>,
-    pub(in crate::control) router: Arc<RwLock<Router>>,
     pub(in crate::control) proxy_registry: Arc<ProxyRegistry>,
-    pub(in crate::control) runtime_registry: honk_outbound::runtime::SharedRuntimeRegistry,
     pub(in crate::control) dns_resolver: Arc<DnsResolver>,
-    pub(in crate::control) group_manager: SharedGroupManager,
     pub(in crate::control) stats: Arc<StatsManager>,
-    pub(in crate::control) ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
+    pub(in crate::control) ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
+    pub(in crate::control) tc_kernel: Option<Arc<TcKernelController>>,
     pub(in crate::control) active_routing_plan: routing_matcher::SharedRoutingPlan,
     pub(in crate::control) udp_pool: Arc<UdpEndpointPool>,
-    #[cfg(feature = "ebpf")]
+    #[cfg(feature = "legacy-tc")]
     pub(in crate::control) pending_udp_verdicts:
         Option<Arc<crate::control::nfqueue::PendingUdpVerdicts>>,
     pub(in crate::control) tcp_sniff_neg_cache: Arc<crate::control::tcp_sniff::TcpSniffNegCache>,
@@ -42,8 +53,77 @@ pub(in crate::control) struct ControlPlaneHandle {
     pub(in crate::control) alive_set: Arc<AliveDialerSet>,
     pub(in crate::control) connection_pool: Arc<ConnectionPool>,
     pub(in crate::control) connection_tracker: Arc<ConnectionTracker>,
+    pub(in crate::control) uid: Option<uid::Admission>,
     pub(in crate::control) tcp_flow_pins: Arc<TcpFlowPins>,
     pub(in crate::control) retirement: Arc<crate::control::retirement_worker::RetirementPort>,
     /// Shared clash mode state (None when the clash API is disabled).
     pub(in crate::control) mode_state: Option<crate::mode::SharedModeState>,
+}
+
+/// Projection of an admitted winner; each transport keeps its own retirement owner.
+pub(super) struct FlowRegistration<'a> {
+    pub endpoints: (SocketAddr, SocketAddr),
+    pub src_mac: Option<[u8; 6]>,
+    pub network: &'static str,
+    pub flow: Option<&'a Arc<crate::observe::flows::FlowGuard>>,
+    pub tracker: &'a ConnectionTracker,
+}
+
+impl FlowRegistration<'_> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn entry(
+        &self,
+        id: uuid::Uuid,
+        target: &crate::group::OwnedTarget,
+        chain: Vec<String>,
+        matched: Option<(String, String)>,
+        rule_traffic: Option<(u64, u32)>,
+        outbound: &str,
+        domain: Option<String>,
+        process: Option<String>,
+        (upload, download): (
+            Arc<std::sync::atomic::AtomicU64>,
+            Arc<std::sync::atomic::AtomicU64>,
+        ),
+    ) -> crate::connection_tracker::ConnectionEntry {
+        let (rule, rule_payload) = matched.unwrap_or_else(|| ("Fallback".into(), String::new()));
+        crate::connection_tracker::ConnectionEntry {
+            id,
+            owner_uid: crate::connection_tracker::NO_UID.into(),
+            source: self.endpoints.0,
+            src_mac: self.src_mac,
+            destination: self.endpoints.1,
+            proxy: target.node.name.clone(),
+            routed_outbound: self.tracker.native_enabled().then(|| outbound.to_owned()),
+            has_flow: self.flow.is_some(),
+            rule_traffic,
+            rule,
+            rule_payload,
+            chains: super::routing::connection_chains(
+                chain,
+                &target.node,
+                target.hop_names(),
+                target.collapse == crate::group::ExitCollapse::Direct,
+            ),
+            upload,
+            download,
+            start_time: std::time::Instant::now(),
+            started_at: std::time::SystemTime::now(),
+            domain,
+            network: self.network,
+            process,
+            process_path: None,
+        }
+    }
+
+    pub fn registered(&self, id: Option<uuid::Uuid>, uid: Option<&uid::Admission>, protocol: u8) {
+        if id.is_some()
+            && let Some(flow) = self.flow
+        {
+            flow.attach_connection();
+        }
+        if let Some(uid) = uid {
+            uid.submit(id, self.flow, protocol, self.endpoints.0, self.endpoints.1);
+        }
+    }
 }

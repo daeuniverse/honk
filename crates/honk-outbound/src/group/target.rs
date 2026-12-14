@@ -122,7 +122,8 @@ impl OwnedTarget {
         ) {
             return outcome;
         }
-        match crate::proxy::dial_failure_scope(cause) {
+        let scope = crate::proxy::dial_failure_scope(cause);
+        match scope {
             DialFailureScope::Target => ScoreOutcome::TargetFailure,
             DialFailureScope::Hop(i) | DialFailureScope::Prefix(i)
                 if self.route().is_some_and(|route| i < route.leaf_hops()) =>
@@ -137,7 +138,11 @@ impl OwnedTarget {
                 outcome
             }
             _ if !self.uses_route_evidence() => outcome,
-            _ => ScoreOutcome::RouteFailure,
+            _ => crate::FaultOrigin::RouteFault {
+                scope,
+                collapse: self.collapse,
+            }
+            .to_score_outcome(),
         }
     }
 

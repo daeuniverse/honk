@@ -1,13 +1,11 @@
 use super::driver::UdpDriverHandle;
+use super::tests::{BoundReplies, reserve_lease, source_reporter, start_driver};
 use super::*;
 use crate::control::tests::support::{QuicStreamHold, QuicUdpMode, QuicUdpPacket, QuicUdpPeer};
 use crate::test_support::run_exact_in_child;
 use honk_outbound::alive::{AliveDialerSet, IpVersion, ProbeDomain};
-use honk_outbound::group::{
-    GroupManager, ScoreSelectionContext, ScoreVerificationState, SelectionNetwork,
-};
+use honk_outbound::group::{GroupManager, ScoreVerificationState, SelectionNetwork};
 use honk_outbound::runtime::{NodeRuntime, OutboundRuntimeRegistry};
-use std::collections::HashMap;
 
 const MODES: [QuicUdpMode; 3] = [
     QuicUdpMode::Hysteria2,
@@ -23,21 +21,6 @@ const TEST_PACKET_SIZE: usize = 256;
 // QUIC counters are process-wide; a module mutex cannot isolate other suites.
 const CHILD: &str = "HONK_QUIC_SOURCE_METRICS_CHILD";
 
-#[derive(Debug)]
-pub(super) struct BoundReplies(pub(super) HashMap<SocketAddr, std::net::UdpSocket>);
-
-impl UdpReplySocketFactory for BoundReplies {
-    fn create(&self, source: SocketAddr) -> io::Result<UdpSocket> {
-        let socket = self
-            .0
-            .get(&source)
-            .ok_or_else(|| io::Error::other("unreserved reply source"))?
-            .try_clone()?;
-        socket.set_nonblocking(true)?;
-        UdpSocket::from_std(socket)
-    }
-}
-
 struct Fixture {
     peer: QuicUdpPeer,
     generation: Arc<OutboundRuntimeRegistry>,
@@ -48,32 +31,29 @@ struct Fixture {
     stats: Arc<StatsManager>,
     alive: Arc<AliveDialerSet>,
     score: GroupManager,
-    path: SourcePath,
+    path: SharedSourceKey,
     family: IpVersion,
 }
 
 impl Fixture {
     async fn new(mode: QuicUdpMode, ipv6: bool) -> Self {
+        Self::with_scopes(mode, ipv6, &[ScopeId::HOST]).await
+    }
+
+    async fn with_scopes(mode: QuicUdpMode, ipv6: bool, scopes: &[ScopeId]) -> Self {
         let bind: SocketAddr = if ipv6 { "[::1]:0" } else { "127.0.0.1:0" }
             .parse()
             .unwrap();
         let peer = QuicUdpPeer::start(mode, bind).await.unwrap();
-        Self::with_peer(mode, bind, peer).await
+        Self::with_peer(bind, peer, scopes).await
     }
 
-    async fn with_peer(mode: QuicUdpMode, bind: SocketAddr, peer: QuicUdpPeer) -> Self {
+    async fn with_peer(bind: SocketAddr, peer: QuicUdpPeer, scopes: &[ScopeId]) -> Self {
         let ipv6 = bind.is_ipv6();
         let generation =
             Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&peer.node)).unwrap());
         let runtime = generation.get(&peer.node.id).unwrap();
-        let mut bound = HashMap::new();
-        let mut targets = Vec::new();
-        for _ in 0..TEST_TARGETS {
-            let socket = std::net::UdpSocket::bind(bind).unwrap();
-            socket.set_nonblocking(true).unwrap();
-            bound.insert(socket.local_addr().unwrap(), socket.try_clone().unwrap());
-            targets.push(UdpSocket::from_std(socket).unwrap());
-        }
+        let (bound, targets) = BoundReplies::bind(bind, scopes, TEST_TARGETS);
         let score = GroupManager::new(
             &[honk_config::node::Group {
                 name: "score".into(),
@@ -89,18 +69,14 @@ impl Fixture {
             runtime,
             pool: Arc::new(UdpEndpointPool::with_reply_socket_factory(
                 TEST_ENDPOINTS,
-                Arc::new(BoundReplies(bound)),
+                Arc::new(bound),
             )),
             client: UdpSocket::bind(bind).await.unwrap(),
             targets,
             stats: Arc::new(StatsManager::new()),
             alive: Arc::new(AliveDialerSet::new()),
             score,
-            path: if mode == QuicUdpMode::Hysteria2 {
-                SourcePath::Hysteria2
-            } else {
-                SourcePath::Tuic
-            },
+            path: SharedSourceKey::Shared,
             family: if ipv6 { IpVersion::V6 } else { IpVersion::V4 },
         }
     }
@@ -114,6 +90,7 @@ impl Fixture {
 
     async fn prepare(
         &self,
+        scope: ScopeId,
         client: SocketAddr,
         target: SocketAddr,
         rewrite: Option<SocketAddr>,
@@ -121,7 +98,8 @@ impl Fixture {
     ) -> SourcePreparation {
         self.pool
             .prepare_source(
-                &honk_outbound::proxy::ProxyRegistry::new(),
+                scope,
+                &honk_outbound::proxy::ProxyRegistry::default_resolver().unwrap(),
                 Arc::clone(&self.generation),
                 Arc::clone(&self.runtime),
                 client,
@@ -134,21 +112,54 @@ impl Fixture {
                 Arc::clone(&self.stats),
                 self.family,
                 speculative,
+                None,
             )
             .await
             .unwrap()
     }
 
-    fn reserve(&self, client: SocketAddr, target: SocketAddr, payload: &[u8]) -> UdpInitLease {
-        let slow = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let EndpointReservation::Initializing(lease) =
-            self.pool
-                .reserve_or_enqueue(client, target, payload, slow, &self.stats)
-        else {
-            panic!("expected vacant endpoint");
-        };
+    fn reserve(
+        &self,
+        scope: ScopeId,
+        client: SocketAddr,
+        target: SocketAddr,
+        payload: &[u8],
+    ) -> UdpInitLease {
+        let lease = reserve_lease(&self.pool, &self.stats, scope, client, target, payload);
         assert!(lease.bind_selected(self.peer.node.id, None));
         lease
+    }
+
+    fn endpoint(
+        &self,
+        lease: &UdpInitLease,
+        attachment: SourceAttachment,
+        target: SocketAddr,
+        original: SocketAddr,
+    ) -> Arc<UdpEndpoint> {
+        let reporter = source_reporter(&self.score, self.peer.node.id, self.family, original);
+        let reply = Arc::new(
+            self.pool
+                .create_reply_socket(lease.scope(), original, None)
+                .unwrap(),
+        );
+        let endpoint = UdpEndpoint::new_source_scored(
+            attachment,
+            target,
+            None,
+            reply,
+            self.stats
+                .outbound_tracker(&self.peer.node.name, crate::stats::OutboundKind::Node),
+            self.peer.node.id,
+            self.family,
+            Some(reporter),
+        );
+        let mut endpoint = endpoint;
+        endpoint.native = EndpointObservation::new(
+            lease.native_terminal(),
+            honk_outbound::runtime::flow_observation::current(),
+        );
+        Arc::new(endpoint)
     }
 
     async fn install(
@@ -159,69 +170,36 @@ impl Fixture {
         target: SocketAddr,
         original: SocketAddr,
     ) -> (Arc<UdpEndpoint>, UdpDriverHandle) {
-        let reporter = self
-            .score
-            .feedback_for_group_node(
-                "score",
-                self.peer.node.id,
-                ScoreSelectionContext {
-                    network: SelectionNetwork::Udp,
-                    probe_domain: ProbeDomain::DataUdp,
-                    target_family: Some(self.family),
-                    health_family: self.family,
-                    target: Some(original.into()),
-                },
-            )
-            .unwrap()
-            .start();
-        reporter.setup_succeeded();
-        let endpoint = UdpEndpoint::new_source_scored(
-            attachment,
-            target,
-            None,
-            Arc::new(self.pool.create_reply_socket(original).unwrap()),
-            self.stats
-                .outbound_tracker(&self.peer.node.name, crate::stats::OutboundKind::Node),
-            self.peer.node.id,
-            self.family,
-            Some(reporter),
+        let endpoint = self.endpoint(&lease, attachment, target, original);
+        assert_eq!(
+            (lease.client_addr(), lease.original_dst()),
+            (client, original)
         );
-        #[cfg(feature = "native-api")]
-        let mut endpoint = endpoint;
-        #[cfg(feature = "native-api")]
-        endpoint
-            .native
-            .set_observer(honk_outbound::runtime::flow_observation::current());
-        let endpoint = Arc::new(endpoint);
-        let queue = lease.take_queue_receiver().unwrap();
-        let mut driver = self.pool.spawn_driver(
-            client,
-            original,
-            lease.generation(),
-            lease.decision_token(),
-            Arc::clone(&endpoint),
-            queue,
-            Arc::clone(endpoint.source_reply_socket()),
-            Arc::clone(&self.alive),
-            Arc::clone(&self.stats),
-            self.stats
-                .outbound_tracker(&self.peer.node.name, crate::stats::OutboundKind::Node),
-        );
-        driver.wait_ready().await.unwrap();
-        assert!(lease.commit_ready(Arc::clone(&endpoint)));
-        driver.start(lease.take_first().unwrap()).unwrap();
+        let driver = start_driver(
+            &self.pool,
+            &mut lease,
+            endpoint.clone(),
+            endpoint.source_reply_socket().clone(),
+            self.alive.clone(),
+            &self.stats,
+            &self.peer.node.name,
+        )
+        .await;
         (endpoint, driver)
+    }
+
+    async fn attach_host(&self, target: SocketAddr) -> SourceAttachment {
+        self.prepare(ScopeId::HOST, self.client(), target, None, false)
+            .await
+            .commit(&self.pool)
+            .await
+            .unwrap()
     }
 
     async fn flow(&self, index: usize, payload: &[u8]) -> Arc<UdpEndpoint> {
         let target = self.target(index);
-        let lease = self.reserve(self.client(), target, payload);
-        let attachment = self
-            .prepare(self.client(), target, None, false)
-            .await
-            .commit(&self.pool)
-            .await
-            .unwrap();
+        let lease = self.reserve(honk_datapath::ScopeId::HOST, self.client(), target, payload);
+        let attachment = self.attach_host(target).await;
         let (endpoint, mut driver) = self
             .install(lease, attachment, self.client(), target, target)
             .await;
@@ -276,17 +254,46 @@ async fn quic_source_send_outcomes_preserve_siblings() {
         let sibling = f.flow(0, b"sibling").await;
         let packet = f.packet().await;
         let target = f.target(1);
-        let attachment = f
-            .prepare(f.client(), target, None, false)
-            .await
-            .commit(&f.pool)
-            .await
-            .unwrap();
+        let attachment = f.attach_host(target).await;
         let owner = attachment.owner();
         owner.set_send_timeout_for_test(SHORT_WAIT);
         let timeouts = honk_outbound::quic::quic_stats_snapshot().send_timeouts;
         let gate = owner.hold_send_gate_for_test().await;
-        let lease = f.reserve(f.client(), target, b"must-not-send");
+        let credits = f.pool.global_payload_bytes.available_permits();
+        for payload in [b"batch head".as_slice(), b"batch tail"] {
+            assert!(matches!(
+                f.pool
+                    .fast_path_enqueue(ScopeId::HOST, f.client(), f.target(0), payload, &f.stats),
+                Some(EndpointReservation::Enqueued)
+            ));
+        }
+        let returned = tokio::time::timeout(
+            TEST_TIMEOUT,
+            f.pool.global_payload_bytes.acquire_many(credits as u32),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(returned);
+        assert_eq!(
+            sibling.upload.load(Ordering::Acquire),
+            b"sibling".len() as u64
+        );
+        assert_eq!(
+            honk_outbound::quic::quic_stats_snapshot().send_timeouts,
+            timeouts
+        );
+        assert!(
+            !owner.uplink_stall.is_armed(),
+            "QUIC gate wait armed the native stall"
+        );
+        owner.uplink_stall.backdate_for_test();
+        let lease = f.reserve(
+            honk_datapath::ScopeId::HOST,
+            f.client(),
+            target,
+            b"must-not-send",
+        );
         let (queued, mut driver) = f
             .install(lease, attachment, f.client(), target, target)
             .await;
@@ -304,6 +311,7 @@ async fn quic_source_send_outcomes_preserve_siblings() {
         );
         assert!(
             f.alive
+                .store()
                 .is_alive_for(f.peer.node.id, ProbeDomain::DataUdp, f.family)
         );
         assert_eq!(
@@ -311,8 +319,13 @@ async fn quic_source_send_outcomes_preserve_siblings() {
             timeouts
         );
         assert!(matches!(
-            f.pool
-                .fast_path_enqueue(f.client(), f.target(0), b"after-timeout", &f.stats),
+            f.pool.fast_path_enqueue(
+                honk_datapath::ScopeId::HOST,
+                f.client(),
+                f.target(0),
+                b"after-timeout",
+                &f.stats
+            ),
             Some(EndpointReservation::Enqueued)
         ));
         let next = f.packet().await;
@@ -330,14 +343,14 @@ async fn quic_source_send_outcomes_preserve_siblings() {
             (b"still-alive".to_vec(), f.target(0))
         );
         let cancelled_target = f.target(3);
-        let attachment = f
-            .prepare(f.client(), cancelled_target, None, false)
-            .await
-            .commit(&f.pool)
-            .await
-            .unwrap();
+        let attachment = f.attach_host(cancelled_target).await;
         let gate = owner.hold_send_gate_for_test().await;
-        let lease = f.reserve(f.client(), cancelled_target, b"cancelled-in-queue");
+        let lease = f.reserve(
+            honk_datapath::ScopeId::HOST,
+            f.client(),
+            cancelled_target,
+            b"cancelled-in-queue",
+        );
         let (cancelled, mut driver) = f
             .install(
                 lease,
@@ -347,7 +360,8 @@ async fn quic_source_send_outcomes_preserve_siblings() {
                 cancelled_target,
             )
             .await;
-        f.pool.remove(f.client(), cancelled_target);
+        f.pool
+            .remove(honk_datapath::ScopeId::HOST, f.client(), cancelled_target);
         drop(gate);
         assert_eq!(
             driver.wait_first_ack().await.unwrap_err().kind(),
@@ -387,9 +401,24 @@ async fn tuic_source_accepts_first_and_later_empty_payloads() {
         assert_eq!(received(&f.targets[0]).await, (Vec::new(), first.mapping));
         f.targets[0].send_to(b"", first.mapping).await.unwrap();
         assert_eq!(received(&f.client).await, (Vec::new(), f.target(0)));
+        assert!(
+            !endpoint.record_send_start(),
+            "empty send must consume the first timestamp"
+        );
+        assert!(
+            endpoint.score_reporter.as_ref().unwrap().confirmed_reply(),
+            "empty TUIC exchange was not confirmed"
+        );
+        assert_eq!(endpoint.upload.load(Ordering::Relaxed), 0);
+        assert_eq!(endpoint.download.load(Ordering::Relaxed), 0);
         assert!(matches!(
-            f.pool
-                .fast_path_enqueue(f.client(), f.target(0), b"", &f.stats),
+            f.pool.fast_path_enqueue(
+                honk_datapath::ScopeId::HOST,
+                f.client(),
+                f.target(0),
+                b"",
+                &f.stats
+            ),
             Some(EndpointReservation::Enqueued)
         ));
         let second = f.packet().await;
@@ -418,22 +447,22 @@ async fn quic_source_stream_io_timeout_and_retirement_settle_once() {
         let peer = QuicUdpPeer::start_with_stream_hold(mode, bind, Some(Arc::clone(&hold)))
             .await
             .unwrap();
-        let mut f = Fixture::with_peer(mode, bind, peer).await;
+        let mut f = Fixture::with_peer(bind, peer, &[ScopeId::HOST]).await;
         hold.release.notify_one();
         let sibling = f.flow(0, b"sibling").await;
         hold.entered.notified().await;
         let first = f.packet().await;
         let target = f.target(1);
-        let attachment = f
-            .prepare(f.client(), target, None, false)
-            .await
-            .commit(&f.pool)
-            .await
-            .unwrap();
+        let attachment = f.attach_host(target).await;
         let owner = attachment.owner();
         owner.set_send_timeout_for_test(SHORT_WAIT);
         let before = honk_outbound::quic::quic_stats_snapshot().send_timeouts;
-        let lease = f.reserve(f.client(), target, &[0x5a; TEST_PACKET_SIZE]);
+        let lease = f.reserve(
+            honk_datapath::ScopeId::HOST,
+            f.client(),
+            target,
+            &[0x5a; TEST_PACKET_SIZE],
+        );
         let (endpoint, mut driver) = f
             .install(lease, attachment, f.client(), target, target)
             .await;
@@ -443,7 +472,8 @@ async fn quic_source_stream_io_timeout_and_retirement_settle_once() {
         // The peer has read the command, while its 64-byte QUIC stream window
         // prevents the complete UDP frame from being accepted by write_all.
         if retire {
-            f.pool.remove(f.client(), target);
+            f.pool
+                .remove(honk_datapath::ScopeId::HOST, f.client(), target);
             hold.release.notify_one();
             assert_eq!(
                 driver.wait_first_ack().await.unwrap_err().kind(),
@@ -495,6 +525,31 @@ async fn quic_source_stream_io_timeout_and_retirement_settle_once() {
 }
 
 #[tokio::test]
+async fn hy2_source_peer_rejects_wrong_credential() {
+    let mut peer = QuicUdpPeer::start(QuicUdpMode::Hysteria2, "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let honk_config::node::OutboundConfig::Hysteria2(config) = &mut peer.node.outbound else {
+        unreachable!()
+    };
+    config.auth = Some("source-test-password-extra".into());
+    let result = honk_outbound::proxy::ProxyRegistry::default_resolver()
+        .unwrap()
+        .dial_udp_transport(
+            &peer.node,
+            "127.0.0.1:53".parse().unwrap(),
+            None,
+            TEST_TIMEOUT,
+        )
+        .await;
+    assert!(result.is_err(), "peer accepted the wrong Hy2 credential");
+    assert_eq!(
+        peer.close().await.unwrap_err().to_string(),
+        "Hy2 auth credential"
+    );
+}
+
+#[tokio::test]
 async fn hy2_source_sends_empty_request_but_rejects_empty_reply() {
     let mut f = Fixture::new(QuicUdpMode::Hysteria2, false).await;
     let endpoint = f.flow(0, b"").await;
@@ -509,24 +564,22 @@ async fn hy2_source_sends_empty_request_but_rejects_empty_reply() {
     f.shutdown().await;
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
 async fn native_quic_source_records_current_view_and_reused_peer() {
-    use crate::control::tests::support::NativeFlowApi;
-    let api = NativeFlowApi::new().await;
+    let store = crate::observe::test_support::observation(&honk_config::Config::default())
+        .flows
+        .clone();
+    store.set_recording(true);
     for mode in MODES {
         let mut f = Fixture::new(mode, false).await;
         let network = crate::observe::vocab::Network::Udp;
         let flows = std::array::from_fn::<_, 3, _>(|index| {
-            Arc::new(
-                api.flows
-                    .begin(network, f.client(), f.target(index))
-                    .unwrap(),
-            )
+            Arc::new(store.begin(network, f.client(), f.target(index)).unwrap())
         });
         let mut pending = Vec::new();
         for (index, flow) in flows.iter().enumerate().take(2) {
-            let operation = std::pin::pin!(f.prepare(f.client(), f.target(index), None, false));
+            let operation =
+                std::pin::pin!(f.prepare(ScopeId::HOST, f.client(), f.target(index), None, false));
             let observer = flow.observer(5, None, "dial_target").unwrap();
             pending.push(observer.scope(operation).await);
         }
@@ -537,9 +590,21 @@ async fn native_quic_source_records_current_view_and_reused_peer() {
             let observer = flow.observer(7, Some(attempt), "dial_target").unwrap();
             let prepared = match pending.next() {
                 Some(prepared) => prepared,
-                None => f.prepare(f.client(), target, None, false).await,
+                None => {
+                    f.prepare(
+                        honk_datapath::ScopeId::HOST,
+                        f.client(),
+                        target,
+                        None,
+                        false,
+                    )
+                    .await
+                }
             };
-            let lease = f.reserve(f.client(), target, b"observed");
+            let payload: &[u8] = if index == 1 { b"" } else { b"observed" };
+            let lease = f.reserve(honk_datapath::ScopeId::HOST, f.client(), target, payload);
+            let terminal = lease.set_native_flow(Some(Arc::clone(flow))).unwrap();
+            let mut initializer = terminal.initializer();
             let mut driver = {
                 let operation = std::pin::pin!(async {
                     let attachment = prepared.commit(&f.pool).await.unwrap();
@@ -549,12 +614,23 @@ async fn native_quic_source_records_current_view_and_reused_peer() {
                 });
                 observer.scope(operation).await
             };
+            initializer.complete();
             driver.wait_first_ack().await.unwrap();
             let packet = f.packet().await;
+            assert_eq!(packet.payload, payload);
             let identity = (packet.connection, packet.session, packet.mapping);
             assert_eq!(*association.get_or_insert(identity), identity);
-            let detail = api.detail(flow.id()).await;
+            let detail = store.test_detail(flow.id());
             let steps = detail["trace"]["steps"].as_array().unwrap();
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|s| s["data"]["reason"] == "application_send_accepted")
+                    .count(),
+                1,
+                "missing application acceptance for {} bytes",
+                payload.len()
+            );
             let requests: Vec<_> = steps
                 .iter()
                 .filter(|step| step["data"]["milestone"] == "target_request_sent")
@@ -583,7 +659,8 @@ async fn native_quic_source_records_current_view_and_reused_peer() {
         }
         f.shutdown().await;
     }
-    api.shutdown().await;
 }
 
 mod association;
+mod dequeue;
+mod scopes;

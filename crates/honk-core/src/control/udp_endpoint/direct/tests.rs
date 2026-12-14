@@ -1,0 +1,1086 @@
+use super::*;
+use crate::control::netstack::{
+    CAPTURE_MEMORY, DatagramSender, PacketDriver, PacketOwner, capture_tun_realm,
+};
+use crate::xdp::worker::epoll::WorkerEpoll;
+use honk_datapath::buffer::TxClass;
+use honk_netstack::{TxCaps, TxCsum, wire};
+use tokio::net::UdpSocket;
+
+pub(in crate::control) mod meter;
+
+#[test]
+fn a_tight_queue_funds_fewer_complete_receive_buffers() {
+    for (kib, expected) in [(600, Some(8)), (400, Some(4)), (100, Some(1)), (64, None)] {
+        let budget = MemoryBudget::new(kib << 10);
+        let grant = Buffers::reserve(&budget, None, 32).map(BatchGrant::allocate);
+        assert_eq!(grant.as_ref().map(|(buffers, _)| buffers.len()), expected);
+        if let Some((buffers, _)) = &grant {
+            assert!(budget.used() > buffers.len() * budget::RECEIVE_BYTES);
+        }
+        drop(grant);
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[tokio::test]
+async fn four_tun_queues_fund_two_reply_batches_on_one_busy_flow() {
+    let client = "192.0.2.1:41832".parse().unwrap();
+    let (device, sender) = Device::new(4, client, "198.51.100.4:53".parse().unwrap(), false);
+    let budget = device.scopes[device.index].budget();
+    for n in 0..(2 * crate::tun::pump::BATCH) {
+        assert!(
+            matches!(
+                futures::poll!(std::pin::pin!(sender.send_to(&[1], client))),
+                std::task::Poll::Ready(Ok(1))
+            ),
+            "bulk credit ran out at reply {n}"
+        );
+    }
+    assert!(futures::poll!(std::pin::pin!(sender.send_to(&[1], client))).is_pending());
+    drop(sender);
+    device.stop().await;
+    assert_eq!(budget.used(), 0);
+}
+
+fn host_unavailable(errno: Option<i32>) -> bool {
+    matches!(
+        errno,
+        Some(libc::EPERM | libc::EACCES | libc::ENOSYS | libc::EOPNOTSUPP)
+    )
+}
+
+pub(super) fn native_available(scope: &PacketScope) -> bool {
+    let q = scope.direct_udp_queue().unwrap();
+    if q.backend == BackendKind::IoUring {
+        return true;
+    }
+    assert!(
+        host_unavailable(q.probe_errno),
+        "native ring missing without an unavailable-host errno: {:?}",
+        q.probe_errno
+    );
+    eprintln!(
+        "SKIPPED_HOST_UNAVAILABLE: {}",
+        io::Error::from_raw_os_error(q.probe_errno.unwrap())
+    );
+    false
+}
+
+#[test]
+fn ring_setup_invalid_or_out_of_memory_must_fail() {
+    for errno in [libc::EINVAL, libc::ENOMEM] {
+        assert!(
+            !host_unavailable(Some(errno)),
+            "unexpected skip for errno {errno}"
+        );
+    }
+    assert!(!host_unavailable(None));
+}
+
+#[test]
+fn provided_buffers_step_down_only_as_far_as_the_budget_requires() {
+    let watch_budget = MemoryBudget::new(8192);
+    let epoll = WorkerEpoll::new(&watch_budget, 0).unwrap();
+    let mut limit = CAPTURE_MEMORY;
+    for expected in [64, 32, 16, 8] {
+        let budget = MemoryBudget::new(limit);
+        let owner = match ring::Owner::open(&budget, None, &epoll.fd, 0, 64) {
+            Ok(owner) => owner,
+            Err(e) if expected == 64 && host_unavailable(e.raw_os_error()) => {
+                assert_eq!(budget.used(), 0);
+                eprintln!("SKIPPED_HOST_UNAVAILABLE: {e}");
+                return;
+            }
+            Err(e) => panic!("{expected}-buffer ring: {e}"),
+        };
+        assert_eq!(owner.buffer_count(), expected);
+        // One byte below the actual successful grant excludes just this rung.
+        limit = budget.used() - 1;
+        drop(owner);
+        assert_eq!(budget.used(), 0);
+    }
+    let budget = MemoryBudget::new(limit);
+    assert!(
+        matches!(ring::Owner::open(&budget,None,&epoll.fd,0,64),Err(e) if e.kind()==io::ErrorKind::OutOfMemory)
+    );
+    assert_eq!(budget.used(), 0);
+    drop(epoll);
+    assert_eq!(watch_budget.used(), 0);
+    println!("HOST_URING_PBUF_LADDER_EXECUTED 64/32/16/8, all grants refunded");
+}
+
+#[derive(Debug)]
+struct Reply(DatagramSender, SocketAddr);
+
+impl UdpReplySocketFactory for Reply {
+    fn uses_fd(&self) -> bool {
+        false
+    }
+
+    fn create(
+        &self,
+        scope: ScopeId,
+        source: SocketAddr,
+        work: Option<&SourceWork>,
+    ) -> io::Result<ReplySocketFd> {
+        assert_eq!(source, self.1, "unregistered peer reached the reply sink");
+        assert_eq!(scope, self.0.scope());
+        Ok(ReplySocketFd::Packet(match work {
+            Some(work) => work.owner().datagram_sender_for(source, work.clone())?,
+            None => self.0.clone(),
+        }))
+    }
+}
+
+pub(super) struct Device {
+    epoll: Option<WorkerEpoll>,
+    index: usize,
+    pub(super) drivers: Vec<PacketDriver>,
+    pub(super) scopes: Vec<PacketScope>,
+    owners: Vec<PacketOwner>,
+}
+
+impl Device {
+    pub(super) fn new(
+        queues: usize,
+        client: SocketAddr,
+        dst: SocketAddr,
+        uso: bool,
+    ) -> (Self, DatagramSender) {
+        if queues == 0 {
+            let path = crate::xdp::ReturnPath {
+                realm: 1,
+                device: 0,
+                mac: [2, 0, 0, 0, 0, 1],
+                vlan_tci: [0; 2],
+                vlan_proto: [0; 2],
+                vlan_count: 0,
+            };
+            let (scope, owner, mut driver, sender) =
+                PacketScope::udp_reply_fixture(client, dst, path, honk_netstack::TxCaps::NONE);
+            let epoll = WorkerEpoll::new(&scope.budget(), 0).unwrap();
+            driver.enable_generated_udp();
+            driver.bind_worker_epoll(epoll.fd.clone(), 0).unwrap();
+            (
+                Self {
+                    epoll: Some(epoll),
+                    index: 0,
+                    drivers: vec![driver],
+                    scopes: vec![scope],
+                    owners: vec![owner],
+                },
+                sender,
+            )
+        } else {
+            let budget = MemoryBudget::new(CAPTURE_MEMORY);
+            let (realm, owners) = capture_tun_realm(
+                1500,
+                queues,
+                TxCaps {
+                    udp_csum4: true,
+                    udp_csum6: true,
+                    uso4: uso,
+                    uso6: uso,
+                    ..TxCaps::NONE
+                },
+                &budget,
+            )
+            .unwrap();
+            let index = realm.worker_for_udp(client);
+            let scopes = realm.owners().to_vec();
+            let mut drivers: Vec<_> = owners.iter().map(PacketOwner::hand_off).collect();
+            PacketDriver::prepare_tun_direct(&mut drivers, &budget)
+                .unwrap()
+                .unwrap();
+            let sender = scopes[index]
+                .datagram_sender_for(dst, scopes[index].hold_udp_source(client).unwrap())
+                .unwrap();
+            (
+                Self {
+                    epoll: None,
+                    index,
+                    drivers,
+                    scopes,
+                    owners,
+                },
+                sender,
+            )
+        }
+    }
+
+    fn tick(&mut self) {
+        self.tick_at(Instant::now());
+    }
+
+    fn tick_at(&mut self, now: Instant) {
+        let driver = &mut self.drivers[self.index];
+        let mut cx = Context::from_waker(Waker::noop());
+        if let Some(poll) = &self.epoll {
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+            let n = poll.poll_nonblocking(&mut events).unwrap();
+            for e in &events[..n] {
+                driver.direct_socket_ready(e.u64, e.events);
+            }
+            driver.poll_local_io_sync(&mut cx, now).unwrap();
+        } else {
+            driver.service_tun_direct(&mut cx, now).unwrap();
+        }
+    }
+
+    fn readable_ring_turn(&mut self, tag: u64) {
+        let epoll = self.epoll.as_ref().unwrap();
+        let driver = &mut self.drivers[self.index];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
+        loop {
+            let now = Instant::now();
+            assert!(now < deadline, "missing ring EPOLLIN");
+            let count = epoll.wait(Some(deadline), now, &mut events).unwrap();
+            if let Some(event) = events[..count]
+                .iter()
+                .find(|e| e.u64 == tag | ring::TOKEN && e.events & libc::EPOLLIN as u32 != 0)
+            {
+                driver.direct_socket_ready(event.u64, event.events);
+                break;
+            }
+        }
+        driver
+            .poll_local_io_sync(&mut Context::from_waker(Waker::noop()), Instant::now())
+            .unwrap();
+    }
+
+    async fn until(&mut self, mut ready: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                self.tick();
+                if ready() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("bound device turn must make progress");
+    }
+
+    pub(super) async fn stop(self) {
+        for scope in &self.scopes {
+            scope.shutdown(true);
+        }
+        for mut driver in self.drivers {
+            driver.service_closing(&mut Context::from_waker(Waker::noop()), Instant::now());
+        }
+        for owner in self.owners {
+            owner.run().await;
+        }
+    }
+}
+
+mod native;
+pub(in crate::control) mod turns;
+
+async fn direct_candidate(dst: SocketAddr) -> (DirectUdpCandidate, uuid::Uuid) {
+    let mut config = honk_config::Config::default();
+    config.ensure_builtin_nodes();
+    let generation =
+        Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap());
+    let direct = honk_outbound::group::OwnedTarget::node(
+        config
+            .nodes
+            .into_iter()
+            .find(|n| n.protocol() == honk_config::types::NodeProtocol::Direct)
+            .unwrap(),
+    );
+    let candidate = honk_outbound::ProxyRegistry::default_resolver()
+        .unwrap()
+        .prepare_direct_udp(generation, &direct, dst, None)
+        .await
+        .unwrap()
+        .unwrap();
+    (candidate, direct.node.id)
+}
+
+async fn direct_endpoint(
+    scope: &PacketScope,
+    pool: &Arc<UdpEndpointPool>,
+    dst: SocketAddr,
+) -> (Arc<Socket>, Arc<UdpEndpoint>) {
+    let (candidate, node) = direct_candidate(dst).await;
+    let socket = scope
+        .direct_udp_queue()
+        .unwrap()
+        .register(candidate, pool, None)
+        .ok()
+        .expect("funded Direct watch");
+    let endpoint = Arc::new(UdpEndpoint::new_direct(
+        socket.clone(),
+        node,
+        honk_outbound::alive::IpVersion::V4,
+        None,
+    ));
+    (socket, endpoint)
+}
+
+#[tokio::test]
+async fn direct_watch_and_buffer_credit_follow_the_live_pool() {
+    let dst = "127.0.0.1:12345".parse().unwrap();
+    let (device, sender) = Device::new(1, "192.0.2.1:41234".parse().unwrap(), dst, false);
+    let scope = &device.scopes[device.index];
+    let root = scope.budget();
+    let pool = Arc::new(
+        UdpEndpointPool::with_packet_reply_factory(2, Arc::new(Reply(sender, dst)), root.clone())
+            .unwrap(),
+    );
+    let cap = pool.live_cap.as_ref().unwrap().clone();
+    let queue = scope.direct_udp_queue().unwrap();
+    let (candidate, _) = direct_candidate(dst).await;
+    let baseline = root.used();
+    let full = cap.reserve(cap.limit()).unwrap();
+    let candidate = queue
+        .register(candidate, &pool, None)
+        .err()
+        .expect("unfunded UDP watch");
+    assert_eq!(root.used(), baseline);
+    assert_eq!(queue.occupied.load(Ordering::Acquire), 0);
+    drop(full);
+    let socket = queue.register(candidate, &pool, None).ok().unwrap();
+    assert_eq!(root.used() - baseline, cap.used());
+    assert!(cap.used() > budget::RECEIVE_BYTES);
+    drop(socket);
+    drop(queue);
+    assert!(pool.shutdown().await.joined);
+    drop(pool);
+    device.stop().await;
+    assert_eq!(cap.used(), 0);
+    assert_eq!(root.used(), 0);
+}
+
+async fn exchange(queues: usize, uso: bool, check: Option<turns::Check>) {
+    run_exchange(queues, uso, check, false, None).await;
+}
+
+pub(in crate::control) async fn run_exchange(
+    queues: usize,
+    uso: bool,
+    check: Option<turns::Check>,
+    same_turn: bool,
+    http: Option<meter::HttpSetup>,
+) {
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let foreign = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dst = peer.local_addr().unwrap();
+    let client = "192.0.2.1:41832".parse().unwrap();
+    let (mut device, sender) = Device::new(queues, client, dst, uso);
+    let scope = device.scopes[device.index].clone();
+    let budget = scope.budget();
+    if same_turn && !native_available(&scope) {
+        drop((scope, sender));
+        device.stop().await;
+        assert_eq!(budget.used(), 0);
+        return;
+    }
+    let pool = Arc::new(
+        UdpEndpointPool::with_packet_reply_factory(2, Arc::new(Reply(sender, dst)), budget.clone())
+            .unwrap(),
+    );
+    let (socket, endpoint) = direct_endpoint(&scope, &pool, dst).await;
+    let stats = Arc::new(StatsManager::new());
+    let enqueue = |data: &[u8]| {
+        pool.reserve_or_enqueue_at(
+            scope.scope(),
+            client,
+            dst,
+            data,
+            None,
+            UdpFlowOwner::packet(),
+            pool.initialization_epoch(),
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            queue_now(),
+            &stats,
+        )
+    };
+    let EndpointReservation::Initializing(mut lease) = enqueue(b"first") else {
+        panic!("no initializer")
+    };
+    assert!(matches!(
+        enqueue(b"follower"),
+        EndpointReservation::Enqueued
+    ));
+    let mut rx = lease.take_queue_receiver().unwrap();
+    let follower = rx.try_recv().unwrap();
+    let reply = Arc::new(pool.create_reply_socket(scope.scope(), dst, None).unwrap());
+    let mut handle = pool.spawn_driver(
+        scope.scope(),
+        client,
+        dst,
+        lease.generation(),
+        lease.decision_token(),
+        endpoint.clone(),
+        rx,
+        reply,
+        Arc::new(honk_outbound::alive::AliveDialerSet::new()),
+        stats.clone(),
+        stats.outbound_tracker("direct", crate::stats::OutboundKind::Node),
+    );
+    device.tick();
+    handle.wait_ready().await.unwrap();
+    assert!(lease.commit_ready(endpoint.clone()));
+    let mut meter = if queues <= 1 && check.is_none() {
+        Some(
+            meter::Meter::start(
+                &pool,
+                &endpoint,
+                scope.scope(),
+                client,
+                dst,
+                lease.generation(),
+                http,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    if let Some(meter) = &meter {
+        meter.check(Some((0, 0)), (0, 0)).await;
+    }
+    let flags = &socket.watch.signal.interest;
+    socket
+        .retry(io::ErrorKind::WouldBlock.into(), WRITE, Instant::now())
+        .unwrap();
+    handle
+        .start_with_followers(lease.take_first().unwrap(), vec![follower])
+        .unwrap();
+    drop(lease);
+    assert!(matches!(enqueue(b""), EndpointReservation::Enqueued));
+    let mut ack = std::pin::pin!(handle.wait_first_ack());
+    assert!(futures::poll!(&mut ack).is_pending());
+    assert_eq!(endpoint.byte_counters().0.load(Ordering::Relaxed), 0);
+    let now = Instant::now();
+    assert_eq!(
+        socket
+            .retry(io::Error::from_raw_os_error(libc::ENOBUFS), WRITE, now)
+            .unwrap(),
+        Some(now + Duration::from_millis(1))
+    );
+    // The real initial writable edge may already have been consumed when the driver announced Ready.
+    flags.fetch_or(WRITE, Ordering::Relaxed);
+    socket.watch.signal.schedule();
+    if queues == 0 {
+        println!("XDP_DIRECT_UDP_EXECUTED {:?}", socket.watch.queue.backend);
+        if socket.watch.queue.backend == BackendKind::IoUring {
+            device.tick();
+            assert!(
+                futures::poll!(&mut ack).is_pending(),
+                "staging SQEs is not a send receipt"
+            );
+            assert_eq!(
+                endpoint.byte_counters().0.load(Ordering::Relaxed),
+                0,
+                "submission is not completion"
+            );
+        }
+    }
+    device
+        .until(|| endpoint.byte_counters().0.load(Ordering::Relaxed) == 13)
+        .await;
+    ack.await.unwrap();
+    let mut buf = [0; 64];
+    let mut addr = None;
+    for expected in [b"first".as_slice(), b"follower", b""] {
+        let (n, source) = peer.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], expected);
+        assert_eq!(*addr.get_or_insert(source), source);
+    }
+    let addr = addr.unwrap();
+    if let Some(check) = check {
+        let (tx, mut removed) = mpsc::channel(1);
+        pool.set_remove_sink(tx);
+        turns::exercise(check, &socket, &endpoint, &peer, addr, |b| {
+            assert!(matches!(enqueue(b), EndpointReservation::Enqueued));
+        })
+        .await;
+        let watch = Arc::downgrade(&socket);
+        drop((socket, endpoint));
+        let removal = removed.recv().await.unwrap();
+        assert!(pool.wait_removal_io(&removal).await);
+        pool.finish_removal(&removal, true);
+        assert!(pool.shutdown().await.joined);
+        drop((pool, scope));
+        device.stop().await;
+        assert!(watch.upgrade().is_none());
+        assert_eq!(budget.used(), 0);
+        return;
+    }
+    if same_turn {
+        device.tick();
+    } else {
+        foreign.send_to(b"wrong", addr).await.unwrap();
+    }
+    peer.send_to(b"real", addr).await.unwrap();
+    if uso {
+        peer.send_to(b"more", addr).await.unwrap();
+        peer.send_to(b"!", addr).await.unwrap();
+    }
+    if queues == 0 {
+        if same_turn {
+            device.readable_ring_turn(socket.watch.queue.tag);
+            assert_eq!(
+                scope.with_udp_replies(usize::MAX, |batch| batch.queued()),
+                1,
+                "ring EPOLLIN did not hand the reply to output in the same turn"
+            );
+        } else {
+            peer.send_to(b"next!", addr).await.unwrap();
+            device
+                .until(|| scope.with_udp_replies(usize::MAX, |batch| batch.queued()) == 2)
+                .await;
+        }
+        assert!(
+            !endpoint.has_reply(),
+            "unpublished XDP reply must not supply first_reply"
+        );
+        assert_eq!(endpoint.byte_counters().1.load(Ordering::Relaxed), 0);
+        let mut retained = None;
+        let mut packet = [0; 1500];
+        scope.with_udp_replies(1, |batch| {
+            assert!(
+                batch
+                    .emit(&mut device.drivers[0], Some(&mut packet), |n, owner| {
+                        retained = Some((n.len, owner));
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+        });
+        let (n, mut owner) = retained.unwrap();
+        let ip = wire::parse_ip(&packet[..n]).unwrap();
+        assert_eq!(&packet[ip.payload.start + 8..n], b"real");
+        if same_turn {
+            // Harvesting the network CQE does not acknowledge an unpublished XDP packet.
+            // Collect only the real output receipt, without another epoll poll or I/O turn.
+            let q = &socket.watch.queue;
+            let index = socket.watch.signal.index;
+            let mut flow = q.table.lock().slots[index].flow.take().unwrap();
+            flow.as_mut()
+                .borrow_mut()
+                .collect_published_reply()
+                .unwrap();
+            q.table.lock().slots[index].flow = Some(flow);
+            assert_eq!(
+                endpoint.byte_counters().1.load(Ordering::Relaxed),
+                b"real".len() as u64
+            );
+            println!(
+                "HOST_URING_SAME_TURN_EXECUTED ring EPOLLIN, one I/O poll, four published reply bytes"
+            );
+            peer.send_to(b"next!", addr).await.unwrap();
+            device
+                .until(|| scope.with_udp_replies(usize::MAX, |batch| batch.queued()) == 1)
+                .await;
+        } else {
+            device.until(|| endpoint.has_reply()).await;
+        }
+        assert_eq!(endpoint.byte_counters().1.load(Ordering::Relaxed), 4);
+        if let Some(meter) = &mut meter {
+            meter.check(Some((13, 4)), (13, 4)).await;
+            meter.reload().await;
+            meter.check(Some((13, 4)), (0, 0)).await;
+        }
+        device.tick_at(Instant::now() + Duration::from_secs(121));
+        assert!(
+            !endpoint.retired(),
+            "publication backpressure is not reply idle"
+        );
+        assert!(device.drivers[0].complete_local(&mut owner));
+        let mut tail = None;
+        scope.with_udp_replies(1, |batch| {
+            assert!(
+                batch
+                    .emit(&mut device.drivers[0], Some(&mut packet), |n, owner| {
+                        tail = Some((n.len, owner));
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+        });
+        let (n, mut owner) = tail.unwrap();
+        let ip = wire::parse_ip(&packet[..n]).unwrap();
+        assert_eq!(&packet[ip.payload.start + 8..n], b"next!");
+        device
+            .until(|| endpoint.byte_counters().1.load(Ordering::Relaxed) == 9)
+            .await;
+        if let Some(meter) = &meter {
+            meter.check(Some((13, 9)), (0, 0)).await;
+        }
+        assert!(device.drivers[0].complete_local(&mut owner));
+    } else {
+        device.until(|| endpoint.has_reply()).await;
+        device.drivers[device.index]
+            .write_tun(Instant::now(), TxClass::Bulk, |hdr, _, tx| {
+                if uso {
+                    assert_eq!(&hdr[28..], b"realmore!");
+                    let gso = tx.gso.expect("three Direct replies share one funded frame");
+                    assert_eq!(
+                        (gso.kind, gso.size, gso.hdr_len),
+                        (honk_netstack::GsoKind::UdpL4, 4, 28)
+                    );
+                } else {
+                    assert_eq!(&hdr[28..], b"real");
+                    assert_eq!(tx.gso, None);
+                }
+                assert_eq!(
+                    tx.csum,
+                    TxCsum::Partial {
+                        start: 20,
+                        offset: 6
+                    }
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(
+        endpoint.byte_counters().1.load(Ordering::Relaxed),
+        if queues == 0 || uso { 9 } else { 4 }
+    );
+    endpoint.expire_for_test();
+    assert_eq!(
+        pool.janitor_cycle(),
+        0,
+        "live receiver still owns its 30s-expired mapping"
+    );
+    assert!(matches!(enqueue(b"again"), EndpointReservation::Enqueued));
+    device
+        .until(|| endpoint.byte_counters().0.load(Ordering::Relaxed) == 18)
+        .await;
+    let (n, same) = peer.recv_from(&mut buf).await.unwrap();
+    assert_eq!((&buf[..n], same), (b"again".as_slice(), addr));
+    if queues != 0 {
+        let prepare = device.drivers[device.index]
+            .write_tun(Instant::now(), TxClass::Control, |_, _, _| {
+                panic!("no TCP input yet")
+            })
+            .unwrap();
+        assert!(matches!(
+            prepare,
+            crate::control::netstack::TunOutput::Progress
+                | crate::control::netstack::TunOutput::Idle
+        ));
+        let mut challenge = [0; 80];
+        let n = wire::tcp::emit_packet(
+            &mut challenge,
+            client.ip(),
+            dst.ip(),
+            &wire::tcp::Header {
+                src_port: client.port(),
+                dst_port: dst.port(),
+                seq: 3,
+                ack: 73,
+                flags: wire::tcp::ACK,
+                window: 512,
+                urgent: 0,
+                options: Default::default(),
+            },
+            [&[], &[]],
+        )
+        .unwrap();
+        assert_eq!(
+            scope.receive(&challenge[..n], Instant::now()),
+            honk_netstack::Rx::Dropped(honk_netstack::DropReason::NoFlow)
+        );
+        for i in 0..40u8 {
+            assert!(matches!(enqueue(&[i]), EndpointReservation::Enqueued));
+        }
+        device.tick();
+        let sent = endpoint.byte_counters().0.load(Ordering::Relaxed) - 18;
+        assert!(
+            (1..=32).contains(&sent),
+            "UDP exceeded its turn or made no progress: {sent}"
+        );
+        let output = device.drivers[device.index]
+            .write_tun(Instant::now(), TxClass::Control, |header, _, _| {
+                let ip = wire::parse_ip(header).unwrap();
+                let (tcp, _) = wire::tcp::parse(&header[ip.payload]).unwrap();
+                assert_ne!(tcp.flags & wire::tcp::RST, 0);
+                assert_eq!(tcp.seq, 73);
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            output,
+            crate::control::netstack::TunOutput::Packet(_)
+        ));
+        device
+            .until(|| endpoint.byte_counters().0.load(Ordering::Relaxed) == 58)
+            .await;
+        for i in 0..40u8 {
+            let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], from), (&[i][..], addr));
+        }
+    }
+    let (tx, mut removed) = mpsc::channel(1);
+    pool.set_remove_sink(tx);
+    assert!(pool.close_exact(scope.scope(), client, dst, 0, 1, None));
+    device.until(|| endpoint.ref_count() == 0).await;
+    drop((socket, endpoint));
+    let removal = removed.recv().await.unwrap();
+    assert!(pool.wait_removal_io(&removal).await);
+    if let Some(meter) = meter {
+        meter
+            .finish(
+                removal.conn_id,
+                if queues == 0 {
+                    (0, 0)
+                } else if uso {
+                    (58, 9)
+                } else {
+                    (58, 4)
+                },
+            )
+            .await;
+    }
+    pool.finish_removal(&removal, true);
+    assert!(pool.shutdown().await.joined);
+    drop((pool, scope));
+    device.stop().await;
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn tun_uso_credit_and_retry_preserve_the_exact_logical_prefix() {
+    use crate::control::netstack::{RuntimeLimits, direct_reply::DirectReplySink};
+    let budget = MemoryBudget::new(8 << 20);
+    let mut cfg = honk_netstack::Config::new([7; 32]);
+    cfg.mode = honk_netstack::Mode::Transparent {
+        exclude: Default::default(),
+    };
+    cfg.mtu = 1500;
+    cfg.max_flows = 4;
+    cfg.memory_limit = 2 << 20;
+    let (scope, owner) = PacketScope::new_with_output(
+        cfg,
+        budget.clone(),
+        RuntimeLimits {
+            max_slots: 4,
+            control_frames: 1,
+            bulk_frames: 1,
+            max_waiters: 2,
+        },
+        Instant::now(),
+        TxCaps {
+            uso4: true,
+            ..TxCaps::NONE
+        },
+        65535,
+    )
+    .unwrap();
+    let mut driver = owner.hand_off();
+    let sender = scope.datagram_sender("198.51.100.2:4040".parse().unwrap());
+    let mut sink = DirectReplySink::new(&sender, "192.0.2.1:4041".parse().unwrap(), 0).unwrap();
+    let mut cx = Context::from_waker(Waker::noop());
+    let parts: &[&[u8]] = &[b"abc", b"DEF", b"x", b"", b"z"];
+    let p = sink.submit(parts, &mut cx);
+    assert_eq!((p.consumed, p.accepted, p.error.is_none()), (3, 3, true));
+    let attempt = driver.write_tun(Instant::now(), TxClass::Bulk, |b, _, t| {
+        assert_eq!(&b[28..t.len], b"abcDEFx");
+        assert_eq!(t.gso.unwrap().size, 3);
+        Err(io::ErrorKind::WouldBlock.into())
+    });
+    assert!(matches!(attempt, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    let p = sink.submit(&parts[3..], &mut cx);
+    assert_eq!((p.consumed, p.accepted, p.error.is_none()), (0, 0, true));
+    for (i, expected) in [b"abcDEFx".as_slice(), b"", b"z"].into_iter().enumerate() {
+        if i != 0 {
+            let p = sink.submit(&parts[2 + i..], &mut cx);
+            assert_eq!((p.consumed, p.accepted, p.error.is_none()), (1, 1, true));
+        }
+        let out = driver
+            .write_tun(Instant::now(), TxClass::Bulk, |b, _, t| {
+                assert_eq!(&b[28..t.len], expected);
+                assert_eq!(t.gso.is_some(), i == 0);
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            out,
+            crate::control::netstack::TunOutput::Packet(_)
+        ));
+    }
+    drop((sink, sender));
+    scope.shutdown(true);
+    driver.service_closing(&mut cx, Instant::now());
+    drop(driver);
+    owner.run().await;
+    drop(scope);
+    assert_eq!(budget.used(), 0);
+}
+
+#[tokio::test]
+async fn tun_direct_uso_coalesces_and_accounts_logical_replies() {
+    for queues in [1, 4] {
+        exchange(queues, true, None).await;
+    }
+}
+
+#[tokio::test]
+async fn io_uring_readable_turn_delivers_reply_without_extra_spin() {
+    run_exchange(0, false, None, true, None).await;
+}
+
+#[test]
+fn io_uring_warmed_direct_exchange_allocates_nothing() {
+    let name =
+        "control::udp_endpoint::direct::tests::io_uring_warmed_direct_exchange_allocates_nothing";
+    if !crate::test_support::run_exact_in_child("HONK_URING_DIRECT_ALLOC_CHILD", name) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(native::allocations());
+    }
+}
+
+#[test]
+fn io_uring_worker_epoll_wakes_on_delayed_reply_while_blocked() {
+    std::thread::spawn(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(blocked_worker_exchange());
+    })
+    .join()
+    .unwrap();
+}
+
+async fn blocked_worker_exchange() {
+    use std::{fs, thread};
+
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let dst = peer.local_addr().unwrap();
+    let clients = [41832, 41833].map(|port| SocketAddr::from(([192, 0, 2, 1], port)));
+    let (mut device, sender) = Device::new(0, clients[0], dst, false);
+    let scope = device.scopes[0].clone();
+    let budget = scope.budget();
+    if !native_available(&scope) {
+        drop((sender, scope));
+        device.stop().await;
+        assert_eq!(budget.used(), 0);
+        return;
+    }
+    let pool = Arc::new(
+        UdpEndpointPool::with_packet_reply_factory(2, Arc::new(Reply(sender, dst)), budget.clone())
+            .unwrap(),
+    );
+    let stats = Arc::new(StatsManager::new());
+    let (tx, mut removed) = mpsc::channel(2);
+    pool.set_remove_sink(tx);
+    let mut saved_peer = None;
+    let mut first_port = None;
+    let mut live = Vec::with_capacity(2);
+    for (i, client) in clients.into_iter().enumerate() {
+        let (socket, endpoint) = direct_endpoint(&scope, &pool, dst).await;
+        let EndpointReservation::Initializing(mut lease) = pool.reserve_or_enqueue_at(
+            scope.scope(),
+            client,
+            dst,
+            &[i as u8],
+            None,
+            UdpFlowOwner::packet(),
+            pool.initialization_epoch(),
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+            queue_now(),
+            &stats,
+        ) else {
+            panic!("distinct flow was not admitted")
+        };
+        live.push((
+            client,
+            lease.decision_token(),
+            lease.generation(),
+            endpoint.clone(),
+        ));
+        let work = saved_peer
+            .take()
+            .map(|hold| scope.hold_udp_source(client).unwrap().with_peer(hold));
+        let reply = Arc::new(
+            pool.create_reply_socket(scope.scope(), dst, work.as_ref())
+                .unwrap(),
+        );
+        let mut handle = pool.spawn_driver(
+            scope.scope(),
+            client,
+            dst,
+            lease.generation(),
+            lease.decision_token(),
+            endpoint.clone(),
+            lease.take_queue_receiver().unwrap(),
+            reply,
+            Arc::new(honk_outbound::alive::AliveDialerSet::new()),
+            stats.clone(),
+            stats.outbound_tracker("direct", crate::stats::OutboundKind::Node),
+        );
+        device.tick();
+        handle.wait_ready().await.unwrap();
+        assert!(lease.commit_ready(endpoint.clone()));
+        handle
+            .start_with_followers(lease.take_first().unwrap(), vec![])
+            .unwrap();
+        drop(lease);
+        device
+            .until(|| endpoint.byte_counters().0.load(Ordering::Relaxed) == 1)
+            .await;
+        handle.wait_first_ack().await.unwrap();
+        let mut request = [0; 1];
+        let (len, addr) = peer.recv_from(&mut request).unwrap();
+        assert_eq!((len, request), (1, [i as u8]));
+        assert_ne!(first_port.replace(addr), Some(addr));
+        let nonce = format!("blocked:{client}:{addr}");
+        if i == 0 {
+            peer.send_to(nonce.as_bytes(), addr).unwrap();
+            device
+                .until(|| scope.with_udp_replies(usize::MAX, |b| b.queued()) == 1)
+                .await;
+        } else {
+            let poll = device.epoll.as_ref().unwrap();
+            let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
+            assert_eq!(
+                poll.poll_nonblocking(&mut events).unwrap(),
+                0,
+                "stale worker event"
+            );
+            let place = device.drivers[0]
+                .direct_udp_for_test()
+                .native
+                .as_ref()
+                .unwrap()
+                .0;
+            let tag = socket.watch.queue.tag | ring::TOKEN;
+            // A foreign source gives the ring a real, discardable CQE without publishing a reply.
+            let foreign = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            for errno in [libc::EAGAIN, libc::EBUSY] {
+                foreign.send_to(b"backoff", addr).unwrap();
+                let now = Instant::now();
+                let n = poll
+                    .wait(Some(now + Duration::from_secs(2)), now, &mut events)
+                    .unwrap();
+                assert!(events[..n].iter().any(|e| e.u64 == tag));
+                place.with(|r| {
+                    r.readable = false;
+                    r.inject_drive_error(now, errno);
+                    r.prepare(now + Duration::from_micros(999));
+                    assert_eq!(
+                        poll.poll_nonblocking(&mut events).unwrap(),
+                        0,
+                        "ring watch stayed readable during RetryAt"
+                    );
+                    r.prepare(now + Duration::from_millis(1));
+                });
+                let n = poll.poll_nonblocking(&mut events).unwrap();
+                assert!(
+                    events[..n].iter().any(|e| e.u64 == tag),
+                    "deadline did not rearm LT"
+                );
+                device.drivers[0].direct_socket_ready(tag, libc::EPOLLIN as u32);
+                device.drivers[0]
+                    .poll_local_io_sync(&mut Context::from_waker(Waker::noop()), Instant::now())
+                    .unwrap();
+            }
+            let fd = poll.fd.as_raw_fd();
+            let task = fs::read_link("/proc/thread-self").unwrap();
+            let task = std::path::Path::new("/proc").join(task);
+            thread::scope(|threads| {
+                let sent = threads.spawn(|| {
+                    let until = std::time::Instant::now() + Duration::from_secs(1);
+                    let fd_arg = format!("{fd:#x}");
+                    loop {
+                        let call = fs::read_to_string(task.join("syscall")).unwrap();
+                        let mut words = call.split_whitespace();
+                        let nr = words.next().and_then(|n| n.parse::<libc::c_long>().ok());
+                        let is_wait = nr == Some(libc::SYS_epoll_pwait);
+                        #[cfg(any(
+                            target_arch = "x86_64",
+                            target_arch = "x86",
+                            target_arch = "arm",
+                            target_arch = "powerpc64",
+                            target_arch = "s390x"
+                        ))]
+                        let is_wait = is_wait || nr == Some(libc::SYS_epoll_wait);
+                        if is_wait
+                            && words.next() == Some(fd_arg.as_str())
+                            && fs::read_to_string(task.join("wchan")).unwrap().trim() == "ep_poll"
+                        {
+                            break;
+                        }
+                        assert!(
+                            std::time::Instant::now() < until,
+                            "worker never blocked on its epoll FD"
+                        );
+                        thread::yield_now();
+                    }
+                    assert_eq!(peer.send_to(nonce.as_bytes(), addr).unwrap(), nonce.len());
+                });
+                device.readable_ring_turn(socket.watch.queue.tag);
+                sent.join().unwrap();
+            });
+        }
+        let mut packet = [0; 1500];
+        let mut published = None;
+        scope.with_udp_replies(usize::MAX, |batch| {
+            assert_eq!(batch.queued(), 1, "missing reply in the waking turn");
+            assert!(
+                batch
+                    .emit(&mut device.drivers[0], Some(&mut packet), |tx, owner| {
+                        published = Some((tx.len, owner));
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+        });
+        let (n, mut owner) = published.unwrap();
+        let ip = wire::parse_ip(&packet[..n]).unwrap();
+        let udp = &packet[ip.payload];
+        assert_eq!(u16::from_be_bytes([udp[2], udp[3]]), client.port());
+        assert_eq!(&udp[8..], nonce.as_bytes());
+        if i == 0 {
+            saved_peer = Some(device.drivers[0].local_peer_hold(client.ip()).unwrap());
+        }
+        assert!(device.drivers[0].complete_local(&mut owner));
+        device
+            .until(|| endpoint.byte_counters().1.load(Ordering::Relaxed) == nonce.len() as u64)
+            .await;
+    }
+    for (client, token, generation, _) in &live {
+        assert!(pool.close_exact(scope.scope(), *client, dst, *token, *generation, None));
+    }
+    device
+        .until(|| live.iter().all(|(_, _, _, ep)| ep.ref_count() == 0))
+        .await;
+    drop(live);
+    for _ in clients {
+        device.until(|| !removed.is_empty()).await;
+        let item = removed.recv().await.unwrap();
+        assert!(pool.wait_removal_io(&item).await);
+        pool.finish_removal(&item, true);
+    }
+    assert!(pool.shutdown().await.joined);
+    drop((pool, scope));
+    device.stop().await;
+    assert_eq!(budget.used(), 0);
+    println!("HOST_URING_WORKER_EPOLL_BLOCKED_WAKE_EXECUTED");
+}
+
+#[tokio::test]
+async fn xdp_direct_only_credits_registered_peer_after_publication() {
+    exchange(0, false, None).await;
+}
+
+#[tokio::test]
+async fn tun_direct_scalar_retains_order_and_scope_on_one_and_four_queues() {
+    for queues in [1, 4] {
+        exchange(queues, false, None).await;
+    }
+}

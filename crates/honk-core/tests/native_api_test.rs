@@ -10,10 +10,6 @@ use std::time::{Duration, Instant, SystemTime};
 use honk_config::Config;
 use honk_core::connection_tracker::ConnectionEntry;
 use honk_core::control::ControlPlane;
-use honk_core::dns::DnsResolver;
-use honk_core::dns::cache::DnsCache;
-use honk_core::dns::forwarder::{DnsForwarder, DnsUpstreamPool};
-use honk_core::dns::routing::DnsRouter;
 use honk_core::ebpf::mock::MockEbpfBackend;
 use honk_core::native_api::{NativeServer, NativeState};
 use honk_core::routing::Router;
@@ -24,33 +20,52 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::timeout;
 
+#[path = "native_api_test/dns_pipeline.rs"]
+mod dns_pipeline;
+
+async fn start_packet_owner(
+    plane: ControlPlane,
+) -> (
+    honk_core::control::packet_endpoint::PacketEndpoints,
+    honk_core::control::packet_endpoint::PacketEndpointOwner,
+) {
+    use honk_core::control::{
+        netstack::{PacketScope, RuntimeLimits},
+        packet_endpoint::PacketEndpoints,
+    };
+    use honk_netstack::{ExcludeSet, MemoryBudget, Mode};
+    let mut stack = honk_netstack::Config::new([1; 32]);
+    stack.mode = Mode::Transparent {
+        exclude: ExcludeSet::default(),
+    };
+    stack.mtu = 1280;
+    stack.max_flows = 8;
+    stack.memory_limit = 2 * 1024 * 1024;
+    let scope = PacketScope::new(
+        stack,
+        MemoryBudget::new(8 * 1024 * 1024),
+        RuntimeLimits {
+            max_slots: 8,
+            control_frames: 8,
+            bulk_frames: 16,
+            max_waiters: 8,
+        },
+        Instant::now(),
+    )
+    .unwrap();
+    PacketEndpoints::new(plane, vec![scope], 1).await.unwrap()
+}
+
 const SECRET: &str = "native-test-only-secret";
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
-struct NoDns;
-
-#[async_trait::async_trait]
-impl DnsUpstreamPool for NoDns {
-    async fn query(&self, _: &str, _: &[u8]) -> anyhow::Result<Vec<u8>> {
-        panic!("observing the native API must not issue DNS queries")
-    }
-}
-
 fn control_plane(config: Config) -> ControlPlane {
-    let forwarder = Arc::new(DnsForwarder::new(
-        Arc::new(NoDns),
-        Arc::new(tokio::sync::Mutex::new(DnsCache::new(16))),
-        Arc::new(DnsRouter::new_from_dns_config(&config.dns).unwrap()),
-    ));
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound).unwrap();
-    let resolver = DnsResolver::new(&config.dns).unwrap();
     ControlPlane::new(
         config,
         Box::new(MockEbpfBackend::new()),
         router,
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        resolver,
-        forwarder,
     )
     .unwrap()
 }
@@ -181,7 +196,7 @@ async fn response_json(response: Response) -> Value {
 #[tokio::test]
 async fn routing_reads_that_cannot_pin_the_router_are_retryable_snapshot_unavailable() {
     let app = TestApp::new(|_| {}).await;
-    let router = app.control.traffic_router();
+    let router = app.control.policy_backend_handle();
     let reload = router.write().await;
     let wait = Duration::from_secs(10);
     let (rules, trace) = tokio::join!(
@@ -392,6 +407,7 @@ async fn disabled_actions_unknown_resources_and_methods_are_distinct_json_errors
     // A known path answers an unsupported method with 405 and its `Allow` list.
     for (method, path) in [
         (Method::POST, "/api/v1/runtime"),
+        (Method::POST, "/api/v1/x-honk/runtime/mode"),
         (Method::PUT, "/api/v1/config"),
         (Method::GET, "/api/v1/connections/live-id"),
     ] {
@@ -409,6 +425,9 @@ async fn disabled_actions_unknown_resources_and_methods_are_distinct_json_errors
         );
         // axum serves HEAD wherever it serves GET, so `Allow` names both.
         let listed: Vec<_> = allow.split(", ").collect();
+        if path == "/api/v1/x-honk/runtime/mode" {
+            assert!(listed.contains(&"PUT"));
+        }
         assert_eq!(
             listed.contains(&"GET"),
             listed.contains(&"HEAD"),
@@ -505,16 +524,13 @@ async fn query_parameters_reject_ambiguity_and_out_of_range_values() {
         "limit=1&limit=2",
         "type=tcp&type=udp",
         "src=192.0.2.1&src=192.0.2.2",
+        "mac=",
         "mac=aa:bb:cc:dd:ee",
         "mac=aa:bb:cc:dd:ee:gg",
         "mac=%2Ba:bb:cc:dd:ee:ff",
-        "mac=%2Da:bb:cc:dd:ee:ff",
-        "mac=%E2%82%AC%E2%82%AC%E2%82%AC%E2%82%AC",
+        "mac=aa:bb:cc:dd-ee:ff",
         "mac=:::aabbccddeeff:::",
-        "mac=a:b:c:d:e:f:0:1:2:3:4:5",
-        "mac=aa-bb:cc.dd:ee-ff",
-        "mac=aa:bb:cc:dd:ee:ff:",
-        "mac=aa:bb:cc:dd:ee:ff&mac=aa:bb:cc:dd:ee:ff",
+        "mac=aabbccddeeff&mac=aabbccddeeff",
         "detail=summary&detail=full",
     ] {
         error_response(
@@ -542,23 +558,26 @@ async fn query_parameters_reject_ambiguity_and_out_of_range_values() {
     app.shutdown().await;
 }
 
-fn entry(id: &str, network: &str, source: &str, observed: Instant) -> ConnectionEntry {
+fn entry(id: &str, network: &'static str, source: &str, observed: Instant) -> ConnectionEntry {
     ConnectionEntry {
-        id: id.into(),
-        source: source.into(),
+        id: id.parse().unwrap(),
+        owner_uid: honk_core::connection_tracker::NO_UID.into(),
+        source: source.parse().unwrap(),
         src_mac: None,
-        destination: "198.51.100.10:443".into(),
+        destination: "198.51.100.10:443".parse().unwrap(),
         proxy: "current-leaf-must-not-be-used".into(),
         routed_outbound: Some("routed-group".into()),
-        native_flow_id: None,
+        has_flow: false,
+        rule_traffic: None,
         rule: "private-legacy-rule".into(),
         rule_payload: "private-legacy-payload".into(),
         chains: vec!["private-legacy-chain".into()],
         upload: Arc::new(AtomicU64::new(0)),
         download: Arc::new(AtomicU64::new(0)),
         start_time: observed,
+        started_at: SystemTime::UNIX_EPOCH + Duration::from_secs(42),
         domain: None,
-        network: network.into(),
+        network,
         process: None,
         process_path: Some("/private/process/path".into()),
     }

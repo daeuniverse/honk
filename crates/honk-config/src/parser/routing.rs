@@ -167,17 +167,41 @@ impl<'p, 'd, 'a> Expression<'p, 'd, 'a> {
     }
 }
 
+pub(super) enum IndexedRoute<'p, 'd, 'a, 'o> {
+    Rule {
+        ordinal: usize,
+        statement: Expression<'p, 'd, 'a>,
+        condition: Expression<'p, 'd, 'a>,
+        target: Expression<'p, 'd, 'a>,
+        outbound: &'o str,
+        must: bool,
+    },
+    Fallback {
+        statement: Expression<'p, 'd, 'a>,
+        target: Expression<'p, 'd, 'a>,
+        outbound: &'o str,
+        must: bool,
+    },
+}
+
+struct ParsedRoutingRule<'p, 'd, 'a> {
+    rule: RoutingRule,
+    complex_source: Option<String>,
+    condition: Expression<'p, 'd, 'a>,
+    target: Expression<'p, 'd, 'a>,
+}
+
 pub(super) fn parse_section(
     section: &[Segment<'_, '_>],
     diagnostics: &mut ParserDiagnostics<'_>,
 ) -> Result<RoutingConfig, super::ParseFailure> {
-    parse_section_indexed(section, diagnostics, |_, _| {})
+    parse_section_indexed(section, diagnostics, |_| {})
 }
 
 pub(super) fn parse_section_indexed(
     section: &[Segment<'_, '_>],
     diagnostics: &mut ParserDiagnostics<'_>,
-    mut location: impl FnMut(Option<usize>, Expression<'_, '_, '_>),
+    mut location: impl FnMut(IndexedRoute<'_, '_, '_, '_>),
 ) -> Result<RoutingConfig, super::ParseFailure> {
     let mut config = RoutingConfig::default();
     let lines = read::statements(section, diagnostics, super::cursor::BodySyntax::Expressions);
@@ -221,19 +245,31 @@ pub(super) fn parse_section_indexed(
                 error.diagnostic.setting = SettingPath::new("routing").field("fallback");
                 error
             })?;
+            location(IndexedRoute::Fallback {
+                statement,
+                target: value,
+                outbound: &outbound,
+                must,
+            });
             // A later merged fallback replaces the whole action, including must/mark.
             config.default_outbound = outbound;
             config.default_must = must;
             config.default_mark = mark;
-            location(None, statement);
         } else {
             match parse_routing_rule(statement, config.rules.len(), ordinal, diagnostics) {
-                Ok(Some((rule, source))) => {
-                    if let Some(source) = source {
-                        config.record_complex_rule_source(rule.name.clone(), source);
+                Ok(Some(parsed)) => {
+                    if let Some(source) = parsed.complex_source {
+                        config.record_complex_rule_source(parsed.rule.name.clone(), source);
                     }
-                    location(Some(config.rules.len()), statement);
-                    config.rules.push(rule);
+                    location(IndexedRoute::Rule {
+                        ordinal: config.rules.len(),
+                        statement,
+                        condition: parsed.condition,
+                        target: parsed.target,
+                        outbound: parsed.rule.outbound.as_str(),
+                        must: parsed.rule.must,
+                    });
+                    config.rules.push(parsed.rule);
                 }
                 Ok(None) => anchor.notice(
                     diagnostics,
@@ -253,12 +289,12 @@ pub(super) fn parse_section_indexed(
     Ok(config)
 }
 
-fn parse_routing_rule(
-    statement: Expression<'_, '_, '_>,
+fn parse_routing_rule<'p, 'd, 'a>(
+    statement: Expression<'p, 'd, 'a>,
     index: usize,
     ordinal: usize,
     diagnostics: &mut ParserDiagnostics<'_>,
-) -> Result<Option<(RoutingRule, Option<String>)>, DetailedConfigError> {
+) -> Result<Option<ParsedRoutingRule<'p, 'd, 'a>>, DetailedConfigError> {
     let Some(arrow) = statement.find("->") else {
         return Ok(None);
     };
@@ -280,12 +316,9 @@ fn parse_routing_rule(
             );
     }
     let (outbound, must, mark) = parse_outbound(right, ordinal)?;
-    let mut condition = RoutingCondition::default();
-    for matcher in left.split("&&").filter(|matcher| !matcher.is_empty()) {
-        parse_route_matcher(&mut condition, matcher, ordinal)?;
-    }
+    let condition = parse_condition(left, ordinal)?;
     let complex =
-        must || mark != 0 || left.find("&&").is_some() || condition.needs_complex_display();
+        must || mark.is_some() || left.find("&&").is_some() || condition.needs_complex_display();
     let rule = RoutingRule {
         name: format!("rule-{index}"),
         condition,
@@ -294,13 +327,29 @@ fn parse_routing_rule(
         must,
         mark,
     };
-    Ok(Some((rule, complex.then(|| statement.display()))))
+    Ok(Some(ParsedRoutingRule {
+        rule,
+        complex_source: complex.then(|| statement.display()),
+        condition: left,
+        target: right,
+    }))
+}
+
+pub(super) fn parse_condition(
+    expression: Expression<'_, '_, '_>,
+    ordinal: usize,
+) -> Result<RoutingCondition, DetailedConfigError> {
+    let mut condition = RoutingCondition::default();
+    for matcher in expression.split("&&").filter(|matcher| !matcher.is_empty()) {
+        parse_route_matcher(&mut condition, matcher, ordinal)?;
+    }
+    Ok(condition)
 }
 
 fn parse_outbound(
     target: Expression<'_, '_, '_>,
     ordinal: usize,
-) -> Result<(String, bool, u32), DetailedConfigError> {
+) -> Result<(String, bool, Option<u32>), DetailedConfigError> {
     let invalid_options = || {
         target.error(
             "invalid-direct-options",
@@ -345,18 +394,17 @@ fn parse_outbound(
                     u32::from_str_radix(digits, radix)
                         .ok()
                         .filter(|_| !digits.starts_with('+'))
-                        .filter(|mark| mark & crate::routing::DATAPATH_RESERVED_MARK_MASK == 0)
                         .ok_or_else(|| {
                             option.error(
                                 "invalid-routing-mark",
-                                "mark must be decimal or 0x hexadecimal without datapath-reserved bits",
+                                "mark must be a decimal or 0x hexadecimal u32",
                                 ordinal,
                             )
                         })?,
                 );
             }
         }
-        return Ok(("direct".into(), must, mark.unwrap_or(0)));
+        return Ok(("direct".into(), must, mark));
     }
     let mut outbound = target.display();
     let must = outbound.ends_with("(must)");
@@ -364,7 +412,7 @@ fn parse_outbound(
         outbound.truncate(outbound.len() - "(must)".len());
         outbound.truncate(outbound.trim_end().len());
     }
-    Ok((outbound, must, 0))
+    Ok((outbound, must, None))
 }
 
 fn parse_route_matcher(
@@ -477,13 +525,17 @@ fn parse_call<'p, 'd, 'a>(
         }
         return Ok(None);
     }
-    Ok(Some(
-        call.sub(call.span.start + 1, position)
-            .split(",")
-            .map(Expression::unquote)
-            .filter(|value| !value.is_empty())
-            .collect(),
-    ))
+    let mut args = Vec::new();
+    for argument in call
+        .sub(call.span.start + 1, position)
+        .split(",")
+        .map(Expression::unquote)
+    {
+        if !argument.is_empty() {
+            args.push(argument);
+        }
+    }
+    Ok(Some(args))
 }
 
 fn parse_domain_args(

@@ -1,11 +1,40 @@
 //! Native file permissions, HTTP projections and configuration work admission.
 
 mod coordinator;
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) use coordinator::ConfigCoordinator;
 mod http;
 mod revisions;
 
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) async fn recovery_validate(
+    store: Arc<super::store::DbStore>,
+    data_dir: PathBuf,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let request = http::decode_validation(request).await?;
+    tokio::task::spawn_blocking(move || {
+        let mut docs=Vec::new();let mut ids=HashMap::new();
+        for (i,s) in request.sources.into_iter().enumerate(){let path=match s.path {Some(p)=>store.resolve(&p)?,None if i==0=>store.entry().to_owned(),None=>store.entry().with_file_name(format!("source-{}.dae",i+1))};if ids.insert(path.clone(),s.id.unwrap_or_else(||format!("source-{}",i+1))).is_some(){return Err(invalid());} docs.push((path,Arc::<str>::from(s.content)));}
+        let mut notices=Vec::new();let loaded=if request.mode=="syntax" {honk_config::parser::parse_dae_sources(&docs,SourceLimits::DEFAULT,&mut notices)} else {Config::from_dae_sources_in_memory(store.entry(),&docs.into_iter().collect(),SourceLimits::DEFAULT,&mut notices).and_then(|loaded| {
+            super::offline::validate_for_coordinator(super::AdmissionProfile::EmbeddedBareTun,loaded,store.entry().parent(),&Config::default(),&data_dir,SourceLimits::DEFAULT,&mut notices,&[],None,&[]).map(|v|honk_config::parser::LoadedConfig{config:v.config,sources:v.sources})
+        })};
+        if let Err(e)=&loaded && !notices.contains(&e.diagnostic) {notices.push(*e.diagnostic.clone());}
+        let sources=loaded.as_ref().map(|v|v.sources.as_slice()).unwrap_or_default();let valid=loaded.is_ok() && !notices.iter().any(|d|d.severity==Severity::Error);
+        Ok(Json(json!({"valid":valid,"diagnostics":notices.iter().map(|d|project_diagnostic(d,sources,&ids,Some("source-1"))).collect::<Vec<_>>(),"generation_id":null,"validated_at":timestamp(SystemTime::now())})).into_response())
+    }).await.map_err(|_|unavailable())?
+}
+
 pub(super) use http::{administrative_projection, create, get, reload, replace, source, validate};
 pub(super) use revisions::{activate, export, import, revisions};
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) fn recovery_rows(store: &super::store::DbStore) -> anyhow::Result<Value> {
+    let (active, rows) = store.revision_rows(true)?;
+    let secrets = ListenerSecrets::empty().with_all(&store.listener_secrets());
+    Ok(
+        json!({"active":active,"max_revisions":MAX_REVISIONS,"revisions":rows.iter().map(|r|revisions::metadata(r,&secrets)).collect::<Vec<_>>()}),
+    )
+}
 
 use axum::body::HttpBody;
 use std::collections::{HashMap, HashSet};
@@ -65,6 +94,7 @@ fn source_path(accepted: &Accepted, index: usize) -> &Path {
 }
 
 pub(crate) struct ConfigService {
+    pub(super) profile: super::AdmissionProfile,
     settings: NativeApiConfig,
     /// Restart-required like every listener secret, so the startup value masks every response.
     clash_secret: String,
@@ -98,12 +128,13 @@ enum Work {
     Manage {
         mutation: super::management::Mutation,
         catalog: Arc<crate::observe::catalog::Catalog>,
-        group_manager: honk_outbound::group::SharedGroupManager,
+
         alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
         response: oneshot::Sender<Result<super::management::Completion, ApiError>>,
     },
     GroupPatch {
         patch: Box<super::groups::GroupPatch>,
+        catalog: Arc<crate::observe::catalog::Catalog>,
         reservation: Reservation,
     },
     Replace {
@@ -134,14 +165,23 @@ enum Work {
     Sighup,
 }
 
+impl Accepted {
+    fn group_source(&self, name: &str) -> Option<usize> {
+        let (groups, _) = self.indexed.0.as_ref();
+        groups.get(name).copied()
+    }
+}
+
 impl ConfigService {
     pub(crate) fn new(
+        profile: super::AdmissionProfile,
         settings: NativeApiConfig,
         clash_secret: String,
         instance_id: String,
         operations: Arc<OperationStore>,
     ) -> Self {
         Self {
+            profile,
             settings,
             clash_secret,
             instance_id,
@@ -161,7 +201,7 @@ impl ConfigService {
 
     /// The principal recorded for writes that carry no reservation.
     pub(crate) fn principal(&self) -> &'static str {
-        if self.settings.credentialed() {
+        if self.profile.credentialed(&self.settings) {
             "control"
         } else {
             "anonymous"
@@ -174,7 +214,7 @@ impl ConfigService {
 
     /// Why no configuration write is admitted now; `None` when writes are.
     pub(crate) fn write_refusal(&self) -> Option<WriteRefusal> {
-        if !self.settings.config_write || !self.settings.credentialed() {
+        if !self.profile.can_write(&self.settings) {
             Some(WriteRefusal::WritesDisabled)
         } else if !self.sources.available()
             || self
@@ -235,7 +275,7 @@ impl ConfigService {
     }
 
     /// The refusal `/nodes` and `/providers` writes get while the main source cannot take them.
-    pub(super) fn manage_admission(&self) -> Result<(), ApiError> {
+    pub(super) fn manage_admission(&self) -> Result<Accepted, ApiError> {
         let accepted = self.sources.accepted.read().clone();
         if let Some(reason) = self.write_refusal() {
             return Err(super::management::unsupported().with_reason(reason));
@@ -249,21 +289,21 @@ impl ConfigService {
         if self.store_blocked() {
             return Err(super::management::unsupported());
         }
-        Ok(())
+        Ok(accepted)
     }
 
     pub(super) async fn manage(
         &self,
         mutation: super::management::Mutation,
         catalog: Arc<crate::observe::catalog::Catalog>,
-        group_manager: honk_outbound::group::SharedGroupManager,
+
         alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
     ) -> Result<super::management::Completion, ApiError> {
         let (response, wait) = oneshot::channel();
         self.enqueue(Work::Manage {
             mutation,
             catalog,
-            group_manager,
+
             alive_set,
             response,
         })?;
@@ -350,7 +390,7 @@ impl ConfigService {
         secrets: &ListenerSecrets,
     ) -> Option<WriteRefusal> {
         let source = &accepted.update.sources[index];
-        if !self.settings.config_write || !self.settings.credentialed() {
+        if !self.profile.can_write(&self.settings) {
             Some(WriteRefusal::WritesDisabled)
         } else if source.contains_api_secret {
             Some(WriteRefusal::ListenerSecretSource)
@@ -413,19 +453,20 @@ impl ConfigService {
                 .as_ref()
                 .is_some_and(|accepted| {
                     accepted
-                        .group_sources
-                        .get(name)
-                        .is_some_and(|index| self.source_writable(accepted, *index))
+                        .group_source(name)
+                        .is_some_and(|index| self.source_writable(accepted, index))
                 })
     }
 
     pub(super) fn enqueue_group_patch(
         &self,
         patch: super::groups::GroupPatch,
+        catalog: Arc<crate::observe::catalog::Catalog>,
         reservation: Reservation,
     ) -> Result<(), ApiError> {
         self.enqueue(Work::GroupPatch {
             patch: Box::new(patch),
+            catalog,
             reservation,
         })
     }
@@ -437,26 +478,7 @@ impl ConfigService {
         })
     }
 
-    /// `response` selects the DNS response list; `None` is that list's fallback.
-    pub(crate) fn dns_rule_source(
-        &self,
-        response: bool,
-        index: Option<usize>,
-    ) -> Option<LocatedRule> {
-        self.located_rule(|sources| {
-            let list = if response {
-                &sources.dns_response
-            } else {
-                &sources.dns_request
-            };
-            match index {
-                Some(index) => list.rules.get(index),
-                None => list.fallback.as_ref(),
-            }
-        })
-    }
-
-    fn located_rule(
+    pub(super) fn located_rule(
         &self,
         pick: impl FnOnce(
             &honk_config::parser::source_edit::RuleSourceIndex,
@@ -464,7 +486,8 @@ impl ConfigService {
     ) -> Option<LocatedRule> {
         let guard = self.sources.accepted.read();
         let accepted = guard.as_ref()?;
-        let location = pick(&accepted.rule_sources)?;
+        let (_, rules) = accepted.indexed.0.as_ref();
+        let location = pick(rules)?;
         let source = &accepted.update.sources[location.source_index];
         let secrets = self.secrets(Some(accepted));
         let mut location = location.clone();
@@ -492,7 +515,7 @@ impl ConfigService {
             "id":accepted.ids[&source.path], "path":path,
             "kind":if index==0 {"main"} else {"include"},
             "content_sha256":accepted.hashes[index], "bytes":source.content.len(),
-            "writable":read_only_reason.is_none(), "loaded_at":timestamp(accepted.accepted_at),
+            "writable":read_only_reason.is_none(), "loaded_at":timestamp(accepted.indexed.1),
             "line_count":source.content.lines().count(), "content":content,
         });
         if let Some(reason) = read_only_reason {
@@ -512,9 +535,17 @@ impl ConfigService {
         let accepted = guard.as_ref()?;
         let secrets = self.secrets(Some(accepted));
         let mut secrets_redacted = false;
-        let sources = (0..accepted.update.sources.len())
-            .map(|index| {
-                let (value, redacted) = self.source_value(accepted, index, &secrets);
+        let snapshots = &accepted.update.sources;
+        let sources = snapshots
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                let (mut value, redacted) = self.source_value(accepted, index, &secrets);
+                value["parent_source_id"] = json!(
+                    source
+                        .parent
+                        .map(|parent| &accepted.ids[&snapshots[parent].path])
+                );
                 secrets_redacted |= redacted;
                 value
             })
@@ -525,10 +556,12 @@ impl ConfigService {
         )
     }
 
-    /// Only validation runs while the engine is not running.
+    /// Validation is also available while publication is stopped.
     fn check_phase(&self, work: &Work) -> Result<(), ApiError> {
         if matches!(work, Work::Validate { .. })
-            || self.engine_phase() == Some(crate::control::EnginePhase::Running)
+            || self
+                .engine_phase()
+                .is_some_and(crate::control::EnginePhase::serves_management)
         {
             return Ok(());
         }
@@ -656,7 +689,7 @@ fn stale() -> ApiError {
     )
 }
 
-pub(super) fn request_header<'a>(
+pub(crate) fn request_header<'a>(
     request: &'a Request,
     name: &str,
 ) -> Result<Option<&'a str>, ApiError> {
@@ -736,7 +769,7 @@ impl IfMatch {
     }
 }
 
-pub(super) fn json_type(request: &Request) -> Result<(), ApiError> {
+pub(crate) fn json_type(request: &Request) -> Result<(), ApiError> {
     if request_header(request, "content-type")?
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
@@ -766,6 +799,53 @@ struct ValidationRequest {
     mode: String,
 }
 
+#[derive(serde::Serialize)]
+struct ConfigDiagnosticSpan {
+    start_line: usize,
+    start_column: usize,
+    end_line: usize,
+    end_column: usize,
+}
+
+fn diagnostic_span(
+    diagnostic: &DetailedDiagnostic,
+    source: Option<&SourceSnapshot>,
+) -> Option<ConfigDiagnosticSpan> {
+    let range = diagnostic.span.as_ref()?;
+    if range.start > range.end {
+        return None;
+    }
+    if let Some(source) = source {
+        source.content.as_bytes().get(range.clone())?;
+    }
+    let (start, end) = match (
+        diagnostic.line.zip(diagnostic.byte_column),
+        diagnostic.span_end,
+    ) {
+        (Some(start), Some(end)) => (start, end),
+        _ => {
+            let bytes = source?.content.as_bytes();
+            let advance = |pos: (usize, usize), slice: &[u8]| {
+                slice.iter().fold(pos, |(line, col), &byte| {
+                    if byte == b'\n' {
+                        (line + 1, 1)
+                    } else {
+                        (line, col + 1)
+                    }
+                })
+            };
+            let start = advance((1, 1), bytes.get(..range.start)?);
+            (start, advance(start, bytes.get(range.clone())?))
+        }
+    };
+    Some(ConfigDiagnosticSpan {
+        start_line: start.0,
+        start_column: start.1,
+        end_line: end.0,
+        end_column: end.1,
+    })
+}
+
 fn project_diagnostic(
     diagnostic: &DetailedDiagnostic,
     sources: &[SourceSnapshot],
@@ -775,11 +855,11 @@ fn project_diagnostic(
     let source = sources
         .iter()
         .find(|source| source.source.same_source(&diagnostic.source));
-    let metadata = diagnostic.source.sources().metadata();
     let mapped = source.and_then(|source| ids.get(&source.path)).or_else(|| {
-        fallback
-            .and_then(|_| metadata.get(diagnostic.source.index())?.path.as_ref())
-            .and_then(|path| ids.get(path))
+        fallback?;
+        let origin = &diagnostic.source;
+        let metadata = origin.sources().metadata();
+        ids.get(metadata.get(origin.index())?.path.as_ref()?)
     });
     let source_id = mapped
         .map(String::as_str)
@@ -792,9 +872,18 @@ fn project_diagnostic(
         })
         .unwrap_or("source-1");
     let exact = mapped.is_some();
+    let span = mapped.and_then(|_| diagnostic_span(diagnostic, source));
+    let line = span
+        .as_ref()
+        .map(|position| position.start_line)
+        .or(diagnostic.line.filter(|_| exact));
+    let column = span
+        .as_ref()
+        .map(|position| position.start_column)
+        .or(diagnostic.byte_column.filter(|_| exact));
     json!({"level":match diagnostic.severity{Severity::Error=>"error",Severity::Warning=>"warning",Severity::Info=>"info"},
-        "source_id":source_id,"line":if exact{diagnostic.line}else{None},"column":if exact{diagnostic.byte_column}else{None},
-        "span":null,"code":diagnostic.code,"message":diagnostic.message})
+        "source_id":source_id,"line":line,"column":column,
+        "span":span,"code":diagnostic.code,"message":diagnostic.message})
 }
 
 /// A new source path as clients spell it: relative normal segments naming a `.dae` file.

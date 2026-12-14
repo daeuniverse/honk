@@ -9,10 +9,11 @@ use honk_config::types::DnsProtocol;
 use tokio::sync::{Notify, Semaphore};
 
 use super::*;
-use crate::dns::forwarder::{
-    DnsUpstreamPool, build_dns_query, extract_min_ttl, parse_dns_question,
-};
-use crate::dns::outcome::Provenance;
+use crate::dns::fixtures::WireFixture;
+use honk_dns::executor::Source;
+use honk_dns::ttl::extract_min_ttl;
+use honk_dns::wire::build_dns_query;
+use honk_dns::wire::parse_dns_question;
 
 mod outcomes;
 
@@ -33,8 +34,8 @@ impl ConcurrentPool {
 }
 
 #[async_trait]
-impl DnsUpstreamPool for ConcurrentPool {
-    async fn query(&self, _upstream_name: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for ConcurrentPool {
+    async fn answer(&self, _upstream_name: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
         if self.entered.fetch_add(1, Ordering::SeqCst) == 1 {
             self.both_entered.notify_one();
         }
@@ -47,8 +48,8 @@ impl DnsUpstreamPool for ConcurrentPool {
 struct EmptyPool;
 
 #[async_trait]
-impl DnsUpstreamPool for EmptyPool {
-    async fn query(&self, _upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for EmptyPool {
+    async fn answer(&self, _upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
         let mut response = raw_query.to_vec();
         response[2] = 0x81;
         response[3] = 0x83;
@@ -81,7 +82,7 @@ pub(super) fn address_response(query: &[u8], qtype: u16, ttl: u32) -> Vec<u8> {
 }
 
 pub(super) fn resolver_with_strategy(
-    pool: Arc<dyn DnsUpstreamPool>,
+    pool: Arc<dyn WireFixture>,
     strategy: honk_config::dns::DnsStrategy,
 ) -> DnsResolver {
     let config = DnsConfig {
@@ -91,19 +92,15 @@ pub(super) fn resolver_with_strategy(
     resolver_with_config(pool, &config)
 }
 
-pub(super) fn resolver_with_config(
-    pool: Arc<dyn DnsUpstreamPool>,
-    config: &DnsConfig,
-) -> DnsResolver {
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            pool,
-            Arc::new(Mutex::new(DnsCache::new(32))),
-            Arc::new(DnsRouter::new_from_dns_config(config).expect("router")),
-        )
-        .with_strategy(config.strategy),
-    );
-    DnsResolver::with_forwarder(config, forwarder).expect("resolver")
+pub(super) fn resolver_with_config(pool: Arc<dyn WireFixture>, config: &DnsConfig) -> DnsResolver {
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(config);
+        dns.strategy = config.strategy;
+        dns.cache.max_size = 32;
+        dns.cache.ttl = 0;
+        crate::dns::fixtures::scripted(dns, pool)
+    };
+    DnsResolver::with_service(crate::dns::DnsService::standalone(forwarder))
 }
 
 #[test]
@@ -233,23 +230,23 @@ async fn resolver_new_wires_configured_stale_reply_ttl() {
 
     let resolver = DnsResolver::new(&config).expect("resolver");
     let query = build_dns_query("example.com", 1);
-    resolver
-        .forwarder()
-        .resolve_outcome(&query)
+    crate::dns::fixtures::run(&resolver.service().resources(), &query)
         .await
         .expect("prime cache");
     tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
 
     let stale = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        resolver.forwarder().resolve_outcome(&query),
+        crate::dns::fixtures::run(&resolver.service().resources(), &query),
     )
     .await
     .expect("stale fallback deadline")
     .expect("stale outcome");
-    assert_eq!(stale.provenance(), Provenance::Stale);
-    assert_eq!(extract_min_ttl(stale.rendered()), 7);
-    assert_eq!(stale.expiry().ttl(), std::time::Duration::from_secs(7));
+    assert_eq!(stale.source, Source::Stale);
+    assert_eq!(extract_min_ttl(&stale.rendered), 7);
+    let deadline = tokio::time::Instant::now();
+    assert!(stale.answer.fresh.expires_at <= deadline + std::time::Duration::from_secs(7));
+    assert!(stale.answer.fresh.expires_at > deadline + std::time::Duration::from_secs(6));
 
     server.abort();
     let _ = server.await;

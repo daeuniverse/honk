@@ -5,14 +5,17 @@ use crate::diagnostic::{SettingPath, SourceRef};
 use crate::error::{DetailedConfigError, ErrorCategory};
 
 impl DnsConfig {
-    fn check_upstream_reference(
+    fn check_route_reference(
         &self,
         target: &str,
+        allow_resolver: bool,
         source: &SourceRef,
         index: Option<usize>,
         setting: impl FnOnce() -> SettingPath,
     ) -> Result<(), DetailedConfigError> {
-        if self.upstream.iter().any(|upstream| upstream.name == target) {
+        if (allow_resolver && self.is_resolver(target))
+            || self.upstream.iter().any(|upstream| upstream.name == target)
+        {
             return Ok(());
         }
         let mut error = DetailedConfigError::new(
@@ -31,11 +34,14 @@ impl DnsConfig {
         source: &SourceRef,
     ) -> Result<(), DetailedConfigError> {
         let routing = &self.routing;
+        if routing.flat.is_some() {
+            return Ok(());
+        }
         match routing.request_source() {
             RequestSource::Current => {
                 for (index, rule) in routing.request.rules.iter().enumerate() {
                     if let DnsRequestAction::Upstream(target) = &rule.action {
-                        self.check_upstream_reference(target, source, Some(index), || {
+                        self.check_route_reference(target, true, source, Some(index), || {
                             SettingPath::new("dns")
                                 .field("routing")
                                 .field("request")
@@ -46,7 +52,7 @@ impl DnsConfig {
                     }
                 }
                 if let DnsRequestAction::Upstream(target) = &routing.request.fallback {
-                    self.check_upstream_reference(target, source, None, || {
+                    self.check_route_reference(target, true, source, None, || {
                         SettingPath::new("dns")
                             .field("routing")
                             .field("request")
@@ -56,7 +62,7 @@ impl DnsConfig {
             }
             RequestSource::Legacy => {
                 for (index, rule) in routing.rules.iter().enumerate() {
-                    self.check_upstream_reference(&rule.upstream, source, Some(index), || {
+                    self.check_route_reference(&rule.upstream, true, source, Some(index), || {
                         SettingPath::new("dns")
                             .field("routing")
                             .field("rules")
@@ -64,7 +70,7 @@ impl DnsConfig {
                             .field("upstream")
                     })?;
                 }
-                self.check_upstream_reference(&routing.fallback, source, None, || {
+                self.check_route_reference(&routing.fallback, true, source, None, || {
                     SettingPath::new("dns").field("routing").field("fallback")
                 })
                 .map_err(|mut error| {
@@ -87,7 +93,7 @@ impl DnsConfig {
         }
         for (index, rule) in routing.response.rules.iter().enumerate() {
             if let DnsResponseAction::Upstream(target) = &rule.action {
-                self.check_upstream_reference(target, source, Some(index), || {
+                self.check_route_reference(target, false, source, Some(index), || {
                     SettingPath::new("dns")
                         .field("routing")
                         .field("response")
@@ -98,7 +104,7 @@ impl DnsConfig {
             }
         }
         if let DnsResponseAction::Upstream(target) = &routing.response.fallback {
-            self.check_upstream_reference(target, source, None, || {
+            self.check_route_reference(target, false, source, None, || {
                 SettingPath::new("dns")
                     .field("routing")
                     .field("response")

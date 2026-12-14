@@ -249,13 +249,19 @@ socks5://user:password@127.0.0.1:1080#local
 vless://00000000-0000-4000-8000-000000000000@example.com:443?security=tls#edge
 ```
 
-Blank lines, comments, and Shadowrocket `REMARKS=` / `STATUS=` metadata lines are ignored and produce no node warning. Every remaining line is parsed by `Node::from_share_link`. Unsupported or malformed lines are skipped with a warning; malformed or unsupported ECH entries (such as invalid Base64/RFC 9849 payloads, conflicting ECH query parameters, or unsupported `ech=` resolver URLs) are skipped individually (`malformed-subscription-entry`) without rejecting healthy siblings in the same subscription. Share links with a non-empty proxy plugin are also skipped because honk does not execute plugins. The body is rejected when it contains no supported node URI, including metadata-only bodies. See the [node reference](./nodes.md) for canonical share-link fields and protocols.
+Blank lines, comments, and Shadowrocket `REMARKS=` / `STATUS=` metadata lines are ignored and produce no node warning. Every remaining line is parsed by `Node::from_share_link`. Unsupported or malformed lines are skipped with a warning. Share links with a non-empty proxy plugin are also skipped because honk does not execute plugins. The body is rejected when it contains no supported node URI, including metadata-only bodies. See the [node reference](./nodes.md) for canonical share-link fields and protocols.
 
 ### Clash YAML and JSON
 
+Hysteria2, TUIC and Juicity accept `disable-mtu-discovery`, `disable_mtu_discovery`, `disable-path-mtu-discovery`, `disable_path_mtu_discovery` and `disablePathMTUDiscovery`.
+Use agreeing booleans; `null` is absent. An active setting is invalid on other protocols, including WireGuard. WireGuard's own `mtu` is independent.
+
+`ech-opts` uses `enable: true`, not `enabled`. Inactive blocks are ignored. An active block requires TLS and accepts a Base64 `config` or discovery without a list.
+A static list takes precedence over `query-server-name`. Discovery with this override, unknown active settings and malformed lists skip only that entry.
+
 A full profile or provider payload must contain a top-level `proxies` sequence. Entries without a supported `type`, server address, valid nonzero port, or required credentials are skipped. Ports may be integers or numeric strings. JSON is decoded natively, including UTF-16 surrogate-pair escapes in display names.
 
-Accepted `type` values are `socks5`, `ss`/`shadowsocks`, `trojan`, `vmess`, `vless`, `hysteria2`/`hysteria`, `tuic`, `juicity`, and `anytls`. Unrelated client metadata is ignored. Unsupported wire transports, proxy plugins, and contradictory security settings are not silently reinterpreted.
+Accepted `type` values are `socks5`, `ss`/`shadowsocks`, `trojan`, `vmess`, `vless`, `hysteria2`/`hysteria`, `tuic`, `juicity`, `anytls`, and `wireguard`. Unrelated client metadata is ignored; unsupported wire transports, proxy plugins, and contradictory security settings are not silently reinterpreted.
 
 #### Common proxy fields
 
@@ -273,26 +279,40 @@ Accepted `type` values are `socks5`, `ss`/`shadowsocks`, `trojan`, `vmess`, `vle
 | `skip-cert-verify`, `skip_cert_verify`, `insecure` | `skip_cert_verify` | Native booleans; supplied aliases must agree. |
 | `fingerprint`, `pin-sha256`, `pin_sha256` | `tls_pin_sha256` | Leaf-certificate SHA-256 pin in hex, with colons and whitespace ignored. It replaces PKI and hostname verification. All TLS protocols import Clash's `fingerprint`; a protocol without TLS skips the entry. Supplied aliases must agree. |
 | `alpn` | `tls_alpn` | Ordered string list (or comma-separated string) for raw-TCP TLS. XHTTP accepts only H2 and normalizes omission to `["h2"]`. QUIC retains the protocol-specific rules below. |
-| `ech-opts` | `ech_enabled`, `ech_config` | Mapping with boolean `enable`, optional static Base64 `config` (omitted or empty enables DNS discovery), and `query-server-name`. Disabled or null blocks are ignored even on non-TLS protocols. Active `enable: true` rejects non-TLS protocols, unknown active subkeys, and discovery-only `query-server-name` (`unsupported-subscription-entry`; static `config` takes precedence over `query-server-name`), and rejects `tls: false` or malformed types/`config` (`malformed-subscription-entry`). |
 | `disable-sni`, `disable_sni` | — | `true` skips the entry; `false` is accepted. |
 
 #### Protocol-specific options
 
 Supported spelling aliases normalize before node identity is derived.
 
+WireGuard uses a dedicated single-peer adapter, including a one-element Mihomo `peers` array. Parent and peer claims must agree after typed conversion; zero/multiple peers, malformed keys/addresses/MTU/reserved bytes and empty allowed-IP lists reject only that entry. `udp: false` maps to `network: tcp`. WARP `reserved` accepts three integer bytes or base64, without dropping the value. Active AmneziaWG options, stream/TLS wrappers and `dialer-proxy` chaining reject instead of producing a plain/direct substitute.
+
+| Meaning | Clash/Mihomo | sing-box legacy outbound | sing-box endpoint |
+| --- | --- | --- | --- |
+| Our private key | `private-key` | `private_key` | `private_key` |
+| Peer endpoint | `server`, `port` on parent or sole peer | `server`, `server_port` on parent or sole peer | sole peer `address`, `port` |
+| Peer public key / PSK | `public-key`, `pre-shared-key` on parent or sole peer | `peer_public_key`, `pre_shared_key`, or sole peer `public_key`, `pre_shared_key` | sole peer `public_key`, `pre_shared_key` |
+| Local addresses | `ip`, `ipv6`, or `local-address`/`local_address`/`address` string/list | `local_address` string/list | `address` string/list |
+| MTU | `mtu` | `mtu` | `mtu` |
+| Keepalive seconds | `persistent-keepalive` on parent or sole peer | `persistent_keepalive_interval` on parent or sole peer | sole peer `persistent_keepalive_interval` |
+| WARP client identifier | `reserved` on parent or sole peer | `reserved` on parent or sole peer | sole peer `reserved` |
+| Allowed IPs | `allowed-ips` on parent or sole peer | `allowed_ips` on parent or sole peer | sole peer `allowed_ips` |
+| UDP permission | `udp`, or agreeing packet `network` | packet `network` | packet `network` |
+
+Key decoding, interface-prefix stripping, allowed-IP canonicalization and MTU bounds are shared with [WireGuard share links and flat nodes](./nodes.md#wireguard). Missing allowed IPs default to both full routes; no tunnel address is synthesized. URI lists delegate to the same canonical parser. Surge-style WireGuard section references are not URI links and remain unsupported.
+
 | Protocol | Imported options |
 | --- | --- |
 | Hysteria2 | `password`/`auth`; `obfs: salamander` with `obfs-password`; upload/download bandwidth; `ports`/`mport`/`port-hopping`/`port_hopping` hopping ranges; `hop-interval`/`mhop`; receive windows; MTU and MTU-discovery settings. |
-| TUIC | UUID/password, congestion control, ALPN, receive windows, MTU, and path MTU discovery. |
-| Juicity | UUID/password, MTU, and path MTU discovery. |
+| TUIC | UUID/password, congestion control, ALPN, receive windows, MTU. |
 | AnyTLS | `idle-session-check-interval`, `idle-session-timeout`, `min-idle-session`. |
 | VMess | `udp-over-tcp` or `udp_over_tcp`: `true` or `{enabled: true, version: 2}` enables UoT v2. The version may be omitted or set to `0` or `2`. Active packet-encoding, packet-address and multiplex wrappers reject the entry. |
-
-Hysteria2, TUIC, and Juicity accept `disable-mtu-discovery`, `disable_mtu_discovery`, `disable-path-mtu-discovery`, `disable_path_mtu_discovery`, and `disablePathMTUDiscovery`. Set the option to `true` to disable path MTU discovery. Clash ignores `null` and requires all other supplied aliases to have matching boolean values. For other protocols, an active value rejects the entry with `unsupported-subscription-entry`. Inactive values such as `false`, `null`, `0`, and `""` are ignored.
 
 Explicit disabled feature blocks are treated as disabled, not as unsupported active features. On VMess, `udp: true` alone keeps the TCP-only default. `udp: false` disables UDP even when UoT v2 is enabled. An explicit UDP restriction is rejected where the node model cannot preserve it.
 
 With VMess UoT enabled, a nonzero `alterId` (`alter_id` or `alter-id`) or an active unknown UoT option skips the entry with `unsupported-subscription-entry`. A noninteger `version`, including `"2"`, yields `malformed-subscription-entry`. With UoT off, Clash keeps TCP-only entries with a legacy `alterId`. The v2rayN JSON importer continues to ignore `aid`.
+
+Enabled VMess UoT objects in sing-box input reject extra keys, even if false. Named and Quantumult X records do not accept active UoT.
 
 TUIC permits an absent or empty password. Hysteria2 and Juicity accept an explicit `h3` ALPN matching their fixed runtime selection.
 
@@ -382,6 +402,11 @@ Canonical VLESS share links use exact `packetEncoding=auto|none|xudp|uot-v2`, `m
 
 ### SIP008 and sing-box JSON or YAML
 
+For Hysteria2, TUIC and Juicity, specify at most one boolean: `disable_path_mtu_discovery` or `disable_mtu_discovery`. Even equal duplicates, strings and `null` reject the entry.
+
+`tls.ech.enabled: true` requires enabled TLS. Supply one `ECH CONFIGS` PEM block in `config` as a string or an array of lines. Omit `config` or leave it blank for discovery.
+Empty blocks, headers, multiple blocks, trailing data, active `config_path`, unknown active options and discovery-only `query_server_name` reject that entry.
+
 SIP008 and sing-box bodies may be JSON or the equivalent YAML. SIP008 `{"servers":[...]}` wrappers and bare server arrays import Shadowsocks `server`, `server_port`, `method`, `password`, and `remarks`. A wrapper `version` must be the integer `1` or `2`. Empty plugin fields are harmless. Active plugins remain unsupported.
 
 sing-box profiles import supported entries from `outbounds`:
@@ -400,11 +425,11 @@ sing-box TLS is off when `tls` or `tls.enabled` is absent, so Trojan, Hysteria2,
 | VLESS without an enabled H2MUX/UoT wrapper or explicit `packet_encoding` selecting another path | Single XUDP with UDP permitted. This is a sing-box import default, not the global meaning of Auto. |
 | Empty or omitted gRPC service name | Retain sing-box's empty service, not honk's `GunService` default. |
 | Hysteria2 `server_ports` without `server_port` | Use the first hopping port as the nominal endpoint. |
-| Hysteria2, TUIC, or Juicity `disable_path_mtu_discovery` / `disable_mtu_discovery` | Optional; when present, supply one boolean key. `true` disables path MTU discovery. Supplying both keys, even with equal values, or a non-boolean value such as `null` skips the entry. |
-| `tls.ech` | Object with boolean `enabled`, optional `config` (single `-----BEGIN ECH CONFIGS-----` PEM string or line array; omitted or empty enables DNS discovery), `config_path`, and `query_server_name`. Inactive blocks (`enabled` absent, `null`, or `false`) are ignored. `tls.enabled: false` with active `ech.enabled: true`, active `config_path`, discovery-only `query_server_name` (static `config` takes precedence), non-`ECH CONFIGS` / multi-block / header-bearing / trailing-garbage PEM, invalid Base64/RFC 9849 payloads, and unknown active ECH subfields skip the entry with `malformed-subscription-entry`. |
 | Per-node uTLS fingerprint hint | Does not override honk's process-wide TLS selection. |
 
 Unsupported chaining, wire features, and authentication requirements are not silently discarded.
+
+WireGuard additionally imports the legacy `type: wireguard` outbound and the newer `endpoints` array. A profile can contain both `outbounds` and `endpoints`; valid entries in both survive invalid neighbors, with diagnostics retaining their original section and one-based position. Endpoints must describe exactly one peer. `system: true`, `system_interface: true`, nonzero `listen_port`, peer wire extensions and detour chaining are unsupported; honk's tunnel is userspace-owned. Worker-count hints do not change the protocol model.
 
 In sing-box input, `network` is packet capability, not a stream type. `transport.type` selects the stream. Unsupported stream names such as `h2` reject the entry rather than becoming raw TCP.
 
@@ -416,13 +441,14 @@ Explicit sing-box native VLESS UDP (`packet_encoding: ""`) maps to native. Enabl
 
 ### Surge, Surfboard, Loon, and Quantumult X
 
+QUIC records accept the five Clash discovery switches case-insensitively. `1/true/yes/on` disables discovery; `0/false/no/off` leaves it enabled.
+Empty, invalid or conflicting values reject the record. Quote positional credentials that resemble assignments. These records do not import ECH.
+
 The importer accepts named comma-separated records from Surge/Surfboard/Loon and `protocol=endpoint,...,tag=name` records from Quantumult X. Full profiles use `[Proxy]` or `[server_local]`. Other sections are ignored. Quoted names/passwords may contain commas, equals signs, escaped quotes, and intentional edge spaces.
 
 Explicit credential and cipher aliases must agree before conversion. In named records, positional credentials are used only when the corresponding named claim is absent. A different positional value does not conflict with a valid explicit claim. Quantumult X has no positional fallback. Empty explicit credentials participate in alias comparison rather than selecting a fallback.
 
 Permitted optional record credentials retain empty strings and quoted whitespace byte for byte: SOCKS username/password, Hysteria2 authentication, and TUIC password. An explicit empty value still overrides a positional fallback. Protocols requiring nonempty credentials continue to reject it.
-
-Records for `hysteria2`, `tuic`, and `juicity` accept the [five Clash MTU discovery aliases](#protocol-specific-options). Names and values are case-insensitive. `1`, `true`, `yes`, and `on` disable discovery. `0`, `false`, `no`, and `off` leave it enabled. honk skips the record if any value is empty or invalid, or if repeated values disagree after conversion.
 
 Record `transport`/`network` stream claims are compared before assignment, including repeated keys. Empty text and `tcp` have the same raw-TCP meaning. Conflicting or unsupported stream claims reject the entry.
 
@@ -436,7 +462,7 @@ Surge `server-cert-fingerprint-sha256` maps to honk's leaf-certificate pin: both
 
 Record aliases `skip-cert-verify`, `allow-insecure`, and `insecure` are compared with the inverse of `tls-verification` before assignment. `tls-verification=false,insecure=true` agrees; `tls-verification=true,insecure=true` rejects the entry. Record text accepts `true/yes/1/on` and `false/no/0/off`, case-insensitively. Empty text and `t/y/f/n` remain invalid. Certificate-pin restrictions still apply.
 
-Effective Quantumult X `tls-cert-sha256` and `tls-pubkey-sha256` pins are rejected. honk's leaf-certificate pin replaces PKI, and honk does not substitute it for an external verification contract that is not confirmed equivalent. With explicit `tls-verification=false`, QX ignores both pins, and the import preserves that disabled verification. Effective QX REALITY ignores customized `tls-alpn` and session-ticket settings, as its [official configuration](https://github.com/crossutility/Quantumult-X/blob/master/sample.conf) specifies. Ordinary TLS does not ignore them. Legacy VMess `aead=false`, active Shadowsocks UoT/SSR, unsupported TLS ALPN, and disabled TLS-session reuse are rejected rather than discarded. Client records do not support ECH; active ECH options continue to reject the record.
+Effective Quantumult X `tls-cert-sha256` and `tls-pubkey-sha256` pins are rejected. honk's leaf-certificate pin replaces PKI, and honk does not substitute it for an external verification contract that is not confirmed equivalent. With explicit `tls-verification=false`, QX ignores both pins, and the import preserves that disabled verification. Effective QX REALITY ignores customized `tls-alpn` and session-ticket settings, as its [official configuration](https://github.com/crossutility/Quantumult-X/blob/master/sample.conf) specifies. Ordinary TLS does not ignore them. Legacy VMess `aead=false`, active Shadowsocks UoT/SSR, unsupported TLS ALPN, and disabled TLS-session reuse are rejected rather than discarded.
 
 ## Offline parsing and probes
 

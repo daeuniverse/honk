@@ -3,25 +3,22 @@ use std::hint::black_box;
 use std::sync::Arc;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
-use futures_util::future::join_all;
+use futures::future::join_all;
 use honk_config::dns::{
     DnsCond, DnsConfig, DnsDomainMatcher, DnsRequestAction, DnsRequestRouting, DnsRequestRule,
-    DnsRouting, DnsStrategy,
+    DnsRouting,
 };
-use honk_core::dns::DnsResolver;
 use honk_core::dns::bench_support::{
     CacheKeyBenchmarkInput, ProjectionBenchmark, RuntimeBenchmark, observability_snapshot_checksum,
     record_observability_event, validate_udp_query_profile,
 };
-use honk_core::dns::cache::DnsCache;
-use honk_core::dns::forwarder::build_dns_query;
-use honk_core::dns::routing::DnsRouter;
+use honk_dns::wire::build_dns_query;
+use honk_dns::{cache::CacheKey, outcome::FlightAnswer};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 use tokio::runtime::Runtime;
 use tokio::sync::Barrier;
 
-#[path = "fixtures.rs"]
-mod fixtures;
+use super::fixtures;
 
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
@@ -37,21 +34,15 @@ pub(super) fn bench_typed_key_build(c: &mut Criterion) {
 
 pub(super) fn bench_warmed_forwarder_hits(c: &mut Criterion) {
     let runtime = Runtime::new().expect("benchmark runtime");
-    let positive_pool = Arc::new(fixtures::LoopbackPool::immediate());
-    let negative_pool = Arc::new(fixtures::LoopbackPool::nxdomain());
-    let positive = fixtures::forwarder(Arc::clone(&positive_pool), true);
-    let negative = fixtures::forwarder(Arc::clone(&negative_pool), true);
+    let positive_pool = Arc::new(fixtures::LoopbackExchange::immediate());
+    let negative_pool = Arc::new(fixtures::LoopbackExchange::nxdomain());
+    let positive = fixtures::fixture(Arc::clone(&positive_pool), true);
+    let negative = fixtures::fixture(Arc::clone(&negative_pool), true);
     let positive_query = build_dns_query("positive.example", 1);
     let negative_query = build_dns_query("negative.example", 1);
     runtime.block_on(async {
-        positive
-            .resolve_outcome(&positive_query)
-            .await
-            .expect("warm positive");
-        negative
-            .resolve_outcome(&negative_query)
-            .await
-            .expect("warm negative");
+        positive.run(&positive_query).await.expect("warm positive");
+        negative.run(&negative_query).await.expect("warm negative");
     });
 
     for (label, forwarder, query) in [
@@ -61,12 +52,7 @@ pub(super) fn bench_warmed_forwarder_hits(c: &mut Criterion) {
         let region = Region::new(GLOBAL);
         runtime.block_on(async {
             for _ in 0..1_000 {
-                black_box(
-                    forwarder
-                        .resolve_outcome(black_box(query))
-                        .await
-                        .expect("warmed hit"),
-                );
+                black_box(forwarder.run(black_box(query)).await.expect("warmed hit"));
             }
         });
         let allocation = region.change();
@@ -82,7 +68,7 @@ pub(super) fn bench_warmed_forwarder_hits(c: &mut Criterion) {
         b.to_async(&runtime).iter(|| async {
             black_box(
                 positive
-                    .resolve_outcome(black_box(&positive_query))
+                    .run(black_box(&positive_query))
                     .await
                     .expect("positive hit"),
             );
@@ -92,7 +78,7 @@ pub(super) fn bench_warmed_forwarder_hits(c: &mut Criterion) {
         b.to_async(&runtime).iter(|| async {
             black_box(
                 negative
-                    .resolve_outcome(black_box(&negative_query))
+                    .run(black_box(&negative_query))
                     .await
                     .expect("negative hit"),
             );
@@ -136,8 +122,10 @@ pub(super) fn bench_policy_evaluation(c: &mut Criterion) {
     let mut group = c.benchmark_group("dns_policy_evaluation");
     for count in [1_usize, 32, 128] {
         let router = router_with_rules(count);
+        let q =
+            honk_dns::query::QueryContext::parse(&build_dns_query("benchmark.example", 1)).unwrap();
         group.bench_with_input(BenchmarkId::from_parameter(count), &count, |b, _| {
-            b.iter(|| black_box(router.select_request("benchmark.example", 1)));
+            b.iter(|| black_box(router.pipeline.request_id(&q, "benchmark.example")));
         });
     }
     group.finish();
@@ -145,41 +133,51 @@ pub(super) fn bench_policy_evaluation(c: &mut Criterion) {
 
 pub(super) fn bench_cache_concurrency(c: &mut Criterion) {
     let runtime = Runtime::new().expect("benchmark runtime");
-    let response = build_dns_query("hot.example", 1);
     let mut group = c.benchmark_group("dns_cache_concurrency");
     for tasks in [1_usize, 16, 64] {
         for scenario in ["same_key", "same_shard", "different_shards", "read_write"] {
-            let cache = Arc::new(DnsCache::new(4_096));
-            let keys = benchmark_keys(&cache, tasks, scenario);
-            for key in &keys {
-                cache.benchmark_put(key.clone(), response.clone(), 300);
+            let mut cfg = DnsConfig::default();
+            cfg.cache.max_size = 4096;
+            let fixture =
+                fixtures::configured(&cfg, Arc::new(fixtures::LoopbackExchange::immediate()));
+            let keys = benchmark_keys(&fixture, tasks, scenario);
+            for (k, a) in &keys {
+                fixture.put(k, a);
             }
             group.throughput(Throughput::Elements((tasks * CACHE_OPS_PER_TASK) as u64));
             group.bench_with_input(
                 BenchmarkId::new(scenario, tasks),
-                &(Arc::clone(&cache), keys, response.clone()),
-                |b, (cache, keys, response)| {
+                &(fixture, keys),
+                |b, (fixture, keys)| {
                     b.to_async(&runtime).iter(|| {
                         let barrier = Arc::new(Barrier::new(tasks));
                         let operations = (0..tasks).map(move |index| {
-                            let cache = Arc::clone(cache);
+                            let fixture = Arc::clone(fixture);
                             let barrier = Arc::clone(&barrier);
-                            let key = keys[index].clone();
-                            let response = response.clone();
+                            let (key, answer) = keys[index].clone();
                             tokio::spawn(async move {
                                 barrier.wait().await;
                                 let mut hits = 0usize;
                                 for _ in 0..CACHE_OPS_PER_TASK {
                                     if scenario == "read_write" && index % 2 == 1 {
-                                        cache.benchmark_put(key.clone(), response.clone(), 300);
+                                        fixture.put(&key, &answer);
                                     } else {
-                                        hits += usize::from(cache.benchmark_get(&key).is_some());
+                                        hits += usize::from(
+                                            fixture
+                                                .cache
+                                                .lookup(&key, tokio::time::Instant::now())
+                                                .is_some(),
+                                        );
                                     }
                                 }
                                 hits
                             })
                         });
-                        async move { black_box(join_all(operations).await) }
+                        async move {
+                            for task in join_all(operations).await {
+                                black_box(task.expect("cache benchmark task"));
+                            }
+                        }
                     });
                 },
             );
@@ -188,11 +186,15 @@ pub(super) fn bench_cache_concurrency(c: &mut Criterion) {
     group.finish();
 }
 
-fn benchmark_keys(cache: &DnsCache, tasks: usize, scenario: &str) -> Vec<String> {
-    let mut by_shard: [Vec<String>; 16] = std::array::from_fn(|_| Vec::new());
+fn benchmark_keys(
+    f: &fixtures::Fixture,
+    tasks: usize,
+    scenario: &str,
+) -> Vec<(CacheKey, FlightAnswer)> {
+    let mut by_shard: [Vec<(CacheKey, FlightAnswer)>; 16] = std::array::from_fn(|_| Vec::new());
     for index in 0..20_000 {
-        let key = format!("{scenario}-{index}");
-        let shard = cache.benchmark_shard_index(&key);
+        let key = f.entry(&format!("{scenario}-{index}.example"));
+        let shard = f.cache.shard_index(&key.0);
         if by_shard[shard].len() < tasks {
             by_shard[shard].push(key);
         }
@@ -213,17 +215,18 @@ fn benchmark_keys(cache: &DnsCache, tasks: usize, scenario: &str) -> Vec<String>
 
 pub(super) fn bench_singleflight(c: &mut Criterion) {
     let runtime = Runtime::new().expect("benchmark runtime");
-    let pool = Arc::new(fixtures::LoopbackPool::immediate());
-    let forwarder = fixtures::forwarder(Arc::clone(&pool), true);
+    let pool = Arc::new(fixtures::LoopbackExchange::immediate());
+    let forwarder = fixtures::fixture(Arc::clone(&pool), true);
     let query = build_dns_query("singleflight.example", 1);
     let mut group = c.benchmark_group("dns_singleflight");
     group.sample_size(10);
     group.throughput(Throughput::Elements(128));
     group.bench_function("128_waiters", |b| {
         b.to_async(&runtime).iter(|| async {
-            forwarder.cache().lock().await.clear();
+            let epoch = forwarder.cache.invalidate(|_| true, |_| {});
+            forwarder.cache.acknowledge(epoch);
             pool.reset_calls();
-            let operations = (0..128).map(|_| forwarder.resolve(&query));
+            let operations = (0..128).map(|_| forwarder.run(&query));
             black_box(join_all(operations).await);
             black_box(pool.calls());
         });
@@ -233,23 +236,19 @@ pub(super) fn bench_singleflight(c: &mut Criterion) {
 
 pub(super) fn bench_parallel_families(c: &mut Criterion) {
     let runtime = Runtime::new().expect("benchmark runtime");
-    let pool = Arc::new(fixtures::LoopbackPool::delayed());
-    let forwarder = fixtures::forwarder(pool, false);
-    let mut config = DnsConfig {
-        strategy: DnsStrategy::Both,
-        ..Default::default()
-    };
-    config.cache.enabled = false;
-    let resolver =
-        DnsResolver::with_forwarder(&config, Arc::clone(&forwarder)).expect("benchmark resolver");
-    let slower_query = build_dns_query("parallel.example", 28);
+    let pool = Arc::new(fixtures::LoopbackExchange::delayed());
+    let forwarder = fixtures::fixture(pool, false);
+    let queries = [
+        build_dns_query("parallel.example", 1),
+        build_dns_query("parallel.example", 28),
+    ];
     let mut group = c.benchmark_group("dns_parallel_families");
     group.sample_size(20);
     group.bench_function("slower_aaaa_branch", |b| {
         b.to_async(&runtime).iter(|| async {
             black_box(
                 forwarder
-                    .resolve(black_box(&slower_query))
+                    .run(black_box(&queries[1]))
                     .await
                     .expect("AAAA resolution"),
             );
@@ -258,9 +257,7 @@ pub(super) fn bench_parallel_families(c: &mut Criterion) {
     group.bench_function("a_and_aaaa", |b| {
         b.to_async(&runtime).iter(|| async {
             black_box(
-                resolver
-                    .resolve(black_box("parallel.example"))
-                    .await
+                tokio::try_join!(forwarder.run(&queries[0]), forwarder.run(&queries[1]))
                     .expect("parallel resolution"),
             );
         });
@@ -302,9 +299,8 @@ pub(super) fn bench_observability(c: &mut Criterion) {
 }
 
 pub(super) fn bench_allocation_harness(c: &mut Criterion) {
-    let response = build_dns_query("allocation.example", 1);
     let region = Region::new(GLOBAL);
-    let measured_cache = populated_cache(&response);
+    let measured_cache = populated_cache();
     let allocated = region.change().bytes_allocated;
     eprintln!("DNS_ALLOC_10K_BYTES={allocated}");
     black_box(measured_cache);
@@ -316,7 +312,7 @@ pub(super) fn bench_allocation_harness(c: &mut Criterion) {
         b.iter_batched(
             || Region::new(GLOBAL),
             |region| {
-                let cache = populated_cache(&response);
+                let cache = populated_cache();
                 let allocated = region.change().bytes_allocated;
                 black_box((cache, allocated));
             },
@@ -326,15 +322,16 @@ pub(super) fn bench_allocation_harness(c: &mut Criterion) {
     group.finish();
 }
 
-fn populated_cache(response: &[u8]) -> DnsCache {
-    let mut cache = DnsCache::new(10_000);
+fn populated_cache() -> Arc<fixtures::Fixture> {
+    let fixture = fixtures::fixture(Arc::new(fixtures::LoopbackExchange::immediate()), true);
     for index in 0..10_000 {
-        cache.put(format!("entry-{index}"), response.to_vec(), 300);
+        let (k, a) = fixture.entry(&format!("entry-{index}.example"));
+        fixture.put(&k, &a);
     }
-    cache
+    fixture
 }
 
-fn router_with_rules(count: usize) -> DnsRouter {
+fn router_with_rules(count: usize) -> Arc<fixtures::Fixture> {
     let rules = (0..count)
         .map(|index| DnsRequestRule {
             conditions: vec![DnsCond::Qname {
@@ -348,12 +345,15 @@ fn router_with_rules(count: usize) -> DnsRouter {
             action: DnsRequestAction::Upstream("default".to_owned()),
         })
         .collect();
-    DnsRouter::new(&DnsRouting {
-        request: DnsRequestRouting {
-            rules,
-            fallback: DnsRequestAction::Reject,
+    let config = DnsConfig {
+        routing: DnsRouting {
+            request: DnsRequestRouting {
+                rules,
+                fallback: DnsRequestAction::Reject,
+            },
+            ..Default::default()
         },
         ..Default::default()
-    })
-    .expect("benchmark router")
+    };
+    fixtures::configured(&config, Arc::new(fixtures::LoopbackExchange::immediate()))
 }

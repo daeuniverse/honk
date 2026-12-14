@@ -1,7 +1,7 @@
 use super::{object, outbound_ids, rule};
 use crate::control::routing_matcher::RoutingPushPlan;
-use crate::ebpf::EbpfBackend;
 use crate::ebpf::real::RealEbpfBackend;
+use crate::ebpf::{EbpfBackend, PolicyBackend};
 use crate::routing::Router;
 use aya::Pod;
 use aya::maps::{Array, HashMap};
@@ -171,6 +171,11 @@ fn isolated(f: impl FnOnce() + Send + 'static) {
     })
     .join()
     .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+fn now_ns() -> u64 {
+    let t = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC).unwrap();
+    t.tv_sec() as u64 * 1_000_000_000 + t.tv_nsec() as u64
 }
 
 /// Per-CPU state (parser scratch, rate budgets): keep consecutive runs on one CPU.

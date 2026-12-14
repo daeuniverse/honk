@@ -1,5 +1,6 @@
 //! Juicity proxy handler (QUIC), implemented against the daeuniverse
 
+use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -11,14 +12,14 @@ use async_trait::async_trait;
 use honk_config::node::Node;
 use tracing::debug;
 
-use crate::quic::{QuicClient, QuicConnState, now_secs, recv_read_exact as read_exact};
+use crate::quic::{QuicClient, QuicConnState, now_secs};
 use crate::transport_quality::TransportQuality;
 
 use super::addr::SocksAddr as JuiceAddr;
 use super::uot::{AddrFraming, MAX_PACKET_SIZE};
 use super::{
-    MultiTargetTransport, PacketOutbound, PacketTransport, PreparedUdpTransport, ProbeableOutbound,
-    ProxyStream, SharedSourceOutbound, TcpOutbound, WarmableOutbound,
+    MultiTargetTransport, PacketOutbound, PacketTransport, ProbeableOutbound, ProxyStream,
+    TcpOutbound, WarmableOutbound,
 };
 
 const JUICITY_VERSION: u8 = 0x00;
@@ -35,48 +36,13 @@ const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// credentials fail the first stream open an RTT later instead.
 const AUTH_GRACE: Duration = Duration::ZERO;
 
-/// Read one inbound UDP frame (`[metadata][len u16][payload]`) into the
-/// caller's buffer. An unprojectable source is consumed whole and returned
-/// as `None`; an oversized deliverable payload is consumed before returning
-/// a buffer-size error.
-async fn read_udp_frame(
-    recv: &mut quinn::RecvStream,
-    payload: &mut [u8],
-    target: SocketAddr,
-    target_domain: Option<&str>,
-) -> io::Result<Option<(SocketAddr, usize)>> {
-    let peer = super::addr::read_reply_source(recv, target_domain, target).await?;
-    let mut len = [0u8; 2];
-    read_exact(recv, &mut len).await?;
-    let payload_len = u16::from_be_bytes(len) as usize;
-    let Some(peer) = peer.filter(|_| payload_len <= payload.len()) else {
-        let mut discard = [0u8; 512];
-        let mut remaining = payload_len;
-        while remaining != 0 {
-            let chunk = remaining.min(discard.len());
-            read_exact(recv, &mut discard[..chunk]).await?;
-            remaining -= chunk;
-        }
-        return if peer.is_some() {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "juicity datagram exceeds buffer",
-            ))
-        } else {
-            Ok(None)
-        };
-    };
-    read_exact(recv, &mut payload[..payload_len]).await?;
-    Ok(Some((peer, payload_len)))
-}
-
 /// Per-QUIC-connection protocol state.
 struct JuicityConnState {
     /// Owns the underlying connection for this protocol state’s lifetime.
-    _conn: quinn::Connection,
+    _conn: crate::quic::QuicConnection,
     /// Kept open for the connection lifetime — dropping it would send FIN on
     /// the authenticate stream (see module docs).
-    _auth_stream: quinn::SendStream,
+    _auth_stream: crate::quic::QuicSendStream,
     /// Number of open TCP streams + UDP bridges on this connection.
     open: Arc<AtomicUsize>,
     /// Last activity (unix seconds) for the idle-connection reaper.
@@ -95,10 +61,13 @@ impl QuicConnState for JuicityConnState {
     fn enable_telemetry(&self) {
         self.path_health.enable_telemetry();
     }
+    fn path_health(&self) -> &Arc<crate::quic::QuicPathHealth> {
+        &self.path_health
+    }
 }
 
 impl JuicityConnState {
-    fn new(conn: quinn::Connection, auth_stream: quinn::SendStream) -> Self {
+    fn new(conn: crate::quic::QuicConnection, auth_stream: crate::quic::QuicSendStream) -> Self {
         let path_health = crate::quic::QuicPathHealth::new(&conn);
         let state = Self {
             _conn: conn.clone(),
@@ -149,7 +118,10 @@ impl JuicityClient {
     async fn connection(
         &self,
         connect_timeout: Duration,
-    ) -> anyhow::Result<(quinn::Connection, Arc<JuicityConnState>)> {
+    ) -> anyhow::Result<(
+        crate::quic::QuicConnection,
+        Arc<crate::quic::TrackedState<JuicityConnState>>,
+    )> {
         let uuid = self.uuid;
         let password = &self.password;
         self.quic
@@ -182,7 +154,7 @@ impl JuicityHandler {
     async fn build_client(
         &self,
         node: &Node,
-        profiles: Option<Arc<crate::quic::AdaptiveFlowProfiles>>,
+        slot: Option<&crate::runtime::QuicRuntime>,
     ) -> anyhow::Result<Arc<JuicityClient>> {
         let juicity = node.juicity().unwrap();
         let uuid_str = juicity
@@ -192,30 +164,21 @@ impl JuicityHandler {
         let uuid = uuid::Uuid::parse_str(uuid_str)
             .with_context(|| format!("Juicity node '{}': invalid uuid", node.name))?;
         let password = juicity.password.as_deref().unwrap_or("").to_string();
-        let server_name = node.tls_server_name().into_owned();
         // Upstream juicity (Go and juicity-rs) defaults to BBR on the client
         // when no congestion_control is configured.
         let config = crate::quic::client_config(
             node,
             &[b"h3"],
             crate::quic::QuicClientOptions {
-                congestion: Some(crate::quic::congestion_factory(Some("bbr"))),
                 keep_alive: Some(KEEP_ALIVE_INTERVAL),
-                disable_mtu_discovery: juicity.quic.disable_mtu_discovery,
                 max_udp_payload_size: juicity.quic.mtu,
-                // Same receive-window rationale as hy2/tuic: quinn's
-                // 1.25 MiB stream default caps downloads around 2 Gbps
-                // on a LAN. Conn window doubles as the per-connection
-                // memory budget (see hy2).
-                stream_receive_window: Some(8 << 20),
-                conn_receive_window: Some(8 << 20),
+                disable_pmtud: juicity.quic.disable_mtu_discovery,
+                ..crate::quic::QuicClientOptions::with_congestion(Some("bbr"))
             },
         )
         .await?;
         Ok(Arc::new(JuicityClient {
-            quic: QuicClient::new(node.host().to_string(), node.port, server_name, config)
-                .with_flow_control_profiles(profiles)
-                .with_max_udp_payload_size(juicity.quic.mtu.unwrap_or(1252)),
+            quic: QuicClient::for_runtime(node.host(), node.port, config, slot),
             uuid: *uuid.as_bytes(),
             password,
         }))
@@ -226,23 +189,21 @@ impl JuicityHandler {
     /// the opener's request milestone; a shared UDP stream's header names only
     /// its first destination, so its flows publish per datagram instead.
     async fn open_stream(
-        conn: &quinn::Connection,
+        conn: &crate::quic::QuicConnection,
         network: u8,
         addr: &JuiceAddr,
         observe: bool,
-    ) -> anyhow::Result<(quinn::SendStream, quinn::RecvStream)> {
-        let (mut send, recv) = conn
-            .open_bi()
-            .await
-            .map_err(|error| super::NodeFailure(error.into()))
-            .context("Juicity: open stream")?;
+    ) -> anyhow::Result<(crate::quic::QuicSendStream, crate::quic::QuicRecvStream)> {
+        let (mut send, recv) = conn.open_bi().await.context("Juicity: open stream")?;
         let mut header = Vec::with_capacity(1 + addr.encoded_len());
         header.push(network);
         addr.encode(&mut header);
         send.write_all(&header)
             .await
-            .context("Juicity: send request header")
-            .map_err(super::quic_carrier_error)?;
+            .context("Juicity: send request header")?;
+        tokio::io::AsyncWriteExt::flush(&mut send)
+            .await
+            .context("Juicity: flush request header")?;
         if observe {
             publish_request_sent();
         }
@@ -252,9 +213,9 @@ impl JuicityHandler {
         &self,
         runtime: &crate::runtime::NodeRuntime,
     ) -> anyhow::Result<Arc<JuicityClient>> {
-        let profiles = runtime.quic_flow_control_profiles()?;
+        let slot = runtime.quic()?;
         runtime
-            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(profiles)))
+            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(slot)))
             .await
     }
 
@@ -281,11 +242,7 @@ impl JuicityHandler {
             "Juicity",
         )
         .await?;
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 
     async fn udp_transport_via_client(
@@ -319,51 +276,23 @@ impl JuicityHandler {
                         state,
                         send: tokio::sync::Mutex::new(send),
                         poison: super::FramePoison::default(),
-                        recv: tokio::sync::Mutex::new(recv),
+                        recv: tokio::sync::Mutex::new(
+                            crate::proxy::packet::frames::SocksFrames::new(recv, 0),
+                        ),
                         _guard: guard,
                         target,
                         target_domain: target_domain.map(Box::from),
+                        reply_ports: Default::default(),
                     }));
                 }
                 Err(error) => {
                     observation.finish(crate::runtime::flow_observation::SessionEvent::OpenFailed);
                     client.quic.invalidate(&conn).await;
-                    last_error = Some(error);
+                    last_error = Some(state.path_health.carrier_fault.classify_error(error));
                 }
             }
         }
         Err(last_error.expect("Juicity UDP stream attempts are non-empty"))
-    }
-
-    /// One UDP stream carrying every destination of a client source.
-    pub async fn prepare_udp_source(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-        speculative: bool,
-    ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
-        if !speculative {
-            let client = self.client_for_runtime(&runtime).await?;
-            let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout, false)
-                .await?;
-            return Ok(PreparedUdpTransport::ready(
-                transport as Arc<dyn MultiTargetTransport>,
-            ));
-        }
-        let profiles = runtime.quic_flow_control_profiles()?;
-        let client = self
-            .build_client(runtime.node.as_ref(), Some(profiles))
-            .await?;
-        super::prepare_detached_quic_transport(runtime, client, |client| async move {
-            let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout, false)
-                .await?;
-            Ok(transport as Arc<dyn MultiTargetTransport>)
-        })
-        .await
     }
 }
 
@@ -429,69 +358,7 @@ impl TcpOutbound for JuicityHandler {
     }
 }
 
-#[async_trait]
-impl SharedSourceOutbound for JuicityHandler {
-    async fn prepare_shared_source(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: std::time::Duration,
-        speculative: bool,
-    ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>> {
-        self.prepare_udp_source(runtime, target, target_domain, connect_timeout, speculative)
-            .await
-    }
-}
-
-#[async_trait]
-impl PacketOutbound for JuicityHandler {
-    async fn dial_udp_transport(
-        &self,
-        node: &Node,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        let client = self.build_client(node, None).await?;
-        Ok(self
-            .udp_transport_via_client(client, target, target_domain, connect_timeout, true)
-            .await?)
-    }
-
-    async fn dial_udp_transport_runtime(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        let client = self.client_for_runtime(&runtime).await?;
-        Ok(self
-            .udp_transport_via_client(client, target, target_domain, connect_timeout, true)
-            .await?)
-    }
-
-    async fn dial_udp_transport_speculative_runtime(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<super::PreparedUdpTransport> {
-        let profiles = runtime.quic_flow_control_profiles()?;
-        let client = self
-            .build_client(runtime.node.as_ref(), Some(profiles))
-            .await?;
-        super::prepare_detached_quic_transport(runtime, client, |client| async move {
-            let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout, true)
-                .await?;
-            Ok(transport as Arc<dyn PacketTransport>)
-        })
-        .await
-    }
-}
+super::packet::quic_udp_outbound!(pub JuicityHandler, JuicityUdpTransport);
 
 #[async_trait]
 impl ProbeableOutbound for JuicityHandler {
@@ -513,13 +380,14 @@ impl ProbeableOutbound for JuicityHandler {
 /// as `[metadata][len u16][payload]` directly on the QUIC stream, in both
 /// directions and for any destination.
 struct JuicityUdpTransport {
-    state: Arc<JuicityConnState>,
-    send: tokio::sync::Mutex<quinn::SendStream>,
+    state: Arc<crate::quic::TrackedState<JuicityConnState>>,
+    send: tokio::sync::Mutex<crate::quic::QuicSendStream>,
     /// Set while a frame is being written, cleared once it is accepted:
     /// `write_chunk` is not cancellation safe, so a write cancelled halfway
     /// leaves it set and no sibling destination may extend the torn frame.
     poison: super::FramePoison,
-    recv: tokio::sync::Mutex<quinn::RecvStream>,
+    recv:
+        tokio::sync::Mutex<crate::proxy::packet::frames::SocksFrames<crate::quic::QuicRecvStream>>,
     /// Keeps the connection's open-stream accounting alive for the
     /// transport's lifetime (see `QuicBiStream::into_parts`).
     _guard: crate::quic::StreamDropGuard,
@@ -527,6 +395,7 @@ struct JuicityUdpTransport {
     /// there, and a domain reply from it projects back to `target`.
     target: SocketAddr,
     target_domain: Option<Box<str>>,
+    reply_ports: super::addr::ReplyPorts,
 }
 
 impl std::fmt::Debug for JuicityUdpTransport {
@@ -537,87 +406,57 @@ impl std::fmt::Debug for JuicityUdpTransport {
     }
 }
 
-#[async_trait]
 impl PacketTransport for JuicityUdpTransport {
+    fn multi_target(&self) -> Option<&dyn crate::proxy::MultiTargetTransport> {
+        Some(self)
+    }
+
     fn relay_addr(&self) -> SocketAddr {
         self.target
     }
     fn allows_full_cone_replies(&self) -> bool {
         true
     }
-    fn send_timeout(&self) -> Duration {
-        self.state.path_health.send_timeout()
+    fn quic_path(&self) -> Option<crate::quic::QuicPathRef<'_>> {
+        Some(self.state.udp_path())
     }
 
-    fn record_quic_send_started(&self) -> super::QuicSendToken {
-        self.state
-            .path_health
-            .record_send_started(&self.state._conn)
+    fn start_send<'a>(&'a self, send: PacketSend<'a>) -> SendUdpFuture<'a> {
+        let (target, domain) = send.target(self.target, self.target_domain.as_deref());
+        SendUdpFuture::stateful(async move {
+            self.send_datagram(target, domain, send).await?;
+            if send.destination.is_some() {
+                publish_request_sent();
+            }
+            Ok(())
+        })
     }
 
-    fn record_quic_send_success(&self, token: super::QuicSendToken) {
-        self.state
-            .path_health
-            .record_send_success(token, &self.state._conn);
+    fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
+        RecvUdpFuture::new(async move {
+            let mut rd = self.recv.lock().await;
+            let result = std::future::poll_fn(|cx| {
+                rd.poll_recv_batch::<false>(
+                    cx,
+                    &mut slots,
+                    self.target,
+                    self.reply_ports.bind(self.target_domain.as_deref()),
+                    |error| error,
+                )
+            })
+            .await;
+            result.map_err(|e| self.state.path_health.carrier_fault.classify_io_error(e))
+        })
     }
 
-    fn record_quic_send_timeout(&self, token: super::QuicSendToken) {
-        if self
-            .state
-            .path_health
-            .record_send_timeout(token, &self.state._conn)
-        {
-            crate::quic::record_quic_send_timeout();
-        }
-    }
-
-    fn record_quic_send_failure(&self, token: super::QuicSendToken) {
-        self.state.path_health.record_send_failure(token);
-    }
-
-    fn quic_path_stalled(&self) -> bool {
-        self.state.path_health.is_stalled()
-    }
-
-    fn send_timeout_is_congestion(&self) -> bool {
-        // write_chunk is not cancellation-safe; a timed-out write can leave a
-        // partial frame on this long-lived stream, so retire the endpoint.
-        false
-    }
-
-    async fn send_packet(&self, data: &[u8]) -> io::Result<()> {
-        self.send_datagram(self.target, self.target_domain.as_deref(), data, None)
-            .await
-    }
-
-    async fn recv_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let mut recv = self.recv.lock().await;
-        loop {
-            let Some((peer, payload_len)) =
-                read_udp_frame(&mut recv, buf, self.target, self.target_domain.as_deref())
-                    .await
-                    .map_err(super::quic_carrier_io_error)?
-            else {
-                continue;
-            };
-            return Ok((payload_len, peer));
-        }
+    fn receive_backlog(&self) -> bool {
+        self.recv.try_lock().is_ok_and(|rd| rd.backlog())
     }
 }
 
-#[async_trait]
 impl MultiTargetTransport for JuicityUdpTransport {
-    async fn send_to(
-        &self,
-        target: SocketAddr,
-        domain: Option<&str>,
-        data: &[u8],
-        _confirmed: bool,
-        admitted: Option<&std::sync::atomic::AtomicBool>,
-    ) -> io::Result<()> {
-        self.send_datagram(target, domain, data, admitted).await?;
-        publish_request_sent();
-        Ok(())
+    fn enable_dialed_domain_reply_ports(&self) {
+        self.reply_ports.enable();
     }
 
     fn carrier_addr(&self) -> Option<SocketAddr> {
@@ -635,17 +474,32 @@ impl JuicityUdpTransport {
         &self,
         target: SocketAddr,
         domain: Option<&str>,
-        data: &[u8],
-        admitted: Option<&std::sync::atomic::AtomicBool>,
+        request: PacketSend<'_>,
     ) -> io::Result<()> {
-        let frame = AddrFraming::SOCKS5.encode(&[], target, domain, data, MAX_PACKET_SIZE)?;
+        let mut frame =
+            AddrFraming::SOCKS5.encode(&[], target, domain, request.data, MAX_PACKET_SIZE)?;
         self.state.touch();
         let mut send = self.send.lock().await;
-        let write = self.poison.begin(admitted)?;
+        if request.current.is_some() {
+            self.poison.check()?;
+            crate::proxy::while_current(
+                request.current,
+                std::future::poll_fn(|cx| {
+                    send.poll_chunks(cx, std::slice::from_mut(&mut frame))
+                        .map_err(io::Error::from)
+                }),
+            )
+            .await
+            .map_err(|e| self.state.path_health.carrier_fault.classify_io_error(e))?;
+        }
+        let write = self.poison.begin(request.admitted)?;
         send.write_chunk(frame)
             .await
-            .map_err(io::Error::other)
-            .map_err(super::quic_carrier_io_error)?;
+            .map_err(io::Error::from)
+            .map_err(|e| self.state.path_health.carrier_fault.classify_io_error(e))?;
+        tokio::io::AsyncWriteExt::flush(&mut *send)
+            .await
+            .map_err(|e| self.state.path_health.carrier_fault.classify_io_error(e))?;
         write.complete();
         Ok(())
     }

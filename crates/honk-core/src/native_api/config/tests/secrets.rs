@@ -174,6 +174,6 @@ async fn stored_listener_secret_is_refused_in_written_content_in_db_mode() {
         refused["error"]["details"],
         json!({"reason":"listener_secret_in_content"})
     );
-    assert_eq!(store.head(), Ok(Some(1)));
+    assert_eq!(store.head().unwrap(), Some(1));
     fixture.shutdown().await;
 }

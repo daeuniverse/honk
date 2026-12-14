@@ -8,8 +8,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use honk_config::dns::{
-    DnsCond, DnsDomainMatcher, DnsRequestAction, DnsResponseAction, DnsRouting, DnsTagMatcher,
+    DnsCond, DnsConfig, DnsDomainMatcher, DnsRequestAction, DnsResponseAction, DnsTagMatcher,
+    pipeline::{RuleTable, StageExpr},
 };
+use honk_config::parser::source_edit::{RuleSourceIndex, RuleSourceList};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -23,14 +25,32 @@ use super::super::{
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Never below either running list, so both are always served whole.
-pub(crate) fn capability(routing: &DnsRouting) -> Value {
-    let size = routing
-        .effective_request()
-        .rules
-        .len()
-        .max(routing.response.rules.len())
-        + 1;
+fn responses(stages: &[StageExpr]) -> impl Iterator<Item = &RuleTable> {
+    stages.iter().filter_map(|s| match s {
+        StageExpr::Response(table) => Some(table),
+        _ => None,
+    })
+}
+
+pub(crate) fn capability(dns: &DnsConfig) -> Value {
+    let size = dns
+        .routing
+        .flat
+        .iter()
+        .chain(&dns.node_host)
+        .chain(
+            dns.resolver
+                .iter()
+                .flat_map(|r| &r.0)
+                .flat_map(|(_, s)| responses(s)),
+        )
+        .map(|t| t.rules.len() + usize::from(t.fallback.is_some()))
+        .chain([
+            dns.routing.effective_request().rules.len() + 1,
+            dns.routing.response.rules.len() + 1,
+        ])
+        .max()
+        .unwrap();
     json!({"available":true,"max_rules":MAX_RULES.max(size)})
 }
 
@@ -50,6 +70,77 @@ pub(super) struct DnsRuleList {
     generation_id: String,
     request: Vec<DnsRule>,
     response: Vec<DnsRule>,
+    routing: Vec<PipelineRule>,
+    node_host: Vec<PipelineRule>,
+    resolvers: Vec<ResolverRules>,
+}
+
+#[derive(Debug, Serialize)]
+struct ResolverRules {
+    resolver: String,
+    response: Vec<PipelineRule>,
+}
+
+#[derive(Debug, Serialize)]
+struct PipelineRule {
+    index: usize,
+    kind: &'static str,
+    expression: String,
+    target: String,
+    source: Option<RuleSource>,
+}
+
+fn location(
+    state: &NativeState,
+    index: Option<usize>,
+    pick: impl FnOnce(&RuleSourceIndex) -> Option<&RuleSourceList>,
+) -> Option<(RuleSource, String)> {
+    state
+        .observation
+        .configuration
+        .located_rule(|sources| {
+            let list = pick(sources)?;
+            match index {
+                Some(i) => list.rules.get(i),
+                None => list.fallback.as_ref(),
+            }
+        })
+        .map(super::super::routing::located)
+}
+
+fn pipeline_rules(
+    table: &RuleTable,
+    source: impl Fn(Option<usize>) -> Option<(RuleSource, String)>,
+) -> Vec<PipelineRule> {
+    let row =
+        |index, conditions: &[honk_config::dns::pipeline::Condition], stages: &[StageExpr]| {
+            // A programmatic config has the admitted AST but no source spelling.
+            let target = serde_json::to_string(stages).expect("serializable DNS stages");
+            let (loc, text) = source(index).unzip();
+            PipelineRule {
+                index: index.unwrap_or(table.rules.len()),
+                kind: if index.is_some() { "rule" } else { "fallback" },
+                expression: text.unwrap_or_else(|| {
+                    if index.is_some() {
+                        format!(
+                            "{} -> {target}",
+                            serde_json::to_string(conditions).expect("serializable DNS conditions")
+                        )
+                    } else {
+                        format!("fallback: {target}")
+                    }
+                }),
+                target,
+                source: loc,
+            }
+        };
+    table
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(i, r)| row(Some(i), &r.conditions, &r.target))
+        .chain(table.fallback.as_deref().map(|s| row(None, &[], s)))
+        .collect()
 }
 
 /// A wire `action` and its `upstream`.
@@ -75,17 +166,18 @@ pub(super) async fn snapshot(
     id: &RequestId,
 ) -> Result<DnsRuleList, ApiError> {
     tokio::time::timeout_at(deadline.into(), async {
-        // Reload publishes the config, its generation and the accepted
-        // sources under the config write lock, so this read pins all three.
-        let config = state.config.read().await;
-        let generation = state.diagnostics.read().generation;
-        list(state, &config.dns.routing, generation)
+        let _backend = state.backend.read().await;
+        let current = state.published.load();
+        let config = &current.config;
+        let generation = current.generation;
+        list(state, &config.dns, generation)
     })
     .await
     .map_err(|_| snapshot_unavailable(id))
 }
 
-fn list(state: &NativeState, routing: &DnsRouting, generation: u64) -> DnsRuleList {
+fn list(state: &NativeState, dns: &DnsConfig, generation: u64) -> DnsRuleList {
+    let routing = &dns.routing;
     let request = routing.effective_request();
     let response = &routing.response;
     DnsRuleList {
@@ -110,6 +202,27 @@ fn list(state: &NativeState, routing: &DnsRouting, generation: u64) -> DnsRuleLi
                 .map(|rule| (rule.conditions.as_slice(), response_action(&rule.action))),
             response_action(&response.fallback),
         ),
+        routing: routing.flat.as_ref().map_or_else(Vec::new, |t| {
+            pipeline_rules(t, |i| location(state, i, |s| Some(&s.dns_routing)))
+        }),
+        node_host: dns.node_host.as_ref().map_or_else(Vec::new, |t| {
+            pipeline_rules(t, |i| location(state, i, |s| Some(&s.dns_node_host)))
+        }),
+        resolvers: dns
+            .resolver
+            .iter()
+            .flat_map(|r| &r.0)
+            .map(|(name, stages)| ResolverRules {
+                resolver: name.clone(),
+                response: responses(stages)
+                    .flat_map(|t| {
+                        pipeline_rules(t, |i| {
+                            location(state, i, |s| s.dns_resolver_responses.get(name))
+                        })
+                    })
+                    .collect(),
+            })
+            .collect(),
     }
 }
 
@@ -126,11 +239,13 @@ fn entries<'c>(
         "dns_request"
     };
     let located = |index| {
-        state
-            .observation
-            .configuration
-            .dns_rule_source(response, index)
-            .map(super::super::routing::located)
+        location(state, index, |s| {
+            Some(if response {
+                &s.dns_response
+            } else {
+                &s.dns_request
+            })
+        })
     };
     let count = parsed.len();
     let entry = |index: Option<usize>, (action, upstream): Action| {

@@ -8,13 +8,17 @@ use honk_outbound::proxy::{DialFailureScope, dial_failure_scope};
 #[derive(Default)]
 pub(crate) struct RouteFailures(Vec<(DialKey, IpVersion)>);
 
+#[derive(Debug, thiserror::Error)]
+#[error("DNS transport requests its single protocol retry")]
+pub(crate) struct ProtocolRetry;
+
 pub(crate) enum RouteExchange<'a> {
     Tcp(TcpRouteExchange<'a>),
     Packet(&'a OwnedTarget),
 }
 
 pub(crate) struct TcpRouteExchange<'a> {
-    pub(crate) manager: &'a GroupManager,
+    pub(crate) manager: &'a std::sync::Arc<GroupManager>,
     pub(crate) group: &'a str,
     pub(crate) family: IpVersion,
     pub(crate) revision: RouteHealthRevision,
@@ -23,6 +27,26 @@ pub(crate) struct TcpRouteExchange<'a> {
 }
 
 impl TcpRouteExchange<'_> {
+    pub(crate) fn report_failure(
+        &mut self,
+        error: &anyhow::Error,
+        stamp: honk_outbound::alive::RouteHealthStamp,
+    ) {
+        let key = (self.target.key(), self.family);
+        if self.has_failure_cause(error)
+            && !self.reported_failures.0.contains(&key)
+            && self.manager.report_route_failure(
+                self.group,
+                self.target,
+                self.family,
+                stamp,
+                error.as_ref(),
+            )
+        {
+            self.reported_failures.0.push(key);
+        }
+    }
+
     fn has_failure_cause(&self, error: &anyhow::Error) -> bool {
         match dial_failure_scope(error.as_ref()) {
             DialFailureScope::Hop(_) | DialFailureScope::Prefix(_) => true,
@@ -58,8 +82,22 @@ fn packet_score_failure(
     target.score_failure(outcome, error.as_ref())
 }
 
+pub(crate) fn score_failure(
+    target: Option<&OwnedTarget>,
+    tcp_route: bool,
+    error: &anyhow::Error,
+) -> ScoreOutcome {
+    let outcome = ScoreOutcome::from_error(error);
+    match target {
+        Some(target) if tcp_route => target.score_failure(outcome, error.as_ref()),
+        Some(target) => packet_score_failure(target, outcome, error),
+        None => outcome,
+    }
+}
+
 fn should_retry(error: &anyhow::Error) -> bool {
-    !honk_outbound::proxy::is_packet_rejection(error)
+    !honk_outbound::fault::is_local_refusal(error.as_ref())
+        && !honk_outbound::util::has_socket_protection_error(error)
         && !error.chain().any(|cause| {
             cause.is::<super::doh_message::DeterministicResponse>()
                 || cause.is::<super::body::DnsMessageTooLarge>()
@@ -72,15 +110,24 @@ pub(super) async fn exchange_with_retry<Once, Fut, Reset, ResetFut>(
     raw_query: &[u8],
     once: Once,
     reset: Reset,
-    feedback: Option<honk_outbound::group::ScoreBusinessGuard>,
+    feedback: Option<crate::observe::meter::CoreFlowMeter>,
 ) -> anyhow::Result<Vec<u8>>
 where
-    Once: Fn(Option<honk_outbound::group::ScoreReporter>) -> Fut,
+    Once: Fn(Option<super::AttemptFeedback>) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<u8>>>,
     Reset: FnOnce(&anyhow::Error) -> ResetFut,
     ResetFut: Future<Output = ()>,
 {
-    exchange_with_route_retry(label, raw_query, once, reset, feedback, None).await
+    exchange_with_route_retry(
+        label,
+        raw_query,
+        once,
+        reset,
+        feedback.map(super::AttemptFeedback::Admitted),
+        None,
+        None,
+    )
+    .await
 }
 
 pub(super) async fn exchange_with_route_retry<Once, Fut, Reset, ResetFut>(
@@ -88,11 +135,12 @@ pub(super) async fn exchange_with_route_retry<Once, Fut, Reset, ResetFut>(
     raw_query: &[u8],
     once: Once,
     reset: Reset,
-    feedback: Option<honk_outbound::group::ScoreBusinessGuard>,
+    feedback: Option<super::AttemptFeedback>,
     route: Option<RouteExchange<'_>>,
+    external_retry: Option<bool>,
 ) -> anyhow::Result<Vec<u8>>
 where
-    Once: Fn(Option<honk_outbound::group::ScoreReporter>) -> Fut,
+    Once: Fn(Option<super::AttemptFeedback>) -> Fut,
     Fut: Future<Output = anyhow::Result<Vec<u8>>>,
     Reset: FnOnce(&anyhow::Error) -> ResetFut,
     ResetFut: Future<Output = ()>,
@@ -103,22 +151,30 @@ where
         None => (None, None),
     };
     let first_stamp = route.as_ref().map(|route| route.revision.admit());
-    let reporter = feedback.map(honk_outbound::group::ScoreBusinessGuard::start);
+    let reporter = feedback;
     let first_result = {
         let exchange = once(reporter.clone());
-        crate::observe::scope_pin!(exchange);
+        let exchange = std::pin::pin!(exchange);
         let exchange = crate::observe::flows::dns::transport_exchange_scope(raw_query, exchange);
         exchange.await
     };
     let (result, stamp, previous_error) = match first_result {
         Ok(response) => (Ok(response), first_stamp, None),
-        Err(first) if !should_retry(&first) => (Err(first), first_stamp, None),
+        Err(first) if external_retry == Some(true) || !should_retry(&first) => {
+            (Err(first), first_stamp, None)
+        }
         Err(first) => {
             record_reset(label);
             reset(&first).await;
+            if external_retry.is_some() {
+                return Err(first.context(ProtocolRetry));
+            }
+            if let Some(reporter) = &reporter {
+                reporter.restart()?;
+            }
             let retry_stamp = route.as_ref().map(|route| route.revision.admit());
             let exchange = once(reporter.clone());
-            crate::observe::scope_pin!(exchange);
+            let exchange = std::pin::pin!(exchange);
             let exchange =
                 crate::observe::flows::dns::transport_exchange_scope(raw_query, exchange);
             let result = exchange.await.map_err(|error| {
@@ -139,19 +195,20 @@ where
             Ok(_) if valid => ScoreOutcome::Success,
             Ok(_) if score_target.is_some() => ScoreOutcome::RouteFailure,
             Ok(_) => ScoreOutcome::Other,
-            Err(error) => {
-                let outcome = ScoreOutcome::from_error(error);
-                match (score_target, route.as_ref()) {
-                    (Some(target), Some(_)) => target.score_failure(outcome, error.as_ref()),
-                    (Some(target), None) => packet_score_failure(target, outcome, error),
-                    (None, _) => outcome,
-                }
-            }
+            Err(error) => score_failure(score_target, route.is_some(), error),
         };
-        reporter.finish(outcome);
+        if !reporter.finish(outcome) {
+            return result;
+        }
     }
-    if let (Some(route), Some(stamp)) = (route, stamp) {
+    if let (Some(mut route), Some(stamp)) = (route, stamp) {
         if valid {
+            if reporter
+                .as_ref()
+                .is_some_and(|r| r.defer_response(&route, stamp))
+            {
+                return result;
+            }
             route.manager.report_route_response(
                 route.group,
                 route.target.key(),
@@ -172,18 +229,8 @@ where
                     .filter(|(error, _)| route.has_failure_cause(error))
                     .map(|(error, stamp)| (error, *stamp)),
             };
-            let key = (route.target.key(), route.family);
-            if let Some((error, stamp)) = failure
-                && !route.reported_failures.0.contains(&key)
-                && route.manager.report_route_failure(
-                    route.group,
-                    route.target,
-                    route.family,
-                    stamp,
-                    error.as_ref(),
-                )
-            {
-                route.reported_failures.0.push(key);
+            if let Some((error, stamp)) = failure {
+                route.report_failure(error, stamp);
             }
         }
     }
@@ -212,6 +259,85 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    #[tokio::test]
+    async fn deferred_retry_attributes_the_first_failure_after_a_malformed_reply() {
+        use honk_outbound::{
+            alive::AliveDialerSet,
+            group::{SelectorNetworks, Target},
+            proxy::{ChainHopFailure, NodeFailure},
+        };
+        let nodes = [
+            Node::from_share_link("socks5://127.0.0.1:1080#front").unwrap(),
+            Node::from_share_link("socks5://127.0.0.1:1081#exit").unwrap(),
+        ];
+        let group = Group {
+            name: "path".into(),
+            policy: GroupPolicy::Selector,
+            nodes: nodes.iter().map(|n| n.id).collect(),
+            exit: Some("exit".into()),
+            ..Default::default()
+        };
+        let manager = Arc::new(GroupManager::with_alive_set(
+            &[group],
+            &nodes,
+            Some(Arc::new(AliveDialerSet::new())),
+        ));
+        manager.publish_route_health();
+        manager
+            .set_selector_choice("path", "front", SelectorNetworks::Tcp)
+            .unwrap();
+        let context = ScoreSelectionContext::aggregate(
+            SelectionNetwork::Tcp,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+        );
+        let (plan, revision) = manager.dial_plan_for_target("path", &context, None);
+        let entry = plan.entries.into_iter().next().unwrap();
+        let target = manager.own_target(Target {
+            node: entry.node,
+            route: entry.route,
+        });
+        let mut failures = super::RouteFailures::default();
+        let route = super::TcpRouteExchange {
+            manager: &manager,
+            group: "path",
+            family: IpVersion::V4,
+            revision,
+            target: &target,
+            reported_failures: &mut failures,
+        };
+        let (_receipt, feedback) = super::super::SpeculativeSettlement::new(None).unwrap();
+        let calls = Cell::new(0);
+        let reply = super::exchange_with_route_retry(
+            "test",
+            &honk_dns::wire::build_dns_query("example.com", 1),
+            |_| async {
+                if calls.replace(calls.get() + 1) == 0 {
+                    return Err(ChainHopFailure {
+                        hop: 0,
+                        node: nodes[0].id,
+                        error: NodeFailure(io::Error::from(io::ErrorKind::ConnectionReset).into())
+                            .into(),
+                    }
+                    .into());
+                }
+                Ok(vec![0])
+            },
+            |_| async {},
+            Some(feedback),
+            Some(super::RouteExchange::Tcp(route)),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply, [0]);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            failures.0,
+            [(target.key(), IpVersion::V4)],
+            "missing deferred first-hop route failure"
+        );
+    }
     #[test]
     fn packet_score_projection_requires_an_attributable_bound_hop() {
         use honk_outbound::group::OwnedTarget;
@@ -340,34 +466,12 @@ mod tests {
                 )),
             };
 
-            // The cold challenger can receive a trial once the ordinary leaf completes a flow.
-            let seed = manager
-                .feedback_for_node(
-                    nodes[0].id,
-                    ScoreSelectionContext::aggregate(
-                        context.network,
-                        context.probe_domain,
-                        context.health_family,
-                    ),
-                )
-                .expect("seed feedback")
-                .start();
-            seed.setup_succeeded();
-            seed.tx(1);
-            seed.rx(1);
-            seed.finish(ScoreOutcome::Success);
-
             let plan = manager.selection_plan_for_target("score", &context);
-            let guard = plan.entries[0]
-                .feedback
-                .as_ref()
-                .expect("planned Score trial")
-                .begin()
-                .expect("admitted Score trial");
-            let outcomes = || {
-                let c = manager.score_budget_counters("score", context.network);
-                (c.trial_success, c.trial_failure, c.trial_cancelled)
-            };
+            let guard = crate::observe::meter::CoreFlowMeter::admit(
+                plan.entries[0].feedback.as_ref().unwrap(),
+            )
+            .unwrap();
+            let starts = || manager.score_state().root_business_starts();
             let calls = Cell::new(0);
             let result = super::exchange_with_retry(
                 "test",
@@ -384,12 +488,15 @@ mod tests {
                         .into());
                     }
                     reporter.tx(query.len() as u64);
-                    reporter.first_response();
                     reporter.rx(response.len() as u64);
                     Ok(response.clone())
                 },
                 |_| async {
-                    assert_eq!(outcomes(), (0, 0, 0), "the first reset settled the trial");
+                    assert_eq!(
+                        starts(),
+                        1,
+                        "an address retry cannot start a second business"
+                    );
                 },
                 Some(guard),
             )
@@ -405,10 +512,13 @@ mod tests {
             } else {
                 assert_eq!(result.expect("retry succeeds"), response);
             }
+            assert_eq!(starts(), 1);
+            let (_, snapshot) = manager
+                .score_verification_for_network("score", context.network)
+                .unwrap();
             assert_eq!(
-                outcomes(),
-                (u64::from(!exhausted), u64::from(exhausted), 0),
-                "retry exhausted: {exhausted}",
+                snapshot.state == honk_outbound::group::ScoreVerificationState::ObservedUsable,
+                !exhausted
             );
         }
     }
@@ -454,30 +564,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn packet_rejection_does_not_reset_or_retry() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let resets = Arc::new(AtomicUsize::new(0));
-        let call_count = Arc::clone(&calls);
-        let reset_count = Arc::clone(&resets);
+    async fn local_refusal_does_not_reset_or_retry() {
+        use honk_outbound::fault::{LocalRefusal, local_refusal};
+        for refusal in [
+            honk_outbound::proxy::PacketRejection::Policy.into(),
+            LocalRefusal::Capability,
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let resets = Arc::new(AtomicUsize::new(0));
+            let call_count = Arc::clone(&calls);
+            let reset_count = Arc::clone(&resets);
 
-        let error = super::exchange_with_retry(
-            "test",
-            &[0; 12],
-            move |_| {
-                call_count.fetch_add(1, Ordering::SeqCst);
-                async { Err::<Vec<u8>, _>(honk_outbound::proxy::PacketRejection::Policy.into()) }
-            },
-            move |_| {
-                reset_count.fetch_add(1, Ordering::SeqCst);
-                async {}
-            },
-            None,
-        )
-        .await
-        .unwrap_err();
+            let error = super::exchange_with_retry(
+                "test",
+                &[0; 12],
+                move |_| {
+                    call_count.fetch_add(1, Ordering::SeqCst);
+                    async move { Err::<Vec<u8>, _>(refusal.into()) }
+                },
+                move |_| {
+                    reset_count.fetch_add(1, Ordering::SeqCst);
+                    async {}
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
 
-        assert!(honk_outbound::proxy::is_packet_rejection(&error));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(resets.load(Ordering::SeqCst), 0);
+            assert_eq!(local_refusal(error.as_ref()), Some(refusal));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(resets.load(Ordering::SeqCst), 0);
+        }
     }
 }

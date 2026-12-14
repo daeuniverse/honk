@@ -116,8 +116,7 @@ UDP 入口在任何可能等待的驗證之前先擷取 initializer epoch。原�
 
 普通 transport 用 `PacketTransport`。原生 handler 包裝真實 socket，tunnel 則直接
 實作 packet framing。來源共享協定提交型別化的 source attachment，讓多個 endpoint
-view 共用一個 transport receiver；具體包括 VLESS XUDP/Mux.Cool、Hysteria2、TUIC，
-以及所有 `MultiTargetTransport`。控制面不建立 loopback bridge。
+view 共用一個 transport receiver；VLESS XUDP/Mux.Cool、Hysteria2 和 TUIC 也使用同一個 `MultiTargetTransport` 介面。控制面不建立 loopback bridge。
 
 Endpoint 建立是交易性的：
 
@@ -191,7 +190,7 @@ NFQUEUE 入口由 `PendingUdpVerdicts` 持有 token/generation、phase、FIFO ve
 | 已接受 TCP 流 | 16,384 | 每個 6 = 98,304 |
 | 保留 TCP pool | 2048 | 每個 1 = 2048 |
 | 臨時出站 dial | 1024 | 每個 1 = 1024 |
-| DNS 自有 socket | 256 | 每 socket 1 個額度；endpoint 網路 bootstrap 依單族或雙棧預留 1 或 2 個額度，原始代理節點的 resolver socket 不計入，見 [DNS admission](./dns.md#解析管線) |
+| DNS 自有 socket | 256 | 每 socket 一個額度；endpoint 網路 bootstrap 預留兩個，原始代理節點的 resolver socket 不計入，見 [DNS admission](./dns.md#解析管線) |
 | VLESS 實體 carrier | 8192 | 每個 1 = 8192 |
 | UDP endpoint | 32,768 | 每個 10 = 327,680 |
 | **合計** |  | **437,760** |
@@ -201,10 +200,10 @@ anyfrom reply socket，以及行程級外來池裡的一份；每個 endpoint �
 socket。一個 TCP 流會記入 accepted/outbound socket，加上兩對各含兩個 FD 的 splice
 pipe。更小的限制用同樣的飽和分割；VLESS carrier 算出來是零時就保持零。
 
-啟動時還會把 UDP endpoint 限制在 `MemTotal` 的四分之一以內，每個 endpoint 按 64 KiB
+啟動時還會把 UDP endpoint 限制在有效記憶體（`MemTotal` 與目前行程所在可見 cgroup v2 掛載邊界內各層有限 `memory.max` 中的較小值）的四分之一以內，每個 endpoint 按 64 KiB
 算：2 GiB 主機是 8,192，8 GiB 及以上到 32,768 的硬上限。實測一個 Shadowsocks 共
 享 source 約佔 35 KiB，每多一個目的地約 11 KiB，所以這份預算給每流狀態更多的
-transport 留了餘量。不讀 cgroup 的記憶體限制。
+transport 留了餘量。同一份有效記憶體輸入也驅動 `dns_udp_queries`、`wireguard_memory` 與 XDP/TUN capture 記憶體預算（有效記憶體的 `1/8`、常規區間 `384 MiB..4 GiB`，緊 cgroup 下不超過其一半，無法讀取時回退 `384 MiB`）。
 
 行程 VLESS-carrier 的 semaphore 由 traffic generation 和 DNS runtime fork 共享。
 carrier 在 actual I/O 的 provisional、active、draining 和 idle 狀態下一直持有
@@ -252,7 +251,7 @@ copy pump 在讀取新輸入之前，先 flush 嗅探或協定設定階段已經
 釋放緩衝區；閒置和小流量連線穩定在 16 KiB，而非 128 KiB。應用不必再發一個
 請求，也不必關閉連線，就能把當前請求送出去。
 
-使用者空間的複製中繼從任一來源首次傳回 EOF 時啟動 30 秒閒置計時，涵蓋最後一次清空緩衝區與寫入端半關閉。中繼每 100 毫秒取樣複製進度，但用單調時鐘計算閒置時間。如果工作直到期限過後才再次獲得排程，這次輪詢就結束排空，除非觀察到新的非空讀取或目的端新接受的位元組。這兩種進展都會延長期限；傳輸層自行清空緩衝區不算進度。逾時後只計入目的端已接受的位元組，清理不再等候正常關閉。原生 `splice` 的半關閉與閒置排空策略不變。
+使用者空間的複製中繼從任一來源首次傳回 EOF 時啟動 30 秒閒置計時，涵蓋最後一次清空緩衝區與寫入端半關閉。中繼每 100 毫秒取樣複製進度，但用單調時鐘計算閒置時間。如果工作直到期限過後才再次獲得排程，這次輪詢就結束排空，除非觀察到新的非空讀取或目的端新接受的位元組。這兩種進展都會延長期限；傳輸層自行清空緩衝區不算進度。逾時後只計入目的端已接受的位元組，清理不再等候正常關閉。原生 `splice` 在半關閉後使用同一時鐘計時，只有仍在傳輸的方向成功寫入新的位元組至目的端 socket 才會延長期限。
 
 用戶端不發 FIN 或 RST 就消失的情況，另外單獨限制：TPROXY TCP listener 啟用 TCP keepalive，空閒 3600 秒、間隔 15 秒、探測 4 次，accepted socket 繼承這套設定。靜默用戶端大約一小時後結束它的 relay；仍線上的空閒用戶端會應答探測，所以長時間空閒的連線保持開啟。這種情況會回報為用戶端側的 `TimedOut`；核心有待處理的 ICMP/ARP 軟錯誤時，則是 `HostUnreachable` 或 `NetworkUnreachable`。兩種都依取消結算 Score。
 
@@ -273,6 +272,8 @@ NFQUEUE 冷 cell 重建會在同一個讀鎖 guard 內保留 conn-state 快照�
 TLS 或協定封裝的串流走 `relay_auto` 的使用者空間複製路徑；進入 Direct 模式的 Vision 可以把底層通訊端交給同一套雙向 `splice` 引擎。UDP 走 `UdpEndpointPool`。
 
 ## Reload 與執行時 generation
+
+`NetworkChanged` 在 ECS 探測前使已擷取池的 bootstrap 位址失效，在 reload 鎖內再次使現役池失效，涵蓋重試和拒絕重新設定，但不清除業務答案。嵌入式網路重新整理先失效再等待出站退役。傳輸排空也在等待建置工作與閒置前失效。遞增池內世代編號即可在 O(1) 時間同時隔離正向位址和進行中的解析，舊表由資料路徑回收。新池不繼承舊租約的結果。
 
 SIGHUP 為每次嘗試單獨收集診斷。不管載入和設定驗證成功與否，warning 都只報一次；被拒絕的嘗試會另外報一次脫敏後的原因，不進入執行時發布流程。報告這次的診斷不會替換當前執行時狀態，也不會新增最近失敗嘗試的快取。
 
@@ -393,7 +394,7 @@ UI 和 geodata 的生效設定裡，包含從 `assets.route` 繼承來的值。�
 
 TCP copy 成功讀取與 splice 成功寫入即時累加既有逐出站 atomics；成功接受的嗅探字首僅計一次，部分寫失敗也保留已寫位元組。Relay 關閉或取消不再次累加總量。既有統計與原生取樣共用這些計數，UDP 原逐包語義不變。Wire 契約、上限與未知欄位見 [API 參考](../reference/api.md#原生-api)。
 
-出站讀取保留共用計數的 `kind/name` 與完整 UInt64，reload 不重置計數生命週期。`telemetry.rs` 沿用唯一的一秒 sampler（Skip），無用戶端也保留各 600 點/600 秒的流量與記憶體歷史。關閉對應記錄開關並重啟後釋放緩衝，不插值或補零。記憶體讀取實際 RSS/cgroup v2 檔案，未知值為 null，未實作 kernel memory 核算。
+出站讀取保留共用計數的 `kind/name` 與完整 UInt64，reload 不重置計數生命週期。`telemetry.rs` 沿用唯一的一秒 sampler（Skip），無用戶端也保留最多 3600 點/3600 秒的流量歷史與 600 點/600 秒的記憶體歷史。關閉對應記錄開關並重啟後釋放緩衝，不插值或補零。記憶體讀取實際 RSS/cgroup v2 檔案，未知值為 null，未實作 kernel memory 核算。
 
 `configuration/accepted.rs` 持有啟動擷取的 `.dae` accepted 來源及發布 fence，`native_api/config.rs` 只投影權限與 HTTP。原生協調器在讀盤前序列化 API 寫入和 SIGHUP 載入，`configuration::Activation` 為 native 與 nonnative 呼叫方共用 reload、reply、訂閱 reconciliation 鏈。HTTP 斷開不取消 daemon-owned 任務，同 scope/key/body 重放共用結果；PUT 的 202 僅代表耐久寫入且真實 reload 已排隊。外部編輯器仍可能在最後檢查與 rename 間 race，rename 後目錄 fsync 失敗必須報告已寫但耐久性未確認，不能稱為復原。
 
@@ -419,7 +420,7 @@ Native cold/warm HTTP probe 與 URLTest 共用 dial/TLS/ALPN 和 H1/H2 exchange�
 
 顯式啟用已提交 routing/config 後，若 backend mode 重置失敗，保留先前的 mode/source，但各項設定已恢復為已接受的值。交易報告 committed-degraded 並關閉 admission，operation 失敗。這不表示 mode 已重置為 Rule，也不表示舊設定仍生效。
 
-原生 mode 資源暫緩提供：固定 PUT 契約無法表達生命週期衝突，也無法表達 owner/backend 不可用；同一 capability 覆蓋讀寫，所以 GET/HEAD/PUT 均傳回 `404 capability_not_supported`。內部臨時模式、Clash 控制與上述啟用 reset 不受影響。
+原生 `GET/PUT /api/v1/x-honk/runtime/mode` 透過共用的 `DatapathFlagsHandle` 讀寫 `rule`/`direct`/`global` 與具型別目標（含無 `clash-api` 建置），並明確回傳 `404`/`409`/`422`/`503` 失敗狀態。
 
 ### 終止所有權
 

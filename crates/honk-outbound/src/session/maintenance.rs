@@ -347,10 +347,17 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
 
         let pool = Arc::clone(&self.pool);
         let state = Arc::clone(&self.state);
+        let capacity = Arc::clone(&self.capacity_notify);
         let spawned = self.task_scope.spawn(async move {
             loop {
+                let notified = capacity.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 let (to_close, empty) = {
                     let mut pool = pool.lock();
+                    if state.load(Ordering::Acquire) == PoolState::Closed as usize {
+                        return;
+                    }
                     let mut to_close = Vec::new();
                     pool.sessions.retain(|session| {
                         if session.is_closed() {
@@ -379,7 +386,7 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
                     );
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                notified.await;
             }
         });
         if spawned.is_none() {
@@ -429,5 +436,6 @@ impl<S: ManagedSession + 'static> SessionPool<S> {
         }
         self.state
             .store(PoolState::Closed as usize, Ordering::Release);
+        self.capacity_notify.notify_waiters();
     }
 }

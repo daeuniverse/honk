@@ -23,28 +23,22 @@ fn quic_runtime_with_fault(
         outbound: Some(proxy.node.name.clone()),
         ..make_upstream("proxy", &remote.to_string(), protocol)
     };
-    let router = empty_router();
+    let router = Arc::new(honk_config::dns::DnsConfig::default());
     let pool = Arc::new(
-        UpstreamPool::new_with_proxy(
-            &[upstream],
-            Arc::clone(&router),
-            Some(proxy.registry),
-            vec![proxy.node],
-            vec![],
-        )
-        .unwrap()
-        .with_socket_budget(socket_budget)
-        .with_timeouts(Duration::from_millis(50), dial_timeout),
+        UpstreamPool::new_with_proxy(&[upstream], Some(proxy.registry), vec![proxy.node], vec![])
+            .unwrap()
+            .with_socket_budget(socket_budget)
+            .with_timeouts(Duration::from_millis(50), dial_timeout),
     );
     pool.set_runtime_generation(proxy.generation.unwrap())
         .unwrap();
     let runtime = DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(1),
-        forwarder: Arc::new(DnsForwarder::new(
-            pool.clone(),
-            Arc::new(tokio::sync::Mutex::new(DnsCache::new(16))),
-            router,
-        )),
+        resources: {
+            let mut dns = (*(router)).clone();
+            dns.cache.max_size = 16;
+            crate::dns::fixtures::bound(dns, pool.clone())
+        },
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(
             1,
             Arc::new(crate::routing::Router::new(&[], "direct").unwrap()),
@@ -53,7 +47,6 @@ fn quic_runtime_with_fault(
         transport: pool.clone(),
     });
     let provider = Arc::new(DnsServiceProvider::new(runtime));
-    #[cfg(feature = "native-api")]
     provider.enable_lifecycle();
     (provider, pool)
 }
@@ -104,9 +97,15 @@ async fn failed_and_cancelled_quic_handshakes_keep_adapter_cleanup_in_dns_pause(
             );
             if cancel_handshake {
                 provider.begin_pause();
-                assert!(query.await.unwrap().is_err());
+            }
+            let result = tokio::time::timeout(Duration::from_secs(2), query)
+                .await
+                .expect("query waited for the unpublished worker's release")
+                .unwrap();
+            if cancel_handshake {
+                assert!(result.is_err());
             } else {
-                assert!(query.await.unwrap().unwrap().is_err());
+                assert!(result.unwrap().is_err());
                 provider.begin_pause();
             }
             let pausing = Arc::clone(&provider);
@@ -114,6 +113,10 @@ async fn failed_and_cancelled_quic_handshakes_keep_adapter_cleanup_in_dns_pause(
             tokio::time::timeout(Duration::from_secs(2), fault.dropping.notified())
                 .await
                 .unwrap();
+            assert!(
+                !fault.completed.load(Ordering::Acquire),
+                "worker finished without explicit release"
+            );
             assert_eq!(
                 budget.available_proxy_streams(),
                 0,
@@ -218,7 +221,7 @@ async fn cold_non_raw_upstream_bootstrap_shares_the_two_credit_bound() {
             )
             .unwrap()
         };
-        let endpoints = super::super::SharedQuicEndpoint::new();
+        let endpoints = super::super::dns_drivers();
         let config = insecure_quic_config(match protocol {
             DnsProtocol::Quic => b"doq",
             DnsProtocol::H3 => b"h3",
@@ -384,24 +387,27 @@ async fn non_raw_quic_capacity_precedes_real_trojan_bootstrap() {
             .collect::<Vec<_>>();
         let registry = Arc::new(crate::proxy::ProxyRegistry::default_resolver().unwrap());
         let budget = DnsSocketBudget::new(1);
-        let pool = Arc::new(
-            UpstreamPool::new_with_proxy(
+        let generation =
+            Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&nodes).unwrap());
+        let make_pool = |timeout| {
+            let pool = UpstreamPool::new_with_proxy(
                 &upstreams,
-                empty_router(),
-                Some(registry),
+                Some(registry.clone()),
                 nodes.clone(),
                 vec![],
             )
             .unwrap()
             .with_socket_budget(budget.clone())
-            .with_timeouts(Duration::from_millis(100), Duration::from_secs(1)),
-        );
-        pool.set_runtime_generation(Arc::new(
-            honk_outbound::runtime::OutboundRuntimeRegistry::build(&nodes).unwrap(),
-        ))
-        .unwrap();
+            .with_timeouts(Duration::from_millis(100), timeout);
+            pool.set_runtime_generation(generation.clone()).unwrap();
+            pool
+        };
+        // The slot-owned first dial advances even while this test polls only the contender.
+        // Its credit must remain genuinely occupied past the contender's admission deadline.
+        let first_pool = make_pool(Duration::from_secs(30));
+        let pool = make_pool(Duration::from_millis(250));
         let query = build_dns_query("literal.example", 1);
-        let first = pool.query("upstream-0", &query);
+        let first = first_pool.query("upstream-0", &query);
         let mut first = Box::pin(first);
         let mut packet = [0_u8; 512];
         let mut qtypes = Vec::with_capacity(2);
@@ -432,6 +438,12 @@ async fn non_raw_quic_capacity_precedes_real_trojan_bootstrap() {
             "capacity-blocked second Trojan node emitted a bootstrap packet"
         );
         drop(first);
+        assert_eq!(
+            budget.available_proxy_streams(),
+            0,
+            "zero-waiter prewarm released a live credit"
+        );
+        first_pool.close().await;
         assert_eq!(budget.available_proxy_streams(), 1);
 
         let second = pool.query("upstream-1", &query);
@@ -451,7 +463,7 @@ async fn non_raw_quic_capacity_precedes_real_trojan_bootstrap() {
         assert_eq!(qtypes, [1, 28]);
         assert_eq!(budget.available_proxy_streams(), 0);
         drop(second);
-        assert_eq!(budget.available_proxy_streams(), 1);
         pool.close().await;
+        assert_eq!(budget.available_proxy_streams(), 1);
     }
 }

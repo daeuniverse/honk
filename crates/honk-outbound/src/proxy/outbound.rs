@@ -107,14 +107,10 @@ pub trait TcpOutbound: Send + Sync {
     /// to its server through earlier hops. The carrier's physical connection
     /// owns dial admission and transport observation (`TransportAttached`,
     /// `TransportReady`). This hop still emits its target milestones as a
-    /// direct dial does: `TargetRequestSent` once the carriers below have
-    /// delivered the request, and `TargetConfirmed` once a protocol reply
-    /// confirms the target. Relay tasks of earlier hops (WS bridge, VMess)
-    /// and a gRPC connection driver defer delivery to their physical write;
-    /// a first hop that hands writes to its own session writer (AnyTLS,
-    /// VLESS mux, XHTTP) may report delivery once that writer accepts them.
-    /// A caller chaining several hops suppresses them on every hop but the
-    /// last.
+    /// direct dial does: `TargetRequestSent` after writing and flushing the
+    /// protocol request to its stream, not after physical delivery. Only a
+    /// protocol response can establish `TargetConfirmed`. The chain suppresses
+    /// both milestones on every hop but the last.
     /// Protocols that cannot run over a tunneled stream keep the default, a
     /// [`TunnelUnsupported`] error.
     async fn dial_over(
@@ -202,6 +198,20 @@ pub trait PacketOutbound: Send + Sync {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SharedSourceKey {
+    Shared,
+    Vless(honk_config::node::VlessUdpPath),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SharedSourceContext {
+    pub domain_id: u64,
+    pub client: SocketAddr,
+    pub reply_destination: Option<SocketAddr>,
+    pub packet_source: Option<[u8; 16]>,
+}
+
 /// One association carrying every destination of a client source (the core
 /// `Shared` source transport). Registered only by protocols whose
 /// [`PacketOutbound`] slot also exists; `speculative` preparations must not
@@ -215,6 +225,7 @@ pub trait SharedSourceOutbound: Send + Sync {
         target_domain: Option<&str>,
         connect_timeout: Duration,
         speculative: bool,
+        context: SharedSourceContext,
     ) -> anyhow::Result<PreparedUdpTransport<dyn MultiTargetTransport>>;
 
     /// Shared-source counterpart of [`PacketOutbound::dial_udp_over`].

@@ -13,7 +13,6 @@ type ServerPin = (Box<str>, IpAddr);
 #[derive(Clone, Default)]
 pub struct PinnedServers(Option<Arc<(ServerPin, Option<ServerPin>)>>);
 
-#[cfg(feature = "owned-tasks")]
 impl PinnedServers {
     pub fn new(primary: (&str, IpAddr), secondary: Option<(&str, IpAddr)>) -> Self {
         fn pin((host, ip): (&str, IpAddr)) -> Option<ServerPin> {
@@ -225,7 +224,7 @@ pub struct DialPermit {
 pub(crate) struct CapturedDialScope(
     Arc<DialScope>,
     Option<super::flow_observation::FlowObserver>,
-    #[cfg(feature = "owned-tasks")] Option<std::sync::Weak<super::tasks::TaskOwner>>,
+    Option<std::sync::Weak<super::tasks::TaskOwner>>,
 );
 
 impl CapturedDialScope {
@@ -244,7 +243,6 @@ impl CapturedDialScope {
                 progress: Arc::clone(&self.0.progress),
             }),
             self.1.clone(),
-            #[cfg(feature = "owned-tasks")]
             self.2.clone(),
         )
     }
@@ -257,7 +255,6 @@ impl CapturedDialScope {
         Self(
             DialScope::new(DialAdmission::standalone(), None),
             super::flow_observation::current(),
-            #[cfg(feature = "owned-tasks")]
             super::tasks::capture_owner(),
         )
     }
@@ -275,7 +272,6 @@ impl CapturedDialScope {
         async move {
             let future = DIAL_SCOPE.scope(captured.0, future);
             // Inert builds skip this wrapper so the dial future gains no state.
-            #[cfg(feature = "flow-observation")]
             let future = async {
                 if suppressed || super::flow_observation::is_suppressed() {
                     super::flow_observation::without(future).await
@@ -283,10 +279,7 @@ impl CapturedDialScope {
                     super::flow_observation::scope(captured.1, future).await
                 }
             };
-            #[cfg(feature = "owned-tasks")]
             return super::tasks::scope_owner(captured.2, future).await;
-            #[cfg(not(feature = "owned-tasks"))]
-            future.await
         }
     }
 }
@@ -296,16 +289,12 @@ impl CapturedDialScope {
 #[derive(Clone)]
 pub(crate) struct CapturedDialAdmission(
     DialAdmission,
-    #[cfg(feature = "owned-tasks")] Option<std::sync::Weak<super::tasks::TaskOwner>>,
+    Option<std::sync::Weak<super::tasks::TaskOwner>>,
 );
 
 impl CapturedDialAdmission {
     fn standalone() -> Self {
-        Self(
-            DialAdmission::standalone(),
-            #[cfg(feature = "owned-tasks")]
-            super::tasks::capture_owner(),
-        )
+        Self(DialAdmission::standalone(), super::tasks::capture_owner())
     }
 
     pub(crate) async fn scope<F>(self, future: F) -> F::Output
@@ -314,10 +303,7 @@ impl CapturedDialAdmission {
     {
         let future = DIAL_SCOPE.scope(DialScope::new(self.0, None), future);
         let future = super::flow_observation::without(future);
-        #[cfg(feature = "owned-tasks")]
-        return super::tasks::scope_owner(self.1, future).await;
-        #[cfg(not(feature = "owned-tasks"))]
-        future.await
+        super::tasks::scope_owner(self.1, future).await
     }
 }
 
@@ -327,7 +313,6 @@ pub(crate) fn capture_dial_scope() -> CapturedDialScope {
             CapturedDialScope(
                 Arc::clone(scope),
                 super::flow_observation::current(),
-                #[cfg(feature = "owned-tasks")]
                 super::tasks::capture_owner(),
             )
         })
@@ -337,11 +322,7 @@ pub(crate) fn capture_dial_scope() -> CapturedDialScope {
 pub(crate) fn try_capture_dial_admission() -> Option<CapturedDialAdmission> {
     DIAL_SCOPE
         .try_with(|scope| {
-            CapturedDialAdmission(
-                scope.admission.clone(),
-                #[cfg(feature = "owned-tasks")]
-                super::tasks::capture_owner(),
-            )
+            CapturedDialAdmission(scope.admission.clone(), super::tasks::capture_owner())
         })
         .ok()
 }
@@ -423,7 +404,6 @@ impl OutboundRuntimeRegistry {
     }
 
     /// Pin one configured server while keeping its TLS and request authority.
-    #[cfg(feature = "owned-tasks")]
     pub async fn scope_pinned_dials<F>(&self, host: &str, ip: IpAddr, future: F) -> F::Output
     where
         F: Future,
@@ -433,7 +413,6 @@ impl OutboundRuntimeRegistry {
     }
 
     /// Bind pre-resolved entry addresses to this operation and its session factories.
-    #[cfg(feature = "owned-tasks")]
     pub async fn scope_server_pins<F>(&self, pins: PinnedServers, future: F) -> F::Output
     where
         F: Future,
@@ -481,9 +460,43 @@ impl OutboundRuntimeRegistry {
         for runtime in self.nodes.values() {
             runtime.bind_dial_admission(&CapturedDialAdmission(
                 admission.clone(),
-                #[cfg(feature = "owned-tasks")]
                 runtime.task_owner.as_ref().map(Arc::downgrade),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OutboundRuntimeRegistry;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_dial_permits_cap_concurrent_callers() {
+        let generation = Arc::new(
+            OutboundRuntimeRegistry::build_reusing(&[], 3, None)
+                .unwrap()
+                .0,
+        );
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let generation = Arc::clone(&generation);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            tasks.spawn(async move {
+                let _permit = generation.acquire_dial_permit().await;
+                let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                peak.fetch_max(now, Ordering::AcqRel);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                active.fetch_sub(1, Ordering::AcqRel);
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert_eq!(peak.load(Ordering::Acquire), 3);
     }
 }

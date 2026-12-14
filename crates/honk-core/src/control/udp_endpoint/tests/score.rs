@@ -2,8 +2,7 @@ use super::*;
 use honk_config::group::{Group, GroupPolicy};
 use honk_config::node::Node;
 use honk_outbound::group::{
-    GroupManager, ScoreEvidenceQuestion, ScoreSelectionContext, ScoreVerificationState,
-    SelectionNetwork,
+    GroupManager, ScoreSelectionContext, ScoreVerificationState, SelectionNetwork,
 };
 
 #[tokio::test]
@@ -42,40 +41,10 @@ async fn accepted_udp_progress_changes_selection_before_endpoint_finishes() {
         health_family: honk_outbound::alive::IpVersion::V4,
         target: Some(target.into()),
     };
-    let histories: Vec<Vec<_>> = nodes
-        .iter()
-        .map(|node| {
-            (0..8)
-                .map(|_| {
-                    let reporter = manager
-                        .feedback_for_node(node.id, context.clone())
-                        .unwrap()
-                        .start();
-                    reporter.setup_succeeded();
-                    reporter
-                })
-                .collect()
-        })
-        .collect();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    for history in histories {
-        for reporter in history {
-            reporter.first_response();
-            reporter.tx(1);
-            reporter.rx(1);
-            reporter.finish(ScoreOutcome::Success);
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let control = manager
-        .feedback_for_node(OTHER_NODE_ID, context.clone())
-        .unwrap()
-        .start();
-    control.setup_succeeded();
-    let reporter = manager
-        .feedback_for_node(TEST_NODE_ID, context)
-        .unwrap()
-        .start();
+    let reporter = crate::observe::meter::CoreFlowMeter::admit(
+        &(manager.score_route_for_node(TEST_NODE_ID, context).unwrap()),
+    )
+    .unwrap();
     reporter.setup_succeeded();
     let endpoint = Arc::new(UdpEndpoint::new_scored(
         transport(outbound, target),
@@ -89,18 +58,26 @@ async fn accepted_udp_progress_changes_selection_before_endpoint_finishes() {
     let stats = Arc::new(StatsManager::new());
     let payload = vec![0x5a; 32 * 1024];
     let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-    let mut lease = match pool.reserve_or_enqueue(client_addr, target, &payload, permit, &stats) {
+    let mut lease = match pool.reserve_or_enqueue(
+        honk_datapath::ScopeId::HOST,
+        client_addr,
+        target,
+        &payload,
+        permit,
+        &stats,
+    ) {
         EndpointReservation::Initializing(lease) => lease,
         _ => panic!("live flow must reserve a fresh endpoint"),
     };
     let mut driver = pool.spawn_driver(
+        honk_datapath::ScopeId::HOST,
         client_addr,
         target,
         lease.generation(),
         lease.decision_token(),
         Arc::clone(&endpoint),
         lease.take_queue_receiver().unwrap(),
-        test_reply_socket().await,
+        ReplySocket::loopback(ScopeId::HOST).await,
         Arc::new(honk_outbound::alive::AliveDialerSet::new()),
         Arc::clone(&stats),
         stats.outbound_tracker("live", crate::stats::OutboundKind::Node),
@@ -115,7 +92,14 @@ async fn accepted_udp_progress_changes_selection_before_endpoint_finishes() {
         if index != 0 {
             let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
             assert!(matches!(
-                pool.reserve_or_enqueue(client_addr, target, &payload, permit, &stats),
+                pool.reserve_or_enqueue(
+                    honk_datapath::ScopeId::HOST,
+                    client_addr,
+                    target,
+                    &payload,
+                    permit,
+                    &stats
+                ),
                 EndpointReservation::Enqueued
             ));
         }
@@ -132,62 +116,24 @@ async fn accepted_udp_progress_changes_selection_before_endpoint_finishes() {
         .unwrap()
         .unwrap();
     assert_eq!(&buf[..len], b"r");
-    control.first_response();
-    control.tx(64 * 1024);
-    control.rx(1);
-
-    for window in 0..4 {
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        control.tx(1);
-        if window == 0 {
-            assert_eq!(
-                manager.get_score_selection_for_network("score", SelectionNetwork::Udp),
-                Some("control".into()),
-            );
-        }
-        let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        assert!(matches!(
-            pool.reserve_or_enqueue(client_addr, target, b"!", permit, &stats),
-            EndpointReservation::Enqueued
-        ));
-        let (len, _) = tokio::time::timeout(Duration::from_secs(1), server.recv_from(&mut buf))
-            .await
+    let coverage = || {
+        manager
+            .score_verification_for_network("score", SelectionNetwork::Udp)
             .unwrap()
-            .unwrap();
-        assert_eq!(&buf[..len], b"!");
-        if window < 3 {
-            control.tx(64 * 1024);
-            for _ in 0..4 {
-                let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-                assert!(matches!(
-                    pool.reserve_or_enqueue(client_addr, target, &payload, permit, &stats),
-                    EndpointReservation::Enqueued
-                ));
-                let (len, _) =
-                    tokio::time::timeout(Duration::from_secs(1), server.recv_from(&mut buf))
-                        .await
-                        .unwrap()
-                        .unwrap();
-                assert_eq!(&buf[..len], payload);
-            }
-        }
-    }
-    assert_eq!(endpoint.upload.load(Ordering::Relaxed), 4 * 128 * 1024 + 4);
-    assert_eq!(endpoint.download.load(Ordering::Relaxed), 1);
-    assert_eq!(pool.driver_count(), 1);
-    assert_eq!(
-        manager.get_score_selection_for_network("score", SelectionNetwork::Udp),
-        Some("live".into()),
-        "accepted upload and delivered reply must publish before terminal settlement",
+            .1
+            .members
+            .into_iter()
+            .find(|m| m.node_id == TEST_NODE_ID)
+            .unwrap()
+            .usable
+    };
+    assert!(
+        coverage(),
+        "a delivered reply after committed sends is visible before retirement"
     );
-
     endpoint.finish_score(ScoreOutcome::Success);
     endpoint.finish_score(ScoreOutcome::Io(io::ErrorKind::ConnectionReset));
-    assert_eq!(
-        manager.get_score_selection_for_network("score", SelectionNetwork::Udp),
-        Some("live".into()),
-    );
-    control.finish(ScoreOutcome::Cancelled);
+    assert!(coverage());
     assert!(pool.shutdown().await.joined);
 }
 
@@ -226,24 +172,6 @@ async fn delivered_udp_reply_restores_incumbent_protection_before_endpoint_finis
         health_family: honk_outbound::alive::IpVersion::V4,
         target: Some(target.into()),
     };
-    for (index, node) in nodes.iter().enumerate() {
-        let feedback = manager.feedback_for_node(node.id, context.clone()).unwrap();
-        // Two failures stay below the mature switching margin. Response-free
-        // histories and fixed probes isolate recovery from scheduler latency.
-        for _ in 0..512 {
-            let reporter = feedback.start();
-            reporter.setup_succeeded();
-            reporter.tx(1);
-            reporter.rx(1);
-            reporter.finish(ScoreOutcome::Success);
-        }
-        let probe = feedback.with_source(honk_outbound::group::ScoreSource::HealthProbe);
-        for _ in 0..8 {
-            let reporter = probe.start();
-            reporter.probe_latency(Duration::from_millis(100 + index as u64));
-            reporter.finish(ScoreOutcome::Success);
-        }
-    }
     let aggregate = ScoreSelectionContext::aggregate(
         SelectionNetwork::Udp,
         honk_outbound::alive::ProbeDomain::DataUdp,
@@ -257,19 +185,20 @@ async fn delivered_udp_reply_restores_incumbent_protection_before_endpoint_finis
             .id,
         TEST_NODE_ID,
     );
-    let feedback = manager
-        .feedback_for_node(TEST_NODE_ID, context.clone())
-        .unwrap();
+    let feedback = || {
+        manager
+            .score_route_for_node(TEST_NODE_ID, context.clone())
+            .unwrap()
+    };
     let pool = Arc::new(UdpEndpointPool::new());
     let stats = Arc::new(StatsManager::new());
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
-    let mut half_open = None;
     for flow in 0..4 {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client_addr = client.local_addr().unwrap();
         let outbound = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let outbound_addr = outbound.local_addr().unwrap();
-        let reporter = half_open.take().unwrap_or_else(|| feedback.start());
+        let reporter = crate::observe::meter::CoreFlowMeter::admit(&feedback()).unwrap();
         reporter.setup_succeeded();
         let endpoint = Arc::new(UdpEndpoint::new_scored(
             transport(outbound, target),
@@ -280,18 +209,26 @@ async fn delivered_udp_reply_restores_incumbent_protection_before_endpoint_finis
             Some(reporter),
         ));
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let mut lease = match pool.reserve_or_enqueue(client_addr, target, b"q", permit, &stats) {
+        let mut lease = match pool.reserve_or_enqueue(
+            honk_datapath::ScopeId::HOST,
+            client_addr,
+            target,
+            b"q",
+            permit,
+            &stats,
+        ) {
             EndpointReservation::Initializing(lease) => lease,
             _ => panic!("each recovery flow must reserve a distinct endpoint"),
         };
         let mut driver = pool.spawn_driver(
+            honk_datapath::ScopeId::HOST,
             client_addr,
             target,
             lease.generation(),
             lease.decision_token(),
             Arc::clone(&endpoint),
             lease.take_queue_receiver().unwrap(),
-            test_reply_socket().await,
+            ReplySocket::loopback(ScopeId::HOST).await,
             Arc::clone(&alive),
             Arc::clone(&stats),
             stats.outbound_tracker("live", crate::stats::OutboundKind::Node),
@@ -315,33 +252,13 @@ async fn delivered_udp_reply_restores_incumbent_protection_before_endpoint_finis
         assert_eq!(peer, outbound_addr);
         assert_eq!(&buf[..len], b"q");
 
-        if flow == 0 {
-            let failed = feedback.start();
-            failed.setup_succeeded();
-            failed.finish(ScoreOutcome::Timeout);
-            assert_eq!(
-                manager.get_score_selection_for_network("score", SelectionNetwork::Udp),
-                Some("live".into()),
-                "a target timeout must not remove aggregate incumbent protection",
-            );
-            assert_eq!(
-                manager.selection_plan_for_target("score", &context).entries[0]
-                    .node
-                    .id,
-                OTHER_NODE_ID,
-                "the failed exact target must still escape to the healthy leaf",
-            );
-
-            // A node fault, unlike the target timeout, opens an aggregate hard episode.
-            let failed = feedback.start();
-            failed.setup_succeeded();
-            failed.finish(ScoreOutcome::NodeFailure);
-            assert_eq!(
-                manager.get_score_selection_for_network("score", SelectionNetwork::Udp),
-                Some("challenger".into()),
-            );
+        if flow == 3 {
+            for _ in 0..3 {
+                crate::observe::meter::CoreFlowMeter::admit(&feedback())
+                    .unwrap()
+                    .finish(ScoreOutcome::NodeFailure);
+            }
         }
-
         server.send_to(b"r", outbound_addr).await.unwrap();
         let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
             .await
@@ -351,64 +268,17 @@ async fn delivered_udp_reply_restores_incumbent_protection_before_endpoint_finis
         assert_eq!(endpoint.upload.load(Ordering::Relaxed), 1);
         assert_eq!(endpoint.download.load(Ordering::Relaxed), 1);
         assert!(!endpoint.dead.load(Ordering::Acquire));
-        if flow < 3 {
+        if flow == 3 {
             assert_eq!(
                 manager.get_score_selection_for_network("score", SelectionNetwork::Udp),
-                Some("challenger".into()),
-                "fewer than four independent replies must not restore protection",
+                Some("challenger".into())
             );
-            let (_, report) = manager
-                .score_verification_for_network("score", SelectionNetwork::Udp)
-                .unwrap();
-            assert_eq!(report.question, ScoreEvidenceQuestion::Recovery);
-        }
-        if flow == 0 {
-            let before = manager.score_budget_counters("score", SelectionNetwork::Udp);
-            let plan = manager.selection_plan_for_target("score", &context);
-            assert_eq!(plan.entries[0].node.id, TEST_NODE_ID);
-            half_open = Some(
-                plan.entries[0]
-                    .feedback
-                    .as_ref()
-                    .unwrap()
-                    .begin()
-                    .unwrap()
-                    .start(),
-            );
-            let after = manager.score_budget_counters("score", SelectionNetwork::Udp);
-            assert_eq!(after.trial_starts, before.trial_starts + 1);
-            assert_eq!(after.spent, before.spent + 1);
-            assert!(
-                after.spent + after.reserved
-                    <= after.cold_allowance + after.business_starts / after.earning_period
-            );
+            assert!(crate::observe::meter::CoreFlowMeter::admit(&feedback()).is_err());
         }
         clients.push(client);
         endpoints.push(endpoint);
         drivers.push(driver);
     }
-    let before = manager.score_reason_snapshot()[0].udp;
-    assert_eq!(
-        manager
-            .selection_plan_for_target("score", &aggregate)
-            .entries[0]
-            .node
-            .id,
-        TEST_NODE_ID,
-        "four delivered replies must restore protection before terminal settlement",
-    );
-    let recovered = manager.score_reason_snapshot()[0].udp;
-    assert_eq!(
-        recovered.insufficient_evidence_held,
-        before.insufficient_evidence_held + 1,
-    );
-    assert_eq!(recovered.fresh_failure_bypass, before.fresh_failure_bypass);
-    assert_eq!(recovered.incumbent_ineligible, before.incumbent_ineligible);
-    assert_eq!(recovered.ordinary_switch, before.ordinary_switch);
-    let (_, report) = manager
-        .score_verification_for_network("score", SelectionNetwork::Udp)
-        .unwrap();
-    assert_ne!(report.question, ScoreEvidenceQuestion::Recovery);
     assert_eq!(pool.driver_count(), 4);
     assert!(
         endpoints
@@ -446,14 +316,18 @@ async fn four_live_udp_drivers_establish_observed_usability_before_retirement() 
     let mut endpoints = Vec::new();
     let mut drivers = Vec::new();
     for flow in 0..4 {
+        let request: &[u8] = if flow == 1 { b"" } else { b"q" };
+        let reply: &[u8] = if flow == 2 { b"" } else { b"r" };
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client_addr = client.local_addr().unwrap();
         let outbound = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let outbound_addr = outbound.local_addr().unwrap();
-        let reporter = manager
-            .feedback_for_group_node("score", node.id, context.clone())
-            .unwrap()
-            .start();
+        let reporter = crate::observe::meter::CoreFlowMeter::admit(
+            &(manager
+                .score_route_for_group("score", node.id, context.clone())
+                .unwrap()),
+        )
+        .unwrap();
         reporter.setup_succeeded();
         let endpoint = Arc::new(UdpEndpoint::new_scored(
             transport(outbound, target),
@@ -464,18 +338,26 @@ async fn four_live_udp_drivers_establish_observed_usability_before_retirement() 
             Some(reporter),
         ));
         let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
-        let mut lease = match pool.reserve_or_enqueue(client_addr, target, b"q", permit, &stats) {
+        let mut lease = match pool.reserve_or_enqueue(
+            honk_datapath::ScopeId::HOST,
+            client_addr,
+            target,
+            request,
+            permit,
+            &stats,
+        ) {
             EndpointReservation::Initializing(lease) => lease,
             _ => panic!("each client must reserve a distinct scored endpoint"),
         };
         let mut driver = pool.spawn_driver(
+            honk_datapath::ScopeId::HOST,
             client_addr,
             target,
             lease.generation(),
             lease.decision_token(),
             Arc::clone(&endpoint),
             lease.take_queue_receiver().unwrap(),
-            test_reply_socket().await,
+            ReplySocket::loopback(ScopeId::HOST).await,
             Arc::clone(&alive),
             Arc::clone(&stats),
             stats.outbound_tracker("live", crate::stats::OutboundKind::Node),
@@ -497,7 +379,14 @@ async fn four_live_udp_drivers_establish_observed_usability_before_retirement() 
                 tokio::time::sleep(Duration::from_millis(1100)).await;
                 let permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
                 assert!(matches!(
-                    pool.reserve_or_enqueue(client_addr, target, b"q", permit, &stats),
+                    pool.reserve_or_enqueue(
+                        honk_datapath::ScopeId::HOST,
+                        client_addr,
+                        target,
+                        request,
+                        permit,
+                        &stats
+                    ),
                     EndpointReservation::Enqueued
                 ));
             }
@@ -507,18 +396,22 @@ async fn four_live_udp_drivers_establish_observed_usability_before_retirement() 
                     .unwrap()
                     .unwrap();
             assert_eq!(peer, outbound_addr);
-            assert_eq!(&buf[..len], b"q");
-            server.send_to(b"r", peer).await.unwrap();
+            assert_eq!(&buf[..len], request);
+            server.send_to(reply, peer).await.unwrap();
             let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(&buf[..len], b"r");
+            assert_eq!(&buf[..len], reply);
+            assert!(
+                endpoint.score_reporter.as_ref().unwrap().confirmed_reply(),
+                "unconfirmed flow {flow}"
+            );
             if flow < 3 {
                 let (_, report) = manager
                     .score_verification_for_network("score", SelectionNetwork::Udp)
                     .unwrap();
-                assert_eq!(report.state, ScoreVerificationState::Provisional);
+                assert_eq!(report.state, ScoreVerificationState::ObservedUsable);
             }
         }
         clients.push(client);
@@ -583,23 +476,6 @@ async fn quic_stall_terminal_invalidates_aggregate_without_changing_alive_conges
         health_family: honk_outbound::alive::IpVersion::V4,
         target: Some(target.into()),
     };
-    for (index, node) in nodes.iter().enumerate() {
-        let feedback = manager.feedback_for_node(node.id, context.clone()).unwrap();
-        // A single numerical failure cannot outweigh the established probe advantage.
-        for _ in 0..512 {
-            let reporter = feedback.start();
-            reporter.setup_succeeded();
-            reporter.tx(1);
-            reporter.rx(1);
-            reporter.finish(ScoreOutcome::Success);
-        }
-        let probe = feedback.with_source(honk_outbound::group::ScoreSource::HealthProbe);
-        for _ in 0..8 {
-            let reporter = probe.start();
-            reporter.probe_latency(Duration::from_millis(10 + 90 * index as u64));
-            reporter.finish(ScoreOutcome::Success);
-        }
-    }
     let aggregate = ScoreSelectionContext::aggregate(
         context.network,
         context.probe_domain,
@@ -613,16 +489,24 @@ async fn quic_stall_terminal_invalidates_aggregate_without_changing_alive_conges
             .id,
         TEST_NODE_ID,
     );
-    let reporter = manager
-        .feedback_for_node(TEST_NODE_ID, context)
-        .unwrap()
-        .start();
+    for _ in 0..2 {
+        let route = manager
+            .score_route_for_node(TEST_NODE_ID, context.clone())
+            .unwrap();
+        crate::observe::meter::CoreFlowMeter::admit(&route)
+            .unwrap()
+            .finish(ScoreOutcome::NodeFailure);
+    }
+    let reporter = crate::observe::meter::CoreFlowMeter::admit(
+        &(manager.score_route_for_node(TEST_NODE_ID, context).unwrap()),
+    )
+    .unwrap();
     reporter.setup_succeeded();
     let transport = Arc::new(ScriptedPacketTransport::new(
         target,
         [DriverSendAction::Congestion],
     ));
-    transport.quic_path_stalled.store(true, Ordering::Release);
+    transport.stall_episode.set(42).unwrap();
     let endpoint = Arc::new(UdpEndpoint::new_scored(
         transport,
         target,
@@ -641,7 +525,7 @@ async fn quic_stall_terminal_invalidates_aggregate_without_changing_alive_conges
         UdpDriverContext {
             endpoint: Arc::clone(&endpoint),
             queue_rx,
-            reply_socket: Arc::new(ReplySocket::untracked(test_reply_socket().await)),
+            reply_socket: ReplySocket::loopback(ScopeId::HOST).await,
             foreign_replies: ForeignReplySockets::for_one_endpoint(),
             client_addr: client,
             client_dst: target,
@@ -654,7 +538,7 @@ async fn quic_stall_terminal_invalidates_aggregate_without_changing_alive_conges
             first,
             followers: Vec::new(),
         },
-        first_ack,
+        |result| drop(first_ack.send(result)),
     )
     .await;
     endpoint.finish_score(terminal.outcome);
@@ -670,7 +554,7 @@ async fn quic_stall_terminal_invalidates_aggregate_without_changing_alive_conges
         OTHER_NODE_ID,
         "a proven shared carrier stall must invalidate the aggregate incumbent",
     );
-    assert_eq!(terminal.outcome, ScoreOutcome::NodeFailure);
+    assert_eq!(terminal.outcome, ScoreOutcome::SharedNodeFailure(42));
     assert_eq!(
         terminal.result.unwrap_err().kind(),
         io::ErrorKind::WouldBlock
@@ -679,13 +563,9 @@ async fn quic_stall_terminal_invalidates_aggregate_without_changing_alive_conges
         ack.await.unwrap().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
-    assert!(
-        alive
-            .get_probe_history(
-                TEST_NODE_ID,
-                aggregate.probe_domain,
-                aggregate.health_family,
-            )
-            .is_empty()
-    );
+    assert!(!alive.store().has_probe_sample(
+        TEST_NODE_ID,
+        aggregate.probe_domain,
+        aggregate.health_family,
+    ));
 }

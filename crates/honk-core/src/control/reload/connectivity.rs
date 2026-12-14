@@ -197,47 +197,59 @@ pub(in crate::control) fn publish_group_probe_state(
 
 /// Automatic policy changes cancel captured group/network owners without rebuilding provenance.
 pub(in crate::control) fn install_interrupt_callback(
-    group_manager: &GroupManager,
-    groups: &[honk_config::group::Group],
+    group_manager: &Arc<GroupManager>,
     tracker: &Arc<ConnectionTracker>,
-    diagnostics: &crate::config_diagnostics::SharedDiagnostics,
+    published: &PublishedGenerationHandle,
     generation: u64,
-    #[cfg(feature = "native-api")] native: Option<&Arc<crate::observe::Observation>>,
 ) {
     if group_manager.has_interrupt_connections() {
         tracker.enable_for_interrupts();
     }
-    let identities: std::collections::HashMap<_, _> = groups
-        .iter()
-        .map(|group| (group.name.clone(), group.id.to_string()))
-        .collect();
     let tracker = Arc::clone(tracker);
-    let diagnostics = Arc::clone(diagnostics);
-    #[cfg(feature = "native-api")]
-    let native = native.cloned();
+    let published = published.downgrade();
+    let owner = Arc::downgrade(group_manager);
     group_manager.set_interrupt_callback(Some(Arc::new(move |name, network| {
-        if diagnostics.read().generation != generation {
-            return;
-        }
-        let identity = identities.get(name).cloned();
-        #[cfg(feature = "native-api")]
-        let identity = if let Some(native) = &native {
-            native.catalog.snapshot().groups.get(name).cloned()
-        } else {
-            identity
-        };
-        let Some(identity) = identity else {
+        let Some(current) = published.upgrade().filter(|p| {
+            p.generation == generation && Arc::as_ptr(&p.group_manager) == owner.as_ptr()
+        }) else {
             return;
         };
-        let network = match network {
-            honk_outbound::group::SelectionNetwork::Tcp => "tcp",
-            honk_outbound::group::SelectionNetwork::Udp => "udp",
-        };
-        for selected in tracker.snapshot_group(&identity, Some(network)) {
-            // The transport/removal owner, not this synchronous callback, owns completion.
-            drop(tracker.start_close(selected));
-        }
+        interrupt_captured_owners(&current, &published, &tracker, name, network);
     })));
+}
+
+pub(in crate::control) fn interrupt_captured_owners(
+    current: &PublishedGeneration,
+    published: &WeakPublishedGeneration,
+    tracker: &ConnectionTracker,
+    name: &str,
+    network: honk_outbound::group::SelectionNetwork,
+) {
+    let configured;
+    let identity = if let Some(catalog) = current.catalog.as_deref() {
+        catalog.groups.get(name)
+    } else {
+        configured = current.group_manager.group(name).map(|g| g.id.to_string());
+        configured.as_ref()
+    };
+    let Some(identity) = identity else { return };
+    let network = match network {
+        honk_outbound::group::SelectionNetwork::Tcp => "tcp",
+        honk_outbound::group::SelectionNetwork::Udp => "udp",
+    };
+    let targets = tracker.snapshot_group(identity, Some(network));
+    // A same-generation rebind can register new owners under the same group ID during the scan.
+    if targets.is_empty()
+        || !published.upgrade().is_some_and(|p| {
+            p.generation == current.generation
+                && Arc::ptr_eq(&p.group_manager, &current.group_manager)
+        })
+    {
+        return;
+    }
+    for selected in targets {
+        drop(tracker.start_close(selected));
+    }
 }
 
 /// Wake Selector warming and route-aware connectivity publication after a
@@ -288,7 +300,7 @@ pub(in crate::control) fn extend_route_health_dependencies(
     }
 }
 
-type GroupConnectivity = (u8, u32, u32, bool);
+pub(super) type GroupConnectivity = (u8, u32, u32, bool);
 
 /// A sole TCP leaf with no configured fallback remains a userspace last resort:
 /// suppressing it in TC would prevent real traffic from proving recovery.
@@ -308,11 +320,11 @@ pub(in crate::control) fn group_datapath_alive(
             || group_manager
                 .reachable_leaf_nodes_in_group(&group.name)
                 .iter()
-                .any(|node| alive_set.is_alive_for(node.id, domain, ipver));
+                .any(|node| alive_set.store().is_alive_for(node.id, domain, ipver));
     }
     group_manager.any_udp_leaf_in_group(&group.name, |node| {
         (node.protocol() == NodeProtocol::Block || group_manager.node_carries_udp(node))
-            && alive_set.is_alive_for(node.id, domain, ipver)
+            && alive_set.store().is_alive_for(node.id, domain, ipver)
     })
 }
 
@@ -368,7 +380,7 @@ fn connectivity_snapshot<G: Copy>(
 }
 
 pub(super) fn installed_group_connectivity(
-    ebpf: &dyn EbpfBackend,
+    ebpf: &dyn crate::ebpf::PolicyBackend,
     group_count: usize,
 ) -> anyhow::Result<Vec<GroupConnectivity>> {
     let mut snapshot = Vec::with_capacity(group_count * 6);
@@ -381,7 +393,7 @@ pub(super) fn installed_group_connectivity(
 }
 
 pub(crate) fn publish_group_connectivity(
-    ebpf: &mut dyn EbpfBackend,
+    ebpf: &mut dyn crate::ebpf::PolicyBackend,
     snapshot: &[GroupConnectivity],
 ) -> anyhow::Result<()> {
     for &(outbound, domain, ipver, alive) in snapshot {
@@ -391,7 +403,7 @@ pub(crate) fn publish_group_connectivity(
 }
 
 pub(crate) fn open_group_connectivity(
-    ebpf: &mut dyn EbpfBackend,
+    ebpf: &mut dyn crate::ebpf::PolicyBackend,
     group_count: usize,
 ) -> anyhow::Result<()> {
     visit_group_connectivity_slots(group_count, |outbound, domain, ipver| {
@@ -419,37 +431,39 @@ fn visit_group_connectivity_slots(
 }
 
 impl ControlPlane {
-    /// Rebuild ordinary groups without replacing the DNS generation. If either graph has an
-    /// exit, submit the candidate to [`Self::reload_runtime_config`] without prewriting it.
-    pub async fn reload_group_manager(&self) -> anyhow::Result<()> {
-        let config = self.config.read().await;
-        let score = {
-            let current = self.group_manager.read();
-            anyhow::ensure!(
-                !current.has_exits() && config.groups.iter().all(|g| g.exit.is_none()),
-                "group exits require a full configuration reload"
-            );
-            current.score_state()
-        };
+    /// Rebind ordinary groups without replacing the DNS or transport generation.
+    pub async fn reload_group_manager(
+        &self,
+        expected: &Arc<Config>,
+        config: Arc<Config>,
+    ) -> anyhow::Result<()> {
+        let _reload = self.reload_lock.lock().await;
+        let current = self.published.load();
+        anyhow::ensure!(
+            Arc::ptr_eq(expected, &current.config),
+            "configuration was replaced"
+        );
+        anyhow::ensure!(
+            !current.group_manager.has_exits() && config.groups.iter().all(|g| g.exit.is_none()),
+            "group exits require a full configuration reload"
+        );
+        let score = current.group_manager.score_state();
         let new_gm = Arc::new(GroupManager::with_alive_set_and_score_state(
             &config.groups,
             &config.nodes,
             Some(self.alive_set.clone()),
             score,
         ));
-        let runtimes = self.runtime_registry.read().clone();
-        new_gm.bind_transport_quality(&runtimes);
+        let runtimes = &current.runtime_registry;
+        new_gm.bind_transport_quality(runtimes);
         // Migrate runtime choices before wiring callbacks: migration must
         // not fire persistence or connection interruption.
-        new_gm.migrate_selector_choices_from(&self.group_manager.read());
+        new_gm.migrate_selector_choices_from(&current.group_manager);
         install_interrupt_callback(
             &new_gm,
-            &config.groups,
             &self.connection_tracker,
-            &self.diagnostics,
-            self.diagnostics.read().generation,
-            #[cfg(feature = "native-api")]
-            self.native.as_ref(),
+            &self.published,
+            current.generation,
         );
         let owns_udp_routes = new_gm.has_udp_route_health();
         if owns_udp_routes {
@@ -468,12 +482,17 @@ impl ControlPlane {
         let ((added, removed), probe_wake) = {
             #[cfg(all(test, feature = "clash-api"))]
             let _after_unlock = self.clash_publication_pause.lock().take();
-            let mut group_manager = self.group_manager.write();
+            let _mode = match self.datapath_flags.get() {
+                Some(flags) => Some(flags.publication().await),
+                None => None,
+            };
+            let _backend = self.ebpf.write().await;
+            let mut plan = self.active_routing_plan.write();
             new_gm.publish_score_membership();
             let probe_wake =
                 publish_group_probe_state(&self.alive_set, &new_gm, &idle_groups, &check_urls);
-            let retain_delay = |id: &uuid::Uuid| new_gm.retains_manual_delay(id, &runtimes);
-            let changes = if owns_udp_routes || group_manager.has_udp_route_health() {
+            let retain_delay = |id: &uuid::Uuid| new_gm.retains_manual_delay(id, runtimes);
+            let changes = if owns_udp_routes || current.group_manager.has_udp_route_health() {
                 let changes = self.alive_set.sync_registrations_retaining_routes(
                     targets,
                     retain_delay,
@@ -485,13 +504,17 @@ impl ControlPlane {
                 self.alive_set
                     .sync_registrations_retaining_delays(targets, retain_delay)
             };
-            self.active_routing_plan
-                .write()
-                .rebind_manager(&group_manager, &new_gm, &config);
-            *group_manager = new_gm;
+            plan.rebind_manager(&current.group_manager, &new_gm);
+            self.published.publish(PublishedGeneration {
+                group_manager: new_gm,
+                config: Arc::clone(&config),
+                ..(*current).clone()
+            });
             (changes, probe_wake)
         };
-        drop(config);
+        if let Some(target) = &self.quic_score_target {
+            target.set_needed(crate::control::probers::needs_quic_probe(&config));
+        }
         probe_wake.wake();
         info!(
             "Group manager rebuilt: {} group(s), health checks +{}/-{} node(s)",

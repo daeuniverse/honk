@@ -193,8 +193,6 @@ fn digest_bytes(words: &[u64; 4]) -> [u8; 32] {
     out
 }
 
-/// BLAKE2b with a 32-byte digest and no key (what Go's `blake2b.Sum256`
-/// computes, `salamander.go:50`).
 #[cfg(test)]
 pub(in crate::proxy::hysteria2) fn blake2b256(data: &[u8]) -> [u8; 32] {
     let mut h = blake2b_init();
@@ -222,83 +220,42 @@ pub(in crate::proxy::hysteria2) fn blake2b256(data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn cached_password_matches_wire_hash_and_overlapping_xor() {
-        let data: Vec<_> = (0..101).map(|i| i as u8).collect();
-        let salt = [0x91, 0xc3, 0xff, 0x21, 0x85, 0x90, 0x44, 0x71];
-        for len in 0..=384 {
-            let password: Vec<_> = (0..len).map(|i| (i * 29) as u8).collect();
-            let mut input = password.clone();
-            input.extend(salt);
-            let expected_key = blake2b256(&input);
-            let cipher = Cipher::new(&password);
-            let mut packet = vec![0; data.len() + SALAMANDER_SALT_LEN];
-            cipher.seal(salt, &data, &mut packet);
-            assert_eq!(&packet[..SALAMANDER_SALT_LEN], &salt);
-            assert!(
-                packet[SALAMANDER_SALT_LEN..]
-                    .iter()
-                    .enumerate()
-                    .all(|(i, byte)| { *byte == data[i] ^ expected_key[i % expected_key.len()] }),
-                "password length {len}"
-            );
-            assert_eq!(cipher.open(&mut packet), Some(data.len()));
-            assert_eq!(&packet[..data.len()], data, "password length {len}");
-        }
-    }
-
-    #[test]
-    fn boundary_payload_lengths_short_open_and_debug_redaction() {
-        let password = b"super-secret-salamander-psk";
-        let cipher = Cipher::new(password);
+    fn cipher_matches_salted_digest_at_block_boundaries() {
         let salt = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
-        let mut key_input = password.to_vec();
-        key_input.extend(salt);
-        let expected_key = blake2b256(&key_input);
-
-        for payload_len in [0, 1, 7, 8, 31, 32, 33, 64, 101] {
-            let data: Vec<u8> = (0..payload_len).map(|i| (i * 17 + 3) as u8).collect();
-            let mut packet = vec![0u8; SALAMANDER_SALT_LEN + payload_len];
-            cipher.seal(salt, &data, &mut packet);
-            assert_eq!(&packet[..SALAMANDER_SALT_LEN], &salt);
-            for (i, &byte) in packet[SALAMANDER_SALT_LEN..].iter().enumerate() {
-                assert_eq!(
-                    byte,
-                    data[i] ^ expected_key[i % expected_key.len()],
-                    "payload_len={payload_len}, offset={i}"
+        for n in [0, 1, 119, 120, 121, 128, 256] {
+            let password: Vec<_> = (0..n).map(|i| (i * 31 + 7) as u8).collect();
+            let cipher = Cipher::new(&password);
+            let key = blake2b256(&[&password[..], &salt].concat());
+            for len in [0, 1, 8, 9, 64, 65, 1400] {
+                let data: Vec<_> = (0..len).map(|i| (i * 17 + 3) as u8).collect();
+                let mut packet = vec![0xff; SALAMANDER_SALT_LEN + len];
+                cipher.seal(salt, &data, &mut packet);
+                let (prefix, body) = packet.split_at(SALAMANDER_SALT_LEN);
+                assert_eq!(prefix, salt);
+                assert!(
+                    body.iter()
+                        .enumerate()
+                        .all(|(i, &b)| b == data[i] ^ key[i % 32]),
+                    "password={n} payload={len}"
                 );
+                assert_eq!(cipher.open(&mut packet), (len != 0).then_some(len));
+                assert_eq!(&packet[..len], data);
             }
-            if payload_len == 0 {
-                assert_eq!(cipher.open(&mut packet), None);
-            } else {
-                assert_eq!(cipher.open(&mut packet), Some(payload_len));
-                assert_eq!(&packet[..payload_len], data.as_slice());
-            }
-        }
-
-        for short_len in 0..=SALAMANDER_SALT_LEN {
-            let mut packet = vec![0xab; short_len];
-            assert_eq!(cipher.open(&mut packet), None, "short_len={short_len}");
-        }
-
-        let secret = std::str::from_utf8(password).unwrap();
-        let head0 = cipher.head[0].to_string();
-        let tail0 = cipher.tail[0].to_string();
-        for rendered in [format!("{cipher:?}"), format!("{cipher:#?}")] {
-            assert!(!rendered.contains(secret));
-            assert!(!rendered.contains(&head0));
-            assert!(!rendered.contains(&tail0));
-            assert!(!rendered.contains("tail"));
-            assert!(rendered.contains("SalamanderCipher"));
         }
     }
 
     #[test]
-    #[should_panic]
-    fn seal_panics_on_mismatched_output_length() {
-        let cipher = Cipher::new(b"password");
-        let mut short = [0u8; SALAMANDER_SALT_LEN + 3];
-        cipher.seal([0; SALAMANDER_SALT_LEN], b"four", &mut short);
+    fn short_packets_and_cipher_debug() {
+        let cipher = Cipher::new(b"private-password");
+        for len in 0..=SALAMANDER_SALT_LEN {
+            assert_eq!(cipher.open(&mut [0; SALAMANDER_SALT_LEN][..len]), None);
+        }
+        assert_eq!(format!("{cipher:?}"), "SalamanderCipher { .. }");
+        for n in [9, 11] {
+            assert!(
+                std::panic::catch_unwind(|| cipher.seal([0; 8], b"ab", &mut vec![0; n])).is_err()
+            );
+        }
     }
 }

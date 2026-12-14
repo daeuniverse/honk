@@ -245,7 +245,8 @@ fn udp_admission_checks_captured_owner_with_model_and_stateless_exemptions() {
         ..Default::default()
     };
     let model = UdpFlowOwner::new(0, None).unwrap();
-    let (entry, cached_group) = backend.verify_udp_admission(&key, model).unwrap();
+    let (entry, cached_group, mac) = backend.verify_udp_admission(&key, model).unwrap();
+    assert!(mac.is_none());
     assert!(entry.is_none() && cached_group.is_none());
     assert!(
         backend
@@ -265,7 +266,8 @@ fn udp_admission_checks_captured_owner_with_model_and_stateless_exemptions() {
         let owner = backend
             .udp_flow_owner(7, backend.conn_state_lookup(&key).unwrap())
             .unwrap();
-        let (entry, cached_group) = backend.verify_udp_admission(&key, owner).unwrap();
+        let (entry, cached_group, mac) = backend.verify_udp_admission(&key, owner).unwrap();
+        assert!(mac.is_none());
         assert!(entry.is_some() && cached_group.is_none());
         assert!(
             backend
@@ -294,7 +296,8 @@ fn udp_admission_checks_captured_owner_with_model_and_stateless_exemptions() {
         dst_port: 53,
         ..key
     };
-    let (entry, cached_group) = backend.verify_udp_admission(&stateless, model).unwrap();
+    let (entry, cached_group, mac) = backend.verify_udp_admission(&stateless, model).unwrap();
+    assert!(mac.is_none());
     assert!(entry.is_none() && cached_group.is_none());
     backend.routing_handoffs.get_mut().insert(
         MockEbpfBackend::tuples_key_bytes(&stateless),
@@ -314,7 +317,8 @@ fn udp_admission_checks_captured_owner_with_model_and_stateless_exemptions() {
         .unwrap()
         .result
         .decision_token = 0;
-    let (entry, cached_group) = backend.verify_udp_admission(&stateless, model).unwrap();
+    let (entry, cached_group, mac) = backend.verify_udp_admission(&stateless, model).unwrap();
+    assert!(mac.is_none());
     assert!(entry.is_some() && cached_group.is_none());
 }
 

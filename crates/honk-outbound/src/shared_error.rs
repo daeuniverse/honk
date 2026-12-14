@@ -66,6 +66,31 @@ pub(crate) fn next_episode() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Recovery fences older causes; independent failures above the fence can arrive out of order.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EpisodeFence {
+    floor: u64,
+    recent: [u64; 8],
+    next: u8,
+}
+
+impl EpisodeFence {
+    pub(crate) fn accept(&mut self, id: u64) -> bool {
+        if id <= self.floor || self.recent.contains(&id) {
+            return false;
+        }
+        self.recent[self.next as usize] = id;
+        self.next = (self.next + 1) & 7;
+        true
+    }
+
+    pub(crate) fn fence_recovery(&mut self, barrier: u64) {
+        self.floor = self.floor.max(barrier);
+        self.recent = [0; 8];
+        self.next = 0;
+    }
+}
+
 impl std::fmt::Debug for SharedError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(self.error(), formatter)

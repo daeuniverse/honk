@@ -1,8 +1,6 @@
-//! Node group manager — Selector (manual), URLTest (auto lowest-latency with
-//! separate TCP/UDP selections), LoadBalance (per-group round-robin) and
-//! Fallback (sticky first-alive). Filters dead nodes via `AliveDialerSet`, except
-//! that a sole TCP leaf with no `final` remains a last resort.
-//! Modeled after sing-box outbound groups.
+//! Selector and LoadBalance resolve independently per network. Score, URLTest
+//! and Fallback can prefer the TCP choice among eligible UDP candidates.
+//! A sole TCP leaf with no `final` remains a last resort.
 //!
 //! UDP forwarding candidates need protocol/configuration capability before health
 //! filtering. A capable node with both UDP probe domains explicitly dead remains
@@ -35,15 +33,15 @@ use crate::alive::{AliveDialerSet, IpVersion, ProbeDomain};
 
 use state::{SelectorState, SelectorStorage, UrlTestSelections};
 
-#[cfg(feature = "flow-observation")]
 pub use resolver::GroupSelection;
 pub use score::{
-    ScoreAttempt, ScoreAttribution, ScoreBudgetCounters, ScoreBusinessGuard, ScoreCacheSnapshot,
-    ScoreChallenger, ScoreContinuation, ScoreEvidenceBasis, ScoreEvidenceQuestion, ScoreFeedback,
-    ScoreOutcome, ScorePolicyState, ScoreReasonCounters, ScoreReasonGroupSnapshot, ScoreRelation,
-    ScoreReporter, ScoreSelectionContext, ScoreSource, ScoreTarget, ScoreTrialSource,
-    ScoreValidationAction, ScoreVerificationCounters, ScoreVerificationSnapshot,
-    ScoreVerificationState, ScoreWaitReason,
+    Score, ScoreAttribution, ScoreBudgetCounters, ScoreCacheSnapshot, ScoreChallenger,
+    ScoreEvidenceBasis, ScoreEvidenceQuestion, ScoreFlow, ScoreMemberCoverage,
+    ScoreMemberTelemetry, ScoreOutcome, ScoreReasonCounters, ScoreReasonGroupSnapshot,
+    ScoreRegistry, ScoreRelation, ScoreRoute, ScoreRuntimeTelemetry, ScoreSelectionContext,
+    ScoreSwitchEvent, ScoreSwitchReason, ScoreTarget, ScoreValidationAction,
+    ScoreVerificationCounters, ScoreVerificationSnapshot, ScoreVerificationState, ScoreWaitReason,
+    SpeculativeIneligible, SpeculativeScore,
 };
 #[cfg(test)]
 pub use state::SelectorChoices;
@@ -57,9 +55,8 @@ pub use state::{
 /// keeps the group graph acyclic; this bound (plus the per-resolution
 /// visited set) is defense in depth against pathological configs.
 pub use honk_config::group::MAX_GROUP_DEPTH;
-const _: () = assert!(MAX_GROUP_DEPTH <= u8::BITS as usize);
 
-/// Network dimension for independent group selections.
+/// Network dimension of group selection state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SelectionNetwork {
     Tcp,
@@ -112,7 +109,7 @@ pub struct ScoreSelectionEntry<'a> {
     /// The route through group exits, when `node` dials as its leaf.
     pub route: Option<Box<honk_config::route::Route>>,
     pub collapse: ExitCollapse,
-    pub feedback: Option<ScoreAttempt>,
+    pub feedback: Option<ScoreRoute>,
     /// Selected groups from outermost to innermost, followed by the selected member name.
     pub selection_chain: Vec<String>,
     /// Owners of traversed group-valued finals and the node-valued final of a routed UDP plan.
@@ -139,6 +136,7 @@ enum SelectionEffects {
     PeekWithHealthFallback,
     /// Internal full-view preflight; derive Score membership without committing it.
     Preview,
+    PreviewWithHealthFallback,
 }
 
 impl SelectionEffects {
@@ -147,12 +145,12 @@ impl SelectionEffects {
     }
 
     fn prepares_score(self) -> bool {
-        self.applies() || self == Self::Preview
+        self.applies() || matches!(self, Self::Preview | Self::PreviewWithHealthFallback)
     }
 
     fn peek(self) -> Self {
         match self {
-            Self::Preview => Self::Preview,
+            Self::Preview | Self::PreviewWithHealthFallback => self,
             _ if self.health_fallback() => Self::PeekWithHealthFallback,
             _ => Self::Peek,
         }
@@ -161,19 +159,12 @@ impl SelectionEffects {
     fn health_fallback(self) -> bool {
         matches!(
             self,
-            Self::ApplyWithHealthFallback | Self::PeekWithHealthFallback
+            Self::ApplyWithHealthFallback
+                | Self::PeekWithHealthFallback
+                | Self::PreviewWithHealthFallback
         )
     }
 }
-
-/// Shared, hot-swappable handle to the current [`GroupManager`].
-///
-/// The outer cell is stable and cloned into the control plane, per-
-/// connection handles, and the clash API; a config reload swaps the inner
-/// `Arc` so every holder sees the rebuilt manager at once. Reads are
-/// effectively uncontended (reloads are rare), so a `parking_lot` RwLock
-/// keeps the hot path cheap.
-pub type SharedGroupManager = Arc<parking_lot::RwLock<Arc<GroupManager>>>;
 
 /// Display tags may be shared by distinct nodes; retain the concrete member.
 #[derive(Clone, Copy)]
@@ -201,19 +192,36 @@ impl<'a> GroupMember<'a> {
 /// A leaf and its immediate member path, independent of display-name collisions.
 #[derive(Debug, Clone)]
 struct Candidate<'a> {
+    trace_row: Option<u8>,
+    child_trace: (std::ops::Range<u8>, bool),
     /// `None` is a direct member; a subgroup may resolve to the same physical leaf.
     via: Option<&'a Group>,
     /// Leaf node that would actually be dialed.
     node: &'a Node,
-    attribution: Vec<&'a str>,
-    /// Pool obligations aligned with `attribution`, excluding each owner's explicit final or pin.
-    pool_bound: u8,
+    attribution: Vec<(&'a str, score::PoolBinding, bool)>,
     selection_chain: Vec<&'a str>,
     /// Whether a group on `selection_chain` has an exit. Without one the
     /// candidate dials its leaf, and no exit check has to look it up.
     exit_on_path: bool,
+    ephemeral_pick: bool,
     final_owners: Vec<&'a str>,
-    score_work: Vec<Arc<score::budget::Work>>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum ScorePin {
+    #[default]
+    Unpinned,
+    Node(uuid::Uuid),
+    Subgroup,
+}
+
+#[derive(Clone, Copy, Default)]
+enum PoolPreferred {
+    #[default]
+    None,
+    Admit(uuid::Uuid),
+    Retain(uuid::Uuid),
+    Defer(uuid::Uuid),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -221,10 +229,46 @@ struct ScoreView<'a, 'node> {
     origins: &'a [Candidate<'node>],
     health_filtered: Option<&'a UniqueCandidateIds>,
     withdrawn: &'a [&'a str],
-    preview: bool,
+    tcp_fallback: score::selection::TcpFallbackMode,
+    retry: bool,
+    relay: bool,
+    canonical: bool,
+    commit_affinity_only: bool,
+    preferred: Option<uuid::Uuid>,
+    pinned_via: Option<&'node str>,
 }
 
 impl<'a> Candidate<'a> {
+    fn direct(node: &'a Node) -> Self {
+        Self {
+            trace_row: None,
+            child_trace: Default::default(),
+            via: None,
+            node,
+            attribution: Vec::new(),
+            selection_chain: vec![node.name.as_str()],
+            exit_on_path: false,
+            ephemeral_pick: false,
+            final_owners: Vec::new(),
+        }
+    }
+
+    fn matches_leaf(&self, id: uuid::Uuid, via: Option<&str>) -> bool {
+        self.node.id == id && via.is_none_or(|v| self.via.is_some_and(|g| g.name == v))
+    }
+
+    fn sample<'t>(
+        &self,
+        trace: Option<&'t mut GroupTrace>,
+    ) -> (&'a str, Option<&'t mut observation::CandidateFacts>) {
+        (
+            self.tag(),
+            trace.and_then(GroupTrace::row).and_then(|row| {
+                Some(&mut row.candidates.get_mut(usize::from(self.trace_row?))?.facts)
+            }),
+        )
+    }
+
     fn member(&self) -> GroupMember<'a> {
         match self.via {
             Some(group) => GroupMember::Group(group),
@@ -299,6 +343,7 @@ fn removed_unique_candidates(
 /// whether selection from it can produce a route (`Exits::build`), and its
 /// lazily cached lock-free idle-activity slot.
 struct ManagedGroup {
+    score: Option<score::Shards>,
     group: Group,
     routes: bool,
     udp_chain: bool,
@@ -341,7 +386,7 @@ pub struct GroupManager {
     selector_change_callback: RwLock<Option<SelectorChangeCallback>>,
     /// Invoked on selection changes for groups with interrupt_connections.
     interrupt_callback: RwLock<Option<InterruptCallback>>,
-    score_state: Arc<ScorePolicyState>,
+    score_state: Arc<ScoreRegistry>,
     score_authority: Arc<score::ScoreAuthority>,
     transport_quality: RwLock<Vec<score::TransportQualitySource>>,
     /// Exit edges, only when some group has an `exit`.
@@ -351,21 +396,6 @@ pub struct GroupManager {
 }
 
 impl GroupManager {
-    pub fn score_reason_snapshot(&self) -> Vec<ScoreReasonGroupSnapshot> {
-        let mut group_names: Vec<_> = self
-            .groups
-            .values()
-            .filter(|entry| entry.group.policy == GroupPolicy::Score)
-            .map(|entry| entry.group.name.clone())
-            .collect();
-        group_names.sort_unstable();
-        self.score_state.reason_snapshot(group_names)
-    }
-
-    pub fn score_cache_snapshot(&self) -> ScoreCacheSnapshot {
-        self.score_state.cache_snapshot()
-    }
-
     pub fn new(groups: &[Group], nodes: &[Node]) -> Self {
         Self::with_alive_set(groups, nodes, None)
     }
@@ -375,7 +405,7 @@ impl GroupManager {
         nodes: &[Node],
         alive_set: Option<Arc<AliveDialerSet>>,
     ) -> Self {
-        let score_state = Arc::new(ScorePolicyState::default());
+        let score_state = Arc::new(ScoreRegistry::default());
         let manager = Self::with_alive_set_and_score_state(groups, nodes, alive_set, score_state);
         manager.publish_score_membership();
         manager
@@ -385,12 +415,14 @@ impl GroupManager {
         groups: &[Group],
         nodes: &[Node],
         alive_set: Option<Arc<AliveDialerSet>>,
-        score_state: Arc<ScorePolicyState>,
+        score_state: Arc<ScoreRegistry>,
     ) -> Self {
         let mut managed: HashMap<String, ManagedGroup> = groups
             .iter()
             .map(|group| {
                 let entry = ManagedGroup {
+                    score: (group.policy == GroupPolicy::Score)
+                        .then(|| score_state.shards(&group.name)),
                     group: group.clone(),
                     routes: false,
                     udp_chain: false,
@@ -438,7 +470,7 @@ impl GroupManager {
             selector_change_callback: RwLock::new(None),
             interrupt_callback: RwLock::new(None),
             score_state,
-            score_authority: Arc::new(score::ScoreAuthority),
+            score_authority: Arc::new(score::ScoreAuthority::default()),
             transport_quality: RwLock::new(Vec::new()),
         };
         if has_chains {
@@ -620,7 +652,7 @@ impl GroupManager {
             group,
             Some(&entry.idle_activity),
             &context,
-            &mut Vec::new(),
+            (&mut Vec::new(), None),
             0,
             effects,
             score::selection::ScoreSelectionRules {
@@ -673,13 +705,7 @@ impl GroupManager {
             .find(|node| node.name == name)
     }
 
-    /// Wrap this manager into a [`SharedGroupManager`] cell (see the type's
-    /// docs for the hot-swap semantics).
-    pub fn into_shared(self) -> SharedGroupManager {
-        Arc::new(parking_lot::RwLock::new(Arc::new(self)))
-    }
-
-    /// Alive UDP leaves of a group ordered by latency (best first), capped at
+    /// Alive UDP leaves ordered by preference, then latency, capped at
     /// `limit`. Used by the periodic UDP warm coordinator to pre-dial the
     /// top-N leaves per group after each probe cycle. Peek semantics: no
     /// activity marks, no cache writes.
@@ -727,10 +753,18 @@ impl GroupManager {
             depth,
             SelectionEffects::Peek,
         );
+        let affinity = group.tcp_udp_affinity
+            && matches!(
+                group.policy,
+                GroupPolicy::Score | GroupPolicy::URLTest | GroupPolicy::Fallback
+            );
+        let selected = (routes || affinity)
+            .then(|| self.selector_member(group, SelectionNetwork::Udp))
+            .flatten();
+        if let Some(member) = selected {
+            candidates.retain(|c| Self::same_member(member, c.member()));
+        }
         if routes {
-            if let Some(selected) = self.selector_member(group, SelectionNetwork::Udp) {
-                candidates.retain(|candidate| Self::same_member(selected, candidate.member()));
-            }
             candidates.retain(|candidate| {
                 let path = candidate
                     .selection_chain
@@ -746,17 +780,18 @@ impl GroupManager {
                 )
             });
         }
-        let candidates = self.filter_alive_candidates(
-            candidates,
+        let len = self.filter_alive_candidates(
+            &mut candidates,
             ProbeDomain::DataUdp,
             ipver,
             group,
-            visited,
+            (visited, None),
             score::selection::ScoreSelectionRules {
                 routes,
                 ..Default::default()
             },
         );
+        candidates.truncate(len);
         if candidates.is_empty() {
             return match self.final_member(group) {
                 Some(GroupMember::Node(node)) => {
@@ -786,12 +821,35 @@ impl GroupManager {
                 None => Vec::new(),
             };
         }
-        let ordered = self.order_by_latency(
+        let mut ordered = self.order_by_latency(
             candidates,
             SelectionNetwork::Udp,
             ipver,
-            group.check_url.as_deref(),
+            (group.check_url.as_deref(), None),
         );
+        if selected.is_none() {
+            let preferred = if let Some(udp) = self.shard(&group.name, SelectionNetwork::Udp) {
+                let (id, via) = self.score_tcp_affinity_target(group, &ordered, None);
+                let s = udp.lock();
+                if s.current(&self.score_authority) {
+                    ordered.sort_by_key(|c| {
+                        s.members.get(&c.node.id).is_some_and(|m| m.data_udp_failed)
+                    });
+                    id.filter(|&id| s.affinity_ready(id, Instant::now()))
+                        .and_then(|id| ordered.iter().position(|c| c.matches_leaf(id, via)))
+                } else {
+                    None
+                }
+            } else if affinity {
+                self.member_affinity(group, &ordered, None, ipver)
+                    .map(|(i, _)| i)
+            } else {
+                None
+            };
+            if let Some(index) = preferred {
+                ordered[..=index].rotate_right(1);
+            }
+        }
         ordered.into_iter().take(limit).map(|c| c.node).collect()
     }
 
@@ -800,16 +858,17 @@ impl GroupManager {
     /// merged per-group candidate lists by this to enforce its process-wide
     /// cap on the globally fastest leaves.
     pub fn udp_latency(&self, node: &Node, ipver: IpVersion) -> Duration {
-        self.node_latency(node, SelectionNetwork::Udp, ipver, None, &node.name)
+        self.node_latency(node, SelectionNetwork::Udp, ipver, None, (&node.name, None))
     }
 }
 
 mod exit;
 mod filter;
 pub mod observation;
+use observation::GroupTrace;
 mod policy;
 mod resolver;
-mod score;
+pub(crate) mod score;
 mod state;
 mod target;
 

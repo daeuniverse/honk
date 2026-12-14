@@ -26,7 +26,7 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `protocol` | enum | `ss` | 从分享链接协议方案派生；链式节点为 `chain`。 |
 | `address` | string | `""` | 从链接解析的 `host:port`；它不补充缺失的端口。 |
 | `host` | string | `""` | 显式服务端主机；否则 `Node::host()` 从 `address` 派生。 |
-| `port` | u16 | `0` | 服务端端口；URL 形链接省略端口时使用 `443`，v2rayN VMess 载荷则必须带有效端口。 |
+| `port` | u16 | `0` | 服务端端口；WireGuard 必须显式提供非零端口，其他 URL 形链接省略端口时使用 `443`，v2rayN VMess 载荷则必须带有效端口。 |
 | `username` / `password` | string? | `null` | 协议凭据；扁平 VMess 和 VLESS 从 `password` 读取用户 UUID。 |
 | `encryption` | string? | `null` | SS/VMess 加密方式或 VLESS Encryption 客户端字符串；Shadowsocks 省略时在拨号阶段回退到 `aes-128-gcm`。见 [Encryption](#encryption)。 |
 | `packet_encoding` | `VlessUdpEncoding` | VLESS 为 `auto` | VLESS 回退编码：`auto`、`native`、`xudp` 或 `uot-v2`；规范 URI 的 `packetEncoding=none` 映射为 `native`。 |
@@ -38,8 +38,8 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `tls_alpn` | string[] | `[]` | AnyTLS 与 TCP 传输的 Trojan/VMess/VLESS 使用的裸 TCP TLS ALPN 名称。见 [`tls_alpn`](#tls_alpn)。 |
 | `skip_cert_verify` | bool | `false` | 由 `allowInsecure`、`allow_insecure` 和 `insecure` 声明得出的证书校验旁路。见 [`skip_cert_verify`](#skip_cert_verify)。 |
 | `ech_enabled` | bool | `false` | 存在静态 ECH 配置，或 `ech=1`/`true`。 |
-| `ech_config` | string? | `null` | 来自 `ech_config`、`echconfig` 或 `ech=<base64>` 的 Base64 编码 RFC 9849 `ECHConfigList`（解码后最多 65,537 字节）。 |
-| `ech_config_path` | string? | `null` | 结构化 loader 中指向 Base64 编码 RFC 9849 `ECHConfigList` 的路径；不是分享链接查询参数。 |
+| `ech_config` | string? | `null` | 来自 `ech_config` 或 `echconfig` 的 Base64 ECHConfigList。 |
+| `ech_config_path` | string? | `null` | 结构化 loader 中指向 base64 ECHConfigList 的路径；不是分享链接查询参数。 |
 | `reality_public_key` | string? | `null` | 来自 `pbk` 的 REALITY X25519 public key。 |
 | `reality_short_id` | string? | `null` | 来自 `sid` 的 REALITY short ID。 |
 | `reality_spider_x` | string? | `null` | 存储的 `spx`；REALITY 链接默认设为 `/`。 |
@@ -54,8 +54,8 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `hy2_up_mbps` / `hy2_down_mbps` | u32? | `null` | Hysteria2 brutal 发送端与接收端带宽提示。 |
 | `hy2_port_hopping` / `hy2_hop_interval` | string? / u64? | `null` | Hysteria2 `mport` 端口列表与 `mhop` 跳跃秒数。见 [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval)。 |
 | `hy2_init_stream_recv_window` / `hy2_init_conn_recv_window` | u64? | `null` | Hysteria2 QUIC 接收窗口。见 [`hy2_init_stream_recv_window` / `hy2_init_conn_recv_window`](#hy2_init_stream_recv_window--hy2_init_conn_recv_window)。 |
-| `hy2_disable_mtu_discovery` | bool? | `null` | Hysteria2 专用的 `quic_disable_mtu_discovery` 兼容别名。两个布尔值冲突时，honk 拒绝该节点。值为 `true` 时输出两个键。值为 `false` 时，JSON 和 YAML 只输出值为 `null` 的旧键，TOML 省略两个键。 |
-| `quic_disable_mtu_discovery` | bool | `false`（输出时省略） | 关闭 Hysteria2、TUIC 和 Juicity 的 QUIC 路径 MTU 发现。 |
+| `hy2_disable_mtu_discovery` | bool? | `null` | Hysteria2 兼容别名，对应 `quic_disable_mtu_discovery`。 |
+| `quic_disable_mtu_discovery` | bool | `false` | 停止 Hysteria2、TUIC 和 Juicity 的路径 MTU 探测。 |
 | `quic_mtu` | u16? | `null` | 来自 `mtu` 的 QUIC UDP 载荷大小。见 [`quic_mtu`](#quic_mtu)。 |
 | `tls_pin_sha256` | string? | `null` | 来自 `pinSHA256` 或 `pin_sha256` 的叶证书 SHA-256 pin。见 [`tls_pin_sha256`](#tls_pin_sha256)。 |
 | `tuic_uuid` / `tuic_password` | string? | `null` | TUIC 凭据；扁平字段须与 `username` / `password` 一致。 |
@@ -67,6 +67,13 @@ Node 模型包含下列字段。分享链接会从协议方案、userinfo、地�
 | `anytls_idle_session_check_interval` | u64? | `null` | 解析后的 `idle_session_check_interval` 秒数；当前运行时 janitor 周期仍固定为 30 秒。 |
 | `anytls_idle_session_timeout` | u64? | `null` | 来自 `idle_session_timeout` 的空闲驱逐；有效默认值 30 秒。 |
 | `hops` | string[] | 省略 | 链式节点从入口到出口的各跳节点名。其他协议携带非空列表时，honk 会移除该列表并发出警告。 |
+| `wg_private_key` / `wg_public_key` | base64 string | WireGuard 必填 | 本地私钥和唯一 peer 的公钥；各自必须解码为恰好 32 字节 |
+| `wg_preshared_key` | base64 string? | null | 可选的 32 字节 peer PSK；全零等同于省略 |
+| `wg_addresses` | string[] | WireGuard 必填 | 至少一个隧道地址，至多一个 IPv4 和一个 IPv6；接受有效前缀后缀，去除前缀但不掩码主机地址 |
+| `wg_mtu` | u16 | `1420` | 内层 IP MTU；配置 IPv6 地址时范围 `1280..=65472`，仅 IPv4 时 `576..=65472`（65472 是补齐并加密后的数据报仍能装进一个 IPv4 UDP 载荷的最大值）；零和越界值会拒绝 |
+| `wg_keepalive` | u16? | null | Persistent keepalive 秒数；`0` 表示关闭 |
+| `wg_reserved` | byte[3]? | null | WARP 客户端标识；driver 将其保留在报文头第 1–3 字节；全零等同于省略 |
+| `wg_allowed_ips` | CIDR string[] | `["0.0.0.0/0", "::/0"]` | 唯一 peer 的目的/来源前缀；派生身份前掩码主机位、排序并去重；显式空列表会拒绝 |
 | `mark` | u32? | `null` | 结构化模型中的出站 `SO_MARK`；不是 dae 分享链接查询参数。 |
 | `tags` | string[] | `[]` | 分类元数据；不是 dae 分享链接查询参数。 |
 | `subscription_id` / `group_id` | UUID? | `null` | 导入与运行时归属元数据。 |
@@ -144,15 +151,19 @@ conn 窗口同时是每连接内存预算，因此慢消费者最多缓冲约 3 
 
 ### `quic_mtu`
 
-用 `mtu` 设置 QUIC UDP 载荷大小。取 1200 到 65527 之间的整数。通告的接收大小默认为 `1252`，范围相同。
+省略 `mtu` 时，直连 QUIC socket 的发送初值为 1252 字节，接收通告上限为 65527 字节（Hysteria2 Salamander 混淆时为 65519）。显式 `mtu`（1200–65527）同时限制发送初值和接收通告；Salamander 为 8 字节盐值预留空间，两者均不超过 65519。路径 MTU 发现可能限制实际发送大小。经由数据报载体时，收发均采用配置预算（省略时为 1252）与载体上限中的较小值，再扣除过滤器开销；不足以容纳 1200 字节 QUIC Initial 的载体会被拒绝。
 
-默认发送 MTU 从 1200 字节开始，可通过路径 MTU 发现增大。显式设置 `mtu` 会同时指定初始 UDP 载荷大小和探测上限。将 `quic_disable_mtu_discovery` 设为 `true` 后，客户端停止发送路径 MTU 探测包。
+`quic_disable_mtu_discovery` 只控制探测，不改变接收上限或 GSO 启用条件。
+Hysteria2 的新旧扁平字段必须一致。为真时写出两个字段；为假时省略新字段，旧字段在 JSON/YAML 中保留 `null`，在 TOML 中省略。
+TUIC 和 Juicity 忽略旧字段并告警。其他协议丢弃两个字段，即使显式设为 `false` 也会告警。
 
-大于 1252 时在常规 socket 上启用 GSO；在 Linux 上也对 Hysteria2 混淆和跳端口 socket 启用 GSO（受最多 16 个 segment 和 65,507 字节 UDP 批量上限双重限制，不支持时自动回退为单包发送）。`HONK_QUIC_GSO=0` 强制关闭 GSO。
+分享链接依次查找 `disablePathMTUDiscovery`、`disable_mtu_discovery`、`disable-mtu-discovery`。
+取首个存在的键，同名键取最后一次。只有 `1` 或不区分大小写的 `true` 关闭探测，不去除空格。
+仅在关闭探测时导出 `disablePathMTUDiscovery=1`。切换该项不改变节点 ID，但会重建运行时。
+
+大于 1252 时在常规 socket 上启用 GSO，但不包括 Hysteria2 混淆和跳端口 socket。`HONK_QUIC_GSO=0` 强制关闭 GSO。GSO 返回 `EMSGSIZE` 后，该连接改用不分段发送。
 
 分享链接里格式错误或超出范围的 `mtu` 会被忽略，不会使链接被拒绝。
-
-Hysteria2、TUIC 和 Juicity 分享链接依次查找 `disablePathMTUDiscovery`、`disable_mtu_discovery` 和 `disable-mtu-discovery`。优先使用第一个存在的参数名，同名参数取最后一次出现的值。值为 `1` 或 `true` 时关闭发现，`true` 忽略 ASCII 大小写。其他值均按 `false` 接受，包括空字符串和带首尾空白的 `true`。
 
 ```dae
 node {
@@ -186,18 +197,16 @@ VMess 和 VLESS 从 `password` 读取用户 UUID；`id` 是节点身份，不是
 
 VLESS 扁平输入已删除 `vless_mode`，改用 `network` 表示数据包权限、`packet_encoding` 表示回退、`multiplex` 表示 carrier 选择。只要原始输入中出现该字段，节点就会被拒绝，包括值为 `null` 或任一旧版已知拼写。唯一保留的 `vless_mode: "legacy"` 是非 VLESS 扁平格式序列化时使用的兼容占位字段。它不配置 VLESS，非 VLESS 行为与身份保持不变。
 
-honk 在移除不兼容字段前比较以下扁平字段别名。
+扁平凭据别名在移除不兼容字段前比较：
 
 | 协议 | 必须一致的别名 |
 | --- | --- |
-| Hysteria2 | `hy2_auth` / `password`，`hy2_disable_mtu_discovery` / `quic_disable_mtu_discovery` |
+| Hysteria2 | `hy2_auth` / `password` |
 | TUIC | `tuic_uuid` / `username`；`tuic_password` / `password` |
 | Juicity | `juicity_uuid` / `username`；`juicity_password` / `password` |
 | AnyTLS | `password` / `anytls_password` |
 
 缺失或 null 表示未提供。已提供的字符串须逐字节一致，空字符串和首尾空格也参与比较。空凭据仍须满足对应协议的要求。扁平凭据字段仍须使用字符串；数字转换仅适用于订阅导入。
-
-TUIC 和 Juicity 会移除 `hy2_disable_mtu_discovery`。非 QUIC 协议会移除两个 MTU 发现字段。即使字段值为 `false`，`incompatible-node-fields` 警告也会列出被移除的布尔字段。
 
 新增 `tls_alpn` 字段不沿用旧字段剥离规则；见 [`tls_alpn`](#tls_alpn)。
 
@@ -295,6 +304,8 @@ XHTTP 身份还包含有效的 TLS/明文安全配置，以及全部已接受的
 
 WebSocket 的非空规范 header map 也参与身份派生。header 名称大小写、插入顺序与等值别名不改变身份，值不同则改变身份；省略或空 map 保留原有身份。
 
+WireGuard 身份包含规范化的端点 host/port、解码后的私钥/公钥/预共享密钥、本地隧道主机地址、reserved 字节、已掩码/排序/去重的 allowed IPs，以及有效 UDP 权限。数字端点表示和 DNS ASCII 大小写会规范化；接口前缀不改变身份。全零 PSK 或 reserved 等同于省略。MTU 和 persistent keepalive 仅调优同一个认证 peer，不选择另一条拨号路径，因此不参与身份；显示名称、tags、mark 和来源元数据同样不参与。其他协议已有的身份规则不变。
+
 拼接前，每个原始凭据字段、拨号形态字段和有效的 `host` 值都会将 `\` 转义为 `\\`，将 `|` 转义为 `\|`。拼接后的指纹不再转义。通过 `Config::validate` 的节点，不同身份字段必然产生不同的 hash 输入。完整配置校验拒绝的节点不受此保证，即使 `Node::from_share_link` 能为其派生 ID。
 
 **破坏性升级：** 所有成功重新派生身份的 VLESS 节点都会获得新 ID，包括从未填写 `vless_mode`、关闭 UDP 或设置 ALPN 的节点。以 ID 为 key 的健康、预热及 session 状态会重新建立。同一次迁移里，其他协议只在一种情况下改变 ID：上文用 `|` 拼接的身份字段中含有 `|` 或 `\`。ALPN 使用独立的 JSON 子 UUID 步骤，因此只有 ALPN 含这两个字符时，不会触发该变化。
@@ -328,6 +339,7 @@ Auto、native、XUDP、Mux.Cool 与关闭 UDP 的节点 ID 不变。直接选择
 | `tuic` | — | 是 | 是 | QUIC 上的 TUIC v5 |
 | `juicity` | — | 是 | 是 | QUIC 上的 Juicity |
 | `anytls` | — | 是 | 是* | 多路复用 TLS session 与 UoT v2 |
+| `wireguard` | `wg` | 是 | 是* | 单 peer IPv4/IPv6 用户态隧道；目标按地址拨号，且必须落在 peer 的 allowed IPs 内 |
 | `direct` | — | 是 | 是 | 保留的内置直连出站；没有分享链接协议方案 |
 | `block` | — | 否 | 否 | 保留的内置拒绝出站；没有分享链接协议方案 |
 | `chain` | — | 是 | 需要合格的前序跳和出口 | 按顺序经过两个至四个节点拨号。见[链式节点](#链式节点)。 |
@@ -339,6 +351,11 @@ Auto、native、XUDP、Mux.Cool 与关闭 UDP 的节点 ID 不变。直接选择
 | AnyTLS | 拒绝超过 16 KiB 的载荷，与 anytls-go 0.0.13 的中继缓冲区一致。非连接模式 UoT v2 逐数据报携带目的地和服务端的真实源地址。一条流服务一个客户端源的全部目的地；未经请求的回复也保留真实源地址。 |
 | Trojan | 每个客户端源使用一条 associate 流承载全部目的地，返回每个回复的真实源地址。配合服务端可获得 EIM/EIF 行为。各目的地共享队头阻塞，且流故障会影响全部目的地。 |
 | VMess UoT v2 | 带地址的数据报通过 VMess TCP 流传输。与 sing-box 1.12.4 入站的回环测试覆盖单跳 VMess 和 SOCKS5 → VMess 链。 |
+
+
+WireGuard 使用相同的 `network` 数据包权限：省略、`udp` 或 `tcp,udp` 允许 UDP，`tcp` 关闭 UDP；这不会禁止 TCP。隧道内是三层网络：TCP/UDP 目标按数字地址连接（目标域名只是元数据，不会在远端解析），并且必须落在 `wg_allowed_ips` 内，否则该流被拒绝，且不发送任何报文——TCP 视为目标失败，UDP 视为 policy 拒绝。目标所属 IP 族若没有配置隧道地址，TCP 拨号与 UDP 关联打开同样在握手开始前被拒绝，视为目标失败。peer 从 `wg_allowed_ips` 之外发来的数据报会被丢弃。隧道内的 RST 或 ICMP 不可达是目标的拒绝；握手未完成，或会话过期、隧道在流使用期间丢失，则是节点失败。认证失败的数据报被静默丢弃，不计入节点。隧道由密钥对加上按原样书写的端点主机与端口标识：隧道设置（包括 MTU 与 keepalive）完全相同的所有 runtime 共享同一条活动隧道，因为到同一 peer 的相同密钥对的两个会话会使彼此的握手失效。密钥对与端点相同但设置不同的节点会替换活动隧道，并以 runtime 已关闭错误关闭其上的流（这不是节点失败）；因此共享密钥对与端点的节点必须在所有隧道设置上一致，否则会不断互相替换。同一密钥对用于不同端点（WARP 式列表）则是相互独立的隧道。端点按书写形式比较：主机名与其解析出的 IP 地址，或同一服务器的 IPv4 与 IPv6 字面量，是不同的端点，会建立各自独立的隧道与会话。参见 [WireGuard 隧道](../design/outbound.md#wireguard-隧道)。
+
+一个进程内所有隧道从同一份内存预算分配隧道内流的缓冲：RAM 的八分之一，限制在 64 MiB 到 4 GiB 之间（RAM 未知时 256 MiB）。每条被接纳的 TCP 流在接纳时预留约 33 KiB，因此仅按预算计算，64 MiB 下限（RAM 不超过 512 MiB）约容纳 2,000 条并发内部流，256 MiB（2 GiB RAM）约 8,000 条，1 GiB（8 GiB RAM）约 32,000 条；流超出该保底的窗口也取自同一预算，所以少数高速下载会先于大量空闲流耗尽预算。单条隧道最多承载 4,096 条流，并运行在一个核上。活动隧道的数量另由其固定开销限制（每条 4 MiB，最多 128 条）：RAM 不超过 512 MiB 时 16 条，2 GiB 时 64 条，4 GiB 及以上 128 条。达到上限时，未被使用的隧道会被回收以腾出位置；所有隧道都在使用时，新拨号以本地容量拒绝，这不是节点失败。
 
 SOCKS5 UDP ASSOCIATE 为每个客户端源保持一条控制 TCP 连接和一个中继 socket，该源的所有目的地共用它，并返回每个应答头中的真实远端对端。从未联系过的对端能否到达客户端取决于服务器：Dante 默认的 `udp.connectdst: yes` 仅在只使用过单一目的地期间才会连接其出站 socket。
 
@@ -405,7 +422,7 @@ Shadowsocks UDP（传统 AEAD 与 2022）为每个客户端源的所有目的地
 
 `type`、`network` 与兼容的 `obfs` 传输选择声明必须一致，重复的选择参数也须一致。`h2`、`kcp` 等不支持的名称在解析时被拒绝。`sni` 独立生效。除 XHTTP 外，分享链接的 `alpn` 仍只为兼容而接受，不会存储。
 
-XHTTP 以外，重复的查询 key 取最后一个值，`serviceName` 和 `pinSHA256` 分别优先于 `service_name` 和 `pin_sha256`；ECH 查询按 `ech_config` > `echconfig` > `ech` 生效，并拒绝与 `ech=0`/`false` 的冲突（见 [TLS 指纹与 ECH](#tls-指纹与-ech)）。TLS、SNI、证书校验与 VMess 加密方式的声明仍须一致。编码地址形式的 VMess 拒绝值不同的重复 key。XHTTP 要求重复的 `host`、`path`、`mode`、`alpn` 和 `extra` 一致。
+XHTTP 以外，重复的查询 key 取最后一个值，`serviceName`、`pinSHA256` 和 `ech_config` 分别优先于 `service_name`、`pin_sha256` 和 `echconfig`。TLS、SNI、证书校验与 VMess 加密方式的声明仍须一致。编码地址形式的 VMess 拒绝值不同的重复 key。XHTTP 要求重复的 `host`、`path`、`mode`、`alpn` 和 `extra` 一致。
 
 WebSocket 路径和 gRPC 服务名里无法直接放进 URI 的字符会做百分号编码，例如空格和非 ASCII 文字。已有的 `%XX` 转义和查询分隔符保持不变；查询值里的空格和非 ASCII 文字也会编码，例如 `?tag=a b` 变成 `?tag=a%20b`。XHTTP 沿用下文的转义规则。
 
@@ -429,6 +446,8 @@ v2rayN JSON 形式要求 `add`、UUID 格式的 `id`，以及 1 到 65535 之间
 用 Base64 编码整个对象，接在 `vmess://` 之后。Base64 后再接 `?query` 或 `#fragment` 会使链接无效；节点名称用 `ps` 或 dae 标签指定。
 
 VMess JSON 的 `net` 和 Shadowrocket 的传输参数只选择流传输方式。v2rayN JSON 可用 honk 扩展 `"udp_over_tcp": true` 开启 UoT。省略或设为 `false` 时关闭，其他类型（含 `null`）会导致链接被拒绝。Shadowrocket 的编码地址链接用 `packetEncoding=uot-v2` 开启 UoT，`packetEncoding=none` 保持关闭。`udp=0` 即使在开启 UoT 时也会禁用 UDP。单独设置 `udp=1` 或 Clash 的 `udp: true` 都不会开启 UoT。
+
+启用 UoT 的 VMess 导出带 `packetEncoding=uot-v2` 的编码 authority，即使 `udp=0` 也保留该项。重复 `udp` 可使用等值拼写（`1`/`true`、`0`/`false`）。无法无损表示时导出失败，不退回 JSON。VMess 不能承载开启端口跳跃的 Hysteria2 跳。
 
 已有的有效空传输字段保留原始写法。非 XHTTP 传输忽略无关的导出字段 `mode`、`extra`。传输声明显式冲突时仍会拒绝节点。
 
@@ -592,7 +611,7 @@ Clash 导入会比较 `servername`、`server-name` 和 `sni`；记录格式还�
 | `mport` / `mhop` | `hy2_port_hopping` / `hy2_hop_interval`；见 [`hy2_port_hopping` / `hy2_hop_interval`](#hy2_port_hopping--hy2_hop_interval)。 |
 | `pinSHA256` | `tls_pin_sha256`，替代 PKI/主机名校验 |
 | `initStreamReceiveWindow` / `initConnReceiveWindow` | QUIC 接收窗口覆盖值，单位为字节 |
-| `disablePathMTUDiscovery`（及别名） | 设置 `quic_disable_mtu_discovery`；见 [`quic_mtu`](#quic_mtu)。 |
+| `disablePathMTUDiscovery` | 值为 `1`/`true` 时关闭 QUIC PMTU 发现 |
 | `mtu` | 共用 QUIC UDP-payload 上限；只接受 1200–65527 |
 | `sni` / `peer`、insecure 别名、ECH 参数 | 共用 TLS 行为；非空的显式 SNI 别名必须一致 |
 
@@ -609,14 +628,13 @@ node {
 | 协议 | 链接输入 | 节点字段 / 行为 |
 | --- | --- | --- |
 | TUIC | `uuid:password` userinfo | 通用 `username` / `password`；供 `tuic_uuid` / `tuic_password` 的 handler 回退使用 |
-| TUIC | `congestion_control` | `cubic`、`new_reno` 或 `bbr`；`bbr` 即 quinn 原有的 BBR 或 BBRv3，由 `HONK_QUIC_BBR` 选择。省略时为 `cubic`；未知值产生 warning 并回退到 cubic |
+| TUIC | `congestion_control` | `cubic`、`new_reno` 或 `bbr`；`bbr` 使用带 BBRv3 参数的 quiche `Bbr2Gcongestion`。省略时为 `cubic`；未知值产生 warning 并回退到 cubic |
 | TUIC | `alpn` | 逗号分隔的 ALPN 覆盖值；分享链接默认 `tuic`；原始 Clash/Mihomo 导入使用下述来源默认值 |
 | TUIC | `initStreamReceiveWindow` / `initConnReceiveWindow` | 接收窗口覆盖值 |
 | Juicity | `uuid:password` userinfo | 通用 `username` / `password`；供 `juicity_uuid` / `juicity_password` 的 handler 回退使用 |
 | Juicity | 协议默认值 | ALPN `h3`、BBR，以及 8 MiB / 8 MiB 的初始接收窗口（共享自适应流控可使其增长） |
 | Juicity | UDP | 每个客户端源一条 QUIC bi 流承载所有目的地；回复返回真实的远端对端，取决于服务端自身的 UDP socket 与出口策略 |
-| 两者 | `mtu`、`sni`、insecure 别名、pin、ECH | 共用 QUIC/TLS 参数 |
-| 两者 | `disablePathMTUDiscovery`（及别名） | 设置 `quic_disable_mtu_discovery`；见 [`quic_mtu`](#quic_mtu)。 |
+| 两者 | `mtu`、`disablePathMTUDiscovery`、`sni`、insecure 别名、pin、ECH | 共用 QUIC/TLS 参数 |
 
 ```dae
 node {
@@ -625,11 +643,29 @@ node {
 }
 ```
 
-`HONK_QUIC_BBR` 选择 `congestion_control=bbr` 使用的 BBR 版本，见[环境变量](cli.md#环境变量)。
+`HONK_QUIC_BBR=v1` 记录警告，仍使用 `Bbr2Gcongestion`；见[环境变量](cli.md#环境变量)。
 
 原始 Clash/Mihomo `proxies` 条目中的 TUIC `alpn` 缺失或为 null 时，会补为 `h3`。显式非空列表保留顺序；显式空列表或空白字符串继续使用 honk 既有的 `tuic` 回退，并不表示不发送 ALPN。该来源默认值不适用于原生分享链接、扁平节点、sing-box `outbounds` 或文本记录格式。
 
 **升级注意：** 依赖此前 `tuic` 回退的导入节点须显式设置 `alpn: [tuic]` 才能保留旧行为。协议专用 ALPN 不改变节点 UUID，但有效配置变化会为新请求重建运行时；已有流继续遵循正常的 generation 退休机制。
+
+### WireGuard
+
+`wireguard://` 和 `wg://` 同时接受 v2rayN 的 userinfo 私钥形式及 Hiddify 的 `pk` query 形式。所有 key 字段接受标准或 URL-safe base64，可带或不带 padding，解码后必须恰好 32 字节；序列化统一为带 padding 的标准 base64。请对 userinfo 和 query 中的 key 做百分号编码，尤其是 `/` 与 `+`；query 中未编码的 `+` 也会保留为 key 数据。错误和诊断不会回显凭据。重复键和别名必须在类型规范化后相同。每个节点恰好一个 peer；多 peer 条目会拒绝，订阅中的其他有效条目仍可保留。
+
+| 分享链接 query | 规范字段 | 接受的别名 / 规则 |
+| --- | --- | --- |
+| userinfo 或 `privatekey` | `wg_private_key` | `private_key`、`private-key`、`privateKey`、`pk`；userinfo 与 query 必须一致 |
+| `publickey` | `wg_public_key` | `public_key`、`public-key`、`publicKey`、`peer_pk`、`peer_public_key` |
+| `presharedkey` | `wg_preshared_key` | `preshared_key`、`pre_shared_key`、`pre-shared-key`、`presharedKey`、`psk` |
+| `address` | `wg_addresses` | `local_address`、`local-address`；逗号分隔的主机 IP，可带前缀；独立 `selfIP` / `selfIPv6` 声明必须一致 |
+| `mtu` | `wg_mtu` | 默认值及按地址族区分的范围见上表；格式错误不会静默回退默认值 |
+| `keepalive` | `wg_keepalive` | `keep-alive`、`persistent-keepalive`、`persistent_keepalive`、`persistent_keepalive_interval`；无符号 16 位整数秒数 |
+| `reserved` | `wg_reserved` | `client_id`、`client-id`；三个逗号分隔的十进制字节，或解码后恰好三个字节的 base64 |
+| `allowedips` | `wg_allowed_ips` | `allowed_ips`、`allowed-ips`；逗号分隔 IP/CIDR，省略时默认两个全路由前缀 |
+| `udp` | `network` | `1`/`true` 允许，`0`/`false` 关闭；若同时给出数据包 `network` 则必须一致 |
+
+WireGuard query 别名忽略 ASCII 大小写。缺少本地地址时不会编造地址。URI `peers` payload 与 AmneziaWG 线协议混淆参数不受支持，不会静默降级。端点使用既有 Node host/port 字段。Mihomo `peers` 与 sing-box endpoint 映射见[订阅参考](./subscription.md)。
 
 ### AnyTLS
 
@@ -817,23 +853,21 @@ REALITY 不使用 CA 校验或 `skip_cert_verify`。目标 TLS 记录的缓冲�
 
 | 输入 | 行为 |
 | --- | --- |
-| `ech_config=<base64>` / `echconfig=<base64>` | 静态 RFC 9849 `ECHConfigList`；隐含 `ech_enabled` 且优先于 `ech`。空值以及与 `ech=0`/`false` 的冲突会被拒绝。 |
-| `ech_config_path` | 结构化 loader 文件路径，指向 Base64 编码的 RFC 9849 `ECHConfigList`；两者同时存在时 `ech_config` 优先。 |
-| `ech=1` / `ech=true` | 没有静态配置时开启 DNS HTTPS-RR 发现。 |
-| `ech=0` / `ech=false` / `ech=` | 关闭 ECH。 |
-| `ech=<base64>` | 静态 RFC 9849 `ECHConfigList`；隐含 `ech_enabled`。`ech=https://...`、`ech=name+https://...` 等不支持的形式会拒绝该条目。 |
+| `ech_config=<base64>` / `echconfig=<base64>` | 静态 ECHConfigList；隐含 `ech_enabled` 且优先 |
+| `ech_config_path` | 结构化 loader 文件路径；两者同时存在时 `ech_config` 优先 |
+| `ech=1` / `ech=true` | 没有静态配置时开启 DNS HTTPS-RR 发现 |
 
-**破坏性变更：** 分享链接中无法识别的 `ech=...` 值（例如 `ech=https://...` 或 `ech=name+https://...` 这类解析器 URL 形式）现在会 fail-closed 拒绝该条目，不再像之前那样静默按禁用处理。
+`ech_config` 和 `ech_config_path` 文件的内容是 Base64 文本，标准或 URL-safe 均可，填充可选；文件不能是二进制 ECHConfigList。读取或解码失败会使节点被拒绝，不会回退到发现。
 
-分享链接的 ECH 查询参数（`ech_config`、`echconfig`、`ech`）在原始查询值中保留字面 `+`（`%2B` 等价于 `+`；`%20` 保持为空格）。优先级为 `ech_config` > `echconfig` > `ech`，同名键重复出现时取最后一个值。静态配置值会先去除首尾 ASCII 空白再存储，并在 `Node` admission 阶段完成单次 Base64 与 RFC 9849 线格式校验。
+列表必须通过结构校验，Base64 最多 87,384 个字符，解码后最多 65,537 字节。只忽略首尾 ASCII 空白，不能混用两种字母表。
 
-`ech_config`、`echconfig` 和 `ech_config_path` 文件保存 Base64 编码的 RFC 9849 `ECHConfigList` 文本（标准或 URL-safe 均可，填充可选，解码后最多 65,537 字节；不能是原始二进制数据）。Base64 与 RFC 9849 结构化线格式均按 fail-closed 校验：内联 `ech_config` 在 `Node` admission 阶段校验，`ech_config_path` 在文件加载或预检阶段校验。读取、解码或语法错误都会拒绝该条目，不会回退到发现或明文 SNI。
+- `ech_config` 优先于 `echconfig`，再到 `ech`。显式空列表或与 `ech=0`、`ech=false` 并用会被拒绝。
+- `ech=<base64>` 也能指定静态列表。空 `ech`、`0` 和 `false` 关闭发现，不支持解析器 URL。
+- 这三个参数值中的 `+` 与 `%2B` 都表示加号，`%20` 表示空格。其他参数值仍按表单解码。
 
-明文节点（非 QUIC、非 AnyTLS 且非 REALITY 的 `tls: false` 节点）携带活跃 ECH 字段时会被拒绝。REALITY 使用自己的握手流程并忽略普通 TLS pin 与 ECH（包括预检与离线校验阶段未使用的 `ech_config_path`），仅在 `utls` 模式下发送 Chrome ECH GREASE。
-
-静态配置会提供真实 ECH；服务端拒绝 ECH 时，握手 fail-closed。发现走 bootstrap resolver，未配置时使用系统首个 nameserver，按域名缓存结果，并保持尽力而为且 fail-open：格式错误的 DNS HTTPS RR `ech` 载荷会被忽略并负缓存 5 分钟，既不缓存为有效值，也不导致握手失败。在 Chrome（`utls`）模式下，只要没有选中受支持的真实 ECH 参数，ECH GREASE 就会保持开启，包括发现未返回结果或有效 `ECHConfigList` 不含受支持参数的情况。
-
-QUIC 与 AnyTLS 节点即使 `tls` 为 `false`，也与普通非 REALITY TCP TLS 共用相同的 `Node::uses_tls()` 预检与离线依赖校验（原生离线校验仅在满足 `node.uses_tls()` 且未设置内联 `ech_config` 时授权已生效节点上的 `ech_config_path`）；QUIC 协议还与 TCP TLS 共用 `uses_ech_discovery()` 判定与 `tls_server_name()`。
+明文流不能启用 ECH。QUIC 与 AnyTLS 即使扁平字段 `tls` 为假也使用 TLS。REALITY 忽略外部 ECH 文件，但仍校验内联内容。
+真实 ECH 被拒后握手失败，不降级重试。无法选出受支持的配置时，`utls` 发送 ECH GREASE。
+发现使用引导解析器或系统首个域名服务器，IP 字面量跳过发现。畸形响应按未命中缓存五分钟，套接字保护被拒仍会中止拨号。
 
 ## 链式节点
 
@@ -872,28 +906,29 @@ honk 像连接其他节点一样连接入口的服务器。之后每一跳都在
 
 跳只能是节点。订阅刷新后，若引用的名称找不到节点或出现多个同名节点，刷新会被拒绝。
 
-| TCP 位置 | 支持的节点 |
+| 链位置 | 支持的节点 |
 | --- | --- |
 | 入口 | 任意代理节点，按原方式拨号 |
 | 之后各跳，包括出口 | SOCKS5；Shadowsocks；不使用 XHTTP 的 Trojan 与 VMess；不使用 Vision、Encryption、XHTTP 或 TCP 多路复用（`mux=h2mux` 或 Mux.Cool）的 VLESS |
+| 经数据报的后续跳 | Hysteria2、TUIC 或 Juicity；前缀须能转发 UDP，Hy2 跳频还要求支持多目标收发 |
 
-对于 TCP 链，Hysteria2、TUIC、Juicity 与 AnyTLS 只能作入口。VMess 与 VLESS 各跳需要启用 `rprx` 才能拨号。入口之后，普通 TLS 拒绝需要本地 DNS 查询的 ECH 自动发现。静态 ECH 配置和有效 TLS 服务器名为 IP 字面量的情况不需要该查询，REALITY 则走自身握手路径。各跳仍须满足上表的协议条件。
+AnyTLS 和 WireGuard 只能作入口。VMess 与 VLESS 各跳需要启用 `rprx`。后续跳拒绝按域名发现 ECH；静态 ECH、IP 字面量 TLS 服务器名和 REALITY 不需要该查询。
 
 链式节点没有自己的服务器地址、端口、凭据或分享链接。dae 声明和扁平 JSON、YAML、TOML 的 `hops` 列表都按入口到出口的顺序引用 2–4 个节点名。配置组装后，从协议 `chain` 和按顺序解析出的各实体节点 ID 派生链 ID。只改链名，或只改某一跳的名称并同步更新引用，都会保留链 ID。替换任一跳且改变该跳的实体节点 ID（例如更新地址、凭据或协议），或改变各跳 ID 的顺序、数量，都会生成新的链 ID。两条链的各跳 ID 及顺序相同时，配置会以 `duplicate-node-id` 被拒绝。
 
 限制：
 
-- 多跳 UDP 的每个实体跳都必须满足上文对 **TCP 后续跳**的要求，包括入口。普通 TLS 按域名发现 ECH 配置也受同样限制。仅支持 TCP 的链只要每个实体跳均符合这些要求，就可以作为[组出口路由](./groups.md#经出口的-udp)的前缀。
-- 出口还必须能封装 UDP。可用出口包括允许 UDP 的 Trojan、开启 UoT v2 且允许 UDP 的 VMess，以及允许 UDP、关闭多路复用且编码为 `auto` 或 `native` 的 VLESS。VMess 出口须能经隧道拨号，因此不能使用 XHTTP 或需要按主机名发现 ECH 配置的 TLS。
+- 仅经流的多跳 UDP 保留对入口和后续各跳的原有限制。数据报跳必须使用前一跳实际提供的 UDP 载体；固定目的地载体不支持跳频。
+- UDP 出口可用允许 UDP 的 Trojan、允许 UDP 的 VMess UoT v2、关闭多路复用且编码为 `auto` 或 `native` 的 VLESS、Hysteria2、TUIC 或 Juicity。
 - VLESS 隧道出口即使配置为 `auto`，也对所有获准的端口使用原生 UDP。每条流使用独立传输，只接受来自该流目的对端的回复。
-- 配置链使用 Trojan 或符合条件的 VMess UoT v2 出口时，同一链运行时内、同一回复地址模式下，同一客户端源的多个目的地可以共用一个关联和接收器。由组出口组成的多跳路由为每条流使用独立传输。折叠成单个节点的路由使用该节点的常规 UDP 传输。
-- 链本身没有连接池，也不预热。每次拨号都会经入口打开一个新的逻辑流，入口仍可按自身协议复用已有物理会话。后续各跳（包括出口）会重新握手。
-- 入口服务器按普通节点的规则解析。后续跳的服务器域名随连接请求交给前一跳的服务器解析，honk 不会在本地查找这些地址。
+- 配置链使用 Trojan 或 VMess UoT v2 出口时，同一链运行时内、同一回复地址模式下，同一客户端源的多个目的地可以共用一个关联和接收器。由组出口组成的多跳路由为每条流使用独立传输。折叠成单个节点的路由使用该节点的常规 UDP 传输。
+- 链不预热。后置 QUIC 连接只在同代相同有序前缀上复用。
+- 流式后续跳的服务器域名交由前一跳解析。后置 QUIC 经过应用层代理时，由该代理远端解析服务器域名，跳频时也一样；经过 WireGuard 入口时，必须使用 IP 字面量或显式固定的地址。两种路径都不会回退到本地 DNS 或直连。
 - dae 中既无节点过滤器、也无子组的组默认纳入全部代理节点，其中也包括链和各实体跳。出口不能直连时，用 `filter` 把它排除。
 - 订阅刷新前后只要有一份配置含链，显式指定且无节点过滤器的成员列表只重绑或移除成员，不会自动加入无关节点。前后均无链时，无过滤器且无子组的组沿用原行为，也会纳入新增的普通节点；这次刷新不会让该组在以后自动纳入链。
 - TCP 拨号结果和普通 TCP 健康归属于链自己的 ID。策略选中链时，Score 使用该链作为所选叶节点。重载生成新链 ID 时，新链不会继承旧链的健康状态。配置了 HTTP 检测目标时，TCP 探测经整条链。没有 HTTP 检测目标时，原始 TCP 探测不会为没有服务器端点的链记录样本，两种地址族的 TCP 健康状态均保持原样。普通扁平节点即使 `address` 为空，仍按原有规则处理。仍能经失活链成功的 TCP 业务连接或符合恢复条件的 HTTP 探测可以恢复 TCP 健康状态。另见[原生探测](./api.md#有界探测)和 [Clash 延迟测量](./api.md#延迟测量)。
 - 路由 UDP 健康按绑定的实体跳和有序前缀记录。实际交付的 UDP 回复可确认路径。故障归属和恢复条件见[出口存活](./groups.md#出口存活)。
-- 链式流量的 transport quality 证据记在各跳自己的节点上，不记在链式节点上。因此链式流量可能给入口节点带来压力，而包含该链式节点的 Score 组看不到它的传输压力。
+- 链式流量可能给实体入口节点带来传输压力。后置 QUIC 跳的压力只记在本代通往该跳的有序前缀上，不记在该跳的裸节点上，也不汇总到整条链。
 - 原生 API 的节点接口只能用分享链接创建节点，也拒绝删除链式节点；请在配置中管理链式节点。
 - Clash 连接的 `chains` 先列出各跳（出口在前），再列出链式节点及其所在的组。
 
@@ -912,6 +947,7 @@ XHTTP 以外，未知查询 key 会被忽略，因此拼错 key 名不会报错�
 | `tuic://` | 上述 TUIC userinfo 与 QUIC 调优 |
 | `juicity://` | Juicity userinfo 与共用 QUIC/TLS 查询参数 |
 | `socks5://` | SOCKS5 userinfo；也接受 `socks4://` 和 `socks4a://`，但仍使用 SOCKS5 协议，因此不能连接仅支持 SOCKS4 的服务端 |
+| `wireguard://`、`wg://` | 单 peer WireGuard 用户信息/查询参数中的密钥、隧道地址、路由及 WARP reserved 字节；必须显式提供端点端口 |
 
 明文 `method:password` userinfo 中的方法本身可以是 Base64，例如 `ss://YWVzLTEyOC1nY20=:password@host:port`。无法得到方法和密码的 userinfo 会整体作为密码，方法回退到 `aes-128-gcm`。
 

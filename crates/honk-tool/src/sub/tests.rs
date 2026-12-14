@@ -448,3 +448,24 @@ async fn slow_column_keeps_finished_sibling_results() {
     assert_eq!(outcome.v4, Some(Err(ProbeFailureKind::Exchange)));
     assert_eq!(outcome.v6, Some(Err(ProbeFailureKind::Exchange)));
 }
+
+#[tokio::test]
+async fn vmess_uot_probe_respects_network_and_backend() {
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    let target = UdpCheckTarget::Host {
+        host: "dns.invalid".into(),
+        port: 53,
+    };
+    for (udp, on) in [("0", None), ("1", Some(Err(ProbeFailureKind::Resolve)))] {
+        let n=Node::from_share_link(&format!("vmess://YXV0bzowMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDFAMTI3LjAuMC4xOjk=?packetEncoding=uot-v2&udp={udp}")).unwrap();
+        let got = probe_udp_dns(&registry, &n, &target, None, Duration::from_secs(1)).await;
+        assert_eq!(
+            got,
+            if cfg!(feature = "rprx") {
+                on
+            } else {
+                Some(Err(ProbeFailureKind::Handler))
+            }
+        );
+    }
+}

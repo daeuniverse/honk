@@ -1,16 +1,20 @@
 use super::*;
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "keep admitted source ownership inline without another allocation"
+)]
 pub(in crate::control) enum SourcePreparation {
     Reused(SourceAttachment),
     Fresh {
         scope: SourceScope,
-        prepared: PreparedSourceTransport,
+        prepared: PreparedUdpTransport<dyn MultiTargetTransport>,
         source_permit: OwnedSemaphorePermit,
+        packet_source: Option<SourceWork>,
         runtime: Arc<NodeRuntime>,
         alive_set: Arc<honk_outbound::alive::AliveDialerSet>,
         stats: Arc<StatsManager>,
         node_id: uuid::Uuid,
-        node_name: String,
         health_family: honk_outbound::alive::IpVersion,
         evidence: Option<Arc<UdpTrafficEvidence>>,
     },
@@ -41,8 +45,10 @@ impl SourcePreparation {
     ) -> anyhow::Result<SourceAttachment> {
         match self {
             Self::Reused(attachment) => {
-                if attachment.owner.is_ready() {
-                    attachment.owner.transport.observe_reuse();
+                if attachment.owner.is_ready()
+                    && packet_binding_active(attachment.owner.packet_source.as_ref())
+                {
+                    attachment.owner.observe_reuse();
                     Ok(attachment)
                 } else {
                     Err(honk_outbound::proxy::PacketRejection::Cancelled.into())
@@ -52,18 +58,20 @@ impl SourcePreparation {
                 scope,
                 prepared,
                 source_permit,
+                packet_source,
                 runtime,
                 alive_set,
                 stats,
                 node_id,
-                node_name,
                 health_family,
                 evidence,
             } => {
                 let mut prepared = Some(prepared);
                 let mut transport = None;
                 loop {
-                    if pool.terminal.load(Ordering::Acquire) {
+                    if pool.terminal.load(Ordering::Acquire)
+                        || !packet_binding_active(packet_source.as_ref())
+                    {
                         return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
                     }
                     let changed = pool.source_changed.notified();
@@ -72,8 +80,17 @@ impl SourcePreparation {
                         .get(&scope)
                         .map(|entry| Arc::clone(entry.value()))
                     {
+                        if owner.packet_source.as_ref().map(SourceWork::identity)
+                            != packet_source.as_ref().map(SourceWork::identity)
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "shared UDP source execution owner mismatch",
+                            )
+                            .into());
+                        }
                         if let Some(attachment) = owner.attach() {
-                            owner.transport.observe_reuse();
+                            owner.observe_reuse();
                             return Ok(attachment);
                         }
                         changed.await;
@@ -86,7 +103,7 @@ impl SourcePreparation {
 
                     {
                         let mut tasks = pool.source_tasks.lock();
-                        while let Some(result) = tasks.tasks.try_join_next() {
+                        while let Some(result) = tasks.try_join_next() {
                             if let Err(error) = result {
                                 debug!("UDP source receiver join failed: {}", error);
                             }
@@ -94,13 +111,17 @@ impl SourcePreparation {
                         if tasks.closed || pool.terminal.load(Ordering::Acquire) {
                             return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
                         }
-                        match pool.sources.entry(scope.clone()) {
+                        let entry = pool.sources.entry(scope.clone());
+                        if !packet_binding_active(packet_source.as_ref()) {
+                            return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
+                        }
+                        match entry {
                             dashmap::mapref::entry::Entry::Occupied(entry) => {
                                 let owner = Arc::clone(entry.get());
                                 drop(entry);
                                 drop(tasks);
                                 if let Some(attachment) = owner.attach() {
-                                    owner.transport.observe_reuse();
+                                    owner.observe_reuse();
                                     return Ok(attachment);
                                 }
                             }
@@ -114,19 +135,21 @@ impl SourcePreparation {
                                     alive_set,
                                     node_id,
                                     health_family,
-                                    stats.outbound_tracker(
-                                        &node_name,
-                                        crate::stats::OutboundKind::Node,
-                                    ),
                                     stats,
                                     source_permit,
+                                    packet_source,
                                     evidence,
+                                )?;
+                                let receiver =
+                                    run_source_receiver(Arc::clone(pool), Arc::clone(&owner));
+                                drop(
+                                    tasks
+                                        .spawn(receiver, super::super::budget::RECEIVE_BYTES)
+                                        .map_err(|_| {
+                                            honk_outbound::proxy::PacketRejection::Capacity
+                                        })?,
                                 );
                                 entry.insert(Arc::clone(&owner));
-                                drop(tasks.tasks.spawn(run_source_receiver(
-                                    Arc::clone(pool),
-                                    Arc::clone(&owner),
-                                )));
                                 drop(tasks);
                                 return Ok(SourceAttachment {
                                     owner,

@@ -78,19 +78,18 @@ impl DnsSocketBudget {
         self.acquire_socket_credits_until(1, deadline).await
     }
 
-    pub(crate) async fn acquire_bootstrap_credits_until(
+    pub(crate) async fn acquire_bootstrap_until(
         &self,
-        credits: u32,
         deadline: tokio::time::Instant,
     ) -> anyhow::Result<OwnedSemaphorePermit> {
-        if self.limit < credits as usize {
+        if self.limit < 2 {
             crate::stats::record_dns_event(crate::stats::DnsStatEvent::SocketAdmissionRefused);
             return Err(
                 anyhow::Error::new(honk_outbound::proxy::PacketRejection::Capacity)
-                    .context(format!("DNS bootstrap requires {credits} socket credit(s)")),
+                    .context("DNS bootstrap requires two socket credits"),
             );
         }
-        self.acquire_socket_credits_until(credits, deadline).await
+        self.acquire_socket_credits_until(2, deadline).await
     }
 
     async fn acquire_socket_credits_until(
@@ -147,11 +146,6 @@ impl DnsSocketBudget {
 
     pub(crate) fn try_extra_udp(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&EXTRA_UDP_SOCKETS).try_acquire_owned().ok()
-    }
-
-    pub(crate) fn shares_admission(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.sockets, &other.sockets)
-            && Arc::ptr_eq(&self.proxy_streams, &other.proxy_streams)
     }
 
     pub(crate) fn register_idle_owner(&self, owner: &Arc<DnsIdleResources>) {
@@ -271,7 +265,7 @@ mod tests {
             let before = crate::stats::dns_snapshot();
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(1);
             let error = match case {
-                Case::BootstrapRefusal => budget.acquire_bootstrap_credits_until(2, deadline).await,
+                Case::BootstrapRefusal => budget.acquire_bootstrap_until(deadline).await,
                 Case::ProxyTimeout => budget.acquire_proxy_until(deadline).await,
             }
             .unwrap_err();
@@ -290,18 +284,5 @@ mod tests {
                 "{case:?}"
             );
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn single_credit_bootstrap_fits_in_limit_one() {
-        let budget = DnsSocketBudget::new(1);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
-        let permit = budget
-            .acquire_bootstrap_credits_until(1, deadline)
-            .await
-            .expect("single-family bootstrap should fit in a one-credit budget");
-        assert_eq!(budget.available_sockets(), 0);
-        drop(permit);
-        assert_eq!(budget.available_sockets(), 1);
     }
 }

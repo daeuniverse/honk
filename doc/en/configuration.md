@@ -7,6 +7,7 @@ honk uses a dialect of dae configuration syntax; the [dialect reference](./refer
 | Section | Purpose | Reference |
 | --- | --- | --- |
 | `global` | Select interfaces, dial behavior, health checks, and runtime paths. | [Global reference](./reference/global.md) |
+| `datapath` | Select XDP or TUN Endpoint; omission preserves TC. | [Capture backend selection](./reference/global.md#capture-backend-selection) |
 | `node` | Declare static proxy nodes as share links. | [Node reference](./reference/nodes.md) |
 | `group` | Select among nodes and nested groups. | [Group reference](./reference/groups.md) |
 | `routing` | Apply ordered traffic rules and a fallback outbound. | [Routing reference](./reference/routing.md) |
@@ -31,7 +32,7 @@ The entry file and included `.dae` files must be UTF-8; other encodings are reje
 - Millisecond settings such as `check_tolerance` take bare milliseconds, an integer with `ms`, or seconds with `s`, so `1.5s` is 1500 ms. Fractions of a millisecond are dropped; `1.5ms` and the `m` and `h` suffixes are invalid. An invalid value warns and keeps the default.
 - An unquoted token-head `#` starts a comment; hashes inside bare values remain data. Entry readers also accept a glued `#` after a closing link quote or subscription `(UA)` suffix, with `legacy-glued-hash`; put whitespace before comments. Braces inside a token-head comment never close a block.
 - Braces inside matching single or double quotes are data. An unmatched closing `}` is ignored with a diagnostic; an unclosed block rejects the document. Detailed diagnostics carry physical line numbers where the current reader provides them; error text never echoes arbitrary input.
-- Unknown scalar keys are diagnosed and ignored. Unknown nested blocks are skipped as complete balanced subtrees, not flattened into their parent. Only documented node/subscription wrapper compatibility remains. Some unknown content is an error instead: unknown outer `experimental` settings, unknown content in `experimental.native_api`, unsupported legacy NFQUEUE content, and a block named after a group scalar such as `tolerance`. See the [dialect reference](./reference/dialect.md#sections-and-includes).
+- In lenient sections, unknown scalar keys are diagnosed and ignored, and unknown nested blocks are skipped as complete balanced subtrees, not flattened into their parent. Only documented node/subscription wrapper compatibility remains. Unknown outer `experimental` settings and unsupported legacy NFQUEUE content are errors. The `datapath` extension is strict: unknown settings/blocks, duplicate settings/subblocks, invalid values and unsupported combinations reject the configuration; they are not ignored. See the [dialect reference](./reference/dialect.md#sections-and-includes).
 
 ### Splitting a configuration with `include {}`
 
@@ -52,6 +53,27 @@ Only top-level `include` accepts an opener on a later line, with a `legacy-inclu
 Every relative include, including one in a nested included file, resolves against the directory containing the entry config passed to `--config`. The loader canonicalizes the entry directory and every match. It rejects any absolute path or symlink target that resolves outside that directory. It also rejects loading the same canonical file twice, directly or through a cycle.
 
 The entry file's own sections merge first regardless of where its `include` block appears, followed by each included file and its descendants. Later scalar keys override earlier values. Collection entries such as nodes, subscriptions, groups, DNS upstreams, fixed TTLs, and routing rules append in merge order.
+
+Choose one backend in `datapath`: `tc {}`, `xdp { ... }` or `tun { ... }`. Omitting `datapath` or writing `datapath {}` selects TC. Includes may extend the same backend. LAN, WAN and Host lists append in declaration order; duplicate names, repeated scalar settings and mixed backends are rejected. XDP and TUN disable NFQUEUE when omitted and reject an explicit request to enable it. Only a raw-IP LAN may use `?` to wait for a missing interface; an existing Ethernet port with `?` is rejected.
+
+For an XDP Endpoint gateway, configure the logical LAN interface (a numbered Ethernet interface or bond is allowed) and optionally select Auto per member:
+
+```dae
+datapath {
+    xdp {
+        lan: bond0, wg0?
+        xsk: auto
+    }
+}
+routing {
+    dip(10.10.10.1) && dport(53) -> direct(must)
+    fallback: direct
+}
+```
+
+The DNS rule is only needed when that address and local listener should receive port 53; put it before domain rules. See [gateway admission and limits](./design/datapath.md#full-xdp-startup).
+
+On an XDP Endpoint LAN, an eligible TCP SYN or complete UDP datagram can follow the kernel route using DNS answers learned on that LAN. IP fragments requiring reassembly cannot establish a DNS-native UDP flow. Alongside a physical interface you can declare, for example, `lan: bond0, wg0?` as a separate [auxiliary LAN](./reference/global.md#auxiliary-l3-lan). Set `datapath.xdp.dns_projection: false` and restart to disable [DNS-derived routing](./reference/global.md#xdp-endpoint-dns-projection) for both protocols. An optional [Host egress](./reference/global.md#xdp-host-endpoint) uses a separate shared DNS scope; it does not supply LAN facts.
 
 ## Runtime data directory
 
@@ -293,6 +315,8 @@ See the [routing reference](./reference/routing.md).
 
 ## DNS setup
 
+Keep legacy request/response routing, add named resolvers to it, or use flat client routing with a separate node-host policy. See [DNS resolver pipelines](./reference/dns.md#resolver-pipelines).
+
 Upstream forms are bare `host:port` (UDP) or `udp://`, `tcp://`, `tcp+udp://`/`udp+tcp://`, `tls://`, `https://`, `quic://`, and `h3://` or its alias `http3://`. Add `-> node-or-group` to force the dial path. Every listed transport can use a proxy outbound when the selected leaf supplies its required capability. DoQ and DoH3 require the leaf's UDP-capable `PacketTransport`; a missing proxy registry or packet capability fails closed. Request routing chooses `reject`, `asis`, or a named upstream. Response routing chooses `accept`, `reject`, or a named upstream for a bounded re-query:
 
 ```dae
@@ -343,7 +367,9 @@ With `--store db`, honk runs the active db revision; at startup it imports the `
 
 **Cache file.** By default, Selector choices and delay samples persist in `<data_dir>/state/honk.db`. Setting `experimental.cache_file.enabled: true` also persists the Clash mode and GLOBAL selection when the native API is disabled; an enabled native API keeps them transient. With `store_dns: true`, it persists eligible DNS answers too. `enabled: false` persists none of them. `path`, `cache_id` and `store_fakeip` no longer have an effect; the first start imports and removes a legacy `cache.db` ([upgrade notes](./reference/experimental.md#upgrading-from-cachedb)).
 
-**Held-first-packet UDP.** `global.nfqueue_enable` defaults to `true`, which stages ambiguous LAN-forwarded UDP through NFQUEUE. Set it to `false` to disable that staging. Changing the setting requires a restart. If startup uses mock eBPF, lacks the `ebpf` feature, or fails the fixed-queue preflight, honk logs a warning and disables NFQUEUE for that process without rewriting the config file. After the real-instance lock is acquired, startup binds queue `320` and reclaims the stale owned nftables table before publishing `inet honk_nfqueue` / `udp_decision`. A firewall manager must not mutate those reserved objects while honk runs.
+**Held-first-packet UDP.** On TC, `global.nfqueue_enable` defaults to `true`, which stages ambiguous LAN-forwarded UDP through NFQUEUE. Set it to `false` to disable that staging. Changing the setting requires a restart. If startup uses mock eBPF, lacks the `ebpf` feature, or fails the fixed-queue preflight, honk logs a warning and disables NFQUEUE for that process without rewriting the config file. After the real-instance lock is acquired, startup binds queue `320` and reclaims the stale owned nftables table before publishing `inet honk_nfqueue` / `udp_decision`. A firewall manager must not mutate those reserved objects while honk runs.
+
+On XDP/TUN, omitting `global.nfqueue_enable` disables it with one `datapath-nfqueue-auto-disabled` Info. Explicit `false` emits no such notice. An explicit `true` in either the global or the deprecated experimental setting is rejected, even if the other is `false`.
 
 See the [global reference](./reference/global.md), [experimental reference](./reference/experimental.md), and [UDP NFQUEUE design](./design/nfqueue.md).
 

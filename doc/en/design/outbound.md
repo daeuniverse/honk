@@ -4,6 +4,8 @@ The outbound stack connects a selected leaf node to the proxy server or target a
 
 ## Scope
 
+With the opt-in `socket-protect` feature, an embedder can require permission for each physical outbound socket before bind or connect. Refusal closes the socket. Only a known loopback peer is exempt; shared and roaming sockets are always protected. Network changes retire cached transports and old preconnects. The Linux daemon retains its existing socket-mark policy by default.
+
 The stack starts after routing and group selection have produced one leaf
 `Node`. It owns capability dispatch, reusable protocol state, transport setup,
 TLS and REALITY, proxy framing, and the TCP or UDP-facing object returned to the
@@ -18,7 +20,9 @@ An ordinary caller receives one of:
 - `ProxyStream`, an established target-bound TCP byte stream; or
 - `Arc<dyn PacketTransport>`, an established framed packet path for one UDP target.
 
-Speculative UDP dialing first returns `PreparedUdpTransport<T>`. A commit is fallible and returns the selected `Arc<T>`; dropping an unselected preparation rolls it back. A source-shared protocol commits its transport into a core-owned source attachment, so several five-tuple endpoints can share one receiver. This covers concrete VLESS XUDP/Mux.Cool, Hysteria2 and TUIC, and every `MultiTargetTransport`.
+Speculative UDP dialing first returns `PreparedUdpTransport<T>`. A commit is fallible and returns the selected `Arc<T>`; dropping an unselected preparation rolls it back. A source-shared protocol commits its transport into a core-owned source attachment, so several five-tuple endpoints can share one receiver. Every shared association uses `MultiTargetTransport`, including VLESS XUDP/Mux.Cool, Hysteria2 and TUIC.
+
+The sole receiver polls the same inline operation across waits. A full receive batch grows from one to four to sixteen slots only when the transport reports a backlog and the memory budget grants the next tier. An atomic send commits a nonempty prefix of complete application datagrams, not QUIC fragments. Hysteria2 and TUIC batch payloads that each fit one QUIC frame. A fragmented head resumes at its first unsent fragment; reliable writers retain their progress through flush. This avoids heap-allocated packet futures, not protocol buffer allocations.
 
 `direct` reaches the target without a proxy protocol. `block` terminates the
 request. Every other handler turns the selected node into bytes understood by
@@ -28,15 +32,14 @@ its proxy server.
 
 ## Implementation ownership
 
-Public `proxy::*`, `quic::*`, and `quic_boring::*` imports remain supported.
+Public transport types live in `proxy` and `quic`; the `quic_boring` facade has been removed.
 Implementations are split into ordinary Rust modules:
 
 | Area | Implementation owners |
 | --- | --- |
 | Proxy contracts | `proxy/{error,packet,outbound,registry}.rs` |
 | Protocol families | `proxy/shadowsocks/{mod,aead2022,stream}.rs`; `proxy/vless/{mod,handler,mux,cool,encryption}.rs` |
-| VMess | `proxy/vmess/uot.rs` prepares UoT streams. `proxy/vmess/relay.rs` relays encrypted records. VMess and Trojan open carriers through `transport::prepare_transport`. |
-| QUIC | `quic/{path_health,flow_control,metrics,endpoint,client,stream,boring}.rs` |
+| QUIC | `quic/{path_health,flow_control,metrics,client,stream}.rs`; `quic/engine/` |
 | AnyTLS | `proxy/anytls/{padding,writer,overflow}.rs` |
 | Score and health | `group/score/{evidence,ranking,feedback}.rs`; `alive/{health,urltest}.rs` |
 | Session pool | `session/{maintenance,speculative}.rs` |
@@ -48,16 +51,15 @@ make its fields public. REALITY, TLS, stream transport, and UoT stay shared
 rather than VLESS-owned. Existing test topic names stay intact within their
 owning family. Physical file/line and defining-module metadata change with
 ownership: public re-exports do not preserve `type_name` or default tracing
-targets. A log filter for the former `quic_boring`, `vless_mux`, or
-`shadowsocks_2022` target must use `quic::boring`, `proxy::vless::mux`, or
-`proxy::shadowsocks::aead2022` under the `honk_outbound::` prefix.
+targets. Filters for `vless_mux` and `shadowsocks_2022` now use
+`honk_outbound::proxy::vless::mux` and `honk_outbound::proxy::shadowsocks::aead2022`.
 
 ## Registry and capability model
 
 ```mermaid
 flowchart LR
     G[Selected leaf Node] --> R[OutboundRuntimeRegistry]
-    G --> P[ProxyRegistry / ProtocolEntry]
+    G --> P[ProxyRegistry / RegisteredProtocol]
     R --> N[NodeRuntime / ProtocolRuntime]
     P --> T[TcpOutbound]
     P --> U[PacketOutbound]
@@ -69,11 +71,7 @@ flowchart LR
     K --> B
 ```
 
-`ProxyRegistry` is a protocol dispatcher, not a session owner. Each
-`ProtocolEntry` holds a `ProtocolDescriptor`, the mandatory TCP handler, and
-optional packet, warm, and probe capability slots. A `None` slot means the
-protocol does not implement that capability. Dispatch is then refused, never
-silently substituted.
+`ProxyRegistry` selects the first registered protocol in a fixed slot. Built-ins dispatch directly; only custom handlers supply capability objects. Unsupported operations are refused.
 
 - `src/proxy/mod.rs`: `ProxyStream::into_tcp_stream` preserves the zero-copy splice downcast invariant. The `ProxyStream::into_vision_splice` method in `proxy/vless/handler/stream.rs` follows the same vtable-dispatch rule for the unwrapped Vision TLS/REALITY carrier type. A new wrapper around that carrier therefore disables its splice handover. `PreparedUdpTransport<T>` keeps speculative publication behind one consuming commit and returns the exact selected `Arc<T>`. `WarmAttempt` holds the retention lock across establishment; failure or cancellation rolls back only its inserted bit.
 
@@ -174,7 +172,8 @@ is not interchangeable with missing UDP support.
 | `anytls` | AnyTLS logical stream | UoT v2 logical stream |
 | `tuic` | TUIC v5 QUIC stream | QUIC datagrams or uni-stream fallback |
 | `juicity` | Juicity QUIC stream | One length-framed QUIC bi stream per client source, carrying every destination |
-| `chain` | Hop by hop over its hops' handlers. See [Proxy chains](#proxy-chains). | `dial_udp_over` for eligible Trojan, VMess UoT v2 and native VLESS exits. Configured chains with Trojan or VMess UoT v2 exits also support `prepare_shared_source_over`. |
+| `wireguard` | Inner TCP flow in a userspace WireGuard tunnel | One inner UDP socket per client source, addressing every allowed destination |
+| `chain` | Each hop uses its prefix's stream or datagrams; see [Proxy chains](#proxy-chains) | UDP through a Trojan, VMess UoT v2, native VLESS or QUIC exit; a configured Trojan or VMess UoT v2 exit also supports shared sources |
 
 Shadowsocks (legacy AEAD and 2022) serves every destination of a client source
 from one `MultiTargetTransport`: one marked socket connected to the server and
@@ -195,7 +194,7 @@ unsolicited peer can reach the client.
 
 `honk-core` and `honk-tool` enable `rprx` by default. Without it, VMess and VLESS nodes still parse.
 Ordinary UDP group selection skips these leaves. Dialing one directly returns `MissingProtocolHandler`.
-Feature-off builds allocate no VLESS runtime pools or carrier semaphores. `cfg(test)` keeps backend unit coverage.
+Feature-off builds allocate no VLESS runtime pools or carrier semaphores. The backend tests require `rprx`.
 The feature-boundary integration test links the normal library.
 
 Unknown transports, invalid pins/REALITY keys, and reserved built-in names/protocols fail closed.
@@ -325,7 +324,7 @@ hostname: a CDN-fronted node keeps the edge IP as its address and names the
 distribution only in that header. The shared path therefore gives Trojan,
 VMess, and VLESS consistent TLS, REALITY, WS, gRPC, and XHTTP setup.
 
-VMess and VLESS use `StreamUotTransport` in `src/proxy/uot.rs` for non-connect UoT v2. The first write combines the UoT request with the first addressed datagram. A confirmed VMess send waits for the relay to flush the complete frame to its immediate lower writer. Each flow owns its request observation. On a single-node XHTTP candidate, winner commit admits the relay task and publishes the carrier before releasing the VMess header.
+VMess and VLESS use `StreamUotTransport` in `src/proxy/uot/stream.rs` for non-connect UoT v2. The first write combines the UoT request with the first addressed datagram. A confirmed VMess send waits for the relay to flush the complete frame to its immediate lower writer. Each flow owns its request observation. On a single-node XHTTP candidate, winner commit admits the relay task and publishes the carrier before releasing the VMess header.
 
 If a physical WebSocket peer closes normally before VMess can send its empty
 upload terminator, the relay can finish cleanly only after validating the
@@ -381,6 +380,8 @@ VMess records errors returned by its relay before closing the duplex half, so
 response-header and body-decoding failures reach the stream owner instead of EOF.
 Each direction of a VMess TCP stream or UoT association can use 65,536 AES-GCM record nonces. After the last one, the next record that needs a nonce returns `BrokenPipe`. Open a new session to continue with fresh keys.
 
+Reserve upload nonce 65,535 for one empty terminator; the download can use all 65,536 nonces for data. A frame must fit before handoff. Budget exhaustion retires a shared source without replay or a health penalty. The peer-first WebSocket exception buffers at most 81,902 plaintext bytes.
+
 #### XHTTP carrier and logical-flow ownership
 
 `proxy/transport/xhttp.rs` adapts raw H2 bodies to the existing stream contract. It owns a node-local `SessionPool`, not a second proxy protocol or loopback relay. Download settings add a second peer with its own pool and dial node, which carries only GETs. A caller-supplied socket always belongs to the upload peer. Winner commit validates both peers' private carriers under one lifecycle lock and both pool locks before publishing either, so a dead carrier on either side publishes neither. Each pool keeps at most two reusable physical carriers; draining carriers may overlap replacements under the existing process descriptor and VLESS-carrier gates. Physical drivers retain their socket, observation, and carrier permit; HTTP requests and logical proxy flows hold separate reservations. The peer's advertised concurrent-stream limit remains authoritative, including zero, one, and later reductions.
@@ -413,16 +414,24 @@ Ephemeral establishment is guarded through cancellation. Pool-owned handshakes h
 - `udp_marked_bind` and `marked_udp_socket` create bypass-marked UDP sockets.
 
 Control-plane sockets use the process-scoped `global.so_mark_from_dae`; zero
-selects `DAE_BYPASS_MARK` (`0x100`). Nonzero direct rule marks instead use
+selects `DAE_BYPASS_MARK` (`0x100`). TC nonzero direct rule marks instead use
 `rule_mark | CLASSIFIED_MARK`, without leaking the override into bootstrap or
-proxy carriers. WAN egress recognizes both forms. Mark application is
-best-effort only for unprivileged `EPERM` environments without the production
-datapath. Other errors propagate.
+proxy carriers; WAN egress recognizes both forms. TUN rejects nonzero traffic
+marks and initializes `init_dae_socket_mark(mark, required)` with `required=true`.
+The original process OnceLock retains that consistent pair; repeated startup/
+bootstrap initialization must agree. Required mode propagates every mark error,
+including EPERM, and startup verifies real TCP/UDP set/readback before capture.
+Later physical TCP/UDP/QUIC/DNS/bootstrap/health/download sockets retain this
+requirement through the shared setter. Other backends use `required=false` and
+retain existing best-effort EPERM behavior; other errors propagate. TUN DNS and
+management listeners also set/read back the exact mark before bind/listen, so
+accepted children and remote replies use the bypass route from the handshake.
 
 Subscription and direct UI downloads use the same marked TCP dialer before Hyper
-HTTP/1 framing and the existing rustls/platform-verifier TLS policy. This
-includes the first subscription fetch before eBPF attachment. TLS setup failures
-return download errors rather than panicking. Subscription URL credentials
+HTTP/1 framing, including the first subscription fetch before eBPF attachment.
+Download TLS uses the platform verifier except on Android, where it uses the
+bundled Mozilla roots without JNI initialization. TLS setup failures return
+download errors rather than panicking. Subscription URL credentials
 become sensitive Basic Authorization headers unless explicitly overridden. They
 survive same-origin redirects but are permanently removed on a host, port, or
 scheme change, even if a later hop returns to the original origin. Redirect
@@ -443,11 +452,19 @@ codec.
 
 `resolve` first offers the host to core's process-wide `NodeHostResolver`, which
 claims only hosts a DNS [`subtag()` rule](../reference/dns.md#node-server-hosts)
-routes in the current DNS generation. `resolve_with*` (DNS upstream endpoints)
-skips it, so an upstream's own name cannot recurse. Otherwise `resolve` queries
-the configured bootstrap resolver over bypass-marked UDP/TCP. On failure, it
-falls back to `/etc/hosts` and marked DNS to the first numeric nameserver in
-`/etc/resolv.conf` (read asynchronously), without libc NSS or search suffixes. UDP queries reuse one connected marked socket with monotonic retransmits (`400 ms`, `1,200 ms`, up to three sends), accept only responses matching the random query ID and exact question, validate header RCODEs (`0` extracts answers and minimum RR TTL, `3` returns an empty fallback-preserving result, other codes fail), and retry truncated (`TC=1`) answers over marked TCP within the remaining query budget. Dual-stack A/AAAA lookups run concurrently within a 3 s per-family budget using asymmetric completion windows (`500 ms` preferred-first / `1,000 ms` non-preferred-first) without discarding a non-empty family at deadline; single-family modes query only that family. `tls::discover_ech_config` uses `query_ech_config` for DNS HTTPS records (`qtype 65`) within the same 3 s query timeout and extracts the SVCB `ech` parameter through the same raw-query path.
+routes in the current DNS generation. Explicit `resolve_with` and endpoint
+`resolve_records` bypass that hook. After the configured resolver, try mobile
+fallbacks where enabled, `/etc/hosts`, then the first numeric nameserver in
+`/etc/resolv.conf`. Never use libc NSS or search suffixes. Protection refusal
+stops fallback.
+
+Each marked round has at most 3 s within the caller's deadline. UDP sends
+on the same socket at 0, 400 and 1200 ms. Ignore mismatches without extending
+the deadline. Only a matching truncated reply permits TCP with the remaining
+time. Match ID, response bit, opcode and the single question. Accept IN
+addresses only for the queried name or its CNAME chain. After the first
+nonempty answer, wait up to 500 ms for the secondary family or 1000 ms for
+the preferred family. HTTPS records for ECH use the same bounded exchange.
 
 After resolution, `src/address_race.rs` schedules proxy-server TCP
 `connect_marked` and shared QUIC `QuicClient` attempts with stable IPv4/IPv6
@@ -467,7 +484,7 @@ reported deterministically in original address order.
 ## TLS, fingerprinting, ECH, and pins
 
 All production TLS in the outbound and DNS transport stacks uses BoringSSL. TCP uses `boring` and
-`tokio-boring`; QUIC uses the custom `quinn-proto` crypto backend. The trust
+`tokio-boring`; QUIC uses quiche with the same BoringSSL. The trust
 store is built from `webpki-root-certs`. Explicit no-verify connectors exist for
 configured insecure operation and for REALITY, whose own post-handshake check
 replaces PKI.
@@ -508,9 +525,7 @@ emulation profile process-wide. It configures:
 - ALPS for h2 using the historical `0x4469` codepoint; the reviewed
   [uTLS Chrome_133 profile](https://github.com/refraction-networking/utls/blob/aa6edf4b11af/u_parrots.go)
   uses `0x44cd`; and
-- ECH GREASE enabled orthogonally (BoringSSL sends GREASE whenever no real
-  ECHConfig is selected, including when a valid `ECHConfigList` offers no
-  supported parameters).
+- ECH GREASE when no supported configuration is selected, including an unknown-version-only list.
 
 Other `utls_imitate` names warn and use this profile. `tls_implementation = "tls"`
 keeps the ordinary BoringSSL ClientHello. Neither setting promises complete
@@ -518,29 +533,21 @@ browser identity.
 
 ### ECH and certificate pins
 
-A node can provide a static Base64-encoded RFC 9849 `ECHConfigList` inline
-(`ech_config`) or by file (`ech_config_path`). `honk-config` performs Base64
-decoding (max 65,537 decoded bytes) and zero-allocation RFC 9849 structural
-validation matching BoringSSL's `ssl_is_valid_ech_config_list` at `Node`
-admission for inline values; TCP TLS and QUIC run the same validator on file
-load and registry preflight (`Node::uses_tls()`, covering QUIC, AnyTLS, and
-ordinary non-REALITY TLS while REALITY ignores ordinary TLS pins and ECH). On
-the QUIC crypto path, `BoringQuicClientConfig::new` fast-fails malformed lists
-with the zero-allocation structural validator before `SslContextBuilder` and
-also validates authoritatively against BoringSSL before `start_session`, so
-malformed bytes fail closed for every caller. A server-side `ECH_REJECTED` is
+TCP and QUIC share a structural check of the list and each known entry before BoringSSL selects a configuration. Unknown versions are skipped by length.
+QUIC loads explicit material before preparing TLS and discovers keys only after validating the effective server name. IP literals never trigger discovery.
+Offline validation captures only files the active handshake uses. An inline list masks the file; REALITY grants no file access.
+
+A node can provide a static ECHConfigList inline or by file. Invalid explicit
+configuration fails registry construction. A server-side `ECH_REJECTED` is
 fail-closed; offered retry configs are logged but not persisted.
 
-When only ECH discovery is enabled (`uses_ech_discovery()`, shared by TCP TLS
-and QUIC with `node.tls_server_name()`), the connector queries DNS HTTPS
-records at connect time through the bootstrap path. Positive results are
-structurally validated before caching under a bounded record TTL; malformed
-HTTPS RR `ech` payloads are ignored at `DEBUG` and negatively cached for five
-minutes, matching lookup misses. Discovery is best-effort and fail-open: a
-lookup failure or malformed record means no real ECH for that connection. In
-Chrome (`utls`) mode, both TCP TLS and QUIC enable ECH GREASE orthogonally to
-`set_ech_config_list`, so BoringSSL still sends GREASE when discovery yields
-nothing or a valid `ECHConfigList` offers no supported parameters.
+When only ECH discovery is enabled, the connector queries DNS HTTPS records at
+connect time through the bootstrap path. Positive results follow a bounded
+record TTL, and negative results cache for five minutes. Discovery is
+best-effort and fail-open: a lookup failure means no real ECH for that
+connection, while Chrome mode can still send ECH GREASE.
+
+Malformed lists from HTTPS records are cached as misses for 300 seconds. Socket protection refusals propagate instead of falling back.
 
 `pinSHA256` (`tls_pin_sha256`) compares the SHA-256 digest of the leaf certificate and replaces
 both PKI chain validation and hostname validation. An invalid pin fails closed.
@@ -718,8 +725,7 @@ keeps its 7,526-byte cap.
 ### Source/session ownership and capacity
 
 For source-shared protocols, `honk-core` indexes a source owner. The set is
-Single XUDP, shared and separate Mux.Cool, Hysteria2, TUIC, and every
-`MultiTargetTransport`. The key is the reused `NodeRuntime` identity, normalized
+every `MultiTargetTransport`, including Single XUDP, shared and separate Mux.Cool, Hysteria2 and TUIC. The key is the reused `NodeRuntime` identity, normalized
 client address, selected protocol/UDP path, and reply projection (`ActualPeer`
 or `RewriteTo(original destination)`). One owner holds one protocol association
 and one receiver. Canonical five-tuple endpoints expose serialized send views.
@@ -741,9 +747,7 @@ fabricates a foreign IP. TUIC zero-length payloads remain datagrams; Hysteria2
 keeps its existing rejection of empty inbound payloads. Source preservation does
 not guarantee remote NAT mapping or filtering behavior.
 
-`MultiTargetTransport` is the one generic source transport for Shadowsocks,
-Juicity, SOCKS5, Trojan, AnyTLS, VMess UoT v2, and VLESS UoT v2/H2MUX. Hysteria2, TUIC, and
-VLESS XUDP/Mux.Cool keep their concrete arms, so their send path is not boxed.
+`MultiTargetTransport` is the shared-source contract. Each backend supplies its own first-send, interruption and reuse rules.
 Each client source owns one logical association for all destinations. That
 association is one Shadowsocks socket and crypto session, one Juicity
 bidirectional stream, one SOCKS5 control connection with one relay socket, one
@@ -766,9 +770,9 @@ a stream also share its head-of-line blocking and failure fate. H2MUX admits a
 datagram and starts its poison only when the first chunk is queued to h2. A
 flow-control wait before any byte is queued therefore times out as packet-local
 congestion and leaves the stream usable. Packet-local congestion lasts only
-while the source still admits datagrams. A run of unadmitted deadlines that no
-admitted datagram interrupts fails the source like any transport failure once it
-has lasted 30 s, however far apart those deadlines fall. Replies therefore
+while the source still admits datagrams. Only non-QUIC sources fail after 30 s
+of actual send deadlines without an intervening admission, regardless of the
+spacing between deadlines; unattempted burst tails never count. Replies therefore
 cannot keep a wedged uplink alive, and an idle source, which sends nothing, is
 not blamed.
 
@@ -935,37 +939,20 @@ only the five-byte header buffer.
 
 ## QUIC stack
 
-TUIC, Juicity, and Hysteria2 use quinn 0.11. `src/quic.rs` owns transport tuning,
-marked endpoints, connection single-flight, rotation, stream wrappers, and
-shared fragmentation support. Protocol handlers translate node settings into
-`QuicClientOptions`; the shared layer does not inspect protocol-specific fields.
+TUIC, Juicity, Hysteria2, DoQ and DoH3 use `Glassyiris/quiche` with BoringSSL.
+`DirectUdp` runs marked sockets through `honk-io`; a proxy-backed DNS connection uses its selected `PacketTransport`.
+DoH3 uses `quiche::h3`. Hysteria2 keeps its own `hysteria2/h3.rs` auth exchange: it omits `SETTINGS_H3_DATAGRAM` for interoperability with official quic-go peers.
 
-The async `client_config(node, alpn, QuicClientOptions)` may discover ECH. It
-builds a quinn ClientConfig over the BoringSSL crypto backend. Options include
-`congestion_factory` for cubic/new_reno/bbr or hy2 fixed-rate `BrutalConfig`,
-keep-alive, stream/conn receive windows, and MTU discovery. Client `Endpoint`
-uses `SO_MARK`'ed UDP sockets. The module also owns `QuicBiStream` and
-`#[cfg(test)] testutil` rustls in-process interop servers.
+`client_config(node, alpn, QuicClientOptions)` prepares ECH, keepalive, congestion, receive windows and path MTU.
+`bbr` maps to `Bbr2Gcongestion` with BBRv3 parameters. A v1 request warns once and uses that same controller.
+A positive Hysteria2 upload rate selects Brutal. See [QUIC socket tuning](../reference/cli.md#honk_quic_gso).
 
 ### BoringSSL crypto backend
 
-`src/quic/boring.rs` implements the client side of `quinn_proto::crypto::Session`
-over BoringSSL's QUIC APIs (`SSL_set_quic_method`, `SSL_provide_quic_data`,
-`SSL_export_keying_material`). It provides:
+quiche handles packet protection and TLS 1.3. `QuicConnection::handshake_data()` returns
+`QuicHandshakeData { cipher_suite, session_reused, early_data_accepted }` after the handshake.
 
-- TLS 1.3 handshake bytes and traffic-secret delivery;
-- RFC 9001 initial, handshake, and 1-RTT packet keys via HKDF;
-- AES-GCM and ChaCha20-Poly1305 packet protection via `boring::aead`;
-- AES or ChaCha20 header protection via `aes` and `chacha20`;
-- key update and Retry integrity; and
-- QUIC transport-parameter exchange.
-
-Header protection is packet-number-length aware. The first byte is unmasked
-before deriving a received packet's one-to-four-byte packet-number length; only
-that many bytes are masked or unmasked. Treating every number as four bytes
-corrupts the following payload for short packet numbers and self-cancels against same-bug peers.
-
-A process-wide, bounded `SESSION_TICKETS` cache stores BoringSSL TLS 1.3
+A process-wide, bounded `TICKETS` cache stores BoringSSL TLS 1.3
 sessions by ticket key. Proxy keys include host, port, SNI, and ordered ALPN.
 Every key is partitioned by `skip_cert_verify`, so verified and unverified
 connections never share a ticket. BoringSSL has no implicit client cache and
@@ -974,12 +961,7 @@ resume nor store tickets, because a PSK handshake would bypass the certificate
 pin. Rejected cached sessions are evicted without deleting a newer concurrent
 ticket.
 
-The backend can carry real ECH for hy2/juicity/tuic/DoQ/DoH3 and the Chrome QUIC
-ClientHello. Proxy outbounds do not expose early packet keys to quinn, so they
-send no 0-RTT early payload. No supported official TUIC, Juicity, or Hysteria2
-server has accepted such early data in interoperability checks.
-
-Server probing (`rtt_probe`) found that quic-go supports session resumption and that the official tuic-server issues no tickets. rustls lacks client ECH; quiche lacks per-connection ECH hooks.
+The fork supports per-connection ECH and the Chrome QUIC ClientHello. Production clients restore TLS tickets for 1-RTT only, without importing prior QUIC transport limits or sending early application data. Real 0-RTT peers are confined to test support.
 
 ### Shared client ownership
 
@@ -993,41 +975,23 @@ that includes its protocol state. When the holder replaces a closed or
 invalidated connection, new work uses the replacement while existing flows
 finish on their old clones. Dropping final warm ownership removes future reuse
 without cutting active flows. The two bounded IPv4/IPv6 flow-control profiles,
-including adaptive receive and send floors and cooldowns, belong to the runtime,
-not the optional client slot. Warm release, rebuild, and speculative clients
-therefore reuse the same learned path profile.
+including learned connection and stream receive floors and their cooldowns,
+belong to the runtime, not the optional client slot. Warm release, rebuild, and
+speculative clients therefore reuse the same learned path profile.
 
-Each pooled QUIC connection samples Quinn path and UDP I/O counters once per
+Each pooled QUIC connection samples quiche path and UDP I/O counters once per
 second for the aggregate `quic` section of `/stats`. Temporary URL and health
-probe connections are intentionally excluded. The same sample drives
-per-address-family flow-control profiles from honk Quinn's application-delivered
-and peer-acknowledged stream counters, connection-credit gauges, and
-stream-blocked frames.
-
-Ten-second receive and send goodput EWMAs require three consecutive high-BDP
-samples at SRTT >= 80 ms. They then raise the connection receive or send floor
-toward `2 x BDP`. A peer `DATA_BLOCKED` frame makes the connection receive
-sample qualify without the RTT gate. It also sets that floor's target to
-`max(adaptive_window(BDP), 2 × current_window)`, because a `2 x BDP` target
-derived from the throttled rate would be a no-op. The three-sample requirement
-and the cooldown below still apply. The stream receive floor doubles on
-`STREAM_DATA_BLOCKED` alone, without a three-sample requirement, since aggregate
-connection goodput cannot identify one stream's demand.
-
-Each floor is capped at 32 MiB and has its own five-minute promotion cooldown.
-It never shrinks automatically, and it applies to the live connection and to
-active and future streams without reconnecting. Zero-progress samples preserve a
-pending promotion only while the corresponding connection credit remains
-pressured.
+probe connections are excluded. See [QUIC fields](../reference/api.md#quic-fields)
+for the counters and window policy.
 
 Native TUIC and Hysteria2 UDP endpoints use a per-send deadline of
 `clamp(4 × SRTT, 1 s, 5 s)`. A deadline alone never closes the connection,
-because Quinn parks a send while congestion control holds capacity. The path
+because a send can wait while congestion control holds capacity. The path
 watchdog closes the connection, so the next flow redials, only when no newly
 acknowledged QUIC packet is observed for `max(8 × SRTT, 10 s)` while at least
 three ack-eliciting packets sent since the last acknowledgement are still
 unacknowledged. Observed delivery progress resets that clock. Attempted UDP
-packets are never replayed. TUIC also enables Quinn PING keepalive, including
+packets are never replayed. TUIC also enables QUIC PING keepalive, including
 its UDP-over-stream fallback where protocol heartbeat datagrams are unavailable.
 
 ### Protocol contracts
@@ -1036,7 +1000,7 @@ its UDP-over-stream fallback where protocol heartbeat datagrams are unavailable.
 | --- | --- | --- | --- |
 | TUIC v5 (`src/proxy/tuic.rs`) | TLS-exporter authentication on a uni stream; one TCP bi stream per flow | QUIC datagrams, fragmentation, and uni-stream fallback when datagrams are unavailable | 10 s heartbeat; default 8 MiB stream and 8 MiB connection receive windows, the latter auto-tuned up to 32 MiB, with node overrides |
 | Juicity (`src/proxy/juicity.rs`, verified juicity-rs server interop) | ALPN `h3`; TLS-exporter auth; bi-stream header `[network][trojanc metadata]` | One bi stream per client source; opened once with `[network=3][metadata]`, then `[metadata][u16 length][payload]` records in both directions, each naming its own destination or source | Upstream juicity/juicity-rs default BBR; 8 MiB stream and 8 MiB connection receive windows, the latter auto-tuned up to 32 MiB |
-| Hysteria2 (`src/proxy/hysteria2/`, `mod.rs`) | ALPN `h3`; minimal `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`, success status `233` | Native Hysteria2 QUIC datagrams and fragmentation | A positive `hy2_up_mbps` selects `quic::BrutalConfig` (window = max(rate×RTT, 10×MTU), ignores loss), otherwise BBR; `hy2_down_mbps` is sent in bytes/s through `Hysteria-CC-RX`; same 8/8 MiB default receive windows with the same connection auto-tuning |
+| Hysteria2 (`src/proxy/hysteria2/`, `mod.rs`) | ALPN `h3`; minimal `h3.rs` HTTP/3/QPACK `POST https://hysteria/auth`, success status `233` | Native Hysteria2 QUIC datagrams and fragmentation | A positive `hy2_up_mbps` selects the fork’s fixed-rate Brutal controller, otherwise BBR; `hy2_down_mbps` is sent in bytes/s through `Hysteria-CC-RX`; same 8/8 MiB default receive windows with the same connection auto-tuning |
 
 The Go `juicity-server` v0.4.3 has an implementation-specific UDP relay limit.
 Its 1,500-byte requested buffer is rounded to 2,048 bytes, and the server
@@ -1066,32 +1030,18 @@ competing quic-go datagram reader that deterministically consumes the first Hyst
 
 Hysteria2 follows sing-quic's lazy TCP setup. Dial returns after opening the bi stream. The first write merges the request and payload, and the first read validates and strips the response, saving one RTT.
 
-`salamander.rs` together with `salamander/cipher.rs` and `salamander/linux.rs`
-implements self-contained Salamander obfuscation and batch UDP I/O: `cipher.rs`
-precomputes the BLAKE2b-256 password prefix state, prefixes each wire datagram
-with an 8-byte random salt, and XORs the payload in 32-byte chunks with repeated
-`BLAKE2b-256(password || salt)`. Client-side port hopping
-(`hy2_port_hopping`/`hy2_hop_interval`) selects a configured destination port
-per outbound batch from the first send onward (with no hop mutex when disabled).
-The server must DNAT the range to its listener. Receive metadata rewrites the
-reply source port to the nominal remote port so QUIC sees one stable peer. On
-Linux, `salamander/linux.rs` reuses `quinn::udp::UdpSocketState` (initialized on
-a temporary probe socket so the traffic socket keeps its original fragmentation
-and mark options) for `recvmmsg` receives and GSO `sendmsg` batches capped at
-both 16 segments and 65,507 wire bytes, latching down to single-packet I/O with
-a warning on runtime GSO or `recvmmsg` failure. Shared `quic/defrag.rs` writes
-reassembled payloads directly into the caller's receive buffer, keeping
-single-fragment `Bytes` zero-copy while copying multi-fragment entries into
-compact owned buffers so shared receive slabs never bypass the per-session cap.
+The per-filter cipher precomputes complete password blocks. Each send clears the reused output; each receive checks the hop port before restoring the nominal peer.
+UDP framing borrows the cached destination or writes the host and port suffix directly into each fragment. Numeric addresses need only 64 bytes of scratch space.
 
-A 1.25 MiB quinn window limits streams to ~12.5MB/s per 100ms RTT. The
-connection window also budgets memory; slow consumers buffer ~3× it. It starts
-at 8 MiB, and honk's quinn fork grows it like quic-go
-(`TransportConfig::receive_window_autotune`). When more than half the window was
-read in an epoch and reading that fraction took under `4 × fraction × RTT`, it
-doubles, up to the larger of 32 MiB and the configured window. Growth is driven
-by bytes the application read, so a slow consumer does not inflate it, and the
-window never shrinks. Overrides:
+`salamander.rs` implements self-contained Salamander obfuscation: it prefixes
+each wire datagram with an 8-byte random salt and XORs the payload with repeated
+`BLAKE2b-256(password || salt)`. Client-side port hopping
+(`hy2_port_hopping`/`hy2_hop_interval`) selects a configured destination port from
+the first send onward.
+The server must DNAT the range to its listener. Receive metadata rewrites the
+reply source port to the nominal remote port so QUIC sees one stable peer.
+
+The initial connection receive window is 8 MiB. quiche caps its receive-window growth at the larger of the configured window and 32 MiB. Overrides:
 `tuic_init_stream_recv_window`/`tuic_init_conn_recv_window`, hy2 `hy2_init_*`.
 
 ## AnyTLS session engine
@@ -1291,18 +1241,16 @@ rebuilds every chain using the hops in that generation. DNS runtime forks
 follow the same path. A plain `dial` without a generation runtime refuses a
 chain.
 
-The entry uses its ordinary `dial_runtime` to reach the second hop's server.
-Each subsequent `dial_over` takes the existing stream and runs that hop's
-handshake. The last hop targets the application destination. A later hop's IP
-is passed as an address. A later hop's hostname is passed as `target_domain`
-with an unspecified address carrying the port for the preceding proxy to use.
+A stream hop runs its handshake on the preceding hop's stream. Hysteria2, TUIC and Juicity instead run QUIC over the preceding hop's UDP association. An application proxy receives the QUIC server name in its protocol frames, including on Hysteria2 port changes. A WireGuard entry can carry only an IP address: without an IP literal or an explicit address pin, the dial fails before entry I/O. Neither path resolves the later server locally or retries directly. Only the exit targets the application destination.
 
-Each hop scopes its tasks and transport-quality observations to its own
-runtime. The entry may reuse a physical session. Later hops open no sockets
-and inherit the chain's dial scope, so only the entry needs physical dial
-admission. Carrier pressure belongs to the hop runtimes. The chain's own
-`TransportQuality` stays empty, so Score sees no transport pressure for the
-chain.
+Configured chains and group exits reuse QUIC connections by generation and ordered physical prefix, including the QUIC hop. A different entry or a direct dial never shares that connection. Overflow routes do not populate the cache. Hysteria2 hopping passes the encoded destination port to an addressed sender and decodes the reply before checking its logical peer. Salamander reserves eight bytes; a remaining payload below 1200 bytes is refused before sending a QUIC Initial. Packet carriers disable GSO and wire PMTUD and get up to two seconds to finish a pending write on shutdown.
+
+Only the entry needs physical dial admission; it can reuse a physical session and
+record pressure on that node. Later hops open no sockets and inherit the chain's
+dial scope. A later QUIC hop records pressure in the `TransportQuality` of its
+generation's ordered prefix, up to and including that hop. Neither its bare node
+nor a different prefix receives this evidence. The chain's own `TransportQuality`
+stays empty, so Score sees no chain-wide transport pressure.
 
 An absolute deadline of `connect_timeout × 3` bounds the whole chain. The
 base timeout passed to each hop is the smaller of `connect_timeout` and the
@@ -1314,15 +1262,14 @@ expires, setup returns a timed-out I/O error.
 run under `without_target_milestones`, which drops `TargetRequestSent` and
 `TargetConfirmed` while forwarding transport events and other milestones.
 `TransportAttached` and `TransportReady` describe the physical carrier.
-The final `TargetRequestSent` follows the request through WS and VMess relays
-and the gRPC driver. With a Hysteria2, TUIC, or Juicity entry, every accepted
-range of that request on its QUIC stream needs a successful local UDP
-submission. An ACK or another stream's datagram is not evidence for it. An
-uncertain submission, including control output interleaved with the request,
-can leave the milestone absent even if the peer receives the bytes. This
-does not cause a resend. First-hop AnyTLS, VLESS mux, and XHTTP session
-writers may report delivery when they accept the bytes.
-Hysteria2 offers its pending opener and the first payload together even with observation enabled. Only accepted payload bytes are tracked; sending the opener alone cannot report the final request.
+The final hop reports `TargetRequestSent` once its protocol request has been
+written and flushed to its stream. A buffered relay may still hold those bytes;
+this is neither proof of local UDP submission nor a peer acknowledgement.
+Observation never retries the request. Only a positive protocol response
+establishes `TargetConfirmed`. Hysteria2 can write its opener alongside the
+first payload; a short write counts only accepted payload bytes for the caller.
+
+A reused WireGuard tunnel or selected XHTTP upload carrier reports its physical peer without a new handshake milestone. WireGuard reports target confirmation only for an established inner TCP connection, never for a UDP bind. On a shared UDP source, each flow reports its own first accepted datagram, even if its payload is empty.
 
 A typed refusal to open the next hop counts as a failure of the chain. The
 intermediate carrier tags this refusal during setup and when it surfaces on a
@@ -1338,16 +1285,14 @@ admission limits, pinned entry address, logical dial start and progress, and
 absolute deadline. A REALITY entry performs its ordinary retry inside
 `dial_runtime`.
 
-For UDP, `dial_chain` uses the same hop runner and hands the last carrier to
-`PacketOutbound::dial_udp_over` or `SharedSourceOutbound::prepare_shared_source_over`.
+For UDP, a stream exit frames packets over the last stream; a QUIC exit opens its protocol's UDP association on the captured prefix connection.
 The framing handler checks the requested UDP port and uses its existing reply
 validation. Eligible tunneled VLESS uses native framing even with `auto`.
 
 `descriptor::carries_udp(UdpPath)` checks `Own(node)` for a node or one-hop
 collapse and `Tunneled { exit }` for terminal framing in a multi-hop path.
-Every preceding physical hop, including the entry, must satisfy
-`Node::supports_tunneled_dial()`. The bound path's handlers must be executable.
-Configured chains with a Trojan or eligible VMess UoT v2 exit expose `tunneled_shared`. Their installed
+On a stream-only UDP path, even the entry must meet the later-stream requirements. Each adjacent pair must provide the next hop's required carrier, and the bound handlers must be executable.
+Configured chains with Trojan or eligible VMess UoT v2 exits expose the `tunneled_shared` slot. Their installed
 source association owns one receiver and its original path admission, while
 endpoint views settle per-flow Score. Multi-hop group routes and tunneled VLESS
 use per-flow transports. A one-hop collapse follows the node's native source
@@ -1372,6 +1317,135 @@ selection result, not a configured node, so it has no `NodeRuntime`.
 caches at most `MAX_ROUTE_RUNTIMES` (4096) of them and dials past that limit
 over an uncached one. The hop-by-hop rules above apply unchanged. Routes skip
 pool deposit and replenishment.
+
+## WireGuard tunnel
+
+WireGuard (`proxy/wireguard/`) is a layer-3 userspace tunnel: boringtun 0.7.1 provides the Noise transport and
+`honk-netstack` the inner TCP/UDP stack. Both live behind one `Mutex<Inner { stack, tunn, .. }>` per tunnel,
+where application flows (`FlowIo` for TCP, `WgUdpTransport` for UDP) lock it
+directly for `tcp_read`/`tcp_write`/`udp_send`, register their waker under that same lock, and wake the owner task
+through a `Notify` when `take_tx_wakeup()` says they produced something to send.
+
+### Driver
+
+One owner task per tunnel runs the outer socket, decryption, transmit pulls and timers:
+
+- The outer socket is a marked UDP socket (`util::marked_udp_socket`, the bypass mark) driven through `honk-io`:
+  `recvmmsg` batches, GRO receive and GSO send. Runs of equal-size ciphertexts become one GSO send.
+- The receive queue is requested at the process memory share (the most a tunnel's windows can hold), capped at 64 MiB (`SO_RCVBUFFORCE`, so the
+  kernel enforces twice that, 128 MiB; without `CAP_NET_ADMIN` the plain option, clamped by `rmem_max`). All flows
+  share this one socket and their receive windows together may hold far more than the 8 MiB a marked socket starts
+  with: 200 concurrent 16 MiB downloads overflowed it (1.4–2.4 % of the datagrams dropped, each a loss signal to a
+  random flow and a lost SYN a one-second stall) and at 64 MiB lose 0–0.6 %. The cap bounds both the kernel memory
+  unauthenticated junk can pin (`FORCE` ignores `rmem_max`) and the standing latency of a saturated owner (a full
+  128 MiB queue is ~150 ms at 5 Gbit/s; a 256 MiB request never drops but queues 200+ ms). The effective size is
+  logged at debug level.
+- Each receive batch takes one `Instant`; every `Stack::receive` of that batch uses it. `decapsulate` runs per
+  datagram (looping on `WriteToNetwork`), the inner source must lie inside the peer's allowed IPs, then the packet
+  enters the stack. `Rx::Datagram` payloads are copied into the association's bounded queue (256 datagrams, full
+  drops, buffers recycled). The lock is held for at most 64 packets, in both directions.
+- After a batch the owner drains `poll_event` to wake flow wakers, pulls `poll_transmit` (at most 64 per pass),
+  encrypts into one back-to-back output buffer and sends it. It sleeps until the earlier of the stack's
+  `poll_timeout()` and the next 250 ms boringtun timer tick.
+- WARP reserved bytes are written into header bytes 1..3 of every outgoing datagram after encryption and zeroed on
+  every incoming datagram before `decapsulate`; the Noise MACs never see them.
+- A datagram from a new source address that authenticates updates the outer endpoint (roaming). A handshake cookie
+  reply (sent under load for a merely mac1-valid message) is neither answered nor counted as authentic.
+- Before a session exists the owner resends the initiation 1 s after the first send and 2 s after that, then leaves
+  retries to boringtun (`REKEY_TIMEOUT` 5 s, 90 s in total). This is a deliberate deviation from boringtun's first
+  retry at 5 s, so one lost datagram does not fail the 3 s default dial; the rate stays at most one initiation per
+  second and three per attempt before boringtun's cadence resumes. All resolved endpoint addresses are candidates
+  (families alternate; a dual-stack IPv6 socket carries IPv4 peers mapped); each resend goes to the next one. A tunnel
+  that has no session and whose handshake timed out re-resolves a name on the next acquire. A session is live for
+  180 s; after that `is_warm` is false and `warm` handshakes again.
+- AllowedIps are aggregated into sorted disjoint networks per family at tunnel creation and looked up by binary
+  search, both inbound (under the tunnel lock) and per outbound UDP packet.
+- Scratch, output and receive buffers are reused, so the steady path allocates nothing per packet.
+
+### Tunnel registry
+
+Two WireGuard sessions with the same keys to the same peer invalidate each other's handshakes, so a tunnel registry keeps
+exactly one live tunnel per (our private key, peer public key, endpoint host, endpoint port). The registry belongs to
+the owner of the runtimes: the first `OutboundRuntimeRegistry` of a control plane creates it, and its reload successors
+(`build_reusing*`), DNS forks (`fork_for_dns`) and cold-probe runtimes inherit it, so they share tunnels exactly as one
+process-wide table would for a single plane. Two planes in one process (an embedder, tests) never see or close each
+other's tunnels; dials with no runtime (honk-tool, hand-built nodes) share a separate process-wide registry. The memory
+budget below stays process-wide, while the tunnel-count cap applies per registry. Subscription lists
+routinely reuse one key pair across many endpoints (WARP-style); those are different peers and each gets its own
+tunnel. A runtime acquiring a tunnel gets the live one when the tunnel settings are identical, and otherwise
+replaces it: the incumbent is closed and its flows see `RuntimeClosed`, not a `NodeFailure` (a reload that changes
+only MTU or keepalive keeps the node ID, so the previous generation's draining flows must not be scored against it).
+Settings are everything except `network` (which only gates UDP flows): endpoint, keys, addresses, MTU, keepalive,
+reserved bytes and allowed IPs.
+
+This deliberately includes reload successors and DNS-fork runtimes, which otherwise own fresh protocol state: a fork
+opening its own session would knock the business runtime's tunnel over. The owner task belongs to the registry, not to
+any node's task owner (with or without `owned-tasks`): it ends on failure, replacement, the plane's
+`shutdown_wireguard_tunnels`, immediately when the last runtime using it closes and nothing that can carry data is
+left, or after 120 s with no flow and no warm owner.
+A `NodeRuntime` holds a slot caching its tunnel and is recorded as a user of it. Warm retention holds the tunnel (a
+counted hold, so installing the same tunnel into the slot again keeps the pin) so an idle warm tunnel does not
+expire; the last retention release drops the hold and the slot without cutting flows. Closing the runtime (including
+dropping an ephemeral runtime guard) fails only the flows that runtime opened, with `RuntimeClosed`. A tunnel
+acquired for a call whose runtime closed meanwhile is released at once.
+
+Terminal teardown of a plane (`ControlPlane::shutdown_runtime`, after the runtime registry is shut down) calls
+`OutboundRuntimeRegistry::shutdown_wireguard_tunnels()` on its current runtime registry: every tunnel of that plane's
+registry is closed, its flows fail with `RuntimeClosed`, and the owner tasks are joined, replaced ones included. It is
+terminal-only (a candidate epoch's cleanup must not end the running generation's tunnels) and it never closes or
+waits for another plane's tunnels. The process-wide standalone registry has no owner and is not closed: its tunnels
+end by idling out, and production only reaches it through dials that carry no runtime.
+
+### Flows and failure provenance
+
+- TCP dials connect to the numeric target. A target outside the allowed IPs is refused before any packet as a
+  `TargetFailure`; so is an inner RST or ICMP unreachable in answer to the SYN. A SYN that times out is a
+  `TargetFailure` only if the peer delivered other inner packets during the dial; otherwise it stays an untyped
+  timeout, which Score treats node-conservatively. `dial_with_tcp` is refused: there are no TCP pools.
+- UDP uses `with_shared`: one inner socket per prepared source serves every destination, receives report the real
+  inner peer, oversize is `InvalidSize`, flow-table exhaustion `Capacity`. A target outside the allowed IPs, or in a
+  family without a tunnel address, is a `TargetFailure` (`HostUnreachable`) when the association opens, like TCP; a
+  later per-packet send to another disallowed destination is a `Policy` rejection. A `confirmed` send waits until the
+  owner has handed the datagram to the socket, and `admitted` is set then (at enqueue for unconfirmed sends). A
+  speculative preparation acquires the tunnel but publishes it to its runtime only in `commit`.
+- A waiter whose own budget runs out before the handshake completes gets a node failure, but the tunnel is not
+  failed: it keeps retrying for waiters with a longer budget. Waiters timing out on the same handshake attempt share
+  one `SharedError::fanout` episode (cleared when a new attempt starts or the session is established). So do a
+  boringtun session expiry while flows exist and any unexpected end of the owner task. Datagrams that fail
+  authentication are dropped silently, as the kernel does (the source address is spoofable, so a flood of junk must
+  not be able to end a tunnel). Local flow exhaustion (`FlowLimit`, `Memory`, `AddrInUse`) is a `Capacity`
+  rejection, not a node failure. A tunnel closed by its owner (runtime close, replaced settings, process shutdown)
+  fails its flows with `RuntimeClosed` (`ConnectionAborted`, never a node failure). Handlers report no Score or health
+  themselves.
+- `warm` completes the handshake. `test_connectivity` performs a real handshake rather than a TCP connect.
+
+### Limits
+
+Per-flow limits are the `Stack` defaults: 8 MiB receive and 6 MiB send buffers; an idle flow holds at most one lazily
+allocated chunk per direction. The stack's `max_flows` (4096, shared by TCP and UDP) is further bounded by the
+per-flow floors (about 33 KiB each) that fit in the process budget. The outer output buffer carries at most 256
+datagrams per pass and is capped at 256 KiB, so a jumbo MTU does not pin megabytes per tunnel.
+
+Memory is bounded process-wide. honk-core sets the share once at startup (`proxy::wireguard::init_memory_share`,
+from `ResourceBudget.wireguard_memory`: one eighth of RAM, within 64 MiB..4 GiB, 256 MiB if RAM is unknown). The
+share becomes one `honk_netstack::MemoryBudget` that every tunnel's stack uses (`Config::shared_budget`), and each
+stack's own `memory_limit` is the share too: flows are charged lock-free to the budget wherever they are, so one busy
+tunnel may use all of it while many idle ones cost only their floors, and the stacks' commitments together never
+exceed the share. A flow admitted under the budget keeps its floor, so it progresses when the budget is exhausted;
+a new flow then fails with a local `Capacity` rejection.
+
+What the budget cannot see is a tunnel's fixed cost, so the registry also bounds live tunnels at `share / 4 MiB`,
+between 1 and 128. The cost is computed from the code: the receive scratch (64 KiB), the GRO batch (8 x 64 KiB), the
+output batch (64 x about 1.5 KiB) and the segment table total about 0.7 MiB, a stack without flows holds nothing
+else, and 4 MiB leaves room for the socket, the task and the tunnel state. That is 16 tunnels at the 64 MiB minimum
+share, 64 at 256 MiB and 128 from 512 MiB (the cap is there because each tunnel holds a descriptor outside the control
+plane's partition). The kernel receive queue is not counted: it is a limit, not an allocation, and what honest peers
+have in flight is bounded by the budget. Junk from the network can fill it, up to 128 MiB of kernel memory per
+tunnel (the 64 MiB request is enforced at twice that), which is the price of not dropping bursts of legitimate
+traffic. At the tunnel bound the oldest unused tunnel (no flow that can still carry data, no warm owner, no runtime
+caching it) is retired to make room; when every tunnel is in use the new dial fails with a local `Capacity`
+rejection. Without an initialized share (embedders, tests) the share is the stack default of 256 MiB. There is one
+lock per tunnel; per-flow staging is the upgrade path if profiles show contention.
 
 ## Cold URLTest speculative preparation
 

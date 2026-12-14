@@ -1,8 +1,9 @@
+use super::super::h2_io::SplitWaker;
 use super::XhttpRuntime;
 use super::response::{ResponseReader, clone_error};
 use crate::runtime::NodeRuntime;
 use bytes::{Buf, Bytes, BytesMut};
-use futures_util::task::{ArcWake, AtomicWaker, waker_ref};
+use futures_util::task::{ArcWake, waker_ref};
 use parking_lot::Mutex;
 use std::{
     io,
@@ -26,14 +27,12 @@ pub(super) struct WriteState {
 pub(super) struct Flow {
     pub(super) state: Mutex<WriteState>,
     pub(super) changed: Notify,
-    pub(super) write: AtomicWaker,
-    pub(super) read: AtomicWaker,
+    pub(super) wakers: SplitWaker,
     pub(super) limit: usize,
 }
 impl ArcWake for Flow {
     fn wake_by_ref(flow: &Arc<Self>) {
-        flow.read.wake();
-        flow.write.wake();
+        flow.wakers.wake();
     }
 }
 impl Flow {
@@ -48,8 +47,7 @@ impl Flow {
                 error: None,
             }),
             changed: Notify::new(),
-            write: AtomicWaker::new(),
-            read: AtomicWaker::new(),
+            wakers: SplitWaker::default(),
             limit,
         })
     }
@@ -58,8 +56,7 @@ impl Flow {
             .lock()
             .error
             .get_or_insert_with(|| Arc::new(error));
-        self.write.wake();
-        self.read.wake();
+        self.wakers.wake();
         self.changed.notify_waiters();
     }
     pub(super) fn error(&self) -> Option<io::Error> {
@@ -70,7 +67,7 @@ impl Flow {
         state.flushed += count;
         state.finished |= finished;
         drop(state);
-        self.write.wake();
+        self.wakers.write.wake();
     }
 }
 pub(super) struct FlowPermit {
@@ -101,7 +98,7 @@ pub(super) struct XhttpStream {
 }
 impl XhttpStream {
     pub(super) fn poll_control(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        self.flow.write.register(cx.waker());
+        self.flow.wakers.write.register(cx.waker());
         let wake = waker_ref(&self.flow);
         let stable = &mut Context::from_waker(&wake);
         if let Poll::Ready(Err(error)) = self.download.poll_headers(stable) {
@@ -129,7 +126,7 @@ impl AsyncRead for XhttpStream {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        self.flow.read.register(cx.waker());
+        self.flow.wakers.read.register(cx.waker());
         loop {
             if !self.payload.is_empty() {
                 let len = self.payload.len().min(buf.remaining());

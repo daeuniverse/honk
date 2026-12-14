@@ -13,11 +13,11 @@ impl honk_outbound::proxy::TcpOutbound for PrivateChildProbe {
         target_domain: Option<&str>,
         _timeout: Duration,
     ) -> anyhow::Result<honk_outbound::proxy::ProxyStream> {
-        Ok(honk_outbound::proxy::ProxyStream {
-            stream: Box::new(tokio::net::TcpStream::connect(target).await?),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(honk_outbound::proxy::ProxyStream::new(
+            Box::new(tokio::net::TcpStream::connect(target).await?),
+            target,
+            target_domain,
+        ))
     }
 
     async fn dial_runtime(
@@ -287,7 +287,7 @@ async fn pause_cancels_reserved_capture_without_late_enqueue() {
     let service = &state.observation.probes;
     let (stop, receiver) = watch::channel(false);
     let worker = service.start(Arc::clone(&state), receiver);
-    let router = state.traffic_router.write().await;
+    let router = state.backend.write().await;
     let input = request(
         json!({"type":"node","node_id":honk_config::config::DIRECT_NODE_ID.to_string()}),
         "http",

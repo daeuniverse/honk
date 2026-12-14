@@ -17,11 +17,11 @@ impl DesiredState {
         let candidates = self
             .dirty_ips
             .iter()
-            .filter(|ip| !self.desired.contains_key(ip))
+            .filter(|ip| !self.desired.contains_key(*ip))
             .chain(
                 self.dirty_ips
                     .iter()
-                    .filter(|ip| self.desired.contains_key(ip)),
+                    .filter(|ip| self.desired.contains_key(*ip)),
             )
             .copied()
             .filter(|ip| self.next_attempt_at(*ip, now) == Some(now))
@@ -120,6 +120,14 @@ impl DesiredState {
         self.compact_owner_heaps_if_needed();
         let now = Instant::now();
         let mut deadline = self.expiry_deadlines.peek().map(|entry| entry.0.at);
+        #[cfg(target_os = "linux")]
+        if let Some(next) = self
+            .gateway_bank
+            .as_ref()
+            .and_then(|bank| bank.next_reclaim_at(now))
+        {
+            deadline = Some(deadline.map_or(next, |current| current.min(next)));
+        }
         for ip in &self.dirty_ips {
             if let Some(next) = self.next_attempt_at(*ip, now) {
                 if next == now {

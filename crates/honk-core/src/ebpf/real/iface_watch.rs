@@ -10,9 +10,7 @@
 //! subscription the same loop runs on the ticker alone.
 
 use nix::errno::Errno;
-use nix::sys::socket::{
-    AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, bind, recv, socket,
-};
+use nix::sys::socket::{MsgFlags, recv};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,7 +22,7 @@ use tracing::{debug, info, warn};
 
 use super::interface_startup::InterfaceHandoff;
 use super::interface_state::{self, InterfaceState, SysctlWrite};
-use crate::ebpf::EbpfBackend;
+use crate::ebpf::PolicyBackend;
 use crate::ebpf::interface::status::{BindFailure, ReconcileStep};
 use crate::ebpf::interface::{self, ApplyReport, BindingSnapshot, InterfacePlan, Topology};
 use crate::netlink::{RTM_DELLINK, RTM_NEWLINK};
@@ -88,8 +86,8 @@ impl IfaceWatcher {
     /// Takes over the subscription and the interface state startup built; with
     /// no subscription the watcher reconciles on its ticker alone.
     pub(crate) fn spawn(
-        ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
-        config: Arc<RwLock<Arc<honk_config::Config>>>,
+        ebpf: Arc<RwLock<Box<dyn PolicyBackend>>>,
+        config: crate::control::PublishedGenerationHandle,
         commands: tokio::sync::mpsc::Sender<crate::control::ControlCommand>,
         degradations: Arc<crate::degradations::Degradations>,
         handoff: InterfaceHandoff,
@@ -152,16 +150,7 @@ pub(super) fn subscribe(degradations: &crate::degradations::Degradations) -> Opt
 }
 
 fn subscribe_network_events() -> std::io::Result<OwnedFd> {
-    let fd = socket(
-        AddressFamily::Netlink,
-        SockType::Raw,
-        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
-        Some(SockProtocol::NetlinkRoute),
-    )
-    .map_err(std::io::Error::from)?;
-    bind(fd.as_raw_fd(), &NetlinkAddr::new(0, RTMGRP_NETWORK_MASK))
-        .map_err(std::io::Error::from)?;
-    Ok(fd)
+    honk_xsk::rtnl::open_route_socket(true, RTMGRP_NETWORK_MASK)
 }
 
 /// What one bounded drain of the subscription saw.
@@ -180,17 +169,15 @@ impl Drained {
 
 /// True when the datagram carries an `RTM_NEWLINK` or `RTM_DELLINK` message.
 fn has_link_message(datagram: &[u8]) -> bool {
-    let mut offset = 0;
-    while let Some(header) = datagram.get(offset..offset + 16) {
-        let length = u32::from_ne_bytes(header[0..4].try_into().unwrap()) as usize;
-        let kind = u16::from_ne_bytes(header[4..6].try_into().unwrap());
+    use honk_xsk::rtnl::{TailPolicy, messages};
+    let mut messages = messages(datagram, TailPolicy::AllowShortTail);
+    while let Some(kind) = messages.peek_kind() {
         if matches!(kind, RTM_NEWLINK | RTM_DELLINK) {
             return true;
         }
-        if length < 16 {
-            return false;
+        if !matches!(messages.next(), Some(Ok(_))) {
+            break;
         }
-        offset += (length + 3) & !3;
     }
     false
 }
@@ -224,8 +211,8 @@ fn drain_with(
 #[allow(clippy::too_many_arguments)]
 async fn run(
     subscription: Option<OwnedFd>,
-    ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
-    config: Arc<RwLock<Arc<honk_config::Config>>>,
+    ebpf: Arc<RwLock<Box<dyn PolicyBackend>>>,
+    config: crate::control::PublishedGenerationHandle,
     commands: tokio::sync::mpsc::Sender<crate::control::ControlCommand>,
     mut stop: watch::Receiver<bool>,
     degradations: Arc<crate::degradations::Degradations>,
@@ -334,8 +321,8 @@ async fn readable<'a>(
     async_fd.readable().await
 }
 
-async fn read_network_state(config: &Arc<RwLock<Arc<honk_config::Config>>>) -> NetworkState {
-    let config = config.read().await.clone();
+async fn read_network_state(config: &crate::control::PublishedGenerationHandle) -> NetworkState {
+    let config = config.load().config.clone();
     tokio::task::spawn_blocking(move || NetworkState {
         default_interface: crate::detect_default_interface(),
         local_cidrs: config.local_direct_cidrs(),
@@ -345,7 +332,7 @@ async fn read_network_state(config: &Arc<RwLock<Arc<honk_config::Config>>>) -> N
 }
 
 async fn update_network_state(
-    config: &Arc<RwLock<Arc<honk_config::Config>>>,
+    config: &crate::control::PublishedGenerationHandle,
     current: &mut NetworkState,
 ) -> bool {
     let next = read_network_state(config).await;
@@ -357,8 +344,8 @@ async fn update_network_state(
 }
 
 pub(super) struct Watch {
-    ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
-    config: Arc<RwLock<Arc<honk_config::Config>>>,
+    ebpf: Arc<RwLock<Box<dyn PolicyBackend>>>,
+    config: crate::control::PublishedGenerationHandle,
     commands: mpsc::Sender<crate::control::ControlCommand>,
     reconciler: Reconciler,
     degradations: Arc<crate::degradations::Degradations>,
@@ -368,8 +355,8 @@ pub(super) struct Watch {
 
 impl Watch {
     pub(super) fn new(
-        ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
-        config: Arc<RwLock<Arc<honk_config::Config>>>,
+        ebpf: Arc<RwLock<Box<dyn PolicyBackend>>>,
+        config: crate::control::PublishedGenerationHandle,
         commands: mpsc::Sender<crate::control::ControlCommand>,
         reconciler: Reconciler,
         degradations: Arc<crate::degradations::Degradations>,
@@ -419,7 +406,7 @@ impl Watch {
     /// re-proves retained links against the kernel chain.
     pub(super) async fn reconcile(&mut self, verify: bool) -> anyhow::Result<bool> {
         let (lan, wan) = {
-            let config = self.config.read().await;
+            let config = &self.config.load().config;
             (
                 config.global.lan_interface.clone(),
                 config.global.wan_interface.clone(),
@@ -457,13 +444,23 @@ impl Watch {
                 }
             }
 
-            let mut snapshot = self.ebpf.read().await.interface_binding_snapshot();
+            let mut snapshot = self
+                .ebpf
+                .read()
+                .await
+                .tc()
+                .and_then(|tc| tc.interface_binding_snapshot());
             let missing = snapshot
                 .as_ref()
                 .map(|held| missing_programs(held, &plan))
                 .unwrap_or_default();
             if !missing.is_empty() {
-                let prepare = self.ebpf.read().await.prepare_tc_programs(&missing);
+                let prepare = self
+                    .ebpf
+                    .read()
+                    .await
+                    .tc()
+                    .and_then(|tc| tc.prepare_tc_programs(&missing));
                 match prepare {
                     Ok(Some(prepare)) => {
                         let prepared = tokio::task::spawn_blocking(prepare).await;
@@ -474,10 +471,12 @@ impl Watch {
                             }
                         };
                         let mut ebpf = self.ebpf.write().await;
-                        if let Err(error) = ebpf.commit_tc_programs(batch) {
+                        if let Err(error) =
+                            ebpf.tc_mut().and_then(|tc| tc.commit_tc_programs(batch))
+                        {
                             warn!("load TC programs for the interface plan: {error:#}");
                         }
-                        snapshot = ebpf.interface_binding_snapshot();
+                        snapshot = ebpf.tc().and_then(|tc| tc.interface_binding_snapshot());
                     }
                     Ok(None) => {}
                     Err(error) => warn!("prepare TC programs for the interface plan: {error:#}"),
@@ -536,7 +535,20 @@ impl Watch {
             if !commit.is_empty() {
                 changed = true;
                 log_commit(&commit);
-                let closed = self.ebpf.write().await.commit_interface_bindings(commit);
+                let mut backend = self.ebpf.write().await;
+                let tc = match backend.tc_mut() {
+                    Ok(tc) => tc,
+                    Err(error) => {
+                        drop(backend);
+                        let closed = tokio::task::spawn_blocking(move || drop(commit)).await;
+                        if let Err(join_error) = closed {
+                            return Err(self.step_failed(ReconcileStep::Join, join_error.into()));
+                        }
+                        return Err(self.step_failed(ReconcileStep::Snapshot, error));
+                    }
+                };
+                let closed = tc.commit_interface_bindings(commit);
+                drop(backend);
                 // The last close of a link takes the rtnl lock.
                 if let Err(error) = tokio::task::spawn_blocking(move || drop(closed)).await {
                     return Err(self.step_failed(ReconcileStep::Join, error.into()));

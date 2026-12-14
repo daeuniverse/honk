@@ -10,52 +10,42 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use crate::control::PublishedGenerationHandle;
+use crate::observe::meter::CoreFlowMeter;
 use honk_config::Config;
 use honk_config::types::NodeProtocol;
 use honk_outbound::alive::{IpVersion, ProbeDomain, RouteHealthRevision, RouteHealthStamp};
 use honk_outbound::group::{
-    GroupManager, OwnedTarget, ScoreAttempt, ScoreBusinessGuard, ScoreContinuation, ScoreOutcome,
-    ScoreSelectionContext, ScoreTarget, SelectionNetwork, SharedGroupManager, Target,
+    GroupManager, OwnedTarget, ScoreOutcome, ScoreRoute, ScoreSelectionContext, ScoreTarget,
+    SelectionNetwork, Target,
 };
 use honk_outbound::proxy::{AsyncReadWrite, ProxyRegistry, TcpOutbound};
-use honk_outbound::runtime::{
-    EphemeralRuntimeGuard, NodeRuntime, OutboundRuntimeRegistry, SharedRuntimeRegistry,
-};
-use tokio::sync::RwLock;
+use honk_outbound::runtime::{EphemeralRuntimeGuard, NodeRuntime, OutboundRuntimeRegistry};
 use tokio::time::{Instant, timeout_at};
 use tracing::{debug, warn};
 
 use crate::marked_http::{self, Deadline, Reply};
-use crate::routing::{ConnectionInfo, Router};
+use crate::routing::ConnectionInfo;
 
 /// What a download needs to be routed like user traffic.
 #[derive(Clone, Copy)]
 pub(crate) struct Outbounds<'a> {
-    pub(crate) router: &'a RwLock<Router>,
-    pub(crate) config: &'a RwLock<std::sync::Arc<Config>>,
-    pub(crate) group_manager: &'a SharedGroupManager,
+    pub(crate) published: &'a PublishedGenerationHandle,
     pub(crate) proxy_registry: &'a ProxyRegistry,
-    pub(crate) runtime_registry: &'a SharedRuntimeRegistry,
 }
 
 /// The owned handles behind [`Outbounds`], for a download that outlives one borrow.
 #[derive(Clone)]
 pub(crate) struct SharedOutbounds {
-    pub(crate) router: std::sync::Arc<RwLock<Router>>,
-    pub(crate) config: std::sync::Arc<RwLock<std::sync::Arc<Config>>>,
-    pub(crate) group_manager: SharedGroupManager,
+    pub(crate) published: PublishedGenerationHandle,
     pub(crate) proxy_registry: std::sync::Arc<ProxyRegistry>,
-    pub(crate) runtime_registry: SharedRuntimeRegistry,
 }
 
 impl SharedOutbounds {
     pub(crate) fn outbounds(&self) -> Outbounds<'_> {
         Outbounds {
-            router: &self.router,
-            config: &self.config,
-            group_manager: &self.group_manager,
+            published: &self.published,
             proxy_registry: &self.proxy_registry,
-            runtime_registry: &self.runtime_registry,
         }
     }
 }
@@ -71,12 +61,12 @@ pub(crate) struct NoUsableNode {
 /// Where the download goes.
 pub(crate) enum Route {
     Direct {
-        feedback: Option<ScoreAttempt>,
+        feedback: Option<ScoreRoute>,
     },
     Block,
     Proxy {
         proxy: Box<DownloadProxy>,
-        feedback: Option<ScoreAttempt>,
+        feedback: Option<ScoreRoute>,
     },
 }
 
@@ -140,7 +130,7 @@ impl Outbounds<'_> {
         setting: &str,
         purpose: &str,
         (host, port): (&str, u16),
-        original: Option<&ScoreContinuation>,
+        original: Option<&ScoreRoute>,
         strict_resolver: Option<&str>,
     ) -> anyhow::Result<Decision> {
         let host_ip = parse_host_ip(host);
@@ -170,12 +160,11 @@ impl Outbounds<'_> {
             mac: None,
             dscp: None,
         };
-        // Reload publishes router, config, groups and runtimes under these locks, in this order.
-        let router = self.router.read().await;
-        let config = self.config.read().await;
+        let published = self.published.load();
+        let config = &published.config;
         let (outbound, rule) = match detour {
             None => {
-                let (action, matched) = router.route_action(&info);
+                let (action, matched) = published.router.route_action(&info);
                 let rule = matched.map(|m| format!("{}:{}", m.rule_type, m.rule_payload));
                 (action.outbound.clone(), rule)
             }
@@ -193,7 +182,7 @@ impl Outbounds<'_> {
                 IpVersion::V4
             }
         });
-        let group_manager = self.group_manager.read().clone();
+        let group_manager = &published.group_manager;
         let (node, feedback, group, health_family, revision) = {
             let group = config
                 .groups
@@ -265,13 +254,13 @@ impl Outbounds<'_> {
                         .as_ref()
                         .filter(|_| node.uses_route_evidence())
                         .map(|group| DownloadHealthRoute {
-                            manager: group_manager,
+                            manager: std::sync::Arc::clone(group_manager),
                             group: group.clone(),
                             family: health_family,
                             revision,
                         }),
                     target: node,
-                    generation: self.runtime_registry.read().clone(),
+                    generation: published.runtime_registry.clone(),
                     connect_timeout: Duration::from_millis(config.global.connect_timeout_ms),
                 }),
                 feedback,
@@ -363,7 +352,7 @@ impl DownloadProxy {
                 TunnelVia::Node {
                     runtime,
                     guard,
-                    tcp: std::sync::Arc::clone(&entry.tcp),
+                    tcp: entry.clone(),
                 }
             }
         };
@@ -392,7 +381,7 @@ enum TunnelVia<'a> {
     Node {
         runtime: std::sync::Arc<NodeRuntime>,
         guard: Option<EphemeralRuntimeGuard>,
-        tcp: std::sync::Arc<dyn TcpOutbound>,
+        tcp: honk_outbound::RegisteredProtocol,
     },
     Route {
         registry: &'a ProxyRegistry,
@@ -431,7 +420,7 @@ impl Tunnel<'_> {
         if self.generation.is_shutdown() {
             return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
         }
-        Ok(proxy?.stream)
+        Ok(proxy?.into_boxed_io())
     }
 
     pub(crate) async fn close(mut self) -> anyhow::Result<()> {
@@ -447,7 +436,7 @@ impl Tunnel<'_> {
 
 /// One GET a download makes.
 pub(crate) struct Request<'a> {
-    pub(crate) url: &'a reqwest::Url,
+    pub(crate) url: &'a url::Url,
     pub(crate) headers: &'a http::HeaderMap,
     /// Which answers' bodies are read, as in [`marked_http::read`].
     pub(crate) wants_body: fn(http::StatusCode, &http::HeaderMap) -> bool,
@@ -514,7 +503,7 @@ impl Outbounds<'_> {
         setting: &str,
         purpose: &str,
         request: &Request<'_>,
-        original: &mut Option<ScoreContinuation>,
+        original: &mut Option<ScoreRoute>,
     ) -> Result<(Reply, Option<String>, Option<Via>), Failed> {
         let (detour, strict_resolver) = match detour {
             Detour::Direct => return Ok((fetch_direct(request).await?, None, None)),
@@ -578,7 +567,7 @@ impl Outbounds<'_> {
         proxy: &DownloadProxy,
         purpose: &str,
         request: &Request<'_>,
-        business: Option<ScoreBusinessGuard>,
+        business: Option<CoreFlowMeter>,
     ) -> Result<Reply, &'static str> {
         let mut stamp = None;
         let reply = async {
@@ -602,7 +591,12 @@ impl Outbounds<'_> {
                     debug!(%error, node = %node.name, "{purpose} tunnel dial failed");
                     Err(marked_http::Error::caused("connection_failed", error))
                 }
-                Ok(Ok(stream)) => get(stream, request).await,
+                Ok(Ok(stream)) => {
+                    if let Some(m) = &business {
+                        m.setup_succeeded();
+                    }
+                    get(stream, request).await
+                }
             };
             if let Err(error) = tunnel.close().await {
                 debug!(%error, "{purpose} tunnel did not close cleanly");
@@ -643,21 +637,24 @@ impl Outbounds<'_> {
 /// has no usable node. The first admitted business of a chain becomes its
 /// `original`.
 pub(crate) fn admit(
-    feedback: Option<&ScoreAttempt>,
-    original: &mut Option<ScoreContinuation>,
+    feedback: Option<&ScoreRoute>,
+    original: &mut Option<ScoreRoute>,
     group: Option<&str>,
     purpose: &str,
-) -> Result<Option<ScoreBusinessGuard>, Failed> {
-    let business = feedback.map(ScoreAttempt::begin).transpose().map_err(|_| {
-        Failed::Route(
-            anyhow::Error::new(NoUsableNode {
-                outbound: group.unwrap_or_default().to_owned(),
-            })
-            .context(purpose.to_owned()),
-        )
-    })?;
+) -> Result<Option<CoreFlowMeter>, Failed> {
+    let business = feedback
+        .map(crate::observe::meter::CoreFlowMeter::admit)
+        .transpose()
+        .map_err(|_| {
+            Failed::Route(
+                anyhow::Error::new(NoUsableNode {
+                    outbound: group.unwrap_or_default().to_owned(),
+                })
+                .context(purpose.to_owned()),
+            )
+        })?;
     if let Some(business) = &business {
-        original.get_or_insert_with(|| business.continuation());
+        original.get_or_insert_with(|| business.origin());
     }
     Ok(business)
 }

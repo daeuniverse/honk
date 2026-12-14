@@ -1,4 +1,4 @@
-//! Hysteria2 proxy handler over real QUIC (quinn), wire-compatible with the
+//! Hysteria2 proxy handler over real QUIC, wire-compatible with the
 //! official hysteria2 server and sing-box's hysteria2 outbound.
 //!
 //! Protocol summary, implemented against the sing-quic reference
@@ -23,13 +23,10 @@
 //!   `[session u32 BE][packet u16 BE][frag u8][frag_total u8][vstring addr][data]`,
 //!   fragmented at the datagram MTU (every fragment repeats the full header),
 //!   max payload 4096 bytes. Sessions are client-allocated `u32` ids.
-//! - **Salamander obfuscation & port hopping** (`salamander.go`; implemented in
-//!   `salamander.rs`, `salamander/{cipher,linux}.rs`): when `hy2_obfs` is set,
+//! - **Salamander obfuscation** (`salamander.go`): when `hy2_obfs` is set,
 //!   every UDP datagram on the wire gets an 8-byte random salt prefix and the
 //!   payload XORed with `BLAKE2b-256(password ++ salt)` repeated. Implemented
-//!   as a custom quinn `AsyncUdpSocket` (`Hy2UdpSocket`) that also applies
-//!   per-batch port hopping and Linux GSO `sendmsg`/`recvmmsg` batching with
-//!   automatic single-packet fallback.
+//!   as a per-socket datagram filter.
 //! - **Congestion control**: without bandwidth hints the connection runs BBR
 //!   and sends `Hysteria-CC-RX: 0`. `hy2_up_mbps` selects the fixed-rate
 //!   Brutal sender. `hy2_down_mbps` is serialized as bytes/s in
@@ -46,7 +43,7 @@
 //! accepts both forms).
 
 use std::collections::HashMap;
-use std::io::{self, IoSliceMut, Write as _};
+use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -59,18 +56,19 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use honk_config::node::Node;
 use honk_config::options::vocab::parse_port_hopping;
-use quinn::{AsyncUdpSocket, Endpoint, UdpPoller};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::quic::defrag::Defragmenter;
+use crate::quic::defrag::{
+    DATAGRAM_BATCH_SIZE, Defragmenter, DispatchOutcome, ReceiveMutex, SessionDispatch,
+    UDP_SESSION_QUEUE_CAP,
+};
 use crate::quic::{QuicClient, QuicConnState, now_secs};
 use crate::transport_quality::TransportQuality;
 
 use super::{
-    PacketOutbound, PacketTransport, ProbeableOutbound, ProxyStream, QuicSendToken, TcpOutbound,
-    WarmableOutbound,
+    PacketOutbound, PacketTransport, ProbeableOutbound, ProxyStream, TcpOutbound, WarmableOutbound,
 };
 
 /// QUIC keep-alive (`hysteria/protocol.go:21`).
@@ -90,10 +88,19 @@ pub use udp::Hy2UdpTransport;
 use h3::*;
 use salamander::*;
 use wire::{
-    AUTH_PADDING_MAX, AUTH_PADDING_MIN, HEADER_AUTH, HEADER_CC_RX, HEADER_PADDING, HEADER_UDP,
-    MAX_ADDRESS_LENGTH, MAX_MESSAGE_LENGTH, MAX_PADDING_LENGTH, MAX_UDP_SIZE, STATUS_AUTH_OK,
-    URL_HOST, URL_PATH, UdpInbound, decode_udp_message, encode_tcp_request, random_padding,
+    AUTH_PADDING_MAX, AUTH_PADDING_MIN, AddrCache, HEADER_AUTH, HEADER_CC_RX, HEADER_PADDING,
+    HEADER_UDP, MAX_ADDRESS_LENGTH, MAX_MESSAGE_LENGTH, MAX_PADDING_LENGTH, MAX_UDP_SIZE,
+    STATUS_AUTH_OK, URL_HOST, URL_PATH, UdpInbound, decode_udp_message_cached, encode_tcp_request,
+    fragment_udp_message, random_padding,
 };
+
+#[cfg(test)]
+pub(crate) fn test_hop_filter(ports: Vec<u16>) -> Box<dyn crate::quic::UdpFilter> {
+    Box::new(Hy2PacketFilter::new(
+        None,
+        Some((ports, Duration::from_secs(60))),
+    ))
+}
 
 /// Auth request: HEADERS frame for `POST https://hysteria/auth`
 /// (`client.go:540-549`, `protocol/http.go:41-45`). The receive limit is
@@ -115,13 +122,9 @@ fn auth_request_frame(password: &str, rx_bytes_per_second: u64) -> Vec<u8> {
 
 type SessionMap = Arc<parking_lot::Mutex<HashMap<u32, mpsc::Sender<UdpInbound>>>>;
 
-/// Per-session inbound queue depth. UDP semantics: a full queue drops the
-/// datagram rather than queueing without bound.
-const UDP_SESSION_QUEUE_CAP: usize = 256;
-
 /// Per-QUIC-connection protocol state (demux maps, counters, reaper task).
 struct Hy2ConnState {
-    conn: quinn::Connection,
+    conn: crate::quic::QuicConnection,
     udp_disabled: bool,
     sessions: SessionMap,
     next_session: AtomicU32,
@@ -133,7 +136,11 @@ struct Hy2ConnState {
     /// H3 client preface streams (control + QPACK encoder/decoder). Held
     /// open for the life of the connection: dropping the send half finishes
     /// the stream, and closing a critical H3 stream is a connection error.
-    _preface: (quinn::SendStream, quinn::SendStream, quinn::SendStream),
+    _preface: (
+        crate::quic::QuicSendStream,
+        crate::quic::QuicSendStream,
+        crate::quic::QuicSendStream,
+    ),
 }
 
 impl QuicConnState for Hy2ConnState {
@@ -147,13 +154,20 @@ impl QuicConnState for Hy2ConnState {
     fn enable_telemetry(&self) {
         self.path_health.enable_telemetry();
     }
+    fn path_health(&self) -> &Arc<crate::quic::QuicPathHealth> {
+        &self.path_health
+    }
 }
 
 impl Hy2ConnState {
     fn new(
-        conn: quinn::Connection,
+        conn: crate::quic::QuicConnection,
         udp_disabled: bool,
-        preface: (quinn::SendStream, quinn::SendStream, quinn::SendStream),
+        preface: (
+            crate::quic::QuicSendStream,
+            crate::quic::QuicSendStream,
+            crate::quic::QuicSendStream,
+        ),
     ) -> Self {
         let path_health = crate::quic::QuicPathHealth::new(&conn);
         let sessions: SessionMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
@@ -174,30 +188,32 @@ impl Hy2ConnState {
             let recv_sessions = Arc::clone(&sessions);
             let recv_health = Arc::clone(&path_health);
             let _ = crate::runtime::spawn_owned(async move {
-                loop {
-                    let Ok(data) = recv_conn.read_datagram().await else {
-                        break;
-                    };
-                    let Some(msg) = decode_udp_message(data) else {
-                        continue;
-                    };
-                    let tx = recv_sessions.lock().get(&msg.session_id).cloned();
-                    if let Some(tx) = tx {
-                        match tx.try_send(msg) {
-                            Ok(()) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                recv_health.record_session_rx_drop();
-                            }
-                            Err(mpsc::error::TrySendError::Closed(_)) => {}
+                let mut batch = Vec::with_capacity(DATAGRAM_BATCH_SIZE);
+                let mut addr_cache = AddrCache::default();
+                let mut dispatch = SessionDispatch::default();
+                while recv_conn
+                    .read_datagrams(&mut batch, DATAGRAM_BATCH_SIZE)
+                    .await
+                    .is_ok()
+                {
+                    for data in batch.drain(..) {
+                        let Some(msg) = decode_udp_message_cached(data, Some(&mut addr_cache))
+                        else {
+                            continue;
+                        };
+                        let session_id = msg.session_id;
+                        match dispatch.dispatch(&recv_sessions, session_id, msg) {
+                            DispatchOutcome::Delivered => (),
+                            DispatchOutcome::DroppedFull => recv_health.record_session_rx_drop(),
+                            DispatchOutcome::UnknownSession => debug!(
+                                session_id,
+                                "Hysteria2 UDP: datagram for unknown session dropped"
+                            ),
                         }
-                    } else {
-                        debug!(
-                            session_id = msg.session_id,
-                            "Hysteria2 UDP: datagram for unknown session dropped"
-                        );
                     }
                 }
                 // Connection died: drop all session senders so bridges end.
+                dispatch.clear();
                 recv_sessions.lock().clear();
             });
         }
@@ -240,6 +256,12 @@ impl Hy2TcpStream {
             response: Vec::new(),
             body_offset: None,
             observer: crate::runtime::flow_observation::current(),
+        }
+    }
+
+    fn request_sent(&self) {
+        if let Some(observer) = &self.observer {
+            observer.milestone_once(crate::runtime::flow_observation::Milestone::TargetRequestSent);
         }
     }
 
@@ -371,68 +393,54 @@ impl AsyncWrite for Hy2TcpStream {
         if input.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if let Some(request) = self.request.take() {
-            let request_len = request.len();
-            let mut chunks = [request, Bytes::copy_from_slice(input)];
-            match self.inner.poll_write_chunks(cx, &mut chunks, request_len) {
-                Poll::Pending => {
-                    self.request = Some(chunks[0].clone());
-                    Poll::Pending
-                }
-                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Poll::Ready(Ok(written)) if written <= request_len => {
-                    if !chunks[0].is_empty() {
-                        self.request = Some(chunks[0].clone());
-                    } else {
-                        if let Some(observer) = &self.observer {
-                            observer.milestone_once(
-                                crate::runtime::flow_observation::Milestone::TargetRequestSent,
-                            );
-                        }
-                    }
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-                Poll::Ready(Ok(written)) => {
-                    if let Some(observer) = &self.observer {
-                        observer.milestone_once(
-                            crate::runtime::flow_observation::Milestone::TargetRequestSent,
-                        );
-                    }
-                    Poll::Ready(Ok(written - request_len))
-                }
-            }
+        let Some(header) = self.request.take() else {
+            return AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, input);
+        };
+        let header_len = header.len();
+        let mut chunks = [header, Bytes::copy_from_slice(input)];
+        let result = self.inner.poll_write_chunks(cx, &mut chunks);
+        let [remaining, _] = chunks;
+        if !remaining.is_empty() {
+            self.request = Some(remaining);
+        }
+        let written = std::task::ready!(result)?;
+        if written == 0 {
+            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        }
+        if self.request.is_none() {
+            // The QUIC send half has no separate flush buffer.
+            self.request_sent();
+        }
+        if written <= header_len {
+            cx.waker().wake_by_ref();
+            Poll::Pending
         } else {
-            AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, input)
+            Poll::Ready(Ok(written - header_len))
         }
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(request) = self.request.take() {
-            let unobserved = request.len();
-            let mut chunks = [request];
-            match self.inner.poll_write_chunks(cx, &mut chunks, unobserved) {
-                Poll::Pending => {
-                    self.request = Some(chunks[0].clone());
-                    return Poll::Pending;
-                }
-                Poll::Ready(Ok(_)) if !chunks[0].is_empty() => {
-                    self.request = Some(chunks[0].clone());
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                Poll::Ready(Ok(_)) => {
-                    if let Some(observer) = &self.observer {
-                        observer.milestone_once(
-                            crate::runtime::flow_observation::Milestone::TargetRequestSent,
-                        );
-                    }
-                }
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if let Some(header) = &mut this.request
+            && !header.is_empty()
+        {
+            let n = std::task::ready!(
+                this.inner
+                    .poll_write_chunks(cx, std::slice::from_mut(header))
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            if !header.is_empty() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
         }
-        AsyncWrite::poll_flush(Pin::new(&mut self.inner), cx)
+        std::task::ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
+        if this.request.take().is_some() {
+            this.request_sent();
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -471,7 +479,10 @@ impl Hy2Client {
     async fn connection(
         &self,
         connect_timeout: Duration,
-    ) -> anyhow::Result<(quinn::Connection, Arc<Hy2ConnState>)> {
+    ) -> anyhow::Result<(
+        crate::quic::QuicConnection,
+        Arc<crate::quic::TrackedState<Hy2ConnState>>,
+    )> {
         let password = &self.password;
         let rx_bytes_per_second = self.rx_bytes_per_second;
         self.quic
@@ -486,7 +497,7 @@ impl Hy2Client {
 /// with the `POST https://hysteria/auth` exchange (`client.go:533-605`).
 /// Runs inside the single-flight critical section of `QuicClient`.
 async fn authenticate(
-    conn: &quinn::Connection,
+    conn: &crate::quic::QuicConnection,
     password: &str,
     rx_bytes_per_second: u64,
     timeout: Duration,
@@ -577,7 +588,7 @@ impl Hysteria2Handler {
     async fn build_client(
         &self,
         node: &Node,
-        profiles: Option<Arc<crate::quic::AdaptiveFlowProfiles>>,
+        slot: Option<&crate::runtime::QuicRuntime>,
     ) -> anyhow::Result<Arc<Hy2Client>> {
         let hy2 = node.hysteria2().unwrap();
         let password = hy2.auth.as_deref().unwrap_or("");
@@ -600,47 +611,42 @@ impl Hysteria2Handler {
                 let ports = parse_port_hopping(spec)
                     .ok_or_else(|| anyhow!("Hysteria2: invalid port hopping list"))?;
                 Ok::<_, anyhow::Error>((
-                    Arc::from(ports),
+                    ports,
                     Duration::from_secs(hy2.hop_interval.unwrap_or(30).max(5)),
                 ))
             })
             .transpose()?;
-        let server_name = node.tls_server_name().into_owned();
         // A positive upload hint selects the fixed-rate sender; no hint uses BBR.
-        let factory: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> = match hy2.up_mbps
-        {
-            Some(mbps) if mbps > 0 => Arc::new(crate::quic::BrutalConfig::from_bps(
-                u64::from(mbps) * 1_000_000,
-            )),
-            _ => crate::quic::congestion_factory(Some("bbr")),
+        let congestion = match hy2.up_mbps {
+            Some(mbps) if mbps > 0 => {
+                crate::quic::QuicCongestion::Brutal(u64::from(mbps) * 1_000_000)
+            }
+            _ => crate::quic::QuicCongestion::Bbr,
         };
         let config = crate::quic::client_config(
             node,
             &[b"h3"],
             crate::quic::QuicClientOptions {
-                congestion: Some(factory),
+                congestion,
                 keep_alive: Some(KEEP_ALIVE_INTERVAL),
-                // Download throughput is capped by our advertised receive
-                // windows (window/RTT): quinn's 1.25 MiB stream default
-                // tops out around 2 Gbps on a LAN. Stream window keeps the
-                // single-flow ceiling high. The conn window starts at 8 MiB
-                // and quinn doubles it up to 32 MiB only while the
-                // application drains it faster than four RTTs per window.
-                stream_receive_window: hy2.init_stream_recv_window.or(Some(8 << 20)),
-                conn_receive_window: hy2.init_conn_recv_window.or(Some(8 << 20)),
-                disable_mtu_discovery: hy2.quic.disable_mtu_discovery,
+                stream_window: hy2.init_stream_recv_window.unwrap_or(8 << 20),
+                conn_window: hy2.init_conn_recv_window.unwrap_or(8 << 20),
+                disable_pmtud: hy2.quic.disable_mtu_discovery,
                 max_udp_payload_size: hy2.quic.mtu,
+                obfuscated: obfs.is_some(),
+                port_hopping: hop.is_some(),
+                ..Default::default()
             },
         )
         .await?;
-        let quic = QuicClient::new(node.host().to_string(), node.port, server_name, config)
-            .with_flow_control_profiles(profiles);
-        let mtu = hy2.quic.mtu.unwrap_or(1252);
-        let quic = quic.with_max_udp_payload_size(mtu);
+        let quic = QuicClient::for_runtime(node.host(), node.port, config, slot);
         let quic = match (obfs, hop) {
             (None, None) => quic,
             (obfs, hop) => {
-                quic.with_endpoint_factory(hy2_endpoint_factory(obfs.map(str::as_bytes), hop, mtu))
+                let obfs: Option<Arc<[u8]>> = obfs.map(|p| Arc::from(p.as_bytes()));
+                quic.with_udp_filter_factory(move || {
+                    Box::new(Hy2PacketFilter::new(obfs.clone(), hop.clone()))
+                })
             }
         };
         Ok(Arc::new(Hy2Client {
@@ -654,9 +660,9 @@ impl Hysteria2Handler {
         &self,
         runtime: &crate::runtime::NodeRuntime,
     ) -> anyhow::Result<Arc<Hy2Client>> {
-        let profiles = runtime.quic_flow_control_profiles()?;
+        let slot = runtime.quic()?;
         runtime
-            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(profiles)))
+            .quic_client(|| self.build_client(runtime.node.as_ref(), Some(slot)))
             .await
     }
 }
@@ -707,11 +713,7 @@ impl Hysteria2Handler {
         )
         .await?;
         let stream = Hy2TcpStream::new(stream, &addr);
-        Ok(ProxyStream {
-            stream: Box::new(stream),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_string),
-        })
+        Ok(ProxyStream::new(Box::new(stream), target, target_domain))
     }
 
     async fn udp_transport_via_client(
@@ -720,13 +722,13 @@ impl Hysteria2Handler {
         target: SocketAddr,
         target_domain: Option<&str>,
         connect_timeout: Duration,
+        observe_request: bool,
     ) -> anyhow::Result<Arc<Hy2UdpTransport>> {
         let (conn, state) = client.connection(connect_timeout).await?;
         if state.udp_disabled {
             anyhow::bail!("Hysteria2: UDP disabled by server");
         }
-        let max_datagram = conn
-            .max_datagram_size()
+        conn.max_datagram_size()
             .ok_or_else(|| anyhow!("Hysteria2: peer does not support QUIC datagrams"))?;
         state.touch();
         let session_id = state.alloc_session();
@@ -741,45 +743,20 @@ impl Hysteria2Handler {
             state,
             session_id,
             packet_id: AtomicU16::new(0),
-            receive: tokio::sync::Mutex::new(udp::UdpReceive::new(rx)),
+            rx: ReceiveMutex::new((rx, Defragmenter::new(MAX_UDP_SIZE))),
+            backlog: AtomicBool::new(false),
             addr,
             target_domain_len: target_domain.map(str::len),
-            max_datagram,
+            reply_ports: Default::default(),
             target,
-            request_observer: parking_lot::Mutex::new(crate::runtime::flow_observation::current()),
+            request_observer: observe_request
+                .then(crate::runtime::flow_observation::target_observer)
+                .flatten(),
         }))
     }
-
-    pub async fn prepare_udp_source(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-        speculative: bool,
-    ) -> anyhow::Result<super::PreparedUdpTransport<Hy2UdpTransport>> {
-        if !speculative {
-            let client = self.client_for_runtime(&runtime).await?;
-            let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout)
-                .await?;
-            *transport.request_observer.lock() = None;
-            return Ok(super::PreparedUdpTransport::ready(transport));
-        }
-        let profiles = runtime.quic_flow_control_profiles()?;
-        let client = self
-            .build_client(runtime.node.as_ref(), Some(profiles))
-            .await?;
-        super::prepare_detached_quic_transport(runtime, client, |client| async move {
-            let transport = self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout)
-                .await?;
-            *transport.request_observer.lock() = None;
-            Ok(transport)
-        })
-        .await
-    }
 }
+
+super::packet::quic_udp_outbound!(Hysteria2Handler, Hy2UdpTransport);
 
 #[async_trait]
 impl TcpOutbound for Hysteria2Handler {
@@ -816,54 +793,6 @@ impl TcpOutbound for Hysteria2Handler {
         _connect_timeout: Duration,
     ) -> anyhow::Result<ProxyStream> {
         anyhow::bail!("Hysteria2 runs over QUIC; a bare TCP connection cannot be reused")
-    }
-}
-
-#[async_trait]
-impl PacketOutbound for Hysteria2Handler {
-    async fn dial_udp_transport(
-        &self,
-        node: &Node,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        let client = self.build_client(node, None).await?;
-        Ok(self
-            .udp_transport_via_client(client, target, target_domain, connect_timeout)
-            .await?)
-    }
-
-    async fn dial_udp_transport_runtime(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<Arc<dyn PacketTransport>> {
-        let client = self.client_for_runtime(&runtime).await?;
-        Ok(self
-            .udp_transport_via_client(client, target, target_domain, connect_timeout)
-            .await?)
-    }
-
-    async fn dial_udp_transport_speculative_runtime(
-        &self,
-        runtime: Arc<crate::runtime::NodeRuntime>,
-        target: SocketAddr,
-        target_domain: Option<&str>,
-        connect_timeout: Duration,
-    ) -> anyhow::Result<super::PreparedUdpTransport> {
-        let profiles = runtime.quic_flow_control_profiles()?;
-        let client = self
-            .build_client(runtime.node.as_ref(), Some(profiles))
-            .await?;
-        super::prepare_detached_quic_transport(runtime, client, |client| async move {
-            Ok(self
-                .udp_transport_via_client(client, target, target_domain, connect_timeout)
-                .await? as Arc<dyn PacketTransport>)
-        })
-        .await
     }
 }
 

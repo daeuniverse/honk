@@ -463,7 +463,7 @@ async fn chain_reality_mask_retries_through_socks5_at_dial_limit_one() {
                         CONNECT_TIMEOUT,
                     )
                     .await?
-                    .stream;
+                    .into_boxed_io();
                 stream.write_all(CLIENT_DATA).await?;
                 stream.flush().await?;
                 let mut received = [0; SERVER_DATA.len()];

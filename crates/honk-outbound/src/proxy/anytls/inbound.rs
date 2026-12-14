@@ -455,7 +455,16 @@ pub(super) async fn session_demux(session: Arc<AnyTlsSession>, mut read: BoxedRe
                 Some(StreamSink::Uot(tx)) => {
                     let queue = match tx.try_reserve_owned() {
                         Ok(queue) => queue,
-                        Err(_) => {
+                        Err(error) => {
+                            if matches!(error, mpsc::error::TrySendError::Full(_)) {
+                                warn!(
+                                    session_seq = session.seq,
+                                    sid,
+                                    payload_len,
+                                    reason = "queue_full",
+                                    "retiring saturated AnyTLS UoT stream"
+                                );
+                            }
                             session.end_uot_stream(sid, true);
                             if let Err(e) = drain_frame_body(&mut read, payload_len).await {
                                 fail_reason =
@@ -470,6 +479,13 @@ pub(super) async fn session_demux(session: Arc<AnyTlsSession>, mut read: BoxedRe
                         Ok(credit) => credit,
                         Err(_) => {
                             drop(queue);
+                            warn!(
+                                session_seq = session.seq,
+                                sid,
+                                payload_len,
+                                reason = "budget_exhausted",
+                                "retiring saturated AnyTLS UoT stream"
+                            );
                             session.end_uot_stream(sid, true);
                             if let Err(e) = drain_frame_body(&mut read, payload_len).await {
                                 fail_reason =
@@ -711,7 +727,7 @@ impl tokio::io::AsyncRead for AnyTlsStream {
                     let err = if killed {
                         std::io::Error::new(
                             std::io::ErrorKind::ConnectionReset,
-                            "stream killed: slow consumer (HOL)",
+                            crate::fault::LocalRefusal::SlowConsumerHol,
                         )
                     } else {
                         std::io::Error::new(std::io::ErrorKind::ConnectionReset, e)
@@ -731,7 +747,7 @@ impl tokio::io::AsyncRead for AnyTlsStream {
                     if killed {
                         let err = std::io::Error::new(
                             std::io::ErrorKind::ConnectionReset,
-                            "stream killed: slow consumer (HOL)",
+                            crate::fault::LocalRefusal::SlowConsumerHol,
                         );
                         if got_any {
                             this.read_err = Some(err);
@@ -754,10 +770,15 @@ impl tokio::io::AsyncRead for AnyTlsStream {
                                 std::io::ErrorKind::ConnectionAborted,
                                 e.clone(),
                             ))
-                        } else if killed || receive.was_reset() {
+                        } else if receive.was_reset() {
                             Some(std::io::Error::new(
                                 std::io::ErrorKind::ConnectionReset,
-                                "stream reset: inbound payload budget",
+                                crate::fault::LocalRefusal::InboundBudget,
+                            ))
+                        } else if killed {
+                            Some(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                crate::fault::LocalRefusal::SlowConsumerHol,
                             ))
                         } else {
                             None

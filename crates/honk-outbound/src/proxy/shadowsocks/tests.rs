@@ -1,8 +1,36 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+pub(super) mod native;
+pub(super) mod peer;
+
 use super::*;
 use crate::test_support::{
     TCP_TARGET, TCP_TARGET_HEADER, assert_legacy_bulk_echo, mock_legacy_tcp_server,
 };
+use std::cell::Cell;
 use std::net::{Ipv4Addr, SocketAddrV4};
+
+thread_local! {
+    pub(super) static PLAIN_COMPACTION: Cell<usize> = const { Cell::new(0) };
+    pub(super) static CARRY_COMPACTION: Cell<usize> = const { Cell::new(0) };
+    pub(super) static DRAIN_SHIFT: Cell<usize> = const { Cell::new(0) };
+}
+
+// The mock peers consume adjacent plaintext and carry, unlike the production reader.
+pub(crate) fn decrypt_chunks_in_place(
+    cipher: &AeadCipher,
+    nonce: &mut [u8],
+    pending_len: &mut Option<u16>,
+    buf: &mut [u8],
+    total: usize,
+    tag_len: usize,
+) -> anyhow::Result<(usize, usize)> {
+    let (_, end, tail, carry) =
+        decrypt_batch::<false>(cipher, nonce, pending_len, &mut buf[..total], tag_len)?;
+    if carry != 0 && tail != end {
+        buf.copy_within(tail..total, end);
+    }
+    Ok((end, carry))
+}
 
 #[test]
 fn test_evp_bytes_to_key() {
@@ -54,13 +82,12 @@ fn legacy_transport(socket: tokio::net::UdpSocket, target: SocketAddr) -> SsUdpT
     SsUdpTransport {
         server_addr: socket.peer_addr().unwrap(),
         socket,
-        crypto: tokio::sync::Mutex::new(SsUdpCrypto::Legacy(
-            LegacyUdpCrypto::new("aes-128-gcm", "test-password").unwrap(),
-        )),
-        recv_buf: tokio::sync::Mutex::new(None),
+        crypto: SsUdpCrypto::Legacy(LegacyUdpCrypto::new("aes-128-gcm", "test-password").unwrap()),
+        recv_buf: Default::default(),
         socks: addr::encode_address(target, None).unwrap(),
         target,
         target_domain: None,
+        reply_ports: Default::default(),
     }
 }
 
@@ -73,57 +100,60 @@ fn test_legacy_udp_roundtrip() {
     )
     .unwrap();
     let payload = b"\xde\xad\xbe\xef dns query";
-    let packet = crypto.seal(&socks, payload).unwrap();
+    let mut packet = Vec::new();
+    crypto.seal(&mut packet, &socks, payload).unwrap();
     // salt + tag minimum
     assert!(packet.len() > 16 + 16 + payload.len());
-    let opened = crypto.open(&packet).unwrap();
-    assert_eq!(opened.payload(), payload);
+    let opened = crypto.open(&mut packet).unwrap();
+    assert_eq!(opened.payload, payload);
     assert_eq!(
         opened.peer,
-        addr::SocksAddr::V4("8.8.8.8:53".parse().unwrap())
+        addr::WireAddr::Ip("8.8.8.8:53".parse().unwrap())
     );
 }
 
 #[tokio::test]
-async fn udp_send_waits_for_cipher_instead_of_reporting_a_drop_as_success() {
+async fn concurrent_udp_sends_each_admit_a_wire_datagram() {
     let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     client.connect(server.local_addr().unwrap()).await.unwrap();
     let target: SocketAddr = "8.8.8.8:53".parse().unwrap();
-    let transport = Arc::new(legacy_transport(client, target));
-    let guard = transport.crypto.lock().await;
-    let sender = {
-        let transport = Arc::clone(&transport);
-        tokio::spawn(async move { transport.send_packet(b"retained").await })
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    assert!(
-        !sender.is_finished(),
-        "cipher contention must apply backpressure instead of returning false success"
+    let transport = legacy_transport(client, target);
+    let (a, b) = tokio::join!(
+        transport.send_packet(b"alpha"),
+        transport.send_packet(b"beta")
     );
-
-    drop(guard);
-    sender.await.unwrap().unwrap();
-    let mut packet = [0u8; 256];
-    let received =
-        tokio::time::timeout(std::time::Duration::from_secs(1), server.recv(&mut packet))
+    a.unwrap();
+    b.unwrap();
+    let mut received = Vec::new();
+    let peer = LegacyPeer::new("aes-128-gcm", "test-password");
+    for _ in 0..2 {
+        let mut wire = [0; 256];
+        let n = tokio::time::timeout(STEP, server.recv(&mut wire))
             .await
             .unwrap()
             .unwrap();
-    assert!(received > b"retained".len());
+        received.push(peer.open(&wire[..n])[7..].to_vec());
+    }
+    received.sort();
+    assert_eq!(received, [b"alpha".to_vec(), b"beta".to_vec()]);
 }
 
 #[tokio::test]
-async fn checked_udp_send_rechecks_while_waiting_for_cipher() {
+async fn checked_udp_send_rechecks_while_waiting_for_writability() {
     use crate::proxy::{PacketRejection, io_packet_rejection};
     use std::task::{Context, Poll, Waker};
     use tokio::net::UdpSocket;
 
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    socket.connect(socket.local_addr().unwrap()).await.unwrap();
+    // Register after connecting: this current-thread reactor has not observed writable readiness yet.
+    let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    std_socket
+        .connect(std_socket.local_addr().unwrap())
+        .unwrap();
+    std_socket.set_nonblocking(true).unwrap();
+    let socket = UdpSocket::from_std(std_socket).unwrap();
     let target = "127.0.0.1:53".parse().unwrap();
     let transport = legacy_transport(socket, target);
-    let _cipher = transport.crypto.lock().await;
     let admitted = AtomicBool::new(false);
     let allowed = AtomicBool::new(true);
     let current = || allowed.load(Ordering::Acquire);
@@ -139,7 +169,7 @@ async fn checked_udp_send_rechecks_while_waiting_for_cipher() {
 
     allowed.store(false, Ordering::Release);
     let Poll::Ready(result) = send.as_mut().poll(&mut cx) else {
-        panic!("withdrawal must settle a send waiting for the cipher");
+        panic!("withdrawal must settle an unadmitted datagram");
     };
     assert_eq!(
         io_packet_rejection(&result.unwrap_err()),
@@ -157,19 +187,20 @@ fn test_legacy_udp_roundtrip_chacha() {
     )
     .unwrap();
     let payload = b"quic initial";
-    let packet = crypto.seal(&socks, payload).unwrap();
-    let opened = crypto.open(&packet).unwrap();
-    assert_eq!(opened.payload(), payload);
-    assert_eq!(opened.peer, addr::SocksAddr::Domain("one.one".into(), 443));
+    let mut packet = Vec::new();
+    crypto.seal(&mut packet, &socks, payload).unwrap();
+    let opened = crypto.open(&mut packet).unwrap();
+    assert_eq!(opened.payload, payload);
+    assert_eq!(opened.peer, addr::WireAddr::Domain("one.one", 443));
 }
 
 #[test]
 fn test_legacy_udp_open_rejects_garbage() {
     let crypto = LegacyUdpCrypto::new("aes-256-gcm", "test-password").unwrap();
-    assert!(crypto.open(&[0u8; 10]).is_err());
+    assert!(crypto.open(&mut [0u8; 10]).is_err());
     let mut garbage = vec![0u8; 64];
     rand::rng().fill_bytes(&mut garbage);
-    assert!(crypto.open(&garbage).is_err());
+    assert!(crypto.open(&mut garbage).is_err());
 }
 
 /// Batched seal/decrypt equivalence: any payload round-trips through
@@ -311,10 +342,9 @@ async fn legacy_tcp_relay_runs_over_a_non_tcp_stream() {
     assert_legacy_bulk_echo(&mut stream.stream).await;
 }
 
-#[cfg(feature = "flow-observation")]
 mod tunneled_request_observation {
     use super::*;
-    use crate::proxy::request_observation_support::{DeferringCarrier, observed};
+    use crate::proxy::request_observation_support::observed;
     use crate::runtime::flow_observation::{FlowEvent, Milestone};
     use tokio::io::AsyncReadExt;
 
@@ -389,25 +419,6 @@ mod tunneled_request_observation {
             .unwrap();
         }
     }
-
-    #[tokio::test]
-    async fn request_sent_waits_for_a_deferring_carrier() {
-        for (method, password) in METHODS {
-            let (client, _peer) = tokio::io::duplex(64 * 1024);
-            let (carrier, request) = DeferringCarrier::new(client);
-            let (observer, events) = observed();
-            let _stream = observer
-                .scope(dial_over(method, password, Box::new(carrier)))
-                .await;
-            assert!(
-                events.lock().is_empty(),
-                "{method}: published before delivery"
-            );
-            let (request, _) = request.lock().take().expect(method);
-            request.confirm();
-            assert!(request_sent(&events.lock()), "{method}");
-        }
-    }
 }
 
 /// A datagram the session cannot open is dropped; the next valid one is
@@ -420,18 +431,21 @@ async fn udp_receive_drops_an_unopenable_datagram_and_keeps_the_session() {
     let client_addr = client.local_addr().unwrap();
     let target: SocketAddr = "8.8.8.8:53".parse().unwrap();
     let transport = legacy_transport(client, target);
-    let server_crypto = LegacyUdpCrypto::new("aes-128-gcm", "test-password").unwrap();
-    let wrong_key = LegacyUdpCrypto::new("aes-128-gcm", "other-password").unwrap();
+    let server_crypto = LegacyPeer::new("aes-128-gcm", "test-password");
+    let wrong_key = LegacyPeer::new("aes-128-gcm", "other-password");
     let socks = addr::encode_address(target, None).unwrap();
     // Too short, wrong key, then a valid packet.
     server.send_to(&[0u8; 8], client_addr).await.unwrap();
     server
-        .send_to(&wrong_key.seal(&socks, b"forged").unwrap(), client_addr)
+        .send_to(
+            &wrong_key.seal(&[socks.as_slice(), b"forged"].concat()),
+            client_addr,
+        )
         .await
         .unwrap();
     server
         .send_to(
-            &server_crypto.seal(&socks, b"genuine").unwrap(),
+            &server_crypto.seal(&[socks.as_slice(), b"genuine"].concat()),
             client_addr,
         )
         .await
@@ -459,14 +473,15 @@ async fn test_dial_udp_transport_legacy_end_to_end() {
         let mut buf = [0u8; 65536];
         loop {
             let (n, src) = server.recv_from(&mut buf).await.unwrap();
-            let payload = server_crypto.open(&buf[..n]).unwrap();
+            let payload = server_crypto.open(&mut buf[..n]).unwrap();
             let reply: Vec<u8> = payload
-                .payload()
+                .payload
                 .iter()
                 .map(|b| b.to_ascii_uppercase())
                 .collect();
             let socks = addr::encode_address("8.8.8.8:53".parse().unwrap(), None).unwrap();
-            let packet = server_crypto.seal(&socks, &reply).unwrap();
+            let mut packet = Vec::new();
+            server_crypto.seal(&mut packet, &socks, &reply).unwrap();
             server.send_to(&packet, src).await.unwrap();
         }
     });
@@ -839,7 +854,19 @@ async fn shared_source_dispatch_builds_a_shadowsocks_association() {
     let node = legacy_node(server.local_addr().unwrap(), "aes-128-gcm");
     let runtime = crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
     let transport = registry
-        .prepare_shared_source(runtime, a, None, STEP, true)
+        .prepare_shared_source(
+            runtime,
+            a,
+            None,
+            STEP,
+            true,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
+        )
         .await
         .unwrap()
         .commit()
@@ -852,4 +879,36 @@ async fn shared_source_dispatch_builds_a_shadowsocks_association() {
         .unwrap()
         .unwrap();
     assert!(n > b"hi".len());
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_policy_refuses_shadowsocks_udp() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::shadowsocks::tests::network_policy_refuses_shadowsocks_udp",
+    ) {
+        return;
+    }
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = count.clone();
+    crate::util::protect_tests::install(move |_| {
+        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+    });
+    let node = Node::from_share_link("ss://YWVzLTEyOC1nY206dGVzdA@192.0.2.1:4141#peer").unwrap();
+    let err = ShadowsocksHandler::new()
+        .dial_udp_transport(
+            &node,
+            "127.0.0.1:53".parse().unwrap(),
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(err.chain().any(|e| {
+        e.downcast_ref::<std::io::Error>()
+            .is_some_and(crate::util::socket_protection_refused)
+    }));
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
 }

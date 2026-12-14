@@ -1,5 +1,6 @@
 use super::*;
 use futures::StreamExt;
+use honk_outbound::proxy::{PacketOutbound as _, TcpOutbound as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) async fn execute(
@@ -249,7 +250,7 @@ async fn attempt_wire(
                 cancel.clone(),
                 honk_outbound::urltest::measure_pinned_http_probe(
                     &runtime,
-                    entry.tcp.as_ref(),
+                    entry,
                     plan.http.as_ref().expect("HTTP plan"),
                     addr,
                     plan.spec.warmth == Warmth::Cold,
@@ -264,13 +265,12 @@ async fn attempt_wire(
                 match candidate.transport {
                     Transport::Tcp => {
                         let mut proxy = entry
-                            .tcp
                             .dial_runtime(Arc::clone(&runtime), addr, None, connect_timeout)
                             .await?;
-                        tcp_dns(&mut proxy.stream).await
+                        tcp_dns(proxy.io_mut()).await
                     }
                     Transport::Udp => {
-                        let packet = entry.packet.as_ref().ok_or(
+                        let packet = entry.has_packet().then_some(entry).ok_or(
                             honk_outbound::proxy::MissingProtocolHandler(candidate.node.protocol()),
                         )?;
                         let transport = packet
@@ -281,7 +281,7 @@ async fn attempt_wire(
                                 connect_timeout,
                             )
                             .await?;
-                        crate::dns::forwarder::udp_dns_probe(transport.as_ref()).await
+                        crate::dns::probe::udp_dns_probe(transport.as_ref()).await
                     }
                 }
             })
@@ -302,10 +302,10 @@ async fn attempt_wire(
     outcome
 }
 
-async fn tcp_dns<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+async fn tcp_dns<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized>(
     stream: &mut S,
 ) -> anyhow::Result<ProbeMeasurement> {
-    let query = crate::dns::forwarder::dns_probe_query();
+    let query = crate::dns::probe::dns_probe_query();
     let start = std::time::Instant::now();
     stream.write_u16(u16::try_from(query.len())?).await?;
     stream.write_all(&query).await?;
@@ -313,7 +313,7 @@ async fn tcp_dns<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let length = usize::from(stream.read_u16().await?);
     let mut response = vec![0; length];
     stream.read_exact(&mut response).await?;
-    crate::dns::forwarder::validate_dns_probe_response(&query, &response)?;
+    crate::dns::probe::validate_dns_probe_response(&query, &response)?;
     Ok(ProbeMeasurement {
         latency: start.elapsed(),
         observed_at: SystemTime::now(),
@@ -380,11 +380,7 @@ mod tests {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.connect(address).await.unwrap();
         let transport = honk_outbound::proxy::UdpSocketTransport::new(Arc::new(socket), address);
-        assert!(
-            crate::dns::forwarder::udp_dns_probe(&transport)
-                .await
-                .is_err()
-        );
+        assert!(crate::dns::probe::udp_dns_probe(&transport).await.is_err());
         udp.await.unwrap();
     }
 }

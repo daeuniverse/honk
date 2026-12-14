@@ -21,7 +21,7 @@ use rusqlite::{Connection, params};
 
 use super::{Class, StateDb, StateError};
 
-const CHANNEL_CAPACITY: usize = 256;
+pub(crate) const CHANNEL_CAPACITY: usize = 256;
 /// Rows kept after each DNS batch, earliest expiry evicted first.
 pub(crate) const MAX_DNS_ROWS: i64 = 4096;
 const DNS_BUDGET_ROWS: i64 = 2048;
@@ -35,6 +35,10 @@ pub enum CacheDbError {
     /// Only the result code: SQLite messages can quote stored values.
     #[error("state cache operation failed with SQLite result code {0}")]
     Sqlite(i32),
+    #[error("state cache write queue is full")]
+    Full,
+    #[error("state cache page budget exhausted")]
+    Budget,
 }
 
 impl From<rusqlite::Error> for CacheDbError {
@@ -80,15 +84,50 @@ pub(crate) struct Maintenance {
     pub(crate) dns_expired_at: Option<u64>,
 }
 
-enum Write {
+pub(crate) type UsageHours = std::collections::BTreeMap<i64, (u64, u64)>;
+type UsageAck = tokio::sync::oneshot::Sender<Result<(), CacheDbError>>;
+
+impl From<(Arc<UsageHours>, i64, UsageAck)> for Write {
+    fn from((rows, cutoff, ack): (Arc<UsageHours>, i64, UsageAck)) -> Self {
+        Self::Usage(rows, cutoff, ack)
+    }
+}
+
+impl Writer {
+    fn write_usage(&mut self, rows: &UsageHours, cutoff: i64) -> Result<(), CacheDbError> {
+        let transaction = self.connection.transaction()?;
+        {
+            let mut insert = transaction.prepare("INSERT INTO traffic_usage_hourly (bucket_start, upload_bytes, download_bytes)
+                VALUES (?1, ?2, ?3) ON CONFLICT(bucket_start) DO UPDATE SET
+                upload_bytes = min(upload_bytes, 9223372036854775807 - excluded.upload_bytes) + excluded.upload_bytes,
+                download_bytes = min(download_bytes, 9223372036854775807 - excluded.download_bytes) + excluded.download_bytes")?;
+            for (&hour, &(up, down)) in rows {
+                insert.execute(params![hour, unix(up), unix(down)])?;
+            }
+        }
+        transaction.execute(
+            "DELETE FROM traffic_usage_hourly WHERE bucket_start < ?1",
+            [cutoff],
+        )?;
+        if !fits(&transaction, self.budget_pages)? {
+            drop(transaction);
+            self.skip();
+            return Err(CacheDbError::Budget);
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+}
+
+pub(super) enum Write {
     Wake,
     Barrier(mpsc::Sender<Result<(), CacheDbError>>),
     Delays(Vec<(String, u64, u64)>),
     DeleteDelaysBefore(u64),
     Dns(Vec<DnsRow>, mpsc::Sender<Result<DnsWrite, DnsWriteError>>),
+    Usage(Arc<UsageHours>, i64, UsageAck),
     Maintain(Maintenance, mpsc::Sender<Result<(), CacheDbError>>),
     FlushDns(mpsc::Sender<Result<(), CacheDbError>>),
-    #[cfg(any(feature = "native-api", test))]
     DeleteDns(Vec<String>, mpsc::Sender<Result<(), CacheDbError>>),
     #[cfg(test)]
     SetQueryOnly(bool, mpsc::Sender<Result<(), CacheDbError>>),
@@ -366,6 +405,9 @@ fn run_writer(mut writer: Writer, receiver: mpsc::Receiver<Write>) {
                     .map_err(|error| (CacheDbError::from(error), entries));
                 let _ = ack.send(result);
             }
+            Write::Usage(rows, cutoff, ack) => {
+                let _ = ack.send(writer.write_usage(&rows, cutoff));
+            }
             Write::Maintain(work, ack) => {
                 let _ = ack.send(writer.maintain(&work).map_err(CacheDbError::from));
             }
@@ -377,7 +419,6 @@ fn run_writer(mut writer: Writer, receiver: mpsc::Receiver<Write>) {
                     .map_err(CacheDbError::from);
                 let _ = ack.send(result);
             }
-            #[cfg(any(feature = "native-api", test))]
             Write::DeleteDns(keys, ack) => {
                 let result = (|| -> rusqlite::Result<()> {
                     let transaction = writer.connection.transaction()?;
@@ -428,9 +469,9 @@ impl Drop for CacheDbWriterGuard {
 
 pub struct CacheDb {
     /// Reader connection; writes go through `writer`.
-    conn: Mutex<Connection>,
+    pub(super) conn: Mutex<Connection>,
     pending: Arc<Mutex<HashMap<Key, PendingWrite>>>,
-    writer: mpsc::SyncSender<Write>,
+    pub(super) writer: mpsc::SyncSender<Write>,
     next_sequence: std::sync::atomic::AtomicU64,
     /// Set once the writer thread is gone or the pending map is poisoned;
     /// neither recovers, so only the first rejection is an ERROR.
@@ -659,20 +700,22 @@ impl CacheDb {
             .unwrap_or_else(|_| Err((CacheDbError::Closed, Vec::new())))
     }
 
-    /// Calls `visit(key, entry)` for every DNS row, one row at a time.
+    /// Stops scanning as soon as the visitor returns false.
     pub(crate) fn for_each_dns(
         &self,
-        mut visit: impl FnMut(&str, &[u8]),
+        mut visit: impl FnMut(&str, &[u8]) -> bool,
     ) -> Result<(), CacheDbError> {
         let conn = self.conn.lock().map_err(|_| CacheDbError::Closed)?;
         let mut statement = conn.prepare("SELECT key, entry FROM dns_answer")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let key = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
-            visit(
+            if !visit(
                 key,
                 row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?,
-            );
+            ) {
+                break;
+            }
         }
         Ok(())
     }
@@ -681,7 +724,10 @@ impl CacheDb {
     #[cfg(test)]
     pub(crate) fn load_dns(&self) -> Result<Vec<(String, Vec<u8>)>, CacheDbError> {
         let mut rows = Vec::new();
-        self.for_each_dns(|key, entry| rows.push((key.to_owned(), entry.to_vec())))?;
+        self.for_each_dns(|key, entry| {
+            rows.push((key.to_owned(), entry.to_vec()));
+            true
+        })?;
         Ok(rows)
     }
 
@@ -713,7 +759,6 @@ impl CacheDb {
         self.request(Write::FlushDns)
     }
 
-    #[cfg(any(feature = "native-api", test))]
     pub(crate) fn delete_dns_entries(&self, keys: &[String]) -> Result<(), CacheDbError> {
         self.request(|ack| Write::DeleteDns(keys.to_vec(), ack))
     }

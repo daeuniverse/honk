@@ -1,5 +1,5 @@
-use super::endpoint::{MAX_QUIC_GSO_SEGMENTS, default_gso_enabled, gso_transmit_segments};
 use super::flow_control::apply_flow_control_profile;
+use super::testutil::ServerEndpoint as Endpoint;
 use super::*;
 use std::sync::atomic::Ordering;
 
@@ -12,6 +12,7 @@ fn quic_node() -> honk_config::node::Node {
 
 fn skip_verify_node() -> honk_config::node::Node {
     let mut node = quic_node();
+    node.host = "localhost".into();
     node.tls_mut().unwrap().skip_cert_verify = true;
     node
 }
@@ -56,10 +57,7 @@ async fn real_quic_loser_connection_closes_when_fallback_wins() {
     let config = client_config(&node, &[b"h3"], QuicClientOptions::default())
         .await
         .unwrap();
-    let endpoint = client_endpoint(false).unwrap();
-    let first_connection = endpoint
-        .connect_with(config.clone(), first_addr, "localhost")
-        .unwrap()
+    let first_connection = QuicConnection::connect_marked(first_addr, config.clone(), None, None)
         .await
         .unwrap();
     let mut first_connection = Some(first_connection);
@@ -68,20 +66,20 @@ async fn real_quic_loser_connection_closes_when_fallback_wins() {
     let winner = crate::address_race::race_resolved_addrs_with_stagger(
         &addrs,
         Duration::from_millis(20),
+        |_| false,
         |addr| {
             let held = (addr == first_addr).then(|| {
                 first_connection
                     .take()
                     .expect("first address launched once")
             });
-            let endpoint = endpoint.clone();
             let config = config.clone();
             async move {
                 if let Some(connection) = held {
                     let _connection = connection;
-                    return std::future::pending::<anyhow::Result<Connection>>().await;
+                    return std::future::pending::<anyhow::Result<QuicConnection>>().await;
                 }
-                Ok(endpoint.connect_with(config, addr, "localhost")?.await?)
+                QuicConnection::connect_marked(addr, config, None, None).await
             }
         },
     )
@@ -98,9 +96,8 @@ async fn real_quic_loser_connection_closes_when_fallback_wins() {
         .await
         .expect("losing QUIC connection stayed open")
         .unwrap();
-    winner.close(VarInt::from_u32(0), b"test complete");
+    winner.close(0, b"test complete");
     drop(second_connection);
-    endpoint.close(VarInt::from_u32(0), b"test complete");
 }
 
 async fn test_client(port: u16) -> QuicClient<()> {
@@ -112,7 +109,38 @@ async fn test_client(port: u16) -> QuicClient<()> {
     let config = client_config(&node, &[b"h3"], QuicClientOptions::default())
         .await
         .unwrap();
-    QuicClient::new("127.0.0.1", port, "localhost", config)
+    QuicClient::new("127.0.0.1", port, config)
+}
+
+#[tokio::test]
+async fn mapped_proxy_peer_dials_ipv4_with_the_configured_tls_identity() {
+    let server_config = testutil::server_config(&[b"h3"], true).unwrap();
+    let config = server_config.trusted_client("localhost", 0).unwrap();
+    let endpoint = Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let remote = endpoint.local_addr().unwrap();
+    let accepted = async { endpoint.accept().await.unwrap().await.unwrap() };
+    let client = QuicClient::new("::ffff:127.0.0.1", remote.port(), config);
+    let timeout = Duration::from_secs(2);
+    let (dialed, server) = tokio::time::timeout(timeout, async {
+        tokio::join!(
+            client.connection_with(timeout, |_| async { Ok(()) }),
+            accepted
+        )
+    })
+    .await
+    .unwrap();
+    let (conn, _state) = dialed.unwrap();
+    assert_eq!(conn.remote_address(), remote);
+    assert_eq!(
+        server.remote_address().ip(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
+}
+
+#[test]
+fn canonical_direct_peer_preserves_native_ipv6_scope_and_flowinfo() {
+    let addr = std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 443, 7, 3).into();
+    assert_eq!(super::canonical_direct_peer(addr), addr);
 }
 
 #[tokio::test]
@@ -130,11 +158,11 @@ async fn closed_proxy_stream_is_node_failure_but_end_to_end_quic_is_not() {
         .connection_with(Duration::from_secs(1), |_| async { Ok(()) })
         .await
         .unwrap();
-    let _server_conn = accepted.await.unwrap();
+    let server_conn = accepted.await.unwrap();
     let (_raw_send, mut raw_recv) = conn.open_bi().await.unwrap();
     let (send, recv) = conn.open_bi().await.unwrap();
     let mut stream = QuicBiStream::new(send, recv);
-    conn.close(VarInt::from_u32(0), b"carrier closed");
+    server_conn.close(0, b"carrier closed");
 
     let raw = AsyncReadExt::read(&mut raw_recv, &mut [0])
         .await
@@ -155,19 +183,53 @@ async fn closed_proxy_stream_is_node_failure_but_end_to_end_quic_is_not() {
         ScoreOutcome::NodeFailure
     );
     let mut chunks = [bytes::Bytes::from_static(b"request")];
-    let error = std::future::poll_fn(|cx| stream.poll_write_chunks(cx, &mut chunks, 0))
+    let error = std::future::poll_fn(|cx| stream.poll_write_chunks(cx, &mut chunks))
         .await
         .unwrap_err();
     assert_eq!(
         ScoreOutcome::from_io_error(&error),
         ScoreOutcome::NodeFailure
     );
-    endpoint.close(VarInt::from_u32(0), b"test complete");
+    endpoint.close(0, b"test complete");
+}
+
+#[tokio::test]
+async fn locally_closed_proxy_stream_is_not_node_failure() {
+    use crate::group::ScoreOutcome;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (endpoint, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+    let accepted = tokio::spawn({
+        let endpoint = endpoint.clone();
+        async move { endpoint.accept().await.unwrap().await.unwrap() }
+    });
+    let client = test_client(addr.port()).await;
+    let (conn, _) = client
+        .connection_with(Duration::from_secs(1), |_| async { Ok(()) })
+        .await
+        .unwrap();
+    let _server_conn = accepted.await.unwrap();
+    let (send, recv) = conn.open_bi().await.unwrap();
+    let mut stream = QuicBiStream::new(send, recv);
+    conn.close(0, b"local close");
+
+    let read_err = stream.read(&mut [0]).await.unwrap_err();
+    assert_ne!(
+        ScoreOutcome::from_io_error(&read_err),
+        ScoreOutcome::NodeFailure
+    );
+    let write_err = stream.write_all(b"request").await.unwrap_err();
+    assert_ne!(
+        ScoreOutcome::from_io_error(&write_err),
+        ScoreOutcome::NodeFailure
+    );
+    endpoint.close(0, b"test complete");
 }
 
 #[derive(Debug, Default)]
 struct TestConnState {
     open: Arc<std::sync::atomic::AtomicUsize>,
+    path_health: Arc<QuicPathHealth>,
 }
 
 impl QuicConnState for TestConnState {
@@ -178,6 +240,10 @@ impl QuicConnState for TestConnState {
     }
 
     fn enable_telemetry(&self) {}
+
+    fn path_health(&self) -> &Arc<QuicPathHealth> {
+        &self.path_health
+    }
 }
 
 async fn test_client_state(port: u16) -> QuicClient<TestConnState> {
@@ -189,7 +255,7 @@ async fn test_client_state(port: u16) -> QuicClient<TestConnState> {
     let config = client_config(&node, &[b"h3"], QuicClientOptions::default())
         .await
         .unwrap();
-    QuicClient::new("127.0.0.1", port, "localhost", config)
+    QuicClient::new("127.0.0.1", port, config)
 }
 
 #[tokio::test]
@@ -262,7 +328,7 @@ async fn warm_quic_starts_feedback_before_blocked_stream_open() {
     assert!(task.await.unwrap().is_err());
     client.force_close().await;
     drop(server);
-    endpoint.close(VarInt::from_u32(0), b"test complete");
+    endpoint.close(0, b"test complete");
 }
 
 fn spawn_accept_loop(endpoint: Endpoint) {
@@ -291,16 +357,17 @@ async fn adaptive_profile_updates_live_connection_windows() {
         &node,
         &[b"h3"],
         QuicClientOptions {
-            stream_receive_window: Some(8 * MIB),
-            conn_receive_window: Some(8 * MIB),
+            stream_window: 8 * MIB,
+            conn_window: 8 * MIB,
             ..Default::default()
         },
     )
     .await
     .unwrap();
-    let profiles = Arc::new(AdaptiveFlowProfiles::default());
-    let client = QuicClient::new("127.0.0.1", addr.port(), "localhost", config)
-        .with_flow_control_profiles(Some(Arc::clone(&profiles)));
+    let slot = crate::runtime::QuicRuntime::new(false, Default::default());
+    let profiles = slot.flow_control_profiles();
+    let client = QuicClient::for_runtime("127.0.0.1", addr.port(), config, Some(&slot));
+    drop(slot);
     let (conn, state) = client
         .connection_with(Duration::from_secs(1), |_| async {
             Ok::<(), anyhow::Error>(())
@@ -313,15 +380,14 @@ async fn adaptive_profile_updates_live_connection_windows() {
     let profile = AdaptiveFlowProfile {
         connection_receive_floor: 16 * MIB,
         stream_receive_floor: 16 * MIB,
-        send_floor: 20 * MIB,
         ..Default::default()
     };
 
     apply_flow_control_profile(&conn, &conn.stats(), &profile);
-    let stats = conn.stats().flow_control;
-    assert_eq!(stats.stream_receive_window, 16 * MIB);
+    let (_send, _recv) = conn.open_bi().await.unwrap();
+    let stats = conn.stats();
+    assert_eq!(stats.stream_window, 16 * MIB);
     assert_eq!(stats.receive_window, 16 * MIB);
-    assert_eq!(stats.send_window, 20 * MIB);
     drop(client);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(Arc::strong_count(&profiles), 2);
@@ -334,8 +400,8 @@ async fn adaptive_profile_updates_live_connection_windows() {
     .await
     .expect("adaptive monitor outlived its flow state");
 
-    conn.close(VarInt::from_u32(0), b"test complete");
-    endpoint.close(VarInt::from_u32(0), b"test complete");
+    conn.close(0, b"test complete");
+    endpoint.close(0, b"test complete");
     drop(server);
 }
 
@@ -354,24 +420,58 @@ async fn closed_connection_tracking_is_pruned_while_flow_state_lives() {
         .await
         .unwrap();
     let server = accepted.await.unwrap();
-    assert_eq!(client.state.lock().await.connections.len(), 1);
+    assert_eq!(client.connections.lock().len(), 1);
 
-    conn.close(VarInt::from_u32(0), b"test complete");
+    let dial_lock = client.state.lock().await;
+    server.close(0, b"peer closed first");
+    conn.closed().await;
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if client.state.lock().await.connections.is_empty() {
+            if client.connections.lock().is_empty() {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
     .expect("closed connection remained in client tracking");
+    drop(dial_lock);
 
     drop(flow_state);
     client.force_close().await;
-    endpoint.close(VarInt::from_u32(0), b"test complete");
+    endpoint.close(0, b"test complete");
     drop(server);
+}
+
+#[tokio::test]
+async fn last_flow_closes_uncached_connection_synchronously() {
+    let (endpoint, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+    let client = test_client(addr.port()).await;
+    for invalidate in [true, false] {
+        let (dial, server) = tokio::join!(
+            client.connection_with(Duration::from_secs(1), |_| async { Ok(()) }),
+            async { endpoint.accept().await.unwrap().await.unwrap() },
+        );
+        let (conn, owner) = dial.unwrap();
+        if invalidate {
+            client.invalidate(&conn).await;
+        } else {
+            client.release_cached().await;
+        }
+        assert!(conn.close_reason().is_none());
+        drop(owner);
+        assert!(matches!(
+            conn.close_reason(),
+            Some(ConnectionError::LocallyClosed)
+        ));
+        let peer_close = tokio::time::timeout(Duration::from_secs(2), server.closed())
+            .await
+            .unwrap();
+        assert!(
+            matches!(peer_close, ConnectionError::ApplicationClosed { error_code: 0, reason } if reason.as_ref() == b"state dropped")
+        );
+        assert!(client.connections.lock().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -394,7 +494,7 @@ async fn dead_warm_quic_reconnect_waits_for_limit_one() {
         .await
         .unwrap();
     let first_server = first_accept.await.unwrap();
-    first.close(VarInt::from_u32(0), b"replace");
+    first.close(0, b"replace");
     client.invalidate(&first).await;
 
     let held = generation.acquire_dial_permit().await;
@@ -429,9 +529,9 @@ async fn dead_warm_quic_reconnect_waits_for_limit_one() {
         .unwrap();
     let second_server = second_accept.await.unwrap();
 
-    second.close(VarInt::from_u32(0), b"test complete");
+    second.close(0, b"test complete");
     client.force_close().await;
-    endpoint.close(VarInt::from_u32(0), b"test complete");
+    endpoint.close(0, b"test complete");
     drop((first_server, second_server));
 }
 
@@ -485,6 +585,51 @@ async fn force_close_covers_connection_cached_by_in_flight_dial() {
             .is_err(),
         "a closed client rejects new dials"
     );
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_release_does_not_wait_for_or_publish_a_stale_dial() {
+    use futures_util::FutureExt as _;
+    if crate::bootstrap::run_global_test_in_child(
+        "quic::client_tests::network_release_does_not_wait_for_or_publish_a_stale_dial",
+    ) {
+        return;
+    }
+    let (server, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
+    spawn_accept_loop(server);
+    let client = Arc::new(test_client(addr.port()).await);
+    let (entered, parked) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    let dial = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .connection_with(Duration::from_secs(5), |conn| async move {
+                    entered.send(conn).unwrap();
+                    wait.await?;
+                    Ok(())
+                })
+                .await
+        }
+    });
+    let conn = parked.await.unwrap();
+    let premature = client.state.lock().await.socket.is_some();
+    crate::util::advance_network_epoch();
+    assert!(
+        client.release_cached().now_or_never().is_some(),
+        "cache release waited for blocked setup"
+    );
+    resume.send(()).unwrap();
+    let err = dial.await.unwrap().unwrap_err();
+    assert!(crate::util::has_socket_protection_error(&err));
+    assert!(
+        conn.close_reason().is_some(),
+        "stale connection stayed open"
+    );
+    let state = client.state.lock().await;
+    assert!(state.conn.is_none() && state.socket.is_none());
+    assert!(!premature, "endpoint escaped before setup completed");
 }
 
 #[tokio::test]
@@ -549,7 +694,7 @@ async fn redial_after_carrier_loss_binds_a_fresh_local_port() {
     assert_ne!(second_port, first_port);
 
     // The path watchdog or an idle timeout closes the cached connection.
-    second.close(VarInt::from_u32(0), b"QUIC path stalled");
+    second.close(0, b"QUIC path stalled");
     let (third, _) = dial().await.unwrap();
     assert_ne!(third.stable_id(), second.stable_id());
     assert_ne!(ports.recv().await.unwrap(), second_port);
@@ -596,7 +741,7 @@ fn tuic_ephemeral() -> Arc<crate::runtime::NodeRuntime> {
 async fn probe_client(
     runtime: &crate::runtime::NodeRuntime,
     port: u16,
-) -> (Arc<ProbeClient>, quinn::Connection) {
+) -> (Arc<ProbeClient>, QuicConnection) {
     let crate::runtime::ProtocolRuntime::Quic(quic) = &runtime.runtime else {
         panic!("tuic runtime expected");
     };
@@ -664,11 +809,8 @@ async fn ephemeral_guard_releases_quic_client_when_probe_is_aborted() {
     .expect("the guard Drop must drive the QUIC close after abort");
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_ephemeral_close_waits_for_quic_endpoint_idle() {
-    use futures_util::FutureExt as _;
-
     let (server_endpoint, addr) = testutil::server_endpoint(&[b"h3"], true).unwrap();
     let peer = tokio::spawn(async move {
         let connection = server_endpoint.accept().await.unwrap().await.unwrap();
@@ -676,63 +818,38 @@ async fn native_ephemeral_close_waits_for_quic_endpoint_idle() {
     });
     let mut guard = crate::runtime::NodeRuntime::try_ephemeral_guarded(&tuic_test_node()).unwrap();
     let runtime = guard.runtime();
-    let (client, connection) = runtime
+    let (_client, connection) = runtime
         .scope_tasks(async { Ok(probe_client(&runtime, addr.port()).await) })
         .await
         .unwrap();
-    let endpoint = client
-        .0
-        .state
-        .lock()
-        .await
-        .endpoint
-        .as_ref()
-        .unwrap()
-        .clone();
-    assert!(endpoint.wait_idle().now_or_never().is_none());
+    let local = connection.shared_local_addr();
+    assert!(std::net::UdpSocket::bind(local).is_err());
     guard.close().await.unwrap();
     assert!(connection.close_reason().is_some());
-    assert!(endpoint.wait_idle().now_or_never().is_some());
+    std::net::UdpSocket::bind(local).unwrap();
     peer.await.unwrap();
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_close_drains_endpoint_from_cancelled_unpublished_handshake() {
-    use futures_util::FutureExt as _;
-
     let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let mut guard = crate::runtime::NodeRuntime::try_ephemeral_guarded(&tuic_test_node()).unwrap();
     let runtime = guard.runtime();
-    let observed = Arc::new(parking_lot::Mutex::new(None));
-    let endpoint_observed = Arc::clone(&observed);
-    let client = test_client(blackhole.local_addr().unwrap().port())
-        .await
-        .with_endpoint_factory(move |ipv6| {
-            let endpoint = client_endpoint(ipv6)?;
-            *endpoint_observed.lock() = Some(endpoint.clone());
-            Ok(endpoint)
-        });
+    let client = test_client(blackhole.local_addr().unwrap().port()).await;
     let mut probe = Box::pin(runtime.scope_tasks(
         client.connection_with(Duration::from_secs(5), |_conn| async {
             Ok::<(), anyhow::Error>(())
         }),
     ));
-    assert!(probe.as_mut().now_or_never().is_none());
-    let endpoint = observed
-        .lock()
-        .clone()
-        .expect("dial must create its endpoint before handshake");
+    let mut packet = [0; 1500];
+    let local = tokio::select! { result=&mut probe => panic!("premature setup: {result:?}"), r=blackhole.recv_from(&mut packet)=>r.unwrap().1 };
     drop(probe);
     guard.close().await.unwrap();
-    assert!(endpoint.wait_idle().now_or_never().is_some());
+    std::net::UdpSocket::bind(local).unwrap();
 }
 
-#[cfg(feature = "owned-tasks")]
 #[tokio::test]
 async fn native_production_close_drains_cancelled_quic_handshake() {
-    use futures_util::FutureExt as _;
-
     let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let node = tuic_test_node();
     let generation = crate::runtime::OutboundRuntimeRegistry::build_reusing_with_dial_ceiling(
@@ -746,17 +863,9 @@ async fn native_production_close_drains_cancelled_quic_handshake() {
     .unwrap()
     .0;
     let runtime = generation.get(&node.id).unwrap();
-    let observed = Arc::new(parking_lot::Mutex::new(None));
-    let endpoint_observed = Arc::clone(&observed);
     let client = runtime
         .quic_client(|| async {
-            let client = test_client(blackhole.local_addr().unwrap().port())
-                .await
-                .with_endpoint_factory(move |ipv6| {
-                    let endpoint = client_endpoint(ipv6)?;
-                    *endpoint_observed.lock() = Some(endpoint.clone());
-                    Ok(endpoint)
-                });
+            let client = test_client(blackhole.local_addr().unwrap().port()).await;
             Ok(Arc::new(ProbeClient(client)))
         })
         .await
@@ -768,14 +877,11 @@ async fn native_production_close_drains_cancelled_quic_handshake() {
                 Ok::<(), anyhow::Error>(())
             }),
     );
-    assert!(dial.as_mut().now_or_never().is_none());
-    let endpoint = observed
-        .lock()
-        .clone()
-        .expect("unpublished endpoint created");
+    let mut packet = [0; 1500];
+    let local = tokio::select! { result=&mut dial => panic!("premature setup: {result:?}"), r=blackhole.recv_from(&mut packet)=>r.unwrap().1 };
     drop(dial);
     generation.shutdown().await;
-    assert!(endpoint.wait_idle().now_or_never().is_some());
+    std::net::UdpSocket::bind(local).unwrap();
     assert!(
         client
             .0
@@ -787,7 +893,6 @@ async fn native_production_close_drains_cancelled_quic_handshake() {
     );
 }
 
-#[cfg(feature = "flow-observation")]
 #[tokio::test]
 async fn observed_quic_reuse_is_not_a_physical_attempt_and_cancel_settles_once() {
     use crate::runtime::flow_observation::{FlowContext, FlowEvent, FlowObserver};
@@ -858,10 +963,10 @@ async fn observed_quic_reuse_is_not_a_physical_attempt_and_cancel_settles_once()
             }
         )));
     }
-    connection.close(VarInt::from_u32(0), b"finished");
+    connection.close(0, b"finished");
     drop(server);
     client.force_close().await;
-    endpoint.close(VarInt::from_u32(0), b"finished");
+    endpoint.close(0, b"finished");
 
     events.lock().clear();
     let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -889,4 +994,111 @@ async fn observed_quic_reuse_is_not_a_physical_attempt_and_cancel_settles_once()
     assert_eq!(physical[0].0, physical[1].0);
     assert_eq!((physical[0].1, physical[1].1), ("started", "cancelled"));
     client.force_close().await;
+}
+
+#[tokio::test]
+async fn synchronous_quic_start_failure_settles_one_failed_attempt() {
+    use crate::runtime::flow_observation::{
+        FlowContext, FlowEvent, FlowObserver, TransportError, TransportStatus,
+    };
+
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let remote = peer.local_addr().unwrap();
+    let owner = Arc::new(crate::runtime::TaskOwner::production());
+    let client = owner.task_scope().scope(test_client(remote.port())).await;
+    owner.close().await;
+
+    let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let observer = FlowObserver::new(
+        FlowContext {
+            flow_id: uuid::Uuid::new_v4(),
+            generation: 1,
+            attempt_id: None,
+            lookup_id: None,
+            dns_purpose: "proxy_server",
+        },
+        Arc::new({
+            let events = Arc::clone(&events);
+            move |_, event| {
+                if let FlowEvent::Transport {
+                    attempt_id,
+                    server_addr,
+                    status,
+                    error,
+                    ..
+                } = event
+                {
+                    events.lock().push((attempt_id, server_addr, status, error));
+                }
+            }
+        }),
+    );
+    let failure = observer
+        .scope(client.connection_with(Duration::from_secs(1), |_| async {
+            panic!("retired task owner must fail before protocol setup")
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    let events = events.lock();
+    let [
+        (started, started_peer, started_status, started_error),
+        (finished, finished_peer, finished_status, finished_error),
+    ] = events.as_slice()
+    else {
+        panic!("expected one failed physical attempt, got {events:?}");
+    };
+    assert_eq!(started, finished);
+    assert_eq!(
+        (*started_peer, *started_status, *started_error),
+        (Some(remote), TransportStatus::Started, None)
+    );
+    assert_eq!(
+        (*finished_peer, *finished_status, *finished_error),
+        (
+            Some(remote),
+            TransportStatus::Failed,
+            Some(TransportError::QuicConnectFailed),
+        )
+    );
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn network_policy_refuses_quic_before_handshake() {
+    if crate::bootstrap::run_global_test_in_child(
+        "quic::client_tests::network_policy_refuses_quic_before_handshake",
+    ) {
+        return;
+    }
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = Arc::new(test_client(socket.local_addr().unwrap().port()).await);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let c = calls.clone();
+    let holder = Arc::clone(&client);
+    crate::util::protect_tests::install(move |_| {
+        assert!(
+            holder.state.try_lock().is_ok(),
+            "protect called under QUIC client state lock"
+        );
+        c.fetch_add(1, Ordering::SeqCst);
+        Err(io::Error::from_raw_os_error(libc::EPERM))
+    });
+    let error = client
+        .connection_with(Duration::from_secs(1), |_| async { Ok(()) })
+        .await
+        .unwrap_err();
+    assert!(error.chain().any(|e| {
+        e.downcast_ref::<io::Error>()
+            .is_some_and(crate::util::socket_protection_refused)
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), socket.recv_from(&mut [0; 64]))
+            .await
+            .is_err()
+    );
 }

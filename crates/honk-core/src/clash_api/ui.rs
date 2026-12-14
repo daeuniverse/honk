@@ -22,19 +22,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::observe::meter::CoreFlowMeter;
+#[cfg(test)]
 use honk_config::Config;
-use honk_outbound::group::{
-    ScoreAttempt, ScoreBusinessGuard, ScoreContinuation, ScoreOutcome, ScoreReporter,
-    SharedGroupManager,
-};
+use honk_outbound::group::{ScoreOutcome, ScoreRoute};
 use honk_outbound::proxy::{AsyncReadWrite, ProxyRegistry};
-use honk_outbound::runtime::SharedRuntimeRegistry;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
 use crate::download_route::{Outbounds, Route as UiRoute};
+#[cfg(test)]
 use crate::routing::Router;
 
 /// Default dashboard archive (zashboard release `dist.zip`, latest).
@@ -69,11 +68,8 @@ const MAX_REDIRECTS: u32 = 5;
 /// Everything the download needs to route the fetch like user traffic.
 pub struct UiDownloadContext {
     pub external_ui: String,
-    pub router: Arc<RwLock<Router>>,
-    pub config: Arc<RwLock<Arc<Config>>>,
-    pub group_manager: SharedGroupManager,
+    pub published: crate::control::PublishedGenerationHandle,
     pub proxy_registry: Arc<ProxyRegistry>,
-    pub runtime_registry: SharedRuntimeRegistry,
 }
 
 /// Owns the one startup download; stopping never schedules a retry.
@@ -116,11 +112,8 @@ impl Drop for UiDownloadTask {
 impl UiDownloadContext {
     fn outbounds(&self) -> Outbounds<'_> {
         Outbounds {
-            router: &self.router,
-            config: &self.config,
-            group_manager: &self.group_manager,
+            published: &self.published,
             proxy_registry: &self.proxy_registry,
-            runtime_registry: &self.runtime_registry,
         }
     }
 }
@@ -175,16 +168,20 @@ async fn ensure_external_ui_with_stop(
         }
         Err(_) => std::fs::create_dir_all(path)?,
     }
-    let configured_url = tokio::select! {
-        biased;
-        _ = download_stopped(stop) => return Ok(false),
-        config = ctx.config.read() => config
-            .experimental
-            .clash_api
-            .external_ui_download_url
-            .clone(),
-    };
-    download_external_ui_with_stop(ctx, &download_url(&configured_url), stop).await
+    if stop
+        .as_ref()
+        .is_some_and(|stop| *stop.borrow() || stop.has_changed().is_err())
+    {
+        return Ok(false);
+    }
+    let configured_url = &ctx
+        .published
+        .load()
+        .config
+        .experimental
+        .clash_api
+        .external_ui_download_url;
+    download_external_ui_with_stop(ctx, &download_url(configured_url), stop).await
 }
 
 /// The environment override wins over the configured URL, then the default.
@@ -204,12 +201,12 @@ async fn decide_route(
     ctx: &UiDownloadContext,
     host: &str,
     port: u16,
-    original: Option<&ScoreContinuation>,
+    original: Option<&ScoreRoute>,
 ) -> anyhow::Result<UiRoute> {
     let detour = ctx
+        .published
+        .load()
         .config
-        .read()
-        .await
         .experimental
         .clash_api
         .external_ui_download_detour
@@ -283,7 +280,7 @@ async fn fetch_routed(
     stop: &mut Option<watch::Receiver<bool>>,
 ) -> anyhow::Result<bool> {
     let mut url = url.to_string();
-    let mut original_business: Option<ScoreContinuation> = None;
+    let mut original_business: Option<ScoreRoute> = None;
     for _ in 0..=MAX_REDIRECTS {
         let (parsed, host, port) = parse_download_url(&url)?;
         let route = tokio::select! {
@@ -314,7 +311,7 @@ async fn fetch_routed(
             ProxiedFetch::Stopped => return Ok(false),
             ProxiedFetch::Redirect(location) => {
                 if let Some(original) = original_attempt {
-                    original_business = Some(original.continuation()?);
+                    original_business = Some(original.origin()?);
                 }
                 url = parsed.join(&location)?.to_string();
                 debug!(url = %url, "external UI download following redirect");
@@ -327,22 +324,21 @@ async fn fetch_routed(
 /// Direct fetch on a bypass-marked socket, streaming with the archive size cap.
 async fn fetch_direct(
     url: &str,
-    feedback: Option<ScoreAttempt>,
+    feedback: Option<ScoreRoute>,
     archive: &mut ArchiveFile,
     stop: &mut Option<watch::Receiver<bool>>,
 ) -> anyhow::Result<ProxiedFetch> {
     let reporter = feedback
         .as_ref()
-        .map(ScoreAttempt::begin)
-        .transpose()?
-        .map(ScoreBusinessGuard::start);
+        .map(crate::observe::meter::CoreFlowMeter::admit)
+        .transpose()?;
     let result = tokio::select! {
         biased;
         _ = download_stopped(stop) => Ok(ProxiedFetch::Stopped),
         result = tokio::time::timeout(DOWNLOAD_TIMEOUT, async {
         let prepared = crate::marked_http::Client::new()?
             .prepare(
-                &reqwest::Url::parse(url)?,
+                &url::Url::parse(url)?,
                 &http::HeaderMap::new(),
                 DOWNLOAD_TIMEOUT,
             )
@@ -385,8 +381,8 @@ enum UiResponseFailure {
 async fn fetch_proxied(
     registry: &ProxyRegistry,
     proxy: &crate::download_route::DownloadProxy,
-    feedback: Option<ScoreAttempt>,
-    (url, host, port): (&reqwest::Url, &str, u16),
+    feedback: Option<ScoreRoute>,
+    (url, host, port): (&url::Url, &str, u16),
     archive: &mut ArchiveFile,
     stop: &mut Option<watch::Receiver<bool>>,
 ) -> anyhow::Result<ProxiedFetch> {
@@ -405,9 +401,8 @@ async fn fetch_proxied(
         result = async {
             reporter = feedback
                 .as_ref()
-                .map(ScoreAttempt::begin)
-                .transpose()?
-                .map(ScoreBusinessGuard::start);
+                .map(crate::observe::meter::CoreFlowMeter::admit)
+                .transpose()?;
             stamp = proxy.admit_route_health();
             let stream = tunnel.dial().await.map_err(|error| {
                 error.context("external UI download dial failed")
@@ -454,9 +449,9 @@ async fn fetch_proxied(
 async fn proxied_get(
     client: &crate::marked_http::Client,
     stream: Box<dyn AsyncReadWrite>,
-    url: &reqwest::Url,
+    url: &url::Url,
     archive: &mut ArchiveFile,
-    reporter: &Option<ScoreReporter>,
+    reporter: &Option<CoreFlowMeter>,
     by: tokio::time::Instant,
 ) -> anyhow::Result<ProxiedFetch> {
     let prepared = client
@@ -482,10 +477,9 @@ async fn receive(
     mut response: crate::marked_http::Response,
     url: &str,
     archive: &mut ArchiveFile,
-    reporter: &Option<ScoreReporter>,
+    reporter: &Option<CoreFlowMeter>,
 ) -> anyhow::Result<ProxiedFetch> {
     if let Some(reporter) = reporter {
-        reporter.first_response();
         reporter.tx(url.len() as u64);
     }
     if crate::marked_http::followed_redirect(response.status()) {
@@ -595,8 +589,8 @@ fn named_then_unlinked(
 
 /// Parse a download URL with its host and port; the scheme is required and
 /// must be http or https.
-fn parse_download_url(url: &str) -> anyhow::Result<(reqwest::Url, String, u16)> {
-    let parsed = reqwest::Url::parse(url)
+fn parse_download_url(url: &str) -> anyhow::Result<(url::Url, String, u16)> {
+    let parsed = url::Url::parse(url)
         .map_err(|e| anyhow::anyhow!("invalid external UI URL '{url}': {e}"))?;
 
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -742,6 +736,19 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
+    fn fixture_generation(
+        config: Config,
+        rules: &[RoutingRule],
+    ) -> crate::control::PublishedGenerationHandle {
+        let manager = Arc::new(GroupManager::new(&config.groups, &config.nodes));
+        crate::control::PublishedGenerationHandle::fixture(
+            Arc::new(config),
+            Arc::new(Router::new(rules, "direct").unwrap()),
+            manager,
+            Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap()),
+        )
+    }
+
     fn test_ctx(dir: &Path, rules: &[RoutingRule]) -> UiDownloadContext {
         test_ctx_with_registry(
             dir,
@@ -758,16 +765,8 @@ mod tests {
         let config = Config::default();
         UiDownloadContext {
             external_ui: dir.to_string_lossy().into_owned(),
-            router: Arc::new(RwLock::new(Router::new(rules, "direct").unwrap())),
-            group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
-                &config.groups,
-                &config.nodes,
-            )))),
-            config: Arc::new(RwLock::new(Arc::new(config))),
+            published: fixture_generation(config, rules),
             proxy_registry,
-            runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(
-                honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap(),
-            ))),
         }
     }
 
@@ -901,13 +900,13 @@ mod tests {
     async fn assert_stop_closes_stalled_body(ctx: UiDownloadContext) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        {
-            let mut config = ctx.config.write().await;
-            Arc::make_mut(&mut config)
+        ctx.published.update_for_test(|g| {
+            let config = &mut g.config;
+            Arc::make_mut(config)
                 .experimental
                 .clash_api
                 .external_ui_download_url = format!("http://{addr}/ui.zip");
-        }
+        });
         let (headers_tx, headers_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -966,12 +965,12 @@ mod tests {
             ..Default::default()
         };
         node.id = node.derive_id();
-        {
-            let mut config = ctx.config.write().await;
-            let config = Arc::make_mut(&mut config);
+        ctx.published.update_for_test(|g| {
+            let config = &mut g.config;
+            let config = Arc::make_mut(config);
             config.experimental.clash_api.external_ui_download_detour = node.name.clone();
             config.nodes.push(node);
-        }
+        });
         assert_stop_closes_stalled_body(ctx).await;
     }
 
@@ -1006,13 +1005,13 @@ mod tests {
             socket.write_all(&zip_bytes).await.unwrap();
         });
         let ctx = test_ctx(dir.path(), &[]);
-        {
-            let mut config = ctx.config.write().await;
-            Arc::make_mut(&mut config)
+        ctx.published.update_for_test(|g| {
+            let config = &mut g.config;
+            Arc::make_mut(config)
                 .experimental
                 .clash_api
                 .external_ui_download_url = format!("http://{addr}/ui.zip");
-        }
+        });
         let mut task = spawn_ui_download_if_needed(ctx);
         tokio::time::timeout(Duration::from_secs(2), request_rx)
             .await
@@ -1075,16 +1074,16 @@ mod tests {
             outbound: RoutingOutbound::Simple("block".into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         }];
         let ctx = test_ctx(&ui_dir, &rules);
-        {
-            let mut config = ctx.config.write().await;
-            let config = Arc::make_mut(&mut config);
+        ctx.published.update_for_test(|g| {
+            let config = &mut g.config;
+            let config = Arc::make_mut(config);
             config.experimental.clash_api.external_ui_download_url =
                 format!("http://{addr}/ui.zip");
             config.experimental.clash_api.external_ui_download_detour = "direct".into();
-        }
+        });
 
         assert!(ensure_external_ui(&ctx).await.unwrap());
         assert_eq!(
@@ -1097,12 +1096,12 @@ mod tests {
     async fn unknown_configured_detour_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path(), &[]);
-        let mut config = ctx.config.write().await;
-        Arc::make_mut(&mut config)
-            .experimental
-            .clash_api
-            .external_ui_download_detour = "missing".into();
-        drop(config);
+        ctx.published.update_for_test(|g| {
+            Arc::make_mut(&mut g.config)
+                .experimental
+                .clash_api
+                .external_ui_download_detour = "missing".into()
+        });
 
         let error = decide_route(&ctx, "127.0.0.1", 80, None)
             .await
@@ -1210,7 +1209,7 @@ mod tests {
             outbound: RoutingOutbound::Simple("block".into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         }];
         let dir = tempfile::tempdir().unwrap();
         let result =
@@ -1243,7 +1242,7 @@ mod tests {
             outbound: RoutingOutbound::Simple("block".into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         }];
         let dir = tempfile::tempdir().unwrap();
 
@@ -1273,11 +1272,7 @@ mod tests {
             _connect_timeout: Duration,
         ) -> anyhow::Result<ProxyStream> {
             let stream = tokio::net::TcpStream::connect(target).await?;
-            Ok(ProxyStream {
-                stream: Box::new(stream),
-                target_addr: target,
-                target_domain: target_domain.map(|s| s.to_string()),
-            })
+            Ok(ProxyStream::new(Box::new(stream), target, target_domain))
         }
     }
 
@@ -1309,13 +1304,12 @@ mod tests {
             outbound: RoutingOutbound::Simple("mock".into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         }];
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx_with_registry(dir.path(), &rules, Arc::new(registry));
-        let mut config = ctx.config.write().await;
-        Arc::make_mut(&mut config).nodes.push(node);
-        drop(config);
+        ctx.published
+            .update_for_test(|g| Arc::make_mut(&mut g.config).nodes.push(node));
         download_external_ui(&ctx, &format!("http://{addr}/ui.zip"))
             .await
             .expect("proxied download must succeed");
@@ -1348,11 +1342,15 @@ mod tests {
         let successor = Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap());
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path(), &[]);
-        *ctx.group_manager.write() = Arc::new(GroupManager::new(&config.groups, &config.nodes));
-        *ctx.config.write().await = Arc::new(config);
-        *ctx.runtime_registry.write() = Arc::clone(&old);
+        ctx.published.update_for_test(|g| {
+            g.group_manager = Arc::new(GroupManager::new(&config.groups, &config.nodes))
+        });
+        ctx.published
+            .update_for_test(|g| g.config = Arc::new(config));
+        ctx.published
+            .update_for_test(|g| g.runtime_registry = Arc::clone(&old));
         let origin = spawn_zip_server(make_zip(&[("dist/index.html", b"new")])).await;
-        let url = reqwest::Url::parse(&format!("http://{origin}/ui.zip")).unwrap();
+        let url = url::Url::parse(&format!("http://{origin}/ui.zip")).unwrap();
         let UiRoute::Proxy { proxy, feedback } =
             decide_route(&ctx, "127.0.0.1", origin.port(), None)
                 .await
@@ -1361,7 +1359,8 @@ mod tests {
             panic!("expected a routed download");
         };
 
-        *ctx.runtime_registry.write() = successor;
+        ctx.published
+            .update_for_test(|g| g.runtime_registry = successor);
         old.begin_retirement();
         let mut archive = ArchiveFile::create(dir.path()).unwrap();
         let Err(error) = fetch_proxied(
@@ -1431,13 +1430,16 @@ mod tests {
         fail();
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx(dir.path(), &[]);
-        *ctx.runtime_registry.write() =
-            Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap());
-        *ctx.group_manager.write() = Arc::clone(&group_manager);
-        *ctx.config.write().await = Arc::new(config);
+        ctx.published.update_for_test(|g| {
+            g.runtime_registry = Arc::new(OutboundRuntimeRegistry::build(&config.nodes).unwrap())
+        });
+        ctx.published
+            .update_for_test(|g| g.group_manager = Arc::clone(&group_manager));
+        ctx.published
+            .update_for_test(|g| g.config = Arc::new(config));
         let body = b"this reply is not a zip file";
         let origin = spawn_zip_server(body.to_vec()).await;
-        let url = reqwest::Url::parse(&format!("http://{origin}/ui.zip")).unwrap();
+        let url = url::Url::parse(&format!("http://{origin}/ui.zip")).unwrap();
 
         assert!(download_external_ui(&ctx, url.as_str()).await.is_err());
         assert_eq!(*front.requests.lock(), [land.addr]);
@@ -1515,7 +1517,7 @@ mod tests {
             outbound: RoutingOutbound::Simple("ui-parent".into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         }];
         let mut registry = ProxyRegistry::new();
         registry.register(ProtocolEntry::new(
@@ -1525,16 +1527,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = UiDownloadContext {
             external_ui: dir.path().to_string_lossy().into_owned(),
-            router: Arc::new(RwLock::new(Router::new(&rules, "direct").unwrap())),
-            group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
-                &config.groups,
-                &config.nodes,
-            )))),
-            config: Arc::new(RwLock::new(Arc::new(config))),
+            published: fixture_generation(config, &rules),
             proxy_registry: Arc::new(registry),
-            runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(
-                honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap(),
-            ))),
         };
 
         let UiRoute::Proxy { proxy, feedback } = decide_route(&ctx, "127.0.0.1", addr.port(), None)
@@ -1548,13 +1542,12 @@ mod tests {
         assert_eq!(
             feedback
                 .attributions()
-                .iter()
                 .map(|attribution| attribution.group.as_str())
                 .collect::<Vec<_>>(),
             ["ui-parent", "ui-child"]
         );
         let mut archive = ArchiveFile::create(dir.path()).unwrap();
-        let url = reqwest::Url::parse(&format!("http://{addr}/ui.zip")).unwrap();
+        let url = url::Url::parse(&format!("http://{addr}/ui.zip")).unwrap();
         let fetched = fetch_proxied(
             &ctx.proxy_registry,
             &proxy,
@@ -1574,8 +1567,8 @@ mod tests {
         else {
             panic!("Score group must resolve to a proxy leaf");
         };
-        assert_eq!(proxy.target.node.id, nodes[1].id);
-        let reporter = feedback.unwrap().begin().unwrap().start();
+        assert_eq!(proxy.target.node.id, nodes[0].id);
+        let reporter = crate::observe::meter::CoreFlowMeter::admit(&(feedback.unwrap())).unwrap();
         reporter.setup_succeeded();
         reporter.finish(ScoreOutcome::Success);
 
@@ -1613,21 +1606,13 @@ mod tests {
             outbound: RoutingOutbound::Simple("ui-direct".into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         }];
         let dir = tempfile::tempdir().unwrap();
         let ctx = UiDownloadContext {
             external_ui: dir.path().to_string_lossy().into_owned(),
-            router: Arc::new(RwLock::new(Router::new(&rules, "direct").unwrap())),
-            group_manager: Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
-                &config.groups,
-                &config.nodes,
-            )))),
-            config: Arc::new(RwLock::new(Arc::new(config))),
+            published: fixture_generation(config, &rules),
             proxy_registry: Arc::new(ProxyRegistry::default_resolver().unwrap()),
-            runtime_registry: Arc::new(parking_lot::RwLock::new(Arc::new(
-                honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap(),
-            ))),
         };
         let UiRoute::Direct { feedback } = decide_route(&ctx, "127.0.0.1", addr.port(), None)
             .await
@@ -1640,7 +1625,6 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .attributions()
-                .iter()
                 .map(|attribution| attribution.group.as_str())
                 .collect::<Vec<_>>(),
             ["ui-direct"]
@@ -1662,12 +1646,9 @@ mod tests {
         else {
             panic!("Score group must still resolve to direct");
         };
-        feedback
+        crate::observe::meter::CoreFlowMeter::admit(&(feedback.unwrap()))
             .unwrap()
-            .begin()
-            .unwrap()
-            .start()
-            .setup_failed(ScoreOutcome::Timeout);
+            .finish(ScoreOutcome::Timeout);
     }
 
     /// The rustls default provider is process-global, so only a child may break it.
@@ -1793,22 +1774,6 @@ mod tests {
             ..Default::default()
         };
         let manager = Arc::new(GroupManager::new(std::slice::from_ref(&group), &nodes));
-        // Trials only serve challengers trailing the selection's completions.
-        let seed = manager
-            .feedback_for_node(
-                nodes[0].id,
-                ScoreSelectionContext::aggregate(
-                    SelectionNetwork::Tcp,
-                    ProbeDomain::Tcp,
-                    IpVersion::V4,
-                ),
-            )
-            .unwrap()
-            .start();
-        seed.setup_succeeded();
-        seed.tx(1);
-        seed.rx(1);
-        seed.finish(ScoreOutcome::Success);
         let mut registry = ProxyRegistry::new();
         registry.register(ProtocolEntry::new(
             NodeProtocol::Socks5,
@@ -1816,14 +1781,15 @@ mod tests {
         ));
         let dir = tempfile::tempdir().unwrap();
         let ctx = test_ctx_with_registry(dir.path(), &[], Arc::new(registry));
-        {
-            let mut config = ctx.config.write().await;
-            let config = Arc::make_mut(&mut config);
+        ctx.published.update_for_test(|g| {
+            let config = &mut g.config;
+            let config = Arc::make_mut(config);
             config.nodes = nodes;
             config.groups = vec![group];
             config.experimental.clash_api.external_ui_download_detour = "ui-score".into();
-        }
-        *ctx.group_manager.write() = Arc::clone(&manager);
+        });
+        ctx.published
+            .update_for_test(|g| g.group_manager = Arc::clone(&manager));
         let mut archive = ArchiveFile::create(dir.path()).unwrap();
         assert!(
             fetch_routed(
@@ -1847,7 +1813,7 @@ mod tests {
                 cost.cold_available,
                 cost.refunded
             ),
-            (1, 1, 3, 1, 2, 0)
+            (1, 0, 0, 0, 0, 0)
         );
         assert_eq!(manager.score_state().root_business_starts(), 1);
     }

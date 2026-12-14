@@ -15,7 +15,6 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-#[cfg(feature = "ebpf")]
 pub mod codegen;
 
 /// A condition in the native rule representation.
@@ -65,7 +64,7 @@ impl KernelPredicate {
 pub struct KernelAction {
     pub outbound: u8,
     pub must: bool,
-    pub mark: u32,
+    pub mark: Option<u32>,
     pub direct_mark_index: Option<u8>,
 }
 
@@ -91,7 +90,7 @@ impl KernelAction {
                 outbound
             },
             must: action.must,
-            mark: action.mark.map_or(0, honk_outbound::proxy::DirectMark::get),
+            mark: action.mark,
             direct_mark_index: action.direct_mark_index,
         })
     }
@@ -106,7 +105,7 @@ pub struct KernelRule {
 }
 
 impl KernelRule {
-    fn folded_false(&self) -> bool {
+    pub(crate) fn folded_false(&self) -> bool {
         self.conditions.is_empty()
             || self
                 .conditions
@@ -114,7 +113,9 @@ impl KernelRule {
                 .any(|condition| !condition.not && condition.predicate.is_empty())
     }
 
-    fn runtime_conditions(&self) -> impl Iterator<Item = (usize, &KernelCondition)> + Clone {
+    pub(crate) fn runtime_conditions(
+        &self,
+    ) -> impl Iterator<Item = (usize, &KernelCondition)> + Clone {
         let live = self
             .conditions
             .iter()
@@ -177,7 +178,8 @@ pub struct RoutingFactMaps {
     pub mac: Vec<(LpmKey, DomainRouting)>,
 }
 
-const USER_SLOTS: usize = OutboundIndex::MustRules as usize - OutboundIndex::UserBase as usize;
+pub(super) const USER_SLOTS: usize =
+    OutboundIndex::MustRules as usize - OutboundIndex::UserBase as usize;
 
 #[derive(Clone, Copy, Default)]
 struct ColdUdpSlot {
@@ -192,22 +194,19 @@ struct ColdUdpSlot {
 }
 
 /// The compiled policy and the history of its bounded numeric UDP namespace share one writer.
-pub(super) struct ActiveRoutingPlan {
-    pub(super) plan: Arc<RoutingPushPlan>,
+pub(crate) struct ActiveRoutingPlan {
+    pub(crate) plan: Arc<RoutingPushPlan>,
     slots: Box<[ColdUdpSlot; USER_SLOTS]>,
     rebind_requires_commit: bool,
-    // A weak pointer retains allocation identity without holding old config content.
-    manager_config: std::sync::Weak<honk_config::Config>,
 }
 
-pub(super) type SharedRoutingPlan = Arc<parking_lot::RwLock<ActiveRoutingPlan>>;
+pub(crate) type SharedRoutingPlan = Arc<parking_lot::RwLock<ActiveRoutingPlan>>;
 
 impl ActiveRoutingPlan {
     pub(super) fn new(
         plan: Arc<RoutingPushPlan>,
         manager: &honk_outbound::group::GroupManager,
         generation: u64,
-        config: &Arc<honk_config::Config>,
     ) -> Self {
         let mut slots = Box::new([ColdUdpSlot::default(); USER_SLOTS]);
         for (slot, (_, name)) in slots.iter_mut().zip(&plan.group_slots) {
@@ -218,16 +217,7 @@ impl ActiveRoutingPlan {
             plan,
             slots,
             rebind_requires_commit: false,
-            manager_config: Arc::downgrade(config),
         }
-    }
-
-    pub(super) fn manager_matches(&self, config: &Arc<honk_config::Config>) -> bool {
-        std::ptr::eq(self.manager_config.as_ptr(), Arc::as_ptr(config))
-    }
-
-    pub(super) fn note_manager_config(&mut self, config: &Arc<honk_config::Config>) {
-        self.manager_config = Arc::downgrade(config);
     }
 
     pub(super) fn rebind_requires_commit(&self) -> bool {
@@ -247,7 +237,6 @@ impl ActiveRoutingPlan {
         &mut self,
         old: &honk_outbound::group::GroupManager,
         new: &honk_outbound::group::GroupManager,
-        config: &Arc<honk_config::Config>,
     ) {
         self.rebind_requires_commit = false;
         for (slot, (_, name)) in self.slots.iter_mut().zip(&self.plan.group_slots) {
@@ -265,7 +254,6 @@ impl ActiveRoutingPlan {
             slot.rebound = after != slot.composed;
             self.rebind_requires_commit |= slot.pending || slot.rebound;
         }
-        self.note_manager_config(config);
     }
 
     pub(super) fn composition(
@@ -291,7 +279,6 @@ impl ActiveRoutingPlan {
         published_plan: Option<&Arc<RoutingPushPlan>>,
         capable: &[bool; USER_SLOTS],
         generation: u64,
-        config: &Arc<honk_config::Config>,
     ) {
         if let Some(next) = published_plan {
             let count = self.plan.group_slots.len().max(next.group_slots.len());
@@ -316,7 +303,6 @@ impl ActiveRoutingPlan {
             self.plan = Arc::clone(next);
         }
         self.rebind_requires_commit = false;
-        self.note_manager_config(config);
     }
 }
 
@@ -326,8 +312,10 @@ pub struct RoutingPushPlan {
     pub(crate) rules: Vec<KernelRule>,
     pub(crate) facts: RoutingFactMaps,
     pub(crate) fallback: KernelAction,
+    pub(crate) dial_mode: DialMode,
     pub(crate) features: u32,
     pub(crate) fingerprint: [u8; 32],
+    pub(crate) policy_fingerprint: [u8; 32],
     pub has_domain_rules: bool,
     pub(crate) domain_predicate_count: usize,
     pub(crate) trace_enabled: bool,
@@ -349,7 +337,7 @@ impl RoutingPushPlan {
         (*slot == outbound).then_some(name.as_str())
     }
 
-    #[cfg(any(feature = "ebpf", test))]
+    #[cfg(any(feature = "legacy-tc", test))]
     pub(super) fn group_index(&self, name: &str) -> Option<u8> {
         // The compiler uses the last declaration when names repeat.
         self.group_slots
@@ -360,9 +348,11 @@ impl RoutingPushPlan {
 
     pub fn semantically_eq(&self, other: &Self) -> bool {
         self.fallback == other.fallback
+            && self.dial_mode == other.dial_mode
             && self.features == other.features
             && self.trace_enabled == other.trace_enabled
             && self.fingerprint == other.fingerprint
+            && self.policy_fingerprint == other.policy_fingerprint
             && self.has_domain_rules == other.has_domain_rules
             && self.group_slots == other.group_slots
             && self.domain_predicate_count == other.domain_predicate_count
@@ -599,8 +589,10 @@ impl RoutingPushPlan {
             rules,
             facts,
             fallback,
+            dial_mode,
             features,
             fingerprint: hash.finalize().into(),
+            policy_fingerprint: router.policy_fingerprint(),
             has_domain_rules: has_domain,
             domain_predicate_count,
             trace_enabled: false,
@@ -822,6 +814,11 @@ mod tests {
         ] {
             assert!(!compile(fallback).semantically_eq(&marked), "{fallback}");
         }
+        let keep = compile("direct");
+        let zero = compile("direct(mark: 0)");
+        assert_eq!(keep.fallback.mark, None);
+        assert_eq!(zero.fallback.mark, Some(0));
+        assert!(!keep.semantically_eq(&zero));
     }
 
     #[test]
@@ -878,7 +875,7 @@ mod fact_sharing_tests {
                 outbound: RoutingOutbound::Simple("direct".into()),
                 priority: 0,
                 must: false,
-                mark: 0,
+                mark: None,
             })
             .collect();
         let router = Router::new(&rules, "direct").unwrap();

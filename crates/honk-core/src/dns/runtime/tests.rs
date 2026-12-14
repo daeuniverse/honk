@@ -13,17 +13,16 @@ use super::{
     DnsRuntime, DnsRuntimeParts, DnsServiceProvider, MAX_RETIRED_RUNTIMES,
     RoutingProjectionSnapshot, RuntimeGeneration, RuntimeState, RuntimeTransport,
 };
-use crate::dns::cache::DnsCache;
-use crate::dns::forwarder::{DnsForwarder, DnsUpstreamPool};
-use crate::dns::routing::DnsRouter;
+use crate::dns::fixtures::WireFixture;
+
 use crate::routing::Router;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 struct UnusedPool;
 
 #[async_trait]
-impl DnsUpstreamPool for UnusedPool {
-    async fn query(&self, _upstream_name: &str, _raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for UnusedPool {
+    async fn answer(&self, _upstream_name: &str, _raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
         anyhow::bail!("test upstream is unused")
     }
 }
@@ -35,8 +34,8 @@ struct LazyBootstrapPool {
 }
 
 #[async_trait]
-impl DnsUpstreamPool for LazyBootstrapPool {
-    async fn query(&self, _upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for LazyBootstrapPool {
+    async fn answer(&self, _upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
         if let Some(entered) = &self.entered {
             entered.notify_one();
         }
@@ -91,14 +90,11 @@ fn runtime_with_outbound(
     outbound_runtime: Option<Arc<honk_outbound::runtime::OutboundRuntimeRegistry>>,
 ) -> (Arc<DnsRuntime>, Arc<ObservedTransport>) {
     let config = Config::default();
-    let dns_router =
-        Arc::new(DnsRouter::new_from_dns_config(&config.dns).expect("valid default DNS config"));
-    let cache = Arc::new(Mutex::new(DnsCache::new(32)));
-    let forwarder = Arc::new(DnsForwarder::new(
-        Arc::new(UnusedPool),
-        Arc::clone(&cache),
-        dns_router,
-    ));
+    let dns_router = Arc::new(honk_config::dns::DnsConfig::clone(&config.dns));
+    let forwarder = {
+        let dns = (*(dns_router)).clone();
+        crate::dns::fixtures::scripted(dns, Arc::new(UnusedPool))
+    };
     let transport = Arc::new(ObservedTransport::default());
     let router = Arc::new(
         Router::new(&config.routing.rules, &config.routing.default_outbound)
@@ -106,7 +102,7 @@ fn runtime_with_outbound(
     );
     let runtime = DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(generation),
-        forwarder,
+        resources: forwarder,
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(generation, router)),
         outbound_runtime,
         transport: transport.clone(),
@@ -117,24 +113,19 @@ fn runtime_with_outbound(
 fn runtime_with_bootstrap_pool(generation: u64, pool: Arc<LazyBootstrapPool>) -> Arc<DnsRuntime> {
     let mut config = Config::default();
     config.dns.routing.fallback = "generation".to_owned();
-    let dns_router =
-        Arc::new(DnsRouter::new_from_dns_config(&config.dns).expect("valid test DNS config"));
-    let cache = Arc::new(Mutex::new(DnsCache::new(32)));
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            Arc::clone(&pool) as Arc<dyn DnsUpstreamPool>,
-            Arc::clone(&cache),
-            dns_router,
-        )
-        .with_cache_enabled(false),
-    );
+    let dns_router = Arc::new(honk_config::dns::DnsConfig::clone(&config.dns));
+    let forwarder = {
+        let mut dns = (*(dns_router)).clone();
+        dns.cache.enabled = false;
+        crate::dns::fixtures::scripted(dns, Arc::clone(&pool) as Arc<dyn WireFixture>)
+    };
     let router = Arc::new(
         Router::new(&config.routing.rules, &config.routing.default_outbound)
             .expect("valid default router"),
     );
     DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(generation),
-        forwarder,
+        resources: forwarder,
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(generation, router)),
         outbound_runtime: None,
         transport: pool,
@@ -162,20 +153,21 @@ async fn lazy_bootstrap_resolution_stays_pinned_to_the_runtime_lease() {
         1, old_pool,
     )));
     let old_lease = provider.try_acquire().unwrap();
-    let query = crate::dns::forwarder::build_dns_query("example.com", 1);
+    let query = honk_dns::wire::build_dns_query("example.com", 1);
     let old_query = {
         let query = query.clone();
-        tokio::spawn(async move { old_lease.runtime().forwarder().resolve(&query).await })
+        tokio::spawn(async move {
+            crate::dns::fixtures::run(old_lease.runtime().resources(), &query)
+                .await
+                .map(|o| o.rendered)
+        })
     };
     entered.notified().await;
 
     // When
     provider.publish(runtime_with_bootstrap_pool(2, new_pool));
     let new_lease = provider.try_acquire().unwrap();
-    let new_response = new_lease
-        .runtime()
-        .forwarder()
-        .resolve(&query)
+    let new_response = crate::dns::fixtures::run(new_lease.runtime().resources(), &query)
         .await
         .unwrap();
     release.notify_one();
@@ -183,7 +175,10 @@ async fn lazy_bootstrap_resolution_stays_pinned_to_the_runtime_lease() {
 
     // Then
     assert_eq!(&old_response[old_response.len() - 4..], &[192, 0, 2, 10]);
-    assert_eq!(&new_response[new_response.len() - 4..], &[198, 51, 100, 20]);
+    assert_eq!(
+        &new_response.rendered[new_response.rendered.len() - 4..],
+        &[198, 51, 100, 20]
+    );
     drop(new_lease);
     provider.shutdown().await;
 }
@@ -372,8 +367,8 @@ struct BlockingTransport {
 }
 
 #[async_trait]
-impl DnsUpstreamPool for BlockingTransport {
-    async fn query(&self, _: &str, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for BlockingTransport {
+    async fn answer(&self, _: &str, _: &[u8]) -> anyhow::Result<Vec<u8>> {
         let _drop_signal = DropSignal(self);
         self.entered.notify_one();
         std::future::pending().await
@@ -391,18 +386,16 @@ impl RuntimeTransport for BlockingTransport {
 fn prefetch_runtime(transport: Arc<BlockingTransport>) -> Arc<DnsRuntime> {
     let mut config = Config::default();
     config.dns.routing.fallback = "default".to_owned();
-    let cache = Arc::new(Mutex::new(DnsCache::new(32)));
     let router = Arc::new(
         Router::new(&config.routing.rules, &config.routing.default_outbound).expect("valid router"),
     );
-    let forwarder = Arc::new(DnsForwarder::new(
-        Arc::clone(&transport) as Arc<dyn DnsUpstreamPool>,
-        Arc::clone(&cache),
-        Arc::new(DnsRouter::new_from_dns_config(&config.dns).expect("valid DNS router")),
-    ));
+    let forwarder = {
+        let dns = honk_config::dns::DnsConfig::clone(&config.dns);
+        crate::dns::fixtures::scripted(dns, Arc::clone(&transport) as Arc<dyn WireFixture>)
+    };
     DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(1),
-        forwarder,
+        resources: forwarder,
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(1, router)),
         outbound_runtime: None,
         transport: transport.clone(),
@@ -414,7 +407,7 @@ async fn retirement_joins_blocked_prefetch_before_transport_close() {
     let transport = Arc::new(BlockingTransport::default());
     let runtime = prefetch_runtime(Arc::clone(&transport));
     runtime
-        .forwarder()
+        .resources()
         .prefetch(&["blocked.example".to_owned()]);
     transport.entered.notified().await;
 
@@ -426,9 +419,9 @@ async fn retirement_joins_blocked_prefetch_before_transport_close() {
 
 #[tokio::test(start_paused = true)]
 async fn retirement_cancels_every_foreground_entry_path() {
-    use crate::dns::query::{DnsRequestMeta, IngressProfile};
     use crate::dns::runtime::DnsServiceProvider;
     use crate::dns::service::DnsService;
+    use honk_dns::query::{DnsRequestMeta, IngressProfile};
 
     enum Trigger {
         Deadline,
@@ -444,7 +437,7 @@ async fn retirement_cancels_every_foreground_entry_path() {
         for caller in 0..4 {
             let service = service.clone();
             queries.spawn(async move {
-                let query = crate::dns::forwarder::build_dns_query("blocked.example", 1);
+                let query = honk_dns::wire::build_dns_query("blocked.example", 1);
                 match caller {
                     0 => service
                         .resolve(&query, IngressProfile::Api)
@@ -453,11 +446,14 @@ async fn retirement_cancels_every_foreground_entry_path() {
                     1 => service
                         .resolve_client_outcome_with_runtime(
                             &service.provider().unwrap().try_acquire().unwrap(),
-                            &query,
+                            &crate::observe::DnsTelemetry::new(
+                                &query,
+                                IngressProfile::Udp {
+                                    advertised_size: 1232,
+                                },
+                                false,
+                            ),
                             DnsRequestMeta::EMPTY,
-                            IngressProfile::Udp {
-                                advertised_size: 1232,
-                            },
                             None,
                         )
                         .await

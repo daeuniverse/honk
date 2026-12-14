@@ -49,8 +49,8 @@ fn down_veth(name: &str, peer: &str) -> u32 {
 
 /// What startup returned plus everything a reconcile round needs.
 struct Started {
-    ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
-    config: Arc<RwLock<Arc<honk_config::Config>>>,
+    ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
+    config: crate::control::PublishedGenerationHandle,
     degradations: Arc<Degradations>,
     handoff: Option<InterfaceHandoff>,
     pin_root: PathBuf,
@@ -91,7 +91,7 @@ fn start_with_read(
     config.global.wan_interface = names(wan);
     Started {
         ebpf: Arc::new(RwLock::new(Box::new(backend))),
-        config: Arc::new(RwLock::new(Arc::new(config))),
+        config: crate::control::PublishedGenerationHandle::for_config(config),
         degradations,
         handoff: Some(handoff),
         pin_root,
@@ -122,7 +122,10 @@ impl Started {
     /// Release everything this test attached to the shared kernel.
     fn finish(self, rt: &tokio::runtime::Runtime) {
         rt.block_on(async {
-            let mut backend = self.ebpf.write().await;
+            let mut backend =
+                tokio::sync::RwLockWriteGuard::map(self.ebpf.write().await, |backend| {
+                    backend.tc_mut().unwrap()
+                });
             backend.detach_hooks().expect("detach hooks");
             backend.cleanup().await.expect("cleanup");
         });

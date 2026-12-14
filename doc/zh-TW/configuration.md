@@ -7,6 +7,7 @@ honk 使用 dae 設定語法的方言，與 dae 的已知差異見[方言參考]
 | 設定區段 | 用途 | 參考 |
 | --- | --- | --- |
 | `global` | 選擇介面、撥號行為、健康檢查與執行階段路徑。 | [Global 參考](./reference/global.md) |
+| `datapath` | 選擇 TC、XDP 或 TUN 後端及其擷取介面。 | [擷取後端選擇](./reference/global.md#擷取後端選擇) |
 | `node` | 用分享連結宣告靜態代理節點。 | [節點參考](./reference/nodes.md) |
 | `group` | 在節點與巢狀代理群組之間選擇。 | [代理群組參考](./reference/groups.md) |
 | `routing` | 套用有序流量規則與預設出站。 | [路由參考](./reference/routing.md) |
@@ -52,6 +53,25 @@ include {
 所有相對 include 都相對於傳給 `--config` 的入口設定所在目錄解析，巢狀 include 檔案裡的也一樣。載入器會正規化入口目錄和每個相符項的路徑；指向該目錄之外的絕對路徑或符號連結會被拒絕。同一個正規化路徑的檔案，不管是直接重複載入還是循環載入，都會被拒絕。
 
 入口檔案自身的設定區段一律最先合併，不受 `include` 區塊位置影響；之後依序合併每個被包含檔案及其子代。後出現的純量 key 會蓋掉先前的值。節點、訂閱、群組、DNS 上游、固定 TTL 和路由規則這類集合條目，依合併順序追加。
+
+`datapath` 只選一個後端：`tc {}`、`xdp { ... }` 或 `tun { ... }`。省略或寫 `datapath {}` 皆使用 TC。納入的檔案可以補充同一後端；介面清單依宣告順序追加，重名、重複純量或混用後端都會被拒絕。XDP 和 TUN 會自動關閉未設定的 NFQUEUE，明確啟用則拒絕。裸 IP LAN 可用 `?` 等待尚不存在的介面；乙太網路介面不能加 `?`。
+
+```dae
+datapath {
+    xdp {
+        lan: bond0, wg0?
+        xsk: auto
+    }
+}
+routing {
+    dip(10.10.10.1) && dport(53) -> direct(must)
+    fallback: direct
+}
+```
+
+只有需要將該位址的 53 埠交給本機監聽器時，才加入上例的 `direct(must)` 規則，並放在網域規則之前。介面與路由條件見 [XDP 准入限制](./reference/global.md#xdp-准入限制)。
+
+實體 LAN、[輔助裸 IP LAN](./reference/global.md#輔助-l3-lan) 與 [Host 出口](./reference/global.md#xdp-host-endpoint) 保有各自的封包歸屬，但共用同一控制面的 DNS 路由事實。合格的 TCP SYN 或完整 UDP 資料報可走核心路由；需要重組的 UDP 首片不能建立或更新原生流。要停用 [DNS 投影](./reference/global.md#xdp-endpoint-dns-投影)，請設 `datapath.xdp.dns_projection: false` 並重新啟動。
 
 ## 執行階段資料目錄
 
@@ -295,6 +315,8 @@ Selector 的 TCP 和 UDP 都跟隨已選成員，不會因健康狀態切換到�
 
 ## DNS 設定
 
+可保留舊請求/回應規則、為其加入具名解析器，或改用扁平用戶端路由與獨立節點政策。見[解析器管線](./reference/dns.md#解析器管線)。
+
 上游可以只寫 `host:port`，預設走 UDP，也可以用 `udp://`、`tcp://`、`tcp+udp://`/`udp+tcp://`、`tls://`、`https://`、`quic://`，以及 `h3://` 或其別名 `http3://`。加上 `-> node-or-group` 可以強制撥號路徑；只要所選葉節點具備對應 capability，上面這些 transport 都能走代理出站。DoQ 和 DoH3 要求葉節點提供支援 UDP 的 `PacketTransport`；缺少代理 registry 或 packet capability 時會 fail-closed。請求路由選擇 `reject`、`asis` 或某個具名上游；回應路由選擇 `accept`、`reject`，或用於有界重新查詢的具名上游：
 
 ```dae
@@ -347,7 +369,9 @@ dns {
 
 預設情況下，Selector 選擇和延遲樣本會儲存在 `<data_dir>/state/honk.db`。設定 `experimental.cache_file.enabled: true` 後，如果原生 API 沒啟用，還會儲存 Clash 模式和 GLOBAL 選擇；原生 API 啟用時這兩項只是臨時狀態，不會持久化。再設定 `store_dns: true`，符合條件的 DNS 回應也會持久化；設成 `false` 則這些狀態都不儲存。`path`、`cache_id` 和 `store_fakeip` 已不起作用；首次啟動時 honk 會匯入並刪除舊的 `cache.db`，見[升級說明](./reference/experimental.md#從-cachedb-升級)。
 
-`global.nfqueue_enable` 預設是 `true`，設成 `false` 會關閉有歧義的 LAN 轉送 UDP 的 NFQUEUE 暫存。修改這項設定要重新啟動。用 mock eBPF、建置裡沒有 `ebpf` feature，或固定佇列的前置檢查失敗時，honk 會記一條 warning，只在目前的行程關閉 NFQUEUE，不會改寫設定檔。真實執行個體取得鎖後，啟動會繫結佇列 `320`，並在發布 `inet honk_nfqueue` / `udp_decision` 之前回收殘留的自有 nftables table；honk 執行期間，防火牆管理器不能改這些保留物件。
+TC 後端的 `global.nfqueue_enable` 預設是 `true`，設成 `false` 會關閉有歧義的 LAN 轉送 UDP 的 NFQUEUE 暫存。修改這項設定要重新啟動。用 mock eBPF、建置裡沒有 `ebpf` feature，或固定佇列的前置檢查失敗時，honk 會記一條 warning，只在目前的行程關閉 NFQUEUE，不會改寫設定檔。真實執行個體取得鎖後，啟動會繫結佇列 `320`，並在發布 `inet honk_nfqueue` / `udp_decision` 之前回收殘留的自有 nftables table；honk 執行期間，防火牆管理器不能改這些保留物件。
+
+XDP/TUN 省略 `global.nfqueue_enable` 時會自動關閉 NFQUEUE，並產生一則 `datapath-nfqueue-auto-disabled` Info；明確設為 `false` 不會產生這則提示。全域鍵或已棄用的實驗鍵任一明確設為 `true`，即使另一處為 `false`，也會被拒絕。
 
 詳見 [Global 參考](./reference/global.md)、[Experimental 參考](./reference/experimental.md)與 [UDP NFQUEUE 設計](./design/nfqueue.md)。
 

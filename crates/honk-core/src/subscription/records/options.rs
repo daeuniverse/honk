@@ -1,7 +1,7 @@
+use honk_config::options::OptionReader;
 use honk_config::options::vocab::{
-    coalesce_equal, optional_flow, optional_text, packet_network, stream_transport, vmess_cipher,
+    optional_flow, optional_text, packet_network, stream_transport, vmess_cipher,
 };
-use serde_yaml::Value;
 
 use super::{Dialect, RecordResult, parse_bool};
 
@@ -66,10 +66,7 @@ impl RecordOptions {
         conflict: &'static str,
         parse: impl FnMut(&'a str) -> RecordResult<Option<T>>,
     ) -> RecordResult<Option<T>> {
-        coalesce_equal(
-            keys.iter().flat_map(|key| self.claims(key)).map(parse),
-            conflict,
-        )
+        OptionReader(keys.iter().flat_map(|key| self.claims(key))).read(parse, conflict)
     }
 }
 
@@ -205,10 +202,7 @@ pub(super) fn take_duration_alias(options: &mut RecordOptions) -> RecordResult<O
     let value = options.coalesce(
         &["mhop", "hop-interval", "hop_interval"],
         "record duration aliases conflict",
-        |value| {
-            super::super::clash::parse_feed_duration_secs(&Value::String(value.to_owned()))
-                .map(Some)
-        },
+        |value| super::super::clash::fields::duration_text(value).map(Some),
     )?;
     options.clear_aliases(&["mhop", "hop-interval", "hop_interval"]);
     Ok(value)

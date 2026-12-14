@@ -1,12 +1,13 @@
 use super::validation::unchanged;
 use super::*;
-use crate::configuration::{DependencyReader, DependencySnapshot, digest};
+use crate::configuration::{DependencySnapshot, digest};
 use crate::download_route::Outbounds;
+use crate::management::sources::DependencyReader;
 use crate::native_api::config_write::{SourceFile, StagedFile};
 use crate::native_api::geodata::{self, GeoUpdatePlan};
 use crate::native_api::operations::OperationResult;
 use crate::native_api::store::Pin;
-use crate::routing::{GeoAssetSnapshot, GeoRequirements, GeoSourceSet};
+use crate::routing::{GeoRequirements, GeoSourceSet, geo::GeoAssetSnapshot};
 
 #[derive(Clone, Copy, serde::Serialize)]
 struct AssetWrite {
@@ -134,7 +135,7 @@ impl Worker {
         activated: &mut bool,
     ) -> Result<geodata::GeoData, Value> {
         let writes = unwritten(&plan.assets);
-        let active = self.active.read().await.clone();
+        let active = self.active.load().config.clone();
         let accepted = self
             .service
             .sources
@@ -144,7 +145,7 @@ impl Worker {
             .ok_or_else(|| failure("source_authority_lost", &writes))?;
         if accepted.revision != plan.revision
             || !self.service.writable()
-            || geodata::capture_assets(&plan.traffic_router, &self.active, &plan.dns)
+            || geodata::capture_assets(&self.active, &plan.dns)
                 .await
                 .map_err(|_| failure("loaded_assets_unavailable", &writes))?
                 .0
@@ -158,11 +159,8 @@ impl Worker {
             bootstrap: &active.global.bootstrap_resolver,
             route: &plan.route,
             outbounds: Outbounds {
-                router: &plan.traffic_router,
-                config: &self.active,
-                group_manager: &plan.group_manager,
+                published: &self.active,
                 proxy_registry: &plan.proxy_registry,
-                runtime_registry: &plan.runtime_registry,
             },
         };
         let mut stopping = self.stopping.clone();
@@ -230,10 +228,9 @@ impl Worker {
             if let Some(sources) = &plan.sources {
                 sources.record(Ok((fetched, false)));
             }
-            let (assets, published) =
-                geodata::capture_assets(&plan.traffic_router, &self.active, &plan.dns)
-                    .await
-                    .map_err(|_| failure("loaded_assets_unavailable", &writes))?;
+            let (assets, published) = geodata::capture_assets(&self.active, &plan.dns)
+                .await
+                .map_err(|_| failure("loaded_assets_unavailable", &writes))?;
             return Ok(self.project(plan, assets, &published));
         };
         *activated = true;
@@ -253,17 +250,16 @@ impl Worker {
                 );
                 details
             })?;
-        let (assets, published) =
-            geodata::capture_assets(&plan.traffic_router, &self.active, &plan.dns)
-                .await
-                .map_err(|_| {
-                    let mut details = failure(
-                        "published_assets_unavailable",
-                        prepared.iter().map(|asset| &asset.receipt),
-                    );
-                    details["committed"] = json!(true);
-                    details
-                })?;
+        let (assets, published) = geodata::capture_assets(&self.active, &plan.dns)
+            .await
+            .map_err(|_| {
+                let mut details = failure(
+                    "published_assets_unavailable",
+                    prepared.iter().map(|asset| &asset.receipt),
+                );
+                details["committed"] = json!(true);
+                details
+            })?;
         // A kept file may still be published under the path its unchanged router recorded.
         if assets.len() != prepared.len()
             || assets.iter().zip(&prepared).any(|(actual, prepared)| {
@@ -303,6 +299,7 @@ impl Worker {
             plan.sources.as_deref(),
             published,
             &self.service,
+            false,
             |name| geodata::group_id(&plan.catalog, name),
         )
     }
@@ -359,9 +356,10 @@ fn prepare_and_replace(
         return Err(failure("source_conflict", &writes));
     }
     let requirements = GeoRequirements::for_traffic(&loaded.config.routing.rules).union(
-        &crate::dns::routing::DnsRouter::geo_requirements(&loaded.config.dns),
+        &crate::routing::GeoRequirements::for_dns(&loaded.config.dns),
     );
     let mut captured = offline::capture_for_coordinator(
+        service.profile,
         loaded,
         store.dependency_root(),
         active,
@@ -517,7 +515,7 @@ fn prepare_and_replace(
     .map_err(|_| failure("asset_validation_failed", &writes))?;
     let validated = captured
         .with_geo(geo)
-        .and_then(offline::CapturedConfig::validate)
+        .and_then(|captured| captured.validate_for(service.profile))
         .map_err(|_| failure("candidate_validation_failed", &writes))?;
     if diagnostics
         .iter()

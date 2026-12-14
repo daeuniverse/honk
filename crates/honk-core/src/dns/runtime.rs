@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
-use super::forwarder::DnsForwarder;
+mod background;
+mod generation;
+pub use generation::DnsResources;
+pub(crate) use generation::Prefixes;
 
 pub(crate) const RETIREMENT_DEADLINE: Duration = Duration::from_secs(30);
 pub(crate) const MAX_RETIRED_RUNTIMES: usize = 4;
@@ -42,7 +45,6 @@ mod resources {
         fn reap_idle_resources(&self) -> usize {
             0
         }
-        fn invalidate_upstream_addrs(&self) {}
     }
 
     #[async_trait]
@@ -57,10 +59,6 @@ mod resources {
 
         fn reap_idle_resources(&self) -> usize {
             UpstreamPool::reap_idle_resources(self)
-        }
-
-        fn invalidate_upstream_addrs(&self) {
-            UpstreamPool::invalidate_upstream_addrs(self);
         }
     }
 }
@@ -107,7 +105,7 @@ pub(crate) use super::projection::RoutingProjectionSnapshot;
 
 pub(crate) struct DnsRuntimeParts {
     pub(crate) generation: RuntimeGeneration,
-    pub(crate) forwarder: Arc<DnsForwarder>,
+    pub(crate) resources: Arc<DnsResources>,
     pub(crate) routing_projection: Arc<RoutingProjectionSnapshot>,
     /// Defers reusable-state retirement of the traffic registry until this
     /// generation drains. DNS transports own a separate registry so admitted
@@ -118,6 +116,7 @@ pub(crate) struct DnsRuntimeParts {
 
 pub(crate) struct DnsRuntime {
     parts: DnsRuntimeParts,
+    pub(crate) bootstrap: Option<honk_outbound::bootstrap::BootstrapResolver>,
     query_limit: Arc<Semaphore>,
     state: AtomicU8,
     leases: AtomicUsize,
@@ -126,19 +125,25 @@ pub(crate) struct DnsRuntime {
     cancellation: Notify,
     closed: Notify,
     cleanup_failed: AtomicBool,
-    #[cfg(feature = "native-api")]
     lifecycle_enabled: AtomicBool,
-    #[cfg(feature = "native-api")]
     network_tasks: std::sync::LazyLock<Arc<honk_outbound::runtime::TaskOwner>>,
-    #[cfg(feature = "native-api")]
     flow_catalog: std::sync::OnceLock<Arc<crate::observe::catalog::CatalogIdentity>>,
 }
 
 impl DnsRuntime {
+    #[cfg(any(test, feature = "dns-bench"))]
     pub(crate) fn new(parts: DnsRuntimeParts) -> Arc<Self> {
+        Self::with_bootstrap(parts, honk_outbound::bootstrap::global())
+    }
+
+    pub(crate) fn with_bootstrap(
+        parts: DnsRuntimeParts,
+        bootstrap: Option<honk_outbound::bootstrap::BootstrapResolver>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             query_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_QUERIES)),
             parts,
+            bootstrap,
             state: AtomicU8::new(RuntimeState::Active as u8),
             leases: AtomicUsize::new(0),
             lease_released: Notify::new(),
@@ -146,22 +151,22 @@ impl DnsRuntime {
             cancellation: Notify::new(),
             closed: Notify::new(),
             cleanup_failed: AtomicBool::new(false),
-            #[cfg(feature = "native-api")]
             lifecycle_enabled: AtomicBool::new(false),
-            #[cfg(feature = "native-api")]
             network_tasks: std::sync::LazyLock::new(|| {
                 Arc::new(honk_outbound::runtime::TaskOwner::production())
             }),
-            #[cfg(feature = "native-api")]
             flow_catalog: std::sync::OnceLock::new(),
         })
+    }
+
+    pub(crate) fn set_lifecycle_enabled(&self, enabled: bool) {
+        self.lifecycle_enabled.store(enabled, Ordering::Release);
     }
 
     pub(crate) const fn generation(&self) -> RuntimeGeneration {
         self.parts.generation
     }
 
-    #[cfg(feature = "native-api")]
     pub(crate) fn bind_flow_catalog(
         &self,
         identity: Arc<crate::observe::catalog::CatalogIdentity>,
@@ -170,6 +175,10 @@ impl DnsRuntime {
             self.flow_catalog.set(identity).is_ok(),
             "DNS catalog must be bound before publication exactly once"
         );
+    }
+
+    pub(crate) fn flow_catalog(&self) -> Option<Arc<crate::observe::catalog::CatalogIdentity>> {
+        self.flow_catalog.get().cloned()
     }
 
     pub(crate) fn state(&self) -> RuntimeState {
@@ -184,8 +193,8 @@ impl DnsRuntime {
         Arc::clone(&self.query_limit).try_acquire_owned()
     }
 
-    pub(crate) fn forwarder(&self) -> &Arc<DnsForwarder> {
-        &self.parts.forwarder
+    pub(crate) fn resources(&self) -> &Arc<DnsResources> {
+        &self.parts.resources
     }
 
     pub(crate) fn routing_projection(&self) -> &Arc<RoutingProjectionSnapshot> {
@@ -196,12 +205,9 @@ impl DnsRuntime {
         self.parts.transport.reap_idle_resources()
     }
 
-    pub(crate) fn invalidate_upstream_addrs(&self) {
-        self.parts.transport.invalidate_upstream_addrs();
-    }
-
-    pub(crate) fn cache(&self) -> Arc<tokio::sync::Mutex<super::cache::DnsCache>> {
-        self.parts.forwarder.cache()
+    #[cfg(test)]
+    pub(crate) fn cache(&self) -> Arc<honk_dns::cache::DnsCacheService> {
+        Arc::clone(&self.parts.resources.cache)
     }
 
     fn acquire(runtime: &Arc<Self>) -> RuntimeLease {
@@ -222,8 +228,8 @@ impl DnsRuntime {
 
     fn request_cancellation(&self) {
         self.cancellation_requested.store(true, Ordering::Release);
-        self.parts.forwarder.request_background_shutdown();
-        #[cfg(feature = "native-api")]
+        self.parts.resources.background.request_shutdown();
+        self.parts.resources.prefetch_tasks.request_shutdown();
         if let Some(owner) = std::sync::LazyLock::get(&self.network_tasks) {
             owner.abort();
         }
@@ -237,7 +243,6 @@ impl DnsRuntime {
         }
     }
 
-    #[cfg(feature = "native-api")]
     fn network_tasks(&self) -> &Arc<honk_outbound::runtime::TaskOwner> {
         let owner = std::sync::LazyLock::force(&self.network_tasks);
         // Cancellation can race the first lookup scope's lazy initialization.
@@ -280,11 +285,11 @@ impl DnsRuntime {
             return;
         }
         self.request_cancellation();
-        if !self.parts.forwarder.shutdown_background_tasks().await {
+        let refreshed = self.parts.resources.background.shutdown().await;
+        if !self.parts.resources.prefetch_tasks.shutdown().await || !refreshed {
             self.cleanup_failed.store(true, Ordering::Release);
         }
         self.parts.transport.close().await;
-        #[cfg(feature = "native-api")]
         if let Some(owner) = std::sync::LazyLock::get(&self.network_tasks) {
             owner.close().await;
         }
@@ -317,7 +322,6 @@ impl DnsRuntime {
     }
 
     fn cleanup_result(&self) -> Result<(), DnsPauseError> {
-        #[cfg(feature = "native-api")]
         if std::sync::LazyLock::get(&self.network_tasks).is_some_and(|owner| owner.has_failed()) {
             return Err(DnsPauseError::TaskFailed);
         }
@@ -377,28 +381,6 @@ impl RuntimeLease {
         if self.runtime.cancellation_requested.load(Ordering::Acquire) {
             return Err(self.cancelled().await);
         }
-        #[cfg(feature = "native-api")]
-        let observer = honk_outbound::runtime::flow_observation::current().map(|observer| {
-            let mut context = observer.context();
-            context.generation = self.runtime.generation().get();
-            observer.with_context(context)
-        });
-        #[cfg(feature = "native-api")]
-        let operation = async {
-            match observer {
-                Some(observer) => {
-                    crate::observe::flows::dns::scope_catalog(
-                        self.runtime.flow_catalog.get().cloned(),
-                        observer.scope(operation),
-                    )
-                    .await
-                }
-                None => operation.await,
-            }
-        };
-        #[cfg(feature = "native-api")]
-        let operation = std::pin::pin!(operation);
-        #[cfg(feature = "native-api")]
         let operation = async {
             if self.runtime.lifecycle_enabled.load(Ordering::Acquire) {
                 self.runtime

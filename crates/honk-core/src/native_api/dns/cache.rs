@@ -8,7 +8,30 @@ use super::{
     ApiError, ListenerSecrets, MAX_RESPONSE_BYTES, NativeState, RequestId, canonical_name,
     full_detail, invalid_query, json_response, parameters, records, timestamp, unavailable,
 };
-use crate::dns::cache::{CacheUsage, ExactCacheEntry};
+use honk_dns::cache::CacheKey;
+
+struct ExactCacheEntry {
+    id: String,
+    key: CacheKey,
+    resolver: std::sync::Arc<str>,
+    winning_view: honk_dns::outcome::WinningView,
+    response: Option<bytes::Bytes>,
+    expires_at: Instant,
+    stale_until: Option<Instant>,
+    negative: Option<u16>,
+    cost: usize,
+}
+
+#[derive(Default)]
+struct CacheUsage {
+    entries: usize,
+    entry_capacity: usize,
+}
+
+struct CacheInspection {
+    entries: Vec<ExactCacheEntry>,
+    usage: CacheUsage,
+}
 
 const SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 const SNAPSHOT_TTL: Duration = Duration::from_secs(30);
@@ -85,7 +108,7 @@ pub(super) async fn serve(
         let snapshot = snapshots
             .iter()
             .find(|snapshot| {
-                snapshot.id == snapshot_id && snapshot.instance == api.recorder.instance()
+                snapshot.id == snapshot_id && snapshot.instance == api.recorder.instance
             })
             .ok_or_else(expired)?;
         if position == 0 || position >= snapshot.entries.len() {
@@ -106,7 +129,7 @@ pub(super) async fn serve(
         .map(|snapshot| snapshot.bytes)
         .sum::<usize>();
     let overhead = std::mem::size_of::<Snapshot>()
-        + api.recorder.instance().len()
+        + api.recorder.instance.len()
         + 256
         + filters.name.as_ref().map_or(0, String::capacity)
         + filters.domain.as_ref().map_or(0, String::capacity)
@@ -122,7 +145,9 @@ pub(super) async fn serve(
             if !filters.expired && expires_at <= created {
                 return false;
             }
-            let Ok(question) = records::question(key.wire_identity(), key.ingress()) else {
+            let Ok(question) =
+                records::question(key.identity.canonical_wire(), key.identity.ingress())
+            else {
                 return false;
             };
             let name = question.name.to_ascii_lowercase();
@@ -144,7 +169,7 @@ pub(super) async fn serve(
         + (entries.capacity() - entries.len()) * std::mem::size_of::<ExactCacheEntry>();
     let snapshot = Snapshot {
         id: Uuid::new_v4().to_string(),
-        instance: api.recorder.instance().to_owned(),
+        instance: api.recorder.instance.clone(),
         created,
         observed_at: timestamp(wall),
         filters,
@@ -187,12 +212,16 @@ fn page(
     let mut budget = MAX_RESPONSE_BYTES.saturating_sub(1024);
     let mut rows = Vec::with_capacity(end - offset);
     for (position, entry) in snapshot.entries[offset..end].iter().enumerate() {
-        let question = records::question(entry.key.wire_identity(), entry.key.ingress())
-            .map_err(|_| unavailable(id))?;
+        let question = records::question(
+            entry.key.identity.canonical_wire(),
+            entry.key.identity.ingress(),
+        )
+        .map_err(|_| unavailable(id))?;
         let metadata_cost = entry
             .id
             .len()
             .saturating_add(question.name.len())
+            .saturating_add(entry.resolver.len())
             .saturating_add(512);
         let first = rows.is_empty();
         match budget.checked_sub(metadata_cost) {
@@ -223,15 +252,19 @@ fn page(
             return Err(unavailable(id));
         };
         let mut row = json!({"entry_id":entry.id,"domain":question.name,"type":question.rtype,"class":question.class,"status":status,
+            "resolver":entry.resolver.as_ref(),"winning_view":{"prefer":entry.winning_view.prefer,"project":entry.winning_view.project},
             "expires_at":at(snapshot,entry.expires_at),"stale_until":entry.stale_until.map(|value| at(snapshot,value))});
         if snapshot.filters.full {
             let answers = if let Some(response) =
                 entry.response.as_ref().filter(|_| entry.negative.is_none())
             {
                 let Some(answers) = records::page_row(
-                    entry.key.wire_identity(),
+                    &honk_dns::response::presentation::context(
+                        entry.key.identity.canonical_wire(),
+                        entry.key.identity.ingress(),
+                    )
+                    .map_err(|_| unavailable(id))?,
                     response,
-                    entry.key.ingress(),
                     &mut budget,
                     first,
                 )
@@ -266,4 +299,68 @@ fn page(
         id,
     )?;
     Ok((response, more))
+}
+
+impl crate::dns::DnsService {
+    async fn inspect_cache(
+        &self,
+        max_bytes: usize,
+        now: Instant,
+        mut select: impl FnMut(&CacheKey, Instant) -> bool,
+    ) -> Result<CacheInspection, ()> {
+        let resources = self.resources();
+        let cache = &resources.cache;
+        let mut usage = CacheUsage {
+            entries: 0,
+            entry_capacity: cache.capacity(),
+        };
+        let mut entries = Vec::new();
+        let mut used = 0usize;
+        cache.visit_slots(|key, slot| -> Result<(), ()> {
+            usage.entries += 1;
+            let negative = slot
+                .negative
+                .as_ref()
+                .map(|e| &e.answer)
+                .filter(|n| now < n.fresh.expires_at.into_std() || slot.positive.is_none());
+            let a = negative
+                .or_else(|| slot.positive.as_ref().map(|p| &p.answer))
+                .expect("non-empty DNS slot");
+            let expires_at = a.fresh.expires_at.into_std();
+            if !select(key, expires_at) {
+                return Ok(());
+            }
+            let cost = size_of::<ExactCacheEntry>()
+                + 192
+                + a.resolver.len()
+                + key.identity.canonical_wire().len()
+                + a.template.bytes().len();
+            used = used
+                .checked_add(cost)
+                .filter(|n| *n <= max_bytes)
+                .ok_or(())?;
+            let rcode = negative.map(|a| {
+                honk_dns::response::response_rcode(a.template.bytes())
+                    .expect("validated cache answer")
+            });
+            let response = negative.is_none().then(|| a.template.wire());
+            let stale_until = negative.is_none().then(|| {
+                expires_at + Duration::from_secs(resources.pipeline.stale_retention().into())
+            });
+            entries.push(ExactCacheEntry {
+                id: cache.entry_id(slot.revision),
+                key: key.clone(),
+                resolver: a.resolver.clone(),
+                winning_view: a.winning_view,
+                response,
+                expires_at,
+                stale_until,
+                negative: rcode,
+                cost,
+            });
+            Ok(())
+        })?;
+        entries.shrink_to_fit();
+        Ok(CacheInspection { entries, usage })
+    }
 }

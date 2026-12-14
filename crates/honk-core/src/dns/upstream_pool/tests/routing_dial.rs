@@ -1,12 +1,12 @@
+use honk_outbound::alive::HealthSignal::ForceDown;
 use std::sync::Arc;
 
 use honk_config::group::GroupPolicy;
 use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
 use honk_outbound::group::GroupManager;
-use tokio::sync::RwLock;
 
 use super::*;
-use crate::dns::forwarder::DnsUpstreamPool;
+use crate::dns::fixtures::TestExchange;
 use crate::routing::Router;
 
 fn route(ip: &str, outbound: &str) -> RoutingRule {
@@ -19,7 +19,7 @@ fn route(ip: &str, outbound: &str) -> RoutingRule {
         outbound: RoutingOutbound::Simple(outbound.into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }
 }
 
@@ -62,7 +62,6 @@ async fn dns_proxy_query_survives_traffic_registry_retirement() {
     };
     let pool = UpstreamPool::new_with_proxy(
         &[upstream],
-        make_router(),
         Some(Arc::new(
             crate::proxy::ProxyRegistry::default_resolver().unwrap(),
         )),
@@ -92,28 +91,19 @@ async fn resolve_dial_leaf_forced_arrow_bypasses_traffic_router() {
     let routed = test_node("routed-node");
     let forced_group = test_group("force_g", GroupPolicy::Selector, vec![forced.id]);
     let routed_group = test_group("route_g", GroupPolicy::Selector, vec![routed.id]);
-    let group_manager = GroupManager::new(
+    let group_manager = Arc::new(GroupManager::new(
         &[forced_group, routed_group],
         &[forced.clone(), routed.clone()],
-    )
-    .into_shared();
-    let traffic = Arc::new(RwLock::new(
-        Router::new(&[route("8.8.8.8/32", "route_g")], "direct").unwrap(),
     ));
+    let traffic = Arc::new(Router::new(&[route("8.8.8.8/32", "route_g")], "direct").unwrap());
     let upstream = DnsUpstream {
         outbound: Some("force_g".into()),
         ..make_upstream("google", "8.8.8.8:53", DnsProtocol::Udp)
     };
-    let pool = UpstreamPool::new_with_proxy(
-        &[upstream],
-        make_router(),
-        None,
-        vec![forced, routed],
-        vec![],
-    )
-    .unwrap()
-    .with_group_manager(group_manager)
-    .with_traffic_router(traffic);
+    let pool = UpstreamPool::new_with_proxy(&[upstream], None, vec![forced, routed], vec![])
+        .unwrap()
+        .with_group_manager_snapshot(group_manager)
+        .with_traffic_router_snapshot(traffic);
 
     let entry = pool.entries.get("google").unwrap();
     let leaf = pool.resolve_dial_leaf(entry).await.unwrap().unwrap();
@@ -124,15 +114,13 @@ async fn resolve_dial_leaf_forced_arrow_bypasses_traffic_router() {
 async fn resolve_dial_leaf_implicit_uses_traffic_router() {
     let node = test_node("proxy-leaf");
     let group = test_group("proxy", GroupPolicy::Selector, vec![node.id]);
-    let group_manager = GroupManager::new(&[group], std::slice::from_ref(&node)).into_shared();
-    let traffic = Arc::new(RwLock::new(
-        Router::new(&[route("8.8.8.8/32", "proxy")], "direct").unwrap(),
-    ));
+    let group_manager = Arc::new(GroupManager::new(&[group], std::slice::from_ref(&node)));
+    let traffic = Arc::new(Router::new(&[route("8.8.8.8/32", "proxy")], "direct").unwrap());
     let upstream = make_upstream("google", "8.8.8.8:53", DnsProtocol::Udp);
-    let pool = UpstreamPool::new_with_proxy(&[upstream], make_router(), None, vec![node], vec![])
+    let pool = UpstreamPool::new_with_proxy(&[upstream], None, vec![node], vec![])
         .unwrap()
-        .with_group_manager(group_manager)
-        .with_traffic_router(traffic);
+        .with_group_manager_snapshot(group_manager)
+        .with_traffic_router_snapshot(traffic);
 
     let entry = pool.entries.get("google").unwrap();
     let leaf = pool.resolve_dial_leaf(entry).await.unwrap().unwrap();
@@ -144,14 +132,17 @@ async fn implicit_quic_routes_use_data_udp_health() {
     let node = test_node("proxy-leaf");
     let group = test_group("proxy", GroupPolicy::Score, vec![node.id]);
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
-    alive.report_unavailable_forced(
+    alive.apply_signal(ForceDown(
         node.id,
         honk_outbound::alive::ProbeDomain::DnsUdp,
         honk_outbound::alive::IpVersion::V4,
-    );
-    let manager = GroupManager::with_alive_set(&[group], std::slice::from_ref(&node), Some(alive))
-        .into_shared();
-    let traffic = Arc::new(RwLock::new(
+    ));
+    let manager = Arc::new(GroupManager::with_alive_set(
+        &[group],
+        std::slice::from_ref(&node),
+        Some(alive),
+    ));
+    let traffic = Arc::new(
         Router::new(
             &[RoutingRule {
                 name: "udp-dns".into(),
@@ -162,21 +153,20 @@ async fn implicit_quic_routes_use_data_udp_health() {
                 outbound: RoutingOutbound::Simple("proxy".into()),
                 priority: 0,
                 must: false,
-                mark: 0,
+                mark: None,
             }],
             "direct",
         )
         .unwrap(),
-    ));
+    );
     let upstreams = [
         make_upstream("quic", "192.0.2.53:853", DnsProtocol::Quic),
         make_upstream("h3", "192.0.2.53:443", DnsProtocol::H3),
     ];
-    let pool =
-        UpstreamPool::new_with_proxy(&upstreams, make_router(), None, vec![node.clone()], vec![])
-            .unwrap()
-            .with_group_manager(manager)
-            .with_traffic_router(traffic);
+    let pool = UpstreamPool::new_with_proxy(&upstreams, None, vec![node.clone()], vec![])
+        .unwrap()
+        .with_group_manager_snapshot(manager)
+        .with_traffic_router_snapshot(traffic);
 
     for name in ["quic", "h3"] {
         let route = pool.resolve_dial_route(&pool.entries[name]).await.unwrap();
@@ -201,14 +191,17 @@ async fn implicit_udp_route_follows_tcp_carrier_health() {
     let node = test_node("proxy-leaf");
     let group = test_group("proxy", GroupPolicy::Score, vec![node.id]);
     let alive = Arc::new(honk_outbound::alive::AliveDialerSet::new());
-    alive.report_unavailable_forced(
+    alive.apply_signal(ForceDown(
         node.id,
         honk_outbound::alive::ProbeDomain::DnsUdp,
         honk_outbound::alive::IpVersion::V4,
-    );
-    let manager = GroupManager::with_alive_set(&[group], std::slice::from_ref(&node), Some(alive))
-        .into_shared();
-    let traffic = Arc::new(RwLock::new(
+    ));
+    let manager = Arc::new(GroupManager::with_alive_set(
+        &[group],
+        std::slice::from_ref(&node),
+        Some(alive),
+    ));
+    let traffic = Arc::new(
         Router::new(
             &[RoutingRule {
                 name: "udp-dns".into(),
@@ -219,18 +212,17 @@ async fn implicit_udp_route_follows_tcp_carrier_health() {
                 outbound: RoutingOutbound::Simple("proxy".into()),
                 priority: 0,
                 must: false,
-                mark: 0,
+                mark: None,
             }],
             "direct",
         )
         .unwrap(),
-    ));
+    );
     let upstreams = [make_upstream("udp", "192.0.2.53:53", DnsProtocol::Udp)];
-    let pool =
-        UpstreamPool::new_with_proxy(&upstreams, make_router(), None, vec![node.clone()], vec![])
-            .unwrap()
-            .with_group_manager(manager)
-            .with_traffic_router(traffic);
+    let pool = UpstreamPool::new_with_proxy(&upstreams, None, vec![node.clone()], vec![])
+        .unwrap()
+        .with_group_manager_snapshot(manager)
+        .with_traffic_router_snapshot(traffic);
 
     let route = pool.resolve_dial_route(&pool.entries["udp"]).await.unwrap();
     assert_eq!(
@@ -244,13 +236,11 @@ async fn implicit_udp_route_follows_tcp_carrier_health() {
 
 #[tokio::test]
 async fn resolve_dial_leaf_implicit_direct_when_route_is_direct() {
-    let traffic = Arc::new(RwLock::new(
-        Router::new(&[route("223.5.5.5/32", "direct")], "proxy").unwrap(),
-    ));
+    let traffic = Arc::new(Router::new(&[route("223.5.5.5/32", "direct")], "proxy").unwrap());
     let upstream = make_upstream("alidns", "223.5.5.5:53", DnsProtocol::Udp);
-    let pool = UpstreamPool::new_with_proxy(&[upstream], make_router(), None, vec![], vec![])
+    let pool = UpstreamPool::new_with_proxy(&[upstream], None, vec![], vec![])
         .unwrap()
-        .with_traffic_router(traffic);
+        .with_traffic_router_snapshot(traffic);
 
     let entry = pool.entries.get("alidns").unwrap();
     assert!(pool.resolve_dial_leaf(entry).await.unwrap().is_none());
@@ -258,6 +248,9 @@ async fn resolve_dial_leaf_implicit_direct_when_route_is_direct() {
 
 #[tokio::test]
 async fn block_routes_fail_closed() {
+    let Some(bootstrap_peer) = crate::dns::fixtures::bootstrap_peer().await else {
+        return;
+    };
     use honk_config::Config;
     use honk_config::dns::DnsStrategy;
     use honk_outbound::proxy::{PacketRejection, packet_rejection};
@@ -307,11 +300,10 @@ async fn block_routes_fail_closed() {
             outbound: forced.map(str::to_owned),
             ..make_upstream("default", address, protocol)
         };
-        let router = make_router();
+        let router = Arc::new(honk_config::dns::DnsConfig::default());
         let pool = Arc::new(
             UpstreamPool::new_with_proxy_and_bootstrap(
                 &[upstream],
-                Arc::clone(&router),
                 None,
                 vec![],
                 vec![],
@@ -323,21 +315,24 @@ async fn block_routes_fail_closed() {
             .with_group_manager_snapshot(Arc::clone(&manager))
             .with_traffic_router_snapshot(Arc::new(Router::new(&[], routed).unwrap())),
         );
-        let forwarder = crate::dns::forwarder::DnsForwarder::new(
-            Arc::clone(&pool) as Arc<dyn DnsUpstreamPool>,
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(
-                32,
-            ))),
-            router,
-        )
-        .with_strategy(DnsStrategy::Ipv4Only);
-        let error = crate::dns::DnsService::with_forwarder(Arc::new(forwarder))
-            .resolve_name_with_fallback("example.test", |_| async {
-                panic!("a blocked DNS route must not fall back")
-            })
+        let forwarder = {
+            let mut dns = (*(router)).clone();
+            dns.strategy = DnsStrategy::Ipv4Only;
+            dns.cache.max_size = 32;
+            crate::dns::fixtures::bound(dns, Arc::clone(&pool))
+        };
+        let error = crate::dns::DnsService::standalone(forwarder)
+            .resolve_name("example.test")
             .await
             .expect_err("blocked DNS route");
         assert_eq!(packet_rejection(&error), Some(PacketRejection::Policy));
+        assert_eq!(
+            bootstrap_peer
+                .try_recv_from(&mut [0; 512])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         assert!(format!("{error:#}").contains(reason), "{error:#}");
         assert_eq!(pool.lifecycle_stats(), TransportLifecycleStats::default());
         pool.close().await;
@@ -345,12 +340,28 @@ async fn block_routes_fail_closed() {
 }
 
 #[tokio::test]
+async fn expired_live_dns_authority_does_not_become_a_direct_route() {
+    use honk_outbound::proxy::{PacketRejection, packet_rejection};
+    let pool =
+        UpstreamPool::new(&[make_upstream("udp", "192.0.2.53:53", DnsProtocol::Udp)]).unwrap();
+    let published = crate::control::PublishedGenerationHandle::for_config(Default::default());
+    pool.set_published(published.downgrade());
+    drop(published);
+    let error = pool
+        .resolve_dial_route(&pool.entries["udp"])
+        .await
+        .err()
+        .expect("expired routing authority must reject");
+    assert_eq!(packet_rejection(&error), Some(PacketRejection::Cancelled));
+}
+
+#[tokio::test]
 async fn resolve_dial_leaf_implicit_default_fallback() {
-    let traffic = Arc::new(RwLock::new(Router::new(&[], "direct").unwrap()));
+    let traffic = Arc::new(Router::new(&[], "direct").unwrap());
     let upstream = make_upstream("any", "1.1.1.1:53", DnsProtocol::Udp);
-    let pool = UpstreamPool::new_with_proxy(&[upstream], make_router(), None, vec![], vec![])
+    let pool = UpstreamPool::new_with_proxy(&[upstream], None, vec![], vec![])
         .unwrap()
-        .with_traffic_router(traffic);
+        .with_traffic_router_snapshot(traffic);
 
     let entry = pool.entries.get("any").unwrap();
     assert!(pool.resolve_dial_leaf(entry).await.unwrap().is_none());
@@ -370,10 +381,9 @@ async fn forced_score_route_keeps_target_and_nested_attribution() {
         outbound: Some("parent".into()),
         ..make_upstream("google", "192.0.2.53:53", DnsProtocol::Udp)
     };
-    let pool =
-        UpstreamPool::new_with_proxy(&[upstream], make_router(), None, vec![node.clone()], vec![])
-            .unwrap()
-            .with_group_manager_snapshot(manager);
+    let pool = UpstreamPool::new_with_proxy(&[upstream], None, vec![node.clone()], vec![])
+        .unwrap()
+        .with_group_manager_snapshot(manager);
 
     let route = pool
         .resolve_dial_route(&pool.entries["google"])
@@ -385,7 +395,6 @@ async fn forced_score_route_keeps_target_and_nested_attribution() {
     assert_eq!(
         feedback
             .attributions()
-            .iter()
             .map(|attribution| attribution.group.as_str())
             .collect::<Vec<_>>(),
         ["parent", "child"]
@@ -393,7 +402,234 @@ async fn forced_score_route_keeps_target_and_nested_attribution() {
 }
 
 #[tokio::test]
-async fn tcp_fallback_keeps_selected_score_group_chain() {
+async fn fallback_hedge_refused_during_tls_setup_does_not_count_as_a_dns_send() {
+    use honk_dns::{
+        executor::QueryInput,
+        outcome::{BranchTrace, StepTrace},
+        query::IngressProfile,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let primary = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let source = format!(
+        "dns {{\n upstream {{\n primary: 'udp://{}' -> direct\n backup: 'tls://{}' -> direct\n }}\n routing {{ fallback: fallback(primary, backup, wait: 1ms) }}\n}}",
+        primary.local_addr().unwrap(),
+        backup.local_addr().unwrap()
+    );
+    let cfg = honk_config::parser::parse_dae_config(&source).unwrap();
+    let resources = crate::dns::DnsResources::for_config(&cfg.dns).unwrap();
+    let wire = honk_dns::wire::build_dns_query("hedge.test", 1);
+    let mut trace = BranchTrace::new(true);
+    let peer = async {
+        let mut q = [0; 512];
+        let (n, addr) = primary.recv_from(&mut q).await.unwrap();
+        let (mut stream, _) = backup.accept().await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 22);
+        stream.write_all(&[21, 3, 3, 0, 2, 2, 40]).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let reply = honk_dns::response::make_error_response(
+            &honk_dns::query::QueryContext::parse(&q[..n]).unwrap(),
+            0,
+        );
+        primary.send_to(&reply, addr).await.unwrap();
+    };
+    let resolve = resources.pipeline.execute(
+        &*resources.pool,
+        &resources.cache,
+        QueryInput::new(&wire, IngressProfile::Internal),
+        &mut trace,
+    );
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(resolve, peer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap().final_upstream(), Some("primary"));
+    assert_eq!(trace.events.fallback_hedged, 0);
+    assert!(!trace.steps.unwrap().iter().any(|s| matches!(
+        s,
+        StepTrace::Exchange {
+            speculative: true,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn speculative_dns_reply_is_business_only_after_promotion() {
+    use crate::dns::transport::{read_length_prefixed_into, write_length_prefixed};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let node = Node {
+        outbound: honk_config::node::OutboundConfig::from_protocol(
+            honk_config::types::NodeProtocol::Direct,
+        ),
+        ..test_node("local")
+    };
+    let group = test_group("scored", GroupPolicy::Score, vec![node.id]);
+    let manager = Arc::new(GroupManager::new(
+        std::slice::from_ref(&group),
+        std::slice::from_ref(&node),
+    ));
+    let member = node.id;
+    let pool = UpstreamPool::new_with_proxy(
+        &[DnsUpstream {
+            outbound: Some(group.name.clone()),
+            ..make_upstream("dns", &addr.to_string(), DnsProtocol::Udp)
+        }],
+        Some(Arc::new(
+            crate::proxy::ProxyRegistry::default_resolver().unwrap(),
+        )),
+        vec![node],
+        vec![group],
+    )
+    .unwrap()
+    .with_group_manager_snapshot(manager.clone());
+    let query = mock_dns_query(37);
+    let refused = pool
+        .query_branch("dns", &query, true)
+        .await
+        .err()
+        .expect("cold group should defer");
+    assert_eq!(
+        refused.downcast_ref::<honk_dns::executor::ExchangeError>(),
+        Some(&honk_dns::executor::ExchangeError::SpeculativeIneligible)
+    );
+    let server = async {
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut wire = Vec::new();
+        for i in 0..4 {
+            read_length_prefixed_into(&mut peer, &mut wire, None)
+                .await
+                .unwrap();
+            if i == 2 {
+                socket2::SockRef::from(&peer)
+                    .set_linger(Some(std::time::Duration::ZERO))
+                    .unwrap();
+                drop(peer);
+                peer = listener.accept().await.unwrap().0;
+                assert_eq!(
+                    manager
+                        .score_runtime_telemetry("scored", std::time::Instant::now())
+                        .member(member)
+                        .1
+                        .unwrap()
+                        .fail_streak,
+                    0,
+                    "retry prematurely debited Score"
+                );
+            } else {
+                let answer = mock_dns_response(u16::from_be_bytes([wire[0], wire[1]]));
+                write_length_prefixed(&mut peer, &answer).await.unwrap();
+            }
+        }
+    };
+    let client = async {
+        assert_eq!(
+            pool.query("dns", &query).await.unwrap(),
+            mock_dns_response(37)
+        );
+        let starts = || manager.score_state().root_business_starts();
+        assert_eq!(starts(), 1);
+        let (wire, loser) = pool.query_branch("dns", &query, true).await.unwrap();
+        assert_eq!(wire, mock_dns_response(37));
+        drop(loser.unwrap());
+        let (wire, winner) = pool.query_branch("dns", &query, true).await.unwrap();
+        assert_eq!(wire, mock_dns_response(37));
+        assert_eq!(
+            starts(),
+            1,
+            "speculative I/O or transport retry counted a business start"
+        );
+        assert!(winner.unwrap().promote());
+        assert_eq!(starts(), 2);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        tokio::join!(server, client);
+    })
+    .await
+    .unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn truncated_proxied_udp_uses_one_tcp_exchange_without_fallback() {
+    use crate::dns::transport::{read_length_prefixed_into, write_length_prefixed};
+    use honk_outbound::runtime::flow_observation::{
+        FlowContext, FlowEvent, FlowObserver, SessionEvent,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node = Node {
+        outbound: honk_config::node::OutboundConfig::from_protocol(
+            honk_config::types::NodeProtocol::Direct,
+        ),
+        ..test_node("via")
+    };
+    let pool = UpstreamPool::new_with_proxy(
+        &[DnsUpstream {
+            outbound: Some(node.name.clone()),
+            ..make_upstream(
+                "dns",
+                &listener.local_addr().unwrap().to_string(),
+                DnsProtocol::Udp,
+            )
+        }],
+        Some(Arc::new(
+            crate::proxy::ProxyRegistry::default_resolver().unwrap(),
+        )),
+        vec![node],
+        vec![],
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut wire = Vec::new();
+        let mut count = 0;
+        while read_length_prefixed_into(&mut stream, &mut wire, None)
+            .await
+            .is_ok()
+        {
+            count += 1;
+            let mut answer = mock_dns_response(u16::from_be_bytes([wire[0], wire[1]]));
+            answer[2] |= 2;
+            write_length_prefixed(&mut stream, &answer).await.unwrap();
+        }
+        count
+    });
+    let fallbacks = Arc::new(AtomicUsize::new(0));
+    let observed = fallbacks.clone();
+    let observer = FlowObserver::new(
+        FlowContext {
+            flow_id: uuid::Uuid::new_v4(),
+            generation: 1,
+            attempt_id: None,
+            lookup_id: None,
+            dns_purpose: "dns",
+        },
+        Arc::new(move |_, event| {
+            if matches!(
+                event,
+                FlowEvent::Session(SessionEvent::DnsResponseTruncatedTcpFallback)
+            ) {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+    );
+    let reply = observer
+        .scope(pool.query("dns", &mock_dns_query(17)))
+        .await
+        .unwrap();
+    assert!(honk_dns::response::is_truncated(&reply));
+    pool.close().await;
+    assert_eq!(
+        (server.await.unwrap(), fallbacks.load(Ordering::Relaxed)),
+        (1, 0),
+        "proxied UDP retried a TCP reply"
+    );
+}
+#[tokio::test]
+async fn proxied_udp_selects_tcp_score_context_for_its_group() {
     let node = test_node("shared-leaf");
     let selected = test_group("selected", GroupPolicy::Score, vec![node.id]);
     let unrelated = test_group("unrelated", GroupPolicy::Score, vec![node.id]);
@@ -405,7 +641,7 @@ async fn tcp_fallback_keeps_selected_score_group_chain() {
         outbound: Some("selected".into()),
         ..make_upstream("google", "192.0.2.53:53", DnsProtocol::Udp)
     };
-    let pool = UpstreamPool::new_with_proxy(&[upstream], make_router(), None, vec![node], vec![])
+    let pool = UpstreamPool::new_with_proxy(&[upstream], None, vec![node], vec![])
         .unwrap()
         .with_group_manager_snapshot(manager);
     let entry = &pool.entries["google"];
@@ -416,21 +652,11 @@ async fn tcp_fallback_keeps_selected_score_group_chain() {
             .as_ref()
             .unwrap()
             .attributions()
-            .iter()
             .map(|attribution| attribution.group.as_str())
             .collect::<Vec<_>>(),
         ["selected"]
     );
-    let _business = route.feedback.as_ref().unwrap().begin().unwrap();
-    let feedback = pool.tcp_feedback_for_route(entry, &route).unwrap().unwrap();
-    assert_eq!(
-        feedback
-            .attributions()
-            .iter()
-            .map(|attribution| attribution.group.as_str())
-            .collect::<Vec<_>>(),
-        ["selected"]
-    );
+    let feedback = route.feedback.as_ref().unwrap();
     assert_eq!(
         feedback.context().network,
         honk_outbound::group::SelectionNetwork::Tcp
@@ -445,16 +671,13 @@ async fn tcp_fallback_keeps_selected_score_group_chain() {
 async fn implicit_score_route_keeps_target_and_attribution() {
     let node = test_node("proxy-leaf");
     let group = test_group("proxy", GroupPolicy::Score, vec![node.id]);
-    let manager = GroupManager::new(&[group], std::slice::from_ref(&node)).into_shared();
-    let traffic = Arc::new(RwLock::new(
-        Router::new(&[route("192.0.2.53/32", "proxy")], "direct").unwrap(),
-    ));
+    let manager = Arc::new(GroupManager::new(&[group], std::slice::from_ref(&node)));
+    let traffic = Arc::new(Router::new(&[route("192.0.2.53/32", "proxy")], "direct").unwrap());
     let upstream = make_upstream("google", "192.0.2.53:53", DnsProtocol::Udp);
-    let pool =
-        UpstreamPool::new_with_proxy(&[upstream], make_router(), None, vec![node.clone()], vec![])
-            .unwrap()
-            .with_group_manager(manager)
-            .with_traffic_router(traffic);
+    let pool = UpstreamPool::new_with_proxy(&[upstream], None, vec![node.clone()], vec![])
+        .unwrap()
+        .with_group_manager_snapshot(manager)
+        .with_traffic_router_snapshot(traffic);
 
     let route = pool
         .resolve_dial_route(&pool.entries["google"])
@@ -462,7 +685,10 @@ async fn implicit_score_route_keeps_target_and_attribution() {
         .unwrap();
     assert_eq!(route.target, "192.0.2.53:53".parse().unwrap());
     assert_eq!(route.node.unwrap().node.id, node.id);
-    assert_eq!(route.feedback.unwrap().attributions()[0].group, "proxy");
+    assert_eq!(
+        route.feedback.unwrap().attributions().next().unwrap().group,
+        "proxy"
+    );
 }
 
 #[tokio::test]
@@ -480,7 +706,6 @@ async fn an_exit_group_without_a_group_manager_resolves_to_no_node() {
     };
     let pool = UpstreamPool::new_with_proxy(
         &[upstream("plain", "plain"), upstream("exited", "exited")],
-        make_router(),
         None,
         vec![leaf, exit],
         vec![plain, exited],
@@ -507,7 +732,6 @@ async fn routed_and_bare_dns_slots_retire_without_splitting_waiting_lookups() {
     let exit = test_node("exit");
     let pool = UpstreamPool::new_with_proxy(
         &[make_upstream("tcp", "192.0.2.53:53", DnsProtocol::Tcp)],
-        make_router(),
         Some(Arc::new(
             crate::proxy::ProxyRegistry::default_resolver().unwrap(),
         )),
@@ -553,7 +777,7 @@ async fn routed_and_bare_dns_slots_retire_without_splitting_waiting_lookups() {
             let PooledTransport::Tcp(tcp) = transport.as_ref() else {
                 unreachable!();
             };
-            tcp.close().await;
+            tcp.close(std::time::Duration::MAX).await;
         })
         .unwrap();
     let waiting = pool.get_transport(entry, Some(&routed), target);
@@ -642,7 +866,7 @@ async fn proxy_codec_fault_keeps_its_hop_through_dns_tls_and_retry() {
                     nodes[0].name.clone(),
                     Some(nodes[0].address.clone()),
                 );
-                alive.report_unavailable_forced(nodes[0].id, ProbeDomain::Tcp, IpVersion::V6);
+                alive.apply_signal(ForceDown(nodes[0].id, ProbeDomain::Tcp, IpVersion::V6));
                 let manager = Arc::new(GroupManager::with_alive_set(
                     std::slice::from_ref(&group),
                     &nodes,
@@ -654,7 +878,6 @@ async fn proxy_codec_fault_keeps_its_hop_through_dns_tls_and_retry() {
                         outbound: Some(group.name.clone()),
                         ..make_upstream("private", "[::1]:853", protocol)
                     }],
-                    make_router(),
                     Some(Arc::new(
                         crate::proxy::ProxyRegistry::default_resolver().unwrap(),
                     )),
@@ -724,7 +947,6 @@ async fn routed_tcp_reuse_rejects_a_previous_queries_wire_response() {
                 outbound: Some(group.name.clone()),
                 ..make_upstream("private", &address.to_string(), DnsProtocol::Tcp)
             }],
-            make_router(),
             Some(Arc::new(
                 crate::proxy::ProxyRegistry::default_resolver().unwrap(),
             )),
@@ -811,7 +1033,6 @@ async fn a_pooled_dns_reply_uses_the_query_plans_selector_revision() {
                 outbound: Some(group.name.clone()),
                 ..make_upstream("private", &address.to_string(), DnsProtocol::Tcp)
             }],
-            make_router(),
             Some(Arc::new(
                 crate::proxy::ProxyRegistry::default_resolver().unwrap(),
             )),
@@ -946,7 +1167,6 @@ async fn stale_dns_attempt_does_not_consume_the_current_paths_failure() {
                 outbound: Some(group.name.clone()),
                 ..make_upstream("private", &address.to_string(), DnsProtocol::Udp)
             }],
-            make_router(),
             Some(Arc::clone(&registry)),
             nodes.clone(),
             vec![group],
@@ -1020,7 +1240,11 @@ async fn stale_dns_attempt_does_not_consume_the_current_paths_failure() {
             assert!(!manager.route_prefix_available(route, IpVersion::V4));
             assert!(manager.route_prefix_available(route, IpVersion::V6));
             for node in &nodes[..2] {
-                assert!(alive.is_alive_for(node.id, ProbeDomain::Tcp, IpVersion::V4));
+                assert!(
+                    alive
+                        .store()
+                        .is_alive_for(node.id, ProbeDomain::Tcp, IpVersion::V4)
+                );
                 assert!(!alive.is_failure_demoted(node.id, ProbeDomain::Tcp, IpVersion::V4));
             }
         };

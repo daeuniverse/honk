@@ -5,7 +5,6 @@ use sha2::{Digest as _, Sha256};
 
 mod admission;
 mod clash;
-mod clash_ech;
 
 fn parse_clash_subscription(
     content: &str,
@@ -73,7 +72,7 @@ fn private_literal_hosts_are_recognized_by_address_not_name() {
         "http://0.0.0.0/sub",
         "http://[::]/sub",
     ] {
-        let url = reqwest::Url::parse(url).unwrap();
+        let url = url::Url::parse(url).unwrap();
         assert!(has_private_literal_host(&url), "{url} should be private");
     }
     for url in [
@@ -83,7 +82,7 @@ fn private_literal_hosts_are_recognized_by_address_not_name() {
         // Resolution is out of scope: only a stated literal is refused.
         "http://internal.example/sub",
     ] {
-        let url = reqwest::Url::parse(url).unwrap();
+        let url = url::Url::parse(url).unwrap();
         assert!(
             !has_private_literal_host(&url),
             "{url} should not be private"

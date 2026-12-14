@@ -1,7 +1,8 @@
-use serde_yaml::{Mapping, Value};
+use serde_yaml::Value;
 
-use super::super::{put, take_optional_string};
+use super::super::take_optional_string;
 use super::{reject_active_remainder, take_bool};
+use honk_config::node::TlsOptions;
 
 pub(super) fn active(value: &Value) -> bool {
     match value {
@@ -13,7 +14,7 @@ pub(super) fn active(value: &Value) -> bool {
     }
 }
 
-pub(super) fn normalize(value: Value, proxy: &mut Mapping) -> Result<(), &'static str> {
+pub(super) fn read(value: Value, tls: &mut TlsOptions) -> Result<(), &'static str> {
     if matches!(value, Value::Null) {
         return Ok(());
     }
@@ -53,12 +54,8 @@ pub(super) fn normalize(value: Value, proxy: &mut Mapping) -> Result<(), &'stati
     {
         return Err("unsupported sing-box ECH query_server_name");
     }
-    let mut options = Mapping::new();
-    put(&mut options, "enable", Value::Bool(true));
-    if let Some(config) = config {
-        put(&mut options, "config", Value::String(config));
-    }
-    put(proxy, "ech-opts", Value::Mapping(options));
+    tls.ech_enabled = true;
+    tls.ech_config = config;
     Ok(())
 }
 

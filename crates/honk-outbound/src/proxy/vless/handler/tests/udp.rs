@@ -1,5 +1,72 @@
 use super::*;
 
+#[tokio::test]
+async fn recv_future_layout() {
+    let (stream, _peer) = tokio::io::duplex(128);
+    let transport = VlessConnectedTransport::new(
+        Box::new(stream),
+        "192.0.2.7:53".parse().unwrap(),
+        Some(false),
+    );
+    let mut out = [0; 16];
+    let f = transport.recv_packet(&mut out);
+    let bytes = size_of_val(&f);
+    eprintln!("VLESS_NATIVE_RECV_FUTURE_BYTES={bytes}");
+    assert!(
+        bytes < 320,
+        "native receive future retained a large buffer: {bytes}"
+    );
+}
+
+#[tokio::test]
+async fn warm_frame_io() {
+    use crate::test_support::stream_frame::measure;
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::vless::handler::tests::udp::warm_frame_io",
+    ) {
+        return;
+    }
+    let (stream, mut peer) = tokio::io::duplex(512);
+    let target = "192.0.2.7:53".parse().unwrap();
+    let transport = VlessConnectedTransport::new(Box::new(stream), target, Some(false));
+    for warm in [false, true] {
+        let (result, tx) = measure(transport.send_packet_confirmed(b"query")).await;
+        result.unwrap();
+        let mut wire = [0; 7];
+        peer.read_exact(&mut wire).await.unwrap();
+        assert_eq!(wire, *b"\0\x05query");
+        peer.write_all(b"\0\x03dns").await.unwrap();
+        let mut out = [0; 3];
+        let (got, rx) = measure(transport.recv_packet(&mut out)).await;
+        assert_eq!(got.unwrap(), (3, target));
+        assert_eq!(out, *b"dns");
+        if warm {
+            assert_eq!(
+                (tx, rx),
+                ((0, 0), (0, 0)),
+                "warm native stream framing allocated"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn single_datagram_waits_for_flush() {
+    let (stream, peer) = tokio::io::duplex(1);
+    let writer = tokio::io::BufWriter::with_capacity(128, stream);
+    let transport = VlessConnectedTransport::new(
+        Box::new(writer),
+        "192.0.2.7:53".parse().unwrap(),
+        Some(false),
+    );
+    crate::test_support::stream_frame::assert_flush(
+        transport.send_packet_confirmed(b"dns"),
+        peer,
+        b"\0\x03dns",
+    )
+    .await;
+}
+
 /// Real servers piggyback the response header on the target's first
 /// downstream bytes: dial must return without it, and the header must
 /// not leak into the relayed stream.
@@ -157,11 +224,15 @@ async fn auto_native_udp_is_lazy_bounded_and_preserves_frames() {
 
         let mut response = vec![0, 0];
         response.extend_from_slice(
-            &super::super::uot::encode_packet(&[], super::super::uot::MAX_PACKET_SIZE).unwrap(),
+            &crate::proxy::uot::stream::encode_packet(&[], super::super::uot::MAX_PACKET_SIZE)
+                .unwrap(),
         );
         response.extend_from_slice(
-            &super::super::uot::encode_packet(b"answer", super::super::uot::MAX_PACKET_SIZE)
-                .unwrap(),
+            &crate::proxy::uot::stream::encode_packet(
+                b"answer",
+                super::super::uot::MAX_PACKET_SIZE,
+            )
+            .unwrap(),
         );
         stream.write_all(&response).await.unwrap();
     });
@@ -273,7 +344,7 @@ async fn packet_policy_precedes_every_vless_dial_path() {
 
 #[tokio::test]
 async fn native_checked_first_datagram_refuses_without_writing_a_stale_frame() {
-    use crate::proxy::chain::{UDP_EXIT_HOP, UdpExit};
+    use crate::proxy::chain::UdpExit;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let node = Node::from_share_link(
@@ -284,21 +355,18 @@ async fn native_checked_first_datagram_refuses_without_writing_a_stale_frame() {
     let runtime = crate::runtime::NodeRuntime::try_ephemeral(&node).unwrap();
     // The valid native command fills the entire pipe before the first datagram.
     let (carrier, mut peer) = tokio::io::duplex(26);
-    let handler = VLessHandler::new();
-    let dial = handler.dial_udp_over(
-        runtime,
-        Box::new(carrier),
-        target,
-        None,
-        crate::proxy::TunnelDialOptions::new(std::time::Duration::from_secs(1)),
-    );
-    let transport = UDP_EXIT_HOP
-        .scope(
+    let handler = crate::proxy::RegisteredProtocol::VLess(Arc::new(VLessHandler::new()));
+    let transport = handler
+        .dial_chain_packet(
+            runtime,
+            Box::new(carrier),
+            target,
+            None,
+            crate::proxy::TunnelDialOptions::new(std::time::Duration::from_secs(1)),
             UdpExit {
                 index: 1,
                 tls_handoff: false,
             },
-            dial,
         )
         .await
         .unwrap();
@@ -453,4 +521,12 @@ async fn tunneled_auto_udp_sends_the_native_command_over_the_carrier() {
         (4, target)
     );
     assert_eq!(&output[..4], b"pong");
+}
+
+#[tokio::test]
+async fn connected_transport_reports_its_native_datagram_limit() {
+    let (stream, _peer) = tokio::io::duplex(128);
+    let carrier =
+        VlessConnectedTransport::new(Box::new(stream), "127.0.0.1:443".parse().unwrap(), None);
+    assert_eq!(carrier.max_payload_size(), 8190);
 }

@@ -29,8 +29,13 @@ pub(crate) fn fixture() -> Config {
 #[test]
 fn identities_survive_reordering_but_not_removal_or_restart() {
     let mut config = fixture();
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let original = catalog.snapshot();
+    let canonical = r#"[["child",null,"selector",[["00000000-0000-0000-0000-000000000002","node-2"],["00000000-0000-0000-0000-000000000003","node-3"]],[],[],null,null,null,null,null,null,null,null,null],["parent",null,"selector",[["00000000-0000-0000-0000-000000000001","node-1"]],["child"],[],null,null,null,null,null,null,null,null,null]]"#;
+    assert_eq!(
+        original.revision,
+        crate::configuration::digest(canonical.as_bytes())
+    );
     config.groups.reverse();
     for group in &mut config.groups {
         group.id = Uuid::new_v4();
@@ -49,6 +54,12 @@ fn identities_survive_reordering_but_not_removal_or_restart() {
     assert_ne!(catalog.snapshot().revision, original.revision);
     assert_eq!(catalog.snapshot().groups, original.groups);
 
+    let before_exit = catalog.snapshot().revision.clone();
+    config.groups[0].exit = Some("child".into());
+    catalog.install(&config);
+    assert_ne!(catalog.snapshot().revision, before_exit);
+    assert_eq!(catalog.snapshot().groups, original.groups);
+
     let removed = config.groups.remove(0);
     catalog.install(&config);
     assert!(!catalog.snapshot().groups.contains_key(&removed.name));
@@ -60,7 +71,7 @@ fn identities_survive_reordering_but_not_removal_or_restart() {
         original.groups["parent"]
     );
     assert_ne!(
-        Catalog::new(&config).snapshot().groups["parent"],
+        Catalog::from(&config).snapshot().groups["parent"],
         original.groups["parent"]
     );
 }
@@ -72,7 +83,7 @@ fn revision_and_members_follow_effective_duplicate_and_cycle_rules() {
     shadow.nodes.clear();
     config.groups.insert(0, shadow);
     config.groups[2].groups.push("parent".into());
-    let catalog = Catalog::new(&config);
+    let catalog = Catalog::from(&config);
     let original = catalog.snapshot();
     config.groups[0].interrupt_connections ^= true;
     catalog.install(&config);
@@ -94,15 +105,16 @@ fn cold_nested_selection_keeps_member_without_inventing_leaf() {
     config.groups[0].default = Some("child".into());
     config.groups[1].policy = GroupPolicy::URLTest;
     let manager = GroupManager::new(&config.groups, &config.nodes);
-    let identity = Catalog::new(&config).snapshot();
+    let identity = Catalog::from(&config).snapshot();
     let value = selection(
         &manager,
         manager.group("parent").unwrap(),
         SelectionNetwork::Tcp,
         &identity,
-    );
-    assert_eq!(value["member_id"], identity.groups["child"]);
-    assert_eq!(value["resolved_leaf_node_id"], Value::Null);
+    )
+    .unwrap();
+    assert_eq!(value.member_id, identity.groups["child"]);
+    assert!(value.resolved_leaf_node_id.is_none());
 }
 
 #[test]
@@ -147,7 +159,7 @@ fn native_probe_context_keeps_exact_members_without_expanding_probe_set() {
     config.groups[0].nodes.push(config.nodes[1].id);
     config.groups[1].default = Some("node-3".into());
     let manager = GroupManager::new(&config.groups, &config.nodes);
-    let identity = Catalog::new(&config).snapshot();
+    let identity = Catalog::from(&config).snapshot();
     let probes = manager.delay_test_targets("parent");
     assert_eq!(
         probes
@@ -197,13 +209,29 @@ fn native_probe_context_keeps_exact_members_without_expanding_probe_set() {
 fn manual_selector_reports_runtime_selection_source() {
     let config = fixture();
     let manager = GroupManager::new(&config.groups, &config.nodes);
-    let identity = Catalog::new(&config).snapshot();
+    let identity = Catalog::from(&config).snapshot();
     let value = selection(
         &manager,
         manager.group("child").unwrap(),
         SelectionNetwork::Tcp,
         &identity,
-    );
-    assert_eq!(value["member_id"], config.nodes[1].id.to_string());
-    assert_eq!(value["source"], "runtime");
+    )
+    .unwrap();
+    assert_eq!(value.member_id, config.nodes[1].id.to_string());
+    assert_eq!(value.source, SelectionSource::Runtime);
+}
+
+#[test]
+fn affinity_revision_distinguishes_unset_true_and_false() {
+    let mut config = fixture();
+    let catalog = Catalog::from(&config);
+    let unset = catalog.snapshot().revision.clone();
+    config.groups[0].own.tcp_udp_affinity = true;
+    catalog.install(&config);
+    let enabled = catalog.snapshot().revision.clone();
+    assert_ne!(enabled, unset);
+    config.groups[0].tcp_udp_affinity = false;
+    catalog.install(&config);
+    assert_ne!(catalog.snapshot().revision, enabled);
+    assert_ne!(catalog.snapshot().revision, unset);
 }

@@ -6,8 +6,9 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-pub(crate) struct OwnedTask {
-    handle: Mutex<Option<JoinHandle<()>>>,
+pub(crate) struct OwnedTask<T = ()> {
+    abort: tokio::task::AbortHandle,
+    handle: Mutex<Option<JoinHandle<T>>>,
 }
 
 impl OwnedTask {
@@ -17,13 +18,10 @@ impl OwnedTask {
     {
         active.fetch_add(1, Ordering::SeqCst);
         let guard = ActiveTaskGuard(active);
-        let handle = tokio::spawn(async move {
+        Self::run(async move {
             let _guard = guard;
             future.await;
-        });
-        Self {
-            handle: Mutex::new(Some(handle)),
-        }
+        })
     }
 
     pub(super) fn is_finished(&self) -> bool {
@@ -45,7 +43,30 @@ impl OwnedTask {
     }
 }
 
-impl Drop for OwnedTask {
+impl<T: Send + 'static> OwnedTask<T> {
+    pub(super) fn run(future: impl Future<Output = T> + Send + 'static) -> Self {
+        let scope = honk_outbound::runtime::TaskScope::capture();
+        let handle = tokio::spawn(scope.scope_owned(future));
+        Self {
+            abort: handle.abort_handle(),
+            handle: Mutex::new(Some(handle)),
+        }
+    }
+
+    pub(super) fn abort(&self) {
+        self.abort.abort();
+    }
+
+    pub(super) async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+        self.handle
+            .get_mut()
+            .as_mut()
+            .expect("builder owns its join")
+            .await
+    }
+}
+
+impl<T> Drop for OwnedTask<T> {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.get_mut().take() {
             handle.abort();
@@ -70,13 +91,14 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let (started, running) = tokio::sync::oneshot::channel();
         let slot = super::super::lifecycle::LifecycleSlot::new();
-        slot.acquire(|| async {
+        let count = Arc::clone(&active);
+        slot.acquire(|| async move {
             Ok(OwnedTask::spawn(
                 async move {
                     started.send(()).unwrap();
                     std::future::pending::<()>().await;
                 },
-                Arc::clone(&active),
+                count,
             ))
         })
         .await

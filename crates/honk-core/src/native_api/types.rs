@@ -204,6 +204,10 @@ impl ApiError {
         self
     }
 
+    pub(super) fn reason(&self) -> Option<WriteRefusal> {
+        self.reason
+    }
+
     pub(crate) fn message(&self) -> &'static str {
         self.error.message
     }
@@ -267,6 +271,7 @@ pub(super) struct Admitted;
 pub(super) struct Runtime {
     pub(super) observed_at: String,
     pub(super) instance_id: String,
+    pub(super) mode: Option<&'static str>,
     pub(super) lifecycle: Lifecycle,
     pub(super) generation: Generation,
     pub(super) datapath: DatapathSummary,
@@ -343,22 +348,26 @@ pub(super) struct TrafficBytes {
 #[derive(Clone, Serialize)]
 pub(super) struct TrafficRates {
     pub(super) window_seconds: f64,
-    pub(super) upload_bytes_per_second: Option<String>,
-    pub(super) download_bytes_per_second: Option<String>,
+    #[serde(serialize_with = "super::telemetry::decimal_rate")]
+    pub(super) upload_bytes_per_second: Option<u64>,
+    #[serde(serialize_with = "super::telemetry::decimal_rate")]
+    pub(super) download_bytes_per_second: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
 pub(super) struct Connection {
-    pub(super) id: String,
-    pub(super) flow_id: Option<String>,
+    pub(super) id: uuid::Uuid,
+    pub(super) flow_id: Option<uuid::Uuid>,
+    pub(super) owner_uid: Option<u32>,
     pub(super) pname: Option<String>,
     pub(super) state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) src: Option<String>,
-    pub(super) src_mac: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) dst: Option<String>,
     // Outer None omits summary data; Some(None) retains full-detail unknowns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) src_mac: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) domain: Option<Option<String>>,
     pub(super) outbound: Option<String>,
@@ -446,6 +455,11 @@ pub(super) fn discovery(auth: AuthDiscovery, admitted: bool) -> Value {
                 "config_export": "/api/v1/x-honk/config/export",
                 "config_import": "/api/v1/x-honk/config/import",
                 "config_revisions": "/api/v1/x-honk/config/revisions",
+                "config_revision": "/api/v1/x-honk/config/revisions/{number}",
+                "node_share_link": "/api/v1/x-honk/nodes/{node_id}/share-link",
+                "provider_edit": "/api/v1/x-honk/providers/{provider_id}",
+                "runtime_usage": "/api/v1/x-honk/runtime/usage",
+                "runtime_mode": "/api/v1/x-honk/runtime/mode",
             },
         },
         "auth": {
@@ -470,21 +484,38 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
     let config = &state.observation.configuration;
     let telemetry = &state.observation.telemetry;
     let kinds = super::events::kind_names();
-    let mut providers = state
-        .observation
-        .providers
-        .capability(&state.config.read().await.assets);
+    let (current, geodata) = {
+        let _backend = state.backend.read().await;
+        let current = state.published.load();
+        let geodata = super::geodata::capability(state, &current);
+        (current, geodata)
+    };
+    let (mut providers, dns_rules) = {
+        let active_config = &current.config;
+        let mut providers = state
+            .observation
+            .providers
+            .capability(&active_config.assets);
+        if let Some(ua) = providers
+            .pointer_mut("/create_options/user_agent")
+            .and_then(|value| value.as_str().map(str::to_owned))
+        {
+            let secrets = config.secrets_with(active_config);
+            providers["create_options"]["user_agent"] = json!(secrets.mask_borrowed(&ua));
+        }
+        let dns_rules = super::dns::rules_capability(&active_config.dns);
+        (providers, dns_rules)
+    };
     providers["can_manage"] = json!(config.can_manage());
     providers["create_unfetched"] = json!(true);
-    let geodata = super::geodata::capability(state).await;
     let (routing_trace, rules) = {
-        let router = state.traffic_router.read().await;
+        let router = &current.router;
         (
-            super::routing::trace_capability(&router),
-            super::routing::rules_capability(&router),
+            super::routing::trace_capability(router),
+            super::routing::rules_capability(router),
         )
     };
-    let dns_rules = super::dns::rules_capability(&state.config.read().await.dns.routing);
+    let revisions = config.revisions_capability();
     json!({
         "observed_at": super::timestamp(std::time::SystemTime::now()),
         "profiles": ["base"],
@@ -498,15 +529,19 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "x-honk": {
                 "config_export": {"available":config.sources.available()},
                 "config_import": config.import_capability(),
-                "config_revisions": config.revisions_capability(),
-                "runtime_mode": {"available":false},
+                "config_revisions": revisions,
+                "config_revision": {"available": revisions["available"], "can_rename": revisions["can_activate"]},
+                "node_share_link": {"available": true},
+                "provider_edit": {"available": config.can_manage()},
+                "runtime_usage": {"available": state.usage.is_some(), "retention_days": super::usage::RETENTION_DAYS},
+                "runtime_mode": super::mode::capability(state).await,
             },
             "config_validate": {"available":config.running(),"modes":["syntax","full"],"max_bytes":crate::configuration::MAX_SOURCE_BYTES,"max_sources":crate::configuration::MAX_SOURCES},
             "runtime": {"available": true},
             "runtime_memory": {"available":true,"metrics":telemetry.metrics()},
             "runtime_outbounds": {"available":true},
-            "traffic_history": {"available":telemetry.record_traffic(),"max_window_seconds":super::telemetry::RETENTION.as_secs(),"max_points":super::telemetry::MAX_POINTS},
-            "memory_history": {"available":telemetry.record_memory(),"max_window_seconds":super::telemetry::RETENTION.as_secs(),"max_points":super::telemetry::MAX_POINTS},
+            "traffic_history": {"available":telemetry.record_traffic(),"max_window_seconds":super::telemetry::TRAFFIC_RETENTION.as_secs(),"max_points":super::telemetry::MAX_POINTS},
+            "memory_history": {"available":telemetry.record_memory(),"max_window_seconds":super::telemetry::MEMORY_RETENTION.as_secs(),"max_points":super::telemetry::MAX_POINTS},
             "datapath": super::datapath::capability(),
             "nodes": {"available": true, "can_manage":config.can_manage()},
             "providers": providers,
@@ -525,9 +560,9 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
             "logs": state.observation.logs.capability(),
             "dns_query": state.observation.dns.query_capability(),
             "dns_cache": state.observation.dns.cache_capability(),
-            "dns_log": state.observation.dns.log_capability(),
+            "dns_log": super::dns::log::capability(&state.observation.dns),
             "dns_rules": dns_rules,
-            "runtime_settings": super::settings::capability(&state.settings, state.geodata.as_ref().is_some()),
+            "runtime_settings": super::settings::capability(state),
             "operations": {"available":true,"retention_seconds":super::operations::RETENTION.as_secs(),"max_replay_keys":super::operations::MAX_TOMBSTONES},
             "reload": {"available":config.running()},
             "suspend": {"available":false},
@@ -538,3 +573,17 @@ pub(super) async fn capabilities(state: &super::NativeState) -> Value {
 
 #[cfg(test)]
 mod tests;
+
+impl crate::degradations::Component {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Persistence => "persistence",
+            Self::StateCache => "state_cache",
+            Self::IfaceWatch => "iface_watch",
+            Self::PnameRouting => "pname_routing",
+            Self::UdpTrace => "udp_trace",
+            Self::QuicProbe => "quic_probe",
+            Self::InterfaceBinding => "interface_binding",
+        }
+    }
+}

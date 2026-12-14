@@ -63,7 +63,11 @@ async fn warm_retire_and_shutdown_reach_the_download_peer() {
         for retire in [false, true] {
             let (owner, transport) = split(&upload_peer, &download_peer, XhttpMode::PacketUp);
             let runtime = owner.runtime();
-            XhttpRuntime::warm(&runtime, DEADLINE).await.unwrap();
+            let (warm, events) = crate::proxy::request_observation_support::observed();
+            warm.scope(XhttpRuntime::warm(&runtime, DEADLINE))
+                .await
+                .unwrap();
+            assert!(events.lock().is_empty());
             for pool in transport.pools() {
                 assert_eq!(pool.live_session_count(), 1);
                 assert!(pool.has_usable_session());
@@ -80,6 +84,72 @@ async fn warm_retire_and_shutdown_reach_the_download_peer() {
     })
     .await
     .expect("split-peer warm stalled");
+}
+
+#[tokio::test]
+async fn reused_upload_attaches_its_actual_peer_only_on_commit() {
+    use crate::proxy::request_observation_support::{milestones, observed};
+    use crate::runtime::flow_observation::{FlowEvent, Milestone, ResolutionLocation};
+    let attached = |events: &[FlowEvent]| {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                FlowEvent::TransportAttached {
+                    server_addr,
+                    resolution_location,
+                } => Some((*server_addr, *resolution_location)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    tokio::time::timeout(DEADLINE, async {
+        let mut up = Peer::new(64).await;
+        let mut down = Peer::new(64).await;
+        let (owner, transport) = split(&up, &down, XhttpMode::StreamUp);
+        let runtime = owner.runtime();
+        let (cold, cold_events) = observed();
+        let stream = cold
+            .scope(transport.open(&runtime, None, DEADLINE))
+            .await
+            .unwrap();
+        let (get, post) = (down.next().await, up.next().await);
+        assert_eq!(
+            (get.request.method(), post.request.method()),
+            (&http::Method::GET, &http::Method::POST)
+        );
+        let unknown = ResolutionLocation::Unknown;
+        assert_eq!(
+            attached(&cold_events.lock()),
+            [(Some(down.address), unknown), (Some(up.address), unknown)]
+        );
+        assert_eq!(
+            milestones(&cold_events.lock(), Milestone::TransportReady),
+            1
+        );
+        drop(stream);
+        for winner in [false, true] {
+            // Stream drop aborts the upload task; its H2 permit is released when that task exits.
+            wait_released(&runtime).await;
+            let (observer, events) = observed();
+            let (_stream, prepared) = observer
+                .scope(transport.prepare(&runtime, None, DEADLINE))
+                .await
+                .unwrap();
+            assert_eq!(down.next().await.carrier, get.carrier);
+            assert_eq!(up.next().await.carrier, post.carrier);
+            assert!(attached(&events.lock()).is_empty());
+            if winner {
+                prepared.commit().unwrap();
+            } else {
+                drop(prepared);
+            }
+            let expected = winner.then_some((Some(up.address), unknown));
+            assert_eq!(attached(&events.lock()), expected.as_slice());
+            assert_eq!(milestones(&events.lock(), Milestone::TransportReady), 0);
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

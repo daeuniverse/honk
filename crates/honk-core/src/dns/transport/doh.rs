@@ -59,18 +59,23 @@ pub struct DohClient {
 
 impl DohClient {
     pub fn new(dial: DialContext) -> anyhow::Result<Arc<Self>> {
-        Self::new_tracked(dial, Arc::new(AtomicUsize::new(0)))
+        Self::new_tracked(
+            dial,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(crate::dns::upstream_pool::admission::AdmissionGate::new()),
+        )
     }
 
-    pub(crate) fn new_tracked(
+    pub(in crate::dns) fn new_tracked(
         dial: DialContext,
         active_tasks: Arc<AtomicUsize>,
+        admission: Arc<crate::dns::upstream_pool::admission::AdmissionGate>,
     ) -> anyhow::Result<Arc<Self>> {
         let connector = honk_outbound::tls::build_dns_connector(false, DOH_ALPN_WIRE)?;
         Ok(Arc::new(Self {
             dial,
             connector,
-            session: LifecycleSlot::new(),
+            session: LifecycleSlot::with_admission(admission),
             active_tasks,
         }))
     }
@@ -78,25 +83,29 @@ impl DohClient {
     pub async fn exchange(
         self: &Arc<Self>,
         raw_query: &[u8],
-        feedback: Option<honk_outbound::group::ScoreBusinessGuard>,
+        feedback: Option<crate::observe::meter::CoreFlowMeter>,
     ) -> anyhow::Result<Vec<u8>> {
-        self.exchange_routed(raw_query, feedback, None).await
+        self.exchange_routed(
+            (raw_query, Default::default()),
+            feedback.map(super::AttemptFeedback::Admitted),
+            None,
+            None,
+        )
+        .await
     }
 
     pub(crate) async fn exchange_routed(
         self: &Arc<Self>,
-        raw_query: &[u8],
-        feedback: Option<honk_outbound::group::ScoreBusinessGuard>,
+        query: super::WireQuery<'_>,
+        feedback: Option<super::AttemptFeedback>,
         route: Option<RouteExchange<'_>>,
+        retry: Option<bool>,
     ) -> anyhow::Result<Vec<u8>> {
         let routed = route.is_some();
         exchange_with_route_retry(
             "DoH",
-            raw_query,
-            |reporter| async move {
-                self.exchange_once(raw_query, reporter.as_ref(), routed)
-                    .await
-            },
+            query.0,
+            |reporter| async move { self.exchange_once(query, reporter.as_ref(), routed).await },
             |error| {
                 let session = SessionFailure::<H2Session>::session(error);
                 async move {
@@ -107,14 +116,15 @@ impl DohClient {
             },
             feedback,
             route,
+            retry,
         )
         .await
     }
 
     async fn exchange_once(
         &self,
-        raw_query: &[u8],
-        reporter: Option<&honk_outbound::group::ScoreReporter>,
+        (raw_query, submitted): super::WireQuery<'_>,
+        reporter: Option<&super::AttemptFeedback>,
         routed: bool,
     ) -> anyhow::Result<Vec<u8>> {
         let (session, mut sender) = self.get_sender(routed).await?;
@@ -135,6 +145,7 @@ impl DohClient {
             send_stream
                 .send_data(Bytes::from(wire), true)
                 .map_err(|error| session.h2_error("DoH send_data", error))?;
+            submitted.record();
             if let Some(reporter) = reporter {
                 reporter.tx(raw_query.len() as u64);
             }
@@ -166,7 +177,6 @@ impl DohClient {
             if let Some(reporter) = reporter
                 && super::is_valid_response(raw_query, &response)
             {
-                reporter.first_response();
                 reporter.rx(response.len() as u64);
             }
             Ok::<_, anyhow::Error>(response)
@@ -237,35 +247,41 @@ impl DohClient {
         )
     }
 
-    async fn handshake(&self, routed: bool) -> anyhow::Result<H2Session> {
-        let server_name = self.dial.endpoint.sni.clone();
-        let via_proxy = self.dial.proxy.is_some();
-        let deadline = tokio::time::Instant::now() + self.dial.dial_timeout;
-        let tcp = self.dial.dial_tcp_boxed_until(deadline).await?;
-        let (tcp, carrier_failure) = CarrierIo::capture(tcp, routed);
-        tokio::time::timeout_at(deadline, async {
-            let tls = self
-                .connector
-                .connect(&server_name, tcp)
-                .await
-                .map_err(|error| {
-                    let route = if via_proxy { " (via proxy)" } else { "" };
-                    let context = format!("DoH TLS handshake{route}: {error}");
-                    if routed {
-                        error.context(context)
-                    } else {
-                        anyhow::Error::msg(context)
-                    }
-                })?;
-            spawn_h2(tls, Arc::clone(&self.active_tasks), carrier_failure).await
-        })
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "DoH TCP, TLS, and HTTP/2 setup timed out after {:?}",
-                self.dial.dial_timeout
-            )
-        })?
+    fn handshake(
+        &self,
+        routed: bool,
+    ) -> impl Future<Output = anyhow::Result<H2Session>> + Send + use<> {
+        let dial = self.dial.clone();
+        let connector = self.connector.clone();
+        let tasks = self.active_tasks.clone();
+        async move {
+            let via_proxy = dial.proxy.is_some();
+            let deadline = tokio::time::Instant::now() + dial.dial_timeout;
+            let tcp = dial.dial_tcp_boxed_until(deadline).await?;
+            let (tcp, carrier_failure) = CarrierIo::capture(tcp, routed);
+            tokio::time::timeout_at(deadline, async {
+                let tls = connector
+                    .connect(&dial.endpoint.sni, tcp)
+                    .await
+                    .map_err(|error| {
+                        let route = if via_proxy { " (via proxy)" } else { "" };
+                        let context = format!("DoH TLS handshake{route}: {error}");
+                        if routed {
+                            error.context(context)
+                        } else {
+                            anyhow::Error::msg(context)
+                        }
+                    })?;
+                spawn_h2(tls, tasks, carrier_failure).await
+            })
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "DoH TCP, TLS, and HTTP/2 setup timed out after {:?}",
+                    dial.dial_timeout
+                )
+            })?
+        }
     }
 
     async fn retire_session(&self, session: &Arc<H2Session>) {
@@ -275,13 +291,19 @@ impl DohClient {
             .await;
     }
 
+    pub(crate) fn stop_builder(&self, idle: bool, grace: Duration) -> Option<super::Teardown> {
+        let timeout = grace.min(self.dial.query_timeout);
+        self.session
+            .stop_build(idle, move |session| session.close(timeout))
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.session
             .is_inactive(|session| session.driver.is_finished())
     }
 
-    pub(crate) async fn close(&self) {
-        let timeout = self.dial.query_timeout;
+    pub(crate) async fn close(&self, grace: Duration) {
+        let timeout = grace.min(self.dial.query_timeout);
         self.session
             .close(move |session| session.close(timeout))
             .await;
@@ -352,6 +374,20 @@ mod tests {
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
     use tokio::net::{TcpListener, TcpStream};
 
+    impl super::DohClient {
+        pub(in crate::dns) fn loopback_pair(
+            dial: super::DialContext,
+            tasks: Arc<AtomicUsize>,
+            gate: Arc<crate::dns::upstream_pool::admission::AdmissionGate>,
+        ) -> (Arc<Self>, tokio_rustls::TlsAcceptor) {
+            let (mut tls, _) = super::super::tests_proto::self_signed_server_config();
+            tls.alpn_protocols = vec![b"h2".to_vec()];
+            let mut client = Self::new_tracked(dial, tasks, gate).unwrap();
+            Arc::get_mut(&mut client).unwrap().connector =
+                honk_outbound::tls::build_dns_connector(true, super::DOH_ALPN_WIRE).unwrap();
+            (client, tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
+        }
+    }
     // Drive real H2 multiplexing with the error a proxy codec would emit on read.
     struct FailedCarrier(TcpStream);
 
@@ -440,14 +476,14 @@ mod tests {
         .expect("both H2 streams must retain the same carrier cause");
     }
 
-    #[cfg(feature = "native-api")]
     #[tokio::test]
     async fn native_h2_reuse_and_stale_readiness_keep_inner_retry_evidence() {
         use super::*;
-        use crate::dns::{endpoint::DnsEndpoint, forwarder::build_dns_query};
-        use crate::native_api::events::EventHub;
+        use crate::dns::endpoint::DnsEndpoint;
         use crate::observe::flows::FlowStore;
+        use crate::observe::test_support::EventCounts;
         use honk_config::types::DnsProtocol;
+        use honk_dns::wire::build_dns_query;
         use uuid::Uuid;
 
         let (mut config, _) = super::super::tests_proto::self_signed_server_config();
@@ -509,7 +545,7 @@ mod tests {
         let instance = Uuid::new_v4().to_string();
         let store = Arc::new(FlowStore::new(
             instance.clone(),
-            Arc::new(EventHub::new(instance)),
+            Arc::new(EventCounts::default()),
         ));
         for (index, name) in ["cold.example", "warm.example", "recovered.example"]
             .into_iter()
@@ -604,7 +640,7 @@ mod tests {
                         || step["data"]["milestone"] == "first_reply")
             );
         }
-        client.close().await;
+        client.close(Duration::MAX).await;
         tokio::time::timeout(Duration::from_secs(3), server)
             .await
             .unwrap()
@@ -615,19 +651,34 @@ mod tests {
         use super::super::DnsSocketBudget;
         use super::*;
         use crate::dns::endpoint::DnsEndpoint;
-        use crate::dns::forwarder::build_dns_query;
         use honk_config::types::DnsProtocol;
+        use honk_dns::wire::build_dns_query;
         use std::sync::atomic::Ordering;
 
         let query = build_dns_query("example.com", 1);
         let mut answer = query.clone();
         answer[..2].fill(0);
         answer[2..4].copy_from_slice(&0x8180_u16.to_be_bytes());
-        let (mut config, _) = super::super::tests_proto::self_signed_server_config();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let active_tasks = Arc::new(AtomicUsize::new(0));
+        let budget = DnsSocketBudget::new(1);
+        let (client, acceptor) = DohClient::loopback_pair(
+            DialContext {
+                endpoint: DnsEndpoint::parse(
+                    &format!("{address}/dns-query"),
+                    DnsProtocol::Https,
+                    Some("localhost"),
+                )
+                .unwrap(),
+                query_timeout: Duration::from_secs(1),
+                dial_timeout: Duration::from_secs(2),
+                socket_budget: budget.clone(),
+                proxy: None,
+            },
+            active_tasks.clone(),
+            Arc::new(crate::dns::upstream_pool::admission::AdmissionGate::new()),
+        );
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let tls = acceptor.accept(tcp).await.unwrap();
@@ -659,26 +710,6 @@ mod tests {
                 result.unwrap();
             }
         });
-        let active_tasks = Arc::new(AtomicUsize::new(0));
-        let budget = DnsSocketBudget::new(1);
-        let mut client = DohClient::new_tracked(
-            DialContext {
-                endpoint: DnsEndpoint::parse(
-                    &format!("{address}/dns-query"),
-                    DnsProtocol::Https,
-                    Some("localhost"),
-                )
-                .unwrap(),
-                query_timeout: Duration::from_secs(1),
-                dial_timeout: Duration::from_secs(2),
-                socket_budget: budget.clone(),
-                proxy: None,
-            },
-            Arc::clone(&active_tasks),
-        )
-        .unwrap();
-        Arc::get_mut(&mut client).unwrap().connector =
-            honk_outbound::tls::build_dns_connector(true, DOH_ALPN_WIRE).unwrap();
         assert_eq!(budget.available_sockets(), 1);
         for _ in 0..2 {
             let error = client.exchange(&query, None).await.unwrap_err();
@@ -700,7 +731,7 @@ mod tests {
         assert_eq!(client.session.init_count(), 1);
         assert_eq!(budget.available_sockets(), 0);
         assert_eq!(active_tasks.load(Ordering::SeqCst), 1);
-        client.close().await;
+        client.close(Duration::MAX).await;
         assert_eq!(active_tasks.load(Ordering::SeqCst), 0);
         assert_eq!(budget.available_sockets(), 1);
         tokio::time::timeout(Duration::from_secs(2), server)

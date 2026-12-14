@@ -21,40 +21,41 @@ async fn udp_preparation_deadline_drains_pending_candidate() {
     let permits = Arc::new(tokio::sync::Semaphore::new(1));
     let acquired = Arc::new(tokio::sync::Notify::new());
     let errors = Arc::new(AtomicUsize::new(0));
-    let prepare: UdpPrepare<(), Node> = {
-        let permits = Arc::clone(&permits);
-        let acquired = Arc::clone(&acquired);
-        Arc::new(move |_, _| {
-            let permits = Arc::clone(&permits);
-            let acquired = Arc::clone(&acquired);
-            Box::pin(async move {
-                let _permit = permits.acquire_owned().await.unwrap();
-                acquired.notify_one();
-                std::future::pending::<anyhow::Result<()>>().await
-            })
-        })
-    };
+    let stats = Arc::new(StatsManager::new());
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
         on_dial_error: {
-            let errors = Arc::clone(&errors);
-            Arc::new(move |_, _| {
-                errors.fetch_add(1, Ordering::Relaxed);
-            })
+            let errors = errors.clone();
+            move |_: &Node, _: &anyhow::Error| {
+                errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         },
-        on_attempt: Arc::new(|| {}),
-        on_winner: Arc::new(|| {}),
-        on_cancellation: Arc::new(|| {}),
+        stats: stats.clone(),
     };
     let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
-    let task = tokio::spawn(prepare_udp_plan(
-        SelectionPlanMode::Authoritative,
-        vec![candidate("pending")],
-        deadline,
-        prepare,
-        callbacks,
-    ));
+    let task = {
+        let permits = Arc::clone(&permits);
+        let acquired = Arc::clone(&acquired);
+        tokio::spawn(async move {
+            let prepare = async |_: usize, _: &Node| {
+                let _permit = Arc::clone(&permits).acquire_owned().await.unwrap();
+                acquired.notify_one();
+                std::future::pending::<anyhow::Result<()>>().await
+            };
+            let rows = [candidate("pending")];
+            prepare_udp_plan(
+                SelectionPlanMode::Authoritative,
+                &rows,
+                deadline,
+                prepare,
+                callbacks,
+            )
+            .await
+        })
+    };
 
     acquired.notified().await;
     assert_eq!(
@@ -76,34 +77,39 @@ async fn udp_preparation_deadline_drains_pending_candidate() {
 async fn udp_preparation_deadline_prevents_future_stagger_start() {
     let starts = Arc::new(AtomicUsize::new(0));
     let errors = Arc::new(AtomicUsize::new(0));
-    let prepare: UdpPrepare<(), Node> = {
-        let starts = Arc::clone(&starts);
-        Arc::new(move |_, _| {
-            starts.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Err(anyhow::anyhow!("scripted dial error")) })
-        })
-    };
+    let stats = Arc::new(StatsManager::new());
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
         on_dial_error: {
-            let errors = Arc::clone(&errors);
-            Arc::new(move |_, _| {
-                errors.fetch_add(1, Ordering::SeqCst);
-            })
+            let errors = errors.clone();
+            move |_: &Node, _: &anyhow::Error| {
+                errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         },
-        on_attempt: Arc::new(|| {}),
-        on_winner: Arc::new(|| {}),
-        on_cancellation: Arc::new(|| {}),
+        stats: stats.clone(),
     };
     let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
-    let task = tokio::spawn(prepare_udp_plan(
-        SelectionPlanMode::ColdUrlTest,
-        vec![candidate("first"), candidate("after-deadline")],
-        deadline,
-        prepare,
-        callbacks,
-    ));
+    let task = {
+        let starts = Arc::clone(&starts);
+        tokio::spawn(async move {
+            let prepare = async |_: usize, _: &Node| {
+                starts.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>(anyhow::anyhow!("scripted dial error"))
+            };
+            let rows = [candidate("first"), candidate("after-deadline")];
+            prepare_udp_plan(
+                SelectionPlanMode::ColdUrlTest,
+                &rows,
+                deadline,
+                prepare,
+                callbacks,
+            )
+            .await
+        })
+    };
 
     tokio::task::yield_now().await;
     assert_eq!(starts.load(Ordering::SeqCst), 1);
@@ -117,46 +123,41 @@ async fn udp_preparation_deadline_prevents_future_stagger_start() {
 async fn udp_preparation_deadline_drains_three_pending_candidates() {
     let permits = Arc::new(tokio::sync::Semaphore::new(3));
     let starts = Arc::new(AtomicUsize::new(0));
-    let cancellations = Arc::new(AtomicUsize::new(0));
-    let prepare: UdpPrepare<(), Node> = {
-        let permits = Arc::clone(&permits);
-        let starts = Arc::clone(&starts);
-        Arc::new(move |_, _| {
-            let permits = Arc::clone(&permits);
-            let starts = Arc::clone(&starts);
-            Box::pin(async move {
-                let _permit = permits.acquire_owned().await.unwrap();
-                starts.fetch_add(1, Ordering::SeqCst);
-                std::future::pending::<anyhow::Result<()>>().await
-            })
-        })
-    };
+    let stats = Arc::new(StatsManager::new());
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
-        on_dial_error: Arc::new(|_, _| panic!("cancellation is health-neutral")),
-        on_attempt: Arc::new(|| {}),
-        on_winner: Arc::new(|| {}),
-        on_cancellation: {
-            let cancellations = Arc::clone(&cancellations);
-            Arc::new(move || {
-                cancellations.fetch_add(1, Ordering::SeqCst);
-            })
-        },
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
+        on_dial_error: |_: &Node, _: &anyhow::Error| panic!("cancellation is health-neutral"),
+        stats: stats.clone(),
     };
     let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-    let task = tokio::spawn(prepare_udp_plan(
-        SelectionPlanMode::ColdUrlTest,
-        vec![
-            candidate("first"),
-            candidate("second"),
-            candidate("third"),
-            candidate("never-started"),
-        ],
-        deadline,
-        prepare,
-        callbacks,
-    ));
+    let task = {
+        let permits = Arc::clone(&permits);
+        let starts = Arc::clone(&starts);
+        tokio::spawn(async move {
+            let prepare = async |_: usize, _: &Node| {
+                let _permit = permits.clone().acquire_owned().await.unwrap();
+                starts.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<anyhow::Result<()>>().await
+            };
+            let rows = [
+                candidate("first"),
+                candidate("second"),
+                candidate("third"),
+                candidate("never-started"),
+            ];
+            prepare_udp_plan(
+                SelectionPlanMode::ColdUrlTest,
+                &rows,
+                deadline,
+                prepare,
+                callbacks,
+            )
+            .await
+        })
+    };
 
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(30)).await;
@@ -177,37 +178,35 @@ async fn udp_preparation_deadline_drains_three_pending_candidates() {
     );
     assert_eq!(starts.load(Ordering::SeqCst), 3);
     assert_eq!(permits.available_permits(), 3);
-    assert_eq!(cancellations.load(Ordering::SeqCst), 3);
+    assert_eq!(stats.udp_snapshot().stagger_cancellations, 3);
 }
 
 #[tokio::test(start_paused = true)]
 async fn udp_policy_preflight_does_not_prepare_or_report_failure() {
     let starts = Arc::new(AtomicUsize::new(0));
     let errors = Arc::new(AtomicUsize::new(0));
-    let prepare: UdpPrepare<(), Node> = {
-        let starts = Arc::clone(&starts);
-        Arc::new(move |_, _| {
-            starts.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(()) })
-        })
+    let prepare = async |_: usize, _: &Node| {
+        starts.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     };
+    let stats = Arc::new(StatsManager::new());
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| false),
-        is_eligible: Arc::new(|_| true),
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: |_: &Node| false,
+        is_eligible: |_: &Node| true,
         on_dial_error: {
-            let errors = Arc::clone(&errors);
-            Arc::new(move |_, _| {
-                errors.fetch_add(1, Ordering::SeqCst);
-            })
+            let errors = errors.clone();
+            move |_: &Node, _: &anyhow::Error| {
+                errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         },
-        on_attempt: Arc::new(|| {}),
-        on_winner: Arc::new(|| {}),
-        on_cancellation: Arc::new(|| {}),
+        stats: stats.clone(),
     };
 
     let error = prepare_udp_plan(
         SelectionPlanMode::ColdUrlTest,
-        vec![candidate("rejected"), candidate("fallback")],
+        &[candidate("rejected"), candidate("fallback")],
         tokio::time::Instant::now() + Duration::from_secs(1),
         prepare,
         callbacks,
@@ -224,36 +223,32 @@ async fn udp_policy_preflight_does_not_prepare_or_report_failure() {
 async fn completed_udp_policy_rejection_does_not_fail_over_or_report_failure() {
     let starts = Arc::new(AtomicUsize::new(0));
     let errors = Arc::new(AtomicUsize::new(0));
-    let prepare: UdpPrepare<(), Node> = {
-        let starts = Arc::clone(&starts);
-        Arc::new(move |index, _| {
-            starts.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move {
-                if index == 0 {
-                    Err(honk_outbound::proxy::PacketRejection::Policy.into())
-                } else {
-                    Ok(())
-                }
-            })
-        })
+    let prepare = async |index: usize, _: &Node| {
+        starts.fetch_add(1, Ordering::SeqCst);
+        if index == 0 {
+            Err(honk_outbound::proxy::PacketRejection::Policy.into())
+        } else {
+            Ok(())
+        }
     };
+    let stats = Arc::new(StatsManager::new());
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|_| true),
-        is_eligible: Arc::new(|_| true),
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: |_: &Node| true,
+        is_eligible: |_: &Node| true,
         on_dial_error: {
-            let errors = Arc::clone(&errors);
-            Arc::new(move |_, _| {
-                errors.fetch_add(1, Ordering::SeqCst);
-            })
+            let errors = errors.clone();
+            move |_: &Node, _: &anyhow::Error| {
+                errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         },
-        on_attempt: Arc::new(|| {}),
-        on_winner: Arc::new(|| {}),
-        on_cancellation: Arc::new(|| {}),
+        stats: stats.clone(),
     };
 
     let error = prepare_udp_plan(
         SelectionPlanMode::ColdUrlTest,
-        vec![candidate("rejected"), candidate("fallback")],
+        &[candidate("rejected"), candidate("fallback")],
         tokio::time::Instant::now() + Duration::from_secs(1),
         prepare,
         callbacks,
@@ -266,26 +261,54 @@ async fn completed_udp_policy_rejection_does_not_fail_over_or_report_failure() {
     assert_eq!(errors.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn local_capability_failure_can_select_the_sibling() {
+    let plan = prepare_udp_plan(
+        SelectionPlanMode::ColdUrlTest,
+        &[candidate("unsupported"), candidate("supported")],
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        async |i, _: &Node| {
+            if i == 0 {
+                Err(honk_outbound::fault::LocalRefusal::Capability.into())
+            } else {
+                Ok("ready")
+            }
+        },
+        UdpStaggerCallbacks {
+            on_stop: |_| {},
+            on_discard: |_, _| {},
+            allows_target: |_: &Node| true,
+            is_eligible: |_: &Node| true,
+            on_dial_error: |_: &Node, e: &anyhow::Error| {
+                assert!(honk_outbound::fault::is_local_refusal(e.as_ref()))
+            },
+            stats: Arc::new(StatsManager::new()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan, Some((1, "ready")));
+}
+
 #[tokio::test(start_paused = true)]
 async fn unscheduled_policy_denial_does_not_veto_an_earlier_winner() {
-    let prepare: UdpPrepare<(), Node> = Arc::new(|index, _| {
+    let prepare = async |index: usize, _: &Node| {
         assert_eq!(index, 0, "the later candidate must not start");
-        Box::pin(async {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            Ok(())
-        })
-    });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        Ok(())
+    };
+    let stats = Arc::new(StatsManager::new());
     let callbacks = UdpStaggerCallbacks {
-        allows_target: Arc::new(|node: &Node| node.name != "later-denied"),
-        is_eligible: Arc::new(|_| true),
-        on_dial_error: Arc::new(|_, _| panic!("no candidate failed")),
-        on_attempt: Arc::new(|| {}),
-        on_winner: Arc::new(|| {}),
-        on_cancellation: Arc::new(|| {}),
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: |node: &Node| node.name != "later-denied",
+        is_eligible: |_: &Node| true,
+        on_dial_error: |_: &Node, _: &anyhow::Error| panic!("no candidate failed"),
+        stats: stats.clone(),
     };
     let winner = prepare_udp_plan(
         SelectionPlanMode::ColdUrlTest,
-        vec![candidate("allowed"), candidate("later-denied")],
+        &[candidate("allowed"), candidate("later-denied")],
         tokio::time::Instant::now() + Duration::from_secs(1),
         prepare,
         callbacks,
@@ -293,7 +316,7 @@ async fn unscheduled_policy_denial_does_not_veto_an_earlier_winner() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(winner.0.name, "allowed");
+    assert_eq!(winner.0, 0, "allowed row must win");
 }
 
 #[tokio::test(start_paused = true)]
@@ -334,41 +357,36 @@ async fn udp_disabled_capability_falls_back_but_explicit_policy_is_terminal() {
             .unwrap(),
         );
         let target = "127.0.0.1:443".parse().unwrap();
-        let prepare: UdpPrepare<(), Node> = Arc::new(move |_, node| {
-            let registry = registry.clone();
-            let generation = generation.clone();
-            Box::pin(async move {
-                registry
-                    .dial_udp_transport_speculative(
-                        generation,
-                        node.id,
-                        target,
-                        None,
-                        Duration::from_secs(1),
-                    )
-                    .await?;
-                Ok(())
-            })
-        });
+        let prepare = async |_: usize, node: &Node| {
+            registry
+                .dial_udp_transport_speculative(
+                    generation.clone(),
+                    node.id,
+                    target,
+                    None,
+                    Duration::from_secs(1),
+                )
+                .await?;
+            Ok(())
+        };
         let errors = Arc::new(AtomicUsize::new(0));
+        let stats = Arc::new(StatsManager::new());
         let callbacks = UdpStaggerCallbacks {
-            allows_target: Arc::new(move |node: &Node| {
-                honk_outbound::descriptor::udp_target_allowed(node, 443)
-            }),
-            is_eligible: Arc::new(|_| true),
+            on_stop: |_| {},
+            on_discard: |_, _| {},
+            allows_target: |node: &Node| honk_outbound::descriptor::udp_target_allowed(node, 443),
+            is_eligible: |_: &Node| true,
             on_dial_error: {
                 let errors = errors.clone();
-                Arc::new(move |_, _| {
-                    errors.fetch_add(1, Ordering::SeqCst);
-                })
+                move |_: &Node, _: &anyhow::Error| {
+                    errors.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
             },
-            on_attempt: Arc::new(|| {}),
-            on_winner: Arc::new(|| {}),
-            on_cancellation: Arc::new(|| {}),
+            stats: stats.clone(),
         };
         let result = prepare_udp_plan(
             SelectionPlanMode::ColdUrlTest,
-            vec![first, second],
+            &[first, second],
             tokio::time::Instant::now() + Duration::from_secs(1),
             prepare,
             callbacks,
@@ -381,7 +399,7 @@ async fn udp_disabled_capability_falls_back_but_explicit_policy_is_terminal() {
             assert_eq!(errors.load(Ordering::SeqCst), 0);
             assert_eq!(dials.load(Ordering::SeqCst), 0);
         } else {
-            assert_eq!(result.unwrap().unwrap().0.name, "fallback");
+            assert_eq!(result.unwrap().unwrap().0, 1, "fallback row must win");
             assert_eq!(errors.load(Ordering::SeqCst), 1);
             assert_eq!(dials.load(Ordering::SeqCst), 1);
         }
@@ -394,57 +412,129 @@ async fn unpolled_loser_is_cancelled_without_vetoing_ready_winner() {
     let release = Arc::new(parking_lot::Mutex::new(Some(release)));
     let released = Arc::new(parking_lot::Mutex::new(Some(released)));
     let loser_polls = Arc::new(AtomicUsize::new(0));
-    let cancellations = Arc::new(AtomicUsize::new(0));
-    let prepare: UdpPrepare<(), Node> = {
-        let loser_polls = Arc::clone(&loser_polls);
-        Arc::new(move |index, _| {
-            if index == 0 {
-                let released = released.lock().take().unwrap();
-                Box::pin(async move {
-                    released.await.unwrap();
-                    Ok(())
-                })
-            } else {
-                let loser_polls = Arc::clone(&loser_polls);
-                Box::pin(async move {
-                    loser_polls.fetch_add(1, Ordering::SeqCst);
-                    Err(honk_outbound::proxy::PacketRejection::Capacity.into())
-                })
-            }
-        })
-    };
+    let stats = Arc::new(StatsManager::new());
     let callbacks = UdpStaggerCallbacks {
-        // A wakes while the loser is admitted, before it is pushed.
-        allows_target: Arc::new(move |node: &Node| {
+        on_stop: |_| {},
+        on_discard: |_, _| {},
+        allows_target: move |node: &Node| {
             if node.name == "loser" {
                 let _ = release.lock().take().unwrap().send(());
             }
             true
-        }),
-        is_eligible: Arc::new(|_| true),
-        on_dial_error: Arc::new(|_, _| panic!("cancellation is health-neutral")),
-        on_attempt: Arc::new(|| {}),
-        on_winner: Arc::new(|| {}),
-        on_cancellation: {
-            let cancellations = Arc::clone(&cancellations);
-            Arc::new(move || {
-                cancellations.fetch_add(1, Ordering::SeqCst);
-            })
         },
+        is_eligible: |_: &Node| true,
+        on_dial_error: |_: &Node, _: &anyhow::Error| panic!("cancellation is health-neutral"),
+        stats: stats.clone(),
     };
-    let task = tokio::spawn(prepare_udp_plan(
-        SelectionPlanMode::ColdUrlTest,
-        vec![candidate("winner"), candidate("loser")],
-        tokio::time::Instant::now() + Duration::from_secs(1),
-        prepare,
-        callbacks,
-    ));
+    let task = {
+        let loser_polls = Arc::clone(&loser_polls);
+        tokio::spawn(async move {
+            let prepare = async |index: usize, _: &Node| {
+                if index == 0 {
+                    let released = released.lock().take().unwrap();
+                    released.await.unwrap();
+                    Ok(())
+                } else {
+                    loser_polls.fetch_add(1, Ordering::SeqCst);
+                    Err(honk_outbound::proxy::PacketRejection::Capacity.into())
+                }
+            };
+            let rows = [candidate("winner"), candidate("loser")];
+            prepare_udp_plan(
+                SelectionPlanMode::ColdUrlTest,
+                &rows,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                prepare,
+                callbacks,
+            )
+            .await
+        })
+    };
 
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_millis(30)).await;
     let winner = task.await.unwrap().unwrap().unwrap();
 
-    assert_eq!(winner.0.name, "winner");
+    assert_eq!(winner.0, 0, "unpolled loser cannot replace the winner");
     assert_eq!(loser_polls.load(Ordering::SeqCst), 0);
-    assert_eq!(cancellations.load(Ordering::SeqCst), 1);
+    assert_eq!(stats.udp_snapshot().stagger_cancellations, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_winner_crossing_deadline_is_explicitly_discarded() {
+    use std::cell::Cell;
+    let discarded = Cell::new(None);
+    let stopped = Cell::new(None);
+    let callbacks = UdpStaggerCallbacks {
+        allows_target: |_: &()| true,
+        is_eligible: |_: &()| true,
+        on_dial_error: |_: &(), _: &anyhow::Error| unreachable!(),
+        on_stop: |expired| stopped.set(Some(expired)),
+        on_discard: |value, expired| discarded.set(Some((value, expired))),
+        stats: Arc::new(StatsManager::new()),
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(5);
+    let winner = prepare_udp_plan(
+        SelectionPlanMode::Authoritative,
+        &[()],
+        deadline,
+        |_, _| async {
+            // Advance the clock in the same poll that returns the prepared value.
+            let mut advance = std::pin::pin!(tokio::time::advance(Duration::from_millis(10)));
+            assert!(futures::poll!(&mut advance).is_pending());
+            Ok(7)
+        },
+        callbacks,
+    )
+    .await
+    .unwrap();
+    assert!(winner.is_none());
+    assert_eq!(stopped.get(), Some(false));
+    assert_eq!(
+        discarded.get(),
+        Some((7, true)),
+        "late winner lost its deadline settlement"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_ready_loser_is_neutral_during_drain_or_after_losing_eligibility() {
+    use std::cell::Cell;
+    for drain in [false, true] {
+        let release = tokio::sync::Notify::new();
+        let eligible = Cell::new(true);
+        let discarded = Cell::new(None);
+        let callbacks = UdpStaggerCallbacks {
+            allows_target: |_: &usize| true,
+            is_eligible: |i: &usize| *i != 0 || eligible.get(),
+            on_dial_error: |_: &usize, _: &anyhow::Error| unreachable!(),
+            on_stop: |expired: bool| {
+                assert!(!expired);
+                release.notify_one();
+            },
+            on_discard: |i, expired| assert_eq!(discarded.replace(Some((i, expired))), None),
+            stats: Arc::new(StatsManager::new()),
+        };
+        let prepare = async |i: usize, _: &usize| {
+            if i == 0 {
+                if drain {
+                    release.notified().await;
+                } else {
+                    eligible.set(false);
+                }
+            }
+            Ok(i)
+        };
+        let winner = prepare_udp_plan(
+            SelectionPlanMode::ColdUrlTest,
+            &[0, 1],
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            prepare,
+            callbacks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner, Some((1, 1)));
+        assert_eq!(discarded.get(), Some((0, false)), "drain={drain}");
+    }
 }

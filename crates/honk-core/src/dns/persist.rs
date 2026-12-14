@@ -9,9 +9,13 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
-use super::cache::{CacheKey, DnsCacheService};
-use super::policy::PolicyId;
+use crate::dns::service::cache_control::Fence;
 use crate::state::cache::CacheDb;
+use honk_dns::cache::{
+    CacheKey, CachedEntry, DnsCacheService, PositivePublication, PublicationEpoch,
+};
+use honk_dns::ir::CompiledPipeline;
+use honk_dns::outcome::{OutcomeStatus, WinningView};
 
 mod codec;
 mod counters {
@@ -55,9 +59,18 @@ mod counters {
         pub(super) policy_mismatch: AtomicU64,
         pub(super) db_errors: AtomicU64,
         pub(super) write_attempts: AtomicU64,
+        #[cfg(test)]
+        pub(super) timed_parks: AtomicU64,
     }
 
     impl CounterSet {
+        pub(super) fn drop_oversize(&self) {
+            self.oversize.fetch_add(1, Ordering::Relaxed);
+            crate::stats::record_dns_event(crate::stats::DnsStatEvent::PersistenceDrop);
+            crate::stats::record_dns_event(crate::stats::DnsStatEvent::PersistenceOversizeDropped);
+            tracing::debug!(reason = "oversize", "DNS persistence write dropped");
+        }
+
         pub(super) fn snapshot(&self) -> PersistCounters {
             PersistCounters {
                 queued: self.queued.load(Ordering::Relaxed),
@@ -91,25 +104,24 @@ struct Put {
     epoch: u64,
     key: CacheKey,
     response: bytes::Bytes,
+    view: WinningView,
+    status: OutcomeStatus,
+    leaf: Arc<str>,
     expire_at_unix: u64,
 }
 
 enum Command {
     Put(Put),
-    Flush {
-        epoch: u64,
-        ack: oneshot::Sender<Result<(), PersistControlError>>,
-    },
-    #[cfg(any(feature = "native-api", test))]
     Invalidate {
         epoch: u64,
         selection: PersistInvalidation,
+        fence: Option<Arc<Fence>>,
         ack: oneshot::Sender<Result<(), PersistControlError>>,
     },
     Restore {
         cache: Arc<DnsCacheService>,
-        publication_epoch: super::cache::PublicationEpoch,
-        policy: Option<PolicyId>,
+        publication_epoch: PublicationEpoch,
+        pipeline: Arc<CompiledPipeline>,
         ack: oneshot::Sender<usize>,
     },
     Shutdown {
@@ -131,13 +143,8 @@ pub enum PersistControlError {
 
 pub(crate) enum PersistInvalidation {
     All,
-    #[cfg(any(feature = "native-api", test))]
     Keys(Vec<CacheKey>),
-    #[cfg(any(feature = "native-api", test))]
-    Name {
-        name: String,
-        types: Vec<u16>,
-    },
+    Name { name: String, types: Vec<u16> },
 }
 
 pub(crate) struct ReservedInvalidation<'a> {
@@ -145,70 +152,50 @@ pub(crate) struct ReservedInvalidation<'a> {
     persister: &'a DnsCachePersister,
 }
 
-pub(crate) struct PendingInvalidation {
-    receive: oneshot::Receiver<Result<(), PersistControlError>>,
-    #[cfg(test)]
-    gate: Option<FlushGate>,
-}
-
-impl ReservedInvalidation<'_> {
-    pub(crate) fn send(self, selection: PersistInvalidation) -> PendingInvalidation {
-        let epoch = self
-            .persister
+impl<'a> ReservedInvalidation<'a> {
+    pub(crate) fn send(
+        self,
+        selection: PersistInvalidation,
+        fence: Option<Arc<Fence>>,
+    ) -> impl Future<Output = Result<(), PersistControlError>> + use<'a> {
+        let writer = self.persister;
+        let epoch = writer
             .epoch
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |epoch| {
                 epoch.checked_add(1)
             })
             .expect("DNS persistence epoch exhausted")
             + 1;
-        let (ack, receive) = oneshot::channel();
-        let command = match selection {
-            PersistInvalidation::All => Command::Flush { epoch, ack },
-            #[cfg(any(feature = "native-api", test))]
-            selection => Command::Invalidate {
-                epoch,
-                selection,
-                ack,
-            },
-        };
-        self.persister
-            .counters
-            .queued
-            .fetch_add(1, Ordering::Relaxed);
-        self.permit.send(command);
-        PendingInvalidation {
-            receive,
-            #[cfg(test)]
-            gate: self
-                .persister
-                .flush_gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take(),
+        let (ack, mut receive) = oneshot::channel();
+        writer.counters.queued.fetch_add(1, Ordering::Relaxed);
+        let resume = fence.as_ref().map(Arc::downgrade);
+        self.permit.send(Command::Invalidate {
+            epoch,
+            selection,
+            fence,
+            ack,
+        });
+        async move {
+            let result = if writer.tx.is_closed() {
+                receive.try_recv().unwrap_or_else(|error| {
+                    Err(match error {
+                        oneshot::error::TryRecvError::Empty => PersistControlError::Closed,
+                        oneshot::error::TryRecvError::Closed => PersistControlError::AckDropped,
+                    })
+                })
+            } else {
+                receive
+                    .await
+                    .unwrap_or(Err(PersistControlError::AckDropped))
+            };
+            if let Err(error) = &result {
+                if let Some(fence) = resume.and_then(|weak| weak.upgrade()) {
+                    fence.acknowledge();
+                }
+                record_flush_failure(error);
+            }
+            result
         }
-    }
-}
-
-impl PendingInvalidation {
-    pub(crate) async fn complete(self) -> Result<(), PersistControlError> {
-        #[cfg(test)]
-        if let Some(gate) = self.gate {
-            gate.entered.notify_one();
-            gate.release
-                .acquire()
-                .await
-                .unwrap_or_else(|_| unreachable!("test flush gate remains open"))
-                .forget();
-        }
-        let result = self
-            .receive
-            .await
-            .map_err(|_| PersistControlError::AckDropped)
-            .and_then(std::convert::identity);
-        if let Err(error) = &result {
-            record_flush_failure(error);
-        }
-        result
     }
 }
 
@@ -218,14 +205,6 @@ pub struct DnsCachePersister {
     epoch: Arc<AtomicU64>,
     counters: Arc<CounterSet>,
     worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
-    #[cfg(test)]
-    flush_gate: Arc<Mutex<Option<FlushGate>>>,
-}
-
-#[cfg(test)]
-struct FlushGate {
-    entered: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for DnsCachePersister {
@@ -238,6 +217,21 @@ impl std::fmt::Debug for DnsCachePersister {
     }
 }
 
+impl PositivePublication for DnsCachePersister {
+    fn committed(&self, _: PublicationEpoch, key: &CacheKey, entry: &CachedEntry) {
+        self.save(key, entry);
+    }
+}
+
+pub(crate) fn question_matches(wire: &[u8], name: &str, types: &[u16]) -> bool {
+    honk_dns::wire::parse_dns_question(wire).is_some_and(|(domain, ty)| {
+        domain
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(name.trim_end_matches('.'))
+            && (types.is_empty() || types.contains(&ty))
+    })
+}
+
 impl DnsCachePersister {
     pub fn spawn(db: Arc<CacheDb>) -> Self {
         let (tx, rx) = mpsc::channel(COMMAND_CAPACITY);
@@ -245,33 +239,45 @@ impl DnsCachePersister {
         let worker_counters = Arc::clone(&counters);
         let handle = std::thread::Builder::new()
             .name("honk-dns-persist".to_string())
-            .spawn(move || worker::run(db, rx, worker_counters))
+            .spawn(move || worker::run(&db, rx, &worker_counters))
             .ok();
         Self {
             tx,
             epoch: Arc::new(AtomicU64::new(0)),
             counters,
             worker: Arc::new(Mutex::new(handle)),
-            #[cfg(test)]
-            flush_gate: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub(crate) fn save(&self, key: CacheKey, response: bytes::Bytes, expire_at_unix: u64) {
-        // Cannot fit once encoded; `receive_put` checks the exact size.
-        if response.len() > worker::MAX_ENTRY_BYTES {
-            self.counters.oversize.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(reason = "oversize", "DNS persistence write dropped");
+    fn save(&self, key: &CacheKey, entry: &CachedEntry) {
+        let answer = &entry.answer;
+        let response = answer.template.wire();
+        let Some(leaf) = &answer.leaf else {
+            return;
+        };
+        let remaining = answer
+            .fresh
+            .expires_at
+            .saturating_duration_since(tokio::time::Instant::now());
+        let ttl = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+        self.enqueue(Put {
+            epoch: self.epoch.load(Ordering::SeqCst),
+            key: key.clone(),
+            response,
+            view: answer.winning_view,
+            status: answer.status,
+            leaf: leaf.clone(),
+            expire_at_unix: unix_now().saturating_add(ttl),
+        });
+    }
+
+    fn enqueue(&self, put: Put) {
+        if put.response.len() > worker::MAX_ENTRY_BYTES {
+            self.counters.drop_oversize();
             return;
         }
-        let command = Command::Put(Put {
-            epoch: self.epoch.load(Ordering::SeqCst),
-            key,
-            response,
-            expire_at_unix,
-        });
         self.counters.queued.fetch_add(1, Ordering::Relaxed);
-        match self.tx.try_send(command) {
+        match self.tx.try_send(Command::Put(put)) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.counters.queued.fetch_sub(1, Ordering::Relaxed);
@@ -294,34 +300,24 @@ impl DnsCachePersister {
     pub async fn restore(
         &self,
         cache: Arc<DnsCacheService>,
-        policy: Option<PolicyId>,
+        pipeline: Arc<CompiledPipeline>,
     ) -> Result<usize, PersistControlError> {
         let (ack, receive) = oneshot::channel();
-        let publication_epoch = cache.publication_epoch();
+        let publication_epoch = cache.epoch();
         self.send_control(Command::Restore {
             cache,
             publication_epoch,
-            policy,
+            pipeline,
             ack,
         })
         .await?;
         receive.await.map_err(|_| PersistControlError::AckDropped)
     }
 
-    pub async fn restore_cache(
-        &self,
-        cache: &Arc<tokio::sync::Mutex<super::cache::DnsCache>>,
-        policy: Option<PolicyId>,
-    ) -> Result<usize, PersistControlError> {
-        let service = cache.lock().await.service();
-        self.restore(service, policy).await
-    }
-
     pub async fn flush(&self) -> Result<(), PersistControlError> {
         self.reserve_invalidation()
             .await?
-            .send(PersistInvalidation::All)
-            .complete()
+            .send(PersistInvalidation::All, None)
             .await
     }
 
@@ -337,25 +333,6 @@ impl DnsCachePersister {
             permit,
             persister: self,
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn gate_next_flush(
-        &self,
-    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>) {
-        let gate = (
-            Arc::new(tokio::sync::Notify::new()),
-            Arc::new(tokio::sync::Semaphore::new(0)),
-        );
-        let stored = FlushGate {
-            entered: Arc::clone(&gate.0),
-            release: Arc::clone(&gate.1),
-        };
-        *self
-            .flush_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stored);
-        gate
     }
 
     pub async fn shutdown(&self) -> Result<(), PersistControlError> {

@@ -23,15 +23,17 @@ fn pooled_runtime(
     outbound_runtime: Option<Arc<OutboundRuntimeRegistry>>,
 ) -> (Arc<DnsRuntime>, Retained) {
     let config = Config::default();
-    let dns_router = Arc::new(DnsRouter::new_from_dns_config(&config.dns).unwrap());
+    let dns_router = Arc::new(honk_config::dns::DnsConfig::clone(&config.dns));
     let traffic_router = Arc::new(Router::new(&[], "direct").unwrap());
     let pool = Arc::new(
-        UpstreamPool::new(&[], Arc::clone(&dns_router))
+        UpstreamPool::new(&[])
             .unwrap()
             .with_traffic_router_snapshot(Arc::clone(&traffic_router)),
     );
-    let cache = Arc::new(Mutex::new(DnsCache::new(32)));
-    let forwarder = Arc::new(DnsForwarder::new(pool.clone(), cache, dns_router));
+    let forwarder = {
+        let dns = (*(dns_router)).clone();
+        crate::dns::fixtures::bound(dns, pool.clone())
+    };
     let projection = Arc::new(RoutingProjectionSnapshot::new(
         generation,
         Arc::new(Router::new(&[], "direct").unwrap()),
@@ -42,7 +44,7 @@ fn pooled_runtime(
     };
     let runtime = DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(generation),
-        forwarder,
+        resources: forwarder,
         routing_projection: projection,
         outbound_runtime,
         transport: pool,
@@ -123,7 +125,7 @@ async fn snapshot_taken_before_release_stays_usable() {
         &retained.projection.upgrade().unwrap()
     ));
     assert_eq!(snapshot.generation().get(), 1);
-    drop(snapshot.cache().lock().await);
+    drop(snapshot.cache());
     drop(snapshot);
     assert!(retained.released());
     provider.shutdown().await;

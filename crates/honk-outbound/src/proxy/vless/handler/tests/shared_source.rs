@@ -35,7 +35,7 @@ fn runtime_for(
             8,
             8,
             1,
-            cfg!(feature = "flow-observation"),
+            true,
             None,
         )
         .unwrap()
@@ -117,7 +117,19 @@ async fn shared_uot_source_serves_two_destinations_and_releases_the_carrier() {
 
     let prepared = crate::proxy::ProxyRegistry::default_resolver()
         .unwrap()
-        .prepare_shared_source(Arc::clone(&runtime), sock(A), None, TIMEOUT, true)
+        .prepare_shared_source(
+            Arc::clone(&runtime),
+            sock(A),
+            None,
+            TIMEOUT,
+            true,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
+        )
         .await
         .unwrap();
     assert_capacity(&runtime);
@@ -165,7 +177,19 @@ async fn dropped_uot_preparation_sends_nothing_and_releases_the_carrier() {
     );
     let prepared = crate::proxy::ProxyRegistry::default_resolver()
         .unwrap()
-        .prepare_shared_source(Arc::clone(&runtime), sock(A), None, TIMEOUT, true)
+        .prepare_shared_source(
+            Arc::clone(&runtime),
+            sock(A),
+            None,
+            TIMEOUT,
+            true,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
+        )
         .await
         .unwrap();
     assert_capacity(&runtime);
@@ -176,14 +200,16 @@ async fn dropped_uot_preparation_sends_nothing_and_releases_the_carrier() {
 }
 
 #[tokio::test]
-async fn only_explicit_uot_and_h2_paths_are_shared_for_vless() {
-    assert!(
-        crate::proxy::ProxyRegistry::default_resolver()
-            .unwrap()
-            .has_shared_source(honk_config::types::NodeProtocol::VLess)
-    );
+async fn native_paths_refuse_before_io_but_xudp_prepares_its_source_carrier() {
+    let registry = crate::proxy::ProxyRegistry::default_resolver().unwrap();
     let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = unused.local_addr().unwrap().port();
+    let context = crate::proxy::SharedSourceContext {
+        domain_id: 0,
+        client: "127.0.0.1:4567".parse().unwrap(),
+        reply_destination: None,
+        packet_source: None,
+    };
     for (encoding, multiplex, target) in [
         (
             honk_config::node::VlessUdpEncoding::Auto,
@@ -195,21 +221,16 @@ async fn only_explicit_uot_and_h2_paths_are_shared_for_vless() {
             honk_config::node::VlessMultiplex::Off,
             "198.51.100.10:5301",
         ),
-        (
-            honk_config::node::VlessUdpEncoding::Xudp,
-            honk_config::node::VlessMultiplex::Off,
-            "198.51.100.10:5301",
-        ),
     ] {
         let (generation, runtime) = runtime_for(port, encoding, multiplex);
-        let error = crate::proxy::ProxyRegistry::default_resolver()
-            .unwrap()
+        let error = registry
             .prepare_shared_source(
                 runtime,
                 sock(target),
                 None,
                 std::time::Duration::from_millis(500),
                 false,
+                context,
             )
             .await
             .unwrap_err();
@@ -222,6 +243,30 @@ async fn only_explicit_uot_and_h2_paths_are_shared_for_vless() {
             .is_err(),
         "policy rejection must precede any carrier dial"
     );
+    let (generation, runtime) = runtime_for(
+        port,
+        honk_config::node::VlessUdpEncoding::Xudp,
+        honk_config::node::VlessMultiplex::Off,
+    );
+    let target = sock("198.51.100.10:5301");
+    assert_eq!(
+        registry.shared_source_key(&runtime, target.port()),
+        Some(crate::proxy::SharedSourceKey::Vless(
+            honk_config::node::VlessUdpPath::Xudp
+        ))
+    );
+    let prepared = registry
+        .prepare_shared_source(Arc::clone(&runtime), target, None, TIMEOUT, false, context)
+        .await
+        .unwrap();
+    let (_connection, _) = tokio::time::timeout(TIMEOUT, unused.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_capacity(&runtime);
+    drop(prepared);
+    carrier_released(&runtime).await;
+    generation.shutdown().await;
 }
 
 async fn read_until(recv: &mut h2::RecvStream, body: &mut bytes::BytesMut, len: usize) {
@@ -301,7 +346,19 @@ async fn shared_h2_source_publishes_on_commit_and_shares_the_pooled_carrier() {
     let pool = runtime.vless_h2_pool().unwrap();
     let first = crate::proxy::ProxyRegistry::default_resolver()
         .unwrap()
-        .prepare_shared_source(Arc::clone(&runtime), sock(A), None, TIMEOUT, true)
+        .prepare_shared_source(
+            Arc::clone(&runtime),
+            sock(A),
+            None,
+            TIMEOUT,
+            true,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -311,14 +368,33 @@ async fn shared_h2_source_publishes_on_commit_and_shares_the_pooled_carrier() {
     );
     let first = first.commit().await.unwrap();
     assert_eq!(pool.live_session_count(), 1);
-    let second = crate::proxy::ProxyRegistry::default_resolver()
-        .unwrap()
-        .prepare_shared_source(Arc::clone(&runtime), sock(A), None, TIMEOUT, false)
-        .await
-        .unwrap()
-        .commit()
-        .await
-        .unwrap();
+    let (opener, events) = crate::proxy::request_observation_support::observed();
+    let second = opener
+        .scope(async {
+            crate::proxy::ProxyRegistry::default_resolver()
+                .unwrap()
+                .prepare_shared_source(
+                    Arc::clone(&runtime),
+                    sock(A),
+                    None,
+                    TIMEOUT,
+                    false,
+                    crate::proxy::SharedSourceContext {
+                        domain_id: 0,
+                        client: "127.0.0.1:4567".parse().unwrap(),
+                        reply_destination: None,
+                        packet_source: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .commit()
+                .await
+                .unwrap()
+        })
+        .await;
+    drop(opener);
+    let opener_released_before_status = Arc::strong_count(&events) == 1;
     assert_eq!(
         pool.live_session_count(),
         1,
@@ -338,6 +414,18 @@ async fn shared_h2_source_publishes_on_commit_and_shares_the_pooled_carrier() {
         let (size, peer) = transport.recv_packet(&mut buffer).await.unwrap();
         assert_eq!((&buffer[..size], peer), (&b"cc"[..], sock(C)));
     }
+    assert_eq!(
+        crate::proxy::request_observation_support::milestones(
+            &events.lock(),
+            crate::runtime::flow_observation::Milestone::TargetConfirmed
+        ),
+        0,
+        "shared status must not confirm the opener"
+    );
+    assert!(
+        opener_released_before_status,
+        "the live association retained its opener while waiting for status"
+    );
     drop((first, second));
     generation.shutdown().await;
     tokio::time::timeout(std::time::Duration::from_secs(2), server)
@@ -366,7 +454,19 @@ async fn dropped_h2_preparation_leaves_the_pool_empty() {
     let pool = runtime.vless_h2_pool().unwrap();
     let prepared = crate::proxy::ProxyRegistry::default_resolver()
         .unwrap()
-        .prepare_shared_source(Arc::clone(&runtime), sock(A), None, TIMEOUT, true)
+        .prepare_shared_source(
+            Arc::clone(&runtime),
+            sock(A),
+            None,
+            TIMEOUT,
+            true,
+            crate::proxy::SharedSourceContext {
+                domain_id: 0,
+                client: "127.0.0.1:4567".parse().unwrap(),
+                reply_destination: None,
+                packet_source: None,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(pool.live_session_count(), 0);

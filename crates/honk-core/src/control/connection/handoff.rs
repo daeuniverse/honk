@@ -1,7 +1,7 @@
-#[cfg(feature = "native-api")]
 use super::observation::ConnectionObservation;
 use super::routing::RoutingDecision;
 use crate::control::*;
+use crate::observe::flows::kernel::{CapturedKernelRoute, KernelRouteGap};
 use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
@@ -39,7 +39,7 @@ pub(crate) fn build_tuples_key(
 }
 
 /// The original numeric owner survives sniffing and explicitly selected replacements.
-pub(super) struct UdpGroupProof {
+pub(in crate::control) struct UdpGroupProof {
     slot: u8,
     generation: u64,
     plan: Arc<routing_matcher::RoutingPushPlan>,
@@ -69,7 +69,7 @@ fn check_udp_group(
 }
 
 /// Result from the eBPF routing handoff map lookup.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(in crate::control) struct HandoffResult {
     pub(super) outbound: u8,
     pub(super) mark: u32,
@@ -80,13 +80,13 @@ pub(in crate::control) struct HandoffResult {
     pub(super) mac: [u8; 6],
     pub(super) pname: [u8; 16],
     pub(super) pid: u32,
-    #[cfg(feature = "native-api")]
+
     pub(super) trace_id: u32,
-    #[cfg(feature = "native-api")]
-    pub(super) capture: Option<crate::observe::flows::kernel::CapturedKernelRoute>,
-    #[cfg(feature = "native-api")]
-    pub(super) capture_gap: Option<&'static str>,
+    pub(super) capture: Option<Box<CapturedKernelRoute>>,
+    pub(super) capture_gap: Option<KernelRouteGap>,
 }
+
+const _: () = assert!(size_of::<HandoffResult>() <= 64);
 
 impl From<RoutingHandoffEntry> for HandoffResult {
     fn from(entry: RoutingHandoffEntry) -> Self {
@@ -100,61 +100,58 @@ impl From<RoutingHandoffEntry> for HandoffResult {
             mac: entry.result.mac,
             pname: entry.result.pname,
             pid: entry.result.pid,
-            #[cfg(feature = "native-api")]
             trace_id: entry.trace_id,
-            #[cfg(feature = "native-api")]
             capture: None,
-            #[cfg(feature = "native-api")]
-            capture_gap: Some("kernel_trace_not_captured"),
+            capture_gap: Some(KernelRouteGap::NotCaptured),
         }
     }
 }
 
 impl HandoffResult {
-    fn captured(
+    pub(in crate::control) fn captured(
         backend: &dyn crate::ebpf::EbpfBackend,
         key: &TuplesKey,
         entry: RoutingHandoffEntry,
-        #[cfg(feature = "native-api")] observation: &ConnectionObservation,
+        observation: &ConnectionObservation,
+        packet_trace_id: Option<u32>,
     ) -> Self {
-        let handoff = Self::from(entry);
-        #[cfg(feature = "native-api")]
+        let mut handoff = Self::from(entry);
+        if key.l4proto == 17
+            && handoff.decision_token == 0
+            && packet_trace_id != Some(handoff.trace_id)
+        {
+            // A queued socket datagram cannot identify a later token-zero tuple incarnation.
+            handoff.trace_id = 0;
+            handoff.capture_gap = Some(KernelRouteGap::HandoffAmbiguous);
+            return handoff;
+        }
         if !observation.is_recording() {
             return handoff;
         }
-        #[cfg(feature = "native-api")]
-        let handoff = {
-            let mut handoff = handoff;
-            match backend.capture_kernel_route(key, (&entry).into()) {
-                Ok(mut capture) => {
-                    if key.dst_port != 53
-                        && !(key.l4proto == 17
-                            && honk_ebpf_common::conn::is_stateless_udp_ports(
-                                key.src_port,
-                                key.dst_port,
-                            ))
-                    {
-                        let state = backend.conn_state_lookup(key);
-                        if !state.ok().flatten().is_some_and(|state| {
-                            state.incarnation == entry.incarnation
-                                && state.trace_id == entry.trace_id
-                                && state.decision_token == entry.result.decision_token
-                        }) {
-                            capture.gap = Some("kernel_trace_conn_incarnation_mismatch");
-                            capture.ambiguous = true;
-                        }
+        match backend.capture_kernel_route(key, (&entry).into()) {
+            Ok(mut capture) => {
+                if key.dst_port != 53
+                    && !(key.l4proto == 17
+                        && honk_ebpf_common::conn::is_stateless_udp_ports(
+                            key.src_port,
+                            key.dst_port,
+                        ))
+                {
+                    let state = backend.conn_state_lookup(key);
+                    if !state.ok().flatten().is_some_and(|state| {
+                        state.incarnation == entry.incarnation
+                            && state.trace_id == entry.trace_id
+                            && state.decision_token == entry.result.decision_token
+                    }) {
+                        capture.gap = Some(KernelRouteGap::ConnIncarnationMismatch);
+                        capture.ambiguous = true;
                     }
-                    handoff.capture_gap = capture.gap;
-                    handoff.capture = Some(capture);
                 }
-                Err(gap) => {
-                    handoff.capture_gap = Some(gap);
-                }
+                handoff.capture_gap = capture.gap.take();
+                handoff.capture = Some(Box::new(capture));
             }
-            handoff
-        };
-        #[cfg(not(feature = "native-api"))]
-        let _ = (backend, key);
+            Err(gap) => handoff.capture_gap = Some(gap),
+        }
         handoff
     }
     /// Convert the eBPF process name byte array to an optional string: bytes
@@ -173,11 +170,10 @@ impl HandoffResult {
     /// Resolve the process executable path from /proc. The process may have
     /// exited between the cgroup hook and now — any failure just omits the
     /// field. Off the runtime workers: even a /proc readlink is blocking I/O.
-    pub(super) async fn process_path(&self) -> Option<String> {
-        if self.pid == 0 {
+    pub(super) async fn process_path(pid: u32) -> Option<String> {
+        if pid == 0 {
             return None;
         }
-        let pid = self.pid;
         tokio::task::spawn_blocking(move || {
             std::fs::read_link(format!("/proc/{pid}/exe"))
                 .ok()
@@ -188,14 +184,8 @@ impl HandoffResult {
         .flatten()
     }
 
-    /// Return the eBPF source MAC bytes when present (non-zero).
-    pub(crate) fn mac_bytes(&self) -> Option<[u8; 6]> {
-        (self.mac != [0u8; 6]).then_some(self.mac)
-    }
-
-    /// Convert the eBPF MAC address to canonical lower-case colon form.
-    pub(super) fn mac_address(&self) -> Option<String> {
-        self.mac_bytes().map(crate::routing::format_mac)
+    pub(super) fn mac_address(&self) -> Option<[u8; 6]> {
+        (self.mac != [0; 6]).then_some(self.mac)
     }
 }
 
@@ -355,7 +345,7 @@ pub(in crate::control) struct TcpFlowGuard {
     pin: FlowPin,
     retirement: Arc<crate::control::retirement_worker::RetirementPort>,
     tracker: Arc<ConnectionTracker>,
-    tracker_id: Option<String>,
+    tracker_id: Option<uuid::Uuid>,
     ack: RetireAck,
 }
 
@@ -408,7 +398,7 @@ impl TcpFlowGuard {
         &mut self,
         make_entry: impl FnOnce() -> crate::connection_tracker::ConnectionEntry,
         owner: crate::connection_tracker::ConnectionOwner,
-    ) -> Option<String> {
+    ) -> Option<uuid::Uuid> {
         assert!(
             self.tracker_id.is_none(),
             "TCP flow tracker attached more than once"
@@ -417,7 +407,7 @@ impl TcpFlowGuard {
             return None;
         }
         let id = self.tracker.register_owned(make_entry(), owner);
-        self.tracker_id = Some(id.clone());
+        self.tracker_id = Some(id);
         Some(id)
     }
 
@@ -469,11 +459,89 @@ impl Drop for TcpFlowGuard {
     }
 }
 
-pub(super) struct ModeDecision {
-    pub(super) name: String,
-    pub(super) constraint: crate::control::reload::OutboundConstraint,
-    #[cfg(feature = "native-api")]
-    pub(super) group_id: Option<String>,
+#[derive(Clone, Debug)]
+pub(in crate::control) struct ModeDecision {
+    pub(in crate::control) name: String,
+    pub(in crate::control) constraint: crate::control::reload::OutboundConstraint,
+    pub(in crate::control) group_id: Option<String>,
+}
+
+impl ModeDecision {
+    fn passthrough(name: String, constraint: crate::control::reload::OutboundConstraint) -> Self {
+        Self {
+            name,
+            constraint,
+            group_id: None,
+        }
+    }
+}
+
+impl ModeDecision {
+    pub(in crate::control) fn named_builtin(name: &str) -> Option<OutboundIndex> {
+        match name {
+            "direct" => Some(OutboundIndex::Direct),
+            "block" => Some(OutboundIndex::Block),
+            _ => None,
+        }
+    }
+
+    pub(in crate::control) fn builtin_outbound(&self) -> Option<OutboundIndex> {
+        if self.group_id.is_some() {
+            return None;
+        }
+        match self.constraint {
+            OutboundConstraint::Any => Self::named_builtin(&self.name),
+            OutboundConstraint::Node(id) if id == honk_config::config::DIRECT_NODE_ID => {
+                Some(OutboundIndex::Direct)
+            }
+            OutboundConstraint::Node(id) if id == honk_config::config::BLOCK_NODE_ID => {
+                Some(OutboundIndex::Block)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl ModeDecision {
+    fn apply_native_override(
+        &mut self,
+        state: &crate::mode::ModeState,
+        must: bool,
+        config: &Config,
+        catalog: Option<&crate::observe::catalog::CatalogIdentity>,
+    ) {
+        use crate::mode::ModeOverride;
+        if must || self.name == "block" || state.is_rule() {
+            return;
+        }
+        if state.is_direct() {
+            self.name = "direct".into();
+            self.constraint = OutboundConstraint::Any;
+            return;
+        }
+        let Some(catalog) = catalog else {
+            self.name = "block".into();
+            self.constraint = OutboundConstraint::Any;
+            return;
+        };
+        (self.name, self.constraint) =
+            match state.native_override(&self.name, must, config, &catalog.groups) {
+                ModeOverride::Unchanged => return,
+                ModeOverride::Direct => ("direct".into(), OutboundConstraint::Any),
+                ModeOverride::Block => ("block".into(), OutboundConstraint::Any),
+                ModeOverride::Node { id, .. } if id == honk_config::config::DIRECT_NODE_ID => {
+                    ("direct".into(), OutboundConstraint::Any)
+                }
+                ModeOverride::Node { id, .. } if id == honk_config::config::BLOCK_NODE_ID => {
+                    ("block".into(), OutboundConstraint::Any)
+                }
+                ModeOverride::Node { id, name } => (name, OutboundConstraint::Node(id)),
+                ModeOverride::Group(name) => {
+                    self.group_id = catalog.groups.get(&name).cloned();
+                    (name, OutboundConstraint::Group)
+                }
+            };
+    }
 }
 
 impl ControlPlaneHandle {
@@ -481,15 +549,15 @@ impl ControlPlaneHandle {
     /// delivery behind the blocking pool used to resolve it.
     pub(super) fn spawn_process_path_enrichment(
         &self,
-        conn_id: String,
+        conn_id: uuid::Uuid,
         handoff: Option<&HandoffResult>,
     ) {
-        let Some(handoff) = handoff.filter(|handoff| handoff.pid != 0).cloned() else {
+        let Some(pid) = handoff.map(|handoff| handoff.pid).filter(|pid| *pid != 0) else {
             return;
         };
         let tracker = Arc::clone(&self.connection_tracker);
         tokio::spawn(async move {
-            if let Some(process_path) = handoff.process_path().await {
+            if let Some(process_path) = HandoffResult::process_path(pid).await {
                 tracker.update_process_path(&conn_id, process_path);
             }
         });
@@ -506,12 +574,12 @@ impl ControlPlaneHandle {
     #[cfg(test)]
     pub(in crate::control) fn resolve_udp_handoff_group(
         &self,
-        backend: &dyn EbpfBackend,
+        backend: &dyn crate::ebpf::EbpfBackend,
         outbound: u8,
         supplied: u64,
     ) -> anyhow::Result<String> {
         Ok(self
-            .capture_udp_group(backend, outbound, supplied)?
+            .capture_udp_group(outbound, supplied, backend.routing_policy_generation())?
             .name()
             .to_owned())
     }
@@ -519,16 +587,16 @@ impl ControlPlaneHandle {
     /// Capture the original slot under the backend read that verified the UDP owner.
     pub(super) fn capture_udp_group(
         &self,
-        backend: &dyn EbpfBackend,
         slot: u8,
         generation: u64,
+        published: u64,
     ) -> anyhow::Result<UdpGroupProof> {
-        let manager = self.group_manager.read();
         let routing = self.active_routing_plan.read();
-        if generation > backend.routing_policy_generation() {
+        let current = self.published.load();
+        if generation > published {
             return Err(honk_outbound::proxy::PacketRejection::Cancelled.into());
         }
-        check_udp_group(&manager, &routing, slot, generation, None)?;
+        check_udp_group(&current.group_manager, &routing, slot, generation, None)?;
         Ok(UdpGroupProof {
             slot,
             generation,
@@ -536,16 +604,13 @@ impl ControlPlaneHandle {
         })
     }
 
-    pub(super) fn revalidate_udp_group(
-        &self,
-        manager: &GroupManager,
-        original: &UdpGroupProof,
-    ) -> anyhow::Result<()> {
+    pub(super) fn revalidate_udp_group(&self, original: &UdpGroupProof) -> anyhow::Result<()> {
         // The upper bound was checked against the monotone kernel generation at capture.
         let routing = self.active_routing_plan.read();
+        let current = self.published.load();
         let expected_name = (!Arc::ptr_eq(&routing.plan, &original.plan)).then(|| original.name());
         check_udp_group(
-            manager,
+            &current.group_manager,
             &routing,
             original.slot,
             original.generation,
@@ -554,7 +619,7 @@ impl ControlPlaneHandle {
     }
 
     /// A staged node has no kernel group slot. Only a selected group can bind a user slot.
-    #[cfg(any(feature = "ebpf", test))]
+    #[cfg(any(feature = "legacy-tc", test))]
     pub(in crate::control) fn staged_udp_outbound(
         &self,
         config: &Config,
@@ -563,9 +628,7 @@ impl ControlPlaneHandle {
         constraint: OutboundConstraint,
     ) -> anyhow::Result<u8> {
         match constraint {
-            #[cfg(all(feature = "native-api", any(feature = "clash-api", test)))]
             OutboundConstraint::Node(_) => return Ok(OutboundIndex::ControlPlaneRouting as u8),
-            #[cfg(feature = "native-api")]
             OutboundConstraint::Unavailable => anyhow::bail!("UDP selection owner is unavailable"),
             OutboundConstraint::Any => match name {
                 "direct" => return Ok(OutboundIndex::Direct as u8),
@@ -589,110 +652,58 @@ impl ControlPlaneHandle {
         }
     }
 
-    /// Read immutable UDP admission metadata without consuming tuple ownership.
-    /// The caller carries its original incarnation through deferred admission.
     pub(super) async fn lookup_udp_handoff(
         &self,
         tuples: &TuplesKey,
         owner: crate::ebpf::UdpFlowOwner,
-        #[cfg(feature = "native-api")] observation: &ConnectionObservation,
-    ) -> anyhow::Result<(Option<HandoffResult>, Option<UdpGroupProof>)> {
-        let backend = self.ebpf.read().await;
-        let (entry, cached_group) = backend.verify_udp_admission(tuples, owner)?;
-        let entry = entry.filter(|entry| {
-            tuples.dst_port != 53
-                || owner.token != 0
-                || (entry.result.outbound == OutboundIndex::ControlPlaneRouting as u8
-                    && entry.result.must == 0)
-        });
-        let Some(entry) = entry else {
-            // No auxiliary record means no generation proof. Do not manufacture a handoff.
-            let group = cached_group
-                .map(|slot| self.capture_udp_group(backend.as_ref(), slot, 0))
-                .transpose()?;
-            return Ok((None, group));
-        };
-        let group = if (OutboundIndex::UserBase as u8..OutboundIndex::MustRules as u8)
-            .contains(&entry.result.outbound)
-        {
-            Some(self.capture_udp_group(
-                backend.as_ref(),
-                entry.result.outbound,
-                entry.routing_generation,
-            )?)
-        } else {
-            None
-        };
-        let handoff = HandoffResult::captured(
-            backend.as_ref(),
-            tuples,
-            entry,
-            #[cfg(feature = "native-api")]
-            observation,
-        );
-        Ok((Some(handoff), group))
+        observation: &ConnectionObservation,
+        packet_trace_id: Option<u32>,
+    ) -> anyhow::Result<crate::ebpf::UdpAdmissionFacts<HandoffResult, UdpGroupProof>> {
+        TcKernelController::require(&self.tc_kernel)?
+            .verify_udp_handoff(
+                tuples,
+                owner,
+                |slot, generation, published| self.capture_udp_group(slot, generation, published),
+                observation,
+                packet_trace_id,
+            )
+            .await
     }
-
-    /// sock_ops publishes a child's proof after the kernel queued it; measured on x86 the gap is
-    /// under 20 us, so a few millisecond-granular retries cover it without delaying a real refusal.
-    const CHILD_PROOF_RETRIES: u32 = 3;
-    const CHILD_PROOF_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1);
 
     pub(in crate::control) async fn adopt_tcp_flow(
         &self,
         stream: TcpStream,
         tuples: TuplesKey,
-        #[cfg(feature = "native-api")] observation: &ConnectionObservation,
+        observation: &ConnectionObservation,
     ) -> anyhow::Result<(TcpFlowGuard, Option<HandoffResult>)> {
-        use std::os::fd::AsFd;
-        let mut retries = Self::CHILD_PROOF_RETRIES;
-        let (backend, adoption) = loop {
-            let backend = self.ebpf.read().await;
-            match backend.adopt_tcp(
-                stream.as_fd(),
-                &tuples,
-                Arc::clone(&self.retirement.pin_errors),
-            ) {
-                Err(error) if retries > 0 && error.is::<crate::ebpf::TcpChildProofPending>() => {
-                    retries -= 1;
-                    drop(backend);
-                    tokio::time::sleep(Self::CHILD_PROOF_RETRY_DELAY).await;
-                }
-                result => break (backend, result?),
-            }
-        };
-        // The local pin joins the native pin before releasing backendR.
-        let flow = TcpFlowGuard::new(
-            stream,
-            tuples,
-            adoption.incarnation,
-            Arc::clone(&self.tcp_flow_pins),
-            Arc::clone(&self.connection_tracker),
-            Arc::clone(&self.retirement),
-            adoption.pin,
-        );
-        let handoff = adoption.handoff.map(|entry| {
-            HandoffResult::captured(
-                backend.as_ref(),
-                &tuples,
-                entry,
-                #[cfg(feature = "native-api")]
+        TcKernelController::require(&self.tc_kernel)?
+            .adopt_tcp(
+                stream,
+                tuples,
+                &self.retirement.pin_errors,
+                |stream, incarnation, pin| {
+                    TcpFlowGuard::new(
+                        stream,
+                        tuples,
+                        incarnation,
+                        Arc::clone(&self.tcp_flow_pins),
+                        Arc::clone(&self.connection_tracker),
+                        Arc::clone(&self.retirement),
+                        pin,
+                    )
+                },
                 observation,
             )
-        });
-        Ok((flow, handoff))
+            .await
     }
 
-    pub(super) async fn outbound_index_to_name(&self, index: u8) -> String {
+    pub(super) fn outbound_index_to_name(config: &Config, index: u8) -> String {
         match OutboundIndex::from_user(index as u32) {
             OutboundIndex::Direct => "direct".into(),
             OutboundIndex::Block => "block".into(),
             OutboundIndex::MustRules => "must_rules".into(),
             OutboundIndex::ControlPlaneRouting => "control_plane_routing".into(),
             _ => {
-                let config = self.config.read().await;
-                // Map user index back to the group name (same order as
-                // outbound_name_to_id above).
                 let user_idx = index.saturating_sub(OutboundIndex::UserBase as u8);
                 config
                     .groups
@@ -703,117 +714,90 @@ impl ControlPlaneHandle {
         }
     }
 
-    /// Clash mode override (approximate clash semantics), applied after the
-    /// eBPF handoff / userspace Router produced an outbound and before
-    /// the outbound dial plan is resolved:
-    ///
-    /// - mode `Direct` forces `direct`;
-    /// - mode `Global` forces the current GLOBAL selection (a group or node
-    ///   name, resolved via the normal path; when it resolves to nothing the
-    ///   original routing result is kept);
-    /// - `block` results and `must` results (dae `(must)` rules / eBPF
-    ///   handoff must flag) are never overridden — both are final routing
-    ///   decisions that mode switches must not bypass.
+    /// Apply the published mode after routing. Native Global pins a group or node
+    /// identity. Legacy Global keeps the routed outbound if its name disappears.
+    /// A `must` result or `block` is final in every mode.
     ///
     /// The route's rule mark survives only on a routed `direct` flow that
     /// remains `direct`.
-    pub(super) async fn apply_mode_override(
+    pub(super) fn apply_mode_override(
         &self,
+        published: &PublishedGeneration,
         route: &mut RoutingDecision,
         constraint: OutboundConstraint,
     ) -> ModeDecision {
-        let decision = self
-            .mode_override(route.outbound.clone(), route.must, constraint)
-            .await;
-        if matches!(constraint, OutboundConstraint::Group) {
-            route.mark = None;
-        }
-        let replacement = (decision.name != route.outbound).then(|| decision.name.clone());
-        route.apply_final_outbound(replacement);
+        let state = self.mode_state.as_ref().map(|state| state.read());
+        let decision = resolve_mode_decision(
+            state.as_deref(),
+            &published.config,
+            published.catalog.as_deref(),
+            route.outbound.clone(),
+            route.must,
+            constraint,
+        );
+        route.apply_mode_decision(&decision);
         decision
     }
+}
 
-    /// Preserve exact native target identity until the selected generation is pinned.
-    async fn mode_override(
-        &self,
-        outbound_name: String,
-        must: bool,
-        constraint: OutboundConstraint,
-    ) -> ModeDecision {
-        let mut result = ModeDecision {
-            name: outbound_name,
-            constraint,
-            #[cfg(feature = "native-api")]
-            group_id: None,
-        };
-        let Some(mode_state) = &self.mode_state else {
-            return result;
-        };
-        if must || result.name == "block" {
-            return result;
-        }
-        let state = mode_state.read().clone();
-        #[cfg(all(feature = "native-api", any(feature = "clash-api", test)))]
-        if state.is_native() {
-            let config = self.config.read().await;
-            let state = mode_state.read().clone();
-            let Some(native) = &self.native else {
-                result.name = "block".into();
-                result.constraint = OutboundConstraint::Any;
-                return result;
-            };
-            let catalog = native.catalog.snapshot();
-            match state.native_override(&result.name, must, &config, &catalog.groups) {
-                crate::mode::ModeOverride::Unchanged => {}
-                crate::mode::ModeOverride::Direct => {
-                    result.name = "direct".into();
-                    result.constraint = OutboundConstraint::Any;
-                }
-                crate::mode::ModeOverride::Block => {
-                    result.name = "block".into();
-                    result.constraint = OutboundConstraint::Any;
-                }
-                crate::mode::ModeOverride::Node(id) => {
-                    result.name = config
-                        .nodes
-                        .iter()
-                        .find(|node| node.id == id)
-                        .expect("validated mode target")
-                        .name
-                        .clone();
-                    result.constraint = crate::control::reload::OutboundConstraint::Node(id);
-                }
-                crate::mode::ModeOverride::Group(name) => {
-                    result.group_id = catalog.groups.get(&name).cloned();
-                    // The validated catalog target supersedes any incoming handoff.
-                    result.constraint = OutboundConstraint::Any;
-                    result.name = name;
-                }
-            }
-            return result;
-        }
-        let selection = state.global_selection();
-        let selection_resolvable = if state.is_global() && !selection.is_empty() {
-            let config = self.config.read().await;
-            matches!(selection, "direct" | "block")
-                || config.groups.iter().any(|group| group.name == selection)
-                || config.nodes.iter().any(|node| node.name == selection)
-        } else {
-            false
-        };
-        result.name = state.override_outbound(&result.name, false, selection_resolvable);
-        if state.is_direct() || selection_resolvable || result.name == "block" {
-            result.constraint = OutboundConstraint::Any;
-        }
-        result
+fn resolve_mode_decision(
+    state: Option<&crate::mode::ModeState>,
+    config: &honk_config::Config,
+    catalog: Option<&crate::observe::catalog::CatalogIdentity>,
+    outbound: String,
+    must: bool,
+    constraint: OutboundConstraint,
+) -> ModeDecision {
+    let mut result = ModeDecision::passthrough(outbound, constraint);
+    let Some(state) = state else {
+        return result;
+    };
+    if must || result.name == "block" {
+        return result;
     }
+    if state.is_native() {
+        result.apply_native_override(state, must, config, catalog);
+        return result;
+    }
+    let selection = state.global_selection();
+    let resolvable = state.is_global()
+        && !selection.is_empty()
+        && (matches!(selection, "direct" | "block")
+            || config.groups.iter().any(|group| group.name == selection)
+            || config.nodes.iter().any(|node| node.name == selection));
+    result.name = state.override_outbound(&result.name, must, resolvable);
+    if state.is_direct() || resolvable || result.name == "block" {
+        result.constraint = OutboundConstraint::Any;
+    }
+    result
+}
+
+pub(in crate::control) fn mode_decision(
+    state: Option<&crate::mode::ModeState>,
+    config: &honk_config::Config,
+    catalog: Option<&crate::observe::catalog::CatalogIdentity>,
+    outbound: String,
+    must: bool,
+) -> ModeDecision {
+    resolve_mode_decision(
+        state,
+        config,
+        catalog,
+        outbound,
+        must,
+        OutboundConstraint::Any,
+    )
 }
 
 #[cfg(test)]
 #[path = "tcp_flow_lifecycle_tests.rs"]
 mod tcp_flow_lifecycle_tests;
 
-#[cfg(all(test, feature = "native-api"))]
+#[cfg(test)]
+#[path = "handoff_mode_tests.rs"]
+mod handoff_mode_tests;
+
+#[cfg(test)]
 #[test]
 fn handoff_capture_follows_admission_without_changing_authority() {
     let backend = crate::ebpf::mock::MockEbpfBackend::new();
@@ -825,21 +809,36 @@ fn handoff_capture_follows_admission_without_changing_authority() {
             ..Default::default()
         },
         routing_generation: 9,
+        trace_id: 31,
         ..Default::default()
     };
-    for admitted in [false, true] {
-        let native =
-            crate::native_api::observation::NativeObservation::new(&honk_config::Config::default());
-        native.core.flows.set_recording(admitted);
-        let observation = ConnectionObservation::begin(
-            Some(&native.core),
-            crate::observe::vocab::Network::Tcp,
+    for (admitted, l4proto, packet_trace_id, trace_id, gap) in [
+        (false, 6, None, 31, "kernel_trace_not_captured"),
+        (true, 6, None, 31, "kernel_trace_sidecar_missing"),
+        (true, 17, Some(30), 0, "kernel_handoff_ambiguous"),
+    ] {
+        let native = crate::observe::test_support::observation(&honk_config::Config::default());
+        native.flows.set_recording(admitted);
+        let observation = ConnectionObservation::begin_in(
+            Some(&native),
+            if l4proto == 17 {
+                crate::observe::vocab::Network::Udp
+            } else {
+                crate::observe::vocab::Network::Tcp
+            },
             "127.0.0.1:31000".parse().unwrap(),
             "127.0.0.1:443".parse().unwrap(),
+            None,
         );
-        native.core.flows.set_recording(!admitted);
-        let result = HandoffResult::captured(&backend, &TuplesKey::default(), entry, &observation);
-        assert_eq!(result.capture_gap, Some("kernel_trace_not_captured"));
+        native.flows.set_recording(!admitted);
+        let key = TuplesKey {
+            l4proto,
+            ..Default::default()
+        };
+        let result = HandoffResult::captured(&backend, &key, entry, &observation, packet_trace_id);
+        assert_eq!(result.trace_id, trace_id);
+        assert!(result.capture.is_none());
+        assert_eq!(result.capture_gap.map(KernelRouteGap::as_str), Some(gap));
         assert_eq!(
             (
                 result.outbound,

@@ -1,5 +1,5 @@
 use super::{AliveDialerSet, IpVersion, ManualDelay, ProbeDomain, RegisteredNode, Registrations};
-use crate::runtime::{NodeRuntime, OutboundRuntimeRegistry, SharedRuntimeRegistry};
+use crate::runtime::{NodeRuntime, OutboundRuntimeRegistry};
 use honk_config::{node::Node, types::NodeProtocol};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -308,7 +308,8 @@ impl ManualDelay {
 impl AliveDialerSet {
     /// Allocate retention only for an enabled native listener.
     pub fn enable_health_history(&self) {
-        self.health_observations
+        self.store
+            .health_observations
             .write()
             .get_or_insert_with(|| HealthHistory {
                 epoch: Some(Uuid::new_v4()),
@@ -339,9 +340,8 @@ impl AliveDialerSet {
     pub fn clash_node_ticket(
         &self,
         node: &Node,
-        published: &SharedRuntimeRegistry,
-    ) -> (Arc<OutboundRuntimeRegistry>, ProbeTicket) {
-        let current = published.read();
+        current: &Arc<OutboundRuntimeRegistry>,
+    ) -> ProbeTicket {
         let ticket = self.probe_ticket(node.id);
         if ticket.registration.is_some()
             || matches!(
@@ -349,13 +349,21 @@ impl AliveDialerSet {
                 NodeProtocol::Direct | NodeProtocol::Block | NodeProtocol::Chain
             )
         {
-            return (Arc::clone(&current), ticket);
+            return ticket;
         }
         let Some(runtime) = current.get_ref(&node.id).filter(|r| r.matches_config(node)) else {
-            return (Arc::clone(&current), ticket);
+            return ticket;
         };
         let mut registered = self.registered.write();
         let mut ticket = self.probe_ticket_locked(node.id, &registered);
+        if self
+            .runtime_registry
+            .get()
+            .and_then(|load| load())
+            .is_none_or(|r| !r.retains_dial_path(current, &node.id))
+        {
+            return ticket;
+        }
         if ticket.registration.is_none() {
             let slot = registered
                 .manual_delays
@@ -366,7 +374,7 @@ impl AliveDialerSet {
             }
             ticket.manual_delay = Some(Arc::clone(&slot.ticket));
         }
-        (Arc::clone(&current), ticket)
+        ticket
     }
 
     /// The scalar Clash history may also contain a restored or traffic sample.
@@ -394,14 +402,15 @@ impl AliveDialerSet {
     /// Both its physical dial path and its health registration must still match.
     pub fn record_urltest_latency(
         &self,
-        published: &crate::runtime::SharedRuntimeRegistry,
         generation: &Arc<crate::runtime::OutboundRuntimeRegistry>,
         ticket: &ProbeTicket,
         measurement: ProbeMeasurement,
     ) {
         if let Some(captured) = &ticket.manual_delay {
-            let current = published.read();
             let mut registered = self.registered.write();
+            let Some(current) = self.runtime_registry.get().and_then(|load| load()) else {
+                return;
+            };
             if let Some(slot) = registered.manual_delays.get_mut(&ticket.node)
                 && Arc::ptr_eq(captured, &slot.ticket)
                 && let Some(runtime) = current.get_ref(&ticket.node)
@@ -414,26 +423,25 @@ impl AliveDialerSet {
             return;
         }
         let current = || {
-            let runtime = published.read();
+            let registered =
+                self.lock_probe_registration(ticket.node, ticket.registration.as_ref())?;
+            let runtime = self.runtime_registry.get()?()?;
             if !runtime.retains_dial_path(generation, &ticket.node) {
                 return None;
             }
-            let registered =
-                self.lock_probe_registration(ticket.node, ticket.registration.as_ref())?;
             if ticket.node == honk_config::config::DIRECT_NODE_ID
                 && self.direct_removals.load(Ordering::Relaxed) != ticket.direct_removals
             {
                 return None;
             }
-            Some((runtime, registered))
+            Some(registered)
         };
         let Some(authority) = current() else {
             return;
         };
         let domain = ProbeDomain::Tcp;
         let family = IpVersion::V4;
-        let revived =
-            self.record_probe_latency_state(ticket.node, domain, family, measurement.latency);
+        let revived = self.apply_probe_success(ticket.node, domain, family, measurement.latency);
         drop(authority);
         self.notify_probe_change(revived, ticket.node, domain, family, true, || {
             current().is_some()
@@ -489,7 +497,8 @@ impl AliveDialerSet {
 
     /// Like [`Self::health_observations`], with each key's averages while it is healthy.
     pub fn health_samples(&self, node: Uuid) -> Vec<(HealthObservation, HealthAverages)> {
-        self.health_observations
+        self.store
+            .health_observations
             .read()
             .as_ref()
             .and_then(|observations| observations.nodes.get(&node))
@@ -527,7 +536,7 @@ impl AliveDialerSet {
         let Some(_registered) = self.lock_probe_registration(node, registration) else {
             return false;
         };
-        let mut retained = self.health_observations.write();
+        let mut retained = self.store.health_observations.write();
         let Some(retained) = retained.as_mut() else {
             return false;
         };
@@ -568,7 +577,8 @@ impl AliveDialerSet {
     }
 
     pub fn group_health_observations(&self, group: Uuid) -> Vec<GroupHealthObservation> {
-        self.health_observations
+        self.store
+            .health_observations
             .read()
             .as_ref()
             .map_or_else(Vec::new, |retained| {
@@ -582,7 +592,8 @@ impl AliveDialerSet {
     }
 
     pub(super) fn health_epoch(&self) -> Option<Uuid> {
-        self.health_observations
+        self.store
+            .health_observations
             .read()
             .as_ref()
             .and_then(|retained| retained.epoch)
@@ -592,21 +603,21 @@ impl AliveDialerSet {
     /// cleanup can leave old probe targets beside the newly published catalog.
     /// Capture resumes only after `sync_group_check_urls` installs accepted targets.
     pub fn invalidate_group_health_observations(&self) {
-        if let Some(retained) = self.health_observations.write().as_mut() {
+        if let Some(retained) = self.store.health_observations.write().as_mut() {
             retained.epoch = None;
             retained.clear_groups();
         }
     }
 
     pub(super) fn reset_group_health_observations(&self) {
-        if let Some(retained) = self.health_observations.write().as_mut() {
+        if let Some(retained) = self.store.health_observations.write().as_mut() {
             retained.epoch = Some(Uuid::new_v4());
             retained.clear_groups();
         }
     }
 
     pub(super) fn advance_probe_epoch(&self) {
-        if let Some(retained) = self.health_observations.write().as_mut()
+        if let Some(retained) = self.store.health_observations.write().as_mut()
             && retained.epoch.is_some()
         {
             retained.epoch = Some(Uuid::new_v4());
@@ -624,7 +635,7 @@ impl AliveDialerSet {
         let Some(_registered) = self.lock_probe_registration(node, registration) else {
             return false;
         };
-        let mut retained = self.health_observations.write();
+        let mut retained = self.store.health_observations.write();
         let Some(retained) = retained
             .as_mut()
             .filter(|retained| retained.epoch == Some(epoch))
@@ -652,10 +663,12 @@ mod tests {
         let published = OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
             .unwrap()
             .into_shared();
-        let (generation, ticket) = set.clash_node_ticket(&node, &published);
+        set.bind_test_registry(&published);
+        let generation = published.read().clone();
+        let ticket = set.clash_node_ticket(&node, &generation);
         let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
         let ms = Duration::from_millis;
-        set.restore_latency(node.id, ms(394), at(20));
+        set.store().restore_latency(node.id, ms(394), at(20));
         let legacy = set.get_last_real_sample(node.id, ProbeDomain::Tcp, IpVersion::V4);
         let manual = ProbeMeasurement {
             latency: ms(17),
@@ -675,11 +688,11 @@ mod tests {
             latency: ms(19),
             observed_at: at(12),
         };
-        set.record_urltest_latency(&published, &generation, &ticket, later);
+        set.record_urltest_latency(&generation, &ticket, later);
         assert_eq!(displayed(), Some((ms(19), at(12))));
 
         // A different real sample may legitimately have the same wall time.
-        set.restore_latency(node.id, ms(225), at(20));
+        set.store().restore_latency(node.id, ms(225), at(20));
         assert_eq!(displayed(), Some((ms(225), at(20))));
     }
 
@@ -694,12 +707,14 @@ mod tests {
         let mut changed = node.clone();
         changed.tags.push("other-owner".into());
         for unadmitted in [missing, changed] {
-            let (_, ticket) = set.clash_node_ticket(&unadmitted, &published);
+            let ticket = set.clash_node_ticket(&unadmitted, &published.read());
             assert!(ticket.manual_delay.is_none());
         }
         assert!(set.registered.read().manual_delays.is_empty());
 
-        let (generation, ticket) = set.clash_node_ticket(&node, &published);
+        set.bind_test_registry(&published);
+        let generation = published.read().clone();
+        let ticket = set.clash_node_ticket(&node, &generation);
         let newer = ProbeMeasurement {
             latency: Duration::from_millis(17),
             observed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(2),
@@ -708,8 +723,8 @@ mod tests {
             latency: Duration::from_millis(31),
             observed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
         };
-        set.record_urltest_latency(&published, &generation, &ticket, newer);
-        set.record_urltest_latency(&published, &generation, &ticket, older);
+        set.record_urltest_latency(&generation, &ticket, newer);
+        set.record_urltest_latency(&generation, &ticket, older);
         let first = (newer.latency, newer.observed_at);
         assert_eq!(
             set.clash_node_latency(node.id, &published.read()),
@@ -721,13 +736,13 @@ mod tests {
             observed_at: SystemTime::now(),
             ..older
         };
-        set.record_urltest_latency(&published, &generation, &ticket, after_swap);
+        set.record_urltest_latency(&generation, &ticket, after_swap);
         let kept = set.registered.read().manual_delays[&node.id]
             .sample
             .unwrap();
         assert_eq!((kept.latency, kept.observed_at), first);
 
-        let (_, pending) = set.clash_node_ticket(&node, &published);
+        let pending = set.clash_node_ticket(&node, &published.read());
         assert!(pending.manual_delay.is_some());
         set.sync_registrations_retaining_delays(HashMap::new(), |_| false);
         assert!(set.registered.read().manual_delays.is_empty());
@@ -979,7 +994,10 @@ mod tests {
             samples
         );
         for domain in [ProbeDomain::Tcp, ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
-            assert_eq!(set.get_last_latency(node, domain, IpVersion::V4), None);
+            assert_eq!(
+                set.store().get_last_latency(node, domain, IpVersion::V4),
+                None
+            );
         }
     }
 

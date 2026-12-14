@@ -5,18 +5,9 @@ use honk_ebpf_common::conn::BpfStatsKey;
 /// imported from production so a drifting value fails these tests.
 const NEW_FLOW_LIMIT_PER_CPU_SECOND: u16 = 1024;
 
-fn monotonic_ns() -> u64 {
-    let mut time: libc::timespec = unsafe { mem::zeroed() };
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) },
-        0
-    );
-    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
-}
-
 /// Start a burst early in a second so it cannot straddle the window boundary.
 fn align_to_second() {
-    while monotonic_ns() % 1_000_000_000 > 200_000_000 {
+    while super::now_ns() % 1_000_000_000 > 200_000_000 {
         std::thread::sleep(Duration::from_millis(10));
     }
 }

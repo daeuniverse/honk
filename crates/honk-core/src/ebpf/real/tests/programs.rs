@@ -43,7 +43,6 @@ async fn deferred_verification_outlives_backend_and_consumers() {
     std::fs::remove_dir(&pin_root).expect("remove test pin root");
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires root; run via just test-netns"]
 async fn receive_trace_preparation_does_not_wait_for_the_tc_verifier() {

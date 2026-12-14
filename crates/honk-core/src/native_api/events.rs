@@ -2,7 +2,7 @@
 
 use std::{
     collections::VecDeque,
-    io,
+    io::{self, Write},
     pin::Pin,
     sync::{
         Arc, OnceLock,
@@ -26,8 +26,9 @@ use subtle::ConstantTimeEq;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use uuid::Uuid;
 
+use super::MAX_SAFE_UINT;
 use super::{ApiError, ErrorCode, error, timestamp, types::RequestId};
-use crate::observe::MAX_SAFE_UINT;
+use crate::observe::Events;
 
 pub(super) mod http;
 
@@ -151,6 +152,16 @@ impl Filter {
     }
 }
 
+enum Payload {
+    Encoded(Bytes),
+    Update {
+        prefix: Arc<str>,
+        at: SystemTime,
+        revision: u64,
+        bytes: OnceLock<Bytes>,
+    },
+}
+
 struct Record {
     seq: u64,
     stamp: u64,
@@ -159,19 +170,35 @@ struct Record {
     kind: Kind,
     flow_id: Option<String>,
     logs: Option<(u8, &'static str)>,
-    payload: Bytes,
+    payload: Payload,
+    charge: usize,
     frame: OnceLock<([u8; 32], Bytes)>,
 }
 
 impl Record {
-    fn retained_bytes(&self) -> usize {
-        // Reserve the one possible frame before any subscriber initializes it.
-        self.payload.len() * 2
-            + self.kind.name().len()
-            + 128
-            + 22
-            + size_of::<OnceLock<([u8; 32], Bytes)>>()
+    fn data(&self) -> &Bytes {
+        match &self.payload {
+            Payload::Encoded(bytes) => bytes,
+            Payload::Update { prefix, at, revision, bytes } => bytes.get_or_init(|| {
+                #[cfg(test)]
+                tests::ENCODES.set(tests::ENCODES.get() + 1);
+                let id = self.flow_id.as_deref().expect("validated flow update");
+                let mut json = Vec::with_capacity(update_bound(prefix, id, *revision));
+                write!(json, r#"{prefix}{}","resource_id":"{id}","revision":{revision},"href":"/api/v1/flows/{id}"}}"#, timestamp(*at)).unwrap();
+                json.into()
+            }),
+        }
     }
+}
+
+// RFC3339 with milliseconds takes at most 27 bytes, including a signed six-digit year.
+fn update_bound(prefix: &str, id: &str, revision: u64) -> usize {
+    prefix.len()
+        + 27
+        + r#"","resource_id":"","revision":,"href":"/api/v1/flows/"}"#.len()
+        + 2 * id.len()
+        + revision.ilog10() as usize
+        + 1
 }
 
 struct Subscriber {
@@ -217,7 +244,7 @@ impl State {
     fn evict(&mut self) {
         if let Some(record) = self.records.pop_front() {
             self.evicted_through = record.seq;
-            self.retained_bytes -= record.retained_bytes();
+            self.retained_bytes -= record.charge;
             if record.logs.is_some() {
                 for subscriber in self.subscribers.iter_mut().flatten() {
                     if subscriber
@@ -241,6 +268,7 @@ impl State {
 
 pub(crate) struct EventHub {
     instance_id: String,
+    update_prefix: Arc<str>,
     started: Instant,
     state: Mutex<State>,
     kind: StreamKind,
@@ -263,6 +291,11 @@ impl EventHub {
         );
         let signer = new_signer(&instance_id);
         Self {
+            update_prefix: format!(
+                r#"{{"instance_id":{},"observed_at":""#,
+                serde_json::to_string(&instance_id).unwrap()
+            )
+            .into(),
             instance_id,
             started: Instant::now(),
             kind,
@@ -281,57 +314,37 @@ impl EventHub {
         }
     }
 
-    /// Producers supply only schema fields, never raw errors or configuration.
-    pub(crate) fn publish(&self, kind: &'static str, data: Value, flow_id: Option<&str>) {
-        let epoch = self.epoch.load(Ordering::Acquire);
-        if epoch.is_multiple_of(2) {
-            return;
+    fn publish(&self, kind: Kind, flow: Option<&str>, make: impl FnOnce() -> Option<Payload>) {
+        let epoch = self.capture_epoch();
+        if !epoch.is_multiple_of(2) {
+            self.publish_record(make().map(|p| (kind, p)), flow, None, epoch);
         }
-        let payload = self.payload(kind, &data, flow_id);
-        self.publish_record(payload, flow_id, None, epoch);
     }
 
-    pub(crate) fn flow_updated(&self, flow_id: &str, revision: u64) {
-        let epoch = self.epoch.load(Ordering::Acquire);
-        if epoch.is_multiple_of(2) {
-            return;
-        }
-        fn flow_href<S: serde::Serializer>(
-            resource_id: &&str,
-            serializer: S,
-        ) -> Result<S::Ok, S::Error> {
-            serializer.collect_str(&format_args!("/api/v1/flows/{resource_id}"))
-        }
-        #[derive(serde::Serialize)]
-        struct Update<'a> {
-            instance_id: &'a str,
-            observed_at: String,
-            resource_id: &'a str,
-            revision: u64,
-            #[serde(serialize_with = "flow_href")]
-            href: &'a str,
-        }
-        let payload = identifier(flow_id)
-            .filter(|_| (1..=MAX_SAFE_UINT).contains(&revision))
-            .map(|resource_id| {
-                let update = Update {
-                    instance_id: &self.instance_id,
-                    observed_at: timestamp(SystemTime::now()),
-                    resource_id,
+    fn encoded(&self, mut fields: Value) -> Payload {
+        fields["instance_id"] = json!(self.instance_id);
+        fields["observed_at"] = json!(timestamp(SystemTime::now()));
+        let bytes = serde_json::to_vec(&fields).expect("event fields serialize");
+        Payload::Encoded(bytes.into())
+    }
+
+    fn publish_update(&self, flow_id: &str, revision: u64, clock: impl FnOnce() -> SystemTime) {
+        self.publish(Kind::FlowUpdated, Some(flow_id), || {
+            identifier(flow_id)?;
+            (1..=MAX_SAFE_UINT)
+                .contains(&revision)
+                .then(|| Payload::Update {
+                    prefix: self.update_prefix.clone(),
+                    at: clock(),
                     revision,
-                    href: resource_id,
-                };
-                (
-                    Kind::FlowUpdated,
-                    Bytes::from(serde_json::to_vec(&update).expect("event data is serializable")),
-                )
-            });
-        self.publish_record(payload, Some(flow_id), None, epoch);
+                    bytes: OnceLock::new(),
+                })
+        });
     }
 
     pub(super) fn publish_log(&self, level: u8, target: &'static str, payload: Bytes, epoch: u64) {
         self.publish_record(
-            Some((Kind::Log, payload)),
+            Some((Kind::Log, Payload::Encoded(payload))),
             None,
             Some((level, target)),
             epoch,
@@ -344,7 +357,7 @@ impl EventHub {
 
     fn publish_record(
         &self,
-        payload: Option<(Kind, Bytes)>,
+        payload: Option<(Kind, Payload)>,
         flow_id: Option<&str>,
         logs: Option<(u8, &'static str)>,
         epoch: u64,
@@ -355,9 +368,15 @@ impl EventHub {
         }
         let now = Instant::now();
         state.prune(now);
-        let Some((kind, payload)) =
-            payload.filter(|(_, payload)| payload.len() <= MAX_PAYLOAD_BYTES)
-        else {
+        let Some((kind, payload, len)) = payload.and_then(|(kind, data)| {
+            let len = match &data {
+                Payload::Encoded(bytes) => bytes.len(),
+                Payload::Update {
+                    prefix, revision, ..
+                } => update_bound(prefix, flow_id?, *revision),
+            };
+            (len <= MAX_PAYLOAD_BYTES).then_some((kind, data, len))
+        }) else {
             // A refused notification is a replay discontinuity, not a silent skip.
             state.close_clients();
             state.records.clear();
@@ -389,10 +408,16 @@ impl EventHub {
             kind,
             flow_id: flow_id.map(str::to_owned),
             payload,
+            charge: size_of::<Record>()
+                + 2 * size_of::<usize>()
+                + flow_id.map_or(0, str::len)
+                + len * 2
+                + kind.name().len()
+                + 150,
             logs,
             frame: OnceLock::new(),
         });
-        let retained_bytes = record.retained_bytes();
+        let retained_bytes = record.charge;
         while state.records.len() >= state.limit
             || state.retained_bytes + retained_bytes > MAX_RETAINED_BYTES
         {
@@ -473,55 +498,12 @@ impl EventHub {
         }
     }
 
-    fn payload(&self, kind: &str, data: &Value, flow_id: Option<&str>) -> Option<(Kind, Bytes)> {
-        let kind = Kind::parse(kind)?;
-        let mut payload = json!({
-            "instance_id": self.instance_id,
-            "observed_at": timestamp(SystemTime::now()),
+    pub(super) fn operation_updated(&self, data: Value) {
+        self.publish(Kind::OperationUpdated, None, || {
+            let id = identifier(data.get("resource_id")?.as_str()?)?;
+            let status = data.get("status")?.as_str()?;
+            matches!(status, "queued" | "running" | "succeeded" | "failed").then(|| self.encoded(json!({"resource_id":id,"status":status,"href":format!("/api/v1/operations/{id}")})))
         });
-        let object = payload.as_object_mut()?;
-        match kind {
-            Kind::RuntimeUpdated if flow_id.is_none() => {
-                object.insert("href".into(), json!("/api/v1/runtime"));
-            }
-            Kind::FlowGap => {
-                let resource = data.get("resource_id")?;
-                let id = if resource.is_null() {
-                    None
-                } else {
-                    Some(identifier(resource.as_str()?)?)
-                };
-                let reason = data.get("reason")?.as_str()?;
-                let dropped = data.get("dropped_records")?;
-                if id != flow_id
-                    || !["buffer_overflow", "evicted", "recording_changed"].contains(&reason)
-                    || !nullable_uint64(dropped)
-                {
-                    return None;
-                }
-                object.insert("resource_id".into(), json!(id));
-                object.insert("reason".into(), json!(reason));
-                object.insert("dropped_records".into(), dropped.clone());
-            }
-            Kind::OperationUpdated if flow_id.is_none() => {
-                let id = identifier(data.get("resource_id")?.as_str()?)?;
-                let status = data.get("status")?.as_str()?;
-                if !["queued", "running", "succeeded", "failed"].contains(&status) {
-                    return None;
-                }
-                object.insert("resource_id".into(), json!(id));
-                object.insert("status".into(), json!(status));
-                object.insert("href".into(), json!(format!("/api/v1/operations/{id}")));
-            }
-            Kind::GenerationChanged if flow_id.is_none() => {
-                for field in ["previous_generation_id", "generation_id"] {
-                    object.insert(field.into(), json!(identifier(data.get(field)?.as_str()?)?));
-                }
-            }
-            _ => return None,
-        }
-        let bytes = serde_json::to_vec(&payload).ok()?;
-        (bytes.len() <= MAX_PAYLOAD_BYTES).then(|| (kind, Bytes::from(bytes)))
     }
 
     pub(super) fn subscribe(
@@ -780,7 +762,7 @@ fn record_frame(signer: &Hkdf<Sha256>, record: &Record, filter: &Filter) -> Byte
             &record.nonce,
             &filter.binding,
         );
-        frame(record.kind.name(), &cursor, &record.payload)
+        frame(record.kind.name(), &cursor, record.data())
     };
     let (binding, bytes) = record.frame.get_or_init(|| (filter.binding, encode()));
     if *binding == filter.binding {
@@ -811,17 +793,6 @@ fn identifier(id: &str) -> Option<&str> {
     .then_some(id)
 }
 
-fn nullable_uint64(value: &Value) -> bool {
-    value.is_null()
-        || value.as_str().is_some_and(|value| {
-            !value.is_empty()
-                && value.len() <= 20
-                && (value == "0" || !value.starts_with('0'))
-                && value.bytes().all(|byte| byte.is_ascii_digit())
-                && value.parse::<u64>().is_ok()
-        })
-}
-
 fn expired(id: &RequestId) -> ApiError {
     error(
         StatusCode::CONFLICT,
@@ -831,13 +802,27 @@ fn expired(id: &RequestId) -> ApiError {
     )
 }
 
-impl crate::observe::Events for EventHub {
-    fn publish(&self, kind: &'static str, data: Value, flow_id: Option<&str>) {
-        EventHub::publish(self, kind, data, flow_id);
-    }
-
+impl Events for EventHub {
     fn flow_updated(&self, flow_id: &str, revision: u64) {
-        EventHub::flow_updated(self, flow_id, revision);
+        self.publish_update(flow_id, revision, SystemTime::now);
+    }
+    fn runtime_updated(&self) {
+        self.publish(Kind::RuntimeUpdated, None, || {
+            Some(self.encoded(json!({"href":"/api/v1/runtime"})))
+        });
+    }
+    fn generation_changed(&self, previous: u64, generation: u64) {
+        self.publish(Kind::GenerationChanged, None, || {
+            let previous = format!("{}:{previous}", self.instance_id);
+            let current = format!("{}:{generation}", self.instance_id);
+            Some(self.encoded(json!({"previous_generation_id":identifier(&previous)?,"generation_id":identifier(&current)?})))
+        });
+    }
+    fn flow_gap(&self, flow_id: Option<&str>, reason: &'static str, dropped_records: u64) {
+        self.publish(Kind::FlowGap, flow_id, || {
+            (matches!(reason, "evicted" | "recording_changed" | "buffer_overflow") && flow_id.is_none_or(|id| identifier(id).is_some()))
+                .then(|| self.encoded(json!({"resource_id":flow_id,"reason":reason,"dropped_records":dropped_records.to_string()})))
+        });
     }
 }
 

@@ -2,6 +2,7 @@ use super::http::ProxyHttpProber;
 use super::*;
 use crate::control::tests::support::{UdpTestHandler, UdpTestMode, udp_test_node};
 use honk_outbound::alive::{HttpProbeResult, HttpProber, UdpProber};
+use honk_outbound::group::{ScoreSelectionContext, SelectionNetwork};
 use honk_outbound::proxy::{ProtocolEntry, ProxyStream, TcpOutbound};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -18,15 +19,15 @@ impl TcpOutbound for LoopbackOutbound {
         target_domain: Option<&str>,
         _connect_timeout: Duration,
     ) -> anyhow::Result<ProxyStream> {
-        Ok(ProxyStream {
-            stream: Box::new(tokio::net::TcpStream::connect(target).await?),
-            target_addr: target,
-            target_domain: target_domain.map(str::to_owned),
-        })
+        Ok(ProxyStream::new(
+            Box::new(tokio::net::TcpStream::connect(target).await?),
+            target,
+            target_domain,
+        ))
     }
 }
 
-fn test_prober(method: &str) -> (ProxyHttpProber, uuid::Uuid) {
+fn test_prober(method: &str) -> (ProxyHttpProber, uuid::Uuid, PublishedGenerationHandle) {
     let mut node = Node {
         name: "http-probe-test".into(),
         address: "127.0.0.1:1".into(),
@@ -54,14 +55,56 @@ fn test_prober(method: &str) -> (ProxyHttpProber, uuid::Uuid) {
         &[],
         std::slice::from_ref(&node),
     ))));
+    let published = PublishedGenerationHandle::fixture(
+        config.try_read().unwrap().clone(),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        groups.read().clone(),
+        runtimes.read().clone(),
+    );
     (
-        ProxyHttpProber::new(config, Arc::new(registry), runtimes, method.into(), groups),
+        ProxyHttpProber::new(published.downgrade(), Arc::new(registry), method.into()),
         node_id,
+        published,
     )
 }
 
 #[tokio::test]
-async fn configured_http_measurements_update_score_quality_baseline() {
+async fn refused_http_exchange_produces_neither_latency_nor_health_failure() {
+    struct Refused;
+    #[async_trait::async_trait]
+    impl TcpOutbound for Refused {
+        async fn dial(
+            &self,
+            _: &Node,
+            _: SocketAddr,
+            _: Option<&str>,
+            _: Duration,
+        ) -> anyhow::Result<ProxyStream> {
+            Err(honk_outbound::proxy::TunnelUnsupported("probe transport").into())
+        }
+    }
+    let (mut prober, id, _published) = test_prober("HEAD");
+    let mut registry = ProxyRegistry::new();
+    registry.register(ProtocolEntry::new(NodeProtocol::Socks5, Arc::new(Refused)));
+    prober.proxy_registry = Arc::new(registry);
+    let outcome = prober
+        .probe_http(
+            id,
+            "127.0.0.1:80".parse().unwrap(),
+            "http://127.0.0.1/",
+            Duration::from_secs(1),
+            Default::default(),
+        )
+        .await;
+    assert_eq!(
+        outcome.result,
+        HttpProbeResult::LocalRefusal(honk_outbound::fault::LocalRefusal::Capability)
+    );
+    assert!(outcome.observation.is_none());
+}
+
+#[tokio::test]
+async fn standalone_http_measurements_cannot_change_score_baseline() {
     async fn peer(delay: Duration) -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -119,13 +162,13 @@ async fn configured_http_measurements_update_score_quality_baseline() {
     ));
     let generation =
         Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&nodes).unwrap());
-    let prober = ProxyHttpProber::new(
-        Arc::new(RwLock::new(Arc::new(config))),
-        Arc::new(registry),
-        Arc::new(parking_lot::RwLock::new(generation)),
-        "HEAD".into(),
-        Arc::new(parking_lot::RwLock::new(Arc::clone(&manager))),
+    let published = PublishedGenerationHandle::fixture(
+        Arc::new(config),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        Arc::clone(&manager),
+        generation,
     );
+    let prober = ProxyHttpProber::new(published.downgrade(), Arc::new(registry), "HEAD".into());
     for (node, delay) in nodes
         .iter()
         .zip([Duration::from_millis(100), Duration::ZERO])
@@ -148,7 +191,7 @@ async fn configured_http_measurements_update_score_quality_baseline() {
     }
     assert_eq!(
         manager.get_score_selection_for_network("score", SelectionNetwork::Tcp),
-        Some("fast".into()),
+        Some("slow".into()),
     );
 }
 
@@ -189,7 +232,7 @@ async fn rejected_first_response_cannot_become_fallback_success() {
             .await
             .unwrap();
     });
-    let (prober, node_id) = test_prober("GET");
+    let (prober, node_id, _published) = test_prober("GET");
 
     let result = prober
         .probe_http(
@@ -241,7 +284,7 @@ async fn c25_health_sends_authority_and_path_query_without_credentials() {
             }
         });
         let url = format!("http://user:PRIVATE@{url_host}:{}{suffix}", addr.port());
-        let (prober, node_id) = test_prober("HEAD");
+        let (prober, node_id, _published) = test_prober("HEAD");
         let result = prober
             .probe_http(
                 node_id,
@@ -277,7 +320,7 @@ async fn configured_target_and_method_reach_the_server() {
             .unwrap();
         [first, second]
     });
-    let (prober, node_id) = test_prober("POST");
+    let (prober, node_id, _published) = test_prober("POST");
 
     let result = prober
         .probe_http(
@@ -326,7 +369,7 @@ async fn https_probe_starts_with_tls() {
         stream.read_exact(&mut content_type).await.unwrap();
         content_type[0]
     });
-    let (prober, node_id) = test_prober("HEAD");
+    let (prober, node_id, _published) = test_prober("HEAD");
 
     let result = prober
         .probe_http(
@@ -380,13 +423,13 @@ async fn c27_http_rejects_invalid_nodes_before_dial() {
             &[],
             &[],
         ))));
-        let prober = ProxyHttpProber::new(
-            Arc::new(RwLock::new(Arc::new(config))),
-            Arc::new(registry),
-            generation,
-            "HEAD".into(),
-            manager,
+        let published = PublishedGenerationHandle::fixture(
+            Arc::new(config),
+            Arc::new(Router::new(&[], "direct").unwrap()),
+            manager.read().clone(),
+            generation.read().clone(),
         );
+        let prober = ProxyHttpProber::new(published.downgrade(), Arc::new(registry), "HEAD".into());
         let result = prober
             .probe_http(
                 node.id,
@@ -428,18 +471,23 @@ async fn c27_udp_rejects_invalid_nodes_without_data_path() {
             &[],
         ))));
         let target: SocketAddr = "127.0.0.1:5301".parse().unwrap();
+        let published = PublishedGenerationHandle::fixture(
+            Arc::new(config),
+            Arc::new(Router::new(&[], "direct").unwrap()),
+            manager.read().clone(),
+            generation.read().clone(),
+        );
         let prober = ProxyUdpProber::new(
-            Arc::new(RwLock::new(Arc::new(config))),
+            published.downgrade(),
             Arc::new(registry),
-            generation,
             Arc::new(StatsManager::new()),
             UdpDnsProbeTarget::new(vec![target.to_string()], None),
             None,
-            manager,
         );
         let result = prober
             .probe_udp(
                 node.id,
+                UdpProbeDomains::BOTH,
                 Duration::from_millis(50),
                 honk_outbound::alive::ProbeCancellation::default(),
             )
@@ -498,23 +546,29 @@ async fn udp_capability_and_policy_gates_skip_target_resolution_and_health_feedb
         let resolver: crate::outbound::ResolveHook = Arc::new(|_, _| {
             panic!("policy-denied DNS target must not be resolved");
         });
+        let published = PublishedGenerationHandle::fixture(
+            Arc::new(config),
+            Arc::new(Router::new(&[], "direct").unwrap()),
+            manager.read().clone(),
+            generation.read().clone(),
+        );
         let prober = ProxyUdpProber::new(
-            Arc::new(RwLock::new(Arc::new(config))),
+            published.downgrade(),
             Arc::new(registry),
-            generation,
             Arc::new(StatsManager::new()),
             UdpDnsProbeTarget::new(vec!["denied.example:443".into()], Some(resolver.clone())),
             Some(Arc::new(QuicScoreProbeTarget::new(
                 "https://denied.example/".into(),
                 Some(resolver),
                 Arc::default(),
+                true,
             ))),
-            manager,
         );
 
         let outcome = prober
             .probe_udp(
                 node.id,
+                UdpProbeDomains::BOTH,
                 Duration::from_millis(50),
                 honk_outbound::alive::ProbeCancellation::default(),
             )
@@ -555,23 +609,29 @@ async fn a_chain_whose_exit_cannot_carry_udp_is_not_probed_for_udp() {
     let resolver: crate::outbound::ResolveHook = Arc::new(|_, _| {
         panic!("a chain without UDP must not resolve a probe target");
     });
+    let published = PublishedGenerationHandle::fixture(
+        Arc::new(config),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        manager.read().clone(),
+        generation.read().clone(),
+    );
     let prober = ProxyUdpProber::new(
-        Arc::new(RwLock::new(Arc::new(config))),
+        published.downgrade(),
         Arc::new(registry),
-        generation,
         Arc::new(StatsManager::new()),
         UdpDnsProbeTarget::new(vec!["probe.example:53".into()], Some(resolver.clone())),
         Some(Arc::new(QuicScoreProbeTarget::new(
             "https://probe.example/".into(),
             Some(resolver),
             Arc::default(),
+            true,
         ))),
-        manager,
     );
 
     let outcome = prober
         .probe_udp(
             chain.id,
+            UdpProbeDomains::BOTH,
             Duration::from_millis(50),
             honk_outbound::alive::ProbeCancellation::default(),
         )
@@ -590,10 +650,10 @@ async fn missing_udp_probe_handler_skips_resolution_and_health_samples() {
         node.protocol(),
         Arc::new(LoopbackOutbound),
     ));
-    let generation =
+    let generation = Arc::new(
         honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
-            .unwrap()
-            .into_shared();
+            .unwrap(),
+    );
     let config = Config {
         nodes: vec![node.clone()],
         ..Default::default()
@@ -601,17 +661,26 @@ async fn missing_udp_probe_handler_skips_resolution_and_health_samples() {
     let resolver: crate::outbound::ResolveHook = Arc::new(|_, _| {
         panic!("a missing packet handler must refuse before target resolution");
     });
-    let prober = ProxyUdpProber::new(
-        Arc::new(RwLock::new(Arc::new(config))),
-        Arc::new(registry),
+    let published = PublishedGenerationHandle::fixture(
+        Arc::new(config),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        Arc::new(GroupManager::new(&[], std::slice::from_ref(&node))),
         generation,
+    );
+    let prober = ProxyUdpProber::new(
+        published.downgrade(),
+        Arc::new(registry),
         Arc::new(StatsManager::new()),
         UdpDnsProbeTarget::new(vec!["probe.example:53".into()], Some(resolver)),
         None,
-        GroupManager::new(&[], std::slice::from_ref(&node)).into_shared(),
     );
     let outcome = prober
-        .probe_udp(node.id, Duration::from_secs(1), Default::default())
+        .probe_udp(
+            node.id,
+            UdpProbeDomains::BOTH,
+            Duration::from_secs(1),
+            Default::default(),
+        )
         .await;
     assert!(outcome.dns.is_none());
     assert!(outcome.data_path.is_none());
@@ -632,7 +701,7 @@ async fn c27_urltest_propagates_admission_before_dial() {
             &generation,
             &node,
             &handler,
-            None,
+            None::<&honk_outbound::RegisteredProtocol>,
             "http://127.0.0.1:9/",
             Duration::from_millis(50),
             &GroupManager::new(&[], &[]),
@@ -651,10 +720,15 @@ async fn c27_urltest_propagates_admission_before_dial() {
 
 #[tokio::test]
 async fn quic_target_refusal_is_retried_by_later_udp_probe() {
+    use honk_outbound::fault::{LocalRefusal, local_refusal};
     use honk_outbound::proxy::PacketRejection;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    for rejection in [PacketRejection::Policy, PacketRejection::Capacity] {
+    for rejection in [
+        PacketRejection::Policy.into(),
+        PacketRejection::Capacity.into(),
+        LocalRefusal::Capability,
+    ] {
         let node = udp_test_node();
         let group = Group {
             name: "score".into(),
@@ -697,26 +771,32 @@ async fn quic_target_refusal_is_retried_by_later_udp_probe() {
             "https://quic.example:9443/".into(),
             Some(resolver),
             Arc::default(),
+            true,
         );
         let error = target.resolve().await.err().expect("initial refusal");
-        assert!(honk_outbound::proxy::is_packet_rejection(&error));
-        let prober = ProxyUdpProber::new(
-            Arc::new(RwLock::new(Arc::new(Config {
+        assert_eq!(local_refusal(error.as_ref()), Some(rejection));
+        let published = PublishedGenerationHandle::fixture(
+            Arc::new(Config {
                 nodes: vec![node.clone()],
                 groups: vec![group],
                 ..Default::default()
-            }))),
+            }),
+            Arc::new(Router::new(&[], "direct").unwrap()),
+            manager.read().clone(),
+            generation.read().clone(),
+        );
+        let prober = ProxyUdpProber::new(
+            published.downgrade(),
             Arc::new(registry),
-            generation,
             Arc::new(StatsManager::new()),
             UdpDnsProbeTarget::new(vec!["127.0.0.1:53".into()], None),
             Some(Arc::new(target)),
-            manager,
         );
 
         let first = prober
             .probe_udp(
                 node.id,
+                UdpProbeDomains::BOTH,
                 Duration::from_secs(1),
                 honk_outbound::alive::ProbeCancellation::default(),
             )
@@ -725,18 +805,19 @@ async fn quic_target_refusal_is_retried_by_later_udp_probe() {
             .data_path
             .expect("refusal must propagate")
             .unwrap_err();
-        assert!(honk_outbound::proxy::is_packet_rejection(&error));
+        assert_eq!(local_refusal(error.as_ref()), Some(rejection));
         assert_eq!(dials.load(Ordering::SeqCst), 1, "only DNS was dialed");
 
         let second = prober
             .probe_udp(
                 node.id,
+                UdpProbeDomains::BOTH,
                 Duration::from_secs(1),
                 honk_outbound::alive::ProbeCancellation::default(),
             )
             .await;
         let error = second.data_path.expect("QUIC must be retried").unwrap_err();
-        assert!(!honk_outbound::proxy::is_packet_rejection(&error));
+        assert_eq!(local_refusal(error.as_ref()), None);
         assert_eq!(resolutions.load(Ordering::SeqCst), 3);
         assert_eq!(dials.load(Ordering::SeqCst), 3, "DNS and QUIC were dialed");
     }
@@ -755,18 +836,18 @@ async fn native_health_distinguishes_connect_and_http_for_duplicate_names() {
             _: Option<&str>,
             _: Duration,
         ) -> anyhow::Result<ProxyStream> {
-            Ok(ProxyStream {
-                stream: Box::new(tokio::net::TcpStream::connect(&node.address).await?),
-                target_addr: target,
-                target_domain: None,
-            })
+            Ok(ProxyStream::new(
+                Box::new(tokio::net::TcpStream::connect(&node.address).await?),
+                target,
+                None,
+            ))
         }
     }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (mut prober, _) = test_prober("HEAD");
-    let mut node = prober.config.read().await.nodes[0].clone();
+    let (mut prober, _, published) = test_prober("HEAD");
+    let mut node = prober.published.upgrade().unwrap().config.clone().nodes[0].clone();
     node.address = addr.to_string();
     node.port = addr.port();
     node.id = node.derive_id();
@@ -775,13 +856,14 @@ async fn native_health_distinguishes_connect_and_http_for_duplicate_names() {
     duplicate.address = other.local_addr().unwrap().to_string();
     duplicate.id = duplicate.derive_id();
     let nodes = vec![duplicate, node.clone()];
-    prober.runtime_registry = Arc::new(parking_lot::RwLock::new(Arc::new(
-        honk_outbound::runtime::OutboundRuntimeRegistry::build(&nodes).unwrap(),
-    )));
-    prober.config = Arc::new(RwLock::new(Arc::new(Config {
-        nodes,
-        ..Config::default()
-    })));
+    published.update_for_test(|g| {
+        g.runtime_registry =
+            Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&nodes).unwrap());
+        g.config = Arc::new(Config {
+            nodes,
+            ..Default::default()
+        });
+    });
     let mut registry = ProxyRegistry::new();
     registry.register(ProtocolEntry::new(node.protocol(), Arc::new(NodeEndpoint)));
     prober.proxy_registry = Arc::new(registry);
@@ -850,28 +932,30 @@ async fn native_udp_dns_records_only_the_actual_target_family() {
     let handler = Arc::new(honk_outbound::proxy::direct::DirectHandler::new());
     let mut registry = ProxyRegistry::new();
     registry.register(ProtocolEntry::new(node.protocol(), handler.clone()).with_packet(handler));
-    let prober = ProxyUdpProber::new(
-        Arc::new(RwLock::new(Arc::new(Config {
+    let published = PublishedGenerationHandle::fixture(
+        Arc::new(Config {
             nodes: vec![node.clone()],
             ..Config::default()
-        }))),
-        Arc::new(registry),
-        Arc::new(parking_lot::RwLock::new(Arc::new(
+        }),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        Arc::new(GroupManager::new(&[], std::slice::from_ref(&node))),
+        Arc::new(
             honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
                 .unwrap(),
-        ))),
+        ),
+    );
+    let prober = ProxyUdpProber::new(
+        published.downgrade(),
+        Arc::new(registry),
         Arc::new(StatsManager::new()),
         UdpDnsProbeTarget::new(vec![target.to_string()], None),
         None,
-        Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
-            &[],
-            std::slice::from_ref(&node),
-        )))),
     );
     let before = std::time::SystemTime::now();
     let result = prober
         .probe_udp(
             node.id,
+            UdpProbeDomains::BOTH,
             Duration::from_secs(1),
             honk_outbound::alive::ProbeCancellation::default(),
         )
@@ -890,7 +974,7 @@ async fn health_shutdown_closes_real_http_probe_without_failure_evidence() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (prober, node) = test_prober("HEAD");
+        let (prober, node, _published) = test_prober("HEAD");
         let alive = Arc::new(AliveDialerSet::new());
         alive.enable_health_history();
         alive.register_node(node, "probe".into(), Some(addr.to_string()));
@@ -908,9 +992,9 @@ async fn health_shutdown_closes_real_http_probe_without_failure_evidence() {
         assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
         assert!(alive.health_observations(node).is_empty());
         assert!(
-            alive
-                .get_probe_history(node, ProbeDomain::Tcp, IpVersion::V4)
-                .is_empty()
+            !alive
+                .store()
+                .has_probe_sample(node, ProbeDomain::Tcp, IpVersion::V4)
         );
     })
     .await
@@ -931,6 +1015,7 @@ async fn disabled_quic_probes_are_reported_while_a_score_group_needs_them() {
         "http://quic.example/".into(),
         None,
         Arc::clone(&degradations),
+        true,
     );
     assert_eq!(reason(), Some("unsupported_url"));
     // A reload that drops the last Score group clears it; one that adds a
@@ -947,6 +1032,7 @@ async fn disabled_quic_probes_are_reported_while_a_score_group_needs_them() {
         "https://quic.example/".into(),
         Some(unresolved),
         Arc::clone(&degradations),
+        true,
     );
     assert!(target.resolve().await.unwrap().is_none());
     assert_eq!(reason(), Some("resolution_failed"));
@@ -959,7 +1045,334 @@ async fn disabled_quic_probes_are_reported_while_a_score_group_needs_them() {
         "https://127.0.0.1:9443/".into(),
         None,
         Arc::clone(&degradations),
+        true,
     );
     assert!(literal.resolve().await.unwrap().is_some());
     assert_eq!(reason(), None);
+}
+
+#[tokio::test]
+async fn score_quic_handshake_excludes_cleanup_latency() {
+    use honk_outbound::proxy::{PacketOutbound, PacketTransport};
+    use honk_outbound::quic::{ConnectionError, testutil::server_endpoint};
+    use std::{sync::OnceLock, time::Instant};
+
+    #[derive(Debug)]
+    struct ProbeTiming {
+        started: Instant,
+        dial: OnceLock<Duration>,
+        before_cleanup: OnceLock<Duration>,
+    }
+
+    #[derive(Debug)]
+    struct Carrier {
+        socket: tokio::net::UdpSocket,
+        peer: SocketAddr,
+        task: tokio::task::Id,
+        timing: Arc<ProbeTiming>,
+    }
+    impl Drop for Carrier {
+        fn drop(&mut self) {
+            let before_cleanup = self.timing.started.elapsed();
+            self.timing.before_cleanup.set(before_cleanup).unwrap();
+            // Force teardown alone to exceed the whole pre-teardown interval.
+            std::thread::sleep(before_cleanup + Duration::from_millis(1));
+        }
+    }
+    impl PacketTransport for Carrier {
+        fn relay_addr(&self) -> SocketAddr {
+            self.peer
+        }
+        fn start_send<'a>(
+            &'a self,
+            send: honk_outbound::proxy::PacketSend<'a>,
+        ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+            if send.current.is_some() {
+                return honk_outbound::proxy::SendUdpFuture::Rejected(
+                    honk_outbound::proxy::PacketRejection::Policy,
+                );
+            }
+            honk_outbound::proxy::SendUdpFuture::stateful(async move {
+                let buf = send.data;
+                assert_eq!(tokio::task::id(), self.task);
+                self.socket.send_to(buf, self.peer).await?;
+                Ok(())
+            })
+        }
+        fn receive<'a>(
+            &'a self,
+            mut slots: honk_outbound::proxy::PacketSlots<'a>,
+        ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+            honk_outbound::proxy::RecvUdpFuture::new(async move {
+                assert_eq!(tokio::task::id(), self.task);
+                let mut buf = tokio::io::ReadBuf::new(slots.first()?);
+                let peer =
+                    std::future::poll_fn(|cx| self.socket.poll_recv_from(cx, &mut buf)).await?;
+                let packet = (buf.filled().len(), peer);
+                Ok(slots.filled(packet))
+            })
+        }
+    }
+    struct Handler {
+        peer: SocketAddr,
+        task: tokio::task::Id,
+        timing: Arc<ProbeTiming>,
+    }
+    #[async_trait::async_trait]
+    impl PacketOutbound for Handler {
+        async fn dial_udp_transport(
+            &self,
+            _: &Node,
+            target: SocketAddr,
+            _: Option<&str>,
+            _: Duration,
+        ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+            assert_eq!(target, self.peer);
+            let dial_started = Instant::now();
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            self.timing.dial.set(dial_started.elapsed()).unwrap();
+            Ok(Arc::new(Carrier {
+                socket,
+                peer: target,
+                task: self.task,
+                timing: Arc::clone(&self.timing),
+            }))
+        }
+    }
+    let probe = tokio::spawn(async {
+        let (endpoint, addr) = server_endpoint(&[b"h3"], false).unwrap();
+        let peer = tokio::spawn(async move {
+            // The final handshake flight and CONNECTION_CLOSE can arrive in the same batch.
+            match endpoint.accept().await.unwrap().await {
+                Ok(connection) => connection.closed().await,
+                Err(error) => error.downcast::<ConnectionError>().unwrap(),
+            }
+        });
+        let node = udp_test_node();
+        let generation = Arc::new(
+            honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
+                .unwrap(),
+        );
+        let target = resolve_quic_score_target(&format!("https://{addr}/"), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let timing = Arc::new(ProbeTiming {
+            started: Instant::now(),
+            dial: OnceLock::new(),
+            before_cleanup: OnceLock::new(),
+        });
+        let handler = Handler {
+            peer: addr,
+            task: tokio::task::id(),
+            timing: Arc::clone(&timing),
+        };
+        let mut observation = None;
+        let timeout = Duration::from_secs(2);
+        let sample = quic_data_probe(
+            &handler,
+            &generation,
+            generation.get(&node.id).unwrap(),
+            &target,
+            timeout,
+            timeout,
+            &mut observation,
+            &Default::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!sample.is_zero());
+        let (observation, _) = observation.unwrap();
+        assert_eq!(observation.measurement, HealthMeasurement::QuicHandshake);
+        let handshake = observation.latency.unwrap();
+        let before_cleanup = *timing.before_cleanup.get().unwrap();
+        assert!(
+            handshake <= before_cleanup,
+            "health included carrier cleanup"
+        );
+        assert!(sample >= handshake + *timing.dial.get().unwrap());
+        assert!(
+            sample <= before_cleanup,
+            "Score latency {sample:?} included carrier cleanup after {before_cleanup:?}"
+        );
+        let reason = peer.await.unwrap();
+        assert!(
+            matches!(reason, ConnectionError::ApplicationClosed { error_code: 0, reason } if reason.as_ref() == b"probe")
+        );
+    });
+    tokio::time::timeout(Duration::from_secs(5), probe)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn split_udp_probe_domains_run_independently_without_score_observer() {
+    use honk_outbound::alive::{UdpProbeDomains, UdpProber as _};
+
+    let node = udp_test_node();
+    let generation = Arc::new(parking_lot::RwLock::new(Arc::new(
+        honk_outbound::runtime::OutboundRuntimeRegistry::build(std::slice::from_ref(&node))
+            .unwrap(),
+    )));
+    let registry = ProxyRegistry::default_resolver().unwrap();
+    let config = Arc::new(RwLock::new(Arc::new(Config {
+        nodes: vec![node.clone()],
+        ..Config::default()
+    })));
+    let groups = Arc::new(parking_lot::RwLock::new(Arc::new(GroupManager::new(
+        &[],
+        std::slice::from_ref(&node),
+    ))));
+
+    let resolved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = Arc::clone(&resolved);
+    let quic_resolver: crate::outbound::ResolveHook = Arc::new(move |_, _| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async { Err(honk_outbound::proxy::PacketRejection::Capacity.into()) })
+    });
+    let dns_resolver: crate::outbound::ResolveHook = Arc::new(|_, _| {
+        Box::pin(async {
+            Err(anyhow::Error::new(
+                honk_outbound::proxy::PacketRejection::Capacity,
+            ))
+        })
+    });
+    let published = PublishedGenerationHandle::fixture(
+        config.try_read().unwrap().clone(),
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        groups.read().clone(),
+        generation.read().clone(),
+    );
+    let prober = ProxyUdpProber::new(
+        published.downgrade(),
+        Arc::new(registry),
+        Arc::new(StatsManager::new()),
+        UdpDnsProbeTarget::new(vec!["dns.example:53".into()], Some(dns_resolver)),
+        Some(Arc::new(QuicScoreProbeTarget::new(
+            "https://quic.example/".into(),
+            Some(quic_resolver),
+            Arc::default(),
+            true,
+        ))),
+    );
+    let outcome = prober
+        .probe_udp(
+            node.id,
+            UdpProbeDomains::DNS_ONLY,
+            Duration::from_millis(50),
+            Default::default(),
+        )
+        .await;
+    assert!(outcome.dns.is_none());
+    assert!(outcome.data_path.is_none());
+    assert_eq!(resolved.load(std::sync::atomic::Ordering::Relaxed), 0);
+    let data = prober
+        .probe_udp(
+            node.id,
+            UdpProbeDomains::DATA_ONLY,
+            Duration::from_secs(1),
+            Default::default(),
+        )
+        .await;
+    assert!(data.dns.is_none());
+    assert!(honk_outbound::proxy::is_packet_rejection(
+        &data.data_path.unwrap().unwrap_err()
+    ));
+    assert_eq!(resolved.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn wave_udp_does_not_join_an_earlier_external_dns_or_data_probe() {
+    use honk_outbound::alive::AliveDialerSet;
+    use honk_outbound::proxy::{PacketOutbound, PacketRejection, PacketTransport};
+    use tokio::sync::{mpsc, oneshot};
+    struct Held(mpsc::UnboundedSender<(u16, oneshot::Sender<()>)>);
+    #[async_trait::async_trait]
+    impl PacketOutbound for Held {
+        async fn dial_udp_transport(
+            &self,
+            _: &Node,
+            target: SocketAddr,
+            _: Option<&str>,
+            _: Duration,
+        ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+            let (finish, wait) = oneshot::channel();
+            self.0.send((target.port(), finish)).unwrap();
+            wait.await.unwrap();
+            Err(PacketRejection::Capacity.into())
+        }
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut registry = ProxyRegistry::new();
+    registry.register(
+        ProtocolEntry::new(NodeProtocol::Socks5, Arc::new(LoopbackOutbound))
+            .with_packet(Arc::new(Held(tx))),
+    );
+    let node = udp_test_node();
+    let config = Arc::new(Config {
+        nodes: vec![node.clone()],
+        groups: vec![Group {
+            name: "score".into(),
+            policy: GroupPolicy::Score,
+            nodes: vec![node.id],
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let alive = Arc::new(AliveDialerSet::new());
+    alive.register_node(node.id, node.name.clone(), None);
+    let gm = Arc::new(GroupManager::with_alive_set(
+        &config.groups,
+        &config.nodes,
+        Some(alive.clone()),
+    ));
+    let generation =
+        Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap());
+    let published = PublishedGenerationHandle::fixture(
+        config,
+        Arc::new(Router::new(&[], "direct").unwrap()),
+        gm,
+        generation,
+    );
+    let quic = Arc::new(QuicScoreProbeTarget::new(
+        "https://127.0.0.1:9443/".into(),
+        None,
+        Arc::default(),
+        true,
+    ));
+    assert!(quic.resolve().await.unwrap().is_some());
+    alive.set_udp_probe(Arc::new(ProxyUdpProber::new(
+        published.downgrade(),
+        Arc::new(registry),
+        Arc::new(StatsManager::new()),
+        UdpDnsProbeTarget::new(vec!["127.0.0.1:53".into()], None),
+        Some(quic),
+    )));
+    let timeout = Duration::from_secs(4);
+    let mut external = std::pin::pin!(alive.probe_node_udp(node.id, timeout));
+    assert!(futures::poll!(&mut external).is_pending());
+    let earlier = [rx.try_recv().unwrap(), rx.try_recv().unwrap()];
+    let cycle = tokio::spawn({
+        let alive = alive.clone();
+        async move { alive.run_health_check_cycle(timeout).await }
+    });
+    let mut ports = Vec::new();
+    for _ in 0..2 {
+        let (port, reply) = tokio::time::timeout(timeout / 2, rx.recv())
+            .await
+            .expect("wave inherited an external UDP flight")
+            .unwrap();
+        ports.push(port);
+        reply.send(()).unwrap();
+    }
+    ports.sort_unstable();
+    assert_eq!(ports, [53, 9443]);
+    cycle.await.unwrap();
+    for (_, reply) in earlier {
+        reply.send(()).unwrap();
+    }
+    assert!(!external.await);
+    assert!(rx.is_empty());
 }

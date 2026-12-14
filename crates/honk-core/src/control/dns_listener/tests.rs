@@ -1,13 +1,11 @@
 use super::*;
-use crate::dns::forwarder::{DnsForwarder, DnsUpstreamPool};
+use crate::dns::{DnsResources, fixtures::WireFixture};
 use crate::routing::Router;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpSocket, TcpStream};
 
-#[cfg(feature = "native-api")]
-mod native_dns;
 #[cfg(feature = "dns-syslog")]
 mod syslog;
 
@@ -17,8 +15,8 @@ struct FixedAddressUpstream {
 }
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for FixedAddressUpstream {
-    async fn query(&self, _name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for FixedAddressUpstream {
+    async fn answer(&self, _name: &str, raw: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(a_response(raw, self.address))
     }
@@ -41,40 +39,35 @@ fn a_response(query: &[u8], address: [u8; 4]) -> Vec<u8> {
     ]);
     response
 }
-fn forwarder_with_config(
+fn forwarder_with_cache(
     address: [u8; 4],
     config: &honk_config::dns::DnsConfig,
-) -> (Arc<DnsForwarder>, Arc<AtomicUsize>) {
+    cached: bool,
+) -> (Arc<DnsResources>, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let upstream = Arc::new(FixedAddressUpstream {
         address,
         calls: Arc::clone(&calls),
     });
-    let router = Arc::new(
-        crate::dns::routing::DnsRouter::new_from_dns_config(config).expect("test DNS router"),
-    );
-    let forwarder = Arc::new(
-        DnsForwarder::new(
-            upstream,
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(
-                16,
-            ))),
-            router,
-        )
-        .with_cache_enabled(false),
-    );
+    let router = Arc::new(honk_config::dns::DnsConfig::clone(config));
+    let forwarder = {
+        let mut dns = (*(router)).clone();
+        dns.cache.enabled = cached;
+        dns.cache.max_size = 16;
+        crate::dns::fixtures::scripted(dns, upstream)
+    };
     (forwarder, calls)
 }
 
-fn forwarder(address: [u8; 4]) -> (Arc<DnsForwarder>, Arc<AtomicUsize>) {
-    forwarder_with_config(address, &honk_config::dns::DnsConfig::default())
+fn forwarder(address: [u8; 4]) -> (Arc<DnsResources>, Arc<AtomicUsize>) {
+    forwarder_with_cache(address, &honk_config::dns::DnsConfig::default(), false)
 }
-fn controller_with_config(
+pub(in crate::control) fn controller_with_config(
     address: [u8; 4],
     config: &honk_config::dns::DnsConfig,
     udp_query_limit: usize,
 ) -> (Arc<DnsController>, Arc<AtomicUsize>) {
-    let (forwarder, calls) = forwarder_with_config(address, config);
+    let (forwarder, calls) = forwarder_with_cache(address, config, false);
     let controller = Arc::new(DnsController::new(
         forwarder,
         Arc::new(tokio::sync::RwLock::new(Box::new(
@@ -88,10 +81,10 @@ fn controller_with_config(
     (controller, calls)
 }
 
-fn controller(address: [u8; 4]) -> (Arc<DnsController>, Arc<AtomicUsize>) {
+pub(in crate::control) fn controller(address: [u8; 4]) -> (Arc<DnsController>, Arc<AtomicUsize>) {
     controller_with_config(address, &honk_config::dns::DnsConfig::default(), 256)
 }
-fn start_listener(
+pub(in crate::control) fn start_listener(
     bind: &str,
     controller: Arc<DnsController>,
 ) -> (DnsListener, SocketAddr, Arc<DrainTracker>) {
@@ -104,7 +97,7 @@ fn start_listener_with_connection_limit(
     connection_permits: usize,
 ) -> (DnsListener, SocketAddr, Arc<DrainTracker>) {
     let endpoint = DnsBindEndpoint::parse(bind).expect("dns.bind endpoint");
-    let bound = BoundDnsListener::bind(&endpoint).expect("bind standalone DNS");
+    let bound = BoundDnsListener::bind(&endpoint, None).expect("bind standalone DNS");
     let address = bound.local_addr();
     let drain = Arc::new(DrainTracker::new().with_drain_timeout(Duration::from_millis(20)));
     let listener = bound
@@ -114,13 +107,13 @@ fn start_listener_with_connection_limit(
             Arc::new(StatsManager::new()),
             Arc::clone(&drain),
             None,
-            Default::default(),
+            crate::control::PublishedGenerationHandle::for_config(Default::default()),
         )
         .expect("spawn standalone DNS");
     (listener, address, drain)
 }
 
-async fn stop_listener(listener: &mut DnsListener, drain: &DrainTracker) {
+pub(in crate::control) async fn stop_listener(listener: &mut DnsListener, drain: &DrainTracker) {
     listener.stop_accepting();
     drain.drain().await.expect("drain standalone DNS");
     listener
@@ -134,8 +127,8 @@ async fn stop_listener(listener: &mut DnsListener, drain: &DrainTracker) {
     );
 }
 
-fn query(domain: &str, txid: u16) -> Vec<u8> {
-    let mut query = crate::dns::forwarder::build_dns_query(domain, 1);
+pub(in crate::control) fn query(domain: &str, txid: u16) -> Vec<u8> {
+    let mut query = honk_dns::wire::build_dns_query(domain, 1);
     query[..2].copy_from_slice(&txid.to_be_bytes());
     query
 }
@@ -148,7 +141,7 @@ fn multi_query(first: &str, second: &str, txid: u16) -> Vec<u8> {
     wire
 }
 
-async fn udp_exchange(address: SocketAddr, query: &[u8]) -> Vec<u8> {
+pub(in crate::control) async fn udp_exchange(address: SocketAddr, query: &[u8]) -> Vec<u8> {
     let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind UDP client");
@@ -164,7 +157,7 @@ async fn udp_exchange(address: SocketAddr, query: &[u8]) -> Vec<u8> {
     response[..length].to_vec()
 }
 
-async fn read_tcp_frame(stream: &mut TcpStream) -> Vec<u8> {
+pub(in crate::control) async fn read_tcp_frame(stream: &mut TcpStream) -> Vec<u8> {
     let mut response = Vec::new();
     crate::dns::transport::read_length_prefixed_into(
         stream,
@@ -179,23 +172,56 @@ async fn read_tcp_frame(stream: &mut TcpStream) -> Vec<u8> {
 #[test]
 fn selected_transports_and_dual_port_zero_are_exact() {
     let udp_endpoint = DnsBindEndpoint::parse("udp://127.0.0.1:0").unwrap();
-    let udp = BoundDnsListener::bind(&udp_endpoint).unwrap();
+    let udp = BoundDnsListener::bind(&udp_endpoint, None).unwrap();
     assert!(udp.has_udp());
     assert!(!udp.has_tcp());
     drop(udp);
 
     let tcp_endpoint = DnsBindEndpoint::parse("tcp://127.0.0.1:0").unwrap();
-    let tcp = BoundDnsListener::bind(&tcp_endpoint).unwrap();
+    let tcp = BoundDnsListener::bind(&tcp_endpoint, None).unwrap();
     assert!(tcp.has_tcp());
     assert!(!tcp.has_udp());
     drop(tcp);
 
     let dual_endpoint = DnsBindEndpoint::parse("tcp+udp://127.0.0.1:0").unwrap();
-    let dual = BoundDnsListener::bind(&dual_endpoint).unwrap();
+    let dual = BoundDnsListener::bind(&dual_endpoint, None).unwrap();
     assert!(dual.has_tcp());
     assert!(dual.has_udp());
     assert_eq!(dual.tcp_local_addr(), dual.udp_local_addr());
     assert_ne!(dual.local_addr().port(), 0);
+}
+
+#[test]
+fn prepared_bind_retains_resolved_candidates_and_transports() {
+    let mut config = honk_config::Config::default();
+    assert!(
+        crate::control::packet_endpoint::PacketEndpoints::prepare_dns_bind(&config)
+            .unwrap()
+            .is_none()
+    );
+    config.dns.bind = "tcp+udp://localhost:0".into();
+    let prepared = crate::control::packet_endpoint::PacketEndpoints::prepare_dns_bind(&config)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        prepared.endpoint,
+        config.dns.bind_endpoint().unwrap().unwrap()
+    );
+    assert!(!prepared.candidates.is_empty());
+    assert!(
+        prepared
+            .candidates
+            .iter()
+            .all(|address| address.port() == 0)
+    );
+    let retained = PreparedDnsBind {
+        endpoint: DnsBindEndpoint::parse("tcp+udp://never-resolve.invalid:0").unwrap(),
+        candidates: vec!["127.0.0.1:0".parse().unwrap()],
+    };
+    let bound = BoundDnsListener::bind_prepared(&retained, None).unwrap();
+    assert!(bound.has_tcp() && bound.has_udp());
+    assert_eq!(bound.tcp_local_addr(), bound.udp_local_addr());
+    assert!(bound.local_addr().ip().is_loopback());
 }
 
 #[test]
@@ -209,8 +235,8 @@ fn standalone_listener_capacities_and_profiles_are_exact() {
     wire.extend_from_slice(&[0, 0, 41, 0xff, 0xff, 0, 0, 0, 0, 0, 0]);
     assert_eq!(
         validate_exact_dns_query(&wire).unwrap().ingress(),
-        crate::dns::query::IngressProfile::Udp {
-            advertised_size: u16::MAX
+        honk_dns::query::IngressProfile::Udp {
+            advertised_size: 1232
         }
     );
     let mut undersized = wire.clone();
@@ -218,7 +244,9 @@ fn standalone_listener_capacities_and_profiles_are_exact() {
     undersized[opt_class..opt_class + 2].copy_from_slice(&1u16.to_be_bytes());
     assert_eq!(
         validate_exact_dns_query(&undersized).unwrap().ingress(),
-        crate::dns::query::IngressProfile::Udp { advertised_size: 1 }
+        honk_dns::query::IngressProfile::Udp {
+            advertised_size: 512
+        }
     );
 
     let mut opcode_query = query("opcode.example", 0x5252);
@@ -239,7 +267,7 @@ fn dual_bind_failure_releases_first_transport_atomically() {
         let address = occupied_tcp.local_addr().unwrap();
         let endpoint = DnsBindEndpoint::parse(&format!("tcp+udp://{address}")).unwrap();
 
-        assert!(BoundDnsListener::bind(&endpoint).is_err());
+        assert!(BoundDnsListener::bind(&endpoint, None).is_err());
         if std::net::UdpSocket::bind(address).is_ok() {
             return;
         }
@@ -250,7 +278,7 @@ fn dual_bind_failure_releases_first_transport_atomically() {
 #[test]
 fn wildcard_ipv6_sockets_explicitly_enable_dual_stack() {
     let endpoint = DnsBindEndpoint::parse("tcp+udp://:0").unwrap();
-    let bound = BoundDnsListener::bind(&endpoint).unwrap();
+    let bound = BoundDnsListener::bind(&endpoint, None).unwrap();
     if bound.local_addr().is_ipv6() {
         assert!(
             !socket2::SockRef::from(bound.tcp.as_ref().unwrap())
@@ -265,51 +293,60 @@ fn wildcard_ipv6_sockets_explicitly_enable_dual_stack() {
     }
 }
 
-#[cfg(feature = "native-api")]
 #[tokio::test]
-async fn native_log_feed_admits_the_listener_start() {
-    use futures::StreamExt;
-    if crate::native_api::logs::tests::run_isolated(
-        "control::dns_listener::tests::native_log_feed_admits_the_listener_start",
-    ) {
-        return;
-    }
-    use tracing_subscriber::prelude::*;
-    let store = Arc::new(crate::native_api::logs::LogStore::new(
-        "listener-start".into(),
-        true,
-        "info",
-    ));
-    let (layer, binding) = crate::native_api::logs::tracing_layer();
-    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
-    binding.bind(Arc::downgrade(&store));
-    let mut stream = store.stream_for_test().into_body().into_data_stream();
-    let mut next = async || {
-        let frame = tokio::time::timeout(Duration::from_secs(1), stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        String::from_utf8(frame.to_vec()).unwrap()
-    };
-    assert!(next().await.starts_with("event: stream.ready\n"));
+async fn native_log_records_bound_udp_success_and_header_only_refusal() {
     let (controller, _) = controller([192, 0, 2, 10]);
-    let (mut listener, _, drain) = tracing::dispatcher::with_default(&dispatch, || {
-        start_listener("udp://127.0.0.1:0", controller)
-    });
-    let frame = next().await;
-    let record: serde_json::Value = serde_json::from_str(
-        frame
-            .lines()
-            .find_map(|line| line.strip_prefix("data: "))
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(record["message"], "Standalone DNS listener started");
-    assert_eq!(record["fields"]["tcp"], false);
-    assert_eq!(record["fields"]["udp"], true);
+    let api = Arc::new(crate::observe::DnsRecorder::new(
+        "bound-log".into(),
+        std::sync::Weak::new(),
+        true,
+    ));
+    controller.dns_service().observer.attach(&api);
+    let (mut listener, address, drain) =
+        start_listener("udp://127.0.0.1:0", Arc::clone(&controller));
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let source = client.local_addr().unwrap();
+    let mut bytes = [0; 512];
+    client
+        .send_to(&query("accepted.example", 1), address)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), client.recv(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes[3] & 15, 0);
     stop_listener(&mut listener, &drain).await;
-    store.shutdown();
+    let (saturated, _) =
+        controller_with_config([192, 0, 2, 10], &honk_config::dns::DnsConfig::default(), 0);
+    saturated.dns_service().observer.attach(&api);
+    let (mut listener, address, drain) = start_listener("udp://127.0.0.1:0", saturated);
+    client
+        .send_to(&query("refused.example", 2), address)
+        .await
+        .unwrap();
+    let length = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(length, 12);
+    assert_eq!(bytes[3] & 15, 5);
+    stop_listener(&mut listener, &drain).await;
+    let log = api.view();
+    assert_eq!(log.len(), 2);
+    assert_eq!(
+        honk_dns::response::presentation::answers::status(&log[log.len() - 1].response),
+        "REFUSED"
+    );
+    assert_eq!(log[log.len() - 1].question.name, "refused.example.");
+    assert_eq!(
+        log[log.len() - 1].source.unwrap().to_string(),
+        source.to_string()
+    );
+    assert_eq!(
+        honk_dns::wire::extract_ips_from_dns_response(&log[log.len() - 2].response)[0].to_string(),
+        "192.0.2.10"
+    );
 }
 
 #[tokio::test]
@@ -354,7 +391,7 @@ async fn listener_start_is_not_logged_when_socket_adoption_fails() {
             Arc::new(StatsManager::new()),
             Arc::new(DrainTracker::new()),
             None,
-            Default::default(),
+            crate::control::PublishedGenerationHandle::for_config(Default::default()),
         )
     });
 
@@ -613,7 +650,7 @@ async fn shutdown_releases_listener_address_for_rebind() {
     stop_listener(&mut listener, &drain).await;
 
     let endpoint = DnsBindEndpoint::parse(&format!("tcp+udp://{address}")).unwrap();
-    let rebound = BoundDnsListener::bind(&endpoint)
+    let rebound = BoundDnsListener::bind(&endpoint, None)
         .expect("joined listener supervisors must release both sockets");
     assert_eq!(rebound.tcp_local_addr(), Some(address));
     assert_eq!(rebound.udp_local_addr(), Some(address));
@@ -641,7 +678,7 @@ async fn listener_queries_acquire_the_newly_published_runtime() {
     provider.publish(crate::dns::runtime::DnsRuntime::new(
         crate::dns::runtime::DnsRuntimeParts {
             generation: crate::dns::runtime::RuntimeGeneration::new(generation),
-            forwarder: replacement_forwarder,
+            resources: replacement_forwarder,
             routing_projection: projection,
             outbound_runtime: None,
             transport: Arc::new(TestRuntimeTransport),
@@ -669,7 +706,7 @@ async fn supervisor_panic_is_a_listener_shutdown_failure() {
         assert!(listener.abort_and_join().await.is_err());
         assert_eq!(drain.active_count(), 0);
         let endpoint = DnsBindEndpoint::parse(&format!("tcp+udp://{address}")).unwrap();
-        if BoundDnsListener::bind(&endpoint).is_ok() {
+        if BoundDnsListener::bind(&endpoint, None).is_ok() {
             return;
         }
     }
@@ -715,4 +752,261 @@ async fn query_start_spawns_only_unfinished_work_and_retains_panics() {
     });
     start_query(&mut children, &phase, &mut failure, panicking).await;
     assert!(failure.is_some(), "a query panic must fail teardown");
+}
+
+#[tokio::test]
+async fn bound_dns_projects_udp_and_each_current_tcp_frame() {
+    use crate::dns::runtime::{
+        DnsRuntime, DnsRuntimeParts, DnsServiceProvider, RoutingProjectionSnapshot,
+        RuntimeGeneration,
+    };
+    use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let router = Arc::new(
+            Router::new(
+                &[RoutingRule {
+                    name: "packet-domain".into(),
+                    condition: RoutingCondition {
+                        domain_suffix: vec!["example.com".into()],
+                        ..Default::default()
+                    },
+                    outbound: RoutingOutbound::Simple("block".into()),
+                    priority: 0,
+                    must: false,
+                    mark: None,
+                }],
+                "direct",
+            )
+            .unwrap(),
+        );
+        let projection = Arc::new(RoutingProjectionSnapshot::new(1, Arc::clone(&router)));
+        let (first_forwarder, _) = forwarder([192, 0, 2, 10]);
+        let provider = Arc::new(DnsServiceProvider::new(DnsRuntime::new(DnsRuntimeParts {
+            generation: RuntimeGeneration::new(1),
+            resources: first_forwarder,
+            routing_projection: Arc::clone(&projection),
+            outbound_runtime: None,
+            transport: Arc::new(TestRuntimeTransport),
+        })));
+        let controller = Arc::new(DnsController::new_with_runtime(
+            Arc::clone(&provider),
+            Arc::new(tokio::sync::RwLock::new(Box::new(
+                crate::ebpf::mock::MockEbpfBackend::new(),
+            ))),
+            16,
+        ));
+        let bound = BoundDnsListener::bind(
+            &DnsBindEndpoint::parse("tcp+udp://127.0.0.1:0").unwrap(),
+            None,
+        )
+        .unwrap();
+        let address = bound.local_addr();
+        let drain = Arc::new(DrainTracker::new().with_drain_timeout(Duration::from_millis(20)));
+        let mut listener = bound
+            .spawn(
+                Arc::clone(&controller),
+                Arc::new(Semaphore::new(16)),
+                Arc::new(StatsManager::new()),
+                Arc::clone(&drain),
+                None,
+                crate::control::PublishedGenerationHandle::for_config(Default::default()),
+            )
+            .unwrap();
+        let mut tcp = TcpStream::connect(address).await.unwrap();
+        for (generation, expected) in [(1, [192, 0, 2, 10]), (2, [192, 0, 2, 11])] {
+            if generation == 2 {
+                let (replacement, _) = forwarder(expected);
+                provider.publish(DnsRuntime::new(DnsRuntimeParts {
+                    generation: RuntimeGeneration::new(generation),
+                    resources: replacement,
+                    routing_projection: Arc::clone(&projection),
+                    outbound_runtime: None,
+                    transport: Arc::new(TestRuntimeTransport),
+                }));
+            }
+            let udp_answer =
+                udp_exchange(address, &query("udp.example.com", generation as u16)).await;
+            assert!(udp_answer.ends_with(&expected));
+            crate::dns::transport::write_length_prefixed(
+                &mut tcp,
+                &query("tcp.example.com", generation as u16),
+            )
+            .await
+            .unwrap();
+            assert!(read_tcp_frame(&mut tcp).await.ends_with(&expected));
+            let ip = IpAddr::V4(Ipv4Addr::from(expected));
+            let bitmap = controller
+                .packet_domain_bitmap(ip, &router, 1)
+                .unwrap()
+                .bitmap
+                .unwrap();
+            assert_ne!(bitmap.bitmap[0], 0);
+            assert!(
+                controller
+                    .routing_projection()
+                    .project(&projection)
+                    .iter()
+                    .any(|&(key, value)| key == ip && value == bitmap)
+            );
+        }
+        provider.begin_pause();
+        crate::dns::transport::write_length_prefixed(&mut tcp, &query("paused.example.com", 3))
+            .await
+            .unwrap();
+        assert_eq!(read_tcp_frame(&mut tcp).await[3] & 15, 5);
+        assert_eq!(
+            udp_exchange(address, &query("paused.example.com", 4)).await[3] & 15,
+            5
+        );
+        drop(tcp);
+        stop_listener(&mut listener, &drain).await;
+        provider.finish_pause().await.unwrap();
+        controller.shutdown(Duration::from_secs(1)).await;
+    })
+    .await
+    .expect("bound DNS must use current per-frame admission");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn bound_dns_facts_survive_host_pause_and_rebind() {
+    use crate::control::netstack::auxiliary_scope;
+    use crate::dns::runtime::{
+        DnsRuntime, DnsRuntimeParts, DnsServiceProvider, RoutingProjectionSnapshot,
+        RuntimeGeneration,
+    };
+
+    let router = Arc::new(
+        Router::from_config(
+            &honk_config::parser::parse_dae_config(
+                "routing { domain(suffix: example.com) -> block\n fallback: direct }",
+            )
+            .unwrap()
+            .routing,
+        )
+        .unwrap(),
+    );
+    let expected = [192, 0, 2, 53];
+    let (forwarder, _) = forwarder(expected);
+    let controller = Arc::new(DnsController::new_with_runtime(
+        Arc::new(DnsServiceProvider::new(DnsRuntime::new(DnsRuntimeParts {
+            generation: RuntimeGeneration::new(1),
+            resources: forwarder,
+            routing_projection: Arc::new(RoutingProjectionSnapshot::new(1, Arc::clone(&router))),
+            outbound_runtime: None,
+            transport: Arc::new(TestRuntimeTransport),
+        }))),
+        Arc::new(tokio::sync::RwLock::new(Box::new(
+            crate::ebpf::mock::MockEbpfBackend::new(),
+        ))),
+        16,
+    ));
+    let budget = honk_netstack::MemoryBudget::new(8 << 20);
+    let (_port, owner) = auxiliary_scope(1500, &budget).unwrap();
+    let bound = BoundDnsListener::bind(
+        &DnsBindEndpoint::parse("tcp+udp://127.0.0.1:0").unwrap(),
+        None,
+    )
+    .unwrap();
+    let address = bound.local_addr();
+    let drain = Arc::new(DrainTracker::new().with_drain_timeout(Duration::from_millis(20)));
+    let mut listener = bound
+        .spawn(
+            Arc::clone(&controller),
+            Arc::new(Semaphore::new(16)),
+            Arc::new(StatsManager::new()),
+            Arc::clone(&drain),
+            None,
+            crate::control::PublishedGenerationHandle::for_config(Default::default()),
+        )
+        .unwrap();
+    let learned = || {
+        controller
+            .packet_domain_bitmap(expected.into(), &router, 1)
+            .unwrap()
+            .bitmap
+            .is_some()
+    };
+    let mut tcp = TcpStream::connect(address).await.unwrap();
+    let exchange_tcp = async |stream: &mut TcpStream, id| {
+        crate::dns::transport::write_length_prefixed(stream, &query("tcp.example.com", id))
+            .await
+            .unwrap();
+        read_tcp_frame(stream).await
+    };
+    assert!(exchange_tcp(&mut tcp, 1).await.ends_with(&expected));
+    assert!(
+        udp_exchange(address, &query("udp.example.com", 2))
+            .await
+            .ends_with(&expected)
+    );
+    assert!(learned());
+
+    let mut driver = owner.hand_off();
+    driver.resume_auxiliary(1500, || true).unwrap();
+    assert!(learned());
+    assert!(
+        udp_exchange(address, &query("udp.example.com", 3))
+            .await
+            .ends_with(&expected)
+    );
+    assert!(learned());
+    assert!(exchange_tcp(&mut tcp, 4).await.ends_with(&expected));
+
+    driver.begin_auxiliary_pause().unwrap();
+    driver.drain_auxiliary().await.unwrap();
+    driver.resume_auxiliary(1500, || true).unwrap();
+    assert!(learned());
+    assert!(exchange_tcp(&mut tcp, 5).await.ends_with(&expected));
+    assert!(learned());
+
+    drop(tcp);
+    stop_listener(&mut listener, &drain).await;
+    drop(driver);
+    owner.shutdown().await;
+    controller.shutdown(Duration::from_secs(1)).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
+#[test]
+#[ignore = "requires the disposable kernel VM gate and SO_MARK privileges"]
+fn tun_prepared_listener_marks_tcp_udp_and_accepted_sockets() {
+    std::thread::spawn(|| {
+        crate::test_support::netns::enter_with_loopback().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for endpoint in ["tcp+udp://127.0.0.1:0", "tcp+udp://[::1]:0"] {
+                    let prepared =
+                        PreparedDnsBind::new(DnsBindEndpoint::parse(endpoint).unwrap()).unwrap();
+                    let mut bound =
+                        BoundDnsListener::bind_prepared(&prepared, Some(0x100)).unwrap();
+                    assert_eq!(
+                        socket2::SockRef::from(bound.tcp.as_ref().unwrap())
+                            .mark()
+                            .unwrap(),
+                        0x100
+                    );
+                    assert_eq!(
+                        socket2::SockRef::from(bound.udp.as_ref().unwrap())
+                            .mark()
+                            .unwrap(),
+                        0x100
+                    );
+                    let address = bound.local_addr();
+                    let listener = TcpListener::from_std(bound.tcp.take().unwrap()).unwrap();
+                    let (client, accepted) =
+                        tokio::join!(TcpStream::connect(address), listener.accept());
+                    let client = client.unwrap();
+                    let (accepted, _) = accepted.unwrap();
+                    assert_eq!(socket2::SockRef::from(&accepted).mark().unwrap(), 0x100);
+                    drop((client, accepted));
+                }
+            });
+    })
+    .join()
+    .unwrap();
 }

@@ -390,6 +390,15 @@ async fn stalled_primary_queue_releases_pool_budget_for_sibling_session() {
     let mut byte = [0; 1];
     let error = slow_stream.read_exact(&mut byte).await.unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    assert_eq!(
+        crate::fault::local_refusal(&error),
+        Some(crate::fault::LocalRefusal::InboundBudget)
+    );
+    assert!(!crate::proxy::io_node_failure(&error));
+    assert_eq!(
+        crate::group::ScoreOutcome::from_io_error(&error),
+        crate::group::ScoreOutcome::Rejected
+    );
     assert!(!slow.is_closed());
     assert!(!sibling.is_closed());
     assert_eq!(budget.available_permits(), BUDGET);
@@ -447,6 +456,11 @@ async fn closed_session_budget_reap_reports_reset() {
     let mut byte = [0; 1];
     let error = slow_stream.read_exact(&mut byte).await.unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    assert_eq!(
+        crate::fault::local_refusal(&error),
+        Some(crate::fault::LocalRefusal::InboundBudget)
+    );
+    assert!(!crate::proxy::io_node_failure(&error));
     assert!(!sibling.is_closed());
 }
 /// A locally blocked frame stays observable across permit acquisition and

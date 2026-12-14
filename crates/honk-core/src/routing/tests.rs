@@ -1,81 +1,6 @@
-use super::domain::{GeositeDomain, glob_to_regex, lowercase};
 use super::*;
 use honk_config::routing::{RoutingCondition, RoutingOutbound};
-
-#[test]
-fn test_trie_empty() {
-    let trie = BinaryLpmTrie::from_nets(&[]);
-    assert!(!trie.matches(&"1.2.3.4".parse().unwrap()));
-    assert!(!trie.matches(&"::1".parse().unwrap()));
-}
-
-#[test]
-fn test_trie_ipv4_exact() {
-    let nets: Vec<ipnet::IpNet> = vec!["10.0.0.1/32".parse().unwrap()];
-    let trie = BinaryLpmTrie::from_nets(&nets);
-    assert!(trie.matches(&"10.0.0.1".parse().unwrap()));
-    assert!(!trie.matches(&"10.0.0.2".parse().unwrap()));
-}
-
-#[test]
-fn test_trie_ipv4_prefix() {
-    let nets: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
-    let trie = BinaryLpmTrie::from_nets(&nets);
-    assert!(trie.matches(&"10.1.2.3".parse().unwrap()));
-    assert!(trie.matches(&"10.255.255.255".parse().unwrap()));
-    assert!(!trie.matches(&"192.168.1.1".parse().unwrap()));
-}
-
-#[test]
-fn test_trie_ipv4_multi_prefix() {
-    let nets: Vec<ipnet::IpNet> = vec![
-        "10.0.0.0/8".parse().unwrap(),
-        "192.168.0.0/16".parse().unwrap(),
-        "172.16.0.0/12".parse().unwrap(),
-    ];
-    let trie = BinaryLpmTrie::from_nets(&nets);
-    assert!(trie.matches(&"10.1.2.3".parse().unwrap()));
-    assert!(trie.matches(&"192.168.1.1".parse().unwrap()));
-    assert!(trie.matches(&"172.16.0.1".parse().unwrap()));
-    assert!(trie.matches(&"172.31.255.255".parse().unwrap()));
-    assert!(!trie.matches(&"8.8.8.8".parse().unwrap()));
-    assert!(!trie.matches(&"100.64.0.1".parse().unwrap()));
-}
-
-#[test]
-fn test_trie_ipv6_exact() {
-    let nets: Vec<ipnet::IpNet> = vec!["2001:db8::1/128".parse().unwrap()];
-    let trie = BinaryLpmTrie::from_nets(&nets);
-    assert!(trie.matches(&"2001:db8::1".parse().unwrap()));
-    assert!(!trie.matches(&"2001:db8::2".parse().unwrap()));
-}
-
-#[test]
-fn test_trie_ipv6_prefix() {
-    let nets: Vec<ipnet::IpNet> = vec!["2001:db8::/32".parse().unwrap()];
-    let trie = BinaryLpmTrie::from_nets(&nets);
-    assert!(trie.matches(&"2001:db8::1".parse().unwrap()));
-    assert!(trie.matches(&"2001:db8:ffff::1".parse().unwrap()));
-    assert!(!trie.matches(&"2001:db9::1".parse().unwrap()));
-}
-
-#[test]
-fn test_trie_ipv4_wrong_family_rejected() {
-    let trie = BinaryLpmTrie::from_nets(&["10.0.0.0/8".parse().unwrap()]);
-    // IPv6 address should not match an IPv4-only trie
-    assert!(!trie.matches(&"::ffff:10.0.0.1".parse().unwrap()));
-}
-#[test]
-fn test_trie_mixed_families() {
-    let nets: Vec<ipnet::IpNet> = vec![
-        "10.0.0.0/8".parse().unwrap(),
-        "2001:db8::/32".parse().unwrap(),
-    ];
-    let trie = BinaryLpmTrie::from_nets(&nets);
-    assert!(trie.matches(&"10.1.2.3".parse().unwrap()));
-    assert!(trie.matches(&"2001:db8::1".parse().unwrap()));
-    assert!(!trie.matches(&"2001:db9::1".parse().unwrap()));
-}
+use honk_matcher::domain::GeositeDomain;
 
 #[test]
 fn test_empty_router() {
@@ -108,7 +33,7 @@ fn test_domain_suffix_route() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -127,6 +52,13 @@ fn test_domain_suffix_route() {
     };
 
     assert_eq!(router.route(&conn), "proxy");
+    assert_eq!(
+        router.route(&ConnectionInfo {
+            domain: Some("notgoogle.com".into()),
+            ..conn
+        }),
+        "proxy"
+    );
 }
 
 #[test]
@@ -141,7 +73,7 @@ fn test_sniffed_domain_miss_falls_through_to_ip_rule() {
             outbound: RoutingOutbound::Simple("proxy".into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         },
         RoutingRule {
             name: "https-by-port".into(),
@@ -152,7 +84,7 @@ fn test_sniffed_domain_miss_falls_through_to_ip_rule() {
             outbound: RoutingOutbound::Simple("direct".into()),
             priority: 1,
             must: false,
-            mark: 0,
+            mark: None,
         },
     ];
     let router = Router::new(&rules, "block").unwrap();
@@ -182,7 +114,7 @@ fn test_ip_cidr_route() {
         outbound: RoutingOutbound::Simple("direct".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "proxy").unwrap();
@@ -226,7 +158,7 @@ fn test_port_route() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -271,7 +203,7 @@ fn test_priority_ordering() {
             outbound: RoutingOutbound::Simple("proxy1".into()),
             priority: 100,
             must: false,
-            mark: 0,
+            mark: None,
         },
         RoutingRule {
             name: "high-priority".into(),
@@ -282,7 +214,7 @@ fn test_priority_ordering() {
             outbound: RoutingOutbound::Simple("proxy2".into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         },
     ];
 
@@ -332,7 +264,7 @@ fn test_geosite_cn_route() {
         outbound: RoutingOutbound::Simple("direct".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "proxy").unwrap();
@@ -351,13 +283,6 @@ fn test_geosite_cn_route() {
         };
         assert_eq!(router.route(&conn), "direct", "failed for {}", domain);
     }
-}
-
-#[test]
-fn test_glob_to_regex() {
-    assert_eq!(glob_to_regex("*.google.com"), r"^.*\.google\.com$");
-    assert_eq!(glob_to_regex("test?.com"), r"^test.\.com$");
-    assert_eq!(glob_to_regex("exact.com"), r"^exact\.com$");
 }
 
 #[test]
@@ -382,7 +307,7 @@ fn make_conn(process_name: Option<&str>, mac: Option<&str>) -> ConnectionInfo {
         src_port: 12345,
         protocol: "tcp",
         process_name: process_name.map(|s| s.to_string()),
-        mac: mac.map(|s| s.to_string()),
+        mac: mac.and_then(normalize_mac_bytes),
         dscp: None,
     }
 }
@@ -392,33 +317,25 @@ fn test_mac_route_matching() {
     let rules = vec![RoutingRule {
         name: "mac-proxy".into(),
         condition: RoutingCondition {
-            mac: vec!["aa:bb:cc:dd:ee:ff".into()],
+            mac: vec!["aa:bb:cc:dd:ee:ff".into(), "00:11:22:33-44:55".into()],
             ..Default::default()
         },
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
 
-    assert_eq!(
-        router.route(&make_conn(None, Some("aa:bb:cc:dd:ee:ff"))),
-        "proxy"
-    );
-    assert_eq!(
-        router.route(&make_conn(None, Some("AA-BB-CC-DD-EE-FF"))),
-        "proxy"
-    );
-    assert_eq!(
-        router.route(&make_conn(None, Some("aabb.ccdd.eeff"))),
-        "proxy"
-    );
-    assert_eq!(
-        router.route(&make_conn(None, Some("aabbccddeeff"))),
-        "proxy"
-    );
+    for mac in [
+        "aa:bb:cc:dd:ee:ff",
+        "AA-BB-CC-DD-EE-FF",
+        "aabb.ccdd.eeff",
+        "aabbccddeeff",
+    ] {
+        assert_eq!(router.route(&make_conn(None, Some(mac))), "proxy");
+    }
     assert_eq!(
         router.route(&make_conn(None, Some("00:11:22:33:44:55"))),
         "direct"
@@ -437,7 +354,7 @@ fn test_process_name_route_matching() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -463,7 +380,7 @@ fn test_mac_and_process_name_combined() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -487,35 +404,34 @@ fn test_mac_and_process_name_combined() {
 }
 
 #[test]
-fn test_normalize_mac() {
-    let expected = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
-    assert_eq!(format_mac(expected), "aa:bb:cc:dd:ee:ff");
-    for input in [
+fn test_normalize_mac_bytes() {
+    for text in [
         "aa:bb:cc:dd:ee:ff",
-        "AA:BB:CC:DD:EE:FF",
         "AA-BB-CC-DD-EE-FF",
         "aabb.ccdd.eeff",
-        "AABB.CCDD.EEFF",
         "aabbccddeeff",
-        "AABBCCDDEEFF",
     ] {
-        assert_eq!(normalize_mac_bytes(input), Some(expected), "{input}");
+        assert_eq!(
+            normalize_mac_bytes(text),
+            Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff])
+        );
     }
+    assert_eq!(normalize_mac_bytes("00:00:00:00:00:00"), Some([0; 6]));
+    assert_eq!(mac_string([0xaa, 1, 2, 3, 4, 0xff]), "aa:01:02:03:04:ff");
     for invalid in [
         "",
         "aa:bb:cc:dd:ee",
         "aa:bb:cc:dd:ee:gg",
-        "€€€€",
-        "+a:bb:cc:dd:ee:ff",
-        "-a:bb:cc:dd:ee:ff",
-        ":::aabbccddeeff:::",
-        "a:b:c:d:e:f:0:1:2:3:4:5",
-        "aa-bb:cc.dd:ee-ff",
+        "é0123456789",
         "aa:bb:cc:dd-ee:ff",
-        "aa:bb:cc:dd:ee:ff:",
-        "aabb.ccdd.eeff.",
+        ":::aabbccddeeff:::",
         "aabb:ccdd:eeff",
+        "aabb.ccdd.eeff.",
         "aa.bb.cc.dd.ee.ff",
+        " aabbccddeeff",
+        "aabbccddeeff ",
+        "aabbccddeef+",
+        "€€€€",
     ] {
         assert_eq!(normalize_mac_bytes(invalid), None, "{invalid}");
     }
@@ -532,7 +448,7 @@ fn test_domain_exact_route() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -555,7 +471,7 @@ fn test_domain_keyword_route() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -578,7 +494,7 @@ fn test_domain_regex_route() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -601,7 +517,7 @@ fn test_domain_glob_route() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -624,7 +540,7 @@ fn test_source_ip_route() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -647,7 +563,7 @@ fn test_source_port_route() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -670,7 +586,7 @@ fn test_protocol_route() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -693,7 +609,7 @@ fn test_ip_version_route() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -715,7 +631,7 @@ fn test_mixed_family_ip_route() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -741,7 +657,7 @@ fn test_dscp_route() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -767,7 +683,7 @@ fn test_geoip_private_route() {
         outbound: RoutingOutbound::Simple("direct".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "proxy").unwrap();
@@ -784,11 +700,9 @@ fn test_geoip_private_route() {
 
 #[test]
 fn equal_ip_networks_share_one_matcher_across_routing_and_dns() {
-    use crate::dns::routing::DnsRouter;
-
     use_repo_geo_assets();
     let config = honk_config::parser::parse_dae_config(
-        "dns {\n upstream {\n u: 'udp://127.0.0.1:53'\n }\n routing { response {\n\
+        "dns {\n upstream {\n u: 'udp://127.0.0.1:53'\n }\n routing { request { fallback: u }\n response {\n\
          ip(geoip:private) -> accept\n !ip(198.18.0.0/15, geoip:private) -> reject\n\
          fallback: u\n } } }\n\
          routing {\n dip(geoip:private) && dport(443) -> block\n dip(geoip:private) -> direct\n\
@@ -797,14 +711,15 @@ fn equal_ip_networks_share_one_matcher_across_routing_and_dns() {
     )
     .unwrap();
     let requirements = GeoRequirements::for_traffic(&config.routing.rules)
-        .union(&DnsRouter::geo_requirements(&config.dns));
+        .union(&crate::routing::GeoRequirements::for_dns(&config.dns));
     let sources = GeoSourceSet::load(&requirements);
     let mut shared = SharedMatchers::default();
     let router = Router::from_config_sharing(&config.routing, &sources, &mut shared).unwrap();
-    let dns = DnsRouter::new_sharing(&config.dns, &sources, &mut shared).unwrap();
+    let dns = crate::dns::fixtures::compile(&config.dns, &sources, &mut shared);
     drop(shared);
     let unshared_router = Router::from_config_with_geo_sources(&config.routing, &sources).unwrap();
-    let unshared_dns = DnsRouter::new_with_geo_sources(&config.dns, &sources).unwrap();
+    let unshared_dns =
+        crate::dns::fixtures::compile(&config.dns, &sources, &mut Default::default());
 
     let routed: Vec<_> = router
         .compiled_routes()
@@ -840,7 +755,15 @@ fn equal_ip_networks_share_one_matcher_across_routing_and_dns() {
             conn.dst_port = port;
             assert_eq!(router.route(&conn), unshared_router.route(&conn), "{ip}");
         }
-        let response = |dns: &DnsRouter| dns.select_response("a.test", 1, &[conn.dst_ip], "u");
+        let response = |dns: &honk_dns::ir::CompiledPipeline| {
+            crate::dns::fixtures::policy_answer(
+                dns,
+                "a.test",
+                if conn.dst_ip.is_ipv4() { 1 } else { 28 },
+                &[conn.dst_ip],
+                None,
+            )
+        };
         assert_eq!(response(&dns), response(&unshared_dns), "{ip}");
     }
 
@@ -870,7 +793,7 @@ fn test_geosite_route() {
         outbound: RoutingOutbound::Simple("direct".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "proxy").unwrap();
@@ -885,8 +808,6 @@ fn test_geosite_route() {
 
 #[test]
 fn geosite_selectors_share_one_matcher_across_routing_and_dns() {
-    use crate::dns::routing::DnsRouter;
-
     use_repo_geo_assets();
     let config = honk_config::parser::parse_dae_config(
         "dns {\n upstream {\n u: 'udp://127.0.0.1:53'\n }\n routing {\n\
@@ -899,14 +820,15 @@ fn geosite_selectors_share_one_matcher_across_routing_and_dns() {
     )
     .unwrap();
     let requirements = GeoRequirements::for_traffic(&config.routing.rules)
-        .union(&DnsRouter::geo_requirements(&config.dns));
+        .union(&crate::routing::GeoRequirements::for_dns(&config.dns));
     let sources = GeoSourceSet::load(&requirements);
     let mut shared = SharedMatchers::default();
     let router = Router::from_config_sharing(&config.routing, &sources, &mut shared).unwrap();
-    let dns = DnsRouter::new_sharing(&config.dns, &sources, &mut shared).unwrap();
+    let dns = crate::dns::fixtures::compile(&config.dns, &sources, &mut shared);
     drop(shared);
     let unshared_router = Router::from_config_with_geo_sources(&config.routing, &sources).unwrap();
-    let unshared_dns = DnsRouter::new_with_geo_sources(&config.dns, &sources).unwrap();
+    let unshared_dns =
+        crate::dns::fixtures::compile(&config.dns, &sources, &mut Default::default());
 
     let [cn, games_cn, games, private] = router.geosite_matchers()[..] else {
         panic!("expected four routing geosite selectors");
@@ -939,12 +861,12 @@ fn geosite_selectors_share_one_matcher_across_routing_and_dns() {
         }
         let lower = domain.to_ascii_lowercase();
         assert_eq!(
-            dns.select_request(&lower, 1),
-            unshared_dns.select_request(&lower, 1)
+            crate::dns::fixtures::policy_answer(&dns, &lower, 1, &[], None),
+            crate::dns::fixtures::policy_answer(&unshared_dns, &lower, 1, &[], None)
         );
         assert_eq!(
-            dns.select_response(&lower, 1, &[], "u"),
-            unshared_dns.select_response(&lower, 1, &[], "u")
+            crate::dns::fixtures::policy_answer(&dns, &lower, 1, &[], Some("u")),
+            crate::dns::fixtures::policy_answer(&unshared_dns, &lower, 1, &[], Some("u"))
         );
     }
 
@@ -967,7 +889,7 @@ fn test_must_flag_on_rule() {
         outbound: RoutingOutbound::Simple("direct".into()),
         priority: 0,
         must: true,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "proxy").unwrap();
@@ -990,7 +912,7 @@ fn test_route_action_must() {
             outbound: RoutingOutbound::Simple("direct".into()),
             priority: 0,
             must: true,
-            mark: 0,
+            mark: None,
         },
         RoutingRule {
             name: "plain-proxy".into(),
@@ -1001,7 +923,7 @@ fn test_route_action_must() {
             outbound: RoutingOutbound::Simple("proxy".into()),
             priority: 1,
             must: false,
-            mark: 0,
+            mark: None,
         },
     ];
     let router = Router::new(&rules, "proxy").unwrap();
@@ -1034,7 +956,7 @@ fn test_mark_propagation() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 42,
+        mark: Some(42),
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -1042,7 +964,7 @@ fn test_mark_propagation() {
     conn.dst_port = 443;
     let result = router.route_full(&conn).unwrap();
     assert_eq!(result.action.outbound, "proxy");
-    assert_eq!(result.action.mark.map(DirectMark::get), Some(42));
+    assert_eq!(result.action.mark, Some(42));
 }
 
 #[test]
@@ -1074,11 +996,32 @@ fn terminal_direct_mark_indexes_are_deduplicated_and_generation_owned() {
     );
 
     let mut changed = config.routing.rules;
-    changed[0].mark = 1;
+    changed[0].mark = Some(1);
     let replacement = Router::new(&changed, "direct").unwrap();
     assert_eq!(replacement.direct_mark(0), Some(1));
     assert_eq!(router.direct_mark(0), Some(512));
     assert_eq!(router.clone().direct_mark(1), Some(0x3fff_ffff));
+}
+
+#[test]
+fn explicit_zero_keeps_canonical_identity_without_a_legacy_mark_slot() {
+    let build = |effect: &str| {
+        let config = honk_config::parser::parse_dae_config(&format!(
+            "routing {{ dport(53) -> {effect}\n fallback: {effect} }}"
+        ))
+        .unwrap();
+        Router::from_config(&config.routing).unwrap()
+    };
+    let keep = build("direct(must)");
+    let zero = build("direct(must, mark: 0)");
+    assert_eq!(keep.fallback().mark, None);
+    assert_eq!(zero.fallback().mark, Some(0));
+    assert_eq!(zero.compiled_routes()[0].action.mark, Some(0));
+    assert_ne!(keep.policy_fingerprint(), zero.policy_fingerprint());
+    assert!(!zero.has_direct_marks());
+    assert_eq!(zero.direct_mark(0), None);
+    assert_eq!(zero.fallback().direct_mark_index, None);
+    assert_eq!(zero.compiled_routes()[0].action.direct_mark_index, None);
 }
 
 #[test]
@@ -1093,7 +1036,7 @@ fn terminal_direct_mark_capacity_counts_distinct_terminal_marks_only() {
             outbound: RoutingOutbound::Simple("direct".into()),
             priority: index,
             must: true,
-            mark: 0x3fff_ff00 + index,
+            mark: Some(0x3fff_ff00 + index),
         })
         .collect();
     let duplicate = rules[0].clone();
@@ -1101,11 +1044,11 @@ fn terminal_direct_mark_capacity_counts_distinct_terminal_marks_only() {
     for index in 1..=257 {
         let mut ordinary = rules[0].clone();
         ordinary.must = false;
-        ordinary.mark = index;
+        ordinary.mark = Some(index);
         rules.push(ordinary);
         let mut proxy = rules[0].clone();
         proxy.outbound = RoutingOutbound::Simple("proxy".into());
-        proxy.mark = index;
+        proxy.mark = Some(index);
         rules.push(proxy);
     }
     let router = Router::new(&rules, "direct").unwrap();
@@ -1119,7 +1062,7 @@ fn terminal_direct_mark_capacity_counts_distinct_terminal_marks_only() {
     assert_eq!(
         plan.rules
             .iter()
-            .find(|rule| rule.action.mark == 0x3fff_ffff)
+            .find(|rule| rule.action.mark == Some(0x3fff_ffff))
             .unwrap()
             .action
             .direct_mark_index,
@@ -1128,7 +1071,7 @@ fn terminal_direct_mark_capacity_counts_distinct_terminal_marks_only() {
     assert_eq!(router.direct_mark(0), Some(0x3fff_ff00));
     assert_eq!(router.direct_mark(255), Some(0x3fff_ffff));
     let mut excess = rules[0].clone();
-    excess.mark = 1;
+    excess.mark = Some(1);
     rules.push(excess);
     assert!(Router::new(&rules, "direct").is_err());
 }
@@ -1149,11 +1092,7 @@ fn parsed_marked_fallback_routes_unmatched_ipv4_and_ipv6() {
             connection.dst_port = 80;
             let (action, matched) = router.route_action(&connection);
             assert_eq!(
-                (
-                    action.outbound.as_str(),
-                    action.must,
-                    action.mark.map(DirectMark::get)
-                ),
+                (action.outbound.as_str(), action.must, action.mark),
                 ("direct", true, Some(512))
             );
             assert!(matched.is_none());
@@ -1176,7 +1115,7 @@ fn test_combined_conditions_and_semantics() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
 
     let router = Router::new(&rules, "direct").unwrap();
@@ -1199,46 +1138,12 @@ fn test_combined_conditions_and_semantics() {
 }
 
 #[test]
-fn test_geosite_matcher_semantics() {
-    let domains = vec![
-        GeositeDomain::Full("Example.COM".into()),
-        GeositeDomain::Domain("google.com".into()),
-        GeositeDomain::Keyword("Tube".into()),
-        GeositeDomain::Regex(Regex::new(r"^ads\.").unwrap()),
-    ];
-    let m = GeositeMatcher::build(&domains);
-
-    // Full: case-insensitive exact only
-    assert!(m.matches("example.com"));
-    assert!(m.matches("EXAMPLE.com"));
-    assert!(!m.matches("www.example.com"));
-
-    // Domain: itself + dot-boundary sub-domains, case-insensitive
-    assert!(m.matches("google.com"));
-    assert!(m.matches("WWW.Google.COM"));
-    assert!(m.matches("a.b.google.com"));
-    assert!(!m.matches("notgoogle.com"));
-    assert!(!m.matches("google.com.evil.org"));
-
-    // Keyword: case-sensitive substring (historical semantics)
-    assert!(m.matches("www.YouTube.com"));
-    assert!(!m.matches("www.youtube.com"));
-
-    // Regex: matched against the original domain
-    assert!(m.matches("ads.example.com"));
-    assert!(!m.matches("www.ads.example.com"));
-
-    // Empty matcher never matches
-    assert!(!GeositeMatcher::default().matches("example.com"));
-}
-
-#[test]
 fn geosite_matchers_intern_on_exact_expansions() {
     use GeositeDomain::{Domain, Full, Keyword};
     let mut registry = DomainRegistry::default();
     let mut intern = |domains: Vec<GeositeDomain>| {
         registry
-            .intern(DomainMatcher::new(&[], &[], &[], &[], &domains, Vec::new()).unwrap())
+            .intern(DomainSet::new(&[], &[], &[], &[], &domains, Vec::new()).unwrap())
             .unwrap()
     };
     let base = intern(vec![Domain("Example.COM".into()), Keyword("Tube".into())]);
@@ -1267,28 +1172,22 @@ fn geosite_policy_fingerprint_covers_the_exact_expansion() {
         outbound: RoutingOutbound::Simple("direct".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
     let router = Router::new(&rules, "proxy").unwrap();
     let requirements = GeoRequirements::for_traffic(&rules);
     let sources = GeoSourceSet::load(&requirements);
-    let (exact, _) = DomainMatcher::new(
-        &[],
-        &[],
-        &[],
-        &[],
-        &GeoAssets::from_sources(&requirements, &sources).geosite_domains(&["cn".into()]),
-        Vec::new(),
-    )
-    .unwrap();
-    assert!(!exact.is_empty());
+    let assets = sources.assets(&requirements);
+    let expanded = assets.geosite_entries("cn");
+    assert!(expanded.clone().next().is_some());
+    let (exact, _) = DomainSet::new(&[], &[], &[], &[], expanded, Vec::new()).unwrap();
     assert_eq!(
         router.policy_fingerprint(),
         fingerprint::policy(
             &router.routes.routes,
             std::slice::from_ref(&exact),
             &router.fallback,
-            router.routes.geo_fingerprint,
+            router.routes.geo.fingerprint,
         )
     );
 }
@@ -1304,7 +1203,7 @@ fn test_domain_bitmap_does_not_claim_default_as_match() {
         outbound: RoutingOutbound::Simple("direct".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
     let router = Router::new(&rules, "🍥 final").unwrap();
     assert_eq!(router.domain_predicate_count(), 1);
@@ -1348,7 +1247,7 @@ fn domain_bitmap_covers_full_regex_and_negative_compound_conditions() {
         outbound: RoutingOutbound::Simple("proxy".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     }];
     let router = Router::new(&rules, "direct").unwrap();
     assert_eq!(router.domain_predicate_count(), 2);
@@ -1389,7 +1288,7 @@ mod negation {
             outbound: RoutingOutbound::Simple(outbound.into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         }
     }
 
@@ -1508,10 +1407,18 @@ mod negation {
     #[test]
     fn test_negated_mac() {
         let mut hit = conn();
-        hit.mac = Some("aa:bb:cc:dd:ee:ff".into());
+        hit.mac = Some([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
         let mut veto = conn();
-        veto.mac = Some("00:11:22:33:44:55".into());
+        veto.mac = Some([0x0, 0x11, 0x22, 0x33, 0x44, 0x55]);
         check(not(&[("mac", "00:11:22:33:44:55")]), &hit, &veto);
+        let config = honk_config::parser::parse_dae_config(
+            "routing { !mac(00:11:22:33-44:55) -> block\n fallback: direct }",
+        )
+        .unwrap();
+        assert_eq!(
+            Router::from_config(&config.routing).unwrap().route(&veto),
+            "block"
+        );
     }
 
     #[test]
@@ -1580,7 +1487,7 @@ mod negation {
                 outbound: RoutingOutbound::Simple("direct".into()),
                 priority: 0,
                 must: true,
-                mark: 0,
+                mark: None,
             },
             RoutingRule {
                 name: "catch-all".into(),
@@ -1591,7 +1498,7 @@ mod negation {
                 outbound: RoutingOutbound::Simple("proxy".into()),
                 priority: 1,
                 must: false,
-                mark: 0,
+                mark: None,
             },
         ];
         let router = Router::new(&rules, "block").unwrap();
@@ -1639,7 +1546,7 @@ fn bare_ip_in_dip_sip_parses_as_host_route() {
         outbound: RoutingOutbound::Simple("direct".into()),
         priority: 0,
         must: true,
-        mark: 0,
+        mark: None,
     }];
     let router = Router::new(&rules, "proxy").unwrap();
     let hit = |ip: &str, sip: &str| {
@@ -1659,42 +1566,4 @@ fn bare_ip_in_dip_sip_parses_as_host_route() {
     assert_eq!(hit("10.9.9.9", "192.168.222.2"), "direct");
     assert_eq!(hit("10.9.9.8", "192.168.222.2"), "proxy");
     assert_eq!(hit("10.9.9.9", "192.168.222.3"), "proxy");
-}
-
-#[test]
-fn lowercase_copies_only_names_that_change() {
-    assert!(matches!(
-        lowercase("www.example.com"),
-        std::borrow::Cow::Borrowed(_)
-    ));
-    assert_eq!(lowercase("WWW.Example.com"), "www.example.com");
-    assert_eq!(lowercase("É.example"), "é.example");
-}
-
-#[test]
-fn shared_matchers_intern_exact_ordered_lists_among_many_distinct_ones() {
-    use ipnet::IpNet;
-
-    let list = |index: u32| -> Vec<IpNet> {
-        vec![
-            IpNet::new(
-                IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + index)),
-                32,
-            )
-            .unwrap(),
-            "192.0.2.0/24".parse().unwrap(),
-        ]
-    };
-    let mut shared = SharedMatchers::default();
-    let first: Vec<_> = (0..20_000).map(|index| shared.ip(list(index))).collect();
-    for index in [0, 1, 9_999, 19_999] {
-        assert!(Arc::ptr_eq(&first[index as usize], &shared.ip(list(index))));
-    }
-    let mut reversed = list(0);
-    reversed.reverse();
-    assert!(!Arc::ptr_eq(&first[0], &shared.ip(reversed)));
-
-    let mut rebuilt = SharedMatchers::default();
-    rebuilt.offer(&first);
-    assert!(Arc::ptr_eq(&first[7], &rebuilt.ip(list(7))));
 }

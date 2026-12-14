@@ -6,7 +6,9 @@
 //! - `dns.google/dns-query`
 //! - `1.1.1.1:443/dns-query`
 
-use std::net::{IpAddr, SocketAddr};
+use honk_dns::executor::{ExchangeBudget, ExchangeError};
+use honk_outbound::bootstrap;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use honk_config::dns::DnsStrategy;
@@ -14,15 +16,6 @@ use honk_config::types::DnsProtocol;
 use tokio::time::Instant;
 
 use super::transport::DnsSocketBudget;
-
-/// Default DoH / DoH3 request path (RFC 8484).
-pub const DEFAULT_DOH_PATH: &str = "/dns-query";
-const MAX_RESOLVED_UPSTREAM_ADDRS: usize = 32;
-
-pub(in crate::dns) struct ResolvedEndpointAddrs {
-    pub(in crate::dns) addresses: Vec<SocketAddr>,
-    pub(in crate::dns) min_ttl: Option<u32>,
-}
 
 /// Parsed upstream endpoint used by the encrypted DNS transports.
 #[derive(Debug, Clone)]
@@ -33,7 +26,6 @@ pub struct DnsEndpoint {
     pub path: String,
     /// TLS/QUIC server name (SNI). Falls back to `host` when host is not an IP.
     pub sni: String,
-    literal_ip: Option<IpAddr>,
     bootstrap_resolver: Option<honk_outbound::bootstrap::BootstrapResolver>,
     resolved_addr: Option<SocketAddr>,
     strategy: DnsStrategy,
@@ -63,67 +55,21 @@ impl DnsEndpoint {
         bootstrap_resolver: Option<honk_outbound::bootstrap::BootstrapResolver>,
         strategy: DnsStrategy,
     ) -> anyhow::Result<Self> {
-        let address = address.trim();
-        if address.is_empty() {
-            anyhow::bail!("empty DNS upstream address");
-        }
-
-        let (hostport, path_raw) = split_hostport_path(address);
-        let (host, port_opt) = split_host_port(hostport)?;
-
-        let default_port = default_port(protocol);
-        let port = port_opt.unwrap_or(default_port);
-
-        let path = match protocol {
-            DnsProtocol::Https | DnsProtocol::H3 => normalize_path(path_raw),
-            _ => String::new(),
-        };
-
-        let literal_ip = host.parse::<IpAddr>().ok();
-        let sni = tls_server_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_else(|| host.clone(), ToString::to_string);
-
+        let ep = honk_dns::endpoint::parse_endpoint(address, protocol, tls_server_name)?;
         Ok(Self {
-            host,
-            port,
-            path,
-            sni,
-            literal_ip,
+            host: ep.host,
+            port: ep.port,
+            path: ep.path,
+            sni: ep.sni,
             bootstrap_resolver,
             resolved_addr: None,
             strategy,
         })
     }
+
     pub(crate) fn with_resolved_addr(mut self, address: SocketAddr) -> Self {
         self.resolved_addr = Some(address);
         self
-    }
-
-    pub(in crate::dns) fn is_domain(&self) -> bool {
-        self.resolved_addr.is_none() && self.literal_ip.is_none()
-    }
-
-    pub(in crate::dns) fn try_resolve_static(&self) -> Option<anyhow::Result<SocketAddr>> {
-        if let Some(address) = self.resolved_addr {
-            return Some(Ok(address));
-        }
-        let ip = self.literal_ip?;
-        let allowed = match self.strategy {
-            DnsStrategy::Ipv4Only => ip.is_ipv4(),
-            DnsStrategy::Ipv6Only => ip.is_ipv6(),
-            DnsStrategy::PreferIpv4 | DnsStrategy::PreferIpv6 | DnsStrategy::Both => true,
-        };
-        if allowed {
-            Some(Ok(SocketAddr::new(ip, self.port)))
-        } else {
-            Some(Err(anyhow::anyhow!(
-                "bootstrap resolve '{}' returned no addresses allowed by {:?}",
-                self.host,
-                self.strategy
-            )))
-        }
     }
 
     /// Resolve host to every allowed candidate, preferred family first.
@@ -143,186 +89,72 @@ impl DnsEndpoint {
         budget: &DnsSocketBudget,
         deadline: Instant,
     ) -> anyhow::Result<Vec<SocketAddr>> {
-        self.resolve_records_budgeted(budget, deadline)
-            .await
-            .map(|resolved| resolved.addresses)
+        if let Some(addr) = self.local_addr()? {
+            return Ok(vec![addr]);
+        }
+        let records = self.records(budget, deadline, None).await?;
+        Ok(self.addresses(&records.ips))
     }
 
-    pub(in crate::dns) async fn resolve_records_budgeted(
+    pub(super) fn local_addr(&self) -> anyhow::Result<Option<SocketAddr>> {
+        if let Some(address) = self.resolved_addr {
+            return Ok(Some(address));
+        }
+        Ok(bootstrap::local_ip(&self.host, self.strategy)
+            .transpose()?
+            .map(|ip| SocketAddr::new(ip, self.port)))
+    }
+
+    pub(super) fn addresses(&self, ips: &[std::net::IpAddr]) -> Vec<SocketAddr> {
+        ips.iter()
+            .map(|&ip| SocketAddr::new(ip, self.port))
+            .collect()
+    }
+
+    pub(super) async fn records(
         &self,
         budget: &DnsSocketBudget,
         deadline: Instant,
-    ) -> anyhow::Result<ResolvedEndpointAddrs> {
-        if let Some(static_result) = self.try_resolve_static() {
-            return static_result.map(|address| ResolvedEndpointAddrs {
-                addresses: vec![address],
-                min_ttl: None,
-            });
-        }
-        let (families, credits) = match self.strategy {
-            DnsStrategy::Ipv4Only => (honk_outbound::bootstrap::QueryFamilies::Ipv4Only, 1),
-            DnsStrategy::Ipv6Only => (honk_outbound::bootstrap::QueryFamilies::Ipv6Only, 1),
-            DnsStrategy::PreferIpv6 => (
-                honk_outbound::bootstrap::QueryFamilies::Both { prefer_v6: true },
-                2,
-            ),
-            DnsStrategy::PreferIpv4 | DnsStrategy::Both => (
-                honk_outbound::bootstrap::QueryFamilies::Both { prefer_v6: false },
-                2,
-            ),
-        };
-        let resolved = honk_outbound::bootstrap::resolve_records_with_admission(
+        attempts: Option<&ExchangeBudget>,
+    ) -> anyhow::Result<bootstrap::Records> {
+        use std::io::{Error, ErrorKind};
+        let mut records = bootstrap::resolve_records(
             self.bootstrap_resolver,
             &self.host,
-            families,
-            deadline,
+            self.strategy,
+            Some(deadline),
             || async {
                 budget
-                    .acquire_bootstrap_credits_until(credits, deadline)
+                    .acquire_bootstrap_until(deadline)
                     .await
-                    .map_err(|error| std::io::Error::other(error.into_boxed_dyn_error()))
+                    .map_err(|e| Error::other(e.into_boxed_dyn_error()))
+            },
+            &|| {
+                attempts
+                    .map_or(Ok(()), ExchangeBudget::charge)
+                    .map_err(|e| Error::new(ErrorKind::QuotaExceeded, e))
             },
         )
         .await
-        .map_err(|error| {
-            anyhow::Error::new(error).context(format!("bootstrap resolve '{}'", self.host))
+        .map_err(|e| match e.downcast::<ExchangeError>() {
+            Ok(limit) => anyhow::Error::from(limit),
+            Err(error) => {
+                anyhow::Error::new(error).context(format!("bootstrap resolve '{}'", self.host))
+            }
         })?;
-        if resolved.ips.is_empty() {
-            anyhow::bail!("bootstrap resolve '{}' returned no addresses", self.host);
+        if records.min_ttl.is_none() {
+            // Hosts-file order is independent of the upstream dial strategy.
+            let prefer_v6 = self.strategy == DnsStrategy::PreferIpv6;
+            records.ips.sort_by_key(|ip| ip.is_ipv6() != prefer_v6);
         }
-        let addresses = self.filter_and_cap_ips(resolved.ips)?;
-        Ok(ResolvedEndpointAddrs {
-            addresses,
-            min_ttl: resolved.min_ttl,
-        })
+        Ok(records)
     }
-
-    fn filter_and_cap_ips(&self, ips: Vec<IpAddr>) -> anyhow::Result<Vec<SocketAddr>> {
-        let mut v4 = Vec::new();
-        let mut v6 = Vec::new();
-        for ip in ips {
-            let address = SocketAddr::new(ip, self.port);
-            let target = if address.is_ipv4() { &mut v4 } else { &mut v6 };
-            if !target.contains(&address) {
-                target.push(address);
-            }
-        }
-        let addresses = match self.strategy {
-            DnsStrategy::PreferIpv6 => cap_dual_stack(v6, v4),
-            DnsStrategy::Ipv4Only => {
-                v4.truncate(MAX_RESOLVED_UPSTREAM_ADDRS);
-                v4
-            }
-            DnsStrategy::Ipv6Only => {
-                v6.truncate(MAX_RESOLVED_UPSTREAM_ADDRS);
-                v6
-            }
-            DnsStrategy::PreferIpv4 | DnsStrategy::Both => cap_dual_stack(v4, v6),
-        };
-        if addresses.is_empty() {
-            anyhow::bail!(
-                "bootstrap resolve '{}' returned no addresses allowed by {:?}",
-                self.host,
-                self.strategy
-            );
-        }
-        Ok(addresses)
-    }
-}
-
-/// Cap combined dual-stack candidates while preserving fallback records in the
-/// secondary family when the primary family alone fills the cap.
-fn cap_dual_stack(mut primary: Vec<SocketAddr>, mut secondary: Vec<SocketAddr>) -> Vec<SocketAddr> {
-    let secondary_reserve = secondary.len().min(MAX_RESOLVED_UPSTREAM_ADDRS / 2);
-    let primary_keep = primary
-        .len()
-        .min(MAX_RESOLVED_UPSTREAM_ADDRS - secondary_reserve);
-    let secondary_keep = secondary
-        .len()
-        .min(MAX_RESOLVED_UPSTREAM_ADDRS - primary_keep);
-    primary.truncate(primary_keep);
-    secondary.truncate(secondary_keep);
-    primary.extend(secondary);
-    primary
-}
-
-fn default_port(protocol: DnsProtocol) -> u16 {
-    match protocol {
-        DnsProtocol::Udp | DnsProtocol::Tcp => 53,
-        DnsProtocol::Tls | DnsProtocol::Quic => 853,
-        DnsProtocol::Https | DnsProtocol::H3 => 443,
-    }
-}
-
-fn normalize_path(raw: &str) -> String {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return DEFAULT_DOH_PATH.to_string();
-    }
-    if raw.starts_with('/') {
-        raw.to_string()
-    } else {
-        format!("/{raw}")
-    }
-}
-
-fn split_hostport_path(address: &str) -> (&str, &str) {
-    // Prefer splitting on the first `/` that is not inside an IPv6 bracket.
-    if let Some(bracket_end) = address.find(']') {
-        let after_bracket = &address[bracket_end + 1..];
-        if let Some(pos) = after_bracket.find('/') {
-            return (&address[..bracket_end + 1 + pos], &after_bracket[pos..]);
-        }
-        return (address, "");
-    }
-    if let Some(pos) = address.find('/') {
-        (&address[..pos], &address[pos..])
-    } else {
-        (address, "")
-    }
-}
-
-fn split_host_port(hostport: &str) -> anyhow::Result<(String, Option<u16>)> {
-    let hostport = hostport.trim();
-    if let Some(rest) = hostport.strip_prefix('[') {
-        // [ipv6] or [ipv6]:port
-        let (inside, after) = rest
-            .split_once(']')
-            .ok_or_else(|| anyhow::anyhow!("unclosed IPv6 bracket in '{hostport}'"))?;
-        let port = if let Some(p) = after.strip_prefix(':') {
-            Some(
-                p.parse::<u16>()
-                    .map_err(|e| anyhow::anyhow!("invalid port in '{hostport}': {e}"))?,
-            )
-        } else if after.is_empty() {
-            None
-        } else {
-            anyhow::bail!("junk after IPv6 address in '{hostport}'");
-        };
-        return Ok((inside.to_string(), port));
-    }
-
-    if hostport.parse::<IpAddr>().is_ok() {
-        return Ok((hostport.to_string(), None));
-    }
-
-    // host:port — only split when suffix is numeric (so "dns.google" stays intact).
-    if let Some((host, port_s)) = hostport.rsplit_once(':')
-        && !host.is_empty()
-        && port_s.chars().all(|c| c.is_ascii_digit())
-        && !port_s.is_empty()
-    {
-        let port: u16 = port_s
-            .parse()
-            .map_err(|e| anyhow::anyhow!("invalid port in '{hostport}': {e}"))?;
-        return Ok((host.to_string(), Some(port)));
-    }
-    Ok((hostport.to_string(), None))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     #[test]
     fn parse_dot_defaults() {
@@ -360,41 +192,61 @@ mod tests {
     }
 
     #[test]
+    fn dns_authority_requires_ipv6_in_brackets() {
+        for bad in [
+            "[not-ipv6]:853",
+            "[]",
+            "[1.2.3.4]",
+            "[[::1]]",
+            "[::1",
+            "x]",
+            "x[",
+            "[::1]bad",
+        ] {
+            assert!(
+                DnsEndpoint::parse(bad, DnsProtocol::Tls, None).is_err(),
+                "{bad}"
+            );
+        }
+        for good in ["[::1]:443/q[x]", "::1/q[x]"] {
+            let ep = DnsEndpoint::parse(good, DnsProtocol::Https, Some("sni")).unwrap();
+            assert_eq!(
+                (ep.host.as_str(), ep.port, ep.path.as_str(), ep.sni.as_str()),
+                ("::1", 443, "/q[x]", "sni")
+            );
+        }
+    }
+
+    #[test]
     fn parse_h3_default_path() {
         let ep = DnsEndpoint::parse("dns.google", DnsProtocol::H3, None).unwrap();
         assert_eq!(ep.port, 443);
         assert_eq!(ep.path, "/dns-query");
     }
 
+    fn tls(
+        host: &str,
+        resolver: bootstrap::BootstrapResolver,
+        strategy: DnsStrategy,
+    ) -> DnsEndpoint {
+        DnsEndpoint::parse_with_resolver(host, DnsProtocol::Tls, None, Some(resolver), strategy)
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn resolve_addrs_uses_the_captured_bootstrap_resolver() {
-        // Given
-        let old = spawn_bootstrap_server([192, 0, 2, 10], None, 2).await;
-        let replacement = spawn_bootstrap_server([198, 51, 100, 20], None, 2).await;
-        let endpoint = |resolver| {
-            DnsEndpoint::parse_with_resolver(
-                "runtime.test:853",
-                DnsProtocol::Tls,
-                None,
-                Some(resolver),
-                DnsStrategy::default(),
-            )
-            .unwrap()
-        };
-        let old_resolver =
-            honk_outbound::bootstrap::BootstrapResolver::parse(&format!("udp://{old}")).unwrap();
-        let replacement_resolver =
-            honk_outbound::bootstrap::BootstrapResolver::parse(&format!("udp://{replacement}"))
-                .unwrap();
-
-        // When
+        let (old_resolver, old_task) = spawn_bootstrap_server(&[[192, 0, 2, 10].into()], 2).await;
+        let (replacement_resolver, new_task) =
+            spawn_bootstrap_server(&[[198, 51, 100, 20].into()], 2).await;
+        let endpoint = |resolver| tls("runtime.test:853", resolver, DnsStrategy::default());
         let old_addrs = endpoint(old_resolver).resolve_addrs().await.unwrap();
         let replacement_addrs = endpoint(replacement_resolver)
             .resolve_addrs()
             .await
             .unwrap();
 
-        // Then
+        old_task.await.unwrap();
+        new_task.await.unwrap();
         assert_eq!(old_addrs[0].ip(), IpAddr::V4([192, 0, 2, 10].into()));
         assert_eq!(
             replacement_addrs[0].ip(),
@@ -404,65 +256,31 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_addrs_follows_upstream_family_strategy() {
-        let ipv4 = [192, 0, 2, 10];
-        let ipv6 = [
-            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
-        ];
-        let server = spawn_bootstrap_server(ipv4, Some(ipv6), 6).await;
-        let resolver =
-            honk_outbound::bootstrap::BootstrapResolver::parse(&format!("udp://{server}")).unwrap();
-
-        let prefer_v4 = DnsEndpoint::parse_with_resolver(
-            "dual.test:853",
-            DnsProtocol::Tls,
-            None,
-            Some(resolver),
-            DnsStrategy::PreferIpv4,
-        )
-        .unwrap()
-        .resolve_addrs()
-        .await
-        .unwrap();
-        let prefer_v6 = DnsEndpoint::parse_with_resolver(
-            "dual.test:853",
-            DnsProtocol::Tls,
-            None,
-            Some(resolver),
-            DnsStrategy::PreferIpv6,
-        )
-        .unwrap()
-        .resolve_addrs()
-        .await
-        .unwrap();
-        let v4_only = DnsEndpoint::parse_with_resolver(
-            "dual.test:853",
-            DnsProtocol::Tls,
-            None,
-            Some(resolver),
-            DnsStrategy::Ipv4Only,
-        )
-        .unwrap()
-        .resolve_addrs()
-        .await
-        .unwrap();
-        let v6_only = DnsEndpoint::parse_with_resolver(
-            "dual.test:853",
-            DnsProtocol::Tls,
-            None,
-            Some(resolver),
-            DnsStrategy::Ipv6Only,
-        )
-        .unwrap()
-        .resolve_addrs()
-        .await
-        .unwrap();
-
-        assert!(prefer_v4[0].is_ipv4());
-        assert!(prefer_v4[1].is_ipv6());
-        assert!(prefer_v6[0].is_ipv6());
-        assert!(prefer_v6[1].is_ipv4());
-        assert!(v4_only.iter().all(SocketAddr::is_ipv4));
-        assert!(v6_only.iter().all(SocketAddr::is_ipv6));
+        use DnsStrategy::*;
+        let v4 = IpAddr::from([192, 0, 2, 10]);
+        let v6 = IpAddr::from([1; 16]);
+        for (strategy, expected) in [
+            (Both, vec![v4, v6]),
+            (PreferIpv4, vec![v4, v6]),
+            (PreferIpv6, vec![v6, v4]),
+            (Ipv4Only, vec![v4]),
+            (Ipv6Only, vec![v6]),
+        ] {
+            let (server, task) = spawn_bootstrap_server(&[v4, v6], expected.len()).await;
+            let endpoint = tls("dual.test:853", server, strategy);
+            let budget = ExchangeBudget::default();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let records = endpoint
+                .records(&DnsSocketBudget::new(2), deadline, Some(&budget))
+                .await
+                .unwrap();
+            assert_eq!(records.ips, expected);
+            assert_eq!(
+                std::iter::from_fn(|| budget.charge().ok()).count(),
+                12 - expected.len()
+            );
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -471,20 +289,10 @@ mod tests {
         use tokio::net::UdpSocket;
 
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let resolver = honk_outbound::bootstrap::BootstrapResolver::parse(&format!(
-            "udp://{}",
-            silent.local_addr().unwrap()
-        ))
-        .unwrap();
+        let resolver =
+            bootstrap::BootstrapResolver::parse(&silent.local_addr().unwrap().to_string()).unwrap();
         let budget = DnsSocketBudget::new(2);
-        let endpoint = DnsEndpoint::parse_with_resolver(
-            "first.invalid:853",
-            DnsProtocol::Tls,
-            None,
-            Some(resolver),
-            DnsStrategy::Both,
-        )
-        .unwrap();
+        let endpoint = tls("first.invalid:853", resolver, DnsStrategy::Both);
         let mut first = Box::pin(
             endpoint.resolve_addrs_budgeted(&budget, Instant::now() + Duration::from_secs(10)),
         );
@@ -514,14 +322,11 @@ mod tests {
 
         let mut siblings = Vec::with_capacity(8);
         for index in 0..8 {
-            let endpoint = DnsEndpoint::parse_with_resolver(
+            let endpoint = tls(
                 &format!("blocked-{index}.invalid:853"),
-                DnsProtocol::Tls,
-                None,
-                Some(resolver),
+                resolver,
                 DnsStrategy::Both,
-            )
-            .unwrap();
+            );
             let budget = budget.clone();
             let mut sibling = Box::pin(async move {
                 endpoint
@@ -540,14 +345,7 @@ mod tests {
         drop(siblings);
         assert_eq!(budget.available_sockets(), 0);
 
-        let waiting = DnsEndpoint::parse_with_resolver(
-            "deadline.invalid:853",
-            DnsProtocol::Tls,
-            None,
-            Some(resolver),
-            DnsStrategy::Both,
-        )
-        .unwrap();
+        let waiting = tls("deadline.invalid:853", resolver, DnsStrategy::Both);
         let error = waiting
             .resolve_addrs_budgeted(&budget, Instant::now() + Duration::from_millis(20))
             .await
@@ -572,30 +370,38 @@ mod tests {
         use tokio::net::UdpSocket;
 
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let resolver = honk_outbound::bootstrap::BootstrapResolver::parse(&format!(
-            "udp://{}",
-            silent.local_addr().unwrap()
-        ))
-        .unwrap();
+        let resolver =
+            bootstrap::BootstrapResolver::parse(&silent.local_addr().unwrap().to_string()).unwrap();
         let budget = DnsSocketBudget::new(1);
-        let endpoint = DnsEndpoint::parse_with_resolver(
-            "unadmitted.invalid:853",
-            DnsProtocol::Tls,
-            None,
-            Some(resolver),
+        let endpoint = tls("unadmitted.invalid:853", resolver, DnsStrategy::Both);
+        for strategy in [
             DnsStrategy::Both,
-        )
-        .unwrap();
-        let error = tokio::time::timeout(
-            Duration::from_millis(100),
-            endpoint.resolve_addrs_budgeted(&budget, Instant::now() + Duration::from_secs(1)),
-        )
-        .await
-        .expect("an impossible two-socket reservation must fail immediately")
-        .unwrap_err();
-        assert_eq!(packet_rejection(&error), Some(PacketRejection::Capacity));
-        assert_eq!(budget.available_sockets(), 1);
+            DnsStrategy::Ipv4Only,
+            DnsStrategy::Ipv6Only,
+        ] {
+            let endpoint = DnsEndpoint {
+                strategy,
+                ..endpoint.clone()
+            };
+            let error = tokio::time::timeout(
+                Duration::from_millis(100),
+                endpoint.resolve_addrs_budgeted(&budget, Instant::now() + Duration::from_secs(1)),
+            )
+            .await
+            .expect("an impossible two-socket reservation must fail immediately")
+            .unwrap_err();
+            assert_eq!(packet_rejection(&error), Some(PacketRejection::Capacity));
+            assert_eq!(budget.available_sockets(), 1);
 
+            let expired = endpoint
+                .resolve_addrs_budgeted(&budget, Instant::now())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                expired.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::TimedOut
+            );
+        }
         let held = budget
             .acquire_until(Instant::now() + Duration::from_secs(1))
             .await
@@ -631,95 +437,20 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn single_family_bootstrap_uses_one_credit_and_returns_ttl() {
-        let ipv4 = [192, 0, 2, 10];
-        let ipv6 = [
-            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
-        ];
-        let server = spawn_bootstrap_server(ipv4, Some(ipv6), 2).await;
-        let resolver =
-            honk_outbound::bootstrap::BootstrapResolver::parse(&format!("udp://{server}")).unwrap();
-        let budget = DnsSocketBudget::new(1);
-        for (strategy, expected) in [
-            (DnsStrategy::Ipv4Only, SocketAddr::from((ipv4, 853))),
-            (DnsStrategy::Ipv6Only, SocketAddr::from((ipv6, 853))),
-        ] {
-            let ep = DnsEndpoint::parse_with_resolver(
-                "single.test:853",
-                DnsProtocol::Tls,
-                None,
-                Some(resolver),
-                strategy,
-            )
-            .unwrap();
-            let res = ep
-                .resolve_records_budgeted(&budget, Instant::now() + Duration::from_secs(1))
-                .await
-                .unwrap();
-            assert_eq!((res.addresses, res.min_ttl), (vec![expected], Some(60)));
-            assert_eq!(budget.available_sockets(), 1);
-        }
-    }
-
-    #[test]
-    fn cap_dual_stack_preserves_secondary_fallback_when_primary_exceeds_half_cap() {
-        let v4 = |n| {
-            (1..=n)
-                .map(|i| SocketAddr::from(([192, 0, 2, i], 443)))
-                .collect::<Vec<_>>()
-        };
-        let v6 = |n| {
-            (1..=n)
-                .map(|i| {
-                    SocketAddr::from((
-                        [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, i],
-                        443,
-                    ))
-                })
-                .collect::<Vec<_>>()
-        };
-        let (p, s) = (v4(28), v6(6));
-        let capped = cap_dual_stack(p.clone(), s.clone());
-        assert_eq!((&capped[..26], &capped[26..]), (&p[..26], &s[..6]));
-        let balanced = cap_dual_stack(p, v6(20));
-        assert_eq!(balanced.iter().filter(|a| a.is_ipv4()).count(), 16);
-        assert_eq!(balanced.iter().filter(|a| a.is_ipv6()).count(), 16);
-    }
-
     async fn spawn_bootstrap_server(
-        ipv4: [u8; 4],
-        ipv6: Option<[u8; 16]>,
+        ips: &[IpAddr],
         requests: usize,
-    ) -> SocketAddr {
+    ) -> (bootstrap::BootstrapResolver, tokio::task::JoinHandle<()>) {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let address = socket.local_addr().unwrap();
-        tokio::spawn(async move {
+        let server =
+            bootstrap::BootstrapResolver::parse(&socket.local_addr().unwrap().to_string()).unwrap();
+        let ips = ips.to_vec();
+        let task = tokio::spawn(async move {
             for _ in 0..requests {
-                let mut query = [0u8; 512];
-                let (length, peer) = socket.recv_from(&mut query).await.unwrap();
-                let query = &query[..length];
-                let qtype = u16::from_be_bytes([query[length - 4], query[length - 3]]);
-                let mut response = query.to_vec();
-                response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
-                let has_answer = qtype == 1 || qtype == 28 && ipv6.is_some();
-                response[6..8].copy_from_slice(&u16::from(has_answer).to_be_bytes());
-                if qtype == 1 {
-                    response.extend_from_slice(&[
-                        0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04,
-                    ]);
-                    response.extend_from_slice(&ipv4);
-                } else if qtype == 28
-                    && let Some(ipv6) = ipv6
-                {
-                    response.extend_from_slice(&[
-                        0xc0, 0x0c, 0x00, 0x1c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x10,
-                    ]);
-                    response.extend_from_slice(&ipv6);
-                }
-                socket.send_to(&response, peer).await.unwrap();
+                crate::dns::fixtures::bootstrap_reply(&socket, &ips).await;
             }
+            assert!(socket.try_recv_from(&mut [0; 512]).is_err());
         });
-        address
+        (server, task)
     }
 }

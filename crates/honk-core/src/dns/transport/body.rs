@@ -10,6 +10,16 @@ pub(super) struct DnsMessageTooLarge {
     maximum: usize,
 }
 
+impl DnsMessageTooLarge {
+    pub(super) fn doh3(size: usize) -> Self {
+        Self {
+            transport: "DoH3",
+            attempted: size as u64,
+            maximum: MAX_DNS_MESSAGE_SIZE,
+        }
+    }
+}
+
 pub(super) struct DnsMessageBody {
     transport: &'static str,
     bytes: Vec<u8>,
@@ -73,9 +83,11 @@ pub(super) fn doh_content_length(
     let Some(value) = headers.get(http::header::CONTENT_LENGTH) else {
         return Ok(None);
     };
+    Ok(Some(parse_content_length(transport, value.to_str()?)?))
+}
+
+pub(super) fn parse_content_length(transport: &'static str, value: &str) -> anyhow::Result<usize> {
     let parsed = value
-        .to_str()
-        .map_err(|error| anyhow::anyhow!("{transport} invalid Content-Length: {error}"))?
         .parse::<u64>()
         .map_err(|error| anyhow::anyhow!("{transport} invalid Content-Length: {error}"))?;
     if parsed > MAX_DNS_MESSAGE_SIZE_U64 {
@@ -87,6 +99,5 @@ pub(super) fn doh_content_length(
         .into());
     }
     usize::try_from(parsed)
-        .map(Some)
         .map_err(|error| anyhow::anyhow!("{transport} invalid Content-Length: {error}"))
 }

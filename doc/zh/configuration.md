@@ -7,6 +7,7 @@ honk 使用 dae 配置语法的方言，与 dae 的已知差异见[方言参考]
 | 配置段 | 用途 | 参考 |
 | --- | --- | --- |
 | `global` | 选择接口、拨号行为、健康检查与运行时路径。 | [Global 参考](./reference/global.md) |
+| `datapath` | 显式选择 XDP 或 TUN Endpoint；省略保留 TC。 | [捕获后端选择](./reference/global.md#捕获后端选择) |
 | `node` | 用分享链接声明静态代理节点。 | [节点参考](./reference/nodes.md) |
 | `group` | 在节点与嵌套代理组之间选择。 | [代理组参考](./reference/groups.md) |
 | `routing` | 应用有序流量规则与默认出站。 | [路由参考](./reference/routing.md) |
@@ -31,7 +32,7 @@ honk 使用 dae 配置语法的方言，与 dae 的已知差异见[方言参考]
 - `check_tolerance` 这类毫秒配置项接受裸毫秒数、带 `ms` 的整数或带 `s` 的秒数，`1.5s` 就是 1500 ms。不足 1 ms 的小数部分会舍去；`1.5ms` 和 `m`、`h` 后缀无效。无效值会产生 warning 并保留默认值。
 - 引号外、词法单元开头的 `#` 开始注释；值内部的 `#` 按数据保留。链接的结束引号或订阅 `(UA)` 后缀后面紧贴的 `#` 也算注释，但会产生 `legacy-glued-hash` warning，所以注释前要留空白。词法单元开头的注释里，花括号不会闭合配置块。
 - 成对单引号或双引号内的花括号按数据处理。多余的右花括号 `}` 会被忽略，并报告一条诊断；有未闭合的块时，整个文档都会被拒绝。解析器能定位时，诊断会附上物理行号；错误文本不会回显任意输入内容。
-- 解析器遇到未知的标量 key 会报告诊断并忽略。未知嵌套块整棵子树跳过，不会把里面的内容当成父块内容读取；只有文档列出的 `node` 和 `subscription` 包装块保留兼容遍历。以下情况都是错误：未知的 `experimental` 外层设置、`experimental.native_api` 里的未知内容、旧版 NFQUEUE 中不支持的内容，以及用 `tolerance` 这类组标量命名的块。见[方言参考](./reference/dialect.md#配置段与-include)。
+- 宽松配置段中的未知标量键产生诊断并被忽略，未知嵌套块按完整的已闭合子树跳过，不会将内容摊平到父块。只有文档列出的 `node` 和 `subscription` 包装块保留兼容遍历。未知的 `experimental` 外层设置及旧版 NFQUEUE 中不支持的内容都是错误。`datapath` 扩展采用严格规则：未知设置/块、重复设置/子块、无效值和不支持的组合会导致配置被拒绝，不会被忽略。见[方言参考](./reference/dialect.md#配置段与-include)。
 
 ### 使用 `include {}` 拆分配置
 
@@ -52,6 +53,27 @@ include {
 所有相对 include 都相对传给 `--config` 的入口配置所在目录解析，嵌套 include 文件里的也一样。加载器会规范化入口目录和每个匹配项的路径；指向该目录之外的绝对路径或符号链接会被拒绝。同一个规范路径的文件，不管是直接重复加载还是循环加载，都会被拒绝。
 
 入口文件自身的配置段始终最先合并，不受 `include` 块位置影响；之后依次合并每个被包含文件及其后代。后出现的标量 key 覆盖先前的值。节点、订阅、组、DNS 上游、固定 TTL 和路由规则这类集合条目，按合并顺序追加。
+
+`datapath` 只选一个后端：`tc {}`、`xdp { ... }` 或 `tun { ... }`。省略或写 `datapath {}` 都选择 TC。多个文件可补充同一后端；LAN、WAN 和 Host 列表按声明顺序追加，重名、重复标量或混用后端均拒绝。XDP 和 TUN 在省略 NFQUEUE 时自动关闭它，显式启用则拒绝。只有裸 IP LAN 可用 `?` 等待缺失接口，已存在的以太网口带 `?` 会被拒绝。
+
+XDP Endpoint 网关配置逻辑 LAN 接口（允许带地址的以太网接口或 bond），也可为每个成员选择 Auto：
+
+```dae
+datapath {
+    xdp {
+        lan: bond0, wg0?
+        xsk: auto
+    }
+}
+routing {
+    dip(10.10.10.1) && dport(53) -> direct(must)
+    fallback: direct
+}
+```
+
+只有该地址的本机 listener 应接收 53 流量时才需要 DNS 规则，并须放在域名规则之前。见[网关准入与限制](./design/datapath.md#full-xdp-启动)。
+
+XDP Endpoint LAN 默认可用本 LAN 学到的 DNS 应答，将符合条件的 TCP SYN 或完整 UDP 数据报交给内核路由。需要重组的 IP 分片不能建立 DNS 原生 UDP 流。除物理捕获口外，还可声明 `lan: bond0, wg0?` 作为独立的[辅助 LAN](./reference/global.md#辅助-l3-lan)。设置 `datapath.xdp.dns_projection: false` 并重启可对两个协议关闭 [DNS 派生路由](./reference/global.md#xdp-endpoint-dns-投影)。 可另配[本机出口](./reference/global.md#xdp-host-endpoint)，共用独立的 Host DNS 域；它不授予 LAN DNS 事实。
 
 ## 运行时数据目录
 
@@ -295,6 +317,8 @@ Selector 的 TCP 和 UDP 都跟随已选成员，不会因健康状态切到同�
 
 ## DNS 设置
 
+可保留旧请求/响应规则、向其添加命名解析器，或改用扁平客户端路由与独立节点策略。见[解析器管线](./reference/dns.md#解析器管线)。
+
 上游可以只写 `host:port`，默认走 UDP，也可以用 `udp://`、`tcp://`、`tcp+udp://`/`udp+tcp://`、`tls://`、`https://`、`quic://`，以及 `h3://` 或其别名 `http3://`。加上 `-> node-or-group` 可以强制拨号路径；只要所选叶节点具备对应 capability，上面这些 transport 都能走代理出站。DoQ 和 DoH3 要求叶节点提供 UDP-capable `PacketTransport`；缺少代理 registry 或 packet capability 时会 fail-closed。请求路由选择 `reject`、`asis` 或某个命名上游；响应路由选择 `accept`、`reject`，或用于有界重查询的命名上游：
 
 ```dae
@@ -347,7 +371,9 @@ dns {
 
 默认情况下，Selector 选择和延迟样本保存在 `<data_dir>/state/honk.db`。设置 `experimental.cache_file.enabled: true` 后，如果原生 API 没启用，还会保存 Clash 模式和 GLOBAL 选择；原生 API 启用时这两项只是临时状态，不持久化。再设置 `store_dns: true`，符合条件 DNS 应答也会持久化；设成 `false` 则这些状态都不保存。`path`、`cache_id` 和 `store_fakeip` 已不起作用；首次启动时 honk 会导入并删除旧的 `cache.db`，见[升级说明](./reference/experimental.md#从-cachedb-升级)。
 
-`global.nfqueue_enable` 默认是 `true`，设成 `false` 会关闭有歧义 LAN 转发 UDP 的 NFQUEUE 暂存。修改这项设置要重启。用 mock eBPF、构建里没有 `ebpf` feature，或固定队列的前置检查失败时，honk 会记一条 warning，只在当前进程关闭 NFQUEUE，不会改写配置文件。真实实例取得锁后，启动会绑定队列 `320`，并在发布 `inet honk_nfqueue` / `udp_decision` 之前回收残留的自有 nftables table；honk 运行期间，防火墙管理器不能改这些保留对象。
+TC 后端的 `global.nfqueue_enable` 默认是 `true`，设成 `false` 会关闭有歧义 LAN 转发 UDP 的 NFQUEUE 暂存。修改这项设置要重启。用 mock eBPF、构建里没有 `ebpf` feature，或固定队列的前置检查失败时，honk 会记一条 warning，只在当前进程关闭 NFQUEUE，不会改写配置文件。真实实例取得锁后，启动会绑定队列 `320`，并在发布 `inet honk_nfqueue` / `udp_decision` 之前回收残留的自有 nftables table；honk 运行期间，防火墙管理器不能改这些保留对象。
+
+XDP/TUN 省略 `global.nfqueue_enable` 时自动关闭 NFQUEUE，并产生一条 `datapath-nfqueue-auto-disabled` Info；显式 `false` 不产生这条提示。全局键或已弃用的实验键任一显式为 `true`，即使另一处为 `false`，也会被拒绝。
 
 详见 [Global 参考](./reference/global.md)、[Experimental 参考](./reference/experimental.md)与 [UDP NFQUEUE 设计](./design/nfqueue.md)。
 

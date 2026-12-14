@@ -445,6 +445,114 @@ async fn direct_write_refuses_before_the_first_frame() {
 }
 
 #[tokio::test]
+async fn auth_failures_keep_typed_node_failure_across_handshake_and_record_layers() {
+    // 1. Handshake open_with_nonce failure keeps InvalidData + NodeFailure.
+    let key = vec![11u8; 96];
+    let aead = StreamAead::new(b"handshake", &key, true).unwrap();
+    let mut bad_ciphertext = vec![0xAB; 32 + TAG_LEN];
+    let err = aead
+        .open_with_nonce(&MAX_NONCE, &mut bad_ciphertext, b"")
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(crate::proxy::io_node_failure(&err));
+    assert_eq!(
+        crate::group::ScoreOutcome::from_io_error(&err),
+        crate::group::ScoreOutcome::NodeFailure
+    );
+
+    // 2. Record-layer Padding authentication failure keeps InvalidData + NodeFailure.
+    let (client_io, mut server_io) = tokio::io::duplex(4096);
+    let mut client = EncryptedStream::new(
+        Box::new(client_io),
+        key.clone(),
+        true,
+        StreamAead::new(b"client", &key, true).unwrap(),
+        Some(StreamAead::new(b"server", &key, true).unwrap()),
+        None,
+        None,
+        None,
+        PeerInit::Padding(TAG_LEN + 4),
+        None,
+        false,
+    );
+    server_io.write_all(&[0xCD; TAG_LEN + 4]).await.unwrap();
+    let mut out = [0u8; 16];
+    let err = client.read(&mut out).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(crate::proxy::io_node_failure(&err));
+
+    // 3. Record-layer Body authentication failure keeps InvalidData + NodeFailure.
+    let (client_io, mut server_io) = tokio::io::duplex(4096);
+    let mut client = EncryptedStream::new(
+        Box::new(client_io),
+        key.clone(),
+        true,
+        StreamAead::new(b"client", &key, true).unwrap(),
+        Some(StreamAead::new(b"server", &key, true).unwrap()),
+        None,
+        None,
+        None,
+        PeerInit::Ready,
+        None,
+        false,
+    );
+    let body_len = (TAG_LEN + 4) as u16;
+    let mut wire = vec![23, 3, 3, (body_len >> 8) as u8, body_len as u8];
+    wire.extend(std::iter::repeat_n(0xEF, body_len as usize));
+    server_io.write_all(&wire).await.unwrap();
+    let err = client.read(&mut out).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(crate::proxy::io_node_failure(&err));
+}
+
+#[tokio::test]
+async fn invalid_peer_lengths_are_node_faults_but_truncation_is_ambiguous() {
+    use crate::{AmbiguousKind, FaultOrigin, FaultPhase};
+
+    for (wire, kind) in [
+        (&[0, 0, 0, 0, 1][..], io::ErrorKind::InvalidData),
+        (&[23, 3, 3, 0, 0][..], io::ErrorKind::InvalidData),
+        (&[23, 3][..], io::ErrorKind::UnexpectedEof),
+    ] {
+        let (io, mut peer) = tokio::io::duplex(32);
+        peer.write_all(wire).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let error = ready_stream(io, None).read_u8().await.unwrap_err();
+        assert_eq!(error.kind(), kind);
+        let phase = FaultPhase::PostSetupNoReply;
+        let origin = FaultOrigin::from_error(&error.into(), phase);
+        assert_eq!(
+            origin,
+            if kind == io::ErrorKind::InvalidData {
+                FaultOrigin::NodeFault { episode: None }
+            } else {
+                FaultOrigin::Ambiguous {
+                    phase,
+                    kind: AmbiguousKind::Io(kind),
+                }
+            }
+        );
+    }
+
+    let aead = || StreamAead::new(b"padding", &[7; 32], true).unwrap();
+    for padding in [0, TAG_LEN - 1, TAG_LEN] {
+        let mut wire = Vec::new();
+        aead()
+            .seal(&encode_length(padding), b"", &mut wire)
+            .unwrap();
+        let result = aead().read_peer_padding_len(&mut wire.as_slice()).await;
+        if padding == TAG_LEN {
+            assert_eq!(result.unwrap(), padding);
+        } else {
+            assert_eq!(
+                FaultOrigin::from_error(&result.unwrap_err(), FaultPhase::PreSetup),
+                FaultOrigin::NodeFault { episode: None }
+            );
+        }
+    }
+}
+
+#[tokio::test]
 #[ignore = "requires HONK_VLESS_ENCRYPTION_SERVER and an Xray VLESS Encryption server"]
 async fn xray_interop_covers_1rtt_then_0rtt() {
     use honk_config::node::Node;

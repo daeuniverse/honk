@@ -23,6 +23,7 @@ honk-core [OPTIONS] [COMMAND]
 | `--mock-ebpf` | 省略，关 | 用 `MockEbpfBackend`，不加载内核 eBPF。见 [`--mock-ebpf`](#--mock-ebpf)。 |
 | `--store file\|db` | 省略，`file` | 从 `<data-dir>/state/honk.db` 里的修订版本加载配置。见 [`--store`](#--store)。 |
 | `--data-dir PATH` | 省略，`/var/lib/honk` | 数据目录，状态数据库在它下面的 `state/honk.db`。见 [`--data-dir`](#--data-dir)。 |
+| `--busy-poll-calibration-experiment` | 关 | 仅供 XDP 实验：允许身份完整匹配的 `status: candidate` 轮询记录，仍运行与合格 adaptive 相同的有限 runtime/账本；不绕过身份、驻留、配额或显式 Event。记录绑定预先写好的实验登记，而不是未来成功结果。产品启动不应带此参数，reload 不能改变它。 |
 
 两个二进制都提供 `-h`/`--help` 和 `-v`/`--version`。
 
@@ -167,6 +168,8 @@ honk-core config export --out PATH [--without-secrets]
 
 构建时需要包含 `native-api`。把配置数据库当前的修订版本写成一份 `.dae` 文件；没给 `--without-secrets` 时，把 listener secret 补回去。
 
+导出读取已校验摘要的原始源文件，不要求它们通过当前配置校验。若升级后 `--store db` 无法启动，先[导出并手动迁移](../../migration/zh/datapath-v2.md)，再导入或以文件模式启动。`InvalidConfig` 不表示数据库损坏。
+
 不管守护进程是否在运行，都通过一个以读写方式打开的 query-only 连接读数据库。关闭这个连接不会执行检查点，也不会删除 `honk.db-wal`；除了 SQLite 可能创建的 `-shm` 索引，唯一可能的写入是回滚崩溃遗留的日志。
 
 文件写完才会发布。以 0600 权限新建 `PATH`，已存在的文件会被拒绝。
@@ -205,8 +208,9 @@ honk-core delay <node> [-u|--url HOST:PORT]
 | `NO_COLOR` | 省略，未设置 | `honk-core` 控制台：非空值关闭 ANSI 颜色。否则只在 stdout 是终端时启用颜色。 |
 | `HONK_UI_DOWNLOAD_URL` | 省略，未设置 | 最高优先级的 dashboard ZIP URL，覆盖 `assets.ui.url`。见 [`HONK_UI_DOWNLOAD_URL`](#honk_ui_download_url)。 |
 | `HONK_POOL_DISABLE` | 省略，未设置 | 绕过 Ready 流和裸 TCP 两类池。见 [`HONK_POOL_DISABLE`](#honk_pool_disable)。 |
+| `HONK_UDP_IO_BACKEND` | `auto` | 私有 Direct UDP：`auto` 在 Linux 原生 XDP 工作线程上尝试 `io_uring`，否则使用 epoll。`epoll` 跳过建环。显式选择 `io_uring` 但启动时不可用会告警并改用 epoll；在途请求不迁移。TUN 始终使用 epoll。 |
 | `HONK_QUIC_GSO` | 省略，未设置 | 强制开启或关闭 QUIC 出站的 UDP GSO。见 [`HONK_QUIC_GSO`](#honk_quic_gso)。 |
-| `HONK_QUIC_BBR` | 省略，`v3` | 选择 `congestion_control: bbr` 背后的 BBR 实现。见 [`HONK_QUIC_BBR`](#honk_quic_bbr)。 |
+| `HONK_QUIC_BBR` | 省略 | 兼容旧的 BBR v1 请求，见 [`HONK_QUIC_BBR`](#honk_quic_bbr)。 |
 | `TOKIO_WORKER_THREADS` | 省略，核数 | `honk-core` 的 Tokio worker 数量。见 [`TOKIO_WORKER_THREADS`](#tokio_worker_threads)。 |
 | `HONK_VMLINUX_BTF` | 省略，`/sys/kernel/btf/vmlinux`，其次 `/usr/lib/debug/boot/vmlinux` | 覆盖进程名路由和原生 UDP 接收追踪共用的原始内核 BTF。见 [`HONK_VMLINUX_BTF`](#honk_vmlinux_btf)。 |
 | `DAE_LOCATION_ASSET` | 省略，未设置 | `honk-core` 和 `honk-tool` 最先检查其中 `geoip.dat` 和 `geosite.dat` 的目录。 |
@@ -235,9 +239,9 @@ HONK_POOL_DISABLE=1 honk-core
 HONK_QUIC_GSO=1 honk-core
 ```
 
-`1` 或不区分大小写的 `true` 强制开启 UDP GSO；其他任何值都强制关闭，空值也一样。该值第一次使用后缓存。
+`1` 或不区分大小写的 `true` 请求在常规 socket 上开启 GSO，其他值均关闭。覆盖值在首次使用后缓存。Hysteria2 混淆与端口跳跃始终禁用 GSO。
 
-没覆盖时，GSO 在保守的 1252 字节 MTU 下保持关闭。显式设了更大的 `mtu`，honk 就自动开启 GSO，并把批量限制在最多 16 个 segment；Linux 上的 Hysteria2 混淆和跳端口 socket 还会额外受 65,507 字节 UDP 上限限制，不支持时自动回退为单包发送。
+未覆盖时，`max_udp_payload_size` 默认 1252 字节，GSO 关闭；较大的 `mtu` 启用最多 16 段的批量发送。GSO 发送返回 `EMSGSIZE` 时，驱动为该连接关闭 GSO，把尚未发送的数据报改为不分段发送。
 
 ### HONK_QUIC_BBR
 
@@ -245,11 +249,7 @@ HONK_QUIC_GSO=1 honk-core
 HONK_QUIC_BBR=v1 honk-core
 ```
 
-选择 `bbr` 拥塞控制背后的实现，适用于 TUIC 的 `congestion_control: bbr`、Juicity，以及没有设置上传速率的 Hysteria2。
-
-`v3` 是 BBRv3。`v1` 是 quinn 原有的 BBR，不响应丢包；在高带宽时延积路径上，quinn-proto 0.11.16 及以上的接收端可能以 `too many gaps in stream buffer` 中止它的上传。
-
-默认 `v3`；其他值会触发 warning，并保持默认。
+TUIC 的 `congestion_control: bbr`、Juicity 和未配置上传速率的 Hysteria2 均使用 quiche 的 `Bbr2Gcongestion`，采用 BBRv3 参数。`v1` 会记录一次警告并回退到同一控制器，不会启用 BBR v1。
 
 ### TOKIO_WORKER_THREADS
 
@@ -277,7 +277,7 @@ HONK_VMLINUX_BTF=/path/to/vmlinux.btf honk-core
 
 ### UDP NFQUEUE
 
-UDP NFQUEUE 没有环境变量开关，由 `global.nfqueue_enable` 控制，默认开启；设为 `false` 即可关闭。见[全局配置参考](./global.md)和 [NFQUEUE 设计](../design/nfqueue.md)。
+UDP NFQUEUE 没有环境变量开关，由 `global.nfqueue_enable` 控制，在 TC 上默认开启；设为 `false` 即可关闭。见[全局配置参考](./global.md)和 [NFQUEUE 设计](../design/nfqueue.md)。
 
 ## eBPF 与运行时路径
 
@@ -292,6 +292,8 @@ UDP NFQUEUE 没有环境变量开关，由 `global.nfqueue_enable` 控制，默�
 ### eBPF 目标文件
 
 启用 `ebpf` feature 时，`build.rs` 通过 `include_bytes!` 内嵌目标文件。`--bpf-object` 在运行时替换这些字节。
+
+`packet-ebpf` 构建支持 XDP/TUN，须显式配置 XDP 或 TUN （可省略 `global.nfqueue_enable`，显式 `true` 则拒绝）。此构建拒绝 `--bpf-object`（`-b`）。`legacy-tc` 和兼容入口 `ebpf` 均包含三个对象。
 
 honk 在 probe/loading 之前就拒绝对象声明的 `ByName` pinning：要用未 pin 的 map 重新构建，把 pin 路径交给 core 管理。没启用 `ebpf` 的构建用 mock 后端。
 

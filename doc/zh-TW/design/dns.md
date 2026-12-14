@@ -59,8 +59,8 @@ hosts、快取、請求和回應策略，以及投影。
 - DNS hosts 使用不可變、固定 generation 的快照。有序 `use_host` 來源在請求路由、快取查詢及上游交換前合併。來源語法、優先順序與交易式 SIGHUP 行為見[設定指南](../configuration.md)。
 - [`src/dns/`](../../../crates/honk-core/src/dns/) 的模組分工：
     - `runtime.rs` / `runtime/provider.rs` — `DnsRuntime` 與 `DnsServiceProvider`；[generation 與退役](#generation-與-reload)。
-    - `forwarder/`、`engine/`、`planner.rs`、`policy.rs` — [解析管線](#解析管線)與請求/回應策略。
-    - `cache/` — [應答快取與持久化](#快取與持久化)。
+    - [`honk-dns`](../../../crates/honk-dns/src/) 為三種設定層級提供唯一的編譯器、執行器、記憶體快取與 singleflight。
+    - `persist/`：SQLite 回應持久化；讀寫遵守快取發布屏障。
     - `upstream_pool/`、`transport/` — [上游 session 與 driver](#上游-transport)；`transport/retry.rs` 負責重試判定，`transport/lifecycle.rs` 負責 session 退役，`transport/udp_pool/error_queue.rs` 負責 Linux 錯誤引用封包接收。
     - `projection/` — 由 generation 持有的路由投影與網域事實協調（[路由投影](#路由投影)）。
     - `service.rs`、`resolver.rs` — 供透明 DNS、`dns.bind`、Clash API 與應用查詢存取目前的 provider。
@@ -125,14 +125,14 @@ Honk 的獨立 bind 可以是 `:53530`、其他空閒埠，或者關閉；它不
 
 ## 解析管線
 
-生產路徑中的 `DnsService` 呼叫方在發布快取之前，要求嚴格驗證查詢和回應的封包格式。原始 `DnsForwarder::resolve*` 相容介面仍供舊的內部呼叫方使用。
+所有呼叫端使用同一條已編譯管線。執行器在發布前驗證封包；core 負責傳輸 I/O、背景重新整理、投影與診斷記錄。分支證據按需保留，截斷的記錄仍是 partial，節點網域決策來自實際採用它的世代。
 
 生產路徑順序如下：
 
 | 階段 | 不變量 |
 | --- | --- |
 | 1. admission 與 generation | `DnsController` 固定一個 runtime，取得該 generation 的 owned query permit；UDP 入口同時取得 controller 持有的行程級 UDP permit。兩種 permit 都保留到應答完成；飽和時降級為 `REFUSED`。 |
-| 2. 解析與驗證 | adapter 要求一條完整請求。`DnsEngine` 解析 wire，拒絕沒有可用問題或有多個問題的請求，產生小寫的路由網域而不改變 qname 的大小寫，並記錄入口 profile。 |
+| 2. 解析與驗證 | adapter 要求一條完整請求。`honk-dns` 解析 wire，拒絕沒有可用問題或有多個問題的請求，產生小寫的路由網域而不改變 qname 的大小寫，並記錄入口 profile。 |
 | 3. 位址族 gate 與 hosts | `ipv4only`/`ipv6only` 在 hosts 或上游工作前，以 NODATA 拒絕另一位址族。除此之外，不可變 hosts 快照先於請求路由、快取與上游交換執行。 |
 | 4. 請求規劃 | 依原始碼順序的請求規則使用路由網域、QTYPE 與邏輯用戶端來源選擇 reject、`asis` 或命名上游。首條命中。 |
 | 5. 重用 | 符合資格的請求先查詢精確身份的正/負快取；未命中時共用一次 singleflight 交換。不符合資格的請求繞過兩者。 |
@@ -143,9 +143,9 @@ Honk 的獨立 bind 可以是 `:53530`、其他空閒埠，或者關閉；它不
 
 每個 generation 有兩個互相獨立的 2,048 上限：controller 查詢的生命週期，以及活躍的 singleflight key。UDP 用戶端 admission 和一般 UDP 初始化是分開的，啟動時以 `min(1536, MemTotal / 4 / 256 KiB)` 為上限。`DnsController` 持有這份行程級 UDP 預算，活躍和退役的 generation 共用；reload 不補發額度，permit 保留到應答完成。每查詢 256 KiB 是容量估算，不是強制的 RSS 上限；共享的 2,048 查詢上限也不是給 TCP 專用預留的。每個 flight 最多接受 256 個 follower。flight 飽和時直接拒絕，不會開啟無限上游交換；controller 把這個過載渲染成 `REFUSED`。發布結果時，刪除 flight 和向已加入的 follower 廣播結果是原子完成的，之後的快取未命中請求可以開新 flight。已完成的失敗保留原始原因，但不進入快取，所以已加入的 follower 不會各自重複那次失敗的交換。leader 丟棄未發布的結果時會刪除 flight 並喚醒 follower 重新競爭所有權；取消屬於這種情況，缺少已驗證的 response template、只被 compatibility mode 接受的成功結果也一樣。
 
-DNS 自己的 socket 用一份獨立扣減的行程級描述符分割區，活躍和退役的 generation 共用。額度跟著實際 socket、空閒 stream、endpoint poller 或 packet-adapter worker 走，保留到 teardown。Endpoint 的網路 bootstrap 依查詢的位址族原子預留額度：單族策略（`ipv4only`、`ipv6only`）預留 1 個額度，雙棧策略（`both`、`preferipv4`、`preferipv6`）預留 2 個額度；當預算上限低於所需額度時，admission 立即按 `Capacity` 拒絕。Literal IP、pinned 位址以及命中的網域上游 bootstrap 快取（含合併等待的 singleflight waiter）繞過這個 admission；`/etc/hosts` 只有在沒有先查詢設定的 resolver 時才不需要網路額度。設定 resolver 的 admission 放在 hosts 回退之前，被拒就立即傳回。
+DNS 自己的 socket 用一份獨立扣減的行程級描述符分割區，活躍和退役的 generation 共用。額度跟著實際 socket、空閒 stream、endpoint poller 或 packet-adapter worker 走，保留到 teardown。Endpoint 的網路 bootstrap 會為併發的 A/AAAA 一次預留兩個額度。Literal IP 和 pinned 位址繞過這個 admission；`/etc/hosts` 只有在沒有先查詢設定的 resolver 時才不需要網路額度。設定 resolver 的 admission 放在 hosts 回退之前，被拒就立即傳回。
 
-代理 TCP stream 和非原始 UDP 的 packet 準備，共用一份保守的邏輯 lease 上限，大小不超過 DNS socket 分割區，並在代理節點 bootstrap 之前取得 lease。Direct、Shadowsocks、SOCKS5 的原始 UDP 使用實體額度；SOCKS5 的控制 TCP 和其他代理 carrier 保留原有的 outbound 所有權。這套依位址族預留（1 或 2 個額度）的規則只涵蓋 DNS 上游的 endpoint 名稱。解析原始 Shadowsocks/SOCKS5 代理節點或 SOCKS5 relay 名稱時，準備過程只持有一個額度，卻可能為併發的 A/AAAA 短暫開啟兩個沒有計入的 resolver socket。Shadowsocks 會在開啟 UDP socket 之前把它們關掉；SOCKS5 解析 relay 時可能和控制 TCP 重疊。這不等於所有代理 carrier 或代理準備階段 resolver socket 的總 FD 上限。
+代理 TCP stream 和非原始 UDP 的 packet 準備，共用一份保守的邏輯 lease 上限，大小不超過 DNS socket 分割區，並在代理節點 bootstrap 之前取得 lease。Direct、Shadowsocks、SOCKS5 的原始 UDP 使用實體額度；SOCKS5 的控制 TCP 和其他代理 carrier 保留原有的 outbound 所有權。兩額度預留只涵蓋 DNS 上游的 endpoint 名稱。解析原始 Shadowsocks/SOCKS5 代理節點或 SOCKS5 relay 名稱時，準備過程只持有一個額度，卻可能為併發的 A/AAAA 短暫開啟兩個沒有計入的 resolver socket。Shadowsocks 會在開啟 UDP socket 之前把它們關掉；SOCKS5 解析 relay 時可能和控制 TCP 重疊。這不等於所有代理 carrier 或代理準備階段 resolver socket 的總 FD 上限。
 
 必要的 admission 阻塞時，按 generation 註冊的弱 owner 透過保留的 close/join 路徑，回收沒有被借用的快取 UDP socket 以及空閒的 TCP/TLS/H2/QUIC 資源。完成和取消在釋放借用後會重新檢查壓力，其他等待中的上游不必依賴維護定時器；已經開始交換的不會被淘汰。Socket admission 失敗時，重試和 resolver hook 裡保留型別化的 `Capacity`，可能渲染成 `SERVFAIL`，這不同於 singleflight 的 `REFUSED`。入口飽和時，獨立 listener 仍傳回拒絕，透明 UDP 仍丟棄，行為和原來一樣。
 
@@ -176,7 +176,11 @@ Bootstrap hook 透過別名或選中的 `subtag()` 規則接管原始網域。�
 
 偏好位址族的 sibling 查詢只改第一個問題的 QTYPE。交易 ID、flags、QCLASS、EDNS 資料、入口 profile、邏輯用戶端來源、原始目的位址，以及其餘 wire profile 都不變。Sibling 一般失敗或傳回 NODATA，不會壓制可用的非偏好回應；typed local packet refusal 則用原始原因結束呼叫方的解析。內部和應用主機名解析時，bootstrap fallback 只在所有符合資格的位址族都不可用時執行一次，之後用同一套位址族資格過濾 fallback 位址。
 
-這個策略也控制上游 bootstrap 查詢與撥號順序：單族模式只查詢對應位址族，雙棧模式維持偏好位址族在前且只在同族內提升最近一次成功的位址（見[上游 bootstrap 解析與快取](#上游-bootstrap-解析與快取)）。stream 和 QUIC transport 會依次嘗試候選位址。直連 UDP 保持現有的兩次嘗試上限：首個候選失敗後，唯一的一次重試先換另一個位址族，再考慮同族其他位址，並快取成功的 socket。
+這個策略也決定 bootstrap 解析出的上游撥號目標順序。`both` 用 IPv4 優先的相容順序；偏好模式把對應位址族放前面，同時保留另一個位址族。stream 和 QUIC transport 會依次嘗試候選位址。直連 UDP 保持現有的兩次嘗試上限：首個候選失敗後，唯一的一次重試先換另一個位址族，再考慮同族其他位址，並快取成功的 socket。
+
+具名上游與本次執行共用 **12 次網路嘗試**。外層交換仍扣一次。只有 bootstrap 發起者額外扣費：每族首發、每次 UDP 重傳、TCP 嘗試（含截斷升級）或改向其他解析器送出封包，各扣一次。投機退票不退已送出的 bootstrap 請求。每輪解析器即使只查單族也要一次預留 **兩個 socket 額度**。快取命中、跟隨者、字面值、呼叫端指定的 IP 和本機答案不額外消耗網路嘗試。
+
+每個 `UpstreamPool` 從空表啟動。去掉結尾點並轉為小寫的主機名稱只用於合併解析和快取正向位址，不共用路由、連接埠、路徑或 SNI。含進行中的解析最多 128 個鍵，每次解析最多 256 個跟隨者，每個主機最多八個不同 IP，雙棧時兩族都保留。只快取 DNS 正向回應，取位址與 CNAME 鏈最小 TTL，限制在 5–300 秒。命中不續期，不用過期結果，不快取負向回應，不寫入持久儲存。只有同一版本仍有效且仍包含該 IP 時，UDP 才優先使用活躍 socket。
 
 包括 capacity 在內的型別化 local packet refusal 不算 availability failure。
 DoH3/DoQ 和代理 reusable-session 初始化，給 builder 和每個 waiter 保留同一個
@@ -210,16 +214,15 @@ Typed refusal 不會變成 stale-cache 應答，也不會變成成功的非偏�
 ```text
 canonical query wire (TXID zeroed)
 + ingress profile
-+ logical request scope
++ resolve_cache_id
 + DNS policy identity
-+ operation (resolve or refresh)
++ original destination (only for asis)
 ```
 
 wire 身份保留 flags、精確的 question 編碼、QCLASS 和 EDNS 內容。UDP 宣告的大小仍屬於入口 profile。邏輯 request scope 在請求路由之後確定，它區分命名上游和 `asis` 目的位址；policy identity 防止跨語意 reload 重用。
 
-用戶端 IP 不進快取身份，也不進持久化身份。不同來源選中同一個命名上游時，共享這份與來源無關的應答；選中不同上游時，scope 會自然隔離，`asis` 仍按原始目的位址隔離。前景的 `FlightKey::Resolve` 包含 resolve 的 `CacheKey`，始終額外區分 strict 和 compatibility mode；只有 preference-sensitive 的 sibling 查詢可能改變發布應答時，才加入 `DnsRequestMeta`。其他前景 flight 仍可跨用戶端合併。背景的 `FlightKey::Refresh` 只包含 refresh 的 `CacheKey`，發起方 metadata 和 mode 由 leader 捕獲。正快取、負快取和 stale 命中，都會用目前呼叫方的 metadata 重新做偏好位址族渲染。
+前景 flight 在鍵上加上發布 epoch 與相容模式。等待者共用未抑制的原始回應，再套用勝出分支的檢視與本次請求的覆寫。純檢視別名共用正規解析器身分；不同解析圖相互隔離。
 
-只被 compatibility mode 接受的回應鏈，不會進入共享記憶體快取，也不會持久化。例如終止於回應路由迴圈或深度上限的鏈，或者沒通過 strict response-template 驗證的鏈。所以後續的 strict 查詢不會繼承 compatibility-only 的接受結果。HDNS v2 不存執行模式來源，因此還原的條目在目前行程完成一次上游交換並替換它們之前，只有 compatibility mode 能用；持久化 codec 仍是 v2。
 
 重用只適用於標準的單問題 QUERY：沒有 answer 或 authority record，至多一個無 option 的 EDNS-v0 OPT。ECS、COOKIE、任何其他 EDNS option、EDNS-v1、多個 OPT record 或異常 flags，會同時繞過快取和 singleflight。請求仍走正常的嚴格交換路徑。
 
@@ -230,7 +233,7 @@ wire 身份保留 flags、精確的 question 編碼、QCLASS 和 EDNS 內容。U
 | 機制 | 不變量 |
 | --- | --- |
 | 容量 | 最多 16 個 LRU 分片精確劃分 `max_cache_size`（限制在 1–100,000）。每個分片的應答位元組預算為 `max(條目容量 × 1 KiB, 65,535 位元組)`；單條超過 65,535 位元組的應答不快取。 |
-| 正快取 TTL | `fixed_domain_ttl` 優先順序最高；零表示該網域不快取。否則，非零 `optimistic_cache_ttl` 覆蓋應答最小 TTL。兩者均未覆蓋時，NOERROR 正應答取所有已遍歷非 OPT 記錄的最小 TTL，包括零；最小值為零時移除精確快取槽，不保留新應答。選定的非零 TTL 也會寫入快取中的記錄。失敗回應碼仍使用原有的 TTL 提取規則。 |
+| 正快取 TTL | 優先取解析器 TTL，其次是固定網域 TTL，再取快取預設值。皆未覆寫時使用非 OPT 記錄的最小封包 TTL。 |
 | 負快取 TTL | NXDOMAIN 使用 `min(SOA TTL, SOA MINIMUM, 300)` 秒；缺少 SOA 或生命週期為零時移除精確快取槽，不保留應答。SERVFAIL 仍預設為 60 秒，並將 SOA 得出的生命週期限制在 `1..=300` 秒。`fixed_domain_ttl: 0` 禁止快取所有回應碼的應答，但不移除已有條目。 |
 | NODATA TTL | `ANCOUNT=0` 的 NOERROR 應答以完整封包保留在正快取槽中。非零 `fixed_domain_ttl` 優先於 SOA 和上限；否則生命週期為 `min(SOA TTL, SOA MINIMUM, 300)`，缺少 SOA 或生命週期為零時移除精確快取槽，不保留新應答。`optimistic_cache_ttl` 不適用。NODATA 仍可作為過期應答傳回；過期改寫只改變 SOA TTL，不改變 MINIMUM。 |
 | Stale 處理 | 過期正應答在一小時內仍可用於 serve-stale。一般上游交換失敗或已接受的 SERVFAIL 可傳回該應答；typed local packet refusal 不可。`optimistic_stale_reply_ttl` 預設為 30 秒；非零值替換每個非 OPT RR 的 TTL，並設定 outcome TTL。`0` 保留快取中已按策略改寫的 TTL，而不是權威 TTL；此時 outcome TTL 由該 wire 的 `extract_min_ttl` 得出，不存在正 TTL 時回退為 60 秒。接近過期的命中會啟動去重的 stale-while-revalidate refresh。 |
@@ -238,17 +241,13 @@ wire 身份保留 flags、精確的 question 編碼、QCLASS 和 EDNS 內容。U
 
 正、負快取命中的 outcome，在等待偏好位址族時保留條目原來的過期時刻，不用取整後的 TTL 中繼資料重算生命週期。
 
-背景重新整理命中正快取時，會一併讀出 `Resolve` 快取槽的發布版本號，即 `revision`。每次已接受的精確 key 發布都會推進版本號，包括負快取合併和持久化還原。發布時在分片鎖內檢查：版本號必須一致，正快取也必須還在。版本號不符、快取槽只剩負快取，或槽已被淘汰時，重新整理結果直接丟棄；已淘汰的槽不會因為重新整理完成而被重新寫入。
+重新整理會複核正項目版本和 epoch，而非槽版本：不覆寫更新的正項目，單獨的負覆蓋也不會讓重新整理失效。排程前預留全域至多 32 個工作、每個葉端至多 8 個；每個正版本使用固定的 ±10% 抖動。
 
 匹配且可快取的 NXDOMAIN，先移除被重新整理的正快取，再寫入負快取；可快取的正應答或 NODATA 則替換整個快取槽。NXDOMAIN、NODATA 或零 TTL 的正應答沒有可用生命週期時，移除整個槽，包括槽裡的負快取。SERVFAIL 如果沒有可用的過期應答回退，就保留正快取並合併負快取。
 
-前景仍以最後完成的發布為準。不可快取的 NXDOMAIN、NODATA 或零 TTL 正應答會移除整個精確快取槽；可快取的 NXDOMAIN 仍合併在正快取之上。舉例來說，嚴格模式的前景 SERVFAIL 可以讓相容模式對已還原正快取發起的重新整理失去發布資格；等負快取過期，那個正快取又會可見。替換受發布 epoch 約束，透過分片的計數維護介面移除條目；轉發器停用快取時不執行替換。快取命中時不會遞減封包 TTL。
-
-這個保證只適用於記憶體；快取槽版本號只在行程內有效，不改變持久化格式，也不改變嚴格模式的應答 admission。移除正快取不會讓已經儲存的 SQLite 行失效。如果在這一行過期前重啟，該正快取可能還原成只有相容模式可用：嚴格模式不會重用它，相容模式則可能在持久化過期時間之後的一小時內繼續提供過期應答。重新整理觸發條件會把剩餘秒數向下取整，所以重新整理開始時原應答可能還有至多 `max(min_ttl / 10, 1) + 1` 秒的實際有效期。
-
 啟用 `store_dns` 後，一個有界 actor 會把仍保留的正快取插入動作同步到 SQLite。actor 把命令佇列和 pending set 都限制在 1,024 項，批次寫入並按 epoch 隔離；flush 在接納目前狀態之前會丟棄更舊的排隊 epoch。
 
-`HDNS` version 2 的條目儲存在狀態資料庫的 `dns_answer` 表裡，編碼 canonical wire、入口 profile、scope、policy、operation、expiry 和已驗證的 response wire。還原時跳過已過期、損壞、version 不匹配、collision 不匹配和 policy 不匹配的行。編碼後超過 4 KiB 的條目在進入批次寫入前就被丟棄，並計入 `oversize`，因為表的長度 `CHECK` 會讓整個批次交易失敗。
+SQLite 編碼 v3 保存精確鍵、勝出檢視、葉端上游、到期時間及回應封包。還原的正項目只有通過政策、問題、到期與回應驗證，才能供嚴格查詢重用。原始內容與編碼後的資料列皆不得超過 4096 位元組；單列超限不影響同批其他列。
 
 ## 上游 transport
 
@@ -261,9 +260,9 @@ wire 身份保留 flags、精確的 question 編碼、QCLASS 和 EDNS 內容。U
 | DoQ | 一個長生命週期 QUIC connection；每個查詢一條雙向 stream。 | 支援經所選葉節點的 `PacketTransport`。 |
 | DoH3 | 一個長生命週期 QUIC 與 HTTP/3 session。 | QUIC session 可使用所選葉節點的 `PacketTransport`。 |
 
-代理 DoQ 和 DoH3 把固定 generation 的葉節點 `PacketTransport` 適配成 quinn 的 `AsyncUdpSocket`。每個池化的 QUIC connection 或 HTTP/3 session 持有一個有界 adapter 和 client endpoint，直到 retry 或 shutdown 關閉它們。datagram 邊界和 peer 中繼資料保持不變，內層 QUIC payload 上限為 1252 bytes。adapter 的接收 worker 每讀 32 次 transport 就讓出一次排程，讓 endpoint driver 能在從不掛起的 transport 兩批讀取之間得到排程。佇列還是滿的時候，丟棄該 datagram 並計入 `transportRxDrops`，不會對 transport 施加背壓。缺少代理 registry 或 packet capability 時 fail-closed，不會繞成直連。直連 QUIC 每次撥號都重新繫結帶 bypass mark 的原生 endpoint，重撥不會繼承失效路徑的本機埠。
+DoQ 和 DoH3 共用以 BoringSSL 為基礎的 quiche 驅動程式；DoH3 使用內建的 `quiche::h3`。直連撥號新建帶有 bypass mark 的 `DirectUdp` socket，透過 `honk-io` 收送。代理撥號使用固定世代的葉節點 `PacketTransport`，保留資料包邊界，酬載上限為 1252 位元組。接收迴圈每讀取 32 次讓出執行權，不經過中間介面卡佇列。缺少 registry 或傳送封包的能力時回報失敗，不改走直連。
 
-DNS client task owner 和捕獲的 runtime owner 保留同一份 packet-adapter worker join，涵蓋 session 發布前握手失敗或被取消的路徑。關閉和暫停都會等這些 join；worker panic 在回收後仍保留，並讓暫停失敗。零 timeout 的 endpoint close 只請求關閉，不確認 joined cleanup；健康探測共用同一套 endpoint 關閉協定。
+DNS 任務擁有者持有連線驅動程式，包括尚未發布的交握。工作階段關閉時等待驅動程式結束；建立連線遭取消後必須釋放 socket 或傳輸，才能重新撥號。
 
 `-> node-or-group` 強制選一個由 generation 固定的撥號葉節點。沒有顯式目標時，上游 endpoint 走固定的流量 Router 和群組快照。UDP 加代理是有意使用 TCP-DNS；這個策略和一般代理 UDP 流量用的 SOCKS5 RFC 1928 UDP transport 互不相干。
 
@@ -271,13 +270,7 @@ DNS client task owner 和捕獲的 runtime owner 保留同一份 packet-adapter 
 
 直連上游 socket 帶 bypass mark，流量不會重新進入透明攔截。主機名 endpoint 透過 generation 捕獲的 bootstrap resolver 解析；撥號從不依賴 honk 被攔截的 resolver 路徑。
 
-撥號、TLS、QUIC、HTTP session 建立用 dial/handshake 逾時，請求和回應交換用獨立的 query 逾時。一次查詢嘗試只有一個絕對的交換 deadline。每個 transport 失敗後最多重試一次，需要時重置無效的可重用 session，所以總查詢工作有界。Transport slot 對併發初始化做 singleflight，每個正在關閉的資源保留唯一的 teardown future。池關閉先停止 admission，等已通過 admission 的查詢結束（包括在途的上游 bootstrap 解析及其 socket 額度釋放），再關閉空閒資源，並顯式 join 每個 receive 或協定 driver task。
-
-### 上游 bootstrap 解析與快取
-
-帶 bypass mark 的 bootstrap 不設全域快取。UDP 查詢重用單一已連線 socket，在 `400 ms` 與 `1,200 ms` 單調重傳（最多 3 次）：不匹配封包不會重置或餓死計時，硬錯誤快速失敗，`TC=1` 的 TCP 回退僅保留剩餘預算。雙棧 A/AAAA 併發執行，在 deadline 到期或另一族出錯時絕不丟棄非空位址族，並在 deadline 內將另一族上限收緊為 `500 ms`（偏好族優先）或 `1,000 ms`（非偏好族優先）；空結果或錯誤不收緊。單族模式只查詢該位址族並依同族過濾 `/etc/hosts`。RCODE `0` 每族最多提取 32 個去重位址與最小 RR TTL（含追蹤到的 CNAME 跳），`3` 傳回空成功以保留回退，其餘碼失敗。`/etc/resolv.conf` 非同步讀取（含受查詢逾時約束的 ECH 發現）；查完 `/etc/hosts` 或 `/etc/resolv.conf` 後若 deadline 已過期，則在系統 resolver admission 之前直接傳回 `TimedOut`，不誤報 `Capacity`。
-
-網域上游依 generation 快取最多 32 個去重 `SocketAddr`（保留次族回退配額）；字面量 IP 與預先解析的 endpoint 繞過快取。新鮮期將最小 RR TTL 限制在 `30–300 秒`（預設 `60 秒`），附帶 `10 分鐘` stale 視窗、`5 秒` 重試冷卻與節流 stale 回退告警；`PacketRejection`（含 `Capacity`）經 `SharedError` 透傳，不回退 stale 也不進入冷卻。未命中採用純內嵌 singleflight，無背景任務或背景重新整理：命中與冷卻期 stale 命中零 I/O、零額度；waiter 遵守各自 deadline 並在池關閉開始後直接中止；取消 leader 會先同步釋放額度再喚醒 waiter。交換成功後僅在同族內提前勝出位址，維持 `TransportKey` 重用且不覆蓋 `preferipv6`/`preferipv4`。一般錯誤耗盡嘗試（stream/QUIC 全部候選或直連 UDP 兩次嘗試）且在同 generation 滿 `5 秒` 冷卻後僅標髒快取，保留 stale 並清除熱 UDP 親和。網路變化與全量 flush 將全部網域上游標髒、清除熱 UDP 親和而不關閉活躍分片，並阻止失效前發起的重新整理與遲到的 UDP 回應寫入新鮮 TTL、stale 冷卻或熱 UDP 親和。只有實際執行 bootstrap I/O 的 leader 發出原生流觀測；命中、stale 回退與 waiter 均不發出。
+撥號、TLS、QUIC、HTTP session 建立用 dial/handshake 逾時，請求和回應交換用獨立的 query 逾時。一次查詢嘗試只有一個絕對的交換 deadline。每個 transport 失敗後最多重試一次，需要時重置無效的可重用 session，所以總查詢工作有界。Transport slot 對併發初始化做 singleflight，每個正在關閉的資源保留唯一的 teardown future。池關閉先停止 admission，等已通過 admission 的交換結束，再關閉空閒資源，並顯式 join 每個 receive 或協定 driver task。
 
 DoH 和 DoH3 在配置或讀取回應體之前先判斷 HTTP 狀態。以下情況不會重置或重試
 session：2xx/5xx 之外的狀態、長度不足 DNS header 的回應體，以及超過 DNS 大小上限的
@@ -326,13 +319,15 @@ DNS ID 和 question 的錯誤引用才能結束對應請求，並保留原始的
 
 每個 policy generation 內的網域 association 仍是全域的，與來源無關。帶來源的請求路由只隔離 DNS 交換的 scope 和應答，不劃分 eBPF 的 domain observation，也不影響一般流量路由。投影會獨立於其他條件，逐一計算全部網域謂詞，包括用於否定的謂詞；已知網域沒有匹配項時，可以投影成一個存在的零 bitmap。
 
+LAN、輔助 L3 LAN、Host、TUN、TC 與獨立的 `dns.bind` 監聽器共用同一控制面的 DNS 路由事實。實體 XDP WAN 可以回應 53 埠，但不寫入、不讀取這些事實，也不觸發回填。VLAN 繼承根介面角色。 原生轉送要求 1 至 32 個未過期的擁有者提供相同的完整位元圖（含已知全零），以最早的到期時間為準。只有純 TCP SYN 或完整 UDP 資料報可在確認唯一歸屬後獲准，目的埠 53 除外。 閘道的 4,096 筆事實表以匯出世代和正規化目的位址為鍵（24 位元組）。目的位址雜湊選擇 64 個分片之一，世代陣列的值區共 4,096 位元組。權限縮減只撤銷受影響的分片；表滿時可輪替所有使用中的分片並回收舊項目。 輔助繫結關閉時取消尚未完成的查詢。已准入工作排空後，舊繫結不能更新擁有者、寫閘道表或回覆；其他入口已學到的事實不受影響。
+
 投影最多保留 10,000 個 owner，同一名稱的 A 和 AAAA owner 分別計數。它向容量 65,536 的 domain map admission 最多提交 49,152 個唯一 IP key。選入 desired 或 reload 集合的零 bitmap 另有 32,768 個 key 的上限，給後續命中規則的 DNS 事實留出空間；等待成功刪除的過時零值 key 可以暫時超過這個子上限，但仍受 applied 總上限約束。剩下的 16,384 個 map 槽位不供 DNS 投影使用，留給 sniff 寫入。IPv4 和 mapped-IPv6 owner 共用一個 key，事實按 OR 合併。增量協調和 reload 用同一套 admission 策略：先淘汰零 bitmap，同一優先順序內淘汰位址最大的 IP。被省略的 owner 仍可以在後續的 policy generation 重新參與投影；一般重新整理也能在空間可用時，讓被省略的 IP 重新通過 admission。容量壓力會產生 warning。
 
 在同一個 generation 內，每個 owner 快取自己的謂詞 bitmap，每個 IP 按名稱和位址族成員記錄各 bitmap 的貢獻次數。改一個 owner 時只合併不同的 bitmap，不再重新匹配共享這個 IP 的所有名稱。reload 投影在候選快照下，對每個保留名稱只計算一次；發布時重建快取的貢獻，不改變 admission 策略。
 
 延長 TTL 和更新 LRU 時，重用已經在堆（heap）裡的條目。過期喚醒和淘汰候選先重新驗證目前 owner，再重排或刪除；縮短 TTL 則立即安排更早的 deadline。獨立的入隊 sequence 標記用來隔離清除後的重建和位址族變化，並保留原有的有界堆壓縮。
 
-由 DNS 快取傳回的正應答使用該快取項的精確剩餘壽命。位址集合沒變時，重新提交只重新整理 TTL 和 LRU 新近度，不重建集合。快取命中還可以跳過投影的 publication fence 和 state lock，前提是：距上次加鎖提交不到一秒，policy generation、owner 結構和規範化位址集合都相同，報告的到期時間不晚於已套用值，且最多早一秒。被合併的命中會跳過最多一秒的壽命縮短，也不會安排後續更新，所以路由到期時間最多比快取報告的到期時間晚一秒；LRU 新近度也可能落後同樣的視窗。新增、刪除、重建 key，因容量被省略的 owner，更新的 generation，以及新鮮、過期或上游應答，始終走加鎖路徑。
+快取命中僅在快取版本非空且相同、路由世代、擁有者結構與正規化位址集相同、期限仍有效且最多提前一秒時，才能在一秒內合併。截斷、飽和或僅完成部分回填的回應不會建立提示；分片輪替會使舊提示失效。
 
 每個正應答 observation 都在首次提交前固定好絕對到期時間。等待發布和重試都會消耗原有壽命，不會重新計時；reload 被拒絕後也是這樣。如果實際套用時已經到期，只清除所查詢位址族的 owner，不插入一個能被後續 reload 預填的過期 owner。
 
@@ -340,7 +335,7 @@ DNS ID 和 question 的錯誤引用才能結束對應請求，並保留原始的
 
 worker 每批最多處理 256 個 set/remove，協調帶 generation 的 desired state，然後自己排程剩餘已就緒的工作，不必等下一次 DNS observation。過時的 key 優先於新增項進入批次；已經寫入的投影達到 IP 上限後，新增的 DNS key 必須等刪除確認，刪除失敗期間也不釋放額度。失敗的寫入保持 dirty，並按有界退避重試。修改 backend 之前，worker 先取得 backend lock，並在持有 publication fence 時重新檢查 generation。reload 在同一個 backend lock 下安裝替換的投影快照。所以舊批次在替換 generation 發布之後，既進不來，也改不動 map。
 
-同一 generation 的 DNS observation 和 worker 批次共享 publication fence；desired-state mutex 仍序列化 observation 和寫入確認。只有攜帶更新快照的 observation 才獨佔 fence。查詢和 reload 爭用時，查詢在應答前非同步等待，並受自己捕獲的 runtime 取消約束。取消和發布釋放同時就緒時優先取消，於是這個等待者不發布 observation，而是經既有應答路徑傳回終態 SERVFAIL。只有爭用時的等待會被裝箱，未爭用應答的 future 大小不變。這不會把快取 flush 的取消範圍擴充到解析之後，也不改變獨立 listener 的 reload admission。
+所有入口共用發布讀取屏障。未來世代等待對應快照提交，舊世代不能修改狀態。使用者態後端不寫 TC 網域表，重新載入不預填該表；仍發布路由計畫、處理到期並維護閘道表。
 
 重試喚醒和批次 admission 共用同一個帶容量判斷的逐 IP deadline；投影已滿時，一個已經過期但過不了 admission 的新增項不會在刪除退避期間空轉。成功 reload 會先把實際寫入新 map 的完整 IP 集合記為 applied，再協調目前 owner，包括載入期間已經到期的 owner。worker 的 map 寫入和確認保持在同一個 generation fence 內，舊的完成事件覆蓋不了新發布的記帳。保留實體 map 的 reload 也保留原有的 applied 狀態。
 
@@ -376,9 +371,9 @@ DNS 診斷用一組互相獨立、單調遞增的 atomic counter。涵蓋的類�
 
 ### 原生診斷、精確失效與用戶端歷史
 
-`/api/v1/dns/query` 把 cache access 和選用的強制設定 upstream 作為只作用於該次請求的選項，貫穿 planning、preferred-family sibling 和 exchange；一次請求固定同一個 DNS generation。強制 upstream 會替換一般請求路由，但保留 hosts/strategy 和回應側 requery，hosts 命中時也不會虛構一次 upstream exchange。`bypass` 不讀正、負、stale 答案，不寫快取，不加入一般 singleflight/refresh，也不啟動背景 refresher；一般生產請求不帶 override 時語意不變。最多 8 個不同 type，共享 10 秒請求 deadline、262144 位元組的完整 JSON 預算，以及每分鐘 30 次的 principal/global 限額。
+原生診斷查詢固定同一世代，可指定上游或具名解析器，可略過快取，不會發布用戶端路由事實。見 [API 參考](../reference/api.md)。
 
-Cache list 的 opaque ID 對應 exact-key 的一個 incarnation，檢查它不會觸發 LRU promotion，也不計入 hit 統計；`persistent:false` 明確表示只涵蓋執行時記錄。分頁固定 filters 和 instance，最多 8 個 snapshot、30 秒、合計 8 MiB；底層淘汰不會釋放仍由 snapshot 持有的預算。按 ID 刪除只影響那個 incarnation；按完整 name/type 刪除可以涵蓋不同的 exact 變體。原生和 Clash 的失效共用 DNS/cache owner 的 publication→shard 順序，並等待持久化刪除以及此前 queued put 的確認；舊的 foreground/refresh 復活不了已經確認失效的記錄。Flush 只清答案快取並將網域上游的 bootstrap 快取標為待重新整理（保留 stale 回退），不清網域路由投影；持久化失敗不能假報成功。
+Cache list 的 opaque ID 對應 exact-key 的一個 incarnation，檢查它不會觸發 LRU promotion，也不計入 hit 統計；`persistent:false` 明確表示只涵蓋執行時記錄。分頁固定 filters 和 instance，最多 8 個 snapshot、30 秒、合計 8 MiB；底層淘汰不會釋放仍由 snapshot 持有的預算。按 ID 刪除只影響那個 incarnation；按完整 name/type 刪除可以涵蓋不同的 exact 變體。原生和 Clash 的失效共用 DNS/cache owner 的 publication→shard 順序，並等待持久化刪除以及此前 queued put 的確認；舊的 foreground/refresh 復活不了已經確認失效的記錄。Flush 只清答案快取，不清網域路由投影；持久化失敗不能假報成功。
 
 `record_dns_log` 預設為 `true`。當獨立的 DNS 日誌需求有效，或執行時顯式設定 `record_dns_log: "on"` 時，才會記錄；實際記錄停止時會釋放歷史並讓游標失效。行程級環形緩衝區在用戶端請求真正完成時捕獲一般 DNS 查詢結果，以及來源已知的用戶端解析結果；原生和 Clash 的診斷呼叫、背景重新整理產生的重複記錄都會排除。它保留實際的 `SocketAddr`、問題、最終狀態、快取/上游/路由和時間，最多 512 條、8 MiB，原始封包和中繼資料一起計入預算；不截斷 RRset，超限就淘汰整條舊記錄。列表最新優先，支援 `name`、`type`、`src` 過濾、每頁最多 500 條，以及和過濾器繫結的游標；淘汰會讓舊游標失效。查詢、快取和日誌的回應投影裝不進 262144 位元組時傳回 503 和 `Retry-After`，不會傳回截斷後仍標為完整的答案。快取和日誌分頁在會超限的記錄之前結束，並傳回 `next_cursor`；單條記錄本身超限時獨佔一頁完整傳回，因為原始封包最多 65535 位元組，展開後大小有界，分頁遍歷不會因此中斷。設定裡停用記錄器需要重啟；執行時的 `"off"` 可以強制關掉設定已允許的記錄器。執行時設定由同一個 owner 原子發布；臨時縮減在顯式設定啟用時重置，provider 重新整理或網路重新整理時保留。
 

@@ -25,7 +25,7 @@ async fn startup_binds_multiple_partial_chains_after_cached_provider_restore() {
     state.reconcile(vec![provider.clone()]);
     state.prepare_startup(&mut config, Vec::new()).await;
     assert!(
-        state.observations.read()[&provider.subscription.id]
+        state.observations.loads.read()[&provider.subscription.id]
             .load
             .cached
     );

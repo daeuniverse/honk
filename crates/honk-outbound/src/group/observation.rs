@@ -1,12 +1,10 @@
 //! Source-time policy facts; no target keys, scorer cells, or later state reads.
 
-#[cfg(feature = "flow-observation")]
-use std::sync::Arc;
 use uuid::Uuid;
 
-use super::{Candidate, Group, GroupMember, IpVersion, ScoreSelectionPlan, SelectionEffects};
+use super::{Candidate, Group, GroupMember, IpVersion, SelectionEffects};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SelectionObservation {
     pub decisions: Vec<GroupDecision>,
     pub truncated: bool,
@@ -36,6 +34,11 @@ pub enum ObservedMember {
 #[derive(Clone, Debug)]
 pub struct ObservedCandidate {
     pub member: ObservedMember,
+    pub facts: CandidateFacts,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CandidateFacts {
     pub leaf_node_id: Option<Uuid>,
     pub leaf_node_name: Option<String>,
     pub eligible: Option<bool>,
@@ -45,332 +48,238 @@ pub struct ObservedCandidate {
     pub reason: &'static str,
 }
 
-pub(super) fn capture<'a>(
-    build: impl FnOnce() -> ScoreSelectionPlan<'a>,
-) -> ScoreSelectionPlan<'a> {
-    #[cfg(feature = "flow-observation")]
-    if crate::runtime::flow_observation::current().is_some()
-        && captured::CAPTURE.try_with(|_| ()).is_err()
-    {
-        let state = std::cell::RefCell::new(captured::Capture::default());
-        let plan = captured::CAPTURE.sync_scope(state, || {
-            let mut plan = build();
-            captured::CAPTURE.with(|state| {
-                let state = std::mem::take(&mut *state.borrow_mut());
-                plan.observation = Some(Arc::new(SelectionObservation {
-                    decisions: state.decisions,
-                    truncated: state.truncated,
-                }));
-            });
-            plan
-        });
-        return plan;
-    }
-    build()
+const MAX_ROWS: usize = 256;
+
+#[derive(Default)]
+pub(super) struct GroupTrace {
+    pub(super) captured: SelectionObservation,
+    current: Option<usize>,
+    rows: usize,
 }
 
-pub(super) fn decision<T>(
-    group: &Group,
-    health_family: IpVersion,
-    effects: SelectionEffects,
-    build: impl FnOnce() -> T,
-) -> T {
-    #[cfg(feature = "flow-observation")]
-    if let Ok(index) = captured::CAPTURE.try_with(|state| {
-        let mut state = state.borrow_mut();
-        if state.decisions.len() == 64 || !captured::safe_name(&group.name) {
-            state.truncated = true;
+#[derive(Clone, Copy)]
+pub(super) struct TraceCheckpoint {
+    pub(super) decisions_len: usize,
+    rows: usize,
+    truncated: bool,
+}
+
+impl GroupTrace {
+    pub(super) fn checkpoint(&self) -> TraceCheckpoint {
+        TraceCheckpoint {
+            decisions_len: self.captured.decisions.len(),
+            rows: self.rows,
+            truncated: self.captured.truncated,
+        }
+    }
+
+    pub(super) fn restore(&mut self, cp: TraceCheckpoint) -> Vec<GroupDecision> {
+        self.rows = cp.rows;
+        self.captured.truncated = cp.truncated;
+        self.captured.decisions.split_off(cp.decisions_len)
+    }
+
+    pub(super) fn replay(&mut self, decisions: &[GroupDecision], truncated: bool) {
+        self.captured.truncated |= truncated;
+        for d in decisions {
+            if self.captured.decisions.len() == 64 {
+                self.captured.truncated = true;
+                break;
+            }
+            let mut d = d.clone();
+            let room = MAX_ROWS - self.rows;
+            self.captured.truncated |= d.candidates.len() > room;
+            d.candidates.truncate(room);
+            self.rows += d.candidates.len();
+            self.captured.decisions.push(d);
+        }
+    }
+
+    pub(super) fn decision<T>(
+        trace: Option<&mut Self>,
+        group: &Group,
+        health_family: IpVersion,
+        effects: SelectionEffects,
+        build: impl FnOnce(Option<&mut Self>) -> T,
+    ) -> T {
+        let Some(trace) = trace else {
+            return build(None);
+        };
+        let parent = trace.current;
+        trace.current = if trace.captured.decisions.len() == 64 || !safe_name(&group.name) {
+            trace.captured.truncated = true;
+            None
+        } else {
+            let i = trace.captured.decisions.len();
+            trace.captured.decisions.push(GroupDecision {
+                group_name: group.name.clone(),
+                policy: match group.policy {
+                    super::GroupPolicy::LoadBalance => "load_balance",
+                    policy => policy.as_str(),
+                },
+                reason: "no_eligible_candidate",
+                health_family,
+                applied: effects.applies(),
+                selected_member: None,
+                previous_member: None,
+                previous_leaf_node_id: None,
+                metric: None,
+                tolerance_ms: None,
+                candidates: Vec::new(),
+            });
+            Some(i)
+        };
+        let value = build(Some(trace));
+        trace.current = parent;
+        value
+    }
+
+    pub(super) fn row(&mut self) -> Option<&mut GroupDecision> {
+        Some(&mut self.captured.decisions[self.current?])
+    }
+
+    fn identity(&mut self, member: GroupMember<'_>) -> Option<ObservedMember> {
+        match member {
+            GroupMember::Node(node) => Some(ObservedMember::Node {
+                id: node.id,
+                name: self.name(&node.name),
+            }),
+            GroupMember::Group(group) => {
+                let name = self.name(&group.name);
+                self.captured.truncated |= name.is_none();
+                name.map(|name| ObservedMember::Group { name })
+            }
+        }
+    }
+
+    fn name(&mut self, value: &str) -> Option<String> {
+        self.captured.truncated |= value.len() > 512;
+        safe_name(value).then(|| value.to_owned())
+    }
+
+    pub(super) fn member(
+        &mut self,
+        member: GroupMember<'_>,
+        leaf: Option<&honk_config::node::Node>,
+        eligible: Option<bool>,
+        reason: &'static str,
+    ) -> Option<u8> {
+        let decision = self.current?;
+        if self.rows == MAX_ROWS {
+            self.captured.truncated = true;
             return None;
         }
-        let index = state.decisions.len();
-        let policy = match group.policy {
-            super::GroupPolicy::Selector => "selector",
-            super::GroupPolicy::URLTest => "urltest",
-            super::GroupPolicy::LoadBalance => "load_balance",
-            super::GroupPolicy::Fallback => "fallback",
-            super::GroupPolicy::Score => "score",
-        };
-        state.decisions.push(GroupDecision {
-            group_name: group.name.clone(),
-            policy,
-            reason: "no_eligible_candidate",
-            health_family,
-            applied: effects.applies(),
-            selected_member: None,
-            previous_member: None,
-            previous_leaf_node_id: None,
-            metric: None,
-            tolerance_ms: None,
-            candidates: Vec::new(),
-        });
-        Some(index)
-    }) {
-        return captured::DECISION.sync_scope(index, build);
-    }
-    let _ = (group, health_family, effects);
-    build()
-}
-
-pub(super) fn active() -> bool {
-    #[cfg(feature = "flow-observation")]
-    return captured::DECISION
-        .try_with(|index| index.is_some())
-        .unwrap_or(false);
-    #[cfg(not(feature = "flow-observation"))]
-    false
-}
-
-pub(super) fn gap() {
-    #[cfg(feature = "flow-observation")]
-    let _ = captured::CAPTURE.try_with(|state| state.borrow_mut().truncated = true);
-}
-
-pub(super) fn candidate(candidate: &Candidate<'_>, eligible: bool, reason: &'static str) {
-    member(
-        candidate.member(),
-        Some(candidate.node),
-        Some(eligible),
-        reason,
-    );
-}
-
-pub(super) fn member(
-    member: GroupMember<'_>,
-    leaf: Option<&honk_config::node::Node>,
-    eligible: Option<bool>,
-    reason: &'static str,
-) {
-    #[cfg(feature = "flow-observation")]
-    captured::update(|state, index| {
-        if state.rows == 256 {
-            state.truncated = true;
-            return;
-        }
-        let Some(member) = state.member(member) else {
-            return;
-        };
-        state.decisions[index].candidates.push(ObservedCandidate {
+        let member = self.identity(member)?;
+        let leaf_node_name = leaf.and_then(|node| self.name(&node.name));
+        let rows = &mut self.captured.decisions[decision].candidates;
+        let index = rows.len() as u8;
+        rows.push(ObservedCandidate {
             member,
-            leaf_node_id: leaf.map(|node| node.id),
-            leaf_node_name: leaf.and_then(|node| captured::name(&node.name)),
-            eligible,
-            sorting_latency_ms: None,
-            score: None,
-            selected: false,
-            reason,
+            facts: CandidateFacts {
+                leaf_node_id: leaf.map(|node| node.id),
+                leaf_node_name,
+                eligible,
+                sorting_latency_ms: None,
+                score: None,
+                selected: false,
+                reason,
+            },
         });
-        state.rows += 1;
-    });
-    let _ = (member, leaf, eligible, reason);
-}
+        self.rows += 1;
+        Some(index)
+    }
 
-pub(super) fn selected(candidate: Option<&Candidate<'_>>, reason: &'static str) {
-    self::reason(reason);
-    chosen(candidate);
-}
-
-pub(super) fn chosen(candidate: Option<&Candidate<'_>>) {
-    #[cfg(feature = "flow-observation")]
-    captured::update(|state, index| {
-        let member = candidate.and_then(|candidate| state.member(candidate.member()));
-        let decision = &mut state.decisions[index];
-        decision.selected_member = member;
-        for row in &mut decision.candidates {
-            row.selected = candidate.is_some_and(|candidate| {
-                captured::matches(&row.member, candidate.member())
-                    && row.leaf_node_id == Some(candidate.node.id)
-            });
+    pub(super) fn chosen(&mut self, candidate: Option<&Candidate<'_>>) {
+        let selected = candidate.and_then(|c| self.identity(c.member()));
+        if let Some(row) = self.row() {
+            for c in &mut row.candidates {
+                c.facts.selected = selected.as_ref() == Some(&c.member)
+                    && c.facts.leaf_node_id == candidate.map(|c| c.node.id);
+            }
+            row.selected_member = selected;
         }
-    });
-    let _ = candidate;
-}
+    }
 
-pub(super) fn reason(reason: &'static str) {
-    #[cfg(feature = "flow-observation")]
-    captured::update(|state, index| state.decisions[index].reason = reason);
-    let _ = reason;
-}
+    pub(super) fn previous(&mut self, member: GroupMember<'_>) {
+        let member = self.identity(member);
+        if let Some(row) = self.row() {
+            row.previous_member = member;
+        }
+    }
 
-pub(super) fn previous(member: GroupMember<'_>) {
-    #[cfg(feature = "flow-observation")]
-    captured::update(|state, index| {
-        let member = state.member(member);
-        state.decisions[index].previous_member = member;
-    });
-    let _ = member;
-}
-
-pub(super) fn previous_tag(manager: &super::GroupManager, group: &Group, tag: &str) {
-    if active() {
-        let mut members = manager.members(group).filter(|member| member.tag() == tag);
-        if let Some(member) = members.next()
-            && members.next().is_none()
-        {
-            previous(member);
-        } else {
-            gap();
+    pub(super) fn previous_tag(&mut self, manager: &super::GroupManager, group: &Group, tag: &str) {
+        if self.current.is_some() {
+            let mut matching = manager.members(group).filter(|m| m.tag() == tag);
+            match (matching.next(), matching.next()) {
+                (Some(member), None) => self.previous(member),
+                _ => self.captured.truncated = true,
+            }
         }
     }
 }
 
-pub(super) fn previous_node(id: Uuid) {
-    #[cfg(feature = "flow-observation")]
-    captured::update(|state, index| {
-        let decision = &mut state.decisions[index];
-        // Score retains a leaf, not the historical subgroup path that selected it.
-        decision.previous_member = None;
-        decision.previous_leaf_node_id = Some(id);
-    });
-    let _ = id;
+fn safe_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 512
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '@'))
 }
 
-pub(super) fn metric(metric: &'static str, tolerance_ms: Option<f64>) {
-    #[cfg(feature = "flow-observation")]
-    captured::update(|state, index| {
-        state.decisions[index].metric = Some(metric);
-        state.decisions[index].tolerance_ms = tolerance_ms.filter(|value| value.is_finite());
-    });
-    let _ = (metric, tolerance_ms);
-}
-
-pub(super) fn latency(id: Uuid, tag: &str, latency: std::time::Duration) {
-    #[cfg(feature = "flow-observation")]
-    captured::update(|state, index| {
-        let latency =
-            (latency != std::time::Duration::MAX).then_some(latency.as_secs_f64() * 1000.0);
-        for row in &mut state.decisions[index].candidates {
-            let same_member = match &row.member {
-                ObservedMember::Node { .. } => true,
-                ObservedMember::Group { name } => name == tag,
-            };
-            if row.leaf_node_id == Some(id) && same_member {
-                row.sorting_latency_ms = latency.filter(|value| value.is_finite());
+impl GroupDecision {
+    pub(super) fn scores(&mut self, scores: impl Iterator<Item = (Uuid, bool, Option<f64>)>) {
+        // Score ranks unique leaves. Only eligible source rows receive their leaf's measurement.
+        let mut by_leaf = [0u8; MAX_ROWS];
+        let mut count = 0;
+        for (i, row) in self.candidates.iter().enumerate() {
+            if row.facts.eligible == Some(true) && row.facts.leaf_node_id.is_some() {
+                by_leaf[count] = i as u8;
+                count += 1;
             }
         }
-    });
-    let _ = (id, tag, latency);
-}
-
-pub(super) fn latency_tier(candidate: &Candidate<'_>, demoted: bool) {
-    #[cfg(feature = "flow-observation")]
-    captured::update(|state, index| {
-        for row in &mut state.decisions[index].candidates {
-            if row.leaf_node_id == Some(candidate.node.id)
-                && captured::matches(&row.member, candidate.member())
-            {
-                row.reason = if demoted {
-                    "failure_demoted"
-                } else {
-                    "latency_ranked"
-                };
-            }
-        }
-    });
-    let _ = (candidate, demoted);
-}
-
-pub(super) fn score(id: Uuid, score: f64) {
-    #[cfg(feature = "flow-observation")]
-    captured::update(|state, index| {
-        for row in &mut state.decisions[index].candidates {
-            if row.leaf_node_id == Some(id) && row.eligible == Some(true) {
-                row.score = score.is_finite().then_some(score);
-            }
-        }
-    });
-    let _ = (id, score);
-}
-
-pub(super) fn score_eligible(id: Uuid, eligible: bool) {
-    #[cfg(feature = "flow-observation")]
-    captured::update(|state, index| {
-        for row in &mut state.decisions[index].candidates {
-            if row.leaf_node_id == Some(id) && row.eligible == Some(true) {
+        let by_leaf = &mut by_leaf[..count];
+        by_leaf.sort_unstable_by_key(|&i| self.candidates[usize::from(i)].facts.leaf_node_id);
+        for (id, eligible, score) in scores {
+            let start = by_leaf.partition_point(|&i| {
+                self.candidates[usize::from(i)].facts.leaf_node_id < Some(id)
+            });
+            for &i in &by_leaf[start..] {
+                let row = &mut self.candidates[usize::from(i)].facts;
+                if row.leaf_node_id != Some(id) {
+                    break;
+                }
                 row.reason = if eligible {
                     "score_ordinary_eligible"
                 } else {
                     "score_ordinary_ineligible"
                 };
-            }
-        }
-    });
-    let _ = (id, eligible);
-}
-
-pub(super) fn ordered(candidates: &[Candidate<'_>]) {
-    #[cfg(feature = "flow-observation")]
-    captured::update(|state, index| {
-        state.decisions[index].candidates.sort_by_cached_key(|row| {
-            candidates
-                .iter()
-                .position(|candidate| {
-                    row.leaf_node_id == Some(candidate.node.id)
-                        && captured::matches(&row.member, candidate.member())
-                })
-                .unwrap_or(usize::MAX)
-        });
-    });
-    let _ = candidates;
-}
-
-#[cfg(feature = "flow-observation")]
-mod captured {
-    use super::*;
-    use std::cell::RefCell;
-
-    #[derive(Default)]
-    pub(super) struct Capture {
-        pub(super) decisions: Vec<GroupDecision>,
-        pub(super) truncated: bool,
-        pub(super) rows: usize,
-    }
-
-    tokio::task_local! {
-        pub(super) static CAPTURE: RefCell<Capture>;
-        pub(super) static DECISION: Option<usize>;
-    }
-
-    pub(super) fn safe_name(name: &str) -> bool {
-        !name.is_empty()
-            && name.len() <= 512
-            && !name
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '/' | '\\' | '@'))
-    }
-
-    pub(super) fn name(value: &str) -> Option<String> {
-        safe_name(value).then(|| value.to_owned())
-    }
-
-    impl Capture {
-        pub(super) fn member(&mut self, member: GroupMember<'_>) -> Option<ObservedMember> {
-            match member {
-                GroupMember::Node(node) => Some(ObservedMember::Node {
-                    id: node.id,
-                    name: name(&node.name),
-                }),
-                GroupMember::Group(group) => {
-                    let Some(name) = name(&group.name) else {
-                        self.truncated = true;
-                        return None;
-                    };
-                    Some(ObservedMember::Group { name })
+                if eligible {
+                    row.score = score.filter(|s| s.is_finite());
                 }
             }
         }
     }
 
-    pub(super) fn matches(observed: &ObservedMember, member: GroupMember<'_>) -> bool {
-        match (observed, member) {
-            (ObservedMember::Node { id, .. }, GroupMember::Node(node)) => *id == node.id,
-            (ObservedMember::Group { name }, GroupMember::Group(group)) => *name == group.name,
-            _ => false,
+    pub(super) fn ordered(&mut self, candidates: &mut [Candidate<'_>]) {
+        // Ranked candidates first, followed by rejected rows in their original order.
+        let mut to = [u16::MAX; MAX_ROWS];
+        let mut next = 0;
+        for i in candidates.iter_mut().filter_map(|c| c.trace_row.as_mut()) {
+            to[usize::from(*i)] = next;
+            *i = next as u8;
+            next += 1;
         }
-    }
-
-    pub(super) fn update(update: impl FnOnce(&mut Capture, usize)) {
-        if let Ok(Some(index)) = DECISION.try_with(|index| *index) {
-            let _ = CAPTURE.try_with(|state| update(&mut state.borrow_mut(), index));
+        let to = &mut to[..self.candidates.len()];
+        for rank in to.iter_mut().filter(|rank| **rank == u16::MAX) {
+            *rank = next;
+            next += 1;
+        }
+        for i in 0..to.len() {
+            while usize::from(to[i]) != i {
+                let j = usize::from(to[i]);
+                self.candidates.swap(i, j);
+                to.swap(i, j);
+            }
         }
     }
 }

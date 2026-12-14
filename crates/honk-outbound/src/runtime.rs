@@ -16,16 +16,37 @@ pub mod flow_observation;
 mod pooled;
 mod route;
 mod tasks;
+mod wireguard;
 pub use route::{MAX_ROUTE_RUNTIMES, RouteRuntime};
 pub use tasks::TaskOwner;
 pub use tasks::TaskScope;
-pub(crate) use tasks::{
-    RuntimeEndpoint, SharedTask, new_owned_quic_endpoint, spawn_joinable, spawn_owned,
-};
-#[cfg(any(feature = "rprx", test))]
+pub(crate) use tasks::{SharedTask, scope_owner, spawn_joinable, spawn_owned};
+pub use wireguard::WireGuardRuntime;
+#[cfg(feature = "rprx")]
 mod vless;
+#[cfg(not(feature = "rprx"))]
+mod vless {
+    #[derive(Clone, Debug)]
+    pub(super) struct Carriers;
 
-#[cfg(feature = "owned-tasks")]
+    pub(super) fn carriers(_: usize) -> Carriers {
+        Carriers
+    }
+    pub(super) fn standalone() -> Carriers {
+        Carriers
+    }
+    pub(super) fn build(_: &honk_config::node::Node) -> super::ProtocolRuntime {
+        super::ProtocolRuntime::None
+    }
+
+    pub(super) fn permit(
+        _: &Carriers,
+        _: &honk_config::node::Node,
+    ) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        Ok(None)
+    }
+}
+
 pub use admission::PinnedServers;
 pub(crate) use admission::pinned_server_address;
 pub(crate) use admission::{
@@ -33,24 +54,19 @@ pub(crate) use admission::{
     capture_dial_scope, start_scoped_dial, try_capture_dial_admission,
 };
 pub use admission::{DialPermit, DialScope};
-#[cfg(any(feature = "rprx", test))]
+#[cfg(feature = "rprx")]
 pub use vless::VlessRuntime;
 
+use crate::proxy::wireguard::TunnelRegistry;
 use honk_config::node::Node;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
-#[cfg(any(feature = "rprx", test))]
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 pub const REAP_INTERVAL: Duration = Duration::from_secs(60);
 
 static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
-#[cfg(any(feature = "rprx", test))]
-static STANDALONE_VLESS_CARRIERS: LazyLock<Arc<tokio::sync::Semaphore>> =
-    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(128)));
-
 /// The generation-scoped session runtime a protocol owns, if any.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationRuntime {
@@ -58,6 +74,7 @@ pub enum GenerationRuntime {
     AnyTls,
     Vless,
     Quic,
+    WireGuard,
 }
 
 impl GenerationRuntime {
@@ -66,20 +83,16 @@ impl GenerationRuntime {
         node: &Node,
         metrics_enabled: bool,
         quality: Arc<crate::transport_quality::TransportQuality>,
+        wireguard: &Arc<TunnelRegistry>,
     ) -> ProtocolRuntime {
         match self {
             Self::None => ProtocolRuntime::None,
             Self::AnyTls => ProtocolRuntime::AnyTls(AnyTlsRuntime::new()),
-            #[cfg(any(feature = "rprx", test))]
-            Self::Vless => ProtocolRuntime::Vless(VlessRuntime::new(
-                node.vless().expect("VLESS runtime requires VLESS config"),
-            )),
-            #[cfg(not(any(feature = "rprx", test)))]
-            Self::Vless => {
-                let _ = node;
-                ProtocolRuntime::None
-            }
+            Self::Vless => vless::build(node),
             Self::Quic => ProtocolRuntime::Quic(QuicRuntime::new(metrics_enabled, quality)),
+            Self::WireGuard => {
+                ProtocolRuntime::WireGuard(WireGuardRuntime::new(Arc::clone(wireguard)))
+            }
         }
     }
 }
@@ -93,18 +106,16 @@ pub enum ProtocolRuntime {
     /// One node-local AnyTLS session pool.
     AnyTls(AnyTlsRuntime),
     /// Node-local VLESS path pools and source-association key.
-    #[cfg(any(feature = "rprx", test))]
+    #[cfg(feature = "rprx")]
     Vless(VlessRuntime),
     /// Type-erased TUIC, Juicity, or Hysteria2 client slot. Policy warm
     /// ownership may release the cached client before generation retirement.
     Quic(QuicRuntime),
+    /// Slot caching the process-shared WireGuard tunnel for this node.
+    WireGuard(WireGuardRuntime),
     /// Entry-first hop runtimes admitted together with this chain.
-    Chain(ChainRuntime),
+    Chain(RouteRuntime),
 }
-
-/// Opaque chain binding holding exactly the hop runtimes for its snapshot.
-#[derive(Debug)]
-pub struct ChainRuntime(Box<[Arc<NodeRuntime>]>);
 
 /// A protocol client stored in [`QuicRuntime`]. Implemented by the
 /// TUIC/Juicity/Hysteria2 per-server clients so a terminating generation
@@ -129,8 +140,11 @@ pub trait QuicRuntimeClient: Send + Sync + 'static {
 /// construction and promotion: first traffic, warm-up, and a finalized
 /// speculative transport must converge on one reusable client.
 pub struct QuicRuntime {
+    #[cfg(feature = "socket-protect")]
+    setup: tokio::sync::Semaphore,
     state: tokio::sync::Mutex<QuicRuntimeState>,
     flow_control_profiles: Arc<crate::quic::AdaptiveFlowProfiles>,
+    pub(crate) prefix: Option<Arc<crate::proxy::PacketPrefix>>,
     transport_quality: Arc<crate::transport_quality::TransportQuality>,
 }
 
@@ -153,6 +167,9 @@ impl QuicRuntime {
     ) -> Self {
         Self {
             flow_control_profiles: Arc::new(crate::quic::AdaptiveFlowProfiles::default()),
+            prefix: None,
+            #[cfg(feature = "socket-protect")]
+            setup: tokio::sync::Semaphore::new(1),
             state: tokio::sync::Mutex::new(QuicRuntimeState {
                 metrics_enabled,
                 ..Default::default()
@@ -171,7 +188,15 @@ impl QuicRuntime {
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<Arc<T>>>,
     {
-        let mut state = self.state.lock().await;
+        #[cfg(feature = "socket-protect")]
+        let _setup = self
+            .setup
+            .acquire()
+            .await
+            .expect("setup admission never closes");
+        let state = self.state.lock().await;
+        #[cfg(not(feature = "socket-protect"))]
+        let mut state = state;
         if state.closed {
             anyhow::bail!("QUIC runtime is closed");
         }
@@ -181,7 +206,11 @@ impl QuicRuntime {
                 .downcast::<T>()
                 .map_err(|_| anyhow::anyhow!("QUIC client slot type mismatch"));
         }
+        #[cfg(feature = "socket-protect")]
+        drop(state);
         let client = build().await?;
+        #[cfg(feature = "socket-protect")]
+        let mut state = self.state.lock().await;
         if state.metrics_enabled {
             client
                 .enable_metrics(Arc::clone(&self.transport_quality))
@@ -200,6 +229,12 @@ impl QuicRuntime {
     where
         T: QuicRuntimeClient,
     {
+        #[cfg(feature = "socket-protect")]
+        let _setup = self
+            .setup
+            .acquire()
+            .await
+            .expect("setup admission never closes");
         let mut state = self.state.lock().await;
         if state.closed {
             anyhow::bail!("QUIC runtime is closed");
@@ -229,6 +264,12 @@ impl QuicRuntime {
     /// Awaits the construction/promotion critical section, so a client
     /// completed just before close cannot leak into a terminal generation.
     pub(crate) async fn force_close(&self) {
+        #[cfg(feature = "socket-protect")]
+        let _setup = self
+            .setup
+            .acquire()
+            .await
+            .expect("setup admission never closes");
         let client = {
             let mut state = self.state.lock().await;
             state.closed = true;
@@ -244,6 +285,12 @@ impl QuicRuntime {
     /// stays held through the client release so a terminal close cannot
     /// observe the slot empty while that release is still in flight.
     async fn release_warm(&self) {
+        #[cfg(feature = "socket-protect")]
+        let _setup = self
+            .setup
+            .acquire()
+            .await
+            .expect("setup admission never closes");
         let mut state = self.state.lock().await;
         if let Some(client) = state.client.as_ref() {
             client.release_warm().await;
@@ -251,9 +298,11 @@ impl QuicRuntime {
         state.client = None;
     }
 
-    /// Occupancy (zero or one), or `None` while the slot lock is held.
+    /// Occupancy (zero or one), or `None` while a slot operation is in flight.
     /// Gauges treat contention as unknown rather than pruning attribution.
     pub(crate) fn client_count(&self) -> Option<usize> {
+        #[cfg(feature = "socket-protect")]
+        let _setup = self.setup.try_acquire().ok()?;
         self.state
             .try_lock()
             .map(|state| usize::from(state.client.is_some()))
@@ -367,33 +416,27 @@ pub struct NodeRuntime {
     /// long-lived owner to keep warm state for, only [`Self::close`] to
     /// release it deterministically.
     ephemeral: bool,
-    #[cfg(feature = "owned-tasks")]
     task_owner: Option<Arc<tasks::TaskOwner>>,
     /// Serializes warm establishment and release while tracking independent
     /// selector/UDP owners across runtime reuse on reload.
     warm_retention: Arc<tokio::sync::Mutex<u8>>,
-    #[cfg(any(feature = "rprx", test))]
-    vless_carriers: Arc<tokio::sync::Semaphore>,
-}
 
-/// Run `future` outside any task owner, as a runtime without one does.
-pub(crate) fn scope_unowned<T, F>(future: F) -> impl Future<Output = anyhow::Result<T>>
-where
-    F: Future<Output = anyhow::Result<T>>,
-{
-    #[cfg(feature = "owned-tasks")]
-    return tasks::scope_owner(None, future);
-    #[cfg(not(feature = "owned-tasks"))]
-    future
+    vless_carriers: vless::Carriers,
 }
 
 impl NodeRuntime {
+    /// The physical transport retains this credit through its own I/O teardown.
+    pub(crate) fn acquire_carrier_permit(
+        &self,
+    ) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        vless::permit(&self.vless_carriers, &self.node)
+    }
+
     pub(crate) fn matches_config(&self, node: &Node) -> bool {
-        same_node_config(&self.node, node)
+        self.node.semantic_eq(node)
     }
 
     fn build_xhttp(node: &Node) -> Option<Arc<crate::proxy::transport::xhttp::XhttpRuntime>> {
-        #[cfg(not(any(feature = "rprx", test)))]
         if !crate::proxy::ProxyRegistry::builtin_protocol_available(node.protocol()) {
             return None;
         }
@@ -403,63 +446,72 @@ impl NodeRuntime {
     fn build(
         node: &Node,
         ephemeral: bool,
-        #[cfg(feature = "owned-tasks")] task_owner: Option<Arc<tasks::TaskOwner>>,
-        #[cfg(any(feature = "rprx", test))] vless_carriers: Arc<tokio::sync::Semaphore>,
-        hops: Option<Box<[Arc<NodeRuntime>]>>,
+        task_owner: Option<Arc<tasks::TaskOwner>>,
+        wireguard: Arc<TunnelRegistry>,
+        vless_carriers: vless::Carriers,
+        hops: Option<RouteRuntime>,
     ) -> Arc<Self> {
         let transport_quality = Arc::new(crate::transport_quality::TransportQuality::default());
         let build = || {
             Arc::new(Self {
                 node: Arc::new(node.clone()),
-                udp_capable: match hops.as_deref() {
-                    Some(hops) => crate::descriptor::tunneled_hops_carry_udp(hops, |hop| {
-                        Some(hop.node.as_ref())
-                    }),
+                udp_capable: match &hops {
+                    Some(path) => path.udp_capable(),
                     None => crate::descriptor::carries_udp(crate::descriptor::UdpPath::Own(node)),
                 },
                 runtime: match hops {
-                    Some(hops) => ProtocolRuntime::Chain(ChainRuntime(hops)),
+                    Some(path) => ProtocolRuntime::Chain(path),
                     None => crate::descriptor::descriptor(node.protocol())
                         .generation_runtime
-                        .build(node, !ephemeral, Arc::clone(&transport_quality)),
+                        .build(node, !ephemeral, Arc::clone(&transport_quality), &wireguard),
                 },
                 xhttp: Self::build_xhttp(node),
                 ephemeral,
                 transport_quality,
-                #[cfg(feature = "owned-tasks")]
                 task_owner: task_owner.clone(),
                 warm_retention: Arc::new(tokio::sync::Mutex::new(0)),
-                #[cfg(any(feature = "rprx", test))]
+
                 vless_carriers,
             })
         };
-        #[cfg(feature = "owned-tasks")]
-        return tasks::sync_scope_owner(task_owner.as_ref().map(Arc::downgrade), build);
-        #[cfg(not(feature = "owned-tasks"))]
-        build()
+        tasks::sync_scope_owner(task_owner.as_ref().map(Arc::downgrade), build)
     }
 
-    fn build_ephemeral_with_vless_carriers(
+    fn quic_over(&self, prefix: crate::proxy::PacketPrefix, owner: Arc<TaskOwner>) -> Arc<Self> {
+        let transport_quality = Arc::new(crate::transport_quality::TransportQuality::default());
+        let mut quic = QuicRuntime::new(!self.ephemeral, Arc::clone(&transport_quality));
+        quic.prefix = Some(Arc::new(prefix));
+        Arc::new(Self {
+            node: self.node.clone(),
+            udp_capable: self.udp_capable,
+            runtime: ProtocolRuntime::Quic(quic),
+            xhttp: None,
+            transport_quality,
+            ephemeral: self.ephemeral,
+            task_owner: Some(owner),
+            warm_retention: Default::default(),
+            vless_carriers: self.vless_carriers.clone(),
+        })
+    }
+
+    fn build_ephemeral_with(
         node: &Node,
-        #[cfg(any(feature = "rprx", test))] vless_carriers: Arc<tokio::sync::Semaphore>,
+        wireguard: Arc<TunnelRegistry>,
+        vless_carriers: vless::Carriers,
     ) -> Arc<Self> {
         Self::build(
             node,
             true,
-            #[cfg(feature = "owned-tasks")]
             Some(Arc::new(tasks::TaskOwner::default())),
-            #[cfg(any(feature = "rprx", test))]
+            wireguard,
             vless_carriers,
             None,
         )
     }
 
+    /// A runtime outside any plane shares tunnels through the process-wide standalone registry.
     fn build_ephemeral(node: &Node) -> Arc<Self> {
-        Self::build_ephemeral_with_vless_carriers(
-            node,
-            #[cfg(any(feature = "rprx", test))]
-            Arc::clone(&STANDALONE_VLESS_CARRIERS),
-        )
+        Self::build_ephemeral_with(node, TunnelRegistry::standalone(), vless::standalone())
     }
 
     /// Validate a node before any one-shot runtime state is cloned or built.
@@ -481,10 +533,10 @@ impl NodeRuntime {
             .ok_or(RuntimeRegistryError::ChainBinding)?;
         if node.validate().is_err()
             || node.id != node.derive_id()
-            || !names
+            || !names.iter().zip(ids).eq(chain
+                .hops()
                 .iter()
-                .zip(ids)
-                .eq(chain.0.iter().map(|hop| (&hop.node.name, &hop.node.id)))
+                .map(|hop| (&hop.node.name, &hop.node.id)))
         {
             return Err(RuntimeRegistryError::ChainBinding);
         }
@@ -525,17 +577,13 @@ impl NodeRuntime {
     where
         F: Future<Output = anyhow::Result<T>>,
     {
-        #[cfg(feature = "owned-tasks")]
         match &self.task_owner {
             Some(owner) => futures_util::future::Either::Left(owner.scope(future)),
             None => futures_util::future::Either::Right(tasks::scope_owner(None, future)),
         }
-        #[cfg(not(feature = "owned-tasks"))]
-        future
     }
 
     pub(crate) fn task_scope(&self) -> TaskScope {
-        #[cfg(feature = "owned-tasks")]
         if let Some(owner) = &self.task_owner {
             return owner.task_scope();
         }
@@ -545,13 +593,19 @@ impl NodeRuntime {
     /// A proxy chain's hop runtimes, entry first; empty for other nodes.
     pub(crate) fn chain_hops(&self) -> &[Arc<NodeRuntime>] {
         match &self.runtime {
-            ProtocolRuntime::Chain(chain) => &chain.0,
+            ProtocolRuntime::Chain(chain) => chain.hops(),
             _ => &[],
         }
     }
 
+    pub(crate) fn chain_path(&self) -> anyhow::Result<&RouteRuntime> {
+        match &self.runtime {
+            ProtocolRuntime::Chain(path) => Ok(path),
+            _ => anyhow::bail!("no chain binding"),
+        }
+    }
+
     /// Configuration of the physical entry, without exposing its live runtime.
-    #[cfg(feature = "owned-tasks")]
     pub fn chain_entry_node(&self) -> Option<&Node> {
         self.chain_hops().first().map(|entry| entry.node.as_ref())
     }
@@ -563,13 +617,9 @@ impl NodeRuntime {
 
     /// Whether an owned protocol task panicked, including already reaped tasks.
     pub fn tasks_failed(&self) -> bool {
-        #[cfg(feature = "owned-tasks")]
-        return self
-            .task_owner
+        self.task_owner
             .as_ref()
-            .is_some_and(|owner| owner.has_failed());
-        #[cfg(not(feature = "owned-tasks"))]
-        false
+            .is_some_and(|owner| owner.has_failed())
     }
 
     pub(crate) fn anytls_pool(&self) -> anyhow::Result<Arc<crate::proxy::anytls::AnyTlsPool>> {
@@ -579,89 +629,26 @@ impl NodeRuntime {
         Ok(Arc::clone(&runtime.pool))
     }
 
-    #[cfg(feature = "rprx")]
-    pub(crate) fn vless_h2_pool(
-        &self,
-    ) -> anyhow::Result<Arc<crate::proxy::vless::mux::VlessMuxPool>> {
-        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
-        };
-        runtime.h2_pool()
-    }
-
-    #[cfg(feature = "rprx")]
-    pub(crate) fn vless_shared_cool_pool(
-        &self,
-    ) -> anyhow::Result<Arc<crate::proxy::vless::cool::VlessCoolPool>> {
-        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
-        };
-        runtime.shared_cool_pool()
-    }
-
-    #[cfg(feature = "rprx")]
-    pub(crate) fn vless_separate_cool_pool(
-        &self,
-    ) -> anyhow::Result<Arc<crate::proxy::vless::cool::VlessCoolPool>> {
-        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
-        };
-        runtime.separate_cool_pool()
-    }
-
-    #[cfg(any(feature = "rprx", test))]
-    pub fn vless_source_id(
-        &self,
-        client: std::net::SocketAddr,
-        path: honk_config::node::VlessUdpPath,
-        reply_destination: Option<std::net::SocketAddr>,
-    ) -> anyhow::Result<[u8; 8]> {
-        let ProtocolRuntime::Vless(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no VLESS runtime", self.node.name);
-        };
-        Ok(runtime.source_id(client, path, reply_destination))
-    }
-
-    #[cfg(any(feature = "rprx", test))]
-    pub(crate) fn acquire_vless_carrier(
-        &self,
-    ) -> anyhow::Result<tokio::sync::OwnedSemaphorePermit> {
-        Arc::clone(&self.vless_carriers)
-            .try_acquire_owned()
-            .map_err(|_| anyhow::Error::new(crate::proxy::PacketRejection::Capacity))
-    }
-
-    /// Physical-carrier slot the node's protocol bounds process-wide, if any.
-    /// Transports hold it for the carrier's lifetime without naming protocols.
-    pub(crate) fn acquire_carrier_permit(
-        &self,
-    ) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
-        #[cfg(any(feature = "rprx", test))]
-        if self.node.protocol() == honk_config::types::NodeProtocol::VLess {
-            return self.acquire_vless_carrier().map(Some);
-        }
-        Ok(None)
-    }
-
     pub(crate) async fn quic_client<T, F, Fut>(&self, build: F) -> anyhow::Result<Arc<T>>
     where
         T: QuicRuntimeClient,
         F: FnOnce() -> Fut,
         Fut: Future<Output = anyhow::Result<Arc<T>>>,
     {
-        let ProtocolRuntime::Quic(runtime) = &self.runtime else {
-            anyhow::bail!("node '{}' has no QUIC runtime", self.node.name);
-        };
-        self.scope_tasks(runtime.client(build)).await
+        self.scope_tasks(self.quic()?.client(build)).await
     }
 
-    pub(crate) fn quic_flow_control_profiles(
-        &self,
-    ) -> anyhow::Result<Arc<crate::quic::AdaptiveFlowProfiles>> {
+    pub(crate) fn quic(&self) -> anyhow::Result<&QuicRuntime> {
         let ProtocolRuntime::Quic(runtime) = &self.runtime else {
             anyhow::bail!("node '{}' has no QUIC runtime", self.node.name);
         };
-        Ok(runtime.flow_control_profiles())
+        Ok(runtime)
+    }
+    pub(crate) fn wireguard(&self) -> anyhow::Result<&WireGuardRuntime> {
+        let ProtocolRuntime::WireGuard(runtime) = &self.runtime else {
+            anyhow::bail!("node '{}' has no WireGuard runtime", self.node.name);
+        };
+        Ok(runtime)
     }
 
     pub(crate) fn anytls_tls_connector(&self) -> anyhow::Result<Arc<crate::tls::TlsConnector>> {
@@ -685,13 +672,13 @@ impl NodeRuntime {
     }
 
     /// Live reusable state: AnyTLS/VLESS sessions or one occupied QUIC client slot.
-    /// `clients` is `None` while the slot lock is held; callers treat that
-    /// in-flight state as warm rather than pruning its attribution.
+    /// `clients` is `None` while occupancy is unknown; callers preserve warm attribution.
     pub fn warm_counts(&self) -> WarmCounts {
         WarmCounts {
             sessions: self.pooled_session_count(),
             clients: match &self.runtime {
                 ProtocolRuntime::Quic(runtime) => runtime.client_count(),
+                ProtocolRuntime::WireGuard(runtime) => Some(runtime.client_count()),
                 _ => Some(0),
             },
         }
@@ -785,36 +772,6 @@ impl Drop for EphemeralRuntimeGuard {
     }
 }
 
-/// Full node-config equality for runtime reuse across generations, ignoring
-/// the parse-time `created_at`/`updated_at` stamps (metadata, not dial
-/// configuration).
-fn same_node_config(a: &Node, b: &Node) -> bool {
-    let Node {
-        id,
-        name,
-        address,
-        host,
-        port,
-        outbound,
-        mark,
-        tags,
-        subscription_id,
-        group_id,
-        created_at: _,
-        updated_at: _,
-    } = a;
-    id == &b.id
-        && name == &b.name
-        && address == &b.address
-        && host == &b.host
-        && port == &b.port
-        && outbound == &b.outbound
-        && mark == &b.mark
-        && tags == &b.tags
-        && subscription_id == &b.subscription_id
-        && group_id == &b.group_id
-}
-
 /// Registry build/validation errors. A failure here aborts the reload
 /// (the current generation stays live).
 #[derive(Debug, thiserror::Error)]
@@ -849,18 +806,20 @@ pub struct OutboundRuntimeRegistry {
     /// Process-wide descriptor gate shared by every overlapping generation.
     dial_ceiling_semaphore: Arc<tokio::sync::Semaphore>,
     dial_ceiling_limit: usize,
-    #[cfg(feature = "owned-tasks")]
     own_node_tasks: bool,
     background_tasks: std::sync::LazyLock<Arc<tasks::TaskOwner>>,
-    #[cfg(any(feature = "rprx", test))]
-    vless_carrier_semaphore: Arc<tokio::sync::Semaphore>,
+
+    vless_carrier_semaphore: vless::Carriers,
+    /// The plane's WireGuard tunnels, shared by its generations and DNS forks: two sessions with
+    /// the same keys to the same peer would invalidate each other, but another plane's tunnels
+    /// are none of this generation's business (see `shutdown_wireguard_tunnels`).
+    wireguard: Arc<TunnelRegistry>,
     /// Runtimes of the routes this generation dialed, over its own hop
     /// runtimes. Every generation and DNS fork starts with none.
     routes: route::RouteRuntimes,
 }
 
-/// Shared cell swapped atomically on reload (same pattern as
-/// `SharedGroupManager`).
+#[cfg(test)]
 pub type SharedRuntimeRegistry = Arc<parking_lot::RwLock<Arc<OutboundRuntimeRegistry>>>;
 
 impl OutboundRuntimeRegistry {
@@ -897,7 +856,6 @@ impl OutboundRuntimeRegistry {
     /// Admit a private one-shot runtime using this generation's carrier budget.
     /// A chain owns fresh runtimes for only its admitted physical hops. The
     /// caller scopes dials to this registry and closes the returned guard.
-    #[cfg(feature = "owned-tasks")]
     pub fn try_ephemeral_guarded(
         &self,
         node: &Node,
@@ -910,18 +868,25 @@ impl OutboundRuntimeRegistry {
                     node,
                     true,
                     Some(Arc::clone(&owner)),
-                    #[cfg(any(feature = "rprx", test))]
-                    Arc::clone(&self.vless_carrier_semaphore),
+                    Arc::clone(&self.wireguard),
+                    self.vless_carrier_semaphore.clone(),
                     hops,
                 )
             };
-            let hops = admitted
-                .chain_hops()
+            let hops = admitted.chain_hops();
+            let nodes = hops
                 .iter()
-                .map(|hop| build(&hop.node, None))
+                .map(|hop| (hop.node.id, build(&hop.node, None)))
                 .collect();
+            let path = RouteRuntime::build(
+                admitted.node.resolved_chain_hops().unwrap(),
+                &nodes,
+                Arc::new(route::QuicPrefixes::with_owner(Arc::clone(&owner))),
+                true,
+            )
+            .ok_or(RuntimeRegistryError::ChainBinding)?;
             return Ok(EphemeralRuntimeGuard {
-                runtime: Some(build(&admitted.node, Some(hops))),
+                runtime: Some(build(&admitted.node, Some(path))),
             });
         }
         NodeRuntime::validate_for_ephemeral(node)?;
@@ -930,10 +895,10 @@ impl OutboundRuntimeRegistry {
 
     pub(crate) fn ephemeral_guarded_after_admission(&self, node: &Node) -> EphemeralRuntimeGuard {
         EphemeralRuntimeGuard {
-            runtime: Some(NodeRuntime::build_ephemeral_with_vless_carriers(
+            runtime: Some(NodeRuntime::build_ephemeral_with(
                 node,
-                #[cfg(any(feature = "rprx", test))]
-                Arc::clone(&self.vless_carrier_semaphore),
+                Arc::clone(&self.wireguard),
+                self.vless_carrier_semaphore.clone(),
             )),
         }
     }
@@ -948,11 +913,10 @@ impl OutboundRuntimeRegistry {
         let dial_ceiling_limit = previous.map_or(max_concurrent_dials.max(1), |previous| {
             previous.dial_ceiling_limit
         });
-        #[cfg(any(feature = "rprx", test))]
-        let vless_carriers = previous.map_or_else(
-            || Arc::clone(&STANDALONE_VLESS_CARRIERS),
-            |previous| Arc::clone(&previous.vless_carrier_semaphore),
-        );
+
+        let vless_carriers = previous.map_or_else(vless::standalone, |previous| {
+            previous.vless_carrier_semaphore.clone()
+        });
         Self::build_reusing_with_admission(
             nodes,
             max_concurrent_dials,
@@ -961,9 +925,11 @@ impl OutboundRuntimeRegistry {
                 |previous| Arc::clone(&previous.dial_ceiling_semaphore),
             ),
             dial_ceiling_limit,
-            #[cfg(any(feature = "rprx", test))]
             vless_carriers,
-            previous.is_some_and(Self::owns_tasks),
+            previous.map_or_else(TunnelRegistry::new, |previous| {
+                Arc::clone(&previous.wireguard)
+            }),
+            previous.is_some_and(|runtime| runtime.own_node_tasks),
             previous,
         )
     }
@@ -973,6 +939,10 @@ impl OutboundRuntimeRegistry {
     /// lifecycle state, while sharing this generation's dial admission and
     /// startup dial/VLESS-carrier ceilings.
     pub fn fork_for_dns(&self) -> Result<Self, RuntimeRegistryError> {
+        self.fresh_sessions()
+    }
+
+    fn fresh_sessions(&self) -> Result<Self, RuntimeRegistryError> {
         let nodes: Vec<Node> = self
             .nodes
             .values()
@@ -983,13 +953,59 @@ impl OutboundRuntimeRegistry {
             self.dial_limit,
             Arc::clone(&self.dial_ceiling_semaphore),
             self.dial_ceiling_limit,
-            #[cfg(any(feature = "rprx", test))]
-            Arc::clone(&self.vless_carrier_semaphore),
-            self.owns_tasks(),
+            self.vless_carrier_semaphore.clone(),
+            Arc::clone(&self.wireguard),
+            self.own_node_tasks,
             None,
         )?;
         fork.dial_semaphore = Arc::clone(&self.dial_semaphore);
         Ok(fork)
+    }
+
+    /// The traffic owner serializes this publication with reload. DNS follows without advancing the epoch again.
+    #[cfg(feature = "socket-protect")]
+    pub async fn invalidate_network_state(
+        &self,
+        publish: impl FnOnce(Arc<Self>),
+    ) -> anyhow::Result<()> {
+        let fresh = Arc::new(self.fresh_sessions()?);
+        anyhow::ensure!(
+            !self.is_shutdown(),
+            "outbound generation changed during network transition"
+        );
+        crate::util::advance_network_epoch();
+        self.begin_retirement();
+        publish(fresh);
+        self.retire_network_sessions().await;
+        Ok(())
+    }
+
+    #[cfg(feature = "socket-protect")]
+    pub async fn invalidate_dns_sessions(
+        shared: &parking_lot::RwLock<Arc<Self>>,
+    ) -> anyhow::Result<()> {
+        let previous = shared.read().clone();
+        let fresh = Arc::new(previous.fresh_sessions()?);
+        {
+            let mut slot = shared.write();
+            anyhow::ensure!(
+                Arc::ptr_eq(&previous, &slot) && !previous.is_shutdown(),
+                "outbound generation changed during network transition"
+            );
+            previous.begin_retirement();
+            *slot = fresh;
+        }
+        previous.retire_network_sessions().await;
+        Ok(())
+    }
+
+    #[cfg(feature = "socket-protect")]
+    async fn retire_network_sessions(&self) {
+        self.wireguard.invalidate_network_state().await;
+        for runtime in self.nodes.values() {
+            runtime.release_network_holds().await;
+        }
+        self.retire_reusable_state().await;
     }
 
     /// Build while sharing immutable process-wide dial and VLESS carrier ceilings
@@ -1013,37 +1029,39 @@ impl OutboundRuntimeRegistry {
                 (Arc::new(tokio::sync::Semaphore::new(limit)), limit)
             }
         };
-        #[cfg(any(feature = "rprx", test))]
+
         let vless_carrier_semaphore = previous.map_or_else(
-            || Arc::new(tokio::sync::Semaphore::new(startup_vless_carrier_ceiling)),
-            |previous| Arc::clone(&previous.vless_carrier_semaphore),
+            || vless::carriers(startup_vless_carrier_ceiling),
+            |previous| previous.vless_carrier_semaphore.clone(),
         );
-        #[cfg(not(any(feature = "rprx", test)))]
-        let _ = startup_vless_carrier_ceiling;
+        let wireguard = previous.map_or_else(TunnelRegistry::new, |previous| {
+            Arc::clone(&previous.wireguard)
+        });
         Self::build_reusing_with_admission(
             nodes,
             max_concurrent_dials,
             dial_ceiling_semaphore,
             dial_ceiling_limit,
-            #[cfg(any(feature = "rprx", test))]
             vless_carrier_semaphore,
+            wireguard,
             own_tasks,
             previous,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_reusing_with_admission(
         nodes: &[Node],
         max_concurrent_dials: usize,
         dial_ceiling_semaphore: Arc<tokio::sync::Semaphore>,
         dial_ceiling_limit: usize,
-        #[cfg(any(feature = "rprx", test))] vless_carrier_semaphore: Arc<tokio::sync::Semaphore>,
+        vless_carrier_semaphore: vless::Carriers,
+        wireguard: Arc<TunnelRegistry>,
         own_tasks: bool,
         previous: Option<&Self>,
     ) -> Result<(Self, HashSet<uuid::Uuid>), RuntimeRegistryError> {
         honk_config::node::validate_node_collection(nodes)
             .map_err(RuntimeRegistryError::Admission)?;
-        let own_tasks = cfg!(feature = "owned-tasks") && own_tasks;
         let mut map = HashMap::with_capacity(nodes.len());
         let mut reused = HashSet::new();
         for node in nodes.iter().filter(|node| node.chain_hops().is_none()) {
@@ -1060,11 +1078,10 @@ impl OutboundRuntimeRegistry {
                 })?;
             }
             let reused_runtime = previous.and_then(|previous| {
-                if previous.is_shutdown() || previous.owns_tasks() != own_tasks {
+                if previous.is_shutdown() || previous.own_node_tasks != own_tasks {
                     return None;
                 }
                 let runtime = previous.get(&node.id)?;
-                #[cfg(feature = "owned-tasks")]
                 if runtime
                     .task_owner
                     .as_ref()
@@ -1072,7 +1089,7 @@ impl OutboundRuntimeRegistry {
                 {
                     return None;
                 }
-                same_node_config(&runtime.node, node).then_some(runtime)
+                runtime.matches_config(node).then_some(runtime)
             });
             let runtime = match reused_runtime {
                 Some(runtime) => {
@@ -1082,10 +1099,9 @@ impl OutboundRuntimeRegistry {
                 None => NodeRuntime::build(
                     node,
                     false,
-                    #[cfg(feature = "owned-tasks")]
                     own_tasks.then(|| Arc::new(tasks::TaskOwner::production())),
-                    #[cfg(any(feature = "rprx", test))]
-                    Arc::clone(&vless_carrier_semaphore),
+                    Arc::clone(&wireguard),
+                    vless_carrier_semaphore.clone(),
                     None,
                 ),
             };
@@ -1093,18 +1109,19 @@ impl OutboundRuntimeRegistry {
         }
         // A chain holds its hops' runtimes from this pass, so it is rebuilt in
         // every generation and never keeps a predecessor's hops alive.
+        let routes = route::RouteRuntimes::default();
         for node in nodes {
             let Some(ids) = node.resolved_chain_hops() else {
                 continue;
             };
-            let hops = ids.iter().map(|id| Arc::clone(&map[id])).collect();
+            let hops = RouteRuntime::build(ids, &map, routes.prefixes.clone(), true)
+                .ok_or(RuntimeRegistryError::ChainBinding)?;
             let runtime = NodeRuntime::build(
                 node,
                 false,
-                #[cfg(feature = "owned-tasks")]
                 own_tasks.then(|| Arc::new(tasks::TaskOwner::production())),
-                #[cfg(any(feature = "rprx", test))]
-                Arc::clone(&vless_carrier_semaphore),
+                Arc::clone(&wireguard),
+                vless_carrier_semaphore.clone(),
                 Some(hops),
             );
             map.insert(node.id, runtime);
@@ -1121,24 +1138,17 @@ impl OutboundRuntimeRegistry {
                 dial_limit: max_concurrent_dials.max(1).min(dial_ceiling_limit),
                 dial_ceiling_semaphore,
                 dial_ceiling_limit,
-                #[cfg(feature = "owned-tasks")]
                 own_node_tasks: own_tasks,
                 background_tasks: std::sync::LazyLock::new(|| {
                     Arc::new(tasks::TaskOwner::production())
                 }),
-                #[cfg(any(feature = "rprx", test))]
+
                 vless_carrier_semaphore,
-                routes: route::RouteRuntimes::default(),
+                wireguard,
+                routes,
             },
             reused,
         ))
-    }
-
-    fn owns_tasks(&self) -> bool {
-        #[cfg(feature = "owned-tasks")]
-        return self.own_node_tasks;
-        #[cfg(not(feature = "owned-tasks"))]
-        false
     }
 
     /// Spawn generation-local deposits, never accepted flows or reused-node drivers.
@@ -1159,8 +1169,8 @@ impl OutboundRuntimeRegistry {
         owner.spawn(future)
     }
 
-    /// Wrap into the shared cell used by the control plane.
-    pub fn into_shared(self) -> SharedRuntimeRegistry {
+    #[cfg(test)]
+    pub(crate) fn into_shared(self) -> SharedRuntimeRegistry {
         Arc::new(parking_lot::RwLock::new(Arc::new(self)))
     }
 
@@ -1172,7 +1182,7 @@ impl OutboundRuntimeRegistry {
         self.get_ref(id).cloned()
     }
 
-    pub(crate) fn get_ref(&self, id: &uuid::Uuid) -> Option<&Arc<NodeRuntime>> {
+    pub fn get_ref(&self, id: &uuid::Uuid) -> Option<&Arc<NodeRuntime>> {
         self.nodes.get(id)
     }
 
@@ -1189,6 +1199,7 @@ impl OutboundRuntimeRegistry {
         let prior = captured.chain_hops();
         !hops.is_empty()
             && hops.len() == prior.len()
+            && !hops[1..].iter().any(|hop| hop.node.datagram_ingress())
             && hops
                 .iter()
                 .zip(prior)
@@ -1233,7 +1244,7 @@ impl OutboundRuntimeRegistry {
         if let Some(owner) = std::sync::LazyLock::get(&self.background_tasks) {
             owner.reap();
         }
-        #[cfg(feature = "owned-tasks")]
+        self.routes.prefixes.reap();
         {
             for runtime in self.nodes.values() {
                 if let Some(owner) = &runtime.task_owner {
@@ -1254,24 +1265,21 @@ impl OutboundRuntimeRegistry {
     pub fn tasks_failed(&self) -> bool {
         let background = std::sync::LazyLock::get(&self.background_tasks)
             .is_some_and(|owner| owner.has_failed());
-        #[cfg(feature = "owned-tasks")]
         {
-            background || {
+            background || self.routes.tasks_failed() || {
                 let moved_out = self.moved_out.lock();
                 self.nodes
                     .iter()
                     .any(|(id, runtime)| !moved_out.contains(id) && runtime.tasks_failed())
             }
         }
-        #[cfg(not(feature = "owned-tasks"))]
-        background
     }
 
     /// Make the generation unavailable to new generation-owned work without
     /// cutting streams that already own its sessions. The DNS runtime that
     /// captured this generation starts pool draining after its leases retire.
     pub fn begin_retirement(&self) {
-        self.terminal.store(true, Ordering::Release);
+        self.routes.retire(&self.terminal);
         if let Some(owner) = std::sync::LazyLock::get(&self.background_tasks) {
             owner.abort();
         }
@@ -1290,6 +1298,7 @@ impl OutboundRuntimeRegistry {
     /// own handles. Runtimes transferred to a successor are left untouched.
     pub async fn retire_reusable_state(&self) {
         self.begin_retirement();
+        self.routes.prefixes.close(false).await;
         let moved_out: HashSet<uuid::Uuid> = self.moved_out.lock().clone();
         for (id, runtime) in &self.nodes {
             if moved_out.contains(id) {
@@ -1302,13 +1311,21 @@ impl OutboundRuntimeRegistry {
         }
     }
 
+    /// Close and join every WireGuard tunnel of this generation's control plane, which every
+    /// generation chained from it and every DNS fork also shares. Terminal teardown only, after
+    /// every runtime of the plane has been shut down; tunnels of another plane and the
+    /// process-wide standalone registry are untouched. Returns how many live tunnels it closed.
+    pub async fn shutdown_wireguard_tunnels(&self) -> usize {
+        self.wireguard.shutdown().await
+    }
+
     /// Force-close every owned runtime. Used only after process-level flow
     /// drain; unlike retirement this deliberately terminates all sessions.
     /// Idempotent, including after [`Self::begin_retirement`].
     pub async fn shutdown(&self) {
         self.begin_retirement();
+        self.routes.prefixes.close(true).await;
         let moved_out: HashSet<uuid::Uuid> = self.moved_out.lock().clone();
-        #[cfg(feature = "owned-tasks")]
         {
             for (id, runtime) in &self.nodes {
                 if !moved_out.contains(id)
@@ -1328,6 +1345,40 @@ impl OutboundRuntimeRegistry {
             runtime.close().await;
         }
     }
+}
+
+#[cfg(all(test, feature = "socket-protect"))]
+#[tokio::test]
+async fn quic_client_count_is_unknown_during_unlocked_setup() {
+    let runtime = QuicRuntime::new(false, Arc::default());
+    let (finish, waiting) = tokio::sync::oneshot::channel();
+    let build = runtime.client(|| async {
+        waiting.await?;
+        Ok(Arc::new(tests::FakeQuicClient::default()))
+    });
+    tokio::pin!(build);
+    assert!(futures_util::poll!(build.as_mut()).is_pending());
+    assert!(runtime.state.try_lock().is_ok());
+    assert_eq!(runtime.client_count(), None);
+    finish.send(()).unwrap();
+    build.await.unwrap();
+    assert_eq!(runtime.client_count(), Some(1));
+}
+
+#[test]
+fn runtime_rebuilds_for_changed_tls_verification_with_the_same_id() {
+    let mut node = Node::from_share_link("trojan://p@edge.test:443#stable").unwrap();
+    let first = OutboundRuntimeRegistry::build(std::slice::from_ref(&node)).unwrap();
+    node.tls_mut().unwrap().skip_cert_verify = true;
+    assert_eq!(node.derive_id(), node.id);
+    let (next, reused) =
+        OutboundRuntimeRegistry::build_reusing(std::slice::from_ref(&node), 64, Some(&first))
+            .unwrap();
+    assert!(reused.is_empty());
+    assert!(!Arc::ptr_eq(
+        &first.get(&node.id).unwrap(),
+        &next.get(&node.id).unwrap()
+    ));
 }
 
 #[cfg(test)]

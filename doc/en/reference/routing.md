@@ -2,6 +2,14 @@
 
 `routing { ... }` defines ordered traffic matchers and their outbound targets.
 
+## XDP Endpoint gateway
+
+D1 follows the authored rule order. Its static pass requires a terminal Direct action: ordinary Direct needs Rule mode, a non-53 destination and direct finality; a statically decidable `direct(must)` can cover port 53. An earlier block/proxy cannot be skipped. At a reachable domain or geosite predicate, the static pass stops. Only [DNS projection](./global.md#xdp-endpoint-dns-projection) from a trusted input can qualify a pure TCP SYN or a complete UDP datagram for native routing, never traffic to port 53. Source MAC, IP, ports, protocol and DSCP are available; LAN pname is Missing, so a positive pname does not match and its negation does. Without Host, pname rules are reported through `pname_routing` degradation and local-origin flows remain kernel traffic. Mode is read at runtime.
+
+After a DNS fact lookup, Rule-mode ordinary unmarked `direct` can use the kernel route in all four dial modes: `ip`, `domain`, `domain+`, and `domain++`. This does not change static decisions or allow a DNS-derived pass to port 53.
+
+For a local DNS listener, place an appropriate static rule before domain rules, for example `dip(10.10.10.1) && dport(53) -> direct(must)`; honk does not synthesize this rule.
+
 ## Full example
 
 ```dae
@@ -87,6 +95,8 @@ routing {
 `pname(...)` matches the process name by substring patterns normalized to 15 bytes, against the executable basename from `argv[0]`.
 
 Without runtime BTF offsets or verifier-safe kernel argv access, the cgroup hook uses the calling thread's `comm` synchronously. Matches processes on the honk host only, not applications on LAN clients.
+
+For TUN, `pname` and its negation require `host_facts: true` with `queues: 1`. Process facts come from authenticated application-socket Host records when present. Plain input and records with missing facts match only the negated predicate. Plain input may include both Host and Transit traffic. See [Linux TUN Endpoint](./global.md#linux-tun-endpoint).
 
 ```dae
 routing {
@@ -174,11 +184,31 @@ honk skips sniffing in these cases:
 
 ## Policy-routing marks
 
-`direct(mark: 512)` and `direct(mark: 0x200)` select the same direct mark. An unprefixed number is decimal, even with leading zeroes, and `0x`/`0X` selects hexadecimal. The range is `0..=0x3fffffff`; bits `0xc0000000` belong to the datapath, not user policy. Binary and octal prefixes, underscores, signs, overflow, unknown options and duplicate `mark`/`must` options reject the configuration. Unlike the global mark scalar, a malformed direct mark never silently becomes zero. Marks apply to `direct` only, not to proxy or group targets.
+`direct(mark: 512)` and `direct(mark: 0x200)` select the same direct mark.
+Unprefixed numbers are decimal (including leading zeroes); `0x`/`0X` selects
+hexadecimal. Parsing preserves the full `u32` range and distinguishes an omitted
+mark (`Keep`) from an explicit `mark: 0` (`Set(0)`). Backend admission still rejects
+unsupported effects: TC reserves `0xc0000000`, while packet Endpoint paths
+retain their nonzero-mark restrictions. Binary/octal prefixes, underscores, signs,
+overflow, unknown options and duplicate `mark`/`must` options reject the configuration.
+Unlike the global mark scalar, a malformed direct mark never silently becomes zero.
+Marks are supported on `direct`, not proxy/group targets.
 
-`direct(mark: 0x200, must)` and `direct(must, mark: 0x200)` are equivalent, and whitespace inside the option list is allowed. `fallback:` and `default:` accept the same forms. The last merged fallback replaces the whole action, so a plain `direct` clears mark and `must`. It applies after every ordinary rule, even later ones.
+`direct(mark: 0x200, must)` and `direct(must, mark: 0x200)` are equivalent;
+whitespace inside the direct option list is allowed; `fallback:`/`default:`
+accept the same forms. The last merged fallback replaces the whole action (a plain
+`direct` clears mark and `must`) and applies after every ordinary rule, even later ones.
 
-For IPv4/IPv6 TCP and UDP, a nonzero direct mark replaces the global socket-mark payload. It is not OR-ed with `so_mark_from_dae` or `0x100`. On native direct, NFQUEUE-approved direct and userspace direct sockets, honk retains `CLASSIFIED_MARK` (`0x40000000`) alongside this low-30-bit policy payload. For example, a configured `0x200` can appear as `0x40000200`, so Linux policy rules must mask off the reserved bits. `mark: 0` means unspecified: userspace-originated direct sockets use the global mark, while native direct adds no user mark. Proxy carriers, bootstrap and DNS-controller upstreams use the global mark, not a mark from the intercepted traffic rule.
+On the legacy TC/NFQUEUE and userspace direct-socket paths, a nonzero direct mark
+replaces the global socket-mark payload; it is **not OR-ed with `so_mark_from_dae`
+or `0x100`**. These paths retain `CLASSIFIED_MARK` (`0x40000000`) alongside the
+low-30-bit policy payload. For example, a configured `0x200` can appear as
+`0x40000200`; Linux policy rules must mask off the reserved bits. At this legacy
+execution boundary, explicit zero has the same effect as an omitted mark:
+userspace-originated direct sockets use the global mark, while TC direct adds no
+user mark. The canonical configuration and routing result retain the distinction.
+Proxy carriers, bootstrap and DNS-controller upstreams use the global mark,
+not a mark from the intercepted traffic rule.
 
 For example, select two externally configured WAN routing tables:
 
@@ -257,6 +287,8 @@ For an outage-tolerant gateway:
 - Add an explicit private-network `direct(must)` rule where appropriate; decide whether it should also bypass private DNS, as described above.
 - Point `fallback:` at a [`fallback`-policy group](./groups.md) containing at least two nodes, not at one node.
 - Keep at least one DNS upstream on a direct path.
+
+For [`datapath.xdp` and `datapath.tun`](./global.md#capture-backend-selection), a `direct` flow sent to Endpoint is relayed over a new socket. This is distinct from an XDP packet admitted for native forwarding.
 
 ## Related docs
 

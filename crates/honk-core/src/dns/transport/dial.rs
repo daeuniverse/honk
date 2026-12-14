@@ -42,7 +42,7 @@ pub struct ProxyDial {
 
 // TLS borrows the carrier error and HTTP/2 fans it out. Keep its provenance and
 // episode before either library has to project it.
-pub(super) struct CarrierIo<S> {
+pub struct CarrierIo<S> {
     inner: S,
     failure: Option<Arc<OnceLock<SharedError>>>,
 }
@@ -159,7 +159,7 @@ where
                 Ok(Err(error)) => error,
                 Err(_) => anyhow::anyhow!("timed out after {budget:?}"),
             };
-        if honk_outbound::proxy::is_packet_rejection(&error) {
+        if honk_outbound::fault::is_local_refusal(error.as_ref()) {
             return Err(error.context(format!("{label} dial to {address}")));
         }
         tracing::debug!(
@@ -264,7 +264,7 @@ impl DialContext {
             )
             .await?;
             return Ok(Box::new(honk_outbound::proxy::RuntimeOwnedIo::new(
-                stream.stream,
+                stream.into_boxed_io(),
                 permit,
             )));
         }
@@ -423,31 +423,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn packet_rejection_does_not_try_another_address() {
-        let first = "192.0.2.1:53".parse().unwrap();
-        let second = "192.0.2.2:53".parse().unwrap();
-        let attempts = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&attempts);
+    async fn local_refusal_does_not_try_another_address() {
+        use honk_outbound::fault::{LocalRefusal, local_refusal};
+        for refusal in [
+            honk_outbound::proxy::PacketRejection::Policy.into(),
+            LocalRefusal::Capability,
+        ] {
+            let first = "192.0.2.1:53".parse().unwrap();
+            let second = "192.0.2.2:53".parse().unwrap();
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&attempts);
 
-        let error = dial_candidates(
-            vec![first, second],
-            tokio::time::Instant::now() + Duration::from_secs(1),
-            "test",
-            None,
-            move |address, _, _| {
-                recorded.lock().push(address);
-                async move {
-                    Err::<std::net::SocketAddr, _>(
-                        honk_outbound::proxy::PacketRejection::Policy.into(),
-                    )
-                }
-            },
-        )
-        .await
-        .unwrap_err();
+            let error = dial_candidates(
+                vec![first, second],
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                "test",
+                None,
+                move |address, _, _| {
+                    recorded.lock().push(address);
+                    async move { Err::<std::net::SocketAddr, _>(refusal.into()) }
+                },
+            )
+            .await
+            .unwrap_err();
 
-        assert!(honk_outbound::proxy::is_packet_rejection(&error));
-        assert_eq!(*attempts.lock(), vec![first]);
+            assert_eq!(local_refusal(error.as_ref()), Some(refusal));
+            assert_eq!(*attempts.lock(), vec![first]);
+        }
     }
 
     #[tokio::test(start_paused = true)]

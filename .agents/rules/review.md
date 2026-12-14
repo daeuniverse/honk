@@ -13,6 +13,7 @@ Read with: `AGENTS.md` (Change workflow: risk classes; Intentional designs; Writ
 - **Reachability first.** Name the path from an entry point (packet, API request, config load, reload, timer) to the line. A defect with no such path is a hypothesis.
 - **Behaviour findings** carry a reproduction: a test that fails at the head SHA, or a command and its output.
 - **Structure findings** carry `path:line` plus the search output that shows the duplicate, the missing caller or the second implementation.
+- The mechanical review bot reports added integration entry paths and removed or renamed isolated entry paths. These are file-list observations, not findings about coverage or whether a separate executable is justified.
 - **Severity carries its trigger path:** the input or event that reaches the defect and what the user then sees. A finding without a trigger path is downgraded.
 - **Hypotheses:** a suspicion you could not reproduce goes to the Hypotheses list with the command or test that would settle it.
 - **Pre-existing defects** that this change makes reachable get their own list, naming the base-SHA line and the new path to it.

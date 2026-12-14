@@ -7,8 +7,25 @@ use std::time::Duration;
 use honk_ebpf_common::DomainRouting;
 use honk_outbound::alive::IpVersion;
 
-use crate::ebpf::EbpfBackend;
+use crate::ebpf::DomainProjectionSink;
 use crate::routing::Router;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectionSource {
+    #[default]
+    Fresh,
+    CacheEntry(u64),
+    SharedFlight,
+}
+
+impl ProjectionSource {
+    pub(crate) const fn cache_revision(self) -> Option<u64> {
+        match self {
+            Self::CacheEntry(revision) => Some(revision),
+            Self::Fresh | Self::SharedFlight => None,
+        }
+    }
+}
 
 mod lifecycle {
     use std::sync::Arc;
@@ -75,9 +92,17 @@ mod lifecycle {
         }
     }
 }
+#[cfg(target_os = "linux")]
+mod gateway;
+#[cfg(target_os = "linux")]
+use crate::xdp::gateway::dns::GatewayDnsBank;
+#[cfg(target_os = "linux")]
+pub(crate) use gateway::GatewayDnsFill;
 mod reconcile;
 mod state;
 mod worker;
+#[cfg(test)]
+pub(crate) use worker::flush_for_test;
 
 #[cfg(test)]
 use lifecycle::ProjectionTerminationProbe;
@@ -86,12 +111,12 @@ use state::DesiredState;
 
 const DEFAULT_DOMAIN_CAPACITY: usize = 10_000;
 /// Cache-hit refreshes of an unchanged owner within this window skip the
-/// projection fence and state lock. Bounds stale LRU recency and how late a
-/// skipped TTL shortening is applied.
+/// projection fence and state lock, bounding stale recency and TTL shortening.
 const CACHE_HIT_COALESCE: Duration = Duration::from_secs(1);
 
-/// Owner state last applied under the projection fence and state lock.
+/// Owner state last applied under its committed generation and state lock.
 struct CacheHitHint {
+    cache_revision: Option<u64>,
     structure: u64,
     generation: u64,
     ips: Box<[IpAddr]>,
@@ -130,6 +155,7 @@ pub(crate) enum ProjectionObservation<'a> {
         family: IpVersion,
         ips: &'a [IpAddr],
         expires_at: tokio::time::Instant,
+        source: ProjectionSource,
     },
     Clear {
         domain: &'a str,
@@ -141,26 +167,14 @@ pub(crate) enum ProjectionObservation<'a> {
     Retain,
 }
 
+#[cfg(test)]
 #[derive(Debug, Default)]
-pub(crate) struct ProjectionCounters {
+struct ProjectionCounters {
     write_failures: AtomicU64,
     map_full: AtomicU64,
     wake_coalesced: AtomicU64,
     evictions: AtomicU64,
     generation_rebuilds: AtomicU64,
-}
-
-impl ProjectionCounters {
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> ProjectionCounterSnapshot {
-        ProjectionCounterSnapshot {
-            write_failures: self.write_failures.load(Ordering::Relaxed),
-            map_full: self.map_full.load(Ordering::Relaxed),
-            wake_coalesced: self.wake_coalesced.load(Ordering::Relaxed),
-            evictions: self.evictions.load(Ordering::Relaxed),
-            generation_rebuilds: self.generation_rebuilds.load(Ordering::Relaxed),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -178,7 +192,8 @@ pub(crate) struct RoutingProjection {
     publication_fence: parking_lot::RwLock<()>,
     wake: parking_lot::Mutex<Option<tokio::sync::mpsc::Sender<()>>>,
     wake_pending: AtomicBool,
-    counters: Arc<ProjectionCounters>,
+    #[cfg(test)]
+    counters: ProjectionCounters,
     worker: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     lifecycle: Arc<ProjectionLifecycle>,
     /// Per-family cache-hit hints, dropped wholesale whenever the owner
@@ -191,6 +206,33 @@ pub(crate) struct RoutingProjection {
     /// Woken after every exclusive fence release so contended submissions
     /// wait asynchronously instead of blocking a thread.
     publication_released: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+pub(crate) struct PacketDomainBitmap {
+    pub(crate) bitmap: Option<DomainRouting>,
+    #[cfg(target_os = "linux")]
+    fill: Option<(Arc<GatewayDnsBank>, GatewayDnsFill)>,
+}
+
+#[cfg(target_os = "linux")]
+impl PacketDomainBitmap {
+    pub(crate) fn has_fill(&self) -> bool {
+        self.fill.is_some()
+    }
+}
+
+fn check_packet_authority(
+    state: &DesiredState,
+    router: &Router,
+    generation: u64,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        state.snapshot.generation() == generation
+            && state.snapshot.matcher.policy_fingerprint() == router.policy_fingerprint(),
+        "packet DNS projection generation does not match routing authority"
+    );
+    Ok(())
 }
 
 pub(crate) struct PreparedProjectionPublication<'a> {
@@ -220,6 +262,9 @@ impl PreparedProjectionPublication<'_> {
         published: Option<BTreeMap<IpAddr, DomainRouting>>,
     ) {
         let mut state = self.projection.state.lock();
+        if snapshot.generation() < state.snapshot.generation() {
+            return;
+        }
         if let Some(published) = published {
             // A reload pre-fills the map outside the incremental worker. Record
             // that exact set, including owners that expired while it loaded.
@@ -227,28 +272,33 @@ impl PreparedProjectionPublication<'_> {
             state.dirty_ips.clear();
             state.retries.clear();
         }
+        #[cfg(target_os = "linux")]
+        let previous = state.close_gateway_dns();
         state.update_snapshot(&snapshot);
         drop(state);
+        #[cfg(target_os = "linux")]
+        drop(previous);
         self.projection.notify_worker();
     }
 }
 
 impl RoutingProjection {
-    pub(crate) fn spawn(
-        ebpf: Arc<tokio::sync::RwLock<Box<dyn EbpfBackend>>>,
+    pub(crate) fn spawn<S: DomainProjectionSink + ?Sized + 'static>(
+        ebpf: Arc<tokio::sync::RwLock<Box<S>>>,
         snapshot: Arc<RoutingProjectionSnapshot>,
+        projects_tc_domain_map: bool,
     ) -> Arc<Self> {
         let (wake, receiver) = tokio::sync::mpsc::channel(1);
-        let counters = Arc::new(ProjectionCounters::default());
         let lifecycle = ProjectionLifecycle::running();
-        let state = DesiredState::new(snapshot, DEFAULT_DOMAIN_CAPACITY);
+        let state = DesiredState::new(snapshot, DEFAULT_DOMAIN_CAPACITY, projects_tc_domain_map);
         let structure = Arc::clone(&state.structure);
         let projection = Arc::new(Self {
             state: parking_lot::Mutex::new(state),
             publication_fence: parking_lot::RwLock::new(()),
             wake: parking_lot::Mutex::new(Some(wake)),
             wake_pending: AtomicBool::new(false),
-            counters: Arc::clone(&counters),
+            #[cfg(test)]
+            counters: ProjectionCounters::default(),
             worker: parking_lot::Mutex::new(None),
             lifecycle: Arc::clone(&lifecycle),
             hints: Default::default(),
@@ -260,7 +310,7 @@ impl RoutingProjection {
         let projection_worker = Arc::downgrade(&projection);
         let handle = tokio::spawn(async move {
             let _guard = guard;
-            worker::run(projection_worker, receiver, ebpf, counters).await;
+            worker::run(projection_worker, receiver, ebpf).await;
         });
         projection.worker.lock().replace(handle);
         projection
@@ -274,10 +324,7 @@ impl RoutingProjection {
 
     #[cfg(test)]
     pub(crate) fn update_snapshot(&self, snapshot: Arc<RoutingProjectionSnapshot>) {
-        assert!(self.try_mutate(snapshot.generation(), |state| {
-            state.update_snapshot(&snapshot);
-            0
-        }));
+        self.prepare_snapshot_publication().commit(snapshot, None);
     }
 
     #[cfg(test)]
@@ -287,7 +334,7 @@ impl RoutingProjection {
         observation: ProjectionObservation<'_>,
     ) {
         assert!(
-            self.try_submit(&snapshot, observation),
+            self.try_submit(&|| false, &snapshot, observation),
             "test submission met a held publication fence"
         );
     }
@@ -300,98 +347,157 @@ impl RoutingProjection {
         self.state.lock().project(snapshot).into_iter().collect()
     }
 
-    /// Applies `observation`, or returns `false` while a publication holds
-    /// the fence; see [`Self::submit_after_publication`].
-    pub(crate) fn try_submit(
+    #[cfg(target_os = "linux")]
+    pub(crate) fn structure(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.structure)
+    }
+
+    pub(crate) fn packet_domain_bitmap(
         &self,
-        snapshot: &Arc<RoutingProjectionSnapshot>,
-        observation: ProjectionObservation<'_>,
-    ) -> bool {
-        self.try_mutate(snapshot.generation(), |state| {
-            if !state.update_snapshot(snapshot) {
-                crate::stats::record_dns_event(
-                    crate::stats::DnsStatEvent::ProjectionStaleGeneration,
-                );
-                tracing::debug!(
-                    reason = "older_snapshot",
-                    "DNS routing projection update ignored"
-                );
-                return 0;
-            }
-            // A same-set positive changes expiry without a structure bump;
-            // drop the hint so it cannot coalesce against the old expiry.
-            if let ProjectionObservation::Positive { domain, family, .. } = observation {
-                self.hints[family as usize].remove(domain);
-            }
-            state.observe(observation, tokio::time::Instant::now())
+        ip: IpAddr,
+        router: &Router,
+        generation: u64,
+    ) -> anyhow::Result<PacketDomainBitmap> {
+        let mut state = self.state.lock();
+        check_packet_authority(&state, router, generation)?;
+        let ip = ip.to_canonical();
+        let bitmap = state.bitmap(ip);
+        Ok(PacketDomainBitmap {
+            bitmap,
+            #[cfg(target_os = "linux")]
+            fill: state.gateway_packet_fill(ip, bitmap),
         })
     }
 
-    /// Submits a DNS-cache observation. A refresh identical to one applied within
-    /// `CACHE_HIT_COALESCE`, shortening expiry by at most that window, is coalesced
-    /// without taking the projection fence or state lock.
-    /// Returns `false` while a publication holds the fence.
-    pub(crate) fn try_submit_cache_hit(
+    #[cfg(test)]
+    pub(crate) fn packet_bitmap(
         &self,
+        ip: IpAddr,
+        router: &Router,
+        generation: u64,
+    ) -> anyhow::Result<Option<DomainRouting>> {
+        let mut state = self.state.lock();
+        check_packet_authority(&state, router, generation)?;
+        Ok(state.bitmap(ip))
+    }
+
+    pub(crate) fn try_submit(
+        &self,
+        retired: &(dyn Fn() -> bool + Sync),
         snapshot: &Arc<RoutingProjectionSnapshot>,
-        domain: &str,
-        family: IpVersion,
-        ips: &[IpAddr],
-        expires_at: tokio::time::Instant,
+        observation: ProjectionObservation<'_>,
     ) -> bool {
-        let now = tokio::time::Instant::now();
-        let hints = &self.hints[family as usize];
-        let structure = self.structure.load(Ordering::Acquire);
-        let coalesced = hints.get(domain).is_some_and(|hint| {
-            hint.structure == structure
-                && hint.generation == snapshot.generation()
-                && now < expires_at
-                && now < hint.expires_at
-                && now.saturating_duration_since(hint.applied_at) < CACHE_HIT_COALESCE
-                && expires_at <= hint.expires_at
-                && expires_at + CACHE_HIT_COALESCE >= hint.expires_at
-                && state::same_address_set(hint.ips.iter(), ips)
-        });
-        if coalesced {
-            return true;
-        }
-        self.try_mutate(snapshot.generation(), |state| {
-            if !state.update_snapshot(snapshot) {
-                crate::stats::record_dns_event(
-                    crate::stats::DnsStatEvent::ProjectionStaleGeneration,
-                );
+        self.submit_observation(retired, snapshot, observation, false)
+    }
+
+    fn submit_observation(
+        &self,
+        retired: &(dyn Fn() -> bool + Sync),
+        snapshot: &Arc<RoutingProjectionSnapshot>,
+        observation: ProjectionObservation<'_>,
+        cache_hit: bool,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        let mut export = gateway::GatewayFillPlan::NoBank;
+        let mut hint = None;
+        let submitted = self.try_mutate(retired, snapshot.generation(), |state| {
+            if snapshot.generation() != state.snapshot.generation() {
+                crate::stats::record_dns_event(crate::stats::DnsStatEvent::ProjectionStaleGeneration);
                 return 0;
             }
-            let applied_at = tokio::time::Instant::now();
-            let evicted = state.observe(
-                ProjectionObservation::Positive {
-                    domain,
-                    family,
-                    ips,
-                    expires_at,
-                },
-                applied_at,
-            );
-            let structure = state.structure.load(Ordering::Acquire);
-            if self.hints_epoch.swap(structure, Ordering::Relaxed) != structure {
-                for family_hints in &self.hints {
-                    family_hints.clear();
+            let now = tokio::time::Instant::now();
+            if matches!(observation, ProjectionObservation::Positive { source: ProjectionSource::SharedFlight, expires_at, .. } if expires_at <= now) {
+                return state.observe(ProjectionObservation::Retain, now);
+            }
+            if let ProjectionObservation::Positive { domain, family, .. } = observation { self.hints[family as usize].remove(domain); }
+            let evictions = if cache_hit { state.observe_cache_hit(observation, now) } else { state.observe(observation, now) };
+            if let ProjectionObservation::Positive { domain, family, source, .. } = observation {
+                #[cfg(target_os = "linux")]
+                { export = state.gateway_answer_fills(domain, family, now); }
+                if cache_hit && let Some(revision) = source.cache_revision() && let Some((_, owner)) = state.cache_hit_owner(family as usize, domain) && owner.cache_revision == Some(revision) {
+                    hint = Some((state.structure.load(Ordering::Acquire), family as usize, domain, revision, owner.expires_at, now));
                 }
             }
-            if let Some((key, ips, expires_at)) = state.cache_hit_hint(family as usize, domain) {
-                hints.insert(
-                    key,
+            evictions
+        });
+        #[cfg(target_os = "linux")]
+        let complete = match export {
+            gateway::GatewayFillPlan::NoBank => true,
+            gateway::GatewayFillPlan::Unavailable => false,
+            gateway::GatewayFillPlan::Ready {
+                bank,
+                mut rows,
+                truncated,
+            } => {
+                !retired() && self.write_gateway_dns_batch(&bank, &mut rows, retired) && !truncated
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let complete = true;
+        if complete && let Some((pre, family, domain, revision, expiry, applied_at)) = hint {
+            let state = self.state.lock();
+            if !retired()
+                && self.structure.load(Ordering::Acquire) == pre
+                && let Some((name, owner)) = state.cache_hit_owner(family, domain)
+                && owner.cache_revision == Some(revision)
+                && owner.expires_at == expiry
+            {
+                if self.hints_epoch.swap(pre, Ordering::Relaxed) != pre {
+                    for hints in &self.hints {
+                        hints.clear();
+                    }
+                }
+                self.hints[family].insert(
+                    Arc::clone(name),
                     CacheHitHint {
-                        structure,
-                        generation: state.snapshot.generation(),
-                        ips,
-                        expires_at,
+                        structure: pre,
+                        cache_revision: Some(revision),
+                        generation: snapshot.generation(),
+                        ips: owner.ips.iter().copied().collect(),
+                        expires_at: expiry,
                         applied_at,
                     },
                 );
             }
-            evicted
-        })
+        }
+        submitted
+    }
+
+    pub(crate) fn try_submit_cache_hit(
+        &self,
+        retired: &(dyn Fn() -> bool + Sync),
+        snapshot: &Arc<RoutingProjectionSnapshot>,
+        observation: ProjectionObservation<'_>,
+    ) -> bool {
+        if retired() {
+            return true;
+        }
+        if let ProjectionObservation::Positive {
+            domain,
+            family,
+            ips,
+            expires_at,
+            source,
+            ..
+        } = observation
+        {
+            let now = tokio::time::Instant::now();
+            if self.hints[family as usize].get(domain).is_some_and(|hint| {
+                hint.structure == self.structure.load(Ordering::Acquire)
+                    && hint.generation == snapshot.generation()
+                    && hint.cache_revision.is_some()
+                    && hint.cache_revision == source.cache_revision()
+                    && now < expires_at
+                    && now < hint.expires_at
+                    && now.saturating_duration_since(hint.applied_at) < CACHE_HIT_COALESCE
+                    && expires_at <= hint.expires_at
+                    && expires_at + CACHE_HIT_COALESCE >= hint.expires_at
+                    && state::same_address_set(hint.ips.iter(), ips)
+            }) {
+                return true;
+            }
+        }
+        self.submit_observation(retired, snapshot, observation, true)
     }
 
     /// Retries a `try_submit*` closure that met a held publication fence,
@@ -411,10 +517,18 @@ impl RoutingProjection {
 
     #[cfg(test)]
     pub(crate) fn counters(&self) -> ProjectionCounterSnapshot {
-        self.counters.snapshot()
+        ProjectionCounterSnapshot {
+            write_failures: self.counters.write_failures.load(Ordering::Relaxed),
+            map_full: self.counters.map_full.load(Ordering::Relaxed),
+            wake_coalesced: self.counters.wake_coalesced.load(Ordering::Relaxed),
+            evictions: self.counters.evictions.load(Ordering::Relaxed),
+            generation_rebuilds: self.counters.generation_rebuilds.load(Ordering::Relaxed),
+        }
     }
 
     pub(crate) async fn shutdown(&self, timeout: Duration) {
+        #[cfg(target_os = "linux")]
+        self.close_gateway_dns();
         self.wake.lock().take();
         let handle = self.worker.lock().take();
         if let Some(mut handle) = handle {
@@ -430,44 +544,36 @@ impl RoutingProjection {
         }
     }
 
-    /// Applies `operation` under the shared publication fence, which worker
-    /// map writes also share, or returns `false` while a publication holds or
-    /// awaits it. Only a newer snapshot needs the fence exclusively.
     fn try_mutate(
         &self,
+        retired: &(dyn Fn() -> bool + Sync),
         generation: u64,
         operation: impl FnOnce(&mut DesiredState) -> u64,
     ) -> bool {
-        let Some(shared) = self.publication_fence.try_read() else {
+        let Some(fence) = self.publication_fence.try_read() else {
             return false;
         };
         let mut state = self.state.lock();
-        let counter_delta = if generation > state.snapshot.generation() {
-            drop(state);
-            drop(shared);
-            // Rebuilding under a newer snapshot must not interleave with a
-            // worker batch. Reload commits snapshots under its own fence, so
-            // a submission only gets here outside one, briefly.
-            let exclusive = self.publication_fence.write();
-            let delta = operation(&mut self.state.lock());
-            drop(exclusive);
-            self.publication_released.notify_waiters();
-            delta
-        } else {
-            let delta = operation(&mut state);
-            drop(state);
-            drop(shared);
-            delta
-        };
+        if retired() {
+            return true;
+        }
+        if generation > state.snapshot.generation() {
+            return false;
+        }
+        let _evicted = operation(&mut state);
+        drop(state);
+        drop(fence);
+        #[cfg(test)]
         self.counters
             .evictions
-            .fetch_add(counter_delta, Ordering::Relaxed);
+            .fetch_add(_evicted, Ordering::Relaxed);
         self.notify_worker();
         true
     }
 
     fn notify_worker(&self) {
         if self.wake_pending.swap(true, Ordering::AcqRel) {
+            #[cfg(test)]
             self.counters.wake_coalesced.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -478,6 +584,7 @@ impl RoutingProjection {
         match wake.try_send(()) {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                #[cfg(test)]
                 self.counters.wake_coalesced.fetch_add(1, Ordering::Relaxed);
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
@@ -515,7 +622,7 @@ impl ProjectionReplacementBenchmark {
         ip: IpAddr,
     ) -> Self {
         let mut replacement = Self {
-            state: DesiredState::new(snapshot, DEFAULT_DOMAIN_CAPACITY),
+            state: DesiredState::new(snapshot, DEFAULT_DOMAIN_CAPACITY, true),
             domains,
             next: 0,
             ip,
@@ -537,6 +644,7 @@ impl ProjectionReplacementBenchmark {
                 family: state::family_of(self.ip),
                 ips: std::slice::from_ref(&self.ip),
                 expires_at: self.now + Duration::from_secs(300),
+                source: ProjectionSource::Fresh,
             },
             self.now,
         );
@@ -546,6 +654,8 @@ impl ProjectionReplacementBenchmark {
 
 impl Drop for RoutingProjection {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.state.get_mut().close_gateway_dns();
         self.wake.get_mut().take();
         if let Some(handle) = self.worker.get_mut().take() {
             handle.abort();

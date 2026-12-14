@@ -10,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
 use super::*;
+use crate::control::relay_kernel_fixture;
 use crate::relay::splice::test_hook::{self, StateGuard, TEST_LOCK};
 use crate::relay::{copy_phase, relay_proxy};
 
@@ -226,8 +227,7 @@ impl Tally {
         let progress = RelayProgress {
             upload: Arc::new(AtomicU64::new(sniffed_upload)),
             download: Arc::default(),
-            outbound_upload: None,
-            outbound_download: None,
+            outbound: None,
             first_response: Some(Arc::new({
                 let responses = responses.clone();
                 move || {
@@ -276,7 +276,7 @@ async fn spawn_relay(
     let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let front_addr = front.local_addr().unwrap();
     let relay = tokio::spawn(async move {
-        let (mut client, client_addr) = front.accept().await.unwrap();
+        let (client, client_addr) = front.accept().await.unwrap();
         let target = "127.0.0.1:443".parse().unwrap();
         let handler = VLessHandler::new();
         let node = vision_node(port);
@@ -290,7 +290,7 @@ async fn spawn_relay(
             None => handler.dial(&node, target, None, timeout).await,
         }
         .unwrap();
-        relay_proxy(&mut client, proxy, client_addr, target, progress).await
+        relay_kernel_fixture(client, proxy, client_addr, target, progress).await
     });
     (front_addr, relay)
 }
@@ -603,6 +603,7 @@ async fn vision_idle_cut_reports_only_accepted_uplink_plus_sniffed_bytes() {
     .expect("Vision cutoff fixture stalled");
 }
 
+#[cfg(target_os = "linux")]
 fn send_window(socket: &socket2::Socket) -> u32 {
     use std::os::fd::AsRawFd as _;
 
@@ -626,12 +627,14 @@ fn send_window(socket: &socket2::Socket) -> u32 {
     info.tcpi_snd_wnd
 }
 
+#[cfg(target_os = "linux")]
 async fn wait_for_send_window(socket: &socket2::Socket, closed: bool) {
     while (send_window(socket) == 0) != closed {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn vision_error_returns_while_framed_proxy_shutdown_is_pending() {
     let _lock = TEST_LOCK.lock().await;
@@ -661,11 +664,11 @@ async fn vision_error_returns_while_framed_proxy_shutdown_is_pending() {
         }
         tokio::select! {
             biased;
-            result = proxy.stream.write_all(&upload) => panic!("framed upload was not blocked: {result:?}"),
+            result = proxy.io_mut().write_all(&upload) => panic!("framed upload was not blocked: {result:?}"),
             () = wait_for_send_window(&socket, true) => {}
         }
-        assert!(futures::poll!(std::pin::pin!(proxy.stream.flush())).is_pending());
-        assert!(futures::poll!(std::pin::pin!(proxy.stream.shutdown())).is_pending());
+        assert!(futures::poll!(std::pin::pin!(proxy.io_mut().flush())).is_pending());
+        assert!(futures::poll!(std::pin::pin!(proxy.io_mut().shutdown())).is_pending());
 
         let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (app, client) = tokio::join!(
@@ -792,7 +795,7 @@ async fn park_waits_for_the_other_direction_to_flush() {
             sent: sent.clone(),
             gate: gate.clone(),
         };
-        let phase = copy_phase(&mut client, &mut carrier, Some(&park));
+        let phase = copy_phase(&mut client, &mut carrier, Some(&park), None);
         tokio::pin!(phase);
 
         let unflushed = async {

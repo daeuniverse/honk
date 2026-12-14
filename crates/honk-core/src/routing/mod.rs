@@ -2,28 +2,28 @@
 
 use honk_config::routing::{RoutingConfig, RoutingRule};
 use honk_ebpf_common::{DomainRouting, ROUTING_FACT_CAPACITY};
-use honk_outbound::proxy::DirectMark;
-use regex::Regex;
 use std::{net::IpAddr, sync::Arc};
 
 mod domain;
 mod fingerprint;
-mod geo;
+pub(crate) mod geo;
 mod ir;
-#[cfg(any(feature = "ebpf", test))]
+#[cfg(any(feature = "legacy-tc", test))]
 mod lan_protection;
-mod lpm;
 
-#[cfg(feature = "native-api")]
 pub(crate) mod native;
-pub(crate) use domain::GeositeMatcher;
-use domain::{DomainMatcher, DomainRegistry};
-#[cfg(feature = "native-api")]
-pub(crate) use geo::GeoAssetSnapshot;
-pub(crate) use geo::{GeoAssets, GeoRequirements, GeoSourceSet};
-pub(crate) use ir::SharedMatchers;
-pub use ir::{CompiledCondition, CompiledPredicate, IpMatcher, PortRange};
-pub(crate) use lpm::BinaryLpmTrie;
+use domain::DomainRegistry;
+pub(crate) use geo::{GeoRequirements, GeoSourceSet};
+pub use honk_matcher::ip::IpMatcher;
+pub(crate) use honk_matcher::ip::SharedMatchers;
+use honk_matcher::{
+    domain::DomainSet,
+    eval::{self, bounded_any},
+    geo::GeoAssets,
+};
+#[cfg(test)]
+pub(crate) use honk_matcher::{domain::GeositeMatcher, lpm::BinaryLpmTrie};
+pub use ir::{CompiledCondition, CompiledPredicate, PortRange};
 
 // Read-only dat scan API consumed by honk-tool (`geosite`/`geoip`
 // subcommands); separate from the routing hot path.
@@ -43,13 +43,13 @@ fn normalize_process_matcher(name: &str) -> String {
 pub struct RouteAction {
     pub outbound: String,
     pub must: bool,
-    pub mark: Option<DirectMark>,
+    pub mark: Option<u32>,
     pub direct_mark_index: Option<u8>,
 }
 
 impl RouteAction {
     pub fn is_terminal_direct_mark(&self) -> bool {
-        self.must && self.outbound == "direct" && self.mark.is_some()
+        self.must && self.outbound == "direct" && self.mark.is_some_and(|mark| mark != 0)
     }
 }
 
@@ -63,33 +63,8 @@ pub struct CompiledRoute {
     pub priority: u32,
     pub conditions: Vec<CompiledCondition>,
     pub action: RouteAction,
-    /// The configured conditions as dae text, bounded; rendered once here so
-    /// every API projection shows the same spelling without touching matchers.
-    pub expression: String,
-    /// Source-spelled conditions in compiled order; never expanded GeoIP networks.
-    #[cfg(feature = "native-api")]
-    pub condition_expressions: Vec<String>,
-}
-
-impl CompiledRoute {
-    /// Whether the rule references any domain-class matcher, positive or negated.
-    pub fn has_domain_conditions(&self) -> bool {
-        self.conditions
-            .iter()
-            .any(|condition| matches!(condition.predicate, CompiledPredicate::Domain(_)))
-    }
-}
-
-// The untimed production specialization has no clock reads or per-alternative budget branch.
-fn bounded_any<const BOUNDED: bool, T>(
-    values: &[T],
-    deadline: Option<std::time::Instant>,
-    mut matches: impl FnMut(&T) -> bool,
-) -> bool {
-    values
-        .iter()
-        .take_while(|_| !BOUNDED || deadline.is_some_and(|end| std::time::Instant::now() < end))
-        .any(&mut matches)
+    pub(crate) source_index: usize,
+    source: Box<[native::SourceCondition]>,
 }
 
 #[derive(Debug, Clone)]
@@ -101,7 +76,7 @@ pub struct ConnectionInfo {
     pub src_port: u16,
     pub protocol: &'static str,
     pub process_name: Option<String>,
-    pub mac: Option<String>,
+    pub mac: Option<[u8; 6]>,
     pub dscp: Option<u8>,
 }
 
@@ -114,7 +89,7 @@ pub(crate) struct PredicateInput<'a> {
     pub(crate) src_port: Option<u16>,
     pub(crate) protocol: &'a str,
     pub(crate) process_name: Option<&'a str>,
-    pub(crate) mac: Option<&'a str>,
+    pub(crate) mac: Option<[u8; 6]>,
     pub(crate) dscp: Option<u8>,
 }
 
@@ -136,40 +111,17 @@ fn conn_log_id(conn: &ConnectionInfo) -> String {
 #[derive(Debug, Clone)]
 struct CompiledRoutes {
     routes: Arc<[CompiledRoute]>,
-    geo_fingerprint: [u8; 32],
-    geo_requirements: GeoRequirements,
-    #[cfg(feature = "native-api")]
-    geo_assets: Arc<[GeoAssetSnapshot]>,
-}
-
-impl CompiledRoutes {
-    fn new(
-        routes: Vec<CompiledRoute>,
-        geo_fingerprint: [u8; 32],
-        #[cfg(feature = "native-api")] geo_assets: Vec<GeoAssetSnapshot>,
-        geo_requirements: GeoRequirements,
-    ) -> Self {
-        Self {
-            routes: routes.into(),
-            geo_fingerprint,
-            geo_requirements,
-            #[cfg(feature = "native-api")]
-            geo_assets: geo_assets.into(),
-        }
-    }
+    geo: geo::GeoSnapshot,
 }
 
 impl From<Vec<CompiledRoute>> for CompiledRoutes {
     fn from(routes: Vec<CompiledRoute>) -> Self {
         let requirements = GeoRequirements::default();
         let sources = GeoSourceSet::load(&requirements);
-        Self::new(
-            routes,
-            sources.fingerprint(),
-            #[cfg(feature = "native-api")]
-            Vec::new(),
-            requirements,
-        )
+        Self {
+            routes: routes.into(),
+            geo: sources.freeze(requirements, sources.fingerprint()),
+        }
     }
 }
 
@@ -191,7 +143,7 @@ impl AsRef<[CompiledRoute]> for CompiledRoutes {
 pub struct Router {
     routes: CompiledRoutes,
     fallback: RouteAction,
-    domain_matchers: Arc<[DomainMatcher]>,
+    domain_matchers: Arc<[DomainSet]>,
     direct_marks: Arc<[u32]>,
     policy_fingerprint: [u8; 32],
 }
@@ -234,7 +186,7 @@ impl Router {
         let fallback = RouteAction {
             outbound: routing.default_outbound.clone(),
             must: routing.default_must,
-            mark: DirectMark::new(routing.default_mark),
+            mark: routing.default_mark,
             direct_mark_index: None,
         };
         Self::build(&routing.rules, fallback, geo_sources, shared)
@@ -247,7 +199,7 @@ impl Router {
         shared: &mut SharedMatchers,
     ) -> anyhow::Result<Self> {
         let requirements = GeoRequirements::for_traffic(rules);
-        let assets = GeoAssets::from_sources(&requirements, geo_sources);
+        let assets = geo_sources.assets(&requirements);
         let geo_fingerprint = geo_sources.fingerprint_for(&requirements);
         let mut registry = DomainRegistry::default();
         let mut compiled = Vec::with_capacity(rules.len());
@@ -255,7 +207,14 @@ impl Router {
         for (source_index, rule) in rules.iter().enumerate() {
             let mut conditions = Vec::new();
             for not in [false, true] {
-                append_conditions(&mut conditions, not, rule, &assets, &mut registry, shared)?;
+                append_conditions(
+                    &mut conditions,
+                    not,
+                    &rule.condition,
+                    &assets,
+                    &mut registry,
+                    shared,
+                )?;
             }
 
             let outbound = rule.outbound.as_str().to_owned();
@@ -270,35 +229,22 @@ impl Router {
                 rule_type,
                 rule_payload,
                 priority: rule.priority,
+                source_index,
+                source: conditions
+                    .iter()
+                    .map(|c| native::SourceCondition::new(c, &rule.condition))
+                    .collect(),
                 conditions,
                 action: RouteAction {
                     outbound,
                     must: rule.must,
-                    mark: DirectMark::new(rule.mark),
+                    mark: rule.mark,
                     direct_mark_index: None,
                 },
-                expression: String::new(),
-                #[cfg(feature = "native-api")]
-                condition_expressions: Vec::new(),
             });
         }
-        #[cfg(feature = "native-api")]
-        for route in &mut compiled {
-            route.condition_expressions = route
-                .conditions
-                .iter()
-                .map(|condition| {
-                    native::bounded_expression(native::condition_display(
-                        condition,
-                        &rules[route.id as usize].condition,
-                    ))
-                })
-                .collect();
-            route.expression = native::join_expressions(route.condition_expressions.iter());
-        }
 
-        // `sort_by_key` is stable, so equal priorities retain source order.
-        compiled.sort_by_key(|route| route.priority);
+        compiled.sort_unstable_by_key(|route| (route.priority, route.source_index));
         for (id, route) in compiled.iter_mut().enumerate() {
             route.id = id as u32;
         }
@@ -307,7 +253,7 @@ impl Router {
             .map(|route| &route.action)
             .chain(std::iter::once(&fallback))
             .filter(|action| action.is_terminal_direct_mark())
-            .filter_map(|action| action.mark.map(DirectMark::get))
+            .filter_map(|action| action.mark)
             .collect();
         direct_marks.sort_unstable();
         direct_marks.dedup();
@@ -318,11 +264,8 @@ impl Router {
         );
         let index_for = |action: &mut RouteAction| {
             if action.is_terminal_direct_mark() {
-                action.direct_mark_index = Some(
-                    direct_marks
-                        .binary_search(&action.mark.unwrap().get())
-                        .unwrap() as u8,
-                );
+                action.direct_mark_index =
+                    Some(direct_marks.binary_search(&action.mark.unwrap()).unwrap() as u8);
             }
         };
         for route in &mut compiled {
@@ -333,13 +276,10 @@ impl Router {
         let policy_fingerprint =
             fingerprint::policy(&compiled, &registry.keys, &fallback, geo_fingerprint);
         Ok(Self {
-            routes: CompiledRoutes::new(
-                compiled,
-                geo_fingerprint,
-                #[cfg(feature = "native-api")]
-                geo_sources.snapshots(&requirements),
-                requirements,
-            ),
+            routes: CompiledRoutes {
+                routes: compiled.into(),
+                geo: geo_sources.freeze(requirements, geo_fingerprint),
+            },
             fallback,
             domain_matchers: registry.matchers.into(),
             direct_marks: direct_marks.into(),
@@ -357,11 +297,10 @@ impl Router {
     }
 
     pub fn has_direct_marks(&self) -> bool {
-        self.fallback.outbound == "direct" && self.fallback.mark.is_some()
-            || self
-                .routes
-                .iter()
-                .any(|route| route.action.outbound == "direct" && route.action.mark.is_some())
+        self.fallback.outbound == "direct" && self.fallback.mark.is_some_and(|mark| mark != 0)
+            || self.routes.iter().any(|route| {
+                route.action.outbound == "direct" && route.action.mark.is_some_and(|mark| mark != 0)
+            })
     }
 
     /// Whether any rule has a `pname()` condition, positive or negated.
@@ -374,17 +313,8 @@ impl Router {
         })
     }
 
-    pub(crate) fn geo_fingerprint(&self) -> [u8; 32] {
-        self.routes.geo_fingerprint
-    }
-
-    #[cfg(feature = "native-api")]
-    pub(crate) fn geo_assets(&self) -> &[GeoAssetSnapshot] {
-        &self.routes.geo_assets
-    }
-
-    pub(crate) fn geo_requirements(&self) -> &GeoRequirements {
-        &self.routes.geo_requirements
+    pub(crate) fn geo(&self) -> &geo::GeoSnapshot {
+        &self.routes.geo
     }
 
     pub fn policy_fingerprint(&self) -> [u8; 32] {
@@ -393,10 +323,7 @@ impl Router {
 
     #[cfg(test)]
     pub(crate) fn geosite_matchers(&self) -> Vec<&Arc<GeositeMatcher>> {
-        self.domain_matchers
-            .iter()
-            .flat_map(|matcher| &matcher.geosite)
-            .collect()
+        self.domain_matchers.iter().flat_map(geosites).collect()
     }
 
     pub fn domain_predicate_count(&self) -> usize {
@@ -448,49 +375,16 @@ impl Router {
         conn: &ConnectionInfo,
         domain_bitmap: Option<&DomainRouting>,
     ) -> Option<RouteMatch<'a>> {
-        self.route_full_with_observer(conn, domain_bitmap, |_, _, _| {})
+        self.route_with_sink(conn, domain_bitmap, &mut eval::NoopTraceSink)
     }
 
     #[inline]
-    fn route_full_with_observer<'a>(
+    fn route_with_sink<'a>(
         &'a self,
         conn: &ConnectionInfo,
         domain_bitmap: Option<&DomainRouting>,
-        mut observe: impl FnMut(usize, Option<usize>, bool),
+        sink: &mut (impl eval::TraceSink<CompiledCondition> + ?Sized),
     ) -> Option<RouteMatch<'a>> {
-        self.routes.iter().enumerate().find_map(|(index, route)| {
-            let matched = self.matches_route(route, conn, domain_bitmap, |condition, matched| {
-                observe(index, Some(condition), matched);
-            });
-            observe(index, None, matched);
-            if !matched {
-                return None;
-            }
-            tracing::debug!(
-                "Connection {} matched rule '{}' → '{}' (must={}, mark={})",
-                conn_log_id(conn),
-                route.name,
-                route.action.outbound,
-                route.action.must,
-                route.action.mark.map_or(0, DirectMark::get)
-            );
-            Some(RouteMatch {
-                rule_id: route.id,
-                action: &route.action,
-                rule_name: &route.name,
-                rule_type: &route.rule_type,
-                rule_payload: &route.rule_payload,
-            })
-        })
-    }
-
-    fn matches_route(
-        &self,
-        route: &CompiledRoute,
-        conn: &ConnectionInfo,
-        domain_bitmap: Option<&DomainRouting>,
-        mut observe: impl FnMut(usize, bool),
-    ) -> bool {
         let input = PredicateInput {
             domain: conn.domain.as_deref(),
             dst_ip: Some(conn.dst_ip),
@@ -499,31 +393,66 @@ impl Router {
             src_port: Some(conn.src_port),
             protocol: conn.protocol,
             process_name: conn.process_name.as_deref(),
-            mac: conn.mac.as_deref(),
+            mac: conn.mac,
             dscp: conn.dscp,
         };
-        !route.conditions.is_empty()
-            && route
-                .conditions
-                .iter()
-                .enumerate()
-                .all(|(index, condition)| {
-                    // Production absence is a miss before negation; simulations retain unknown.
-                    let matched = self
-                        .evaluate_predicate::<false>(
-                            &condition.predicate,
-                            input,
-                            domain_bitmap,
-                            None,
-                        )
-                        .unwrap_or(false);
-                    let matched = if condition.not { !matched } else { matched };
-                    observe(index, matched);
-                    matched
-                })
+        let Ok(winner) = self.evaluate_routes(
+            sink,
+            |predicate| {
+                // Production absence is false before negation; simulation preserves unknown.
+                Ok::<_, std::convert::Infallible>(Some(
+                    self.evaluate_predicate::<false>(predicate, input, domain_bitmap, None)
+                        .unwrap_or(false),
+                ))
+            },
+            |_| {},
+        );
+        winner.map(|route| {
+            tracing::debug!(
+                "Connection {} matched rule '{}' → '{}' (must={}, mark={})",
+                conn_log_id(conn),
+                route.name,
+                route.action.outbound,
+                route.action.must,
+                route.action.mark.unwrap_or(0)
+            );
+            RouteMatch {
+                rule_id: route.id,
+                action: &route.action,
+                rule_name: &route.name,
+                rule_type: &route.rule_type,
+                rule_payload: &route.rule_payload,
+            }
+        })
     }
 
-    fn evaluate_predicate<const BOUNDED: bool>(
+    #[inline]
+    pub(crate) fn evaluate_routes<'a, E>(
+        &'a self,
+        sink: &mut (impl eval::TraceSink<CompiledCondition> + ?Sized),
+        mut predicate: impl FnMut(&CompiledPredicate) -> Result<Option<bool>, E>,
+        unknown: impl FnMut(&'a CompiledRoute),
+    ) -> Result<Option<&'a CompiledRoute>, E> {
+        eval::eval_table(
+            &self.routes,
+            sink,
+            |rule_index, route, sink| {
+                if route.conditions.is_empty() {
+                    return Ok(Some(false));
+                }
+                eval::kleene::<false, E>(route.conditions.iter().enumerate().map(
+                    |(index, cond)| {
+                        let value = predicate(&cond.predicate)?.map(|v| v != cond.not);
+                        sink.condition(rule_index, index, value);
+                        Ok(value)
+                    },
+                ))
+            },
+            unknown,
+        )
+    }
+
+    pub(crate) fn evaluate_predicate<const BOUNDED: bool>(
         &self,
         predicate: &CompiledPredicate,
         input: PredicateInput<'_>,
@@ -566,11 +495,9 @@ impl Router {
             CompiledPredicate::ProcessName(patterns) => input.process_name.map(|name| {
                 bounded_any::<BOUNDED, _>(patterns, deadline, |pattern| name.contains(pattern))
             }),
-            CompiledPredicate::Mac(macs) => input.mac.map(|mac| {
-                normalize_mac_bytes(mac).is_some_and(|mac| {
-                    bounded_any::<BOUNDED, _>(macs, deadline, |value| *value == mac)
-                })
-            }),
+            CompiledPredicate::Mac(macs) => input
+                .mac
+                .map(|mac| bounded_any::<BOUNDED, _>(macs, deadline, |value| *value == mac)),
         }
     }
 
@@ -603,10 +530,18 @@ pub struct RouteMatch<'a> {
     pub rule_payload: &'a str,
 }
 
+#[cfg(test)]
+pub(crate) fn geosites(set: &DomainSet) -> impl Iterator<Item = &Arc<GeositeMatcher>> {
+    set.0.iter().filter_map(|pattern| match pattern {
+        honk_matcher::domain::DomainPattern::Geosite(matcher) => Some(matcher),
+        _ => None,
+    })
+}
+
 fn append_conditions(
     conditions: &mut Vec<CompiledCondition>,
     not: bool,
-    rule: &RoutingRule,
+    condition: &honk_config::routing::RoutingCondition,
     assets: &GeoAssets,
     registry: &mut DomainRegistry,
     shared: &mut SharedMatchers,
@@ -614,9 +549,9 @@ fn append_conditions(
     macro_rules! field {
         ($name:ident) => {
             if not {
-                &rule.condition.not.$name
+                &condition.not.$name
             } else {
-                &rule.condition.$name
+                &condition.$name
             }
         };
     }
@@ -641,20 +576,28 @@ fn append_conditions(
         || !domain_regex.is_empty()
         || !geosites.is_empty()
     {
-        let (mut geosite_domains, mut matchers) = (Vec::new(), Vec::new());
-        for code in geosites {
-            let selected = assets.geosite_domains(std::slice::from_ref(code));
-            matchers.push(shared.geosite(code, &selected));
-            geosite_domains.extend(selected);
-        }
-        let id = registry.intern(DomainMatcher::new(
-            domains,
-            domain_suffixes,
-            domain_keywords,
-            domain_regex,
-            &geosite_domains,
-            matchers,
-        )?)?;
+        let single = if domains.is_empty()
+            && domain_suffixes.is_empty()
+            && domain_keywords.is_empty()
+            && domain_regex.is_empty()
+        {
+            shared.single_geosite(geosites, assets)
+        } else {
+            None
+        };
+        let id = if let Some((digest, matcher)) = single {
+            registry.intern_single(digest, matcher)?
+        } else {
+            registry.intern(DomainSet::from_selectors(
+                domains,
+                domain_suffixes,
+                domain_keywords,
+                domain_regex,
+                geosites,
+                assets,
+                shared,
+            )?)?
+        };
         conditions.push(CompiledCondition {
             not,
             predicate: CompiledPredicate::Domain(id),
@@ -773,49 +716,44 @@ fn protocol_value(protocol: &str) -> u8 {
     }
 }
 
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+pub(crate) fn mac_string(mac: [u8; 6]) -> String {
+    let mut text = String::with_capacity(17);
+    for byte in mac_text(mac) {
+        text.push(char::from(byte));
     }
+    text
 }
 
-/// Format a 6-byte MAC address in lower-case colon form.
-pub(crate) fn format_mac(mac: [u8; 6]) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::with_capacity(17);
-    let _ = write!(
-        out,
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    );
-    out
+fn mac_text(mac: [u8; 6]) -> [u8; 17] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [b':'; 17];
+    for (index, byte) in mac.into_iter().enumerate() {
+        bytes[index * 3] = HEX[(byte >> 4) as usize];
+        bytes[index * 3 + 1] = HEX[(byte & 15) as usize];
+    }
+    bytes
 }
 
-/// Parse a MAC address in `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`,
-/// `aabb.ccdd.eeff`, or `aabbccddeeff` form (case-insensitive).
-pub(crate) fn normalize_mac_bytes(s: &str) -> Option<[u8; 6]> {
-    let bytes = s.as_bytes();
+/// Six hex pairs (colon, hyphen or bare) or three dotted groups of four.
+pub(crate) fn normalize_mac_bytes(text: &str) -> Option<[u8; 6]> {
+    let bytes = text.as_bytes();
     let offsets = match bytes.len() {
         12 => [0, 2, 4, 6, 8, 10],
         14 if bytes[4] == b'.' && bytes[9] == b'.' => [0, 2, 5, 7, 10, 12],
         17 if matches!(bytes[2], b':' | b'-')
-            && [5, 8, 11, 14].iter().all(|&i| bytes[i] == bytes[2]) =>
+            && [5, 8, 11, 14].into_iter().all(|i| bytes[i] == bytes[2]) =>
         {
             [0, 3, 6, 9, 12, 15]
         }
         _ => return None,
     };
-    let mut out = [0_u8; 6];
-    for (slot, offset) in out.iter_mut().zip(offsets) {
-        let hi = hex_nibble(bytes[offset])?;
-        let lo = hex_nibble(bytes[offset + 1])?;
-        *slot = (hi << 4) | lo;
+    let mut mac = [0; 6];
+    for (byte, i) in mac.iter_mut().zip(offsets) {
+        let high = char::from(bytes[i]).to_digit(16)?;
+        let low = char::from(bytes[i + 1]).to_digit(16)?;
+        *byte = ((high << 4) | low) as u8;
     }
-    Some(out)
+    Some(mac)
 }
 
 fn parse_ip_version(s: &str) -> Option<u8> {

@@ -7,18 +7,17 @@
 #![cfg(feature = "clash-api")]
 
 use honk_config::Config;
-use honk_config::dns::{DnsConfig, DnsRouting};
+use honk_config::dns::DnsConfig;
 use honk_config::group::GroupPolicy;
 use honk_config::node::{Group, Node};
 use honk_config::types::NodeProtocol;
 use honk_core::clash_api::{self, ClashState};
 use honk_core::connection_tracker::ConnectionEntry;
-use honk_core::dns::cache::DnsCache;
-use honk_core::dns::forwarder::{DnsForwarder, DnsUpstreamPool, build_dns_query};
-use honk_core::dns::routing::DnsRouter;
 use honk_core::mode::ModeState;
 use honk_core::state::StateDb;
 use honk_core::state::cache::CacheDb;
+use honk_dns::wire::build_dns_query;
+use honk_outbound::alive::HealthSignal::ProbeSuccess;
 use honk_outbound::alive::{IpVersion, ProbeDomain};
 use honk_outbound::proxy::ProxyRegistry;
 use std::net::SocketAddr;
@@ -26,6 +25,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 use tracing_subscriber::prelude::*;
+
+#[path = "clash_api_test/dns_stats.rs"]
+mod dns_stats;
 
 #[path = "clash_api_test/score_verification.rs"]
 mod score_verification;
@@ -84,16 +86,6 @@ impl TestApp {
     }
 }
 
-/// Mock DNS upstream pool returning one canned wire response.
-struct StaticUpstream(Vec<u8>);
-
-#[async_trait::async_trait]
-impl DnsUpstreamPool for StaticUpstream {
-    async fn query(&self, _upstream: &str, _raw: &[u8]) -> anyhow::Result<Vec<u8>> {
-        Ok(self.0.clone())
-    }
-}
-
 /// A-record response for example.com → `ip` with the given TTL.
 fn a_record_response(ip: [u8; 4], ttl: u32) -> Vec<u8> {
     let ttl = ttl.to_be_bytes();
@@ -118,35 +110,59 @@ fn nxdomain_response() -> Vec<u8> {
     ]
 }
 
-fn test_dns_forwarder(cache: Arc<tokio::sync::Mutex<DnsCache>>, response: Vec<u8>) -> DnsForwarder {
-    let router = Arc::new(
-        DnsRouter::new(&DnsRouting {
-            rules: vec![],
-            fallback: "default".into(),
-            ..Default::default()
-        })
-        .unwrap(),
-    );
-    DnsForwarder::new(Arc::new(StaticUpstream(response)), cache, router)
+async fn answering_dns(
+    mut dns: DnsConfig,
+    mut response: Vec<u8>,
+) -> (honk_core::dns::DnsService, DnsConfig) {
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    dns.upstream[0].address = socket.local_addr().unwrap().to_string();
+    dns.upstream[0].protocol = honk_config::types::DnsProtocol::Udp;
+    dns.cache.ttl = 300;
+    tokio::spawn(async move {
+        let mut q = [0; 2048];
+        while let Ok((n, peer)) = socket.recv_from(&mut q).await {
+            if n >= 2 {
+                response[..2].copy_from_slice(&q[..2]);
+                socket.send_to(&response, peer).await.unwrap();
+            }
+        }
+    });
+    (
+        honk_core::dns::DnsResolver::new(&dns)
+            .unwrap()
+            .service()
+            .clone(),
+        dns,
+    )
 }
 
 async fn spawn_app(secret: &str, external_ui: &str) -> TestApp {
     spawn_app_with_config(test_config(), secret, external_ui).await
 }
 
-async fn spawn_app_with_config(mut config: Config, secret: &str, external_ui: &str) -> TestApp {
+async fn spawn_app_with_config(config: Config, secret: &str, external_ui: &str) -> TestApp {
+    spawn_app_with_diagnostics(config, secret, external_ui, None).await
+}
+
+async fn spawn_app_with_diagnostics(
+    mut config: Config,
+    secret: &str,
+    external_ui: &str,
+    diagnostics: Option<honk_core::config_diagnostics::DiagnosticBuckets>,
+) -> TestApp {
     let tmp = tempfile::tempdir().unwrap();
     let data_dir = tmp.path().to_path_buf();
     config.experimental.cache_file.enabled = Some(true);
     config.global.nfqueue_enable = false;
     let (log_layer, log_handle) = clash_api::logs::layer();
     let log_dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(log_layer));
-    let dns_cache = Arc::new(tokio::sync::Mutex::new(DnsCache::new(16)));
-    let forwarder = Arc::new(test_dns_forwarder(
-        dns_cache,
+    let (service, dns) = answering_dns(
+        config.dns.clone(),
         a_record_response([93, 184, 216, 34], 300),
-    ));
-    let resolver = honk_core::dns::DnsResolver::new(&config.dns).unwrap();
+    )
+    .await;
+    config.dns = dns;
+    let forwarder = service.resources();
     let traffic_router =
         honk_core::routing::Router::new(&config.routing.rules, &config.routing.default_outbound)
             .unwrap();
@@ -154,12 +170,11 @@ async fn spawn_app_with_config(mut config: Config, secret: &str, external_ui: &s
     let mut mock_ebpf = honk_core::ebpf::mock::MockEbpfBackend::new();
     mock_ebpf.datapath_flags_writes = ebpf_datapath_flags_writes.clone();
     let mode_state = Arc::new(parking_lot::RwLock::new(ModeState::new("Rule", "proxy")));
-    let mut control = honk_core::control::ControlPlane::new(
+    let mut control = honk_core::control::ControlPlane::new_with_dns(
         config,
         Box::new(mock_ebpf),
         traffic_router,
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        resolver,
         forwarder,
     )
     .unwrap();
@@ -170,25 +185,37 @@ async fn spawn_app_with_config(mut config: Config, secret: &str, external_ui: &s
     control.start_datapath_flags_coordinator().unwrap();
     let datapath_flags = control.datapath_flags_handle().unwrap();
     datapath_flags.initialize(false, false).await.unwrap();
+    if let Some(buckets) = diagnostics {
+        for generation in 1..=7 {
+            let mut candidate = control.published().load().config.as_ref().clone();
+            candidate.global.check_tolerance_ms += 1;
+            assert!(
+                control
+                    .reload_runtime_config(candidate, buckets.clone())
+                    .await
+            );
+            assert_eq!(control.published().load().generation, generation);
+        }
+    }
     let stats = control.stats_handle();
     let connection_tracker = control.connection_tracker();
     let state = Arc::new(ClashState {
-        config: control.config_handle(),
+        published: control.published(),
         stats: Arc::clone(&stats),
         alive_set: control.alive_set(),
-        group_manager: control.group_manager(),
+
         cache_db: control.cache_db(),
         connection_tracker: Arc::clone(&connection_tracker),
         proxy_registry: control.proxy_registry(),
-        runtime_registry: control.runtime_registry(),
+
         mode_state,
         datapath_flags,
         control: Some(control.control_client()),
         ui_download: control.ui_download_handle(),
-        diagnostics: control.diagnostics_handle(),
+
         secret: secret.to_string(),
         external_ui: external_ui.to_string(),
-        router: control.traffic_router(),
+
         log_handle,
         dns_service: control.dns_service(),
         connection_pool: control.connection_pool(),
@@ -346,12 +373,12 @@ async fn test_selector_switch_releases_the_group_manager_lock() {
     let app = spawn_app("", "").await;
     let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let manager = app.state.group_manager.read().clone();
-        let cell = Arc::clone(&app.state.group_manager);
+        let manager = app.state.published.load().group_manager.clone();
+        let cell = app.state.published.downgrade();
         let observed = Arc::clone(&observed);
         manager.set_selector_change_callback(Some(Arc::new(move || {
             observed.store(
-                cell.try_write().is_some(),
+                cell.upgrade().is_some(),
                 std::sync::atomic::Ordering::SeqCst,
             );
         })));
@@ -443,37 +470,51 @@ async fn test_proxies_structure_and_selector_switch() {
 }
 
 #[tokio::test]
-async fn test_proxies_report_node_alive_from_measured_tcp_families() {
-    let app = spawn_app("", "").await;
+async fn node_alive_tracks_its_own_tcp_results_not_history_or_hops() {
+    use IpVersion::{V4, V6};
+    use ProbeDomain::Tcp;
+    use honk_outbound::alive::HealthSignal::{ForceDown, TrafficSuccess};
+    let mut config = test_config();
+    let chain = Node::chain_from_nodes("via", &[&config.nodes[0], &config.nodes[1]]).unwrap();
+    let (a, via) = (config.nodes[0].id, chain.id);
+    config.nodes.push(chain);
+    config.ensure_builtin_nodes();
+    let app = spawn_app_with_config(config, "", "").await;
     let client = http_client();
-    let alive_set = &app.state.alive_set;
-    let (v4_only, dual) = (make_node("node-a").id, make_node("node-b").id);
-    let (app, client) = (&app, &client);
-    let node_alive = move |name: &'static str| async move {
-        let body: serde_json::Value = client
-            .get(app.url("/proxies"))
+    let get = async |path: &str| {
+        client
+            .get(app.url(path))
             .send()
             .await
             .unwrap()
-            .json()
+            .json::<serde_json::Value>()
             .await
-            .unwrap();
-        body["proxies"][name]["alive"].clone()
+            .unwrap()
     };
-
-    // Never probed: optimistic, matching mihomo's default.
-    assert_eq!(node_alive("node-a").await, true);
-
-    // An IPv4-only node never gets a V6 result, so V4 alone decides.
-    alive_set.report_unavailable_forced(v4_only, ProbeDomain::Tcp, IpVersion::V4);
-    assert_eq!(node_alive("node-a").await, false);
-    alive_set.report_available_traffic(v4_only, ProbeDomain::Tcp, IpVersion::V4);
-    assert_eq!(node_alive("node-a").await, true);
-
-    // Dual-stack: one dead family does not hide the live one.
-    alive_set.report_available_traffic(dual, ProbeDomain::Tcp, IpVersion::V4);
-    alive_set.report_unavailable_forced(dual, ProbeDomain::Tcp, IpVersion::V6);
-    assert_eq!(node_alive("node-b").await, true);
+    let set = &app.state.alive_set;
+    assert_eq!(get("/proxies/node-a").await["alive"], true);
+    set.apply_signal(ProbeSuccess(a, Tcp, V4, Duration::from_millis(7)));
+    set.apply_signal(ForceDown(a, Tcp, V4));
+    set.apply_signal(ForceDown(via, Tcp, V6));
+    let list = get("/proxies").await;
+    let proxies = &list["proxies"];
+    for name in ["proxy", "GLOBAL"] {
+        assert!(proxies[name].get("alive").is_none());
+    }
+    for name in ["direct", "block", "node-b"] {
+        assert_eq!(proxies[name]["alive"], true);
+    }
+    assert_eq!(proxies["via"]["alive"], false);
+    assert_eq!(proxies["node-a"]["alive"], false);
+    assert_eq!(proxies["node-a"]["history"][0]["delay"], 7);
+    let providers = get("/providers/proxies").await;
+    assert_eq!(
+        providers["providers"]["proxy"]["proxies"][0]["alive"],
+        false
+    );
+    set.apply_signal(TrafficSuccess(a, Tcp, V6));
+    assert_eq!(get("/proxies/node-a").await["alive"], true);
+    assert_eq!(get("/proxies/via").await["alive"], false);
 }
 
 #[tokio::test]
@@ -506,31 +547,21 @@ async fn test_score_proxy_contract_and_put_rejection() {
         health_family: IpVersion::V4,
         target: Some(ScoreTarget::domain("seed.example", 443)),
     };
-    let manager = app.state.group_manager.read().clone();
+    let manager = app.state.published.load().group_manager.clone();
     let first = manager.selection_plan_for_target("auto", &context);
     assert_eq!(first.entries[0].node.id, a.id);
-    first.entries[0]
-        .feedback
-        .as_ref()
-        .unwrap()
-        .begin()
-        .unwrap()
-        .start()
-        .setup_failed(ScoreOutcome::Timeout);
+    for _ in 0..3 {
+        let now = std::time::Instant::now();
+        manager.selection_plan_for_target("auto", &context).entries[0]
+            .feedback
+            .as_ref()
+            .unwrap()
+            .admit(now)
+            .unwrap()
+            .finish(ScoreOutcome::Timeout, false, false, now);
+    }
     let second = manager.selection_plan_for_target("auto", &context);
     assert_eq!(second.entries[0].node.id, b.id);
-    let reporter = second.entries[0]
-        .feedback
-        .as_ref()
-        .unwrap()
-        .begin()
-        .unwrap()
-        .start();
-    reporter.setup_succeeded();
-    reporter.tx(1);
-    reporter.rx(1);
-    reporter.finish(ScoreOutcome::Success);
-
     let client = http_client();
     let body: serde_json::Value = client
         .get(app.url("/proxies"))
@@ -546,6 +577,7 @@ async fn test_score_proxy_contract_and_put_rejection() {
         serde_json::json!(["node-a", "node-b"])
     );
     assert_eq!(body["proxies"]["auto"]["now"], "node-b");
+    assert!(body["proxies"]["auto"].get("alive").is_none());
 
     let response = client
         .put(app.url("/proxies/auto"))
@@ -621,7 +653,7 @@ async fn test_automatic_group_pin_is_reported_as_now() {
             single["now"].clone()
         };
         let before = now().await;
-        let manager = app.state.group_manager.read().clone();
+        let manager = app.state.published.load().group_manager.clone();
         manager
             .publish_override("auto", &SelectorMember::Node(b.id), SelectorNetworks::Both)
             .unwrap()
@@ -753,7 +785,7 @@ async fn score_stats_are_authenticated_deterministic_and_private() {
         health_family: IpVersion::V4,
         target: Some(ScoreTarget::domain("private-target.example", 443)),
     };
-    let manager = app.state.group_manager.read().clone();
+    let manager = app.state.published.load().group_manager.clone();
     for group in ["z-score", "a-score"] {
         assert!(
             !manager
@@ -1017,6 +1049,95 @@ async fn test_put_and_patch_without_content_type() {
 }
 
 #[tokio::test]
+async fn test_configs_reports_accepted_tun_device_and_address_families() {
+    // Required socket-mark enforcement is fixed for the process at startup.
+    const CHILD: &str = "HONK_CLASH_TUN_CONFIG_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "test_configs_reports_accepted_tun_device_and_address_families",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    for (addresses, capture, ipv6) in [
+        ("address4: 198.18.0.1/32", "0.0.0.0/0", false),
+        ("address6: fd00:686f:6e6b:100::1/128", "::/0", true),
+        (
+            "address4: 198.18.0.1/32\naddress6: fd00:686f:6e6b:100::1/128",
+            "0.0.0.0/0\n::/0",
+            true,
+        ),
+    ] {
+        let parsed = honk_config::parser::parse_dae_config(&format!(
+            "datapath {{\n tun {{\n\
+             name: honk-test\n mtu: 1420\n {addresses}\n table: 202\n\
+             rule_priority: 10000\n capture {{\n {capture}\n }}\n }}\n }}"
+        ))
+        .unwrap();
+        let mut config = test_config();
+        config.global.nfqueue_enable = parsed.global.nfqueue_enable;
+        config.datapath = parsed.datapath;
+        config.validate_assembled().unwrap();
+        let app = spawn_app_with_config(config, "", "").await;
+
+        let body: serde_json::Value = http_client()
+            .get(app.url("/configs"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            body["tun"],
+            serde_json::json!({
+                "enable": true,
+                "device": "honk-test",
+                "mtu": 1420,
+                "stack": "honk",
+            })
+        );
+        assert_eq!(body["ipv6"], ipv6);
+    }
+}
+
+#[tokio::test]
+async fn test_configs_reports_no_tun_on_other_backends() {
+    for block in [None, Some("tc {}"), Some("xdp { wan: eth-test }")] {
+        let mut config = test_config();
+        if let Some(block) = block {
+            let parsed =
+                honk_config::parser::parse_dae_config(&format!("datapath {{ {block} }}")).unwrap();
+            config.global.nfqueue_enable = parsed.global.nfqueue_enable;
+            config.datapath = parsed.datapath;
+        }
+        config.validate_assembled().unwrap();
+        let app = spawn_app_with_config(config, "", "").await;
+        let body: serde_json::Value = http_client()
+            .get(app.url("/configs"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["tun"], serde_json::json!({"enable": false}));
+        assert_eq!(body["ipv6"], true);
+    }
+}
+
+#[tokio::test]
 async fn test_configs_additive_safe_diagnostics_snapshot() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("private-input.dae");
@@ -1042,16 +1163,12 @@ async fn test_configs_additive_safe_diagnostics_snapshot() {
     )
     .unwrap();
     config.subscriptions.push(provider.clone());
-    let app = spawn_app_with_config(config, "", "").await;
-    {
-        let _config = app.state.config.read().await;
-        let mut active = app.state.diagnostics.write();
-        active.generation = 7;
-        active.buckets.static_diagnostics = file_diagnostics;
-        active
-            .buckets
-            .replace_provider(provider.id, provider_diagnostics);
-    }
+    let mut buckets = honk_core::config_diagnostics::DiagnosticBuckets {
+        static_diagnostics: file_diagnostics,
+        ..Default::default()
+    };
+    buckets.replace_provider(provider.id, provider_diagnostics);
+    let app = spawn_app_with_diagnostics(config, "", "", Some(buckets)).await;
 
     let body: serde_json::Value = http_client()
         .get(app.url("/configs"))
@@ -1147,7 +1264,11 @@ async fn test_nested_group_selector_via_api() {
     assert_eq!(body["now"], "sub");
     // The chain resolves through the sub-group to its own selection.
     assert_eq!(
-        app.state.group_manager.read().selection_chain("parent"),
+        app.state
+            .published
+            .load()
+            .group_manager
+            .selection_chain("parent"),
         vec!["parent", "sub", "node-b"]
     );
 
@@ -1296,45 +1417,47 @@ async fn test_connections_snapshot_and_delete() {
     // Inject one tracked connection with process attribution (as the eBPF
     // handoff provides for locally-originated flows).
     let id = app.state.connection_tracker.register(ConnectionEntry {
-        id: "conn-1".into(),
-        source: "10.0.0.2:12345".into(),
+        id: uuid::uuid!("00000000-0000-0000-0000-000000000007"),
+        source: "10.0.0.2:12345".parse().unwrap(),
         src_mac: None,
-        destination: "142.250.72.14:443".into(),
+        destination: "142.250.72.14:443".parse().unwrap(),
         proxy: "proxy".into(),
-        #[cfg(feature = "native-api")]
         routed_outbound: None,
-        #[cfg(feature = "native-api")]
-        native_flow_id: None,
+        has_flow: false,
+        rule_traffic: None,
         rule: "suffix".into(),
         rule_payload: "example.com".into(),
         chains: vec!["node-a".into(), "hk".into(), "proxy".into()],
         upload: std::sync::Arc::new(AtomicU64::new(100)),
         download: std::sync::Arc::new(AtomicU64::new(200)),
         start_time: Instant::now(),
+        started_at: std::time::SystemTime::now(),
+        owner_uid: honk_core::connection_tracker::NO_UID.into(),
         domain: Some("example.com".into()),
-        network: "tcp".into(),
+        network: "tcp",
         process: Some("curl".into()),
         process_path: Some("/usr/bin/curl".into()),
     });
     // A LAN-forwarded flow carries no process attribution.
     app.state.connection_tracker.register(ConnectionEntry {
-        id: "conn-2".into(),
-        source: "[2001:db8::10]:4321".into(),
+        id: uuid::uuid!("00000000-0000-0000-0000-000000000008"),
+        source: "[2001:db8::10]:4321".parse().unwrap(),
         src_mac: None,
-        destination: "[2001:db8::20]:443".into(),
+        destination: "[2001:db8::20]:443".parse().unwrap(),
         proxy: "proxy".into(),
-        #[cfg(feature = "native-api")]
         routed_outbound: None,
-        #[cfg(feature = "native-api")]
-        native_flow_id: None,
+        has_flow: false,
+        rule_traffic: None,
         rule: "Match".into(),
         rule_payload: String::new(),
         chains: vec!["node-a".into(), "proxy".into()],
         upload: std::sync::Arc::new(AtomicU64::new(0)),
         download: std::sync::Arc::new(AtomicU64::new(0)),
         start_time: Instant::now(),
+        started_at: std::time::SystemTime::now(),
+        owner_uid: honk_core::connection_tracker::NO_UID.into(),
         domain: None,
-        network: "udp".into(),
+        network: "udp",
         process: None,
         process_path: None,
     });
@@ -1349,7 +1472,7 @@ async fn test_connections_snapshot_and_delete() {
         .unwrap();
     let conns = body["connections"].as_array().unwrap();
     assert_eq!(conns.len(), 2);
-    let c = conns.iter().find(|c| c["id"] == id).unwrap();
+    let c = conns.iter().find(|c| c["id"] == id.to_string()).unwrap();
     assert_eq!(c["metadata"]["sourceIP"], "10.0.0.2");
     assert_eq!(c["metadata"]["destinationIP"], "142.250.72.14");
     assert_eq!(c["metadata"]["sourcePort"], "12345");
@@ -1370,7 +1493,10 @@ async fn test_connections_snapshot_and_delete() {
     assert!(chrono::DateTime::parse_from_rfc3339(start).is_ok());
     // A flow without process attribution emits both keys with empty values
     // (mihomo semantics; zashboard reads processPath unguarded).
-    let c2 = conns.iter().find(|c| c["id"] == "conn-2").unwrap();
+    let c2 = conns
+        .iter()
+        .find(|c| c["id"] == "00000000-0000-0000-0000-000000000008")
+        .unwrap();
     assert_eq!(c2["metadata"]["process"], "");
     assert_eq!(c2["metadata"]["processPath"], "");
     assert_eq!(c2["metadata"]["sourceIP"], "2001:db8::10");
@@ -1397,7 +1523,7 @@ async fn test_connections_snapshot_and_delete() {
         .unwrap();
     let remaining = body["connections"].as_array().unwrap();
     assert_eq!(remaining.len(), 2);
-    assert!(remaining.iter().any(|row| row["id"] == id));
+    assert!(remaining.iter().any(|row| row["id"] == id.to_string()));
 }
 
 /// Plaintext HTTP server answering 204 to everything.
@@ -1426,12 +1552,12 @@ async fn test_group_delay_omits_failed_members() {
     let http_addr = spawn_mock_http_server().await;
 
     // A lone transient failure must preserve the existing latency history.
-    app.state.alive_set.record_probe_latency(
+    app.state.alive_set.apply_signal(ProbeSuccess(
         make_node("node-a").id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(123),
-    );
+    ));
 
     // The URL is https but the server speaks plaintext HTTP: the TLS
     // handshake fails, so both members are omitted from the result.
@@ -1450,7 +1576,7 @@ async fn test_group_delay_omits_failed_members() {
     );
 
     assert_eq!(
-        app.state.alive_set.get_last_latency(
+        app.state.alive_set.store().get_last_latency(
             make_node("node-a").id,
             ProbeDomain::Tcp,
             IpVersion::V4
@@ -1546,22 +1672,18 @@ async fn test_score_group_delay_returns_current_winner_latency() {
         "",
     )
     .await;
-    let manager = app.state.group_manager.read().clone();
+    let manager = app.state.published.load().group_manager.clone();
     let aggregate =
         ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4);
-    manager
-        .feedback_for_group_node("auto-delay", unreachable.id, aggregate.clone())
-        .unwrap()
-        .start()
-        .setup_failed(ScoreOutcome::Timeout);
-    let reporter = manager
-        .feedback_for_group_node("auto-delay", direct.id, aggregate)
-        .unwrap()
-        .start();
-    reporter.setup_succeeded();
-    reporter.tx(1);
-    reporter.rx(1);
-    reporter.finish(ScoreOutcome::Success);
+    for _ in 0..3 {
+        let now = std::time::Instant::now();
+        manager
+            .score_route_for_group("auto-delay", unreachable.id, aggregate.clone())
+            .unwrap()
+            .admit(now)
+            .unwrap()
+            .finish(ScoreOutcome::Timeout, false, false, now);
+    }
     assert_eq!(
         manager.get_score_selection_for_network("auto-delay", SelectionNetwork::Tcp),
         Some(Config::BUILTIN_DIRECT_NODE.into())
@@ -1648,6 +1770,7 @@ async fn node_delay_failures_return_503_without_advancing_real_dial_streaks() {
     assert!(
         app.state
             .alive_set
+            .store()
             .is_alive_for(node_id, ProbeDomain::Tcp, IpVersion::V4)
     );
     assert!(
@@ -1712,12 +1835,12 @@ async fn node_delay_resolver_refusal_does_not_demote_node() {
                 .collect())
         })
     }));
-    app.state.alive_set.record_probe_latency(
+    app.state.alive_set.apply_signal(ProbeSuccess(
         make_node("node-a").id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(123),
-    );
+    ));
     let client = http_client();
     for _ in 0..2 {
         let response = client
@@ -1759,12 +1882,12 @@ async fn test_nested_group_delay_endpoints() {
     let app = spawn_app_with_config(config, "", "").await;
     let client = http_client();
 
-    app.state.alive_set.record_probe_latency(
+    app.state.alive_set.apply_signal(ProbeSuccess(
         make_node("node-b").id,
         ProbeDomain::Tcp,
         IpVersion::V4,
         Duration::from_millis(55),
-    );
+    ));
 
     let resp = client
         .get(app.url("/group/parent/delay?url=https://127.0.0.1:1/&timeout=1000"))
@@ -1779,7 +1902,7 @@ async fn test_nested_group_delay_endpoints() {
         "failed members must be omitted, got: {map:?}"
     );
     assert_eq!(
-        app.state.alive_set.get_last_latency(
+        app.state.alive_set.store().get_last_latency(
             make_node("node-b").id,
             ProbeDomain::Tcp,
             IpVersion::V4
@@ -1797,7 +1920,7 @@ async fn test_nested_group_delay_endpoints() {
         .unwrap();
     assert_eq!(resp.status(), 503);
     assert_eq!(
-        app.state.alive_set.get_last_latency(
+        app.state.alive_set.store().get_last_latency(
             make_node("node-b").id,
             ProbeDomain::Tcp,
             IpVersion::V4
@@ -1843,21 +1966,14 @@ async fn test_cache_flush_endpoints() {
             .query_row("SELECT count(*) FROM dns_answer", [], |row| row.get(0))
             .unwrap()
     };
+    let wire = build_dns_query("example.com", 1);
+    let cache = app.state.dns_service.cache();
     app.state
         .dns_service
-        .cache()
-        .lock()
+        .resolve(&wire, honk_dns::query::IngressProfile::Api)
         .await
-        .put("example.com:1".into(), vec![1, 2, 3], 300);
-    assert!(
-        app.state
-            .dns_service
-            .cache()
-            .lock()
-            .await
-            .get("example.com:1")
-            .is_some()
-    );
+        .unwrap();
+    assert!(!cache.snapshot(|_, _| true, 1).is_empty());
     assert_eq!(persisted(), 1);
 
     let resp = client
@@ -1866,15 +1982,7 @@ async fn test_cache_flush_endpoints() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 204);
-    assert!(
-        app.state
-            .dns_service
-            .cache()
-            .lock()
-            .await
-            .get("example.com:1")
-            .is_none()
-    );
+    assert!(cache.snapshot(|_, _| true, 1).is_empty());
     assert_eq!(persisted(), 0);
     // Clash state is untouched by the DNS flush.
     assert_eq!(db.load_clash_global().as_deref(), Some("node-a"));
@@ -2017,23 +2125,24 @@ async fn test_ws_token_percent_decoded() {
 async fn test_connections_ws_stream() {
     let app = spawn_app("", "").await;
     app.state.connection_tracker.register(ConnectionEntry {
-        id: "ws-conn".into(),
-        source: "10.0.0.3:5555".into(),
+        id: uuid::uuid!("00000000-0000-0000-0000-000000000009"),
+        source: "10.0.0.3:5555".parse().unwrap(),
         src_mac: None,
-        destination: "1.1.1.1:443".into(),
+        destination: "1.1.1.1:443".parse().unwrap(),
         proxy: "proxy".into(),
-        #[cfg(feature = "native-api")]
         routed_outbound: None,
-        #[cfg(feature = "native-api")]
-        native_flow_id: None,
+        has_flow: false,
+        rule_traffic: None,
         rule: "Match".into(),
         rule_payload: String::new(),
         chains: vec!["node-a".into(), "proxy".into()],
         upload: std::sync::Arc::new(AtomicU64::new(1)),
         download: std::sync::Arc::new(AtomicU64::new(2)),
         start_time: Instant::now(),
+        started_at: std::time::SystemTime::now(),
+        owner_uid: honk_core::connection_tracker::NO_UID.into(),
         domain: None,
-        network: "tcp".into(),
+        network: "tcp",
         process: None,
         process_path: None,
     });
@@ -2050,7 +2159,7 @@ async fn test_connections_ws_stream() {
     let v: serde_json::Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
     let conns = v["connections"].as_array().unwrap();
     assert_eq!(conns.len(), 1);
-    assert_eq!(conns[0]["id"], "ws-conn");
+    assert_eq!(conns[0]["id"], "00000000-0000-0000-0000-000000000009");
 }
 
 /// Plain GET /traffic returns a chunked JSON stream with per-second frames.
@@ -2107,11 +2216,15 @@ async fn test_dns_query_from_cache() {
     let app = spawn_app("", "").await;
     let client = http_client();
 
-    // Pre-seed the shared DNS cache so the forwarder answers from cache.
-    app.state.dns_service.cache().lock().await.put(
-        "example.com:1".into(),
-        a_record_response([93, 184, 216, 34], 300),
-        300,
+    let wire = build_dns_query("example.com", 1);
+    app.state
+        .dns_service
+        .resolve(&wire, honk_dns::query::IngressProfile::Api)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.state.dns_service.cache().snapshot(|_, _| true, 1).len(),
+        1
     );
 
     let body: serde_json::Value = client
@@ -2149,27 +2262,24 @@ async fn test_dns_query_upstream_and_nxdomain() {
     assert_eq!(body["Answer"][0]["data"], "93.184.216.34");
 
     // NXDOMAIN: swap in a forwarder whose upstream returns RCODE 3.
-    let nx_service = honk_core::dns::DnsService::with_forwarder(Arc::new(test_dns_forwarder(
-        app.state.dns_service.cache(),
-        nxdomain_response(),
-    )));
+    let (nx_service, _) = answering_dns(DnsConfig::default(), nxdomain_response()).await;
     let state = Arc::new(ClashState {
-        config: app.state.config.clone(),
+        published: app.state.published.clone(),
         stats: app.state.stats.clone(),
         alive_set: app.state.alive_set.clone(),
-        group_manager: app.state.group_manager.clone(),
+
         cache_db: app.state.cache_db.clone(),
         connection_tracker: app.state.connection_tracker.clone(),
         proxy_registry: app.state.proxy_registry.clone(),
-        runtime_registry: app.state.runtime_registry.clone(),
+
         mode_state: app.state.mode_state.clone(),
         datapath_flags: app.state.datapath_flags.clone(),
         control: app.state.control.clone(),
         ui_download: app.state.ui_download.clone(),
-        diagnostics: app.state.diagnostics.clone(),
+
         secret: String::new(),
         external_ui: String::new(),
-        router: app.state.router.clone(),
+
         log_handle: app.state.log_handle.clone(),
         dns_service: nx_service,
         connection_pool: app.state.connection_pool.clone(),
@@ -2277,50 +2387,49 @@ async fn test_store_dns_persister_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
     let db = Arc::new(CacheDb::open(Arc::new(StateDb::open(tmp.path()).unwrap())).unwrap());
 
-    let dns_cache = Arc::new(tokio::sync::Mutex::new(DnsCache::new(16)));
-    let dns_config = DnsConfig::default();
-    let forwarder = test_dns_forwarder(dns_cache.clone(), a_record_response([1, 2, 3, 4], 300))
-        .with_policy_from_config(&dns_config)
-        .unwrap();
-    let policy = forwarder.policy_id().expect("effective DNS policy");
+    use honk_dns::query::IngressProfile;
+    let (service, dns) =
+        answering_dns(DnsConfig::default(), a_record_response([1, 2, 3, 4], 300)).await;
     let persister = honk_core::dns::persist::DnsCachePersister::spawn(db.clone());
     assert_eq!(
         persister
-            .restore_cache(&dns_cache, Some(policy.clone()))
+            .restore(service.cache(), service.resources().compiled().clone())
             .await
-            .expect("initial restore"),
+            .unwrap(),
         0
     );
-    dns_cache
-        .lock()
-        .await
-        .set_persister(Some(persister.clone()));
-    let response = forwarder
-        .resolve(&build_dns_query("example.com", 1))
-        .await
-        .expect("initial resolve");
-    assert_eq!(response, a_record_response([1, 2, 3, 4], 300));
-    persister.shutdown().await.expect("persistence shutdown");
+    service
+        .cache()
+        .set_positive_publication(Some(Box::new(persister.clone())));
+    let query = build_dns_query("example.com", 1);
+    assert_eq!(
+        service
+            .resolve(&query, IngressProfile::Internal)
+            .await
+            .unwrap(),
+        a_record_response([1, 2, 3, 4], 300)
+    );
+    persister.shutdown().await.unwrap();
     assert_eq!(persister.counters().written, 1);
-
-    let fresh_cache = Arc::new(tokio::sync::Mutex::new(DnsCache::new(16)));
-    let restart = honk_core::dns::persist::DnsCachePersister::spawn(db.clone());
+    let fresh = honk_core::dns::DnsResolver::new(&dns)
+        .unwrap()
+        .service()
+        .clone();
+    let restart = honk_core::dns::persist::DnsCachePersister::spawn(db);
     assert_eq!(
         restart
-            .restore_cache(&fresh_cache, Some(policy))
+            .restore(fresh.cache(), fresh.resources().compiled().clone())
             .await
-            .expect("restart restore"),
+            .unwrap(),
         1
     );
-
-    let forwarder = test_dns_forwarder(fresh_cache, nxdomain_response())
-        .with_policy_from_config(&dns_config)
-        .unwrap();
-    let resp = forwarder
-        .resolve(&build_dns_query("example.com", 1))
-        .await
-        .unwrap();
-    assert_eq!(resp, a_record_response([1, 2, 3, 4], 300));
+    assert_eq!(
+        fresh
+            .resolve(&query, IngressProfile::Internal)
+            .await
+            .unwrap(),
+        a_record_response([1, 2, 3, 4], 300)
+    );
     restart.shutdown().await.expect("restart shutdown");
 }
 

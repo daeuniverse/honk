@@ -51,7 +51,8 @@ pub(crate) fn preconnect_candidates(
 
 impl ControlPlane {
     pub(super) async fn start_preconnect(&self) {
-        let config = self.config.read().await;
+        let published = self.published.load();
+        let config = &published.config;
         let count = config.global.preconnect_node_count;
         let connect_timeout = std::time::Duration::from_millis(config.global.connect_timeout_ms);
         let max_concurrent = if count == honk_config::config::PRECONNECT_NODE_COUNT_AUTO {
@@ -59,40 +60,24 @@ impl ControlPlane {
         } else {
             count.min(8)
         };
-        let (nodes, manager) = {
-            let manager = self.group_manager.read().clone();
-            (preconnect_candidates(&config, &manager, count), manager)
-        };
-        drop(config);
+        let nodes = preconnect_candidates(config, &published.group_manager, count);
 
         if !nodes.is_empty() {
             let node_count = nodes.len();
             let pool = self.connection_pool.clone();
             let stats = self.stats.clone();
-            let generation = self.runtime_registry.read().clone();
+            let generation = published.runtime_registry.clone();
             let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
             for node in nodes {
-                let feedback = manager.feedback_for_node(
-                    node.id,
-                    crate::group::ScoreSelectionContext::aggregate(
-                        crate::group::SelectionNetwork::Tcp,
-                        ProbeDomain::Tcp,
-                        IpVersion::V4,
-                    ),
-                );
                 let addr = format!("{}:{}", node.host(), node.port);
                 let pool = pool.clone();
                 let stats = stats.clone();
                 let generation = Arc::clone(&generation);
                 let task_owner = Arc::clone(&generation);
                 let sem = semaphore.clone();
+                let epoch = honk_outbound::util::current_network_epoch();
                 let _ = task_owner.spawn_background(async move {
                     let _permit = sem.acquire_owned().await;
-                    let reporter = feedback.map(|feedback| {
-                        feedback
-                            .with_source(crate::group::ScoreSource::Warmup)
-                            .start()
-                    });
                     match generation
                         .scope_dials(honk_outbound::util::connect_outbound(
                             &addr,
@@ -101,29 +86,12 @@ impl ControlPlane {
                         .await
                     {
                         Ok(stream) => {
-                            if pool.deposit_tcp(&addr, stream).await {
-                                if let Some(reporter) = &reporter {
-                                    reporter.setup_succeeded();
-                                }
+                            if pool.deposit_tcp(epoch, &addr, stream).await {
                                 stats.mark_warm(node.id, crate::stats::WarmReason::Preconnect);
-                                if let Some(reporter) = &reporter {
-                                    reporter.finish_setup_only();
-                                }
                                 debug!("Preconnect warmup: deposited connection to {}", addr);
-                            } else if let Some(reporter) = &reporter {
-                                reporter.setup_failed(crate::group::ScoreOutcome::Io(
-                                    io::ErrorKind::ConnectionAborted,
-                                ));
                             }
                         }
                         Err(error) => {
-                            if let Some(reporter) = &reporter {
-                                reporter.setup_failed(if error.kind() == io::ErrorKind::TimedOut {
-                                    crate::group::ScoreOutcome::Timeout
-                                } else {
-                                    crate::group::ScoreOutcome::from_io_error(&error)
-                                });
-                            }
                             debug!("Preconnect warmup to {} failed: {}", addr, error);
                         }
                     }

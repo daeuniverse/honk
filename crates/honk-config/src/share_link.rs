@@ -1,7 +1,7 @@
-//! Share-link parsing: build a [`Node`] from a proxy share URI.
+//! Share-link import and export for dialable proxy nodes.
 //!
 //! Supports the common `scheme://` share-link formats (socks5, ss,
-//! trojan, anytls, vmess, vless, hysteria2/hy2, tuic, juicity).
+//! trojan, anytls, vmess, vless, hysteria2/hy2, tuic, juicity, wireguard/wg).
 //! Shadowsocks links follow SIP002: the userinfo is either
 //! `base64(method:password)` or plain `method:password` (the method itself
 //! may still be base64-encoded), the whole `method:password@host:port`
@@ -19,18 +19,24 @@
 
 use std::borrow::Cow;
 
-use base64::Engine as _;
-
 use crate::diagnostic::{SettingPath, SourceRef};
 use crate::error::{ConfigError, DetailedConfigError, ErrorCategory};
-use crate::node::{Node, OutboundConfig, ShadowsocksConfig};
+use crate::node::{DraftError, Node, NodeDraft, OutboundConfig, ShadowsocksConfig};
+use crate::options::base64_decode_flexible;
 use crate::options::vocab::{optional_text, vmess_cipher, xhttp_stream_transport};
 
 mod ech;
+mod encode;
 mod options;
+mod wireguard;
 mod xhttp;
 
 impl Node {
+    /// Export a credential-bearing share URI, or fail if importing it would change the dial.
+    pub fn to_share_link(&self) -> Result<String, ConfigError> {
+        encode::encode(self)
+    }
+
     /// Parse a proxy share link (e.g. `ss://...`, `trojan://...`) into a [`Node`].
     /// A chain describes several hops; only the first is parsed.
     pub fn from_share_link(link: &str) -> Result<Node, ConfigError> {
@@ -84,7 +90,7 @@ impl Node {
     ) -> Result<Node, crate::error::DetailedConfigError> {
         // A node entry that parses only ever warns with `legacy-*` codes, so native
         // clients read any other warning on the entry as the entry being dropped.
-        let mut node = Self::decode_share_link(link, source, &mut |diagnostic| {
+        let node = Self::decode_share_link(link, source, &mut |diagnostic| {
             debug_assert!(
                 diagnostic.code.starts_with("legacy-"),
                 "share-link warning {} must use a legacy-* code",
@@ -92,25 +98,19 @@ impl Node {
             );
             emit(diagnostic);
         })?;
-        node.normalize_stream_transport()
-            .map_err(|(field, message)| {
-                DetailedConfigError::new(
-                    ErrorCategory::Validation,
-                    "invalid-config-value",
-                    source.clone(),
-                    SettingPath::new("nodes").field(field),
-                    message,
-                )
-            })?;
-        if let Some(config) = node.vless_mut() {
-            config.normalize();
-        }
-        node.validate_detailed().map_err(|mut error| {
-            error.diagnostic.source = source.clone();
-            error
-        })?;
-        node.id = node.derive_id();
-        Ok(node)
+        NodeDraft(node).finish().map_err(|error| match error {
+            DraftError::Field(field, message) => DetailedConfigError::new(
+                ErrorCategory::Validation,
+                "invalid-config-value",
+                source.clone(),
+                SettingPath::new("nodes").field(field),
+                message,
+            ),
+            DraftError::Invalid(mut error) => {
+                error.diagnostic.source = source.clone();
+                error
+            }
+        })
     }
 
     fn decode_share_link(
@@ -146,6 +146,9 @@ impl Node {
         let first = decoded.as_deref().unwrap_or(first);
         let (first, embedded_hop_ports) = extract_hy2_hop_ports(first).map_err(legacy)?;
         let url = url::Url::parse(first.as_ref()).map_err(|_| invalid_link(source))?;
+        if matches!(url.scheme(), "wireguard" | "wg") {
+            return wireguard::parse(&url, source, emit);
+        }
         let mut node = node_from_url(&url, source)?;
         if let Some(config) = ss_config {
             node.outbound = OutboundConfig::Shadowsocks(config);
@@ -199,7 +202,7 @@ fn node_from_url(url: &url::Url, source: &SourceRef) -> Result<Node, DetailedCon
                 "unknown-protocol",
                 source.clone(),
                 SettingPath::new("config").field("protocol"),
-                "unknown node protocol; expected socks5, socks4, socks4a, ss, trojan, anytls, vmess, vless, hysteria2, hysteria, hy2, tuic or juicity",
+                "unknown node protocol; expected socks5, socks4, socks4a, ss, trojan, anytls, vmess, vless, hysteria2, hysteria, hy2, tuic, juicity, wireguard or wg",
             ));
         }
     };
@@ -257,6 +260,7 @@ fn node_from_url(url: &url::Url, source: &SourceRef) -> Result<Node, DetailedCon
                 config.uuid = single()?;
                 config.encryption = Some("auto".into());
             }
+            OutboundConfig::WireGuard(_) => unreachable!("WireGuard has a dedicated URI adapter"),
             OutboundConfig::Shadowsocks(_)
             | OutboundConfig::Direct
             | OutboundConfig::Block
@@ -682,18 +686,6 @@ fn valid_hop_port_spec(spec: &str) -> bool {
         && crate::options::vocab::parse_port_hopping(spec).is_some()
 }
 
-/// Base64-decode tolerantly: URL-safe without padding first, then the other
-/// common alphabets/padding combinations.
-fn base64_decode_flexible(input: &str) -> Option<Vec<u8>> {
-    let input = input.trim();
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(input)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(input))
-        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(input))
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(input))
-        .ok()
-}
-
 /// Percent-decode a string into bytes, then lossily into UTF-8.
 fn percent_decode_str(s: &str) -> String {
     String::from_utf8_lossy(&percent_decode_bytes(s)).into_owned()
@@ -712,24 +704,15 @@ fn percent_decode_credential(
         .transpose()
 }
 
-fn form_decode_bytes(s: &str) -> Vec<u8> {
-    decode_uri_bytes(s, true)
-}
-
 fn percent_decode_bytes(s: &str) -> Vec<u8> {
     decode_uri_bytes(s, false)
 }
 
-fn decode_uri_bytes(s: &str, plus_as_space: bool) -> Vec<u8> {
+fn decode_uri_bytes(s: &str, form: bool) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if plus_as_space && bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
             && let Ok(decoded) = hex_to_byte(bytes[i + 1], bytes[i + 2])
@@ -738,7 +721,11 @@ fn decode_uri_bytes(s: &str, plus_as_space: bool) -> Vec<u8> {
             i += 3;
             continue;
         }
-        out.push(bytes[i]);
+        out.push(if form && bytes[i] == b'+' {
+            b' '
+        } else {
+            bytes[i]
+        });
         i += 1;
     }
     out

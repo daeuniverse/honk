@@ -1,21 +1,34 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use honk_config::dns::DnsConfig;
+use honk_dns::{
+    cache::{CacheKey, CacheWrite, DnsCacheService, KeyIdentity},
+    compiler::compile,
+    executor::{
+        DnsOutcome, ExchangeError, ExchangeReply, ExchangeRequest, Promotion, QueryInput,
+        UpstreamExchange,
+    },
+    ir::CompiledPipeline,
+    outcome::{
+        FlightAnswer, FreshCacheEntry, OutcomeStatus, PreferMode, ProjectionPermission, WinningView,
+    },
+    query::{IngressProfile, QueryContext},
+    response::ResponseTemplate,
+    wire::build_dns_query,
+};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
-use async_trait::async_trait;
-use honk_config::dns::{DnsRequestAction, DnsRequestRouting, DnsRouting};
-use honk_core::dns::cache::DnsCache;
-use honk_core::dns::forwarder::{DnsForwarder, DnsUpstreamPool};
-use honk_core::dns::routing::DnsRouter;
-use tokio::sync::Mutex;
-
-pub(super) struct LoopbackPool {
+pub(super) struct LoopbackExchange {
     calls: AtomicU64,
     delayed: bool,
     nxdomain: bool,
 }
 
-impl LoopbackPool {
+impl LoopbackExchange {
     pub(super) const fn immediate() -> Self {
         Self {
             calls: AtomicU64::new(0),
@@ -49,9 +62,18 @@ impl LoopbackPool {
     }
 }
 
-#[async_trait]
-impl DnsUpstreamPool for LoopbackPool {
-    async fn query(&self, _upstream_name: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
+pub(super) struct Receipt;
+impl Promotion for Receipt {
+    fn promote(self) {}
+}
+impl UpstreamExchange for LoopbackExchange {
+    type Promotion = Receipt;
+    async fn exchange(
+        &self,
+        req: ExchangeRequest<'_>,
+    ) -> Result<ExchangeReply<Receipt>, ExchangeError> {
+        req.submitted.record();
+        let raw_query = req.wire;
         self.calls.fetch_add(1, Ordering::Relaxed);
         let qtype = u16::from_be_bytes([
             raw_query[raw_query.len() - 4],
@@ -63,27 +85,104 @@ impl DnsUpstreamPool for LoopbackPool {
         } else {
             tokio::task::yield_now().await;
         }
-        Ok(response(raw_query, qtype, self.nxdomain))
+        Ok(ExchangeReply {
+            wire: response(raw_query, qtype, self.nxdomain).into(),
+            promotion: None,
+        })
     }
 }
 
-pub(super) fn forwarder(pool: Arc<LoopbackPool>, cache_enabled: bool) -> Arc<DnsForwarder> {
-    let router = Arc::new(
-        DnsRouter::new(&DnsRouting {
-            request: DnsRequestRouting {
-                rules: Vec::new(),
-                fallback: DnsRequestAction::Upstream("default".to_owned()),
+pub(super) struct Fixture {
+    pub pipeline: Arc<CompiledPipeline>,
+    pub cache: Arc<DnsCacheService>,
+    pub exchange: Arc<LoopbackExchange>,
+}
+impl Fixture {
+    pub async fn run(&self, wire: &[u8]) -> Result<DnsOutcome, ExchangeError> {
+        self.pipeline
+            .execute(
+                &*self.exchange,
+                &self.cache,
+                QueryInput::new(wire, IngressProfile::Internal),
+                &mut Default::default(),
+            )
+            .await
+    }
+    pub fn entry(&self, name: &str) -> (CacheKey, FlightAnswer) {
+        let wire = build_dns_query(name, 1);
+        let q = QueryContext::parse(&wire).unwrap();
+        let wire = response(&wire, 1, false);
+        let tpl = ResponseTemplate::validate_owned(&q, wire.into()).unwrap();
+        (
+            CacheKey {
+                identity: KeyIdentity::new(&q, self.pipeline.policy),
+                resolve_cache_id: self.pipeline.resolve_cache_id("default").unwrap(),
+                asis_dst: None,
             },
-            ..Default::default()
-        })
-        .expect("benchmark router"),
+            FlightAnswer {
+                template: Arc::new(tpl),
+                winning_view: WinningView {
+                    prefer: PreferMode::Off,
+                    project: true,
+                },
+                status: OutcomeStatus::Accepted,
+                projection: ProjectionPermission::Positive(Arc::from([std::net::IpAddr::from([
+                    127, 0, 0, 1,
+                ])])),
+                fresh: FreshCacheEntry {
+                    revision: None,
+                    expires_at: tokio::time::Instant::now() + Duration::from_secs(300),
+                    shared_flight: false,
+                },
+                resolver: Arc::from("default"),
+                leaf: Some(Arc::from("default")),
+            },
+        )
+    }
+    pub fn put(&self, k: &CacheKey, a: &FlightAnswer) {
+        self.cache
+            .publish(
+                self.cache.epoch(),
+                k,
+                None,
+                CacheWrite::Positive(a.clone()),
+                |_| {},
+            )
+            .unwrap();
+    }
+}
+
+pub(super) fn fixture(exchange: Arc<LoopbackExchange>, enabled: bool) -> Arc<Fixture> {
+    let mut cfg = DnsConfig::default();
+    cfg.cache.enabled = enabled;
+    configured(&cfg, exchange)
+}
+pub(super) fn configured(cfg: &DnsConfig, exchange: Arc<LoopbackExchange>) -> Arc<Fixture> {
+    let assets = honk_matcher::geo::GeoAssets::from_bytes(
+        None,
+        &Default::default(),
+        None,
+        &Default::default(),
+        |_| {},
     );
-    Arc::new(
-        DnsForwarder::new(pool, Arc::new(Mutex::new(DnsCache::new(10_000))), router)
-            .with_cache_enabled(cache_enabled)
-            .with_policy_from_config(&honk_config::dns::DnsConfig::default())
-            .expect("benchmark policy"),
+    let pipeline = compile(
+        cfg,
+        &assets,
+        &mut Default::default(),
+        Default::default(),
+        &Default::default(),
+        [0; 32],
+        [0; 32],
     )
+    .unwrap();
+    Arc::new(Fixture {
+        cache: Arc::new(DnsCacheService::new(
+            cfg.cache.max_size,
+            Some(pipeline.policy),
+        )),
+        pipeline,
+        exchange,
+    })
 }
 
 fn response(query: &[u8], qtype: u16, nxdomain: bool) -> Vec<u8> {

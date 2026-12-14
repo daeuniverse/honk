@@ -7,7 +7,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use std::collections::HashMap;
-use std::net::IpAddr;
 
 use super::{
     NativeState, error, invalid_query, parse_query,
@@ -20,7 +19,7 @@ pub(super) const MAX_BULK_CLOSE: usize = 1000;
 pub(super) fn parse_filter(
     query: &HashMap<String, String>,
     id: &RequestId,
-) -> Result<ConnectionFilter<'static>, ApiError> {
+) -> Result<ConnectionFilter, ApiError> {
     let network = match query.get("type").map(String::as_str).unwrap_or("all") {
         "all" => None,
         "tcp" => Some("tcp"),
@@ -29,7 +28,7 @@ pub(super) fn parse_filter(
     };
     let source = query
         .get("src")
-        .map(|value| value.parse::<IpAddr>().map(|ip| ip.to_canonical()))
+        .map(|value| value.parse())
         .transpose()
         .map_err(|_| invalid_query(id))?;
     let mac = query
@@ -111,7 +110,7 @@ pub(super) async fn close_bulk(
     admit(request, id).await?;
     let summary = state
         .tracker
-        .close_matching(&filter, MAX_BULK_CLOSE)
+        .close_matching(filter, MAX_BULK_CLOSE)
         .await
         .map_err(|()| {
             error(

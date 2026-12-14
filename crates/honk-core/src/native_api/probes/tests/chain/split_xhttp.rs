@@ -20,8 +20,8 @@ const TEST_PREFIX: &str = "native_api::probes::tests::chain::split_xhttp";
 struct SplitDns(IpAddr);
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for SplitDns {
-    async fn query(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for SplitDns {
+    async fn answer(&self, _: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
         let (name, qtype) = parse_dns_question(query).unwrap();
         let ip = match name.trim_end_matches('.') {
             ENTRY => LIVE.into(),
@@ -346,14 +346,12 @@ async fn split_probe(warmth: &str, cancelled: bool, test: &str) {
         trusted,
         None,
     ));
-    let registry = state.runtime_registry.read().clone();
+    let registry = state.published.load().runtime_registry.clone();
     let live = registry.get(&front_id).unwrap();
     let warmable = state
         .proxy_registry
         .find(live.node.protocol())
-        .unwrap()
-        .warmable
-        .as_ref()
+        .filter(|entry| entry.has_warmable())
         .unwrap();
     let warm_result = tokio::time::timeout(
         TIMEOUT,
@@ -506,7 +504,7 @@ async fn ordinary_and_split_probes_keep_the_admitted_bootstrap() {
             let input = request(json!({"type":"node","node_id":node.to_string()}), kind, json!(["tcp"]), "ipv4");
             plans.push(capture(&state, serde_json::from_value(input).unwrap()).await.unwrap());
         }
-        let mut replacement = state.config.read().await.as_ref().clone();
+        let mut replacement = state.published.load().config.as_ref().clone();
         replacement.global.bootstrap_resolver = new_resolver;
         assert!(control.reload_runtime_config(replacement, Default::default()).await);
 
@@ -521,7 +519,7 @@ async fn ordinary_and_split_probes_keep_the_admitted_bootstrap() {
                 let question = &packet[..len];
                 let (name, qtype) = parse_dns_question(question).unwrap();
                 names.push((name.trim_end_matches('.').to_owned(), qtype));
-                let reply = SplitDns(OLD_DOWNLOAD.into()).query("bootstrap", question).await.unwrap();
+                let reply = SplitDns(OLD_DOWNLOAD.into()).answer("bootstrap", question).await.unwrap();
                 admitted.send_to(&reply, from).await.unwrap();
             }
             names.sort();
@@ -555,8 +553,8 @@ async fn ordinary_and_split_probes_keep_the_admitted_bootstrap() {
 struct AliasDns(parking_lot::Mutex<Vec<(String, String, u16)>>);
 
 #[async_trait::async_trait]
-impl DnsUpstreamPool for AliasDns {
-    async fn query(&self, upstream: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
+impl WireFixture for AliasDns {
+    async fn answer(&self, upstream: &str, query: &[u8]) -> anyhow::Result<Vec<u8>> {
         let (name, qtype) = parse_dns_question(query).unwrap();
         self.0.lock().push((
             upstream.to_owned(),
@@ -584,23 +582,25 @@ fn install_alias_dns(
     std::fs::write(file.path(), aliases).unwrap();
     dns.hosts = vec![file.path().to_str().unwrap().to_owned()];
     let pool = Arc::new(AliasDns::default());
-    let forwarder = DnsForwarder::new(
-        pool.clone(),
-        Arc::new(tokio::sync::Mutex::new(DnsCache::new(8))),
-        Arc::new(DnsRouter::new_from_dns_config(&dns).unwrap()),
-    )
-    .with_hosts_from_config(&dns)
-    .unwrap()
-    .with_strategy(honk_config::dns::DnsStrategy::Ipv4Only)
-    .with_node_hosts(
-        node_hosts
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(&dns);
+        dns.strategy = honk_config::dns::DnsStrategy::Ipv4Only;
+        dns.cache.max_size = 8;
+        let mut r = crate::dns::fixtures::scripted(dns, pool.clone());
+        let tags: std::collections::HashMap<String, Vec<String>> = node_hosts
             .iter()
             .map(|&(host, tag)| (host.to_owned(), vec![tag.to_owned()]))
-            .collect(),
-    );
+            .collect();
+        let hosts = crate::dns::node_host::compile(
+            tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+            &r.pipeline,
+        );
+        Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+        r
+    };
     let runtime = DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(0),
-        forwarder: Arc::new(forwarder),
+        resources: forwarder,
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(
             0,
             Arc::new(crate::routing::Router::new(&[], "direct").unwrap()),
@@ -635,6 +635,56 @@ async fn observe_bootstrap<T>(
     }
 }
 
+#[tokio::test]
+async fn tcp_connect_selects_the_physical_alias_over_the_node_claim() {
+    let name = format!("{TEST_PREFIX}::tcp_connect_selects_the_physical_alias_over_the_node_claim");
+    if crate::test_support::run_exact_in_child("HONK_TCP_ALIAS_AUTHORITY", &name) {
+        return;
+    }
+    let listener = TcpListener::bind((CAPTURED, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (config, node, _) = split_config(ENTRY, port, DOWNLOAD, port);
+    let (mut state, control) = state_with_control(config).await;
+    let dns = honk_config::parser::parse_dae_config("dns {\n routing {\n request {\n subtag(Original) -> original\n subtag(Target) -> target\n fallback: ordinary\n }\n }\n}\n").unwrap().dns;
+    let seen = install_alias_dns(
+        &mut state,
+        dns,
+        "full:entry.chain.test destination.test\n",
+        &[(ENTRY, "Original"), ("destination.test", "Target")],
+    );
+    let input = request(
+        json!({"type":"node", "node_id":node.to_string()}),
+        "tcp_connect",
+        json!(["tcp"]),
+        "ipv4",
+    );
+    let mut plan = prepare(
+        capture(&state, serde_json::from_value(input).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        plan.attempts[0].addr,
+        listener.local_addr().unwrap(),
+        "TCP connect ignored the physical hosts alias"
+    );
+    assert_eq!(
+        *seen.0.lock(),
+        [("target".to_owned(), "destination.test".to_owned(), 1)]
+    );
+    let (_stop, cancel) = watch::channel(false);
+    let (result, peer) = tokio::join!(
+        execute(&state, &mut plan, Instant::now() + TIMEOUT, cancel),
+        tokio::time::timeout(TIMEOUT, listener.accept())
+    );
+    result.unwrap();
+    drop(peer.unwrap().unwrap());
+    drop(plan);
+    state.dns.provider().unwrap().shutdown().await;
+    control.dns_service().provider().unwrap().shutdown().await;
+}
 #[tokio::test]
 async fn physical_aliases_pin_captured_target_upstreams_independently_of_the_check_url() {
     use honk_outbound::bootstrap::{BootstrapResolver, set_global};

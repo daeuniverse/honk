@@ -165,10 +165,10 @@ pub(super) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Resu
 pub(super) fn parse_keep_peer(
     metadata: &[u8],
     fallback: SocketAddr,
-    expected_domain: Option<&str>,
-) -> io::Result<SocketAddr> {
+    expected_domain: crate::proxy::addr::ReplyDomain<'_>,
+) -> io::Result<Option<SocketAddr>> {
     if metadata.len() == 4 {
-        return Ok(fallback);
+        return Ok(Some(fallback));
     }
     if metadata.len() < 8 || metadata[4] != NETWORK_UDP {
         return Err(io::Error::new(
@@ -194,19 +194,25 @@ pub(super) fn parse_keep_peer(
         }
         ATYP_DOMAIN if metadata.len() >= 9 && metadata.len() == 9 + metadata[8] as usize => {
             let domain = &metadata[9..];
-            if !expected_domain
-                .is_some_and(|expected| domain.eq_ignore_ascii_case(expected.as_bytes()))
-            {
-                return Err(io::Error::new(
+            match expected_domain.peer(fallback, domain, port) {
+                Some(peer) => Ok(peer),
+                None if port != fallback.port()
+                    && expected_domain
+                        .name
+                        .is_some_and(|name| name.as_bytes().eq_ignore_ascii_case(domain)) =>
+                {
+                    return Ok(None);
+                }
+                None => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "XUDP KEEP response domain differs from the requested target",
-                ));
+                )),
             }
-            Ok(SocketAddr::new(fallback.ip(), port))
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "XUDP KEEP metadata has a truncated or unknown address",
         )),
     }
+    .map(Some)
 }

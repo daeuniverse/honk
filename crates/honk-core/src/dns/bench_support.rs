@@ -1,55 +1,41 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use async_trait::async_trait;
-use honk_config::Config;
-use tokio::sync::Mutex;
-
-use super::cache::{CacheKey, DnsCache, OperationKind};
-use super::forwarder::{DnsForwarder, DnsUpstreamPool};
-use super::planner::{RequestScope, UpstreamTag};
-use super::policy::PolicyId;
-use super::projection::{ProjectionReplacementBenchmark, RoutingProjectionSnapshot};
-use super::query::{IngressProfile, QueryContext};
-use super::routing::DnsRouter;
-use super::runtime::{
-    DnsRuntime, DnsRuntimeParts, DnsServiceProvider, RuntimeGeneration, RuntimeTransport,
+use super::{
+    DnsResources,
+    projection::{ProjectionReplacementBenchmark, RoutingProjectionSnapshot},
+    runtime::{DnsRuntime, DnsRuntimeParts, DnsServiceProvider, RuntimeGeneration},
 };
 use crate::routing::Router;
+use honk_config::Config;
+use honk_dns::{
+    cache::{CacheKey, KeyIdentity},
+    query::{IngressProfile, QueryContext},
+};
 
 pub struct CacheKeyBenchmarkInput {
     query: QueryContext,
-    policy_id: PolicyId,
-    scope: RequestScope,
+    resources: Arc<DnsResources>,
 }
-
 impl CacheKeyBenchmarkInput {
-    pub fn parse(raw_query: &[u8]) -> Self {
-        let config = Config::default();
+    pub fn parse(wire: &[u8]) -> Self {
         Self {
             query: QueryContext::parse_with_profile(
-                raw_query,
+                wire,
                 IngressProfile::Udp {
                     advertised_size: 1232,
                 },
             )
-            .expect("benchmark query"),
-            policy_id: PolicyId::from_config(&config.dns).expect("benchmark policy"),
-            scope: RequestScope::Upstream(
-                UpstreamTag::new("default").expect("benchmark upstream tag"),
-            ),
+            .unwrap(),
+            resources: DnsResources::for_config(&Default::default()).unwrap(),
         }
     }
-
-    pub fn build(&self) -> usize {
-        CacheKey::new(
-            &self.query,
-            Some(self.policy_id.clone()),
-            self.scope.clone(),
-            OperationKind::Resolve,
-        )
-        .wire_identity()
-        .len()
+    pub fn build(&self) -> CacheKey {
+        CacheKey {
+            identity: KeyIdentity::new(&self.query, self.resources.pipeline.policy),
+            resolve_cache_id: self.resources.pipeline.resolve_cache_id("default").unwrap(),
+            asis_dst: None,
+        }
     }
 }
 
@@ -81,7 +67,7 @@ impl ProjectionBenchmark {
             outbound: honk_config::routing::RoutingOutbound::Simple("direct".to_owned()),
             priority: 1,
             must: false,
-            mark: 0,
+            mark: None,
         };
         let matcher = Arc::new(Router::new(&[rule], "direct").expect("benchmark router"));
         let snapshot = Arc::new(RoutingProjectionSnapshot::new(1, matcher));
@@ -112,20 +98,15 @@ pub struct RuntimeBenchmark {
 }
 
 struct RuntimeShared {
-    cache: Arc<Mutex<DnsCache>>,
-    dns_router: Arc<DnsRouter>,
+    resources: Arc<DnsResources>,
     router: Arc<Router>,
 }
 
 impl RuntimeBenchmark {
     pub fn new() -> Self {
         let config = Config::default();
-        let cache = Arc::new(Mutex::new(DnsCache::new(32)));
-        let dns_router =
-            Arc::new(DnsRouter::new_from_dns_config(&config.dns).expect("benchmark DNS router"));
         let shared = RuntimeShared {
-            cache,
-            dns_router,
+            resources: DnsResources::for_config(&config.dns).unwrap(),
             router: Arc::new(Router::from_config(&config.routing).expect("benchmark router")),
         };
         let initial = runtime(&shared, 1);
@@ -169,7 +150,7 @@ pub fn record_observability_event() {
 /// Validate a raw UDP query and return its derived advertised size.
 #[doc(hidden)]
 pub fn validate_udp_query_profile(raw: &[u8]) -> u16 {
-    match super::query::validate_exact_dns_query(raw)
+    match honk_dns::query::validate_exact_dns_query(raw)
         .expect("benchmark query")
         .ingress()
     {
@@ -189,32 +170,12 @@ pub fn observability_snapshot_checksum() -> u64 {
 fn runtime(shared: &RuntimeShared, generation: u64) -> Arc<DnsRuntime> {
     DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(generation),
-        forwarder: Arc::new(DnsForwarder::new(
-            Arc::new(UnusedPool),
-            Arc::clone(&shared.cache),
-            Arc::clone(&shared.dns_router),
-        )),
+        resources: shared.resources.clone(),
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(
             generation,
             Arc::clone(&shared.router),
         )),
         outbound_runtime: None,
-        transport: Arc::new(NoopTransport),
+        transport: shared.resources.pool.clone(),
     })
-}
-
-struct UnusedPool;
-
-#[async_trait]
-impl DnsUpstreamPool for UnusedPool {
-    async fn query(&self, _: &str, _: &[u8]) -> anyhow::Result<Vec<u8>> {
-        unreachable!("benchmark runtime does not exchange DNS")
-    }
-}
-
-struct NoopTransport;
-
-#[async_trait]
-impl RuntimeTransport for NoopTransport {
-    async fn close(&self) {}
 }

@@ -1,8 +1,6 @@
 use super::*;
 use crate::dns::{
-    cache::DnsCache,
-    forwarder::{DnsForwarder, DnsUpstreamPool},
-    routing::DnsRouter,
+    fixtures::WireFixture,
     runtime::{
         DnsRuntime, DnsRuntimeParts, RoutingProjectionSnapshot, RuntimeGeneration, RuntimeTransport,
     },
@@ -27,13 +25,12 @@ async fn state_with_control(mut config: Config) -> (NativeState, crate::control:
 
     config.ensure_builtin_nodes();
     let resolver = crate::dns::DnsResolver::new(&config.dns).unwrap();
-    let forwarder = resolver.forwarder();
-    let mut control = crate::control::ControlPlane::new(
+    let forwarder = resolver.service().resources();
+    let mut control = crate::control::ControlPlane::new_with_dns(
         config,
         Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
         crate::routing::Router::new(&[], "direct").unwrap(),
         Arc::new(crate::proxy::ProxyRegistry::default_resolver().unwrap()),
-        resolver,
         forwarder,
     )
     .unwrap();
@@ -51,7 +48,7 @@ async fn state_with_control(mut config: Config) -> (NativeState, crate::control:
 
 fn publish_dns<P>(state: &NativeState, pool: Arc<P>, dns: &honk_config::dns::DnsConfig)
 where
-    P: DnsUpstreamPool + RuntimeTransport + 'static,
+    P: WireFixture + RuntimeTransport + 'static,
 {
     let provider = state.dns.provider().unwrap();
     let generation = provider.current_generation().get() + 1;
@@ -64,16 +61,16 @@ fn dns_runtime<P>(
     dns: &honk_config::dns::DnsConfig,
 ) -> Arc<DnsRuntime>
 where
-    P: DnsUpstreamPool + RuntimeTransport + 'static,
+    P: WireFixture + RuntimeTransport + 'static,
 {
-    let forwarder = Arc::new(DnsForwarder::new(
-        pool.clone(),
-        Arc::new(tokio::sync::Mutex::new(DnsCache::new(8))),
-        Arc::new(DnsRouter::new_from_dns_config(dns).unwrap()),
-    ));
+    let forwarder = {
+        let mut dns = honk_config::dns::DnsConfig::clone(dns);
+        dns.cache.max_size = 8;
+        crate::dns::fixtures::scripted(dns, pool.clone())
+    };
     DnsRuntime::new(DnsRuntimeParts {
         generation: RuntimeGeneration::new(generation),
-        forwarder,
+        resources: forwarder,
         routing_projection: Arc::new(RoutingProjectionSnapshot::new(
             generation,
             Arc::new(crate::routing::Router::new(&[], "direct").unwrap()),
@@ -221,9 +218,11 @@ async fn configured_nondefault_http_port_survives_request_drop_and_replay() {
     .await;
     waiting.await.unwrap();
     // Removing today's catalog target cannot invalidate retained idempotent replay.
-    let mut config = (**state.config.read().await).clone();
+    let mut config = (*state.published.load().config.clone()).clone();
     config.nodes.clear();
-    *state.config.write().await = Arc::new(config);
+    state
+        .published
+        .update_for_test(|g| g.config = Arc::new(config));
     let replay = body(
         create(
             &state,
@@ -386,7 +385,7 @@ async fn native_udp_probe_cannot_measure_a_tcp_only_leaf_via_group_exit() {
     config.global.udp_check_dns = Some(vec!["127.0.0.1:53".into()]);
     let state = state(config).await;
     {
-        let manager = state.group_manager.read();
+        let manager = state.published.load().group_manager.clone();
         let routes = manager.selection_plan_for_target(
             "child",
             &ScoreSelectionContext::aggregate(

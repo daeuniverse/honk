@@ -6,6 +6,8 @@ on:
     paths:
       - "crates/honk-config/**"
       - "crates/honk-core/**"
+      - "crates/honk-matcher/**"
+      - "crates/honk-dns/**"
       - "crates/honk-outbound/**"
       - "crates/honk-ebpf-common/**"
       - "crates/honk-nfqueue/**"
@@ -82,7 +84,10 @@ jobs:
           sudo install -D -m 0644 "$geo_dir/geoip.dat" /etc/dae/geoip.dat
       - name: Install the candidate harness into main
         run: |
-          cp candidate/crates/honk-core/benches/reload.rs baseline/crates/honk-core/benches/reload.rs
+          # A pre-D14 baseline cannot link the candidate's DNS crate.
+          if test -d baseline/crates/honk-dns || ! test -f baseline/crates/honk-core/benches/reload.rs; then
+            cp candidate/crates/honk-core/benches/reload.rs baseline/crates/honk-core/benches/reload.rs
+          fi
           # Compare both revisions with the candidate's compiler.
           cp candidate/rust-toolchain.toml baseline/rust-toolchain.toml
           python3 - <<'PY'
@@ -102,15 +107,34 @@ jobs:
               text = text.replace('path = "src/main.rs"', 'path = "src/main.rs"\nbench = false')
           manifest.write_text(text)
 
-          # Keep the workload identical; adapt only the old reload call signature.
+          # A pre-D14 harness needs its own DNS fixture but the same measured driver.
+          harness = Path("baseline/crates/honk-core/benches/reload.rs")
+          text = harness.read_text()
+          if not Path("baseline/crates/honk-dns").is_dir():
+              candidate = Path("candidate/crates/honk-core/benches/reload.rs").read_text()
+              driver = r"(?ms)^    fn reload\(&self, config: Config\) \{\n(.*?)^    \}$"
+              (old,) = re.findall(driver, text)
+              (pinned,) = re.findall(driver, candidate)
+              wrapped = "reload(&self.control_plane, config)"
+              direct = "self.control_plane.reload_runtime_config(config)"
+              if text.count(old) != 1 or f"std::pin::pin!({wrapped})" not in pinned:
+                  raise SystemExit("reload benchmark driver changed")
+              # Before diagnostics, the fixture called the one-argument API directly.
+              future = direct if direct in old else wrapped
+              pinned = pinned.replace(wrapped, future)
+              by_value = f"assert!(self.runtime.block_on({future}));"
+              if old != pinned and "".join(old.split()) != by_value.replace(" ", ""):
+                  raise SystemExit("unexpected baseline reload driver")
+              text = text.replace(old, pinned)
+
+          # Adapt only the old reload call signature.
           api = Path("baseline/crates/honk-core/src/control/reload/transaction.rs").read_text()
           legacy_reload = r"pub async fn reload_runtime_config\(\s*&self,\s*new_config:\s*Config,?\s*\)"
-          if re.search(legacy_reload, api):
-              harness = Path("baseline/crates/honk-core/benches/reload.rs")
-              text = harness.read_text()
-              call = "reload_runtime_config(config, Default::default())"
+          call = "reload_runtime_config(config, Default::default())"
+          if re.search(legacy_reload, api) and call in text:
               assert text.count(call) == 1, "reload benchmark adapter changed"
-              harness.write_text(text.replace(call, "reload_runtime_config(config)"))
+              text = text.replace(call, "reload_runtime_config(config)")
+          harness.write_text(text)
           PY
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

@@ -42,6 +42,38 @@ dns {
 }
 ```
 
+
+## 解析器管线
+
+Tier 0 保留旧 `routing.request` 和 `routing.response`。Tier 1 可增加命名解析器而不替换这两张表。Tier 2 使用扁平的客户端 `routing`，节点域名另走 `node_host`。即使跨 include，也不能混写新旧路由、旧缓存标量与 `cache {}`，或旧请求 `subtag()` 与 `node_host`。
+
+```dae
+dns {
+    cache { size: 10000 }
+    upstream {
+        primary: 'udp://192.0.2.53:53' -> direct
+        backup: 'tcp://192.0.2.54:53' -> direct
+    }
+    resolver {
+        local {
+            upstream: fallback(primary, backup, wait: 150ms)
+            ttl: 60..300
+        }
+        local_v4: local -> prefer(ipv4)
+    }
+    node_host { qname(suffix: nodes.example) -> primary }
+    routing {
+        qtype(https, svcb) -> reject(nodata)
+        ingress(bind) -> local_v4
+        fallback: local
+    }
+}
+```
+
+解析器与上游共用一个不区分 ASCII 大小写的命名空间；`default` 可作上游名，不能作解析器名。解析器可写成 `key: value` 块，也可写成阶段链。续行从带空格的 `->` 开始，允许中间只有注释，不允许空行。`response {}` 判断实际返回的应答，其中 `upstream(name)` 匹配叶子上游。`fallback` 可在 `wait` 后发起并发备用请求；`parallel` 并发启动可用分支。引用不能成环，最大深度 8，最多 4 个并发叶子。
+
+显式写 `cache {}` 时，默认值为 `size: 10000`、`ttl: 0`（保留报文 TTL）、`neg_ttl: 300`、`stale_ttl: 30`、`stale_retention: 3600`、`persist: true`。省略该块沿用旧的 600 秒 TTL。修改有效容量必须重启。解析器 TTL 优先于 `fixed_domain_ttl`，再取缓存默认值。`cache(off)` 绕过复用；`project(off)` 独立禁止路由投影。仅 `prefer` 或 `project` 不同的包装器共享缓存条目，解析链不同则隔离。不同于旧响应规则，Tier 2 的 `reject` 和 `drop_qtype` 不缓存也不清除路由事实。`reply` 默认不投影，也不清除地址族。
+
 ## 字段
 
 | Key | 默认值 | 含义 |
@@ -64,7 +96,7 @@ SIGHUP reload 会把 `bind` 的主机、端口或传输集合变化当作需重�
 
 ## 独立 listener（`bind`）
 
-独立 listener 用主机网络命名空间里的普通 socket，不设置 bypass mark。关掉它不影响透明 TCP/UDP 53 端口拦截；透明路径遵循[流量规则所有权](./routing.md#出站目标与-must)。
+独立监听使用普通 host-netns socket。TUN 和启用 Host 出口的 XDP 在 bind/listen 前必须设置并回读有效的 `global.so_mark_from_dae`，accepted TCP 继承它；两者均在捕获前预备已启用的监听地址。独立 TUN DNS 始终在 plain 域学习，包括回环客户端。XDP Host 的回环客户端使用活动出口共享的 Host 事实域，其他客户端使用独立监听域。所有 Host 出口离线时，回环查询仍有应答，但不发布 Host 事实。持久 TCP 每帧重查准入。其他 XDP、TC 和普通嵌入保留原先不打 mark 的独立监听。
 
 | 值 | 结果 |
 | --- | --- |
@@ -80,7 +112,7 @@ SIGHUP reload 会把 `bind` 的主机、端口或传输集合变化当作需重�
 
 listener 归进程所有。SIGHUP reload 接受语义等价的不同写法；但主机、端口或传输集合只要变了，就算需重启项，SIGHUP 会拒绝。通配绑定或绑在 LAN 侧会暴露一个无认证的递归解析器，必须用主机防火墙限制来源，绝不能发布到不可信网络。
 
-监听 `:53` 不会抢在 LAN 流量策略之前收到查询。即使 dnsmasq 或 `dns.bind` 占着这个 socket，不带 `must` 的 LAN TCP/UDP53 查询仍然进入 honk 透明 DNS。主机 loopback 上的查询，以及显式原生 `direct(must)` 交付的查询，仍能到达这个普通 listener；见[listener 矩阵](../design/dns.md#dns-所有权状态机)。
+TC 上监听 `:53` 不会抢先于 LAN 流量策略接收查询：即使 dnsmasq 或 `dns.bind` 占用 socket，非 `must` 的 LAN TCP/UDP53 仍进入 honk 透明 DNS。Host-loopback 与显式 native `direct(must)` 仍可到达普通 listener，见[监听器矩阵](../design/dns.md#dns-所有权状态机)。TUN 的系统 local RPDB rule 在捕获前处理本地目的；被捕获的 Direct 使用 Endpoint relay，不是 TC native 投递。
 
 ```dae
 dns {
@@ -282,7 +314,7 @@ DNS 的 `sip()` 和 `ip()` 共用同一个 IP/CIDR 解码器。裸 IPv4 和 IPv6
 
 ### 节点服务器域名
 
-节点服务器域名经 `global.bootstrap_resolver`、`/etc/hosts` 和系统 nameserver 解析，不走 DNS 路由。含 `subtag(...)` 的 request 规则会接管匹配订阅里节点的服务器域名，XHTTP 下载域名也包括在内：
+在 Tier 0/1，含 `subtag(...)` 的请求规则可接管匹配订阅的节点服务器域名，包括 XHTTP 下载域名：
 
 ```dae
 dns {
@@ -300,15 +332,15 @@ dns {
 ```
 
 - 代理链本身没有服务器域名；各物理节点的域名保留各自的订阅标签。
-- 节点域名只匹配含 `subtag()` 的规则；普通规则、fallback 和没匹配上的域名仍走 bootstrap 解析。其他查询不带订阅，对它们来说 `subtag()` 和 `!subtag()` 都是 false。
+- 旧请求 fallback 不接管节点。`node_host` 的显式 fallback 只接管索引中的物理节点域名；省略时未命中交给 bootstrap。静态节点不带订阅，`subtag` 及其否定都不匹配。
 - 被接管的查询只发往选中的上游，遵守 `strategy` 和 `use_host`，不走缓存和 response 规则，也不回退：查询失败就表示物理节点连接或探测连接失败。
 - 接管按域名生效，不是端到端的下载目标解析策略。下载时为选路而预先解析 URL 域名，只是尽力而为；代理下载的 URL 域名仍由代理解析，而承载代理自身的节点服务器解析遵守这条规则。显式使用 bootstrap 解析器的下载绕过这个 hook。
 - tag 属于主机名，不属于节点：不同订阅里共用同一主机名的节点，各自的 tag 会合并，所以第一条匹配的规则就为这个主机名选定一个上游。
-- 这条规则只能和 `qname()` 组合，而且所选上游的每条声明都必须是 `-> direct`，否则校验报错：`subtag-dns-condition`、`subtag-dns-action` 或 `subtag-dns-upstream-route`。
+- 旧 `subtag` 规则只能与 `qname` 组合。`node_host` 目标可达的每个叶子上游都必须显式声明 `-> direct`，可用 ECS、超时、并发和备用分支，不接受缓存、视图、hosts、合成应答及响应阶段。
 - 上游自身的域名、ECH 发现和离线 `delay` 子命令仍使用 bootstrap 解析器。
 - 域名匹配到 `use_host` 中的[别名](#hosts-快照use_host)时，honk 改为解析别名目标。别名链停在地址条目上，就直接用这些地址；否则把目标域名当作节点域名解析，也就是交给接管该目标的 `subtag()` 规则，没有接管就走 bootstrap。直接匹配原始域名的地址条目不会经这个 hook 接管；honk 用的是别名链终点的地址条目。所有被接管的查询，包括本地地址结果和 bootstrap 目标，都遵守 DNS 运行时 admission 与取消机制。目标或 subtag 路径一旦选定，该路径失败就是最终结果。查询执行前 reload 删掉了这个别名时，原域名按没有别名的情况解析。
 - 别名匹配所有交给 bootstrap 解析器的域名，不限于节点服务器域名：没有指定显式 bootstrap 解析器的订阅、Geo 数据和外部 UI 下载的 URL 域名，SOCKS5 节点的 UDP 中继域名，以及健康检查、延迟测试、连通性探测和内部解析回退到 bootstrap 时的域名。DNS 上游自身的域名和 ECH 发现不走这个 hook。
-- 每个 DNS generation 根据订阅 tag 和有序规则，预先算出节点域名的策略结果，包括没匹配上的结果。用到这些结果时，原生流追踪会以 `not_instrumented` 标成 `partial`：节点域名的规则决策证据还没有采集。
+- 流记录显示本代实际采用的节点规则、索引未命中、别名或权威失败。`bootstrap::query_ech_config` 直接使用全局 bootstrap 解析器，不查此表。
 
 ### Request 动作
 
@@ -321,7 +353,9 @@ dns {
 
 两个路由块都接受 `default:` 作为 `fallback:` 的旧版别名。
 
-代表已通过 admission 的流执行、带有来源的查询，没有拦截时得到的 DNS 服务器原始目的地址。如果它的 request 策略选了 `asis`，解析按 fail-closed 处理，绝不会退回到兼容的默认上游。
+带客户端来源的查询没有被截获的 DNS 服务器目的地址。普通查询需要 `asis` 时按失败处理。只有嗅探域名验证可以补查实际缺少目的地址的 A 或 AAAA 子查询，且请求 `fallback` 必须能为该类型选到命名上游。补查绕过共享缓存，不发布路由事实，不使用 bootstrap DNS，也不默认选择第一个上游。
+
+对于私网、回环、链路本地、未指定、多播、有限广播或共享地址（`100.64.0.0/10`），验证不发出额外查询；IPv4 映射地址也按此判断。同族精确匹配记为 `matched`；缺少原始目的地址且不能补查记为 `unavailable`。只要尝试过补查，仅有异族答案就记为 `failed`，不能据此信任嗅探域名。
 
 原生 `direct(must)` 的绕过与 `asis` 重新查询不同；见[DNS 来源/NAT 与投影限制](../design/dns.md#入口路径)。
 
@@ -365,7 +399,9 @@ dns {
 
 ### bootstrap 拨号顺序
 
-同一策略也控制上游主机名的 bootstrap 查询与拨号顺序。域名上游的 bootstrap 解析结果按 DNS generation 缓存（TTL 钳制在 30–300 秒，带 stale 回退，并在网络变化或全量 DNS 缓存清空时标记待刷新；见[上游 bootstrap 解析与缓存](../design/dns.md#上游-bootstrap-解析与缓存)）。`both` 和 `preferipv4` 先拨 IPv4，`preferipv6` 先拨 IPv6；在各自地址族内，honk 会把最近一次成功的地址提前，但不会覆盖偏好地址族。TCP、DoT、DoH、DoQ、DoH3 以及经代理承载的 DNS，在拨号失败后会继续试后面的地址。直连 UDP 把那唯一一次重试优先给另一个地址族，再考虑同族的其他地址，并复用连接成功的 socket。`ipv4only` 和 `ipv6only` 只在兼容格式里可用，对上游主机名只查询并拨号对应地址族。
+方括号中只能写 IPv6 字面量，例如 `[2001:db8::1]:853`。同池的具名上游复用正地址 5–300 秒。bootstrap 发包和重试与 DNS 交换共用每次执行 12 次尝试的限额；即使只查单族，每轮解析器也预留两个 socket 额度。
+
+同一策略也决定上游主机名经 bootstrap 解析后的拨号顺序。`both` 和 `preferipv4` 先拨 IPv4，`preferipv6` 先拨 IPv6。TCP、DoT、DoH、DoQ、DoH3 以及经代理承载的 DNS，在拨号失败后会继续试后面的地址。直连 UDP 把那唯一一次重试优先给另一个地址族，再考虑同族的其他地址，并复用连接成功的 socket。`ipv4only` 和 `ipv6only` 只在兼容格式里可用，会把上游拨号候选限制在对应地址族。
 
 ## 缓存与固定 TTL
 
@@ -436,7 +472,7 @@ Request 路由在缓存查询之前执行。查询除事务 ID 外完全相同�
 
 honk 只在缓存应答时改写回复 TTL；不可缓存的查询，或者 `optimistic_cache: false` 时，保留上游 TTL。除 `NXDOMAIN` 和 `SERVFAIL` 外的失败码，例如 `REFUSED`，按 `optimistic_cache_ttl` 处理，默认缓存 600 秒。
 
-即使响应策略 `reject` 把回复换成合成的 NOERROR，缓存生命周期仍按原始上游应答的分类、响应码和 TTL 决定。所以被拒绝的 REFUSED 保留失败响应码的 TTL 规则；没有配置 TTL 或固定 TTL 覆盖时，被拒绝的 NOERROR 正应答用原始 TTL。
+旧响应路由：即使响应策略 `reject` 把回复换成合成的 NOERROR，缓存生命周期仍按原始上游应答的分类、响应码和 TTL 决定。所以被拒绝的 REFUSED 保留失败响应码的 TTL 规则；没有配置 TTL 或固定 TTL 覆盖时，被拒绝的 NOERROR 正应答用原始 TTL。
 
 缓存命中时，报文里的记录 TTL 不会递减。这种改写只发生在内存里，已保存的持久化行不会被删。
 
@@ -446,7 +482,7 @@ NXDOMAIN 的缓存时间是 `min(SOA TTL, SOA MINIMUM, 300)` 秒。缺少 SOA，
 
 这里的 NODATA 指没有 answer 记录的 NOERROR 应答，即 `ANCOUNT=0`。answer 非空时，honk 仍把它归为正应答，只含 CNAME/DNAME 的也算。NODATA 的完整报文留在正缓存槽里，生命周期是 `min(SOA TTL, SOA MINIMUM, 300)` 秒。非零的 `fixed_domain_ttl` 优先于 SOA 和上限，即使缺 SOA 也生效。没有这个覆盖值时，缺 SOA 或生命周期为零的 NODATA 和 NXDOMAIN 一样处理：移除精确缓存槽，新应答不保留。
 
-缓存的 NODATA 仍能作为过期应答返回；过期应答改写的是 SOA 记录 TTL，不是 SOA MINIMUM。对上游 NODATA 套用响应策略 `reject`，会生成空的 NOERROR 报文；它的缓存生命周期按同样的 TTL 规则算，SOA 取被拒绝的应答，不取合成报文。后续请求在这个生命周期内复用合成应答。
+旧响应路由：缓存的 NODATA 仍能作为过期应答返回；过期应答改写的是 SOA 记录 TTL，不是 SOA MINIMUM。对上游 NODATA 套用响应策略 `reject`，会生成空的 NOERROR 报文；它的缓存生命周期按同样的 TTL 规则算，SOA 取被拒绝的应答，不取合成报文。后续请求在这个生命周期内复用合成应答。
 
 ### serve-stale 与刷新
 

@@ -138,17 +138,16 @@ pub(super) async fn run_tcp_admission_scaler(
     }
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 pub(super) fn disable_nfqueue_for_startup(config: &mut Config, enabled: &mut bool) {
     config.global.nfqueue_enable = false;
     *enabled = false;
 }
 
 pub(super) struct OutboundHealthPublisher {
-    ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
-    config: Arc<RwLock<Arc<Config>>>,
+    ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
+    published: WeakPublishedGeneration,
     routing_plan: routing_matcher::SharedRoutingPlan,
-    group_manager: SharedGroupManager,
     alive_set: Arc<AliveDialerSet>,
     /// Per-group bitmask of datapath slots last computed as not alive, so only
     /// transitions are logged. Reloads republish connectivity without this
@@ -181,17 +180,15 @@ fn group_slot_flipped(
 
 impl OutboundHealthPublisher {
     pub(super) fn new(
-        ebpf: Arc<RwLock<Box<dyn EbpfBackend>>>,
-        config: Arc<RwLock<Arc<Config>>>,
+        ebpf: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>>,
+        published: WeakPublishedGeneration,
         routing_plan: routing_matcher::SharedRoutingPlan,
-        group_manager: SharedGroupManager,
         alive_set: Arc<AliveDialerSet>,
     ) -> Self {
         Self {
             ebpf,
-            config,
+            published,
             routing_plan,
-            group_manager,
             alive_set,
             dead_slots: parking_lot::Mutex::default(),
         }
@@ -202,23 +199,22 @@ impl OutboundHealthPublisher {
         dependency: Option<uuid::Uuid>,
         raw_slot: Option<(u32, u32)>,
     ) {
-        if raw_slot.is_none() {
-            let manager = self.group_manager.read();
-            if !manager.has_exits() && !manager.has_udp_route_health() {
-                return;
-            }
-        }
-        // The same fence publishes the manager and the compiled numeric slots.
-        // Manager-only reloads may reorder config without changing those slots.
-        let config = self.config.read().await;
         let mut backend = self.ebpf.write().await;
-        let group_manager = self.group_manager.read().clone();
         let routing_plan = self.routing_plan.read();
+        let Some(current) = self.published.upgrade() else {
+            return;
+        };
+        let config = &current.config;
+        let group_manager = &current.group_manager;
+        if raw_slot.is_none() && !group_manager.has_exits() && !group_manager.has_udp_route_health()
+        {
+            return;
+        }
         let mut slots = self.dead_slots.lock();
         let (generation, dead_slots) = &mut *slots;
         // The held Weak keeps the old allocation, so its address cannot be reused.
-        if !std::ptr::eq(generation.as_ptr(), Arc::as_ptr(&*config)) {
-            *generation = Arc::downgrade(&*config);
+        if !std::ptr::eq(generation.as_ptr(), Arc::as_ptr(config)) {
+            *generation = Arc::downgrade(config);
             dead_slots.clear();
         }
         for &(outbound_idx, ref name) in &routing_plan.plan.group_slots {
@@ -239,7 +235,7 @@ impl OutboundHealthPublisher {
                     let alive = if raw_slot == Some((domain, ipver)) {
                         reload::group_datapath_alive(
                             group,
-                            &group_manager,
+                            group_manager,
                             &self.alive_set,
                             probe_domain,
                             ip_version,
@@ -287,7 +283,7 @@ impl OutboundHealthPublisher {
 }
 
 impl ControlPlane {
-    #[cfg(feature = "ebpf")]
+    #[cfg(feature = "legacy-tc")]
     pub(super) async fn degrade_nfqueue_startup(
         &mut self,
         enabled: &mut bool,
@@ -299,55 +295,36 @@ impl ControlPlane {
         );
         self.pending_udp_verdicts = None;
         self.startup_downgrades.record_nfqueue_unavailable();
-        let mut config = self.config.write().await;
-        disable_nfqueue_for_startup(Arc::make_mut(&mut config), enabled);
+        let _reload = self.reload_lock.lock().await;
+        let current = self.published.load();
+        let mut next = (*current).clone();
+        disable_nfqueue_for_startup(Arc::make_mut(&mut next.config), enabled);
+        self.published.publish(next);
     }
 
-    #[cfg(feature = "ebpf")]
-    pub(in crate::control) async fn warn_lan_self_protection(&self) {
-        if !daens_netns_exists() {
-            return;
-        }
-        // The caller holds reload_lock; never retain Config's guard while awaiting Router.
-        let config = self.config.read().await.clone();
-        let planned_config = Arc::clone(&config);
-        let interfaces = match tokio::task::spawn_blocking(move || {
-            crate::ebpf::interface::read_and_plan(
-                &planned_config.global.lan_interface,
-                &planned_config.global.wan_interface,
-            )
-            .map(|(_, plan)| plan.lan_roots)
-        })
-        .await
-        {
-            Ok(Ok(interfaces)) => interfaces,
-            result => {
-                debug!(
-                    ?result,
-                    "skip LAN self-protection warning: interface plan unavailable"
-                );
-                return;
-            }
-        };
-        if interfaces.is_empty() {
-            return;
-        }
-        let addresses = config.local_direct_cidrs();
-        let router = self.router.read().await;
-        let unconfirmed: Vec<_> = addresses
-            .into_iter()
-            .filter(|cidr| {
-                crate::routing::parse_ip_net_str(cidr)
-                    .is_some_and(|network| !router.confirms_lan_self_protection(network.addr()))
-            })
-            .collect();
-        if !unconfirmed.is_empty() {
-            warn!(
-                lan_interfaces = ?interfaces,
-                local_addresses = ?unconfirmed,
-                "LAN self-protection coverage could not be confirmed; review explicit direct(must) rules for management access, excluding port 53 if transparent DNS is intended; configured routing is unchanged"
-            );
-        }
+    pub(in crate::control) async fn apply_runtime_mode(
+        &self,
+        request: client::ModeRequest,
+    ) -> Result<crate::mode::ModeState, client::ControlError> {
+        let _reload = self.reload_lock.lock().await;
+        let flags = self
+            .datapath_flags
+            .get()
+            .ok_or(client::ControlError::NotFound)?;
+        let phase = self
+            .phase
+            .as_ref()
+            .ok_or(client::ControlError::Unavailable)?;
+        phase
+            .borrow()
+            .mode_write_status(&self.shutdown_requested, self.is_datapath_healthy())?;
+        let native = self
+            .native
+            .as_ref()
+            .ok_or(client::ControlError::Unavailable)?;
+        let config = self.published.load().config.clone();
+        crate::mode::apply_mode_request(&config, &native.catalog.snapshot().groups, flags, request)
+            .await
     }
 
     pub(in crate::control) async fn dispatch_control_command(
@@ -357,25 +334,9 @@ impl ControlPlane {
         subscription_authorizations: &mut crate::subscription::SubscriptionAuthorizations,
     ) -> bool {
         match command {
-            #[cfg(all(feature = "native-api", feature = "clash-api"))]
             ControlCommand::SetRuntimeMode { request, reply } => {
-                let _reload = self.reload_lock.lock().await;
-                let config = self.config.read().await;
-                let result =
-                    if let (Some(native), Some(flags)) = (&self.native, &self.datapath_flags) {
-                        crate::mode::apply_mode_request(
-                            &config,
-                            &native.catalog.snapshot().groups,
-                            flags,
-                            request,
-                        )
-                        .await
-                    } else {
-                        Err(super::client::ControlError::Unavailable)
-                    };
-                let _ = reply.send(result);
+                let _ = reply.send(self.apply_runtime_mode(request).await);
             }
-            #[cfg(any(feature = "native-api", feature = "clash-api"))]
             ControlCommand::SetSelector { request, reply } => {
                 let result = self.apply_selector_request(request).await;
                 let _ = reply.send(result);
@@ -384,9 +345,7 @@ impl ControlPlane {
                 request_id,
                 config,
                 diagnostics,
-                #[cfg(feature = "native-api")]
                 sources,
-                #[cfg(feature = "native-api")]
                 expected_group_revision,
                 result,
             } => {
@@ -397,9 +356,7 @@ impl ControlPlane {
                         diagnostics,
                         drain,
                         subscription_authorizations,
-                        #[cfg(feature = "native-api")]
                         sources.as_deref(),
-                        #[cfg(feature = "native-api")]
                         expected_group_revision.as_deref(),
                     )
                     .await
@@ -412,7 +369,7 @@ impl ControlPlane {
                 };
                 let authorized = if outcome.accepted() {
                     info!(?outcome, "SIGHUP reload request {request_id} applied");
-                    let config = self.config.read().await;
+                    let config = self.published.load().config.clone();
                     subscription_authorizations.committed(&config.subscriptions)
                 } else {
                     info!("SIGHUP reload request {request_id} rejected");
@@ -468,7 +425,7 @@ impl ControlPlane {
                         (ReloadOutcome::Rejected, Some(error.diagnostic.code))
                     }
                 };
-                let config = self.config.read().await;
+                let config = self.published.load().config.clone();
                 let _ = result.send(crate::subscription::SubscriptionMergeReply {
                     outcome,
                     node_count: config
@@ -480,31 +437,40 @@ impl ControlPlane {
                     rejection,
                 });
             }
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            ControlCommand::Embedded(command) => self.embedded_command(command).await,
             ControlCommand::NetworkChanged => {
-                let _reload = self.reload_lock.lock().await;
-                let current = self.config.read().await.clone();
-                let client_subnet_auto = matches!(
-                    current.dns.client_subnet_mode(),
-                    Ok(Some(honk_config::dns::DnsClientSubnet::Auto { .. }))
-                );
-                let new_config = if client_subnet_auto {
+                let retry = self
+                    .network_refresh_retry
+                    .as_ref()
+                    .is_some_and(NetworkRetry::consume);
+                let snapshot = self.published.load();
+                let current = &snapshot.config;
+                let resources = self.dns_controller.resources();
+                resources.pool.invalidate();
+                let new_config = if !crate::dns::ecs_probe::targets(&current.dns).is_empty() {
                     let mut next = current.as_ref().clone();
-                    crate::dns::ecs::resolve_client_subnet(&mut next.dns).await;
-                    (next.dns.resolved_client_subnet != current.dns.resolved_client_subnet)
-                        .then_some(next)
+                    let prefixes =
+                        crate::dns::ecs_probe::resolve_client_subnet(&mut next.dns).await;
+                    (*prefixes != *resources.prefixes
+                        || next.dns.resolved_client_subnet != current.dns.resolved_client_subnet)
+                        .then_some((next, prefixes))
                 } else {
                     None
                 };
+                let _reload = self.reload_lock.lock().await;
+                self.dns_controller.resources().pool.invalidate();
                 let applied = match new_config {
+                    _ if !Arc::ptr_eq(&snapshot, &self.published.load()) => false,
                     Some(new_config) => {
                         info!("refreshing DNS ECS after network change");
                         match self
                             .apply_resolved_runtime_config_locked(
+                                &_reload,
                                 new_config,
                                 drain,
                                 crate::config_diagnostics::DiagnosticUpdate::Preserve,
                                 None,
-                                #[cfg(feature = "native-api")]
                                 None,
                             )
                             .await
@@ -516,28 +482,28 @@ impl ControlPlane {
                             }
                         }
                     }
-                    None => true,
+                    None => resources.pool.invalidate_for_network_change().await.is_ok(),
                 };
-                #[cfg(feature = "ebpf")]
+                #[cfg(feature = "legacy-tc")]
                 if applied {
                     self.warn_lan_self_protection().await;
+                }
+                if !retry {
+                    self.published.load().group_manager.notify_network_change();
                 }
                 drop(_reload);
                 if !applied {
                     warn!("network-triggered runtime refresh rejected");
-                    if self
-                        .network_refresh_retry
-                        .as_ref()
-                        .is_none_or(|retry| retry.is_finished())
+                    if !retry
+                        && self.network_refresh_retry.as_ref().is_none_or(|r| {
+                            r.task.is_finished()
+                                && r.pending.load(std::sync::atomic::Ordering::Relaxed) == 0
+                        })
                     {
                         self.network_refresh_retry =
                             Some(spawn_network_refresh_retry(self.command_sender()));
                     }
                 }
-                self.dns_controller
-                    .runtime_provider()
-                    .current()
-                    .invalidate_upstream_addrs();
                 self.alive_set.notify_network_change();
             }
             ControlCommand::Shutdown => return false,
@@ -549,19 +515,20 @@ impl ControlPlane {
         #[cfg(test)]
         self.connection_tracker.enable();
         ControlPlaneHandle {
-            config: self.config.clone(),
-            diagnostics: self.diagnostics.clone(),
+            published: self.published(),
+            #[cfg(test)]
+            routing_pause: self.routing_pause.clone(),
+            #[cfg(target_os = "linux")]
+            buffered_tun_scope: None,
             native: self.native.clone(),
-            router: self.router.clone(),
             proxy_registry: self.proxy_registry.clone(),
-            runtime_registry: self.runtime_registry.clone(),
             dns_resolver: self.dns_resolver.clone(),
-            group_manager: self.group_manager.clone(),
             stats: self.stats.clone(),
             ebpf: self.ebpf.clone(),
+            tc_kernel: self.tc_kernel.clone(),
             active_routing_plan: self.active_routing_plan.clone(),
             udp_pool: self.udp_pool.clone(),
-            #[cfg(feature = "ebpf")]
+            #[cfg(feature = "legacy-tc")]
             pending_udp_verdicts: self.pending_udp_verdicts.clone(),
             tcp_sniff_neg_cache: self.tcp_sniff_neg_cache.clone(),
             sniffer_pool: self.sniffer_pool.clone(),
@@ -569,6 +536,10 @@ impl ControlPlane {
             alive_set: self.alive_set.clone(),
             connection_pool: self.connection_pool.clone(),
             connection_tracker: self.connection_tracker.clone(),
+            uid: self
+                .uid_worker
+                .as_ref()
+                .and_then(|worker| worker.admission.clone()),
             tcp_flow_pins: self.tcp_flow_pins.clone(),
             retirement: Arc::clone(&self.retirement),
             mode_state: self.mode_state.clone(),
@@ -712,60 +683,5 @@ mod tests {
         assert!(!group_slot_flipped(&mut dead, "g", 0, true));
         assert!(!group_slot_flipped(&mut dead, "g", 5, false));
         assert!(group_slot_flipped(&mut dead, "g", 0, false));
-    }
-
-    #[tokio::test]
-    async fn network_changed_invalidates_upstream_bootstrap_addrs() {
-        use crate::dns::runtime::{
-            DnsRuntime, DnsRuntimeParts, RoutingProjectionSnapshot, RuntimeGeneration,
-            RuntimeTransport,
-        };
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct SpyTransport(Arc<AtomicUsize>);
-        #[async_trait::async_trait]
-        impl RuntimeTransport for SpyTransport {
-            async fn close(&self) {}
-            fn invalidate_upstream_addrs(&self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        let forwarder = crate::control::tests::support::udp_test_forwarder();
-        let mut plane = ControlPlane::new(
-            Config::default(),
-            Box::new(crate::ebpf::mock::MockEbpfBackend::new()),
-            Router::new(&[], "direct").unwrap(),
-            Arc::new(ProxyRegistry::new()),
-            DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
-            Arc::clone(&forwarder),
-        )
-        .unwrap();
-        let invalidations = Arc::new(AtomicUsize::new(0));
-        plane
-            .dns_controller
-            .runtime_provider()
-            .publish(DnsRuntime::new(DnsRuntimeParts {
-                generation: RuntimeGeneration::new(1),
-                forwarder,
-                routing_projection: Arc::new(RoutingProjectionSnapshot::new(
-                    1,
-                    Arc::new(Router::new(&[], "direct").unwrap()),
-                )),
-                outbound_runtime: None,
-                transport: Arc::new(SpyTransport(Arc::clone(&invalidations))),
-            }));
-        let mut auth = crate::subscription::SubscriptionAuthorizations::new(&[]).unwrap();
-        assert!(
-            plane
-                .dispatch_control_command(
-                    ControlCommand::NetworkChanged,
-                    &DrainTracker::new(),
-                    &mut auth
-                )
-                .await
-        );
-        assert_eq!(invalidations.load(Ordering::SeqCst), 1);
-        plane.dns_controller.shutdown(Duration::from_secs(2)).await;
     }
 }

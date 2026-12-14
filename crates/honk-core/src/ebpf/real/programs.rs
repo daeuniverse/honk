@@ -7,6 +7,7 @@ use aya::maps::{Map, MapData};
 use parking_lot::Mutex;
 
 use super::bindings::PreparedTcProgram;
+use crate::ebpf::common::syscall::map_data;
 use crate::ebpf::interface::TcProgram;
 
 pub(super) type KernelMaps = HashMap<String, Map>;
@@ -26,7 +27,6 @@ impl std::fmt::Debug for TcProgramPreparationFixture {
             .finish()
     }
 }
-#[cfg(feature = "native-api")]
 pub(crate) type ReceiveTracePreparation =
     Box<dyn FnOnce() -> Option<Arc<super::receive_trace::ReceiveTrace>> + Send>;
 
@@ -34,13 +34,10 @@ pub(crate) type ReceiveTracePreparation =
 pub(super) struct ProgramLoader {
     object: Mutex<Ebpf>,
     _maps: KernelMaps,
-    #[cfg(feature = "native-api")]
     trace: Mutex<TraceState>,
-    #[cfg(feature = "native-api")]
     trace_available: bool,
 }
 
-#[cfg(feature = "native-api")]
 #[derive(Default)]
 struct TraceState {
     result: Option<Option<Arc<super::receive_trace::ReceiveTrace>>>,
@@ -69,7 +66,7 @@ impl ProgramLoader {
     pub(super) fn new(
         mut object: Ebpf,
         mut maps: KernelMaps,
-        #[cfg(feature = "native-api")] trace_available: bool,
+        trace_available: bool,
     ) -> anyhow::Result<(Arc<Self>, KernelMaps)> {
         let names: Vec<_> = object.maps().map(|(name, _)| name.to_owned()).collect();
         for name in names {
@@ -80,7 +77,7 @@ impl ProgramLoader {
         let backend_maps = maps
             .iter()
             .map(|(name, map)| {
-                let data = super::syscall::map_data(map);
+                let data = map_data(map);
                 let duplicate = MapData::from_fd(data.fd().as_fd().try_clone_to_owned()?)?;
                 Ok((name.clone(), Map::from_map_data(duplicate)?))
             })
@@ -88,9 +85,7 @@ impl ProgramLoader {
         let loader = Arc::new(Self {
             object: Mutex::new(object),
             _maps: maps,
-            #[cfg(feature = "native-api")]
             trace: Mutex::new(TraceState::default()),
-            #[cfg(feature = "native-api")]
             trace_available,
         });
         Ok((loader, backend_maps))
@@ -120,7 +115,6 @@ impl ProgramLoader {
         })
     }
 
-    #[cfg(feature = "native-api")]
     pub(super) fn prepare_receive_trace(self: &Arc<Self>) -> ReceiveTracePreparation {
         let loader = Arc::clone(self);
         Box::new(move || {
@@ -142,7 +136,7 @@ impl ProgramLoader {
                 );
                 None
             } else {
-                let result = super::btf::load_kernel().and_then(|(_, btf)| {
+                let result = crate::ebpf::common::btf::load_kernel().and_then(|(_, btf)| {
                     super::receive_trace::ReceiveTrace::attach(
                         &mut object,
                         &btf,
@@ -171,7 +165,6 @@ impl ProgramLoader {
         })
     }
 
-    #[cfg(feature = "native-api")]
     pub(super) fn close_receive_trace(&self) {
         let result = {
             let mut state = self.trace.lock();

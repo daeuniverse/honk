@@ -10,44 +10,82 @@ use honk_config::dns::DnsCond;
 
 use super::DnsService;
 
-/// Lowercase node server host to the tags of every subscription serving it.
-pub(crate) type NodeHosts = HashMap<String, Vec<String>>;
+pub(crate) type NodeHosts = HashMap<String, Option<Vec<String>>>;
 
-/// The node hosts `config`'s `subtag()` rules may claim; empty without one.
-pub(crate) fn index(config: &Config) -> NodeHosts {
-    let mut hosts = NodeHosts::new();
-    if !config.dns.routing.request.rules.iter().any(|rule| {
-        rule.conditions
-            .iter()
-            .any(|condition| matches!(condition, DnsCond::Subtag { .. }))
-    }) {
-        return hosts;
+pub(crate) struct NodeHostEntry {
+    pub choices: [Option<honk_dns::ir::NodeHostChoice>; 2],
+    pub tags: Option<Vec<String>>,
+}
+
+pub(crate) type NodeHostTable = HashMap<String, NodeHostEntry>;
+
+pub(crate) fn compile(
+    hosts: NodeHosts,
+    pipeline: &honk_dns::ir::CompiledPipeline,
+) -> NodeHostTable {
+    if !pipeline.has_node_host_policy() {
+        return HashMap::new();
     }
-    for node in &config.nodes {
-        let tags: Vec<&String> = config
-            .subscriptions
-            .iter()
-            .filter(|subscription| Some(subscription.id) == node.subscription_id)
-            .map(|subscription| &subscription.name)
-            .collect();
-        if tags.is_empty() {
-            continue;
-        }
-        let download = node.xhttp_download().map(|peer| peer.address.as_str());
-        for host in std::iter::once(node.host()).chain(download) {
-            let host = host.trim_end_matches('.').to_ascii_lowercase();
+    hosts
+        .into_iter()
+        .map(|(host, tags)| {
+            let choices = pipeline.node_host_choices(&host, tags.as_deref());
+            (host, NodeHostEntry { choices, tags })
+        })
+        .collect()
+}
+
+pub(crate) fn index(config: &Config) -> NodeHosts {
+    if config.dns.node_host.is_none()
+        && !config.dns.routing.request.rules.iter().any(|r| {
+            r.conditions
+                .iter()
+                .any(|c| matches!(c, DnsCond::Subtag { .. }))
+        })
+    {
+        return HashMap::new();
+    }
+    let subscriptions: HashMap<_, _> = config
+        .subscriptions
+        .iter()
+        .map(|s| (s.id, s.name.as_str()))
+        .collect();
+    let mut hosts = HashMap::<String, (Vec<&str>, std::collections::HashSet<Option<&str>>)>::new();
+    for node in config
+        .nodes
+        .iter()
+        .filter(|node| node.chain_hops().is_none())
+    {
+        let tag = node
+            .subscription_id
+            .and_then(|id| subscriptions.get(&id).copied());
+        for host in
+            std::iter::once(node.host()).chain(node.xhttp_download().map(|p| p.address.as_str()))
+        {
+            let host = host.trim_end_matches('.');
             if host.is_empty() || host.parse::<IpAddr>().is_ok() {
                 continue;
             }
-            let entry = hosts.entry(host).or_default();
-            for tag in &tags {
-                if !entry.contains(tag) {
-                    entry.push((*tag).clone());
-                }
+            let (tags, seen) = hosts.entry(host.to_ascii_lowercase()).or_default();
+            if seen.insert(tag)
+                && let Some(tag) = tag
+            {
+                tags.push(tag);
             }
         }
     }
     hosts
+        .into_iter()
+        .map(|(host, (tags, seen))| {
+            if seen.len() > 1 {
+                tracing::warn!(%host, "DNS node host is shared by multiple sources");
+            }
+            (
+                host,
+                (!tags.is_empty()).then(|| tags.into_iter().map(str::to_owned).collect()),
+            )
+        })
+        .collect()
 }
 
 struct NodeHostRouting(DnsService);
@@ -120,13 +158,54 @@ mod tests {
         let hosts = index(&config);
         assert_eq!(
             hosts.len(),
-            1,
-            "static nodes and IP literals are not claimable"
+            2,
+            "the static hostname is indexed, the IP literal is not"
         );
-        assert_eq!(hosts["node.example"], ["MyAirport", "Other"]);
+        assert_eq!(hosts["manual.example"], None);
+        assert_eq!(
+            hosts["node.example"].as_ref().unwrap(),
+            &["MyAirport", "Other"]
+        );
 
         config.dns.routing.request.rules.clear();
         assert!(index(&config).is_empty());
+    }
+
+    #[test]
+    fn static_node_is_not_a_negated_subscription_and_fallback_is_finite() {
+        let source = "dns {\n upstream { default: 'udp://127.0.0.1:53' -> direct }\n node_host {\n !subtag(skip) -> default\n }\n}";
+        let mut c = honk_config::parser::parse_dae_config(source).unwrap();
+        c.nodes.push(Node {
+            address: "static.example:443".into(),
+            ..Default::default()
+        });
+        let hosts = index(&c);
+        assert_eq!(hosts.get("static.example"), Some(&None));
+        let p = crate::dns::DnsResources::for_config(&c.dns).unwrap();
+        assert!(
+            p.pipeline
+                .node_host_choices("static.example", hosts["static.example"].as_deref())
+                .into_iter()
+                .flatten()
+                .all(|choice| choice.target.is_none())
+        );
+        let mut c2 = honk_config::parser::parse_dae_config(
+            &source.replace("!subtag(skip) -> default", "fallback: default"),
+        )
+        .unwrap();
+        c2.nodes = c.nodes;
+        let resources = crate::dns::DnsResources::build(
+            &c2,
+            Arc::new(crate::dns::upstream_pool::UpstreamPool::new(&c2.dns.upstream).unwrap()),
+            &crate::routing::GeoSourceSet::load(&Default::default()),
+            &mut Default::default(),
+            Arc::default(),
+            None,
+        )
+        .unwrap();
+        let hook = resolver(&DnsService::standalone(resources));
+        assert!(hook.lookup("static.example").is_some());
+        assert!(hook.lookup("download.example").is_none());
     }
 
     #[test]
@@ -136,8 +215,7 @@ mod tests {
         )
         .unwrap();
         let mut link =
-            reqwest::Url::parse("vless://b831381d-6324-4d53-ad4f-8cda48b30811@up.example:443")
-                .unwrap();
+            url::Url::parse("vless://b831381d-6324-4d53-ad4f-8cda48b30811@up.example:443").unwrap();
         link.query_pairs_mut()
             .append_pair("type", "xhttp")
             .append_pair("security", "tls")
@@ -159,8 +237,8 @@ mod tests {
         struct NoPool;
 
         #[async_trait::async_trait]
-        impl crate::dns::forwarder::DnsUpstreamPool for NoPool {
-            async fn query(&self, _: &str, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+        impl crate::dns::fixtures::WireFixture for NoPool {
+            async fn answer(&self, _: &str, _: &[u8]) -> anyhow::Result<Vec<u8>> {
                 anyhow::bail!("declined and unawaited lookups never query")
             }
         }
@@ -170,17 +248,22 @@ mod tests {
         )
         .unwrap()
         .dns;
-        let forwarder = crate::dns::forwarder::DnsForwarder::new(
-            Arc::new(NoPool),
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(8))),
-            Arc::new(crate::dns::routing::DnsRouter::new_from_dns_config(&dns).unwrap()),
-        )
-        .with_node_hosts(
-            ["node.private.example", "node.public.example"]
-                .map(|host| (host.to_owned(), vec!["MyAirport".to_owned()]))
-                .into(),
-        );
-        let hook = resolver(&DnsService::with_forwarder(Arc::new(forwarder)));
+        let forwarder = {
+            let mut dns = honk_config::dns::DnsConfig::clone(&dns);
+            dns.cache.max_size = 8;
+            let mut r = crate::dns::fixtures::scripted(dns, Arc::new(NoPool));
+            let tags: std::collections::HashMap<String, Vec<String>> =
+                ["node.private.example", "node.public.example"]
+                    .map(|host| (host.to_owned(), vec!["MyAirport".to_owned()]))
+                    .into();
+            let hosts = crate::dns::node_host::compile(
+                tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+                &r.pipeline,
+            );
+            Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+            r
+        };
+        let hook = resolver(&DnsService::standalone(forwarder));
 
         assert!(hook.lookup("Node.Private.Example.").is_some());
         for unclaimed in ["node.public.example", "unindexed.private.example"] {
@@ -193,15 +276,15 @@ mod tests {
     struct AnswerPool(std::sync::Mutex<Vec<(String, String, u16)>>);
 
     #[async_trait::async_trait]
-    impl crate::dns::forwarder::DnsUpstreamPool for AnswerPool {
-        async fn query(&self, upstream: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
-            let query = crate::dns::query::QueryContext::parse(raw_query)?;
+    impl crate::dns::fixtures::WireFixture for AnswerPool {
+        async fn answer(&self, upstream: &str, raw_query: &[u8]) -> anyhow::Result<Vec<u8>> {
+            let query = honk_dns::query::QueryContext::parse(raw_query)?;
             self.0.lock().unwrap().push((
                 upstream.to_owned(),
                 query.qname().unwrap().to_domain_name().unwrap(),
                 query.qtype().unwrap().get(),
             ));
-            let mut response = crate::dns::forwarder::make_empty_response(raw_query, &query);
+            let mut response = honk_dns::response::make_empty_response(raw_query, &query);
             if query.qtype().unwrap().get() == 1 {
                 response.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
                 response.extend_from_slice(&[192, 0, 2, 90]);
@@ -228,22 +311,22 @@ mod tests {
         .dns;
         dns.hosts = vec![file.path().to_string_lossy().into_owned()];
         let pool = Arc::new(AnswerPool::default());
-        let forwarder = crate::dns::forwarder::DnsForwarder::new(
-            pool.clone(),
-            Arc::new(tokio::sync::Mutex::new(crate::dns::cache::DnsCache::new(8))),
-            Arc::new(crate::dns::routing::DnsRouter::new_from_dns_config(&dns).unwrap()),
-        )
-        .with_policy_from_config(&dns)
-        .unwrap()
-        .with_hosts_from_config(&dns)
-        .unwrap()
-        .with_node_hosts(
-            node_hosts
+        let forwarder = {
+            let mut dns = honk_config::dns::DnsConfig::clone(&dns);
+            dns.cache.max_size = 8;
+            let mut r = crate::dns::fixtures::scripted(dns, pool.clone());
+            let tags: std::collections::HashMap<String, Vec<String>> = node_hosts
                 .iter()
                 .map(|host| ((*host).to_owned(), vec!["MyAirport".to_owned()]))
-                .collect(),
-        );
-        let hook = resolver(&DnsService::with_forwarder(Arc::new(forwarder)));
+                .collect();
+            let hosts = crate::dns::node_host::compile(
+                tags.into_iter().map(|(h, t)| (h, Some(t))).collect(),
+                &r.pipeline,
+            );
+            Arc::get_mut(&mut r).unwrap().node_hosts = hosts;
+            r
+        };
+        let hook = resolver(&DnsService::standalone(forwarder));
         (file, hook, pool)
     }
 

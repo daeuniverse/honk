@@ -53,20 +53,33 @@ impl honk_outbound::proxy::PacketOutbound for CaptureHandler {
     }
 }
 
-#[async_trait::async_trait]
 impl honk_outbound::proxy::PacketTransport for CaptureTransport {
     fn relay_addr(&self) -> SocketAddr {
         self.relay
     }
 
-    async fn send_packet(&self, data: &[u8]) -> std::io::Result<()> {
-        self.sent
-            .send((self.owner.clone(), data.to_vec()))
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    fn start_send<'a>(
+        &'a self,
+        send: honk_outbound::proxy::PacketSend<'a>,
+    ) -> honk_outbound::proxy::SendUdpFuture<'a> {
+        if send.current.is_some() {
+            return honk_outbound::proxy::SendUdpFuture::Rejected(
+                honk_outbound::proxy::PacketRejection::Policy,
+            );
+        }
+        honk_outbound::proxy::SendUdpFuture::stateful(async move {
+            let data = send.data;
+            self.sent
+                .send((self.owner.clone(), data.to_vec()))
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        })
     }
 
-    async fn recv_packet(&self, _buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        std::future::pending().await
+    fn receive<'a>(
+        &'a self,
+        _slots: honk_outbound::proxy::PacketSlots<'a>,
+    ) -> honk_outbound::proxy::RecvUdpFuture<'a> {
+        honk_outbound::proxy::RecvUdpFuture::new(async move { std::future::pending().await })
     }
 }
 
@@ -118,7 +131,7 @@ fn fixture(
         outbound: RoutingOutbound::Simple("beta".into()),
         priority: 0,
         must: false,
-        mark: 0,
+        mark: None,
     });
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound).unwrap();
     let (sent, received) = tokio::sync::mpsc::unbounded_channel();
@@ -148,12 +161,11 @@ fn fixture(
             },
         );
     }
-    let mut plane = ControlPlane::new(
+    let mut plane = ControlPlane::new_with_dns(
         config,
         Box::new(backend),
         router,
         Arc::new(registry),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         super::support::udp_test_forwarder(),
     )
     .unwrap();
@@ -299,7 +311,7 @@ async fn marked_udp_dns_rechecks_initializer_epoch_after_config_validation() {
     let alpha = UdpDnsRoute::new(OutboundIndex::UserBase as u8, generation).unwrap();
     let client = super::addr("10.0.0.8:53000");
     let metadata = recv_meta(Some(alpha));
-    let config_writer = state.handle.config.write().await;
+    let config_writer = state.handle.ebpf.write().await;
     let mut dispatch_future = std::pin::pin!(state.dispatch_datagram_at(
         b"crossed reload",
         client,
@@ -406,7 +418,7 @@ async fn malformed_controller_fallback_discards_incompatible_raw_handoff_metadat
     assert_eq!(dns_queries.load(Ordering::SeqCst), 0);
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 fn queued_dns_packet(client: SocketAddr, payload: &[u8], mark: u32) -> honk_nfqueue::QueuedPacket {
     honk_nfqueue::QueuedPacket {
         tuple: honk_nfqueue::UdpTuple {
@@ -420,7 +432,7 @@ fn queued_dns_packet(client: SocketAddr, payload: &[u8], mark: u32) -> honk_nfqu
     }
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 fn queued_dns_owner(
     state: &udp_ingress::UdpLoopState,
 ) -> (
@@ -436,7 +448,7 @@ fn queued_dns_owner(
     (pending, fatal)
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 async fn dispatch_queued_dns(
     state: &udp_ingress::UdpLoopState,
     pending: &nfqueue::PendingUdpVerdicts,
@@ -455,7 +467,7 @@ async fn dispatch_queued_dns(
     );
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 #[tokio::test]
 async fn queued_dns_uses_canonical_controller_and_raw_owner() {
     let (state, mut received, dns_queries) = fixture(&[]);
@@ -534,7 +546,7 @@ async fn queued_dns_uses_canonical_controller_and_raw_owner() {
     ));
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 #[tokio::test]
 async fn queued_dns_rejects_stale_carriers_and_closed_or_reopened_admission() {
     let (state, mut received, dns_queries) = fixture(&[]);
@@ -593,7 +605,7 @@ async fn queued_dns_rejects_stale_carriers_and_closed_or_reopened_admission() {
     assert_eq!(dns_queries.load(Ordering::SeqCst), 0);
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 #[tokio::test]
 async fn queued_dns_verdict_failure_cannot_send_ready_raw_or_start_controller() {
     let (state, mut received, dns_queries) = fixture(&[]);
@@ -627,7 +639,7 @@ async fn queued_dns_verdict_failure_cannot_send_ready_raw_or_start_controller() 
     assert_eq!(dns_queries.load(Ordering::SeqCst), 0);
 }
 
-#[cfg(feature = "ebpf")]
+#[cfg(feature = "legacy-tc")]
 #[tokio::test]
 async fn queued_dns_config_wait_obeys_receipt_deadline_and_admission_drain() {
     let (state, mut received, dns_queries) = fixture(&[]);
@@ -637,7 +649,7 @@ async fn queued_dns_config_wait_obeys_receipt_deadline_and_admission_drain() {
     let client = super::addr("10.0.0.24:53000");
     let mut packet = queued_dns_packet(client, b"blocked on config", alpha.to_nfqueue_mark());
     packet.received_at -= nfqueue::HARD_HOLD_TIMEOUT - Duration::from_millis(100);
-    let writer = state.handle.config.write().await;
+    let writer = state.handle.ebpf.write().await;
     let mut ingest = std::pin::pin!(dispatch_queued_dns(
         &state,
         &pending,
@@ -697,7 +709,7 @@ async fn direct_dns_carrier_pins_packet_mark_not_latest_tuple_handoff() {
             outbound: RoutingOutbound::Simple("direct".into()),
             priority: 0,
             must: true,
-            mark,
+            mark: Some(mark),
         })
         .collect();
     let router = Router::new(&config.routing.rules, &config.routing.default_outbound).unwrap();
@@ -719,12 +731,11 @@ async fn direct_dns_carrier_pins_packet_mark_not_latest_tuple_handoff() {
             ..Default::default()
         },
     );
-    let plane = ControlPlane::new(
+    let plane = ControlPlane::new_with_dns(
         config,
         Box::new(backend),
         router,
         Arc::new(ProxyRegistry::default_resolver().unwrap()),
-        DnsResolver::new(&honk_config::dns::DnsConfig::default()).unwrap(),
         super::support::udp_test_forwarder(),
     )
     .unwrap();
@@ -739,7 +750,6 @@ async fn direct_dns_carrier_pins_packet_mark_not_latest_tuple_handoff() {
             target,
             first,
             udp_endpoint::queue_now(),
-            #[cfg(feature = "native-api")]
             None,
         )
         .await
@@ -755,7 +765,6 @@ async fn direct_dns_carrier_pins_packet_mark_not_latest_tuple_handoff() {
                 target,
                 second,
                 udp_endpoint::queue_now(),
-                #[cfg(feature = "native-api")]
                 None,
             )
             .await,
@@ -770,7 +779,6 @@ async fn direct_dns_carrier_pins_packet_mark_not_latest_tuple_handoff() {
             target,
             second,
             udp_endpoint::queue_now(),
-            #[cfg(feature = "native-api")]
             None,
         )
         .await
@@ -791,7 +799,6 @@ async fn direct_dns_carrier_pins_packet_mark_not_latest_tuple_handoff() {
                     target,
                     invalid,
                     udp_endpoint::queue_now(),
-                    #[cfg(feature = "native-api")]
                     None,
                 )
                 .await,

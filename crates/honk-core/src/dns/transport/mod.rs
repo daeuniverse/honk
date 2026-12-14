@@ -18,14 +18,16 @@ mod doh;
 mod doh3;
 mod doh_message;
 mod doq;
-mod dot;
+mod feedback;
+pub(crate) use feedback::AttemptFeedback;
+pub use feedback::SpeculativeSettlement;
+pub(crate) use retry::{ProtocolRetry, score_failure};
 mod framing;
 mod idle_pool;
 mod lifecycle;
 mod owned_task;
 mod quic;
 mod retry;
-mod tcp_pool;
 mod udp_pool;
 
 #[cfg(test)]
@@ -35,14 +37,14 @@ use body::{DnsMessageBody, doh_content_length};
 #[cfg(test)]
 use body::{DnsMessageTooLarge, MAX_DNS_MESSAGE_SIZE};
 use doh_message::{build_doh_request, check_doh_status, finish_doh_response};
-use idle_pool::{IdlePoolState, close_idle_pool, idle_pool_exchange};
-use quic::{SharedQuicEndpoint, dns_quic_config, quic_connect_endpoint};
-#[cfg(test)]
-use retry::exchange_with_retry;
+use quic::{dns_drivers, quic_connect_endpoint};
 pub(crate) use retry::{RouteExchange, RouteFailures, TcpRouteExchange};
+
+pub(crate) type WireQuery<'a> = (&'a [u8], honk_dns::executor::Submission<'a>);
+
 fn is_valid_response(query: &[u8], response: &[u8]) -> bool {
-    crate::dns::query::QueryContext::parse(query)
-        .is_ok_and(|query| crate::dns::response::ResponseTemplate::check(&query, response).is_ok())
+    honk_dns::query::QueryContext::parse(query)
+        .is_ok_and(|query| honk_dns::response::ResponseTemplate::check(&query, response).is_ok())
 }
 
 pub(crate) use budget::DEFAULT_DNS_SOCKET_LIMIT;
@@ -54,10 +56,12 @@ pub use dial::{DialContext, ProxyDial};
 pub use doh::DohClient;
 pub use doh3::Doh3Client;
 pub use doq::DoqClient;
-pub use dot::DotPool;
 pub use framing::{exchange_length_prefixed, force_dns_id_zero, restore_dns_id};
-pub(crate) use framing::{read_length_prefixed_into, write_length_prefixed};
-pub(crate) use lifecycle::LifecycleSlot;
-pub use tcp_pool::TcpPool;
+pub(crate) use framing::{
+    exchange_length_prefixed_reported, read_length_prefixed_into, write_length_prefixed,
+};
+pub use idle_pool::DotPool;
+pub use idle_pool::TcpPool;
+pub(crate) use lifecycle::{LifecycleSlot, Teardown};
 pub use udp_pool::UdpPool;
 pub(crate) use udp_pool::UdpPoolCapacity;

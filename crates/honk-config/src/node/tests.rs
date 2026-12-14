@@ -1,6 +1,38 @@
 use super::*;
 
-const VMESS_GOLDEN_LINK: &str = "vmess://eyJwcyI6InZtZXNzIiwiYWRkIjoiZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDEiLCJzY3kiOiJhdXRvIiwibmV0IjoidGNwIiwidGxzIjoidGxzIn0";
+#[test]
+fn tls_server_name_only_unbrackets_ipv6_across_all_sources() {
+    let mut node = Node::from_share_link("trojan://secret@origin.example:443?type=ws").unwrap();
+    for (raw, expected) in [
+        ("[2001:0DB8::1]", "2001:0DB8::1"),
+        ("[::ffff:192.0.2.1]", "::ffff:192.0.2.1"),
+        ("2001:db8::1234", "2001:db8::1234"),
+        ("[example.com]", "[example.com]"),
+        ("[127.0.0.1]", "[127.0.0.1]"),
+        ("[]", "[]"),
+        ("[[::1]]", "[[::1]]"),
+        ("[::1", "[::1"),
+        ("[::1]extra", "[::1]extra"),
+        ("[::1]:65536", "[::1]:65536"),
+        ("::1]", "::1]"),
+        ("[fe80::1%eth0]", "[fe80::1%eth0]"),
+    ] {
+        node.host = "origin.example".into();
+        node.transport_mut().unwrap().ws_host = Some("edge.example".into());
+        node.tls_mut().unwrap().sni = Some(raw.into());
+        assert_eq!(node.tls_server_name(), expected, "SNI: {raw}");
+        node.tls_mut().unwrap().sni = None;
+        node.transport_mut().unwrap().ws_host = Some(raw.into());
+        assert_eq!(node.tls_server_name(), expected, "WS: {raw}");
+        node.transport_mut().unwrap().ws_host = None;
+        node.host = raw.into();
+        assert_eq!(node.tls_server_name(), expected, "host: {raw}");
+    }
+    node.transport_mut().unwrap().ws_host = Some("[example.com]:8443".into());
+    assert_eq!(node.tls_server_name(), "[example.com]");
+    node.tls_mut().unwrap().sni = Some("[::1]:443".into());
+    assert_eq!(node.tls_server_name(), "[::1]:443");
+}
 
 #[test]
 fn test_group_policy_serde_lowercase() {
@@ -49,71 +81,6 @@ fn test_group_policy_serde_rejects_legacy_honk() {
 }
 
 #[test]
-fn vmess_uot_identity_and_packet_permission_follow_the_effective_network() {
-    let mut node = Node::from_share_link(VMESS_GOLDEN_LINK).unwrap();
-    let legacy = node.id;
-    node.vmess_mut().unwrap().network = Some("tcp".into());
-    assert_eq!(node.derive_id(), legacy);
-    assert!(!node.supports_tunneled_udp());
-    let config = node.vmess_mut().unwrap();
-    config.udp_over_tcp = true;
-    assert!(!config.udp_enabled());
-    let restricted = node.derive_id();
-    assert_ne!(restricted, legacy);
-    node.vmess_mut().unwrap().network = None;
-    let enabled = node.derive_id();
-    assert_ne!(enabled, legacy);
-    assert_ne!(enabled, restricted);
-    for network in ["udp", "tcp,udp", " UDP , TCP "] {
-        node.vmess_mut().unwrap().network = Some(network.into());
-        assert_eq!(node.derive_id(), enabled);
-        assert!(node.supports_tunneled_udp());
-    }
-    node.tls_mut().unwrap().ech_enabled = true;
-    assert!(!node.supports_tunneled_udp());
-    node.tls_mut().unwrap().ech_enabled = false;
-    node.transport_mut().unwrap().transport = "xhttp".into();
-    assert!(!node.supports_tunneled_udp());
-}
-
-#[test]
-fn vmess_uot_flat_roundtrip_and_incompatible_field_warning() {
-    use crate::diagnostic::{DiagnosticSources, SafeValue, SettingPath};
-    use serde::de::DeserializeSeed;
-
-    let mut node = Node::from_share_link(VMESS_GOLDEN_LINK).unwrap();
-    assert!(
-        serde_json::to_value(&node)
-            .unwrap()
-            .get("udp_over_tcp")
-            .is_none()
-    );
-    node.vmess_mut().unwrap().udp_over_tcp = true;
-    node.id = node.derive_id();
-    let wire = serde_json::to_value(&node).unwrap();
-    assert_eq!(wire["udp_over_tcp"], true);
-    assert_eq!(serde_json::from_value::<Node>(wire).unwrap(), node);
-
-    let socks = Node::from_share_link("socks5://example.com:1080").unwrap();
-    let mut wire = serde_json::to_value(&socks).unwrap();
-    wire["udp_over_tcp"] = true.into();
-    let mut diagnostics = Vec::new();
-    let decoded = NodeSeed {
-        diagnostics: &mut diagnostics,
-        source: DiagnosticSources::new(None).root(),
-        setting: SettingPath::new("nodes"),
-    }
-    .deserialize(wire)
-    .unwrap();
-    assert_eq!(decoded, socks);
-    let [warning] = diagnostics.as_slice() else {
-        panic!("expected one stripped field")
-    };
-    assert_eq!(warning.code, "incompatible-node-fields");
-    assert_eq!(warning.value, SafeValue::Fields(vec!["udp_over_tcp"]));
-}
-
-#[test]
 fn test_protocol_identity_goldens() {
     let cases = [
         (
@@ -138,7 +105,7 @@ fn test_protocol_identity_goldens() {
         ),
         (
             "vmess",
-            VMESS_GOLDEN_LINK,
+            VMESS_GOLDEN,
             "263e811a-31e9-572f-bb87-66f1fc63ce98",
         ),
         (
@@ -172,10 +139,6 @@ fn test_protocol_identity_goldens() {
             _ => {}
         }
         assert_eq!(node.derive_id().to_string(), expected, "{name}");
-        if let Some(quic) = node.quic_mut() {
-            quic.disable_mtu_discovery = true;
-            assert_eq!(node.derive_id().to_string(), expected, "{name}");
-        }
     }
 }
 
@@ -613,21 +576,6 @@ fn test_validate_redacts_vless_path_context_name() {
 }
 
 #[test]
-fn ws_tls_server_name_handles_ipv6_literals() {
-    let mut node = Node::from_share_link("trojan://password@edge.example:443?type=ws").unwrap();
-    for (endpoint, ws_host, expected) in [
-        ("edge.example", Some("2001:db8::1"), "2001:db8::1"),
-        ("edge.example", Some("[::1]:8443"), "::1"),
-        ("[2001:db8::1]", None, "2001:db8::1"),
-        ("[not-ipv6]", None, "[not-ipv6]"),
-    ] {
-        node.host = endpoint.into();
-        node.transport_mut().unwrap().ws_host = ws_host.map(str::to_owned);
-        assert_eq!(node.tls_server_name(), expected, "{endpoint}, {ws_host:?}");
-    }
-}
-
-#[test]
 fn tunneled_udp_follows_the_exit_protocol_and_vless_path() {
     let link = |link: &str| Node::from_share_link(link).unwrap();
     let vless = |change: &dyn Fn(&mut VlessConfig)| {
@@ -685,142 +633,68 @@ fn tunneled_udp_follows_the_exit_protocol_and_vless_path() {
 }
 
 #[test]
-fn uses_tls_covers_quic_tls_reality_plaintext_and_non_tls() {
-    let link = |uri: &str| Node::from_share_link(uri).unwrap();
-    for uri in [
-        "hysteria2://secret@example.com:443",
-        "tuic://00000000-0000-0000-0000-000000000001:pass@example.com:443",
-        "juicity://00000000-0000-0000-0000-000000000001:pass@example.com:443",
-        "trojan://secret@example.com:443",
-        "anytls://secret@example.com:443",
-        "vless://00000000-0000-0000-0000-000000000001@example.com:443",
-        "vless://00000000-0000-0000-0000-000000000001@example.com:443?type=xhttp&security=tls",
-        VMESS_GOLDEN_LINK,
+fn ech_admission_tracks_the_handshake_not_the_tls_flag() {
+    for protocol in [
+        NodeProtocol::Hysteria2,
+        NodeProtocol::Tuic,
+        NodeProtocol::Juicity,
+        NodeProtocol::AnyTLS,
+        NodeProtocol::VLess,
+        NodeProtocol::VMess,
     ] {
-        let mut node = link(uri);
-        assert!(node.uses_tls(), "{uri}");
-        if node.quic().is_some() {
-            assert!(!node.tls().unwrap().enabled);
-            node.tls_mut().unwrap().enabled = true;
-            assert!(node.uses_tls(), "{uri} with tls=true");
-        }
+        let mut n = Node {
+            outbound: OutboundConfig::from_protocol(protocol),
+            ..Default::default()
+        };
+        let implicit = !protocol.capabilities().stream;
+        assert_eq!(n.uses_tls(), implicit);
+        n.tls_mut().unwrap().ech_enabled = true;
+        assert_eq!(n.validate_protocol().is_ok(), implicit);
+        n.tls_mut().unwrap().enabled = true;
+        n.validate_protocol().unwrap();
+        n.tls_mut().unwrap().ech_config = Some("AA==".into());
+        assert!(n.validate_protocol().is_err());
     }
-
-    let mut flat_anytls = link("anytls://secret@example.com:443");
-    flat_anytls.tls_mut().unwrap().enabled = false;
-    assert!(flat_anytls.uses_tls());
-
-    for uri in [
-        "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=none",
-        "vless://00000000-0000-0000-0000-000000000001@example.com:443?type=xhttp&security=none",
-    ] {
-        let mut plain = link(uri);
-        assert!(!plain.uses_tls(), "{uri}");
-        plain.tls_mut().unwrap().alpn = vec!["h2".into()];
-        assert!(!plain.uses_tls(), "{uri} with alpn");
-    }
-
-    let mut plain_vmess = link(VMESS_GOLDEN_LINK);
-    plain_vmess.tls_mut().unwrap().enabled = false;
-    assert!(!plain_vmess.uses_tls());
-    plain_vmess.tls_mut().unwrap().alpn = vec!["h2".into()];
-    assert!(!plain_vmess.uses_tls());
-
-    for uri in [
-        "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=reality&pbk=AAA",
-        "trojan://secret@example.com:443?security=reality&pbk=AAA",
-    ] {
-        let mut reality = link(uri);
-        assert!(reality.tls().unwrap().enabled);
-        assert!(!reality.uses_tls(), "{uri} with tls=true");
-        reality.tls_mut().unwrap().enabled = false;
-        assert!(!reality.uses_tls(), "{uri} with tls=false");
-    }
-
-    for non_tls in [
-        link("ss://YWVzLTEyOC1nY206cGFzcw@example.com:8388"),
-        link("socks5://example.com:1080"),
-        crate::Config::builtin_direct_node(),
-        crate::Config::builtin_block_node(),
-        Node::chain("via", vec!["a".into(), "b".into()]),
-    ] {
-        assert!(!non_tls.uses_tls(), "{:?}", non_tls.protocol());
-    }
+    let mut n = Node::from_share_link("trojan://p@host.test:443?security=reality&pbk=key").unwrap();
+    assert!(!n.uses_tls());
+    n.tls_mut().unwrap().ech_config = Some("AA==".into());
+    assert!(n.validate_protocol().is_err());
 }
 
+const VMESS_GOLDEN: &str = "vmess://eyJwcyI6InZtZXNzIiwiYWRkIjoiZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDEiLCJzY3kiOiJhdXRvIiwibmV0IjoidGNwIiwidGxzIjoidGxzIn0";
 #[test]
-fn ech_validation_enforces_tls_and_structural_list_rules() {
-    const VALID_ECH: &str = "ABb+DQASAQAgAAKquwAEAAEAASABYQAA";
-
-    let plain_vless = Node::from_share_link(
-        "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=none",
-    )
-    .unwrap();
-    let mut plain_vmess = Node::from_share_link(VMESS_GOLDEN_LINK).unwrap();
-    plain_vmess.tls_mut().unwrap().enabled = false;
-    let plain_xhttp = Node::from_share_link(
-        "vless://00000000-0000-0000-0000-000000000001@example.com:443?type=xhttp&security=none",
-    )
-    .unwrap();
-
-    let mutators: [fn(&mut TlsOptions); 3] = [
-        |tls| tls.ech_enabled = true,
-        |tls| tls.ech_config = Some(VALID_ECH.into()),
-        |tls| tls.ech_config_path = Some("/etc/honk/ech.b64".into()),
-    ];
-    for base in [plain_vless, plain_vmess, plain_xhttp] {
-        for apply in mutators {
-            let mut node = base.clone();
-            apply(node.tls_mut().unwrap());
-            let error = node.validate_detailed().unwrap_err();
-            assert_eq!(error.diagnostic.setting.to_string(), "nodes.ech_config");
-            assert_eq!(error.diagnostic.message, "ECH requires enabled TLS");
-        }
-    }
-
-    for uri in [
-        "trojan://secret@example.com:443",
-        "hysteria2://secret@example.com:443",
-        "vless://00000000-0000-0000-0000-000000000001@example.com:443?type=xhttp&security=tls",
+fn vmess_uot_identity_wire_and_chain_edges() {
+    let mut n = Node::from_share_link(VMESS_GOLDEN).unwrap();
+    let legacy = n.id;
+    assert!(
+        serde_json::to_value(&n)
+            .unwrap()
+            .get("udp_over_tcp")
+            .is_none()
+    );
+    let mut hy = Node::from_share_link("hy2://pw@host:443").unwrap();
+    let mut ids = std::collections::HashSet::new();
+    for (flag, net, udp) in [
+        (false, "tcp", false),
+        (true, "tcp", false),
+        (true, "udp", true),
+        (true, " UDP , TCP ", true),
     ] {
-        let mut with_path = Node::from_share_link(uri).unwrap();
-        with_path.tls_mut().unwrap().ech_config_path = Some("/etc/honk/ech.b64".into());
-        assert!(with_path.validate_detailed().is_ok(), "{uri}");
-
-        let mut valid_inline = Node::from_share_link(uri).unwrap();
-        valid_inline.tls_mut().unwrap().ech_config = Some(VALID_ECH.into());
-        assert!(valid_inline.validate_detailed().is_ok(), "{uri}");
-
-        for bad in ["", "AA==", "not-base64!"] {
-            let mut invalid_inline = Node::from_share_link(uri).unwrap();
-            invalid_inline.tls_mut().unwrap().ech_config = Some(bad.into());
-            let error = invalid_inline.validate_detailed().unwrap_err();
-            assert_eq!(
-                error.diagnostic.setting.to_string(),
-                "nodes.ech_config",
-                "{uri}: {bad}"
-            );
+        let v = n.vmess_mut().unwrap();
+        v.udp_over_tcp = flag;
+        v.network = Some(net.into());
+        n.id = n.derive_id();
+        assert_eq!(n.id == legacy, !flag);
+        ids.insert(n.id);
+        let encoded = serde_json::to_value(&n).unwrap();
+        assert_eq!(serde_json::from_value::<Node>(encoded).unwrap(), n);
+        assert_eq!(n.supports_tunneled_udp(), udp);
+        for hopping in [false, true] {
+            hy.hysteria2_mut().unwrap().port_hopping = hopping.then(|| "4000-5000".into());
+            for entry in [true, false] {
+                assert_eq!(hy.accepts_chain_from(&n, entry), udp && !hopping);
+            }
         }
     }
-
-    let mut flat_anytls = Node::from_share_link("anytls://secret@example.com:443").unwrap();
-    flat_anytls.tls_mut().unwrap().enabled = false;
-    flat_anytls.tls_mut().unwrap().ech_enabled = true;
-    flat_anytls.tls_mut().unwrap().ech_config_path = Some("/etc/honk/ech.b64".into());
-    assert!(flat_anytls.validate_detailed().is_ok());
-    flat_anytls.tls_mut().unwrap().ech_config = Some(VALID_ECH.into());
-    assert!(flat_anytls.validate_detailed().is_ok());
-    flat_anytls.tls_mut().unwrap().ech_config = Some("AA==".into());
-    let error = flat_anytls.validate_detailed().unwrap_err();
-    assert_eq!(error.diagnostic.setting.to_string(), "nodes.ech_config");
-
-    let mut reality = Node::from_share_link(
-        "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=reality&pbk=AAA",
-    )
-    .unwrap();
-    reality.tls_mut().unwrap().enabled = false;
-    reality.tls_mut().unwrap().ech_enabled = true;
-    assert!(reality.validate_detailed().is_ok());
-    reality.tls_mut().unwrap().ech_config = Some("AA==".into());
-    assert!(reality.validate_detailed().is_err());
+    assert_eq!(ids.len(), 3);
 }

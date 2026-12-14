@@ -42,7 +42,7 @@ pub(in crate::native_api) async fn get(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
-    let _config = state.config.read().await;
+    let _backend = state.backend.read().await;
     let store = state.observation.configuration.store_value();
     let mut value = state.observation.configuration.snapshot().ok_or_else(|| {
         error(
@@ -56,14 +56,16 @@ pub(in crate::native_api) async fn get(
     let accepted = accepted
         .as_ref()
         .expect("source snapshot pinned by config publication guard");
-    let active = state.diagnostics.read();
+    let active = state.published.load();
     value["generation_id"] = json!(format!("{}:{}", state.instance_id, active.generation));
     value["x-honk"] = json!({"store": store});
-    let diagnostics = active
-        .buckets
-        .static_diagnostics
-        .iter()
-        .chain(active.buckets.providers.iter().flat_map(|(_, rows)| rows));
+    let diagnostics = active.diagnostics.static_diagnostics.iter().chain(
+        active
+            .diagnostics
+            .providers
+            .iter()
+            .flat_map(|(_, rows)| rows),
+    );
     value["diagnostics"] = json!(
         diagnostics
             .map(|diagnostic| project_diagnostic(
@@ -84,7 +86,7 @@ pub(in crate::native_api) async fn source(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(uri, &[], id)?;
-    let _config = state.config.read().await;
+    let _backend = state.backend.read().await;
     let accepted = state.observation.configuration.sources.accepted.read();
     let accepted = accepted.as_ref().ok_or_else(unsupported)?;
     let index = accepted
@@ -224,6 +226,16 @@ pub(in crate::native_api) async fn validate(
         return Err(unsupported());
     }
     parse_query(request.uri(), &[], id)?;
+    let request = decode_validation(request).await?;
+    let (response, result) = oneshot::channel();
+    state
+        .observation
+        .configuration
+        .enqueue(Work::Validate { request, response })?;
+    Ok(Json(result.await.map_err(|_| unavailable())??).into_response())
+}
+
+pub(super) async fn decode_validation(request: Request) -> Result<ValidationRequest, ApiError> {
     json_type(&request)?;
     let bytes = body::buffered(request.into_body()).await;
     let request: ValidationRequest = body::decode(&bytes, invalid)?;
@@ -271,10 +283,5 @@ pub(in crate::native_api) async fn validate(
     if total > MAX_SOURCE_BYTES {
         return Err(too_large());
     }
-    let (response, result) = oneshot::channel();
-    state
-        .observation
-        .configuration
-        .enqueue(Work::Validate { request, response })?;
-    Ok(Json(result.await.map_err(|_| unavailable())??).into_response())
+    Ok(request)
 }

@@ -1,0 +1,280 @@
+//! FD-relative directory guard primitives shared by configuration writes,
+//! `StateDb`, legacy `.sub` imports, and custody journals.
+//!
+//! Callers retain their own authorization, permission, publication, and
+//! rollback policies; this module only owns descriptor-relative operations.
+
+use std::fs::{File, Metadata};
+use std::io;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::path::PathBuf;
+
+use nix::NixPath;
+use nix::errno::Errno;
+use nix::fcntl::renameat;
+use nix::fcntl::{AtFlags, Flock, FlockArg, OFlag, open, openat};
+use nix::sys::stat::fstat;
+use nix::sys::stat::{FileStat, Mode, fstatat, mkdirat};
+use nix::unistd::{UnlinkatFlags, unlinkat};
+
+const DIR_FLAGS: OFlag = OFlag::O_RDONLY
+    .union(OFlag::O_DIRECTORY)
+    .union(OFlag::O_NOFOLLOW)
+    .union(OFlag::O_CLOEXEC);
+
+/// An open directory descriptor pinned against path-level redirection.
+pub(crate) struct PinnedDir(File);
+
+/// A directory descriptor holding an advisory `flock`.
+pub(crate) struct LockedDir(Flock<File>);
+
+/// Borrowed view of a pinned directory descriptor for FD-relative operations.
+#[derive(Clone, Copy)]
+pub(crate) struct PinnedDirRef<'a>(BorrowedFd<'a>);
+
+impl TryFrom<&PinnedDir> for PinnedDir {
+    type Error = io::Error;
+    fn try_from(directory: &PinnedDir) -> Result<Self, Self::Error> {
+        directory.0.try_clone().map(Self)
+    }
+}
+
+impl PinnedDir {
+    /// Opens `path` as a directory without following a symlink at the final
+    /// component.
+    pub(crate) fn open_final(path: &Path) -> nix::Result<Self> {
+        open(path, DIR_FLAGS, Mode::empty())
+            .map(File::from)
+            .map(Self)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_file(file: File) -> Self {
+        Self(file)
+    }
+
+    pub(crate) fn into_file(self) -> File {
+        self.0
+    }
+
+    pub(crate) fn as_file(&self) -> &File {
+        &self.0
+    }
+
+    pub(crate) fn as_ref(&self) -> PinnedDirRef<'_> {
+        PinnedDirRef(self.0.as_fd())
+    }
+
+    pub(crate) fn metadata(&self) -> io::Result<Metadata> {
+        self.0.metadata()
+    }
+
+    pub(crate) fn sync_all(&self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+
+    pub(crate) fn lock(self, arg: FlockArg) -> Result<LockedDir, (Self, Errno)> {
+        Flock::lock(self.0, arg)
+            .map(LockedDir)
+            .map_err(|(file, error)| (Self(file), error))
+    }
+}
+
+impl LockedDir {
+    pub(crate) fn as_ref(&self) -> PinnedDirRef<'_> {
+        PinnedDirRef(self.0.as_fd())
+    }
+}
+
+impl TryFrom<PinnedDirRef<'_>> for FileStat {
+    type Error = Errno;
+    fn try_from(directory: PinnedDirRef<'_>) -> Result<Self, Self::Error> {
+        fstat(directory.0)
+    }
+}
+
+impl PinnedDirRef<'_> {
+    pub(crate) fn mkdir<P: ?Sized + NixPath>(self, name: &P, mode: Mode) -> nix::Result<()> {
+        mkdirat(self.0, name, mode)
+    }
+
+    pub(crate) fn open_dir<P: ?Sized + NixPath>(self, name: &P) -> nix::Result<PinnedDir> {
+        openat(self.0, name, DIR_FLAGS, Mode::empty())
+            .map(File::from)
+            .map(PinnedDir)
+    }
+
+    /// Opens a child relative to this directory, always enforcing
+    /// `O_NOFOLLOW | O_CLOEXEC`.
+    pub(crate) fn open_file<P: ?Sized + NixPath>(
+        self,
+        name: &P,
+        flags: OFlag,
+        mode: Mode,
+    ) -> nix::Result<File> {
+        openat(
+            self.0,
+            name,
+            flags | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            mode,
+        )
+        .map(File::from)
+    }
+
+    /// Opens an existing child with `O_PATH | O_NOFOLLOW | O_CLOEXEC`.
+    ///
+    /// Closing a normal file descriptor drops every POSIX lock this process
+    /// holds on that inode (including open SQLite connections); Linux keeps
+    /// POSIX locks intact when closing an `O_PATH` descriptor.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn open_path<P: ?Sized + NixPath>(self, name: &P) -> nix::Result<File> {
+        openat(
+            self.0,
+            name,
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+    }
+
+    pub(crate) fn fstatat_nofollow<P: ?Sized + NixPath>(self, name: &P) -> nix::Result<FileStat> {
+        fstatat(self.0, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_same_regular_file<P: ?Sized + NixPath>(
+        self,
+        name: &P,
+        file: &File,
+    ) -> nix::Result<bool> {
+        let named = self.fstatat_nofollow(name)?;
+        let expected = fstat(file)?;
+        Ok(named.st_mode & libc::S_IFMT == libc::S_IFREG
+            && (named.st_dev, named.st_ino) == (expected.st_dev, expected.st_ino))
+    }
+
+    pub(crate) fn rename_replace<P1, P2>(self, from: &P1, to: &P2) -> nix::Result<()>
+    where
+        P1: ?Sized + NixPath,
+        P2: ?Sized + NixPath,
+    {
+        renameat(self.0, from, self.0, to)
+    }
+
+    /// Renames `from` to `to` within this directory, failing with `EEXIST`
+    /// rather than replacing `to`. Uses raw `SYS_renameat2` because `nix` wraps
+    /// `renameat2` only for glibc while releases also target musl.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn rename_noreplace<P1, P2>(self, from: &P1, to: &P2) -> nix::Result<()>
+    where
+        P1: ?Sized + NixPath,
+        P2: ?Sized + NixPath,
+    {
+        let fd = self.0.as_raw_fd();
+        let result = from.with_nix_path(|from| {
+            to.with_nix_path(|to| {
+                // SAFETY: `fd` is a live open directory descriptor borrowed from
+                // `self.0`, and `from`/`to` are NUL-terminated `CStr` pointers
+                // valid for the duration of the syscall.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        fd,
+                        from.as_ptr(),
+                        fd,
+                        to.as_ptr(),
+                        libc::RENAME_NOREPLACE,
+                    )
+                }
+            })
+        })??;
+        Errno::result(result).map(drop)
+    }
+
+    pub(crate) fn unlink_file<P: ?Sized + NixPath>(self, name: &P) -> nix::Result<()> {
+        unlinkat(self.0, name, UnlinkatFlags::NoRemoveDir)
+    }
+
+    pub(crate) fn sync_all(self) -> nix::Result<()> {
+        nix::unistd::fsync(self.0)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn resolved_path(self) -> io::Result<PathBuf> {
+        std::fs::read_link(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn read_dir(self) -> io::Result<std::fs::ReadDir> {
+        std::fs::read_dir(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn relative_walk_is_invalid_input() {
+        let error = PinnedDir::open_walk(Path::new("relative/config.dae"))
+            .err()
+            .unwrap();
+        assert_eq!(io::Error::from(error).kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn walk_and_recheck_reject_symlinks_and_moved_parents() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        let moved = root.path().join("moved");
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+
+        let pinned = PinnedDir::open_walk(&parent).unwrap();
+        assert!(pinned.as_ref().matches_walked_path(&parent).unwrap());
+
+        std::fs::rename(&parent, &moved).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        assert!(!pinned.as_ref().matches_walked_path(&parent).unwrap());
+
+        std::fs::remove_dir(&parent).unwrap();
+        symlink(&outside, &parent).unwrap();
+        assert!(pinned.as_ref().matches_walked_path(&parent).is_err());
+
+        let target = outside.join("file");
+        std::fs::write(&target, b"secret").unwrap();
+        let link_in_moved = moved.join("sym");
+        symlink(&target, &link_in_moved).unwrap();
+        assert_eq!(
+            pinned
+                .as_ref()
+                .open_file("sym", OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty())
+                .unwrap_err(),
+            Errno::ELOOP
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn rename_noreplace_preserves_existing_target() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("from"), b"new").unwrap();
+        std::fs::write(root.path().join("existing"), b"old").unwrap();
+        let dir = PinnedDir::open_final(root.path()).unwrap();
+
+        assert_eq!(
+            dir.as_ref().rename_noreplace("from", "existing"),
+            Err(Errno::EEXIST)
+        );
+        assert_eq!(std::fs::read(root.path().join("existing")).unwrap(), b"old");
+
+        dir.as_ref().rename_noreplace("from", "fresh").unwrap();
+        assert_eq!(std::fs::read(root.path().join("fresh")).unwrap(), b"new");
+    }
+}

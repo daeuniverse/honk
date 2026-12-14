@@ -14,7 +14,7 @@
 
 listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api`](./experimental.md#native_api)。設定格式仍是 `.dae`。取得寫入授權後，原生 API 可以讀取並替換 `-c` 指定的已接受原始檔；也可以加上 `--store db`，把修訂記錄存進 SQLite 設定資料庫，見[設定資料庫](#設定資料庫--store-db)。
 
-原生契約來自 [api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f](https://github.com/daeuniverse/api-standardize/tree/e6b0dbab5599689d965bc18a71be67c809d99d0f)，涵蓋認證、節點與 provider 管理、geodata 與自動策略覆寫，另有 `read_only_reason`、geodata cron 排程等本地擴充功能。本地測試使用的契約定義在 `crates/honk-core/tests/fixtures/native_api_openapi.yaml`。原生執行模式尚未開放，honk 不宣告 `full_transparency`。
+原生契約來自 [api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f](https://github.com/daeuniverse/api-standardize/tree/e6b0dbab5599689d965bc18a71be67c809d99d0f)，涵蓋認證、節點與 provider 管理、geodata 與自動策略覆寫，另有 `read_only_reason`、geodata cron 排程等本地擴充功能。本地測試使用的契約定義在 `crates/honk-core/tests/fixtures/native_api_openapi.yaml`。`GET` 與 `PUT /api/v1/x-honk/runtime/mode` 可讀寫執行模式。honk 宣告 `base` profile，目前不提供 `full_transparency`。
 
 來源管理要求 honk 從真實的 `.dae` 檔案啟動。若要寫入，還需要啟用 `config_write`，並設定非空 `secret` 或 `password_auth`。某項功能是否可用，要看 capability 宣告與每個來源的權限，不要依路由名稱推斷。
 
@@ -26,39 +26,45 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 | POST | `/api/v1/auth/logout` | 撤銷已通過認證的密碼模式 session。 |
 | GET | `/api/v1/version` | 回傳原生契約身分、引擎建置版本、建置提交與目標平台；`built_at` 一律為 `null`。 |
 | GET | `/api/v1/capabilities` | 回傳已實作的資源與請求上限。 |
-| GET | `/api/v1/runtime?detail=summary\|full` | 回傳引擎階段、已接受的 generation，以及帶獨立時間戳記的使用者態流量。 |
-| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | 列出可見的使用中使用者態連線。可選的 `src` 必須是不帶連接埠的 IP literal，可選的 `mac` 是來源 MAC 位址。 |
+| GET | `/api/v1/runtime?detail=summary\|full` | 引擎階段、已接受的 generation、可為 `null` 的 `mode`，以及獨立取樣的使用者態流量。 |
+| GET | `/api/v1/connections?type=all\|tcp\|udp&src=192.0.2.1&mac=aa:bb:cc:dd:ee:ff&limit=100&detail=summary\|full` | 列出可見的使用中使用者態連線。可選的 `src` 必須是不帶連接埠的 IP literal。 |
 | DELETE | `/api/v1/connections/{connection_id}`、`/api/v1/connections` | 確認精確的傳輸 owner 已關閉。批次關閉要帶過濾器，或明確指定 `all=true`。 |
 | GET | `/api/v1/flows`、`/api/v1/flows/{flow_id}` | 列出使用中與保留的終態使用者態決策。詳情會帶追蹤，證據按來源記錄。 |
 | GET | `/api/v1/nodes` | 回傳穩定的節點 ID、目前的直接成員或來源，以及符合資格要求的測量。 |
-| POST | `/api/v1/nodes` | 用 `{name,link}` 在主檔案中建立節點；實際啟用後才回傳 201。 |
+| POST | `/api/v1/nodes` | 以 `{name,link}` 建立主檔案的 inline 節點，或以 `{name,hops}` 建立鏈式節點。啟用後回傳 201。 |
 | GET | `/api/v1/nodes/{id}` | 回傳單一節點，欄位與清單相同；未知 ID 回傳 404。 |
-| DELETE | `/api/v1/nodes/{id}` | 刪除主檔案中的 inline 節點；啟用後回傳 `{deleted:0\|1}`。 |
+| DELETE | `/api/v1/nodes/{id}` | 刪除主檔案的 inline 或鏈式節點，回傳 `{deleted:0\|1}`。 |
 | GET | `/api/v1/groups`、`/api/v1/groups/{groupId}` | 唯讀的代理群組觀測，含直接成員、設定修訂與擷取的健康資料；清單依設定中的宣告順序排列。 |
-| GET | `/api/v1/groups/{groupId}/config` | 回傳群組的 `policy` 與 `config`，並以設定修訂作為 `ETag`。 |
+| GET | `/api/v1/groups/{groupId}/config` | 讀取 `{name,policy,config}`，`ETag` 為已接受的修訂。 |
 | PUT | `/api/v1/groups/{groupId}/selection` | 依直接成員 ID 設定 `tcp`、`udp` 或 `both` 的選擇。寫入 Selector 會替換它的選擇；寫入自動代理群組會固定成員。 |
 | DELETE | `/api/v1/groups/{groupId}/selection` | 清除自動代理群組在 `tcp`、`udp` 或 `both` 上的固定成員。 |
 | PATCH | `/api/v1/groups/{groupId}/config` | 對可寫的 `.dae` 來源套用受限的 JSON Patch，並回傳實際執行的更新操作。 |
 | GET | `/api/v1/events` | 有界、需認證的 SSE。續傳游標會繫結過濾器。 |
 | GET | `/api/v1/runtime/outbounds` | 依 `kind/name` 區分出站計數，生命週期與共用計數器一致。 |
 | GET | `/api/v1/runtime/memory` | 回傳實際行程 RSS，以及可讀的 cgroup v2 記憶體資料。 |
-| GET | `/api/v1/runtime/traffic/history`、`/api/v1/runtime/memory/history` | 可選 `window_seconds`、`max_points`，預設 600，範圍 1–600。 |
-| GET / PUT | `/api/v1/x-honk/runtime/mode` | 失敗回應的契約尚未完整固定，因此一律回傳 `404 capability_not_supported`。 |
-| GET / PATCH | `/api/v1/runtime/settings` | 原子讀取或合併受支援的日誌、DNS 日誌與 flow 留存設定。 |
+| GET | `/api/v1/runtime/traffic/history` | 流量樣本與視窗峰值。`window_seconds` 為 1–3600，預設 3600。`max_points` 為 1–600，預設 600。 |
+| GET | `/api/v1/runtime/memory/history` | 記憶體樣本。兩個參數的範圍皆為 1–600，預設 600。 |
+| GET, PUT | `/api/v1/x-honk/runtime/mode` | 讀取或原子發布執行模式及選用的 Global 目標身分。 |
+| GET | `/api/v1/x-honk/config/export` | 下載 `portable`（預設）或 `archive` 格式的已接受設定。 |
+| GET, PATCH | `/api/v1/x-honk/config/revisions/{number}` | 讀取修訂的來源檔案或設定修訂名稱。 |
+| PATCH | `/api/v1/x-honk/providers/{provider_id}` | 編輯主檔案中的 HTTP(S) 訂閱。 |
+| GET | `/api/v1/x-honk/runtime/usage` | 依小時或依日讀取保留 90 天的流量位元組數。 |
+| GET | `/api/v1/x-honk/nodes/{node_id}/share-link` | 匯出可無損表示的單跳代理節點分享連結。 |
+| GET, PATCH | `/api/v1/runtime/settings` | 讀取或更新記錄器設定，以及可用的持久化 geodata 與訂閱設定。 |
 | GET | `/api/v1/datapath?detail=summary\|full` | 有界的後端觀測，預設 `summary`。 |
 | POST | `/api/v1/probes` | 對節點或群組做有界的 TCP、HTTP、DNS 測量。 |
 | POST | `/api/v1/dns/query` | 明確的 DNS 診斷。 |
 | GET | `/api/v1/dns/cache`、`/api/v1/dns/log` | 精確快取快照與用戶端查詢歷史。 |
 | DELETE | `/api/v1/dns/cache/{entry_id}`、`/api/v1/dns/cache` | 刪除單一精確的快取 incarnation，或依完整名稱與可選 type 刪除。 |
-| POST | `/api/v1/dns/cache/flush` | 等待記憶體快取與已啟用的持久化快取確認失效，並將網域上游 bootstrap 快取標為待重新整理；不清空網域名稱路由事實。 |
+| POST | `/api/v1/dns/cache/flush` | 等待記憶體快取與已啟用的持久化快取確認失效；不清空網域名稱路由事實。 |
 | POST | `/api/v1/routing/trace` | 固定目前 generation 的離線路由模擬，只支援 `resolve=none`。 |
-| GET | `/api/v1/rules` | 回傳目前 generation 的完整規則字典、fallback 與可用的來源位置。 |
+| GET | `/api/v1/rules` | 讀取目前 generation 的規則字典、來源位置及位元組計數，含 fallback 列。 |
 | GET | `/api/v1/dns/rules` | 回傳目前 generation 的 DNS 請求規則與回應規則，每個清單以 fallback 結尾。 |
 | GET | `/api/v1/providers`、`/api/v1/providers/{id}` | 回傳實際訂閱 owner 的狀態；讀取時不抓取。 |
 | POST | `/api/v1/providers/{id}/refresh` | 明確重新整理訂閱，並等待實際的執行時發布操作。 |
 | POST | `/api/v1/providers` | 用 `{name,kind:"subscription",url}` 建立尚未抓取的主檔案訂閱，可選 `update_interval`、`user_agent`、`cache`。 |
 | DELETE | `/api/v1/providers/{id}` | 刪除主檔案的 HTTP(S) 訂閱及其已載入的節點。 |
-| GET | `/api/v1/geodata` | 讀取流量與 DNS 路由實際載入的資產所保留的中繼資料。 |
+| GET | `/api/v1/geodata` | 讀取流量與 DNS 路由載入的資產及 `updating` 狀態。 |
 | POST | `/api/v1/geodata/update` | 下載設定資產，完整驗證後透過操作啟用精確的候選位元組。 |
 | GET | `/api/v1/logs` | 經過安全投影的結構化原生日誌 SSE，獨立於 Clash 的格式化日誌。 |
 | GET | `/api/v1/config` | 認證後回傳已接受的來源快照、設定修訂與安全診斷；只遮蔽 listener secret 值。 |
@@ -76,8 +82,10 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 
 | 參數 | 預設值 | 取值 |
 | --- | --- | --- |
-| `detail` | `summary` | `summary` 省略 `src`、`dst`、`domain`；`full` 會帶上這些欄位。未知網域名稱為 null。 |
+| `detail` | `summary` | `summary` 省略 `src`、`src_mac`、`dst`、`domain`；`full` 會帶上這些欄位。未知網域名稱為 null。 |
 | `type` | `all` | `all`、`tcp`、`udp` |
+| `src` | — | 精確比對不含連接埠的來源 IP |
+| `mac` | — | 精確比對來源 MAC，不區分大小寫：`aa:bb:cc:dd:ee:ff`、`aa-bb-cc-dd-ee-ff`、`aabb.ccdd.eeff` 或 `aabbccddeeff` |
 | `limit` | 100 | 1–1000，TCP 與 UDP 共用此上限 |
 
 回傳完整詳情不代表權限更高。API 會拒絕未知參數與重複的單值參數。
@@ -85,16 +93,18 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 `GET /connections?detail=full` 回傳以下結構：
 
 ```json
-{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"pname":null,"state":"active","src":"192.0.2.1:50000","src_mac":null,"dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":null,"observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
+{"observed_at":"2026-11-13T00:00:00Z","instance_id":"instance","visibility":"partial","truncated":false,"tcp":[{"id":"connection-id","flow_id":null,"owner_uid":null,"pname":null,"state":"active","src":"192.0.2.1:50000","src_mac":"aa:bb:cc:dd:ee:ff","dst":"198.51.100.1:443","domain":null,"outbound":"proxy","chain":[],"chain_source":"unknown","rule_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"started_at":"2026-11-12T23:59:59Z","observed_by":"userspace","upload_bytes":"128","download_bytes":"256","upload_bytes_per_second":null,"download_bytes_per_second":null}],"udp":[],"total_tcp":1,"total_udp":0}
 ```
 
-`total_tcp` 與 `total_udp` 是套用上限之前的匹配數。`src`、`dst`、`domain` 只在 `detail=full` 時出現。位元組計數以十進位字串表示。
+`total_tcp` 與 `total_udp` 是套用上限之前的匹配數。`src`、`src_mac`、`dst`、`domain` 只在 `detail=full` 時出現。位元組計數以十進位字串表示。
+
+`src_mac` 是准入時取得的來源 MAC，以小寫冒號格式表示。交接資料或封包快照沒有可靠來源 MAC 時為 `null`，不能僅憑回程路徑推斷。未知 MAC 不符合 `mac`。摘要模式也可過濾。混用分隔符號或格式錯誤回傳 400。
+
+`owner_uid` 是可為 `null` 的 SafeUInt（0–4294967294）。嵌入端可註冊系統 UID 解析器，引擎在背景依原始 TCP 或 UDP 元組查詢。`started_at` 優先採用保留的 flow 記錄時間，關閉 flow 記錄或記錄已淘汰時採用連線登錄的 UTC 時間。行程內直接呼叫 router 的用戶端需在觀測期間持有 `enable_connection_tracking()` 回傳的 guard。
 
 過濾發生在總量統計與合計上限檢查之前，總量包含所有匹配的可見記錄。記錄依註冊的觀測時間由新到舊排列；時間相同時，依 ID 字典序由低到高排列。
 
 IPv4 對映的 IPv6 來源依 IPv4 位址比較。
-
-`src_mac` 在兩種 `detail` 下都會出現，值是用戶端 MAC 位址的小寫冒號格式；未取得時為 null。該值取自該流第一個乙太網路訊框的來源位址：LAN 用戶端的位址，或路由器本機送出流量時其介面的位址。非乙太網路介面，以及沒有 eBPF handoff 的流（例如 LAN 上走 `must` 群組的 UDP/53）為 null。`mac` 過濾器接受路由條件 [`mac(...)`](routing.md#條件函式) 支援的寫法，不區分大小寫，只匹配 `src_mac` 相同的記錄；與 `src` 同時使用時兩者都要匹配。
 
 連線中的 `outbound` 是選路當時的群組或動作，既不是目前的葉節點，也不是依現狀重建的選擇。開啟記錄後，`flow_id`、擷取的 root-first 群組與葉 ID、首次觀測的 UTC 時間、網域名稱來源與使用者態 rule ID 都會關聯到保留的證據。缺少證據或證據已被淘汰時保持 unknown。
 
@@ -110,11 +120,12 @@ TCP 在 copy 讀取成功或 splice 寫入目標 socket 成功時立即計數，
 
 有來源管理器時，回應會帶設定修訂。`last_reload` 是最近完成的 API reload 操作結果，沒有時為 null。
 
-`GET /runtime` 接受 `detail=summary`（預設）或 `full`。回應包含 `observed_at`、`instance_id`、`lifecycle`、`generation`、`datapath`、`traffic`、`process`、`last_reload` 與 `degradations`：
+`GET /runtime` 接受 `detail=summary`（預設）或 `full`。回應包含 `observed_at`、`instance_id`、`mode`、`lifecycle`、`generation`、`datapath`、`traffic`、`process`、`last_reload` 與 `degradations`：
 
 | 欄位 | 內容 |
 | --- | --- |
 | `lifecycle` | `state`、UTC `started_at`，以及十進位字串 `uptime_seconds`。`state` 為 `starting`、`running`、`reloading`、`degraded`、`draining` 或 `failed`。 |
+| `mode` | `rule`、`direct` 或 `global`。尚未安裝模式控制器時為 `null`。 |
 | `generation` | `active_id`、可空的 `config_revision`、`state`（`active` 或 `reloading`）與可空的 `activated_at` |
 | `datapath` | `kind`、`state`、`visibility` 與 `ebpf`，摘要同 [`GET /datapath`](#連線關閉模式與資料面生命週期) |
 | `traffic` | `scope: "visible"`、`observed_by: "userspace"`、`counter_since`、`sampled_at`、`connections`（`tcp`、`udp`、`total`）、`bytes`（`upload`、`download`）與 `rates`（`null`，或含 `window_seconds`、`upload_bytes_per_second`、`download_bytes_per_second`）。首次取樣前，`sampled_at`、計數、位元組與 `rates` 均為 `null`。 |
@@ -150,7 +161,7 @@ TCP 在 copy 讀取成功或 splice 寫入目標 socket 成功時立即計數，
 - 目標主機無法解析。
 - 無法建立 QUIC 用戶端。
 
-探測目標在啟動時確定。原因 `restart_required` 表示行程啟動時還沒有 Score 群組，是 reload 之後才加進來的。
+重新載入後新增第一個 Score 群組，便會啟用已設定目標的探測；移除最後一個 Score 群組則會清除該降級項目。重新載入遭拒時，兩者均維持不變。
 
 就 `pname_routing` 而言，缺少 hook 時 `pname()` 條件拿不到行程名稱：肯定條件永遠不匹配，否定條件則一律匹配。原因 `comm_fallback` 表示該條件用的是執行緒名稱，不是 argv。
 
@@ -249,7 +260,7 @@ HTTP 傳輸邊界：Hyper 可能在應用處理之前就以 400/414/431 或斷�
  "auth":{"mode":"token","setup_required":false,"anonymous_loopback":false}}
 ```
 
-`links` 還包含 `config`、`config_validate`、`runtime_outbounds`、`traffic_history`、`memory_history`、`logs`、`providers`、`rules`、`geodata`、`auth_setup` 和 `auth_logout`；`x-honk` 還包含 `config_import` 和 `config_revisions`。token 模式下 `auth_*` 連結為 `null`。
+`links` 還包含 `config`、`config_validate`、`runtime_outbounds`、`traffic_history`、`memory_history`、`logs`、`providers`、`rules`、`geodata`、`auth_setup` 和 `auth_logout`。`links.x-honk` 包含 `config_export`、`config_import`、`config_revisions`、`config_revision`、`node_share_link`、`provider_edit`、`runtime_usage`、`runtime_mode`。token 模式下 `auth_*` 連結為 `null`。
 
 `GET /version` 回傳：
 
@@ -399,31 +410,47 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `444a9e4f6c8d35617cc36590e9d3fb985a164c8fb898cc70696ad1de66b1d0ab`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `8ba984de3883c25faccd5d2cfaf4dd3ddfa8f6da4e1b373727b7de0d20c62f8e`。
 
 這個固定版本不代表已發行的前端版本。
 
 節點讀取接受 `group_id`、`limit`（1–1000）與 `cursor`。篩選只作用於直接成員，不展開葉節點。節點分頁最多使用八份快照、30 秒與 4 MiB，分頁期間凍結觀測。
 
-`limit` 預設 100。分頁結果是 `{observed_at,nodes,next_cursor}`，不含 `total`；最後一頁的 `next_cursor` 為 `null`。節點列含 `id`（UUID）、`name`、`protocol`、可空的 `stream_transport`（僅 XHTTP）、可空的 `subscription_tag`、`provider_id`、`group_ids`（直接所屬的群組）與 `health`。`provider_id` 是訂閱 ID；設定檔中的節點為 `"inline"`，`direct` 與 `block` 為 `null`。
+`limit` 預設 100。分頁結果是 `{observed_at,nodes,next_cursor}`，不含 `total`；最後一頁的 `next_cursor` 為 `null`。節點列含 `id`（UUID）、`name`、`protocol`、可空的 `stream_transport`、可空的 `subscription_tag`、`provider_id`、`group_ids`（直接所屬的群組）與 `health`。`provider_id` 是訂閱 ID；設定檔中的節點為 `"inline"`，`direct` 與 `block` 為 `null`。
+
+節點清單與詳情都回傳可為 `null` 的 `server`（主機）、`port`（連接埠數字）及 `tls`（布林值）。Hysteria2、TUIC、Juicity、AnyTLS 的 `tls` 為 `true`，Trojan、VMess、VLESS 取決於 TLS 或 REALITY，Shadowsocks、SOCKS5、WireGuard 為 `false`。內建與鏈式節點的這三個欄位皆為 `null`。只有鏈式節點的 `hops` 會回傳從入口到出口排列的節點名稱，其餘為 `null`。顯示的主機及各跳名稱會遮蔽監聽密鑰。
 
 容量不足時回傳 `503 snapshot_unavailable`，帶 `Retry-After`。無法識別的游標回傳 `410 snapshot_expired`；可識別但過濾器或 `limit` 不同的游標回傳 `400 invalid_request`。群組回傳摘要陣列。
 
-群組詳情含 `config_revision`，但不帶 `ETag`。`GET /groups/{groupId}/config` 回傳 `{policy, config}`，並以該修訂作為帶引號的 `ETag`。群組 ID 是行程生命週期內的隨機身分：同名 reload 或重排會保留 ID，刪除後重新新增會取得新 ID，重啟後則要重新發現。它不用位置 UUID，也不用名稱 hash。
+群組詳情含 `config_revision`，但不帶 `ETag`。`GET /groups/{groupId}/config` 回傳 `{name, policy, config}`，並以該修訂作為帶引號的 `ETag`。群組 ID 是行程生命週期內的隨機身分：同名 reload 或重排會保留 ID，刪除後重新新增會取得新 ID，重啟後則要重新發現。它不用位置 UUID，也不用名稱 hash。
 
 | 群組檢視 | 欄位 |
 | --- | --- |
-| 清單列 | `id`、`name`、可空的 `icon`、`config_revision`、`policy`（`kind`、`native`）、`member_count`、`selection`（`tcp_member_id`、`udp_member_id`，均可空） |
+| 清單列 | `id`、`name`、可為 `null` 的 `icon` 與 `exit`、`config_revision`、`policy`（`kind`、`native`）、`member_count`、`selection`（`tcp_member_id`、`udp_member_id`，均可空） |
 | 詳情 | `id`、`name`、`icon`、`config_revision`、`policy`、`members`、`config`、`runtime`、`capabilities` |
-| `members[]` | `id`、`name`、`kind`（`node` 或 `group`） |
-| `config` | `default_member_id`、`final_outbound`、`check_url`、`check_interval`、`tolerance`、`idle_timeout`、`interrupt_connections` |
-| `runtime` | `selection`（`tcp`、`udp`）與 `health` |
+| `members[]` | `id`、`name`、`kind`（`node` 或 `group`）；Score 詳情另有 `coverage` 及下列五項葉節點指標 |
+| `config` | `member_ids`、`default_member_id`、可為 `null` 的 `exit`、`final_outbound`、`check_url`、`check_interval`、`tolerance`、`idle_timeout`、`interrupt_connections`、`tcp_udp_affinity` |
+| `runtime` | `selection`（`tcp`、`udp`）與 `health`，Score 群組另有 `score` |
 | 執行時選擇 | `null` 或 `{member_id,resolved_leaf_node_id,source}`；`source` 為 `runtime`、`override`、`health` 或 `policy` |
 | `capabilities` | `can_select`、`can_override`、`supports_nested_groups`、`mutable_config`、`probe_transports` |
 
 `config.check_interval` 是唯讀的：週期檢查使用全域間隔，值為 0 時讀出來是 `null`。
 
-群組的 [`exit`](./groups.md#出口) 只能在設定檔中設定：群組文件不顯示它，也沒有修補路徑可以修改它。
+清單列回傳 `exit`，詳情與設定文件回傳 `config.exit`。PATCH `/config/exit` 可設定或清除出口。[群組出口規則](./groups.md#出口)
+
+Score 群組的 `runtime.score` 加總 TCP 與 UDP 的計數，`connections_started`、`trials_succeeded`、`trials_failed`、`trials_cancelled` 皆為 UInt64 十進位字串。其中 `coverage` 的 `candidates`、`evaluated`、`unevaluated`、`pending` 為 SafeUInt 數字，取 TCP 驗證快照，缺少時取 UDP。每個直接成員的 `coverage` 是 `{state,usable,question}`，狀態為 `evaluated`、`pending`、`unevaluated` 或 `excluded`。
+
+只有 Score 群組的 `GET /api/v1/groups/{id}` 詳情新增下列唯讀欄位。清單、其他策略及設定/PATCH 文件均不含這些欄位。
+
+| 欄位 | 意義 |
+| --- | --- |
+| `runtime.score.last_switch_reason`、`last_switch_at` | 同一次實際切換的原因與 UTC RFC3339 時間。原因限 `initial`、`failover`、`wave_promotion`、`dial_promotion`、`slow_escape`、`canary_rollback`、`reload_eviction`。首次切換前兩者皆為 `null`；依單調時間取最近事件，同時取 TCP。保留勝者的重新載入不算切換。 |
+| `runtime.score.canary_rollbacks` | TCP 與 UDP 的 Canary 回復次數飽和相加，以 UInt64 十進位字串表示。沒有可排名成員時也不清除次數或最近事件。 |
+| `members[].probe_rtt_ms`、`fail_streak` | 實測探測 RTT 的整數毫秒（不使用撥號 RTT）與連續失敗次數，皆為可空 SafeUInt。 |
+| `members[].sustained_tx_bps`、`sustained_rx_bps` | 傳送與接收各以 **bit/s** 表示，內部 byte/s 乘 8 後飽和轉換為 UInt64 十進位字串。某方向沒有樣本或樣本已滿 120 秒時，該方向為 `null`。 |
+| `members[].avoided_targets` | 該葉節點至少發生兩次目標故障，且最後一次距今不足 600 秒的項目數。已知集合為空時為 `0`。 |
+
+這五項與 `coverage` 同層，使用其回報網路。兩個網路都沒有排名快照時，已登記的葉節點仍讀取 TCP 分片。未登記的葉節點與子群組的五項皆為 `null`，子群組的涵蓋彙總維持不變。不匯出業務網域、IP、連接埠、鍵、雜湊或探測來源位址；原有設定的檢查 URL 及健康觀測不受影響。
 
 節點名稱、訂閱標籤、群組名稱與成員名稱、icon、檢查 URL、final 出站標籤以及出站計數名稱，
 都以與來源內容、flow 顯示相同的規則遮蔽 listener secret。節點快照在有界序列化之前就遮
@@ -450,7 +477,7 @@ GET 不會推進 URLTest、輪詢或 Score 狀態。`icon` 回傳通過設定驗
 
 容量滿時採第二次機會替換，而不是嚴格淘汰最久未更新的 key：掃描器自上次經過之後重新整理過的 key 會被跳過，因此一直有在重新整理的 key 比長期沒更新的 key 留得更久。
 
-`PUT /groups/{groupId}/selection` 的請求內容是 `{"member_id":"<direct-member-id>","network":"tcp"}`，`network` 必填，也可以填 `udp` 或 `both`。寫入 Selector 會替換它的選擇，回報 `source: runtime`。TCP 與 UDP 的選擇分開儲存，只寫 TCP 不會動到 UDP；`both` 在發布前一次驗證兩個網路，然後原子發布選擇。
+`PUT /groups/{groupId}/selection` 的請求內容是 `{"member_id":"<direct-member-id>","network":"tcp"}`，`network` 必填，也可以填 `udp` 或 `both`。寫入 Selector 會替換它的選擇，回報 `source: runtime`。TCP 與 UDP 的選擇分開儲存，只寫 TCP 不會變更 UDP 固定項，但未固定的自動 UDP 選擇可以跟隨 TCP；`both` 在發布前一次驗證兩個網路，然後原子發布選擇。
 
 寫入自動代理群組（`can_override: true`）會把該成員固定住，回報 `source: override`。固定成員不可用時，honk 不會改選同群組的其他成員。固定只存在於執行時，不持久化，每次設定啟用都會清除，包括改了節點的訂閱重新整理。
 
@@ -486,7 +513,11 @@ GET 不會推進 URLTest、輪詢或 Score 狀態。`icon` 回傳通過設定驗
 | `/config/tolerance` | 非負安全整數，單位毫秒，或 `null`；只有 URLTest 接受非 `null` 值 |
 | `/config/idle_timeout` | 非負安全整數，單位秒，或 `null`（1800 秒） |
 | `/config/interrupt_connections` | 布林值或 null |
+| `/config/tcp_udp_affinity` | 布林值或 null |
 | `/config/check_url` | null 或滿足以下要求的 URL |
+| `/name` | 可用於宣告與參照的非空新群組名稱。保留名稱或已使用的名稱會遭拒。 |
+| `/config/exit` | 出口節點名稱，或以 `null` 清除。 |
+| `/config/member_ids` | 非空且不重複的直接成員清單，每項為節點 UUID 或子群組 ID。 |
 
 `check_url` 必須滿足：
 
@@ -501,7 +532,7 @@ PATCH 儲存的是正規化之後的 URL，GET 顯示的與探測實際傳送的
 
 在同一個修補中把策略改成 URLTest 時，可以一併設定這個欄位。
 
-刪掉欄位或設成 null 會恢復 dae 的預設值。來源中沒有設定 `tolerance` 或 `interrupt_connections` 時，GET 回報 null，但引擎仍會套用 `global.check_tolerance` 或預設的 `interrupt_connections: false`。
+刪除可為空的純量或設為 `null` 會恢復 dae 預設值。`/name` 與 `/config/member_ids` 拒絕刪除或 `null`。來源中沒有設定 `tolerance` 或 `interrupt_connections` 時，GET 回報 null，但引擎仍會套用 `global.check_tolerance` 或預設的 `interrupt_connections: false`。GET 一律回傳 `config.tcp_udp_affinity`，省略時為 null，實際值為 `true`。PATCH 可寫入布林值，寫入 null 或移除可恢復省略狀態。明確指定 `true` 和省略對應不同的設定修訂版本。
 
 | 失敗原因 | HTTP 狀態 |
 | --- | --- |
@@ -511,13 +542,13 @@ PATCH 儲存的是正規化之後的 URL，GET 顯示的與探測實際傳送的
 | 缺少前置條件 | 428 |
 | 修訂已過期 | 412 |
 
-這個介面不會修改成員清單或圖示。
+重新命名會重寫所有已接受來源中解析到的群組宣告及參照，包括路由、DNS 上游繞行設定與其他群組的參照。被參照的來源唯讀，或重新命名會改變受保護、需重新啟動的繞行設定時，在寫入前回傳 `422 unsupported_value`。操作完成後請使用結果中的新 `group_id`。
+
+寫入 `/config/member_ids` 會以指定成員的明確篩選條件取代全部舊 `filter:` 行，包括 `subtag` 與正規表示式。寫入前會核對組裝後的直接成員集合與請求完全相同，並驗證預設成員仍有效。圖示與動態篩選運算式需編輯來源檔案。
 
 來源不可寫時 `mutable_config` 為空，PATCH 回傳 `404 capability_not_supported`。PATCH 只改解析器定位到的可寫來源片段，其他原文位元組、註解與 include 結構都保留。權限、完整離線驗證、耐久替換與操作冪等沿用設定來源協調器。
 
 這裡的 `If-Match` 是已接受的群組或設定修訂，不是檔案 SHA-256。寫入前會驗證修訂，同時獨立檢查來源位元組 hash 與依賴拓撲；真正啟用之前，還會在 reload lock 下再檢查一次已接受修訂。並行的 provider 發布可以讓寫入之後的啟用被拒絕，這時回傳 `written:true,committed:false`，磁碟不復原。自動策略的 pin 與 clear 可用（`can_override: true`）。
-
-仍然受限制的只有原生執行時 mode 與完整核心透明性。
 
 ### 原生事件
 
@@ -582,13 +613,15 @@ Last-Event-ID: <previous-opaque-cursor>
 
 兩個歷史介面都回傳 `{observed_at,window_seconds,sampled_every_seconds,samples}`。流量樣本含 `sampled_at`、`upload_bytes_per_second`、`download_bytes_per_second` 與可空的數字 `connections`。記憶體樣本含 `sampled_at`、`rss_bytes`、`cgroup_current_bytes` 與 `kernel_ebpf_bytes`。其餘樣本值是十進位字串或 `null`。
 
+流量歷史回應頂層另有 `peak_upload_bytes_per_second` 與 `peak_download_bytes_per_second`，各取降採樣前整個視窗內該方向的最大非空速率，以 UInt64 十進位字串回傳。該方向沒有有效速率時為 `null`。
+
 `/runtime` 的 `process.cpu_percent` 以行程 CPU 時間（`CLOCK_PROCESS_CPUTIME_ID`）的增量，除以取樣器實際經過的牆鐘間隔，以單一 CPU 為 100% 計算：一個核心滿載是 100，多執行緒負載可以超過 100。名義取樣週期為一秒。在取得兩次可用樣本之前，或者讀數不可用、時間或計數倒退、牆鐘間隔為零時，回傳 null。
 
 RSS 來自 `/proc/self/status`。cgroup v2 依實際的 membership 與 mountinfo 定位，讀取 `memory.current`、`memory.max` 與 `memory.events`。無法讀取或未知的值一律為 null，不偽造成零。
 
 `memory.max=max` 時 `limit` 為 `null`，cgroup 的 `scope` 保持 `unknown`。capability 中的 `runtime_memory.metrics` 列出已經讀到的指標：初始是啟動時可讀的那些，之後的取樣只會增加名稱，不會刪除。`kernel` 為 `null`，honk 不宣稱做了核心記憶體核算，也不會把 RSS、cgroup 與 kernel 相加。
 
-`record_traffic` 與 `record_memory` 預設為 true。兩種 history 共用既有的那一秒取樣器，錯過 tick 用 Skip，沒有用戶端也照常記錄。各自最多 600 個點、600 秒，只存在記憶體中，重啟後清空。
+`record_traffic` 與 `record_memory` 預設開啟。共用的一秒取樣器會跳過錯過的取樣，即使沒有用戶端也會記錄。流量歷史最多保留 3600 點、3600 秒，記憶體歷史最多 600 點、600 秒。預設查詢視窗各等於保留時長，兩者的 `max_points` 預設 600。重新啟動會清空環形緩衝區。
 
 設成 false 並重啟後，對應的緩衝會釋放，history 回傳 `404 capability_not_supported`，即時的 runtime、outbounds、memory 仍可讀。`max_points` 從最新點往前，依能滿足上限的最小 stride 抽取，再依時間由舊到新回傳。`sampled_every_seconds` 是這個名義 stride，不保證沒有缺口。
 
@@ -600,7 +633,7 @@ RSS 來自 `/proc/self/status`。cgroup v2 依實際的 membership 與 mountinfo
 
 來源 ID 不含路徑。來源的 `path` 與規則的 `file` 保留正規化後、相對入口目錄的名稱，例如 `config.d/routing.dae`；來源的 `absolute_path` 另外給出正規化絕對路徑。原文 SHA-256、位元組數、載入時間與每個來源的 `writable` 分別提供。來源集合與驗證最多 32 個來源、8 MiB 原始位元組；依賴每載入一次，也各計一份來源數量與位元組預算。
 
-`GET /config` 回傳 `{generation_id,revision,sources,diagnostics,secrets_redacted,x-honk:{store}}`。每個來源含 `id`、`path`、`kind`（`main` 或 `include`）、`content_sha256`、`content`、`bytes`、`line_count`、`writable` 與 `loaded_at`。唯讀來源另含 `read_only_reason`；檔案模式另含 `absolute_path`。`GET /config/sources/{source_id}` 回傳單一來源物件，不含 `writable`、`read_only_reason` 與 `loaded_at`。
+`GET /config` 回傳 `{generation_id,revision,sources,diagnostics,secrets_redacted,x-honk:{store}}`。每個來源含 `id`、`path`、`kind`（`main` 或 `include`）、`content_sha256`、`content`、`bytes`、`line_count`、`writable` 與 `loaded_at`。清單項目的 `parent_source_id` 指向直接引入該檔案的來源，主檔案為 `null`。唯讀來源另含 `read_only_reason`；檔案模式另含 `absolute_path`。`GET /config/sources/{source_id}` 回傳單一來源物件，不含 `parent_source_id`、`writable`、`read_only_reason` 與 `loaded_at`。
 
 geodata 檔案是引擎整體載入的執行時資產，只參與 hash 衝突偵測，不計入前面說的來源預算。HTTP JSON 內容的 64 KiB 上限仍然獨立生效，超限回傳 413。因此 capabilities 中的 `config.max_bytes` 是 61440：從 65536 位元組的內容上限中扣掉 4096 位元組的建立信封，就是單次請求能攜帶的最大替換或新建內容。
 
@@ -648,8 +681,6 @@ honk 用解析器給出的範圍來識別憑證值，非憑證文字與行結構
 | `listener_secret_source` | 來源宣告了 listener secret。 |
 | `listener_secret_in_content` | 來源包含 listener secret 值。 |
 
-`GET /config/sources/{source_id}` 不回傳 `read_only_reason`、`writable` 與 `loaded_at`。
-
 來源中含 listener secret 值時保持唯讀，honk 照常執行。啟動時以及每次 reload 被接受之後，honk 都會為每個這樣的來源記錄一條 WARN 日誌，內容沒變的 reload 也一樣。宣告憑證的來源、以及停用設定寫入的情況，同樣照此處理。
 
 warning 中有來源 ID 與依清單方式遮蔽的路徑。換成任何來源中都沒有的憑證之後，這個來源就恢復可寫。
@@ -658,7 +689,7 @@ warning 中有來源 ID 與依清單方式遮蔽的路徑。換成任何來源�
 
 省略的 `sources[].id` 依序預設為 `source-1`、`source-2`，以此類推。ID 是 1–128 位元組的 ASCII 字母、數字、`-`、`_` 或 `.`，在請求內唯一，只用於標註診斷。提供的路徑必須非空且唯一。ID 或路徑無效、`sources` 是空陣列時回傳 400；來源超過 32 個回傳 413；`mode` 未知回傳 422。
 
-原生診斷的格式是 `{level,source_id,line,column,span,code,message}`。`level` 為 `error`、`warning` 或 `info`。診斷無法精確定位到來源時，`line` 與依位元組計的 `column` 為 `null`，`span` 也是 `null`。
+診斷物件是 `{level,source_id,line,column,span,code,message}`。`level` 為 `error`、`warning` 或 `info`。解析器能定位原始碼範圍時，`span` 為 `{start_line,start_column,end_line,end_column}`。行號與 UTF-8 位元組欄位皆從 1 開始，範圍不含終點。無法定位的位置為 `null`。
 
 `full` 模式下，第一份文件對應入口主檔案，額外的路徑必須落在入口根目錄之內。完整離線 admission 會用到 overlay、已放行的本地 include、唯讀訂閱快取，以及實際的本地 geodata/hosts/ECH 依賴。從未抓取過的訂閱依 warning 等級 admission，不會產生快取節點。
 
@@ -775,9 +806,9 @@ admission 的結果是 `{operation_id,kind,status,href}`。輪詢 `href` 回傳�
 以及解析時間戳記，再嚴格比較設定值。節點派生身分、endpoint、群組定義與訂閱抓取設定仍
 然必須一致。
 
-listener secret 與修訂分開儲存，從不回傳。寫入不能改 listener secret、`native_api` 設定或 `global.data_dir`，否則回傳 403。含已儲存憑證值的來源也會被拒絕。
+監聽密鑰與修訂分開儲存，通過認證的 HTTP 封存匯出可還原密鑰。寫入不能改 listener secret、`native_api` 設定或 `global.data_dir`，否則回傳 403。含已儲存憑證值的來源也會被拒絕。
 
-回應與 `--without-secrets` 匯出都會遮蔽這兩個已儲存的值。資料庫模式下來源省略 `absolute_path` 欄位，來源路徑只是標籤，不對應任何檔案。`If-Match` 比較的是資料庫中儲存的來源位元組。
+一般來源讀取與 CLI 的 `--without-secrets` 匯出都會遮蔽這兩個已儲存的值。資料庫模式下來源省略 `absolute_path` 欄位，來源路徑只是標籤，不對應任何檔案。`If-Match` 比較的是資料庫中儲存的來源位元組。
 
 寫入先啟用，再記錄。只有啟用提交之後，包括 degraded 與 reconciliation 失敗的提交，才寫入修訂列並移動 `head`。啟用被拒絕時不增加記錄，並回報 `written:false`。
 
@@ -789,14 +820,30 @@ JSON 轉義會讓修訂比原始檔本身更大。單一修訂的 JSON 超過 16
 
 新的已接受來源已經發布、但耐久記錄還沒完成時，`store.recorded` 為 false，匯出檔名是 `honk.dae`；`revision` 與 `parent` 仍然描述耐久的 head。如果讀到的舊已接受來源本身沒變，仍可回報為已記錄。協調器要等阻塞的 SQLite promotion 結束，才完成操作、處理下一項修改或確認關閉。
 
-以下路由與欄位是 honk 擴充，依契約的 Engine extensions 規則放在 `x-honk` 下。`GET /config` 增加 `x-honk.store {kind, revision, parent, recorded}`，`kind` 為 `file` 或 `db`。capabilities 增加 `config.x-honk.store`，並在 `resources.x-honk` 中增加 `config_export {available}`、`config_import {available, replace_required}` 與 `config_revisions {available, can_activate, max_revisions}`。
+`GET /config` 回傳 `x-honk.store {kind,revision,parent,recorded}`，其中 `kind` 為 `file` 或 `db`。能力回應提供 `config.x-honk.store`，並在 `resources.x-honk` 下列出以下欄位。
 
-已放行的發現介面在 `links.x-honk` 中給出這三個連結。下列路徑都位於 `/api/v1/x-honk` 下。
+| 資源 | 欄位 |
+| --- | --- |
+| `config_export` | `available` |
+| `config_import` | `available, replace_required` |
+| `config_revisions` | `available, can_activate, max_revisions` |
+| `config_revision` | `available, can_rename` |
+| `node_share_link` | `available` |
+| `provider_edit` | `available` |
+| `runtime_usage` | `available, retention_days` |
+| `runtime_mode` | `available, writable` |
 
-- `GET /config/export` 把已接受的來源合併成一份文件回傳，帶 `text/plain; charset=utf-8`、`Content-Disposition: attachment; filename="honk-r<n>.dae"`、以內容為基礎的強 `ETag` 與 `Cache-Control: no-store`。檔案模式下檔名是 `honk.dae`。內容不含 listener secret。有憑證被省略時，第一行是 `# listener secrets omitted`，補回憑證之後才能執行。兩種模式都能用。
+已放行的探索回應在 `links.x-honk` 列出這 8 個連結。以下路徑皆相對於 `/api/v1/x-honk`。
+
+- `GET /config/export?kind=portable`（預設）合併已接受的來源，移除監聽密鑰宣告並遮蔽受保護的副本。省略密鑰宣告時，檔案以 `# listener secrets omitted` 開頭。`kind=archive` 在檔案模式保留來源宣告，在 DB 模式還原已儲存且生效的監聽密鑰。封存檔含有生效或曾被覆寫的監聽密鑰時，需要有效的 Bearer 憑證或密碼工作階段，匿名 loopback 會收到 `403 permission_denied`。兩種格式都回傳 `text/plain; charset=utf-8`、依實際回應位元組計算的強 ETag 及 `Cache-Control: no-store`。`Content-Disposition` 附件名稱在 DB 修訂已記錄時是 `honk-r<n>.dae`，其餘情況為 `honk.dae`。
 - `POST /config/import` 用於資料庫模式，要求可寫。它接受嚴格 JSON `{"replace":bool}`，必須帶 `Idempotency-Key`。它會重新讀取 `-c` 來源樹，透過 reload 操作記錄成 origin 為 `import` 的新修訂。因為啟動過程總會記錄修訂 1，這裡必須提交 `replace:true`，其他請求回傳 `409 state_conflict`。憑證副本在刪除後還有殘留時回傳 `422 unsupported_value`。來源樹必須保持入口路徑、listener secret、`native_api` 設定與 `data_dir` 不變，否則回傳 403。
-- `GET /config/revisions` 用於資料庫模式，回傳 `{active, max_revisions, revisions:[{revision, parent, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`，由新到舊排列，不含內容。`active` 與各列來自同一個資料庫快照。父修訂被留存清理刪掉後，`parent` 為 null。
+- `GET /config/revisions` 用於資料庫模式，回傳 `{active, max_revisions, revisions:[{revision, parent, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`，由新到舊排列，不含內容。`active` 與各列來自同一個資料庫快照。父修訂被留存清理刪掉後，`parent` 為 null。
+- `GET /config/revisions/{number}` 在該修訂的中繼資料中增加 `files:[{path,parent,sha256,content}]`。檔案的 `parent` 是父檔案從 0 開始的索引，主檔案為 `null`。回應會遮蔽監聽密鑰。`PATCH` 接受 `{"name":"備份"}` 或 `{"name":null}`。名稱長 1–128 個字元，不含控制字元。成功後回傳更新的中繼資料，修訂編號與 head 維持原值。
 - `POST /config/revisions/{n}/activate` 用於資料庫模式，要求可寫。它接受空內容或 `{}`，`Idempotency-Key` 可選。它會驗證並啟用修訂 `n`，再記錄成 origin 為 `activate` 的新修訂。`store.recorded` 為 true 時，啟用目前修訂不會產生變更。未知的 `n` 回傳 `404 resource_not_found`。
+- `PATCH /providers/{provider_id}` 編輯主檔案的 HTTP(S) 訂閱。請至少提交 `name`、`user_agent`、`update_interval`（秒）或 `cache` 中的一項。`user_agent:null` 還原設定的預設值。抓取身分變更時可能更換 provider ID，並清空節點或從快取還原。請以 `200 {provider,nodes_cleared}` 回應中的 `provider.id` 與 `nodes_cleared` 為準。重新命名會保留其他來源中 `subtag(...)` 參照的原文。
+- `GET /runtime/usage` 讀取狀態資料庫保留 90 天的 UTC 每小時流量。`granularity` 為 `hour` 或 `day`（預設）。按日查詢時，依每小時區間起點在 `tz_offset_minutes`（−840 至 840，預設 0）下的日期，加總整個區間。每筆含 `bucket_start`、`date`（依小時查詢時為 `null`），以及十進位字串 `upload_bytes`、`download_bytes`。用量儲存服務無法使用時回傳 `404 capability_not_supported`。未啟動 `NativeServer` 的嵌入端需定時呼叫 `sample_usage_now()`，關閉時等候 `flush_usage()` 完成。
+- `GET /nodes/{node_id}/share-link` 為可無損表示的單跳代理節點回傳 `{link}`。內建節點、鏈式節點或明文 Trojan 等無法無損還原的設定回傳 `422 unsupported_value`。顯示名稱會遮蔽監聽密鑰。若連結仍含受保護的監聽密鑰，回傳 `403 permission_denied`。
+- `GET` 與 `PUT /runtime/mode` 讀寫目前模式與目標。[模式與資料面生命週期](#連線關閉模式與資料面生命週期)
 
 檔案模式下，import 與修訂路由回傳 `404 capability_not_supported`。
 
@@ -895,6 +942,7 @@ HTTP `cold` 從撥號開始計時，包含適用的目標 TLS 交握，以及一
 | `type` | 請求內容 | 可選非空陣列，最多八個不同記錄型別；預設 `["A"]`。超過上限回傳 `413 request_too_large`。 |
 | `cache_mode` | 請求內容 | `normal` 為預設值，或 `bypass` |
 | `upstream` | 請求內容 | 已設定的上游名稱，包括未被規則引用的上游 |
+| `resolver` | 請求內容 | 設定中的具名解析器，不區分 ASCII 大小寫。與 `upstream` 同時提供回傳 400；未知目標回傳 422，暫停回傳 503。 |
 | `detail` | 查詢字串 | `summary` 為預設值，或 `full` |
 
 支援 A、AAAA、NS、CNAME、SOA、PTR、MX、TXT、SRV、SVCB、HTTPS 和 CAA。
@@ -916,7 +964,7 @@ HTTP `cold` 從撥號開始計時，包含適用的目標 TLS 交握，以及一
 `detail=full` 回應如下；摘要省略 `answers`：
 
 ```json
-{"domain":"example.com.","cache_mode":"normal","query_time":"2026-11-13T00:00:00Z","results":[{"type":"A","question":{"name":"example.com.","type":"A","class":"IN"},"elapsed_ms":12,"cached":false,"cache_entry_id":null,"upstream":"dns1","route":{"source":"default","rule":null},"status":"NOERROR","answers":[{"name":"example.com.","type":"A","class":"IN","ttl":60,"data":"192.0.2.1"}]}]}
+{"domain":"example.com.","cache_mode":"normal","query_time":"2026-11-13T00:00:00Z","results":[{"type":"A","question":{"name":"example.com.","type":"A","class":"IN"},"elapsed_ms":12,"cached":false,"cache_entry_id":null,"resolver":"dns1","upstream":"dns1","route":{"source":"default","rule":null},"status":"NOERROR","answers":[{"name":"example.com.","type":"A","class":"IN","ttl":60,"data":"192.0.2.1"}]}]}
 ```
 
 `route.source` 為 `default`、`dns.routing` 或 `forced`，`route.rule` 可空。快取結果的 `upstream` 為 `null`。`status` 為回應碼；某個型別失敗時為 `TIMEOUT`、`REFUSED` 或 `ERROR`。
@@ -929,17 +977,19 @@ DNS 查詢、快取回應與 DNS 日誌分頁都會遮蔽用於顯示的 listene
 
 快取 GET 只觀察執行時精確 key 上的正、負記錄（`persistent:false`），不會提升 LRU 優先順序，也不計入命中統計。它支援 `name` 精確名稱、`domain` 子字串、可重複的 `type`、`include_expired=false|true`、`detail`、`limit`（1–1000，預設 100）與 `cursor`。最多保留 8 份繫結過濾器與實例的不可變快照，30 秒，合計 8 MiB；底層記錄被淘汰之後，快照佔用的空間仍計入預算。
 
-`name` 匹配一個精確名稱；`domain` 匹配大小寫不敏感的子字串。分頁結果是 `{observed_at,coverage,entries,total,next_cursor,usage}`，`total` 是匹配的項目數。項目為 `{entry_id,domain,type,class,status,expires_at,stale_until}`，`stale_until` 可空；`detail=full` 時另含 `answers`。
+`name` 匹配一個精確名稱；`domain` 匹配大小寫不敏感的子字串。分頁結果是 `{observed_at,coverage,entries,total,next_cursor,usage}`，`total` 是匹配的項目數。項目為 `{entry_id,domain,type,class,status,resolver,winning_view,expires_at,stale_until}`，`stale_until` 可空；`detail=full` 時另含 `answers`。 項目保存正規解析器名稱。`winning_view` 是勝出分支的 `prefer` 與 `project`，不含請求端的覆寫；重新載入後讀取同一快照的下一頁也不重算。
 
 超出這份預算時回傳 `503 snapshot_unavailable`。游標無法識別時回傳 `410 snapshot_expired`；可識別但過濾器或 `limit` 不同的游標回傳 `400 invalid_request`。`entry_id` 標示精確的 incarnation，用舊 ID 刪不掉替代它的記錄。
 
-依 name 刪除可以跨精確 key 的各種變體，並用 type 限定範圍。刪除與 flush 與入庫發布序列化，會等已啟用的持久化確認失效；確認之後，舊的 foreground 或 refresh 不能把已刪的快取復活。flush 還會將網域上游 bootstrap 快取標為待重新整理（保留 stale 回退），不清空 DNS 路由投影。
+依 name 刪除可以跨精確 key 的各種變體，並用 type 限定範圍。刪除與 flush 與入庫發布序列化，會等已啟用的持久化確認失效；確認之後，舊的 foreground 或 refresh 不能把已刪的快取復活。flush 不清空 DNS 路由投影。
 
 DNS 查詢、快取與日誌的完整 JSON 回應上限都是 262144 位元組。快取與日誌分頁如果下一筆會超出上限，就提前結束並回傳 `next_cursor`，因此 `limit` 只是上限，不保證筆數。單筆記錄本身就超限時，會獨佔一頁完整回傳，不受這個上限約束。
 
 原始封包最長 65535 位元組，展開後大小有界；拒絕它會讓其後的記錄都讀不出來。查詢回應超限或無法保留快照時回傳 503 與 `Retry-After`，不會裁剪 RRset 去冒充完整答案。
 
 `DELETE /dns/cache/{entry_id}` 不接受請求內容或查詢參數，回傳 `{deleted}`。`DELETE /dns/cache?name=...&type=A` 不接受請求內容，回傳 `{matched,deleted}`，省略 `type` 時選擇該名稱的全部型別。`POST /dns/cache/flush` 接受空請求內容或 JSON `{}`，回傳 `{matched,deleted}`。
+
+全部清除（`All`）還會在 O(1) 時間內使現役上游池的 bootstrap 位址與進行中的解析失效，即使答案表為空也生效。這些位址不計入刪除筆數。按名稱或條目 ID 刪除不會清除它們。
 
 名稱、型別與過期篩選在快照的位元組 admission 與複製之前就完成；沒選中的快取記錄不佔本次快照預算。負回應優先順序與過期篩選使用同一個觀測時刻。
 
@@ -971,6 +1021,8 @@ DNS 查詢、快取與日誌的完整 JSON 回應上限都是 262144 位元組�
 
 `GET /rules` 回傳 `{generation_id,rules,fallback}`。規則含 `rule_id`、`index`、`expression`、`outbound`、`must`、可空的 `source` 與 `kind`；`fallback` 為 `{outbound,source}`。
 
+`rules[]` 的每一列（含最後的 `kind:"fallback"` 列）都有 UInt64 十進位字串 `upload_bytes` 與 `download_bytes`，歸屬於目前 generation 實際執行的使用者態規則。新的 generation 會重新計數。頂層 `fallback` 只含出站與來源。
+
 追蹤結果為 `{mode,instance_id,generation_id,observed_at,evaluations,dns}`。每個求值含可空的 `dst_ip`、`decision`、可空的 `outbound`、`missing_inputs` 與 `rules`。規則求值為 `{rule_id,expression,result,missing_inputs,conditions}`，條件為 `{id,expression,result,missing_inputs}`；`result` 為 `matched`、`not_matched`、`indeterminate` 或 `skipped`。
 
 沒有保留來源文字時，用 `fallback: <outbound>`。路由模擬的求值結果也用 `fallback: <outbound>`。兩者在 deadline 內無法固定路由器時，回傳 `503 snapshot_unavailable`，帶 `Retry-After`。
@@ -989,7 +1041,7 @@ reload 被拒絕時保留舊的表示式。歷史 flow 保留各自 generation �
 
 ### DNS 路由規則
 
-`GET /dns/rules` 以 `{generation_id, request, response}` 回傳目前 generation 的 `dns { routing { … } }` 規則。這個介面是唯讀的；要改 DNS 規則，和改 `/rules` 一樣，透過來源 PUT 完成。兩個清單都依求值順序排列，末尾恰好一條 `kind: "fallback"`。
+`GET /dns/rules` 回傳 `{generation_id, request, response, routing, node_host, resolvers}`。舊 `request` 和 `response` 清單保留 fallback。`routing`、`node_host` 顯示扁平宣告；`resolvers` 中每項有 `resolver` 名稱和獨立 `response` 清單。新列包含目標，有來源資訊時還包含 UTF-8 位元組半開區間 `span` 與續行 `segments`。這些是設定宣告，不代表述詞已經執行。
 
 每筆記錄含 `rule_id`、從 0 開始的 `index`、`expression`、`action`、`upstream`、`source` 與 `kind`。請求規則的 action 是 `upstream`、`asis`、`reject`；回應規則的是 `accept`、`reject`、`requery`。
 
@@ -1008,6 +1060,8 @@ action 是 `upstream` 或 `requery` 時，`upstream` 是引擎實際使用的小
 已放行的匿名 loopback 請求與 Bearer 認證請求會讀到同一份 provider 資料。provider 的 GET 不連網。訂閱項目把真實的 SubscriptionSupervisor 觀測與已接受節點的 `subscription_id` 關聯起來；可以用 `Node.provider_id` 去對應。
 
 分頁為 `{providers,next_cursor}`。provider 含 `id`、`name`、`kind`（`inline` 或 `subscription`）、可空的 `url_redacted`、`updated_at` 與 `expires_at`、`node_count`、`status`（`ok`、`stale` 或 `error`）、`traffic`（`null`，或十進位字串組成的 `{upload_bytes,download_bytes,total_bytes}`）、`last_error`（`null` 或 `{code,message,details}`）與 `download`（下述路由物件或 `null`）。
+
+訂閱列的 `format` 是上次接受的內容格式（`clash`、`sing_box`、`sip008`、`uri` 或 `records`），尚未識別時為 `null`。`user_agent` 是實際請求使用的 UA，顯示時遮蔽監聽密鑰。`inline` 的這兩個欄位皆為 `null`。
 
 訂閱物件帶的是設定中的名稱，`url_redacted` 回傳完整 URL；欄位名是為了相容用戶端才保留的。GET 與成功操作的結果使用同一種表示。
 
@@ -1039,7 +1093,7 @@ action 是 `upstream` 或 `requery` 時，`upstream` 是引擎實際使用的小
 
 縮容會讓被淘汰記錄的游標失效。
 
-和 Clash `/logs` 一樣，擷取始終排除 `quinn::endpoint` 目標：它由 endpoint 驅動任務報出的 ERROR，會和 honk 自己回報、帶情境的 carrier 故障重複。
+與 Clash `/logs` 相同，擷取時排除 `boringtun`：其交握重試與工作階段到期日誌不含節點名稱，WireGuard 驅動程式會回報含節點名稱的事件。
 
 `PATCH /runtime/settings` 使用 JSON 合併語意，只接受 capability 宣告列出的欄位：
 
@@ -1054,18 +1108,19 @@ action 是 `upstream` 或 `requery` 時，`upstream` 是引擎實際使用的小
 | `flows.max_flows` | 64–1024 | 1024 |
 | `flows.retention_seconds` | 1–300 | 300 |
 | `geodata` | 見 [Geodata 來源與自動更新](#geodata-來源與自動更新) | 單獨儲存，不因啟用重設 |
+| `subscriptions.auto_update` | 布林值 | `true`；儲存在狀態資料庫中，不因重啟或啟用重設 |
 
-未知欄位、null、空物件與越界值都算結構或邊界錯誤，回傳 `400 invalid_request`。`geodata: null` 是例外，它表示清除已儲存的 geodata 設定。geodata 的憑證 admission 先於結構驗證執行：請求中含 `geodata` 的匿名請求會先拿到 `403 permission_denied`。不在 `resources.runtime_settings.fields` 中的欄位回傳 `422 unsupported_value`，例如設定禁止了對應記錄器時的 `log.*`、`dns_log.*`、`flows.*`，或沒有狀態資料庫與 geodata owner 時的 `geodata`。
+未知欄位、null、空物件與越界值都算結構或邊界錯誤，回傳 `400 invalid_request`。`geodata: null` 是例外，它表示清除已儲存的 geodata 設定。匿名請求包含 `geodata` 或 `subscriptions` 時，會在解析這些設定之前回傳 `403 permission_denied`。以下欄位在未宣告支援時會回傳 `422 unsupported_value`，包括設定禁止了對應記錄器時的 `log.*`、`dns_log.*`、`flows.*`，或沒有狀態資料庫與 geodata owner 時的 `geodata`。
 
-GET 與成功的 PATCH 回傳內部一致的記錄器設定快照，含 `source: "config"|"runtime"`。geodata 單獨讀取，可能已經反映了並行更新。設定中的 `log.buffered_records` 與 `dns_log.max_records` 都是 512，`flows.max_flows` 是 1024，`flows.retention_seconds` 是 300。
+有狀態資料庫時，`resources.runtime_settings.fields` 包含 `subscriptions.auto_update`。提交 `{"subscriptions":{"auto_update":false}}` 可暫停自動抓取，訂閱管理器仍會還原快取節點、接受手動重新整理，各訂閱的間隔會保留。有憑證但沒有狀態資料庫時，寫入會回傳 `404 capability_not_supported`。
 
-整個合併結果通過驗證後，記錄器設定由同一個 owner 原子發布，`source` 為 `runtime`。只改 geodata 時，頂層 `source` 保持不變。縮容會淘汰舊記錄，並讓受影響的游標失效。
+GET 與成功的 PATCH 回傳內部一致的記錄器設定快照，含 `source: "config"|"runtime"`。持久化的 geodata 與訂閱設定分開讀取，可能已反映並行更新。
+
+整個合併結果通過驗證後，記錄器設定由同一個 owner 原子發布，`source` 為 `runtime`。只改 geodata 或訂閱設定時，頂層 `source` 保持不變。縮容會淘汰舊記錄，並讓受影響的游標失效。
 
 capability 宣告的是取值範圍，不是目前值：`logs.min_buffered_records`、`dns_log.min_records` 與 `flows.min_flows` 都是 64；`flows` capability 宣告回傳 `max_flows` 與 `retention_seconds` 的上限，即 1024 與 300。修改 `log.level` 會同時替換主控台與日誌檔案的過濾器，包括由 `RUST_LOG` 或 `--debug` 設下的過濾器。Clash `/logs` 仍依各請求的等級過濾。
 
-這些執行時覆寫值不會寫進 `.dae` 或快取資料庫。每次明確的設定啟用被接受時，包括 no-op 或提交後 degraded 的啟用，都會恢復設定中的等級、啟動時的主控台與日誌檔案過濾器、初始留存上限，並把記錄模式重設成 `"auto"`。啟用被拒絕、provider 重新整理或網路重新整理時，執行時設定保留。
-
-`geodata` 單獨儲存，不受啟用影響，見 [Geodata 來源與自動更新](#geodata-來源與自動更新)。
+這些記錄器覆寫值不會寫進 `.dae` 或快取資料庫。每次明確的設定啟用被接受時，包括 no-op 或提交後 degraded 的啟用，都會恢復設定中的等級、啟動時的主控台與日誌檔案過濾器、初始留存上限，並把記錄模式重設成 `"auto"`。啟用被拒絕、provider 重新整理或網路重新整理時，執行時設定保留。
 
 在頂層記錄欄位中，`"on"` 讓已放行的記錄器一直開著，`"off"` 強制關閉。初始的 `"auto"` 讓 flow、日誌、DNS 日誌各自依對應的獨立診斷需求決定。省略的欄位保持不變。
 
@@ -1077,7 +1132,7 @@ GET 與成功的 PATCH 回應中有唯讀的 `recording`：`flows`、`logs`、`d
 
 ### 主檔案項目與 geodata 管理
 
-`POST /api/v1/nodes` 接受 1–8192 個字元的連結。更長的宣告要透過編輯設定來源寫入，例如接近 16 KiB header 上限的 XHTTP `extra`。引擎拒絕的連結回傳 `422 unsupported_value`，`error.message` 是解析器給出的靜態原因，例如 `XHTTP xPaddingBytes must stay within 1-8192`，`details.fields` 為 `["name","link"]`。
+`POST /api/v1/nodes` 接受 `{name,link}`（連結長 1–8192 個字元）或 `{name,hops}`（依入口到出口排列的 2–4 個節點名稱）。更長的宣告要透過編輯設定來源寫入，例如接近 16 KiB header 上限的 XHTTP `extra`。引擎拒絕的連結回傳 `422 unsupported_value`，`error.message` 是解析器給出的靜態原因，例如 `XHTTP xPaddingBytes must stay within 1-8192`，`details.fields` 為 `["name","link"]`。
 
 回應不會回顯提交的名稱、連結或選項值，也不會寫入任何內容。`POST /api/v1/providers` 用同樣方式回報被拒絕的訂閱項目。其他拒絕仍然使用通用訊息。
 
@@ -1109,11 +1164,11 @@ GET 與成功的 PATCH 回應中有唯讀的 `recording`：`flows`、`logs`、`d
 
 DELETE 不接受請求內容與查詢參數：帶了任意一個就回傳 `400 invalid_request`；內容超限回傳 `413 request_too_large`。兩種都不帶 `Retry-After`。未知 ID 回傳 `{"deleted":0}`，不寫入。成功刪除則在啟用之後回傳 `{"deleted":1}`。
 
-內建節點、鏈式節點、訂閱派生節點、非主檔案項目，以及不支援或有歧義的歸屬，都回傳 `404 capability_not_supported`。靜態 include 仍然在 inline 檢視中可見。固定的用戶端契約沒有逐節點的 `writable` 欄位，所以介面上的刪除按鈕仍可能被拒絕。
+主檔案的 inline 或鏈式節點可以刪除。內建節點、訂閱派生節點、非主檔案項目，以及不支援或有歧義的歸屬，都回傳 `404 capability_not_supported`。靜態 include 仍然在 inline 檢視中可見。固定的用戶端契約沒有逐節點的 `writable` 欄位，所以介面上的刪除按鈕仍可能被拒絕。
 
-刪除被某個群組用作 `final` 的節點回傳 `409 state_conflict`，`details.groups` 列出這些群組的 ID。其他仍被引用的項目要先改掉引用，否則寫入前的驗證會失敗。主檔案讀取之後又在磁碟上被改動時，回傳 `409 state_conflict`。
+節點被群組的 `final`、`exit` 或鏈式節點參照時，刪除會回傳 `409 state_conflict`。`details.groups` 列出群組 ID，有鏈式參照時 `details.chains` 列出鏈 ID。其他仍被引用的項目要先改掉引用，否則寫入前的驗證會失敗。主檔案讀取之後又在磁碟上被改動時，回傳 `409 state_conflict`。
 
-編輯已有項目仍然用來源 PUT；節點與 provider 都沒有 PATCH 介面。
+既有節點與訂閱 URL 透過來源 PUT 編輯。可用 `PATCH /api/v1/x-honk/providers/{provider_id}` 修改主檔案訂閱的其他支援欄位。
 
 這些同步動作和來源 PUT、群組 PATCH、SIGHUP 共用協調器，會檢查已接受修訂、磁碟位元組與依賴，但攔不住任意的外部編輯器。失敗時的 `details` 含 `stage`、`written`、`durability_confirmed` 與 `committed`；這類同步寫入始終帶 `stage`，`durability_confirmed` 只在 `written` 為 true 時出現。無法確認時為 null，不偽造成 false。
 
@@ -1123,7 +1178,7 @@ DELETE 不接受請求內容與查詢參數：帶了任意一個就回傳 `400 i
 
 已放行的匿名 loopback 請求與 Bearer 認證請求會讀到同一份 geodata。geodata 的 GET 依既有的 router-before-config 鎖序讀取流量與 DNS 的保留中繼資料，不掃描磁碟，也不連網。這裡的 hash 與大小屬於已載入的位元組，不是之後在磁碟上做的外部編輯。
 
-`GET /geodata` 回傳 `{observed_at,assets}`。資產為 `{kind,sha256,size_bytes,modified_at,source_redacted}`：`kind` 為 `geosite` 或 `geoip`，`size_bytes` 是十進位字串，`modified_at` 與 `source_redacted` 可空。存在已初始化的 geodata owner 時，每個資產還含 `fetched_url_redacted`、`verified` 與 `download_route`，回應也含下文的更新狀態欄位。
+`GET /geodata` 回傳 `{observed_at,updating,assets}`。geodata 更新操作進行中時 `updating` 為 `true`。請依操作 ID 查詢最終結果。資產為 `{kind,sha256,size_bytes,modified_at,source_redacted}`：`kind` 為 `geosite` 或 `geoip`，`size_bytes` 是十進位字串，`modified_at` 與 `source_redacted` 可空。存在已初始化的 geodata owner 時，每個資產還含 `fetched_url_redacted`、`verified` 與 `download_route`，回應也含下文的更新狀態欄位。
 
 沒有記錄或前後不一致的修改時間為 null。`source_redacted` 保留了欄位名，在 GET 與成功操作的結果中回傳第一個下載 URL：去掉 userinfo、查詢與片段，可能含憑證的路徑段替換成 `[redacted]`，再遮蔽 listener secret。沒有 URL 的資產，或無法安全顯示的 URL，為 null。
 
@@ -1349,33 +1404,49 @@ geodata owner 存在時，`GET /geodata` 還會報告下面這些欄位：
 
 同一個 owner 還在連線追蹤記錄中時，並行或重複的關閉會共用同一個真實完成訊號，也就是 `Pending`，並繼承成功或 `Failed` 的結果。處於 `Closing` 或 `Failed` 狀態的 owner 不會被回報成 `Gone` 或 404。ID 不存在，或擷取的 owner 已被別的 incarnation 替換時，仍然回傳 `Gone` 或 404；不可關閉的非使用者態 owner 回傳 409；無法確認退役回傳 503。
 
-批次關閉只擷取一次匹配集合，支援 `type=tcp|udp|all`、不帶連接埠的 `src` 與來源 MAC 位址 `mac`。網路、來源 IP 與 MAC 都沒限制時，必須帶 `all=true`；只寫 `type=all` 不算過濾。匹配超過 1000 筆時先回傳 413，一條連線都不關。
+批次關閉只選取一次 `type=tcp|udp|all`、`src` 和 `mac` 的交集。單獨指定 `mac` 即可；未指定 `type=tcp`、`type=udp`、`src` 或 `mac` 時必須帶 `all=true`。它不會覆蓋過濾條件，也不會放行格式錯誤的 MAC。不接受 `detail` 和 `limit`。符合條件的記錄超過 1000 筆（含不可關閉的記錄）時先回傳 413，一條連線都不關。
 
 成功時回傳實際的 `closed/skipped`。關閉選定集合之後新出現的連線不受影響。批次關閉中只要有一項退役無法確認，就等所有選定的連線處理完，再回傳 503，`error.details` 帶上 `closed/skipped` 計數；這些連線不會復原。
 
 DELETE 請求內容必須為空。重複 `Idempotency-Key` 仍檢查目前連線狀態，不重放舊結果。
 
-原生 `x-honk` 擴充中的 `runtime_mode` 暫時不可用：它固定的 PUT 契約沒有宣告生命週期衝突，也沒宣告 owner 或後端不可用時該回傳什麼錯誤；capability 也不區分讀寫。GET、HEAD、PUT 都回傳 `404 capability_not_supported`，不宣告接受任何 mode。內部共用的 `DatapathFlagsHandle` 與 Clash 控制仍然保留。
+`GET /api/v1/x-honk/runtime/mode` 回傳 `{mode,source,revision,writable,target}`。`source` 為 `config` 或 `runtime`。`target` 為 `null` 或 `{kind,id,name,available}`，顯示名稱會遮蔽監聽密鑰。`resources.x-honk.runtime_mode.available` 表示可以讀取，`writable` 表示引擎目前可接受寫入。
 
-它不是 `dial_mode`，不覆寫 must/block 的終態，也不合成閘道器規則。只有在原生 API 未啟用時，才會快取模式。原生 API 啟用後，兩種 API 共用同一套臨時模式契約：不恢復，也不寫模式快取；啟動與成功且明確的設定啟用（包括 no-op）會把它重設成 `Rule`，provider 重新整理與網路重新整理則保留。
+`PUT` 接受 `mode`（`rule`、`direct` 或 `global`）及選用的 `target`，例如 `{"mode":"global","target":{"kind":"group","id":"<group_id>"}}`。選擇節點時使用 `kind:"node"` 及節點 UUID。省略 `target` 或設為 `null` 時，Global 會沿用有效的固定目標。先前沒有固定目標時選第一個群組，沒有群組則選第一個節點。模式與目標透過一次後端寫入發布。寫入失敗時兩者及修訂編號都會保留。
+
+| 狀態碼 | 說明 |
+| --- | --- |
+| 200 | GET 或 PUT 成功。HEAD 只回傳 GET 的標頭。 |
+| 404 `capability_not_supported` | 尚未安裝模式控制器。 |
+| 409 `state_conflict` | 引擎正在啟動、排空、關閉或已進入失敗階段，寫入發生衝突。 |
+| 422 `unsupported_value` | 模式或目標無效，或 Global 沒有可用目標。 |
+| 503 `temporarily_unavailable` | 命令通道已滿或關閉、flags 尚未初始化、資料面不健康，或後端寫入失敗。 |
+
+啟用原生 API 時，模式與具型別的目標由同一個記憶體控制器管理，單獨編入 `native-api` 即可使用。編入 Clash 時兩種 API 共用此狀態。啟動與已接受的明確設定啟用（含 no-op）會還原 `mode: "rule"`、`source: "config"` 與 `target: null`。provider 重新整理與網路重新整理會保留模式。
 
 Global 繫結的是穩定身分：目標消失後，新流量依 fail-closed 處理，也就是拒絕轉發，不會退回一般路由，也不會改投同名的替代者。原生 API 未啟用時，保留原來的 Clash 快取行為。
 
 明確的設定啟用時，設定提交與模式重設是兩個獨立的結果。路由與設定已經提交、但後端寫入模式失敗時，記錄器設定已經恢復成設定值，模式及其來源還保留著之前的值。控制面關閉 admission，回報 `committed-degraded`，操作失敗。
 
-此時既不能聲稱 Rule 已生效，也不能聲稱設定已復原。實際狀態透過 Clash `/configs` 與操作結果檢查；`/configs` 只在啟用 Clash API 時可用。
-
-正常的 no-op 接受也會觸發重設，provider 與網路更新則不觸發。
+可透過 `GET /api/v1/x-honk/runtime/mode` 與設定操作結果核對實際狀態。`must` 與 `block` 一律為最終決策。
 
 `GET /datapath` 與執行時中的資料面摘要都使用後端的程式、掛接、路由與 admission 觀測，不依設定的介面去猜。Mock 回報 `disabled` 與 `none`。真實觀測是 `partial`，沒有驗證過的事實保留未知值或 `null`，路由 generation 的身分獨立於執行時 generation。已知對映容量不代表知道佔用量。hook 只是掛上了，不代表 admission 已經開啟，也不宣告 `full_transparency`。
 
 `GET /datapath` 回傳 `{observed_at,kind,state,visibility,ebpf,errors}`。`kind` 不是 `ebpf` 時 `ebpf` 為 `null`。`detail=full` 增加 `ebpf.attachments` 與 `ebpf.maps`，預設的 `summary` 省略二者。
 
+`kind:"userspace"`（PacketUserspace）在資料面不健康或觀測出錯時回報 `degraded`；否則准入關閉為 `disabled`，准入開放且路由世代已驗證為 `active`，證據不足為 `unknown`。`GET /datapath` 另有 `x-honk.routing.{state,generation_id}`。
+
+XDP 的 `x-honk.xdp.cross_worker_handoffs` 統計成功排入其他工作執行緒的封包，不代表送達。`handoffs[destination][kind]` 依目的執行緒（`0 <= destination < W`，不記錄來源）與種類（0：待分類；1：Endpoint）分列成功與拒絕的封包數及 L3 位元組數。為相容舊格式，單執行緒仍會回傳目的 1 的全零列。
+
+Native `GET /api/v1/datapath` 的摘要與完整檢視均傳回布林值 `x-honk.xdp.notrack_observed`；Clash `GET /stats` 對應 `xdp.notrack_observed`。它表示本次擷取曾觀測到規則，不表示流量命中或投影已退回；一旦為 `true`，重新載入也不會清除。
+
+`revocations` 僅統計策略撤銷；`renewals` 和 `saturation_rotations` 分別統計續期與滿表輪替。
+
 | 欄位 | 取值 |
 | --- | --- |
-| `kind` | `ebpf`、`mock`、`unknown` |
+| `kind` | `ebpf`、`userspace`、`mock`、`unknown` |
 | `state` | `active`、`degraded`、`detached`、`disabled`、`unknown` |
-| `visibility` | `ebpf` 為 `partial`，其他為 `none` |
+| `visibility` | `ebpf` 與 `userspace` 為 `partial`，其他為 `none` |
 | `ebpf` | `backend: "real"`、`programs`、`hooks`、`routing`、`health`、可空的 `last_error`、`checked_at` |
 | `ebpf.programs` | `loaded`、`not_loaded`、`error`、`unknown` |
 | `ebpf.hooks` | `attached`、`detached`、`partially_attached`、`unknown` |
@@ -1442,7 +1513,7 @@ Clash listener 允許任意 CORS 來源，沒有原生 API 那樣的 Host 與 Or
 | GET | `/logs` | 透過 WebSocket 或分塊 JSON 列推送 tracing 事件；所有訂閱者共用一個 256 槽位的廣播佇列，`?level=` 預設為 `info`。 |
 | GET | `/dns/query` | 經 honk DNS 解析 `?name=` 並回傳 DoH 風格 JSON；`?type=` 預設為 `A`。 |
 | POST | `/cache/fakeip/flush` | 相容性 no-op，回傳 204；沒有持久化 FakeIP 對映可清除。 |
-| POST | `/cache/dns/flush` | 清除存活 DNS 快取及其持久化 DNS 狀態，並將網域上游 bootstrap 快取標為待重新整理。 |
+| POST | `/cache/dns/flush` | 清除存活 DNS 快取及其持久化 DNS 狀態。 |
 | GET | `/providers/proxies` | 將非空群組暴露為 Clash proxy provider。每個 provider 是一個代理群組，不是訂閱；訂閱狀態見 [Provider 觀測與重新整理](#provider-觀測與重新整理)。 |
 | GET | `/providers/rules` | 回傳目前空樁文件 `{"providers":[]}`。 |
 | GET | `/ui`, `/ui/*` | 將 `/ui` 重新導向到 `/ui/`，並提供已設定的外部 UI 目錄。 |
@@ -1461,7 +1532,9 @@ Clash listener 允許任意 CORS 來源，沒有原生 API 那樣的 Host 與 Or
 
 `GET /proxies` 回傳 `{"proxies":{"<name>":<document>}}`；`GET /proxies/{name}` 回傳單一文件。節點文件含 `name`、`type`、`udp: true`、`alive` 與 `history`。群組文件含 `name`、`type`、成員名稱清單 `all`、TCP 選擇 `now` 與 `history`；Score 另含 `scoreVerification`。`GLOBAL` 含 `type: "selector"`、`all` 與 `now`，沒有 `history`。
 
-節點 `type` 為 `Shadowsocks`、`Trojan`、`Vmess`、`Vless`、`Socks5`、`Hysteria2`、`Tuic`、`Juicity`、`AnyTLS`、`Chain`、`Direct` 或 `Reject`，其中 `Reject` 對應 `block`。群組 `type` 為 `selector`、`url_test`、`load_balance` 或 `fallback`；Score 回報為 `url_test`。`history` 項目為 `{time,delay}`，取最近一次真實 TCP IPv4 測量。節點 `alive` 表示已有合格健康檢查或真實流量結果的位址族的 TCP 健康狀態：其中任一位址族存活、或尚無任何結果時為 `true`，全部失效時為 `false`；`history` 保留最近一次成功樣本，所以 `alive: false` 的節點仍可能顯示延遲。
+節點 `type` 為 `Shadowsocks`、`Trojan`、`Vmess`、`Vless`、`Socks5`、`Hysteria2`、`Tuic`、`Juicity`、`AnyTLS`、`Chain`、`Direct` 或 `Reject`，其中 `Reject` 對應 `block`。群組 `type` 為 `selector`、`url_test`、`load_balance` 或 `fallback`；Score 回報為 `url_test`。`history` 項目為 `{time,delay}`，取最近一次真實 TCP IPv4 測量。
+
+`alive` 表示已測的 TCP 位址族中至少一個存活，或兩個位址族都還沒有結果。未測的位址族不能掩蓋失敗。死亡節點仍可能保留 `history`。`Chain` 依鏈本身的 ID 判斷，不彙總各跳。`Direct` 和 `Reject` 同樣依自身 ID 判斷，內建 direct 和 block 不因失敗被判死。提供者項目採用代表葉節點的狀態，群組和 `GLOBAL` 不含 `alive`。
 
 `GET /rules` 回傳 `{"rules":[{"type","payload","proxy"}]}`，由設定的路由規則產生，不含原生規則 ID，也沒有 fallback 列。
 
@@ -1545,19 +1618,17 @@ HTTP/2 驅動任務在完成或取消後釋放，因此群組掃描不會為每�
 
 `/proxies/{name}/delay` 回傳 `{"delay":12}`；`/group/{name}/delay` 回傳 `{"<member>":12,...}`。延遲以毫秒計，上限 65535。只有原群組管理器仍在使用時，這兩個介面才可能依測量結果重新選擇 URLTest 成員。
 
-隨選延遲測量不回報業務結果，也不填充設定中 Score 的比較 cohort。實際的 server 或 session 前置準備可以回報聚合的預熱建立情況；honk 不會把呼叫方的 URL 虛構成預熱自身的目標，也不提供晉升證明。
+隨選延遲測試既不是業務結果，也不是可參與比較的 Score 探測輪次。
 
 兩個延遲介面都會一直持有已接納的任務，直到測量清理結束，即使 HTTP 用戶端已經斷開。owner 接納失敗時回傳 `503`，這個回應會區分容量耗盡、檢查已停止與 worker 失敗。
 
-QUIC 探測逾時，或等待正常關閉，都屬於測量結果，不代表健康檢查 owner 失敗。有限的對端通知寬限期結束之後，先停止並等 Quinn 驅動任務結束，再停止並等 packet-adapter worker 結束。
+QUIC 探測逾時或等待正常關閉都屬於測量結果，不代表健康檢查任務失敗。探測在呼叫端任務中驅動交握與限時關閉，關閉寬限期不計入延遲。
 
 真正的受管 worker 失敗，仍然會關閉健康檢查的接納。
 
 ### Score 代理群組表示
 
-設定成 `policy: score` 的群組始終可用，為了相容 Clash 表示成 `type: "url_test"`。它的 `all` 清單和其他群組一樣保留直接成員標籤；`now` 回報目前聚合的 TCP 勝者，不會暴露某個精確目標的私有選擇。Score 始終是自動的，`PUT /proxies/{name}` 會被拒絕，無法固定成員。
-
-評分 cell 與只由 scorer 持有的目標資料不會加進 proxy 文件。`/stats.score` 只包含下文那些安全的聚合計數。`/connections` 只保留原有的目標中繼資料。
+Clash 將 Score 顯示為自動的 `type: "url_test"`。`all` 僅列直接成員標籤，`now` 採用彙總 TCP 選擇；拒絕 `PUT /proxies/{name}`。此檢視與 `/stats` 不新增原生 Score 詳情欄位；`/connections` 保留既有目的地中繼資料。
 
 ## 模式與 Selector 修改
 
@@ -1677,11 +1748,20 @@ B = { businessStarts, sources: { cold, periodic, recovery }, trialStarts,
 
 | 欄位 | 說明 |
 | --- | --- |
-| `socketAdmission.refused` | Endpoint 網路 bootstrap 所需額度（單族策略 1 個，雙棧策略 2 個）超過整個 DNS socket 分割區上限時被拒絕的次數。 |
+| `socketAdmission.refused` | Endpoint 網路 bootstrap 需要兩個額度，而整個 DNS socket 分割區不足兩個時被拒絕的次數。 |
 | `socketAdmission.timeouts` | 因 admission 期限耗盡而回傳的必要實體 socket admission 呼叫。 |
 | `proxyAdmission.timeouts` | 因 admission 期限耗盡而回傳的必要代理 stream 或非原始 packet 準備 admission 呼叫。 |
 | `pressure.retiredUdpPools` | 因壓力而選中退役的空閒 UDP socket pool，每個被摘除的 pool 只計一次。 |
 | `pressure.retiredTransports` | 首次因壓力而選中退役的空閒 TCP/TLS/H2/QUIC transport pool；恢復已保留的 teardown 不重複計數。 |
+| `exchange_budget_exceeded` | 共用的 12 次交換預算用盡，拒絕新的嘗試。 |
+| `parallel_loser_cancelled` | 已啟動且仍在執行的並行敗方遭取消。 |
+| `fallback_hedged` | 實際送出的備援對沖，不含未獲准入的候選。 |
+| `persistence_oversize_dropped` | 一筆持久化記錄在編碼前或編碼後超過 4 KiB。 |
+| `swr_refresh_dropped` | 重新整理未獲准入。 |
+| `swr_refresh_failed` | 已啟動的重新整理失敗。 |
+| `node_host_lookup_failed` | 已接管的節點網域發生權威解析失敗。 |
+| `cache_bypassed` | 解析略過回應快取。 |
+| `projection_suppressed` | 原本有效的路由投影被關閉；一般的保留不計。 |
 
 `socketAdmission.refused` 與 `socketAdmission.timeouts` 互不重疊。初次競爭、可選 UDP shard 擴充失敗與呼叫方取消，都不算 admission 失敗。計數在 admission 處累加，不依 singleflight follower 或用戶端回應重複累加。壓力計數表示被選中的資源，不是查詢數、遺失封包數，也不是已經釋放的描述符數；一個 transport pool 可能持有多個 socket。DNS admission 失敗可能表現為 `SERVFAIL`，和 singleflight 的 `REFUSED` 各自獨立。既有的節流失敗日誌保持不變。
 
@@ -1699,21 +1779,22 @@ B = { businessStarts, sources: { cold, periodic, recovery }, trialStarts,
 | --- | --- |
 | `srttUs`、`cwndBytes`、`currentMtu` | 使用中連線的平均值；沒有使用中連線時為零 |
 | `receiveWindowBytes`、`receiveWindowAvailableBytes`、`streamReceiveWindowBytes` | 使用中連線的平均值；沒有使用中連線時為零 |
-| `sendWindowBytes`、`sendWindowAvailableBytes` | 使用中連線的平均值；沒有使用中連線時為零 |
-| `flowReceivedBytes` | 已交付給應用程式的 flow 位元組數 |
-| `flowSentBytes` | 已被對端確認的 flow 位元組數 |
+| `sendWindowBytes`、`sendWindowAvailableBytes` | 分別為對端通告的累計連線額度與剩餘額度。兩者均取使用中連線的平均值；沒有使用中連線時為零。 |
+| `flowReceivedBytes` | 解除接收流控占用的串流位元組數，包含丟棄的資料，不只計入應用程式讀取量。 |
+| `flowSentBytes` | 計入待傳送的串流位元組數，不是對端已確認的位元組數。取消尚未傳送的資料可能減少此計數。 |
 
 位元組計數包含已完成的池化連線。封包、UDP 位元組、I/O、遺失封包、黑洞與壅塞計數同樣包含這些連線。
 
-池中的 TUIC、Juicity 與 Hysteria2 連線每秒取樣一次流量控制狀態。
+池中的 TUIC、Juicity 與 Hysteria2 連線每秒取樣一次流量控制狀態。只有連線和串流的接收下限會自適應調整。接收速率 EWMA 使用連線的接收位元組計數變化估算 BDP，初始化後每個新樣本的權重為 10%。
 
 | 視窗增長依據 | 效果 |
 | --- | --- |
-| 收發方向的十秒有效吞吐量 EWMA，RTT 至少 80 ms，且連續三個樣本確認高 BDP | 將使用中連線的接收或傳送下限提高到約 `2 x BDP`。 |
-| 對端的 `DATA_BLOCKED` 或 `STREAM_DATA_BLOCKED` | 直接表明已通告視窗受限。繞過 RTT 門檻，將連線或 flow 的接收下限加倍。 |
-| 連線額度仍受限時的零進展樣本 | 保留但不增加連線級連續樣本計數。 |
+| 接收有進展、RTT 至少為 80 ms，且估算的 BDP 接近目前連線接收視窗 | 計入一個合格的連線樣本。升檔目標約為 `2 × BDP`，需要累計三個合格樣本。 |
+| 對端的 `DATA_BLOCKED` | 繞過 RTT 門檻計入一個合格的連線樣本。升檔目標取一般 BDP 目標和目前連線接收視窗兩倍中的較大值，因為受限視窗可能壓低估算的速率。 |
+| 對端的 `STREAM_DATA_BLOCKED` | 目標為目前串流接收視窗的兩倍，無須三個樣本。連線的彙總吞吐量無法反映單一串流的需求。 |
+| 接收無進展且沒有新的 `DATA_BLOCKED` | 只有 RTT 和 BDP 仍符合條件且接收額度仍受限，才保留而不增加既有的連線級連續樣本計數。 |
 
-視窗正在限制流量時，有效吞吐量的估計會偏低，不能拿來作為升檔依據。每個下限獨立執行五分鐘的調整冷卻。自動提高的上限是 32 MiB，但不會降低更大的明確設定。
+兩個接收下限各有五分鐘的升檔冷卻期。自動升檔上限為 32 MiB，但不會降低更大的明確設定。下限適用於目前連線及其現有與後續的串流，無須重新連線。
 
 honk 不會因為應用需求低就縮小已經學到的視窗，也不會在使用中連線上切換壅塞控制。
 
@@ -1724,10 +1805,10 @@ honk 不會因為應用需求低就縮小已經學到的視窗，也不會在使
 | `lostPackets` | 排除 PLPMTUD 探測的遺失封包數 |
 | `sentPlpmtudProbes`、`lostPlpmtudProbes` | 獨立的 PLPMTUD 探測計數 |
 | `txIos`、`rxIos` | 反映批處理效率的 I/O 次數 |
-| `transportTxWouldBlock` | 64 包 adapter 佇列已滿的次數；Quinn 會重試 |
+| `transportTxWouldBlock` | 保留的相容欄位；傳送路徑不再經過中間佇列 |
 | `transportTxDrops` | 代理傳輸回報壅塞或逾時後主動丟棄的封包數 |
-| `transportRxDrops` | adapter 接收佇列已滿的次數 |
-| `sessionRxDrops` | TUIC/Hysteria2 的 256 包 session 佇列已滿的次數 |
+| `transportRxDrops` | 保留的相容欄位；驅動程式直接從傳輸層接收 |
+| `sessionRxDrops` | 因 TUIC/Hysteria2 會話接收佇列已滿而丟棄的資料報數 |
 | `sendTimeouts` | 啟用指標的連線上，仍計入目前 no-ACK 等待、但傳送期限已到的 UDP 傳送次數 |
 | `pathStalls` | 路徑監視器在完整 no-ACK 寬限期後退役的共享 QUIC 連線數 |
 
@@ -1735,123 +1816,15 @@ honk 不會因為應用需求低就縮小已經學到的視窗，也不會在使
 
 ### Score 選路原因欄位
 
-`score.groups` 是已認證 `/stats` 回應中額外的一部分。目前沒有任何群組使用 `policy: score` 時，它是 `[]`。否則它包含每個目前的 Score 群組，包括沒解析出葉節點的群組，依 `name` 的字典序排列。
-
-每個群組的 `tcp` 與 `udp` 物件始終存在，每個物件也始終包含全部 `R` 欄位。沒有網路活動時這些值是零，欄位從不省略。
-
-每個 `R` 值是飽和的 `u64` 計數，不是延遲、吞吐量或健康測量。一次已授權的多候選 Score Apply 記錄一個最終原因：
-
-| 最終原因 | 說明 |
-| --- | --- |
-| `coldExplore`、`periodicExplore` | 驗證 |
-| `incumbentIneligible` | 離開已不滿足普通資格的當前成員 |
-| `freshFailureBypass` | 合格的當前成員存在尚未恢復的業務失敗。 |
-| `insufficientEvidenceHeld` | 沒有挑戰者獲得晉升，且普通效用排名的勝者缺少合格的共同性能比較。 |
-| `directionalTradeoffHeld` | 沒有挑戰者獲得晉升。某個比較在一個已知方向提升至少 10%，在另一個方向退化超過 10%。 |
-| `incumbentHeld` | 比較優勢未超過保持門檻。 |
-| `reliabilityWinner`、`performanceWinner` | 其他情況下，保留依替代候選資格分類的意義。 |
-
-`performanceWinner` 本身不證明效能提升或發生切換。`insufficientEvidenceHeld` 不表示可靠性歷史缺少。
-
-| 附加計數器 | 說明 |
-| --- | --- |
-| `ordinarySwitch` | 實際提交的普通 A→B 選擇 |
-| `switchFlap` | 同一目標八次普通選擇內返回前一勝者的次數 |
-| `deadFiltered`、`failStreakExcluded`、`exploreBackedOff` | 每次排名中受影響的候選數 |
-
-首次選擇、試用及缺少先前歷史時不增加切換計數。Peek、API 讀取、單例旁路與最後嘗試不增加原因計數。巢狀群組排名與實際出站連線並非一一對應。
-
-對 UDP 來說，`deadFiltered` 還會統計因協定或設定不具備 UDP capability 而被排除的候選。它不是新發生故障的節點數，也不是業務嘗試數；這類排除不會增加 Score 失敗，也不會增加探索退避。
-
-`carrierPressure` 統計被已有的群組或網路聚合 cell 接收的新鮮 carrier 位址族事件，不是封包數，也不是失敗連線數。重複的心跳讀取不會增加它。`carrierValidation` 統計的是一種週期驗證選擇：普通贏家身上有比上次驗證更新的 carrier 提示。
-
-這是可重疊的診斷計數，不是新的互斥原因，也不證明只有這個提示導致了選擇。提示不會改變業務可靠性、資格或健康。該欄位在 API 讀取時是唯讀的。
-
-carrier 觀測由控制心跳接入，和選路呼叫相互獨立。
-
-`carrierRttPressure` 與 `carrierLossPressure` 保留被接收事件的原因。兩種條件同時滿足時，兩個原因計數都加一，但 `carrierPressure` 只加一次。這些可重疊的計數不會標示具體的 carrier 或傳輸協定，不是應用遺失封包率，也不會增加失敗次數。
-
-重複或過期的提示都不會增加它們。TCP 的 loss pressure 表示重傳壓力，不代表已經確認有應用封包遺失。
-
-計數在行程啟動時從零開始，只在行程記憶體中累積。只要群組名稱還在已提交的設定裡，成功的 reload 就會保留它們，包括零葉節點以及臨時的 Score→非 Score→Score 轉換。非 Score 群組不會出現在這個回應中。
-
-已經提交的刪除會清除這個名稱的計數，之後重新建立同名群組從零開始。受 generation fence 約束的已淘汰 manager 在被替換之後不能再改計數，即使同名群組隨後又被建立。快照在 JSON 序列化之前複製，讀取不會改變選路狀態。
-
-`/stats.score` 只公開群組名稱、固定的 TCP/UDP 原因、驗證與預算欄位、根業務計數，以及有界的證據快取總量。它不含節點身分、目標 domain/IP/port、原始 cell、cadence key、權限依據或憑證。
-
-`/proxies` 中既有公開成員名稱與 `/connections` 中目標中繼資料保持不變。
+`/stats.score.groups` 依群組回報 TCP、UDP 各自的計數。`ordinarySwitch` 表示模型離開既有勝者，首次選出不計；`switchFlap` 是相容計數，不是切換規則。`deadFiltered` 與 `failStreakExcluded` 統計候選，不是獨立業務故障數。載體壓力可以加快探測比較，不會增加失敗流數。讀取不改變計數。
 
 ### Score 驗證資訊
 
-`/proxies` 與 `/proxies/{name}` 中的 Score 群組會增加 `scoreVerification`。它固定的目標是 `responseQualityWithAvailability`，範圍是 `aggregate`，並不保證每一個精確目的地。`tcp` 與 `udp` 中分別包含：
-
-| 欄位 | 說明 |
-| --- | --- |
-| `selected` | 本次唯讀判定對應的既有公開成員標籤；沒有普通合格候選時為 null。存在時 TCP `now` 使用同一次判定的選擇。 |
-| `state` | `provisional` 或 `observedUsable`。後者要求同一個連續 cohort 中，四個不同的定向 Traffic reporter 在 setup 或 TX 之後收到了 RX，而且最近一次合格 RX 距今不到 60 秒。失敗、reload 或 60 秒間隔都會重設 cohort；clone 與重複的回包不能增加信用。這個狀態不授予冷啟動資格。真正失敗之後的 cohort 可以獨立地用同樣四份信用取得作用域恢復。聚合可用並不代表每個精確目標都合格。 |
-| `challengers` | `selected` 與已評估挑戰者之間新鮮的成對回應比較，見下文。 |
-| `nextAction` | `nextBusinessFlow` 表示要靠未來的真實業務來補充證據、普通資格或恢復，不是已經預留或已經派發的 I/O；要同時看 `waitReason`。`backoff` 表示保留失敗隔離。`none` 表示沒有可以執行的待補工作。缺少傳輸證據不會建立工作；方向的有效吞吐量要等真實負載。 |
-| `question` | `none`、`availability`、`response`、`qualification` 或 `recovery`，表示下一個還沒解決的證據問題。沒有剩餘動作時是 `none`。退避時保留被阻塞候選的問題，不會退回到已解決現任的問題。 |
-| `waitReason` | 工作等待的原因。取值和聚合作用域的規則見下表。等待不代表工作一定會成功。 |
-| `coverage` | `scope` 為 `all` 或 `bounded`。`candidates` 統計目前可見的候選全體；`evaluated` 是這個檢視與共用服務池的交集；`unevaluated` 是兩者之差。勝者不額外佔位。父群組入口和目標共用這個池，TCP 與 UDP 分開。池外成員不接受普通或可選策略的工作；這些數量不是所有既有連線涉及的節點總數。`pending` 統計還有未決問題的已評估成員，包括已有比較、但仍需資格或恢復工作的成員。 |
-| `network`、`targetFamily`、`healthFamily`、`targetSpecific` | 傳輸與適用範圍；此聚合介面沒有精確目標，不匯出 domain/IP/port 或原始節點 ID。 |
-
-
-| `waitReason` | 說明 |
-| --- | --- |
-| `none` | 沒有等待 |
-| `budget` | 額度不可用；或者已有可用選擇時，試用因反覆失敗而暫停 |
-| `comparableTraffic` | 等待未來出現可比較的業務 |
-| `inFlight` | 已有的同目標工作夠了，或達到了獨立的每節點四項工作上限 |
-| `backoff` | 失敗隔離 |
-
-聚合讀取會檢查已保留的 IPv4/IPv6 作用域，不會建立新作用域：
-
-- 兩者都因預算阻塞：回傳 `budget`。
-- 任一作用域可用，或尚未建立：仍然可以等未來的可比較流量。
-- 其他情況：保留在途等待。
-
-唯讀與 Peek 使用已提交的參與者，不重新排名。Apply 會初始化並重新整理參與者。初始化之前，唯讀查詢使用臨時的有界投影。
-
-見[評估集生命週期](../design/groups.md#有條件的驗證結論)。
-
-`challengers` 列出所選成員目前原始比較對中、具有新鮮合格回應指標的項目；這些比較對就是普通晉升讀取的同一批。沒有該指標的成員不會出現，全都沒有時是空清單。每項含 `name`、`basis`、`relation`、`reporters` 與 `validForMs`。`name` 是公開成員標籤，僅作顯示，巢狀路徑下可能重名；`basis` 為 `targetResponse`、`commonTargets` 或 `configuredProbe`；`relation` 為 `selectedFaster`、`equivalent` 或 `challengerFaster`。
-
-`equivalent` 對實際回應值使用含邊界的對稱區間 `high - low <= 0.1 × low`，零與亞毫秒值也算在內。`reporters` 取雙方已保留的不同 reporter 支援量中較小的那個：四個區塊各保留最多四個 ID，跨區塊去重後聯集最多十六個，不是所有已觀測 reporter 的精確總數。`validForMs` 是這個回應指標還剩多久有效。
-
-業務區塊是 15 秒，在區塊起點之後 60 秒到期。設定探測依生產者週期 `I` 使用 `max(15s, 2I)` 的區塊；有效期同時受兩個條件限制：最早支援的區塊的四區塊保留期限，以及較弱一側最近支援再加上 `max(60s, 2I)`。失敗、reload、incarnation 的邊界不變。
-
-`commonTargets` 最多用八個正規、等權、回應合格的共同目標，不是無關的聚合均值。建立與預熱都不算比較證據。
-
-這裡的關係只描述測得的回應時間：它不是晉升決定，不是可靠性或頻寬結論，不是誤判機率，也不保證最優，更不能證明所選成員比清單之外的成員更好。普通切換仍然使用自己依賴完成數的門檻，以及可靠性、可用性與方向保護。查詢不會派發驗證，也不改變計數。
-
-`/stats.score.groups[].verification.tcp` 與 `.udp` 中增加了飽和計數 `provisionalSelections`、`usableSelections` 與 `validationSelections`，只在授權 Apply 時推進。
+`/proxies` 與 `/proxies/{name}` 的 `scoreVerification` 是唯讀相容檢視，保留 `objective`、`scope` 與獨立的 TCP/UDP 結果。`selected` 是一般彙總選擇，沒有候選時為 `null`；`state` 表示所選葉節點是否記錄過回覆。`coverage` 統計候選及已評估子集。`challengers` 為空，`nextAction`、`question` 與 `waitReason` 均為 `none`；讀取不派送工作，也不證明該路徑最佳。
 
 ### Score 工作預算與觀測成本
 
-`/stats.score.businessStarts` 對巢狀群組去重，統計唯一的原始 Score 業務開始數。`/stats.score.groups[].budget.tcp` 與 `.udp` 聚合的是保留的目標位址族作用域。不要把巢狀群組的總量相加當作唯一業務數。
-
-原始業務被選為試用時仍然計數；延續嘗試即使換了網路或目標位址族，也不會累積另一份原始額度。節點專屬工作在代理 DNS 與實體撥號的 admission 等待之前就開始，和 reporter 的實體、邏輯 I/O 邊界無關。DNS 查詢生命週期的 admission，是在這之前同步檢查池是否開放，不是實體撥號的 admission 等待。
-
-預算計數器反映的是已經記錄的帳本值。唯讀等待與冷啟動判定還會考慮過期未開始預留中可退回的額度，但不更新 `refunded`、`expired` 或其他計數器。
-
-| 欄位 | 說明 |
-| --- | --- |
-| `businessStarts` | 保留作用域中原始業務開始數之和。 |
-| `scopes` | 保留的作用域數量。 |
-| `earningPeriod` | 各作用域中最快的目前累積週期 `q`，通常是 16。如果群組最近每秒至少兩條業務，且作用域的試用大多成功，就是 8。還沒有作用域時為 0。這個值不能當合併作用域預算公式的分母。每個作用域建立時固定一份冷啟動額度 `B`，之後每次原始業務開始，依當時的 `q` 累積 `1/q`。各作用域的 `spent + reserved` 不超過 `B` 加上已累積額度的整數部分。 |
-| `sources.cold`、`sources.periodic`、`sources.recovery` | 依來源區分的已開始工作：冷額度試用、已賺額度試用、不增加可選額度的延續嘗試。`recovery` 包含 TCP 替代、DNS 改路與 UDP 轉 TCP，以及 UI 與訂閱重新導向，不限於出錯後的重試；它既不是可選試用，也不是新的原始業務。一般的非試用沒有來源桶。 |
-| `trialStarts`、`spent`、`reserved` | 已開始的可選試用數、累計已支出的 token，以及尚未開始的 token 預留。開始只支出一次，開始之後取消不退回額度。 |
-| `coldAllowance`、`coldAvailable`、`earnedAvailable` | 固定初始額度與目前可用額度的合計。每個作用域最多保留八個未花費的已賺 token。時間流逝、讀取、目標變動與證據過期都不會賺額度；保留的作用域在 reload 或成員變化之後不重設。 |
-| `budgetBlocked`、`inFlightBlocked`、`refunded`、`expired` | 四個都是計數。前兩個是預留被拒絕的次數，其中 `budgetBlocked` 也計入作用域因試用反覆失敗而暫停時被拒絕的候選。`refunded` 是最後引用釋放或未開始失效時退回的額度數，`expired` 是在途追蹤項目過期的數量。只有未開始的預留能退回額度；追蹤過期不會退回已經開始工作的支出。 |
-| `trialSuccess`、`trialFailure`、`trialCancelled` | 已開始的可選試用的 exactly-once 終態。拒絕、關閉與中性取消都歸入 `trialCancelled`。`trialFailure` 是實際觀測到的失敗，不是相對於未觀測的替代路徑、因為選擇試用而額外造成的失敗。 |
-| `trialSetupHistogram`、`trialSetupMillis`、`trialElapsedMillis` | 八個固定 log2 毫秒建立桶（槽位 0 包含 0–1 ms，末槽包含 128 ms 及以上）、已觀測建立時長之和，以及開始至終態時長之和。它們是實際試用成本，不是因果上的額外延遲或開銷。 |
-
-`/stats.score.cache.comparisonCells` 上限是 512。`comparisonLogicalBytes` 計入比較儲存、vector 容量與所持 key 的容量。`comparisonLogicalCapacity` 是依實作結構大小算出的最壞分配界限，不超過 1 MiB。
-
-這兩個值都不是實測的行程 RSS，也不是全部 Score 狀態的大小，都不含分配器開銷與行程中的其他分配。`comparisonEvictions`、`comparisonExpired`、`comparisonRejected` 統計儲存移除與 admission 事件。唯讀存取可以先讓支援失效，要等實際移除之後才增加計數。
-
-既有的精確和聚合 LRU 欄位不變。
+相容鍵維持不變。根層級 `businessStarts` 統計不重複的原始業務准入，群組內按網路計數；後續嘗試計入相應分片的 `sources.recovery`。不能將巢狀群組加總當成唯一流數。v2 的可選試用額度、支出、比較儲存及成本欄位保持為零，不依預算派送流量。精確快取計數反映有上限的目標避讓，不顯示目標身分。
 
 ### 出站與 ready pool 欄位
 

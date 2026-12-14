@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_path_to_error::{Deserializer as PathDeserializer, Segment, Track};
 
 use crate::ConfigDiagnostic;
+use crate::datapath::{DatapathConfig, REMOVED_DATAPATH_CODE, REMOVED_HOST_XSK_MODE_CODE};
 use crate::dns::DnsConfig;
 use crate::experimental::ExperimentalConfig;
 use crate::group::Group;
@@ -55,11 +56,41 @@ pub struct Config {
     pub experimental: ExperimentalConfig,
     #[serde(default)]
     pub assets: crate::assets::AssetsConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datapath: Option<crate::datapath::DatapathConfig>,
 }
 
-/// Global configuration matching dae `global { ... }` section.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GlobalConfig {
+// The wire model differs in one field: the seed needs its presence as well as its value.
+// Share the ordered fields so sequence decoding and field-level serde errors stay intact.
+macro_rules! global_config {
+    ($($(#[$before_attr:meta])* pub $before:ident: $before_ty:ty,)* @nfqueue $($(#[$after_attr:meta])* pub $after:ident: $after_ty:ty,)*) => {
+        /// Global configuration matching dae `global { ... }`.
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct GlobalConfig {
+            $($(#[$before_attr])* pub $before: $before_ty,)*
+            /// Enable held-first-packet NFQUEUE staging for ambiguous LAN-forwarded UDP.
+            #[serde(default = "crate::types::default_true")]
+            pub nfqueue_enable: bool,
+            $($(#[$after_attr])* pub $after: $after_ty,)*
+        }
+        #[derive(Deserialize)]
+        #[serde(rename="GlobalConfig")]
+        struct GlobalInput {
+            $($(#[$before_attr])* $before: $before_ty,)*
+            #[serde(default, deserialize_with="crate::datapath::present")]
+            nfqueue_enable: Option<bool>,
+            $($(#[$after_attr])* $after: $after_ty,)*
+        }
+        impl GlobalInput {
+            fn into_config(self) -> (GlobalConfig,bool) {
+                let enabled=self.nfqueue_enable;
+                (GlobalConfig { $($before:self.$before,)* nfqueue_enable:enabled.unwrap_or(true), $($after:self.$after,)* }, enabled.is_some())
+            }
+        }
+    };
+}
+
+global_config! {
     #[serde(default = "default_tproxy_port")]
     pub tproxy_port: u16,
     #[serde(default = "default_tproxy_mark")]
@@ -112,10 +143,7 @@ pub struct GlobalConfig {
     pub wan_interface: Vec<String>,
     #[serde(default)]
     pub auto_config_kernel_parameter: bool,
-    /// Enable held-first-packet NFQUEUE staging for ambiguous LAN-forwarded UDP.
-    /// This process-scoped setting requires the real eBPF backend and a restart.
-    #[serde(default = "crate::types::default_true")]
-    pub nfqueue_enable: bool,
+    @nfqueue
     /// Root for generated state and relative runtime-supplied assets.
     #[serde(default = "default_data_dir")]
     pub data_dir: String,
@@ -572,6 +600,26 @@ impl Config {
     /// The built-in `block` node name.
     pub const BUILTIN_BLOCK_NODE: &'static str = "block";
 
+    pub fn same_device_setup(&self, other: &Self) -> bool {
+        match (&self.datapath, &other.datapath) {
+            (Some(a), Some(b)) => a.same_device_setup(b),
+            (None, None)
+            | (None, Some(DatapathConfig::Tc(_)))
+            | (Some(DatapathConfig::Tc(_)), None) => true,
+            _ => false,
+        }
+    }
+
+    /// Socket mark that must be set and read back for validated TUN or XDP Host.
+    pub fn required_socket_mark(&self) -> Option<u32> {
+        self.datapath
+            .as_ref()
+            .is_some_and(|datapath| {
+                datapath.tun().is_some() || datapath.xdp().is_some_and(|x| !x.host.is_empty())
+            })
+            .then(|| self.global.effective_so_mark())
+    }
+
     /// Inject the built-in `direct`/`block` nodes unless the config already
     /// defines nodes with those names. Idempotent.
     ///
@@ -640,15 +688,61 @@ impl Config {
         cidrs
     }
 
-    /// Apply the removed experimental NFQUEUE setting without retaining it in
-    /// the active configuration schema.
-    pub(crate) fn apply_legacy_nfqueue(&mut self, canonical_present: bool) {
-        let Some(legacy) = self.experimental.legacy_udp_nfqueue.take() else {
+    pub(crate) fn normalize_nfqueue(
+        &mut self,
+        present: bool,
+        source: &SourceRef,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) {
+        let legacy = self
+            .experimental
+            .legacy_udp_nfqueue
+            .take()
+            .map(|l| l.enabled);
+        if !matches!(
+            self.datapath,
+            Some(DatapathConfig::Xdp(_) | DatapathConfig::Tun(_))
+        ) {
+            if !present && let Some(enabled) = legacy {
+                self.global.nfqueue_enable = enabled;
+            }
             return;
-        };
-        if !canonical_present {
-            self.global.nfqueue_enable = legacy.enabled;
         }
+        // An explicit request from either spelling must reach admission, even if the other is false.
+        self.global.nfqueue_enable =
+            (present && self.global.nfqueue_enable) || legacy == Some(true);
+        if !present && legacy != Some(true) {
+            let mut reason = DetailedDiagnostic::warning(
+                "datapath-nfqueue-auto-disabled",
+                source.clone(),
+                SettingPath::new("global").field("nfqueue_enable"),
+                crate::diagnostic::SafeValue::Empty,
+                "NFQUEUE is disabled for this packet backend",
+            );
+            reason.severity = crate::diagnostic::Severity::Info;
+            diagnostics.push(reason);
+        }
+    }
+
+    fn validate_packet_nfqueue(&self, source: &SourceRef) -> Result<(), DetailedConfigError> {
+        if self.global.nfqueue_enable
+            && matches!(
+                self.datapath,
+                Some(DatapathConfig::Xdp(_) | DatapathConfig::Tun(_))
+            )
+        {
+            return Err(config_validation_error(
+                source,
+                SettingPath::new("global").field("nfqueue_enable"),
+                "invalid-datapath-config",
+                if matches!(self.datapath, Some(DatapathConfig::Xdp(_))) {
+                    "XDP requires global.nfqueue_enable: false; NFQUEUE is not an XDP fallback"
+                } else {
+                    "TUN requires global.nfqueue_enable: false"
+                },
+            ));
+        }
+        Ok(())
     }
 
     pub fn from_file(path: &str) -> Result<Self, crate::ConfigError> {
@@ -758,6 +852,15 @@ impl Config {
                     return Ok(config);
                 }
                 Err(error) => {
+                    if matches!(
+                        error.diagnostic.code,
+                        REMOVED_HOST_XSK_MODE_CODE
+                            | REMOVED_DATAPATH_CODE
+                            | "invalid-datapath-config"
+                            | "dns-name-conflict"
+                    ) {
+                        return Err(error);
+                    }
                     if index + 1 == formats.len() {
                         if error.diagnostic.entry_index.is_none()
                             && let Some(cause_index) =
@@ -901,6 +1004,17 @@ impl Config {
 
     fn validate_globals_detailed(&self, source: &SourceRef) -> Result<(), DetailedConfigError> {
         self.experimental.native_api.validate_detailed(source)?;
+        self.validate_packet_nfqueue(source)?;
+        if let Some(datapath) = &self.datapath {
+            datapath.validate().map_err(|_| {
+                config_validation_error(
+                    source,
+                    SettingPath::new("datapath"),
+                    "invalid-datapath-config",
+                    "invalid or unsupported datapath execution configuration",
+                )
+            })?;
+        }
         if self.global.syslog_dns_enabled
             && !self
                 .global
@@ -987,6 +1101,8 @@ impl Config {
                 "client_subnet must be empty, auto, auto(IPv4), IPv4, or IPv4/prefix",
             ));
         }
+        self.dns
+            .validate_pipeline(source, !self.global.bootstrap_resolver.is_empty(), |_| {})?;
         self.dns.validate_upstream_references_detailed(source)?;
         self.dns.validate_node_host_rules_detailed(source)?;
         if self.global.check_interval_secs == 0 {
@@ -1007,16 +1123,30 @@ impl Config {
         }
         let reserved = crate::routing::DATAPATH_RESERVED_MARK_MASK;
         // Transparent listeners carry the global mark; daens routes the TPROXY bit to local delivery.
-        if self.global.so_mark_from_dae & (reserved | DEFAULT_TPROXY_MARK) != 0 {
+        let host = self
+            .datapath
+            .as_ref()
+            .and_then(DatapathConfig::xdp)
+            .is_some_and(|xdp| !xdp.host.is_empty());
+        let mark = if host {
+            self.global.effective_so_mark()
+        } else {
+            self.global.so_mark_from_dae
+        };
+        if (host && mark == 0) || mark & (reserved | DEFAULT_TPROXY_MARK) != 0 {
             return Err(config_validation_error(
                 source,
                 SettingPath::new("global").field("so_mark_from_dae"),
                 "invalid-config-value",
-                "so_mark_from_dae overlaps datapath-reserved or TPROXY mark bits",
+                if host {
+                    "effective bypass mark must be nonzero and clear of datapath-reserved and TPROXY mark bits"
+                } else {
+                    "so_mark_from_dae overlaps datapath-reserved or TPROXY mark bits"
+                },
             ));
         }
         for (index, rule) in self.routing.rules.iter().enumerate() {
-            if rule.mark & reserved != 0 {
+            if rule.mark.is_some_and(|mark| mark & reserved != 0) {
                 return Err(config_validation_error(
                     source,
                     SettingPath::new("routing")
@@ -1028,7 +1158,11 @@ impl Config {
                 ));
             }
         }
-        if self.routing.default_mark & reserved != 0 {
+        if self
+            .routing
+            .default_mark
+            .is_some_and(|mark| mark & reserved != 0)
+        {
             return Err(config_validation_error(
                 source,
                 SettingPath::new("routing").field("fallback"),
@@ -1227,21 +1361,16 @@ impl Config {
         self.validate_references_detailed(&source)
     }
 
-    /// Index of the first group from which some leaf's route through group
-    /// exits is longer than `MAX_CHAIN_HOPS`. Each leaf is composed with the
-    /// exits on its path by [`group_graph::compose`], as selection dials it.
-    /// The walk reaches as far as selection does: the same depth limit, each
-    /// group once per path, only the first node a `final` names. It also counts
-    /// a zero-hop leaf in every group, so an exit stack alone counts.
-    ///
-    /// [`group_graph::compose`]: crate::group_graph::compose
-    fn overlong_group_route(&self) -> Option<usize> {
+    /// Check the composed paths selection can reach, including an exit stack without a leaf.
+    fn invalid_group_route(&self) -> Option<(usize, bool)> {
         if self.groups.iter().all(|group| group.exit.is_none()) {
             return None;
         }
         let graph = crate::group_graph::GroupGraph::new(&self.groups, &self.nodes);
         let mut walk = overlong::Overlong::new(&graph);
-        (0..graph.len()).find(|root| walk.overlong(*root))
+        (0..graph.len())
+            .find(|root| walk.overlong(*root))
+            .map(|root| (root, walk.incompatible))
     }
 
     /// Assemble an owned candidate with all provider nodes present. Membership
@@ -1387,7 +1516,7 @@ impl Config {
                             "group exit must not be a proxy chain",
                         ));
                     }
-                    (Some(node), None) if !node.supports_tunneled_dial() => {
+                    (Some(node), None) if !node.accepts_chain_ingress() => {
                         return Err(reject(
                             "unsupported-group-exit-target",
                             "group exit must support tunneled dial",
@@ -1397,13 +1526,21 @@ impl Config {
                 }
             }
         }
-        if let Some(group_index) = self.overlong_group_route() {
+        if let Some((group_index, incompatible)) = self.invalid_group_route() {
             return Err(error(
                 SettingPath::new("groups")
                     .index(group_index + 1)
                     .field("exit"),
-                "group-exit-route-too-long",
-                "group exit makes a member's route longer than four hops",
+                if incompatible {
+                    "unsupported-group-exit-target"
+                } else {
+                    "group-exit-route-too-long"
+                },
+                if incompatible {
+                    "group exit is incompatible with the preceding proxy's carrier"
+                } else {
+                    "group exit makes a member's route longer than four hops"
+                },
                 group_index + 1,
             ));
         }
@@ -1491,7 +1628,7 @@ fn parse_structured(
             .and_then(|decoder| seed.deserialize(PathDeserializer::new(decoder, &mut track)))
             .map_err(|error| toml_location(content, &error)),
     };
-    let mut config = match result {
+    let config = match result {
         Ok(config) => config,
         Err(location) => {
             if let Some(index) = diagnostics[diagnostic_start..]
@@ -1505,19 +1642,20 @@ fn parse_structured(
                 diagnostic.line = location.line;
                 diagnostic.byte_column = location.byte_column;
                 return Err(DetailedConfigError {
-                    category: ErrorCategory::Validation,
+                    category: if matches!(
+                        diagnostic.code,
+                        REMOVED_HOST_XSK_MODE_CODE | REMOVED_DATAPATH_CODE
+                    ) {
+                        ErrorCategory::Parse
+                    } else {
+                        ErrorCategory::Validation
+                    },
                     diagnostic: Box::new(diagnostic),
                 });
             }
             return Err(structured_decode_error(source, track.path(), location));
         }
     };
-    let canonical_present = match format {
-        ConfigFormat::Json => json_has_global_nfqueue_enable(content),
-        ConfigFormat::Yaml => yaml_has_global_nfqueue_enable(content),
-        ConfigFormat::Toml => toml_has_global_nfqueue_enable(content),
-    };
-    config.apply_legacy_nfqueue(canonical_present);
     Ok(config)
 }
 
@@ -1604,6 +1742,48 @@ fn setting_from_decode_path(path: &serde_path_to_error::Path) -> (SettingPath, O
         return (SettingPath::new("config"), None);
     };
     let mut setting = SettingPath::new(root);
+    if root == "datapath" {
+        let Some(Segment::Map { key }) = segments.next() else {
+            return (setting, None);
+        };
+        let backend = match key.as_str() {
+            "xdp" => "xdp",
+            "tun" => "tun",
+            "tc" => "tc",
+            _ => return (setting, None),
+        };
+        setting = setting.field(backend);
+        let fields: &[&str] = match backend {
+            "xdp" => &[
+                "lan",
+                "wan",
+                "host",
+                "xsk",
+                "workers",
+                "dns_projection",
+                "poll_mode",
+                "busy_poll",
+            ],
+            "tun" => &[
+                "name",
+                "mtu",
+                "address4",
+                "address6",
+                "table",
+                "rule_priority",
+                "queues",
+                "host_facts",
+                "capture",
+            ],
+            _ => &[],
+        };
+        if let Some(Segment::Map { key }) = segments.next()
+            && let Some(field) = fields.iter().copied().find(|f| f == key)
+        {
+            setting = setting.field(field);
+        }
+        return (setting, None);
+    }
     let mut entry_index = None;
     let mut field_seen = false;
     for segment in segments {
@@ -1632,6 +1812,7 @@ fn setting_from_decode_path(path: &serde_path_to_error::Path) -> (SettingPath, O
                         "tolerance",
                         "idle_timeout",
                         "interrupt_connections",
+                        "tcp_udp_affinity",
                         "created_at",
                     ]
                     .into_iter()
@@ -1668,97 +1849,46 @@ fn setting_from_decode_path(path: &serde_path_to_error::Path) -> (SettingPath, O
 }
 
 fn node_schema_field(field: &str) -> Option<&'static str> {
-    Some(match field {
-        "id" => "id",
-        "name" => "name",
-        "address" => "address",
-        "host" => "host",
-        "port" => "port",
-        "protocol" => "protocol",
-        "username" => "username",
-        "password" => "password",
-        "encryption" => "encryption",
-        "vless_mode" => "vless_mode",
-        "packet_encoding" => "packet_encoding",
-        "udp_over_tcp" => "udp_over_tcp",
-        "multiplex" => "multiplex",
-        "plugin" => "plugin",
-        "plugin_opts" => "plugin_opts",
-        "transport" => "transport",
-        "tls" => "tls",
-        "sni" => "sni",
-        "tls_alpn" => "tls_alpn",
-        "skip_cert_verify" => "skip_cert_verify",
-        "ech_enabled" => "ech_enabled",
-        "ech_config" => "ech_config",
-        "ech_config_path" => "ech_config_path",
-        "reality_public_key" => "reality_public_key",
-        "reality_short_id" => "reality_short_id",
-        "reality_spider_x" => "reality_spider_x",
-        "flow" => "flow",
-        "network" => "network",
-        "ws_path" => "ws_path",
-        "ws_host" => "ws_host",
-        "ws_headers" => "ws_headers",
-        "grpc_service" => "grpc_service",
-        "hy2_auth" => "hy2_auth",
-        "hy2_obfs" => "hy2_obfs",
-        "hy2_up_mbps" => "hy2_up_mbps",
-        "hy2_down_mbps" => "hy2_down_mbps",
-        "hy2_port_hopping" => "hy2_port_hopping",
-        "hy2_hop_interval" => "hy2_hop_interval",
-        "tls_pin_sha256" => "tls_pin_sha256",
-        "hy2_init_stream_recv_window" => "hy2_init_stream_recv_window",
-        "hy2_init_conn_recv_window" => "hy2_init_conn_recv_window",
-        "hy2_disable_mtu_discovery" => "hy2_disable_mtu_discovery",
-        "quic_disable_mtu_discovery" => "quic_disable_mtu_discovery",
-        "quic_mtu" => "quic_mtu",
-        "tuic_uuid" => "tuic_uuid",
-        "tuic_password" => "tuic_password",
-        "tuic_congestion" => "tuic_congestion",
-        "tuic_alpn" => "tuic_alpn",
-        "tuic_init_stream_recv_window" => "tuic_init_stream_recv_window",
-        "tuic_init_conn_recv_window" => "tuic_init_conn_recv_window",
-        "juicity_uuid" => "juicity_uuid",
-        "juicity_password" => "juicity_password",
-        "anytls_password" => "anytls_password",
-        "anytls_min_idle_session" => "anytls_min_idle_session",
-        "anytls_idle_session_check_interval" => "anytls_idle_session_check_interval",
-        "anytls_idle_session_timeout" => "anytls_idle_session_timeout",
-        "mark" => "mark",
-        "tags" => "tags",
-        "subscription_id" => "subscription_id",
-        "group_id" => "group_id",
-        "created_at" => "created_at",
-        "updated_at" => "updated_at",
-        _ => return None,
-    })
+    crate::node::FLAT_NODE_FIELDS
+        .iter()
+        .copied()
+        .find(|&name| name == field)
 }
 
-fn json_has_global_nfqueue_enable(content: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(content)
-        .ok()
-        .and_then(|root| root.get("global").cloned())
-        .and_then(|global| global.as_object().cloned())
-        .is_some_and(|global| global.contains_key("nfqueue_enable"))
+#[test]
+fn node_diagnostics_name_only_known_wire_fields() {
+    for field in [
+        "name",
+        "tls",
+        "xhttp",
+        "wg_private_key",
+        "wg_peers",
+        "peers",
+        "hops",
+    ] {
+        assert_eq!(node_schema_field(field), Some(field));
+    }
+    assert_eq!(node_schema_field("private-user-supplied-key"), None);
 }
 
-fn toml_has_global_nfqueue_enable(content: &str) -> bool {
-    toml::from_str::<toml::Value>(content)
-        .ok()
-        .and_then(|root| root.get("global").cloned())
-        .and_then(|global| global.as_table().cloned())
-        .is_some_and(|global| global.contains_key("nfqueue_enable"))
-}
-
-fn yaml_has_global_nfqueue_enable(content: &str) -> bool {
-    serde_yaml::from_str::<serde_yaml::Value>(content)
-        .ok()
-        .and_then(|root| root.get("global").cloned())
-        .and_then(|global| global.as_mapping().cloned())
-        .is_some_and(|global| {
-            global.contains_key(serde_yaml::Value::String("nfqueue_enable".into()))
-        })
+#[test]
+fn canonical_tc_nfqueue_takes_precedence_over_legacy() {
+    for (input, enabled) in [
+        (r#"{"global":{"nfqueue_enable":false}}"#, false),
+        (
+            r#"{"experimental":{"udp_nfqueue":{"enabled":false}}}"#,
+            false,
+        ),
+        (
+            r#"{"global":{"nfqueue_enable":true},"experimental":{"udp_nfqueue":{"enabled":false}}}"#,
+            true,
+        ),
+    ] {
+        assert_eq!(
+            Config::from_json_str(input).unwrap().global.nfqueue_enable,
+            enabled
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1889,11 +2019,11 @@ mod builtin_nodes_tests {
             outbound: crate::routing::RoutingOutbound::Simple("direct".into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         });
 
         for reserved_bit in [0x4000_0000, 0x8000_0000] {
-            config.routing.rules[0].mark = reserved_bit;
+            config.routing.rules[0].mark = Some(reserved_bit);
             let error = config
                 .validate_detailed()
                 .expect_err("reserved routing mark must fail");
@@ -1905,7 +2035,7 @@ mod builtin_nodes_tests {
         }
 
         // Direct rule marks may use the TPROXY bit; the global listener mark may not.
-        config.routing.rules[0].mark = 0x3fff_ffff;
+        config.routing.rules[0].mark = Some(0x3fff_ffff);
         for global in [
             0x8000_0000,
             DEFAULT_TPROXY_MARK,
@@ -2076,7 +2206,7 @@ mod builtin_nodes_tests {
             outbound: crate::routing::RoutingOutbound::Simple(outbound.into()),
             priority: 0,
             must: false,
-            mark: 0,
+            mark: None,
         }
     }
 
