@@ -73,7 +73,11 @@ fn host_framing_and_dns_match_linux_slots() {
             }),
         };
         let p = emit_host(&host, &routing, enabled).unwrap();
-        assert_stream(&p, expected, routing.len(), "Host");
+        assert_stream(
+            &p,
+            expected,
+            &format!("Host framing={framing:?} vlan=n/a pid={:?}", host.honk_pid),
+        );
         assert_eq!((p.dns_shadow, p.flags, p.ifindex), (enabled, 0, 0));
     }
 }

@@ -27,11 +27,11 @@ fn summary(name: &str, start: usize, end: usize, c: [usize; 8]) -> String {
     )
 }
 
-pub(super) fn listing(p: &Program) -> String {
+pub(super) fn listing(p: &Program, regions: &[(usize, &str)]) -> String {
     let n = p.insns.len();
     let prefix =
-        std::iter::once((0, "<unmarked>")).filter(|_| p.regions.first().is_none_or(|m| m.0 != 0));
-    let mut regions = prefix.chain(p.regions.iter().copied()).peekable();
+        std::iter::once((0, "<unmarked>")).filter(|_| regions.first().is_none_or(|m| m.0 != 0));
+    let mut regions = prefix.chain(regions.iter().copied()).peekable();
     let (mut headings, mut body, mut total, mut high) =
         (String::new(), String::new(), [0; 8], false);
     while let Some((start, name)) = regions.next() {
@@ -59,11 +59,9 @@ pub(super) fn listing(p: &Program) -> String {
     out
 }
 
-pub(super) fn describe(p: &Program, pc: usize) -> String {
-    let region = p.regions.partition_point(|m| m.0 <= pc);
-    let name = region
-        .checked_sub(1)
-        .map_or("<unmarked>", |j| p.regions[j].1);
+pub(super) fn describe(p: &Program, regions: &[(usize, &str)], pc: usize) -> String {
+    let region = regions.partition_point(|m| m.0 <= pc);
+    let name = region.checked_sub(1).map_or("<unmarked>", |j| regions[j].1);
     // A single walk handles even malformed high slots whose opcode happens to be 0x18.
     let mut at = 0;
     while at < pc.min(p.insns.len()) {
@@ -203,13 +201,12 @@ fn annotates_targets_regions_and_double_slots() {
     use super::GatewayBuilder;
     use aya_obj::generated::bpf_insn;
     let mut b = GatewayBuilder::new();
-    b.mark("setup");
+    let regions = [(0, "setup"), (6, "dispatch"), (9, "route.body")];
     b.constant(1, 0x1234_5678_89ab_cdef);
     b.map(2, 17);
     let done = b.target();
     b.goto(done);
     b.helper(1);
-    b.mark("dispatch");
     b.bind(done);
     b.emit(0x85, 0, 2, 1, 713);
     b.route_call();
@@ -221,7 +218,7 @@ fn annotates_targets_regions_and_double_slots() {
         imm: 0,
     };
     let mut p = b.finish(&[exit], false).unwrap();
-    let text = listing(&p);
+    let text = listing(&p, &regions);
     for want in [
         "total [0..10): slots=10 insns=8 branches=1 helpers=1 kfuncs=1 pseudo-calls=1 maps=1",
         "setup [0..6): slots=6 insns=4",
@@ -235,9 +232,9 @@ fn annotates_targets_regions_and_double_slots() {
     ] {
         assert!(text.contains(want), "missing {want} in {text}");
     }
-    assert!(describe(&p, 1).contains("[setup] 0001: LD_IMM64 high"));
-    assert!(describe(&p, 9).contains("[route.body] 0009: exit"));
-    assert!(describe(&p, 10).contains("out of range"));
+    assert!(describe(&p, &regions, 1).contains("[setup] 0001: LD_IMM64 high"));
+    assert!(describe(&p, &regions, 9).contains("[route.body] 0009: exit"));
+    assert!(describe(&p, &regions, 10).contains("out of range"));
     p.insns.truncate(1);
-    assert!(listing(&p).contains("<truncated>"));
+    assert!(listing(&p, &regions).contains("<truncated>"));
 }

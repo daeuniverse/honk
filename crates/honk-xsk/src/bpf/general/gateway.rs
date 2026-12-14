@@ -797,8 +797,6 @@ fn dns_shadow(
     bad: Target,
     stale: Target,
 ) {
-    #[cfg(test)]
-    b.mark("route.dns");
     // CT has released its reference; its tuple buffer is now private stack space for the DNS key.
     let miss = b.target();
     if qualified.is_some() {
@@ -1052,8 +1050,6 @@ fn emit_parse(
     ipv4_broadcasts: &[Ipv4Addr],
     managed: bool,
 ) -> Target {
-    #[cfg(test)]
-    b.mark("ingress.parse");
     b.word(CT_OPEN_FLAGS, 0);
     b.mov(9, 1);
     match ingress {
@@ -1203,8 +1199,6 @@ fn emit_parse(
 }
 
 fn emit_quote(b: &mut GatewayBuilder, t: &IngressTargets) {
-    #[cfg(test)]
-    b.mark("icmp.quote");
     b.bind(t.quote);
     b.prefix(8, REMAIN, t.quote_unresolved);
     b.load_remaining(0, REMAIN, t.quote_unresolved);
@@ -1261,8 +1255,6 @@ fn emit_ownership(
     data: bool,
     owner: Option<&ownership::Owner>,
 ) {
-    #[cfg(test)]
-    b.mark("ownership.ct");
     let maps = gateway.maps;
     if let Some(owner) = owner {
         b.bind(ct);
@@ -1314,8 +1306,6 @@ fn emit_classification(
     data: bool,
     owner: Option<&ownership::Owner>,
 ) {
-    #[cfg(test)]
-    b.mark("route.cold");
     let maps = gateway.maps;
     b.bind(t.d1);
     let classify_bad = owner.map_or(t.bad, |owner| owner.bad);
@@ -1359,8 +1349,6 @@ fn emit_new_flow(
     data: bool,
     owner: Option<&ownership::Owner>,
 ) {
-    #[cfg(test)]
-    b.mark("ownership.insert");
     let maps = gateway.maps;
     b.bind(t.new_flow);
     if let Some(owner) = owner {
@@ -1391,8 +1379,6 @@ fn emit_new_flow(
 }
 
 fn emit_fragments(b: &mut GatewayBuilder, t: &IngressTargets, maps: &MapOperands) {
-    #[cfg(test)]
-    b.mark("fragments");
     b.bind(t.later);
     b.lookup(maps.fragments, FRAGMENT);
     b.jump(JEQ_K, 0, 0, 0, t.fragment_miss);
@@ -1447,8 +1433,6 @@ fn emit_terminal(
     maps: &MapOperands,
     data: bool,
 ) {
-    #[cfg(test)]
-    b.mark("verdict");
     b.bind(t.final_pass);
     if let Some(auxiliary) = b.auxiliary {
         auxiliary.authorize(b, t.unknown, t.unknown);

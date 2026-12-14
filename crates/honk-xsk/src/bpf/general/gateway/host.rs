@@ -311,8 +311,6 @@ fn emit_host(
     let maps = &host.maps;
     let hook = host.hook;
     let mut b = GatewayBuilder::new();
-    #[cfg(test)]
-    b.mark("host.parse");
     b.host_broadcasts = Some(host.broadcasts);
     b.auxiliary = Some(hook);
     let [next, bad, drop, queue_capacity, stale, ipv4] = b.targets();
@@ -368,15 +366,9 @@ fn emit_host(
     }
     b.bind(parsed);
     transport(&mut b, maps, pass, local, bad);
-    #[cfg(test)]
-    b.mark("host.identity");
     identify_socket(&mut b, host, pass);
     attached_reply(&mut b, host, reply, bad);
-    #[cfg(test)]
-    b.mark("host.ownership");
     flow::emit(&mut b, host, finish, drop);
-    #[cfg(test)]
-    b.mark("host.fragments");
     b.bind(later);
     // An IPv6 extension after Fragment may precede the transport header even in a later fragment.
     b.load(LDX_B, 0, 10, FRAGMENT + 44);
@@ -416,8 +408,6 @@ fn emit_host(
         b.word(VERDICT, VERDICT_PASS);
         b.reason(reason, finish);
     }
-    #[cfg(test)]
-    b.mark("host.verdict");
     b.bind(finish);
     hook.authorize(&mut b, stale, stale);
     let within_capacity = b.target();

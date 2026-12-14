@@ -9,18 +9,6 @@ pub(super) const SCRATCH_OUTPUT: i16 = 136;
 pub(super) const XCHG: i32 = 0xe1;
 
 impl GatewayBuilder {
-    #[cfg(test)]
-    pub(super) fn mark(&mut self, region: &'static str) {
-        let pc = self.program.insns.len();
-        if let Some(last) = self.program.regions.last_mut()
-            && last.0 == pc
-        {
-            last.1 = region;
-        } else {
-            self.program.regions.push((pc, region));
-        }
-    }
-
     pub(super) fn load(&mut self, code: u8, dst: u8, base: u8, offset: i16) {
         self.emit(code, dst, base, offset, 0);
     }

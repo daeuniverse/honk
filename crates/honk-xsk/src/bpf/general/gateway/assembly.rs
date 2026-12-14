@@ -103,8 +103,6 @@ impl GatewayBuilder {
                 .ok_or(AssemblyError::Invalid("invalid gateway routing call"))?;
             insn.imm = (start - call - 1) as i32;
         }
-        #[cfg(test)]
-        self.mark("route.body");
         self.program.insns.extend(
             routing
                 .iter()

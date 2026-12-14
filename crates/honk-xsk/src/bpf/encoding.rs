@@ -90,8 +90,6 @@ pub(super) struct HostLayout {
 }
 
 pub(super) struct Program {
-    #[cfg(test)]
-    pub(super) regions: Vec<(usize, &'static str)>,
     pub(super) insns: Vec<Insn>,
     pub(super) len: usize,
     pub(super) flags: u32,
@@ -104,8 +102,6 @@ pub(super) struct Program {
 impl Program {
     pub(super) fn new() -> Self {
         Self {
-            #[cfg(test)]
-            regions: Vec::new(),
             insns: Vec::with_capacity(4096),
             len: 0,
             flags: 0,

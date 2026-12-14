@@ -63,8 +63,7 @@ fn physical_xdp_matches_linux_boot_and_data_slots() {
         assert_stream(
             &program,
             expected,
-            routing.len(),
-            if active { "XDP data" } else { "XDP boot" },
+            &format!("XDP data={active} framing=Ethernet vlan={vlan}"),
         );
         assert_eq!(
             (program.flags, program.ifindex),
@@ -131,12 +130,17 @@ fn managed_dns_replay_targets_one_route_and_keeps_map_roles() {
             xdp(true, false),
             fixture!("managed-xdp", arch),
             32,
-            "managed XDP",
+            "managed XDP framing=Ethernet vlan=false",
         ),
-        (aux, fixture!("managed-aux", arch), 0, "managed auxiliary"),
+        (
+            aux,
+            fixture!("managed-aux", arch),
+            0,
+            "managed auxiliary framing=BareIp vlan=n/a",
+        ),
     ] {
         let p = emit_ingress(ingress, &gateway, CT).unwrap();
-        assert_stream(&p, expected, routing.len(), case);
+        assert_stream(&p, expected, case);
         assert_eq!((p.flags, p.ifindex), (flags, 0));
         assert!(p.dns_shadow);
         let route = p.routing_subprog.unwrap().insn_off as i64;
@@ -155,22 +159,13 @@ fn managed_dns_replay_targets_one_route_and_keeps_map_roles() {
 fn reports_real_gateway_regions_and_statistics() {
     let routing = routing();
     let p = emit_ingress(xdp(true, false), &inputs(&routing), CT).unwrap();
-    assert_eq!(
-        p.regions.iter().map(|r| r.1).collect::<Vec<_>>(),
-        [
-            "ingress.parse",
-            "icmp.quote",
-            "ownership.ct",
-            "route.cold",
-            "ownership.insert",
-            "fragments",
-            "verdict",
-            "route.body"
-        ]
-    );
-    let text = diagnostics::listing(&p);
+    let regions = fixtures::regions("data");
+    let text = diagnostics::listing(&p, &regions);
     assert!(text.contains("total [0..2474): slots=2474"));
     assert!(text.contains("route.body [2472..2474): slots=2 insns=2"));
-    assert!(diagnostics::describe(&p, 2302).contains("[route.cold] 2302: call pseudo PC 2472"));
+    assert!(
+        diagnostics::describe(&p, &regions, 2302)
+            .contains("[route.cold] 2302: call pseudo PC 2472")
+    );
     assert_eq!(text.lines().filter(|s| s.contains("; code=")).count(), 2474);
 }
