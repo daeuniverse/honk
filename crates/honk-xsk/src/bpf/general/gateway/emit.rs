@@ -1,6 +1,4 @@
 //! Gateway fragments that need only instruction slots and pending branches.
-use std::net::Ipv4Addr;
-
 use super::*;
 
 #[cfg(all(test, target_endian = "little"))]
@@ -10,34 +8,7 @@ pub(super) const SCRATCH_INPUT: i16 = 8;
 pub(super) const SCRATCH_OUTPUT: i16 = 136;
 pub(super) const XCHG: i32 = 0xe1;
 
-#[derive(Clone, Copy)]
-pub(super) struct Target(pub(super) usize);
-
-pub(super) struct GatewayBuilder {
-    pub(super) program: Program,
-    pub(super) labels: Vec<Option<usize>>,
-    pub(super) jumps: Vec<(usize, Target)>,
-    // At most one cold classification and one DNS replay. Overflow is reported
-    // at finish, after the same count and routing checks as other bad calls.
-    pub(super) calls: [usize; 2],
-    pub(super) call_count: usize,
-    pub(super) auxiliary: Option<super::auxiliary::Ingress>,
-    pub(super) host_broadcasts: Option<std::os::fd::RawFd>,
-}
-
 impl GatewayBuilder {
-    pub(super) fn new() -> Self {
-        Self {
-            program: Program::new(),
-            labels: Vec::new(),
-            jumps: Vec::new(),
-            calls: [0; 2],
-            call_count: 0,
-            auxiliary: None,
-            host_broadcasts: None,
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn mark(&mut self, region: &'static str) {
         let pc = self.program.insns.len();
@@ -50,36 +21,11 @@ impl GatewayBuilder {
         }
     }
 
-    pub(super) fn emit(&mut self, code: u8, dst: u8, src: u8, off: i16, imm: i32) -> usize {
-        let at = self.program.insns.len();
-        self.program.insns.push(Insn::new(code, dst, src, off, imm));
-        at
-    }
-
-    pub(super) fn target(&mut self) -> Target {
-        let target = Target(self.labels.len());
-        self.labels.push(None);
-        target
-    }
-
-    pub(super) fn targets<const N: usize>(&mut self) -> [Target; N] {
-        std::array::from_fn(|_| self.target())
-    }
-
-    pub(super) fn jump(&mut self, code: u8, dst: u8, src: u8, imm: i32, target: Target) {
-        let at = self.emit(code, dst, src, 0, imm);
-        self.jumps.push((at, target));
-    }
-
     pub(super) fn load(&mut self, code: u8, dst: u8, base: u8, offset: i16) {
         self.emit(code, dst, base, offset, 0);
     }
     pub(super) fn store(&mut self, code: u8, base: u8, offset: i16, src: u8) {
         self.emit(code, base, src, offset, 0);
-    }
-
-    pub(super) fn bind(&mut self, target: Target) {
-        self.labels[target.0] = Some(self.program.insns.len());
     }
 
     pub(super) fn goto(&mut self, target: Target) {
@@ -106,13 +52,6 @@ impl GatewayBuilder {
     pub(super) fn address(&mut self, dst: u8, offset: i16) {
         self.mov(dst, 10);
         self.add(dst, i32::from(offset));
-    }
-    pub(super) fn route_call(&mut self) {
-        let pc = self.emit(CALL, 0, 1, 0, 0);
-        if let Some(slot) = self.calls.get_mut(self.call_count) {
-            *slot = pc;
-        }
-        self.call_count += 1;
     }
     pub(super) fn helper(&mut self, id: i32) {
         self.emit(CALL, 0, 0, 0, id);

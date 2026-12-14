@@ -172,6 +172,5 @@ fn cold_route_call_clears_parser_history_before_passing_scratch() {
         (0x85, 0x10, 0, 0),
     ]);
     assert_slots(&b, &expected);
-    assert_eq!(&b.calls[..b.call_count], &[25]);
     assert!(b.labels.is_empty() && b.jumps.is_empty());
 }

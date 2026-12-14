@@ -289,12 +289,11 @@ pub(super) fn emit(b: &mut GatewayBuilder, host: &HostOperands<'_>, finish: Targ
     routing_call(b, &host.maps, hook.scratch, conflict, Some(IDENTITY));
     let stale = b.target();
     hook.after_policy(b, stale);
-    let replay = host.dns.map(|_| b.target());
-    classify_route(b, replay, native, endpoint, conflict);
+    let replay = classify_route(b, host.dns, native, endpoint, conflict);
     b.bind(stale);
     b.emit(ST_DW, 8, 0, 0, 0);
     b.goto(conflict);
-    if let Some((dns, replay)) = host.dns.zip(replay) {
+    if let Some((dns, replay)) = replay {
         let proved = b.target();
         b.bind(replay);
         dns_shadow(b, dns, None, Some(proved), endpoint, conflict, conflict);

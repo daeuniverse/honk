@@ -1,5 +1,5 @@
-use super::assembly::AssemblyError;
-use super::emit::{GatewayBuilder, emit_cold_route_call, release_dns_scratch};
+use super::assembly::{AssemblyError, GatewayBuilder};
+use super::emit::{emit_cold_route_call, release_dns_scratch};
 use crate::bpf::encoding::*;
 use aya_obj::generated::bpf_insn;
 
@@ -12,28 +12,15 @@ fn raw(code: u8, dst: u8, src: u8, off: i16, imm: i32) -> bpf_insn {
     }
 }
 
-fn rejection(
-    mut b: GatewayBuilder,
-    routing: &[bpf_insn],
-    shadow: bool,
-    calls: &[usize],
-) -> AssemblyError {
-    b.calls[..calls.len()].copy_from_slice(calls);
-    b.call_count = calls.len();
+fn rejection(b: GatewayBuilder, routing: &[bpf_insn], shadow: bool) -> AssemblyError {
     b.finish(routing, shadow)
         .err()
         .expect("invalid assembly accepted")
 }
 
-fn invalid(
-    b: GatewayBuilder,
-    routing: &[bpf_insn],
-    shadow: bool,
-    calls: &[usize],
-    message: &'static str,
-) {
+fn invalid(b: GatewayBuilder, routing: &[bpf_insn], shadow: bool, message: &'static str) {
     assert_eq!(
-        rejection(b, routing, shadow, calls),
+        rejection(b, routing, shadow),
         AssemblyError::Invalid(message)
     );
 }
@@ -124,16 +111,9 @@ fn rejects_invalid_assembly_without_budget_fallback() {
             GatewayBuilder::new(),
             &exit,
             shadow,
-            &[],
             "missing gateway wrapper",
         );
-        invalid(
-            unbound_branch(),
-            &exit,
-            shadow,
-            &[],
-            "unresolved gateway branch",
-        );
+        invalid(unbound_branch(), &exit, shadow, "unresolved gateway branch");
         for insn in [
             Insn::new(EXIT, 0, 1, 0, 0),
             Insn::new(CALL, 1, 1, 0, 0),
@@ -142,12 +122,15 @@ fn rejects_invalid_assembly_without_budget_fallback() {
             Insn::new(CALL, 0, 1, 0, 1),
         ] {
             let mut b = GatewayBuilder::new();
-            b.program.insns.push(insn);
-            invalid(b, &exit, shadow, &[0], "invalid gateway routing call");
+            b.route_call();
+            b.program.insns[0] = insn;
+            invalid(b, &exit, shadow, "invalid gateway routing call");
         }
         let mut b = GatewayBuilder::new();
-        b.emit(CALL, 0, 1, 0, 0);
-        invalid(b, &exit, shadow, &[1], "invalid gateway routing call");
+        b.imm(0, 0);
+        b.route_call();
+        b.program.insns.pop();
+        invalid(b, &exit, shadow, "invalid gateway routing call");
         let mut overflow = GatewayBuilder::new();
         for _ in 0..3 {
             overflow.route_call();
@@ -183,7 +166,7 @@ fn rejects_invalid_assembly_without_budget_fallback() {
         ] {
             let mut b = GatewayBuilder::new();
             b.emit(EXIT, 0, 0, 0, 0);
-            invalid(b, &routing, shadow, &[], message);
+            invalid(b, &routing, shadow, message);
         }
     }
 }
@@ -241,7 +224,7 @@ fn cold_call_and_branch_land_after_scratch_release() {
         let done = b.target();
         b.goto(done);
         emit_cold_route_call(&mut b);
-        let call = b.calls[0];
+        let call = b.program.insns.len() - 1;
         release_dns_scratch(&mut b, double);
         b.bind(done);
         b.emit(EXIT, 0, 0, 0, 0);
@@ -284,12 +267,8 @@ fn load_errors_preserve_precedence_and_shadow_reason() {
     use std::io;
     let exit = [raw(EXIT, 0, 0, 0, 0)];
     for shadow in [false, true] {
-        let check = |b: GatewayBuilder,
-                     routing: &[bpf_insn],
-                     calls: &[usize],
-                     message: &str,
-                     budget: bool| {
-            let error = rejection(b, routing, shadow, calls).into_load_error(shadow);
+        let check = |b: GatewayBuilder, routing: &[bpf_insn], message: &str, budget: bool| {
+            let error = rejection(b, routing, shadow).into_load_error(shadow);
             let tagged = shadow && budget;
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert_eq!(
@@ -310,28 +289,30 @@ fn load_errors_preserve_precedence_and_shadow_reason() {
         check(
             oversized,
             &[raw(LD_MAP, 0, 0, 0, 0)],
-            &[],
             "gateway instruction count exceeds limit",
             true,
         );
         let empty = GatewayBuilder::new();
-        check(empty, &[], &[], "missing gateway wrapper", false);
-        for (route, calls, message) in [
-            (
-                &[][..],
-                &[0][..],
-                "invalid gateway routing instruction count",
-            ),
-            (&exit, &[0], "invalid gateway routing call"),
-            (&exit, &[], "unresolved gateway branch"),
-        ] {
-            check(unbound_branch(), route, calls, message, false);
-        }
+        check(empty, &[], "missing gateway wrapper", false);
+        let malformed = || {
+            let mut b = unbound_branch();
+            b.route_call();
+            b.program.insns.pop();
+            b
+        };
+        check(
+            malformed(),
+            &[],
+            "invalid gateway routing instruction count",
+            false,
+        );
+        check(malformed(), &exit, "invalid gateway routing call", false);
+        check(unbound_branch(), &exit, "unresolved gateway branch", false);
         let mut far = GatewayBuilder::new();
         let target = far.target();
         far.goto(target);
         far.program.insns.resize(32_769, Insn::default());
         far.bind(target);
-        check(far, &exit, &[], "gateway branch exceeds i16", true);
+        check(far, &exit, "gateway branch exceeds i16", true);
     }
 }

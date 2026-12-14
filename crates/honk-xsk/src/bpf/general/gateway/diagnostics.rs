@@ -200,7 +200,7 @@ fn render(p: &Program, pc: usize, high: bool) -> String {
 
 #[test]
 fn annotates_targets_regions_and_double_slots() {
-    use super::emit::GatewayBuilder;
+    use super::GatewayBuilder;
     use aya_obj::generated::bpf_insn;
     let mut b = GatewayBuilder::new();
     b.mark("setup");

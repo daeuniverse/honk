@@ -1,5 +1,5 @@
 //! Finalize the instruction stream without deciding whether a failed load may degrade.
-use super::emit::{GatewayBuilder, SCRATCH_INPUT, SCRATCH_OUTPUT};
+use super::emit::{SCRATCH_INPUT, SCRATCH_OUTPUT};
 use crate::bpf::encoding::{CALL, Insn, Program, RoutingSubprog};
 use crate::bpf::routing::{MAX_INSNS, validate_routing};
 use aya_obj::generated::bpf_insn;
@@ -13,7 +13,67 @@ pub(super) enum AssemblyError {
     Budget(&'static str),
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Target(pub(super) usize);
+
+pub(super) struct GatewayBuilder {
+    pub(super) program: Program,
+    pub(super) labels: Vec<Option<usize>>,
+    pub(super) jumps: Vec<(usize, Target)>,
+    // At most one cold classification and one DNS replay. Overflow is reported
+    // at finish, after the same count and routing checks as other bad calls.
+    calls: [usize; 2],
+    call_count: usize,
+    pub(super) auxiliary: Option<super::auxiliary::Ingress>,
+    pub(super) host_broadcasts: Option<std::os::fd::RawFd>,
+}
+
 impl GatewayBuilder {
+    pub(super) fn new() -> Self {
+        Self {
+            program: Program::new(),
+            labels: Vec::new(),
+            jumps: Vec::new(),
+            calls: [0; 2],
+            call_count: 0,
+            auxiliary: None,
+            host_broadcasts: None,
+        }
+    }
+
+    pub(super) fn emit(&mut self, code: u8, dst: u8, src: u8, off: i16, imm: i32) -> usize {
+        let at = self.program.insns.len();
+        self.program.insns.push(Insn::new(code, dst, src, off, imm));
+        at
+    }
+
+    pub(super) fn target(&mut self) -> Target {
+        let target = Target(self.labels.len());
+        self.labels.push(None);
+        target
+    }
+
+    pub(super) fn targets<const N: usize>(&mut self) -> [Target; N] {
+        std::array::from_fn(|_| self.target())
+    }
+
+    pub(super) fn jump(&mut self, code: u8, dst: u8, src: u8, imm: i32, target: Target) {
+        let at = self.emit(code, dst, src, 0, imm);
+        self.jumps.push((at, target));
+    }
+
+    pub(super) fn bind(&mut self, target: Target) {
+        self.labels[target.0] = Some(self.program.insns.len());
+    }
+
+    pub(super) fn route_call(&mut self) {
+        let pc = self.emit(CALL, 0, 1, 0, 0);
+        if let Some(slot) = self.calls.get_mut(self.call_count) {
+            *slot = pc;
+        }
+        self.call_count += 1;
+    }
+
     pub(super) fn finish(
         mut self,
         routing: &[bpf_insn],
@@ -45,15 +105,11 @@ impl GatewayBuilder {
         }
         #[cfg(test)]
         self.mark("route.body");
-        for instruction in routing {
-            self.program.insns.push(Insn::new(
-                instruction.code,
-                instruction.dst_reg(),
-                instruction.src_reg(),
-                instruction.off,
-                instruction.imm,
-            ));
-        }
+        self.program.insns.extend(
+            routing
+                .iter()
+                .map(|i| Insn::new(i.code, i.dst_reg(), i.src_reg(), i.off, i.imm)),
+        );
         for (at, target) in self.jumps {
             let target = self
                 .labels

@@ -5,7 +5,7 @@ mod diagnostics;
 mod emit;
 mod layout;
 mod stack;
-use assembly::{AssemblyError, INPUT_BYTES, OUTPUT_BYTES};
+use assembly::{AssemblyError, GatewayBuilder, INPUT_BYTES, OUTPUT_BYTES, Target};
 use emit::*;
 use layout::{input, key};
 #[cfg(target_os = "linux")]
@@ -771,12 +771,13 @@ fn skip_incomplete_udp(b: &mut GatewayBuilder, miss: Target) {
 
 fn classify_route(
     b: &mut GatewayBuilder,
-    replay: Option<Target>,
+    dns: Option<DnsOperands>,
     d1_pass: Target,
     new_flow: Target,
     classify_bad: Target,
-) {
-    if let Some(replay) = replay {
+) -> Option<(DnsOperands, Target)> {
+    let replay = dns.map(|maps| (maps, b.target()));
+    if let Some((_, replay)) = replay {
         b.jump(JEQ_K, 0, 0, GATEWAY_ROUTE_NEED_DNS, replay);
     }
     b.emit(ST_DW, 8, 0, 0, 0);
@@ -784,6 +785,7 @@ fn classify_route(
     b.jump(JEQ_K, 0, 0, 0, new_flow);
     b.jump(JEQ_K, 0, 0, GATEWAY_ROUTE_NEED_DNS, new_flow);
     b.goto(classify_bad);
+    replay
 }
 
 fn dns_shadow(
@@ -1328,15 +1330,14 @@ fn emit_classification(
         b.goto(classify_stale);
         b.bind(active);
     }
-    let replay = gateway.dns.map(|_| b.target());
-    classify_route(b, replay, t.d1_pass, t.new_flow, classify_bad);
+    let replay = classify_route(b, gateway.dns, t.d1_pass, t.new_flow, classify_bad);
     b.bind(t.d1_pass);
     if let Some(owner) = owner {
         owner.static_pass(b);
     } else {
         b.reason(GatewayReason::PassD1, t.pass);
     }
-    if let Some((dns, target)) = gateway.dns.zip(replay) {
+    if let Some((dns, target)) = replay {
         b.bind(target);
         let qualified = owner.filter(|_| data).map(|owner| owner.qualified);
         dns_shadow(
@@ -1599,9 +1600,16 @@ mod tests {
     fn wan_need_dns_reaches_new_flow() {
         for with_maps in [false, true] {
             let mut b = GatewayBuilder::new();
-            let [endpoint, direct, bad, replay] = b.targets();
-            classify_route(&mut b, with_maps.then_some(replay), direct, endpoint, bad);
-            for (v, t) in [endpoint, direct, bad, replay].into_iter().enumerate() {
+            let [endpoint, direct, bad] = b.targets();
+            let dns = with_maps.then_some(DnsOperands {
+                facts: 12,
+                epochs: 13,
+            });
+            let replay = classify_route(&mut b, dns, direct, endpoint, bad);
+            let outcomes = [endpoint, direct, bad]
+                .into_iter()
+                .chain(replay.map(|(_, target)| target));
+            for (v, t) in outcomes.enumerate() {
                 b.bind(t);
                 b.imm(0, v as i32);
                 b.emit(EXIT, 0, 0, 0, 0);
