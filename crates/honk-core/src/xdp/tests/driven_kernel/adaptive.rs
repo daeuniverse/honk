@@ -924,7 +924,9 @@ async fn serve(
                 Some(Request::State(reply)) => {
                     let polling = control.request_snapshot().await?;
                     let (owner_thread,fair_turns,fair_thread)=control.threads();
-                    let _ = reply.send(State {polling,fair_turns,owner_thread,fair_thread,clock_events:control.clock_events()});
+                    // Taken by the owner with the snapshot; a later read can count an event the snapshot predates.
+                    let clock_events = polling.clock_events;
+                    let _ = reply.send(State {polling,fair_turns,owner_thread,fair_thread,clock_events});
                 }
                 Some(Request::Gap(duration, reply)) => {
                     let until = Instant::now().checked_add(duration).context("fixture gap overflow")?;
@@ -1003,12 +1005,13 @@ async fn serve(
         "real CQ did not drain"
     );
     let (owner_thread, fair_turns, fair_thread) = control.threads();
+    let clock_events = polling.clock_events;
     let state = State {
         polling,
         fair_turns,
         owner_thread,
         fair_thread,
-        clock_events: control.clock_events(),
+        clock_events,
     };
     let source = if namespace.name == "dut" { "a" } else { "b" };
     let mut devices = Vec::new();

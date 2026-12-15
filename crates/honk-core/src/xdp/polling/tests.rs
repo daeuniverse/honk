@@ -420,6 +420,63 @@ fn event_observes_delivery_without_clock_or_ring_reads_and_rearms_on_reload() {
 }
 
 #[test]
+fn removing_a_boot_offset_fault_returns_the_snapshot_to_the_actual_clock_domain() {
+    // The widest window makes the gap threshold 60 s, so a scheduling pause between real-clock
+    // samples cannot split them; the injected 60 s offset still exceeds it.
+    let mut config = configuration(PollMode::Adaptive);
+    if let Some(DatapathConfig::Xdp(xdp)) = config.datapath.as_mut() {
+        xdp.busy_poll.as_mut().unwrap().observation_window_us = 60_000_000;
+    }
+    let mut state = AdaptivePoll::new(PollingPublication::new(&config), None);
+    let snapshot = |state: &AdaptivePoll| state.snapshot(Vec::new(), (0, 0, 0, 0), false);
+    state.boundary(0, 0);
+    state.boundary(0, 0);
+    let actual = snapshot(&state);
+    let actual_clock = actual.clock.unwrap();
+    assert!(actual_clock.continuous, "{actual:?}");
+
+    state
+        .test_control
+        .set_clock_fault(testing::ClockFault::BootOffset(60_000_000_000));
+    state.boundary(0, 0);
+    state.boundary(0, 0);
+    let offset = snapshot(&state);
+    let offset_clock = offset.clock.unwrap();
+    assert!(
+        offset_clock.continuous
+            && offset_clock.baseline_offset_low_ns > actual_clock.baseline_offset_high_ns
+            && offset.clock_events.offsets == actual.clock_events.offsets + 1
+            && offset.clock_events.errors == actual.clock_events.errors,
+        "{offset:?}"
+    );
+
+    state
+        .test_control
+        .set_clock_fault(testing::ClockFault::None);
+    state.boundary(0, 0);
+    let backwards = snapshot(&state);
+    assert!(
+        backwards.clock.is_none()
+            && backwards.clock_error == Some("clock_backwards")
+            && backwards.clock_events.errors == offset.clock_events.errors + 1,
+        "{backwards:?}"
+    );
+    state.boundary(0, 0);
+    state.boundary(0, 0);
+    let restored = snapshot(&state);
+    let restored_clock = restored.clock.unwrap();
+    assert!(
+        restored.clock_error.is_none()
+            && restored_clock.continuous
+            && restored_clock.baseline_offset_high_ns < offset_clock.baseline_offset_low_ns
+            && restored_clock.baseline_offset_low_ns <= actual_clock.baseline_offset_high_ns
+            && restored_clock.baseline_offset_high_ns >= actual_clock.baseline_offset_low_ns
+            && restored.clock_events == backwards.clock_events,
+        "{restored:?}"
+    );
+}
+
+#[test]
 fn capture_worker_participants_share_one_actual_process_grant() {
     use crate::control::poll_budget::PollBudgetBinding;
     let config = configuration(PollMode::Adaptive);
