@@ -1164,10 +1164,15 @@ fn hysteria2_empty_pin_placeholder_keeps_certificate_verification() {
     }
 
     let pin = "ab".repeat(32);
-    for value in [pin.as_str(), "invalid"] {
-        let node = Node::from_share_link(&format!("{base}?pinSHA256=&pin_sha256={value}")).unwrap();
-        assert_eq!(node.tls().unwrap().pin_sha256.as_deref(), Some(value));
-    }
+    let node = Node::from_share_link(&format!("{base}?pinSHA256=&pin_sha256={pin}")).unwrap();
+    assert_eq!(
+        node.tls().unwrap().pin_sha256.as_deref(),
+        Some(pin.as_str())
+    );
+    let error = Node::from_share_link(&format!("{base}?pinSHA256=&pin_sha256=invalid"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("nodes.tls_pin_sha256"), "{error}");
     let node = Node::from_share_link(&format!(
         "{base}?pinSHA256={pin}&pinSHA256=&pin_sha256=invalid"
     ))

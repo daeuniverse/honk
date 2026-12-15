@@ -66,9 +66,9 @@ fn hysteria2_empty_pin_placeholder_passes_tls_preflight() {
         let node = Node::from_share_link(&format!("{base}?{query}")).unwrap();
         validate_connector_config(&node).unwrap();
     }
+    // Node validation rejects a malformed pin before preflight sees it.
     for query in ["pinSHA256=invalid", "pinSHA256=%20"] {
-        let node = Node::from_share_link(&format!("{base}?{query}")).unwrap();
-        assert!(validate_connector_config(&node).is_err());
+        assert!(Node::from_share_link(&format!("{base}?{query}")).is_err());
     }
 }
 
