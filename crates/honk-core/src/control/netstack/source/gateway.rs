@@ -87,7 +87,7 @@ impl PacketScope {
     }
 
     /// The query table keeps its grown capacity, and its charge, for the scope's lifetime.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", feature = "packet-ebpf"))]
     pub(in crate::control) fn gateway_dns_table_bytes(&self) -> usize {
         let inner = self.0.inner.lock();
         let memory = inner.source_work.gateway.memory.as_ref();
