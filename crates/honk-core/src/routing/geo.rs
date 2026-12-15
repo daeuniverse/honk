@@ -325,15 +325,16 @@ fn capture_source(required: bool, name: &str) -> GeoSource {
     }
     let Some(path) = find_dat(name) else {
         tracing::warn!(
+            reason = "asset_missing",
             asset = name,
-            "required geo asset not found; dependent geo matchers are unavailable"
+            message = "Geo asset warning"
         );
         return GeoSource::Missing;
     };
     match capture_file(&path) {
         Ok(source) => source,
         Err(error) => {
-            tracing::warn!("failed to read {}: {}", path.display(), error);
+            tracing::warn!(reason = "read_failed", path = %path.display(), cause = %error, message = "Geo asset warning");
             GeoSource::Missing
         }
     }
@@ -371,7 +372,7 @@ fn probe_source_digest(required: bool, find: fn() -> Option<std::path::PathBuf>)
     match digest_file(&path) {
         Ok(digest) => GeoSource::digest(digest),
         Err(error) => {
-            tracing::warn!("failed to read {}: {}", path.display(), error);
+            tracing::warn!(reason = "read_failed", path = %path.display(), cause = %error, message = "Geo asset warning");
             GeoSource::Missing
         }
     }
@@ -418,36 +419,38 @@ fn update_source_fingerprint(hash: &mut Sha256, domain: &[u8], source: &GeoSourc
 fn report_geo(diagnostic: GeoDiagnostic<'_>) {
     match diagnostic {
         GeoDiagnostic::BadGeosite(error) => {
-            tracing::warn!("failed to parse retained geosite.dat: {}", error)
+            tracing::warn!(reason = "invalid_geosite", cause = %error, message = "Geo asset warning")
         }
         GeoDiagnostic::BadGeoip(error) => {
-            tracing::warn!("failed to parse retained geoip.dat: {}", error)
+            tracing::warn!(reason = "invalid_geoip", cause = %error, message = "Geo asset warning")
         }
         GeoDiagnostic::SkippedGeosite(code, error) => {
-            tracing::warn!("skipping invalid geosite entry in '{}': {}", code, error)
+            tracing::warn!(reason = "invalid_entry", code, cause = %error, message = "Geo asset warning")
         }
         GeoDiagnostic::DuplicateGeosite(code, dropped) => tracing::warn!(
+            reason = "duplicate_geosite",
             code,
             dropped,
-            "duplicate geosite code in asset; only the last block is used"
+            message = "Geo asset warning"
         ),
         GeoDiagnostic::DuplicateGeoip(code, dropped) => tracing::warn!(
+            reason = "duplicate_geoip",
             code,
             dropped,
-            "duplicate geoip code in asset; only the last block is used"
+            message = "Geo asset warning"
         ),
         GeoDiagnostic::EmptyGeosite(code) => tracing::warn!(
+            reason = "empty_geosite",
             code,
-            "geosite code expanded to zero matchers; rule will never match"
+            message = "Geo asset warning"
         ),
         GeoDiagnostic::MissingGeosite(code) => tracing::debug!(
             code,
             "geosite.dat unavailable; geosite conditions match nothing"
         ),
-        GeoDiagnostic::EmptyGeoip(code) => tracing::warn!(
-            code,
-            "geoip code expanded to zero networks; rule will never match"
-        ),
+        GeoDiagnostic::EmptyGeoip(code) => {
+            tracing::warn!(reason = "empty_geoip", code, message = "Geo asset warning")
+        }
         GeoDiagnostic::MissingGeoip(code) => tracing::debug!(
             "geoip.dat unavailable; geoip condition '{}' matches nothing",
             code
@@ -729,11 +732,16 @@ mod scan_tests {
             assert!(assets.geoip_nets(&["zz".into()]).is_empty());
         });
         let output = std::fs::read_to_string(output.path()).unwrap();
-        assert!(output.contains("geoip code expanded to zero networks"));
-        assert!(
-            !output.contains("code=cn"),
-            "a matching code must stay quiet"
+        let warnings: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "matching code cn must stay quiet: {output}"
         );
+        assert!(warnings[0].contains("empty_geoip") && warnings[0].contains("zz"));
     }
 
     #[test]
@@ -762,7 +770,8 @@ mod scan_tests {
         });
         let output = std::fs::read_to_string(output.path()).unwrap();
         assert!(output.contains("WARN"));
-        assert!(output.contains(name));
+        assert!(output.contains("asset_missing"));
+        assert!(output.contains(name), "{output}");
     }
 
     fn push_varint(mut v: u64, out: &mut Vec<u8>) {
@@ -951,11 +960,20 @@ mod scan_tests {
         });
 
         let output = std::fs::read_to_string(output.path()).unwrap();
-        assert!(output.contains("duplicate geosite code in asset"));
-        assert!(output.contains("duplicate geoip code in asset"));
+        for reason in ["duplicate_geosite", "duplicate_geoip"] {
+            let mut matches = output.lines().filter(|line| line.contains(reason));
+            let warning = matches.next().expect(reason);
+            assert!(
+                warning.contains("code=")
+                    && warning.contains("\"dup\"")
+                    && warning.contains("dropped=1"),
+                "{warning}"
+            );
+            assert!(matches.next().is_none());
+        }
         assert!(
             !output.contains("once"),
-            "a code that appears once must stay quiet: {output}"
+            "a unique code must stay quiet: {output}"
         );
 
         let domains = assets.geosite_entries("dup");

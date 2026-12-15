@@ -118,6 +118,53 @@ async fn receive_headers(socket: &mut tokio::net::TcpStream) {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn raw_probe_projects_only_a_completed_physical_failure() {
+    let leaf = node(([255; 4], 443).into());
+    let mut config = Config::default();
+    config.nodes.push(leaf.clone());
+    let state = state(config).await;
+    for (stop, remaining, reason) in [
+        (false, 2, "probe_failed"),
+        (false, 0, "deadline"),
+        (true, 2, "cancelled"),
+    ] {
+        let input = request(
+            json!({"type":"node", "node_id":leaf.id}),
+            "tcp_connect",
+            json!(["tcp"]),
+            "ipv4",
+        );
+        let mut plan = prepare(
+            capture(&state, serde_json::from_value(input).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let (_tx, rx) = watch::channel(stop);
+        execute(
+            &state,
+            &mut plan,
+            Instant::now() + Duration::from_secs(remaining),
+            rx,
+        )
+        .await
+        .unwrap();
+        let row = serde_json::to_value(&plan.result.results[0]).unwrap();
+        assert_eq!(row["error"], reason);
+        assert_eq!(
+            row.get("socket_error"),
+            Some(&if reason == "probe_failed" {
+                json!({"dialed_ip":"255.255.255.255", "os_error":"network_unreachable"})
+            } else {
+                Value::Null
+            })
+        );
+    }
+}
+
 #[tokio::test]
 async fn raw_probe_keeps_family_and_typed_health_out_of_http_ranking() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -157,6 +204,10 @@ async fn raw_probe_keeps_family_and_typed_health_out_of_http_ranking() {
     assert_eq!(result["status"], "succeeded");
     assert_eq!(result["result"]["results"][0]["state"], "healthy");
     assert_eq!(result["result"]["results"][0]["warmth"], "cold");
+    assert_eq!(
+        result["result"]["results"][0].get("socket_error"),
+        Some(&Value::Null)
+    );
     assert_eq!(result["result"]["results"][1]["state"], "unknown");
     assert_eq!(result["result"]["results"][1]["health_updated"], false);
     let samples = state.alive_set.health_observations(id);
@@ -497,6 +548,7 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                     "ip_version":"ipv4", "warmth":"cold", "sample_source":"probe",
                     "state":"healthy", "latency_ms":row.latency_ms, "observed_at":row.observed_at,
                     "moving_avg_ms":null, "avg10_ms":null, "error":null,
+                    "stability":{"window":10,"attempts":1,"successes":1,"jitter_ms":null},
                     "sorting_latency_ms":null, "ranking":null
                 }));
             }

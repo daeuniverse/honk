@@ -1569,8 +1569,8 @@ async fn test_cp_with_backend(backend: MockEbpfBackend, nfqueue: bool) -> Contro
 
 pub(in crate::control) fn source_update(content: &str) -> crate::configuration::SourceUpdate {
     let path = std::path::PathBuf::from("/private/config.dae");
-    crate::configuration::SourceUpdate {
-        sources: vec![honk_config::parser::SourceSnapshot {
+    crate::configuration::SourceUpdate::new(
+        vec![honk_config::parser::SourceSnapshot {
             source: honk_config::diagnostic::DiagnosticSources::new(Some(path.clone())).root(),
             path,
             content: Arc::from(content),
@@ -1578,9 +1578,9 @@ pub(in crate::control) fn source_update(content: &str) -> crate::configuration::
             contains_api_secret: false,
             loaded_at: std::time::SystemTime::now(),
         }],
-        dependencies: Vec::new(),
-        geo_sources: None,
-    }
+        Vec::new(),
+        None,
+    )
 }
 
 #[tokio::test]

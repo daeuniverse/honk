@@ -202,6 +202,70 @@ async fn tracing_retains_during_grace_and_resume_ready_cannot_skip_replay() {
     assert_eq!(data(&next(&mut fresh).await)["fields"]["nodes"], 45);
 }
 
+#[tokio::test]
+async fn dial_cooldown_is_shared_across_threads_and_protocols() {
+    if run_isolated("native_api::logs::tests::dial_cooldown_is_shared_across_threads_and_protocols")
+    {
+        return;
+    }
+    let store = store();
+    // Interest is process-global; every worker must see the same capture layer.
+    let dispatch = capture(&store);
+    tracing::dispatcher::set_global_default(dispatch.clone()).unwrap();
+    let mut stream = response(&store, "", None).into_body().into_data_stream();
+    next(&mut stream).await;
+    let gate = AtomicU64::new(0);
+    let error: anyhow::Error = io::Error::from(io::ErrorKind::ConnectionRefused).into();
+    for (now, allowed) in [
+        (0, true),
+        (499_999_999, false),
+        (500_000_000, true),
+        (999_999_999, false),
+        (1_000_000_000, true),
+        (u64::MAX - 2, true),
+        (u64::MAX - 1, false),
+    ] {
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let (barrier, dispatch, gate, error) = (&barrier, &dispatch, &gate, &error);
+            for protocol in ["tcp", "udp"].into_iter().cycle().take(8) {
+                scope.spawn(move || {
+                    tracing::dispatcher::with_default(dispatch, || {
+                        barrier.wait();
+                        dial_audit_at(now, gate, protocol, error);
+                    })
+                });
+            }
+        });
+        if allowed {
+            let row = data(&next(&mut stream).await);
+            assert_eq!(row["message"], "Outbound dial failed");
+            assert_eq!(row["fields"]["reason"], "refused");
+            assert!(matches!(
+                row["fields"]["protocol"].as_str(),
+                Some("tcp" | "udp")
+            ));
+        }
+        assert!(
+            stream.next().now_or_never().is_none(),
+            "excess dial audit at {now} ns"
+        );
+    }
+    tracing::dispatcher::with_default(&dispatch, || {
+        let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+        for _ in 0..1024 {
+            dial_audit_at(u64::MAX - 1, &gate, "tcp", &error);
+        }
+        let delta = region.change();
+        assert_eq!((delta.allocations, delta.reallocations), (0, 0));
+        store.set_recording(false);
+        let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+        dial_audit_at(2_000_000_000, &AtomicU64::new(0), "udp", &error);
+        let delta = region.change();
+        assert_eq!((delta.allocations, delta.reallocations), (0, 0));
+    });
+}
+
 struct Unformattable;
 
 impl fmt::Debug for Unformattable {
@@ -299,6 +363,103 @@ async fn actual_tracing_http_stream_withholds_untrusted_nested_messages_and_path
     assert!(!received.contains("secret-credential"));
     assert!(!received.contains("/home/private"));
     assert!(!received.contains("private_path"));
+    let last = cursor(received.trim_end().rsplit("\n\n").next().unwrap()).to_owned();
+    drop(response);
+    tracing::dispatcher::with_default(&dispatch, || {
+        let error = io::Error::from_raw_os_error(libc::ENETUNREACH);
+        let error = honk_outbound::socket_error::PhysicalSocketError::annotate(
+            "192.0.2.42".parse().unwrap(),
+            error,
+        );
+        audit_dial_failure(
+            "udp",
+            &anyhow::Error::from(error).context("https://secret-credential.test/"),
+        );
+        tracing::warn!(target: SUBSCRIPTION_TARGET, stage="redirect_downgrade", code="fetch_failed", os_error="host_unreachable", subscription=%"private-feed-sentinel", cause=%"https://secret-credential.test/feed", message="Subscription refresh failed; keeping active nodes");
+        tracing::warn!(target: GEO_TARGET, reason="duplicate_geosite", code="fetch_failed", dropped=7u64, message="Geo asset warning");
+        tracing::warn!(target: GEO_UPDATE_TARGET, diagnostic_code="checksum_failed", details=%json!({"path":"/private/geo-sentinel","token":"secret-credential"}), hint="private-mirror-hint", message="Geodata update failed");
+        tracing::error!(target: "honk_core::tun::linux", cause=?Unformattable, message="TUN owner failed closed");
+        tracing::warn!(target: DIAL_TARGET, reason="https://secret-credential.test/", protocol=%Unformattable, message="Outbound dial failed");
+        tracing::warn!(target: "foreign", protocol="tcp", reason="refused", message="Outbound dial failed");
+        tracing::warn!(target: GEO_TARGET, reason="asset_missing", asset="/private/geo-sentinel", message="Geo asset warning");
+        tracing::warn!(target: GEO_TARGET, reason="read_failed", path=%"/private/geo-sentinel", cause=%Unformattable, message="Geo asset warning");
+    });
+    let mut response = client
+        .get(format!("http://{address}/api/v1/logs"))
+        .header("last-event-id", &last)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut replay = String::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while replay.matches("event: log\n").count() < 9 || !replay.ends_with("\n\n") {
+            replay
+                .push_str(std::str::from_utf8(&response.chunk().await.unwrap().unwrap()).unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    let mut frames = replay.trim_end().split("\n\n");
+    assert_eq!(cursor(frames.next().unwrap()), last);
+    let rows: Vec<_> = frames
+        .map(|frame| {
+            assert!(
+                frame
+                    .lines()
+                    .find_map(|l| l.strip_prefix("data: "))
+                    .unwrap()
+                    .len()
+                    < 512
+            );
+            data(frame)
+        })
+        .collect();
+    assert_eq!(
+        rows[0]["fields"],
+        json!({"protocol":"udp","reason":"os_error","os_error":"network_unreachable"})
+    );
+    assert_eq!(
+        rows[1]["fields"],
+        json!({"code":"fetch_failed","stage":"redirect_downgrade","os_error":"host_unreachable","native_withheld_fields":true})
+    );
+    assert_eq!(
+        rows[2]["fields"],
+        json!({"reason":"duplicate_geosite","native_withheld_fields":true})
+    );
+    assert_eq!(
+        rows[3]["fields"],
+        json!({"diagnostic_code":"checksum_failed","native_withheld_fields":true})
+    );
+    assert_eq!(rows[4]["message"], "TUN owner failed closed");
+    assert_eq!(rows[5]["fields"], json!({"native_withheld_fields":true}));
+    assert_eq!(rows[6]["message"], WITHHELD);
+    assert_eq!(
+        rows[1]["message"],
+        "Subscription refresh failed; keeping active nodes"
+    );
+    assert_eq!(rows[2]["message"], "Geo asset warning");
+    assert_eq!(rows[3]["message"], "Geodata update failed");
+    assert_eq!(
+        rows[7]["fields"],
+        json!({"reason":"asset_missing","native_withheld_fields":true})
+    );
+    assert_eq!(
+        rows[8]["fields"],
+        json!({"reason":"read_failed","native_withheld_fields":true})
+    );
+    for secret in [
+        "192.0.2.42",
+        "secret-credential",
+        "private-feed-sentinel",
+        "/private/geo-sentinel",
+        "private-mirror-hint",
+    ] {
+        assert!(
+            !replay.contains(secret),
+            "operational detail reached the SSE stream"
+        );
+    }
     store.shutdown();
     drop(response);
     stop.send(()).unwrap();
@@ -476,7 +637,8 @@ fn log_capability_advertises_the_replay_age_limit() {
 
 #[test]
 fn native_server_failures_are_admitted_at_their_emitting_module() {
-    let project = |message| Projection {
+    let project = |target, message| Projection {
+        target,
         message: audited_message(message),
         ..Projection::default()
     };
@@ -487,10 +649,13 @@ fn native_server_failures_are_admitted_at_their_emitting_module() {
         "native HTTP listener failed",
     ] {
         assert_eq!(
-            project(message).finish("honk_core::native_api::server").0,
+            project("honk_core::native_api::server", message).finish().0,
             message
         );
-        assert_eq!(project(message).finish("honk_core::native_api").0, WITHHELD);
+        assert_eq!(
+            project("honk_core::native_api", message).finish().0,
+            WITHHELD
+        );
     }
 }
 
@@ -582,13 +747,14 @@ async fn quiet_targets_are_not_captured() {
 #[test]
 fn listener_ready_is_admitted_only_at_its_pinned_target() {
     // startup.rs pins `target: "honk_core"`; its module path is not audited.
-    let project = || Projection {
+    let project = |target| Projection {
+        target,
         message: audited_message("native API listener ready"),
         ..Projection::default()
     };
-    assert_eq!(project().finish("honk_core").0, "native API listener ready");
+    assert_eq!(project("honk_core").finish().0, "native API listener ready");
     assert_eq!(
-        project().finish("honk_core::native_api::startup").0,
+        project("honk_core::native_api::startup").finish().0,
         WITHHELD
     );
 }

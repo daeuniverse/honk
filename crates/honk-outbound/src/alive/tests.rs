@@ -8,6 +8,40 @@ fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
 
+#[tokio::test(start_paused = true)]
+async fn parked_health_has_no_ticks_but_serves_external_probes() {
+    let set = Arc::new(AliveDialerSet::new());
+    set.set_auto_probe_enabled(false).await;
+    let task = set.spawn_health_check_loop(Duration::from_secs(2), Duration::from_secs(1));
+    for _ in 0..3 {
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(10)).await;
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(
+        set.automatic_ticks.load(Ordering::Relaxed),
+        0,
+        "parked health timer fired"
+    );
+    assert!(
+        set.run_external_probe(|cancel| async move { !cancel.is_cancelled() })
+            .await
+            .unwrap()
+    );
+    set.set_auto_probe_enabled(true).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert!(set.automatic_ticks.load(Ordering::Relaxed) > 0);
+    set.set_auto_probe_enabled(false).await;
+    let parked = set.automatic_ticks.load(Ordering::Relaxed);
+    tokio::time::advance(Duration::from_secs(90)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(set.automatic_ticks.load(Ordering::Relaxed), parked);
+    set.shutdown_health_checks().await.unwrap();
+    task.await.unwrap();
+}
+
 #[test]
 fn test_parse_check_literals() {
     let lits = AliveDialerSet::parse_check_literals(
@@ -2553,6 +2587,120 @@ async fn native_udp_observations_precede_legacy_family_fanout() {
         Some(Duration::from_millis(30))
     );
     assert_eq!(set.health_observations(node), observations);
+}
+
+#[tokio::test]
+async fn multi_address_http_cycle_publishes_only_winner_or_last_failure() {
+    struct TwoAddresses {
+        set: std::sync::Weak<AliveDialerSet>,
+        last: HttpProbeResult,
+    }
+    impl HttpProber for TwoAddresses {
+        fn probe_http(
+            &self,
+            node: Uuid,
+            addr: SocketAddr,
+            _: &str,
+            _: Duration,
+            _: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = HttpProbeOutcome> + Send + 'static>> {
+            let first = addr.ip() == std::net::Ipv4Addr::LOCALHOST;
+            let result = if first {
+                HttpProbeResult::ExchangeFailure("first".into())
+            } else {
+                let set = self.set.upgrade().unwrap();
+                assert!(
+                    set.health_observations(node).is_empty(),
+                    "partial node round"
+                );
+                assert!(
+                    set.group_health_observations(id(3)).is_empty(),
+                    "partial group round"
+                );
+                self.last.clone()
+            };
+            Box::pin(async move {
+                let latency = match &result {
+                    HttpProbeResult::WarmSuccess(ms) => Some(*ms),
+                    HttpProbeResult::Cancelled => return result.into(),
+                    _ => None,
+                };
+                let at = std::time::SystemTime::UNIX_EPOCH
+                    + Duration::from_secs(if first { 1 } else { 2 });
+                HttpProbeOutcome {
+                    result,
+                    observation: Some(HealthObservation::probe(
+                        ProbeDomain::Tcp,
+                        HealthMeasurement::HttpHeaders,
+                        IpVersion::V4,
+                        latency,
+                        at,
+                    )),
+                }
+            })
+        }
+    }
+    for custom in [false, true] {
+        for last in [
+            HttpProbeResult::WarmSuccess(Duration::from_millis(7)),
+            HttpProbeResult::ExchangeFailure("last".into()),
+            HttpProbeResult::Cancelled,
+        ] {
+            let set = Arc::new(AliveDialerSet::new());
+            let node = id(1);
+            set.register_node(node, "node".into(), None);
+            set.enable_health_history();
+            let url = "http://127.0.0.1/,127.0.0.1,127.0.0.2";
+            set.set_http_probe(
+                Arc::new(TwoAddresses {
+                    set: Arc::downgrade(&set),
+                    last: last.clone(),
+                }),
+                url.into(),
+                "HEAD".into(),
+            )
+            .await;
+            let timeout = Duration::from_secs(1);
+            let (ok, samples) = if custom {
+                let context = GroupProbeContext {
+                    group_id: id(3),
+                    member_id: node,
+                };
+                let ok = set
+                    .probe_node_with_url(
+                        "node",
+                        node,
+                        url,
+                        timeout,
+                        Some((context, set.health_epoch().unwrap())),
+                    )
+                    .await;
+                (
+                    ok,
+                    set.group_health_observations(id(3))
+                        .into_iter()
+                        .map(|row| row.observation)
+                        .collect(),
+                )
+            } else {
+                (
+                    set.probe_node(node, timeout).await,
+                    set.health_observations(node),
+                )
+            };
+            assert_eq!(ok, matches!(last, HttpProbeResult::WarmSuccess(_)));
+            if last == HttpProbeResult::Cancelled {
+                assert!(samples.is_empty());
+            } else {
+                assert_eq!(samples.len(), 1);
+                assert_eq!(
+                    samples[0].observed_at,
+                    std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(2)
+                );
+                assert_eq!(samples[0].latency, ok.then_some(Duration::from_millis(7)));
+            }
+        }
+    }
 }
 
 #[tokio::test]

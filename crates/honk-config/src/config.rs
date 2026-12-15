@@ -1201,7 +1201,7 @@ impl Config {
 
     /// A download detour: empty or `routing` for the routing rules, `direct`,
     /// or a group name.
-    fn valid_download_detour(&self, detour: &str) -> bool {
+    pub fn valid_download_detour(&self, detour: &str) -> bool {
         matches!(detour, "" | Self::BUILTIN_DIRECT_NODE | "routing")
             || self.groups.iter().any(|group| group.name == detour)
     }

@@ -559,7 +559,7 @@ fn source_index_retains_folded_physical_ranges() {
         &mut Vec::new(),
     )
     .unwrap();
-    let (_, idx) = parser::source_edit::source_indices(&loaded.sources).unwrap();
+    let idx = parser::source_edit::SourceIndex::build(&loaded.sources).unwrap();
     let r = &idx.dns_routing.rules[0];
     assert_eq!(
         r.segments
@@ -569,16 +569,22 @@ fn source_index_retains_folded_physical_ranges() {
         ["qname(x) -> foo", "|> ttl(90)"]
     );
     assert_eq!(
-        &input[r.span.clone()],
+        &input[r.byte_span.clone()],
         "qname(x) -> foo\n# comment\n |> ttl(90)"
     );
-    assert_eq!(loaded.sources[r.source_index].path, child);
-    assert_eq!(idx.dns_routing.fallback.unwrap().line, 9);
-    assert_eq!(idx.dns_node_host.fallback.unwrap().source_index, 0);
+    assert_eq!(loaded.sources[r.location.source_index].path, child);
+    assert_eq!(
+        idx.dns_routing.fallback.unwrap().location.span.start_line,
+        9
+    );
+    assert_eq!(
+        idx.dns_node_host.fallback.unwrap().location.source_index,
+        0
+    );
     let response = &idx.dns_resolver_responses["foo"];
     assert_eq!(response.rules.len(), 1);
     assert_eq!(
-        &input[response.rules[0].span.clone()],
+        &input[response.rules[0].byte_span.clone()],
         "upstream(DEFAULT) -> default -> response { has_resp -> reject }"
     );
     assert_eq!(

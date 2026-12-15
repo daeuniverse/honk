@@ -480,12 +480,12 @@ pub(crate) enum Failed {
     Route(anyhow::Error),
     /// The stage that failed, and the outbound it went through; `None` before
     /// a node was chosen and for direct downloads.
-    Stage(&'static str, Option<Via>),
+    Stage(marked_http::Error, Option<Via>),
 }
 
 impl From<&'static str> for Failed {
     fn from(stage: &'static str) -> Self {
-        Self::Stage(stage, None)
+        Self::Stage(stage.into(), None)
     }
 }
 
@@ -506,7 +506,15 @@ impl Outbounds<'_> {
         original: &mut Option<ScoreRoute>,
     ) -> Result<(Reply, Option<String>, Option<Via>), Failed> {
         let (detour, strict_resolver) = match detour {
-            Detour::Direct => return Ok((fetch_direct(request).await?, None, None)),
+            Detour::Direct => {
+                return Ok((
+                    fetch_direct(request)
+                        .await
+                        .map_err(|e| Failed::Stage(e, None))?,
+                    None,
+                    None,
+                ));
+            }
             Detour::Routing => (None, None),
             Detour::Group(group) => (Some(group), request.bootstrap),
         };
@@ -568,7 +576,7 @@ impl Outbounds<'_> {
         purpose: &str,
         request: &Request<'_>,
         business: Option<CoreFlowMeter>,
-    ) -> Result<Reply, &'static str> {
+    ) -> Result<Reply, marked_http::Error> {
         let mut stamp = None;
         let reply = async {
             let host = request.url.host_str().ok_or("invalid_source")?;
@@ -628,7 +636,7 @@ impl Outbounds<'_> {
                 .map(|_| ())
                 .map_err(|error| error as &dyn std::error::Error),
         );
-        reply.map_err(|error| error.stage)
+        reply
     }
 }
 
@@ -660,10 +668,10 @@ pub(crate) fn admit(
 }
 
 /// Score settlement for downloads carrying only the public failure stage.
-pub(crate) fn settlement(reply: &Result<Reply, &'static str>) -> ScoreOutcome {
+pub(crate) fn settlement(reply: &Result<Reply, marked_http::Error>) -> ScoreOutcome {
     match reply {
         Ok(_) => ScoreOutcome::Success,
-        Err(stage) => failed_settlement(stage),
+        Err(error) => failed_settlement(error.stage),
     }
 }
 
@@ -676,7 +684,7 @@ fn failed_settlement(stage: &str) -> ScoreOutcome {
 
 /// Makes `request` straight to its host over the bypass mark, on the first
 /// resolved address that accepts the connection.
-pub(crate) async fn fetch_direct(request: &Request<'_>) -> Result<Reply, &'static str> {
+pub(crate) async fn fetch_direct(request: &Request<'_>) -> Result<Reply, marked_http::Error> {
     let by = request.deadline.headers;
     let host = request
         .url
@@ -708,9 +716,7 @@ pub(crate) async fn fetch_direct(request: &Request<'_>) -> Result<Reply, &'stati
         .map(|ip| SocketAddr::new(ip, port))
         .collect();
     let stream = connect_direct(&addresses, by).await?;
-    get(Box::new(stream), request)
-        .await
-        .map_err(|error| error.stage)
+    get(Box::new(stream), request).await
 }
 
 /// A connection to the first of `addresses` that accepts, racing them like a
@@ -718,7 +724,7 @@ pub(crate) async fn fetch_direct(request: &Request<'_>) -> Result<Reply, &'stati
 async fn connect_direct(
     addresses: &[SocketAddr],
     by: Instant,
-) -> Result<tokio::net::TcpStream, &'static str> {
+) -> Result<tokio::net::TcpStream, marked_http::Error> {
     timeout_at(
         by,
         honk_outbound::util::connect_marked_resolved(
@@ -729,9 +735,12 @@ async fn connect_direct(
     )
     .await
     .map_err(|_| "download_timeout")?
-    .map_err(|error| match error.kind() {
-        std::io::ErrorKind::TimedOut => "download_timeout",
-        _ => "connection_failed",
+    .map_err(|error| {
+        let stage = match error.kind() {
+            std::io::ErrorKind::TimedOut => "download_timeout",
+            _ => "connection_failed",
+        };
+        marked_http::Error::caused(stage, error)
     })
 }
 

@@ -207,10 +207,7 @@ fn repeated_empty_selectors_share_across_routers_and_each_use_warns() {
     assert_eq!(
         logged
             .lines()
-            .filter(
-                |s| s.contains("geosite code expanded to zero matchers; rule will never match")
-                    && s.contains("b@absent")
-            )
+            .filter(|s| s.contains("empty_geosite") && s.contains("b@absent"))
             .count(),
         4,
         "{logged}"

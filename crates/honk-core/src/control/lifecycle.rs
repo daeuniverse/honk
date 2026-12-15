@@ -1,6 +1,4 @@
-use super::runtime::{
-    CriticalTaskExit, OutboundHealthPublisher, accept_tcp_with_admission, run_tcp_admission_scaler,
-};
+use super::runtime::{CriticalTaskExit, OutboundHealthPublisher, accept_tcp_with_admission};
 use super::udp_ingress::{UdpLoopState, udp_listener_loop};
 use super::*;
 use std::collections::HashSet;
@@ -124,6 +122,9 @@ impl HealthUpdates {
 impl ControlPlane {
     pub(in crate::control) async fn configure_health_loop(&mut self) {
         let alive_set = self.alive_set.clone();
+        alive_set
+            .set_auto_probe_enabled(self.autonomous_plane)
+            .await;
         let interval_secs = {
             let c = self.published.load().config.clone();
             c.global.check_interval_secs
@@ -205,9 +206,13 @@ impl ControlPlane {
                 })
             };
             let dns_probe = UdpDnsProbeTarget::new(dns_raw, Some(resolver));
-            match tokio::time::timeout(check_timeout, dns_probe.resolve()).await {
-                Ok(Ok((target, _))) => info!("UDP health check enabled (dns={})", target),
-                _ => info!("UDP DNS health target initialization deferred to later health checks"),
+            if self.autonomous_plane {
+                match tokio::time::timeout(check_timeout, dns_probe.resolve()).await {
+                    Ok(Ok((target, _))) => info!("UDP health check enabled (dns={})", target),
+                    _ => info!(
+                        "UDP DNS health target initialization deferred to later health checks"
+                    ),
+                }
             }
             alive_set.set_udp_probe(Arc::new(ProxyUdpProber::new(
                 self.published().downgrade(),
@@ -243,7 +248,8 @@ impl ControlPlane {
             self.tcp_sniff_neg_cache.clone(),
         ));
         tasks.push(self.connection_pool.spawn_janitor());
-        tasks.push(tokio::spawn(run_tcp_admission_scaler(
+        #[cfg(target_os = "linux")]
+        tasks.push(tokio::spawn(super::runtime::run_tcp_admission_scaler(
             self.concurrency_limit.clone(),
             self.resource_budget,
             self.stats.clone(),
@@ -263,6 +269,8 @@ impl ControlPlane {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
+                #[cfg(test)]
+                crate::test_support::autonomous_turn();
                 groups.load().group_manager.observe_transport_quality();
             }
         }));

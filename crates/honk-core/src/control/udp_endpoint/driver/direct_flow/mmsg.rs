@@ -40,7 +40,12 @@ impl DirectUdpFlow {
             count += 1;
         }
         debug_assert!(count > 0);
-        let sent = self.socket.send_batch(&slices[..count], &mut self.gso)?;
+        let result = self.socket.send_batch(&slices[..count], &mut self.gso);
+        #[cfg(feature = "native-api")]
+        if let Err(e) = &result {
+            self.report_physical_send(e);
+        }
+        let sent = result?;
         Ok(Submission::Complete(sent, count))
     }
 

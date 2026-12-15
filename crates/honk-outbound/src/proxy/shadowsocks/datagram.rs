@@ -46,6 +46,9 @@ impl SsUdpTransport {
                         let (start, end) = spans[i];
                         [&buf[start..end]]
                     })
+                    .map_err(|e| {
+                        crate::socket_error::PhysicalSocketError::annotate(self.server_addr.ip(), e)
+                    })
                 })
             })
             .map_err(crate::proxy::send_size_refusal)

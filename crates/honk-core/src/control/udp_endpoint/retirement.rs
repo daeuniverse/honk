@@ -569,7 +569,7 @@ impl UdpEndpointPool {
     /// I/O failure. Keep this janitor as a conservative backstop for entries
     /// whose reply task has already released its reference.
     pub fn janitor_cycle(&self) -> usize {
-        self.reap_tasks();
+        self.reap_registered_tasks();
         let stale: Vec<(EndpointKey, u32, u64)> = self
             .endpoints
             .iter()
@@ -603,6 +603,14 @@ impl UdpEndpointPool {
         let pool = Arc::clone(self);
         tokio::spawn(async move {
             loop {
+                crate::pool::wait_for_pool_work(&pool.foreign_replies.janitor_work, || {
+                    !pool.endpoints.is_empty()
+                        || !pool.foreign_replies.is_empty()
+                        || [&pool.slow_tasks, &pool.drivers, &pool.source_tasks]
+                            .iter()
+                            .any(|tasks| !tasks.lock().is_empty())
+                })
+                .await;
                 tokio::time::sleep(JANITOR_INTERVAL).await;
                 pool.janitor_cycle();
             }

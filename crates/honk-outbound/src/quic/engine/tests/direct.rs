@@ -754,6 +754,48 @@ impl UdpFilter for Filter {
     }
 }
 #[tokio::test]
+async fn direct_send_failure_identifies_the_filtered_wire_peer() {
+    struct Redirect(SocketAddr);
+    impl UdpFilter for Redirect {
+        fn encode(
+            &mut self,
+            _: SocketAddr,
+            bytes: &[u8],
+            wire: &mut Vec<u8>,
+        ) -> io::Result<SocketAddr> {
+            wire.extend_from_slice(bytes);
+            Ok(self.0)
+        }
+        fn decode(&mut self, _: SocketAddr, _: &mut [u8]) -> Option<(SocketAddr, usize)> {
+            None
+        }
+    }
+    let wire = SocketAddr::from(([127, 0, 0, 2], 443));
+    let remote = SocketAddr::from(([127, 0, 0, 3], 8443));
+    let socket = direct();
+    socket.plain_send.lock().push_back(Err(libc::ENETUNREACH));
+    let io = DriverIo::direct(Arc::new(socket)).with_filter(Some(Box::new(Redirect(wire))));
+    let result = bounded(QuicConnection::connect(
+        Driver::new(
+            io,
+            remote,
+            settings("filtered-refusal", Default::default()),
+            Default::default(),
+        )
+        .unwrap(),
+        None,
+    ))
+    .await;
+    let error = result.expect_err("driver reports its failed physical send");
+    let fact = crate::socket_error::PhysicalSocketError::extract(error.as_ref()).unwrap();
+    assert_eq!(fact.dialed_ip, wire.ip());
+    assert_eq!(
+        fact.os_error,
+        crate::socket_error::SocketOsError::NetworkUnreachable
+    );
+}
+
+#[tokio::test]
 async fn salamander_wire_uses_hop_port_and_restores_base_peer() {
     bounded(async {
         let inbound = Arc::<AtomicUsize>::default();

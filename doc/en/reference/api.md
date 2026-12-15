@@ -35,9 +35,10 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | GET | `/api/v1/flows`, `/api/v1/flows/{flow_id}` | Active and retained terminal userspace decisions; detail includes the source-recorded trace. |
 | GET | `/api/v1/nodes` | Stable node IDs, current direct group membership/provenance and qualified measurements. |
 | POST | `/api/v1/nodes` | Create a main-source inline node with `{name,link}` or a chain with `{name,hops}`. Returns 201 after activation. |
-| GET | `/api/v1/nodes/{id}` | One node in the list projection; unknown IDs return 404. |
+| GET | `/api/v1/nodes/{id}` | Node detail with recent successful probes in `health[].history`; unknown IDs return 404. |
 | DELETE | `/api/v1/nodes/{id}` | Remove a main-source inline node or chain. Returns `{deleted:0\|1}`. |
 | GET | `/api/v1/groups`, `/api/v1/groups/{groupId}` | Read-only group observations, direct members, config revision and captured health; the list follows configuration order. |
+| POST | `/api/v1/groups` | Create a group in the writable main source. Returns `201`, its `Location` and the committed group detail. |
 | GET | `/api/v1/groups/{groupId}/config` | Read `{name,policy,config}` with the accepted revision as the `ETag`. |
 | PUT | `/api/v1/groups/{groupId}/selection` | Select one direct member for `tcp`, `udp` or `both`. |
 | DELETE | `/api/v1/groups/{groupId}/selection` | Clear an automatic group's pin for `tcp`, `udp` or `both`. |
@@ -45,7 +46,7 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | POST | `/api/v1/probes` | Queue bounded typed measurements of configured nodes/groups. |
 | GET | `/api/v1/providers`, `/api/v1/providers/{id}` | Accepted node counts and real subscription-owner status. |
 | POST | `/api/v1/providers/{id}/refresh` | Fetch, admit and publish a configured provider through an operation. |
-| POST | `/api/v1/providers` | Create an unfetched main-source subscription from `{name,kind:"subscription",url}` plus optional `update_interval`, `user_agent` and `cache`. |
+| POST | `/api/v1/providers` | Create an unfetched main-source subscription from `{name,kind:"subscription",url}` plus optional `update_interval`, `user_agent`, `route` and `cache`. |
 | DELETE | `/api/v1/providers/{id}` | Remove a main-source HTTP(S) subscription and its loaded nodes. |
 | GET | `/api/v1/geodata` | Loaded traffic and DNS assets and the `updating` flag. |
 | POST | `/api/v1/geodata/update` | Download configured assets, validate all candidates and activate verified bytes through an operation. |
@@ -57,14 +58,17 @@ Source administration needs a captured `.dae` startup. Writes also need `config_
 | POST | `/api/v1/routing/trace` | Generation-pinned simulation with `resolve: "none"`. |
 | GET | `/api/v1/rules` | Generation-scoped rule dictionary and byte counts, including the fallback row. |
 | GET | `/api/v1/dns/rules` | Running generation's DNS request and response rules, each list ending with its fallback. |
+| GET | `/api/v1/x-honk/dns/upstreams` | Effective DNS upstreams and their sources in one generation; no URI paths, credentials or queries. |
+| GET | `/api/v1/x-honk/dns/stats` | Process-wide DNS counter deltas since this native API instance started. |
 | GET | `/api/v1/logs` | Sanitized structured-log SSE, separate from Clash logs and native events. |
 | GET, PATCH | `/api/v1/runtime/settings` | Read or update recorder settings and available persistent geodata and subscription settings. |
 | GET, PUT | `/api/v1/x-honk/runtime/mode` | Read or atomically publish the mode and optional typed Global target. |
 | GET | `/api/v1/x-honk/config/export` | Download the accepted configuration as `portable` (default) or `archive`. |
 | GET, PATCH | `/api/v1/x-honk/config/revisions/{number}` | Read stored revision files or set the revision name. |
 | PATCH | `/api/v1/x-honk/providers/{provider_id}` | Edit a main-source HTTP(S) subscription. |
-| GET | `/api/v1/x-honk/runtime/usage` | Read 90 days of hourly or daily byte totals. |
+| GET | `/api/v1/x-honk/runtime/usage` | Read 90 days of hourly or daily userspace byte and connection totals. |
 | GET | `/api/v1/x-honk/nodes/{node_id}/share-link` | Export a representable single-hop proxy node. |
+| POST | `/api/v1/x-honk/nodes/preview` | Preview newline-separated share links without importing them. |
 | GET | `/api/v1/datapath?detail=summary\|full` | Bounded backend-owned observations; default `summary`. |
 | GET | `/api/v1/events` | Bounded authenticated SSE invalidations with filter-bound resumable cursors. |
 | GET | `/api/v1/config`, `/api/v1/config/sources/{source_id}` | Authenticated accepted source metadata and content, with listener-secret values masked. |
@@ -360,6 +364,8 @@ A failed admission acquires no lease. Closing or dropping a stream releases its 
 
 There is no DNS-log SSE kind. Recording starts on demand, so initially empty history is expected.
 
+An embedded engine has no one-second sampler. An expired grace period takes effect on the next `sample_traffic_now()` or GET of `/runtime/settings` or `/dns/log`, before the read returns. A successful DNS-log GET then renews demand for later queries. This demand survives configuration activation, while a `record_dns_log: "on"` override resets to `auto`.
+
 `record_flows` defaults true and permits recording while flow diagnostic demand is active. An explicit runtime `record_flows: "on"` keeps recording enabled with no clients. Runtime `"off"` forces it off. Configuration `record_flows: false` prohibits recording until you change it and restart.
 
 When effective recording stops, flow records and snapshots are released. One process-local store keeps at most 1024 flows, 64 steps per flow, and 8 MiB of records. That 8 MiB includes snapshots and the kernel-dictionary reservation. Terminal records expire after at most 300 seconds, earlier under pressure.
@@ -427,9 +433,11 @@ Unrepresentable or oversized text, and step or byte overflow, stay explicit part
 
 ### Nodes and groups
 
+When `resources.groups.can_create` is true, `POST /groups` accepts `name`, `policy` (matching `kind` and `native`) and a nonempty `member_ids` array of distinct node or subgroup IDs. Optional `exit`, `default_member_id`, `final_outbound`, `tolerance`, `idle_timeout`, `interrupt_connections` and `check_url` use the same values as group configuration edits. For example: `{"name":"Work","policy":{"kind":"selector","native":"selector"},"member_ids":["<node-id>"]}`. An empty list returns 400; a group name already declared in any source returns 409. Writes disabled or protected content return 403; an unavailable or read-only main source returns 404. Creation is synchronous, without an idempotency key or operation to poll.
+
 `Node.stream_transport` is an optional nullable string projected from accepted Trojan, VMess or VLESS configuration. Its values are `tcp`, `ws`, `grpc` or `xhttp`, and `splithttp` is accepted as an alias for `xhttp`. honk returns null when the value is unrecognized or inapplicable. The field describes configured transport, not negotiation or health.
 
-`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The fixture comes from the doona contract bundle and adds local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules. The local fixture's SHA-256 is `8ba984de3883c25faccd5d2cfaf4dd3ddfa8f6da4e1b373727b7de0d20c62f8e`.
+`protocol` and the TCP and UDP health transports keep their existing meanings. `stream_transport` exposes no credentials, host, path, extra options or link. The local OpenAPI fixture extends the doona contract with local extensions such as `tcp_udp_affinity`, `read_only_reason` and geodata cron schedules; its SHA-256 is `a8231691b6ca000b95fae70d0e5ba08529092da51f7648bbd1e4fe6e89dbd6ee`.
 
 The fixture pin does not identify a published frontend release.
 
@@ -490,6 +498,12 @@ A health row is a completed, qualified observation from the producer. It is not 
 
 A health row has `transport` (`tcp`, `udp`), `purpose` (`data`, `dns`), `ip_version` (`ipv4`, `ipv6`), `warmth` (`cold`, `warm`, `unknown`), `measurement` (`tcp_connect`, `http_headers`, `dns_round_trip`, `quic_handshake`, `mixed`), `sample_source: "probe"`, `state` (`healthy`, `unavailable`), nullable `latency_ms`, `moving_avg_ms` and `avg10_ms`, `observed_at` and nullable `error`. Group rows add `member_id`, `resolved_leaf_node_id`, and null `sorting_latency_ms` and `ranking`.
 
+Only `GET /api/v1/nodes/{node_id}` adds `health[].history`: up to ten successful probes for that health key, oldest first, each with `observed_at` and `latency_ms`. Failures do not enter or clear this history. Node lists and group responses omit it.
+
+Node and group health rows report `stability` after the first completed round. `window` is 10; `attempts` counts retained rounds and `successes` counts healthy rounds among them. `jitter_ms` is the absolute RTT difference between the two latest successes in that window, or null if there are fewer than two. A window of failures still reports zero successes. Switching the measured leaf or replacing a custom group row starts a new window.
+
+Trying several HTTP addresses counts once per family for a node, or once per custom group check. A network warm-up failure has `error: "warm_failed"`; a UDP dial failure carries the intended DNS or QUIC measurement with null latency. Cancellation and local refusal produce no failure sample.
+
 Node rows carry two averages per measurement key. Only successful native probes update them. A restart clears them.
 
 | Field | Calculation |
@@ -503,7 +517,7 @@ Group-specific samples preserve the measured member and leaf rather than rebindi
 
 An absent icon is null; honk never guesses one.
 
-A health completion older than the retained sample for the same key is discarded, unless the retained sample lies in the future because the system clock stepped back. A replay at the same timestamp updates the row without counting twice in the averages. Group-specific samples keep at most 4096 measurement keys.
+Node and group windows and latency averages use the same rule for each measurement key. A replay at the same timestamp updates the row but counts only once. An older completion is discarded unless the retained timestamp is now in the future after a clock rollback. A newly accepted round advances the window; a successful RTT also updates the latency averages. Group-specific samples keep at most 4096 measurement keys.
 
 When the table is full, replacement is second-chance rather than strict least-recently-updated. A key refreshed since the scan last passed it is skipped, so a continuously refreshed key outlives stale ones.
 
@@ -532,6 +546,8 @@ Selection errors are `404 resource_not_found` for an unknown group or member. `4
 Lists and multiple header field lines are combined. Weak tags never match. `*` matches the existing group.
 
 A nonmatching condition returns 412. A detected concurrent source or dependency change returns 409 if the condition still matches.
+
+If a multi-source replacement stops after changing a file, the response is `503 temporarily_unavailable` with `stage: "partial_replace", written: true, committed: false` in `error.details` and no `Retry-After`. Inspect the files before retrying.
 
 Operation members other than `op`, `path`, `from` and `value` are ignored. A body error returns 400 or 413 before a stale `If-Match` returns 412. The operations `add`, `replace`, `remove`, `test`, `copy` and `move` must stay within these paths:
 
@@ -611,7 +627,9 @@ A fresh stream's ready cursor is an opaque checkpoint, not a retained event reco
 
 Age, filter, instance and recording-reset checks still apply. Compare delivery and replay positions, not cursor bytes.
 
-Published events are `stream.ready`, `runtime.updated`, `flow.updated`, `flow.gap`, `generation.changed` and `operation.updated`. Operation events reflect actual admitted work, not only reloads. Generation events originate at accepted publication, not request receipt.
+Published events are `stream.ready`, `runtime.updated`, `flow.updated`, `flow.gap`, `generation.changed`, `operation.updated` and `x-honk.socket_error`. Operation events reflect admitted work, not only reloads. Generation events originate at accepted publication, not request receipt.
+
+The `x-honk.socket_error` event reports `instance_id`, `observed_at`, `dialed_ip`, and `os_error` without enabling flow or log recording. Each engine emits at most eight events in any ten seconds, and at most one per distinct IP and error in that period. A normal event subscription is sufficient. Without a subscriber while event recording is off, replay is not guaranteed. Clients classify addresses and decide whether to offer OS permission guidance.
 
 Events contain bounded safe IDs and state, not packet bodies or raw configuration. Flow and event retention is memory-only, not a durable log.
 
@@ -622,8 +640,9 @@ Every event's JSON data contains `instance_id` and UTC `observed_at`:
 | `runtime.updated` | `href` |
 | `flow.updated` | `resource_id`, safe integer `revision`, `href` |
 | `flow.gap` | Nullable `resource_id`, `reason` (`buffer_overflow`, `evicted` or `recording_changed`), nullable decimal-string `dropped_records` |
-| `operation.updated` | `resource_id`, `status` (`queued`, `running`, `succeeded` or `failed`), `href` |
+| `operation.updated` | Operation `resource_id`, `status` (`queued`, `running`, `succeeded` or `failed`), `href`; provider refreshes also name the provider in `target_id` |
 | `generation.changed` | `previous_generation_id`, `generation_id` |
+| `x-honk.socket_error` | `dialed_ip` and `os_error` from the failed physical first hop |
 
 `flow.updated` is an invalidation hint: fetch its `href` for the latest retained revision. Each live client queue keeps only the newest pending hint for a given flow, appended at its new sequence position. Revisions may jump, but delivered cursors remain ordered.
 
@@ -654,6 +673,8 @@ Counters share the engine's existing statistics lifetime and survive a reload. A
 The one-second sampler skips missed ticks and records even without clients. The traffic ring retains up to 3600 points for 3600 seconds, and the memory ring up to 600 for 600 seconds. Each window defaults to its retention period. `max_points` defaults to 600 for both. Restart clears both rings.
 
 `record_traffic: false` or `record_memory: false` disables the corresponding history capability. The buffer is released on restart, without disabling current observations. History selects actual samples in the requested window. If thinning is needed, it uses the smallest stride that fits `max_points`, anchored at the newest sample, and returns oldest first.
+
+An in-process engine without the native memory sampler reads current memory on demand and does not offer memory history, even with `record_memory: true`.
 
 `sampled_every_seconds` describes that nominal stride, not a promise of evenly spaced timestamps: gaps and nulls remain, with no interpolation or zero filling.
 
@@ -743,7 +764,15 @@ The warning includes the source ID and the path masked as in the listing. A secr
 
 Validation takes JSON `{"mode":"syntax","sources":[{"id":"candidate","content":"..."}]}`. Each source may also carry `path`. Syntax mode parses only submitted documents: IDs and paths are diagnostic labels, not filesystem authority.
 
-An omitted `sources[].id` defaults to `source-1`, `source-2` and so on. IDs are 1–128 bytes of ASCII letters, digits, `-`, `_` or `.`, and unique within the request; they only label diagnostics. Supplied paths must be nonempty and unique. Invalid IDs or paths, or an empty `sources` array, return 400. More than 32 sources return 413, and an unknown `mode` returns 422.
+For a semantic comparison, send `"mode":"full","include_diff":true` when `resources.config_validate.x-honk.diff` is true. Without the option the response omits `diff`; syntax mode with the option returns `422 unsupported_value`. A completed invalid candidate or Recovery without a live generation returns `diff:null`.
+
+`diff.base_generation_id` and `base_revision` identify the comparison baseline (revision is null without accepted sources). `changed` covers the listed sections, not the entire configuration. Nodes exclude fetched provider nodes; groups compare configured settings and static membership. Providers and effective named DNS upstreams expose only masked names. Traffic, DNS request and DNS response rules compare ordered occurrences and fallback separately; items use zero-based positions, never expressions. Global, datapath and assets report only a change flag. Each section reports exact counts where applicable and at most 64 items; `truncated` marks omitted items. Names are limited to 128 UTF-8 bytes; unsafe names are withheld. The comparison does not apply the candidate.
+
+`GET /api/v1/config` and successful `full` validation return `x-honk.compatibility` for the accepted or candidate source tree. It reports only registered settings and known cases for the daemon or embedded bare TUN, not arbitrary keys. A winning explicit declaration can be `skipped` or `partially_applied`; omitted defaults and unreferenced files are not findings. Each item identifies its source and UTF-8 byte span, without the value, path or credentials. Totals and `by_source` include all matches; `items` shows the first 128 in source order. `requires_restart_to_change` describes an effective change under reload policy; `null` means it depends on which value changes. Syntax-only and invalid requests omit the report. Recovery has no live generation or diff. Both resources advertise `x-honk.compatibility` and `max_compatibility_items` in capabilities.
+
+For a Selector group, `group.check_url` is skipped only for automatic probe registration; an explicit native HTTP group probe still uses it. `tcp+udp://` selects UDP alone in `dns.upstream`, not in `dns.bind`, where it enables both transports.
+
+An omitted `sources[].id` defaults to `source-1`, `source-2` and so on. IDs are 1–128 bytes of ASCII letters, digits, `-`, `_` or `.`, and unique within the request; they label diagnostics and compatibility items. Supplied paths must be nonempty and unique. Invalid IDs or paths, or an empty `sources` array, return 400. More than 32 sources return 413, and an unknown `mode` returns 422.
 
 A diagnostic is `{level,source_id,line,column,span,code,message}`. `level` is `error`, `warning` or `info`. When the parser can locate a source range, `span` is `{start_line,start_column,end_line,end_column}` with one-based lines and UTF-8 byte columns and an exclusive end. Unavailable positions are null.
 
@@ -801,9 +830,15 @@ Otherwise the request returns `400 invalid_request`.
 
 A path that exists on disk or names an accepted source returns `409 state_conflict` and is never overwritten. The candidate gets the same full validation, credential checks and restart-required checks as PUT, and an include pattern must load the new file. Otherwise the 422 carries a `source-not-included` error diagnostic on the main source with a null location.
 
+For creation, `error.details.reason` is `already_exists` if the child path is occupied, or `concurrent_change` if the candidate changed while the entry precondition still held. A failed `If-Match` remains `412 stale_revision`.
+
 The file is written through a temporary file and a no-replace rename with the entry file's mode. In database mode the new source is recorded in a new revision instead. A failed reload leaves the created file in place, because honk cannot remove it without racing other editors of that path.
 
-Every failed creation reports `written` and `committed`. `written` is `true` once the file is created, and `committed` is `false`, `true` or `null`. Size limits, `Idempotency-Key`, and the 413, 415, 429 and 503 responses match PUT.
+To have the entry include the child, add `"include_in":{"source_id":"<entry-id>"}` and send one `If-Match` header with the entry's quoted `content_sha256`, not the configuration revision. `resources.config.x-honk.create_include_in` is true only when the entry is writable and the store can accept writes. An unknown ID returns 404, a non-entry ID returns 422, and a read-only entry returns 403 with its reason. A missing header returns 428, a malformed or repeated header returns 400, and a weak-only or nonmatching tag returns 412. Without `include_in`, sending `If-Match` returns 400.
+
+Use a literal relative `.dae` path: no whitespace, glob metacharacters (`*?[]`), quotes, `#`, braces or backslash. File mode refuses symlinked directories for this operation. If an existing glob in the entry loads the child, the entry stays unchanged; otherwise honk adds one quoted include. DB mode publishes both sources in one revision. File mode syncs both temporary files, installs the child without overwriting, syncs its directory, then replaces the entry and syncs its directory. This is not atomic across two files. If the two-file write fails after the child becomes visible, the response is `503 temporarily_unavailable`, with `stage:"partial_replace", written:true, committed:false` and no `Retry-After`. The child stays on disk; inspect both files before retrying.
+
+Precondition and validation refusals before a write do not carry `written` or `committed`. If creation was accepted but activation later fails, read the operation's error details: `written` reports storage and `committed` reports activation (`true`, `false` or `null` if unconfirmed). Size limits, `Idempotency-Key`, and the 413, 415, 429 and 503 responses follow PUT.
 
 For PUT, HTTP 202 is sent only after durable replacement and real reload queue admission. `Location` matches the returned operation `href`, with `Retry-After: 1`. A 202 is not activation success. The daemon owns the admitted work across HTTP disconnects.
 
@@ -894,20 +929,29 @@ The coordinator awaits blocking SQLite promotion before finishing the operation,
 | `config_revisions` | `available, can_activate, max_revisions` |
 | `config_revision` | `available, can_rename` |
 | `node_share_link` | `available` |
+| `node_link_preview` | `available`, `max_bytes`, `max_lines` |
+| `dns_upstreams` | `available` |
 | `provider_edit` | `available` |
 | `runtime_usage` | `available, retention_days` |
 | `runtime_mode` | `available, writable` |
+| `dns_stats` | `available` |
 
 Admitted discovery lists these links under `links.x-honk`. All paths here are relative to `/api/v1/x-honk`.
 
 - `GET /config/export?kind=portable` (the default) inlines accepted sources, strips listener-secret declarations and masks protected copies. If declarations were omitted, the file starts with `# listener secrets omitted`. `kind=archive` preserves declarations in file mode and restores effective stored listener secrets in db mode. An archive containing any effective or superseded listener secret requires a bearer credential or password session (`403 permission_denied` for anonymous loopback). Both formats return `text/plain; charset=utf-8`, a strong ETag over the actual response bytes, `Cache-Control: no-store` and a `Content-Disposition` attachment named `honk-r<n>.dae` for a recorded db revision or `honk.dae` otherwise.
 - `POST /config/import` (db mode, writable) takes strict JSON `{"replace":bool}` and a required `Idempotency-Key`. It re-reads the `-c` tree and records it through a reload operation as a new revision with origin `import`. Startup always records revision 1, so `replace:true` is required and anything else returns `409 state_conflict`. A secret copy that survives stripping returns `422 unsupported_value`. The tree must keep the entry path, listener secrets, `native_api` settings and `data_dir`. Otherwise the request returns 403.
-- `GET /config/revisions` (db mode) returns `{active, max_revisions, revisions:[{revision, parent, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`, newest first and without content. `active` and rows share one database snapshot. `parent` becomes null if retention removes that parent revision.
+- `GET /config/revisions` (db mode) returns `{active, max_revisions, revisions:[{revision, parent, restored_from, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`, newest first and without content. `active` and rows share one database snapshot. `parent` is the previous head; `restored_from` is the historical revision selected for an activation. Each link becomes null if its target is pruned. Older revisions and ordinary writes have no recorded restoration source.
 - `GET /config/revisions/{number}` adds `files:[{path,parent,sha256,content}]` to that revision's metadata. `parent` in a file is the zero-based index of its parent file, or null for the main file. Listener secrets are masked in the response. `PATCH` accepts `{"name":"backup"}` or `{"name":null}`. A name is 1–128 characters without control characters. Success returns the updated metadata and keeps the same revision and head.
 - `POST /config/revisions/{n}/activate` (db mode, writable) takes an empty body or `{}` and an optional `Idempotency-Key`. It validates revision `n`, activates it and records it as a new revision with origin `activate`. Activating the active revision is a no-op unless `store.recorded` is false. An unknown `n` returns `404 resource_not_found`.
-- `PATCH /providers/{provider_id}` edits a main-source HTTP(S) subscription. Send at least one of `name`, `user_agent`, `update_interval` (seconds) or `cache`. `user_agent:null` restores the configured default. A change in fetch identity can change the provider ID and clear or restore cached nodes. Use `provider.id` and `nodes_cleared` from the `200 {provider,nodes_cleared}` response. Renaming leaves `subtag(...)` references as written.
+  Embedded Recovery rejects an empty, repeated or non-text `Idempotency-Key` with 400. Rejected configurations return `422 unsupported_value`; `error.details.diagnostics[].code` can be `unsupported-embedded-tun-setting`, also on source writes. A storage or runtime failure returns 503 and leaves Recovery and the active revision unchanged.
+  An optional `If-Match` uses the quoted decimal active database revision, e.g. `"12"`, not the configuration UUID or a source hash. Lists and repeated fields are combined; weak tags never match, and `*` matches only an existing head. Malformed tags return 400, an unmet condition returns `412 stale_revision`. Retrying an admitted request with the same key and body returns the original 202 even if the head moved.
+- `PATCH /providers/{provider_id}` edits a main-source HTTP(S) subscription. Send at least one of `name`, `user_agent`, `route`, `update_interval` (seconds) or `cache`. `user_agent:null` restores the configured default; `route:null` removes the download override and inherits `assets.route`. A change in fetch identity can change the provider ID and clear or restore cached nodes. Use `provider.id` and `nodes_cleared` from the `200 {provider,nodes_cleared}` response. Renaming leaves `subtag(...)` references as written.
+- `GET /dns/stats` returns `{counter_since,observed_at,counters}`. The 27 decimal-string counters measure process-wide DNS events since this native API instance was created, independently of DNS log recording. A configuration reload does not reset them.
 - `GET /runtime/usage` reads the state db's 90-day hourly UTC byte totals. `granularity` is `hour` or `day` (default). Daily totals group whole UTC hours by their start in `tz_offset_minutes` (−840 to 840, default 0). Each bucket has `bucket_start`, `date` (null for hours), and decimal-string `upload_bytes` and `download_bytes`. Without usage storage the route returns `404 capability_not_supported`. Embedders without `NativeServer` drive `sample_usage_now()` on their timer and await `flush_usage()` at shutdown.
+  `connections` is a decimal-string count of userspace outbound guards opened, including zero-byte connections. Counts are assigned to the UTC hour of the sample, not the exact connection start. Pre-v5 buckets start at zero because no count was collected.
 - `GET /nodes/{node_id}/share-link` returns `{link}` for a single-hop proxy node whose settings the link can reproduce. Builtins, chains and lossy encodings such as plaintext Trojan return `422 unsupported_value`. Display names mask listener secrets. A link that still contains a protected listener secret returns `403 permission_denied`.
+- `POST /api/v1/x-honk/nodes/preview` accepts `{text}` (64 KiB of JSON, at most 1,024 physical lines). Blank lines are ignored. `importable` rows contain the original line number, safe name, protocol and warning codes; `skipped` rows contain line and error code. Counts include all nonblank lines; a legacy warning is not a rejection. At most 8 warnings per line and 128 per response are retained; `warnings_truncated` reports omissions. Unsafe names become `protocol-line`. Preview does no network or configuration writes and works in read-only, Standby and Recovery modes.
+  The terminal `skipped[].code` values are `config-parse`, `unknown-protocol`, `invalid-config-value`, `removed-vless-mode`, `unsupported-vless-parameter`, `duplicate-vless-parameter` and `unsupported-wireguard-peers`. `legacy-*` warnings belong to importable rows.
 - `GET` and `PUT /runtime/mode` read and publish the active mode and target. [Mode and datapath lifecycle](#connection-closing-mode-and-datapath-lifecycle)
 
 In file mode, import and the revision routes return `404 capability_not_supported`.
@@ -925,6 +969,14 @@ To recover from a damaged database:
 2. Stop honk.
 3. Move the whole directory aside with `mv <data_dir>/state <data_dir>/state.bad`, keeping `honk.db-wal` with the main file.
 4. Start with `--store db -c exported.dae`.
+
+### Exit IP
+
+`POST /api/v1/x-honk/exit-ip` accepts JSON, no query parameters: `{"target":{"type":"node","node_id":"…"},"ip_version":"auto"}`. For a group, use `{"type":"group","group_id":"…"}`. No other fields are accepted. The admitted Live discovery link and `capabilities.resources["x-honk"].exit_ip` describe this operation; Recovery does not offer it.
+
+`ipv4` and `ipv6` query only that family. `auto` (default) tries IPv4 first. It tries IPv6 only if IPv4 fails for a reason other than `timeout` or `cancelled` and time remains on the shared 8-second deadline. `both` queries both families under that same deadline. HTTP 200 returns `observed_at`, `target`, `ip_version`, `ipv4`, and `ipv6`. An unqueried family is null. Each queried row has `ip`, `resolved_node_id` (the terminal hop for that family), the fixed `target` URL, a nullable static `error`, and a nullable first-hop `socket_error`. Partial success is reported; cold ambiguous choices and unpinned load balancing do not fall back. The response never contains the peer's body or raw errors.
+
+This explicit query reveals the egress IP to Cloudflare at `https://1.1.1.1/cdn-cgi/trace` or `https://[2606:4700:4700::1111]/cdn-cgi/trace`. The client verifies the IP SAN, refuses redirects and accepts at most 4096 response bytes. It neither advances group selection nor writes probe health. Hop sessions are private; WireGuard uses the plane's shared tunnel registry and a query never shuts down a production tunnel. No background query runs in Standby. Unknown IDs return 404; four active queries, a draining epoch or an unavailable engine return 503. The rate limit is 30 requests per minute (429 with `Retry-After`).
 
 ### Bounded probes
 
@@ -963,6 +1015,8 @@ Probe targets and node server names resolve with the DNS configuration captured 
 Whoever can write the configuration or control subscription content decides those targets. Provider content is trusted configuration. Raw TCP permits only the actual configured node port, not an arbitrary caller port.
 
 A node-targeted `tcp_connect` probe of `direct`, `block`, or a [proxy chain](./nodes.md#proxy-chains) returns `422 unsupported_value` before measuring. A UDP probe of a node without UDP returns the same error. A group's `tcp_connect` probe still measures its other members. A chain member has `state` `unavailable` and `error` `no_node_address` because the chain has no server endpoint of its own.
+
+Probe rows include `socket_error`, normally `null`. On `probe_failed` it may contain `dialed_ip` (the canonical first-hop IP) and `os_error` (`permission_denied`, `network_unreachable`, or `host_unreachable`). Provider and geodata download failures include the same object in error details when known. An environment proxy is the physical peer when used; the URL host, port and raw OS message are not part of this diagnostic.
 
 Native HTTP and framed TCP DNS probes of a chain use private runtimes for both the chain and its physical hops. They share the generation and process dial limits and applicable VLESS carrier budget, without borrowing or populating live sessions. The captured DNS configuration pins the entry server address separately from the configured probe destination. Later hop hostnames are passed to the preceding proxy. The operation joins private runtime cleanup, including after cancellation or expiry.
 
@@ -1004,6 +1058,8 @@ The target group still has the 64-member and 256-row limits. To probe larger gro
 ### DNS query, cache and outcome history
 
 `POST /dns/query` requires a strict JSON body with `Content-Type: application/json`. Other media types return 415.
+
+Embedded `TunnelConfig.disable_ipv6` affects tunnel clients, not this diagnostic endpoint. An AAAA answer here can therefore differ from the answer received through the tunnel.
 
 The body is limited to 4096 bytes. A larger body returns `413 request_too_large`.
 
@@ -1110,6 +1166,8 @@ The fallback entry's `expression` is its source statement, such as `fallback: pr
 
 Rule IDs use the same generation-scoped identity as the trace and captured userspace flow evidence. Where accepted parser spans exist, source locations contain opaque `source_id`, one-based `line` and `column`, and `file` matching that source's entry-relative `path`. Otherwise source is null.
 
+Rules, groups, DNS upstreams and subscription providers carry a nullable `source` with `source_id`, `content_sha256` and the full statement `span`. Lines and UTF-8 byte columns start at 1; the end is exclusive. Provider `ua_span` identifies the local UA value, or is null when inherited or absent. Legacy subscription wrappers point only to their header. An implicit fallback has no source. `fallback_anchor` (DNS: `request_fallback_anchor`, `response_fallback_anchor`) instead identifies the applicable block (`section_span`) and a zero-width `insert_at` before its closing brace, or is null when there is no such block. Use only with the matching source hash.
+
 An editor must use that source ID and its content permission, and must never derive a filesystem path from the display label. Edit rules through source PUT, not PATCH `/rules`.
 
 For accepted `.dae` rules, `/rules` and `/routing/trace` rule `expression` retain the authored condition values, including geosite and geoip names, negation and quoted arguments. This includes rules in credential-bearing sources. Comments and the outbound clause are removed.
@@ -1124,7 +1182,7 @@ Disk edits do not change either response until a reload is accepted. Rejected re
 
 ### DNS routing rules
 
-`GET /dns/rules` returns `{generation_id, request, response, routing, node_host, resolvers}`. The legacy `request` and `response` lists retain their fallbacks. `routing` and `node_host` list flat declarations; each `resolvers` item has its name in `resolver` and its own `response` list. Each new row has its declared target and, when source is available, half-open UTF-8 byte `span` and continuation `segments`. These are declarations, not executed predicates.
+`GET /dns/rules` returns `{generation_id, request, response, request_fallback_anchor, response_fallback_anchor, routing, node_host, resolvers}`. The legacy `request` and `response` lists retain their fallbacks. `routing` and `node_host` list flat declarations; each `resolvers` item has its name in `resolver` and its own `response` list. Each new row has its declared target and, when source is available, half-open UTF-8 byte `byte_span` and continuation `segments` alongside the line/column statement `span`. These are declarations, not executed predicates.
 
 Each list is in evaluation order and ends with exactly one `kind: "fallback"` entry. Entries carry `rule_id`, zero-based `index`, `expression`, `action`, `upstream`, `source` and `kind`. Request actions are `upstream`, `asis` and `reject`.
 
@@ -1155,6 +1213,8 @@ A page is `{providers,next_cursor}`. A provider has `id`, `name`, `kind` (`inlin
 
 Subscription rows include the last accepted `format` (`clash`, `sing_box`, `sip008`, `uri` or `records`, null until known) and the effective request `user_agent`, with listener-secret masking. Both fields are null for `inline`.
 
+`update_interval` is the configured subscription interval in seconds: `0` disables periodic updates; `inline` returns `null`.
+
 A list that cannot fit returns `503 snapshot_unavailable` with `Retry-After`. An unrecognised provider cursor returns `410 snapshot_expired`. A recognised cursor sent with different filters or a different `limit` returns `400 invalid_request`.
 
 Provider IDs match accepted `Node.provider_id` values. Subscriptions return their configured names and full URLs in `url_redacted`. The field name remains for compatibility.
@@ -1174,13 +1234,17 @@ Subscription rows carry `download`, derived from `download_detour` and shaped li
 
 Inline rows report `download: null`. There is no file-provider kind.
 
-A failed fetch reports `last_error.code` `fetch_failed`. It reports `route_unavailable` when the subscription's download route has no usable node yet. See the [subscription reference](./subscription.md#fetch-persistence-and-recovery). For a classified `fetch_failed` error, `details` gives the failing `stage`, the selected `node`, and its selecting group's `group_id`. Stages include `connection_failed`, `download_timeout`, `tls_failed` and `parse_failed`. Unclassified failures, such as invalid URLs or redirects, have `details: null`. `node` is null for direct downloads, failures before node selection, and parse failures whose download attribution is unavailable. `group_id` is null when attribution has no group, or when that group no longer exists in the catalog. A publication that configuration validation rejects, such as a node that duplicates a static node, reports `publication_rejected` with the diagnostic in `details.diagnostic_code`, for example `duplicate-node-id`.
+A failed fetch reports `last_error.code` `fetch_failed`. It reports `route_unavailable` when the subscription's download route has no usable node yet. See the [subscription reference](./subscription.md#fetch-persistence-and-recovery). For a classified `fetch_failed` error, `details` gives the failing `stage`, the selected `node`, and its selecting group's `group_id`. Stages include `connection_failed`, `download_timeout`, `tls_failed` and `parse_failed`. Invalid URLs and unclassified redirect refusals have `details: null`. HTTP subscriptions are allowed. A redirect from HTTPS to HTTP is refused before fetching the next URL, even if the subscription started on HTTP. Both the provider and the failed refresh report `fetch_failed` with `details.stage` set to `redirect_downgrade`; the operation carries no URL or socket error. `node` is null for direct downloads, failures before node selection, and parse failures whose download attribution is unavailable. `group_id` is null when attribution has no group, or when that group no longer exists in the catalog. A publication that configuration validation rejects, such as a node that duplicates a static node, reports `publication_rejected` with the diagnostic in `details.diagnostic_code`, for example `duplicate-node-id`.
 
-A refresh operation that fails on a rejected publication carries the same `details.diagnostic_code`; the fetch `stage`, `node` and `group_id` appear only in the provider's `last_error`.
+`Provider.last_error.details.socket_error` is optional, in-memory evidence from a physical first-hop socket; it does not survive a restart.
+
+A rejected publication carries the same `details.diagnostic_code` on the refresh operation. When a fetch fails with evidence from a physical first-hop socket, the operation's error details contain `stage` and `socket_error`; they do not include `node`, `group_id`, the URL or the raw cause. See the provider's `last_error` for route attribution.
 
 `POST /providers/{id}/refresh` takes an empty body and optional `Idempotency-Key`, returning a 202 operation. Success requires actual revision-authorized runtime publication, not just fetch or cache write. Disconnecting HTTP does not cancel admitted work.
 
 A distinct concurrent refresh for the same provider returns 409, while retained same-key replay returns the original operation first. Disabled providers, or a runtime without a subscription owner (`can_refresh: false`), return `404 capability_not_supported`. Stopped or capacity-limited owners return 503.
+
+`refreshing` stays true while a refresh is queued, fetching, or awaiting publication. `refresh_operation_id` identifies a manual refresh; it is null for automatic refreshes and idle providers. The `inline` provider is always idle. A 409 conflict includes `details.operation_id` only for a manual refresh of the same provider revision. An existing list cursor still reads its frozen snapshot.
 
 The virtual `inline` provider is not refreshable or deletable. It groups static non-builtin nodes, whose `provider_id` is `inline`. Builtins retain null provider ownership.
 
@@ -1200,11 +1264,12 @@ Submitted names, links and option values are never echoed, and nothing is writte
 | --- | --- | --- |
 | `update_interval` | Seconds, at most one year; `0` means refresh only on request | `86400` |
 | `user_agent` | 1–256 printable ASCII characters | `honk/<version>` |
+| `route` | `direct`, `routing`, or a configured group name (1–64 characters, no controls); inherits `assets.route` | `routing` |
 | `cache` | Available only when `global.store_subscribe` opened a subscription store | `true` |
 
 Where `assets.subscription` sets a default, `create_options` returns that value instead of the built-in fallback.
 
-`resources.providers` also advertises `create_unfetched: true` for this creation path. A provider with any explicit option is written as `tag: 'url' { ... }`, with `ua`, `interval` and `cache` on separate lines. A schema length, pattern, kind, interval or user-agent bound violation returns `400 invalid_request`.
+`resources.providers` also advertises `create_unfetched: true`. Explicit options are written in a `tag: 'url' { ... }` block; editing `route` replaces the legacy `download_detour` if present. An invalid route returns `400 invalid_request` with `details.field: "route"`.
 
 An unadvertised option, such as `cache` without its store, returns `422 unsupported_value`. Strict JSON and the 64 KiB body limit remain. The engine parser and full offline admission run before the existing FD-relative durable replacement and real reload.
 
@@ -1469,6 +1534,10 @@ For fonts, UI installation and packaging, see the [doona manual](https://daeuniv
 
 Only audited static messages and bounded typed fields are disclosed. Unaudited messages are explicitly withheld, and arbitrary Debug, error and config fields are not formatted into the native buffer. `record_logs` defaults true and permits capture while its independent `/logs` SSE demand is active, retaining up to 512 records for 60 seconds.
 
+`Outbound dial failed` is a debug record with `protocol`, `reason` and, when a physical socket error is known, `os_error`. TCP and UDP share one 500 ms cooldown across threads; these records are not a failure counter. Subscription refresh warnings report `code` and, when known, `stage` and `os_error`. Geo warnings report `reason` or `diagnostic_code`. A TUN owner closing on failure and embedded tunnel transitions (`phase`, `reason`) are separate events. These audit records are under 512 bytes of JSON and contain no peer address, URL, subscription name or raw error.
+
+An embedded host can set `EmbedOptions.logging.extra_layer` (`EmbedLogging::extra_layer`) to `Some(Box::new(layer))` before opening the engine, for example to use a platform log sink. This host tracing layer receives ordinary engine events under the host log filter; it does not inherit the native SSE disclosure rules.
+
 The logs capability advertises these limits as `max_buffered_records` and `retention_seconds`, and lists `filters: [level, target]`. An explicit runtime `record_logs: "on"` keeps capture enabled without clients. Configuration false prohibits it until changed and restarted.
 
 When effective recording stops, retained logs are released and resume cursors expire.
@@ -1503,6 +1572,8 @@ With a state db, `resources.runtime_settings.fields` includes `subscriptions.aut
 The capabilities advertise the bounds, not the current values: `logs.min_buffered_records`, `dns_log.min_records` and `flows.min_flows` are 64, and the `flows` capability reports the largest `max_flows` (1024) and `retention_seconds` (300). A patched `log.level` also replaces the console and log file filters, including one from `RUST_LOG` or `--debug`. Clash `/logs` keeps its per-request level.
 
 Recorder overrides are memory-only. Every accepted explicit activation, including a no-op or committed-degraded activation, restores configured settings and the startup console and file filters. Recorder modes reset to `"auto"`. Rejected activation and provider/network refresh do not reset them.
+
+When `resources.runtime_settings.log_level_if_match` is true, a client can restore a temporary log level without overwriting a newer one. Each successful `log.level` write returns a fresh `log.level_version` UUID, even for the same level. Other settings leave it unchanged; activation resets it to `null`. Send the UUID in double quotes as `If-Match` on a PATCH containing `log.level` and no `geodata` or `subscriptions`. Strong tags match; `*` requires an existing override. A stale or weak tag returns `412 stale_revision`; malformed or inapplicable conditions return `400 invalid_request`. The settings response has no `ETag`.
 
 The top-level recorder fields accept `"on"` to keep a permitted recorder on, `"off"` to force it off, or `"auto"` to follow the corresponding independent flow, log or DNS-log demand. Omitted fields remain unchanged. Null is rejected.
 
@@ -1885,7 +1956,7 @@ B = { businessStarts, sources: { cold, periodic, recovery }, trialStarts,
 
 ### DNS fields
 
-All `dns` fields are process-lifetime `u64` event counters shared across active and retired generations. A reload does not reset them. Fields are sampled independently, so one snapshot does not imply cross-counter coherence. These totals are exposed by Clash `/stats`, not the native DNS diagnostic or history APIs.
+All `dns` fields are process-lifetime `u64` event counters shared across active and retired generations. A reload does not reset them. Fields are sampled independently, so one snapshot does not imply cross-counter coherence. Clash `/stats` exposes process totals; native `GET /api/v1/x-honk/dns/stats` reports instance-relative deltas.
 
 | Field | Meaning |
 | --- | --- |

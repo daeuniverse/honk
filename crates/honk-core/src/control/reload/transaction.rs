@@ -1118,12 +1118,18 @@ impl Published<'_> {
             .retire_generation(self.old.runtime_registry.generation());
         plane.stop_udp_warm_coordinator().await;
         plane.stop_selector_warm_coordinator().await;
-        plane
-            .start_udp_warm_coordinator(Arc::clone(&next.runtime_registry))
-            .await;
-        plane
-            .start_selector_warm_coordinator(Arc::clone(&next.runtime_registry))
-            .await;
+        if plane.autonomous_plane {
+            // Daemon preconnect is startup-only; a policy edit must not consume a business dial.
+            if plane.reversible_capture() {
+                plane.start_preconnect().await;
+            }
+            plane
+                .start_udp_warm_coordinator(Arc::clone(&next.runtime_registry))
+                .await;
+            plane
+                .start_selector_warm_coordinator(Arc::clone(&next.runtime_registry))
+                .await;
+        }
         let verdict = if matches!(verdict, CommittedDatapath::Degrade) {
             verdict
         } else if let Err(error) = admission.reopen().await {

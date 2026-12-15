@@ -900,7 +900,9 @@ impl AtomicDatagrams for UdpSocketTransport {
             self.socket
                 .poll_send_to(cx, data, target)
                 .map_ok(|_| ())
-                .map_err(Into::into)
+                .map_err(|e| {
+                    crate::socket_error::PhysicalSocketError::annotate(target.ip(), e).into()
+                })
         })
     }
 }

@@ -194,20 +194,27 @@ pub async fn connect_marked_addr(
     mark: Option<u32>,
     connect_timeout: Duration,
 ) -> io::Result<TcpStream> {
-    connect_marked_addr_observed(addr, mark, connect_timeout, false).await
+    connect_marked_addr_observed(addr, mark, connect_timeout, TcpPeer::Direct).await
 }
 
-async fn connect_marked_addr_observed(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TcpPeer {
+    Direct,
+    Proxy,
+    Resolver,
+}
+
+pub(crate) async fn connect_marked_addr_observed(
     addr: SocketAddr,
     mark: Option<u32>,
     connect_timeout: Duration,
-    proxy: bool,
+    peer: TcpPeer,
 ) -> io::Result<TcpStream> {
     use crate::runtime::flow_observation::{
         ResolutionLocation, TransportAttempt, TransportError, TransportStatus,
     };
     let mut attempt = TransportAttempt::start(Some(addr), ResolutionLocation::Unknown);
-    let result = connect_marked_addr_inner(addr, mark, connect_timeout, proxy).await;
+    let result = connect_marked_addr_inner(addr, mark, connect_timeout, peer).await;
     if let Some(attempt) = &mut attempt {
         attempt.finish(
             if result.is_ok() {
@@ -225,29 +232,36 @@ async fn connect_marked_addr_observed(
     result
 }
 
+fn tcp_connect_error(peer: TcpPeer, addr: SocketAddr, error: io::Error) -> io::Error {
+    let error = if peer == TcpPeer::Resolver {
+        error
+    } else {
+        crate::socket_error::PhysicalSocketError::annotate(addr.ip(), error)
+    };
+    if peer == TcpPeer::Proxy
+        && matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::TimedOut
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::NetworkUnreachable
+        )
+    {
+        io::Error::new(error.kind(), ProxyConnectFailure(error))
+    } else {
+        error
+    }
+}
+
 async fn connect_marked_addr_inner(
     addr: SocketAddr,
     mark: Option<u32>,
     connect_timeout: Duration,
-    proxy: bool,
+    peer: TcpPeer,
 ) -> io::Result<TcpStream> {
     let (socket, admission) = new_tcp_socket(&addr, mark).await?;
-    let connect_error = |error: io::Error| {
-        if proxy
-            && matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionRefused
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::HostUnreachable
-                    | io::ErrorKind::NetworkUnreachable
-            )
-        {
-            io::Error::new(error.kind(), ProxyConnectFailure(error))
-        } else {
-            error
-        }
-    };
+    let connect_error = |error| tcp_connect_error(peer, addr, error);
     let stream = match socket.connect(&addr.into()) {
         Ok(()) => {
             let std_stream: std::net::TcpStream = socket.into();
@@ -317,7 +331,12 @@ async fn connect_marked_inner(
             if let Some(selection) = selection {
                 selection.selected_ip(addr.ip());
             }
-            connect_marked_addr_observed(addr, mark, connect_timeout, proxy).await
+            let peer = if proxy {
+                TcpPeer::Proxy
+            } else {
+                TcpPeer::Direct
+            };
+            connect_marked_addr_observed(addr, mark, connect_timeout, peer).await
         }
     })
     .await
@@ -363,7 +382,7 @@ pub(crate) async fn connect_proxy_addr(
     addr: SocketAddr,
     connect_timeout: Duration,
 ) -> io::Result<TcpStream> {
-    connect_marked_addr_observed(addr, Some(bypass_mark()), connect_timeout, true).await
+    connect_marked_addr_observed(addr, Some(bypass_mark()), connect_timeout, TcpPeer::Proxy).await
 }
 
 /// Bind a UDP socket with `SO_MARK` set so the local eBPF datapath treats it

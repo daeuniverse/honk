@@ -1,4 +1,4 @@
-use super::EmbedStartError;
+use super::{EmbedStartError, TunnelEvents, TunnelState};
 use crate::control::{
     ControlPlane,
     netstack::capture_scope_with_output,
@@ -15,14 +15,72 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-// start/stop hold the process lease until this worker joins. An unexpected exit,
-// including unwind, must withdraw its gate and protector without waiting for stop.
-struct UnexpectedExit<'a>(Option<&'a AtomicBool>);
+#[derive(Clone, Copy)]
+enum ExitReason {
+    Io,
+    EndpointClosed,
+    OwnerDropped,
+    Panic,
+}
+
+impl ExitReason {
+    fn state_message(self) -> &'static str {
+        match self {
+            Self::Io => "tunnel I/O failed",
+            Self::EndpointClosed => "packet endpoint closed",
+            Self::OwnerDropped => "tunnel stop owner dropped",
+            Self::Panic => "tunnel worker panicked",
+        }
+    }
+
+    fn audit_code(self) -> &'static str {
+        match self {
+            Self::Io => "io_error",
+            Self::EndpointClosed => "endpoint_closed",
+            Self::OwnerDropped => "owner_dropped",
+            Self::Panic => "worker_panic",
+        }
+    }
+}
+
+// The worker closes admission synchronously on unwind. The packet owner releases
+// socket protection only after joining the autonomous work of this capture.
+struct UnexpectedExit<'a> {
+    gate: &'a AtomicBool,
+    suppress_client_aaaa: Option<&'a AtomicBool>,
+    events: &'a TunnelEvents,
+    epoch: Option<u64>,
+    reason: ExitReason,
+}
 impl Drop for UnexpectedExit<'_> {
     fn drop(&mut self) {
-        if let Some(gate) = self.0 {
-            gate.store(false, Ordering::Release);
-            honk_outbound::util::set_protect_policy(honk_outbound::util::ProtectPolicy::Inactive);
+        self.gate.store(false, Ordering::Release);
+        if let Some(policy) = self.suppress_client_aaaa {
+            policy.store(false, Ordering::Relaxed);
+        }
+        if let Some(epoch) = self.epoch {
+            let reason = if thread::panicking() {
+                ExitReason::Panic
+            } else {
+                self.reason
+            };
+            let changed = self.events.state.send_if_modified(|state| {
+                if *state != (TunnelState::Running { epoch }) {
+                    return false;
+                }
+                *state = TunnelState::Failed {
+                    epoch,
+                    reason: reason.state_message().into(),
+                };
+                true
+            });
+            if changed {
+                tracing::error!(
+                    phase = "failed",
+                    reason = reason.audit_code(),
+                    message = "Embedded tunnel state changed"
+                );
+            }
         }
     }
 }
@@ -40,11 +98,12 @@ impl Tunnel {
 
     pub(super) async fn start(
         plane: &mut Option<ControlPlane>,
-        fd: std::os::fd::OwnedFd,
-        mtu: u16,
+        (fd, mtu): (std::os::fd::OwnedFd, u16),
+        suppress_client_aaaa: Option<Arc<AtomicBool>>,
         capacity: usize,
         limit: usize,
         gate: Arc<AtomicBool>,
+        events: Arc<TunnelEvents>,
     ) -> Result<Self, EmbedStartError> {
         let budget = MemoryBudget::new(limit);
         let (scope, owner) = capture_scope_with_output(
@@ -71,39 +130,60 @@ impl Tunnel {
         let (stop, mut stopping) = oneshot::channel();
         let (armed, ready) = oneshot::channel();
         let (activate, mut activated) = oneshot::channel::<()>();
+        let (running, running_ack) = oneshot::channel();
         let worker_ep = endpoints.clone();
         let memory = budget.clone();
         let admission = gate.clone();
         let worker = thread::Builder::new().name("honk-tun-pump".into()).spawn(move || -> anyhow::Result<()> {
             tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
                 let mut pump = TunPump::<false, _, Vec<_>>::from_drivers(fd, mtu, drivers, worker_ep.clone(), id, admission.clone(), &memory)?;
-                let mut unexpected = UnexpectedExit(Some(&admission));
+                let mut unexpected = UnexpectedExit { gate: &admission, suppress_client_aaaa: suppress_client_aaaa.as_deref(), events: &events, epoch: None, reason: ExitReason::Io };
+                if let Some(policy) = unexpected.suppress_client_aaaa {
+                    policy.store(true, Ordering::Relaxed);
+                }
                 let _ = armed.send(());
                 let timer = None;
                 tokio::pin!(timer);
-                let mut opened = false;
+                let mut running = Some(running);
                 let result = loop {
                     tokio::select! {
                         biased;
                         signal = &mut stopping => {
-                            if signal.is_err() { break Err(anyhow::anyhow!("tunnel stop owner dropped")); }
-                            unexpected.0 = None;
-                            break Ok(());
+                            if signal.is_err() {
+                                unexpected.reason = ExitReason::OwnerDropped;
+                                break Err(anyhow::anyhow!(unexpected.reason.state_message()));
+                            }
+                            break Ok(unexpected.epoch.take());
                         },
-                        signal = &mut activated, if !opened => {
-                            if signal.is_err() { break Ok(()); }
-                            opened = true;
+                        signal = &mut activated, if running.is_some() => {
+                            if signal.is_err() { break Ok(None); }
+                            unexpected.epoch = Some(events.activate());
+                            tracing::info!(phase = "started", reason = "activated", message = "Embedded tunnel state changed");
+                            let _ = running.take().unwrap().send(());
+                            #[cfg(test)]
+                            assert!(!events.panic_worker.swap(false, Ordering::Relaxed), "injected tunnel worker panic");
                         },
-                        turn = poll_fn(|cx| pump.poll_turn(cx, timer.as_mut())) => match turn {
+                        turn = poll_fn(|cx| pump.poll_turn(cx, timer.as_mut())), if running.is_none() => match turn {
                             Err(e) => break Err(e),
-                            Ok(()) if worker_ep.is_closing() => break Err(anyhow::anyhow!("packet endpoint closed before stop")),
+                            Ok(()) if worker_ep.is_closing() => {
+                                unexpected.reason = ExitReason::EndpointClosed;
+                                break Err(anyhow::anyhow!(unexpected.reason.state_message()));
+                            }
                             Ok(()) => {},
                         },
                     }
                 };
                 drop(activated);
                 drop(unexpected);
-                result.and(pump.shutdown().await)
+                let cleanup = pump.shutdown().await;
+                if let Ok(Some(_)) = result {
+                    if cleanup.is_ok() {
+                        tracing::info!(phase = "stopped", reason = "requested", message = "Embedded tunnel state changed");
+                    } else {
+                        tracing::error!(phase = "failed", reason = "cleanup_failed", message = "Embedded tunnel state changed");
+                    }
+                }
+                result.and(cleanup)
             })
         });
         let worker = match worker {
@@ -133,6 +213,7 @@ impl Tunnel {
             activate
                 .send(())
                 .map_err(|_| anyhow::anyhow!("packet thread stopped before activation"))?;
+            running_ack.await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -147,16 +228,21 @@ impl Tunnel {
             budget,
         };
         if let Err(e) = start {
-            let (restored, result) = tunnel
+            let (restored, worker, cleanup) = tunnel
                 .stop()
                 .await
                 .map_err(|_| EmbedStartError::internal("packet supervisor panicked"))?;
             *plane = Some(restored);
-            return Err(EmbedStartError::tunnel(&result.err().unwrap_or(e), limit));
+            return Err(EmbedStartError::tunnel(
+                &worker.and(cleanup).err().unwrap_or(e),
+                limit,
+            ));
         }
         Ok(tunnel)
     }
-    pub(super) async fn stop(self) -> anyhow::Result<(ControlPlane, anyhow::Result<()>)> {
+    pub(super) async fn stop(
+        self,
+    ) -> anyhow::Result<(ControlPlane, anyhow::Result<()>, anyhow::Result<()>)> {
         let _ = self.stop.send(());
         let thread = tokio::task::spawn_blocking(move || {
             self.thread
@@ -175,11 +261,8 @@ impl Tunnel {
         };
         Ok((
             plane,
-            thread
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r)
-                .and(owner)
-                .and(released),
+            thread.map_err(anyhow::Error::from).and_then(|r| r),
+            owner.and(released),
         ))
     }
 }

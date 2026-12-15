@@ -30,7 +30,7 @@ use crate::{
     control::ReloadOutcome,
     subscription::{
         SubscriptionMergeReply, SubscriptionSupervisorHandle,
-        supervisor::{ProviderLoad, RefreshRefusal, RefreshReport},
+        supervisor::{ProviderLoad, RefreshRefusal, RefreshReport, RefreshState},
     },
 };
 
@@ -42,6 +42,9 @@ pub(crate) struct Provider {
     url_redacted: Option<String>,
     format: Option<&'static str>,
     user_agent: Option<String>,
+    update_interval: Option<u64>,
+    refreshing: bool,
+    refresh_operation_id: Option<String>,
     node_count: usize,
     updated_at: Option<String>,
     expires_at: Option<String>,
@@ -49,6 +52,28 @@ pub(crate) struct Provider {
     status: &'static str,
     last_error: Option<ProviderError>,
     download: Option<Value>,
+    source: Option<ProviderSource>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ProviderSource {
+    #[serde(flatten)]
+    declaration: super::config::DeclarationSource,
+    ua_span: Option<honk_config::parser::source_edit::SourceSpan>,
+}
+
+impl ProviderSource {
+    fn from_ordinal(
+        accepted: &crate::configuration::Accepted,
+        ordinal: usize,
+        row: &Subscription,
+    ) -> Option<Self> {
+        let loc = accepted.subscription_location(ordinal, row)?;
+        Some(Self {
+            declaration: accepted.declaration(loc.declaration),
+            ua_span: loc.ua_span,
+        })
+    }
 }
 
 impl std::fmt::Debug for Provider {
@@ -101,6 +126,9 @@ impl Provider {
             url_redacted: None,
             format: None,
             user_agent: None,
+            update_interval: None,
+            refreshing: false,
+            refresh_operation_id: None,
             node_count,
             updated_at: None,
             expires_at: None,
@@ -108,6 +136,7 @@ impl Provider {
             status: "ok",
             last_error: None,
             download: None,
+            source: None,
         }
     }
 
@@ -118,6 +147,7 @@ impl Provider {
         group_id: impl Fn(&str) -> Option<String>,
     ) -> Self {
         Self {
+            source: None,
             id: subscription.id.to_string(),
             name: subscription.name.clone(),
             kind: "subscription",
@@ -128,6 +158,12 @@ impl Provider {
             user_agent: Some(
                 crate::subscription::effective_subscription_user_agent(subscription).to_owned(),
             ),
+            update_interval: Some(subscription.update_interval),
+            refreshing: load.refresh.is_some(),
+            refresh_operation_id: load
+                .refresh
+                .and_then(RefreshState::operation_id)
+                .map(|id| id.to_string()),
             node_count,
             updated_at: load.updated_at.map(timestamp),
             expires_at: load
@@ -164,13 +200,17 @@ impl Provider {
                     .fetch
                     .as_ref()
                     .map(|failure| {
-                        json!({
+                        let mut details = json!({
                             "stage": failure.stage,
                             "node": failure.via.as_ref().map(|via| &via.node),
                             "group_id": failure.via.as_ref()
                                 .and_then(|via| via.group.as_deref())
                                 .and_then(&group_id),
-                        })
+                        });
+                        if let Some(fact) = failure.socket_error {
+                            details["socket_error"] = json!(fact);
+                        }
+                        details
                     })
                     .or_else(|| rejection_details(load.rejection)),
             }),
@@ -182,15 +222,7 @@ impl Provider {
         }
     }
 
-    fn mask_listener_secrets(
-        mut self,
-        config: &honk_config::Config,
-        sources: Option<&super::config::ConfigService>,
-    ) -> Self {
-        let secrets = match sources {
-            Some(sources) => sources.secrets_with(config),
-            None => super::secrets::ListenerSecrets::from_config(config),
-        };
+    fn mask_listener_secrets(mut self, secrets: &super::secrets::ListenerSecrets) -> Self {
         for value in std::iter::once(&mut self.name)
             .chain(self.url_redacted.iter_mut())
             .chain(self.user_agent.iter_mut())
@@ -214,8 +246,15 @@ impl Provider {
         size_of::<Self>()
             + self.id.capacity()
             + self.name.capacity()
+            + self.source.as_ref().map_or(0, |s| {
+                s.declaration.source_id.capacity() + s.declaration.content_sha256.capacity()
+            })
             + self.url_redacted.as_ref().map_or(0, String::capacity)
             + self.user_agent.as_ref().map_or(0, String::capacity)
+            + self
+                .refresh_operation_id
+                .as_ref()
+                .map_or(0, String::capacity)
             + self.updated_at.as_ref().map_or(0, String::capacity)
             + self.expires_at.as_ref().map_or(0, String::capacity)
             + self.traffic.as_ref().map_or(0, |traffic| {
@@ -309,14 +348,14 @@ impl ProviderApi {
     }
 
     pub(crate) fn set_auto_update(&self, enabled: bool) {
-        if let Some(current) = self.auto_update.read().as_ref() {
-            current.store(enabled, Ordering::Release);
-            return;
-        }
         let mut flag = self.auto_update.write();
-        match flag.as_ref() {
-            Some(current) => current.store(enabled, Ordering::Release),
-            None => *flag = Some(Arc::new(AtomicBool::new(enabled))),
+        if let Some(current) = flag.as_ref() {
+            current.store(enabled, Ordering::Release);
+        } else {
+            *flag = Some(Arc::new(AtomicBool::new(enabled)));
+        }
+        if let Some(supervisor) = self.supervisor.read().as_ref() {
+            supervisor.commands.schedule_changed.notify_one();
         }
     }
 
@@ -328,6 +367,7 @@ impl ProviderApi {
                 .auto_update
                 .store(previous.load(Ordering::Acquire), Ordering::Release);
         }
+        supervisor.schedule_changed.notify_one();
         *self.supervisor.write() = Some(AttachedProvider {
             commands: supervisor,
             caches,
@@ -335,12 +375,17 @@ impl ProviderApi {
     }
 
     /// `create_options` gives the value an omitted field takes, so it reports
-    /// the `assets.subscription` defaults over the built-in ones.
-    pub(crate) fn capability(&self, assets: &honk_config::assets::AssetsConfig) -> Value {
+    /// the asset defaults over the built-in ones.
+    pub(crate) fn capability(
+        &self,
+        assets: &honk_config::assets::AssetsConfig,
+        secrets: &super::secrets::ListenerSecrets,
+    ) -> Value {
         let base = assets.subscription_base();
         let mut create_options = json!({
             "update_interval": base.update_interval,
-            "user_agent": crate::subscription::effective_subscription_user_agent(&base),
+            "user_agent": secrets.mask_borrowed(crate::subscription::effective_subscription_user_agent(&base)),
+            "route": if assets.route.is_empty() { "routing".into() } else { secrets.mask_borrowed(&assets.route) },
         });
         if self.caches() {
             create_options["cache"] = json!(base.cache);
@@ -386,20 +431,34 @@ pub(super) async fn list(
                 .map(|attached| attached.commands.clone()),
         )
     };
-    if config
-        .subscriptions
-        .iter()
-        .fold(0usize, |bytes, subscription| {
-            bytes
-                .saturating_add(size_of::<Provider>() + 256)
-                .saturating_add(subscription.name.len())
-                .saturating_add(subscription.url.len())
-                .saturating_add(
-                    crate::subscription::effective_subscription_user_agent(subscription).len(),
-                )
-        })
-        >= MAX_SNAPSHOT_BYTES
-    {
+    let sources = &state.observation.configuration;
+    let secrets = sources.secrets_with(&config);
+    let authority = sources.sources.accepted.read();
+    let accepted = authority.as_ref();
+    let mut estimate =
+        config
+            .subscriptions
+            .iter()
+            .enumerate()
+            .fold(0usize, |bytes, (ordinal, subscription)| {
+                let extra = accepted
+                    .and_then(|a| {
+                        a.subscription_location(ordinal, subscription).map(|s| {
+                            let i = s.declaration.source_index;
+                            a.ids[&a.update.sources[i].path].len() + a.hashes[i].len()
+                        })
+                    })
+                    .unwrap_or(0);
+                bytes
+                    .saturating_add(extra)
+                    .saturating_add(size_of::<Provider>() + 256)
+                    .saturating_add(subscription.name.len())
+                    .saturating_add(subscription.url.len())
+                    .saturating_add(
+                        crate::subscription::effective_subscription_user_agent(subscription).len(),
+                    )
+            });
+    if estimate >= MAX_SNAPSHOT_BYTES {
         return Err(snapshot_unavailable(id));
     }
     let mut counts: HashMap<_, usize> = config.subscriptions.iter().map(|s| (s.id, 0)).collect();
@@ -417,16 +476,23 @@ pub(super) async fn list(
         + inline.retained_bytes();
     let mut rows = Vec::with_capacity(config.subscriptions.len() + 1);
     rows.push(inline);
-    for subscription in &config.subscriptions {
+    for (ordinal, subscription) in config.subscriptions.iter().enumerate() {
         let load = supervisor
             .as_ref()
             .map(|owner| {
                 crate::subscription::supervisor::ProviderLoad::from((owner.as_ref(), subscription))
             })
             .unwrap_or_default();
+        if matches!(load.refresh, Some(RefreshState::Manual(_))) {
+            estimate = estimate.saturating_add(uuid::fmt::Hyphenated::LENGTH);
+            if estimate >= MAX_SNAPSHOT_BYTES {
+                return Err(snapshot_unavailable(id));
+            }
+        }
         let group_id = |name: &str| identity.groups.get(name).cloned();
-        let row = Provider::observed(subscription, load, counts[&subscription.id], group_id)
-            .mask_listener_secrets(&config, Some(&state.observation.configuration));
+        let mut row = Provider::observed(subscription, load, counts[&subscription.id], group_id)
+            .mask_listener_secrets(&secrets);
+        row.source = accepted.and_then(|a| ProviderSource::from_ordinal(a, ordinal, subscription));
         bytes += row.retained_bytes();
         if bytes > MAX_SNAPSHOT_BYTES {
             return Err(snapshot_unavailable(id));
@@ -487,7 +553,11 @@ pub(super) fn provider_value(
     sources: Option<&super::config::ConfigService>,
     group_id: impl Fn(&str) -> Option<String>,
 ) -> Option<Value> {
-    let subscription = config.subscriptions.iter().find(|s| s.id == provider_id)?;
+    let (ordinal, subscription) = config
+        .subscriptions
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.id == provider_id)?;
     let load = supervisor
         .map(|s| crate::subscription::supervisor::ProviderLoad::from((s.as_ref(), subscription)))
         .unwrap_or_default();
@@ -496,11 +566,16 @@ pub(super) fn provider_value(
         .iter()
         .filter(|node| node.subscription_id == Some(provider_id))
         .count();
-    serde_json::to_value(
-        Provider::observed(subscription, load, count, group_id)
-            .mask_listener_secrets(config, sources),
-    )
-    .ok()
+    let secrets = sources.map_or_else(
+        || super::secrets::ListenerSecrets::from_config(config),
+        |s| s.secrets_with(config),
+    );
+    let mut row =
+        Provider::observed(subscription, load, count, group_id).mask_listener_secrets(&secrets);
+    row.source = sources.and_then(|s| {
+        ProviderSource::from_ordinal(s.sources.accepted.read().as_ref()?, ordinal, subscription)
+    });
+    serde_json::to_value(row).ok()
 }
 
 pub(super) async fn refresh(
@@ -567,7 +642,7 @@ pub(super) async fn refresh(
             let group_id =
                 |name: &str| super::geodata::group_id(&state.observation.core.catalog, name);
             let display = Provider::observed(&subscription, ProviderLoad::default(), 0, group_id)
-                .mask_listener_secrets(&config, Some(&state.observation.configuration));
+                .mask_listener_secrets(&state.observation.configuration.secrets_with(&config));
             Ok((subscription, supervisor, display))
         }
         .await;
@@ -604,8 +679,12 @@ pub(crate) struct RefreshOperation {
 }
 
 impl RefreshReport for RefreshOperation {
-    fn accept(&self) {
-        self.operations.accept(&self.reservation.id);
+    fn operation_id(&self) -> Uuid {
+        Uuid::parse_str(&self.reservation.id).expect("generated operation UUID")
+    }
+    fn accept(&self, provider: Uuid) {
+        self.operations
+            .accept_with_target(&self.reservation.id, Some(provider));
     }
     fn running(&self) {
         self.operations.running(&self.reservation.id);
@@ -648,7 +727,13 @@ impl RefreshReport for RefreshOperation {
                     code,
                     error_message(code)
                         .unwrap_or("Provider refresh did not complete successfully."),
-                    None,
+                    load.fetch.as_ref().and_then(|f| match f.socket_error {
+                        Some(fact) => Some(json!({"stage": f.stage, "socket_error": fact})),
+                        None if f.stage == crate::subscription::REDIRECT_DOWNGRADE => {
+                            Some(json!({"stage":f.stage}))
+                        }
+                        None => None,
+                    }),
                 );
             }
         }
@@ -659,7 +744,7 @@ impl From<RefreshRefusal> for ApiError {
     fn from(refusal: RefreshRefusal) -> Self {
         match refusal {
             RefreshRefusal::NotRefreshable => not_refreshable(),
-            RefreshRefusal::Busy => busy(),
+            RefreshRefusal::Busy(operation_id) => busy(operation_id),
             RefreshRefusal::Unavailable => unavailable(),
         }
     }
@@ -674,13 +759,17 @@ fn unavailable() -> ApiError {
     )
     .with_retry_after(1)
 }
-fn busy() -> ApiError {
-    ApiError::new(
+fn busy(operation_id: Option<Uuid>) -> ApiError {
+    let error = ApiError::new(
         StatusCode::CONFLICT,
         ErrorCode::StateConflict,
         "A refresh for this provider is already in flight.",
         None,
-    )
+    );
+    match operation_id {
+        Some(id) => error.with_details(json!({"operation_id": id})),
+        None => error,
+    }
 }
 fn not_refreshable() -> ApiError {
     ApiError::new(

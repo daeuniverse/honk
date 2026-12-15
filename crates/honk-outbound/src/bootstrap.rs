@@ -390,10 +390,11 @@ impl Round<'_> {
     async fn exchange_tcp(&self, query: &[u8]) -> io::Result<Vec<u8>> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         self.charge()?;
-        let mut stream = crate::util::connect_marked_addr(
+        let mut stream = crate::util::connect_marked_addr_observed(
             self.resolver.server,
             Some(crate::util::bypass_mark()),
             self.deadline.saturating_duration_since(Instant::now()),
+            crate::util::TcpPeer::Resolver,
         )
         .await?;
         stream

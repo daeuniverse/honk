@@ -127,29 +127,36 @@ impl TraceInput {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct RuleSource {
     file: String,
-    source_id: String,
+    #[serde(flatten)]
+    declaration: super::config::DeclarationSource,
     line: usize,
     column: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    span: Option<std::ops::Range<usize>>,
+    byte_span: Option<std::ops::Range<usize>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     segments: Vec<std::ops::Range<usize>>,
 }
 
 /// Split an accepted rule location into its public source and its expression.
 pub(crate) fn located(
-    (source_id, file, location): super::config::LocatedRule,
+    super::config::LocatedRule {
+        declaration,
+        file,
+        byte_span,
+        segments,
+        expression,
+    }: super::config::LocatedRule,
 ) -> (RuleSource, String) {
     (
         RuleSource {
             file,
-            source_id,
-            line: location.line,
-            column: location.column,
-            span: (!location.segments.is_empty()).then_some(location.span),
-            segments: location.segments,
+            line: declaration.span.start_line,
+            column: declaration.span.start_column,
+            declaration,
+            byte_span,
+            segments,
         },
-        location.expression,
+        expression,
     )
 }
 
@@ -183,6 +190,7 @@ pub(crate) struct RuleList {
     pub(crate) generation_id: String,
     pub(crate) rules: Vec<RoutingRule>,
     pub(crate) fallback: RuleFallback,
+    fallback_anchor: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -218,7 +226,7 @@ async fn evaluate_current(
         let mut evaluation = evaluate(router, &state.instance_id, generation, input, deadline, id)?;
         for (evaluated, compiled) in evaluation.rules.iter_mut().zip(router.compiled_routes()) {
             check_deadline(deadline, id)?;
-            if let Some((_, _, source)) = state
+            if let Some(source) = state
                 .observation
                 .configuration
                 .rule_source(Some(compiled.source_index))
@@ -288,7 +296,7 @@ pub(super) async fn rules(
         let router = &published.router;
         let generation = published.generation;
         let slot_count = router.route_count() + 1;
-        let result = dictionary(
+        let mut result = dictionary(
             router,
             &state.instance_id,
             generation,
@@ -302,6 +310,10 @@ pub(super) async fn rules(
                     .map(located)
             },
         )?;
+        result.fallback_anchor = state
+            .observation
+            .configuration
+            .fallback_anchor(|i| i.routing.fallback_anchor);
         Ok::<_, ApiError>((result, generation, slot_count))
     })
     .await
@@ -375,6 +387,7 @@ fn dictionary(
             outbound: router.fallback().outbound.clone(),
             source: rules.last().and_then(|r| r.source.clone()),
         },
+        fallback_anchor: None,
         rules,
     })
 }

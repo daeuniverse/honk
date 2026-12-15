@@ -605,6 +605,69 @@ impl GroupManager {
         )
     }
 
+    /// A diagnostic may dial only an unambiguous, fully composed TCP target.
+    pub fn peek_tcp_target(&self, name: &str, family: IpVersion) -> Option<OwnedTarget> {
+        let entry = self.groups.get(name)?;
+        let network = SelectionNetwork::Tcp;
+        let context = ScoreSelectionContext::aggregate(network, ProbeDomain::Tcp, family);
+        let selector = self.selector_choice.read();
+        let rules = score::selection::ScoreSelectionRules {
+            cold_urltest: true,
+            routes: entry.routes,
+            selector: Some(&selector),
+            ..Default::default()
+        };
+        let (_, candidates) = self.selection_candidates_for_entry(
+            &entry.group,
+            Some(&entry.idle_activity),
+            &context,
+            (&mut Vec::new(), None),
+            0,
+            SelectionEffects::Peek,
+            rules,
+        );
+        let [candidate] = candidates.as_slice() else {
+            return None;
+        };
+        let (_, groups) = candidate.selection_chain.split_last()?;
+        for &tag in groups {
+            let group = self.groups.get(tag)?;
+            if self
+                .selector_member_in(&group.group, network, &selector)
+                .is_some()
+            {
+                continue;
+            }
+            match group.group.policy {
+                GroupPolicy::LoadBalance => return None,
+                GroupPolicy::URLTest if tag != name => {
+                    let (_, choices) = self.selection_candidates_for_entry(
+                        &group.group,
+                        Some(&group.idle_activity),
+                        &context,
+                        (&mut Vec::new(), None),
+                        0,
+                        SelectionEffects::Peek,
+                        rules,
+                    );
+                    if choices.len() != 1 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let target = if entry.routes {
+            self.routed_chain(candidate, network)?
+        } else {
+            Target::node(candidate.node)
+        };
+        let collapse = target.collapse(candidate.node, candidate.exit_on_path);
+        let mut owned = self.own_target(target);
+        owned.collapse = collapse;
+        Some(owned)
+    }
+
     fn selection_plan_for_domain_with_effects(
         &self,
         group_name: &str,

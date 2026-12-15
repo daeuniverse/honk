@@ -1,0 +1,184 @@
+//! Parse share links without installing nodes, opening sockets or logging submitted text.
+
+use axum::{
+    extract::Request,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use honk_config::node::Node;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+use super::{
+    ApiError, ErrorCode, body, config,
+    secrets::{ListenerSecrets, visit_node_credentials},
+};
+
+pub(crate) const PATH: &str = "/api/v1/x-honk/nodes/preview";
+pub(super) const MAX_PREVIEW_LINES: usize = 1024;
+const WARNINGS_PER_LINE: usize = 8;
+const MAX_WARNINGS: usize = 128;
+const MAX_NAME_BYTES: usize = 128;
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Input {
+    text: String,
+}
+
+#[derive(Serialize)]
+struct Importable {
+    line: usize,
+    name: String,
+    protocol: &'static str,
+    warnings: Vec<&'static str>,
+}
+#[derive(Serialize)]
+struct Skipped {
+    line: usize,
+    code: &'static str,
+}
+#[derive(Default, Serialize)]
+struct Preview {
+    importable: Vec<Importable>,
+    skipped: Vec<Skipped>,
+    importable_count: usize,
+    skipped_count: usize,
+    warnings_truncated: bool,
+}
+
+fn redact_name(
+    row: &mut Importable,
+    secrets: &ListenerSecrets,
+    credentials: Option<&aho_corasick::AhoCorasick>,
+) {
+    let name = row.name.trim();
+    if name.is_empty()
+        || name.len() > MAX_NAME_BYTES
+        || row.name.chars().any(char::is_control)
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_'))
+        || name.split_whitespace().any(|word| {
+            word.is_ascii() && (word.len() >= 32 || super::geodata::looks_like_token(word))
+        })
+        || secrets.contains(&row.name)
+        || credentials.is_none_or(|patterns| patterns.is_match(name))
+    {
+        row.name = format!("{}-{}", row.protocol, row.line);
+    } else if name.len() != row.name.len() {
+        row.name = name.to_owned();
+    }
+}
+
+fn preview(text: &str, secrets: &ListenerSecrets) -> Result<Preview, ApiError> {
+    let mut result = Preview::default();
+    let mut remaining = MAX_WARNINGS;
+    let mut credentials = HashSet::<String>::new();
+    for (index, text) in text.lines().enumerate() {
+        if index >= MAX_PREVIEW_LINES {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ErrorCode::UnsupportedValue,
+                "Preview exceeds the physical line limit",
+                None,
+            ));
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let line = index + 1;
+        let mut warnings = Vec::new();
+        let mut truncated = false;
+        match Node::from_share_link_with_detailed_diagnostics_emit(text, &mut |notice| {
+            if warnings.len() < WARNINGS_PER_LINE.min(remaining) {
+                warnings.push(notice.code);
+            } else {
+                truncated = true;
+            }
+        }) {
+            Ok(node) => {
+                remaining -= warnings.len();
+                result.warnings_truncated |= truncated;
+                visit_node_credentials(&node, |value| {
+                    if value.len() <= MAX_NAME_BYTES && !credentials.contains(value.as_ref()) {
+                        credentials.insert(value.into_owned());
+                    }
+                });
+                let protocol = node.protocol().as_str();
+                result.importable.push(Importable {
+                    line,
+                    name: node.name,
+                    protocol,
+                    warnings,
+                });
+            }
+            Err(error) => result.skipped.push(Skipped {
+                line,
+                code: error.diagnostic.code,
+            }),
+        }
+    }
+    let patterns = aho_corasick::AhoCorasick::new(&credentials).ok();
+    for row in &mut result.importable {
+        redact_name(row, secrets, patterns.as_ref());
+    }
+    result.importable_count = result.importable.len();
+    result.skipped_count = result.skipped.len();
+    Ok(result)
+}
+
+pub(crate) async fn serve(
+    request: Request,
+    secrets: &ListenerSecrets,
+) -> Result<Response, ApiError> {
+    config::json_type(&request)?;
+    let bytes = body::buffered(request.into_body()).await;
+    let input: Input = body::decode(&bytes, || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidRequest,
+            "Invalid node preview request",
+            None,
+        )
+    })?;
+    let bytes = serde_json::to_vec(&preview(&input.text, secrets)?)
+        .expect("preview contains only JSON scalars and arrays");
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::UnsupportedValue,
+            "Preview exceeds the response byte limit",
+            None,
+        ));
+    }
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_does_not_echo_another_lines_short_password() {
+        let password = "aBx9";
+        let source = format!(
+            "trojan://{password}@example.invalid:443#first\nsocks5://127.0.0.1:1080#name-{password}"
+        );
+        let secrets = ListenerSecrets::empty();
+        let result = preview(&source, &secrets).unwrap();
+        assert_eq!(result.importable[1].name, "socks5-2");
+        assert!(!serde_json::to_string(&result).unwrap().contains(password));
+        let reversed = source.lines().rev().collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            preview(&reversed, &secrets).unwrap().importable[0].name,
+            "socks5-1"
+        );
+    }
+}

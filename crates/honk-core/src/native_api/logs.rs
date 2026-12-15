@@ -4,7 +4,7 @@ use std::{
     fmt,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::SystemTime,
 };
@@ -35,6 +35,61 @@ use super::{
 pub(super) const MAX_RECORDS: usize = 512;
 const WITHHELD: &str = "[message withheld: not audited for native disclosure]";
 const LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
+
+const DIAL_TARGET: &str = "honk_core::control::connection";
+const DIAL_COOLDOWN_NS: u64 = 500_000_000;
+static NEXT_DIAL_AUDIT: AtomicU64 = AtomicU64::new(0);
+
+fn dial_audit_at(now: u64, next: &AtomicU64, protocol: &'static str, error: &anyhow::Error) {
+    let deadline = next.load(Ordering::Relaxed);
+    if now < deadline
+        || next
+            .compare_exchange(
+                deadline,
+                now.saturating_add(DIAL_COOLDOWN_NS),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+    {
+        return;
+    }
+    let socket = honk_outbound::socket_error::PhysicalSocketError::extract(error.as_ref());
+    let reason = if socket.is_some() {
+        "os_error"
+    } else {
+        match error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind)
+        {
+            Some(std::io::ErrorKind::TimedOut) => "timeout",
+            Some(std::io::ErrorKind::ConnectionRefused) => "refused",
+            _ => "dial_failed",
+        }
+    };
+    tracing::debug!(target: DIAL_TARGET, protocol, reason, os_error = socket.map(|s| os_error_code(s.os_error)), message = "Outbound dial failed");
+}
+
+pub(crate) fn audit_dial_failure(protocol: &'static str, error: &anyhow::Error) {
+    use nix::sys::time::TimeValLike;
+    if let Ok(now) = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC) {
+        dial_audit_at(
+            now.num_nanoseconds() as u64,
+            &NEXT_DIAL_AUDIT,
+            protocol,
+            error,
+        );
+    }
+}
+
+pub(crate) fn os_error_code(error: honk_outbound::socket_error::SocketOsError) -> &'static str {
+    use honk_outbound::socket_error::SocketOsError::*;
+    match error {
+        PermissionDenied => "permission_denied",
+        NetworkUnreachable => "network_unreachable",
+        HostUnreachable => "host_unreachable",
+    }
+}
 
 #[derive(serde::Serialize)]
 struct LogRecord {
@@ -165,9 +220,12 @@ impl LogStore {
             return;
         }
         let ts = timestamp(SystemTime::now());
-        let mut projection = Projection::default();
+        let mut projection = Projection {
+            target: metadata.target(),
+            ..Default::default()
+        };
         event.record(&mut projection);
-        let (message, fields) = projection.finish(metadata.target());
+        let (message, fields) = projection.finish();
         let level = severity(metadata.level());
         let payload = LogRecord {
             ts,
@@ -363,12 +421,14 @@ where
 
 #[derive(Default)]
 struct Projection {
+    target: &'static str,
     message: Option<&'static str>,
     nodes: Option<u64>,
     tcp: Option<bool>,
     udp: Option<bool>,
     status: Option<u64>,
     reason: Option<WriteRefusal>,
+    labels: Map<String, Value>,
     withheld: bool,
 }
 
@@ -382,10 +442,21 @@ impl Visit for Projection {
     fn record_str(&mut self, field: &Field, value: &str) {
         match field.name() {
             "message" => self.message = audited_message(value),
-            "reason" if WriteRefusal::parse(value).is_some() => {
+            "reason" if self.target == "honk_core::native_api::security" => {
                 self.reason = WriteRefusal::parse(value);
+                self.withheld |= self.reason.is_none();
             }
-            _ => self.withheld = true,
+            key => {
+                if let Some(label) = audit_labels(self.target, key)
+                    .iter()
+                    .copied()
+                    .find(|&s| s == value)
+                {
+                    self.labels.insert(key.to_owned(), json!(label));
+                } else {
+                    self.withheld = true;
+                }
+            }
         }
     }
 
@@ -403,6 +474,63 @@ impl Visit for Projection {
             "udp" => self.udp = Some(value),
             _ => self.withheld = true,
         }
+    }
+}
+
+const SUBSCRIPTION_TARGET: &str = "honk_core::subscription::supervisor";
+const GEO_TARGET: &str = "honk_core::routing::geo";
+const GEO_UPDATE_TARGET: &str = "honk_core::native_api::config::coordinator::geodata";
+const TUNNEL_TARGET: &str = "honk_core::embed::tunnel";
+
+fn audit_labels(target: &str, field: &str) -> &'static [&'static str] {
+    match (target, field) {
+        (DIAL_TARGET, "protocol") => &["tcp", "udp"],
+        (DIAL_TARGET, "reason") => &["timeout", "refused", "os_error", "dial_failed"],
+        (DIAL_TARGET | SUBSCRIPTION_TARGET, "os_error") => &[
+            "permission_denied",
+            "network_unreachable",
+            "host_unreachable",
+        ],
+        (SUBSCRIPTION_TARGET, "code") => &["fetch_failed", "route_unavailable"],
+        (SUBSCRIPTION_TARGET, "stage") => &[
+            "redirect_downgrade",
+            "parse_failed",
+            "download_timeout",
+            "asset_too_large",
+            "resolution_failed",
+            "connection_failed",
+            "tls_failed",
+            "route_blocked",
+            "bootstrap_unavailable",
+            "http_failed",
+            "http_not_found",
+            "http_status_rejected",
+            "content_encoding_rejected",
+            "invalid_source",
+        ],
+        (GEO_TARGET, "reason") => &[
+            "asset_missing",
+            "read_failed",
+            "invalid_geosite",
+            "invalid_geoip",
+            "empty_geosite",
+            "empty_geoip",
+            "invalid_entry",
+            "duplicate_geosite",
+            "duplicate_geoip",
+        ],
+        (GEO_UPDATE_TARGET, "diagnostic_code") => &["checksum_failed", "geodata_update_failed"],
+        (TUNNEL_TARGET, "phase") => &["started", "stopped", "failed"],
+        (TUNNEL_TARGET, "reason") => &[
+            "activated",
+            "requested",
+            "io_error",
+            "endpoint_closed",
+            "worker_panic",
+            "owner_dropped",
+            "cleanup_failed",
+        ],
+        _ => &[],
     }
 }
 
@@ -425,19 +553,31 @@ fn audited_message(message: &str) -> Option<&'static str> {
         "Standalone DNS listener started" => Some("Standalone DNS listener started"),
         "native API listener ready" => Some("native API listener ready"),
         "native HTTP request" => Some("native HTTP request"),
+        "Outbound dial failed" => Some("Outbound dial failed"),
+        "Subscription refresh failed; keeping active nodes" => {
+            Some("Subscription refresh failed; keeping active nodes")
+        }
+        "Geo asset warning" => Some("Geo asset warning"),
+        "Geodata update failed" => Some("Geodata update failed"),
+        "TUN owner failed closed" => Some("TUN owner failed closed"),
+        "Embedded tunnel state changed" => Some("Embedded tunnel state changed"),
         _ => None,
     }
 }
 
 impl Projection {
-    fn finish(self, target: &str) -> (&'static str, Option<Map<String, Value>>) {
+    fn finish(self) -> (&'static str, Option<Map<String, Value>>) {
         let Some(message) = self.message else {
             return (WITHHELD, None);
         };
-        let allowed = match target {
-            "honk_core::native_api::server" => {
-                message.starts_with("native HTTP ") && message != "native HTTP request"
-            }
+        let allowed = match self.target {
+            "honk_core::native_api::server" => matches!(
+                message,
+                "native HTTP supervisor failed"
+                    | "native HTTP sampler stopped unexpectedly"
+                    | "native HTTP connection task failed"
+                    | "native HTTP listener failed"
+            ),
             "honk_core::control::runtime" => matches!(
                 message,
                 "Publishing accepted subscription body"
@@ -450,12 +590,18 @@ impl Projection {
             "honk_core::native_api::security" => {
                 message == "native HTTP request" && self.reason.is_some()
             }
+            DIAL_TARGET => message == "Outbound dial failed",
+            SUBSCRIPTION_TARGET => message == "Subscription refresh failed; keeping active nodes",
+            GEO_TARGET => message == "Geo asset warning",
+            GEO_UPDATE_TARGET => message == "Geodata update failed",
+            "honk_core::tun::linux" => message == "TUN owner failed closed",
+            TUNNEL_TARGET => message == "Embedded tunnel state changed",
             _ => false,
         };
         if !allowed {
             return (WITHHELD, None);
         }
-        let mut fields = Map::new();
+        let mut fields = self.labels;
         if message == "Publishing accepted subscription body"
             && let Some(nodes) = self.nodes
         {
@@ -478,6 +624,7 @@ impl Projection {
             }
         }
         if self.withheld
+            || (self.reason.is_some() && message != "native HTTP request")
             || (self.status.is_some() && message != "native HTTP request")
             || (self.nodes.is_some() && message != "Publishing accepted subscription body")
             || ((self.tcp.is_some() || self.udp.is_some())

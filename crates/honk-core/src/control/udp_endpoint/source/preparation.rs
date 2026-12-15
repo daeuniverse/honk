@@ -151,6 +151,7 @@ impl SourcePreparation {
                                 );
                                 entry.insert(Arc::clone(&owner));
                                 drop(tasks);
+                                pool.foreign_replies.janitor_work.notify_one();
                                 return Ok(SourceAttachment {
                                     owner,
                                     committed: false,

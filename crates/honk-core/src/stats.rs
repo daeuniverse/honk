@@ -1019,6 +1019,9 @@ pub struct StatsManager {
     tcp: TcpStats,
     #[cfg(target_os = "linux")]
     xdp: parking_lot::RwLock<Option<Arc<xdp::Diagnostics>>>,
+    #[cfg(feature = "native-api")]
+    pub(crate) socket_errors:
+        std::sync::OnceLock<std::sync::Weak<crate::native_api::events::SocketErrorEmitter>>,
     /// Warm-reason attribution bits per node id, pruned at snapshot time to
     /// nodes that still hold warm resources.
     warm_marks: DashMap<uuid::Uuid, AtomicU8>,
@@ -1097,7 +1100,26 @@ impl StatsManager {
             tcp: TcpStats::default(),
             #[cfg(target_os = "linux")]
             xdp: parking_lot::RwLock::new(None),
+            #[cfg(feature = "native-api")]
+            socket_errors: Default::default(),
             warm_marks: DashMap::new(),
+        }
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) fn report_socket_error(&self, error: &(dyn std::error::Error + 'static)) {
+        if let Some(fact) = honk_outbound::socket_error::PhysicalSocketError::extract(error) {
+            self.report_physical_failure(fact);
+        }
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) fn report_physical_failure(
+        &self,
+        fact: honk_outbound::socket_error::PhysicalSocketError,
+    ) {
+        if let Some(emitter) = self.socket_errors.get().and_then(std::sync::Weak::upgrade) {
+            emitter.report(fact);
         }
     }
 
@@ -1559,6 +1581,22 @@ impl StatsManager {
             .entry(outbound.to_owned())
             .or_default()
             .add_bytes(tx, rx);
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) fn connection_totals(&self) -> Option<u64> {
+        self.counters
+            .by_kind
+            .iter()
+            .flat_map(|trackers| trackers.iter())
+            .try_fold(0u64, |sum, tracker| {
+                sum.checked_add(tracker.total_connections.load(Ordering::Relaxed))
+            })
+    }
+
+    #[cfg(feature = "native-api")]
+    pub(crate) fn counter_since(&self) -> std::time::SystemTime {
+        self.counters.since
     }
 
     /// Record an error on an outbound.

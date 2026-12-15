@@ -189,6 +189,10 @@ impl UdpEndpointPool {
         if !self.has_completed_tasks() {
             return;
         }
+        self.reap_registered_tasks();
+    }
+
+    pub(super) fn reap_registered_tasks(&self) {
         for registry in [&self.slow_tasks, &self.drivers, &self.source_tasks] {
             let mut registry = registry.lock();
             while let Some(result) = registry.try_join_next() {

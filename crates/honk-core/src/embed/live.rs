@@ -1,4 +1,4 @@
-use super::{EmbedOptions, EmbedStartError, TunnelConfig, tunnel::Tunnel};
+use super::{EmbedOptions, EmbedStartError, TunnelConfig, WorkerExited, tunnel::Tunnel};
 use crate::{
     control::{
         EnginePhase, ResourceBudget,
@@ -43,10 +43,21 @@ pub(super) struct Live {
     pub(super) router: axum::Router,
     fallback: Vec<std::net::SocketAddr>,
     gate: Arc<AtomicBool>,
+    pub(super) suppress_client_aaaa: Arc<AtomicBool>,
     udp_capacity: usize,
     limit: usize,
     store: Arc<crate::native_api::store::DbStore>,
 }
+fn stop_result(
+    worker: anyhow::Result<()>,
+    cleanup: anyhow::Result<()>,
+    usage: anyhow::Result<()>,
+    net: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    cleanup.and(usage).and(net)?;
+    worker.map_err(|error| anyhow::Error::new(WorkerExited(error)))
+}
+
 impl Live {
     pub(super) async fn new(
         database: DatabaseStartup,
@@ -67,6 +78,7 @@ impl Live {
             store,
             std::mem::take(&mut diagnostics),
             auto,
+            false,
             true,
         )
         .await?;
@@ -130,9 +142,8 @@ impl Live {
                 return Err(e);
             }
         };
-        bootstrap::set_node_host_resolver(Some(crate::dns::node_host::resolver(
-            &plane.dns_service(),
-        )));
+        let dns_service = plane.dns_service();
+        bootstrap::set_node_host_resolver(Some(crate::dns::node_host::resolver(&dns_service)));
         subscriptions.route_through(crate::download_route::SharedOutbounds {
             published: plane.published(),
             proxy_registry: plane.proxy_registry(),
@@ -167,6 +178,7 @@ impl Live {
             router,
             commands,
             gate,
+            suppress_client_aaaa: dns_service.suppress_client_aaaa,
             fallback: options.fallback_dns.clone(),
             store: database.store,
             background,
@@ -215,7 +227,11 @@ impl Live {
             .map_err(|_| anyhow::anyhow!("embedded command receiver closed"))?;
         Ok(rx.await?)
     }
-    pub(super) async fn start(&mut self, cfg: TunnelConfig) -> Result<(), EmbedStartError> {
+    pub(super) async fn start(
+        &mut self,
+        cfg: TunnelConfig,
+        events: Arc<super::TunnelEvents>,
+    ) -> Result<(), EmbedStartError> {
         if !matches!(self.capture, Some(Capture::Standby(_))) {
             return Err(EmbedStartError::internal("tunnel is not in Standby"));
         }
@@ -249,11 +265,13 @@ impl Live {
             );
             let start = Tunnel::start(
                 &mut plane,
-                cfg.tun_fd,
-                cfg.mtu,
+                (cfg.tun_fd, cfg.mtu),
+                cfg.disable_ipv6
+                    .then(|| Arc::clone(&self.suppress_client_aaaa)),
                 self.udp_capacity,
                 self.limit,
                 self.gate.clone(),
+                events,
             )
             .await;
             match start {
@@ -286,19 +304,15 @@ impl Live {
         let Some(Capture::Running(tunnel)) = self.capture.take() else {
             unreachable!()
         };
-        let reclaimed = tunnel.stop().await;
-        set_protect_policy(ProtectPolicy::Inactive);
-        match reclaimed {
-            Ok((plane, joined)) => {
-                self.capture = Some(Capture::Standby(Standby::start(plane)));
-                let usage = self.state.flush_usage().await;
-                let net = self.flush().await;
-                joined.and(usage).and(net)
-            }
-            Err(e) => Err(e),
-        }
+        self.coordinator.cancel_geodata_downloads().await;
+        let (plane, worker, cleanup) = tunnel.stop().await?;
+        self.capture = Some(Capture::Standby(Standby::start(plane)));
+        let usage = self.state.flush_usage().await;
+        let net = self.flush().await;
+        stop_result(worker, cleanup, usage, net)
     }
     pub(super) async fn shutdown(mut self) -> anyhow::Result<()> {
+        self.state.observation.exit_ip.shutdown().await;
         let mut result = self.stop().await;
         self.coordinator.shutdown().await;
         result = result.and(self.subscriptions.shutdown().await.map(|_| ()));
@@ -329,13 +343,21 @@ mod tests {
     use std::io::Read;
     async fn resolve_at(socket: tokio::net::UdpSocket, octet: u8) {
         let server = async {
-            for _ in 0..2 {
+            // Running health checks share this resolver. Only the two test questions prove the new fallback.
+            let mut families = std::collections::HashSet::new();
+            while families.len() < 2 {
                 let mut buf = [0u8; 512];
                 let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
-                let a = buf[n - 4..n - 2] == [0, 1];
+                let test_question =
+                    buf.get(12..n.saturating_sub(4)) == Some(b"\x0emobile-network\x07invalid\0");
+                let qtype = u16::from_be_bytes([buf[n - 4], buf[n - 3]]);
+                if test_question {
+                    assert!(matches!(qtype, 1 | 28));
+                    families.insert(qtype);
+                }
                 let mut reply = buf[..n].to_vec();
                 reply[2..4].copy_from_slice(&[0x81, 0x80]);
-                if a {
+                if test_question && qtype == 1 {
                     reply[7] = 1;
                     reply.extend_from_slice(&[
                         0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 10, 0, 4, 192, 0, 2, octet,
@@ -357,6 +379,26 @@ mod tests {
         .await
         .unwrap();
     }
+    #[test]
+    fn cleanup_errors_survive_a_failed_worker_join() {
+        for failed in 0..3 {
+            let [cleanup, usage, net] = [0, 1, 2].map(|index| {
+                (index != failed)
+                    .then_some(())
+                    .ok_or_else(|| anyhow::Error::from(std::io::Error::other("cleanup failed")))
+            });
+            let error = stop_result(
+                Err(anyhow::anyhow!("packet I/O failed")),
+                cleanup,
+                usage,
+                net,
+            )
+            .unwrap_err();
+            assert!(error.downcast_ref::<WorkerExited>().is_none());
+            assert!(error.is::<std::io::Error>());
+        }
+    }
+
     #[test]
     fn starts_and_network_changes_retire_standby_resources() {
         if crate::test_support::run_exact_in_child(

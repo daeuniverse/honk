@@ -46,6 +46,20 @@ struct PreparedGeodata {
     assets: Vec<InstalledAsset>,
 }
 
+struct UpdateFailure {
+    details: Value,
+    socket_error: Option<honk_outbound::socket_error::PhysicalSocketError>,
+}
+
+impl From<Value> for UpdateFailure {
+    fn from(details: Value) -> Self {
+        Self {
+            details,
+            socket_error: None,
+        }
+    }
+}
+
 fn failure(
     stage: &'static str,
     writes: impl IntoIterator<Item = impl std::borrow::Borrow<AssetWrite>>,
@@ -75,12 +89,17 @@ fn unwritten(assets: &[GeoAssetSnapshot]) -> Vec<AssetWrite> {
 }
 
 impl Worker {
-    pub(super) async fn perform_geodata(&mut self, plan: GeoUpdatePlan, reservation: Reservation) {
+    pub(super) async fn perform_geodata(
+        &mut self,
+        plan: GeoUpdatePlan,
+        cancel: watch::Sender<bool>,
+        reservation: Reservation,
+    ) {
         let id = &reservation.id;
         self.service.operations.accept(id);
         self.service.operations.running(id);
         let mut activated = false;
-        match self.update_geodata(&plan, &mut activated).await {
+        match self.update_geodata(&plan, cancel, &mut activated).await {
             Ok(data) => {
                 self.service
                     .operations
@@ -89,24 +108,36 @@ impl Worker {
                     self.reloaded(id);
                 }
             }
-            Err(details) => {
+            Err(UpdateFailure {
+                mut details,
+                socket_error,
+            }) => {
+                if let Some(fact) = socket_error {
+                    details["socket_error"] = json!(fact);
+                }
                 let checksum = plan.sources.is_some()
                     && details["stage"]
                         .as_str()
                         .is_some_and(|stage| stage.starts_with("checksum_"));
-                if checksum {
-                    tracing::warn!(
-                        %details,
-                        "geodata update failed; for a mirror that publishes no usable .sha256sum, setting geodata.verify_checksum to false turns the check off"
-                    );
+                let diagnostic_code = if checksum {
+                    "checksum_failed"
                 } else {
-                    tracing::warn!(%details, "geodata update failed");
-                }
+                    "geodata_update_failed"
+                };
+                tracing::warn!(
+                    diagnostic_code,
+                    %details,
+                    hint = checksum.then_some("For a mirror that publishes no usable .sha256sum, setting geodata.verify_checksum to false turns the check off"),
+                    message = "Geodata update failed"
+                );
                 if let Some(sources) = &plan.sources {
-                    sources.record(Err(details["stage"]
-                        .as_str()
-                        .unwrap_or("activation_failed")
-                        .to_owned()));
+                    sources.record(Err((
+                        details["stage"]
+                            .as_str()
+                            .unwrap_or("activation_failed")
+                            .to_owned(),
+                        socket_error,
+                    )));
                 }
                 if activated {
                     self.failed(
@@ -132,8 +163,9 @@ impl Worker {
     async fn update_geodata(
         &mut self,
         plan: &GeoUpdatePlan,
+        cancel: watch::Sender<bool>,
         activated: &mut bool,
-    ) -> Result<geodata::GeoData, Value> {
+    ) -> Result<geodata::GeoData, UpdateFailure> {
         let writes = unwritten(&plan.assets);
         let active = self.active.load().config.clone();
         let accepted = self
@@ -151,7 +183,7 @@ impl Worker {
                 .0
                 != plan.assets
         {
-            return Err(failure("revision_conflict", &writes));
+            return Err(failure("revision_conflict", &writes).into());
         }
         let mut downloads = Vec::with_capacity(plan.assets.len());
         let mut fetched = Vec::with_capacity(plan.assets.len());
@@ -164,12 +196,16 @@ impl Worker {
             },
         };
         let mut stopping = self.stopping.clone();
+        let mut cancelled = cancel.subscribe();
         for (asset, urls) in plan.assets.iter().zip(&plan.urls) {
             // Shutdown must not wait out `DOWNLOAD_LIMIT`; nothing is written yet.
             let result = tokio::select! {
                 biased;
                 _ = stopping.wait_for(|stopped| *stopped) => {
-                    return Err(failure("coordinator_stopped", &writes));
+                    return Err(failure("coordinator_stopped", &writes).into());
+                }
+                _ = cancelled.wait_for(|cancel| *cancel) => {
+                    return Err(failure("download_cancelled", &writes).into());
                 }
                 result = geodata::fetch(
                     asset.kind,
@@ -185,7 +221,10 @@ impl Worker {
                 if let Some(status) = error.status {
                     details["http_status"] = json!(status);
                 }
-                details
+                UpdateFailure {
+                    details,
+                    socket_error: error.socket_error,
+                }
             })?;
             downloads.push(DownloadedAsset {
                 original: asset.clone(),
@@ -194,6 +233,7 @@ impl Worker {
             });
             fetched.push(origin);
         }
+        drop(cancelled);
         let service = Arc::clone(&self.service);
         let store = self.store.clone();
         let revision = plan.revision.clone();
@@ -275,7 +315,7 @@ impl Worker {
                 prepared.iter().map(|asset| &asset.receipt),
             );
             details["committed"] = json!(true);
-            return Err(details);
+            return Err(details.into());
         }
         if let Some(sources) = &plan.sources {
             let replaced = plan
@@ -634,11 +674,11 @@ fn prepare_and_replace(
     Ok(Some(PreparedGeodata {
         activation: ActivationRequest {
             candidate: validated.config,
-            sources: Some(SourceUpdate {
-                sources: validated.sources,
-                dependencies: validated.dependencies,
-                geo_sources: validated.geo_sources,
-            }),
+            sources: Some(SourceUpdate::new(
+                validated.sources,
+                validated.dependencies,
+                validated.geo_sources,
+            )),
             diagnostics,
             expected_group_revision: Some(revision.to_owned()),
             deferred_provider: None,

@@ -146,7 +146,7 @@ pub struct TunnelUnsupported(pub &'static str);
 #[error("No handler for protocol {0:?}")]
 pub struct MissingProtocolHandler(pub honk_config::types::NodeProtocol);
 
-fn next_cause<'a>(
+pub(crate) fn next_cause<'a>(
     error: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a (dyn std::error::Error + 'static)> {
     if let Some(error) = error.downcast_ref::<io::Error>()
@@ -164,6 +164,16 @@ fn next_cause<'a>(
         return Some(source);
     }
     error.source()
+}
+
+pub(crate) fn nonphysical_hop(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.is::<IntermediateTargetFailure>()
+        || error
+            .downcast_ref::<ChainHopFailure>()
+            .is_some_and(|f| f.hop > 0)
+        || error
+            .downcast_ref::<HopIoFailure>()
+            .is_some_and(|f| f.hop > 0)
 }
 
 pub(crate) fn find_cause<'a, T: std::error::Error + 'static>(

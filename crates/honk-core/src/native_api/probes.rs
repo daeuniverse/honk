@@ -13,6 +13,7 @@ use honk_outbound::{
     },
     group::{GroupManager, GroupMember, SelectionNetwork},
     runtime::OutboundRuntimeRegistry,
+    socket_error::PhysicalSocketError,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -45,8 +46,10 @@ mod planning;
 mod tests;
 mod wire;
 
+pub(super) use planning::physical_server_pins;
 use planning::{Attempt, Context, Plan, PreparedPlan, capture, prepare};
 use wire::execute;
+pub(super) use wire::pinned_operation;
 
 const MAX_MEMBERS: usize = 64;
 const MAX_RESULTS: usize = 256;
@@ -120,7 +123,7 @@ enum Warmth {
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
-enum Target {
+pub(super) enum Target {
     Node { node_id: String },
     Group { group_id: String },
 }
@@ -187,6 +190,7 @@ struct ResultRow {
     latency_ms: Option<f64>,
     health_updated: bool,
     error: Option<&'static str>,
+    socket_error: Option<PhysicalSocketError>,
     observed_at: String,
 }
 struct Job {

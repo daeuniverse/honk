@@ -279,6 +279,7 @@ impl Queue {
             return Err(candidate);
         }
         drop(drivers);
+        pool.foreign_replies.janitor_work.notify_one();
         if let Some(grant) = buffer_credit {
             let (free, credit) = grant.allocate();
             table.buffer_credit = Some(credit);

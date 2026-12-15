@@ -56,7 +56,12 @@ impl DirectUdpFlow {
     }
 
     pub(in crate::control::udp_endpoint) fn settle_closing(&mut self, n: &mut Native, t: &Turn) {
-        if let Some((offered, Ok(sent))) = n.collect(&self.socket, &mut self.tx) {
+        if let Some((offered, result)) = n.collect(&self.socket, &mut self.tx) {
+            let Ok(sent) = result else {
+                #[cfg(feature = "native-api")]
+                self.report_physical_send(&result.unwrap_err());
+                return;
+            };
             if n.entry(&self.socket).finished {
                 self.record_late_send(sent);
             } else {
@@ -80,6 +85,10 @@ impl DirectUdpFlow {
             n.entry(&self.socket).timed_out = false;
         }
         if let Some((offered, result)) = n.collect(&self.socket, &mut self.tx) {
+            #[cfg(feature = "native-api")]
+            if let Err(e) = &result {
+                self.report_physical_send(e);
+            }
             match result {
                 Ok(sent) => {
                     self.confirm(sent, offered, t);

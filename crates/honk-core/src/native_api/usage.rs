@@ -1,10 +1,10 @@
-//! Sampled userspace byte totals, retained in whole UTC hour buckets.
+//! Sampled userspace byte and connection counts, retained in whole UTC hour buckets.
 
 use super::{
     ApiError, ErrorCode, NativeState, error, invalid_query, parse_query, types::RequestId,
 };
 use crate::state::{
-    cache::{CacheDb, CacheDbError, UsageHours},
+    cache::{CacheDb, CacheDbError, UsageHours, UsageTotals},
     reader::usage::UsageFlushMode,
 };
 use axum::{
@@ -36,9 +36,19 @@ fn cutoff(hour: i64) -> i64 {
     hour.saturating_sub(RETENTION_DAYS * DAY)
 }
 
-fn add(total: &mut (u64, u64), delta: (u64, u64)) {
-    total.0 = total.0.saturating_add(delta.0);
-    total.1 = total.1.saturating_add(delta.1);
+fn add(total: &mut UsageTotals, delta: UsageTotals, limit: u64) {
+    total.upload_bytes = total
+        .upload_bytes
+        .saturating_add(delta.upload_bytes)
+        .min(limit);
+    total.download_bytes = total
+        .download_bytes
+        .saturating_add(delta.download_bytes)
+        .min(limit);
+    total.connections = total
+        .connections
+        .saturating_add(delta.connections)
+        .min(limit);
 }
 
 struct Flush {
@@ -50,7 +60,8 @@ struct Flush {
 }
 
 struct Counters {
-    previous: Option<(u64, u64)>,
+    previous_bytes: Option<(u64, u64)>,
+    previous_connections: Option<u64>,
     sampled_at: Instant,
     confirmed_at: Instant,
     flushed_hour: i64,
@@ -64,17 +75,39 @@ impl Counters {
         hour.saturating_sub(self.prune_anchor_hour) > MAX_PRUNE_JUMP
     }
 
-    fn record(&mut self, totals: Option<(u64, u64)>, hour: i64, at: Instant) {
+    fn record(
+        &mut self,
+        bytes: Option<(u64, u64)>,
+        connections: Option<u64>,
+        hour: i64,
+        at: Instant,
+    ) {
         if at < self.sampled_at {
             return;
         }
         self.sampled_at = at;
-        let previous = std::mem::replace(&mut self.previous, totals);
-        if let (Some((up, down)), Some((old_up, old_down))) = (totals, previous) {
-            let delta = (up.saturating_sub(old_up), down.saturating_sub(old_down));
-            if delta != (0, 0) {
-                add(self.pending.entry(hour).or_default(), delta);
-            }
+        let previous_bytes = std::mem::replace(&mut self.previous_bytes, bytes);
+        let previous_connections = std::mem::replace(&mut self.previous_connections, connections);
+        let (upload_bytes, download_bytes) =
+            bytes
+                .zip(previous_bytes)
+                .map_or((0, 0), |((up, down), (old_up, old_down))| {
+                    (up.saturating_sub(old_up), down.saturating_sub(old_down))
+                });
+        let connections = connections
+            .zip(previous_connections)
+            .map_or(0, |(now, old)| now.saturating_sub(old));
+        let delta = UsageTotals {
+            upload_bytes,
+            download_bytes,
+            connections,
+        };
+        if delta != UsageTotals::default() {
+            add(
+                self.pending.entry(hour).or_default(),
+                delta,
+                i64::MAX as u64,
+            );
         }
         if !self.is_forward_jump(hour) {
             while self
@@ -122,7 +155,11 @@ impl Counters {
             }
         } else {
             for (&hour, &delta) in flush.rows.iter() {
-                add(self.pending.entry(hour).or_default(), delta);
+                add(
+                    self.pending.entry(hour).or_default(),
+                    delta,
+                    i64::MAX as u64,
+                );
             }
         }
         result
@@ -169,6 +206,7 @@ impl Usage {
     pub(super) fn new(
         db: Arc<CacheDb>,
         totals: Option<(u64, u64)>,
+        connections: Option<u64>,
         seconds: i64,
         at: Instant,
     ) -> Self {
@@ -176,7 +214,8 @@ impl Usage {
         Self {
             db,
             counters: Mutex::new(Counters {
-                previous: totals,
+                previous_bytes: totals,
+                previous_connections: connections,
                 sampled_at: at,
                 confirmed_at: at,
                 flushed_hour: hour,
@@ -187,15 +226,30 @@ impl Usage {
         }
     }
 
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(super) async fn record_unflushed(
+        &self,
+        bytes: Option<(u64, u64)>,
+        connections: Option<u64>,
+        seconds: i64,
+        at: Instant,
+    ) {
+        self.counters
+            .lock()
+            .await
+            .record(bytes, connections, hour_of(seconds), at);
+    }
+
     pub(super) async fn sample(
         &self,
         totals: Option<(u64, u64)>,
+        connections: Option<u64>,
         seconds: i64,
         at: Instant,
     ) -> Result<(), CacheDbError> {
         let hour = hour_of(seconds);
         let mut state = self.counters.lock().await;
-        state.record(totals, hour, at);
+        state.record(totals, connections, hour, at);
         state.settle(UsageFlushMode::NonBlocking).await?;
         if hour != state.flushed_hour
             || at.saturating_duration_since(state.confirmed_at) >= FLUSH_INTERVAL
@@ -208,12 +262,13 @@ impl Usage {
     pub(super) async fn flush(
         &self,
         totals: Option<(u64, u64)>,
+        connections: Option<u64>,
         seconds: i64,
         at: Instant,
     ) -> Result<(), CacheDbError> {
         let hour = hour_of(seconds);
         let mut state = self.counters.lock().await;
-        state.record(totals, hour, at);
+        state.record(totals, connections, hour, at);
         // A previously failed batch is back in pending and gets one final write.
         let _ = state.settle(UsageFlushMode::Blocking).await;
         state.submit(&self.db, hour, at, UsageFlushMode::Blocking)?;
@@ -228,9 +283,7 @@ impl Usage {
             tokio::task::spawn_blocking(move || db.usage_hours(cutoff(hour), hour)).await??;
         for (&hour, &delta) in state.pending.range(cutoff(hour)..=hour) {
             let total = hours.entry(hour).or_default();
-            add(total, delta);
-            total.0 = total.0.min(i64::MAX as u64);
-            total.1 = total.1.min(i64::MAX as u64);
+            add(total, delta, i64::MAX as u64);
         }
         Ok(hours)
     }
@@ -311,22 +364,23 @@ async fn query(
             .into_iter()
             .fold(UsageHours::new(), |mut days, (hour, delta)| {
                 let midnight = (hour + offset).div_euclid(DAY) * DAY - offset;
-                add(days.entry(midnight).or_default(), delta);
+                add(days.entry(midnight).or_default(), delta, u64::MAX);
                 days
             }),
         Granularity::Hour => hours,
     };
     let buckets = grouped
         .into_iter()
-        .map(|(seconds, (up, down))| {
+        .map(|(seconds, totals)| {
             let start = DateTime::from_timestamp(seconds, 0).ok_or_else(unavailable)?;
             let date = matches!(granularity, Granularity::Day)
                 .then(|| (start + chrono::Duration::seconds(offset)).date_naive());
             Ok(json!({
                 "bucket_start": start.to_rfc3339_opts(SecondsFormat::Millis, true),
                 "date": date,
-                "upload_bytes": up.to_string(),
-                "download_bytes": down.to_string(),
+                "upload_bytes": totals.upload_bytes.to_string(),
+                "download_bytes": totals.download_bytes.to_string(),
+                "connections": totals.connections.to_string(),
             }))
         })
         .collect::<Result<Vec<_>, ApiError>>()?;
@@ -366,6 +420,101 @@ mod tests {
         .unwrap()
     }
 
+    fn totals(upload_bytes: u64, download_bytes: u64, connections: u64) -> UsageTotals {
+        UsageTotals {
+            upload_bytes,
+            download_bytes,
+            connections,
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_byte_connections_survive_independent_counter_overflow() {
+        use crate::stats::{OutboundKind, StatsManager};
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(CacheDb::in_dir(dir.path()));
+        let stats = StatsManager::new();
+        let a = stats.outbound_tracker("a", OutboundKind::Node);
+        let b = stats.outbound_tracker("b", OutboundKind::Node);
+        let start = Instant::now();
+        let wide = u64::from(u32::MAX) + 7;
+        a.total_connections.store(wide, Ordering::Relaxed);
+        let usage = Usage::new(
+            db.clone(),
+            stats.traffic_totals(),
+            stats.connection_totals(),
+            0,
+            start,
+        );
+        a.increment_connections();
+        let sample = async |t| {
+            usage
+                .sample(
+                    stats.traffic_totals(),
+                    stats.connection_totals(),
+                    0,
+                    start + Duration::from_secs(t),
+                )
+                .await
+                .unwrap()
+        };
+        sample(1).await;
+        assert_eq!(
+            usage.hours(0).await.unwrap().get(&0),
+            Some(&totals(0, 0, 1))
+        );
+        a.tx_bytes.store(u64::MAX, Ordering::Relaxed);
+        b.add_bytes(1, 0);
+        b.increment_connections();
+        assert_eq!(stats.traffic_totals(), None);
+        sample(2).await;
+        assert_eq!(usage.hours(0).await.unwrap()[&0], totals(0, 0, 2));
+        a.tx_bytes.store(0, Ordering::Relaxed);
+        a.total_connections.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(stats.connection_totals(), None);
+        sample(3).await;
+        b.add_bytes(7, 11);
+        sample(4).await;
+        assert_eq!(usage.hours(0).await.unwrap()[&0], totals(7, 11, 2));
+        usage
+            .flush(
+                stats.traffic_totals(),
+                stats.connection_totals(),
+                0,
+                start + Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(db.usage_hours(0, 0).unwrap()[&0], totals(7, 11, 2));
+    }
+
+    #[tokio::test]
+    async fn pending_connections_saturate_like_the_persisted_hour() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateDb::open(directory.path()).unwrap());
+        let db = Arc::new(CacheDb::open(state.clone()).unwrap());
+        state
+            .strict()
+            .execute(
+                "INSERT INTO traffic_usage_hourly VALUES(0,0,0,?1)",
+                [i64::MAX - 1],
+            )
+            .unwrap();
+        let now = Instant::now();
+        let usage = Usage::new(db.clone(), Some((0, 0)), Some(10), 0, now);
+        usage.sample(Some((0, 0)), Some(14), 1, now).await.unwrap();
+        assert_eq!(
+            body(&usage, "granularity=hour", 1).await["buckets"][0]["connections"],
+            i64::MAX.to_string()
+        );
+        usage.flush(Some((0, 0)), Some(14), 2, now).await.unwrap();
+        assert_eq!(
+            db.usage_hours(0, 0).unwrap()[&0].connections,
+            i64::MAX as u64
+        );
+    }
+
     #[tokio::test]
     async fn usage_flush_handles_restart_rollover_retention_and_missing_db() {
         let directory = tempfile::tempdir().unwrap();
@@ -375,9 +524,9 @@ mod tests {
             .timestamp();
         let start = Instant::now();
         let at = |second| start + Duration::from_secs(second);
-        let usage = Usage::new(Arc::clone(&db), Some((1000, 2000)), base, start);
+        let usage = Usage::new(Arc::clone(&db), Some((1000, 2000)), Some(10), base, start);
         usage
-            .sample(Some((1040, 2070)), base + 10, at(10))
+            .sample(Some((1040, 2070)), Some(12), base + 10, at(10))
             .await
             .unwrap();
         assert_eq!(
@@ -388,12 +537,12 @@ mod tests {
 
         db.set_query_only_for_test(true);
         usage
-            .sample(Some((1050, 2090)), base + 60, at(60))
+            .sample(Some((1050, 2090)), Some(13), base + 60, at(60))
             .await
             .unwrap();
         assert_eq!(
             usage.hours(base).await.unwrap().get(&base),
-            Some(&(50, 90)),
+            Some(&totals(50, 90, 3)),
             "failed transaction must return the pending delta"
         );
         assert!(db.usage_hours(base, base).unwrap().is_empty());
@@ -403,140 +552,162 @@ mod tests {
             db.save_clash_mode("Rule");
         }
         assert!(matches!(
-            usage.sample(Some((1060, 2100)), base + 61, at(61)).await,
+            usage
+                .sample(Some((1060, 2100)), Some(14), base + 61, at(61))
+                .await,
             Err(CacheDbError::Full)
         ));
-        assert_eq!(usage.hours(base).await.unwrap()[&base], (60, 100));
+        assert_eq!(usage.hours(base).await.unwrap()[&base], totals(60, 100, 4));
         {
-            let mut flush = std::pin::pin!(usage.flush(Some((1060, 2100)), base + 62, at(62)));
+            let mut flush =
+                std::pin::pin!(usage.flush(Some((1060, 2100)), Some(14), base + 62, at(62)));
             assert!(futures::poll!(&mut flush).is_pending());
         }
         drop(blocked);
         usage
-            .flush(Some((1060, 2100)), base + 63, at(63))
+            .flush(Some((1060, 2100)), Some(14), base + 63, at(63))
             .await
             .unwrap();
-        assert_eq!(db.usage_hours(base, base).unwrap()[&base], (60, 100));
+        assert_eq!(
+            db.usage_hours(base, base).unwrap()[&base],
+            totals(60, 100, 4)
+        );
 
         usage
-            .sample(Some((8, 10)), base + 64, at(64))
+            .sample(Some((8, 10)), Some(0), base + 64, at(64))
             .await
             .unwrap();
         usage
-            .sample(Some((13, 16)), base + 65, at(65))
+            .sample(Some((13, 16)), Some(1), base + 65, at(65))
             .await
             .unwrap();
         let next = base + HOUR;
-        usage.sample(Some((20, 22)), next, at(66)).await.unwrap();
+        usage
+            .sample(Some((20, 22)), Some(3), next, at(66))
+            .await
+            .unwrap();
         assert_eq!(
             usage.hours(next).await.unwrap(),
-            UsageHours::from([(base, (65, 106)), (next, (7, 6))])
+            UsageHours::from([(base, totals(65, 106, 5)), (next, totals(7, 6, 2))])
         );
         assert_eq!(
             db.usage_hours(base, next).unwrap()[&next],
-            (7, 6),
+            totals(7, 6, 2),
             "crossing an hour flushes before another minute elapses"
         );
         drop((usage, db));
 
         let state = Arc::new(StateDb::open(directory.path()).unwrap());
         let db = Arc::new(CacheDb::open(Arc::clone(&state)).unwrap());
-        let usage = Usage::new(Arc::clone(&db), Some((500, 900)), next, at(70));
-        usage.sample(Some((501, 903)), next, at(71)).await.unwrap();
+        let usage = Usage::new(Arc::clone(&db), Some((500, 900)), Some(50), next, at(70));
+        usage
+            .sample(Some((501, 903)), Some(51), next, at(71))
+            .await
+            .unwrap();
         let hours = body(&usage, "granularity=hour", next).await;
         assert_eq!(
             hours["buckets"],
             json!([
-            {"bucket_start":"2026-01-05T18:00:00.000Z","date":null,"upload_bytes":"65","download_bytes":"106"},
-            {"bucket_start":"2026-01-05T19:00:00.000Z","date":null,"upload_bytes":"8","download_bytes":"9"}])
+            {"bucket_start":"2026-01-05T18:00:00.000Z","date":null,"upload_bytes":"65","download_bytes":"106","connections":"5"},
+            {"bucket_start":"2026-01-05T19:00:00.000Z","date":null,"upload_bytes":"8","download_bytes":"9","connections":"3"}])
         );
         let east = body(&usage, "granularity=day&tz_offset_minutes=330", next).await;
         assert_eq!(
             east["buckets"],
             json!([
-            {"bucket_start":"2026-01-04T18:30:00.000Z","date":"2026-01-05","upload_bytes":"65","download_bytes":"106"},
-            {"bucket_start":"2026-01-05T18:30:00.000Z","date":"2026-01-06","upload_bytes":"8","download_bytes":"9"}])
+            {"bucket_start":"2026-01-04T18:30:00.000Z","date":"2026-01-05","upload_bytes":"65","download_bytes":"106","connections":"5"},
+            {"bucket_start":"2026-01-05T18:30:00.000Z","date":"2026-01-06","upload_bytes":"8","download_bytes":"9","connections":"3"}])
         );
         let west = body(&usage, "tz_offset_minutes=-60", next).await;
         assert_eq!(west["granularity"], "day");
         assert_eq!(
             west["buckets"],
-            json!([{"bucket_start":"2026-01-05T01:00:00.000Z","date":"2026-01-05","upload_bytes":"73","download_bytes":"115"}])
+            json!([{"bucket_start":"2026-01-05T01:00:00.000Z","date":"2026-01-05","upload_bytes":"73","download_bytes":"115","connections":"8"}])
         );
 
         let oldest = cutoff(next);
         for bucket in [oldest - HOUR, oldest] {
             state
                 .strict()
-                .execute("INSERT INTO traffic_usage_hourly VALUES (?1,1,1)", [bucket])
+                .execute("INSERT INTO traffic_usage_hourly (bucket_start,upload_bytes,download_bytes) VALUES (?1,1,1)", [bucket])
                 .unwrap();
         }
         usage
-            .flush(Some((u64::MAX, u64::MAX)), next, at(72))
+            .flush(Some((u64::MAX, u64::MAX)), Some(u64::MAX), next, at(72))
             .await
             .unwrap();
         let stored = db.usage_hours(oldest - HOUR, next).unwrap();
         assert!(!stored.contains_key(&(oldest - HOUR)));
-        assert_eq!(stored[&oldest], (1, 1));
-        assert_eq!(stored[&next], (i64::MAX as u64, i64::MAX as u64));
+        assert_eq!(stored[&oldest], totals(1, 1, 0));
+        assert_eq!(
+            stored[&next],
+            totals(i64::MAX as u64, i64::MAX as u64, i64::MAX as u64)
+        );
         usage
-            .flush(Some((u64::MAX, u64::MAX)), next, at(73))
+            .flush(Some((u64::MAX, u64::MAX)), Some(u64::MAX), next, at(73))
             .await
             .unwrap();
         assert_eq!(db.usage_hours(oldest - HOUR, next).unwrap(), stored);
 
         // Transient live forward jump >7d must neither evict pending buckets nor wipe 90d history.
-        let jumped = Usage::new(Arc::clone(&db), Some((100, 200)), next, at(74));
-        jumped.sample(Some((110, 220)), next, at(75)).await.unwrap();
+        let jumped = Usage::new(Arc::clone(&db), Some((100, 200)), Some(0), next, at(74));
+        jumped
+            .sample(Some((110, 220)), Some(0), next, at(75))
+            .await
+            .unwrap();
         let far_future = next + 120 * DAY;
         jumped
-            .flush(Some((125, 250)), far_future, at(76))
-            .await
-            .unwrap();
-        assert_eq!(db.usage_hours(oldest, oldest).unwrap()[&oldest], (1, 1));
-        assert_eq!(
-            db.usage_hours(far_future, far_future).unwrap()[&far_future],
-            (15, 30)
-        );
-        let before_jump = Usage::new(Arc::clone(&db), Some((0, 0)), base, at(77));
-        before_jump
-            .sample(Some((10, 20)), base, at(78))
-            .await
-            .unwrap();
-        before_jump
-            .flush(Some((15, 30)), far_future, at(79))
-            .await
-            .unwrap();
-        assert_eq!(
-            db.usage_hours(base, base).unwrap()[&base],
-            (75, 126),
-            "unflushed bucket before a >7d forward jump must survive and persist"
-        );
-        jumped
-            .flush(Some((145, 290)), far_future, at(140))
+            .flush(Some((125, 250)), Some(0), far_future, at(76))
             .await
             .unwrap();
         assert_eq!(
             db.usage_hours(oldest, oldest).unwrap()[&oldest],
-            (1, 1),
+            totals(1, 1, 0)
+        );
+        assert_eq!(
+            db.usage_hours(far_future, far_future).unwrap()[&far_future],
+            totals(15, 30, 0)
+        );
+        let before_jump = Usage::new(Arc::clone(&db), Some((0, 0)), Some(0), base, at(77));
+        before_jump
+            .sample(Some((10, 20)), Some(0), base, at(78))
+            .await
+            .unwrap();
+        before_jump
+            .flush(Some((15, 30)), Some(0), far_future, at(79))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.usage_hours(base, base).unwrap()[&base],
+            totals(75, 126, 5),
+            "unflushed bucket before a >7d forward jump must survive and persist"
+        );
+        jumped
+            .flush(Some((145, 290)), Some(0), far_future, at(140))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.usage_hours(oldest, oldest).unwrap()[&oldest],
+            totals(1, 1, 0),
             "second flush >= 60s later at far_future must still retain 90d history"
         );
         assert_eq!(
             db.usage_hours(far_future, far_future).unwrap()[&far_future],
-            (40, 80)
+            totals(40, 80, 0)
         );
         jumped
-            .sample(Some((150, 300)), far_future, at(141))
+            .sample(Some((150, 300)), Some(0), far_future, at(141))
             .await
             .unwrap();
         assert_eq!(
             db.usage_hours(far_future, far_future).unwrap()[&far_future],
-            (40, 80),
+            totals(40, 80, 0),
             "sampling 1s later inside the jumped hour must not busy-flush"
         );
 
         let mut counters = Counters {
-            previous: Some((0, 0)),
+            previous_bytes: Some((0, 0)),
+            previous_connections: Some(0),
             sampled_at: at(0),
             confirmed_at: at(0),
             flushed_hour: base,
@@ -544,11 +715,11 @@ mod tests {
             pending: UsageHours::new(),
             writing: None,
         };
-        counters.record(Some((10, 20)), base + 5 * HOUR, at(1));
+        counters.record(Some((10, 20)), Some(0), base + 5 * HOUR, at(1));
         assert!(counters.pending.contains_key(&(base + 5 * HOUR)));
-        counters.record(Some((15, 25)), base + HOUR, at(2));
+        counters.record(Some((15, 25)), Some(0), base + HOUR, at(2));
         assert!(!counters.pending.contains_key(&(base + 5 * HOUR)));
-        assert_eq!(counters.pending[&(base + HOUR)], (5, 5));
+        assert_eq!(counters.pending[&(base + HOUR)], totals(5, 5, 0));
 
         let now = DateTime::from_timestamp(next, 0).unwrap();
         let id = RequestId("usage".into());
@@ -577,12 +748,12 @@ mod tests {
         let small = tempfile::tempdir().unwrap();
         let db =
             Arc::new(CacheDb::open(Arc::new(StateDb::open_for_test(small.path(), 6144))).unwrap());
-        let usage = Usage::new(Arc::clone(&db), Some((0, 0)), base, start);
+        let usage = Usage::new(Arc::clone(&db), Some((0, 0)), Some(0), base, start);
         assert!(matches!(
-            usage.flush(Some((3, 5)), base, at(1)).await,
+            usage.flush(Some((3, 5)), Some(0), base, at(1)).await,
             Err(CacheDbError::Budget)
         ));
-        assert_eq!(usage.hours(base).await.unwrap()[&base], (3, 5));
+        assert_eq!(usage.hours(base).await.unwrap()[&base], totals(3, 5, 0));
         assert!(db.usage_hours(base, base).unwrap().is_empty());
     }
 }

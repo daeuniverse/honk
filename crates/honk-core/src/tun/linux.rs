@@ -746,7 +746,7 @@ async fn run_owned(
             Some(Turn::Joined(result)) => break result,
             Some(Turn::Serviced(Err(error))) => {
                 if failure.is_none() {
-                    tracing::error!(%error, "TUN owner failed closed");
+                    tracing::error!(cause = %error, message = "TUN owner failed closed");
                 }
                 failure.get_or_insert(error);
             }

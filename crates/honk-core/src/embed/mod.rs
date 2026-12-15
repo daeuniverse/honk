@@ -26,10 +26,10 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tower::ServiceExt;
 pub use types::*;
 #[cfg(test)]
@@ -69,10 +69,32 @@ struct Life {
 }
 struct Inner {
     life: Mutex<Life>,
+    // Orders start, stop and terminal close while an exit-IP drain runs outside `life`.
+    capture_transition: Mutex<()>,
     main: tokio::runtime::Handle,
     live: parking_lot::RwLock<Option<Router>>,
     tracker: Arc<crate::connection_tracker::ConnectionTracker>,
+    tunnel: Arc<TunnelEvents>,
 }
+struct TunnelEvents {
+    state: watch::Sender<TunnelState>,
+    epoch: AtomicU64,
+    #[cfg(test)]
+    panic_worker: AtomicBool,
+}
+
+impl TunnelEvents {
+    fn activate(&self) -> u64 {
+        let epoch = self
+            .epoch
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("tunnel epoch exhausted")
+            + 1;
+        self.state.send_replace(TunnelState::Running { epoch });
+        epoch
+    }
+}
+
 /// Host-facing handle. A router kept by the host becomes unavailable after shutdown.
 pub struct EmbeddedEngine {
     inner: Arc<Inner>,
@@ -94,24 +116,22 @@ fn invalid() -> ApiError {
         None,
     )
 }
-fn admission() -> ApiError {
-    ApiError::new(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        ErrorCode::UnsupportedValue,
-        "Revision failed embedded admission",
-        None,
-    )
-}
 impl Inner {
     async fn close(&self) -> anyhow::Result<()> {
+        let _transition = self.capture_transition.lock().await;
         let mut life = self.life.lock().await;
+        self.tunnel.state.send_replace(TunnelState::Idle);
         self.live.write().take();
-        let result = match std::mem::replace(&mut life.mode, Mode::Closed) {
+        let mode = std::mem::replace(&mut life.mode, Mode::Closed);
+        let logging = life.logging.take();
+        let lease = life.lease.take();
+        drop(life);
+        let result = match mode {
             Mode::Live(l) => l.shutdown().await,
             _ => Ok(()),
         };
-        life.logging.take();
-        life.lease.take();
+        drop(logging);
+        drop(lease);
         result
     }
     async fn route(self: Arc<Self>, request: Request) -> Response {
@@ -136,10 +156,15 @@ async fn recovery(
 ) -> Result<Response, ApiError> {
     let inner = inner.upgrade().ok_or_else(unavailable)?;
     let mut life = inner.life.lock().await;
-    let Mode::Recovery(store, _) = &life.mode else {
-        return Err(unavailable());
+    let store = match &life.mode {
+        Mode::Recovery(store, _) => store.clone(),
+        Mode::Live(live) => {
+            let router = live.router.clone();
+            drop(life);
+            return Ok(router.oneshot(request).await.unwrap());
+        }
+        Mode::Closed => return Err(unavailable()),
     };
-    let store = store.clone();
     if request.uri().query().is_some() {
         return Err(invalid());
     }
@@ -155,6 +180,12 @@ async fn recovery(
                 .map_err(|_| unavailable())?,
         )
         .into_response()),
+        (Method::POST, native_api::nodes_preview::PATH) => {
+            let secrets =
+                native_api::secrets::ListenerSecrets::empty().with_all(&store.listener_secrets());
+            drop(life);
+            native_api::nodes_preview::serve(request, &secrets).await
+        }
         (Method::POST, "/api/v1/config/validate") => {
             native_api::config::recovery_validate(store, life.options.data_dir.clone(), request)
                 .await
@@ -170,6 +201,8 @@ async fn recovery(
             };
             let key =
                 native_api::config::request_header(&request, "idempotency-key")?.map(str::to_owned);
+            native_api::operations::validate_idempotency_key(key.as_deref())?;
+            let condition = native_api::config::IfMatch::from_request(&request)?;
             if axum::body::HttpBody::size_hint(request.body()).upper() != Some(0) {
                 native_api::config::json_type(&request)?;
             }
@@ -178,19 +211,23 @@ async fn recovery(
             let dir = life.options.data_dir.clone();
             let db = store.clone();
             let (startup, notices, expected) =
-                tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-                    let expected = db.head()?;
+                tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+                    let expected = db.head().map_err(|_| unavailable())?;
+                    if let Some(condition) = condition {
+                        condition.check_head(expected)?;
+                    }
                     let mut notices = vec![];
                     let startup =
-                        DatabaseStartup::embedded_revision(&db, number, &dir, &mut notices)?;
+                        DatabaseStartup::embedded_revision(&db, number, &dir, &mut notices)
+                            .map_err(|e| native_api::config::revision_error(e, &notices))?
+                            .ok_or_else(native_api::config::not_found)?;
                     Ok((startup, notices, expected))
                 })
                 .await
-                .map_err(|_| unavailable())?
-                .map_err(|_| admission())?;
+                .map_err(|_| unavailable())??;
             let live = Live::new(startup, notices, &life.options, inner.tracker.clone())
                 .await
-                .map_err(|_| admission())?;
+                .map_err(|_| unavailable())?;
             let operation = live.state.observation.operations.clone();
             let reservation = match operation.reserve(
                 "control",
@@ -206,12 +243,24 @@ async fn recovery(
                     return Err(e);
                 }
             };
-            if !matches!(
-                tokio::task::spawn_blocking(move || store.restore_head(expected, number)).await,
-                Ok(Ok(()))
-            ) {
+            let restored =
+                tokio::task::spawn_blocking(move || store.restore_head(expected, number))
+                    .await
+                    .map_err(|_| unavailable())
+                    .and_then(|result| {
+                        result.map_err(|e| match e {
+                            native_api::store::db::StoreError::HeadChanged => {
+                                native_api::config::stale()
+                            }
+                            native_api::store::db::StoreError::NotFound => {
+                                native_api::config::not_found()
+                            }
+                            _ => unavailable(),
+                        })
+                    });
+            if let Err(error) = restored {
                 let _ = live.shutdown().await;
-                return Err(unavailable());
+                return Err(error);
             }
             operation.accept(&reservation.id);
             operation.running(&reservation.id);
@@ -247,19 +296,24 @@ impl EmbeddedEngine {
         main: tokio::runtime::Handle,
     ) -> Result<Self, EmbedStartError> {
         let lease = ProcessLease::acquire()?;
-        honk_config::paths::set_data_dir(&options.data_dir)
-            .map_err(|_| EmbedStartError::internal("process data directory is already set"))?;
-        bootstrap::set_fallback_resolvers(options.fallback_dns.clone());
-        let path = options.initial_config.clone();
-        let dir = options.data_dir.clone();
-        let (db, notices) = tokio::task::spawn_blocking(move || {
+        let (mut options, db, notices) = tokio::task::spawn_blocking(move || {
+            options.canonicalize_paths().map_err(|_| {
+                EmbedStartError::internal("cannot resolve the embedded configuration paths")
+            })?;
+            honk_config::paths::set_data_dir(&options.data_dir)
+                .map_err(|_| EmbedStartError::internal("process data directory is already set"))?;
+            bootstrap::set_fallback_resolvers(options.fallback_dns.clone());
             let mut notices = Vec::new();
-            let r = DatabaseStartup::open_embedded(&path, &dir, &mut notices);
-            (r, notices)
+            let db = DatabaseStartup::open_embedded(
+                &options.initial_config,
+                &options.data_dir,
+                &mut notices,
+            )
+            .map_err(|e| EmbedStartError::startup(&e, None, &notices))?;
+            Ok::<_, EmbedStartError>((options, db, notices))
         })
         .await
-        .map_err(|_| EmbedStartError::internal("database startup cancelled"))?;
-        let db = db.map_err(|e| EmbedStartError::startup(&e, None, &notices))?;
+        .map_err(|_| EmbedStartError::internal("database startup cancelled"))??;
         let level = match &db {
             EmbeddedStartup::Ready(s) => s.config.global.log_level.as_str(),
             EmbeddedStartup::Recovery(..) => "info",
@@ -280,6 +334,7 @@ impl EmbeddedEngine {
         };
         Ok(Self {
             inner: Arc::new(Inner {
+                capture_transition: Mutex::new(()),
                 life: Mutex::new(Life {
                     mode,
                     logging: Some(logging),
@@ -289,6 +344,12 @@ impl EmbeddedEngine {
                 main,
                 live: parking_lot::RwLock::new(live),
                 tracker,
+                tunnel: Arc::new(TunnelEvents {
+                    state: watch::channel(TunnelState::Idle).0,
+                    epoch: AtomicU64::new(0),
+                    #[cfg(test)]
+                    panic_worker: AtomicBool::new(false),
+                }),
             }),
         })
     }
@@ -301,12 +362,18 @@ impl EmbeddedEngine {
                     return unavailable().into_response();
                 };
                 let main = inner.main.clone();
-                main.spawn(inner.route(request))
-                    .await
-                    .unwrap_or_else(|_| unavailable().into_response())
+                let cancel_on_drop = request.uri().path() == native_api::exit_ip::PATH;
+                let job = main.spawn(inner.route(request));
+                let _cancel = cancel_on_drop.then(|| CancelRequest(job.abort_handle()));
+                job.await.unwrap_or_else(|_| unavailable().into_response())
             }
         })
     }
+    /// The latest state remains observable even if this subscriber missed the exit itself.
+    pub fn subscribe_tunnel_state(&self) -> watch::Receiver<TunnelState> {
+        self.inner.tunnel.state.subscribe()
+    }
+
     pub async fn state(&self) -> &'static str {
         match &self.inner.life.lock().await.mode {
             Mode::Live(l) => l.phase(),
@@ -319,8 +386,9 @@ impl EmbeddedEngine {
         self.inner
             .main
             .spawn(async move {
+                let _transition = inner.capture_transition.lock().await;
                 match &mut inner.life.lock().await.mode {
-                    Mode::Live(l) => l.start(cfg).await,
+                    Mode::Live(l) => l.start(cfg, inner.tunnel.clone()).await,
                     Mode::Recovery(_, e) => Err(e.clone()),
                     Mode::Closed => Err(EmbedStartError::internal("engine is closed")),
                 }
@@ -333,10 +401,20 @@ impl EmbeddedEngine {
         self.inner
             .main
             .spawn(async move {
-                match &mut inner.life.lock().await.mode {
-                    Mode::Live(l) => l.stop().await,
-                    Mode::Recovery(..) | Mode::Closed => Ok(()),
-                }
+                let _transition = inner.capture_transition.lock().await;
+                let state = match &inner.life.lock().await.mode {
+                    Mode::Live(l) => Arc::clone(&l.state),
+                    Mode::Recovery(..) | Mode::Closed => return Ok(()),
+                };
+                state.observation.exit_ip.cancel_and_drain().await;
+                let mut life = inner.life.lock().await;
+                inner.tunnel.state.send_replace(TunnelState::Idle);
+                let Mode::Live(live) = &mut life.mode else {
+                    unreachable!("capture transition holds the live owner")
+                };
+                let result = live.stop().await;
+                state.observation.exit_ip.resume();
+                result
             })
             .await?
     }
@@ -376,6 +454,15 @@ impl EmbeddedEngine {
     pub fn enable_connection_tracking(&self) -> ConnectionTrackingGuard {
         ConnectionTrackingGuard::new(&self.inner.tracker)
     }
+    pub async fn sample_traffic_now(&self) -> anyhow::Result<()> {
+        let state = match &self.inner.life.lock().await.mode {
+            Mode::Live(l) => l.state.clone(),
+            _ => anyhow::bail!("traffic is unavailable"),
+        };
+        state.sample_embedded_traffic_now().await;
+        Ok(())
+    }
+
     pub async fn sample_usage_now(&self) -> anyhow::Result<()> {
         match &self.inner.life.lock().await.mode {
             Mode::Live(l) => l.state.sample_usage_now().await,
@@ -394,6 +481,13 @@ impl EmbeddedEngine {
             .main
             .spawn(async move { inner.close().await })
             .await?
+    }
+}
+
+struct CancelRequest(tokio::task::AbortHandle);
+impl Drop for CancelRequest {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

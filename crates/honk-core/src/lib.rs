@@ -63,6 +63,13 @@ pub(crate) mod xdp;
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    pub(crate) static AUTONOMOUS_TURNS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    pub(crate) fn autonomous_turn() {
+        AUTONOMOUS_TURNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) const VALID_ECH_CONFIG_B64: &str =
         "AD7+DQA6AQAgACBCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQgAEAAEAAUALZXhhbXBsZS5jb20AAA==";
     #[global_allocator]

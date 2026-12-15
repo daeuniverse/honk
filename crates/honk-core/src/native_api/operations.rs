@@ -84,6 +84,7 @@ struct State {
 struct Record {
     id: String,
     kind: OperationKind,
+    target_id: Option<String>,
     replay: Option<Replay>,
     admission: watch::Sender<Admission>,
     operation: Option<Operation>,
@@ -217,6 +218,18 @@ impl Drop for Reservation {
     }
 }
 
+pub(crate) fn validate_idempotency_key(key: Option<&str>) -> Result<(), ApiError> {
+    if key == Some("") {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidRequest,
+            "Idempotency-Key must not be empty.",
+            None,
+        ));
+    }
+    Ok(())
+}
+
 impl OperationStore {
     pub(crate) fn new(instance_id: String, events: Arc<EventHub>) -> Self {
         Self {
@@ -257,14 +270,7 @@ impl OperationStore {
         body: &[u8],
         kind: OperationKind,
     ) -> Result<Reservation, ApiError> {
-        if key == Some("") {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                ErrorCode::InvalidRequest,
-                "Idempotency-Key must not be empty.",
-                None,
-            ));
-        }
+        validate_idempotency_key(key)?;
         let replay =
             key.map(|key| Replay::new(&self.instance_id, principal, method, path, key, body));
         let mut state = self.state.lock();
@@ -290,6 +296,7 @@ impl OperationStore {
         state.records.push(Record {
             id: id.clone(),
             kind,
+            target_id: None,
             replay,
             admission: sender,
             operation: None,
@@ -306,6 +313,10 @@ impl OperationStore {
 
     /// Call only after durable source replacement (when needed) and real reload queue admission.
     pub(crate) fn accept(&self, id: &str) -> bool {
+        self.accept_with_target(id, None)
+    }
+
+    pub(crate) fn accept_with_target(&self, id: &str, target: Option<Uuid>) -> bool {
         let mut state = self.state.lock();
         let Some(record) = state.records.iter_mut().find(|record| record.id == id) else {
             return false;
@@ -321,7 +332,8 @@ impl OperationStore {
             result: None,
             error: None,
         });
-        self.publish(id, Status::Queued);
+        record.target_id = target.map(|id| id.to_string());
+        self.publish(id, Status::Queued, record.target_id.as_deref());
         record
             .admission
             .send_replace(Some(Ok(accepted(id, record.kind))));
@@ -344,12 +356,10 @@ impl OperationStore {
 
     pub(crate) fn running(&self, id: &str) -> bool {
         let mut state = self.state.lock();
-        let Some(operation) = state
-            .records
-            .iter_mut()
-            .find(|record| record.id == id)
-            .and_then(|record| record.operation.as_mut())
-        else {
+        let Some(record) = state.records.iter_mut().find(|record| record.id == id) else {
+            return false;
+        };
+        let Some(operation) = record.operation.as_mut() else {
             return false;
         };
         if operation.status != Status::Queued {
@@ -357,7 +367,7 @@ impl OperationStore {
         }
         operation.status = Status::Running;
         operation.started_at = Some(SystemTime::now());
-        self.publish(id, Status::Running);
+        self.publish(id, Status::Running, record.target_id.as_deref());
         true
     }
 
@@ -448,7 +458,7 @@ impl OperationStore {
         }
         operation.finished_at = Some(SystemTime::now());
         record.terminal_at = Some(Instant::now());
-        self.publish(id, operation.status);
+        self.publish(id, operation.status, record.target_id.as_deref());
         true
     }
 
@@ -490,10 +500,13 @@ impl OperationStore {
         Ok(response)
     }
 
-    fn publish(&self, id: &str, status: Status) {
+    fn publish(&self, id: &str, status: Status, target_id: Option<&str>) {
         // Keep publication inside the state lock: concurrent transitions must not reorder events.
-        self.events
-            .operation_updated(json!({"resource_id": id, "status": status}));
+        let mut data = json!({"resource_id": id, "status": status});
+        if let Some(target) = target_id {
+            data["target_id"] = json!(target);
+        }
+        self.events.operation_updated(data);
     }
 }
 

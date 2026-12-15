@@ -179,6 +179,7 @@ pub fn init_memory_share(bytes: u64) -> io::Result<()> {
 /// limits never see each other's tunnels.
 #[derive(Default)]
 pub(crate) struct Registry {
+    pub(crate) socket_errors: crate::socket_error::SocketErrorObserver,
     #[cfg(feature = "socket-protect")]
     replacement: tokio::sync::Mutex<()>,
     tunnels: Mutex<HashMap<[u8; 32], Arc<Shared>>>,

@@ -269,7 +269,11 @@ fn the_update_status_survives_a_restart() {
     store_settings(directory.path(), DAILY_INTERVAL);
     let sources = open(db(directory.path()), &settings("")).unwrap();
     sources.record(Ok((Vec::new(), true)));
-    sources.record(Err("download_failed".into()));
+    let fact = PhysicalSocketError {
+        dialed_ip: "192.0.2.12".parse().unwrap(),
+        os_error: honk_outbound::socket_error::SocketOsError::NetworkUnreachable,
+    };
+    sources.record(Err(("download_failed".into(), Some(fact))));
     let (checked, updated) = {
         let status = sources.status.lock();
         (
@@ -279,6 +283,10 @@ fn the_update_status_survives_a_restart() {
     };
     drop(sources);
     let reopened = open(db(directory.path()), &settings("")).unwrap();
+    assert_eq!(
+        reopened.status_json(|_| String::new())["last_error"]["details"],
+        json!({"socket_error": fact})
+    );
     let status = reopened.status.lock();
     assert_eq!(status.last_checked_at.map(unix), Some(unix(checked)));
     assert_eq!(status.last_updated_at.map(unix), Some(unix(updated)));
@@ -470,16 +478,16 @@ fn each_scheduled_wait_adds_at_most_an_hour() {
         assert!(wait >= base && wait <= base + HOUR, "{wait:?}");
     };
     for _ in 0..32 {
-        sources.record(Err("download_failed".into()));
+        sources.record(Err(("download_failed".into(), None)));
     }
     within(6 * HOUR);
     for _ in 0..64 {
         sources.record(Ok((Vec::new(), false)));
         within(6 * HOUR);
     }
-    sources.record(Err("download_failed".into()));
+    sources.record(Err(("download_failed".into(), None)));
     within(HOUR);
-    sources.record(Err("download_failed".into()));
+    sources.record(Err(("download_failed".into(), None)));
     within(2 * HOUR);
     sources
         .apply(patch(json!({"auto_update": {"enabled": false}})))

@@ -134,25 +134,27 @@ async fn supplied_geo_bytes_drive_reload_and_rejection_retains_live_metadata() {
     let path = directory.path().join("geosite.dat");
     let old = b"\x0a\x13\x0a\x03lab\x12\x0c\x08\x02\x12\x08old.test";
     let new = b"\x0a\x13\x0a\x03lab\x12\x0c\x08\x02\x12\x08new.test";
-    let update = |bytes: &[u8]| SourceUpdate {
-        sources: Vec::new(),
-        dependencies: Vec::new(),
-        geo_sources: Some(
-            GeoSourceSet::from_assets(
-                &requirements,
-                vec![(
-                    GeoAssetSnapshot {
-                        kind: "geosite",
-                        path: Some(path.clone()),
-                        sha256: crate::configuration::digest(bytes),
-                        size_bytes: bytes.len() as u64,
-                        modified_at: None,
-                    },
-                    Arc::from(bytes),
-                )],
-            )
-            .unwrap(),
-        ),
+    let update = |bytes: &[u8]| {
+        SourceUpdate::new(
+            Vec::new(),
+            Vec::new(),
+            Some(
+                GeoSourceSet::from_assets(
+                    &requirements,
+                    vec![(
+                        GeoAssetSnapshot {
+                            kind: "geosite",
+                            path: Some(path.clone()),
+                            sha256: crate::configuration::digest(bytes),
+                            size_bytes: bytes.len() as u64,
+                            modified_at: None,
+                        },
+                        Arc::from(bytes),
+                    )],
+                )
+                .unwrap(),
+            ),
+        )
     };
     let initial = update(old);
     let replacement = update(new);
@@ -278,25 +280,27 @@ async fn shared_geoip_matchers_follow_reload_ownership() {
     // `lab` holds 198.51.100.0/24, then 203.0.113.0/24.
     let old = b"\x0a\x0f\x0a\x03lab\x12\x08\x0a\x04\xc6\x33\x64\x00\x10\x18";
     let new = b"\x0a\x0f\x0a\x03lab\x12\x08\x0a\x04\xcb\x00\x71\x00\x10\x18";
-    let update = |bytes: &[u8]| SourceUpdate {
-        sources: Vec::new(),
-        dependencies: Vec::new(),
-        geo_sources: Some(
-            GeoSourceSet::from_assets(
-                &requirements,
-                vec![(
-                    GeoAssetSnapshot {
-                        kind: "geoip",
-                        path: Some(path.clone()),
-                        sha256: crate::configuration::digest(bytes),
-                        size_bytes: bytes.len() as u64,
-                        modified_at: None,
-                    },
-                    Arc::from(bytes),
-                )],
-            )
-            .unwrap(),
-        ),
+    let update = |bytes: &[u8]| {
+        SourceUpdate::new(
+            Vec::new(),
+            Vec::new(),
+            Some(
+                GeoSourceSet::from_assets(
+                    &requirements,
+                    vec![(
+                        GeoAssetSnapshot {
+                            kind: "geoip",
+                            path: Some(path.clone()),
+                            sha256: crate::configuration::digest(bytes),
+                            size_bytes: bytes.len() as u64,
+                            modified_at: None,
+                        },
+                        Arc::from(bytes),
+                    )],
+                )
+                .unwrap(),
+            ),
+        )
     };
     let (initial, replacement) = (update(old), update(new));
     let mut authorizations = crate::subscription::SubscriptionAuthorizations::new(&[]).unwrap();
@@ -433,25 +437,27 @@ async fn shared_geosite_matchers_follow_reload_ownership() {
     // `lab` holds the domain `old.test`, then `new.test`.
     let old = b"\x0a\x13\x0a\x03lab\x12\x0c\x08\x02\x12\x08old.test";
     let new = b"\x0a\x13\x0a\x03lab\x12\x0c\x08\x02\x12\x08new.test";
-    let update = |bytes: &[u8]| SourceUpdate {
-        sources: Vec::new(),
-        dependencies: Vec::new(),
-        geo_sources: Some(
-            GeoSourceSet::from_assets(
-                &requirements,
-                vec![(
-                    GeoAssetSnapshot {
-                        kind: "geosite",
-                        path: Some(path.clone()),
-                        sha256: crate::configuration::digest(bytes),
-                        size_bytes: bytes.len() as u64,
-                        modified_at: None,
-                    },
-                    Arc::from(bytes),
-                )],
-            )
-            .unwrap(),
-        ),
+    let update = |bytes: &[u8]| {
+        SourceUpdate::new(
+            Vec::new(),
+            Vec::new(),
+            Some(
+                GeoSourceSet::from_assets(
+                    &requirements,
+                    vec![(
+                        GeoAssetSnapshot {
+                            kind: "geosite",
+                            path: Some(path.clone()),
+                            sha256: crate::configuration::digest(bytes),
+                            size_bytes: bytes.len() as u64,
+                            modified_at: None,
+                        },
+                        Arc::from(bytes),
+                    )],
+                )
+                .unwrap(),
+            ),
+        )
     };
     let (initial, replacement) = (update(old), update(new));
     let mut authorizations = crate::subscription::SubscriptionAuthorizations::new(&[]).unwrap();

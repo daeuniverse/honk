@@ -160,6 +160,7 @@ impl ControlPlane {
         let initial_generation = ebpf.routing_policy_generation();
         let projects_tc_domain_map = ebpf.projects_tc_domain_map();
         let (ebpf_arc, tc_kernel) = TcKernelController::share(ebpf);
+        let autonomous_plane = !host.embedded();
         let connection_tracker = host.tracker();
         #[cfg(target_os = "linux")]
         let polling = config
@@ -276,6 +277,7 @@ impl ControlPlane {
             command_rx: Some(rx),
             network_refresh_retry: None,
             alive_set,
+            autonomous_plane,
             connection_pool: Arc::new(ConnectionPool::with_capacity_limit(
                 resource_budget.tcp_pool_entries,
             )),

@@ -10,6 +10,38 @@ mod selector_networks;
 mod udp_selection;
 
 #[test]
+fn diagnostic_peek_does_not_rotate_or_guess_nested_automatic_groups() {
+    let nodes = [make_node(nid("a"), "a"), make_node(nid("b"), "b")];
+    let groups = [
+        make_group(
+            "rr",
+            GroupPolicy::LoadBalance,
+            nodes.iter().map(|n| n.id).collect(),
+        ),
+        make_group(
+            "cold",
+            GroupPolicy::URLTest,
+            nodes.iter().map(|n| n.id).collect(),
+        ),
+        make_subgroup("parent", GroupPolicy::Selector, &["rr"]),
+        make_subgroup("nested", GroupPolicy::Selector, &["cold"]),
+    ];
+    let m = GroupManager::new(&groups, &nodes);
+    let untouched = GroupManager::new(&groups, &nodes);
+    for name in ["rr", "cold", "parent", "nested"] {
+        assert!(m.peek_tcp_target(name, IpVersion::V4).is_none());
+    }
+    assert_eq!(
+        m.select_node("rr").unwrap().id,
+        untouched.select_node("rr").unwrap().id
+    );
+    assert!(
+        m.get_urltest_selection_for_network("cold", SelectionNetwork::Tcp)
+            .is_none()
+    );
+}
+
+#[test]
 fn direct_selector_plan_fast_path_preserves_choice_default_and_health() {
     let a = make_node(nid("plan-a"), "plan-a");
     let b = make_node(nid("plan-b"), "plan-b");

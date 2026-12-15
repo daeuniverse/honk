@@ -863,7 +863,7 @@ fn transient(error: &io::Error) -> bool {
 }
 
 async fn drive(shared: Arc<Shared>, io: OuterUdp, mtu: u16, registry: Weak<Registry>) {
-    let _finalize = Finalize(Arc::clone(&shared), registry);
+    let finalize = Finalize(Arc::clone(&shared), registry);
     let mut rx = RxBatch::new(&io, mtu);
     let mut spare = OutBuf::new(mtu);
     let mut next_tick = Instant::now() + TICK;
@@ -918,8 +918,12 @@ async fn drive(shared: Arc<Shared>, io: OuterUdp, mtu: u16, registry: Weak<Regis
             (pump.more || rx_busy, deadline, guard.endpoint)
         };
         if !spare.is_empty() {
-            io.send_all(endpoint, &spare.buf[..spare.tail], &spare.lens)
-                .await;
+            io.send_all(endpoint, &spare.buf[..spare.tail], &spare.lens, |fact| {
+                if let Some(registry) = finalize.1.upgrade() {
+                    registry.socket_errors.report(fact);
+                }
+            })
+            .await;
             let seq = spare.last_seq;
             shared.flushed.send_if_modified(|flushed| {
                 let advance = *flushed < seq;

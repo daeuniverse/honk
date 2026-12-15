@@ -547,7 +547,10 @@ impl ShadowsocksHandler {
         let outbound = tokio::net::UdpSocket::from_std(
             crate::util::udp_bind_for_peer(bind_addr, server_addr).await?,
         )?;
-        outbound.connect(server_addr).await?;
+        outbound
+            .connect(server_addr)
+            .await
+            .map_err(|e| crate::socket_error::PhysicalSocketError::annotate(server_addr.ip(), e))?;
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TransportReady,
         );

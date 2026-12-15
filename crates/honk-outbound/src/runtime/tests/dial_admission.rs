@@ -384,7 +384,7 @@ async fn overlapping_generations_bound_physical_address_attempts() {
                             peak.fetch_max(now, Ordering::SeqCst);
                             let _active = Active(active);
                             tokio::time::sleep(Duration::from_millis(20)).await;
-                            Err::<(), _>(addr)
+                            Err::<(), _>(std::io::Error::other(addr.to_string()))
                         }
                     },
                 ))

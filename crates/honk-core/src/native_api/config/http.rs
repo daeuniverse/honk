@@ -22,9 +22,17 @@ struct Replacement {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct IncludeTarget {
+    source_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Creation {
     path: String,
     content: String,
+    #[serde(default)]
+    include_in: Option<IncludeTarget>,
 }
 
 pub(in crate::native_api) fn administrative_projection(
@@ -58,7 +66,13 @@ pub(in crate::native_api) async fn get(
         .expect("source snapshot pinned by config publication guard");
     let active = state.published.load();
     value["generation_id"] = json!(format!("{}:{}", state.instance_id, active.generation));
-    value["x-honk"] = json!({"store": store});
+    let ids: Vec<_> = accepted
+        .update
+        .sources
+        .iter()
+        .map(|source| accepted.ids[&source.path].as_str())
+        .collect();
+    value["x-honk"] = json!({"store": store, "compatibility": accepted.compatibility.project(&ids)});
     let diagnostics = active.diagnostics.static_diagnostics.iter().chain(
         active
             .diagnostics
@@ -151,7 +165,7 @@ pub(in crate::native_api) async fn replace(
 
 pub(in crate::native_api) async fn create(
     state: &NativeState,
-    request: Request,
+    mut request: Request,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(request.uri(), &[], id)?;
@@ -167,7 +181,7 @@ pub(in crate::native_api) async fn create(
     }
     json_type(&request)?;
     let key = request_header(&request, "idempotency-key")?.map(str::to_owned);
-    let bytes = body::buffered(request.into_body()).await;
+    let bytes = body::buffered(std::mem::take(request.body_mut())).await;
     let creation: Creation = body::decode(&bytes, invalid)?;
     if creation.content.len() > MAX_CONTENT_BYTES {
         return Err(too_large());
@@ -175,6 +189,24 @@ pub(in crate::native_api) async fn create(
     if !new_source_path(&creation.path) {
         return Err(invalid());
     }
+    let has_condition = request_header(&request, "if-match")?.is_some();
+    let include_in = match creation.include_in {
+        Some(target) => {
+            let condition = if_match(&request)?;
+            if target.source_id.is_empty() {
+                return Err(invalid());
+            }
+            if !honk_config::parser::source_edit::literal_include_path(&creation.path) {
+                return Err(super::super::management::unsupported_value(
+                    "An include target requires a literal relative .dae path",
+                    json!({"field":"path"}),
+                ));
+            }
+            Some((target.source_id, condition))
+        }
+        None if has_condition => return Err(invalid()),
+        None => None,
+    };
     admit(
         state,
         "POST",
@@ -184,6 +216,7 @@ pub(in crate::native_api) async fn create(
         |reservation| Work::Create {
             path: creation.path,
             content: creation.content,
+            include_in,
             reservation,
         },
     )
@@ -251,6 +284,14 @@ pub(super) async fn decode_validation(request: Request) -> Result<ValidationRequ
             StatusCode::UNPROCESSABLE_ENTITY,
             ErrorCode::UnsupportedValue,
             "Validation mode is not supported",
+            None,
+        ));
+    }
+    if request.include_diff && request.mode != "full" {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::UnsupportedValue,
+            "Semantic diff requires full validation",
             None,
         ));
     }

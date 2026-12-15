@@ -23,7 +23,9 @@ use honk_config::Config;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
+use super::config::IfMatch;
 use super::{
     ApiError, ErrorCode, NativeState, observation::NativeObservation, parse_query, types::RequestId,
 };
@@ -107,8 +109,8 @@ impl Demand {
 #[derive(Clone, Copy)]
 struct Values {
     level: Level,
-    /// A PATCH chose `level`, which then also applies to console and file.
-    level_overridden: bool,
+    /// Identifies the manual level also applied to the console and file filters.
+    level_version: Option<Uuid>,
     logs: usize,
     dns: usize,
     flows: usize,
@@ -123,7 +125,7 @@ impl Values {
     fn configured(config: &Config) -> Self {
         Self {
             level: Level::configured(&config.global.log_level),
-            level_overridden: false,
+            level_version: None,
             logs: super::logs::MAX_RECORDS,
             dns: crate::observe::dns::history::management::MAX_RECORDS,
             flows: crate::observe::flows::MAX_RECORDS,
@@ -161,7 +163,7 @@ impl Values {
         let active = self.active();
         let recorder = |index: usize| json!({"allowed": self.allowed[index], "mode": self.modes[index], "active": active[index]});
         json!({"observed_at":super::timestamp(std::time::SystemTime::now()),"source":if self.overridden {"runtime"} else {"config"},
-            "log":{"level":self.level,"buffered_records":self.logs},"dns_log":{"max_records":self.dns},
+            "log":{"level":self.level,"level_version":self.level_version,"buffered_records":self.logs},"dns_log":{"max_records":self.dns},
             "flows":{"max_flows":self.flows,"retention_seconds":self.retention},
             "recording":{"flows":recorder(0),"logs":recorder(1),"dns_log":recorder(2),"events":{"active":self.events_active()},"grace_remaining_seconds":0}})
     }
@@ -169,7 +171,7 @@ impl Values {
         owner.logs.set_level(self.level.as_str());
         owner
             .logs
-            .set_engine_level(self.level_overridden.then(|| self.level.as_str()));
+            .set_engine_level(self.level_version.is_some().then(|| self.level.as_str()));
         owner.logs.set_limit(self.logs);
         owner.dns.recorder.set_limit(self.dns);
         owner.core.flows.set_limits(self.flows, self.retention);
@@ -379,7 +381,7 @@ impl Settings {
         id: &RequestId,
     ) -> Result<Value, ApiError> {
         self.check(settings, patch, id)?;
-        self.land(owner, settings, patch, id)
+        self.land(owner, settings, patch, None, id)
     }
 
     /// The values `patch` yields over `current`, and whether it names a
@@ -410,7 +412,6 @@ impl Settings {
             unadvertised |= !settings.record_logs;
             if let Some(level) = log.level {
                 next.level = level;
-                next.level_overridden = true;
             }
             if let Some(count) = log.buffered_records {
                 if !(MIN_RECORDS..=super::logs::MAX_RECORDS).contains(&count) {
@@ -485,6 +486,7 @@ impl Settings {
         owner: &NativeObservation,
         settings: &honk_config::experimental::NativeApiConfig,
         patch: Patch,
+        if_match: Option<&IfMatch>,
         id: &RequestId,
     ) -> Result<Value, ApiError> {
         let mut current = self.values.lock();
@@ -497,6 +499,22 @@ impl Settings {
             ));
         }
         let (mut next, _) = Self::staged(*current, settings, patch, id)?;
+        if let Some(condition) = if_match
+            && !current.level_version.is_some_and(|version| {
+                let version = version.to_string();
+                condition.matches(&version)
+            })
+        {
+            return Err(super::error(
+                StatusCode::PRECONDITION_FAILED,
+                ErrorCode::StaleRevision,
+                "The log level override is no longer current",
+                id,
+            ));
+        }
+        if patch.log.is_some_and(|log| log.level.is_some()) {
+            next.level_version = Some(Uuid::new_v4());
+        }
         next.overridden = true;
         next.apply(owner);
         *current = next;
@@ -550,7 +568,7 @@ pub(super) fn capability(state: &NativeState) -> Value {
     if state.subscription_db.is_some() {
         fields.push("subscriptions.auto_update");
     }
-    json!({"available":true,"fields":fields})
+    json!({"available":true,"fields":fields,"log_level_if_match":settings.record_logs})
 }
 
 pub(super) async fn get(
@@ -590,6 +608,7 @@ pub(super) async fn patch(
     id: &RequestId,
 ) -> Result<Response, ApiError> {
     parse_query(request.uri(), &[], id)?;
+    let if_match = IfMatch::from_request(&request)?;
     super::config::json_type(&request)?;
     let bytes = super::body::buffered(request.into_body()).await;
     let mut value = super::body::value(&bytes, || invalid(id))?;
@@ -607,6 +626,13 @@ pub(super) async fn patch(
             "Persistent settings need an authenticated caller",
             id,
         ));
+    }
+    if if_match.is_some()
+        && (object.contains_key("geodata")
+            || object.contains_key("subscriptions")
+            || object.get("log").and_then(|log| log.get("level")).is_none())
+    {
+        return Err(invalid(id));
     }
     let subscriptions = object
         .remove("subscriptions")
@@ -712,7 +738,7 @@ pub(super) async fn patch(
         match staged {
             Some(patch) => owner
                 .settings
-                .land(&owner, &config, patch, &request_id)
+                .land(&owner, &config, patch, if_match.as_ref(), &request_id)
                 .map_err(|error| match (geodata_stored, subscriptions_stored) {
                     (false, false) => error,
                     (true, false) => error.with_details(json!({"geodata_stored": true})),

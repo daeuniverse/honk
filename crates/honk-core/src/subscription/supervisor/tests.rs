@@ -3,6 +3,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 mod chain;
+#[cfg(feature = "native-api")]
+mod standby;
 
 fn authorized(id: uuid::Uuid, revision: u64, url: String) -> AuthorizedSubscription {
     AuthorizedSubscription {
@@ -409,6 +411,8 @@ async fn shutdown_joins_fetches_and_keeps_the_accepted_load() {
         error: Some("cache_load_failed"),
         rejection: None,
         fetch: None,
+        #[cfg(feature = "native-api")]
+        refresh: Some(RefreshState::Automatic),
     };
     state.start_pending(MAX_ACTIVE_FETCHES);
     let mut sockets = Vec::new();
@@ -524,6 +528,13 @@ fn shutdown_joins_queued_blocking_persistence() {
 
 #[tokio::test]
 async fn shutdown_preserves_a_completed_http_failure() {
+    use tracing::instrument::WithSubscriber;
+    if crate::test_support::run_exact_in_child(
+        "HONK_REFRESH_WARN_CHILD",
+        "subscription::supervisor::tests::shutdown_preserves_a_completed_http_failure",
+    ) {
+        return;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let subscription = authorized(
         uuid::Uuid::new_v4(),
@@ -559,7 +570,26 @@ async fn shutdown_preserves_a_completed_http_failure() {
         .await
         .unwrap();
     completion.await.unwrap();
-    state.shutdown().await.unwrap();
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .without_time()
+        .with_writer(Arc::new(output.reopen().unwrap()))
+        .finish();
+    state.shutdown().with_subscriber(subscriber).await.unwrap();
+    let log = std::fs::read_to_string(output.path()).unwrap();
+    let fields = log
+        .lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap()["fields"].take())
+        .find(|f| f["message"] == "Subscription refresh failed; keeping active nodes")
+        .unwrap();
+    assert_eq!(fields["subscription"], "provider");
+    assert!(
+        fields["cause"].as_str().unwrap().contains("500"),
+        "{fields}"
+    );
+    assert_eq!(fields["stage"], "http_status_rejected");
+    assert_eq!(fields["code"], "fetch_failed");
     assert_eq!(
         state.observations.loads.read()[&id].load.error,
         Some("fetch_failed")
@@ -569,6 +599,7 @@ async fn shutdown_preserves_a_completed_http_failure() {
         Some(FetchFailure {
             stage: "http_status_rejected",
             via: None,
+            socket_error: None,
         })
     );
 }
@@ -912,6 +943,8 @@ async fn startup_fetch_replaces_the_providers_own_nodes() {
         error: Some("publication_rejected"),
         rejection: Some("duplicate-node-id"),
         fetch: None,
+        #[cfg(feature = "native-api")]
+        refresh: None,
     };
 
     state.prepare_startup(&mut config, Vec::new()).await;

@@ -240,6 +240,7 @@ fn plan(
                     latency_ms: None,
                     health_updated: false,
                     error: Some(unavailable.unwrap_or("not_started")),
+                    socket_error: None,
                     observed_at: timestamp(SystemTime::now()),
                 });
                 if let Some(node) = leaf.filter(|_| unavailable.is_none()) {
@@ -525,6 +526,13 @@ fn missing_entry() -> ApiError {
         "The probed chain has no admitted entry node",
         json!({"field":"target"}),
     )
+}
+
+pub(in crate::native_api) async fn physical_server_pins(
+    dns: &PinnedNameResolver,
+    entry: &Node,
+) -> Result<Option<PinnedServers>, ApiError> {
+    resolve_servers(dns, &mut ResolvedHosts::default(), entry).await
 }
 
 async fn resolve_servers(

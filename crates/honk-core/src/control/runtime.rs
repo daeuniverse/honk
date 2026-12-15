@@ -72,6 +72,7 @@ pub(super) async fn accept_tcp_with_admission(
     }
 }
 
+#[cfg(target_os = "linux")]
 const TCP_ADMISSION_SCALE_INTERVAL: Duration = Duration::from_secs(1);
 
 #[cfg(target_os = "linux")]
@@ -81,11 +82,7 @@ fn open_fd_count() -> Option<usize> {
     Some(count.saturating_sub(1))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn open_fd_count() -> Option<usize> {
-    None
-}
-
+#[cfg(any(target_os = "linux", test))]
 fn resize_tcp_admission(
     semaphore: &Arc<tokio::sync::Semaphore>,
     target: &mut usize,
@@ -120,6 +117,7 @@ fn resize_tcp_admission(
     );
 }
 
+#[cfg(target_os = "linux")]
 pub(super) async fn run_tcp_admission_scaler(
     semaphore: Arc<tokio::sync::Semaphore>,
     budget: ResourceBudget,

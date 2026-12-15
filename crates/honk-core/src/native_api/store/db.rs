@@ -14,8 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use honk_config::Config;
 use honk_config::diagnostic::{DetailedDiagnostic, DiagnosticSources, SettingPath};
 use honk_config::error::{DetailedConfigError, ErrorCategory};
-use honk_config::parser::source_edit::{inline_sources, restore_listener_secrets};
-use honk_config::parser::{LoadedConfig, SourceLimits, SourceSnapshot};
+use honk_config::parser::source_edit::{SourceIndex, inline_sources, restore_listener_secrets};
+use honk_config::parser::{
+    LoadedConfig, SourceAccess, SourceLimits, SourceSnapshot, load_indexed_dae_sources,
+};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -31,7 +33,9 @@ pub(crate) const MAX_REVISIONS: usize = 50;
 const MAX_RETAINED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NAME_BYTES: usize = 4096;
 
-#[derive(Debug, thiserror::Error)]
+type SourceTree = HashMap<PathBuf, Arc<str>>;
+
+#[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum StoreError {
     #[error("configuration database is unavailable")]
     Unavailable,
@@ -45,6 +49,12 @@ pub(crate) enum StoreError {
     NotEmpty,
     #[error("configuration revision is invalid")]
     Invalid,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    #[error("active configuration revision changed")]
+    HeadChanged,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    #[error("configuration revision not found")]
+    NotFound,
     #[error("configuration revision is invalid: {0}")]
     InvalidConfig(#[source] DetailedConfigError),
     #[error("configuration revision declares a listener secret")]
@@ -56,6 +66,20 @@ pub(crate) enum StoreError {
     #[error("state database is locked by `honk-core admin reset`")]
     Locked,
 }
+
+impl PartialEq for StoreError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::InvalidConfig(a), Self::InvalidConfig(b)) => {
+                a.category == b.category && a.diagnostic == b.diagnostic
+            }
+            (Self::InvalidConfig(_), _) | (_, Self::InvalidConfig(_)) => false,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+}
+
+impl Eq for StoreError {}
 
 impl From<StateError> for StoreError {
     fn from(error: StateError) -> Self {
@@ -73,7 +97,7 @@ impl From<StateError> for StoreError {
 pub(crate) enum Origin {
     Import,
     Write,
-    Activate,
+    Activate(i64),
 }
 
 impl Origin {
@@ -81,7 +105,14 @@ impl Origin {
         match self {
             Self::Import => "import",
             Self::Write => "write",
-            Self::Activate => "activate",
+            Self::Activate(_) => "activate",
+        }
+    }
+
+    fn restored_from(self) -> Option<i64> {
+        match self {
+            Self::Activate(number) => Some(number),
+            Self::Import | Self::Write => None,
         }
     }
 }
@@ -91,6 +122,7 @@ impl Origin {
 pub(crate) struct RevisionInfo {
     pub(crate) number: i64,
     pub(crate) parent: Option<i64>,
+    pub(crate) restored_from: Option<i64>,
     pub(crate) name: Option<String>,
     pub(crate) created_at: i64,
     pub(crate) principal: String,
@@ -102,7 +134,7 @@ pub(crate) struct RevisionInfo {
 }
 
 const REVISION_ROWS: &str =
-    "SELECT number,parent,name,created_at,principal,origin,content_sha256,bytes,sources
+    "SELECT number,parent,name,created_at,principal,origin,content_sha256,bytes,sources,restored_from
     FROM revision WHERE number BETWEEN ?1 AND ?2 ORDER BY number DESC";
 
 impl RevisionInfo {
@@ -111,6 +143,7 @@ impl RevisionInfo {
             Self {
                 number: row.get(0)?,
                 parent: row.get(1)?,
+                restored_from: row.get(9)?,
                 name: row.get(2)?,
                 created_at: row.get(3)?,
                 principal: row.get(4)?,
@@ -128,6 +161,13 @@ impl RevisionInfo {
 pub(crate) struct StoredSecrets {
     pub(crate) native_api: String,
     pub(crate) clash_api: String,
+}
+
+impl StoredSecrets {
+    fn apply(self, config: &mut Config) {
+        config.experimental.native_api.secret = self.native_api;
+        config.experimental.clash_api.secret = self.clash_api;
+    }
 }
 
 /// Head fence for one source of the active revision.
@@ -287,8 +327,15 @@ impl DbStore {
     }
 
     /// The daemon runs `head` again after a re-activation.
-    pub(crate) fn unblock(&self) {
+    pub(crate) fn unblock(&self, expected: i64) -> Result<(), WriteError> {
+        let connection = self.state.strict();
+        let head = head_and_parent(&connection).map_err(|_| WriteError::Unavailable)?;
+        if head.is_none_or(|(n, _)| n != expected) {
+            return Err(WriteError::Conflict);
+        }
+        *self.head.lock() = head;
         self.blocked.store(false, Ordering::Release);
+        Ok(())
     }
 
     pub(crate) fn revision_exists(&self, number: i64) -> Result<bool, StoreError> {
@@ -383,14 +430,14 @@ impl DbStore {
         &self,
         number: i64,
         diagnostics: &mut Vec<DetailedDiagnostic>,
-    ) -> Result<Option<LoadedConfig>, StoreError> {
+    ) -> anyhow::Result<Option<LoadedConfig>> {
         let (revision, secrets) = {
             let connection = self.state.strict();
             let Some((root, revision)) = revision(&connection, number)? else {
                 return Ok(None);
             };
             if root != self.root {
-                return Err(StoreError::Invalid);
+                return Err(StoreError::Invalid.into());
             }
             (revision, self.secrets.lock().clone())
         };
@@ -399,9 +446,9 @@ impl DbStore {
             .into_iter()
             .map(|source| (self.root.join(source.name), Arc::from(source.content)))
             .collect();
-        self.load_sources(&sources, &secrets, diagnostics)
+        self.load_sources(&sources, secrets, diagnostics)
             .map(Some)
-            .map_err(StoreError::InvalidConfig)
+            .map_err(Into::into)
     }
 
     #[cfg(all(feature = "embedded", packet_datapath))]
@@ -414,8 +461,11 @@ impl DbStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql)?;
-        if head(&tx)? != expected || revision(&tx, selected)?.is_none() {
-            return Err(StoreError::Invalid);
+        if head(&tx)? != expected {
+            return Err(StoreError::HeadChanged);
+        }
+        if revision(&tx, selected)?.is_none() {
+            return Err(StoreError::NotFound);
         }
         tx.execute("INSERT INTO head(id,active) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET active=excluded.active",[selected]).map_err(sql)?;
         let restored = head_and_parent(&tx)?;
@@ -431,13 +481,23 @@ impl DbStore {
         principal: &str,
         origin: Origin,
     ) -> Result<Pending, WriteError> {
-        if self.blocked.load(Ordering::Acquire) {
-            return Err(WriteError::Unavailable);
-        }
         let parent = self
             .head()
             .map_err(|_| WriteError::Unavailable)?
             .ok_or(WriteError::Unavailable)?;
+        self.stage_at(parent, candidate, principal, origin)
+    }
+
+    pub(in crate::native_api) fn stage_at(
+        &self,
+        parent: i64,
+        candidate: &[SourceSnapshot],
+        principal: &str,
+        origin: Origin,
+    ) -> Result<Pending, WriteError> {
+        if self.blocked() {
+            return Err(WriteError::Unavailable);
+        }
         let sources = self.stored_now(candidate)?;
         Ok(Pending {
             parent,
@@ -447,10 +507,31 @@ impl DbStore {
         })
     }
 
+    /// The candidate overlay may hide an existing child; check the active revision under the entry fence.
+    pub(in crate::native_api) fn stage_create(
+        &self,
+        pin: &RevisionPin,
+        child: &Path,
+        candidate: &[SourceSnapshot],
+        principal: &str,
+        recheck: impl FnOnce() -> Result<(), WriteError>,
+    ) -> Result<Pending, WriteError> {
+        let pending = self.stage(candidate, principal, Origin::Write)?;
+        if pending.parent != pin.number {
+            return Err(WriteError::Conflict);
+        }
+        if self.active_source(child)?.is_some() {
+            return Err(WriteError::Exists);
+        }
+        recheck()?;
+        self.recheck(pin)?;
+        Ok(pending)
+    }
+
     fn load_sources(
         &self,
-        sources: &HashMap<PathBuf, Arc<str>>,
-        secrets: &StoredSecrets,
+        sources: &SourceTree,
+        secrets: StoredSecrets,
         diagnostics: &mut Vec<DetailedDiagnostic>,
     ) -> Result<LoadedConfig, DetailedConfigError> {
         let mut loaded = Config::from_dae_sources_in_memory(
@@ -459,8 +540,7 @@ impl DbStore {
             SourceLimits::DEFAULT,
             diagnostics,
         )?;
-        loaded.config.experimental.native_api.secret = secrets.native_api.clone();
-        loaded.config.experimental.clash_api.secret = secrets.clash_api.clone();
+        secrets.apply(&mut loaded.config);
         Ok(loaded)
     }
 
@@ -528,18 +608,45 @@ impl DbStore {
 
     pub(crate) fn load(
         &self,
-        overlay: &HashMap<PathBuf, Arc<str>>,
+        overlay: &SourceTree,
         diagnostics: &mut Vec<DetailedDiagnostic>,
     ) -> Result<LoadedConfig, DetailedConfigError> {
-        let revision = active_revision(&self.state.strict())
-            .ok()
-            .flatten()
-            .map(|(_, _, revision)| revision);
-        let Some(revision) = revision else {
-            return Err(store_unavailable());
+        let (sources, secrets) = self.active_overlay(overlay)?;
+        self.load_sources(&sources, secrets, diagnostics)
+    }
+
+    pub(super) fn load_indexed(
+        &self,
+        overlay: &SourceTree,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) -> Result<(LoadedConfig, SourceIndex), DetailedConfigError> {
+        let (sources, secrets) = self.active_overlay(overlay)?;
+        let (mut loaded, index) = load_indexed_dae_sources(
+            &self.entry,
+            &sources,
+            SourceAccess::Memory,
+            SourceLimits::DEFAULT,
+            diagnostics,
+        )?;
+        secrets.apply(&mut loaded.config);
+        Ok((loaded, index))
+    }
+
+    fn active_overlay(
+        &self,
+        overlay: &SourceTree,
+    ) -> Result<(SourceTree, StoredSecrets), DetailedConfigError> {
+        let (revision, secrets) = {
+            let connection = self.state.strict();
+            let (_, root, revision) = active_revision(&connection)
+                .map_err(|_| store_unavailable())?
+                .ok_or_else(store_unavailable)?;
+            if root != self.root {
+                return Err(store_unavailable());
+            }
+            (revision, self.listener_secrets())
         };
-        let secrets = self.secrets.lock().clone();
-        let mut sources: HashMap<PathBuf, Arc<str>> = revision
+        let mut sources: HashMap<_, _> = revision
             .sources
             .into_iter()
             .map(|source| (self.root.join(source.name), Arc::from(source.content)))
@@ -549,10 +656,14 @@ impl DbStore {
                 .iter()
                 .map(|(path, content)| (path.clone(), content.clone())),
         );
-        self.load_sources(&sources, &secrets, diagnostics)
+        Ok((sources, secrets))
     }
 
     pub(crate) fn pin(&self, path: &Path) -> Result<RevisionPin, WriteError> {
+        self.active_source(path)?.ok_or(WriteError::Conflict)
+    }
+
+    fn active_source(&self, path: &Path) -> Result<Option<RevisionPin>, WriteError> {
         if self.blocked() {
             return Err(WriteError::Unavailable);
         }
@@ -560,16 +671,18 @@ impl DbStore {
         let (number, _, revision) = active_revision(&connection)
             .map_err(|_| WriteError::Unavailable)?
             .ok_or(WriteError::Unavailable)?;
-        let source = revision
+        let relative = path
+            .strip_prefix(&self.root)
+            .map_err(|_| WriteError::UnsafePath)?;
+        Ok(revision
             .sources
-            .iter()
-            .find(|source| self.root.join(&source.name) == path)
-            .ok_or(WriteError::Conflict)?;
-        Ok(RevisionPin {
-            number,
-            path: path.to_path_buf(),
-            sha256: source.sha256.clone(),
-        })
+            .into_iter()
+            .find(|source| Path::new(&source.name) == relative)
+            .map(|source| RevisionPin {
+                number,
+                path: path.to_owned(),
+                sha256: source.sha256,
+            }))
     }
 
     pub(crate) fn recheck(&self, pin: &RevisionPin) -> Result<(), WriteError> {
@@ -974,8 +1087,8 @@ fn insert(
         .map_or(0, |elapsed| elapsed.as_secs() as i64);
     connection
         .execute(
-            "INSERT INTO revision (parent, created_at, principal, origin, root, sources, content_sha256, bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO revision (parent, created_at, principal, origin, root, sources, content_sha256, bytes, restored_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 parent,
                 created_at,
@@ -985,6 +1098,7 @@ fn insert(
                 text,
                 digest(text.as_bytes()),
                 i64::try_from(bytes).map_err(|_| StoreError::Invalid)?,
+                origin.restored_from(),
             ],
         )
         .map_err(sql)?;

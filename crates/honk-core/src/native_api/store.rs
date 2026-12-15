@@ -8,7 +8,10 @@ use std::sync::Arc;
 use honk_config::Config;
 use honk_config::diagnostic::DetailedDiagnostic;
 use honk_config::error::DetailedConfigError;
-use honk_config::parser::{LoadedConfig, SourceLimits, SourceSnapshot};
+use honk_config::parser::{
+    LoadedConfig, SourceAccess, SourceLimits, SourceSnapshot, load_indexed_dae_sources,
+    source_edit::SourceIndex,
+};
 
 use super::ApiError;
 use super::config_write::{SourceFile, WriteError};
@@ -42,6 +45,15 @@ impl Pin {
         }
     }
 
+    pub(super) fn including(self, child: &Path) -> Result<IncludeParent, WriteError> {
+        Ok(match self {
+            Self::File(parent) => {
+                IncludeParent::File(parent, super::config_write::Target::open_child(child)?)
+            }
+            Self::Revision(db, pin) => IncludeParent::Db(db, pin),
+        })
+    }
+
     /// `before` runs after the last precondition and must recheck the candidate.
     pub(crate) fn commit(
         self,
@@ -62,12 +74,39 @@ impl Pin {
     }
 }
 
+/// A creation holds the original entry fence and, for files, the child's directory FD.
+#[allow(clippy::large_enum_variant)] // one per creation in blocking work
+pub(super) enum IncludeParent {
+    File(SourceFile, super::config_write::Target),
+    Db(Arc<DbStore>, db::RevisionPin),
+}
+
+impl IncludeParent {
+    pub(super) fn create(
+        self,
+        child: &SourceSnapshot,
+        edited_parent: Option<&str>,
+        candidate: &[SourceSnapshot],
+        principal: &str,
+        recheck: impl FnMut() -> Result<(), WriteError>,
+    ) -> Result<Committed, WriteError> {
+        match self {
+            Self::File(file, target) => file
+                .create_including(target, child.content.as_bytes(), edited_parent, recheck)
+                .map(|()| Committed::Written),
+            Self::Db(db, pin) => db
+                .stage_create(&pin, &child.path, candidate, principal, recheck)
+                .map(Committed::Pending),
+        }
+    }
+}
+
 /// What `commit` left for `promote` once the candidate is active.
 pub(crate) enum Committed {
     Written,
     Pending(db::Pending),
     /// `head` itself re-activated to bring a blocked store back in sync; records nothing.
-    Resync,
+    Resync(i64),
 }
 
 impl Committed {
@@ -125,6 +164,23 @@ impl SourceStore {
                 diagnostics,
             ),
             Self::Db(db) => db.load(overlay, diagnostics),
+        }
+    }
+
+    pub(crate) fn load_indexed(
+        &self,
+        overlay: &HashMap<PathBuf, Arc<str>>,
+        diagnostics: &mut Vec<DetailedDiagnostic>,
+    ) -> Result<(LoadedConfig, SourceIndex), DetailedConfigError> {
+        match self {
+            Self::File(entry) => load_indexed_dae_sources(
+                entry,
+                overlay,
+                SourceAccess::File,
+                SourceLimits::DEFAULT,
+                diagnostics,
+            ),
+            Self::Db(db) => db.load_indexed(overlay, diagnostics),
         }
     }
 
@@ -210,15 +266,9 @@ impl SourceStore {
                 super::config_write::create_new(path, content.as_bytes(), mode, before)
                     .map(|()| Committed::Written)
             }
-            Self::Db(db) => {
-                // The entry's pin fences `head`; commit then checks the new path's content.
-                let pin = db::RevisionPin {
-                    path: path.to_owned(),
-                    ..db.pin(db.entry())?
-                };
-                db.commit(pin, content, candidate, principal, before)
-                    .map(Committed::Pending)
-            }
+            Self::Db(db) => db
+                .stage_create(&db.pin(db.entry())?, path, candidate, principal, before)
+                .map(Committed::Pending),
         }
     }
 
@@ -226,10 +276,7 @@ impl SourceStore {
     pub(crate) fn promote(&self, committed: Committed) -> Result<(), WriteError> {
         match (self, committed) {
             (Self::Db(db), Committed::Pending(pending)) => db.promote(pending).map(drop),
-            (Self::Db(db), Committed::Resync) => {
-                db.unblock();
-                Ok(())
-            }
+            (Self::Db(db), Committed::Resync(head)) => db.unblock(head),
             _ => Ok(()),
         }
     }

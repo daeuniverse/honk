@@ -699,6 +699,10 @@ async fn import_export_and_activate_record_revisions() {
     assert_eq!(store.head().unwrap(), Some(2));
     let config = fixture.get(CONFIG).await;
     source(&config, &edited);
+    assert_eq!(
+        fixture.get("/api/v1/rules").await["fallback"]["source"]["content_sha256"],
+        sha256(&edited)
+    );
 
     let (body, _) = download_export(fixture.request(Method::GET, EXPORT), "honk-r2.dae").await;
     assert!(body.starts_with("# listener secrets omitted\n"));
@@ -747,6 +751,38 @@ async fn import_export_and_activate_record_revisions() {
     error(response, StatusCode::NOT_FOUND, "resource_not_found").await;
 
     let list = fixture.get(REVISIONS).await;
+    let detail = fixture.get(&format!("{REVISIONS}/3")).await;
+    assert_eq!(detail["parent"], 2);
+    assert_eq!(detail["restored_from"], 1);
+    assert_eq!(list["revisions"][0]["restored_from"], 1);
+    assert_eq!(
+        fixture.get("/api/v1/rules").await["fallback"]["source"]["content_sha256"],
+        main["content_sha256"]
+    );
+    assert_eq!(
+        list["revisions"][1].get("restored_from"),
+        Some(&Value::Null)
+    );
+    let renamed = ok(fixture
+        .request(Method::PATCH, &format!("{REVISIONS}/3"))
+        .json(&json!({"name":"restored"}))
+        .send()
+        .await
+        .unwrap())
+    .await;
+    assert_eq!(renamed["parent"], 2);
+    assert_eq!(renamed["restored_from"], 1);
+    let noop = operation(
+        &fixture,
+        &format!("{REVISIONS}/3/activate"),
+        "same-head",
+        json!({}),
+    )
+    .await;
+    assert_eq!(noop["status"], "succeeded");
+    let after = fixture.get(REVISIONS).await;
+    assert_eq!(after["active"], 3);
+    assert_eq!(after["revisions"].as_array().unwrap().len(), 3);
     assert_eq!(list["active"], 3);
     assert_eq!(list["max_revisions"], 50);
     let rows: Vec<_> = list["revisions"]
@@ -900,6 +936,231 @@ async fn disconnected_management_and_shutdown_retain_pending_record() {
 }
 
 #[tokio::test]
+async fn historical_content_errors_preserve_the_live_revision() {
+    let fixture = Fixture::new_db(Access::Admin).await;
+    let db = fixture.database.as_ref().unwrap();
+    let loaded = db.load(&HashMap::new(), &mut vec![]).unwrap();
+    let current = db
+        .promote(
+            db.stage(
+                &loaded.sources,
+                "external",
+                crate::native_api::store::db::Origin::Write,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let (_, mut files) = db.revision_detail(1).unwrap().unwrap();
+    let request = || {
+        fixture
+            .request(Method::POST, &format!("{REVISIONS}/1/activate"))
+            .send()
+    };
+    for (content, status, code) in [
+        (
+            "global { nfqueue_enable: 'private-invalid-value' }".to_owned(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_value",
+        ),
+        (
+            " ".repeat(crate::configuration::MAX_SOURCE_BYTES + 1),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+        ),
+    ] {
+        files[0].sha256 = crate::configuration::digest(content.as_bytes());
+        files[0].content = content;
+        let bytes = files.iter().map(|f| f.content.len()).sum::<usize>();
+        let sources = serde_json::to_string(&files).unwrap();
+        db.state()
+            .strict()
+            .execute(
+                "UPDATE revision SET sources=?1,content_sha256=?2,bytes=?3 WHERE number=1",
+                rusqlite::params![
+                    sources,
+                    crate::configuration::digest(sources.as_bytes()),
+                    bytes as i64
+                ],
+            )
+            .unwrap();
+        let body = error(request().await.unwrap(), status, code).await;
+        if status == StatusCode::UNPROCESSABLE_ENTITY {
+            let rows = &body["error"]["details"]["diagnostics"];
+            diagnostics(rows, "source-1", "private-invalid-value");
+            assert!(
+                rows.as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["code"] == "invalid-config-value" && r["line"] == 1)
+            );
+        }
+    }
+    db.state()
+        .strict()
+        .execute(
+            "UPDATE revision SET content_sha256='bad' WHERE number=1",
+            [],
+        )
+        .unwrap();
+    let failure = error(
+        request().await.unwrap(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily_unavailable",
+    )
+    .await;
+    assert_eq!(failure["error"]["details"]["stage"], "store");
+    assert_eq!(db.head(), Ok(Some(current)));
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_validation_cannot_accept_a_corrupt_database_root() {
+    let fixture = Fixture::new_db(Access::Admin).await;
+    let db = fixture.database.as_ref().unwrap();
+    db.state()
+        .strict()
+        .execute(
+            "UPDATE revision SET root='invalid-relative-root' WHERE number=1",
+            [],
+        )
+        .unwrap();
+    let result = ok(fixture
+        .validate("full", &fixture.originals["main.dae"])
+        .send()
+        .await
+        .unwrap())
+    .await;
+    assert_eq!(result["valid"], false);
+    assert!(result.get("x-honk").is_none());
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "config-store-unavailable")
+    );
+    assert_eq!(
+        db.load(&HashMap::new(), &mut vec![])
+            .unwrap_err()
+            .diagnostic
+            .code,
+        "config-store-unavailable"
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn activation_conditions_use_the_durable_head_before_any_noop() {
+    let fixture = Fixture::new_db(Access::Admin).await;
+    let db = fixture.database.as_ref().unwrap();
+    let activate = || fixture.request(Method::POST, &format!("{REVISIONS}/1/activate"));
+    for value in ["1", "*,\"1\"", "", "\"unterminated"] {
+        error(
+            activate().header("if-match", value).send().await.unwrap(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        )
+        .await;
+    }
+    error(
+        activate()
+            .header(
+                "if-match",
+                reqwest::header::HeaderValue::from_bytes(&[0xff]).unwrap(),
+            )
+            .send()
+            .await
+            .unwrap(),
+        StatusCode::BAD_REQUEST,
+        "invalid_request",
+    )
+    .await;
+    for tag in ["W/\"1\"", "\"2\"", "\"01\""] {
+        error(
+            activate().header("if-match", tag).send().await.unwrap(),
+            StatusCode::PRECONDITION_FAILED,
+            "stale_revision",
+        )
+        .await;
+    }
+    for request in [
+        activate().header("if-match", "*"),
+        activate()
+            .header("if-match", "W/\"1\", \"2\"")
+            .header("if-match", "\"1\""),
+    ] {
+        let op = accepted(request.send().await.unwrap()).await;
+        assert_eq!(fixture.terminal(&op).await["status"], "succeeded");
+    }
+    db.state().strict().execute("DELETE FROM head", []).unwrap();
+    error(
+        activate().header("if-match", "*").send().await.unwrap(),
+        StatusCode::PRECONDITION_FAILED,
+        "stale_revision",
+    )
+    .await;
+    assert_eq!(db.head(), Ok(None));
+    assert_eq!(fixture.reloads.load(Ordering::SeqCst), 0);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_revisions_compare_after_the_preceding_activation() {
+    let mut fixture = Fixture::build(Access::Admin, true, |_, _| {}, true, false).await;
+    let db = Arc::clone(fixture.database.as_ref().unwrap());
+    let loaded = db.load(&HashMap::new(), &mut vec![]).unwrap();
+    let parent = db
+        .promote(
+            db.stage(
+                &loaded.sources,
+                "external",
+                crate::native_api::store::db::Origin::Write,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let activate = || {
+        fixture
+            .request(Method::POST, &format!("{REVISIONS}/1/activate"))
+            .header("if-match", format!("\"{parent}\""))
+    };
+    let first = accepted(activate().send().await.unwrap()).await;
+    let second = tokio::spawn(activate().send());
+    fixture.next_reload().await.send(()).unwrap();
+    assert_eq!(fixture.terminal(&first).await["status"], "succeeded");
+    error(
+        second.await.unwrap().unwrap(),
+        StatusCode::PRECONDITION_FAILED,
+        "stale_revision",
+    )
+    .await;
+    assert_eq!(db.head(), Ok(Some(parent + 1)));
+    let admitted = accepted(
+        fixture
+            .request(Method::POST, &format!("{REVISIONS}/1/activate"))
+            .header("if-match", format!("\"{}\"", parent + 1))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let running = fixture.next_reload().await;
+    db.state()
+        .strict()
+        .execute("UPDATE head SET active=1", [])
+        .unwrap();
+    running.send(()).unwrap();
+    let terminal = fixture.terminal(&admitted).await;
+    assert_eq!(terminal["error"]["code"], "store_unavailable");
+    assert_eq!(terminal["error"]["details"]["committed"], true);
+    assert_eq!(terminal["error"]["details"]["written"], false);
+    assert!(db.blocked());
+    assert_eq!(db.head(), Ok(Some(1)));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn activation_replay_outlives_the_pruned_revision() {
     let fixture = Fixture::new_db(Access::Admin).await;
     let store = Arc::clone(fixture.database.as_ref().unwrap());
@@ -911,6 +1172,7 @@ async fn activation_replay_outlives_the_pruned_revision() {
         fixture
             .request(Method::POST, &format!("{REVISIONS}/1/activate"))
             .header("idempotency-key", "rollback")
+            .header("if-match", "\"2\"")
             .json(&json!({}))
             .send()
     };
@@ -986,13 +1248,16 @@ async fn failed_record_blocks_writes_until_head_is_activated_again() {
 
     store.fail_promote.store(false, Ordering::SeqCst);
     let reloads = fixture.reloads.load(Ordering::SeqCst);
-    let terminal = operation(
-        &fixture,
-        &format!("{REVISIONS}/1/activate"),
-        "resync",
-        json!({}),
+    let resync = || fixture.request(Method::POST, &format!("{REVISIONS}/1/activate"));
+    error(
+        resync().header("if-match", "\"2\"").send().await.unwrap(),
+        StatusCode::PRECONDITION_FAILED,
+        "stale_revision",
     )
     .await;
+    assert!(store.blocked());
+    let admitted = accepted(resync().header("if-match", "\"1\"").send().await.unwrap()).await;
+    let terminal = fixture.terminal(&admitted).await;
     assert_eq!(terminal["status"], "succeeded", "{terminal}");
     assert_eq!(fixture.reloads.load(Ordering::SeqCst), reloads + 1);
     assert_eq!(store.head().unwrap(), Some(1));

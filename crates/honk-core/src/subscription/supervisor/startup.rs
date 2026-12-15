@@ -1,10 +1,21 @@
 use super::*;
 
 impl SupervisorState {
+    #[cfg(test)]
     pub(super) async fn prepare_startup(
         &mut self,
         config: &mut Config,
         static_diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
+    ) -> DiagnosticBuckets {
+        self.prepare_startup_for(config, static_diagnostics, true)
+            .await
+    }
+
+    pub(super) async fn prepare_startup_for(
+        &mut self,
+        config: &mut Config,
+        static_diagnostics: Vec<honk_config::diagnostic::DetailedDiagnostic>,
+        active: bool,
     ) -> DiagnosticBuckets {
         let mut startup_diagnostics = DiagnosticBuckets {
             static_diagnostics,
@@ -62,6 +73,18 @@ impl SupervisorState {
                 }
             }
         }
+        if !active {
+            return startup_diagnostics;
+        }
+        self.auto_schedule_active = true;
+        for id in config
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id)
+        {
+            self.schedule(id);
+        }
         if !self.observations.auto_update.load(Ordering::Acquire) {
             return startup_diagnostics;
         }
@@ -98,7 +121,7 @@ impl SupervisorState {
                 result = self.fetches.join_next_with_id() => match result {
                     Some(Ok((task, completion))) => {
                         self.fetch_ids.remove(&task);
-                        self.flights.remove(&completion.authorized.subscription.id);
+                        self.take_flight(completion.authorized.subscription.id);
                         received += 1;
                         let FetchCompletion {
                             authorized,
@@ -132,7 +155,7 @@ impl SupervisorState {
                     }
                     Some(Err(error)) => {
                         if let Some(id) = self.fetch_ids.remove(&error.id()) {
-                            self.flights.remove(&id);
+                            self.take_flight(id);
                             requires_network.remove(&id);
                             self.fail_startup_load(id, "fetch_failed", None);
                         }
@@ -166,7 +189,7 @@ impl SupervisorState {
     /// removal, so a rejection keeps the nodes accepted earlier. Returns the
     /// number of nodes published.
     fn add_startup_nodes(
-        &self,
+        &mut self,
         current: &mut Vec<Node>,
         subscriptions: &[Subscription],
         subscription: &Subscription,
@@ -202,6 +225,10 @@ impl SupervisorState {
         let count = nodes.len();
         current.retain(|node| node.subscription_id != Some(subscription.id));
         current.extend(nodes);
+        self.providers
+            .get_mut(&subscription.id)
+            .unwrap()
+            .needs_first_fetch = false;
         *load = ProviderLoad {
             updated_at: Some(SystemTime::now()),
             userinfo,
@@ -210,6 +237,8 @@ impl SupervisorState {
             error: None,
             rejection: None,
             fetch: None,
+            #[cfg(feature = "native-api")]
+            refresh: load.refresh,
         };
         Some(count)
     }

@@ -311,6 +311,7 @@ pub struct QueryInput<'a> {
     pub cache: CacheAccess,
     pub project: bool,
     pub compatibility: bool,
+    pub suppress_client_aaaa: bool,
 }
 
 impl<'a> QueryInput<'a> {
@@ -323,6 +324,7 @@ impl<'a> QueryInput<'a> {
             cache: CacheAccess::Normal,
             project: true,
             compatibility: false,
+            suppress_client_aaaa: false,
         }
     }
 }
@@ -487,6 +489,20 @@ impl CompiledPipeline {
         trace: &mut BranchTrace,
     ) -> Result<Choice<'a>, ExchangeError> {
         let ty = q.qtype().unwrap().get();
+        if input.suppress_client_aaaa
+            && ty == 28
+            && matches!(
+                input.ingress,
+                IngressProfile::Udp { .. } | IngressProfile::Tcp
+            )
+        {
+            trace.first_source.get_or_insert(RouteSource::Default);
+            return Ok(Choice::Local(
+                crate::response::make_empty_response(input.wire, q),
+                OutcomeStatus::Accepted,
+                View::default(),
+            ));
+        }
         if matches!(
             (self.strategy, ty),
             (DnsStrategy::Ipv4Only, 28) | (DnsStrategy::Ipv6Only, 1)
@@ -999,6 +1015,7 @@ impl CompiledPipeline {
             wire[end - 4..end - 2].copy_from_slice(&sib.to_be_bytes());
             let sib_input = QueryInput {
                 wire: &wire,
+                suppress_client_aaaa: false,
                 ..input
             };
             let (sq, sd) = parse(sib_input)?;

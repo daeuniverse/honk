@@ -8,31 +8,33 @@ use crate::native_api::store::startup::{ImportError, import_tree};
 impl Worker {
     /// Reads the `-c` tree, strips its listener secrets and validates it as the next revision.
     pub(super) async fn prepare_import(&self, principal: &str) -> Result<Prepared, ApiError> {
-        self.prepare_tree(principal, Some(Origin::Import), read_import)
-            .await
+        self.prepare_tree(principal, None, read_import).await
     }
 
-    /// Validates stored revision `number` as the next revision, recorded with `origin`;
-    /// `None` re-activates `head` itself for a blocked store and records nothing.
+    /// Re-activating the durable head resynchronizes the running configuration without adding a row.
     pub(super) async fn prepare_revision(
         &self,
         number: i64,
+        head: i64,
         principal: &str,
-        origin: Option<Origin>,
     ) -> Result<Prepared, ApiError> {
-        self.prepare_tree(principal, origin, move |database, diagnostics| {
-            database
-                .load_revision(number, diagnostics)
-                .map_err(|_| unavailable().with_details(json!({"stage":"store"})))?
-                .ok_or_else(not_found)
-        })
+        self.prepare_tree(
+            principal,
+            Some((head, number)),
+            move |database, diagnostics| {
+                database
+                    .load_revision(number, diagnostics)
+                    .map_err(|error| revision_error(error, diagnostics))?
+                    .ok_or_else(not_found)
+            },
+        )
         .await
     }
 
     async fn prepare_tree(
         &self,
         principal: &str,
-        origin: Option<Origin>,
+        activation: Option<(i64, i64)>,
         read: impl FnOnce(&DbStore, &mut Vec<DetailedDiagnostic>) -> Result<LoadedConfig, ApiError>
         + Send
         + 'static,
@@ -46,13 +48,31 @@ impl Worker {
             let mut diagnostics = Vec::new();
             let loaded = read(&database, &mut diagnostics)?;
             let validated = check.validate(loaded, &mut diagnostics, None, None, None)?;
-            let committed = match origin {
-                Some(origin) => Committed::Pending(
+            let committed = match activation {
+                Some((head, number)) => {
+                    if database.head().map_err(|_| unavailable())? != Some(head) {
+                        return Err(stale());
+                    }
+                    if number == head {
+                        Committed::Resync(head)
+                    } else {
+                        Committed::Pending(
+                            database
+                                .stage_at(
+                                    head,
+                                    &validated.sources,
+                                    &principal,
+                                    Origin::Activate(number),
+                                )
+                                .map_err(db_write_error)?,
+                        )
+                    }
+                }
+                None => Committed::Pending(
                     database
-                        .stage(&validated.sources, &principal, origin)
+                        .stage(&validated.sources, &principal, Origin::Import)
                         .map_err(db_write_error)?,
                 ),
-                None => Committed::Resync,
             };
             Ok(prepared(validated, diagnostics, committed))
         })

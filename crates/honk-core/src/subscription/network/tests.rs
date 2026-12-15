@@ -37,7 +37,7 @@ async fn completed_request_leaves_no_keepalive_before_pause() {
     network.ready().await.unwrap();
     let sub = subscription(&listener);
     let requester = Arc::clone(&network);
-    let fetch = tokio::spawn(async move { requester.fetch(&sub).await });
+    let fetch = tokio::spawn(async move { requester.fetch(&sub, None).await });
     let (mut socket, _) = listener.accept().await.unwrap();
     read_request(&mut socket).await;
     socket
@@ -48,7 +48,7 @@ async fn completed_request_leaves_no_keepalive_before_pause() {
     // The marked client owns one connection per request and keeps no idle pool.
     peer_eof(&mut socket).await;
     network.pause().await.unwrap();
-    assert!(network.fetch(&subscription(&listener)).await.is_err());
+    assert!(network.fetch(&subscription(&listener), None).await.is_err());
 }
 
 #[tokio::test]
@@ -60,7 +60,7 @@ async fn pause_cancels_incomplete_response_and_backpressured_requests() {
     for _ in 0..MAX_REQUESTS * 3 {
         let requester = Arc::clone(&network);
         let sub = subscription(&listener);
-        requests.spawn(async move { requester.fetch(&sub).await });
+        requests.spawn(async move { requester.fetch(&sub, None).await });
     }
     let mut sockets = Vec::new();
     for _ in 0..MAX_REQUESTS {
@@ -131,10 +131,13 @@ async fn held_resolver() -> (
     let requester = Arc::clone(&network);
     let fetch = tokio::spawn(async move {
         requester
-            .fetch(&Subscription {
-                url: "http://owned-resolver.invalid/".into(),
-                ..Default::default()
-            })
+            .fetch(
+                &Subscription {
+                    url: "http://owned-resolver.invalid/".into(),
+                    ..Default::default()
+                },
+                None,
+            )
             .await
     });
     tokio::time::timeout(Duration::from_secs(2), started)

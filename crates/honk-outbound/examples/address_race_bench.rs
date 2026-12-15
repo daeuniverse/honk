@@ -1,5 +1,6 @@
 //! Synthetic scheduler timing only; this opens no TCP or QUIC connections.
 
+use honk_outbound::socket_error;
 mod runtime {
     pub async fn admit_physical_dial<T, E, F>(future: F) -> Result<T, E>
     where
@@ -99,7 +100,7 @@ async fn raced(retries: usize, healthy_first: bool, counters: Arc<Counters>) {
                         tokio::time::sleep(FAILED_ATTEMPT).await;
                     }
                     guard.complete();
-                    Err::<(), ()>(())
+                    Err::<(), std::io::Error>(std::io::ErrorKind::TimedOut.into())
                 } else {
                     tokio::time::sleep(SUCCESSFUL_ATTEMPT).await;
                     guard.complete();
@@ -123,7 +124,7 @@ async fn modeled_race(healthy_first: bool, counters: Arc<Counters>) {
             async move {
                 if addr.is_ipv4() && !healthy_first {
                     let _guard = guard;
-                    std::future::pending::<Result<(), ()>>().await
+                    std::future::pending::<std::io::Result<()>>().await
                 } else {
                     tokio::time::sleep(MODELED_SUCCESS).await;
                     guard.complete();

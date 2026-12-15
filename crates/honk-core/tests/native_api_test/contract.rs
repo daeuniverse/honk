@@ -13,7 +13,7 @@ use serde_json::Value;
 // doona contract/api-standardize/openapi.yaml, with local extensions including
 // read_only_reason, geodata cron schedules, Score detail, group TCP/UDP affinity
 // and full-detail connection src_mac with a shared mac filter.
-// Local fixture SHA-256: 1ded31e895cc0990b7afc6045ca636b972baf7347d716330597aa2c95bc33819.
+// Local fixture SHA-256: a8231691b6ca000b95fae70d0e5ba08529092da51f7648bbd1e4fe6e89dbd6ee.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -358,6 +358,397 @@ fn check_value(label: &str, pointer: &str, instance: &Value) {
         "contract: {label}: {}\nvalue: {instance}",
         errors.join("; ")
     );
+}
+
+#[test]
+fn provider_route_requests_match_the_create_and_patch_schemas() {
+    let create = "/paths/~1api~1v1~1providers/post/requestBody/content/application~1json/schema";
+    let patch = "/paths/~1api~1v1~1x-honk~1providers~1{provider_id}/patch/requestBody/content/application~1json/schema";
+    for route in ["direct", "routing", "East exit"] {
+        check_value(
+            "create provider",
+            create,
+            &serde_json::json!({"name":"feed","kind":"subscription","url":"https://example.test/sub","route":route}),
+        );
+        check_value("patch provider", patch, &serde_json::json!({"route":route}));
+    }
+    check_value(
+        "clear provider route",
+        patch,
+        &serde_json::json!({"route":null}),
+    );
+}
+
+#[tokio::test]
+async fn preview_reports_the_terminal_code_for_each_skipped_line() {
+    let app = super::TestApp::new(|_| {}).await;
+    let cases = [
+        ("invalid", "config-parse"),
+        ("unknown://example.test", "unknown-protocol"),
+        (
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.test:443?mux=off&padding=false",
+            "invalid-config-value",
+        ),
+        (
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.test:443?vless_mode=",
+            "removed-vless-mode",
+        ),
+        (
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.test:443?packet-encoding=xudp",
+            "unsupported-vless-parameter",
+        ),
+        (
+            "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.test:443?packetEncoding=xudp&packetEncoding=xudp",
+            "duplicate-vless-parameter",
+        ),
+        (
+            "wg://example.test:443?peers=two",
+            "unsupported-wireguard-peers",
+        ),
+    ];
+    let text = cases.map(|(line, _)| line).join("\n");
+    let response = app
+        .client
+        .post(app.url("/api/v1/x-honk/nodes/preview"))
+        .bearer_auth(super::SECRET)
+        .json(&serde_json::json!({"text":text}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let value: Value = response.json().await.unwrap();
+    let expected: Vec<_> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (_, code))| serde_json::json!({"line": i + 1, "code": code}))
+        .collect();
+    assert_eq!(value["skipped"], Value::Array(expected));
+    app.shutdown().await;
+}
+
+struct ConfigDaemon {
+    daemon: tokio::process::Child,
+    dir: tempfile::TempDir,
+    original: String,
+    config: String,
+    addr: std::net::SocketAddr,
+    client: ContractClient,
+    snapshot: Value,
+}
+
+async fn config_daemon() -> ConfigDaemon {
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = port.local_addr().unwrap();
+    let main = dir.path().join("main.dae");
+    let original = format!(
+        "global {{\n data_dir: '{}'\n tproxy_port: 0\n nfqueue_enable: false\n store_subscribe: false\n tcp_check_url: 'http://127.0.0.1:9/first', 'http://127.0.0.1:9/unused'\n}}\ninclude {{ 'auth.dae' }}\nrouting {{ fallback: direct }}\n",
+        dir.path().display()
+    );
+    std::fs::write(&main, &original).unwrap();
+    std::fs::write(dir.path().join("auth.dae"), format!("experimental {{ native_api {{\n enabled: true\n listen: '{addr}'\n secret: '{}'\n config_write: true\n}} }}\n", super::SECRET)).unwrap();
+    let client = ContractClient(
+        Client::builder()
+            .no_proxy()
+            .timeout(super::IO_TIMEOUT)
+            .build()
+            .unwrap(),
+    );
+    let config = format!("http://{addr}/api/v1/config");
+    drop(port);
+    let mut daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_honk-core"))
+        .arg("--mock-ebpf")
+        .arg("--config")
+        .arg(&main)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .env("RUST_LOG", "warn")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let snapshot = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            assert!(
+                daemon.try_wait().unwrap().is_none(),
+                "mock daemon exited before serving its sources"
+            );
+            if let Ok(res) = client.get(&config).bearer_auth(super::SECRET).send().await
+                && res.status().is_success()
+            {
+                break res.json::<Value>().await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    ConfigDaemon {
+        daemon,
+        dir,
+        original,
+        config,
+        addr,
+        client,
+        snapshot,
+    }
+}
+
+#[tokio::test]
+async fn full_validate_diff_matches_the_http_contract() {
+    let ConfigDaemon {
+        mut daemon,
+        original,
+        config,
+        client,
+        snapshot,
+        dir: _dir,
+        ..
+    } = config_daemon().await;
+    let validate = |body: &Value| {
+        client
+            .post(format!("{config}/validate"))
+            .bearer_auth(super::SECRET)
+            .json(body)
+    };
+    let mut candidate = serde_json::json!({"mode":"full","sources":[{"id":snapshot["sources"][0]["id"],"content":original.replace("fallback: direct","fallback: block")}]});
+    let plain: Value = validate(&candidate)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(plain["valid"], true);
+    assert_eq!(
+        plain["x-honk"]["compatibility"],
+        snapshot["x-honk"]["compatibility"]
+    );
+    let report = &plain["x-honk"]["compatibility"];
+    assert_eq!(report["total_count"], 1);
+    assert_eq!(report["max_items"], 128);
+    assert_eq!(report["items"][0]["code"], "first-http-target");
+    assert!(!report.to_string().contains("/unused"));
+    assert!(plain.get("diff").is_none());
+    candidate["include_diff"] = true.into();
+    check_value(
+        "validate semantic diff",
+        "/components/schemas/ConfigValidationRequest",
+        &candidate,
+    );
+    let compared: Value = validate(&candidate)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(compared["diff"]["base_revision"], snapshot["revision"]);
+    assert_eq!(
+        compared["diff"]["base_generation_id"],
+        snapshot["generation_id"]
+    );
+    assert_eq!(compared["diff"]["routing"]["fallback_changed"], true);
+    candidate["mode"] = "syntax".into();
+    let rejected = validate(&candidate).send().await.unwrap();
+    assert_eq!(rejected.status(), 422);
+    assert_eq!(
+        rejected.json::<Value>().await.unwrap()["error"]["code"],
+        "unsupported_value"
+    );
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn include_in_request_and_entry_precondition_match_the_http_contract() {
+    use std::time::Duration;
+    let ConfigDaemon {
+        mut daemon,
+        dir,
+        addr,
+        config,
+        client,
+        snapshot,
+        ..
+    } = config_daemon().await;
+    let entry = &snapshot["sources"][0];
+    let body = serde_json::json!({"path":"extra.dae","content":"# extra\n","include_in":{"source_id":entry["id"]}});
+    check_value(
+        "create included source",
+        "/paths/~1api~1v1~1config~1sources/post/requestBody/content/application~1json/schema",
+        &body,
+    );
+    let create = || {
+        client
+            .post(format!("{config}/sources"))
+            .bearer_auth(super::SECRET)
+            .json(&body)
+    };
+    let missing = create().send().await.unwrap();
+    assert_eq!(missing.status(), 428);
+    let stale = create()
+        .header("if-match", "\"stale\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), 412);
+    assert!(!dir.path().join("extra.dae").exists());
+    let tag = format!("\"{}\"", entry["content_sha256"].as_str().unwrap());
+    let response = create().header("if-match", tag).send().await.unwrap();
+    assert_eq!(response.status(), 202);
+    let operation: Value = response.json().await.unwrap();
+    let href = format!("http://{addr}{}", operation["href"].as_str().unwrap());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let operation: Value = client
+                .get(&href)
+                .bearer_auth(super::SECRET)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            match operation["status"].as_str() {
+                Some("succeeded") => break,
+                Some("queued" | "running") => tokio::time::sleep(Duration::from_millis(10)).await,
+                _ => panic!("creation did not activate: {operation}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let after: Value = client
+        .get(&config)
+        .bearer_auth(super::SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let child = after["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["path"] == "extra.dae")
+        .unwrap();
+    assert_eq!(child["parent_source_id"], entry["id"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("extra.dae")).unwrap(),
+        "# extra\n"
+    );
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn exit_ip_admission_discovery_and_block_match_the_wire_contract() {
+    use serde_json::json;
+    let ConfigDaemon {
+        mut daemon,
+        addr,
+        client,
+        dir: _dir,
+        ..
+    } = config_daemon().await;
+    let base = format!("http://{addr}");
+    let path = "/api/v1/x-honk/exit-ip";
+    let request = || {
+        client
+            .post(format!("{base}{path}"))
+            .bearer_auth(super::SECRET)
+    };
+    let discovery = client
+        .get(format!("{base}/api"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(discovery.pointer("/links/x-honk/exit_ip").is_none());
+    let discovery = client
+        .get(format!("{base}/api"))
+        .bearer_auth(super::SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(discovery["links"]["x-honk"]["exit_ip"], path);
+    // Source readback is available before the daemon publishes its running phase.
+    let capabilities = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let value: Value = client
+                .get(format!("{base}/api/v1/capabilities"))
+                .bearer_auth(super::SECRET)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if value["resources"]["x-honk"]["exit_ip"]["available"] == true {
+                break value;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("mock daemon never admitted exit-IP diagnostics");
+    assert_eq!(
+        capabilities["resources"]["x-honk"]["exit_ip"]["limits"]["max_active"],
+        4
+    );
+    for resource in ["config", "config_validate"] {
+        let extension = &capabilities["resources"][resource]["x-honk"];
+        assert_eq!(extension["compatibility"], true);
+        assert_eq!(extension["max_compatibility_items"], 128);
+    }
+    let target = json!({"type":"node","node_id":honk_config::config::BLOCK_NODE_ID});
+    assert_eq!(request().body("{}").send().await.unwrap().status(), 415);
+    for input in [
+        json!({"target":target,"url":"http://invalid"}),
+        json!({"target":{"type":"node","node_id":"id","host":"invalid"}}),
+    ] {
+        assert_eq!(request().json(&input).send().await.unwrap().status(), 400);
+    }
+    assert_eq!(
+        client
+            .post(format!("{base}{path}?x=1"))
+            .bearer_auth(super::SECRET)
+            .json(&json!({"target":target}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    for unknown in [
+        json!({"type":"node","node_id":"missing"}),
+        json!({"type":"group","group_id":"missing"}),
+    ] {
+        assert_eq!(
+            request()
+                .json(&json!({"target":unknown}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+    let reply = request()
+        .json(&json!({"target":target,"ip_version":"ipv4"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    let row = reply.json::<Value>().await.unwrap();
+    assert_eq!(row["ipv4"]["error"], "target_blocked");
+    assert!(row["ipv6"].is_null());
+    daemon.kill().await.unwrap();
 }
 
 #[test]

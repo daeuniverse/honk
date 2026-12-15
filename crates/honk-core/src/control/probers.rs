@@ -311,7 +311,6 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                     return None;
                 }
                 let start = std::time::Instant::now();
-                let mut measurement = HealthMeasurement::Mixed;
                 let attempt = async {
                     let transport = runtime
                         .scope_tasks(generation.scope_dials(packet.dial_udp_transport_runtime(
@@ -321,7 +320,6 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                             connect_timeout,
                         )))
                         .await?;
-                    measurement = HealthMeasurement::DnsRoundTrip;
                     crate::dns::probe::udp_dns_probe(&*transport).await
                 };
                 let result = cancel
@@ -334,7 +332,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                     let latency = sample.map(|s| s.latency);
                     dns_observation = Some(HealthObservation::probe(
                         ProbeDomain::DnsUdp,
-                        measurement,
+                        HealthMeasurement::DnsRoundTrip,
                         target_family(*dns_target),
                         latency,
                         sample.map_or_else(std::time::SystemTime::now, |s| s.observed_at),
@@ -434,7 +432,6 @@ async fn quic_data_probe(
         return None;
     }
     let start = std::time::Instant::now();
-    let mut measurement = HealthMeasurement::Mixed;
     let attempt = async {
         let Some(transport) = cancel
             .run(tokio::time::timeout_at(
@@ -454,7 +451,6 @@ async fn quic_data_probe(
             std::io::Error::new(std::io::ErrorKind::TimedOut, "QUIC probe dial timed out")
         })??;
         let dial_elapsed = start.elapsed();
-        measurement = HealthMeasurement::QuicHandshake;
         honk_outbound::quic::quic_handshake_probe(
             transport,
             target.addr,
@@ -483,7 +479,7 @@ async fn quic_data_probe(
         *observation = Some((
             HealthObservation::probe(
                 ProbeDomain::DataUdp,
-                measurement,
+                HealthMeasurement::QuicHandshake,
                 family,
                 sample.map(|sample| sample.latency),
                 sample.map_or_else(std::time::SystemTime::now, |sample| sample.observed_at),

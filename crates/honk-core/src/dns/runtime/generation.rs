@@ -142,6 +142,31 @@ impl DnsResources {
         verification: Option<&std::sync::atomic::AtomicBool>,
         evidence: Option<&mut RouteSource>,
     ) -> Result<DnsOutcome, ExchangeError> {
+        self.resolve_with_aaaa_suppression(
+            query,
+            meta,
+            forced,
+            cache,
+            compatibility,
+            false,
+            verification,
+            evidence,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resolve_with_aaaa_suppression(
+        &self,
+        query: &crate::observe::DnsTelemetry<'_>,
+        meta: DnsRequestMeta,
+        forced: Option<&str>,
+        cache: CacheAccess,
+        compatibility: bool,
+        suppress_client_aaaa: bool,
+        verification: Option<&std::sync::atomic::AtomicBool>,
+        evidence: Option<&mut RouteSource>,
+    ) -> Result<DnsOutcome, ExchangeError> {
         let input = QueryInput {
             wire: query.wire,
             ingress: query.ingress,
@@ -150,6 +175,7 @@ impl DnsResources {
             cache,
             project: true,
             compatibility,
+            suppress_client_aaaa,
         };
         let guard = crate::observe::flows::dns::LookupGuard::start(query, meta);
         let mut counted = CountedTrace(BranchTrace::new(guard.is_some()));

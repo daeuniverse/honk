@@ -881,6 +881,7 @@ async fn probe_http_addrs(
         name,
     } = request;
     let mut saw_failure = false;
+    let mut last_failure = None;
     for &addr in addrs {
         let deadline = Deadline::now() + timeout;
         let run = async {
@@ -921,16 +922,24 @@ async fn probe_http_addrs(
             Err(Some(r)) => LocalRefusal(r).into(),
             Err(None) => return HttpProbeAttempt::Cancelled { saw_failure },
         };
-        if let Some(observation) = outcome.observation {
-            on_observation(observation);
-        }
         tracing::debug!(node = %node_id, name, %addr, result = ?outcome.result, "HTTP health probe");
         match outcome.result {
-            WarmSuccess(elapsed) => return HttpProbeAttempt::Success(elapsed),
+            WarmSuccess(elapsed) => {
+                if let Some(observation) = outcome.observation {
+                    on_observation(observation);
+                }
+                return HttpProbeAttempt::Success(elapsed);
+            }
             LocalRefusal(_) => return HttpProbeAttempt::LocalRefusal,
-            SetupFailure(_) | ExchangeFailure(_) => saw_failure = true,
+            SetupFailure(_) | ExchangeFailure(_) => {
+                saw_failure = true;
+                last_failure = outcome.observation.or(last_failure);
+            }
             Cancelled => unreachable!(),
         }
+    }
+    if let Some(observation) = last_failure.filter(|_| !cancel.is_cancelled()) {
+        on_observation(observation);
     }
     HttpProbeAttempt::Failed
 }

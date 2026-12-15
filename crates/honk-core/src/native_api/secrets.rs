@@ -5,6 +5,60 @@ use honk_config::{
     parser::{SourceSnapshot, source_edit::visit_listener_secret_values},
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
+
+/// Credential spellings that must never be copied into a display name, even from another node.
+pub(super) fn visit_node_credentials<'a>(
+    node: &'a honk_config::node::Node,
+    mut visit: impl FnMut(Cow<'a, str>),
+) {
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+    };
+    use honk_config::node::OutboundConfig;
+    let pair = match &node.outbound {
+        OutboundConfig::Shadowsocks(o) => [o.password.as_deref(), None],
+        OutboundConfig::Trojan(o) => [o.password.as_deref(), None],
+        OutboundConfig::Vmess(o) => [o.uuid.as_deref(), None],
+        OutboundConfig::Vless(o) => [o.uuid.as_deref(), o.encryption.as_deref()],
+        OutboundConfig::Socks5(o) => [o.username.as_deref(), o.password.as_deref()],
+        OutboundConfig::Hysteria2(o) => [o.auth.as_deref(), o.obfs.as_deref()],
+        OutboundConfig::Tuic(o) => [o.uuid.as_deref(), o.password.as_deref()],
+        OutboundConfig::Juicity(o) => [o.uuid.as_deref(), o.password.as_deref()],
+        OutboundConfig::AnyTls(o) => [o.password.as_deref(), None],
+        OutboundConfig::WireGuard(o) => {
+            for key in [&o.private_key, &o.public_key, &o.preshared_key]
+                .into_iter()
+                .flatten()
+            {
+                // An unpadded spelling also matches the padded form.
+                let text = STANDARD_NO_PAD.encode(key.as_bytes());
+                if text.contains(['+', '/']) {
+                    visit(Cow::Owned(URL_SAFE_NO_PAD.encode(key.as_bytes())));
+                }
+                visit(Cow::Owned(text));
+            }
+            [None, None]
+        }
+        OutboundConfig::Direct | OutboundConfig::Block | OutboundConfig::Chain(_) => [None, None],
+    };
+    for value in pair
+        .into_iter()
+        .chain(node.tls().into_iter().flat_map(|tls| {
+            [
+                tls.reality_public_key.as_deref(),
+                tls.reality_short_id.as_deref(),
+                tls.ech_config.as_deref(),
+                tls.pin_sha256.as_deref(),
+            ]
+        }))
+        .flatten()
+        .filter(|s| !s.is_empty())
+    {
+        visit(Cow::Borrowed(value));
+    }
+}
 
 /// Shorter secrets are not masked: a one-byte value would erase every
 /// occurrence of that byte from every response.

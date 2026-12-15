@@ -209,6 +209,27 @@ fn candidates_with_listener_secrets_are_not_recorded() {
 }
 
 #[test]
+fn pruning_restoration_source_keeps_the_previous_head_as_parent() {
+    let fixture = fixture();
+    let store = initialized(&fixture);
+    for _ in 1..MAX_REVISIONS {
+        store
+            .promote(write(&store, "routing { fallback: direct }"))
+            .unwrap();
+    }
+    let selected = store.load_revision(1, &mut vec![]).unwrap().unwrap();
+    let restore = store
+        .stage(&selected.sources, "control", Origin::Activate(1))
+        .unwrap();
+    let number = store.promote(restore).unwrap();
+    let (row, _) = store.revision_detail(number).unwrap().unwrap();
+    assert!(!store.revision_exists(1).unwrap());
+    assert_eq!(row.origin, "activate");
+    assert_eq!(row.parent, Some(number - 1));
+    assert_eq!(row.restored_from, None);
+}
+
+#[test]
 fn retention_keeps_fifty_revisions_and_the_active_one() {
     let fixture = fixture();
     let store = initialized(&fixture);

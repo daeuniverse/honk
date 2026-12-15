@@ -1,9 +1,14 @@
 use crate::fs_guard::{PinnedDir, PinnedDirRef};
-use nix::{errno::Errno, sys::stat::FileStat};
-use std::path::Path;
+use nix::{
+    errno::Errno,
+    fcntl::{OFlag, open, openat},
+    sys::stat::{FileStat, Mode},
+};
+use std::{fs::File, path::Path};
 
 impl PinnedDir {
-    /// Walks `path` from `/` one component at a time with `O_DIRECTORY | O_NOFOLLOW`.
+    /// Walks `path` from `/` one component at a time with `O_PATH | O_DIRECTORY | O_NOFOLLOW`
+    /// on ancestors (search-only parents such as Android `/data`) and `O_RDONLY` on the final directory.
     pub(crate) fn open_walk(path: &Path) -> nix::Result<Self> {
         use std::ffi::OsStr;
         use std::path::Component;
@@ -11,17 +16,29 @@ impl PinnedDir {
         if !path.is_absolute() {
             return Err(Errno::EINVAL);
         }
-        let mut directory = Self::open_final(Path::new("/"))?;
+        let mut names = Vec::new();
         for component in path.components() {
-            let name = match component {
+            names.push(match component {
                 Component::RootDir | Component::CurDir => continue,
                 Component::Normal(name) => name,
                 Component::ParentDir => OsStr::new(".."),
                 Component::Prefix(_) => return Err(Errno::EINVAL),
-            };
-            directory = directory.as_ref().open_dir(name)?;
+            });
         }
-        Ok(directory)
+        let read = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let search = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let Some((last, ancestors)) = names.split_last() else {
+            return open(Path::new("/"), read, Mode::empty())
+                .map(File::from)
+                .map(Self::from_file);
+        };
+        let mut directory = File::from(open(Path::new("/"), search, Mode::empty())?);
+        for name in ancestors {
+            directory = File::from(openat(&directory, *name, search, Mode::empty())?);
+        }
+        openat(&directory, *last, read, Mode::empty())
+            .map(File::from)
+            .map(Self::from_file)
     }
 }
 

@@ -1,5 +1,16 @@
 use super::*;
 
+tokio::task_local! { static AUTOMATIC: bool; }
+
+// JoinSet children do not inherit their parent's task-local admission scope.
+fn spawn_probe<F: Future<Output = ()> + Send + 'static>(
+    set: &mut tokio::task::JoinSet<()>,
+    work: F,
+) {
+    let automatic = AUTOMATIC.try_with(|value| *value).unwrap_or(false);
+    set.spawn(AUTOMATIC.scope(automatic, work));
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HealthMode {
     Running,
@@ -11,6 +22,7 @@ pub(super) enum HealthMode {
 pub(super) struct HealthControl {
     active: usize,
     loop_running: bool,
+    auto_parked: bool,
     failed: bool,
 }
 
@@ -32,6 +44,7 @@ pub enum HealthCheckError {
 pub struct ProbeCancellation {
     pub(crate) score_wave: Option<Arc<crate::group::score::wave::Wave>>,
     mode: Option<tokio::sync::watch::Sender<HealthMode>>,
+    automatic: Option<tokio::sync::watch::Sender<bool>>,
     resolver_tasks: Option<Arc<crate::runtime::TaskOwner>>,
     probe_semaphore: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -68,16 +81,21 @@ impl ProbeCancellation {
         self.mode
             .as_ref()
             .is_some_and(|mode| *mode.borrow() != HealthMode::Running)
+            || self.automatic.as_ref().is_some_and(|gate| !*gate.borrow())
     }
     pub async fn cancelled(&self) {
         let Some(sender) = self.mode.as_ref() else {
             return std::future::pending().await;
         };
         let mut mode = sender.subscribe();
-        while *mode.borrow_and_update() == HealthMode::Running {
-            if mode.changed().await.is_err() {
-                return;
+        if let Some(automatic) = &self.automatic {
+            let mut gate = automatic.subscribe();
+            tokio::select! {
+                _ = gate.wait_for(|enabled| !enabled) => {},
+                _ = mode.wait_for(|mode| *mode != HealthMode::Running) => {},
             }
+        } else {
+            let _ = mode.wait_for(|mode| *mode != HealthMode::Running).await;
         }
     }
 
@@ -156,14 +174,15 @@ impl Drop for HealthLoopGuard {
 
 impl AliveDialerSet {
     pub fn acquire_health_probe(&self) -> Result<HealthProbePermit<'_>, HealthCheckError> {
-        let cancel = self.admit_health_probe()?;
+        let automatic = AUTOMATIC.try_with(|value| *value).unwrap_or(false);
+        let cancel = self.admit_health_probe(automatic)?;
         Ok(HealthProbePermit {
             alive: self,
             cancel,
         })
     }
 
-    fn admit_health_probe(&self) -> Result<ProbeCancellation, HealthCheckError> {
+    fn admit_health_probe(&self, automatic: bool) -> Result<ProbeCancellation, HealthCheckError> {
         let mut control = self.health_control.lock();
         if control.failed {
             return Err(HealthCheckError::WorkerFailed);
@@ -173,15 +192,23 @@ impl AliveDialerSet {
             HealthMode::Stopped => return Err(HealthCheckError::Stopped),
             HealthMode::Failed => return Err(HealthCheckError::WorkerFailed),
         }
+        if automatic && !*self.auto_probe_enabled.borrow() {
+            return Err(HealthCheckError::Stopped);
+        }
         control.active += 1;
         Ok(ProbeCancellation {
             score_wave: None,
             mode: Some(self.health_mode.clone()),
+            automatic: automatic.then(|| self.auto_probe_enabled.clone()),
             probe_semaphore: Some(Arc::clone(&self.probe_semaphore)),
             resolver_tasks: self.store.health_observations.read().is_some().then(|| {
+                let slot = if automatic {
+                    &self.auto_resolver_tasks
+                } else {
+                    &self.health_resolver_tasks
+                };
                 Arc::clone(
-                    self.health_resolver_tasks
-                        .lock()
+                    slot.lock()
                         .get_or_insert_with(|| Arc::new(crate::runtime::TaskOwner::production())),
                 )
             }),
@@ -205,7 +232,7 @@ impl AliveDialerSet {
         T: Send + 'static,
         F: Future<Output = T> + Send + 'static,
     {
-        let cancel = self.admit_health_probe()?;
+        let cancel = self.admit_health_probe(false)?;
         let permit = ExternalProbePermit(Arc::clone(self));
         let (reply, receive) = tokio::sync::oneshot::channel();
         {
@@ -229,6 +256,41 @@ impl AliveDialerSet {
             });
         }
         receive.await.map_err(|_| HealthCheckError::WorkerFailed)?
+    }
+
+    /// Park autonomous work without closing explicit measurement admission.
+    pub async fn set_auto_probe_enabled(&self, enabled: bool) {
+        self.auto_probe_enabled.send_if_modified(|old| {
+            let changed = *old != enabled;
+            *old = enabled;
+            changed
+        });
+        if enabled {
+            return;
+        }
+        loop {
+            let changed = self.health_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let control = self.health_control.lock();
+                if !control.loop_running || control.auto_parked {
+                    break;
+                }
+            }
+            changed.await;
+        }
+        self.join_auto_resolvers().await;
+    }
+
+    async fn join_auto_resolvers(&self) {
+        let owner = self.auto_resolver_tasks.lock().take();
+        if let Some(owner) = owner {
+            owner.close().await;
+            if owner.has_failed() {
+                self.health_worker_failed();
+            }
+        }
     }
 
     /// Terminal stop; the caller still joins the retained health-loop handle.
@@ -268,6 +330,7 @@ impl AliveDialerSet {
                 };
                 if drained {
                     {
+                        self.join_auto_resolvers().await;
                         let owner = self.health_resolver_tasks.lock().clone();
                         if let Some(owner) = owner {
                             owner.close().await;
@@ -350,7 +413,7 @@ impl AliveDialerSet {
                         let this = Arc::clone(self);
                         let prober = Arc::clone(prober);
                         let cancel = cancel.clone();
-                        workers.spawn(async move {
+                        spawn_probe(&mut workers, async move {
                             this.probe_failed_route(prober.as_ref(), ticket, deadline, cancel)
                                 .await;
                         });
@@ -363,7 +426,7 @@ impl AliveDialerSet {
                 let Some(node) = nodes.next() else {
                     break;
                 };
-                workers.spawn(node);
+                spawn_probe(&mut workers, node);
                 prefer_route = true;
             }
             match workers.join_next().await {
@@ -609,7 +672,7 @@ impl AliveDialerSet {
                     let this = Arc::clone(self);
                     let url = url.clone();
                     let cancel = cancel.clone();
-                    join_set.spawn(async move {
+                    spawn_probe(&mut join_set, async move {
                         this.probe_url_in(
                             &member.tag,
                             member.leaf,
@@ -772,13 +835,14 @@ impl AliveDialerSet {
             .expect("health trigger receiver owned");
         control.loop_running = true;
         let mut mode = self.health_mode.subscribe();
+        let mut automatic = self.auto_probe_enabled.subscribe();
         let mut owner = HealthLoopGuard {
             alive: Arc::clone(self),
             terminal: false,
         };
         drop(control);
         let this = Arc::clone(self);
-        tokio::spawn(async move {
+        tokio::spawn(AUTOMATIC.scope(true, async move {
             let mut emergency_workers = tokio::task::JoinSet::new();
             let stagger_max = std::cmp::min(interval / 4, Duration::from_secs(5));
             let jitter = Duration::from_millis(
@@ -804,18 +868,34 @@ impl AliveDialerSet {
                     drop(owner);
                     return;
                 }
+                if !*automatic.borrow_and_update() {
+                    while let Some(result) = emergency_workers.join_next().await {
+                        if result.is_err() { this.health_worker_failed(); }
+                    }
+                    this.health_control.lock().auto_parked = true;
+                    this.health_changed.notify_waiters();
+                    tokio::select! {
+                        _ = mode.changed() => {},
+                        _ = automatic.changed() => {},
+                    }
+                    this.health_control.lock().auto_parked = false;
+                    ticker.reset_immediately();
+                    recovery_ticker.reset();
+                    continue;
+                }
                 while emergency_workers.len() < concurrency {
                     let Some(group) = this.take_pending_url_group_wake() else {
                         break;
                     };
                     let this = Arc::clone(&this);
-                    emergency_workers.spawn(async move {
+                    spawn_probe(&mut emergency_workers, async move {
                         this.probe_woken_custom_url_group(&group, timeout).await;
                     });
                 }
                 tokio::select! {
                     biased;
                     _ = mode.changed() => {}
+                    _ = automatic.changed() => {},
                     Some(result) = emergency_workers.join_next(), if !emergency_workers.is_empty() => {
                         if result.is_err() {
                             this.health_worker_failed();
@@ -836,7 +916,7 @@ impl AliveDialerSet {
                                 }
                             }
                             let this = Arc::clone(&this);
-                            emergency_workers.spawn(async move {
+                            spawn_probe(&mut emergency_workers, async move {
                                 if let Ok(permit) = this.acquire_health_probe() {
                                     let cancel = permit.cancellation();
                                     this.probe_node_in(id, timeout, &cancel).await;
@@ -855,14 +935,18 @@ impl AliveDialerSet {
                     }
                     _ = this.score_wake.notified() => { this.run_cycle(timeout, concurrency, true).await; }
                     _ = ticker.tick() => {
+                        #[cfg(test)]
+                        this.automatic_ticks.fetch_add(1, Ordering::Relaxed);
                         this.run_health_check_cycle_concurrent(timeout, concurrency).await;
                     }
                     _ = recovery_ticker.tick() => {
+                        #[cfg(test)]
+                        this.automatic_ticks.fetch_add(1, Ordering::Relaxed);
                         this.run_recovery_check_cycle_concurrent(timeout, concurrency).await;
                     }
                 }
             }
-        })
+        }))
     }
 }
 

@@ -351,6 +351,62 @@ fn test_parse_subscription_skips_proxy_plugins() {
 }
 
 #[tokio::test]
+async fn redirect_policy_checks_each_scheme_but_keeps_the_initial_private_scope() {
+    const PLAIN: &str = "http://source.invalid/sub";
+    const SECURE: &str = "https://source.invalid/sub";
+    const PRIVATE: &str = "http://127.0.0.1/private";
+    const OTHER: &str = "ftp://source.invalid/sub";
+    for (urls, count, stage) in [
+        (&[PLAIN][..], 1, None),
+        (&[PLAIN, PLAIN][..], 2, None),
+        (&[PLAIN, SECURE][..], 2, None),
+        (&[SECURE, PLAIN][..], 1, Some(Some("redirect_downgrade"))),
+        (
+            &[PLAIN, SECURE, PLAIN][..],
+            2,
+            Some(Some("redirect_downgrade")),
+        ),
+        (&[PRIVATE, PLAIN, PRIVATE][..], 3, None),
+        (&[PLAIN, PRIVATE][..], 1, Some(None)),
+        (&[SECURE, OTHER][..], 1, Some(None)),
+    ] {
+        let sub = Subscription {
+            url: urls[0].into(),
+            ..Default::default()
+        };
+        let mut requests = Vec::new();
+        let mut get = |url: &reqwest::Url| {
+            requests.push(url.to_string());
+            let location = urls
+                .get(requests.len())
+                .map(|next| http::HeaderValue::from_static(next));
+            crate::marked_http::Reply {
+                status: if location.is_some() {
+                    http::StatusCode::FOUND
+                } else {
+                    http::StatusCode::OK
+                },
+                location,
+                subscription_userinfo: None,
+                body: b"body".as_slice().into(),
+            }
+        };
+        let result = fetch_following(&sub, route::Hop::Scripted(&mut get)).await;
+        assert_eq!(requests, urls[..count]);
+        match stage {
+            None => assert_eq!(result.unwrap().0, b"body"),
+            Some(expected) => {
+                let error = result.unwrap_err();
+                assert_eq!(failure_code(&error), "fetch_failed");
+                let failure = failure_stage(&error);
+                assert_eq!(failure.as_ref().map(|f| f.stage), expected);
+                assert!(failure.is_none_or(|f| f.via.is_none() && f.socket_error.is_none()));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn subscription_redirects_retain_same_origin_auth_and_strip_it_permanently() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 

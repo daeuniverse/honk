@@ -234,6 +234,10 @@ pub struct AliveDialerSet {
     trigger_pending: Mutex<HashMap<Uuid, bool>>,
     health_control: Mutex<runner::HealthControl>,
     health_mode: tokio::sync::watch::Sender<runner::HealthMode>,
+    auto_probe_enabled: tokio::sync::watch::Sender<bool>,
+    #[cfg(test)]
+    automatic_ticks: std::sync::atomic::AtomicUsize,
+    auto_resolver_tasks: Mutex<Option<Arc<crate::runtime::TaskOwner>>>,
     health_changed: tokio::sync::Notify,
     external_probes: Mutex<tokio::task::JoinSet<()>>,
     health_resolver_tasks: Mutex<Option<Arc<crate::runtime::TaskOwner>>>,
@@ -308,6 +312,10 @@ impl AliveDialerSet {
             trigger_pending: Mutex::new(HashMap::new()),
             health_control: Mutex::new(runner::HealthControl::default()),
             health_mode,
+            auto_probe_enabled: tokio::sync::watch::channel(true).0,
+            #[cfg(test)]
+            automatic_ticks: Default::default(),
+            auto_resolver_tasks: Mutex::default(),
             health_changed: tokio::sync::Notify::new(),
             external_probes: Mutex::new(tokio::task::JoinSet::new()),
             health_resolver_tasks: Mutex::new(None),
@@ -363,6 +371,9 @@ impl AliveDialerSet {
         );
     }
 
+    /// Configure HTTP-based health checks from config (Go: TcpCheckOption).
+    ///
+    /// A parked sweep keeps only literal fallback IPs until its first refresh.
     pub async fn set_http_probe(
         &self,
         prober: HttpProberRef,
@@ -384,8 +395,13 @@ impl AliveDialerSet {
         // Resolve the check URL hostname once at startup; dae-format literal
         // fallback IPs (comma-separated) are merged in so probes still have
         // targets even when DNS resolution fails.
-        let addrs = self.resolve_host(hostname, port).await.unwrap_or_default();
-        if addrs.is_empty() {
+        let enabled = *self.auto_probe_enabled.borrow();
+        let addrs = if enabled {
+            self.resolve_host(hostname, port).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if enabled && addrs.is_empty() {
             tracing::warn!("Failed to resolve health check URL '{}'", hostname);
         }
         let ips = Self::merge_check_addrs(addrs, &check_url, port);

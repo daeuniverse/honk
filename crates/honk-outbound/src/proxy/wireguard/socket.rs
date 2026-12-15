@@ -168,7 +168,13 @@ impl OuterUdp {
 
     /// Sends back-to-back ciphertexts (`lens` are their sizes), grouping runs of equal size into
     /// GSO sends. Failures drop only the run they hit.
-    pub(super) async fn send_all(&self, dst: SocketAddr, buf: &[u8], lens: &[u32]) {
+    pub(super) async fn send_all(
+        &self,
+        dst: SocketAddr,
+        buf: &[u8],
+        lens: &[u32],
+        observe: impl Fn(crate::socket_error::PhysicalSocketError),
+    ) {
         // A dual-stack socket addresses IPv4 peers by their mapped address.
         let dst = match dst {
             SocketAddr::V4(v4) if self.v6 => {
@@ -190,7 +196,13 @@ impl OuterUdp {
                     if enabled && !gso {
                         self.gso.store(false, Ordering::Relaxed);
                     }
-                    sent
+                    sent.inspect_err(|e| {
+                        if let Some(fact) =
+                            crate::socket_error::PhysicalSocketError::from_syscall(dst.ip(), e)
+                        {
+                            observe(fact);
+                        }
+                    })
                 })
             },
             || self.socket.writable(),
@@ -252,6 +264,33 @@ impl OuterUdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn denied_outer_run_reports_only_to_the_observer_and_later_runs_still_send() {
+        let target = SocketAddr::from(([255; 4], 1900));
+        let outer = OuterUdp::bind(&[target], 0).await.unwrap();
+        let fact = std::cell::Cell::new(None);
+        outer
+            .send_all(target, b"abc", &[3], |f| fact.set(Some(f)))
+            .await;
+        assert_eq!(
+            fact.get(),
+            Some(crate::socket_error::PhysicalSocketError {
+                dialed_ip: target.ip(),
+                os_error: crate::socket_error::SocketOsError::PermissionDenied
+            })
+        );
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        outer
+            .send_all(receiver.local_addr().unwrap(), b"next", &[4], |_| {
+                panic!("successful run reported a failure")
+            })
+            .await;
+        let mut received = [0; 4];
+        assert_eq!(receiver.recv(&mut received).await.unwrap(), 4);
+        assert_eq!(&received, b"next");
+    }
 
     #[test]
     fn a_persistent_send_error_logs_once_per_interval_with_the_hidden_count() {
@@ -337,7 +376,7 @@ mod tests {
         assert!(outer.is_v6());
         assert!(!socket2::SockRef::from(&outer.socket).only_v6().unwrap());
         let source = SocketAddr::from(([127, 0, 0, 1], outer.socket.local_addr().unwrap().port()));
-        outer.send_all(dest, b"abcdef!", &[3, 3, 1]).await;
+        outer.send_all(dest, b"abcdef!", &[3, 3, 1], |_| {}).await;
         let mut buf = [0; 8];
         for expected in [&b"abc"[..], b"def", b"!"] {
             let (n, from) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut buf))

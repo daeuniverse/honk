@@ -1186,6 +1186,7 @@ impl UdpEndpointPool {
         let key = *vacant.key();
         vacant.insert(EndpointEntry::Initializing(Arc::clone(&initializer)));
         drop(epoch_gate);
+        self.foreign_replies.janitor_work.notify_one();
         #[cfg(test)]
         self.pause_after_reservation_publication();
         EndpointReservation::Initializing(UdpInitLease {
@@ -1754,7 +1755,11 @@ impl UdpEndpointPool {
         if tasks.closed {
             return false;
         }
-        tasks.spawn(future, 0).is_ok()
+        let admitted = tasks.spawn(future, 0).is_ok();
+        if admitted {
+            self.foreign_replies.janitor_work.notify_one();
+        }
+        admitted
     }
 
     pub(in crate::control) async fn cancel_initializers_and_wait(&self) -> bool {

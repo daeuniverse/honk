@@ -625,6 +625,9 @@ impl UdpEndpointPool {
             ),
         };
         drop(drivers);
+        if task.is_some() {
+            self.foreign_replies.janitor_work.notify_one();
+        }
         #[cfg(not(test))]
         drop(task);
         UdpDriverHandle {
@@ -1039,6 +1042,10 @@ pub(super) fn settle_send(
             Ok(())
         }
         Err(failure) => {
+            #[cfg(feature = "native-api")]
+            if let PacketSendFailure::Transport(error) = &failure {
+                stats.report_socket_error(error);
+            }
             endpoint.native.dropped(
                 if first {
                     "first_send_failed"

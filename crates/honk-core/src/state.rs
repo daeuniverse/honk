@@ -27,7 +27,7 @@ use crate::fs_guard::{LockedDir, PinnedDir, PinnedDirRef};
 pub(crate) const STATE_DIR: &str = "state";
 pub(crate) const DB_FILE: &str = "honk.db";
 pub(crate) const APPLICATION_ID: i64 = 0x686f_6e6b;
-pub(crate) const SCHEMA_VERSION: i64 = 4;
+pub(crate) const SCHEMA_VERSION: i64 = 5;
 const PAGE_SIZE: i64 = 4096;
 /// 112 MiB of 4 KiB pages.
 const MAX_PAGE_COUNT: i64 = 28672;
@@ -48,7 +48,8 @@ CREATE TABLE revision (
   origin TEXT NOT NULL CHECK (origin IN ('import','write','activate')),
   root TEXT NOT NULL,
   sources TEXT NOT NULL,
-  content_sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT);
+  content_sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, name TEXT,
+  restored_from INTEGER REFERENCES revision(number) ON DELETE SET NULL);
 CREATE TABLE head (id INTEGER PRIMARY KEY CHECK (id=1), active INTEGER NOT NULL REFERENCES revision(number));
 CREATE TABLE listener_secret (api TEXT PRIMARY KEY CHECK (api IN ('native_api','clash_api')), value TEXT NOT NULL);
 CREATE TABLE admin (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record) <= 4096));
@@ -67,19 +68,22 @@ CREATE INDEX dns_answer_expiry ON dns_answer(expire_at);
 CREATE TABLE clash_state (key TEXT PRIMARY KEY CHECK (key IN ('mode','global')), value TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE geodata_settings (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record) <= 65536));
 CREATE TABLE geodata_status (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record) <= 4096));
-CREATE TABLE traffic_usage_hourly (bucket_start INTEGER PRIMARY KEY, upload_bytes INTEGER NOT NULL, download_bytes INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE traffic_usage_hourly (bucket_start INTEGER PRIMARY KEY, upload_bytes INTEGER NOT NULL, download_bytes INTEGER NOT NULL,
+  connection_count INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 CREATE TABLE subscription_settings (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record) <= 4096));
 ";
 
 /// Upgrades from older versions, in order: entry `n` takes version `n + 1` to
 /// `n + 2`. Version 1 files exist both with and without `geodata_settings`,
 /// so its upgrade only creates the table when it is missing.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     "CREATE TABLE IF NOT EXISTS geodata_settings (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record) <= 65536));",
     "CREATE TABLE geodata_status (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record) <= 4096));",
     "ALTER TABLE revision ADD COLUMN name TEXT;
      CREATE TABLE traffic_usage_hourly (bucket_start INTEGER PRIMARY KEY, upload_bytes INTEGER NOT NULL, download_bytes INTEGER NOT NULL) WITHOUT ROWID;
      CREATE TABLE subscription_settings (id INTEGER PRIMARY KEY CHECK (id=1), record TEXT NOT NULL CHECK (length(record) <= 4096));",
+    "ALTER TABLE traffic_usage_hourly ADD COLUMN connection_count INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE revision ADD COLUMN restored_from INTEGER REFERENCES revision(number) ON DELETE SET NULL;",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

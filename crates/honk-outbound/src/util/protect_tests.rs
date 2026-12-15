@@ -33,6 +33,10 @@ async fn mark_none_refuses_before_connect() {
         .expect_err("unmarked non-loopback peer must be refused");
     assert!(socket_protection_refused(&error));
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        crate::socket_error::PhysicalSocketError::extract(&error),
+        None
+    );
     assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert!(
         tokio::time::timeout(Duration::from_millis(20), listener.accept())
