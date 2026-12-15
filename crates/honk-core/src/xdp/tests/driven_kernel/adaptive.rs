@@ -124,6 +124,16 @@ impl Retired {
     }
 }
 
+/// `high` follows rx dwell alone; tx is published only after the echo path runs, so the
+/// whole qualification is waited for rather than sampled at `high`.
+fn directionally_qualified(state: &State) -> bool {
+    state.polling.high
+        && state.polling.probe_rounds > 0
+        && (state.polling.rx_high_windows >= 2 || state.polling.tx_high_windows >= 2)
+        && state.polling.qualified_rx > 0
+        && state.polling.published_tx > 0
+}
+
 /// Exact owned device identity by retained ifindex: current name and administrative UP.
 async fn owned_link(
     namespace: &OwnedNamespace,
@@ -1777,28 +1787,10 @@ async fn actual_owner_fixture(xsk_mode: XskMode) -> anyhow::Result<()> {
         rig.a_mut().calibrate(&artifacts, "a-start").await?;
         rig.b_mut().calibrate(&artifacts, "b-start").await?;
         rig.pump.set("a", true).await?;
-        let a = rig
-            .a()
-            .wait_for(|state| state.polling.high && state.polling.probe_rounds > 0)
-            .await?;
-        ensure!(
-            (a.polling.rx_high_windows >= 2 || a.polling.tx_high_windows >= 2)
-                && a.polling.qualified_rx > 0
-                && a.polling.published_tx > 0,
-            "actual directional dwell/counting did not qualify A: {a:?}"
-        );
+        rig.a().wait_for(directionally_qualified).await?;
         rig.pump.set("a", false).await?;
         rig.pump.set("b", true).await?;
-        let b = rig
-            .b()
-            .wait_for(|state| state.polling.high && state.polling.probe_rounds > 0)
-            .await?;
-        ensure!(
-            (b.polling.rx_high_windows >= 2 || b.polling.tx_high_windows >= 2)
-                && b.polling.qualified_rx > 0
-                && b.polling.published_tx > 0,
-            "actual directional dwell/counting did not qualify B: {b:?}"
-        );
+        rig.b().wait_for(directionally_qualified).await?;
         rig.pump.set("a", true).await?;
         clocks::run(&mut rig).await?;
         shared::run(&mut rig).await?;
