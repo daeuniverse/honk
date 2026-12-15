@@ -306,9 +306,8 @@ pub(super) fn apply_tls(
         if let Some(value) = verification {
             tls.skip_cert_verify = value;
         }
-        tls.pin_sha256 = if protocol == NodeProtocol::Hysteria2 && !tls.skip_cert_verify {
-            // Some Hysteria2 exporters emit an empty pin placeholder even
-            // when normal certificate verification is enabled.
+        tls.pin_sha256 = if protocol == NodeProtocol::Hysteria2 {
+            // Some Hysteria2 exporters emit an empty pin placeholder; it carries no pin.
             ["pinSHA256", "pin_sha256"].into_iter().find_map(|key| {
                 query
                     .values(key)
