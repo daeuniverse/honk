@@ -46,5 +46,6 @@ printf 'TUN smoke artifacts: %s (copied to %s)\n' "$work" "$dest"
 status=0
 timeout --signal=TERM --kill-after=20s 900s \
     python3 "$script_dir/tun-endpoint-peer.py" gate "$2" "$work" "${@:3}" || status=$?
-cp -R --preserve=mode,timestamps "$work" "$dest/" || status=1
+cp -R --preserve=mode,timestamps "$work" "$dest/" ||
+    printf 'WARNING: TUN smoke artifacts not copied: %s\n' "$work" >&2
 exit "$status"

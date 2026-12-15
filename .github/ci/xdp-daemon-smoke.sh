@@ -67,12 +67,22 @@ mount -t cgroup2 cgroup2 /run/honk-cgroup
 # appended (ENODATA). The tree is copied to the destination when the gate ends.
 dest=${HONK_XDP_ARTIFACT_ROOT:-/tmp}
 mkdir -m 700 /run/honk-xdp-artifacts
-work=$(mktemp -d /run/honk-xdp-artifacts/honk-xdp-daemon.XXXXXX)
-printf 'XDP smoke artifacts: %s (copied to %s)\n' "$work" "$dest"
+# Copies the artifacts out; a failed copy warns and never changes the exit status.
 copy_out() {
-    cp -Rx --preserve=mode,timestamps "$work" "$dest/" ||
-        printf 'WARNING: XDP smoke artifacts not copied: %s\n' "$work" >&2
+    if cp -Rx --preserve=mode,timestamps "$work" "$dest/"; then
+        printf 'Artifacts retained: %s (exit %s)\n' "$dest/${work##*/}" "${1:-0}" || true
+    else
+        printf 'WARNING: XDP smoke artifacts not copied: %s\n' "$work" >&2 || true
+    fi
 }
+export_on_exit() {
+    local status=$?
+    copy_out "$status"
+    exit "$status"
+}
+work=$(mktemp -d /run/honk-xdp-artifacts/honk-xdp-daemon.XXXXXX)
+trap export_on_exit EXIT
+printf 'XDP smoke artifacts: %s (copied to %s)\n' "$work" "$dest"
 printf 'monotonic_seconds\tprofile\tphase\n%s\tsetup\tbegin\n' "$smoke_started" >"$work/phases.tsv"
 mark_phase() {
     local uptime idle
@@ -176,7 +186,10 @@ PY
 cleanup() {
     status=$?
     trap - EXIT
-    mark_phase cleanup "begin-status-$status"
+    # A failing step must not skip the export: record it and carry on.
+    set +e
+    cleanup_failed=false
+    mark_phase cleanup "begin-status-$status" || cleanup_failed=true
     stop_sources
     if [[ $adaptive_active == true && ! -f $work/adaptive-runtime.joined ]]; then
         # Unresolved ownership cannot authorize namespace/pin teardown. This
@@ -188,7 +201,7 @@ cleanup() {
         [[ $status != 0 ]] || status=1
         cp -R --preserve=mode,timestamps /run/honk-xdp-state "$work/state" 2>/dev/null || true
         cp -R --preserve=mode,timestamps /run/honk-tc-state "$work/tc-state" 2>/dev/null || true
-        copy_out
+        copy_out "$status"
         exit "$status"
     fi
     if [[ -e /run/netns/dut ]]; then
@@ -201,15 +214,15 @@ cleanup() {
         wait "$daemon_pid" 2>/dev/null || true
     fi
     # Remove only this smoke's private pins, after ingress is down.
-    find "$work/bpf" -type f -delete
+    find "$work/bpf" -type f -delete || cleanup_failed=true
     for ns in "${namespaces[@]}"; do ip netns del "$ns" 2>/dev/null || true; done
     umount "$work/bpf" || true
-    cp -R --preserve=mode,timestamps /run/honk-xdp-state "$work/state" || status=1
-    cp -R --preserve=mode,timestamps /run/honk-tc-state "$work/tc-state" || status=1
+    cp -R --preserve=mode,timestamps /run/honk-xdp-state "$work/state" || printf 'WARNING: XDP state not copied: %s\n' /run/honk-xdp-state >&2
+    cp -R --preserve=mode,timestamps /run/honk-tc-state "$work/tc-state" || printf 'WARNING: TC state not copied: %s\n' /run/honk-tc-state >&2
     umount /run/honk-cgroup || true
-    mark_phase cleanup "complete-status-$status"
-    copy_out
-    printf 'Artifacts retained: %s (exit %s)\n' "$dest/${work##*/}" "$status"
+    [[ $status != 0 || $cleanup_failed == false ]] || status=1
+    mark_phase cleanup "complete-status-$status" || status=1
+    copy_out "$status"
     exit "$status"
 }
 trap cleanup EXIT
@@ -708,7 +721,7 @@ if [[ -n ${HONK_XDP_XSK_TEST_BIN:-} ]]; then
         bpf::ct::tests::guest_tcp_state_layout_matches_both_gateway_hooks \
         port::tests::tx_metadata::kernel_veth_copy_tx_metadata_wire; do
         [[ $(ip netns exec dut "$HONK_XDP_XSK_TEST_BIN" "$test" --exact --ignored --list --format terse) == "$test: test" ]] || fail "missing ignored XSK regression: $test"
-        ip netns exec dut "$HONK_XDP_XSK_TEST_BIN" "$test" --exact --ignored --test-threads=1 --nocapture | tee "$work/xsk-${test##*::}.log"
+        timeout -k 5 60 ip netns exec dut "$HONK_XDP_XSK_TEST_BIN" "$test" --exact --ignored --test-threads=1 --nocapture 2>&1 | tee "$work/xsk-${test##*::}.log"
     done
     vlan_test=device::features::kernel_vlan_tests::kernel_vlan_no_upper_normal_failure_and_sigkill_boundaries
     [[ $(ip netns exec dut "$HONK_XDP_XSK_TEST_BIN" "$vlan_test" --exact --ignored --list --format terse) == "$vlan_test: test" ]] || fail "missing ignored XSK regression: $vlan_test"
@@ -766,7 +779,7 @@ if [[ -n ${HONK_XDP_CORE_TEST_BIN:-} ]]; then
         xdp::tests::retention::gateway_g17_real_queued_exported_and_simulated_completion \
         xdp::tests::retention::gateway_g17_real_scope_and_udp_pool_owners; do
         [[ $(ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --list --format terse) == "$test: test" ]] || fail "missing ignored Core regression: $test"
-        ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --test-threads=1 --nocapture | tee "$work/${test##*::}.log"
+        timeout -k 5 90 ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --test-threads=1 --nocapture | tee "$work/${test##*::}.log"
     done
     name=gateway_g08_real_publication_observes_packet_and_generation_windows
     test="xdp::tests::driven_kernel::gateway::$name"
