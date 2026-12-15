@@ -63,8 +63,16 @@ mkdir -m 700 /run/honk-xdp-state /run/honk-tc-state /run/honk-cgroup
 # ip netns exec remounts sysfs; keep the VM cgroup hierarchy outside that subtree.
 mount -t cgroup2 cgroup2 /run/honk-cgroup
 [[ $(stat -f -c %T /run/honk-cgroup) == cgroup2fs ]] || fail 'requires guest cgroup2'
-work=$(mktemp -d "${HONK_XDP_ARTIFACT_ROOT:-/tmp}/honk-xdp-daemon.XXXXXX")
-printf 'XDP smoke artifacts: %s\n' "$work"
+# Written on guest tmpfs: the shared workspace refuses reads of a file that is still being
+# appended (ENODATA). The tree is copied to the destination when the gate ends.
+dest=${HONK_XDP_ARTIFACT_ROOT:-/tmp}
+mkdir -m 700 /run/honk-xdp-artifacts
+work=$(mktemp -d /run/honk-xdp-artifacts/honk-xdp-daemon.XXXXXX)
+printf 'XDP smoke artifacts: %s (copied to %s)\n' "$work" "$dest"
+copy_out() {
+    cp -Rx --preserve=mode,timestamps "$work" "$dest/" ||
+        printf 'WARNING: XDP smoke artifacts not copied: %s\n' "$work" >&2
+}
 printf 'monotonic_seconds\tprofile\tphase\n%s\tsetup\tbegin\n' "$smoke_started" >"$work/phases.tsv"
 mark_phase() {
     local uptime idle
@@ -178,8 +186,9 @@ cleanup() {
         printf '%s\n' "$!" >"$work/$custody-custodian.pid"
         printf 'Retaining unresolved %s ownership: %s (exit %s)\n' "$custody" "$work" "$status" >&2
         [[ $status != 0 ]] || status=1
-        cp -a /run/honk-xdp-state "$work/state" 2>/dev/null || true
-        cp -a /run/honk-tc-state "$work/tc-state" 2>/dev/null || true
+        cp -R --preserve=mode,timestamps /run/honk-xdp-state "$work/state" 2>/dev/null || true
+        cp -R --preserve=mode,timestamps /run/honk-tc-state "$work/tc-state" 2>/dev/null || true
+        copy_out
         exit "$status"
     fi
     if [[ -e /run/netns/dut ]]; then
@@ -195,11 +204,12 @@ cleanup() {
     find "$work/bpf" -type f -delete
     for ns in "${namespaces[@]}"; do ip netns del "$ns" 2>/dev/null || true; done
     umount "$work/bpf" || true
-    cp -a /run/honk-xdp-state "$work/state" || status=1
-    cp -a /run/honk-tc-state "$work/tc-state" || status=1
+    cp -R --preserve=mode,timestamps /run/honk-xdp-state "$work/state" || status=1
+    cp -R --preserve=mode,timestamps /run/honk-tc-state "$work/tc-state" || status=1
     umount /run/honk-cgroup || true
     mark_phase cleanup "complete-status-$status"
-    printf 'Artifacts retained: %s (exit %s)\n' "$work" "$status"
+    copy_out
+    printf 'Artifacts retained: %s (exit %s)\n' "$dest/${work##*/}" "$status"
     exit "$status"
 }
 trap cleanup EXIT

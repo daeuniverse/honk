@@ -35,9 +35,16 @@ mount -t cgroup2 cgroup2 /run/honk-tun-cgroup
 mount -t bpf bpf /run/honk-tun-bpf
 export HONK_TUN_BPF_PIN_ROOT=/run/honk-tun-bpf
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-work=$(mktemp -d "${HONK_TUN_ARTIFACT_ROOT:-/tmp}/honk-tun-daemon.XXXXXX")
-printf 'TUN smoke artifacts: %s\n' "$work"
+# Written on guest tmpfs: the shared workspace refuses reads of a file that is still being
+# appended (ENODATA) and refuses chown. The tree is copied there when the gate ends.
+dest=${HONK_TUN_ARTIFACT_ROOT:-/tmp}
+mkdir -m 700 /run/honk-tun-artifacts
+work=$(mktemp -d /run/honk-tun-artifacts/honk-tun-daemon.XXXXXX)
+printf 'TUN smoke artifacts: %s (copied to %s)\n' "$work" "$dest"
 # The fixture owns operator forwarding/firewall/main-route prerequisites. The
 # daemon must create its own TUN, addresses, table, five rules and crash guards.
-exec timeout --signal=TERM --kill-after=20s 900s \
-    python3 "$script_dir/tun-endpoint-peer.py" gate "$2" "$work" "${@:3}"
+status=0
+timeout --signal=TERM --kill-after=20s 900s \
+    python3 "$script_dir/tun-endpoint-peer.py" gate "$2" "$work" "${@:3}" || status=$?
+cp -R --preserve=mode,timestamps "$work" "$dest/" || status=1
+exit "$status"
