@@ -1056,7 +1056,10 @@ experimental {{
         link = json_ip(dut, '-d', 'link', 'show', 'dev', 'honk0')[0]
         info = []
         for path in Path(f'/proc/{self.daemon.pid}/fdinfo').iterdir():
-            text = path.read_text()
+            try:
+                text = path.read_text()
+            except FileNotFoundError:
+                continue  # the fd closed between the listing and the read
             if re.search(r'^iff:\s+honk0$', text, re.M):
                 flags = int(re.search(r'^flags:\s+(\d+)', text, re.M)[1], 8)
                 required = os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC
