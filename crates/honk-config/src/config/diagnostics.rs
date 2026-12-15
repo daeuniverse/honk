@@ -5,6 +5,14 @@ impl Config {
     /// Append typed-field warnings for a loaded or constructed configuration.
     /// Repeated collection within one source table does not duplicate warnings.
     pub fn append_diagnostics(&self, source: SourceRef, diagnostics: &mut Vec<DetailedDiagnostic>) {
+        // A fresh embedded import checks both the original and the stripped tree.
+        // The packet default belongs to the whole attempt, not either source table.
+        if self.experimental.nfqueue_input.bare_tun
+            && let Some(notice) = self.packet_nfqueue_notice(&source)
+            && !diagnostics.iter().any(|d| d.code == notice.code)
+        {
+            diagnostics.push(notice);
+        }
         let mut emit = |diagnostic: DetailedDiagnostic| {
             if !diagnostics.iter().any(|d| {
                 d.code == diagnostic.code

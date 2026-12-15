@@ -217,7 +217,7 @@ sniff-only facts。
 每次插入指令前檢查 1,000,000 條指令預算，耗盡時立即傳回錯誤，不再繼續展開指令或
 fixup。
 
-事實位按每個 generation 分配資源：目的 IP、來源 IP、MAC 各有 256 個 ID，按不同的列表計數，不按規則數量計數。引用同一個 IP 列表的規則共享 ID，列表按 interned matcher 身份識別；引用同一個 MAC 列表的規則也共享 ID，列表按值識別，順序敏感。取反仍保留在規則條件上。網域謂詞另有 256 個 ID，規範化 matcher key 相等時就共享。分支距離必須能用一個有符號 16 位指令偏移表示，否則以 `routing jump out of range` 錯誤拒絕發布。
+事實位按每個 generation 分配資源：目的 IP、來源 IP、MAC 各有 256 個 ID，按不同的列表計數，不按規則數量計數。引用同一個 IP 列表的規則共享 ID，列表按 interned matcher 身份識別；引用同一個 MAC 列表的規則也共享 ID，列表按值識別，順序敏感。取反仍保留在規則條件上。網域謂詞依正規化後的 matcher key 去重。常駐程式（含 TC、XDP）的上限為 256 個；嵌入式裸 TUN 的上限為 4096 個，使用者態 DNS 投影也支援此上限。核心點陣圖仍為 256 位元。分支距離必須能用一個有符號 16 位指令偏移表示，否則以 `routing jump out of range` 錯誤拒絕發布。
 
 容量和 verifier 限制都是明確的錯誤，不能截斷規則鏈，也不能把缺失的 outbound 預設
 成 direct。生成源對映記錄 RuleId 和規範化規則描述。raw loader 重用現有的

@@ -450,10 +450,8 @@ impl RoutingPushPlan {
         let mut dest_fact = FactAllocator::default();
         let mut source_fact = FactAllocator::default();
         let domain_predicate_count = router.domain_predicate_count();
-        anyhow::ensure!(
-            domain_predicate_count <= ROUTING_FACT_CAPACITY,
-            "domain predicate capacity exceeded ({domain_predicate_count} > {ROUTING_FACT_CAPACITY})"
-        );
+        // Router admission enforces the execution profile's domain limit in source
+        // order. Only kernel codegen needs to fit these IDs in a DomainRouting row.
         let mut mac_fact = FactAllocator::default();
         let mut rules = Vec::with_capacity(router.compiled_routes().len());
         let mut has_process = false;

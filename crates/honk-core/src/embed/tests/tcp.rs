@@ -499,6 +499,132 @@ mod app {
     }
 
     #[tokio::test]
+    async fn bare_wide_rules_survive_save_and_match_tls_and_projected_udp() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_EMBED_CHILD",
+            "embed::tests::tcp::app::bare_wide_rules_survive_save_and_match_tls_and_projected_udp",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        let ip = physical_ip();
+        std::fs::write(
+            dir.path().join("hosts.rules"),
+            format!("full:predicate300.test {ip}\n"),
+        )
+        .unwrap();
+        let document = |count| {
+            format!(
+                "global {{\n data_dir: '{}'\n dial_mode: 'domain++'\n}}\ndns {{ use_host: 'hosts.rules'\n routing {{ request {{ fallback: reject }} }} }}\n{}",
+                dir.path().display(),
+                crate::routing::tests::domain_rules(count)
+            )
+        };
+        let text = document(300);
+        std::fs::write(&opts.initial_config, &text).unwrap();
+        let engine = EmbeddedEngine::open(opts).await.unwrap();
+        let _tracking = engine.enable_connection_tracking();
+        let router = engine.api_router();
+        let check_info = |body: &Value| {
+            let items = body["diagnostics"].as_array().unwrap();
+            assert_eq!(
+                items
+                    .iter()
+                    .filter(
+                        |d| d["code"] == "datapath-nfqueue-auto-disabled" && d["level"] == "info"
+                    )
+                    .count(),
+                1,
+                "{items:?}"
+            );
+        };
+        let initial = ok(&router, Method::GET, "/api/v1/config", None).await;
+        check_info(&initial);
+        let validate = async |content: &str| {
+            ok(
+                &router,
+                Method::POST,
+                "/api/v1/config/validate",
+                Some(json!({"mode":"full","sources":[{"id":"main","content":content}]})),
+            )
+            .await
+        };
+        let valid = validate(&text).await;
+        assert_eq!(valid["valid"], true, "{valid}");
+        check_info(&valid);
+        let mut tun = Device::start(&engine).await;
+        let epoch = engine.subscribe_tunnel_state().borrow().clone();
+        let listener = TcpListener::bind((ip, 0)).await.unwrap();
+        let name = "predicate300.test";
+        let hello = crate::control::quic::test_utils::build_client_hello(Some(name));
+        let record = [
+            &[0x16, 3, 1][..],
+            &(hello.len() as u16).to_be_bytes(),
+            &hello,
+        ]
+        .concat();
+        tun.connect(43100, listener.local_addr().unwrap(), &record)
+            .await;
+        tun.purpose(RuleDirect).await;
+        let (mut stream, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        let mut received = vec![0; record.len()];
+        timeout(WAIT, stream.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, record);
+        let matched = |network: &str| {
+            engine
+                .inner
+                .tracker
+                .snapshot()
+                .iter()
+                .any(|r| r.network == network && r.rule_payload == name)
+        };
+        assert!(
+            matched("tcp"),
+            "TLS SNI must select predicate 300 before DNS"
+        );
+        tun.send(
+            43101,
+            "198.51.100.53:53".parse().unwrap(),
+            &honk_dns::wire::build_dns_query(name, 1),
+        )
+        .await;
+        assert!(tun.recv(17, 43101).await.ends_with(&ip.octets()));
+        // Move the learned name to another word; the new generation must rematch
+        // stored DNS owners rather than reading stale bits from the previous router.
+        let replacement = document(350)
+            .replace("predicate300.test", "temporary.test")
+            .replace("predicate350.test", name)
+            .replace("temporary.test", "predicate350.test");
+        let source = &initial["sources"][0];
+        let (status, op) = send(
+            &router,
+            Method::PUT,
+            &format!("/api/v1/config/sources/{}", source["id"].as_str().unwrap()),
+            Some(json!({"content":replacement})),
+            source["content_sha256"].as_str(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{op}");
+        terminal(&router, op).await;
+        let after = ok(&router, Method::GET, "/api/v1/config", None).await;
+        assert_ne!(after["generation_id"], initial["generation_id"]);
+        check_info(&after);
+        assert_eq!(*engine.subscribe_tunnel_state().borrow(), epoch);
+        let echo = UdpSocket::bind((ip, 0)).await.unwrap();
+        tun.echo(43102, &echo).await;
+        assert!(
+            matched("udp"),
+            "projected IP must select predicate 350 without SNI"
+        );
+        engine.stop_tunnel().await.unwrap();
+        engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn hot_switch_drains_only_changed_owners_without_reopening_tun() {
         if crate::test_support::run_exact_in_child(
             "HONK_EMBED_CHILD",

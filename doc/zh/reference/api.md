@@ -1509,11 +1509,11 @@ DELETE 请求体必须为空。重复 `Idempotency-Key` 仍检查当前连接状
 | 422 `unsupported_value` | 模式或目标无效，或 Global 没有可用目标。 |
 | 503 `temporarily_unavailable` | 命令通道已满或关闭、flags 未初始化、数据面不健康，或后端写入失败。 |
 
-启用原生 API 时，模式和类型化目标由同一内存控制器维护，单独编入 `native-api` 即可使用。编入 Clash 时两种 API 共用该状态。启动和已接受的显式配置激活（含 no-op）会恢复 `mode: "rule"`、`source: "config"` 与 `target: null`。provider 刷新和网络刷新保留模式。
+启用原生 API 时，模式和类型化目标由同一内存控制器维护，单独编入 `native-api` 即可使用。编入 Clash 时两种 API 共用该状态。启动时使用 `mode: "rule"`、`source: "config"` 与 `target: null`。显式配置激活（含 no-op）保留当前模式，按 ID 重新绑定 Global 目标。如果目标 ID 已不存在，则清除目标、回退至 Rule、递增版本并发送 `runtime.updated`。
 
-Global 绑定的是稳定身份：目标消失后，新流量按 fail-closed 处理，也就是拒绝转发，不会退回普通路由，也不会改投同名的替代者。原生 API 未启用时，保留原来的 Clash 缓存行为。
+provider 或网络刷新保留当前模式。如果刷新后 Global 目标消失，新流量按 fail-closed 处理，也就是拒绝转发，不会退回普通路由，也不会改投同名的替代者。原生 API 未启用时，保留原来的 Clash 缓存行为。
 
-显式配置激活时，配置提交和模式重置是两个独立的结果。路由和配置已经提交、但后端写入模式失败时，记录器设置已经恢复成配置值，模式及其来源还保留着之前的值。控制面关闭 admission，报告 `committed-degraded`，操作失败。
+显式配置激活时，配置提交和模式发布是两个独立的结果。路由和配置已经提交、但后端写入模式失败时，记录器设置已经恢复成配置值，模式及其来源还保留着之前的值。控制面关闭 admission，报告 `committed-degraded`，操作失败。
 
 可通过 `GET /api/v1/x-honk/runtime/mode` 和配置操作结果核对实际状态。`must` 和 `block` 始终为终局。
 
@@ -1744,7 +1744,7 @@ Clash 将 Score 显示为自动的 `type: "url_test"`。`all` 仅列直接成员
 
 模式更新走 `DatapathFlagsHandle`。它是 shared mode 和 `DATAPATH_FLAGS_MAP` 唯一的串行化 writer，所以模式修改会和 reload 的 NFQUEUE fence、reopen、disable 操作原子地组合，不会重新发布过期的就绪状态 bit。
 
-由规则派生的 feature bit 属于不可变的路由 policy descriptor。原生 API 未启用时，启用缓存数据库会保存规范化的模式。原生 API 启用后，两种 API 共用一种临时模式：不恢复，不持久化，并在显式配置激活之后重置成 Rule。
+由规则派生的 feature bit 属于不可变的路由 policy descriptor。原生 API 未启用时，启用缓存数据库会保存规范化的模式。原生 API 启用后，两种 API 共用一种临时模式：不恢复，不持久化，显式配置激活时仅在 Global 目标 ID 消失后回退至 Rule。
 
 `PUT /proxies/{name}` 不要求特定的 `Content-Type`。对已配置的 Selector，目标必须是直接成员的标签；只能通过嵌套组到达的叶节点不是直接成员。
 

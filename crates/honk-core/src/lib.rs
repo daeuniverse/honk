@@ -877,7 +877,12 @@ async fn build_policy_plane(
     let dns_geo = routing::GeoRequirements::for_dns(&config.dns);
     let geo_sources = routing::GeoSourceSet::load(&traffic_geo.union(&dns_geo));
     let mut shared = routing::SharedMatchers::default();
-    let router = routing::Router::from_config_sharing(&config.routing, &geo_sources, &mut shared)?;
+    let router = routing::Router::from_config_sharing(
+        &config.routing,
+        &geo_sources,
+        &mut shared,
+        DatapathProfile::for_capture(host.embedded()),
+    )?;
     info!("Router ready with {} compiled routes", router.route_count());
     if report_pname {
         ebpf::record_pname_routing(&router, ebpf_backend.as_ref(), &degradations);

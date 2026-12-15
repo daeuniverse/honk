@@ -540,9 +540,8 @@ impl<'a> Candidate<'a> {
             warn!("reload rejected: datapath backend and device setup require restart");
             return Err(EarlyExit::Rejected);
         }
-        if let Err(cause) = crate::DatapathProfile::for_capture(plane.reversible_capture())
-            .validate(&config, || DiagnosticSources::new(None).root())
-        {
+        let profile = crate::DatapathProfile::for_capture(plane.reversible_capture());
+        if let Err(cause) = profile.validate(&config, || DiagnosticSources::new(None).root()) {
             use crate::DatapathProfileError::*;
             match cause {
                 #[cfg(target_os = "linux")]
@@ -643,36 +642,10 @@ impl<'a> Candidate<'a> {
                     return Err(EarlyExit::Rejected);
                 }
                 let generation = current.generation;
-                let reset = plane.datapath_flags.get().filter(|_| replaces_sources);
-                if reset.is_some() || gateway.auxiliary {
-                    let mut mode = match reset {
-                        Some(flags) => Some(flags.publication().await),
-                        None => None,
-                    };
-                    let mut backend = plane.ebpf.write().await;
-                    let mut datapath = DatapathReloadTx {
-                        backend: backend.as_mut(),
-                    };
-                    let verified = datapath.verify_unchanged(
-                        gateway.auxiliary.then(|| {
-                            (
-                                plane.active_routing_plan.read().plan.fingerprint,
-                                generation,
-                            )
-                        }),
-                        mode.as_mut(),
-                    );
-                    if let Err(error) = verified {
-                        warn!(%error, "unchanged reload failed gateway verification or mode reset");
-                        #[cfg(target_os = "linux")]
-                        if gateway.auxiliary {
-                            datapath.degrade_gateway_dns();
-                            plane.datapath_healthy.store(false, Release);
-                            plane.stop_reload_rejection_if_healthy(drain);
-                        }
-                        return Err(EarlyExit::Rejected);
-                    }
-                }
+                let mut mode = match plane.datapath_flags.get().filter(|_| replaces_sources) {
+                    Some(flags) => Some(flags.publication().await),
+                    None => None,
+                };
                 let sources_replaced = declaring_sources_replaced(active.as_ref(), &config);
                 let diagnostics = current.updated_diagnostics(diagnostics);
                 let catalog_changed = prepared_catalog.as_ref().is_some_and(|new| {
@@ -684,11 +657,43 @@ impl<'a> Candidate<'a> {
                 let changes = sources_replaced
                     || catalog_changed
                     || !Arc::ptr_eq(&diagnostics, &current.diagnostics);
-                let _backend = if changes || replaces_sources {
+                let mut backend = if changes || replaces_sources || gateway.auxiliary {
                     Some(plane.ebpf.write().await)
                 } else {
                     None
                 };
+                // Verify before changing flags, then publish without a cancellation
+                // window between the mode write and the accepted source snapshot.
+                let mut mode_changed = false;
+                if let Some(backend) = backend.as_mut() {
+                    let mut datapath = DatapathReloadTx {
+                        backend: backend.as_mut(),
+                    };
+                    let verified = datapath.verify_unchanged(
+                        gateway.auxiliary.then(|| {
+                            (
+                                plane.active_routing_plan.read().plan.fingerprint,
+                                generation,
+                            )
+                        }),
+                        mode.as_mut(),
+                        &config,
+                        prepared_catalog.as_deref(),
+                    );
+                    match verified {
+                        Ok(changed) => mode_changed = changed,
+                        Err(error) => {
+                            warn!(%error,"unchanged reload failed gateway verification or mode publication");
+                            #[cfg(target_os = "linux")]
+                            if gateway.auxiliary {
+                                datapath.degrade_gateway_dns();
+                                plane.datapath_healthy.store(false, Release);
+                                plane.stop_reload_rejection_if_healthy(drain);
+                            }
+                            return Err(EarlyExit::Rejected);
+                        }
+                    }
+                }
                 if catalog_changed
                     && let (Some(native), Some(catalog)) = (&plane.native, &prepared_catalog)
                 {
@@ -714,7 +719,11 @@ impl<'a> Candidate<'a> {
                         ..(*current).clone()
                     });
                 }
-                drop(_backend);
+                if mode_changed && let Some(native) = &plane.native {
+                    native.events.runtime_updated();
+                }
+                drop(backend);
+                drop(mode);
                 let group_manager = &current.group_manager;
                 let cleared: Vec<_> = active
                     .groups
@@ -777,12 +786,11 @@ impl<'a> Candidate<'a> {
             router.clone()
         } else {
             Arc::new(
-                Router::from_config_sharing(&config.routing, geo_sources, &mut shared).map_err(
-                    |error| {
+                Router::from_config_sharing(&config.routing, geo_sources, &mut shared, profile)
+                    .map_err(|error| {
                         warn!(%error, "Failed to build new router");
                         reject_build()
-                    },
-                )?,
+                    })?,
             )
         };
 
@@ -998,9 +1006,10 @@ impl<'a> Fenced<'a> {
         let Fenced { admission, work: p } = self;
         let generation = next.generation;
         let verdict = if p.replaces_sources
-            && let Err(error) = mode.reset_for_activation(datapath.backend)
+            && let Err(error) =
+                mode.rebind_for_activation(datapath.backend, &next.config, next.catalog.as_deref())
         {
-            error!(%error, "configuration committed but runtime mode reset failed");
+            error!(%error, "configuration committed but runtime mode publication failed");
             CommittedDatapath::Degrade
         } else {
             CommittedDatapath::Activate {
@@ -1368,12 +1377,18 @@ impl DatapathReloadTx<'_> {
                 return Err(Vec::new());
             }
         };
-        let projections = self.backend.projects_tc_domain_map().then(|| {
-            (
-                projection.project(old_snapshot),
-                projection.project(new_snapshot),
-            )
-        });
+        let projections = if self.backend.projects_tc_domain_map() {
+            let Some(pair) = projection
+                .project_kernel(old_snapshot)
+                .zip(projection.project_kernel(new_snapshot))
+            else {
+                error!("domain projection exceeds TC bitmap width");
+                return Err(Vec::new());
+            };
+            Some(pair)
+        } else {
+            None
+        };
         let routing_publication_needed =
             requires_new_routing() || projections.as_ref().is_some_and(|(old, new)| old != new);
         #[cfg(target_os = "linux")]
@@ -1451,16 +1466,17 @@ impl DatapathReloadTx<'_> {
         &mut self,
         _auxiliary: Option<([u8; 32], u64)>,
         mode: Option<&mut DatapathFlagsPublication<'_>>,
-    ) -> anyhow::Result<()> {
+        config: &Config,
+        catalog: Option<&crate::observe::catalog::CatalogIdentity>,
+    ) -> anyhow::Result<bool> {
         #[cfg(target_os = "linux")]
         if let Some((fingerprint, generation)) = _auxiliary {
             self.require_gateway_auxiliary()?
                 .verify_gateway_auxiliary(fingerprint, generation)?;
         }
-        if let Some(mode) = mode {
-            mode.reset_for_activation(self.backend)?;
-        }
-        Ok(())
+        mode.map_or(Ok(false), |mode| {
+            mode.rebind_for_activation(self.backend, config, catalog)
+        })
     }
 }
 

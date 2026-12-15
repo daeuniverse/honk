@@ -699,19 +699,40 @@ impl Config {
             .legacy_udp_nfqueue
             .take()
             .map(|l| l.enabled);
-        if !matches!(
+        self.experimental.nfqueue_input = crate::experimental::NfqueueInput {
+            omitted: !present,
+            legacy_enabled: legacy == Some(true),
+            bare_tun: false,
+        };
+        if matches!(
             self.datapath,
             Some(DatapathConfig::Xdp(_) | DatapathConfig::Tun(_))
         ) {
-            if !present && let Some(enabled) = legacy {
-                self.global.nfqueue_enable = enabled;
+            self.apply_packet_nfqueue();
+            if let Some(notice) = self.packet_nfqueue_notice(source) {
+                diagnostics.push(notice);
             }
-            return;
+        } else if !present && let Some(enabled) = legacy {
+            self.global.nfqueue_enable = enabled;
         }
+    }
+
+    /// Apply packet defaults when the caller supplies a bare TUN instead of a device section.
+    pub fn apply_embedded_tun_defaults(&mut self) {
+        self.experimental.nfqueue_input.bare_tun = true;
+        self.apply_packet_nfqueue();
+    }
+
+    fn apply_packet_nfqueue(&mut self) {
+        let input = self.experimental.nfqueue_input;
         // An explicit request from either spelling must reach admission, even if the other is false.
         self.global.nfqueue_enable =
-            (present && self.global.nfqueue_enable) || legacy == Some(true);
-        if !present && legacy != Some(true) {
+            (!input.omitted && self.global.nfqueue_enable) || input.legacy_enabled;
+    }
+
+    fn packet_nfqueue_notice(&self, source: &SourceRef) -> Option<DetailedDiagnostic> {
+        let input = self.experimental.nfqueue_input;
+        (input.omitted && !input.legacy_enabled).then(|| {
             let mut reason = DetailedDiagnostic::warning(
                 "datapath-nfqueue-auto-disabled",
                 source.clone(),
@@ -720,11 +741,19 @@ impl Config {
                 "NFQUEUE is disabled for this packet backend",
             );
             reason.severity = crate::diagnostic::Severity::Info;
-            diagnostics.push(reason);
-        }
+            reason
+        })
     }
 
     fn validate_packet_nfqueue(&self, source: &SourceRef) -> Result<(), DetailedConfigError> {
+        if self.experimental.nfqueue_input.bare_tun && self.global.nfqueue_enable {
+            return Err(config_validation_error(
+                source,
+                SettingPath::new("global").field("nfqueue_enable"),
+                "unsupported-embedded-tun-setting",
+                "bare TUN cannot own an NFQUEUE",
+            ));
+        }
         if self.global.nfqueue_enable
             && matches!(
                 self.datapath,

@@ -1617,9 +1617,9 @@ Those owners stay closed. Repeating an optional `Idempotency-Key` re-evaluates c
 | 422 `unsupported_value` | The mode or target is unsupported, or Global has no usable target. |
 | 503 `temporarily_unavailable` | The command channel is full or closed, flags are uninitialized, the datapath is unhealthy, or the backend write failed. |
 
-With native enabled, a single in-memory owner holds the mode and typed target, including in builds without `clash-api`. When present, Clash reads and writes the same state. Startup and accepted explicit activation (including a no-op) reset the mode to `rule`, the source to `config` and the target to null. Provider or network refresh preserves the mode.
+With native enabled, a single in-memory owner holds the mode and typed target, including in builds without `clash-api`. When present, Clash reads and writes the same state. Startup uses `mode: "rule"`, `source: "config"` and `target: null`. An explicit activation, including a no-op, preserves the mode and rebinds a Global target by ID. If that ID no longer exists, the engine clears the target, returns to Rule, increments the revision and emits `runtime.updated`.
 
-If the backend rejects the reset before commit, activation is rejected. After routing commit, it reports committed-degraded, retains the previous mode and source, and fences admission rather than claiming a reset. Global mode retains stable target identity: if refresh removes it, new traffic fails closed rather than selecting a same-named replacement.
+A failed mode publication before commit rejects activation. After routing commit it reports committed-degraded, retains the previous mode and source, and fences admission. Provider or network refresh preserves the mode; a missing Global target then fails closed rather than selecting a same-named replacement.
 
 `must` and `block` remain final. With native disabled, the existing Clash default and cached mode behavior is unchanged.
 

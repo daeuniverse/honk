@@ -309,7 +309,7 @@ pub(crate) enum PlaneHost {
 }
 
 impl PlaneHost {
-    fn embedded(&self) -> bool {
+    pub(crate) fn embedded(&self) -> bool {
         !matches!(self, Self::Daemon)
     }
     fn tracker(self) -> Arc<ConnectionTracker> {

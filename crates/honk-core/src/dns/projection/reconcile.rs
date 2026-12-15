@@ -28,7 +28,11 @@ impl DesiredState {
             .take(MAX_BATCH_ENTRIES)
             .collect::<Vec<_>>();
         for ip in candidates {
-            match self.desired.get(&ip) {
+            match self
+                .desired
+                .get(&ip)
+                .and_then(crate::routing::DomainFacts::kernel)
+            {
                 Some(desired)
                     if self
                         .applied
@@ -43,7 +47,7 @@ impl DesiredState {
                     }
                     sets.push(PendingSet {
                         ip,
-                        bitmap: *desired,
+                        bitmap: desired,
                     });
                 }
                 None if self.applied.contains_key(&ip) => {
@@ -70,7 +74,7 @@ impl DesiredState {
             if self
                 .desired
                 .get(&set.ip)
-                .is_some_and(|desired| desired.bitmap == set.bitmap.bitmap)
+                .is_some_and(|desired| desired.kernel() == Some(set.bitmap))
             {
                 self.dirty_ips.remove(&set.ip);
             } else {

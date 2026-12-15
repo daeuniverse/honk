@@ -238,7 +238,7 @@ impl DnsController {
     pub(crate) fn project_routes(
         &self,
         snapshot: &crate::dns::projection::RoutingProjectionSnapshot,
-    ) -> Vec<(std::net::IpAddr, honk_ebpf_common::DomainRouting)> {
+    ) -> Vec<(std::net::IpAddr, crate::routing::DomainFacts)> {
         self.routing_projection.project(snapshot)
     }
 

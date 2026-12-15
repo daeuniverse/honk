@@ -122,7 +122,7 @@ impl RoutingDecision {
     pub(in crate::control) fn from_router(
         router: &crate::routing::Router,
         input: &ConnectionInfo,
-        domain_bitmap: Option<&honk_ebpf_common::DomainRouting>,
+        domain_bitmap: Option<&[u32]>,
         native: Option<(&crate::observe::Observation, u64)>,
     ) -> Self {
         let (matched, native_route) = if let Some((native, generation)) = native {
@@ -149,7 +149,11 @@ impl RoutingDecision {
             (observed.matched, route)
         } else {
             (
-                router.route_full_with_domain_bitmap(input, domain_bitmap),
+                router.route_with_sink(
+                    input,
+                    domain_bitmap,
+                    &mut honk_matcher::eval::NoopTraceSink,
+                ),
                 RouteTraceSlot::default(),
             )
         };
@@ -445,7 +449,10 @@ impl ControlPlaneHandle {
             let decision = RoutingDecision::from_router(
                 router,
                 &input,
-                facts.bitmap.as_ref(),
+                facts
+                    .bitmap
+                    .as_ref()
+                    .map(crate::routing::DomainFacts::words),
                 self.native
                     .as_deref()
                     .filter(|_| record_route)

@@ -1503,11 +1503,11 @@ DELETE 請求內容必須為空。重複 `Idempotency-Key` 仍檢查目前連線
 | 422 `unsupported_value` | 模式或目標無效，或 Global 沒有可用目標。 |
 | 503 `temporarily_unavailable` | 命令通道已滿或關閉、flags 尚未初始化、資料面不健康，或後端寫入失敗。 |
 
-啟用原生 API 時，模式與具型別的目標由同一個記憶體控制器管理，單獨編入 `native-api` 即可使用。編入 Clash 時兩種 API 共用此狀態。啟動與已接受的明確設定啟用（含 no-op）會還原 `mode: "rule"`、`source: "config"` 與 `target: null`。provider 重新整理與網路重新整理會保留模式。
+啟用原生 API 時，模式與具型別的目標由同一個記憶體控制器管理，單獨編入 `native-api` 即可使用。編入 Clash 時兩種 API 共用此狀態。啟動時使用 `mode: "rule"`、`source: "config"` 與 `target: null`。明確啟用設定（含 no-op）會保留目前模式，依 ID 重新繫結 Global 目標。若目標 ID 已不存在，則清除目標、回復至 Rule、遞增版本並傳送 `runtime.updated`。
 
-Global 繫結的是穩定身分：目標消失後，新流量依 fail-closed 處理，也就是拒絕轉發，不會退回一般路由，也不會改投同名的替代者。原生 API 未啟用時，保留原來的 Clash 快取行為。
+重新整理 provider 或網路時會保留目前模式。如果重新整理後 Global 目標消失，新流量依 fail-closed 處理，也就是拒絕轉發，不會退回一般路由，也不會改投同名的替代者。原生 API 未啟用時，保留原來的 Clash 快取行為。
 
-明確的設定啟用時，設定提交與模式重設是兩個獨立的結果。路由與設定已經提交、但後端寫入模式失敗時，記錄器設定已經恢復成設定值，模式及其來源還保留著之前的值。控制面關閉 admission，回報 `committed-degraded`，操作失敗。
+明確的設定啟用時，設定提交與模式發布是兩個獨立的結果。路由與設定已經提交、但後端寫入模式失敗時，記錄器設定已經恢復成設定值，模式及其來源還保留著之前的值。控制面關閉 admission，回報 `committed-degraded`，操作失敗。
 
 可透過 `GET /api/v1/x-honk/runtime/mode` 與設定操作結果核對實際狀態。`must` 與 `block` 一律為最終決策。
 
@@ -1723,7 +1723,7 @@ Clash 將 Score 顯示為自動的 `type: "url_test"`。`all` 僅列直接成員
 
 模式更新走 `DatapathFlagsHandle`。它是 shared mode 與 `DATAPATH_FLAGS_MAP` 唯一的序列化 writer，因此模式修改會和 reload 的 NFQUEUE fence、reopen、disable 操作原子地組合，不會重新發布過期的就緒狀態 bit。
 
-由規則派生的 feature bit 屬於不可變的路由 policy descriptor。原生 API 未啟用時，啟用快取資料庫會儲存正規化的模式。原生 API 啟用後，兩種 API 共用一種臨時模式：不恢復，不持久化，並在明確的設定啟用之後重設成 Rule。
+由規則派生的 feature bit 屬於不可變的路由 policy descriptor。原生 API 未啟用時，啟用快取資料庫會儲存正規化的模式。原生 API 啟用後，兩種 API 共用一種臨時模式：不恢復，不持久化，明確啟用設定時僅在 Global 目標 ID 消失後回復至 Rule。
 
 `PUT /proxies/{name}` 不要求特定的 `Content-Type`。對已設定的 Selector，目標必須是直接成員的標籤；只能透過巢狀群組到達的葉節點不是直接成員。
 

@@ -295,7 +295,7 @@ experimental {
 
 原生 API 没启用时，`default_mode` 接受 `Rule`、`Global` 和 `Direct`，不区分大小写。`cache_file.enabled: true` 且缓存里有有效的 Clash 模式时，以缓存为准；缓存值或配置值无效时回退到 `Rule`。
 
-启用原生 API 后，两个 API 共用同一个临时模式 owner，既不恢复也不持久化模式，启动时用 `Rule`。已接受的显式激活（哪怕只是 no-op）都会在后端重置成功后恢复 `Rule`；provider 刷新或网络刷新则保留当前模式。如果提交后重置失败，honk 保留原模式、关闭 admission，并返回 `CommittedDegraded`。`Global` 模式绑定稳定的节点或组身份；刷新把目标移除后，honk 会拒绝新的流量。见[运行时模式](./api.md#连接关闭模式与数据面生命周期)。
+启用原生 API 后，两个 API 共用同一个临时模式，启动时使用 `Rule`。显式配置激活保留模式，只有当所选 `Global` 目标 ID 不再存在时才回退至 `Rule`。provider 或网络刷新保留模式，目标消失时拒绝新流量。见[运行时模式](./api.md#连接关闭模式与数据面生命周期)。
 
 ## `cache_file`
 

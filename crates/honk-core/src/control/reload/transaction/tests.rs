@@ -578,3 +578,132 @@ fn dns_geo_requirements_include_node_responses_and_branch_accept() {
     }
     assert_eq!(needed, want);
 }
+
+#[tokio::test]
+async fn native_activation_preserves_mode_and_rebinds_only_the_selected_identity() {
+    use crate::control::client::NativeModeTarget;
+    use crate::mode::{ModeState, ModeTarget, Selection};
+    use honk_ebpf_common::{
+        DATAPATH_FLAG_OFFLOAD_ALL as ALL, DATAPATH_FLAG_OFFLOAD_RULE_DIRECT as RULE, OutboundIndex,
+    };
+    let mut cp = crate::control::reload_tests::test_cp().await;
+    let native = crate::observe::test_support::attach(&mut cp).await;
+    let flags = cp.datapath_flags.get().unwrap();
+    *cp.mode_state.as_ref().unwrap().write() = ModeState::native();
+    let drain = DrainTracker::new();
+    let mut config = (*cp.published.load().config).clone();
+    let reload = async |config: Config| {
+        cp.apply_runtime_config(config, Default::default(), &drain)
+            .await
+    };
+    let bits = async || {
+        cp.ebpf
+            .read()
+            .await
+            .datapath_flags_write_log()
+            .last()
+            .copied()
+            .unwrap()
+            & (ALL | RULE)
+    };
+    config.ensure_builtin_nodes();
+    let node = crate::control::tests::support::canonical_socks5("edge", "127.0.0.1", 19876, None);
+    config.nodes.push(node.clone());
+    for name in ["first", "second"] {
+        config.groups.push(honk_config::group::Group {
+            name: name.into(),
+            nodes: vec![node.id],
+            ..Default::default()
+        });
+    }
+    let direct = flags
+        .set_native_mode("direct", None, &config, &Default::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        reload(config.clone()).await,
+        ReloadOutcome::Committed { .. }
+    ));
+    assert_eq!(flags.snapshot(), direct, "changed activation lost Direct");
+    assert_eq!(bits().await, ALL);
+    assert!(matches!(
+        reload(config.clone()).await,
+        ReloadOutcome::Noop { .. }
+    ));
+    assert_eq!(flags.snapshot(), direct, "no-op activation lost Direct");
+    assert_eq!(bits().await, ALL);
+    let groups = native.catalog.snapshot();
+    let id = groups.groups["second"].clone();
+    let pinned = flags
+        .set_native_mode(
+            "global",
+            Some(&NativeModeTarget::Group { id: id.clone() }),
+            &config,
+            &groups.groups,
+        )
+        .await
+        .unwrap();
+    config.groups.swap(0, 1);
+    cp.ebpf
+        .write()
+        .await
+        .inject_routing_fault(crate::ebpf::RoutingPushPhase::Root, 1)
+        .unwrap();
+    assert_eq!(reload(config.clone()).await, ReloadOutcome::Rejected);
+    assert_eq!(flags.snapshot(), pinned);
+    assert_eq!(bits().await, 0);
+    assert!(reload(config.clone()).await.accepted());
+    assert_eq!(flags.snapshot(), pinned);
+    assert_eq!(native.catalog.snapshot().groups["second"], id);
+    assert_eq!(
+        cp.active_routing_plan
+            .read()
+            .plan
+            .group_name(OutboundIndex::UserBase as u8),
+        Some("second")
+    );
+    assert_eq!(bits().await, 0);
+    flags
+        .set_native_mode(
+            "global",
+            Some(&NativeModeTarget::Node {
+                id: node.id.to_string(),
+            }),
+            &config,
+            &native.catalog.snapshot().groups,
+        )
+        .await
+        .unwrap();
+    config
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == node.id)
+        .unwrap()
+        .name = "renamed".into();
+    assert!(reload(config.clone()).await.accepted());
+    let renamed = flags.snapshot();
+    assert!(renamed.is_global());
+    assert!(
+        matches!(&renamed.selection,Selection::Target(Some(ModeTarget::Node{id,name})) if *id==node.id && name=="renamed")
+    );
+    assert!(matches!(
+        reload(config.clone()).await,
+        ReloadOutcome::Noop { .. }
+    ));
+    assert_eq!(flags.snapshot(), renamed);
+    config.groups.clear();
+    config.nodes.retain(|n| n.id != node.id);
+    config
+        .nodes
+        .push(crate::control::tests::support::canonical_socks5(
+            "renamed",
+            "127.0.0.1",
+            19877,
+            None,
+        ));
+    assert!(reload(config).await.accepted());
+    let fallback = flags.snapshot();
+    assert!(fallback.is_rule() && fallback.revision() > renamed.revision());
+    assert_eq!(fallback.selection, Selection::Target(None));
+    assert_eq!(bits().await, RULE);
+}

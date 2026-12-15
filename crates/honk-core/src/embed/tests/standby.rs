@@ -96,6 +96,34 @@ async fn explicit_management(router: &Router, node: &TcpListener, feed: &TcpList
 }
 
 #[tokio::test]
+async fn bare_startup_identifies_the_excess_domain_rule() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::standby::bare_startup_identifies_the_excess_domain_rule",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options(dir.path());
+    let text = format!(
+        "global {{ data_dir: '{}' }}\n{}",
+        dir.path().display(),
+        crate::routing::tests::domain_rules(4097)
+    );
+    std::fs::write(&opts.initial_config, text).unwrap();
+    let Err(EmbedStartError::ConfigInvalid { diagnostics, .. }) = EmbeddedEngine::open(opts).await
+    else {
+        panic!("4097 domain predicates must fail at startup")
+    };
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.message.contains("4096") && d.line == Some(4099)),
+        "{diagnostics:?}"
+    );
+}
+
+#[tokio::test]
 async fn illegal_tun_setting_is_rejected_before_standby_publication() {
     if crate::test_support::run_exact_in_child(
         "HONK_EMBED_CHILD",

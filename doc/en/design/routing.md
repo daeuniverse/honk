@@ -274,7 +274,7 @@ one GeoIP predicate can contain hundreds of thousands of prefixes. The emitter
 checks its 1,000,000-instruction budget before each instruction insertion and stops
 immediately on exhaustion, before further instruction or fixup expansion.
 
-Fact bits are a per-generation resource: 256 IDs per category (destination IP, source IP, MAC), counted per distinct list rather than per rule. Rules that name the same IP list, identified by its interned matcher, share one ID, and so do rules that name the same MAC list by value and order. Negation stays on the rule condition. Domain predicates have a separate 256-ID limit and share IDs for equal normalized matcher keys. Branch distances must fit signed 16-bit instruction offsets; otherwise publication fails with `routing jump out of range`.
+Fact bits are a per-generation resource: 256 IDs per category (destination IP, source IP, MAC), counted per distinct list rather than per rule. Rules that name the same IP list, identified by its interned matcher, share one ID, and so do rules that name the same MAC list by value and order. Negation stays on the rule condition. Equal normalized domain predicates share an ID. The limit is 256 distinct predicates for daemon policies, including TC and XDP, and 4096 for an embedded bare TUN. The latter also uses wider DNS facts in userspace; the kernel bitmap stays 256 bits. Branch distances must fit signed 16-bit instruction offsets; otherwise publication fails with `routing jump out of range`.
 
 Capacity and verifier limits are explicit errors. No rule chain is truncated and
 no missing outbound silently becomes direct. Generated source attribution records

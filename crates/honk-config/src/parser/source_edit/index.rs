@@ -243,7 +243,7 @@ impl SourceIndex {
                 RuleSourceLocation {
                     location: locate(statement.span),
                     byte_span: statement.span.start..statement.span.end,
-                    segments: vec![statement.span.start..statement.span.end],
+                    segments: std::iter::once(statement.span.start..statement.span.end).collect(),
                     expression: expression.display(),
                 },
             );
