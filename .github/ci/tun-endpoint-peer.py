@@ -1045,10 +1045,14 @@ experimental {{
                              routes=json_ip(dut, option, 'route', 'show', 'table', 'all'))
                 for option in ('-4', '-6')}
 
-    def counters(self):
+    def counter_snapshot(self):
         link = json_ip(self.names['dut'], '-s', 'link', 'show', 'dev', 'honk0')[0]
         stats = link.get('stats64', link.get('stats'))
         assert stats is not None, 'missing real TUN interface counters'
+        return stats
+
+    def counters(self):
+        stats = self.counter_snapshot()
         return {direction: stats[direction]['packets'] for direction in ('tx', 'rx')}
 
     def device_identity(self):
@@ -1224,7 +1228,7 @@ experimental {{
         return result, matches
 
     def api(self, path='/configs', method='GET', body=None, prove_marks=False):
-        before = self.counters()
+        before = self.counter_snapshot()
         process = child(self, self.names['source'], 'api', self.number, self.source, self.api_address,
                         method, path, json.dumps(body) if body is not None else '', stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE, stderr=self.open('api.stderr'))
@@ -1263,7 +1267,13 @@ experimental {{
             result = line(process)
             process.wait(timeout=10)
             assert process.returncode == 0 and 200 <= result['status'] < 300, result
-            assert self.counters() == before, ('remote API handshake/reply entered TUN', before, self.counters())
+            after = self.counter_snapshot()
+            # Bytes are diagnostic only: packet sizes identify kernel-originated frames (a 76-byte frame is one MLDv2 report).
+            packets = lambda stats: {direction: stats[direction]['packets'] for direction in ('tx', 'rx')}
+            sizes = lambda stats: {direction: stats[direction]['bytes'] for direction in ('tx', 'rx')}
+            assert packets(after) == packets(before), ('remote API handshake/reply entered TUN',
+                                                       packets(before), packets(after),
+                                                       'bytes', sizes(before), sizes(after))
             return json.loads(result['body']) if result['body'] else None
         finally:
             stop(process)
@@ -1303,17 +1313,20 @@ experimental {{
 
     def __exit__(self, _kind, body_error, _traceback):
         errors = ['unconfirmed child before teardown'] if isinstance(body_error, CleanupIncomplete) else []
-        if self.names['source'] in self.created:
-            try:
-                ip(self.names['source'], 'link', 'set', 'src0', 'down')
-            except Exception as error:
-                errors.append(f'quiesce: {error!r}')
         can_remove = not errors
         for process in reversed(self.children):
             try:
                 stop(process)
             except Exception as error:
                 errors.append(f'join: {error!r}')
+                can_remove = False
+        # Quiesce the source only after the daemon is gone: a downed src0 turns the main
+        # route linkdown, and a running daemon fails closed on it during teardown.
+        if self.names['source'] in self.created:
+            try:
+                ip(self.names['source'], 'link', 'set', 'src0', 'down')
+            except Exception as error:
+                errors.append(f'quiesce: {error!r}')
                 can_remove = False
         if self.names['dut'] in self.created:
             try:
@@ -1580,7 +1593,9 @@ def dns_extensions(fixture):
         fixture.exchange('before-' + name, target=target, port=18083)
         before = fixture.counters()
         fixture.probe('dns', number, fixture.source, fixture.bind_address, 1053, transport, name)
-        assert fixture.counters() == before, 'marked standalone DNS response entered TUN'
+        after = fixture.counters()
+        assert after == before, ('marked standalone DNS response entered TUN', 'before', before, 'after', after,
+                                 'difference', {key: after[key] - before[key] for key in after})
         fixture.exchange('blocked-' + name, target=target, port=18083, blocked=True)
     for origin in ('H', 'T'):
         for transport, name in (('udp', 'transparent-udp.test'), ('tcp', 'transparent-tcp.test')):
