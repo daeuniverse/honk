@@ -82,6 +82,20 @@ def eventually(predicate, description, seconds=10):
         time.sleep(0.02)
 
 
+def wait_quiet(read_tx, quiet_seconds, limit_seconds, description):
+    """Return once read_tx() has stayed unchanged for quiet_seconds; fail after limit_seconds."""
+    deadline = time.monotonic() + limit_seconds
+    last = read_tx()
+    since = time.monotonic()
+    while time.monotonic() - since <= quiet_seconds:
+        time.sleep(0.02)
+        current = read_tx()
+        now = time.monotonic()
+        if current != last:
+            last, since = current, now
+        assert now < deadline, (description, 'TUN TX counter did not go quiet', last)
+
+
 def stop(process):
     try:
         if process is not None and process.poll() is None:
@@ -1037,7 +1051,21 @@ experimental {{
         (self.directory / 'sd-notify.json').write_text(json.dumps(states))
         self.check_active()
         self.identity = self.device_identity()
+        self.wait_kernel_quiet()
         self.snapshot('ready')
+
+    def wait_kernel_quiet(self):
+        # The kernel retransmits its unsolicited MLD report for honk0's address at random delays up to
+        # mldv2_unsolicited_report_interval; strict TUN-counter windows must start after the last one.
+        path = '/proc/sys/net/ipv6/conf/honk0/mldv2_unsolicited_report_interval'
+        interval = int(run('cat', path, namespace=self.names['dut']).stdout) / 1000
+        before = self.counter_snapshot()['tx']
+        wait_quiet(lambda: self.counters()['tx'], interval + 0.5, interval * 8 + 10,
+                   'TUN TX counter did not go quiet after startup')
+        after = self.counter_snapshot()['tx']
+        absorbed = dict(packets=after['packets'] - before['packets'], bytes=after['bytes'] - before['bytes'])
+        print(f'kernel quiet wait absorbed TX {absorbed}', flush=True)
+        (self.directory / 'kernel-quiet-wait.json').write_text(json.dumps(dict(before=before, after=after, absorbed=absorbed), indent=2))
 
     def resources(self):
         dut = self.names['dut']
