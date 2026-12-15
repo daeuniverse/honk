@@ -928,6 +928,8 @@ JSON 轉義會讓修訂比原始檔本身更大。單一修訂的 JSON 超過 16
 | 欄位 | 取值 |
 | --- | --- |
 | 節點目標 | `{"type":"node","node_id":"<id>"}`；不接受 `members` |
+| 批次節點 | `{"type":"nodes","node_ids":["<uuid>","<uuid>"]}`；至少一個已設定的節點 ID，不得重複或附帶 `members` |
+| `attempt_timeout_ms` | 選填整數，範圍 500–15000，預設 5000。超出範圍時回傳 `422 unsupported_value`。 |
 | 群組目標 | `{"type":"group","group_id":"<id>"}` |
 | 群組 `members` | `"direct"`（預設）、`"leaves"` 或非空直接成員 ID 清單 |
 | `kind` | `tcp_connect`、`http` 為資料探測，僅使用 TCP；`dns` 為 DNS 探測，可使用 TCP、UDP 或兩者。 |
@@ -957,14 +959,20 @@ HTTP `cold` 從撥號開始計時，包含適用的目標 TLS 交握，以及一
 
 | 探測預算 | 上限 |
 | --- | --- |
-| 每項任務的成員 association | 64 |
+| 每項群組探測任務的成員關聯數 | 64 |
 | 每項任務的結果行 | 256 |
-| 每項任務的並行測量 | 10 |
+| 每項任務的並行測量 | 最多 32，受目前世代的撥號上限和檔案描述元預算限制 |
 | 使用中任務 | 4 |
 | 排隊任務 | 16 |
 | 每個目標的任務 | 1 |
 | 準備、排隊與測量 | 共用 30 秒期限 |
-| 每個資源的每分鐘請求數 | 唯一認證主體與全域各 30 次 |
+| 每個驗證主體與全域的每分鐘探測請求數 | 常駐程式 30 次，行程內嵌入式主程式 180 次 |
+
+批次探測依請求順序回傳結果，任務結束前會占用每個節點的探測名額。其他批次或單一節點任務只要有重疊就回傳 429。結果上限為 256 列，依節點數 × 傳輸種類數 × 位址族數計算（`any` 算兩種）。例如同時使用兩種傳輸和兩個位址族的 DNS 探測最多接受 64 個節點。空清單、重複或格式錯誤的 ID 回傳 400，未知的 ID 回傳 404。展開超出上限時回傳 413；若是子群組展開超限，`error.details` 會提供 `group_id`、遮罩後的 `group_name` 和 `max_results`（256）。
+
+每個葉節點、傳輸和位址族的組合從開始嘗試時個別計算 `attempt_timeout_ms`，包括等候撥號許可與 HTTP 或 DNS 往返。所有嘗試仍共用 30 秒任務期限。逾時列的 `state` 為 `unknown`，`error` 為 `deadline`，不降低節點健康度。大型批次可能在所有列開始前就到期。
+
+已完成的測量會更新各節點的健康狀態與穩定度。群組探測保留各成員的群組觀測；使用全域目標時，也會為實際測量的葉節點記錄一次。群組明確指定 `check_url` 時，即使與全域 URL 相同，HTTP 樣本也只用於該群組。過期票據不能寫回樣本。
 
 最終傳輸 owner 的清理即使超期，也要等到結束，因此一個操作的總耗時可能超過 30 秒。限流回傳 `429 rate_limited`；容量不足或 owner 不可用回傳 503，兩者都帶正數的 `Retry-After`。
 
@@ -1577,7 +1585,7 @@ Clash listener 允許任意 CORS 來源，沒有原生 API 那樣的 Host 與 Or
 | GET | `/proxies/{name}` | 回傳一個節點、群組或 `GLOBAL` Selector。 |
 | PUT | `/proxies/{name}` | 用 `{"name":"member"}` 選擇 Selector 群組的直接成員；也可修改合成的 `GLOBAL` Selector。包括 Score 在內的自動群組會拒絕寫入。 |
 | GET | `/proxies/{name}/delay` | 使用呼叫方的 `?url=`，對節點或群組執行按需代理延遲測試。已預熱的傳輸會重用；每個尚未預熱的可重用 session 或 QUIC 用戶端都會先在臨時執行時中預熱，再開始計時。 |
-| GET | `/group/{name}/delay` | 使用呼叫方的 `?url=` 測試全部群組成員，最多並行 `URLTEST_MAX_CONCURRENT`（10）次代理撥號，並以相同計時語意回傳成功成員的延遲。 |
+| GET | `/group/{name}/delay` | 使用呼叫方的 `?url=` 測試全部群組成員，最多並行 `URLTEST_MAX_CONCURRENT`（32）次代理撥號，受目前世代的撥號上限限制，並以相同計時語意回傳成功成員的延遲。 |
 | GET | `/rules` | 每條路由回傳一列。簡單 matcher 使用原生 Clash rule type；組合、取反與 `must` 規則使用 `complex`，並保留完整 dae 語句。 |
 | GET | `/connections` | 回傳連線快照；WebSocket 升級後改為推送快照。 |
 | DELETE | `/connections` | 關閉所有已追蹤連線。 |

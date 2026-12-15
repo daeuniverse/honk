@@ -15,7 +15,7 @@ async fn queue_and_target_refusals_wake_all_same_body_waiters_with_exact_error()
         let mut plan = capture(&state, serde_json::from_value(input).unwrap())
             .await
             .unwrap();
-        plan.context.spec.target = Target::Node {
+        plan.result.target = ProbeTarget::Node {
             node_id: index.to_string(),
         };
         let reservation = service
@@ -50,7 +50,7 @@ async fn queue_and_target_refusals_wake_all_same_body_waiters_with_exact_error()
         let mut plan = capture(&state, serde_json::from_value(input).unwrap())
             .await
             .unwrap();
-        plan.context.spec.target = Target::Node {
+        plan.result.target = ProbeTarget::Node {
             node_id: target.into(),
         };
         let key = format!("refused-{target}");
@@ -386,4 +386,229 @@ async fn members_beyond_the_concurrency_bound_still_report_deadline_or_cancelled
             .all(|row| row.state == "unknown" && row.error == Some("cancelled"))
     );
     canceller.await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_claims_each_node_replays_and_releases_after_completion() {
+    let mut listeners = Vec::new();
+    let mut config = Config::default();
+    for _ in 0..3 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        config.nodes.push(node(listener.local_addr().unwrap()));
+        listeners.push(listener);
+    }
+    let ids: Vec<_> = config.nodes.iter().rev().map(|n| n.id).collect();
+    let state = state(config).await;
+    let service = &state.observation.probes;
+    let (stop, receiver) = watch::channel(false);
+    let worker = service.start(Arc::clone(&state), receiver);
+    let submit = async |target: Value, key: &str| {
+        let input = request(target, "tcp_connect", json!(["tcp"]), "ipv4");
+        create(&state, http_request(&input, key), &RequestId(key.into())).await
+    };
+    let target = json!({"type":"nodes","node_ids":ids[..2]});
+    let current = state.published.load();
+    // Hold the real generation dial gate so overlapping jobs cannot race completion.
+    let mut permits = Vec::new();
+    for _ in 0..current.runtime_registry.dial_limit() {
+        permits.push(current.runtime_registry.acquire_dial_permit().await);
+    }
+    let first = body(submit(target.clone(), "batch").await.unwrap()).await;
+    let replay = body(submit(target.clone(), "batch").await.unwrap()).await;
+    assert_eq!(first["operation_id"], replay["operation_id"]);
+    for (key, other) in [
+        ("single", json!({"type":"node","node_id":ids[0]})),
+        (
+            "overlap",
+            json!({"type":"nodes","node_ids":[ids[2],ids[1]]}),
+        ),
+    ] {
+        assert_eq!(
+            submit(other, key).await.unwrap_err().status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    let single = body(
+        submit(json!({"type":"node","node_id":ids[2]}), "disjoint")
+            .await
+            .unwrap(),
+    )
+    .await;
+    drop(permits);
+    let op = terminal(&state, first["operation_id"].as_str().unwrap()).await;
+    assert_eq!(op["result"]["target"], target);
+    let rows = op["result"]["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, id) in rows.iter().zip(&ids) {
+        assert_eq!(row["member_id"], id.to_string());
+        assert_eq!(row["resolved_leaf_node_id"], row["member_id"]);
+        assert_eq!(row["state"], "healthy");
+        assert_eq!(row["health_updated"], true);
+        assert_eq!(state.alive_set.health_observations(*id).len(), 1);
+    }
+    terminal(&state, single["operation_id"].as_str().unwrap()).await;
+    assert!(service.targets.lock().is_empty());
+    stop.send(true).unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_attempts_are_bounded_by_both_manual_width_and_generation_dials() {
+    for (limit, want) in [(64, 32), (3, 3)] {
+        let mut config = Config::default();
+        config.global.max_concurrent_dials = limit;
+        config.global.tcp_check_url = vec!["http://127.0.0.1:80/".into()];
+        let mut listeners = Vec::new();
+        for _ in 0..=want {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            config.nodes.push(node(listener.local_addr().unwrap()));
+            listeners.push(listener);
+        }
+        let ids: Vec<_> = config.nodes.iter().map(|n| n.id).collect();
+        let state = state(config).await;
+        let input = request(
+            json!({"type":"nodes","node_ids":ids}),
+            "http",
+            json!(["tcp"]),
+            "ipv4",
+        );
+        let plan = capture(&state, serde_json::from_value(input).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(plan.context.spec.attempt_timeout, Duration::from_secs(5));
+        let mut plan = prepare(plan).await.unwrap();
+        let (stop, receiver) = watch::channel(false);
+        let started = async {
+            let mut held = Vec::new();
+            for listener in &listeners[..want] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                // A SOCKS greeting proves the dial permit has already served its purpose.
+                assert_eq!(stream.read_u8().await.unwrap(), 5);
+                held.push(stream);
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(70), listeners[want].accept())
+                    .await
+                    .is_err()
+            );
+            stop.send_replace(true);
+            held
+        };
+        let (result, held) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                execute(&state, &mut plan, Instant::now() + DEADLINE, receiver),
+                started
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(held.len(), want);
+        assert!(
+            plan.result
+                .results
+                .iter()
+                .all(|r| r.error == Some("cancelled") && !r.health_updated)
+        );
+    }
+}
+
+#[tokio::test]
+async fn attempt_timeout_is_per_member_and_covers_http_and_both_dns_exchanges() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let udp = tokio::net::UdpSocket::bind(address).await.unwrap();
+    let mut config = Config::default();
+    config.global.max_concurrent_dials = 1;
+    config.global.udp_check_dns = Some(vec![address.to_string()]);
+    config.global.tcp_check_url = vec![format!("http://{address}/check")];
+    let state = state(config).await;
+    let service = &state.observation.probes;
+    let (stop, receiver) = watch::channel(false);
+    let worker = service.start(Arc::clone(&state), receiver);
+    for (kind, transport) in [("http", json!(["tcp"])), ("dns", json!(["tcp", "udp"]))] {
+        let mut input = request(
+            json!({"type":"nodes","node_ids":[honk_config::config::DIRECT_NODE_ID]}),
+            kind,
+            transport,
+            "ipv4",
+        );
+        input["attempt_timeout_ms"] = json!(500);
+        let start = Instant::now();
+        let accepted = body(
+            create(&state, http_request(&input, kind), &RequestId(kind.into()))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let operation = terminal(&state, accepted["operation_id"].as_str().unwrap()).await;
+        let rows = operation["result"]["results"].as_array().unwrap();
+        let n = if kind == "dns" { 2 } else { 1 };
+        assert_eq!(rows.len(), n);
+        assert!(start.elapsed() >= Duration::from_millis(450 * n as u64));
+        assert!(
+            rows.iter()
+                .all(|row| row["error"] == "deadline" && row["health_updated"] == false),
+            "{operation}"
+        );
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), socket.read_to_end(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        if kind == "dns" {
+            assert!(bytes.len() > 2);
+            let mut query = [0u8; 512];
+            assert!(udp.try_recv(&mut query).unwrap() > 0);
+        } else {
+            assert!(bytes.starts_with(b"HEAD /check "));
+        }
+        assert!(service.targets.lock().is_empty());
+    }
+    service.pause().await.unwrap();
+    stop.send(true).unwrap();
+    worker.await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn raw_attempt_timeout_bounds_an_unanswered_loopback_connect() {
+    // Fill our own Linux loopback listener's single accept slot, without
+    // depending on an unroutable address or external firewall behavior.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(0).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _held = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let first = node(addr);
+    let good = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = node(good.local_addr().unwrap());
+    let mut input = request(
+        json!({"type":"nodes","node_ids":[first.id,second.id]}),
+        "tcp_connect",
+        json!(["tcp"]),
+        "ipv4",
+    );
+    input["attempt_timeout_ms"] = json!(500);
+    let mut config = Config::default();
+    config.global.max_concurrent_dials = 1;
+    config.nodes.extend([first, second]);
+    let state = state(config).await;
+    let plan = capture(&state, serde_json::from_value(input).unwrap())
+        .await
+        .unwrap();
+    let mut plan = prepare(plan).await.unwrap();
+    let (_stop, receiver) = watch::channel(false);
+    let start = Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        execute(&state, &mut plan, start + DEADLINE, receiver),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(450));
+    assert_eq!(plan.result.results[0].error, Some("deadline"));
+    assert_eq!(plan.result.results[1].state, "healthy");
 }

@@ -273,6 +273,7 @@ paths:
                         available: true
                         targets:
                           - node
+                          - nodes
                           - group
                         kinds:
                           - tcp_connect
@@ -285,14 +286,17 @@ paths:
                           - ipv4
                           - ipv6
                         limits:
-                          max_members_per_job: 128
-                          max_results_per_job: 512
+                          max_members_per_job: 64
+                          max_results_per_job: 256
                           max_active_jobs: 4
                           max_queued_jobs: 16
-                          max_concurrent_per_target: 2
+                          max_concurrent_per_target: 1
                           job_timeout_ms: 30000
-                          per_principal_requests_per_minute: 60
-                          global_requests_per_minute: 240
+                          default_attempt_timeout_ms: 5000
+                          min_attempt_timeout_ms: 500
+                          max_attempt_timeout_ms: 15000
+                          per_principal_requests_per_minute: 30
+                          global_requests_per_minute: 30
                       connections:
                         available: true
                         can_close: true
@@ -4070,7 +4074,32 @@ paths:
         '409':
           $ref: '#/components/responses/Conflict'
         '413':
-          $ref: '#/components/responses/TooLarge'
+          description: Request size or probe fan-out exceeded. Oversized group expansion identifies the group with a masked display name.
+          headers:
+            Cache-Control: {$ref: '#/components/headers/NoStore'}
+            X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ErrorResponse'
+                  - properties:
+                      error:
+                        properties:
+                          details:
+                            oneOf:
+                              - type: 'null'
+                              - type: object
+                                required: [field, kind]
+                                properties: {field: {const: body}, kind: {const: too_large}}
+                                additionalProperties: false
+                              - type: object
+                                required: [group_id, group_name, max_results]
+                                additionalProperties: false
+                                properties:
+                                  group_id: {type: string, format: uuid}
+                                  group_name: {type: string}
+                                  max_results: {type: integer, const: 256}
         '415':
           $ref: '#/components/responses/UnsupportedMediaType'
         '422':
@@ -7163,7 +7192,7 @@ paths:
               additionalProperties: false
               required: [target]
               properties:
-                target: {$ref: '#/components/schemas/ProbeTarget'}
+                target: {$ref: '#/components/schemas/SingleProbeTarget'}
                 ip_version: {$ref: '#/components/schemas/HonkExitIpVersion'}
       responses:
         '200':
@@ -8923,6 +8952,7 @@ components:
                     type: string
                     enum:
                       - node
+                      - nodes
                       - group
                 kinds:
                   type: array
@@ -9882,6 +9912,9 @@ components:
         - max_queued_jobs
         - max_concurrent_per_target
         - job_timeout_ms
+        - default_attempt_timeout_ms
+        - min_attempt_timeout_ms
+        - max_attempt_timeout_ms
         - per_principal_requests_per_minute
         - global_requests_per_minute
       properties:
@@ -9903,6 +9936,9 @@ components:
         job_timeout_ms:
           type: integer
           minimum: 1
+        default_attempt_timeout_ms: {type: integer, const: 5000}
+        min_attempt_timeout_ms: {type: integer, const: 500}
+        max_attempt_timeout_ms: {type: integer, const: 15000}
         per_principal_requests_per_minute:
           type: integer
           minimum: 1
@@ -12273,10 +12309,16 @@ components:
         - tcp_connect
         - http
         - dns
+    SingleProbeTarget:
+      unevaluatedProperties: false
+      oneOf:
+        - $ref: '#/components/schemas/NodeProbeTarget'
+        - $ref: '#/components/schemas/GroupProbeTarget'
     ProbeTarget:
       unevaluatedProperties: false
       oneOf:
         - $ref: '#/components/schemas/NodeProbeTarget'
+        - $ref: '#/components/schemas/NodesProbeTarget'
         - $ref: '#/components/schemas/GroupProbeTarget'
     NodeProbeTarget:
       type: object
@@ -12290,6 +12332,18 @@ components:
         node_id:
           type: string
           minLength: 1
+    NodesProbeTarget:
+      type: object
+      additionalProperties: false
+      required: [type, node_ids]
+      properties:
+        type: {type: string, const: nodes}
+        node_ids:
+          type: array
+          minItems: 1
+          maxItems: 256
+          uniqueItems: true
+          items: {type: string, format: uuid}
     GroupProbeTarget:
       type: object
       required:
@@ -12303,9 +12357,7 @@ components:
           type: string
           minLength: 1
     ProbeTargetResponse:
-      oneOf:
-        - $ref: '#/components/schemas/NodeProbeTarget'
-        - $ref: '#/components/schemas/GroupProbeTarget'
+      $ref: '#/components/schemas/ProbeTarget'
     ProbeMembers:
       oneOf:
         - type: string
@@ -12349,6 +12401,12 @@ components:
         members:
           $ref: '#/components/schemas/ProbeMembers'
           default: direct
+        attempt_timeout_ms:
+          type: integer
+          minimum: 500
+          maximum: 15000
+          default: 5000
+          description: Per leaf, transport and family, capped by the remaining job deadline. Cleanup is joined separately.
         warmth:
           type: string
           enum:
@@ -12360,13 +12418,23 @@ components:
               target:
                 properties:
                   type:
-                    const: node
+                    enum: [node, nodes]
                 required:
                   - type
           then:
             not:
               required:
                 - members
+        - if:
+            anyOf:
+              - properties: {ip_version: {const: any}}
+              - properties: {transport: {minItems: 2}}
+          then:
+            properties: {target: {properties: {node_ids: {maxItems: 128}}}}
+        - if:
+            properties: {ip_version: {const: any}, transport: {minItems: 2}}
+          then:
+            properties: {target: {properties: {node_ids: {maxItems: 64}}}}
     ProbeResultItem:
       type: object
       required:
@@ -12462,6 +12530,7 @@ components:
           $ref: '#/components/schemas/TransportSelectionMap'
         results:
           type: array
+          maxItems: 256
           items:
             $ref: '#/components/schemas/ProbeResultItem'
     TransportBooleanMap:
@@ -14021,7 +14090,7 @@ components:
       required: [observed_at, target, ip_version, ipv4, ipv6]
       properties:
         observed_at: {$ref: '#/components/schemas/Timestamp'}
-        target: {$ref: '#/components/schemas/ProbeTarget'}
+        target: {$ref: '#/components/schemas/SingleProbeTarget'}
         ip_version: {$ref: '#/components/schemas/HonkExitIpVersion'}
         ipv4:
           oneOf:

@@ -991,6 +991,8 @@ This explicit query reveals the egress IP to Cloudflare at `https://1.1.1.1/cdn-
 | Field | Values |
 | --- | --- |
 | Node target | `{"type":"node","node_id":"<id>"}`; rejects `members` |
+| Node batch | `{"type":"nodes","node_ids":["<uuid>","<uuid>"]}`; one or more distinct configured node IDs, no `members` |
+| `attempt_timeout_ms` | Optional integer, 500–15000; default 5000. Out-of-range values return `422 unsupported_value`. |
 | Group target | `{"type":"group","group_id":"<id>"}` |
 | Group `members` | `"direct"` (default), `"leaves"`, or a nonempty list of direct-member IDs |
 | `kind` | `tcp_connect` and `http`: data probes over TCP only. `dns`: DNS probes over TCP, UDP or both. |
@@ -1026,14 +1028,20 @@ For native HTTP, `cold` times the dial, target TLS when used, and one validated 
 
 | Probe budget | Limit |
 | --- | --- |
-| Member associations per job | 64 |
+| Group member associations per job | 64 |
 | Projected rows per job | 256 |
-| Concurrent measurements per job | 10 |
+| Concurrent measurements per job | Up to 32, capped by the generation’s FD-backed dial limit |
 | Active jobs | 4 |
 | Queued jobs | 16 |
 | Jobs per target | 1 |
 | Preparation, queueing and measurement | One 30-second deadline |
-| Requests per minute, per resource | 30 for the sole principal and globally |
+| Probe requests per minute, per principal and globally | 30 for the daemon, 180 for the in-process host |
+
+A batch keeps request order and claims each node until completion. Another batch or single-node job for any claimed node gets 429. The 256-row limit counts nodes × transports × address families (`any` counts twice). For example, DNS over both transports and both families admits 64 nodes. Empty, repeated or malformed IDs return 400; unknown IDs return 404. Excess fan-out returns 413. For oversized subgroup expansion, `error.details` identifies the group by `group_id`, masked `group_name` and `max_results` (256).
+
+Each leaf, transport and family gets its own `attempt_timeout_ms` when its turn starts, including dial admission and the HTTP or DNS exchange. All attempts share the original 30-second job deadline. A timeout leaves `state: "unknown"` and `error: "deadline"`; it does not lower node health. A large batch can reach the job deadline before every row starts.
+
+Completed measurements update each node's health and stability. Group probes retain each group association and also record the measured leaf once when using the global target. An explicit group `check_url` keeps HTTP samples separate even when it matches the global URL. Obsolete tickets cannot publish samples.
 
 Final transport-owner cleanup remains joined after the deadline, so total operation time can exceed 30 seconds. Rate rejection returns `429 rate_limited`, and capacity rejection returns 503. Both include `Retry-After`.
 
@@ -1704,7 +1712,7 @@ The table follows the router in `crates/honk-core/src/clash_api.rs`.
 | GET | `/proxies/{name}` | Return one node, group, or `GLOBAL` selector. |
 | PUT | `/proxies/{name}` | Select a direct member of a Selector group with `{"name":"member"}`; also mutates the synthetic `GLOBAL` selector. Automatic groups, including Score, reject writes. |
 | GET | `/proxies/{name}/delay` | Run an on-demand proxied delay test against the caller's `?url=` for a node or group. Already-warm transports are reused; every cold reusable session or QUIC client is warmed in a throwaway runtime before timing. |
-| GET | `/group/{name}/delay` | Test all group members against the caller's `?url=` with up to `URLTEST_MAX_CONCURRENT` (10) proxied dials, returning successful member delays with the same timing semantics. |
+| GET | `/group/{name}/delay` | Test all group members against the caller's `?url=` with up to `URLTEST_MAX_CONCURRENT` (32) proxied dials, subject to the generation’s dial limit, returning successful member delays with the same timing semantics. |
 | GET | `/rules` | Return one row per route. Simple matchers use native Clash rule types; compound, negated and `must` rules use `complex` with the full dae statement. |
 | GET | `/connections` | Return a connection snapshot, or stream snapshots after a WebSocket upgrade. |
 | DELETE | `/connections` | Close all tracked connections. |

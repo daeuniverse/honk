@@ -56,6 +56,10 @@ const MAX_RESULTS: usize = 256;
 const MAX_ACTIVE: usize = 4;
 const MAX_QUEUED: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(30);
+const DEFAULT_ATTEMPT_MS: i64 = 5_000;
+const MIN_ATTEMPT_MS: i64 = 500;
+const MAX_ATTEMPT_MS: i64 = 15_000;
+const HOST_REQUESTS_PER_MINUTE: u32 = 180;
 
 /// Operation error for an admitted job that ended before measurement.
 type Unmeasured = (&'static str, &'static str);
@@ -127,11 +131,30 @@ pub(super) enum Target {
     Node { node_id: String },
     Group { group_id: String },
 }
-impl Target {
-    fn key(&self) -> String {
+// Exit-IP queries keep the closed Target above. A tagged probe enum also
+// preserves precise field-path errors for incomplete single targets.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum ProbeTarget {
+    Node { node_id: String },
+    Group { group_id: String },
+    Nodes { node_ids: Vec<Uuid> },
+}
+impl ProbeTarget {
+    fn group_id(&self) -> Option<&str> {
         match self {
-            Self::Node { node_id } => format!("node:{node_id}"),
-            Self::Group { group_id } => format!("group:{group_id}"),
+            Self::Group { group_id } => Some(group_id),
+            _ => None,
+        }
+    }
+
+    // Claim each requested node, not a hash of the list: intersecting batches
+    // and individual requests must see the same one-job-per-target limit.
+    fn keys(&self) -> Vec<String> {
+        match self {
+            Self::Node { node_id } => vec![format!("node:{node_id}")],
+            Self::Group { group_id } => vec![format!("group:{group_id}")],
+            Self::Nodes { node_ids } => node_ids.iter().map(|id| format!("node:{id}")).collect(),
         }
     }
 }
@@ -150,13 +173,15 @@ enum MemberScope {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProbeRequest {
-    target: Target,
+    target: ProbeTarget,
     kind: Kind,
     transport: Vec<Transport>,
     ip_version: RequestedFamily,
     warmth: Warmth,
     #[serde(default, deserialize_with = "super::body::present")]
     members: Option<Members>,
+    #[serde(default, deserialize_with = "super::body::present")]
+    attempt_timeout_ms: Option<i64>,
 }
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -166,7 +191,7 @@ enum Purpose {
 }
 #[derive(Debug, Serialize)]
 pub(crate) struct ProbeResult {
-    target: Target,
+    target: ProbeTarget,
     selection_changed: TransportMap<bool>,
     selection_before: TransportMap<Option<String>>,
     selection_after: TransportMap<Option<String>>,
@@ -200,12 +225,12 @@ struct Job {
 }
 struct RunningJob<'a> {
     service: &'a ProbeService,
-    target: String,
+    targets: Vec<String>,
     id: String,
 }
 impl Drop for RunningJob<'_> {
     fn drop(&mut self) {
-        self.service.targets.lock().remove(&self.target);
+        self.service.release_targets(&self.targets);
         self.service.operations.fail(
             &self.id,
             "probe_interrupted",
@@ -340,8 +365,28 @@ impl ProbeService {
             self.requests_drained.notified().await;
         }
     }
+    fn rate_limit(&self) -> u32 {
+        let engine = self
+            .gate
+            .lock()
+            .engine
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        if engine.is_some_and(|state| state.observation.configuration.profile.in_process()) {
+            HOST_REQUESTS_PER_MINUTE
+        } else {
+            REQUESTS_PER_MINUTE
+        }
+    }
     pub(crate) fn capability(&self) -> Value {
-        json!({"available": self.running(), "targets":["node","group"], "kinds":["tcp_connect","http","dns"], "transports":["tcp","udp"], "ip_versions":["ipv4","ipv6"], "limits":{"max_members_per_job":MAX_MEMBERS,"max_results_per_job":MAX_RESULTS,"max_active_jobs":MAX_ACTIVE,"max_queued_jobs":MAX_QUEUED,"max_concurrent_per_target":1,"job_timeout_ms":DEADLINE.as_millis(),"per_principal_requests_per_minute":REQUESTS_PER_MINUTE,"global_requests_per_minute":REQUESTS_PER_MINUTE}})
+        let rate = self.rate_limit();
+        json!({"available":self.running(),"targets":["node","nodes","group"],
+            "kinds":["tcp_connect","http","dns"],"transports":["tcp","udp"],"ip_versions":["ipv4","ipv6"],
+            "limits":{"max_members_per_job":MAX_MEMBERS,"max_results_per_job":MAX_RESULTS,
+                "max_active_jobs":MAX_ACTIVE,"max_queued_jobs":MAX_QUEUED,"max_concurrent_per_target":1,
+                "job_timeout_ms":DEADLINE.as_millis(),"default_attempt_timeout_ms":DEFAULT_ATTEMPT_MS,
+                "min_attempt_timeout_ms":MIN_ATTEMPT_MS,"max_attempt_timeout_ms":MAX_ATTEMPT_MS,
+                "per_principal_requests_per_minute":rate,"global_requests_per_minute":rate}})
     }
     pub(crate) fn start(
         self: &Arc<Self>,
@@ -427,8 +472,8 @@ impl ProbeService {
         if gate.state != WorkerState::Running {
             return Err(reject(unavailable()));
         }
-        let key = job.plan.context.spec.target.key();
-        if targets.contains(&key) {
+        let keys = job.plan.result.target.keys();
+        if keys.iter().any(|key| targets.contains(key)) {
             return Err(reject(
                 ApiError::new(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -443,18 +488,22 @@ impl ProbeService {
             .sender
             .try_reserve()
             .map_err(|_| reject(unavailable()))?;
-        targets.insert(key);
+        targets.extend(keys);
         self.operations.accept(&job.reservation.id);
         permit.send(job);
         Ok(())
+    }
+    fn release_targets(&self, keys: &[String]) {
+        let mut targets = self.targets.lock();
+        for key in keys {
+            targets.remove(key);
+        }
     }
     fn cancel_queued(&self, job: &Job) {
         let (code, message) = CANCELLED;
         self.operations
             .fail(&job.reservation.id, code, message, None);
-        self.targets
-            .lock()
-            .remove(&job.plan.context.spec.target.key());
+        self.release_targets(&job.plan.result.target.keys());
     }
     async fn run_job(
         &self,
@@ -464,7 +513,7 @@ impl ProbeService {
     ) -> Result<(), ProbeLifecycleError> {
         let _running = RunningJob {
             service: self,
-            target: job.plan.context.spec.target.key(),
+            targets: job.plan.result.target.keys(),
             id: job.reservation.id.clone(),
         };
         let id = &job.reservation.id;
@@ -548,7 +597,7 @@ pub(super) async fn create(
             }
             let plan = capture(state, request).await?;
             state.require_running()?;
-            service.rate.admit(id)?;
+            service.rate.admit_with_limit(id, service.rate_limit())?;
             Ok(plan)
         };
         let result = if let Some(cancel) = &guard.cancel {

@@ -5,7 +5,7 @@ use honk_config::group::GroupPolicy;
 use honk_outbound::runtime::PinnedServers;
 
 pub(super) struct Specification {
-    pub(super) target: Target,
+    pub(super) attempt_timeout: Duration,
     pub(super) kind: Kind,
     pub(super) purpose: Purpose,
     pub(super) warmth: Warmth,
@@ -52,16 +52,38 @@ pub(super) struct PreparedPlan {
 }
 
 pub(super) fn validate(request: &ProbeRequest) -> Result<(), ApiError> {
-    if match &request.target {
-        Target::Node { node_id } => node_id.is_empty(),
-        Target::Group { group_id } => group_id.is_empty(),
-    } {
-        return Err(invalid());
+    match &request.target {
+        ProbeTarget::Nodes { node_ids } => {
+            if node_ids.len() > MAX_RESULTS {
+                return Err(too_large());
+            }
+            if node_ids.is_empty()
+                || node_ids.iter().collect::<HashSet<_>>().len() != node_ids.len()
+            {
+                return Err(invalid());
+            }
+        }
+        ProbeTarget::Node { node_id } if node_id.is_empty() => {
+            return Err(invalid());
+        }
+        ProbeTarget::Group { group_id } if group_id.is_empty() => {
+            return Err(invalid());
+        }
+        _ => {}
+    }
+    if request
+        .attempt_timeout_ms
+        .is_some_and(|ms| !(MIN_ATTEMPT_MS..=MAX_ATTEMPT_MS).contains(&ms))
+    {
+        return Err(unsupported(
+            "Probe attempt timeout must be between 500 and 15000 milliseconds",
+            json!({"field":"attempt_timeout_ms","minimum":MIN_ATTEMPT_MS,"maximum":MAX_ATTEMPT_MS}),
+        ));
     }
     if request.transport.is_empty()
         || request.transport.len() > 2
         || request.transport.len() == 2 && request.transport[0] == request.transport[1]
-        || matches!(request.target, Target::Node { .. }) && request.members.is_some()
+        || request.target.group_id().is_none() && request.members.is_some()
     {
         return Err(invalid());
     }
@@ -111,22 +133,34 @@ fn plan(
     identity: Arc<CatalogIdentity>,
     dns: PinnedNameResolver,
 ) -> Result<Plan, ApiError> {
-    let group = match &request.target {
-        Target::Node { .. } => None,
-        Target::Group { group_id } => Some(
+    let group = request
+        .target
+        .group_id()
+        .map(|id| {
             identity
-                .groups
-                .iter()
-                .find(|(_, id)| *id == group_id)
-                .map(|(name, _)| name.clone())
-                .ok_or_else(not_found)?,
-        ),
+                .group_name(id)
+                .map(str::to_owned)
+                .ok_or_else(not_found)
+        })
+        .transpose()?;
+    let overflow = |name: &str| {
+        let secrets = state.observation.configuration.secrets_with(&config);
+        too_large().with_details(json!({"group_id":identity.groups.get(name),
+            "group_name":secrets.mask(name).0,"max_results":MAX_RESULTS}))
     };
     let members: Vec<_> = if let Some(group) = &group {
         match request.members.as_ref() {
             Some(Members::Scope(MemberScope::Leaves)) => {
                 if !manager.probe_plan_within_limit(group, MAX_RESULTS) {
-                    return Err(too_large());
+                    // A wide parent need not have a single oversized child.
+                    let culprit = manager.group(group).and_then(|parent| {
+                        parent
+                            .groups
+                            .iter()
+                            .take(MAX_RESULTS)
+                            .find(|name| !manager.probe_plan_within_limit(name, MAX_RESULTS))
+                    });
+                    return Err(overflow(culprit.unwrap_or(group)));
                 }
                 manager
                     .probe_leaves(group, MAX_MEMBERS + 1)
@@ -157,23 +191,44 @@ fn plan(
             }
         }
     } else {
-        let Target::Node { node_id } = &request.target else {
-            unreachable!()
-        };
-        vec![GroupMember::Node(
-            config
-                .nodes
-                .iter()
-                .find(|node| node.id.to_string() == *node_id)
-                .ok_or_else(not_found)?,
-        )]
+        match &request.target {
+            ProbeTarget::Node { node_id } => vec![GroupMember::Node(
+                config
+                    .nodes
+                    .iter()
+                    .find(|node| node.id.to_string() == *node_id)
+                    .ok_or_else(not_found)?,
+            )],
+            ProbeTarget::Nodes { node_ids } => {
+                // Index only the bounded request, not a potentially large subscription.
+                let mut positions: HashMap<_, _> = node_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| (id, i))
+                    .collect();
+                let mut found = vec![None; node_ids.len()];
+                for node in &config.nodes {
+                    if let Some(i) = positions.remove(&node.id) {
+                        found[i] = Some(GroupMember::Node(node));
+                        if positions.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                found
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(not_found)?
+            }
+            ProbeTarget::Group { .. } => unreachable!(),
+        }
     };
     let families: &[Family] = match request.ip_version {
         RequestedFamily::Ipv4 => &[Family::Ipv4],
         RequestedFamily::Ipv6 => &[Family::Ipv6],
         RequestedFamily::Any => &[Family::Ipv4, Family::Ipv6],
     };
-    if members.len() > MAX_MEMBERS
+    if group.is_some() && members.len() > MAX_MEMBERS
         || members
             .len()
             .saturating_mul(families.len())
@@ -182,14 +237,15 @@ fn plan(
     {
         return Err(too_large());
     }
-    if members.iter().any(|member| {
-        matches!(member, GroupMember::Group(child)
-            if (child.policy != GroupPolicy::Selector
+    for member in &members {
+        if let GroupMember::Group(child) = member
+            && (child.policy != GroupPolicy::Selector
                 || !child.groups.is_empty()
                 || child.final_outbound.is_some())
-                && !manager.probe_plan_within_limit(&child.name, MAX_RESULTS))
-    }) {
-        return Err(too_large());
+            && !manager.probe_plan_within_limit(&child.name, MAX_RESULTS)
+        {
+            return Err(overflow(&child.name));
+        }
     }
     let before = selections(&manager, &identity, group.as_deref());
     let mut rows = Vec::new();
@@ -337,7 +393,7 @@ fn plan(
         }
     };
     let result = ProbeResult {
-        target: request.target.clone(),
+        target: request.target,
         selection_changed: TransportMap {
             tcp: false,
             udp: false,
@@ -349,7 +405,9 @@ fn plan(
     Ok(Plan {
         context: Context {
             spec: Specification {
-                target: request.target,
+                attempt_timeout: Duration::from_millis(
+                    request.attempt_timeout_ms.unwrap_or(DEFAULT_ATTEMPT_MS) as u64,
+                ),
                 kind: request.kind,
                 purpose: request.kind.purpose(),
                 warmth: request.warmth,

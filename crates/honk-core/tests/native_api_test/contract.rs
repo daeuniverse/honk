@@ -12,8 +12,9 @@ use serde_json::Value;
 // Derived from api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f via
 // doona contract/api-standardize/openapi.yaml, with local extensions including
 // read_only_reason, geodata cron schedules, Score detail, group TCP/UDP affinity
-// full-detail connection src_mac with a shared mac filter and bare TUN TCP admission.
-// Local fixture SHA-256: 60f5e5f4adadab7274f0176973078dccb66e5ebaa6271aad7fa5c9e6fbcd4b29.
+// full-detail connection src_mac with a shared mac filter, bare TUN TCP admission,
+// and bounded node batches with per-attempt timeouts and group expansion errors.
+// Local fixture SHA-256: a1ad307523519e49470f94245a2c296e2daf0a46fc331b07b719a97caedc2cb7.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -936,4 +937,81 @@ async fn writable_affinity_patch_matches_openapi() {
     .await
     .unwrap();
     daemon.kill().await.unwrap();
+}
+
+#[test]
+fn probe_batch_deadline_and_expansion_error_contract() {
+    use serde_json::json;
+    let request = "/paths/~1api~1v1~1probes/post/requestBody/content/application~1json/schema";
+    let result = "/components/schemas/ProbeTargetResponse";
+    let exit = "/components/schemas/SingleProbeTarget";
+    let overflow = "/paths/~1api~1v1~1probes/post/responses/413/content/application~1json/schema";
+    let a = "0b17b6a2-1192-46ed-a238-805c60fe0001";
+    let b = "0b17b6a2-1192-46ed-a238-805c60fe0002";
+    let target = json!({"type":"nodes","node_ids":[a,b]});
+    let input = json!({"target":target,"kind":"http","transport":["tcp"],"ip_version":"ipv4","warmth":"cold"});
+    let validator = |path: &str, example: &Value| {
+        check_value("batch probes", path, example);
+        VALIDATORS.lock().unwrap()[path].clone()
+    };
+    let request = validator(request, &input);
+    let result = validator(result, &target);
+    let exit = validator(exit, &json!({"type":"node","node_id":a}));
+    assert!(!exit.is_valid(&target));
+    assert_eq!(
+        DOCUMENT["components"]["schemas"]["ProbeRequest"]["properties"]["attempt_timeout_ms"]["default"],
+        5000
+    );
+    for ms in [499, 500, 5000, 15000, 15001] {
+        let mut row = input.clone();
+        row["attempt_timeout_ms"] = json!(ms);
+        assert_eq!(request.is_valid(&row), (500..=15000).contains(&ms));
+    }
+    for ids in [
+        json!([]),
+        json!([a, a]),
+        json!(["not-a-uuid"]),
+        json!([null]),
+    ] {
+        let mut row = input.clone();
+        row["target"]["node_ids"] = ids;
+        assert!(!request.is_valid(&row));
+        assert!(!result.is_valid(&row["target"]));
+    }
+    let mut mixed = input.clone();
+    mixed["members"] = json!("direct");
+    assert!(!request.is_valid(&mixed));
+    let mut extra = input.clone();
+    extra["target"]["node_id"] = json!(a);
+    assert!(!request.is_valid(&extra));
+    let ids: Vec<_> = (0..257).map(|_| uuid::Uuid::new_v4()).collect();
+    for (family, transports, max) in [
+        ("ipv4", json!(["tcp"]), 256),
+        ("any", json!(["tcp"]), 128),
+        ("ipv4", json!(["tcp", "udp"]), 128),
+        ("any", json!(["tcp", "udp"]), 64),
+    ] {
+        let mut row = input.clone();
+        row["kind"] = json!("dns");
+        row["transport"] = transports;
+        row["ip_version"] = json!(family);
+        for n in [max, max + 1] {
+            row["target"]["node_ids"] = json!(&ids[..n]);
+            assert_eq!(request.is_valid(&row), n == max);
+        }
+    }
+    let mut error = json!({"request_id":"r","error":{"code":"request_too_large","message":"limit","details":{"group_id":a,"group_name":"child","max_results":256}}});
+    let expansion = validator(overflow, &error);
+    for field in ["group_id", "group_name", "max_results"] {
+        let mut bad = error.clone();
+        bad["error"]["details"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(!expansion.is_valid(&bad));
+    }
+    error["error"]["details"]["max_results"] = json!(257);
+    assert!(!expansion.is_valid(&error));
+    error["error"]["details"] = Value::Null;
+    assert!(expansion.is_valid(&error));
 }

@@ -18,7 +18,13 @@ async fn state(config: Config) -> Arc<NativeState> {
     Arc::new(state_with_control(config).await.0)
 }
 
-async fn state_with_control(mut config: Config) -> (NativeState, crate::control::ControlPlane) {
+async fn state_with_control(config: Config) -> (NativeState, crate::control::ControlPlane) {
+    profiled(config, super::super::AdmissionProfile::Daemon).await
+}
+async fn profiled(
+    mut config: Config,
+    profile: super::super::AdmissionProfile,
+) -> (NativeState, crate::control::ControlPlane) {
     config.global.nfqueue_enable = false;
     config.experimental.native_api.enabled = true;
     config.experimental.native_api.allow_anonymous_loopback = true;
@@ -34,8 +40,11 @@ async fn state_with_control(mut config: Config) -> (NativeState, crate::control:
         forwarder,
     )
     .unwrap();
-    let state = NativeState::new(
+    let observation =
+        super::super::observation::NativeObservation::attach_for(&mut control, profile).await;
+    let state = NativeState::with_observation(
         &mut control,
+        observation,
         "127.0.0.1:9527".parse().unwrap(),
         SystemTime::now(),
         std::time::Instant::now(),
@@ -347,6 +356,47 @@ async fn duplicate_group_members_share_execution_but_keep_both_associations() {
 }
 
 #[tokio::test]
+async fn stale_group_and_batch_tickets_cannot_publish_into_node_health() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leaf = node(listener.local_addr().unwrap());
+    let id = leaf.id;
+    let mut config = Config::default();
+    config.nodes.push(leaf);
+    config
+        .groups
+        .push(serde_json::from_value(json!({"name":"group","nodes":[id]})).unwrap());
+    let state = state(config).await;
+    let group = state.observation.core.catalog.snapshot().groups["group"].clone();
+    let mut plans = Vec::new();
+    for target in [
+        json!({"type":"group","group_id":group}),
+        json!({"type":"nodes","node_ids":[id]}),
+    ] {
+        let input = request(target, "tcp_connect", json!(["tcp"]), "ipv4");
+        let plan = capture(&state, serde_json::from_value(input).unwrap())
+            .await
+            .unwrap();
+        plans.push(prepare(plan).await.unwrap());
+    }
+    state.alive_set.invalidate_group_health_observations();
+    let (_cancel, stop) = watch::channel(false);
+    for mut plan in plans {
+        execute(&state, &mut plan, Instant::now() + DEADLINE, stop.clone())
+            .await
+            .unwrap();
+        assert_eq!(plan.result.results[0].state, "healthy");
+        assert!(!plan.result.results[0].health_updated);
+    }
+    assert!(state.alive_set.health_observations(id).is_empty());
+    assert!(
+        state
+            .alive_set
+            .group_health_observations(group.parse().unwrap())
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn a_large_group_is_probed_by_member_subset_and_a_child_group_by_its_selected_leaf() {
     let nodes: Vec<Node> = (1..=300u16)
         .map(|port| node(SocketAddr::from(([127, 0, 0, 1], port))))
@@ -580,7 +630,12 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                         .unwrap(),
                 )
                 .await;
-                assert_eq!(unrelated["runtime"]["health"], json!([]));
+                // Child groups get no new private association. A global observation
+                // remains visible via the existing inherited node projection.
+                assert_eq!(
+                    unrelated["runtime"]["health"].as_array().unwrap().len(),
+                    usize::from(!custom_url)
+                );
             }
             let nodes = body(
                 super::super::catalog::nodes(&state, &"/api/v1/nodes".parse().unwrap(), &id)
@@ -588,13 +643,30 @@ async fn group_probe_health_keeps_inherited_targets_and_expanded_leaf_scope() {
                     .unwrap(),
             )
             .await;
-            assert!(
-                nodes["nodes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|node| node["health"] == json!([]))
-            );
+            let node = nodes["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == leaf.to_string())
+                .unwrap();
+            if custom_url {
+                assert!(
+                    nodes["nodes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|node| node["health"] == json!([]))
+                );
+            } else {
+                let sample = &node["health"][0];
+                assert_eq!(
+                    sample["observed_at"],
+                    expected.last().unwrap()["observed_at"]
+                );
+                let rounds = if scope == "direct" { 1 } else { 2 };
+                assert_eq!(sample["stability"]["attempts"], rounds);
+                assert_eq!(sample["stability"]["successes"], rounds);
+            }
         }
         peer.await.unwrap();
     }

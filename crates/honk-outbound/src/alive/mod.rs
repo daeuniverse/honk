@@ -287,7 +287,7 @@ impl AliveDialerSet {
     }
 
     pub(crate) fn with_probe_concurrency(concurrency: usize) -> Self {
-        let probe_limit = concurrency.max(1);
+        let io_limit = concurrency.max(1);
         const TRIGGER_QUEUE_CAPACITY: usize = 256;
         let (tx, rx) = tokio::sync::mpsc::channel(TRIGGER_QUEUE_CAPACITY);
         let (health_mode, _) = tokio::sync::watch::channel(runner::HealthMode::Running);
@@ -341,8 +341,9 @@ impl AliveDialerSet {
             group_check_urls: RwLock::new(HashMap::new()),
             url_member_resolver: RwLock::new(None),
             url_check_ips: RwLock::new(HashMap::new()),
-            probe_limit,
-            probe_semaphore: Arc::new(tokio::sync::Semaphore::new(probe_limit)),
+            // Manual URL tests share the I/O gate; keep automatic sweeps at ten.
+            probe_limit: io_limit.min(10),
+            probe_semaphore: Arc::new(tokio::sync::Semaphore::new(io_limit)),
             runtime_registry: Default::default(),
         }
     }

@@ -934,6 +934,8 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 | 字段 | 取值 |
 | --- | --- |
 | 节点目标 | `{"type":"node","node_id":"<id>"}`；不接受 `members` |
+| 批量节点 | `{"type":"nodes","node_ids":["<uuid>","<uuid>"]}`；至少一个已配置的节点 ID，不得重复或带 `members` |
+| `attempt_timeout_ms` | 可选整数，范围 500–15000，默认 5000。越界返回 `422 unsupported_value`。 |
 | 组目标 | `{"type":"group","group_id":"<id>"}` |
 | 组 `members` | `"direct"`（默认）、`"leaves"` 或非空直接成员 ID 列表 |
 | `kind` | `tcp_connect`、`http` 为数据探测，仅用 TCP；`dns` 为 DNS 探测，可用 TCP、UDP 或两者。 |
@@ -963,14 +965,20 @@ HTTP `cold` 从拨号开始计时，包含适用的目标 TLS 握手，以及一
 
 | 探测预算 | 上限 |
 | --- | --- |
-| 每项任务的成员 association | 64 |
+| 每项组探测任务的成员关联数 | 64 |
 | 每项任务的结果行 | 256 |
-| 每项任务的并发测量 | 10 |
+| 每项任务的并发测量 | 最多 32，受当前代拨号上限和文件描述符预算约束 |
 | 活动任务 | 4 |
 | 排队任务 | 16 |
 | 每个目标的任务 | 1 |
 | 准备、排队与测量 | 共用 30 秒期限 |
-| 每个资源的每分钟请求数 | 唯一认证主体与全局各 30 次 |
+| 每个认证主体和全局的每分钟探测请求数 | 守护进程 30 次，进程内嵌入宿主 180 次 |
+
+批量探测按请求顺序返回结果，任务结束前会占用每个节点的探测名额。其他批次或单节点任务只要有重叠就返回 429。结果上限为 256 行，按节点数 × 传输种类数 × 地址族数计算（`any` 算两种）。例如同时使用两种传输和两个地址族的 DNS 探测最多接受 64 个节点。空列表、重复或格式错误的 ID 返回 400，未知 ID 返回 404。展开超限返回 413；若是子组展开超限，`error.details` 给出 `group_id`、脱敏后的 `group_name` 和 `max_results`（256）。
+
+每个叶子节点、传输和地址族的组合从开始尝试时单独计算 `attempt_timeout_ms`，包括等待拨号许可和 HTTP 或 DNS 往返。所有尝试仍共用 30 秒任务期限。超时行的 `state` 为 `unknown`，`error` 为 `deadline`，不降低节点健康度。大批量任务可能在所有行开始前就到期。
+
+已完成的测量更新各节点的健康和稳定度。组探测保留各成员的组级观测；使用全局目标时，另为实际测量的叶子节点记录一次。组显式指定 `check_url` 时，即使与全局 URL 相同，HTTP 样本也只用于该组。过期票据不能写回样本。
 
 最终传输 owner 的清理即使超期，也要等到结束，所以一个操作的总耗时可能超过 30 秒。限流返回 `429 rate_limited`；容量不足或 owner 不可用返回 503，两者都带正数的 `Retry-After`。
 
@@ -1598,7 +1606,7 @@ Clash listener 允许任意 CORS 来源，没有原生 API 那样的 Host 和 Or
 | GET | `/proxies/{name}` | 返回一个节点、组或 `GLOBAL` Selector。 |
 | PUT | `/proxies/{name}` | 用 `{"name":"member"}` 选择 Selector 组的直接成员；也可修改合成的 `GLOBAL` Selector。包括 Score 在内的自动组会拒绝写入。 |
 | GET | `/proxies/{name}/delay` | 使用调用方的 `?url=`，对节点或组执行按需代理延迟测试。已预热的传输会复用；每个尚未预热的可复用 session 或 QUIC 客户端都会先在临时运行时中预热，再开始计时。 |
-| GET | `/group/{name}/delay` | 使用调用方的 `?url=` 测试全部组成员，最多并发 `URLTEST_MAX_CONCURRENT`（10）次代理拨号，并以相同计时语义返回成功成员的延迟。 |
+| GET | `/group/{name}/delay` | 使用调用方的 `?url=` 测试全部组成员，最多并发 `URLTEST_MAX_CONCURRENT`（32）次代理拨号，受当前代拨号上限约束，并以相同计时语义返回成功成员的延迟。 |
 | GET | `/rules` | 每条路由返回一行。简单 matcher 使用原生 Clash rule type；组合、取反和 `must` 规则使用 `complex`，并保留完整 dae 语句。 |
 | GET | `/connections` | 返回连接快照；WebSocket 升级后改为推送快照。 |
 | DELETE | `/connections` | 关闭所有已追踪连接。 |

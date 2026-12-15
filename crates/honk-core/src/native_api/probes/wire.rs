@@ -17,10 +17,23 @@ pub(super) async fn execute(
         }
     }
     let context = &plan.context;
+    let width = honk_outbound::urltest::urltest_concurrency(&context.registry);
+    let group_id = plan
+        .result
+        .target
+        .group_id()
+        .map(|id| Uuid::parse_str(id).expect("catalog UUID"));
+    // An explicit group URL is private even if its spelling matches the global one.
+    let global = context.spec.kind != Kind::Http
+        || context
+            .group
+            .as_deref()
+            .and_then(|name| context.manager.group(name))
+            .is_none_or(|group| group.check_url.is_none());
     let mut pending = plan.attempts.iter();
     let mut running = futures::stream::FuturesUnordered::new();
     loop {
-        while running.len() < honk_outbound::urltest::URLTEST_MAX_CONCURRENT
+        while running.len() < width
             && let Some(attempt) = pending.next()
         {
             let stop = stop.clone();
@@ -31,7 +44,8 @@ pub(super) async fn execute(
                 if Instant::now() >= deadline {
                     return (attempt, Err("deadline"));
                 }
-                let outcome = attempt_wire(context, attempt, deadline, stop).await;
+                let until = deadline.min(Instant::now() + context.spec.attempt_timeout);
+                let outcome = attempt_wire(context, attempt, until, stop).await;
                 (attempt, Ok(outcome))
             });
         }
@@ -94,19 +108,26 @@ pub(super) async fn execute(
             observed_at,
             error,
         };
+        // One node sample per physical measurement, independent of member aliases.
+        let node_updated = completed
+            && global
+            && state
+                .alive_set
+                .complete_probe(&candidate.ticket, None, observation);
         for &index in &candidate.rows {
             let row = &mut plan.result.results[index];
-            let context = match &plan.context.spec.target {
-                Target::Group { group_id } => Some(GroupProbeContext {
-                    group_id: Uuid::parse_str(group_id).expect("catalog UUID"),
+            row.health_updated = if let Some(group_id) = group_id {
+                let context = GroupProbeContext {
+                    group_id,
                     member_id: Uuid::parse_str(&row.member_id).expect("catalog member UUID"),
-                }),
-                Target::Node { .. } => None,
+                };
+                completed
+                    && state
+                        .alive_set
+                        .complete_probe(&candidate.ticket, Some(context), observation)
+            } else {
+                node_updated
             };
-            row.health_updated = completed
-                && state
-                    .alive_set
-                    .complete_probe(&candidate.ticket, context, observation);
             row.state = if sample.is_some() {
                 "healthy"
             } else if completed {
