@@ -222,7 +222,7 @@ sing-box 的 `hop_interval`、`idle_session_timeout` 和 `idle_session_check_int
 普通分享連結、VMess JSON、獨立扁平 Node 反序列化和訂閱匯入都在構造完成時驗證節點。
 
 - 使用 UUID 的協定要求有效 UUID。不支援的加密方式、傳輸型別、封包 capability、flow、ALPN 上下文或埠跳躍集合，會在派生身分前被拒絕。
-- 使用 TLS 或 QUIC 的節點，`tls_pin_sha256` 格式錯誤時會在派生身分前被拒絕：分享連結被捨棄並警告，不會忽略 pin 載入。
+- 使用 TLS 或 QUIC 的節點，`tls_pin_sha256` 格式錯誤時會在派生身分前被拒絕，不會忽略 pin 載入。`node` 段、訂閱內容等節點清單會警告並略過該項；解析單一連結的 `Node::from_share_link` 直接回傳錯誤。
 - 未啟用 VLESS Encryption 時，Vision 要求 TLS 或 REALITY。直接構造的節點也不能帶空 SNI、flow 或 network，這些值本應由配接器正規化掉。
 - 訂閱格式特有的非空密碼要求仍由對應配接器執行。SOCKS 可選認證及 handler 支援的空憑據仍然有效。
 - 無效 dae 節點行和訂閱條目仍依原策略略過，有效條目保留。
