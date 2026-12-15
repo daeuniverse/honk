@@ -1298,7 +1298,15 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
             }
         });
         let recv = async |buf: &mut [u8]| {
-            let (n, sender) = relay.recv_from(buf).await.unwrap();
+            let (n, sender) = loop {
+                let (n, sender) = relay.recv_from(buf).await.unwrap();
+                // An empty `udp_check_dns` falls back to the default probe
+                // target, so health probes share this relay; skip them.
+                if buf[..n].starts_with(&[0, 0, 0, 1, 8, 8, 8, 8, 0, 53]) {
+                    continue;
+                }
+                break (n, sender);
+            };
             let packet = &buf[..n];
             assert_eq!(&packet[..8], &[0, 0, 0, 1, 198, 51, 100, 20]);
             assert_eq!(packet[8..10], destination.port().to_be_bytes());
@@ -1306,7 +1314,8 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
         };
         let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut config = config(&[]);
-        // Probe datagrams are not observations of the four application flows.
+        // Health probes (default target 8.8.8.8:53) are not observations of the
+        // four application flows; the relay `recv` skips them.
         config.global.udp_check_dns = Some(Vec::new());
         config.groups.push(honk_config::node::Group {
             name: "fallback-peer".into(),
