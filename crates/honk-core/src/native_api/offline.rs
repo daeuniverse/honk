@@ -304,20 +304,14 @@ fn capture_inner(
                 ech_paths.push(path.to_owned());
                 capture.text(path, reader).map_err(anyhow::Error::new)
             })
-            .map_err(|cause| {
-                if let Some(io) = cause
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<io::Error>())
-                {
-                    dependency_error(source, "node", io::Error::from(io.kind()))
-                } else {
-                    error(
-                        source,
-                        "node",
-                        "invalid-tls-config",
-                        "TLS configuration is invalid",
-                    )
-                }
+            .map_err(|cause| match cause.io {
+                Some(io) => dependency_error(source, "node", io),
+                None => error(
+                    source,
+                    "node",
+                    "invalid-tls-config",
+                    "TLS configuration is invalid",
+                ),
             })?;
         }
     }
