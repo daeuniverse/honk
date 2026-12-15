@@ -702,6 +702,14 @@ if [[ -n ${HONK_XDP_XSK_TEST_BIN:-} ]]; then
     for prefix in bpf::general::tests::gateway::kernel_ bpf::gateway::tests::kernel_ bpf::attachment::tests::kernel_owned_; do
         ip netns exec dut "$HONK_XDP_XSK_TEST_BIN" "$prefix" --skip kernel_gateway_dns_ --skip kernel_aux_ --ignored --test-threads=1 --nocapture | tee "$work/${prefix//::/-}.log"
     done
+    # Ignored guest tests outside the kernel_ prefixes: the BTF layout check and the
+    # copy-mode veth TX metadata wire proof (it creates its own veth pair).
+    for test in \
+        bpf::ct::tests::guest_tcp_state_layout_matches_both_gateway_hooks \
+        port::tests::tx_metadata::kernel_veth_copy_tx_metadata_wire; do
+        [[ $(ip netns exec dut "$HONK_XDP_XSK_TEST_BIN" "$test" --exact --ignored --list --format terse) == "$test: test" ]] || fail "missing ignored XSK regression: $test"
+        ip netns exec dut "$HONK_XDP_XSK_TEST_BIN" "$test" --exact --ignored --test-threads=1 --nocapture | tee "$work/xsk-${test##*::}.log"
+    done
     vlan_test=device::features::kernel_vlan_tests::kernel_vlan_no_upper_normal_failure_and_sigkill_boundaries
     [[ $(ip netns exec dut "$HONK_XDP_XSK_TEST_BIN" "$vlan_test" --exact --ignored --list --format terse) == "$vlan_test: test" ]] || fail "missing ignored XSK regression: $vlan_test"
     ip -n dut link add honkvlan0 type veth peer name honkvlan1
@@ -754,6 +762,17 @@ if [[ -n ${HONK_XDP_CORE_TEST_BIN:-} ]]; then
     retention_test=xdp::tests::retention::gateway_hold_retains_real_queued_exported_and_cq_output
     [[ $(ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$retention_test" --exact --list --format terse) == "$retention_test: test" ]] || fail "missing Core retention regression: $retention_test"
     ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$retention_test" --exact --test-threads=1 --nocapture | tee "$work/gateway-retention.log"
+    for test in \
+        xdp::tests::retention::gateway_g17_real_queued_exported_and_simulated_completion \
+        xdp::tests::retention::gateway_g17_real_scope_and_udp_pool_owners; do
+        [[ $(ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --list --format terse) == "$test: test" ]] || fail "missing ignored Core regression: $test"
+        ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --test-threads=1 --nocapture | tee "$work/${test##*::}.log"
+    done
+    name=gateway_g08_real_publication_observes_packet_and_generation_windows
+    test="xdp::tests::driven_kernel::gateway::$name"
+    [[ $(ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --list --format terse) == "$test: test" ]] || fail "missing ignored Core regression: $test"
+    mkdir "$work/$name"
+    timeout -k 5 90 ip netns exec dut env HONK_XDP_ARTIFACT_ROOT="$work/$name" "$HONK_XDP_CORE_TEST_BIN" "$test" --exact --ignored --test-threads=1 --nocapture | tee "$work/$name/result.log"
     zone_test=xdp::gateway::zones::tests::kernel_gateway_zone_startup_refuses_nft_and_legacy
     [[ $(ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$zone_test" --exact --ignored --list --format terse) == "$zone_test: test" ]] || fail "missing ignored Core regression: $zone_test"
     ip netns exec dut "$HONK_XDP_CORE_TEST_BIN" "$zone_test" --exact --ignored --test-threads=1 --nocapture | tee "$work/gateway-zone.log"
