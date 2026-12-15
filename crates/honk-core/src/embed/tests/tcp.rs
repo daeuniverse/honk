@@ -6,7 +6,13 @@ fn segment(fd: &mut UnixStream, dst: SocketAddr, seq: u32, ack: u32, flags: u8, 
     let mut packet = [0; 1500];
     let length = tcp::emit_packet(
         &mut packet,
-        "192.0.2.7".parse().unwrap(),
+        if dst.is_ipv4() {
+            "192.0.2.7"
+        } else {
+            "2001:db8::7"
+        }
+        .parse()
+        .unwrap(),
         dst.ip(),
         &tcp::Header {
             src_port: 41689,
@@ -242,6 +248,89 @@ async fn bare_tcp_admission_is_shared_across_details_and_epochs() {
         check((1 << 53) + 1, u64::MAX).await;
         engine.stop_tunnel().await.unwrap();
         check((1 << 53) + 1, u64::MAX).await;
+    }
+    engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bare_ipv6_direct_is_denied_only_in_the_disabled_capture() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::tcp::bare_ipv6_direct_is_denied_only_in_the_disabled_capture",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = EmbeddedEngine::open(options(dir.path())).await.unwrap();
+    let tcp_listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let udp = tokio::net::UdpSocket::bind("[::1]:0").await.unwrap();
+    let target = tcp_listener.local_addr().unwrap();
+    let mut datagram = [0u8; 256];
+    let len = wire::udp::emit_packet(
+        &mut datagram,
+        "[2001:db8::7]:44003".parse().unwrap(),
+        udp.local_addr().unwrap(),
+        b"bare6",
+    )
+    .unwrap();
+    for disabled in [true, false] {
+        let (mut cfg, mut peer) = pair(Protect::new());
+        cfg.disable_ipv6 = disabled;
+        engine.start_tunnel(cfg).await.unwrap();
+        let peer = tokio::task::spawn_blocking(move || {
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            peer.write_all(&datagram[..len]).unwrap();
+            segment(&mut peer, target, 100, 0, tcp::SYN, &[]);
+            let mut buf = [0; 1500];
+            let n = peer.read(&mut buf).unwrap();
+            let ip = wire::parse_ip(&buf[..n]).unwrap();
+            let (h, _) = tcp::parse(&buf[ip.payload]).unwrap();
+            assert_eq!(
+                h.flags & (tcp::SYN | tcp::ACK | tcp::RST),
+                tcp::SYN | tcp::ACK
+            );
+            segment(
+                &mut peer,
+                target,
+                101,
+                h.seq.wrapping_add(1),
+                tcp::ACK,
+                b"bare6",
+            );
+            if disabled {
+                loop {
+                    let n = peer.read(&mut buf).unwrap();
+                    let ip = wire::parse_ip(&buf[..n]).unwrap();
+                    let (h, _) = tcp::parse(&buf[ip.payload]).unwrap();
+                    if h.flags & (tcp::FIN | tcp::RST) != 0 {
+                        break;
+                    }
+                }
+            }
+            peer
+        })
+        .await
+        .unwrap();
+        let mut payload = [0; 32];
+        if disabled {
+            tokio::select! {
+                r=tcp_listener.accept()=>panic!("IPv6 TCP connected: {r:?}"),
+                r=udp.recv_from(&mut payload)=>panic!("IPv6 UDP escaped: {r:?}"),
+                ()=tokio::time::sleep(Duration::from_millis(150))=>(),
+            }
+        } else {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let (mut stream, _) = tcp_listener.accept().await.unwrap();
+                stream.read_exact(&mut payload[..5]).await.unwrap();
+                assert_eq!(&payload[..5], b"bare6");
+                let (n, _) = udp.recv_from(&mut payload).await.unwrap();
+                assert_eq!(&payload[..n], b"bare6");
+            })
+            .await
+            .unwrap();
+        }
+        engine.stop_tunnel().await.unwrap();
+        drop(peer);
     }
     engine.shutdown().await.unwrap();
 }

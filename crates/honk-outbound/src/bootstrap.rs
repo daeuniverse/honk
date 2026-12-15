@@ -7,7 +7,8 @@
 //! reach. dae solves this with `bootstrap_resolver`: a plain, direct DNS
 //! server that honk queries itself on a bypass-marked socket.
 //!
-//! [`resolve`] first offers the host to the installed [`NodeHostResolver`],
+//! An embedded network resolver owns all nonliteral physical lookups when installed.
+//! Otherwise [`resolve`] first offers the host to the installed [`NodeHostResolver`],
 //! which claims hosts aliases and node hosts explicitly routed by `subtag()`
 //! to a direct upstream. Unclaimed hosts use the configured bootstrap resolver,
 //! then `/etc/hosts` and the first numeric `/etc/resolv.conf` nameserver.
@@ -82,6 +83,75 @@ pub fn global_server() -> Option<SocketAddr> {
 /// An authoritative node server host lookup.
 pub type NodeHostLookup = futures_util::future::BoxFuture<'static, io::Result<Vec<IpAddr>>>;
 
+/// Blocking address lookup on the host's underlying network (e.g. Network.getAllByName).
+/// The host must bound its own blocking call: expiration discards, but cannot interrupt, it.
+#[cfg(feature = "socket-protect")]
+pub type NetworkResolver = Arc<dyn Fn(&str) -> io::Result<Vec<IpAddr>> + Send + Sync>;
+
+/// The active tunnel's physical family policy does not change client DNS records.
+#[inline]
+pub fn outbound_strategy(configured: DnsStrategy) -> DnsStrategy {
+    #[cfg(feature = "socket-protect")]
+    if crate::util::ProtectPolicy::ipv4_only() {
+        return DnsStrategy::Ipv4Only;
+    }
+    configured
+}
+
+/// `None` means no host authority. Once selected, even an empty or failed
+/// network answer is final; it must never resume the local DNS chain.
+#[cfg(feature = "socket-protect")]
+pub fn network_lookup(
+    host: &str,
+    strategy: DnsStrategy,
+    deadline: Option<Instant>,
+) -> Option<NodeHostLookup> {
+    let (resolve, epoch) = crate::util::ProtectPolicy::resolver()?;
+    if let Some(ip) = local_ip(host, strategy) {
+        return Some(Box::pin(std::future::ready(ip.map(|ip| vec![ip]))));
+    }
+    let strategy = outbound_strategy(strategy);
+    let host = host.to_owned();
+    Some(Box::pin(async move {
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + QUERY_TIMEOUT);
+        remaining(Some(deadline))?;
+        // Keep capacity with the blocking operation, even if its waiter goes away.
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+        let result = timeout_at(deadline, async {
+            let permit = SLOTS
+                .acquire()
+                .await
+                .expect("network resolver semaphore stays open");
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                epoch.check()?;
+                remaining(Some(deadline))?;
+                resolve(&host)
+            })
+            .await
+            .map_err(io::Error::other)?
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?;
+        epoch.check()?;
+        remaining(Some(deadline))?;
+        let mut ips = result?;
+        ips.retain(|&ip| {
+            allowed(strategy, ip)
+                && !ip.is_unspecified()
+                && !ip.is_multicast()
+                && ip != Ipv4Addr::BROADCAST
+        });
+        if ips.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("underlying network returned no usable addresses for {strategy:?}"),
+            ));
+        }
+        Ok(ips)
+    }))
+}
+
 /// Resolves node server hosts that configured DNS rules claim.
 pub trait NodeHostResolver: Send + Sync {
     /// `None` leaves `host` to the bootstrap resolver. A returned lookup is
@@ -99,18 +169,35 @@ pub fn set_node_host_resolver(resolver: Option<Arc<dyn NodeHostResolver>>) {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = resolver;
 }
 
-/// Resolve `host`, preferring a claiming [`NodeHostResolver`], then the
+/// Resolve `host` through the host network, else a claiming [`NodeHostResolver`], then the
 /// configured bootstrap resolver, then `/etc/hosts` and bypass-marked queries
 /// to the system nameserver.
 pub async fn resolve(host: &str) -> io::Result<Vec<IpAddr>> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if local_ip(bare, DnsStrategy::Both).is_none() {
+        #[cfg(feature = "socket-protect")]
+        if let Some(lookup) = network_lookup(bare, DnsStrategy::Both, None) {
+            return lookup.await;
+        }
         let resolver = NODE_HOSTS
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(lookup) = resolver.and_then(|resolver| resolver.lookup(bare)) {
-            return lookup.await;
+            let ips = lookup.await?;
+            #[cfg(feature = "socket-protect")]
+            if crate::util::ProtectPolicy::ipv4_only() {
+                let mut ips = ips;
+                ips.retain(IpAddr::is_ipv4);
+                if ips.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "node host returned no IPv4 addresses",
+                    ));
+                }
+                return Ok(ips);
+            }
+            return Ok(ips);
         }
     }
     resolve_with(global(), host).await
@@ -152,6 +239,7 @@ fn allowed(strategy: DnsStrategy, ip: IpAddr) -> bool {
 
 /// A caller pin is private to this dial, never a shared DNS answer.
 pub fn local_ip(host: &str, strategy: DnsStrategy) -> Option<io::Result<IpAddr>> {
+    let strategy = outbound_strategy(strategy);
     let host = host.trim_matches(['[', ']']);
     let ip = crate::runtime::pinned_server_address(host).or_else(|| host.parse().ok())?;
     Some(allowed(strategy, ip).then_some(ip).ok_or_else(|| {
@@ -194,6 +282,15 @@ where
             min_ttl: None,
         });
     }
+    let epoch = crate::util::current_network_epoch();
+    let strategy = outbound_strategy(strategy);
+    #[cfg(feature = "socket-protect")]
+    if let Some(lookup) = network_lookup(host, strategy, deadline) {
+        return Ok(Records {
+            ips: lookup.await?,
+            min_ttl: None,
+        });
+    }
     let servers = resolver.into_iter();
     #[cfg(feature = "socket-protect")]
     let fallback = FALLBACK.read().clone();
@@ -206,13 +303,16 @@ where
     for server in servers {
         remaining(deadline)?;
         let _guard = admit().await?;
+        epoch.check()?;
         match server.round(deadline, charge).query(host, strategy).await {
             Ok(records) if !records.ips.is_empty() => return Ok(records),
             Err(e) if terminal(&e) || e.kind() == io::ErrorKind::InvalidInput => return Err(e),
             result => tracing::debug!(?result, host, "bootstrap resolver gave no usable answer"),
         }
     }
+    epoch.check()?;
     if let Ok(contents) = tokio::fs::read_to_string("/etc/hosts").await {
+        epoch.check()?;
         let mut ips = hosts_addresses(&contents, host);
         ips.retain(|ip| allowed(strategy, *ip));
         if !ips.is_empty() {
@@ -225,10 +325,12 @@ where
         }
     }
     remaining(deadline)?;
+    epoch.check()?;
     let system = system_nameserver().await;
     remaining(deadline)?;
     let server = system.ok_or(io::ErrorKind::NotFound)?;
     let _guard = admit().await?;
+    epoch.check()?;
     let records = server.round(deadline, charge).query(host, strategy).await?;
     if records.ips.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
@@ -277,9 +379,14 @@ impl BootstrapResolver {
 
     /// Direct A and AAAA queries without resolver fallback.
     pub async fn query(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+        let strategy = outbound_strategy(DnsStrategy::Both);
+        #[cfg(feature = "socket-protect")]
+        if let Some(lookup) = network_lookup(host, strategy, None) {
+            return lookup.await;
+        }
         Ok(self
             .round(None, &|| Ok(()))
-            .query(host, DnsStrategy::Both)
+            .query(host, strategy)
             .await?
             .ips)
     }
@@ -475,6 +582,12 @@ async fn system_nameserver() -> Option<BootstrapResolver> {
 
 /// Look up ECHConfigList via HTTPS records without invoking node-host rules.
 pub async fn query_ech_config(host: &str) -> io::Result<Option<(Vec<u8>, u32)>> {
+    // An address-only host API cannot query HTTPS records. Do not discover
+    // optional ECH via an unapproved DNS socket on another network.
+    #[cfg(feature = "socket-protect")]
+    if crate::util::ProtectPolicy::resolver().is_some() {
+        return Ok(None);
+    }
     let host = host.trim_matches(['[', ']']);
     if host.parse::<IpAddr>().is_ok() {
         return Ok(None);

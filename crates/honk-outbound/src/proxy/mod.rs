@@ -27,7 +27,7 @@ mod registered;
 mod registry;
 
 pub(crate) use chain::PacketPrefix;
-pub use direct::DirectMark;
+pub use direct::{DirectMark, SocketPurpose};
 pub(crate) use error::HopIoFailure;
 #[cfg(test)]
 pub(crate) use error::io_node_failure;

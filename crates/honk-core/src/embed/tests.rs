@@ -155,6 +155,7 @@ pub(super) fn pair(p: Arc<Protect>) -> (TunnelConfig, UnixStream) {
             tun_fd: a,
             mtu: 1500,
             protector: p,
+            network_resolver: None,
             fallback_dns: vec![],
             disable_ipv6: false,
         },
@@ -1209,4 +1210,72 @@ async fn bare_udp_excess_request_is_not_silently_lowered_by_live() {
     assert_eq!(engine.state().await, "standby");
     assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
     engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn underlying_resolver_lifetime_tracks_engine_and_tunnel_rollback() {
+    use std::net::IpAddr;
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::underlying_resolver_lifetime_tracks_engine_and_tunnel_rollback",
+    ) {
+        return;
+    }
+    let v4: IpAddr = "127.0.0.1".parse().unwrap();
+    let v6: IpAddr = "::1".parse().unwrap();
+    let default: NetworkResolver = Arc::new(move |_| Ok(vec![v6, v4]));
+    let default_weak = Arc::downgrade(&default);
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path());
+    opts.network_resolver = Some(default);
+    let engine = EmbeddedEngine::open(opts).await.unwrap();
+    let lookup = || bootstrap::resolve("resolver.invalid");
+    assert_eq!(lookup().await.unwrap(), [v6, v4]);
+    let (mut bad, _bad_peer) = pair(Protect::new());
+    bad.tun_fd = std::fs::File::open("/dev/null").unwrap().into();
+    bad.disable_ipv6 = true;
+    bad.network_resolver = Some(Arc::new(|_| {
+        Err(std::io::ErrorKind::PermissionDenied.into())
+    }));
+    assert!(engine.start_tunnel(bad).await.is_err());
+    assert_eq!(lookup().await.unwrap(), [v6, v4]);
+    let (mut cfg, peer) = pair(Protect::new());
+    cfg.disable_ipv6 = true;
+    engine.start_tunnel(cfg).await.unwrap();
+    assert_eq!(lookup().await.unwrap(), [v4]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stream = honk_outbound::util::connect_outbound(
+        &format!("resolver.invalid:{}", listener.local_addr().unwrap().port()),
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stream.peer_addr().unwrap().ip(), v4);
+    drop(stream);
+    engine.stop_tunnel().await.unwrap();
+    drop(peer);
+    assert_eq!(lookup().await.unwrap(), [v6, v4]);
+    let (mut cfg, peer) = pair(Protect::new());
+    let override_resolver: NetworkResolver = Arc::new(move |_| Ok(vec![v6]));
+    let capture_weak = Arc::downgrade(&override_resolver);
+    cfg.network_resolver = Some(override_resolver);
+    cfg.disable_ipv6 = true;
+    engine.start_tunnel(cfg).await.unwrap();
+    assert!(lookup().await.is_err());
+    engine.network_changed(vec![]).await.unwrap();
+    assert!(lookup().await.is_err());
+    engine.stop_tunnel().await.unwrap();
+    drop(peer);
+    assert!(capture_weak.upgrade().is_none());
+    assert_eq!(lookup().await.unwrap(), [v6, v4]);
+    engine.shutdown().await.unwrap();
+    assert!(default_weak.upgrade().is_none());
+    assert!(
+        bootstrap::network_lookup(
+            "resolver.invalid",
+            honk_config::dns::DnsStrategy::Both,
+            None
+        )
+        .is_none()
+    );
 }

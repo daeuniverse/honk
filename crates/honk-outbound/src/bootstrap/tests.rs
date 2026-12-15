@@ -713,3 +713,168 @@ async fn network_fallback_supplies_addresses_and_https_records() {
         assert!(crate::util::socket_protection_refused(&error));
     }
 }
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn underlying_network_owns_records_and_failure_never_reopens_dns() {
+    use crate::util::ProtectPolicy;
+    if run_global_test_in_child(
+        "bootstrap::tests::underlying_network_owns_records_and_failure_never_reopens_dns",
+    ) {
+        return;
+    }
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = socket.local_addr().unwrap();
+    set_fallback_resolvers(vec![server]);
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let worker = std::thread::current().id();
+    ProtectPolicy::set_engine_resolver(Some(Arc::new(move |host| {
+        assert_ne!(worker, std::thread::current().id());
+        match host {
+            "dual.invalid" => Ok(vec![v6, v4]),
+            "v6.invalid" => Ok(vec![v6]),
+            "localhost" => Ok(Vec::new()),
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
+        }
+    })));
+    let resolver = udp(server);
+    let records = resolve_records(
+        Some(resolver),
+        "dual.invalid",
+        DnsStrategy::Ipv4Only,
+        None,
+        || std::future::ready(Ok(())),
+        &|| panic!("raw DNS charge"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(records.ips, [v4]);
+    assert_eq!(resolver.query("dual.invalid").await.unwrap(), [v6, v4]);
+    assert_eq!(query_ech_config("dual.invalid").await.unwrap(), None);
+    let requests = async {
+        assert_eq!(
+            resolve_with(None, "bad.invalid").await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            resolve_with(None, "localhost").await.unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(resolver.query("bad.invalid").await.is_err());
+        assert!(
+            resolve_records(
+                None,
+                "v6.invalid",
+                DnsStrategy::Ipv4Only,
+                None,
+                || std::future::ready(Ok(())),
+                &|| Ok(())
+            )
+            .await
+            .is_err()
+        );
+    };
+    let mut packet = [0; 512];
+    tokio::select! { biased;
+        r=socket.recv_from(&mut packet)=>panic!("underlying lookup leaked fallback datagram: {r:?}"),
+        ()=requests=>(),
+        ()=tokio::time::sleep(Duration::from_secs(1))=>panic!("host failure was not terminal"),
+    }
+    assert_eq!(
+        socket.try_recv(&mut packet).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    ProtectPolicy::set_engine_resolver(None);
+    let address = spawn_udp_stub(move |q| vec![addr_response(q, &[v4])]).await;
+    set_fallback_resolvers(vec![address]);
+    assert_eq!(resolve_with(None, "restored.invalid").await.unwrap(), [v4]);
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn underlying_lookup_obeys_deadline_and_rejects_old_network() {
+    use crate::util::{ProtectPolicy, advance_network_epoch};
+    if run_global_test_in_child(
+        "bootstrap::tests::underlying_lookup_obeys_deadline_and_rejects_old_network",
+    ) {
+        return;
+    }
+    let (started, mut entered) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    ProtectPolicy::set_engine_resolver(Some(Arc::new(move |_| {
+        started.send(()).unwrap();
+        wait.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+    })));
+    let old = tokio::spawn(resolve("held.invalid"));
+    entered.recv().await.unwrap();
+    advance_network_epoch();
+    release.send(()).unwrap();
+    assert_eq!(
+        old.await.unwrap().unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    let deadline = Instant::now() + Duration::from_millis(75);
+    let error = resolve_records(
+        None,
+        "slow.invalid",
+        DnsStrategy::Both,
+        Some(deadline),
+        || std::future::ready(Ok(())),
+        &|| Ok(()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(Instant::now() < deadline + Duration::from_millis(500));
+    release.send(()).unwrap();
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn tunnel_family_policy_applies_to_bootstrap_wire_and_node_claims() {
+    use crate::util::{ProtectPolicy, SocketProtector, set_protect_policy};
+    if run_global_test_in_child(
+        "bootstrap::tests::tunnel_family_policy_applies_to_bootstrap_wire_and_node_claims",
+    ) {
+        return;
+    }
+    struct Network;
+    impl SocketProtector for Network {
+        fn protect(&self, _: std::os::fd::RawFd) -> io::Result<()> {
+            panic!("loopback resolver is exempt")
+        }
+    }
+    impl NodeHostResolver for Network {
+        fn lookup(&self, host: &str) -> Option<NodeHostLookup> {
+            let mut addresses = vec![IpAddr::V6(Ipv6Addr::LOCALHOST)];
+            if host == "dual.invalid" {
+                addresses.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            }
+            Some(Box::pin(std::future::ready(Ok(addresses))))
+        }
+    }
+    let (send, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let server = spawn_udp_stub(move |q| {
+        send.send(qtype(q)).unwrap();
+        vec![addr_response(q, &[v6, v4])]
+    })
+    .await;
+    set_node_host_resolver(Some(Arc::new(Network)));
+    ProtectPolicy::Active(Arc::new(Network)).install(None, true);
+    assert_eq!(resolve("dual.invalid").await.unwrap(), [v4]);
+    assert!(resolve("v6.invalid").await.is_err());
+    assert_eq!(udp(server).query("dual.invalid").await.unwrap(), [v4]);
+    assert_eq!(seen.try_recv().unwrap(), 1);
+    assert!(seen.try_recv().is_err());
+    set_protect_policy(ProtectPolicy::Inactive);
+    assert_eq!(resolve("dual.invalid").await.unwrap(), [v6, v4]);
+    assert_eq!(udp(server).query("dual.invalid").await.unwrap(), [v4, v6]);
+}

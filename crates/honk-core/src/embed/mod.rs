@@ -20,6 +20,7 @@ use honk_outbound::{
     bootstrap,
     util::{ProtectPolicy, set_protect_policy},
 };
+pub use honk_outbound::{bootstrap::NetworkResolver, proxy::SocketPurpose};
 use live::Live;
 use logging::Binding;
 use std::{
@@ -52,6 +53,7 @@ impl Drop for ProcessLease {
         bootstrap::set_global(None);
         bootstrap::set_fallback_resolvers(Vec::new());
         set_protect_policy(ProtectPolicy::Inactive);
+        ProtectPolicy::set_engine_resolver(None);
         OPEN.store(false, Ordering::Release);
     }
 }
@@ -308,6 +310,8 @@ impl EmbeddedEngine {
             }
         }
         let lease = ProcessLease::acquire()?;
+        // Install before any startup subscription work. The lease owns rollback.
+        ProtectPolicy::set_engine_resolver(options.network_resolver.take());
         let (mut options, db, notices) = tokio::task::spawn_blocking(move || {
             options.canonicalize_paths().map_err(|_| {
                 EmbedStartError::internal("cannot resolve the embedded configuration paths")

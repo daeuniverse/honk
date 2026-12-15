@@ -54,6 +54,9 @@ pub struct EmbedOptions {
     pub data_dir: PathBuf,
     pub initial_config: PathBuf,
     pub fallback_dns: Vec<SocketAddr>,
+    /// Blocking underlying-network lookup, including startup and standby downloads.
+    /// An error or empty answer is final: no system or fallback DNS retry.
+    pub network_resolver: Option<super::NetworkResolver>,
     pub worker_threads: usize,
     pub max_blocking_threads: usize,
     pub thread_hooks: ThreadHooks,
@@ -78,6 +81,7 @@ impl EmbedOptions {
             data_dir,
             initial_config: initial_config.into(),
             fallback_dns: Vec::new(),
+            network_resolver: None,
             worker_threads: 2,
             max_blocking_threads: 16,
             thread_hooks: ThreadHooks::default(),
@@ -115,7 +119,10 @@ pub struct TunnelConfig {
     pub mtu: u16,
     pub protector: Arc<dyn honk_outbound::util::SocketProtector>,
     pub fallback_dns: Vec<SocketAddr>,
-    /// If true, answer tunnel clients' AAAA questions with NODATA. Does not disable IPv6 sockets.
+    /// Override the engine resolver for this capture. None inherits the engine default.
+    pub network_resolver: Option<super::NetworkResolver>,
+    /// Return NODATA for client AAAA, resolve outbound names as IPv4 only,
+    /// and refuse physical IPv6 sockets until the tunnel retires.
     pub disable_ipv6: bool,
 }
 

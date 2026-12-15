@@ -304,3 +304,53 @@ async fn network_policy_refuses_download() {
     }));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn download_network_resolver_is_authoritative_even_for_localhost() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_SOCKET_PROTECT_TEST_CHILD",
+        "marked_http::tests::download_network_resolver_is_authoritative_even_for_localhost",
+    ) {
+        return;
+    }
+    use honk_outbound::{bootstrap, util::ProtectPolicy};
+    let fallback = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    bootstrap::set_fallback_resolvers(vec![fallback.local_addr().unwrap()]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let client = super::Client::plain();
+    let uri = |host: &str| {
+        format!("http://{host}:{port}/subscription")
+            .parse::<http::Uri>()
+            .unwrap()
+    };
+    ProtectPolicy::set_engine_resolver(Some(std::sync::Arc::new(|name| match name {
+        "file.invalid" => Ok(vec!["127.0.0.1".parse().unwrap()]),
+        "localhost" => Ok(vec![]),
+        _ => Err(std::io::ErrorKind::PermissionDenied.into()),
+    })));
+    let deadline = Duration::from_secs(1);
+    drop(
+        client
+            .connect(&uri("file.invalid"), deadline)
+            .await
+            .unwrap(),
+    );
+    drop(listener.accept().await.unwrap());
+    for name in ["localhost", "geodata.invalid"] {
+        let failure = tokio::time::timeout(deadline, client.connect(&uri(name), deadline))
+            .await
+            .unwrap();
+        assert!(failure.is_err(), "host resolution failure was ignored");
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fallback.try_recv(&mut [0; 512]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

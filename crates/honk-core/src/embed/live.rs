@@ -251,7 +251,7 @@ impl Live {
             return Err(EmbedStartError::budget(self.limit));
         }
         let preceding = std::mem::replace(&mut self.fallback, cfg.fallback_dns);
-        set_protect_policy(ProtectPolicy::Active(cfg.protector));
+        ProtectPolicy::Active(cfg.protector).install(cfg.network_resolver, cfg.disable_ipv6);
         bootstrap::set_fallback_resolvers(self.fallback.clone());
         let start = async {
             self.flush()
@@ -308,7 +308,10 @@ impl Live {
             unreachable!()
         };
         self.coordinator.cancel_geodata_downloads().await;
-        let (plane, worker, cleanup) = tunnel.stop().await?;
+        let (plane, worker, cleanup) = tunnel.stop().await.inspect_err(|_| {
+            // A panicked supervisor may have missed its normal policy reset.
+            set_protect_policy(ProtectPolicy::Inactive);
+        })?;
         self.capture = Some(Capture::Standby(Standby::start(plane)));
         let usage = self.state.flush_usage().await;
         let net = self.flush().await;

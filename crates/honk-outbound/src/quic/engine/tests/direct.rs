@@ -1008,3 +1008,48 @@ async fn dropping_unfinished_reader_stops_only_its_peer_stream() {
     })
     .await;
 }
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn direct_udp_transport_obeys_physical_socket_purpose() {
+    use crate::proxy::SocketPurpose;
+    use crate::util::{ProtectPolicy, SocketProtector, socket_protection_refused};
+    if crate::bootstrap::run_global_test_in_child(
+        "quic::engine::tests::direct::direct_udp_transport_obeys_physical_socket_purpose",
+    ) {
+        return;
+    }
+    struct Reject;
+    impl SocketProtector for Reject {
+        fn protect(&self, _: std::os::fd::RawFd) -> io::Result<()> {
+            panic!("missing purpose")
+        }
+        fn protect_for(&self, _: std::os::fd::RawFd, purpose: SocketPurpose) -> io::Result<()> {
+            Err(match purpose {
+                SocketPurpose::ProxyOrControl => io::ErrorKind::PermissionDenied,
+                SocketPurpose::AppDirect => io::ErrorKind::Unsupported,
+                SocketPurpose::RuleDirect => {
+                    panic!("QUIC DirectUdp is not a direct policy decision")
+                }
+            }
+            .into())
+        }
+    }
+    ProtectPolicy::Active(Arc::new(Reject)).install(None, true);
+    let peer = "192.0.2.1:443".parse().unwrap();
+    let ctrl = DirectUdp::bind(peer).await.err().unwrap();
+    assert!(socket_protection_refused(&ctrl));
+    assert_eq!(ctrl.kind(), io::ErrorKind::PermissionDenied);
+    let dns = SocketPurpose::AppDirect
+        .scope(DirectUdp::bind(peer))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(dns.kind(), io::ErrorKind::Unsupported);
+    assert!(socket_protection_refused(&dns));
+    let v6 = DirectUdp::bind("[::1]:443".parse().unwrap())
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(v6.kind(), io::ErrorKind::AddrNotAvailable);
+}
