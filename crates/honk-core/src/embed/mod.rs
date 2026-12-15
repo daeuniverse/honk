@@ -295,6 +295,18 @@ impl EmbeddedEngine {
         mut options: EmbedOptions,
         main: tokio::runtime::Handle,
     ) -> Result<Self, EmbedStartError> {
+        for timeout in [options.udp_unreplied_timeout, options.udp_replied_timeout] {
+            if timeout.is_zero()
+                || timeout.as_nanos() > i64::MAX as u128
+                || std::time::Instant::now().checked_add(timeout).is_none()
+            {
+                return Err(EmbedStartError::ConfigInvalid {
+                    revision: None,
+                    summary: "UDP reply-idle timeouts must be positive and representable".into(),
+                    diagnostics: Vec::new(),
+                });
+            }
+        }
         let lease = ProcessLease::acquire()?;
         let (mut options, db, notices) = tokio::task::spawn_blocking(move || {
             options.canonicalize_paths().map_err(|_| {

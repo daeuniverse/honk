@@ -69,7 +69,7 @@ async fn unfunded_terminal_preserves_udp_payload_and_marks_only_its_flow() {
     let budget = MemoryBudget::new(4 << 20);
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(SystemUdpReplySocketFactory),
             budget.clone(),
         )
@@ -136,7 +136,7 @@ async fn native_udp_observation_charge_follows_the_last_endpoint_owner() {
     let budget = MemoryBudget::new(4 << 20);
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(SystemUdpReplySocketFactory),
             Arc::clone(&budget),
         )

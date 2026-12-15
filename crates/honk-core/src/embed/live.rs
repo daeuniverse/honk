@@ -3,6 +3,7 @@ use crate::{
     control::{
         EnginePhase, ResourceBudget,
         embedded::{Background, Command, Standby},
+        udp_endpoint::ReplyIdle,
     },
     ebpf::{PnameSupport, userspace::UserspaceBackend},
     native_api::{
@@ -44,7 +45,7 @@ pub(super) struct Live {
     fallback: Vec<std::net::SocketAddr>,
     gate: Arc<AtomicBool>,
     pub(super) suppress_client_aaaa: Arc<AtomicBool>,
-    udp_capacity: usize,
+    udp: (usize, ReplyIdle),
     limit: usize,
     store: Arc<crate::native_api::store::DbStore>,
 }
@@ -168,10 +169,6 @@ impl Live {
             .await;
         let (stop_probes, rx) = watch::channel(false);
         let probes = observation.probes.start(state.clone(), rx);
-        let limit = options.tun_memory_budget_bytes;
-        let udp_capacity = options
-            .max_udp_endpoints
-            .min(plane.packet_udp_capacity(limit, limit));
         let router = crate::native_api::router_in_process(state.clone());
         Ok(Self {
             state,
@@ -187,8 +184,14 @@ impl Live {
             coordinator,
             probes,
             stop_probes,
-            udp_capacity,
-            limit,
+            udp: (
+                options.max_udp_endpoints,
+                ReplyIdle {
+                    unreplied: options.udp_unreplied_timeout,
+                    replied: options.udp_replied_timeout,
+                },
+            ),
+            limit: options.tun_memory_budget_bytes,
         })
     }
     pub(super) fn phase(&self) -> &'static str {
@@ -244,7 +247,7 @@ impl Live {
                 &[],
             ));
         }
-        if self.udp_capacity == 0 || self.limit == 0 {
+        if self.limit == 0 {
             return Err(EmbedStartError::budget(self.limit));
         }
         let preceding = std::mem::replace(&mut self.fallback, cfg.fallback_dns);
@@ -268,7 +271,7 @@ impl Live {
                 (cfg.tun_fd, cfg.mtu),
                 cfg.disable_ipv6
                     .then(|| Arc::clone(&self.suppress_client_aaaa)),
-                self.udp_capacity,
+                self.udp,
                 self.limit,
                 self.gate.clone(),
                 events,

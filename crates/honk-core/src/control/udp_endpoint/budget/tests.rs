@@ -18,7 +18,7 @@ fn static_price_is_the_exact_root_debit_and_zero_is_not_admission() {
         assert!(price > previous);
         previous = price;
     }
-    for n in [1, 3, 7, 896, 897, 1024, embedded] {
+    for n in [1, 3, 7, 256, 896, 897, 1024, embedded] {
         let fixed = PoolMemory::new(n, root.clone()).unwrap();
         let price = PoolMemory::static_bytes_for(n).unwrap();
         assert_eq!(root.used(), price);
@@ -55,7 +55,7 @@ fn large_capture_udp_is_price_limited_and_starts_without_map_entries() {
         previous = n;
         let region = Region::new(&INSTRUMENTED_SYSTEM);
         let pool = UdpEndpointPool::with_packet_reply_factory(
-            n,
+            (n, None),
             Arc::new(SystemUdpReplySocketFactory),
             Arc::clone(&root),
         )
@@ -214,7 +214,7 @@ async fn live_udp_cap_protects_tcp_and_refunds_original_owners() {
     let driver = tokio::spawn(owner.run());
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1024,
+            (1024, None),
             Arc::new(SystemUdpReplySocketFactory),
             budget.clone(),
         )
@@ -286,7 +286,7 @@ async fn live_udp_cap_protects_tcp_and_refunds_original_owners() {
 async fn completed_tasks_keep_live_credit_until_join_and_root_refusal_refunds_it() {
     let root = MemoryBudget::new(384 << 20);
     let pool = UdpEndpointPool::with_packet_reply_factory(
-        1,
+        (1, None),
         Arc::new(SystemUdpReplySocketFactory),
         root.clone(),
     )

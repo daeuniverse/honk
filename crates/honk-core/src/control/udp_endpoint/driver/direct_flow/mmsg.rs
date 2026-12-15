@@ -76,7 +76,7 @@ impl DirectUdpFlow {
             for cell in self.rx.iter_mut().skip(start) {
                 Self::check_peer(&self.context, cell)?;
             }
-            if count != 0 {
+            if count != 0 && self.context.bare_idle.is_none() {
                 self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
             }
             return Ok(());
@@ -115,7 +115,7 @@ impl DirectUdpFlow {
         for buffer in buffers.free.drain(at..at + n) {
             self.rx.push_back(buffer);
         }
-        if n != 0 {
+        if n != 0 && self.context.bare_idle.is_none() {
             self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
         }
         Ok(())

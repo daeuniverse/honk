@@ -27,7 +27,14 @@ pub(super) fn options(dir: &Path) -> EmbedOptions {
     if !entry.exists() {
         std::fs::write(&entry,format!("global {{\n nfqueue_enable: false\n data_dir: '{}'\n dial_mode: ip\n}}\nexperimental {{ native_api {{ enabled: true\n config_write: true }} }}\nrouting {{ fallback: direct }}\n",dir.display())).unwrap();
     }
-    EmbedOptions::new(dir, &entry)
+    let mut options = EmbedOptions::new(dir, &entry);
+    // The lifecycle fixtures also run under small CI descriptor limits.
+    let (soft, _) =
+        nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE).unwrap();
+    let available =
+        crate::control::ResourceBudget::for_nofile(usize::try_from(soft).unwrap_or(usize::MAX));
+    options.max_udp_endpoints = options.max_udp_endpoints.min(available.udp_endpoints);
+    options
 }
 async fn send(
     router: &Router,
@@ -1161,4 +1168,45 @@ fn log_level_rebinds_file_ring_and_host_layer() {
         }
         rt.shutdown().unwrap();
     }
+}
+
+#[tokio::test]
+async fn bare_udp_invalid_windows_precede_runtime_and_path_setup() {
+    for duration in [Duration::ZERO, Duration::MAX] {
+        for before_reply in [false, true] {
+            let mut opts = EmbedOptions::new(".", "unused");
+            if before_reply {
+                opts.udp_unreplied_timeout = duration;
+            } else {
+                opts.udp_replied_timeout = duration;
+            }
+            assert!(
+                matches!(EmbeddedEngine::open(opts).await, Err(EmbedStartError::ConfigInvalid { summary, .. }) if summary.contains("UDP reply-idle"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn bare_udp_excess_request_is_not_silently_lowered_by_live() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::bare_udp_excess_request_is_not_silently_lowered_by_live",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut opts = options(dir.path());
+    opts.max_udp_endpoints = usize::MAX;
+    let engine = EmbeddedEngine::open(opts).await.unwrap();
+    let (cfg, mut peer) = pair(Protect::new());
+    let err = engine.start_tunnel(cfg).await.unwrap_err();
+    assert!(
+        matches!(err, EmbedStartError::ResourceBudget {ref summary, ..}
+        if summary.contains(&usize::MAX.to_string()) && summary.contains("FD/resource")),
+        "{err}"
+    );
+    assert_eq!(engine.state().await, "standby");
+    assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+    engine.shutdown().await.unwrap();
 }

@@ -1110,24 +1110,32 @@ impl UdpEndpointPool {
         let cancellation = self.cancel_epoch.subscribe();
         let initializer_guard = UdpInitializerGuard::new(Arc::clone(self));
         drop(epoch_gate);
-        let endpoint_permit = match self.endpoint_slots.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
+        let name_bytes = raw_dns_route.as_ref().map_or(0, |route| match route {
+            RawDnsRoute::Group(name) | RawDnsRoute::FallbackGroup(name) => name.len(),
+            RawDnsRoute::Direct(_) | RawDnsRoute::FallbackDirect(_) => 0,
+        });
+        let admission = self
+            .endpoint_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))
+            .and_then(|slot| {
+                self.reserve_entry_memory(name_bytes)
+                    .map(|memory| (slot, memory))
+            });
+        let (endpoint_permit, memory) = match admission {
+            Ok(pair) => pair,
+            Err(error) => {
+                drop(vacant);
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && data.len() <= self.global_payload_bytes.available_permits()
+                {
+                    self.evict_idle(reservation_epoch, name_bytes);
+                }
                 stats.record_udp_capacity_rejection();
                 return EndpointReservation::CapacityRejected;
             }
         };
-        let memory =
-            match self.reserve_entry_memory(raw_dns_route.as_ref().map_or(0, |route| match route {
-                RawDnsRoute::Group(name) | RawDnsRoute::FallbackGroup(name) => name.len(),
-                RawDnsRoute::Direct(_) | RawDnsRoute::FallbackDirect(_) => 0,
-            })) {
-                Ok(memory) => memory,
-                Err(_) => {
-                    stats.record_udp_capacity_rejection();
-                    return EndpointReservation::CapacityRejected;
-                }
-            };
         let flow_slots = Arc::new(Semaphore::new(FLOW_QUEUE_CAPACITY));
         let first = match self.make_packet_at(data, &flow_slots, enqueued_at) {
             Ok(packet) => packet,

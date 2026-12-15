@@ -17,6 +17,7 @@ pub(super) fn is_local_reply_error(error: &io::Error) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn receive_loop(
     endpoint: Arc<UdpEndpoint>,
+    bare_idle: Option<ReplyIdle>,
     reply_socket: Arc<ReplySocket>,
     foreign_replies: Arc<ForeignReplySockets>,
     client_addr: SocketAddr,
@@ -27,14 +28,19 @@ pub(super) async fn receive_loop(
 ) -> io::Result<()> {
     let transport = endpoint.flow_transport().expect("private flow transport");
     let mut slot = honk_outbound::proxy::DatagramSlot::new(super::super::budget::RECEIVE_BYTES);
-    let reply_idle_timeout = tokio::time::sleep(REPLY_IDLE_TIMEOUT);
+    let mut due = tokio::time::Instant::now() + ReplyIdle::window(bare_idle, false);
+    let reply_idle_timeout = tokio::time::sleep_until(due);
     tokio::pin!(reply_idle_timeout);
     loop {
-        let last_wait_start = tokio::time::Instant::now();
+        if bare_idle.is_none() {
+            due = tokio::time::Instant::now() + REPLY_IDLE_TIMEOUT;
+        } else if tokio::time::Instant::now() >= due {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
+        }
         let received = tokio::select! {
             biased;
             packet = transport.recv_packets(std::slice::from_mut(&mut slot)) => Some(packet),
-            _ = reply_idle_elapsed(reply_idle_timeout.as_mut(), last_wait_start) => None,
+            _ = reply_idle_elapsed(reply_idle_timeout.as_mut(), due) => None,
         };
         let (payload, source) = match received {
             Some(Ok(1)) => match slot.take_packet()? {
@@ -50,6 +56,10 @@ pub(super) async fn receive_loop(
         let Some(source) = endpoint.accept_reply(source, client_addr, client_dst)? else {
             continue;
         };
+        let _delivery = bare_idle
+            .map(|_| endpoint.begin_delivery())
+            .transpose()
+            .map_err(local_reply_error)?;
         let foreign;
         let reply_socket = if source == client_dst {
             reply_socket.as_ref()
@@ -89,6 +99,9 @@ pub(super) async fn receive_loop(
             &outbound_tracker,
             monotonic_nanos(),
         );
+        if let Some(idle) = bare_idle {
+            due = tokio::time::Instant::now() + idle.replied;
+        }
     }
 }
 

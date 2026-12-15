@@ -523,6 +523,7 @@ async fn quic_stall_terminal_invalidates_aggregate_without_changing_alive_conges
     let (first_ack, ack) = oneshot::channel();
     let terminal = super::super::run_endpoint_driver(
         UdpDriverContext {
+            bare_idle: None,
             endpoint: Arc::clone(&endpoint),
             queue_rx,
             reply_socket: ReplySocket::loopback(ScopeId::HOST).await,

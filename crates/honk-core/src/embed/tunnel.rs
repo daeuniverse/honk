@@ -100,7 +100,7 @@ impl Tunnel {
         plane: &mut Option<ControlPlane>,
         (fd, mtu): (std::os::fd::OwnedFd, u16),
         suppress_client_aaaa: Option<Arc<AtomicBool>>,
-        capacity: usize,
+        udp: (usize, crate::control::udp_endpoint::ReplyIdle),
         limit: usize,
         gate: Arc<AtomicBool>,
         events: Arc<TunnelEvents>,
@@ -117,11 +117,15 @@ impl Tunnel {
         .map_err(|_| EmbedStartError::budget(limit))?;
         let id = scope.scope();
         let (endpoints, mut owner, drivers) =
-            match PacketEndpoints::start_bare(plane, (scope, owner), capacity).await {
+            match PacketEndpoints::start_bare(plane, (scope, owner), udp).await {
                 Ok(parts) => parts,
-                Err(_) => {
+                Err(error) => {
                     return Err(if budget.used() == 0 {
-                        EmbedStartError::budget(limit)
+                        EmbedStartError::ResourceBudget {
+                            summary: error.to_string(),
+                            requested_bytes: None,
+                            limit_bytes: Some(limit),
+                        }
                     } else {
                         EmbedStartError::internal("failed packet startup retained memory")
                     });
@@ -208,6 +212,10 @@ impl Tunnel {
         let start = async {
             ready.await?;
             owner.bare_ready().await?;
+            // Check after the pump and both Direct reactors are actually funded.
+            if limit - budget.used() < 4 << 20 {
+                return Err(std::io::Error::from(std::io::ErrorKind::OutOfMemory).into());
+            }
             gate.store(true, Ordering::Release);
             endpoints.capture_ready()?;
             activate

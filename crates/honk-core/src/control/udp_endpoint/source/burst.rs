@@ -207,12 +207,12 @@ impl<'a> SourceBurst<'a> {
                 }
                 Err(failure) => failure,
             };
-            let len = self.packets.pop_front().unwrap().data.len();
+            let packet = self.packets.pop_front().unwrap();
             if let Err(failure) = settle_send(
                 endpoint,
                 stats,
                 tracker,
-                len,
+                packet.data.len(),
                 false,
                 None,
                 Err(failure),

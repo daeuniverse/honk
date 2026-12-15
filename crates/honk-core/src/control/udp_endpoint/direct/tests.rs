@@ -329,8 +329,12 @@ async fn direct_watch_and_buffer_credit_follow_the_live_pool() {
     let scope = &device.scopes[device.index];
     let root = scope.budget();
     let pool = Arc::new(
-        UdpEndpointPool::with_packet_reply_factory(2, Arc::new(Reply(sender, dst)), root.clone())
-            .unwrap(),
+        UdpEndpointPool::with_packet_reply_factory(
+            (2, None),
+            Arc::new(Reply(sender, dst)),
+            root.clone(),
+        )
+        .unwrap(),
     );
     let cap = pool.live_cap.as_ref().unwrap().clone();
     let queue = scope.direct_udp_queue().unwrap();
@@ -381,8 +385,12 @@ pub(in crate::control) async fn run_exchange(
         return;
     }
     let pool = Arc::new(
-        UdpEndpointPool::with_packet_reply_factory(2, Arc::new(Reply(sender, dst)), budget.clone())
-            .unwrap(),
+        UdpEndpointPool::with_packet_reply_factory(
+            (2, None),
+            Arc::new(Reply(sender, dst)),
+            budget.clone(),
+        )
+        .unwrap(),
     );
     let (socket, endpoint) = direct_endpoint(&scope, &pool, dst).await;
     let stats = Arc::new(StatsManager::new());
@@ -872,8 +880,12 @@ async fn blocked_worker_exchange() {
         return;
     }
     let pool = Arc::new(
-        UdpEndpointPool::with_packet_reply_factory(2, Arc::new(Reply(sender, dst)), budget.clone())
-            .unwrap(),
+        UdpEndpointPool::with_packet_reply_factory(
+            (2, None),
+            Arc::new(Reply(sender, dst)),
+            budget.clone(),
+        )
+        .unwrap(),
     );
     let stats = Arc::new(StatsManager::new());
     let (tx, mut removed) = mpsc::channel(2);
@@ -1082,5 +1094,110 @@ async fn xdp_direct_only_credits_registered_peer_after_publication() {
 async fn tun_direct_scalar_retains_order_and_scope_on_one_and_four_queues() {
     for queues in [1, 4] {
         exchange(queues, false, None).await;
+    }
+}
+
+#[tokio::test]
+async fn bare_udp_direct_mmsg_uses_delivered_reply_deadlines() {
+    use crate::control::netstack::capture_scope_with_output;
+    for (before, after, bare) in [(10, 30, true), (40, 3, true), (120, 120, false)] {
+        let root = MemoryBudget::new(24 << 20);
+        let (scope, owner) =
+            capture_scope_with_output(1500, 1, 64, 1500, TxCaps::NONE, &root).unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dst = peer.local_addr().unwrap();
+        let idle = bare.then_some(ReplyIdle {
+            unreplied: Duration::from_secs(before),
+            replied: Duration::from_secs(after),
+        });
+        let pool = UdpEndpointPool::with_packet_reply_factory(
+            (2, idle),
+            Arc::new(Reply(scope.datagram_sender(dst), dst)),
+            root.clone(),
+        )
+        .unwrap();
+        let pool = Arc::new(pool);
+        let cap = pool.live_cap.clone().unwrap();
+        let mut drivers = vec![owner.hand_off()];
+        drivers[0].udp_live_cap = Some(cap.clone());
+        PacketDriver::prepare_tun_direct(&mut drivers, &root)
+            .unwrap()
+            .unwrap();
+        let mut device = Device {
+            epoll: None,
+            index: 0,
+            drivers,
+            scopes: vec![scope.clone()],
+            owners: vec![owner],
+        };
+        let now = Instant::now();
+        let stats = Arc::new(StatsManager::new());
+        let mut flows = Vec::new();
+        for port in [41111, 41112] {
+            let client = SocketAddr::from(([192, 0, 2, 1], port));
+            let (socket, endpoint) = direct_endpoint(&scope, &pool, dst).await;
+            let mut lease = super::super::tests::reserve_lease(
+                &pool,
+                &stats,
+                scope.scope(),
+                client,
+                dst,
+                b"first",
+            );
+            let reply = Arc::new(pool.create_reply_socket(scope.scope(), dst, None).unwrap());
+            let mut handle = pool.spawn_driver(
+                scope.scope(),
+                client,
+                dst,
+                lease.generation(),
+                lease.decision_token(),
+                endpoint.clone(),
+                lease.take_queue_receiver().unwrap(),
+                reply,
+                Arc::new(honk_outbound::alive::AliveDialerSet::new()),
+                stats.clone(),
+                stats.outbound_tracker("direct", crate::stats::OutboundKind::Node),
+            );
+            device.tick_at(now);
+            handle.wait_ready().await.unwrap();
+            assert!(lease.commit_ready(endpoint.clone()));
+            handle.start(lease.take_first().unwrap()).unwrap();
+            device.tick_at(now);
+            handle.wait_first_ack().await.unwrap();
+            let (_, addr) = peer.recv_from(&mut [0; 32]).await.unwrap();
+            flows.push((socket, endpoint, addr));
+        }
+        let [(sa, a, aa), (sb, b, ab)] = <[_; 2]>::try_from(flows).ok().unwrap();
+        assert!(cap.used() > budget::RECEIVE_BYTES && cap.used() <= cap.limit());
+        eprintln!("direct drivers=2 live={} root={}", cap.used(), root.used());
+        let foreign = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        if bare {
+            foreign.send_to(b"filtered", aa).await.unwrap();
+        }
+        peer.send_to(b"reply", ab).await.unwrap();
+        let reply_at = now + Duration::from_secs(2);
+        for _ in 0..8 {
+            device.tick_at(reply_at);
+        }
+        assert!(!a.has_reply() && b.has_reply());
+        let mut expiry = [
+            (now + Duration::from_secs(before), &a),
+            (reply_at + Duration::from_secs(after), &b),
+        ];
+        expiry.sort_by_key(|(due, _)| *due);
+        for (due, endpoint) in expiry {
+            device.tick_at(due - Duration::from_millis(1));
+            assert!(!endpoint.retired());
+            device.tick_at(due + Duration::from_millis(1));
+            assert!(
+                endpoint.retired(),
+                "Direct reply-idle window missed: {before}/{after}"
+            );
+        }
+        drop((sa, a, sb, b, scope));
+        assert!(pool.shutdown().await.joined);
+        drop(pool);
+        device.stop().await;
+        assert_eq!((cap.used(), root.used()), (0, 0));
     }
 }

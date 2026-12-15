@@ -106,7 +106,7 @@ impl Fixture {
         }
         let pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(
-                8,
+                (8, None),
                 Arc::new(Reply(sender, dst)),
                 scope.budget(),
             )

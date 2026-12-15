@@ -11,7 +11,7 @@ use super::netstack::{
 };
 use super::task_registry::TaskRegistry;
 use super::udp_endpoint::{
-    DatagramPayload, EndpointReservation, FundedDatagram, RawDnsRoute, ReplySocketFd,
+    DatagramPayload, EndpointReservation, FundedDatagram, RawDnsRoute, ReplyIdle, ReplySocketFd,
     UdpEndpointPool, UdpInitLease, UdpReplySocketFactory,
 };
 use super::{ControlPlane, TcpAdmissionGuard};
@@ -532,7 +532,7 @@ impl PacketEndpoints {
         let (endpoints, mut owner, _) = Self::start(
             &mut Some(plane),
             scopes,
-            udp_capacity,
+            (udp_capacity, None),
             false,
             None,
             ScopeId::HOST,
@@ -579,7 +579,7 @@ impl PacketEndpoints {
         let started = Self::start(
             &mut plane,
             scopes,
-            udp_capacity,
+            (udp_capacity, None),
             true,
             prepared_dns_addresses,
             standalone_dns_scope,
@@ -592,16 +592,16 @@ impl PacketEndpoints {
     pub(crate) async fn start_bare(
         plane: &mut Option<ControlPlane>,
         scope: (PacketScope, PacketOwner),
-        udp_capacity: usize,
+        (capacity, idle): (usize, ReplyIdle),
     ) -> anyhow::Result<(Self, PacketEndpointOwner, Vec<PacketDriver>)> {
         let id = scope.0.scope();
-        Self::start(plane, vec![scope], udp_capacity, true, None, id).await
+        Self::start(plane, vec![scope], (capacity, Some(idle)), true, None, id).await
     }
 
     async fn start<P: Into<PacketRealmPlan>>(
         plane: &mut Option<ControlPlane>,
         plans: Vec<P>,
-        udp_capacity: usize,
+        udp: (usize, Option<ReplyIdle>),
         driven: bool,
         prepared_dns_addresses: Option<PreparedDnsBind>,
         standalone_dns_scope: ScopeId,
@@ -651,7 +651,7 @@ impl PacketEndpoints {
             plane,
             &mut scopes,
             realms,
-            udp_capacity,
+            udp,
             driven,
             prepared_dns_addresses,
             standalone_dns_scope,
@@ -671,7 +671,7 @@ impl PacketEndpoints {
         owner_plane: &mut Option<ControlPlane>,
         pending_scopes: &mut Vec<(PacketScope, PacketOwner)>,
         realms: Vec<PacketRealm>,
-        udp_capacity: usize,
+        (udp_capacity, bare_idle): (usize, Option<ReplyIdle>),
         driven: bool,
         prepared_dns_addresses: Option<PreparedDnsBind>,
         standalone_dns_scope: ScopeId,
@@ -688,7 +688,8 @@ impl PacketEndpoints {
         );
         anyhow::ensure!(
             udp_capacity != 0 && udp_capacity <= plane.resource_budget.udp_endpoints,
-            "invalid shared UDP endpoint capacity"
+            "requested {udp_capacity} UDP endpoints; FD/resource budget permits 1..={}",
+            plane.resource_budget.udp_endpoints
         );
         let budget = scopes[0].0.budget();
         for (index, realm) in realms.iter().enumerate() {
@@ -771,22 +772,26 @@ impl PacketEndpoints {
             .ok_or_else(|| anyhow::anyhow!("packet ingress memory capacity"))?;
         let scopes: Arc<[PacketScope]> = scopes.iter().map(|(scope, _)| scope.clone()).collect();
         let realms: Arc<[PacketRealm]> = realms.into();
-        let udp_capacity = udp_capacity
-            .min(plane.packet_udp_capacity(budget.limit(), budget.limit() - budget.used()));
-        let udp_pool = Arc::new(
-            UdpEndpointPool::with_packet_reply_factory(
-                udp_capacity,
-                Arc::new(Replies(Arc::clone(&realms))),
-                Arc::clone(&budget),
+        // Bare TUN requests an exact size. PoolMemory debits its full price or fails.
+        let udp_capacity = if bare_idle.is_some() {
+            udp_capacity
+        } else {
+            udp_capacity
+                .min(plane.packet_udp_capacity(budget.limit(), budget.limit() - budget.used()))
+        };
+        let udp_pool = UdpEndpointPool::with_packet_reply_factory(
+            (udp_capacity, bare_idle),
+            Arc::new(Replies(Arc::clone(&realms))),
+            Arc::clone(&budget),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "packet UDP endpoint pool ({udp_capacity} endpoints, budget {}/{}): {error}",
+                budget.used(),
+                budget.limit()
             )
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "packet UDP endpoint pool ({udp_capacity} endpoints, budget {}/{}): {error}",
-                    budget.used(),
-                    budget.limit()
-                )
-            })?,
-        );
+        })?;
+        let udp_pool = Arc::new(udp_pool);
         let reversible = plane.reversible_capture();
         let shared = Arc::new(Shared {
             scopes,

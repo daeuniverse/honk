@@ -35,6 +35,7 @@ pub(in crate::control::udp_endpoint) struct DirectUdpFlow {
     sink_error: Option<io::Error>,
     send_started: Option<Instant>,
     idle: Option<Instant>,
+    delivery: Option<Delivery>,
     read_retry: Option<Instant>,
     write_retry: Option<Instant>,
     cleanup: UdpDriverCleanupGuard,
@@ -99,6 +100,7 @@ impl DirectUdpFlow {
             sink_error: None,
             send_started: None,
             idle: None,
+            delivery: None,
             read_retry: None,
             write_retry: None,
             cleanup,
@@ -109,7 +111,7 @@ impl DirectUdpFlow {
 
     pub(in crate::control::udp_endpoint) fn deadline(&self) -> Option<Instant> {
         [
-            self.idle,
+            self.idle.filter(|_| self.delivery.is_none()),
             self.send_started.map(|at| at + TRANSPORT_SEND_TIMEOUT),
             self.write_retry,
             self.read_retry,
@@ -277,7 +279,7 @@ impl DirectUdpFlow {
                 if let Some(ack) = self.ack.take() {
                     let _ = ack.send(Ok(()));
                 }
-                self.idle = Some(now + REPLY_IDLE_TIMEOUT);
+                self.idle = Some(now + ReplyIdle::window(self.context.bare_idle, false));
                 self.socket.wake();
             }
         }
@@ -379,7 +381,8 @@ impl DirectUdpFlow {
         self.single_head = sent < offered;
         let mut bytes = 0;
         for _ in 0..sent {
-            let length = self.tx.pop_front().expect("submitted prefix").data.len();
+            let packet = self.tx.pop_front().expect("submitted prefix");
+            let length = packet.data.len();
             bytes += length;
             let c = &self.context;
             accepted_send(&c.endpoint);
@@ -456,11 +459,16 @@ impl DirectUdpFlow {
             return Err(error);
         }
         if pending {
+            // Only physical output has asynchronous publication receipts.
             self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
         }
         loop {
+            if self.context.bare_idle.is_some() && self.delivery.is_none() {
+                self.delivery = Some(self.context.endpoint.begin_delivery()?);
+            }
             self.read_batch(drive, turn)?;
             if self.rx.is_empty() {
+                self.delivery = None;
                 break;
             }
             if turn.packets == 0 || turn.bytes == 0 {
@@ -481,7 +489,9 @@ impl DirectUdpFlow {
                 }
             }
             if self.rx.is_empty() {
-                self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
+                if self.context.bare_idle.is_none() {
+                    self.idle = Some(turn.now + REPLY_IDLE_TIMEOUT);
+                }
                 continue;
             }
             let mut slices = [&[][..]; TURN];
@@ -527,8 +537,14 @@ impl DirectUdpFlow {
             if let Some(error) = batch.error {
                 self.sink_error = Some(self.context.endpoint.delivery_error(error));
             }
-            self.idle = (!self.sink.pending() && self.rx.is_empty())
-                .then_some(turn.now + REPLY_IDLE_TIMEOUT);
+            if let Some(idle) = self.context.bare_idle {
+                if batch.accepted != 0 {
+                    self.idle = Some(turn.now + idle.replied);
+                }
+            } else {
+                self.idle = (!self.sink.pending() && self.rx.is_empty())
+                    .then_some(turn.now + REPLY_IDLE_TIMEOUT);
+            }
             if self.sink.pending() {
                 return Ok(());
             }

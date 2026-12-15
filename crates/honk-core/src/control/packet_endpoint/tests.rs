@@ -486,7 +486,7 @@ async fn xdp_and_packet_udp_admit_their_funded_endpoint_limits() {
     ] {
         let pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(
-                capacity,
+                (capacity, None),
                 Arc::new(Replies(Arc::from([
                     PacketRealm::singleton(scope.clone()).unwrap()
                 ]))),
@@ -547,7 +547,7 @@ fn retained_udp_bytes_keep_their_charge_after_lease_and_pool_drop() {
     let baseline = budget.used();
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(Replies(Arc::from([
                 PacketRealm::singleton(scope.clone()).unwrap()
             ]))),
@@ -591,7 +591,7 @@ fn retirement_metadata_stays_reserved_until_exact_removal_completion() {
     let (scope, _owner) = scope(&budget);
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(Replies(Arc::from([
                 PacketRealm::singleton(scope.clone()).unwrap()
             ]))),
@@ -743,7 +743,7 @@ fn already_funded_followers_remain_admissible_at_the_memory_ceiling() {
     let (scope, _owner) = scope(&budget);
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(Replies(Arc::from([
                 PacketRealm::singleton(scope.clone()).unwrap()
             ]))),
@@ -855,7 +855,7 @@ async fn idle_udp_task_credit_is_returned_by_periodic_maintenance() {
     let (scope, _owner) = scope(&budget);
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(Replies(Arc::from([PacketRealm::singleton(scope).unwrap()]))),
             Arc::clone(&budget),
         )

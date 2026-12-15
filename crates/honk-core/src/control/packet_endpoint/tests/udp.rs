@@ -356,7 +356,7 @@ async fn sharded_udp_client_keeps_one_mapping_and_receives_foreign_replies() {
             let (endpoints, mut supervisor, _) = PacketEndpoints::start(
                 &mut Some(plane),
                 vec![(realm.clone(), owners)],
-                4,
+                (4, None),
                 false,
                 None,
                 ScopeId::HOST,
@@ -1613,7 +1613,7 @@ fn owned_reassembly_bytes_outlive_initializer_pool_and_stack_without_copy() {
     let data = FundedDatagram::from_packet(packet, payload, &budget).unwrap();
     let pool = Arc::new(
         UdpEndpointPool::with_packet_reply_factory(
-            1,
+            (1, None),
             Arc::new(Replies(Arc::from([
                 PacketRealm::singleton(scope.clone()).unwrap()
             ]))),

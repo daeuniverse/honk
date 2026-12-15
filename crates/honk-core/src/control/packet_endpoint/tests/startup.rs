@@ -1488,3 +1488,114 @@ fn tun_dns_bind_starts_with_prepared_addresses_and_marks_both_transports() {
     .join()
     .unwrap();
 }
+
+#[cfg(all(feature = "embedded", packet_datapath))]
+#[tokio::test]
+async fn bare_udp_exact_capacity_and_startup_headroom() {
+    use crate::control::{ResourceBudget, netstack::capture_scope_with_output, udp_endpoint};
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+    let opts = crate::embed::EmbedOptions::new(".", "main.dae");
+    assert_eq!(
+        (opts.tun_memory_budget_bytes, opts.max_udp_endpoints),
+        (24 << 20, 256)
+    );
+    let idle = ReplyIdle {
+        unreplied: opts.udp_unreplied_timeout,
+        replied: opts.udp_replied_timeout,
+    };
+    assert_eq!(
+        (idle.unreplied, idle.replied),
+        (Duration::from_secs(10), Duration::from_secs(30))
+    );
+    for (fds, n) in [
+        (8192, 0),
+        (8192, usize::MAX),
+        (1024, 256),
+        (8192, 64),
+        (8192, 256),
+    ] {
+        let budget = MemoryBudget::new(opts.tun_memory_budget_bytes);
+        let pair =
+            capture_scope_with_output(1500, 1, 64, 1500, honk_netstack::TxCaps::NONE, &budget)
+                .unwrap();
+        let id = pair.0.scope();
+        let (mut plane, _health) = local_plane().await;
+        plane.resource_budget = ResourceBudget::for_nofile(fds);
+        let valid = fds == 8192 && matches!(n, 64 | 256);
+        let mut plane = Some(plane);
+        let result = PacketEndpoints::start_bare(&mut plane, pair, (n, idle)).await;
+        if !valid {
+            let error = result.err().expect("invalid exact request must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("requested {n} UDP endpoints"))
+            );
+            assert!(plane.is_some());
+            assert_eq!(budget.used(), 0);
+            continue;
+        }
+        let (endpoints, mut owner, drivers) = result.unwrap();
+        let (fd, _peer) = socketpair(
+            AddressFamily::Unix,
+            SockType::SeqPacket,
+            None,
+            SockFlag::SOCK_CLOEXEC,
+        )
+        .unwrap();
+        let pump = TunPump::<false, _, Vec<_>>::from_drivers(
+            fd,
+            1500,
+            drivers,
+            endpoints.clone(),
+            id,
+            Arc::new(AtomicBool::new(true)),
+            &budget,
+        )
+        .unwrap();
+        owner.bare_ready().await.unwrap();
+        let free = budget.limit() - budget.used();
+        let pool = &endpoints.shared.udp_pool;
+        let cap = pool.live_cap.as_ref().unwrap();
+        eprintln!(
+            "bare slots={n} static={} free={free} live={}",
+            udp_endpoint::budget::PoolMemory::static_bytes_for(n).unwrap(),
+            cap.used()
+        );
+        assert!(free >= 4 << 20);
+        assert_eq!(cap.limit(), 6 << 20);
+        let reserve = |i: u16| {
+            pool.reserve_or_enqueue_at(
+                id,
+                SocketAddr::from(([192, 0, 2, 7], 40000 + i)),
+                SocketAddr::from(([198, 51, 100, 1], 443)),
+                b"x",
+                None,
+                crate::ebpf::UdpFlowOwner::packet(),
+                pool.initialization_epoch(),
+                Arc::new(tokio::sync::Semaphore::new(1))
+                    .try_acquire_owned()
+                    .unwrap(),
+                udp_endpoint::queue_now(),
+                &endpoints.shared.stats,
+            )
+        };
+        let mut leases = Vec::new();
+        for i in 0..n {
+            let EndpointReservation::Initializing(lease) = reserve(i as u16) else {
+                panic!("bare pool clamped at {i} instead of {n}");
+            };
+            leases.push(lease);
+        }
+        assert!(matches!(
+            reserve(n as u16),
+            EndpointReservation::CapacityRejected
+        ));
+        assert!(cap.used() <= cap.limit());
+        drop(leases);
+        pump.shutdown().await.unwrap();
+        owner.run().await.unwrap();
+        drop(endpoints);
+        assert_eq!(budget.used(), 0);
+    }
+}

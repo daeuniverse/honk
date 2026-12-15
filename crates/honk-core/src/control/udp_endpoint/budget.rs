@@ -151,6 +151,17 @@ pub(super) struct EntryMemory {
 }
 
 impl UdpEndpointPool {
+    pub(super) fn entry_bytes(name_bytes: usize) -> Option<usize> {
+        let bytes = size_of::<InitializingEndpoint>()
+            + size_of::<ReadyEndpoint>()
+            + size_of::<UdpEndpoint>()
+            + size_of::<RetirementIo>()
+            + (FLOW_QUEUE_CAPACITY + 32) * size_of::<QueuedDatagram>()
+            + 8 * (size_of::<EndpointRemoval>() + 64)
+            + 16 * size_of::<Semaphore>();
+        bytes.checked_add(name_bytes.checked_mul(8)?)
+    }
+
     pub(super) fn reserve_entry_memory(
         &self,
         name_bytes: usize,
@@ -160,17 +171,8 @@ impl UdpEndpointPool {
         };
         let slot = Arc::clone(self.metadata_slots.as_ref().expect("accounted entry slots"))
             .try_acquire_owned()
-            .map_err(|_| capacity_error())?;
-        let bytes = size_of::<InitializingEndpoint>()
-            + size_of::<ReadyEndpoint>()
-            + size_of::<UdpEndpoint>()
-            + size_of::<RetirementIo>()
-            + (FLOW_QUEUE_CAPACITY + 32) * size_of::<QueuedDatagram>()
-            + 8 * (size_of::<EndpointRemoval>() + 64)
-            + 16 * size_of::<Semaphore>();
-        let bytes = bytes
-            .checked_add(name_bytes.checked_mul(8).ok_or_else(capacity_error)?)
-            .ok_or_else(capacity_error)?;
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let bytes = Self::entry_bytes(name_bytes).ok_or_else(capacity_error)?;
         let reservation =
             reserve_with_cap(budget, self.live_cap.as_ref(), bytes).ok_or_else(capacity_error)?;
         Ok(Some(Arc::new(EntryMemory {

@@ -233,7 +233,7 @@ pub struct UdpEndpoint {
     /// Set when node retirement wins before a packet send starts.
     dead: AtomicBool,
     /// Serializes retirement with send and shared-reply admission.
-    send_gate: Mutex<()>,
+    send_gate: Mutex<DeliveryState>,
     /// Ring buffer of peers we've sent packets to (for reply validation).
     pending_reply_peers: Mutex<[(SocketAddr, bool); 8]>,
     /// Next ring position to write.
@@ -251,7 +251,32 @@ pub struct UdpEndpoint {
     retirement: EndpointIoGuard,
 }
 
+// A bare view has one reply producer. Never hold the gate across I/O.
+#[derive(PartialEq)]
+enum DeliveryState {
+    Idle,
+    Delivering,
+    Evicting,
+}
+
+struct Delivery(Arc<UdpEndpoint>);
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        *self.0.send_gate.lock() = DeliveryState::Idle;
+    }
+}
+
 impl UdpEndpoint {
+    fn begin_delivery(self: &Arc<Self>) -> io::Result<Delivery> {
+        let mut state = self.send_gate.lock();
+        if *state != DeliveryState::Idle || self.dead.load(Ordering::Acquire) {
+            return Err(retired_send(self.packet_source(), "UDP reply retired"));
+        }
+        *state = DeliveryState::Delivering;
+        Ok(Delivery(self.clone()))
+    }
+
     pub fn new(
         proxy_socket: Arc<dyn honk_outbound::proxy::PacketTransport>,
         relay_addr: SocketAddr,
@@ -337,7 +362,7 @@ impl UdpEndpoint {
             next_alive_report_at: AtomicI64::new(0),
             created_at: Instant::now(),
             ref_count: AtomicI64::new(1),
-            send_gate: Mutex::new(()),
+            send_gate: Mutex::new(DeliveryState::Idle),
             pending_reply_peers: Mutex::new(
                 [(
                     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
@@ -520,8 +545,9 @@ impl UdpEndpoint {
     }
 
     fn refresh_at(&self, now: i64) {
+        // All endpoints use the same NAT offset, so ordering is last successful I/O.
         self.expires_at
-            .store(now + nanos_from_dur(DEFAULT_NAT_TIMEOUT), Ordering::Relaxed);
+            .fetch_max(now + nanos_from_dur(DEFAULT_NAT_TIMEOUT), Ordering::Relaxed);
     }
 
     pub fn mark_reply(&self) {
@@ -580,8 +606,11 @@ impl UdpEndpoint {
     pub fn kill(&self, fence_peer: bool) {
         // A retirement ordered before `begin_send_attempt` must prevent the
         // transport call; an attempt already admitted remains ambiguous.
-        let _send_gate = self.send_gate.lock();
-        if self.dead.load(Ordering::Acquire) {
+        let mut state = self.send_gate.lock();
+        if *state == DeliveryState::Evicting {
+            // The shard already fenced I/O. Release the transport only outside it.
+            *state = DeliveryState::Idle;
+        } else if self.dead.load(Ordering::Acquire) {
             return;
         }
         match &self.transport {
@@ -990,9 +1019,27 @@ pub(in crate::control) struct UdpShutdown {
     pub graceful: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReplyIdle {
+    pub unreplied: Duration,
+    pub replied: Duration,
+}
+
+impl ReplyIdle {
+    fn window(bare: Option<Self>, replied: bool) -> Duration {
+        match bare {
+            Some(idle) if replied => idle.replied,
+            Some(idle) => idle.unreplied,
+            None => driver::REPLY_IDLE_TIMEOUT,
+        }
+    }
+}
+
 /// Pool state is a single entry per scope, packet lineage and tuple: Initializing, Ready, or
 /// the exact Retiring identity that fences reuse until cleanup is acknowledged.
 pub struct UdpEndpointPool {
+    bare_idle: Option<ReplyIdle>,
+    eviction: Mutex<()>,
     endpoints: DashMap<EndpointKey, EndpointEntry>,
     endpoint_slots: Arc<Semaphore>,
     global_payload_bytes: Arc<Semaphore>,
@@ -1060,11 +1107,11 @@ impl UdpEndpointPool {
         capacity_limit: usize,
         reply_socket_factory: Arc<dyn UdpReplySocketFactory>,
     ) -> Self {
-        Self::build_pool(capacity_limit, reply_socket_factory, None)
+        Self::build_pool((capacity_limit, None), reply_socket_factory, None)
     }
 
     fn build_pool(
-        capacity_limit: usize,
+        (capacity_limit, bare_idle): (usize, Option<ReplyIdle>),
         reply_socket_factory: Arc<dyn UdpReplySocketFactory>,
         memory: Option<budget::PoolMemory>,
     ) -> Self {
@@ -1102,6 +1149,8 @@ impl UdpEndpointPool {
         };
         let (cancel_epoch, _) = watch::channel(0u64);
         Self {
+            bare_idle,
+            eviction: Mutex::new(()),
             endpoints: if accounted {
                 DashMap::with_shard_amount(budget::MAP_SHARDS)
             } else {
@@ -1154,12 +1203,12 @@ impl UdpEndpointPool {
     }
 
     pub(in crate::control) fn with_packet_reply_factory(
-        capacity: usize,
+        udp: (usize, Option<ReplyIdle>),
         factory: Arc<dyn UdpReplySocketFactory>,
         budget: Arc<honk_netstack::MemoryBudget>,
     ) -> io::Result<Self> {
-        let memory = budget::PoolMemory::new(capacity, budget)?;
-        Ok(Self::build_pool(capacity, factory, Some(memory)))
+        let memory = budget::PoolMemory::new(udp.0, budget)?;
+        Ok(Self::build_pool(udp, factory, Some(memory)))
     }
 
     pub(super) fn create_reply_socket(

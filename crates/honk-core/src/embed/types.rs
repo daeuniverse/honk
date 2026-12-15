@@ -8,6 +8,7 @@ use std::{
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 #[derive(Default, Clone)]
@@ -58,7 +59,13 @@ pub struct EmbedOptions {
     pub thread_hooks: ThreadHooks,
     pub logging: EmbedLogging,
     pub tun_memory_budget_bytes: usize,
+    /// Exact pool slots. Startup fails if the FD or tunnel budget cannot fund them.
+    /// Live drivers and buffers still depend on available credit.
     pub max_udp_endpoints: usize,
+    /// Nonzero wait for the first delivered reply (10s with `new`).
+    pub udp_unreplied_timeout: Duration,
+    /// Nonzero wait after each delivered reply (30s with `new`). Uploads do not renew it.
+    pub udp_replied_timeout: Duration,
 }
 impl EmbedOptions {
     pub fn new(data_dir: impl Into<PathBuf>, initial_config: impl Into<PathBuf>) -> Self {
@@ -76,6 +83,8 @@ impl EmbedOptions {
             thread_hooks: ThreadHooks::default(),
             tun_memory_budget_bytes: 24 << 20,
             max_udp_endpoints: 256,
+            udp_unreplied_timeout: Duration::from_secs(10),
+            udp_replied_timeout: Duration::from_secs(30),
         }
     }
 

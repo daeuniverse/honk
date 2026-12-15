@@ -238,6 +238,7 @@ pub(super) struct UdpDriverResult {
 }
 
 pub(super) struct UdpDriverContext {
+    pub(super) bare_idle: Option<ReplyIdle>,
     pub(super) endpoint: Arc<UdpEndpoint>,
     pub(super) queue_rx: mpsc::Receiver<QueuedDatagram>,
     pub(super) reply_socket: Arc<ReplySocket>,
@@ -591,6 +592,7 @@ impl UdpEndpointPool {
             start_rx,
             first_ack_tx,
             context: UdpDriverContext {
+                bare_idle: self.bare_idle,
                 endpoint: Arc::clone(&endpoint),
                 queue_rx,
                 reply_socket,
@@ -646,6 +648,7 @@ pub(super) async fn run_endpoint_driver(
     first_ack: impl FnOnce(io::Result<()>),
 ) -> UdpDriverResult {
     let UdpDriverContext {
+        bare_idle,
         endpoint,
         queue_rx,
         reply_socket,
@@ -701,6 +704,7 @@ pub(super) async fn run_endpoint_driver(
 
     let sender = send_followers(
         &endpoint,
+        bare_idle,
         queue_rx,
         &stats,
         &outbound_tracker,
@@ -711,6 +715,7 @@ pub(super) async fn run_endpoint_driver(
     } else {
         let receiver = receive_loop(
             Arc::clone(&endpoint),
+            bare_idle,
             reply_socket,
             foreign_replies,
             client_addr,
@@ -760,10 +765,13 @@ fn finish_driver(
 // A stale timer wake is not a receive timeout. Keep the competing I/O future alive during rearm.
 pub(super) async fn reply_idle_elapsed(
     mut timer: std::pin::Pin<&mut tokio::time::Sleep>,
-    last: tokio::time::Instant,
+    due: tokio::time::Instant,
 ) {
+    // The first delivery may switch to a shorter window than the initial one.
+    if due < timer.deadline() {
+        timer.as_mut().reset(due);
+    }
     timer.as_mut().await;
-    let due = last + REPLY_IDLE_TIMEOUT;
     if due > tokio::time::Instant::now() {
         timer.as_mut().reset(due);
         timer.await;
@@ -772,6 +780,7 @@ pub(super) async fn reply_idle_elapsed(
 
 async fn send_followers(
     endpoint: &UdpEndpoint,
+    bare_idle: Option<ReplyIdle>,
     mut queue_rx: mpsc::Receiver<QueuedDatagram>,
     stats: &StatsManager,
     outbound_tracker: &OutboundTracker,
@@ -785,8 +794,10 @@ async fn send_followers(
             .is_none_or(|p| p.quic_path().is_none());
     let mut burst = native.and_then(|io| source::SourceBurst::new(endpoint, io));
     let mut reply_epoch = endpoint.reply_epoch.load(Ordering::Acquire);
-    let mut last_reply = tokio::time::Instant::now();
-    let reply_idle_timeout = tokio::time::sleep_until(last_reply + REPLY_IDLE_TIMEOUT);
+    let deadline =
+        || tokio::time::Instant::now() + ReplyIdle::window(bare_idle, endpoint.has_reply());
+    let mut due = deadline();
+    let reply_idle_timeout = tokio::time::sleep_until(due);
     tokio::pin!(reply_idle_timeout);
     loop {
         let packet = if !source {
@@ -796,17 +807,17 @@ async fn send_followers(
                 packet = queue_rx.recv() => packet,
                 changed = endpoint.wait_for_reply_after(reply_epoch) => {
                     reply_epoch = changed;
-                    last_reply = tokio::time::Instant::now();
+                    due = deadline();
                     continue;
                 }
-                _ = reply_idle_elapsed(reply_idle_timeout.as_mut(), last_reply) => {
+                _ = reply_idle_elapsed(reply_idle_timeout.as_mut(), due) => {
                     let current = endpoint.reply_epoch.load(Ordering::Acquire);
                     if current == reply_epoch {
                         return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
                     }
                     // A delivered reply may have raced the timer while this view waited on an uplink.
                     reply_epoch = current;
-                    last_reply = tokio::time::Instant::now();
+                    due = deadline();
                     continue;
                 }
             }

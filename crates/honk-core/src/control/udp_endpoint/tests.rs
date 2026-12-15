@@ -293,6 +293,7 @@ async fn run_endpoint_driver(
     let outbound_tracker = stats.outbound_tracker(&outbound_name, crate::stats::OutboundKind::Node);
     super::run_endpoint_driver(
         UdpDriverContext {
+            bare_idle: None,
             endpoint,
             queue_rx,
             reply_socket: Arc::new(ReplySocket::untracked(ScopeId::HOST, reply_socket)),
@@ -2426,6 +2427,7 @@ async fn local_reply_failures_do_not_become_upstream_failures() {
             Duration::from_secs(2),
             super::run_endpoint_driver(
                 UdpDriverContext {
+                    bare_idle: None,
                     endpoint: Arc::clone(&endpoint),
                     queue_rx: lease.take_queue_receiver().unwrap(),
                     reply_socket: ReplySocket::loopback(ScopeId::HOST).await,
