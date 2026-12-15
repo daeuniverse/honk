@@ -374,71 +374,36 @@ fn load_ech_config_list_with_reader(
         .context(field)
 }
 
-/// The TLS input a preflight rejected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TlsInput {
-    CertificatePin,
-    Ech,
-    Alpn,
-}
-
-impl std::fmt::Display for TlsInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::CertificatePin => "certificate pin",
-            Self::Ech => "ECH configuration",
-            Self::Alpn => "ALPN",
-        })
-    }
-}
-
-/// A rejected TLS input. It never carries the raw value or a file path; a
-/// failed dependency read keeps only its I/O error kind.
+/// A rejected ECH configuration. It never carries the raw value or a file
+/// path; a failed dependency read keeps only its I/O error kind.
 #[derive(Debug, thiserror::Error)]
-#[error("TLS {input} rejected")]
+#[error("TLS ECH configuration rejected")]
 pub struct TlsPreflightError {
-    pub input: TlsInput,
     #[source]
     pub io: Option<io::Error>,
 }
 
-/// Validate fail-closed per-node TLS inputs without allocating an SSL_CTX or
-/// root store. Runtime registries use this before publication; connectors are
-/// built lazily when a node first enters the active working set.
+/// Check the TLS input node admission cannot see, the `ech_config_path` file,
+/// without allocating an SSL_CTX or root store. Callers admit the node
+/// collection first, which rejects malformed pins, ALPN and inline ECH.
+/// Connectors are built lazily when a node first enters the active working set.
 pub fn validate_connector_config(node: &Node) -> Result<(), TlsPreflightError> {
     validate_connector_config_with_ech_reader(node, read_dependency)
 }
 
-/// Validate the same TLS inputs using caller-authorized, captured ECH bytes.
+/// Check the same input using caller-authorized, captured ECH bytes.
 /// Inline ECH takes precedence; this never performs discovery or constructs a connector.
 pub fn validate_connector_config_with_ech_reader(
     node: &Node,
     read: impl FnOnce(&str) -> anyhow::Result<String>,
 ) -> Result<(), TlsPreflightError> {
-    if node
-        .tls()
-        .and_then(|tls| tls.pin_sha256.as_deref())
-        .is_some_and(|pin| parse_pin_sha256(pin).is_none())
-    {
-        return Err(TlsPreflightError {
-            input: TlsInput::CertificatePin,
-            io: None,
-        });
-    }
     load_ech_config_list_with_reader(node, read).map_err(|cause| TlsPreflightError {
-        input: TlsInput::Ech,
         io: cause.chain().find_map(|cause| {
             cause
                 .downcast_ref::<io::Error>()
                 .map(|error| io::Error::from(error.kind()))
         }),
     })?;
-    if node.tls().is_some_and(|tls| !tls.alpn.is_empty()) {
-        node.validate_protocol().map_err(|_| TlsPreflightError {
-            input: TlsInput::Alpn,
-            io: None,
-        })?;
-    }
     Ok(())
 }
 

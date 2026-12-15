@@ -893,10 +893,7 @@ fn implicit_tls_preflight_precedes_runtime_reuse() {
         assert!(matches!(
             err,
             RuntimeRegistryError::Tls {
-                error: crate::tls::TlsPreflightError {
-                    input: crate::tls::TlsInput::Ech,
-                    io: Some(e),
-                },
+                error: crate::tls::TlsPreflightError { io: Some(e) },
                 ..
             } if e.kind() == std::io::ErrorKind::NotFound
         ));
