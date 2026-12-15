@@ -21,16 +21,16 @@ To set options for one subscription, add a block after the quoted URL, one key p
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `ua` | `honk/<version>` | Override the request `User-Agent`; see [`ua`](#ua). |
+| `ua` | `clash.meta` | Override the request `User-Agent`; see [`ua`](#ua). |
 | `interval` | `86400s` | Set the periodic refresh interval; see [`interval`](#interval). |
 | `cache` | `true` | Keep this subscription's body in the subscription store; see [`cache`](#cache). |
 | `route` | `routing` | Select the fetch route; see [`route`](#route). |
 
 ### `ua`
 
-Send this value as the request `User-Agent`. It defaults to `honk/<version>`.
+Send this value as the request `User-Agent`. It defaults to `clash.meta`.
 
-`ua: ''` resets an inherited `assets.subscription.ua` to `honk/<version>`; it does not remove the `User-Agent` header. A value that is not a valid HTTP header value fails the fetch.
+`ua: ''` resets an inherited `assets.subscription.ua` to `clash.meta`; it does not remove the `User-Agent` header. A value that is not a valid HTTP header value fails the fetch.
 
 ### `interval`
 
@@ -109,7 +109,7 @@ Quote-error and block rules are listed in the [dialect reference](./dialect.md).
 | `url` | string | `""` | Yes | HTTP(S) fetch URL. |
 | `sub_type` | enum | `simple` | No | Body parser: `simple`, `clash`, `sip008`, or `custom`. |
 | `update_interval` | u64 | `86400` | Yes, as `interval` | Periodic refresh interval in seconds; `0` disables periodic refresh. |
-| `user_agent` | string or null | null | Yes, as `ua` | Optional `User-Agent` override; null or empty sends `honk/<version>`. |
+| `user_agent` | string or null | null | Yes, as `ua` | Optional `User-Agent` override; null or empty sends `clash.meta`. |
 | `headers` | `{key,value}[]` | `[]` | No | Ordered extra request headers; a repeated name is sent repeatedly. An invalid header name or value fails the fetch. |
 | `download_detour` | string | `""` | Yes, as `route` | Fetch route; see [`route`](#route). |
 | `enabled` | bool | `true` | No | Disabled subscriptions are not restored, fetched, or refreshed. |
@@ -131,17 +131,17 @@ Body parser selection:
 
 ## Fetch, persistence, and recovery
 
-`global.store_subscribe` defaults to `true`. When enabled, the runtime opens a private subscription store and fetches every enabled subscription immediately. Requests identify as `honk/<version>` unless `user_agent` supplies an override. A non-zero `update_interval` schedules later refreshes.
+`global.store_subscribe` defaults to `true`. When enabled, the runtime opens a private subscription store and fetches every enabled subscription immediately. Requests identify as `clash.meta` unless `user_agent` supplies an override. A non-zero `update_interval` schedules later refreshes.
 
 | Property | Current behavior |
 | --- | --- |
 | Location | The `subscription_body` table of the state db, `<data_dir>/state/honk.db`. The file is 0600 in a 0700 directory. See the [API reference](./api.md#configuration-db---store-db). The default `data_dir` is `/var/lib/honk`. |
-| Key | URL-safe Base64 of a SHA-256 hash plus `.sub`. The hash covers the length-delimited URL, the configured user-agent override (empty when unset or empty), and the ordered header key/value pairs. The versioned default request UA is intentionally not part of the key, so default subscriptions retain their body across upgrades. The request identity is not exposed in plaintext. |
+| Key | URL-safe Base64 of a SHA-256 hash plus `.sub`. The hash covers the length-delimited URL, the configured user-agent override (empty when unset or empty), and the ordered header key/value pairs. The built-in request UA is intentionally not part of the key, so default subscriptions retain their body across upgrades. The request identity is not exposed in plaintext. |
 | Write boundary | After HTTP success and body acceptance, the complete raw response, including rejected entries, is written in one transaction. |
 | Limits | Each body is at most 8 MiB, and all bodies together at most 32 MiB. A write that would pass 32 MiB first deletes bodies of subscriptions that are no longer enabled. If that is not enough, the write is refused, the previous body stays, and the fetch reports `subscription-store-write-failed`. A body whose subscription is not enabled at two consecutive maintenance ticks (every 60 seconds) is deleted. A start with `store_subscribe: false` empties the table even when `cache_file`, `password_auth` or `--store db` still opens the state db. |
 | Upgrade from `.sub` | Import eligible legacy bodies after acquiring the instance lock, as described below. |
 | Redirects | At most 5 hops. A redirect from `https` to another scheme fails the fetch. So does a redirect to a loopback, private, link-local, or unspecified literal address that the configured URL did not itself use. A hostname resolving to such an address is not detected. |
-| Body size | At most 8 MiB, enforced while reading rather than after the body is buffered. |
+| Body size | Both the wire body and decoded body are limited to 8 MiB while streaming. Unless overridden, `Accept-Encoding: gzip, br` requests compression. A response may be unencoded or use `identity`, `gzip`, `x-gzip` or `br`; stacked encodings are rejected. |
 
 Legacy `.sub` import runs at startup after the instance lock is held:
 

@@ -1079,16 +1079,25 @@ impl GroupManager {
                 d.reason = "cold_candidates_pending";
             };
             candidates.truncate(len);
-            return (
-                SelectionPlanMode::ColdUrlTest,
-                self.order_by_latency(
-                    candidates,
-                    context.network,
-                    context.health_family,
-                    (group.check_url.as_deref(), trace.as_deref_mut()),
-                ),
-                false,
+            // Keep the full race, but lead with the incumbent within its tier.
+            let lead = self.pick_urltest(
+                &candidates,
+                group,
+                context.network,
+                context.health_family,
+                None,
+                (SelectionEffects::Peek, None),
             );
+            if let Some(i) = candidates
+                .iter()
+                .position(|c| Self::same_member(c.member(), lead.member()))
+            {
+                candidates[..=i].rotate_right(1);
+            }
+            if let Some(d) = trace.and_then(GroupTrace::row) {
+                d.ordered(&mut candidates);
+            }
+            return (SelectionPlanMode::ColdUrlTest, candidates, false);
         }
         let pin_effects = if rules.node_targets_only {
             effects.peek()

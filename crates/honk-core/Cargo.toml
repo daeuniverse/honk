@@ -71,6 +71,8 @@ pin-project-lite.workspace = true
 tikv-jemallocator = { version = "0.7", optional = true }
 
 # Encoding
+brotli.workspace = true
+flate2.workspace = true
 base64.workspace = true
 percent-encoding.workspace = true
 aho-corasick.workspace = true
@@ -105,8 +107,6 @@ tower-http = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 serde_path_to_error = { workspace = true, optional = true }
-# The embedded UI keeps only compressed text; clients without gzip or br get it decoded.
-flate2 = { workspace = true, optional = true }
 
 # External UI auto-download (clash-api)
 zip = { workspace = true, optional = true }
@@ -178,7 +178,6 @@ tokio-boring.workspace = true
 rustls-pemfile.workspace = true
 webpki-root-certs.workspace = true
 webpki-roots.workspace = true
-brotli.workspace = true
 criterion = { workspace = true, features = ["async_tokio"] }
 stats_alloc.workspace = true
 jsonschema = { version = "0.64", default-features = false }

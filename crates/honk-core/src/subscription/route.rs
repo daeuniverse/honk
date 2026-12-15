@@ -120,6 +120,7 @@ impl std::error::Error for DownloadFailed {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FetchFailure {
     pub(crate) stage: &'static str,
+    pub(crate) http_status: Option<u16>,
     pub(crate) via: Option<Via>,
     pub(crate) socket_error: Option<honk_outbound::socket_error::PhysicalSocketError>,
 }
@@ -132,6 +133,7 @@ pub(crate) fn failure_stage(error: &anyhow::Error) -> Option<FetchFailure> {
     if let Some(failed) = error.downcast_ref::<DownloadFailed>() {
         return Some(FetchFailure {
             stage: failed.stage,
+            http_status: failed.status.map(|status| status.as_u16()),
             via: failed.via.clone(),
             socket_error: failed.socket_error,
         });
@@ -140,6 +142,7 @@ pub(crate) fn failure_stage(error: &anyhow::Error) -> Option<FetchFailure> {
         .downcast_ref::<honk_config::error::DetailedConfigError>()
         .map(|_| FetchFailure {
             stage: "parse_failed",
+            http_status: None,
             via: None,
             socket_error: None,
         })

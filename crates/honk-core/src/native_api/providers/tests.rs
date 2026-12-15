@@ -518,6 +518,68 @@ async fn disconnected_refresh_keeps_daemon_owned_fetch_and_merge_until_completio
 }
 
 #[tokio::test]
+async fn rejected_http_status_reaches_provider_list_and_refresh_without_private_values() {
+    let mut origin = Origin::new().await;
+    let sub = origin.subscription();
+    let config = Config {
+        subscriptions: vec![sub.clone()],
+        ..Default::default()
+    };
+    let fixture = Fixture::start(config, None, Some(OLD), &mut origin).await;
+    for (status, stage) in [
+        (403, "http_status_rejected"),
+        (404, "http_not_found"),
+        (503, "http_status_rejected"),
+    ] {
+        let accepted = fixture
+            .refresh(sub.id, &status.to_string())
+            .await
+            .json()
+            .await
+            .unwrap();
+        let response =
+            format!("HTTP/1.1 {status} private-reason\r\nContent-Length: 12\r\n\r\nprivate-body");
+        origin
+            .next()
+            .await
+            .write_all(response.as_bytes())
+            .await
+            .unwrap();
+        let operation = fixture.terminal(&accepted).await;
+        assert_eq!(operation["status"], "failed");
+        assert_eq!(
+            operation["error"]["details"],
+            json!({"stage":stage, "http_status":status})
+        );
+        let list = fixture.get("/api/v1/providers").await;
+        let row = list["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == sub.id.to_string())
+            .unwrap();
+        assert_eq!(row["status"], "stale");
+        assert_eq!(
+            row["last_error"]["details"],
+            json!({
+                "stage":stage, "http_status":status, "node":null, "group_id":null
+            })
+        );
+        for error in [&row["last_error"], &operation["error"]] {
+            assert_eq!(error["code"], "fetch_failed");
+            let text = error.to_string();
+            assert!(
+                !text.contains("private-")
+                    && !text.contains("credential-path")
+                    && !text.contains("http://")
+            );
+        }
+    }
+    fixture.stop().await;
+    origin.stop().await;
+}
+
+#[tokio::test]
 async fn failed_initial_fetch_is_error_without_fabricated_success_time() {
     let mut origin = Origin::new().await;
     let subscription = origin.subscription();
@@ -889,6 +951,7 @@ async fn refused_redirect_reports_its_stage_on_the_provider_and_refresh_operatio
     };
     let failure = FetchFailure {
         stage: "redirect_downgrade",
+        http_status: None,
         via: None,
         socket_error: None,
     };
@@ -949,6 +1012,7 @@ fn a_failed_fetch_names_its_stage_node_and_group_without_changing_the_code() {
     let config = Config::default();
     let through = |node: &str, group: Option<&str>| FetchFailure {
         stage: "connection_failed",
+        http_status: None,
         socket_error: None,
         via: Some(Via {
             node: node.into(),
@@ -971,6 +1035,7 @@ fn a_failed_fetch_names_its_stage_node_and_group_without_changing_the_code() {
     }
     let direct = FetchFailure {
         stage: "download_timeout",
+        http_status: None,
         socket_error: None,
         via: None,
     };
@@ -980,6 +1045,7 @@ fn a_failed_fetch_names_its_stage_node_and_group_without_changing_the_code() {
     );
     let parse = FetchFailure {
         stage: "parse_failed",
+        http_status: None,
         socket_error: None,
         via: None,
     };
@@ -1000,6 +1066,7 @@ fn a_failed_fetch_masks_listener_values_in_the_node_name() {
     config.experimental.native_api.secret = "native-listener-token".into();
     let fetch = FetchFailure {
         stage: "connection_failed",
+        http_status: None,
         socket_error: None,
         via: Some(Via {
             node: "node-native-listener-token".into(),

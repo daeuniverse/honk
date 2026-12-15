@@ -1244,6 +1244,8 @@ Inline rows report `download: null`. There is no file-provider kind.
 
 A failed fetch reports `last_error.code` `fetch_failed`. It reports `route_unavailable` when the subscription's download route has no usable node yet. See the [subscription reference](./subscription.md#fetch-persistence-and-recovery). For a classified `fetch_failed` error, `details` gives the failing `stage`, the selected `node`, and its selecting group's `group_id`. Stages include `connection_failed`, `download_timeout`, `tls_failed` and `parse_failed`. Invalid URLs and unclassified redirect refusals have `details: null`. HTTP subscriptions are allowed. A redirect from HTTPS to HTTP is refused before fetching the next URL, even if the subscription started on HTTP. Both the provider and the failed refresh report `fetch_failed` with `details.stage` set to `redirect_downgrade`; the operation carries no URL or socket error. `node` is null for direct downloads, failures before node selection, and parse failures whose download attribution is unavailable. `group_id` is null when attribution has no group, or when that group no longer exists in the catalog. A publication that configuration validation rejects, such as a node that duplicates a static node, reports `publication_rejected` with the diagnostic in `details.diagnostic_code`, for example `duplicate-node-id`.
 
+When the subscription server returns a rejected status, `last_error.details.http_status` and the failed refresh operation’s `error.details.http_status` carry the integer status (for example 403, 404 or 503). The stage is `http_not_found` for 404 and `http_status_rejected` otherwise. Other failures omit `http_status`. Neither error includes the URL, credentials or response body.
+
 `Provider.last_error.details.socket_error` is optional, in-memory evidence from a physical first-hop socket; it does not survive a restart.
 
 A rejected publication carries the same `details.diagnostic_code` on the refresh operation. When a fetch fails with evidence from a physical first-hop socket, the operation's error details contain `stage` and `socket_error`; they do not include `node`, `group_id`, the URL or the raw cause. See the provider's `last_error` for route attribution.
@@ -1271,7 +1273,7 @@ Submitted names, links and option values are never echoed, and nothing is writte
 | Field | Constraint | Built-in default |
 | --- | --- | --- |
 | `update_interval` | Seconds, at most one year; `0` means refresh only on request | `86400` |
-| `user_agent` | 1–256 printable ASCII characters | `honk/<version>` |
+| `user_agent` | 1–256 printable ASCII characters | `clash.meta` |
 | `route` | `direct`, `routing`, or a configured group name (1–64 characters, no controls); inherits `assets.route` | `routing` |
 | `cache` | Available only when `global.store_subscribe` opened a subscription store | `true` |
 
@@ -1319,7 +1321,7 @@ Hash and size describe loaded bytes, not later disk edits. Unrecorded or differi
 
 It is null for an asset without URLs or a URL that cannot be shown safely. Unused assets are absent. Incompatible loaded snapshots are unavailable rather than arbitrarily selected.
 
-Updates require `config_write`, source authority and download URLs for every loaded asset. URLs come from the configuration file's `assets.geodata.geosite` or `assets.geodata.geoip` setting. When sources are configurable, they come from the stored or built-in URLs described below. URLs are never request parameters. Only direct final HTTP(S) URLs are accepted: no userinfo, fragments, redirects or content encoding.
+Updates require `config_write`, source authority and download URLs for every loaded asset. URLs come from the configuration file's `assets.geodata.geosite` or `assets.geodata.geoip` setting. When sources are configurable, they come from the stored or built-in URLs described below. URLs are never request parameters. Only direct final HTTP(S) URLs are accepted: no userinfo, fragments or redirects. The size limit applies to both the wire body and the decoded body.
 
 HTTPS verifies certificates. A direct request resolves a non-literal host only with the configured numeric `global.bootstrap_resolver`, without system-DNS fallback. To match routing rules, `routing` first looks up the host with that resolver. If it is unset or fails, lookup uses `/etc/hosts` and the system nameserver.
 
@@ -1436,7 +1438,7 @@ If every URL fails, the details describe the last attempted URL:
 | `http_failed` | The HTTP exchange failed after the connection was established, such as a malformed response or a body read error. |
 | `http_not_found` | The file URL answered 404. |
 | `http_status_rejected` | The file URL answered a status other than 200, or the checksum URL answered a status other than 200 or 404; `http_status` carries the code. |
-| `content_encoding_rejected` | The server sent a content encoding other than identity. |
+| `content_encoding_rejected` | Unsupported or stacked content encoding. Use no encoding, `identity`, `gzip`, `x-gzip` or `br`. |
 | `asset_too_large` | The body exceeds 256 MiB, or the checksum body exceeds 1 KiB. |
 | `route_blocked` | The download route sent the request to `block`. |
 | `group_unavailable` | The route or its group has no usable outbound or node. |

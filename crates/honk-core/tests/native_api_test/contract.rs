@@ -11,10 +11,10 @@ use serde_json::Value;
 
 // Derived from api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f via
 // doona contract/api-standardize/openapi.yaml, with local extensions including
-// read_only_reason, geodata cron schedules, Score detail, group TCP/UDP affinity
+// read_only_reason, provider HTTP status, geodata cron schedules, Score detail, group TCP/UDP affinity,
 // full-detail connection src_mac with a shared mac filter, bare TUN TCP admission,
 // and bounded node batches with per-attempt timeouts and group expansion errors.
-// Local fixture SHA-256: a1ad307523519e49470f94245a2c296e2daf0a46fc331b07b719a97caedc2cb7.
+// Local fixture SHA-256: ebffdcaec00beca50d7ee0461ee7bd6786aff7e5e225a93efc535afd624d33fa.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -389,6 +389,22 @@ fn bare_tcp_admission_is_a_closed_pair_of_uint64_strings() {
         let mut value = pair.clone();
         value[extra] = json!("0");
         assert!(!schema.is_valid(&value));
+    }
+}
+
+#[test]
+fn provider_error_http_status_is_an_optional_integer() {
+    use serde_json::json;
+    let pointer = "/components/schemas/Provider/properties/last_error";
+    let mut error =
+        json!({"code":"fetch_failed", "message":"Failed", "details":{"stage":"parse_failed"}});
+    check_value("provider parse failure", pointer, &error);
+    error["details"] = json!({"stage":"http_status_rejected", "http_status":403});
+    check_value("provider HTTP failure", pointer, &error);
+    let schema = VALIDATORS.lock().unwrap()[pointer].clone();
+    for bad in [json!("403"), json!(null), json!(99), json!(1000)] {
+        error["details"]["http_status"] = bad;
+        assert!(!schema.is_valid(&error));
     }
 }
 

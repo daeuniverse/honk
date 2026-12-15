@@ -285,6 +285,65 @@ fn reset_or_recovery_keeps_old_leases_out_of_a_closed_circuit() {
 }
 
 #[test]
+fn score_incumbent_survives_new_hot_peer_negative_cohort_and_tied_breakers() {
+    let mut s = Sim::new(1, Tcp);
+    let b = s.pick().unwrap();
+    let a = Uuid::from_u128(1);
+    assert!(a < b);
+    s.nodes.insert(
+        0,
+        Node {
+            id: a,
+            ..node("new")
+        },
+    );
+    s.manager = GroupManager::with_alive_set_and_score_state(
+        &[group("g", &s.nodes)],
+        &s.nodes,
+        s.manager.alive_set.clone(),
+        s.manager.score_state(),
+    );
+    s.manager.publish_score_membership();
+    let plan = |s: &Sim| {
+        s.manager.selection_plan_for_target("g", &s.ctx).entries[0]
+            .node
+            .id
+    };
+    assert_eq!(plan(&s), b);
+    assert!(s.shard().contains(a));
+    s.now = Instant::now();
+    assert_eq!(s.shard().rank(&[a, b], &s.ctx, s.now), Some(b));
+    s.sweep(true, |s, w| {
+        for id in [a, b] {
+            s.measured(
+                w,
+                id,
+                ProbeDomain::Tcp,
+                "192.0.2.1:443".parse().unwrap(),
+                None,
+            );
+        }
+    });
+    assert_eq!(plan(&s), b);
+    s.trip(a);
+    s.trip(b);
+    assert_eq!(
+        plan(&s),
+        b,
+        "no lower-UUID failback on equal circuit evidence"
+    );
+    assert_eq!(s.shard().winner, Some(b));
+    assert_eq!(s.shard().counts.ordinary_switch, 0);
+    assert_eq!(s.shard().affinity_winner(s.now), None);
+    assert!(!s.shard().pressure(b, Some(s.now), s.now));
+    assert_eq!(s.pick(), None, "neither lease is due yet");
+    s.now += Duration::from_secs(300);
+    assert_eq!(s.pick(), Some(b));
+    s.fault(b);
+    assert_eq!(s.pick(), Some(a), "a has fewer failures and is due");
+}
+
+#[test]
 fn mature_winner_breaks_immediately_and_backoff_caps_at_six_hours() {
     let mut s = Sim::new(4, SelectionNetwork::Tcp);
     let a = s.pick().unwrap();

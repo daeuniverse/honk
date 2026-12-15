@@ -260,7 +260,7 @@ paths:
                         create_unfetched: true
                         create_options:
                           update_interval: 86400
-                          user_agent: honk/0.0.1-alpha
+                          user_agent: clash.meta
                           route: routing
                           cache: true
                         max_page_size: 1000
@@ -2499,7 +2499,7 @@ paths:
                         name: provider-a
                         kind: subscription
                         format: uri
-                        user_agent: honk/0.1.0
+                        user_agent: clash.meta
                         url_redacted: https://subscriptions.example.com/a/sub?token=secret-a
                         node_count: 1
                         updated_at: '2026-08-15T10:00:00Z'
@@ -2608,7 +2608,7 @@ paths:
                     name: provider-b
                     kind: subscription
                     format: null
-                    user_agent: honk/0.1.0
+                    user_agent: clash.meta
                     url_redacted: https://subscriptions.example.com/sub?token=secret
                     node_count: 0
                     updated_at: null
@@ -2793,7 +2793,7 @@ paths:
                     name: provider-a
                     kind: subscription
                     format: uri
-                    user_agent: honk/0.1.0
+                    user_agent: clash.meta
                     url_redacted: https://subscriptions.example.com/a/sub?token=secret-a
                     node_count: 1
                     updated_at: '2026-08-15T10:00:00Z'
@@ -8181,6 +8181,11 @@ components:
             - object
             - 'null'
           properties:
+            http_status:
+              type: integer
+              minimum: 100
+              maximum: 999
+              description: Rejected upstream HTTP response status. Omitted for failures without a rejected status.
             socket_error:
               $ref: '#/components/schemas/HonkSocketError'
       description: Safe structured error; never raw engine output.
@@ -10956,7 +10961,7 @@ components:
           description: Format of the last accepted subscription body, including a restored cached body.
         user_agent:
           type: [string, 'null']
-          description: Effective subscription User-Agent with listener secrets masked. Null for inline nodes.
+          description: Effective subscription User-Agent with listener secrets masked. Defaults to clash.meta unless overridden. Null for inline nodes.
         update_interval:
           type: [integer, 'null']
           minimum: 0
@@ -10991,7 +10996,7 @@ components:
           oneOf:
             - type: 'null'
             - $ref: '#/components/schemas/SafeError'
-          description: The last failure, or null. An unavailable subscription download route reports route_unavailable; other fetch failures report fetch_failed. A redirect from HTTPS to HTTP at any hop reports details.stage redirect_downgrade here and on the failed refresh operation, without contacting the plaintext destination. Optional details.socket_error is in-memory evidence from the physical first-hop socket and is not retained across restarts.
+          description: The last failure, or null. An unavailable subscription download route reports route_unavailable; other fetch failures report fetch_failed. A redirect from HTTPS to HTTP at any hop reports details.stage redirect_downgrade here and on the failed refresh operation, without contacting the plaintext destination. A rejected HTTP status sets details.http_status here and on the failed refresh operation. Optional details.socket_error is in-memory evidence from the physical first-hop socket and is not retained across restarts.
         download:
           description: The route a subscription's fetches take, with the values of the geodata download route. routing follows the routing rules like user traffic, group always goes through the group in group_id, and direct connects straight to the host. group_id is null for routing and direct and for a group that no longer exists. Null for file and inline providers. Engines that fetch subscriptions only directly omit it.
           oneOf:

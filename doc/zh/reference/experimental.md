@@ -199,7 +199,7 @@ Host 和 Origin 的检查独立于认证：
 
 ### Geodata 来源
 
-配置文件里的 geodata 来源由管理员决定，修改要重启，源写入无法改变它。启用状态数据库时，下载还可以用已认证的 URL 覆盖，或改用内置来源。honk 会拒绝 userinfo、fragment、redirect 和 content encoding。直连的域名来源需要配置 `global.bootstrap_resolver`，不会回退到系统 DNS。用 `assets.geodata.route` 或已存储的路由，可以让下载走路由规则，或改为经过某个代理组；路由承载不了请求时不会退回直连。每次更新都用当时适用的配置来源、已存储来源或内置来源。[主文件条目与 geodata 契约](./api.md#主文件条目与-geodata-管理)说明了网络期限、按已验证字节激活和部分耐久替换，不承诺回滚。
+配置文件里的 geodata 来源由管理员决定，修改要重启，源写入无法改变它。启用状态数据库时，下载还可以用已认证的 URL 覆盖，或改用内置来源。honk 会拒绝 userinfo、fragment、redirect 和不支持的内容编码。直连的域名来源需要配置 `global.bootstrap_resolver`，不会回退到系统 DNS。用 `assets.geodata.route` 或已存储的路由，可以让下载走路由规则，或改为经过某个代理组；路由承载不了请求时不会退回直连。每次更新都用当时适用的配置来源、已存储来源或内置来源。[主文件条目与 geodata 契约](./api.md#主文件条目与-geodata-管理)说明了网络期限、按已验证字节激活和部分耐久替换，不承诺回滚。
 
 Geodata 的下载 URL 和出口由 [`assets.geodata`](./assets.md) 配置。加载器仍接受旧版 `native_api` 字段，每个字段产生一条 warning；哪个字段替代哪个，见 Assets 参考中的表格。
 

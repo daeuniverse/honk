@@ -21,16 +21,16 @@ subscription {
 
 | Key | 默认值 | 含义 |
 | --- | --- | --- |
-| `ua` | `honk/<version>` | 覆盖请求的 `User-Agent`；见 [`ua`](#ua)。 |
+| `ua` | `clash.meta` | 覆盖请求的 `User-Agent`；见 [`ua`](#ua)。 |
 | `interval` | `86400s` | 设置定期刷新间隔；见 [`interval`](#interval)。 |
 | `cache` | `true` | 把该订阅的正文保存在订阅存储中；见 [`cache`](#cache)。 |
 | `route` | `routing` | 选择拉取出口；见 [`route`](#route)。 |
 
 ### `ua`
 
-把该值作为请求的 `User-Agent` 发送。默认是 `honk/<version>`。
+把该值作为请求的 `User-Agent` 发送。默认是 `clash.meta`。
 
-`ua: ''` 把继承来的 `assets.subscription.ua` 重置为 `honk/<version>`，不会删掉 `User-Agent` header。值不是合法的 HTTP header 值时，拉取失败。
+`ua: ''` 把继承来的 `assets.subscription.ua` 重置为 `clash.meta`，不会删掉 `User-Agent` header。值不是合法的 HTTP header 值时，拉取失败。
 
 ### `interval`
 
@@ -115,7 +115,7 @@ URL 带引号时，紧贴结束引号或完整 `(UA)` 后缀的 `#` 会被当作
 | `url` | string | `""` | 是 | HTTP(S) 拉取 URL。 |
 | `sub_type` | enum | `simple` | 否 | 正文解析器：`simple`、`clash`、`sip008` 或 `custom`。 |
 | `update_interval` | u64 | `86400` | 是，对应 `interval` | 定期刷新间隔，单位为秒；`0` 禁用定期刷新。 |
-| `user_agent` | string 或 null | null | 是，对应 `ua` | 可选的 `User-Agent` 覆盖值；为 null 或空时发送 `honk/<version>`。 |
+| `user_agent` | string 或 null | null | 是，对应 `ua` | 可选的 `User-Agent` 覆盖值；为 null 或空时发送 `clash.meta`。 |
 | `headers` | `{key,value}[]` | `[]` | 否 | 按顺序发送的额外请求 header；同名 header 逐条发送。header 名称或值无效时，拉取失败。 |
 | `download_detour` | string | `""` | 是，对应 `route` | 拉取的出口；见 [`route`](#route)。 |
 | `enabled` | bool | `true` | 否 | 禁用的订阅不恢复、不拉取、不刷新。 |
@@ -137,17 +137,17 @@ URL 带引号时，紧贴结束引号或完整 `(UA)` 后缀的 `#` 会被当作
 
 ## 拉取、持久化与恢复
 
-`global.store_subscribe` 默认是 `true`。启用后，运行时打开私有订阅存储，并立即拉取每个已启用的订阅。请求默认用 `honk/<version>`，可以用 `user_agent` 覆盖。`update_interval` 非零时，运行时安排后续刷新。
+`global.store_subscribe` 默认是 `true`。启用后，运行时打开私有订阅存储，并立即拉取每个已启用的订阅。请求默认用 `clash.meta`，可以用 `user_agent` 覆盖。`update_interval` 非零时，运行时安排后续刷新。
 
 | 属性 | 当前行为 |
 | --- | --- |
 | 位置 | 状态数据库 `<data_dir>/state/honk.db` 里的 `subscription_body` 表。文件权限 0600，目录 0700，见 [API 参考](./api.md#配置数据库--store-db)。`data_dir` 默认是 `/var/lib/honk`。 |
-| Key | 对带长度边界的 URL、配置里的 user agent 覆盖值，以及有序的 header key/value 对计算 SHA-256，再用 URL-safe Base64 编码并加上 `.sub`。user agent 覆盖值未设置或为空时，按空值参与计算。版本化的默认请求 UA 不参与计算，所以默认订阅升级后仍能沿用已存正文。请求身份不会以明文暴露。 |
+| Key | 对带长度边界的 URL、配置里的 user agent 覆盖值，以及有序的 header key/value 对计算 SHA-256，再用 URL-safe Base64 编码并加上 `.sub`。user agent 覆盖值未设置或为空时，按空值参与计算。内置的默认请求 UA 不参与计算，所以默认订阅升级后仍能沿用已存正文。请求身份不会以明文暴露。 |
 | 写入边界 | HTTP 请求成功且正文通过导入校验后，honk 在一个事务里保存完整的原始响应，被拒绝的条目也算在内。 |
 | 容量限制 | 单个正文最多 8 MiB，全部正文合计最多 32 MiB。写入会让总量超过 32 MiB 时，honk 先删除已停用订阅的正文；仍然超出就拒绝写入，保留原正文，并在本次拉取中报告 `subscription-store-write-failed`。订阅连续两次维护都没启用时，honk 删掉它的正文；维护每 60 秒一次。启动时 `store_subscribe: false`，但因 `cache_file`、`password_auth` 或 `--store db` 仍打开了状态数据库时，honk 会清空该表。 |
 | 从 `.sub` 升级 | 取得实例锁后，honk 导入符合条件的旧正文，步骤见下文。 |
 | 重定向 | 最多 5 跳。从 `https` 重定向到其他 scheme，本次拉取失败。重定向到 loopback、私有、链路本地或未指定的字面地址，也同样失败，除非配置的 URL 自己就用了该地址。解析到这类地址的主机名不在检查范围内。 |
-| 正文大小 | 最多 8 MiB，在读取过程中判定，不等整个正文缓冲完。 |
+| 正文大小 | 传输正文和解压后的正文各限 8 MiB，边读边检查。未显式指定时发送 `Accept-Encoding: gzip, br`。响应可以不编码，或使用 `identity`、`gzip`、`x-gzip`、`br` 中的一种，不能叠加。 |
 
 启动时，honk 取得实例锁，然后按下面的步骤导入旧 `.sub` 存储：
 

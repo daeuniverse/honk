@@ -598,6 +598,7 @@ async fn shutdown_preserves_a_completed_http_failure() {
         state.observations.loads.read()[&id].load.fetch,
         Some(FetchFailure {
             stage: "http_status_rejected",
+            http_status: Some(500),
             via: None,
             socket_error: None,
         })

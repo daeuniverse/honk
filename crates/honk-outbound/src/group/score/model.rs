@@ -288,7 +288,7 @@ impl Score {
             };
             if !m.closed() {
                 if self.network == SelectionNetwork::Tcp && m.due(now) {
-                    let order = (m.failures, m.until, id);
+                    let order = (m.failures, m.until, Some(id) != self.winner, id);
                     if recovery.is_none_or(|old| order < old) {
                         recovery = Some(order);
                     }
@@ -306,7 +306,7 @@ impl Score {
             }
         }
         recovery
-            .map(|(_, _, id)| id)
+            .map(|(_, _, _, id)| id)
             .or_else(|| best.map(|(_, id)| id))
     }
 
@@ -317,10 +317,10 @@ impl Score {
         hot.iter()
             .filter_map(|&id| {
                 let m = self.members.get(&id).filter(|m| !m.closed())?;
-                Some((m.failures, m.until, id))
+                Some((m.failures, m.until, Some(id) != self.winner, id))
             })
             .min()
-            .map(|(_, _, id)| id)
+            .map(|(_, _, _, id)| id)
     }
 
     fn latency(&self, m: &Member) -> Duration {
@@ -572,7 +572,14 @@ impl Score {
         if self.winner.is_some_and(|id| !self.contains(id)) && self.canary.is_some() {
             let c = self.canary.take().unwrap();
             self.rollback(*c, now, true);
-        } else if self.winner.is_none_or(|id| !self.contains(id)) {
+        } else if self.winner.is_none_or(|id| {
+            !self.contains(id)
+                || !self.members[&id].closed()
+                    && self
+                        .hot
+                        .iter()
+                        .any(|s| self.members[&s.node].promotable(now))
+        }) {
             if let Some(p) = preferred
                 && self.contains(p)
                 && self.members.get(&p).is_some_and(|m| m.promotable(now))
@@ -906,7 +913,21 @@ impl Score {
             self.rollback(*c, now, true);
         } else if self.winner == Some(id) && !self.members[&id].closed() {
             self.counts.incumbent_ineligible += 1;
-            self.escape(now);
+            // A tied last-resort TCP choice is not a healthy incumbent. Fence
+            // the old tenure without publishing a switch to nobody.
+            let incumbent = self.recovery_order(id);
+            if self.network == SelectionNetwork::Tcp
+                && self.hot.len() > 1
+                && self
+                    .hot
+                    .iter()
+                    .all(|slot| self.recovery_order(slot.node) >= incumbent)
+            {
+                self.renew();
+                self.fence_pressure(now);
+            } else {
+                self.escape(now);
+            }
         }
     }
     pub(in crate::group) fn udp_recovery_due(&self, id: Uuid, now: Instant) -> bool {
@@ -921,7 +942,6 @@ impl Score {
         (m.recovery_tried_at, m.failures, m.until, id)
     }
 
-    #[cfg(test)]
     pub(in crate::group) fn recovery_order(&self, id: Uuid) -> (u32, Option<Instant>) {
         let m = &self.members[&id];
         (m.failures, m.until)
@@ -992,7 +1012,7 @@ impl Score {
         loss: Option<Instant>,
         now: Instant,
     ) -> bool {
-        if self.winner != Some(id) {
+        if self.winner != Some(id) || !self.members[&id].closed() {
             return false;
         }
         self.live.loss = self.live.loss.max(loss);

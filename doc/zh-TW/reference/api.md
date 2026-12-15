@@ -1141,6 +1141,8 @@ action 是 `upstream` 或 `requery` 時，`upstream` 是引擎實際使用的小
 
 抓取失敗時，`last_error.code` 為 `fetch_failed`。訂閱的下載路由暫時沒有可用節點時為 `route_unavailable`，見[訂閱參考](./subscription.md#抓取持久化與恢復)。已分類的 `fetch_failed` 錯誤會用 `details` 給出失敗階段 `stage`，例如 `connection_failed`、`download_timeout`、`tls_failed`、`parse_failed`，以及選中的節點 `node` 和選中該節點的群組 `group_id`。無效 URL 或未分類的重新導向錯誤回傳 `details: null`。允許 HTTP 訂閱。即使起始位址是 HTTP，只要上一步是 HTTPS，就會在連線至下一個 HTTP 位址前拒絕降級。訂閱與重新整理作業皆回傳 `fetch_failed`，`details.stage` 為 `redirect_downgrade`；作業詳情不含 URL 或通訊端錯誤。直連下載、選中節點之前就失敗，以及解析失敗到無法保留抓取歸屬時，`node` 為 null；沒有群組歸屬，或對應的群組已經不在目錄中時，`group_id` 為 null。設定驗證拒絕發布時，例如節點與靜態節點重複，`last_error.code` 為 `publication_rejected`，診斷程式碼寫在 `details.diagnostic_code` 中，例如 `duplicate-node-id`。
 
+訂閱伺服器傳回不接受的 HTTP 狀態時，`last_error.details.http_status` 和重新整理操作的 `error.details.http_status` 都提供整數狀態碼（如 403、404、503）。404 的階段是 `http_not_found`，其他遭拒的狀態對應 `http_status_rejected`。其他失敗省略 `http_status`。兩處錯誤都不含 URL、憑證或回應正文。
+
 `Provider.last_error.details.socket_error` 是選擇性的第一跳實體通訊端證據，僅存於記憶體中，重新啟動後不保留。
 
 發布遭拒時，重新整理作業會回傳相同的 `details.diagnostic_code`。若擷取失敗且有第一跳實體通訊端的證據，作業錯誤的詳細資訊會包含 `stage` 與 `socket_error`，不含 `node`、`group_id`、URL 或原始錯誤。路由歸屬請見訂閱的 `last_error`。清單的 `limit` 預設為 100，範圍為 1–1000；快照上限為 8 份、30 秒、4 MiB，容量不足時回傳 `503 snapshot_unavailable` 並附上 `Retry-After`。游標無法辨識時回傳 `410 snapshot_expired`；可辨識但篩選條件或 `limit` 不同的游標回傳 `400 invalid_request`。
@@ -1223,7 +1225,7 @@ GET 與成功的 PATCH 回應中有唯讀的 `recording`：`flows`、`logs`、`d
 | 欄位 | 限制 | 內建預設值 |
 | --- | --- | --- |
 | `update_interval` | 秒，最多一年；`0` 表示僅依請求重新整理 | `86400` |
-| `user_agent` | 1–256 個可列印 ASCII 字元 | `honk/<version>` |
+| `user_agent` | 1–256 個可列印 ASCII 字元 | `clash.meta` |
 | `route` | `direct`、`routing` 或已設定的策略群組名稱（1–64 個字元，不含控制字元）；預設繼承 `assets.route` | `routing` |
 | `cache` | 僅在 `global.store_subscribe` 開啟訂閱儲存時可用 | `true` |
 
@@ -1265,7 +1267,7 @@ DELETE 不接受請求內容與查詢參數：帶了任意一個就回傳 `400 i
 
 沒有用到的資產不會列出。已載入快照互相衝突時回報不可用，不會隨便挑一個。
 
-更新需要 `config_write`、來源寫入權限，且每個已載入資產都要有下載 URL：來自設定檔的 `assets.geodata.geosite`/`assets.geodata.geoip`，或在來源可設定時來自已儲存或內建的 URL，見下節。URL 不作為請求參數。只接受最終直達的 HTTP(S) URL，拒絕 userinfo、片段、redirect 與 content encoding。
+更新需要 `config_write`、來源寫入權限，且每個已載入資產都要有下載 URL：來自設定檔的 `assets.geodata.geosite`/`assets.geodata.geoip`，或在來源可設定時來自已儲存或內建的 URL，見下節。URL 不作為請求參數。只接受最終直達的 HTTP(S) URL，拒絕 userinfo、片段與 redirect。傳輸正文與解壓後的正文分別受大小限制。
 
 HTTPS 會驗證憑證。直連請求只用設定中那個數字位址的 `global.bootstrap_resolver` 解析網域名稱，不會退回系統 DNS。`routing` 依路由規則匹配時，先用這個解析器查網域名稱；沒設定或查詢失敗時，再查 `/etc/hosts` 與系統網域名稱伺服器。
 
@@ -1370,7 +1372,7 @@ loopback 主體不能修改 `geodata`，會收到 `403 permission_denied`。所�
 | `http_failed` | 連線建立後 HTTP 交換失敗，例如回應格式錯誤或讀取回應內容出錯。 |
 | `http_not_found` | 檔案 URL 回傳 404。 |
 | `http_status_rejected` | 檔案 URL 回傳 200 以外的狀態，或校驗 URL 回傳 200、404 以外的狀態；`http_status` 給出狀態碼。 |
-| `content_encoding_rejected` | 伺服器回傳 identity 以外的 content encoding。 |
+| `content_encoding_rejected` | 伺服器回傳不支援或疊加的編碼。可不編碼或使用 `identity`、`gzip`、`x-gzip`、`br` 其中一種。 |
 | `asset_too_large` | 回應內容超過 256 MiB，或校驗回應內容超過 1 KiB。 |
 | `route_blocked` | 下載路由把請求交給 `block`。 |
 | `group_unavailable` | 路由或其代理群組沒有可用的出站或節點。 |

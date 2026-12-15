@@ -231,6 +231,124 @@ async fn explicit_authorization_overrides_url_credentials() {
     assert_eq!(authorization, ["Bearer explicit"]);
 }
 
+fn compress(coding: &str, plain: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut wire = Vec::new();
+    match coding {
+        "gzip" | "x-gzip" => {
+            let mut gzip = flate2::write::GzEncoder::new(&mut wire, Default::default());
+            gzip.write_all(plain).unwrap();
+            gzip.finish().unwrap();
+        }
+        "br" => brotli::CompressorWriter::new(&mut wire, 4096, 3, 18)
+            .write_all(plain)
+            .unwrap(),
+        _ => wire.extend_from_slice(plain),
+    }
+    wire
+}
+
+/// Split the coding header, body and trailer across HTTP chunks. An unfinished
+/// response must be rejected before EOF and the driver must close the socket.
+async fn encoded(
+    coding: &str,
+    wire: &[u8],
+    limit: usize,
+    finish: bool,
+) -> Result<std::sync::Arc<[u8]>, &'static str> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = url::Url::parse(&format!("http://{}/asset", listener.local_addr().unwrap())).unwrap();
+    let mut reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nTransfer-Encoding: chunked\r\n\r\n"
+    )
+    .into_bytes();
+    for chunk in wire.chunks(7) {
+        reply.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        reply.extend_from_slice(chunk);
+        reply.extend_from_slice(b"\r\n");
+    }
+    if finish {
+        reply.extend_from_slice(b"0\r\n\r\n");
+    }
+    let timeout = Duration::from_secs(3);
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            header.push(stream.read_u8().await.unwrap());
+        }
+        let header = String::from_utf8(header).unwrap();
+        assert!(header.contains("accept-encoding: gzip, br\r\n"), "{header}");
+        stream.write_all(&reply).await.unwrap();
+        assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+    });
+    let response = super::Client::plain()
+        .get(&url, &http::HeaderMap::new(), timeout)
+        .await
+        .unwrap();
+    let by = tokio::time::Instant::now() + timeout;
+    let result = super::read(response, |_, _| true, by.into(), limit).await;
+    tokio::time::timeout(timeout, server)
+        .await
+        .unwrap()
+        .unwrap();
+    result.map(|reply| reply.body).map_err(|e| e.stage)
+}
+
+#[tokio::test]
+async fn negotiated_codings_decode_across_frames_at_the_limit() {
+    let plain = b"subscription body\n".repeat(4096);
+    for coding in ["identity", "gzip", "x-gzip", "br"] {
+        let wire = compress(coding, &plain);
+        let body = encoded(&coding.to_uppercase(), &wire, plain.len(), true)
+            .await
+            .unwrap();
+        assert_eq!(&*body, plain, "{coding}");
+    }
+    let mut headers = http::HeaderMap::new();
+    headers.insert(http::header::ACCEPT_ENCODING, "identity".parse().unwrap());
+    let request = credential_request(&headers).await;
+    assert!(request.contains("accept-encoding: identity\r\n"));
+    assert_eq!(request.matches("accept-encoding:").count(), 1);
+}
+
+#[tokio::test]
+async fn compressed_download_stops_on_either_cap_before_http_eof() {
+    for coding in ["gzip", "br"] {
+        let bomb = compress(coding, &vec![0; 1024 * 1024]);
+        assert!(bomb.len() < 2048);
+        assert_eq!(
+            encoded(coding, &bomb, 2048, false).await.unwrap_err(),
+            "asset_too_large"
+        );
+        let wire = compress(coding, b"tiny");
+        assert!(wire.len() > 4);
+        assert_eq!(
+            encoded(coding, &wire, 4, false).await.unwrap_err(),
+            "asset_too_large"
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_and_stacked_codings_are_rejected() {
+    for coding in ["gzip", "br"] {
+        let mut wire = compress(coding, b"not a complete subscription");
+        wire.pop();
+        assert_eq!(
+            encoded(coding, &wire, 256, true).await.unwrap_err(),
+            "http_failed"
+        );
+    }
+    for coding in ["zstd", "gzip, br", "gzip\r\nContent-Encoding: br"] {
+        assert_eq!(
+            encoded(coding, b"invalid", 256, true).await.unwrap_err(),
+            "content_encoding_rejected"
+        );
+    }
+}
+
 /// Answers one GET over an in-memory stream with `response`, read with a
 /// four-byte cap.
 async fn capped(response: &'static [u8]) -> Result<std::sync::Arc<[u8]>, &'static str> {

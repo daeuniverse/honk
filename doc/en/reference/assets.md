@@ -37,7 +37,7 @@ assets {
 | `geodata.checksum` | Omitted; `true` | Verify each downloaded file against its published `.sha256sum`. See [`geodata.checksum`](#geodatachecksum). |
 | `ui.url` | Omitted; `https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip` | External dashboard ZIP source. See [`ui.url`](#uiurl). |
 | `ui.route` | Omitted; `assets.route` | Route for the external UI ZIP download. See [`ui.route`](#uiroute). |
-| `subscription.ua` | Omitted; `honk/<version>` | Default request User-Agent for subscription entries. |
+| `subscription.ua` | Omitted; `clash.meta` | Default request User-Agent for subscription entries. |
 | `subscription.interval` | Omitted; `86400s` | Default periodic refresh interval. See [`subscription.interval`](#subscriptioninterval). |
 | `subscription.cache` | Omitted; `true` | Default per-entry body caching. See [`subscription.cache`](#subscriptioncache). |
 

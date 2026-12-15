@@ -14,7 +14,7 @@ async fn the_default_fetch_goes_through_routing() {
     assert_eq!(dials.load(Ordering::SeqCst), 1, "the rules chose the group");
     let requests = requests.lock();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].contains("user-agent: honk/"));
+    assert!(requests[0].contains("user-agent: clash.meta\r\n"));
     assert!(requests[0].contains("x-token: abc"));
 }
 
@@ -811,7 +811,7 @@ async fn a_sixth_redirect_fails_on_the_bound_before_its_location_is_checked() {
 /// taken and one that names a real encoding is not.
 #[tokio::test]
 async fn an_identity_content_encoding_is_accepted() {
-    for (encoding, accepted) in [(" Identity ", true), ("gzip", false)] {
+    for (encoding, accepted) in [(" Identity ", true), ("zstd", false)] {
         let (address, _) = serve(move |_| {
             format!(
                 "HTTP/1.1 200 OK\r\nContent-Encoding:{encoding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",

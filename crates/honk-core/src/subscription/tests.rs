@@ -508,42 +508,46 @@ async fn configured_subscription_user_agent_reaches_fetch_request() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut chunk = [0_u8; 256];
-        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-            let size = stream.read(&mut chunk).await.unwrap();
-            assert!(size > 0);
-            request.extend_from_slice(&chunk[..size]);
-        }
-        assert!(String::from_utf8_lossy(&request).lines().any(|line| {
-            line.trim_end_matches('\r')
-                .eq_ignore_ascii_case("user-agent: provider/2.0")
-        }));
-        let body = "socks5://127.0.0.1:1080#node";
-        stream
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+        for agent in ["provider/2.0", "inherited/1.0"] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.contains(&format!("user-agent: {agent}\r\n")));
+            assert_eq!(request.matches("user-agent:").count(), 1);
+            let body = "socks5://127.0.0.1:1080#node";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
                 )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
+                .await
+                .unwrap();
+        }
     });
     let config = honk_config::parser::parse_dae_config(&format!(
-            "subscription {{\nprovider: {{\nurl: 'http://{address}/sub'\nua: 'provider/2.0'\ninterval: 0\ndownload_detour: direct\n}}\n}}"
-        ))
-        .unwrap();
-
-    let nodes = SubscriptionManager::new()
-        .unwrap()
-        .fetch(&config.subscriptions[0])
-        .await
-        .unwrap();
+        r#"
+        assets {{
+            subscription {{ ua: 'inherited/1.0' }}
+        }}
+        subscription {{
+            provider: 'http://{address}/sub' {{ ua: 'provider/2.0' }}
+            other: 'http://{address}/other'
+        }}
+    "#
+    ))
+    .unwrap();
+    let manager = SubscriptionManager::new().unwrap();
+    for mut sub in config.subscriptions {
+        sub.download_detour = "direct".into();
+        assert_eq!(manager.fetch(&sub).await.unwrap().len(), 1);
+    }
     server.await.unwrap();
-    assert_eq!(nodes.len(), 1);
 }
 
 #[tokio::test]
@@ -645,11 +649,10 @@ async fn fetch_error_chain_redacts_subscription_url() {
             assert!(request.len() <= 16 * 1024, "HTTP request headers too large");
         }
         let request = String::from_utf8_lossy(&request);
-        let expected = format!("user-agent: {DEFAULT_SUBSCRIPTION_USER_AGENT}");
         assert!(
             request
                 .lines()
-                .any(|line| { line.trim_end_matches('\r').eq_ignore_ascii_case(&expected) })
+                .any(|line| line.eq_ignore_ascii_case("user-agent: clash.meta"))
         );
         stream
             .write_all(

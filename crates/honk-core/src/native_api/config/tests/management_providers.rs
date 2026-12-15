@@ -280,7 +280,7 @@ async fn managed_provider_options_are_advertised_validated_and_written() {
     // The fixture turns store_subscribe off, so cache is not offered.
     assert_eq!(
         capabilities["resources"]["providers"]["create_options"],
-        json!({"update_interval": 86400, "user_agent": format!("honk/{}", env!("CARGO_PKG_VERSION")), "route":"routing"})
+        json!({"update_interval": 86400, "user_agent": "clash.meta", "route":"routing"})
     );
     for invalid in [
         json!({"kind":"other"}),

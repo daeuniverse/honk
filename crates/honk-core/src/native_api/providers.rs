@@ -24,12 +24,11 @@ use super::{
     parse_query, timestamp,
     types::RequestId,
 };
-#[cfg(test)]
-use crate::subscription::route::FetchFailure;
 use crate::{
     control::ReloadOutcome,
     subscription::{
         SubscriptionMergeReply, SubscriptionSupervisorHandle,
+        route::FetchFailure,
         supervisor::{ProviderLoad, RefreshRefusal, RefreshReport, RefreshState},
     },
 };
@@ -110,6 +109,18 @@ fn error_message(code: &str) -> Option<&'static str> {
         ),
         _ => None,
     }
+}
+
+/// Refresh operations may expose failure facts, but not the selected route.
+fn fetch_details(failure: &FetchFailure) -> Value {
+    let mut details = json!({"stage": failure.stage});
+    if let Some(status) = failure.http_status {
+        details["http_status"] = json!(status);
+    }
+    if let Some(fact) = failure.socket_error {
+        details["socket_error"] = json!(fact);
+    }
+    details
 }
 
 /// Names the configuration diagnostic that rejected a publication.
@@ -200,16 +211,15 @@ impl Provider {
                     .fetch
                     .as_ref()
                     .map(|failure| {
-                        let mut details = json!({
-                            "stage": failure.stage,
-                            "node": failure.via.as_ref().map(|via| &via.node),
-                            "group_id": failure.via.as_ref()
+                        let mut details = fetch_details(failure);
+                        details["node"] = json!(failure.via.as_ref().map(|via| &via.node));
+                        details["group_id"] = json!(
+                            failure
+                                .via
+                                .as_ref()
                                 .and_then(|via| via.group.as_deref())
-                                .and_then(&group_id),
-                        });
-                        if let Some(fact) = failure.socket_error {
-                            details["socket_error"] = json!(fact);
-                        }
+                                .and_then(&group_id)
+                        );
                         details
                     })
                     .or_else(|| rejection_details(load.rejection)),
@@ -727,13 +737,14 @@ impl RefreshReport for RefreshOperation {
                     code,
                     error_message(code)
                         .unwrap_or("Provider refresh did not complete successfully."),
-                    load.fetch.as_ref().and_then(|f| match f.socket_error {
-                        Some(fact) => Some(json!({"stage": f.stage, "socket_error": fact})),
-                        None if f.stage == crate::subscription::REDIRECT_DOWNGRADE => {
-                            Some(json!({"stage":f.stage}))
-                        }
-                        None => None,
-                    }),
+                    load.fetch
+                        .as_ref()
+                        .filter(|f| {
+                            f.http_status.is_some()
+                                || f.socket_error.is_some()
+                                || f.stage == crate::subscription::REDIRECT_DOWNGRADE
+                        })
+                        .map(fetch_details),
                 );
             }
         }

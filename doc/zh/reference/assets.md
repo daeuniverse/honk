@@ -37,7 +37,7 @@ assets {
 | `geodata.checksum` | 省略，`true` | 按随文件发布的 `.sha256sum` 校验每个下载文件。见 [`geodata.checksum`](#geodatachecksum)。 |
 | `ui.url` | 省略，`https://github.com/Zephyruso/zashboard/releases/latest/download/dist.zip` | 外部 dashboard ZIP 来源。见 [`ui.url`](#uiurl)。 |
 | `ui.route` | 省略，`assets.route` | 外部 UI ZIP 下载的出口。见 [`ui.route`](#uiroute)。 |
-| `subscription.ua` | 省略，`honk/<version>` | 订阅条目的默认请求 User-Agent。 |
+| `subscription.ua` | 省略，`clash.meta` | 订阅条目的默认请求 User-Agent。 |
 | `subscription.interval` | 省略，`86400s` | 默认定期刷新间隔。见 [`subscription.interval`](#subscriptioninterval)。 |
 | `subscription.cache` | 省略，`true` | 条目正文的默认缓存开关。见 [`subscription.cache`](#subscriptioncache)。 |
 

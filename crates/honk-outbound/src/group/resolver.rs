@@ -764,6 +764,7 @@ impl GroupManager {
             choices.iter().any(Option::is_some)
         });
         self.selector_choice.write().replace(state);
+        self.migrate_automatic_selections_from(old);
     }
 }
 
