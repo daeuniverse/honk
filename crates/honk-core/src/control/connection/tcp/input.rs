@@ -33,6 +33,8 @@ const REFILL_DOMAIN: usize = 253;
 // One pre-funded cell shared only by the original stream and its exact
 // callback. Never retain the scope or application buffers in the callback.
 pub(in crate::control) struct BareTcp {
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(super) app: parking_lot::Mutex<(Option<uid::app::AppFlow>, MemoryReservation)>,
     launch: Option<((MemoryReservation, MemoryReservation), MemoryReservation)>,
     ack: parking_lot::Mutex<Option<PacketCompletion>>,
     refill: parking_lot::Mutex<Option<DeferredRefill>>,
@@ -65,11 +67,14 @@ impl FlowIo {
             reserve(sniffing::SNIFF_MEMORY)?,
         );
         let callback = reserve(size_of::<(Arc<BareTcp>, TcpLifetime)>())?;
+        let bytes = size_of::<BareTcp>() + 2 * size_of::<usize>() + REFILL_DOMAIN;
         self.bare = Some(Arc::new(BareTcp {
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            app: parking_lot::Mutex::new((None, reserve(uid::app::FLOW_BYTES)?)),
             launch: Some((buffers, callback)),
             ack: Default::default(),
             refill: Default::default(),
-            _memory: reserve(size_of::<BareTcp>() + 2 * size_of::<usize>() + REFILL_DOMAIN)?,
+            _memory: reserve(bytes)?,
         }));
         Some(())
     }
@@ -469,6 +474,14 @@ impl TcpFlow {
                         if let (Some((r, _)), Some(node)) = (refill, deferred) {
                             *bare.refill.lock() =
                                 Some((r, node, tokio::runtime::Handle::current()));
+                        }
+                        // TIME_WAIT retains the exact callback, not a finished relay's
+                        // policy or its credit. Aborts keep both until exact retirement.
+                        #[cfg(all(feature = "embedded", packet_datapath))]
+                        {
+                            let (owner, credit) = &mut *bare.app.lock();
+                            owner.take();
+                            credit.shrink_to(0);
                         }
                         flow.stream.commit_application();
                         return Ok(Retirement::Transferred);

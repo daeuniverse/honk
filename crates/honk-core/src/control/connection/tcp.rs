@@ -256,22 +256,11 @@ impl ControlPlaneHandle {
             ..Default::default()
         };
         drop(backend);
-        Ok(PacketRoutingSnapshot {
-            source: None,
-            source_mac: None,
-            process: None,
-            mode: super::handoff::ModeDecision {
-                name: decision.outbound.clone(),
-                constraint: Default::default(),
-                group_id: None,
-            },
-            mode_state: None,
-            admission_final: true,
-            memory: None,
-            decision,
-            catalog: published.catalog.clone().filter(|_| record_route),
+        Ok(PacketRoutingSnapshot::terminal(
             published,
-        })
+            decision,
+            record_route,
+        ))
     }
 
     pub(in crate::control) async fn serve_connection(
@@ -404,6 +393,21 @@ impl ControlPlaneHandle {
             }
         };
         let (auxiliary, task_cancel) = auxiliary.unzip();
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let app = if let IngressStream::Packet(stream) = &input
+            && let Some(bare) = &stream.bare
+        {
+            let admission = self
+                .connection_tracker
+                .app_routes
+                .admit(self.uid.as_ref(), (6, client_addr, original_dst))
+                .await;
+            let decision = admission.decision.clone();
+            bare.app.lock().0 = Some(admission);
+            Some(decision)
+        } else {
+            None
+        };
         let mut observation = ConnectionObservation::begin_in(
             self.native.as_deref(),
             crate::observe::vocab::Network::Tcp,
@@ -416,6 +420,10 @@ impl ControlPlaneHandle {
         );
         if let IngressStream::Packet(stream) = &input {
             observation.packet_mac(stream.source_mac());
+        }
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if let Some(app) = &app {
+            app.attribute(observation.flow());
         }
         let native_observer = observation
             .flow()
@@ -473,6 +481,10 @@ impl ControlPlaneHandle {
                 let pinned_route = if let TcpFlow::Packet(packet) = &mut flow {
                     let stream = &mut packet.stream;
                     let snapshot = match stream.take_routing() {
+                        #[cfg(all(feature = "embedded", packet_datapath))]
+                        _ if app.as_ref().is_some_and(|a| a.direct()) => {
+                            PacketRoutingSnapshot::app_direct(self)
+                        }
                         Some(snapshot) => snapshot,
                         None => {
                             self.prepare_packet_routing_snapshot(
@@ -860,7 +872,7 @@ impl ControlPlaneHandle {
                                   deadline,
                                   cold,
                                   observation: &ConnectionObservation| {
-                    self.race_candidates(
+                    let dial = self.race_candidates(
                         &plan.candidates,
                         original_dst,
                         target_domain.as_deref(),
@@ -875,8 +887,11 @@ impl ControlPlaneHandle {
                         plan.route_revision,
                         cold,
                         observation,
-                    )
-                    .await
+                    );
+                    let dial = std::pin::pin!(dial);
+                    #[cfg(all(feature = "embedded", packet_datapath))]
+                    let dial = uid::app::dial(app.as_deref(), dial);
+                    dial.await
                 };
                 let raced = race(&plan, dial_deadline, cold_urltest, &observation).await;
                 let (winner, row) = match raced {
@@ -1020,6 +1035,8 @@ impl ControlPlaneHandle {
                     endpoints: (client_addr, original_dst),
                     src_mac,
                     network: "tcp",
+                    #[cfg(all(feature = "embedded", packet_datapath))]
+                    app: app.as_deref(),
                     flow: observation.flow(),
                     tracker: &self.connection_tracker,
                 };
@@ -1401,6 +1418,8 @@ impl ControlPlaneHandle {
                         .ok()
                         .flatten()
                 }
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                None if let Some(app) = &app => app.run(operation).await,
                 None => Some(operation.await),
             }
         };

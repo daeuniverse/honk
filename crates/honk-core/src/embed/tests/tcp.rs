@@ -3,7 +3,12 @@ use honk_netstack::wire::{self, tcp};
 use std::net::SocketAddr;
 
 fn segment(fd: &mut UnixStream, dst: SocketAddr, seq: u32, ack: u32, flags: u8, data: &[u8]) {
-    let mut packet = [0; 1500];
+    fd.write_all(&tcp_packet(41689, dst, seq, ack, flags, data))
+        .unwrap();
+}
+
+fn tcp_packet(port: u16, dst: SocketAddr, seq: u32, ack: u32, flags: u8, data: &[u8]) -> Vec<u8> {
+    let mut packet = vec![0; 1500];
     let length = tcp::emit_packet(
         &mut packet,
         if dst.is_ipv4() {
@@ -15,7 +20,7 @@ fn segment(fd: &mut UnixStream, dst: SocketAddr, seq: u32, ack: u32, flags: u8, 
         .unwrap(),
         dst.ip(),
         &tcp::Header {
-            src_port: 41689,
+            src_port: port,
             dst_port: dst.port(),
             seq,
             ack,
@@ -27,7 +32,8 @@ fn segment(fd: &mut UnixStream, dst: SocketAddr, seq: u32, ack: u32, flags: u8, 
         [data, &[]],
     )
     .unwrap();
-    fd.write_all(&packet[..length]).unwrap();
+    packet.truncate(length);
+    packet
 }
 
 fn exchange(mut peer: UnixStream, target: SocketAddr) -> UnixStream {
@@ -155,12 +161,7 @@ async fn chain_refusal_precedes_first_physical_connect() {
     ) {
         return;
     }
-    // Loopback peers intentionally skip protection. Bind the machine's own non-loopback address; no remote peer is used.
-    let ip = nix::ifaddrs::getifaddrs()
-        .unwrap()
-        .filter_map(|entry| entry.address?.as_sockaddr_in().map(|v| v.ip()))
-        .find(|ip| !ip.is_loopback() && !ip.is_unspecified())
-        .expect("test host requires a local non-loopback address");
+    let ip = physical_ip();
     let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
     let front = honk_config::node::Node::from_share_link(&format!(
         "socks5://{}#front",
@@ -333,4 +334,613 @@ async fn bare_ipv6_direct_is_denied_only_in_the_disabled_capture() {
         drop(peer);
     }
     engine.shutdown().await.unwrap();
+}
+
+fn physical_ip() -> std::net::Ipv4Addr {
+    // Loopback peers intentionally skip protection. Bind the machine's own non-loopback address; no remote peer is used.
+    nix::ifaddrs::getifaddrs()
+        .unwrap()
+        .filter_map(|entry| entry.address?.as_sockaddr_in().map(|v| v.ip()))
+        .find(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        .expect("test host requires a local non-loopback address")
+}
+
+mod app {
+    use super::*;
+    use SocketPurpose::{AppDirect, RuleDirect};
+    use honk_netstack::wire::udp;
+    use tokio::{
+        net::{TcpListener, TcpStream, UdpSocket, UnixDatagram as Tun},
+        sync::mpsc,
+        time::timeout,
+    };
+
+    const A: u32 = 10_001;
+    const B: u32 = 10_002;
+    const WAIT: Duration = Duration::from_secs(4);
+    const CLIENT: &str = "192.0.2.7";
+
+    struct Bind {
+        events: mpsc::UnboundedSender<SocketPurpose>,
+        refuse: AtomicBool,
+        pause: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl honk_outbound::util::SocketProtector for Bind {
+        fn protect(&self, _: RawFd) -> std::io::Result<()> {
+            panic!("missing purpose")
+        }
+        fn protect_for(&self, _: RawFd, purpose: SocketPurpose) -> std::io::Result<()> {
+            // Refuse autonomous control probes independently. Only application sockets
+            // may reach the real local fixtures, and both direct purposes are asserted.
+            if purpose == SocketPurpose::ProxyOrControl {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            self.events.send(purpose).unwrap();
+            if let Some(gate) = self.pause.lock().take() {
+                let _ = gate.recv_timeout(WAIT);
+            }
+            if self.refuse.load(Ordering::Relaxed) {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        }
+    }
+
+    fn bypass() -> AppRoutingPolicy {
+        AppRoutingPolicy {
+            uids: HashSet::from([A]),
+            ..Default::default()
+        }
+    }
+
+    struct Device {
+        fd: Tun,
+        bind: Arc<Bind>,
+        events: mpsc::UnboundedReceiver<SocketPurpose>,
+    }
+    impl Device {
+        async fn start(e: &EmbeddedEngine) -> Self {
+            let (events, rx) = mpsc::unbounded_channel();
+            let bind = Arc::new(Bind {
+                events,
+                refuse: false.into(),
+                pause: Default::default(),
+            });
+            let (mut cfg, fd) = pair(Protect::new());
+            cfg.protector = bind.clone();
+            fd.set_nonblocking(true).unwrap();
+            e.start_tunnel(cfg).await.unwrap();
+            Self {
+                // SOCK_SEQPACKET short reads mean end-of-record, not an empty receive queue.
+                fd: Tun::from_std(std::os::fd::OwnedFd::from(fd).into()).unwrap(),
+                bind,
+                events: rx,
+            }
+        }
+        async fn purpose(&mut self, expected: SocketPurpose) {
+            assert_eq!(
+                timeout(WAIT, self.events.recv())
+                    .await
+                    .expect("no physical socket admission"),
+                Some(expected)
+            );
+        }
+        async fn recv(&mut self, proto: u8, port: u16) -> Vec<u8> {
+            timeout(WAIT, async {
+                let mut packet = [0; 1500];
+                loop {
+                    let n = self.fd.recv(&mut packet).await.unwrap();
+                    let ip = wire::parse_ip(&packet[..n]).unwrap();
+                    let data = &packet[ip.payload];
+                    if ip.proto == proto && data[2..4] == port.to_be_bytes() {
+                        return data.to_vec();
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("missing TUN response for {proto}/{port}"))
+        }
+        async fn connect(&mut self, port: u16, dst: SocketAddr, bytes: &[u8]) -> u32 {
+            self.fd
+                .send(&tcp_packet(port, dst, 100, 0, tcp::SYN, b""))
+                .await
+                .unwrap();
+            let (syn, _) = tcp::parse(&self.recv(6, port).await).unwrap();
+            assert_eq!(
+                (syn.flags & (tcp::SYN | tcp::ACK), syn.ack),
+                (tcp::SYN | tcp::ACK, 101)
+            );
+            let ack = syn.seq.wrapping_add(1);
+            self.fd
+                .send(&tcp_packet(port, dst, 101, ack, tcp::ACK, bytes))
+                .await
+                .unwrap();
+            ack
+        }
+        async fn send(&mut self, port: u16, dst: SocketAddr, bytes: &[u8]) {
+            let mut packet = [0; 1500];
+            let n = udp::emit_packet(
+                &mut packet,
+                (CLIENT.parse::<std::net::IpAddr>().unwrap(), port).into(),
+                dst,
+                bytes,
+            )
+            .unwrap();
+            self.fd.send(&packet[..n]).await.unwrap();
+        }
+        async fn echo(&mut self, port: u16, server: &UdpSocket) -> SocketAddr {
+            self.send(port, server.local_addr().unwrap(), b"hello")
+                .await;
+            let mut buf = [0; 20];
+            let (n, peer) = timeout(WAIT, server.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], b"hello");
+            server.send_to(b"reply", peer).await.unwrap();
+            assert!(self.recv(17, port).await.ends_with(b"reply"));
+            peer
+        }
+        async fn open(
+            &mut self,
+            server: &TcpListener,
+            port: u16,
+            purpose: SocketPurpose,
+        ) -> (TcpStream, u32) {
+            let ack = self.connect(port, server.local_addr().unwrap(), b"a").await;
+            self.purpose(purpose).await;
+            let (mut stream, _) = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+            assert_eq!(
+                timeout(WAIT, stream.read_u8()).await.unwrap().unwrap(),
+                b'a'
+            );
+            (stream, ack)
+        }
+    }
+
+    #[tokio::test]
+    async fn hot_switch_drains_only_changed_owners_without_reopening_tun() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_EMBED_CHILD",
+            "embed::tests::tcp::app::hot_switch_drains_only_changed_owners_without_reopening_tun",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let e = EmbeddedEngine::open(options(dir.path())).await.unwrap();
+        let _tracking = e.enable_connection_tracking();
+        let flows = match &e.inner.life.lock().await.mode {
+            Mode::Live(l) => l.state.observation.core.flows.clone(),
+            _ => unreachable!(),
+        };
+        flows.set_recording(true);
+        let (slow, mut pending) = mpsc::unbounded_channel();
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let record = calls.clone();
+        e.set_uid_resolver(Some(Arc::new(move |proto, src, dst| {
+            assert_eq!(thread::current().name(), Some("honk-uid"));
+            record.lock().push((proto, src.port(), dst));
+            match src.port() {
+                40002 | 44002 => Some(B),
+                40003 => None,
+                40004 => Some(u32::MAX),
+                40005 => {
+                    let (release, wait) = std::sync::mpsc::channel();
+                    slow.send(release).unwrap();
+                    wait.recv_timeout(WAIT).ok()
+                }
+                _ => Some(A),
+            }
+        })))
+        .await;
+        assert_eq!(
+            e.replace_app_routing_policy(Some(bypass())).await.unwrap(),
+            1
+        );
+        let mut tun = Device::start(&e).await;
+        let state = e.subscribe_tunnel_state();
+        let epoch = state.borrow().clone();
+        let ip = physical_ip();
+        let tcp = TcpListener::bind((ip, 0)).await.unwrap();
+        let udp = UdpSocket::bind((ip, 0)).await.unwrap();
+        let (mut b, ack) = tun.open(&tcp, 40002, RuleDirect).await;
+        let peer = tun.echo(40002, &udp).await;
+        tun.purpose(RuleDirect).await;
+        let rows = |uid| {
+            e.inner
+                .tracker
+                .snapshot()
+                .into_iter()
+                .filter(|r| r.owner_uid == Some(uid))
+                .map(|r| r.id)
+                .collect::<HashSet<_>>()
+        };
+        let b_ids = rows(B);
+        assert_eq!(b_ids.len(), 2);
+        for (index, purpose, policy) in [
+            (0, AppDirect, Some(AppRoutingPolicy::default())),
+            (
+                1,
+                RuleDirect,
+                Some(AppRoutingPolicy {
+                    mode: AppRoutingMode::ProxyOnlyListed,
+                    uids: HashSet::from([B]),
+                    ..Default::default()
+                }),
+            ),
+            (2, AppDirect, None),
+        ] {
+            let (mut a, _) = tun.open(&tcp, 41000 + index, purpose).await;
+            tun.echo(40001, &udp).await;
+            tun.purpose(purpose).await;
+            let active = rows(A);
+            assert_eq!(active.len(), 2);
+            for id in active {
+                assert_eq!(flows.test_detail(&id)["input"]["uid"], A);
+            }
+            assert_eq!(
+                e.replace_app_routing_policy(policy).await.unwrap(),
+                u64::from(index) + 2
+            );
+            assert!(rows(A).is_empty(), "stale UID A after replacement");
+            assert_eq!(rows(B), b_ids);
+            assert_eq!(*state.borrow(), epoch);
+            assert_eq!(timeout(WAIT, a.read(&mut [0])).await.unwrap().unwrap(), 0);
+            assert_eq!(tun.echo(40002, &udp).await, peer);
+            tun.fd
+                .send(&tcp_packet(
+                    40002,
+                    tcp.local_addr().unwrap(),
+                    102 + u32::from(index),
+                    ack,
+                    tcp::ACK,
+                    b"b",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(timeout(WAIT, b.read_u8()).await.unwrap().unwrap(), b'b');
+            assert!(tun.events.try_recv().is_err());
+        }
+        assert_eq!(calls.lock().len(), 8, "only one UID lookup per new owner");
+        // Disabled: observation stays asynchronous. Enabling must reuse this in-flight result.
+        tun.send(40005, udp.local_addr().unwrap(), b"pending").await;
+        let release = timeout(WAIT, pending.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            timeout(WAIT, udp.recv(&mut [0; 16]))
+                .await
+                .unwrap()
+                .unwrap(),
+            7
+        );
+        tun.purpose(RuleDirect).await;
+        let mut switch = Box::pin(e.replace_app_routing_policy(Some(bypass())));
+        assert!(
+            timeout(Duration::from_millis(30), &mut switch)
+                .await
+                .is_err()
+        );
+        // Cancellation of the host waiter cannot abandon the publication or drain.
+        drop(switch);
+        release.send(A).unwrap();
+        assert_eq!(
+            e.replace_app_routing_policy(Some(bypass())).await.unwrap(),
+            6
+        );
+        assert!(rows(A).is_empty());
+        for port in [40003, 40004] {
+            tun.echo(port, &udp).await;
+            tun.purpose(RuleDirect).await;
+        }
+        // The blocking resolver is parked, but a live owner still gets both pump turns.
+        tun.send(40005, udp.local_addr().unwrap(), b"slow").await;
+        let release = timeout(WAIT, pending.recv()).await.unwrap().unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), tun.echo(40002, &udp))
+                .await
+                .unwrap(),
+            peer
+        );
+        assert!(tun.events.try_recv().is_err());
+        release.send(A).unwrap();
+        tun.purpose(AppDirect).await;
+        assert_eq!(
+            timeout(WAIT, udp.recv(&mut [0; 16]))
+                .await
+                .unwrap()
+                .unwrap(),
+            4
+        );
+        assert_eq!(calls.lock().len(), 12);
+        // A global block overrides B's ordinary direct route but not A's bypass.
+        let target = json!({"kind":"node","id":honk_config::config::BLOCK_NODE_ID});
+        let mode = ok(
+            &e.api_router(),
+            Method::PUT,
+            "/api/v1/x-honk/runtime/mode",
+            Some(json!({"mode":"global","target":target})),
+        )
+        .await;
+        assert_eq!(mode["mode"], "global");
+        tun.connect(44002, tcp.local_addr().unwrap(), b"b").await;
+        timeout(WAIT, async {
+            loop {
+                if tcp::parse(&tun.recv(6, 44002).await).unwrap().0.flags & tcp::RST != 0 {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let (_a, _) = tun.open(&tcp, 44001, AppDirect).await;
+        assert_eq!(*state.borrow(), epoch);
+        // A 53 lookup has a task but no UDP lease yet. Stop must cancel that task too.
+        tun.send(
+            40005,
+            (ip, 53).into(),
+            &honk_dns::wire::build_dns_query("pending.test", 1),
+        )
+        .await;
+        let release = timeout(WAIT, pending.recv()).await.unwrap().unwrap();
+        let (first, second, stop) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                e.replace_app_routing_policy(None),
+                e.replace_app_routing_policy(Some(bypass())),
+                e.stop_tunnel()
+            )
+        })
+        .await
+        .unwrap();
+        assert_ne!(first.unwrap(), second.unwrap());
+        stop.unwrap(); // includes the zero-budget postcondition
+        release.send(A).unwrap();
+        assert!(e.inner.tracker.snapshot().is_empty());
+        e.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bypass_precedes_rules_and_both_dns_interceptors_and_never_retries_unbound() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_EMBED_CHILD",
+            "embed::tests::tcp::app::bypass_precedes_rules_and_both_dns_interceptors_and_never_retries_unbound",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        let config = std::fs::read_to_string(&opts.initial_config)
+            .unwrap()
+            .replace("fallback: direct", "dport(53) -> direct\n fallback: block");
+        std::fs::write(
+            &opts.initial_config,
+            format!("{config}\ndns {{ routing {{ request {{ fallback: reject }} }} }}\n"),
+        )
+        .unwrap();
+        let e = EmbeddedEngine::open(opts).await.unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lookups = calls.clone();
+        e.set_uid_resolver(Some(Arc::new(move |_, src, _| {
+            lookups.fetch_add(1, Ordering::Relaxed);
+            Some(if src.port() % 2 == 1 { A } else { B })
+        })))
+        .await;
+        let mut tun = Device::start(&e).await;
+        e.replace_app_routing_policy(Some(bypass())).await.unwrap();
+        let ip = physical_ip();
+        let udp = UdpSocket::bind((ip, 0)).await.unwrap();
+        let tcp = TcpListener::bind((ip, 0)).await.unwrap();
+        let (_live, _) = tun.open(&tcp, 41001, AppDirect).await;
+        tun.echo(41001, &udp).await;
+        tun.purpose(AppDirect).await;
+        // Same destinations, but B still hits the fallback block.
+        tun.send(41002, udp.local_addr().unwrap(), b"blocked").await;
+        tun.connect(41002, tcp.local_addr().unwrap(), b"blocked")
+            .await;
+        let dst = (ip, 53).into();
+        let query = honk_dns::wire::build_dns_query("policy.test", 1);
+        let frame = [&(query.len() as u16).to_be_bytes()[..], &query].concat();
+        tun.send(42002, dst, &query).await;
+        let packet = tun.recv(17, 42002).await;
+        let (from, to, payload) = udp::parse(&packet).unwrap();
+        assert_eq!((from, to), (53, 42002));
+        assert_eq!(&packet[payload][..2], &query[..2]);
+        assert_ne!(packet[10] & 128, 0);
+        tun.connect(42002, dst, &frame).await;
+        loop {
+            let packet = tun.recv(6, 42002).await;
+            let (head, n) = tcp::parse(&packet).unwrap();
+            assert_eq!(head.flags & tcp::RST, 0);
+            if packet.len() > n {
+                assert_eq!(&packet[n + 2..n + 4], &query[..2]);
+                assert_ne!(packet[n + 4] & 128, 0);
+                break;
+            }
+        }
+        assert!(tun.events.try_recv().is_err());
+        tun.bind.refuse.store(true, Ordering::Relaxed);
+        // Valid DNS from A reaches physical admission, not the local rejector.
+        tun.send(42001, dst, &query).await;
+        tun.purpose(AppDirect).await;
+        tun.connect(42001, dst, &frame).await;
+        tun.purpose(AppDirect).await;
+        tun.send(43001, udp.local_addr().unwrap(), b"refused").await;
+        tun.purpose(AppDirect).await;
+        tun.connect(43001, tcp.local_addr().unwrap(), b"refused")
+            .await;
+        tun.purpose(AppDirect).await;
+        let mut buf = [0; 1500];
+        tokio::select! {
+            result=udp.recv_from(&mut buf)=>panic!("bypassed block/bind refusal: {result:?}"),
+            result=tcp.accept()=>panic!("bypassed block/bind refusal: {result:?}"),
+            event=tun.events.recv()=>panic!("unexpected retry {event:?}"),
+            _=tokio::time::sleep(Duration::from_millis(100))=>{}
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 10);
+        e.stop_tunnel().await.unwrap();
+        e.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn completed_app_tcp_does_not_hold_policy_through_time_wait() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_EMBED_CHILD",
+            "embed::tests::tcp::app::completed_app_tcp_does_not_hold_policy_through_time_wait",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let e = EmbeddedEngine::open(options(dir.path())).await.unwrap();
+        let _tracking = e.enable_connection_tracking();
+        let flows = match &e.inner.life.lock().await.mode {
+            Mode::Live(l) => l.state.observation.core.flows.clone(),
+            _ => unreachable!(),
+        };
+        flows.set_recording(true);
+        e.set_uid_resolver(Some(Arc::new(|_, _, _| Some(A)))).await;
+        e.replace_app_routing_policy(Some(bypass())).await.unwrap();
+        let mut tun = Device::start(&e).await;
+        let tcp = TcpListener::bind((physical_ip(), 0)).await.unwrap();
+        let dst = tcp.local_addr().unwrap();
+        let (mut peer, _) = tun.open(&tcp, 41001, AppDirect).await;
+        let row = e.inner.tracker.snapshot().pop().unwrap();
+        assert_eq!(row.owner_uid, Some(A));
+        peer.shutdown().await.unwrap();
+        let ack = loop {
+            let (h, _) = tcp::parse(&tun.recv(6, 41001).await).unwrap();
+            assert_eq!(h.flags & tcp::RST, 0);
+            if h.flags & tcp::FIN != 0 {
+                break h.seq.wrapping_add(1);
+            }
+        };
+        let fin = tcp_packet(41001, dst, 102, ack, tcp::FIN | tcp::ACK, b"");
+        // A duplicate FIN is still answered by the original TIME_WAIT entry after the switch.
+        for duplicate in [false, true] {
+            if duplicate {
+                timeout(WAIT, async {
+                    while flows.test_detail(&row.id)["state"] != "closed" {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                timeout(Duration::from_secs(1), e.replace_app_routing_policy(None))
+                    .await
+                    .expect("policy waited for TIME_WAIT")
+                    .unwrap();
+                assert_eq!(e.inner.tracker.snapshot()[0].id, row.id);
+            }
+            tun.fd.send(&fin).await.unwrap();
+            let (h, _) = tcp::parse(&tun.recv(6, 41001).await).unwrap();
+            assert_eq!(
+                (h.flags & (tcp::RST | tcp::FIN | tcp::ACK), h.ack),
+                (tcp::ACK, 103)
+            );
+        }
+        e.stop_tunnel().await.unwrap();
+        e.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp53_reuses_app_owner_until_policy_retirement() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_EMBED_CHILD",
+            "embed::tests::tcp::app::udp53_reuses_app_owner_until_policy_retirement",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let opts = options(dir.path());
+        writeln!(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&opts.initial_config)
+                .unwrap(),
+            "dns {{ routing {{ request {{ fallback: reject }} }} }}"
+        )
+        .unwrap();
+        let e = EmbeddedEngine::open(opts).await.unwrap();
+        let _tracking = e.enable_connection_tracking();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lookups = calls.clone();
+        let dst: SocketAddr = "127.0.0.77:53".parse().unwrap();
+        e.set_uid_resolver(Some(Arc::new(move |proto, src, target| {
+            assert_eq!((proto, src.port(), target), (17, 42001, dst));
+            lookups.fetch_add(1, Ordering::Relaxed);
+            Some(A)
+        })))
+        .await;
+        e.replace_app_routing_policy(Some(bypass())).await.unwrap();
+        let mut tun = Device::start(&e).await;
+        let query = honk_dns::wire::build_dns_query("reuse.test", 1);
+        // An unconnected loopback UDP sender does not require a privileged DNS listener.
+        let mut owner = None;
+        for count in 1..=3 {
+            tun.send(42001, dst, &query).await;
+            let row = timeout(WAIT, async {
+                loop {
+                    if let [row] = &e.inner.tracker.snapshot()[..]
+                        && row.upload >= count * query.len() as u64
+                    {
+                        assert_eq!(row.rule, "AppDirect");
+                        assert_eq!(row.owner_uid, Some(A));
+                        break row.id.clone();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("UDP/53 must forward the query through one direct endpoint");
+            assert_eq!(owner.get_or_insert_with(|| row.clone()), &row);
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                1,
+                "UDP/53 follower re-resolved UID"
+            );
+        }
+        e.replace_app_routing_policy(Some(AppRoutingPolicy::default()))
+            .await
+            .unwrap();
+        assert!(e.inner.tracker.snapshot().is_empty());
+        tun.send(42001, dst, &query).await;
+        let response = tun.recv(17, 42001).await;
+        assert_ne!(response[10] & 128, 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        e.stop_tunnel().await.unwrap();
+        e.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reversing_a_binding_initializer_fences_its_first_send() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_EMBED_CHILD",
+            "embed::tests::tcp::app::reversing_a_binding_initializer_fences_its_first_send",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let e = EmbeddedEngine::open(options(dir.path())).await.unwrap();
+        e.set_uid_resolver(Some(Arc::new(|_, _, _| Some(A)))).await;
+        let mut tun = Device::start(&e).await;
+        e.replace_app_routing_policy(Some(bypass())).await.unwrap();
+        let udp = UdpSocket::bind((physical_ip(), 0)).await.unwrap();
+        let (release, hold) = std::sync::mpsc::channel();
+        *tun.bind.pause.lock() = Some(hold);
+        for _ in 0..2 {
+            tun.send(41001, udp.local_addr().unwrap(), b"stale").await;
+        }
+        tun.purpose(AppDirect).await;
+        timeout(WAIT, e.replace_app_routing_policy(None))
+            .await
+            .unwrap()
+            .unwrap();
+        release.send(()).unwrap();
+        tun.echo(41001, &udp).await;
+        tun.purpose(RuleDirect).await;
+        assert!(
+            timeout(Duration::from_millis(100), udp.recv(&mut [0; 32]))
+                .await
+                .is_err()
+        );
+        e.stop_tunnel().await.unwrap();
+        e.shutdown().await.unwrap();
+    }
 }

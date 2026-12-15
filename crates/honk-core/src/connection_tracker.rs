@@ -48,7 +48,7 @@ impl CloseSignal {
         Arc::new(Self(watch::channel(ClosePhase::Active).0))
     }
 
-    fn claim(&self) -> bool {
+    pub(crate) fn claim(&self) -> bool {
         self.0.send_if_modified(|phase| {
             if *phase != ClosePhase::Active {
                 return false;
@@ -56,6 +56,11 @@ impl CloseSignal {
             *phase = ClosePhase::Closing;
             true
         })
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) fn is_closing(&self) -> bool {
+        *self.0.borrow() != ClosePhase::Active
     }
 
     pub(crate) async fn cancelled(&self) {
@@ -79,7 +84,7 @@ impl CloseSignal {
         });
     }
 
-    async fn completed(&self) -> CloseOutcome {
+    pub(crate) async fn completed(&self) -> CloseOutcome {
         let mut receiver = self.0.subscribe();
         match receiver
             .wait_for(|phase| matches!(phase, ClosePhase::Closed | ClosePhase::Failed))
@@ -111,6 +116,32 @@ pub(crate) enum CloseAction {
         token: u32,
         generation: u64,
     },
+}
+
+impl CloseAction {
+    pub(crate) fn close(&self) -> bool {
+        match self {
+            Self::Tcp => true, // the signal itself is sufficient
+            Self::Udp {
+                pool,
+                scope,
+                packet_lineage,
+                client,
+                destination,
+                token,
+                generation,
+            } => pool.upgrade().is_some_and(|pool| {
+                pool.close_exact(
+                    *scope,
+                    *client,
+                    *destination,
+                    *token,
+                    *generation,
+                    *packet_lineage,
+                )
+            }),
+        }
+    }
 }
 
 pub(crate) struct ConnectionOwner {
@@ -319,6 +350,9 @@ impl RuleTrafficTable {
 /// When nested: consumer_transition → rule_accounting → entries. Relay byte updates need none of these locks.
 #[derive(Default)]
 pub struct ConnectionTracker {
+    /// Bare transport owners outlive API recording and can precede tracker publication.
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(crate) app_routes: Arc<crate::control::AppRouting>,
     entries: DashMap<uuid::Uuid, TrackedConnection>,
     consumers: AtomicU8,
     consumer_transition: parking_lot::Mutex<usize>,
@@ -499,30 +533,8 @@ impl ConnectionTracker {
             return CloseRequest::Immediate(CloseOutcome::Gone);
         }
         let owner = selected.owner.expect("claimed transport owner");
-        if let CloseAction::Udp {
-            pool,
-            scope,
-            packet_lineage,
-            client,
-            destination,
-            token,
-            generation,
-        } = &owner.action
-        {
-            let Some(pool) = pool.upgrade() else {
-                owner.signal.finish(false);
-                return CloseRequest::Pending(Arc::clone(&owner.signal));
-            };
-            if !pool.close_exact(
-                *scope,
-                *client,
-                *destination,
-                *token,
-                *generation,
-                *packet_lineage,
-            ) {
-                owner.signal.finish(false);
-            }
+        if !owner.action.close() {
+            owner.signal.finish(false);
         }
         CloseRequest::Pending(Arc::clone(&owner.signal))
     }

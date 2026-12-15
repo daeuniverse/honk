@@ -58,6 +58,43 @@ pub(in crate::control) struct PacketRoutingSnapshot {
 }
 
 impl PacketRoutingSnapshot {
+    pub(super) fn terminal(
+        published: Arc<PublishedGeneration>,
+        decision: RoutingDecision,
+        record_route: bool,
+    ) -> Self {
+        Self {
+            source: None,
+            source_mac: None,
+            process: None,
+            mode: super::handoff::ModeDecision {
+                name: decision.outbound.clone(),
+                constraint: Default::default(),
+                group_id: None,
+            },
+            mode_state: None,
+            admission_final: true,
+            memory: None,
+            decision,
+            catalog: published.catalog.clone().filter(|_| record_route),
+            published,
+        }
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn app_direct(handle: &ControlPlaneHandle) -> Self {
+        Self::terminal(
+            handle.published.load(),
+            RoutingDecision {
+                outbound: "direct".into(),
+                must: true,
+                matched_rule: Some(("AppDirect".into(), String::new())),
+                ..Default::default()
+            },
+            false,
+        )
+    }
+
     pub(in crate::control) fn final_before_sniff(&self) -> bool {
         self.admission_final
             || self.decision.must

@@ -781,6 +781,17 @@ mod bare {
                 p.dst = first;
                 if path != "dns" {
                     assert_eq!(p.scope.stats().unwrap().timewait_entries, 1);
+                }
+                // An action change must neither wait for this alias nor reset it.
+                tokio::time::timeout(
+                    Duration::from_millis(500),
+                    p.tracker.app_routes.replace(Some(bypass_unknown())),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("{path}: policy waited for TIME_WAIT"))
+                .unwrap();
+                if path != "dns" {
+                    assert_eq!(p.scope.stats().unwrap().timewait_entries, 1);
                     assert_eq!(outbound.snapshot().active_conns, 1);
                     assert_eq!(p.drain.active_count(), 1);
                     let selected = p
@@ -815,6 +826,77 @@ mod bare {
             })
             .await
             .unwrap_or_else(|_| panic!("{path} timeout"));
+        }
+    }
+
+    fn bypass_unknown() -> crate::control::AppRoutingPolicy {
+        crate::control::AppRoutingPolicy {
+            unknown_uid: crate::control::AppAction::Direct,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_app_cancel_waits_for_reset_not_peer_fin() {
+        for path in ["pending", "fallback", "attached"] {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut p = Peer::new(true, false).await;
+                let routes = p.tracker.app_routes.clone();
+                routes.replace(Some(bypass_unknown())).await.unwrap();
+                if path == "fallback" {
+                    p.driver.refuse_tun_direct_for_test();
+                }
+                let ack = p.open().await;
+                p.send(101, ack, ACK, b"");
+                let (server, _) = p.listener.accept().await.unwrap();
+                while !p.driver.pending_tun_attach() {
+                    tokio::task::yield_now().await;
+                }
+                if path != "pending" {
+                    // A byte delivered after attach refusal proves the copy is running.
+                    p.send(101, ack, ACK, b"a");
+                    loop {
+                        if let Some(out) = p.turn(Instant::now()) {
+                            out.release();
+                        }
+                        let mut byte = [0];
+                        match server.try_read(&mut byte) {
+                            Ok(1) => {
+                                assert_eq!(byte, [b'a']);
+                                break;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                tokio::task::yield_now().await
+                            }
+                            other => panic!("{path}: {other:?}"),
+                        }
+                    }
+                    assert_eq!(p.driver.tun_direct_attached(), path == "attached");
+                }
+                let mut replacing = std::pin::pin!(routes.replace(None));
+                assert!(futures::poll!(&mut replacing).is_pending());
+                // Give WorkerDirect the cancellation before the driver takes the request.
+                tokio::task::yield_now().await;
+                let reset = loop {
+                    let (out, h) = p.output().await;
+                    assert_eq!(h.flags & FIN, 0, "{path}: policy cancellation sent FIN");
+                    if h.flags & RST != 0 {
+                        break out;
+                    }
+                    out.release();
+                };
+                assert!(
+                    futures::poll!(&mut replacing).is_pending(),
+                    "{path}: skipped held reset"
+                );
+                reset.release();
+                drive(&mut p.driver, replacing).await.unwrap();
+                assert!(p.tracker.snapshot().is_empty());
+                assert_eq!(p.scope.stats().unwrap().timewait_entries, 0);
+                p.finish().await;
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{path}: policy waited for peer FIN"));
         }
     }
 

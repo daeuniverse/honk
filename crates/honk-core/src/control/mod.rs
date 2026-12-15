@@ -111,6 +111,10 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, error, info, trace, warn};
 pub use uid::UidResolver;
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) use uid::app::AppRouting;
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub use uid::app::{AppAction, AppRoutingMode, AppRoutingPolicy};
 
 mod commands;
 

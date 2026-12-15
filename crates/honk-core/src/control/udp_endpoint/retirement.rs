@@ -413,7 +413,7 @@ impl UdpEndpointPool {
         let Some(_scan) = self.eviction.try_lock() else {
             return;
         };
-        let Some(bytes) = Self::entry_bytes(name_bytes) else {
+        let Some(bytes) = self.entry_bytes(name_bytes) else {
             return;
         };
         if !self.full_without_retirement()

@@ -1,4 +1,4 @@
-//! Optional blocking UID attribution, once per admitted connection, never per packet.
+//! Bounded UID attribution and bare TUN policy. One lookup per flow or intercepted datagram.
 
 use crate::connection_tracker::{ConnectionTracker, NO_UID};
 use crate::observe::flows::FlowGuard;
@@ -23,9 +23,35 @@ pub type UidResolver = Arc<dyn Fn(u8, SocketAddr, SocketAddr) -> Option<u32> + S
 
 const CAPACITY: usize = 256;
 
-struct Lookup {
+struct Attribution {
     conn_id: Option<Uuid>,
     flow: Option<(Uuid, std::sync::Weak<crate::observe::flows::FlowStore>)>,
+}
+
+impl Attribution {
+    fn apply(&self, tracker: &ConnectionTracker, uid: u32) {
+        if uid == NO_UID {
+            return;
+        }
+        if let Some(id) = self.conn_id {
+            tracker.update_owner_uid(&id, uid);
+        }
+        if let Some((id, store)) = &self.flow
+            && let Some(store) = store.upgrade()
+        {
+            store.set_uid(id, uid);
+        }
+    }
+}
+
+enum Target {
+    Observe(Attribution),
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    App(std::sync::Weak<app::Owner>),
+}
+
+struct Lookup {
+    target: Target,
     proto: u8,
     src: SocketAddr,
     dst: SocketAddr,
@@ -58,9 +84,21 @@ impl Admission {
         if conn_id.is_none() && flow.is_none() {
             return;
         }
+        self.enqueue(Lookup {
+            target: Target::Observe(Attribution {
+                conn_id,
+                flow: flow.map(|flow| flow.uid_target()),
+            }),
+            proto,
+            src,
+            dst,
+        });
+    }
+
+    fn enqueue(&self, job: Lookup) -> bool {
         let mut queue = self.0.state.lock();
         if queue.closed {
-            return;
+            return false;
         }
         if queue.items.len() >= CAPACITY {
             drop(queue);
@@ -70,16 +108,11 @@ impl Admission {
                     "connection UID lookup queue full; dropping attribution"
                 );
             }
-            return;
+            return false;
         }
-        queue.items.push_back(Lookup {
-            conn_id,
-            flow: flow.map(|flow| flow.uid_target()),
-            proto,
-            src,
-            dst,
-        });
+        queue.items.push_back(job);
         self.0.wake.notify_one();
+        true
     }
 }
 
@@ -122,18 +155,17 @@ impl Worker {
                     let Some(job) = job else {
                         continue;
                     };
-                    let Some(uid) =
-                        resolver(job.proto, job.src, job.dst).filter(|uid| *uid != NO_UID)
-                    else {
-                        continue;
-                    };
-                    if let Some(id) = job.conn_id {
-                        tracker.update_owner_uid(&id, uid);
-                    }
-                    if let Some((id, store)) = job.flow
-                        && let Some(store) = store.upgrade()
-                    {
-                        store.set_uid(&id, uid);
+                    let resolve = || resolver(job.proto, job.src, job.dst).unwrap_or(NO_UID);
+                    match job.target {
+                        Target::Observe(target) => target.apply(&tracker, resolve()),
+                        #[cfg(all(feature = "embedded", packet_datapath))]
+                        Target::App(owner) => {
+                            if let Some(owner) = owner.upgrade()
+                                && owner.uid().is_none()
+                            {
+                                owner.complete(resolve(), &tracker);
+                            }
+                        }
                     }
                 }
                 drop(resolver);
@@ -176,6 +208,309 @@ impl Drop for Worker {
             && thread.join().is_err()
         {
             tracing::warn!("connection UID resolver thread panicked");
+        }
+    }
+}
+
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(crate) mod app {
+    use super::*;
+    use crate::connection_tracker::{CloseAction, CloseSignal};
+    use std::{
+        collections::{HashMap, HashSet},
+        sync::{Once, OnceLock},
+        time::Duration,
+    };
+    use tokio::{sync::watch, time::timeout};
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub enum AppAction {
+        #[default]
+        HonkPolicy,
+        Direct,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub enum AppRoutingMode {
+        /// Listed owners bypass DNS interception and all honk rules.
+        #[default]
+        BypassListed,
+        /// Only listed known owners go through honk (not necessarily a proxy).
+        ProxyOnlyListed,
+    }
+
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    pub struct AppRoutingPolicy {
+        pub mode: AppRoutingMode,
+        pub uids: HashSet<u32>,
+        /// Both missing owners and u32::MAX use this action. Defaults to HonkPolicy.
+        pub unknown_uid: AppAction,
+    }
+
+    impl AppRoutingPolicy {
+        pub fn action(&self, uid: Option<u32>) -> AppAction {
+            let Some(uid) = uid.filter(|&uid| uid != NO_UID) else {
+                return self.unknown_uid;
+            };
+            if self.uids.contains(&uid) == (self.mode == AppRoutingMode::BypassListed) {
+                AppAction::Direct
+            } else {
+                AppAction::HonkPolicy
+            }
+        }
+    }
+
+    // The first consumer may be observation, admission or a switch from disabled.
+    // All three use the same bounded, joined honk-uid queue. No resolver on the pump.
+    pub(super) struct Owner {
+        port: Option<Admission>,
+        tuple: (u8, SocketAddr, SocketAddr),
+        started: Once,
+        result: watch::Sender<Option<u32>>,
+        target: OnceLock<Attribution>,
+    }
+
+    impl Owner {
+        fn start(self: &Arc<Self>) {
+            self.started.call_once(|| {
+                let (proto, src, dst) = self.tuple;
+                if !self.port.as_ref().is_some_and(|port| {
+                    port.enqueue(Lookup {
+                        proto,
+                        src,
+                        dst,
+                        target: Target::App(Arc::downgrade(self)),
+                    })
+                }) {
+                    self.result.send_replace(Some(NO_UID));
+                }
+            });
+        }
+
+        pub(super) fn uid(&self) -> Option<u32> {
+            *self.result.borrow()
+        }
+
+        pub(super) fn complete(&self, uid: u32, tracker: &ConnectionTracker) {
+            // Never change a decision or relabel a flow after its deadline.
+            if self.result.send_if_modified(|v| {
+                if v.is_none() {
+                    *v = Some(uid);
+                    true
+                } else {
+                    false
+                }
+            }) && let Some(target) = self.target.get()
+            {
+                target.apply(tracker, uid);
+            }
+        }
+
+        async fn resolve(self: &Arc<Self>) -> u32 {
+            if let Some(uid) = self.uid() {
+                return uid;
+            }
+            self.start();
+            let mut rx = self.result.subscribe();
+            if timeout(Duration::from_secs(2), rx.wait_for(Option::is_some))
+                .await
+                .is_err()
+            {
+                self.result.send_modify(|v| {
+                    v.get_or_insert(NO_UID);
+                });
+            }
+            self.uid().unwrap_or(NO_UID)
+        }
+    }
+
+    // Per-owner heap charge: record and lookup, two watch cells, Arc headers and
+    // map entry (including churn). Task futures are charged by TaskRegistry.
+    pub(in crate::control) const FLOW_BYTES: usize =
+        size_of::<Owner>() + size_of::<Decision>() + 512;
+
+    #[derive(Default)]
+    struct State {
+        generation: u64,
+        policy: Option<Arc<AppRoutingPolicy>>,
+        next: u64,
+        active: HashMap<u64, Arc<Decision>>,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct AppRouting(Mutex<State>);
+
+    pub(in crate::control) struct Decision {
+        owner: Arc<Owner>,
+        action: AppAction,
+        pub(in crate::control) stop: Arc<CloseSignal>,
+        udp: OnceLock<CloseAction>,
+    }
+
+    // Only the exact TCP retirement cell, DNS task or UDP incarnation (including
+    // initializer and tombstone) owns this guard, never the optional API row.
+    pub(in crate::control) struct AppFlow {
+        routes: Arc<AppRouting>,
+        id: u64,
+        pub(in crate::control) decision: Arc<Decision>,
+    }
+
+    impl Drop for AppFlow {
+        fn drop(&mut self) {
+            self.routes.0.lock().active.remove(&self.id);
+            self.decision.stop.finish(true);
+        }
+    }
+
+    /// The two candidate races poll their dials inline (including direct UDP bind).
+    /// Scope the actual race, not unrelated work or a parent of a spawned task.
+    pub(in crate::control) async fn dial<F: Future>(
+        decision: Option<&Decision>,
+        operation: F,
+    ) -> F::Output {
+        if decision.is_some_and(Decision::direct) {
+            honk_outbound::proxy::SocketPurpose::AppDirect
+                .scope(operation)
+                .await
+        } else {
+            operation.await
+        }
+    }
+
+    impl Decision {
+        pub(in crate::control) fn direct(&self) -> bool {
+            self.action == AppAction::Direct
+        }
+
+        pub(in crate::control) fn uid(&self) -> u32 {
+            self.owner.uid().unwrap_or(NO_UID)
+        }
+
+        pub(in crate::control) fn attribute(&self, flow: Option<&Arc<FlowGuard>>) {
+            if let Some(flow) = flow
+                && self.uid() != NO_UID
+            {
+                let (id, store) = flow.uid_target();
+                if let Some(store) = store.upgrade() {
+                    store.set_uid(&id, self.uid());
+                }
+            }
+        }
+
+        pub(in crate::control) fn registered(
+            &self,
+            tracker: &ConnectionTracker,
+            conn_id: Option<Uuid>,
+            flow: Option<&Arc<FlowGuard>>,
+        ) {
+            if conn_id.is_none() && flow.is_none() {
+                return;
+            }
+            let target = self.owner.target.get_or_init(|| Attribution {
+                conn_id,
+                flow: flow.map(|f| f.uid_target()),
+            });
+            self.owner.start();
+            target.apply(tracker, self.uid());
+        }
+
+        pub(in crate::control) fn bind_udp(&self, action: CloseAction) {
+            // A DNS datagram can acquire its endpoint after publication raced it.
+            let action = self.udp.get_or_init(|| action);
+            if self.stop.is_closing() {
+                action.close();
+            }
+        }
+
+        pub(in crate::control) async fn run<F: Future>(&self, operation: F) -> Option<F::Output> {
+            tokio::select! { biased;
+                () = self.stop.cancelled() => None,
+                result = operation => Some(result),
+            }
+        }
+    }
+
+    impl AppRouting {
+        pub(in crate::control) async fn admit(
+            self: &Arc<Self>,
+            port: Option<&Admission>,
+            tuple: (u8, SocketAddr, SocketAddr),
+        ) -> AppFlow {
+            let owner = Arc::new(Owner {
+                port: port.cloned(),
+                tuple,
+                started: Once::new(),
+                result: watch::channel(None).0,
+                target: OnceLock::new(),
+            });
+            loop {
+                {
+                    let mut state = self.0.lock();
+                    let action = match &state.policy {
+                        None => Some(AppAction::HonkPolicy),
+                        Some(policy) => owner.uid().map(|uid| policy.action(Some(uid))),
+                    };
+                    if let Some(action) = action {
+                        // Selecting and publishing the owner linearize together, after
+                        // any blocking lookup and against the newest generation.
+                        state.next += 1;
+                        let id = state.next;
+                        let decision = Arc::new(Decision {
+                            owner,
+                            action,
+                            stop: CloseSignal::new(),
+                            udp: OnceLock::new(),
+                        });
+                        state.active.insert(id, decision.clone());
+                        return AppFlow {
+                            routes: self.clone(),
+                            id,
+                            decision,
+                        };
+                    }
+                }
+                owner.resolve().await;
+            }
+        }
+
+        // Serialized by capture_transition. Never call into the UDP table or wait
+        // for any owner while holding the publication lock (including on shutdown).
+        pub(crate) async fn replace(
+            &self,
+            policy: Option<AppRoutingPolicy>,
+        ) -> anyhow::Result<u64> {
+            let policy = policy.map(Arc::new);
+            let (generation, previous) = {
+                let mut state = self.0.lock();
+                state.generation += 1;
+                state.policy = policy.clone();
+                (
+                    state.generation,
+                    state.active.values().cloned().collect::<Vec<_>>(),
+                )
+            };
+            let changes = previous.iter().map(|old| async {
+                let action = match &policy {
+                    None => AppAction::HonkPolicy,
+                    Some(policy) => policy.action(Some(old.owner.resolve().await)),
+                };
+                if action != old.action || old.stop.is_closing() {
+                    if old.stop.claim()
+                        && let Some(endpoint) = old.udp.get()
+                    {
+                        endpoint.close();
+                    }
+                    old.stop.completed().await;
+                }
+            });
+            timeout(Duration::from_secs(8), futures::future::join_all(changes))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "app policy {generation} published but retirement did not finish"
+                    )
+                })?;
+            Ok(generation)
         }
     }
 }
@@ -378,5 +713,57 @@ pub(in crate::control) mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    #[tokio::test]
+    async fn app_publication_precedes_exact_drain_and_pending_lookup_uses_latest() {
+        use app::{AppAction::*, AppRoutingMode, AppRoutingPolicy};
+        let policy = AppRoutingPolicy {
+            mode: AppRoutingMode::ProxyOnlyListed,
+            uids: [0, NO_UID].into(),
+            ..Default::default()
+        };
+        assert_eq!(policy.action(Some(0)), HonkPolicy);
+        assert_eq!(policy.action(Some(42)), Direct);
+        assert_eq!(policy.action(Some(NO_UID)), HonkPolicy);
+        assert_eq!(policy.action(None), HonkPolicy);
+        let mut plane = control_plane(honk_config::Config::default());
+        let (resolver, mut calls) = gated_resolver();
+        plane.set_uid_resolver(Some(resolver));
+        let handle = plane.spawn_handle();
+        let routes = &handle.connection_tracker.app_routes;
+        routes
+            .replace(Some(AppRoutingPolicy::default()))
+            .await
+            .unwrap();
+        let tuple = (
+            17,
+            "192.0.2.7:4321".parse().unwrap(),
+            "198.51.100.2:53".parse().unwrap(),
+        );
+        let mut pending = std::pin::pin!(routes.admit(handle.uid.as_ref(), tuple));
+        assert!(futures::poll!(&mut pending).is_pending());
+        let (proto, src, dst, reply) = timeout(WAIT, calls.recv()).await.unwrap().unwrap();
+        assert_eq!((proto, src, dst), tuple);
+        routes.replace(Some(policy.clone())).await.unwrap();
+        reply.send(Some(42)).unwrap();
+        let old = pending.await;
+        assert!(old.decision.direct());
+        let mut switch = std::pin::pin!(routes.replace(Some(AppRoutingPolicy {
+            unknown_uid: Direct,
+            ..Default::default()
+        })));
+        assert!(
+            futures::poll!(&mut switch).is_pending(),
+            "replacement returned before exact retirement"
+        );
+        assert!(old.decision.stop.is_closing());
+        let new = routes.admit(None, tuple).await;
+        assert!(new.decision.direct());
+        drop(old);
+        assert_eq!(timeout(WAIT, switch).await.unwrap().unwrap(), 3);
+        assert!(!new.decision.stop.is_closing());
+        assert!(calls.try_recv().is_err());
     }
 }

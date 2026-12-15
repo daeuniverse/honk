@@ -62,6 +62,8 @@ pub(in crate::control) struct ControlPlaneHandle {
 
 /// Projection of an admitted winner; each transport keeps its own retirement owner.
 pub(super) struct FlowRegistration<'a> {
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub app: Option<&'a uid::app::Decision>,
     pub endpoints: (SocketAddr, SocketAddr),
     pub src_mac: Option<[u8; 6]>,
     pub network: &'static str,
@@ -87,9 +89,12 @@ impl FlowRegistration<'_> {
         ),
     ) -> crate::connection_tracker::ConnectionEntry {
         let (rule, rule_payload) = matched.unwrap_or_else(|| ("Fallback".into(), String::new()));
+        let owner_uid = crate::connection_tracker::NO_UID;
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let owner_uid = self.app.map_or(owner_uid, uid::app::Decision::uid);
         crate::connection_tracker::ConnectionEntry {
             id,
-            owner_uid: crate::connection_tracker::NO_UID.into(),
+            owner_uid: owner_uid.into(),
             source: self.endpoints.0,
             src_mac: self.src_mac,
             destination: self.endpoints.1,
@@ -121,6 +126,10 @@ impl FlowRegistration<'_> {
             && let Some(flow) = self.flow
         {
             flow.attach_connection();
+        }
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if let Some(app) = self.app {
+            return app.registered(self.tracker, id, self.flow);
         }
         if let Some(uid) = uid {
             uid.submit(id, self.flow, protocol, self.endpoints.0, self.endpoints.1);

@@ -146,12 +146,15 @@ impl PoolMemory {
 }
 
 pub(super) struct EntryMemory {
+    // Shared by the exact initializer, ready entry and removal tombstone.
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(super) app: std::sync::OnceLock<crate::control::uid::app::AppFlow>,
     _slot: OwnedSemaphorePermit,
     _bytes: MemoryCharge,
 }
 
 impl UdpEndpointPool {
-    pub(super) fn entry_bytes(name_bytes: usize) -> Option<usize> {
+    pub(super) fn entry_bytes(&self, name_bytes: usize) -> Option<usize> {
         let bytes = size_of::<InitializingEndpoint>()
             + size_of::<ReadyEndpoint>()
             + size_of::<UdpEndpoint>()
@@ -159,6 +162,12 @@ impl UdpEndpointPool {
             + (FLOW_QUEUE_CAPACITY + 32) * size_of::<QueuedDatagram>()
             + 8 * (size_of::<EndpointRemoval>() + 64)
             + 16 * size_of::<Semaphore>();
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let bytes = if self.bare_idle.is_some() {
+            bytes.checked_add(crate::control::uid::app::FLOW_BYTES)?
+        } else {
+            bytes
+        };
         bytes.checked_add(name_bytes.checked_mul(8)?)
     }
 
@@ -172,10 +181,12 @@ impl UdpEndpointPool {
         let slot = Arc::clone(self.metadata_slots.as_ref().expect("accounted entry slots"))
             .try_acquire_owned()
             .map_err(|_| io::ErrorKind::WouldBlock)?;
-        let bytes = Self::entry_bytes(name_bytes).ok_or_else(capacity_error)?;
+        let bytes = self.entry_bytes(name_bytes).ok_or_else(capacity_error)?;
         let reservation =
             reserve_with_cap(budget, self.live_cap.as_ref(), bytes).ok_or_else(capacity_error)?;
         Ok(Some(Arc::new(EntryMemory {
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            app: Default::default(),
             _slot: slot,
             _bytes: reservation,
         })))

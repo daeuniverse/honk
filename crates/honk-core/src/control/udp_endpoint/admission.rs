@@ -470,6 +470,30 @@ pub(in crate::control) struct UdpInitLease {
 
 const _: () = assert!(size_of::<UdpInitLease>() <= 544);
 
+#[cfg(all(feature = "embedded", packet_datapath))]
+impl UdpInitLease {
+    pub(in crate::control) fn bind_app(&self, app: crate::control::uid::app::AppFlow) -> bool {
+        let Some(memory) = &self.initializer.memory else {
+            return false;
+        };
+        app.decision
+            .bind_udp(crate::connection_tracker::CloseAction::Udp {
+                pool: Arc::downgrade(&self.pool),
+                scope: self.scope(),
+                client: self.client_addr(),
+                destination: self.original_dst(),
+                token: self.decision_token(),
+                generation: self.generation,
+                packet_lineage: self.key.packet_lineage,
+            });
+        memory.app.set(app).is_ok() && self.still_initializing()
+    }
+
+    pub(in crate::control) fn app(&self) -> Option<&Arc<crate::control::uid::app::Decision>> {
+        Some(&self.initializer.memory.as_ref()?.app.get()?.decision)
+    }
+}
+
 impl UdpInitLease {
     pub(in crate::control) fn packet_source(&self) -> Option<&SourceWork> {
         self.initializer.packet_source.as_ref()
@@ -834,6 +858,16 @@ pub(in crate::control) struct BoundPacket<'a> {
 }
 
 impl BoundPacket<'_> {
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn app(&self) -> Option<&Arc<crate::control::uid::app::Decision>> {
+        let memory = match self.entry.as_deref()? {
+            EndpointEntry::Initializing(init) => &init.memory,
+            EndpointEntry::Ready(ready) => &ready.memory,
+            EndpointEntry::Retiring { .. } => return None,
+        };
+        Some(&memory.as_ref()?.app.get()?.decision)
+    }
+
     pub(in crate::control) fn ready_for_data(&self) -> bool {
         matches!(self.entry.as_deref(),Some(EndpointEntry::Ready(r)) if r.raw_dns_route.is_none() && r.alive.load(Ordering::Acquire) && !r.endpoint.dead.load(Ordering::Acquire))
     }

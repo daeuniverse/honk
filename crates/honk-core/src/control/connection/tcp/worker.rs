@@ -256,10 +256,19 @@ impl WorkerDirect {
         #[cfg(target_os = "linux")]
         let local = captured_local.as_ref();
         let close = self.close.take();
+        #[cfg(feature = "embedded")]
+        let policy = self
+            .flow
+            .packet_stream()
+            .and_then(|s| s.bare.as_ref())
+            .and_then(|b| b.app.lock().0.as_ref().map(|app| app.decision.stop.clone()));
+        #[cfg(not(feature = "embedded"))]
+        let policy = None;
         let lease = self.tun_lease.take();
         let mut cancelled = std::pin::pin!(async {
             tokio::select! {
                 ()=wait_for_close(close.as_ref())=>(),
+                ()=wait_for_close(policy.as_ref())=>(),
                 ()=async { if let Some(l)=&lease {l.wait_closed().await} else {std::future::pending().await} }=>(),
             }
         });
@@ -313,7 +322,13 @@ impl WorkerDirect {
                 None => {}
             }
         };
-        if matches!(completion, RelayCompletion::LocalError(_)) {
+        // The reactor aborts only attached flows. A withdrawn attach and a
+        // cancelled copy still own a live TCP endpoint, even without a peer FIN.
+        let abort = matches!(completion, RelayCompletion::LocalError(_));
+        #[cfg(feature = "embedded")]
+        let abort =
+            abort || (!observed.attached && policy.as_ref().is_some_and(|p| p.is_closing()));
+        if abort {
             retirement.abort();
         }
         let terminal = completion.terminal();

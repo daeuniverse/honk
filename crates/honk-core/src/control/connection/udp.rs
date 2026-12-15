@@ -121,6 +121,10 @@ impl ControlPlaneHandle {
                     .or(self.udp_pool.packet_memory_budget()),
             )
         });
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if let Some(app) = lease.app() {
+            app.attribute(observation.flow());
+        }
         let native_terminal = lease.set_native_flow(observation.flow().cloned());
         if native_terminal.is_none() {
             observation = ConnectionObservation::default();
@@ -198,6 +202,8 @@ impl ControlPlaneHandle {
                 mark,
             );
         }
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let app = lease.app().cloned();
         let raw_dns_route = lease.raw_dns_route();
         let packet_route_budget = (observation.is_recording()
             && !lease.owner().has_kernel_capture())
@@ -212,6 +218,10 @@ impl ControlPlaneHandle {
             None
         } else {
             Some(match lease.packet_routing.take() {
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                _ if app.as_ref().is_some_and(|a| a.direct()) => {
+                    super::routing::PacketRoutingSnapshot::app_direct(self)
+                }
                 Some(snapshot) => *snapshot,
                 None => {
                     self.prepare_packet_routing_snapshot(
@@ -697,8 +707,8 @@ impl ControlPlaneHandle {
             && lease
                 .packet_source()
                 .is_some_and(|source| source.direct_udp_owner(client_addr));
-        let Some((row, prepared)) = self
-            .prepare_udp_candidates(
+        let prepared = {
+            let prepare = self.prepare_udp_candidates(
                 lease.scope(),
                 lease.packet_source().cloned(),
                 #[cfg(packet_datapath)]
@@ -713,9 +723,13 @@ impl ControlPlaneHandle {
                 &runtime_generation,
                 selection_manager,
                 observation,
-            )
-            .await?
-        else {
+            );
+            let prepare = std::pin::pin!(prepare);
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            let prepare = uid::app::dial(app.as_deref(), prepare);
+            prepare.await?
+        };
+        let Some((row, prepared)) = prepared else {
             if all_block {
                 log_udp_blocked(
                     client_addr,
@@ -998,6 +1012,8 @@ impl ControlPlaneHandle {
             endpoints: (client_addr, original_dst),
             src_mac,
             network: "udp",
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            app: app.as_deref(),
             flow: endpoint.native.flow(),
             tracker: &self.connection_tracker,
         };

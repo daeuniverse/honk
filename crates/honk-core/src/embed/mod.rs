@@ -3,12 +3,10 @@ mod live;
 mod logging;
 mod tunnel;
 mod types;
-use crate::{
-    control::UidResolver,
-    native_api::{
-        self, ApiError, ConnectionTrackingGuard, ErrorCode,
-        store::{DatabaseStartup, DbStore, startup::EmbeddedStartup},
-    },
+pub use crate::control::{AppAction, AppRoutingMode, AppRoutingPolicy, UidResolver};
+use crate::native_api::{
+    self, ApiError, ConnectionTrackingGuard, ErrorCode,
+    store::{DatabaseStartup, DbStore, startup::EmbeddedStartup},
 };
 use axum::{
     Json, Router,
@@ -474,6 +472,27 @@ impl EmbeddedEngine {
                 }
             })
             .await;
+    }
+    /// Atomically replace the bare TUN policy, or disable it with `None`. Returns the
+    /// policy generation after changed owners retire; the capture epoch is unchanged.
+    /// Dropping the caller does not interrupt an accepted replacement. A drain error
+    /// does not roll back the new policy.
+    pub async fn replace_app_routing_policy(
+        &self,
+        policy: Option<AppRoutingPolicy>,
+    ) -> anyhow::Result<u64> {
+        let inner = self.inner.clone();
+        self.inner
+            .main
+            .spawn(async move {
+                let _transition = inner.capture_transition.lock().await;
+                anyhow::ensure!(
+                    matches!(inner.life.lock().await.mode, Mode::Live(_)),
+                    "embedded control plane is unavailable"
+                );
+                inner.tracker.app_routes.replace(policy).await
+            })
+            .await?
     }
     pub fn enable_connection_tracking(&self) -> ConnectionTrackingGuard {
         ConnectionTrackingGuard::new(&self.inner.tracker)
