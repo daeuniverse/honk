@@ -15,6 +15,8 @@ enum Path {
     Scored,
     Collapsed,
     Sniffed,
+    #[cfg(feature = "embedded")]
+    Bare,
 }
 
 struct CustomSocks;
@@ -139,7 +141,54 @@ impl Fixture {
         assert!(winner.route().is_none());
         assert_eq!(winner.uses_route_evidence(), path == Path::Collapsed);
         let commands = plane.command_sender();
-        let (wire, owner, budget) = WorkerWire::start(plane, plain).await?;
+        #[cfg(feature = "embedded")]
+        let bare = path == Path::Bare;
+        #[cfg(not(feature = "embedded"))]
+        let bare = false;
+        let (wire, owner, budget) = if bare {
+            #[cfg(feature = "embedded")]
+            {
+                use crate::control::{
+                    netstack::capture_scope_with_output, udp_endpoint::ReplyIdle,
+                };
+                let budget = MemoryBudget::new(CAPTURE_MEMORY);
+                let pair = capture_scope_with_output(
+                    1500,
+                    1,
+                    64,
+                    1500,
+                    honk_netstack::TxCaps::NONE,
+                    &budget,
+                )?;
+                let idle = ReplyIdle {
+                    unreplied: Duration::from_secs(10),
+                    replied: Duration::from_secs(30),
+                };
+                let (endpoints, mut owner, mut drivers) =
+                    PacketEndpoints::start_bare(&mut Some(plane), pair, (4, idle)).await?;
+                PacketDriver::prepare_tun_direct(&mut drivers, &budget)?.unwrap();
+                let mut cfg = honk_netstack::Config::new([61; 32]);
+                cfg.local_v4 = Some("10.0.0.2".parse()?);
+                owner.bare_ready().await?;
+                endpoints.capture_ready()?;
+                (
+                    WorkerWire {
+                        endpoints,
+                        driver: drivers.pop().unwrap(),
+                        peers: None,
+                        client: Stack::new(cfg, Instant::now()),
+                        hold_bulk: false,
+                        held: None,
+                    },
+                    owner,
+                    budget,
+                )
+            }
+            #[cfg(not(feature = "embedded"))]
+            unreachable!()
+        } else {
+            WorkerWire::start(plane, plain).await?
+        };
         Ok(Self {
             wire,
             owner,
@@ -353,7 +402,12 @@ async fn authenticated_socks5_transfers_the_winning_socket() -> anyhow::Result<(
 #[tokio::test]
 async fn socks5_refill_waits_for_successful_flow_retirement() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(12), async {
-        for (plain, path) in [(true, Path::Scored), (false, Path::Sniffed)] {
+        for (plain, path) in [
+            (true, Path::Scored),
+            (false, Path::Sniffed),
+            #[cfg(feature = "embedded")]
+            (true, Path::Bare),
+        ] {
             let mut f = Fixture::new(plain, path).await?;
             let key = ConnectionPool::ready_key(
                 f.handle.published.load().runtime_registry.generation(),

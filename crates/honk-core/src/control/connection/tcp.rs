@@ -31,6 +31,7 @@ mod terminal;
 mod worker;
 
 use direct_relay::{DirectRelay, RelayPublication};
+pub(in crate::control) use input::BareTcp;
 use input::{IngressStream, TcpFlow};
 
 use score::{
@@ -524,17 +525,23 @@ impl ControlPlaneHandle {
                     flow.serve_dns(&self.dns_controller, client_addr, original_dst, auxiliary)
                         .await?;
                     terminal = Some(TcpTerminal::DnsInterceptCompleted);
-                    anyhow::ensure!(
-                        flow.retire(
+                    let _retired = flow
+                        .retire(
                             RetireAck {
                                 close: close.take(),
-                                outbound: None
+                                outbound: None,
                             },
-                            credit
+                            credit,
+                            true,
+                            None::<(_, Arc<Node>)>,
                         )
-                        .await,
-                        "TCP DNS retirement failed"
-                    );
+                        .await?;
+                    #[cfg(packet_datapath)]
+                    if let Some(worker) = worker
+                        && matches!(_retired, input::Retirement::Transferred)
+                    {
+                        worker.handed_off = true;
+                    }
                     return Ok(());
                 }
 
@@ -1159,10 +1166,8 @@ impl ControlPlaneHandle {
                             if let Some(score) = &score_reporter {
                                 score.finish(crate::group::ScoreOutcome::Cancelled);
                             }
-                            anyhow::ensure!(
-                                flow.retire(RetireAck::default(), None).await,
-                                "TCP retirement failed"
-                            );
+                            flow.retire(RetireAck::default(), None, false, None::<(_, Arc<Node>)>)
+                                .await?;
                             terminal = Some(TcpTerminal::IntentionalRetirement);
                             return Ok(());
                         }
@@ -1212,6 +1217,7 @@ impl ControlPlaneHandle {
                 #[cfg(target_os = "linux")]
                 let physical = (
                     worker
+                        .as_deref_mut()
                         .filter(|_| flow.local().is_some())
                         .map(|worker| worker.remote(flow_meter.as_ref(), direct_fallback)),
                     auxiliary.is_none()
@@ -1358,21 +1364,24 @@ impl ControlPlaneHandle {
                         }
                     }
                 }
-                anyhow::ensure!(
-                    flow.retire(
+                let refill = (relay_succeeded && replenishes_pool(&outbound_name, &target))
+                    .then(|| (pool_refill(target_domain, runtime_generation), target.node));
+                let _retired = flow
+                    .retire(
                         RetireAck {
                             close: close.take(),
-                            outbound: outbound_guard.take()
+                            outbound: outbound_guard.take(),
                         },
-                        None
+                        None,
+                        relay_succeeded,
+                        refill,
                     )
-                    .await,
-                    "TCP retirement failed"
-                );
-
-                if relay_succeeded && replenishes_pool(&outbound_name, &target) {
-                    pool_refill(target_domain, runtime_generation)
-                        .deposit(target.node, dial::PoolDemand::RelaySuccess);
+                    .await?;
+                #[cfg(packet_datapath)]
+                if let Some(worker) = worker
+                    && matches!(_retired, input::Retirement::Transferred)
+                {
+                    worker.handed_off = true;
                 }
 
                 Ok(())

@@ -547,6 +547,11 @@ impl Stack {
         self.overhead.as_ref().map_or(0, MemoryReservation::bytes) + self.table.source_reserved()
     }
 
+    /// Whether a passive open can reach the capacity checks (not a capacity probe).
+    pub fn accepting(&self) -> bool {
+        self.accepting
+    }
+
     /// Gates only new passive TCP admission; existing delivery and output remain active.
     pub fn set_accepting(&mut self, accepting: bool) {
         self.accepting = accepting;

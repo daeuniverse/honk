@@ -32,12 +32,21 @@ fn udp_client_on(realm: &PacketRealm, ip: std::net::IpAddr, worker: usize) -> So
 }
 
 pub(in crate::control) fn scope(budget: &Arc<MemoryBudget>) -> (PacketScope, PacketOwner) {
+    limited_scope(budget, 8, 1024)
+}
+
+fn limited_scope(
+    budget: &Arc<MemoryBudget>,
+    max_slots: usize,
+    half_open: u32,
+) -> (PacketScope, PacketOwner) {
     let mut config = StackConfig::new([73; 32]);
     config.mode = Mode::Transparent {
         exclude: ExcludeSet::default(),
     };
     config.mtu = 1280;
     config.max_flows = 8;
+    config.half_open_max = half_open;
     config.memory_limit = 2 << 20;
     config.tcp_rcv_buf_max = 4096;
     config.tcp_snd_buf_max = 8192;
@@ -45,7 +54,7 @@ pub(in crate::control) fn scope(budget: &Arc<MemoryBudget>) -> (PacketScope, Pac
         config,
         Arc::clone(budget),
         RuntimeLimits {
-            max_slots: 8,
+            max_slots,
             control_frames: 2,
             bulk_frames: 2,
             max_waiters: 8,

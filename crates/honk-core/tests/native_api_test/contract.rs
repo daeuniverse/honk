@@ -12,8 +12,8 @@ use serde_json::Value;
 // Derived from api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f via
 // doona contract/api-standardize/openapi.yaml, with local extensions including
 // read_only_reason, geodata cron schedules, Score detail, group TCP/UDP affinity
-// and full-detail connection src_mac with a shared mac filter.
-// Local fixture SHA-256: a8231691b6ca000b95fae70d0e5ba08529092da51f7648bbd1e4fe6e89dbd6ee.
+// full-detail connection src_mac with a shared mac filter and bare TUN TCP admission.
+// Local fixture SHA-256: 60f5e5f4adadab7274f0176973078dccb66e5ebaa6271aad7fa5c9e6fbcd4b29.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -358,6 +358,37 @@ fn check_value(label: &str, pointer: &str, instance: &Value) {
         "contract: {label}: {}\nvalue: {instance}",
         errors.join("; ")
     );
+}
+
+#[test]
+fn bare_tcp_admission_is_a_closed_pair_of_uint64_strings() {
+    use serde_json::json;
+    let pointer = "/components/schemas/Datapath/properties/x-honk/properties/tcp_admission";
+    let pre = "pre_accept_capacity_drops";
+    let post = "post_accept_budget_aborts";
+    let pair = json!({pre: "9007199254740993", post: u64::MAX.to_string()});
+    check_value("TCP admission", pointer, &pair);
+    let validators = VALIDATORS.lock().unwrap();
+    let schema = &validators[pointer];
+    for key in [pre, post] {
+        let mut value = pair.clone();
+        value.as_object_mut().unwrap().remove(key);
+        assert!(!schema.is_valid(&value));
+        for bad in [
+            json!(0),
+            json!(null),
+            json!("01"),
+            json!("18446744073709551616"),
+        ] {
+            value[key] = bad;
+            assert!(!schema.is_valid(&value));
+        }
+    }
+    for extra in ["ip", "uid"] {
+        let mut value = pair.clone();
+        value[extra] = json!("0");
+        assert!(!schema.is_valid(&value));
+    }
 }
 
 #[test]

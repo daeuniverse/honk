@@ -118,6 +118,20 @@ impl PacketDriver {
         }
     }
 
+    #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+    pub(in crate::control) fn pending_tun_attach(&self) -> bool {
+        self.scope
+            .0
+            .protocol()
+            .unwrap()
+            .tun_direct
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.request.is_some())
+    }
+
     #[cfg(test)]
     pub(in crate::control) fn tun_direct_attached(&self) -> bool {
         self.scope

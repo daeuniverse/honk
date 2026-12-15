@@ -32,6 +32,7 @@ pub struct FlowIo {
     dscp: u8,
     open: bool,
     abort_on_drop: bool,
+    pub(in crate::control) bare: Option<std::sync::Arc<crate::control::connection::BareTcp>>,
     routing: Option<crate::control::packet_endpoint::EndpointAdmission>,
     packet_source: Option<super::SourceWork>,
     process: Option<super::ProcessMeta>,
@@ -58,6 +59,7 @@ impl FlowIo {
             dscp: syn.dscp,
             open: true,
             abort_on_drop: false,
+            bare: None,
             routing: None,
             packet_source: None,
             process,
@@ -242,6 +244,64 @@ impl FlowIo {
             Some(registrations)
         });
         drop(registrations);
+    }
+
+    // Only the owner of an undecided bare Work may decide this gate. The
+    // protocol keeps timed-out Pending handles with a sticky error until close.
+    pub(in crate::control) fn decide_syn(&mut self, accept: bool, capacity: bool) -> bool {
+        let opened = self.scope.0.with(|inner| {
+            if self.binding != self.scope.binding() || inner.custody.closing {
+                return false;
+            }
+            let Some(stack) = &mut inner.protocol.stack else {
+                return false;
+            };
+            if stack.accepting()
+                && stack.tcp_state(self.id) == Some(honk_netstack::TcpState::SynReceived)
+            {
+                if accept {
+                    return super::ProtocolCore::accept(stack, self.id);
+                }
+                if capacity && let Some(stats) = &inner.bare_stats {
+                    stats.record_pre_accept_drop();
+                }
+            }
+            stack.tcp_refuse(self.id, honk_netstack::Refuse::Drop);
+            false
+        }) == Some(true);
+        if !opened {
+            self.close();
+        }
+        opened
+    }
+
+    #[cfg(packet_datapath)]
+    pub(in crate::control) fn record_budget_abort(&self) {
+        self.scope.0.with_silent(|inner| {
+            let state = inner.stack.as_ref()?.tcp_state(self.id)?;
+            if !inner.custody.closing
+                && self.binding == self.scope.binding()
+                && state != honk_netstack::TcpState::Closed
+            {
+                inner.bare_stats.as_ref()?.record_post_accept_abort();
+            }
+            Some(())
+        });
+    }
+
+    pub(in crate::control) fn can_commit_application(&self) -> bool {
+        self.scope.0.with_silent(|inner| {
+            !inner.custody.closing
+                && inner
+                    .stack
+                    .as_ref()
+                    .is_some_and(|stack| matches!(stack.tcp_peek_rx(self.id, 0), Ok((_, 0, true))))
+        }) == Some(true)
+    }
+
+    pub(in crate::control) fn commit_application(&mut self) {
+        self.close();
+        self.abort_on_drop = false;
     }
 
     pub fn abort(&mut self) {

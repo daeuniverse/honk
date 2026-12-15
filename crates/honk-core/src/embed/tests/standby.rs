@@ -368,6 +368,7 @@ fn recovery_validates_without_inventing_a_live_diff() {
     let rt = reopen_with_corrupt_head(dir.path(), || {});
     rt.handle().block_on(async {
         assert_eq!(rt.engine().state().await, "recovery");
+        assert_eq!(rt.engine().tcp_admission().await,None);
         let r = rt.engine().api_router();
         for (method, path) in [
             (Method::POST, crate::native_api::exit_ip::PATH),

@@ -1509,6 +1509,8 @@ Global 繫結的是穩定身分：目標消失後，新流量依 fail-closed 處
 
 `kind:"userspace"`（PacketUserspace）在資料面不健康或觀測出錯時回報 `degraded`；否則准入關閉為 `disabled`，准入開放且路由世代已驗證為 `active`，證據不足為 `unknown`。`GET /datapath` 另有 `x-honk.routing.{state,generation_id}`。
 
+只有嵌入式裸 TUN 的 `GET /api/v1/datapath` 會傳回 `x-honk.tcp_admission`（預設、`summary` 和 `full` 一致）。`pre_accept_capacity_drops` 統計因容量不足在 SYN-ACK 前無回應地捨棄的新 SYN；`post_accept_budget_aborts` 統計准入後因本機必要資源預留失敗而中止的連線。兩項皆為累計的 `UInt64` 十進位字串，不含位址或 UID，改用備援路徑成功時不計數。`EmbeddedEngine::tcp_admission()` 讀取同一組計數，同一控制面重新啟動通道時不會歸零。
+
 XDP 的 `x-honk.xdp.cross_worker_handoffs` 統計成功排入其他工作執行緒的封包，不代表送達。`handoffs[destination][kind]` 依目的執行緒（`0 <= destination < W`，不記錄來源）與種類（0：待分類；1：Endpoint）分列成功與拒絕的封包數及 L3 位元組數。為相容舊格式，單執行緒仍會回傳目的 1 的全零列。
 
 Native `GET /api/v1/datapath` 的摘要與完整檢視均傳回布林值 `x-honk.xdp.notrack_observed`；Clash `GET /stats` 對應 `xdp.notrack_observed`。它表示本次擷取曾觀測到規則，不表示流量命中或投影已退回；一旦為 `true`，重新載入也不會清除。

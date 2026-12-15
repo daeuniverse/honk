@@ -239,6 +239,7 @@ struct Shared {
     tcp_slots: Arc<tokio::sync::Semaphore>,
     udp_slots: Arc<tokio::sync::Semaphore>,
     stats: Arc<crate::stats::StatsManager>,
+    bare: bool,
     admission: AtomicU8,
     shutdown: Arc<super::ShutdownIntent>,
     #[cfg(all(feature = "embedded", packet_datapath))]
@@ -267,7 +268,7 @@ impl Shared {
         self.admission.load(Ordering::Acquire) == CLOSING
     }
 
-    fn auxiliary_admission_open(&self) -> bool {
+    fn admission_open(&self) -> bool {
         self.admission.load(Ordering::Acquire) == READY && !self.shutdown.requested()
     }
 
@@ -728,7 +729,7 @@ impl PacketEndpoints {
         let mut tcp_capacity = 0usize;
         for (scope, _) in scopes {
             tcp_capacity = tcp_capacity
-                .checked_add(scope.prepare_endpoint()?)
+                .checked_add(scope.prepare_endpoint(bare_idle.map(|_| Arc::clone(&plane.stats)))?)
                 .ok_or_else(|| anyhow::anyhow!("packet flow capacity overflow"))?;
         }
         tracing::debug!(
@@ -803,6 +804,7 @@ impl PacketEndpoints {
             tcp_slots: Arc::clone(&plane.concurrency_limit),
             udp_slots: Arc::clone(&plane.udp_concurrency_limit),
             stats: Arc::clone(&plane.stats),
+            bare: bare_idle.is_some(),
             admission: AtomicU8::new(STARTING),
             shutdown: if reversible {
                 Arc::default()
@@ -1090,7 +1092,7 @@ impl PacketEndpoints {
             ));
         }
         let auxiliary = scope.auxiliary_work()?;
-        if auxiliary.is_some() && !self.shared.auxiliary_admission_open() {
+        if auxiliary.is_some() && !self.shared.admission_open() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 DatagramAdmissionClosed,
@@ -1446,18 +1448,37 @@ impl PacketEndpoints {
         }
         let saturated = scope.tcp_capacity_saturated();
         if !scope.has_pending_accept() {
-            clear_saturation(saturated);
+            if !self.shared.bare || self.shared.tcp_slots.available_permits() != 0 {
+                clear_saturation(saturated);
+            }
             return;
         }
         for _ in 0..INGRESS_CAPACITY {
             let Some((slot, permit)) =
                 self.accept_permits(saturated, || scope.has_pending_accept(), auxiliary)
             else {
+                if self.shared.bare
+                    && let Some((_, mut flow)) = scope.poll_accept()
+                {
+                    flow.decide_syn(
+                        false,
+                        self.shared.admission_open()
+                            && !self.sender.is_closed()
+                            && !self.shared.tcp_slots.is_closed(),
+                    );
+                    if scope.has_pending_accept() {
+                        continue;
+                    }
+                }
                 break;
             };
-            let Some((_, flow)) = scope.poll_accept() else {
+            let Some((_, mut flow)) = scope.poll_accept() else {
                 break;
             };
+            if self.shared.bare && flow.fund_bare().is_none() {
+                flow.decide_syn(false, self.shared.admission_open());
+                continue;
+            }
             permit.send(Work::Tcp(flow, slot, auxiliary.cloned()));
         }
     }
@@ -1992,15 +2013,17 @@ impl EndpointRuntime {
                             pair
                         } else { (flow, permit) };
                         let mut auxiliary = auxiliary;
+                        let bare = flow.bare.is_some();
+                        let shutdown = Arc::clone(&self.shared.shutdown);
                         let owner = flow.direct_relay_runtime()
-                            .filter(|_| auxiliary.is_none())
+                            .filter(|_| !bare && auxiliary.is_none())
                             .and_then(|owner| owner.with_completion_credit(&self.shared.budget));
                         let mut connection = Some((flow, permit));
                         let mut admit = || {
                             let (flow, permit) = connection.take().unwrap();
                             (handle.clone(), TcpAdmissionGuard::new(permit, &self.plane), flow)
                         };
-                        let buffers = crate::relay::COPY_BUFFER_MEMORY + crate::sniffing::SNIFF_MEMORY;
+                        let buffers = if bare { 0 } else { crate::relay::COPY_BUFFER_MEMORY + crate::sniffing::SNIFF_MEMORY };
                         let scoped = owner.map(|owner_handle| {
                             self.tcp_tasks.spawn_scoped_with(
                                 |registration| {
@@ -2046,9 +2069,12 @@ impl EndpointRuntime {
                                 self.tcp_tasks
                                     .spawn_with(
                                         || {
-                                            let (handle, admission, flow) = admit();
+                                            let (handle, mut admission, mut flow) = admit();
                                             async move {
-                                                let _admission = admission;
+                                                let _buffers = if bare {
+                                                    let Some(pair) = flow.open_bare(&mut admission, &shutdown) else { return };
+                                                    Some(pair)
+                                                } else { None };
                                                 if let Err(error) = handle.serve_packet_connection(flow, None).await {
                                                     tracing::debug!(%error, "packet TCP endpoint ended");
                                                 }
@@ -2064,7 +2090,11 @@ impl EndpointRuntime {
                             if error.kind() == io::ErrorKind::OutOfMemory && !self.shared.is_closing() && auxiliary.as_ref().is_none_or(AuxiliaryWork::is_active) {
                                 self.shared.stats.record_tcp_capacity_rejection();
                             }
-                            flow.abort();
+                            if bare {
+                                flow.decide_syn(false, error.kind() == io::ErrorKind::OutOfMemory && self.shared.admission_open());
+                            } else {
+                                flow.abort();
+                            }
                             tracing::debug!(%error, "packet TCP task admission refused");
                         }
                     }
@@ -2182,24 +2212,45 @@ impl EndpointRuntime {
         let mut pending = Some((flow, permit));
         let result = (|| {
             let stream = &pending.as_ref().unwrap().0;
-            let completion = stream.worker_completion_credit().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::OutOfMemory, "packet TCP completion capacity")
-            })?;
-            // Reserve the ordinary copy path before transferring the dialed socket.
-            let copy = stream.reserve_memory(if plain {
-                crate::relay::COPY_BUFFER_MEMORY
+            let shutdown = Arc::clone(&self.shared.shutdown);
+            let credits = if stream.bare.is_some() {
+                None
             } else {
-                crate::control::netstack::remote::LOOKAHEAD_MEMORY
-            })?;
-            #[cfg(all(test, target_os = "linux"))]
-            worker_copy_tests::observe(&copy);
+                let completion = stream.worker_completion_credit().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::OutOfMemory, "packet TCP completion capacity")
+                })?;
+                // Reserve the ordinary copy path before transferring the dialed socket.
+                let copy = stream.reserve_memory(if plain {
+                    crate::relay::COPY_BUFFER_MEMORY
+                } else {
+                    crate::control::netstack::remote::LOOKAHEAD_MEMORY
+                })?;
+                #[cfg(all(test, target_os = "linux"))]
+                worker_copy_tests::observe(&copy);
+                Some((completion, copy))
+            };
+            let sniff = if plain && credits.is_some() {
+                crate::sniffing::SNIFF_MEMORY
+            } else {
+                0
+            };
             self.tcp_tasks.spawn_scoped_with(
                 |registration| {
-                    let (flow, permit) = pending.take().unwrap();
+                    let (mut flow, permit) = pending.take().unwrap();
                     let completions = self.direct_completions.clone();
-                    let admission = TcpAdmissionGuard::new(permit, &self.plane);
+                    let mut admission = TcpAdmissionGuard::new(permit, &self.plane);
                     let handle = handle.clone();
                     async move {
+                        let (completion, copy, _sniff) = match credits {
+                            Some((completion, copy)) => (Some(completion), copy, None),
+                            None => {
+                                let Some((copy, sniff)) = flow.open_bare(&mut admission, &shutdown)
+                                else {
+                                    return;
+                                };
+                                (None, copy, Some(sniff))
+                            }
+                        };
                         if let Err(error) = handle
                             .serve_worker_packet_connection(
                                 flow,
@@ -2214,11 +2265,7 @@ impl EndpointRuntime {
                         }
                     }
                 },
-                if plain {
-                    crate::sniffing::SNIFF_MEMORY
-                } else {
-                    0
-                },
+                sniff,
             )
         })();
         if let Err(error) = result {
@@ -2228,7 +2275,12 @@ impl EndpointRuntime {
             if error.kind() == io::ErrorKind::OutOfMemory && !self.shared.is_closing() {
                 self.shared.stats.record_tcp_capacity_rejection();
             }
-            pending.as_mut().unwrap().0.abort();
+            let flow = &mut pending.as_mut().unwrap().0;
+            if flow.bare.is_some() {
+                flow.decide_syn(false, false);
+            } else {
+                flow.abort();
+            }
             tracing::debug!(%error,"packet TCP task admission refused");
         }
         None

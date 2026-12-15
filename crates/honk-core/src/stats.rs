@@ -176,6 +176,21 @@ struct TcpStats {
     active_flows: AtomicU64,
     /// Admission-loop attempts that found all TCP permits occupied.
     capacity_rejections: AtomicU64,
+    pre_accept_capacity_drops: AtomicU64,
+    post_accept_budget_aborts: AtomicU64,
+}
+
+fn count_failure(counter: &AtomicU64) {
+    counter.update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        n.saturating_add(1)
+    });
+}
+
+/// Terminal bare TUN TCP admission failures since plane creation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TcpAdmissionSnapshot {
+    pub pre_accept_capacity_drops: u64,
+    pub post_accept_budget_aborts: u64,
 }
 
 #[cfg(any(feature = "clash-api", test))]
@@ -1163,6 +1178,21 @@ impl StatsManager {
         }
     }
 
+    pub fn tcp_admission(&self) -> TcpAdmissionSnapshot {
+        TcpAdmissionSnapshot {
+            pre_accept_capacity_drops: self.tcp.pre_accept_capacity_drops.load(Ordering::Relaxed),
+            post_accept_budget_aborts: self.tcp.post_accept_budget_aborts.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn record_pre_accept_drop(&self) {
+        count_failure(&self.tcp.pre_accept_capacity_drops);
+    }
+
+    pub(crate) fn record_post_accept_abort(&self) {
+        count_failure(&self.tcp.post_accept_budget_aborts);
+    }
+
     pub(crate) fn record_tcp_capacity_rejection(&self) {
         self.tcp.capacity_rejections.fetch_add(1, Ordering::Relaxed);
     }
@@ -1655,6 +1685,18 @@ impl Default for StatsManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    impl StatsManager {
+        pub(crate) fn seed_tcp_admission(&self) {
+            self.tcp
+                .pre_accept_capacity_drops
+                .store(1 << 53, Ordering::Relaxed);
+            self.tcp
+                .post_accept_budget_aborts
+                .store(u64::MAX - 1, Ordering::Relaxed);
+        }
+    }
 
     #[test]
     fn test_outbound_tracker() {

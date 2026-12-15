@@ -1623,6 +1623,8 @@ Map capacity may be known while occupancy remains null. Attached hooks alone do 
 
 For `kind:"userspace"` (PacketUserspace), an unhealthy datapath or observation error yields `degraded`; otherwise closed admission yields `disabled`, open admission with a verified routing generation yields `active`, and incomplete evidence yields `unknown`. `GET /datapath` also supplies `x-honk.routing.{state,generation_id}`.
 
+Only embedded bare TUN includes `x-honk.tcp_admission` in `GET /api/v1/datapath` (default, `summary` and `full`). `pre_accept_capacity_drops` counts new SYNs silently refused for capacity before SYN-ACK. `post_accept_budget_aborts` counts admitted flows aborted because a required local reservation failed. Both are cumulative `UInt64` decimal strings, without addresses or UIDs. Successful fallbacks count neither. `EmbeddedEngine::tcp_admission()` reads the same counters, which survive tunnel restarts on the same plane.
+
 | Field | Values |
 | --- | --- |
 | `kind` | `ebpf`, `userspace`, `mock`, `unknown` |

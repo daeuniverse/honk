@@ -520,3 +520,540 @@ fn optional_relay_owner_does_not_displace_required_tcp_completion() {
         .expect("the original flow must complete at the same headroom with or without an owner");
     });
 }
+
+#[cfg(feature = "embedded")]
+mod bare {
+    use super::*;
+    use crate::control::netstack::OutputLease;
+    use honk_netstack::wire::tcp::{ACK, FIN, RST, SYN};
+    use std::task::{Context, Poll, Waker};
+
+    struct Peer {
+        scope: PacketScope,
+        ep: PacketEndpoints,
+        owner: PacketEndpointOwner,
+        driver: PacketDriver,
+        tracker: Arc<crate::connection_tracker::ConnectionTracker>,
+        drain: Arc<crate::control::drain::DrainTracker>,
+        listener: TcpListener,
+        dst: SocketAddr,
+        budget: Arc<MemoryBudget>,
+    }
+
+    impl Peer {
+        async fn new(reactor: bool, sniff: bool) -> Self {
+            Self::limited(reactor, sniff, 8, 1024, 1).await
+        }
+
+        async fn limited(
+            reactor: bool,
+            sniff: bool,
+            slots: usize,
+            half: u32,
+            tasks: usize,
+        ) -> Self {
+            let budget = MemoryBudget::new(32 << 20);
+            let (scope, owner) = limited_scope(&budget, slots, half);
+            let (mut plane, _health) = local_plane_with(|cfg| {
+                cfg.groups.clear();
+                cfg.routing.default_outbound = "direct".into();
+                if sniff {
+                    cfg.global.dial_mode = "domain".into();
+                }
+            })
+            .await;
+            plane.resource_budget.active_tcp_flows = tasks;
+            // Keep the descriptor scaler from doubling the one-permit test floor.
+            plane.resource_budget.fixed_reserve = 0;
+            plane.resource_budget.tcp_pool_entries = 0;
+            plane.resource_budget.udp_endpoints = 1;
+            plane.resource_budget.transient_dials = 1;
+            plane.resource_budget.dns_sockets = 0;
+            plane.resource_budget.vless_carriers = 0;
+            plane.concurrency_limit = Arc::new(tokio::sync::Semaphore::new(1));
+            plane.tcp_admission_target.store(tasks, Ordering::Relaxed);
+            let tracker = plane.connection_tracker.clone();
+            let drain = plane.drain_tracker.clone();
+            let idle = ReplyIdle {
+                unreplied: Duration::from_secs(10),
+                replied: Duration::from_secs(30),
+            };
+            let (ep, mut owner, mut drivers) =
+                PacketEndpoints::start_bare(&mut Some(plane), (scope.clone(), owner), (1, idle))
+                    .await
+                    .unwrap();
+            if reactor {
+                PacketDriver::prepare_tun_direct(&mut drivers, &budget)
+                    .unwrap()
+                    .unwrap();
+            }
+            owner.bare_ready().await.unwrap();
+            ep.capture_ready().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            Self {
+                scope,
+                ep,
+                owner,
+                driver: drivers.pop().unwrap(),
+                tracker,
+                drain,
+                dst: listener.local_addr().unwrap(),
+                listener,
+                budget,
+            }
+        }
+        fn slots(&self) -> usize {
+            self.ep.shared.tcp_slots.available_permits()
+        }
+        fn syn(&self) {
+            let mut packet = [0; 128];
+            let len = syn_packet(self.dst, &mut packet);
+            self.ep
+                .receive(self.scope.scope(), &packet[..len], Instant::now())
+                .unwrap();
+        }
+        fn send(&self, seq: u32, ack: u32, flags: u8, data: &[u8]) {
+            receive_segment(
+                &self.scope,
+                "192.0.2.10:41000".parse().unwrap(),
+                self.dst,
+                seq,
+                ack,
+                flags,
+                data,
+            );
+        }
+        fn turn(&mut self, now: Instant) -> Option<OutputLease> {
+            let mut cx = Context::from_waker(Waker::noop());
+            self.driver.service_tun_direct(&mut cx, now).unwrap();
+            self.driver.service(&mut cx, now);
+            match self.scope.poll_output(&mut cx) {
+                Poll::Ready(out) => out,
+                Poll::Pending => None,
+            }
+        }
+        async fn output(&mut self) -> (OutputLease, wire::tcp::Header) {
+            loop {
+                if let Some(out) = self.turn(Instant::now()) {
+                    let ip = wire::parse_ip(out.packet()).unwrap();
+                    let (h, _) = wire::tcp::parse(&out.packet()[ip.payload]).unwrap();
+                    return (out, h);
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        async fn open(&mut self) -> u32 {
+            self.syn();
+            self.syn(); // retransmission while the runtime has not polled the work
+            assert!(
+                self.turn(Instant::now()).is_none(),
+                "SYN-ACK before funded task"
+            );
+            let (out, h) = self.output().await;
+            assert_eq!(h.flags & (SYN | ACK | RST), SYN | ACK);
+            assert_eq!(h.ack, 101);
+            out.release();
+            h.seq.wrapping_add(1)
+        }
+        async fn silent(&mut self) {
+            for _ in 0..12 {
+                assert!(
+                    self.turn(Instant::now()).is_none(),
+                    "capacity refusal emitted a segment"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+        async fn finish(mut self) {
+            self.ep.close();
+            self.driver.close_tun_direct();
+            drive(&mut self.driver, self.owner.run()).await.unwrap();
+            drop((self.ep, self.scope, self.driver));
+            assert_eq!(self.budget.used(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_application_slot_precedes_exact_retirement() {
+        use crate::connection_tracker::{CloseOutcome, ConnectionFilter};
+        for path in ["task", "worker", "direct", "fallback", "dns"] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut p = Peer::new(path != "task", path == "worker").await;
+                p.tracker.enable();
+                let stats = p.ep.shared.stats.clone();
+                let outbound =
+                    stats.outbound_tracker("direct", crate::stats::OutboundKind::Builtin);
+                if path == "fallback" {
+                    p.driver.refuse_tun_direct_for_test();
+                }
+                if path == "dns" {
+                    p.dst = "198.51.100.53:53".parse().unwrap();
+                }
+                let baseline = p.budget.used();
+                let ack = p.open().await;
+                let mut seq = 101;
+                let mut fin_ack = ack;
+                if path == "dns" {
+                    p.send(seq, ack, ACK | FIN, b"");
+                } else {
+                    let prefix = if path == "worker" {
+                        b"GET / HTTP/1.1\r\nHost: test.example\r\n\r\n".as_slice()
+                    } else {
+                        b""
+                    };
+                    p.send(seq, ack, ACK, prefix);
+                    seq += prefix.len() as u32;
+                    let (mut upstream, _) = p.listener.accept().await.unwrap();
+                    if !prefix.is_empty() {
+                        let mut bytes = vec![0; prefix.len()];
+                        upstream.read_exact(&mut bytes).await.unwrap();
+                        assert_eq!(bytes, prefix);
+                    }
+                    if path == "fallback" {
+                        while !p.driver.pending_tun_attach() {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    if path == "worker" {
+                        assert!(!p.driver.pending_tun_attach());
+                    }
+                    if path == "direct" {
+                        while !p.driver.tun_direct_attached() {
+                            if let Some(out) = p.turn(Instant::now()) {
+                                out.release();
+                            }
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    upstream.shutdown().await.unwrap();
+                    loop {
+                        let (out, h) = p.output().await;
+                        assert_eq!(h.flags & (SYN | RST), 0);
+                        out.release();
+                        if h.flags & FIN != 0 {
+                            fin_ack = h.seq.wrapping_add(1);
+                            break;
+                        }
+                    }
+                    assert_eq!(p.slots(), 0, "{path}: upstream EOF is not both directions");
+                    p.send(seq, fin_ack, ACK | FIN, b"x");
+                    if path == "direct" {
+                        let mut cx = Context::from_waker(Waker::noop());
+                        p.driver
+                            .service_tun_direct(&mut cx, Instant::now())
+                            .unwrap();
+                    }
+                    assert_eq!(
+                        upstream
+                            .read_u8()
+                            .await
+                            .unwrap_or_else(|e| panic!("{path}: {e}")),
+                        b'x'
+                    );
+                    seq += 1;
+                }
+                let (held, h) = p.output().await;
+                assert_eq!(h.flags & (RST | SYN), 0);
+                let id = held.flow_id().unwrap();
+                for _ in 0..50 {
+                    if let Some(out) = p.turn(Instant::now()) {
+                        out.release();
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    p.slots(),
+                    1,
+                    "{path}: application slot retained by protocol"
+                );
+                assert_eq!(stats.tcp_snapshot().active_flows, 1);
+                assert!(
+                    p.budget.used() < baseline + crate::relay::COPY_BUFFER_MEMORY,
+                    "{path}: copy charge not refunded"
+                );
+                // A new tuple must get a real SYN-ACK with the original alias
+                // and output still held, without advancing the protocol clock.
+                let first = p.dst;
+                p.dst = "198.51.100.9:53".parse().unwrap();
+                let second = p.open().await;
+                p.send(101, second, RST | ACK, b"");
+                p.silent().await;
+                p.dst = first;
+                if path != "dns" {
+                    assert_eq!(p.scope.stats().unwrap().timewait_entries, 1);
+                    assert_eq!(outbound.snapshot().active_conns, 1);
+                    assert_eq!(p.drain.active_count(), 1);
+                    let selected = p
+                        .tracker
+                        .snapshot_close(ConnectionFilter::network("tcp"), 1)
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    let mut closing = std::pin::pin!(p.tracker.start_close(selected).wait());
+                    assert!(futures::poll!(&mut closing).is_pending());
+                    p.send(seq, fin_ack, ACK | FIN, b"");
+                    let (out, h) = p.output().await;
+                    assert_eq!(
+                        (out.flow_id(), h.flags & (SYN | ACK | RST)),
+                        (Some(id), ACK)
+                    );
+                    out.release();
+                    assert!(p.turn(Instant::now() + Duration::from_secs(65)).is_none());
+                    assert!(futures::poll!(&mut closing).is_pending());
+                    assert_eq!(stats.tcp_snapshot().active_flows, 1);
+                    held.release();
+                    assert_eq!(closing.await, CloseOutcome::Closed);
+                    assert_eq!(outbound.snapshot().active_conns, 0);
+                    assert_eq!(p.drain.active_count(), 0);
+                    assert_eq!(stats.tcp_snapshot().active_flows, 0);
+                    assert!(p.tracker.snapshot().is_empty());
+                } else {
+                    held.release();
+                }
+                assert_eq!(stats.tcp_admission(), Default::default());
+                p.finish().await;
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{path} timeout"));
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_cancelled_relay_keeps_slot_through_unreturned_fin() {
+        use crate::connection_tracker::{CloseOutcome, ConnectionFilter};
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut p = Peer::new(false, false).await;
+            let stats = p.ep.shared.stats.clone();
+            let ack = p.open().await;
+            p.send(101, ack, ACK, b"");
+            let (_upstream, _) = p.listener.accept().await.unwrap();
+            // Socket accept can win before the dialing task publishes its tracker entry.
+            while p.tracker.snapshot().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let selected = p
+                .tracker
+                .snapshot_close(ConnectionFilter::network("tcp"), 1)
+                .unwrap()
+                .pop()
+                .unwrap();
+            let mut closing = std::pin::pin!(p.tracker.start_close(selected).wait());
+            let (held, h) = p.output().await;
+            assert_ne!(h.flags & FIN, 0);
+            p.send(101, h.seq.wrapping_add(1), ACK | FIN, b"");
+            let (out, h) = p.output().await;
+            assert_ne!(h.flags & ACK, 0);
+            out.release();
+            let _ = p.turn(Instant::now() + Duration::from_secs(65));
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(futures::poll!(&mut closing).is_pending());
+            assert_eq!(p.slots(), 0);
+            held.release();
+            assert_eq!(closing.await, CloseOutcome::Closed);
+            p.finish().await;
+            assert_eq!(stats.tcp_admission(), Default::default());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_exact_funding_boundaries_and_worker_retry() {
+        // Measure the real first-poll boundary rather than duplicating future sizes.
+        async fn attempt(reactor: bool, room: usize) -> (bool, bool) {
+            let mut p = Peer::new(reactor, false).await;
+            p.dst.set_port(53);
+            let free = p.budget.limit() - p.budget.used();
+            let hold = p.budget.reserve(free - room).unwrap();
+            p.syn();
+            let queued = p.slots() == 0;
+            assert!(p.turn(Instant::now()).is_none());
+            drop(p.ep.sender.reserve_many(INGRESS_CAPACITY).await.unwrap());
+            let accepted = p.slots() == 0;
+            if accepted {
+                let (output, h) = p.output().await;
+                assert_eq!(h.flags & (SYN | RST | ACK), SYN | ACK);
+                output.release();
+            }
+            p.silent().await;
+            let stats = p.ep.shared.stats.tcp_admission();
+            assert_eq!(stats.pre_accept_capacity_drops, u64::from(!accepted));
+            assert_eq!(stats.post_accept_budget_aborts, 0);
+            drop(hold);
+            p.finish().await;
+            (queued, accepted)
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut low = 0;
+            let mut high = 1 << 20;
+            let mut launch = 0;
+            while low + 1 < high {
+                let room = (low + high) / 2;
+                match attempt(false, room).await {
+                    (_, true) => high = room,
+                    (queued, false) => {
+                        low = room;
+                        if queued {
+                            launch = room;
+                        }
+                    }
+                }
+            }
+            assert!(launch > 0);
+            assert_eq!(attempt(true, high - 1).await, (true, false));
+            assert_eq!(attempt(true, high).await, (true, true));
+            low = 0;
+            while low + 1 < launch {
+                let room = (low + launch) / 2;
+                if attempt(false, room).await.0 {
+                    launch = room;
+                } else {
+                    low = room;
+                }
+            }
+            assert_eq!(attempt(true, launch - 1).await, (false, false));
+            assert_eq!(attempt(true, launch).await, (true, false));
+            eprintln!("bare SYN ingress={launch} task-inclusive={high}");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_half_open_alias_and_registry_capacity_are_terminal() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for (slots, half, tasks) in [(8, 1, 1), (1, 8, 1), (8, 8, 0)] {
+                let mut p = Peer::limited(false, false, slots, half, tasks).await;
+                let stats = p.ep.shared.stats.clone();
+                if tasks != 0 {
+                    p.ep.shared.tcp_slots.add_permits(1);
+                    p.syn();
+                    p.syn();
+                    assert_eq!(p.slots(), 1);
+                    p.dst.set_port(53);
+                }
+                p.syn();
+                assert!(p.turn(Instant::now()).is_none());
+                if tasks != 0 {
+                    assert_eq!(p.scope.stats().unwrap().half_open, 1);
+                    assert_eq!(p.slots(), 1);
+                    p.scope.close_admission();
+                    p.syn();
+                }
+                p.silent().await;
+                assert!(!p.scope.has_pending_accept());
+                p.finish().await;
+                assert_eq!(
+                    stats.tcp_admission(),
+                    crate::stats::TcpAdmissionSnapshot {
+                        pre_accept_capacity_drops: 1,
+                        post_accept_budget_aborts: 0
+                    }
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_post_accept_abort_requires_failed_copy_fallback_credit() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut p = Peer::new(true, false).await;
+            let stats = p.ep.shared.stats.clone();
+            p.tracker.disable_api(); // Test ControlPlane::spawn_handle enables it.
+            assert!(!p.tracker.is_enabled());
+            let held = p.ep.shared.tcp_slots.clone().try_acquire_owned().unwrap();
+            p.syn();
+            p.silent().await;
+            drop(held);
+            let before = crate::stats::TcpAdmissionSnapshot {
+                pre_accept_capacity_drops: 1,
+                post_accept_budget_aborts: 0,
+            };
+            assert_eq!(stats.tcp_admission(), before);
+            p.driver.refuse_tun_direct_for_test();
+            let ack = p.open().await;
+            p.send(101, ack, ACK, b"");
+            let (_upstream, _) = p.listener.accept().await.unwrap();
+            while !p.driver.pending_tun_attach() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(stats.tcp_admission(), before);
+            let pressure = p
+                .budget
+                .reserve(p.budget.limit() - p.budget.used())
+                .unwrap();
+            let (reset, h) = p.output().await;
+            assert_ne!(h.flags & RST, 0);
+            reset.release();
+            drop(pressure);
+            p.silent().await;
+            assert_eq!(p.slots(), 1);
+            p.finish().await;
+            assert_eq!(
+                stats.tcp_admission(),
+                crate::stats::TcpAdmissionSnapshot {
+                    pre_accept_capacity_drops: 1,
+                    post_accept_budget_aborts: 1
+                }
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_pending_capacity_never_answers_unfunded_syn() {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let mut p = Peer::new(false, false).await;
+            let stats = p.ep.shared.stats.clone();
+            let drops = || stats.tcp_admission().pre_accept_capacity_drops;
+            let budget = p.budget.clone();
+            let free = budget.limit() - budget.used();
+            let sender = p.ep.sender.clone();
+            let block = sender.try_reserve_many(INGRESS_CAPACITY).unwrap();
+            p.syn();
+            p.silent().await;
+            assert_eq!(drops(), 1);
+            drop(block);
+            let permit = p.ep.shared.tcp_slots.clone().try_acquire_owned().unwrap();
+            for n in 2..=3 {
+                p.syn();
+                p.silent().await;
+                assert_eq!(drops(), n);
+                assert!(!p.scope.has_pending_accept());
+            }
+            assert_eq!(stats.tcp_snapshot().capacity_rejections, 1);
+            drop(permit);
+            for (n, headroom) in [
+                0,
+                65536,
+                crate::relay::COPY_BUFFER_MEMORY + crate::sniffing::SNIFF_MEMORY + 32768,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let held = budget.reserve(free - headroom).unwrap();
+                p.syn();
+                p.silent().await;
+                assert_eq!(drops(), 4 + n as u64);
+                drop(held);
+                assert_eq!(budget.limit() - budget.used(), free);
+                assert_eq!(p.slots(), 1);
+            }
+            assert!(futures::poll!(std::pin::pin!(p.listener.accept())).is_pending());
+            p.syn();
+            assert!(p.turn(Instant::now() + Duration::from_secs(26)).is_none());
+            p.silent().await;
+            assert_eq!(drops(), 6, "expired Pending is not capacity");
+            p.open().await;
+            assert_eq!(drops(), 6);
+            p.finish().await;
+        })
+        .await
+        .unwrap();
+    }
+}

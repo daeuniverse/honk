@@ -386,6 +386,14 @@ impl EmbeddedEngine {
         self.inner.tunnel.state.subscribe()
     }
 
+    /// A read-only, plane-lifetime snapshot, unavailable in recovery or after shutdown.
+    pub async fn tcp_admission(&self) -> Option<crate::stats::TcpAdmissionSnapshot> {
+        match &self.inner.life.lock().await.mode {
+            Mode::Live(l) => l.state.tcp_admission(),
+            _ => None,
+        }
+    }
+
     pub async fn state(&self) -> &'static str {
         match &self.inner.life.lock().await.mode {
             Mode::Live(l) => l.phase(),

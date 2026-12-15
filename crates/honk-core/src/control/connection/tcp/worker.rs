@@ -24,7 +24,7 @@ pub(super) struct WorkerTcp<'a> {
     admission: Option<Admission>,
     #[cfg(target_os = "linux")]
     remote: Option<RemoteAccounting>,
-    handed_off: bool,
+    pub(super) handed_off: bool,
 }
 
 impl<'a> WorkerTcp<'a> {
@@ -72,7 +72,7 @@ impl ControlPlaneHandle {
     pub(in crate::control) async fn serve_worker_packet_connection(
         &self,
         stream: FlowIo,
-        (completion_credit, copy_credit): (MemoryReservation, MemoryReservation),
+        (completion_credit, copy_credit): (Option<MemoryReservation>, MemoryReservation),
         cancel: AbortRegistration,
         completions: mpsc::UnboundedSender<DirectCompletion>,
         admission: Admission,
@@ -81,7 +81,7 @@ impl ControlPlaneHandle {
         let destination = stream.local_addr();
         let mut retirement = stream.retirement();
         let mut worker = WorkerTcp {
-            completion_credit: Some(completion_credit),
+            completion_credit,
             copy_credit: Some(copy_credit),
             completions: &completions,
             admission: Some(admission),
@@ -363,13 +363,13 @@ impl WorkerDirect {
         let retired = self
             .flow
             .retire(
-                RetireAck {
-                    close: None,
-                    outbound: None,
-                },
+                RetireAck::default(),
                 None,
+                relay_succeeded,
+                self.refill.filter(|_| relay_succeeded),
             )
-            .await;
+            .await
+            .is_ok();
         {
             let (state, reason) = if retired {
                 terminal
@@ -378,12 +378,6 @@ impl WorkerDirect {
             }
             .outcome();
             self.observation.finish(state, reason);
-        }
-        if retired
-            && relay_succeeded
-            && let Some((refill, node)) = self.refill
-        {
-            refill.deposit(node, super::dial::PoolDemand::RelaySuccess);
         }
     }
 
@@ -394,12 +388,15 @@ impl WorkerDirect {
         fn frame_bytes<'a, F: Future>(_: fn(&'a mut WorkerDirect, TcpStream) -> F) -> usize {
             size_of::<F>()
         }
-        let metadata = self
-            .flow
-            .packet_stream()
-            .expect("packet direct flow")
-            .try_reserve_memory(frame_bytes(Self::copy_tun) + size_of::<TcpStream>())
-            .ok_or(io::ErrorKind::OutOfMemory)?;
+        let stream = self.flow.packet_stream().expect("packet direct flow");
+        let Some(metadata) =
+            stream.try_reserve_memory(frame_bytes(Self::copy_tun) + size_of::<TcpStream>())
+        else {
+            if !self.runtime_generation.is_shutdown() {
+                stream.record_budget_abort();
+            }
+            return Err(io::ErrorKind::OutOfMemory.into());
+        };
         let copy = Box::pin(self.copy_tun(TcpStream::from_std(socket)?));
         Ok(async move {
             let _metadata = metadata;

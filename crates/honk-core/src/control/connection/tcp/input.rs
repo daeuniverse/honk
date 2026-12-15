@@ -26,6 +26,78 @@ pub(super) struct PacketFlow {
     completion_installed: bool,
 }
 
+type DeferredRefill = (dial::TcpPoolRefill, Arc<Node>, tokio::runtime::Handle);
+// The sniffed hostname limit; IP-only targets have no additional allocation.
+const REFILL_DOMAIN: usize = 253;
+
+// One pre-funded cell shared only by the original stream and its exact
+// callback. Never retain the scope or application buffers in the callback.
+pub(in crate::control) struct BareTcp {
+    launch: Option<((MemoryReservation, MemoryReservation), MemoryReservation)>,
+    ack: parking_lot::Mutex<Option<PacketCompletion>>,
+    refill: parking_lot::Mutex<Option<DeferredRefill>>,
+    _memory: MemoryReservation,
+}
+
+impl std::fmt::Debug for BareTcp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BareTcp")
+    }
+}
+
+impl BareTcp {
+    fn finish(&self) {
+        if let Some(completion) = self.ack.lock().take() {
+            completion.finish();
+        }
+        if let Some((refill, node, runtime)) = self.refill.lock().take() {
+            let _entered = runtime.enter();
+            refill.deposit(node, dial::PoolDemand::RelaySuccess);
+        }
+    }
+}
+
+impl FlowIo {
+    pub(in crate::control) fn fund_bare(&mut self) -> Option<()> {
+        let reserve = |n| self.try_reserve_memory(n);
+        let buffers = (
+            reserve(relay::COPY_BUFFER_MEMORY)?,
+            reserve(sniffing::SNIFF_MEMORY)?,
+        );
+        let callback = reserve(size_of::<(Arc<BareTcp>, TcpLifetime)>())?;
+        self.bare = Some(Arc::new(BareTcp {
+            launch: Some((buffers, callback)),
+            ack: Default::default(),
+            refill: Default::default(),
+            _memory: reserve(size_of::<BareTcp>() + 2 * size_of::<usize>() + REFILL_DOMAIN)?,
+        }));
+        Some(())
+    }
+
+    // First poll, after TaskRegistry owns both the real future charge and slot.
+    pub(in crate::control) fn open_bare(
+        &mut self,
+        admission: &mut TcpAdmissionGuard,
+        shutdown: &ShutdownIntent,
+    ) -> Option<(MemoryReservation, MemoryReservation)> {
+        let bare = self.bare.as_mut()?;
+        let (buffers, credit) = Arc::get_mut(bare)?.launch.take()?;
+        let bare = Arc::clone(bare);
+        let lifetime = admission.lifetime.take()?;
+        let installed = self.set_retirement_callback_with_credit(Some(credit), None, move || {
+            let _lifetime = lifetime;
+            bare.finish();
+        });
+        self.decide_syn(installed.is_ok() && !shutdown.requested(), false)
+            .then_some(buffers)
+    }
+}
+
+pub(super) enum Retirement {
+    Exact,
+    Transferred,
+}
+
 struct PacketCompletion {
     tracked: Option<(Arc<ConnectionTracker>, uuid::Uuid)>,
     ack: RetireAck,
@@ -72,7 +144,7 @@ impl PacketFlow {
         id: Option<uuid::Uuid>,
         credit: Option<MemoryReservation>,
     ) -> std::io::Result<()> {
-        if credit.is_none() && id.is_none() {
+        if self.stream.bare.is_none() && credit.is_none() && id.is_none() {
             return self
                 .stream
                 .set_retirement_callback(move || finish_packet_ack(ack));
@@ -85,6 +157,10 @@ impl PacketFlow {
             tracked: id.map(|id| (Arc::clone(&self.tracker), id)),
             ack,
         };
+        if let Some(bare) = &self.stream.bare {
+            *bare.ack.lock() = Some(completion);
+            return Ok(());
+        }
         self.stream
             .set_retirement_callback_with_credit(credit, on_failure, move || completion.finish())
     }
@@ -363,23 +439,48 @@ impl TcpFlow {
         }
     }
 
-    pub(super) async fn retire(self, ack: RetireAck, credit: Option<MemoryReservation>) -> bool {
+    pub(super) async fn retire<N: std::borrow::Borrow<Node> + Send + 'static>(
+        self,
+        ack: RetireAck,
+        credit: Option<MemoryReservation>,
+        settled: bool,
+        refill: Option<(dial::TcpPoolRefill, N)>,
+    ) -> anyhow::Result<Retirement> {
         match self {
-            Self::Kernel(flow) => flow.retire(ack).await,
+            Self::Kernel(flow) => anyhow::ensure!(flow.retire(ack).await, "TCP retirement failed"),
             Self::Packet(mut flow) => {
-                if !flow.completion_installed
-                    && let Err(error) = flow.install_completion(ack, None, credit)
+                if !flow.completion_installed {
+                    flow.install_completion(ack, None, credit)?;
+                }
+                if settled
+                    && let Some(bare) = &flow.stream.bare
+                    && flow.stream.can_commit_application()
                 {
-                    error!(%error, "packet TCP completion reservation failed");
-                    return false;
+                    // Never move an unpriced owned Node or oversized string into the callback.
+                    let deferred = refill.as_ref().and_then(|(r, n)| {
+                        let node = &r.generation.get_ref(&n.borrow().id)?.node;
+                        r.target
+                            .1
+                            .as_ref()
+                            .is_none_or(|d| d.capacity() <= REFILL_DOMAIN)
+                            .then(|| Arc::clone(node))
+                    });
+                    if refill.is_none() || deferred.is_some() {
+                        if let (Some((r, _)), Some(node)) = (refill, deferred) {
+                            *bare.refill.lock() =
+                                Some((r, node, tokio::runtime::Handle::current()));
+                        }
+                        flow.stream.commit_application();
+                        return Ok(Retirement::Transferred);
+                    }
                 }
-                if let Err(error) = flow.stream.retire().await {
-                    error!(%error, "packet TCP application retirement failed");
-                    return false;
-                }
-                true
+                flow.stream.retire().await?;
             }
         }
+        if let Some((r, node)) = refill {
+            r.deposit(node, dial::PoolDemand::RelaySuccess);
+        }
+        Ok(Retirement::Exact)
     }
 }
 

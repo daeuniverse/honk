@@ -189,3 +189,59 @@ async fn chain_refusal_precedes_first_physical_connect() {
     );
     generation.shutdown().await;
 }
+
+#[tokio::test]
+async fn bare_tcp_admission_is_shared_across_details_and_epochs() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::tcp::bare_tcp_admission_is_shared_across_details_and_epochs",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = EmbeddedEngine::open(options(dir.path())).await.unwrap();
+    let router = engine.api_router();
+    let check = async |pre: u64, post: u64| {
+        let want = crate::stats::TcpAdmissionSnapshot {
+            pre_accept_capacity_drops: pre,
+            post_accept_budget_aborts: post,
+        };
+        for detail in ["", "?detail=summary", "?detail=full"] {
+            let data = ok(
+                &router,
+                Method::GET,
+                &format!("/api/v1/datapath{detail}"),
+                None,
+            )
+            .await;
+            assert_eq!(
+                data["x-honk"]["tcp_admission"],
+                json!({"pre_accept_capacity_drops":pre.to_string(),"post_accept_budget_aborts":post.to_string()})
+            );
+            assert_eq!(engine.tcp_admission().await, Some(want));
+        }
+    };
+    check(0, 0).await;
+    let state = match &engine.inner.life.lock().await.mode {
+        Mode::Live(l) => l.state.clone(),
+        _ => unreachable!(),
+    };
+    let stats = state.test_stats();
+    stats.record_pre_accept_drop();
+    check(1, 0).await;
+    stats.record_post_accept_abort();
+    check(1, 1).await;
+    stats.seed_tcp_admission();
+    stats.record_pre_accept_drop();
+    stats.record_post_accept_abort();
+    stats.record_post_accept_abort();
+    drop(state);
+    for _ in 0..2 {
+        let (cfg, _peer) = pair(Protect::new());
+        engine.start_tunnel(cfg).await.unwrap();
+        check((1 << 53) + 1, u64::MAX).await;
+        engine.stop_tunnel().await.unwrap();
+        check((1 << 53) + 1, u64::MAX).await;
+    }
+    engine.shutdown().await.unwrap();
+}

@@ -67,6 +67,8 @@ struct Extension {
     #[serde(skip_serializing_if = "Option::is_none")]
     routing: Option<Value>,
     xdp: Option<crate::stats::read::XdpWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_admission: Option<Value>,
 }
 
 /// The kernel detail is optional in the contract: `detail=summary` (the
@@ -297,7 +299,21 @@ fn detail(observation: DatapathObservation, instance: &str, healthy: bool, full:
             }),
         }),
         errors: observation.errors.into_iter().map(safe_error).collect(),
-        extension: Extension { routing, xdp: None },
+        extension: Extension {
+            routing,
+            xdp: None,
+            tcp_admission: None,
+        },
+    }
+}
+
+impl NativeState {
+    pub(crate) fn tcp_admission(&self) -> Option<crate::stats::TcpAdmissionSnapshot> {
+        self.observation
+            .configuration
+            .profile
+            .in_process()
+            .then(|| self.stats.tcp_admission())
     }
 }
 
@@ -316,6 +332,12 @@ pub(super) async fn get(
     };
     let mut datapath = detail(observation, &state.instance_id, healthy, full);
     datapath.extension.xdp = state.stats.xdp_json(full);
+    datapath.extension.tcp_admission = state.tcp_admission().map(|s| {
+        json!({
+            "pre_accept_capacity_drops": s.pre_accept_capacity_drops.to_string(),
+            "post_accept_budget_aborts": s.post_accept_budget_aborts.to_string(),
+        })
+    });
     Ok(Json(datapath).into_response())
 }
 
@@ -327,6 +349,13 @@ pub(super) fn capability() -> Value {
 mod tests {
     use super::*;
     use crate::ebpf::{DatapathAttachment, PolicyBackend, mock::MockEbpfBackend};
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    impl NativeState {
+        pub(crate) fn test_stats(&self) -> &crate::stats::StatsManager {
+            &self.stats
+        }
+    }
 
     #[test]
     fn mock_admission_never_claims_kernel_activity() {

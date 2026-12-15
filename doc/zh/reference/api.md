@@ -1536,6 +1536,8 @@ XDP 另以 `x-honk.xdp` 返回 capture owner 最新观测。默认 summary 包�
 
 `kind:"userspace"`（PacketUserspace）在数据面不健康或观测出错时报告 `degraded`；否则准入关闭为 `disabled`，准入开放且已验证路由代次为 `active`，证据不足为 `unknown`。`GET /datapath` 另有 `x-honk.routing.{state,generation_id}`。
 
+仅嵌入式裸 TUN 的 `GET /api/v1/datapath` 返回 `x-honk.tcp_admission`（默认、`summary` 和 `full` 一致）。`pre_accept_capacity_drops` 统计因容量不足在 SYN-ACK 前静默丢弃的新 SYN；`post_accept_budget_aborts` 统计准入后因本地必要资源预留失败而中止的连接。两项均为累计的 `UInt64` 十进制字符串，不含地址或 UID，降级成功不计数。`EmbeddedEngine::tcp_admission()` 读取同源计数，同一控制面重启隧道不清零。
+
 | 字段 | 取值 |
 | --- | --- |
 | `kind` | `ebpf`、`userspace`、`mock`、`unknown` |

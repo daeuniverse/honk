@@ -189,7 +189,7 @@ fn host_source_snapshots_partition_executor_selections_without_changing_live_lin
     let selected = scope.hold_host_source(&selected).unwrap();
     assert_ne!(original.context().lineage, selected.context().lineage);
     assert_eq!(original.facts().skb_mark, 0);
-    scope.prepare_endpoint().unwrap();
+    scope.prepare_endpoint(None).unwrap();
     assert!(scope.prepare_host().is_err());
 }
 

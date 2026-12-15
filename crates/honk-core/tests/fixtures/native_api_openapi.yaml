@@ -10480,6 +10480,18 @@ components:
         x-honk:
           type: object
           properties:
+            tcp_admission:
+              description: Plane-lifetime terminal TCP admission failures on embedded bare TUN only.
+              type: object
+              additionalProperties: false
+              required:
+                - pre_accept_capacity_drops
+                - post_accept_budget_aborts
+              properties:
+                pre_accept_capacity_drops:
+                  $ref: '#/components/schemas/UInt64'
+                post_accept_budget_aborts:
+                  $ref: '#/components/schemas/UInt64'
             routing:
               description: Routing policy observed by the userspace packet backend.
               $ref: '#/components/schemas/EbpfRoutingSummary'

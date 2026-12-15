@@ -447,6 +447,7 @@ struct Inner {
     local_peers: Option<local::LocalPeers>,
     output_waker: Option<Waker>,
     endpoint_prepared: bool,
+    bare_stats: Option<Arc<crate::stats::StatsManager>>,
 }
 
 impl std::ops::Deref for Inner {
@@ -801,6 +802,7 @@ impl PacketScope {
                 local_peers: None,
                 output_waker: None,
                 endpoint_prepared: false,
+                bare_stats: None,
             })),
             owner_wake: Notify::new(),
             #[cfg(target_os = "linux")]
@@ -813,7 +815,10 @@ impl PacketScope {
         Ok((scope.clone(), PacketOwner { scope }))
     }
 
-    pub(in crate::control) fn prepare_endpoint(&self) -> io::Result<usize> {
+    pub(in crate::control) fn prepare_endpoint(
+        &self,
+        bare_stats: Option<Arc<crate::stats::StatsManager>>,
+    ) -> io::Result<usize> {
         self.0
             .with(|inner| {
                 let stack = inner.protocol.stack.as_mut().ok_or_else(closed)?;
@@ -826,6 +831,7 @@ impl PacketScope {
                 }
                 stack.set_accepting(false);
                 inner.endpoint_prepared = true;
+                inner.bare_stats = bare_stats;
                 Ok(inner.protocol.slots.len())
             })
             .unwrap_or_else(|| Err(closed()))
@@ -918,7 +924,7 @@ impl PacketScope {
                         .receive_process(inner, packet, RxMeta::VERIFY, now, |_| true)
                         .0;
                 }
-                if inner.custody.resources.is_some() {
+                if inner.custody.resources.is_some() || inner.bare_stats.is_some() {
                     return inner
                         .receive_checked(packet, RxMeta::VERIFY, now, now, None, |_| true)
                         .0;
@@ -1085,7 +1091,7 @@ impl PacketScope {
                 .is_some_and(Stack::has_pending_accept)
     }
 
-    /// Accepts with an immediate SYN-ACK. This is not kernel accepted-child evidence.
+    /// Bare TUN transfers a still-pending SYN; other scopes immediately queue SYN-ACK.
     pub fn poll_accept(&self) -> Option<(SynInfo, FlowIo)> {
         self.0
             .with(|inner| {
@@ -1093,7 +1099,10 @@ impl PacketScope {
                     return None;
                 }
                 let vacant = inner.protocol.slots.iter().position(Option::is_none);
-                if vacant.is_none() && inner.protocol.pending_routing == 0 {
+                if vacant.is_none()
+                    && inner.protocol.pending_routing == 0
+                    && inner.bare_stats.is_none()
+                {
                     return None;
                 }
                 let stack = inner.protocol.stack.as_mut()?;
@@ -1105,6 +1114,11 @@ impl PacketScope {
                     .flatten()
                     .find(|slot| slot.id == syn.id);
                 if vacant.is_none() && pending.is_none() {
+                    if let Some(stats) = &inner.bare_stats
+                        && stack.accepting()
+                    {
+                        stats.record_pre_accept_drop();
+                    }
                     stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
                     return None;
                 }
@@ -1114,7 +1128,7 @@ impl PacketScope {
                     stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
                     return None;
                 }
-                if !ProtocolCore::accept(stack, syn.id) {
+                if inner.bare_stats.is_none() && !ProtocolCore::accept(stack, syn.id) {
                     stack.tcp_abort(syn.id);
                     return None;
                 }

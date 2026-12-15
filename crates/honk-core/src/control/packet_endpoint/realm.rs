@@ -63,7 +63,7 @@ impl PacketEndpoints {
         driver.resume_auxiliary(mtu, || {
             // Old initializers have returned and the next binding cannot admit packets yet.
             self.shared.sniffer_pool.clear_scope(scope);
-            self.shared.auxiliary_admission_open()
+            self.shared.admission_open()
         })
     }
 

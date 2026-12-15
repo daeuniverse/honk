@@ -440,6 +440,7 @@ async fn native_userspace_backend_matches_datapath_contract_without_kernel_claim
                         .unwrap(),
                 )
                 .await;
+                assert!(datapath["x-honk"].get("tcp_admission").is_none());
                 assert_eq!(
                     runtime["datapath"],
                     json!({"kind":"userspace", "state":expected, "visibility":"partial", "ebpf":null})
