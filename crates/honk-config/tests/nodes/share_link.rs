@@ -1109,9 +1109,14 @@ fn malformed_certificate_pin_rejects_tls_share_links() {
         Some(colon.as_str())
     );
 
+    let signed = format!(
+        "trojan://pw@example.com:443?pinSHA256=%2BA{}",
+        "B".repeat(62)
+    );
     for link in [
         "trojan://pw@example.com:443?pinSHA256=PRIVATE_PIN",
         "trojan://pw@example.com:443?pin_sha256=abcd",
+        signed.as_str(),
         "trojan://pw@example.com:443?pinSHA256=",
         "trojan://pw@example.com:443?pinSHA256=%20",
         "anytls://pw@example.com:443?pinSHA256=PRIVATE_PIN",

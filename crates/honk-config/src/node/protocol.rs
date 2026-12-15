@@ -92,7 +92,8 @@ pub fn parse_pin_sha256(s: &str) -> Option<[u8; 32]> {
         .chars()
         .filter(|c| *c != ':' && !c.is_whitespace())
         .collect();
-    if hex.len() != 64 {
+    // `from_str_radix` alone would also take a leading `+`.
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 32];
