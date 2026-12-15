@@ -89,7 +89,18 @@ pub(super) async fn receive_loop(
             }
         };
         let n = payload.len();
-        let delivered = reply_socket.send_to(payload, client_addr).await;
+        let delivery = reply_socket.send_to(payload, client_addr);
+        let delivered = if bare_idle.is_some() {
+            tokio::select! {
+                biased;
+                _ = reply_idle_elapsed(reply_idle_timeout.as_mut(), due) => {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
+                }
+                result = delivery => result,
+            }
+        } else {
+            delivery.await
+        };
         delivered.map_err(|error| endpoint.delivery_error(error))?;
         endpoint.delivered_batch(
             1,

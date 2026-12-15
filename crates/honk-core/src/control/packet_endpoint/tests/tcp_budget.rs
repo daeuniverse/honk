@@ -901,6 +901,68 @@ mod bare {
     }
 
     #[tokio::test]
+    async fn bare_direct_policy_interrupts_finished_and_waiting_retirement() {
+        for finished_ready in [true, false] {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut p = Peer::new(true, false).await;
+                let routes = p.tracker.app_routes.clone();
+                routes.replace(Some(bypass_unknown())).await.unwrap();
+                let ack = p.open().await;
+                p.send(101, ack, ACK, b"");
+                let (server, _) = p.listener.accept().await.unwrap();
+                while !p.driver.tun_direct_attached() {
+                    if let Some(out) = p.turn(Instant::now()) {
+                        out.release();
+                    }
+                    tokio::task::yield_now().await;
+                }
+                // An upstream reset publishes Finished(Err) without a client FIN.
+                socket2::SockRef::from(&server)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+                drop(server);
+                while p.driver.tun_direct_attached() {
+                    p.driver
+                        .service_tun_direct(&mut Context::from_waker(Waker::noop()), Instant::now())
+                        .unwrap();
+                    if p.driver.tun_direct_attached() {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                if !finished_ready {
+                    // Let the worker consume Finished and park in exact retirement.
+                    let (fin, h) = p.output().await;
+                    assert_ne!(h.flags & FIN, 0);
+                    fin.release();
+                    p.send(101, h.seq.wrapping_add(1), ACK, b"");
+                    tokio::task::yield_now().await;
+                    assert_eq!(p.slots(), 0);
+                }
+                // Otherwise this current-thread task has not yielded since publishing
+                // Finished: both the policy signal and Finished are ready together.
+                let mut replacing = std::pin::pin!(routes.replace(None));
+                assert!(futures::poll!(&mut replacing).is_pending());
+                tokio::task::yield_now().await;
+                loop {
+                    let (out, h) = p.output().await;
+                    out.release();
+                    if h.flags & RST != 0 {
+                        break;
+                    }
+                }
+                drive(&mut p.driver, replacing).await.unwrap();
+                assert_eq!(p.scope.stats().unwrap().timewait_entries, 0);
+                assert!(p.tracker.snapshot().is_empty());
+                p.finish().await;
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("policy waited for client FIN (Finished ready: {finished_ready})")
+            });
+        }
+    }
+
+    #[tokio::test]
     async fn bare_cancelled_relay_keeps_slot_through_unreturned_fin() {
         use crate::connection_tracker::{CloseOutcome, ConnectionFilter};
         tokio::time::timeout(Duration::from_secs(5), async {

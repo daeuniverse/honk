@@ -98,6 +98,19 @@ pub fn outbound_strategy(configured: DnsStrategy) -> DnsStrategy {
     configured
 }
 
+/// An installed host authority makes a failed network answer terminal.
+#[inline]
+pub fn has_network_resolver() -> bool {
+    #[cfg(feature = "socket-protect")]
+    {
+        crate::util::ProtectPolicy::resolver().is_some()
+    }
+    #[cfg(not(feature = "socket-protect"))]
+    {
+        false
+    }
+}
+
 /// `None` means no host authority. Once selected, even an empty or failed
 /// network answer is final; it must never resume the local DNS chain.
 #[cfg(feature = "socket-protect")]

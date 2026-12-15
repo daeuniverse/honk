@@ -1100,10 +1100,22 @@ async fn tun_direct_scalar_retains_order_and_scope_on_one_and_four_queues() {
 #[tokio::test]
 async fn bare_udp_direct_mmsg_uses_delivered_reply_deadlines() {
     use crate::control::netstack::capture_scope_with_output;
-    for (before, after, bare) in [(10, 30, true), (40, 3, true), (120, 120, false)] {
+    for (before, after, bare, pressure) in [
+        (10, 30, true, true),
+        (10, 30, true, false),
+        (40, 3, true, false),
+        (120, 120, false, false),
+    ] {
         let root = MemoryBudget::new(24 << 20);
-        let (scope, owner) =
-            capture_scope_with_output(1500, 1, 64, 1500, TxCaps::NONE, &root).unwrap();
+        let (scope, owner) = capture_scope_with_output(
+            1500,
+            1,
+            if pressure { 1 } else { 64 },
+            1500,
+            TxCaps::NONE,
+            &root,
+        )
+        .unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let dst = peer.local_addr().unwrap();
         let idle = bare.then_some(ReplyIdle {
@@ -1175,11 +1187,34 @@ async fn bare_udp_direct_mmsg_uses_delivered_reply_deadlines() {
             foreign.send_to(b"filtered", aa).await.unwrap();
         }
         peer.send_to(b"reply", ab).await.unwrap();
+        if pressure {
+            peer.send_to(b"blocked suffix", ab).await.unwrap();
+        }
         let reply_at = now + Duration::from_secs(2);
         for _ in 0..8 {
             device.tick_at(reply_at);
         }
         assert!(!a.has_reply() && b.has_reply());
+        if pressure {
+            // The first datagram is committed. Neither the rest of its batch
+            // nor the other flow's first reply has an output frame.
+            peer.send_to(b"blocked first", aa).await.unwrap();
+            // Supply the new epoll edge without relying on a runtime turn.
+            sa.watch.signal.interest.fetch_or(READ, Ordering::Relaxed);
+            sa.wake();
+            for _ in 0..8 {
+                device.tick_at(reply_at);
+            }
+            assert!(
+                *a.send_gate.lock() == DeliveryState::Delivering,
+                "missing blocked first reply"
+            );
+            assert!(
+                *b.send_gate.lock() == DeliveryState::Delivering,
+                "missing partial batch"
+            );
+            assert_eq!(b.byte_counters().1.load(Ordering::Relaxed), 5);
+        }
         let mut expiry = [
             (now + Duration::from_secs(before), &a),
             (reply_at + Duration::from_secs(after), &b),
@@ -1193,6 +1228,20 @@ async fn bare_udp_direct_mmsg_uses_delivered_reply_deadlines() {
                 endpoint.retired(),
                 "Direct reply-idle window missed: {before}/{after}"
             );
+        }
+        if pressure {
+            let mut cx = Context::from_waker(Waker::noop());
+            let std::task::Poll::Ready(Some(out)) = scope.poll_output(&mut cx) else {
+                panic!("lost committed prefix")
+            };
+            assert!(out.packet().ends_with(b"reply"));
+            out.release();
+            device.tick_at(reply_at + Duration::from_secs(after + 1));
+            assert!(
+                scope.poll_output(&mut cx).is_pending(),
+                "replayed expired output"
+            );
+            assert!(!a.has_reply() && b.has_reply());
         }
         drop((sa, a, sb, b, scope));
         assert!(pool.shutdown().await.joined);

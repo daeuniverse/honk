@@ -5,6 +5,7 @@ use honk_outbound::alive::{
 use honk_outbound::fault::is_local_refusal;
 use honk_outbound::group::ScoreTarget;
 use honk_outbound::proxy::PacketOutbound as _;
+use honk_outbound::util::{NetworkEpoch, current_network_epoch};
 
 pub(super) mod http;
 
@@ -28,7 +29,7 @@ async fn close_ephemeral(
 }
 
 /// Default DNS target for UDP health checks when `udp_check_dns` is unset
-/// or unresolvable (dae semantics: plain `8.8.8.8:53`).
+/// or unresolvable without host authority (dae semantics: plain `8.8.8.8:53`).
 pub(super) const DEFAULT_UDP_CHECK_DNS: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
     std::net::Ipv4Addr::new(8, 8, 8, 8),
     53,
@@ -42,12 +43,63 @@ pub(super) struct QuicScoreTarget {
     config: Arc<honk_outbound::quic::QuicClientConfig>,
 }
 
+/// Single-flight within a network. Swapping the cell lets a new network
+/// proceed without waiting for an old host lookup, even if it is blocked.
+struct ProbeTargetCache<T> {
+    cell: parking_lot::Mutex<(Option<NetworkEpoch>, Arc<tokio::sync::OnceCell<T>>)>,
+}
+
+impl<T: Clone> ProbeTargetCache<T> {
+    fn new(domain: bool, value: Option<T>) -> Self {
+        Self {
+            cell: parking_lot::Mutex::new((
+                domain.then(current_network_epoch),
+                Arc::new(tokio::sync::OnceCell::new_with(value)),
+            )),
+        }
+    }
+
+    fn cached(&self) -> Option<T> {
+        let (epoch, cell) = &*self.cell.lock();
+        if epoch.is_some_and(|e| !e.is_current()) {
+            return None;
+        }
+        cell.get().cloned()
+    }
+
+    async fn resolve<F: Future<Output = anyhow::Result<T>>>(
+        &self,
+        init: impl FnOnce() -> F,
+    ) -> anyhow::Result<T> {
+        let (epoch, cell) = {
+            let mut slot = self.cell.lock();
+            if slot.0.is_some_and(|e| !e.is_current()) {
+                *slot = (Some(current_network_epoch()), Arc::default());
+            }
+            slot.clone()
+        };
+        let result = cell
+            .get_or_try_init(|| async {
+                let value = init().await?;
+                if let Some(epoch) = epoch {
+                    epoch.check()?;
+                }
+                Ok::<_, anyhow::Error>(value)
+            })
+            .await?;
+        if let Some(epoch) = epoch {
+            epoch.check()?;
+        }
+        Ok(result.clone())
+    }
+}
+
 pub(super) struct QuicScoreProbeTarget {
     url: String,
     port: Option<u16>,
     resolver: Option<crate::outbound::ResolveHook>,
     /// `Err` holds the reason QUIC probes are disabled.
-    resolved: tokio::sync::OnceCell<Result<QuicScoreTarget, &'static str>>,
+    resolved: ProbeTargetCache<Result<Arc<QuicScoreTarget>, &'static str>>,
     /// Whether the applied configuration has a Score group; the target is
     /// built at startup, so a reload only changes this. Held while
     /// publishing, so a probe cannot republish what a reload just cleared.
@@ -62,15 +114,17 @@ impl QuicScoreProbeTarget {
         degradations: Arc<crate::degradations::Degradations>,
         needed: bool,
     ) -> Self {
-        let port = honk_config::check::decode_health_http_target(&url)
+        let parsed = honk_config::check::decode_health_http_target(&url)
             .ok()
-            .filter(|_| url.trim().starts_with("https://"))
-            .map(|target| target.port());
+            .filter(|_| url.trim().starts_with("https://"));
+        let port = parsed.as_ref().map(|target| target.port());
+        let domain =
+            parsed.is_some_and(|target| target.host().parse::<std::net::IpAddr>().is_err());
         let target = Self {
             url,
             port,
             resolver,
-            resolved: tokio::sync::OnceCell::new(),
+            resolved: ProbeTargetCache::new(domain, None),
             needed: parking_lot::Mutex::new(needed),
             degradations,
         };
@@ -82,15 +136,18 @@ impl QuicScoreProbeTarget {
         *self.needed.lock()
     }
 
-    pub(super) async fn resolve(&self) -> anyhow::Result<Option<&QuicScoreTarget>> {
+    pub(super) async fn resolve(&self) -> anyhow::Result<Option<Arc<QuicScoreTarget>>> {
         let target = self
             .resolved
-            .get_or_try_init(|| resolve_quic_score_target(&self.url, self.resolver.clone()))
+            .resolve(|| async {
+                resolve_quic_score_target(&self.url, self.resolver.clone())
+                    .await
+                    .map(|result| result.map(Arc::new))
+            })
             .await?;
-        if target.is_err() {
-            self.report();
-        }
-        Ok(target.as_ref().ok())
+        // Recovery on a new network must clear the preceding degradation.
+        self.report();
+        Ok(target.ok())
     }
 
     pub(super) fn set_needed(&self, needed: bool) {
@@ -111,9 +168,7 @@ impl QuicScoreProbeTarget {
         let disabled = if self.port.is_none() {
             Some("unsupported_url")
         } else {
-            self.resolved
-                .get()
-                .and_then(|target| target.as_ref().err().copied())
+            self.resolved.cached().and_then(Result::err)
         };
         match disabled.filter(|_| needed) {
             Some(reason) => self
@@ -154,7 +209,7 @@ fn quic_probe_disabled(reason: &'static str) -> crate::degradations::Issue {
 pub(super) struct UdpDnsProbeTarget {
     raws: Vec<String>,
     resolver: Option<crate::outbound::ResolveHook>,
-    resolved: tokio::sync::OnceCell<(SocketAddr, ScoreTarget)>,
+    resolved: ProbeTargetCache<(SocketAddr, ScoreTarget)>,
 }
 
 impl UdpDnsProbeTarget {
@@ -169,12 +224,12 @@ impl UdpDnsProbeTarget {
         Self {
             raws,
             resolver,
-            resolved: tokio::sync::OnceCell::new_with(resolved),
+            resolved: ProbeTargetCache::new(resolved.is_none(), resolved),
         }
     }
 
     fn port(&self) -> u16 {
-        if let Some((target, _)) = self.resolved.get() {
+        if let Some((target, _)) = self.resolved.cached() {
             return target.port();
         }
         match honk_config::check::select_dns_check_target(&self.raws) {
@@ -183,11 +238,11 @@ impl UdpDnsProbeTarget {
         }
     }
 
-    pub(super) async fn resolve(&self) -> anyhow::Result<&(SocketAddr, ScoreTarget)> {
+    pub(super) async fn resolve(&self) -> anyhow::Result<(SocketAddr, ScoreTarget)> {
         // Only successful initialization is pinned; refusal or cancellation permits
         // a later health cycle to retry the same configured target.
         self.resolved
-            .get_or_try_init(|| async {
+            .resolve(|| async {
                 let target = resolve_udp_check_target(&self.raws, self.resolver.clone()).await?;
                 Ok((target, udp_probe_identity(&self.raws, target)))
             })
@@ -295,7 +350,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                 if !dns_allowed {
                     return None;
                 }
-                let (dns_target, dns_identity) = cancel
+                let (dns_target, dns_identity) = &cancel
                     .run(tokio::time::timeout_at(
                         deadline,
                         cancel.scope_resolution(dns_probe.resolve()),
@@ -371,14 +426,20 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                     .await
                 {
                     Some(Ok(Ok(Some(target)))) if allows_port(target.addr.port()) => target,
-                    Some(Ok(Err(error))) => return Some(Err(error)),
+                    // An epoch change during resolution cancels the measurement;
+                    // it is not a failed QUIC handshake. Keep packet refusals typed.
+                    Some(Ok(Err(error)))
+                        if !honk_outbound::util::has_socket_protection_error(&error) =>
+                    {
+                        return Some(Err(error));
+                    }
                     _ => return None,
                 };
                 let result = quic_data_probe(
                     packet,
                     generation,
                     runtime.clone(),
-                    target,
+                    &target,
                     connect_timeout,
                     deadline.saturating_duration_since(tokio::time::Instant::now()),
                     &mut data_observation,
@@ -497,7 +558,8 @@ async fn quic_data_probe(
 /// resolver can return DNS-poisoned answers for popular check domains
 /// (e.g. dns.google), which would send every probe to a black hole.
 /// Falls back to [`DEFAULT_UDP_CHECK_DNS`] when the list is empty, no entry
-/// resolves, or ordinary resolution fails. Typed local refusal is returned.
+/// resolves, or ordinary resolution fails. Typed local refusals and host
+/// network failures are final; neither authorizes a substitute target.
 pub(super) async fn resolve_udp_check_target(
     raws: &[String],
     resolver: Option<crate::outbound::ResolveHook>,
@@ -507,14 +569,10 @@ pub(super) async fn resolve_udp_check_target(
             honk_config::check::DnsCheckTarget::Literal(address) => return Ok(address),
             honk_config::check::DnsCheckTarget::Domain { host, port } => (host, port),
         };
-        let addrs = match resolver {
-            Some(resolve) => match resolve(host.to_string(), port).await {
-                Ok(addrs) => addrs,
-                Err(error) if is_local_refusal(error.as_ref()) => {
-                    return Err(error);
-                }
-                Err(_) => Vec::new(),
-            },
+        let epoch = current_network_epoch();
+        let authoritative = honk_outbound::bootstrap::has_network_resolver();
+        let result = match resolver {
+            Some(resolve) => resolve(host.to_string(), port).await,
             None => honk_outbound::bootstrap::resolve(host)
                 .await
                 .map(|ips| {
@@ -522,10 +580,20 @@ pub(super) async fn resolve_udp_check_target(
                         .map(|ip| SocketAddr::new(ip, port))
                         .collect()
                 })
-                .unwrap_or_default(),
+                .map_err(anyhow::Error::from),
         };
-        if let Some(addr) = addrs.into_iter().next() {
-            return Ok(addr);
+        epoch.check()?;
+        match result {
+            Ok(addrs) if !addrs.is_empty() => return Ok(addrs[0]),
+            Ok(_) if authoritative => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "host returned no UDP probe target",
+                )
+                .into());
+            }
+            Err(error) if authoritative || is_local_refusal(error.as_ref()) => return Err(error),
+            _ => {}
         }
         warn!("Failed to resolve UDP DNS check target; using the default");
     }
@@ -672,3 +740,239 @@ pub(super) fn is_broadcast_or_multicast(ip: &std::net::IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "socket-protect"))]
+mod network_tests {
+    use super::*;
+    use honk_outbound::util::ProtectPolicy;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn host_udp_failure_is_not_default_dns_evidence() {
+        use crate::control::tests::support::{
+            UdpTestHandler, UdpTestMode, control_plane, udp_test_node,
+        };
+        if crate::test_support::run_exact_in_child(
+            "HONK_SOCKET_PROTECT_TEST_CHILD",
+            "control::probers::network_tests::host_udp_failure_is_not_default_dns_evidence",
+        ) {
+            return;
+        }
+        let node = udp_test_node();
+        let mut config = Config::default();
+        config.global.nfqueue_enable = false;
+        config.nodes.push(node.clone());
+        let cp = control_plane(config);
+        let raw = vec!["dns.example:5301".into()];
+        let empty: crate::outbound::ResolveHook =
+            Arc::new(|_, _| Box::pin(async { Ok(Vec::new()) }));
+        assert_eq!(
+            resolve_udp_check_target(&raw, Some(empty.clone()))
+                .await
+                .unwrap(),
+            DEFAULT_UDP_CHECK_DNS
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        ProtectPolicy::set_engine_resolver(Some(Arc::new(move |_| {
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(std::io::ErrorKind::PermissionDenied.into()),
+                1 => Ok(Vec::new()),
+                _ => Ok(vec![[127, 0, 0, 7].into()]),
+            }
+        })));
+        assert!(resolve_udp_check_target(&raw, Some(empty)).await.is_err());
+        let resolver = {
+            let dns = cp.dns_service();
+            let hook: crate::outbound::ResolveHook = Arc::new(move |host, port| {
+                let dns = dns.clone();
+                Box::pin(async move {
+                    let ips = dns.resolve_name(&host).await?;
+                    Ok(ips
+                        .ipv4
+                        .into_iter()
+                        .chain(ips.ipv6)
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect())
+                })
+            });
+            hook
+        };
+        let dialed = Arc::new(parking_lot::Mutex::new(None));
+        let handler = Arc::new(UdpTestHandler {
+            mode: UdpTestMode::DnsResponseCaptureTarget(dialed.clone()),
+        });
+        let mut registry = ProxyRegistry::new();
+        registry.register(
+            honk_outbound::proxy::ProtocolEntry::new(node.protocol(), handler.clone())
+                .with_packet(handler),
+        );
+        let prober = Arc::new(ProxyUdpProber::new(
+            cp.published().downgrade(),
+            Arc::new(registry),
+            cp.stats_handle(),
+            UdpDnsProbeTarget::new(raw, Some(resolver)),
+            None,
+        ));
+        let alive = cp.alive_set();
+        alive.enable_health_history();
+        alive.register_node(node.id, node.name.clone(), Some("127.0.0.1:9".into()));
+        alive.set_udp_probe(prober.clone());
+        for _ in 0..2 {
+            assert!(!alive.probe_node_udp(node.id, Duration::from_secs(1)).await);
+            assert!(dialed.lock().is_none());
+            assert!(prober.dns_probe.resolved.cached().is_none());
+            assert!(!alive.store().has_udp_state(node.id));
+            assert!(alive.health_observations(node.id).is_empty());
+        }
+        for _ in 0..2 {
+            assert!(alive.probe_node_udp(node.id, Duration::from_secs(1)).await);
+            assert_eq!(*dialed.lock(), Some("127.0.0.7:5301".parse().unwrap()));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn automatic_targets_follow_network_changed_including_quic_recovery() {
+        use crate::degradations::{Component, Degradations};
+        use crate::embed::{EmbedOptions, EmbeddedEngine, TunnelConfig};
+        use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+        struct Protect;
+        impl honk_outbound::util::SocketProtector for Protect {
+            fn protect(&self, _: std::os::fd::RawFd) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        if crate::test_support::run_exact_in_child(
+            "HONK_SOCKET_PROTECT_TEST_CHILD",
+            "control::probers::network_tests::automatic_targets_follow_network_changed_including_quic_recovery",
+        ) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.dae");
+        std::fs::write(&path, format!("global {{\n nfqueue_enable: false\n data_dir: '{}'\n}}\nexperimental {{ native_api {{ enabled: true }} }}\nrouting {{ fallback: direct }}\n",dir.path().display())).unwrap();
+        let mut options = EmbedOptions::new(dir.path(), path);
+        options.max_udp_endpoints = 1;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        options.network_resolver = Some(Arc::new(move |host| {
+            if host != "probe.example" {
+                return Ok(Vec::new());
+            }
+            match count.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => Ok(Vec::new()),
+                _ => Ok(vec![[127, 0, 0, 4].into()]),
+            }
+        }));
+        let engine = EmbeddedEngine::open(options).await.unwrap();
+        let issues = Arc::new(Degradations::default());
+        let quic =
+            QuicScoreProbeTarget::new("https://probe.example/".into(), None, issues.clone(), true);
+        let dns = UdpDnsProbeTarget::new(vec!["probe.example:5301".into()], None);
+        let literal =
+            QuicScoreProbeTarget::new("https://127.0.0.1/".into(), None, Arc::default(), true);
+        let fixed = literal.resolve().await.unwrap().unwrap();
+        assert!(dns.resolve().await.is_err());
+        for _ in 0..2 {
+            assert!(quic.resolve().await.unwrap().is_none());
+        }
+        assert_eq!(
+            issues.get(Component::QuicProbe).unwrap().reason,
+            "resolution_failed"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let check = async |last| {
+            let before = calls.load(Ordering::SeqCst);
+            for _ in 0..2 {
+                assert_eq!(
+                    dns.resolve().await.unwrap().0,
+                    SocketAddr::from(([127, 0, 0, last], 5301))
+                );
+                assert_eq!(
+                    quic.resolve().await.unwrap().unwrap().addr,
+                    SocketAddr::from(([127, 0, 0, last], 443))
+                );
+                assert!(Arc::ptr_eq(
+                    &fixed,
+                    &literal.resolve().await.unwrap().unwrap()
+                ));
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), before + 2);
+            assert!(issues.get(Component::QuicProbe).is_none());
+        };
+        engine.network_changed(Vec::new()).await.unwrap();
+        check(4).await;
+        for last in [5, 6] {
+            let (tun_fd, _peer) = socketpair(
+                AddressFamily::Unix,
+                SockType::SeqPacket,
+                None,
+                SockFlag::SOCK_CLOEXEC,
+            )
+            .unwrap();
+            let count = calls.clone();
+            engine
+                .start_tunnel(TunnelConfig {
+                    tun_fd,
+                    mtu: 1500,
+                    protector: Arc::new(Protect),
+                    fallback_dns: vec![],
+                    disable_ipv6: last == 6,
+                    network_resolver: Some(Arc::new(move |host| {
+                        // Do not count the engine's own background target lookups.
+                        if host != "probe.example" {
+                            return Ok(Vec::new());
+                        }
+                        count.fetch_add(1, Ordering::SeqCst);
+                        Ok(vec![[127, 0, 0, last].into()])
+                    })),
+                })
+                .await
+                .unwrap();
+            check(last).await;
+            engine.stop_tunnel().await.unwrap();
+        }
+        check(4).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 10);
+        engine.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_lookup_cannot_block_or_refill_a_new_target() {
+        if crate::test_support::run_exact_in_child(
+            "HONK_SOCKET_PROTECT_TEST_CHILD",
+            "control::probers::network_tests::old_lookup_cannot_block_or_refill_a_new_target",
+        ) {
+            return;
+        }
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let before = current_network_epoch();
+        let wait = gate.clone();
+        let hook: crate::outbound::ResolveHook = Arc::new(move |_, port| {
+            let wait = wait.clone();
+            Box::pin(async move {
+                let last = if before.is_current() {
+                    wait.notified().await;
+                    1
+                } else {
+                    2
+                };
+                Ok(vec![SocketAddr::from(([127, 0, 0, last], port))])
+            })
+        });
+        let target = UdpDnsProbeTarget::new(vec!["probe.example".into()], Some(hook));
+        let mut old = std::pin::pin!(target.resolve());
+        assert!(futures::poll!(&mut old).is_pending());
+        honk_outbound::util::advance_network_epoch();
+        let fresh = tokio::time::timeout(Duration::from_secs(1), target.resolve())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.0, "127.0.0.2:53".parse().unwrap());
+        gate.notify_one();
+        assert!(old.await.is_err());
+        assert_eq!(target.resolve().await.unwrap(), fresh);
+    }
+}

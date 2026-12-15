@@ -94,9 +94,8 @@ pub(crate) struct ResponseBody {
 
 #[cfg(feature = "clash-api")]
 impl ResponseBody {
-    pub(crate) async fn chunk(&mut self) -> Result<Option<Bytes>, Error> {
-        // The archive writer enforces its own limit as it writes each chunk.
-        self.body.chunk(None, usize::MAX).await
+    pub(crate) async fn chunk(&mut self, wire_limit: usize) -> Result<Option<Bytes>, Error> {
+        self.body.chunk(None, wire_limit).await
     }
 }
 

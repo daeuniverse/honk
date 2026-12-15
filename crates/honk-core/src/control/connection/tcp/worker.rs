@@ -322,13 +322,14 @@ impl WorkerDirect {
                 None => {}
             }
         };
-        // The reactor aborts only attached flows. A withdrawn attach and a
-        // cancelled copy still own a live TCP endpoint, even without a peer FIN.
-        let abort = matches!(completion, RelayCompletion::LocalError(_));
+        // Finished may have won the race with the reactor's cancellation,
+        // even on an attached socket. The endpoint still belongs to us.
         #[cfg(feature = "embedded")]
-        let abort =
-            abort || (!observed.attached && policy.as_ref().is_some_and(|p| p.is_closing()));
-        if abort {
+        let policy_closed = policy.as_ref().is_some_and(|p| p.is_closing());
+        #[cfg(not(feature = "embedded"))]
+        let policy_closed = false;
+        closing |= policy_closed;
+        if policy_closed || matches!(completion, RelayCompletion::LocalError(_)) {
             retirement.abort();
         }
         let terminal = completion.terminal();
@@ -375,16 +376,28 @@ impl WorkerDirect {
                 outcome
             });
         }
-        let retired = self
-            .flow
-            .retire(
-                RetireAck::default(),
-                None,
-                relay_succeeded,
-                self.refill.filter(|_| relay_succeeded),
-            )
-            .await
-            .is_ok();
+        let retire = self.flow.retire(
+            RetireAck::default(),
+            None,
+            relay_succeeded,
+            self.refill.filter(|_| relay_succeeded),
+        );
+        // A committed application returns immediately. Otherwise keep the
+        // exact retirement waiter (and its output receipts) through an abort.
+        let retired = if policy.is_some() && !policy_closed {
+            tokio::pin!(retire);
+            tokio::select! {
+                biased;
+                () = wait_for_close(policy.as_ref()) => {
+                    retirement.abort();
+                    retire.await
+                }
+                result = &mut retire => result,
+            }
+        } else {
+            retire.await
+        }
+        .is_ok();
         {
             let (state, reason) = if retired {
                 terminal

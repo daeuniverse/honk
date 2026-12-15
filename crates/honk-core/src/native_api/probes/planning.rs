@@ -27,6 +27,7 @@ pub(super) struct AddressUnavailable {
     pub(super) observed_at: SystemTime,
 }
 pub(super) struct Context {
+    pub(super) network: honk_outbound::util::NetworkEpoch,
     pub(super) spec: Specification,
     pub(super) config: Arc<Config>,
     pub(super) manager: Arc<GroupManager>,
@@ -133,6 +134,8 @@ fn plan(
     identity: Arc<CatalogIdentity>,
     dns: PinnedNameResolver,
 ) -> Result<Plan, ApiError> {
+    // Pin raw TCP tickets and the entire batch of addresses to one network.
+    let network = honk_outbound::util::current_network_epoch();
     let group = request
         .target
         .group_id()
@@ -404,6 +407,7 @@ fn plan(
     };
     Ok(Plan {
         context: Context {
+            network,
             spec: Specification {
                 attempt_timeout: Duration::from_millis(
                     request.attempt_timeout_ms.unwrap_or(DEFAULT_ATTEMPT_MS) as u64,

@@ -111,7 +111,7 @@ impl DirectUdpFlow {
 
     pub(in crate::control::udp_endpoint) fn deadline(&self) -> Option<Instant> {
         [
-            self.idle.filter(|_| self.delivery.is_none()),
+            self.idle,
             self.send_started.map(|at| at + TRANSPORT_SEND_TIMEOUT),
             self.write_retry,
             self.read_retry,
@@ -237,6 +237,11 @@ impl DirectUdpFlow {
             self.tx.push_back(initial.first);
             self.followers = initial.followers.into_iter();
             self.start = None;
+        }
+        // A partial TUN submission retains only the uncommitted suffix. Do
+        // not offer it again if credit and the bare deadline wake together.
+        if self.context.bare_idle.is_some() && self.idle.is_some_and(|at| turn.now >= at) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
         }
         if self.ack.is_none() {
             let has_tx = !self.tx.is_empty()

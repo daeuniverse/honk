@@ -1,5 +1,50 @@
 use super::*;
 
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn raw_ipv6_disabled_is_a_local_refusal_not_node_evidence() {
+    if crate::test_support::run_exact_in_child(
+        "HONK_SOCKET_PROTECT_TEST_CHILD",
+        "native_api::probes::tests::refusals::raw_ipv6_disabled_is_a_local_refusal_not_node_evidence",
+    ) {
+        return;
+    }
+    use honk_outbound::util::{ProtectPolicy, SocketProtector};
+    struct Unexpected;
+    impl SocketProtector for Unexpected {
+        fn protect(&self, _: std::os::fd::RawFd) -> std::io::Result<()> {
+            panic!("IPv6 must be refused before creating a socket")
+        }
+    }
+    let leaf = node("[2001:db8::7]:443".parse().unwrap());
+    let mut config = Config::default();
+    config.nodes.push(leaf.clone());
+    let state = state(config).await;
+    ProtectPolicy::Active(Arc::new(Unexpected)).install(None, true);
+    let input = request(
+        json!({"type":"node", "node_id":leaf.id}),
+        "tcp_connect",
+        json!(["tcp"]),
+        "ipv6",
+    );
+    let mut plan = prepare(
+        capture(&state, serde_json::from_value(input).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let (_stop, cancel) = watch::channel(false);
+    execute(&state, &mut plan, Instant::now() + DEADLINE, cancel)
+        .await
+        .unwrap();
+    let row = &plan.result.results[0];
+    assert_eq!(row.error, Some("local_refusal"));
+    assert_eq!(row.state, "unknown");
+    assert!(!row.health_updated && row.socket_error.is_none());
+    assert!(state.alive_set.health_observations(leaf.id).is_empty());
+}
+
 #[tokio::test]
 async fn refusals_name_the_request_field_or_setting_but_not_the_target() {
     let mut proxy = Node::from_share_link("socks5://127.0.0.1:1080").unwrap();

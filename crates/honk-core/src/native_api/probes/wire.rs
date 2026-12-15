@@ -12,7 +12,14 @@ pub(super) async fn execute(
     let mut cleanup = Ok(());
     for skipped in &plan.skipped {
         for &row in &skipped.rows {
-            plan.result.results[row].error = Some("address_unavailable");
+            plan.result.results[row].error = Some(
+                if plan.context.spec.kind == Kind::TcpConnect && !plan.context.network.is_current()
+                {
+                    "local_refusal"
+                } else {
+                    "address_unavailable"
+                },
+            );
             plan.result.results[row].observed_at = timestamp(skipped.observed_at);
         }
     }
@@ -109,37 +116,52 @@ pub(super) async fn execute(
             error,
         };
         // One node sample per physical measurement, independent of member aliases.
-        let node_updated = completed
-            && global
-            && state
-                .alive_set
-                .complete_probe(&candidate.ticket, None, observation);
-        for &index in &candidate.rows {
-            let row = &mut plan.result.results[index];
-            row.health_updated = if let Some(group_id) = group_id {
-                let context = GroupProbeContext {
-                    group_id,
-                    member_id: Uuid::parse_str(&row.member_id).expect("catalog member UUID"),
+        let mut publish = || {
+            let node_updated = completed
+                && global
+                && state
+                    .alive_set
+                    .complete_probe(&candidate.ticket, None, observation);
+            for &index in &candidate.rows {
+                let row = &mut plan.result.results[index];
+                row.health_updated = if let Some(group_id) = group_id {
+                    let context = GroupProbeContext {
+                        group_id,
+                        member_id: Uuid::parse_str(&row.member_id).expect("catalog member UUID"),
+                    };
+                    completed
+                        && state.alive_set.complete_probe(
+                            &candidate.ticket,
+                            Some(context),
+                            observation,
+                        )
+                } else {
+                    node_updated
                 };
-                completed
-                    && state
-                        .alive_set
-                        .complete_probe(&candidate.ticket, Some(context), observation)
-            } else {
-                node_updated
-            };
-            row.state = if sample.is_some() {
-                "healthy"
-            } else if completed {
-                "unavailable"
-            } else {
-                "unknown"
-            };
-            row.latency_ms = sample.map(|sample| sample.latency.as_secs_f64() * 1000.0);
-            row.warmth = warmth;
-            row.error = error;
-            row.socket_error = outcome.socket_error;
-            row.observed_at = timestamp(observed_at);
+                row.state = if sample.is_some() {
+                    "healthy"
+                } else if completed {
+                    "unavailable"
+                } else {
+                    "unknown"
+                };
+                row.latency_ms = sample.map(|sample| sample.latency.as_secs_f64() * 1000.0);
+                row.warmth = warmth;
+                row.error = error;
+                row.socket_error = outcome.socket_error;
+                row.observed_at = timestamp(observed_at);
+            }
+        };
+        if context.spec.kind != Kind::TcpConnect || !completed {
+            publish();
+        } else if context.network.with_current(publish).is_err() {
+            // No part of an old attempt (including member aliases) can
+            // publish into the new network, even after a successful connect.
+            for &index in &candidate.rows {
+                let row = &mut plan.result.results[index];
+                row.error = Some("local_refusal");
+                row.observed_at = timestamp(SystemTime::now());
+            }
         }
     }
     plan.result.selection_after = planning::selections(
@@ -197,7 +219,9 @@ impl AttemptOutcome {
                     .chain()
                     .find_map(|cause| cause.downcast_ref::<std::io::Error>())
                     .map(std::io::Error::kind);
-                let reason = if io == Some(std::io::ErrorKind::Interrupted) && *cancel.borrow() {
+                let reason = if honk_outbound::util::has_socket_protection_error(&error) {
+                    "local_refusal"
+                } else if io == Some(std::io::ErrorKind::Interrupted) && *cancel.borrow() {
                     "cancelled"
                 } else if io == Some(std::io::ErrorKind::TimedOut) && Instant::now() >= deadline {
                     "deadline"
@@ -254,14 +278,22 @@ async fn attempt_wire(
     let addr = attempt.addr;
     let candidate = &attempt.candidate;
     if plan.spec.kind == Kind::TcpConnect {
+        if !plan.network.is_current() {
+            return AttemptOutcome::refused();
+        }
         let result = bounded(deadline, cancel.clone(), async {
             let _permit = plan.registry.acquire_dial_permit().await;
             let start = std::time::Instant::now();
-            let socket = honk_outbound::util::connect_marked_addr(
+            let mut connect = std::pin::pin!(honk_outbound::util::connect_marked_addr(
                 addr,
                 Some(honk_outbound::util::bypass_mark()),
                 deadline.saturating_duration_since(Instant::now()),
-            )
+            ));
+            // A permit may have waited across a network change. Fence each
+            // poll through socket admission/connect, never the async wait.
+            let socket = std::future::poll_fn(|cx| {
+                plan.network.with_current(|| connect.as_mut().poll(cx))?
+            })
             .await?;
             let sample = ProbeMeasurement {
                 latency: start.elapsed(),
@@ -365,6 +397,18 @@ mod tests {
         let error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
         cancel.send_replace(true);
         let outcome = AttemptOutcome::completed(Err(error), Instant::now(), &receiver);
+        assert!(outcome.completed);
+        assert_eq!(outcome.error, Some("probe_failed"));
+    }
+
+    #[test]
+    fn ordinary_address_not_available_is_still_a_completed_failure() {
+        let (_stop, cancel) = watch::channel(false);
+        let outcome = AttemptOutcome::completed(
+            Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable).into()),
+            Instant::now() + DEADLINE,
+            &cancel,
+        );
         assert!(outcome.completed);
         assert_eq!(outcome.error, Some("probe_failed"));
     }

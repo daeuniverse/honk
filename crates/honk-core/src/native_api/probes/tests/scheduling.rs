@@ -388,6 +388,99 @@ async fn members_beyond_the_concurrency_bound_still_report_deadline_or_cancelled
     canceller.await.unwrap();
 }
 
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn raw_batch_crossing_network_at_dial_gate_is_neutral_and_releases_targets() {
+    use honk_outbound::util::ProtectPolicy;
+    if crate::test_support::run_exact_in_child(
+        "HONK_SOCKET_PROTECT_TEST_CHILD",
+        "native_api::probes::tests::scheduling::raw_batch_crossing_network_at_dial_gate_is_neutral_and_releases_targets",
+    ) {
+        return;
+    }
+    let hosts = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(hosts.path(), "batch.example 127.0.0.1\n").unwrap();
+    let mut config = Config::default();
+    config.dns.hosts = vec![hosts.path().to_string_lossy().into_owned()];
+    config.global.max_concurrent_dials = 1;
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let old = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        old.set_nonblocking(true).unwrap();
+        let port = old.local_addr().unwrap().port();
+        let new = tokio::net::TcpListener::bind(("127.0.0.2", port))
+            .await
+            .unwrap();
+        config
+            .nodes
+            .push(Node::from_share_link(&format!("socks5://batch.example:{port}")).unwrap());
+        peers.push((old, new));
+    }
+    let ids: Vec<_> = config.nodes.iter().map(|n| n.id).collect();
+    let input = request(
+        json!({"type":"nodes", "node_ids":ids}),
+        "tcp_connect",
+        json!(["tcp"]),
+        "ipv4",
+    );
+    let state = state(config).await;
+    let service = &state.observation.probes;
+    service.gate.lock().state = WorkerState::Running;
+    let (mut jobs, _commands) = service.receiver.lock().take().unwrap();
+    let (_stop, cancel) = watch::channel(false);
+    let registry = state.published.load().runtime_registry.clone();
+    for key in ["before", "after"] {
+        let accepted = body(
+            create(&state, http_request(&input, key), &RequestId(key.into()))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let job = jobs.try_recv().unwrap();
+        let mut run = std::pin::pin!(service.run_job(&state, job, cancel.clone()));
+        if key == "before" {
+            // The in-memory hosts alias resolves synchronously. The first
+            // suspension is the sole dial permit, after batch preparation.
+            let permit = registry.acquire_dial_permit().await;
+            assert!(futures::poll!(&mut run).is_pending());
+            assert_eq!(service.targets.lock().len(), ids.len());
+            ProtectPolicy::set_engine_resolver(Some(Arc::new(|host| {
+                assert_eq!(host, "batch.example");
+                Ok(vec![[127, 0, 0, 2].into()])
+            })));
+            drop(permit);
+        }
+        run.await.unwrap();
+        let result = terminal(&state, accepted["operation_id"].as_str().unwrap()).await;
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert!(service.targets.lock().is_empty());
+        for (i, (old, new)) in peers.iter().enumerate() {
+            let row = &result["result"]["results"][i];
+            assert_eq!(
+                old.accept().expect_err("stale address dialed").kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            let fresh = key == "after";
+            assert_eq!(row["health_updated"], fresh);
+            assert_eq!(
+                state.alive_set.health_observations(ids[i]).len(),
+                usize::from(fresh)
+            );
+            if fresh {
+                assert_eq!(row["state"], "healthy", "{row}");
+                tokio::time::timeout(Duration::from_secs(1), new.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            } else {
+                assert_eq!(row["error"], "local_refusal", "{row}");
+                assert_eq!(row["state"], "unknown");
+            }
+        }
+    }
+    service.gate.lock().state = WorkerState::Stopped;
+}
+
 #[tokio::test]
 async fn batch_claims_each_node_replays_and_releases_after_completion() {
     let mut listeners = Vec::new();

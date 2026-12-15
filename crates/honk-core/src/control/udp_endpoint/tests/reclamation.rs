@@ -161,6 +161,90 @@ async fn bare_udp_private_reply_windows_and_one_way_uploads() {
     }
 }
 
+#[cfg(packet_datapath)]
+#[tokio::test(start_paused = true)]
+async fn bare_udp_private_tun_credit_wait_expires_without_replay() {
+    use crate::control::netstack::capture_scope_with_output;
+    use std::task::{Context, Poll, Waker};
+    for replied in [false, true] {
+        let pool = accounted_pool(1, Some(windows(10, 30)));
+        let budget = pool.memory_budget.clone().unwrap();
+        let (scope, owner) =
+            capture_scope_with_output(1500, 1, 1, 1500, honk_netstack::TxCaps::NONE, &budget)
+                .unwrap();
+        let client = make_addr("192.0.2.7", 41111);
+        let dst = make_addr("198.51.100.1", 123);
+        let sender = scope.datagram_sender(dst);
+        let reply = Arc::new(ReplySocket {
+            scope: scope.scope(),
+            packet_source: None,
+            socket: ReplySocketFd::Packet(sender.clone()),
+            _permit: None,
+        });
+        let stats = Arc::new(StatsManager::new());
+        let mut lease = reserve_lease(&pool, &stats, scope.scope(), client, dst, b"hello");
+        let packet = |data: &[u8]| DriverReceiveAction::Packet {
+            data: data.to_vec(),
+            source: dst,
+        };
+        let mut packets = Vec::new();
+        if replied {
+            packets.push(packet(b"committed"));
+        } else {
+            sender.send_to(b"committed", client).await.unwrap();
+        }
+        packets.push(packet(b"blocked"));
+        let endpoint = driver_test_endpoint(
+            Arc::new(ScriptedPacketTransport::with_receive_actions(
+                dst,
+                [],
+                packets,
+            )),
+            dst,
+        );
+        let mut driver = start_driver(
+            &pool,
+            &mut lease,
+            endpoint.clone(),
+            reply,
+            Arc::new(honk_outbound::alive::AliveDialerSet::new()),
+            &stats,
+            "bare",
+        )
+        .await;
+        driver.wait_first_ack().await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(*endpoint.send_gate.lock() == DeliveryState::Delivering);
+        assert_eq!(endpoint.has_reply(), replied);
+        let window = Duration::from_secs(if replied { 30 } else { 10 });
+        tokio::time::advance(window - Duration::from_millis(5)).await;
+        tokio::task::yield_now().await;
+        assert!(!endpoint.retired());
+        tokio::time::advance(Duration::from_millis(10)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            pool.is_empty() && endpoint.retired(),
+            "private reply retained across {window:?}"
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Some(out)) = scope.poll_output(&mut cx) else {
+            panic!("lost committed reply")
+        };
+        assert!(out.packet().ends_with(b"committed"));
+        out.release();
+        tokio::task::yield_now().await;
+        assert!(scope.poll_output(&mut cx).is_pending());
+        assert_eq!(endpoint.has_reply(), replied);
+        drop((driver, lease, endpoint, sender, scope));
+        assert!(pool.shutdown().await.joined);
+        drop(pool);
+        owner.shutdown().await;
+        assert_eq!(budget.used(), 0);
+    }
+}
+
 #[tokio::test]
 async fn bare_udp_lru_fences_io_and_waits_for_real_removal_credit() {
     let pool = accounted_pool(3, Some(windows(10, 30)));

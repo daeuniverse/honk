@@ -56,6 +56,10 @@ static POLICY: parking_lot::RwLock<Policy> = parking_lot::RwLock::new(Policy {
 });
 #[cfg(feature = "socket-protect")]
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+// Always outside POLICY: a pinned connect poll takes the ordinary policy
+// snapshot too. No guard is held while a host callback is awaited.
+#[cfg(feature = "socket-protect")]
+static TRANSITION: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NetworkEpoch(#[cfg(feature = "socket-protect")] u64);
@@ -73,6 +77,17 @@ impl NetworkEpoch {
     pub fn is_current(self) -> bool {
         self == current_network_epoch()
     }
+    /// Serialize a short, synchronous action (a connect poll or a sample
+    /// publication) with changes of the network that selected its address.
+    /// Never wait for I/O or change the policy inside `action`.
+    #[inline]
+    pub fn with_current<T>(self, action: impl FnOnce() -> T) -> io::Result<T> {
+        #[cfg(feature = "socket-protect")]
+        let _transition = TRANSITION.read();
+        self.check()?;
+        Ok(action())
+    }
+
     #[inline]
     pub fn check(self) -> io::Result<()> {
         if self.is_current() {
@@ -88,6 +103,11 @@ impl NetworkEpoch {
 
 #[cfg(feature = "socket-protect")]
 pub fn advance_network_epoch() -> NetworkEpoch {
+    advance_locked(TRANSITION.write())
+}
+
+#[cfg(feature = "socket-protect")]
+fn advance_locked(_transition: parking_lot::RwLockWriteGuard<'_, ()>) -> NetworkEpoch {
     let previous = EPOCH
         .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
         .expect("network epoch exhausted");
@@ -103,9 +123,10 @@ pub fn set_protect_policy(policy: ProtectPolicy) -> NetworkEpoch {
 impl ProtectPolicy {
     /// Install the engine default, inherited unless a tunnel overrides it.
     pub fn set_engine_resolver(resolver: Option<NetworkResolver>) {
+        let transition = TRANSITION.write();
         let mut state = POLICY.write();
         let old = std::mem::replace(&mut state.engine, resolver);
-        advance_network_epoch();
+        advance_locked(transition);
         drop(state);
         drop(old);
     }
@@ -113,12 +134,13 @@ impl ProtectPolicy {
     /// Switch socket and resolver authority together. Inactive restores the
     /// engine default even when a packet worker exits without an explicit stop.
     pub fn install(self, resolver: Option<NetworkResolver>, disable_ipv6: bool) -> NetworkEpoch {
+        let transition = TRANSITION.write();
         let mut state = POLICY.write();
         let active = matches!(self, Self::Active(_));
         state.disable_ipv6 = active && disable_ipv6;
         let old = std::mem::replace(&mut state.sockets, self);
         let previous = std::mem::replace(&mut state.tunnel, if active { resolver } else { None });
-        let epoch = advance_network_epoch();
+        let epoch = advance_locked(transition);
         drop(state);
         drop((old, previous));
         epoch
