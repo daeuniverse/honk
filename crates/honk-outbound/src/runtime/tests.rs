@@ -873,7 +873,7 @@ fn implicit_tls_preflight_precedes_runtime_reuse() {
         let build = |n: &Node| {
             OutboundRuntimeRegistry::build_reusing(std::slice::from_ref(n), 64, Some(&first))
         };
-        assert!(matches!(build(&n), Err(RuntimeRegistryError::Tls(None))));
+        assert!(matches!(build(&n), Err(RuntimeRegistryError::Admission(_))));
         let tls = n.tls_mut().unwrap();
         tls.pin_sha256 = None;
         tls.ech_config_path = Some(format!("/missing-{}", uuid::Uuid::new_v4()));

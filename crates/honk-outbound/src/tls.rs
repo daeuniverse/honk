@@ -24,6 +24,7 @@ use boring::ssl::{
 use boring::x509::X509;
 use boring::x509::store::X509StoreBuilder;
 use foreign_types::ForeignTypeRef;
+pub use honk_config::node::parse_pin_sha256;
 use honk_config::node::{
     Node, decode_and_validate_ech_config_list, ech_discovery_name, validate_ech_config_list,
 };
@@ -572,22 +573,6 @@ fn shared_connector(
     }
     cache.insert(key, connector.clone());
     Ok(connector)
-}
-
-/// Parse a `pinSHA256` value (hex, optionally colon-separated) into 32 bytes.
-pub fn parse_pin_sha256(s: &str) -> Option<[u8; 32]> {
-    let hex: String = s
-        .chars()
-        .filter(|c| *c != ':' && !c.is_whitespace())
-        .collect();
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
 }
 
 /// Custom verify callback matching the peer leaf certificate's SHA-256

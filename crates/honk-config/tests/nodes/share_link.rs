@@ -1085,7 +1085,7 @@ fn test_hysteria2_auth_and_obfs_params() {
 
     // Port hopping and certificate pin.
     let node = Node::from_share_link(
-        "hysteria2://pass@example.com:443/?mport=20000-20010,30000&mhop=15&pinSHA256=aabbcc",
+        "hysteria2://pass@example.com:443/?mport=20000-20010,30000&mhop=15&pinSHA256=abababababababababababababababababababababababababababababababab",
     )
     .unwrap();
     assert_eq!(
@@ -1093,7 +1093,41 @@ fn test_hysteria2_auth_and_obfs_params() {
         Some("20000-20010,30000")
     );
     assert_eq!(node.hysteria2().unwrap().hop_interval, Some(15));
-    assert_eq!(node.tls().unwrap().pin_sha256.as_deref(), Some("aabbcc"));
+    assert_eq!(
+        node.tls().unwrap().pin_sha256.as_deref(),
+        Some("abababababababababababababababababababababababababababababababab")
+    );
+}
+
+#[test]
+fn malformed_certificate_pin_rejects_tls_share_links() {
+    let colon = ["ab"; 32].join(":");
+    let node =
+        Node::from_share_link(&format!("trojan://pw@example.com:443?pinSHA256={colon}")).unwrap();
+    assert_eq!(
+        node.tls().unwrap().pin_sha256.as_deref(),
+        Some(colon.as_str())
+    );
+
+    for link in [
+        "trojan://pw@example.com:443?pinSHA256=PRIVATE_PIN",
+        "trojan://pw@example.com:443?pin_sha256=abcd",
+        "trojan://pw@example.com:443?pinSHA256=",
+        "trojan://pw@example.com:443?pinSHA256=%20",
+        "anytls://pw@example.com:443?pinSHA256=PRIVATE_PIN",
+        "hysteria2://pw@example.com:443?pinSHA256=PRIVATE_PIN",
+    ] {
+        let mut diagnostics = Vec::new();
+        let error =
+            Node::from_share_link_with_detailed_diagnostics(link, &mut diagnostics).unwrap_err();
+        assert_eq!(error.diagnostic.code, "invalid-config-value", "{link}");
+        assert_eq!(
+            error.diagnostic.setting.to_string(),
+            "nodes.tls_pin_sha256",
+            "{link}"
+        );
+        assert!(!format!("{error:?} {diagnostics:?}").contains("PRIVATE_PIN"));
+    }
 }
 
 #[test]
@@ -1148,7 +1182,7 @@ fn test_hysteria2_embedded_hop_ports() {
     // Official client style: the hop set lives in the authority; the first
     // entry becomes the nominal port.
     let node = Node::from_share_link(
-        "hysteria2://letmein@example.com:123,5000-6000/?insecure=1&obfs=salamander&obfs-password=gawrgura&pinSHA256=deadbeef&sni=real.example.com#cool-server",
+        "hysteria2://letmein@example.com:123,5000-6000/?insecure=1&obfs=salamander&obfs-password=gawrgura&pinSHA256=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef&sni=real.example.com#cool-server",
     )
     .unwrap();
     assert_eq!(node.port, 123);
@@ -2695,21 +2729,21 @@ fn share_links_round_trip_all_ten_protocols_and_reject_lossy_fields() {
         format!("ss://{}@ss.example:1234/?plugin-opts=standalone%3Bopt", b64("aes-256-gcm:k")),
         "socks5://[2001:db8::2]:1080".into(), "socks5://%25%3A%40@node.example:1080".into(),
         "socks5://:p%3A%40%25@node.example:1080".into(), "socks5://u%20%25%3A:p%40%25%3A@node.example:1080".into(),
-        format!("trojan://p%40%3A@[2001:db8::3]:443?security=reality&pbk={reality}&sid=ab01&spx=%2Fhome&type=ws&host=front.example&path=%2Fq%3Fx%3D%2525&sni=t.example&allowInsecure=1&pinSHA256=t-pin&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA"),
+        format!("trojan://p%40%3A@[2001:db8::3]:443?security=reality&pbk={reality}&sid=ab01&spx=%2Fhome&type=ws&host=front.example&path=%2Fq%3Fx%3D%2525&sni=t.example&allowInsecure=1&pinSHA256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA"),
         "trojan://p@node.example:443?type=grpc&serviceName=grpc%2Fs&ech=1".into(),
-        format!("vmess://{pinned}?tls=1&scy=aes-128-gcm&type=grpc&serviceName=a%2Fb&sni=v.example&allowInsecure=1&pinSHA256=vm-pin&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA"),
+        format!("vmess://{pinned}?tls=1&scy=aes-128-gcm&type=grpc&serviceName=a%2Fb&sni=v.example&allowInsecure=1&pinSHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA"),
         format!("vless://{UUID_A}@v.example:443?security=reality&pbk={reality}&sid=01&spx=%2Fx&flow=xtls-rprx-vision&encryption={encryption}&type=ws&path=%2Fvision&host=front.example&udp=0"),
         format!("vless://{UUID_A}@v.example:80?security=none&packetEncoding=none"),
         format!("vless://{UUID_A}@v.example:443?packetEncoding=uot-v2&type=grpc&serviceName=svc"),
         format!("vless://{UUID_A}@v.example:443?packetEncoding=xudp"),
         format!("vless://{UUID_A}@v.example:443?mux=h2mux&padding=true"),
         format!("vless://{UUID_A}@v.example:443?mux=xray&concurrency=12&xudpConcurrency=3&xudpProxyUDP443=skip"),
-        "hy2://:p%3A%25%3Aq@[2001:db8::4]:443?mport=443,5000-5004&mhop=22&obfs=salamander&obfs-password=ob%26fs&upmbps=17&downmbps=19&initStreamReceiveWindow=300001&initConnReceiveWindow=800002&disablePathMTUDiscovery=0&mtu=1400&sni=h.example&insecure=1&pinSHA256=h-pin&ech=1".into(),
+        "hy2://:p%3A%25%3Aq@[2001:db8::4]:443?mport=443,5000-5004&mhop=22&obfs=salamander&obfs-password=ob%26fs&upmbps=17&downmbps=19&initStreamReceiveWindow=300001&initConnReceiveWindow=800002&disablePathMTUDiscovery=0&mtu=1400&sni=h.example&insecure=1&pinSHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&ech=1".into(),
         "hy2://user:p%3Aq%3Ar@hy.example:443?disablePathMTUDiscovery=1".into(),
         "hy2://user%3A@hy.example:443".into(),
-        format!("tuic://{UUID_A}:a%3Ab%25@[2001:db8::5]:443?congestion_control=bbr&alpn=h3,hq&initStreamReceiveWindow=300001&initConnReceiveWindow=800002&mtu=1300&sni=t.example&allow_insecure=1&pinSHA256=t-pin&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA"),
-        format!("juicity://{UUID_A}:j%3A%25%40@ju.example:443?mtu=1420&sni=j.example&allow_insecure=1&pinSHA256=j-pin&ech=1"),
-        "anytls://p%3A%25%40@a.example:443?idle_session_check_interval=11s&idle_session_timeout=120s&min_idle_session=2&sni=a.example&insecure=1&pinSHA256=a-pin&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA".into(),
+        format!("tuic://{UUID_A}:a%3Ab%25@[2001:db8::5]:443?congestion_control=bbr&alpn=h3,hq&initStreamReceiveWindow=300001&initConnReceiveWindow=800002&mtu=1300&sni=t.example&allow_insecure=1&pinSHA256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA"),
+        format!("juicity://{UUID_A}:j%3A%25%40@ju.example:443?mtu=1420&sni=j.example&allow_insecure=1&pinSHA256=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd&ech=1"),
+        "anytls://p%3A%25%40@a.example:443?idle_session_check_interval=11s&idle_session_timeout=120s&min_idle_session=2&sni=a.example&insecure=1&pinSHA256=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee&ech_config=ABb-DQASAQAgAAKquwAEAAEAASABYQAA".into(),
         format!("wireguard://{encoded_key}@[2001:db8::7]:51820?publickey={public}&presharedkey={preshared}&address=10.0.0.4,fd00::4&allowedips=192.0.2.0/24,2001:db8::/32&reserved=1,2,255&mtu=1450&keepalive=21&udp=0"),
     ];
     for link in &links {
@@ -2726,7 +2760,9 @@ fn share_links_round_trip_all_ten_protocols_and_reject_lossy_fields() {
                 standard.decode(payload).unwrap(),
                 format!("auto:{UUID_A}@[2001:db8::8]:8443").as_bytes()
             );
-            assert!(query.contains("pinSHA256=vm-pin"));
+            assert!(query.contains(
+                "pinSHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ));
         }
     }
     let mut combined = Node::from_share_link(&links[0]).unwrap();

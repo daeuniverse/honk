@@ -796,13 +796,11 @@ fn cached_presence_and_rebased_active_semantics_are_both_required() {
             .iter()
             .any(|node| node.name == "cached")
     );
-    assert_eq!(
-        admit(loaded.clone(), &active)
-            .err()
-            .unwrap()
-            .diagnostic
-            .code,
-        "invalid-tls-config"
+    let rejected = admit(loaded.clone(), &active).err().unwrap().diagnostic;
+    assert_eq!(rejected.code, "invalid-config-value");
+    assert!(
+        rejected.setting.to_string().ends_with("tls_pin_sha256"),
+        "{rejected:?}"
     );
     active.nodes[0].tls_mut().unwrap().pin_sha256 = None;
     active.nodes[0].id = active.nodes[0].derive_id();
