@@ -332,6 +332,7 @@ async fn shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch() -> anyh
         let pristine = Attached::read(&fixture)?;
         assert_eq!((pristine.bank, pristine.arbitration), (None, None));
         fixture.runtime.endpoints.reap_completed_udp_tasks();
+        assert_eq!(fixture.runtime.endpoints.gateway_dns_table_bytes(), 0);
         let static_used = budget.used();
         let mut domain_config = baseline.clone();
         domain_config.routing = domain.routing;
@@ -422,7 +423,10 @@ async fn shadow_staged_rollback_retires_memory_and_reopens_fresh_epoch() -> anyh
         let before_join = budget.used();
         fixture.runtime.endpoints.reap_completed_udp_tasks();
         let after_join = budget.used();
-        println!("static capture budget: original={static_used} before_udp_join={before_join} after_udp_join={after_join}");
+        // The first held DNS query grows a scope-lifetime query table that stays charged.
+        let queries = fixture.runtime.endpoints.gateway_dns_table_bytes();
+        println!("static capture budget: original={static_used} before_udp_join={before_join} after_udp_join={after_join} dns_query_table={queries}");
+        let static_used = static_used + queries;
         assert_eq!(
             after_join,
             static_used,

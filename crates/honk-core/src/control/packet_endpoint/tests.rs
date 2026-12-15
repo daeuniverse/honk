@@ -16,6 +16,11 @@ impl PacketEndpoints {
     pub(crate) fn reap_completed_udp_tasks(&self) {
         self.shared.udp_pool.reap_tasks();
     }
+
+    pub(crate) fn gateway_dns_table_bytes(&self) -> usize {
+        let owners = self.shared.realms.iter().flat_map(PacketRealm::owners);
+        owners.map(PacketScope::gateway_dns_table_bytes).sum()
+    }
 }
 
 #[cfg(target_os = "linux")]
