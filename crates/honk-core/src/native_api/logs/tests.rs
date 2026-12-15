@@ -281,6 +281,91 @@ impl fmt::Display for Unformattable {
 }
 
 #[tokio::test]
+async fn routing_and_packet_failures_disclose_only_audited_labels() {
+    if run_isolated(
+        "native_api::logs::tests::routing_and_packet_failures_disclose_only_audited_labels",
+    ) {
+        return;
+    }
+    use crate::control::{
+        packet_endpoint::report_tcp_completion, reload::transaction::warn_routing_reload,
+    };
+    const PRIVATE: &str = "/private/rules.dae domain(hidden.example) 192.0.2.42 key=secret-token";
+    let store = store();
+    let dispatch = capture(&store);
+    let mut stream = response(&store, "", None).into_body().into_data_stream();
+    next(&mut stream).await;
+    let failed = tokio::spawn(async { panic!("{PRIVATE}") }).await;
+    tracing::dispatcher::with_default(&dispatch, || {
+        warn_routing_reload("build_router", &PRIVATE);
+        warn_routing_reload("compile_plan", &Unformattable);
+        let mut required = crate::routing::GeoRequirements::default();
+        required.add_geosite("hidden.example");
+        crate::routing::GeoSourceSet::from_bytes(vec![0xff], vec![]).assets(&required);
+        report_tcp_completion(failed);
+        tracing::error!(target: EMBED_TARGET, stage = "runtime_shutdown", message = "Embedded engine operation failed");
+        tracing::error!(target: TUN_TARGET, cause = %Unformattable, message = "TUN owner failed closed");
+        tracing::error!(target: PACKET_TARGET, reason = "direct_completion_panic", extra = ?Unformattable, error = %PRIVATE, message = "Packet endpoint worker failed");
+        warn_routing_reload(PRIVATE, &Unformattable);
+        tracing::warn!(target: RELOAD_TARGET, stage = "compile_plan", message = PRIVATE);
+        tracing::warn!(target: PACKET_TARGET, stage = "build_router", message = "Routing reload stage failed");
+    });
+    for (target, level, message, fields) in [
+        (
+            RELOAD_TARGET,
+            "warn",
+            "Routing reload stage failed",
+            json!({"stage":"build_router"}),
+        ),
+        (
+            RELOAD_TARGET,
+            "warn",
+            "Routing reload stage failed",
+            json!({"stage":"compile_plan"}),
+        ),
+        (
+            GEO_TARGET,
+            "warn",
+            "Geo asset warning",
+            json!({"reason":"invalid_geosite"}),
+        ),
+        (
+            PACKET_TARGET,
+            "error",
+            "Packet endpoint worker failed",
+            json!({"reason":"tcp_task_panic"}),
+        ),
+        (
+            EMBED_TARGET,
+            "error",
+            "Embedded engine operation failed",
+            json!({"stage":"runtime_shutdown"}),
+        ),
+        (TUN_TARGET, "error", "TUN owner failed closed", json!({})),
+        (
+            PACKET_TARGET,
+            "error",
+            "Packet endpoint worker failed",
+            json!({"reason":"direct_completion_panic","native_withheld_fields":true}),
+        ),
+        (RELOAD_TARGET, "warn", WITHHELD, Value::Null),
+        (RELOAD_TARGET, "warn", WITHHELD, Value::Null),
+        (PACKET_TARGET, "warn", WITHHELD, Value::Null),
+    ] {
+        let frame = next(&mut stream).await;
+        for hidden in ["/private", "hidden.example", "192.0.2.42", "secret-token"] {
+            assert!(!frame.contains(hidden));
+        }
+        let row = data(&frame);
+        assert_eq!(row["target"], target);
+        assert_eq!(row["level"], level);
+        assert_eq!(row["message"], message);
+        assert_eq!(row["fields"], fields);
+        assert!(row.to_string().len() < 512);
+    }
+}
+
+#[tokio::test]
 async fn actual_tracing_http_stream_withholds_untrusted_nested_messages_and_paths() {
     if run_isolated(
         "native_api::logs::tests::actual_tracing_http_stream_withholds_untrusted_nested_messages_and_paths",

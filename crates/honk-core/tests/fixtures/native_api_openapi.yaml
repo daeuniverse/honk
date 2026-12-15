@@ -6889,7 +6889,7 @@ paths:
                 text: {type: string, description: Newline-separated share links. Blank lines count toward the 1024 physical-line limit but produce no row. The entire JSON body is limited to 65536 bytes.}
       responses:
         '200':
-          description: Safe names and fixed diagnostic codes only. Warnings never disqualify an otherwise valid link.
+          description: Safe names, fixed diagnostic codes and optional static setting paths. Warnings never disqualify an otherwise valid link.
           headers:
             Cache-Control: {$ref: '#/components/headers/NoStore'}
             X-Content-Type-Options: {$ref: '#/components/headers/NoSniff'}
@@ -8024,6 +8024,10 @@ components:
             properties:
               line: {type: integer, minimum: 1, maximum: 1024}
               code: {type: string, enum: [config-parse, unknown-protocol, invalid-config-value, removed-vless-mode, unsupported-vless-parameter, duplicate-vless-parameter, unsupported-wireguard-peers]}
+              field:
+                type: string
+                pattern: '^(nodes|config)(\.[a-z][a-z0-9_]*)+$'
+                description: Static schema path of the failing setting. Omitted for whole-link errors or paths containing ordinals.
     HonkDnsUpstreams:
       type: object
       required: [generation_id, upstreams]

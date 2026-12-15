@@ -893,8 +893,9 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 - `GET /runtime/usage` 读取状态数据库保留 90 天的 UTC 小时流量桶。`granularity` 为 `hour` 或 `day`（默认）。按日查询时，按小时桶起点在 `tz_offset_minutes`（−840 至 840，默认 0）下的日期归并整桶。每项含 `bucket_start`、`date`（按小时时为 `null`），以及十进制字符串 `upload_bytes`、`download_bytes`。无可用存储时返回 `404 capability_not_supported`。未启动 `NativeServer` 的嵌入端需定时调用 `sample_usage_now()`，关闭时等待 `flush_usage()` 完成。
   `connections` 以十进制字符串表示用户态出站连接的登记次数，包括零字节连接，按采样时刻归入 UTC 小时桶，并非连接的精确开始时间。升级到 v5 前的旧桶以 `0` 兼容，不表示当时确实没有连接。
 - `GET /nodes/{node_id}/share-link` 为可无损表示的单跳代理节点返回 `{link}`。内置节点、链式节点或明文 Trojan 等无法无损往返的配置返回 `422 unsupported_value`。显示名会遮蔽监听密钥。若链接仍包含受保护的监听密钥，返回 `403 permission_denied`。
-- `POST /api/v1/x-honk/nodes/preview` 接受 `{text}`（整个 JSON 最多 64 KiB，最多 1,024 个物理行）。空行不产生结果。`importable` 含原行号、安全名称、协议和警告代码；`skipped` 只含行号和错误代码。兼容性警告仍计入可导入行数。每行最多保留 8 个警告，每次最多 128 个；有省略时 `warnings_truncated` 为真。不安全的名称替换为“协议-行号”。预览不联网、不写配置，只读、Standby 和 Recovery 模式也可使用。
+- `POST /api/v1/x-honk/nodes/preview` 接受 `{text}`（整个 JSON 最多 64 KiB，最多 1,024 个物理行）。空行不产生结果。`importable` 含原行号、安全名称、协议和警告代码；`skipped` 包含行号、错误代码和可选的 `field`。兼容性警告仍计入可导入行数。每行最多保留 8 个警告，每次最多 128 个；有省略时 `warnings_truncated` 为真。不安全的名称替换为“协议-行号”。预览不联网、不写配置，只读、Standby 和 Recovery 模式也可使用。
   `skipped[].code` 的终态码为 `config-parse`、`unknown-protocol`、`invalid-config-value`、`removed-vless-mode`、`unsupported-vless-parameter`、`duplicate-vless-parameter`、`unsupported-wireguard-peers`。`legacy-*` 警告属于可导入的行。
+  `skipped[].field` 仅返回静态配置字段路径，例如 `nodes.tls`、`nodes.multiplex.padding` 或 `config.protocol`，不回显提交的键名或值。整条链接的语法错误和含下标的路径均省略此字段。
 - `GET` 和 `PUT /runtime/mode` 读写当前模式及目标。[模式与数据面生命周期](#连接关闭模式与数据面生命周期)
 
 文件模式下，import 和修订路由返回 `404 capability_not_supported`。
@@ -1172,6 +1173,8 @@ action 是 `upstream` 或 `requery` 时，`upstream` 是引擎实际使用的小
 `GET /logs` 接受 `level` 和 `target`。`level` 是小写的 `error`、`warn`、`info`、`debug` 或 `trace`，默认 `trace`；`target` 是 1–256 字节的模块路径前缀。过滤只是从已捕获的记录里挑，不会提高捕获级别。每个 `log` 事件的数据是 `{ts,level,target,message,fields}`，`fields` 可空。不会输出的消息显示为 `[message withheld: not audited for native disclosure]`。
 
 `Outbound dial failed` 是 debug 记录，包含 `protocol`、`reason`，有物理套接字错误时还包含 `os_error`。所有线程的 TCP 和 UDP 共用 500 ms 冷却期，这不是失败计数器。订阅刷新告警报告 `code`，并在已知时附上 `stage` 和 `os_error`。Geo 告警报告 `reason` 或 `diagnostic_code`。TUN 所有者因故障关闭与嵌入隧道状态转换（`phase`、`reason`）分别记录。这些审计记录的 JSON 均小于 512 字节，不含对端地址、URL、订阅名或原始错误。
+
+`Routing reload stage failed` 的 `stage` 标明失败阶段（如 `build_router`、`compile_plan` 或 `publish_plan`）。`Packet endpoint worker failed` 用 `reason` 标明原因（如 `tcp_task_panic`）；`Embedded engine operation failed` 用 `stage` 标明阶段（如 `runtime_shutdown`）。标签只取固定枚举值，原生日志不含规则原文、路径或原始错误。已放行的事件若另带未经审核的字段，原生日志会省略这些字段并标记 `native_withheld_fields: true`。
 
 嵌入宿主可在打开引擎前将 `EmbedOptions.logging.extra_layer`（`EmbedLogging::extra_layer`）设为 `Some(Box::new(layer))`，例如接入平台日志。此层按宿主日志级别接收普通引擎事件，不继承原生 SSE 的披露规则。
 

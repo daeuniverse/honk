@@ -468,7 +468,7 @@ impl EmbeddedEngine {
                 if let Mode::Live(l) = &inner.life.lock().await.mode
                     && let Err(error) = l.uid(resolver).await
                 {
-                    tracing::warn!(%error,"UID worker unavailable");
+                    tracing::warn!(parent: &tracing::warn_span!("embedded", %error), stage = "uid_worker", message = "Embedded engine operation failed");
                 }
             })
             .await;
@@ -547,7 +547,7 @@ impl Drop for EmbeddedEngine {
         let owner = self.inner.clone();
         self.inner.main.spawn(async move {
             if let Err(error) = owner.close().await {
-                tracing::error!(%error,"embedded engine teardown failed");
+                tracing::error!(parent: &tracing::error_span!("embedded", %error), stage = "teardown", message = "Embedded engine operation failed");
             }
         });
     }
@@ -604,7 +604,7 @@ impl Drop for EmbeddedRuntime {
         if let Some((runtime, engine)) = self.owners.take() {
             let close = move || {
                 if let Err(error) = runtime.block_on(engine.shutdown()) {
-                    tracing::error!(%error,"embedded runtime shutdown failed");
+                    tracing::error!(parent: &tracing::error_span!("embedded", %error), stage = "runtime_shutdown", message = "Embedded engine operation failed");
                 }
             };
             if tokio::runtime::Handle::try_current().is_ok() {

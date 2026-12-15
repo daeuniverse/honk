@@ -20,7 +20,7 @@ pub(in crate::native_api) async fn get(
     let config = &current.config;
     let generation = current.generation;
     let service = &state.observation.configuration;
-    let secrets = service.secrets_with(&config);
+    let secrets = service.secrets_with(config);
     let accepted = service.sources.accepted.read();
     let effective: BTreeMap<_, _> = config
         .dns

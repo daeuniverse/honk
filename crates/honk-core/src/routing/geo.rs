@@ -319,22 +319,26 @@ impl GeoSourceSet {
     }
 }
 
+// Geo codes, local paths and parser errors belong to the formatter, not the event.
+macro_rules! geo_warning {
+    ($reason:literal, $($detail:tt)+) => {
+        tracing::warn!(parent: &tracing::warn_span!("geo", $($detail)+),
+            reason = $reason, message = "Geo asset warning")
+    };
+}
+
 fn capture_source(required: bool, name: &str) -> GeoSource {
     if !required {
         return GeoSource::Unused;
     }
     let Some(path) = find_dat(name) else {
-        tracing::warn!(
-            reason = "asset_missing",
-            asset = name,
-            message = "Geo asset warning"
-        );
+        geo_warning!("asset_missing", asset = name);
         return GeoSource::Missing;
     };
     match capture_file(&path) {
         Ok(source) => source,
         Err(error) => {
-            tracing::warn!(reason = "read_failed", path = %path.display(), cause = %error, message = "Geo asset warning");
+            geo_warning!("read_failed", path = %path.display(), cause = %error);
             GeoSource::Missing
         }
     }
@@ -372,7 +376,7 @@ fn probe_source_digest(required: bool, find: fn() -> Option<std::path::PathBuf>)
     match digest_file(&path) {
         Ok(digest) => GeoSource::digest(digest),
         Err(error) => {
-            tracing::warn!(reason = "read_failed", path = %path.display(), cause = %error, message = "Geo asset warning");
+            geo_warning!("read_failed", path = %path.display(), cause = %error);
             GeoSource::Missing
         }
     }
@@ -418,39 +422,23 @@ fn update_source_fingerprint(hash: &mut Sha256, domain: &[u8], source: &GeoSourc
 
 fn report_geo(diagnostic: GeoDiagnostic<'_>) {
     match diagnostic {
-        GeoDiagnostic::BadGeosite(error) => {
-            tracing::warn!(reason = "invalid_geosite", cause = %error, message = "Geo asset warning")
-        }
-        GeoDiagnostic::BadGeoip(error) => {
-            tracing::warn!(reason = "invalid_geoip", cause = %error, message = "Geo asset warning")
-        }
+        GeoDiagnostic::BadGeosite(error) => geo_warning!("invalid_geosite", cause = %error),
+        GeoDiagnostic::BadGeoip(error) => geo_warning!("invalid_geoip", cause = %error),
         GeoDiagnostic::SkippedGeosite(code, error) => {
-            tracing::warn!(reason = "invalid_entry", code, cause = %error, message = "Geo asset warning")
+            geo_warning!("invalid_entry", code, cause = %error)
         }
-        GeoDiagnostic::DuplicateGeosite(code, dropped) => tracing::warn!(
-            reason = "duplicate_geosite",
-            code,
-            dropped,
-            message = "Geo asset warning"
-        ),
-        GeoDiagnostic::DuplicateGeoip(code, dropped) => tracing::warn!(
-            reason = "duplicate_geoip",
-            code,
-            dropped,
-            message = "Geo asset warning"
-        ),
-        GeoDiagnostic::EmptyGeosite(code) => tracing::warn!(
-            reason = "empty_geosite",
-            code,
-            message = "Geo asset warning"
-        ),
+        GeoDiagnostic::DuplicateGeosite(code, dropped) => {
+            geo_warning!("duplicate_geosite", code, dropped)
+        }
+        GeoDiagnostic::DuplicateGeoip(code, dropped) => {
+            geo_warning!("duplicate_geoip", code, dropped)
+        }
+        GeoDiagnostic::EmptyGeosite(code) => geo_warning!("empty_geosite", code),
         GeoDiagnostic::MissingGeosite(code) => tracing::debug!(
             code,
             "geosite.dat unavailable; geosite conditions match nothing"
         ),
-        GeoDiagnostic::EmptyGeoip(code) => {
-            tracing::warn!(reason = "empty_geoip", code, message = "Geo asset warning")
-        }
+        GeoDiagnostic::EmptyGeoip(code) => geo_warning!("empty_geoip", code),
         GeoDiagnostic::MissingGeoip(code) => tracing::debug!(
             "geoip.dat unavailable; geoip condition '{}' matches nothing",
             code

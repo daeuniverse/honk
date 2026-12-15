@@ -5,7 +5,10 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use honk_config::node::Node;
+use honk_config::{
+    diagnostic::{SettingPath, SettingSegment::Field},
+    node::Node,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -38,7 +41,29 @@ struct Importable {
 struct Skipped {
     line: usize,
     code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    field: Option<String>,
 }
+
+/// Only schema fields have static names. Neither a root nor an ordinal
+/// identifies a specific share-link setting.
+fn preview_field(setting: &SettingPath) -> Option<String> {
+    let [Field("nodes" | "config"), fields @ ..] = setting.0.as_slice() else {
+        return None;
+    };
+    for segment in fields {
+        let Field(name) = segment else { return None };
+        if !name.starts_with(|c: char| c.is_ascii_lowercase())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return None;
+        }
+    }
+    (!fields.is_empty()).then(|| setting.to_string())
+}
+
 #[derive(Default, Serialize)]
 struct Preview {
     importable: Vec<Importable>,
@@ -118,6 +143,7 @@ fn preview(text: &str, secrets: &ListenerSecrets) -> Result<Preview, ApiError> {
             Err(error) => result.skipped.push(Skipped {
                 line,
                 code: error.diagnostic.code,
+                field: preview_field(&error.diagnostic.setting),
             }),
         }
     }
@@ -164,6 +190,28 @@ pub(crate) async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skipped_fields_are_static_paths_not_link_values_or_ordinals() {
+        let input = "trojan://private-pass@hidden.example:443?security=none#private-name\ninvalid-private-link";
+        let result = preview(input, &ListenerSecrets::empty()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&result.skipped).unwrap(),
+            serde_json::json!([
+                {"line":1,"code":"invalid-config-value","field":"nodes.tls"},
+                {"line":2,"code":"config-parse"}
+            ])
+        );
+        for setting in [
+            SettingPath(vec![]),
+            SettingPath::new("nodes"),
+            SettingPath::new("nodes").index(7).field("tls"),
+            SettingPath::new("nodes").field("hidden.example"),
+            SettingPath::new("other").field("tls"),
+        ] {
+            assert_eq!(preview_field(&setting), None);
+        }
+    }
 
     #[test]
     fn preview_does_not_echo_another_lines_short_password() {

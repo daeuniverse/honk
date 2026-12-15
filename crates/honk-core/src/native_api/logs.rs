@@ -434,7 +434,9 @@ struct Projection {
 
 impl Visit for Projection {
     fn record_debug(&mut self, field: &Field, _: &dyn fmt::Debug) {
-        if field.name() != "message" {
+        // Only the standalone TUN owner's reviewed cause is deliberately
+        // discarded without a flag. Never format it or arbitrary Debug values.
+        if field.name() != "message" && (self.target, field.name()) != (TUN_TARGET, "cause") {
             self.withheld = true;
         }
     }
@@ -480,6 +482,10 @@ impl Visit for Projection {
 const SUBSCRIPTION_TARGET: &str = "honk_core::subscription::supervisor";
 const GEO_TARGET: &str = "honk_core::routing::geo";
 const GEO_UPDATE_TARGET: &str = "honk_core::native_api::config::coordinator::geodata";
+const RELOAD_TARGET: &str = "honk_core::control::reload::transaction";
+const PACKET_TARGET: &str = "honk_core::control::packet_endpoint";
+const EMBED_TARGET: &str = "honk_core::embed";
+const TUN_TARGET: &str = "honk_core::tun::linux";
 const TUNNEL_TARGET: &str = "honk_core::embed::tunnel";
 
 fn audit_labels(target: &str, field: &str) -> &'static [&'static str] {
@@ -520,6 +526,31 @@ fn audit_labels(target: &str, field: &str) -> &'static [&'static str] {
             "duplicate_geoip",
         ],
         (GEO_UPDATE_TARGET, "diagnostic_code") => &["checksum_failed", "geodata_update_failed"],
+        (RELOAD_TARGET, "stage") => &[
+            "xdp_policy",
+            "tun_policy",
+            "embedded_tun_policy",
+            "tun_requires_linux",
+            "verify_unchanged",
+            "build_router",
+            "compile_plan",
+            "snapshot_connectivity",
+            "domain_bitmap_width",
+            "open_connectivity",
+            "publish_plan",
+            "publish_mode",
+            "publish_connectivity",
+            "restore_connectivity",
+            "restore_gateway",
+            "verify_gateway",
+        ],
+        (PACKET_TARGET, "reason") => &[
+            "tcp_task_panic",
+            "direct_completion_panic",
+            "scope_owner_exit",
+            "retirement_worker_failed",
+        ],
+        (EMBED_TARGET, "stage") => &["uid_worker", "teardown", "runtime_shutdown"],
         (TUNNEL_TARGET, "phase") => &["started", "stopped", "failed"],
         (TUNNEL_TARGET, "reason") => &[
             "activated",
@@ -559,6 +590,9 @@ fn audited_message(message: &str) -> Option<&'static str> {
         }
         "Geo asset warning" => Some("Geo asset warning"),
         "Geodata update failed" => Some("Geodata update failed"),
+        "Routing reload stage failed" => Some("Routing reload stage failed"),
+        "Packet endpoint worker failed" => Some("Packet endpoint worker failed"),
+        "Embedded engine operation failed" => Some("Embedded engine operation failed"),
         "TUN owner failed closed" => Some("TUN owner failed closed"),
         "Embedded tunnel state changed" => Some("Embedded tunnel state changed"),
         _ => None,
@@ -594,7 +628,16 @@ impl Projection {
             SUBSCRIPTION_TARGET => message == "Subscription refresh failed; keeping active nodes",
             GEO_TARGET => message == "Geo asset warning",
             GEO_UPDATE_TARGET => message == "Geodata update failed",
-            "honk_core::tun::linux" => message == "TUN owner failed closed",
+            RELOAD_TARGET => {
+                message == "Routing reload stage failed" && self.labels.contains_key("stage")
+            }
+            PACKET_TARGET => {
+                message == "Packet endpoint worker failed" && self.labels.contains_key("reason")
+            }
+            EMBED_TARGET => {
+                message == "Embedded engine operation failed" && self.labels.contains_key("stage")
+            }
+            TUN_TARGET => message == "TUN owner failed closed",
             TUNNEL_TARGET => message == "Embedded tunnel state changed",
             _ => false,
         };

@@ -74,11 +74,12 @@ fn enqueue_bound_datagram(
     result
 }
 
-fn report_tcp_completion(result: Result<(), tokio::task::JoinError>) {
+pub(crate) fn report_tcp_completion(result: Result<(), tokio::task::JoinError>) {
     if let Err(error) = result
         && !error.is_cancelled()
     {
-        tracing::error!(%error, "packet TCP connection task panicked");
+        tracing::error!(parent: &tracing::error_span!("packet_tcp", %error),
+            reason = "tcp_task_panic", message = "Packet endpoint worker failed");
     }
 }
 
@@ -98,14 +99,17 @@ async fn run_direct_completions(mut receiver: mpsc::UnboundedReceiver<DirectComp
             },
             Some(result) = active.next() => {
                 if result.is_err() {
-                    tracing::error!("packet Direct completion panicked");
+                    tracing::error!(reason = "direct_completion_panic", message = "Packet endpoint worker failed");
                 }
             }
         }
     }
     while let Some(result) = active.next().await {
         if result.is_err() {
-            tracing::error!("packet Direct completion panicked");
+            tracing::error!(
+                reason = "direct_completion_panic",
+                message = "Packet endpoint worker failed"
+            );
         }
     }
 }
@@ -1987,11 +1991,13 @@ impl EndpointRuntime {
                 },
                 result = self.scope_tasks.join_next(), if !self.scope_tasks.is_empty() => {
                     if !self.shared.is_closing() || !matches!(result, Some(Ok(()))) {
+                        tracing::error!(reason = "scope_owner_exit", message = "Packet endpoint worker failed");
                         failure = Some(anyhow::anyhow!("packet scope owner exited before shutdown: {result:?}"));
                     }
                     break;
                 }
                 error = failures.recv() => {
+                    tracing::error!(reason = "retirement_worker_failed", message = "Packet endpoint worker failed");
                     failure = Some(error.unwrap_or_else(|| anyhow::anyhow!("packet retirement worker stopped")));
                     break;
                 }

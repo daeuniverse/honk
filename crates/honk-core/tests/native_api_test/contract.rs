@@ -13,8 +13,8 @@ use serde_json::Value;
 // doona contract/api-standardize/openapi.yaml, with local extensions including
 // read_only_reason, provider HTTP status, geodata cron schedules, Score detail, group TCP/UDP affinity,
 // full-detail connection src_mac with a shared mac filter, bare TUN TCP admission,
-// and bounded node batches with per-attempt timeouts and group expansion errors.
-// Local fixture SHA-256: ebffdcaec00beca50d7ee0461ee7bd6786aff7e5e225a93efc535afd624d33fa.
+// static preview fields and bounded node batches with per-attempt timeouts and group expansion errors.
+// Local fixture SHA-256: 03911fe2a825c77c92cfb127b3778fbe2ade239fdba2ebcf248651816b13d0cb.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -429,32 +429,53 @@ fn provider_route_requests_match_the_create_and_patch_schemas() {
 
 #[tokio::test]
 async fn preview_reports_the_terminal_code_for_each_skipped_line() {
-    let app = super::TestApp::new(|_| {}).await;
+    let app =
+        super::TestApp::new(|config| config.experimental.native_api.config_write = false).await;
+    let before = app.control.published().load().config.clone();
     let cases = [
-        ("invalid", "config-parse"),
-        ("unknown://example.test", "unknown-protocol"),
+        ("invalid-private-link", "config-parse", None),
+        (
+            "unknown://example.test",
+            "unknown-protocol",
+            Some("config.protocol"),
+        ),
         (
             "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.test:443?mux=off&padding=false",
             "invalid-config-value",
+            Some("nodes.multiplex.padding"),
         ),
         (
             "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.test:443?vless_mode=",
             "removed-vless-mode",
+            Some("nodes.vless_mode"),
         ),
         (
             "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.test:443?packet-encoding=xudp",
             "unsupported-vless-parameter",
+            Some("nodes.packet_encoding"),
         ),
         (
             "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.test:443?packetEncoding=xudp&packetEncoding=xudp",
             "duplicate-vless-parameter",
+            Some("nodes.packet_encoding"),
         ),
         (
             "wg://example.test:443?peers=two",
             "unsupported-wireguard-peers",
+            Some("nodes.peers"),
+        ),
+        (
+            "trojan://private-password@hidden.example:443?security=none#private-name",
+            "invalid-config-value",
+            Some("nodes.tls"),
+        ),
+        (
+            "wg://private-key@hidden.example:443#private-name",
+            "invalid-config-value",
+            Some("nodes.wg_private_key"),
         ),
     ];
-    let text = cases.map(|(line, _)| line).join("\n");
+    let text = cases.map(|(line, ..)| line).join("\n");
     let response = app
         .client
         .post(app.url("/api/v1/x-honk/nodes/preview"))
@@ -468,9 +489,27 @@ async fn preview_reports_the_terminal_code_for_each_skipped_line() {
     let expected: Vec<_> = cases
         .iter()
         .enumerate()
-        .map(|(i, (_, code))| serde_json::json!({"line": i + 1, "code": code}))
+        .map(|(i, (_, code, field))| {
+            let mut row = serde_json::json!({"line": i + 1, "code": code});
+            if let Some(field) = field {
+                row["field"] = Value::from(*field);
+            }
+            row
+        })
         .collect();
     assert_eq!(value["skipped"], Value::Array(expected));
+    assert!(Arc::ptr_eq(&before, &app.control.published().load().config));
+    let wire = value.to_string();
+    for private in [
+        "private-",
+        "hidden.example",
+        "example.test",
+        "b831381d",
+        "://",
+        "@",
+    ] {
+        assert!(!wire.contains(private));
+    }
     app.shutdown().await;
 }
 
