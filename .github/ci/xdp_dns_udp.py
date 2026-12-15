@@ -313,7 +313,9 @@ def wire(f, profile, pid, log):
             deadline = expiring['value']['valid_before_mono_ns']
         time.sleep(max(0, (deadline - time.monotonic_ns()) / 1e9) + 0.05)
         packet('lan-expired', f.EXPIRING, fact='expired')
-    assert observed_queues == {(member, queue) for member in members for queue in range(workers)}, observed_queues
+    # dut2's only case, other-lan, is DNS-native when enabled and so never reaches a queue.
+    captured = [member for member in members if not (enabled and member == 'dut2')]
+    assert observed_queues == {(member, queue) for member in captured for queue in range(workers)}, observed_queues
     assert not enabled or len(observed_dns_cpus) >= workers, observed_dns_cpus
     print(json.dumps({'profile': profile, 'cases': cases, 'captured_queues_observed': sorted(observed_queues),
                       'dns_pass_cpus_observed': sorted(observed_dns_cpus)}), flush=True)
