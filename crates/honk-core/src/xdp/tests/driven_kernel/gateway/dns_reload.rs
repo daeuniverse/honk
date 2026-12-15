@@ -30,6 +30,11 @@ const NAME: &str = "shadow-reload.test";
 const OLD_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 2);
 const NEW_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 99);
 const LIMIT: Duration = Duration::from_secs(30);
+// The Host shadow verifier cost is linear in `pname && dport` rules. On Linux 6.12 it
+// processed 65,375 instructions plus about 719 per rule (927,791 at 1200 rules), so
+// 2400 rules need about 1.79 million of the 1,000,000 budget while the program, at
+// about 277 instructions per rule, stays near 669,000 of the 1,000,000 assembler limit.
+const HOST_SHADOW_RULES: usize = 2400;
 
 #[derive(Clone, Copy)]
 #[repr(transparent)]
@@ -849,7 +854,7 @@ async fn bind_host_shadow_verifier_budget_degrades_to_static_and_preserves_non_s
                 // Only Host shadow reaches this tail: static stops at the domain
                 // barrier and physical LAN rejects positive process names.
                 let mut policy = format!("routing {{ domain(full:{NAME}) -> direct(must)\n");
-                for i in 0..1200 {
+                for i in 0..HOST_SHADOW_RULES {
                     writeln!(policy, "pname(p{i:04}) && dport({}) -> block", 10000 + i)?;
                 }
                 policy.push_str("fallback: direct\n}");
@@ -885,6 +890,7 @@ async fn bind_host_shadow_verifier_budget_degrades_to_static_and_preserves_non_s
             if removed {
                 nl.del_link(outer)?;
             }
+            let loaded = host_gateway_programs()?;
             let mut log = tempfile::tempfile()?;
             let subscriber = tracing_subscriber::fmt()
                 .with_ansi(false)
@@ -909,7 +915,16 @@ async fn bind_host_shadow_verifier_budget_degrades_to_static_and_preserves_non_s
             } else {
                 result?;
                 publisher.verify_auxiliary(realm, &pair)?;
-                assert_eq!(after.bank, None);
+                let verified: Vec<_> = host_gateway_programs()?
+                    .into_iter()
+                    .filter(|(id, _)| !loaded.iter().any(|(old, _)| old == id))
+                    .map(|(_, verified)| verified)
+                    .collect();
+                assert_eq!(
+                    after.bank, None,
+                    "{HOST_SHADOW_RULES} rules loaded with {verified:?} verified instructions \
+                     under the 1,000,000 budget; raise HOST_SHADOW_RULES"
+                );
                 assert_eq!(projection()["dns_projection_state"], "degraded_fallback");
                 assert_eq!(projection()["dns_projection_reason"], "verifier_budget");
                 // An assembler ceiling has the same public reason, not this syscall error.
@@ -931,6 +946,18 @@ async fn bind_host_shadow_verifier_budget_degrades_to_static_and_preserves_non_s
         .context("bounded late Host bind")??;
     }
     Ok(())
+}
+
+/// Loaded Host gateway programs as (ID, verified instructions).
+fn host_gateway_programs() -> anyhow::Result<Vec<(u32, Option<u32>)>> {
+    let mut programs = Vec::new();
+    for program in aya::programs::loaded_programs() {
+        let program = program?;
+        if program.name_as_str() == Some("honk_host_gw") {
+            programs.push((program.id(), program.verified_instruction_count()));
+        }
+    }
+    Ok(programs)
 }
 
 async fn finish_unbind(
