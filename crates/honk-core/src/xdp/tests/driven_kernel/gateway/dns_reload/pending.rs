@@ -90,6 +90,7 @@ pub(super) async fn downshift() -> anyhow::Result<()> {
     let syn_drop = SynDrop::install()?;
     let budget = fixture.runtime.polling_budget.clone();
     fixture.runtime.endpoints.reap_completed_udp_tasks();
+    assert_eq!(fixture.runtime.endpoints.gateway_dns_table_bytes(), 0);
     let static_used = budget.used();
     let baseline = fixture.config.clone();
     let mut domain = baseline.clone();
@@ -152,6 +153,8 @@ pub(super) async fn downshift() -> anyhow::Result<()> {
         sleep(Duration::from_millis(10)).await;
     }
     fixture.runtime.endpoints.reap_completed_udp_tasks();
+    // The first held DNS query grows a scope-lifetime query table that stays charged.
+    let static_used = static_used + fixture.runtime.endpoints.gateway_dns_table_bytes();
     assert_eq!(budget.used(), static_used);
     {
         let _backend = fixture.backend.write().await;
