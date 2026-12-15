@@ -82,6 +82,20 @@ def eventually(predicate, description, seconds=10):
         time.sleep(0.02)
 
 
+def wait_quiet(read_tx, quiet_seconds, limit_seconds, description):
+    """Return once read_tx() has stayed unchanged for quiet_seconds; fail after limit_seconds."""
+    deadline = time.monotonic() + limit_seconds
+    last = read_tx()
+    since = time.monotonic()
+    while time.monotonic() - since <= quiet_seconds:
+        time.sleep(0.02)
+        current = read_tx()
+        now = time.monotonic()
+        if current != last:
+            last, since = current, now
+        assert now < deadline, (description, 'TUN TX counter did not go quiet', last)
+
+
 def stop(process):
     try:
         if process is not None and process.poll() is None:
@@ -1037,7 +1051,21 @@ experimental {{
         (self.directory / 'sd-notify.json').write_text(json.dumps(states))
         self.check_active()
         self.identity = self.device_identity()
+        self.wait_kernel_quiet()
         self.snapshot('ready')
+
+    def wait_kernel_quiet(self):
+        # The kernel retransmits its unsolicited MLD report for honk0's address at random delays up to
+        # mldv2_unsolicited_report_interval; strict TUN-counter windows must start after the last one.
+        path = '/proc/sys/net/ipv6/conf/honk0/mldv2_unsolicited_report_interval'
+        interval = int(run('cat', path, namespace=self.names['dut']).stdout) / 1000
+        before = self.counter_snapshot()['tx']
+        wait_quiet(lambda: self.counters()['tx'], interval + 0.5, interval * 8 + 10,
+                   'TUN TX counter did not go quiet after startup')
+        after = self.counter_snapshot()['tx']
+        absorbed = dict(packets=after['packets'] - before['packets'], bytes=after['bytes'] - before['bytes'])
+        print(f'kernel quiet wait absorbed TX {absorbed}', flush=True)
+        (self.directory / 'kernel-quiet-wait.json').write_text(json.dumps(dict(before=before, after=after, absorbed=absorbed), indent=2))
 
     def resources(self):
         dut = self.names['dut']
@@ -1045,10 +1073,14 @@ experimental {{
                              routes=json_ip(dut, option, 'route', 'show', 'table', 'all'))
                 for option in ('-4', '-6')}
 
-    def counters(self):
+    def counter_snapshot(self):
         link = json_ip(self.names['dut'], '-s', 'link', 'show', 'dev', 'honk0')[0]
         stats = link.get('stats64', link.get('stats'))
         assert stats is not None, 'missing real TUN interface counters'
+        return stats
+
+    def counters(self):
+        stats = self.counter_snapshot()
         return {direction: stats[direction]['packets'] for direction in ('tx', 'rx')}
 
     def device_identity(self):
@@ -1056,7 +1088,10 @@ experimental {{
         link = json_ip(dut, '-d', 'link', 'show', 'dev', 'honk0')[0]
         info = []
         for path in Path(f'/proc/{self.daemon.pid}/fdinfo').iterdir():
-            text = path.read_text()
+            try:
+                text = path.read_text()
+            except FileNotFoundError:
+                continue  # the fd closed between the listing and the read
             if re.search(r'^iff:\s+honk0$', text, re.M):
                 flags = int(re.search(r'^flags:\s+(\d+)', text, re.M)[1], 8)
                 required = os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC
@@ -1221,7 +1256,7 @@ experimental {{
         return result, matches
 
     def api(self, path='/configs', method='GET', body=None, prove_marks=False):
-        before = self.counters()
+        before = self.counter_snapshot()
         process = child(self, self.names['source'], 'api', self.number, self.source, self.api_address,
                         method, path, json.dumps(body) if body is not None else '', stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE, stderr=self.open('api.stderr'))
@@ -1260,7 +1295,13 @@ experimental {{
             result = line(process)
             process.wait(timeout=10)
             assert process.returncode == 0 and 200 <= result['status'] < 300, result
-            assert self.counters() == before, ('remote API handshake/reply entered TUN', before, self.counters())
+            after = self.counter_snapshot()
+            # Bytes are diagnostic only: packet sizes identify kernel-originated frames (a 76-byte frame is one MLDv2 report).
+            packets = lambda stats: {direction: stats[direction]['packets'] for direction in ('tx', 'rx')}
+            sizes = lambda stats: {direction: stats[direction]['bytes'] for direction in ('tx', 'rx')}
+            assert packets(after) == packets(before), ('remote API handshake/reply entered TUN',
+                                                       packets(before), packets(after),
+                                                       'bytes', sizes(before), sizes(after))
             return json.loads(result['body']) if result['body'] else None
         finally:
             stop(process)
@@ -1300,17 +1341,20 @@ experimental {{
 
     def __exit__(self, _kind, body_error, _traceback):
         errors = ['unconfirmed child before teardown'] if isinstance(body_error, CleanupIncomplete) else []
-        if self.names['source'] in self.created:
-            try:
-                ip(self.names['source'], 'link', 'set', 'src0', 'down')
-            except Exception as error:
-                errors.append(f'quiesce: {error!r}')
         can_remove = not errors
         for process in reversed(self.children):
             try:
                 stop(process)
             except Exception as error:
                 errors.append(f'join: {error!r}')
+                can_remove = False
+        # Quiesce the source only after the daemon is gone: a downed src0 turns the main
+        # route linkdown, and a running daemon fails closed on it during teardown.
+        if self.names['source'] in self.created:
+            try:
+                ip(self.names['source'], 'link', 'set', 'src0', 'down')
+            except Exception as error:
+                errors.append(f'quiesce: {error!r}')
                 can_remove = False
         if self.names['dut'] in self.created:
             try:
@@ -1577,7 +1621,9 @@ def dns_extensions(fixture):
         fixture.exchange('before-' + name, target=target, port=18083)
         before = fixture.counters()
         fixture.probe('dns', number, fixture.source, fixture.bind_address, 1053, transport, name)
-        assert fixture.counters() == before, 'marked standalone DNS response entered TUN'
+        after = fixture.counters()
+        assert after == before, ('marked standalone DNS response entered TUN', 'before', before, 'after', after,
+                                 'difference', {key: after[key] - before[key] for key in after})
         fixture.exchange('blocked-' + name, target=target, port=18083, blocked=True)
     for origin in ('H', 'T'):
         for transport, name in (('udp', 'transparent-udp.test'), ('tcp', 'transparent-tcp.test')):

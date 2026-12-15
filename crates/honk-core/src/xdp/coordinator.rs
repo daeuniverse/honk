@@ -592,6 +592,7 @@ impl Coordinator {
         self.sample_worker_pressure();
         self.diagnostics.lifecycle(Lifecycle::Closed);
         fold_capture_result(&mut result, backend.write().await.cleanup().await);
+        tracing::info!("XDP admission closed; UMEM retained until process exit");
         self.finished = true;
         result.map_or(Ok(()), Err)
     }

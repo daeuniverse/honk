@@ -46,6 +46,7 @@ pub(in crate::xdp) struct Snapshot {
     pub reason: &'static str,
     pub clock: Option<ClockObservation>,
     pub clock_error: Option<&'static str>,
+    pub clock_events: ClockEvents,
     pub executable_sha256: Option<String>,
     pub context_sha256: Option<String>,
     pub parameter_sha256: Option<String>,
@@ -74,7 +75,7 @@ pub(in crate::xdp) struct Exit {
     pub rx_packets: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::xdp) struct ClockEvents {
     pub gaps: u64,
     pub offsets: u64,

@@ -137,6 +137,7 @@ jobs:
               - 'Justfile'
               - '.github/ci/pins.env'
               - '.github/ci/run-vm-gate.sh'
+              - '.github/ci/build-kernel-test-bins.sh'
               - '.github/ci/ebpf-vm-tests.sh'
               - '.github/ci/host-daemon-*'
               - '.github/ci/xdp*'
@@ -723,7 +724,7 @@ jobs:
     name: eBPF object + real VM kernel tests
     # These tests attach TC/cgroup programs and therefore cannot run in a job container.
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Read Rust toolchains
@@ -859,10 +860,16 @@ jobs:
         with:
           path: ${{ runner.temp }}/kernel-floor/*.deb
           key: kernel-floor-${{ steps.pins.outputs.kernel }}
-      - name: Run all real-kernel gates on Linux 6.12
-        timeout-minutes: 60
+      - name: Build real-kernel test binaries
+        timeout-minutes: 45
         env:
           CARGO_PROFILE_TEST_DEBUG: 0
+        run: .github/ci/build-kernel-test-bins.sh
+      - name: Run all real-kernel gates on Linux 6.12
+        timeout-minutes: 120
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+          HONK_KERNEL_TEST_BINS_PREBUILT: 1
         run: .github/ci/run-vm-gate.sh floor
       - name: Upload guest output
         if: failure()
@@ -1027,7 +1034,7 @@ jobs:
     name: eBPF real VM tests (recent kernel)
     # These tests attach TC/cgroup programs and therefore cannot run in a job container.
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 210
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Read Rust toolchains
@@ -1178,10 +1185,16 @@ jobs:
         with:
           path: ${{ runner.temp }}/kernel-recent/*.deb
           key: kernel-recent-${{ steps.pins.outputs.kernel }}
-      - name: Run all real-kernel gates on the recent kernel
-        timeout-minutes: 60
+      - name: Build real-kernel test binaries
+        timeout-minutes: 45
         env:
           CARGO_PROFILE_TEST_DEBUG: 0
+        run: .github/ci/build-kernel-test-bins.sh
+      - name: Run all real-kernel gates on the recent kernel
+        timeout-minutes: 120
+        env:
+          CARGO_PROFILE_TEST_DEBUG: 0
+          HONK_KERNEL_TEST_BINS_PREBUILT: 1
         run: .github/ci/run-vm-gate.sh recent
       - name: Upload guest output
         if: failure()
