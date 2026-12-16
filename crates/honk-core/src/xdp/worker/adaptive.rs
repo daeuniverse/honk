@@ -140,17 +140,23 @@ impl WorkerRuntime {
             .any(|queue| queue.io.needs_service_retry())
     }
 
-    pub(super) fn next_deadline(&self, now: Instant, retry: bool) -> Option<Instant> {
-        self.realms
-            .iter()
-            .filter_map(|realm| realm.driver.deadline())
-            .chain(retry.then(|| now + Duration::from_millis(1)))
-            .chain(
-                (!self.closing)
-                    .then(|| self.pressure.next_deadline())
-                    .flatten(),
-            )
-            .min()
+    pub(super) fn next_deadline(
+        &self,
+        now: Instant,
+        retry: bool,
+        drain: Option<Instant>,
+    ) -> epoll::Deadline {
+        epoll::earliest(
+            self.realms
+                .iter()
+                .filter_map(|realm| realm.driver.deadline())
+                .min(),
+            retry.then(|| now + Duration::from_millis(1)),
+            (!self.closing)
+                .then(|| self.pressure.next_deadline())
+                .flatten(),
+            drain,
+        )
     }
 
     pub(super) fn poll_service(
@@ -198,7 +204,7 @@ impl WorkerRuntime {
         }
         let now = Instant::now();
         let pollable = self.needs_service_retry();
-        let deadline = self.next_deadline(now, pollable);
+        let deadline = self.next_deadline(now, pollable, None).map(|v| v.0);
         let deadline_ns = deadline
             .zip(self.polling.last_clock)
             .and_then(|(due, clock)| {

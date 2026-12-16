@@ -138,6 +138,14 @@ impl Fixture {
         )
     }
 
+    #[track_caller]
+    fn enqueue_ready(&self, flow: &Flow, data: &[u8]) {
+        assert!(matches!(
+            self.enqueue(flow.client, data),
+            EndpointReservation::Enqueued
+        ));
+    }
+
     fn reactor(&mut self) -> &mut DirectUdpReactor {
         self.device.drivers[0].direct_udp_for_test()
     }
@@ -241,8 +249,11 @@ impl Fixture {
     }
 
     fn turn(&mut self) -> bool {
-        self.reactor()
-            .service(&mut Context::from_waker(Waker::noop()), Instant::now())
+        self.reactor().service(
+            &mut Context::from_waker(Waker::noop()),
+            Instant::now(),
+            &mut Default::default(),
+        )
     }
 
     fn queued(&self) -> usize {
@@ -266,8 +277,12 @@ impl Fixture {
         socket.wake();
         let place = self.place();
         place.with(|n| {
-            self.reactor()
-                .service_ready(&mut Context::from_waker(Waker::noop()), now, Some(n))
+            self.reactor().service_ready(
+                &mut Context::from_waker(Waker::noop()),
+                now,
+                &mut Default::default(),
+                Some(n),
+            )
         });
     }
 
@@ -280,7 +295,7 @@ impl Fixture {
         self.service_ready(s, now);
         place.with(|n| {
             assert_eq!(n.entry(s).offered, 1);
-            n.flush(None, now, &mut None);
+            n.flush(None, now, &mut None, &mut Default::default());
         });
         now + TRANSPORT_SEND_TIMEOUT
     }
@@ -452,10 +467,7 @@ async fn tx_wake_preserves_carried_rx_during_another_flows_borrow() {
     f.turn();
     assert_eq!(f.rx_counts(&a).0, 4);
 
-    assert!(matches!(
-        f.enqueue(a.client, b"tx"),
-        EndpointReservation::Enqueued
-    ));
+    f.enqueue_ready(&a, b"tx");
     a.socket.wake();
     f.burst(ba, 1);
     f.turn();
@@ -504,6 +516,64 @@ async fn burst_keeps_visible_cq_tail_for_the_next_turn() {
 }
 
 #[tokio::test]
+async fn interleaved_senders_batch_without_stranding_a_short_send_or_reply() {
+    let Some(mut f) = Fixture::wide().await else {
+        return;
+    };
+    let (receiver, addr) = f.active(41000).await;
+    f.burst(addr, 1);
+    f.turn();
+    assert_eq!(f.publish(), (41000, vec![0]));
+    f.turn();
+    let mut flows = vec![receiver];
+    for port in 41001..=41007 {
+        flows.push(f.active(port).await.0);
+    }
+    f.turn();
+
+    let mut cx = Context::from_waker(Waker::noop());
+    // Eight short sends fit in one worker turn and need no further input.
+    for flow in &flows {
+        f.enqueue_ready(flow, &[0]);
+    }
+    let mut counts = DirectUdpCounters::default();
+    f.reactor().service(&mut cx, Instant::now(), &mut counts);
+    assert_eq!((counts.send_batches, counts.submitted_packets), (8, 8));
+    assert!(f.reactor().queue.table.lock().ready.is_empty());
+    f.turn();
+
+    let mut counts = DirectUdpCounters::default();
+    for seq in 0..3 {
+        // Six busy senders, then one single datagram and one reverse-only flow.
+        for _ in 0..6 {
+            for flow in &flows[1..=6] {
+                f.enqueue_ready(flow, &[seq]);
+            }
+        }
+        if seq == 0 {
+            f.enqueue_ready(&flows[7], &[seq]);
+            f.burst(addr, 1);
+        }
+        assert!(f.reactor().service(&mut cx, Instant::now(), &mut counts));
+    }
+    // Four runs of six, then two turns of paired twelves and the singleton.
+    assert_eq!((counts.send_batches, counts.submitted_packets), (9, 73));
+    assert_eq!((counts.gso_batches, counts.gso_packets), (8, 72));
+    f.turn();
+    assert_eq!(f.publish(), (41000, vec![0]));
+    f.device
+        .until(|| {
+            flows[1..].iter().all(|flow| {
+                let sent = if flow.client.port() == 41007 { 1 } else { 18 };
+                flow.endpoint.byte_counters().0.load(Ordering::Relaxed)
+                    == (FIRST.len() + 1 + sent) as u64
+            })
+        })
+        .await;
+    f.close(flows).await;
+}
+
+#[tokio::test]
 async fn resident_limit_preserves_healthy_progress_and_unchecked_fifo() {
     let Some(mut f) = Fixture::wide().await else {
         return;
@@ -536,10 +606,7 @@ async fn resident_limit_preserves_healthy_progress_and_unchecked_fifo() {
 
     // Spend the turn on an earlier TX slot; even a borrower not serviced must settle.
     for _ in 0..TURN {
-        assert!(matches!(
-            f.enqueue(d.client, b"u"),
-            EndpointReservation::Enqueued
-        ));
+        f.enqueue_ready(&d, b"u");
     }
     d.socket.wake();
     f.burst(ca, 4);
@@ -557,8 +624,17 @@ async fn resident_limit_preserves_healthy_progress_and_unchecked_fifo() {
         })
         .await;
 
+    // Two established senders reach the batching cutoff with eight credits left for D.
+    for flow in [&a, &b] {
+        for _ in 0..12 {
+            f.enqueue_ready(flow, b"u");
+        }
+    }
     f.burst(da, 4);
     f.turn();
+    for flow in [&a, &b] {
+        assert_eq!(f.place().with(|n| n.entry(&flow.socket).offered), 12);
+    }
     assert_eq!(f.queued(), 7, "healthy flow must not wait for A/B credit");
     assert_eq!(f.rx_counts(&a), (32, 32));
     assert_eq!(f.rx_counts(&b), (16, 16));
@@ -597,10 +673,7 @@ async fn timeout_waits_for_both_receipts_and_preserves_followup_udp() {
             return;
         };
         let (a, addr) = f.active(41000).await;
-        assert!(matches!(
-            f.enqueue(a.client, b"cancel"),
-            EndpointReservation::Enqueued
-        ));
+        f.enqueue_ready(&a, b"cancel");
         let due = f.submit_before_timeout(&a.socket, true);
         f.service_ready(&a.socket, due);
         let place = f.place();
@@ -617,10 +690,7 @@ async fn timeout_waits_for_both_receipts_and_preserves_followup_udp() {
         f.service_ready(&a.socket, due);
         assert_eq!(a.endpoint.byte_counters().0.load(Ordering::Relaxed), 5);
         assert!(!f.alive.store().has_udp_state(a.endpoint.node_id));
-        assert!(matches!(
-            f.enqueue(a.client, b"next"),
-            EndpointReservation::Enqueued
-        ));
+        f.enqueue_ready(&a, b"next");
         f.device
             .until(|| a.endpoint.byte_counters().0.load(Ordering::Relaxed) == 9)
             .await;
@@ -680,10 +750,7 @@ async fn first_timeout_obeys_the_actual_target_and_stop() {
             ack.unwrap();
             assert_eq!(target, FIRST.len() as i32);
             assert_eq!(a.endpoint.byte_counters().0.load(Ordering::Relaxed), 5);
-            assert!(matches!(
-                f.enqueue(a.client, b"next"),
-                EndpointReservation::Enqueued
-            ));
+            f.enqueue_ready(&a, b"next");
             f.device
                 .until(|| a.endpoint.byte_counters().0.load(Ordering::Relaxed) == 9)
                 .await;
@@ -719,7 +786,7 @@ async fn finished_send_refunds_payload_and_counts_bytes_without_reviving_flow() 
     place.with(|n| {
         while !n.send_drained(&a.socket) {
             assert!(Instant::now() < end);
-            n.flush(None, Instant::now(), &mut None);
+            n.flush(None, Instant::now(), &mut None, &mut Default::default());
             n.harvest(&q);
         }
     });
@@ -778,10 +845,7 @@ pub(super) async fn allocations() {
     let (up, down) = a.endpoint.byte_counters();
     let mut cx = Context::from_waker(Waker::noop());
     for seq in 0..8u8 {
-        assert!(matches!(
-            f.enqueue(a.client, &[seq]),
-            EndpointReservation::Enqueued
-        ));
+        f.enqueue_ready(&a, &[seq]);
         f.peer.send_to(&[seq], addr).unwrap();
         let until = Instant::now() + Duration::from_secs(2);
         let mut published = false;
@@ -790,7 +854,7 @@ pub(super) async fn allocations() {
             assert!(now < until, "warmed ring stalled");
             let reactor = f.reactor();
             let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
-            let more = reactor.service(&mut cx, now);
+            let more = reactor.service(&mut cx, now, &mut Default::default());
             let delta = region.change();
             if seq != 0 {
                 assert_eq!(
@@ -812,13 +876,12 @@ pub(super) async fn allocations() {
             }
             if !more {
                 let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
-                let n = f
-                    .device
-                    .epoll
-                    .as_ref()
-                    .unwrap()
-                    .wait(Some(until), Instant::now(), &mut events)
-                    .unwrap();
+                let n = f.device.epoll.as_ref().unwrap().wait_driver(
+                    Instant::now(),
+                    until,
+                    &mut events,
+                    &mut Default::default(),
+                );
                 for e in &events[..n] {
                     f.device.drivers[0].direct_socket_ready(e.u64, e.events);
                 }

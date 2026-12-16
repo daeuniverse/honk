@@ -2,7 +2,7 @@ use super::*;
 mod burst;
 pub use burst::GeneratedTx;
 
-fn class_index(class: TxClass) -> usize {
+pub(super) fn class_index(class: TxClass) -> usize {
     match class {
         TxClass::Control => 0,
         TxClass::Bulk => 1,
@@ -191,7 +191,7 @@ impl<L> Drop for TxReservation<'_, L> {
         if let Some(prepared) = self.prepared.take()
             && let Err(error) = self.port.cancel_tx_lease(prepared.lease)
         {
-            self.port.counters.invalid += 1;
+            increment(&mut self.port.counters.invalid);
             self.port.close();
             tracing::error!(%error, "failed to cancel unpublished XDP TX");
         }
@@ -242,6 +242,34 @@ impl<L> Port<L> {
         wake: TxBatchWake,
         work: impl FnOnce(&mut Self) -> R,
     ) -> (R, io::Result<()>, bool) {
+        self.batch_exit(wake, KickSite::TxBatch, work)
+    }
+
+    /// Output following this port's receive batch in the same turn. Recheck a late
+    /// FILL request only if the receive pass did not already attempt a wakeup.
+    pub fn transmit_after_rx<R>(
+        &mut self,
+        wake: TxBatchWake,
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> (R, io::Result<()>, bool) {
+        self.batch_exit(wake, KickSite::TxAfterRx, work)
+    }
+
+    /// Same TX publication and wake policy for a batch enclosing RX callbacks.
+    pub fn receive_tx_batch<R>(
+        &mut self,
+        wake: TxBatchWake,
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> (R, io::Result<()>, bool) {
+        self.batch_exit(wake, KickSite::RxBatch, work)
+    }
+
+    fn batch_exit<R>(
+        &mut self,
+        wake: TxBatchWake,
+        site: KickSite,
+        work: impl FnOnce(&mut Self) -> R,
+    ) -> (R, io::Result<()>, bool) {
         assert!(!self.tx_batch_active, "nested Port transmit scope");
         let before = self.counters.submitted;
         if let Some(tx) = &self.rings.tx {
@@ -252,7 +280,11 @@ impl<L> Port<L> {
         let result = work(guard.port);
         guard.port.publish_tx_prefix();
         let active = wake == TxBatchWake::Immediate || !guard.port.closed.get();
-        let rx = if active { guard.port.kick_rx() } else { Ok(()) };
+        let rx = if active {
+            guard.port.kick_rx(site)
+        } else {
+            Ok(())
+        };
         let outstanding = guard.port.counters.submitted != guard.port.counters.completed;
         let deferred = wake == TxBatchWake::DeferUnchanged
             && !guard.port.closed.get()
@@ -262,7 +294,7 @@ impl<L> Port<L> {
             && !deferred
             && (wake == TxBatchWake::Immediate || !guard.port.closed.get())
         {
-            guard.port.kick_tx()
+            guard.port.kick_tx(site)
         } else {
             Ok(())
         };
@@ -327,6 +359,7 @@ impl<L> Port<L> {
         let capacity = FRAME_SIZE - prefix;
         let used = self.tx_used(count).map_err(|error| self.invalid(error))?;
         if !self.tx_chain_credit(class, count, used) {
+            increment(&mut self.tx_counts[class_index(class)].port_would_block);
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "whole TX chain unavailable",
@@ -520,7 +553,8 @@ impl<L> Port<L> {
     fn commit_tx_packet(&mut self, class: TxClass, count: usize) -> io::Result<()> {
         self.tx_free[class_index(class)] -= count;
         self.tx_producer = self.tx_producer.wrapping_add(count as u32);
-        self.counters.submitted += count as u64;
+        self.counters.submitted = self.counters.submitted.saturating_add(count as u64);
+        increment(&mut self.tx_counts[class_index(class)].published);
         self.counters.published();
         if self.tx_batch_active {
             self.tx_unpublished.set(true);
@@ -531,7 +565,7 @@ impl<L> Port<L> {
                 .as_ref()
                 .expect("committed TX")
                 .publish_producer(self.tx_producer);
-            self.kick_tx()
+            self.kick_tx(KickSite::Standalone)
         }
     }
 
@@ -566,11 +600,13 @@ impl<L> Port<L> {
         let used = self.tx_used(1).map_err(|error| self.invalid(error))?;
         let blocked = || io::Error::new(io::ErrorKind::WouldBlock, "single TX frame unavailable");
         if !self.tx_chain_credit(class, 1, used) || self.sidecar.free == NO_TX_OWNER {
+            increment(&mut self.tx_counts[class_index(class)].port_would_block);
             return Err(blocked());
         }
         let lease = match self.ledger.reserve_tx(class) {
             Ok(lease) => lease,
             Err(error @ (LedgerError::NoFrame | LedgerError::NoDescriptor)) => {
+                increment(&mut self.tx_counts[class_index(class)].port_would_block);
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     self.ledger_error("reserve_tx", None, error),
@@ -712,7 +748,7 @@ impl<L> Port<L> {
             let slot = address as usize / FRAME_SIZE - self.config.rx_frames;
             self.tx_free[usize::from(slot >= self.config.control_frames)] += 1;
             self.cq_consumer = self.cq_consumer.wrapping_add(1);
-            self.counters.completed += 1;
+            increment(&mut self.counters.completed);
             completed += 1;
         }
         self.rings.cq.publish_consumer(self.cq_consumer);

@@ -91,64 +91,6 @@ impl LocalShared {
     }
 }
 
-pub(super) struct SlotIndex {
-    active: Box<[Option<(FlowId, usize)>]>,
-    retiring_aliases: FlowIdMap<usize>,
-    len: usize,
-    limit: usize,
-}
-
-impl SlotIndex {
-    fn new(max_slots: usize, frames: usize) -> Self {
-        let limit = max_slots + frames;
-        Self {
-            active: vec![None; max_slots].into_boxed_slice(),
-            retiring_aliases: FlowIdMap::with_capacity_and_hasher(limit, Default::default()),
-            len: 0,
-            limit,
-        }
-    }
-
-    fn active(&self, id: &FlowId) -> Option<&usize> {
-        let (current, index) = self.active.get(id.index())?.as_ref()?;
-        (current == id).then_some(index)
-    }
-
-    pub(super) fn get(&self, id: &FlowId) -> Option<&usize> {
-        self.active(id).or_else(|| self.retiring_aliases.get(id))
-    }
-
-    pub(super) fn insert(&mut self, id: FlowId, index: usize) {
-        assert!(self.len < self.limit, "funded flow metadata full");
-        if let Some((old, old_index)) = self.active[id.index()].replace((id, index)) {
-            // A reused protocol slot can still owe a queued control or an exported frame.
-            assert_ne!(old, id);
-            assert!(self.retiring_aliases.insert(old, old_index).is_none());
-        }
-        self.len += 1;
-    }
-
-    fn move_to_alias(&mut self, id: FlowId) {
-        if let Some(index) = self.active(&id).copied() {
-            self.active[id.index()] = None;
-            assert!(self.retiring_aliases.insert(id, index).is_none());
-        }
-    }
-
-    fn remove(&mut self, id: &FlowId) {
-        if self.active(id).is_some() {
-            self.active[id.index()] = None;
-        } else {
-            assert!(self.retiring_aliases.remove(id).is_some());
-        }
-        self.len -= 1;
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
 enum FlowWork {
     App,
     Protocol(Ready),
@@ -521,18 +463,39 @@ impl PacketDriver {
         }
         self.scope.0.owner_wake.notify_one();
     }
+    // A single CQ holds only this owner's view, and only for non-flow outputs.
+    pub(crate) fn local_completer(&mut self) -> impl FnMut(&mut OutputOwner) -> bool + '_ {
+        let (scope, local) = (&self.scope, &mut self.local);
+        let mut view = None;
+        move |output| {
+            let Some(owner) = local.as_mut() else {
+                return false;
+            };
+            if !scope.same_owner(&output.scope) {
+                return false;
+            }
+            if let Some(queued) = output.queued.take() {
+                output.local_peer.take();
+                let inner = &mut owner.inner;
+                if !inner.local_flow_accounts_output(queued.flow) {
+                    let index = inner.index(queued.lease);
+                    let shared = scope.0.local.get().expect("local output owner");
+                    let retained = view.get_or_insert_with(|| shared.retained.lock());
+                    // Consume the address exactly once; the common release still owns
+                    // the frame, ledger, flow and any remaining physical sidecars.
+                    if let Some(address) = inner.output_peers[index].take()
+                        && retained.unpin_output(index, address)
+                    {
+                        inner.release_output_peer(address);
+                    }
+                }
+                owner.complete(queued, output.bytes.take());
+            }
+            true
+        }
+    }
     pub(crate) fn complete_local(&mut self, output: &mut OutputOwner) -> bool {
-        let Some(owner) = &mut self.local else {
-            return false;
-        };
-        if !self.scope.same_owner(&output.scope) {
-            return false;
-        }
-        if let Some(queued) = output.queued.take() {
-            output.local_peer.take();
-            owner.complete(queued, output.bytes.take());
-        }
-        true
+        self.local_completer()(output)
     }
     #[cfg(test)]
     pub(crate) fn local_direct_attached(
@@ -642,7 +605,6 @@ impl PacketDriver {
             unreachable!()
         };
         shared.stack_present.store(false, Ordering::Release);
-        inner.physical.local_slots = Some(SlotIndex::new(max_slots, frames));
         inner.physical.local_pending = Vec::with_capacity(inner.half_open.len());
         inner.local_peers = Some(LocalPeers::new(
             peers,
@@ -702,7 +664,7 @@ impl PacketDriver {
     }
     pub(in crate::control) fn receive_realm_timed(
         &mut self,
-        packet: &[u8],
+        packet: &PhysicalPacket<'_>,
         ingress_at: Instant,
         service_at: Instant,
         admission: &mut Option<super::super::packet_endpoint::EndpointAdmission>,
@@ -714,7 +676,7 @@ impl PacketDriver {
             return Err(worker_failed());
         }
         owner.prepare_rx(&self.scope, service_at);
-        let source = packet_source(packet);
+        let source = packet.source();
         let shared = self.scope.0.local.get().expect("physical owner");
         let _source_update = shared.source_update(source);
         let budget = &self.scope.0.budget;
@@ -725,7 +687,7 @@ impl PacketDriver {
             .map_or(0, Stack::passive_floor_bytes);
         let result = owner.inner.receive_realm_timed(
             &self.scope,
-            packet,
+            (packet.bytes(), source),
             ingress_at,
             service_at,
             admission,
@@ -863,6 +825,12 @@ impl PacketDriver {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn direct_udp_counters(
+        &self,
+    ) -> Option<crate::control::udp_endpoint::direct::DirectUdpCounters> {
+        self.local.as_ref()?.direct.udp_counts
     }
 
     #[cfg(test)]
@@ -1236,11 +1204,14 @@ impl LocalOwner {
         }
     }
     fn remember_reply_peer(&mut self, route: &ReplyRoute) -> io::Result<()> {
-        if let Some(peer) = &route.peer {
-            if peer.learned() && self.inner.peer_cell(peer.address()).is_none() {
-                return Err(capacity());
+        if let Some(peer) = route.peer.as_ref().filter(|peer| peer.learned()) {
+            let index = self.inner.peer_cell(peer.address()).ok_or_else(capacity)?;
+            if !self.inner.physical.tables.sources[index]
+                .as_ref()
+                .is_some_and(|installed| installed.same_snapshot(peer))
+            {
+                self.inner.remember_peer(peer);
             }
-            self.inner.remember_peer(peer);
         }
         Ok(())
     }
@@ -1269,12 +1240,7 @@ impl LocalOwner {
     }
 
     fn active_slot(&self, id: FlowId) -> Option<usize> {
-        self.inner
-            .physical
-            .local_slots
-            .as_ref()?
-            .active(&id)
-            .copied()
+        self.inner.slot_index.active(&id).copied()
     }
     fn dispatch(&mut self, scope: &PacketScope, now: Instant) -> bool {
         let shared = scope.0.local.get().expect("local owner");
@@ -1616,13 +1582,7 @@ impl LocalOwner {
 
     fn reap_retiring(&mut self, scope: &PacketScope, i: usize) -> bool {
         let id = self.retiring[i];
-        let slots = self
-            .inner
-            .protocol
-            .physical
-            .local_slots
-            .as_mut()
-            .expect("physical aliases");
+        let slots = &mut self.inner.protocol.slot_index;
         let index = slots.get(&id).copied().expect("original retiring index");
         let slot = self.inner.protocol.slots[index]
             .as_ref()
@@ -1737,12 +1697,7 @@ impl LocalOwner {
         if rescan || tx {
             cx.waker().wake_by_ref();
         }
-        let empty = self
-            .inner
-            .physical
-            .local_slots
-            .as_ref()
-            .is_none_or(SlotIndex::is_empty)
+        let empty = self.inner.slot_index.is_empty()
             && self.inner.stack.as_ref().is_none_or(Stack::is_quiescent);
         self.publish_snapshot(local, empty);
         if self.inner.custody.closing
@@ -1873,7 +1828,7 @@ fn sniff_slices(slices: &[io::IoSlice<'_>], done: bool) -> Option<SniffResult> {
 impl PacketDriver {
     pub(crate) fn try_local_established<'a>(
         &mut self,
-        packet: &[u8],
+        packet: &PhysicalPacket<'_>,
         (ingress_at, service_at): (Instant, Instant),
         path: crate::xdp::ReturnPath,
         peers: &'a crate::xdp::worker::PeerAuthority,
@@ -1906,13 +1861,14 @@ impl PacketDriver {
         {
             return Ok(None);
         }
-        let Ok(ip) = wire::parse_ip(packet) else {
+        let Ok(ip) = packet.ip() else {
             return Ok(None);
         };
         if ip.proto != wire::PROTO_TCP {
             return Ok(None);
         }
-        let Ok((hdr, _)) = tcp::parse(&packet[ip.payload]) else {
+        let packet = packet.bytes();
+        let Ok((hdr, _)) = tcp::parse(&packet[ip.payload.clone()]) else {
             return Ok(None);
         };
         if hdr.flags & (tcp::SYN | tcp::ACK | tcp::FIN | tcp::RST) != tcp::ACK {
@@ -1925,13 +1881,7 @@ impl PacketDriver {
         let Some(&id) = owner.tuples.get(&tuple) else {
             return Ok(None);
         };
-        let Some(index) = state
-            .protocol
-            .physical
-            .local_slots
-            .as_ref()
-            .and_then(|slots| slots.active(&id))
-        else {
+        let Some(index) = state.protocol.slot_index.active(&id) else {
             return Ok(None);
         };
         let slot = state.protocol.slots[*index]
@@ -1972,7 +1922,6 @@ impl PacketDriver {
 }
 
 pub(super) struct LocalWindowGrowth {
-    slots: SlotIndex,
     bindings: Box<[Option<Binding>]>,
     tuples: HashMap<(SocketAddr, SocketAddr), FlowId>,
     retiring: Vec<FlowId>,
@@ -1996,12 +1945,7 @@ impl LocalOwner {
         peers: usize,
     ) -> Option<LocalWindowGrowth> {
         if scope.0.local.get()?.window_growth.get().is_some()
-            || self
-                .inner
-                .physical
-                .local_slots
-                .as_ref()
-                .is_some_and(|index| !index.is_empty())
+            || !self.inner.slot_index.is_empty()
             || !self.inner.stack.as_ref()?.is_quiescent()
         {
             return None;
@@ -2018,7 +1962,6 @@ impl LocalOwner {
         let growth = local.reserve(new.checked_sub(old)?)?;
         let overlap = local.reserve(old)?;
         Some(LocalWindowGrowth {
-            slots: SlotIndex::new(self.inner.half_open.len(), frames),
             bindings: (0..slots).map(|_| None).collect(),
             tuples: HashMap::with_capacity(slots),
             retiring: Vec::with_capacity(slots),
@@ -2034,7 +1977,6 @@ impl LocalOwner {
 impl LocalWindowGrowth {
     pub(super) fn install(mut self, owner: &mut LocalOwner, scope: &PacketScope) {
         let shared = scope.0.local.get().expect("local owner startup");
-        owner.inner.physical.local_slots = Some(self.slots);
         owner.bindings = self.bindings;
         owner.tuples = self.tuples;
         owner.retiring = self.retiring;
@@ -2066,11 +2008,8 @@ pub(super) fn window_bytes(
     peers: usize,
     ancillary: usize,
 ) -> Option<usize> {
-    let maps =
-        4 * (size_of::<(FlowId, usize)>() + size_of::<((SocketAddr, SocketAddr), FlowId)>() + 2);
-    let per_slot = maps
+    let per_slot = 4 * (size_of::<((SocketAddr, SocketAddr), FlowId)>() + 1)
         + size_of::<Option<Binding>>()
-        + size_of::<Option<(FlowId, usize)>>()
         + 3 * size_of::<FlowId>();
     slots
         .checked_mul(per_slot + 4 * (size_of::<(IpAddr, usize)>() + 1))?
@@ -2116,6 +2055,15 @@ impl SourceView {
             pending_flows: Vec::with_capacity(pending),
             gateway_outputs,
         }
+    }
+    fn pin_output(&mut self, index: usize, address: IpAddr, obligation: Option<Quote>) {
+        *self.outputs.entry(address.to_canonical()).or_default() += 1;
+        self.gateway_outputs[index] = obligation;
+    }
+    fn unpin_output(&mut self, index: usize, address: IpAddr) -> bool {
+        decrement(&mut self.outputs, address.to_canonical());
+        self.gateway_outputs[index] = None;
+        !self.contains(address)
     }
     fn contains(&self, address: IpAddr) -> bool {
         let address = address.to_canonical();
@@ -2165,7 +2113,13 @@ impl LocalPeers {
             entry.insert(index);
         }
     }
-    fn retains(&self, address: IpAddr) -> bool {
+    fn remove_peer(&mut self, peers: &mut [Option<PeerHold>], address: IpAddr) {
+        if let Some(index) = self.index.remove(&address) {
+            peers[index].take();
+            self.free.push(index);
+        }
+    }
+    pub(super) fn retains(&self, address: IpAddr) -> bool {
         self.tcp.contains_key(&address) || self.view.lock().contains(address)
     }
 }
@@ -2234,12 +2188,7 @@ impl Inner {
         self.release_unused_local_peer(address);
     }
     pub(super) fn local_flow_accounts_output(&self, flow: Option<FlowId>) -> bool {
-        flow.is_some_and(|id| {
-            self.physical
-                .local_slots
-                .as_ref()
-                .is_some_and(|slots| slots.get(&id).is_some())
-        })
+        self.local_peers.is_some() && flow.is_some_and(|id| self.slot_index.get(&id).is_some())
     }
     pub(super) fn pin_gateway_output(
         &mut self,
@@ -2248,9 +2197,7 @@ impl Inner {
         obligation: Option<Quote>,
     ) {
         if let Some(local) = &self.local_peers {
-            let mut view = local.view.lock();
-            *view.outputs.entry(address.to_canonical()).or_default() += 1;
-            view.gateway_outputs[index] = obligation;
+            local.view.lock().pin_output(index, address, obligation);
         } else {
             self.physical.tables.quotes[index] = obligation;
         }
@@ -2264,15 +2211,18 @@ impl Inner {
         if let Some(local) = &self.local_peers {
             if let Some(address) = address
                 && !self.local_flow_accounts_output(flow)
+                && local.view.lock().unpin_output(index, address)
             {
-                let mut view = local.view.lock();
-                decrement(&mut view.outputs, address.to_canonical());
-                view.gateway_outputs[index] = None;
-                drop(view);
-                self.release_unused_local_peer(address);
+                self.release_output_peer(address);
             }
         } else {
             self.physical.tables.quotes[index] = None;
+        }
+    }
+    fn release_output_peer(&mut self, address: IpAddr) {
+        let local = self.local_peers.as_mut().expect("local peer index");
+        if !local.tcp.contains_key(&address) {
+            local.remove_peer(&mut self.protocol.physical.tables.sources, address);
         }
     }
     fn release_unused_local_peer(&mut self, address: IpAddr) {
@@ -2330,9 +2280,7 @@ fn decrement(counts: &mut HashMap<IpAddr, usize>, address: IpAddr) {
 
 fn release_peer(local: &mut LocalPeers, peers: &mut [Option<PeerHold>], address: IpAddr) {
     if local.index.contains_key(&address) && !local.retains(address) {
-        let index = local.index.remove(&address).expect("indexed peer hold");
-        peers[index].take();
-        local.free.push(index);
+        local.remove_peer(peers, address);
     }
 }
 
@@ -2342,12 +2290,6 @@ fn worker_failed() -> io::Error {
 
 #[cfg(test)]
 mod source_work_tests;
-
-fn packet_source(packet: &[u8]) -> Option<IpAddr> {
-    honk_netstack::wire::packet_addresses(packet)
-        .ok()
-        .map(|(source, _)| source)
-}
 
 // Collector reads cannot confuse an obligation being created with a retired source. A panic
 // leaves the exact source pinned along with the failed owner's other unproven obligations.

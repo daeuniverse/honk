@@ -51,6 +51,8 @@ pub(crate) mod local;
 mod physical;
 mod realm;
 mod realm_receive;
+mod slot_index;
+use slot_index::SlotIndex;
 #[cfg(packet_datapath)]
 pub(in crate::control) mod remote;
 #[cfg(packet_datapath)]
@@ -58,7 +60,7 @@ mod tun_direct;
 #[cfg(target_os = "linux")]
 pub(crate) use self::{
     auxiliary::auxiliary_scope,
-    physical::{CAPTURE_WIDE_BULK_FRAMES, FlowIdMap, RealmRxBatch},
+    physical::{CAPTURE_WIDE_BULK_FRAMES, PhysicalPacket, RealmRxBatch},
     realm::{capture_realm_for_workers, capture_tun_realm},
 };
 #[cfg(target_os = "linux")]
@@ -241,6 +243,12 @@ impl DirectRelayFence {
     }
 }
 
+fn packet_source(packet: &[u8]) -> Option<IpAddr> {
+    honk_netstack::wire::packet_addresses(packet)
+        .ok()
+        .map(|(source, _)| source)
+}
+
 struct Shared {
     scope: ScopeId,
     project_dns: bool,
@@ -253,6 +261,8 @@ struct Shared {
     inner: Mutex<ScopeState>,
     // Mirrors only the stack in this mutex, not a physical worker's private Stack.
     stack_present: AtomicBool,
+    // Host binding is one-way. Publish it under the scope lock before handing off the driver.
+    is_host: AtomicBool,
     tcp_capacity_saturated: AtomicBool,
     #[cfg(target_os = "linux")]
     local: OnceLock<Box<local::LocalShared>>,
@@ -477,6 +487,7 @@ struct ProtocolCore {
     cpu_tx_caps: TxCaps,
     next_tx: TxClass,
     slots: Box<[Option<FlowSlot>]>,
+    slot_index: SlotIndex,
     half_open: Box<[Option<(FlowId, HalfOpenHold)>]>,
     pending_closes: usize,
     closed_apps: usize,
@@ -497,6 +508,7 @@ struct ProtocolCore {
 
 struct ScopeFrameLayout {
     config: FrameConfig,
+    max_slots: usize,
     aliases: usize,
     #[cfg(target_os = "linux")]
     peer_capacity: PeerCapacity,
@@ -541,7 +553,9 @@ impl ScopeFrameLayout {
             .checked_mul(frames)
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| invalid("frame storage overflow"))?;
-        let metadata_bytes = aliases.checked_mul(size_of::<Option<FlowSlot>>());
+        let metadata_bytes = aliases
+            .checked_mul(size_of::<Option<FlowSlot>>())
+            .and_then(|n| n.checked_add(SlotIndex::bytes(limits.max_slots, aliases)?));
         #[cfg(target_os = "linux")]
         let metadata_bytes =
             metadata_bytes.and_then(|n| n.checked_add(peer_capacity.bytes(frames)?));
@@ -554,6 +568,7 @@ impl ScopeFrameLayout {
             .ok_or_else(|| invalid("runtime metadata overflow"))?;
         Ok(Self {
             config,
+            max_slots: limits.max_slots,
             aliases,
             #[cfg(target_os = "linux")]
             peer_capacity,
@@ -579,6 +594,7 @@ impl ScopeFrameLayout {
             source_work: Sources::new(self.aliases),
             queue: (0..frame_count).map(|_| None).collect(),
             slots: (0..self.aliases).map(|_| None).collect(),
+            slot_index: SlotIndex::new(self.max_slots, self.aliases),
         }
     }
 }
@@ -591,6 +607,7 @@ struct ScopeFrames {
     source_work: Sources,
     queue: Box<[Option<Queued>]>,
     slots: Box<[Option<FlowSlot>]>,
+    slot_index: SlotIndex,
 }
 
 #[cfg(target_os = "linux")]
@@ -609,6 +626,7 @@ impl ScopeFrames {
         std::mem::swap(&mut self.source_work, &mut inner.custody.source_work);
         std::mem::swap(&mut self.queue, &mut inner.queue);
         std::mem::swap(&mut self.slots, &mut inner.slots);
+        std::mem::swap(&mut self.slot_index, &mut inner.slot_index);
         std::mem::swap(
             &mut self.physical.sources,
             &mut inner.physical.tables.sources,
@@ -752,6 +770,7 @@ impl PacketScope {
             budget,
             auxiliary,
             stack_present: AtomicBool::new(true),
+            is_host: AtomicBool::new(false),
             tcp_capacity_saturated: AtomicBool::new(false),
             inner: Mutex::new(ScopeState::Shared(Inner {
                 custody: Custody {
@@ -779,6 +798,7 @@ impl PacketScope {
                     cpu_tx_caps: caps,
                     next_tx: TxClass::Control,
                     slots: frames.slots,
+                    slot_index: frames.slot_index,
                     half_open,
                     pending_closes: 0,
                     closed_apps: 0,
@@ -959,7 +979,7 @@ impl PacketScope {
                 if inner.custody.source_work.is_host() {
                     return (Rx::Dropped(DropReason::NotForUs), Default::default());
                 }
-                let pending = check_output && inner.pending_source_output(packet);
+                let pending = check_output && inner.pending_source_output(packet_source(packet));
                 #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
                 if inner.host_process.is_some() {
                     return self.receive_process(inner, packet, meta, now, |source| {
@@ -1036,7 +1056,7 @@ impl PacketScope {
                 if inner.custody.source_work.is_host() {
                     return (Rx::Dropped(DropReason::NotForUs), Default::default());
                 }
-                let pending = check_output && inner.pending_source_output(packet);
+                let pending = check_output && inner.pending_source_output(packet_source(packet));
                 let (rx, report) = inner.receive_checked(
                     packet,
                     meta,
@@ -1100,10 +1120,9 @@ impl PacketScope {
                 let syn = stack.poll_accept()?;
                 let pending = inner
                     .protocol
-                    .slots
-                    .iter_mut()
-                    .flatten()
-                    .find(|slot| slot.id == syn.id);
+                    .slot_index
+                    .get(&syn.id)
+                    .and_then(|&i| inner.protocol.slots[i].as_mut());
                 if vacant.is_none() && pending.is_none() {
                     stack.tcp_refuse(syn.id, honk_netstack::Refuse::Drop);
                     return None;
@@ -1133,6 +1152,7 @@ impl PacketScope {
                         accepted: true,
                         ..FlowSlot::new(syn.id, syn.client, syn.original_dst)
                     });
+                    inner.protocol.slot_index.insert(syn.id, vacant);
                     None
                 };
                 let mut flow = FlowIo::new(self.clone(), syn, process, source_mac);
@@ -1449,6 +1469,7 @@ impl Shared {
                 .take()
                 .expect("retirement callback owns exact slot");
             assert_eq!(slot.id, id);
+            inner.slot_index.remove(&id);
             inner.tx_waiters -= usize::from(slot.tx.is_some());
             if let Some(resources) = &inner.custody.resources {
                 resources.retire_tcp(self.worker, id, slot.client, slot.destination);
@@ -1530,6 +1551,7 @@ impl ProtocolCore {
 
     fn quiescent(&self) -> bool {
         self.stack.as_ref().is_none_or(Stack::is_quiescent)
+            && self.slot_index.is_empty()
             && self.slots.iter().all(Option::is_none)
     }
 
@@ -1574,15 +1596,8 @@ impl ProtocolCore {
         }
     }
 
-    // ponytail: bounded linear owner lookup; use a fixed index if measured flow counts need it.
     fn slot_index(&self, id: FlowId) -> Option<usize> {
-        #[cfg(target_os = "linux")]
-        if let Some(indexes) = &self.physical.local_slots {
-            return indexes.get(&id).copied();
-        }
-        self.slots
-            .iter()
-            .position(|slot| slot.as_ref().is_some_and(|slot| slot.id == id))
+        self.slot_index.get(&id).copied()
     }
 
     fn slot(&mut self, id: FlowId) -> Option<&mut FlowSlot> {
@@ -1715,14 +1730,7 @@ impl Inner {
 
         let owner = match report.outcome {
             TcpAccepted(id) | TcpNew(id) if !self.custody.closing && !self.custody.finished => {
-                #[cfg(target_os = "linux")]
-                if let Some(indexes) = &core.physical.local_slots {
-                    return ProtocolCore::receive_from_slot(
-                        report,
-                        indexes.get(&id).and_then(|&i| core.slots[i].as_ref()),
-                    );
-                }
-                core.slots.iter().flatten().find(|slot| slot.id == id)
+                core.slot_index(id).and_then(|i| core.slots[i].as_ref())
             }
             _ => None,
         };
@@ -1789,8 +1797,8 @@ impl Inner {
         Poll::Pending
     }
 
-    fn pending_source_output(&self, packet: &[u8]) -> bool {
-        let Ok((address, _)) = honk_netstack::wire::packet_addresses(packet) else {
+    fn pending_source_output(&self, source: Option<IpAddr>) -> bool {
+        let Some(address) = source else {
             return false;
         };
         self.protocol
@@ -2280,6 +2288,7 @@ impl Drop for PacketOwner {
 )]
 pub(crate) enum MaterializedOutput {
     Idle,
+    ScopeCreditExhausted,
     Closed,
     CpuQueuePending,
     Packet(DirectOutput),
@@ -2494,7 +2503,7 @@ impl PacketDriver {
             return Ok(MaterializedOutput::CpuQueuePending);
         }
         let Some(lease) = inner.reserve_output(class)? else {
-            return Ok(MaterializedOutput::Idle);
+            return Ok(MaterializedOutput::ScopeCreditExhausted);
         };
         let mut reservation = OutputReservation {
             inner,
@@ -2553,7 +2562,7 @@ impl PacketDriver {
                 .and_then(Option::as_ref)
                 .filter(|hold| hold.learned())
                 .map(|hold| hold.original_path());
-            let local_peer = if reservation.inner.physical.local_slots.is_some() {
+            let local_peer = if reservation.inner.local_peers.is_some() {
                 reservation
                     .inner
                     .physical

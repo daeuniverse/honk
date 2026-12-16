@@ -42,12 +42,15 @@ use crate::control::{
     ControlPlane,
     netstack::{
         CAPTURE_WIDE_BULK_FRAMES, DirectRelayFence, MaterializedOutput, OutputLease, OutputOwner,
-        PacketDriver, PacketRealm, PacketScope, capture_realm_for_workers,
+        PacketDriver, PacketRealm, PacketScope, PhysicalPacket, capture_realm_for_workers,
     },
     packet_endpoint::{PacketEndpointOwner, PacketEndpoints, PacketReceive},
 };
 use crate::netlink::addresses::{AddressObserver, AddressState};
-use crate::stats::xdp::{Diagnostics, Lifecycle, QueueObservation};
+use crate::stats::xdp::{
+    Diagnostics, Handoff, IngressEdges, Lifecycle, PortSample, ProtocolCounts, QueueObservation,
+    TxEdges, WorkerEdges,
+};
 use anyhow::{Context as _, ensure};
 use gateway::{GatewayPolicy, GatewayPublisher, GatewayReload, HoldCollector, ZoneAdmission};
 use honk_config::{

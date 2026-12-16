@@ -459,7 +459,10 @@ pub(in crate::xdp::tests) async fn real_cq(
         assert!(send.as_mut().poll(&mut cx).is_pending());
         sends.push(send);
     }
-    let (work, kick) = port.transmit_batch(|port| realm.transmit_udp_replies(port, ifindex, 3));
+    let mut edges = TxEdges::default();
+    let (work, kick) =
+        port.transmit_batch(|port| realm.transmit_udp_replies(port, ifindex, 3, &mut edges));
+    assert_eq!(edges.emitted, 2);
     assert_eq!(work?, (2, false));
     kick?;
     assert_eq!(
@@ -477,7 +480,8 @@ pub(in crate::xdp::tests) async fn real_cq(
         sends[1].as_mut().poll(&mut cx),
         Poll::Ready(Ok(6))
     ));
-    let (work, kick) = port.transmit_batch(|port| realm.transmit_udp_replies(port, ifindex, 1));
+    let (work, kick) =
+        port.transmit_batch(|port| realm.transmit_udp_replies(port, ifindex, 1, &mut edges));
     assert_eq!(work?, (0, false));
     kick?;
     assert!(sends[2].as_mut().poll(&mut cx).is_pending());
@@ -498,8 +502,8 @@ pub(in crate::xdp::tests) async fn real_cq(
             }
         }
         if target == 2 {
-            let (work, kick) =
-                port.transmit_batch(|port| realm.transmit_udp_replies(port, ifindex, 1));
+            let (work, kick) = port
+                .transmit_batch(|port| realm.transmit_udp_replies(port, ifindex, 1, &mut edges));
             assert_eq!(work?, (1, false));
             kick?;
             assert!(matches!(

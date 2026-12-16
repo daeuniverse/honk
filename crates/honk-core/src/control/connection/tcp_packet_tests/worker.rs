@@ -1,5 +1,7 @@
 use super::*;
-use crate::control::netstack::{CAPTURE_MEMORY, PacketDriver, capture_realm, capture_tun_realm};
+use crate::control::netstack::{
+    CAPTURE_MEMORY, PacketDriver, PhysicalPacket, capture_realm, capture_tun_realm,
+};
 use crate::control::packet_endpoint::{PacketEndpointOwner, PacketEndpoints};
 use crate::test_support::{Socks5Relay, socks5_chain, socks5_relay};
 use crate::xdp::{ReturnPath, worker::PeerAuthority};
@@ -104,7 +106,7 @@ impl WorkerWire {
             if let Some(peers) = &self.peers {
                 self.endpoints.receive_local_on_timed(
                     &mut self.driver,
-                    &packet[..len],
+                    &PhysicalPacket::parse(&packet[..len]),
                     now,
                     now,
                     false,
@@ -192,11 +194,12 @@ async fn physical_tcp_routes_and_sniffs_with_the_first_syn_mac() -> anyhow::Resu
                 ..LAN_PATH
             };
             let learn = |source, pending| peers.retain(scope.scope(), source, path, now, pending);
+            let packet = PhysicalPacket::parse(syn);
             let (rx, _, _) = match &mut driver {
                 Some(driver) => {
-                    driver.receive_realm_timed(syn, now, now, &mut None, false, learn)?
+                    driver.receive_realm_timed(&packet, now, now, &mut None, false, learn)?
                 }
-                None => scope.receive_realm_timed(syn, now, now, &mut None, false, learn)?,
+                None => scope.receive_realm_timed(&packet, now, now, &mut None, false, learn)?,
             };
             assert_eq!(rx, honk_netstack::Rx::Consumed);
         }

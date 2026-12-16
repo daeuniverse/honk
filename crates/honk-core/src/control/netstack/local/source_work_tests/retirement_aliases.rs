@@ -87,10 +87,11 @@ async fn time_wait_and_output_return_fence_reused_flow_slots() {
         assert_ne!(id, replacement);
         {
             let local = driver.local.as_ref().unwrap();
-            let slots = local.inner.physical.local_slots.as_ref().unwrap();
+            local.inner.assert_slot_index();
+            let slots = &local.inner.protocol.slot_index;
             assert!(slots.active(&id).is_none());
             assert!(slots.active(&replacement).is_some());
-            assert_eq!(slots.retiring_aliases.contains_key(&id), !cq_first);
+            assert_eq!(slots.is_alias(&id), !cq_first);
             assert_eq!(slots.get(&id).is_some(), !cq_first);
             assert_ne!(slots.get(&id), slots.get(&replacement));
         }
@@ -107,6 +108,10 @@ async fn time_wait_and_output_return_fence_reused_flow_slots() {
         driver.finish_turn(&mut cx, now);
         shared.deliver_callbacks();
         assert_eq!(callbacks.load(Ordering::Relaxed), 1);
+        let inner = &driver.local.as_ref().unwrap().inner;
+        inner.assert_slot_index();
+        assert_eq!(inner.slot_index(id), None);
+        assert!(inner.slot_index.active(&replacement).is_some());
         assert!(scope.retains_tcp(client, destination));
         assert!(matches!(
             pin!(stale.wait()).poll(&mut cx),

@@ -30,12 +30,7 @@ fn peer_ack(
     now: Instant,
 ) {
     let packet = input(client, destination, CLIENT_NEXT, ack, tcp::ACK, b"");
-    let scope = driver.scope();
-    let (rx, report, work) = driver
-        .receive_realm_timed(&packet, now, now, &mut None, false, |source, pending| {
-            authority.retain(scope, source, path(), now, pending)
-        })
-        .unwrap();
+    let (rx, report, work) = receive_with_work(driver, authority, &packet, now);
     assert_eq!(rx, Rx::Consumed, "ACK for {client}");
     assert!(report.taken_over && work.is_none(), "ACK for {client}");
 }

@@ -236,7 +236,7 @@ impl Device {
         loop {
             let now = Instant::now();
             assert!(now < deadline, "missing ring EPOLLIN");
-            let count = epoll.wait(Some(deadline), now, &mut events).unwrap();
+            let count = epoll.wait_driver(now, deadline, &mut events, &mut Default::default());
             if let Some(event) = events[..count]
                 .iter()
                 .find(|e| e.u64 == tag | ring::TOKEN && e.events & libc::EPOLLIN as u32 != 0)
@@ -657,7 +657,29 @@ pub(in crate::control) async fn run_exchange(
         .await;
     let (n, same) = peer.recv_from(&mut buf).await.unwrap();
     assert_eq!((&buf[..n], same), (b"again".as_slice(), addr));
-    if queues != 0 {
+    if queues == 0 {
+        let before = device.drivers[0].direct_udp_counters().unwrap();
+        assert_eq!(before.submitted_packets, 4);
+        assert_eq!(
+            before.gso_packets, 0,
+            "unequal heads and empty datagrams are not GSO"
+        );
+        let batch = [b"abc".as_slice(), b"def", b"!"];
+        for payload in batch {
+            assert!(matches!(enqueue(payload), EndpointReservation::Enqueued));
+        }
+        device
+            .until(|| endpoint.byte_counters().0.load(Ordering::Relaxed) == 25)
+            .await;
+        let after = device.drivers[0].direct_udp_counters().unwrap();
+        assert_eq!(after.send_batches - before.send_batches, 1);
+        assert_eq!(after.submitted_packets - before.submitted_packets, 3);
+        assert_eq!((after.gso_batches, after.gso_packets), (1, 3));
+        for payload in batch {
+            let (n, from) = peer.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], from), (payload, addr));
+        }
+    } else {
         let prepare = device.drivers[device.index]
             .write_tun(Instant::now(), TxClass::Control, |_, _, _| {
                 panic!("no TCP input yet")
@@ -964,20 +986,19 @@ async fn blocked_worker_exchange() {
             for errno in [libc::EAGAIN, libc::EBUSY] {
                 foreign.send_to(b"backoff", addr).unwrap();
                 let now = Instant::now();
-                let n = poll
-                    .wait(Some(now + Duration::from_secs(2)), now, &mut events)
-                    .unwrap();
+                let due = now + Duration::from_secs(2);
+                let n = poll.wait_driver(now, due, &mut events, &mut Default::default());
                 assert!(events[..n].iter().any(|e| e.u64 == tag));
                 place.with(|r| {
                     r.readable = false;
                     r.inject_drive_error(now, errno);
-                    r.prepare(now + Duration::from_micros(999));
+                    r.prepare(now + Duration::from_micros(999), &mut Default::default());
                     assert_eq!(
                         poll.poll_nonblocking(&mut events).unwrap(),
                         0,
                         "ring watch stayed readable during RetryAt"
                     );
-                    r.prepare(now + Duration::from_millis(1));
+                    r.prepare(now + Duration::from_millis(1), &mut Default::default());
                 });
                 let n = poll.poll_nonblocking(&mut events).unwrap();
                 assert!(
@@ -1000,7 +1021,8 @@ async fn blocked_worker_exchange() {
                         let call = fs::read_to_string(task.join("syscall")).unwrap();
                         let mut words = call.split_whitespace();
                         let nr = words.next().and_then(|n| n.parse::<libc::c_long>().ok());
-                        let is_wait = nr == Some(libc::SYS_epoll_pwait);
+                        let is_wait =
+                            matches!(nr, Some(libc::SYS_epoll_pwait | libc::SYS_epoll_pwait2));
                         #[cfg(any(
                             target_arch = "x86_64",
                             target_arch = "x86",

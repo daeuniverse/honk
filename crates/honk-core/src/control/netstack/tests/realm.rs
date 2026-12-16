@@ -4,6 +4,12 @@ use crate::xdp::{
     worker::{PeerAuthority, PeerPathChanged},
 };
 
+async fn shutdown_owners(owners: Vec<PacketOwner>) {
+    for owner in owners {
+        owner.shutdown().await;
+    }
+}
+
 fn client_for(realm: &PacketRealm, worker: usize) -> SocketAddr {
     let destination = "203.0.113.9:443".parse().unwrap();
     (40000..50000)
@@ -45,6 +51,8 @@ fn tun_realm_partitions_and_refunds_its_capture_budget() {
             let ledger = inner.ledger.drain_state();
             assert_eq!(ledger.control_free, share(CAPTURE_CONTROL_FRAMES));
             assert_eq!(ledger.bulk_free, bulk_per_queue);
+            inner.assert_slot_index();
+            assert_eq!(inner.slot_index.max_slots(), share(1024));
             assert_eq!(inner.waiters.len(), share(256));
             assert_eq!(
                 inner.slots.len(),
@@ -188,9 +196,7 @@ async fn tun_shards_keep_tcp_owner_through_time_wait_and_quoted_output() {
         old_ack.release();
         assert!(selected.retains_tcp(client, destination));
         drop(replacement);
-        for owner in owners {
-            owner.shutdown().await;
-        }
+        shutdown_owners(owners).await;
         drop(realm);
         assert_eq!(budget.used(), 0);
     }
@@ -294,9 +300,7 @@ async fn tun_shards_keep_udp_client_affinity_and_share_pending_bytes() {
             "one 512 KiB pending ceiling for {queues} owners"
         );
         drop(sender);
-        for owner in owners {
-            owner.shutdown().await;
-        }
+        shutdown_owners(owners).await;
         drop(realm);
         assert_eq!(budget.used(), 0);
     }
@@ -385,18 +389,107 @@ async fn tun_sharded_write_retries_shared_icmp_and_eagain_keeps_the_record() {
         assert_eq!(shared.icmp.lock().1, clock);
     }
     drop(drivers);
-    for owner in owners {
-        owner.shutdown().await;
+    shutdown_owners(owners).await;
+}
+
+#[tokio::test]
+async fn slot_index_nonlocal_admission_keeps_peer_with_shared_output() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let now = Instant::now();
+    let (realm, owners) = capture_realm(1280, 1, 16, 1, 1, &budget).unwrap();
+    let scope = realm.owner(0).unwrap();
+    let peers = PeerAuthority::test_open(&budget);
+    let path = receive_physical_syn(&realm, &peers, now);
+    let (id, index) = {
+        let inner = scope.0.protocol().unwrap();
+        assert!(inner.local_peers.is_none());
+        assert!(
+            inner.physical.local_pending.is_empty(),
+            "shared SYN entered local_pending"
+        );
+        inner.assert_slot_index();
+        let (index, slot) = inner
+            .slots
+            .iter()
+            .enumerate()
+            .find_map(|(i, slot)| Some((i, slot.as_ref()?)))
+            .unwrap();
+        assert!(!slot.accepted);
+        assert_eq!(inner.pending_routing, 1);
+        assert!(!inner.local_flow_accounts_output(Some(slot.id)));
+        (slot.id, index)
+    };
+    let (_, io) = scope.poll_accept().unwrap();
+    assert_eq!(io.flow_id(), id);
+    assert_shared_slots(scope, &[id]);
+    {
+        let inner = scope.0.protocol().unwrap();
+        assert_eq!(inner.slot_index(id), Some(index));
+        assert!(inner.slots[index].as_ref().unwrap().accepted);
+        assert_eq!(inner.pending_routing, 0);
+    }
+    let mut driver = owners[0].hand_off();
+    driver.begin_turn(now);
+    let out = materialized(&mut driver, now, TxClass::Control, &mut [0; 1280]);
+    assert_eq!(out.owner.flow_id(), Some(id));
+    assert!(out.owner.local_peer.is_none());
+    let frame = {
+        let inner = scope.0.protocol().unwrap();
+        let frame = inner.index(out.owner.queued.unwrap().lease);
+        let hold = inner.physical.tables.holds[frame].as_ref().unwrap();
+        assert_eq!(hold.original_path(), path);
+        frame
+    };
+    drop(out);
+    assert!(scope.0.protocol().unwrap().physical.tables.holds[frame].is_none());
+    drop(io);
+    scope.shutdown(true);
+    driver.finish_turn(&mut context(), now);
+    assert_shared_slots(scope, &[]);
+    drop((driver, realm, owners, peers));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn slot_index_tun_admission_never_enqueues_local_work() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    for queues in [1, 2] {
+        let (realm, owners) = capture_tun_realm(1280, queues, TxCaps::NONE, &budget).unwrap();
+        let scope = realm.owner(0).unwrap();
+        let now = Instant::now();
+        let client = "10.0.0.2:40000".parse().unwrap();
+        let (rx, report) = scope.receive_admitted_with_source(
+            &segment(client, 100, 0, tcp::SYN, &[]),
+            now,
+            &mut None,
+            false,
+            |_, _| true,
+        );
+        assert_eq!(rx, Rx::Consumed);
+        assert!(report.taken_over);
+        let (syn, flow) = scope.poll_accept().unwrap();
+        assert_shared_slots(scope, &[syn.id]);
+        let mut driver = owners[0].hand_off();
+        driver.begin_turn(now);
+        let mut packet = vec![0; u16::MAX as usize];
+        let out = materialized(&mut driver, now, TxClass::Control, &mut packet);
+        assert!(out.owner.local_peer.is_none());
+        assert_eq!(out.owner.flow_id(), Some(syn.id));
+        drop((flow, out));
+        scope.shutdown(true);
+        driver.finish_turn(&mut context(), now);
+        assert_shared_slots(scope, &[]);
+        drop((driver, realm, owners));
+        assert_eq!(budget.used(), 0);
     }
 }
 
-fn physical_synack(
+fn receive_physical_syn(
     realm: &PacketRealm,
     peers: &Arc<PeerAuthority>,
     now: Instant,
-) -> (ReturnPath, FlowIo, OutputLease) {
+) -> ReturnPath {
     let scope = realm.owner(0).unwrap();
-    let client = client_for(realm, 0);
     let path = ReturnPath {
         realm: 1,
         device: 0,
@@ -405,16 +498,97 @@ fn physical_synack(
         vlan_proto: [0x8100, 0],
         vlan_count: 1,
     };
+    let client = client_for(realm, 0);
     let syn = segment(client, 100, 0, tcp::SYN, &[]);
-    scope
-        .receive_realm_timed(&syn, now, now, &mut None, false, |source, _| {
-            peers.retain(scope.scope(), source, path, now, false)
-        })
+    let (rx, report, _) = scope
+        .receive_realm_timed(
+            &PhysicalPacket::parse(&syn),
+            now,
+            now,
+            &mut None,
+            false,
+            |source, _| peers.retain(scope.scope(), source, path, now, false),
+        )
         .unwrap();
+    assert_eq!(rx, Rx::Consumed);
+    assert!(report.taken_over);
     scope.after_receive();
+    path
+}
+
+fn physical_synack(
+    realm: &PacketRealm,
+    peers: &Arc<PeerAuthority>,
+    now: Instant,
+) -> (ReturnPath, FlowIo, OutputLease) {
+    let scope = realm.owner(0).unwrap();
+    let path = receive_physical_syn(realm, peers, now);
     let (_, flow) = scope.poll_accept().unwrap();
     scope.drive(now);
     (path, flow, output(scope))
+}
+
+#[tokio::test]
+async fn direct_fragment_on_non_reassembly_owner_still_counts_a_fragment_drop() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (realm, owners) = capture_realm(1280, 1, 16, 2, 1, &budget).unwrap();
+    let scope = realm.owner(1).unwrap();
+    let fragments = crate::xdp::routing_input::test_fragments();
+    let packet = PhysicalPacket::parse(&fragments[0]);
+    let now = Instant::now();
+    let (rx, report, work) = scope
+        .receive_realm_timed(&packet, now, now, &mut None, true, |_, _| {
+            panic!("misplaced fragment acquired a peer")
+        })
+        .unwrap();
+    assert_eq!(rx, Rx::Dropped(DropReason::Fragment));
+    assert_eq!(
+        scope.stats().unwrap().drops[DropReason::Fragment as usize],
+        1
+    );
+    assert_eq!(report, Default::default());
+    assert!(work.is_none());
+    shutdown_owners(owners).await;
+}
+
+fn physical_tcp_rx(
+    scope: &PacketScope,
+    peers: &Arc<PeerAuthority>,
+    path: ReturnPath,
+    bytes: &[u8],
+    ingress: Instant,
+    service: Instant,
+) -> bool {
+    let packet = PhysicalPacket::parse(bytes);
+    let (_, report, _) = scope
+        .receive_realm_timed(
+            &packet,
+            ingress,
+            service,
+            &mut None,
+            false,
+            |source, pending| peers.retain(scope.scope(), source, path, ingress, pending),
+        )
+        .unwrap();
+    scope.after_receive();
+    report.qualified_rx
+}
+
+fn clear_handshake_timers(scope: &PacketScope, flow: &FlowIo, now: Instant) -> Instant {
+    flow.mark_rx_admitted();
+    let now = now + honk_netstack::MAX_DEFERRED;
+    scope.drive(now);
+    while let Poll::Ready(Some(output)) = scope.poll_output(&mut context()) {
+        output.release();
+    }
+    now
+}
+
+fn corrupt_tcp(packet: &[u8]) -> Vec<u8> {
+    let mut corrupt = packet.to_vec();
+    let offset = wire::parse_ip(packet).unwrap().payload.start;
+    corrupt[offset + 16] ^= 1;
+    corrupt
 }
 
 #[tokio::test]
@@ -429,68 +603,34 @@ async fn physical_tcp_batch_checks_each_ack_and_flushes_before_reset() {
     let server = decode(&reply).0.seq.wrapping_add(1);
     reply.release();
     let ack = segment(client, 101, server, tcp::ACK, &[]);
-    let slow = |packet: &[u8], ingress_at, service_at| {
-        let (_, report, _) = scope
-            .receive_realm_timed(
-                packet,
-                ingress_at,
-                service_at,
-                &mut None,
-                false,
-                |source, pending| peers.retain(scope.scope(), source, path, ingress_at, pending),
-            )
-            .unwrap();
-        scope.after_receive();
-        report.qualified_rx
+    let slow = |packet: &[u8], ingress, service| {
+        physical_tcp_rx(scope, &peers, path, packet, ingress, service)
     };
     assert!(!slow(&ack, now, now));
-    flow.mark_rx_admitted();
-    // Clear retired handshake timers before arming the independent SYN-ACK deadline below.
-    let now = now + honk_netstack::MAX_DEFERRED;
-    scope.drive(now);
-    while let Poll::Ready(Some(reply)) = scope.poll_output(&mut context()) {
-        reply.release();
-    }
+    let now = clear_handshake_timers(scope, &flow, now);
     let before = scope.stats().unwrap().rx_packets;
-    let mut batch = None;
-    let admitted = || {
-        assert!(scope.0.inner.try_lock().is_none());
-        true
+    let receive = |batch: &mut _, bytes: &[u8], path, service, allow| {
+        let packet = PhysicalPacket::parse(bytes);
+        RealmRxBatch::receive(batch, scope, &packet, (now, service), path, &peers, || {
+            assert!(scope.0.inner.try_lock().is_none());
+            allow
+        })
     };
-    let accepted =
-        RealmRxBatch::receive(&mut batch, scope, &ack, (now, now), path, &peers, admitted).unwrap();
+    let mut batch = None;
+    let accepted = receive(&mut batch, &ack, path, now, true).unwrap();
     assert!(accepted.qualified_rx && accepted.taken_over);
     assert_eq!(accepted.source.unwrap().tcp_flags, Some(tcp::ACK));
     assert!(scope.0.inner.try_lock().is_none());
+    assert_eq!(receive(&mut batch, &ack, path, now, true), Some(accepted));
+    let corrupt = corrupt_tcp(&ack);
     assert_eq!(
-        RealmRxBatch::receive(&mut batch, scope, &ack, (now, now), path, &peers, admitted),
-        Some(accepted)
-    );
-    let mut corrupt = ack.clone();
-    let offset = wire::parse_ip(&ack).unwrap().payload.start;
-    corrupt[offset + 16] ^= 1;
-    assert_eq!(
-        RealmRxBatch::receive(
-            &mut batch,
-            scope,
-            &corrupt,
-            (now, now),
-            path,
-            &peers,
-            admitted
-        ),
+        receive(&mut batch, &corrupt, path, now, true),
         Some(Default::default())
     );
     let moved = ReturnPath { device: 1, ..path };
-    assert_eq!(
-        RealmRxBatch::receive(&mut batch, scope, &ack, (now, now), moved, &peers, admitted),
-        None
-    );
+    assert_eq!(receive(&mut batch, &ack, moved, now, true), None);
     let rst = segment(client, 101, server, tcp::RST, &[]);
-    assert_eq!(
-        RealmRxBatch::receive(&mut batch, scope, &rst, (now, now), path, &peers, admitted),
-        None
-    );
+    assert_eq!(receive(&mut batch, &rst, path, now, true), None);
     drop(batch);
     assert_eq!(scope.stats().unwrap().rx_packets - before, 3);
 
@@ -509,67 +649,21 @@ async fn physical_tcp_batch_checks_each_ack_and_flushes_before_reset() {
         (other.port(), tcp::SYN | tcp::ACK)
     );
     synack.release();
-    let due = scope
-        .0
-        .protocol()
-        .unwrap()
-        .stack
-        .as_ref()
-        .unwrap()
-        .poll_timeout()
-        .unwrap();
+    let deadline = || {
+        let inner = scope.0.protocol().unwrap();
+        inner.stack.as_ref().unwrap().poll_timeout()
+    };
+    let due = deadline().unwrap();
     assert!(due > now);
     let mut batch = None;
     let early = due - Duration::from_nanos(1);
-    assert_eq!(
-        RealmRxBatch::receive(
-            &mut batch,
-            scope,
-            &ack,
-            (now, early),
-            path,
-            &peers,
-            admitted
-        ),
-        Some(accepted)
-    );
-    let denied = || {
-        assert!(scope.0.inner.try_lock().is_none());
-        false
-    };
-    assert_eq!(
-        RealmRxBatch::receive(&mut batch, scope, &ack, (now, early), path, &peers, denied),
-        None
-    );
+    assert_eq!(receive(&mut batch, &ack, path, early, true), Some(accepted));
+    assert_eq!(receive(&mut batch, &ack, path, early, false), None);
     drop(batch.take());
     assert!(slow(&ack, now, early));
-    assert_eq!(
-        scope
-            .0
-            .protocol()
-            .unwrap()
-            .stack
-            .as_ref()
-            .unwrap()
-            .poll_timeout(),
-        Some(due)
-    );
-    assert_eq!(
-        RealmRxBatch::receive(
-            &mut batch,
-            scope,
-            &ack,
-            (now, early),
-            path,
-            &peers,
-            admitted
-        ),
-        Some(accepted)
-    );
-    assert_eq!(
-        RealmRxBatch::receive(&mut batch, scope, &ack, (now, due), path, &peers, admitted),
-        None
-    );
+    assert_eq!(deadline(), Some(due));
+    assert_eq!(receive(&mut batch, &ack, path, early, true), Some(accepted));
+    assert_eq!(receive(&mut batch, &ack, path, due, true), None);
     drop(batch);
     assert!(slow(&ack, now, due));
     scope.drive(due);
@@ -583,9 +677,7 @@ async fn physical_tcp_batch_checks_each_ack_and_flushes_before_reset() {
     assert!(slow(&rst, now, due));
     drop(waiting);
     drop(flow);
-    for owner in owners {
-        owner.shutdown().await;
-    }
+    shutdown_owners(owners).await;
 }
 
 #[tokio::test]
@@ -603,34 +695,18 @@ async fn physical_tcp_batch_preserves_exported_output() {
         let server = decode(&synack).0.seq.wrapping_add(1);
         let client = flow.peer_addr();
         let ack = segment(client, 101, server, tcp::ACK, &[]);
-        scope
-            .receive_realm_timed(&ack, now, now, &mut None, false, |source, pending| {
-                peers.retain(scope.scope(), source, path, now, pending)
-            })
-            .unwrap();
-        scope.after_receive();
-        flow.mark_rx_admitted();
-        let now = now + honk_netstack::MAX_DEFERRED;
-        scope.drive(now);
-        while let Poll::Ready(Some(output)) = scope.poll_output(&mut context()) {
-            output.release();
-        }
+        physical_tcp_rx(scope, &peers, path, &ack, now, now);
+        let now = clear_handshake_timers(scope, &flow, now);
 
         let data = segment(client, 101, server, tcp::ACK, b"data");
         let receive = |path| {
+            let packet = PhysicalPacket::parse(&data);
+            let at = (now, now);
             if workers == 1 {
-                RealmRxBatch::receive(&mut None, scope, &data, (now, now), path, &peers, || true)
+                RealmRxBatch::receive(&mut None, scope, &packet, at, path, &peers, || true)
             } else {
-                RealmRxBatch::receive_sharded(
-                    &mut None,
-                    scope,
-                    &data,
-                    (now, now),
-                    path,
-                    &peers,
-                    || true,
-                )
-                .unwrap()
+                RealmRxBatch::receive_sharded(&mut None, scope, &packet, at, path, &peers, || true)
+                    .unwrap()
             }
         };
         scope
@@ -685,9 +761,7 @@ async fn physical_tcp_batch_preserves_exported_output() {
         ));
         assert_eq!(buf.filled(), b"data");
         drop(flow);
-        for owner in owners {
-            owner.shutdown().await;
-        }
+        shutdown_owners(owners).await;
     }
 }
 
@@ -703,18 +777,8 @@ async fn physical_tcp_batch_retries_moved_peer_with_pending_output_once() {
         let server = decode(&synack).0.seq.wrapping_add(1);
         let client = flow.peer_addr();
         let ack = segment(client, 101, server, tcp::ACK, &[]);
-        scope
-            .receive_realm_timed(&ack, now, now, &mut None, false, |source, pending| {
-                peers.retain(scope.scope(), source, path, now, pending)
-            })
-            .unwrap();
-        scope.after_receive();
-        flow.mark_rx_admitted();
-        let now = now + honk_netstack::MAX_DEFERRED;
-        scope.drive(now);
-        while let Poll::Ready(Some(output)) = scope.poll_output(&mut context()) {
-            output.release();
-        }
+        physical_tcp_rx(scope, &peers, path, &ack, now, now);
+        let now = clear_handshake_timers(scope, &flow, now);
         assert!(matches!(
             std::pin::Pin::new(&mut flow).poll_write(&mut context(), b"pending"),
             Poll::Ready(Ok(7))
@@ -726,17 +790,19 @@ async fn physical_tcp_batch_retries_moved_peer_with_pending_output_once() {
         let before = scope.stats().unwrap();
         let foreign_peers = PeerAuthority::test_open(&budget);
         let mut batch = None;
-        let warm = RealmRxBatch::receive_sharded(
-            &mut batch,
-            scope,
-            &ack,
-            (now, now),
-            path,
-            &peers,
-            || true,
-        )
-        .unwrap()
-        .unwrap();
+        let mut receive = |bytes: &[u8], authority| {
+            let packet = PhysicalPacket::parse(bytes);
+            RealmRxBatch::receive_sharded(
+                &mut batch,
+                scope,
+                &packet,
+                (now, now),
+                path,
+                authority,
+                || true,
+            )
+        };
+        let warm = receive(&ack, peers.as_ref()).unwrap().unwrap();
         assert!(warm.qualified_rx);
         let source = warm.source.unwrap();
         let moved = ReturnPath {
@@ -757,46 +823,14 @@ async fn physical_tcp_batch_retries_moved_peer_with_pending_output_once() {
         );
 
         let data = segment(client, 101, server, tcp::ACK, b"data");
-        let mut corrupt = data.clone();
-        let offset = wire::parse_ip(&data).unwrap().payload.start;
-        corrupt[offset + 16] ^= 1;
         assert_eq!(
-            RealmRxBatch::receive_sharded(
-                &mut batch,
-                scope,
-                &corrupt,
-                (now, now),
-                path,
-                &peers,
-                || true
-            ),
+            receive(&corrupt_tcp(&data), &peers),
             Ok(Some(Default::default()))
         );
-        let refused = RealmRxBatch::receive_sharded(
-            &mut batch,
-            scope,
-            &data,
-            (now, now),
-            path,
-            &foreign_peers,
-            || true,
-        )
-        .unwrap()
-        .unwrap();
+        let refused = receive(&data, &foreign_peers).unwrap().unwrap();
         assert_eq!(refused.source, Some(source));
         assert!(!refused.taken_over && !refused.qualified_rx);
-        assert_eq!(
-            RealmRxBatch::receive_sharded(
-                &mut batch,
-                scope,
-                &data,
-                (now, now),
-                path,
-                &peers,
-                || true
-            ),
-            Err(PeerPathChanged)
-        );
+        assert_eq!(receive(&data, &peers), Err(PeerPathChanged));
         drop(batch.take());
         let after_batch = scope.stats().unwrap();
         assert_eq!(after_batch.rx_packets, before.rx_packets + 3);
@@ -815,12 +849,19 @@ async fn physical_tcp_batch_retries_moved_peer_with_pending_output_once() {
         let previous = scope.peer_hold(client.ip()).unwrap();
         assert_eq!(previous.original_path(), path);
         let (rx, report, _) = scope
-            .receive_realm_timed(&data, now, now, &mut None, true, |source, pending| {
-                assert!(pending, "unmaterialized TCP output still owns the old path");
-                let authoritative = peers.retain(scope.scope(), source, path, now, pending)?;
-                assert_eq!(authoritative.original_path(), moved);
-                Some(previous.clone())
-            })
+            .receive_realm_timed(
+                &PhysicalPacket::parse(&data),
+                now,
+                now,
+                &mut None,
+                true,
+                |source, pending| {
+                    assert!(pending, "unmaterialized TCP output still owns the old path");
+                    let authoritative = peers.retain(scope.scope(), source, path, now, pending)?;
+                    assert_eq!(authoritative.original_path(), moved);
+                    Some(previous.clone())
+                },
+            )
             .unwrap();
         scope.after_receive();
         assert_eq!(rx, Rx::Consumed);
@@ -848,9 +889,7 @@ async fn physical_tcp_batch_retries_moved_peer_with_pending_output_once() {
         assert_eq!(synack.peer_hold().unwrap().original_path(), path);
         synack.release();
         drop((flow, previous));
-        for owner in owners {
-            owner.shutdown().await;
-        }
+        shutdown_owners(owners).await;
     }
 }
 
@@ -890,9 +929,7 @@ async fn identical_local_flow_ids_and_completions_keep_exact_realm_owners() {
         "another Stack's same index/generation still owns CQ tail"
     );
     outputs.pop().unwrap().release();
-    for owner in owners {
-        owner.shutdown().await;
-    }
+    shutdown_owners(owners).await;
 }
 
 #[tokio::test]
@@ -928,9 +965,7 @@ async fn half_open_source_limit_is_shared_and_shutdown_refunds_only_its_owner() 
         Rx::Consumed
     );
     realm.owners()[1].shutdown(true);
-    for owner in owners {
-        owner.shutdown().await;
-    }
+    shutdown_owners(owners).await;
 }
 
 #[tokio::test]
@@ -969,9 +1004,7 @@ async fn realm_reply_sender_selects_client_owner_and_shares_pending_fragment_cei
     for scope in realm.owners() {
         scope.shutdown(true);
     }
-    for owner in owners {
-        owner.shutdown().await;
-    }
+    shutdown_owners(owners).await;
 }
 
 #[tokio::test]
@@ -1083,9 +1116,7 @@ async fn simultaneous_syn_dispatch_holds_one_owner_until_the_last_handoff_return
     assert!(scope.poll_accept().is_none());
     assert!(realm.owners()[other].poll_accept().is_none());
     drop(flow);
-    for owner in owners {
-        owner.shutdown().await;
-    }
+    shutdown_owners(owners).await;
 }
 
 #[tokio::test]
@@ -1148,9 +1179,7 @@ async fn four_rx_queues_arbitrate_one_cold_tcp_owner() {
         assert_eq!(realm.dispatch_owner(0, view).unwrap().0.worker(), 3);
         drop(held);
         drop(flow);
-        for owner in owners {
-            owner.shutdown().await;
-        }
+        shutdown_owners(owners).await;
         drop(realm);
         assert_eq!(budget.used(), 0);
     }
@@ -1219,9 +1248,7 @@ async fn migrated_fin_and_syn_keep_the_compact_time_wait_and_exported_ack_owner(
         assert_eq!(realm.dispatch_owner(0, view).unwrap().0.worker(), 0);
         assert_eq!(realm.dispatch_owner(0, quote).unwrap().0.worker(), 0);
         assert!(!realm.tcp_directory_retains_source(client.ip()));
-        for owner in owners {
-            owner.shutdown().await;
-        }
+        shutdown_owners(owners).await;
     }
 }
 
@@ -1266,13 +1293,13 @@ async fn releasing_old_time_wait_output_after_reopen_keeps_the_live_generation()
     );
     drop(replacement);
     assert_eq!(realm.tcp_directory_owner(client, destination, true), None);
-    for owner in owners {
-        owner.shutdown().await;
-    }
+    shutdown_owners(owners).await;
 }
 
 fn assert_output_window(scope: &PacketScope, control: usize, bulk: usize) {
     let mut inner = scope.0.protocol().unwrap();
+    inner.assert_slot_index();
+    assert!(inner.slot_index.is_empty());
     assert_eq!(inner.frames.len(), control + bulk);
     let mut leases = Vec::with_capacity(control + bulk);
     for (class, count) in [(TxClass::Control, control), (TxClass::Bulk, bulk)] {
@@ -1406,9 +1433,7 @@ async fn sharded_output_window_funds_both_owners_and_refunds_the_overlap() {
             Rx::Dropped(DropReason::Stale)
         );
     }
-    for owner in owners {
-        owner.shutdown().await;
-    }
+    shutdown_owners(owners).await;
     drop(realm);
     assert_eq!(budget.used(), pressure.bytes());
     drop(pressure);
@@ -1614,7 +1639,10 @@ async fn local_group_exact_replacement_peak_and_one_byte_short() {
             );
         }
         let layout = |d: &PacketDriver| {
-            let ledger = d.local.as_ref().unwrap().inner.ledger.drain_state();
+            let inner = &d.local.as_ref().unwrap().inner;
+            inner.assert_slot_index();
+            assert_eq!(inner.slot_index.max_slots(), inner.half_open.len());
+            let ledger = inner.ledger.drain_state();
             (ledger.control_free, ledger.bulk_free)
         };
         assert!(!widen(&mut drivers[..workers - 1]));
@@ -1811,9 +1839,7 @@ async fn shared_physical_realms_keep_tcp_on_the_receiving_owner_without_local_cu
         assert!(scope.retains_tcp(client, destination));
         assert_eq!(realm.ownership_dir_full(), 0);
         drop(flow);
-        for owner in owners {
-            owner.shutdown().await;
-        }
+        shutdown_owners(owners).await;
     }
 }
 
@@ -1838,9 +1864,7 @@ async fn sharded_output_window_keeps_other_capture_layouts() {
         for scope in realm.owners() {
             assert_output_window(scope, control, bulk);
         }
-        for owner in owners {
-            owner.shutdown().await;
-        }
+        shutdown_owners(owners).await;
         drop(realm);
         assert_eq!(budget.used(), 0);
     }

@@ -5,7 +5,7 @@ pub(super) fn physical() -> (PacketScope, PacketOwner, PacketDriver) {
     physical_with_bulk(1)
 }
 
-fn physical_with_bulk(bulk_frames: usize) -> (PacketScope, PacketOwner, PacketDriver) {
+pub(super) fn physical_with_bulk(bulk_frames: usize) -> (PacketScope, PacketOwner, PacketDriver) {
     let budget = MemoryBudget::new(32 << 20);
     let (realm, mut owners) = capture_realm(1280, 64, bulk_frames, 1, 1, &budget).unwrap();
     let scope = realm.owner(0).unwrap().clone();
@@ -87,7 +87,14 @@ fn accept_with_peer(
     )
     .unwrap();
     driver
-        .receive_realm_timed(&syn[..n], now, now, &mut None, false, on_source)
+        .receive_realm_timed(
+            &PhysicalPacket::parse(&syn[..n]),
+            now,
+            now,
+            &mut None,
+            false,
+            on_source,
+        )
         .unwrap();
     driver.poll_accept_local().unwrap().unwrap()
 }
@@ -274,7 +281,14 @@ async fn remote_drain_expiry_aborts_full_tx_after_zero_window_fin() {
         )
         .unwrap();
         let (rx, report, _) = driver
-            .receive_realm_timed(&packet[..length], now, now, &mut None, false, retain)
+            .receive_realm_timed(
+                &PhysicalPacket::parse(&packet[..length]),
+                now,
+                now,
+                &mut None,
+                false,
+                retain,
+            )
             .unwrap();
         assert_eq!(rx, Rx::Consumed);
         assert!(report.taken_over);

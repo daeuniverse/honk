@@ -274,6 +274,66 @@ impl PortConfig {
     }
 }
 
+/// Owner-local observations, kept out of the adaptive poller's PortCounters copy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WakeupCounters {
+    pub checks: u64,
+    pub flag_set: u64,
+    pub issued: u64,
+    pub gate_suppressed: u64,
+    pub eagain: u64,
+    pub ebusy: u64,
+    pub enobufs: u64,
+    pub eintr: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Wakeups {
+    pub refill: [WakeupCounters; 2],
+    pub rx_batch_exit: [WakeupCounters; 2],
+    pub tx_batch_exit: [WakeupCounters; 2],
+    pub standalone_or_drain: [WakeupCounters; 2],
+}
+
+#[derive(Default)]
+struct RxWake {
+    attempted: bool,
+    retry: bool,
+}
+
+#[derive(Clone, Copy)]
+enum KickSite {
+    Refill,
+    RxBatch,
+    TxBatch,
+    TxAfterRx,
+    Standalone,
+}
+
+impl Wakeups {
+    fn at(&mut self, site: KickSite, tx: bool) -> &mut WakeupCounters {
+        let pair = match site {
+            KickSite::Refill => &mut self.refill,
+            KickSite::RxBatch => &mut self.rx_batch_exit,
+            KickSite::TxBatch | KickSite::TxAfterRx => &mut self.tx_batch_exit,
+            KickSite::Standalone => &mut self.standalone_or_drain,
+        };
+        &mut pair[usize::from(tx)]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TxCounters {
+    pub published: u64,
+    pub port_would_block: u64,
+    /// Unused, actually funded frame reservations; not requested capacity.
+    pub burst_empty_or_short_cancelled: u64,
+}
+
+fn increment(value: &mut u64) {
+    *value = value.saturating_add(1);
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PortCounters {
     pub submitted: u64,
@@ -283,6 +343,8 @@ pub struct PortCounters {
     /// Sticky overflow: publication and DMA ownership cannot be rolled back.
     pub publication_count_unavailable: bool,
     pub rx: u64,
+    /// Complete, valid packets dropped above the device MTU plus L2 allowance.
+    pub rx_oversize_drops: u64,
     pub fill: u64,
     pub invalid: u64,
     pub rx_kicks: u64,
@@ -408,7 +470,10 @@ pub struct Port<L> {
     tx_free: [usize; 2],
     closed: Cell<bool>,
     tx_batch_active: bool,
+    rx_wake: RxWake,
     counters: PortCounters,
+    wakeups: Wakeups,
+    tx_counts: [TxCounters; 2],
     _bookkeeping: Option<MemoryReservation>,
 }
 
@@ -520,7 +585,10 @@ impl<L> Port<L> {
             tx_free: [config.control_frames, config.bulk_frames],
             closed: Cell::new(false),
             tx_batch_active: false,
+            rx_wake: RxWake::default(),
             counters: PortCounters::default(),
+            wakeups: Wakeups::default(),
+            tx_counts: Default::default(),
             _bookkeeping: Some(bookkeeping),
         })
     }
@@ -581,35 +649,56 @@ impl<L> Port<L> {
     }
 
     fn invalid(&mut self, error: io::Error) -> io::Error {
-        self.counters.invalid += 1;
+        increment(&mut self.counters.invalid);
         self.close();
         error
     }
 
-    fn wakeup_result(&mut self, result: io::Result<()>) -> io::Result<()> {
+    fn wakeup_result(
+        &mut self,
+        site: KickSite,
+        tx: bool,
+        result: io::Result<()>,
+    ) -> io::Result<()> {
         match result {
             Ok(()) => Ok(()),
             Err(error) => {
-                self.counters.wakeup_errors += 1;
+                increment(&mut self.counters.wakeup_errors);
+                let edge = self.wakeups.at(site, tx);
                 match error.raw_os_error() {
-                    Some(libc::EAGAIN | libc::EBUSY | libc::ENOBUFS | libc::EINTR) => Ok(()),
+                    Some(libc::EAGAIN) => increment(&mut edge.eagain),
+                    Some(libc::EBUSY) => increment(&mut edge.ebusy),
+                    Some(libc::ENOBUFS) => increment(&mut edge.enobufs),
+                    Some(libc::EINTR) => increment(&mut edge.eintr),
                     _ => {
                         self.close();
-                        Err(error)
+                        return Err(error);
                     }
                 }
+                if !tx {
+                    self.rx_wake.retry = true;
+                }
+                Ok(())
             }
         }
     }
 
-    fn kick_rx(&mut self) -> io::Result<()> {
-        if !self.rings.fill.needs_wakeup() {
+    fn kick_rx(&mut self, site: KickSite) -> io::Result<()> {
+        if matches!(site, KickSite::TxAfterRx) && self.rx_wake.attempted {
             return Ok(());
         }
-        self.socket_wakeup(false)
+        increment(&mut self.wakeups.at(site, false).checks);
+        if !self.rings.fill.needs_wakeup() {
+            self.rx_wake.retry = false;
+            return Ok(());
+        }
+        self.rx_wake.attempted = true;
+        self.rx_wake.retry = false;
+        self.socket_wakeup(site, false)
     }
 
-    fn kick_tx(&mut self) -> io::Result<()> {
+    fn kick_tx(&mut self, site: KickSite) -> io::Result<()> {
+        increment(&mut self.wakeups.at(site, true).checks);
         if !self
             .rings
             .tx
@@ -619,22 +708,27 @@ impl<L> Port<L> {
         {
             return Ok(());
         }
-        self.socket_wakeup(true)
+        self.socket_wakeup(site, true)
     }
 
-    fn socket_wakeup(&mut self, tx: bool) -> io::Result<()> {
+    fn socket_wakeup(&mut self, site: KickSite, tx: bool) -> io::Result<()> {
+        let edge = self.wakeups.at(site, tx);
+        increment(&mut edge.flag_set);
+        let mut entered = false;
         let mut issue = || {
+            entered = true;
             let count = if tx {
                 &mut self.counters.tx_kicks
             } else {
                 &mut self.counters.rx_kicks
             };
-            *count += 1;
+            increment(count);
             let fd = self
                 .socket
                 .as_ref()
                 .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?
                 .as_fd();
+            increment(&mut edge.issued);
             if tx {
                 ring::kick_tx(fd)
             } else {
@@ -645,17 +739,20 @@ impl<L> Port<L> {
             Some(gate) => gate.with_kick(!self.closed.get(), issue),
             None => issue(),
         };
-        self.wakeup_result(result)
+        if !entered {
+            increment(&mut edge.gate_suppressed);
+        }
+        self.wakeup_result(site, tx, result)
     }
 
     /// Reinspect both NEED_WAKEUP flags even when no new descriptors were published.
     pub fn kick(&mut self) -> io::Result<()> {
         self.publish_tx_prefix();
         if !self.config.tx_enabled() {
-            return self.kick_rx();
+            return self.kick_rx(KickSite::Standalone);
         }
-        let rx = self.kick_rx();
-        let tx = self.kick_tx();
+        let rx = self.kick_rx(KickSite::Standalone);
+        let tx = self.kick_tx(KickSite::Standalone);
         rx.and(tx)
     }
 
@@ -666,7 +763,7 @@ impl<L> Port<L> {
         if self.counters.submitted == self.counters.completed {
             return Ok(());
         }
-        self.kick_tx()
+        self.kick_tx(KickSite::Standalone)
     }
 
     pub fn outstanding(&self) -> impl Iterator<Item = OutstandingTx<u32>> + '_ {
@@ -693,9 +790,25 @@ impl<L> Port<L> {
         (self.counters.submitted, self.counters.completed)
     }
 
+    /// Each pair is [RX, TX]. No ring access.
+    pub fn wakeups(&self) -> Wakeups {
+        self.wakeups
+    }
+
+    /// As for `counters`, release any committed producer prefix before observation.
+    pub fn tx_counters(&self, class: TxClass) -> TxCounters {
+        self.publish_tx_prefix();
+        self.tx_counts[tx::class_index(class)]
+    }
+
     pub fn counters(&self) -> PortCounters {
         self.publish_tx_prefix();
         self.counters
+    }
+
+    /// Owner-local drop count without publishing a pending TX prefix.
+    pub fn rx_oversize_drops(&self) -> u64 {
+        self.counters.rx_oversize_drops
     }
 
     /// RX was published after this owner last consumed the ring.
@@ -703,7 +816,12 @@ impl<L> Port<L> {
         self.rings.rx.producer() != self.rx_consumer
     }
 
-    /// Retry published TX/CQ work or RX blocked by a partial chain/FILL visibility.
+    /// Begin one physical worker turn before servicing this port.
+    pub fn begin_turn(&mut self) {
+        self.rx_wake.attempted = false;
+    }
+
+    /// Retry published TX/CQ work, blocked RX or a transient RX wakeup error.
     /// A populated FILL ring without queued RX is an ordinary idle receive reservation.
     pub fn needs_service_retry(&self) -> bool {
         self.publish_tx_prefix();
@@ -714,6 +832,7 @@ impl<L> Port<L> {
                 .as_ref()
                 .is_some_and(|tx| self.tx_producer != tx.consumer())
             || self.has_pending_rx()
+            || self.rx_wake.retry
     }
 
     pub fn stats(&self) -> io::Result<SocketStats> {
