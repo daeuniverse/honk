@@ -1,6 +1,6 @@
 # 長連線與 keepalive
 
-honk 不自行產生應用層的 keepalive 封包。carrier 保持開啟，不代表它承載的每條 UDP 流都還存活。
+honk 不自行產生應用層的 keepalive 封包。carrier 保持開啟時，其中的 UDP 流仍可能單獨到期。
 
 ## UDP：回覆維持 endpoint 存活
 
@@ -10,7 +10,7 @@ endpoint 連續 120 s 沒有回覆就退役。成功傳送和 carrier keepalive 
 
 核心狀態另有獨立的 [UDP 閒置續期規則](../design/datapath.md#udp-生存期續期)。核心條目還沒過期，不會阻止使用者態的回覆閒置計時到期；使用者態也不會替靜默的核心條目續期。核心狀態被回收時，所屬 endpoint 一併退役，之後的封包需要新建 endpoint。transport keepalive 不會設定外部 NAT/conntrack 狀態。
 
-honk 在達到下列任一上限時丟棄新對映：整個行程 32,768 個 endpoint，兩個位址族合計；啟動時的描述符預算；記憶體預算，即 `MemTotal` 的四分之一，每個 endpoint 按 64 KiB 計，2 GiB 時為 8,192。honk 不淘汰已有對映，也不排隊保留被拒絕的 datagram；NFQUEUE 裡的原始封包同樣丟棄。被拒絕的次數見需通過認證的 Clash `GET /stats` 中的 `udp.capacity.rejected`。只有描述符是較小的那個限制時，提高服務的 `RLIMIT_NOFILE` 才有效。[慢路徑/佇列預算](../design/control-plane.md#queue-與描述符預算)可能更早拒絕工作。
+honk 在達到整個行程 32,768 個 endpoint 的硬上限時丟棄新對映，兩個位址族合計。有效上限取啟動時描述符預算與記憶體預算上限中的較小值；記憶體預算上限為有效記憶體上限（主機 `MemTotal` 與行程 cgroup 記憶體限制中的較小值）的四分之一，每個 endpoint 按 64 KiB 計，2 GiB 時為 8,192。XDP 與 TUN 擷取還會依擷取記憶體預算與剩餘擷取額度進一步限制 UDP endpoint 池。honk 不淘汰已有對映，也不排隊保留被拒絕的 datagram；NFQUEUE 裡的原始封包同樣丟棄。被拒絕的次數見需通過認證的 Clash `GET /stats` 中的 `udp.capacity.rejected`。只有描述符是較小的那個限制時，提高服務的 `RLIMIT_NOFILE` 才有效。[慢路徑/佇列預算](../design/control-plane.md#queue-與描述符預算)可能更早拒絕工作。
 
 ## TCP：閒置不是中繼期限
 
@@ -20,7 +20,7 @@ Linux TCP keepalive 在面向用戶端的透明 socket 上採閒置 3600 s、間
 
 ## Carrier keepalive
 
-H2/gRPC 不發週期性 HTTP/2 PING，包括 VLESS H2MUX、XHTTP 和 DNS-over-HTTPS H2，只依賴實際流量和 TCP keepalive。TCP 連線健康，並不代表遠端應用的 session 可用。
+H2/gRPC 不發週期性 HTTP/2 PING，包括 VLESS H2MUX、XHTTP 和 DNS-over-HTTPS H2，只依賴實際流量和 TCP keepalive。TCP 連線健康時，遠端應用的 session 仍可能不可用。
 
 QUIC keepalive 間隔：Hysteria2/TUIC 為 10 s，Juicity 為 5 s，DNS-over-QUIC/HTTP3 為 15 s。TUIC datagram 模式按同一間隔傳送 heartbeat；UDP-over-stream 只用 QUIC keepalive。
 

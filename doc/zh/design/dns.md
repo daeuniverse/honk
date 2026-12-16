@@ -15,7 +15,7 @@ flowchart LR
     TR -->|non-must, including ordinary block| C[DnsController]
     B[dns.bind TCP/UDP] --> C
     C --> G[Generation-pinned DnsService]
-    G --> P[Parse, hosts, strategy, request policy]
+    G --> P[Parse, hosts, strategy, compiled resolver pipeline]
     P --> F[Cache and singleflight]
     F --> U[UpstreamPool]
     U --> R[Response policy and strict validation]
@@ -129,15 +129,15 @@ Honk 的独立 bind 可以是 `:53530`、其他空闲端口，或者关闭；它
 | --- | --- |
 | 1. admission 与 generation | `DnsController` 固定一个 runtime，取得该 generation 的 owned query permit；UDP 入口同时取得 controller 持有的进程级 UDP permit。两种 permit 都保留到应答完成；饱和时降级为 `REFUSED`。 |
 | 2. 解析与校验 | adapter 要求一条完整请求。`honk-dns` 解析 wire，拒绝没有可用问题或有多个问题的请求，生成小写的路由域名而不改变 qname 的大小写，并记录入口 profile。 |
-| 3. 地址族 gate 与 hosts | `ipv4only`/`ipv6only` 在 hosts 或上游工作前，以 NODATA 拒绝另一地址族。除此之外，不可变 hosts 快照先于请求路由、缓存与上游交换执行。 |
-| 4. 请求规划 | 按源码顺序的请求规则依据路由域名、QTYPE 与逻辑客户端来源选择 reject、`asis` 或命名上游。首条命中。 |
-| 5. 复用 | 符合资格的请求先查询精确身份的正/负缓存；未命中时共用一次 singleflight 交换。不符合资格的请求绕过两者。 |
-| 6. 交换 | 请求 scope 选择拦截所得目的地址或某个 `UpstreamPool` transport。 |
-| 7. 响应规划 | 策略使用每个上游响应前，都会严格核对其与查询是否匹配。响应规则执行 accept、reject 或经命名上游重新查询；遍历无环且最多包含三个上游。 |
-| 8. 发布与渲染 | 只有严格校验后的最终 wire 响应才能进入缓存或发布给 singleflight waiter。偏好地址族压制在保存已校验、可复用的应答后，才应用于调用方渲染。 |
-| 9. 结果与投影 | forwarder 返回类型化结果。`DnsController` 使用固定 generation 的投影快照提交该结果，随后入口 adapter 写应答。 |
+| 3. 地址族 gate 与 hosts | `ipv4only`/`ipv6only` 在 hosts 或上游工作前，以 NODATA 拒绝另一地址族。除此之外，当没有任何请求计划使用 `hosts` 阶段时，不可变 hosts 快照先于请求路由、缓存与上游交换执行；否则由选定计划中的 `hosts` 阶段在其位置求值。 |
+| 4. 请求规划 | 编译后的请求表依据路由域名、QTYPE、QCLASS、逻辑客户端来源、入口和（`node_host` 的）订阅 tag 选择计划。Tier 0/1 规则选择 reject、`asis` 或命名上游；Tier 2 规则选择可查询 hosts、合成应答、重新查询或组合命名解析器的链。首条命中。 |
+| 5. 复用 | 符合资格的请求先查询精确身份的正/负缓存；未命中时共用一次 singleflight 交换。不符合资格的请求、`cache(off)` 路径，以及 `hosts`、`reject`、`reply` 或 `drop_qtype` 的本地结果都绕过两者。 |
+| 6. 交换 | 选定的计划选择拦截所得目的地址或某个 `UpstreamPool` transport。 |
+| 7. 响应规划 | 策略使用每个上游响应前，都会严格核对其与查询是否匹配。Tier 0/1 响应规则和 Tier 2 `response {}` 表执行 accept、reject 或经命名上游重新查询；遍历无环且最多包含三个上游。 |
+| 8. 发布与渲染 | 只有严格校验后的最终 wire 响应才能进入缓存或发布给 singleflight waiter。调用方在保存已校验、可复用的应答后，再叠加胜出分支的 `prefer` 与 `project` 视图，然后应用偏好地址族压制。 |
+| 9. 结果与投影 | forwarder 返回带投影许可的类型化结果。`DnsController` 使用固定 generation 的投影快照提交该结果，随后入口 adapter 写应答。 |
 
-每个 generation 有两个互相独立的 2,048 上限：controller 查询的生命周期，以及活跃的 singleflight key。UDP 客户端 admission 和普通 UDP 初始化是分开的，启动时封顶为 `min(1536, MemTotal / 4 / 256 KiB)`。`DnsController` 持有这份进程级 UDP 预算，活跃和退役的 generation 共用；reload 不补发额度，permit 保留到应答完成。每查询 256 KiB 是容量估算，不是强制的 RSS 上限；共享的 2,048 查询上限也不是给 TCP 专用预留的。每个 flight 最多接受 256 个 follower。flight 饱和时直接拒绝，不会开启无限上游交换；controller 把这个过载渲染成 `REFUSED`。发布结果时，删除 flight 和向已加入的 follower 广播结果是原子完成的，之后的缓存未命中请求可以开新 flight。已完成的失败保留原始原因，但不进入缓存，所以已加入的 follower 不会各自重复那次失败的交换。leader 丢弃未发布的结果时会删除 flight 并唤醒 follower 重新竞争所有权；取消属于这种情况，缺少已验证的 response template、只被 compatibility mode 接受的成功结果也一样。
+每个 generation 有两个互相独立的 2,048 上限：controller 查询的生命周期，以及活跃的 singleflight key。UDP 客户端 admission 和普通 UDP 初始化是分开的，启动时封顶为 `min(1536, 有效内存 / 4 / 256 KiB)`。有效内存取 `/proc/meminfo` `MemTotal` 与匹配挂载点以内的 cgroup v2 `memory.max` 限制中可读的较小值；两者都不可读时保持 `1,536`。`DnsController` 持有这份进程级 UDP 预算，活跃和退役的 generation 共用；reload 不补发额度，permit 保留到应答完成。每查询 256 KiB 是容量估算，不是强制的 RSS 上限；共享的 2,048 查询上限也不是给 TCP 专用预留的。每个 flight 最多接受 256 个 follower。flight 饱和时直接拒绝，不会开启无限上游交换；controller 把这个过载渲染成 `REFUSED`。发布结果时，删除 flight 和向已加入的 follower 广播结果是原子完成的，之后的缓存未命中请求可以开新 flight。已完成的失败保留原始原因，但不进入缓存，所以已加入的 follower 不会各自重复那次失败的交换。leader 丢弃未发布的结果时会删除 flight 并唤醒 follower 重新竞争所有权；取消属于这种情况，缺少已验证的 response template、只被 compatibility mode 接受的成功结果也一样。
 
 DNS 自己的 socket 用一份独立扣减的进程级描述符分区，活跃和退役的 generation 共用。额度跟着实际 socket、空闲 stream、endpoint poller 或 packet-adapter worker 走，保留到 teardown。Endpoint 的网络 bootstrap 会为并发的 A/AAAA 一次预留两个额度。Literal IP 和 pinned 地址绕过这个 admission；`/etc/hosts` 只有在没有先查询配置的 resolver 时才不需要网络额度。配置 resolver 的 admission 放在 hosts 回退之前，被拒就立即返回。
 
@@ -172,7 +172,7 @@ Bootstrap hook 通过别名或选中的 `subtag()` 规则接管原始域名。�
 
 偏好地址族的 sibling 查询只改第一个问题的 QTYPE。事务 ID、flags、QCLASS、EDNS 数据、入口 profile、逻辑客户端来源、原始目的地址，以及其余 wire profile 都不变。Sibling 普通失败或返回 NODATA，不会压制可用的非偏好响应；typed local packet refusal 则用原始原因结束调用方的解析。内部和应用主机名解析时，bootstrap fallback 只在所有符合资格的地址族都不可用时运行一次，之后用同一套地址族资格过滤 fallback 地址。
 
-这个策略也决定 bootstrap 解析出的上游拨号目标顺序。`both` 用 IPv4 优先的兼容顺序；偏好模式把对应地址族放前面，同时保留另一个地址族。stream 和 QUIC transport 会依次尝试候选地址。直连 UDP 保持现有的两次尝试上限：首个候选失败后，唯一的一次重试先换另一个地址族，再考虑同族其他地址，并缓存成功的 socket。
+这个策略也决定 bootstrap 解析出的上游拨号目标顺序。`both` 用 IPv4 优先的兼容顺序；偏好模式把对应地址族放前面，同时保留另一个地址族。stream 和 QUIC transport 会依次尝试候选地址。直连 UDP 保持现有的两次尝试上限：首个候选失败后，唯一的一次重试先换另一个地址族，再考虑同族其他地址，并缓存成功的 socket。解析器的 `prefer` 阶段只覆盖渲染偏好，不改变这一拨号顺序。
 
 具名上游与当前执行共用 **12 次网络尝试**。外层交换仍扣一次。只有 bootstrap 的发起者额外扣费：每族首发、每次 UDP 重传、TCP 尝试（含截断升级）或改向其他解析器发包，各扣一次。投机退票不退已发的 bootstrap 请求。每轮解析器即使只查单族也要一次预留 **两个 socket 额度**。缓存命中、跟随者、字面量、调用方指定的 IP 和本地答案不额外消耗网络尝试。
 
@@ -194,14 +194,17 @@ Typed refusal 不会变成 stale-cache 应答，也不会变成成功的非偏�
 
 ### DNS 路由
 
-同一规则内的条件按 AND 组合，一个条件内的参数按 OR 组合，每个条件都可以取反。编译后的条件模型覆盖 qname、qtype、只对请求可用的来源 IP、只对请求可用的订阅 tag、上游名和响应 IP。规则按源码顺序求值，命中第一条就停。来源未知时，`sip(...)` 和 `!sip(...)` 都为 false；response 规则里的 `sip` 会在配置阶段被拒绝。同样，除[节点服务器域名](../reference/dns.md#节点服务器域名)查询外，`subtag(...)` 和 `!subtag(...)` 对所有查询都为 false；节点域名查询只评估 `subtag()` 规则。
+同一规则内的条件按 AND 组合，一个条件内的参数按 OR 组合，每个条件都可以取反。规则按源码顺序求值，命中第一条就停。来源未知时，`sip(...)` 和 `!sip(...)` 都为 false，response 表里的 `sip` 会在配置阶段被拒绝。同样，除[节点服务器域名](../reference/dns.md#节点服务器域名)查询外，`subtag(...)` 和 `!subtag(...)` 对所有查询都为 false。
 
-| 阶段 | 策略使用的输入 | 动作 |
-| --- | --- | --- |
-| 请求 | 规范 qname、QTYPE 与逻辑客户端来源；`asis` 还要求存在拦截所得的原始目的地址。 | `reject`、`asis` 或 `upstream(name)` |
-| 响应 | 规范 qname、QTYPE、当前上游与提取出的应答 IP。 | `accept`、`reject` 或用于重新查询的 `upstream(name)` |
+三档配置编译进同一张计划图。Tier 0 保留 `routing.request` 和 `routing.response` 表，以及它们的 `reject`、`asis`、`accept` 和命名上游动作。Tier 1 增加命名 `resolver` 块，供旧版请求规则和 Tier 2 链引用；旧版响应动作必须指向已声明的上游。Tier 2 用 `routing` 下的平铺客户端规则替换这两张表，并把节点域名规则放进 `node_host`。跨 include 混用各档会被拒绝。
 
-响应重新查询始终向所选上游发送原始请求 wire。环会被拒绝，遍历深度最多为三个上游。
+编译后的条件模型覆盖 qname 与 CNAME 目标、QTYPE、QCLASS、逻辑客户端来源、入口来源、订阅 tag、叶子上游、响应码、应答 IP，以及是否存在应答或所查 QTYPE 的记录。`sip` 和 `ingress` 属于请求侧谓词，响应谓词只在 response 表里有效；`subtag` 属于 `node_host`（旧版请求 `subtag` 规则在迁移前仍保留）。请求规则使用规范 qname、QTYPE、QCLASS、逻辑客户端来源和入口；`asis` 还要求存在拦截所得的原始目的地址。
+
+一个编译后的计划有一个目标和任意组合的修饰阶段。它可以查询命名上游或解析器、执行 `asis`、查询 `hosts`、返回合成的 `reply`、用选定 RCODE `reject`，或运行由 2 到 4 个分支组成的有序 `fallback` / `parallel`。修饰阶段可以设置 `cache(off)`、`drop_qtype`、`ecs`、`prefer`、`project`、限制后的 `ttl` 或 `timeout`；计划还可以在每个上游应答之后执行一个 `response {}` 表。解析器图无环且最多 8 层深；一条链同时最多 4 个叶子。完整语法见[配置参考](../reference/dns.md#解析器管线)。
+
+请求计划会选择本地 `hosts`、`reply`、`reject` 或 `drop_qtype` 结果，或选择一个交换目标。`reply` 不经过上游交换，也不缓存。`hosts` 地址条目不经过上游交换，也不缓存；`hosts` 别名让目标走完整管线，包括缓存和上游，合成的应答不缓存。`reject` 和 `drop_qtype` 同样不缓存也不改变路由事实。旧版响应 `reject` 会发布合成应答，但缓存资格仍看原始上游应答：上游 `REFUSED` 变成空 `NOERROR` 后仍不缓存。`response {}` 表可以接受、拒绝或向目标重新查询；重新查询发送原始请求 wire，环会被拒绝，遍历深度最多为三个上游。后续 response 阶段按顺序在新的应答上求值。符合推测执行资格的分支由 `parallel` 同时启动；不符合资格的分支会等待，直到取得主分支资格。`fallback` 在 `wait` 后启动下一个分支，或者在前面的分支失败或返回不可用应答时更早启动；第一分支的拒绝、过载或终止型上游错误会结束整组。`primary_timeout` 限制第一个分支，`accept` 条件限制哪些分支应答可以胜出，路径上最小的 `timeout` 阶段生效。
+
+分支应答带有胜出视图：`prefer(ipv4|ipv6|off)` 覆盖渲染时的全局地址族策略，`project(off)` 禁止路由投影，而 `reply` 默认不投影。共享缓存条目保存一份应答及其胜出分支视图；每个调用方再叠加自己的视图和请求覆盖。`prefer` 不改变 bootstrap 拨号顺序。
 
 ### 缓存与 singleflight 身份
 
@@ -229,10 +232,11 @@ wire 身份保留 flags、精确的 question 编码、QCLASS 和 EDNS 内容。U
 | 机制 | 不变量 |
 | --- | --- |
 | 容量 | 最多 16 个 LRU 分片精确划分 `max_cache_size`（钳制为 1–100,000）。每个分片的应答字节预算为 `max(条目容量 × 1 KiB, 65,535 字节)`；单条超过 65,535 字节的应答不缓存。 |
-| 正缓存 TTL | 优先取解析器 TTL，其次是固定域名 TTL，再取缓存默认值。均无覆盖时使用非 OPT 记录的最小报文 TTL。 |
-| 负缓存 TTL | NXDOMAIN 使用 `min(SOA TTL, SOA MINIMUM, 300)` 秒；缺少 SOA 或生命周期为零时移除精确缓存槽，不保留应答。SERVFAIL 仍缺省为 60 秒，并将 SOA 得出的生命周期限制在 `1..=300` 秒。`fixed_domain_ttl: 0` 禁止缓存所有响应码的应答，但不移除已有条目。 |
-| NODATA TTL | `ANCOUNT=0` 的 NOERROR 应答以完整报文保留在正缓存槽中。非零 `fixed_domain_ttl` 优先于 SOA 和上限；否则生命周期为 `min(SOA TTL, SOA MINIMUM, 300)`，缺少 SOA 或生命周期为零时移除精确缓存槽，不保留新应答。`optimistic_cache_ttl` 不适用。NODATA 仍可作为过期应答返回；过期改写只改变 SOA TTL，不改变 MINIMUM。 |
-| Stale 处理 | 过期正应答在一小时内仍可用于 serve-stale。普通上游交换失败或已接受的 SERVFAIL 可返回该应答；typed local packet refusal 不可。`optimistic_stale_reply_ttl` 默认为 30 秒；非零值替换每个非 OPT RR 的 TTL，并设置 outcome TTL。`0` 保留缓存中已按策略改写的 TTL，而不是权威 TTL；此时 outcome TTL 由该 wire 的 `extract_min_ttl` 得出，不存在正 TTL 时回退为 60 秒。接近过期的命中会启动去重的 stale-while-revalidate refresh。 |
+| 正缓存 TTL | 计划里的 `ttl` 阶段限制报文 TTL，并覆盖 `fixed_domain_ttl`（包括零值）；否则固定域名 TTL 优先于缓存默认值（没有 `cache {}` 时 600 秒；`ttl: 0` 时取报文 TTL）。均无覆盖时使用非 OPT 记录的最小报文 TTL。 |
+| 负缓存 TTL | NXDOMAIN 使用 `min(SOA TTL, SOA MINIMUM, neg_ttl)` 秒；缺少 SOA 或生命周期为零时移除精确缓存槽，不保留应答。SERVFAIL 仍缺省为 60 秒，并将 SOA 得出的生命周期限制在 `1..=neg_ttl` 秒。`neg_ttl` 默认为 300。对负应答和 NODATA 应答，`fixed_domain_ttl: 0` 禁止缓存，但不移除已有条目。 |
+| NODATA TTL | `ANCOUNT=0` 的 NOERROR 应答以完整报文保留在正缓存槽中。非零 `fixed_domain_ttl` 优先于 SOA 和上限；否则生命周期为 `min(SOA TTL, SOA MINIMUM, neg_ttl)`，缺少 SOA 或生命周期为零时移除精确缓存槽，不保留新应答。`optimistic_cache_ttl` 不适用。NODATA 仍可作为过期应答返回；过期改写只改变 SOA TTL，不改变 MINIMUM。 |
+| 其他响应码 | NOERROR、SERVFAIL 和 NXDOMAIN 之外的 RCODE（例如 REFUSED）不缓存，也不改动已有精确槽。 |
+| Stale 处理 | 过期正应答在 `stale_retention` 秒内（默认 3600）仍可用于 serve-stale。普通上游交换失败或已接受的 SERVFAIL 可返回该应答；typed local packet refusal 不会返回这种应答。`optimistic_stale_reply_ttl` 默认为 30 秒；非零值替换每个非 OPT RR 的 TTL，并设置 outcome TTL。`0` 保留缓存中已按策略改写的 TTL，而不是权威 TTL；此时 outcome TTL 由该 wire 的 `extract_min_ttl` 得出，不存在正 TTL 时回退为 60 秒。接近过期的命中会启动去重的 stale-while-revalidate refresh。 |
 | Flush fence | publication epoch 防止 flush 前开始的前台或后台工作在 flush barrier 后重新填充内存或持久化。 |
 
 正、负缓存命中的 outcome，在等待偏好地址族时保留条目原来的过期时刻，不用取整后的 TTL 元数据重算生命周期。
@@ -365,7 +369,7 @@ SIGHUP 在 commit point 之前构建 policy、`/etc/hosts`、组、路由、上�
 
 DNS 诊断用一组互相独立、单调递增的 atomic counter。覆盖的类别包括：缓存的 hit、miss、stale；singleflight 的饱和、cancel、retry、amplification avoided；持久化的 drop 和 flush failure；runtime 的退役和 forced close；transport 的初始化和 reset；投影的 stale-generation、write failure、retry；以及 positive、NODATA、NXDOMAIN、SERVFAIL、rejected、error 这些结果。
 
-记录不获取共享的 metrics gate。内部 scrape 用 relaxed ordering 独立加载每个 counter；它是 best-effort，不代表同一时刻的一致快照，所以不能拿它建立跨 counter 的等式。
+记录不获取共享的 metrics gate。内部 scrape 用 relaxed ordering 分别读取各 counter，因此它不是同一时刻的一致快照，也不能用来建立跨 counter 的等式。
 
 结构化的 DNS 失败事件把错误归到有界的 `error_kind` 类别。forwarder 有 `engine`、`exchange`、`response`、`internal`、`rejected_plan`、`overloaded`；持久化有 `worker_closed`、`ack_dropped`、`worker_failed`、`database`；投影有 `map_full` 和 `backend_write`；transport 有 `exchange_failed`，另带有界的 transport label。这些事件字段里没有 query name、upstream 地址，也没有自由格式的 error payload。
 

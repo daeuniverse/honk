@@ -162,7 +162,7 @@ Selector 在候选展开和健康过滤前绑定具体节点或子组成员；�
 
 作为对比，Go 版 dae 用 TCP=1，一次短暂的探测丢包就会在 URLTest 选择前把当前节点从候选集里移出，绕过 tolerance 滞后。
 
-死亡状态通常需要连续两次探测成功才能恢复。相关链路、地址或路由变化后，`notify_network_change` 会清除旧冷却、预置死亡状态并触发探测，使一次新的成功即可验证恢复。新注册节点有 60 秒宽限期；其间非强制失败会写入记录，但不计入死亡。探测历史为每个节点、域和地址族保留 100 条。
+死亡状态通常需要连续两次探测成功才能恢复。相关链路、地址或路由变化后，`notify_network_change` 会清除旧冷却，把已死亡状态的连续成功计数设为恢复阈值减一，并触发探测，使一次新的成功即可验证恢复。新注册节点有 60 秒宽限期；其间非强制失败会写入记录，但不计入死亡。健康状态为每个节点、域和地址族保留连续的探测与流量失败计数。
 
 | 探测路径 | 行为 |
 | --- | --- |
@@ -177,7 +177,8 @@ Selector 在候选展开和健康过滤前绑定具体节点或子组成员；�
 
 每个节点最近一次真实 TCP 延迟样本每 60 秒写入状态数据库；启动时只恢复不超过 24 小时的样本。存活性不从缓存恢复。合成的 10 秒占位样本带标记，不出现在历史里，不进入移动平均，也不会当作最近真实样本持久化。选择降级由失败 strike 计数负责，与占位样本无关。
 
-- `src/alive/` API 包括 `register_node`、`notify_check_*`、`report_*_traffic` 和 `record_dial_failure`。组表和 `(member tag, check_url)` 状态仍以名称为 key，因为组没有 NodeId、成员可能是子组，即 sing-box RealTag。`mod.rs` 负责状态、阈值、registry 和 eBPF 连通性推送回调。`probe.rs` 负责 HTTP/raw-connect 的 `probe_node`，以及经 `dial_udp_transport` 的 DNS `probe_node_udp` 测量。`runner.rs` 负责健康检查的 admission、取消和排空，并发探测周期，以及周期、恢复、紧急三种探测循环。`collection.rs` 负责 `DialerCollection` 的延迟、移动平均和拨号失败追踪。`latencies.rs` 用操作复杂度 O(1)、容量 10 的环形缓冲区，测量的 `SystemTime` 提供真实的 Clash 历史记录时间。`last_real_sample()` 会排除合成条目，免得仪表盘显示虚构的 10000 ms。
+- `src/alive/` API 包括 `register_node`、`notify_check_tcp`、`notify_check_dns_udp`、`record_dial_failure`、`report_dial_latency`、`notify_network_change`，以及应用 `HealthSignal` 类型流量与探测结果的 `apply_signal`。组表和 `(member tag, check_url)` 状态仍以名称为 key，因为组没有 NodeId、成员可能是子组，即 sing-box RealTag。
+  `mod.rs` 负责 registry、阈值、探测退避和紧急触发队列。`store.rs` 负责逐节点健康状态、集合和失败计数。`health.rs` 负责信号应用、恢复、回调和连通性发布。`probe.rs` 负责 HTTP/raw-connect 的 `probe_node`，以及经 `dial_udp_transport` 的 DNS `probe_node_udp` 测量。`runner.rs` 负责健康检查的 admission、取消和排空，并发探测周期，以及周期、恢复、紧急三种探测循环。`urltest.rs` 负责按组的 `(member tag, check_url)` 探测 registry。`collection.rs` 负责 `DialerCollection` 的延迟、移动平均和拨号失败追踪。`latencies.rs` 用操作复杂度 O(1)、容量 10 的环形缓冲区，测量的 `SystemTime` 提供真实 Clash 历史时间。`last_real_sample()` 排除合成条目，避免仪表盘显示错误的 10000ms。
 
 `honk-outbound/src/urltest.rs` 负责 HTTP 请求构造和测量，URL 解释委托给
 `honk-config::check` 的规范解码器。core 和 generation URLTest 还共享显式的冷

@@ -45,7 +45,7 @@ dns {
 
 ## 解析器管線
 
-Tier 0 保留舊的 `routing.request` 和 `routing.response`。Tier 1 可加入具名解析器而不取代這兩張表。Tier 2 使用扁平的用戶端 `routing`，節點網域另走 `node_host`。即使跨 include，也不能混用新舊路由、舊快取純量與 `cache {}`，或舊請求 `subtag()` 與 `node_host`。
+Tier 0 保留舊的 `routing.request` 和 `routing.response`。Tier 1 保留這兩張表，並加入可供請求規則和其他解析器參照的具名解析器。Tier 2 用扁平的用戶端 `routing` 規則替換這兩張表，節點網域另走 `node_host`。即使跨 include，也不能混用新舊路由、舊快取純量與 `cache {}`，或舊請求 `subtag()` 與 `node_host`。
 
 ```dae
 dns {
@@ -70,9 +70,75 @@ dns {
 }
 ```
 
-解析器與上游共用不區分 ASCII 大小寫的命名空間；`default` 可作上游名，不能作解析器名。解析器可寫成 `key: value` 區塊，也可寫成階段鏈。續行以帶空白的 `->` 開頭，中間可隔純註解行，不可隔空行。`response {}` 判斷實際傳回的回應，其中 `upstream(name)` 比對葉端上游。`fallback` 可在 `wait` 後發出並行備援請求；`parallel` 同時啟動可用分支。參照不可形成循環，最大深度 8，最多 4 個並行葉端。
+解析器和上游共用一個 ASCII 小寫命名空間。解析器名稱是只含 ASCII 字母、數字、`_`、`-` 和 `.` 的識別碼；不能是 `default`、已宣告的上游名稱、另一個解析器名稱，或保留關鍵字（`asis`、`hosts`、`reject`、`reply`、`accept`、`direct`、`fallback`、`parallel`、`forward`、`cache`、`prefer`、`project`、`ttl`、`ecs`、`drop_qtype`、`response`）。解析器名稱衝突會回報 `dns-name-conflict`。
 
-明確寫出 `cache {}` 時，預設值為 `size: 10000`、`ttl: 0`（保留封包 TTL）、`neg_ttl: 300`、`stale_ttl: 30`、`stale_retention: 3600`、`persist: true`。省略該區塊沿用舊的 600 秒 TTL。修改有效容量必須重新啟動。解析器 TTL 優先於 `fixed_domain_ttl`，其次才是快取預設值。`cache(off)` 略過重用；`project(off)` 獨立禁止路由投影。僅 `prefer` 或 `project` 不同的包裝器共用快取項目，解析鏈不同則隔離。與舊回應規則不同，Tier 2 的 `reject` 和 `drop_qtype` 不會快取也不會清除路由事實。`reply` 預設不投影，也不清除位址族。
+解析器可以寫成 `key: value` 設定區塊，也可以寫成階段鏈，如上例中的 `local` 和 `local_v4`。
+
+續行從下一行帶空白的 `->` 開頭；允許只有註解的行，空行會中斷鏈。設定區塊欄位有 `upstream`、`timeout`、`ecs`、`cache`、`project`、`prefer`、`ttl`、`drop_qtype`、`reject`、`reply` 和 `response`。`upstream` 必須指定解析器或上游名稱、`asis`、`hosts`，或由它們組成的 `fallback`/`parallel` 組合。`forward(name[, timeout: <duration>])` 在鏈中指定目標，並可附加逾時。
+
+一條鏈必須正好有一個目標階段，其他每種階段最多一個；重複階段會被拒絕。解析器參照不可形成循環，深度最多 8 層。組合包含 2 到 4 個分支；一條鏈的分支合計最多 4 個並行葉端。`parallel` 不能包含另一個 `parallel`。response 表最多巢狀 8 層。
+
+### 階段
+
+| 階段 | 參數 | 作用 |
+| --- | --- | --- |
+| 上游或解析器名稱 | 識別碼 | 查詢該上游，或執行該具名解析器。 |
+| `forward(name[, timeout: <duration>])` | 目標名稱；可選正時長 | 選擇目標，並將逾時套用到該階段。 |
+| `asis` | | 重新查詢被攔截的原始目的位址。沒有原始目的位址時失敗。 |
+| `hosts` | | 用 `use_host` 快照回答 IN A/AAAA；未命中時繼續下一條規則或分支，沒有下一條時傳回不匹配。 |
+| `reject` 或 `reject(nodata\|nxdomain\|refused)` | 可選 RCODE | 傳回該 RCODE 的本機應答；裸 `reject` 是 `nodata`。 |
+| `reply(IP, ..., [ttl: <seconds>])` | 一個或多個字面 IP；可選正 TTL，預設 `60` | 傳回合成的 NOERROR 應答，帶上匹配的 A/AAAA 記錄；其他 QTYPE 得到 NODATA。`reply` 預設不發布路由事實；設定 `project(on)` 後，只有符合條件且非 loopback、非未指定的字面位址才會發布。 |
+| `fallback(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | 2 到 4 條以 `->` 連接的階段鏈 | 依序啟動分支。前一個分支失敗或傳回不可用應答時啟動下一個分支；設定 `wait` 時，等待到期也會啟動下一個分支；任何分支傳回 `Closed` 或 `BudgetExceeded`，或第一個分支發生拒絕、過載或終止型上游錯誤，都會結束整組；`primary_timeout` 限制第一個分支。 |
+| `parallel(branch, ... [, accept: <conditions>])` | 2 到 4 條以 `->` 連接的階段鏈 | 符合推測執行資格的分支同時啟動；不符合資格的分支會等待，直到取得主分支資格。 |
+| `accept` | | 僅用於 response 表：保留目前應答。 |
+| `cache(off\|false)` | | 該路徑略過快取讀寫；一般階段鏈可直接使用，`fallback` 或 `parallel` 內則要放在整個組合上，不能放在分支內。 |
+| `drop_qtype(type, ...)` | QTYPE 名稱或數字碼 | 在交換前對匹配的 QTYPE 傳回 NODATA，不快取也不產生路由投影。 |
+| `ecs(strip\|auto\|auto(IPv4)\|IPv4\|IPv4/prefix)` | | 覆寫該路徑的 ECS：停用 honk 注入的 ECS 並原樣轉送原始查詢、自動推斷或設定字首。離上游最近的策略優先。 |
+| `prefer(ipv4\|ipv6\|off\|none)` | | 覆寫該路徑渲染時的位址族偏好。 |
+| `project(on\|true\|off\|false)` | | 啟用或禁止該路徑的路由投影。 |
+| `ttl(<n> \| <min>..<max> \| min: <n>, max: <n>)` | 正的 `u32` 邊界 | 將正應答的所選 TTL 限制在閉區間內。單一值同時設定上下界。 |
+| `timeout(<duration>)` | 正時長 | 限制該路徑的交換；最小的邊界生效。 |
+| `response { ... }` | response 規則表 | 判斷傳回的應答。每個 `response` 階段在每個新的上游應答上依書寫順序執行。 |
+
+時長接受 `ms` 或 `s` 後綴，例如 `150ms`、`2s`，也可以是不帶單位的毫秒數。請求鏈中的裸 `accept` 會被拒絕。`reject`、`reply` 和 `drop_qtype` 不讀取也不寫入快取。`hosts` 位址條目不讀取也不寫入快取；`hosts` 別名會為目標名稱重新選擇請求計畫，該計畫可以使用快取或查詢上游，合成應答不快取。
+
+`response` 表使用相同的規則語法和下文列出的 response 述詞。`upstream(name)` 匹配產生該應答的葉端上游，不是解析器名稱。response 規則可以查詢上游或解析器、accept、reject，或結束該表。
+
+### 管線條件
+
+同一規則裡的條件以 `&&` 連接；述詞參數按 OR 組合；述詞前加 `!` 表示取反。
+
+| 語法 | 表 | 意義 |
+| --- | --- | --- |
+| `qname(...)` | Request、response、`node_host` | 以 `suffix:`、`keyword:`、`full:`、`regex:`、`geosite:` 或裸字尾匹配查詢名稱。 |
+| `cname(...)` | Response | 以與 `qname` 相同的匹配形式匹配應答中的 CNAME 目標。 |
+| `qtype(type, ...)` | Request、response、`node_host` | 匹配 QTYPE 名稱或數字碼。 |
+| `qclass(in, ch, hs, any, ...)` | Request、response、`node_host` | 匹配 QCLASS 名稱或數字碼。 |
+| `sip(IP, CIDR, ...)` | Request、`node_host` | 匹配邏輯用戶端來源。 |
+| `ingress(transparent, bind, internal, api)` | Request、`node_host` | 匹配查詢來源。 |
+| `subtag(tag, ...)` | 僅 `node_host` | 匹配訂閱 tag：精確值、`keyword:` 或 `regex:`，區分大小寫。 |
+| `upstream(name, ...)` | Response | 匹配產生應答的葉端上游；名稱按 ASCII 轉小寫。 |
+| `resp_ip(IP, CIDR, geoip: name, ...)` | Response | 匹配屬於某個 CIDR 或 GeoIP 集的任一應答 IP。 |
+| `rcode(noerror, formerr, servfail, nxdomain, notimp, refused, ...)` | Response | 依名稱或數字值匹配回應碼。 |
+| `has_resp` | Response | 存在應答封包時匹配。 |
+| `has_wanted_ans` | Response | 應答中存在所查詢 QTYPE 的記錄時匹配。 |
+
+`sip` 和 `subtag` 在來源或訂閱 tag 不存在時，即使取反也為 false。`qname`、`qtype`、`qclass`、`sip` 和 `ingress` 是請求側述詞；`cname`、`upstream`、`resp_ip`、`rcode`、`has_resp` 和 `has_wanted_ans` 只在 response 中有效。`node_host` 規則還能看到索引主機的訂閱 tag；平鋪 `routing` 和 response 表中會拒絕 `subtag`。
+
+### 快取區塊
+
+`cache {}` 設定平鋪快取策略，不能與舊版快取純量同時宣告，也不能宣告兩次。預設值：`size: 10000`、`ttl: 0`、`neg_ttl: 300`、`stale_ttl: 30`、`stale_retention: 3600`、`persist: true`。修改有效容量必須重新啟動。
+
+| 欄位 | 意義 |
+| --- | --- |
+| `size` | 最大應答條目數；必須為正，並遵循 [`max_cache_size`](#max_cache_size) 的分片與位元組預算規則。 |
+| `ttl` | 帶記錄的正 NOERROR 應答的快取和回覆 TTL（秒）；`0` 使用非 OPT 封包的最小 TTL。解析器 `ttl` 階段會改為限制應答 TTL；否則由 `fixed_domain_ttl` 覆寫此值。 |
+| `neg_ttl` | NXDOMAIN、SERVFAIL 和 NODATA 生命週期的上限。 |
+| `stale_ttl` | 寫入 serve-stale 正應答的 TTL；`0` 保留快取裡的封包 TTL。 |
+| `stale_retention` | 過期的正應答或 NODATA 仍可用於 serve-stale 的秒數。 |
+| `persist` | 正快取寫入是否通知 [`store_dns`](./experimental.md) 持久化。 |
+
+沒有 `cache {}` 區塊時，使用舊版快取預設值，包括 600 秒固定 TTL。`cache(off)` 略過重用；`project(off)` 獨立禁止路由更新。僅 `prefer` 或 `project` 不同的包裝器共用快取條目；不同解析鏈不共用。Tier 2 `reject` 和 `drop_qtype` 不快取也不清除路由事實。舊版 response `reject` 會發布合成應答，但快取資格仍依原始上游應答判斷；例如上游 `REFUSED` 被渲染為空 `NOERROR` 後仍不快取。`reply` 預設不投影，也不清除位址族。
 
 ## 欄位
 
@@ -82,13 +148,16 @@ dns {
 | `use_host` | `省略`（`false`） | 可重複設定的 hosts 來源：`true` 或路徑 `/etc/hosts` 按標準 hosts 語法讀取，其他路徑按 OxiDNS 相容的規則檔案讀取。見 [`use_host`](#hosts-快照use_host)。 |
 | `client_subnet` | `省略`（`""`） | 命名上游使用的可選 EDNS Client Subnet 預設值，可取 IPv4、IPv4 CIDR、`auto` 或 `auto(IPv4)`。見 [`client_subnet`](#edns-client-subnetclient_subnet)。 |
 | `upstream { ... }` | `省略`（`default: 'udp://223.5.5.5:53'`） | 命名上游伺服器，即 Clash 設定中的 `nameserver`；第一個明確 `upstream` 區塊會替換內建條目。見 [上游](#上游)。 |
-| `routing { ... }` | `省略`（無規則；request fallback 為 `default`；response fallback 為 `accept`） | 有序的 request 和 response 路由，第一條匹配的規則生效。見 [DNS 路由](#dns-路由)。 |
+| `routing { ... }` | `省略`（無規則；request fallback 為 `default`；response fallback 為 `accept`） | Tier 0 的有序 `request` 和 `response` 表，或 Tier 2 的平鋪用戶端規則；第一條匹配的規則生效。見 [DNS 路由](#dns-路由) 和 [解析器管線](#解析器管線)。 |
+| `resolver { ... }` | `省略` | 具名解析器管線，可用於請求路由、Tier 2 規則和其他解析器。見[解析器管線](#解析器管線)。 |
+| `node_host { ... }` | `省略` | 訂閱節點網域使用的節點網域規則表。見[節點伺服器網域](#節點伺服器網域)。 |
+| `cache { ... }` | `省略` | 平鋪快取策略；不能與舊版快取純量組合。見[快取區塊](#快取區塊)。 |
 | `ipversion_prefer` | `省略`（`both`） | 位址族偏好；honk 解析不了的值保持 `both`，並輸出診斷。見 [`ipversion_prefer`](#ipversion_prefer)。 |
 | `optimistic_cache` | `省略`（`true`） | 啟用正、負快取的讀取和寫入。見 [`optimistic_cache`](#optimistic_cache)。 |
-| `optimistic_cache_ttl` | `省略`（`600` 秒） | 除 NXDOMAIN、SERVFAIL 和 NODATA 外，把所有應答的快取 TTL 和訊息 TTL 設為固定值；寫 `0` 用上游應答裡的最小 TTL。見 [`optimistic_cache_ttl`](#optimistic_cache_ttl)。 |
+| `optimistic_cache_ttl` | `省略`（`600` 秒） | 可快取且帶記錄的正 NOERROR 應答的固定快取和訊息 TTL；`0` 使用上游的最小 TTL。NXDOMAIN、SERVFAIL、NODATA 及其他回應碼不使用它。見 [`optimistic_cache_ttl`](#optimistic_cache_ttl)。 |
 | `optimistic_stale_reply_ttl` | `省略`（`30` 秒） | serve-stale 正應答使用的 TTL；非零值替換每個非 OPT RR 的 TTL，寫 `0` 保留快取裡已按策略改寫的 wire TTL。見 [`optimistic_stale_reply_ttl`](#optimistic_stale_reply_ttl)。 |
 | `max_cache_size` | `省略`（`10000`） | 快取條目數上限，最大 100,000；它也決定分片位元組預算。見 [`max_cache_size`](#max_cache_size)。 |
-| `fixed_domain_ttl { domain: seconds }` | `省略`（空） | 按網域覆寫正應答和 NODATA 的 TTL；寫 `0` 時，所有回應碼的應答都不快取。見 [`fixed_domain_ttl`](#fixed_domain_ttl)。 |
+| `fixed_domain_ttl { domain: seconds }` | `省略`（空） | 按網域覆寫正應答和 NODATA 的 TTL；寫 `0` 時，除帶解析器 `ttl` 階段的正應答外，所有回應碼的應答都不快取。見 [`fixed_domain_ttl`](#fixed_domain_ttl)。 |
 
 所有 key 都是可選的。預設值欄寫 `省略`，表示該 key 可以省略，括號裡是它的預設值或等效寫法。純量的延伸範圍、註釋規則和布林取值見[解析規則](#解析規則)。
 
@@ -145,7 +214,7 @@ keyword:internal 192.0.2.30
 regexp:^(foo|bar)\.example$ 192.0.2.40 # 共用位址
 ```
 
-`ipv4only`/`ipv6only` 的硬位址族過濾之後，已知名稱的 IN class A 或 AAAA 查詢優先於 request 規則、快取查詢和上游交換，`reject` 規則也不例外。位址條目沒有所請求的位址族時，honk 返回 NOERROR/NODATA，不查上游。其他 class 和 qtype 照常走正常管線。本機位址記錄用 60 秒 TTL，hosts 應答不走 honk 的 DNS 快取。
+`ipv4only`/`ipv6only` 的硬位址族過濾之後，當沒有任何請求計畫使用 `hosts` 階段時，已知名稱的 IN class A 或 AAAA 查詢優先於 request 規則、快取查詢和上游交換，`reject` 規則也不例外。`hosts` 階段改為在計畫中的位置讀取快照。位址條目沒有所請求的位址族時，honk 返回 NOERROR/NODATA，不查上游。其他 class 和 qtype 照常走正常管線。本機位址記錄預設用 60 秒 TTL；直接選中的位址規則會用計畫中的 `ttl` 階段限制它，`fallback` 或 `parallel` 裡的 `hosts` 位址分支仍維持 60 秒。hosts 位址應答不走 honk 的 DNS 快取。
 
 honk 對 OxiDNS 格式做了擴充：規則可以只寫網域、不寫位址，此時這個名稱就成為該網域的別名：
 
@@ -198,11 +267,11 @@ upstream {
 }
 ```
 
-上游宣告保留名稱原來的拼寫。dae 的請求動作和應答動作解析器先去掉首尾空白，再呼叫 Rust 的 `to_lowercase()`，然後識別關鍵字或產生上游目標。查詢時，轉換後的目標必須和宣告的名稱完全一致。宣告名稱建議用小寫：宣告 `alidns`、動作寫 `AliDNS` 能匹配；兩邊都寫 `AliDNS` 反而匹配不上。舊版結構化目標不做大小寫轉換。
+上游和解析器名稱在查詢前都會按 ASCII 轉成小寫。請求和應答動作解析器先去掉首尾空白並轉小寫，再識別關鍵字或產生目標；結構化舊版目標和宣告也同樣按 ASCII 轉小寫。請寫小寫名稱，如 `alidns`。在 dae 語法中，只有大小寫不同的兩個上游宣告會衝突。
 
 啟動和 reload 時，完整設定驗證會檢查生效的請求規則、應答規則，以及 `fallback` 引用的每個上游名稱。只解析設定的 API 不做這項驗證。第一個明確 `upstream` 區塊會替換內建條目，所以必須保留名為 `default` 的宣告，或者選一個已宣告的回退上游，或者把請求 `fallback` 設為 `reject`、`asis`。即使請求規則覆蓋了所有查詢，`fallback` 驗證也免不掉。
 
-後續的 `upstream` 區塊，honk 會追加到第一個區塊後面。同一名稱宣告多次時，以最後一條為準。
+後續的 `upstream` 區塊，honk 會追加到第一個區塊後面。沒有解析器管線時，重複名稱使用最後一條宣告。使用 `resolver`、`node_host`、平鋪 `routing` 或 `cache {}` 時，重複的上游或解析器名稱是 `dns-name-conflict` 錯誤。
 
 ### URI scheme 與預設值
 
@@ -264,7 +333,7 @@ upstream {
 
 ## DNS 路由
 
-`routing` 裡是排好序的 `request` 和 `response` 規則，第一條匹配的生效。同一個條件裡的引數按 OR 組合；用 `&&` 連起來的條件按 AND 組合。條件前加 `!` 表示取反。
+舊版 Tier 0/1 表位於 `routing.request` 和 `routing.response`。Tier 2 用直接寫在 `routing` 下的平鋪規則替換它們；其述詞和階段見[解析器管線](#解析器管線)。第一條匹配的規則生效。同一個條件裡的引數按 OR 組合；用 `&&` 連起來的條件按 AND 組合。條件前加 `!` 表示取反。
 
 在 `request` 和 `response` 規則裡，matcher 引數內的單引號或雙引號可以保護 `,`、`)`、`&&`、`->`、`#` 和 `//`。只有引號外、詞法單元開頭的 `#` 才開始註釋，前面的空格或 Tab 可以留。緊貼前文的 `#` 仍是資料。`//` 不是註釋：行尾寫斜線註釋會讓規則無效，產生 `legacy-slash-comment` warning，整條規則被省略；應改用 `#`。`qtype('a,aaaa')` 仍然選中兩種型別，並產生 `legacy-quoted-list` warning；建議裸寫，或者逐項加引號。
 
@@ -284,7 +353,7 @@ upstream {
 | `qtype(a, aaaa, ...)` | Request 與 response | 匹配 QTYPE 名稱或數字 `u16`。可識別名稱為 `A`、`AAAA`、`CNAME`、`MX`、`TXT`、`NS`、`PTR`、`SOA`、`SRV`、`HTTPS`、`SVCB`、`ANY` 和 `*`。`*` 是 `ANY` 的別名，不是萬用字元。 |
 | `sip(192.168.50.1, 100.64.0.0/10, 2001:db8::/32)` | 僅 request | 把邏輯用戶端來源和列出的任一個 IP 主機位址或 CIDR 匹配。 |
 | `subtag(MyAirport, keyword: Air, regex: ^Paid)` | 僅 request | 匹配[節點伺服器網域](#節點伺服器網域)查詢所屬訂閱的 tag：精確值、`keyword:` 或 `regex:`，區分大小寫。 |
-| `upstream(name, ...)` | 僅 response | 匹配產生目前應答的上游。名稱精確比較，且不像動作目標那樣轉為小寫。 |
+| `upstream(name, ...)` | 僅 response | 匹配產生目前應答的葉端上游。名稱和宣告一樣按 ASCII 轉小寫。 |
 | `ip(192.0.2.0/24, geoip: private, ...)` | 僅 response | 任一應答 IP 屬於所列 CIDR 或 GeoIP 集時匹配。 |
 
 `qname` 用去掉末尾點的小寫查詢名稱匹配。`full:` 和 `suffix:` 的模式會轉成小寫，但模式裡的末尾點會保留，所以帶末尾點的模式永遠匹配不上。`keyword:` 和 `regex:` 模式區分大小寫；應寫小寫，或者加 `(?i)`。
@@ -344,6 +413,8 @@ dns {
 
 ### Request 動作
 
+這些動作屬於 Tier 0/1 請求表。Tier 2 目標階段見[階段](#階段)。
+
 | 動作 | 結果 |
 | --- | --- |
 | `reject` | 返回空的成功應答。 |
@@ -360,6 +431,8 @@ dns {
 原生 `direct(must)` 的繞過與 `asis` 重新查詢不同；見[DNS 來源/NAT 與投影限制](../design/dns.md#入口路徑)。
 
 ### Response 動作
+
+這些動作屬於 Tier 0/1 response 表。Tier 2 response 表使用[解析器管線](#解析器管線)裡列出的述詞和目標階段。
 
 | 動作 | 結果 |
 | --- | --- |
@@ -407,7 +480,7 @@ dns {
 
 ### optimistic_cache
 
-啟用正、負快取的讀取和寫入。預設 `true`；設為 `false` 時，回覆保留上游 TTL。
+啟用正、負快取的讀取和寫入。預設 `true`；設為 `false` 時不讀取也不寫入快取，回覆保留上游 TTL，除非解析器 `ttl` 階段設定了邊界。
 
 ```dae
 dns {
@@ -417,7 +490,7 @@ dns {
 
 ### optimistic_cache_ttl
 
-設定除 NXDOMAIN、SERVFAIL 和 NODATA 外所有應答的快取生命週期和回覆裡的 RR TTL；這三類回應碼按[負應答](#負應答)處理。預設 `600` 秒。寫 `0` 用上游應答裡的最小 TTL。只接受十進位秒數：`10m` 這類值會產生診斷，並回落到 `60`，不是 `600`。
+設定可快取且帶記錄的正 NOERROR 應答的快取生命週期和回覆裡的 RR TTL。NXDOMAIN、SERVFAIL 和 NODATA 按[負應答](#負應答)處理；其他回應碼不快取。預設 `600` 秒。寫 `0` 用上游應答裡的最小 TTL。只接受十進位秒數：`10m` 這類值會產生診斷，並回落到 `60`，不是 `600`。
 
 ```dae
 dns {
@@ -447,7 +520,7 @@ dns {
 
 ### fixed_domain_ttl
 
-按網域覆寫正應答和 NODATA 的 TTL，先於 `optimistic_cache_ttl` 應用。預設空。寫 `0` 時，所有回應碼的應答都不快取，NXDOMAIN 和 SERVFAIL 也一樣。key 只匹配一個精確名稱，用不帶末尾點的小寫形式，不覆寫子域。
+按網域覆寫正應答和 NODATA 的 TTL，先於 `optimistic_cache_ttl` 應用。預設空。寫 `0` 時，所有回應碼的應答都不快取，NXDOMAIN 和 SERVFAIL 也一樣；只有解析器 `ttl` 階段限制正應答 TTL 的情況例外。key 只匹配一個精確名稱，用不帶末尾點的小寫形式，不覆寫子域。
 
 例如，`www.example.com` 需要單獨的條目：
 
@@ -466,27 +539,27 @@ dns {
 
 ### 快取條目與過期
 
-Request 路由在快取查詢之前執行。查詢除交易 ID 外完全相同，走同一類入口，又選中相同的 DNS 策略和相同的上游或 `asis` 目的位址時，用戶端才共享快取條目；原始用戶端來源不參與快取 key。偏好位址族的渲染仍保留來源中繼資料，所以依賴來源的 sibling 策略不會經由 foreground singleflight 洩漏。
+Request 路由在快取查詢之前執行。查詢除交易 ID 外完全相同，走同一入口 profile，選中相同的解析計畫和 DNS 策略（使用 `asis` 時還要有相同的原始目的位址）時，用戶端才共享快取條目；原始用戶端來源不參與快取 key。偏好位址族的渲染仍保留來源中繼資料，所以依賴來源的 sibling 策略不會經由 foreground singleflight 洩漏。
 
 設了 `optimistic_cache_ttl: 0`，又沒有 `fixed_domain_ttl` 覆寫時，`NOERROR` 正應答取 answer、authority 和 additional 段裡所有非 OPT 記錄的最小 TTL。快取這份應答時，honk 把每個非 OPT 記錄的 TTL 改寫成這個最小值。只要有一條記錄的 TTL 為零，honk 就不快取該應答，並移除精確快取槽，避免舊位址或更早的負應答再次返回。非零的設定 TTL 或固定 TTL 仍能覆寫零值。
 
-honk 只在快取應答時改寫回復 TTL；不可快取的查詢，或者 `optimistic_cache: false` 時，保留上游 TTL。除 `NXDOMAIN` 和 `SERVFAIL` 外的失敗碼，例如 `REFUSED`，按 `optimistic_cache_ttl` 處理，預設快取 600 秒。
+honk 在保留可快取的正應答時改寫其回覆 TTL，也會在解析器 `ttl` 階段限制正應答 TTL 時改寫。其他不可快取的查詢，或者沒有 `ttl` 階段的 `optimistic_cache: false`，保留上游 TTL。NOERROR、SERVFAIL 和 NXDOMAIN 之外的回應碼，例如 REFUSED，不快取。
 
-舊回應路由：即使回應策略 `reject` 把回覆換成合成的 NOERROR，快取生命週期仍按原始上游應答的分類、回應碼和 TTL 決定。所以被拒絕的 REFUSED 保留失敗回應碼的 TTL 規則；沒有設定 TTL 或固定 TTL 覆寫時，被拒絕的 NOERROR 正應答用原始 TTL。
+舊回應路由：即使回應策略 `reject` 把回覆換成合成的 NOERROR，快取生命週期仍按原始上游應答的分類、回應碼和 TTL 決定。沒有設定 TTL 或固定 TTL 覆寫時，被拒絕的 NOERROR 正應答用原始 TTL；被拒絕的失敗回應碼不快取。
 
 快取命中時，訊息裡的記錄 TTL 不會遞減。這種改寫只發生在記憶體裡，已儲存的持久化行不會被刪。
 
 ### 負應答
 
-NXDOMAIN 的快取時間是 `min(SOA TTL, SOA MINIMUM, 300)` 秒。缺少 SOA，或者 SOA 生命週期為零時，honk 不快取，並移除精確快取 key 下已有的正、負快取，避免舊位址又作為過期應答返回。前景結果替換當時已有的寫入結果；背景重新整理只移除它開始時讀到的那一版。`fixed_domain_ttl: 0` 禁止快取，但已有的條目不刪。除此之外，SERVFAIL 仍按 SOA 算出的生命週期處理，預設 60 秒，並限制在 `1..=300` 秒。
+NXDOMAIN 的快取時間是 `min(SOA TTL, SOA MINIMUM, neg_ttl)` 秒，`neg_ttl` 預設為 `300`。缺少 SOA，或者 SOA 生命週期為零時，honk 不快取，並移除精確快取 key 下已有的正、負快取，避免舊位址又作為過期應答返回。前景結果替換當時已有的寫入結果；背景重新整理只移除它開始時讀到的那一版。`fixed_domain_ttl: 0` 禁止快取，但已有的條目不刪。除此之外，SERVFAIL 仍按 SOA 算出的生命週期處理，預設 60 秒，並限制在 `1..=neg_ttl` 秒。
 
-這裡的 NODATA 指沒有 answer 記錄的 NOERROR 應答，即 `ANCOUNT=0`。answer 非空時，honk 仍把它歸為正應答，只含 CNAME/DNAME 的也算。NODATA 的完整訊息留在正快取槽裡，生命週期是 `min(SOA TTL, SOA MINIMUM, 300)` 秒。非零的 `fixed_domain_ttl` 優先於 SOA 和上限，即使缺 SOA 也生效。沒有這個覆寫值時，缺 SOA 或生命週期為零的 NODATA 和 NXDOMAIN 一樣處理：移除精確快取槽，新應答不保留。
+這裡的 NODATA 指沒有 answer 記錄的 NOERROR 應答，即 `ANCOUNT=0`。answer 非空時，honk 仍把它歸為正應答，只含 CNAME/DNAME 的也算。NODATA 的完整訊息留在正快取槽裡，生命週期是 `min(SOA TTL, SOA MINIMUM, neg_ttl)` 秒。非零的 `fixed_domain_ttl` 優先於 SOA 和上限，即使缺 SOA 也生效。沒有這個覆寫值時，缺 SOA 或生命週期為零的 NODATA 和 NXDOMAIN 一樣處理：移除精確快取槽，新應答不保留。
 
 舊回應路由：快取的 NODATA 仍能作為過期應答返回；過期應答改寫的是 SOA 記錄 TTL，不是 SOA MINIMUM。對上游 NODATA 套用回應策略 `reject`，會產生空的 NOERROR 訊息；它的快取生命週期按同樣的 TTL 規則算，SOA 取被拒絕的應答，不取合成訊息。後續請求在這個生命週期內重用合成應答。
 
 ### serve-stale 與重新整理
 
-過期應答，包括快取的 `NODATA`，到期後 1 小時內還能用於 serve-stale，除非已經被淘汰。`optimistic_stale_reply_ttl` 只設定回覆 TTL，不管這個視窗。快取命中時，剩餘時間不超過 `max(原 TTL / 10, 1)` 秒就啟動一次背景重新整理。
+過期應答，包括快取的 `NODATA`，到期後在 `stale_retention` 秒內（預設 `3600`）還能用於 serve-stale，除非已經被淘汰。`optimistic_stale_reply_ttl` 或 `stale_ttl` 只設定回覆 TTL，不管這個視窗。快取命中時，剩餘時間不超過 `max(原 TTL / 10, 1)` 秒就啟動一次背景重新整理。
 
 ### 路由投影
 
@@ -521,10 +594,10 @@ NXDOMAIN 的快取時間是 `min(SOA TTL, SOA MINIMUM, 300)` 秒。缺少 SOA，
 生效的請求路由按下面的優先順序選：
 
 1. 新式 `request.rules` 非空時，用新式規則和它的回退動作，忽略所有舊版欄位。
-2. 新式規則為空、舊版 `rules` 非空時，把舊版規則轉換成請求規則，舊版回退名稱保留原來的拼寫。即使另外配了新式回退動作，也以舊版為準。
+2. 新式規則為空、舊版 `rules` 非空時，把舊版規則轉換成請求規則，舊版回退名稱按 ASCII 轉小寫。即使另外配了新式回退動作，也以舊版為準。
 3. 兩組規則都為空時，用已設定的請求路由。只有回退動作是 `Upstream("default")`，並且舊版回退值不是 `""`、`"upstream"` 或 `"default"` 時，才用舊版值替換它。
 
-`"upstream"` 只在第三個分支裡當哨兵值忽略；有舊版規則時，它就是普通的上游名稱，必須有對應宣告。舊版目標按原樣精確匹配，不套用 dae 動作的大小寫轉換規則。
+`"upstream"` 只在第三個分支裡當哨兵值忽略；有舊版規則時，它就是普通的上游名稱，必須有對應宣告。舊版結構化目標會按 ASCII 轉小寫，並作為名稱精確匹配，不按關鍵字解釋。
 
 驗證診斷保留原始欄位路徑。新式規則和回退用 `dns.routing.request.rules[i].action` 和 `dns.routing.request.fallback`；轉換後的舊版規則用 `dns.routing.rules[i].upstream`；轉換或提升的回退用 `dns.routing.fallback`。
 

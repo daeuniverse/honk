@@ -22,7 +22,7 @@ HostFacts 与辅助私有 TUN 保持单队列。honk 拒绝不支持的设置，
 1. 完成静态/runtime 准入，取得真实 instance lock，初始化 required 精确旁路
    mark M。`prepare_dns_bind(&Config)` 解析并保留启用 bind endpoint 的实际
    `SocketAddr` 候选；关闭监听时返回 `None`。先计费 runtime/RX 与 plain scope；
-   true 额外准备独立 Host scope 和 source owner，均共用 384 MiB 预算。
+   true 额外准备独立 Host scope 和 source owner，均共用捕获预算（`CAPTURE_MEMORY` 为 384 MiB 回退值，根预算最高可放大至 4 GiB）。
 2. 用真实 TCP/UDP socket 验证 required mark，先订阅 rtnetlink 再 snapshot。
    拒绝已占用的名称/表/五个优先级及不支持的 RPDB/main/default 拓扑。先创建
    私有 setup receipt，持久化 create intent，再执行 exclusive TUN ioctl；
@@ -36,7 +36,7 @@ HostFacts 与辅助私有 TUN 保持单队列。honk 拒绝不支持的设置，
    32760）和五条 rule；此时不安装 unicast capture，Endpoint 未 ready 期间所选
    prefix 由 guard 拒绝，不能原生漏过。
 4. 将已计费 scope 与原 owner 交给 driven packet supervisor，传入保留的 DNS
-   bind 候选和plain TUN 执行域。就绪和失败清理期间服务所有 driver；
+   bind 候选和 plain TUN 执行域。就绪和失败清理期间服务所有 driver；
    DNS、软件 flags 与订阅 authorization 均须 ready。true 模式在捕获激活前将
    source owner 绑定到真实 FD 与 attachment。
    多队列模式等待全部队列工作任务就绪，并完成最终 FD 和队列回读，才发布捕获路由。
@@ -44,6 +44,8 @@ HostFacts 与辅助私有 TUN 保持单队列。honk 拒绝不支持的设置，
    watch 的同时建立最终 `Topology::admit_tun` 订阅及完整 snapshot。全部准入成功
    后才开共享 gate，调用 `capture_ready()`，报告 `TUN datapath ready`、lifecycle
    Running 和 sd_notify READY。close 不能在此竞争中被绕过。
+
+启用 IPv4 时，启动在创建资源之前读取 `net.ipv4.conf.all.rp_filter`，只接受 `0` 或 `2`；严格模式 `1`、未知值和读取失败都会拒绝启动。setup 只把自有 TUN 链路的 `rp_filter` 设为 `0`，从不写入全局设置。有效值为 `max(all, interface)`，因此自有链路的 `0` 无法降低全局 `1`。honk 不在运行期检查操作人员事后是否改为严格模式；纯 IPv6 TUN 不读取这项 IPv4 设置。
 
 Receipt 位于 `<data_dir>/state/tun-<netns_cookie>-<instance_nonce>.json`，
 create-new、mode 0600、拒绝 symlink。它记录完整源码 SHA、PID/starttime、实际
@@ -101,7 +103,7 @@ Owner 在有界 RX 前后服务所有 driver。RX 每轮最多 32 次 syscall �
 
 | TUN write 结果 | 所有权 |
 | --- | --- |
-| 完整 vnet+IP record 长度 | 内核接受这一个 record，锁外释放 lease；不代表远端交付或 TCP ACK。 |
+| 完整 vnet+IP record 长度 | 内核接受这一个 record，锁外释放 lease；不等于远端交付或 TCP ACK。 |
 | EAGAIN/EWOULDBLOCK | 原 lease、metadata、bytes、scope、FlowId 保持在该类别队首，注册 writable 后重试该记录。 |
 | EINTR | 保留同一 lease、metadata 和 bytes，在有限 syscall 预算内重试/让出。 |
 | 零或短写 | 致命 packet-boundary violation，禁止写 suffix 或重发整包；保留已报告的部分结果，明确处置本地所有权。 |
@@ -161,7 +163,7 @@ routing {
 
 在 Endpoint 命令循环开放前，只要准入了辅助 L3 LAN 或 Host 接口，后端就设置 `has_gateway_auxiliary`，不依赖当前绑定。因此即使仅配置 Host、接口仍在等待或 `dns_projection` 为 `false`，重载也要求持有网关重载句柄。`same_device_setup` 将省略后端和显式 TC 视为等价。切换后端、修改 TUN 设备配置、改变 XDP 有序 LAN/WAN/Host 列表（包括 `?`）或 `xsk`、`workers`、`dns_projection` 的生效值都须重启。`poll_mode` 和 `busy_poll` 可热重载。
 
-每个 Port 为 retained RX slot 预留 `R * 1024` 字节，其中 `R = min(rx_frames, ring_size)`。这些内存与 UMEM 及其他 capture 资源共用 384 MiB `CAPTURE_MEMORY` 预算（见 `honk-xsk/src/port.rs::RetainedRxSlots::{layout,new}` 与 `honk-core/src/xdp.rs::prepare`）。
+每个 Port 为 retained RX slot 预留 `R * 1024` 字节，其中 `R = min(rx_frames, ring_size)`。这些内存与 UMEM 及其他 capture 资源共用捕获预算（`CAPTURE_MEMORY` 是 384 MiB 回退值）。见 `honk-xsk/src/port/rx.rs::RetainedRxSlots::{layout,new}` 与 `honk-core/src/xdp/config.rs::prepare`。
 
 借用 RX 不占用 retained slot。Port 校验并取得整包的全部帧后才调用回调，在批末发布 RX consumer 并补充 FILL。后缀有误只提交已接纳的前缀；回调 panic 时关闭 Port，不发布该批，也不回收被中断包的帧。关闭后再次调用接收接口不能改变这个结果。即使先完成的 TX 帧已被复用，原包的 owner 槽也要等最后一个描述符完成后才归还空闲链表。
 
@@ -197,11 +199,11 @@ device-bound 程序必须以真实入站验证，不能使用 `BPF_PROG_TEST_RUN
 L2 group 地址不能让单播 IP 获得原生 socket 豁免。原生 ARP/ND 和 IP 特殊地址
 处理保留；定向广播取自最多 64 条精确的本地表 `RTN_BROADCAST` 路由，不猜后缀。
 
-物理捕获默认强制 ZeroCopy；`xsk: copy` 指定 Copy，`xsk: auto` 根据每个成员的能力与所需 segment 数选择模式。Auto 选择 ZeroCopy 后 bind 失败不会重试 Copy。每次 bind 均回读验证；模式变更需重启。Host 不使用 AF_XDP 队列。
+物理捕获默认强制 ZeroCopy。`xsk: copy` 指定 Copy，`xsk: zerocopy` 显式指定默认的 ZeroCopy，`xsk: auto` 根据每个成员的能力与所需 segment 数选择模式。Auto 选择 ZeroCopy 后 bind 失败不会重试 Copy。每次 bind 均回读验证；模式变更需重启。Host 不使用 AF_XDP 队列。
 
 只读启动准入最多汇总 256 条问题，额外问题计入 omitted，前置条件失败导致无法检查的项目标为 `NOT_CHECKED`。检查包含捕获布局、队列、设备能力、外来 XDP、拓扑、内存，以及 Endpoint 的 zone-0 CT 和上联条件。通过后才准备 VLAN feature、加载程序、创建 FD 持有的 link 并绑定队列；supervisor 就绪和拓扑验证之后激活。后续队列失败也会撤销已创建 link。物理 Endpoint link 和程序不 pin；外来 XDP 会被拒绝。进程退出或 SIGKILL 关闭 link FD，内核恢复转发，但已有代理会话可能需要重连。Host 出口独立使用 FD 持有的 TCX 绑定。
 
-物理队列由从 0 开始编号的专用包线程驱动；纯 Host 不启动物理包线程。异步协调器在同一运行时串行执行阻塞的 RTNL 和网关维护，不占用包线程。链路静默时，协调器会在一秒后读回每个自有 link FD 的身份。该检查能发现自有链接脱离或所挂程序变化，不查询其他 XDP 模式，也不代表全量拓扑快照。每个存活的 RTNL watcher 都独立计费 64 KiB 接收缓冲，包括最终启动准入时新旧实例短暂重叠的时段。
+物理队列由从 0 开始编号的专用包线程驱动；纯 Host 不启动物理包线程。异步协调器在同一运行时串行执行阻塞的 RTNL 和网关维护，不占用包线程。链路静默时，协调器会在一秒后读回每个自有 link FD 的身份。该检查能发现自有链接脱离或所挂程序变化，不查询其他 XDP 模式，也不构成全量拓扑快照。每个存活的 RTNL watcher 都独立计费 64 KiB 接收缓冲，包括最终启动准入时新旧实例短暂重叠的时段。
 
 Linux 以 `NLM_F_DUMP_INTR` 标记拓扑转储时，honk 丢弃本次不完整的快照，在同一网络命名空间新开 dump socket，从头读取。XDP 和 TUN 的拓扑读取在同一个两秒截止时间内最多尝试八次。若各次转储都被中断，准入失败。非法拓扑和监听通知丢失沿用各自的失败处理。
 
@@ -221,7 +223,7 @@ IPv4 和 IPv6 的原方向初始 TCP SYN 在匹配连接已进入 `TIME_WAIT` �
 
 准入的 802.3ad bond 是一个逻辑 realm，XDP 挂在物理以太网或 veth 成员上；其他 bond 模式或不支持的哈希策略被拒绝。同 realm 的 peer 可以换成员，已导出输出保持原成员。多成员 realm 使用 CPU 输出而不使用 generated output，有性能代价；单成员 bond 可以使用 generated output。realm 的 Stack owner 数为 `min(W, 成员最小队列数)`。例如配置 4 个 worker，bond 成员分别有 4 和 1 个队列，4 个 RX worker 都能收包，但只有 owner 0 驱动该 realm 的 Stack。捕获身份变化、新成员加入 bond、ENOBUFS 或 `Desynchronized` 为致命错误；carrier、LACP 状态、统计及其他设备变化忽略。地址更新刷新本机集合；成功重同步前保持已发布 map，重同步失败为致命错误。地址 dump 中断在三轮同步内重试。
 
-内核 map/program 内存与 UMEM 一同计入共享 384 MiB 捕获预算；重载期间新旧 generation 同时计费。见[重载限制](./control-plane.md#reload-与运行时-generation)。
+内核 map/program 内存与 UMEM 一同计入共享捕获预算（`CAPTURE_MEMORY` 是 384 MiB 回退值）；重载期间新旧 generation 同时计费。见[重载限制](./control-plane.md#reload-与运行时-generation)。
 
 [辅助 L3 LAN](../reference/global.md#辅助-l3-lan) 从 TCX ingress 进入同一策略，不提供 MAC 事实。原生判定继续执行内核链；选中 Endpoint 的包重定向到该绑定独占、无地址的 TUN。TCX 使用独立的 per-CPU scratch 和 skb conntrack 查询；解析同时受 IP 声明长度和 skb 线性区长度约束，只有必需首部不在线性区时才拉取。已知归属 Endpoint 的 ICMP 错误交给 Stack 核查引用；未知传输流的引用不会建立新归属。
 
@@ -245,6 +247,7 @@ XDP 通过 userspace backend 拥有规范 routing、domain 与 health 发布。n
 就绪时取一次初始样本，正常关闭在 socket 拆除前另取最终样本，不增加空闲采样 timer。
 `StatsManager` 仅共享最新有界观测，供 native `/api/v1/datapath` 的
 `x-honk.xdp` 与 Clash `/stats` 的 `xdp` 使用；GET 不读取内核、不改变 polling。
+投影同时给出 `cross_worker_handoffs`、按目的队列拆分的 `handoffs`（分为 Endpoint 与非 Endpoint 封装），以及 `direct_attach_fallback` 和 `direct_attach_fallback_failed`。
 按实际准入队列数分配共享存储，构造前计费，最后一个诊断读者释放后才退还预算；
 诊断不保留 Port、FD 或包 lease。身份采用真实 namespace/attachment/ifindex/queue，
 并保留实际 bind 模式与容量、采样时间/序列、不可用/错误/恢复，以及
@@ -301,7 +304,7 @@ Host TCX egress 位于原路由选择与 POSTROUTING 之后。转发包和恰好
 
 在[点对点 PPP 出口](../reference/global.md#xdp-host-endpoint)上，TCX 看到的是驱动添加 PPP 协议字段前的 IP 包。私有 TUN 沿用外口 MTU。RTNL 不暴露 PPP 通道的承载设备，须由操作员将其排除在捕获范围之外。重拨若替换绑定，旧流随之退役，不会迁移。
 
-在 RAWIP 上，TCX 逐包测量网络头偏移，验证 EtherType 后才剥除 14 字节头。回复以裸 IP 回注原 PPP、RAWIP 或固定隧道接口；本机回注不代表回复曾穿越隧道。即使 ifindex 不变，更换隧道承载口、端点或模式也会使旧绑定退役。
+在 RAWIP 上，TCX 逐包测量网络头偏移，验证 EtherType 后才剥除 14 字节头。回复以裸 IP 回注原 PPP、RAWIP 或固定隧道接口；本机回注不能证明回复曾穿越隧道。即使 ifindex 不变，更换隧道承载口、端点或模式也会使旧绑定退役。
 
 已关闭的 Host 绑定依次退役。队首删除自己的 gate 和设备映射时，不占捕获注册表或绑定锁。删除失败会保留原设备对及其预算；该出口的旧归属清理完毕前不得重绑。
 
@@ -553,7 +556,7 @@ conn-state 可能已经是 Closing：TC 在任何 FIN 或 RST 上标记 Closing�
 
 LAN/WAN 的 TCP/UDP 目的端口 `53` 先经过既有入口和控制面排除，然后只执行一次正常有序策略，不另外扫 must 规则。走原生、丢弃、原始转发还是控制器，由[流量规则所有权](../reference/routing.md#出站目标与-must)决定。具体地址或通配地址上的本地 `:53` listener 都不能覆盖这个策略。端口 `53` 仍豁免 LAN ingress 和 WAN egress 上的出站健康检查丢包，但已选的用户 `must` 结果不豁免。
 
-只有非 DNS 流量会在流量策略之前探测本地 socket。探测用的是报文所在的当前网络命名空间，即负 netns ID，不是相对命名空间 ID `0`。匹配到的非 honk socket 可以接收；通配匹配还要求完整 FIB 返回 `NOT_FWDED`。TCP 纯 SYN 跳过探测的行为保留。解析出的目的端口 `53` 请求，在标记非零且完全匹配控制面 bypass mark 时保留原生投递；普通请求继续执行路由，不探测本地 listener。后端回包仍受非 53 策略约束。bind 留空不代表关闭透明 DNS。
+只有非 DNS 流量会在流量策略之前探测本地 socket。探测用的是报文所在的当前网络命名空间，即负 netns ID，不是相对命名空间 ID `0`。匹配到的非 honk socket 可以接收；通配匹配还要求完整 FIB 返回 `NOT_FWDED`。TCP 纯 SYN 跳过探测的行为保留。解析出的目的端口 `53` 请求，在标记非零且完全匹配控制面 bypass mark 时保留原生投递；普通请求继续执行路由，不探测本地 listener。后端回包仍受非 53 策略约束。bind 留空不等于关闭透明 DNS。
 
 实际本地 socket 的优先接收不等于所有网关地址强制直连。非 DNS TCP 纯 SYN 的现有探测策略不变，所以不能承诺不做配置就能一直访问网关管理面；需要时使用[显式用户规则](../reference/routing.md#显式本地路由)。
 

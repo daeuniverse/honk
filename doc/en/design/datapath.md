@@ -28,7 +28,8 @@ setup and accepts only its own newly created device and FDs.
    retains the enabled bind endpoint's actual `SocketAddr` candidates; disabled
    listening returns `None`. Fund runtime/RX storage and the plain non-HOST
    `PacketScope`; true additionally funds a separate Host scope and source owner,
-   all under the same 384 MiB budget before capture activation.
+   all under the same capture budget before capture activation (`CAPTURE_MEMORY`,
+   384 MiB, is the fallback; the root budget scales up to 4 GiB).
 2. Verify the required mark on actual TCP/UDP sockets, subscribe to rtnetlink and
    snapshot. Refuse occupied name/table/all five priorities and unsupported
    RPDB/main/default topology. Create the private setup receipt and persist the
@@ -56,13 +57,20 @@ setup and accepts only its own newly created device and FDs.
    open the shared gate, call `capture_ready()`, and report `TUN datapath ready`,
    lifecycle Running and sd_notify READY. Close cannot lose this readiness race.
 
+When IPv4 is enabled, startup reads `net.ipv4.conf.all.rp_filter` before creating
+resources and accepts only `0` or `2`; strict `1`, unknown values and read failures
+reject startup. Setup sets `rp_filter=0` only on the owned TUN link and never
+writes the global setting. The effective value is `max(all, interface)`, so the
+owned link cannot lower global `1`. honk does not detect a later operator change
+to strict mode at runtime; IPv6-only TUN does not read this IPv4 setting.
+
 The receipt at `<data_dir>/state/tun-<netns_cookie>-<instance_nonce>.json` is
 create-new, mode 0600 and nonsymlink. It journals full source SHA, PID/starttime,
 actual namespace/link/attachment identity and exact address/route/rule keys with
 Intent/Acknowledged/Removed states, persisting and fsyncing each transition.
 Multi-queue receipts distinguish exclusive creation from queue attachment and
 record the expected and observed queue counts.
-Only confirmed instance-owned objects can be removed. Ambiguity retains the
+honk removes only confirmed instance-owned objects. Ambiguity retains the
 receipt and object; a receipt never authorizes adoption or automatic recovery.
 
 Active capture routes use metric 1024 in both families, while static blackhole
@@ -93,17 +101,17 @@ FD. Direct makes a new dial; neither scope/tuple/mark nor generated replies gran
 original-operation or pre-NAT/TTL equivalence.
 
 Each queue uses one funded 65,586-byte RX buffer (10 vnet + 65,575 ordinary IPv6 + 1 sentinel)
-and one ingress timestamp per turn. A full-buffer read is rejected as possibly
-truncated; exact IP extent and vnet flags/type/family/header/checksum bounds must
-validate before the combined metadata/source/admission path. TCPv4/TCPv6 GSO enters
+and one ingress timestamp per turn. The reader rejects a full-buffer read as
+possibly truncated. Exact IP extent and vnet flags/type/family/header/checksum
+bounds must validate before the combined metadata/source/admission path. TCPv4/TCPv6 GSO enters
 as one contiguous run. Negotiated UDP L4 GSO preserves each datagram, including a short tail; ordinary UDP partial checksums do not require USO. IPv4 headers,
 ICMP and completed reassembly still verify checksums; Endpoint/WireGuard trust rules
-are unchanged. Borrowed UDP is accepted/copied through funded ingress before the
-next read. The source callback checks the live reverse consumer for this scope and
+are unchanged. The ingress path accepts or copies borrowed UDP into funded storage
+before the next read. The source callback checks the live reverse consumer for this scope and
 attachment; it never writes the FD, blocks or re-enters the scope mutex.
 
 In multi-queue mode one coordinator manages one Tokio task and one PacketDriver per queue.
-A non-fragment packet on its canonical owner is processed directly from the RX buffer.
+The canonical owner processes a non-fragment packet directly from the RX buffer.
 Other queues hand off owned records through bounded FIFO inboxes funded before startup.
 Queue 0 owns IP reassembly and forwards completed packets to their canonical owners with
 `RxMeta::VERIFY` and the completion ingress timestamp. Ordinary packets preserve their RX
@@ -196,7 +204,7 @@ Startup classifies each `LanSpec` (name and optional bit) and builds the physica
 
 Before the endpoint command loop opens, the backend sets `has_gateway_auxiliary` if it admitted any auxiliary L3 LAN or Host interface, regardless of live bindings. Reload therefore requires the gateway reload handle even for Host alone, while a link waits or when `dns_projection` is false. `same_device_setup` treats omitted and explicit TC alike. A backend change, any TUN device change, or a change to an ordered XDP LAN/WAN/Host list (including `?`) or effective `xsk`, `workers` or `dns_projection` requires restart. `poll_mode` and `busy_poll` can change on reload.
 
-Each Port reserves `R * 1024` bytes for retained RX slots, where `R = min(rx_frames, ring_size)`. These share the 384 MiB `CAPTURE_MEMORY` budget with UMEM and other capture resources (see `honk-xsk/src/port.rs::RetainedRxSlots::{layout,new}` and `honk-core/src/xdp.rs::prepare`).
+Each Port reserves `R * 1024` bytes for retained RX slots, where `R = min(rx_frames, ring_size)`. These share the capture budget (`CAPTURE_MEMORY` is the 384 MiB fallback) with UMEM and other capture resources. See `honk-xsk/src/port/rx.rs::RetainedRxSlots::{layout,new}` and `honk-core/src/xdp/config.rs::prepare`.
 
 Borrowed RX does not consume a retained slot. It validates and leases the whole packet before the callback, and publishes the RX consumer and replenishes FILL at batch end. A malformed suffix commits only the admitted prefix. If the callback unwinds, the Port closes without publishing that batch or recycling the interrupted packet; a later receive call cannot undo that decision. TX owner slots return to the free list only after the packet's final descriptor completes, even if an earlier frame has already been reused.
 
@@ -239,9 +247,9 @@ L2 group addresses cannot grant unicast IP a native socket exemption. Existing
 native ARP/ND and IP special-address handling remains; directed broadcasts come
 from at most 64 exact local-table `RTN_BROADCAST` routes, never suffix guesses.
 
-Physical capture defaults to forced ZeroCopy; `xsk: copy` requests Copy and `xsk: auto` selects per member using advertised capabilities and required segments. Auto does not retry Copy after a selected ZeroCopy bind fails. Every bind is read back; mode changes require restart. Host has no AF_XDP queue.
+Physical capture defaults to forced ZeroCopy. `xsk: copy` requests Copy, `xsk: zerocopy` requests the default explicitly, and `xsk: auto` selects per member using advertised capabilities and required segments. Auto does not retry Copy after a selected ZeroCopy bind fails. Every bind is read back; mode changes require restart. Host has no AF_XDP queue.
 
-Read-only startup admission collects up to 256 issues, reporting omitted counts and `NOT_CHECKED` for checks whose prerequisites failed. It checks capture layout, queues, device capabilities, foreign XDP, topology, memory, and, for Endpoint, zone-0 CT and uplink prerequisites. Only after admission does it prepare VLAN features, load programs, create FD-owned links and bind queues; supervisor readiness and topology validation precede activation. Failure unwinds previously created links, including failure on a later queue. Physical Endpoint links and programs are not pinned; foreign XDP is refused. Process exit or SIGKILL closes link FDs and restores kernel forwarding, although existing proxy sessions may need to reconnect. Host egress has its own FD-owned TCX binding.
+Read-only startup admission collects up to 256 issues, reporting omitted counts and `NOT_CHECKED` for checks whose prerequisites failed. It checks capture layout, queues, device capabilities, foreign XDP, topology, memory, and, for Endpoint, zone-0 CT and uplink prerequisites. Only after admission does it prepare VLAN features, load programs, create FD-owned links and bind queues. Supervisor readiness and topology validation precede activation. Failure unwinds previously created links, including failure on a later queue. Physical Endpoint links and programs are not pinned; foreign XDP is refused. Process exit or SIGKILL closes link FDs and restores kernel forwarding, although existing proxy sessions may need to reconnect. Host egress has its own FD-owned TCX binding.
 
 Physical queues run on dedicated threads numbered from 0; Host-only capture starts none. The async coordinator schedules RTNL and periodic gateway checks in one blocking job on the same runtime, outside the packet threads. On a quiet link the coordinator schedules an identity read of each owned link FD after one second. This check detects a lost or replaced attachment; it does not query other XDP modes or take a fresh topology snapshot. Each live RTNL watcher charges its own 64 KiB receive buffer, including the overlap during final startup admission.
 
@@ -261,9 +269,9 @@ Only zone 0 is supported. Nonzero or unprovable nft or legacy zones fail admissi
 
 Like TC, DNS-derived ordinary unmarked Direct in Rule mode can pass in all four dial modes. A hostname resolved via external DoH can share a CDN address with a Direct hostname that honk learned; the unseen hostname cannot veto that IP fact. Conflicting names that honk does observe still disqualify the address, as do more than 32 owners.
 
-An admitted 802.3ad bond is one logical realm, with XDP on its physical Ethernet or veth members; other bond modes and unsupported hash policies are refused. A peer can move between members of that realm; already exported output keeps its original member. Multi-member realms use CPU output rather than generated output, a performance cost; a single-member bond may use generated output. The realm has `min(W, smallest member queue count)` Stack owners. With `W = 4` and a 4-queue plus 1-queue bond, all four RX workers can receive, but only owner 0 drives this realm’s Stack. Captured identity changes, a new bond member, ENOBUFS or `Desynchronized` are fatal; carrier, LACP state, statistics and unrelated device changes are ignored. Address updates refresh the local set; the published map remains until successful resynchronization, and failure is fatal. Interrupted local address dumps are retried within three synchronization rounds.
+An admitted 802.3ad bond is one logical realm, with XDP on its physical Ethernet or veth members; other bond modes and unsupported hash policies are refused. A peer can move between members of that realm; already exported output keeps its original member. Multi-member realms use CPU output rather than generated output, a performance cost; a single-member bond may use generated output. The realm has `min(W, smallest member queue count)` Stack owners. With `W = 4` and a 4-queue plus 1-queue bond, all four RX workers can receive, but only owner 0 drives this realm’s Stack. Captured identity changes, a new bond member, ENOBUFS or `Desynchronized` are fatal. Carrier, LACP state, statistics and unrelated device changes are ignored. Address updates refresh the local set; the published map remains until successful resynchronization, and failure is fatal. Interrupted local address dumps are retried within three synchronization rounds.
 
-Kernel map/program memory is charged alongside UMEM to the shared 384 MiB capture budget; reload temporarily charges old and new generations. See [reload limitations](./control-plane.md#reload-and-runtime-generations).
+Kernel map/program memory is charged alongside UMEM to the shared capture budget (`CAPTURE_MEMORY` is the 384 MiB fallback); reload temporarily charges old and new generations. See [reload limitations](./control-plane.md#reload-and-runtime-generations).
 
 A configured [auxiliary L3 LAN](../reference/global.md#auxiliary-l3-lan) enters this policy at TCX ingress without a MAC fact. Native decisions continue the kernel chain; Endpoint redirects go to the binding's exclusive, unnumbered TUN. The TCX program uses its own per-CPU scratch and skb conntrack lookup. It bounds header reads by both the declared IP extent and the linear skb extent, pulling only missing header bytes. ICMP errors with a known Endpoint owner reach the Stack for quote validation; an unresolved transport quote does not create an owner.
 
@@ -278,7 +286,7 @@ and DMA release still need their own evidence.
 
 Endpoint output can use one reserved UMEM frame in a single-member realm when `14 + 4 * vlan_count + logical_mtu.max(1280) <= FRAME_SIZE`. A local UDP reply, including an empty datagram, can use this path after older bulk output and fragments, with a validated peer and a complete packet within the MTU. The sender is confirmed after the TX producer is published, not on descriptor preparation or NIC completion. Multi-member and jumbo realms retain CPU output and whole-chain SG; oversized datagrams in eligible realms still use a funded CPU first fragment.
 
-`Port::transmit_generated(class, max_length, generate)` reserves actual single-frame/ring/sidecar capacity before invoking its synchronous generator; scope credit is also reserved before Stack emission. Private guards cancel unpublished reservations on no output, error or panic. Original FlowId retention is installed under the scope mutex, then exact peer/header completion runs unlocked without await or RX service. Only the actual length, padded with zeroes to the Ethernet minimum, is published at the unshifted frame base; published ownership survives later errors until real CQ. CPU and direct Endpoint owners share mixed exact-scope CQ batch return. The existing 32 considered outputs/class/realm and 64 CQ-descriptor bounds, independent ACK/retransmission/CQ lifetimes, E3.1 handoff and process-lifetime UMEM charges remain. Eligible driver turns skip only CPU pulling and finalize timers/events/close/deadlines after direct emission; they add no busy polling. Only one intermediate Endpoint CPU-IP-frame-to-UMEM copy is removed, not TCP payload/checksum or relay copies; this is not universal UDP zero-copy, a resident-memory reduction or measured gains.
+`Port::transmit_generated(class, max_length, generate)` reserves actual single-frame/ring/sidecar capacity before invoking its synchronous generator; scope credit is also reserved before Stack emission. Private guards cancel unpublished reservations on no output, error or panic. Original FlowId retention is installed under the scope mutex, then exact peer/header completion runs unlocked without await or RX service. Only the actual length, padded with zeroes to the Ethernet minimum, is published at the unshifted frame base; published ownership survives later errors until real CQ. CPU and direct Endpoint owners share mixed exact-scope CQ batch return. The existing bounds remain: 32 considered outputs/class/realm, 64 CQ descriptors, independent ACK/retransmission/CQ lifetimes, E3.1 handoff and process-lifetime UMEM charges. Eligible driver turns skip only CPU pulling and finalize timers/events/close/deadlines after direct emission; they add no busy polling. Only one intermediate Endpoint CPU-IP-frame-to-UMEM copy is removed, not TCP payload/checksum or relay copies; this is not universal UDP zero-copy, a resident-memory reduction or measured gains.
 
 XDP owns canonical routing, domain and health publication through the userspace backend. The native API reports datapath kind `userspace` without claiming hardware counters or program/attachment inventory. TC listener/token and kernel witness APIs remain unsupported.
 
@@ -292,7 +300,10 @@ initial sample and normal close takes a final sample before socket teardown.
 There is no new idle sampling timer.
 `StatsManager` shares only the latest bounded observations with native
 `/api/v1/datapath` (`x-honk.xdp`) and Clash `/stats` (`xdp`); neither GET samples
-the kernel or changes polling. Exact admitted queue storage and its shared
+the kernel or changes polling. The projection also reports
+`cross_worker_handoffs` and per-destination `handoffs` for endpoint and
+non-endpoint envelopes, plus `direct_attach_fallback` and
+`direct_attach_fallback_failed`. Exact admitted queue storage and its shared
 owner are funded before construction, with funding retained through the last
 diagnostic reader. No diagnostic retains a Port, FD or packet lease.
 Queue identity is the real namespace/attachment/ifindex/queue, with actual bind

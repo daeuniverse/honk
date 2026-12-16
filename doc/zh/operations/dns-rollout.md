@@ -10,7 +10,7 @@
 - 只有特权灰度需要以下条件：root 或免密 `sudo`；支持 cgroup v2 和原始 BTF 的 Linux 内核，BTF 可以来自内核自带、OpenWrt 的 `/usr/lib/debug/boot/vmlinux`，或用 `HONK_VMLINUX_BTF` 指定的外部文件；以及真实冒烟检查所需的目标接口、路由和 DNS 客户端。
 - Rust stable、项目 nightly 工具链、`rust-src`、`bpf-linker`、CMake、C/C++ 编译器、libclang/bindgen 依赖和 `readelf`。
 - 当前二进制、配置、BPF 目标文件和持久化状态的确切路径。状态在 `<data_dir>/state/`，使用状态数据库之前是 `cache.db`。还要留出足以保存只读回滚副本的空间，并记下上一份已知可用二进制与配置的校验和。
-- 观察服务日志和主机健康的渠道。DNS 计数器和结构化日志只供内部诊断，没有新增公开的 DNS 指标 endpoint。
+- 观察服务日志和主机健康的渠道。DNS 计数器和结构化日志是诊断信息；没有公开的 DNS 指标 endpoint。
 
 ## 部署前与备份
 
@@ -21,10 +21,15 @@
    just dns-smoke
    ```
 
-   该命令构建 debug 版 `honk-core`，并用 `--mock-ebpf` 启动真实进程。它分别通过 UDP 和一条持久 TCP 连接，在配置不变的 SIGHUP 前后各验证一次配置中的 loopback listener。命令返回前会停止进程并清除全部临时资源。
+   该命令构建 release 版 `honk-core`，并用 `--mock-ebpf` 启动真实进程。它先通过 UDP 和一条持久 TCP 连接验证 loopback listener，发送一次内容不变的 SIGHUP，然后再发一次 UDP 查询。命令返回前会停止进程并清除全部临时资源。要测试已有二进制而不重新构建，把 `HONK_CORE_BIN` 设为该可执行文件：
+
+   ```bash
+   HONK_CORE_BIN=/path/to/honk-core just dns-smoke
+   ```
+
 3. 用常规服务管理器暂停已安装的服务，把当前二进制和配置复制到带时间戳的只读回滚路径。
-4. 服务暂停期间备份持久化状态（`<data_dir>/state/` 或 `cache.db`），并保留所有权和权限模式。启用 `global.store_subscribe` 时，还要备份旧订阅存储，也就是 `<data_dir>/.sub`、`/var/share/honk/.sub` 与 `./.sub` 里第一个找到的私有 `.sub` 目录。带状态数据库的候选版本首次启动时会导入并删除其中的 `*.sub` 正文。记录二进制、配置、状态和 `.sub` 备份的校验和。不要删除、改写、压缩整理或迁移数据库。
-5. 重启旧版本，做完 UDP 和 TCP 的 DNS 冒烟检查，确认回滚文件可用后再继续。
+4. 服务暂停期间备份持久化状态（`<data_dir>/state/` 或 `cache.db`），并保留所有权和权限模式。启用 `global.store_subscribe` 时，还要备份旧订阅存储，也就是 `<data_dir>/.sub`、`/var/share/honk/.sub` 与 `./.sub` 里第一个找到的私有 `.sub` 目录。带状态数据库的候选版本首次启动时会从该目录导入已启用的 `*.sub` 正文，并删除已复制的文件。记录二进制、配置、状态和 `.sub` 备份的校验和。不要删除、改写、压缩整理或迁移数据库。
+5. 用旧二进制运行独立冒烟检查（`HONK_CORE_BIN=/path/to/previous/honk-core just dns-smoke`）后再继续。冒烟检查会自行创建临时配置、工作目录和 BPF pin 根目录，并以 `--mock-ebpf` 启动，不读取回滚配置或数据库。
 
 ## 特权灰度
 
@@ -47,7 +52,7 @@
 ## 回滚
 
 1. 正常停止候选版本并保留日志。不要清理 BPF 状态，也不要修改持久化状态。
-2. 从已验证的回滚副本恢复旧二进制和配置。只有灰度损坏或替换了数据库时才恢复数据库备份，通常保留当前数据库。带状态数据库的候选版本首次启动时会导入并删除 `cache.db`，启用 `global.store_subscribe` 时还会删除旧 `.sub` 订阅正文；所以回滚到没有状态数据库的版本时，要恢复 `cache.db` 和 `.sub` 备份。
+2. 从已验证的回滚副本恢复旧二进制和配置。只有灰度损坏或替换了数据库时才恢复数据库备份，通常保留当前数据库。带状态数据库的候选版本首次启动时会导入 `cache.db`，除非非空的 `cache_id` 需要为另一个实例保留该文件；否则会删除它。启用 `global.store_subscribe` 时，它会从第一个旧 `.sub` 目录导入已启用的正文并删除已复制的文件。所以回滚到没有状态数据库的版本时，要恢复 `cache.db` 和 `.sub` 备份。
 3. 用旧配置和 BPF 目标文件启动旧二进制，再触发一次常规配置 reload，让它重新推送旧路由 generation。重新开放流量前，先从日志确认 generation 已提交。
 4. 重复 UDP 和 TCP 的 DNS 冒烟检查、路由检查，以及原本已配置时的 Clash 冒烟检查。确认主机健康，并把计数器和日志与部署前的记录比较。
 5. 为事件复盘保存候选日志、校验和、构建输出和查询结果。绝不能把破坏性清理当作回滚方式。
