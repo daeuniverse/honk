@@ -1,6 +1,6 @@
 # Architecture overview
 
-`honk` is a Linux transparent-proxy engine for gateway and host traffic, with default TC/eBPF capture and explicit XDP or TUN packet backends. This page describes its architecture and runtime invariants. The project is experimental alpha, licensed `GPL-3.0-only`, and developed in `daeuniverse/honk`.
+`honk` is a Linux transparent-proxy engine for gateway and host traffic, with default TC/eBPF capture and explicit XDP or TUN packet backends. The project is experimental alpha, licensed `GPL-3.0-only`, and developed in `daeuniverse/honk`.
 
 The configuration syntax and TC datapath derive from dae and stay dae-compatible where documented. Outbound handlers, groups, and the Clash API follow sing-box designs. `honk` is an independent implementation and has diverged substantially from both.
 
@@ -20,11 +20,13 @@ The configuration syntax and TC datapath derive from dae and stay dae-compatible
 
 ## Crate map
 
-The root workspace contains ten crates. `honk-ebpf` is a separate Cargo project because it targets `bpfel-unknown-none`; it is excluded from the workspace and keeps its own `Cargo.lock`.
+The root workspace contains twelve crates. `honk-ebpf` is a separate Cargo project because it targets `bpfel-unknown-none`; the workspace excludes it and it keeps its own `Cargo.lock`.
 
 | Crate | Workspace | Responsibility |
 | --- | --- | --- |
 | `honk-config` | member | Shared configuration model, dae-syntax parser, include handling, share-link parsing, and subscription decoding. |
+| `honk-matcher` | member | Shared domain, IP, geodata, LPM and predicate evaluation algorithms; callers own syntax, I/O and diagnostics. |
+| `honk-dns` | member | Transport-independent DNS policy compiler, executor and answer cache; socket, persistence and projection owners stay in `honk-core`. |
 | `honk-ebpf-common` | member | `no_std`, `#[repr(C)]` constants and ABI types shared by kernel programs and userspace map writers. |
 | `honk-nfqueue` | member | Raw `NETLINK_NETFILTER` queue `320`, verdict ownership, and the owned nftables transaction. |
 | `honk-netstack` | member | Sans-I/O IPv4/IPv6 TCP/UDP stack for WireGuard and scoped packet Endpoint execution, including configured XDP/TUN; depends only on `blake3` and `thiserror`. See [Userspace network stack](./netstack.md). |
@@ -32,22 +34,31 @@ The root workspace contains ten crates. `honk-ebpf` is a separate Cargo project 
 | `honk-datapath` | member | Scoped identities, bounded frame/descriptor ownership and L2 output headers. |
 | `honk-xsk` | member | Linux XDP/AF_XDP primitives used by the configured daemon and explicit experimental consumers; no deferred-DMA release fence or hardware acceptance claim. |
 | `honk-outbound` | member | Protocol handlers, per-node runtimes, outbound groups, health state, URLTest probing, and the always-compiled Score scorer. |
-| `honk-core` | member | Engine library and binary: eBPF/NFQUEUE runtime, control plane, DNS, routing, relay, and Clash API. |
+| `honk-core` | member | Engine library and binary. Runs the TC/eBPF, NFQUEUE, XDP and TUN datapaths, control plane, DNS, routing, relay, Clash API, optional native API, and embedded engine. |
 | `honk-tool` | member | CLI toolbox for subscription/node probing, datapath diagnostics, pinned-map inspection, and geo-asset queries. |
-| `honk-ebpf` | excluded | TC, `sk_lookup`, and cgroup eBPF programs; built separately and embedded into `honk-core` when real eBPF is enabled. |
+| `honk-ebpf` | excluded | TC, Host and TUN eBPF programs, plus `sk_lookup` and cgroup hooks; built separately and embedded into `honk-core` when real eBPF is enabled. |
 
 ```mermaid
 flowchart LR
   CFG[honk-config] --> CORE[honk-core]
   CFG --> OUT[honk-outbound]
+  CFG --> DNS[honk-dns]
+  MATCH[honk-matcher] --> CORE
+  MATCH --> DNS
   COMMON[honk-ebpf-common] --> CORE
   COMMON --> OUT
   COMMON --> EBPF[honk-ebpf]
+  COMMON --> XSK[honk-xsk]
   CORE --> OUT
-  OUT --> NS[honk-netstack]
+  CORE --> DNS
+  CORE --> NS[honk-netstack]
+  OUT --> NS
   CORE --> IO[honk-io] --> NS
+  OUT --> IO
+  CORE --> DP[honk-datapath] --> NS
+  CORE --> XSK --> DP
   CORE -->|optional ebpf feature| NFQ[honk-nfqueue]
-  CORE -->|build.rs embeds object| EBPF
+  CORE -->|build.rs embeds objects| EBPF
   TOOL[honk-tool] --> CFG
   TOOL --> COMMON
   TOOL --> OUT
@@ -56,7 +67,7 @@ flowchart LR
 
 Changes to shared map keys, values, constants, or layouts must move together across `honk-ebpf-common`, `honk-ebpf`, and the `honk-core` map writers.
 
-`honk-config` holds the shared configuration schema and parsers. Its pure-Rust dependencies are serde, regex, url, base64, chrono, and uuid. It enumerates interface addresses through `libc` `getifaddrs`, not an `ip` subprocess.
+`honk-config` holds the shared configuration schema and parsers. Its dependencies include serde (JSON/YAML/TOML), regex, glob, url, base64, chrono, uuid, ipnet, thiserror, tracing, parking_lot and http. It enumerates interface addresses through `libc` `getifaddrs`, not an `ip` subprocess.
 
 - `from_file` selects the loader by file extension. For a recognized `.json`, `.yaml`, or `.toml` extension, it tries that format, then falls back only among TOML, YAML, and JSON, never dae. For an unknown or missing extension, it tries file-aware dae (including `include`), then TOML, YAML, and JSON. The serde loaders are undocumented compatibility; dae is the primary format.
 - Standalone `Node` serde reports each ignored protocol-incompatible field once. It reports them even when a later conversion fails. Diagnostics name schema fields only, never node names or values. `node::NodeSeed` returns the same warnings through a caller-owned sink and does not log; `FlatNode` remains the only flat wire adapter.
@@ -96,7 +107,7 @@ Changes to shared map keys, values, constants, or layouts must move together acr
 
 ## High-level data path
 
-The diagram and packet walk below describe default TC. Explicit [TUN Endpoint](./datapath.md#linux-tun-endpoint) uses one daemon-owned FD, scoped Stack, canonical Router and real outbound. Opt-in socket HostFacts support process routing; Direct is a new-dial relay without original socket-operation or pre-NAT/TTL equivalence. XDP retains its separate physical capture and Gateway contracts.
+The diagram and packet walk below describe default TC. Explicit [TUN Endpoint](./datapath.md#linux-tun-endpoint) uses one daemon-owned FD per queue (1–8 queues), a scoped Stack, canonical Router and real outbound. Opt-in socket HostFacts support process routing; Direct is a new-dial relay without original socket-operation or pre-NAT/TTL equivalence. XDP retains its separate physical capture and Gateway contracts.
 
 ```mermaid
 flowchart TB
@@ -131,7 +142,7 @@ flowchart TB
 
 ## Runtime invariants
 
-- **Bypass-mark discipline:** dials, probes, DNS upstreams, HTTP downloads, QUIC endpoints, and TC transparent listeners carry the process-configured mark. TC nonzero direct rule marks use `CLASSIFIED_MARK` with masked policy routing; accepted TC TCP sockets clear the listener mark. TC/XDP standalone `dns.bind` stays unmarked. TUN requires exact effective M on physical egress and strictly sets/reads back M on DNS/management sockets before bind/listen; accepted service children retain it. Permission failures reject TUN rather than risking a routing loop.
+- **Bypass-mark discipline:** dials, probes, DNS upstreams, HTTP downloads, QUIC endpoints, and TC transparent listeners carry the process-configured mark. TC nonzero direct rule marks use `CLASSIFIED_MARK` with masked policy routing; accepted TC TCP sockets clear the listener mark. TC and XDP without Host keep standalone `dns.bind` unmarked. TUN and XDP Host set and read back the effective mark on DNS and management listeners before bind/listen. Required physical egress sockets propagate mark failures, and accepted DNS and management listener sockets keep the listener mark. Permission failures reject TUN or XDP Host startup rather than risking a routing loop.
 - Anyfrom UDP replies: proxied UDP and transparent port-53 DNS replies use transparent sockets created inside `daens` and bound to the flow's original destination. A reply from the TPROXY listener exposes the `dae0` source and fails on the return path. A reply from an alternate full-cone source returns through the client-only `CLIENT_REPLY_TRACK` framing instead of host forwarding. It never teaches the datapath a native reverse direction for the client's next packet to that source.
 - DNS source boundary: the transparent and `dns.bind` adapters derive the logical client source from the socket peer. Flow-associated lookups use the admitted flow's source. Cache reuse starts only after routing materializes the selected source-neutral scope. Each policy generation's domain-predicate projection stays global and source-independent.
 - UDP source boundary: source-shared protocol reuse is indexed by reused runtime, normalized client, protocol/UDP path, and actual-peer/original-destination reply projection. The full five-tuple endpoint map still owns routing, token/generation, and per-flow Score. The source association owns its one receiver and transport health. Source ownership of every protocol other than VLESS and VMess remains available without `rprx`.
@@ -155,14 +166,18 @@ flowchart TB
 
 | Feature | Default | Effect |
 | --- | --- | --- |
-| `ebpf` | no | Pulls in `aya`, `aya-obj`, `aya-log`, and optional `honk-nfqueue`. `build.rs` embeds the static `honk-ebpf` object, and userspace compiles policy extensions at runtime. Requires Linux kernel 6.12+ at runtime. |
+| `ebpf` | no | Backward-compatible alias for `legacy-tc`; enables the traditional TC backend and NFQUEUE together with `packet-ebpf`. `build.rs` embeds the TC, Host and TUN objects, and userspace compiles policy extensions at runtime. The TC loader requires Linux kernel 6.12+ at runtime. |
+| `legacy-tc` | no | Enables `packet-ebpf`, `honk-nfqueue` and `aya-log`; embeds the TC, Host and TUN objects. |
+| `packet-ebpf` | no | Adds `aya`, `object` and `honk-xsk/host`; embeds the Host and TUN objects. A build with `packet-ebpf` and without `legacy-tc` rejects TC and requires an explicit XDP or TUN backend. XDP Host egress and TUN `host_facts: true` require it; physical XDP capture and plain TUN do not. |
 | `clash-api` | yes | Pulls in optional `axum` and `tower-http` for the Clash-compatible REST/WebSocket service. |
 | `native-api` | no | Independent HTTP/1.1 native observations, opt-in accepted-source administration, and a local-directory UI. It owns bounded connections, checks bearer/Host/Origin strictly, and does not depend on Clash. |
 | `native-ui` | no | Includes `native-api` and embeds assets from the pinned doona distribution for `ui: embedded`. `ui: embedded-lite` selects the lighter doona lite edition (preview) with the same feature requirement. No runtime extraction, download, or frontend build. |
+| `dns-syslog` | no | Compiles client DNS audit over TCP syslog. Without it, audit hooks are zero-sized, and startup rejects an enabled audit configuration. |
+| `embedded` | no | Includes `native-api` and `socket-protect`; exposes the in-process embedded engine with an externally owned bare-IP TUN queue and no HTTP listener. The caller supplies the socket protector and capture budget; `EmbeddedEngine::open` runs on an existing Tokio runtime, and `EmbeddedRuntime::open` creates its own. See [Userspace network stack](./netstack.md). |
 | `jemalloc` | yes | Pulls in `tikv-jemallocator` and installs jemalloc as the `honk-core` binary allocator; the crate builds jemalloc from C source. On Linux, startup disables transparent huge pages for the process before starting Tokio. Runtime options use `_RJEM_MALLOC_CONF`, not `MALLOC_CONF`, because the crate prefixes jemalloc symbols with `_rjem_`. |
 | `rprx` | yes | Enables `honk-outbound/rprx`, which registers the VLESS and VMess handlers, including the supported VLESS Encryption and `xtls-rprx-vision` paths. |
 
-`mock-ebpf` is not a Cargo feature. Default TC without `ebpf` uses `MockEbpfBackend`; `--mock-ebpf` selects unprivileged development and disables requested NFQUEUE for the process. XDP/TUN use the shared userspace policy backend; TUN `host_facts: true` requires `packet-ebpf`, while false does not. TUN requires `/dev/net/tun`, device/route and socket-mark privileges, rejects mock and accepts omitted or disabled NFQUEUE; it never falls back to TC/NFQUEUE.
+`mock-ebpf` is not a Cargo feature. On TC, a build with neither `legacy-tc` nor `packet-ebpf` uses `MockEbpfBackend`, while a packet-only build rejects TC; `--mock-ebpf` selects unprivileged development and disables requested NFQUEUE for the process. XDP and TUN use the shared userspace policy backend and reject `--mock-ebpf`. Physical XDP capture and plain TUN run without `packet-ebpf`; XDP Host capture and TUN `host_facts: true` require it. TUN also requires `/dev/net/tun`, device/route and socket-mark privileges, accepts omitted or disabled NFQUEUE, and never falls back to TC/NFQUEUE.
 
 When embedding eBPF, `build.rs` rebuilds with the kernel crate's pinned compiler and standalone release policy. It does not inherit host `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, or `CARGO_PROFILE_*` profiling overrides. The compiler sidecar must be no older than the embedding build script, so an embedding-policy change invalidates previously built objects. Explicit `--bpf-object` artifacts and manual kernel builds remain the caller's responsibility.
 

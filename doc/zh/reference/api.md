@@ -16,7 +16,9 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 
 原生契约来自 [api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f](https://github.com/daeuniverse/api-standardize/tree/e6b0dbab5599689d965bc18a71be67c809d99d0f)，覆盖认证、节点与 provider 管理、geodata 和自动策略覆盖，另有 `read_only_reason`、geodata cron 计划等本地扩展。本地测试使用的契约定义在 `crates/honk-core/tests/fixtures/native_api_openapi.yaml`。`GET` 和 `PUT /api/v1/x-honk/runtime/mode` 可读写运行模式。honk 声明 `base` profile，尚不提供 `full_transparency`。
 
-源管理要求 honk 从真实 `.dae` 文件启动。要写入，还需要启用 `config_write`，并配置非空 `secret` 或 `password_auth`。某个功能是否可用，看 capability 声明和每个源的权限，不要按路由名称推断。
+在 Linux 与 Android 上启用 `embedded` feature 时，`EmbeddedEngine::api_router()` 在进程内提供同一组路由，不绑定 HTTP listener，也不套用 listener 凭据。尚未挂载裸 TUN 时，`GET /api/v1/runtime` 报告 `lifecycle.state: "standby"`。待命命令被拒绝后，状态保持不变；待命循环只在命令分派返回 `false` 时发布 `failed`，例如已接受的重载丢失 supervisor 交接。如果存储的配置未通过准入，路由器进入 recovery，只提供 `GET /api/v1/runtime`（返回 `{"lifecycle":"recovery"}`）、`GET /api/v1/x-honk/config/revisions`、`POST /api/v1/config/validate` 和 `POST /api/v1/x-honk/config/revisions/{number}/activate`；激活某个修订后恢复运行。
+
+通过 HTTP listener 访问时，源管理要求 honk 从真实 `.dae` 文件启动。写入还需要启用 `config_write`，并配置非空 `secret` 或 `password_auth`。嵌入模式在进程内运行，属于受信调用方，直接使用已存储的修订，不需要这些 listener 凭据。某个功能是否可用，看 capability 声明和每个源的权限，不要按路由名称推断。
 
 | 方法 | 路径 | 含义 |
 | --- | --- | --- |
@@ -46,7 +48,10 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | GET | `/api/v1/runtime/memory/history` | 内存样本。两个参数范围均为 1–600，默认 600。 |
 | GET, PUT | `/api/v1/x-honk/runtime/mode` | 读取或原子发布运行模式及可选的 Global 目标身份。 |
 | GET | `/api/v1/x-honk/config/export` | 下载 `portable`（默认）或 `archive` 格式的已接受配置。 |
+| POST | `/api/v1/x-honk/config/import` | 重新读取 `-c` 源树，通过 reload 操作记录为新的数据库修订。 |
+| GET | `/api/v1/x-honk/config/revisions` | 由新到旧列出数据库中的修订元数据，不含正文。 |
 | GET, PATCH | `/api/v1/x-honk/config/revisions/{number}` | 读取修订的源文件或设置修订名称。 |
+| POST | `/api/v1/x-honk/config/revisions/{number}/activate` | 校验并激活已存修订；正常激活会记录新修订，嵌入式 recovery 则将 `head` 指向既有修订。 |
 | PATCH | `/api/v1/x-honk/providers/{provider_id}` | 编辑主源中的 HTTP(S) 订阅。 |
 | GET | `/api/v1/x-honk/runtime/usage` | 按小时或按日读取保留 90 天的流量字节数。 |
 | GET | `/api/v1/x-honk/nodes/{node_id}/share-link` | 导出可无损表示的单跳代理节点分享链接。 |
@@ -59,7 +64,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | POST | `/api/v1/dns/cache/flush` | 等待内存缓存和已启用的持久化缓存确认失效；不清空域名路由事实。 |
 | POST | `/api/v1/routing/trace` | 固定当前 generation 的离线路由模拟，只支持 `resolve=none`。 |
 | GET | `/api/v1/rules` | 读取当前 generation 的规则字典、来源位置和字节计数，含回退行。 |
-| GET | `/api/v1/dns/rules` | 返回当前 generation 的 DNS 请求规则和响应规则，每个列表以回退结尾。 |
+| GET | `/api/v1/dns/rules` | 返回当前 generation 的 DNS 规则：旧请求与响应列表、扁平的 `routing` 与 `node_host` 表，以及解析器响应表。 |
 | GET | `/api/v1/providers`、`/api/v1/providers/{id}` | 返回真实订阅 owner 的状态；读取时不拉取。 |
 | POST | `/api/v1/providers/{id}/refresh` | 显式刷新订阅，并等待真实的运行时发布操作。 |
 | POST | `/api/v1/providers` | 用 `{name,kind:"subscription",url}` 创建尚未拉取的主文件订阅，可选 `update_interval`、`user_agent`、`cache`。 |
@@ -71,7 +76,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | GET | `/api/v1/config/sources/{source_id}` | 认证后返回单个已接受源的元数据和正文；只遮蔽 listener secret 值。 |
 | POST | `/api/v1/config/validate` | `syntax` 或离线 `full` 校验；不写盘，也不 reload。 |
 | PUT | `/api/v1/config/sources/{source_id}` | 在 RFC 9110 `If-Match` 保护下替换单个源的原文。写盘后排队真实 reload，并返回对应操作。 |
-| POST | `/api/v1/config/sources` | 新建一个由 include 模式加载的 `.dae` 文件。写盘后排队真实 reload，并返回对应操作。 |
+| POST | `/api/v1/config/sources` | 新建一个由 include 模式加载的 `.dae` 文件；写盘后排队 reload 并返回操作。 |
 | POST | `/api/v1/operations/reload` | 从磁盘 reload，返回守护进程持有的操作。正文留空或为 `{}`。 |
 | POST | `/api/v1/operations/suspend`、`/api/v1/operations/resume` | 已注册但不可用，返回 `404 capability_not_supported`。 |
 | GET | `/api/v1/operations/{id}` | 查询操作的排队、运行和终态结果。 |
@@ -88,7 +93,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | `mac` | — | 精确匹配来源 MAC，不区分大小写：`aa:bb:cc:dd:ee:ff`、`aa-bb-cc-dd-ee-ff`、`aabb.ccdd.eeff` 或 `aabbccddeeff` |
 | `limit` | 100 | 1–1000，TCP 与 UDP 共用此上限 |
 
-返回完整详情不代表权限更高。API 会拒绝未知参数和重复的单值参数。
+返回完整详情不会扩大权限。API 会拒绝未知参数和重复的单值参数。
 
 `GET /connections?detail=full` 返回以下结构：
 
@@ -106,11 +111,11 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 
 IPv4 映射的 IPv6 来源按 IPv4 地址比较。
 
-连接里的 `outbound` 是选路当时的组或动作，既不是当前叶节点，也不是按现状重建的选择。开启记录后，`flow_id`、捕获的 root-first 组和叶 ID、首次观测的 UTC 时间、域名来源和用户态 rule ID 都会关联到保留下来的证据。证据缺失或已被淘汰时保持 unknown。
+连接里的 `outbound` 是选路当时的组或动作，既不是当前叶节点，也不是按现状重建的选择。开启记录后，`flow_id`、`chain`、首次观测的 UTC 时间，以及规则与域名来源都会关联到保留下来的证据。`chain` 列出从根开始的组 ID 和最后的叶 ID；若选路记录了该选择，`chain_source` 为 `evaluation`，否则为 `unknown`。证据缺失或已被淘汰时保持 unknown。
 
 逐连接速率仍为 null。列表为空只说明 `visibility: partial`，不能据此断定设备上没有连接。Mock 数据面显示 `disabled` 和 `none`。
 
-真实后端只根据实际程序、hook、路由 root、listener 和 admission 的观测报告状态。未知项为 unknown 或 null，覆盖范围仍是 partial。HTTP 已就绪并不代表数据面已就绪。
+真实后端只根据实际程序、hook、路由 root、listener 和 admission 的观测报告状态。未知项为 unknown 或 null，覆盖范围仍是 partial。HTTP 已就绪时，数据面仍可能尚未就绪。
 
 TCP 在 copy 读取成功或 splice 写入目标 socket 成功时立即计数，成功写出的嗅探前缀只计一次。UDP 仍按逐包语义计数。进程内只有一个一秒采样器，用它实际经过的时间间隔。
 
@@ -124,7 +129,7 @@ TCP 在 copy 读取成功或 splice 写入目标 socket 成功时立即计数，
 
 | 字段 | 内容 |
 | --- | --- |
-| `lifecycle` | `state`、UTC `started_at`，以及十进制字符串 `uptime_seconds`。`state` 为 `starting`、`running`、`reloading`、`degraded`、`draining` 或 `failed`。 |
+| `lifecycle` | `state`、UTC `started_at`，以及十进制字符串 `uptime_seconds`。`state` 为 `starting`、`running`、`reloading`、`degraded`、`draining` 或 `failed`；嵌入模式尚未挂载裸 TUN 时为 `standby`，待命控制命令失败后为 `failed`。 |
 | `mode` | `rule`、`direct` 或 `global`。尚未安装模式控制器时为 `null`。 |
 | `generation` | `active_id`、可空的 `config_revision`、`state`（`active` 或 `reloading`）与可空的 `activated_at` |
 | `datapath` | `kind`、`state`、`visibility` 与 `ebpf`，同 [`GET /datapath`](#连接关闭模式与数据面生命周期) 摘要 |
@@ -150,7 +155,7 @@ TCP 在 copy 读取成功或 splice 写入目标 socket 成功时立即计数，
 | `persistence` | 启动时无法打开或重置状态数据库。 | 重启 |
 | `state_cache` | 无法打开状态数据库的缓存表。 | 重启 |
 | `quic_probe` | Score 组需要 QUIC 探测，但启动时的目标或客户端不可用，详见下文。 | 已应用的配置不再含 Score 组，或重启后目标解析成功时清除。 |
-| `pname_routing` | 规则使用 `pname()`，但缺少 cgroup v2 hook 或只能获取线程名。 | 每次应用配置 |
+| `pname_routing` | 规则使用 `pname()`，但进程名支持只有缩减版、仅 Host 版或不可用。 | 每次应用配置 |
 | `iface_watch` | 真实后端无法订阅 rtnetlink 事件或注册轮询。 | 重启 |
 | `interface_binding` | 某个已配置的 `lan_interface` 或 `wan_interface` 条目尚未完全绑定。 | 所有条目绑定后自动清除。 |
 | `udp_trace` | 记录流时，内核 UDP 接收追踪不可用。 | 每次启动 UDP listener |
@@ -163,7 +168,7 @@ TCP 在 copy 读取成功或 splice 写入目标 socket 成功时立即计数，
 
 重载新增第一个 Score 组后，会启用已配置目标的探测；移除最后一个 Score 组后，会清除该降级项。重载被拒绝时，两者均保持不变。
 
-就 `pname_routing` 而言，缺少 hook 时 `pname()` 条件拿不到进程名：肯定条件永远不匹配，否定条件总是匹配。原因 `comm_fallback` 表示该条件用的是线程名，不是 argv。
+就 `pname_routing` 而言，`pname_routing_reduced`（原因 `comm_fallback`）表示条件改用线程名而非 argv；`pname_routing_disabled`（原因 `cgroup_unavailable`）表示进程名不可用，因为缺少 cgroup hook 或未开启 XDP Host capture。此时 `pname()` 条件拿不到进程名，肯定条件永远不匹配，否定条件总是匹配。
 
 已准入的 packet Host 来源仅提供 Host 范围进程支持，并非全局能力；代码 `pname_routing_host_only` 的原因为 `host_only`，仅线程名可用时为 `host_only_comm_fallback`。plain 记录及缺少可用名称的 Host 记录仍遵循相同 Missing/否定语义。
 
@@ -363,7 +368,7 @@ DNS 日志没有 SSE 类型。记录从需求建立时开始，所以第一次�
 
 协议的请求、确认阶段标志必须有真实协议证据；DNS 子步骤就绪不能当作业务目标已确认的证据。TCP/UDP 的终态跟随所属的清理边界。内核 offload 的观察以 unknown 结束，不会伪造成 closed。
 
-只有该流范围内、截至当前进度已执行的决策全部被捕获，`trace_status` 和 `trace.status` 才是 `complete`。active、failed、closed 状态都可以完整。这不代表流成功，也不代表全局覆盖。
+只有该流范围内、截至当前进度已执行的决策全部被捕获，`trace_status` 和 `trace.status` 才是 `complete`。active、failed、closed 状态都可以完整。它既不证明该流成功，也不证明全局覆盖。
 
 来源缺失或歧义、listener secret 值被遮蔽、捕获预算耗尽时，状态保持 `partial`，并在 `missing` 里列出原因。达到追踪上限不会停止转发。用户态 TCP/UDP 和截获 DNS 的总体覆盖仍是 `partial`，只由内核处理的 direct/block/bypass 仍是 `none`，honk 不开放 `full_transparency`。
 
@@ -373,7 +378,7 @@ DNS 日志没有 SSE 类型。记录从需求建立时开始，所以第一次�
 
 Capture ID 不会回绕。冻结字典最多 16 份，每份 128 KiB，合计 2 MiB，计入记录器的预留。字典被拒绝或淘汰、witness 缺失、TCP 对应关系有歧义，以及实际执行超过 256 个规则或条件值，都会让证据不完整。
 
-如果只是未执行的规则超过这个上限，并不代表执行证据丢了。
+未执行的规则超过这个上限，本身并不会造成执行证据丢失。
 
 如果策略的内核追踪字典会超过 128 KiB，这个策略在启动和 reload 时都会以关闭内核路由追踪的方式发布，并记一条 warning。它的流会报告 `kernel_trace_not_captured`，不再产生无法解码的 witness。检查时按最长的 generation 编号估算规则 ID，所以刚好卡在上限附近的策略，也可能已经按关闭追踪发布。
 
@@ -386,7 +391,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 `GET /flows/{flow_id}` 返回带 `input` 与 `trace` 的单条记录。列表行只在 `detail=full` 时带 `input`，从不带 `trace`：
 
 ```json
-{"id":"flow-id","instance_id":"instance","revision":1,"network":"tcp","state":"observed","pname":null,"connection_id":null,"outbound":null,"chain":[],"chain_source":"unknown","rule_id":null,"rule_generation_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"observed_by":"userspace","started_at":"2026-11-13T00:00:00Z","ended_at":null,"trace_status":"partial","input":{"src":"192.0.2.1:50000","dst":"198.51.100.1:443","domain":null,"domain_source":null,"pid":null,"process_path":null,"src_mac":null,"ingress":null,"domain_rule_ids":null,"dscp":null,"mark":null},"trace":{"status":"partial","missing":["not_instrumented"],"steps":[]}}
+{"id":"flow-id","instance_id":"instance","revision":1,"network":"tcp","state":"observed","pname":null,"connection_id":null,"outbound":null,"chain":[],"chain_source":"unknown","rule_id":null,"rule_generation_id":null,"rule_expression":null,"rule_source":"unknown","ingress":null,"domain_source":null,"observed_by":"userspace","started_at":"2026-11-13T00:00:00Z","ended_at":null,"trace_status":"partial","input":{"src":"192.0.2.1:50000","dst":"198.51.100.1:443","domain":null,"domain_source":null,"pid":null,"uid":null,"process_path":null,"src_mac":null,"ingress":null,"domain_rule_ids":null,"dscp":null,"mark":null},"trace":{"status":"partial","missing":["not_instrumented"],"steps":[]}}
 ```
 
 `trace.missing` 的原因是 `not_instrumented`、`started_late`、`buffer_overflow` 和 `redacted`。每个步骤含 `seq`、`observed_at`、可空的 `elapsed_us` 与 `generation_id`、`evidence`、`stage` 和 `data`。`stage` 取 `input`、`route`、`dns`、`datapath`、`dial_mode`、`reroute`、`outbound` 或 `connection`，决定 `data` 里有哪些字段。
@@ -412,9 +417,9 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `8ba984de3883c25faccd5d2cfaf4dd3ddfa8f6da4e1b373727b7de0d20c62f8e`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `1ded31e895cc0990b7afc6045ca636b972baf7347d716330597aa2c95bc33819`。
 
-这个固定版本不代表已发布的前端版本。
+这个固定版本无法确定对应的已发布前端版本。
 
 节点读取接受 `group_id`、`limit`（1–1000）和 `cursor`。筛选只作用于直接成员，不展开叶节点。节点分页最多用八份快照、30 秒和 4 MiB，分页期间冻结观测。
 
@@ -611,7 +616,7 @@ Last-Event-ID: <previous-opaque-cursor>
 
 `GET /runtime/outbounds` 返回 `{observed_at,counter_since,outbounds}`。每行含 `name`、`kind`、数字 `active_connections`，以及十进制字符串 `total_connections`、`upload_bytes`、`download_bytes` 和 `errors`。
 
-`GET /runtime/memory` 返回 `observed_at`、`process`（`rss_bytes`）、`cgroup` 和 `kernel`。`cgroup` 为 `null`，或含 `scope`、`current_bytes`、`limit_bytes` 与 `events`（`high`、`oom`、`oom_kill`）。所有字节值和事件计数都是十进制字符串或 `null`。
+`GET /runtime/memory` 返回 `observed_at`、`process`（`rss_bytes`）、`cgroup` 和 `kernel`。`cgroup` 为 `null`，或含 `scope`（`service`、`shared` 或 `unknown`）、`current_bytes`、`limit_bytes` 与 `events`（`high`、`oom`、`oom_kill`）。`kernel` 为 `null`，或 `{ebpf_bytes, sampled_at}`。所有字节值和事件计数都是十进制字符串或 `null`。
 
 两个历史接口都返回 `{observed_at,window_seconds,sampled_every_seconds,samples}`。流量样本含 `sampled_at`、`upload_bytes_per_second`、`download_bytes_per_second` 和可空的数字 `connections`。内存样本含 `sampled_at`、`rss_bytes`、`cgroup_current_bytes` 和 `kernel_ebpf_bytes`。其余样本值是十进制字符串或 `null`。
 
@@ -621,7 +626,9 @@ Last-Event-ID: <previous-opaque-cursor>
 
 RSS 来自 `/proc/self/status`。cgroup v2 按实际的 membership 和 mountinfo 定位，读取 `memory.current`、`memory.max` 和 `memory.events`。无法读取或未知的值一律为 null，不伪造成零。
 
-`memory.max=max` 时 `limit` 为 `null`，cgroup 的 `scope` 保持 `unknown`。capability 里的 `runtime_memory.metrics` 列出已经读到的指标：初始是启动时可读的那些，之后的采样只会增加名称，不会删除。`kernel` 为 `null`，honk 不宣称做了内核内存核算，也不会把 RSS、cgroup 和 kernel 相加。
+`memory.max=max` 时 `limit_bytes` 为 `null`。honk 是某个叶 cgroup 中唯一的进程，且该 cgroup 没有子 cgroup 时，`scope` 为 `service`；cgroup 中还有其他进程或子 cgroup 时为 `shared`；无法读取成员信息时为 `unknown`。进程与 cgroup 用量相互重叠，不能相加。
+
+capability 里的 `runtime_memory.metrics` 列出已经读到的指标：初始是启动时可读的那些，之后的采样只会增加名称，不会删除。自己的 BPF 对象都没有可读的 fdinfo memlock 时，`kernel` 为 `null`；可以读出之后，`metrics` 会出现 `kernel.ebpf_bytes`，它对每个内核对象各计一次 memlock 再求和，不是进程或 cgroup 内存。
 
 `record_traffic` 和 `record_memory` 默认开启。共用的一秒采样器跳过错过的采样，即使没有客户端也会记录。流量历史最多保留 3600 点、3600 秒，内存历史最多 600 点、600 秒。各自的默认查询窗口等于保留时长，两者的 `max_points` 默认 600。重启会清空历史环。
 
@@ -720,9 +727,7 @@ weak 标签语法合法，但永远不匹配；`*` 匹配已存在的资源。�
 
 reload 会拒绝那些修改了需重启设置的候选配置，但已经写入的文件不会回滚。于是磁盘上的 hash 和已接受的 hash 不再一致，后续写入都会返回 412。所以协调器在写入之前就拒绝这类修改。组 PATCH、节点与 provider 编辑、数据库模式的 import 和修订激活同样如此；`full` 校验会以 warning 报出这些诊断。需重启的设置请在配置文件里改，然后重启 honk。
 
-完整准入同样在文件或数据库耐久修改前检查所选 XDP 执行策略。后端、Direct profile、
-接口身份及有效 XSK 模式变化要求重启；省略与显式 ZeroCopy 等价。防火墙/NAT 策略仍可
-热重载。这里验证策略，不冒充物理设备能力检查。
+完整准入也会在修改磁盘文件或数据库之前检查所选数据面配置。切换后端要求重启。XDP 下，`lan`、`wan`、`host` 接口列表、有效 `xsk` 模式、有效 `workers` 数量和有效 `dns_projection` 变化都要求重启；省略与显式 `zerocopy` 等价。`poll_mode` 和 `busy_poll` 仍可热重载。TUN 的任一项设置变化都要求重启。这里只校验配置策略，不验证物理设备能力。
 
 协调器在产生副作用之前先预留操作，把 API 新写入和 SIGHUP 串行处理。SIGHUP 也要先入队，再去读盘。
 
@@ -845,9 +850,9 @@ JSON 转义会让修订比源文件本身更大。单个修订的 JSON 超过 16
 - `POST /config/import` 用于数据库模式，要求可写。它接受严格 JSON `{"replace":bool}`，必须带 `Idempotency-Key`。它会重新读取 `-c` 源树，通过 reload 操作记录成 origin 为 `import` 的新修订。因为启动过程总会记录修订 1，这里必须提交 `replace:true`，其他请求返回 `409 state_conflict`。凭据副本在删除后还有残留时返回 `422 unsupported_value`。源树必须保持入口路径、listener secret、`native_api` 设置和 `data_dir` 不变，否则返回 403。
 - `GET /config/revisions` 用于数据库模式，返回 `{active, max_revisions, revisions:[{revision, parent, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`，从新到旧排列，不含正文。`active` 和各行来自同一个数据库快照。父修订被留存清理删掉后，`parent` 为 null。
 - `GET /config/revisions/{number}` 在该修订的元数据上增加 `files:[{path,parent,sha256,content}]`。文件的 `parent` 是父文件从 0 开始的索引，主文件为 `null`。响应遮蔽监听密钥。`PATCH` 接受 `{"name":"备份"}` 或 `{"name":null}`。名称长 1–128 个字符，不含控制字符。成功返回更新后的元数据，修订号与 head 保持不变。
-- `POST /config/revisions/{n}/activate` 用于数据库模式，要求可写。它接受空正文或 `{}`，`Idempotency-Key` 可选。它会校验并激活修订 `n`，再记录成 origin 为 `activate` 的新修订。`store.recorded` 为 true 时，激活当前修订不会产生变更。未知的 `n` 返回 `404 resource_not_found`。
+- `POST /config/revisions/{n}/activate` 仅在数据库模式且可写时可用。它接受空正文或 `{}`，`Idempotency-Key` 可选。它会校验并激活修订 `n`，再记录成 origin 为 `activate` 的新修订。在嵌入式 recovery 中，激活只会把 `head` 指向修订 `n`，不会记录新修订。`store.recorded` 为 true 时，激活当前修订不会产生变更。未知的 `n` 返回 `404 resource_not_found`。
 - `PATCH /providers/{provider_id}` 编辑主源 HTTP(S) 订阅，至少提交 `name`、`user_agent`、`update_interval`（秒）或 `cache` 中的一项。`user_agent:null` 恢复配置的默认值。拉取身份改变可能更换 provider ID，并清空节点或从缓存恢复。以 `200 {provider,nodes_cleared}` 响应中的 `provider.id` 和 `nodes_cleared` 为准。改名保留其他源中的 `subtag(...)` 引用原文。
-- `GET /runtime/usage` 读取状态数据库保留 90 天的 UTC 小时流量桶。`granularity` 为 `hour` 或 `day`（默认）。按日查询时，按小时桶起点在 `tz_offset_minutes`（−840 至 840，默认 0）下的日期归并整桶。每项含 `bucket_start`、`date`（按小时时为 `null`），以及十进制字符串 `upload_bytes`、`download_bytes`。无可用存储时返回 `404 capability_not_supported`。未启动 `NativeServer` 的嵌入端需定时调用 `sample_usage_now()`，关闭时等待 `flush_usage()` 完成。
+- `GET /runtime/usage` 读取状态数据库保留 90 天的 UTC 小时流量桶。`granularity` 为 `hour` 或 `day`（默认）。按日查询时，按小时桶起点在 `tz_offset_minutes`（−840 至 840，默认 0）下的日期归并整桶。每项含 `bucket_start`、`date`（按小时时为 `null`），以及十进制字符串 `upload_bytes`、`download_bytes`。响应含 `observed_at`、`granularity`、`tz_offset_minutes`、`retention_days` 和 `buckets`；桶按时间升序排列，并包含待写入的样本；没有已存储或待写入的用量时，`buckets` 为 `[]`。无可用存储时返回 `404 capability_not_supported`。未启动 `NativeServer` 的嵌入端需定时调用 `sample_usage_now()`，关闭时等待 `flush_usage()` 完成。
 - `GET /nodes/{node_id}/share-link` 为可无损表示的单跳代理节点返回 `{link}`。内置节点、链式节点或明文 Trojan 等无法无损往返的配置返回 `422 unsupported_value`。显示名会遮蔽监听密钥。若链接仍包含受保护的监听密钥，返回 `403 permission_denied`。
 - `GET` 和 `PUT /runtime/mode` 读写当前模式及目标。[模式与数据面生命周期](#连接关闭模式与数据面生命周期)
 
@@ -1021,7 +1026,7 @@ DNS 查询、缓存和日志的完整 JSON 响应上限都是 262144 字节。�
 
 结构合法但暂时不支持的 `live` 请求返回 422。`Content-Type`、JSON 与 schema、`input` 和 `resolve` 的校验先于限流 admission；被校验拒绝的请求不占路由模拟的限流名额。
 
-模拟固定当前已编译的路由器、配置和 generation：不查 DNS，不探测，不推进组选择，也不建立连接。缺失的输入保留 `indeterminate/missing_inputs`，不能当作历史流证据，也不代表真的会这样转发。上限是 1 个地址、5 秒；唯一认证主体和全局各限每分钟 30 次。步骤上限通过 `routing_trace.max_rule_steps` 公布，取 4096 和当前策略开销中较大的那个（开销是 1，再加上每条规则的 1 和它的条件数），所以任何已加载的策略都能完成模拟。
+模拟固定当前已编译的路由器、配置和 generation：不查 DNS，不探测，不推进组选择，也不建立连接。缺失的输入保留 `indeterminate/missing_inputs`，不能当作历史流证据，也不表示实际流量会这样转发。上限是 1 个地址、5 秒；唯一认证主体和全局各限每分钟 30 次。步骤上限通过 `routing_trace.max_rule_steps` 公布，取 4096 和当前策略开销中较大的那个（开销是 1，再加上每条规则的 1 和它的条件数），所以任何已加载的策略都能完成模拟。
 
 `GET /rules` 返回当前完整字典，含回退，从不截断。`max_rules` 取 4096 和当前字典行数中较大的那个；`dns_rules.max_rules` 同样不小于较长的那个 DNS 列表。回退条目的 `expression` 是它的源语句，例如 `fallback: proxy`。
 
@@ -1047,17 +1052,30 @@ reload 被拒绝时保留旧的表达式。历史流保留各自 generation 捕�
 
 ### DNS 路由规则
 
-`GET /dns/rules` 返回 `{generation_id, request, response, routing, node_host, resolvers}`。旧 `request` 与 `response` 列表保留 fallback。`routing`、`node_host` 展示扁平声明；`resolvers` 中每项有 `resolver` 名称和独立 `response` 列表。新行包含目标，有源信息时还包含 UTF-8 字节半开区间 `span` 与续行 `segments`。这是配置声明，不代表谓词已经执行。
+`GET /dns/rules` 返回 `{generation_id, request, response, routing, node_host, resolvers}`。旧 `request` 与 `response` 列表保留 fallback。`routing`、`node_host` 展示扁平声明；`resolvers` 中每项有 `resolver` 名称和独立 `response` 列表。管线表的行含 `index`、`kind`、`expression`、`target` 和可空的 `source`；解析器定位到语句时，`source` 还包含该语句的 UTF-8 字节半开区间 `span` 和分段 `segments`。这些是配置声明，不表示谓词已经执行。
 
-每条记录含 `rule_id`、从 0 开始的 `index`、`expression`、`action`、`upstream`、`source` 和 `kind`。请求规则的 action 是 `upstream`、`asis`、`reject`；响应规则的是 `accept`、`reject`、`requery`。
+旧 `request` 与 `response` 列表按求值顺序排列，末尾各恰好有一个 `kind: "fallback"` 条目。旧列表条目含 `rule_id`、从 0 开始的 `index`、`expression`、`action`、`upstream`、`source` 和 `kind`。请求 action 为 `upstream`、`asis`、`reject`；响应 action 为 `accept`、`reject`、`requery`。
 
-action 是 `upstream` 或 `requery` 时，`upstream` 是引擎实际使用的小写名称；其他 action 下为 null。`expression` 是编写时的整条语句，含 action，去掉行尾注释，例如 `qname(suffix: example.com) -> AliDNS` 或 `fallback: googledns`。配置里没写回退时，也会列出引擎的默认值：请求侧是 `upstream` `default`，响应侧是 `accept`。
+当 action 为 `upstream` 或 `requery` 时，`upstream` 是引擎实际使用的小写名称；其他 action 下为 `null`。`expression` 是编写时的整条语句，含 action，去掉行尾注释，例如 `qname(suffix: example.com) -> AliDNS` 或 `fallback: googledns`。
 
-它的 expression 是 `fallback: <action>`，`source` 为 null。被解析器以 warning 级别忽略的规则不会列出。
+管线表保留声明顺序，只在声明提供 fallback 时包含 `kind: "fallback"` 行。已接受的来源元数据定位到该行时，`expression` 取自配置原文；否则由解析后的条件组成，fallback 行渲染为 `fallback: <target>`，其中 `target` 是序列化后的 JSON 字符串。
 
-`rule_id` 的格式是 `{instance}:{generation}:dns_request:rule:{index}` 或 `{instance}:{generation}:dns_request:fallback`，响应列表把 `dns_request` 换成 `dns_response`。它在两个列表之间唯一，随 generation 变化，所以定位一条规则要同时用 `generation_id` 和 `rule_id`。`source` 与 `/rules` 结构相同：不透明的 `source_id`，与该来源相对入口目录的 `path` 一致的 `file`，以及语句在该来源中起始处从 1 开始的 `line` 和按字节计的 `column`。
+在旧列表中，配置没有写的 fallback 仍会列出引擎默认动作：请求侧是 `upstream` `default`，响应侧是 `accept`。它的 `expression` 是 `fallback: <action>`，`source` 为 `null`。解析器以 warning 级别忽略的规则不会列出。
 
-没有已接受来源元数据的规则，`source` 为 null，expression 由解析后的条件生成。两个列表都完整返回，包含回退。`resources.dns_rules.max_rules` 至少是 4096，也不小于当前较长列表的条数。
+`rule_id` 的格式是 `{instance}:{generation}:dns_request:rule:{index}` 或 `{instance}:{generation}:dns_request:fallback`，响应列表把 `dns_request` 换成 `dns_response`。它在请求与响应两个旧列表间唯一，并随 generation 变化，所以定位一条规则要同时用 `generation_id` 和 `rule_id`。
+
+`source` 与 `/rules` 结构相同：
+
+| 字段 | 含义 |
+| --- | --- |
+| `source_id` | 不透明的来源标识 |
+| `file` | 与该来源相对入口目录的 `path` 一致的显示值 |
+| `line` | 语句在该来源中的起始行号，从 1 开始 |
+| `column` | 语句在该来源中的起始字节列，从 1 开始 |
+| `span` | 整条语句在该来源中的 UTF-8 字节半开区间 |
+| `segments` | 语句各段的 UTF-8 字节半开区间，至少一项 |
+
+没有已接受来源元数据的规则，`source` 为 `null`，`expression` 由解析后的条件生成。旧列表完整返回，包含 fallback；管线表返回所有声明的规则和已声明的 fallback。`resources.dns_rules.max_rules` 至少是 4096，也不小于当前最长列表的条数。
 
 5 秒内无法固定当前配置时返回 `503 snapshot_unavailable`，带 `Retry-After`。磁盘上的编辑只有在 reload 被接受之后才会反映到响应里。
 
@@ -1095,7 +1113,7 @@ action 是 `upstream` 或 `requery` 时，`upstream` 是引擎实际使用的小
 
 `GET /logs` 接受 `level` 和 `target`。`level` 是小写的 `error`、`warn`、`info`、`debug` 或 `trace`，默认 `trace`；`target` 是 1–256 字节的模块路径前缀。过滤只是从已捕获的记录里挑，不会提高捕获级别。每个 `log` 事件的数据是 `{ts,level,target,message,fields}`，`fields` 可空。不会输出的消息显示为 `[message withheld: not audited for native disclosure]`。
 
-每条流最多 16 个客户端，每个客户端最多排队 64 个事件，每 15 秒发一次心跳注释。16 个名额用满后，新连接返回 `503 temporarily_unavailable`，带 `Retry-After`。游标过期、属于别的流或实例、或过滤器不同时，在 HTTP 200 之前返回 `409 event_cursor_expired`；队列已满或重放记录丢失时直接断流。
+每条流最多 16 个客户端，每个客户端最多排队 64 个事件，每 15 秒发一次心跳注释。名额全满时，新连接收到带 `Retry-After` 的 `503 temporarily_unavailable`。游标过期、属于别的流或实例、或过滤器不同时，在 HTTP 200 之前返回 `409 event_cursor_expired`；队列已满或重放记录丢失时直接断流。
 
 与 Clash `/logs` 相同，捕获排除 `boringtun`：其握手重试和会话过期日志不带节点名，WireGuard 驱动会报告带节点名的事件。
 
@@ -1108,7 +1126,7 @@ action 是 `upstream` 或 `requery` 时，`upstream` 是引擎实际使用的小
 | 字段 | 允许的值 | 配置值 |
 | --- | --- | --- |
 | `record_flows`、`record_logs`、`record_dns_log` | `"on"`、`"off"`、`"auto"` | `"auto"` |
-| `log.level` | `trace`、`debug`、`info`、`warn`、`error` | 配置的原生日志捕获级别 |
+| `log.level` | `trace`、`debug`、`info`、`warn`、`error` | 配置的 `global.log_level` |
 | `log.buffered_records` | 64–512 | 512 |
 | `dns_log.max_records` | 64–512 | 512 |
 | `flows.max_flows` | 64–1024 | 1024 |
@@ -1210,7 +1228,7 @@ HTTPS 会验证证书。直连请求只用配置里那个数字地址的 `global
 标签指向数据库行，不是文件路径。geodata 更新会在 rename 之前做最后一次重新捕获，
 检查正文有没有变；只有真实的文件依赖才会取得 inode guard。
 
-`POST /geodata/update` 不带正文。同 key 的幂等重放先于互斥检查；不同的在途请求返回 409；操作容量满返回 503。`202` 只代表守护进程接手了，不代表文件或路由已经变了。
+`POST /geodata/update` 不带正文。同 key 的幂等重放先于互斥检查；不同的在途请求返回 409；操作容量满返回 503。`202` 只证明守护进程接手了任务；文件或路由仍可能尚未改变。
 
 下载内容和已加载文件相同的资产不会写入。所有资产都相同时，更新直接成功：不激活，不产生 generation 事件，也不改 `runtime.last_reload`。更新一旦进入激活阶段，之后就会写 `runtime.last_reload`。
 
@@ -1370,9 +1388,9 @@ geodata owner 存在时，`GET /geodata` 还会报告下面这些字段：
 
 1. 从固定发布版本下载两种程序包。
 2. 分别核对压缩包的校验和。
-3. 检查各包中的 `THIRD-PARTY-NOTICES.txt` 及其 `NOTICE` 引用的全部 `LICENSES/` 文件。
-4. 删除字体，将标准版解压到指定目录，将 lite 解压到其 `-lite` 同级目录。
-5. 只输出标准版目录。
+3. 将各压缩包解压到临时目录，并删除 `fonts/`。
+4. 检查 `LICENSE`、`NOTICE`、`THIRD-PARTY-NOTICES.txt` 及 `NOTICE` 引用的全部 `LICENSES/` 文件。
+5. 将标准版移入指定目录、将 lite 移入其 `-lite` 同级目录，然后只输出标准版目录。
 
 未设置该变量时，`just lint` 与 `just test-ci` 自动执行脚本。
 
@@ -1436,30 +1454,30 @@ Global 绑定的是稳定身份：目标消失后，新流量按 fail-closed 处
 
 可通过 `GET /api/v1/x-honk/runtime/mode` 和配置操作结果核对实际状态。`must` 和 `block` 始终为终局。
 
-XDP 另以 `x-honk.xdp` 返回 capture owner 最新观测。默认 summary 包含 `state`、`state_changed_at_unix_ms` 和 `queue_count`；`detail=full` 增加 `queues` 与 `truncated`。Clash `GET /stats` 的 `xdp` 使用同一完整投影。尚未安装 XDP owner（包括 TC/TUN）时为 null；生产者不依赖任一 HTTP feature。每个 XDP 投影至多 64 KiB；`truncated: true` 表示只容纳了按准入设备/队列顺序排列的前若干项，`queue_count` 仍为全部已准入队列数。
+XDP 另以 `x-honk.xdp` 返回 capture owner 最新观测。摘要视图省略 `queues` 和 `truncated`；`detail=full` 包含全部 XDP 字段。Clash `GET /stats` 的 `xdp` 使用同一完整投影。尚未安装 XDP owner（包括 TC/TUN）时为 null；生产者不依赖任一 HTTP feature。每个 XDP 投影至多 64 KiB；`truncated: true` 表示只容纳了按准入设备/队列顺序排列的前若干项，`queue_count` 仍为全部已准入队列数。
 
-`cross_worker_handoffs` 统计成功入队到其他 worker 的封装，不代表送达。`handoffs[目标][种类]` 按目标 worker（`0 <= 目标 < W`，不记录来源）和种类（0：需继续分类的入向包；1：Endpoint）拆分。为兼容旧格式，单 worker 仍返回目标 1 的全零行。`packets`、`l3_bytes` 是入队成功的包数与 L3 字节；`refused`、`refused_l3_bytes` 是共享 cell 用尽或目标队列未接纳的包数与 L3 字节。均不含 L2、设备元数据或本地处理的包；统计的是交接次数，不是 TCP 应用字节或去重包数。只在同一次捕获内比较差值。
+`cross_worker_handoffs` 统计成功入队到其他 worker 的封装，不保证送达。`handoffs[目标][种类]` 按目标 worker（`0 <= 目标 < W`，不记录来源）和种类（0：需继续分类的入向包；1：Endpoint）拆分。为兼容旧格式，单 worker 仍返回目标 1 的全零行。`packets`、`l3_bytes` 是入队成功的包数与 L3 字节；`refused`、`refused_l3_bytes` 是共享 cell 用尽或目标队列未接纳的包数与 L3 字节。均不含 L2、设备元数据或本地处理的包；统计的是交接次数，不是 TCP 应用字节或去重包数。只在同一次捕获内比较差值。`dispatch_dropped` 统计归属选择因内存不足而失败的包；目标队列已满的情况计入 `handoffs`。
 
 `ownership_dir_full`、`udp_reply_queue_full`、`remote_backpressure` 分别反映 TCP 归属登记、UDP 回包准入和远端 TCP 缓冲的压力，不能当成丢包数。`direct_attach_fallback` 统计 Direct 未接入后尝试改用 Remote 的次数，其中未能绑定 Remote 的计入 `direct_attach_fallback_failed`。摘要与完整视图均使用十进制字符串；交接和 Direct 回退计数到上限后不再增长。
 
-`dns_projection_state` 区分 `disabled_by_config`、`inactive_no_domain_rules`、`staged_closed`、`active_tcp_udp`、`degraded_fallback`（原因见 `dns_projection_reason`）和 `closed`。`would_pass_dns` 统计影子判定，不是原生流量。`revocations` 仅统计策略撤销；`renewals` 和 `saturation_rotations` 分别统计续期和表满轮转。不导出域名或 IP。
+`dns_projection_state` 区分 `disabled_by_config`、`inactive_no_domain_rules`、`staged_closed`、`active_tcp_udp`、`degraded_fallback`（原因见 `dns_projection_reason`）和 `closed`。`would_pass_dns` 统计影子判定，不是原生流量。`dns_projection_counters` 含采样 bank 的 `bank_id`、`inserted`、`memory_bytes`、`reclaim_errors`、`reclaimed`、`renewals`、`revocations`、`saturated`、`saturation_rotations`、`scanned` 和 `skipped`；`revocations` 仅统计策略撤销，`renewals` 和 `saturation_rotations` 分别统计续期和满表压力轮转。不导出域名或 IP。
 
 摘要和完整视图的 `notrack_observed` 都是布尔值。它表示本次捕获曾观测到规则，不表示流量命中或投影已回退；一旦为 `true`，重载也不会清除。
 
-`dns_decisions` 是本次捕获累计计数的低频采样。`pass_dns_d1` 计首次原生授权；`pass_dns_d1_pending_retry` 计命中 conntrack 前仍获授权的包。两者都不含 CT 命中，也不证明已送达。`drop_native_pending_conflict` 计已有 pending 但无法重新授权而丢弃的包；`dns_native_pending_capped` 是原生名额已满，不等于丢包。`drop_hold_contention`、`drop_hold_unavailable`、`hold_guard_release_failed` 分别表示同键竞争未决、归属保护资源不可用、已持有的 guard 释放失败。计数以十进制字符串表示，null 表示未取得读数，不是零。
+`dns_decisions` 是本次捕获累计计数的低频采样。`pass_dns_d1` 计首次原生授权；`pass_dns_d1_pending_retry` 计命中 conntrack 前仍获授权的包。两者都不含 CT 命中，也不证明已送达。`drop_native_pending_conflict` 计已有 pending 但无法重新授权而丢弃的包；`dns_native_pending_capped` 是原生名额已满，不等于丢包。`drop_hold_contention`、`drop_hold_unavailable`、`hold_guard_release_failed` 分别表示同键竞争未决、归属保护资源不可用、已持有的 guard 释放失败。`hold_insert_failed` 统计 pending hold 表插入失败后丢弃的包；Host TCP 的 `host_direct_tcp_insert_failed` 统计 TCP 归属登记插入失败的次数。计数以十进制字符串表示，null 表示未取得读数，不是零。
 `hold_retire_failed` 独立记录 pending 清理或计费失败；已确认的 CT 放行不是原生名额已归还的证据。
 
 对 XDP Host，`host_meta_insert_failed` 计 Endpoint 元数据发布被拒的次数。`host_direct_unrecorded` 计当前策略已明确判为 Direct、但因表满不能记录新 UDP 归属的包，不是建连成功数。`host_late_packet` 计私有 TUN 因准入时间戳缺失、无效、来自未来或已超过 30 秒而拒绝的输入，不表示 TCP 空闲超时或网卡丢包。
 
 每队列保留真实 `namespace_cookie`、`attachment_generation`、`ifindex`、`queue_id`、实际 `mode`（`copy` 或 `zerocopy`）、`ring_capacity` 以及 RX/control/bulk frame 容量。一个物理队列可服务多个逻辑 realm。`sequence`、`attempted_at_unix_ms` 和 `last_success_at_unix_ms` 分别标识采样次数、最近尝试与最近成功的 socket 读取；时间为十进制 Unix 毫秒字符串，所有完整宽度整数均为十进制字符串，序列和错误计数饱和。`socket` 保存六项原始累计 XDP_STATISTICS：`rx_dropped`、`rx_invalid_descs`、`tx_invalid_descs`、`rx_ring_full`、`rx_fill_ring_empty_descs`、`tx_ring_empty_descs`。`rings` 保存 `rx`、`tx`、`fill`、`cq` 的原始 u32 `producer`/`consumer` 索引；索引会回绕，单位为 descriptor，不是包数。
 
-采样不受 DEBUG 过滤影响，只在既有 owner turn 中至多每秒执行一次，正常 socket 关闭前另取最终样本。不增加空闲 timer，安静队列可能保留较旧样本。Socket、ring、各队列均顺序读取，不是跨计数器/ring/队列的原子快照。`socket_available: false` 且 `socket: null` 表示尚未观测或不可用，不代表零丢包；尝试失败后 `socket_error` 为 `statistics_unavailable`，`socket_errno` 有值时保留数字 errno，即使错误无 errno 也增加 `socket_read_errors`。失败可保留旧 `last_success_at_unix_ms`，但不会将旧成功计数冒充本次数据。统计读取失败不终止 capture。`rx_fill_ring_empty_descs` 是内核空 FILL 事件，不是丢包率；当前 FILL 有内容不能否定历史饥饿。不会相加为总丢包，也不推导速率或增量。
+采样不受 DEBUG 过滤影响，只在既有 owner turn 中至多每秒执行一次，正常 socket 关闭前另取最终样本。不增加空闲 timer，安静队列可能保留较旧样本。Socket、ring、各队列均顺序读取，不是跨计数器/ring/队列的原子快照。`socket_available: false` 且 `socket: null` 表示尚未观测或不可用，不表示零丢包；尝试失败后 `socket_error` 为 `statistics_unavailable`，`socket_errno` 有值时保留数字 errno，即使错误无 errno 也增加 `socket_read_errors`。失败可保留旧 `last_success_at_unix_ms`，但不会将旧成功计数冒充本次数据。统计读取失败不终止 capture。`rx_fill_ring_empty_descs` 是内核空 FILL 事件，不是丢包率；当前 FILL 有内容不能否定历史饥饿。不会相加为总丢包，也不推导速率或增量。
 
 生命周期从真实激活前的 `starting` 进入 `active`；关闭 capture admission 后为 `closing`，完成 socket 拆除后为 `closed`，失败且保留 capture 所有权/UMEM 时为终态 `failed_retained`。终态不再改变生命周期；策略重载保留同一 attachment 身份和计数。HTTP 只读保留值，不读取 socket、不推进序列、不重置计数，也不改变 polling/admission。诊断读者在持有观测期间保留其内存计费，不持有 Port、FD 或包 lease。
 
-`GET /datapath` 和运行时里的数据面摘要都使用后端的程序、挂接、路由和 admission 观测，不按配置的接口去猜。Mock 报告 `disabled` 和 `none`。真实观测是 `partial`，没有验证过的事实保留未知值或 `null`，路由 generation 的身份独立于运行时 generation。已知映射容量不代表知道占用量。hook 只是挂上了，不代表 admission 已经开启，也不声明 `full_transparency`。
+`GET /datapath` 和运行时里的数据面摘要都使用后端的程序、挂接、路由和 admission 观测，不按配置的接口去猜。Mock 报告 `disabled` 和 `none`。真实观测是 `partial`，没有验证过的事实保留未知值或 `null`，路由 generation 的身份独立于运行时 generation。知道映射容量不等于知道占用量。hook 已挂接也不说明 admission 已经开启，也不声明 `full_transparency`。
 
-`GET /datapath` 返回 `{observed_at,kind,state,visibility,ebpf,errors}`。`kind` 不是 `ebpf` 时 `ebpf` 为 `null`。`detail=full` 增加 `ebpf.attachments` 与 `ebpf.maps`，默认的 `summary` 省略二者。
+`GET /datapath` 返回 `{observed_at,kind,state,visibility,ebpf,errors,x-honk}`。`kind` 不是 `ebpf` 时 `ebpf` 为 `null`；只有 `kind:"userspace"` 才有 `x-honk.routing`。`detail=full` 增加 `ebpf.attachments` 与 `ebpf.maps`，默认的 `summary` 省略二者。
 
 `kind:"userspace"`（PacketUserspace）在数据面不健康或观测出错时报告 `degraded`；否则准入关闭为 `disabled`，准入开放且已验证路由代次为 `active`，证据不足为 `unknown`。`GET /datapath` 另有 `x-honk.routing.{state,generation_id}`。
 
@@ -1549,11 +1567,11 @@ Clash listener 允许任意 CORS 来源，没有原生 API 那样的 Host 和 Or
 {"version":"honk <build-version>","premium":true,"meta":true}
 ```
 
-`GET /configs` 还返回固定的兼容字段，它们不配置任何功能：`mode-list: ["Rule","Global","Direct"]`、值为 0 的 `port`、`socks-port` 与 `mixed-port`、为 `false` 的 `allow-lan` 与 `ipv6`、`bind-address: "*"`、配置的 `log-level`，以及 `tun: {"enable":false}`。
+`GET /configs` 还返回 `mode-list: ["Rule","Global","Direct"]`、值为 0 的 `port`、`socks-port` 与 `mixed-port`、`allow-lan: false`、`bind-address: "*"` 和配置的 `log-level`。未配置 `datapath.tun` 时，`ipv6` 为 true，`tun` 为 `{"enable":false}`。配置了 TUN 时，只有设置了 `address6` 才令 `ipv6` 为 true，`tun` 为 `{"enable":true,"device":"<name>","mtu":<mtu>,"stack":"honk"}`；这些字段报告已接受的配置，不是运行时健康状态。
 
 `GET /proxies` 返回 `{"proxies":{"<name>":<document>}}`；`GET /proxies/{name}` 返回单个文档。节点文档含 `name`、`type`、`udp: true`、`alive` 与 `history`。组文档含 `name`、`type`、成员名列表 `all`、TCP 选择 `now` 与 `history`；Score 另含 `scoreVerification`。`GLOBAL` 含 `type: "selector"`、`all` 与 `now`，没有 `history`。
 
-节点 `type` 为 `Shadowsocks`、`Trojan`、`Vmess`、`Vless`、`Socks5`、`Hysteria2`、`Tuic`、`Juicity`、`AnyTLS`、`Chain`、`Direct` 或 `Reject`，其中 `Reject` 对应 `block`。组 `type` 为 `selector`、`url_test`、`load_balance` 或 `fallback`；Score 报告为 `url_test`。`history` 条目为 `{time,delay}`，取最近一次真实 TCP IPv4 测量。
+节点 `type` 为 `Shadowsocks`、`Trojan`、`Vmess`、`Vless`、`Socks5`、`Hysteria2`、`Tuic`、`Juicity`、`AnyTLS`、`WireGuard`、`Chain`、`Direct` 或 `Reject`，其中 `Reject` 对应 `block`。组 `type` 为 `selector`、`url_test`、`load_balance` 或 `fallback`；Score 报告为 `url_test`。`history` 条目为 `{time,delay}`，取最近一次真实 TCP IPv4 测量。
 
 `alive` 表示已测的 TCP 地址族中至少一个存活，或两个地址族都还没有结果。未测的地址族不能掩盖失败。死亡节点仍可能保留 `history`。`Chain` 按链自身的 ID 判断，不汇总各跳。`Direct` 和 `Reject` 同样按自身 ID 判断，内建 direct 和 block 不因失败被判死。提供者条目取代表叶节点的状态，组和 `GLOBAL` 不含 `alive`。
 
@@ -1643,7 +1661,7 @@ HTTP/2 驱动任务在完成或取消后释放，因此组扫描不会为每个�
 
 两个延迟接口都会一直持有已接纳的任务，直到测量清理结束，即使 HTTP 客户端已经断开。owner 接纳失败时返回 `503`，这个响应会区分容量耗尽、检查已停止和 worker 失败。
 
-QUIC 探测超时或等待正常关闭都属于测量结果，不代表健康检查任务失败。探测在调用方任务内驱动握手和限时关闭，关闭宽限期不计入延迟。
+QUIC 探测超时或等待正常关闭都属于测量结果，不是健康检查任务失败。探测在调用方任务内驱动握手和限时关闭，关闭宽限期不计入延迟。
 
 真正的受管 worker 失败，仍然会关闭健康检查的接纳。
 
@@ -1679,7 +1697,7 @@ URLTest、LoadBalance、Fallback 和 Score 都拒绝手动选择。
 
 设置 `experimental.clash_api.external_ui` 可以提供一个静态控制面板目录。目录缺失或为空时，honk 会在后台下载 ZIP；启动不会等它，文件可用之前静态路由返回 `404`。`assets.ui.url` 会替换内置的 zashboard URL，`HONK_UI_DOWNLOAD_URL` 则保持最高的覆盖优先级。
 
-每次下载请求连同重定向在内只接受 HTTP(S)，最多跟随五次重定向，下载的 ZIP 正文上限 128 MiB。允许从 HTTPS 降级到 HTTP，也允许 URL 直接写 IP 地址；每一跳都遵循路由或 `assets.ui.route`、`assets.route` 里生效的出口。
+每次下载请求连同重定向在内只接受 HTTP(S)，最多跟随五次重定向，下载的 ZIP 正文上限 128 MiB；解压上限同样是 128 MiB 和 10,000 项。允许从 HTTPS 降级到 HTTP，也允许 URL 直接写 IP 地址；每一跳都遵循路由或 `assets.ui.route`、`assets.route` 里生效的出口。
 
 `assets.ui.route` 优先于 `assets.route`，对初始请求和每次重定向都适用。`direct` 走直连的 HTTP 客户端，组名则强制经过选中的出站叶节点。没有配置出口时，每个 URL 都遵循 honk 当前的流量路由决策：`direct` 走直连客户端，`block` 中止下载，代理结果则经过选中的出站叶节点。
 
@@ -1694,9 +1712,12 @@ URLTest、LoadBalance、Fallback 和 Score 都拒绝手动选择。
 ```text
 {
   outbounds: [{ name, totalConns, activeConns, upload, download, errors }],
-  xdp: null | { state, state_changed_at_unix_ms, queue_count, cross_worker_handoffs, handoffs, notrack_observed, ownership_dir_full, udp_reply_queue_full, remote_backpressure, direct_attach_fallback, direct_attach_fallback_failed, dns_projection_state, dns_projection_reason, would_pass_dns, dns_decisions, dns_projection_counters, truncated, queues },
+  xdp: null | { state, state_changed_at_unix_ms, queue_count, cross_worker_handoffs, handoffs, dispatch_dropped, notrack_observed, ownership_dir_full, udp_reply_queue_full, remote_backpressure, direct_attach_fallback, direct_attach_fallback_failed, dns_projection_state, dns_projection_reason, would_pass_dns, dns_decisions, dns_projection_counters, truncated, queues },
   pool: { readyHits, readyMisses, entries },
   dns: {
+    exchange_budget_exceeded, parallel_loser_cancelled, fallback_hedged,
+    persistence_oversize_dropped, swr_refresh_dropped, swr_refresh_failed,
+    node_host_lookup_failed, cache_bypassed, projection_suppressed,
     socketAdmission: { refused, timeouts },
     proxyAdmission: { timeouts },
     pressure: { retiredUdpPools, retiredTransports }
@@ -1842,7 +1863,7 @@ honk 不会因为应用需求低就缩小已经学到的窗口，也不会在活
 
 ### Score 验证信息
 
-`/proxies` 和 `/proxies/{name}` 的 `scoreVerification` 是只读兼容视图，保留 `objective`、`scope` 和独立的 TCP/UDP 结果。`selected` 是常规聚合选择，无候选时为 `null`；`state` 表示所选叶是否记录过回复。`coverage` 统计候选及已评估子集。`challengers` 为空，`nextAction`、`question` 与 `waitReason` 均为 `none`；读取不派发工作，也不证明该路径最优。
+`/proxies` 和 `/proxies/{name}` 的 `scoreVerification` 是只读兼容视图，保留 `objective`、`scope` 和独立的 TCP/UDP 结果。`selected` 是常规聚合选择，无候选时为 `null`；`state` 表示所选叶是否记录过回复。`coverage` 为 `{scope, candidates, evaluated, unevaluated, pending}`，其中 `scope` 为 `bounded` 或 `all`。`network` 为 `tcp` 或 `udp`，`healthFamily` 固定为 `ipv4`，`targetFamily` 固定为 `null`，`targetSpecific` 固定为 `false`。`challengers` 为空，`nextAction`、`question` 与 `waitReason` 均为 `none`；读取不派发工作，也不证明该路径最优。
 
 ### Score 工作预算与观测成本
 

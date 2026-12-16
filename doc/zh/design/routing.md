@@ -2,18 +2,21 @@
 
 ## 范围
 
-路由只有一套手写语义模型，执行方式可以不同。用户态 `Router` 解释规范化的 policy
-IR；受限编译器把同一份 IR 编译成原生 eBPF 比较代码。内核不会去解释第二套 policy
-表示。真实后端的内核基线是 Linux 6.12。
+路由只有一套语义模型，派生三条执行路径。用户态 `Router` 解释规范化的 policy
+IR；受限编译器把同一份 IR 编译成 TC 使用的原生 eBPF 比较代码；网关 emitter 把编译后的
+plan 转为实体 XDP 与 Host 路由的 D1。内核不会解释第二套 policy 表示。真实后端
+的内核基线是 Linux 6.12。
 
 报文解析、特殊和本地排除、DNS 接管判断、conntrack、mode 与健康检查、NFQUEUE 所有
 权、重定向和回包统计，仍由静态 TC 程序负责。生成函数只管
-`RoutingInput -> RoutingDecision`。采用编译策略不代表 honk 把每个首包都送到用户
-态；native-direct 和已有流缓存路径仍在内核执行。
+`RoutingInput -> RoutingDecision`。编译策略本身不会把流量送到用户态；
+native-direct 和已有流缓存路径仍在内核执行。
 
-物理 XDP Endpoint 也从同一规范有序策略生成 D1。hold/CT miss 后仅对 TCP 纯 SYN 或 UDP 求值。非 must Direct 只在 Rule mode、非 53 且 direct finality 成立时放行；`direct(must)` 的全部谓词可静态决定时也可放行 53。更早的 block/proxy 决策及无法静态决定的 domain/geosite 条件构成屏障；动态 group 不是终局 Direct。源 MAC 等静态事实可用，但 LAN pname 为 Missing：正向不匹配，否定匹配。mode 在运行时读取。见[网关参考](../reference/routing.md#xdp-endpoint-网关)。
+物理 XDP Endpoint 和 Host 出口也从同一规范有序策略生成 D1。物理网关在 hold/CT miss 时仅对 TCP 纯 SYN 或 UDP 求值；Host 出口对新发起的本机流应用有序策略。非 must Direct 只在 Rule mode、目的端口非 53 且 direct finality 成立时放行；`direct(must)` 的全部谓词可静态决定时也可放行 53。更早的 block/proxy 决策及无法静态决定的 domain/geosite 条件构成屏障；动态 group 不是终局 Direct。
 
-所有入口共用发布读栅栏。未来代等待对应快照提交，旧代不能修改状态。用户态后端不写 TC 域名表，重载不预填该表；仍发布路由计划、处理过期并维护网关表。
+源 MAC 等静态事实可用。LAN 和辅助 LAN 的 pname 为 Missing：正向不匹配，否定匹配；Host 可以提供规范化后的进程名。mode 在运行时读取。见[网关参考](../reference/routing.md#xdp-endpoint-网关)。
+
+DNS 观测共用发布读栅栏。未来的 generation 等待自己的快照，旧的 generation 不能修改该快照。用户态 packet 后端跳过 TC map 写入和 reload 预填，但仍执行计划发布、过期清理和网关维护。
 
 ## 网关验证与延迟绑定
 
@@ -29,11 +32,12 @@ IR；受限编译器把同一份 IR 编译成原生 eBPF 比较代码。内核�
 
 规范化的 IR 保存有序 RuleId、展示信息、条件和 outbound/mark/must 动作。priority
 越小越先匹配，同优先级保持稳定的源码顺序。dae 解析器按源码顺序分配 `0, 1, ...`，
-流量规则的内容和顺序完全由用户配置决定。启动、reload 和接口变化都不再注入网关地
-址的 `direct(must)` 规则，也没有隐藏的内核地址白名单。条件之间是 AND，同一条件的
-候选值之间是 OR；否定只作用一次，覆盖整个条件。fallback 是独立的终结动作。空展开
-不能丢掉：正向空集合为 false，负向空集合为 true，不能因为 geo 资源里没有匹配项就
-放宽复合规则。
+流量规则的内容和顺序完全由用户配置决定。
+
+启动、reload 和接口变化都不再注入网关地址的 `direct(must)` 规则，也没有隐藏的内核
+地址白名单。条件之间是 AND，同一条件的候选值之间是 OR；否定只作用一次，覆盖整个
+条件。fallback 是独立的终结动作。空展开不能丢掉：正向空集合为 false，负向空集合为
+true，不能因为 geo 资源里没有匹配项就放宽复合规则。
 
 配置模型和解析器在
 [`crates/honk-config/src/routing.rs`](../../../crates/honk-config/src/routing.rs)
@@ -47,17 +51,12 @@ IR；受限编译器把同一份 IR 编译成原生 eBPF 比较代码。内核�
 
 内核路由保留用户态的匹配语义：
 
-- 普通 domain 的 pattern、suffix、keyword、regex 和 geosite 在同一条件内按 OR 匹
-  配，否定作用于整个并集。suffix、regex、keyword、大小写和 geosite 属性的行为不
-  变。
+- 普通 domain 的 pattern、suffix、keyword、regex 和 geosite 在同一条件内按 OR 匹配，否定作用于整个并集。suffix、regex、keyword、大小写和 geosite 属性的行为不变。
 - 目的 IP 和源 IP 保留 IPv4/IPv6 身份，覆盖 `/0`、裸主机地址和重叠前缀。
 - 端口区间包含两端；TCP/UDP 和 IPv4/IPv6 mask 可以同时包含两种值。
-- pname 保留配置端 15 字节规范化和子串匹配语义。内核里的进程字节按与 handoff 相
-  同的 lossy UTF-8 和 trim 规则转换，热路径不分配堆内存。
-- 缺失的 pname、MAC、DSCP 不等于普通零值。domain 缺失时不满足正向条件，也不会触
-  发负向条件的 veto。
-- 配置的 `(must)` 是终结结果：设置显式的 `must` 决策字段，并跳过嗅探。Clash 模式
-  不能覆盖 `must` 或 `block`。
+- pname 保留配置端 15 字节规范化和子串匹配语义。内核里的进程字节按与 handoff 相同的 lossy UTF-8 和 trim 规则转换，热路径不分配堆内存。
+- 缺失的 pname、MAC、DSCP 不等于普通零值。domain 缺失时不满足正向条件，也不会触发负向条件的 veto。
+- 配置的 `(must)` 是终结结果：设置显式的 `must` 决策字段，并跳过嗅探。Clash 模式不能覆盖 `must` 或 `block`。
 
 LAN/WAN 的 TCP/UDP 目的端口 `53` 先经过既有入口和控制面排除，然后只执行一次正常
 有序策略，不单独扫 must 规则；本地 listener 不能提前放行普通 LAN DNS。[路由参考](../reference/routing.md#出站目标与-must)
@@ -76,25 +75,30 @@ policy 内不可变的已编译 matcher registry。规则名只用于展示，�
 
 ### 源码组织
 
-- [`crates/honk-core/src/routing/`](../../../crates/honk-core/src/routing/) — 用
-  户态 `Router`、按优先级排序的编译规则、`route_action`，以及 `BinaryLpmTrie` 和
-  Geo 资源的辅助代码。`domain.rs` 负责域名 matcher、`GeositeMatcher` 和构建期的
-  内部去重表。`geo.rs` 在每次构建 `Router` 时只解析一次
-  `geoip.dat`/`geosite.dat`，而且只解码被引用到的类别。`category@attr` 在第一个
-  `@` 处分开，属性 key 按不区分大小写的方式筛选。启动时，流量路由和 DNS 路由共用
-  同一份 Geo 资源快照；两者编译完成后就释放原始快照，已编译的 matcher 和指纹仍由
-  各自的 router 持有。
+- [`crates/honk-matcher/`](../../../crates/honk-matcher/)：流量与 DNS 共用的
+  matcher 算法。`domain.rs` 负责 `GeositeMatcher` 和 `DomainSet`；
+  `geo.rs` 解析 `geoip.dat`/`geosite.dat`，只解码被引用到的类别；`ip.rs`
+  和 `lpm.rs` 提供共用的 IP 与最长前缀辅助。
+- [`crates/honk-core/src/routing/`](../../../crates/honk-core/src/routing/)：
+  用户态 `Router`、按优先级排序的编译规则和 `route_action`。`domain.rs` 负责
+  构建期的 `DomainRegistry` 内部去重表，`geo.rs` 在启动时捕获一份 Geo 资源集，
+  为各 router 构建资源并负责扫描辅助函数。`category@attr` 在第一个 `@` 处分开，
+  属性 key 按不区分大小写的方式筛选。启动时，流量路由和 DNS 路由共用同一份捕获的
+  Geo 资源集；两者编译完成后释放该资源集，已编译的 matcher 和指纹仍由各自的
+  router 持有。
 - [`crates/honk-core/src/control/routing_matcher.rs`](../../../crates/honk-core/src/control/routing_matcher.rs)：
-  把 IR 编译成 `RoutingPushPlan`，不改 map。
+  把 IR 编译成 `RoutingPushPlan`，不改 map。其 `codegen` 模块生成 TC 路由函数和
+  网关 `D1` 程序。
   [`crates/honk-core/src/ebpf/real/routing.rs`](../../../crates/honk-core/src/ebpf/real/routing.rs)
   负责 generation map、扩展加载、目标挂接和发布。
 - [`crates/honk-ebpf/src/route.rs`](../../../crates/honk-ebpf/src/route.rs) — 静
   态根和槽位接口，以及固定 ABI 的分派，不含解释器或备用规则引擎。静态 TC 调用方
   在这次同步调用前后负责报文解析和决策执行。
 - 旧的 sockops/sk_msg 重定向实验不属于当前数据路径。部分内核出现 panic 报告后，
-  这些实验代码已被移除。现在只支持 TC 重定向，加载器只查找现有的程序名称。
+  这些实验代码已被移除。TC 重定向仍是默认后端；显式 `datapath.xdp` 和
+  `datapath.tun` 选择 packet Endpoint 后端，加载器只查找现有的程序名称。
 
-用户态参考实现和内核编译器用的都是这套表示。DNS 和 sniff 产生的是全部域名谓词的
+用户态参考实现、内核编译器和网关 emitter 都使用这套表示。DNS 和 sniff 产生的是全部域名谓词的
 真值位，不是首条命中的完整流量规则。用于否定规则的谓词也投影自己的正向真值，由求
 值器负责否定。一个已知 domain 即使没有匹配任何谓词，也会产生一个存在的零 bitmap；
 这个 IP 的最后一个有效 owner 消失时，才删除条目。
@@ -111,8 +115,8 @@ DNS association 仍按 IP 组织，与源客户端无关，多个有效 owner �
 
 `RoutingInput` 里有网络序的源地址和目的地址、规范化的 16 字节 MAC key、规范化的
 进程字节及其长度、主机序端口、协议和 family mask、DSCP，以及 provenance/presence
-信息。`RoutingDecision` 里有 outbound、mark、must、domain-finality 和 RuleId。独
-立的标量返回码用来区分成功结果与 evaluator 不可用或执行失败。
+信息。`RoutingDecision` 里有 outbound、mark、must、domain-finality、RuleId 和
+直连 mark 索引。独立的标量返回码用来区分成功结果与 evaluator 不可用或执行失败。
 
 `RoutingInput.flags` 分别保存 MAC 存在位和 direct-finality permission。静态
 caller 从本次执行策略所用的同一份 Rule-mode flags 快照重建 permission，不再读一
@@ -170,7 +174,7 @@ bank LPM value。
 miss、缺失 MAC、非法 family 和已有全零 bitmap 都算已解析。前面的使用点如果被短路
 跳过，bit 仍是零，后面的使用点仍会去解析。每次调用从空 mask 开始，不跨调用或
 generation 保留状态。逐使用点的 lazy guard 会增加代码，但能跳过已被前置条件拒绝
-的路径上的事实工作；这不代表已经测得净吞吐量提升。
+的路径上的事实工作；这里没有测得净吞吐量提升。
 
 verifier 不能把 mask 的初值当成常数。如果用 `mov 0` 置零，它在每种解析历史下都是
 一个精确值；值不同的状态互不吸收，后面每条进程名链都要按值的数量重走。#280 策略
@@ -184,8 +188,9 @@ verifier 不会把内存读取折叠成刚存入的常数，低 32 位是未知�
 每个 guard 都是对 mask 寄存器本身的一条 `jset`，两条边上都会细化被测的 bit，跳过
 边和解析边到 bit 测试时一致。如果先复制到 `R0` 再测，跳过边上的寄存器没有细化，
 那就是 82,234 条。三者齐备时，两份策略分别为 53,741 和 100,645 条处理指令，接近
-在规则入口无条件解析；在常数 mask 上只改 `jset` 则没有变化。运行时，每处事实使用
-都在解析完成之后。这些是 Linux 6.12.107 上的测量；如果 verifier 将来能沿存储追踪
+在规则入口无条件解析；在常数 mask 上只改 `jset` 则没有变化。
+
+运行时，每处事实使用都在解析完成之后。这些是 Linux 6.12.107 上的测量；如果 verifier 将来能沿存储追踪
 内存内容，mask 又会变回常数。由于 mask 从 `mark` 读回，入口从不往该字段写入配置
 值。带 mark 或 `must` 的 fallback，只在全部规则都失败后到达的 fallback 出口写入
 mark、`must` 和直连 mark 索引；普通 fallback 不增加写入。
@@ -231,8 +236,9 @@ syscall/BTF 基础，不引入运行时的 clang/LLVM，也不写另一个 ELF w
 
 每个相关的 TC 程序都暴露两个真正保留的、非内联的 BTF-global 函数：
 `honk_route_slot0` 和 `honk_route_slot1`。没有安装的函数返回错误，其中不含
-fallback 规则引擎。放行流量之前，后端把策略挂到每个已加载的 LAN/WAN L2/L3 路由目
-标上。启动时至少加载一个目标。后续目标在后端锁之外验证，两个路由槽的目标元数据会
+fallback 规则引擎。放行流量之前，后端把策略挂到每个已加载的 LAN/WAN L2/L3 路由目标上。
+
+启动时至少加载一个目标。后续目标在后端锁之外验证，两个路由槽的目标元数据会
 保留下来。提交时先挂上提交当时有效的路由 generation，即使验证期间策略已经更新，
 然后才发布为可绑定。之后每次发布都包含已提交目标，并且不去获取 verifier 的锁。
 
@@ -260,8 +266,7 @@ pending-domain 握手。静态 plan 复用和 DNS projection ownership 仍然是
 3. 用这些确切的 map FD 和合法 BTF 加载生成扩展。
 4. 给全部相关 TC target 的 inactive 槽完成挂接。
 5. 最后只替换一个 generation root。
-6. 更新成功返回后，才允许退役旧 TC 槽和旧 maps；用户态 IR/reference lease 独立保
-   有自己的生命周期。
+6. 更新成功返回后，才允许退役旧 TC 槽和旧 maps；用户态 IR/reference lease 独立保有自己的生命周期。
 
 Linux 6.12 在 map-in-map 更新成功返回之前，会等旧的 non-sleepable BPF 调用结束：
 [`maybe_wait_bpf_programs`](https://github.com/torvalds/linux/blob/v6.12/kernel/bpf/syscall.c)

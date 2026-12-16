@@ -7,7 +7,7 @@ honk 使用 dae 配置语法的方言，与 dae 的已知差异见[方言参考]
 | 配置段 | 用途 | 参考 |
 | --- | --- | --- |
 | `global` | 选择接口、拨号行为、健康检查与运行时路径。 | [Global 参考](./reference/global.md) |
-| `datapath` | 显式选择 XDP 或 TUN Endpoint；省略保留 TC。 | [捕获后端选择](./reference/global.md#捕获后端选择) |
+| `datapath` | 选择 TC、XDP 或 TUN；省略保留 TC。 | [捕获后端选择](./reference/global.md#捕获后端选择) |
 | `node` | 用分享链接声明静态代理节点。 | [节点参考](./reference/nodes.md) |
 | `group` | 在节点与嵌套代理组之间选择。 | [代理组参考](./reference/groups.md) |
 | `routing` | 应用有序流量规则与默认出站。 | [路由参考](./reference/routing.md) |
@@ -54,9 +54,9 @@ include {
 
 入口文件自身的配置段始终最先合并，不受 `include` 块位置影响；之后依次合并每个被包含文件及其后代。后出现的标量 key 覆盖先前的值。节点、订阅、组、DNS 上游、固定 TTL 和路由规则这类集合条目，按合并顺序追加。
 
-`datapath` 只选一个后端：`tc {}`、`xdp { ... }` 或 `tun { ... }`。省略或写 `datapath {}` 都选择 TC。多个文件可补充同一后端；LAN、WAN 和 Host 列表按声明顺序追加，重名、重复标量或混用后端均拒绝。XDP 和 TUN 在省略 NFQUEUE 时自动关闭它，显式启用则拒绝。只有裸 IP LAN 可用 `?` 等待缺失接口，已存在的以太网口带 `?` 会被拒绝。
+`datapath` 只选一个后端：`tc {}`、`xdp { ... }` 或 `tun { ... }`。省略或写 `datapath {}` 都选择 TC。多个文件可补充同一后端；LAN、WAN 和 Host 列表按声明顺序追加，重名、重复标量或混用后端均拒绝。XDP 和 TUN 在省略 NFQUEUE 时自动关闭它，显式启用则拒绝。只有裸 IP LAN 可用 `?` 等待缺失接口，已存在的以太网口带 `?` 会被拒绝。Linux TUN Endpoint 使用 `tun { ... }`，配置自己的设备、地址、table、规则优先级和捕获前缀；见 [Linux TUN Endpoint](./reference/global.md#linux-tun-endpoint)。
 
-XDP Endpoint 网关配置逻辑 LAN 接口（允许带地址的以太网接口或 bond），也可为每个成员选择 Auto：
+XDP Endpoint 网关配置逻辑 LAN 接口（允许带地址的以太网接口或 bond），还可把 `xsk` 设为 `auto`，由 honk 按每个成员选择绑定模式：
 
 ```dae
 datapath {
@@ -73,7 +73,7 @@ routing {
 
 只有该地址的本机 listener 应接收 53 流量时才需要 DNS 规则，并须放在域名规则之前。见[网关准入与限制](./design/datapath.md#full-xdp-启动)。
 
-XDP Endpoint LAN 默认可用本 LAN 学到的 DNS 应答，将符合条件的 TCP SYN 或完整 UDP 数据报交给内核路由。需要重组的 IP 分片不能建立 DNS 原生 UDP 流。除物理捕获口外，还可声明 `lan: bond0, wg0?` 作为独立的[辅助 LAN](./reference/global.md#辅助-l3-lan)。设置 `datapath.xdp.dns_projection: false` 并重启可对两个协议关闭 [DNS 派生路由](./reference/global.md#xdp-endpoint-dns-投影)。 可另配[本机出口](./reference/global.md#xdp-host-endpoint)，共用独立的 Host DNS 域；它不授予 LAN DNS 事实。
+XDP Endpoint LAN 可用共享的 DNS 路由事实，将符合条件的 TCP SYN 或完整 UDP 数据报交给内核路由。需要重组的 IP 分片不能建立或更新 DNS 原生 UDP 流。除物理捕获口外，还可声明 `lan: bond0, wg0?` 作为独立的[辅助 LAN](./reference/global.md#辅助-l3-lan)。物理 LAN、辅助 LAN 和可选的[Host 出口](./reference/global.md#xdp-host-endpoint)在同一控制面内共享 DNS 路由事实；Host 出口需要 `packet-ebpf` 构建，物理 XDP WAN 既不发布也不查询这些事实。设置 `datapath.xdp.dns_projection: false` 并重启可对两个协议关闭 [DNS 派生路由](./reference/global.md#xdp-endpoint-dns-投影)。
 
 ## 运行时数据目录
 
@@ -278,7 +278,7 @@ experimental {
 按以下顺序构建组：
 
 1. 选择成员：静态名称使用 `filter: name(...)`，订阅来源使用 `filter: subtag(...)`，嵌套组使用 `filter: group(...)`。
-2. `name(...)` 和 `subtag(...)` 谓词用 `&&` 组合表示 AND，用 `!` 对单个谓词取反。`group(...)` 必须独占整个 `filter:` 值，和 `&&` 或 `!` 组合在一起的行会附上诊断后被忽略。多个 `filter:` 行之间是 OR。既没有过滤条件也没有嵌套组时包含全部节点；只有嵌套组时不会自动包含全部节点。
+2. `name(...)` 和 `subtag(...)` 谓词用 `&&` 组合表示 AND，用 `!` 对单个谓词取反。`group(...)` 必须独占整个 `filter:` 值，和 `&&` 或 `!` 组合在一起的行会附上诊断后被忽略。多个 `filter:` 行之间是 OR。既没有过滤条件也没有嵌套组时包含全部普通代理节点，不包含内置 `direct` 或 `block`；只有嵌套组时不会自动包含全部节点。
 3. 选择策略：可用 `selector`/`fixed`、`urltest`/`min_moving_avg`、`loadbalance`/`roundrobin`、`fallback` 或 `score`。用 `final` 指定策略选不出成员时的结果。
 
 组声明块头，以及 `->`、`fallback:` 后面的组名，即使含空格也不要加引号。这些位置的引号会成为名称的一部分，所以 `fallback: 'proxy'` 找不到组 `proxy`。`group(...)`、`final` 和 `default` 会去掉引号。子组和节点选择要放在不同的过滤行：
@@ -361,7 +361,7 @@ dns {
 
 ## 启用 Clash API、缓存文件与首包保留 UDP
 
-要使用原生 API，编译时要加上 `native-api`：用 `--features native-api` 或 `--features native-ui` 构建，full 和 `-native-api` 发布产物已经包含它。listener 需要 `experimental.native_api.enabled: true`，还要满足下面三个条件之一：配置 bearer `secret`、设置 `password_auth: true`，或在 loopback `listen` 上设置 `allow_anonymous_loopback: true`。honk 不限制 `secret` 的最短长度，请用足够长的随机值。默认监听地址是 `127.0.0.1:9527`，匿名 loopback 访问只用于本地开发。生效的原生字段都需要重启。用户态观测、事件和有界历史独立于 Clash；流量和内存历史默认最多保留 600 点、600 秒。可选的 `ui` 目录里要已有可读的 `index.html`；也可以用 `--features native-ui` 配合 `ui: embedded`，内嵌固定版本的 doona。运行时不下载也不构建 UI。`ui: embedded-lite` 选择更轻量的 doona lite 预览版，同样需要 `native-ui`。
+要使用原生 API，编译时要加上 `native-api`：用 `--features native-api` 或 `--features native-ui` 构建，full 和 `-native-api` 发布产物已经包含它。listener 需要 `experimental.native_api.enabled: true`，还要满足下面三个条件之一：配置 bearer `secret`、设置 `password_auth: true`，或在 loopback `listen` 上设置 `allow_anonymous_loopback: true`。honk 不限制 `secret` 的最短长度，请用足够长的随机值。默认监听地址是 `127.0.0.1:9527`，匿名 loopback 访问只用于本地开发。生效的原生字段都需要重启。用户态观测、事件和有界历史独立于 Clash；流量历史默认最多保留 3,600 点、3,600 秒，内存历史最多保留 600 点、600 秒。将 `record_traffic` 或 `record_memory` 设为 `false` 会在重启时释放对应缓冲。可选的 `ui` 目录里要已有可读的 `index.html`；也可以用 `--features native-ui` 配合 `ui: embedded`，内嵌固定版本的 doona。运行时不下载也不构建 UI。`ui: embedded-lite` 选择更轻量的 doona lite 预览版，同样需要 `native-ui`。
 
 启动时已经捕获来源的 `.dae` 配置，其来源元数据、离线校验和实际的 reload 操作都走现有的引擎。读取配置时返回已接受的正文，只遮蔽 listener secret 的值，重复的、被覆盖的以及出现在其他位置的值同样遮蔽。含凭据的源文件仍然只读，hash 仍按原始字节计算。源的 `path` 保持相对路径，`absolute_path` 另外给出规范化后的绝对路径。通过 admission 的匿名 loopback 请求读到和 bearer 认证请求相同的数据。`config_write` 默认 false，需要非空 secret 或 `password_auth` 才能打开。主文件里节点和 provider 的创建与删除、已授权的整源 PUT，以及对受限组的 PATCH，都复用同一套写入授权。启用 `config_write` 后，所有已被接受且不含凭据的 include 都能编辑源文件，但不能借此删除专用条目。配置的 geodata 更新会把校验过的不可变字节交给同一个 reload owner。激活失败后，已写入的字节不会自动回滚，所以要避免同时进行外部编辑。详见[原生设置](./reference/experimental.md#native_api)与 [主文件条目与 geodata 契约](./reference/api.md#主文件条目与-geodata-管理)。
 
@@ -371,7 +371,7 @@ dns {
 
 默认情况下，Selector 选择和延迟样本保存在 `<data_dir>/state/honk.db`。设置 `experimental.cache_file.enabled: true` 后，如果原生 API 没启用，还会保存 Clash 模式和 GLOBAL 选择；原生 API 启用时这两项只是临时状态，不持久化。再设置 `store_dns: true`，符合条件 DNS 应答也会持久化；设成 `false` 则这些状态都不保存。`path`、`cache_id` 和 `store_fakeip` 已不起作用；首次启动时 honk 会导入并删除旧的 `cache.db`，见[升级说明](./reference/experimental.md#从-cachedb-升级)。
 
-TC 后端的 `global.nfqueue_enable` 默认是 `true`，设成 `false` 会关闭有歧义 LAN 转发 UDP 的 NFQUEUE 暂存。修改这项设置要重启。用 mock eBPF、构建里没有 `ebpf` feature，或固定队列的前置检查失败时，honk 会记一条 warning，只在当前进程关闭 NFQUEUE，不会改写配置文件。真实实例取得锁后，启动会绑定队列 `320`，并在发布 `inet honk_nfqueue` / `udp_decision` 之前回收残留的自有 nftables table；honk 运行期间，防火墙管理器不能改这些保留对象。
+TC 后端的 `global.nfqueue_enable` 默认是 `true`，设成 `false` 会关闭有歧义 LAN 转发 UDP 的 NFQUEUE 暂存。修改这项设置要重启。用 mock eBPF、构建里没有 `legacy-tc`（`ebpf` 会启用它），或固定队列的前置检查失败时，honk 会记一条 warning，只在当前进程关闭 NFQUEUE，不会改写配置文件。真实实例取得锁后，启动会绑定队列 `320`，并在发布 `inet honk_nfqueue` / `udp_decision` 之前回收残留的自有 nftables table；honk 运行期间，防火墙管理器不能改这些保留对象。
 
 XDP/TUN 省略 `global.nfqueue_enable` 时自动关闭 NFQUEUE，并产生一条 `datapath-nfqueue-auto-disabled` Info；显式 `false` 不产生这条提示。全局键或已弃用的实验键任一显式为 `true`，即使另一处为 `false`，也会被拒绝。
 
@@ -383,7 +383,7 @@ XDP/TUN 省略 `global.nfqueue_enable` 时自动关闭 NFQUEUE，并产生一条
 
 | 机制 | 配置项 | 默认 | 行为 |
 | --- | --- | --- | --- |
-| 裸 TCP 预连接 | `preconnect_node_count` | `'auto'` | 启动时执行一轮。`'auto'` 最多试 8 个合格节点，优先组当前选择；`0` 关闭。显式 `N` 可覆盖全部合格节点，并发最多 8 个。带 session 的 AnyTLS/VLESS 模式、QUIC、`direct` 和 `block` 会跳过。 |
+| 裸 TCP 预连接 | `preconnect_node_count` | `'auto'` | 启动时执行一轮。`'auto'` 最多选择 8 个合格节点，优先组当前选择，并最多并发 4 个尝试；`0` 关闭。显式 `N` 最多选择 N 个节点，最多并发 min(N, 8) 个。带 session 的 AnyTLS/VLESS 模式、QUIC、`direct` 和 `block` 会跳过。 |
 | Selector 常驻 | — | 始终启用 | 保持每个 Selector 已配置叶节点的热态，包括不健康但被显式选中的节点。协议允许时保留可复用的 session/client 或一条到服务端的裸 TCP；切换选择和 reload 只转移所有权，不打断活动流。 |
 | UDP 预热集合 | `udp_warm_node_count` | `0` | 每组每个 IP 族取前 `min(N,3)` 个 UDP 叶节点，最多并发 4 个尝试，驻留节点不超过 `4×N`。UDP 和 Selector 的所有权互不影响。 |
 | 并发拨号上限 | `max_concurrent_dials` | `64` | 按 generation 限制物理代理连接和握手。Ready 池命中、已热 transport 上的逻辑流、`direct` 和 `block` 不占额度；重叠的 reload generation 还共用启动时的描述符 gate。 |

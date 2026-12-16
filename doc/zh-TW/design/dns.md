@@ -15,7 +15,7 @@ flowchart LR
     TR -->|non-must, including ordinary block| C[DnsController]
     B[dns.bind TCP/UDP] --> C
     C --> G[Generation-pinned DnsService]
-    G --> P[Parse, hosts, strategy, request policy]
+    G --> P[Parse, hosts, strategy, compiled resolver pipeline]
     P --> F[Cache and singleflight]
     F --> U[UpstreamPool]
     U --> R[Response policy and strict validation]
@@ -133,15 +133,15 @@ Honk 的獨立 bind 可以是 `:53530`、其他空閒埠，或者關閉；它不
 | --- | --- |
 | 1. admission 與 generation | `DnsController` 固定一個 runtime，取得該 generation 的 owned query permit；UDP 入口同時取得 controller 持有的行程級 UDP permit。兩種 permit 都保留到應答完成；飽和時降級為 `REFUSED`。 |
 | 2. 解析與驗證 | adapter 要求一條完整請求。`honk-dns` 解析 wire，拒絕沒有可用問題或有多個問題的請求，產生小寫的路由網域而不改變 qname 的大小寫，並記錄入口 profile。 |
-| 3. 位址族 gate 與 hosts | `ipv4only`/`ipv6only` 在 hosts 或上游工作前，以 NODATA 拒絕另一位址族。除此之外，不可變 hosts 快照先於請求路由、快取與上游交換執行。 |
-| 4. 請求規劃 | 依原始碼順序的請求規則使用路由網域、QTYPE 與邏輯用戶端來源選擇 reject、`asis` 或命名上游。首條命中。 |
-| 5. 重用 | 符合資格的請求先查詢精確身份的正/負快取；未命中時共用一次 singleflight 交換。不符合資格的請求繞過兩者。 |
-| 6. 交換 | 請求 scope 選擇攔截所得目的位址或某個 `UpstreamPool` transport。 |
-| 7. 回應規劃 | 策略使用每個上游回應前，都會嚴格核對其與查詢是否匹配。回應規則執行 accept、reject 或經命名上游重新查詢；遍歷無迴圈且最多包含三個上游。 |
-| 8. 發布與渲染 | 只有嚴格驗證後的最終 wire 回應才能進入快取或發布給 singleflight waiter。偏好位址族壓制在儲存已驗證、可重用的應答後，才套用於呼叫方渲染。 |
-| 9. 結果與投影 | forwarder 傳回型別化結果。`DnsController` 使用固定 generation 的投影快照提交該結果，隨後入口 adapter 寫應答。 |
+| 3. 位址族 gate 與 hosts | `ipv4only`/`ipv6only` 在 hosts 或上游工作前，以 NODATA 拒絕另一位址族。除此之外，當沒有任何請求計畫使用 `hosts` 階段時，不可變 hosts 快照先於請求路由、快取與上游交換執行；否則由選定計畫中的 `hosts` 階段在其位置求值。 |
+| 4. 請求規劃 | 編譯後的請求表依路由網域、QTYPE、QCLASS、邏輯用戶端來源、入口和（`node_host` 的）訂閱 tag 選擇計畫。Tier 0/1 規則選擇 reject、`asis` 或命名上游；Tier 2 規則選擇可查詢 hosts、合成應答、重新查詢或組合命名解析器的鏈。首條命中。 |
+| 5. 重用 | 符合資格的請求先查詢精確身份的正/負快取；未命中時共用一次 singleflight 交換。不符合資格的請求、`cache(off)` 路徑，以及 `hosts`、`reject`、`reply` 或 `drop_qtype` 的本機結果都繞過兩者。 |
+| 6. 交換 | 選定的計畫選擇攔截所得目的位址或某個 `UpstreamPool` transport。 |
+| 7. 回應規劃 | 策略使用每個上游回應前，都會嚴格核對其與查詢是否匹配。Tier 0/1 回應規則和 Tier 2 `response {}` 表執行 accept、reject 或經命名上游重新查詢；遍歷無迴圈且最多包含三個上游。 |
+| 8. 發布與渲染 | 只有嚴格驗證後的最終 wire 回應才能進入快取或發布給 singleflight waiter。呼叫方在儲存已驗證、可重用的應答後，再疊加勝出分支的 `prefer` 與 `project` 檢視，然後套用偏好位址族壓制。 |
+| 9. 結果與投影 | forwarder 傳回帶投影許可的型別化結果。`DnsController` 使用固定 generation 的投影快照提交該結果，隨後入口 adapter 寫應答。 |
 
-每個 generation 有兩個互相獨立的 2,048 上限：controller 查詢的生命週期，以及活躍的 singleflight key。UDP 用戶端 admission 和一般 UDP 初始化是分開的，啟動時以 `min(1536, MemTotal / 4 / 256 KiB)` 為上限。`DnsController` 持有這份行程級 UDP 預算，活躍和退役的 generation 共用；reload 不補發額度，permit 保留到應答完成。每查詢 256 KiB 是容量估算，不是強制的 RSS 上限；共享的 2,048 查詢上限也不是給 TCP 專用預留的。每個 flight 最多接受 256 個 follower。flight 飽和時直接拒絕，不會開啟無限上游交換；controller 把這個過載渲染成 `REFUSED`。發布結果時，刪除 flight 和向已加入的 follower 廣播結果是原子完成的，之後的快取未命中請求可以開新 flight。已完成的失敗保留原始原因，但不進入快取，所以已加入的 follower 不會各自重複那次失敗的交換。leader 丟棄未發布的結果時會刪除 flight 並喚醒 follower 重新競爭所有權；取消屬於這種情況，缺少已驗證的 response template、只被 compatibility mode 接受的成功結果也一樣。
+每個 generation 有兩個互相獨立的 2,048 上限：controller 查詢的生命週期，以及活躍的 singleflight key。UDP 用戶端 admission 和一般 UDP 初始化是分開的，啟動時以 `min(1536, 有效記憶體 / 4 / 256 KiB)` 為上限。有效記憶體取 `/proc/meminfo` `MemTotal` 與相符掛載點以內的 cgroup v2 `memory.max` 限制中可讀的較小值；兩者都不可讀時維持 `1,536`。`DnsController` 持有這份行程級 UDP 預算，活躍和退役的 generation 共用；reload 不補發額度，permit 保留到應答完成。每查詢 256 KiB 是容量估算，不是強制的 RSS 上限；共享的 2,048 查詢上限也不是給 TCP 專用預留的。每個 flight 最多接受 256 個 follower。flight 飽和時直接拒絕，不會開啟無限上游交換；controller 把這個過載渲染成 `REFUSED`。發布結果時，刪除 flight 和向已加入的 follower 廣播結果是原子完成的，之後的快取未命中請求可以開新 flight。已完成的失敗保留原始原因，但不進入快取，所以已加入的 follower 不會各自重複那次失敗的交換。leader 丟棄未發布的結果時會刪除 flight 並喚醒 follower 重新競爭所有權；取消屬於這種情況，缺少已驗證的 response template、只被 compatibility mode 接受的成功結果也一樣。
 
 DNS 自己的 socket 用一份獨立扣減的行程級描述符分割區，活躍和退役的 generation 共用。額度跟著實際 socket、空閒 stream、endpoint poller 或 packet-adapter worker 走，保留到 teardown。Endpoint 的網路 bootstrap 會為併發的 A/AAAA 一次預留兩個額度。Literal IP 和 pinned 位址繞過這個 admission；`/etc/hosts` 只有在沒有先查詢設定的 resolver 時才不需要網路額度。設定 resolver 的 admission 放在 hosts 回退之前，被拒就立即傳回。
 
@@ -176,7 +176,7 @@ Bootstrap hook 透過別名或選中的 `subtag()` 規則接管原始網域。�
 
 偏好位址族的 sibling 查詢只改第一個問題的 QTYPE。交易 ID、flags、QCLASS、EDNS 資料、入口 profile、邏輯用戶端來源、原始目的位址，以及其餘 wire profile 都不變。Sibling 一般失敗或傳回 NODATA，不會壓制可用的非偏好回應；typed local packet refusal 則用原始原因結束呼叫方的解析。內部和應用主機名解析時，bootstrap fallback 只在所有符合資格的位址族都不可用時執行一次，之後用同一套位址族資格過濾 fallback 位址。
 
-這個策略也決定 bootstrap 解析出的上游撥號目標順序。`both` 用 IPv4 優先的相容順序；偏好模式把對應位址族放前面，同時保留另一個位址族。stream 和 QUIC transport 會依次嘗試候選位址。直連 UDP 保持現有的兩次嘗試上限：首個候選失敗後，唯一的一次重試先換另一個位址族，再考慮同族其他位址，並快取成功的 socket。
+這個策略也決定 bootstrap 解析出的上游撥號目標順序。`both` 用 IPv4 優先的相容順序；偏好模式把對應位址族放前面，同時保留另一個位址族。stream 和 QUIC transport 會依次嘗試候選位址。直連 UDP 保持現有的兩次嘗試上限：首個候選失敗後，唯一的一次重試先換另一個位址族，再考慮同族其他位址，並快取成功的 socket。解析器的 `prefer` 階段只覆寫渲染偏好，不改變這項撥號順序。
 
 具名上游與本次執行共用 **12 次網路嘗試**。外層交換仍扣一次。只有 bootstrap 發起者額外扣費：每族首發、每次 UDP 重傳、TCP 嘗試（含截斷升級）或改向其他解析器送出封包，各扣一次。投機退票不退已送出的 bootstrap 請求。每輪解析器即使只查單族也要一次預留 **兩個 socket 額度**。快取命中、跟隨者、字面值、呼叫端指定的 IP 和本機答案不額外消耗網路嘗試。
 
@@ -198,14 +198,17 @@ Typed refusal 不會變成 stale-cache 應答，也不會變成成功的非偏�
 
 ### DNS 路由
 
-同一規則內的條件按 AND 組合，一個條件內的引數按 OR 組合，每個條件都可以取反。編譯後的條件模型涵蓋 qname、qtype、只對請求可用的來源 IP、只對請求可用的訂閱 tag、上游名和回應 IP。規則按原始碼順序求值，命中第一條就停。來源未知時，`sip(...)` 和 `!sip(...)` 都為 false；response 規則裡的 `sip` 會在設定階段被拒絕。同樣，除[節點伺服器網域](../reference/dns.md#節點伺服器網域)查詢外，`subtag(...)` 和 `!subtag(...)` 對所有查詢都為 false；節點網域查詢只評估 `subtag()` 規則。
+同一規則內的條件按 AND 組合，一個條件內的引數按 OR 組合，每個條件都可以取反。規則按原始碼順序求值，命中第一條就停。來源未知時，`sip(...)` 和 `!sip(...)` 都為 false，response 表裡的 `sip` 會在設定階段被拒絕。同樣，除[節點伺服器網域](../reference/dns.md#節點伺服器網域)查詢外，`subtag(...)` 和 `!subtag(...)` 對所有查詢都為 false。
 
-| 階段 | 策略使用的輸入 | 動作 |
-| --- | --- | --- |
-| 請求 | 規範 qname、QTYPE 與邏輯用戶端來源；`asis` 還要求存在攔截所得的原始目的位址。 | `reject`、`asis` 或 `upstream(name)` |
-| 回應 | 規範 qname、QTYPE、目前上游與提取出的應答 IP。 | `accept`、`reject` 或用於重新查詢的 `upstream(name)` |
+三檔設定編譯進同一張計畫圖。Tier 0 保留 `routing.request` 和 `routing.response` 表，以及它們的 `reject`、`asis`、`accept` 和命名上游動作。Tier 1 增加命名 `resolver` 區塊，供舊版請求規則和 Tier 2 鏈參照；舊版回應動作必須指向已宣告的上游。Tier 2 用 `routing` 下的平鋪用戶端規則替換這兩張表，並把節點網域規則放進 `node_host`。跨 include 混用各檔會被拒絕。
 
-回應重新查詢始終向所選上游傳送原始請求 wire。迴圈會被拒絕，遍歷深度最多為三個上游。
+編譯後的條件模型涵蓋 qname 與 CNAME 目標、QTYPE、QCLASS、邏輯用戶端來源、入口來源、訂閱 tag、葉端上游、回應碼、應答 IP，以及是否存在應答或所查 QTYPE 的記錄。`sip` 和 `ingress` 屬於請求側述詞，回應述詞只在 response 表裡有效；`subtag` 屬於 `node_host`（舊版請求 `subtag` 規則在遷移前仍保留）。請求規則使用規範 qname、QTYPE、QCLASS、邏輯用戶端來源和入口；`asis` 還要求存在攔截所得的原始目的位址。
+
+一個編譯後的計畫有一個目標和任意組合的修飾階段。它可以查詢命名上游或解析器、執行 `asis`、查詢 `hosts`、傳回合成的 `reply`、以所選 RCODE `reject`，或執行由 2 到 4 個分支組成的有序 `fallback` / `parallel`。修飾階段可以設定 `cache(off)`、`drop_qtype`、`ecs`、`prefer`、`project`、限制後的 `ttl` 或 `timeout`；計畫還可以在每個上游應答之後執行一個 `response {}` 表。解析器圖無迴圈且最多 8 層深；一條鏈同時最多 4 個葉端。完整語法見[設定參考](../reference/dns.md#解析器管線)。
+
+請求計畫會選擇本機 `hosts`、`reply`、`reject` 或 `drop_qtype` 結果，或選擇一個交換目標。`reply` 不經過上游交換，也不快取。`hosts` 位址條目不經過上游交換，也不快取；`hosts` 別名讓目標走完整管線，包括快取和上游，合成的應答不快取。`reject` 和 `drop_qtype` 同樣不快取也不改變路由事實。舊版回應 `reject` 會發布合成應答，但快取資格仍看原始上游應答：上游 `REFUSED` 變成空 `NOERROR` 後仍不快取。`response {}` 表可以接受、拒絕或向目標重新查詢；重新查詢傳送原始請求 wire，迴圈會被拒絕，遍歷深度最多為三個上游。後續 response 階段依序在新的應答上求值。符合推測執行資格的分支由 `parallel` 同時啟動；不符合資格的分支會等待，直到取得主分支資格。`fallback` 在 `wait` 後啟動下一個分支，或者在前面的分支失敗或傳回不可用應答時更早啟動；第一分支的拒絕、過載或終止型上游錯誤會結束整組。`primary_timeout` 限制第一個分支，`accept` 條件限制哪些分支應答可以勝出，路徑上最小的 `timeout` 階段生效。
+
+分支應答帶有勝出檢視：`prefer(ipv4|ipv6|off)` 覆寫渲染時的全域位址族策略，`project(off)` 禁止路由投影，而 `reply` 預設不投影。共用快取條目儲存一份應答及其勝出分支檢視；每個呼叫方再疊加自己的檢視和請求覆寫。`prefer` 不改變 bootstrap 撥號順序。
 
 ### 快取與 singleflight 身份
 
@@ -233,10 +236,11 @@ wire 身份保留 flags、精確的 question 編碼、QCLASS 和 EDNS 內容。U
 | 機制 | 不變量 |
 | --- | --- |
 | 容量 | 最多 16 個 LRU 分片精確劃分 `max_cache_size`（限制在 1–100,000）。每個分片的應答位元組預算為 `max(條目容量 × 1 KiB, 65,535 位元組)`；單條超過 65,535 位元組的應答不快取。 |
-| 正快取 TTL | 優先取解析器 TTL，其次是固定網域 TTL，再取快取預設值。皆未覆寫時使用非 OPT 記錄的最小封包 TTL。 |
-| 負快取 TTL | NXDOMAIN 使用 `min(SOA TTL, SOA MINIMUM, 300)` 秒；缺少 SOA 或生命週期為零時移除精確快取槽，不保留應答。SERVFAIL 仍預設為 60 秒，並將 SOA 得出的生命週期限制在 `1..=300` 秒。`fixed_domain_ttl: 0` 禁止快取所有回應碼的應答，但不移除已有條目。 |
-| NODATA TTL | `ANCOUNT=0` 的 NOERROR 應答以完整封包保留在正快取槽中。非零 `fixed_domain_ttl` 優先於 SOA 和上限；否則生命週期為 `min(SOA TTL, SOA MINIMUM, 300)`，缺少 SOA 或生命週期為零時移除精確快取槽，不保留新應答。`optimistic_cache_ttl` 不適用。NODATA 仍可作為過期應答傳回；過期改寫只改變 SOA TTL，不改變 MINIMUM。 |
-| Stale 處理 | 過期正應答在一小時內仍可用於 serve-stale。一般上游交換失敗或已接受的 SERVFAIL 可傳回該應答；typed local packet refusal 不可。`optimistic_stale_reply_ttl` 預設為 30 秒；非零值替換每個非 OPT RR 的 TTL，並設定 outcome TTL。`0` 保留快取中已按策略改寫的 TTL，而不是權威 TTL；此時 outcome TTL 由該 wire 的 `extract_min_ttl` 得出，不存在正 TTL 時回退為 60 秒。接近過期的命中會啟動去重的 stale-while-revalidate refresh。 |
+| 正快取 TTL | 計畫裡的 `ttl` 階段限制封包 TTL，並覆寫 `fixed_domain_ttl`（包括零值）；否則固定網域 TTL 優先於快取預設值（沒有 `cache {}` 時 600 秒；`ttl: 0` 時取封包 TTL）。皆未覆寫時使用非 OPT 記錄的最小封包 TTL。 |
+| 負快取 TTL | NXDOMAIN 使用 `min(SOA TTL, SOA MINIMUM, neg_ttl)` 秒；缺少 SOA 或生命週期為零時移除精確快取槽，不保留應答。SERVFAIL 仍預設為 60 秒，並將 SOA 得出的生命週期限制在 `1..=neg_ttl` 秒。`neg_ttl` 預設為 300。對負應答和 NODATA 應答，`fixed_domain_ttl: 0` 禁止快取，但不移除已有條目。 |
+| NODATA TTL | `ANCOUNT=0` 的 NOERROR 應答以完整封包保留在正快取槽中。非零 `fixed_domain_ttl` 優先於 SOA 和上限；否則生命週期為 `min(SOA TTL, SOA MINIMUM, neg_ttl)`，缺少 SOA 或生命週期為零時移除精確快取槽，不保留新應答。`optimistic_cache_ttl` 不適用。NODATA 仍可作為過期應答傳回；過期改寫只改變 SOA TTL，不改變 MINIMUM。 |
+| 其他回應碼 | NOERROR、SERVFAIL 和 NXDOMAIN 之外的 RCODE（例如 REFUSED）不快取，也不改動已有精確槽。 |
+| Stale 處理 | 過期正應答在 `stale_retention` 秒內（預設 3600）仍可用於 serve-stale。一般上游交換失敗或已接受的 SERVFAIL 可傳回該應答；typed local packet refusal 不會傳回這種應答。`optimistic_stale_reply_ttl` 預設為 30 秒；非零值替換每個非 OPT RR 的 TTL，並設定 outcome TTL。`0` 保留快取中已按策略改寫的 TTL，而不是權威 TTL；此時 outcome TTL 由該 wire 的 `extract_min_ttl` 得出，不存在正 TTL 時回退為 60 秒。接近過期的命中會啟動去重的 stale-while-revalidate refresh。 |
 | Flush fence | publication epoch 防止 flush 前開始的前景或背景工作在 flush barrier 後重新填充記憶體或持久化。 |
 
 正、負快取命中的 outcome，在等待偏好位址族時保留條目原來的過期時刻，不用取整後的 TTL 中繼資料重算生命週期。
@@ -363,7 +367,7 @@ SIGHUP 在 commit point 之前建構 policy、`/etc/hosts`、群組、路由、�
 
 DNS 診斷用一組互相獨立、單調遞增的 atomic counter。涵蓋的類別包括：快取的 hit、miss、stale；singleflight 的飽和、cancel、retry、amplification avoided；持久化的 drop 和 flush failure；runtime 的退役和 forced close；transport 的初始化和 reset；投影的 stale-generation、write failure、retry；以及 positive、NODATA、NXDOMAIN、SERVFAIL、rejected、error 這些結果。
 
-記錄不取得共享的 metrics gate。內部 scrape 用 relaxed ordering 獨立載入每個 counter；它是 best-effort，不代表同一時刻的一致快照，所以不能拿它建立跨 counter 的等式。
+記錄不取得共享的 metrics gate。內部 scrape 以 relaxed ordering 分別讀取各 counter，因此它不是同一時刻的一致快照，也不能用來建立跨 counter 的等式。
 
 結構化的 DNS 失敗事件把錯誤歸到有界的 `error_kind` 類別。forwarder 有 `engine`、`exchange`、`response`、`internal`、`rejected_plan`、`overloaded`；持久化有 `worker_closed`、`ack_dropped`、`worker_failed`、`database`；投影有 `map_full` 和 `backend_write`；transport 有 `exchange_failed`，另帶有界的 transport label。這些事件欄位裡沒有 query name、upstream 位址，也沒有自由格式的 error payload。
 

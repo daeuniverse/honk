@@ -1,6 +1,6 @@
 # 使用者空間網路堆疊
 
-`embedded` 建置支援呼叫端移交的單佇列裸 IP TUN。單一堆疊使用共用擷取預算的一半；Linux 常駐程式仍使用固定的 384 MiB 總預算。裸封包不含 virtio 標頭，一律驗證檢查碼，不啟用分段卸載。必須關閉 NFQUEUE，不支援介面擷取、流量標記、Host 身分及程序或 MAC 規則。此設定不會建立 VPN 服務。
+`embedded` 建置支援呼叫端移交的單佇列裸 IP TUN。呼叫端提供擷取預算，單個堆疊取得其中一半。Linux 常駐程式為所有 XDP/TUN scope 推導一份根擷取預算；有效記憶體未知時回退 `CAPTURE_MEMORY`（384 MiB），大主機會放大至最高 4 GiB。單佇列 TUN 與嵌入式裸 TUN 使用 `capture_scope_with_output`，XDP 使用 `capture_realm_for_workers`。准入 `R` 個 realm 時，每個 realm 的 Stack 共用 `root_limit / 2 / R` 額度，一個 realm 有多個 worker 時再按 worker 分攤；總槽位隨根預算縮放：不超過 `384 MiB` 時每 `96 KiB` 增加 1，超過後每 `256 KiB` 增加 1，至多 `16,384`；每個 realm 的槽位上限為 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 上限為 `max(total / 16, slots / 4)`，至多 `1,024`。獨立 TUN 的輸出容量為 `65,535` 位元組，嵌入式裸 TUN 使用 `mtu.max(1280)`。裸封包不含 virtio 標頭，一律驗證檢查碼，不啟用分段卸載。必須關閉 NFQUEUE，不支援介面擷取、流量標記、Host 身分及程序或 MAC 規則。此設定不會建立 VPN 服務。
 
 嵌入式啟動會忽略常駐程式監聽器的密碼和 UI 設定。裸 TUN 讀取執行緒意外結束時，引擎會回報 `failed` 並撤銷通訊端保護。停止通道仍會等待該執行緒結束並回傳錯誤。
 
@@ -9,9 +9,10 @@
 | 呼叫 | 行為 |
 | --- | --- |
 | `receive(now, packet)` | 驗證檢查碼並回傳 `Rx`。WireGuard 使用這個入口。 |
-| `receive_reported(packet, options, on_source)` | `ReceiveOptions::new(ingress_at, meta)` 提供接收時間與裝置中繼資料。驗證通過後，在更新協定狀態前呼叫來源回呼。`ReceiveReport` 區分已驗證的來源與協定接收結果，並提供新被動 TCP 連線的 `FlowId`。`with_context` 需要事先配置來源儲存空間。`with_realm` 提供半開連線的准入回呼，並在接收後恢復服務時鐘。 |
+| `receive_reported(packet, options, on_source)` | `ReceiveOptions::new(ingress_at, meta)` 提供接收時間與裝置中繼資料。驗證通過後，在更新協定狀態前呼叫來源回呼。`ReceiveReport` 區分已驗證的來源與協定接收結果，並提供新被動 TCP 連線的 `FlowId`。`with_context` 需要事先配置來源儲存空間。`with_realm` 提供半開連線的准入回呼，並在接收後切換為服務時鐘。 |
 | `try_receive_realm_tcp(ingress_at, service_at, packet, on_source)` | 在未配置來源儲存空間的堆疊上，回呼可要求延後處理已驗證的完整 TCP 封包。回傳 `Err` 時保留原時鐘、收包計數與丟包計數。 |
 | `reassemble_for_dispatch(ingress_at, service_at, packet)` | 由編號 0 的擁有者重組分片，再選擇傳輸層擁有者。重組完成的封包仍占用記憶體預算。 |
+| `poll_transmit_with(now, out, TxCaps) -> Option<Transmit>` | 同一排程器，透明模式下可選用 TCP 分段卸載；回傳 `len`、`gso`、`csum`、`source` 和原始已知 TCP `flow` 控制代碼。回傳 `None` 表示沒有輸出；`flow` 為 `None` 表示無狀態或未知流；`source` 保留原始來源。Endpoint 模式忽略卸載能力。`poll_transmit` 是使用 `TxCaps::NONE` 的普通封包包裝，會丟棄這些中繼資料。 |
 
 只有透明模式可採用裝置提供的檢查碼資訊。Endpoint 模式遇到 `RxMeta::VERIFY` 以外的中繼資料會回傳 `DropReason::Unsupported`。
 
@@ -59,7 +60,7 @@ XDP 傳送完整 MSS 的 TCP 新資料時，依約 1 ms 的速率額度選擇最
 
 ## 獨立 TUN 多佇列
 
-`host_facts: false` 支援 1 到 8 個佇列。單佇列 TUN 預留 128 個 bulk 訊框；2–8 個佇列時，每個佇列預留 64 個（總計 `64 * queues`）。多佇列使用一個非實體 realm，每個佇列各由一個 `PacketDriver` 驅動自己的 Stack。半開 TCP、待處理 UDP 與 ICMP 限額在 realm 內共享。每個佇列的 RX 緩衝區和 FIFO 均在啟動時向共用的 384 MiB 擷取預算預留空間。FIFO 按最大 IP 封包與中繼資料大小計費。
+`host_facts: false` 支援 1 到 8 個佇列。單佇列 TUN 預留 128 個 bulk 訊框；2–8 個佇列時，每個佇列預留 64 個（總計 `64 * queues`）。多佇列使用 `capture_tun_realm` 建立一個非實體 realm，每個佇列各由一個 `PacketDriver` 驅動自己的 Stack。半開 TCP、待處理 UDP 與 ICMP 限額在 realm 內共享。每個佇列的 RX 緩衝區和 FIFO 均在啟動時向共用的擷取預算預留空間。FIFO 按最大 IP 封包與中繼資料大小計費。
 
 未啟用 HostFacts 時，TUN 可從共用擷取預算為每個佇列配置一個 Direct TCP reactor，容量等於該佇列設定的 TCP 槽位數。嗅探緩衝區為空且不必回報路由流量時，內建 Direct 和上述單跳 SOCKS5 都可交由佇列處理。註冊遭拒時，共用中繼沿用同一個通訊端，不再傳送 CONNECT。當預算無法涵蓋所有佇列時，整個裝置使用共用中繼。啟用 HostFacts 時，兩個 scope 都使用共用中繼。
 

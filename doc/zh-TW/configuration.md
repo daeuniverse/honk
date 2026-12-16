@@ -54,7 +54,9 @@ include {
 
 入口檔案自身的設定區段一律最先合併，不受 `include` 區塊位置影響；之後依序合併每個被包含檔案及其子代。後出現的純量 key 會蓋掉先前的值。節點、訂閱、群組、DNS 上游、固定 TTL 和路由規則這類集合條目，依合併順序追加。
 
-`datapath` 只選一個後端：`tc {}`、`xdp { ... }` 或 `tun { ... }`。省略或寫 `datapath {}` 皆使用 TC。納入的檔案可以補充同一後端；介面清單依宣告順序追加，重名、重複純量或混用後端都會被拒絕。XDP 和 TUN 會自動關閉未設定的 NFQUEUE，明確啟用則拒絕。裸 IP LAN 可用 `?` 等待尚不存在的介面；乙太網路介面不能加 `?`。
+`datapath` 只選一個後端：`tc {}`、`xdp { ... }` 或 `tun { ... }`。省略或寫 `datapath {}` 皆使用 TC。納入的檔案可以補充同一後端；介面清單依宣告順序追加，重名、重複純量或混用後端都會被拒絕。XDP 和 TUN 會自動關閉未設定的 NFQUEUE，明確啟用則拒絕。裸 IP LAN 可用 `?` 等待尚不存在的介面；乙太網路介面不能加 `?`。Linux TUN Endpoint 使用 `tun { ... }`，設定自己的裝置、位址、table、規則優先順序與擷取前綴；見 [Linux TUN Endpoint](./reference/global.md#linux-tun-endpoint)。
+
+XDP Endpoint 閘道器設定邏輯 LAN 介面（允許帶位址的乙太網路介面或 bond），還可把 `xsk` 設為 `auto`，由 honk 依每個成員選擇繫結模式：
 
 ```dae
 datapath {
@@ -71,7 +73,7 @@ routing {
 
 只有需要將該位址的 53 埠交給本機監聽器時，才加入上例的 `direct(must)` 規則，並放在網域規則之前。介面與路由條件見 [XDP 准入限制](./reference/global.md#xdp-准入限制)。
 
-實體 LAN、[輔助裸 IP LAN](./reference/global.md#輔助-l3-lan) 與 [Host 出口](./reference/global.md#xdp-host-endpoint) 保有各自的封包歸屬，但共用同一控制面的 DNS 路由事實。合格的 TCP SYN 或完整 UDP 資料報可走核心路由；需要重組的 UDP 首片不能建立或更新原生流。要停用 [DNS 投影](./reference/global.md#xdp-endpoint-dns-投影)，請設 `datapath.xdp.dns_projection: false` 並重新啟動。
+實體 LAN、[輔助裸 IP LAN](./reference/global.md#輔助-l3-lan) 與 [Host 出口](./reference/global.md#xdp-host-endpoint) 保有各自的封包歸屬，但共用同一控制面的 DNS 路由事實。Host 出口需要 `packet-ebpf` 建置；實體 XDP WAN 既不發布也不查詢這些事實。合格的 TCP SYN 或完整 UDP 資料報可利用共享的 DNS 路由事實走核心路由；需要重組的 UDP 首片不能建立或更新 DNS 原生流。要停用 [DNS 投影](./reference/global.md#xdp-endpoint-dns-投影)，請設 `datapath.xdp.dns_projection: false` 並重新啟動。
 
 ## 執行階段資料目錄
 
@@ -276,7 +278,7 @@ experimental {
 依下列順序建置群組：
 
 1. 選擇成員：靜態名稱使用 `filter: name(...)`，訂閱來源使用 `filter: subtag(...)`，巢狀群組使用 `filter: group(...)`。
-2. `name(...)` 和 `subtag(...)` 謂詞用 `&&` 組合表示 AND，用 `!` 否定單一謂詞。`group(...)` 必須獨佔整個 `filter:` 值，與 `&&` 或 `!` 組合在一起的行會附上診斷後被忽略。多個 `filter:` 行之間是 OR。既沒有過濾條件也沒有巢狀群組時會包含全部節點；只有巢狀群組時不會自動包含全部節點。
+2. `name(...)` 和 `subtag(...)` 謂詞用 `&&` 組合表示 AND，用 `!` 否定單一謂詞。`group(...)` 必須獨佔整個 `filter:` 值，與 `&&` 或 `!` 組合在一起的行會附上診斷後被忽略。多個 `filter:` 行之間是 OR。既沒有過濾條件也沒有巢狀群組時會包含全部一般代理節點，不包含內建 `direct` 或 `block`；只有巢狀群組時不會自動包含全部節點。
 3. 選擇策略：可用 `selector`/`fixed`、`urltest`/`min_moving_avg`、`loadbalance`/`roundrobin`、`fallback` 或 `score`。用 `final` 指定策略選不出成員時的結果。
 
 群組宣告的區塊標頭，以及 `->`、`fallback:` 後面的群組名稱，即使含空格也不要加引號。這些位置的引號會成為名稱的一部分，所以 `fallback: 'proxy'` 找不到群組 `proxy`。`group(...)`、`final` 和 `default` 會去掉引號。子群組和節點選擇要放在不同的過濾行：
@@ -351,7 +353,7 @@ dns {
 
 - 共用預設值：`assets.subscription` 提供 `ua`、`interval` 和 `cache`；未單獨設定下載出口時使用 `assets.route`。
 - 請求身分：請求預設使用 `honk/<version>`，條目或 `assets.subscription` 設定的 `ua` 會蓋過它。快取 key 包含設定中的覆蓋值，因此不同的請求身分會使用不同的已存內容。
-- 持久化：`global.store_subscribe` 預設為 `true`。只有它和條目生效的 `cache` 都為 `true` 時，成功取得並解析的原始內容才會存入狀態資料庫。修改 `store_subscribe` 後要重新啟動。
+- 持久化：`global.store_subscribe` 預設為 `true`。只有它和條目生效的 `cache` 都為 `true` 時，成功取得並解析的原始內容才會存入狀態資料庫。更改 `store_subscribe` 需重新啟動。
 - 啟動與 reload：啟動時先還原有效且非空的已存內容，再於背景重新整理。SIGHUP 沿用作用中的訂閱節點，不從儲存恢復。
 - 失敗處理：取得或解析失敗，或沒有可用節點時，作用中的節點和上一次有效的內容都會保留。訂閱節點只存在於執行階段。
 
@@ -359,7 +361,7 @@ dns {
 
 ## 啟用 Clash API、快取檔與首包保留 UDP
 
-要使用原生 API，編譯時要加上 `native-api`：用 `--features native-api` 或 `--features native-ui` 建置，full 和 `-native-api` 發行產物已經包含它。listener 需要 `experimental.native_api.enabled: true`，還要滿足下列三個條件之一：設定 bearer `secret`、設定 `password_auth: true`，或在 loopback `listen` 上設定 `allow_anonymous_loopback: true`。honk 不限制 `secret` 的最短長度，請用夠長的隨機值。預設監聽位址是 `127.0.0.1:9527`，匿名 loopback 存取只用於本機開發。生效的原生欄位都需要重新啟動。使用者空間觀測、事件和有界歷史獨立於 Clash；流量和記憶體歷史預設最多保留 600 點、600 秒。可選的 `ui` 目錄裡要已經有可讀的 `index.html`；也可以用 `--features native-ui` 配合 `ui: embedded`，內嵌固定版本的 doona。執行階段不會下載也不會建置 UI。`ui: embedded-lite` 會選擇更輕量的 doona lite 預覽版，同樣需要 `native-ui`。
+要使用原生 API，編譯時要加上 `native-api`：用 `--features native-api` 或 `--features native-ui` 建置，full 和 `-native-api` 發行產物已經包含它。listener 需要 `experimental.native_api.enabled: true`，還要滿足下列三個條件之一：設定 bearer `secret`、設定 `password_auth: true`，或在 loopback `listen` 上設定 `allow_anonymous_loopback: true`。honk 不限制 `secret` 的最短長度，請用夠長的隨機值。預設監聽位址是 `127.0.0.1:9527`，匿名 loopback 存取只用於本機開發。生效的原生欄位都需要重新啟動。使用者空間觀測、事件和有界歷史獨立於 Clash；流量歷史預設最多保留 3,600 點、3,600 秒，記憶體歷史最多保留 600 點、600 秒。將 `record_traffic` 或 `record_memory` 設為 `false` 會在重新啟動時釋放對應緩衝。可選的 `ui` 目錄裡要已經有可讀的 `index.html`；也可以用 `--features native-ui` 配合 `ui: embedded`，內嵌固定版本的 doona。執行階段不會下載也不會建置 UI。`ui: embedded-lite` 會選擇更輕量的 doona lite 預覽版，同樣需要 `native-ui`。
 
 啟動時已經擷取來源的 `.dae` 設定，其來源中繼資料、離線驗證和實際的 reload 操作都走現有的引擎。讀取設定時傳回已接受的內容，只遮蔽 listener secret 的值，重複的、被覆蓋的以及出現在其他位置的值同樣遮蔽。含憑證的原始檔仍然唯讀，hash 仍依原始位元組計算。來源的 `path` 保持相對路徑，`absolute_path` 另外給出正規化後的絕對路徑。通過 admission 的匿名 loopback 請求讀到和 bearer 驗證請求相同的資料。`config_write` 預設 false，需要非空 secret 或 `password_auth` 才能開啟。主檔案裡節點和 provider 的建立與刪除、已授權的整源 PUT，以及對受限群組的 PATCH，都沿用同一套寫入授權。啟用 `config_write` 後，所有已被接受且不含憑證的 include 都能編輯原始檔，但不能藉此刪除專用條目。設定的 geodata 更新會把驗證過的不可變位元組交給同一個 reload owner。啟用失敗後，已寫入的位元組不會自動回滾，所以要避免同時進行外部編輯。詳見[原生設定](./reference/experimental.md#native_api)與[主檔案條目與 geodata 契約](./reference/api.md#主檔案項目與-geodata-管理)。
 
@@ -369,7 +371,7 @@ dns {
 
 預設情況下，Selector 選擇和延遲樣本會儲存在 `<data_dir>/state/honk.db`。設定 `experimental.cache_file.enabled: true` 後，如果原生 API 沒啟用，還會儲存 Clash 模式和 GLOBAL 選擇；原生 API 啟用時這兩項只是臨時狀態，不會持久化。再設定 `store_dns: true`，符合條件的 DNS 回應也會持久化；設成 `false` 則這些狀態都不儲存。`path`、`cache_id` 和 `store_fakeip` 已不起作用；首次啟動時 honk 會匯入並刪除舊的 `cache.db`，見[升級說明](./reference/experimental.md#從-cachedb-升級)。
 
-TC 後端的 `global.nfqueue_enable` 預設是 `true`，設成 `false` 會關閉有歧義的 LAN 轉送 UDP 的 NFQUEUE 暫存。修改這項設定要重新啟動。用 mock eBPF、建置裡沒有 `ebpf` feature，或固定佇列的前置檢查失敗時，honk 會記一條 warning，只在目前的行程關閉 NFQUEUE，不會改寫設定檔。真實執行個體取得鎖後，啟動會繫結佇列 `320`，並在發布 `inet honk_nfqueue` / `udp_decision` 之前回收殘留的自有 nftables table；honk 執行期間，防火牆管理器不能改這些保留物件。
+TC 後端的 `global.nfqueue_enable` 預設是 `true`，設成 `false` 會關閉有歧義的 LAN 轉送 UDP 的 NFQUEUE 暫存。修改這項設定要重新啟動。用 mock eBPF、建置裡沒有 `legacy-tc`（`ebpf` 會啟用它），或固定佇列的前置檢查失敗時，honk 會記一條 warning，只在目前的行程關閉 NFQUEUE，不會改寫設定檔。真實執行個體取得鎖後，啟動會繫結佇列 `320`，並在發布 `inet honk_nfqueue` / `udp_decision` 之前回收殘留的自有 nftables table；honk 執行期間，防火牆管理器不能改這些保留物件。
 
 XDP/TUN 省略 `global.nfqueue_enable` 時會自動關閉 NFQUEUE，並產生一則 `datapath-nfqueue-auto-disabled` Info；明確設為 `false` 不會產生這則提示。全域鍵或已棄用的實驗鍵任一明確設為 `true`，即使另一處為 `false`，也會被拒絕。
 
@@ -381,7 +383,7 @@ XDP/TUN 省略 `global.nfqueue_enable` 時會自動關閉 NFQUEUE，並產生一
 
 | 機制 | 設定項 | 預設 | 行為 |
 | --- | --- | --- | --- |
-| 裸 TCP 預先連線 | `preconnect_node_count` | `'auto'` | 啟動時執行一輪。`'auto'` 最多試 8 個合格節點，優先採用群組目前的選擇；`0` 關閉。明確的 `N` 可以覆蓋全部合格節點，最多同時 8 個。帶 session 的 AnyTLS/VLESS 模式、QUIC、`direct` 和 `block` 會跳過。 |
+| 裸 TCP 預先連線 | `preconnect_node_count` | `'auto'` | 啟動時執行一輪。`'auto'` 最多選擇 8 個合格節點，優先採用群組目前的選擇，並最多同時執行 4 個嘗試；`0` 關閉。明確的 `N` 最多選擇 N 個節點，最多同時執行 min(N, 8) 個。帶 session 的 AnyTLS/VLESS 模式、QUIC、`direct` 和 `block` 會跳過。 |
 | Selector 常駐 | — | 一律啟用 | 讓每個 Selector 已設定的葉節點保持熱態，包括不健康但被明確選中的節點。協定允許時保留可重複使用的 session/client 或一條到伺服器端的裸 TCP；切換選擇和 reload 只轉移所有權，不會中斷作用中的流。 |
 | UDP 預熱集合 | `udp_warm_node_count` | `0` | 每個群組每個 IP 族取前 `min(N,3)` 個 UDP 葉節點，最多同時嘗試 4 個，常駐節點不超過 `4×N`。UDP 和 Selector 的所有權互不影響。 |
 | 並行撥號上限 | `max_concurrent_dials` | `64` | 依 generation 限制實體代理連線和握手。命中 Ready 池、已熱 transport 上的邏輯流、`direct` 和 `block` 不佔用額度；重疊的 reload generation 還會共用啟動時的描述符 gate。 |

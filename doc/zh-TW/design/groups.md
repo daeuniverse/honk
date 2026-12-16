@@ -162,7 +162,7 @@ Selector 在候選展開和健康過濾前繫結具體節點或子群組成員�
 
 相較之下，Go 版 dae 用 TCP=1，一次短暫的探測丟包就會在 URLTest 選擇前把目前節點從候選集裡移出，繞過 tolerance 滯後。
 
-死亡狀態通常需要連續兩次探測成功才能恢復。相關鏈路、位址或路由變化後，`notify_network_change` 會清除舊冷卻、預先標記為死亡狀態並觸發探測，使一次新的成功即可驗證恢復。新註冊節點有 60 秒寬限期；其間非強制失敗會寫入記錄，但不計入死亡。探測歷史為每個節點、域和位址族保留 100 筆。
+死亡狀態通常需要連續兩次探測成功才能恢復。相關鏈路、位址或路由變化後，`notify_network_change` 會清除舊冷卻，把已死亡狀態的連續成功計數設為恢復閾值減一，並觸發探測，使一次新的成功即可驗證恢復。新註冊節點有 60 秒寬限期；其間非強制失敗會寫入記錄，但不計入死亡。健康狀態為每個節點、域和位址族保留連續的探測與流量失敗計數。
 
 | 探測路徑 | 行為 |
 | --- | --- |
@@ -177,7 +177,8 @@ Selector 在候選展開和健康過濾前繫結具體節點或子群組成員�
 
 每個節點最近一次真實 TCP 延遲樣本每 60 秒寫入狀態資料庫；啟動時只恢復不超過 24 小時的樣本。存活性不從快取恢復。合成的 10 秒佔位樣本帶標記，不出現在歷史裡，不進入移動平均，也不會當作最近真實樣本持久化。選擇降級由失敗 strike 計數負責，與佔位樣本無關。
 
-- `src/alive/` API 包括 `register_node`、`notify_check_*`、`report_*_traffic` 和 `record_dial_failure`。群組表和 `(member tag, check_url)` 狀態仍以名稱為 key，因為群組沒有 NodeId、成員可能是子群組，即 sing-box RealTag。`mod.rs` 負責狀態、閾值、registry 和 eBPF 連通性推送回呼。`probe.rs` 負責 HTTP/raw-connect 的 `probe_node`，以及經 `dial_udp_transport` 的 DNS `probe_node_udp` 測量。`runner.rs` 負責健康檢查的 admission、取消和排空，並行探測週期，以及週期、恢復、緊急三種探測迴圈。`collection.rs` 負責 `DialerCollection` 的延遲、移動平均和撥號失敗追蹤。`latencies.rs` 用操作複雜度 O(1)、容量 10 的環狀緩衝區，測量的 `SystemTime` 提供真實的 Clash 歷史記錄時間。`last_real_sample()` 會排除合成條目，以免儀表板顯示虛構的 10000 ms。
+- `src/alive/` API 包括 `register_node`、`notify_check_tcp`、`notify_check_dns_udp`、`record_dial_failure`、`report_dial_latency`、`notify_network_change`，以及套用 `HealthSignal` 類型流量與探測結果的 `apply_signal`。群組表和 `(member tag, check_url)` 狀態仍以名稱為 key，因為群組沒有 NodeId、成員可能是子群組，即 sing-box RealTag。
+  `mod.rs` 負責 registry、閾值、探測退避和緊急觸發佇列。`store.rs` 負責逐節點健康狀態、集合和失敗計數。`health.rs` 負責訊號套用、恢復、回呼和連通性發布。`probe.rs` 負責 HTTP/raw-connect 的 `probe_node`，以及經 `dial_udp_transport` 的 DNS `probe_node_udp` 測量。`runner.rs` 負責健康檢查的 admission、取消和排空，並行探測週期，以及週期、恢復、緊急三種探測迴圈。`urltest.rs` 負責按群組的 `(member tag, check_url)` 探測 registry。`collection.rs` 負責 `DialerCollection` 的延遲、移動平均和撥號失敗追蹤。`latencies.rs` 用操作複雜度 O(1)、容量 10 的環狀緩衝區，測量的 `SystemTime` 提供真實 Clash 歷史時間。`last_real_sample()` 排除合成條目，避免儀表板顯示錯誤的 10000ms。
 
 `honk-outbound/src/urltest.rs` 負責 HTTP 請求建構和測量，URL 解釋委託給
 `honk-config::check` 的規範解碼器。core 和 generation URLTest 還共享顯式的冷
