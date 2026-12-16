@@ -313,15 +313,22 @@ where
             .iter()
             .flat_map(|list| list.iter().copied().map(udp)),
     );
+    let mut last_error = None;
     for server in servers {
         remaining(deadline)?;
         let _guard = admit().await?;
         epoch.check()?;
-        match server.round(deadline, charge).query(host, strategy).await {
+        let error = match server.round(deadline, charge).query(host, strategy).await {
             Ok(records) if !records.ips.is_empty() => return Ok(records),
+            Ok(_) => io::Error::new(
+                io::ErrorKind::NotFound,
+                "bootstrap resolver returned no usable addresses",
+            ),
             Err(e) if terminal(&e) || e.kind() == io::ErrorKind::InvalidInput => return Err(e),
-            result => tracing::debug!(?result, host, "bootstrap resolver gave no usable answer"),
-        }
+            Err(e) => e,
+        };
+        tracing::debug!(?error, host, "bootstrap resolver gave no usable answer");
+        last_error = Some(error);
     }
     epoch.check()?;
     if let Ok(contents) = tokio::fs::read_to_string("/etc/hosts").await {
@@ -341,7 +348,12 @@ where
     epoch.check()?;
     let system = system_nameserver().await;
     remaining(deadline)?;
-    let server = system.ok_or(io::ErrorKind::NotFound)?;
+    // A missing resolv.conf is not a new lookup failure (notably on Android).
+    let Some(server) = system else {
+        return Err(last_error.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "no DNS resolver available")
+        }));
+    };
     let _guard = admit().await?;
     epoch.check()?;
     let records = server.round(deadline, charge).query(host, strategy).await?;
@@ -580,6 +592,10 @@ fn udp(server: SocketAddr) -> BootstrapResolver {
 }
 
 async fn system_nameserver() -> Option<BootstrapResolver> {
+    #[cfg(test)]
+    if let Ok(server) = tests::SYSTEM_NAMESERVER.try_with(|server| *server) {
+        return server;
+    }
     tokio::fs::read_to_string("/etc/resolv.conf")
         .await
         .ok()?

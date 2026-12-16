@@ -178,6 +178,90 @@ fn spawn_udp_stub_on(
     addr
 }
 
+// Model either kind of system configuration without changing /etc/resolv.conf or other tests.
+tokio::task_local! {
+    pub(super) static SYSTEM_NAMESERVER: Option<BootstrapResolver>;
+}
+
+#[tokio::test(start_paused = true)]
+async fn configured_timeout_survives_missing_system_nameserver() {
+    let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let resolver = udp(silent.local_addr().unwrap());
+    let error = SYSTEM_NAMESERVER
+        .scope(None, resolve_with(Some(resolver), "timeout.invalid"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+}
+
+#[tokio::test]
+async fn missing_system_nameserver_distinguishes_socket_empty_and_unconfigured() {
+    // Hold the port without listening, so the resolver gets a real connect error.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let refused = BootstrapResolver {
+        server: socket.local_addr().unwrap(),
+        use_tcp: true,
+    };
+    let empty = udp(spawn_udp_stub(|q| vec![addr_response(q, &[])]).await);
+    let lookup =
+        |resolver| SYSTEM_NAMESERVER.scope(None, resolve_with(resolver, "missing.invalid"));
+    let error = lookup(Some(refused)).await.unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::ECONNREFUSED));
+    let error = lookup(Some(empty)).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(error.to_string().contains("no usable addresses"));
+    let error = lookup(None).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(error.to_string().contains("no DNS resolver available"));
+}
+
+async fn failing_resolver() -> BootstrapResolver {
+    udp(spawn_udp_stub(|q| {
+        let mut response = addr_response(q, &[]);
+        response[3] |= 2; // SERVFAIL
+        vec![response]
+    })
+    .await)
+}
+
+#[tokio::test]
+async fn hosts_and_system_lookup_still_supersede_prior_failures() {
+    let empty = udp(spawn_udp_stub(|q| vec![addr_response(q, &[])]).await);
+    let address = IpAddr::from([192, 0, 2, 7]);
+    let system = udp(spawn_udp_stub(move |q| vec![addr_response(q, &[address])]).await);
+    let lookup =
+        |server, host| SYSTEM_NAMESERVER.scope(Some(server), resolve_with(Some(empty), host));
+    let hosts = tokio::fs::read_to_string("/etc/hosts").await.unwrap();
+    assert_eq!(
+        lookup(system, "localhost").await.unwrap(),
+        hosts_addresses(&hosts, "localhost")
+    );
+    assert_eq!(lookup(system, "system.invalid").await.unwrap(), [address]);
+    let error = lookup(failing_resolver().await, "system.invalid")
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "bootstrap DNS RCODE 2");
+}
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn last_mobile_fallback_error_survives_missing_system_nameserver() {
+    if run_global_test_in_child(
+        "bootstrap::tests::last_mobile_fallback_error_survives_missing_system_nameserver",
+    ) {
+        return;
+    }
+    let empty = udp(spawn_udp_stub(|q| vec![addr_response(q, &[])]).await);
+    set_fallback_resolvers(vec![empty.server, failing_resolver().await.server]);
+    let error = SYSTEM_NAMESERVER
+        .scope(None, resolve_with(Some(empty), "mobile.invalid"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.to_string(), "bootstrap DNS RCODE 2");
+}
+
 /// End-to-end: a stub UDP DNS server on loopback answering A records,
 /// installed as the global bootstrap resolver.
 #[tokio::test]
