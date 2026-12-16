@@ -41,6 +41,7 @@ listener 默认关闭，要在配置里显式启用 [`experimental.native_api`](
 | PUT | `/api/v1/groups/{groupId}/selection` | 按直接成员 ID 设置 `tcp`、`udp` 或 `both` 的选择。写入 Selector 会替换它的选择；写入自动代理组会固定成员。 |
 | DELETE | `/api/v1/groups/{groupId}/selection` | 清除自动代理组在 `tcp`、`udp` 或 `both` 上的固定成员。 |
 | PATCH | `/api/v1/groups/{groupId}/config` | 对可写的 `.dae` 来源执行受限 JSON Patch，并返回真实执行的更新操作。 |
+| DELETE | `/api/v1/groups/{groupId}` | 从声明该组的来源中删除这条声明；激活后返回 `{deleted:0\|1}`。 |
 | GET | `/api/v1/events` | 有界、需认证的 SSE。续传游标绑定过滤器。 |
 | GET | `/api/v1/runtime/outbounds` | 按 `kind/name` 区分出站计数，生命周期与共用计数器一致。 |
 | GET | `/api/v1/runtime/memory` | 返回实际进程 RSS，以及可读的 cgroup v2 内存事实。 |
@@ -417,7 +418,7 @@ Score 的 `previous_leaf_node_id` 和 `previous_member_id` 分开记录：仅有
 
 `Node.stream_transport` 是可选、可为 null 的字符串，反映已接受的 Trojan/VMess/VLESS 配置：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 别名。无法识别或不适用时，honk 返回 null。这个字段表示配置的传输方式，不表示协商结果或健康状态。
 
-`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `1ded31e895cc0990b7afc6045ca636b972baf7347d716330597aa2c95bc33819`。
+`protocol` 和 TCP/UDP 健康传输字段的含义不变。`stream_transport` 不暴露凭据、host、路径、extra 选项或链接。测试 fixture 来自 doona 契约包，并包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 计划等本地扩展；本地文件的 SHA-256 是 `4680dfac27447daa768b178c4a9034edf58787292d48e5e67b249b28800ff532`。
 
 这个固定版本无法确定对应的已发布前端版本。
 
@@ -1191,6 +1192,8 @@ DELETE 不接受请求体和查询参数：带了任意一个就返回 `400 inva
 主源内联或链式节点可以删除。内置节点、订阅派生节点、非主文件条目，以及不支持或有歧义的归属，都返回 `404 capability_not_supported`。静态 include 仍然在内联视图里可见。固定的客户端契约没有逐节点的 `writable` 字段，所以界面上的删除按钮仍可能被拒绝。
 
 节点被组的 `final`、`exit` 或链式跳点引用时，删除返回 `409 state_conflict`。`details.groups` 列出组 ID，有链引用时 `details.chains` 列出链 ID。其他仍被引用的条目要先改掉引用，否则写入前的校验会失败。主文件读取之后又在磁盘上被改动时，返回 `409 state_conflict`。
+
+`DELETE /api/v1/groups/{groupId}` 对请求体、查询参数和未知 ID 的处理与节点相同。它要求 `resources.groups.can_delete`，该字段的条件与 `resources.nodes.can_manage` 一致；声明可以在任意来源里，删除时改写声明它的那个来源。没有任何来源声明该组时返回 `403 permission_denied`，`details.reason` 为 `not_source_owned`；声明它的来源不可写时也返回 `403 permission_denied`，`details.reason` 为 `listener_secret_source` 或 `listener_secret_in_content`，含义与 `read_only_reason` 相同。同名组声明了多次时返回 `409 state_conflict`，`details.reason` 为 `declared_more_than_once`，`details.sources` 列出声明它的来源路径，因为只删一处声明会让另一处生效。路由规则、路由 fallback、DNS 上游、其他组（`group('<name>')`、`final` 或 `default`）、下载路由（`assets.route`、`assets.geodata.route`、`assets.ui.route`，或 `/api/v1/runtime/settings` 中保存的 geodata 路由 `geodata.download`）或订阅的 `route` 仍引用该组时，返回 `409 state_conflict`，不删除任何内容。`details.routing_fallback` 总会给出；其余列表只在非空时出现：`details.routing_rules` 列出从 1 开始的规则序号，`details.dns_upstreams` 列出上游名称，其中的 listener secret 值会被遮蔽，`details.groups` 列出组 ID，`details.download_routes` 列出设置路径，`details.providers` 列出 provider ID。没有设置的 `assets.geodata.route`、`assets.ui.route` 或订阅 `route` 继承 `assets.route`，会和它一起列出。
 
 已有节点和订阅 URL 通过源 PUT 编辑。可用 `PATCH /api/v1/x-honk/providers/{provider_id}` 修改主源订阅的其他受支持字段。
 
