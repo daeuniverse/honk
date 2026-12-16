@@ -425,7 +425,10 @@ impl Native {
         if self.entries[i].offered != 0 {
             let flow = q.table.lock().slots[i].flow.take();
             if let Some(mut f) = flow {
-                f.as_mut().borrow_mut().settle_closing(self, turn);
+                // Drop drains the ring after the driver's last sample.
+                f.as_mut()
+                    .borrow_mut()
+                    .settle_closing(self, turn, &mut Default::default());
                 q.table.lock().slots[i].flow = Some(f);
             }
         }

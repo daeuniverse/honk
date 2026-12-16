@@ -85,6 +85,12 @@ mod uring;
 #[cfg(target_os = "linux")]
 pub use uring::{RingEvent, SocketHandle, UdpRing};
 
+/// Linux rejects UDP_SEGMENT without TX checksums but still accepts plain IPv4 datagrams.
+#[cfg(all(target_os = "linux", feature = "uring-test-support"))]
+pub fn test_reject_gso(socket: &impl std::os::fd::AsFd) {
+    sys::set(socket, libc::SOL_SOCKET, libc::SO_NO_CHECK, 1).unwrap();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpRxMeta {
     pub peer: SocketAddr,

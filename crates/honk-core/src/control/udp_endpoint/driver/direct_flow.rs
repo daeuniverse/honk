@@ -178,7 +178,7 @@ impl DirectUdpFlow {
         let receipt = drive
             .native
             .as_deref_mut()
-            .map_or(Ok(None), |n| self.ring_before(n, turn));
+            .map_or(Ok(None), |n| self.ring_before(n, turn, drive.counts));
         #[cfg(not(target_os = "linux"))]
         let receipt: io::Result<Option<bool>> = Ok(None);
         let result = match receipt {

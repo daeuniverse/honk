@@ -1486,9 +1486,9 @@ XDP 另以 `x-honk.xdp` 回傳 capture owner 最新觀測。摘要檢視省略 `
 - `ingress` 依 IP 協定區分本機嘗試、跨執行緒嘗試與入列成功。分片在重組前分開統計。RX 與信箱的 `WouldBlock`、`OutOfMemory` 可與嘗試次數重疊。
 - `tx.control` 與 `tx.bulk` 區分首次產出、生產者發布、缺少對端、連接埠壓力與範圍預留失敗。`idle` 表示已有預留但單一封包拉取沒有輸出。`burst_empty_or_short_cancelled` 統計退回的未用預留訊框數，不是批次數。
 - `epoll` 統計中止睡眠與依最早期限分類的實際等待，不含非阻塞探測。`driver_due` 表示已到期。同時傳回多個就緒描述元時，優先計為 eventfd 喚醒。
-- `direct_udp` 彙總本機反應器，沒有時為 null。多封包 GSO 提交算一批，不等待完成通知；一般批次傳送不計入 GSO。
+- `direct_udp` 彙總本機反應器，沒有時為 null。`send_batches` 和 `submitted_packets` 分別統計通訊端接受的批次和資料包數。epoll 在系統呼叫傳回時計數，`io_uring` 在成功完成時計數。尚未完成或失敗的傳送不列入。`gso_batches` 和 `gso_packets` 只統計成功的多資料包 `UDP_SEGMENT` 傳送。GSO 遭拒後改用的一般傳送只計入傳送總數。
 
-完整檢視的 `queues[].port` 在首次取樣前為 null。`counters` 區分 TX 描述元與已發布封包數；`wakeups` 依呼叫點與 RX/TX 區分檢查、旗標設定、系統呼叫、閘控抑制與暫時性錯誤。
+完整檢視的 `queues[].port` 在首次取樣前為 null。`counters` 區分 TX 描述元與已發布封包數。`port.counters.rx_oversize_drops` 以十進位字串表示因長度超過實體 MTU 加 22 位元組而捨棄的完整有效 RX 封包數，按封包而非描述元計數。`wakeups` 依呼叫點與 RX/TX 區分檢查、旗標設定、系統呼叫、閘控抑制與暫時性錯誤。
 
 `ownership_dir_full`、`udp_reply_queue_full` 與 `remote_backpressure` 分別反映 TCP 歸屬登記、UDP 回包准入與遠端 TCP 緩衝的壓力，不能當成封包遺失數。`direct_attach_fallback` 統計 Direct 未接入後嘗試改用 Remote 的次數，其中未能繫結 Remote 的計入 `direct_attach_fallback_failed`。摘要與完整檢視均使用十進位字串；交接與 Direct 回退計數到達上限後不再增長。
 

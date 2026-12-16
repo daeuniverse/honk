@@ -101,8 +101,7 @@ pub(crate) struct Queue {
     _memory: MemoryCharge,
 }
 
-/// Owned by the device driver, not by individual sockets. Counts submissions,
-/// not asynchronous completions or successful deliveries.
+/// Driver totals count prefixes accepted by the socket, not pending SQEs or remote deliveries.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirectUdpCounters {
     pub send_batches: u64,
