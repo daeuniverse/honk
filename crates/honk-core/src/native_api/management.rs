@@ -163,15 +163,27 @@ pub(super) enum Action {
     EditProvider(String),
     DeleteNode(String),
     DeleteProvider(String),
+    DeleteGroup(String),
 }
 
 pub(super) enum Mutation {
-    CreateNode { name: String, source: NodeSource },
+    CreateNode {
+        name: String,
+        source: NodeSource,
+    },
     CreateProvider(ProviderCreate),
     CreateGroup(Box<super::groups::GroupCreate>),
-    EditProvider { id: String, patch: ProviderPatch },
+    EditProvider {
+        id: String,
+        patch: ProviderPatch,
+    },
     DeleteNode(String),
     DeleteProvider(String),
+    /// `geodata` holds the stored download route, in force when present.
+    DeleteGroup {
+        id: String,
+        geodata: Option<Arc<super::geodata::Sources>>,
+    },
 }
 
 pub(super) enum Completion {
@@ -272,6 +284,74 @@ pub(super) fn referenced(groups: &[&String], chains: &[uuid::Uuid]) -> ApiError 
     .with_details(details)
 }
 
+/// What still names a group a delete would remove: rule ordinals (1-based),
+/// upstream names, group ids, setting paths and provider ids, never rule text.
+#[derive(serde::Serialize)]
+pub(super) struct GroupReferences {
+    pub(super) routing_fallback: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) routing_rules: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) dns_upstreams: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) groups: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) download_routes: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) providers: Vec<String>,
+}
+
+impl GroupReferences {
+    pub(super) fn is_empty(&self) -> bool {
+        self.routing_rules.is_empty()
+            && !self.routing_fallback
+            && self.dns_upstreams.is_empty()
+            && self.groups.is_empty()
+            && self.download_routes.is_empty()
+            && self.providers.is_empty()
+    }
+}
+
+pub(super) fn group_referenced(references: &GroupReferences) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        ErrorCode::StateConflict,
+        "Configuration still names this group",
+        None,
+    )
+    .with_details(serde_json::to_value(references).unwrap_or_default())
+}
+
+/// `sources` are the declaring sources' paths, masked like source listings.
+pub(super) fn group_declared_more_than_once(sources: Vec<String>) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        ErrorCode::StateConflict,
+        "More than one source declares this group",
+        None,
+    )
+    .with_details(json!({"reason":"declared_more_than_once","sources":sources}))
+}
+
+pub(super) fn group_read_only() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        ErrorCode::PermissionDenied,
+        "The source declaring this group is not writable",
+        None,
+    )
+}
+
+pub(super) fn group_not_source_owned() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        ErrorCode::PermissionDenied,
+        "No configuration source declares this group",
+        None,
+    )
+    .with_details(json!({"reason":"not_source_owned"}))
+}
+
 pub(super) fn activation_error(
     stage: &'static str,
     written: Option<bool>,
@@ -299,9 +379,9 @@ pub(super) fn activation_error(
 }
 
 /// The management error contract: every failure carries activation details, and
-/// anything but a conflict, a stale revision or a request-shaped rejection of a
-/// create is retryable unavailability.
-fn contract_error(mut error: ApiError, deleting: bool) -> ApiError {
+/// anything but a conflict, a stale revision, a request-shaped rejection of a
+/// create or a group delete's refused source is retryable unavailability.
+fn contract_error(mut error: ApiError, deleting: bool, group: bool) -> ApiError {
     let stage = match error.status {
         StatusCode::PRECONDITION_FAILED => "revision_conflict",
         StatusCode::UNPROCESSABLE_ENTITY => "validation",
@@ -318,7 +398,9 @@ fn contract_error(mut error: ApiError, deleting: bool) -> ApiError {
         | StatusCode::BAD_REQUEST
         | StatusCode::PAYLOAD_TOO_LARGE
         | StatusCode::UNSUPPORTED_MEDIA_TYPE => !deleting,
-        StatusCode::FORBIDDEN => !deleting && error.reason() != Some(WriteRefusal::UnsafePath),
+        StatusCode::FORBIDDEN => {
+            (group || !deleting) && error.reason() != Some(WriteRefusal::UnsafePath)
+        }
         _ => false,
     };
     if !keep_status {
@@ -346,7 +428,8 @@ pub(super) async fn mutate(
         return Err(config::denied().with_reason(WriteRefusal::WritesDisabled));
     }
     state.observation.configuration.manage_admission()?;
-    let deleting = matches!(action, Action::DeleteNode(_) | Action::DeleteProvider(_));
+    let group = matches!(action, Action::DeleteGroup(_));
+    let deleting = group || matches!(action, Action::DeleteNode(_) | Action::DeleteProvider(_));
     parse_query(request.uri(), &[], id)?;
     if !deleting {
         config::json_type(&request)?;
@@ -359,6 +442,10 @@ pub(super) async fn mutate(
         let mutation = match action {
             Action::DeleteNode(id) => Mutation::DeleteNode(id),
             Action::DeleteProvider(id) => Mutation::DeleteProvider(id),
+            Action::DeleteGroup(id) => Mutation::DeleteGroup {
+                id,
+                geodata: state.geodata.clone(),
+            },
             Action::EditProvider(id) => {
                 let patch: ProviderPatch = super::body::decode(&body, invalid)?;
                 if patch == ProviderPatch::default() {
@@ -464,5 +551,5 @@ pub(super) async fn mutate(
         Ok(completion.response())
     }
     .await;
-    result.map_err(|error| contract_error(error, deleting))
+    result.map_err(|error| contract_error(error, deleting, group))
 }
