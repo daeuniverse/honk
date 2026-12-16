@@ -14,7 +14,7 @@ The renderer interface is:
 python3 .github/ci/report/render.py --candidate DIR --baseline DIR --selection FILE --jobs FILE --out body.md
 ```
 
-Run `python3 .github/ci/report/render.py --self-test` from the repository root. The self-test compares all nine fixtures byte for byte and checks an expanded test inventory against both the archive importer and renderer, including acceptance at 512 KiB and rejection above it; `fixtures/ordinary.md` extends the agreed fork layout with parser conformance and saved-input replay rows.
+Run `python3 .github/ci/report/render.py --self-test` from the repository root. The self-test compares all nine fixtures byte for byte and checks an expanded test inventory against both the archive importer and renderer, including acceptance at 2 MiB and rejection above it; `fixtures/ordinary.md` extends the agreed fork layout with parser conformance and saved-input replay rows.
 
 The parser path filter selects config code, the Go oracle, fuzz inputs, manifest source documents, and their build inputs. `ci:full`, failed change detection, pushes and manual CI runs also select it. Its check name is `dae-config parser (conformance + fuzz replay)`. An unselected parser lane has its own policy note, separate from code and eBPF skips.
 
@@ -22,4 +22,4 @@ The parser job uses stable Rust plus Go from `tools/dae-parse/go.mod`; ordinary 
 
 Fork acceptance requires this reporter version on the fork's default branch before testing a branch that uploads `ci-report-parser`. Otherwise the old reporter cannot validate the fourth selection filter or display the new metrics.
 
-The 512 KiB JSON limit likewise requires both `report.yml` and the renderer on the default branch. A pull request changing these files does not activate its own reporter: until those changes land, the trusted default-branch workflow still rejects reports above its previous limit.
+The 2 MiB JSON limit likewise requires both `report.yml` and the renderer on the default branch. A pull request changing these files does not activate its own reporter: until those changes land, the trusted default-branch workflow still rejects reports above its previous limit.
