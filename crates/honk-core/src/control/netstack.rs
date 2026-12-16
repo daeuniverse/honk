@@ -60,7 +60,7 @@ mod tun_direct;
 #[cfg(target_os = "linux")]
 pub(crate) use self::{
     auxiliary::auxiliary_scope,
-    physical::{CAPTURE_WIDE_BULK_FRAMES, PhysicalPacket, RealmRxBatch},
+    physical::{CAPTURE_WIDE_BULK_FRAMES, PhysicalPacket, RealmRxBatch, SCOPE_BULK_TIERS},
     realm::{capture_realm_for_workers, capture_tun_realm},
 };
 #[cfg(target_os = "linux")]

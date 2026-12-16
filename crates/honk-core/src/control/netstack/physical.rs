@@ -787,6 +787,7 @@ impl PacketDriver {
 }
 
 pub(crate) const CAPTURE_WIDE_BULK_FRAMES: usize = 256;
+pub(crate) const SCOPE_BULK_TIERS: [usize; 3] = [448, 384, CAPTURE_WIDE_BULK_FRAMES];
 
 #[cfg(test)]
 mod fragment_tests;

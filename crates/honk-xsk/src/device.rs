@@ -27,6 +27,8 @@ pub struct DeviceInfo {
     /// A device-backed Ethernet member, not the veth capture test profile.
     pub physical_member: bool,
     pub mtu: u32,
+    /// Advisory startup snapshot, not an identity or capture capability.
+    pub speed_mbps: Option<u32>,
     pub mac: [u8; 6],
     pub xdp_features: u64,
     pub zerocopy_max_segments: u32,
@@ -94,6 +96,7 @@ impl DeviceInfo {
             upper_ifindices,
             queues,
             mtu,
+            speed_mbps: link_speed_mbps(&path),
             mac,
             xdp_features,
             zerocopy_max_segments,
@@ -241,6 +244,13 @@ impl DeviceInfo {
             .map(|(id, config)| open(id, config, scatter))
             .collect()
     }
+}
+
+fn link_speed_mbps(path: &Path) -> Option<u32> {
+    // Linux SPEED_UNKNOWN can also appear as the unsigned value of -1.
+    device_number(path, "speed")
+        .ok()
+        .filter(|&mbps| mbps > 0 && mbps != u32::MAX)
 }
 
 fn device_number(path: &Path, file: &str) -> io::Result<u32> {
@@ -647,6 +657,7 @@ mod tests {
             vlan_metadata: false,
             tx_checksum: false,
             physical_member: true,
+            speed_mbps: None,
             direct_relay_physical: true,
         }
     }
@@ -850,6 +861,22 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn link_speed_is_advisory_and_positive_only() {
+        let dir = SysfsFixture::new();
+        let speed = || link_speed_mbps(&dir.0);
+        assert_eq!(speed(), None);
+        for text in ["-1", "0", "down", "4294967295", "4294967296"] {
+            fs::write(dir.0.join("speed"), text).unwrap();
+            assert_eq!(speed(), None);
+        }
+        fs::write(dir.0.join("speed"), "2500\n").unwrap();
+        let mut initial = device();
+        initial.speed_mbps = speed();
+        assert_eq!(initial.speed_mbps, Some(2500));
+        assert!(initial.validate_recheck(&device()).is_ok());
     }
 
     #[test]

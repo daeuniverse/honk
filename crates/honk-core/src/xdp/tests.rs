@@ -164,6 +164,28 @@ fn direct_relay_requires_matching_physical_owners_and_one_endpoint_member() {
 }
 
 #[test]
+fn scope_bulk_ladder_requires_one_fast_single_frame_member() {
+    let mut info = member(4074, vec![0]);
+    for (speed, expected) in [
+        (None, 256),
+        (Some(2499), 256),
+        (Some(2500), 448),
+        (Some(10000), 448),
+    ] {
+        info.speed_mbps = speed;
+        assert_eq!(config::scope_bulk_target(&info, 1), expected);
+        assert_eq!(config::scope_bulk_target(&info, 2), 256);
+    }
+    // A 10 Gbps veth uses shared custody, not the local relay profile.
+    info.physical_member = false;
+    assert_eq!(config::scope_bulk_target(&info, 1), 448);
+    for mtu in [4075, 9000, u32::MAX] {
+        info.mtu = mtu;
+        assert_eq!(config::scope_bulk_target(&info, 1), 128);
+    }
+}
+
+#[test]
 fn rx_capacity_preserves_small_budget_and_many_queue_admission() {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
     let sizing =
@@ -303,6 +325,7 @@ pub(super) fn member(mtu: u32, queues: Vec<u32>) -> DeviceInfo {
         vlan_metadata: true,
         tx_checksum: true,
         physical_member: true,
+        speed_mbps: None,
         direct_relay_physical: false,
     }
 }
@@ -550,6 +573,7 @@ fn readonly_admission_reports_foreign_xdp_and_mode_failure_together() {
         vlan_metadata: false,
         tx_checksum: false,
         physical_member: true,
+        speed_mbps: None,
         direct_relay_physical: true,
     };
     let issues: Vec<_> = member_admission_issues(
