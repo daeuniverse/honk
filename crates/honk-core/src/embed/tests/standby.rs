@@ -308,8 +308,22 @@ async fn watch_retains_fatal_epoch_until_stop_or_shutdown() {
     assert_epoch_log!("started", "activated");
     assert_epoch_log!("stopped", "requested");
     assert!(logs.next().now_or_never().is_none());
-    for epoch in [2, 3, 4] {
-        let (cfg, mut peer) = pair(Protect::new());
+    for (epoch, expected, errno) in [
+        (2, TunnelExitCode::Eof, None),
+        (3, TunnelExitCode::ReadError, None),
+        (4, TunnelExitCode::WorkerPanic, None),
+        (5, TunnelExitCode::ReadError, Some(libc::EINVAL)),
+        (6, TunnelExitCode::WriteError, Some(libc::EPIPE)),
+    ] {
+        let (mut cfg, mut peer) = pair(Protect::new());
+        if epoch == 5 {
+            // A listening socket is pollable, but read(2) cannot consume an accept.
+            let path = dir.path().join("listener");
+            cfg.tun_fd = std::os::unix::net::UnixListener::bind(&path)
+                .unwrap()
+                .into();
+            peer = UnixStream::connect(path).unwrap();
+        }
         if epoch == 4 {
             engine
                 .inner
@@ -318,11 +332,22 @@ async fn watch_retains_fatal_epoch_until_stop_or_shutdown() {
                 .store(true, Ordering::Relaxed);
         }
         engine.start_tunnel(cfg).await.unwrap();
-        if epoch == 3 {
-            peer.write_all(&[0; 2000]).unwrap();
-        }
-        if epoch == 2 {
-            drop(peer);
+        match epoch {
+            2 => drop(peer),
+            3 => peer.write_all(&[0; 2000]).unwrap(),
+            6 => {
+                // Keep the input half open while forcing EPIPE on the RST reply.
+                peer.shutdown(std::net::Shutdown::Read).unwrap();
+                tcp::segment(
+                    &mut peer,
+                    "192.0.2.1:80".parse().unwrap(),
+                    1,
+                    1,
+                    honk_netstack::wire::tcp::ACK,
+                    &[],
+                );
+            }
+            _ => {}
         }
         let failed = tokio::time::timeout(
             Duration::from_secs(3),
@@ -333,9 +358,16 @@ async fn watch_retains_fatal_epoch_until_stop_or_shutdown() {
         .unwrap()
         .clone();
         assert_eq!(engine.subscribe_tunnel_state().borrow().clone(), failed);
-        let TunnelState::Failed { reason, .. } = failed else {
+        let TunnelState::Failed {
+            reason,
+            code,
+            os_errno,
+            ..
+        } = failed
+        else {
             unreachable!()
         };
+        assert_eq!((code, os_errno), (expected, errno));
         assert_eq!(
             reason,
             if epoch == 4 {
@@ -371,7 +403,7 @@ async fn watch_retains_fatal_epoch_until_stop_or_shutdown() {
     engine.start_tunnel(cfg).await.unwrap();
     assert_eq!(
         *events.borrow_and_update(),
-        TunnelState::Running { epoch: 5 }
+        TunnelState::Running { epoch: 7 }
     );
     assert_epoch_log!("started", "activated");
     engine.shutdown().await.unwrap();

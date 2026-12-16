@@ -159,7 +159,8 @@ impl PacketDriver {
     }
 
     /// Write a single standalone TUN record with the exclusive scope lock held. The sink
-    /// can only do synchronous device I/O and reports success after accepting the whole record.
+    /// can only do synchronous device I/O. Success consumes the whole record, including
+    /// an explicit local drop; an error leaves it uncommitted.
     pub(crate) fn write_tun(
         &mut self,
         now: Instant,

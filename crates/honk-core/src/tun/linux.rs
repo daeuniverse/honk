@@ -361,6 +361,7 @@ pub(super) fn flush_pending(
     started: Instant,
     mut write: impl FnMut(&[u8; VNET_BYTES], &[u8]) -> io::Result<usize>,
 ) -> io::Result<(bool, bool)> {
+    let mut dropped = false;
     for output in pending {
         let Some(lease) = output.as_ref() else {
             continue;
@@ -372,11 +373,15 @@ pub(super) fn flush_pending(
             }
             *attempts += 1;
             let length = VNET_BYTES + lease.packet().len();
-            match write(&header, lease.packet())
-                .and_then(|count| require_complete_write(count, length))
-            {
-                Ok(()) => {
-                    *bytes += length;
+            let result = write(&header, lease.packet())
+                .and_then(|count| require_complete_write(count, length));
+            match consume_write(result) {
+                Ok(written) => {
+                    if written {
+                        *bytes += length;
+                    } else {
+                        dropped = true;
+                    }
                     drop(output.take());
                     break;
                 }
@@ -388,7 +393,8 @@ pub(super) fn flush_pending(
             }
         }
     }
-    Ok((false, false))
+    // Even a batch consisting entirely of drops freed credit for another pull.
+    Ok((false, dropped))
 }
 pub(crate) async fn run(
     plane: ControlPlane,

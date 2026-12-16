@@ -2,7 +2,14 @@ use super::*;
 use honk_netstack::wire::{self, tcp};
 use std::net::SocketAddr;
 
-fn segment(fd: &mut UnixStream, dst: SocketAddr, seq: u32, ack: u32, flags: u8, data: &[u8]) {
+pub(super) fn segment(
+    fd: &mut UnixStream,
+    dst: SocketAddr,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    data: &[u8],
+) {
     fd.write_all(&tcp_packet(41689, dst, seq, ack, flags, data))
         .unwrap();
 }

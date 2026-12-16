@@ -445,17 +445,23 @@ impl EmbeddedEngine {
         self.inner
             .main
             .spawn(async move {
-                let mut life = inner.life.lock().await;
-                match &mut life.mode {
-                    Mode::Live(l) => l.network_changed(fallback_dns).await,
-                    Mode::Recovery(..) => {
-                        life.options.fallback_dns = fallback_dns;
-                        bootstrap::set_fallback_resolvers(life.options.fallback_dns.clone());
-                        honk_outbound::util::advance_network_epoch();
-                        Ok(())
+                let commands = {
+                    let mut life = inner.life.lock().await;
+                    match &mut life.mode {
+                        Mode::Live(l) => {
+                            l.update_fallback(fallback_dns);
+                            l.commands.clone()
+                        }
+                        Mode::Recovery(..) => {
+                            life.options.fallback_dns = fallback_dns;
+                            bootstrap::set_fallback_resolvers(life.options.fallback_dns.clone());
+                            honk_outbound::util::advance_network_epoch();
+                            return Ok(());
+                        }
+                        Mode::Closed => anyhow::bail!("engine is closed"),
                     }
-                    Mode::Closed => anyhow::bail!("engine is closed"),
-                }
+                };
+                commands.flush().await
             })
             .await?
     }
@@ -465,9 +471,11 @@ impl EmbeddedEngine {
             .inner
             .main
             .spawn(async move {
-                if let Mode::Live(l) = &inner.life.lock().await.mode
-                    && let Err(error) = l.uid(resolver).await
-                {
+                let commands = match &inner.life.lock().await.mode {
+                    Mode::Live(l) => l.commands.clone(),
+                    _ => return,
+                };
+                if let Err(error) = commands.uid(resolver).await {
                     tracing::warn!(parent: &tracing::warn_span!("embedded", %error), stage = "uid_worker", message = "Embedded engine operation failed");
                 }
             })

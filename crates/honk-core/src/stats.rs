@@ -186,6 +186,20 @@ fn count_failure(counter: &AtomicU64) {
     });
 }
 
+#[cfg(packet_datapath)]
+static TUN_WRITE_PRESSURE_DROPS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(packet_datapath)]
+pub(crate) fn record_tun_write_pressure_drop() {
+    count_failure(&TUN_WRITE_PRESSURE_DROPS);
+}
+
+/// Process-wide TUN records discarded on ENOBUFS or ENOMEM, one per rejected write.
+#[cfg(packet_datapath)]
+pub fn tun_write_pressure_drops() -> u64 {
+    TUN_WRITE_PRESSURE_DROPS.load(Ordering::Relaxed)
+}
+
 /// Terminal bare TUN TCP admission failures since plane creation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TcpAdmissionSnapshot {

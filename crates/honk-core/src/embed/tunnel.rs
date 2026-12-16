@@ -1,9 +1,10 @@
-use super::{EmbedStartError, TunnelEvents, TunnelState};
+use super::{EmbedStartError, TunnelEvents, TunnelExitCode, TunnelState};
 use crate::control::{
     ControlPlane,
     netstack::capture_scope_with_output,
     packet_endpoint::{PacketEndpointOwner, PacketEndpoints, TunPump},
 };
+use crate::tun::pump::PumpError;
 use honk_netstack::{MemoryBudget, TxCaps};
 use std::{
     future::poll_fn,
@@ -15,30 +16,33 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-#[derive(Clone, Copy)]
-enum ExitReason {
-    Io,
-    EndpointClosed,
-    OwnerDropped,
-    Panic,
-}
+impl TunnelExitCode {
+    fn from_pump(error: &anyhow::Error) -> Self {
+        match error.downcast_ref::<PumpError>() {
+            Some(PumpError::Read | PumpError::Oversized(_)) => Self::ReadError,
+            Some(PumpError::Write) => Self::WriteError,
+            Some(PumpError::Eof) => Self::Eof,
+            None => Self::WorkerError,
+        }
+    }
 
-impl ExitReason {
     fn state_message(self) -> &'static str {
         match self {
-            Self::Io => "tunnel I/O failed",
+            Self::ReadError | Self::WriteError | Self::Eof | Self::WorkerError => {
+                "tunnel I/O failed"
+            }
             Self::EndpointClosed => "packet endpoint closed",
             Self::OwnerDropped => "tunnel stop owner dropped",
-            Self::Panic => "tunnel worker panicked",
+            Self::WorkerPanic => "tunnel worker panicked",
         }
     }
 
     fn audit_code(self) -> &'static str {
         match self {
-            Self::Io => "io_error",
+            Self::ReadError | Self::WriteError | Self::Eof | Self::WorkerError => "io_error",
             Self::EndpointClosed => "endpoint_closed",
             Self::OwnerDropped => "owner_dropped",
-            Self::Panic => "worker_panic",
+            Self::WorkerPanic => "worker_panic",
         }
     }
 }
@@ -50,7 +54,8 @@ struct UnexpectedExit<'a> {
     suppress_client_aaaa: Option<&'a AtomicBool>,
     events: &'a TunnelEvents,
     epoch: Option<u64>,
-    reason: ExitReason,
+    code: TunnelExitCode,
+    os_errno: Option<i32>,
 }
 impl Drop for UnexpectedExit<'_> {
     fn drop(&mut self) {
@@ -59,10 +64,10 @@ impl Drop for UnexpectedExit<'_> {
             policy.store(false, Ordering::Relaxed);
         }
         if let Some(epoch) = self.epoch {
-            let reason = if thread::panicking() {
-                ExitReason::Panic
+            let (code, os_errno) = if thread::panicking() {
+                (TunnelExitCode::WorkerPanic, None)
             } else {
-                self.reason
+                (self.code, self.os_errno)
             };
             let changed = self.events.state.send_if_modified(|state| {
                 if *state != (TunnelState::Running { epoch }) {
@@ -70,14 +75,16 @@ impl Drop for UnexpectedExit<'_> {
                 }
                 *state = TunnelState::Failed {
                     epoch,
-                    reason: reason.state_message().into(),
+                    reason: code.state_message().into(),
+                    code,
+                    os_errno,
                 };
                 true
             });
             if changed {
                 tracing::error!(
                     phase = "failed",
-                    reason = reason.audit_code(),
+                    reason = code.audit_code(),
                     message = "Embedded tunnel state changed"
                 );
             }
@@ -141,7 +148,7 @@ impl Tunnel {
         let worker = thread::Builder::new().name("honk-tun-pump".into()).spawn(move || -> anyhow::Result<()> {
             tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async move {
                 let mut pump = TunPump::<false, _, Vec<_>>::from_drivers(fd, mtu, drivers, worker_ep.clone(), id, admission.clone(), &memory)?;
-                let mut unexpected = UnexpectedExit { gate: &admission, suppress_client_aaaa: suppress_client_aaaa.as_deref(), events: &events, epoch: None, reason: ExitReason::Io };
+                let mut unexpected = UnexpectedExit { gate: &admission, suppress_client_aaaa: suppress_client_aaaa.as_deref(), events: &events, epoch: None, code: TunnelExitCode::WorkerError, os_errno: None };
                 if let Some(policy) = unexpected.suppress_client_aaaa {
                     policy.store(true, Ordering::Relaxed);
                 }
@@ -154,8 +161,8 @@ impl Tunnel {
                         biased;
                         signal = &mut stopping => {
                             if signal.is_err() {
-                                unexpected.reason = ExitReason::OwnerDropped;
-                                break Err(anyhow::anyhow!(unexpected.reason.state_message()));
+                                unexpected.code = TunnelExitCode::OwnerDropped;
+                                break Err(anyhow::anyhow!(unexpected.code.state_message()));
                             }
                             break Ok(unexpected.epoch.take());
                         },
@@ -168,10 +175,14 @@ impl Tunnel {
                             assert!(!events.panic_worker.swap(false, Ordering::Relaxed), "injected tunnel worker panic");
                         },
                         turn = poll_fn(|cx| pump.poll_turn(cx, timer.as_mut())), if running.is_none() => match turn {
-                            Err(e) => break Err(e),
+                            Err(e) => {
+                                unexpected.code = TunnelExitCode::from_pump(&e);
+                                unexpected.os_errno = e.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error);
+                                break Err(e);
+                            }
                             Ok(()) if worker_ep.is_closing() => {
-                                unexpected.reason = ExitReason::EndpointClosed;
-                                break Err(anyhow::anyhow!(unexpected.reason.state_message()));
+                                unexpected.code = TunnelExitCode::EndpointClosed;
+                                break Err(anyhow::anyhow!(unexpected.code.state_message()));
                             }
                             Ok(()) => {},
                         },

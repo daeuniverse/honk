@@ -102,11 +102,33 @@ impl EmbedOptions {
         Ok(())
     }
 }
+
+/// Source of an unexpected exit of an activated bare TUN worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelExitCode {
+    ReadError,
+    WriteError,
+    Eof,
+    EndpointClosed,
+    OwnerDropped,
+    WorkerPanic,
+    /// An error outside the TUN read/write path, e.g. endpoint admission.
+    WorkerError,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelState {
     Idle,
-    Running { epoch: u64 },
-    Failed { epoch: u64, reason: String },
+    Running {
+        epoch: u64,
+    },
+    Failed {
+        epoch: u64,
+        reason: String,
+        code: TunnelExitCode,
+        /// Original OS error number, if the failing operation supplied one.
+        os_errno: Option<i32>,
+    },
 }
 
 /// The packet worker exited with an error, but the plane, capture budget and flushes are clean.

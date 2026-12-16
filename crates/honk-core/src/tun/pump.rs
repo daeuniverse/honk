@@ -39,6 +39,19 @@ const fn record_bytes<const VNET: bool>(len: usize) -> usize {
     if VNET { VNET_BYTES + len } else { len }
 }
 
+/// Typed context preserves the original io::Error for callers of poll_turn.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PumpError {
+    #[error("TUN packet read")]
+    Read,
+    #[error("TUN packet write")]
+    Write,
+    #[error("TUN packet reader reached EOF")]
+    Eof,
+    #[error("TUN record exceeds {0} IP representation")]
+    Oversized(&'static str),
+}
+
 pub(super) struct ReceiveBuffer {
     bytes: Box<[u8]>,
     uso: bool,
@@ -53,14 +66,10 @@ impl ReceiveBuffer {
         }
     }
     fn decode<const VNET: bool>(&self, length: usize) -> anyhow::Result<Option<(&[u8], RxMeta)>> {
-        ensure!(length != 0, "TUN packet reader reached EOF");
+        ensure!(length != 0, PumpError::Eof);
         ensure!(
             length < self.bytes.len(),
-            if VNET {
-                "TUN record exceeds vnet and ordinary IP representation"
-            } else {
-                "TUN record exceeds bare IP representation"
-            }
+            PumpError::Oversized(if VNET { "vnet and ordinary" } else { "bare" })
         );
         let record = &self.bytes[..length];
         Ok(if VNET {
@@ -78,7 +87,7 @@ impl ReceiveBuffer {
         mut deliver: impl FnMut(M, &[u8], RxMeta) -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
         let mut ready = match io.poll_read_ready(cx) {
-            Poll::Ready(result) => result?,
+            Poll::Ready(result) => result.context(PumpError::Read)?,
             Poll::Pending => return Ok(false),
         };
         let started = Instant::now();
@@ -95,11 +104,11 @@ impl ReceiveBuffer {
                     Ok(Ok(Some(record))) => record,
                     Ok(Ok(None)) => continue,
                     Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Ok(Err(error)) => return Err(error).context("TUN packet read"),
+                    Ok(Err(error)) => return Err(error).context(PumpError::Read),
                     Err(_) => {
                         return match io.poll_read_ready(cx) {
                             Poll::Ready(Ok(_)) => Ok(true),
-                            Poll::Ready(Err(e)) => Err(e.into()),
+                            Poll::Ready(Err(e)) => Err(e).context(PumpError::Read),
                             Poll::Pending => Ok(false),
                         };
                     }
@@ -178,12 +187,15 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
                 driver.begin_turn(tx_now)
             }
             let write_more =
-                poll_outputs::<VNET, _>(io, drivers, &mut self.first_group, cx, tx_now, open)?;
+                poll_outputs::<VNET, _>(io, drivers, &mut self.first_group, cx, tx_now, open)
+                    .context(PumpError::Write)?;
             Ok(read_more || direct_more || write_more)
         })?;
         let deadline = drivers.iter().filter_map(PacketDriver::deadline).min();
         let ready = poll_deadline(timer, deadline, cx).is_ready();
-        if serviced || external_ready || ready {
+        // The last turn may have returned the driver, leaving no timer or waker
+        // for the bare owner to learn that its endpoint has closed.
+        if serviced || external_ready || ready || (!VNET && self.endpoints.is_closing()) {
             Poll::Ready(Ok(()))
         } else {
             Poll::Pending
@@ -423,6 +435,19 @@ pub(super) fn poll_outputs<const VNET: bool, T: AsRawFd>(
     }
 }
 
+/// A device write either accepted the record (true) or consumed it as a local
+/// drop (false). Only classify the write itself, never a failed reservation.
+pub(super) fn consume_write(result: io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOBUFS | libc::ENOMEM)) => {
+            crate::stats::record_tun_write_pressure_drop();
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn write_output_turn<const VNET: bool>(
     drivers: &mut [PacketDriver],
     first_group: &mut usize,
@@ -450,7 +475,9 @@ pub(crate) fn write_output_turn<const VNET: bool>(
                 if !open() {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
-                write(header, parts, tx)
+                // Consume inside the callback: both the queued head and a borrowed
+                // scatter transmit must advance and return their credit exactly once.
+                consume_write(write(header, parts, tx)).map(drop)
             }) {
                 Ok(TunOutput::Packet(len)) => bytes += record_bytes::<VNET>(len),
                 Ok(TunOutput::Progress) => {}
