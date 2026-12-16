@@ -8,7 +8,7 @@ mod realm;
 mod source;
 pub(in crate::control) mod startup;
 #[cfg(target_os = "linux")]
-mod tcp_budget;
+pub(in crate::control) mod tcp_budget;
 mod udp;
 
 #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
@@ -107,7 +107,13 @@ async fn local_plane_with(
 fn syn_packet(destination: SocketAddr, packet: &mut [u8]) -> usize {
     wire::tcp::emit_packet(
         packet,
-        "192.0.2.10".parse().unwrap(),
+        if destination.is_ipv4() {
+            "192.0.2.10"
+        } else {
+            "2001:db8::10"
+        }
+        .parse()
+        .unwrap(),
         destination.ip(),
         &wire::tcp::Header {
             src_port: 41000,

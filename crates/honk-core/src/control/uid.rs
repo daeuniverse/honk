@@ -331,16 +331,16 @@ pub(crate) mod app {
 
     #[derive(Default)]
     struct State {
-        generation: u64,
         policy: Option<Arc<AppRoutingPolicy>>,
         next: u64,
         active: HashMap<u64, Arc<Decision>>,
     }
 
     #[derive(Default)]
-    pub(crate) struct AppRouting(Mutex<State>);
+    pub(crate) struct AppRouting(Mutex<State>, AtomicU64);
 
     pub(in crate::control) struct Decision {
+        generation: u64,
         owner: Arc<Owner>,
         action: AppAction,
         pub(in crate::control) stop: Arc<CloseSignal>,
@@ -353,6 +353,15 @@ pub(crate) mod app {
         routes: Arc<AppRouting>,
         id: u64,
         pub(in crate::control) decision: Arc<Decision>,
+    }
+
+    impl AppFlow {
+        // Replacement publishes before resolving owners. Do not wait for that lookup
+        // or acquire the UID publication mutex under a packet scope lock.
+        pub(in crate::control) fn current(&self) -> bool {
+            !self.decision.stop.is_closing()
+                && self.decision.generation == self.routes.1.load(Ordering::Acquire)
+        }
     }
 
     impl Drop for AppFlow {
@@ -456,6 +465,7 @@ pub(crate) mod app {
                         state.next += 1;
                         let id = state.next;
                         let decision = Arc::new(Decision {
+                            generation: self.1.load(Ordering::Relaxed),
                             owner,
                             action,
                             stop: CloseSignal::new(),
@@ -482,10 +492,10 @@ pub(crate) mod app {
             let policy = policy.map(Arc::new);
             let (generation, previous) = {
                 let mut state = self.0.lock();
-                state.generation += 1;
+                let generation = self.1.fetch_add(1, Ordering::Release) + 1;
                 state.policy = policy.clone();
                 (
-                    state.generation,
+                    generation,
                     state.active.values().cloned().collect::<Vec<_>>(),
                 )
             };

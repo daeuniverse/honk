@@ -1470,8 +1470,7 @@ impl PacketEndpoints {
                 if self.shared.bare
                     && let Some((_, mut flow)) = scope.poll_accept()
                 {
-                    flow.decide_syn(
-                        false,
+                    flow.drop_syn(
                         self.shared.admission_open()
                             && !self.sender.is_closed()
                             && !self.shared.tcp_slots.is_closed(),
@@ -1485,8 +1484,8 @@ impl PacketEndpoints {
             let Some((_, mut flow)) = scope.poll_accept() else {
                 break;
             };
-            if self.shared.bare && flow.fund_bare().is_none() {
-                flow.decide_syn(false, self.shared.admission_open());
+            if self.shared.bare && flow.fund_bare(&self.shared.shutdown).is_none() {
+                flow.drop_syn(self.shared.admission_open());
                 continue;
             }
             permit.send(Work::Tcp(flow, slot, auxiliary.cloned()));
@@ -2026,7 +2025,6 @@ impl EndpointRuntime {
                         } else { (flow, permit) };
                         let mut auxiliary = auxiliary;
                         let bare = flow.bare.is_some();
-                        let shutdown = Arc::clone(&self.shared.shutdown);
                         let owner = flow.direct_relay_runtime()
                             .filter(|_| !bare && auxiliary.is_none())
                             .and_then(|owner| owner.with_completion_credit(&self.shared.budget));
@@ -2084,7 +2082,7 @@ impl EndpointRuntime {
                                             let (handle, mut admission, mut flow) = admit();
                                             async move {
                                                 let _buffers = if bare {
-                                                    let Some(pair) = flow.open_bare(&mut admission, &shutdown) else { return };
+                                                    let Some(pair) = flow.prepare_bare(&mut admission) else { return };
                                                     Some(pair)
                                                 } else { None };
                                                 if let Err(error) = handle.serve_packet_connection(flow, None).await {
@@ -2103,7 +2101,7 @@ impl EndpointRuntime {
                                 self.shared.stats.record_tcp_capacity_rejection();
                             }
                             if bare {
-                                flow.decide_syn(false, error.kind() == io::ErrorKind::OutOfMemory && self.shared.admission_open());
+                                flow.drop_syn(error.kind() == io::ErrorKind::OutOfMemory && self.shared.admission_open());
                             } else {
                                 flow.abort();
                             }
@@ -2224,7 +2222,6 @@ impl EndpointRuntime {
         let mut pending = Some((flow, permit));
         let result = (|| {
             let stream = &pending.as_ref().unwrap().0;
-            let shutdown = Arc::clone(&self.shared.shutdown);
             let credits = if stream.bare.is_some() {
                 None
             } else {
@@ -2256,8 +2253,7 @@ impl EndpointRuntime {
                         let (completion, copy, _sniff) = match credits {
                             Some((completion, copy)) => (Some(completion), copy, None),
                             None => {
-                                let Some((copy, sniff)) = flow.open_bare(&mut admission, &shutdown)
-                                else {
+                                let Some((copy, sniff)) = flow.prepare_bare(&mut admission) else {
                                     return;
                                 };
                                 (None, copy, Some(sniff))
@@ -2289,7 +2285,7 @@ impl EndpointRuntime {
             }
             let flow = &mut pending.as_mut().unwrap().0;
             if flow.bare.is_some() {
-                flow.decide_syn(false, false);
+                flow.drop_syn(false);
             } else {
                 flow.abort();
             }

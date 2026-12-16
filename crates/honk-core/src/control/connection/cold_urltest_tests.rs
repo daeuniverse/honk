@@ -231,6 +231,7 @@ async fn tcp_carrier_capacity_is_terminal_without_health_demotion() {
         )
         .await
         .unwrap()
+        .0
         .expect("a missing handler must not veto the sibling");
     assert_eq!(winner.index, 1);
     drop(winner);

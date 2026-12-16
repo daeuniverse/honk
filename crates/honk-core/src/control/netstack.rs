@@ -268,6 +268,13 @@ struct Shared {
     _metadata: MemoryReservation,
 }
 
+// Only TcpNew installs this stamp. A retransmission and a queued application
+// must both spend the original SYN's time, on the original network.
+enum BareSyn {
+    Pending(Instant, honk_outbound::util::NetworkEpoch),
+    Held(Instant, honk_outbound::util::NetworkEpoch),
+}
+
 struct FlowSlot {
     id: FlowId,
     client: SocketAddr,
@@ -282,6 +289,7 @@ struct FlowSlot {
     tx: Option<Waker>,
     retire: Option<(u64, Waker)>,
     callback: Option<RetirementCallback>,
+    syn: Option<BareSyn>,
     accepted: bool,
     rx_admitted: bool,
     routing: Option<super::packet_endpoint::EndpointAdmission>,
@@ -306,6 +314,7 @@ impl FlowSlot {
             tx: None,
             retire: None,
             callback: None,
+            syn: None,
             accepted: false,
             rx_admitted: false,
             routing: None,
@@ -1520,10 +1529,15 @@ impl ProtocolCore {
     }
 
     fn accept(stack: &mut Stack, id: FlowId) -> bool {
+        Self::accept_when(stack, id, honk_netstack::AcceptWhen::Now)
+    }
+
+    fn accept_when(stack: &mut Stack, id: FlowId, when: honk_netstack::AcceptWhen) -> bool {
         stack
             .tcp_accept(
                 id,
                 AcceptOpts {
+                    when,
                     keepalive: Some(honk_netstack::Keepalive {
                         idle: sockets::CLIENT_KEEPALIVE_IDLE,
                         interval: sockets::CLIENT_KEEPALIVE_INTERVAL,

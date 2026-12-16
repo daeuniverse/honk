@@ -534,6 +534,9 @@ impl ControlPlaneHandle {
                     if let Some(worker) = worker.as_deref_mut() {
                         worker.release_copy_credit();
                     }
+                    if let Some(stream) = flow.bare_stream() {
+                        stream.decide_syn(None, || true)?;
+                    }
                     flow.serve_dns(&self.dns_controller, client_addr, original_dst, auxiliary)
                         .await?;
                     terminal = Some(TcpTerminal::DnsInterceptCompleted);
@@ -629,6 +632,9 @@ impl ControlPlaneHandle {
                 let sniff_result = if skip_sniff {
                     sniffing::SniffResult::unknown()
                 } else {
+                    if let Some(stream) = flow.bare_stream() {
+                        stream.decide_syn(None, || true)?;
+                    }
                     flow.sniff().await?
                 };
                 if auxiliary.is_some_and(|binding| !binding.is_active()) {
@@ -693,6 +699,7 @@ impl ControlPlaneHandle {
                 }
                 let src_mac = packet_mac.or(conn_info.mac);
                 let mut admitted_mode = None;
+                let mut syn_mode = None;
                 let mut _routing_memory = None;
                 let (mut route, rule_generation) = if let Some(mut snapshot) = pinned_route {
                     if !flow.is_kernel() {
@@ -704,6 +711,9 @@ impl ControlPlaneHandle {
                             (observation.is_recording(), flow.packet_memory_budget()),
                         )
                         .await?;
+                    }
+                    if skip_sniff && flow.bare_stream().is_some() {
+                        syn_mode = snapshot.mode_state;
                     }
                     admitted_mode = Some(snapshot.mode);
                     _routing_memory = snapshot.memory;
@@ -719,6 +729,12 @@ impl ControlPlaneHandle {
                         observation.is_recording(),
                     )
                 };
+                // AppDirect supplies a terminal matched Direct decision. Rule fallback
+                // has no match, even though its accounting slot is a real rule index.
+                let positive_direct = syn_mode
+                    .as_ref()
+                    .is_some_and(crate::mode::ModeState::is_direct)
+                    || (route.outbound == "direct" && route.matched_rule.is_some());
                 let rule_traffic = route.rule_traffic(rule_generation);
                 observation.routed(&mut route);
                 let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
@@ -817,6 +833,35 @@ impl ControlPlaneHandle {
                     };
                     observation.observe_tcp_plan(selection_observer.as_ref(), select)
                 };
+                let current = || {
+                    self.published.routing_current(&published)
+                        && !runtime_generation.is_shutdown()
+                        && syn_mode.as_ref().is_none_or(|pinned| {
+                            self.mode_state
+                                .as_ref()
+                                .and_then(|m| m.try_read())
+                                .is_some_and(|now| *now == *pinned)
+                        })
+                };
+                // Inspect the actual selection before truncation. Never infer the
+                // builtin from the winning leaf of a group, chain or retry.
+                let held = if skip_sniff && let Some(stream) = flow.bare_stream() {
+                    let defer = positive_direct
+                        && mode_builtin == Some(OutboundIndex::Direct)
+                        && domain.is_none()
+                        && stream.local_addr() == original_dst
+                        && plan.mode == SelectionPlanMode::Authoritative
+                        && matches!(plan.candidates.as_slice(), [sole] if sole.feedback.is_none()
+                        && sole.target.node.id == honk_config::config::DIRECT_NODE_ID
+                        && self.proxy_registry.can_handoff_packet_direct(&runtime_generation, &sole.target));
+                    stream.decide_syn(
+                        defer
+                            .then_some(overall_dial_timeout.min(connect_timeout.saturating_mul(3))),
+                        current,
+                    )?
+                } else {
+                    None
+                };
                 let cold_urltest = plan.mode == SelectionPlanMode::ColdUrlTest;
                 retain_tcp_candidates(&mut plan.candidates, if cold_urltest { 3 } else { 1 }, None);
 
@@ -866,7 +911,8 @@ impl ControlPlaneHandle {
                         Some(false),
                     );
                 }
-                let dial_deadline = tokio::time::Instant::now() + overall_dial_timeout;
+                let dial_deadline =
+                    held.unwrap_or_else(|| tokio::time::Instant::now() + overall_dial_timeout);
                 let health_ipver = plan.health_family;
                 let race = async |plan: &ResolvedScorePlan,
                                   deadline,
@@ -894,8 +940,41 @@ impl ControlPlaneHandle {
                     dial.await
                 };
                 let raced = race(&plan, dial_deadline, cold_urltest, &observation).await;
+                #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+                crate::control::packet_endpoint::tests::tcp_budget::bare::after_race(original_dst)
+                    .await;
+                if held.is_some() {
+                    use dial::DialFailure;
+                    use honk_netstack::{Refuse, StreamError};
+                    use honk_outbound::util::DirectConnectFailure;
+                    let outcome = match &raced {
+                        Ok((Some(_), _)) => Ok(()),
+                        Ok((
+                            None,
+                            Some(DialFailure::Direct(DirectConnectFailure::Unreachable)),
+                        )) => Err(Refuse::IcmpUnreachable),
+                        Ok((None, Some(DialFailure::Direct(DirectConnectFailure::Refused)))) => {
+                            Err(Refuse::Rst)
+                        }
+                        _ => Err(Refuse::Drop),
+                    };
+                    // The worker cannot attach in SynReceived. Publish neither
+                    // admission nor a connected observation if the commit lost.
+                    if let Err(reason) = flow.bare_stream().unwrap().finish_syn(outcome, current) {
+                        terminal = Some(
+                            if matches!(reason, StreamError::TimedOut)
+                                && matches!(raced, Ok((None, Some(DialFailure::Deadline))))
+                            {
+                                TcpTerminal::DialFailed
+                            } else {
+                                TcpTerminal::IntentionalRetirement
+                            },
+                        );
+                        return Ok(());
+                    }
+                }
                 let (winner, row) = match raced {
-                    Ok(Some(winner)) => {
+                    Ok((Some(winner), _)) => {
                         let row = plan.candidates.swap_remove(winner.index);
                         (winner, row)
                     }
@@ -903,9 +982,10 @@ impl ControlPlaneHandle {
                         drop(outbound_guard);
                         return Err(error);
                     }
-                    Ok(None) => {
+                    Ok((None, _)) => {
                         let mut retried = None;
-                        if !cold_urltest
+                        if held.is_none()
+                            && !cold_urltest
                             && let [failed] = plan.candidates.as_slice()
                             && (matches!(mode_constraint, OutboundConstraint::Any)
                                 || (kernel_group == Some(outbound_name.as_str())
@@ -963,7 +1043,7 @@ impl ControlPlaneHandle {
                             if !plan.candidates.is_empty() {
                                 retried =
                                     match race(&plan, retry_deadline, false, &observation).await {
-                                        Ok(retry) => retry.map(|winner| {
+                                        Ok((retry, _)) => retry.map(|winner| {
                                             let row = plan.candidates.swap_remove(winner.index);
                                             (winner, row)
                                         }),

@@ -5,11 +5,14 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use honk_datapath::ScopeId;
-use honk_netstack::{FlowId, MemoryReservation, StreamError, SynInfo};
+use honk_netstack::{
+    AcceptWhen, FlowId, MAX_DEFERRED, MemoryReservation, Refuse, StreamError, SynInfo,
+};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::{
-    PacketScope, RetirementCallback, WaitFor, Waiter, capacity, closed, displace_waker, register,
+    BareSyn, PacketScope, RetirementCallback, WaitFor, Waiter, capacity, closed, displace_waker,
+    register,
 };
 #[cfg(target_os = "linux")]
 use super::{
@@ -246,33 +249,147 @@ impl FlowIo {
         drop(registrations);
     }
 
-    // Only the owner of an undecided bare Work may decide this gate. The
-    // protocol keeps timed-out Pending handles with a sticky error until close.
-    pub(in crate::control) fn decide_syn(&mut self, accept: bool, capacity: bool) -> bool {
-        let opened = self.scope.0.with(|inner| {
+    // Capacity is charged only before the funded application owns this SYN.
+    pub(in crate::control) fn drop_syn(&mut self, capacity: bool) {
+        self.scope.0.with(|inner| {
             if self.binding != self.scope.binding() || inner.custody.closing {
-                return false;
+                return;
             }
-            let Some(stack) = &mut inner.protocol.stack else {
-                return false;
-            };
-            if stack.accepting()
-                && stack.tcp_state(self.id) == Some(honk_netstack::TcpState::SynReceived)
-            {
-                if accept {
-                    return super::ProtocolCore::accept(stack, self.id);
-                }
-                if capacity && let Some(stats) = &inner.bare_stats {
+            if let Some(stack) = &mut inner.protocol.stack {
+                if capacity
+                    && stack.accepting()
+                    && stack.tcp_state(self.id) == Some(honk_netstack::TcpState::SynReceived)
+                    && let Some(stats) = &inner.bare_stats
+                {
                     stats.record_pre_accept_drop();
                 }
+                stack.tcp_refuse(self.id, Refuse::Drop);
             }
-            stack.tcp_refuse(self.id, honk_netstack::Refuse::Drop);
-            false
-        }) == Some(true);
-        if !opened {
-            self.close();
-        }
-        opened
+        });
+        self.close();
+    }
+
+    // SynReceived alone cannot distinguish Pending, Held and an unsent SYN-ACK.
+    // Only the successful Deferred transition leaves a consumable Held stamp.
+    fn with_syn<R>(
+        &self,
+        current: impl FnOnce() -> bool,
+        decide: impl FnOnce(
+            &mut honk_netstack::Stack,
+            &mut Option<BareSyn>,
+            std::time::Instant,
+        ) -> Option<R>,
+    ) -> Option<R> {
+        let bare = self.bare.as_ref()?;
+        self.scope
+            .0
+            .with(|inner| {
+                if !self.open
+                    || self.binding != self.scope.binding()
+                    || inner.custody.closing
+                    || inner.custody.finished
+                    || inner.custody.aborted
+                {
+                    return None;
+                }
+                let core = &mut inner.protocol;
+                let index = core.slot_index(self.id)?;
+                let slot = core.slots[index].as_mut()?;
+                if !slot.accepted
+                    || !slot.app_open
+                    || slot.close_pending
+                    || slot.retiring
+                    || slot.callback.is_none()
+                {
+                    return None;
+                }
+                let epoch = match slot.syn.as_ref()? {
+                    BareSyn::Pending(_, epoch) | BareSyn::Held(_, epoch) => *epoch,
+                };
+                let stack = core.stack.as_mut()?;
+                let now = tokio::time::Instant::now().into_std();
+                stack.handle_timeout(now);
+                if !stack.accepting() {
+                    return None;
+                }
+                // The driver may already have run the Held timer. Only its sticky
+                // timeout may pass through the same ownership checks as a live SYN.
+                match stack.tcp_state(self.id)? {
+                    honk_netstack::TcpState::SynReceived => {}
+                    honk_netstack::TcpState::Closed
+                        if matches!(slot.syn, Some(BareSyn::Held(until, _)) if now >= until)
+                            && matches!(
+                                stack.tcp_peek_rx(self.id, 0),
+                                Err(StreamError::TimedOut)
+                            ) => {}
+                    _ => return None,
+                }
+                let result = epoch
+                    .with_current(|| {
+                        if !current() || !bare.current() {
+                            return None;
+                        }
+                        decide(stack, &mut slot.syn, now)
+                    })
+                    .ok()
+                    .flatten();
+                if result.is_none() {
+                    stack.tcp_refuse(self.id, Refuse::Drop);
+                }
+                result
+            })
+            .flatten()
+    }
+
+    pub(in crate::control) fn decide_syn(
+        &self,
+        budget: Option<std::time::Duration>,
+        current: impl FnOnce() -> bool,
+    ) -> io::Result<Option<tokio::time::Instant>> {
+        self.with_syn(current, |stack, gate, now| {
+            let BareSyn::Pending(at, epoch) = gate.take()? else {
+                return None;
+            };
+            let until = at + budget.unwrap_or(MAX_DEFERRED).min(MAX_DEFERRED);
+            if tokio::time::Instant::now().into_std() >= until {
+                return None;
+            }
+            let when = match budget {
+                None => AcceptWhen::Now,
+                Some(_) => AcceptWhen::Deferred {
+                    deadline: until - now,
+                },
+            };
+            super::ProtocolCore::accept_when(stack, self.id, when).then(|| {
+                budget.map(|_| {
+                    *gate = Some(BareSyn::Held(until, epoch));
+                    until.into()
+                })
+            })
+        })
+        .ok_or_else(closed)
+    }
+
+    pub(in crate::control) fn finish_syn(
+        &self,
+        result: Result<(), Refuse>,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), StreamError> {
+        self.with_syn(current, |stack, gate, _| {
+            let BareSyn::Held(until, _) = gate.take()? else {
+                return None;
+            };
+            if tokio::time::Instant::now().into_std() >= until {
+                stack.tcp_refuse(self.id, Refuse::Drop);
+                return Some(Err(StreamError::TimedOut));
+            }
+            match result {
+                Ok(()) => stack.tcp_complete(self.id).ok()?,
+                Err(how) => stack.tcp_refuse(self.id, how),
+            }
+            Some(Ok(()))
+        })
+        .unwrap_or(Err(StreamError::Closed))
     }
 
     #[cfg(packet_datapath)]

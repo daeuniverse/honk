@@ -33,6 +33,7 @@ const REFILL_DOMAIN: usize = 253;
 // One pre-funded cell shared only by the original stream and its exact
 // callback. Never retain the scope or application buffers in the callback.
 pub(in crate::control) struct BareTcp {
+    shutdown: Arc<ShutdownIntent>,
     #[cfg(all(feature = "embedded", packet_datapath))]
     pub(super) app: parking_lot::Mutex<(Option<uid::app::AppFlow>, MemoryReservation)>,
     launch: Option<((MemoryReservation, MemoryReservation), MemoryReservation)>,
@@ -48,6 +49,18 @@ impl std::fmt::Debug for BareTcp {
 }
 
 impl BareTcp {
+    pub(in crate::control) fn current(&self) -> bool {
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if !self
+            .app
+            .try_lock()
+            .is_some_and(|app| app.0.as_ref().is_some_and(uid::app::AppFlow::current))
+        {
+            return false;
+        }
+        !self.shutdown.requested()
+    }
+
     fn finish(&self) {
         if let Some(completion) = self.ack.lock().take() {
             completion.finish();
@@ -60,7 +73,7 @@ impl BareTcp {
 }
 
 impl FlowIo {
-    pub(in crate::control) fn fund_bare(&mut self) -> Option<()> {
+    pub(in crate::control) fn fund_bare(&mut self, shutdown: &Arc<ShutdownIntent>) -> Option<()> {
         let reserve = |n| self.try_reserve_memory(n);
         let buffers = (
             reserve(relay::COPY_BUFFER_MEMORY)?,
@@ -69,6 +82,7 @@ impl FlowIo {
         let callback = reserve(size_of::<(Arc<BareTcp>, TcpLifetime)>())?;
         let bytes = size_of::<BareTcp>() + 2 * size_of::<usize>() + REFILL_DOMAIN;
         self.bare = Some(Arc::new(BareTcp {
+            shutdown: Arc::clone(shutdown),
             #[cfg(all(feature = "embedded", packet_datapath))]
             app: parking_lot::Mutex::new((None, reserve(uid::app::FLOW_BYTES)?)),
             launch: Some((buffers, callback)),
@@ -80,10 +94,9 @@ impl FlowIo {
     }
 
     // First poll, after TaskRegistry owns both the real future charge and slot.
-    pub(in crate::control) fn open_bare(
+    pub(in crate::control) fn prepare_bare(
         &mut self,
         admission: &mut TcpAdmissionGuard,
-        shutdown: &ShutdownIntent,
     ) -> Option<(MemoryReservation, MemoryReservation)> {
         let bare = self.bare.as_mut()?;
         let (buffers, credit) = Arc::get_mut(bare)?.launch.take()?;
@@ -93,8 +106,11 @@ impl FlowIo {
             let _lifetime = lifetime;
             bare.finish();
         });
-        self.decide_syn(installed.is_ok() && !shutdown.requested(), false)
-            .then_some(buffers)
+        if installed.is_err() || self.bare.as_ref()?.shutdown.requested() {
+            self.drop_syn(false);
+            return None;
+        }
+        Some(buffers)
     }
 }
 
@@ -215,6 +231,10 @@ impl TcpFlow {
 
     pub(super) fn packet_source(&self) -> Option<&crate::control::netstack::SourceWork> {
         self.packet_stream().and_then(FlowIo::packet_source)
+    }
+
+    pub(super) fn bare_stream(&self) -> Option<&FlowIo> {
+        self.packet_stream().filter(|s| s.bare.is_some())
     }
 
     pub(super) fn packet_memory_budget(&self) -> Option<&Arc<MemoryBudget>> {

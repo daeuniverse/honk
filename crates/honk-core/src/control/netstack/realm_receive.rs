@@ -116,11 +116,19 @@ impl Inner {
             {
                 stats.record_pre_accept_drop();
             }
-            if let Some(routing) = routing
+            if (routing.is_some() || self.bare_stats.is_some())
                 && let honk_netstack::ReceiveOutcome::TcpNew(id) = report.outcome
             {
                 let vacant = self.protocol.slots.iter().position(Option::is_none);
-                self.bind_new_flow(id, &report, Some(routing), vacant, None);
+                self.bind_new_flow(id, &report, routing, vacant, None);
+                if self.bare_stats.is_some()
+                    && let Some(index) = vacant
+                {
+                    self.protocol.slots[index].as_mut().unwrap().syn = Some(BareSyn::Pending(
+                        ingress_at,
+                        honk_outbound::util::current_network_epoch(),
+                    ));
+                }
             }
             return (rx, report);
         }

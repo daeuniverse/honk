@@ -232,7 +232,56 @@ pub(crate) async fn connect_marked_addr_observed(
     result
 }
 
+/// A target failure reported by connect(2) or SO_ERROR, not by socket setup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DirectConnectFailure {
+    Unreachable,
+    Refused,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+struct DirectConnectNote {
+    target: SocketAddr,
+    failure: DirectConnectFailure,
+    source: io::Error,
+}
+
+impl DirectConnectFailure {
+    /// Only for the direct socket's connect result, never bind, protection or readiness.
+    pub fn annotate(target: SocketAddr, error: io::Error) -> io::Error {
+        let errno = error.raw_os_error();
+        let source = crate::socket_error::PhysicalSocketError::annotate(target.ip(), error);
+        let failure = match errno {
+            Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN | libc::EHOSTDOWN) => {
+                Self::Unreachable
+            }
+            Some(libc::ECONNREFUSED) => Self::Refused,
+            _ => return source,
+        };
+        io::Error::new(
+            source.kind(),
+            DirectConnectNote {
+                target,
+                failure,
+                source,
+            },
+        )
+    }
+
+    pub fn extract(target: SocketAddr, error: &anyhow::Error) -> Option<Self> {
+        if has_socket_protection_error(error) {
+            return None;
+        }
+        let note = crate::proxy::find_cause::<DirectConnectNote>(error.as_ref())?;
+        (note.target == target).then_some(note.failure)
+    }
+}
+
 fn tcp_connect_error(peer: TcpPeer, addr: SocketAddr, error: io::Error) -> io::Error {
+    if peer == TcpPeer::Direct {
+        return DirectConnectFailure::annotate(addr, error);
+    }
     let error = if peer == TcpPeer::Resolver {
         error
     } else {
@@ -478,6 +527,54 @@ pub async fn udp_marked_bind(bind_addr: SocketAddr) -> io::Result<tokio::net::Ud
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_connect_failure_requires_the_original_syscall_and_target() {
+        use DirectConnectFailure::{Refused, Unreachable};
+        let dst = SocketAddr::from(([192, 0, 2, 8], 443));
+        for (errno, expected) in [
+            (libc::ENETUNREACH, Some(Unreachable)),
+            (libc::EHOSTUNREACH, Some(Unreachable)),
+            (libc::ENETDOWN, Some(Unreachable)),
+            (libc::EHOSTDOWN, Some(Unreachable)),
+            (libc::ECONNREFUSED, Some(Refused)),
+            (libc::EACCES, None),
+            (libc::EPERM, None),
+            (libc::EINVAL, None),
+            (libc::EADDRNOTAVAIL, None),
+            (libc::EAFNOSUPPORT, None),
+            (libc::EMSGSIZE, None),
+            (libc::ETIMEDOUT, None),
+            (libc::EMFILE, None),
+            (libc::ENOMEM, None),
+        ] {
+            let raw = || io::Error::from_raw_os_error(errno);
+            let extract =
+                |e| DirectConnectFailure::extract(dst, &anyhow::Error::new(e).context("dial"));
+            let error = tcp_connect_error(TcpPeer::Direct, dst, raw());
+            assert_eq!(error.kind(), raw().kind());
+            assert_eq!(error.to_string(), raw().to_string());
+            assert_eq!(
+                crate::socket_error::PhysicalSocketError::extract(&error),
+                crate::socket_error::PhysicalSocketError::from_syscall(dst.ip(), &raw())
+            );
+            assert_eq!(extract(error), expected);
+            assert_eq!(extract(raw()), None);
+            assert_eq!(extract(tcp_connect_error(TcpPeer::Proxy, dst, raw())), None);
+            assert_eq!(
+                extract(tcp_connect_error(TcpPeer::Resolver, dst, raw())),
+                None
+            );
+            assert_eq!(
+                extract(tcp_connect_error(
+                    TcpPeer::Direct,
+                    SocketAddr::new(dst.ip(), 80),
+                    raw()
+                )),
+                None
+            );
+        }
+    }
 
     #[test]
     fn udp_bind_keeps_ipv6_only_unless_dual_stack_is_requested() {

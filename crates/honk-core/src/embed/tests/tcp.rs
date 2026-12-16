@@ -447,11 +447,14 @@ mod app {
             .await
             .unwrap_or_else(|_| panic!("missing TUN response for {proto}/{port}"))
         }
-        async fn connect(&mut self, port: u16, dst: SocketAddr, bytes: &[u8]) -> u32 {
+        async fn syn(&self, port: u16, dst: SocketAddr) {
             self.fd
                 .send(&tcp_packet(port, dst, 100, 0, tcp::SYN, b""))
                 .await
                 .unwrap();
+        }
+        async fn connect(&mut self, port: u16, dst: SocketAddr, bytes: &[u8]) -> u32 {
+            self.syn(port, dst).await;
             let (syn, _) = tcp::parse(&self.recv(6, port).await).unwrap();
             assert_eq!(
                 (syn.flags & (tcp::SYN | tcp::ACK), syn.ack),
@@ -893,12 +896,11 @@ mod app {
         // Valid DNS from A reaches physical admission, not the local rejector.
         tun.send(42001, dst, &query).await;
         tun.purpose(AppDirect).await;
-        tun.connect(42001, dst, &frame).await;
+        tun.syn(42001, dst).await;
         tun.purpose(AppDirect).await;
         tun.send(43001, udp.local_addr().unwrap(), b"refused").await;
         tun.purpose(AppDirect).await;
-        tun.connect(43001, tcp.local_addr().unwrap(), b"refused")
-            .await;
+        tun.syn(43001, tcp.local_addr().unwrap()).await;
         tun.purpose(AppDirect).await;
         let mut buf = [0; 1500];
         tokio::select! {

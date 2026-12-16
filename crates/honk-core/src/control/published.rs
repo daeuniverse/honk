@@ -58,6 +58,13 @@ impl PublishedGenerationHandle {
         Arc::clone(&self.0.read())
     }
 
+    // A passive-open commit cannot wait for publication under the packet scope lock.
+    pub(super) fn routing_current(&self, pinned: &PublishedGeneration) -> bool {
+        self.0
+            .try_read()
+            .is_some_and(|p| p.same_routing_identity(pinned))
+    }
+
     pub fn downgrade(&self) -> WeakPublishedGeneration {
         WeakPublishedGeneration(Arc::downgrade(&self.0))
     }
