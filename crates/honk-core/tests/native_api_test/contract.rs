@@ -14,7 +14,7 @@ use serde_json::Value;
 // read_only_reason, provider HTTP status, geodata cron schedules, Score detail, group TCP/UDP affinity,
 // full-detail connection src_mac with a shared mac filter, bare TUN TCP admission,
 // static preview fields and bounded node batches with per-attempt timeouts and group expansion errors.
-// Local fixture SHA-256: 03911fe2a825c77c92cfb127b3778fbe2ade239fdba2ebcf248651816b13d0cb.
+// Local fixture SHA-256: 16ba1c928b18c17ddde52e8be1eb92237230e860968b04daaf75da4cf9885168.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 
@@ -359,6 +359,82 @@ fn check_value(label: &str, pointer: &str, instance: &Value) {
         "contract: {label}: {}\nvalue: {instance}",
         errors.join("; ")
     );
+}
+
+#[test]
+fn revision_sources_and_detail_files_share_a_named_schema() {
+    use serde_json::json;
+    let schemas = &DOCUMENT["components"]["schemas"];
+    let source = &schemas["HonkRevisionSource"];
+    assert_eq!(source["type"], "object");
+    assert_eq!(source["required"], json!(["path", "sha256"]));
+    let reference = "#/components/schemas/HonkRevisionSource";
+    assert_eq!(
+        schemas["HonkRevision"]["properties"]["sources"]["items"]["$ref"],
+        reference
+    );
+    let files = &schemas["HonkRevisionDetail"]["allOf"][1]["properties"]["files"];
+    assert_eq!(files["items"]["allOf"][0]["$ref"], reference);
+
+    let pointer = "/components/schemas/HonkRevisionDetail";
+    let hash = "a".repeat(64);
+    let detail = json!({
+        "revision": 1, "parent": null, "restored_from": null, "name": null,
+        "created_at": "2026-01-01T00:00:00Z", "principal": "control", "origin": "import",
+        "content_sha256": hash, "bytes": 4,
+        "sources": [{"path": "main.dae", "sha256": hash}],
+        "files": [{"path": "main.dae", "sha256": hash, "parent": null, "content": "# ok"}]
+    });
+    check_value("revision detail", pointer, &detail);
+    let validator = VALIDATORS.lock().unwrap()[pointer].clone();
+    for key in ["sources", "files"] {
+        for field in ["path", "sha256"] {
+            let mut missing = detail.clone();
+            missing[key][0].as_object_mut().unwrap().remove(field);
+            assert!(!validator.is_valid(&missing), "{key} without {field}");
+        }
+        let mut malformed = detail.clone();
+        malformed[key][0]["sha256"] = json!("bad");
+        assert!(!validator.is_valid(&malformed));
+    }
+}
+
+#[test]
+fn node_detail_health_items_extend_health_observation_with_history() {
+    use serde_json::json;
+    // The outer Node also constrains health. Validate the item directly, as code generators see it.
+    let pointer = "/components/schemas/NodeDetail/allOf/1/properties/health/items";
+    let parts = &DOCUMENT.pointer(pointer).unwrap()["allOf"];
+    assert_eq!(parts[0]["$ref"], "#/components/schemas/HealthObservation");
+    assert_eq!(parts[1]["required"], json!(["history"]));
+    let at = "2026-01-01T00:00:00Z";
+    let health = json!({
+        "transport": "tcp", "purpose": "data", "ip_version": "ipv4", "warmth": "warm",
+        "measurement": "tcp_connect", "sample_source": "probe", "state": "healthy",
+        "latency_ms": 12, "moving_avg_ms": 12, "avg10_ms": 12, "observed_at": at, "error": null,
+        "history": [{"observed_at": at, "latency_ms": 12}]
+    });
+    check_value("node detail health", pointer, &health);
+    check_value(
+        "node detail",
+        "/components/schemas/NodeDetail",
+        &json!({
+            "id": "n1", "name": "node", "protocol": "socks5", "server": "node.invalid", "port": 443,
+            "tls": false, "hops": null, "subscription_tag": null, "group_ids": [], "health": [health]
+        }),
+    );
+    let validator = VALIDATORS.lock().unwrap()[pointer].clone();
+    for field in health.as_object().unwrap().keys() {
+        let mut missing = health.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(!validator.is_valid(&missing), "health without {field}");
+    }
+    let mut incomplete = health;
+    incomplete["history"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("latency_ms");
+    assert!(!validator.is_valid(&incomplete));
 }
 
 #[test]

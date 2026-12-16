@@ -7924,6 +7924,12 @@ components:
                 Cache-Control: no-store
                 X-Content-Type-Options: nosniff
   schemas:
+    HonkRevisionSource:
+      type: object
+      required: [path, sha256]
+      properties:
+        path: {type: string}
+        sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
     HonkRevision:
       type: object
       required: [revision, parent, restored_from, name, created_at, principal, origin, content_sha256, bytes, sources]
@@ -7942,12 +7948,7 @@ components:
         bytes: {$ref: '#/components/schemas/SafeUInt'}
         sources:
           type: array
-          items:
-            type: object
-            required: [path, sha256]
-            properties:
-              path: {type: string}
-              sha256: {type: string, pattern: '^[0-9a-f]{64}$'}
+          items: {$ref: '#/components/schemas/HonkRevisionSource'}
     HonkRevisionList:
       type: object
       required: [active, max_revisions, revisions]
@@ -7968,7 +7969,7 @@ components:
               minItems: 1
               items:
                 allOf:
-                  - {$ref: '#/components/schemas/HonkRevision/properties/sources/items'}
+                  - {$ref: '#/components/schemas/HonkRevisionSource'}
                   - type: object
                     required: [parent, content]
                     properties:
@@ -10875,19 +10876,21 @@ components:
             health:
               type: array
               items:
-                type: object
-                required: [history]
-                properties:
-                  history:
-                    type: array
-                    maxItems: 10
-                    description: Successful latency samples for this key in retention order, oldest first; not a failure log.
-                    items:
-                      type: object
-                      required: [observed_at, latency_ms]
-                      properties:
-                        observed_at: {$ref: '#/components/schemas/Timestamp'}
-                        latency_ms: {type: number, minimum: 0}
+                allOf:
+                  - $ref: '#/components/schemas/HealthObservation'
+                  - type: object
+                    required: [history]
+                    properties:
+                      history:
+                        type: array
+                        maxItems: 10
+                        description: Successful latency samples for this key in retention order, oldest first; not a failure log.
+                        items:
+                          type: object
+                          required: [observed_at, latency_ms]
+                          properties:
+                            observed_at: {$ref: '#/components/schemas/Timestamp'}
+                            latency_ms: {type: number, minimum: 0}
     NodeList:
       type: object
       required:
