@@ -1,6 +1,6 @@
 # 架構概覽
 
-`honk` 是 Linux eBPF 透明代理引擎，代理閘道器轉送的流量和本機發起的流量。專案處於實驗性 alpha 階段，以 `GPL-3.0-only` 授權，儲存庫為 `daeuniverse/honk`。
+`honk` 是處理閘道器與本機流量的 Linux 透明代理引擎，預設使用 TC/eBPF 擷取，也可明確選擇 XDP 或 TUN 封包後端。專案目前為實驗性 alpha，採用 `GPL-3.0-only` 授權，儲存庫為 `daeuniverse/honk`。
 
 `honk` 的設定語法和 TC 資料路徑來自 dae，在文件宣告的範圍內與 dae 相容。出站 handler、代理群組和 Clash API 採用 sing-box 風格的設計。它是獨立實作，與兩者都有明顯差異。
 
@@ -20,30 +20,45 @@
 
 ## Crate 分工
 
-根 workspace 包含十個 crate。`honk-ebpf` 的目標是 `bpfel-unknown-none`，因此不在 workspace 內，單獨作為一個 Cargo 專案並維護自己的 `Cargo.lock`。
+根 workspace 包含十二個 crate。`honk-ebpf` 的目標是 `bpfel-unknown-none`，因此不在 workspace 內，單獨作為一個 Cargo 專案並維護自己的 `Cargo.lock`。
 
 | Crate | Workspace | 職責 |
 | --- | --- | --- |
 | `honk-config` | 成員 | 共享設定模型、dae 語法解析器、include 處理、分享連結解析和訂閱解碼。 |
+| `honk-matcher` | 成員 | 共享網域、IP、geodata、LPM 與謂詞求值演算法；語法、I/O 與診斷由呼叫端負責。 |
+| `honk-dns` | 成員 | 與傳輸無關的 DNS 策略編譯器、執行器與回應快取；socket、持久化與投影所有權留在 `honk-core`。 |
 | `honk-ebpf-common` | 成員 | 核心程式與使用者態 map 寫入端共享的 `no_std`、`#[repr(C)]` 常數和 ABI 型別。 |
 | `honk-nfqueue` | 成員 | raw `NETLINK_NETFILTER` 佇列 `320`、verdict 所有權和自有 nftables 交易。 |
+| `honk-netstack` | 成員 | sans-I/O IPv4/IPv6 TCP/UDP 堆疊，用於 WireGuard 及 scoped packet Endpoint，包括設定的 XDP/TUN；只依賴 `blake3` 與 `thiserror`。見[使用者空間網路堆疊](./netstack.md)。 |
 | `honk-io` | 成員 | 受預算限制的 UDP 批次收發與封包中繼資料。Linux 原生 XDP 工作執行緒會為自己持有的每個域分片嘗試建立一個 `io_uring`；TUN 一律使用 epoll。明確設定 `HONK_UDP_IO_BACKEND=io_uring` 後，若啟動時無法啟用，常駐程式會記錄警告並改用 epoll。執行中的請求不會移轉至其他後端。設定 `HONK_UDP_IO_BACKEND=epoll` 則完全略過 ring 建立程序。 |
+| `honk-datapath` | 成員 | 作用域身分、有限幀與描述符所有權、L2 回應標頭。 |
+| `honk-xsk` | 成員 | 已設定 daemon 與明確實驗消費端共用的 Linux XDP/AF_XDP 原語；不承諾提供延遲 DMA 釋放柵欄，也不聲稱已通過硬體驗收。 |
 | `honk-outbound` | 成員 | 協定 handler、逐節點 runtime、出站群組、健康狀態、URLTest 探測和始終編譯的 Score 評分器。 |
-| `honk-core` | 成員 | 引擎庫與二進位檔：eBPF/NFQUEUE runtime、控制面、DNS、路由、中繼和 Clash API。 |
+| `honk-core` | 成員 | 引擎庫與二進位檔：TC/eBPF、NFQUEUE、XDP 與 TUN 資料路徑、控制面、DNS、路由、中繼、Clash API、可選原生 API 與內嵌引擎。 |
 | `honk-tool` | 成員 | 用於訂閱/節點探測、資料路徑診斷、已固定 map 檢查和 geo 資源查詢的 CLI 工具箱。 |
-| `honk-ebpf` | 排除 | TC、`sk_lookup` 和 cgroup eBPF 程式；單獨建置，並在啟用真實 eBPF 時嵌入 `honk-core`。 |
+| `honk-ebpf` | 排除 | TC、Host 與 TUN eBPF 程式，以及 `sk_lookup` 與 cgroup 鉤子；單獨建置，並在啟用真實 eBPF 時嵌入 `honk-core`。 |
 
 ```mermaid
 flowchart LR
   CFG[honk-config] --> CORE[honk-core]
   CFG --> OUT[honk-outbound]
+  CFG --> DNS[honk-dns]
+  MATCH[honk-matcher] --> CORE
+  MATCH --> DNS
   COMMON[honk-ebpf-common] --> CORE
   COMMON --> OUT
   COMMON --> EBPF[honk-ebpf]
+  COMMON --> XSK[honk-xsk]
   CORE --> OUT
-  CORE --> IO[honk-io] --> NS[honk-netstack]
+  CORE --> DNS
+  CORE --> NS[honk-netstack]
+  OUT --> NS
+  CORE --> IO[honk-io] --> NS
+  OUT --> IO
+  CORE --> DP[honk-datapath] --> NS
+  CORE --> XSK --> DP
   CORE -->|optional ebpf feature| NFQ[honk-nfqueue]
-  CORE -->|build.rs embeds object| EBPF
+  CORE -->|build.rs embeds objects| EBPF
   TOOL[honk-tool] --> CFG
   TOOL --> COMMON
   TOOL --> OUT
@@ -52,7 +67,7 @@ flowchart LR
 
 共享 map 的 key、值、常數或佈局有改動時，必須同時修改 `honk-ebpf-common`、`honk-ebpf` 和 `honk-core` 的 map 寫入邏輯。
 
-`honk-config` 提供共享設定模型與解析器。它依賴的純 Rust crate 有 serde、regex、url、base64、chrono、uuid。介面位址透過 `libc` 的 `getifaddrs` 列舉，不呼叫 `ip` 子行程。
+`honk-config` 提供共享設定模型與解析器。它的相依套件包括 serde（JSON/YAML/TOML）、regex、glob、url、base64、chrono、uuid、ipnet、thiserror、tracing、parking_lot 與 http。介面位址透過 `libc` 的 `getifaddrs` 列舉，不呼叫 `ip` 子行程。
 
 - `from_file` 按副檔名選擇格式。副檔名是已知的 `.json`、`.yaml` 或 `.toml` 時，先嘗試對應格式，失敗後只在 TOML、YAML、JSON 之間退回，不會嘗試 dae。副檔名未知或缺失時，依序嘗試支援 `include` 的檔案級 dae、TOML、YAML、JSON。serde loader 是未寫入文件的相容介面，dae 才是主格式。
 - Node 單獨反序列化時，會報告因協定不相容而被忽略的欄位。這些 warning 每條只記錄一次，即使後續轉換失敗也不會遺失。診斷裡只有設定欄位名，沒有節點名稱或欄位值。`node::NodeSeed` 把 warning 寫進呼叫端提供的列表，不自己記錄日誌。`FlatNode` 仍是唯一的扁平格式配接器。
@@ -73,6 +88,8 @@ flowchart LR
 - `src/subscription.rs`、`src/types.rs`、`src/error.rs`。`src/types.rs` 裡 `NodeProtocol` 的 `Direct` 和 `Block` 留給內建節點，`Chain` 用於鏈式節點。`DialMode` 為 `ip`、`domain`、`domain+` 或 `domain++`。該檔案也定義 `SubscriptionType`、`DnsProtocol` 以及共享的 `default_true`/`parse_duration_secs` helper。`src/error.rs` 定義 `ConfigError`。
 
 ## 高層資料路徑
+
+下方圖示與封包路徑說明預設的 TC。明確的 [TUN Endpoint](./datapath.md#linux-tun-endpoint) 每個佇列使用一個 daemon 自有的 FD（1–8 個佇列），並配有 scoped Stack、canonical Router 與真實 outbound。可選 socket HostFacts 支援行程路由；Direct 建立新 dial，不具備原 socket operation 或 pre-NAT/TTL 等價性。XDP 保有獨立的實體擷取與閘道契約。
 
 ```mermaid
 flowchart TB
@@ -107,7 +124,7 @@ flowchart TB
 
 ## 執行時不變量
 
-- bypass mark 紀律：撥號、探測、DNS 上游、HTTP 下載、QUIC endpoint 和透明 listener 都會攜帶行程設定的 bypass mark。非零直連規則 mark 會替換 bypass mark 的低 30 位元，並攜帶 `CLASSIFIED_MARK`；策略路由必須使用 `0x3fffffff` 遮罩。accept 之後的 TCP socket 會清除 listener 標記；一般 host-netns `dns.bind` 入口 socket 則有意保持無標記。
+- **旁路標記紀律：** 撥號、探測、DNS 上游、HTTP 下載、QUIC endpoint 與 TC 透明 listener 攜帶行程設定的標記。TC 非零直連規則使用 `CLASSIFIED_MARK` 與帶遮罩策略路由，accept 後的 TC TCP 會清除 listener 標記。TC 與未啟用 Host 的 XDP 讓獨立 `dns.bind` 保持無標記；TUN 與 XDP Host 在 bind/listen 前設定並回讀 DNS/管理 listener 的有效標記，必要的實體出口 socket 若設定標記失敗，會傳回錯誤；DNS 與管理 listener 接受的 socket 保留 listener 標記。權限不足時拒絕啟動 TUN 或 XDP Host，不冒路由迴圈的風險。
 - Anyfrom UDP 回包：代理 UDP 和透明 53 埠的 DNS 回包，使用在 `daens` 中建立並繫結到流量原始目的位址的透明 socket。直接從 TPROXY listener 回包會暴露 `dae0` 源位址，並在返回路徑上失敗。來自其他 full-cone 來源的回覆透過僅含用戶端的 `CLIENT_REPLY_TRACK` 訊框資訊返回，不經過主機轉送。資料路徑也不會因此為用戶端隨後發往該來源的封包學到原生反向方向。
 - DNS 來源邊界：透明入口和 `dns.bind` adapter 從 socket peer 得到邏輯用戶端來源；流關聯查詢使用已通過 admission 的流的來源。快取只有在路由選出與來源無關的 scope 之後才重複使用。每個 policy generation 的網域謂詞投影仍是全域的，不區分來源。
 - UDP source 邊界：來源共享協定的重複使用按以下四項區分：沿用的 runtime、正規化後的 client、協定與 UDP path，以及 actual-peer 或 original-destination 的 reply projection。完整五元組 endpoint map 仍持有 route、token/generation 與逐 flow Score；source association 持有唯一的 receiver 和 transport health。關閉 `rprx` 時，除 VLESS 和 VMess 外各協定的 source ownership 仍可用。
@@ -123,6 +140,7 @@ flowchart TB
 - 已准入流量提供故障與速率證據。同輪探測、僅撥號模式下的實際 TCP 撥號及持續慢流可以切換勝者。TCP 復原不增加 `final` 邊，也不重送酬載。
 - 原生 Score 詳情保留實際切換、回復次數與葉節點測量值，即使排名為空也不清除。Clash 維持[相容檢視](../reference/api.md#score-驗證資訊)；兩者都不匯出 Score 目標鍵。
 - 內部與特殊流量：honk 的內部連結位址範圍 `169.254.0.0/16` 和 `fd00:686f:6e6b::/64` 永不代理。L2 廣播/群播、IPv4 廣播/群播/未指定目的位址以及 IPv6 群播會在路由或 conntrack 之前直通。
+- **TUN 所有權：** daemon 獨佔新建的非持久 link、明確位址、專用擷取 table、五條 RPDB rule、blackhole guard 與 setup receipt。操作者保持 main/WAN/LAN/NAT/firewall/forwarding 拓撲穩定。Watcher 失效會關閉 capture，但不是 root 改路的原子柵欄。正常 joined stop 最後移除自有 containment，失敗時保留 guard/rule/receipt 供精確核對清理。
 
 ## 建置 feature 與 mock 模式
 
@@ -130,14 +148,18 @@ flowchart TB
 
 | Feature | 預設 | 作用 |
 | --- | --- | --- |
-| `ebpf` | 否 | 引入 `aya`、`aya-obj`、`aya-log` 和可選 `honk-nfqueue`；`build.rs` 嵌入靜態 `honk-ebpf` 物件，使用者態在執行時編譯 policy extension。執行時要求 Linux kernel 6.12+。 |
+| `ebpf` | 否 | `legacy-tc` 的向後相容別名；啟用傳統 TC/NFQUEUE 與 `packet-ebpf`。`build.rs` 嵌入 TC、Host 與 TUN 物件，使用者態在執行時編譯 policy extension。TC loader 執行時要求 Linux kernel 6.12+。 |
+| `legacy-tc` | 否 | 啟用 `packet-ebpf`、`honk-nfqueue` 與 `aya-log`；嵌入 TC、Host 與 TUN 物件。 |
+| `packet-ebpf` | 否 | 引入 `aya`、`object` 與 `honk-xsk/host`；嵌入 Host 與 TUN 物件。啟用 `packet-ebpf` 但未啟用 `legacy-tc` 的建置拒絕 TC，要求明確設定 XDP 或 TUN 後端。XDP Host 出口與 TUN `host_facts: true` 需要它；實體 XDP 擷取與一般 TUN 不需要。 |
 | `clash-api` | 是 | 引入可選 `axum` 與 `tower-http`，提供 Clash 相容 REST/WebSocket 服務。 |
 | `native-api` | 否 | 獨立的 HTTP/1.1 原生觀測、可選歷史、管理已接受來源的 reload API，以及本機目錄 UI。連線有界並由它管理生命週期，嚴格驗證 bearer/Host/Origin，不依賴 Clash。 |
 | `native-ui` | 否 | 隱含 `native-api`，讓 `ui: embedded` 內嵌固定版本的 doona 發行資產；`ui: embedded-lite` 選擇更輕量的 doona lite 預覽版，同樣需要這個 feature。執行時不解壓、不下載、不建置前端。 |
+| `dns-syslog` | 否 | 編譯透過 TCP syslog 傳送用戶端 DNS 稽核的功能。未啟用時稽核鉤子為零大小，啟用稽核的設定會在啟動時被拒絕。 |
+| `embedded` | 否 | 隱含 `native-api` 與 `socket-protect`；提供行程內內嵌引擎，使用外部持有的裸 IP TUN 佇列且不繫結 HTTP listener。呼叫端提供 socket protector 與擷取預算；`EmbeddedEngine::open` 在現有 Tokio runtime 上執行，`EmbeddedRuntime::open` 會自行建立並持有 runtime。參見[網路堆疊設計](./netstack.md)。 |
 | `jemalloc` | 是 | 引入 `tikv-jemallocator`，把 jemalloc 安裝為 `honk-core` 二進位檔的 allocator；該 crate 從 C 原始碼建置 jemalloc。在 Linux 上，程式會在啟動 Tokio 之前對當前行程停用透明大頁。執行期選項使用 `_RJEM_MALLOC_CONF`，不用 `MALLOC_CONF`：crate 以 `_rjem_` 字首建置 jemalloc，環境變數名也被加上該字首。 |
 | `rprx` | 是 | 啟用 `honk-outbound/rprx`，註冊 VLESS 與 VMess handler，包括受支援的 VLESS Encryption 和 `xtls-rprx-vision` 路徑。 |
 
-`mock-ebpf` 不是 Cargo feature。預設 TC 在不帶 `ebpf` 的建置中使用 `MockEbpfBackend`，`--mock-ebpf` 則明確選擇無特權開發路徑。若請求 `global.nfqueue_enable = true`，啟動會記錄 warning，僅在本行程關閉 NFQUEUE 暫存，設定檔保持不變。
+`mock-ebpf` 不是 Cargo feature。在 TC 上，既未啟用 `legacy-tc` 也未啟用 `packet-ebpf` 的建置使用 `MockEbpfBackend`，僅啟用 `packet-ebpf` 的建置拒絕 TC；`--mock-ebpf` 選擇無特權開發，並在行程內停用所請求的 NFQUEUE。XDP 與 TUN 使用共享 userspace policy backend，且拒絕 `--mock-ebpf`。實體 XDP 擷取與一般 TUN 不需 `packet-ebpf` 即可執行；XDP Host 擷取與 TUN `host_facts: true` 需要它。TUN 還需要 `/dev/net/tun`、裝置/路由與 socket mark 權限，允許省略或關閉 NFQUEUE，不回退 TC/NFQUEUE。
 
 嵌入 eBPF 時，`build.rs` 使用核心 crate 固定的編譯器和獨立的 release 策略重建，不繼承 host 的 `RUSTFLAGS`、`CARGO_ENCODED_RUSTFLAGS` 或 `CARGO_PROFILE_*` 效能分析覆蓋。編譯器 sidecar 不能早於嵌入建置腳本，所以修改嵌入策略會使既有物件失效。明確的 `--bpf-object` 資產和手動核心建置仍由呼叫端負責。
 

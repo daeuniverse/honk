@@ -4,7 +4,9 @@
 
 ## XDP Endpoint 网关
 
-D1 遵循配置的规则顺序。静态放行要求终态 Direct：普通 Direct 需要 Rule mode、目的端口非 53 且 direct finality 成立；可静态决定的 `direct(must)` 也可覆盖 53。不能越过更早命中的 block/proxy。遇到实际可达的 domain/geosite 条件时，静态求值停止；此后只有[来自可信入口的共享 DNS 投影](./global.md#xdp-endpoint-dns-投影)可授权纯 TCP SYN 或完整 UDP 数据报走内核路由，绝不授权目的端口 53。源 MAC、IP、端口、协议及 DSCP 可用；LAN pname 为 Missing，正向不匹配、否定匹配。未启用 Host 时 pname 规则通过 `pname_routing` 报告降级，本机发起的流留在内核。mode 在运行时读取。
+D1 遵循配置的规则顺序。静态放行要求终态 Direct：普通 Direct 需要 Rule mode、目的端口非 53 且 direct finality 成立；可静态决定的 `direct(must)` 也可覆盖 53。不能越过更早命中的 block/proxy。
+
+遇到实际可达的 domain/geosite 条件时，静态求值停止；此后只有[来自可信入口的共享 DNS 投影](./global.md#xdp-endpoint-dns-投影)可授权纯 TCP SYN 或完整 UDP 数据报走内核路由，绝不授权目的端口 53。源 MAC、IP、端口、协议及 DSCP 可用；LAN pname 为 Missing，正向不匹配、否定匹配。未启用 Host 时 pname 规则通过 `pname_routing` 报告降级，本机发起的流留在内核。mode 在运行时读取。
 
 命中 DNS 事实后，Rule 模式的普通无 mark `direct` 在 `ip`、`domain`、`domain+`、`domain++` 下均可走内核路由。静态判定不变；DNS 事实不能放行目的端口 53。
 
@@ -62,7 +64,7 @@ routing {
 
 同一次调用里的各种模式条件共享一个条件，因此 `domain(geosite: netflix, suffix: imgur.com)` 命中任一即可。同一规则里的多个 `domain(...)` 调用写入相同字段，同样互为备选。
 
-`full:`、`suffix:` 和 `keyword:` 区分大小写。`full:` 匹配整个名称：`*` 匹配任意字符序列，`?` 匹配一个字符，其他字符都按字面处理。`suffix:` 按原始文本比较后缀，因此 `suffix: example.com` 也会匹配 `notexample.com`。要按标签边界匹配域名本身及其子域名，使用 `domain(regex: '(^|\.)example\.com$')`。geosite 条目不区分大小写，并按标签边界匹配后缀。
+`full:`、`suffix:` 和 `keyword:` 区分大小写。`full:` 匹配整个名称：`*` 匹配任意字符序列，`?` 匹配一个字符，其他字符都按字面处理。`suffix:` 按原始文本比较后缀，因此 `suffix: example.com` 也会匹配 `notexample.com`。要按标签边界匹配域名本身及其子域名，使用 `domain(regex: '(^|\.)example\.com$')`。geosite 资源里的 full 和 domain 条目不区分大小写，domain 条目按标签边界匹配后缀；keyword 和 regex 条目区分大小写，regex 按原始名称匹配。
 
 `regex:` 使用 [Rust regex 语法](https://docs.rs/regex/latest/regex/#syntax)，不是 glob 语法。无效模式会使 honk 构建路由器时失败。带前缀的空值会保留：`domain(suffix: '')` 匹配所有域名，与 `domain()` 不同。
 
@@ -96,7 +98,7 @@ routing {
 
 运行时没有 BTF 偏移，或没有 verifier 允许的内核 argv 访问方式时，cgroup hook 同步改用调用线程的 `comm`。只匹配 honk 所在主机上的进程，不匹配 LAN 客户端上的应用。
 
-TUN 中使用 `pname` 或其否定形式，要求同时配置 `host_facts: true` 与 `queues: 1`。进程事实来自确有该信息的已认证应用 socket Host 记录。plain 或单条记录缺失时只匹配否定谓词。plain 可以包含两种流量，即本机发起和转发流量。参见 [Linux TUN Endpoint](./global.md#linux-tun-endpoint)。
+TUN 中使用 `pname` 或其否定形式，要求同时配置 `host_facts: true` 与 `queues: 1`。进程事实来自确有该信息的已认证应用 socket Host 记录。plain 输入和缺少进程事实的记录只匹配否定谓词；plain 输入可以同时包含 Host 和 Transit 流量。TUN 会拒绝正向或否定形式的 `mac(...)` 谓词。参见 [Linux TUN Endpoint](./global.md#linux-tun-endpoint)。
 
 ```dae
 routing {
@@ -168,7 +170,7 @@ admission 与策略规模限制见 [LAN 单源新流预算](../design/datapath.m
 
 ## 嗅探
 
-honk 只嗅探数据路径交给控制面的流量；TC hook 留在 Linux 原生路径上的流量不经过嗅探。
+honk 只嗅探进入控制面的流量，包括 TC 重定向的流量和 XDP/TUN Endpoint 中继的流量。留在 TC 原生 Linux 路径上的报文，以及 XDP 网关静态 D1 放行的报文，都不经过嗅探。
 
 - TCP：最多读取 4096 字节，提取 TLS SNI 或 HTTP `Host`。读到的字节在中继开始前写入选中的出站，所以嗅探不消费应用数据。
 - UDP：解密 QUIC v1/v2 的 Initial packet，提取 TLS ClientHello 的 SNI。
@@ -187,8 +189,7 @@ honk 只嗅探数据路径交给控制面的流量；TC hook 留在 Linux 原生
 `direct(mark: 512)` 与 `direct(mark: 0x200)` 选择相同的直连 mark。
 无前缀数字按十进制解析（包括前导零），`0x`/`0X` 前缀表示十六进制。
 解析保留完整 `u32` 范围，并区分省略 mark（`Keep`）与显式 `mark: 0`（`Set(0)`）。
-实际 backend 仍拒绝不支持的动作：TC 保留 `0xc0000000`，packet Endpoint
-保持原有非零 mark 限制。二进制/八进制前缀、下划线、正负号、溢出、未知选项
+配置校验会拒绝与保留位 `0xc0000000` 重叠的规则和 fallback mark，XDP/TUN 则拒绝任何非零流量规则或 fallback mark。二进制/八进制前缀、下划线、正负号、溢出、未知选项
 以及重复的 `mark`/`must` 选项均拒绝配置；格式错误的直连 mark 不会静默变为零。
 mark 只支持 `direct`，不支持代理/组目标。
 
@@ -225,7 +226,11 @@ ip -4 rule add pref 10001 fwmark 0x300/0x3fffffff lookup 200
 ip -6 rule add pref 10001 fwmark 0x300/0x3fffffff lookup 200
 ```
 
-请为表 `100`、`200` 分别配置对应地址族的直连路由和默认路由，并处理各 WAN 的源地址、NAT 与防火墙权限；honk 不管理这些路由表。LAN 原生直连在 Linux 转发路由查找前设置 mark。主机/WAN 出站命中非零直连 mark 时，会经过用户态直连转发，由新 socket 触发带 mark 的路由查找，不会保留客户端的原始源 socket；这条路径也适用于 `must`，包括原始端口 53 的流量。`must` 仍跳过 DNS 控制器。未指定 mark 的原生 `direct(must)` 保持既有的源地址保留路径。修改全局 mark 需要重启，流量规则可以 reload。编译策略最多允许 256 个不同的非零 `direct(mark: ..., must)` 值，包括带 mark 的 `must` fallback。WAN 原始 UDP/53 报文携带一个 mark 表索引，该索引随它的路由 generation 固定，不会借用其他报文 tuple handoff 的 mark。
+请为表 `100`、`200` 分别配置对应地址族的直连路由和默认路由，并处理各 WAN 的源地址、NAT 与防火墙权限；honk 不管理这些路由表。
+
+LAN 原生直连在 Linux 转发路由查找前设置 mark。主机/WAN 出站命中非零直连 mark 时，会经过用户态直连转发，由新 socket 触发带 mark 的路由查找，不会保留客户端的原始源 socket；这条路径也适用于 `must`，包括原始端口 53 的流量。`must` 仍跳过 DNS 控制器。未指定 mark 的原生 `direct(must)` 保持既有的源地址保留路径。
+
+修改全局 mark 需要重启，流量规则可以 reload。编译策略最多允许 256 个不同的非零 `direct(mark: ..., must)` 值，包括带 mark 的 `must` fallback。WAN 原始 UDP/53 报文携带一个 mark 表索引，该索引随它的路由 generation 固定，不会借用其他报文 tuple handoff 的 mark。
 
 ## Geo 资源
 
@@ -249,8 +254,8 @@ ip -6 rule add pref 10001 fwmark 0x300/0x3fffffff lookup 200
 
 | 地址族 | CIDR |
 | --- | --- |
-| IPv4 | `10.0.0.0/8`、`100.64.0.0/10`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.0.0.0/24`、`192.0.2.0/24`、`192.88.99.0/24`、`192.168.0.0/16`、`198.18.0.0/15`、`198.51.100.0/24`、`203.0.113.0/24`、`224.0.0.0/4`、`240.0.0.0/4`、`255.255.255.255/32` |
-| IPv6 | `::1/128`、`fc00::/7`、`fe80::/10` |
+| IPv4 | `0.0.0.0/8`、`10.0.0.0/8`、`100.64.0.0/10`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.0.0.0/24`、`192.0.2.0/24`、`192.88.99.0/24`、`192.168.0.0/16`、`198.18.0.0/15`、`198.51.100.0/24`、`203.0.113.0/24`、`224.0.0.0/4`、`240.0.0.0/4`、`255.255.255.255/32` |
+| IPv6 | `::/128`、`::1/128`、`fc00::/7`、`fe80::/10` |
 
 找不到被引用的 Geo 资源时，引擎会记一条带缺失文件名的 warning，并以空的 matcher 启动。没有规则引用的资源不会产生缺失文件 warning。空的 Geo matcher 不匹配任何流量，因此 `!domain(geosite: ...)` 或 `!dip(geoip: ...)` 会匹配满足规则其余条件的全部流量：资源缺失只会扩大取反规则的范围，不会让规则失效。
 
@@ -264,9 +269,9 @@ honk 不会在启动、reload 或接口变化时注入接口地址的 `direct(mu
 dip(192.168.50.1, fd00:50::1) && !dport(53) -> direct(must)
 ```
 
-这是一条可选的用户规则，honk 不会自动插入。它把端口 `53` 留给透明 DNS 接管，除非另一条终局 `must` 结果接管了该端口。本地 socket 优先接收非 53 目的端口，这是入口归属判断，并不意味着所有网关地址都强制直连；探测使用报文所在的当前网络命名空间。非 DNS 的 TCP 纯 SYN 仍沿用现有探测策略，因此不加配置时，honk 不保证网关管理面始终可达。
+这是一条可选的用户规则，honk 不会自动插入。它把端口 `53` 留给透明 DNS 接管，除非另一条终局 `must` 结果接管了该端口。本地 socket 优先接收非 53 目的端口，这是入口归属判断，网关地址并不因此强制直连；探测使用报文所在的当前网络命名空间。非 DNS 的 TCP 纯 SYN 仍沿用现有探测策略，因此不加配置时，honk 不保证网关管理面始终可达。
 
-使用真实 LAN 绑定时，honk 会按编译后规则的实际顺序检查覆盖情况。如果无法确认下列条件成立，它就发出 warning：配置中已观测到的 LAN/WAN 网卡地址，在 TCP 和 UDP 的目的端口 `1–65535` 上都有无条件的 `direct(must)` 覆盖，端口 `53` 除外。`direct(must)` fallback 也算覆盖。
+使用 TC 的 LAN 绑定时，honk 会按编译后规则的实际顺序检查覆盖情况。如果无法确认下列条件成立，它就发出 warning：配置中已观测到的 LAN/WAN 网卡地址，在 TCP 和 UDP 的目的端口 `1–65535` 上都有无条件的 `direct(must)` 覆盖，端口 `53` 除外。`direct(must)` fallback 也算覆盖。
 
 检查在启动时、成功应用流量路由变化后，以及观测到网络变化时执行；无变化或仅节点变化的 reload 不会重复检查。尚不存在的网卡或尚未取得的地址，会在发现后重新检查。
 

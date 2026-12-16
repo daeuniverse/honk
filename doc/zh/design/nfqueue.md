@@ -14,7 +14,9 @@ global {
 
 改动这个开关通常要重启进程。除了确实记录过数据路径 admission 之前的启动降级以外，reload 会拒绝开关变更，例外见[全局配置参考](../reference/global.md)。降级之后，reload 也不会重试启用。
 
-启动阶段 NFQUEUE 是 best-effort。遇到以下情况时只记录 warning，并在本进程内关闭暂存，不改写配置文件：mock 模式；构建里没有 `ebpf`；固定队列的前置检查失败；数据路径 admission 之前的队列、规则或健康检查失败。持久化 token generation 恢复失败仍是 fatal，因为分配器状态已经无法确定。真实模式先取得单实例锁，再做前置检查，所以正常交接会等旧队列 owner 退出，不会误降级。绑定队列之后，安装阶段会回收保留的 nftables table。服务 admission 之后，listener、queue、watchdog、verdict、cleanup 和 retirement 的失败都是 fatal。
+启动阶段 NFQUEUE 是 best-effort。以下任一情况只记录 warning，并在本进程内关闭暂存，不改写配置文件：mock 模式、构建里没有 `legacy-tc`（`ebpf` 会启用它）、固定队列的前置检查失败，以及数据路径 admission 之前的队列、规则或健康检查失败。持久化 token generation 恢复失败仍是 fatal，因为分配器状态已经无法确定。
+
+真实模式先取得单实例锁，再做前置检查，所以正常交接会等旧队列 owner 退出，不会误降级。绑定队列之后，安装阶段会回收保留的 nftables table。服务 admission 之后，listener、queue、watchdog、verdict、cleanup 和 retirement 的失败都是 fatal。
 
 这个 hook 按流量类型和状态决定要不要暂存：
 
@@ -54,7 +56,7 @@ flowchart LR
 
 服务先绑定队列 `320`，再发布 nftables 事务。安装阶段在单实例锁保护下回收残留的保留 table。最终有序关闭时，它先 drain 所有已分发的 guard，再关闭队列，最后删除自有 table。同一网络命名空间里的防火墙管理器不得在 honk 运行期间修改这些保留的 nftables 对象。
 
-这套 Linux 机制只在 `honk-core` 的 `ebpf` feature 下使用。解析时只分配一份和数据报同样大小的缓冲区。core 采样器和 `StatsManager` 会区分当前实例的队列深度与跨 hard rebind 累积的进程级丢包数，报告最近一次内核读取是否成功以及错误内容，并始终刷新 held-guard/effective-buffer gauge。
+这套 Linux 机制只在 `honk-core` 的 `legacy-tc` feature（`ebpf` 会启用它）下使用。解析时只分配一份和数据报同样大小的缓冲区。core 采样器和 `StatsManager` 会区分当前实例的队列深度与跨 hard rebind 累积的进程级丢包数。它们还会报告最近一次内核读取是否成功以及错误内容，并始终刷新 held-guard/effective-buffer gauge。
 
 每次采样内核统计时，先打开调用线程所在队列网络命名空间的 procfs 文件，再通过绑定到该命名空间的文件描述符异步读取。采样哪个命名空间，取决于队列所在的 netns，而不是进程主线程或阻塞 worker 的 netns。
 
@@ -112,14 +114,16 @@ reload 和 shutdown 共用同一套 producer fence：
 
 1. 发布 `DATAPATH_FLAG_NFQ_READY=false`。此时需要暂存的新流会 fail-closed。
 2. 完成同步的 `RETIRE_GRACE_ROOT` barrier，再用有界、检查 incarnation 的 tuple-fence batch 移除残留的 `Preparing`、`Pending`、`Aborted` 状态。之后延迟到达的 queue delivery 会因 token lookup 失败而终止。descriptor generation 发布仍会对排队的 DNS fragment 实施 fence。
-3. 关闭 correlator admission，并在改动 runtime 所有权之前 drain 或 cancel 这些工作：verdict guard、initializer lease、scheduled token cleanup、endpoint tombstone、retirement work，以及已通过 admission 的 commit。最终 shutdown 会停止并 join pump；reload 保留 pump。已 Arm 的 Direct 会让 reload 延迟到它原来的三秒[收包至 verdict deadline](#截止时间与-fatal-策略)；取消既不会提前中止，也不会重新计时。
+3. 关闭 correlator admission。在改动 runtime 所有权之前，drain 或 cancel verdict guard、initializer lease、scheduled token cleanup、endpoint tombstone、retirement work 和已通过 admission 的 commit。最终 shutdown 会停止并 join pump；reload 保留 pump。已 Arm 的 Direct 会让 reload 延迟到它原来的三秒[收包至 verdict deadline](#截止时间与-fatal-策略)；取消既不会提前中止，也不会重新计时。
 4. 成功 reload 会发布 replacement runtime generation，最后才重开 correlator admission 和 readiness。Shutdown 先 detach producer，释放 queue 所有权，最后删除 `inet honk_nfqueue`。
 
 listener、queue、watchdog、cleanup、verdict 或 retirement 生命周期中的失败或歧义都是 fatal。所有权不确定时，runtime 绝不会重新开放暂存。
 
 ### 精确 tuple 退役
 
-retirement 先发布 `RETIRE_ACTIVE`，再用 `BPF_NOEXIST` 插入 `RETIRE_FENCE[tuple]`，分别保留操作 owner 和 decision token。成功重装 `RETIRE_GRACE_ROOT` 的同一 inner map，会排空 fence 之前的 non-sleepable 读者。之后后端重新校验 incarnation、token、state 和辅助项所有权，通过才执行删除。batch 会对 fence 去重，保留每个请求的结果、部分删除计数以及操作和释放错误。释放时检查精确的 owner；所有权没有解决时禁止 admission。初始的 `ArmDirect`、`ActivateProxy`、`Block` commit 共用这套协议，每批一次 grace。只有 `ActivateDirect` 在原生锁下原地更新不可变的 `DirectArmed`，标志为 `BPF_EXIST | BPF_F_LOCK`，不取 fence 或 grace：后端写锁排除了其他写者，内核也从不续期 `Pending`/`DirectArmed` 时间戳。
+retirement 先发布 `RETIRE_ACTIVE`，再用 `BPF_NOEXIST` 插入 `RETIRE_FENCE[tuple]`，分别保留操作 owner 和 decision token。成功重装 `RETIRE_GRACE_ROOT` 的同一 inner map，会排空 fence 之前的 non-sleepable 读者。之后后端重新校验 incarnation、token、state 和辅助项所有权，通过才执行删除。batch 会对 fence 去重，保留每个请求的结果、部分删除计数以及操作和释放错误。释放时检查精确的 owner；所有权没有解决时禁止 admission。
+
+初始的 `ArmDirect`、`ActivateProxy`、`Block` commit 共用这套协议，每批一次 grace。只有 `ActivateDirect` 在原生锁下原地更新不可变的 `DirectArmed`，标志为 `BPF_EXIST | BPF_F_LOCK`，不取 fence 或 grace：后端写锁排除了其他写者，内核也从不续期 `Pending`/`DirectArmed` 时间戳。
 
 WAN 和 LAN 的用户态 UDP 即使 token 为零也共用同一套 fence。endpoint 保留 admission incarnation，WAN ownership bit 区分带 mark 的 direct/must 与原生直连。回收顺序是先匹配的辅助项，后 conn；过期清理也走同一顺序。外来元数据会保留；所有权缺失或已被替代时则拒绝。用户态 [endpoint 退役](./control-plane.md#tcp-中继与-conn-state-所有权)要求提供实际删除 conn 的证据。
 
@@ -151,7 +155,7 @@ WAN 和 LAN 的用户态 UDP 即使 token 为零也共用同一套 fence。endpo
 
 ## 可观测性
 
-启用 API 后，`GET /stats` 会公开 `udp.nfqueue` 段，文档里写作 `/stats.udp.nfqueue`。内容包括 listener 和 correlator 的计数、actor 深度与字节数、最旧条目的 age、内核队列与 drop/read 状态、held/peak guard 和实际接收缓冲区、终态 verdict 与 token 计数、verdict 错误，以及从收包到 verdict 成功的延迟。字段清单见 [API 参考](../reference/api.md)。
+启用 API 后，`GET /stats` 会公开 `udp.nfqueue` 段，文档里写作 `/stats.udp.nfqueue`。内容包括 listener 和 correlator 的计数、actor 深度与字节数、最旧条目的 age、内核队列与 drop/read 状态、held/peak guard、实际接收缓冲区、终态 verdict 与 token 计数、verdict 错误，以及从收包到 verdict 成功的延迟。字段清单见 [API 参考](../reference/api.md)。
 
 `EVENT_RINGBUF` 会发送受速率限制的 `udp_decision_token_exhausted` warning，作为即时的耗尽提示。恢复不靠这个有损通道。supervisor 会定期加锁读取 `UDP_DECISION_SEQUENCE`，事件丢了也能发现耗尽；这个 backstop 失败就是 fatal。
 

@@ -8,6 +8,8 @@
 
 單佇列以 `IFF_TUN|IFF_NO_PI|IFF_VNET_HDR|IFF_TUN_EXCL` 建立非持久化介面。多佇列的第一個 FD 加上 `IFF_MULTI_QUEUE`，其餘 FD 以該位元附加到同一介面，且省略 `IFF_TUN_EXCL`。核對每個 FD 的名稱空間、介面名稱、ifindex、附加旗標與 10 位元組小端序 vnet 標頭。所有介面都需要 `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`。一般獨立 TUN 在啟動時一併要求 USO4/6；核心以 `EINVAL` 拒絕時，只重試一次基本遮罩。收據記錄實際接受的遮罩，UDP L4 分段保留原資料報及較短的末段。所有工作任務就緒且最終 FD 與 netlink 回讀通過（符合設定的佇列數且無停用佇列）後，才發布擷取路由。收據分別記錄建立、附加與佇列數回讀。
 
+啟用 IPv4 時，啟動在建立資源前讀取 `net.ipv4.conf.all.rp_filter`，只接受 `0` 或 `2`；嚴格模式 `1`、未知值與讀取失敗都會拒絕啟動。setup 只把自有 TUN 連結的 `rp_filter` 設為 `0`，從不寫入全域設定。有效值為 `max(all, interface)`，因此自有連結的 `0` 無法降低全域 `1`。honk 不在執行期檢查操作人員事後是否改為嚴格模式；純 IPv6 TUN 不讀取這項 IPv4 設定。
+
 多佇列由一個協調任務管理，每個佇列各有一個 Tokio 工作任務與一個 `PacketDriver`。非分片封包在其規範擁有者的佇列上直接處理，其他封包透過事先計入記憶體預算的有界 FIFO 交接。佇列 0 重組 IP 分片，完整封包攜帶 `RxMeta::VERIFY` 與重組完成時的接收時間。其他封包保留原接收中繼資料與時間。FIFO 滿時記錄容量丟棄。每個分片從自己的 FD 寫回，讓 Linux 可將已建立的流量導向該佇列。
 關閉時 `TUN handoff stopped` 按目的佇列及裝置彙總本地處理與成功跨佇列投遞的 TCP、UDP、分片、重組完成及其他輸入。`inbox_full` 與 `pool_empty` 分別統計收件佇列已滿及共享池耗盡，`max_inbox_depth` 與 `max_pool_in_use` 記錄尖峰用量。
 
@@ -17,7 +19,7 @@
 
 ## XDP 介面選擇與重新載入
 
-`datapath.xdp` 透過 Endpoint 終止並中繼需要中繼的 TCP/UDP，不可同時設定 TC 的 `global.lan_interface` 或 `global.wan_interface`。每個實體介面都須開啟所有 RX 佇列。`host` 指定本機出口，不提供實體 RX 佇列，可以獨立運作。`datapath.tun` 使用獨立的 Linux TUN，不是 XDP 的備用路徑。
+`datapath.xdp` 透過 Endpoint 終止並中繼需要中繼的 TCP/UDP，不可同時設定 TC 的 `global.lan_interface` 或 `global.wan_interface`。每個實體介面都須開啟所有 RX 佇列。`host` 指定本機出口，不提供實體 RX 佇列，可以獨立運作。`datapath.tun` 使用獨立的 Linux TUN，不是 XDP 的備用路徑。`xsk` 預設強制 ZeroCopy，也可明確寫 `zerocopy`；`copy` 指定 Copy，`auto` 依各成員公告的能力與所需 segment 數選擇；選中 ZeroCopy 後繫結失敗不會改用 Copy 重試。原生 `/api/v1/datapath` 的 `x-honk.xdp` 與 Clash `/stats` 的 `xdp` 另回報 `cross_worker_handoffs`、各目的執行緒的 `handoffs`，以及 `direct_attach_fallback` 與 `direct_attach_fallback_failed`。
 
 啟動時使用**同一份 RTNL 快照**分類 `LanSpec`（名稱與選用位元）並建立實體配置。合格的乙太網路 LAN 和僅限實體擷取的 WAN 使用 AF_XDP；不合格的乙太網路根介面不會退回 TCX。合格的 `ARPHRD_NONE` LAN 使用 TCX ingress 加私有 TUN，至少需要一個實體根介面。`?` 只允許等待尚不存在的裸 IP LAN，不適用於乙太網路。就緒前 `tcx_aux` 會再次檢查：必要的 `wg0` 在查詢時消失，或掛載時傳回 `ENODEV`，都會拒絕啟動；合格但未啟用的介面可以等待。`wg0?` 可在介面不存在時啟動。就緒後兩種寫法都能在合格裝置重建時重新繫結。
 
@@ -44,7 +46,7 @@ IPv4 與 IPv6 的原方向初始 TCP SYN 在相符連線已進入 `TIME_WAIT` �
 
 在[點對點 PPP 出口](../reference/global.md#xdp-host-的-ppp-出口)上，TCX 看到的是驅動程式加入 PPP 協定欄位前的 IP 封包。私有 TUN 沿用外部介面的 MTU。RTNL 不會揭露 PPP 通道的承載裝置，須由操作人員將其排除於擷取範圍之外。重新撥號若更換繫結，舊流量也隨之退役，不會移轉。
 
-在 RAWIP 上，TCX 逐一測量封包的網路標頭偏移，確認 EtherType 後才移除 14 位元組的標頭。回覆以裸 IP 回注原 PPP、RAWIP 或固定隧道介面；本機回注不代表回覆曾穿越隧道。即使 ifindex 未變，更換隧道承載介面、端點或模式也會使舊繫結退役。
+在 RAWIP 上，TCX 逐一測量封包的網路標頭偏移，確認 EtherType 後才移除 14 位元組的標頭。回覆以裸 IP 回注原 PPP、RAWIP 或固定隧道介面；本機回注不能證明回覆曾穿越隧道。即使 ifindex 未變，更換隧道承載介面、端點或模式也會使舊繫結退役。
 
 ## 網路名稱空間與 hook 架構
 
@@ -283,7 +285,7 @@ conn-state 可能已經是 Closing：TC 在任何 FIN 或 RST 上標記 Closing�
 
 LAN/WAN 的 TCP/UDP 目的埠 `53` 先經過既有入口和控制面排除，然後只執行一次正常有序策略，不另外掃 must 規則。走原生、丟棄、原始轉送還是控制器，由[流量規則所有權](../reference/routing.md#出站目標與-must)決定。具體位址或通配位址上的本機 `:53` listener 都不能覆蓋這個策略。埠 `53` 仍豁免 LAN ingress 和 WAN egress 上的出站健康檢查丟包，但已選的使用者 `must` 結果不豁免。
 
-只有非 DNS 流量會在流量策略之前探測本機 socket。探測用的是封包所在的當前網路名稱空間，即負 netns ID，不是相對名稱空間 ID `0`。匹配到的非 honk socket 可以接收；通配匹配還要求完整 FIB 返回 `NOT_FWDED`。TCP 純 SYN 跳過探測的行為保留。解析出的目的埠 `53` 請求，在標記非零且完全匹配控制面 bypass mark 時保留原生交付；一般請求繼續執行路由，不探測本機 listener。後端回包仍受非 53 策略約束。bind 留空不代表關閉透明 DNS。
+只有非 DNS 流量會在流量策略之前探測本機 socket。探測用的是封包所在的當前網路名稱空間，即負 netns ID，不是相對名稱空間 ID `0`。匹配到的非 honk socket 可以接收；通配匹配還要求完整 FIB 返回 `NOT_FWDED`。TCP 純 SYN 跳過探測的行為保留。解析出的目的埠 `53` 請求，在標記非零且完全匹配控制面 bypass mark 時保留原生交付；一般請求繼續執行路由，不探測本機 listener。後端回包仍受非 53 策略約束。bind 留空不等於關閉透明 DNS。
 
 實際本機 socket 的優先接收不等於所有閘道器位址強制直連。非 DNS TCP 純 SYN 的現有探測策略不變，所以不能承諾不做設定就能一直存取閘道器管理面；需要時使用[明確的使用者規則](../reference/routing.md#顯式本地路由)。
 

@@ -103,7 +103,7 @@ A static bearer token for the native listener, independent of the Clash credenti
 
 Native API responses mask this value and `clash_api.secret` by value. A value shorter than 8 bytes is not masked and is reported at startup.
 
-Use an unpredictable token of at least 16 bytes. In token mode, an enabled non-loopback listener emits one WARN at startup activation and at each accepted configuration reactivation when the secret is shorter than 16 bytes; a wildcard binding counts as non-loopback. The WARN records only the structured `listen` and `secret_length` fields, never the secret, and does not reject the configuration. Loopback-only listeners and password mode do not emit this advisory. It is separate from the masking warning above.
+Use an unpredictable token of at least 16 bytes. In token mode, an enabled non-loopback listener emits one WARN at startup activation when the secret is shorter than 16 bytes; a wildcard binding counts as non-loopback. Each accepted configuration reactivation emits it again. The WARN records only the structured `listen` and `secret_length` fields, never the secret, and does not reject the configuration. Loopback-only listeners and password mode do not emit this advisory. It is separate from the masking warning above.
 
 ### `native_api.password_auth`
 
@@ -199,13 +199,15 @@ To serve the UI from a single binary, use a full release build. Alternatively, b
 
 ### Geodata sources
 
-An administrator controls file-configured geodata sources, and changing them requires a restart. Source writes cannot change them. With a state db, downloads can also use authenticated URL overrides or built-in sources. Userinfo, fragments, redirects and content encoding are rejected. Direct hostname sources require `global.bootstrap_resolver`; honk does not fall back to system DNS. `assets.geodata.route` or the stored route can send downloads through the routing rules or a group instead. A route that cannot carry a request never falls back to direct. Updates use the applicable configured, stored or built-in sources. The [management contract](./api.md#managed-entries-and-geodata) distinguishes network limits, verified-byte activation and partial durable replacement from rollback.
+An administrator controls file-configured geodata sources, and changing them requires a restart. Source writes cannot change them. With a state db, downloads can also use authenticated URL overrides or built-in sources. honk rejects userinfo, fragments, redirects and content encoding. Direct hostname sources require `global.bootstrap_resolver`; honk does not fall back to system DNS.
+
+`assets.geodata.route` or the stored route can send downloads through the routing rules or a group instead. A route that cannot carry a request never falls back to direct. Updates use the applicable configured, stored or built-in sources. The [management contract](./api.md#managed-entries-and-geodata) distinguishes network limits, verified-byte activation and partial durable replacement from rollback.
 
 Geodata download URLs and routes belong to [`assets.geodata`](./assets.md). The former `native_api` keys are still accepted, with a warning for each, and the assets reference lists the replacement for each one.
 
 ### Shared sampling and optional history
 
-Traffic and memory histories share the one-second sampler. A missing sample stays a gap or a null; honk neither zero-fills nor interpolates it. A memory reading is the process RSS and available cgroup-v2 data, not kernel accounting. The histories live in memory only and are cleared on restart.
+Traffic and memory histories share the one-second sampler. A missing sample stays a gap or a null; honk neither zero-fills nor interpolates it. A memory reading combines process RSS, available cgroup-v2 data, and `kernel.ebpf_bytes`. `kernel.ebpf_bytes` is the memlock the kernel charges to this process's own BPF maps and programs, once per kernel object. The histories live in memory only; honk clears them on restart.
 
 `record_flows: false` prohibits flow recording, including explicit runtime pins. `record_logs: false` prohibits log capture, and `record_dns_log: false` prohibits DNS history. `record_traffic: false` and `record_memory: false` disable that history and release its buffer on restart. Live counters, runtime readings, outbound readings, memory readings, console logging and Clash logging stay available.
 
@@ -370,7 +372,7 @@ The state db file is capped at 112 MiB. Cache writes keep 24 MiB of it free for 
 
 ### DNS persistence
 
-With `store_dns: true`, each answer is one `dns_answer` row holding an `HDNS` version-2 payload, keyed by the digest of its exact cache key. honk restores a row only while it is unexpired, and only when its key digest, canonical query wire, response wire identity and active DNS policy match. The exact key also preserves the ingress profile, request scope and operation, so an entry is never reused across different DNS contexts. An entry that encodes to more than 4 KiB is not persisted and is counted as `oversize`.
+With `store_dns: true`, each persisted answer is one `dns_answer` row holding an `HDNS` version-3 payload. The row's primary key is the digest of its exact cache key. honk restores a row only while it has not expired. The row's key digest, canonical query wire, response wire identity and active DNS policy must also match. The key stores the active policy digest, resolver cache ID, `asis` destination, canonical query wire and ingress profile. It has no separate request scope or operation field. honk does not persist cached answers without a leaf or entries that encode to more than 4 KiB; it counts the latter as `oversize`.
 
 ### Upgrading from `cache.db`
 

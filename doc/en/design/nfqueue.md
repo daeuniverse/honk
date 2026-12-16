@@ -14,7 +14,7 @@ global {
 
 Changing the setting normally requires a process restart. Reload rejects a toggle unless an actual pre-admission startup downgrade was recorded; the [global reference](../reference/global.md) explains that exception. Reload never retries activation after that downgrade.
 
-Startup treats NFQUEUE as best-effort. Mock mode, a build without `ebpf`, a failed fixed-queue preflight, or a queue/rules/health failure before datapath admission logs a warning and disables staging for that process. It does not rewrite the config file. Persistent token-generation recovery failures stay fatal, because allocator state is ambiguous.
+Startup treats NFQUEUE as best-effort. Honk logs a warning and disables staging for that process without rewriting the config in mock mode or when the build lacks `legacy-tc` (the `ebpf` feature enables it). It does the same when fixed-queue preflight fails, or when a queue, rule or health check fails before datapath admission. Persistent token-generation recovery failures stay fatal, because allocator state is ambiguous.
 
 In real mode, the singleton instance lock is acquired before that preflight. A normal handoff therefore waits for the old queue owner instead of degrading spuriously. The reserved nftables table is reclaimed during installation, after queue binding. Once the service is admitted, listener, queue, watchdog, verdict, cleanup, and retirement failures stay fatal.
 
@@ -56,16 +56,15 @@ flowchart LR
 
 The service binds queue `320` before publishing the nftables transaction. Installing the transaction reclaims the stale reserved table under the singleton process lock. On an orderly final shutdown, the service drains every dispatched guard, closes the queue, and deletes the owned table last. Same-network-namespace firewall managers must not mutate either reserved nftables object while honk runs.
 
-`honk-core` uses this Linux mechanism only with the `ebpf` feature. Parsing uses
-one exact-sized datagram allocation.
-
-The core sampler and `StatsManager` report the current instance's queue depth
-separately from process-wide drops accumulated across hard rebinds. They report
-the latest kernel-read availability and errors, and refresh the held-guard and
-effective-buffer gauges on every sample. Each sample opens procfs in the calling
-thread's queue namespace before reading asynchronously through that
-namespace-bound descriptor. Neither the process leader nor a blocking worker
-selects the queue being sampled.
+`honk-core` uses this Linux mechanism only with the `legacy-tc` feature (`ebpf` enables it). Parsing uses
+one exact-sized datagram allocation. The core sampler and `StatsManager` report
+the current instance's queue depth separately from process-wide drops
+accumulated across hard rebinds. They report the latest kernel-read
+availability and errors, and refresh the held-guard and effective-buffer gauges
+on every sample. Each sample opens procfs in the calling thread's queue
+namespace before reading asynchronously through that namespace-bound
+descriptor. Neither the process leader nor a blocking worker selects the queue
+to sample.
 
 ## Fragmented LAN DNS
 
@@ -121,14 +120,16 @@ Reload and shutdown share the same producer fence:
 
 1. Publish `DATAPATH_FLAG_NFQ_READY=false`. New flows that require staging now fail closed.
 2. Complete the synchronous `RETIRE_GRACE_ROOT` barrier. Then remove residual `Preparing`, `Pending`, and `Aborted` state in bounded, incarnation-checked tuple-fence batches. A delayed queue delivery then fails token lookup; descriptor-generation publication still fences queued DNS fragments.
-3. Close correlator admission and drain or cancel verdict guards, initializer leases, scheduled token cleanups, endpoint tombstones, retirement work, and admitted commits before changing runtime ownership. Final shutdown stops and joins the pump; reload keeps it. Armed Direct commits can delay reload until their original three-second [receipt-to-verdict deadline](#deadline-and-fatality). Cancellation neither aborts them early nor starts a fresh timeout.
+3. Close correlator admission. Before changing runtime ownership, drain or cancel verdict guards, initializer leases, scheduled token cleanups, endpoint tombstones, retirement work, and admitted commits. Final shutdown stops and joins the pump; reload keeps it. Armed Direct commits can delay reload until their original three-second [receipt-to-verdict deadline](#deadline-and-fatality). Cancellation neither aborts them early nor starts a fresh timeout.
 4. A successful reload publishes the replacement runtime generation and reopens correlator admission and readiness last. Shutdown detaches producers, closes queue ownership, and deletes `inet honk_nfqueue` last.
 
 Failure or ambiguity in listener, queue, watchdog, cleanup, verdict, or retirement lifecycle is fatal. The runtime never reopens staging on uncertain ownership.
 
 ### Exact tuple retirement
 
-Retirement publishes `RETIRE_ACTIVE` and inserts `RETIRE_FENCE[tuple]` with `BPF_NOEXIST`. It retains separate operation-owner and decision-token identities. A successful same-inner replacement of `RETIRE_GRACE_ROOT` drains pre-fence non-sleepable readers. The backend then revalidates incarnation, token, state, and auxiliary authority before deletion. Batches deduplicate fences but keep every request's outcome, partial deletion counts, and operation or release errors. Release checks the exact owner, and unresolved ownership inhibits admission. Initial `ArmDirect`/`ActivateProxy`/`Block` commits share this protocol, with one grace per batch. `ActivateDirect` alone updates immutable `DirectArmed` in place under native lock (`BPF_EXIST | BPF_F_LOCK`), without fence or grace. The backend write lock excludes other writers, and the kernel never renews `Pending`/`DirectArmed` timestamps.
+Retirement publishes `RETIRE_ACTIVE` and inserts `RETIRE_FENCE[tuple]` with `BPF_NOEXIST`. It retains separate operation-owner and decision-token identities. A successful same-inner replacement of `RETIRE_GRACE_ROOT` drains pre-fence non-sleepable readers. The backend then revalidates incarnation, token, state, and auxiliary authority before deletion. Batches deduplicate fences but keep every request's outcome, partial deletion counts, and operation or release errors. Release checks the exact owner, and unresolved ownership inhibits admission.
+
+Initial `ArmDirect`/`ActivateProxy`/`Block` commits share this protocol, with one grace per batch. `ActivateDirect` alone updates immutable `DirectArmed` in place under native lock (`BPF_EXIST | BPF_F_LOCK`), without fence or grace. The backend write lock excludes other writers, and the kernel never renews `Pending`/`DirectArmed` timestamps.
 
 WAN and LAN userspace UDP share this fence even with token zero. The endpoint retains its admission incarnation, and the WAN ownership bit distinguishes marked direct/must from native direct state. Reclaim matching auxiliaries before conn state, including on expiry. Preserve foreign metadata and refuse missing or superseded ownership. Userspace [endpoint retirement](./control-plane.md#tcp-relay-and-conn-state-ownership) requires actual conn-deletion evidence.
 
@@ -160,7 +161,7 @@ The effective slow-path, endpoint, dial, and file-descriptor budgets derive from
 
 ## Observability
 
-With the API enabled, `GET /stats` exposes `udp.nfqueue`, documented as the dotted path `/stats.udp.nfqueue`. It reports listener and correlator counts, actor depth, bytes and oldest age, kernel queue/drop/read state, held and peak guards, the effective receive buffer, terminal verdict and token counters, verdict errors, and receipt-to-successful-verdict latency. See the [API reference](../reference/api.md) for the field inventory.
+With the API enabled, `GET /stats` exposes `udp.nfqueue`, documented as the dotted path `/stats.udp.nfqueue`. It reports listener and correlator counts, actor depth, bytes and oldest age. Other fields cover kernel queue/drop/read state, held and peak guards, and the effective receive buffer. The response also lists terminal verdict and token counters, verdict errors, and receipt-to-successful-verdict latency. See the [API reference](../reference/api.md) for the field inventory.
 
 `EVENT_RINGBUF` emits a rate-limited `udp_decision_token_exhausted` warning as the immediate exhaustion signal. Recovery does not depend on that lossy channel. The supervisor periodically performs a locked read of `UDP_DECISION_SEQUENCE`, which detects exhaustion even if the event was dropped. Failure of this backstop is fatal.
 

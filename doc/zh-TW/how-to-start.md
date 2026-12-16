@@ -1,6 +1,6 @@
 # honk 快速上手
 
-依本頁安裝、設定並啟動 honk。honk 是 Linux 上的實驗性 eBPF 透明代理引擎，設定欄位與實作細節見文末連結。
+安裝、設定並啟動 honk。honk 是 Linux 上的實驗性透明代理引擎。
 
 > 注意
 >
@@ -15,8 +15,8 @@ uname -r
 ```
 
 - 僅支援 Linux；真實透明代理必須以 `root` 執行。
-- 編譯式路由及其 map-in-map 同步發布保證要求 Linux `6.12+`。較舊的核心會在掛接前遭拒。
-- `netkit` 不是必需項；核心不支援時 honk 自動退回 veth。
+- TC 後端要求 Linux `6.12+`：編譯式路由及其 map-in-map 同步發布需要該版本，honk 會在載入 TC eBPF 物件前拒絕舊核心。
+- `netkit` 不是必需項；核心不支援時 honk 自動退回 veth。實體 XDP 擷取需要 `CONFIG_XDP_SOCKETS`；TUN 需要 `/dev/net/tun`（`CONFIG_TUN`）。
 
 `lan_interface` 用來代理從區域網路進入閘道器的流量，`wan_interface` 用來代理閘道器本機發起的流量：
 
@@ -33,7 +33,7 @@ uname -r
 zcat /proc/config.gz 2>/dev/null || cat /boot/config-$(uname -r)
 ```
 
-真實資料路徑至少需要以下核心選項提供的 capability：
+TC 後端至少需要以下核心選項提供的 capability：
 
 ```text
 CONFIG_BPF=y
@@ -46,9 +46,9 @@ CONFIG_NET_XGRESS=y
 CONFIG_NET_NS=y
 ```
 
-TCX 後端需要 `CONFIG_NET_XGRESS`。這個選項是隱藏的，由 `CONFIG_NET_CLS_ACT` 選中；舊的 `CONFIG_NET_CLS_BPF` 和 `CONFIG_NET_SCH_INGRESS` 都不需要。參見 [hook 與 qdisc 所有權](./design/datapath.md#介面-hook-集合)。
+TCX 後端需要 `CONFIG_NET_XGRESS`。這個選項是隱藏的，由 `CONFIG_NET_CLS_ACT` 選中；舊的 `CONFIG_NET_CLS_BPF` 和 `CONFIG_NET_SCH_INGRESS` 都不需要。XDP 輔助 LAN 和 Host 出口也使用 TCX。參見 [hook 與 qdisc 所有權](./design/datapath.md#介面-hook-集合)。
 
-XDP/TUN 省略 `global.nfqueue_enable` 時會自動關閉 NFQUEUE，並產生一則 `datapath-nfqueue-auto-disabled` Info；明確設為 `false` 不會產生這則提示。全域鍵或已棄用的實驗鍵任一明確設為 `true`，即使另一處為 `false`，也會被拒絕。 TC 預設啟用 UDP 首包暫存，還需要：
+XDP/TUN 省略 `global.nfqueue_enable` 時會自動關閉 NFQUEUE，並產生一則 `datapath-nfqueue-auto-disabled` Info；明確設為 `false` 不會產生這則提示。全域鍵或已棄用的實驗鍵任一明確設為 `true`，即使另一處為 `false`，也會被拒絕。TC 預設啟用 UDP 首包暫存，還需要：
 
 ```text
 CONFIG_NF_TABLES=y|m
@@ -60,17 +60,17 @@ CONFIG_NETFILTER_NETLINK_QUEUE=y|m
 
 `nfnetlink_queue` 和 `nft_queue` 由核心的模組自動載入機制載入。如果系統關閉了自動載入，用 `modprobe` 手動載入這兩個模組，並寫進 `/etc/modules-load.d/`。
 
-必須啟用 cgroup v2 和 `CONFIG_CGROUP_BPF`。真實資料路徑會在根 cgroup 上掛接 socket 身分 hook 和 TCP `sock_ops` 程式 `honk_tcp_passive`。兩項缺任何一項，啟動都會失敗。根 cgroup 的 `sock_ops` 槽位如果已經被 flags=0 的舊式程式佔用，啟動同樣會失敗，用 `bpftool cgroup attach` 掛上的程式也算。
+TC 後端必須啟用 cgroup v2 和 `CONFIG_CGROUP_BPF`。它會在根 cgroup 上掛接 socket 身分 hook 和 TCP `sock_ops` 程式 `honk_tcp_passive`。兩項缺任何一項，啟動都會失敗。根 cgroup 的 `sock_ops` 槽位如果已經被 flags=0 的舊式程式佔用，啟動同樣會失敗，用 `bpftool cgroup attach` 掛上的程式也算。XDP Host 的行程名稱規則要求 cgroup2 根掛接擷取；TUN `host_facts` 使用同一套根 cgroup2 socket 身分。
 
 `honk_tcp_passive` 會收到主機上每次 TCP `sock_ops` 回呼，每條連線若干次；遇到不屬於 honk 命名空間的 socket 就直接返回。TCP 歸屬證明不需要核心內建 BTF、ftrace 或內建 IPv6，有外部的原始 BTF 檔就夠了。
 
-啟動時一律會載入原始 BTF。eBPF 載入器把它當成目標 BTF，並從中取出行程名稱和接收追蹤所需的偏移。選擇檔案的順序如下：
+TC 後端啟動時會載入原始 BTF，作為目標 BTF，並從中取出行程名稱和接收追蹤所需的偏移；選擇檔案的順序如下。XDP 擷取、XDP Host 和 TUN `host_facts` 則直接讀取執行中核心的 `/sys/kernel/btf/vmlinux` 及所需模組 BTF（`nf_conntrack`、`tun`）；`HONK_VMLINUX_BTF` 只適用於 TC 載入器。
 
 1. `HONK_VMLINUX_BTF` 指定的檔案。
 2. 未設定覆寫路徑時，讀取 `/sys/kernel/btf/vmlinux`。
 3. 前一預設路徑不可讀時，讀取 `/usr/lib/debug/boot/vmlinux`。OpenWrt 的 `vmlinux-btf` 套件會把檔案安裝在此處。
 
-只有可選的 `native-api` UDP 接收追蹤後備機制會掛接 fentry/fexit 程式，供 UDP 接收優先順序的輔助中繼資料無法取得時使用。它需要核心內建 BTF 和 ftrace，`HONK_VMLINUX_BTF` 無法取代核心內建 BTF；缺少時就降級執行：
+在 TC 上，只有原生 API 已掛接且啟用 `native_api.record_flows` 時，可選的 UDP 接收追蹤後備機制才會掛接 fentry/fexit 程式，供 UDP 接收優先順序的輔助中繼資料無法取得時使用。它需要核心內建 BTF 和 ftrace（`HONK_VMLINUX_BTF` 無法取代）；缺少時就降級執行：
 
 ```text
 CONFIG_DEBUG_INFO_BTF=y
@@ -82,7 +82,7 @@ CONFIG_DYNAMIC_FTRACE=y
 
 ### bpffs
 
-eBPF map 必須固定在 bpffs，不能使用一般目錄：
+TC 和 TUN `host_facts` 的 eBPF map 必須固定在 bpffs，不能使用一般目錄：
 
 ```shell
 sudo install -d -m 0755 /sys/fs/bpf
@@ -213,27 +213,27 @@ source .github/ci/pins.env
 cargo install bpf-linker --version "$BPF_LINKER_VERSION"
 ```
 
-建置目前的 `main`：
+建置目前的 `main` 及已驗證的 eBPF 物件：
 
 ```shell
-unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-(
-  cd crates/honk-ebpf
-  cargo build --release \
-    -Zbuild-std=core --target bpfel-unknown-none
-)
-
-readelf -S crates/honk-ebpf/target/bpfel-unknown-none/release/honk-ebpf \
-  | grep -q '\.BTF'
+# 建置引擎；build.rs 會嵌入已驗證的物件。
 cargo build --release -p honk-core --features ebpf
 sudo install -m 0755 target/release/honk-core /usr/local/bin/honk-core
+
+# 可選：先預建置並驗證 TC、Host 與 TUN 物件。
+just build-ebpf                 # legacy-tc profile
+just build-ebpf packet-ebpf     # packet-only profile
+# 不使用 just 時：
+sh ci/ebpf-objects.sh build legacy-tc
+sh ci/ebpf-objects.sh build packet-ebpf
 ```
 
-`RUSTFLAGS` 會覆寫 eBPF crate 的 BTF 引數，而 Aya 無法載入缺少 `.BTF` 的目標檔，所以清除環境變數和檢查 `.BTF` 這兩步不能省。
+`build.rs` 會執行 `ci/ebpf-objects.sh embed`，用固定的 nightly 編譯器重建缺失或過期的物件，並驗證 `.BTF` 與物件收據。腳本會清除繼承的 `RUSTFLAGS`、
+`CARGO_ENCODED_RUSTFLAGS` 與 `CARGO_PROFILE_*` 覆寫；不要改用 `crates/honk-ebpf` 裡直接執行 `cargo build` 的方式取代這個流程。
 
 ## 最小設定
 
-先用只走直連的設定確認資料路徑能正常啟動，再加入訂閱或代理節點。把 `br-lan` 換成用戶端流量實際進入的 LAN 介面；只代理本機時刪除 `lan_interface`。
+先用只走直連的設定確認資料路徑能正常啟動，再加入訂閱或代理節點。把 `br-lan` 換成用戶端流量實際進入的 LAN 介面；只代理本機時刪除 `lan_interface`。要改用 XDP 或 TUN 而不是 TC，請設定 [`datapath`](./reference/global.md#擷取後端選擇)。
 
 ```dae
 global {
@@ -608,9 +608,9 @@ journal 裡可能還有服務的歷次執行記錄。判斷本次啟動，從最
 
 ## 檢查執行狀態
 
-程式啟動不等於資料路徑可用。日誌應顯示真實 eBPF 後端、介面 hook、listener 和控制面都已就緒。
+程式啟動不等於資料路徑可用。在 TC 上，日誌應顯示真實 eBPF 後端、介面 hook、listener 和控制面都已就緒；XDP 與 TUN 會在 admission 開啟後記錄 `XDP datapath ready` 或 `TUN datapath ready`。
 
-介面繫結狀態對應下列日誌：
+在 TC 上，介面繫結狀態對應下列日誌：
 
 | 介面狀態 | 日誌級別與頻率 | 訊息 |
 | --- | --- | --- |
@@ -628,7 +628,7 @@ sudo bpftool map show
 sudo journalctl -u honk-core --since '5 minutes ago'
 ```
 
-若從原始碼建置了 `honk-tool`，可執行一次唯讀診斷：
+若從原始碼建置了 `honk-tool`，可執行一次唯讀診斷（它檢查 TC 資料路徑的 `daens`、`dae0` 與已固定 map）：
 
 ```shell
 cargo build --release -p honk-tool
@@ -668,7 +668,7 @@ sudo /usr/local/bin/honk-core reload
 
 取消開機啟動不會停止正在執行的服務。要讓 honk 在重新啟動後保持停止，要同時執行停止和取消開機啟動。
 
-介面、TPROXY、`data_dir`、NFQUEUE 開關、DNS 繫結、Clash API listener/secret、快取等程式層級設定變更時，需要重新啟動。執行期間出現或消失的介面不用 reload，介面觀察器會自動繫結和釋放它們。
+資料路徑後端或其裝置設定（LAN/WAN/Host 清單、`xsk`、`workers`、`dns_projection`、TUN 設定）、TC 介面設定、TPROXY、`data_dir`、NFQUEUE、DNS 繫結、Clash API listener/secret、快取等程式層級設定變更時，需要重新啟動。在 TC 上，介面出現或消失不用 reload。
 
 正常停止：
 
@@ -704,14 +704,14 @@ cargo run --release -p honk-core -- \
 
 ## 目前 capability 與限制
 
-- 出站支援 Direct、Block、SOCKS5、Shadowsocks/2022、Trojan、AnyTLS、Hysteria2、TUIC、Juicity、VMess 和 VLESS。[鏈式節點](reference/nodes.md#鏈式節點)由兩到四個代理節點組成。符合條件的出口可承載 UDP，各跳須符合連結所列的協定和位置限制。
-- UDP 支援 Direct、SOCKS5、Shadowsocks、Trojan、AnyTLS、Hysteria2、TUIC、Juicity，明確啟用 UoT v2 的 VMess，以及允許 UDP 的 VLESS。VLESS 的回退編碼和多工 carrier 是兩個獨立選擇。見 [VLESS 節點參考](reference/nodes.md#vless-udp-and-multiplexing)。
+- 出站支援 Direct、Block、SOCKS5、Shadowsocks/2022、Trojan、AnyTLS、Hysteria2、TUIC、Juicity、VMess、VLESS 和 WireGuard。[鏈式節點](reference/nodes.md#鏈式節點)依序經兩到四個受支援的節點撥號；後續各跳必須支援隧道撥號，UDP 鏈還需要符合條件的入口前綴與出口。
+- UDP 支援 Direct、SOCKS5、Shadowsocks、Trojan、AnyTLS、Hysteria2、TUIC、Juicity，明確啟用 UoT v2 的 VMess，允許 UDP 的 VLESS，以及目標位於 `wg_allowed_ips` 內數字位址的 WireGuard。VLESS 的回退編碼和多工 carrier 是兩個獨立選擇。見 [VLESS 節點參考](reference/nodes.md#vless-udp-and-multiplexing)。
 - 群組支援 Selector、URLTest、LoadBalance、Fallback 和 Score。
 - DNS 上游支援 UDP、TCP、DoT、DoH、DoH3 和 DoQ，也可經由 node/group 出站。
 - `direct` 和 `block` 是內建節點，不要在設定中重複宣告。
 - 在 TC 上，`nfqueue_enable` 預設開啟，固定使用佇列 320，並獨佔 `inet honk_nfqueue` / `udp_decision`。同一網路命名空間中的防火牆管理器不能改動這些物件。
-- mock 建置，以及沒有啟用 Cargo `ebpf` feature 的建置，都不提供透明代理。一般的 `cargo build --release` 不含真實資料路徑，必須加上 `--features ebpf`。
-- 目前沒有 VMess 原生 UDP（`CMD_UDP` 或 XUDP） 和無 root 資料路徑，也不支援非 Linux 系統。
+- 既未啟用 `legacy-tc` 也未啟用 `packet-ebpf` 的一般建置在 TC 上使用 mock 後端，不攔截流量；僅啟用 `packet-ebpf` 的建置會拒絕 TC。`ebpf` 啟用 TC、NFQUEUE、XDP 與 TUN。實體 XDP 和一般 TUN 也無需 `packet-ebpf` 即可執行；XDP Host 出口和 TUN `host_facts` 需要它（`ebpf` 已包含）。
+- 目前沒有 VMess 原生 UDP（`CMD_UDP` 或 XUDP）和無 root 資料路徑，也不支援非 Linux 系統。
 
 ## 常見問題
 
@@ -759,7 +759,7 @@ Cargo 相依性已快取時，`just fuzz-replay` 只需要 stable Rust。它使�
 
 設定程式碼、oracle、模糊測試輸入、語料來源檔案或它們的建置輸入有變更時，會執行 `parser` CI 任務；指定 `ci:full` 時也會執行。一般工作區命令不會啟用 `conformance` 和 `fuzz-checks`，所以不需要 Go 或 nightly。
 
-在 PR 中，datapath、eBPF 或 routing 程式碼有變更，或指定 `ci:ebpf`、`ci:full` 時，`ebpf` 任務會在 Linux 6.12 floor 核心上執行真實核心 VM gate。`ci:full` 還會執行 recent-kernel 任務，推送到 main 時兩者都會執行。一個 gate 失敗後，其餘 gate 仍會執行，一次就能看到所有失敗；任務摘要列出每個 gate 的結果和耗時。
+在 PR 中，eBPF、XDP、datapath、netstack、routing 或 `honk-dns` crate 程式碼有變更，或指定 `ci:ebpf`、`ci:full` 時，`ebpf` 任務會在 Linux 6.12 floor 核心上執行真實核心 VM gate。`ci:full` 還會執行 recent-kernel 任務，推送到 main 時兩者都會執行。一個 gate 失敗後，其餘 gate 仍會執行，一次就能看到所有失敗；任務摘要列出每個 gate 的結果和耗時。
 
 每週模糊測試任務使用下列設定：
 

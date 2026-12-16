@@ -4,7 +4,7 @@
 
 ## `honk-core`
 
-`honk-core` 載入設定、初始化控制面，然後選擇真實 eBPF 後端或 mock 後端。
+`honk-core` 載入設定、初始化控制面，然後選擇 TC eBPF 後端、XDP/TUN 共用的使用者空間策略後端，或 mock 後端。
 
 ### 呼叫格式
 
@@ -16,13 +16,14 @@ honk-core [OPTIONS] [COMMAND]
 | --- | --- | --- |
 | `-c`, `--config PATH` | 省略，`/etc/honk/config.dae` | 設定入口檔案。見 [`--config`](#--config)。 |
 | `--log-file PATH` | 省略，未設定 | 覆寫本次引擎行程的 `global.log_file`。見 [`--log-file`](#--log-file)。 |
-| `-b`, `--bpf-object PATH` | 省略，內嵌物件檔 | 替換 `ebpf` 建置內嵌的物件檔；只有真實後端讀取它。 |
+| `-b`, `--bpf-object PATH` | 省略，內嵌物件檔 | 替換 `ebpf` 建置內嵌的物件檔；只有真實 TC 後端讀取它。 |
 | `--bpf-pin-root PATH` | 省略，`/sys/fs/bpf` | eBPF map 的 pin 根目錄，傳給真實後端。 |
 | `--disable-timestamp` | 省略，關 | 主控台日誌行不再帶時間戳記。見 [`--disable-timestamp`](#--disable-timestamp)。 |
 | `-d`, `--debug` | 省略，關 | `RUST_LOG` 沒提供有效過濾器時，用 `debug` 作預設主控台過濾器。 |
-| `--mock-ebpf` | 省略，關 | 用 `MockEbpfBackend`，不載入核心 eBPF。見 [`--mock-ebpf`](#--mock-ebpf)。 |
+| `--mock-ebpf` | 省略，關 | 在 TC 上用 `MockEbpfBackend`，不載入核心 eBPF；XDP/TUN 拒絕此引數。見 [`--mock-ebpf`](#--mock-ebpf)。 |
 | `--store file\|db` | 省略，`file` | 從 `<data-dir>/state/honk.db` 裡的修訂版本載入設定。見 [`--store`](#--store)。 |
 | `--data-dir PATH` | 省略，`/var/lib/honk` | 資料目錄，狀態資料庫在它下面的 `state/honk.db`。見 [`--data-dir`](#--data-dir)。 |
+| `--busy-poll-calibration-experiment` | 關 | 僅供 XDP 實驗：允許身分完整相符的 `status: candidate` 輪詢記錄，仍執行與合格 adaptive 相同的有限 runtime/帳本；不略過身分、駐留、配額或明確 Event。記錄綁定預先寫好的實驗登記，而不是未來成功結果。產品啟動不應帶此引數，reload 不能改變它。 |
 
 兩個二進位檔都提供 `-h`/`--help` 和 `-v`/`--version`。
 
@@ -66,7 +67,7 @@ honk-core --disable-timestamp
 honk-core --mock-ebpf
 ```
 
-使用 `MockEbpfBackend`，不載入核心 eBPF。
+在 TC 上使用 `MockEbpfBackend`，不載入核心 eBPF。XDP 與 TUN 拒絕此引數。
 
 設定要求 `global.nfqueue_enable: true` 時，honk 會記一條 warning，然後只在本行程關閉 NFQUEUE 暫存。
 
@@ -165,9 +166,9 @@ honk-core proxy <group> <node>
 honk-core config export --out PATH [--without-secrets]
 ```
 
-建置時需要包含 `native-api`。把設定資料庫目前的修訂版本寫成一份 `.dae` 檔案；沒給 `--without-secrets` 時，把 listener secret 補回去。
+此命令需要含 `native-api` 的建置。它把設定資料庫目前的修訂版本寫成一份 `.dae` 檔案；沒給 `--without-secrets` 時，把 listener secret 補回去。
 
-匯出讀取已驗證摘要的原始檔，不要求這些檔案通過目前的設定驗證。若升級後 `--store db` 無法啟動，請先[匯出並手動遷移](../../migration/zh/datapath-v2.md)，再匯入或以檔案模式啟動。`InvalidConfig` 不代表資料庫毀損。
+匯出讀取已驗證摘要的原始檔，不要求這些檔案通過目前的設定驗證。若升級後 `--store db` 無法啟動，請先[匯出並手動遷移](../../migration/zh/datapath-v2.md)，再匯入或以檔案模式啟動。`InvalidConfig` 表示設定無效，並非資料庫毀損。
 
 不論常駐程式是否正在執行，都會透過一個以讀寫方式開啟的 query-only 連線讀取資料庫。關閉這個連線不會執行檢查點，也不會刪除 `honk.db-wal`；除了 SQLite 可能建立的 `-shm` 索引，唯一可能的寫入是回滾崩潰遺留的日誌。
 
@@ -211,7 +212,7 @@ honk-core delay <node> [-u|--url HOST:PORT]
 | `HONK_QUIC_GSO` | 省略，未設定 | 強制開啟或關閉 QUIC 出站的 UDP GSO。見 [`HONK_QUIC_GSO`](#honk_quic_gso)。 |
 | `HONK_QUIC_BBR` | 省略 | 相容舊的 BBR v1 要求，見 [`HONK_QUIC_BBR`](#honk_quic_bbr)。 |
 | `TOKIO_WORKER_THREADS` | 省略，核心數 | `honk-core` 的 Tokio worker 數量。見 [`TOKIO_WORKER_THREADS`](#tokio_worker_threads)。 |
-| `HONK_VMLINUX_BTF` | 省略，`/sys/kernel/btf/vmlinux`，其次 `/usr/lib/debug/boot/vmlinux` | 覆寫行程名路由和原生 UDP 接收追蹤共用的原始核心 BTF。見 [`HONK_VMLINUX_BTF`](#honk_vmlinux_btf)。 |
+| `HONK_VMLINUX_BTF` | 省略，`/sys/kernel/btf/vmlinux`，其次 `/usr/lib/debug/boot/vmlinux` | 覆寫 TC loader 行程名路由和原生 UDP 接收追蹤使用的原始核心 BTF。見 [`HONK_VMLINUX_BTF`](#honk_vmlinux_btf)。 |
 | `DAE_LOCATION_ASSET` | 省略，未設定 | `honk-core` 和 `honk-tool` 最先檢查其中 `geoip.dat` 和 `geosite.dat` 的目錄。 |
 
 ### HONK_UI_DOWNLOAD_URL
@@ -270,9 +271,9 @@ Tokio 的 worker 數量。`honk-core` 使用預設的多執行緒執行期，預
 HONK_VMLINUX_BTF=/path/to/vmlinux.btf honk-core
 ```
 
-覆寫行程名路由和原生 UDP 接收追蹤共用的原始核心 BTF。檔案必須匹配執行中的核心。
+覆寫 TC loader 用於行程名路由和原生 UDP 接收追蹤的原始核心 BTF。檔案必須匹配執行中的核心。
 
-明確指定的檔案不可讀或無效時，honk 會拒絕啟動真實後端，不會自行改用其他檔案。TCP 歸屬證明不讀取核心結構，也不依賴它。
+明確指定的檔案不可讀或無效時，honk 會拒絕啟動 TC 後端，不會自行改用其他檔案。XDP 擷取、XDP Host 與 TUN `host_facts` 會直接讀取 `/sys/kernel/btf/vmlinux` 及所需的模組 BTF；此覆寫不適用於它們。TCP 歸屬證明不讀取核心結構，也不依賴它。
 
 ### UDP NFQUEUE
 
@@ -282,7 +283,7 @@ UDP NFQUEUE 沒有環境變數開關，由 `global.nfqueue_enable` 控制，在 
 
 | Key | 含義 |
 | --- | --- |
-| eBPF 物件檔 | 真實後端載入的物件檔。見 [eBPF 物件檔](#ebpf-物件檔)。 |
+| eBPF 物件檔 | 真實 TC 後端載入的物件檔。見 [eBPF 物件檔](#ebpf-物件檔)。 |
 | 核心 BTF | 路由和接收追蹤使用的核心型別資訊。見 [核心 BTF](#核心-btf)。 |
 | Bypass mark | 撥號、探測、DNS 和下載使用的精確 socket mark。見 [Bypass mark](#bypass-mark)。 |
 | TPROXY mark | `TPROXY_MARK = 0x08000000`；`global.tproxy_mark` 必須等於該值。 |
@@ -290,19 +291,19 @@ UDP NFQUEUE 沒有環境變數開關，由 `global.nfqueue_enable` 控制，在 
 
 ### eBPF 物件檔
 
-啟用 `ebpf` feature 時，`build.rs` 透過 `include_bytes!` 內嵌物件檔。`--bpf-object` 會在執行期替換這些位元組。
+啟用 `ebpf` feature 時，`build.rs` 透過 `include_bytes!` 內嵌物件檔。`--bpf-object` 只在真實 TC loader 執行時替換這些位元組；mock 模式不讀取該檔案，選擇 XDP 或 TUN 時也不讀取它，且不會替換 Host 或 TUN 物件。
 
-`packet-ebpf` 建置支援 XDP/TUN，須明確設定 XDP 或 TUN （可省略 `global.nfqueue_enable`，明確設為 `true` 則拒絕）。此建置拒絕 `--bpf-object`（`-b`）。`legacy-tc` 與相容入口 `ebpf` 均包含三個物件。
+僅啟用 `packet-ebpf` 而未啟用 `legacy-tc` 的建置支援 XDP/TUN，不包含傳統 TC loader。它要求明確設定 XDP 或 TUN（可省略 `global.nfqueue_enable`，明確設為 `true` 則拒絕），並拒絕 `--bpf-object`（`-b`）。`legacy-tc` 與相容入口 `ebpf` 均包含三個物件。
 
-honk 在 probe/loading 之前就拒絕物件宣告的 `ByName` pinning：要用未 pin 的 map 重新建置，把 pin 路徑交給 core 管理。沒有啟用 `ebpf` 的建置使用 mock 後端。
+honk 在 probe/loading 之前就拒絕物件宣告的 `ByName` pinning：要用未 pin 的 map 重新建置，把 pin 路徑交給 core 管理。既未啟用 `legacy-tc` 也未啟用 `packet-ebpf` 的一般建置在 TC 上使用 mock 後端；僅啟用 `packet-ebpf` 的建置會拒絕 TC。XDP 與 TUN 使用共用的使用者空間策略後端，其中實體 XDP 與一般 TUN 不需要 `packet-ebpf`，XDP Host 與 TUN `host_facts` 需要它。
 
 ### 核心 BTF
 
-未覆寫時，honk 讀 `/sys/kernel/btf/vmlinux`；不可讀時再讀 `/usr/lib/debug/boot/vmlinux`，也就是 OpenWrt 的 `vmlinux-btf` 套件。只接受原始 BTF；如果只有 ELF 格式的 debug vmlinux，先擷取它的 `.BTF` 段，再用該變數指向擷取結果。
+TC 後端未覆寫時，honk 讀 `/sys/kernel/btf/vmlinux`；不可讀時再讀 `/usr/lib/debug/boot/vmlinux`，也就是 OpenWrt 的 `vmlinux-btf` 套件。只接受原始 BTF；如果只有 ELF 格式的 debug vmlinux，先擷取它的 `.BTF` 段，再用該變數指向擷取結果。
 
-選定的 BTF 統一提供核心欄位偏移、Aya loader 的目標 BTF 和接收追蹤的函式簽章。BTF 缺失或無效時，honk 拒絕啟動。核心 argv 擷取不可用時，仍可退回執行緒的 `comm`。
+選定的 BTF 統一提供核心欄位偏移、Aya loader 的目標 BTF 和接收追蹤的函式簽章。BTF 缺失或無效時，honk 拒絕啟動。核心 argv 擷取不可用時，仍可退回執行緒的 `comm`。XDP 擷取、XDP Host 與 TUN `host_facts` 會直接讀取 `/sys/kernel/btf/vmlinux`（以及所需的 `nf_conntrack` 或 `tun` 模組 BTF）；`HONK_VMLINUX_BTF` 只適用於 TC loader。
 
-原生 UDP 接收追蹤還需要核心自帶的 BTF 和 ftrace，缺了就降級執行；外部檔案替代不了它們。
+在 TC 上，原生 UDP 接收追蹤還需要核心自帶的 BTF 和 ftrace，缺了就降級執行；外部檔案替代不了它們。
 
 ### Bypass mark
 
@@ -314,7 +315,7 @@ honk 在 probe/loading 之前就拒絕物件宣告的 `ByName` pinning：要用�
 
 honk 依序檢查 `DAE_LOCATION_ASSET`、`global.data_dir`、舊根目錄 `/var/share/honk`、工作目錄、`/usr/local/share/honk`、`/usr/share/honk`、`/usr/local/share/dae`、`/usr/share/dae`、`/etc/dae`；每個候選都必須是普通檔案。
 
-見[全域設定參考](./global.md)。
+欄位與預設值見[全域設定參考](./global.md)。
 
 ## `honk-tool`
 
@@ -523,7 +524,7 @@ honk-tool bpf stats [--pin-root PATH]
 
 `stats` 為下面這些計數器逐行輸出標準標籤和計數，還會列印 `CONN_STATE_OCCUPANCY` 插入/刪除水位計，以及非零的每個出站封包/位元組計數。
 
-`BPF_STATS_MAP` 必須有九個槽。工具和引擎版本不匹配時，會以 `unexpected map layout for BPF_STATS_MAP: expected max_entries=9 found 7` 失敗，舊版工具則反過來，這樣就不會錯誤標註計數器。工具、引擎和物件檔要一起升級。
+`BPF_STATS_MAP` 必須有九個槽。工具和引擎版本不匹配時，會以 `unexpected map layout for BPF_STATS_MAP: expected max_entries=9 found 7` 失敗，舊版工具則反過來，這樣就不會錯誤標註計數器。
 
 `stats` 要求 `/sys/devices/system/cpu/possible` 可讀，而且是核心實際匯出的檔案。每個 CPU 緩衝區依這個遮罩裡的 CPU 數量分配，不用 present 或 online 的 CPU 數量。
 
@@ -568,7 +569,7 @@ API 檢查沒有逾時，對端沒有回應時會讓命令一直等待。需要�
 
 #### 檢查項
 
-`diagnose` 會呼叫 `ip`；執行不了 `ip` 就以非零狀態退出，後面的檢查不再執行，也不輸出摘要。
+`diagnose` 會呼叫 `ip`；執行不了 `ip` 就以非零狀態退出，後續檢查不再執行，也不輸出摘要。
 
 該命令為唯讀，檢查以下項目：
 
@@ -577,6 +578,8 @@ API 檢查沒有逾時，對端沒有回應時會讓命令一直等待。需要�
 - `daens` 內的 fwmark 規則；
 - 必需的已固定 map，以及可讀取的佔用/溢位統計；
 - `<api>/version` 的成功 HTTP 回應。
+
+這些網路設施檢查針對 TC 資料路徑。XDP 與 TUN 執行個體沒有 `daens` 命名空間或 `dae0`，會把對應檢查回報為缺失。
 
 #### 結果
 

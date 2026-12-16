@@ -299,7 +299,7 @@ WireGuard uses a dedicated single-peer adapter, including a one-element Mihomo `
 | Allowed IPs | `allowed-ips` on parent or sole peer | `allowed_ips` on parent or sole peer | sole peer `allowed_ips` |
 | UDP permission | `udp`, or agreeing packet `network` | packet `network` | packet `network` |
 
-Key decoding, interface-prefix stripping, allowed-IP canonicalization and MTU bounds are shared with [WireGuard share links and flat nodes](./nodes.md#wireguard). Missing allowed IPs default to both full routes; no tunnel address is synthesized. URI lists delegate to the same canonical parser. Surge-style WireGuard section references are not URI links and remain unsupported.
+Key decoding, tunnel-address prefix stripping, allowed-IP canonicalization and MTU bounds are shared with [WireGuard share links and flat nodes](./nodes.md#wireguard). Missing allowed IPs default to both full routes; no tunnel address is synthesized. URI lists delegate to the same canonical parser. Surge-style WireGuard section references are not URI links and remain unsupported.
 
 | Protocol | Imported options |
 | --- | --- |

@@ -110,11 +110,13 @@ group {
 
 Seconds without a selection after which a group pauses member probes. The behavior corresponds to Clash's `lazy`.
 
-The value is a plain integer: write `idle_timeout: 1800`, not `30m`. `idle_timeout: 0` keeps the group idle between selections without triggering per-selection wake-up probes; it does not time out connections.
+Write it as whole seconds: `idle_timeout: 1800`, not `30m`. `idle_timeout: 0` keeps the group idle between selections without triggering per-selection wake-up probes; it does not time out connections.
 
 The default is `null`, and honk then uses 1800 seconds.
 
-An automatic group is idle until its first selection and again after `idle_timeout` seconds without one. Periodic probes of its direct members pause while it is idle and resume on the next unpinned selection (traversed automatic subgroups wake on use). An active `Selector` or a manually pinned automatic group (on its pinned network) never wakes unselected direct members or unselected subgroups; only a Selector's current TCP and UDP picks, a manually pinned automatic-group member (including its custom `check_url`), and a non-builtin `final` node keep periodic probes while their groups are idle, and changing a selection or pin onto a suspended node probes it immediately. A node pauses periodic probes whenever every automatic group owning it is idle and no group holds it fixed; between full cycles, suspended nodes are recovered only when an owning idle automatic group has no alive member left on TCP, data UDP, or its custom `check_url`.
+An automatic group is idle until its first selection and again after `idle_timeout` seconds without one. Periodic probes of its direct members pause while it is idle and resume on the next unpinned selection (traversed automatic subgroups wake on use).
+
+An active `Selector` or a manually pinned automatic group (on its pinned network) never wakes unselected direct members or unselected subgroups. While groups are idle, a Selector's current TCP and UDP picks keep periodic probes. The only other nodes probed are a manually pinned automatic-group member (including its custom `check_url`) and a non-builtin `final` node. Changing a selection or pin onto a suspended node probes it immediately. A node pauses periodic probes whenever every automatic group owning it is idle and no group holds it fixed. Between full cycles, honk recovers suspended nodes only when an owning idle automatic group has no alive member left on TCP, data UDP, or its custom `check_url`.
 
 ```dae
 group {
@@ -220,7 +222,9 @@ Every configured Selector TCP proxy leaf stays warm. After resolving its TCP cho
 
 Native `PUT /api/v1/groups/{groupId}/selection` accepts a direct `member_id` and a required `network: "tcp"|"udp"|"both"`. A both-network change validates and publishes in one step, and a TCP write leaves UDP pins intact but may steer automatic UDP selection. A Clash selection writes both networks and displays TCP. Both writers share the `control/reload` owner, per-network persistence and warm-up callbacks. Per-network choices survive reload and persistence, and interruption is acknowledged only after the actual closes. On an automatic group, the same write pins the member until DELETE selection or the next configuration activation clears it.
 
-Restricted native Group PATCH edits parser-owned source spans, but only when the group's accepted source is writable. It supports policy, name (cross-source rename), static direct membership (`member_ids`), default member, final, exit, tolerance, idle timeout, interruption, `tcp_udp_affinity` and check URL; it does not support icon or dynamic filters. Other source bytes are unchanged. It uses the quoted accepted group/config revision, checked independently of source disk hashes; a request must carry a strong `If-Match` for the group ETag. Full validation, durable write and reload still apply, and a write is not activation success. If activation is rejected after the write, the disk contents are not rolled back. See the [group API contract](./api.md#nodes-and-groups).
+Restricted native Group PATCH edits parser-owned source spans, but only when the group's accepted source is writable. It supports policy, name (cross-source rename), static direct membership (`member_ids`), default member, final, exit, tolerance, idle timeout, interruption, `tcp_udp_affinity` and check URL. It does not support icon or dynamic filters. Other source bytes stay unchanged.
+
+It uses the quoted accepted group/config revision, which honk checks independently of source disk hashes; a request must carry a strong `If-Match` for the group ETag. Full validation, durable write and reload still apply, and a write is not activation success. If honk rejects activation after the write, it does not roll back the disk contents. See the [group API contract](./api.md#nodes-and-groups).
 
 ### URLTest cold start
 
@@ -234,7 +238,7 @@ A small share of new TCP relay connections may use a different direct member for
 
 Regular waves compare probe RTTs. With `idle_timeout: 0`, TCP compares fresh dial RTTs instead. Promotions have a short canary period; a hard failure can restore the previous eligible winner. A pin overrides automatic choice without manufacturing switch evidence. See the [lifecycle](../design/groups.md#score-scoring-and-lifecycle) for thresholds, recovery and pool limits.
 
-[Native group detail](./api.md#nodes-and-groups) reports the actual switch and rollback history, leaf RTT, failure streak, directional rates and the number of avoided targets. It never lists business destinations. Clash keeps its automatic `url_test` representation and read-only `scoreVerification` projection.
+[Native group detail](./api.md#nodes-and-groups) reports the actual switch and rollback history, per-leaf probe RTT, failure streak, directional rates and the number of avoided targets. It never lists business destinations. Clash keeps its automatic `url_test` representation and read-only `scoreVerification` projection.
 
 ## Declarations
 
@@ -291,7 +295,7 @@ A group with `exit: E` dials its selected leaf as a route: the leaf, then the ex
 - Probes, delay tests and the latency shown for the group measure the leaf alone. Flows and DNS flows report the leaf captured when the route was selected; the Clash connection chain also lists the route's hops.
 - When `final: direct` collapses to a single exit, the Native TCP and DNS attempt's `selection_path` ends at the built-in `direct` member, and `leaf_node_id` and `leaf_node_name` identify the exit dialed. Health and Score retry exclusion use the exit. The Clash connection chain lists the exit, then `direct`, then the groups.
 - An appended exit equal to the preceding hop is not dialed twice. A later, nonadjacent occurrence is a separate hop; the leaf's own chain is unchanged.
-- Validation rejects a route longer than four hops. It uses selection's limits (eight nested groups at most, each group once on a path, only the first node a `final` names) but is stricter than selection: it walks the groups before cycles are cut, starts from every declared group, shadowed namesakes included, and counts a group's exit stack even when the group has no leaf. So it can reject a route selection never dials.
+- Validation rejects a route longer than four hops. It reuses selection's limits (at most eight nested groups, each group once on a path, only the first node a `final` names). Validation checks more strictly. It walks the groups before cycles are cut and starts from every declared group, shadowed namesakes included. It also counts a group's exit stack even when the group has no leaf. This can therefore reject a route selection never dials.
 
 ### UDP through an exit
 
@@ -313,7 +317,9 @@ An exit does not need to accept a direct connection from honk. If front `A` repe
 
 TCP recovery checks use an existing HTTP health target through the authorized route. A valid response on the same health address family can reopen a failed prefix if the route traversed that prefix in order. Writes, a stream without a response, a different front and checks from a retired configuration do not qualify. Without an authorized check, the prefix stays closed until eligible traffic supplies that evidence.
 
-Active UDP recovery requires explicitly configured [`global.udp_check_dns`](./global.md#udp_check_dns). An omitted or empty list authorizes no routed recovery traffic. Recovery sends a UDP DNS query through the same admitted chain or route to a configured destination in the failed health address family. A valid answer must come from the expected peer address and port and match the DNS transaction ID and question. The configuration and any Selector choice used to authorize the check must still be current. The answer can reopen only the witnessed fault scope. Ordinary node checks continue to use their effective defaults.
+Active UDP recovery requires explicitly configured [`global.udp_check_dns`](./global.md#udp_check_dns). An omitted or empty list authorizes no routed recovery traffic. Recovery sends a UDP DNS query through the same admitted chain or route to a configured destination in the failed health address family.
+
+A valid answer must come from the expected peer address and port and match the DNS transaction ID and question. The configuration and any Selector choice used to authorize the check must still be current. The answer can reopen only the witnessed fault scope. Ordinary node checks continue to use their effective defaults.
 
 Removing the original chain or route ends its active UDP recovery. A reply through a different front provides no recovery evidence for that path.
 
