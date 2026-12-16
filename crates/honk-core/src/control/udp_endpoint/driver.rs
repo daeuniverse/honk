@@ -933,6 +933,58 @@ pub(super) fn unadmitted_timeout(endpoint: &UdpEndpoint, error: io::Error) -> Pa
         PacketSendFailure::Congestion(error)
     }
 }
+#[cfg(all(feature = "embedded", packet_datapath))]
+impl UdpEndpoint {
+    // Only the synchronous, unsubmitted head is attributable. Both stock sockets
+    // are unconnected: ECONNREFUSED may describe an earlier datagram.
+    fn refuse_unsubmitted(&self, packet: &QueuedDatagram, error: &io::Error) {
+        use honk_outbound::socket_error::{PhysicalSocketError, SocketOsError};
+        let (Some(direct), admission::DatagramData::Bare(ip), Some(source)) =
+            (&self.bare_direct, &packet.data, self.packet_source())
+        else {
+            return;
+        };
+        let unreachable = match error.raw_os_error() {
+            Some(libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN | libc::EHOSTDOWN) => true,
+            // Flow attaches a physical socket fact to the two unreachable errors.
+            None => PhysicalSocketError::extract(error).is_some_and(|fact| {
+                matches!(
+                    fact.os_error,
+                    SocketOsError::HostUnreachable | SocketOsError::NetworkUnreachable
+                )
+            }),
+            _ => false,
+        };
+        if !unreachable
+            || direct.network != ip.network
+            || honk_outbound::util::socket_protection_refused(error)
+        {
+            return;
+        }
+        let (Some(pool), Some(memory)) = (direct.pool.upgrade(), direct.memory.upgrade()) else {
+            return;
+        };
+        source.owner().udp_refuse(
+            ip.scope,
+            ip.binding,
+            ip.network,
+            &ip.original,
+            honk_netstack::UdpRefuse::HostUnreachable,
+            || {
+                !self.retired()
+                    && !pool.terminal.load(Ordering::Acquire)
+                    && !packet.expired_at(queue_now(), QUEUED_PACKET_MAX_AGE)
+                    && !ip.shutdown.requested()
+                    && direct.published.routing_live(&direct.policy)
+                    && direct.mode.as_ref().is_none_or(|(live, pinned)| {
+                        live.try_read().is_some_and(|m| m.revision() == *pinned)
+                    })
+                    && memory.app.get().is_some_and(|app| app.current())
+            },
+        );
+    }
+}
+
 async fn send_one(
     endpoint: &UdpEndpoint,
     stats: &StatsManager,
@@ -962,6 +1014,10 @@ async fn send_one(
         accepted_send(endpoint);
     }
     let result = finish_attempt(endpoint, attempt, source_admitted.as_ref(), sent);
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    if let Err(PacketSendFailure::Transport(error)) = &result {
+        endpoint.refuse_unsubmitted(&packet, error);
+    }
     if matches!(&result, Err(PacketSendFailure::Transport(e)) if is_auxiliary_retirement(e)) {
         return result.map(|_| ());
     }

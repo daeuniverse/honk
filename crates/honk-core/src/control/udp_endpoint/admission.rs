@@ -78,8 +78,50 @@ impl EndpointKey {
 /// acquires them before copying; owned ingress transfers its allocation only
 /// after the same bounded admission succeeds.
 pub(in crate::control) struct QueuedDatagram {
-    pub(super) data: Bytes,
+    pub(super) data: DatagramData,
     accounting: DatagramAccounting,
+}
+
+// Bytes has a spare discriminant. Only a verified, single bare packet needs a
+// range and ingress identity; keep the prepaid queue cell the size of Bytes.
+#[derive(Clone)]
+pub(super) enum DatagramData {
+    Payload(Bytes),
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    Bare(Arc<BarePacket>),
+}
+
+const _: () = assert!(size_of::<DatagramData>() == size_of::<Bytes>());
+
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(super) struct BarePacket {
+    pub original: Bytes,
+    pub shutdown: Arc<crate::control::ShutdownIntent>,
+    pub start: usize,
+    pub network: honk_outbound::util::NetworkEpoch,
+    pub scope: ScopeId,
+    pub binding: u64,
+}
+
+impl std::ops::Deref for DatagramData {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Payload(bytes) => bytes,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            Self::Bare(p) => &p.original[p.start..],
+        }
+    }
+}
+
+impl DatagramData {
+    fn into_payload(self) -> Bytes {
+        match self {
+            Self::Payload(bytes) => bytes,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            Self::Bare(p) => p.original.slice(p.start..),
+        }
+    }
 }
 
 struct DatagramAccounting {
@@ -121,7 +163,7 @@ impl AsRef<[u8]> for FundedPacket {
 
 #[cfg_attr(not(test), derive(Clone))]
 pub(in crate::control) struct FundedDatagram {
-    data: Bytes,
+    data: DatagramData,
     budget: Arc<honk_netstack::MemoryBudget>,
 }
 
@@ -149,10 +191,38 @@ impl FundedDatagram {
     ) -> Option<Self> {
         let memory = budget.reserve(data.len().checked_add(size_of::<FundedPayload>() + 64)?)?;
         Some(Self {
-            data: Bytes::from_owner(FundedPayload {
+            data: DatagramData::Payload(Bytes::from_owner(FundedPayload {
                 bytes: data.into(),
                 _memory: memory,
-            }),
+            })),
+            budget: Arc::clone(budget),
+        })
+    }
+
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn copy_bare(
+        shutdown: &Arc<crate::control::ShutdownIntent>,
+        scope: &crate::control::netstack::PacketScope,
+        packet: &[u8],
+        payload: std::ops::Range<usize>,
+        budget: &Arc<honk_netstack::MemoryBudget>,
+    ) -> Option<Self> {
+        let bytes = packet.get(..payload.end)?;
+        let memory = budget.reserve(bytes.len().checked_add(
+            size_of::<FundedPayload>() + 64 + size_of::<BarePacket>() + 2 * size_of::<usize>(),
+        )?)?;
+        Some(Self {
+            data: DatagramData::Bare(Arc::new(BarePacket {
+                original: Bytes::from_owner(FundedPayload {
+                    bytes: bytes.into(),
+                    _memory: memory,
+                }),
+                start: payload.start,
+                shutdown: shutdown.clone(),
+                network: honk_outbound::util::current_network_epoch(),
+                scope: scope.scope(),
+                binding: scope.binding(),
+            })),
             budget: Arc::clone(budget),
         })
     }
@@ -167,11 +237,11 @@ impl FundedDatagram {
         }
         let memory = budget.reserve(size_of::<FundedPacket>() + 64)?;
         Some(Self {
-            data: Bytes::from_owner(FundedPacket {
+            data: DatagramData::Payload(Bytes::from_owner(FundedPacket {
                 packet,
                 payload,
                 _memory: memory,
-            }),
+            })),
             budget: Arc::clone(budget),
         })
     }
@@ -246,7 +316,7 @@ impl DatagramPayload<'_> {
             Self::Borrowed(data) => Bytes::copy_from_slice(data),
             #[cfg(any(feature = "legacy-tc", test))]
             Self::Owned(data) => data,
-            Self::Funded(data) => data.data,
+            Self::Funded(data) => data.data.into_payload(),
         }
     }
 }
@@ -472,6 +542,32 @@ const _: () = assert!(size_of::<UdpInitLease>() <= 544);
 
 #[cfg(all(feature = "embedded", packet_datapath))]
 impl UdpInitLease {
+    pub(in crate::control) fn bind_bare_direct(
+        &self,
+        endpoint: &mut UdpEndpoint,
+        published: &crate::control::PublishedGenerationHandle,
+        snapshot: &crate::control::connection::routing::PacketRoutingSnapshot,
+        mode: Option<&crate::mode::SharedModeState>,
+        network: honk_outbound::util::NetworkEpoch,
+    ) {
+        if self.pool.bare_idle.is_none() || endpoint.is_source() || endpoint.target_is_domain {
+            return;
+        }
+        let Some(memory) = &self.initializer.memory else {
+            return;
+        };
+        endpoint.bare_direct = Some(Box::new(BareDirect {
+            published: published.clone(),
+            policy: snapshot.published.weak_routing_identity(),
+            mode: mode
+                .zip(snapshot.mode_state.as_ref())
+                .map(|(shared, pinned)| (shared.clone(), pinned.revision())),
+            network,
+            memory: Arc::downgrade(memory),
+            pool: Arc::downgrade(&self.pool),
+        }));
+    }
+
     pub(in crate::control) fn bind_app(&self, app: crate::control::uid::app::AppFlow) -> bool {
         let Some(memory) = &self.initializer.memory else {
             return false;
@@ -696,6 +792,7 @@ impl UdpInitLease {
             .expect("uncommitted UDP lease must retain its first datagram")
             .data
             .clone()
+            .into_payload()
     }
 
     pub(in crate::control) fn take_first(&mut self) -> Option<QueuedDatagram> {
@@ -1059,7 +1156,7 @@ impl UdpEndpointPool {
                         .ok_or(PacketAdmissionError::GlobalPayloadFull)?
                         .data
                 } else {
-                    data.into_bytes()
+                    DatagramData::Payload(data.into_bytes())
                 }
             }
         };

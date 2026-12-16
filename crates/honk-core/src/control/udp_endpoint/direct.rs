@@ -198,6 +198,11 @@ impl Queue {
         pool: &UdpEndpointPool,
         _terminal: Option<&observation::SharedTerminal>,
     ) -> Result<Arc<Socket>, DirectUdpCandidate> {
+        #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+        if crate::control::packet_endpoint::tests::udp::unreachable::reject_registration(&candidate)
+        {
+            return Err(candidate);
+        }
         let Some(fence) = self.fence.try_join_lease() else {
             return Err(candidate);
         };
@@ -315,6 +320,14 @@ impl Socket {
     }
 
     pub(super) fn send_batch(&self, payloads: &[&[u8]], gso: &mut bool) -> io::Result<usize> {
+        #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+        if let Some(error) = crate::control::packet_endpoint::tests::udp::unreachable::send_error(
+            self.target(),
+            "queue_direct",
+            payloads,
+        ) {
+            return Err(error);
+        }
         self.watch
             .queue
             .backend

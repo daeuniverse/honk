@@ -164,7 +164,7 @@ impl UdpEndpointPool {
             + 16 * size_of::<Semaphore>();
         #[cfg(all(feature = "embedded", packet_datapath))]
         let bytes = if self.bare_idle.is_some() {
-            bytes.checked_add(crate::control::uid::app::FLOW_BYTES)?
+            bytes.checked_add(crate::control::uid::app::FLOW_BYTES + size_of::<BareDirect>())?
         } else {
             bytes
         };

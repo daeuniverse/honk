@@ -1978,3 +1978,867 @@ async fn admitted_udp_keeps_route_after_fact_withdrawal() {
     .await
     .expect("already committed UDP must not be re-decided after fact withdrawal");
 }
+
+#[cfg(all(feature = "embedded", target_os = "linux"))]
+pub(in crate::control) mod unreachable {
+    use super::*;
+    use crate::control::netstack::OutputLease;
+    use honk_outbound::util::{ProtectPolicy, SocketProtector};
+    use std::cell::RefCell;
+    use std::task::{Context, Poll, Waker};
+
+    // Only substitute a send to this test's loopback peer. Keep the real selector,
+    // protected socket, executor, queue admission, settlement and output ledger.
+    struct Probe {
+        peer: SocketAddr,
+        reject: bool,
+        registered: Option<u16>,
+        errno: Option<i32>,
+        calls: Vec<(&'static str, Vec<u8>)>,
+        offered: usize,
+    }
+    thread_local! {
+        static PROBE: RefCell<Option<Probe>> = const { RefCell::new(None) };
+    }
+    pub(in crate::control) fn reject_registration(
+        candidate: &honk_outbound::proxy::direct::DirectUdpCandidate,
+    ) -> bool {
+        PROBE.with_borrow_mut(|p| {
+            let Some(p) = p.as_mut().filter(|p| p.peer == candidate.target()) else {
+                return false;
+            };
+            p.registered = Some(candidate.socket().local_addr().unwrap().port());
+            p.reject
+        })
+    }
+    pub(in crate::control) fn send_error(
+        peer: SocketAddr,
+        path: &'static str,
+        data: &[&[u8]],
+    ) -> Option<io::Error> {
+        PROBE.with_borrow_mut(|p| {
+            let p = p.as_mut().filter(|p| p.peer == peer)?;
+            p.offered = data.len();
+            p.calls.push((path, data[0].to_vec()));
+            p.errno.map(io::Error::from_raw_os_error)
+        })
+    }
+    fn probe<R>(f: impl FnOnce(&mut Probe) -> R) -> R {
+        PROBE.with_borrow_mut(|p| f(p.as_mut().unwrap()))
+    }
+    struct Protect;
+    impl SocketProtector for Protect {
+        fn protect(&self, _: std::os::fd::RawFd) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    struct Fixture {
+        ep: PacketEndpoints,
+        owner: PacketEndpointOwner,
+        scope: PacketScope,
+        driver: PacketDriver,
+        budget: Arc<MemoryBudget>,
+        server: UdpSocket,
+        src: SocketAddr,
+        dst: SocketAddr,
+        published: crate::control::PublishedGenerationHandle,
+        tracker: Arc<crate::connection_tracker::ConnectionTracker>,
+        flags: crate::mode::DatapathFlagsHandle,
+        commands: mpsc::Sender<crate::control::ControlCommand>,
+    }
+    impl Fixture {
+        async fn new(v6: bool, route: &str) -> Self {
+            let budget = MemoryBudget::new(24 << 20);
+            let (scope, owner) = scope(&budget);
+            let server = UdpSocket::bind(if v6 { "[::1]:0" } else { "127.0.0.1:0" })
+                .await
+                .unwrap();
+            let dst = server.local_addr().unwrap();
+            let (mut plane, _health) = local_plane_with(|cfg| {
+                if route == "dns" {
+                    cfg.dns.upstream = vec![honk_config::dns::DnsUpstream {
+                        name: "loopback".into(),
+                        address: dst.to_string(),
+                        protocol: honk_config::types::DnsProtocol::Udp,
+                        tls_server_name: None,
+                        outbound: None,
+                    }];
+                    cfg.dns.routing.fallback = "loopback".into();
+                }
+                cfg.groups[0].nodes.truncate(1);
+                cfg.routing.default_outbound = if route == "group" {
+                    "packet-control"
+                } else {
+                    "direct"
+                }
+                .into();
+                if route == "sniff" {
+                    cfg.global.dial_mode = "domain".into();
+                }
+            })
+            .await;
+            plane.resource_budget = crate::control::ResourceBudget::for_nofile(8192);
+            let tracker = plane.connection_tracker.clone();
+            let mode = Arc::new(parking_lot::RwLock::new(crate::mode::ModeState::new(
+                "Rule", "",
+            )));
+            plane.set_mode_state(mode);
+            let flags = plane.ensure_datapath_flags_coordinator().unwrap();
+            let published = plane.published();
+            let commands = plane.command_sender();
+            let idle = ReplyIdle {
+                unreplied: Duration::from_secs(10),
+                replied: Duration::from_secs(30),
+            };
+            let (ep, mut owner, mut drivers) =
+                PacketEndpoints::start_bare(&mut Some(plane), (scope.clone(), owner), (8, idle))
+                    .await
+                    .unwrap();
+            PacketDriver::prepare_bare_tun_direct(&mut drivers, &budget)
+                .unwrap()
+                .unwrap();
+            owner.bare_ready().await.unwrap();
+            ep.capture_ready().unwrap();
+            let src = if v6 {
+                "[2001:db8::10]:41000"
+            } else {
+                "192.0.2.10:41000"
+            }
+            .parse()
+            .unwrap();
+            PROBE.replace(Some(Probe {
+                peer: dst,
+                reject: route == "reject",
+                registered: None,
+                offered: 0,
+                errno: None,
+                calls: vec![],
+            }));
+            Self {
+                ep,
+                owner,
+                scope,
+                driver: drivers.pop().unwrap(),
+                budget,
+                server,
+                src,
+                dst,
+                published,
+                tracker,
+                flags,
+                commands,
+            }
+        }
+        fn packet(&self, payload: &[u8], id: u16) -> Vec<u8> {
+            let mut pkt = vec![0; payload.len() + 64];
+            let n = wire::udp::emit_packet(&mut pkt, self.src, self.dst, payload).unwrap();
+            pkt.truncate(n);
+            if self.src.is_ipv6() {
+                pkt.splice(40..40, [17, 0, 0, 0, 0, 0, 0, 0]);
+                pkt[6] = 60;
+                pkt[2..4].copy_from_slice(&id.to_be_bytes());
+                pkt[4..6].copy_from_slice(&((n - 32) as u16).to_be_bytes());
+            } else {
+                pkt.splice(20..20, [1, 1, 0, 0]);
+                pkt[0] = 0x46;
+                pkt[2..4].copy_from_slice(&((n + 4) as u16).to_be_bytes());
+                pkt[4..6].copy_from_slice(&id.to_be_bytes());
+                pkt[10..12].fill(0);
+                let sum = wire::checksum::checksum(&pkt[..24]);
+                pkt[10..12].copy_from_slice(&sum.to_be_bytes());
+            }
+            pkt
+        }
+        fn receive(&self, bytes: &[u8]) {
+            let mut pump = bytes.to_vec();
+            self.ep
+                .receive(self.scope.scope(), &pump, Instant::now())
+                .unwrap();
+            pump.fill(0xaa);
+        }
+        fn turn(&mut self) {
+            let mut cx = Context::from_waker(Waker::noop());
+            self.driver
+                .service_tun_direct(&mut cx, Instant::now())
+                .unwrap();
+            self.driver.service(&mut cx, Instant::now());
+        }
+        fn output(&self) -> Option<OutputLease> {
+            match self
+                .scope
+                .poll_output(&mut Context::from_waker(Waker::noop()))
+            {
+                Poll::Ready(out) => out,
+                Poll::Pending => None,
+            }
+        }
+        async fn sent(&mut self, count: usize) {
+            while probe(|p| p.calls.len()) < count {
+                self.turn();
+                tokio::task::yield_now().await;
+            }
+        }
+        async fn settled(&mut self) {
+            while self
+                .ep
+                .shared
+                .udp_pool
+                .contains(self.scope.scope(), self.src, self.dst, None)
+            {
+                self.turn();
+                tokio::task::yield_now().await;
+            }
+            self.turn();
+        }
+        fn check(&self, original: &[u8]) {
+            let output = self
+                .output()
+                .expect("missing ICMP for failed direct UDP head");
+            assert_eq!(output.class(), honk_datapath::buffer::TxClass::Control);
+            assert_eq!(output.flow_id(), None);
+            assert_eq!(output.transmit().csum, honk_netstack::TxCsum::Full);
+            assert_eq!(output.transmit().gso, None);
+            let ip = wire::parse_ip(output.packet()).unwrap();
+            assert_eq!((ip.src, ip.dst), (self.dst.ip(), self.src.ip()));
+            let msg = &output.packet()[ip.payload];
+            assert_eq!(
+                (ip.proto, msg[0], msg[1]),
+                if ip.src.is_ipv6() {
+                    (58, 1, 3)
+                } else {
+                    (1, 3, 1)
+                }
+            );
+            let err = wire::icmp::parse(ip.src, ip.dst, msg).unwrap().unwrap();
+            let quote = &msg[err.quoted];
+            assert_eq!(quote, original, "wrong datagram quoted");
+            let inner = wire::parse_ip(quote).unwrap();
+            let udp = &quote[inner.payload];
+            assert_eq!(udp[..2], self.src.port().to_be_bytes());
+            assert_eq!(udp[2..4], self.dst.port().to_be_bytes());
+            assert_eq!(udp[4..6], (udp.len() as u16).to_be_bytes());
+            assert!(wire::udp::verify_checksum(inner.src, inner.dst, udp));
+            output.release();
+        }
+        async fn finish(mut self) {
+            assert!(self.output().is_none(), "unexpected ICMP output");
+            PROBE.take();
+            self.ep.close();
+            self.driver.close_tun_direct();
+            let mut join = std::pin::pin!(self.owner.run());
+            std::future::poll_fn(|cx| {
+                self.driver.service(cx, Instant::now());
+                join.as_mut().poll(cx)
+            })
+            .await
+            .unwrap();
+            drop((self.ep, self.scope, self.driver, self.published));
+            assert_eq!(self.budget.used(), 0);
+        }
+    }
+    const LIMIT: Duration = Duration::from_secs(10);
+    fn child(name: &str) -> bool {
+        if crate::test_support::run_exact_in_child(
+            "HONK_UDP_ICMP_CHILD",
+            &format!("control::packet_endpoint::tests::udp::unreachable::{name}"),
+        ) {
+            return true;
+        }
+        ProtectPolicy::Active(Arc::new(Protect)).install(None, false);
+        false
+    }
+
+    #[tokio::test]
+    async fn bare_udp_icmp_wire() {
+        if child("bare_udp_icmp_wire") {
+            return;
+        }
+        for route in ["queue", "reject", "sniff"] {
+            for v6 in [false, true] {
+                for errno in [
+                    libc::ENETUNREACH,
+                    libc::EHOSTUNREACH,
+                    libc::ENETDOWN,
+                    libc::EHOSTDOWN,
+                ] {
+                    tokio::time::timeout(LIMIT, async {
+                        let mut f = Fixture::new(v6, route).await;
+                        probe(|p| p.errno = Some(errno));
+                        let packet = f.packet(b"datagram", 0x4532);
+                        f.receive(&packet);
+                        f.sent(1).await;
+                        f.settled().await;
+                        let path = if route == "queue" {
+                            "queue_direct"
+                        } else {
+                            "flow_driver"
+                        };
+                        assert_eq!(probe(|p| p.calls.clone()), [(path, b"datagram".to_vec())]);
+                        assert_eq!(probe(|p| p.registered.is_some()), route != "sniff");
+                        f.check(&packet);
+                        let stats = f.ep.shared.stats.snapshot();
+                        assert_eq!((stats["direct"].tx_bytes, stats["direct"].rx_bytes), (0, 0));
+                        assert_eq!(f.ep.shared.stats.udp_snapshot().first_send_failures, 1);
+                        f.finish().await;
+                    })
+                    .await
+                    .unwrap();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_udp_icmp_hot() {
+        if child("bare_udp_icmp_hot") {
+            return;
+        }
+        for route in ["queue", "reject", "sniff"] {
+            for v6 in [false, true] {
+                tokio::time::timeout(LIMIT, async {
+                    let mut f = Fixture::new(v6, route).await;
+                    f.receive(&f.packet(b"first", 1));
+                    f.sent(1).await;
+                    let mut buf = [0; 128];
+                    let (n, peer) = f.server.recv_from(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..n], b"first");
+                    if route != "sniff" {
+                        assert_eq!(probe(|p| p.registered), Some(peer.port()));
+                    }
+                    assert!(f.output().is_none());
+                    probe(|p| p.errno = Some(libc::EHOSTUNREACH));
+                    let second = f.packet(b"different second", 2);
+                    f.receive(&second);
+                    f.sent(2).await;
+                    f.settled().await;
+                    assert_eq!(probe(|p| p.calls[1].1.clone()), b"different second");
+                    f.check(&second);
+                    let stats = f.ep.shared.stats.snapshot();
+                    assert_eq!((stats["direct"].tx_bytes, stats["direct"].rx_bytes), (5, 0));
+                    assert_eq!(f.ep.shared.stats.udp_snapshot().first_send_failures, 0);
+                    f.finish().await;
+                })
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bare_udp_icmp_exclusions() {
+        if child("bare_udp_icmp_exclusions") {
+            return;
+        }
+        tokio::time::timeout(LIMIT, async {
+            for route in ["queue", "reject"] {
+                for errno in [
+                    libc::EAGAIN,
+                    libc::EINTR,
+                    libc::ENOBUFS,
+                    libc::ENFILE,
+                    libc::EMFILE,
+                    libc::ENOMEM,
+                    libc::EACCES,
+                    libc::EPERM,
+                    libc::EINVAL,
+                    libc::EADDRNOTAVAIL,
+                    libc::EAFNOSUPPORT,
+                    libc::EMSGSIZE,
+                    libc::ETIMEDOUT,
+                    libc::ECANCELED,
+                    libc::EIO,
+                    libc::ENOPROTOOPT,
+                    libc::EOPNOTSUPP,
+                    libc::ECONNREFUSED,
+                ] {
+                    let mut f = Fixture::new(false, route).await;
+                    probe(|p| p.errno = Some(errno));
+                    f.receive(&f.packet(b"local error", 1));
+                    f.sent(1).await;
+                    if route != "queue"
+                        || !matches!(errno, libc::EAGAIN | libc::EINTR | libc::ENOBUFS)
+                    {
+                        f.settled().await;
+                    }
+                    f.finish().await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_udp_icmp_group_direct() {
+        if child("bare_udp_icmp_group_direct") {
+            return;
+        }
+        tokio::time::timeout(LIMIT, async {
+            for reject in [false, true] {
+                let mut f = Fixture::new(false, "group").await;
+                probe(|p| {
+                    p.reject = reject;
+                    p.errno = Some(libc::ENETUNREACH);
+                });
+                f.receive(&f.packet(b"indirect", 1));
+                f.sent(1).await;
+                f.settled().await;
+                assert_eq!(
+                    probe(|p| p.calls[0].0),
+                    if reject {
+                        "flow_driver"
+                    } else {
+                        "queue_direct"
+                    }
+                );
+                assert!(probe(|p| p.registered.is_some()));
+                assert!(
+                    f.output().is_none(),
+                    "Group selecting Direct must not emit ICMP"
+                );
+                f.finish().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_udp_icmp_without_original() {
+        if child("bare_udp_icmp_without_original") {
+            return;
+        }
+        tokio::time::timeout(LIMIT, async {
+            for route in ["queue", "reject"] {
+                for split in [false, true] {
+                    let mut f = Fixture::new(false, route).await;
+                    probe(|p| p.errno = Some(libc::ENETUNREACH));
+                    let data = vec![0x35; 3000];
+                    if split {
+                        let meta = RxMeta {
+                            gso: Some(honk_netstack::GsoRx {
+                                kind: honk_netstack::GsoKind::UdpL4,
+                                size: 1000,
+                            }),
+                            ..RxMeta::VERIFY
+                        };
+                        f.ep.receive_with_meta_source(
+                            f.scope.scope(),
+                            &packet(f.src, f.dst, 0, &data),
+                            meta,
+                            Instant::now(),
+                            false,
+                            |_, _| true,
+                        )
+                        .unwrap();
+                    } else {
+                        let parts = fragments(f.src, f.dst, &data);
+                        assert!(parts.len() > 1);
+                        for part in parts.iter().rev() {
+                            f.receive(part);
+                        }
+                    }
+                    f.sent(1).await;
+                    f.settled().await;
+                    assert_eq!(
+                        probe(|p| p.calls[0].1.len()),
+                        if split { 1000 } else { 3000 }
+                    );
+                    f.finish().await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_udp_icmp_credit_and_limiter() {
+        if child("bare_udp_icmp_credit_and_limiter") {
+            return;
+        }
+        tokio::time::timeout(LIMIT, async {
+            for route in ["queue", "reject"] {
+                let mut f = Fixture::new(false, route).await;
+                let mut held = Vec::new();
+                probe(|p| p.errno = Some(libc::ENETUNREACH));
+                for id in 1..=9 {
+                    f.src.set_port(41000 + id);
+                    let pkt = f.packet(b"rate", id);
+                    f.receive(&pkt);
+                    f.sent(usize::from(id)).await;
+                    f.settled().await;
+                    match id {
+                        1 | 2 => held.push(f.output().expect("paid control frame")),
+                        3 => {
+                            assert!(f.output().is_none(), "no control credit");
+                            held.clear();
+                        }
+                        4..=7 => f.check(&pkt),
+                        _ => assert!(f.output().is_none(), "per-source burst exceeded six"),
+                    }
+                }
+                // Suppression must release the reservation for the next source.
+                f.src = "192.0.2.12:43000".parse().unwrap();
+                let pkt = f.packet(b"after", 10);
+                f.receive(&pkt);
+                f.sent(10).await;
+                f.settled().await;
+                f.check(&pkt);
+                f.finish().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_udp_ready_routing_identity() {
+        if child("bare_udp_ready_routing_identity") {
+            return;
+        }
+        tokio::time::timeout(LIMIT, async {
+            for (route, path) in [("queue", "queue_direct"), ("reject", "flow_driver")] {
+                for change in ["reload", "diagnostics", "target", "aba", "app"] {
+                    let mut f = Fixture::new(false, route).await;
+                    f.flags
+                        .set_global_selection("a".repeat(65536))
+                        .await
+                        .unwrap();
+                    f.flags.set_mode("Direct").await.unwrap();
+                    if change == "app" {
+                        f.tracker
+                            .app_routes
+                            .replace(Some(crate::control::AppRoutingPolicy {
+                                unknown_uid: crate::control::AppAction::Direct,
+                                ..Default::default()
+                            }))
+                            .await
+                            .unwrap();
+                    }
+                    f.receive(&f.packet(b"first", 1));
+                    f.sent(1).await;
+                    let mut buf = [0; 16];
+                    let (n, peer) = f.server.recv_from(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..n], b"first");
+                    let endpoint = || {
+                        f.ep.shared
+                            .udp_pool
+                            .get(f.scope.scope(), f.src, f.dst)
+                            .unwrap()
+                    };
+                    let ready = Arc::downgrade(&endpoint());
+                    let cap = f.ep.shared.udp_pool.live_cap.as_ref().unwrap().clone();
+                    assert_eq!(cap.limit(), 6 << 20);
+                    assert!((1..=cap.limit()).contains(&cap.used()));
+                    assert!(f.budget.used() <= f.budget.limit());
+                    match change {
+                        "reload" => {
+                            let old = f.published.load();
+                            let generation = Arc::downgrade(&old);
+                            let router = Arc::downgrade(&old.router);
+                            let config = Arc::downgrade(&old.config);
+                            let mut next = (*old.config).clone();
+                            drop(old);
+                            next.routing = honk_config::parser::parse_dae_config(
+                                "routing { l4proto(udp) -> direct\n fallback: block }",
+                            )
+                            .unwrap()
+                            .routing;
+                            // Rotate the DNS projection too: it owns the bootstrap router.
+                            let (result, reply) = tokio::sync::oneshot::channel();
+                            f.commands
+                                .send(crate::control::ControlCommand::ReloadConfig {
+                                    request_id: 1,
+                                    config: Box::new(next),
+                                    diagnostics: Vec::new(),
+                                    sources: None,
+                                    expected_group_revision: None,
+                                    result,
+                                })
+                                .await
+                                .unwrap();
+                            let outcome = reply.await.unwrap().outcome;
+                            assert!(
+                                matches!(outcome, crate::control::ReloadOutcome::Committed { .. }),
+                                "{outcome:?}"
+                            );
+                            assert!(
+                                generation.upgrade().is_none(),
+                                "old publication pinned by {path}"
+                            );
+                            assert!(router.upgrade().is_none(), "old router pinned by {path}");
+                            assert!(config.upgrade().is_none(), "old config pinned by {path}");
+                        }
+                        "diagnostics" => f
+                            .published
+                            .update_for_test(|g| g.diagnostics = Arc::default()),
+                        "target" => f
+                            .flags
+                            .set_global_selection("b".repeat(65536))
+                            .await
+                            .unwrap(),
+                        "aba" | "app" => {
+                            f.flags.set_mode("Global").await.unwrap();
+                            f.flags.set_mode("Direct").await.unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                    assert!(Arc::ptr_eq(&ready.upgrade().unwrap(), &endpoint()));
+                    f.receive(&f.packet(b"second", 2));
+                    f.sent(2).await;
+                    let (n, same) = f.server.recv_from(&mut buf).await.unwrap();
+                    assert_eq!((same, &buf[..n]), (peer, b"second".as_slice()));
+                    f.server.send_to(b"reply", peer).await.unwrap();
+                    loop {
+                        f.turn();
+                        if let Some(out) = f.output() {
+                            assert_eq!(wire_reply_payload(out.packet(), f.src, f.dst), b"reply");
+                            out.release();
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    probe(|p| p.errno = Some(libc::EHOSTUNREACH));
+                    let failed = f.packet(b"failed", 3);
+                    f.receive(&failed);
+                    f.sent(3).await;
+                    f.settled().await;
+                    assert_eq!(
+                        probe(|p| p.calls.iter().map(|c| c.0).collect::<Vec<_>>()),
+                        [path; 3]
+                    );
+                    if matches!(change, "diagnostics" | "app") {
+                        f.check(&failed);
+                    } else {
+                        assert!(f.output().is_none(), "obsolete {change} on {path}");
+                    }
+                    f.finish().await;
+                    assert_eq!(cap.used(), 0);
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_udp_icmp_fences() {
+        if child("bare_udp_icmp_fences") {
+            return;
+        }
+        tokio::time::timeout(LIMIT, async {
+            for route in ["queue", "reject"] {
+                for fence in ["network", "routing", "policy", "mode", "closed", "retired"] {
+                    let mut f = Fixture::new(false, route).await;
+                    f.receive(&f.packet(b"accepted", 1));
+                    f.sent(1).await;
+                    assert_eq!(f.server.recv(&mut [0; 16]).await.unwrap(), 8);
+                    let pool = &f.ep.shared.udp_pool;
+                    let endpoint = pool.get(f.scope.scope(), f.src, f.dst).unwrap();
+                    probe(|p| p.errno = Some(libc::ENETUNREACH));
+                    if fence == "policy" {
+                        f.tracker
+                            .app_routes
+                            .replace(Some(Default::default()))
+                            .await
+                            .unwrap();
+                    }
+                    f.receive(&f.packet(b"queued", 2));
+                    match fence {
+                        "network" => {
+                            honk_outbound::util::advance_network_epoch();
+                        }
+                        "routing" => f.published.update_for_test(|g| g.generation += 1),
+                        "policy" => (),
+                        "mode" => f.flags.set_mode("Direct").await.unwrap(),
+                        "closed" => f.scope.close_admission(),
+                        "retired" => endpoint.kill(true),
+                        _ => unreachable!(),
+                    }
+                    drop(endpoint);
+                    if fence != "retired" {
+                        f.sent(2).await;
+                    }
+                    f.settled().await;
+                    assert!(f.output().is_none(), "obsolete {fence} on {route}");
+                    f.finish().await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_udp_icmp_protection() {
+        if child("bare_udp_icmp_protection") {
+            return;
+        }
+        struct Deny(std::sync::atomic::AtomicUsize);
+        impl SocketProtector for Deny {
+            fn protect(&self, _: std::os::fd::RawFd) -> io::Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::from_raw_os_error(libc::ENETUNREACH))
+            }
+        }
+        tokio::time::timeout(LIMIT, async {
+            for disabled in [false, true] {
+                for route in ["queue", "sniff"] {
+                    let mut f = Fixture::new(disabled, route).await;
+                    let deny = Arc::new(Deny(0.into()));
+                    ProtectPolicy::Active(deny.clone()).install(None, disabled);
+                    if !disabled {
+                        // A non-loopback target reaches protect before socket bind or send.
+                        f.dst = "192.0.2.11:443".parse().unwrap();
+                    }
+                    probe(|p| {
+                        p.peer = f.dst;
+                        p.errno = Some(libc::ENETUNREACH);
+                    });
+                    f.receive(&f.packet(b"policy", 1));
+                    assert!(
+                        f.ep.shared
+                            .udp_pool
+                            .contains(f.scope.scope(), f.src, f.dst, None)
+                    );
+                    f.settled().await;
+                    assert_eq!(deny.0.load(Ordering::Relaxed), usize::from(!disabled));
+                    assert!(probe(|p| p.calls.is_empty()));
+                    f.finish().await;
+                    ProtectPolicy::Active(Arc::new(Protect)).install(None, false);
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_udp_icmp_dns_and_app() {
+        if child("bare_udp_icmp_dns_and_app") {
+            return;
+        }
+        tokio::time::timeout(LIMIT, async {
+            let mut f = Fixture::new(false, "dns").await;
+            let query = dns_query_payload();
+            f.dst.set_port(53);
+            probe(|p| {
+                p.peer = f.dst;
+                p.errno = Some(libc::ENETUNREACH);
+            });
+            f.receive(&f.packet(&query, 1));
+            let mut response = [0; 1024];
+            let (n, peer) = f.server.recv_from(&mut response).await.unwrap();
+            assert_eq!(
+                honk_dns::wire::parse_dns_question(&response[..n]),
+                Some(("a.com".to_owned(), 1))
+            );
+            response[2] = 0x81;
+            response[3] = 0x80;
+            f.server.send_to(&response[..n], peer).await.unwrap();
+            let answer = loop {
+                f.turn();
+                if let Some(out) = f.output() {
+                    break out;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(
+                &wire_reply_payload(answer.packet(), f.src, f.dst)[..2],
+                &query[..2]
+            );
+            answer.release();
+            assert!(probe(|p| p.calls.is_empty()));
+            f.finish().await;
+            let mut f = Fixture::new(false, "group").await;
+            f.tracker
+                .app_routes
+                .replace(Some(crate::control::AppRoutingPolicy {
+                    unknown_uid: crate::control::AppAction::Direct,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+            probe(|p| p.errno = Some(libc::EHOSTDOWN));
+            let pkt = f.packet(b"app", 2);
+            f.receive(&pkt);
+            f.sent(1).await;
+            f.settled().await;
+            f.check(&pkt);
+            f.finish().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_udp_icmp_special_and_batch_head() {
+        if child("bare_udp_icmp_special_and_batch_head") {
+            return;
+        }
+        tokio::time::timeout(LIMIT, async {
+            let mut f = Fixture::new(false, "queue").await;
+            let pkt = f.packet(b"head", 1);
+            let special = packet("0.0.0.0:41000".parse().unwrap(), f.dst, 0, b"special");
+            let refuse = |original: &[u8], scope, binding| {
+                f.scope.udp_refuse(
+                    scope,
+                    binding,
+                    honk_outbound::util::current_network_epoch(),
+                    original,
+                    honk_netstack::UdpRefuse::HostUnreachable,
+                    || true,
+                )
+            };
+            refuse(&special, f.scope.scope(), f.scope.binding());
+            refuse(&pkt, ScopeId::HOST, f.scope.binding());
+            refuse(&pkt, f.scope.scope(), f.scope.binding() + 2);
+            assert!(f.output().is_none());
+            probe(|p| p.errno = Some(libc::ENETUNREACH));
+            f.receive(&pkt);
+            f.receive(&f.packet(b"tail", 2));
+            f.sent(1).await;
+            f.settled().await;
+            assert_eq!(
+                probe(|p| p.calls.clone()),
+                [("queue_direct", b"head".to_vec())]
+            );
+            assert_eq!(probe(|p| p.offered), 2);
+            f.check(&pkt);
+            f.finish().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    // Also run with sendmsg fault-injected to EINVAL: the real sendmmsg fallback
+    // must commit the same two datagrams without an intermediate ICMP.
+    #[tokio::test]
+    async fn bare_udp_icmp_gso() {
+        if child("bare_udp_icmp_gso") {
+            return;
+        }
+        tokio::time::timeout(LIMIT, async {
+            let mut f = Fixture::new(false, "queue").await;
+            f.receive(&f.packet(b"head", 1));
+            f.receive(&f.packet(b"tail", 2));
+            f.sent(1).await;
+            assert_eq!(probe(|p| (p.calls[0].0, p.offered)), ("queue_direct", 2));
+            let mut buf = [0; 64];
+            for expected in [b"head", b"tail"] {
+                let n = f.server.recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], expected);
+            }
+            assert_eq!(
+                f.server.try_recv(&mut buf).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            let stats = f.ep.shared.stats.snapshot();
+            assert_eq!((stats["direct"].tx_bytes, stats["direct"].rx_bytes), (8, 0));
+            f.finish().await;
+        })
+        .await
+        .unwrap();
+    }
+}

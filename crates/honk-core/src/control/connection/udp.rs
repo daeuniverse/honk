@@ -707,6 +707,19 @@ impl ControlPlaneHandle {
             && lease
                 .packet_source()
                 .is_some_and(|source| source.direct_udp_owner(client_addr));
+        // Prove the route before selection: a Group can also produce a Direct socket.
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        let bare_direct = (mode_builtin == Some(honk_ebpf_common::OutboundIndex::Direct)
+            && original_dst.port() != 53
+            && raw_dns_route.is_none()
+            && !target_is_domain
+            && plan.mode == crate::group::SelectionPlanMode::Authoritative
+            && matches!(plan.candidates.as_slice(), [sole] if sole.feedback.is_none()
+                && sole.selection_chain.len() == 1
+                && sole.target.node.id == honk_config::config::DIRECT_NODE_ID
+                && dial::standalone_udp_target(&sole.target)
+                && self.proxy_registry.can_handoff_packet_direct(&runtime_generation, &sole.target)))
+            .then(honk_outbound::util::current_network_epoch);
         let prepared = {
             let prepare = self.prepare_udp_candidates(
                 lease.scope(),
@@ -945,6 +958,16 @@ impl ControlPlaneHandle {
             ),
         };
         endpoint.bind_packet_source(lease.packet_source().cloned())?;
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if let (Some(network), Some(snapshot)) = (bare_direct, &packet_routing) {
+            lease.bind_bare_direct(
+                &mut endpoint,
+                &self.published,
+                snapshot,
+                self.mode_state.as_ref(),
+                network,
+            );
+        }
         endpoint.set_traffic_evidence(evidence.clone());
         {
             endpoint.native = EndpointObservation::new(native_terminal.clone(), commit_observer);

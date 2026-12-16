@@ -9,7 +9,7 @@ mod source;
 pub(in crate::control) mod startup;
 #[cfg(target_os = "linux")]
 pub(in crate::control) mod tcp_budget;
-mod udp;
+pub(in crate::control) mod udp;
 
 #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
 impl PacketEndpoints {

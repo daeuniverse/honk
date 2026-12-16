@@ -644,6 +644,67 @@ impl Drop for OutputReservation<'_> {
 }
 
 impl PacketScope {
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn udp_refuse(
+        &self,
+        scope: ScopeId,
+        binding: u64,
+        network: honk_outbound::util::NetworkEpoch,
+        original: &[u8],
+        how: honk_netstack::UdpRefuse,
+        current: impl FnOnce() -> bool,
+    ) {
+        self.0.with(|inner| {
+            if inner.bare_stats.is_none()
+                || self.scope() != scope
+                || self.binding() != binding
+                || binding & 1 != 0
+                || inner.custody.closing
+                || inner.custody.aborted
+                || inner.custody.finished
+                || inner.custody.rights != Rights::Driven
+                || inner
+                    .custody
+                    .capture_admission
+                    .as_ref()
+                    .is_some_and(|gate| !gate.load(Ordering::Acquire))
+                || !inner.protocol.stack.as_ref().is_some_and(Stack::accepting)
+            {
+                return;
+            }
+            let _ = network.with_current(|| {
+                if !current() {
+                    return;
+                }
+                let Ok(Some(lease)) = inner.reserve_output(TxClass::Control) else {
+                    return;
+                };
+                let mut reservation = OutputReservation {
+                    inner,
+                    lease: Some(lease),
+                };
+                let index = reservation.inner.index(lease);
+                let core = &mut reservation.inner.protocol;
+                let Some(stack) = core.stack.as_mut() else {
+                    return;
+                };
+                let out = core.frames[index].as_mut().expect("reserved control frame");
+                let Ok(Some(len)) = stack.udp_refuse(Instant::now(), how, original, out) else {
+                    return;
+                };
+                let tx = Transmit {
+                    len,
+                    gso: None,
+                    csum: honk_netstack::TxCsum::Full,
+                    flow: None,
+                    source: None,
+                };
+                reservation.lease = None;
+                reservation.inner.publish(lease, tx, TxClass::Control, None);
+            });
+        });
+    }
+
     /// The returned owner must be run and joined by the embedding endpoint/task owner.
     /// No task is spawned and no network/capture authority is granted here.
     pub fn new(

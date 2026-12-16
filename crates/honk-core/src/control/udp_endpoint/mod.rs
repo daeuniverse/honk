@@ -206,9 +206,21 @@ enum EndpointTransport {
     Source(SourceEndpoint),
 }
 
+#[cfg(all(feature = "embedded", packet_datapath))]
+struct BareDirect {
+    published: crate::control::PublishedGenerationHandle,
+    policy: crate::control::published::WeakRoutingIdentity,
+    mode: Option<(crate::mode::SharedModeState, u64)>,
+    network: honk_outbound::util::NetworkEpoch,
+    memory: std::sync::Weak<budget::EntryMemory>,
+    pool: std::sync::Weak<UdpEndpointPool>,
+}
+
 /// A pooled UDP endpoint representing one NAT mapping.
 pub struct UdpEndpoint {
     transport: EndpointTransport,
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    bare_direct: Option<Box<BareDirect>>,
     packet_source: Option<SourceWork>,
     /// The relay target address (upstream proxy).
     pub relay_addr: SocketAddr,
@@ -349,6 +361,8 @@ impl UdpEndpoint {
         Self {
             dead: AtomicBool::new(false),
             transport,
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            bare_direct: None,
             packet_source: None,
             relay_addr,
             target_is_domain,
@@ -715,6 +729,17 @@ impl UdpEndpoint {
         admitted: Option<&AtomicBool>,
         attempt: &mut Option<honk_outbound::proxy::QuicSendAttempt<'a>>,
     ) -> io::Result<Option<Instant>> {
+        #[cfg(all(test, feature = "embedded", target_os = "linux"))]
+        if let Some(error) = crate::control::packet_endpoint::tests::udp::unreachable::send_error(
+            self.relay_addr,
+            self.executor_name(),
+            &[data],
+        ) {
+            return Err(honk_outbound::socket_error::PhysicalSocketError::annotate(
+                self.relay_addr.ip(),
+                error,
+            ));
+        }
         let operation = async {
             match &self.transport {
                 #[cfg(packet_datapath)]

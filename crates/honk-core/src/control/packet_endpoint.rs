@@ -1205,7 +1205,34 @@ impl PacketEndpoints {
                 dst,
                 dscp,
                 payload,
-            } => borrowed(src, dst, dscp, &packet[payload]),
+            } => {
+                // A reassembly or split run has no unique original header per datagram.
+                #[cfg(all(feature = "embedded", packet_datapath))]
+                if self.shared.bare && dst.port() != 53 {
+                    self.queue_datagram(
+                        scope,
+                        src,
+                        dst,
+                        dscp,
+                        admission.take(),
+                        captured(),
+                        auxiliary,
+                        |budget| {
+                            FundedDatagram::copy_bare(
+                                &self.shared.shutdown,
+                                scope,
+                                packet,
+                                payload,
+                                budget,
+                            )
+                        },
+                    )
+                } else {
+                    borrowed(src, dst, dscp, &packet[payload])
+                }
+                #[cfg(not(all(feature = "embedded", packet_datapath)))]
+                borrowed(src, dst, dscp, &packet[payload])
+            }
             Rx::TransparentOwned {
                 src,
                 dst,

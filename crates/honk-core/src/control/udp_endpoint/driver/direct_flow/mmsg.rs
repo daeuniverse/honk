@@ -45,6 +45,13 @@ impl DirectUdpFlow {
         if let Err(e) = &result {
             self.report_physical_send(e);
         }
+        // This is after GSO fallback and never runs for a ring completion.
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if let Err(error) = &result
+            && !self.socket.stopped()
+        {
+            self.context.endpoint.refuse_unsubmitted(&self.tx[0], error);
+        }
         let sent = result?;
         Ok(Submission::Complete(sent, count))
     }
