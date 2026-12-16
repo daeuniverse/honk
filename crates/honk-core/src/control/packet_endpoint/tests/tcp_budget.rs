@@ -528,6 +528,181 @@ mod bare {
     use honk_netstack::wire::tcp::{ACK, FIN, RST, SYN};
     use std::task::{Context, Poll, Waker};
 
+    #[tokio::test]
+    async fn bare_tun_ten_tcp_per_second_for_two_minutes() {
+        use std::os::unix::net::UnixDatagram;
+        use tokio::time::{advance, pause};
+
+        async fn until<T>(
+            mut turn: impl FnMut(),
+            mut ready: impl FnMut() -> Option<T>,
+            stage: &str,
+        ) -> T {
+            let start = Instant::now();
+            loop {
+                turn();
+                if let Some(value) = ready() {
+                    return value;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "timeout: {stage}");
+                tokio::task::yield_now().await;
+            }
+        }
+
+        let opts = crate::embed::EmbedOptions::new(".", "main.dae");
+        let budget = MemoryBudget::new(opts.tun_memory_budget_bytes);
+        let (scope, owner) = PacketScope::bare_tun(1500, &budget).unwrap();
+        let (mut plane, _health) = local_plane_with(|cfg| {
+            cfg.groups.clear();
+            cfg.routing.default_outbound = "direct".into();
+        })
+        .await;
+        plane.resource_budget = crate::control::ResourceBudget::for_nofile(8192);
+        let idle = ReplyIdle {
+            unreplied: opts.udp_unreplied_timeout,
+            replied: opts.udp_replied_timeout,
+        };
+        let (ep, mut owner, drivers) = PacketEndpoints::start_bare(
+            &mut Some(plane),
+            (scope.clone(), owner),
+            (opts.max_udp_endpoints, idle),
+        )
+        .await
+        .unwrap();
+        let (fd, peer) = UnixDatagram::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut pump = TunPump::<false, _, Vec<_>>::from_drivers(
+            fd.into(),
+            1500,
+            drivers,
+            ep.clone(),
+            scope.scope(),
+            Arc::new(AtomicBool::new(true)),
+            &budget,
+        )
+        .unwrap();
+        owner.bare_ready().await.unwrap();
+        let used = budget.used();
+        assert!(budget.limit() - used >= 4 << 20);
+        ep.capture_ready().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let dst = listener.local_addr().unwrap();
+        let send = |port, ack, flags| {
+            let mut packet = [0; 128];
+            let len = wire::tcp::emit_packet(
+                &mut packet,
+                [192, 0, 2, 10].into(),
+                dst.ip(),
+                &wire::tcp::Header {
+                    src_port: port,
+                    dst_port: dst.port(),
+                    seq: if flags == SYN { 100 } else { 101 },
+                    ack,
+                    flags,
+                    window: 4096,
+                    urgent: 0,
+                    options: Default::default(),
+                },
+                [&[], &[]],
+            )
+            .unwrap();
+            assert_eq!(peer.send(&packet[..len]).unwrap(), len);
+        };
+        let reply = |port, flags, ack| {
+            let mut buf = [0; 1500];
+            let len = match peer.recv(&mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
+                result => result.unwrap(),
+            };
+            let ip = wire::parse_ip(&buf[..len]).unwrap();
+            let (h, _) = wire::tcp::parse(&buf[ip.payload]).unwrap();
+            assert_eq!((h.dst_port, h.flags, h.ack), (port, flags, ack));
+            Some(h.seq)
+        };
+        let mut peak = used;
+        let mut max_index = 0;
+        let mut last_ack = 0;
+        let mut timer = std::pin::pin!(None);
+        let mut turn = || {
+            peak = peak.max(budget.used());
+            if let Poll::Ready(r) =
+                pump.poll_turn(&mut Context::from_waker(Waker::noop()), timer.as_mut())
+            {
+                r.unwrap();
+            }
+            peak = peak.max(budget.used());
+            let s = scope.stats().unwrap();
+            assert_eq!(
+                s.drops, [0; 16],
+                "stack drop at {} tombstones",
+                s.timewait_entries
+            );
+            assert_eq!(s.control_dropped, 0);
+            assert_eq!(ep.shared.stats.tcp_admission(), Default::default());
+        };
+        pause();
+        let start = tokio::time::Instant::now();
+        for i in 0..1200u16 {
+            if i != 0 {
+                advance(Duration::from_millis(100)).await;
+            }
+            assert_eq!(start.elapsed(), Duration::from_millis(u64::from(i) * 100));
+            let port = 41000 + i;
+            send(port, 0, SYN);
+            let seq = until(&mut turn, || reply(port, SYN | ACK, 101), "SYN-ACK").await;
+            send(port, seq.wrapping_add(1), ACK);
+            let id = until(&mut turn, || scope.attached_tun_flow(), "Direct handoff").await;
+            max_index = max_index.max(id.index());
+            let (upstream, _) = listener.accept().unwrap();
+            upstream.shutdown(std::net::Shutdown::Write).unwrap();
+            let fin = until(&mut turn, || reply(port, FIN | ACK, 101), "active FIN").await;
+            last_ack = fin.wrapping_add(1);
+            send(port, last_ack, FIN | ACK);
+            let seq = until(&mut turn, || reply(port, ACK, 102), "final ACK").await;
+            assert_eq!(seq, last_ack);
+            // The supervisor may release the application after the final ACK is written.
+            let s = until(
+                &mut turn,
+                || scope.stats().filter(|s| s.flows == 0),
+                "compact TIME_WAIT",
+            )
+            .await;
+            assert_eq!(s.half_open, 0);
+            assert_eq!(
+                s.timewait_entries,
+                usize::from(i + 1).min(600),
+                "port {port}"
+            );
+            assert!(scope.attached_tun_flow().is_none());
+        }
+        assert!(max_index >= 256);
+        let steady = budget.used();
+        // Renew the last tombstone just before its original deadline, then drain it.
+        advance(Duration::from_millis(59_900)).await;
+        send(42199, last_ack, FIN | ACK);
+        assert_eq!(
+            until(&mut turn, || reply(42199, ACK, 102), "duplicate FIN ACK").await,
+            last_ack
+        );
+        advance(Duration::from_millis(100)).await;
+        turn();
+        assert_eq!(scope.stats().unwrap().timewait_entries, 1);
+        advance(Duration::from_millis(59_900)).await;
+        turn();
+        assert_eq!(scope.stats().unwrap().timewait_entries, 0);
+        assert_eq!(ep.shared.stats.tcp_snapshot().capacity_rejections, 0);
+        eprintln!(
+            "bare TCP=1200 step_ms=100 max_index={max_index} ready={used} steady={steady} peak={peak} ratio={:.8}",
+            peak as f64 / budget.limit() as f64
+        );
+        assert!(5 * peak <= 3 * budget.limit());
+        pump.shutdown().await.unwrap();
+        owner.run().await.unwrap();
+        drop((ep, scope));
+        assert_eq!(budget.used(), 0);
+    }
+
     struct Peer {
         scope: PacketScope,
         ep: PacketEndpoints,

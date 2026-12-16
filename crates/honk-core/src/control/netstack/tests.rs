@@ -2071,6 +2071,29 @@ fn stale_or_closing_flow_marker_does_not_admit_another_incarnation() {
     );
 }
 
+#[cfg(all(feature = "embedded", packet_datapath))]
+#[tokio::test]
+async fn bare_tun_scales_protocol_slots_not_live_floors() {
+    for (mib, mtu, slots, live) in [
+        (12, 1280, 448, 128),
+        (24, 1500, 896, 256),
+        (32, 9000, 1193, 341),
+    ] {
+        let budget = MemoryBudget::new(mib << 20);
+        let (scope, owner) = PacketScope::bare_tun(mtu, &budget).unwrap();
+        assert_eq!(scope.0.device.configured_slots, slots);
+        assert_eq!(scope.live_tcp_limit(), live);
+        assert_eq!(scope.prepare_endpoint(None).unwrap(), slots + 32 + 64);
+        owner.shutdown().await;
+        drop(scope);
+        assert_eq!(budget.used(), 0);
+    }
+    let tiny = MemoryBudget::new(128 << 10);
+    let error = PacketScope::bare_tun(1500, &tiny).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+    assert_eq!(tiny.used(), 0);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn mobile_budget_funds_the_configured_stack_share() {

@@ -751,6 +751,10 @@ impl PacketEndpoints {
                 scopes.len()
             )
         })?;
+        #[cfg(all(feature = "embedded", packet_datapath))]
+        if bare_idle.is_some() {
+            tcp_capacity = tcp_capacity.min(scopes[0].0.live_tcp_limit());
+        }
         let tcp_task_slots = tcp_capacity.min(plane.resource_budget.elastic_tcp_flows(0, 0));
         let tcp_tasks = TaskRegistry::accounted(tcp_task_slots, &budget).map_err(|error| {
             anyhow::anyhow!(

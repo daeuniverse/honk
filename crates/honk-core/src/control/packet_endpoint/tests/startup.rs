@@ -1492,7 +1492,7 @@ fn tun_dns_bind_starts_with_prepared_addresses_and_marks_both_transports() {
 #[cfg(all(feature = "embedded", packet_datapath))]
 #[tokio::test]
 async fn bare_udp_exact_capacity_and_startup_headroom() {
-    use crate::control::{ResourceBudget, netstack::capture_scope_with_output, udp_endpoint};
+    use crate::control::{ResourceBudget, udp_endpoint};
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
     let opts = crate::embed::EmbedOptions::new(".", "main.dae");
     assert_eq!(
@@ -1515,9 +1515,7 @@ async fn bare_udp_exact_capacity_and_startup_headroom() {
         (8192, 256),
     ] {
         let budget = MemoryBudget::new(opts.tun_memory_budget_bytes);
-        let pair =
-            capture_scope_with_output(1500, 1, 64, 1500, honk_netstack::TxCaps::NONE, &budget)
-                .unwrap();
+        let pair = PacketScope::bare_tun(1500, &budget).unwrap();
         let id = pair.0.scope();
         let (mut plane, _health) = local_plane().await;
         plane.resource_budget = ResourceBudget::for_nofile(fds);
@@ -1554,15 +1552,18 @@ async fn bare_udp_exact_capacity_and_startup_headroom() {
         )
         .unwrap();
         owner.bare_ready().await.unwrap();
-        let free = budget.limit() - budget.used();
+        let used = budget.used();
+        let free = budget.limit() - used;
         let pool = &endpoints.shared.udp_pool;
         let cap = pool.live_cap.as_ref().unwrap();
         eprintln!(
-            "bare slots={n} static={} free={free} live={}",
+            "bare UDP={n} used={used} free={free} ratio={:.8} static={} live={}",
+            used as f64 / budget.limit() as f64,
             udp_endpoint::budget::PoolMemory::static_bytes_for(n).unwrap(),
             cap.used()
         );
         assert!(free >= 4 << 20);
+        assert!(5 * used <= 3 * budget.limit());
         assert_eq!(cap.limit(), 6 << 20);
         let reserve = |i: u16| {
             pool.reserve_or_enqueue_at(

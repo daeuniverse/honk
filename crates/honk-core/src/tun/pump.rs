@@ -142,6 +142,15 @@ pub struct TunPump<
 impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDriver]>>
     TunPump<VNET, T, D>
 {
+    fn packet_time() -> Instant {
+        // Bare socketpair tests advance protocol time without sleeping through TIME_WAIT.
+        #[cfg(test)]
+        if !VNET {
+            return tokio::time::Instant::now().into_std();
+        }
+        Instant::now()
+    }
+
     pub(super) fn poll_with<M>(
         &mut self,
         cx: &mut Context<'_>,
@@ -159,7 +168,7 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
             Instant,
         ) -> anyhow::Result<()>,
     ) -> Poll<anyhow::Result<()>> {
-        let now = Instant::now();
+        let now = Self::packet_time();
         let drivers = self.drivers.as_mut();
         let serviced = service_turn(drivers, cx, now, |drivers, cx| {
             if !active {
@@ -180,7 +189,7 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
                             now,
                         )
                     })?;
-            let tx_now = Instant::now();
+            let tx_now = Self::packet_time();
             let mut direct_more = false;
             for driver in drivers.iter_mut() {
                 direct_more |= driver.service_tun_direct(cx, tx_now)?;
@@ -285,7 +294,7 @@ impl<D: AsMut<[PacketDriver]> + AsRef<[PacketDriver]>> TunPump<false, OwnedFd, D
             _memory: memory,
         };
         pump.direct_fence = Some(
-            PacketDriver::prepare_tun_direct(pump.drivers.as_mut(), budget)?
+            PacketDriver::prepare_bare_tun_direct(pump.drivers.as_mut(), budget)?
                 .ok_or_else(|| io::Error::from(io::ErrorKind::OutOfMemory))?,
         );
         if !pump.drivers.as_ref()[0].tun_direct_udp_ready() {

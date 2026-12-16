@@ -1,11 +1,11 @@
 use super::{EmbedStartError, TunnelEvents, TunnelExitCode, TunnelState};
 use crate::control::{
     ControlPlane,
-    netstack::capture_scope_with_output,
+    netstack::PacketScope,
     packet_endpoint::{PacketEndpointOwner, PacketEndpoints, TunPump},
 };
 use crate::tun::pump::PumpError;
-use honk_netstack::{MemoryBudget, TxCaps};
+use honk_netstack::MemoryBudget;
 use std::{
     future::poll_fn,
     sync::{
@@ -113,15 +113,8 @@ impl Tunnel {
         events: Arc<TunnelEvents>,
     ) -> Result<Self, EmbedStartError> {
         let budget = MemoryBudget::new(limit);
-        let (scope, owner) = capture_scope_with_output(
-            u32::from(mtu),
-            1,
-            64,
-            usize::from(mtu.max(1280)),
-            TxCaps::NONE,
-            &budget,
-        )
-        .map_err(|_| EmbedStartError::budget(limit))?;
+        let (scope, owner) =
+            PacketScope::bare_tun(mtu, &budget).map_err(|_| EmbedStartError::budget(limit))?;
         let id = scope.scope();
         let (endpoints, mut owner, drivers) =
             match PacketEndpoints::start_bare(plane, (scope, owner), udp).await {

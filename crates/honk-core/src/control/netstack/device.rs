@@ -40,14 +40,18 @@ pub(crate) enum TunOutput {
 
 pub(super) struct DeviceBindings {
     pub(super) configured_slots: usize,
+    #[cfg(feature = "embedded")]
+    live_flows: usize,
     pub(super) direct_relay_runtime: OnceLock<DirectRelayOwner>,
     udp_queue: Mutex<std::sync::Weak<crate::control::udp_endpoint::direct::Queue>>,
 }
 
 impl DeviceBindings {
-    pub(super) fn new(configured_slots: usize) -> Self {
+    pub(super) fn new(configured_slots: usize, _live_flows: u32) -> Self {
         Self {
             configured_slots,
+            #[cfg(feature = "embedded")]
+            live_flows: _live_flows as usize,
             direct_relay_runtime: OnceLock::new(),
             udp_queue: Mutex::default(),
         }
@@ -55,6 +59,37 @@ impl DeviceBindings {
 }
 
 impl PacketScope {
+    #[cfg(feature = "embedded")]
+    pub(crate) fn bare_tun(
+        mtu: u16,
+        budget: &Arc<MemoryBudget>,
+    ) -> io::Result<(Self, PacketOwner)> {
+        let (live, max_waiters) = realm::flow_limits(budget.limit(), 1);
+        if max_waiters == 0 {
+            return Err(capacity());
+        }
+        let mut cfg = Config::new(rand::random());
+        cfg.mode = Mode::Transparent {
+            exclude: Default::default(),
+        };
+        cfg.mtu = mtu;
+        cfg.max_flows = live as u32;
+        cfg.memory_limit = budget.limit() / 2;
+        // At 24 MiB, keep 256 live floors and 640 more slab slots for compact TIME_WAIT.
+        let limits = RuntimeLimits {
+            max_slots: live * 7 / 2,
+            control_frames: CAPTURE_CONTROL_FRAMES,
+            bulk_frames: 64,
+            max_waiters,
+        };
+        Self::new(cfg, Arc::clone(budget), limits, Instant::now())
+    }
+
+    #[cfg(feature = "embedded")]
+    pub(in crate::control) fn live_tcp_limit(&self) -> usize {
+        self.0.device.live_flows
+    }
+
     pub(crate) fn install_udp_queue(
         &self,
         queue: &Arc<crate::control::udp_endpoint::direct::Queue>,

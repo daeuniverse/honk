@@ -723,6 +723,8 @@ impl PacketScope {
             .ok_or_else(capacity)?;
         let ledger = FrameLedger::new(layout.config, &budget).map_err(io::Error::other)?;
         cfg.shared_budget = Some(Arc::clone(&budget));
+        #[cfg(packet_datapath)]
+        let device = device::DeviceBindings::new(limits.max_slots, cfg.max_flows);
         let mut stack = match &resources {
             Some(shared) => Stack::new_accounted_shard(
                 cfg,
@@ -749,7 +751,7 @@ impl PacketScope {
             worker,
             workers,
             #[cfg(packet_datapath)]
-            device: device::DeviceBindings::new(limits.max_slots),
+            device,
             budget,
             auxiliary,
             stack_present: AtomicBool::new(true),
