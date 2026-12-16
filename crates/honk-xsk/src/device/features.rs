@@ -672,6 +672,7 @@ mod gateway_tests {
             vlan_metadata: false,
             tx_checksum: false,
             physical_member: true,
+            speed_mbps: None,
             direct_relay_physical: true,
         }
     }

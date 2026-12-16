@@ -1361,6 +1361,49 @@ async fn short_shard_frame_returns_its_lease_and_preserves_the_control_packet() 
     owner.shutdown().await;
 }
 
+// Additional peak and steady bytes, excluding the realm's TCP directory.
+fn window_price(
+    inner: &Inner,
+    scope: &PacketScope,
+    bulk_frames: usize,
+    local: bool,
+) -> (usize, usize) {
+    let wide = ScopeFrameLayout::new(
+        RuntimeLimits {
+            max_slots: inner.half_open.len(),
+            control_frames: 32,
+            bulk_frames,
+            max_waiters: inner.waiters.len(),
+        },
+        inner.frame_size,
+        scope.worker(),
+        scope.0.workers,
+        true,
+    )
+    .unwrap();
+    let ledger = FrameLedger::<Option<FlowId>>::metadata_bytes(wide.config).unwrap();
+    let mut new = wide.storage_bytes + wide.metadata_bytes + ledger;
+    let mut old = inner._storage.bytes() + inner.ledger.charged_bytes();
+    if local {
+        let ancillary = inner.stack.as_ref().unwrap().pending_source_bound();
+        old += local::window_bytes(
+            inner.slots.len(),
+            inner.frames.len(),
+            inner.physical.tables.sources.len(),
+            ancillary,
+        )
+        .unwrap();
+        new += local::window_bytes(
+            wide.aliases,
+            32 + bulk_frames,
+            wide.peer_capacity.sources,
+            ancillary,
+        )
+        .unwrap();
+    }
+    (new - inner.frames.len() * inner.frame_size, new - old)
+}
+
 #[tokio::test]
 async fn sharded_output_window_funds_both_owners_and_refunds_the_overlap() {
     let budget = MemoryBudget::new(CAPTURE_MEMORY);
@@ -1375,24 +1418,9 @@ async fn sharded_output_window_funds_both_owners_and_refunds_the_overlap() {
     let mut steady_growth = 0;
     for scope in realm.owners() {
         let inner = scope.0.protocol().unwrap();
-        let wide = ScopeFrameLayout::new(
-            RuntimeLimits {
-                max_slots: inner.half_open.len(),
-                control_frames: 32,
-                bulk_frames: 256,
-                max_waiters: inner.waiters.len(),
-            },
-            inner.frame_size,
-            scope.worker(),
-            2,
-            true,
-        )
-        .unwrap();
-        let new_ledger = FrameLedger::<Option<FlowId>>::metadata_bytes(wide.config).unwrap();
-        peak += wide.storage_bytes - 144 * 1500 + wide.metadata_bytes + new_ledger;
-        steady_growth += wide.storage_bytes + wide.metadata_bytes + new_ledger
-            - inner._storage.bytes()
-            - inner.ledger.charged_bytes();
+        let (cost, growth) = window_price(&inner, scope, 256, false);
+        peak += cost;
+        steady_growth += growth;
     }
     let first_frame = |scope: &PacketScope| {
         scope.0.protocol().unwrap().frames[0]
@@ -1579,6 +1607,140 @@ async fn finish_group(owners: Vec<PacketOwner>, mut drivers: Vec<PacketDriver>) 
     }
 }
 
+async fn check_bulk_ladder(workers: usize, local: bool) {
+    for (tier, short, expected) in [(448, 0, 448), (448, 1, 384), (384, 0, 384), (384, 1, 256)] {
+        // Exercise a different slot density and an odd root, not just the default 384 MiB.
+        let budget = MemoryBudget::new((512 << 20) + 1);
+        let (realm, owners) = capture_realm_for_workers(
+            1500,
+            1,
+            256,
+            workers,
+            1,
+            local,
+            crate::xdp::InterfaceRole::Lan,
+            TxCaps::NONE,
+            &budget,
+        )
+        .unwrap();
+        realm
+            .install_admission_fence(Arc::new(false.into()))
+            .unwrap();
+        assert_eq!(realm.startup_bulk_frames(), [256, 128, 64, 64][workers - 1]);
+        let mut peak = budget.limit() / 2;
+        let mut steady = 0;
+        let mut flow_slots = 0;
+        for scope in realm.owners() {
+            let inner = scope.0.protocol().unwrap();
+            flow_slots += inner.half_open.len();
+            peak += window_price(&inner, scope, tier, local).0;
+            steady += window_price(&inner, scope, expected, local).1;
+        }
+        let directory = local || workers > 1;
+        let slots = |bulk: usize| {
+            let claims = if workers > 1 {
+                crate::xdp::worker::CELLS + workers
+            } else {
+                0
+            };
+            (flow_slots + (32 + bulk) * workers + claims).next_multiple_of(workers.min(2))
+        };
+        if directory {
+            let (old, stride) = realm.local_directory_cost();
+            peak += slots(tier) * stride;
+            steady += (slots(expected) - old) * stride;
+        }
+        let mut drivers = Vec::new();
+        if local {
+            for owner in &owners {
+                let mut driver = owner.hand_off();
+                driver.make_local(workers).unwrap();
+                drivers.push(driver);
+            }
+        }
+        let held = budget
+            .reserve(budget.limit() - budget.used() - peak + short)
+            .unwrap();
+        let before = budget.used();
+        if local {
+            PacketDriver::widen_local_group(&mut drivers.iter_mut().collect::<Vec<_>>(), 448);
+            for d in &drivers {
+                assert_eq!(
+                    d.local_output_window(),
+                    (32, expected),
+                    "local {workers}Q, {tier} - {short}"
+                );
+            }
+        } else {
+            realm.widen_startup_output(448);
+            assert_eq!(
+                realm.startup_bulk_frames(),
+                expected,
+                "shared {workers}Q, {tier} - {short}"
+            );
+            for scope in realm.owners() {
+                assert_output_window(scope, 32, expected);
+            }
+        }
+        if directory {
+            assert_eq!(realm.local_directory_cost().0, slots(expected));
+        }
+        assert_eq!(
+            budget.used(),
+            before + steady,
+            "{workers}Q local={local}, {tier} - {short}"
+        );
+        if local {
+            finish_group(owners, drivers).await;
+        } else {
+            shutdown_owners(owners).await;
+        }
+        drop(realm);
+        assert_eq!(budget.used(), held.bytes());
+    }
+}
+
+#[tokio::test]
+async fn scope_bulk_peak_singleton() {
+    check_bulk_ladder(1, true).await;
+    check_bulk_ladder(1, false).await;
+}
+
+#[tokio::test]
+async fn scope_bulk_peak_shared_pair() {
+    check_bulk_ladder(2, false).await;
+}
+
+#[tokio::test]
+async fn scope_bulk_peak_local_pair() {
+    check_bulk_ladder(2, true).await;
+}
+
+#[tokio::test]
+async fn scope_bulk_peak_three_owners() {
+    check_bulk_ladder(3, true).await;
+}
+
+#[tokio::test]
+async fn scope_bulk_peak_four_owners() {
+    check_bulk_ladder(4, true).await;
+}
+
+#[tokio::test]
+async fn missing_pair_reactor_leaves_the_directory_and_both_windows_untouched() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (realm, owners, mut drivers) = local_group(2, &budget);
+    drivers[1].enable_generated_udp();
+    let before = (realm.local_directory_cost(), budget.used());
+    assert!(!PacketDriver::widen_local_group(
+        &mut drivers.iter_mut().collect::<Vec<_>>(),
+        448
+    ));
+    assert_eq!((realm.local_directory_cost(), budget.used()), before);
+    assert!(drivers.iter().all(|d| d.local_output_window() == (16, 128)));
+    finish_group(owners, drivers).await;
+}
+
 #[tokio::test]
 async fn local_group_exact_replacement_peak_and_one_byte_short() {
     for workers in 2..=4 {
@@ -1602,34 +1764,9 @@ async fn local_group_exact_replacement_peak_and_one_byte_short() {
         let mut originals = Vec::new();
         for d in &drivers {
             let inner = &d.local.as_ref().unwrap().inner;
-            let wide = ScopeFrameLayout::new(
-                RuntimeLimits {
-                    max_slots: inner.half_open.len(),
-                    control_frames: 32,
-                    bulk_frames: 256,
-                    max_waiters: inner.waiters.len(),
-                },
-                inner.frame_size,
-                d.worker(),
-                workers,
-                true,
-            )
-            .unwrap();
-            let ledger = FrameLedger::<Option<FlowId>>::metadata_bytes(wide.config).unwrap();
-            let ancillary = inner.stack.as_ref().unwrap().pending_source_bound();
-            let old_local = local::window_bytes(
-                inner.slots.len(),
-                inner.frames.len(),
-                inner.physical.tables.sources.len(),
-                ancillary,
-            )
-            .unwrap();
-            let new_local =
-                local::window_bytes(wide.aliases, 288, wide.peer_capacity.sources, ancillary)
-                    .unwrap();
-            let new = wide.storage_bytes + wide.metadata_bytes + ledger + new_local;
-            peak += new - inner.frames.len() * inner.frame_size;
-            steady += new - inner._storage.bytes() - inner.ledger.charged_bytes() - old_local;
+            let (cost, growth) = window_price(inner, &d.scope, 256, true);
+            peak += cost;
+            steady += growth;
             originals.push(
                 inner
                     .frames
@@ -1674,7 +1811,10 @@ async fn local_group_exact_replacement_peak_and_one_byte_short() {
         }
         assert_eq!(budget.used(), before);
         let mut pressure = budget.reserve(budget.limit() - before - peak + 1).unwrap();
-        assert!(!widen(&mut drivers));
+        assert!(!PacketDriver::widen_local_group(
+            &mut drivers.iter_mut().collect::<Vec<_>>(),
+            448
+        ));
         assert_eq!(budget.used(), before + pressure.bytes());
         assert_eq!(realm.local_directory_cost().0, old_dir);
         for (d, old) in drivers.iter().zip(&originals) {
@@ -1859,7 +1999,7 @@ async fn sharded_output_window_keeps_other_capture_layouts() {
             .install_admission_fence(Arc::new(std::sync::atomic::AtomicBool::new(false)))
             .unwrap();
         let before = budget.used();
-        assert!(!realm.widen_startup_output(base));
+        assert!(!realm.widen_startup_output(448));
         assert_eq!(budget.used(), before);
         for scope in realm.owners() {
             assert_output_window(scope, control, bulk);

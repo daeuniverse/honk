@@ -209,7 +209,7 @@ plain TUN scope 仍用于队列和输出缓冲区布局。单队列 HostFacts �
 
 `control::netstack` 的捕获构造函数与 `ControlPlane::capture_budget` 使 XDP 或 TUN 的 scope 和设备/runtime 存储共用一个 capture 内存预算。单队列 TUN 与嵌入式裸 TUN 使用 `capture_scope_with_output`，多队列 TUN 使用 `capture_tun_realm`，XDP 使用 `capture_realm_for_workers`。有效内存未知时回退 `CAPTURE_MEMORY`（`384 MiB`）；否则启动时按 `(effective / 8).clamp(384 MiB, 4 GiB)` 计算根预算，并受 `min(effective, max(64 MiB, effective / 2))` 约束，其中 `effective` 取 `/proc/meminfo` `MemTotal` 与进程所在可见 cgroup v2 挂载边界内各层有限 `memory.max` 的较小值。
 
-准入 `R` 个 realm 时，每个 realm 的 Stack 共用一份 `root_limit / 2 / R` 额度；一个 realm 有多个 worker 时再按 worker 分摊。不超过 `384 MiB` 时，总槽位随根预算按每 `96 KiB` 增加 1；每个 realm 得到 `min(total / R, 1024)` 个槽位和 `max(total / 16, slots / 4)` 个 waiter。超过 `384 MiB` 后，总槽位按每 `256 KiB` 增 1，至多 `16,384`；单域上限为 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 为 `max(total / 16, slots / 4)`，至多 `1,024`。每个默认 XDP scope 从 32 个 control frame 开始，bulk 容量由调用方选择。默认 CPU backing 在分配前按每 scope `(control_frames + bulk_frames) * mtu.max(1280)` 字节计费：拥有 32 个 control frame 的 scope 在 bulk 128 时计 160 个 frame，bulk 256 时计 288 个 frame；三个或四个物理 worker 的 realm 每个 owner 使用 8 个 control frame。独立 TUN 则使用下文所述的 65,535 字节输出容量；嵌入式裸 TUN 使用 `mtu.max(1280)`。内部 `capture_scope_with_output` 可以选择单独计费的输出容量和能力，不改变逻辑 MTU。metadata 和 Stack 存储仍在同一共享预算内计费。捕获构造函数都选择 `Mode::Transparent { exclude: Default::default() }`；Direct 的 **Endpoint 执行 profile** 不等于 WireGuard 的 `Mode::Endpoint`。原手工嵌入及 WireGuard 默认值不变，进展 floor 也不是 accepted-flow 的总承诺。
+准入 `R` 个 realm 时，每个 realm 的 Stack 共用一份 `root_limit / 2 / R` 额度；一个 realm 有多个 worker 时再按 worker 分摊。不超过 `384 MiB` 时，总槽位随根预算按每 `96 KiB` 增加 1；每个 realm 得到 `min(total / R, 1024)` 个槽位和 `max(total / 16, slots / 4)` 个 waiter。超过 `384 MiB` 后，总槽位按每 `256 KiB` 增 1，至多 `16,384`；单域上限为 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 为 `max(total / 16, slots / 4)`，至多 `1,024`。每个默认 XDP scope 从 32 个 control frame 开始，bulk 容量由调用方选择。默认 CPU backing 在分配前按每 scope `(control_frames + bulk_frames) * mtu.max(1280)` 字节计费：拥有 32 个 control frame 的 scope 在 bulk 128 时计 160 个 frame，bulk 256 时计 288 个 frame；三个或四个物理 worker 的 realm 每个 owner 初始使用 8 个 control frame。独立 TUN 则使用下文所述的 65,535 字节输出容量；嵌入式裸 TUN 使用 `mtu.max(1280)`。内部 `capture_scope_with_output` 可以选择单独计费的输出容量和能力，不改变逻辑 MTU。metadata 和 Stack 存储仍在同一共享预算内计费。捕获构造函数都选择 `Mode::Transparent { exclude: Default::default() }`；Direct 的 **Endpoint 执行 profile** 不等于 WireGuard 的 `Mode::Endpoint`。原手工嵌入及 WireGuard 默认值不变，进展 floor 也不是 accepted-flow 的总承诺。
 
 Packet UDP 池按配置资源上限与静态 map 额度 `min(capture_limit / 16, remaining / 4)` 确定容量：在默认 `24 MiB` 额度（`<= 384 MiB` 根预算）以内保持 1,024 上限，超过 `24 MiB` 按 `static_bytes_for` 放大至 `MAX_ENDPOINTS`（`32,768`）；连一个槽也付不起则启动失败。计费包含哈希表扩容峰值和任务注册表（两张主 DashMap 初始容量为 0，任务注册表预留有界元数据）。池内活跃端点、任务与接收缓冲另受捕获上限四分之一的总约束（384 MiB 对应 96 MiB，2 GiB 对应 512 MiB，4 GiB 对应 1 GiB），闲置额度不预扣。已排队的负载（8 MiB）和 Packet 入口仍有独立上限；TCP 上限不是可与满额 UDP 同时兑现的保底。
 
@@ -222,9 +222,11 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 | 巨帧，宽档 | 512 / 32 / 224 | 512 | 3 MiB | 128 |
 | 巨帧，窄档 | 256 / 32 / 224 | 256 | 2 MiB | 128 |
 
-在单帧档位，若只有一个物理成员且每个本地 worker 各有一个队列，两个 owner 启动时每人分到 16 个 control 帧和 128 个 bulk 帧；三个或四个 owner 则每人分到 8 个和 64 个。开放准入前，每个请求直接生成 UDP 输出的 worker 都必须已持有自己的 Direct UDP 后端（`io_uring` 或 epoll），整组才有资格扩窗。缺少后端时全组保持窄窗，不影响启动。仅在共享预算还能覆盖窗口替换峰值及所需的 TCP 归属目录扩容时，才将全组一次扩大到每人 32 个 control 帧和 256 个 bulk 帧。Stack 内存和流数上限不变。
+只有单物理成员的单帧 realm 在启动时从 `/sys/class/net/<name>/speed` 读到的链路速率不低于 2500 Mbps 时，每个 owner 才能超过 256 个 bulk 帧。报告 10000 Mbps 的 `veth` 也符合条件。文件缺失、读取失败、格式无效、数值非正或 Linux 返回 `SPEED_UNKNOWN`（`4294967295`）均视为速率未知。速率变化不影响捕获复核。上限 448 为 Port 的 480 个 bulk 帧留出一个 TX 批次（32 帧）。多成员 realm 保留基础额度，巨帧和 TUN 的定容不变。
 
-非本地的共享路径仍仅允许单成员的两个 owner 成对扩窗。三个或四个共享 owner 每人最多保留 8 个 control 帧和 64 个 bulk 帧，较小的 bulk 预算仍然分摊。这些额度不保证硬件吞吐。
+honk 先绑定 Port，再尝试扩窗，不会为此降低 RX 档位。单个 owner 从 32 个 control 帧和 256 个 bulk 帧开始。两个 owner 每人从 16/128 开始，三个或四个则每人从 8/64 开始。每个请求直接生成 UDP 输出的本地 worker 都必须已持有自己的 Direct UDP 后端（`io_uring` 或 epoll）。三个或四个共享 owner 不扩窗。
+
+开放准入前，honk 在适用上限内依次尝试每人 448、384、256 个 bulk 帧。每次尝试超过 256 的档位时，整个 realm 只为协议栈预留一次 `root_limit / 2`，不按 owner 重复预留。预留覆盖所有窗口、本地元数据和 TCP 归属目录的整个替换峰值。256 档无需这笔额外预留，两个 owner 的初始目录已能容纳该档。全组一起切换到每人 32 个 control 帧和选定档位的 bulk 帧。每次失败都保持目录不变，退还全部临时预留后再试。缺少后端或预算不足时保留原窗口，不影响启动。启动日志记录实际 `scope_bulk_frames`、owner 数、是否扩窗和链路速率。协议栈上限不变，窗口大小不保证硬件吞吐。
 
 每个 worker 在每个物理成员上仅用自己的第一个队列发送。其余队列保留相同的 RX/FILL 容量和 64 项完成环，不分配 TX 帧或 TX 环，也不参与 TX 校验和卸载协商。MTU 9000 始终使用软件校验和。
 

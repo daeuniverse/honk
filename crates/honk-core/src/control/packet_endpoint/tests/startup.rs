@@ -1158,7 +1158,7 @@ async fn xdp_sharded_startup_funds_required_owners_before_optional_output() {
         let mut required = None;
         for widened in [true, false] {
             let budget = MemoryBudget::new(CAPTURE_MEMORY);
-            let producer = required.map(|bytes| budget.reserve(CAPTURE_MEMORY - bytes).unwrap());
+            let producer = required.map(|bytes| budget.reserve(budget.limit() - bytes).unwrap());
             let (realm, owners) = capture_realm(1500, 1, 256, 2, 1, &budget).unwrap();
             let admission = Arc::new(AtomicBool::new(false));
             realm
@@ -1188,7 +1188,7 @@ async fn xdp_sharded_startup_funds_required_owners_before_optional_output() {
                 DirectRelayFence::new(&budget).unwrap(),
             ];
             let pressure =
-                (!widened).then(|| budget.reserve(CAPTURE_MEMORY - budget.used()).unwrap());
+                (!widened).then(|| budget.reserve(budget.limit() - budget.used()).unwrap());
             let producer_bytes = producer.as_ref().map_or(0, |r| r.bytes())
                 + pressure.as_ref().map_or(0, |r| r.bytes());
             let before = budget.used();
@@ -1198,9 +1198,10 @@ async fn xdp_sharded_startup_funds_required_owners_before_optional_output() {
                         .unwrap();
                 required = Some(before + 4 * pool);
             } else {
-                assert_eq!(before, CAPTURE_MEMORY);
+                assert_eq!(before, budget.limit());
             }
-            assert_eq!(realm.widen_startup_output(256), widened);
+            assert_eq!(realm.widen_startup_output(448), widened);
+            assert_eq!(realm.startup_bulk_frames(), if widened { 448 } else { 128 });
             assert_eq!(budget.used() > before, widened);
             admission.store(true, Ordering::Release);
             endpoints.capture_ready().unwrap();

@@ -116,7 +116,7 @@ async fn check_four_issuers(tight: bool) {
     }
     assert_eq!(primary_tier, Some(Ok(64)));
     assert!(
-        !widen_local_group_across(&mut sets, 1, 256),
+        !widen_local_group_across(&mut sets, 1, 448),
         "missing issuer reactors"
     );
     // The epoll sets are already funded, as they are before real driver grants.
@@ -168,7 +168,7 @@ async fn check_four_issuers(tight: bool) {
             grants,
             &mut sets,
             Some(|bound: &mut [Vec<Realm>]| {
-                widened = widen_local_group_across(bound, 1, 256);
+                widened = widen_local_group_across(bound, 1, 448);
             }),
         ))
         .unwrap();
@@ -176,7 +176,7 @@ async fn check_four_issuers(tight: bool) {
             .map(|_| tiers.recv_timeout(Duration::from_secs(4)).unwrap())
             .collect();
         actual.sort_by_key(|s| s.0);
-        let window = if tight { (8, 64) } else { (32, 256) };
+        let window = if tight { (8, 64) } else { (32, 448) };
         for (id, tier) in actual.into_iter().enumerate() {
             assert_eq!(tier, (id, Some(Ok(64)), window), "worker issuer and window");
         }
@@ -201,7 +201,7 @@ async fn check_four_issuers(tight: bool) {
             "WAVE2_ISSUERS_EXECUTED secondary=3 buffers=64 narrow=true measured_net_bytes={per_issuer}"
         );
     } else {
-        println!("WIDE_ISSUERS_EXCHANGE_EXECUTED workers=4 buffers=64 window=32/256 secondary=1");
+        println!("WIDE_ISSUERS_EXCHANGE_EXECUTED workers=4 buffers=64 window=32/448 secondary=1");
     }
 }
 
@@ -283,10 +283,10 @@ async fn funded_epoll_reactors_allow_local_window_growth() {
         ));
     }
     drop(pressure);
-    assert!(widen_local_group_across(&mut groups, 1, 256));
+    assert!(widen_local_group_across(&mut groups, 1, 448));
     endpoints.close();
     for r in groups.iter_mut().flatten() {
-        assert_eq!(r.driver.local_output_window(), (32, 256));
+        assert_eq!(r.driver.local_output_window(), (32, 448));
         r.driver.service_closing(
             &mut Context::from_waker(std::task::Waker::noop()),
             Instant::now(),

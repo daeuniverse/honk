@@ -15,10 +15,10 @@ mod tests;
 pub(crate) use config::validate_config;
 #[cfg(test)]
 use config::{
-    admission_failure, gateway_time_namespace_issue, layout_admission_issues,
+    admission_failure, device_sizing, gateway_time_namespace_issue, layout_admission_issues,
     member_admission_issues, queue_sizing, realm_worker_count,
 };
-use config::{device_sizing, direct_relay_eligible, prepare};
+use config::{direct_relay_eligible, prepare};
 use forward::*;
 use queue_io::*;
 use retain::*;
@@ -42,7 +42,8 @@ use crate::control::{
     ControlPlane,
     netstack::{
         CAPTURE_WIDE_BULK_FRAMES, DirectRelayFence, MaterializedOutput, OutputLease, OutputOwner,
-        PacketDriver, PacketRealm, PacketScope, PhysicalPacket, capture_realm_for_workers,
+        PacketDriver, PacketRealm, PacketScope, PhysicalPacket, SCOPE_BULK_TIERS,
+        capture_realm_for_workers,
     },
     packet_endpoint::{PacketEndpointOwner, PacketEndpoints, PacketReceive},
 };
@@ -243,7 +244,7 @@ struct Realm {
     pending: [Option<(OutputLease, ReturnPath)>; 2],
 }
 
-fn widen_local_group_across(groups: &mut [Vec<Realm>], realm_id: u32, base: usize) -> bool {
+fn widen_local_group_across(groups: &mut [Vec<Realm>], realm_id: u32, target: usize) -> bool {
     let mut owners = groups.iter_mut().filter_map(|group| {
         group
             .iter_mut()
@@ -253,10 +254,13 @@ fn widen_local_group_across(groups: &mut [Vec<Realm>], realm_id: u32, base: usiz
     const _: () = assert!(MAX_XDP_WORKERS == 4);
     match (owners.next(), owners.next(), owners.next(), owners.next()) {
         (Some(a), Some(b), Some(c), Some(d)) => {
-            PacketDriver::widen_local_group(&mut [a, b, c, d], base)
+            PacketDriver::widen_local_group(&mut [a, b, c, d], target)
         }
-        (Some(a), Some(b), Some(c), None) => PacketDriver::widen_local_group(&mut [a, b, c], base),
-        (Some(a), Some(b), None, None) => PacketDriver::widen_local_group(&mut [a, b], base),
+        (Some(a), Some(b), Some(c), None) => {
+            PacketDriver::widen_local_group(&mut [a, b, c], target)
+        }
+        (Some(a), Some(b), None, None) => PacketDriver::widen_local_group(&mut [a, b], target),
+        (Some(a), None, None, None) => PacketDriver::widen_local_group(&mut [a], target),
         _ => false,
     }
 }
@@ -310,8 +314,10 @@ struct PhysicalRealmMeta {
     scope: ScopeId,
     device: usize,
     members: usize,
+    target: usize,
     bulk_frames: usize,
     local: bool,
+    widened: bool,
 }
 
 type Backend = tokio::sync::RwLock<Box<dyn crate::ebpf::PolicyBackend>>;
