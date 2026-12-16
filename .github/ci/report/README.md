@@ -14,7 +14,7 @@ The renderer interface is:
 python3 .github/ci/report/render.py --candidate DIR --baseline DIR --selection FILE --jobs FILE --out body.md
 ```
 
-Run `python3 .github/ci/report/render.py --self-test` from the repository root. The self-test compares all nine fixtures byte for byte and checks an expanded test inventory against both the archive importer and renderer, including acceptance at 2 MiB and rejection above it; `fixtures/ordinary.md` extends the agreed fork layout with parser conformance and saved-input replay rows.
+Run `python3 .github/ci/report/render.py --self-test` from the repository root. The self-test compares all nine fixtures byte for byte. Both the archive importer and renderer accept a JSON file of exactly 2 MiB and reject larger files. The renderer also limits each list in a metric value to 50,000 entries. The self-test checks that it accepts 50,000 test names and rejects 50,001 even when both files are below 2 MiB. `fixtures/ordinary.md` extends the agreed fork layout with parser conformance and saved-input replay rows.
 
 The parser path filter selects config code, the Go oracle, fuzz inputs, manifest source documents, and their build inputs. `ci:full`, failed change detection, pushes and manual CI runs also select it. Its check name is `dae-config parser (conformance + fuzz replay)`. An unselected parser lane has its own policy note, separate from code and eBPF skips.
 
