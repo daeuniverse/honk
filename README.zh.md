@@ -18,7 +18,7 @@ honk 的 eBPF 数据面和配置语法参考 dae 的设计，出站组与 Clash 
 
 ## 功能概览
 
-- 透明 TCP/UDP：通过 TC eBPF、`dae0`/`daens` 和编译路由处理 LAN 转发及本机发起的流量。显式配置的 [XDP 后端](doc/zh/design/datapath.md#full-xdp-启动)提供 Endpoint 执行，不会自动回退。
+- 透明 TCP/UDP：默认通过 TC eBPF、`dae0`/`daens` 和编译路由处理 LAN 转发及本机发起的流量。显式配置的 [XDP 后端](doc/zh/design/datapath.md#full-xdp-启动)或 [TUN 后端](doc/zh/design/datapath.md#linux-tun-endpoint)使用 Endpoint 执行，不会自动回退。
 - 出站：SOCKS5、Shadowsocks/2022、Trojan、AnyTLS、Hysteria2、TUIC、Juicity、VMess、VLESS、单 peer WireGuard、`direct` 和 `block`。Trojan/VMess/VLESS 支持 H2 XHTTP（`packet-up`、`stream-up`、`stream-one`），VMess 可显式开启 UoT v2。[链式节点](doc/zh/reference/nodes.md#链式节点)（`front -> land`）让 TCP 依次经过两到四个符合各跳限制的代理节点。UDP 链需要兼容的前缀及合格的 Trojan、VMess UoT v2、原生 VLESS 或 QUIC 出口。详见[协议限制](doc/zh/reference/nodes.md)。
 - 组策略：Selector（默认）、URLTest、LoadBalance、Fallback 和 Score。Score 使用业务观测与有界验证，详见[组策略参考](doc/zh/reference/groups.md#score-策略)。组的 [`exit`](doc/zh/reference/groups.md#出口) 把固定出口附加到选中的路径。多跳 UDP 的各跳要求与链式节点相同。
 - DNS：支持 UDP、TCP、DoT、DoH、DoQ、DoH3 上游，可经节点或组出站，并提供路由和缓存。
@@ -38,9 +38,9 @@ honk 的 eBPF 数据面和配置语法参考 dae 的设计，出站组与 Clash 
 
 各构建均提供静态链接的 musl 版本，`full` 另提供链接 glibc 的 `gnu` 版本。名称含 `stock` 的归档使用系统分配器而非 jemalloc。每个版本的 Downloads 一节列出校验和及构建来源证明。
 
-Debian、Ubuntu、Fedora、openSUSE 和 Arch Linux 的软件包安装见[安装指南](https://daeuniverse.org/zh-CN/honk/installation/)。OpenWrt 用户可使用 [daeuniverse 软件源](https://daeuniverse.org/zh-CN/openwrt/)。
+Debian、Ubuntu、Fedora、RHEL、openSUSE 和 Arch Linux 的软件包安装见[安装指南](https://daeuniverse.org/zh-CN/honk/installation/)。OpenWrt 用户可使用 [daeuniverse 软件源](https://daeuniverse.org/zh-CN/openwrt/)。
 
-自行编译请按[从源码构建](doc/zh/how-to-start.md#从源码构建)准备。发布二进制内嵌 eBPF；仅执行 `cargo build --release` 不会启用真实数据面。
+自行编译请按[从源码构建](doc/zh/how-to-start.md#从源码构建)准备。发布二进制内嵌 eBPF；仅执行 `cargo build --release` 时 TC 使用 mock 后端，物理 XDP 和普通 TUN 仍可运行。XDP Host 出口和 TUN `host_facts: true` 需要 `packet-ebpf`（`ebpf` 已包含）。
 
 按[启动指南](doc/zh/how-to-start.md)检查内核、安装程序并验证连通性。首次部署会修改网络 hook、命名空间和 sysctl，须保留带外管理通道。
 
@@ -55,24 +55,28 @@ honk 可配合以下两类网页界面使用：
 
 ![doona lite 节点页](https://daeuniverse.org/doona/images/lite-nodes-light.webp)
 
-使用 `full` 构建时，在 `experimental.native_api` 中将 `ui` 设为 `'embedded'` 即可启用 doona，设为 `'embedded-lite'` 则启用 doona lite。`native-api` 构建可将 `ui` 设为另行[安装的 doona](https://daeuniverse.org/zh-CN/doona/install) 所在目录。配置步骤见 [doona 快速入门](https://daeuniverse.org/zh-CN/doona/quick-start)。启用 Clash 面板需配置 `experimental.clash_api`，honk 首次启动时自动下载 zashboard。各设置项的说明见 [experimental 设置](doc/zh/reference/experimental.md)。
+使用 `full` 构建时，启用 `experimental.native_api` 并将 `ui` 设为 `'embedded'` 即可启用 doona，设为 `'embedded-lite'` 则启用 doona lite。`native-api` 构建可将 `ui` 设为另行[安装的 doona](https://daeuniverse.org/zh-CN/doona/install) 所在目录。配置步骤见 [doona 快速入门](https://daeuniverse.org/zh-CN/doona/quick-start)。由 honk 提供 Clash 面板时，需开启 `experimental.clash_api` 监听并配置非空的 `external_ui`；每次启动时，若该目录不存在或为空，honk 会下载面板（默认为 zashboard）。使用其他位置托管的面板时，只需开启监听。各设置项的说明见 [experimental 设置](doc/zh/reference/experimental.md)。
+
+Android 上可使用 [doona for Android](https://github.com/Zakkaus/doona-android)。它是在应用内运行 honk 的 VPN 客户端，需要 Android 12 及以上版本的 arm64 设备。
+
+![doona for Android 的活动、策略、连接、统计、设置和节点详情页](https://github.com/Zakkaus/doona-android/raw/main/doc/images/overview-zh-TW.webp)
 
 ## 文档
 
-[文档索引](doc/README.md)汇总中英文配置指南、原生与 Clash API 参考、子系统设计及运维指南。
+[文档索引](doc/README.md)汇总英文、简体中文和正体中文（台湾）的配置指南、原生与 Clash API 参考、子系统设计及运维指南。
 
 ## 版本与兼容性
 
 - 自 `v0.1.0` 起，发布遵循 [SemVer](https://semver.org/lang/zh-CN/)；带 `-alpha.N`、`-beta.N` 或 `-rc.N` 后缀的标签为预发布。`1.0` 之前，次版本可能改变配置或行为，升级前应阅读发布说明。
-- 透明代理需要 root 权限、Linux 6.12+、所需内核选项和 bpffs。详见上方链接的启动指南。
+- 透明代理需要 root 权限和所需内核选项。TC 后端需要 Linux 6.12+，TC 与 TUN `host_facts` 需要 bpffs。详见上方链接的启动指南。
 - 配置使用 [dae 语法](doc/zh/configuration.md)。修改已有部署前，请查阅 [NFQUEUE 运行说明](doc/zh/design/nfqueue.md)和 [VLESS 迁移指南](doc/zh/reference/nodes.md#从-vless_mode-迁移)。
 - 原生 API 使用 `/api/v1`，其契约在 `1.0` 之前可能随次版本变化。`GET /api/v1/version` 返回契约标识。
 
 ## 开发
 
-工作区包含配置、共享 eBPF 类型、NFQUEUE、netstack、datapath、XSK、出站、核心和工具 crate；`crates/honk-ebpf` 单独构建。详见 [Justfile](Justfile) 与[贡献政策](CONTRIBUTING.md)。
+工作区包含配置、匹配、DNS、共享 eBPF 类型、NFQUEUE、UDP I/O、netstack、datapath、XSK、出站、核心和工具 crate；`crates/honk-ebpf` 单独构建。详见 [Justfile](Justfile) 与[贡献政策](CONTRIBUTING.md)。
 
-无 root 的用户态开发可使用 [mock 模式](doc/zh/how-to-start.md#无-root-开发)。`--mock-ebpf` 不会拦截流量，不能代替数据面测试。
+无 root 的用户态开发可在 TC 上使用 [mock 模式](doc/zh/how-to-start.md#无-root-开发)；XDP 和 TUN 拒绝 `--mock-ebpf`。mock 模式不会拦截流量，不能代替数据面测试。
 
 滚动的 [Debug 预发布](https://github.com/daeuniverse/honk/releases/tag/debug)提供来自 `main` 的最新 `debug.*` 测试构建。它们使用 release profile，并非 Cargo debug profile；保留期限与发布流程见[发布规则](.agents/rules/release.md)。
 
@@ -82,7 +86,7 @@ honk 可配合以下两类网页界面使用：
 
 安全漏洞请按 [SECURITY.md](.github/SECURITY.md) 报告。
 
-多数用户态子系统主要由 AI 编写，维护者只完成了部分审查，主要关注 eBPF。WireGuard、`honk-netstack` 和显式 XDP Endpoint 路径仍须维护者审查。自动化检查不能替代[人工审查与 AI 使用披露要求](CONTRIBUTING.md#5-responsibility-for-ai-assisted-work)。
+多数用户态子系统主要由 AI 编写，维护者只完成了部分审查，主要关注 eBPF。WireGuard、`honk-netstack` 和显式 XDP/TUN Endpoint 路径仍须维护者审查。自动化检查不能替代[人工审查与 AI 使用披露要求](CONTRIBUTING.md#5-responsibility-for-ai-assisted-work)。
 
 ## 致谢
 
@@ -105,6 +109,5 @@ Copyright (c) 2025, glassyiris <honk@catmint.cc> and honk contributors
 
 ## TODO
 
-- [ ] 在真实硬件上测量 AF_XDP/XDP 性能；后端已经实现不代表已通过硬件、ARM 或性能验收
+- [ ] 在真实硬件上测量 AF_XDP/XDP 性能；后端已经实现不等于通过硬件、ARM 或性能验收
 - [ ] 添加入站支持
-- [ ] 探索 macOS 与 Windows 支持；数据面基于 Linux eBPF，这两个平台需要另一种接管流量的方式

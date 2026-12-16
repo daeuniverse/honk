@@ -18,7 +18,7 @@ honk follows the design of dae's eBPF datapath and configuration syntax, and of 
 
 ## Capabilities
 
-- Transparent TCP/UDP for LAN-forwarded and host-originated traffic through TC eBPF, `dae0`/`daens`, and compiled routing. An explicitly configured [XDP backend](doc/en/design/datapath.md#full-xdp-startup) provides Endpoint execution with no automatic fallback.
+- Transparent TCP/UDP for LAN-forwarded and host-originated traffic through TC eBPF, `dae0`/`daens`, and compiled routing by default. Explicit [XDP](doc/en/design/datapath.md#full-xdp-startup) or [TUN](doc/en/design/datapath.md#linux-tun-endpoint) backends run Endpoint execution with no automatic fallback.
 - Outbounds include SOCKS5, Shadowsocks/2022, Trojan, AnyTLS, Hysteria2, TUIC, Juicity, VMess, VLESS, single-peer WireGuard, `direct`, and `block`. Trojan, VMess, and VLESS support H2 XHTTP (`packet-up`, `stream-up`, `stream-one`). VMess supports opt-in UDP over TCP (UoT v2). [Proxy chains](doc/en/reference/nodes.md#proxy-chains) (`front -> land`) carry TCP through two to four supported proxies. UDP chains require a compatible prefix and an eligible Trojan, VMess UoT v2, native VLESS or QUIC exit. See [protocol limits](doc/en/reference/nodes.md).
 - Groups: Selector (the default), URLTest, LoadBalance, Fallback, and Score. Score uses business observations and bounded validation; see [group policies](doc/en/reference/groups.md#score-policy). A group [`exit`](doc/en/reference/groups.md#exit) appends a fixed exit to the selected path. Multi-hop UDP follows the same hop requirements as a chain.
 - DNS: UDP, TCP, DoT, DoH, DoQ, and DoH3 upstreams, optionally through a node or group, with routing and caching.
@@ -38,9 +38,9 @@ Download an archive for your platform from [Releases](https://github.com/daeuniv
 
 Every build comes as a static musl binary; `full` also comes linked against glibc (`gnu`). Archives with `stock` in the name use the system allocator instead of jemalloc. Each release's Downloads section lists checksums and provenance.
 
-Packages for Debian, Ubuntu, Fedora, openSUSE and Arch Linux are covered in the [installation guide](https://daeuniverse.org/honk/installation/). For OpenWrt, use the [daeuniverse package feed](https://daeuniverse.org/openwrt/).
+The [installation guide](https://daeuniverse.org/honk/installation/) covers packages for Debian, Ubuntu, Fedora, RHEL, openSUSE and Arch Linux. For OpenWrt, use the [daeuniverse package feed](https://daeuniverse.org/openwrt/).
 
-For source builds, follow [Build from source](doc/en/how-to-start.md#build-from-source). Release binaries embed eBPF; plain `cargo build --release` does not enable the real datapath.
+For source builds, follow [Build from source](doc/en/how-to-start.md#build-from-source). Release binaries embed eBPF; plain `cargo build --release` leaves TC on the mock backend, while physical XDP capture and plain TUN still run. XDP Host egress and TUN `host_facts: true` require `packet-ebpf`, which `ebpf` includes.
 
 Follow the [startup guide](doc/en/how-to-start.md) for kernel checks, installation, and connectivity verification. Initial deployment changes network hooks, namespaces, and sysctls; keep an out-of-band management path available.
 
@@ -55,24 +55,28 @@ honk works with two kinds of web UI:
 
 ![doona lite Nodes page](https://daeuniverse.org/doona/images/lite-nodes-light.webp)
 
-For doona, enable `experimental.native_api` and set `ui: 'embedded'` in a `full` build, or `ui: 'embedded-lite'` for doona lite; the [doona quick start](https://daeuniverse.org/doona/quick-start) walks through it. A `native-api` build can serve a separately [installed doona](https://daeuniverse.org/doona/install) from its directory instead. For a Clash dashboard, set `experimental.clash_api`; honk downloads zashboard on first start. The [experimental settings](doc/en/reference/experimental.md) list every field of both.
+For doona, enable `experimental.native_api` and set `ui: 'embedded'` in a `full` build, or `ui: 'embedded-lite'` for doona lite; the [doona quick start](https://daeuniverse.org/doona/quick-start) walks through it. A `native-api` build can serve a separately [installed doona](https://daeuniverse.org/doona/install) from its directory instead. For honk to serve a Clash dashboard, enable the `experimental.clash_api` listener and set a nonempty `external_ui`; at each start, honk downloads the dashboard (zashboard by default) when that directory is missing or empty. A dashboard hosted elsewhere only needs the listener. The [experimental settings](doc/en/reference/experimental.md) list every field of both.
+
+On Android, [doona for Android](https://github.com/Zakkaus/doona-android) is a VPN client that runs honk inside the app. It needs an arm64 device with Android 12 or later.
+
+![doona for Android Activity, Policies, Connections, Statistics, Settings and node detail pages](https://github.com/Zakkaus/doona-android/raw/main/doc/images/overview-en.webp)
 
 ## Documentation
 
-The [documentation index](doc/README.md) links configuration guides, native and Clash API references, subsystem designs, and operations guides in both languages.
+The [documentation index](doc/README.md) links configuration guides, native and Clash API references, subsystem designs, and operations guides in English, Simplified Chinese, and Traditional Chinese (Taiwan).
 
 ## Versions and compatibility
 
 - Releases follow [SemVer](https://semver.org/) from `v0.1.0`; `-alpha.N`, `-beta.N`, and `-rc.N` tags are prereleases. Before `1.0`, minor releases may change configuration or behaviour; read the release notes before upgrading.
-- Transparent proxying requires root, Linux 6.12+, the required kernel options, and bpffs. See the startup guide linked above.
+- Transparent proxying requires root and the required kernel options. The TC backend needs Linux 6.12+, and TC and TUN `host_facts` need bpffs. See the startup guide linked above.
 - Configuration uses [dae syntax](doc/en/configuration.md). See [NFQUEUE operation](doc/en/design/nfqueue.md) and [VLESS migration](doc/en/reference/nodes.md#migration-from-vless_mode) before changing an existing deployment.
 - The native API uses `/api/v1`; before `1.0` its contract may change in a minor release. `GET /api/v1/version` reports the contract identity.
 
 ## Development
 
-The workspace contains configuration, shared eBPF types, NFQUEUE, netstack, datapath, XSK, outbound, core, and tooling crates; `crates/honk-ebpf` builds separately. See the [Justfile](Justfile) and [contribution policy](CONTRIBUTING.md).
+The workspace contains configuration, matching, DNS, shared eBPF types, NFQUEUE, UDP I/O, netstack, datapath, XSK, outbound, core, and tooling crates; `crates/honk-ebpf` builds separately. See the [Justfile](Justfile) and [contribution policy](CONTRIBUTING.md).
 
-Use [mock mode](doc/en/how-to-start.md#unprivileged-development) for unprivileged userspace development. `--mock-ebpf` does not intercept traffic or test the datapath.
+On TC, use [mock mode](doc/en/how-to-start.md#unprivileged-development) for unprivileged userspace development; XDP and TUN reject `--mock-ebpf`. Mock mode does not intercept traffic or test the datapath.
 
 The rolling [Debug prerelease](https://github.com/daeuniverse/honk/releases/tag/debug) provides the latest `debug.*` build from `main` for testing. These use the release profile, not Cargo's debug profile; retention and publication follow the [release rules](.agents/rules/release.md).
 
@@ -82,7 +86,7 @@ Report proxy, routing, and DNS problems in [honk issues](https://github.com/daeu
 
 For vulnerabilities, follow [SECURITY.md](.github/SECURITY.md).
 
-Most userspace subsystems were largely AI-authored with partial maintainer review; the maintainer's primary focus is eBPF. WireGuard, `honk-netstack` and the explicit XDP Endpoint path still require maintainer review. Automated checks do not replace the [human review and AI disclosure requirements](CONTRIBUTING.md#5-responsibility-for-ai-assisted-work).
+Most userspace subsystems were largely AI-authored with partial maintainer review; the maintainer's primary focus is eBPF. WireGuard, `honk-netstack` and the explicit XDP and TUN Endpoint paths still require maintainer review. Automated checks do not replace the [human review and AI disclosure requirements](CONTRIBUTING.md#5-responsibility-for-ai-assisted-work).
 
 ## Acknowledgments
 
@@ -107,4 +111,3 @@ The development-only [dae parser oracle](tools/dae-parse/README.md) links dae (A
 
 - [ ] Measure AF_XDP/XDP performance on real hardware; the implemented backend does not establish hardware, ARM or performance acceptance
 - [ ] Add inbound support
-- [ ] Explore macOS and Windows support; the datapath is Linux eBPF, so these platforms need another way to capture traffic
