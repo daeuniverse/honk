@@ -354,6 +354,7 @@ impl DirectUdpFlow {
                 }
                 self.send_batch(drive, turn)
             };
+            drive.sent_established |= self.ack.is_none() && result.is_ok();
             match result {
                 Ok(Submission::Complete(sent, offered)) => {
                     turn.packets -= sent;

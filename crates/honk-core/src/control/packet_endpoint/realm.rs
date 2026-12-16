@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::control::netstack::PhysicalPacket;
 use honk_netstack::wire::{self, PacketView};
 
 impl PacketEndpoints {
@@ -123,7 +125,7 @@ impl PacketEndpoints {
     pub(crate) fn receive_on_timed(
         &self,
         owner: &PacketScope,
-        packet: &[u8],
+        packet: &PhysicalPacket<'_>,
         ingress_at: Instant,
         service_at: Instant,
         check_output: bool,
@@ -137,7 +139,7 @@ impl PacketEndpoints {
             ));
         }
         self.shared.udp_pool.reap_tasks();
-        let (rx, received, physical) = owner.receive_realm_timed(
+        let (rx, received, mut physical) = owner.receive_realm_timed(
             packet,
             ingress_at,
             service_at,
@@ -148,13 +150,12 @@ impl PacketEndpoints {
         owner.after_receive();
         match self.dispatch_received::<true>(
             owner,
-            packet,
+            packet.bytes(),
             rx,
             received,
+            &mut physical,
             None,
             None,
-            None,
-            physical.as_ref(),
             None,
         ) {
             Err(error)
@@ -172,7 +173,7 @@ impl PacketEndpoints {
     pub(crate) fn receive_local_on_timed(
         &self,
         driver: &mut PacketDriver,
-        packet: &[u8],
+        packet: &PhysicalPacket<'_>,
         ingress_at: Instant,
         service_at: Instant,
         check_output: bool,
@@ -187,7 +188,7 @@ impl PacketEndpoints {
             ));
         }
         self.shared.udp_pool.reap_tasks();
-        let (rx, received, physical) = driver.receive_realm_timed(
+        let (rx, received, mut physical) = driver.receive_realm_timed(
             packet,
             ingress_at,
             service_at,
@@ -197,13 +198,12 @@ impl PacketEndpoints {
         )?;
         let result = self.dispatch_received::<true>(
             driver.owner_scope(),
-            packet,
+            packet.bytes(),
             rx,
             received,
+            &mut physical,
             None,
             None,
-            None,
-            physical.as_ref(),
             None,
         );
         self.accept_local_ready(driver)?;

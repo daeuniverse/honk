@@ -320,9 +320,9 @@ fn rejected_gso_run_falls_back_without_losing_or_replaying_any_datagram() {
     let mut gso = true;
     let data: &[&[u8]] = &[b"left", b"next", b"!"];
     assert_eq!(
-        IO.send(&sender, &target, data, &mut gso)
+        IO.send_reported(&sender, &target, data, &mut gso)
             .expect("refused GSO must retry the unsent datagrams"),
-        3
+        (3, false)
     );
     assert!(!gso, "refused GSO must disable segmentation for this flow");
     assert_eq!(

@@ -1,4 +1,5 @@
 use super::*;
+use crate::control::netstack::PhysicalPacket;
 
 fn udp_dispatch_worker(
     realm: &PacketRealm,
@@ -302,9 +303,14 @@ async fn physical_syn_admission_reclaims_completed_udp_task_credit() {
     let n = syn_packet("203.0.113.9:443".parse().unwrap(), &mut packet);
     let now = Instant::now();
     let report = endpoints
-        .receive_on_timed(scope, &packet[..n], now, now, false, |source, pending| {
-            peers.retain(scope.scope(), source, path, now, pending)
-        })
+        .receive_on_timed(
+            scope,
+            &PhysicalPacket::parse(&packet[..n]),
+            now,
+            now,
+            false,
+            |source, pending| peers.retain(scope.scope(), source, path, now, pending),
+        )
         .unwrap();
     assert!(report.taken_over && !report.qualified_rx);
     assert_eq!(scope.stats().unwrap().flows, 1);
@@ -552,6 +558,8 @@ async fn auxiliary_rebind_forgets_positive_and_negative_quic_decisions() {
 
     let budget = MemoryBudget::new(32 << 20);
     let (scope, owner) = crate::control::netstack::auxiliary_scope(1500, &budget).unwrap();
+    assert!(scope.prepare_host().is_err());
+    assert!(!scope.is_host());
     let (plane, _health) = local_plane().await;
     let pool = Arc::clone(&plane.sniffer_pool);
     let (endpoints, mut supervisor, mut drivers) =
@@ -566,6 +574,15 @@ async fn auxiliary_rebind_forgets_positive_and_negative_quic_decisions() {
     .await
     .unwrap();
     endpoints.resume_auxiliary(driver, 1500).unwrap();
+    let packet = PhysicalPacket::parse(&[]);
+    let now = Instant::now();
+    let reject = |_, _| unreachable!("auxiliary input reached the physical callback");
+    for result in [
+        endpoints.receive_on_timed(&scope, &packet, now, now, false, reject),
+        endpoints.receive_local_on_timed(driver, &packet, now, now, false, reject),
+    ] {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
     let work = scope.auxiliary_work().unwrap().unwrap();
     let positive = PacketSnifferKey::new(
         scope.scope(),

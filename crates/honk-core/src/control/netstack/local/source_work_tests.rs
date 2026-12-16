@@ -1,3 +1,4 @@
+use super::tests::{physical, physical_with_bulk};
 use super::*;
 use crate::xdp::{ReturnPath, worker::PeerAuthority};
 use honk_netstack::wire::{self, tcp};
@@ -47,20 +48,42 @@ fn path() -> ReturnPath {
         vlan_count: 0,
     }
 }
+fn receive_with_work(
+    driver: &mut PacketDriver,
+    authority: &Arc<PeerAuthority>,
+    packet: &[u8],
+    now: Instant,
+) -> Received {
+    let scope = driver.scope();
+    let parsed = PhysicalPacket::parse(packet);
+    driver
+        .receive_realm_timed(&parsed, now, now, &mut None, false, |source, pending| {
+            authority.retain(scope, source, path(), now, pending)
+        })
+        .unwrap()
+}
+
 fn receive(
     driver: &mut PacketDriver,
     authority: &Arc<PeerAuthority>,
     packet: &[u8],
     now: Instant,
 ) -> crate::control::packet_endpoint::PacketReceive {
-    let scope = driver.scope();
-    driver
-        .receive_realm_timed(packet, now, now, &mut None, false, |source, pending| {
-            authority.retain(scope, source, path(), now, pending)
-        })
-        .unwrap()
-        .1
+    receive_with_work(driver, authority, packet, now).1
 }
+
+async fn close_local(
+    owner: PacketOwner,
+    driver: &mut PacketDriver,
+    cx: &mut Context<'_>,
+    now: Instant,
+) {
+    driver.owner_scope().shutdown(true);
+    driver.service_closing(cx, now);
+    assert!(owner.reclaim().await);
+    owner.run().await;
+}
+
 fn accept(
     driver: &mut PacketDriver,
     authority: &Arc<PeerAuthority>,
@@ -94,38 +117,265 @@ fn accept(
     (flow, ack)
 }
 
+fn established(
+    driver: &mut PacketDriver,
+    peers: &Arc<PeerAuthority>,
+    client: SocketAddr,
+    dst: SocketAddr,
+    now: Instant,
+) -> (FlowIo, u32) {
+    let (flow, ack) = accept(driver, peers, client, dst, now);
+    let packet = input(client, dst, 101, ack, tcp::ACK, b"");
+    receive(driver, peers, &packet, now);
+    (flow, ack)
+}
+
+#[tokio::test]
+async fn host_binding_rejects_physical_input_without_waiting_for_the_scope_lock() {
+    use crate::control::packet_endpoint::{PacketEndpoints, tests::scope};
+
+    let budget = MemoryBudget::new(32 << 20);
+    let (host, owner) = scope(&budget);
+    assert!(!host.is_host());
+    let pressure = budget.reserve(budget.limit() - budget.used()).unwrap();
+    assert!(host.prepare_host().is_err());
+    assert!(!host.is_host());
+    drop(pressure);
+    host.prepare_host().unwrap();
+    assert!(host.is_host());
+    assert!(host.prepare_host().is_err());
+    assert!(host.is_host());
+
+    let plane = crate::control::tests::support::control_plane(honk_config::Config::default());
+    let (endpoints, mut supervisor, mut drivers) =
+        PacketEndpoints::start_driven(plane, vec![(host.clone(), owner)], 1, None, ScopeId::HOST)
+            .await
+            .unwrap();
+    let driver = &mut drivers[0];
+    poll_fn(|cx| {
+        driver.service(cx, Instant::now());
+        supervisor.poll_ready(cx)
+    })
+    .await
+    .unwrap();
+    let now = Instant::now();
+    let packet = PhysicalPacket::parse(&[]);
+    let (foreign, foreign_owner) = scope(&budget);
+    assert_eq!(
+        endpoints
+            .receive_on_timed(&foreign, &packet, now, now, false, |_, _| unreachable!())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    foreign_owner.shutdown().await;
+
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        let guard = host.0.inner.lock();
+        assert!(guard.source_work.is_host());
+        threads.spawn(|| {
+            assert!(host.is_host());
+            let reject = |_, _| unreachable!("Host input reached the physical callback");
+            for result in [
+                endpoints.receive_on_timed(&host, &packet, now, now, false, reject),
+                endpoints.receive_local_on_timed(driver, &packet, now, now, false, reject),
+            ] {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            }
+            done.send(()).unwrap();
+        });
+        let result = wait.recv_timeout(Duration::from_secs(5));
+        drop(guard);
+        result.expect("physical rejection waited for the scope lock");
+    });
+    endpoints.close();
+    let (_, joined) = poll_fn(|cx| {
+        driver.service(cx, Instant::now());
+        supervisor.poll_join_plane(cx)
+    })
+    .await
+    .unwrap();
+    joined.unwrap();
+}
+
+#[tokio::test]
+async fn physical_headers_preserve_source_publication_peer_and_stack_verdict() {
+    use crate::control::packet_endpoint::PacketReceive;
+    use honk_netstack::ValidatedSource;
+
+    let (scope, owner, mut driver) = physical();
+    let shared = scope.0.local.get().unwrap();
+    let authority = PeerAuthority::test_open(&scope.0.budget);
+    let now = Instant::now();
+    let v4: SocketAddr = "192.0.2.1:40000".parse().unwrap();
+    let dst4 = "198.51.100.1:443".parse().unwrap();
+    let v6: SocketAddr = "[2001:db8::1]:40000".parse().unwrap();
+    let dst6 = "[2001:db8::2]:443".parse().unwrap();
+    let udp = |src, dst| {
+        let mut bytes = vec![0; 128];
+        let n = wire::udp::emit_packet(&mut bytes, src, dst, &[7; 32]).unwrap();
+        bytes.truncate(n);
+        bytes
+    };
+    let plain = udp(v4, dst4);
+    let broadcast = udp(v4, "255.255.255.255:443".parse().unwrap());
+    let multicast = udp(v6, "[ff02::1]:443".parse().unwrap());
+    let mut options = plain.clone();
+    options.splice(20..20, [1, 1, 0, 0]);
+    options[0] = 0x46;
+    let size = options.len() as u16;
+    options[2..4].copy_from_slice(&size.to_be_bytes());
+    options[10..12].fill(0);
+    let checksum = wire::checksum::checksum(&options[..24]);
+    options[10..12].copy_from_slice(&checksum.to_be_bytes());
+    let mut bad_ip = plain.clone();
+    bad_ip[10] ^= 1;
+    let mut bad_udp = options.clone();
+    bad_udp[30] ^= 1;
+    let syn = input(v4, dst4, 100, 0, tcp::SYN, &[]);
+    let mut bad_tcp = syn.clone();
+    bad_tcp[36] ^= 1;
+    let plain6 = udp(v6, dst6);
+    let mut ext = plain6.clone();
+    ext[6] = 60;
+    ext.splice(40..40, [wire::PROTO_UDP, 0, 0, 0, 0, 0, 0, 0]);
+    ext[4..6].copy_from_slice(&48u16.to_be_bytes());
+    let mut fragment6 = ext.clone();
+    fragment6[6] = 44;
+    fragment6[43] = 1;
+    fragment6.truncate(64);
+    fragment6[4..6].copy_from_slice(&24u16.to_be_bytes());
+    let mut short_fragment = fragment6[..44].to_vec();
+    short_fragment[4..6].copy_from_slice(&4u16.to_be_bytes());
+    let [fragment4, middle, tail] = crate::xdp::routing_input::test_fragments();
+    let mut mapped = plain6.clone();
+    mapped[8..24].copy_from_slice(&std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets());
+
+    let drops = |driver: &PacketDriver| {
+        let local = driver.local.as_ref().unwrap();
+        local.inner.stack.as_ref().unwrap().stats().drops
+    };
+    let unverified = |driver: &mut PacketDriver, packet: &PhysicalPacket<'_>| {
+        let (rx, report, work) = driver
+            .receive_realm_timed(packet, now, now, &mut None, true, |_, _| {
+                panic!("unverified or partial packet reached peer learning")
+            })
+            .unwrap();
+        assert_eq!(report, PacketReceive::default());
+        assert!(work.is_none());
+        rx
+    };
+    for (packet, reason) in [
+        (&bad_ip[..], DropReason::Checksum),
+        (&bad_udp, DropReason::Checksum),
+        (&bad_tcp, DropReason::Checksum),
+        (&plain[..19], DropReason::Malformed),
+        (&ext[..46], DropReason::Malformed),
+        (&short_fragment, DropReason::Malformed),
+        (&mapped, DropReason::Unsupported),
+        (&broadcast, DropReason::Unsupported),
+        (&multicast, DropReason::Unsupported),
+        (&[], DropReason::Malformed),
+    ] {
+        let parsed = PhysicalPacket::parse(packet);
+        assert_eq!(
+            parsed.source(),
+            wire::packet_addresses(packet).ok().map(|(src, _)| src)
+        );
+        let mut expected = drops(&driver);
+        expected[reason as usize] += 1;
+        assert_eq!(unverified(&mut driver, &parsed), Rx::Dropped(reason));
+        assert_eq!(drops(&driver), expected);
+        assert!(shared.retained.lock().publishing.is_none());
+        assert!(
+            driver.local_peer_hold(v4.ip()).is_none() && driver.local_peer_hold(v6.ip()).is_none()
+        );
+    }
+    for _ in 0..BATCH {
+        let (_, _, work) = receive_with_work(&mut driver, &authority, &plain, now);
+        assert_eq!(work.unwrap().source_mac(), Some(path().mac));
+    }
+    // Even a transient install raises the local table's high-water mark.
+    assert_eq!(driver.local.as_ref().unwrap().inner.physical.peer_end, 0);
+    for (packet, src) in [(&fragment4, v4), (&fragment6, v6), (&middle, v4)] {
+        let parsed = PhysicalPacket::parse(packet);
+        assert_eq!(parsed.ip(), &Err(wire::ParseError::Fragment));
+        assert_eq!(parsed.source(), Some(src.ip()));
+        assert_eq!(unverified(&mut driver, &parsed), Rx::Consumed);
+        assert!(shared.retains_source(src.ip()));
+        assert!(driver.local_peer_hold(src.ip()).is_none());
+    }
+    for (packet, src, dst, tcp_flags) in [
+        (&tail, v4, dst4, None),
+        (&plain, v4, dst4, None),
+        (&options, v4, dst4, None),
+        (&plain6, v6, dst6, None),
+        (&ext, v6, dst6, None),
+        (&syn, v4, dst4, Some(tcp::SYN)),
+    ] {
+        let parsed = PhysicalPacket::parse(packet);
+        assert_eq!(parsed.source(), Some(src.ip()));
+        let is_tcp = tcp_flags.is_some();
+        let expected = ValidatedSource {
+            src,
+            dst,
+            protocol: if is_tcp {
+                wire::PROTO_TCP
+            } else {
+                wire::PROTO_UDP
+            },
+            tcp_flags,
+        };
+        let (rx, report, work) = driver
+            .receive_realm_timed(&parsed, now, now, &mut None, true, |source, pending| {
+                assert_eq!(shared.retained.lock().publishing, Some(src.ip()));
+                // Both incomplete datagrams retain output until their last fragment arrives.
+                assert_eq!(pending, packet == &tail || src == v6);
+                assert_eq!(source, expected);
+                authority.retain(scope.scope(), source, path(), now, pending)
+            })
+            .unwrap();
+        assert_eq!(
+            report,
+            PacketReceive {
+                source: Some(expected),
+                taken_over: is_tcp,
+                ..Default::default()
+            }
+        );
+        assert!(shared.retained.lock().publishing.is_none());
+        if is_tcp {
+            assert_eq!(rx, Rx::Consumed);
+            assert!(work.is_none());
+            let peer = driver.local_peer_hold(src.ip()).unwrap();
+            assert!(peer.learned());
+            assert_eq!((peer.address(), peer.original_path()), (src.ip(), path()));
+        } else {
+            if packet == &tail {
+                assert!(matches!(rx, Rx::TransparentOwned { .. }));
+            } else {
+                assert!(matches!(rx, Rx::Transparent { .. }));
+            }
+            assert_eq!(work.unwrap().source_mac(), Some(path().mac));
+            assert_eq!(driver.local_peer_hold(src.ip()).is_some(), src == v6);
+        }
+    }
+    let mut cx = Context::from_waker(Waker::noop());
+    close_local(owner, &mut driver, &mut cx, now).await;
+}
+
 #[tokio::test]
 async fn funded_bulk_prefix_keeps_each_original_output_through_independent_returns() {
     let now = Instant::now();
-    let budget = MemoryBudget::new(32 << 20);
-    let (realm, mut owners) = capture_realm(1280, 64, 16, 1, 1, &budget).unwrap();
-    let owner = owners.pop().unwrap();
-    let scope = realm.owners()[0].clone();
-    let mut driver = owner.hand_off();
-    driver.make_local(1).unwrap();
-    let authority = PeerAuthority::test_open(&budget);
+    let (scope, owner, mut driver) = physical_with_bulk(16);
+    let authority = PeerAuthority::test_open(&scope.0.budget);
     let client = "192.0.2.3:44000".parse().unwrap();
     let dst = "198.51.100.7:443".parse().unwrap();
-    let (flow, ack) = accept(&mut driver, &authority, client, dst, now);
-    receive(
-        &mut driver,
-        &authority,
-        &input(client, dst, 101, ack, tcp::ACK, b""),
-        now,
-    );
+    let (flow, _) = established(&mut driver, &authority, client, dst, now);
     let id = flow.flow_id();
-    assert_eq!(
-        driver
-            .local
-            .as_mut()
-            .unwrap()
-            .inner
-            .stack
-            .as_mut()
-            .unwrap()
-            .tcp_write(id, &[0x42; 5000]),
-        Ok(5000)
-    );
+    let stack = driver.local.as_mut().unwrap().inner.stack.as_mut().unwrap();
+    assert_eq!(stack.tcp_write(id, &[0x42; 5000]), Ok(5000));
     let target = driver.bulk_target(now).expect("learned bulk flow");
     assert_eq!(target.path, path());
     let mut buffers = [[0u8; 1280]; 8];
@@ -159,50 +409,26 @@ async fn funded_bulk_prefix_keeps_each_original_output_through_independent_retur
         assert_eq!(count(&driver), remaining);
     }
     drop(flow);
-    scope.shutdown(true);
-    driver.service_closing(&mut cx, now);
-    assert!(owner.reclaim().await);
-    owner.run().await;
+    close_local(owner, &mut driver, &mut cx, now).await;
 }
 
 #[tokio::test]
 async fn competing_generated_bursts_size_and_rotate_original_flow_owners() {
     let now = Instant::now();
-    let budget = MemoryBudget::new(32 << 20);
-    let (realm, mut owners) = capture_realm(1280, 64, 32, 1, 1, &budget).unwrap();
-    let owner = owners.pop().unwrap();
-    let scope = realm.owners()[0].clone();
-    let mut driver = owner.hand_off();
-    driver.make_local(1).unwrap();
-    let peers = PeerAuthority::test_open(&budget);
+    let (scope, owner, mut driver) = physical_with_bulk(32);
+    let peers = PeerAuthority::test_open(&scope.0.budget);
     let mut flows = Vec::new();
     for (client, dst) in [
         ("192.0.2.3:44000", "198.51.100.7:443"),
         ("192.0.2.4:44001", "198.51.100.8:443"),
     ] {
         let (client, dst) = (client.parse().unwrap(), dst.parse().unwrap());
-        let (flow, ack) = accept(&mut driver, &peers, client, dst, now);
-        receive(
-            &mut driver,
-            &peers,
-            &input(client, dst, 101, ack, tcp::ACK, b""),
-            now,
-        );
+        let (flow, _) = established(&mut driver, &peers, client, dst, now);
         flows.push((flow, client));
     }
+    let stack = driver.local.as_mut().unwrap().inner.stack.as_mut().unwrap();
     for ((flow, _), size) in flows.iter().zip([16000, 3500]) {
-        assert_eq!(
-            driver
-                .local
-                .as_mut()
-                .unwrap()
-                .inner
-                .stack
-                .as_mut()
-                .unwrap()
-                .tcp_write(flow.flow_id(), &vec![0x42; size]),
-            Ok(size)
-        );
+        assert_eq!(stack.tcp_write(flow.flow_id(), &vec![0x42; size]), Ok(size));
     }
     let mut receipts = Vec::new();
     for (idx, (flow, client)) in flows.iter().enumerate() {
@@ -232,22 +458,15 @@ async fn competing_generated_bursts_size_and_rotate_original_flow_owners() {
         assert!(driver.complete_local(&mut o));
     }
     drop(flows);
-    scope.shutdown(true);
-    driver.service_closing(&mut Context::from_waker(Waker::noop()), now);
-    assert!(owner.reclaim().await);
-    owner.run().await;
+    let mut cx = Context::from_waker(Waker::noop());
+    close_local(owner, &mut driver, &mut cx, now).await;
 }
 
 #[tokio::test]
 async fn cached_output_cell_never_selects_another_clients_path() {
     let now = Instant::now();
-    let budget = MemoryBudget::new(32 << 20);
-    let (realm, mut owners) = capture_realm(1280, 64, 16, 1, 1, &budget).unwrap();
-    let owner = owners.pop().unwrap();
-    let scope = realm.owners()[0].clone();
-    let mut driver = owner.hand_off();
-    driver.make_local(1).unwrap();
-    let authority = PeerAuthority::test_open(&budget);
+    let (scope, owner, mut driver) = physical_with_bulk(16);
+    let authority = PeerAuthority::test_open(&scope.0.budget);
     let mut flows = Vec::new();
     for (client, destination) in [
         ("192.0.2.3:44000", "198.51.100.7:443"),
@@ -290,10 +509,8 @@ async fn cached_output_cell_never_selects_another_clients_path() {
         lookups
     );
     drop(flows);
-    scope.shutdown(true);
-    driver.service_closing(&mut Context::from_waker(Waker::noop()), now);
-    assert!(owner.reclaim().await);
-    owner.run().await;
+    let mut cx = Context::from_waker(Waker::noop());
+    close_local(owner, &mut driver, &mut cx, now).await;
 }
 
 #[tokio::test]
@@ -311,45 +528,30 @@ async fn eight_active_sources_do_not_probe_a_thousand_idle_peers() {
     let mut cx = Context::from_waker(Waker::noop());
     for n in 0..1008 {
         let client = SocketAddr::from(([10, 7, (n / 256) as u8, (n % 256) as u8], 45000));
-        let (flow, ack) = accept(&mut driver, &authority, client, destination, now);
-        receive(
-            &mut driver,
-            &authority,
-            &input(client, destination, 101, ack, tcp::ACK, b""),
-            now,
-        );
+        let (flow, ack) = established(&mut driver, &authority, client, destination, now);
         flow.mark_rx_admitted();
         driver.finish_turn(&mut cx, now);
         flow_peers.push((flow, ack));
     }
-    let before = driver
-        .local
-        .as_ref()
-        .unwrap()
-        .inner
-        .local_peers
-        .as_ref()
-        .unwrap();
+    fn peers(driver: &PacketDriver) -> &LocalPeers {
+        let local = driver.local.as_ref().unwrap();
+        local.inner.local_peers.as_ref().unwrap()
+    }
+    let before = peers(&driver);
     assert_eq!(before.index.len(), 1008);
     assert_eq!(before.tcp.len(), 1008);
     before.lookup_steps.store(0, Ordering::Relaxed);
     let mut checked = None;
     for (flow, ack) in &flow_peers[1000..] {
         let packet = input(flow.peer_addr(), destination, 101, *ack, tcp::ACK, b"a");
+        let parsed = PhysicalPacket::parse(&packet);
         let received = driver
-            .try_local_established(&packet, (now, now), path(), &authority, &mut checked)
+            .try_local_established(&parsed, (now, now), path(), &authority, &mut checked)
             .unwrap()
             .unwrap();
         assert!(received.taken_over && received.qualified_rx);
     }
-    let state = driver
-        .local
-        .as_ref()
-        .unwrap()
-        .inner
-        .local_peers
-        .as_ref()
-        .unwrap();
+    let state = peers(&driver);
     assert_eq!(
         state.lookup_steps.load(Ordering::Relaxed),
         8,
@@ -361,25 +563,10 @@ async fn eight_active_sources_do_not_probe_a_thousand_idle_peers() {
     driver
         .reassemble_for_dispatch_with_peer(&fragment[0], now, now, None)
         .unwrap();
-    let initial = driver
-        .local
-        .as_ref()
-        .unwrap()
-        .inner
-        .local_peers
-        .as_ref()
-        .unwrap()
-        .pending_visits;
+    let initial = peers(&driver).pending_visits;
     assert!(scope.retains_source("192.0.2.1".parse().unwrap()));
     driver.begin_turn(now + honk_netstack::FragmentLimits::default().timeout);
-    let state = driver
-        .local
-        .as_ref()
-        .unwrap()
-        .inner
-        .local_peers
-        .as_ref()
-        .unwrap();
+    let state = peers(&driver);
     assert_eq!(
         state.pending_visits - initial,
         1,
@@ -404,21 +591,16 @@ async fn eight_active_sources_do_not_probe_a_thousand_idle_peers() {
 
 #[tokio::test]
 async fn udp_validated_during_close_reports_source_without_taking_over() {
-    let budget = MemoryBudget::new(32 << 20);
-    let (realm, mut owners) = capture_realm(1280, 64, 1, 1, 1, &budget).unwrap();
-    let owner = owners.pop().unwrap();
-    let scope = realm.owners()[0].clone();
-    let mut driver = owner.hand_off();
-    driver.make_local(1).unwrap();
+    let (scope, owner, mut driver) = physical();
     let now = Instant::now();
-    let authority = PeerAuthority::test_open(&budget);
+    let authority = PeerAuthority::test_open(&scope.0.budget);
     let client = "192.0.2.1:45000".parse().unwrap();
     let destination = "203.0.113.2:53".parse().unwrap();
     let mut packet = [0; 128];
     let len = wire::udp::emit_packet(&mut packet, client, destination, b"in flight").unwrap();
     let (rx, report, work) = driver
         .receive_realm_timed(
-            &packet[..len],
+            &PhysicalPacket::parse(&packet[..len]),
             now,
             now,
             &mut None,
@@ -437,6 +619,42 @@ async fn udp_validated_during_close_reports_source_without_taking_over() {
     assert!(!report.taken_over && !report.qualified_rx && work.is_none());
     driver.service_closing(&mut Context::from_waker(Waker::noop()), now);
     assert!(owner.reclaim().await);
+    owner.run().await;
+}
+
+#[tokio::test]
+async fn physical_udp_last_release_wakes_the_closing_driver() {
+    let (scope, owner, mut driver) = physical();
+    let now = Instant::now();
+    let peers = PeerAuthority::test_open(&scope.0.budget);
+    let client = "192.0.2.1:45001".parse().unwrap();
+    let dst = "203.0.113.2:443".parse().unwrap();
+    let mut packet = [0; 64];
+    let n = wire::udp::emit_packet(&mut packet, client, dst, b"work").unwrap();
+    let (_, _, work) = receive_with_work(&mut driver, &peers, &packet[..n], now);
+    let work = work.unwrap();
+    let before = SourceWork::clone_count();
+    let last = work.clone();
+    assert_eq!(SourceWork::clone_count(), before + 1);
+    scope.shutdown(true);
+    let wake = Arc::new(TurnWake::default());
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    driver.service_closing(&mut cx, now);
+    {
+        let mut reclaim = std::pin::pin!(owner.reclaim());
+        assert!(futures::poll!(reclaim.as_mut()).is_pending());
+        wake.0.store(false, Ordering::Relaxed);
+        drop(work);
+        assert!(!wake.0.load(Ordering::Relaxed));
+        let inner = &scope.0.inner;
+        assert!(inner.lock().source_work.retains_address(client.ip()));
+        drop(last);
+        assert!(wake.0.load(Ordering::Relaxed));
+        assert!(inner.lock().source_work.is_empty());
+        driver.service_closing(&mut cx, now);
+        assert_eq!(futures::poll!(reclaim), Poll::Ready(true));
+    }
     owner.run().await;
 }
 
@@ -479,7 +697,7 @@ async fn submit_direct_finishes_and_retires_without_duplicate_close_wake() {
     use crate::control::direct_io::tcp::DirectOutcome;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let (scope, owner, mut driver) = super::tests::physical();
+    let (scope, owner, mut driver) = physical();
     let authority = PeerAuthority::test_open(&scope.0.budget);
     let now = Instant::now();
     let client = "192.0.2.1:45000".parse().unwrap();
@@ -575,10 +793,7 @@ async fn submit_direct_finishes_and_retires_without_duplicate_close_wake() {
     shared.deliver_callbacks();
     retired.try_recv().unwrap();
     retiring.await.unwrap();
-    scope.shutdown(true);
-    driver.service_closing(&mut cx, now);
-    assert!(owner.reclaim().await);
-    owner.run().await;
+    close_local(owner, &mut driver, &mut cx, now).await;
 }
 
 #[tokio::test]
@@ -587,7 +802,7 @@ async fn direct_cancel_after_flag_snapshot_prevents_first_upload() {
     use std::sync::Barrier;
     use tokio::io::AsyncReadExt;
 
-    let (scope, owner, mut driver) = super::tests::physical();
+    let (scope, owner, mut driver) = physical();
     let budget = &scope.0.budget;
     let authority = PeerAuthority::test_open(budget);
     let now = Instant::now();
@@ -655,10 +870,7 @@ async fn direct_cancel_after_flag_snapshot_prevents_first_upload() {
     ));
     assert!(!driver.local_direct_attached(client, dst));
     drop(flow);
-    scope.shutdown(true);
-    driver.service_closing(&mut cx, now);
-    assert!(owner.reclaim().await);
-    owner.run().await;
+    close_local(owner, &mut driver, &mut cx, now).await;
 }
 
 #[tokio::test]
@@ -666,19 +878,13 @@ async fn busy_submit_and_withdrawn_attach_return_their_original_sockets() {
     use crate::control::direct_io::tcp::DirectOutcome;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let (scope, owner, mut driver) = super::tests::physical();
+    let (scope, owner, mut driver) = physical();
     let budget = &scope.0.budget;
     let authority = PeerAuthority::test_open(budget);
     let now = Instant::now();
     let client = "192.0.2.1:45000".parse().unwrap();
     let dst = "203.0.113.2:443".parse().unwrap();
-    let (flow, ack) = accept(&mut driver, &authority, client, dst, now);
-    receive(
-        &mut driver,
-        &authority,
-        &input(client, dst, 101, ack, tcp::ACK, b""),
-        now,
-    );
+    let (flow, _) = established(&mut driver, &authority, client, dst, now);
     let mut cx = Context::from_waker(Waker::noop());
     driver.finish_turn(&mut cx, now);
     let local = flow.local().unwrap();
@@ -706,17 +912,14 @@ async fn busy_submit_and_withdrawn_attach_return_their_original_sockets() {
         assert!(observer.poll_update(&mut cx).is_pending());
     }
     drop(flow);
-    scope.shutdown(true);
-    driver.service_closing(&mut cx, now);
-    assert!(owner.reclaim().await);
-    owner.run().await;
+    close_local(owner, &mut driver, &mut cx, now).await;
 }
 
 #[tokio::test]
 async fn shutdown_during_open_turn_refuses_queued_direct_and_remote_attaches() {
     for abort in [false, true] {
         for post_rx in [false, true] {
-            let (scope, owner, mut driver) = super::tests::physical();
+            let (scope, owner, mut driver) = physical();
             let budget = &scope.0.budget;
             let authority = PeerAuthority::test_open(budget);
             let now = Instant::now();
@@ -774,24 +977,16 @@ async fn shutdown_during_open_turn_refuses_queued_direct_and_remote_attaches() {
             }
             drop((direct_start, remote_start));
             drop((direct, remote));
-            scope.shutdown(true);
-            driver.service_closing(&mut cx, now);
-            assert!(owner.reclaim().await);
-            owner.run().await;
+            close_local(owner, &mut driver, &mut cx, now).await;
         }
     }
 }
 
 #[tokio::test]
 async fn failed_worker_wakes_live_apps_without_returning_device_debt() {
-    let budget = MemoryBudget::new(32 << 20);
-    let (realm, mut owners) = capture_realm(1280, 64, 1, 1, 1, &budget).unwrap();
-    let owner = owners.pop().unwrap();
-    let scope = realm.owners()[0].clone();
-    let mut driver = owner.hand_off();
-    driver.make_local(1).unwrap();
+    let (scope, owner, mut driver) = physical();
     let now = Instant::now();
-    let authority = PeerAuthority::test_open(&budget);
+    let authority = PeerAuthority::test_open(&scope.0.budget);
     let client = "192.0.2.1:45000".parse().unwrap();
     let destination = "203.0.113.2:443".parse().unwrap();
     let (mut flow, ack) = accept(&mut driver, &authority, client, destination, now);
@@ -840,7 +1035,7 @@ async fn failed_worker_wakes_live_apps_without_returning_device_debt() {
     );
     driver.finish_turn(&mut cx, now);
 
-    let (binding, mut observer, progress, mut server) = direct_pair(&budget);
+    let (binding, mut observer, progress, mut server) = direct_pair(&scope.0.budget);
     let mut direct_start = Box::pin(direct.local().unwrap().attach_direct(binding));
     let mut remote_start = Box::pin(remote.attach_remote());
     assert!(futures::poll!(&mut direct_start).is_pending());

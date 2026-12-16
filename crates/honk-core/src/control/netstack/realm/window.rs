@@ -156,6 +156,7 @@ impl OutputWindowGrowth {
             || inner.custody.closing
             || !inner.stack.as_ref().is_some_and(Stack::is_quiescent)
             || inner.queued != 0
+            || !inner.slot_index.is_empty()
             || inner.slots.iter().any(Option::is_some)
             || inner.physical.peer_end != 0
             || !inner.custody.source_work.is_empty()
@@ -166,7 +167,7 @@ impl OutputWindowGrowth {
             return None;
         }
         let limits = RuntimeLimits {
-            max_slots: inner.half_open.len(),
+            max_slots: inner.slot_index.max_slots(),
             control_frames: CAPTURE_CONTROL_FRAMES,
             bulk_frames: CAPTURE_WIDE_BULK_FRAMES,
             max_waiters: inner.waiters.len(),

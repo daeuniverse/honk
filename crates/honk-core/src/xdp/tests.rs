@@ -929,3 +929,59 @@ fn host_only_has_no_packet_owners_and_preserves_wire() {
     assert_eq!(data["cross_worker_handoffs"], "0");
     assert_eq!(data["handoffs"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn direct_udp_sample_is_owner_local_allocation_free_and_not_a_delta() {
+    use crate::control::udp_endpoint::direct::DirectUdpCounters;
+    let name = "xdp::tests::direct_udp_sample_is_owner_local_allocation_free_and_not_a_delta";
+    if crate::test_support::run_exact_in_child("HONK_XDP_EDGE_CHILD", name) {
+        return;
+    }
+    let budget = MemoryBudget::new(1 << 20);
+    let diag = Diagnostics::new(&budget, 2, 0, std::iter::empty()).unwrap();
+    let rows = [
+        DirectUdpCounters {
+            send_batches: 2,
+            submitted_packets: 4,
+            gso_batches: 1,
+            gso_packets: 3,
+            retry_1ms_eagain: 1,
+            retry_1ms_ebusy: 0,
+            retry_skipped: 1,
+        },
+        DirectUdpCounters {
+            send_batches: 1,
+            submitted_packets: 2,
+            gso_batches: 1,
+            gso_packets: 2,
+            retry_1ms_eagain: 0,
+            retry_1ms_ebusy: 1,
+            retry_skipped: 2,
+        },
+    ];
+    let sample = |owner, counters: &[DirectUdpCounters]| {
+        sample_queues(
+            owner,
+            std::iter::empty(),
+            &diag,
+            WorkerEdges::default(),
+            counters.iter().copied(),
+        );
+    };
+    let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+    for _ in 0..2 {
+        sample(0, &[]);
+        sample(1, &rows);
+    }
+    let delta = region.change();
+    assert_eq!((delta.allocations, delta.reallocations), (0, 0));
+    let data = serde_json::json!(crate::stats::read::XdpWire(diag, true));
+    assert!(data["worker_edges"][0]["direct_udp"].is_null());
+    assert_eq!(
+        data["worker_edges"][1]["direct_udp"],
+        serde_json::json!({
+            "send_batches":"3", "submitted_packets":"6", "gso_batches":"2", "gso_packets":"5",
+            "retry_1ms_eagain":"1", "retry_1ms_ebusy":"1", "retry_skipped":"3",
+        })
+    );
+}

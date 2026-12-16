@@ -177,6 +177,10 @@ realm 的半开、UDP 与 ICMP 限额仍共享；各 owner 分摊流槽、Stack 
 
 XDP owner 先注册 readiness，再重查设备与输出状态，按本轮服务后计算的最早实际义务等待。未归还 CQ、TX consumer 可见性延迟及未读/不完整 RX 保留有条件的 1ms 重试；仅已投递 FILL 不产生该重试。需要 metadata 的设备保留每秒故障检查。阻塞 scope 保留原有 100ms 共享预算后备，已设期限直到服务才重置，不被无关轮询延后。shutdown intent 在阻塞的控制命令完成前即可唤醒 capture；不承诺整个进程零唤醒。
 
+XDP worker 以纳秒精度将剩余等待时间传给 `epoll_pwait2`。若内核返回 `ENOSYS`，则改用 `epoll_wait`，将正的等待时间向上取整到毫秒。回退只计一次等待。
+
+每个物理端口在 RX 批次结束时检查 FILL 的 `NEED_WAKEUP`，空批次也检查。输出阶段可处理稍后出现的请求，但同一轮不会重复唤醒 RX。若 RX 唤醒遇到暂时性错误，端口会保留 1 ms 的条件重试，直到唤醒成功或标志清除。
+
 AF_XDP TX 在同步批次内暂存完整报文的描述符，在批末检查 NEED_WAKEUP 前发布完整前缀。读取 ring 或归属、显式 kick 和处理 CQ 也会先发布前缀。独立发送立即发布并 kick。工作错误与唤醒错误独立返回。panic 时发布已完成前缀并关闭准入，真实 CQ 完成后才释放相应 owner。
 
 按类别导出输出时，最多填充调用者提供的 64 个空 lease 槽，保持类别内 FIFO 顺序，不复制载荷。XDP daemon 每轮每 realm 每类别最多考虑 32 个输出，暂存/已导出的 CPU 输出、直接生成包及已生成但被处置的包共用该上限。实际端口 MTU、类别 credit 和 TX ring 空间继续决定容量；CPU 批量保留短包 singleton 后备。一个类别阻塞不妨碍另一个类别；无输出或容量探测失败不算进展，也不能据此 busy-poll。CQ 每轮最多验证 64 个 descriptor，只借出全部 descriptor 已完成的包 owner，按真实 scope 分组归还。后续 CQ 非法也不阻止已验证完成前缀的释放；未完整归还的 SG owner 继续保留。退休回调和非 Endpoint sidecar 析构在解锁后执行，TCP ACK 持有与设备完成相互独立。
@@ -247,6 +251,8 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 物理 XDP 的 UDP 端点池最多接纳 256 个端点，TUN 和嵌入式包端点的上限为 64，均受资源预算限制。这些数值不是接收缓冲区或物理回复槽的数量。
 
 队列接管的 Direct socket 每轮最多处理 32 个逻辑数据报或 256 KiB。Linux socket GRO 是可选能力：各段保留原对端，分别交付，末段可以较短。连续发往同一对端的等长数据报可使用 socket GSO。内核拒绝分段时，同一个 socket 立即改用普通批量发送，只提交尚未接受的数据报。普通 TUN 协商成功后，Direct 回复可把同一流已经就绪的报文前缀直接装入一个已计费帧，不等待凑批。较短的非空末段结束该批，空报文和超长报文仍走原路径。按实际接受的逻辑报文计账，不改变 XDP 完成归属。
+
+队列按先进先出的顺序处理就绪流。只有用掉每轮 32 个包额度中的至少 24 个，且已为至少两条已建立的流提交发送（就绪流数的八分之一向上取整后更大时取该值），才会为扩大同流批次而把队尾留到下一轮。只要还有就绪工作，队列就立即调度下一轮，不等新包到达。
 
 [TUN owner](./datapath.md#fd-报文管线) 在每个类别内先写出已排队的 CPU 帧，再借用协议栈的头和载荷切片执行一次 `writev`。setup 在每个队列 FD 上回读 10 字节小端 vnet 头，要求 `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`；仅普通独立 TUN 协商成对的 USO4/6，基础掩码不受支持则拒绝启动。每个队列为 RX 预留 65,586 字节：10 字节 vnet 头、普通 IPv6 最大 65,575 字节以及一个截断 sentinel。读满 buffer、不完整/带填充 IP record、未知 flag、不支持的 GSO 类型/地址族及非法首部/校验和范围，均在组合 metadata/source/admission 路径之前拒绝。GSO `hdr_len` 是 Linux 线性头部范围提示，可包含载荷，必须覆盖解析后的 TCP 头且不超过 IP record。普通 UDP `CHECKSUM_PARTIAL` 无需 USO 也能接收。在回收唯一 RX buffer 前接纳/复制借用 UDP。
 

@@ -131,14 +131,26 @@ enum DriveStatus {
 }
 
 impl DriveStatus {
-    fn run(&mut self, now: Instant, drive: impl FnOnce() -> io::Result<bool>) -> io::Result<()> {
+    fn run(
+        &mut self,
+        now: Instant,
+        counts: &mut DirectUdpCounters,
+        drive: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<()> {
         if matches!(self, Self::RetryAt(at) if now < *at) {
+            counts.retry_skipped = counts.retry_skipped.saturating_add(1);
             return Ok(());
         }
         *self = match drive() {
             Ok(true) => Self::Progress,
             Ok(false) => Self::Idle,
             Err(e) if matches!(e.raw_os_error(), Some(libc::EAGAIN | libc::EBUSY)) => {
+                let retries = if e.raw_os_error() == Some(libc::EBUSY) {
+                    &mut counts.retry_1ms_ebusy
+                } else {
+                    &mut counts.retry_1ms_eagain
+                };
+                *retries = retries.saturating_add(1);
                 Self::RetryAt(now + Duration::from_millis(1))
             }
             Err(e) => return Err(e),
@@ -266,22 +278,25 @@ impl Native {
 
     #[cfg(test)]
     pub(super) fn inject_drive_error(&mut self, now: Instant, errno: i32) {
-        self.drive_with(now, |_, _| Err(io::Error::from_raw_os_error(errno)));
+        self.drive_with(now, &mut Default::default(), |_, _| {
+            Err(io::Error::from_raw_os_error(errno))
+        });
     }
 
-    fn drive(&mut self, now: Instant) {
-        self.drive_with(now, UdpRing::drive);
+    fn drive(&mut self, now: Instant, counts: &mut DirectUdpCounters) {
+        self.drive_with(now, counts, UdpRing::drive);
     }
 
     fn drive_with(
         &mut self,
         now: Instant,
+        counts: &mut DirectUdpCounters,
         drive: impl FnOnce(&mut UdpRing<Arc<Socket>, QueuedDatagram>, bool) -> io::Result<bool>,
     ) {
         let was_masked = matches!(self.drive_status, DriveStatus::RetryAt(_));
         if let Err(error) = self
             .drive_status
-            .run(now, || drive(&mut self.io, self.readable))
+            .run(now, counts, || drive(&mut self.io, self.readable))
         {
             self.fail(error);
         }
@@ -300,9 +315,9 @@ impl Native {
         }
     }
 
-    pub(super) fn prepare(&mut self, now: Instant) {
+    pub(super) fn prepare(&mut self, now: Instant, counts: &mut DirectUdpCounters) {
         if self.readable || matches!(self.drive_status, DriveStatus::RetryAt(at) if now >= at) {
-            self.drive(now);
+            self.drive(now, counts);
         }
     }
 
@@ -356,16 +371,19 @@ impl Native {
         }
     }
 
+    pub(super) fn rx_excess(&self, buffers: &Buffers) -> usize {
+        let available = self.io.available_buffers() + buffers.free.len();
+        DirectUdpFlow::resident_rx_reserve(self.buffers).saturating_sub(available)
+    }
+
     pub(super) fn settle_rx(&mut self, i: usize, flow: &mut DirectUdpFlow, buffers: &mut Buffers) {
-        let entry = &mut self.entries[i];
-        if !entry.carrying_rx && flow.selected_count() != 0 {
-            let available = self.io.available_buffers() + buffers.free.len();
-            let excess = DirectUdpFlow::resident_rx_reserve(self.buffers).saturating_sub(available);
-            let dropped = flow.trim_resident_rx(excess, buffers);
+        if !self.entries[i].carrying_rx && flow.selected_count() != 0 {
+            let dropped = flow.trim_resident_rx(self.rx_excess(buffers), buffers);
             // A pending sink can leave the newest slabs unchecked by read_batch.
+            let entry = &mut self.entries[i];
             entry.received = entry.received.saturating_sub(dropped);
         }
-        entry.carrying_rx = flow.selected_count() != 0;
+        self.entries[i].carrying_rx = flow.selected_count() != 0;
     }
 
     pub(super) fn settle_unserviced(&mut self, table: &mut Table, buffers: &mut Buffers) {
@@ -392,13 +410,14 @@ impl Native {
         buffers: Option<&mut Buffers>,
         now: Instant,
         deadline: &mut Option<Instant>,
+        counts: &mut DirectUdpCounters,
     ) -> bool {
         if let Some(b) = buffers {
             for cell in b.free.drain(..) {
                 self.io.recycle(cell);
             }
         }
-        self.drive(now);
+        self.drive(now, counts);
         self.drive_status.schedule(deadline)
     }
 
@@ -481,20 +500,26 @@ mod tests {
         let retry = now + Duration::from_millis(1);
         for errno in [libc::EAGAIN, libc::EBUSY] {
             let mut status = DriveStatus::Idle;
+            let mut counts = DirectUdpCounters::default();
             status
-                .run(now, || Err(io::Error::from_raw_os_error(errno)))
+                .run(now, &mut counts, || {
+                    Err(io::Error::from_raw_os_error(errno))
+                })
                 .unwrap();
             let mut deadline = None;
             assert!(!status.schedule(&mut deadline));
             assert_eq!(deadline, Some(retry));
             let earlier = retry - Duration::from_micros(1);
             status
-                .run(earlier, || panic!("retried before deadline"))
+                .run(earlier, &mut counts, || panic!("retried before deadline"))
                 .unwrap();
             let mut flow_deadline = Some(earlier);
             assert!(!status.schedule(&mut flow_deadline));
             assert_eq!(flow_deadline, Some(earlier));
-            status.run(retry, || Ok(true)).unwrap();
+            status.run(retry, &mut counts, || Ok(true)).unwrap();
+            assert_eq!(counts.retry_skipped, 1);
+            assert_eq!(counts.retry_1ms_ebusy, u64::from(errno == libc::EBUSY));
+            assert_eq!(counts.retry_1ms_eagain, u64::from(errno == libc::EAGAIN));
             let mut deadline = None;
             assert!(status.schedule(&mut deadline));
             assert_eq!(deadline, None);
@@ -527,7 +552,7 @@ mod tests {
                 .unwrap()
                 .0
                 .with(|n| {
-                    n.drive_with(Instant::now(), |_, _| {
+                    n.drive_with(Instant::now(), &mut Default::default(), |_, _| {
                         Err(io::Error::from_raw_os_error(libc::EBADF))
                     })
                 });

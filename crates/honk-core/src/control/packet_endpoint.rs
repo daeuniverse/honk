@@ -47,22 +47,15 @@ fn clear_saturation(saturated: &AtomicBool) {
     }
 }
 
-fn enqueue_bound_datagram(
+fn enqueue_bound_datagram<'a>(
     bound: super::udp_endpoint::BoundPacket<'_>,
-    bytes: FundedDatagram,
+    payload: DatagramPayload<'a>,
     raw_route: Option<RawDnsRoute<&str>>,
     now: u32,
     stats: &crate::stats::StatsManager,
     auxiliary: Option<&AuxiliaryWork>,
-) -> Result<(EndpointReservation, bool), DatagramPayload<'static>> {
-    let result = bound.enqueue(
-        DatagramPayload::Funded(bytes),
-        raw_route,
-        now,
-        stats,
-        None,
-        auxiliary,
-    );
+) -> Result<(EndpointReservation, bool), DatagramPayload<'a>> {
+    let result = bound.enqueue(payload, raw_route, now, stats, None, auxiliary);
     match &result {
         Ok((EndpointReservation::Enqueued | EndpointReservation::QueueFull, _)) => {
             stats.record_udp_endpoint_hit()
@@ -204,21 +197,28 @@ enum PacketSource<'a> {
         context: SourceContext,
         facts: &'a HostSourceFacts,
     },
-    Completed(SourceWork),
+    Completed(&'a mut Option<SourceWork>),
 }
 
-impl PacketSource<'_> {
+impl<'a> PacketSource<'a> {
+    fn completed(work: &'a mut Option<SourceWork>) -> Option<Self> {
+        work.is_some().then_some(Self::Completed(work))
+    }
+
     fn lineage(&self) -> Option<NonZeroU64> {
         match self {
             Self::Captured { context, .. } => Some(context.lineage),
-            Self::Completed(work) => work.optional_context().map(|context| context.lineage),
+            Self::Completed(work) => work
+                .as_ref()?
+                .optional_context()
+                .map(|context| context.lineage),
         }
     }
 
     fn hold(self, scope: &PacketScope) -> io::Result<SourceWork> {
         match self {
             Self::Captured { facts, .. } => scope.hold_host_source(facts),
-            Self::Completed(work) => Ok(work),
+            Self::Completed(work) => Ok(work.take().expect("completed source")),
         }
     }
 }
@@ -1092,7 +1092,7 @@ impl PacketEndpoints {
             ));
         }
         self.shared.udp_pool.reap_tasks();
-        let (rx, received, completion) = if let Some(ingress) = host {
+        let (rx, received, mut completion) = if let Some(ingress) = host {
             scope.receive_host_deferred_with_source(
                 (packet, meta),
                 now,
@@ -1131,10 +1131,9 @@ impl PacketEndpoints {
             packet,
             rx,
             received,
-            completion,
+            &mut completion,
             admission,
             host,
-            None,
             auxiliary.as_ref(),
         )
     }
@@ -1146,10 +1145,9 @@ impl PacketEndpoints {
         packet: &[u8],
         rx: Rx,
         mut received: PacketReceive,
-        mut completion: Option<SourceWork>,
+        completion: &mut Option<SourceWork>,
         mut admission: Option<EndpointAdmission>,
         host: Option<&HostIngress>,
-        physical: Option<&SourceWork>,
         auxiliary: Option<&AuxiliaryWork>,
     ) -> io::Result<PacketReceive> {
         if host.is_some()
@@ -1163,24 +1161,23 @@ impl PacketEndpoints {
                 "Host UDP completion lost its source context",
             ));
         }
-        let captured = || {
-            host.zip(received.source_context)
+        let mut borrowed = |src, dst, dscp, bytes: &[u8], work: &mut Option<SourceWork>| {
+            let source = host
+                .zip(received.source_context)
                 .map(|(ingress, context)| PacketSource::Captured {
                     context,
                     facts: &ingress.facts,
                 })
-                .or_else(|| physical.cloned().map(PacketSource::Completed))
-        };
-        let mut borrowed = |src, dst, dscp, bytes: &[u8]| {
+                .or_else(|| PacketSource::completed(work));
             self.queue_datagram(
                 scope,
                 src,
                 dst,
                 dscp,
                 admission.take(),
-                captured(),
+                source,
                 auxiliary,
-                |budget| FundedDatagram::copy_from(bytes, budget),
+                |_| Some(DatagramPayload::Borrowed(bytes)),
             )
         };
         let result = match rx {
@@ -1189,7 +1186,7 @@ impl PacketEndpoints {
                 dst,
                 dscp,
                 payload,
-            } => borrowed(src, dst, dscp, &packet[payload]),
+            } => borrowed(src, dst, dscp, &packet[payload], completion),
             Rx::TransparentOwned {
                 src,
                 dst,
@@ -1197,24 +1194,23 @@ impl PacketEndpoints {
                 packet,
                 payload,
             } => {
-                let source = match completion.take() {
-                    Some(source) => Some(PacketSource::Completed(source)),
-                    None if host.is_some() => {
-                        return Err(io::Error::other(
-                            "Host reassembly completion lost its source owner",
-                        ));
-                    }
-                    None => physical.cloned().map(PacketSource::Completed),
-                };
+                if host.is_some() && completion.is_none() {
+                    return Err(io::Error::other(
+                        "Host reassembly completion lost its source owner",
+                    ));
+                }
                 self.queue_datagram(
                     scope,
                     src,
                     dst,
                     dscp,
                     admission.take(),
-                    source,
+                    PacketSource::completed(completion),
                     auxiliary,
-                    |budget| FundedDatagram::from_packet(packet, payload, budget),
+                    |budget| {
+                        FundedDatagram::from_packet(packet, payload, budget)
+                            .map(DatagramPayload::Funded)
+                    },
                 )
             }
             Rx::TransparentSplit {
@@ -1228,7 +1224,8 @@ impl PacketEndpoints {
                 let mut qualified = true;
                 let mut taken_over = false;
                 for payload in packet[payload].chunks(usize::from(size)) {
-                    match borrowed(src, dst, dscp, payload) {
+                    // Each split datagram may independently transfer its source.
+                    match borrowed(src, dst, dscp, payload, &mut completion.clone()) {
                         Ok((enqueued, owned)) => {
                             qualified &= enqueued;
                             taken_over |= owned;
@@ -1251,7 +1248,7 @@ impl PacketEndpoints {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn queue_datagram(
+    fn queue_datagram<'a>(
         &self,
         scope: &PacketScope,
         source: SocketAddr,
@@ -1260,7 +1257,7 @@ impl PacketEndpoints {
         routing: Option<EndpointAdmission>,
         packet_source: Option<PacketSource<'_>>,
         auxiliary: Option<&AuxiliaryWork>,
-        make: impl FnOnce(&Arc<MemoryBudget>) -> Option<FundedDatagram>,
+        make: impl FnOnce(&Arc<MemoryBudget>) -> Option<DatagramPayload<'a>>,
     ) -> io::Result<(bool, bool)> {
         if self.shared.is_closing() {
             return Err(io::Error::new(
@@ -1276,10 +1273,11 @@ impl PacketEndpoints {
                 io::Error::new(io::ErrorKind::WouldBlock, "packet ingress queue is full")
             })
         };
-        let fund = || {
-            make(&self.shared.budget).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::WouldBlock, "packet ingress memory capacity")
-            })
+        let capacity =
+            || io::Error::new(io::ErrorKind::WouldBlock, "packet ingress memory capacity");
+        let budget = &self.shared.budget;
+        let fund = |data: Option<DatagramPayload<'_>>| {
+            data.and_then(|data| data.fund(budget)).ok_or_else(capacity)
         };
         let packet_lineage = packet_source.as_ref().and_then(PacketSource::lineage);
         let hold_source = || match packet_source {
@@ -1289,12 +1287,15 @@ impl PacketEndpoints {
         if destination.port() != 53 {
             let pool = &self.shared.udp_pool;
             let bound = pool.bound_packet(scope.scope(), source, destination, packet_lineage);
-            let _cold_work = if bound.ready_for_data() {
-                None
+            // Only a miss or an Initializing follower can continue to slow admission.
+            let (_cold_work, bytes) = if bound.needs_initialization() {
+                (
+                    Some(reserve_work()?),
+                    DatagramPayload::Funded(fund(make(budget))?),
+                )
             } else {
-                Some(reserve_work()?)
+                (None, make(budget).ok_or_else(capacity)?)
             };
-            let bytes = fund()?;
             let now = super::udp_endpoint::queue_now();
             let payload = match enqueue_bound_datagram(
                 bound,
@@ -1304,6 +1305,7 @@ impl PacketEndpoints {
                 &self.shared.stats,
                 auxiliary,
             ) {
+                Ok((EndpointReservation::CapacityRejected, _)) => return Err(capacity()),
                 Ok((reservation, _)) => {
                     let enqueued = matches!(reservation, EndpointReservation::Enqueued);
                     return Ok((enqueued, enqueued));
@@ -1368,7 +1370,7 @@ impl PacketEndpoints {
             };
         }
         let permit = reserve_work()?;
-        let bytes = fund()?;
+        let bytes = fund(make(budget))?;
         let source_work = hold_source()?;
         #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
         let source_work = {
@@ -2473,7 +2475,7 @@ impl EndpointRuntime {
             .map(|source| source.lineage);
         let payload = match enqueue_bound_datagram(
             pool.bound_packet(scope, source, destination, lineage),
-            bytes,
+            DatagramPayload::Funded(bytes),
             raw_route,
             super::udp_endpoint::queue_now(),
             &self.plane.stats,
