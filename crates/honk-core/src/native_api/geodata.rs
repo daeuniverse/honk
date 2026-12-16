@@ -173,7 +173,7 @@ pub(crate) fn urls(
 
 /// The route in force: the stored one when sources are configurable,
 /// otherwise the configuration file's, and routing when it names none.
-fn route(settings: &NativeApiConfig, sources: Option<&Sources>) -> Route {
+pub(crate) fn route(settings: &NativeApiConfig, sources: Option<&Sources>) -> Route {
     match sources {
         Some(sources) => sources.effective().download,
         None => Route::from_detour(&settings.geodata_download_detour).unwrap_or_default(),
