@@ -759,7 +759,7 @@ Cargo 依赖已缓存时，`just fuzz-replay` 只需要 stable Rust。它使用�
 
 配置代码、oracle、模糊测试输入、语料来源文档或它们的构建输入发生变化时，会执行 `parser` CI 任务；指定 `ci:full` 时也会执行。普通工作区命令不启用 `conformance` 和 `fuzz-checks`，所以不需要 Go 或 nightly。
 
-在 PR 中，datapath、eBPF 或 routing 代码有变化，或指定 `ci:ebpf`、`ci:full` 时，`ebpf` 任务会在 Linux 6.12 floor 内核上执行真实内核 VM gate。`ci:full` 还会执行 recent-kernel 任务，推送到 main 时两者都会执行。一个 gate 失败后，其余 gate 仍会执行，一次就能看到所有失败；任务摘要列出每个 gate 的结果和耗时。
+在 PR 中，eBPF、XDP、datapath、netstack、routing 或 DNS 代码有变化，或指定 `ci:ebpf`、`ci:full` 时，`ebpf` 任务会在 Linux 6.12 floor 内核上执行真实内核 VM gate。`ci:full` 还会执行 recent-kernel 任务，推送到 main 时两者都会执行。一个 gate 失败后，其余 gate 仍会执行，一次就能看到所有失败；任务摘要列出每个 gate 的结果和耗时。
 
 每周模糊测试任务使用以下设置：
 

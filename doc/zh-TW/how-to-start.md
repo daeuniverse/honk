@@ -759,7 +759,7 @@ Cargo 相依性已快取時，`just fuzz-replay` 只需要 stable Rust。它使�
 
 設定程式碼、oracle、模糊測試輸入、語料來源檔案或它們的建置輸入有變更時，會執行 `parser` CI 任務；指定 `ci:full` 時也會執行。一般工作區命令不會啟用 `conformance` 和 `fuzz-checks`，所以不需要 Go 或 nightly。
 
-在 PR 中，datapath、eBPF 或 routing 程式碼有變更，或指定 `ci:ebpf`、`ci:full` 時，`ebpf` 任務會在 Linux 6.12 floor 核心上執行真實核心 VM gate。`ci:full` 還會執行 recent-kernel 任務，推送到 main 時兩者都會執行。一個 gate 失敗後，其餘 gate 仍會執行，一次就能看到所有失敗；任務摘要列出每個 gate 的結果和耗時。
+在 PR 中，eBPF、XDP、datapath、netstack、routing 或 DNS 程式碼有變更，或指定 `ci:ebpf`、`ci:full` 時，`ebpf` 任務會在 Linux 6.12 floor 核心上執行真實核心 VM gate。`ci:full` 還會執行 recent-kernel 任務，推送到 main 時兩者都會執行。一個 gate 失敗後，其餘 gate 仍會執行，一次就能看到所有失敗；任務摘要列出每個 gate 的結果和耗時。
 
 每週模糊測試任務使用下列設定：
 

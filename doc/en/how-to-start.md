@@ -759,7 +759,7 @@ With Cargo dependencies cached, `just fuzz-replay` needs only stable Rust. It us
 
 The `parser` CI lane runs when configuration code, the oracle, fuzz inputs, corpus source documents or their build inputs change. It also runs with `ci:full`. Ordinary workspace commands enable neither `conformance` nor `fuzz-checks`, so they require neither Go nor nightly.
 
-On a pull request, the `ebpf` lane runs the real-kernel VM gate on the Linux 6.12 floor kernel when datapath, eBPF or routing code changes, or with `ci:ebpf` or `ci:full`. `ci:full` also runs the recent-kernel lane, and a push to main runs both. A failing gate does not stop the others, so one run shows every failure; the job summary lists each gate's result and time.
+On a pull request, the `ebpf` lane runs the real-kernel VM gate on the Linux 6.12 floor kernel when eBPF, XDP, datapath, netstack, routing or DNS code changes, or with `ci:ebpf` or `ci:full`. `ci:full` also runs the recent-kernel lane, and a push to main runs both. A failing gate does not stop the others, so one run shows every failure; the job summary lists each gate's result and time.
 
 The weekly fuzz job uses:
 
