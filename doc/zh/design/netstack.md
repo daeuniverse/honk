@@ -222,7 +222,7 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 | 巨帧，宽档 | 512 / 32 / 224 | 512 | 3 MiB | 128 |
 | 巨帧，窄档 | 256 / 32 / 224 | 256 | 2 MiB | 128 |
 
-只有单物理成员的单帧 realm 在启动时从 `/sys/class/net/<name>/speed` 读到的链路速率不低于 2500 Mbps 时，每个 owner 才能超过 256 个 bulk 帧。报告 10000 Mbps 的 `veth` 也符合条件。文件缺失、读取失败、格式无效、数值非正或 Linux 返回 `SPEED_UNKNOWN`（`4294967295`）均视为速率未知。速率变化不影响捕获复核。上限 448 为 Port 的 480 个 bulk 帧留出一个 TX 批次（32 帧）。多成员 realm 保留基础额度，巨帧和 TUN 的定容不变。
+单帧 realm 只有一个物理成员、独占该设备，且启动时从 `/sys/class/net/<name>/speed` 读到的链路速率不低于 2500 Mbps 时，每个 owner 才能超过 256 个 bulk 帧。无标签 realm 和 VLAN realm 共用一个端口时，各自的上限仍为 256。独占且报告 10000 Mbps 的 `veth` 也符合条件。该门槛依据 10 GbE 实测结果设定，未在 2.5 GbE 或 5 GbE 上逐档测试。文件缺失、读取失败、格式无效、数值非正或 Linux 返回 `SPEED_UNKNOWN`（`4294967295`）均视为速率未知。速率变化不影响捕获复核。上限 448 为 Port 的 480 个 bulk 帧留出一个 TX 批次（32 帧）。多成员 realm 保留基础额度，巨帧和 TUN 的定容不变。
 
 honk 先绑定 Port，再尝试扩窗，不会为此降低 RX 档位。单个 owner 从 32 个 control 帧和 256 个 bulk 帧开始。两个 owner 每人从 16/128 开始，三个或四个则每人从 8/64 开始。每个请求直接生成 UDP 输出的本地 worker 都必须已持有自己的 Direct UDP 后端（`io_uring` 或 epoll）。三个或四个共享 owner 不扩窗。
 
