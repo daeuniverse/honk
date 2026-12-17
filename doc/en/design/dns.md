@@ -293,22 +293,44 @@ cancellation before the task's first poll.
 
 Direct UDP allocates a fresh 16-bit ID with a CSPRNG-started occupancy-bitmap search, verifies both ID and question on receipt, and restores the caller ID. Answered IDs remain quarantined for 500 ms; cancellation, timeout, send failure and attributed ICMP errors retain IDs for three seconds in a separate queue. Pending IDs remain occupied throughout their exchange. Delayed packets cannot satisfy a different question after reuse; these finite windows are not an authenticity guarantee for a repeated identical question.
 
-Each upstream/address-family retains at most four reusable sockets for its current address, with 1,024 pending exchanges per socket. Pending pressure above 768 or pre-send ID/capacity exhaustion can add a shard; at most 16 extra sockets exist process-wide, including retired generations, and every shard also holds a physical socket credit. A shard change never replays an accepted send. Failed shards are replaced locally, idle extras use the existing maintenance pass, and pressure can reclaim unborrowed primaries. Replaced sockets may overlap their replacements while admitted work finishes; their credits and receive tasks remain owned until joined teardown.
+Each upstream/address-family retains at most four reusable sockets for its current address, with 1,024 pending exchanges per socket. Pending pressure above 768 or pre-send ID/capacity exhaustion can add a shard; at most 16 extra sockets exist process-wide, including retired generations, and every shard also holds a physical socket credit. A shard change never replays an accepted send.
 
-Both cold and cached-current UDP paths use the same pool acquisition, replacing
-a closed/stopped socket before exchange rather than spending an address attempt
-on it. On Linux, `IP_RECVERR`/`IPV6_RECVERR` supplies the offending datagram to a
+Cold and cached-current UDP queries both use `UpstreamPool::select_udp_pool`.
+It skips closed, stopped or soft-retired sockets before exchange, replacing
+only the affected shard as needed. A creator waiting for a slot or socket
+credit holds no strong references to candidate shards. It keeps only a weak
+fallback and checks that the shard is still installed in its slot and
+reusable before returning it.
+
+Maintenance detaches stopped or soft-retired shards from any slot. The 60 s
+idle timeout applies only to extra shards, but socket pressure can reclaim
+unborrowed primaries too. Old sockets can overlap their replacements while
+admitted work finishes. Once a retired shard is ready for cleanup, the pool
+closes admission synchronously before spawning the task that joins the
+receive loop. The socket retains its credit through teardown.
+
+On Linux, `IP_RECVERR`/`IPV6_RECVERR` supplies the offending datagram to a
 separate ERROR-readiness consumer; ordinary datagrams consume READABLE only.
 A complete quoted ID and question can fail only that pending query, preserving
 the original I/O cause. Short, stale or unrelated quotes cannot fail other
 queries; attributed ICMP errors use the three-second abandoned-ID quarantine.
 Receive errors without a usable quote leave queries subject to their deadline,
-including on platforms without error-queue support. A send syscall failure still
-returns its original error to the current exchange; this existing behavior does
-not claim quote attribution for send failures. No send is replayed within the
-exchange, and sending plus awaiting the response share one absolute deadline.
-Socket-fatal receive errors stop admission and fail remaining waiters; repeated
+including on platforms without error-queue support.
+Socket-fatal receive errors stop admission and fail remaining waiters. Repeated
 destination errors alone do not prove socket death.
+
+A failed `send` returns the original error to the current exchange without
+quote attribution or replay. Sending and waiting for the reply share one
+absolute deadline.
+
+- Route, source-address or socket errors (`ENETUNREACH`, `EADDRNOTAVAIL`,
+  `ENETDOWN`, `ENODEV`, `EBADF`, `ENOTSOCK`, `EINVAL`, `EIO`) soft-retire the
+  shard. New registrations fail with the recorded error, but submitted queries
+  keep waiting for replies. The next acquisition can replace the socket, even
+  on the same query's outer address retry.
+- Other send errors leave the shard reusable, including `EMSGSIZE`,
+  `EAGAIN`/`EWOULDBLOCK`, `EINTR`, `ENOBUFS`, `ENOMEM`, `ECONNREFUSED`,
+  `ECONNRESET`, `EPERM`, `EACCES` and `EHOSTUNREACH`. Timeouts do too.
 
 Transparent DNS reply sockets are also retained after destination-specific send
 failures. Other send failures retain the existing one replacement/retry path;

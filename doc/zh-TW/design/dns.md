@@ -291,19 +291,36 @@ DoH、DoH3 和 DoQ 的失敗只透過弱引用關聯到 session，錯誤物件�
 
 直連 UDP 從 CSPRNG 隨機起點搜尋佔用 bitmap，分配一個新的 16-bit ID。接收時同時驗證 ID 和 question，再還原呼叫方的 ID。已經收到應答的 ID 隔離 500 ms；取消、逾時、傳送失敗和已歸屬的 ICMP 錯誤走獨立佇列，隔離三秒。交換期間，pending ID 始終佔用。因此延遲封包無法在 ID 重用後滿足另一個問題；不過這個有限的隔離視窗並不保證同一問題的重複封包都是真實的。
 
-每個上游和位址族為目前位址保留最多四個可重用 socket，每個 socket 最多 1,024 個 pending 交換。pending 超過 768，或者傳送前 ID/容量耗盡時，可以增加分片。整個行程包括退役的 generation 在內，最多持有 16 個額外 socket，每個分片還必須持有實體 socket 額度。切換分片不會重放已經接受的傳送。失敗的分片只做局部替換，空閒的額外分片由既有維護過程回收；壓力下也可以回收沒被借用的主 socket。已通過 admission 的工作還在完成時，舊 socket 可以和替換項重疊，它的額度和接收任務一直保留到 join teardown。
+每個上游和位址族為目前位址保留最多四個可重用 socket，每個 socket 最多 1,024 個 pending 交換。pending 超過 768，或者傳送前 ID/容量耗盡時，可以增加分片。整個行程包括退役的 generation 在內，最多持有 16 個額外 socket，每個分片還必須持有實體 socket 額度。切換分片不會重放已經接受的傳送。
 
-UDP 冷路徑和 cached-current 捷徑走同一個取池入口，在交換前替換已關閉或已停止
-的 socket，不把位址嘗試浪費在舊池上。Linux 下由
-`transport/udp_pool/error_queue.rs` 讀取 `IP_RECVERR`/`IPV6_RECVERR` 提供的原始
+直連 UDP 首次查詢和重用目前位址時都透過 `UpstreamPool::select_udp_pool` 選取分片。
+交換前會略過已關閉、已停止或已軟退役的 socket，視需要只替換受影響的分片。
+等待建立許可或 socket 額度時，建立方不持有候選分片的強參照。備用分片只保留弱參照，
+改用時還要確認該分片仍在對應槽位中且可重用。
+
+維護時會從主槽和額外槽中移除已停止或已軟退役的分片。60 s 閒置逾時只適用於額外分片，
+但額度不足時也可以回收未被借用的主分片。進行中的請求完成前，新舊 socket 可以並存。
+退役分片符合清理條件後，池會先同步停止接受新請求，再啟動清理工作。
+清理工作等接收工作結束後才歸還舊 socket 的額度。
+
+Linux 下由 `transport/udp_pool/error_queue.rs` 讀取 `IP_RECVERR`/`IPV6_RECVERR` 提供的原始
 封包；ERROR 就緒位和一般封包的 READABLE 就緒位由不同的消費者處理。只有完整匹配
 DNS ID 和 question 的錯誤引用才能結束對應請求，並保留原始的 I/O 錯誤原因。過短、
 已退役或不相關的引用不影響其他請求；已歸屬的 ICMP 錯誤按 abandoned ID 隔離三秒。
-沒有可用引用的接收錯誤讓請求繼續受自己的 deadline 限制，不支援 error queue 的
-平台也按這種保守方式處理。send 系統呼叫失敗仍按既有行為把原始錯誤傳回目前交換，
-也不聲稱對 send 錯誤做了引用歸屬，並且不在該交換內重新傳送；傳送和等待回應共用
-一個絕對 deadline。只有 socket-fatal 的接收錯誤會停掉池並結束其餘等待者；重複的
-目的地錯誤本身不能證明 socket 已經死亡。
+接收錯誤沒有可用引用時，請求仍按原定期限等待，不支援錯誤佇列的平台也一樣。
+致命的 socket 接收錯誤會停止接受新請求，並讓其餘等待中的請求失敗。
+僅憑重複出現的目的地錯誤，不能判定 socket 已失效。
+
+`send` 失敗時，目前的交換直接收到原始錯誤，不依引用判定歸屬，也不在交換內重傳。
+傳送和等待回應共用一個絕對截止時間。
+
+- 路由、來源位址或 socket 錯誤（`ENETUNREACH`、`EADDRNOTAVAIL`、`ENETDOWN`、
+  `ENODEV`、`EBADF`、`ENOTSOCK`、`EINVAL`、`EIO`）會使分片軟退役。
+  新請求登記時會收到已記錄的錯誤，已傳送的請求仍可等待回應。下次選取分片時就能
+  替換舊 socket，包括同一查詢在外層依位址重試時。
+- 其他傳送錯誤不影響分片重用，包括 `EMSGSIZE`、`EAGAIN`/`EWOULDBLOCK`、
+  `EINTR`、`ENOBUFS`、`ENOMEM`、`ECONNREFUSED`、`ECONNRESET`、`EPERM`、
+  `EACCES` 和 `EHOSTUNREACH`。逾時也不會使分片退役。
 
 透明 DNS 的回覆 socket 遇到目的地相關的傳送錯誤時也保持重用；其他傳送錯誤保留
 原有的一次替換和重試路徑。獨立 `dns.bind` 的回覆仍用原 listener socket。
