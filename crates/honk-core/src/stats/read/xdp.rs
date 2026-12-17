@@ -54,6 +54,7 @@ impl Serialize for XdpWire {
         let (lifecycle, changed_at, count) =
             (state.lifecycle, state.changed_at, state.queues.len());
         let (dns, decisions) = (state.dns, state.dns_decisions);
+        let workers = state.workers.to_vec();
         drop(state);
         let number = |v: &AtomicU64| Decimal(v.load(Ordering::Relaxed));
         let mut total = 0u64;
@@ -76,6 +77,21 @@ impl Serialize for XdpWire {
                 })
             })
             .collect();
+        let handoff_edges: Vec<_> = d
+            .handoffs
+            .iter()
+            .map(|row| {
+                row.each_ref().map(|c| {
+                    Fields([
+                        ("no_cell", number(&c.no_cell)),
+                        ("mailbox_full", number(&c.mailbox_full)),
+                        ("mailbox_closed", number(&c.mailbox_closed)),
+                        ("received", number(&c.received)),
+                        ("close_drained", number(&c.close_drained)),
+                    ])
+                })
+            })
+            .collect();
         let mut out = s.serialize_map(None)?;
         fields! { out;
             cross_worker_handoffs: Decimal(total),
@@ -87,12 +103,20 @@ impl Serialize for XdpWire {
             dns_projection_reason: match dns.state { DnsProjectionState::Fallback(reason) => Some(reason), _ => None },
             dns_projection_state: dns.state.label(),
         }
-        let reserve = if decisions.is_some() { 5120 } else { 2048 };
+        // Size the frozen worker rows, not a second read of live atomics. The
+        // remaining fixed keys (including the full DNS dictionary) fit in 4 KiB.
+        fields! { out; handoff_edges: handoff_edges, worker_edges: workers }
+        let reserve = if *full {
+            4096 + crate::api::encoded_len(&(&handoffs, &handoff_edges, &workers), usize::MAX)
+                .expect("numeric worker observations")
+        } else {
+            0
+        };
         fields! { out; handoffs: handoffs, notrack_observed: d.notrack_observed(), ownership_dir_full: number(&d.worker_pressure[0]), queue_count: count }
         let queues = Queues {
             diagnostics: d,
             count,
-            budget: 64 * 1024 - reserve,
+            budget: (64usize * 1024).saturating_sub(reserve),
             truncated: false.into(),
         };
         if *full {

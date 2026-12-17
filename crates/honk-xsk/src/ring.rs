@@ -950,6 +950,7 @@ mod tests {
             zerocopy_max_segments: 0,
             vlan_metadata: false,
             tx_checksum: false,
+            speed_mbps: None,
             direct_relay_physical: false,
         };
         let before = RETAINED_UMEM_BYTES.load(Ordering::Acquire);

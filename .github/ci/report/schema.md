@@ -1,6 +1,6 @@
 # Per-lane CI report schema
 
-Each producer writes one UTF-8 JSON object to `<lane>.json`. The reporter accepts schema version 1 and rejects files larger than 2 MiB, duplicate lanes, lane/file-name mismatches, unknown metrics, and invalid field types. The archive importer enforces the same 2 MiB uncompressed JSON limit; its 1 MiB archive limit is unchanged.
+Each producer writes one UTF-8 JSON object to `<lane>.json`. The reporter accepts schema version 1 and rejects files larger than 2 MiB, duplicate lanes, lane/file-name mismatches, unknown metrics, and invalid field types. The renderer also rejects any list inside a metric value with more than 50,000 entries, including `values.test_inventory.value.names`, regardless of file size. The archive importer enforces the same 2 MiB uncompressed JSON limit; its 1 MiB archive limit is unchanged.
 
 | Field | Type | Required | Contract |
 |---|---|---:|---|

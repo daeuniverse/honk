@@ -870,6 +870,18 @@ def self_test_json_size(root: Path) -> None:
                 assert "artifact_validation_error" in marker, marker
                 assert marker["artifact_validation_error"] in " ".join(load_reports(imported, provenance)[1]), errors
 
+        # Short names isolate the renderer's list limit from the JSON byte limit.
+        for count in (50_000, 50_001):
+            report["values"]["test_inventory"]["value"] = {"total": count, "names": [str(i) for i in range(count)]}
+            path = Path(temporary) / "test.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            assert path.stat().st_size < cap
+            reports, errors = load_reports(path.parent, provenance)
+            if count == 50_000:
+                assert not errors and reports == {"test": report}, errors
+            else:
+                assert not reports and errors == ["values.test_inventory.value.names has too many entries"], errors
+
 
 def self_test() -> int:
     root = Path(__file__).resolve().parent / "fixtures"
@@ -900,7 +912,7 @@ def self_test() -> int:
         for failure in failures:
             print(failure, file=sys.stderr)
         return 1
-    print("9 report fixtures and report JSON size boundary passed")
+    print("9 report fixtures, 2 MiB JSON and 50,000-entry list boundaries passed")
     return 0
 
 

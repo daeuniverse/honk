@@ -101,7 +101,45 @@ pub(crate) struct Queue {
     _memory: MemoryCharge,
 }
 
+/// Driver totals count prefixes accepted by the socket, not pending SQEs or remote deliveries.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectUdpCounters {
+    pub send_batches: u64,
+    pub submitted_packets: u64,
+    pub gso_batches: u64,
+    pub gso_packets: u64,
+    pub retry_1ms_eagain: u64,
+    pub retry_1ms_ebusy: u64,
+    pub retry_skipped: u64,
+}
+
+impl DirectUdpCounters {
+    pub(super) fn submitted(&mut self, n: usize, segmented: bool) {
+        self.send_batches = self.send_batches.saturating_add(1);
+        self.submitted_packets = self.submitted_packets.saturating_add(n as u64);
+        if segmented && n > 1 {
+            self.gso_batches = self.gso_batches.saturating_add(1);
+            self.gso_packets = self.gso_packets.saturating_add(n as u64);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.send_batches = self.send_batches.saturating_add(other.send_batches);
+        self.submitted_packets = self
+            .submitted_packets
+            .saturating_add(other.submitted_packets);
+        self.gso_batches = self.gso_batches.saturating_add(other.gso_batches);
+        self.gso_packets = self.gso_packets.saturating_add(other.gso_packets);
+        self.retry_1ms_eagain = self.retry_1ms_eagain.saturating_add(other.retry_1ms_eagain);
+        self.retry_1ms_ebusy = self.retry_1ms_ebusy.saturating_add(other.retry_1ms_ebusy);
+        self.retry_skipped = self.retry_skipped.saturating_add(other.retry_skipped);
+    }
+}
+
 pub(super) struct Drive<'a> {
+    pub sent_established: bool,
+    pub counts: &'a mut DirectUdpCounters,
     pub buffers: &'a mut Buffers,
     #[cfg(target_os = "linux")]
     pub native: Option<&'a mut Native>,
@@ -313,11 +351,17 @@ impl Socket {
         source::normalize_socket_addr(self.candidate.target())
     }
 
-    pub(super) fn send_batch(&self, payloads: &[&[u8]], gso: &mut bool) -> io::Result<usize> {
-        self.watch
-            .queue
-            .backend
-            .send(self.candidate.socket(), &self.destination, payloads, gso)
+    pub(super) fn send_batch(
+        &self,
+        payloads: &[&[u8]],
+        gso: &mut bool,
+    ) -> io::Result<(usize, bool)> {
+        self.watch.queue.backend.send_reported(
+            self.candidate.socket(),
+            &self.destination,
+            payloads,
+            gso,
+        )
     }
 
     pub(super) fn receive_batch(&self, buffers: &mut [Buffer]) -> io::Result<usize> {
@@ -539,19 +583,25 @@ impl DirectUdpReactor {
         self.deadline
     }
 
-    pub(crate) fn service(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+    pub(crate) fn service(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+        counts: &mut DirectUdpCounters,
+    ) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(n) = &self.native {
             return n.0.with(|r| {
-                r.prepare(now);
+                r.prepare(now, counts);
                 r.harvest(&self.queue);
-                let more = self.service_ready(cx, now, Some(r));
-                r.flush(self.buffers.as_mut(), now, &mut self.deadline) || more
+                let more = self.service_ready(cx, now, counts, Some(r));
+                r.flush(self.buffers.as_mut(), now, &mut self.deadline, counts) || more
             });
         }
         self.service_ready(
             cx,
             now,
+            counts,
             #[cfg(target_os = "linux")]
             None,
         )
@@ -561,6 +611,7 @@ impl DirectUdpReactor {
         &mut self,
         cx: &mut Context<'_>,
         now: Instant,
+        counts: &mut DirectUdpCounters,
         #[cfg(target_os = "linux")] mut native: Option<&mut Native>,
     ) -> bool {
         let q = &self.queue;
@@ -588,6 +639,10 @@ impl DirectUdpReactor {
                 }
             }
         }
+        // Leave a FIFO suffix for longer GSO runs only on busy turns. Splitting a
+        // light burst would repeat the whole worker turn, including the RX kick.
+        let min_senders = table.ready.len().div_ceil(8).max(2);
+        let mut senders = 0;
         let count = table.ready.len().min(TURN);
         if count == 0 {
             q.wake.register(cx.waker());
@@ -605,6 +660,13 @@ impl DirectUdpReactor {
             if turn.packets == 0 {
                 break;
             }
+            let defer = turn.packets <= TURN / 4 && senders >= min_senders;
+            // Settlement would discard replies that borrowed the resident reserve.
+            #[cfg(target_os = "linux")]
+            let defer = defer && native.as_deref().is_none_or(|r| r.rx_excess(buffers) == 0);
+            if defer {
+                break;
+            }
             let Some(i) = table.ready.pop_front() else {
                 break;
             };
@@ -616,11 +678,14 @@ impl DirectUdpReactor {
             drop(table);
             let state = flow.as_mut().borrow_mut();
             let mut drive = Drive {
+                sent_established: false,
+                counts,
                 buffers,
                 #[cfg(target_os = "linux")]
                 native: native.as_deref_mut(),
             };
             let running = state.service(&mut drive, &mut turn);
+            senders += usize::from(drive.sent_established);
             if !running {
                 state.recycle(buffers);
             }

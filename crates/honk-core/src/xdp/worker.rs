@@ -82,11 +82,50 @@ pub(crate) struct PeerAuthority {
 pub(crate) struct PeerObservation<'a> {
     authority: &'a PeerAuthority,
     scope: ScopeId,
+    address: IpAddr,
     slot: usize,
     generation: u64,
     path: ReturnPath,
     ingress_at: Instant,
     revision: u64,
+}
+
+impl<'a> PeerObservation<'a> {
+    // Capture the revision while the slot is still locked.
+    fn new(
+        authority: &'a PeerAuthority,
+        slot: usize,
+        peer: &PeerSlot,
+        ingress_at: Instant,
+    ) -> Self {
+        Self {
+            authority,
+            scope: peer.scope,
+            address: peer.address,
+            slot,
+            generation: peer.generation,
+            path: peer.path,
+            ingress_at,
+            revision: authority.revision.load(Ordering::Relaxed),
+        }
+    }
+
+    fn matches(
+        &self,
+        authority: &PeerAuthority,
+        scope: ScopeId,
+        address: IpAddr,
+        path: ReturnPath,
+        now: Instant,
+    ) -> bool {
+        std::ptr::eq(self.authority, authority)
+            && self.scope == scope
+            && self.address == address
+            && self.path == path
+            && self.ingress_at == now
+            && self.revision != u64::MAX
+            && self.revision == authority.revision.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -124,6 +163,14 @@ impl PeerHold {
     }
     pub(crate) fn learned(&self) -> bool {
         self.pin.slot != usize::MAX
+    }
+    pub(crate) fn same_snapshot(&self, other: &Self) -> bool {
+        self.learned()
+            && self.pin.slot == other.pin.slot
+            && self.generation == other.generation
+            && self.address == other.address
+            && self.path == other.path
+            && Arc::ptr_eq(&self.pin.authority, &other.pin.authority)
     }
     pub(super) fn path(&self) -> Option<ReturnPath> {
         self.learned().then_some(self.path)
@@ -354,8 +401,10 @@ impl PeerAuthority {
 
     fn pin_many(&self, slot: usize, count: usize, require_live: bool) -> Option<()> {
         debug_assert_ne!(count, 0);
+        // Publish the slot's revision on the first pin. A cached UDP pin must
+        // see that publication even if the old generation retired in between.
         self.pins[slot]
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
                 if require_live && n == 0 {
                     return None;
                 }
@@ -393,6 +442,49 @@ impl PeerAuthority {
         path: ReturnPath,
         now: Instant,
         pending: bool,
+    ) -> Option<PeerHold> {
+        self.retain_locked(scope, source, path, now, pending, None)
+    }
+
+    fn retain_udp<'a>(
+        self: &'a Arc<Self>,
+        scope: ScopeId,
+        source: honk_netstack::ValidatedSource,
+        path: ReturnPath,
+        now: Instant,
+        checked: &mut Option<PeerObservation<'a>>,
+    ) -> Option<PeerHold> {
+        let address = source.src.ip();
+        if let Some(old) = checked.as_ref()
+            && old.matches(self, scope, address, path, now)
+            && self.pin_many(old.slot, 1, true).is_some()
+        {
+            // The observation owns no pin. Only the mutex can revive a zero count;
+            // a replacement or path change racing the increment forces a retry.
+            let pin = PeerPin {
+                authority: Arc::clone(self),
+                slot: old.slot,
+            };
+            if self.revision.load(Ordering::Acquire) == old.revision {
+                return Some(PeerHold {
+                    pin,
+                    generation: old.generation,
+                    address,
+                    path,
+                });
+            }
+        }
+        self.retain_locked(scope, source, path, now, false, Some(checked))
+    }
+
+    fn retain_locked<'a>(
+        self: &'a Arc<Self>,
+        scope: ScopeId,
+        source: honk_netstack::ValidatedSource,
+        path: ReturnPath,
+        now: Instant,
+        pending: bool,
+        checked: Option<&mut Option<PeerObservation<'a>>>,
     ) -> Option<PeerHold> {
         let address = source.src.ip();
         if address.is_unspecified() || address.is_multicast() || path.mac[0] & 1 != 0 {
@@ -465,6 +557,9 @@ impl PeerAuthority {
         };
         let peer = &peers[slot];
         self.pin_many(slot, 1, false)?;
+        if let Some(checked) = checked {
+            *checked = Some(PeerObservation::new(self, slot, peer, now));
+        }
         Some(PeerHold {
             pin: PeerPin {
                 authority: Arc::clone(self),
@@ -500,14 +595,9 @@ impl PeerAuthority {
             return Ok(false);
         }
         if checked.as_ref().is_some_and(|previous| {
-            std::ptr::eq(previous.authority, self)
-                && previous.scope == scope
-                && previous.slot == held.pin.slot
+            previous.slot == held.pin.slot
                 && previous.generation == held.generation
-                && previous.path == path
-                && previous.ingress_at == now
-                && previous.revision != u64::MAX
-                && previous.revision == self.revision.load(Ordering::Acquire)
+                && previous.matches(self, scope, held.address, path, now)
         }) {
             return Ok(true);
         }
@@ -532,15 +622,7 @@ impl PeerAuthority {
         } else if !peer.observe(self, path, now, false, false, false) || pins == usize::MAX {
             return Ok(false);
         }
-        *checked = Some(PeerObservation {
-            authority: self,
-            scope,
-            slot: held.pin.slot,
-            generation: held.generation,
-            path,
-            ingress_at: now,
-            revision: self.revision.load(Ordering::Relaxed),
-        });
+        *checked = Some(PeerObservation::new(self, held.pin.slot, peer, now));
         Ok(true)
     }
 
@@ -980,9 +1062,24 @@ impl Shared {
         let endpoint = matches!(envelope.payload, Payload::Endpoint { .. });
         let sent = self.slots[destination].sender.try_send(envelope);
         if let Some(diagnostics) = self.diagnostics.get() {
-            diagnostics.record_worker_handoff(destination, endpoint, bytes, sent.is_ok());
+            let outcome = match &sent {
+                Ok(()) => Handoff::Accepted,
+                Err(mpsc::error::TrySendError::Full(_)) => Handoff::MailboxFull,
+                Err(mpsc::error::TrySendError::Closed(_)) => Handoff::MailboxClosed,
+            };
+            diagnostics.record_worker_handoff(destination, endpoint, bytes, outcome);
         }
         sent.map_err(|error| error.into_inner())
+    }
+
+    fn dequeued(&self, owner: usize, envelope: &Envelope, closing: bool) {
+        if let Some(diag) = self.diagnostics.get() {
+            diag.record_dequeue(
+                owner,
+                matches!(envelope.payload, Payload::Endpoint { .. }),
+                closing,
+            );
+        }
     }
 
     fn handoff_cell(
@@ -993,7 +1090,7 @@ impl Shared {
     ) -> io::Result<Cell> {
         self.pool.take().ok_or_else(|| {
             if let Some(diagnostics) = self.diagnostics.get() {
-                diagnostics.record_worker_handoff(destination, endpoint, bytes(), false);
+                diagnostics.record_worker_handoff(destination, endpoint, bytes(), Handoff::NoCell);
             }
             io::Error::from(io::ErrorKind::WouldBlock)
         })
@@ -1245,12 +1342,14 @@ impl Envelope {
         )
     }
 
-    fn receive_endpoint(
+    fn receive_endpoint<'a>(
         &self,
-        shared: &Shared,
+        shared: &'a Shared,
         endpoints: &PacketEndpoints,
+        packet: &PhysicalPacket<'_>,
         now: Instant,
         driver: Option<&mut PacketDriver>,
+        checked: &mut Option<PeerObservation<'a>>,
     ) -> io::Result<PacketReceive> {
         let Payload::Endpoint {
             owner,
@@ -1264,12 +1363,13 @@ impl Envelope {
         shared.receive_with_output_check(
             endpoints,
             owner,
-            self.ip(),
+            packet,
             self.ingress_at,
             now,
             self.path,
             *check_output,
             driver,
+            checked,
         )
     }
 }
@@ -1320,74 +1420,35 @@ impl Shared {
             .ok_or_else(|| io::Error::other("unregistered physical realm"))
     }
 
-    pub(super) fn established<'a>(
-        &'a self,
-        batch: &mut Option<RealmRxBatch<'a>>,
-        owner: &'a PacketScope,
-        packet: &[u8],
-        times: (Instant, Instant),
-        path: ReturnPath,
-        endpoints: &PacketEndpoints,
-    ) -> Option<PacketReceive> {
-        RealmRxBatch::receive(batch, owner, packet, times, path, &self.peers, || {
-            endpoints.can_batch_tcp()
-        })
-    }
-
-    pub(super) fn established_sharded<'a>(
-        &'a self,
-        batch: &mut Option<RealmRxBatch<'a>>,
-        owner: &'a PacketScope,
-        packet: &[u8],
-        times: (Instant, Instant),
-        path: ReturnPath,
-        endpoints: &PacketEndpoints,
-    ) -> Result<Option<PacketReceive>, PeerPathChanged> {
-        RealmRxBatch::receive_sharded(batch, owner, packet, times, path, &self.peers, || {
-            endpoints.can_batch_tcp()
-        })
-    }
-
-    pub(super) fn receive(
-        &self,
-        endpoints: &PacketEndpoints,
-        owner: &PacketScope,
-        packet: &[u8],
-        ingress_at: Instant,
-        service_at: Instant,
-        path: ReturnPath,
-    ) -> io::Result<PacketReceive> {
-        self.receive_with_output_check(
-            endpoints, owner, packet, ingress_at, service_at, path, false, None,
-        )
-    }
-
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn receive_with_output_check(
-        &self,
+    pub(super) fn receive_with_output_check<'a>(
+        &'a self,
         endpoints: &PacketEndpoints,
         owner: &PacketScope,
-        packet: &[u8],
+        packet: &PhysicalPacket<'_>,
         ingress_at: Instant,
         service_at: Instant,
         path: ReturnPath,
-
         force_output_check: bool,
         driver: Option<&mut PacketDriver>,
+        checked: &mut Option<PeerObservation<'a>>,
     ) -> io::Result<PacketReceive> {
-        let previous = wire::packet_addresses(packet)
-            .ok()
-            .and_then(|(source, _)| match &driver {
-                Some(local) => local.local_peer_hold(source),
-                None => owner.peer_hold(source),
-            });
+        let previous = packet.source().and_then(|source| match &driver {
+            Some(local) => local.local_peer_hold(source),
+            None => owner.peer_hold(source),
+        });
         let check_output = force_output_check
             || previous
                 .as_ref()
                 .and_then(PeerHold::path)
                 .is_some_and(|old| old != path);
-        let retain = |source: honk_netstack::ValidatedSource, pending| {
+        let retain = |source: honk_netstack::ValidatedSource, pending: bool| {
+            if !pending && source.protocol == wire::PROTO_UDP {
+                return self
+                    .peers
+                    .retain_udp(owner.scope(), source, path, ingress_at, checked);
+            }
             let hold = self
                 .peers
                 .retain(owner.scope(), source, path, ingress_at, pending)?;
@@ -1428,81 +1489,73 @@ impl Shared {
         endpoints: &PacketEndpoints,
         realm: &'a PacketRealm,
         local: usize,
-        segments: &[&[u8]],
-        view: PacketView<'_>,
+        l3: &IngressL3<'_>,
         staging: &mut [u8],
         times: (Instant, Instant),
         path: ReturnPath,
         mut driver: Option<&mut PacketDriver>,
         checked: &mut Option<PeerObservation<'a>>,
+        edges: &mut IngressEdges,
     ) -> io::Result<PacketReceive> {
-        if driver.is_none() && self.workers == 1 && realm.owners().len() == 1 {
-            let owner = &realm.owners()[0];
-            let packet = if let [packet] = segments {
-                *packet
-            } else {
-                batch.take();
-                let Some(packet) = linearize(view, staging) else {
-                    return Ok(PacketReceive::default());
-                };
-                packet
-            };
-            if matches!(wire::parse_ip(packet), Err(wire::ParseError::Fragment)) {
-                batch.take();
-                return self.endpoint_fragment(
-                    endpoints,
-                    realm.scope(),
-                    packet,
-                    times.0,
-                    path,
-                    None,
-                );
+        let view = l3.view;
+        let scatter_ip;
+        let ip = match &l3.single {
+            Some(packet) => packet.ip(),
+            None => {
+                scatter_ip = view.parse_ip();
+                &scatter_ip
             }
-            if segments.len() == 1
-                && let Some(report) = self.established(batch, owner, packet, times, path, endpoints)
-            {
-                return Ok(report);
-            }
-            batch.take();
-            return self.receive(endpoints, owner, packet, times.0, times.1, path);
-        }
+        };
         let mut check_output = false;
         if let Some(owner) = driver.as_deref_mut()
             && endpoints.can_batch_tcp()
-            && let [packet] = segments
+            && let Some(packet) = &l3.single
         {
             match owner.try_local_established(packet, times, path, &self.peers, checked) {
-                Ok(Some(report)) => return Ok(report),
+                Ok(Some(report)) => {
+                    edges.local_endpoint.tcp = edges.local_endpoint.tcp.saturating_add(1);
+                    return Ok(report);
+                }
                 Ok(None) => {}
                 Err(_) => check_output = true,
             }
         }
+        let dispatch = |edges: &mut IngressEdges| {
+            self.dispatch_owner(realm, local, view, ip)
+                .inspect_err(|_| edges.dispatch_failed.record(ip))
+        };
         let fixed = if let Some(owner) = driver.as_deref() {
-            if realm.owners().len() == 1 || locally_retained_tcp(owner, view) {
+            if realm.owners().len() == 1 || locally_retained_tcp(owner, view, ip) {
                 Some((&realm.owners()[local], None))
             } else {
-                Some(self.dispatch_owner(realm, local, view)?)
+                Some(dispatch(edges)?)
             }
         } else if realm.queue_affine() {
             None
         } else {
-            Some(self.dispatch_owner(realm, local, view)?)
+            Some(dispatch(edges)?)
         };
         let tentative = fixed.as_ref().map_or(local, |(owner, _)| owner.worker());
         if driver.is_none()
             && local < realm.owners().len()
             && tentative == local
-            && let [packet] = segments
+            && let Some(packet) = &l3.single
         {
-            match self.established_sharded(
-                batch,
-                &realm.owners()[local],
-                packet,
-                times,
-                path,
-                endpoints,
-            ) {
-                Ok(Some(report)) => return Ok(report),
+            let owner = &realm.owners()[local];
+            let peers = &self.peers;
+            let ready = || endpoints.can_batch_tcp();
+            let established = if self.workers == 1 && realm.owners().len() == 1 {
+                Ok(RealmRxBatch::receive(
+                    batch, owner, packet, times, path, peers, ready,
+                ))
+            } else {
+                RealmRxBatch::receive_sharded(batch, owner, packet, times, path, peers, ready)
+            };
+            match established {
+                Ok(Some(report)) => {
+                    edges.local_endpoint.tcp = edges.local_endpoint.tcp.saturating_add(1);
+                    return Ok(report);
+                }
                 Ok(None) => {}
                 Err(_) => check_output = true,
             }
@@ -1510,10 +1563,11 @@ impl Shared {
         batch.take();
         let (owner, claim) = match fixed {
             Some(route) => route,
-            None => self.dispatch_owner(realm, local, view)?,
+            None => dispatch(edges)?,
         };
         if owner.worker() != local {
-            let payload = if matches!(view.parse_ip(), Err(wire::ParseError::Fragment)) {
+            edges.handoff_attempted.record(ip);
+            let payload = if matches!(ip, Err(wire::ParseError::Fragment)) {
                 Payload::Fragment
             } else {
                 Payload::Endpoint {
@@ -1521,25 +1575,38 @@ impl Shared {
                     check_output,
                 }
             };
-            return self.handoff_segments(
-                owner.worker(),
-                realm.scope(),
-                segments,
-                times.0,
-                path,
-                payload,
-                claim,
-            );
+            return self
+                .handoff_segments(
+                    owner.worker(),
+                    realm.scope(),
+                    l3.segments,
+                    times.0,
+                    path,
+                    payload,
+                    claim,
+                )
+                .inspect(|_| edges.handoff_accepted.record(ip));
         }
-        let packet = if let [packet] = segments {
-            *packet
-        } else if let Some(packet) = linearize(view, staging) {
+        let linear;
+        let packet = if let Some(packet) = &l3.single {
             packet
+        } else if let Some(bytes) = linearize(view, staging) {
+            linear = PhysicalPacket::parse(bytes);
+            &linear
         } else {
+            edges.invalid_l3 = edges.invalid_l3.saturating_add(1);
             return Ok(PacketReceive::default());
         };
-        if matches!(wire::parse_ip(packet), Err(wire::ParseError::Fragment)) {
-            return self.endpoint_fragment(endpoints, realm.scope(), packet, times.0, path, driver);
+        edges.local_endpoint.record(packet.ip());
+        if matches!(packet.ip(), Err(wire::ParseError::Fragment)) {
+            return self.endpoint_fragment(
+                endpoints,
+                realm.scope(),
+                packet.bytes(),
+                times.0,
+                path,
+                driver,
+            );
         }
         self.receive_with_output_check(
             endpoints,
@@ -1550,6 +1617,7 @@ impl Shared {
             path,
             check_output,
             driver,
+            checked,
         )
     }
 
@@ -1624,18 +1692,24 @@ impl Shared {
         };
         let path = peer.as_ref().map(PeerHold::original_path).unwrap_or(path);
         let ingress_at = packet.completion_ingress();
-        let (owner, claim) =
-            self.dispatch_owner(realm, 0, PacketView::from_slice(packet.as_ref()))?;
+        let parsed = PhysicalPacket::parse(packet.as_ref());
+        let (owner, claim) = self.dispatch_owner(
+            realm,
+            0,
+            PacketView::from_slice(parsed.bytes()),
+            parsed.ip(),
+        )?;
         if owner.worker() == 0 {
             return self.receive_with_output_check(
                 endpoints,
                 owner,
-                packet.as_ref(),
+                &parsed,
                 ingress_at,
                 Instant::now(),
                 path,
                 false,
                 driver,
+                &mut None,
             );
         }
         let envelope = Envelope {
@@ -1716,8 +1790,12 @@ impl Shared {
 }
 
 // Placement only: the Stack still verifies the full transport header and checksum.
-fn locally_retained_tcp(driver: &PacketDriver, view: PacketView<'_>) -> bool {
-    let Ok(ip) = view.parse_ip() else {
+fn locally_retained_tcp(
+    driver: &PacketDriver,
+    view: PacketView<'_>,
+    ip: &Result<wire::IpPacket, wire::ParseError>,
+) -> bool {
+    let Ok(ip) = ip else {
         return false;
     };
     if ip.proto != wire::PROTO_TCP || ip.payload.len() < 4 {
@@ -1878,6 +1956,7 @@ struct WorkerRuntime {
     receiver: mpsc::Receiver<Envelope>,
     staging: Vec<u8>,
     pressure: Pressure,
+    edges: WorkerEdges,
     closing: bool,
     polling: AdaptivePoll,
     polling_budget: Arc<MemoryBudget>,
@@ -1939,6 +2018,7 @@ impl Worker {
                     receiver,
                     staging: vec![0; 65536],
                     pressure: Pressure::new(Instant::now()),
+                    edges: WorkerEdges::default(),
                     closing: false,
                     polling,
                     polling_prefix: Err("context_unavailable"),
@@ -2166,18 +2246,24 @@ impl Shared {
         let realm = endpoints
             .realm(envelope.scope)
             .ok_or_else(|| io::Error::other("unregistered physical realm"))?;
-        let (owner, claim) =
-            self.dispatch_owner(realm, 0, PacketView::from_slice(envelope.ip()))?;
+        let parsed = PhysicalPacket::parse(envelope.ip());
+        let (owner, claim) = self.dispatch_owner(
+            realm,
+            0,
+            PacketView::from_slice(parsed.bytes()),
+            parsed.ip(),
+        )?;
         if owner.worker() == 0 {
             return self.receive_with_output_check(
                 endpoints,
                 owner,
-                envelope.ip(),
+                &parsed,
                 envelope.ingress_at,
                 Instant::now(),
                 envelope.path,
                 false,
                 driver,
+                &mut None,
             );
         }
         envelope._claim = claim;

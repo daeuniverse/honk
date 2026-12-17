@@ -1,6 +1,16 @@
 use super::*;
 use crate::control::tests::support::{canonical_socks5, dns_query_payload};
+#[cfg(target_os = "linux")]
+use crate::{
+    control::{
+        netstack::{CAPTURE_MEMORY, PhysicalPacket, capture_realm},
+        udp_endpoint::UdpEndpoint,
+    },
+    xdp::{ReturnPath, worker::PeerAuthority},
+};
 use honk_config::routing::{RoutingCondition, RoutingOutbound, RoutingRule};
+#[cfg(target_os = "linux")]
+use std::future::poll_fn;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -114,6 +124,17 @@ fn config(peers: &[&Peer]) -> honk_config::Config {
     config
 }
 
+fn loopback_dns(config: &mut honk_config::Config, socket: &UdpSocket, outbound: Option<String>) {
+    config.dns.upstream = vec![honk_config::dns::DnsUpstream {
+        name: "loopback".into(),
+        address: socket.local_addr().unwrap().to_string(),
+        protocol: honk_config::types::DnsProtocol::Udp,
+        tls_server_name: None,
+        outbound,
+    }];
+    config.dns.routing.fallback = "loopback".into();
+}
+
 async fn plane(config: honk_config::Config) -> (ControlPlane, TcpListener) {
     let resolver = crate::dns::DnsResolver::new(&config.dns).unwrap();
     let forwarder = resolver.service().resources();
@@ -185,7 +206,7 @@ async fn reply(scope: &PacketScope, source: SocketAddr, destination: SocketAddr,
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn standalone_tun_admits_dns_without_gateway_hold_credit() {
-    use crate::control::netstack::{capture_realm, capture_scope_with_output};
+    use crate::control::netstack::capture_scope_with_output;
     let budget = MemoryBudget::new(64 << 20);
     let (tun, tun_owner) = capture_scope_with_output(
         1280,
@@ -216,7 +237,9 @@ async fn standalone_tun_admits_dns_without_gateway_hold_credit() {
     let body = FundedDatagram::copy_from(&query, &budget).unwrap();
     // Only the DNS index would need new credit: the datagram already owns its bytes.
     let pressure = budget.reserve(budget.limit() - budget.used()).unwrap();
-    let admitted = endpoints.queue_datagram(&tun, client, dns, 0, None, None, None, |_| Some(body));
+    let admitted = endpoints.queue_datagram(&tun, client, dns, 0, None, None, None, |_| {
+        Some(DatagramPayload::Funded(body))
+    });
     assert!(
         matches!(admitted, Ok((false, true))),
         "standalone TUN DNS admission required gateway hold credit: {admitted:?}"
@@ -224,8 +247,8 @@ async fn standalone_tun_admits_dns_without_gateway_hold_credit() {
     assert!(!endpoints.retains_gateway_flow(tun.scope(), client, dns, wire::PROTO_UDP));
     drop(pressure);
     endpoints
-        .queue_datagram(&physical, client, dns, 0, None, None, None, |b| {
-            FundedDatagram::copy_from(&query, b)
+        .queue_datagram(&physical, client, dns, 0, None, None, None, |_| {
+            Some(DatagramPayload::Borrowed(&query))
         })
         .unwrap();
     assert!(endpoints.retains_gateway_flow(physical.scope(), client, dns, wire::PROTO_UDP));
@@ -237,11 +260,34 @@ async fn standalone_tun_admits_dns_without_gateway_hold_credit() {
 }
 
 #[cfg(target_os = "linux")]
+async fn drive_close<T>(
+    driver: &mut PacketDriver,
+    done: impl Future<Output = anyhow::Result<T>>,
+) -> T {
+    let mut done = std::pin::pin!(done);
+    poll_fn(|cx| {
+        driver.service_closing(cx, Instant::now());
+        done.as_mut().poll(cx)
+    })
+    .await
+    .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+async fn service_until_ready(driver: &mut PacketDriver, owner: &mut PacketEndpointOwner) {
+    poll_fn(|cx| {
+        driver.service(cx, Instant::now());
+        owner.poll_ready(cx)
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
-    use crate::control::netstack::{CAPTURE_MEMORY, capture_tun_realm};
+    use crate::control::netstack::capture_tun_realm;
     use socket2::{Domain, Socket, Type};
-    use std::future::poll_fn;
 
     tokio::time::timeout(Duration::from_secs(10), async {
         let (plane, _health) = local_plane_with(|config| {
@@ -276,12 +322,7 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
             .unwrap()
             .unwrap();
         let driver = &mut drivers[0];
-        poll_fn(|cx| {
-            driver.service(cx, Instant::now());
-            owner.poll_ready(cx)
-        })
-        .await
-        .unwrap();
+        service_until_ready(driver, &mut owner).await;
         endpoints.capture_ready().unwrap();
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let dst = server.local_addr().unwrap();
@@ -307,13 +348,7 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
         }
         driver.close_tun_direct();
         endpoints.close();
-        let mut shutdown = std::pin::pin!(endpoints.shutdown());
-        poll_fn(|cx| {
-            driver.service_closing(cx, Instant::now());
-            shutdown.as_mut().poll(cx)
-        })
-        .await
-        .unwrap();
+        drive_close(driver, endpoints.shutdown()).await;
         owner.run().await.unwrap();
         eprintln!("DIRECT_FIRST_FLIGHT_EXECUTOR={expected}");
     })
@@ -324,7 +359,7 @@ async fn unsniffed_direct_first_flight_uses_the_queue_for_any_payload() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn sharded_udp_client_keeps_one_mapping_and_receives_foreign_replies() {
-    use crate::control::netstack::{CAPTURE_MEMORY, capture_tun_realm};
+    use crate::control::netstack::capture_tun_realm;
     use crate::control::tests::support::{QuicUdpMode, QuicUdpPeer};
 
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -426,28 +461,399 @@ async fn sharded_udp_client_keeps_one_mapping_and_receives_foreign_replies() {
 }
 
 #[cfg(target_os = "linux")]
+const UDP_PATH: ReturnPath = ReturnPath {
+    realm: 1,
+    device: 0,
+    mac: [2; 6],
+    vlan_count: 0,
+    vlan_tci: [0; 2],
+    vlan_proto: [0; 2],
+};
+
+#[cfg(target_os = "linux")]
+async fn loopback_endpoint(dst: SocketAddr) -> UdpEndpoint {
+    use honk_outbound::proxy::UdpSocketTransport;
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    UdpEndpoint::new(
+        Arc::new(UdpSocketTransport::new(socket, dst)),
+        dst,
+        uuid::Uuid::nil(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+async fn start_physical_udp(
+    budget: &Arc<MemoryBudget>,
+) -> (
+    PacketEndpoints,
+    PacketEndpointOwner,
+    PacketDriver,
+    TcpListener,
+) {
+    let (realm, owners) = capture_realm(1280, 1, 1, 1, 1, budget).unwrap();
+    let (plane, health) = local_plane().await;
+    let (ep, owner, mut drivers) =
+        PacketEndpoints::start_driven(plane, vec![(realm, owners)], 2, None, ScopeId::HOST)
+            .await
+            .unwrap();
+    (ep, owner, drivers.pop().unwrap(), health)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ready_udp_credits_precede_payload_copy_and_refund_every_refusal() {
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (realm, mut owners) = capture_realm(1280, 1, 1, 1, 1, &budget).unwrap();
+    let scope = realm.owner(0).unwrap();
+    let (plane, _health) = local_plane().await;
+    let (mut ep, owner) =
+        PacketEndpoints::new(plane, vec![(scope.clone(), owners.pop().unwrap())], 4)
+            .await
+            .unwrap();
+    // Keep the actual initializer in this task until its follower is queued.
+    let (initializers, mut cold) = mpsc::channel(2);
+    ep.initializers = initializers;
+    let pool = &ep.shared.udp_pool;
+    let peers = PeerAuthority::test_open(&budget);
+    let src = "192.0.2.10:41000".parse().unwrap();
+    let dst = "198.51.100.1:443".parse().unwrap();
+    let mut endpoint = loopback_endpoint(dst).await;
+    let now = Instant::now();
+    let send = |bytes: &[u8]| {
+        let mut wire = packet(src, dst, 0, bytes);
+        let parsed = PhysicalPacket::parse(&wire);
+        let report = ep.receive_on_timed(scope, &parsed, now, now, false, |source, pending| {
+            peers.retain(scope.scope(), source, UDP_PATH, now, pending)
+        });
+        wire.fill(0);
+        report.map(|r| (r.qualified_rx, r.taken_over))
+    };
+    let counters = || {
+        let s = ep.shared.stats.udp_snapshot();
+        (
+            s.endpoint_hits,
+            s.endpoint_misses,
+            s.flow_queue_full,
+            s.global_payload_full,
+            s.queue_full,
+            s.queue_closed,
+            s.queue_accepted,
+        )
+    };
+    let clones = FundedDatagram::clone_count();
+    assert_eq!(send(b"first").unwrap(), (false, true));
+    let mut lease = cold.try_recv().unwrap().lease;
+    assert_eq!(send(b"follower").unwrap(), (false, true));
+    assert!(cold.try_recv().is_err());
+    let first = lease.first_payload();
+    assert_eq!(&first[..], b"first");
+    let mut queue = lease.take_queue_receiver().unwrap();
+    endpoint
+        .bind_packet_source(lease.packet_source().cloned())
+        .unwrap();
+    let endpoint = Arc::new(endpoint);
+    assert!(lease.commit_ready(endpoint.clone()));
+    let (sender, flow, global) = pool.ready_queue_credits(&lease);
+    drop(lease);
+    assert_eq!(queue.try_recv().unwrap().payload(), b"follower");
+    let credit = || {
+        (
+            sender.capacity(),
+            flow.available_permits(),
+            global.available_permits(),
+        )
+    };
+    let free = credit();
+    assert_eq!(free, (64, 64, 8 << 20));
+    let charged = budget.used();
+    assert_eq!(send(b"ready").unwrap(), (true, true));
+    assert_eq!(credit(), (63, 63, free.2 - 5));
+    assert_eq!(queue.try_recv().unwrap().payload(), b"ready");
+    assert_eq!(budget.used(), charged);
+    let all_bytes = global.try_acquire_many(free.2 as u32).unwrap();
+    assert_eq!(send(b"").unwrap(), (true, true));
+    assert_eq!(credit(), (63, 63, 0));
+    assert!(queue.try_recv().unwrap().payload().is_empty());
+    drop(all_bytes);
+    assert_eq!(budget.used(), charged);
+    assert_eq!(credit(), free);
+    assert_eq!(counters(), (2, 2, 0, 0, 0, 0, 3));
+
+    // A premature copy would report WouldBlock instead of the specific queue refusal.
+    let tight = budget.reserve(budget.limit() - charged - 1).unwrap();
+    let blocked = || {
+        let held = credit();
+        let result = send(b"blocked").map_err(|e| (e.kind(), e.to_string()));
+        assert_eq!(credit(), held);
+        assert!(queue.is_empty());
+        result
+    };
+    assert_eq!(
+        blocked(),
+        Err((
+            io::ErrorKind::WouldBlock,
+            "packet ingress memory capacity".into()
+        ))
+    );
+    assert_eq!(counters(), (2, 2, 0, 0, 0, 0, 3));
+    assert_eq!(credit(), free);
+    assert_eq!(budget.used(), budget.limit() - 1);
+
+    let refused = |expected| {
+        assert_eq!(blocked(), Ok((false, false)));
+        assert_eq!(counters(), expected);
+    };
+    let slots = flow.clone().try_acquire_many_owned(free.1 as u32).unwrap();
+    refused((3, 2, 1, 0, 1, 0, 3));
+    drop(slots);
+    let reserved = sender.try_reserve_many(free.0).unwrap();
+    refused((4, 2, 2, 0, 2, 0, 3));
+    let bytes = global.try_acquire_many(free.2 as u32).unwrap();
+    refused((5, 2, 2, 1, 3, 0, 3)); // payload refusal wins over channel full
+    drop(reserved);
+    refused((6, 2, 2, 2, 4, 0, 3));
+    drop(bytes);
+    assert_eq!(credit(), free);
+    assert_eq!(budget.used(), budget.limit() - 1);
+    queue.close();
+    let closed = |count| {
+        assert_eq!(send(b"blocked").unwrap(), (false, false));
+        assert_eq!(counters(), (6, 2, 2, 2, 4, count, 3));
+    };
+    closed(1);
+    assert!(pool.get(scope.scope(), src, dst).is_none());
+    // The current-thread runtime cannot acknowledge the retirement until we yield.
+    closed(2);
+    pool.close_packet_admission();
+    closed(3);
+    assert_eq!(FundedDatagram::clone_count(), clones);
+    drop((tight, sender, queue, endpoint, peers, cold));
+    ep.shutdown().await.unwrap();
+    owner.run().await.unwrap();
+    drop((ep, realm));
+    let last = first.clone();
+    drop(first);
+    assert_eq!(&last[..], b"first");
+    assert!(budget.used() >= last.len());
+    drop(last);
+    assert_eq!(budget.used(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn physical_ready_udp_releases_the_only_receipt_without_cloning() {
+    use crate::control::udp_endpoint::queue_now;
+
+    for local in [false, true] {
+        let budget = MemoryBudget::new(CAPTURE_MEMORY);
+        let (ep, mut owner, mut driver, _health) = start_physical_udp(&budget).await;
+        if local {
+            driver.make_local(1).unwrap();
+        }
+        service_until_ready(&mut driver, &mut owner).await;
+        ep.capture_ready().unwrap();
+        let scope = driver.owner_scope().clone();
+        let peers = PeerAuthority::test_open(&budget);
+        let src: SocketAddr = "192.0.2.10:41000".parse().unwrap();
+        let dst = "198.51.100.1:443".parse().unwrap();
+        // Pre-bind without a long-lived reply source so a leaked packet hold is visible.
+        let pool = &ep.shared.udp_pool;
+        let EndpointReservation::Initializing(mut lease) = pool.reserve_or_enqueue_at(
+            scope.scope(),
+            src,
+            dst,
+            b"seed",
+            None,
+            crate::ebpf::UdpFlowOwner::packet(),
+            pool.initialization_epoch(),
+            ep.shared.udp_slots.clone().try_acquire_owned().unwrap(),
+            queue_now(),
+            &ep.shared.stats,
+        ) else {
+            panic!("missing seed lease")
+        };
+        let mut queue = lease.take_queue_receiver().unwrap();
+        let endpoint = loopback_endpoint(dst).await;
+        assert!(lease.commit_ready(Arc::new(endpoint)));
+        drop(lease);
+        let now = Instant::now();
+        let body = packet(src, dst, 0, b"ready");
+        let retain = |source, pending| peers.retain(scope.scope(), source, UDP_PATH, now, pending);
+        let before = ep.shared.stats.udp_snapshot();
+        let clones = SourceWork::clone_count();
+        let packet = PhysicalPacket::parse(&body);
+        let report = if local {
+            ep.receive_local_on_timed(&mut driver, &packet, now, now, false, retain)
+        } else {
+            ep.receive_on_timed(&scope, &packet, now, now, false, retain)
+        }
+        .unwrap();
+        assert_eq!(
+            SourceWork::clone_count(),
+            clones,
+            "Ready clone, local={local}"
+        );
+        assert!(report.qualified_rx && report.taken_over);
+        assert_eq!(queue.try_recv().unwrap().payload(), b"ready");
+        assert!(!scope.retains_source(src.ip()));
+        let after = ep.shared.stats.udp_snapshot();
+        assert_eq!(
+            (after.endpoint_hits, after.endpoint_misses),
+            (before.endpoint_hits + 1, before.endpoint_misses)
+        );
+        let tight = budget.reserve(budget.limit() - budget.used()).unwrap();
+        if local {
+            pool.get(scope.scope(), src, dst).unwrap().kill(false);
+        } else {
+            pool.close_packet_admission();
+        }
+        let refused = ep
+            .queue_datagram(&scope, src, dst, 0, None, None, None, |_| {
+                Some(DatagramPayload::Borrowed(b"late"))
+            })
+            .unwrap();
+        assert_eq!(refused, (false, false));
+        let closed = ep.shared.stats.udp_snapshot();
+        assert_eq!(closed.queue_closed, after.queue_closed + 1);
+        assert_eq!(closed.queue_full, after.queue_full);
+        assert_eq!(closed.endpoint_hits, after.endpoint_hits);
+        assert_eq!(closed.endpoint_misses, after.endpoint_misses);
+        assert!(queue.is_empty());
+        drop((tight, queue));
+        ep.close();
+        let join = poll_fn(|cx| owner.poll_join_plane(cx));
+        let (_, result) =
+            tokio::time::timeout(Duration::from_secs(5), drive_close(&mut driver, join))
+                .await
+                .unwrap();
+        result.unwrap();
+        drop((driver, scope, peers, ep, owner));
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn physical_split_dns_retains_the_peer_for_every_chunk() {
+    use crate::xdp::worker::epoll::WorkerEpoll;
+
+    let budget = MemoryBudget::new(CAPTURE_MEMORY);
+    let (ep, mut owner, mut driver, _health) = start_physical_udp(&budget).await;
+    driver.make_local(1).unwrap();
+    let poll = WorkerEpoll::new(&budget, 0).unwrap();
+    driver.enable_generated_udp();
+    driver.bind_worker_epoll(poll.fd.clone(), 0).unwrap();
+    service_until_ready(&mut driver, &mut owner).await;
+    ep.capture_ready().unwrap();
+    let scope = driver.owner_scope().clone();
+    let peers = PeerAuthority::test_open(&budget);
+    let src: SocketAddr = "192.0.2.10:41000".parse().unwrap();
+    let dst = "198.51.100.53:53".parse().unwrap();
+    let now = Instant::now();
+    let body = packet(src, dst, 0, b"abcDEFx");
+    let retain = |source, pending| peers.retain(scope.scope(), source, UDP_PATH, now, pending);
+    let parsed = PhysicalPacket::parse(&body);
+    let (rx, report, mut physical) = driver
+        .receive_realm_timed(&parsed, now, now, &mut None, false, retain)
+        .unwrap();
+    // Physical verification normally yields a scalar; exercise split dispatch with its genuine hold.
+    let Rx::Transparent { payload, dscp, .. } = rx else {
+        panic!("expected physical UDP")
+    };
+    let split = Rx::TransparentSplit {
+        src,
+        dst,
+        dscp,
+        payload,
+        size: 3,
+    };
+    let (sender, mut queries) = mpsc::channel(4);
+    let (initializers, mut cold) = mpsc::channel(2);
+    let ingress = PacketEndpoints {
+        shared: ep.shared.clone(),
+        sender,
+        initializers,
+    };
+    let received = ingress
+        .dispatch_received::<true>(
+            &scope,
+            &body,
+            split,
+            report,
+            &mut physical,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(received.taken_over && !received.qualified_rx);
+    let mut dns_work = || match queries.try_recv().unwrap() {
+        Work::Udp(d) => d,
+        _ => panic!("expected DNS work"),
+    };
+    for (index, expected) in [b"abc".as_slice(), b"DEF", b"x"].into_iter().enumerate() {
+        let d = dns_work();
+        assert_eq!(&*d.bytes, expected);
+        assert_eq!(
+            d.source_work.source_mac(),
+            Some(UDP_PATH.mac),
+            "physical source lost at chunk {index}"
+        );
+        assert_eq!(d.source_work.plain_client(), Some(src));
+        assert!(d.source_work.direct_udp_owner(src));
+        assert!(Arc::ptr_eq(
+            &d.source_work.udp_queue(src).unwrap(),
+            &scope.direct_udp_queue().unwrap()
+        ));
+    }
+    assert!(physical.is_some());
+    drop(physical);
+    assert!(!scope.retains_source(src.ip()));
+    let mut single = |dst| {
+        let before = SourceWork::clone_count();
+        let bytes = packet(src, dst, 0, b"one");
+        let parsed = PhysicalPacket::parse(&bytes);
+        let r = ingress
+            .receive_local_on_timed(&mut driver, &parsed, now, now, false, retain)
+            .unwrap();
+        assert_eq!(SourceWork::clone_count(), before);
+        assert!(r.taken_over && !r.qualified_rx);
+    };
+    single(dst);
+    assert_eq!(dns_work().source_work.source_mac(), Some(UDP_PATH.mac));
+    let ordinary = SocketAddr::new(dst.ip(), 443);
+    single(ordinary);
+    let lease = cold.try_recv().unwrap().lease;
+    let work = lease.packet_source().unwrap();
+    assert_eq!(work.source_mac(), Some(UDP_PATH.mac));
+    assert!(work.udp_queue(src).is_some());
+    single(ordinary);
+    let mut queue = lease.take_queue_receiver().unwrap();
+    assert_eq!(queue.try_recv().unwrap().payload(), b"one");
+    drop(queue);
+    ep.close();
+    let mut shutdown = std::pin::pin!(ep.shutdown());
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    assert!(scope.retains_source(src.ip()));
+    drop(lease);
+    tokio::time::timeout(Duration::from_secs(5), drive_close(&mut driver, shutdown))
+        .await
+        .unwrap();
+    assert!(!scope.retains_source(src.ip()));
+    owner.run().await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
-    use crate::control::netstack::{CAPTURE_MEMORY, capture_realm};
-    use crate::xdp::{ReturnPath, worker::PeerAuthority};
     use honk_datapath::buffer::TxClass;
-    use std::future::poll_fn;
     use std::task::Poll;
 
     tokio::time::timeout(Duration::from_secs(15), async {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let (mut plane, _health) = local_plane_with(|config| {
-            config.dns.upstream = vec![honk_config::dns::DnsUpstream {
-                name: "loopback".into(),
-                address: dns.local_addr().unwrap().to_string(),
-                protocol: honk_config::types::DnsProtocol::Udp,
-                tls_server_name: None,
-                outbound: None,
-            }];
-            config.dns.routing.fallback = "loopback".into();
-        })
-        .await;
+        let (mut plane, _health) =
+            local_plane_with(|config| loopback_dns(config, &dns, None)).await;
         let native = crate::observe::test_support::attach(&mut plane).await;
         native.flows.set_recording(true);
         let budget = MemoryBudget::new(CAPTURE_MEMORY);
@@ -462,12 +868,7 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
         let mut driver = drivers.pop().unwrap();
         driver.make_local(1).unwrap();
         let scope = driver.owner_scope().clone();
-        poll_fn(|cx| {
-            driver.service(cx, Instant::now());
-            owner.poll_ready(cx)
-        })
-        .await
-        .unwrap();
+        service_until_ready(&mut driver, &mut owner).await;
         gate.store(true, Ordering::Release);
         endpoints.capture_ready().unwrap();
 
@@ -479,9 +880,14 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
                 .unwrap();
             assert!(claim.is_none() && selected.same_owner(driver.owner_scope()));
             let report = endpoints
-                .receive_local_on_timed(driver, &packet, now, now, false, |source, pending| {
-                    peers.retain(scope.scope(), source, path, now, pending)
-                })
+                .receive_local_on_timed(
+                    driver,
+                    &PhysicalPacket::parse(&packet),
+                    now,
+                    now,
+                    false,
+                    |source, pending| peers.retain(scope.scope(), source, path, now, pending),
+                )
                 .unwrap();
             assert!(report.taken_over);
             report.qualified_rx
@@ -502,12 +908,8 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
         let client: SocketAddr = "192.0.2.10:41000".parse().unwrap();
         let target = upstream.local_addr().unwrap();
         let path = ReturnPath {
-            realm: 1,
-            device: 0,
             mac: [2, 0, 0, 0, 0, 1],
-            vlan_tci: [0; 2],
-            vlan_proto: [0; 2],
-            vlan_count: 0,
+            ..UDP_PATH
         };
         let payload = b"driver UDP echo\0\xff";
         assert!(!receive(&mut driver, client, target, path, payload));
@@ -592,12 +994,7 @@ async fn local_packet_udp_and_dns_replies_return_driver_credit_on_close() {
             assert!(scope.retains_source(dns_client.ip()));
             assert!(futures::poll!(&mut shutdown).is_pending());
             dns_reply.release();
-            poll_fn(|cx| {
-                driver.service_closing(cx, Instant::now());
-                shutdown.as_mut().poll(cx)
-            })
-            .await
-            .unwrap();
+            drive_close(&mut driver, shutdown).await;
         }
         owner.run().await.unwrap();
         assert!(!scope.retains_source(dns_client.ip()));
@@ -694,8 +1091,8 @@ async fn raw_udp53_dscp_change_cannot_reuse_the_previous_outbound() {
         let cold = SocketAddr::new(ordinary.ip(), ordinary.port() + 1);
         let queue = |dst| {
             endpoints
-                .queue_datagram(&scope, source, dst, 0, None, None, None, |budget| {
-                    FundedDatagram::copy_from(b"q", budget)
+                .queue_datagram(&scope, source, dst, 0, None, None, None, |_| {
+                    Some(DatagramPayload::Borrowed(b"q"))
                 })
                 .unwrap()
         };
@@ -815,14 +1212,7 @@ async fn dns_reply_credit_precedes_optional_flow_evidence() {
     let query = dns_query_payload();
     let exchange = async |record: bool, rules: usize, headroom: Option<usize>| {
         let (mut plane, _health) = local_plane_with(|config| {
-            config.dns.upstream = vec![honk_config::dns::DnsUpstream {
-                name: "loopback".into(),
-                address: upstream.local_addr().unwrap().to_string(),
-                protocol: honk_config::types::DnsProtocol::Udp,
-                tls_server_name: None,
-                outbound: None,
-            }];
-            config.dns.routing.fallback = "loopback".into();
+            loopback_dns(config, &upstream, None);
             config.routing.default_outbound = "direct".into();
             config.routing.rules = (0..rules)
                 .map(|i| RoutingRule {
@@ -976,14 +1366,7 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
             let mut proxy = Peer::start("dns-raw").await;
             let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let mut config = config(&[&proxy]);
-            config.dns.upstream = vec![honk_config::dns::DnsUpstream {
-                name: "loopback".into(),
-                address: dns.local_addr().unwrap().to_string(),
-                protocol: honk_config::types::DnsProtocol::Udp,
-                tls_server_name: None,
-                outbound: None,
-            }];
-            config.dns.routing.fallback = "loopback".into();
+            loopback_dns(&mut config, &dns, None);
             config.routing.default_outbound = if disposition == "block" {
                 "block"
             } else {
@@ -1064,8 +1447,8 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 let process = crate::control::netstack::ProcessMeta::test_gateway(417, name);
                 let work = scope.hold_udp_source(source).unwrap().with_process_input(process);
                 let received = endpoints.queue_datagram(&scope, source, destination, 0, None,
-                    Some(PacketSource::Completed(work)), None,
-                    |budget| FundedDatagram::copy_from(&query, budget),
+                    PacketSource::completed(&mut Some(work)), None,
+                    |_| Some(DatagramPayload::Borrowed(&query)),
                 ).unwrap();
                 assert_eq!(received, (false, true));
             } else {
@@ -1197,14 +1580,7 @@ async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut config = config(&[]);
-        config.dns.upstream = vec![honk_config::dns::DnsUpstream {
-            name: "loopback".into(),
-            address: upstream.local_addr().unwrap().to_string(),
-            protocol: honk_config::types::DnsProtocol::Udp,
-            tls_server_name: None,
-            outbound: None,
-        }];
-        config.dns.routing.fallback = "loopback".into();
+        loopback_dns(&mut config, &upstream, None);
         config.routing.default_outbound = "direct".into();
         let (plane, _health) = plane(config).await;
         let budget = MemoryBudget::new(32 << 20);
@@ -1215,12 +1591,7 @@ async fn auxiliary_pause_cancels_a_running_controller_dns_query() {
                 .await
                 .unwrap();
         let driver = drivers.first_mut().unwrap();
-        std::future::poll_fn(|cx| {
-            driver.service(cx, Instant::now());
-            supervisor.poll_ready(cx)
-        })
-        .await
-        .unwrap();
+        service_until_ready(driver, &mut supervisor).await;
         endpoints.resume_auxiliary(driver, 1500).unwrap();
 
         let source: SocketAddr = "192.0.2.10:41000".parse().unwrap();
@@ -1324,14 +1695,7 @@ async fn physical_wan_answers_dns_without_projecting_or_consuming_facts() {
         });
         config.nodes.push(node);
         config.routing.default_outbound = "fallback-peer".into();
-        config.dns.upstream = vec![honk_config::dns::DnsUpstream {
-            name: "loopback".into(),
-            address: dns.local_addr().unwrap().to_string(),
-            protocol: honk_config::types::DnsProtocol::Udp,
-            tls_server_name: None,
-            outbound: Some("direct".into()),
-        }];
-        config.dns.routing.fallback = "loopback".into();
+        loopback_dns(&mut config, &dns, Some("direct".into()));
         config.routing.rules = vec![
             RoutingRule {
                 name: "ordered-direct".into(),

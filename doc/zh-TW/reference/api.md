@@ -1479,6 +1479,17 @@ XDP 另以 `x-honk.xdp` 回傳 capture owner 最新觀測。摘要檢視省略 `
 
 `cross_worker_handoffs` 統計成功排入其他工作執行緒的封包，不保證送達。`handoffs[destination][kind]` 依目的執行緒（`0 <= destination < W`，不記錄來源）與種類（0：需繼續分類的入向封包；1：Endpoint）拆分。為相容舊格式，單執行緒仍回傳目的 1 的全零列。`packets`、`l3_bytes` 是成功入列的封包數與 L3 位元組；`refused`、`refused_l3_bytes` 是共享 cell 用盡或目的佇列未接納的封包數與 L3 位元組。均不含 L2、裝置中繼資料或本地處理的封包；統計的是交接次數，不是 TCP 應用位元組或去重封包數。只在同一次擷取內比較差值。`dispatch_dropped` 統計歸屬選擇因記憶體不足而失敗的封包；目的佇列已滿的情況計入 `handoffs`。
 
+`handoff_edges[目的][種類]` 依實際目的執行緒將拒絕分為 `no_cell`、`mailbox_full` 與 `mailbox_closed`。`received` 只表示正常出列，不代表處理成功；`close_drained` 表示關閉時清空捨棄的封包。即時計數與各執行緒的取樣並不同步，請等生產者停止且佇列清空後再核對。
+
+`worker_edges[worker]` 以十進位字串回傳累計值。取樣沿用就緒、服務回合內每秒至多一次與正常關閉前的時點，GET 不會觸發更新。
+
+- `ingress` 依 IP 協定區分本機嘗試、跨執行緒嘗試與入列成功。分片在重組前分開統計。RX 與信箱的 `WouldBlock`、`OutOfMemory` 可與嘗試次數重疊。
+- `tx.control` 與 `tx.bulk` 區分首次產出、生產者發布、缺少對端、連接埠壓力與範圍預留失敗。`idle` 表示已有預留但單一封包拉取沒有輸出。`burst_empty_or_short_cancelled` 統計退回的未用預留訊框數，不是批次數。
+- `epoll` 統計中止睡眠與依最早期限分類的實際等待，不含非阻塞探測。`driver_due` 表示已到期。同時傳回多個就緒描述元時，優先計為 eventfd 喚醒。
+- `direct_udp` 彙總本機反應器，沒有時為 null。`send_batches` 和 `submitted_packets` 分別統計通訊端接受的批次和資料包數。epoll 在系統呼叫傳回時計數，`io_uring` 在成功完成時計數。尚未完成或失敗的傳送不列入。`gso_batches` 和 `gso_packets` 只統計成功的多資料包 `UDP_SEGMENT` 傳送。GSO 遭拒後改用的一般傳送只計入傳送總數。
+
+完整檢視的 `queues[].port` 在首次取樣前為 null。`counters` 區分 TX 描述元與已發布封包數。`port.counters.rx_oversize_drops` 以十進位字串表示因長度超過實體 MTU 加 22 位元組而捨棄的完整有效 RX 封包數，按封包而非描述元計數。`wakeups` 依呼叫點與 RX/TX 區分檢查、旗標設定、系統呼叫、閘控抑制與暫時性錯誤。
+
 `ownership_dir_full`、`udp_reply_queue_full` 與 `remote_backpressure` 分別反映 TCP 歸屬登記、UDP 回包准入與遠端 TCP 緩衝的壓力，不能當成封包遺失數。`direct_attach_fallback` 統計 Direct 未接入後嘗試改用 Remote 的次數，其中未能繫結 Remote 的計入 `direct_attach_fallback_failed`。摘要與完整檢視均使用十進位字串；交接與 Direct 回退計數到達上限後不再增長。
 
 `dns_projection_state` 區分 `disabled_by_config`、`inactive_no_domain_rules`、`staged_closed`、`active_tcp_udp`、`degraded_fallback`（原因見 `dns_projection_reason`）與 `closed`。`would_pass_dns` 統計影子判定，不是原生流量。`dns_projection_counters` 含取樣 bank 的 `bank_id`、`inserted`、`memory_bytes`、`reclaim_errors`、`reclaimed`、`renewals`、`revocations`、`saturated`、`saturation_rotations`、`scanned` 與 `skipped`；`revocations` 僅統計策略撤銷，`renewals` 與 `saturation_rotations` 分別統計續期與滿表壓力輪替。不匯出網域名稱或 IP。
@@ -1713,7 +1724,7 @@ URLTest、LoadBalance、Fallback 和 Score 都拒絕手動選擇。
 ```text
 {
   outbounds: [{ name, totalConns, activeConns, upload, download, errors }],
-  xdp: null | { state, state_changed_at_unix_ms, queue_count, cross_worker_handoffs, handoffs, dispatch_dropped, notrack_observed, ownership_dir_full, udp_reply_queue_full, remote_backpressure, direct_attach_fallback, direct_attach_fallback_failed, dns_projection_state, dns_projection_reason, would_pass_dns, dns_decisions, dns_projection_counters, truncated, queues },
+  xdp: null | { state, state_changed_at_unix_ms, queue_count, cross_worker_handoffs, handoffs, handoff_edges, worker_edges, dispatch_dropped, notrack_observed, ownership_dir_full, udp_reply_queue_full, remote_backpressure, direct_attach_fallback, direct_attach_fallback_failed, dns_projection_state, dns_projection_reason, would_pass_dns, dns_decisions, dns_projection_counters, truncated, queues },
   pool: { readyHits, readyMisses, entries },
   dns: {
     exchange_budget_exceeded, parallel_loser_cancelled, fallback_hedged,

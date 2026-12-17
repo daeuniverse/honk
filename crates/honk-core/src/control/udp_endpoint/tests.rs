@@ -1785,6 +1785,87 @@ fn udp_live_reconstruction_enqueues_owned_payload_by_token() {
     pool.remove(honk_datapath::ScopeId::HOST, client, dst);
 }
 
+#[cfg(target_os = "linux")]
+impl UdpEndpointPool {
+    pub(in crate::control) fn ready_queue_credits(
+        &self,
+        lease: &UdpInitLease,
+    ) -> (mpsc::Sender<QueuedDatagram>, Arc<Semaphore>, Arc<Semaphore>) {
+        let entry = self.endpoints.get(&lease.key).unwrap();
+        let EndpointEntry::Ready(ready) = entry.value() else {
+            panic!("expected Ready flow")
+        };
+        assert_eq!(ready.generation, lease.generation());
+        (
+            ready.queue_tx.clone(),
+            ready.flow_slots.clone(),
+            self.global_payload_bytes.clone(),
+        )
+    }
+}
+
+#[test]
+fn ready_payload_keeps_the_exact_root_charge_until_the_last_bytes_clone() {
+    let budget = honk_netstack::MemoryBudget::new(32 << 20);
+    let pool = Arc::new(
+        UdpEndpointPool::with_packet_reply_factory(
+            1,
+            Arc::new(BoundReplies(Default::default())),
+            budget.clone(),
+        )
+        .unwrap(),
+    );
+    let stats = StatsManager::new();
+    let client = make_addr("192.0.2.10", 41000);
+    let dst = make_addr("198.51.100.1", 443);
+    let mut lease = reserve_lease(&pool, &stats, ScopeId::HOST, client, dst, b"first");
+    let mut queue = lease.take_queue_receiver().unwrap();
+    let transport = Arc::new(ScriptedPacketTransport::new(dst, []));
+    assert!(lease.commit_ready(driver_test_endpoint(transport, dst)));
+    drop(lease);
+    let send = |data| {
+        pool.bound_packet(ScopeId::HOST, client, dst, None).enqueue(
+            data,
+            None,
+            queue_now(),
+            &stats,
+            None,
+            None,
+        )
+    };
+    let other = honk_netstack::MemoryBudget::new(budget.limit());
+    let foreign = FundedDatagram::copy_from(b"wrong root", &other).unwrap();
+    assert!(matches!(
+        send(DatagramPayload::Funded(foreign)),
+        Ok((EndpointReservation::CapacityRejected, true))
+    ));
+    assert!(queue.is_empty());
+    assert_eq!(other.used(), 0);
+    let before = FundedDatagram::clone_count();
+    let funded = FundedDatagram::copy_from(b"paid", &budget).unwrap();
+    let original = funded.as_ptr();
+    let tight = budget.reserve(budget.limit() - budget.used()).unwrap();
+    assert!(matches!(
+        send(DatagramPayload::Funded(funded)),
+        Ok((EndpointReservation::Enqueued, true))
+    ));
+    let paid = queue.try_recv().unwrap();
+    assert_eq!(paid.payload().as_ptr(), original);
+    drop((paid, tight));
+    assert!(matches!(
+        send(DatagramPayload::Borrowed(b"copied")),
+        Ok((EndpointReservation::Enqueued, true))
+    ));
+    let ready = queue.try_recv().unwrap();
+    let retained = ready.data.clone();
+    assert_eq!(FundedDatagram::clone_count(), before);
+    drop((ready, queue, pool));
+    assert_eq!(&retained[..], b"copied");
+    assert!(budget.used() >= retained.len());
+    drop(retained);
+    assert_eq!(budget.used(), 0);
+}
+
 #[test]
 fn occupied_queue_moves_funded_payload_through_retry() {
     let pool = Arc::new(UdpEndpointPool::new());

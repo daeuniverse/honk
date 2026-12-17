@@ -1,6 +1,7 @@
 //! One wait set for worker-owned descriptors and cross-thread task notifications.
 
 use crate::control::direct_io::epoll::{BudgetedEpollFd, WATCH_BYTES};
+use crate::stats::xdp::WaitEdges;
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use nix::errno::Errno;
 use std::cell::Cell;
@@ -174,10 +175,69 @@ fn eventfd_io(mut call: impl FnMut() -> libc::c_int) -> io::Result<()> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaitCause {
+    Driver,
+    Retry,
+    Pressure,
+    Drain,
+}
+
+pub(super) type Deadline = Option<(Instant, WaitCause)>;
+
+// Preserve the original minimum and tie order, including the independent drain cap.
+pub(super) fn earliest(
+    driver: Option<Instant>,
+    retry: Option<Instant>,
+    pressure: Option<Instant>,
+    drain: Option<Instant>,
+) -> Deadline {
+    [
+        (driver, WaitCause::Driver),
+        (retry, WaitCause::Retry),
+        (pressure, WaitCause::Pressure),
+        (drain, WaitCause::Drain),
+    ]
+    .into_iter()
+    .filter_map(|(at, reason)| Some((at?, reason)))
+    .min_by_key(|v| v.0)
+}
+
+impl WaitEdges {
+    fn entering(&mut self, cause: Option<WaitCause>, left: Option<Duration>) {
+        let counter = match cause {
+            None => &mut self.idle_infinite,
+            Some(WaitCause::Retry) => &mut self.service_retry_1ms,
+            Some(WaitCause::Driver) if left == Some(Duration::ZERO) => &mut self.driver_due,
+            Some(WaitCause::Driver) if left.is_some_and(|d| d < Duration::from_millis(1)) => {
+                &mut self.driver_deadline_sub_ms
+            }
+            Some(WaitCause::Driver) => &mut self.driver_deadline_ms_or_more,
+            Some(WaitCause::Pressure) => &mut self.pressure_1s,
+            Some(WaitCause::Drain) => &mut self.drain_deadline,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    fn returned(&mut self, result: nix::Result<usize>, events: &[libc::epoll_event]) {
+        let counter = match result {
+            Ok(0) => &mut self.timeout,
+            Ok(n) if events[..n].iter().any(|event| event.u64 == TOKEN_WAKE) => {
+                &mut self.wake_eventfd
+            }
+            Ok(_) => &mut self.fd_events,
+            Err(Errno::EINTR) => &mut self.eintr,
+            Err(_) => return,
+        };
+        *counter = counter.saturating_add(1);
+    }
+}
+
 pub(crate) struct WorkerEpoll {
     pub(crate) fd: Arc<BudgetedEpollFd>,
     pub(crate) wake: Arc<WakeFd>,
     free_watches: Cell<usize>,
+    pwait2_unavailable: Cell<bool>,
 }
 
 impl WorkerEpoll {
@@ -200,6 +260,7 @@ impl WorkerEpoll {
             )),
             wake: Arc::new(WakeFd::new(budget)?),
             free_watches: Cell::new(watches),
+            pwait2_unavailable: Cell::new(false),
         };
         worker.add_fd(worker.wake.fd.as_raw_fd(), libc::EPOLLIN as u32, TOKEN_WAKE)?;
         Ok(worker)
@@ -234,29 +295,32 @@ impl WorkerEpoll {
     /// A returned wake event has already been drained. Dispatch only the other descriptors.
     pub(crate) fn wait(
         &self,
-        deadline: Option<Instant>,
+        deadline: Deadline,
         mut now: Instant,
         events: &mut [libc::epoll_event],
+        counts: &mut WaitEdges,
     ) -> io::Result<usize> {
         let count = event_count(events)?;
         loop {
-            let left = deadline.map(|due| due.saturating_duration_since(now));
+            let left = deadline.map(|(due, _)| due.saturating_duration_since(now));
             if !self.wake.try_sleep() {
+                counts.sleep_aborted = counts.sleep_aborted.saturating_add(1);
                 return Ok(0);
             }
-            let timeout = ceil_millis(left);
-            let result = self.wait_ms(events, count, timeout);
+            counts.entering(deadline.map(|(_, reason)| reason), left);
+            let result = self.wait_once(events, count, left);
             let notified = self.wake.finish_wait(&events[..result.unwrap_or(0)])?;
+            counts.returned(result, events);
             match result {
                 // A capped timeout can expire before the absolute deadline.
-                Ok(0) if timeout == i32::MAX && !notified => {}
+                Ok(0) if ceil_millis(left) == i32::MAX && !notified => {}
                 Ok(n) => return Ok(n),
                 Err(Errno::EINTR) if notified => return Ok(0),
                 Err(Errno::EINTR) => {}
                 Err(error) => return Err(error.into()),
             }
             now = Instant::now();
-            if deadline.is_some_and(|due| now >= due) {
+            if deadline.is_some_and(|(due, _)| now >= due) {
                 return Ok(0);
             }
         }
@@ -277,6 +341,35 @@ impl WorkerEpoll {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    fn wait_once(
+        &self,
+        events: &mut [libc::epoll_event],
+        count: i32,
+        left: Option<Duration>,
+    ) -> nix::Result<usize> {
+        if !self.pwait2_unavailable.get() {
+            let timeout = kernel_timeout(left);
+            // SAFETY: count fits the writable events slice. The optional __kernel_timespec
+            // stays live through the syscall; a null signal mask leaves the mask unchanged.
+            let result = Errno::result(unsafe {
+                libc::syscall(
+                    libc::SYS_epoll_pwait2,
+                    self.fd.as_raw_fd(),
+                    events.as_mut_ptr(),
+                    count,
+                    timeout.as_ref().map_or(ptr::null(), |ts| ts.as_ptr()),
+                    ptr::null::<libc::sigset_t>(),
+                    size_of::<u64>(),
+                )
+            });
+            match result {
+                Err(Errno::ENOSYS) => self.pwait2_unavailable.set(true),
+                other => return other.map(|n| n as usize),
+            }
+        }
+        self.wait_ms(events, count, ceil_millis(left))
     }
 
     fn wait_ms(
@@ -305,6 +398,14 @@ fn event_count(events: &[libc::epoll_event]) -> io::Result<i32> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     i32::try_from(events.len()).map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+// The raw Linux ABI uses two signed 64-bit fields regardless of libc's time_t.
+fn kernel_timeout(left: Option<Duration>) -> Option<[i64; 2]> {
+    left.map(|d| {
+        let d = d.min(Duration::from_millis(i32::MAX as u64));
+        [d.as_secs() as i64, i64::from(d.subsec_nanos())]
+    })
 }
 
 fn ceil_millis(timeout: Option<Duration>) -> i32 {
@@ -380,6 +481,20 @@ mod tests {
         }
     }
 
+    impl WorkerEpoll {
+        #[track_caller]
+        pub(crate) fn wait_driver(
+            &self,
+            now: Instant,
+            due: Instant,
+            events: &mut [libc::epoll_event],
+            counts: &mut WaitEdges,
+        ) -> usize {
+            self.wait(Some((due, WaitCause::Driver)), now, events, counts)
+                .unwrap()
+        }
+    }
+
     #[test]
     fn other_fd_resumes_sleep_before_delayed_notification_write() {
         let worker = WorkerEpoll::new(&MemoryBudget::new(8192), 1).unwrap();
@@ -388,6 +503,7 @@ mod tests {
             .add_fd(watched.as_raw_fd(), libc::EPOLLIN as u32, TEST_TOKEN)
             .unwrap();
         let mut events = [libc::epoll_event { events: 0, u64: 0 }];
+        let mut counts = WaitEdges::default();
         let count = thread::scope(|scope| {
             let (resumed, resume_write) = mpsc::channel::<()>();
             let wake = Arc::clone(&worker.wake);
@@ -400,7 +516,7 @@ mod tests {
                     let _ = resume_write.recv();
                 });
             });
-            let result = worker.wait(None, Instant::now(), &mut events);
+            let result = worker.wait(None, Instant::now(), &mut events, &mut counts);
             drop(resumed);
             result.unwrap()
         });
@@ -411,7 +527,9 @@ mod tests {
         assert!(!worker.wake.is_pending());
         worker.wake.wake_by_ref();
         let now = Instant::now();
-        assert_eq!(worker.wait(Some(now), now, &mut events).unwrap(), 0);
+        assert_eq!(worker.wait_driver(now, now, &mut events, &mut counts), 0);
+        assert_eq!((counts.idle_infinite, counts.fd_events), (1, 1));
+        assert_eq!((counts.sleep_aborted, counts.timeout), (1, 0));
         worker.wake.drain().unwrap();
         // Draining the running wake does not read the stale count; epoll still sees it.
         assert_eq!(worker.poll_nonblocking(&mut events).unwrap(), 1);
@@ -437,14 +555,51 @@ mod tests {
 
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 2];
         let now = Instant::now();
-        assert_eq!(worker.wait(Some(now), now, &mut events).unwrap(), 2);
+        let mut counts = WaitEdges::default();
+        assert_eq!(worker.wait_driver(now, now, &mut events, &mut counts), 2);
+        assert_eq!((counts.wake_eventfd, counts.fd_events), (1, 0));
         assert!(events.iter().any(|event| event.u64 == TOKEN_WAKE));
         assert!(events.iter().any(|event| event.u64 == TEST_TOKEN));
         assert_eq!(take_counter(&worker.wake), None);
     }
 
     #[test]
-    fn submillisecond_deadline_rounds_up_to_one_millisecond() {
+    fn dominant_wait_sources_reconcile_with_syscalls_not_sleep_attempts() {
+        let poll = WorkerEpoll::new(&MemoryBudget::new(8192), 0).unwrap();
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }];
+        let mut counts = WaitEdges::default();
+        let now = Instant::now();
+        let short = Some(now + Duration::from_micros(500));
+        let retry = Some(now + Duration::from_millis(1));
+        let long = Some(now + Duration::from_millis(2));
+        let pressure = Some(now + Duration::from_secs(1));
+        poll.wake.wake_by_ref();
+        assert_eq!(poll.wait(None, now, &mut events, &mut counts).unwrap(), 0);
+        poll.wake.drain().unwrap();
+        for (due, cause) in [
+            (earliest(short, retry, pressure, None), WaitCause::Driver),
+            (earliest(long, retry, pressure, None), WaitCause::Retry),
+            (earliest(retry, retry, None, None), WaitCause::Driver),
+            (earliest(long, retry, Some(now), None), WaitCause::Pressure),
+            (earliest(None, retry, None, Some(now)), WaitCause::Drain),
+        ] {
+            assert_eq!(due.unwrap().1, cause);
+            assert_eq!(poll.wait(due, now, &mut events, &mut counts).unwrap(), 0);
+        }
+        counts.entering(None, None);
+        counts.returned(Err(Errno::EINTR), &events);
+        assert_eq!(counts.sleep_aborted, 1);
+        assert_eq!(counts.idle_infinite, 1);
+        assert_eq!(counts.service_retry_1ms, 1);
+        assert_eq!(counts.driver_deadline_sub_ms, 1);
+        assert_eq!(counts.driver_deadline_ms_or_more, 1);
+        assert_eq!(counts.pressure_1s, 1);
+        assert_eq!(counts.drain_deadline, 1);
+        assert_eq!((counts.timeout, counts.eintr), (5, 1));
+    }
+
+    #[test]
+    fn worker_wait_preserves_precision_and_bounds() {
         let worker = WorkerEpoll::new(&MemoryBudget::new(8192), 1).unwrap();
         let mut events = [libc::epoll_event { events: 0, u64: 0 }];
         let interval = Duration::from_nanos(345_678);
@@ -463,10 +618,28 @@ mod tests {
         assert_eq!(ceil_millis(Some(beyond_limit)), i32::MAX);
         assert_eq!(ceil_millis(Some(Duration::MAX)), i32::MAX);
         assert_eq!(ceil_millis(None), -1);
+        assert_eq!(kernel_timeout(None), None);
+        assert_eq!(kernel_timeout(Some(Duration::ZERO)), Some([0, 0]));
+        assert_eq!(kernel_timeout(Some(interval)), Some([0, 345_678]));
+        assert_eq!(
+            kernel_timeout(Some(Duration::from_secs(1) + interval)),
+            Some([1, 345_678])
+        );
+        assert_eq!(
+            kernel_timeout(Some(Duration::MAX)),
+            Some([2_147_483, 647_000_000])
+        );
         let now = Instant::now();
+        let mut counts = WaitEdges::default();
         let due = now + interval;
-        assert_eq!(worker.wait(Some(due), now, &mut events).unwrap(), 0);
+        assert_eq!(worker.wait_driver(now, due, &mut events, &mut counts), 0);
         assert!(Instant::now() >= due);
+        assert_eq!((counts.driver_deadline_sub_ms, counts.timeout), (1, 1));
+        worker.wake.write_counter();
+        assert_eq!(worker.wait(None, now, &mut events, &mut counts).unwrap(), 1);
+        assert_eq!(counts.idle_infinite, counts.eintr + 1);
+        assert_eq!(counts.wake_eventfd, 1);
+        assert_eq!(take_counter(&worker.wake), None);
         let (watched, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         worker
             .add_fd(watched.as_raw_fd(), libc::EPOLLIN as u32, TEST_TOKEN)
@@ -475,10 +648,11 @@ mod tests {
         for interval in [Duration::ZERO, beyond_limit] {
             let now = Instant::now();
             let due = now + interval;
-            assert_eq!(worker.wait(Some(due), now, &mut events).unwrap(), 1);
+            assert_eq!(worker.wait_driver(now, due, &mut events, &mut counts), 1);
             let token = events[0].u64;
             assert_eq!(token, TEST_TOKEN);
         }
+        assert_eq!((counts.driver_due, counts.fd_events), (1, 2));
     }
 
     #[test]

@@ -837,6 +837,12 @@ async fn driven_shared_refund_resumes_a_sleeping_writer_without_ingress() {
     .expect("the conditional deadline must service a writer after an unnotified budget refund");
 }
 
+#[track_caller]
+fn assert_bulk_exhausted(driver: &mut PacketDriver, now: Instant, packet: &mut [u8]) {
+    let result = driver.materialize_into(now, TxClass::Bulk, packet).unwrap();
+    assert!(matches!(result, MaterializedOutput::ScopeCreditExhausted));
+}
+
 #[test]
 fn direct_reservation_refusals_preserve_unsent_bytes_and_other_class_progress() {
     let now = Instant::now();
@@ -883,12 +889,7 @@ fn direct_reservation_refusals_preserve_unsent_bytes_and_other_class_progress() 
         .ledger
         .reserve_tx(TxClass::Bulk)
         .unwrap();
-    assert!(matches!(
-        driver
-            .materialize_into(now, TxClass::Bulk, &mut packet)
-            .unwrap(),
-        MaterializedOutput::Idle
-    ));
+    assert_bulk_exhausted(&mut driver, now, &mut packet);
     assert_eq!(scope.stats().unwrap().tx_packets, before);
     assert_eq!(packet, [0xa5; 1280]);
     assert_eq!(budget.used(), before_refusals);
@@ -919,12 +920,7 @@ fn direct_reservation_refusals_preserve_unsent_bytes_and_other_class_progress() 
     ));
     let held_budget = budget.used();
     let before = scope.stats().unwrap().tx_packets;
-    assert!(matches!(
-        driver
-            .materialize_into(now, TxClass::Bulk, &mut packet)
-            .unwrap(),
-        MaterializedOutput::Idle
-    ));
+    assert_bulk_exhausted(&mut driver, now, &mut packet);
     assert_eq!(scope.stats().unwrap().tx_packets, before);
     assert_eq!(packet, original);
     assert_eq!(budget.used(), held_budget);
@@ -1317,12 +1313,7 @@ fn direct_ack_before_output_return_keeps_original_credit_and_retirement() {
         0
     );
     let mut scratch = [0xa5; 1280];
-    assert!(matches!(
-        driver
-            .materialize_into(now, TxClass::Bulk, &mut scratch)
-            .unwrap(),
-        MaterializedOutput::Idle
-    ));
+    assert_bulk_exhausted(&mut driver, now, &mut scratch);
     assert_eq!(
         scope.0.protocol().unwrap().ledger.outstanding_tx().count(),
         1
@@ -1620,28 +1611,23 @@ fn direct_blocked_turn_keeps_the_shared_budget_deadline_until_serviced() {
     let mut driver = owner.hand_off();
     let mut cx = context();
     let mut packet = [0xa5; 1280];
-    for time in [now, now + READINESS_FALLBACK / 2] {
-        driver.begin_turn(time);
-        for class in [TxClass::Control, TxClass::Bulk] {
-            assert!(matches!(
-                driver.materialize_into(time, class, &mut packet).unwrap(),
-                MaterializedOutput::Idle
-            ));
-        }
-        driver.finish_turn(&mut cx, time);
-        assert_eq!(driver.deadline(), Some(now + READINESS_FALLBACK));
-    }
-    assert_eq!(packet, [0xa5; 1280]);
     let due = now + READINESS_FALLBACK;
-    driver.begin_turn(due);
-    for class in [TxClass::Control, TxClass::Bulk] {
-        assert!(matches!(
-            driver.materialize_into(due, class, &mut packet).unwrap(),
-            MaterializedOutput::Idle
-        ));
+    for time in [now, now + READINESS_FALLBACK / 2, due] {
+        driver.begin_turn(time);
+        let control = driver
+            .materialize_into(time, TxClass::Control, &mut packet)
+            .unwrap();
+        assert!(matches!(control, MaterializedOutput::Idle));
+        assert_bulk_exhausted(&mut driver, time, &mut packet);
+        driver.finish_turn(&mut cx, time);
+        let expected = if time == due {
+            due + READINESS_FALLBACK
+        } else {
+            due
+        };
+        assert_eq!(driver.deadline(), Some(expected));
+        assert_eq!(packet, [0xa5; 1280]);
     }
-    driver.finish_turn(&mut cx, due);
-    assert_eq!(driver.deadline(), Some(due + READINESS_FALLBACK));
     drop(refund);
     let due = due + READINESS_FALLBACK;
     driver.begin_turn(due);
@@ -1774,16 +1760,21 @@ async fn auxiliary_old_retirement_guard_cannot_abort_reused_flow_id() {
     let (old_flow, _) = handshake(&scope, Instant::now(), client, 1);
     let guard = old_flow.retirement();
     let old_id = old_flow.flow_id();
+    assert_shared_slots(&scope, &[old_id]);
     driver.begin_auxiliary_pause().unwrap();
+    assert_shared_slots(&scope, &[old_id]);
     {
         let mut drain = pin!(driver.drain_auxiliary());
         assert!(futures::poll!(&mut drain).is_pending());
         drop(old_flow);
         drain.await.unwrap();
     }
+    assert_shared_slots(&scope, &[]);
     driver.resume_auxiliary(1500, || true).unwrap();
+    assert_shared_slots(&scope, &[]);
     let (new_flow, _) = handshake(&scope, Instant::now(), client, 2);
     assert_eq!(old_id, new_flow.flow_id());
+    assert_shared_slots(&scope, &[old_id]);
     assert!(guard.on_retired(|| panic!("stale registration")).is_err());
     drop(guard);
     assert_eq!(

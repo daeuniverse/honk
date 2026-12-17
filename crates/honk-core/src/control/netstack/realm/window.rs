@@ -1,39 +1,121 @@
 use super::*;
 
+// Reserve the Stack half once for the whole attempt, including directory
+// replacement. The original 256 tier must still fit at its old peak alone.
+fn try_tiers(
+    budget: &Arc<MemoryBudget>,
+    target: usize,
+    mut attempt: impl FnMut(usize) -> bool,
+) -> bool {
+    for bulk in SCOPE_BULK_TIERS {
+        if bulk > target {
+            continue;
+        }
+        if bulk == CAPTURE_WIDE_BULK_FRAMES {
+            return attempt(bulk);
+        }
+        let Some(_stack_half) = budget.reserve(budget.limit() / 2) else {
+            continue;
+        };
+        if attempt(bulk) {
+            return true;
+        }
+    }
+    false
+}
+
+fn directory_slots(aliases: usize, workers: usize) -> usize {
+    if workers == 1 {
+        aliases
+    } else {
+        (aliases + crate::xdp::worker::CELLS + workers).next_multiple_of(2)
+    }
+}
+
 impl PacketRealm {
+    fn directory(&self) -> &OwnershipDir {
+        self.0
+            .affinity
+            .as_ref()
+            .and_then(|a| a.directory.as_ref())
+            .expect("physical TCP directory")
+    }
+
+    pub(crate) fn startup_bulk_frames(&self) -> usize {
+        self.owners()[0]
+            .0
+            .protocol()
+            .expect("startup protocol")
+            .ledger
+            .drain_state()
+            .bulk_free
+    }
+
     /// Try the wider window while the physical capture fence is still closed.
-    pub(crate) fn widen_startup_output(&self, base_bulk_frames: usize) -> bool {
-        if !self.single_member() || base_bulk_frames != CAPTURE_WIDE_BULK_FRAMES {
-            return false;
+    pub(crate) fn widen_startup_output(&self, target: usize) -> bool {
+        if let [scope] = self.owners() {
+            let Some(mut inner) = scope.0.protocol() else {
+                return false;
+            };
+            // A shared singleton has no affinity directory. Local singletons
+            // grow with their driver metadata instead.
+            if target <= CAPTURE_WIDE_BULK_FRAMES
+                || !inner
+                    .custody
+                    .resources
+                    .as_ref()
+                    .is_some_and(|r| r.single_member && !r.local_eligible)
+            {
+                return false;
+            }
+            return try_tiers(&scope.0.budget, target, |bulk| {
+                let Some(window) = OutputWindowGrowth::reserve(scope, &inner, bulk) else {
+                    return false;
+                };
+                let frames = window.layout.allocate(window.retained_frames);
+                window.install(&mut inner, frames);
+                true
+            });
         }
         let [first, second] = self.owners() else {
             return false;
         };
-        let reserve =
-            |scope: &PacketScope| OutputWindowGrowth::reserve(scope, &*scope.0.protocol()?);
-        let Some((a, b)) = reserve(first).and_then(|a| Some((a, reserve(second)?))) else {
+        if !self.single_member() {
+            return false;
+        }
+        // Lock both scopes in owner order before taking either directory stripe.
+        let (Some(mut left), Some(mut right)) = (first.0.protocol(), second.0.protocol()) else {
             return false;
         };
-        for (scope, window) in [(first, a), (second, b)] {
-            let frames = window.layout.allocate(window.retained_frames);
-            let mut inner = scope.0.protocol().expect("startup protocol");
-            window.install(&mut inner, frames);
-        }
-        true
+        let budget = &first.0.budget;
+        try_tiers(budget, target, |bulk| {
+            let Some(a) = OutputWindowGrowth::reserve(first, &left, bulk) else {
+                return false;
+            };
+            let Some(b) = OutputWindowGrowth::reserve(second, &right, bulk) else {
+                return false;
+            };
+            let required = directory_slots(a.layout.aliases + b.layout.aliases, 2);
+            self.directory().prepare_wide(budget, 2, required, || {
+                for (inner, window) in [(&mut *left, a), (&mut *right, b)] {
+                    let frames = window.layout.allocate(window.retained_frames);
+                    window.install(inner, frames);
+                }
+            })
+        })
     }
 }
 
 impl PacketDriver {
-    #[cfg(test)]
     pub(crate) fn local_output_window(&self) -> (usize, usize) {
         let credits = self.local.as_ref().unwrap().inner.ledger.drain_state();
         (credits.control_free, credits.bulk_free)
     }
 
-    pub(crate) fn widen_local_group(drivers: &mut [&mut Self], base_bulk_frames: usize) -> bool {
+    pub(crate) fn widen_local_group(drivers: &mut [&mut Self], target: usize) -> bool {
         const MAX: usize = honk_config::datapath::MAX_XDP_WORKERS as usize;
         let workers = drivers.len();
-        if base_bulk_frames != CAPTURE_WIDE_BULK_FRAMES || !(2..=MAX).contains(&workers) {
+        if !(1..=MAX).contains(&workers) {
             return false;
         }
         let first = &drivers[0];
@@ -66,68 +148,56 @@ impl PacketDriver {
             (scope, d.local.as_deref_mut().unwrap(), scope.0.inner.lock())
         });
         let mut locked: [_; MAX] = std::array::from_fn(|_| members.next());
-        let mut growth = [const { None }; MAX];
-        let mut slots = 0;
-        for ((scope, owner, parked), entry) in locked.iter().flatten().zip(&mut growth) {
-            if parked.closing || !parked.source_work.is_empty() {
-                return false;
+        try_tiers(&budget, target, |bulk| {
+            let mut growth = [const { None }; MAX];
+            let mut slots = 0;
+            for ((scope, owner, parked), entry) in locked.iter().flatten().zip(&mut growth) {
+                if parked.closing || !parked.source_work.is_empty() {
+                    return false;
+                }
+                let Some(window) = OutputWindowGrowth::reserve(scope, &owner.inner, bulk) else {
+                    return false;
+                };
+                let layout = &window.layout;
+                let Some(metadata) = owner.prepare_wide(
+                    scope,
+                    layout.aliases,
+                    layout.config.tx_capacity,
+                    layout.peer_capacity.sources,
+                ) else {
+                    return false;
+                };
+                slots += layout.aliases;
+                *entry = Some((window, metadata));
             }
-            let Some(window) = OutputWindowGrowth::reserve(scope, &owner.inner) else {
-                return false;
+            let install = || {
+                for ((scope, owner, parked), (window, metadata)) in locked
+                    .iter_mut()
+                    .flatten()
+                    .zip(growth.into_iter().flatten())
+                {
+                    let frames = window.layout.allocate(window.retained_frames);
+                    std::mem::swap(
+                        &mut owner.inner.custody.source_work,
+                        &mut parked.source_work,
+                    );
+                    window.install(&mut owner.inner, frames);
+                    std::mem::swap(
+                        &mut owner.inner.custody.source_work,
+                        &mut parked.source_work,
+                    );
+                    metadata.install(owner, scope);
+                }
             };
-            let layout = &window.layout;
-            let Some(metadata) = owner.prepare_wide(
-                scope,
-                layout.aliases,
-                layout.config.tx_capacity,
-                layout.peer_capacity.sources,
-            ) else {
-                return false;
-            };
-            slots += layout.aliases;
-            *entry = Some((window, metadata));
-        }
-        let install = || {
-            for ((scope, owner, parked), (window, metadata)) in locked
-                .iter_mut()
-                .flatten()
-                .zip(growth.into_iter().flatten())
-            {
-                let frames = window.layout.allocate(window.retained_frames);
-                std::mem::swap(
-                    &mut owner.inner.custody.source_work,
-                    &mut parked.source_work,
-                );
-                window.install(&mut owner.inner, frames);
-                std::mem::swap(
-                    &mut owner.inner.custody.source_work,
-                    &mut parked.source_work,
-                );
-                metadata.install(owner, scope);
-            }
-        };
-        if workers > 2 {
-            let wide_slots = (slots + crate::xdp::worker::CELLS + workers).next_multiple_of(2);
-            dir.prepare_wide(&budget, wide_slots, install)
-        } else {
-            install();
-            true
-        }
+            dir.prepare_wide(&budget, workers, directory_slots(slots, workers), install)
+        })
     }
 }
 
 #[cfg(test)]
 impl PacketRealm {
     pub(in crate::control::netstack) fn local_directory_cost(&self) -> (usize, usize) {
-        let dir = self
-            .0
-            .affinity
-            .as_ref()
-            .unwrap()
-            .directory
-            .as_ref()
-            .unwrap();
-        (dir.capacity(), OwnershipDir::bytes(1).unwrap())
+        (self.directory().capacity(), OwnershipDir::bytes(1).unwrap())
     }
 }
 
@@ -140,13 +210,13 @@ struct OutputWindowGrowth {
 }
 
 impl OutputWindowGrowth {
-    fn reserve(scope: &PacketScope, inner: &Inner) -> Option<Self> {
+    fn reserve(scope: &PacketScope, inner: &Inner, bulk_frames: usize) -> Option<Self> {
         let ledger = inner.ledger.drain_state();
         let workers = scope.0.workers;
-        let (control, bulk) = if workers > 2 {
-            (8, 64)
-        } else {
-            (CAPTURE_CONTROL_FRAMES / 2, CAPTURE_WIDE_BULK_FRAMES / 2)
+        let (control, bulk) = match workers {
+            1 => (CAPTURE_CONTROL_FRAMES, CAPTURE_WIDE_BULK_FRAMES),
+            2 => (CAPTURE_CONTROL_FRAMES / 2, CAPTURE_WIDE_BULK_FRAMES / 2),
+            _ => (8, 64),
         };
         if inner
             .custody
@@ -156,9 +226,11 @@ impl OutputWindowGrowth {
             || inner.custody.closing
             || !inner.stack.as_ref().is_some_and(Stack::is_quiescent)
             || inner.queued != 0
+            || !inner.slot_index.is_empty()
             || inner.slots.iter().any(Option::is_some)
             || inner.physical.peer_end != 0
             || !inner.custody.source_work.is_empty()
+            || bulk_frames <= bulk
             || ledger.control_free != control
             || ledger.bulk_free != bulk
             || !ledger.is_drained()
@@ -166,9 +238,9 @@ impl OutputWindowGrowth {
             return None;
         }
         let limits = RuntimeLimits {
-            max_slots: inner.half_open.len(),
+            max_slots: inner.slot_index.max_slots(),
             control_frames: CAPTURE_CONTROL_FRAMES,
-            bulk_frames: CAPTURE_WIDE_BULK_FRAMES,
+            bulk_frames,
             max_waiters: inner.waiters.len(),
         };
         let frame_size = inner.frame_size;

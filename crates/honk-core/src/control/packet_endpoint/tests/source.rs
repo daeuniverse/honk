@@ -510,9 +510,9 @@ async fn udp_qualification_requires_ready_enqueue_not_pending_or_refused_work() 
         assert_eq!(receive(&packet[..length]), PacketReceive::default());
         assert_eq!(
             endpoints
-                .queue_datagram(&scope, source, dns, 0, None, None, None, |budget| {
-                    FundedDatagram::copy_from(&[], budget)
-                })
+                .queue_datagram(&scope, source, dns, 0, None, None, None, |_| Some(
+                    DatagramPayload::Borrowed(&[])
+                ))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::BrokenPipe
@@ -547,8 +547,9 @@ async fn close_fences_an_already_observed_ready_udp_shard() {
     assert_eq!(&buf[..n], b"before");
     let pool = &ep.shared.udp_pool;
     let epoch = pool.initialization_epoch();
+    assert!(pool.get(scope.scope(), client, dst).is_some());
     let guard = pool.bound_packet(scope.scope(), client, dst, None);
-    assert!(guard.ready_for_data());
+    assert!(!guard.needs_initialization());
     std::thread::scope(|threads| {
         let closer = threads.spawn(|| ep.close());
         let until = Instant::now() + Duration::from_secs(3);
@@ -613,9 +614,9 @@ async fn udp_initializer_keeps_the_physical_peer_mac_on_the_tracked_transport() 
                 upstream.local_addr().unwrap(),
                 0,
                 None,
-                Some(PacketSource::Completed(work)),
+                PacketSource::completed(&mut Some(work)),
                 None,
-                |budget| FundedDatagram::copy_from(&mac, budget),
+                |_| Some(DatagramPayload::Borrowed(&mac)),
             )
             .unwrap();
         let mut buf = [0; 6];
@@ -671,9 +672,9 @@ async fn udp_initializer_keeps_its_process_on_the_existing_transport() {
                     target,
                     0,
                     None,
-                    Some(PacketSource::Completed(work)),
+                    PacketSource::completed(&mut Some(work)),
                     None,
-                    |budget| FundedDatagram::copy_from(payload, budget),
+                    |_| Some(DatagramPayload::Borrowed(payload)),
                 )
                 .unwrap()
         };
@@ -917,7 +918,7 @@ async fn host_dns_rejects_routing_captured_before_source_cell_reuse() {
                 facts: &facts,
             }),
             None,
-            |budget| FundedDatagram::copy_from(&query, budget),
+            |_| Some(DatagramPayload::Borrowed(&query)),
         );
         drop((replacement, pressure));
         endpoints.close();

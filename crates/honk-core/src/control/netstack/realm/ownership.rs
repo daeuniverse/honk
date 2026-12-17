@@ -149,14 +149,20 @@ impl OwnershipDir {
     pub(super) fn prepare_wide(
         &self,
         budget: &Arc<MemoryBudget>,
+        workers: usize,
         count: usize,
         install_windows: impl FnOnce(),
     ) -> bool {
-        if self.stripes != 2 || !count.is_multiple_of(self.stripes) {
+        if self.stripes != workers.min(2) || !count.is_multiple_of(self.stripes) {
             return false;
         }
         let mut shards = [self.shards[0].write(), self.shards[1].write()];
         let old = shards[0].buckets.len() * self.stripes;
+        // A pair already owns the directory for two baseline windows.
+        if workers == 2 && count == old {
+            install_windows();
+            return true;
+        }
         if self.growth.get().is_some()
             || count <= old
             || shards
@@ -171,7 +177,8 @@ impl OwnershipDir {
         let Some(overlap) = Self::bytes(old).and_then(|n| budget.reserve(n)) else {
             return false;
         };
-        let replacements = [(); 2].map(|_| Shard::new(count / self.stripes));
+        let per_shard = count / self.stripes;
+        let replacements = [0, 1].map(|i| Shard::new(if i < self.stripes { per_shard } else { 0 }));
         for (shard, new) in shards.iter_mut().zip(replacements) {
             **shard = new;
         }
@@ -495,9 +502,11 @@ impl PacketRealm {
 #[test]
 fn wide_directory_refuses_an_inactive_or_uneven_stripe() {
     let budget = MemoryBudget::new(4096);
-    for (stripes, target) in [(1, 4), (2, 5)] {
+    for (stripes, workers, target) in [(1, 2, 4), (2, 1, 4), (2, 4, 5)] {
         let dir = OwnershipDir::new(2, stripes);
-        assert!(!dir.prepare_wide(&budget, target, || panic!("installed invalid directory")));
+        assert!(!dir.prepare_wide(&budget, workers, target, || panic!(
+            "installed invalid directory"
+        )));
         assert_eq!(dir.capacity(), 2);
         assert_eq!(budget.used(), 0);
     }

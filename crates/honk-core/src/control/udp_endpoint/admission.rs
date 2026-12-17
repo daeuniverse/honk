@@ -232,12 +232,13 @@ impl DatagramPayload<'_> {
         }
     }
 
-    fn len(&self) -> usize {
+    pub(in crate::control) fn fund(
+        self,
+        budget: &Arc<honk_netstack::MemoryBudget>,
+    ) -> Option<FundedDatagram> {
         match self {
-            Self::Borrowed(data) => data.len(),
-            #[cfg(any(feature = "legacy-tc", test))]
-            Self::Owned(data) => data.len(),
-            Self::Funded(data) => data.len(),
+            Self::Funded(data) => Arc::ptr_eq(budget, &data.budget).then_some(data),
+            data => FundedDatagram::copy_from(data.as_slice(), budget),
         }
     }
 
@@ -834,8 +835,11 @@ pub(in crate::control) struct BoundPacket<'a> {
 }
 
 impl BoundPacket<'_> {
-    pub(in crate::control) fn ready_for_data(&self) -> bool {
-        matches!(self.entry.as_deref(),Some(EndpointEntry::Ready(r)) if r.raw_dns_route.is_none() && r.alive.load(Ordering::Acquire) && !r.endpoint.dead.load(Ordering::Acquire))
+    pub(in crate::control) fn needs_initialization(&self) -> bool {
+        matches!(
+            self.entry.as_deref(),
+            None | Some(EndpointEntry::Initializing(_))
+        ) && !self.pool.terminal.load(Ordering::Acquire)
     }
     pub(in crate::control) fn enqueue<'a>(
         self,
@@ -907,10 +911,13 @@ impl BoundPacket<'_> {
                     (ready.owner.token, ready.generation),
                 )
             }
-            EndpointEntry::Ready(ready) => (
-                EndpointReservation::QueueClosed,
-                (ready.owner.token, ready.generation),
-            ),
+            EndpointEntry::Ready(ready) => {
+                stats.record_udp_queue_closed();
+                (
+                    EndpointReservation::QueueClosed,
+                    (ready.owner.token, ready.generation),
+                )
+            }
             EndpointEntry::Retiring { .. } => {
                 stats.record_udp_queue_closed();
                 return Ok((EndpointReservation::QueueClosed, false));
@@ -1001,35 +1008,16 @@ impl UdpEndpointPool {
         })
     }
 
-    fn make_packet_at(
+    fn make_packet(
         &self,
         data: DatagramPayload<'_>,
-        flow_slots: &Arc<Semaphore>,
-        enqueued_at: u32,
-    ) -> Result<QueuedDatagram, PacketAdmissionError> {
-        let accounting = self.packet_accounting(data.len(), flow_slots, enqueued_at)?;
-        let data = match data {
-            DatagramPayload::Funded(funded) => {
-                if self
-                    .memory_budget
-                    .as_ref()
-                    .is_some_and(|budget| !Arc::ptr_eq(budget, &funded.budget))
-                {
-                    return Err(PacketAdmissionError::GlobalPayloadFull);
-                }
-                funded.data
-            }
-            data => {
-                if let Some(budget) = &self.memory_budget {
-                    FundedDatagram::copy_from(data.as_slice(), budget)
-                        .ok_or(PacketAdmissionError::GlobalPayloadFull)?
-                        .data
-                } else {
-                    data.into_bytes()
-                }
-            }
+        accounting: DatagramAccounting,
+    ) -> Option<QueuedDatagram> {
+        let data = match &self.memory_budget {
+            Some(budget) => data.fund(budget)?.data,
+            None => data.into_bytes(),
         };
-        Ok(QueuedDatagram { data, accounting })
+        Some(QueuedDatagram { data, accounting })
     }
 
     fn enqueue_at<'a>(
@@ -1061,8 +1049,13 @@ impl UdpEndpointPool {
         };
         // Concurrent reservations can fill the channel before they acquire their flow credits.
         // Keep the original flow-before-payload rejection even in that window.
-        match (permit, self.make_packet_at(data, flow_slots, enqueued_at)) {
-            (Some(slot), Ok(packet)) => {
+        let accounting = self.packet_accounting(data.as_slice().len(), flow_slots, enqueued_at);
+        match (permit, accounting) {
+            (Some(slot), Ok(accounting)) => {
+                // Root memory is independent of the global retained-payload limit.
+                let Some(packet) = self.make_packet(data, accounting) else {
+                    return Ok(EndpointReservation::CapacityRejected);
+                };
                 slot.send(packet);
                 stats.record_udp_queue_accepted();
                 return Ok(EndpointReservation::Enqueued);
@@ -1129,16 +1122,21 @@ impl UdpEndpointPool {
                 }
             };
         let flow_slots = Arc::new(Semaphore::new(FLOW_QUEUE_CAPACITY));
-        let first = match self.make_packet_at(data, &flow_slots, enqueued_at) {
-            Ok(packet) => packet,
-            Err(PacketAdmissionError::FlowQueueFull) => {
-                stats.record_udp_flow_queue_full();
-                return EndpointReservation::QueueFull;
-            }
-            Err(PacketAdmissionError::GlobalPayloadFull) => {
-                stats.record_udp_global_payload_full();
-                return EndpointReservation::QueueFull;
-            }
+        let accounting =
+            match self.packet_accounting(data.as_slice().len(), &flow_slots, enqueued_at) {
+                Ok(accounting) => accounting,
+                Err(PacketAdmissionError::FlowQueueFull) => {
+                    stats.record_udp_flow_queue_full();
+                    return EndpointReservation::QueueFull;
+                }
+                Err(PacketAdmissionError::GlobalPayloadFull) => {
+                    stats.record_udp_global_payload_full();
+                    return EndpointReservation::QueueFull;
+                }
+            };
+        let Some(first) = self.make_packet(data, accounting) else {
+            stats.record_udp_capacity_rejection();
+            return EndpointReservation::CapacityRejected;
         };
         #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
         let packet_source = {

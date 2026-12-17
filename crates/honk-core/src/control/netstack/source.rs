@@ -457,13 +457,15 @@ impl PacketScope {
                     .expect("unused scope stack")
                     .prepare_source_context()
                     .map_err(io::Error::other)?;
-                inner.custody.source_work.prepare_host(&self.0.budget)
+                inner.custody.source_work.prepare_host(&self.0.budget)?;
+                self.0.is_host.store(true, Ordering::Release);
+                Ok(())
             })
             .unwrap_or_else(|| Err(invalid("Host source binding requires an unused scope")))
     }
 
     pub fn is_host(&self) -> bool {
-        self.0.inner.lock().source_work.is_host()
+        self.0.is_host.load(Ordering::Acquire)
     }
 
     pub(in crate::control) fn hold_host_source(
@@ -877,8 +879,20 @@ impl SourceWork {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! { static SOURCE_WORK_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(all(test, target_os = "linux"))]
+impl SourceWork {
+    pub(in crate::control) fn clone_count() -> usize {
+        SOURCE_WORK_CLONES.get()
+    }
+}
+
 impl Clone for SourceWork {
     fn clone(&self) -> Self {
+        #[cfg(all(test, target_os = "linux"))]
+        SOURCE_WORK_CLONES.set(SOURCE_WORK_CLONES.get() + 1);
         let mut inner = self.scope.0.inner.lock();
         #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
         if let Some(index) = self.host_udp_slot() {
