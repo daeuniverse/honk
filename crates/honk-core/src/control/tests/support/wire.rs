@@ -154,7 +154,11 @@ impl Wire {
     }
 
     /// The next captured TCP frame of the given family accepted by `wanted`.
-    async fn capture(&self, ipv6: bool, wanted: impl Fn(&[u8]) -> bool) -> anyhow::Result<Vec<u8>> {
+    pub(in crate::control::tests) async fn capture(
+        &self,
+        ipv6: bool,
+        wanted: impl Fn(&[u8]) -> bool,
+    ) -> anyhow::Result<Vec<u8>> {
         let mut bytes = [0u8; 2048];
         loop {
             let Some(length) = recv_frame(&self.fd, &mut bytes)? else {
