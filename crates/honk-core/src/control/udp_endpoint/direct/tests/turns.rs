@@ -94,6 +94,13 @@ pub(super) async fn exercise(
         }
         assert_eq!((counts.send_batches, counts.submitted_packets), (7, 9));
         assert_eq!((counts.gso_batches, counts.gso_packets), (1, 2));
+        honk_io::udp::test_reject_gso(socket);
+        enqueue(b"aa");
+        enqueue(b"b");
+        socket.wake();
+        reactor.service(&mut cx, Instant::now(), &mut counts);
+        assert_eq!((counts.send_batches, counts.submitted_packets), (8, 11));
+        assert_eq!((counts.gso_batches, counts.gso_packets), (1, 2));
         return;
     }
     if check == Check::Gro {

@@ -46,8 +46,16 @@ const _: () = {
     assert!(max + BATCH == PORT_WIDE_BULK && BATCH >= 32);
 };
 
-pub(super) fn scope_bulk_target(info: &DeviceInfo, members: usize) -> usize {
-    if members == 1 && single_frame(info.mtu) && info.speed_mbps.is_some_and(|s| s >= 2500) {
+pub(super) fn scope_bulk_target(
+    info: &DeviceInfo,
+    members: usize,
+    realms_on_device: usize,
+) -> usize {
+    if members == 1
+        && realms_on_device == 1
+        && single_frame(info.mtu)
+        && info.speed_mbps.is_some_and(|s| s >= 2500)
+    {
         SCOPE_BULK_TIERS[0]
     } else {
         device_sizing(info.mtu).1
@@ -1103,7 +1111,7 @@ fn auto_only_widens_the_budgeted_single_gateway_when_zerocopy_is_selected() {
     for queues in [1, 2] {
         info.queues = (0..queues).collect();
         let cutoff = CAPTURE_MEMORY / 2 + queues as usize * (8 << 20);
-        assert_eq!(scope_bulk_target(&info, 1), 448);
+        assert_eq!(scope_bulk_target(&info, 1, 1), 448);
         assert_eq!(tier(&info, None, true, cutoff), (512, 1024));
         assert_eq!(tier(&info, None, true, cutoff - 1), (256, 512));
     }

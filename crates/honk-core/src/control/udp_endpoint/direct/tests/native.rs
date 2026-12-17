@@ -538,9 +538,10 @@ async fn interleaved_senders_batch_without_stranding_a_short_send_or_reply() {
     }
     let mut counts = DirectUdpCounters::default();
     f.reactor().service(&mut cx, Instant::now(), &mut counts);
-    assert_eq!((counts.send_batches, counts.submitted_packets), (8, 8));
+    assert_eq!(counts.submitted_packets, 0, "pending SQEs are not receipts");
     assert!(f.reactor().queue.table.lock().ready.is_empty());
-    f.turn();
+    f.reactor().service(&mut cx, Instant::now(), &mut counts);
+    assert_eq!((counts.send_batches, counts.submitted_packets), (8, 8));
 
     let mut counts = DirectUdpCounters::default();
     for seq in 0..3 {
@@ -556,6 +557,15 @@ async fn interleaved_senders_batch_without_stranding_a_short_send_or_reply() {
         }
         assert!(f.reactor().service(&mut cx, Instant::now(), &mut counts));
     }
+    // The turn budget covers both collected receipts and still-pending prefixes.
+    f.place().with(|n| {
+        for flow in &flows {
+            let pending = n.entry(&flow.socket).offered;
+            if pending != 0 {
+                counts.submitted(pending, pending > 1);
+            }
+        }
+    });
     // Four runs of six, then two turns of paired twelves and the singleton.
     assert_eq!((counts.send_batches, counts.submitted_packets), (9, 73));
     assert_eq!((counts.gso_batches, counts.gso_packets), (8, 72));
@@ -571,6 +581,27 @@ async fn interleaved_senders_batch_without_stranding_a_short_send_or_reply() {
         })
         .await;
     f.close(flows).await;
+}
+
+#[tokio::test]
+async fn rejected_gso_counts_only_plain_receipts() {
+    let Some(mut f) = Fixture::new().await else {
+        return;
+    };
+    let (a, _) = f.active(41000).await;
+    honk_io::udp::test_reject_gso(&a.socket);
+    for payload in [b"one".as_slice(), b"two", b"!"] {
+        f.enqueue_ready(&a, payload);
+    }
+    f.device.tick();
+    assert_eq!(f.place().with(|n| n.entry(&a.socket).offered), 3);
+    f.device
+        .until(|| a.endpoint.byte_counters().0.load(Ordering::Relaxed) == (FIRST.len() + 7) as u64)
+        .await;
+    let counts = f.device.drivers[0].direct_udp_counters().unwrap();
+    assert_eq!((counts.send_batches, counts.submitted_packets), (4, 4));
+    assert_eq!((counts.gso_batches, counts.gso_packets), (0, 0));
+    f.close(vec![a]).await;
 }
 
 #[tokio::test]
@@ -813,8 +844,10 @@ async fn finished_send_refunds_payload_and_counts_bytes_without_reviving_flow() 
         let deadline = state.deadline();
         assert!(futures::poll!(&mut ack).is_pending());
         assert!(f.pool.global_payload_bytes.available_permits() < permits);
+        let mut counts = DirectUdpCounters::default();
         for _ in 0..2 {
-            place.with(|n| state.settle_closing(n, &turn));
+            place.with(|n| state.settle_closing(n, &turn, &mut counts));
+            assert_eq!((counts.send_batches, counts.submitted_packets), (1, 1));
             assert_eq!(
                 a.endpoint.byte_counters().0.load(Ordering::Relaxed),
                 FIRST.len() as u64

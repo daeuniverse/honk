@@ -1227,6 +1227,7 @@ pub(crate) mod xdp {
                 "/worker_edges/0/ingress/placement_miss/udp",
                 "/handoff_edges/3/1/received",
                 "/queues/0/port/counters/published_packets",
+                "/queues/0/port/counters/rx_oversize_drops",
                 "/queues/0/port/wakeups/tx_batch_exit/tx/eagain",
             ] {
                 assert_eq!(full.pointer(pointer).unwrap(), &M.to_string());

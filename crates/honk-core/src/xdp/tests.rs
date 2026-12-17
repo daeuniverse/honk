@@ -173,15 +173,16 @@ fn scope_bulk_ladder_requires_one_fast_single_frame_member() {
         (Some(10000), 448),
     ] {
         info.speed_mbps = speed;
-        assert_eq!(config::scope_bulk_target(&info, 1), expected);
-        assert_eq!(config::scope_bulk_target(&info, 2), 256);
+        assert_eq!(config::scope_bulk_target(&info, 1, 1), expected);
+        assert_eq!(config::scope_bulk_target(&info, 2, 1), 256);
+        assert_eq!(config::scope_bulk_target(&info, 1, 2), 256);
     }
     // A 10 Gbps veth uses shared custody, not the local relay profile.
     info.physical_member = false;
-    assert_eq!(config::scope_bulk_target(&info, 1), 448);
+    assert_eq!(config::scope_bulk_target(&info, 1, 1), 448);
     for mtu in [4075, 9000, u32::MAX] {
         info.mtu = mtu;
-        assert_eq!(config::scope_bulk_target(&info, 1), 128);
+        assert_eq!(config::scope_bulk_target(&info, 1, 1), 128);
     }
 }
 

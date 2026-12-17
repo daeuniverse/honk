@@ -85,7 +85,8 @@ impl Serialize for PortSample {
             Fields([("rx", rx), ("tx", tx)])
         };
         fields! { row;
-            counters: numbers!(self.counters; rx, fill, submitted, completed, published_packets, rx_kicks, tx_kicks, wakeup_errors, invalid),
+            counters: numbers!(self.counters; rx, rx_oversize_drops, fill, submitted, completed,
+                published_packets, rx_kicks, tx_kicks, wakeup_errors, invalid),
             publication_count_unavailable: self.counters.publication_count_unavailable,
             wakeups: Fields([("refill",pair(w.refill)), ("rx_batch_exit",pair(w.rx_batch_exit)), ("tx_batch_exit",pair(w.tx_batch_exit)), ("standalone_or_drain",pair(w.standalone_or_drain))]),
         }

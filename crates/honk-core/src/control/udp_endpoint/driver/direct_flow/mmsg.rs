@@ -31,8 +31,6 @@ impl DirectUdpFlow {
         if let Some(n) = drive.native.as_deref_mut() {
             let count = parts.count();
             let (sent, bytes) = n.submit(&self.socket, &mut self.tx, count)?;
-            // One send SQE carries exactly one datagram or one GSO prefix.
-            drive.counts.submitted(sent, sent > 1);
             return Ok(Submission::Pending(sent, bytes));
         }
         let mut slices = [&[][..]; TURN];

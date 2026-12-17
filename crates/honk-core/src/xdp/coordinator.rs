@@ -725,8 +725,10 @@ impl CaptureInput {
             .collect();
         let mut physical_realms = Vec::with_capacity(prepared.realms.len());
         for (realm_id, device, link, scope) in prepared.realms {
-            let members: Vec<_> = workers
-                .placements()
+            // One placement per logical realm and physical member, not per queue.
+            let placements = workers.placements();
+            let realms_on_device = placements.iter().filter(|p| p.device == device).count();
+            let members: Vec<_> = placements
                 .iter()
                 .filter(|p| p.realm.scope() == scope)
                 .map(|p| p.device)
@@ -749,7 +751,11 @@ impl CaptureInput {
                 scope,
                 device,
                 members: members.len(),
-                target: config::scope_bulk_target(&devices[device].info, members.len()),
+                target: config::scope_bulk_target(
+                    &devices[device].info,
+                    members.len(),
+                    realms_on_device,
+                ),
                 bulk_frames: realm.startup_bulk_frames(),
                 widened: false,
                 local,
