@@ -29,8 +29,34 @@ use honk_config::node::{
     Node, decode_and_validate_ech_config_list, ech_discovery_name, validate_ech_config_list,
 };
 
+mod record;
+pub use record::RecordReader;
+
 /// TLS client stream produced by [`TlsConnector::connect`].
-pub type TlsStream<S> = tokio_boring::SslStream<S>;
+pub type TlsStream<S> = tokio_boring::SslStream<RecordReader<S>>;
+
+// BoringSSL's SSL_CTX_set_read_ahead is a compatibility stub. Coalesce the
+// record header and ciphertext below SSL_read. Vision may lend the raw fd
+// immediately after a record, so even one byte of lookahead would be lost.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RecordReads {
+    Buffered,
+    Exact,
+}
+
+impl RecordReads {
+    pub(crate) fn for_node(node: &Node) -> Self {
+        if node.vless().is_some_and(|v| v.is_vision()) {
+            Self::Exact
+        } else {
+            Self::Buffered
+        }
+    }
+
+    pub(crate) fn wrap<S>(self, stream: S) -> RecordReader<S> {
+        RecordReader::new(stream, self)
+    }
+}
 
 /// Greedy-read wrapper for TLS streams.
 ///
@@ -183,6 +209,7 @@ impl CertificateCompressor for BrotliCertCompression {
 /// fingerprint mode. Clone-cheap (Arc inside); build once per node.
 #[derive(Clone, Debug)]
 pub struct TlsConnector {
+    reads: RecordReads,
     connector: SslConnector,
     chrome: bool,
     alps: bool,
@@ -244,7 +271,7 @@ impl TlsConnector {
             .map(|list| list.as_slice())
             .or(discovered.as_deref());
         let cfg = self.configuration(ech)?;
-        match tokio_boring::connect(cfg, domain, stream).await {
+        match tokio_boring::connect(cfg, domain, self.reads.wrap(stream)).await {
             Ok(stream) => {
                 if ech.is_some() {
                     tracing::debug!(
@@ -691,6 +718,7 @@ pub fn build_connector(node: &Node) -> anyhow::Result<TlsConnector> {
         connector,
         chrome,
         alps,
+        reads: RecordReads::for_node(node),
         ech_discovery: tls.uses_ech_discovery(),
         ech_config_list: ech_config_list.map(Arc::new),
     })
@@ -725,6 +753,7 @@ pub fn build_dns_connector(
         chrome,
         alps: chrome && alpn_wire.windows(3).any(|proto| proto == b"\x02h2"),
         ech_config_list: None,
+        reads: RecordReads::Buffered,
         ech_discovery: false,
     })
 }

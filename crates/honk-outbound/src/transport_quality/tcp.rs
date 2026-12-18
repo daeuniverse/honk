@@ -209,6 +209,11 @@ fn read_sample(_socket: &TcpStream, at: Instant) -> CarrierSample {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn established_rtt(socket: &TcpStream) -> Option<Duration> {
+    read_sample(socket, Instant::now()).rtt
+}
+
+#[cfg(target_os = "linux")]
 fn read_sample(socket: &TcpStream, at: Instant) -> CarrierSample {
     use std::os::fd::{AsFd, AsRawFd};
 
