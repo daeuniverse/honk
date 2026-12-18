@@ -265,7 +265,7 @@ impl PacketDriver {
             return Ok(false);
         }
         let udp = reactor.service_udp(cx, now);
-        Ok(reactor.poll_ready(cx)? || turn.worked || udp)
+        Ok(reactor.poll_remaining(cx, now)? || udp)
     }
 }
 

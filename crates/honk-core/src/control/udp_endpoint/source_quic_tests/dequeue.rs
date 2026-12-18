@@ -36,7 +36,7 @@ async fn check_dequeue(mode: QuicUdpMode) {
                 endpoint: endpoint.clone(),
                 queue_rx,
                 reply_socket: endpoint.source_reply_socket().clone(),
-                foreign_replies: f.pool.foreign_replies.clone(),
+                pool: f.pool.clone(),
                 client_addr: client,
                 client_dst: target,
                 alive_set: f.alive.clone(),

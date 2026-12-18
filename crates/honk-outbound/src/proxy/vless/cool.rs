@@ -20,6 +20,8 @@ use crate::session::{
 
 mod child;
 mod codec;
+mod queue;
+use queue::UdpQueue;
 
 #[cfg(test)]
 use child::StreamOperation;
@@ -29,7 +31,7 @@ pub(crate) use child::open_xudp;
 use child::{VlessCoolStream, open_tcp};
 use codec::{
     IncomingFrame, OPTION_ERROR, STATUS_END, STATUS_KEEP, STATUS_KEEPALIVE, STATUS_NEW, end_frame,
-    parse_keep_peer, read_frame,
+    parse_keep_peer,
 };
 #[cfg(test)]
 use codec::{NETWORK_UDP, OPTION_DATA, base_metadata, encode_address, metadata_frame, udp_frame};
@@ -43,12 +45,18 @@ const MAX_TCP_CHUNK: usize = 8 * 1024;
 const MAX_METADATA: usize = 512;
 const WRITER_QUEUE_CAPACITY: usize = 64;
 const TCP_QUEUE_CAPACITY: usize = 1024;
-const UDP_QUEUE_CAPACITY: usize = 64;
+const UDP_QUEUE_CAPACITY: usize = 256;
 const WRITER_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const RECEIVE_BYTE_BUDGET: usize = 8 * 1024 * 1024;
 // A line-rate burst can fill the budget before its reader task is first scheduled.
 const RECEIVE_BACKPRESSURE_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 const READER_YIELD_INTERVAL: usize = 16;
+
+enum Dispatch {
+    Ordinary,
+    Xudp { id: u16, len: usize },
+    QueueFilled,
+}
 
 pub(crate) type VlessCoolPool = SessionPool<VlessCoolSession>;
 
@@ -220,12 +228,6 @@ struct QueuedPayload {
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-struct Datagram {
-    payload: Bytes,
-    peer: SocketAddr,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-}
-#[derive(Clone)]
 struct UdpDestination {
     peer: SocketAddr,
     target_domain: Option<Arc<str>>,
@@ -239,10 +241,9 @@ enum ChildSink {
         ended: Arc<AtomicBool>,
     },
     Udp {
-        tx: mpsc::Sender<Datagram>,
+        queue: Arc<UdpQueue>,
         failure: Arc<Mutex<Option<Failure>>>,
         ended: Arc<AtomicBool>,
-        destination: Arc<Mutex<Option<UdpDestination>>>,
     },
 }
 
@@ -252,6 +253,9 @@ impl ChildSink {
             Self::Tcp { failure: state, .. } | Self::Udp { failure: state, .. } => state,
         };
         *state.lock() = Some(failure);
+        if let Self::Udp { queue, .. } = self {
+            queue.close(false);
+        }
     }
 
     fn set_ended(&self) {
@@ -259,6 +263,9 @@ impl ChildSink {
             Self::Tcp { ended, .. } | Self::Udp { ended, .. } => ended,
         };
         ended.store(true, Ordering::Release);
+        if let Self::Udp { queue, .. } = self {
+            queue.close(true);
+        }
     }
 }
 
@@ -269,6 +276,7 @@ pub struct VlessCoolSession {
     zero_id_issued: AtomicBool,
     writer: CarrierWriter,
     children: Mutex<HashMap<u16, ChildSink>>,
+    child_epoch: std::sync::atomic::AtomicU64,
     ending_ids: Mutex<HashSet<u16>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     task_scope: crate::runtime::TaskScope,
@@ -382,7 +390,12 @@ impl VlessCoolSession {
             return;
         }
         self.lease.close();
-        let children = std::mem::take(&mut *self.children.lock());
+        let children = {
+            let mut children = self.children.lock();
+            let old = std::mem::take(&mut *children);
+            self.child_epoch.fetch_add(1, Ordering::Release);
+            old
+        };
         for child in children.values() {
             child.set_failure(failure.clone());
         }
@@ -420,24 +433,34 @@ impl VlessCoolSession {
             ));
         }
         children.insert(id, child);
+        self.child_epoch.fetch_add(1, Ordering::Release);
         if id == 0 {
             self.zero_id_issued.store(true, Ordering::Release);
         }
         Ok(())
     }
 
+    fn detach(&self, id: u16) -> Option<ChildSink> {
+        let mut children = self.children.lock();
+        let child = children.remove(&id)?;
+        self.child_epoch.fetch_add(1, Ordering::Release);
+        Some(child)
+    }
+
     fn remove_child(&self, id: u16) {
-        self.children.lock().remove(&id);
+        if let Some(ChildSink::Udp { queue, .. }) = self.detach(id) {
+            queue.close(false);
+        }
     }
 
     fn end_child(&self, id: u16) {
-        if let Some(child) = self.children.lock().remove(&id) {
+        if let Some(child) = self.detach(id) {
             child.set_ended();
         }
     }
 
     fn fail_child(&self, id: u16, failure: Failure) {
-        if let Some(child) = self.children.lock().remove(&id) {
+        if let Some(child) = self.detach(id) {
             child.set_failure(failure);
         }
     }
@@ -447,9 +470,57 @@ impl VlessCoolSession {
         self.schedule_end(id)
     }
 
-    async fn dispatch(self: &Arc<Self>, frame: IncomingFrame) -> io::Result<()> {
+    fn dispatch_udp(
+        self: &Arc<Self>,
+        id: u16,
+        terminal: bool,
+        metadata: &[u8],
+        queue: &UdpQueue,
+        data: Vec<u8>,
+    ) -> io::Result<Dispatch> {
+        let peer = queue
+            .destination
+            .get()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "XUDP peer replied before the first NEW destination was committed",
+                )
+            })
+            .and_then(|destination| {
+                parse_keep_peer(
+                    metadata,
+                    destination.peer,
+                    crate::proxy::addr::ReplyDomain {
+                        name: destination.target_domain.as_deref(),
+                        hopping: destination.hopping,
+                    },
+                )
+            });
+        let result = match peer {
+            Ok(Some(peer)) => queue.push(id, data, peer),
+            Ok(None) => Dispatch::Ordinary,
+            Err(error) => {
+                self.fail_child(id, Failure::from_io(error, "invalid XUDP KEEP frame"));
+                if !terminal {
+                    self.schedule_end(id)?;
+                }
+                return Ok(Dispatch::Ordinary);
+            }
+        };
+        if terminal {
+            self.end_child(id);
+            return Ok(Dispatch::Ordinary);
+        }
+        Ok(result)
+    }
+
+    async fn dispatch(
+        self: &Arc<Self>,
+        frame: IncomingFrame<impl AsRef<[u8]>>,
+    ) -> io::Result<Dispatch> {
         if frame.status == STATUS_KEEPALIVE {
-            return Ok(());
+            return Ok(Dispatch::Ordinary);
         }
         if frame.status == STATUS_NEW {
             return Err(io::Error::new(
@@ -483,150 +554,93 @@ impl VlessCoolSession {
                     cause: FailureCause::Shared(crate::SharedError::fanout(error)),
                 },
             );
-            return Ok(());
+            return Ok(Dispatch::Ordinary);
         }
         if terminal && frame.payload.is_none() {
             self.end_child(frame.id);
-            return Ok(());
+            return Ok(Dispatch::Ordinary);
         }
 
         let Some(payload) = frame.payload else {
-            return Ok(());
+            return Ok(Dispatch::Ordinary);
         };
-        enum Delivery {
-            Tcp(mpsc::Sender<QueuedPayload>),
-            Udp(mpsc::Sender<Datagram>, SocketAddr),
-            DiscardDatagram,
-        }
-        // A KEEP frame whose UDP metadata cannot be read, or that arrives
-        // before its child committed a destination, is that child's failure:
-        // the other logical connections on the carrier are untouched.
-        let delivery = {
+        let tx = {
             let children = self.children.lock();
             match children.get(&frame.id) {
-                None => None,
-                Some(ChildSink::Tcp { tx, .. }) => Some(Delivery::Tcp(tx.clone())),
-                Some(ChildSink::Udp {
-                    tx, destination, ..
-                }) => {
-                    let peer = destination
-                        .lock()
-                        .clone()
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "XUDP peer replied before the first NEW destination was committed",
-                            )
-                        })
-                        .and_then(|destination| {
-                            parse_keep_peer(
-                                &frame.metadata,
-                                destination.peer,
-                                crate::proxy::addr::ReplyDomain {
-                                    name: destination.target_domain.as_deref(),
-                                    hopping: destination.hopping,
-                                },
-                            )
-                        });
-                    match peer {
-                        Ok(Some(peer)) => Some(Delivery::Udp(tx.clone(), peer)),
-                        Ok(None) => Some(Delivery::DiscardDatagram),
-                        Err(error) => {
-                            drop(children);
-                            self.fail_child(
-                                frame.id,
-                                Failure::from_io(error, "invalid XUDP KEEP frame"),
-                            );
-                            if !terminal {
-                                self.schedule_end(frame.id)?;
-                            }
-                            return Ok(());
-                        }
-                    }
+                Some(ChildSink::Tcp { tx, .. }) => Some(tx.clone()),
+                // A child registered while its body was being read.
+                Some(ChildSink::Udp { queue, .. }) => {
+                    let queue = queue.clone();
+                    drop(children);
+                    return self.dispatch_udp(
+                        frame.id,
+                        terminal,
+                        frame.metadata.as_ref(),
+                        &queue,
+                        payload.to_vec(),
+                    );
                 }
+                None => None,
             }
         };
-        let Some(delivery) = delivery else {
+        let Some(tx) = tx else {
             if !terminal {
                 self.schedule_end(frame.id)?;
             }
-            return Ok(());
+            return Ok(Dispatch::Ordinary);
         };
-        match delivery {
-            // Dropping a datagram must still honor an END on the same frame.
-            Delivery::DiscardDatagram => {}
-            Delivery::Tcp(_) if payload.is_empty() => {}
-            Delivery::Tcp(tx) => {
-                let deadline = Instant::now() + RECEIVE_BACKPRESSURE_WAIT;
-                let budget = Arc::clone(&self.receive_budget);
-                let permit = match Arc::clone(&budget).try_acquire_many_owned(payload.len() as u32)
+        if !payload.is_empty() {
+            let deadline = Instant::now() + RECEIVE_BACKPRESSURE_WAIT;
+            let budget = Arc::clone(&self.receive_budget);
+            let permit = match Arc::clone(&budget).try_acquire_many_owned(payload.len() as u32) {
+                Ok(permit) => permit,
+                Err(_) => match tokio::time::timeout_at(
+                    deadline,
+                    budget.acquire_many_owned(payload.len() as u32),
+                )
+                .await
                 {
-                    Ok(permit) => permit,
-                    Err(_) => match tokio::time::timeout_at(
-                        deadline,
-                        budget.acquire_many_owned(payload.len() as u32),
-                    )
-                    .await
-                    {
-                        Ok(Ok(permit)) => permit,
-                        Ok(Err(_)) | Err(_) => {
-                            self.fail_slow_tcp(
-                                frame.id,
-                                "Mux.Cool logical TCP receive budget stalled",
-                            )?;
-                            return Ok(());
-                        }
-                    },
-                };
-                let queued = QueuedPayload {
-                    payload,
-                    _permit: permit,
-                };
-                match tx.try_send(queued) {
-                    Ok(()) => {}
-                    Err(mpsc::error::TrySendError::Full(queued)) => {
-                        match tokio::time::timeout_at(deadline, tx.send(queued)).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) => {
-                                self.remove_child(frame.id);
-                                self.schedule_end(frame.id)?;
-                            }
-                            Err(_) => {
-                                self.fail_slow_tcp(
-                                    frame.id,
-                                    "Mux.Cool logical TCP consumer stopped draining",
-                                )?;
-                            }
-                        }
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) | Err(_) => {
+                        self.fail_slow_tcp(
+                            frame.id,
+                            "Mux.Cool logical TCP receive budget stalled",
+                        )?;
+                        return Ok(Dispatch::Ordinary);
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                        self.remove_child(frame.id);
-                        self.schedule_end(frame.id)?;
-                    }
-                }
-            }
-            Delivery::Udp(tx, peer) => {
-                if let Ok(permit) =
-                    Arc::clone(&self.receive_budget).try_acquire_many_owned(payload.len() as u32)
-                {
-                    match tx.try_send(Datagram {
-                        payload,
-                        peer,
-                        _permit: permit,
-                    }) {
-                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                },
+            };
+            let queued = QueuedPayload {
+                payload,
+                _permit: permit,
+            };
+            match tx.try_send(queued) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(queued)) => {
+                    match tokio::time::timeout_at(deadline, tx.send(queued)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
                             self.remove_child(frame.id);
                             self.schedule_end(frame.id)?;
                         }
+                        Err(_) => {
+                            self.fail_slow_tcp(
+                                frame.id,
+                                "Mux.Cool logical TCP consumer stopped draining",
+                            )?;
+                        }
                     }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.remove_child(frame.id);
+                    self.schedule_end(frame.id)?;
                 }
             }
         }
         if terminal {
             self.end_child(frame.id);
         }
-        Ok(())
+        Ok(Dispatch::Ordinary)
     }
 }
 
@@ -701,31 +715,133 @@ async fn run_writer<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn run_reader<R: AsyncRead + Unpin>(
-    mut stream: R,
-    session: std::sync::Weak<VlessCoolSession>,
-) {
-    let mut frames_until_yield = READER_YIELD_INTERVAL;
-    loop {
-        let frame = match read_frame(&mut stream).await {
-            Ok(frame) => frame,
-            Err(error) => {
-                if let Some(session) = session.upgrade() {
-                    session.fail(Failure::from_io(error, "Mux.Cool carrier read failed"));
-                }
-                return;
-            }
+struct CachedUdp {
+    epoch: u64,
+    id: u16,
+    queue: std::sync::Weak<UdpQueue>,
+}
+
+impl CachedUdp {
+    fn resolve(
+        cache: &mut Option<Self>,
+        session: &VlessCoolSession,
+        id: u16,
+    ) -> Option<Arc<UdpQueue>> {
+        if let Some(route) = cache
+            && route.id == id
+            && route.epoch == session.child_epoch.load(Ordering::Acquire)
+        {
+            return route.queue.upgrade();
+        }
+        *cache = None;
+        let children = session.children.lock();
+        let ChildSink::Udp { queue, .. } = children.get(&id)? else {
+            return None;
         };
+        *cache = Some(Self {
+            id,
+            epoch: session.child_epoch.load(Ordering::Acquire),
+            queue: Arc::downgrade(queue),
+        });
+        Some(queue.clone())
+    }
+}
+
+async fn run_reader<R: AsyncRead + Unpin>(stream: R, session: std::sync::Weak<VlessCoolSession>) {
+    let mut stream = crate::proxy::packet::frames::mux_reader(stream);
+    let mut metadata = [0; MAX_METADATA];
+    let mut frames = 0;
+    let mut udp_bytes = 0;
+    let mut udp_child = None;
+    let mut cache = None;
+    loop {
+        let read = async {
+            let (mut frame, len) = codec::read_header(&mut stream, &mut metadata).await?;
+            let mut udp = None;
+            if let Some(len) = len {
+                let queue = if matches!(frame.status, STATUS_KEEP | STATUS_END)
+                    && frame.options & OPTION_ERROR == 0
+                {
+                    session
+                        .upgrade()
+                        .and_then(|s| CachedUdp::resolve(&mut cache, &s, frame.id))
+                } else {
+                    None
+                };
+                if let Some(queue) = queue {
+                    let mut data = queue.buffer(len);
+                    drop(queue);
+                    stream.read_exact(&mut data).await?;
+                    udp = Some(data);
+                } else {
+                    frame.payload = Some(
+                        crate::proxy::packet::frames::read_body(&mut stream, len, "early eof")
+                            .await?,
+                    );
+                }
+            }
+            Ok::<_, io::Error>((frame, udp))
+        }
+        .await;
         let Some(session) = session.upgrade() else {
             return;
         };
-        if let Err(error) = session.dispatch(frame).await {
-            session.fail(Failure::from_io(error, "invalid Mux.Cool frame"));
-            return;
+        let (frame, udp) = match read {
+            Ok(frame) => frame,
+            Err(error) => {
+                session.fail(Failure::from_io(error, "Mux.Cool carrier read failed"));
+                return;
+            }
+        };
+        let result = if let Some(data) = udp {
+            // The child can retire while a partial body is suspended. Never
+            // deliver a prior generation's body to a different queue.
+            let original = cache.as_ref().and_then(|route| route.queue.upgrade());
+            let terminal = frame.status == STATUS_END;
+            match original {
+                Some(queue)
+                    if cache.as_ref().is_some_and(|c| {
+                        c.epoch == session.child_epoch.load(Ordering::Acquire)
+                    }) || CachedUdp::resolve(&mut cache, &session, frame.id)
+                        .is_some_and(|live| Arc::ptr_eq(&live, &queue)) =>
+                {
+                    session.dispatch_udp(frame.id, terminal, frame.metadata, &queue, data)
+                }
+                _ if !terminal => session.schedule_end(frame.id).map(|()| Dispatch::Ordinary),
+                _ => Ok(Dispatch::Ordinary),
+            }
+        } else {
+            cache = None;
+            session.dispatch(frame).await
+        };
+        if !matches!(result, Ok(Dispatch::Xudp { .. } | Dispatch::QueueFilled)) {
+            cache = None;
         }
-        frames_until_yield -= 1;
-        if frames_until_yield == 0 {
-            frames_until_yield = READER_YIELD_INTERVAL;
+        frames += 1;
+        // Yielding after exactly one native batch lets the child drain its queue
+        // before it can observe backlog. Extend only a single XUDP child's run,
+        // stopping before another same-size packet would cross the byte budget.
+        let yield_now = match result {
+            Ok(Dispatch::QueueFilled) => true,
+            Ok(Dispatch::Xudp { id, len }) if frames == 1 || udp_child == Some(id) => {
+                udp_child = Some(id);
+                udp_bytes += len;
+                frames >= honk_netstack::MAX_USO_TX.min(UDP_QUEUE_CAPACITY)
+                    || udp_bytes + len > usize::from(u16::MAX)
+            }
+            Ok(_) => {
+                udp_child = None;
+                frames >= READER_YIELD_INTERVAL
+            }
+            Err(error) => {
+                session.fail(Failure::from_io(error, "invalid Mux.Cool frame"));
+                return;
+            }
+        };
+        if yield_now {
+            frames = 0;
+            udp_bytes = 0;
+            udp_child = None;
             tokio::task::yield_now().await;
         }
     }
@@ -746,6 +862,7 @@ pub(crate) fn connect(
             failure: Arc::new(OnceLock::new()),
         },
         children: Mutex::new(HashMap::new()),
+        child_epoch: Default::default(),
         ending_ids: Mutex::new(HashSet::new()),
         receive_budget: Arc::new(tokio::sync::Semaphore::new(RECEIVE_BYTE_BUDGET)),
         tasks: Mutex::new(Vec::with_capacity(2)),

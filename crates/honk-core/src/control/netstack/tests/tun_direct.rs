@@ -238,3 +238,60 @@ async fn optional_second_queue_budget_refusal_refunds_the_first() {
     drop((one, two));
     assert_eq!(budget.used(), 0);
 }
+
+#[tokio::test]
+async fn tun_direct_first_service_consumes_each_notified_tcp_edge() {
+    struct Edge(tokio::sync::Notify);
+    impl Wake for Edge {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+    let now = Instant::now();
+    let (scope, owner, budget) = runtime(now);
+    let (flow, _) = handshake(&scope, now, "192.0.2.1:40011".parse().unwrap(), 90);
+    let mut driver = owner.hand_off();
+    let fence = PacketDriver::prepare_tun_direct(std::slice::from_mut(&mut driver), &budget)
+        .unwrap()
+        .unwrap();
+    let (attach, mut observer, mut peer, _) = connected(&budget);
+    let progress = observer.copy_progress();
+    flow.submit_tun_direct(attach);
+    let edge = Arc::new(Edge(tokio::sync::Notify::new()));
+    let waker = Waker::from(edge.clone());
+    let mut cx = Context::from_waker(&waker);
+    struct Reply(TcpStream);
+    impl Wake for Reply {
+        fn wake(self: Arc<Self>) {
+            (&self.0).write_all(b"y").unwrap();
+        }
+    }
+    peer.set_nodelay(true).unwrap();
+    while driver.service_tun_direct(&mut cx, now).unwrap() {}
+    assert!(observer.poll_update(&mut cx).is_ready());
+    let reply = Waker::from(Arc::new(Reply(peer.try_clone().unwrap())));
+    assert!(
+        observer
+            .poll_update(&mut Context::from_waker(&reply))
+            .is_pending()
+    );
+    for count in [1, 3] {
+        while driver.service_tun_direct(&mut cx, Instant::now()).unwrap() {}
+        peer.write_all(b"x").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), edge.0.notified())
+            .await
+            .expect("epoll waiter must rearm");
+        let more = driver.service_tun_direct(&mut cx, Instant::now()).unwrap();
+        // Publishing the first download synchronously made the socket readable again.
+        assert_eq!(more, count == 1, "only a fresh edge merits another turn");
+        assert_eq!(
+            progress.download.load(Ordering::Relaxed),
+            count,
+            "notified TCP byte must be consumed on the first service"
+        );
+    }
+    scope.shutdown(true);
+    driver.close_tun_direct();
+    drop((driver, observer, flow, fence));
+    owner.run().await;
+}

@@ -214,3 +214,29 @@ async fn bare_seqpacket_pump_drives_both_families_and_releases_owners() {
     .await
     .expect("bare packet pump failed to finish");
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn busy_tun_turns_yield_and_recheck_shutdown() {
+    let stop = Arc::new(crate::control::ShutdownIntent::default());
+    let signal = stop.clone();
+    let mut turns = 0usize;
+    let mut polls = 0usize;
+    let shutdown = tokio::spawn(async move {
+        signal.request();
+    });
+    poll_fn(|cx| {
+        polls += 1;
+        poll_turns(cx, |_| {
+            if stop.requested() {
+                return Poll::Ready(Some(()));
+            }
+            turns += 1;
+            assert!(turns < 10000, "busy turns failed to yield");
+            Poll::Ready(None)
+        })
+    })
+    .await;
+    shutdown.await.unwrap();
+    assert!(polls >= 2 && turns > polls, "turns={turns}, polls={polls}");
+}

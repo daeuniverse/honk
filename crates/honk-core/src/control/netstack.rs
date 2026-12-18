@@ -2393,17 +2393,28 @@ impl PacketDriver {
 
     /// Rearm after the last emission or disposal, preserving any unserviced mutation.
     pub(crate) fn finish_turn(&mut self, cx: &mut Context<'_>, now: Instant) {
+        self.finish_scan(cx, now, false);
+    }
+
+    // Only callers that synchronously consume the continuation may skip the wake.
+    #[cfg(packet_datapath)]
+    #[must_use]
+    pub(crate) fn finish_tun_turn(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+        self.finish_scan(cx, now, true)
+    }
+
+    fn finish_scan(&mut self, cx: &mut Context<'_>, now: Instant, inline: bool) -> bool {
         #[cfg(target_os = "linux")]
         if let Some(owner) = &mut self.local {
             self.deadline = owner.finish_turn(&self.scope, cx, now);
-            return;
+            return false;
         }
         let shared = &self.scope.0;
         let mut state = shared.inner.lock();
         let inner = state.active_mut().expect("shared driver");
         if inner.custody.rights != Rights::Driven {
             self.deadline = None;
-            return;
+            return false;
         }
         if inner.turn_needs_scan.is_none() {
             register(&mut inner.output_waker, cx.waker());
@@ -2424,7 +2435,7 @@ impl PacketDriver {
             self.deadline = None;
             shared.owner_wake.notify_one();
             resume_wake_panic(wakes);
-            return;
+            return false;
         }
         inner.output_waker = armed;
         register(&mut inner.output_waker, cx.waker());
@@ -2449,12 +2460,13 @@ impl PacketDriver {
                 .tun_direct
                 .as_ref()
                 .is_some_and(|bindings| !bindings.ready.is_empty());
-        if rescan {
+        if rescan && !inline {
             let wake = inner.output_waker.take().expect("armed driving device");
             drop(state);
             wake.wake();
         }
         resume_wake_panic(wakes);
+        rescan
     }
 
     /// Emit into an already-reserved L3 frame, only after older CPU work of this class.

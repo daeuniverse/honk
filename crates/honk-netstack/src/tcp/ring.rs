@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::budget::MemoryBudget;
 
@@ -33,9 +34,18 @@ pub fn clamp_chunk(chunk: usize) -> usize {
     chunk.clamp(MIN_CHUNK, MAX_CHUNK)
 }
 
-/// Free chunks kept for reuse at most, so a bulk flow does not return a chunk to the allocator and
-/// take one back for every 16 KiB. An idle pool keeps one (see `free`).
+/// Transparent pools cap spares by bytes and briefly retain them across drains.
 const FREE_CACHE: usize = 256;
+const CACHE_GRACE: Duration = Duration::from_millis(100);
+
+fn cache_limit(chunk: usize, transparent: bool) -> usize {
+    if transparent {
+        FREE_CACHE.min(FREE_CACHE * TRANSPARENT_CHUNK / chunk)
+    } else {
+        FREE_CACHE
+    }
+}
+
 /// Chunk-list slots an emptied ring keeps, so a flow draining a few chunks per batch does not
 /// reallocate its list each time; a ring that once held a whole window gives the rest back.
 const KEEP_SLOTS: usize = 4;
@@ -98,6 +108,9 @@ pub type Chunk = Box<[u8]>;
 pub struct Pool {
     chunk: usize,
     free: Vec<Chunk>,
+    cache_limit: usize,
+    cache_clock: Option<Instant>,
+    idle_until: Option<Instant>,
     shared_limit: usize,
     shared_used: usize,
     local_release_epoch: u64,
@@ -122,6 +135,9 @@ impl Pool {
         Pool {
             chunk: CHUNK,
             free: Vec::new(),
+            cache_limit: FREE_CACHE,
+            cache_clock: None,
+            idle_until: None,
             shared_limit: shared_limit_bytes,
             shared_used: 0,
             local_release_epoch: 0,
@@ -153,11 +169,11 @@ impl Pool {
         }
     }
 
-    pub fn overhead_bound(memory_limit: usize, chunk: usize) -> Option<usize> {
+    pub fn overhead_bound(memory_limit: usize, chunk: usize, transparent: bool) -> Option<usize> {
         if memory_limit > isize::MAX as usize || chunk == 0 {
             return None;
         }
-        let cache_chunks = FREE_CACHE.min(memory_limit / chunk);
+        let cache_chunks = cache_limit(chunk, transparent).min(memory_limit / chunk);
         let cache_bytes = cache_chunks.checked_mul(chunk)?;
         crate::budget::collection_peak::<Chunk>(FREE_CACHE)?.checked_add(cache_bytes)
     }
@@ -166,6 +182,29 @@ impl Pool {
     pub fn with_chunk(mut self, chunk: usize) -> Pool {
         self.chunk = chunk;
         self
+    }
+
+    pub fn with_cache(mut self, transparent: bool, now: Instant) -> Self {
+        self.cache_limit = cache_limit(self.chunk, transparent);
+        self.cache_clock = transparent.then_some(now);
+        self
+    }
+
+    // Stamp operations that can return chunks, including rollback in SendSpare::drop.
+    pub fn at(&mut self, now: Instant) -> &mut Self {
+        if let Some(clock) = &mut self.cache_clock {
+            *clock = now;
+        }
+        self
+    }
+
+    pub fn idle_deadline(&self) -> Option<Instant> {
+        self.idle_until
+    }
+
+    pub fn trim_idle(&mut self) {
+        self.free.truncate(1);
+        self.idle_until = None;
     }
 
     pub fn chunk(&self) -> usize {
@@ -285,6 +324,14 @@ impl Pool {
     /// With a budget, this pool owes exactly its floors and shared reservations.
     #[cfg(feature = "fuzz-checks")]
     pub fn check_held(&self, floors: usize) {
+        assert!(self.free.len() <= self.cache_limit);
+        assert!(self.free.capacity() <= FREE_CACHE);
+        assert!(self.allocated_bytes() <= self.total_limit);
+        assert_eq!(
+            self.idle_until.is_some(),
+            self.live == 0 && self.free.len() > 1
+        );
+        assert!(floors != 0 || self.free.len() <= 1);
         if self.budget.is_some() {
             assert_eq!(
                 self.held,
@@ -299,8 +346,15 @@ impl Pool {
 
     pub fn metadata_grow(&mut self, bytes: usize) {
         self.metadata += bytes;
+        self.reclaim_spares();
+    }
+
+    fn reclaim_spares(&mut self) {
         while self.allocated_bytes() > self.total_limit && !self.free.is_empty() {
             self.free.pop();
+        }
+        if self.free.len() <= 1 {
+            self.idle_until = None;
         }
         debug_assert!(self.allocated_bytes() <= self.total_limit);
     }
@@ -310,6 +364,7 @@ impl Pool {
     }
 
     pub fn alloc(&mut self) -> Chunk {
+        self.idle_until = None;
         self.live += 1;
         self.free
             .pop()
@@ -318,14 +373,19 @@ impl Pool {
 
     pub fn free(&mut self, chunk: Chunk) {
         self.live -= 1;
-        // While anything is in use, bursts (a write of 64 packets, then its ACK) refill from the
-        // cache. A pool with nothing in use keeps one spare, the chunk a request/response flow
-        // takes back on its next segment, and returns the rest to the allocator.
-        let cap = if self.live == 0 { 1 } else { FREE_CACHE };
-        if self.free.len() < cap {
+        if self.live == 0 && self.cache_clock.is_none() && !self.free.is_empty() {
+            self.trim_idle();
+            return;
+        }
+        if self.free.len() < self.cache_limit {
             self.free.push(chunk);
         }
-        self.free.truncate(cap);
+        if self.allocated_bytes() > self.total_limit {
+            self.reclaim_spares();
+        }
+        if self.live == 0 && self.free.len() > 1 {
+            self.idle_until = self.cache_clock.map(|now| now + CACHE_GRACE);
+        }
     }
 }
 
@@ -955,16 +1015,42 @@ mod tests {
     }
 
     #[test]
+    fn transparent_free_cache_is_byte_bounded_even_with_large_chunks() {
+        let now = Instant::now();
+        for chunk in [TRANSPARENT_CHUNK, CHUNK, 17000, MAX_CHUNK] {
+            let limit = 2 << 20;
+            let mut pool = Pool::with_limits(limit, limit)
+                .with_chunk(chunk)
+                .with_cache(true, now);
+            let chunks: Vec<_> = (0..limit / chunk).map(|_| pool.alloc()).collect();
+            for c in chunks {
+                pool.free(c);
+            }
+            let bound = Pool::overhead_bound(limit, chunk, true).unwrap();
+            assert_eq!(pool.free.len(), (1 << 20) / chunk);
+            assert!(pool.free.capacity() * size_of::<Chunk>() + pool.allocated_bytes() <= bound);
+            assert_eq!(
+                bound,
+                pool.allocated_bytes() + 3 * FREE_CACHE * size_of::<Chunk>()
+            );
+            pool.metadata_grow(limit - chunk);
+            assert_eq!(pool.allocated_bytes(), limit);
+            assert_eq!(pool.free.len(), 1);
+            assert!(pool.idle_deadline().is_none());
+        }
+    }
+
+    #[test]
     fn accounted_pool_funds_free_cache_storage() {
         let cache_peak = 3 * FREE_CACHE * size_of::<Chunk>();
-        let bound = |limit| Pool::overhead_bound(limit, TRANSPARENT_CHUNK);
+        let bound = |limit| Pool::overhead_bound(limit, TRANSPARENT_CHUNK, true);
         for limit in [8 << 20, 48 << 20] {
             assert_eq!(bound(limit), Some((1 << 20) + cache_peak));
         }
         assert_eq!(bound(512 << 10), Some((512 << 10) + cache_peak));
         assert_eq!(bound(10 << 10), Some((8 << 10) + cache_peak));
         assert_eq!(bound(usize::MAX), None);
-        assert_eq!(Pool::overhead_bound(0, 0), None);
+        assert_eq!(Pool::overhead_bound(0, 0, true), None);
     }
 
     #[test]

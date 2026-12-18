@@ -19,6 +19,18 @@ fn response_frame(
     metadata_frame(metadata, payload).unwrap()
 }
 
+async fn read_frame<R: AsyncRead + Unpin>(wire: &mut R) -> io::Result<IncomingFrame> {
+    let mut scratch = [0; MAX_METADATA];
+    let f = codec::read_frame(wire, &mut scratch).await?;
+    Ok(IncomingFrame {
+        metadata: Bytes::copy_from_slice(f.metadata),
+        id: f.id,
+        status: f.status,
+        options: f.options,
+        payload: f.payload,
+    })
+}
+
 async fn read_wire_frame<R: AsyncRead + Unpin>(wire: &mut R) -> IncomingFrame {
     read_frame(wire).await.unwrap()
 }

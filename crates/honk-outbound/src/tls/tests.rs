@@ -118,7 +118,7 @@ fn server_cert() -> (String, String) {
     (cert.pem(), key.serialize_pem())
 }
 
-fn spawn_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Vec<u8>>) {
+fn server_acceptor(cert_pem: &str, key_pem: &str) -> SslAcceptor {
     let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     acceptor
         .set_certificate(&X509::from_pem(cert_pem.as_bytes()).unwrap())
@@ -126,7 +126,11 @@ fn spawn_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Vec<u
     acceptor
         .set_private_key(&PKey::private_key_from_pem(key_pem.as_bytes()).unwrap())
         .unwrap();
-    let acceptor = acceptor.build();
+    acceptor.build()
+}
+
+fn spawn_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Vec<u8>>) {
+    let acceptor = server_acceptor(cert_pem, key_pem);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
@@ -230,14 +234,7 @@ async fn xhttp_tls_rejects_missing_h2_but_raw_tls_preserves_no_alpn() {
 
 /// Like `spawn_server`, but returns the SNI the client offered (`None` if absent).
 fn spawn_sni_server(cert_pem: &str, key_pem: &str) -> (u16, thread::JoinHandle<Option<String>>) {
-    let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
-    acceptor
-        .set_certificate(&X509::from_pem(cert_pem.as_bytes()).unwrap())
-        .unwrap();
-    acceptor
-        .set_private_key(&PKey::private_key_from_pem(key_pem.as_bytes()).unwrap())
-        .unwrap();
-    let acceptor = acceptor.build();
+    let acceptor = server_acceptor(cert_pem, key_pem);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
@@ -839,4 +836,99 @@ async fn ws_ipv6_ip_san() -> anyhow::Result<()> {
         assert_eq!(peer.join().unwrap(), None);
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn buffered_tls_records_share_one_carrier_read_and_preserve_fd() {
+    use std::os::fd::{AsFd, AsRawFd};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (cert, key) = server_cert();
+    let acceptor = server_acceptor(&cert, &key);
+    let connector = build_connector(&test_node()).unwrap();
+    let (client, server) = tokio::io::duplex(65536);
+    let (read, write) = tokio::io::split(client);
+    let (read, stats) = crate::test_support::stream_frame::observed_read(read);
+    let (client, server) = tokio::join!(
+        connector.connect("localhost", tokio::io::join(read, write)),
+        tokio_boring::accept(&acceptor, server)
+    );
+    let mut stream = BatchRead::new(client.unwrap());
+    let mut server = server.unwrap();
+    for seq in 0..4 {
+        server.write_all(&[seq; 4096]).await.unwrap();
+    }
+    server.flush().await.unwrap();
+    let mut burst = vec![0; 16384];
+    stats.polls.store(0, Ordering::Relaxed);
+    stream.read_exact(&mut burst).await.unwrap();
+    for (i, data) in burst.as_chunks::<4096>().0.iter().enumerate() {
+        assert!(data.iter().all(|&b| b == i as u8));
+    }
+    assert_eq!(
+        stats.polls.load(Ordering::Relaxed),
+        1,
+        "queued TLS records need one carrier read"
+    );
+    let (port, peer) = spawn_server(&cert, &key);
+    let tls = loopback_connect(&test_node(), false, port).await.unwrap();
+    let fd = tls.get_ref().get_ref().as_fd().as_raw_fd();
+    let proxy = crate::proxy::ProxyStream::new(
+        Box::new(BatchRead::new(tls)),
+        "127.0.0.1:443".parse().unwrap(),
+        None,
+    );
+    assert_eq!(proxy.borrowed_fd().unwrap().as_raw_fd(), fd);
+    drop(proxy);
+    peer.join().unwrap();
+
+    // Embedders can supply an ordinary tokio-boring stream directly.
+    let (port, peer) = spawn_server(&cert, &key);
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let fd = tcp.as_raw_fd();
+    let bare = tokio_boring::connect(connector.configuration(None).unwrap(), "localhost", tcp)
+        .await
+        .unwrap();
+    let proxy =
+        crate::proxy::ProxyStream::new(Box::new(bare), "127.0.0.1:443".parse().unwrap(), None);
+    assert_eq!(proxy.borrowed_fd().unwrap().as_raw_fd(), fd);
+    drop(proxy);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn record_promotion_waits_for_a_drained_pair_of_full_reads() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    const N: usize = 18 * 1024 + 5;
+    let (mut send, recv) = tokio::io::duplex(128 << 10);
+    let mut read = RecordReads::Buffered.wrap(recv);
+    send.write_all(&vec![1; N + 5]).await.unwrap();
+    assert_eq!(read.read_u8().await.unwrap(), 1);
+    assert_eq!(read.buffer().len(), N - 1);
+    read.consume(N - 1);
+    assert_eq!(read.fill_buf().await.unwrap(), &[1; 5]);
+    read.consume(5);
+    for value in [2, 3] {
+        assert!(futures_util::poll!(std::pin::pin!(read.fill_buf())).is_pending());
+        send.write_all(&vec![value; N]).await.unwrap();
+        if value == 3 {
+            // Leave another record queued so premature promotion is observable.
+            send.write_all(&vec![4; N]).await.unwrap();
+        }
+        assert_eq!(read.fill_buf().await.unwrap().len(), N);
+        read.consume(1);
+        assert_eq!(read.fill_buf().await.unwrap(), vec![value; N - 1]);
+        read.consume(N - 1);
+    }
+    for (value, remaining) in [(4, 65536 - N), (5, 65536)] {
+        send.write_all(&vec![value; remaining]).await.unwrap();
+        assert_eq!(read.fill_buf().await.unwrap(), vec![value; 65536]);
+        read.consume(65536);
+    }
+    let mut exact = RecordReads::Exact.wrap(&b"header-tail"[..]);
+    let mut head = [0; 6];
+    exact.read_exact(&mut head).await.unwrap();
+    assert_eq!(exact.get_ref(), &b"-tail".as_slice());
+    assert!(exact.buffer().is_empty());
 }

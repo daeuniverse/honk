@@ -1,10 +1,10 @@
 use super::codec::{end_frame, keep_tcp_frame, new_tcp_frame, udp_frame};
 use super::{
     Arc, AsyncRead, AsyncReadWrite, AsyncWrite, AtomicBool, Buf, CarrierWriter,
-    ChildCancellationGuard, ChildSink, Context, Datagram, Failure, Future, MAX_TCP_CHUNK,
-    ManagedSession, Mutex, OpenError, Ordering, PacketTransport, Pin, Poll, QueuedPayload, ReadBuf,
-    SessionPermit, SocketAddr, TCP_QUEUE_CAPACITY, UDP_QUEUE_CAPACITY, UdpDestination,
-    VlessCoolSession, WriterCommand, connect, io, mpsc,
+    ChildCancellationGuard, ChildSink, Context, Failure, Future, MAX_TCP_CHUNK, ManagedSession,
+    Mutex, OpenError, Ordering, PacketTransport, Pin, Poll, QueuedPayload, ReadBuf, SessionPermit,
+    SocketAddr, TCP_QUEUE_CAPACITY, UdpDestination, UdpQueue, VlessCoolSession, WriterCommand,
+    connect, io, mpsc,
 };
 use crate::proxy::{PacketSend, PacketSlots, RecvUdpFuture, SendUdpFuture};
 
@@ -369,42 +369,18 @@ impl Drop for UdpSendCancellationGuard<'_> {
     }
 }
 
-struct UdpReadState {
-    rx: mpsc::Receiver<Datagram>,
-    pending: Option<Datagram>,
-}
-
-impl UdpReadState {
-    fn take(&mut self, buf: &mut [u8]) -> io::Result<Option<(usize, SocketAddr)>> {
-        let Some(packet) = self.pending.take().or_else(|| self.rx.try_recv().ok()) else {
-            return Ok(None);
-        };
-        let n = packet.payload.len();
-        let Some(out) = buf.get_mut(..n) else {
-            self.pending = Some(packet);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "XUDP datagram exceeds receive buffer",
-            ));
-        };
-        out.copy_from_slice(&packet.payload);
-        Ok(Some((n, packet.peer)))
-    }
-}
-
 /// One concrete XUDP logical child with a single receive owner and serialized sends.
 pub struct VlessXudpTransport {
     pub(super) session: Arc<VlessCoolSession>,
     pub(super) id: u16,
     writer: CarrierWriter,
     pub(super) write: tokio::sync::Mutex<UdpWriteState>,
-    read: tokio::sync::Mutex<UdpReadState>,
+    queue: Arc<UdpQueue>,
     failure: Arc<Mutex<Option<Failure>>>,
     ended: Arc<AtomicBool>,
     target: SocketAddr,
     target_domain: Option<Arc<str>>,
     reply_ports: AtomicBool,
-    destination: Arc<Mutex<Option<UdpDestination>>>,
     global_id: [u8; 8],
     _permit: SessionPermit<VlessCoolSession>,
 }
@@ -468,7 +444,7 @@ impl VlessXudpTransport {
             .writer
             .send_with_admission(frame, true, admitted, || {
                 if first {
-                    *self.destination.lock() = Some(UdpDestination {
+                    let _ = self.queue.destination.set(UdpDestination {
                         peer: target,
                         target_domain: target_domain.map(Arc::<str>::from),
                         hopping: self.reply_ports.load(Ordering::Relaxed),
@@ -521,6 +497,8 @@ impl VlessXudpTransport {
 impl Drop for VlessXudpTransport {
     fn drop(&mut self) {
         self.session.remove_child(self.id);
+        // Also release an unread final packet if END already detached this child.
+        self.queue.close(false);
         let Ok(state) = self.write.try_lock() else {
             return;
         };
@@ -597,34 +575,24 @@ impl PacketTransport for VlessXudpTransport {
     }
 
     fn receive<'a>(&'a self, mut slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
-        RecvUdpFuture::new(async move {
-            let mut reader = self.read.lock().await;
-            if reader.pending.is_none() {
-                reader.pending = Some(
-                    std::future::poll_fn(|cx| reader.rx.poll_recv(cx))
-                        .await
-                        .ok_or_else(|| {
-                            self.failure.lock().as_ref().map_or_else(
-                                || {
-                                    io::Error::new(
-                                        io::ErrorKind::ConnectionAborted,
-                                        "XUDP logical connection closed",
-                                    )
-                                },
-                                Failure::io,
-                            )
-                        })?,
-                );
-            }
-            let first = reader.take(slots.first()?)?.expect("pending XUDP packet");
-            Ok(slots.tail(first, |out| reader.take(out)))
-        })
+        RecvUdpFuture::new(std::future::poll_fn(move |cx| {
+            let batch = std::task::ready!(self.queue.poll(cx, &mut slots))?;
+            Poll::Ready(batch.ok_or_else(|| {
+                self.failure.lock().as_ref().map_or_else(
+                    || {
+                        io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "XUDP logical connection closed",
+                        )
+                    },
+                    Failure::io,
+                )
+            }))
+        }))
     }
 
     fn receive_backlog(&self) -> bool {
-        self.read
-            .try_lock()
-            .is_ok_and(|r| r.pending.is_some() || !r.rx.is_empty())
+        self.queue.pending()
     }
 }
 
@@ -643,18 +611,16 @@ async fn open_udp_with_id(
         ))));
     }
     let target_domain = target_domain.map(Arc::<str>::from);
-    let (tx, rx) = mpsc::channel(UDP_QUEUE_CAPACITY);
+    let queue = UdpQueue::new(session.receive_budget.clone());
     let failure = Arc::new(Mutex::new(None));
     let ended = Arc::new(AtomicBool::new(false));
-    let destination = Arc::new(Mutex::new(None));
     session
         .insert_child(
             id,
             ChildSink::Udp {
-                tx,
+                queue: queue.clone(),
                 failure: Arc::clone(&failure),
                 ended: Arc::clone(&ended),
-                destination: Arc::clone(&destination),
             },
         )
         .map_err(|error| OpenError::Session(anyhow::Error::new(error)))?;
@@ -666,13 +632,12 @@ async fn open_udp_with_id(
             started: false,
             poisoned: false,
         }),
-        read: tokio::sync::Mutex::new(UdpReadState { rx, pending: None }),
+        queue,
         failure,
         ended,
         target,
         target_domain,
         reply_ports: AtomicBool::new(false),
-        destination,
         global_id,
         _permit: permit,
     }))
@@ -763,7 +728,7 @@ mod tests {
                 rx.try_recv(),
                 Err(mpsc::error::TryRecvError::Empty)
             ));
-            assert!(udp.destination.lock().is_none());
+            assert!(udp.queue.destination.get().is_none());
             assert!(udp.source_send_usable().await);
 
             let other = "127.0.0.1:5354".parse().unwrap();

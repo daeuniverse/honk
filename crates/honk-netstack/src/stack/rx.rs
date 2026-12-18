@@ -374,7 +374,7 @@ impl Stack {
             };
             self.cache = Some((tuple, id));
             if let Some(Flow::Tcp(t)) = slot.flow.as_mut() {
-                let input = t.input(now, &h, &seg[off..], gso, &mut self.pool);
+                let input = t.input(now, &h, &seg[off..], gso, self.pool.at(now));
                 if REPORT && input.accepted {
                     report.outcome = ReceiveOutcome::TcpAccepted(id);
                 }

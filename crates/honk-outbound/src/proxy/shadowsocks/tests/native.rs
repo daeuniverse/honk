@@ -10,6 +10,8 @@ use std::sync::Weak;
 use tokio::net::UdpSocket;
 
 thread_local! {
+    #[cfg(target_os = "linux")]
+    pub(in crate::proxy::shadowsocks) static REFUSE_GSO: Cell<Option<usize>> = const { Cell::new(None) };
     // A test may inspect the exact socket/session returned through the erased registry interface.
     static PREPARED: RefCell<Option<Weak<SsUdpTransport>>> = const { RefCell::new(None) };
 }
@@ -475,4 +477,156 @@ async fn rx_mixed_batch_keeps_tail() {
     ]) {
         assert_eq!(slot.take_packet().unwrap(), data.map(|p| (p, w.target)));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn gso_refusal_is_sticky_only_for_this_transport() {
+    let (method, key) = METHODS_2022[0];
+    REFUSE_GSO.set(Some(0));
+    for attempts in 1..=2 {
+        let w = Wire::new(method, key, "127.0.0.1:0", 443).await;
+        let peer = Peer2022::new(method);
+        for first in [0u8, 2, 4] {
+            assert_eq!(w.send(&[&[first], &[first + 1]]).await.unwrap(), 2);
+            for id in [first, first + 1] {
+                let packet = peer.open(&w.frame().await.0);
+                assert_eq!(packet.packet_id, u64::from(id));
+                assert_eq!(packet.rest[7..], [id]);
+            }
+        }
+        assert_eq!(REFUSE_GSO.get(), Some(attempts));
+    }
+    REFUSE_GSO.set(None);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn segmented_batch_preserves_ids_replay_and_unread_tail() {
+    use honk_io::udp::BackendKind;
+    for (method, key) in METHODS_2022 {
+        let w = Wire::new(method, key, "127.0.0.1:0", 443).await;
+        let peer = Peer2022::new(method);
+        assert_eq!(w.send(&[b"a", b"b", b"c"]).await.unwrap(), 3);
+        let (first, from) = w.frame().await;
+        let client = peer.open(&first).session_id;
+        for (id, frame) in [first, w.frame().await.0, w.frame().await.0]
+            .iter()
+            .enumerate()
+        {
+            let p = peer.open(frame);
+            assert_eq!(
+                (p.session_id, p.packet_id, p.rest[7]),
+                (client, id as u64, b'a' + id as u8)
+            );
+        }
+        assert!(!w.exact.gro.active());
+        let gro = w.exact.gro.enable(&w.exact.socket);
+        let addr = wire_addr(w.target);
+        let seal = |id| peer.seal(client, 1, id, &addr, &[id as u8]);
+        let mut corrupt = seal(1);
+        *corrupt.last_mut().unwrap() ^= 1;
+        let frames = [
+            seal(0),
+            seal(0),
+            corrupt,
+            seal(1),
+            seal(2),
+            seal(3),
+            seal(4),
+        ];
+        let mut gso = true;
+        let sent = BackendKind::Epoll
+            .send_segmented(
+                &w.remote,
+                &from.into(),
+                &frames.concat(),
+                frames[0].len() as u16,
+                &mut gso,
+            )
+            .unwrap();
+        assert_eq!(sent, frames.len());
+        let mut slots = [DatagramSlot::new(256), DatagramSlot::new(256)];
+        for (turn, want) in [[Some(0), None], [None, Some(1)], [Some(2), Some(3)]]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(w.receive(&mut slots).await, 2);
+            for (slot, value) in slots.iter_mut().zip(want) {
+                assert_eq!(
+                    slot.take_packet().unwrap(),
+                    value.as_ref().map(|b| (std::slice::from_ref(b), w.target))
+                );
+            }
+            assert!(w.transport.receive_backlog(), "turn {turn}");
+            if gro && gso {
+                assert!(w.exact.gro.pending(), "tail must be in transport custody");
+            }
+        }
+        let mut last = [0];
+        assert_eq!(
+            tokio::time::timeout(STEP, w.transport.recv_packet(&mut last))
+                .await
+                .unwrap()
+                .unwrap(),
+            (1, w.target)
+        );
+        assert_eq!(last, [4]);
+        assert!(!w.transport.receive_backlog());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn full_receive_hint_is_one_shot_and_only_bulk_tunes_the_socket() {
+    use crate::util::receive_limits::{read, rmem_max};
+    use honk_io::udp::MAX_RECEIVE;
+    let (method, key) = METHODS_2022[0];
+    let w = Wire::new(method, key, "127.0.0.1:0", 443).await;
+    let (_, from) = w.start(&Peer2022::new(method)).await;
+    let credit = Arc::new((
+        honk_netstack::MemoryBudget::new(1).reserve(1).unwrap(),
+        None,
+    ));
+    let sock = socket2::SockRef::from(&w.exact.socket);
+    sock.set_recv_buffer_size(16384).unwrap();
+    let initial = sock.recv_buffer_size().unwrap();
+    for n in [1, MAX_RECEIVE / 2] {
+        w.transport.receive_batch_width(n, &credit);
+        assert_eq!(sock.recv_buffer_size().unwrap(), initial);
+    }
+    let width = w.transport.receive_batch_width(MAX_RECEIVE, &credit);
+    let bulk = sock.recv_buffer_size().unwrap();
+    assert!(bulk >= initial);
+    if rmem_max(read).is_some_and(|n| n > initial as u64) {
+        assert!(bulk > initial);
+    }
+    sock.set_recv_buffer_size(16384).unwrap();
+    w.transport.receive_batch_width(MAX_RECEIVE, &credit);
+    assert_eq!(sock.recv_buffer_size().unwrap(), initial);
+    let mut slots: Vec<_> = (0..width).map(|_| DatagramSlot::new(256)).collect();
+    let records = if w.exact.gro.active() {
+        MAX_RECEIVE / 2 - 1
+    } else {
+        width
+    };
+    for consume in [true, false] {
+        for _ in 0..records {
+            w.remote.send_to(b"bad", from).await.unwrap();
+        }
+        assert_eq!(w.receive(&mut slots).await, records);
+        assert!(!w.transport.receive_backlog());
+        if consume {
+            assert!(w.transport.continue_receive_burst());
+        } else {
+            assert!(
+                futures_util::poll!(std::pin::pin!(w.transport.recv_packets(&mut slots)))
+                    .is_pending()
+            );
+        }
+        assert!(!w.transport.continue_receive_burst());
+    }
+    w.remote.send_to(b"bad", from).await.unwrap();
+    assert_eq!(w.receive(&mut slots).await, 1);
+    assert!(!w.transport.continue_receive_burst());
 }

@@ -30,9 +30,8 @@ async fn graceful_close_delivers_output_queued_after_the_last_pull() {
     late_turn_output(true).await;
 }
 
-async fn late_turn_output(graceful_close: bool) {
-    let now = Instant::now();
-    let (scope, owner) = PacketScope::new(
+fn two_frame_scope(now: Instant) -> (PacketScope, PacketOwner) {
+    PacketScope::new(
         config(),
         MemoryBudget::new(32 << 20),
         RuntimeLimits {
@@ -41,7 +40,12 @@ async fn late_turn_output(graceful_close: bool) {
         },
         now,
     )
-    .unwrap();
+    .unwrap()
+}
+
+async fn late_turn_output(graceful_close: bool) {
+    let now = Instant::now();
+    let (scope, owner) = two_frame_scope(now);
     let mut driver = owner.hand_off();
     let wakes = Arc::new(DeviceWakes(AtomicUsize::new(0)));
     let waker = Waker::from(Arc::clone(&wakes));
@@ -1878,4 +1882,111 @@ async fn auxiliary_rebind_waits_for_output_and_invalidates_retained_senders() {
     assert_eq!(root.used(), 4 << 20);
     drop(record);
     assert_eq!(root.used(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tun_rescan_continues_inline_and_rearms_later_producers() {
+    let now = Instant::now();
+    let (scope, owner) = two_frame_scope(now);
+    let mut driver = owner.hand_off();
+    let wakes = Arc::new(DeviceWakes(0.into()));
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    let client = "10.0.0.2:40000".parse().unwrap();
+    let sender = scope.datagram_sender("203.0.113.9:53".parse().unwrap());
+    driver.begin_turn(now);
+    for class in [TxClass::Control, TxClass::Bulk] {
+        while driver
+            .write_tun(now, class, |_, _, _| unreachable!())
+            .unwrap()
+            == TunOutput::Progress
+        {}
+    }
+    let producer = sender.clone();
+    tokio::spawn(async move { producer.send_to(b"late", client).await.unwrap() })
+        .await
+        .unwrap();
+    assert!(
+        driver.finish_tun_turn(&mut cx, now),
+        "late output must continue inline"
+    );
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        0,
+        "inline rescan must not self-wake"
+    );
+    sender.send_to(b"later", client).await.unwrap();
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        1,
+        "later producer lost its wake"
+    );
+    for data in [b"late".as_slice(), b"later"] {
+        let lease = exported(&mut driver, &mut cx, TxClass::Bulk).unwrap();
+        assert!(lease.packet().ends_with(data));
+        lease.release();
+    }
+    scope.shutdown(true);
+    driver.finish_turn(&mut cx, now);
+    assert!(owner.reclaim().await);
+}
+
+#[cfg(packet_datapath)]
+#[tokio::test]
+async fn queued_tun_emit_unlocks_and_restores_the_original_lease() {
+    let now = Instant::now();
+    let (scope, owner) = two_frame_scope(now);
+    let mut driver = owner.hand_off();
+    let client = "10.0.0.2:40000".parse().unwrap();
+    let sender = scope.datagram_sender("203.0.113.9:53".parse().unwrap());
+    sender.send_to(b"first", client).await.unwrap();
+    sender.send_to(b"second", client).await.unwrap();
+    let mut check = |tail: &[u8], result| {
+        driver.write_tun(now, TxClass::Bulk, |packet, _, _| {
+            assert!(packet.ends_with(tail));
+            let state = scope
+                .0
+                .inner
+                .try_lock()
+                .expect("queued write held scope lock");
+            assert_eq!(state.active().unwrap().exported_cpu, [0, 1]);
+            drop(state);
+            match result {
+                None => panic!("sink panic"),
+                Some(Ok(())) => Ok(()),
+                Some(Err(kind)) => Err(io::Error::from(kind)),
+            }
+        })
+    };
+    for kind in [
+        io::ErrorKind::WouldBlock,
+        io::ErrorKind::Interrupted,
+        io::ErrorKind::BrokenPipe,
+    ] {
+        assert!(matches!(check(b"first", Some(Err(kind))), Err(e) if e.kind() == kind));
+    }
+    assert!(catch_unwind(AssertUnwindSafe(|| check(b"first", None))).is_err());
+    assert!(matches!(
+        check(b"first", Some(Ok(()))),
+        Ok(TunOutput::Packet(_))
+    ));
+    assert!(matches!(
+        check(b"second", Some(Ok(()))),
+        Ok(TunOutput::Packet(_))
+    ));
+    sender.send_to(b"abort", client).await.unwrap();
+    assert!(
+        driver
+            .write_tun(now, TxClass::Bulk, |_, _, _| {
+                scope.shutdown(true);
+                Err(io::ErrorKind::WouldBlock.into())
+            })
+            .is_err()
+    );
+    let inner = scope.0.protocol().unwrap();
+    assert_eq!(inner.queued, 0);
+    assert_eq!(inner.exported_cpu, [0; 2]);
+    assert!(inner.frames.iter().all(Option::is_some));
+    assert_eq!(inner.ledger.outstanding_tx().count(), 0);
 }

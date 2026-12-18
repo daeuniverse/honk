@@ -180,12 +180,6 @@ impl ForeignReplySockets {
         drop(old);
     }
 
-    /// A one-endpoint pool for driver tests built without a `UdpEndpointPool`.
-    #[cfg(test)]
-    pub(super) fn for_one_endpoint() -> Arc<Self> {
-        Arc::new(Self::new(1, Arc::new(SystemUdpReplySocketFactory)))
-    }
-
     /// Cached peers, least recently used first.
     #[cfg(test)]
     pub(super) fn cached(&self) -> Vec<(ScopeId, SocketAddr)> {

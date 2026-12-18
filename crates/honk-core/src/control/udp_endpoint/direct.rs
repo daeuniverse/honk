@@ -48,7 +48,7 @@ impl Buffers {
         slots: usize,
     ) -> Option<BatchGrant> {
         let waiters = slots.checked_mul(size_of::<Waker>())?;
-        [BUFFERS, 4, 1].into_iter().find_map(|count| {
+        [BUFFERS, 8, 4, 1].into_iter().find_map(|count| {
             BatchGrant::reserve(
                 |n| reserve_with_cap(budget, cap, n),
                 count,
@@ -242,8 +242,7 @@ impl Queue {
         let Some(memory) = reserve_with_cap(
             &self.budget,
             pool.live_cap.as_ref(),
-            DirectUdpFlow::memory_bytes()
-                + (usize::from(self.rx_buffers) - BUFFERS) * size_of::<Buffer>()
+            DirectUdpFlow::memory_bytes(usize::from(self.rx_buffers))
                 + size_of::<Socket>()
                 + size_of::<Signal>()
                 + if self.backend == BackendKind::Epoll {

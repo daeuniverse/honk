@@ -5,14 +5,14 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use honk_io::udp::{BackendKind, Buffer, MAX_RECEIVE};
+use honk_io::udp::{BackendKind, Buffer};
 use parking_lot::Mutex;
 
 use socket2::SockAddr;
 use tokio::io::Interest;
 
 /// Messages per `recvmmsg`; with GRO each may carry up to 64 datagrams.
-pub(super) const RX_MSGS: usize = MAX_RECEIVE;
+pub(super) const RX_MSGS: usize = 8;
 /// Kernel UDP GSO limits a send to 64 segments and 65535 payload bytes.
 const MAX_GSO_SEGMENTS: usize = honk_netstack::MAX_USO_TX;
 const MAX_GSO_BYTES: usize = 65_000;

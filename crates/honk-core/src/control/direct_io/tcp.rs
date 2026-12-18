@@ -465,6 +465,17 @@ impl DirectReactor {
         Ok(self.has_pending_work())
     }
 
+    // Resuming the first epoll waiter sets kernel_ready speculatively. Resolve
+    // that hint here instead of forcing a whole TUN turn after a short read.
+    pub(crate) fn poll_remaining(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: Instant,
+    ) -> io::Result<bool> {
+        let events = self.ready.is_empty() && self.collect_events()? != 0;
+        Ok(self.poll_ready(cx)? || events || self.deadline().is_some_and(|at| at <= now))
+    }
+
     pub(crate) fn has_pending_work(&self) -> bool {
         matches!(
             self.epoll,

@@ -9,6 +9,9 @@ mod reclamation;
 mod scopes;
 mod score;
 
+#[cfg(target_os = "linux")]
+pub(super) mod burst;
+
 #[derive(Debug)]
 pub(super) struct BoundReplies(
     pub(super) std::collections::HashMap<(ScopeId, SocketAddr), std::net::UdpSocket>,
@@ -296,7 +299,7 @@ async fn run_endpoint_driver(
             endpoint,
             queue_rx,
             reply_socket: Arc::new(ReplySocket::untracked(ScopeId::HOST, reply_socket)),
-            foreign_replies: ForeignReplySockets::for_one_endpoint(),
+            pool: Arc::new(UdpEndpointPool::with_capacity_limit(1)),
             client_addr,
             client_dst,
             alive_set,
@@ -2510,7 +2513,7 @@ async fn local_reply_failures_do_not_become_upstream_failures() {
                     endpoint: Arc::clone(&endpoint),
                     queue_rx: lease.take_queue_receiver().unwrap(),
                     reply_socket: ReplySocket::loopback(ScopeId::HOST).await,
-                    foreign_replies: ForeignReplySockets::for_one_endpoint(),
+                    pool: Arc::new(UdpEndpointPool::with_capacity_limit(1)),
                     client_addr: client,
                     client_dst: relay,
                     alive_set: Arc::clone(&alive),
