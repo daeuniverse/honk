@@ -171,14 +171,19 @@ impl<const VNET: bool, T: AsRawFd, D: AsMut<[PacketDriver]> + AsRef<[PacketDrive
                             now,
                         )
                     })?;
-            let tx_now = Instant::now();
+            let direct_now = Instant::now();
             let mut direct_more = false;
             for driver in drivers.iter_mut() {
-                direct_more |= driver.service_tun_direct(cx, tx_now)?;
-                driver.begin_turn(tx_now)
+                direct_more |= driver.service_tun_direct(cx, direct_now)?;
             }
-            let write_more =
-                poll_outputs::<VNET, _>(io, drivers, &mut self.first_group, cx, tx_now, open)?;
+            let write_more = poll_outputs::<VNET, _>(
+                io,
+                drivers,
+                &mut self.first_group,
+                cx,
+                Instant::now(),
+                open,
+            )?;
             Ok(read_more || direct_more || write_more)
         })?;
         let deadline = drivers.iter().filter_map(PacketDriver::deadline).min();
@@ -307,7 +312,9 @@ impl<D: AsMut<[PacketDriver]> + AsRef<[PacketDriver]>> TunPump<false, OwnedFd, D
         let joined = self.endpoints.shutdown();
         tokio::pin!(joined);
         let result = poll_fn(|cx| {
-            service_turn(self.drivers.as_mut(), cx, Instant::now(), |_, _| Ok(false))?;
+            if service_turn(self.drivers.as_mut(), cx, Instant::now(), |_, _| Ok(false))? {
+                cx.waker().wake_by_ref();
+            }
             joined.as_mut().poll(cx)
         })
         .await;
@@ -369,10 +376,30 @@ pub(crate) fn service_turn(
     }
     let result = io(drivers, cx);
     // No materialization after the output pass: overdue work retains its next-turn deadline.
+    let mut rescan = false;
     for driver in drivers {
-        driver.finish_turn(cx, Instant::now());
+        if result.is_ok() {
+            rescan |= driver.finish_tun_turn(cx, Instant::now());
+        } else {
+            driver.finish_turn(cx, Instant::now());
+        }
     }
-    result
+    result.map(|more| more || rescan)
+}
+
+/// A ready None means another bounded turn. Pending already has a wake
+/// source; at budget exhaustion Tokio registers the continuation itself.
+#[cfg(target_os = "linux")]
+pub(super) fn poll_turns<T>(
+    cx: &mut Context<'_>,
+    mut turn: impl FnMut(&mut Context<'_>) -> Poll<Option<T>>,
+) -> Poll<T> {
+    loop {
+        if let Some(done) = std::task::ready!(turn(cx)) {
+            return Poll::Ready(done);
+        }
+        std::task::ready!(tokio::task::coop::poll_proceed(cx)).made_progress();
+    }
 }
 
 pub(super) fn poll_outputs<const VNET: bool, T: AsRawFd>(
@@ -430,6 +457,7 @@ pub(crate) fn write_output_turn<const VNET: bool>(
     open: impl Fn() -> bool,
     mut write: impl FnMut(&[u8], &[&[u8]], Transmit) -> io::Result<()>,
 ) -> io::Result<bool> {
+    let mut service_at = now;
     let mut attempts = 0;
     let mut bytes = 0;
     let mut more = false;
@@ -446,14 +474,19 @@ pub(crate) fn write_output_turn<const VNET: bool>(
             }
             // Bound failed syscalls and maintenance even on turns with no accepted bytes.
             attempts += 1;
-            match driver.write_tun(now, class, |header, parts, tx| {
+            match driver.write_tun(service_at, class, |header, parts, tx| {
                 if !open() {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 write(header, parts, tx)
             }) {
-                Ok(TunOutput::Packet(len)) => bytes += record_bytes::<VNET>(len),
-                Ok(TunOutput::Progress) => {}
+                Ok(TunOutput::Packet(len)) => {
+                    bytes += record_bytes::<VNET>(len);
+                    if attempts.is_multiple_of(4) {
+                        service_at = Instant::now().max(service_at);
+                    }
+                }
+                Ok(TunOutput::Progress) => service_at = Instant::now().max(service_at),
                 Ok(TunOutput::Idle) => continue 'groups,
                 Ok(TunOutput::Closed) if !open() => return Ok(true),
                 Ok(TunOutput::Closed) => {

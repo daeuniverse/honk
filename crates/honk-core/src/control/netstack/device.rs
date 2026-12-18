@@ -125,6 +125,41 @@ impl Inner {
     }
 }
 
+// Only the driver consumes this FIFO. While the sink runs, producers can append
+// and abort can discard the rest, but the outstanding lease pins its own slot.
+struct TunFrame<'a> {
+    scope: &'a PacketScope,
+    queued: Queued,
+    at: usize,
+    bytes: Option<Box<[u8]>>,
+    accepted: bool,
+}
+
+impl Drop for TunFrame<'_> {
+    fn drop(&mut self) {
+        let mut state = self.scope.0.inner.lock();
+        let inner = state.active_mut().expect("exclusive TUN driver");
+        if self.accepted || inner.custody.aborted {
+            inner.release_output(self.queued.into(), self.bytes.take());
+            inner.wake_credit_waiters();
+            return;
+        }
+
+        let index = inner.index(self.queued.lease);
+        inner.frames[index] = self.bytes.take();
+        inner.exported_cpu[usize::from(self.queued.class == TxClass::Bulk)] -= 1;
+        // Undo pop_at, including any older packets of the other class.
+        let core = &mut inner.protocol;
+        let len = core.queue.len();
+        core.head = (core.head + len - 1) % len;
+        for i in 0..self.at {
+            core.queue[(core.head + i) % len] = core.queue[(core.head + i + 1) % len].take();
+        }
+        core.queue[(core.head + self.at) % len] = Some(self.queued);
+        core.queued += 1;
+    }
+}
+
 impl PacketDriver {
     pub(crate) fn owner_scope(&self) -> &PacketScope {
         &self.scope
@@ -158,7 +193,7 @@ impl PacketDriver {
         more
     }
 
-    /// Write a single standalone TUN record with the exclusive scope lock held. The sink
+    /// Only borrowed stack output needs the scope lock during emission. The sink
     /// can only do synchronous device I/O and reports success after accepting the whole record.
     pub(crate) fn write_tun(
         &mut self,
@@ -183,15 +218,20 @@ impl PacketDriver {
             return Ok(inner.tun_idle(class_index));
         }
         if let Some(at) = inner.queue_offset(Some(class)) {
-            let queued =
-                inner.queue[(inner.head + at) % inner.queue.len()].expect("selected queued output");
-            let packet = inner.frames[inner.index(queued.lease)]
-                .as_ref()
-                .expect("queued frame owns storage");
-            emit(&packet[..queued.tx.len], &[], queued.tx)?;
             let queued = inner.pop_at(at);
-            inner.release(queued.into());
-            inner.wake_credit_waiters();
+            let index = inner.index(queued.lease);
+            inner.exported_cpu[class_index] += 1;
+            let mut frame = TunFrame {
+                scope: &self.scope,
+                queued,
+                at,
+                bytes: inner.frames[index].take(),
+                accepted: false,
+            };
+            drop(state);
+            let packet = frame.bytes.as_deref().expect("queued frame owns storage");
+            emit(&packet[..queued.tx.len], &[], queued.tx)?;
+            frame.accepted = true;
             return Ok(TunOutput::Packet(queued.tx.len));
         }
 

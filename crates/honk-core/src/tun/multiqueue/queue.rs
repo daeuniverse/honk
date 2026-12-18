@@ -307,15 +307,13 @@ impl QueueIo {
         if !turn.open() {
             return Ok(false);
         }
-        let tx_now = Instant::now();
-        let direct_more = driver.service_tun_direct(cx, tx_now)?;
-        driver.begin_turn(tx_now);
+        let direct_more = driver.service_tun_direct(cx, Instant::now())?;
         let write_more = poll_outputs::<true, _>(
             io,
             std::slice::from_mut(driver),
             &mut self.first_group,
             cx,
-            tx_now,
+            Instant::now(),
             || turn.open(),
         )?;
         Ok(inbox_more || read_more || direct_more || write_more)
