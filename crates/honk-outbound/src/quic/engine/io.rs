@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use honk_io::udp::{BackendKind, Buffer, MAX_RECEIVE, MAX_SEND};
+use honk_io::udp::{BackendKind, Buffer, MAX_SEND};
 use parking_lot::Mutex;
 use socket2::SockAddr;
 use tokio::io::{Interest, unix::AsyncFd};
@@ -15,6 +15,7 @@ use crate::proxy::{
     PacketErrorClass, PacketTransport, QuicSendAttempt, io_packet_rejection, packet_error_class,
 };
 
+const RX_MSGS: usize = 8;
 const MAX_RECV: usize = 64;
 const RECV_YIELD_EVERY: usize = 32;
 
@@ -140,7 +141,7 @@ impl DirectUdp {
         shared: &Shared,
         filter: Option<&Mutex<Box<dyn UdpFilter>>>,
     ) -> io::Result<()> {
-        let mut slots: [Buffer; MAX_RECEIVE] = std::array::from_fn(|_| Buffer::new(65535));
+        let mut slots: [Buffer; RX_MSGS] = std::array::from_fn(|_| Buffer::new(65535));
         let mut turn = 0;
         loop {
             let mut calls = 0;
