@@ -502,6 +502,7 @@ async fn overflow_preserves_data_before_fin() {
         session.dispatch_data(sid, vec![1]).await;
     }
     session.dispatch_data(sid, vec![9]).await;
+    assert!(session.overflow_has(sid));
     session.dispatch_fin(sid).await;
 
     let mut payload = vec![0; STREAM_QUEUE_CAP + 1];

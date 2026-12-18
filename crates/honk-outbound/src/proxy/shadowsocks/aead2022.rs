@@ -453,6 +453,70 @@ impl Ss2022UdpSession {
         }
     }
 
+    pub(super) fn tx_batch(
+        &self,
+    ) -> impl FnMut(&mut Vec<u8>, &[u8], u16, &[u8]) -> io::Result<()> + '_ {
+        let mut tx = self.tx.lock();
+        let now = unix_timestamp();
+        move |wire, socks, target_port, payload| {
+            let padding = Self::padding_len(target_port, payload.len());
+            reserve_frame(
+                wire,
+                self.header_len() + padding + socks.len() + TAG_LEN,
+                payload.len(),
+            )?;
+
+            let (packet_id, xnonce) = {
+                let id = tx.next_packet_id;
+                // A sealed but unsubmitted datagram spends its ID too. MAX never becomes a nonce.
+                tx.next_packet_id = id.checked_add(1).ok_or_else(|| {
+                    io::Error::other("Shadowsocks UDP session packet ID exhausted")
+                })?;
+                let nonce = tx.xof.as_mut().map(|xof| {
+                    let mut b = [0; UDP_XNONCE_SIZE];
+                    xof.fill(&mut b);
+                    b
+                });
+                (id, nonce)
+            };
+            let mut ids = [0; 16];
+            ids[..8].copy_from_slice(&self.session_id.to_be_bytes());
+            ids[8..].copy_from_slice(&packet_id.to_be_bytes());
+            let body;
+            let nonce: &[u8] = if let Some(xnonce) = &xnonce {
+                wire.extend_from_slice(xnonce);
+                body = wire.len();
+                wire.extend_from_slice(&ids);
+                xnonce
+            } else {
+                let mut header = ids;
+                self.blocks[0].encrypt(&mut header);
+                wire.extend_from_slice(&header);
+                for (block, hash) in self.blocks.iter().zip(&self.method.psk_hashes) {
+                    let mut eih = *hash;
+                    for (byte, id) in eih.iter_mut().zip(ids) {
+                        *byte ^= id;
+                    }
+                    block.encrypt(&mut eih);
+                    wire.extend_from_slice(&eih);
+                }
+                body = wire.len();
+                &ids[4..]
+            };
+            wire.push(HEADER_TYPE_CLIENT);
+            wire.extend_from_slice(&now.to_be_bytes());
+            wire.extend_from_slice(&(padding as u16).to_be_bytes());
+            wire.resize(wire.len() + padding, 0);
+            wire.extend_from_slice(socks);
+            wire.extend_from_slice(payload);
+            wire.resize(wire.len() + TAG_LEN, 0);
+            self.cipher
+                .seal_in_place(nonce, &mut wire[body..], &[])
+                .map_err(io::Error::other)
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn seal_packet(
         &self,
         wire: &mut Vec<u8>,
@@ -460,69 +524,32 @@ impl Ss2022UdpSession {
         target_port: u16,
         payload: &[u8],
     ) -> io::Result<()> {
-        let padding = Self::padding_len(target_port, payload.len());
-        reserve_frame(
-            wire,
-            self.header_len() + padding + socks.len() + TAG_LEN,
-            payload.len(),
-        )?;
-
-        let (packet_id, xnonce) = {
-            let mut tx = self.tx.lock();
-            let id = tx.next_packet_id;
-            // A sealed but unsubmitted datagram spends its ID too. MAX never becomes a nonce.
-            tx.next_packet_id = id
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("Shadowsocks UDP session packet ID exhausted"))?;
-            let nonce = tx.xof.as_mut().map(|xof| {
-                let mut b = [0; UDP_XNONCE_SIZE];
-                xof.fill(&mut b);
-                b
-            });
-            (id, nonce)
-        };
-        let mut ids = [0; 16];
-        ids[..8].copy_from_slice(&self.session_id.to_be_bytes());
-        ids[8..].copy_from_slice(&packet_id.to_be_bytes());
-        let body;
-        let nonce: &[u8] = if let Some(xnonce) = &xnonce {
-            wire.extend_from_slice(xnonce);
-            body = wire.len();
-            wire.extend_from_slice(&ids);
-            xnonce
-        } else {
-            let mut header = ids;
-            self.blocks[0].encrypt(&mut header);
-            wire.extend_from_slice(&header);
-            for (block, hash) in self.blocks.iter().zip(&self.method.psk_hashes) {
-                let mut eih = *hash;
-                for (byte, id) in eih.iter_mut().zip(ids) {
-                    *byte ^= id;
-                }
-                block.encrypt(&mut eih);
-                wire.extend_from_slice(&eih);
-            }
-            body = wire.len();
-            &ids[4..]
-        };
-        wire.push(HEADER_TYPE_CLIENT);
-        wire.extend_from_slice(&unix_timestamp().to_be_bytes());
-        wire.extend_from_slice(&(padding as u16).to_be_bytes());
-        wire.resize(wire.len() + padding, 0);
-        wire.extend_from_slice(socks);
-        wire.extend_from_slice(payload);
-        wire.resize(wire.len() + TAG_LEN, 0);
-        self.cipher
-            .seal_in_place(nonce, &mut wire[body..], &[])
-            .map_err(io::Error::other)
+        self.tx_batch()(wire, socks, target_port, payload)
     }
 
+    pub(super) fn rx_batch(
+        &self,
+    ) -> impl for<'a> FnMut(&'a mut [u8]) -> anyhow::Result<UdpDatagram<'a>> + '_ {
+        let mut rx = self.rx.lock();
+        let now = unix_timestamp();
+        move |packet| self.open_locked(&mut rx, packet, now)
+    }
+
+    #[cfg(test)]
     pub(super) fn open_packet_at<'a>(
         &self,
         packet: &'a mut [u8],
         now: u64,
     ) -> anyhow::Result<UdpDatagram<'a>> {
-        let mut rx = self.rx.lock();
+        self.open_locked(&mut self.rx.lock(), packet, now)
+    }
+
+    fn open_locked<'a>(
+        &self,
+        rx: &mut ServerSessions,
+        packet: &'a mut [u8],
+        now: u64,
+    ) -> anyhow::Result<UdpDatagram<'a>> {
         let mut new_cipher = None;
         let (session, id, slot, body) = if let Some(block) = self.blocks.last() {
             anyhow::ensure!(

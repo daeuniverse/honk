@@ -80,6 +80,10 @@ fn test_is_2022_method() {
 
 fn legacy_transport(socket: tokio::net::UdpSocket, target: SocketAddr) -> SsUdpTransport {
     SsUdpTransport {
+        #[cfg(target_os = "linux")]
+        gro: Default::default(),
+        #[cfg(target_os = "linux")]
+        gso_refused: Default::default(),
         server_addr: socket.peer_addr().unwrap(),
         socket,
         crypto: SsUdpCrypto::Legacy(LegacyUdpCrypto::new("aes-128-gcm", "test-password").unwrap()),

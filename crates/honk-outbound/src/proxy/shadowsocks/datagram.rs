@@ -1,6 +1,8 @@
 use super::*;
 use crate::proxy::{AtomicDatagrams, MAX_NATIVE_DATAGRAMS as CAP};
 use std::cell::RefCell;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, ready};
 
 thread_local! {
@@ -9,6 +11,25 @@ thread_local! {
 }
 
 impl SsUdpTransport {
+    #[cfg(target_os = "linux")]
+    fn send_segmented(&self, slab: &[u8], stride: u16, gso: &mut bool) -> io::Result<usize> {
+        let io = honk_io::udp::BackendKind::Epoll;
+        let peer = self.server_addr.into();
+        #[cfg(test)]
+        if let Some(count) = tests::native::REFUSE_GSO.get() {
+            tests::native::REFUSE_GSO.set(Some(count + 1));
+            return io.send_segmented_with_error(
+                &self.socket,
+                &peer,
+                slab,
+                stride,
+                gso,
+                libc::EOPNOTSUPP,
+            );
+        }
+        io.send_segmented(&self.socket, &peer, slab, stride, gso)
+    }
+
     pub(super) fn try_send(
         &self,
         target: SocketAddr,
@@ -30,9 +51,18 @@ impl SsUdpTransport {
                     let mut spans = [(0, 0); CAP];
                     let mut len = 0;
                     let width = if cfg!(target_os = "linux") { CAP } else { 1 };
+                    let mut batch = match &self.crypto {
+                        SsUdpCrypto::V2022(s) => Some(s.tx_batch()),
+                        SsUdpCrypto::Legacy(_) => None,
+                    };
                     for data in payloads.iter().take(width) {
                         let start = buf.len();
-                        match self.crypto.seal(buf, socks, target.port(), data) {
+                        let result = match (&self.crypto, &mut batch) {
+                            (_, Some(seal)) => seal(buf, socks, target.port(), data),
+                            (SsUdpCrypto::Legacy(c), None) => c.seal(buf, socks, data),
+                            _ => unreachable!(),
+                        };
+                        match result {
                             Ok(()) => {
                                 spans[len] = (start, buf.len());
                                 len += 1;
@@ -41,6 +71,25 @@ impl SsUdpTransport {
                             Err(_) if len != 0 => break,
                             Err(error) => return Err(error),
                         }
+                    }
+                    drop(batch);
+                    #[cfg(target_os = "linux")]
+                    if len > 1
+                        && !self.gso_refused.load(Ordering::Relaxed)
+                        && spans[len - 1].1 <= 65_507
+                        && spans[..len].iter().all(|&(a, b)| b - a == spans[0].1)
+                    {
+                        let mut gso = true;
+                        let result = self.send_segmented(
+                            &buf[..spans[len - 1].1],
+                            spans[0].1 as u16,
+                            &mut gso,
+                        );
+                        // A concurrent success must not undo a refusal, even if fallback blocked.
+                        if !gso {
+                            self.gso_refused.store(true, Ordering::Relaxed);
+                        }
+                        return result;
                     }
                     wire::send(&self.socket, len, |i| {
                         let (start, end) = spans[i];

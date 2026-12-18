@@ -26,7 +26,12 @@ async fn refused_end_task_closes_the_carrier() {
 #[tokio::test]
 async fn fragmented_and_coalesced_responses_are_demultiplexed() {
     let (client, mut wire) = tokio::io::duplex(1 << 16);
-    let session = connect(Box::new(client), MAX_STREAMS_PER_SESSION);
+    let (read, write) = tokio::io::split(client);
+    let (read, stats) = crate::test_support::stream_frame::observed_read(read);
+    let session = connect(
+        Box::new(tokio::io::join(read, write)),
+        MAX_STREAMS_PER_SESSION,
+    );
     let mut stream = open_tcp(
         Arc::clone(&session),
         session.try_reserve().unwrap(),
@@ -50,10 +55,16 @@ async fn fragmented_and_coalesced_responses_are_demultiplexed() {
         Some(b"cd"),
     ));
     joined.extend_from_slice(&response_frame(0xbeef, STATUS_KEEPALIVE, 0, None, None));
+    stats.polls.store(0, Ordering::Relaxed);
     wire.write_all(&joined).await.unwrap();
     let mut output = [0; 4];
     stream.read_exact(&mut output).await.unwrap();
     assert_eq!(&output, b"abcd");
+    let polls = stats.polls.load(Ordering::Relaxed);
+    assert!(
+        (1..=2).contains(&polls),
+        "mux burst plus pending read: {polls}"
+    );
     session.close();
 }
 
@@ -892,5 +903,160 @@ async fn zero_global_id_is_omitted_without_a_source_identity() {
     assert_eq!(new_first.metadata.len(), 12);
     assert_eq!(keep_first.status, STATUS_KEEP);
     assert_eq!(new_second.metadata.len(), 12);
+    session.close();
+}
+
+#[tokio::test]
+async fn mux_reader_preserves_complete_prefix_before_truncated_xudp() {
+    let frame = response_frame(
+        1,
+        STATUS_KEEP,
+        OPTION_DATA,
+        Some(udp_target()),
+        Some(b"xyz"),
+    );
+    let mut scratch = [0; MAX_METADATA];
+    for cut in 0..frame.len() {
+        let mut burst = frame.to_vec();
+        burst.extend_from_slice(&frame[..cut]);
+        let mut reader = crate::proxy::packet::frames::mux_reader(&burst[..]);
+        let good = codec::read_frame(&mut reader, &mut scratch).await.unwrap();
+        assert_eq!(good.payload.as_deref(), Some(&b"xyz"[..]));
+        assert!(
+            matches!(codec::read_frame(&mut reader,&mut scratch).await,Err(e) if e.kind()==io::ErrorKind::UnexpectedEof)
+        );
+    }
+}
+
+// Poll the production reader directly so the queue at its first yield does not
+// depend on whether Tokio happened to schedule the consumer on another worker.
+#[tokio::test]
+async fn xudp_reader_exposes_one_uso_run_before_yielding() {
+    use crate::proxy::{DatagramSlot, MAX_NATIVE_DATAGRAMS};
+    use honk_netstack::{MAX_USO_TX, udp_gso_prefix};
+    for (size, count) in [(64, MAX_USO_TX), (1200, 54)] {
+        let (client, mut wire) = tokio::io::duplex(4096);
+        let udp = connect_single_xudp(Box::new(client), udp_target(), None, [1; 8])
+            .await
+            .unwrap();
+        udp.send_packet_confirmed(b"open").await.unwrap();
+        let id = read_wire_frame(&mut wire).await.id;
+        let mut input = BytesMut::new();
+        for i in 0..=count {
+            input.extend_from_slice(&response_frame(
+                id,
+                STATUS_KEEP,
+                OPTION_DATA,
+                Some(udp_target()),
+                Some(&vec![i as u8; size]),
+            ));
+        }
+        let (reader, mut feed) = tokio::io::duplex(input.len());
+        feed.write_all(&input).await.unwrap();
+        let mut pump = std::pin::pin!(run_reader(reader, Arc::downgrade(&udp.session)));
+        assert!(futures_util::poll!(&mut pump).is_pending());
+        let mut slots: Vec<_> = (0..MAX_NATIVE_DATAGRAMS)
+            .map(|_| DatagramSlot::new(size))
+            .collect();
+        let mut run = Vec::new();
+        while udp.receive_backlog() {
+            let n = udp.recv_packets(&mut slots).await.unwrap();
+            for slot in &mut slots[..n] {
+                let (data, peer) = slot.take_packet().unwrap().unwrap();
+                assert_eq!(peer, udp_target());
+                assert_eq!(data, vec![run.len() as u8; size]);
+                run.push(data.to_vec());
+            }
+        }
+        let payloads: Vec<_> = run.iter().map(Vec::as_slice).collect();
+        assert_eq!(udp_gso_prefix(&payloads, 65_507), (count, count * size));
+        assert_eq!(run.len(), count);
+        // The next turn ends with a pending header, not another full burst.
+        assert!(futures_util::poll!(&mut pump).is_pending());
+        assert!(udp.receive_backlog());
+        assert_eq!(udp.recv_packets(&mut slots).await.unwrap(), 1);
+        assert_eq!(slots[0].wire[0], count as u8);
+        assert!(!udp.receive_backlog());
+        assert_eq!(
+            udp.session.receive_budget.available_permits(),
+            RECEIVE_BYTE_BUDGET
+        );
+        udp.session.close();
+    }
+}
+
+#[tokio::test]
+async fn xudp_reader_yields_at_pressure_and_keeps_tcp_sibling_live() {
+    let (client, mut wire) = tokio::io::duplex(4096);
+    let session = connect(Box::new(client), MAX_STREAMS_PER_SESSION);
+    let udp = open_udp(
+        session.clone(),
+        session.try_reserve().unwrap(),
+        udp_target(),
+        None,
+    )
+    .await
+    .unwrap_or_else(|_| panic!("open XUDP"));
+    udp.send_packet_confirmed(b"open").await.unwrap();
+    let hot = read_wire_frame(&mut wire).await.id;
+    let mut tcp = open_tcp(
+        session.clone(),
+        session.try_reserve().unwrap(),
+        "192.0.2.1:443".parse().unwrap(),
+        None,
+    )
+    .await
+    .unwrap_or_else(|_| panic!("open TCP"));
+    let sibling = read_wire_frame(&mut wire).await.id;
+    let (reader, mut feed) = tokio::io::duplex(4096);
+    let mut pump = std::pin::pin!(run_reader(reader, Arc::downgrade(&session)));
+    let data = response_frame(hot, STATUS_KEEP, OPTION_DATA, None, Some(b"u"));
+    // Pre-fill complete USO turns, then leave half a turn before the TCP marker.
+    let quantum = honk_netstack::MAX_USO_TX;
+    for i in 1..UDP_QUEUE_CAPACITY / quantum {
+        feed.write_all(&data.repeat(quantum)).await.unwrap();
+        assert!(futures_util::poll!(&mut pump).is_pending());
+        assert_eq!(
+            session.receive_budget.available_permits(),
+            RECEIVE_BYTE_BUDGET - i * quantum
+        );
+    }
+    feed.write_all(&data.repeat(quantum / 2)).await.unwrap();
+    feed.write_all(&response_frame(
+        sibling,
+        STATUS_KEEP,
+        OPTION_DATA,
+        None,
+        Some(b"a"),
+    ))
+    .await
+    .unwrap();
+    feed.write_all(&data.repeat(quantum / 2 + 1)).await.unwrap();
+    let marker = response_frame(sibling, STATUS_KEEP, OPTION_DATA, None, Some(b"b"));
+    feed.write_all(&marker.repeat(READER_YIELD_INTERVAL))
+        .await
+        .unwrap();
+    let available = || session.receive_budget.available_permits();
+    assert!(futures_util::poll!(&mut pump).is_pending());
+    assert_eq!(
+        available(),
+        RECEIVE_BYTE_BUDGET - UDP_QUEUE_CAPACITY + quantum / 2 - 1
+    );
+    let mut first = [0];
+    assert!(futures_util::poll!(std::pin::pin!(tcp.read_exact(&mut first))).is_ready());
+    assert_eq!(first, *b"a");
+    assert!(futures_util::poll!(&mut pump).is_pending());
+    assert_eq!(available(), RECEIVE_BYTE_BUDGET - UDP_QUEUE_CAPACITY);
+    // A full UDP queue drops only its own excess; this mixed turn still
+    // stops at the ordinary frame limit, including that dropped frame.
+    assert!(futures_util::poll!(&mut pump).is_pending());
+    assert_eq!(
+        available(),
+        RECEIVE_BYTE_BUDGET - UDP_QUEUE_CAPACITY - (READER_YIELD_INTERVAL - 1)
+    );
+    let mut bytes = [0; READER_YIELD_INTERVAL - 1];
+    assert!(futures_util::poll!(std::pin::pin!(tcp.read_exact(&mut bytes))).is_ready());
+    assert_eq!(bytes, [b'b'; READER_YIELD_INTERVAL - 1]);
+    assert!(udp.receive_backlog());
     session.close();
 }

@@ -124,15 +124,18 @@ pub(super) fn udp_frame(
     metadata_frame(metadata, Some(payload))
 }
 
-pub(super) struct IncomingFrame {
-    pub(super) metadata: Bytes,
+pub(super) struct IncomingFrame<M = Bytes> {
+    pub(super) metadata: M,
     pub(super) id: u16,
     pub(super) status: u8,
     pub(super) options: u8,
     pub(super) payload: Option<Bytes>,
 }
 
-pub(super) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<IncomingFrame> {
+pub(super) async fn read_header<'a, R: AsyncRead + Unpin>(
+    reader: &mut R,
+    scratch: &'a mut [u8; MAX_METADATA],
+) -> io::Result<(IncomingFrame<&'a [u8]>, Option<usize>)> {
     let metadata_len = reader.read_u16().await? as usize;
     if !(4..=MAX_METADATA).contains(&metadata_len) {
         return Err(io::Error::new(
@@ -140,26 +143,39 @@ pub(super) async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Resu
             "Mux.Cool metadata length is outside 4..=512",
         ));
     }
-    let mut metadata = BytesMut::zeroed(metadata_len);
-    reader.read_exact(&mut metadata).await?;
+    let metadata = &mut scratch[..metadata_len];
+    reader.read_exact(metadata).await?;
     let id = u16::from_be_bytes([metadata[0], metadata[1]]);
     let status = metadata[2];
     let options = metadata[3];
-    let payload = if options & OPTION_DATA != 0 {
-        let payload_len = reader.read_u16().await? as usize;
-        let mut payload = BytesMut::zeroed(payload_len);
-        reader.read_exact(&mut payload).await?;
-        Some(payload.freeze())
+    let len = if options & OPTION_DATA != 0 {
+        Some(reader.read_u16().await? as usize)
     } else {
         None
     };
-    Ok(IncomingFrame {
-        metadata: metadata.freeze(),
-        id,
-        status,
-        options,
-        payload,
-    })
+    Ok((
+        IncomingFrame {
+            metadata,
+            id,
+            status,
+            options,
+            payload: None,
+        },
+        len,
+    ))
+}
+
+#[cfg(test)]
+pub(super) async fn read_frame<'a, R: AsyncRead + Unpin>(
+    reader: &mut R,
+    scratch: &'a mut [u8; MAX_METADATA],
+) -> io::Result<IncomingFrame<&'a [u8]>> {
+    let (mut frame, len) = read_header(reader, scratch).await?;
+    if let Some(len) = len {
+        frame.payload =
+            Some(crate::proxy::packet::frames::read_body(reader, len, "early eof").await?);
+    }
+    Ok(frame)
 }
 
 pub(super) fn parse_keep_peer(

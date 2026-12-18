@@ -73,10 +73,10 @@ impl InboundPayloadBudget {
         len: usize,
     ) -> Result<(Option<OwnedSemaphorePermit>, Option<BudgetWait>), tokio::sync::AcquireError> {
         let count = u32::try_from(len).expect("AnyTLS frame length fits u32");
-        let permits = Arc::clone(&self.tcp_permits);
-        if let Ok(permit) = Arc::clone(&permits).try_acquire_many_owned(count) {
+        if let Ok(permit) = Arc::clone(&self.tcp_permits).try_acquire_many_owned(count) {
             return Ok((Some(permit), None));
         }
+        let permits = Arc::clone(&self.tcp_permits);
         if permits.is_closed() {
             return permits
                 .acquire_many_owned(count)
@@ -304,13 +304,6 @@ impl InboundPayload {
         }
     }
 
-    pub(super) fn delivery_owner(&self) -> Arc<TcpInbound> {
-        self.retention
-            .as_ref()
-            .expect("TCP inbound payload owns delivery state")
-            .clone()
-    }
-
     pub(super) fn into_parts(mut self) -> (Bytes, OwnedSemaphorePermit) {
         debug_assert!(self.retention.is_none());
         let data = std::mem::take(&mut self.data);
@@ -364,8 +357,111 @@ async fn complete_frame_body<T>(
         })?
 }
 
-pub(super) async fn session_demux(session: Arc<AnyTlsSession>, mut read: BoxedReader) {
+// One deadline for both constraints on this PSH. No timer or budget epoch
+// on a ready frame. A stalled sid must not block the carrier indefinitely.
+const UOT_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+async fn reserve_uot<'a>(
+    session: &Arc<AnyTlsSession>,
+    tx: &'a mpsc::Sender<StreamEvent>,
+    len: usize,
+    wait: &mut Option<(Instant, BudgetWait)>,
+) -> Result<Option<(mpsc::Permit<'a, StreamEvent>, OwnedSemaphorePermit)>, &'static str> {
+    let mut deadline = || {
+        wait.get_or_insert_with(|| (Instant::now() + UOT_DRAIN_GRACE, BudgetWait::new(session)))
+            .0
+    };
+    let queue = match tx.try_reserve() {
+        Ok(q) => q,
+        Err(mpsc::error::TrySendError::Closed(_)) => return Ok(None),
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            match tokio::time::timeout_at(deadline(), tx.reserve()).await {
+                Ok(Ok(q)) => q,
+                Ok(Err(_)) => return Ok(None),
+                Err(_) => return Err("queue_full"),
+            }
+        }
+    };
+    let budget = &session.inbound_payload_budget;
+    let credit = match budget.try_acquire(len) {
+        Ok(c) => c,
+        Err(TryAcquireError::Closed) => return Err("budget_exhausted"),
+        Err(TryAcquireError::NoPermits) => {
+            let acquire = Arc::clone(&budget.uot_permits).acquire_many_owned(len as u32);
+            tokio::time::timeout_at(deadline(), acquire)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or("budget_exhausted")?
+        }
+    };
+    Ok(Some((queue, credit)))
+}
+
+// Never keep a channel open across a suspended header/body read. The
+// demux is the sole producer, but retirement and budget reaping can race it.
+pub(super) struct TcpRoute {
+    pub(super) sid: u32,
+    epoch: u64,
+    tx: mpsc::WeakSender<StreamEvent>,
+    pub(super) inbound: Weak<TcpInbound>,
+}
+
+impl TcpRoute {
+    fn current(&self, session: &AnyTlsSession, sid: u32) -> bool {
+        self.sid == sid && session.routes_epoch.load(Ordering::Acquire) == self.epoch
+    }
+
+    pub(super) fn sender(&self, session: &AnyTlsSession) -> Option<mpsc::Sender<StreamEvent>> {
+        let tx = self.tx.upgrade()?;
+        if session.is_closed() || tx.is_closed() {
+            return None;
+        }
+        // An unrelated stream may have changed while waiting for credit or data.
+        if !self.current(session, self.sid) {
+            let streams = session.streams.lock().unwrap();
+            if !matches!(streams.get(&self.sid), Some(StreamSink::Tcp(live)) if live.same_channel(&tx))
+                || !session
+                    .tcp_inbound
+                    .lock()
+                    .get(&self.sid)
+                    .is_some_and(|live| std::ptr::eq(Arc::as_ptr(live), self.inbound.as_ptr()))
+            {
+                return None;
+            }
+        }
+        Some(tx)
+    }
+}
+
+pub(super) enum Route {
+    Tcp(TcpRoute),
+    Uot(mpsc::Sender<StreamEvent>),
+}
+
+impl Route {
+    pub(super) fn resolve(session: &AnyTlsSession, sid: u32) -> Option<Self> {
+        let streams = session.streams.lock().unwrap();
+        match streams.get(&sid)? {
+            StreamSink::Uot(tx) => Some(Self::Uot(tx.clone())),
+            StreamSink::Tcp(tx) => {
+                let registered = session.tcp_inbound.lock();
+                Some(Self::Tcp(TcpRoute {
+                    sid,
+                    epoch: session.routes_epoch.load(Ordering::Acquire),
+                    tx: tx.downgrade(),
+                    inbound: Arc::downgrade(registered.get(&sid)?),
+                }))
+            }
+        }
+    }
+}
+
+pub(super) async fn session_demux(session: Arc<AnyTlsSession>, read: BoxedReader) {
+    let mut read = crate::proxy::packet::frames::mux_reader(read);
     let mut fail_reason: Option<anyhow::Error> = None;
+    let mut cached: Option<Route> = None;
+    let mut tcp_frames = 0;
     loop {
         let (cmd, sid, payload_len) = match read_frame_header(&mut read).await {
             Ok(header) => header,
@@ -376,20 +472,16 @@ pub(super) async fn session_demux(session: Arc<AnyTlsSession>, mut read: BoxedRe
             }
         };
 
+        if !matches!(&cached, Some(Route::Tcp(route)) if cmd == CMD_PSH && route.current(&session, sid))
+        {
+            cached = None;
+        }
         if cmd == CMD_PSH && payload_len != 0 {
-            let sink = session.streams.lock().unwrap().get(&sid).cloned();
-            match sink {
-                Some(StreamSink::Tcp(_)) => {
-                    let inbound = session.tcp_inbound.lock().get(&sid).cloned();
-                    let Some(inbound) = inbound else {
-                        session.end_stream(sid, false);
-                        if let Err(e) = drain_frame_body(&mut read, payload_len).await {
-                            fail_reason = Some(anyhow::Error::new(e).context("demux read failed"));
-                            break;
-                        }
-                        session.rx_frame_seq.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    };
+            if cached.is_none() {
+                cached = Route::resolve(&session, sid);
+            }
+            match &cached {
+                Some(Route::Tcp(route)) => {
                     let (credit, budget_wait) = match session
                         .inbound_payload_budget
                         .acquire(&session, sid, payload_len)
@@ -403,8 +495,12 @@ pub(super) async fn session_demux(session: Arc<AnyTlsSession>, mut read: BoxedRe
                             break;
                         }
                     };
-                    let Some(credit) = credit else {
-                        session.end_stream(sid, false);
+                    let Some(credit) = credit
+                        .filter(|_| budget_wait.is_none() || route.sender(&session).is_some())
+                    else {
+                        if route.current(&session, sid) {
+                            session.end_stream(sid, false);
+                        }
                         if let Err(e) = complete_frame_body(
                             budget_wait.is_some(),
                             drain_frame_body(&mut read, payload_len),
@@ -418,22 +514,6 @@ pub(super) async fn session_demux(session: Arc<AnyTlsSession>, mut read: BoxedRe
                         drop(budget_wait);
                         continue;
                     };
-                    if !session.tcp_sink_is_live(sid) {
-                        drop(credit);
-                        session.end_stream(sid, false);
-                        if let Err(e) = complete_frame_body(
-                            budget_wait.is_some(),
-                            drain_frame_body(&mut read, payload_len),
-                        )
-                        .await
-                        {
-                            fail_reason = Some(anyhow::Error::new(e).context("demux read failed"));
-                            break;
-                        }
-                        session.rx_frame_seq.fetch_add(1, Ordering::Relaxed);
-                        drop(budget_wait);
-                        continue;
-                    }
                     let data = match complete_frame_body(
                         budget_wait.is_some(),
                         read_frame_body(&mut read, payload_len),
@@ -448,78 +528,53 @@ pub(super) async fn session_demux(session: Arc<AnyTlsSession>, mut read: BoxedRe
                     };
                     session.rx_frame_seq.fetch_add(1, Ordering::Relaxed);
                     drop(budget_wait);
-                    session
-                        .dispatch_payload(sid, InboundPayload::for_tcp(data, credit, inbound))
-                        .await;
+                    session.dispatch_payload(route, data, credit).await;
+                    tcp_frames += 1;
+                    if tcp_frames == 32 {
+                        tokio::task::yield_now().await;
+                        tcp_frames = 0;
+                    }
                 }
-                Some(StreamSink::Uot(tx)) => {
-                    let queue = match tx.try_reserve_owned() {
-                        Ok(queue) => queue,
-                        Err(error) => {
-                            if matches!(error, mpsc::error::TrySendError::Full(_)) {
-                                warn!(
-                                    session_seq = session.seq,
-                                    sid,
-                                    payload_len,
-                                    reason = "queue_full",
-                                    "retiring saturated AnyTLS UoT stream"
-                                );
-                            }
-                            session.end_uot_stream(sid, true);
-                            if let Err(e) = drain_frame_body(&mut read, payload_len).await {
-                                fail_reason =
-                                    Some(anyhow::Error::new(e).context("demux read failed"));
-                                break;
-                            }
-                            session.rx_frame_seq.fetch_add(1, Ordering::Relaxed);
-                            continue;
+                Some(Route::Uot(tx)) => {
+                    // Don't split a buffered UoT burst at the TCP fairness boundary.
+                    tcp_frames = 0;
+                    let mut wait = None;
+                    let admission = reserve_uot(&session, tx, payload_len, &mut wait).await;
+                    let admitted = match admission {
+                        Ok(Some(permits))
+                            if matches!(session.streams.lock().unwrap().get(&sid),
+                            Some(StreamSink::Uot(live)) if live.same_channel(tx) && !live.is_closed()) =>
+                        {
+                            Some(permits)
                         }
-                    };
-                    let credit = match session.inbound_payload_budget.try_acquire(payload_len) {
-                        Ok(credit) => credit,
-                        Err(_) => {
-                            drop(queue);
+                        Err(reason) => {
                             warn!(
                                 session_seq = session.seq,
-                                sid,
-                                payload_len,
-                                reason = "budget_exhausted",
-                                "retiring saturated AnyTLS UoT stream"
+                                sid, payload_len, reason, "retiring saturated AnyTLS UoT stream"
                             );
-                            session.end_uot_stream(sid, true);
-                            if let Err(e) = drain_frame_body(&mut read, payload_len).await {
-                                fail_reason =
-                                    Some(anyhow::Error::new(e).context("demux read failed"));
-                                break;
-                            }
-                            session.rx_frame_seq.fetch_add(1, Ordering::Relaxed);
-                            continue;
+                            None
                         }
+                        _ => None,
                     };
-                    let live = matches!(
-                        session.streams.lock().unwrap().get(&sid),
-                        Some(StreamSink::Uot(tx)) if !tx.is_closed()
-                    );
-                    if !live {
-                        drop(queue);
-                        drop(credit);
+                    let result = if let Some((queue, credit)) = admitted {
+                        complete_frame_body(wait.is_some(), read_frame_body(&mut read, payload_len))
+                            .await
+                            .map(|data| {
+                                queue.send(StreamEvent::Data(InboundPayload::new(data, credit)))
+                            })
+                    } else {
                         session.end_uot_stream(sid, true);
-                        if let Err(e) = drain_frame_body(&mut read, payload_len).await {
-                            fail_reason = Some(anyhow::Error::new(e).context("demux read failed"));
-                            break;
-                        }
-                        session.rx_frame_seq.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    let data = match read_frame_body(&mut read, payload_len).await {
-                        Ok(data) => data,
-                        Err(e) => {
-                            fail_reason = Some(anyhow::Error::new(e).context("demux read failed"));
-                            break;
-                        }
+                        complete_frame_body(
+                            wait.is_some(),
+                            drain_frame_body(&mut read, payload_len),
+                        )
+                        .await
                     };
+                    if let Err(e) = result {
+                        fail_reason = Some(anyhow::Error::new(e).context("demux read failed"));
+                        break;
+                    }
                     session.rx_frame_seq.fetch_add(1, Ordering::Relaxed);
-                    queue.send(StreamEvent::Data(InboundPayload::new(data, credit)));
                 }
                 None => {
                     debug!(
@@ -532,6 +587,9 @@ pub(super) async fn session_demux(session: Arc<AnyTlsSession>, mut read: BoxedRe
                     }
                     session.rx_frame_seq.fetch_add(1, Ordering::Relaxed);
                 }
+            }
+            if matches!(cached, Some(Route::Uot(_))) {
+                cached = None;
             }
             continue;
         }
@@ -805,5 +863,65 @@ impl tokio::io::AsyncRead for AnyTlsStream {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn buffered_partial_body_still_times_out_after_credit_wait() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, read) = tokio::io::duplex(64);
+    let mut reader = crate::proxy::packet::frames::mux_reader(read);
+    peer.write_all(&[CMD_PSH, 0, 0, 0, 1, 0, 2, 42])
+        .await
+        .unwrap();
+    let (_, _, len) = read_frame_header(&mut reader).await.unwrap();
+    assert_eq!(reader.buffer(), &[42]);
+    let start = Instant::now();
+    let err = complete_frame_body(true, read_frame_body(&mut reader, len))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(start.elapsed(), FRAME_BODY_STALL_TIMEOUT);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn demux_yields_only_for_tcp_not_buffered_uot() {
+    for prefix in [0, 31] {
+        let (idle, _peer) = tokio::io::duplex(1);
+        let session = AnyTlsSession::establish(
+            "burst",
+            Box::new(idle),
+            Box::new(tokio::io::sink()),
+            &[],
+            Bytes::new(),
+            Arc::new(super::PaddingState::default()),
+            InboundPayloadBudget::new(1024),
+        )
+        .await
+        .unwrap();
+        session.demux.lock().unwrap().take().unwrap().abort();
+        let (uot, packets) = mpsc::channel(64);
+        session.register_sink(1, StreamSink::Uot(uot), None);
+        let (tcp, rx) = mpsc::channel(64);
+        let receive = Arc::new(Mutex::new(TcpReceiveState::new(rx)));
+        session.register_sink(2, StreamSink::Tcp(tcp), Some(TcpInbound::new(&receive)));
+        let (mut feed, read) = tokio::io::duplex(4096);
+        // A UoT burst starts a fresh TCP fairness interval.
+        for (sid, count) in [(2, prefix), (1, 48), (2, 33)] {
+            for _ in 0..count {
+                super::write_frame(&mut feed, CMD_PSH, sid, b"x")
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut demux = std::pin::pin!(session_demux(session.clone(), Box::new(read)));
+        assert!(futures_util::poll!(&mut demux).is_pending());
+        assert_eq!(packets.len(), 48);
+        assert_eq!(receive.lock().rx.len(), prefix + 32);
+        assert!(futures_util::poll!(&mut demux).is_pending());
+        assert_eq!(receive.lock().rx.len(), prefix + 33);
+        session.close();
     }
 }

@@ -57,6 +57,51 @@ pub(super) enum OverflowAction {
     Wait(StreamEvent, Duration),
 }
 
+// Publish only the final state while still locked. In particular the last
+// event is not gone until try_send succeeds or push_front restores it.
+#[derive(Default)]
+pub(super) struct Overflow {
+    state: parking_lot::Mutex<OverflowState>,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+impl Overflow {
+    pub(super) fn lock(&self) -> OverflowGuard<'_> {
+        OverflowGuard {
+            state: self.state.lock(),
+            owner: self,
+        }
+    }
+
+    fn pending(&self) -> bool {
+        self.pending.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+pub(super) struct OverflowGuard<'a> {
+    state: parking_lot::MutexGuard<'a, OverflowState>,
+    owner: &'a Overflow,
+}
+impl std::ops::Deref for OverflowGuard<'_> {
+    type Target = OverflowState;
+    fn deref(&self) -> &OverflowState {
+        &self.state
+    }
+}
+impl std::ops::DerefMut for OverflowGuard<'_> {
+    fn deref_mut(&mut self) -> &mut OverflowState {
+        &mut self.state
+    }
+}
+impl Drop for OverflowGuard<'_> {
+    fn drop(&mut self) {
+        self.owner.pending.store(
+            !self.state.streams.is_empty(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+}
+
 impl OverflowState {
     pub(super) fn has(&self, sid: u32) -> bool {
         self.streams.contains_key(&sid)
@@ -309,7 +354,7 @@ impl AnyTlsSession {
     }
 
     pub(super) fn overflow_has(&self, sid: u32) -> bool {
-        self.overflow.lock().has(sid)
+        self.overflow.pending() && self.overflow.lock().has(sid)
     }
 
     pub(super) fn discard_overflow(&self, sid: u32) -> OverflowUsage {
@@ -382,7 +427,10 @@ impl AnyTlsSession {
     }
 
     pub(super) fn flush_overflow(&self, sid: u32) {
-        if self.drain_overflow(sid) {
+        // Order publishing overflow before checking Tokio's semaphore permits,
+        // and returning a permit before checking overflow, so both can't miss.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if self.overflow.pending() && self.drain_overflow(sid) {
             self.overflow_notify.notify_waiters();
         }
     }

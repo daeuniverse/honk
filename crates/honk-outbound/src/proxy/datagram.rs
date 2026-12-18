@@ -119,7 +119,7 @@ pub(super) fn receive(
     Ok(1)
 }
 
-fn poll_readable<T>(
+pub(super) fn poll_readable<T>(
     socket: &UdpSocket,
     cx: &mut std::task::Context<'_>,
     before: &impl Fn(&mut std::task::Context<'_>) -> io::Result<()>,
