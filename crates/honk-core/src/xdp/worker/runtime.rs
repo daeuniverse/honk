@@ -10,14 +10,23 @@ impl Shared {
         realm: &'a PacketRealm,
         local: usize,
         view: PacketView<'_>,
+        ip: &Result<wire::IpPacket, wire::ParseError>,
     ) -> io::Result<(&'a PacketScope, Option<TcpClaim>)> {
-        realm.dispatch_owner(local, view).inspect_err(|error| {
-            if error.kind() == io::ErrorKind::OutOfMemory
-                && let Some(diag) = self.diagnostics.get()
-            {
-                diag.record_dispatch_drop();
-            }
-        })
+        let Ok(ip) = ip else {
+            return Ok((&realm.owners()[0], None));
+        };
+        if realm.owners().len() == 1 {
+            return Ok((&realm.owners()[0], None));
+        }
+        realm
+            .dispatch_parsed_owner(local, view, ip)
+            .inspect_err(|error| {
+                if error.kind() == io::ErrorKind::OutOfMemory
+                    && let Some(diag) = self.diagnostics.get()
+                {
+                    diag.record_dispatch_drop();
+                }
+            })
     }
 }
 
@@ -25,6 +34,17 @@ impl Shared {
 struct TurnWake(bool);
 
 impl TurnWake {
+    fn finish_rx(
+        &mut self,
+        (received, kick, deferred): (anyhow::Result<usize>, io::Result<()>, bool),
+        drops_before: u64,
+        drops_after: u64,
+    ) -> anyhow::Result<bool> {
+        self.0 |= deferred;
+        // A drop-only batch consumed work. A queued but incomplete chain did not.
+        Ok(finish_transmit(received, kick)? != 0 || drops_after > drops_before)
+    }
+
     fn output(&mut self) -> TxBatchWake {
         if std::mem::take(&mut self.0) {
             TxBatchWake::Settle
@@ -92,7 +112,11 @@ impl WorkerRuntime {
 
     pub(super) fn drain_startup_mailbox(&mut self) {
         self.receiver.close();
-        futures::executor::block_on(async { while self.receiver.recv().await.is_some() {} });
+        futures::executor::block_on(async {
+            while let Some(envelope) = self.receiver.recv().await {
+                self.shared.dequeued(self.owner_id, &envelope, true);
+            }
+        });
     }
 
     fn drive(
@@ -206,11 +230,11 @@ impl WorkerRuntime {
             } else {
                 self.needs_service_retry()
             };
-            let deadline = self
-                .next_deadline(now, retry)
-                .into_iter()
-                .chain(drain_until.filter(|&deadline| outstanding && now < deadline))
-                .min();
+            let deadline = self.next_deadline(
+                now,
+                retry,
+                drain_until.filter(|&deadline| outstanding && now < deadline),
+            );
             #[cfg(test)]
             {
                 let control = self.shared.test_control(self.owner_id);
@@ -220,7 +244,7 @@ impl WorkerRuntime {
                         .iter()
                         .filter_map(|realm| realm.driver.protocol_deadline())
                         .min(),
-                    armed_deadline: deadline.map(tokio::time::Instant::from_std),
+                    armed_deadline: deadline.map(|(at, _)| tokio::time::Instant::from_std(at)),
                     idle_ports: !retry && !self.needs_service_retry(),
                     pending_outputs: self
                         .realms
@@ -235,7 +259,7 @@ impl WorkerRuntime {
                     wait.pending_outputs,
                 );
             }
-            let result = epoll.wait(deadline, now, &mut events);
+            let result = epoll.wait(deadline, now, &mut events, &mut self.edges.epoll);
             #[cfg(test)]
             self.shared.test_control(self.owner_id).clear_pending();
             ready = result?;
@@ -303,7 +327,10 @@ impl WorkerRuntime {
         let mut mailbox_closed = false;
         for _ in 0..BATCH {
             match self.receiver.poll_recv(cx) {
-                Poll::Ready(Some(_)) => progress = true,
+                Poll::Ready(Some(envelope)) => {
+                    self.shared.dequeued(self.owner_id, &envelope, true);
+                    progress = true;
+                }
                 Poll::Ready(None) => {
                     mailbox_closed = true;
                     break;
@@ -363,6 +390,11 @@ impl WorkerRuntime {
                 realm.driver.begin_turn(now);
             }
         }
+        for device in &mut self.devices {
+            for queue in &mut device.queues {
+                queue.io.begin_turn();
+            }
+        }
         let mut wake = TurnWake::default();
         let work = self.poll_turn(cx, interval, now, &mut wake);
         let result = wake.finish(work, || self.devices[0].queues[0].io.settle_deferred_tx());
@@ -387,7 +419,11 @@ impl WorkerRuntime {
     ) -> anyhow::Result<bool> {
         let mut progress = false;
         self.round_cut_short = false;
-        let deadline = interval.and_then(|_| self.next_deadline(now, self.needs_service_retry()));
+        let deadline = interval.and_then(|_| {
+            self.next_deadline(now, self.needs_service_retry(), None)
+                .map(|v| v.0)
+        });
+        let mut checked = None;
         for _ in 0..BATCH {
             if self.shared.is_closing() {
                 return Ok(progress);
@@ -400,6 +436,11 @@ impl WorkerRuntime {
                 Poll::Ready(Some(envelope)) => envelope,
                 _ => break,
             };
+            self.shared.dequeued(self.owner_id, &envelope, false);
+            let packet = PhysicalPacket::parse(envelope.ip());
+            let ip = packet.ip().clone();
+            let ingress = &mut self.edges.ingress;
+            ingress.mailbox_received.record(&ip);
             let local = self
                 .realms
                 .iter_mut()
@@ -409,18 +450,26 @@ impl WorkerRuntime {
                 self.shared
                     .dispatch_envelope(&self.endpoints, envelope, local)
             } else {
-                envelope.receive_endpoint(&self.shared, &self.endpoints, now, local)
+                envelope.receive_endpoint(
+                    &self.shared,
+                    &self.endpoints,
+                    &packet,
+                    now,
+                    local,
+                    &mut checked,
+                )
             };
             match result {
                 Ok(report) if report.qualified_rx => {
                     qualify_packet(&mut self.qualified_rx, &mut self.qualification_unavailable);
                 }
                 Ok(_) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
-                    ) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    ingress.mailbox_would_block.record(&ip)
+                }
+                Err(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+                    ingress.mailbox_out_of_memory.record(&ip)
+                }
                 Err(error) => return Err(error.into()),
             }
             progress = true;
@@ -478,13 +527,15 @@ impl WorkerRuntime {
                     } else {
                         TxBatchWake::Immediate
                     };
-                    let (received, kick, deferred) = port.transmit_batch_with(boundary, |port| {
+                    let drops_before = port.rx_oversize_drops();
+                    let batch = port.receive_tx_batch(boundary, |port| {
                         PhysicalRx {
                             shared: &self.shared,
                             endpoints: &self.endpoints,
                             realms: &mut self.realms,
                             staging: &mut self.staging,
                             pressure: &mut self.pressure.counters,
+                            edges: &mut self.edges.ingress,
                             qualified: &mut self.qualified_rx,
                             unavailable: &mut self.qualification_unavailable,
                         }
@@ -497,8 +548,7 @@ impl WorkerRuntime {
                             now,
                         )
                     });
-                    wake.0 |= deferred;
-                    progress |= finish_transmit(received, kick)? != 0;
+                    progress |= wake.finish_rx(batch, drops_before, port.rx_oversize_drops())?;
                 }
             }
             self.rx_device = (device_index + 1) % device_count;
@@ -536,13 +586,17 @@ impl WorkerRuntime {
                         cx,
                         &self.endpoints,
                         class,
-                        |realm, class, path, output| {
+                        &mut self.edges.tx[usize::from(class == TxClass::Bulk)],
+                        |realm, class, path, output, edges| {
                             if self.shared.is_closing() {
                                 return Ok(Some(output));
                             }
                             let (port, ifindex) = output_port(&mut self.devices, path.device)?;
                             let pending =
                                 submit_member_output(realm, port, ifindex, class, path, output)?;
+                            if pending.is_some() {
+                                edges.port_would_block = edges.port_would_block.saturating_add(1);
+                            }
                             self.pressure.counters.note_tx_blocked(pending.is_some());
                             Ok(pending)
                         },
@@ -552,7 +606,7 @@ impl WorkerRuntime {
             } else {
                 let (port, ifindex) = output_port(&mut self.devices, realm.device)?;
                 let (work, kick, _) =
-                    port.transmit_batch_with(wake.output(), |port| -> anyhow::Result<bool> {
+                    port.transmit_after_rx(wake.output(), |port| -> anyhow::Result<bool> {
                         let mut sent = false;
                         for class in classes {
                             let (count, blocked) = service_class_output(
@@ -560,7 +614,10 @@ impl WorkerRuntime {
                                 port,
                                 cx,
                                 now,
-                                class,
+                                (
+                                    class,
+                                    &mut self.edges.tx[usize::from(class == TxClass::Bulk)],
+                                ),
                                 ifindex,
                                 &self.endpoints,
                             )?;
@@ -591,6 +648,10 @@ impl WorkerRuntime {
                 self.owner_id,
                 self.devices.iter().map(|d| (&*d.info, d.queues.as_slice())),
                 diag,
+                self.edges,
+                self.realms
+                    .iter()
+                    .filter_map(|r| r.driver.direct_udp_counters()),
             );
         }
     }
@@ -649,9 +710,39 @@ mod rx_tests {
     }
 
     #[test]
+    fn nonfatal_rx_refusals_do_not_mix_tcp_and_udp() {
+        let mut rx = RxBatchResult::default();
+        let mut edges = IngressEdges::default();
+        let src = tests::source(41000, None);
+        let mut udp = [0; 64];
+        let n = wire::udp::emit_packet(&mut udp, src.src, src.dst, b"udp").unwrap();
+        let tcp = tests::tcp_segment(src.src, src.dst, 1, 1, wire::tcp::ACK, &[]);
+        for (packet, kind) in [
+            (&udp[..n], io::ErrorKind::WouldBlock),
+            (&tcp[..], io::ErrorKind::OutOfMemory),
+        ] {
+            rx.packet(
+                &mut None,
+                &[packet],
+                &mut 0,
+                &mut edges,
+                || Some(decoded(packet.len())),
+                |_, _, _, _| Err(kind.into()),
+            );
+        }
+        assert_eq!(rx.finish(Ok(2), 1, "test", 1, 0).unwrap(), 2);
+        assert_eq!(
+            (edges.rx_would_block.udp, edges.rx_out_of_memory.tcp),
+            (1, 1)
+        );
+        assert_eq!(edges.rx_would_block.tcp + edges.rx_out_of_memory.udp, 0);
+    }
+
+    #[test]
     fn delivery_error_survives_rx_completion() {
         let mut rx = RxBatchResult::default();
         let mut rejected = 0;
+        let mut edges = IngressEdges::default();
         let segments: &[&[u8]] = &[&[0u8; 32]];
         let capture = GeneralCapture {
             authority: Default::default(),
@@ -662,6 +753,7 @@ mod rx_tests {
             &mut None,
             segments,
             &mut rejected,
+            &mut edges,
             || capture.decode(segments, &[], 0).ok(),
             |_, _, _, _| panic!("decode rejection delivered"),
         );
@@ -670,16 +762,19 @@ mod rx_tests {
                 &mut None,
                 segments,
                 &mut rejected,
+                &mut edges,
                 || Some(decoded(length)),
                 |_, _, _, _| panic!("invalid L3 view delivered"),
             );
         }
         assert_eq!(rejected, 1, "only decode rejection counts");
+        assert_eq!((edges.decode_rejected, edges.invalid_l3), (1, 2));
         // Inject the errno at the delivery boundary, not in TCP admission or device decoding.
         rx.packet(
             &mut None,
             segments,
             &mut rejected,
+            &mut edges,
             || Some(decoded(32)),
             |_, _, _, _| {
                 Err(io::Error::new(
@@ -788,6 +883,34 @@ mod rx_tests {
     }
 
     #[tokio::test]
+    async fn cpu_missing_peer_is_disposed_before_member_submission() {
+        let (scope, mut realm, endpoints, owner) = output_fixture().await;
+        let mut cx = Context::from_waker(Waker::noop());
+        let src = tests::source(41000, None);
+        scope
+            .datagram_sender(src.dst)
+            .send_to(b"no peer", src.src)
+            .await
+            .unwrap();
+        let mut edges = TxEdges::default();
+        let result = service_member_output(
+            &mut realm,
+            &mut cx,
+            &endpoints,
+            TxClass::Bulk,
+            &mut edges,
+            |_, _, _, _, _| panic!("submitted without a peer"),
+        )
+        .unwrap();
+        assert_eq!(result, (1, false));
+        assert_eq!(
+            (edges.emitted, edges.missing_peer_disposed, edges.published),
+            (1, 1, 0)
+        );
+        close_output(&mut realm, endpoints, owner).await;
+    }
+
+    #[tokio::test]
     async fn pending_head_continues_same_class() {
         let (scope, mut realm, endpoints, owner) = output_fixture().await;
         let now = Instant::now();
@@ -806,26 +929,42 @@ mod rx_tests {
         }
         let mut cx = Context::from_waker(Waker::noop());
         let class = TxClass::Bulk;
+        let mut edges = TxEdges::default();
         assert_eq!(
-            service_member_output(&mut realm, &mut cx, &endpoints, class, |_, _, _, out| Ok(
-                Some(out)
-            ))
+            service_member_output(
+                &mut realm,
+                &mut cx,
+                &endpoints,
+                class,
+                &mut edges,
+                |_, _, _, out, _| Ok(Some(out))
+            )
             .unwrap(),
             (0, true)
         );
         let (tx, rx) = std::os::unix::net::UnixDatagram::pair().unwrap();
         rx.set_nonblocking(true).unwrap();
-        let result =
-            service_member_output(&mut realm, &mut cx, &endpoints, class, |_, _, path, out| {
+        let result = service_member_output(
+            &mut realm,
+            &mut cx,
+            &endpoints,
+            class,
+            &mut edges,
+            |_, _, path, out, _| {
                 assert_eq!(path, tests::path());
                 tx.send(out.packet())?;
                 Ok(None)
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert_eq!(
             result,
             (2, false),
             "restored credit must submit both the head and its suffix this turn"
+        );
+        assert_eq!(
+            edges.emitted, 2,
+            "pending retries cannot count a second emission"
         );
         for value in *b"AB" {
             let mut packet = [0; 128];
@@ -834,6 +973,38 @@ mod rx_tests {
         }
         drop(flow);
         close_output(&mut realm, endpoints, owner).await;
+    }
+
+    #[test]
+    fn oversize_rx_progress_drives_only_consumed_batches_and_preserves_debt() {
+        let mut wake = TurnWake::default();
+        let mut turns = TurnBudget::native();
+        let mut drops = 0;
+        for _ in 0..epoll::MAX_CONSECUTIVE_TURNS {
+            assert!(!turns.poll_due(&[]));
+            turns.charge();
+            let after = drops + BATCH as u64;
+            assert!(wake.finish_rx((Ok(0), Ok(()), true), drops, after).unwrap());
+            drops = after;
+        }
+        assert!(turns.poll_due(&[]));
+        // A partial or FILL-blocked chain leaves both observations unchanged.
+        assert!(
+            !wake
+                .finish_rx((Ok(0), Ok(()), false), drops, drops)
+                .unwrap()
+        );
+        assert!(matches!(wake.output(), TxBatchWake::Settle));
+        assert!(matches!(wake.output(), TxBatchWake::Immediate));
+        assert!(
+            wake.finish_rx((Ok(1), Ok(()), false), drops, drops)
+                .unwrap()
+        );
+        let kick = Err(io::Error::from_raw_os_error(libc::EIO));
+        assert!(
+            wake.finish_rx((Ok(0), kick, false), drops, drops + 1)
+                .is_err()
+        );
     }
 
     #[test]
@@ -876,6 +1047,7 @@ mod rx_tests {
                 &mut None,
                 segments,
                 &mut 0,
+                &mut Default::default(),
                 || Some(decoded(32)),
                 |_, _, _, _| {
                     delivered += 1;

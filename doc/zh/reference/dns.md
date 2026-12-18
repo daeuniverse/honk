@@ -76,7 +76,7 @@ dns {
 
 续行从下一行带空格的 `->` 开始；允许只有注释的行，空行会中断链。设置块字段有 `upstream`、`timeout`、`ecs`、`cache`、`project`、`prefer`、`ttl`、`drop_qtype`、`reject`、`reply` 和 `response`。`upstream` 必须指定解析器或上游名称、`asis`、`hosts`，或它们组成的 `fallback`/`parallel` 组合。`forward(name[, timeout: <duration>])` 在链中指定目标，并可附加超时。
 
-一条链必须正好有一个目标阶段，其他每种阶段最多一个；重复阶段会被拒绝。解析器引用不能成环，深度最多 8 层。组合包含 2 到 4 个分支；一条链的分支合计最多 4 个并发叶子。`parallel` 不能包含另一个 `parallel`。response 表最多嵌套 8 层。
+一条链必须正好有一个目标阶段，其他每种阶段最多一个；重复阶段会被拒绝。解析器引用不能成环。每条路径上的解析器引用、组合分支和 `response` 表共用 8 层深度上限。组合包含 2 到 4 个分支；一条链的分支合计最多 4 个并发叶子。`parallel` 不能包含另一个 `parallel`。
 
 ### 阶段
 
@@ -89,7 +89,7 @@ dns {
 | `reject` 或 `reject(nodata\|nxdomain\|refused)` | 可选 RCODE | 返回该 RCODE 的本地应答；裸 `reject` 是 `nodata`。 |
 | `reply(IP, ..., [ttl: <seconds>])` | 一个或多个字面 IP；可选正 TTL，默认 `60` | 返回合成的 NOERROR 应答，带上匹配的 A/AAAA 记录；其他 QTYPE 得到 NODATA。`reply` 默认不发布路由事实；设置 `project(on)` 后，只有符合条件且非回环、非未指定的字面地址才发布。 |
 | `fallback(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | 2 到 4 条用 `->` 连接的阶段链 | 按顺序启动分支。前一个分支失败或返回不可用应答时启动下一个分支；设置 `wait` 时，等待到期也会启动下一个分支；任何分支返回 `Closed` 或 `BudgetExceeded`，或第一分支出现拒绝、过载或终止型上游错误，都会结束整组；`primary_timeout` 限制第一个分支。 |
-| `parallel(branch, ... [, accept: <conditions>])` | 2 到 4 条用 `->` 连接的阶段链 | 符合推测执行资格的分支同时启动；不符合资格的分支会等待，直到取得主分支资格。 |
+| `parallel(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | 2 到 4 条用 `->` 连接的阶段链 | 符合推测执行资格的分支同时启动；不符合资格的分支会等待，直到取得主分支资格。`primary_timeout` 限制第一个分支的执行时间。可以设置 `wait`，但它只在 `fallback` 中错开分支启动时间。 |
 | `accept` | | 仅用于 response 表：保留当前应答。 |
 | `cache(off\|false)` | | 该路径绕过缓存读写；普通阶段链可直接使用，`fallback` 或 `parallel` 内则要放在整个组合上，不能放在分支内。 |
 | `drop_qtype(type, ...)` | QTYPE 名称或数字码 | 在交换前对匹配的 QTYPE 返回 NODATA，不缓存也不生成路由投影。 |

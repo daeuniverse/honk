@@ -28,7 +28,7 @@ pub use capture::{Capture, DecodeError, DecodedPacket, GeneralCapture, Protocol,
 pub use port::{
     BindMode, FRAME_SIZE, GeneratedTx, KickGate, MAX_SEGMENTS, Port, PortBudget, PortConfig,
     PortCounters, RetainedRxHandle, RetainedRxIdentity, RingSnapshot, RxCompletion, RxDisposition,
-    SocketStats, TX_METADATA_LEN, TxBatchWake, TxChecksumRequest, TxFrame, TxRegistration, TxSink,
-    tx_metadata_fits,
+    SocketStats, TX_METADATA_LEN, TxBatchWake, TxChecksumRequest, TxCounters, TxFrame,
+    TxRegistration, TxSink, WakeupCounters, Wakeups, tx_metadata_fits,
 };
 pub use rtnl::TopologyDrain;

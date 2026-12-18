@@ -81,6 +81,7 @@ pub(super) fn diagnostics<'a>(
             errno: None,
             read_errors: 0,
             rings: None,
+            port: None,
         }),
     )
 }
@@ -89,6 +90,8 @@ pub(super) fn sample_queues<'a>(
     worker: usize,
     devices: impl Iterator<Item = (&'a DeviceInfo, &'a [Queue])>,
     diagnostics: &Diagnostics,
+    mut edges: WorkerEdges,
+    direct: impl Iterator<Item = crate::control::udp_endpoint::direct::DirectUdpCounters>,
 ) {
     let at = SystemTime::now();
     let mut index = 0;
@@ -97,18 +100,41 @@ pub(super) fn sample_queues<'a>(
             let port = &queue.io;
             let socket = port.stats();
             let rings = port.rings();
+            let counters = port.counters();
+            for (tx, class) in edges.tx.iter_mut().zip([TxClass::Control, TxClass::Bulk]) {
+                let c = port.tx_counters(class);
+                tx.published = tx.published.saturating_add(c.published);
+                tx.port_would_block = tx.port_would_block.saturating_add(c.port_would_block);
+                tx.burst_empty_or_short_cancelled = tx
+                    .burst_empty_or_short_cancelled
+                    .saturating_add(c.burst_empty_or_short_cancelled);
+            }
             tracing::debug!(worker, interface = %info.name, queue = queue.id,
-                socket = ?socket, rings = ?rings, counters = ?port.counters(),
+                socket = ?socket, rings = ?rings, ?counters,
                 "XDP queue pressure");
             let queue_index = info
                 .queues
                 .iter()
                 .position(|id| *id == queue.id)
                 .expect("original queue identity");
-            diagnostics.sample(index + queue_index, at, socket, rings);
+            diagnostics.sample(
+                index + queue_index,
+                at,
+                socket,
+                rings,
+                PortSample {
+                    counters,
+                    wakeups: port.wakeups(),
+                },
+            );
         }
         index += info.queues.len();
     }
+    // Sum lifetime totals into the copy for this sample, never into the live row.
+    for counts in direct {
+        edges.direct_udp.get_or_insert_default().merge(counts);
+    }
+    diagnostics.sample_worker(worker, edges);
 }
 
 pub(super) fn l3_segments<'a>(
@@ -166,6 +192,46 @@ pub(super) fn fill_output(
     Ok(())
 }
 
+impl ProtocolCounts {
+    pub(super) fn record(&mut self, ip: &Result<wire::IpPacket, wire::ParseError>) {
+        let count = match ip {
+            Ok(ip) if ip.proto == wire::PROTO_UDP => &mut self.udp,
+            Ok(ip) if ip.proto == wire::PROTO_TCP => &mut self.tcp,
+            Err(wire::ParseError::Fragment) => &mut self.fragment,
+            _ => &mut self.other,
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
+pub(super) struct IngressL3<'a> {
+    pub(super) segments: &'a [&'a [u8]],
+    pub(super) view: PacketView<'a>,
+    pub(super) single: Option<PhysicalPacket<'a>>,
+}
+
+impl<'a> IngressL3<'a> {
+    pub(super) fn new(segments: &'a [&'a [u8]]) -> Result<Self, wire::ParseError> {
+        let view = PacketView::new(segments)?;
+        let single = match segments {
+            [packet] => Some(PhysicalPacket::parse(packet)),
+            _ => None,
+        };
+        Ok(Self {
+            segments,
+            view,
+            single,
+        })
+    }
+
+    fn record(&self, counts: &mut ProtocolCounts) {
+        match &self.single {
+            Some(packet) => counts.record(packet.ip()),
+            None => counts.record(&self.view.parse_ip()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RxBatchResult(Option<io::Error>);
 
@@ -175,12 +241,13 @@ impl RxBatchResult {
         batch: &mut Option<crate::control::netstack::RealmRxBatch<'a>>,
         segments: &[&[u8]],
         rejected: &mut u64,
+        edges: &mut IngressEdges,
         decode: impl FnOnce() -> Option<DecodedPacket>,
         deliver: impl FnOnce(
             &mut Option<crate::control::netstack::RealmRxBatch<'a>>,
             DecodedPacket,
-            &[&[u8]],
-            PacketView<'_>,
+            &IngressL3<'_>,
+            &mut IngressEdges,
         ) -> io::Result<()>,
     ) {
         if self.0.is_some() {
@@ -188,25 +255,27 @@ impl RxBatchResult {
         }
         let Some(decoded) = decode() else {
             *rejected = rejected.saturating_add(1);
+            edges.decode_rejected = edges.decode_rejected.saturating_add(1);
             batch.take();
             return;
         };
         let mut l3 = [&[][..]; 18];
         let Some(count) = l3_segments(segments, decoded, &mut l3) else {
+            edges.invalid_l3 = edges.invalid_l3.saturating_add(1);
             batch.take();
             return;
         };
-        let Ok(view) = PacketView::new(&l3[..count]) else {
+        let Ok(l3) = IngressL3::new(&l3[..count]) else {
+            edges.invalid_l3 = edges.invalid_l3.saturating_add(1);
             batch.take();
             return;
         };
-        if let Err(error) = deliver(batch, decoded, &l3[..count], view) {
+        if let Err(error) = deliver(batch, decoded, &l3, edges) {
             batch.take();
-            if !matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
-            ) {
-                self.0 = Some(error);
+            match error.kind() {
+                io::ErrorKind::WouldBlock => l3.record(&mut edges.rx_would_block),
+                io::ErrorKind::OutOfMemory => l3.record(&mut edges.rx_out_of_memory),
+                _ => self.0 = Some(error),
             }
         }
     }
@@ -240,6 +309,7 @@ pub(super) struct PhysicalRx<'a> {
     pub realms: &'a mut [Realm],
     pub staging: &'a mut [u8],
     pub pressure: &'a mut PressureCounters,
+    pub edges: &'a mut IngressEdges,
     pub qualified: &'a mut u64,
     pub unavailable: &'a mut bool,
 }
@@ -271,8 +341,9 @@ impl PhysicalRx<'_> {
                     batch,
                     segments,
                     &mut self.pressure.capture_rejected,
+                    self.edges,
                     || capture.decode(segments, metadata, qid).ok(),
-                    |batch, decoded, l3, view| {
+                    |batch, decoded, l3, edges| {
                         let Some(p) = placements.iter().find(|p| {
                             p.device == index
                                 && p.link.mac == decoded.destination_mac
@@ -285,6 +356,7 @@ impl PhysicalRx<'_> {
                                     .zip(decoded.vlan_tci)
                                     .all(|(a, b)| a & 0xfff == b & 0xfff)
                         }) else {
+                            l3.record(&mut edges.placement_miss);
                             batch.take();
                             return Ok(());
                         };
@@ -309,12 +381,12 @@ impl PhysicalRx<'_> {
                                 &p.realm,
                                 worker,
                                 l3,
-                                view,
                                 self.staging,
                                 (now, now),
                                 path,
                                 local,
                                 &mut local_peer,
+                                edges,
                             )?
                             .qualified_rx
                         {

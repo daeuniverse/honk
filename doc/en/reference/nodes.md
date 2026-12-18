@@ -227,6 +227,7 @@ The outbound constructor uses the same checked decoder for directly constructed 
 Every canonical adapter completion applies intrinsic validation: ordinary share links, VMess JSON, standalone flat Node serde, and subscription imports.
 
 - UUID-based protocols require valid UUIDs. Unsupported cipher, transport, packet capability, flow, ALPN context, or hopping sets reject before identity derivation.
+- On a TLS or QUIC node, a malformed `tls_pin_sha256` rejects the node before identity derivation, so it is never loaded without its pin. A node list, such as a `node` section or a subscription body, warns and skips that entry; `Node::from_share_link`, which parses a single link, returns an error.
 - Without VLESS Encryption, Vision requires TLS or REALITY. Constructed nodes also reject empty SNI/flow/network values that adapters normalize away.
 - Feed-only nonempty-password requirements remain format-specific. Optional SOCKS authentication and handler-supported empty credentials remain valid.
 - Invalid dae node lines and feed entries retain their existing skip policy; valid siblings survive.

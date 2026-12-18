@@ -234,6 +234,35 @@ fn removed_vless_mode_is_terminal_at_the_dae_entry() {
 }
 
 #[test]
+fn malformed_certificate_pin_drops_only_its_node_entry() {
+    use honk_config::diagnostic::Severity;
+
+    let input = "node {\n 'socks5://127.0.0.1:1080#good'\n 'trojan://PRIVATE_PASSWORD@example.com:443?pinSHA256=PRIVATE_PIN#bad'\n}\n";
+    let mut diagnostics = Vec::new();
+    let config =
+        honk_config::parser::parse_dae_config_with_detailed_diagnostics(input, &mut diagnostics)
+            .unwrap();
+    assert_eq!(
+        config
+            .nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .collect::<Vec<_>>(),
+        ["good"]
+    );
+    let [diagnostic] = diagnostics.as_slice() else {
+        panic!("expected one warning: {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.code, "invalid-config-value");
+    assert_eq!(diagnostic.setting.to_string(), "nodes[2].tls_pin_sha256");
+    assert_eq!(diagnostic.entry_index, Some(2));
+    assert_eq!(diagnostic.line, Some(3));
+    assert_eq!(diagnostic.severity, Severity::Warning);
+    assert!(!diagnostic.terminal);
+    assert!(!format!("{diagnostic:?}").contains("PRIVATE_"));
+}
+
+#[test]
 fn recoverable_vless_rejections_keep_reasons_and_entry_sources() {
     use honk_config::diagnostic::{SafeValue, Severity};
 

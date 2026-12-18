@@ -359,7 +359,8 @@ impl PacketDriver {
 #[cfg(packet_datapath)]
 impl Inner {
     pub(super) fn binding_drained(&self) -> bool {
-        self.protocol.slots.iter().all(Option::is_none)
+        self.protocol.slot_index.is_empty()
+            && self.protocol.slots.iter().all(Option::is_none)
             && self.custody.source_work.is_empty()
             && self.protocol.waiters.iter().all(Option::is_none)
             && self.protocol.queued == 0

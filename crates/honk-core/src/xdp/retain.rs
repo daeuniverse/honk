@@ -42,7 +42,7 @@ pub(super) fn release_completed_on(realms: &mut [Realm], completed: &mut [Option
         return OutputOwner::release_batch(completed);
     }
     if let [realm] = realms {
-        return release_with(completed, |output| realm.driver.complete_local(output));
+        return release_with(completed, realm.driver.local_completer());
     }
     let mut last = None;
     release_with(completed, |output| {
@@ -78,6 +78,7 @@ fn release_with(
             nonlocal = true;
         }
     }
+    drop(local);
     if nonlocal {
         OutputOwner::release_batch(completed);
     }

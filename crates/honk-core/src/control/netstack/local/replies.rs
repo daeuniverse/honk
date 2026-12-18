@@ -331,6 +331,7 @@ struct ClaimedReply {
     payload: Vec<u8>,
     follows: bool,
     result: Option<io::Result<usize>>,
+    output: Option<usize>,
 }
 
 pub(crate) struct ReplyBatch<'a> {
@@ -342,6 +343,7 @@ pub(crate) struct ReplyBatch<'a> {
     previous_failed: bool,
     peer_cache: Option<crate::xdp::worker::CheckedReplyPath>,
     updating: Option<(IpAddr, SourceUpdate<'a>)>,
+    first_output: usize,
 }
 
 impl PacketDriver {
@@ -374,7 +376,8 @@ impl PacketDriver {
 }
 
 impl PacketScope {
-    // One device owner drives this FIFO; producers, cancellation and close may run during encoding.
+    // The device owner services generated CQ and queued returns only after this batch.
+    // Producers, cancellation and close may run during encoding.
     pub(crate) fn with_udp_replies<T>(
         &self,
         limit: usize,
@@ -405,6 +408,7 @@ impl PacketScope {
                 payload: std::mem::take(&mut slot.payload),
                 follows: slot.follows,
                 result: None,
+                output: None,
             });
         }
         drop(replies);
@@ -417,6 +421,7 @@ impl PacketScope {
             previous_failed,
             peer_cache: None,
             updating: None,
+            first_output: 0,
         };
         work(&mut batch)
     }
@@ -433,6 +438,7 @@ impl Drop for ReplyBatch<'_> {
             return;
         }
         let shared = self.shared;
+        self.flush_outputs();
         self.updating.take();
         let mut wakes = [const { None }; honk_netstack::MAX_TX_BURST];
         let mut replies = shared.replies.lock();
@@ -524,6 +530,29 @@ impl Drop for ReplyBatch<'_> {
 }
 
 impl ReplyBatch<'_> {
+    // The FIFO still owns each exact tuple, and SourceUpdate covers this IP. Transfer
+    // the run before either protection ends, including a publisher's interrupted head.
+    fn flush_outputs(&mut self) {
+        let start = std::mem::replace(&mut self.first_output, self.used);
+        let mut view = None;
+        for claim in self.claims[start..self.used].iter().flatten() {
+            if let Some(index) = claim.output {
+                let route = &claim.route;
+                view.get_or_insert_with(|| self.shared.retained.lock())
+                    .pin_output(
+                        index,
+                        route.client.ip(),
+                        Some(Quote {
+                            source: route.client.ip(),
+                            destination: route.source.ip(),
+                            protocol: honk_netstack::wire::PROTO_UDP,
+                            ports: Some((route.client.port(), route.source.port())),
+                        }),
+                    );
+            }
+        }
+    }
+
     pub(crate) fn queued(&self) -> usize {
         self.len - self.used
     }
@@ -585,18 +614,27 @@ impl ReplyBatch<'_> {
             ) => return Ok(false),
             Err(error) => return Err(io::Error::other(error)),
         };
-        let claim = self.claims[self.used].as_mut().expect("funded reply head");
+        let ip = self.claims[self.used]
+            .as_ref()
+            .expect("funded reply head")
+            .route
+            .client
+            .ip();
+        if self.updating.as_ref().is_none_or(|(old, _)| *old != ip) {
+            self.flush_outputs();
+            self.updating.take();
+            self.updating = Some((ip, self.shared.source_update(Some(ip))));
+        } else if l3.is_none() {
+            self.flush_outputs();
+        }
+        let claim = self.claims[self.used].as_mut().unwrap();
         self.used += 1;
         let route = &claim.route;
         let payload = &claim.payload;
-        let ip = route.client.ip();
-        if self.updating.as_ref().is_none_or(|(old, _)| *old != ip) {
-            self.updating.take();
-            self.updating = Some((ip, self.shared.source_update(Some(ip))));
-        }
         let result = if let Some(frame) = l3 {
             match owner.encode_udp_reply(self.scope, lease, route, payload, frame) {
                 Ok((n, receipt)) => {
+                    claim.output = Some(owner.inner.index(lease));
                     if let Err(error) = publish(n, receipt) {
                         self.previous_failed = true;
                         claim.result = Some(Err(io::Error::other(
@@ -611,12 +649,13 @@ impl ReplyBatch<'_> {
         } else {
             owner.send_cpu_reply(self.shared, lease, route, payload)
         };
-        if result.is_err() {
-            owner.inner.release_unused_local_peer(route.client.ip());
-        }
         let accepted = result.is_ok();
         self.previous_failed = !accepted;
         claim.result = Some(result);
+        if !accepted {
+            self.flush_outputs();
+            owner.inner.release_unused_local_peer(ip);
+        }
         Ok(accepted)
     }
 }
@@ -651,27 +690,14 @@ impl LocalOwner {
                 frame,
             )
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let queued = state.install(
-            lease,
-            Some(Quote {
-                source: route.client.ip(),
-                destination: route.source.ip(),
-                protocol: honk_netstack::wire::PROTO_UDP,
-                ports: Some((route.client.port(), route.source.port())),
-            }),
-            tx,
-            TxClass::Bulk,
-            OutputTarget {
-                slot: None,
-                address: route.client.ip(),
-            },
-            None,
-        )?;
-        grant.lease = None;
-        let pin = grant.inner.physical.tables.holds[index]
-            .take()
+        let pin = state
+            .peer_hold_at(route.client.ip())
             .expect("validated physical reply peer")
+            .clone()
             .into_pin();
+        let queued = state.submit_output(lease, tx, TxClass::Bulk, None)?;
+        state.output_peers[index] = Some(route.client.ip());
+        grant.lease = None;
         Ok((
             tx,
             OutputOwner {
@@ -1021,6 +1047,55 @@ mod tests {
         owner.run().await;
         drop((sender, scope));
         assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn generated_replies_share_the_installed_peer_but_retire_distinct_quotes() {
+        let client = "192.0.2.1:41000".parse().unwrap();
+        let remote = "198.51.100.1:443".parse().unwrap();
+        let path = crate::xdp::routing_input::test_peer(1, 0, [2; 6], 7).original_path();
+        let (scope, owner, mut driver, first) =
+            PacketScope::udp_reply_fixture(client, remote, path, TxCaps::NONE);
+        let mut second = first.clone();
+        second.source.set_port(444);
+        let kept = |dst| scope.retains_gateway_work(client, dst, honk_netstack::wire::PROTO_UDP);
+        let mut a = Box::pin(first.send_to(b"a", client));
+        let mut b = Box::pin(second.send_to(b"bb", client));
+        assert!(futures::poll!(&mut a).is_pending() && futures::poll!(&mut b).is_pending());
+        let mut frames = Vec::new();
+        scope.with_udp_replies(2, |batch| {
+            for _ in 0..2 {
+                assert!(
+                    batch
+                        .emit(&mut driver, Some(&mut [0; 1280]), |_, frame| {
+                            assert!(kept(remote) && kept(second.source));
+                            frames.push(frame);
+                            Ok(())
+                        })
+                        .unwrap()
+                );
+            }
+        });
+        assert_eq!((a.await.unwrap(), b.await.unwrap()), (1, 2));
+        let inner = &driver.local.as_ref().unwrap().inner;
+        let steps = inner
+            .local_peers
+            .as_ref()
+            .unwrap()
+            .lookup_steps
+            .load(Ordering::Relaxed);
+        assert!(
+            steps <= 5,
+            "redundant reply peer installation: {steps} probes"
+        );
+        assert!(driver.complete_local(&mut frames[1]));
+        assert!(kept(remote) && !kept(second.source));
+        assert!(driver.complete_local(&mut frames[0]));
+        assert!(!kept(remote) && driver.local_peer_hold(client.ip()).is_none());
+        drop((first, second));
+        scope.shutdown(true);
+        drop(driver);
+        owner.run().await;
     }
 
     #[tokio::test]

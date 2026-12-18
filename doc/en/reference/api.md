@@ -1580,6 +1580,17 @@ XDP publishes `x-honk.xdp` from the capture owner's latest observations. The sum
 
 `cross_worker_handoffs` counts packet envelopes enqueued to another worker, not deliveries. `handoffs[destination][kind]` splits packets and L3 bytes by destination worker (`0 <= destination < W`; the source is not recorded) and kind (0: ingress requiring classification, 1: Endpoint). For compatibility, a one-worker capture also returns a zero row for destination 1. `packets` and `l3_bytes` count successful enqueues; `refused` and `refused_l3_bytes` count a full shared cell pool or a destination queue that did not accept the envelope. Counters exclude L2, driver metadata and local traffic. These count handoffs, not TCP application bytes or unique packets. Compare deltas only within the same capture. `dispatch_dropped` counts packets whose owner selection failed for lack of memory; a full destination queue counts in `handoffs` instead.
 
+`handoff_edges[destination][kind]` splits refusals into `no_cell`, `mailbox_full` and `mailbox_closed` for each actual destination. `received` counts normal dequeues, not successful handling. `close_drained` counts envelopes discarded on close. Reconcile only when producers have stopped and mailboxes are empty: live counters and owner samples are not simultaneous.
+
+`worker_edges[worker]` contains cumulative decimal strings from existing owner turns (readiness, at most once a second during service, and before normal close). GET does not refresh them.
+
+- `ingress` separates local attempts, remote attempts and accepted enqueues by IP protocol. Fragments count before reassembly. RX and mailbox `WouldBlock` and `OutOfMemory` can overlap those attempts.
+- `tx.control` and `tx.bulk` distinguish first emissions, producer publications, missing peers, port pressure and scope reservation failures. `idle` means the funded scalar pull found no packet. `burst_empty_or_short_cancelled` counts unused reserved frames, not bursts.
+- `epoll` counts sleep aborts and actual sleep calls by earliest deadline, excluding nonblocking probes. `driver_due` means no time remained. A returned eventfd takes precedence over other ready descriptors.
+- `direct_udp` sums local reactors or is null without one. `send_batches` and `submitted_packets` count batches and datagrams accepted by the socket, at syscall return for epoll and on successful completion for `io_uring`. Pending or failed sends do not count. `gso_batches` and `gso_packets` include only accepted multi-datagram `UDP_SEGMENT` sends. Plain sends after GSO refusal count only toward the send totals.
+
+In full detail, `queues[].port` is null until sampled. `counters` distinguishes TX descriptors from published packets. `port.counters.rx_oversize_drops` is a decimal string counting complete, valid RX packets dropped above the physical MTU plus 22 bytes, once per packet, not per descriptor. `wakeups` splits RX and TX checks by call site, including flag hits, issued syscalls, gate suppressions and transient errors.
+
 `ownership_dir_full`, `udp_reply_queue_full` and `remote_backpressure` report saturated TCP ownership admission, UDP reply admission and remote TCP buffer pressure respectively; a pressure event is not evidence of packet loss. `direct_attach_fallback` counts attempts to use Remote after a Direct attachment could not be made; `direct_attach_fallback_failed` is the subset that did not bind Remote. Both views use decimal strings. Handoff and Direct fallback counters saturate.
 
 `dns_projection_state` distinguishes `disabled_by_config`, `inactive_no_domain_rules`, `staged_closed`, `active_tcp_udp`, `degraded_fallback` (with `dns_projection_reason`), and `closed`. `would_pass_dns` counts shadow decisions, not native traffic. `dns_projection_counters` contains `bank_id`, `inserted`, `memory_bytes`, `reclaim_errors`, `reclaimed`, `renewals`, `revocations`, `saturated`, `saturation_rotations`, `scanned` and `skipped` from the sampled bank; `revocations` counts policy withdrawals only, while `renewals` and `saturation_rotations` count expiry extensions and full-bank pressure rotations separately. honk exposes no domain or IP.
@@ -1822,7 +1833,7 @@ Download or extraction failures are logged and do not stop the engine.
 ```text
 {
   outbounds: [{ name, totalConns, activeConns, upload, download, errors }],
-  xdp: null | { state, state_changed_at_unix_ms, queue_count, cross_worker_handoffs, handoffs, dispatch_dropped, notrack_observed, ownership_dir_full, udp_reply_queue_full, remote_backpressure, direct_attach_fallback, direct_attach_fallback_failed, dns_projection_state, dns_projection_reason, would_pass_dns, dns_decisions, dns_projection_counters, truncated, queues },
+  xdp: null | { state, state_changed_at_unix_ms, queue_count, cross_worker_handoffs, handoffs, handoff_edges, worker_edges, dispatch_dropped, notrack_observed, ownership_dir_full, udp_reply_queue_full, remote_backpressure, direct_attach_fallback, direct_attach_fallback_failed, dns_projection_state, dns_projection_reason, would_pass_dns, dns_decisions, dns_projection_counters, truncated, queues },
   pool: { readyHits, readyMisses, entries },
   dns: {
     exchange_budget_exceeded, parallel_loser_cancelled, fallback_hedged,

@@ -184,6 +184,18 @@ impl BackendKind {
         payloads: &[&[u8]],
         gso: &mut bool,
     ) -> io::Result<usize> {
+        self.send_reported(socket, peer, payloads, gso)
+            .map(|(n, _)| n)
+    }
+
+    /// As `send`, reporting whether this prefix used UDP_SEGMENT (not sendmmsg).
+    pub fn send_reported(
+        self,
+        socket: &(impl AsFd + ?Sized),
+        peer: &SockAddr,
+        payloads: &[&[u8]],
+        gso: &mut bool,
+    ) -> io::Result<(usize, bool)> {
         sys::send_plain(socket, peer, payloads, gso)
     }
 

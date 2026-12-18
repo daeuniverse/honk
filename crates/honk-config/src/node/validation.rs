@@ -258,6 +258,9 @@ impl Node {
         }
         let Some(tls) = self.tls() else { return Ok(()) };
         tls.validate_alpn()?;
+        if self.uses_tls() {
+            tls.validate_pin()?;
+        }
         let reality = tls
             .effective_reality_public_key()
             .map_err(|message| ValidationFailure::new(Some("reality_public_key"), message))?

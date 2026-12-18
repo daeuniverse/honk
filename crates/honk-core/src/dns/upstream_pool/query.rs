@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use honk_config::types::DnsProtocol;
 
@@ -95,54 +95,63 @@ impl UpstreamPool {
         &self,
         entry: &UpstreamEntry,
         address: SocketAddr,
-        attempted: &[Option<Arc<UdpPool>>],
+        attempted: &[Option<Weak<UdpPool>>],
         expand: bool,
     ) -> anyhow::Result<Arc<UdpPool>> {
         let family = usize::from(address.is_ipv6());
-        let choose = || {
+        let choose = |keep_fallback: bool| {
             let state = entry.udp.lock();
             let Some(pools) = state.pools[family]
                 .as_ref()
                 .filter(|pools| pools.address == address)
             else {
-                return (None, Some(0));
+                return Err((None, 0));
             };
-            let best = pools
-                .shards
-                .iter()
-                .flatten()
-                .filter(|pool| !pool.is_stopped())
-                .filter(|pool| {
-                    !attempted
+            // Two snapshots could select a shard as both fallback and victim,
+            // pinning the very credit its replacement needs.
+            let mut best = None;
+            let mut vacant = None;
+            for (index, shard) in pools.shards.iter().enumerate() {
+                let Some((pool, pending)) = shard
+                    .as_ref()
+                    .and_then(|pool| pool.reusable_pending().map(|pending| (pool, pending)))
+                else {
+                    vacant.get_or_insert(index);
+                    continue;
+                };
+                if best.is_none_or(|(_, count)| pending < count)
+                    && !attempted
                         .iter()
                         .flatten()
-                        .any(|previous| Arc::ptr_eq(previous, pool))
-                })
-                .map(|pool| (pool, pool.pending_count()))
-                .min_by_key(|(_, pending)| *pending);
-            let vacant = pools
-                .shards
-                .iter()
-                .position(|pool| pool.as_ref().is_none_or(|pool| pool.is_stopped()));
-            let primary_missing = pools.shards[0]
-                .as_ref()
-                .is_none_or(|pool| pool.is_stopped());
+                        .any(|previous| previous.as_ptr() == Arc::as_ptr(pool))
+                {
+                    best = Some((pool, pending));
+                }
+            }
+            let primary_missing = vacant == Some(0);
             let grow = primary_missing
                 || expand
                 || best
                     .as_ref()
                     .is_none_or(|(_, pending)| *pending > super::UDP_SHARD_EXPANSION_PENDING);
-            (
-                best.map(|(pool, _)| Arc::clone(pool)),
-                vacant.filter(|_| grow),
-            )
+            let cached = best.map(|(pool, _)| pool);
+            if let Some(slot) = vacant.filter(|_| grow) {
+                // A strong fallback can pin the credit needed by this creator or
+                // the one ahead of us. Only the post-admission snapshot matters.
+                let fallback = cached.filter(|_| keep_fallback).map(Arc::downgrade);
+                Err((fallback, slot))
+            } else {
+                Ok(cached.cloned())
+            }
+        };
+        let reuse = |cached: Option<Arc<UdpPool>>| {
+            cached
+                .map(|pool| (pool, true))
+                .ok_or_else(|| anyhow::Error::new(UdpPoolCapacity::SHARDS))
         };
         let (pool, reused) = async {
-            let (cached, slot) = choose();
-            if slot.is_none() {
-                return cached
-                    .map(|pool| (pool, true))
-                    .ok_or_else(|| anyhow::Error::new(UdpPoolCapacity::SHARDS));
+            if let Ok(cached) = choose(false) {
+                return reuse(cached);
             }
             let reset = self.admission.subscribe_reset();
             let deadline = tokio::time::Instant::now() + self.dns_dial_timeout;
@@ -152,11 +161,26 @@ impl UpstreamPool {
                     anyhow::Error::new(honk_outbound::proxy::PacketRejection::Capacity)
                         .context("UDP DNS shard creation timed out")
                 })??;
-            let (cached, slot) = choose();
-            let Some(slot) = slot else {
-                return cached
-                    .map(|pool| (pool, true))
-                    .ok_or_else(|| anyhow::Error::new(UdpPoolCapacity::SHARDS));
+            let (fallback, slot) = match choose(true) {
+                Ok(cached) => return reuse(cached),
+                Err(create) => create,
+            };
+            let reuse_fallback = || {
+                let candidate = fallback.as_ref()?;
+                // Serialize the borrow with idle eviction: a detached shard may
+                // still be serving its last exchange.
+                let state = entry.udp.lock();
+                let pools = state.pools[family]
+                    .as_ref()
+                    .filter(|p| p.address == address)?;
+                pools
+                    .shards
+                    .iter()
+                    .flatten()
+                    .find(|pool| {
+                        Arc::as_ptr(pool) == candidate.as_ptr() && pool.reusable_pending().is_some()
+                    })
+                    .cloned()
             };
             let (retired_family, retired_shard) = {
                 let mut state = entry.udp.lock();
@@ -187,22 +211,18 @@ impl UpstreamPool {
                 None
             } else {
                 let Some(extra) = self.socket_budget.try_extra_udp() else {
-                    return cached
-                        .map(|pool| (pool, true))
-                        .ok_or_else(|| anyhow::Error::new(UdpPoolCapacity::SHARDS));
+                    return reuse(reuse_fallback());
                 };
                 Some(extra)
             };
             let permit = if slot == 0 {
                 match self.socket_budget.acquire_until(deadline).await {
                     Ok(permit) => permit,
-                    Err(error) => return cached.map(|pool| (pool, true)).ok_or(error),
+                    Err(error) => return reuse_fallback().map(|pool| (pool, true)).ok_or(error),
                 }
             } else {
                 let Some(permit) = self.socket_budget.try_acquire() else {
-                    return cached
-                        .map(|pool| (pool, true))
-                        .ok_or_else(|| anyhow::Error::new(UdpPoolCapacity::SHARDS));
+                    return reuse(reuse_fallback());
                 };
                 permit
             };
@@ -224,7 +244,7 @@ impl UpstreamPool {
                 Err(error) if honk_outbound::util::has_socket_protection_error(&error) => {
                     return Err(error);
                 }
-                Err(error) => return cached.map(|pool| (pool, true)).ok_or(error),
+                Err(error) => return reuse_fallback().map(|pool| (pool, true)).ok_or(error),
             };
             if let Some(family) = entry.udp.lock().pools[family].as_mut()
                 && !reset.has_changed().unwrap_or(true)
@@ -254,9 +274,9 @@ impl UpstreamPool {
         address: SocketAddr,
         query: crate::dns::transport::WireQuery<'_>,
     ) -> anyhow::Result<Vec<u8>> {
-        // Drop all exchange/attempt pool references before checking retired owners.
+        // Only the active exchange may pin a retired socket while another shard needs its credit.
         let _retirement = UdpRetirementDrain(self);
-        let mut attempted: [Option<Arc<UdpPool>>; super::MAX_UDP_SHARDS] =
+        let mut attempted: [Option<Weak<UdpPool>>; super::MAX_UDP_SHARDS] =
             std::array::from_fn(|_| None);
         let mut last_capacity = None;
         for attempt in 0..super::MAX_UDP_SHARDS {
@@ -273,7 +293,7 @@ impl UpstreamPool {
             match pool.exchange_reported(query, None).await {
                 Ok(response) => return Ok(response),
                 Err(error) if error.is::<UdpPoolCapacity>() => {
-                    attempted[attempt] = Some(pool);
+                    attempted[attempt] = Some(Arc::downgrade(&pool));
                     last_capacity = Some(error);
                 }
                 Err(error) => return Err(error),

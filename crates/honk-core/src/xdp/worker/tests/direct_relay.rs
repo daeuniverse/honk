@@ -205,13 +205,13 @@ impl Capture {
                 &self.endpoints,
                 &self.realm,
                 shard,
-                &[packet],
-                PacketView::from_slice(packet),
+                &IngressL3::new(&[packet]).unwrap(),
                 &mut [],
                 (now, now),
                 path(),
                 None,
                 &mut None,
+                &mut Default::default(),
             )
             .unwrap();
     }

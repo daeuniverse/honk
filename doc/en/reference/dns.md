@@ -76,7 +76,7 @@ Write a resolver as a block of `key: value` settings or as a stage chain, as `lo
 
 A continuation starts with a spaced `->` on the next line; comment-only lines are allowed, and a blank line breaks the chain. Block fields are `upstream`, `timeout`, `ecs`, `cache`, `project`, `prefer`, `ttl`, `drop_qtype`, `reject`, `reply` and `response`. `upstream` must name a resolver or upstream, `asis`, `hosts`, or a `fallback` or `parallel` of them. `forward(name[, timeout: <duration>])` names a target in a chain and can add its own timeout.
 
-A chain needs exactly one target stage and accepts at most one stage of each other kind; duplicate stages are rejected. Resolver references must be acyclic and at most eight levels deep. Combinations hold two to four branches; a chain's branches together hold at most four concurrent leaves. `parallel` cannot contain another `parallel`. Response tables may nest up to eight levels.
+A chain needs exactly one target stage and accepts at most one stage of each other kind; duplicate stages are rejected. Resolver references must be acyclic. On each path, resolver references, combination branches and `response` tables share one depth limit of eight levels. Combinations hold two to four branches; a chain's branches together hold at most four concurrent leaves. `parallel` cannot contain another `parallel`.
 
 ### Stages
 
@@ -89,7 +89,7 @@ A chain needs exactly one target stage and accepts at most one stage of each oth
 | `reject` or `reject(nodata\|nxdomain\|refused)` | optional RCODE | Return a local response with that RCODE; bare `reject` is `nodata`. |
 | `reply(IP, ..., [ttl: <seconds>])` | one or more literal IPs; optional positive TTL, default `60` | Return a synthetic NOERROR answer with matching A/AAAA records; other QTYPEs get NODATA. `reply` publishes no routing facts by default; `project(on)` lets eligible non-loopback, non-unspecified literal addresses publish. |
 | `fallback(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | two to four `->`-joined branch chains | Start branches in order. The next branch starts when an earlier branch fails or returns an unusable answer, or after `wait` when set. `Closed` or `BudgetExceeded` from any branch, or a first-branch refusal, overload, or terminal upstream error, ends the group. `primary_timeout` bounds the first branch. |
-| `parallel(branch, ... [, accept: <conditions>])` | two to four `->`-joined branch chains | Start branches eligible for speculative execution together; an ineligible branch waits until it gains primary eligibility. |
+| `parallel(branch, ... [, wait: <duration>] [, primary_timeout: <duration>] [, accept: <conditions>])` | two to four `->`-joined branch chains | Start branches eligible for speculative execution together; an ineligible branch waits until it gains primary eligibility. `primary_timeout` bounds the first branch. `wait` is accepted but staggers branch starts only in `fallback`. |
 | `accept` | | Response tables only: keep the current response. |
 | `cache(off\|false)` | | Bypass cache reads and writes for this path. Place it in a standalone chain or on the whole combination, not inside a `fallback` or `parallel` branch. |
 | `drop_qtype(type, ...)` | QTYPE names or numeric codes | Answer matching QTYPEs with NODATA before exchange, without caching or routing projection. |

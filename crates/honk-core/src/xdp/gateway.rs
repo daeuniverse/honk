@@ -1553,7 +1553,8 @@ mod tests {
                 .expect("withdrawal waited for the policy mutex")
                 .unwrap();
         });
-        peer.set_nonblocking(true).unwrap();
+        // A concurrent child can hold the link until exec closes its inherited descriptor.
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
         assert!(state.open_links().is_err());
     }

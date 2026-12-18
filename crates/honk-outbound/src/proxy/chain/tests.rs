@@ -746,7 +746,7 @@ async fn a_chain_without_its_generation_refuses_to_dial() {
     assert!(fakes.calls().is_empty());
     assert!(matches!(
         NodeRuntime::try_ephemeral(&fakes.via),
-        Err(crate::runtime::RuntimeRegistryError::Admission(error))
+        Err(crate::runtime::RuntimeRegistryError::Admission { error, .. })
             if error.diagnostic.code == "invalid-chain-hop-reference"
     ));
 }

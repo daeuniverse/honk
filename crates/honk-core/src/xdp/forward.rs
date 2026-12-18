@@ -16,6 +16,25 @@ pub(super) fn generated_layout(link: LogicalLink, registered: bool) -> Option<(u
     .then_some((l2_len, max_length))
 }
 
+impl TxEdges {
+    // A blocked singleton may be selected again. Only the initial export is an emission.
+    fn cpu_path(
+        &mut self,
+        output: &OutputLease,
+        pending: Option<ReturnPath>,
+    ) -> Option<ReturnPath> {
+        if pending.is_some() {
+            return pending;
+        }
+        self.emitted = self.emitted.saturating_add(1);
+        let path = output.peer_hold().and_then(|hold| hold.path());
+        if path.is_none() {
+            self.missing_peer_disposed = self.missing_peer_disposed.saturating_add(1);
+        }
+        path
+    }
+}
+
 impl Realm {
     pub(super) fn poll_outputs(
         &mut self,
@@ -97,14 +116,13 @@ impl Realm {
         class: TxClass,
         physical_ifindex: u32,
         pending_path: Option<ReturnPath>,
+        edges: &mut TxEdges,
         outputs: &mut [Option<OutputLease>],
     ) -> io::Result<bool> {
         let singleton = outputs.len() == 1;
         for output in outputs {
             let output = output.take().expect("selected Endpoint output");
-            let Some(path) =
-                pending_path.or_else(|| output.peer_hold().and_then(|hold| hold.path()))
-            else {
+            let Some(path) = edges.cpu_path(&output, pending_path) else {
                 continue;
             };
             let header =
@@ -112,6 +130,7 @@ impl Realm {
             let tx = output.transmit();
             let frame = output_frame(header.len(), tx.len, tx.csum);
             if singleton && !port.tx_packet_credit(class, frame.len) {
+                edges.port_would_block = edges.port_would_block.saturating_add(1);
                 self.pending[usize::from(class == TxClass::Bulk)] = Some((output, path));
                 return Ok(false);
             }
@@ -170,6 +189,7 @@ impl Realm {
         port: &mut Port<Retained>,
         ifindex: u32,
         limit: usize,
+        edges: &mut TxEdges,
     ) -> io::Result<(usize, bool)> {
         let Some(scope) = self.udp_reply_scope() else {
             return Ok((0, false));
@@ -185,6 +205,7 @@ impl Realm {
                     let mut sent = 0;
                     for frame in frames {
                         if !self.generate_udp_head(batch, ifindex, frame, |n, owner| {
+                            edges.emitted = edges.emitted.saturating_add(1);
                             sink.publish(n, owner)
                         })? {
                             break;
@@ -208,6 +229,7 @@ impl Realm {
         physical_ifindex: u32,
         frame: &mut [u8],
         attempt: &mut GeneratedAttempt,
+        edges: &mut TxEdges,
     ) -> io::Result<Option<(TxFrame, Retained)>> {
         let Some((l2_len, max_length)) = self.generated else {
             return Ok(None);
@@ -224,7 +246,14 @@ impl Realm {
         }
         let (l2, l3) = frame.split_at_mut(l2_len);
         let output = match self.driver.materialize_into(now, class, l3)? {
-            MaterializedOutput::Idle => return Ok(None),
+            MaterializedOutput::ScopeCreditExhausted => {
+                edges.scope_credit_exhausted = edges.scope_credit_exhausted.saturating_add(1);
+                return Ok(None);
+            }
+            MaterializedOutput::Idle => {
+                edges.idle = edges.idle.saturating_add(1);
+                return Ok(None);
+            }
             MaterializedOutput::Closed => {
                 *attempt = GeneratedAttempt::Closed;
                 return Ok(None);
@@ -236,8 +265,10 @@ impl Realm {
             MaterializedOutput::Packet(output) => output,
         };
         *attempt = GeneratedAttempt::Emitted;
+        edges.emitted = edges.emitted.saturating_add(1);
         let owner = output.owner;
         let Some(path) = output.path else {
+            edges.missing_peer_disposed = edges.missing_peer_disposed.saturating_add(1);
             return Ok(None);
         };
         let header = self.output_header(path, physical_ifindex, output.ipv6)?;
@@ -283,7 +314,7 @@ pub(super) fn service_class_output(
     port: &mut Port<Retained>,
     cx: &mut Context<'_>,
     now: Instant,
-    class: TxClass,
+    (class, edges): (TxClass, &mut TxEdges),
     ifindex: u32,
     endpoints: &PacketEndpoints,
 ) -> anyhow::Result<(usize, bool)> {
@@ -295,7 +326,8 @@ pub(super) fn service_class_output(
             && realm.pending[class_index].is_none()
         {
             if class == TxClass::Bulk {
-                let (sent, blocked) = realm.transmit_udp_replies(port, ifindex, remaining)?;
+                let (sent, blocked) =
+                    realm.transmit_udp_replies(port, ifindex, remaining, edges)?;
                 if blocked {
                     return Ok(OutputBatch::Blocked(sent));
                 }
@@ -327,6 +359,7 @@ pub(super) fn service_class_output(
                             target,
                             &mut bodies[..count],
                             |i, tx, owner| {
+                                edges.emitted = edges.emitted.saturating_add(1);
                                 heads[i].copy_from_slice(&header);
                                 sink.publish(output_frame(header.len(), tx.len, tx.csum), owner)
                             },
@@ -342,7 +375,7 @@ pub(super) fn service_class_output(
             if !no_credit {
                 let mut attempt = GeneratedAttempt::Idle;
                 match port.transmit_generated(class, max_length, |frame| {
-                    realm.generate_output(now, class, ifindex, frame, &mut attempt)
+                    realm.generate_output(now, class, ifindex, frame, &mut attempt, edges)
                 }) {
                     Ok(_) => match attempt {
                         GeneratedAttempt::Emitted => return Ok(OutputBatch::Ready(1, true)),
@@ -374,7 +407,14 @@ pub(super) fn service_class_output(
             _ if no_credit => return Ok(OutputBatch::Blocked(0)),
             _ => return Ok(OutputBatch::Ready(0, false)),
         };
-        if !realm.transmit_cpu_outputs(port, class, ifindex, pending_path, &mut outputs[..count])? {
+        if !realm.transmit_cpu_outputs(
+            port,
+            class,
+            ifindex,
+            pending_path,
+            edges,
+            &mut outputs[..count],
+        )? {
             return Ok(OutputBatch::Blocked(0));
         }
         Ok(OutputBatch::Ready(count, true))
@@ -398,7 +438,14 @@ pub(super) fn service_member_output(
     cx: &mut Context<'_>,
     endpoints: &PacketEndpoints,
     class: TxClass,
-    mut submit: impl FnMut(&Realm, TxClass, ReturnPath, OutputLease) -> io::Result<Option<OutputLease>>,
+    edges: &mut TxEdges,
+    mut submit: impl FnMut(
+        &Realm,
+        TxClass,
+        ReturnPath,
+        OutputLease,
+        &mut TxEdges,
+    ) -> io::Result<Option<OutputLease>>,
 ) -> anyhow::Result<(usize, bool)> {
     let index = usize::from(class == TxClass::Bulk);
     service_output_batches(|_| {
@@ -412,9 +459,8 @@ pub(super) fn service_member_output(
             _ => return Ok(OutputBatch::Ready(0, false)),
         }
         let output = outputs[0].take().expect("one selected Endpoint output");
-        if let Some(path) =
-            retained_path.or_else(|| output.peer_hold().and_then(|hold| hold.path()))
-            && let Some(output) = submit(realm, class, path, output)?
+        if let Some(path) = edges.cpu_path(&output, retained_path)
+            && let Some(output) = submit(realm, class, path, output, edges)?
         {
             realm.pending[index] = Some((output, path));
             return Ok(OutputBatch::Blocked(0));

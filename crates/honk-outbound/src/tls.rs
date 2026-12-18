@@ -24,6 +24,7 @@ use boring::ssl::{
 use boring::x509::X509;
 use boring::x509::store::X509StoreBuilder;
 use foreign_types::ForeignTypeRef;
+pub use honk_config::node::parse_pin_sha256;
 use honk_config::node::{
     Node, decode_and_validate_ech_config_list, ech_discovery_name, validate_ech_config_list,
 };
@@ -373,31 +374,36 @@ fn load_ech_config_list_with_reader(
         .context(field)
 }
 
-/// Validate fail-closed per-node TLS inputs without allocating an SSL_CTX or
-/// root store. Runtime registries use this before publication; connectors are
-/// built lazily when a node first enters the active working set.
-pub fn validate_connector_config(node: &Node) -> anyhow::Result<()> {
+/// A rejected ECH configuration. It never carries the raw value or a file
+/// path; a failed dependency read keeps only its I/O error kind.
+#[derive(Debug, thiserror::Error)]
+#[error("TLS ECH configuration rejected")]
+pub struct TlsPreflightError {
+    #[source]
+    pub io: Option<io::Error>,
+}
+
+/// Check the TLS input node admission cannot see, the `ech_config_path` file,
+/// without allocating an SSL_CTX or root store. Callers admit the node
+/// collection first, which rejects malformed pins, ALPN and inline ECH.
+/// Connectors are built lazily when a node first enters the active working set.
+pub fn validate_connector_config(node: &Node) -> Result<(), TlsPreflightError> {
     validate_connector_config_with_ech_reader(node, read_dependency)
 }
 
-/// Validate the same TLS inputs using caller-authorized, captured ECH bytes.
+/// Check the same input using caller-authorized, captured ECH bytes.
 /// Inline ECH takes precedence; this never performs discovery or constructs a connector.
 pub fn validate_connector_config_with_ech_reader(
     node: &Node,
     read: impl FnOnce(&str) -> anyhow::Result<String>,
-) -> anyhow::Result<()> {
-    if node.tls().is_some_and(|tls| !tls.alpn.is_empty()) {
-        node.validate_protocol()?;
-    }
-    load_ech_config_list_with_reader(node, read)?;
-    if let Some(pin) = node.tls().and_then(|tls| tls.pin_sha256.as_deref())
-        && parse_pin_sha256(pin).is_none()
-    {
-        anyhow::bail!(
-            "node '{}': invalid tls_pin_sha256 (expected 64 hex chars)",
-            node.name
-        );
-    }
+) -> Result<(), TlsPreflightError> {
+    load_ech_config_list_with_reader(node, read).map_err(|cause| TlsPreflightError {
+        io: cause.chain().find_map(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .map(|error| io::Error::from(error.kind()))
+        }),
+    })?;
     Ok(())
 }
 
@@ -572,22 +578,6 @@ fn shared_connector(
     }
     cache.insert(key, connector.clone());
     Ok(connector)
-}
-
-/// Parse a `pinSHA256` value (hex, optionally colon-separated) into 32 bytes.
-pub fn parse_pin_sha256(s: &str) -> Option<[u8; 32]> {
-    let hex: String = s
-        .chars()
-        .filter(|c| *c != ':' && !c.is_whitespace())
-        .collect();
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
-    }
-    Some(out)
 }
 
 /// Custom verify callback matching the peer leaf certificate's SHA-256

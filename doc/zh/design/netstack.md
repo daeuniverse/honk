@@ -177,6 +177,10 @@ realm 的半开、UDP 与 ICMP 限额仍共享；各 owner 分摊流槽、Stack 
 
 XDP owner 先注册 readiness，再重查设备与输出状态，按本轮服务后计算的最早实际义务等待。未归还 CQ、TX consumer 可见性延迟及未读/不完整 RX 保留有条件的 1ms 重试；仅已投递 FILL 不产生该重试。需要 metadata 的设备保留每秒故障检查。阻塞 scope 保留原有 100ms 共享预算后备，已设期限直到服务才重置，不被无关轮询延后。shutdown intent 在阻塞的控制命令完成前即可唤醒 capture；不承诺整个进程零唤醒。
 
+XDP worker 以纳秒精度将剩余等待时间传给 `epoll_pwait2`。若内核返回 `ENOSYS`，则改用 `epoll_wait`，将正的等待时间向上取整到毫秒。回退只计一次等待。
+
+每个物理端口在 RX 批次结束时检查 FILL 的 `NEED_WAKEUP`，空批次也检查。输出阶段可处理稍后出现的请求，但同一轮不会重复唤醒 RX。若 RX 唤醒遇到暂时性错误，端口会保留 1 ms 的条件重试，直到唤醒成功或标志清除。
+
 AF_XDP TX 在同步批次内暂存完整报文的描述符，在批末检查 NEED_WAKEUP 前发布完整前缀。读取 ring 或归属、显式 kick 和处理 CQ 也会先发布前缀。独立发送立即发布并 kick。工作错误与唤醒错误独立返回。panic 时发布已完成前缀并关闭准入，真实 CQ 完成后才释放相应 owner。
 
 按类别导出输出时，最多填充调用者提供的 64 个空 lease 槽，保持类别内 FIFO 顺序，不复制载荷。XDP daemon 每轮每 realm 每类别最多考虑 32 个输出，暂存/已导出的 CPU 输出、直接生成包及已生成但被处置的包共用该上限。实际端口 MTU、类别 credit 和 TX ring 空间继续决定容量；CPU 批量保留短包 singleton 后备。一个类别阻塞不妨碍另一个类别；无输出或容量探测失败不算进展，也不能据此 busy-poll。CQ 每轮最多验证 64 个 descriptor，只借出全部 descriptor 已完成的包 owner，按真实 scope 分组归还。后续 CQ 非法也不阻止已验证完成前缀的释放；未完整归还的 SG owner 继续保留。退休回调和非 Endpoint sidecar 析构在解锁后执行，TCP ACK 持有与设备完成相互独立。
@@ -205,7 +209,7 @@ plain TUN scope 仍用于队列和输出缓冲区布局。单队列 HostFacts �
 
 `control::netstack` 的捕获构造函数与 `ControlPlane::capture_budget` 使 XDP 或 TUN 的 scope 和设备/runtime 存储共用一个 capture 内存预算。单队列 TUN 与嵌入式裸 TUN 使用 `capture_scope_with_output`，多队列 TUN 使用 `capture_tun_realm`，XDP 使用 `capture_realm_for_workers`。有效内存未知时回退 `CAPTURE_MEMORY`（`384 MiB`）；否则启动时按 `(effective / 8).clamp(384 MiB, 4 GiB)` 计算根预算，并受 `min(effective, max(64 MiB, effective / 2))` 约束，其中 `effective` 取 `/proc/meminfo` `MemTotal` 与进程所在可见 cgroup v2 挂载边界内各层有限 `memory.max` 的较小值。
 
-准入 `R` 个 realm 时，每个 realm 的 Stack 共用一份 `root_limit / 2 / R` 额度；一个 realm 有多个 worker 时再按 worker 分摊。不超过 `384 MiB` 时，总槽位随根预算按每 `96 KiB` 增加 1；每个 realm 得到 `min(total / R, 1024)` 个槽位和 `max(total / 16, slots / 4)` 个 waiter。超过 `384 MiB` 后，总槽位按每 `256 KiB` 增 1，至多 `16,384`；单域上限为 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 为 `max(total / 16, slots / 4)`，至多 `1,024`。每个默认 XDP scope 从 32 个 control frame 开始，bulk 容量由调用方选择。默认 CPU backing 在分配前按每 scope `(control_frames + bulk_frames) * mtu.max(1280)` 字节计费：拥有 32 个 control frame 的 scope 在 bulk 128 时计 160 个 frame，bulk 256 时计 288 个 frame；三个或四个物理 worker 的 realm 每个 owner 使用 8 个 control frame。独立 TUN 则使用下文所述的 65,535 字节输出容量；嵌入式裸 TUN 使用 `mtu.max(1280)`。内部 `capture_scope_with_output` 可以选择单独计费的输出容量和能力，不改变逻辑 MTU。metadata 和 Stack 存储仍在同一共享预算内计费。捕获构造函数都选择 `Mode::Transparent { exclude: Default::default() }`；Direct 的 **Endpoint 执行 profile** 不等于 WireGuard 的 `Mode::Endpoint`。原手工嵌入及 WireGuard 默认值不变，进展 floor 也不是 accepted-flow 的总承诺。
+准入 `R` 个 realm 时，每个 realm 的 Stack 共用一份 `root_limit / 2 / R` 额度；一个 realm 有多个 worker 时再按 worker 分摊。不超过 `384 MiB` 时，总槽位随根预算按每 `96 KiB` 增加 1；每个 realm 得到 `min(total / R, 1024)` 个槽位和 `max(total / 16, slots / 4)` 个 waiter。超过 `384 MiB` 后，总槽位按每 `256 KiB` 增 1，至多 `16,384`；单域上限为 `min(total / R, max(1024, total / 4))`，至多 `4,096`，waiter 为 `max(total / 16, slots / 4)`，至多 `1,024`。每个默认 XDP scope 从 32 个 control frame 开始，bulk 容量由调用方选择。默认 CPU backing 在分配前按每 scope `(control_frames + bulk_frames) * mtu.max(1280)` 字节计费：拥有 32 个 control frame 的 scope 在 bulk 128 时计 160 个 frame，bulk 256 时计 288 个 frame；三个或四个物理 worker 的 realm 每个 owner 初始使用 8 个 control frame。独立 TUN 则使用下文所述的 65,535 字节输出容量；嵌入式裸 TUN 使用 `mtu.max(1280)`。内部 `capture_scope_with_output` 可以选择单独计费的输出容量和能力，不改变逻辑 MTU。metadata 和 Stack 存储仍在同一共享预算内计费。捕获构造函数都选择 `Mode::Transparent { exclude: Default::default() }`；Direct 的 **Endpoint 执行 profile** 不等于 WireGuard 的 `Mode::Endpoint`。原手工嵌入及 WireGuard 默认值不变，进展 floor 也不是 accepted-flow 的总承诺。
 
 Packet UDP 池按配置资源上限与静态 map 额度 `min(capture_limit / 16, remaining / 4)` 确定容量：在默认 `24 MiB` 额度（`<= 384 MiB` 根预算）以内保持 1,024 上限，超过 `24 MiB` 按 `static_bytes_for` 放大至 `MAX_ENDPOINTS`（`32,768`）；连一个槽也付不起则启动失败。计费包含哈希表扩容峰值和任务注册表（两张主 DashMap 初始容量为 0，任务注册表预留有界元数据）。池内活跃端点、任务与接收缓冲另受捕获上限四分之一的总约束（384 MiB 对应 96 MiB，2 GiB 对应 512 MiB，4 GiB 对应 1 GiB），闲置额度不预扣。已排队的负载（8 MiB）和 Packet 入口仍有独立上限；TCP 上限不是可与满额 UDP 同时兑现的保底。
 
@@ -218,9 +222,11 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 | 巨帧，宽档 | 512 / 32 / 224 | 512 | 3 MiB | 128 |
 | 巨帧，窄档 | 256 / 32 / 224 | 256 | 2 MiB | 128 |
 
-在单帧档位，若只有一个物理成员且每个本地 worker 各有一个队列，两个 owner 启动时每人分到 16 个 control 帧和 128 个 bulk 帧；三个或四个 owner 则每人分到 8 个和 64 个。开放准入前，每个请求直接生成 UDP 输出的 worker 都必须已持有自己的 Direct UDP 后端（`io_uring` 或 epoll），整组才有资格扩窗。缺少后端时全组保持窄窗，不影响启动。仅在共享预算还能覆盖窗口替换峰值及所需的 TCP 归属目录扩容时，才将全组一次扩大到每人 32 个 control 帧和 256 个 bulk 帧。Stack 内存和流数上限不变。
+单帧 realm 只有一个物理成员、独占该设备，且启动时从 `/sys/class/net/<name>/speed` 读到的链路速率不低于 2500 Mbps 时，每个 owner 才能超过 256 个 bulk 帧。无标签 realm 和 VLAN realm 共用一个端口时，各自的上限仍为 256。独占且报告 10000 Mbps 的 `veth` 也符合条件。该门槛依据 10 GbE 实测结果设定，未在 2.5 GbE 或 5 GbE 上逐档测试。文件缺失、读取失败、格式无效、数值非正或 Linux 返回 `SPEED_UNKNOWN`（`4294967295`）均视为速率未知。速率变化不影响捕获复核。上限 448 为 Port 的 480 个 bulk 帧留出一个 TX 批次（32 帧）。多成员 realm 保留基础额度，巨帧和 TUN 的定容不变。
 
-非本地的共享路径仍仅允许单成员的两个 owner 成对扩窗。三个或四个共享 owner 每人最多保留 8 个 control 帧和 64 个 bulk 帧，较小的 bulk 预算仍然分摊。这些额度不保证硬件吞吐。
+honk 先绑定 Port，再尝试扩窗，不会为此降低 RX 档位。单个 owner 从 32 个 control 帧和 256 个 bulk 帧开始。两个 owner 每人从 16/128 开始，三个或四个则每人从 8/64 开始。每个请求直接生成 UDP 输出的本地 worker 都必须已持有自己的 Direct UDP 后端（`io_uring` 或 epoll）。三个或四个共享 owner 不扩窗。
+
+开放准入前，honk 在适用上限内依次尝试每人 448、384、256 个 bulk 帧。每次尝试超过 256 的档位时，整个 realm 只为协议栈预留一次 `root_limit / 2`，不按 owner 重复预留。预留覆盖所有窗口、本地元数据和 TCP 归属目录的整个替换峰值。256 档无需这笔额外预留，两个 owner 的初始目录已能容纳该档。全组一起切换到每人 32 个 control 帧和选定档位的 bulk 帧。每次失败都保持目录不变，退还全部临时预留后再试。缺少后端或预算不足时保留原窗口，不影响启动。启动日志记录实际 `scope_bulk_frames`、owner 数、是否扩窗和链路速率。协议栈上限不变，窗口大小不保证硬件吞吐。
 
 每个 worker 在每个物理成员上仅用自己的第一个队列发送。其余队列保留相同的 RX/FILL 容量和 64 项完成环，不分配 TX 帧或 TX 环，也不参与 TX 校验和卸载协商。MTU 9000 始终使用软件校验和。
 
@@ -247,6 +253,8 @@ XDP 在启动时为每个物理 Port 选择容量。`physical_mtu + 22` 不溢�
 物理 XDP 的 UDP 端点池最多接纳 256 个端点，TUN 和嵌入式包端点的上限为 64，均受资源预算限制。这些数值不是接收缓冲区或物理回复槽的数量。
 
 队列接管的 Direct socket 每轮最多处理 32 个逻辑数据报或 256 KiB。Linux socket GRO 是可选能力：各段保留原对端，分别交付，末段可以较短。连续发往同一对端的等长数据报可使用 socket GSO。内核拒绝分段时，同一个 socket 立即改用普通批量发送，只提交尚未接受的数据报。普通 TUN 协商成功后，Direct 回复可把同一流已经就绪的报文前缀直接装入一个已计费帧，不等待凑批。较短的非空末段结束该批，空报文和超长报文仍走原路径。按实际接受的逻辑报文计账，不改变 XDP 完成归属。
+
+队列按先进先出的顺序处理就绪流。只有用掉每轮 32 个包额度中的至少 24 个，且已为至少两条已建立的流提交发送（就绪流数的八分之一向上取整后更大时取该值），才会为扩大同流批次而把队尾留到下一轮。只要还有就绪工作，队列就立即调度下一轮，不等新包到达。
 
 [TUN owner](./datapath.md#fd-报文管线) 在每个类别内先写出已排队的 CPU 帧，再借用协议栈的头和载荷切片执行一次 `writev`。setup 在每个队列 FD 上回读 10 字节小端 vnet 头，要求 `TUN_F_CSUM|TUN_F_TSO4|TUN_F_TSO6`；仅普通独立 TUN 协商成对的 USO4/6，基础掩码不受支持则拒绝启动。每个队列为 RX 预留 65,586 字节：10 字节 vnet 头、普通 IPv6 最大 65,575 字节以及一个截断 sentinel。读满 buffer、不完整/带填充 IP record、未知 flag、不支持的 GSO 类型/地址族及非法首部/校验和范围，均在组合 metadata/source/admission 路径之前拒绝。GSO `hdr_len` 是 Linux 线性头部范围提示，可包含载荷，必须覆盖解析后的 TCP 头且不超过 IP record。普通 UDP `CHECKSUM_PARTIAL` 无需 USO 也能接收。在回收唯一 RX buffer 前接纳/复制借用 UDP。
 

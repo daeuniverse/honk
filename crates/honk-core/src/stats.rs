@@ -419,9 +419,10 @@ impl Drop for TcpFlowGuard {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod xdp {
+    use crate::control::udp_endpoint::direct::DirectUdpCounters;
     use honk_ebpf_common::xdp_gateway::GatewayReason;
     use honk_netstack::{MemoryBudget, MemoryReservation};
-    use honk_xsk::{GatewayMaps, RingSnapshot, SocketStats};
+    use honk_xsk::{GatewayMaps, PortCounters, RingSnapshot, SocketStats, Wakeups};
     use parking_lot::Mutex;
     pub(crate) mod wire;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -435,6 +436,71 @@ pub(crate) mod xdp {
         Closing,
         Closed,
         FailedRetained,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct ProtocolCounts {
+        pub udp: u64,
+        pub tcp: u64,
+        pub fragment: u64,
+        pub other: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct IngressEdges {
+        pub decode_rejected: u64,
+        pub invalid_l3: u64,
+        pub placement_miss: ProtocolCounts,
+        pub local_endpoint: ProtocolCounts,
+        pub handoff_attempted: ProtocolCounts,
+        pub handoff_accepted: ProtocolCounts,
+        pub dispatch_failed: ProtocolCounts,
+        pub rx_would_block: ProtocolCounts,
+        pub rx_out_of_memory: ProtocolCounts,
+        pub mailbox_received: ProtocolCounts,
+        pub mailbox_would_block: ProtocolCounts,
+        pub mailbox_out_of_memory: ProtocolCounts,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct TxEdges {
+        pub emitted: u64,
+        pub published: u64,
+        pub port_would_block: u64,
+        pub scope_credit_exhausted: u64,
+        pub idle: u64,
+        pub burst_empty_or_short_cancelled: u64,
+        pub missing_peer_disposed: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct WaitEdges {
+        pub sleep_aborted: u64,
+        pub service_retry_1ms: u64,
+        pub driver_due: u64,
+        pub driver_deadline_sub_ms: u64,
+        pub driver_deadline_ms_or_more: u64,
+        pub pressure_1s: u64,
+        pub drain_deadline: u64,
+        pub idle_infinite: u64,
+        pub timeout: u64,
+        pub wake_eventfd: u64,
+        pub fd_events: u64,
+        pub eintr: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct WorkerEdges {
+        pub ingress: IngressEdges,
+        pub tx: [TxEdges; 2],
+        pub epoll: WaitEdges,
+        pub direct_udp: Option<DirectUdpCounters>,
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct PortSample {
+        pub counters: PortCounters,
+        pub wakeups: Wakeups,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -455,6 +521,7 @@ pub(crate) mod xdp {
         pub(crate) errno: Option<i32>,
         pub(crate) read_errors: u64,
         pub(crate) rings: Option<RingSnapshot>,
+        pub(crate) port: Option<PortSample>,
     }
 
     impl QueueObservation {
@@ -519,6 +586,7 @@ pub(crate) mod xdp {
         pub(super) lifecycle: Lifecycle,
         pub(super) changed_at: SystemTime,
         pub(super) queues: Box<[QueueObservation]>,
+        pub(super) workers: Box<[WorkerEdges]>,
         pub(super) dns: DnsObservation,
         pub(super) dns_decisions: Option<[Option<u64>; DNS_DECISIONS.len()]>,
     }
@@ -529,6 +597,24 @@ pub(crate) mod xdp {
         pub(super) bytes: AtomicU64,
         pub(super) refused: AtomicU64,
         pub(super) refused_bytes: AtomicU64,
+        pub(super) no_cell: AtomicU64,
+        pub(super) mailbox_full: AtomicU64,
+        pub(super) mailbox_closed: AtomicU64,
+        pub(super) received: AtomicU64,
+        pub(super) close_drained: AtomicU64,
+    }
+
+    pub(crate) enum Handoff {
+        Accepted,
+        NoCell,
+        MailboxFull,
+        MailboxClosed,
+    }
+
+    fn add(counter: &AtomicU64, amount: u64) {
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_add(amount))
+        });
     }
 
     #[derive(Debug)]
@@ -545,11 +631,10 @@ pub(crate) mod xdp {
 
     impl Diagnostics {
         pub(crate) fn memory_bytes(workers: u8, count: usize) -> io::Result<usize> {
+            let per_owner = size_of::<[HandoffCounts; 2]>() + size_of::<WorkerEdges>();
             count
                 .checked_mul(size_of::<QueueObservation>())
-                .and_then(|bytes| {
-                    bytes.checked_add(usize::from(workers) * size_of::<[HandoffCounts; 2]>())
-                })
+                .and_then(|bytes| bytes.checked_add(usize::from(workers).checked_mul(per_owner)?))
                 .and_then(|bytes| bytes.checked_add(size_of::<Self>() + 2 * size_of::<usize>()))
                 .ok_or_else(|| io::Error::other("XDP diagnostics extent overflow"))
         }
@@ -581,6 +666,7 @@ pub(crate) mod xdp {
                     lifecycle: Lifecycle::Starting,
                     changed_at: SystemTime::now(),
                     queues: storage.into_boxed_slice(),
+                    workers: vec![WorkerEdges::default(); usize::from(workers)].into_boxed_slice(),
                     dns: DnsObservation::default(),
                     dns_decisions: None,
                 }),
@@ -660,8 +746,16 @@ pub(crate) mod xdp {
             at: SystemTime,
             socket: io::Result<SocketStats>,
             rings: RingSnapshot,
+            port: PortSample,
         ) {
-            self.state.lock().queues[index].sample(at, socket, rings);
+            let mut state = self.state.lock();
+            let queue = &mut state.queues[index];
+            queue.sample(at, socket, rings);
+            queue.port = Some(port);
+        }
+
+        pub(crate) fn sample_worker(&self, owner: usize, edges: WorkerEdges) {
+            self.state.lock().workers[owner] = edges;
         }
 
         pub(crate) fn sample_worker_pressure(&self, counters: [u64; 3]) {
@@ -671,7 +765,7 @@ pub(crate) mod xdp {
         }
 
         pub(crate) fn record_dispatch_drop(&self) {
-            self.dispatch_dropped.fetch_add(1, Ordering::Relaxed);
+            add(&self.dispatch_dropped, 1);
         }
 
         pub(crate) fn record_worker_handoff(
@@ -679,18 +773,34 @@ pub(crate) mod xdp {
             destination: usize,
             endpoint: bool,
             bytes: usize,
-            accepted: bool,
+            outcome: Handoff,
         ) {
             let counts = &self.handoffs[destination][usize::from(endpoint)];
-            let (packets, octets) = if accepted {
-                (&counts.packets, &counts.bytes)
-            } else {
-                (&counts.refused, &counts.refused_bytes)
+            let reason = match outcome {
+                Handoff::Accepted => {
+                    add(&counts.packets, 1);
+                    add(&counts.bytes, bytes as u64);
+                    return;
+                }
+                Handoff::NoCell => &counts.no_cell,
+                Handoff::MailboxFull => &counts.mailbox_full,
+                Handoff::MailboxClosed => &counts.mailbox_closed,
             };
-            let _ = packets.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
-            let _ = octets.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_add(bytes as u64))
-            });
+            add(reason, 1);
+            add(&counts.refused, 1);
+            add(&counts.refused_bytes, bytes as u64);
+        }
+
+        pub(crate) fn record_dequeue(&self, owner: usize, endpoint: bool, closing: bool) {
+            let row = &self.handoffs[owner][usize::from(endpoint)];
+            add(
+                if closing {
+                    &row.close_drained
+                } else {
+                    &row.received
+                },
+                1,
+            );
         }
 
         pub(crate) fn lifecycle(&self, lifecycle: Lifecycle) {
@@ -729,6 +839,7 @@ pub(crate) mod xdp {
                 errno: None,
                 read_errors: 0,
                 rings: None,
+                port: None,
             }
         }
 
@@ -754,6 +865,16 @@ pub(crate) mod xdp {
             let flags = plane.ensure_datapath_flags_coordinator()?;
             let diagnostics =
                 Diagnostics::new(&MemoryBudget::new(1 << 20), 1, 1, [queue()].into_iter())?;
+            let mut edges = WorkerEdges::default();
+            edges.tx[1].missing_peer_disposed = 7;
+            diagnostics.sample_worker(0, edges);
+            diagnostics.sample(
+                0,
+                SystemTime::now(),
+                Ok(SocketStats::default()),
+                RingSnapshot::default(),
+                PortSample::default(),
+            );
             plane.stats_handle().install_xdp(diagnostics.clone());
             let clash = clash_api::router(Arc::new(clash_api::ClashState {
                 published: plane.published(),
@@ -814,6 +935,13 @@ pub(crate) mod xdp {
                     let xdp = body.pointer(pointer).expect("installed XDP diagnostics");
                     assert_eq!(xdp["notrack_observed"].as_bool(), Some(seen), "{path}");
                     assert_eq!(xdp.get("queues").is_some(), full, "{path}");
+                    assert_eq!(
+                        xdp["worker_edges"][0]["tx"]["bulk"]["missing_peer_disposed"],
+                        "7"
+                    );
+                    if full {
+                        assert_eq!(xdp["queues"][0]["port"]["counters"]["rx"], "0");
+                    }
                 }
             }
             native_server.shutdown().await;
@@ -845,7 +973,7 @@ pub(crate) mod xdp {
                 ..RingSnapshot::default()
             };
             diagnostics.lifecycle(Lifecycle::Active);
-            diagnostics.sample(0, first, Ok(socket), rings);
+            diagnostics.sample(0, first, Ok(socket), rings, PortSample::default());
             let good = serde_json::json!(stats.xdp_json(true));
             assert_eq!(
                 good["queues"][0]["socket"]["rx_dropped"],
@@ -853,7 +981,13 @@ pub(crate) mod xdp {
             );
             assert_eq!(good["queues"][0]["namespace_cookie"], u64::MAX.to_string());
             assert_eq!(good["queues"][0]["rings"]["rx"]["consumer"], u32::MAX);
-            diagnostics.sample(0, second, Err(io::Error::other("private failure")), rings);
+            diagnostics.sample(
+                0,
+                second,
+                Err(io::Error::other("private failure")),
+                rings,
+                PortSample::default(),
+            );
             let failed = serde_json::json!(stats.xdp_json(true));
             let row = &failed["queues"][0];
             assert_eq!(row["socket_available"], false);
@@ -865,7 +999,7 @@ pub(crate) mod xdp {
             assert_eq!(row["attempted_at_unix_ms"], "2000");
             assert_eq!(failed, serde_json::json!(stats.xdp_json(true)));
             assert!(!failed.to_string().contains("private failure"));
-            diagnostics.sample(0, second, Ok(socket), rings);
+            diagnostics.sample(0, second, Ok(socket), rings, PortSample::default());
             let recovered = serde_json::json!(stats.xdp_json(true));
             assert_eq!(recovered["queues"][0]["socket_available"], true);
             assert!(recovered["queues"][0]["socket_error"].is_null());
@@ -893,8 +1027,8 @@ pub(crate) mod xdp {
                     Diagnostics::new(&MemoryBudget::new(1 << 20), workers, 0, std::iter::empty())
                         .unwrap();
                 for dest in 0..usize::from(workers) {
-                    stats.record_worker_handoff(dest, false, 1 + dest, true);
-                    stats.record_worker_handoff(dest, true, 64 - dest, false);
+                    stats.record_worker_handoff(dest, false, 1 + dest, Handoff::Accepted);
+                    stats.record_worker_handoff(dest, true, 64 - dest, Handoff::MailboxFull);
                 }
                 let observation =
                     serde_json::json!(crate::stats::read::XdpWire(stats.clone(), true));
@@ -921,21 +1055,195 @@ pub(crate) mod xdp {
         }
 
         #[test]
+        fn exact_prepaid_queue_and_worker_storage() {
+            assert!(Diagnostics::memory_bytes(4, usize::MAX).is_err());
+            for (w, count) in [(1, 0), (1, 1), (4, 9)] {
+                let bytes = Diagnostics::memory_bytes(w, count).unwrap();
+                let short = MemoryBudget::new(bytes - 1);
+                let unfunded = std::iter::from_fn(|| panic!("consumed without funding"));
+                assert!(Diagnostics::new(&short, w, count, unfunded).is_err());
+                assert_eq!(short.used(), 0);
+                let budget = MemoryBudget::new(bytes);
+                let owner =
+                    Diagnostics::new(&budget, w, count, std::iter::repeat_n(queue(), count))
+                        .unwrap();
+                let state = owner.state.lock();
+                let actual = size_of_val(&*owner)
+                    + 2 * size_of::<usize>()
+                    + size_of_val(&*state.queues)
+                    + size_of_val(&*state.workers)
+                    + size_of_val(&*owner.handoffs);
+                assert_eq!(
+                    budget.used(),
+                    actual,
+                    "reserve all retained arrays and Arc metadata"
+                );
+                drop(state);
+                drop(owner);
+                assert_eq!(budget.used(), 0);
+            }
+        }
+
+        #[test]
+        fn saturated_edges_fit_the_full_wire_ceiling() {
+            use crate::stats::read::XdpWire;
+            use honk_xsk::WakeupCounters;
+            const M: u64 = u64::MAX;
+            let p = ProtocolCounts {
+                udp: M,
+                tcp: M,
+                fragment: M,
+                other: M,
+            };
+            let worker = WorkerEdges {
+                ingress: IngressEdges {
+                    decode_rejected: M,
+                    invalid_l3: M,
+                    placement_miss: p,
+                    local_endpoint: p,
+                    handoff_attempted: p,
+                    handoff_accepted: p,
+                    dispatch_failed: p,
+                    rx_would_block: p,
+                    rx_out_of_memory: p,
+                    mailbox_received: p,
+                    mailbox_would_block: p,
+                    mailbox_out_of_memory: p,
+                },
+                tx: [TxEdges {
+                    emitted: M,
+                    published: M,
+                    port_would_block: M,
+                    scope_credit_exhausted: M,
+                    idle: M,
+                    burst_empty_or_short_cancelled: M,
+                    missing_peer_disposed: M,
+                }; 2],
+                epoll: WaitEdges {
+                    sleep_aborted: M,
+                    service_retry_1ms: M,
+                    driver_due: M,
+                    driver_deadline_sub_ms: M,
+                    driver_deadline_ms_or_more: M,
+                    pressure_1s: M,
+                    drain_deadline: M,
+                    idle_infinite: M,
+                    timeout: M,
+                    wake_eventfd: M,
+                    fd_events: M,
+                    eintr: M,
+                },
+                direct_udp: Some(DirectUdpCounters {
+                    send_batches: M,
+                    submitted_packets: M,
+                    gso_batches: M,
+                    gso_packets: M,
+                    retry_1ms_eagain: M,
+                    retry_1ms_ebusy: M,
+                    retry_skipped: M,
+                }),
+            };
+            let pair = [WakeupCounters {
+                checks: M,
+                flag_set: M,
+                issued: M,
+                gate_suppressed: M,
+                eagain: M,
+                ebusy: M,
+                enobufs: M,
+                eintr: M,
+            }; 2];
+            let mut q = queue();
+            q.sequence = M;
+            q.port = Some(PortSample {
+                counters: PortCounters {
+                    rx: M,
+                    rx_oversize_drops: M,
+                    fill: M,
+                    submitted: M,
+                    completed: M,
+                    published_packets: M,
+                    publication_count_unavailable: true,
+                    invalid: M,
+                    rx_kicks: M,
+                    tx_kicks: M,
+                    wakeup_errors: M,
+                },
+                wakeups: Wakeups {
+                    refill: pair,
+                    rx_batch_exit: pair,
+                    tx_batch_exit: pair,
+                    standalone_or_drain: pair,
+                },
+            });
+            q.sample(
+                SystemTime::now(),
+                Ok(SocketStats {
+                    rx_dropped: M,
+                    rx_fill_ring_empty_descs: M,
+                    rx_invalid_descs: M,
+                    rx_ring_full: M,
+                    tx_invalid_descs: M,
+                    tx_ring_empty_descs: M,
+                }),
+                RingSnapshot::default(),
+            );
+            let budget = MemoryBudget::new(1 << 24);
+            let diag = Diagnostics::new(&budget, 4, 4096, std::iter::repeat_n(q, 4096)).unwrap();
+            diag.state.lock().dns_decisions = Some([Some(M); DNS_DECISIONS.len()]);
+            for (index, row) in diag.handoffs.iter().enumerate() {
+                diag.sample_worker(index, worker);
+                for c in row {
+                    for counter in [
+                        &c.packets,
+                        &c.bytes,
+                        &c.refused,
+                        &c.refused_bytes,
+                        &c.no_cell,
+                        &c.mailbox_full,
+                        &c.mailbox_closed,
+                        &c.received,
+                        &c.close_drained,
+                    ] {
+                        counter.store(M, Ordering::Relaxed);
+                    }
+                }
+            }
+            let wire = XdpWire(diag.clone(), true);
+            let bytes = serde_json::to_vec(&wire).unwrap();
+            assert_eq!(bytes, serde_json::to_vec(&wire).unwrap());
+            assert!(bytes.len() <= 64 * 1024);
+            let full: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(full["truncated"], true);
+            assert_eq!(full["queue_count"], 4096);
+            let summary = serde_json::to_vec(&XdpWire(diag, false)).unwrap();
+            assert!(summary.len() < 16 * 1024);
+            let summary: serde_json::Value = serde_json::from_slice(&summary).unwrap();
+            assert!(summary.get("queues").is_none());
+            for pointer in [
+                "/worker_edges/3/tx/bulk/scope_credit_exhausted",
+                "/worker_edges/2/direct_udp/gso_packets",
+                "/worker_edges/1/epoll/driver_deadline_sub_ms",
+                "/worker_edges/0/ingress/placement_miss/udp",
+                "/handoff_edges/3/1/received",
+                "/queues/0/port/counters/published_packets",
+                "/queues/0/port/counters/rx_oversize_drops",
+                "/queues/0/port/wakeups/tx_batch_exit/tx/eagain",
+            ] {
+                assert_eq!(full.pointer(pointer).unwrap(), &M.to_string());
+            }
+            assert!(!full["queues"].as_array().unwrap().is_empty());
+        }
+
+        #[test]
         fn allocation_admission_saturation_and_projection_are_bounded() {
             let empty = MemoryBudget::new(0);
             let mut consumed = 0;
-            assert!(
-                Diagnostics::new(
-                    &empty,
-                    1,
-                    1,
-                    std::iter::once_with(|| {
-                        consumed += 1;
-                        queue()
-                    })
-                )
-                .is_err()
-            );
+            let queues = std::iter::once_with(|| {
+                consumed += 1;
+                queue()
+            });
+            assert!(Diagnostics::new(&empty, 1, 1, queues).is_err());
             assert_eq!(consumed, 0);
             let budget = MemoryBudget::new(1 << 24);
             let mut observation = queue();
@@ -948,6 +1256,7 @@ pub(crate) mod xdp {
                 SystemTime::UNIX_EPOCH,
                 Err(io::Error::from_raw_os_error(libc::EIO)),
                 RingSnapshot::default(),
+                PortSample::default(),
             );
             let full = serde_json::json!(crate::stats::read::XdpWire(diagnostics.clone(), true));
             assert_eq!(full["queues"][0]["sequence"], u64::MAX.to_string());

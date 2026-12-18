@@ -7,7 +7,7 @@ pub(crate) use observation::{DirectAttach, DirectObserver, DirectOutcome, Direct
 use pump::Pump;
 
 use super::epoll::{BudgetedEpollFd, TOKEN_DIRECT_BIT, WATCH_BYTES};
-use crate::control::udp_endpoint::direct::{DirectUdpReactor, UDP_INDEX_BIT};
+use crate::control::udp_endpoint::direct::{DirectUdpCounters, DirectUdpReactor, UDP_INDEX_BIT};
 use crate::relay::{RelayStats, splice::DRAIN_DEADLINE};
 use honk_netstack::{FlowId, MemoryReservation, Stack};
 use nix::errno::Errno;
@@ -177,6 +177,8 @@ pub(crate) struct ServiceTurn {
 pub(crate) struct DirectReactor {
     epoll: ReactorEpoll,
     udp: Option<DirectUdpReactor>,
+    // Keep the last owner totals available after the reactor has been closed.
+    pub(in crate::control) udp_counts: Option<DirectUdpCounters>,
     epoll_waiters: usize,
     slots: Vec<Slot>,
     free: Vec<usize>,
@@ -222,6 +224,7 @@ impl DirectReactor {
                 kernel_ready: false,
             },
             udp: None,
+            udp_counts: None,
             epoll_waiters: 0,
             slots: (0..max_slots).map(|_| Slot::default()).collect(),
             free: (0..max_slots).rev().collect(),
@@ -257,6 +260,7 @@ impl DirectReactor {
             live_cap,
         ) {
             self.udp = Some(reactor);
+            self.udp_counts = Some(DirectUdpCounters::default());
         }
     }
 
@@ -271,7 +275,9 @@ impl DirectReactor {
     }
 
     pub(crate) fn service_udp(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
-        self.udp.as_mut().is_some_and(|udp| udp.service(cx, now))
+        self.udp
+            .as_mut()
+            .is_some_and(|udp| udp.service(cx, now, self.udp_counts.get_or_insert_default()))
     }
 
     pub(crate) fn bind_worker_epoll(
