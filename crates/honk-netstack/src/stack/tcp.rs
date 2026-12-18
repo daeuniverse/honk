@@ -129,7 +129,7 @@ impl Stack {
         let Some(Flow::Tcp(t)) = self.table.get_mut(id) else {
             return Err(StreamError::Stale);
         };
-        let result = write(t, &mut self.pool);
+        let result = write(t, self.pool.at(self.now));
         if matches!(result, Err(StreamError::WouldBlock)) {
             self.sync_without_tx(id.idx, self.now);
         }
@@ -144,7 +144,7 @@ impl Stack {
         let Some(Flow::Tcp(t)) = self.table.get_mut(id) else {
             return Err(StreamError::Stale);
         };
-        let result = t.read(&mut self.pool, out, self.now);
+        let result = t.read(self.pool.at(self.now), out, self.now);
         let ack_due = t.ack_due != 0;
         self.sync_tcp_read(id, ack_due);
         result
@@ -181,7 +181,7 @@ impl Stack {
             return Err(TcpConsumeError::OutOfRange);
         }
         if n != 0 {
-            t.consume_rx(&mut self.pool, n, self.now);
+            t.consume_rx(self.pool.at(self.now), n, self.now);
             let ack_due = t.ack_due != 0;
             self.sync_tcp_read(id, ack_due);
         }
@@ -310,17 +310,20 @@ impl Stack {
         let retired = remove || compact.is_some();
         if remove {
             if let Some(Flow::Tcp(mut t)) = self.table.remove(index) {
-                t.release(&mut self.pool);
+                t.release(self.pool.at(now));
                 self.pool.release_floor();
             }
         } else if let Some(tw) = compact {
             if let Some(Flow::Tcp(t)) = self.table.slots[index as usize].flow.as_mut() {
-                t.release(&mut self.pool);
+                t.release(self.pool.at(now));
                 self.pool.release_floor();
             }
             self.table.compact(index, tw);
         }
         if retired {
+            if self.table.tcp_active == 0 {
+                self.pool.trim_idle();
+            }
             self.purge_stale();
         }
         self.timers.mark(&mut self.table, index);

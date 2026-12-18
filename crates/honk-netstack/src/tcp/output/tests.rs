@@ -620,3 +620,39 @@ fn software_burst_uses_rate_and_stays_inside_two_milliseconds() {
         assert_eq!(rig.t.sent.queue.len(), emitted);
     }
 }
+
+#[test]
+fn tso_bursts_span_packets_but_stop_at_two_milliseconds() {
+    for (caps, expected) in [(TxCaps::NONE, vec![1; 10]), (TxCaps::ALL, vec![45, 45, 20])] {
+        let mut rig = Rig::established();
+        rig.t.cc = crate::tcp::cc::Cc::Cubic(crate::tcp::cubic::Cubic::new(200_000));
+        rig.t.snd_wnd = 200_000;
+        rig.t.pmtu = 1500;
+        rig.t.rtt.sample(Duration::from_millis(5));
+        let mss = rig.t.send_mss() as usize;
+        assert_eq!(mss, 1448);
+        rig.write(&vec![0x5a; 130 * mss]);
+        let mut packets = vec![];
+        let mut out = [0; MAX_LEN];
+        let mut send = |rig: &mut Rig| {
+            let mut tx = IDENTITY;
+            rig.t
+                .output_with::<false>(rig.now, &mut out, &mut rig.pool, caps, &mut tx, true)
+        };
+        while let Output::Sent(len) = send(&mut rig) {
+            packets.push((len - 52) / mss);
+        }
+        assert_eq!(packets, expected);
+        if caps == TxCaps::ALL {
+            // 80 MB/s: 720 bytes left, another 2176 needed for two full segments.
+            assert_eq!(rig.t.pacer.tokens(), 720);
+            let wake = rig.now + Duration::from_nanos(27_200);
+            assert_eq!(rig.t.pacing_deadline, Some(wake));
+            rig.now += Duration::from_micros(10);
+            assert!(matches!(send(&mut rig), Output::None));
+            rig.now = wake;
+            rig.t.timer(wake);
+            assert!(matches!(send(&mut rig), Output::Sent(n) if n == 52 + 2 * mss));
+        }
+    }
+}
