@@ -358,6 +358,8 @@ impl QuicCarrierPressure {
         self.sampler.observe(CarrierSample {
             at,
             rtt: Some(stats.rtt),
+            snd_mss: None,
+            advmss: None,
             acknowledged: Some(stats.acknowledged),
             transmitted: Some(transmitted),
             // Path loss already excludes PLPMTUD losses; do not subtract them twice.

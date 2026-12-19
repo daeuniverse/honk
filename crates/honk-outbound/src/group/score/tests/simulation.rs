@@ -2651,6 +2651,8 @@ fn live_latched_loss_uses_measured_non_incumbent_once() {
             sampler.observe(CarrierSample {
                 at: clock,
                 rtt: None,
+                snd_mss: None,
+                advmss: None,
                 acknowledged: Some(i * 95),
                 transmitted: Some(i * 100),
                 lost: Some(i * 5),
