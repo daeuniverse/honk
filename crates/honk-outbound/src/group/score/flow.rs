@@ -205,9 +205,10 @@ impl ScoreRoute {
                 return Err(PacketRejection::Cancelled);
             }
             s.settle_expired_canary(now);
-            // Relay tickets belong to the sole, direct root scope, never an ancestor.
+            // Selector ancestors add no Score scope. A ticket requires exactly one.
             let mut calibration = None;
             if let PoolBinding::Relay(token) = scope.binding
+                && self.path.scopes.len() == 1
                 && !self.admission.rebound
             {
                 if let Some(token) = token {

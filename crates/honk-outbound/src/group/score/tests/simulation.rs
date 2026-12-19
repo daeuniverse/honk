@@ -2815,6 +2815,183 @@ fn live_stale_lease_cannot_restore_or_promote_before_settlement() {
 }
 
 #[test]
+fn live_selector_path_calibrates_and_recovers_a_slow_peer() {
+    for sibling_exit in [false, true] {
+        let nodes = vec![node("a"), node("b"), node("front"), node("land")];
+        let [a, b] = [nodes[0].id, nodes[1].id];
+        let mut root = selector_with_children("root", &[], &["middle"]);
+        if sibling_exit {
+            root.groups.push("other".into());
+        }
+        let groups = [
+            root,
+            selector_with_children("middle", &[], &["g"]),
+            group("g", &nodes[..2]),
+            Group {
+                exit: Some("land".into()),
+                ..group("other", &nodes[2..3])
+            },
+        ];
+        let s = Sim::with_graph(nodes, &groups, Tcp, Arc::default());
+        s.wave(a, 10, 90);
+        // The slow peer's ten-minute cooldown must expire before exploration.
+        let past = s.now - Duration::from_secs(601);
+        for _ in 0..2 {
+            s.flow(a).rate([None, Some(100 << 10)], true, past);
+        }
+        assert_eq!(s.shard().winner, Some(b));
+        let relay = || s.manager.relay_plan("root", &s.ctx).0.entries.remove(0);
+        let fast = [None, Some(8 << 20)];
+        for _ in 0..31 {
+            let e = relay();
+            assert_eq!(e.node.id, b);
+            let f = e.feedback.unwrap().admit(Instant::now()).unwrap();
+            f.replied_timed(s.now, Some(Duration::from_millis(90)));
+            f.rate(fast, true, s.now);
+        }
+        let e = relay();
+        assert_eq!(e.node.id, a, "selector path must explore the demoted peer");
+        let f = e.feedback.unwrap().admit(Instant::now()).unwrap();
+        assert!(f.is_calibration());
+        f.rate(fast, true, Instant::now());
+        assert_eq!(s.shard().winner, Some(a));
+    }
+}
+
+#[test]
+fn live_selector_path_rejects_pins_automatic_groups_exits_and_url_checks() {
+    use GroupPolicy::*;
+    for (policy, pin, exit, check) in [
+        (Score, true, false, false),
+        (Fallback, false, false, false),
+        (Fallback, true, false, false),
+        (Selector, false, true, false),
+        (Selector, false, false, true),
+    ] {
+        let nodes = [node("a"), node("b"), node("land")];
+        let parent = Group {
+            policy,
+            exit: exit.then(|| "land".into()),
+            check_url: check.then(|| "https://probe.test/".into()),
+            ..group_with_children("parent", &[], &["child"])
+        };
+        let m = GroupManager::new(&[parent, group("child", &nodes[..2])], &nodes);
+        if pin {
+            m.publish_override(
+                "parent",
+                &SelectorMember::Group("child".into()),
+                SelectorNetworks::Tcp,
+            )
+            .unwrap()
+            .run_callbacks();
+        }
+        let ctx = context("target", IpVersion::V4);
+        let pick = |name| m.relay_plan(name, &ctx).0.entries.remove(0);
+        for _ in 0..31 {
+            let f = pick("child")
+                .feedback
+                .unwrap()
+                .admit(Instant::now())
+                .unwrap();
+            f.replied_timed(Instant::now(), Some(Duration::from_millis(90)));
+        }
+        let e = pick("parent");
+        assert_eq!(e.node.id, nodes[0].id);
+        assert!(
+            !e.feedback
+                .unwrap()
+                .admit(Instant::now())
+                .unwrap()
+                .is_calibration()
+        );
+        assert_eq!(
+            pick("child").node.id,
+            nodes[1].id,
+            "child ticket must remain available"
+        );
+    }
+}
+
+fn check_nested_score_url_health(final_outbound: Option<&str>) {
+    let nodes = [node("a"), node("b")];
+    let [a, b] = [nodes[0].id, nodes[1].id];
+    let url = "https://custom.test/health";
+    let groups = [
+        Group {
+            final_outbound: final_outbound.map(str::to_owned),
+            ..selector_with_children("root", &[], &["child"])
+        },
+        Group {
+            check_url: Some(url.into()),
+            ..group("child", &nodes)
+        },
+    ];
+    let alive = Arc::new(crate::alive::AliveDialerSet::new());
+    let m = GroupManager::with_alive_set(&groups, &nodes, Some(alive.clone()));
+    let latency = Duration::from_millis(90);
+    for n in &nodes {
+        alive.record_url_probe_success(&n.name, url, latency);
+    }
+    alive.apply_signal(crate::alive::HealthSignal::ForceDown(
+        b,
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+    ));
+    assert!(alive.is_alive_for_url("b", url));
+    assert!(!m.is_node_selectable_for_domain(b, ProbeDomain::Tcp, IpVersion::V4));
+    let ctx = context("target", IpVersion::V4);
+    let relay = |name| {
+        let mut plan = m.relay_plan(name, &ctx).0;
+        assert_eq!(
+            plan.entries.len(),
+            1,
+            "healthy winner must remain reachable"
+        );
+        plan.entries.remove(0)
+    };
+    let ordinary = |name| {
+        let e = relay(name);
+        assert_eq!(
+            e.node.id, a,
+            "healthy winner must not fall through to direct"
+        );
+        let f = e.feedback.unwrap().admit(Instant::now()).unwrap();
+        assert!(!f.is_calibration());
+        f.replied_timed(Instant::now(), Some(latency));
+    };
+    for _ in 0..32 {
+        ordinary("root");
+    }
+    // Fund the child independently. A nested pick must not even reserve its ticket.
+    for _ in 0..31 {
+        ordinary("child");
+    }
+    ordinary("root");
+    let e = relay("child");
+    assert_eq!(
+        e.node.id, b,
+        "nested pick must leave the child preview free"
+    );
+    assert!(
+        e.feedback
+            .unwrap()
+            .admit(Instant::now())
+            .unwrap()
+            .is_calibration()
+    );
+}
+
+#[test]
+fn nested_score_url_health_preserves_the_winner() {
+    check_nested_score_url_health(None);
+}
+
+#[test]
+fn nested_score_url_health_never_leaks_to_direct() {
+    check_nested_score_url_health(Some("direct"));
+}
+
+#[test]
 fn live_nested_root_never_spends_child_exploration() {
     let nodes = [node("a"), node("b"), node("c")];
     let groups = [
