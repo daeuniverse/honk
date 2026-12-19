@@ -1,4 +1,7 @@
 use super::*;
+use std::net::Ipv4Addr;
+#[cfg(feature = "socket-protect")]
+use std::net::Ipv6Addr;
 
 #[test]
 fn test_parse_resolver() {

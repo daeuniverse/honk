@@ -56,6 +56,7 @@ const MAX_RESULTS: usize = 256;
 const MAX_ACTIVE: usize = 4;
 const MAX_QUEUED: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(30);
+const MAX_DEADLINE: Duration = Duration::from_secs(90);
 const DEFAULT_ATTEMPT_MS: i64 = 5_000;
 const MIN_ATTEMPT_MS: i64 = 500;
 const MAX_ATTEMPT_MS: i64 = 15_000;
@@ -384,7 +385,7 @@ impl ProbeService {
             "kinds":["tcp_connect","http","dns"],"transports":["tcp","udp"],"ip_versions":["ipv4","ipv6"],
             "limits":{"max_members_per_job":MAX_MEMBERS,"max_results_per_job":MAX_RESULTS,
                 "max_active_jobs":MAX_ACTIVE,"max_queued_jobs":MAX_QUEUED,"max_concurrent_per_target":1,
-                "job_timeout_ms":DEADLINE.as_millis(),"default_attempt_timeout_ms":DEFAULT_ATTEMPT_MS,
+                "job_timeout_ms":MAX_DEADLINE.as_millis(),"default_attempt_timeout_ms":DEFAULT_ATTEMPT_MS,
                 "min_attempt_timeout_ms":MIN_ATTEMPT_MS,"max_attempt_timeout_ms":MAX_ATTEMPT_MS,
                 "per_principal_requests_per_minute":rate,"global_requests_per_minute":rate}})
     }
@@ -565,12 +566,21 @@ impl ProbeService {
     }
 }
 
+fn job_timeout(attempts: usize, attempt: Duration) -> Duration {
+    let waves = attempts
+        .div_ceil(honk_outbound::urltest::URLTEST_MAX_CONCURRENT)
+        .max(1) as u32;
+    DEADLINE
+        .max(attempt.saturating_mul(waves))
+        .min(MAX_DEADLINE)
+}
+
 pub(super) async fn create(
     state: &NativeState,
     request: Request,
     id: &RequestId,
 ) -> Result<Response, ApiError> {
-    let deadline = Instant::now() + DEADLINE;
+    let started = Instant::now();
     parse_query(request.uri(), &[], id)?;
     let key = config::request_header(&request, "idempotency-key")?.map(str::to_owned);
     config::json_type(&request)?;
@@ -601,7 +611,7 @@ pub(super) async fn create(
             Ok(plan)
         };
         let result = if let Some(cancel) = &guard.cancel {
-            wire::bounded(deadline, cancel.clone(), preparation)
+            wire::bounded(started + DEADLINE, cancel.clone(), preparation)
                 .await
                 .unwrap_or_else(|_| Err(unavailable()))
         } else {
@@ -610,8 +620,9 @@ pub(super) async fn create(
         match result {
             Ok(plan) => service.enqueue(Job {
                 reservation,
+                deadline: started
+                    + job_timeout(plan.candidates.len(), plan.context.spec.attempt_timeout),
                 plan,
-                deadline,
             })?,
             Err(error) => {
                 service.operations.reject(&operation_id, error.clone());

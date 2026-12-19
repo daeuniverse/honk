@@ -134,9 +134,7 @@ impl ControlPlane {
                     .await;
                 self.connection_pool.clear();
                 let dns = self.dns_service().invalidate_for_network_change().await;
-                if self.autonomous_plane {
-                    self.alive_set.notify_network_change();
-                }
+                self.notify_network_change_consumers(true);
                 let _ = reply.send(out.and(dns));
             }
         }

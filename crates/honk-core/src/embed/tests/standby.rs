@@ -500,3 +500,149 @@ fn recovery_validates_without_inventing_a_live_diff() {
     });
     rt.shutdown().unwrap();
 }
+
+#[tokio::test]
+async fn embedded_network_changed_resets_score_v2_backoff_and_standby_start_clears_dead_nodes() {
+    use honk_outbound::{
+        alive::{HealthSignal, IpVersion, ProbeDomain},
+        group::{ScoreOutcome, ScoreSelectionContext, ScoreTarget, SelectionNetwork},
+    };
+    if crate::test_support::run_exact_in_child(
+        "HONK_EMBED_CHILD",
+        "embed::tests::standby::embedded_network_changed_resets_score_v2_backoff_and_standby_start_clears_dead_nodes",
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options(dir.path());
+    std::fs::write(
+        &opts.initial_config,
+        format!(
+            "global {{\n nfqueue_enable: false\n data_dir: '{}'\n dial_mode: ip\n check_interval: 300s\n tcp_check_url: 'http://127.0.0.1:1/'\n udp_check_dns: '127.0.0.1:53'\n preconnect_node_count: 0\n udp_warm_node_count: 0\n}}\nnode {{\n front: 'socks5://127.0.0.1:1'\n back: 'socks5://127.0.0.1:2'\n}}\ngroup {{ pick {{\n filter: name('front', 'back')\n policy: score\n}} }}\nrouting {{ fallback: direct }}\n",
+            dir.path().display()
+        ),
+    )
+    .unwrap();
+    let engine = EmbeddedEngine::open(opts).await.unwrap();
+    let (groups, alive, node_id, back_id) = {
+        let life = engine.inner.life.lock().await;
+        let Mode::Live(live) = &life.mode else {
+            panic!("expected Live mode");
+        };
+        let snap = live.state.published.load();
+        let id_of = |name| {
+            snap.config
+                .nodes
+                .iter()
+                .find(|n| n.name == name)
+                .unwrap()
+                .id
+        };
+        (
+            snap.group_manager.clone(),
+            live.state.alive_set.clone(),
+            id_of("front"),
+            id_of("back"),
+        )
+    };
+
+    // Part A: Trip Score v2 circuit breaker on `front` and hold an in-flight flow on `back`,
+    // then verify EmbeddedEngine::network_changed fences the stale flow and resets backoff.
+    let ctx = ScoreSelectionContext {
+        target: Some(ScoreTarget::domain("target.test", 443)),
+        target_family: Some(IpVersion::V4),
+        ..ScoreSelectionContext::aggregate(SelectionNetwork::Tcp, ProbeDomain::Tcp, IpVersion::V4)
+    };
+    let _ = groups.relay_plan("pick", &ctx);
+    for _ in 0..3 {
+        let now = std::time::Instant::now();
+        groups
+            .score_route_for_group("pick", node_id, ctx.clone())
+            .unwrap()
+            .admit(now)
+            .unwrap()
+            .finish(ScoreOutcome::NodeFailure, false, false, now);
+    }
+    let fail_streak = |id| {
+        groups
+            .score_runtime_telemetry("pick", std::time::Instant::now())
+            .member(id)
+            .1
+            .unwrap()
+            .fail_streak
+    };
+    assert_eq!(fail_streak(node_id), 3);
+    // While in 5-minute circuit backoff (before network_changed), direct admission of `front`
+    // is refused because no half-open lease is due yet.
+    assert!(
+        groups
+            .score_route_for_group("pick", node_id, ctx.clone())
+            .unwrap()
+            .admit(std::time::Instant::now())
+            .is_err(),
+        "tripped Score v2 circuit must hold backoff before network_changed"
+    );
+    let in_flight_old_network = groups
+        .score_route_for_group("pick", back_id, ctx.clone())
+        .unwrap()
+        .admit(std::time::Instant::now())
+        .unwrap();
+    engine.network_changed(vec![]).await.unwrap();
+    // Stale flow admitted on the old network must NOT poison `back` on the new network (#639).
+    in_flight_old_network.finish(
+        ScoreOutcome::NodeFailure,
+        false,
+        false,
+        std::time::Instant::now(),
+    );
+    assert_eq!(
+        fail_streak(back_id),
+        0,
+        "EmbeddedEngine::network_changed must fence stale Score v2 in-flight flows"
+    );
+    // After network_changed resets circuit backoff (until = now), half-open leases are
+    // immediately granted and two confirmed successes close the circuit.
+    for _ in 0..2 {
+        let now = std::time::Instant::now();
+        groups
+            .score_route_for_group("pick", node_id, ctx.clone())
+            .unwrap()
+            .admit(now)
+            .unwrap()
+            .finish(ScoreOutcome::Success, true, true, now);
+    }
+    assert_eq!(
+        fail_streak(node_id),
+        0,
+        "EmbeddedEngine::network_changed must reset Score v2 circuit backoff for immediate recovery"
+    );
+
+    // Part B: Mark `front` dead while in Standby; Standby -> Running must notify alive_set
+    // so a single fresh probe success immediately revives the dead node.
+    alive.apply_signal(HealthSignal::ForceDown(
+        node_id,
+        ProbeDomain::DnsUdp,
+        IpVersion::V4,
+    ));
+    assert!(
+        !alive
+            .store()
+            .is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V4)
+    );
+    let (cfg, _peer) = pair(Protect::new());
+    engine.start_tunnel(cfg).await.unwrap();
+    alive.apply_signal(HealthSignal::ProbeSuccess(
+        node_id,
+        ProbeDomain::DnsUdp,
+        IpVersion::V4,
+        Duration::from_millis(10),
+    ));
+    assert!(
+        alive
+            .store()
+            .is_alive_for(node_id, ProbeDomain::DnsUdp, IpVersion::V4),
+        "Standby -> Running must notify alive_set so one fresh probe revives a dead node"
+    );
+    engine.stop_tunnel().await.unwrap();
+    engine.shutdown().await.unwrap();
+}

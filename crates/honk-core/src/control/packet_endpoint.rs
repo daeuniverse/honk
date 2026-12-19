@@ -2024,6 +2024,7 @@ impl EndpointRuntime {
                 if self.shared.reversible() {
                     self.plane.autonomous_plane = true;
                     self.plane.alive_set.set_auto_probe_enabled(true).await;
+                    self.plane.notify_network_change_consumers(true);
                     #[cfg(feature = "native-api")]
                     if let Some(subscriptions) = &self.plane.subscriptions
                         && let Err(error) = subscriptions.set_active(true).await

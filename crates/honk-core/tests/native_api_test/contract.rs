@@ -14,7 +14,7 @@ use serde_json::Value;
 // read_only_reason, provider HTTP status, geodata cron schedules, Score detail, group TCP/UDP affinity,
 // full-detail connection src_mac with a shared mac filter, bare TUN TCP admission,
 // static preview fields and bounded node batches with per-attempt timeouts and group expansion errors.
-// Local fixture SHA-256: 16ba1c928b18c17ddde52e8be1eb92237230e860968b04daaf75da4cf9885168.
+// Local fixture SHA-256: 165d001ae3abbe89efd2e34e9985f57fd7f09f7e146aa4a2a79925d4a3695c9d.
 const CONTRACT: &str = include_str!("../fixtures/native_api_openapi.yaml");
 const CONTRACT_URL: &str = "https://contract.honk.invalid/openapi.json";
 

@@ -689,6 +689,10 @@ impl AliveDialerSet {
             }
             let outcome = match result {
                 Some(Ok(Ok(elapsed))) => RawProbeOutcome::Connected(elapsed),
+                Some(Ok(Err(error))) if crate::fault::is_local_refusal(&error) => {
+                    drop(observer);
+                    continue;
+                }
                 Some(Ok(Err(error))) => RawProbeOutcome::Io(error.kind()),
                 Some(Err(_)) => RawProbeOutcome::Timeout,
                 None => return any_ok,

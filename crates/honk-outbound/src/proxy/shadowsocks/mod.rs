@@ -524,35 +524,48 @@ impl ShadowsocksHandler {
 
         // Resolve the server address up front: the session socket is
         // connected, which also pins the reply peer.
+        let epoch = crate::util::current_network_epoch();
         let lookup = format!("{}:{}", node.host(), node.port);
-        let server_addr = tokio::time::timeout(connect_timeout, async {
-            let resolution = crate::bootstrap::resolve(node.host());
-            let (resolution, selection) =
-                crate::runtime::flow_observation::observe_resolution(resolution).await;
-            let ip = resolution?.into_iter().next().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "no address for host")
-            })?;
-            if let Some(selection) = selection {
-                selection.selected_ip(ip);
-            }
-            Ok::<_, std::io::Error>(SocketAddr::new(ip, node.port))
-        })
+        let (ips, selection) = tokio::time::timeout(
+            connect_timeout,
+            crate::runtime::flow_observation::observe_resolution(crate::bootstrap::resolve(
+                node.host(),
+            )),
+        )
         .await
-        .map_err(|_| anyhow::anyhow!("Shadowsocks UDP: resolve {} timed out", lookup))??;
+        .map_err(|_| anyhow::anyhow!("Shadowsocks UDP: resolve {} timed out", lookup))?;
+        let ips = ips?;
 
         // Server-facing socket (bypass-marked so eBPF does not re-route it).
-        let bind_addr: SocketAddr = if server_addr.is_ipv4() {
-            "0.0.0.0:0".parse().expect("hardcoded IPv4 bind address")
-        } else {
-            "[::]:0".parse().expect("hardcoded IPv6 bind address")
+        let mut last = None;
+        let (outbound, server_addr) = 'connect: {
+            for ip in ips {
+                let addr = SocketAddr::new(ip, node.port);
+                let sock = match crate::util::udp_bind_tokio_for_peer(addr, epoch).await {
+                    Ok(sock) => sock,
+                    Err(e) if crate::fault::is_local_refusal(&e) => return Err(e.into()),
+                    Err(e) => {
+                        last = Some(e);
+                        continue;
+                    }
+                };
+                match sock.connect(addr).await {
+                    Ok(()) => {
+                        epoch.check()?;
+                        if let Some(s) = selection {
+                            s.selected_ip(ip);
+                        }
+                        break 'connect (sock, addr);
+                    }
+                    Err(e) => {
+                        last = Some(crate::socket_error::PhysicalSocketError::annotate(ip, e));
+                    }
+                }
+            }
+            return Err(last
+                .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no address"))
+                .into());
         };
-        let outbound = tokio::net::UdpSocket::from_std(
-            crate::util::udp_bind_for_peer(bind_addr, server_addr).await?,
-        )?;
-        outbound
-            .connect(server_addr)
-            .await
-            .map_err(|e| crate::socket_error::PhysicalSocketError::annotate(server_addr.ip(), e))?;
         crate::runtime::flow_observation::milestone(
             crate::runtime::flow_observation::Milestone::TransportReady,
         );

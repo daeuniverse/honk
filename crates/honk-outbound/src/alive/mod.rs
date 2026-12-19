@@ -449,28 +449,7 @@ impl AliveDialerSet {
 
     async fn resolve_host_inner(&self, host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
         let hook = self.resolver.read().clone();
-        if let Some(hook) = hook {
-            match hook(host.to_string(), port).await {
-                Ok(out) if !out.is_empty() => return Ok(out),
-                Err(error) if crate::fault::is_local_refusal(error.as_ref()) => return Err(error),
-                Ok(_) => {
-                    tracing::debug!(
-                        "health-check resolver found nothing for {host}; bootstrap/system fallback"
-                    )
-                }
-                Err(_) => {
-                    tracing::debug!(
-                        "health-check resolver failed for {host}; bootstrap/system fallback"
-                    )
-                }
-            }
-        }
-        Ok(crate::bootstrap::resolve(host)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect())
+        crate::bootstrap::resolve_probe_target(host, port, hook).await
     }
 
     pub async fn refresh_check_ips(&self) {

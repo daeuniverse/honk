@@ -2,7 +2,7 @@ use super::*;
 use honk_outbound::alive::{
     HealthMeasurement, HealthObservation, ProbeMeasurement, UdpProbeDomains,
 };
-use honk_outbound::fault::is_local_refusal;
+use honk_outbound::fault::{LocalRefusal, is_local_refusal, local_refusal};
 use honk_outbound::group::ScoreTarget;
 use honk_outbound::proxy::PacketOutbound as _;
 use honk_outbound::util::{NetworkEpoch, current_network_epoch};
@@ -429,7 +429,8 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                     // An epoch change during resolution cancels the measurement;
                     // it is not a failed QUIC handshake. Keep packet refusals typed.
                     Some(Ok(Err(error)))
-                        if !honk_outbound::util::has_socket_protection_error(&error) =>
+                        if local_refusal(error.as_ref())
+                            != Some(LocalRefusal::SocketProtection) =>
                     {
                         return Some(Err(error));
                     }
@@ -569,31 +570,11 @@ pub(super) async fn resolve_udp_check_target(
             honk_config::check::DnsCheckTarget::Literal(address) => return Ok(address),
             honk_config::check::DnsCheckTarget::Domain { host, port } => (host, port),
         };
-        let epoch = current_network_epoch();
-        let authoritative = honk_outbound::bootstrap::has_network_resolver();
-        let result = match resolver {
-            Some(resolve) => resolve(host.to_string(), port).await,
-            None => honk_outbound::bootstrap::resolve(host)
-                .await
-                .map(|ips| {
-                    ips.into_iter()
-                        .map(|ip| SocketAddr::new(ip, port))
-                        .collect()
-                })
-                .map_err(anyhow::Error::from),
-        };
-        epoch.check()?;
-        match result {
-            Ok(addrs) if !addrs.is_empty() => return Ok(addrs[0]),
-            Ok(_) if authoritative => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "host returned no UDP probe target",
-                )
-                .into());
-            }
-            Err(error) if authoritative || is_local_refusal(error.as_ref()) => return Err(error),
-            _ => {}
+        if let Some(&addr) = honk_outbound::bootstrap::resolve_probe_target(host, port, resolver)
+            .await?
+            .first()
+        {
+            return Ok(addr);
         }
         warn!("Failed to resolve UDP DNS check target; using the default");
     }
@@ -616,53 +597,31 @@ async fn resolve_quic_score_target(
     url: &str,
     resolver: Option<crate::outbound::ResolveHook>,
 ) -> anyhow::Result<Result<QuicScoreTarget, &'static str>> {
-    if !url.trim().starts_with("https://") {
-        warn!("Score QUIC probe disabled: tcp_check_url is not HTTPS");
-        return Ok(Err("unsupported_url"));
-    }
     let target = match honk_config::check::decode_health_http_target(url) {
-        Ok(target) => target,
-        Err(_) => {
-            warn!("Score QUIC probe disabled: invalid tcp_check_url");
+        Ok(target) if url.trim().starts_with("https://") => target,
+        _ => {
+            warn!("Score QUIC probe disabled: tcp_check_url is not a valid HTTPS URL");
             return Ok(Err("unsupported_url"));
         }
     };
     let host = target.host().to_owned();
     let port = target.port();
-    let addrs = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        vec![SocketAddr::new(ip, port)]
+    let (addr, identity) = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let addr = SocketAddr::new(ip, port);
+        (addr, addr.into())
     } else {
-        match resolver {
-            Some(resolve) => match resolve(host.clone(), port).await {
-                Ok(addrs) => addrs,
-                Err(error) if is_local_refusal(error.as_ref()) => {
-                    return Err(error);
-                }
-                Err(_) => {
-                    warn!("Score QUIC probe disabled: tcp_check_url host resolution failed");
-                    return Ok(Err("resolution_failed"));
-                }
-            },
-            None => honk_outbound::bootstrap::resolve(&host)
-                .await
-                .map(|ips| {
-                    ips.into_iter()
-                        .map(|ip| SocketAddr::new(ip, port))
-                        .collect()
-                })
-                .unwrap_or_default(),
-        }
-    };
-    let addr = match addrs.into_iter().next() {
-        Some(addr) => addr,
-        None => {
+        let resolved =
+            match honk_outbound::bootstrap::resolve_probe_target(&host, port, resolver).await {
+                Ok(addrs) => addrs.into_iter().next(),
+                Err(error) if is_local_refusal(error.as_ref()) => return Err(error),
+                Err(_) => None,
+            };
+        let Some(addr) = resolved else {
             warn!("Score QUIC probe disabled: tcp_check_url host did not resolve");
             return Ok(Err("resolution_failed"));
-        }
+        };
+        (addr, ScoreTarget::domain(&host, port))
     };
-    let identity = host
-        .parse::<std::net::IpAddr>()
-        .map_or_else(|_| ScoreTarget::domain(&host, port), |_| addr.into());
     let tls_node = Node {
         host: host.clone(),
         port,
@@ -974,5 +933,241 @@ mod network_tests {
         gate.notify_one();
         assert!(old.await.is_err());
         assert_eq!(target.resolve().await.unwrap(), fresh);
+    }
+
+    #[tokio::test]
+    async fn wrapped_protection_error_never_marks_nodes_dead_or_poisons_probe_cache() {
+        use crate::control::tests::support::udp_test_node;
+        use crate::degradations::{Component, Degradations};
+        use honk_outbound::{
+            alive::{
+                AliveDialerSet, HttpProbeResult, HttpProber, RawProbeGuard, RawProbeOutcome,
+                UdpProbeDomains, UdpProber,
+            },
+            fault::LocalRefusal,
+            proxy::{PacketOutbound, PacketTransport, ProtocolEntry, ProxyStream, TcpOutbound},
+            util::{SocketProtector, advance_network_epoch},
+        };
+        if crate::test_support::run_exact_in_child(
+            "HONK_SOCKET_PROTECT_TEST_CHILD",
+            "control::probers::network_tests::wrapped_protection_error_never_marks_nodes_dead_or_poisons_probe_cache",
+        ) {
+            return;
+        }
+
+        fn wrapped_protection_io() -> std::io::Error {
+            let stale = current_network_epoch();
+            advance_network_epoch();
+            let inner = stale.check().unwrap_err();
+            std::io::Error::other(inner)
+        }
+
+        struct WrappedProtectionOutbound;
+        #[async_trait::async_trait]
+        impl TcpOutbound for WrappedProtectionOutbound {
+            async fn dial(
+                &self,
+                _: &Node,
+                _: SocketAddr,
+                _: Option<&str>,
+                _: Duration,
+            ) -> anyhow::Result<ProxyStream> {
+                Err(anyhow::Error::new(wrapped_protection_io()).context("http dial"))
+            }
+        }
+        #[async_trait::async_trait]
+        impl PacketOutbound for WrappedProtectionOutbound {
+            async fn dial_udp_transport(
+                &self,
+                _: &Node,
+                _: SocketAddr,
+                _: Option<&str>,
+                _: Duration,
+            ) -> anyhow::Result<Arc<dyn PacketTransport>> {
+                Err(anyhow::Error::new(wrapped_protection_io()).context("udp dial"))
+            }
+        }
+
+        let node = udp_test_node();
+        let group = Group {
+            name: "score".into(),
+            policy: GroupPolicy::Score,
+            nodes: vec![node.id],
+            ..Default::default()
+        };
+        let config = Arc::new(Config {
+            nodes: vec![node.clone()],
+            groups: vec![group],
+            ..Default::default()
+        });
+        let manager = Arc::new(GroupManager::new(&config.groups, &config.nodes));
+        let generation = Arc::new(
+            honk_outbound::runtime::OutboundRuntimeRegistry::build(&config.nodes).unwrap(),
+        );
+        let published = PublishedGenerationHandle::fixture(
+            config,
+            Arc::new(Router::new(&[], "direct").unwrap()),
+            manager,
+            generation,
+        );
+        let handler = Arc::new(WrappedProtectionOutbound);
+        let mut registry = ProxyRegistry::new();
+        registry
+            .register(ProtocolEntry::new(node.protocol(), handler.clone()).with_packet(handler));
+        let registry = Arc::new(registry);
+
+        // 1. HTTP probe: wrapped ProtectionError -> LocalRefusal::SocketProtection, no observation.
+        let http = super::http::ProxyHttpProber::new(
+            published.downgrade(),
+            registry.clone(),
+            "HEAD".into(),
+        );
+        let http_outcome = http
+            .probe_http(
+                node.id,
+                "127.0.0.1:80".parse().unwrap(),
+                "http://127.0.0.1/",
+                Duration::from_secs(1),
+                Default::default(),
+            )
+            .await;
+        assert_eq!(
+            http_outcome.result,
+            HttpProbeResult::LocalRefusal(LocalRefusal::SocketProtection)
+        );
+        assert!(http_outcome.observation.is_none());
+
+        // 2 & 3. UDP DNS + QUIC probes (hook & resolver==None) with wrapped ProtectionError:
+        // zero dead marks, zero observations, zero ProbeTargetCache "resolution_failed" lock.
+        let refused_hook: crate::outbound::ResolveHook =
+            Arc::new(|_, _| Box::pin(async { Err(anyhow::Error::new(wrapped_protection_io())) }));
+        let issues = Arc::new(Degradations::default());
+        let quic_hook = Arc::new(QuicScoreProbeTarget::new(
+            "https://quic-hook.example/".into(),
+            Some(refused_hook.clone()),
+            issues.clone(),
+            true,
+        ));
+        let dns_hook =
+            UdpDnsProbeTarget::new(vec!["dns-hook.example:53".into()], Some(refused_hook));
+        assert!(dns_hook.resolve().await.is_err());
+        assert!(dns_hook.resolved.cached().is_none());
+        assert!(quic_hook.resolve().await.is_err());
+        assert!(quic_hook.resolved.cached().is_none());
+        assert!(issues.get(Component::QuicProbe).is_none());
+
+        // resolver == None path: NetworkResolver returning wrapped ProtectionError must NOT
+        // poison QuicScoreProbeTarget's ProbeTargetCache with "resolution_failed".
+        ProtectPolicy::set_engine_resolver(Some(Arc::new(|_| Err(wrapped_protection_io()))));
+        let quic_none = Arc::new(QuicScoreProbeTarget::new(
+            "https://quic-none.example/".into(),
+            None,
+            issues.clone(),
+            true,
+        ));
+        assert!(quic_none.resolve().await.is_err());
+        assert!(quic_none.resolved.cached().is_none());
+        assert!(issues.get(Component::QuicProbe).is_none());
+        let udp_none = ProxyUdpProber::new(
+            published.downgrade(),
+            registry.clone(),
+            Arc::new(StatsManager::new()),
+            UdpDnsProbeTarget::new(vec!["dns-none.example:53".into()], None),
+            Some(quic_none.clone()),
+        );
+        let none_outcome = udp_none
+            .probe_udp(
+                node.id,
+                UdpProbeDomains::BOTH,
+                Duration::from_secs(1),
+                Default::default(),
+            )
+            .await;
+        assert!(none_outcome.dns.is_none());
+        assert!(none_outcome.data_path.is_none());
+        assert!(none_outcome.observations.iter().all(Option::is_none));
+        assert!(quic_none.resolved.cached().is_none());
+        assert!(issues.get(Component::QuicProbe).is_none());
+        ProtectPolicy::set_engine_resolver(None);
+
+        let udp = Arc::new(ProxyUdpProber::new(
+            published.downgrade(),
+            registry,
+            Arc::new(StatsManager::new()),
+            UdpDnsProbeTarget::new(vec!["127.0.0.1:53".into()], None),
+            Some(Arc::new(QuicScoreProbeTarget::new(
+                "https://127.0.0.1:443/".into(),
+                None,
+                issues.clone(),
+                true,
+            ))),
+        ));
+        let alive = AliveDialerSet::new();
+        alive.enable_health_history();
+        alive.register_node(node.id, node.name.clone(), Some("192.0.2.1:443".into()));
+        alive.set_udp_probe(udp);
+        for _ in 0..3 {
+            assert!(!alive.probe_node_udp(node.id, Duration::from_secs(1)).await);
+        }
+        assert!(
+            alive
+                .store()
+                .is_alive_for(node.id, ProbeDomain::DnsUdp, IpVersion::V4)
+        );
+        assert!(
+            alive
+                .store()
+                .is_alive_for(node.id, ProbeDomain::DataUdp, IpVersion::V4)
+        );
+        assert_eq!(
+            alive
+                .store()
+                .failure_counts(node.id, ProbeDomain::DnsUdp, IpVersion::V4),
+            (0, 0)
+        );
+        assert_eq!(
+            alive
+                .store()
+                .failure_counts(node.id, ProbeDomain::DataUdp, IpVersion::V4),
+            (0, 0)
+        );
+        assert!(alive.health_observations(node.id).is_empty());
+
+        // 4. Raw TCP probe: ProtectionError drops observer cleanly without finish() or dead mark.
+        let finishes = Arc::new(AtomicUsize::new(0));
+        struct CountGuard(Arc<AtomicUsize>);
+        impl RawProbeGuard for CountGuard {
+            fn finish(self: Box<Self>, _: RawProbeOutcome) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let finish_counter = Arc::clone(&finishes);
+        alive.set_raw_probe_observer(move |_, _| {
+            Some(Box::new(CountGuard(Arc::clone(&finish_counter))))
+        });
+        struct RefuseAll;
+        impl SocketProtector for RefuseAll {
+            fn protect(&self, _: std::os::fd::RawFd) -> std::io::Result<()> {
+                Err(std::io::Error::from_raw_os_error(libc::EPERM))
+            }
+        }
+        ProtectPolicy::Active(Arc::new(RefuseAll)).install(None, false);
+        for _ in 0..3 {
+            assert!(!alive.probe_node(node.id, Duration::from_secs(1)).await);
+        }
+        ProtectPolicy::Inactive.install(None, false);
+        assert_eq!(finishes.load(Ordering::SeqCst), 0);
+        assert!(
+            alive
+                .store()
+                .is_alive_for(node.id, ProbeDomain::Tcp, IpVersion::V4)
+        );
+        assert_eq!(
+            alive
+                .store()
+                .failure_counts(node.id, ProbeDomain::Tcp, IpVersion::V4),
+            (0, 0)
+        );
+        assert!(alive.health_observations(node.id).is_empty());
     }
 }

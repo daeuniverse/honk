@@ -18,7 +18,7 @@
 mod wire;
 use honk_config::dns::DnsStrategy;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
@@ -102,13 +102,9 @@ pub fn outbound_strategy(configured: DnsStrategy) -> DnsStrategy {
 #[inline]
 pub fn has_network_resolver() -> bool {
     #[cfg(feature = "socket-protect")]
-    {
-        crate::util::ProtectPolicy::resolver().is_some()
-    }
+    return crate::util::ProtectPolicy::resolver().is_some();
     #[cfg(not(feature = "socket-protect"))]
-    {
-        false
-    }
+    false
 }
 
 /// `None` means no host authority. Once selected, even an empty or failed
@@ -153,7 +149,7 @@ pub fn network_lookup(
             allowed(strategy, ip)
                 && !ip.is_unspecified()
                 && !ip.is_multicast()
-                && ip != Ipv4Addr::BROADCAST
+                && ip != std::net::Ipv4Addr::BROADCAST
         });
         if ips.is_empty() {
             return Err(io::Error::new(
@@ -236,10 +232,43 @@ pub async fn resolve_with(
     .ips)
 }
 
+/// Resolve a probe target via an optional hook, falling back to bootstrap DNS
+/// unless a host authority or local refusal terminated the lookup.
+pub async fn resolve_probe_target(
+    host: &str,
+    port: u16,
+    hook: Option<crate::alive::ResolveHook>,
+) -> anyhow::Result<Vec<SocketAddr>> {
+    let (epoch, authoritative) = (crate::util::current_network_epoch(), has_network_resolver());
+    if let Some(hook) = hook {
+        let answer = hook(host.to_owned(), port).await;
+        epoch.check()?;
+        match answer {
+            Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
+            Ok(_) if authoritative => return Err(io::Error::from(io::ErrorKind::NotFound).into()),
+            Err(err) if crate::fault::is_local_refusal(err.as_ref()) || authoritative => {
+                return Err(err);
+            }
+            _ => tracing::debug!(host, "probe resolver gave no answer; bootstrap fallback"),
+        }
+    }
+    let result = resolve(host).await;
+    epoch.check()?;
+    match result {
+        Ok(ips) => Ok(ips.into_iter().map(|ip| (ip, port).into()).collect()),
+        Err(err) if crate::fault::is_local_refusal(&err) || authoritative => Err(err.into()),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+#[cfg(feature = "socket-protect")]
+const NETWORK_RESOLVER_TTL_SECS: u32 = 30;
+
 #[derive(Debug, Default)]
 pub struct Records {
     pub ips: Vec<IpAddr>,
     pub min_ttl: Option<u32>,
+    pub sort_by_strategy: bool,
 }
 
 fn allowed(strategy: DnsStrategy, ip: IpAddr) -> bool {
@@ -292,7 +321,7 @@ where
     if let Some(ip) = local_ip(host, strategy) {
         return Ok(Records {
             ips: vec![ip?],
-            min_ttl: None,
+            ..Default::default()
         });
     }
     let epoch = crate::util::current_network_epoch();
@@ -301,7 +330,8 @@ where
     if let Some(lookup) = network_lookup(host, strategy, deadline) {
         return Ok(Records {
             ips: lookup.await?,
-            min_ttl: None,
+            min_ttl: Some(NETWORK_RESOLVER_TTL_SECS),
+            sort_by_strategy: true,
         });
     }
     let servers = resolver.into_iter();
@@ -341,7 +371,11 @@ where
             {
                 observation.finish(Ok::<_, &io::Error>(ips.iter().copied()));
             }
-            return Ok(Records { ips, min_ttl: None });
+            return Ok(Records {
+                ips,
+                sort_by_strategy: true,
+                ..Default::default()
+            });
         }
     }
     remaining(deadline)?;
@@ -552,13 +586,9 @@ impl Round<'_> {
 
     async fn exchange_udp(&self, query: &[u8]) -> io::Result<Vec<u8>> {
         let server = self.resolver.server;
-        let bind = if server.is_ipv4() {
-            (Ipv4Addr::UNSPECIFIED, 0).into()
-        } else {
-            (Ipv6Addr::UNSPECIFIED, 0).into()
-        };
         let socket =
-            tokio::net::UdpSocket::from_std(crate::util::udp_bind_for_peer(bind, server).await?)?;
+            crate::util::udp_bind_tokio_for_peer(server, crate::util::current_network_epoch())
+                .await?;
         socket.connect(server).await?;
         let start = Instant::now();
         let mut buf = [0; 1501];

@@ -291,7 +291,7 @@ paths:
                           max_active_jobs: 4
                           max_queued_jobs: 16
                           max_concurrent_per_target: 1
-                          job_timeout_ms: 30000
+                          job_timeout_ms: 90000
                           default_attempt_timeout_ms: 5000
                           min_attempt_timeout_ms: 500
                           max_attempt_timeout_ms: 15000
@@ -9946,6 +9946,8 @@ components:
         job_timeout_ms:
           type: integer
           minimum: 1
+          maximum: 90000
+          description: Maximum job deadline in milliseconds; per-job deadlines scale with planned probe waves between 30000 and 90000.
         default_attempt_timeout_ms: {type: integer, const: 5000}
         min_attempt_timeout_ms: {type: integer, const: 500}
         max_attempt_timeout_ms: {type: integer, const: 15000}

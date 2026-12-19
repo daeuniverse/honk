@@ -486,9 +486,7 @@ impl ControlPlane {
                 if applied {
                     self.warn_lan_self_protection().await;
                 }
-                if !retry {
-                    self.published.load().group_manager.notify_network_change();
-                }
+                self.notify_network_change_consumers(!retry);
                 drop(_reload);
                 if !applied {
                     warn!("network-triggered runtime refresh rejected");
@@ -502,11 +500,19 @@ impl ControlPlane {
                             Some(spawn_network_refresh_retry(self.command_sender()));
                     }
                 }
-                self.alive_set.notify_network_change();
             }
             ControlCommand::Shutdown => return false,
         }
         true
+    }
+
+    pub(super) fn notify_network_change_consumers(&self, reset_groups: bool) {
+        if reset_groups {
+            self.published.load().group_manager.notify_network_change();
+        }
+        if self.autonomous_plane {
+            self.alive_set.notify_network_change();
+        }
     }
 
     pub(super) fn spawn_handle(&self) -> ControlPlaneHandle {

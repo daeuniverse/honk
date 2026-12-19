@@ -159,7 +159,7 @@ impl ProtectPolicy {
 
 #[derive(Debug, thiserror::Error)]
 #[error("outbound socket refused: {0}")]
-struct ProtectionError(#[source] io::Error);
+pub(crate) struct ProtectionError(#[source] pub(crate) io::Error);
 
 fn protection_error(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), ProtectionError(error))
@@ -167,33 +167,13 @@ fn protection_error(error: io::Error) -> io::Error {
 
 #[inline]
 pub fn socket_protection_refused(error: &io::Error) -> bool {
-    #[cfg(feature = "socket-protect")]
-    {
-        error
-            .get_ref()
-            .is_some_and(|cause| cause.is::<ProtectionError>())
-    }
-    #[cfg(not(feature = "socket-protect"))]
-    {
-        let _ = error;
-        false
-    }
+    cfg!(feature = "socket-protect") && crate::proxy::find_cause::<ProtectionError>(error).is_some()
 }
 
 #[inline]
 pub fn has_socket_protection_error(error: &anyhow::Error) -> bool {
-    #[cfg(feature = "socket-protect")]
-    {
-        error.chain().any(|e| {
-            e.downcast_ref::<io::Error>()
-                .is_some_and(socket_protection_refused)
-        })
-    }
-    #[cfg(not(feature = "socket-protect"))]
-    {
-        let _ = error;
-        false
-    }
+    cfg!(feature = "socket-protect")
+        && crate::proxy::find_cause::<ProtectionError>(error.as_ref()).is_some()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -206,13 +186,9 @@ impl SocketAdmission {
     #[inline]
     pub fn uses_protector(self) -> bool {
         #[cfg(feature = "socket-protect")]
-        {
-            self.protected
-        }
+        return self.protected;
         #[cfg(not(feature = "socket-protect"))]
-        {
-            false
-        }
+        false
     }
 }
 

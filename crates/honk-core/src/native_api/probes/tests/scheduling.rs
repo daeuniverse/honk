@@ -705,3 +705,36 @@ async fn raw_attempt_timeout_bounds_an_unanswered_loopback_connect() {
     assert_eq!(plan.result.results[0].error, Some("deadline"));
     assert_eq!(plan.result.results[1].state, "healthy");
 }
+
+#[tokio::test]
+async fn batch_probe_job_timeout_scales_by_waves_within_bounds() {
+    assert_eq!(
+        job_timeout(0, Duration::from_secs(5)),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        job_timeout(1, Duration::from_secs(5)),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        job_timeout(64, Duration::from_secs(5)),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        job_timeout(192, Duration::from_secs(5)),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        job_timeout(256, Duration::from_secs(5)),
+        Duration::from_secs(40)
+    );
+    assert_eq!(
+        job_timeout(256, Duration::from_secs(15)),
+        Duration::from_secs(90)
+    );
+    let state = state(Config::default()).await;
+    assert_eq!(
+        state.observation.probes.capability()["limits"]["job_timeout_ms"],
+        90_000
+    );
+}

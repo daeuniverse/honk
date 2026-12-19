@@ -7,6 +7,7 @@ pub(crate) mod protect_tests;
 pub(crate) mod receive_limits;
 #[cfg(target_os = "linux")]
 mod receive_window;
+pub(crate) use network::ProtectionError;
 pub use network::{
     NetworkEpoch, SocketAdmission, current_network_epoch, has_socket_protection_error,
     open_outbound_socket, socket_protection_refused,
@@ -456,11 +457,8 @@ pub(crate) async fn marked_udp_socket_with_dual_stack(
     bind_addr: SocketAddr,
     dual_stack: bool,
 ) -> io::Result<std::net::UdpSocket> {
-    Ok(
-        bind_marked_udp_socket(bind_addr, None, bypass_mark(), dual_stack)
-            .await?
-            .0,
-    )
+    let (socket, _) = bind_marked_udp_socket(bind_addr, None, bypass_mark(), dual_stack).await?;
+    Ok(socket)
 }
 
 pub(crate) async fn marked_udp_socket_with_mark(
@@ -520,11 +518,22 @@ pub async fn udp_bind_for_peer(
     bind: SocketAddr,
     peer: SocketAddr,
 ) -> io::Result<std::net::UdpSocket> {
-    Ok(
-        marked_udp_socket_with_mark(bind, Some(peer.ip()), bypass_mark())
-            .await?
-            .0,
-    )
+    let (socket, _) = bind_marked_udp_socket(bind, Some(peer.ip()), bypass_mark(), false).await?;
+    Ok(socket)
+}
+
+pub(crate) async fn udp_bind_tokio_for_peer(
+    peer: SocketAddr,
+    epoch: NetworkEpoch,
+) -> io::Result<tokio::net::UdpSocket> {
+    epoch.check()?;
+    let bind: SocketAddr = match peer {
+        SocketAddr::V4(_) => ([0; 4], 0).into(),
+        SocketAddr::V6(_) => ([0u16; 8], 0).into(),
+    };
+    let socket = tokio::net::UdpSocket::from_std(udp_bind_for_peer(bind, peer).await?)?;
+    epoch.check()?;
+    Ok(socket)
 }
 
 /// [`marked_udp_socket`] as a tokio socket.

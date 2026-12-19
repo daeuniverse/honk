@@ -916,3 +916,41 @@ async fn network_policy_refuses_shadowsocks_udp() {
     }));
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[cfg(feature = "socket-protect")]
+#[tokio::test]
+async fn ss_udp_rejects_stale_epoch_during_resolve() {
+    if crate::bootstrap::run_global_test_in_child(
+        "proxy::shadowsocks::tests::ss_udp_rejects_stale_epoch_during_resolve",
+    ) {
+        return;
+    }
+    struct EpochAdvanceResolver;
+    impl crate::bootstrap::NodeHostResolver for EpochAdvanceResolver {
+        fn lookup(&self, _: &str) -> Option<crate::bootstrap::NodeHostLookup> {
+            Some(Box::pin(async {
+                crate::util::advance_network_epoch();
+                Ok(vec![std::net::IpAddr::from([127, 0, 0, 1])])
+            }))
+        }
+    }
+    crate::bootstrap::set_node_host_resolver(Some(Arc::new(EpochAdvanceResolver)));
+    let node =
+        Node::from_share_link("ss://YWVzLTEyOC1nY206dGVzdA@ss-epoch.example:4141#peer").unwrap();
+    let Err(err) = ShadowsocksHandler::new()
+        .dial_udp_transport(
+            &node,
+            "127.0.0.1:53".parse().unwrap(),
+            None,
+            std::time::Duration::from_secs(1),
+        )
+        .await
+    else {
+        panic!("stale epoch during SS UDP resolve must fail");
+    };
+    crate::bootstrap::set_node_host_resolver(None);
+    assert_eq!(
+        crate::fault::local_refusal(err.as_ref()),
+        Some(crate::fault::LocalRefusal::SocketProtection)
+    );
+}
