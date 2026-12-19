@@ -23,6 +23,7 @@ async fn truncate_proxy_response(endpoint: &Endpoint, checked: tokio::sync::ones
         Arc::clone(&authenticated),
         TEST_PASSWORD,
         false,
+        Some("0"),
     )
     .await;
     assert!(authenticated.load(Ordering::Relaxed));
