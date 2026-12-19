@@ -72,7 +72,8 @@ pub(in crate::native_api) async fn get(
         .iter()
         .map(|source| accepted.ids[&source.path].as_str())
         .collect();
-    value["x-honk"] = json!({"store": store, "compatibility": accepted.compatibility.project(&ids)});
+    value["x-honk"] =
+        json!({"store": store, "compatibility": accepted.meta.compatibility.project(&ids)});
     let diagnostics = active.diagnostics.static_diagnostics.iter().chain(
         active
             .diagnostics

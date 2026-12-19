@@ -67,10 +67,11 @@ impl NativeObservation {
             .runtime_registry
             .wireguard_socket_errors()
             .install(move |fact| emitter.report(fact));
+        let sink: Arc<dyn crate::stats::SocketErrorSink> = Arc::clone(&native.socket_errors) as _;
         control
             .stats_handle()
             .socket_errors
-            .set(Arc::downgrade(&native.socket_errors))
+            .set(Arc::downgrade(&sink))
             .expect("native observation attached once");
         native
     }

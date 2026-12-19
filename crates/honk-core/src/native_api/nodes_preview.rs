@@ -10,18 +10,16 @@ use honk_config::{
     node::Node,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 
 use super::{
     ApiError, ErrorCode, body, config,
-    secrets::{ListenerSecrets, visit_node_credentials},
+    secrets::{CredentialMatcher, ListenerSecrets, MAX_DISPLAY_NAME_BYTES, visit_node_credentials},
 };
 
 pub(crate) const PATH: &str = "/api/v1/x-honk/nodes/preview";
 pub(super) const MAX_PREVIEW_LINES: usize = 1024;
 const WARNINGS_PER_LINE: usize = 8;
 const MAX_WARNINGS: usize = 128;
-const MAX_NAME_BYTES: usize = 128;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
 #[derive(Deserialize)]
@@ -45,12 +43,15 @@ struct Skipped {
     field: Option<String>,
 }
 
-/// Only schema fields have static names. Neither a root nor an ordinal
-/// identifies a specific share-link setting.
-fn preview_field(setting: &SettingPath) -> Option<String> {
-    let [Field("nodes" | "config"), fields @ ..] = setting.0.as_slice() else {
+/// Only schema fields under `roots` have static names; neither a bare root nor
+/// an ordinal identifies a specific setting.
+pub(super) fn static_setting_field(setting: &SettingPath, roots: &[&str]) -> Option<String> {
+    let [Field(root), fields @ ..] = setting.0.as_slice() else {
         return None;
     };
+    if !roots.contains(root) {
+        return None;
+    }
     for segment in fields {
         let Field(name) = segment else { return None };
         if !name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -64,6 +65,10 @@ fn preview_field(setting: &SettingPath) -> Option<String> {
     (!fields.is_empty()).then(|| setting.to_string())
 }
 
+fn preview_field(setting: &SettingPath) -> Option<String> {
+    static_setting_field(setting, &["nodes", "config"])
+}
+
 #[derive(Default, Serialize)]
 struct Preview {
     importable: Vec<Importable>,
@@ -73,14 +78,10 @@ struct Preview {
     warnings_truncated: bool,
 }
 
-fn redact_name(
-    row: &mut Importable,
-    secrets: &ListenerSecrets,
-    credentials: Option<&aho_corasick::AhoCorasick>,
-) {
+fn redact_name(row: &mut Importable, secrets: &ListenerSecrets, credentials: &CredentialMatcher) {
     let name = row.name.trim();
     if name.is_empty()
-        || name.len() > MAX_NAME_BYTES
+        || name.len() > MAX_DISPLAY_NAME_BYTES
         || row.name.chars().any(char::is_control)
         || !name
             .chars()
@@ -89,7 +90,7 @@ fn redact_name(
             word.is_ascii() && (word.len() >= 32 || super::geodata::looks_like_token(word))
         })
         || secrets.contains(&row.name)
-        || credentials.is_none_or(|patterns| patterns.is_match(name))
+        || credentials.is_match(name)
     {
         row.name = format!("{}-{}", row.protocol, row.line);
     } else if name.len() != row.name.len() {
@@ -100,7 +101,7 @@ fn redact_name(
 fn preview(text: &str, secrets: &ListenerSecrets) -> Result<Preview, ApiError> {
     let mut result = Preview::default();
     let mut remaining = MAX_WARNINGS;
-    let mut credentials = HashSet::<String>::new();
+    let mut credentials = Vec::new();
     for (index, text) in text.lines().enumerate() {
         if index >= MAX_PREVIEW_LINES {
             return Err(ApiError::new(
@@ -128,9 +129,7 @@ fn preview(text: &str, secrets: &ListenerSecrets) -> Result<Preview, ApiError> {
                 remaining -= warnings.len();
                 result.warnings_truncated |= truncated;
                 visit_node_credentials(&node, |value| {
-                    if value.len() <= MAX_NAME_BYTES && !credentials.contains(value.as_ref()) {
-                        credentials.insert(value.into_owned());
-                    }
+                    credentials.push(std::borrow::Cow::Owned(value.into_owned()));
                 });
                 let protocol = node.protocol().as_str();
                 result.importable.push(Importable {
@@ -147,9 +146,9 @@ fn preview(text: &str, secrets: &ListenerSecrets) -> Result<Preview, ApiError> {
             }),
         }
     }
-    let patterns = aho_corasick::AhoCorasick::new(&credentials).ok();
+    let patterns = CredentialMatcher::from_values(credentials);
     for row in &mut result.importable {
-        redact_name(row, secrets, patterns.as_ref());
+        redact_name(row, secrets, &patterns);
     }
     result.importable_count = result.importable.len();
     result.skipped_count = result.skipped.len();

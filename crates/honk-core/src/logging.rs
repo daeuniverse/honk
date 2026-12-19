@@ -23,6 +23,73 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
 /// WireGuard reports these repeating peer failures once with node context.
 pub(crate) const QUIET_LOG_TARGETS: &str = "boringtun=off";
 
+pub(crate) const DIAL_TARGET: &str = "honk_core::control::connection";
+const DIAL_COOLDOWN_NS: u64 = 500_000_000;
+static NEXT_DIAL_AUDIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn dial_audit_at(
+    now: u64,
+    next: &std::sync::atomic::AtomicU64,
+    protocol: &'static str,
+    error: &anyhow::Error,
+) {
+    use std::sync::atomic::Ordering;
+    let deadline = next.load(Ordering::Relaxed);
+    if now < deadline
+        || next
+            .compare_exchange(
+                deadline,
+                now.saturating_add(DIAL_COOLDOWN_NS),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+    {
+        return;
+    }
+    let socket = honk_outbound::socket_error::PhysicalSocketError::extract(error.as_ref());
+    let reason = if socket.is_some() {
+        "os_error"
+    } else {
+        match error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind)
+        {
+            Some(std::io::ErrorKind::TimedOut) => "timeout",
+            Some(std::io::ErrorKind::ConnectionRefused) => "refused",
+            _ => "dial_failed",
+        }
+    };
+    tracing::debug!(
+        target: DIAL_TARGET,
+        protocol,
+        reason,
+        os_error = socket.map(|s| os_error_code(s.os_error)),
+        message = "Outbound dial failed"
+    );
+}
+
+pub(crate) fn audit_dial_failure(protocol: &'static str, error: &anyhow::Error) {
+    use nix::sys::time::TimeValLike;
+    if let Ok(now) = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC) {
+        dial_audit_at(
+            now.num_nanoseconds() as u64,
+            &NEXT_DIAL_AUDIT,
+            protocol,
+            error,
+        );
+    }
+}
+
+pub(crate) fn os_error_code(error: honk_outbound::socket_error::SocketOsError) -> &'static str {
+    use honk_outbound::socket_error::SocketOsError::*;
+    match error {
+        PermissionDenied => "permission_denied",
+        NetworkUnreachable => "network_unreachable",
+        HostUnreachable => "host_unreachable",
+    }
+}
+
 /// The targets [`QUIET_LOG_TARGETS`] silences; Clash and native log capture
 /// always exclude them.
 #[cfg(any(feature = "native-api", feature = "clash-api"))]

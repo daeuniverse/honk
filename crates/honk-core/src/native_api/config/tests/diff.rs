@@ -284,3 +284,117 @@ fn removed_rules_report_exact_count_and_smallest_visible_positions() {
         }
     }
 }
+
+#[test]
+fn validate_diff_detects_tcp_udp_affinity_and_dns_fields() {
+    use crate::native_api::{config::diff::compare, secrets::ListenerSecrets};
+    use honk_config::{
+        dns::{
+            DnsStrategy,
+            pipeline::{Resolvers, RuleTable},
+        },
+        group::Group,
+    };
+
+    let mut base = Config::default();
+    base.groups.push(Group {
+        name: "pool".into(),
+        ..Default::default()
+    });
+    let diff = |candidate: &Config| {
+        compare(
+            &base,
+            candidate,
+            &ListenerSecrets::empty(),
+            &[],
+            "instance:1",
+            None,
+        )
+    };
+    assert_eq!(diff(&base)["changed"], false);
+    assert_eq!(diff(&base)["dns"]["changed"], false);
+    assert_eq!(diff(&base)["experimental"]["changed"], false);
+
+    // Group tcp_udp_affinity change
+    let mut affinity = base.clone();
+    affinity.groups[0].tcp_udp_affinity = !base.groups[0].tcp_udp_affinity;
+    let out = diff(&affinity);
+    assert_eq!(out["changed"], true);
+    assert_eq!(out["groups"]["changed_count"], 1);
+
+    // Every Tier 1/2 DnsConfig field
+    let dns_cases: Vec<(&str, Box<dyn FnOnce(&mut Config)>)> = vec![
+        (
+            "client_subnet",
+            Box::new(|c| c.dns.client_subnet = "198.51.100.0/24".into()),
+        ),
+        (
+            "strategy",
+            Box::new(|c| c.dns.strategy = DnsStrategy::PreferIpv6),
+        ),
+        ("bind", Box::new(|c| c.dns.bind = "127.0.0.1:5353".into())),
+        ("hosts", Box::new(|c| c.dns.hosts.push("/etc/hosts".into()))),
+        ("cache", Box::new(|c| c.dns.cache.max_size += 1)),
+        (
+            "fixed_domain_ttl",
+            Box::new(|c| {
+                c.dns.fixed_domain_ttl.insert("example.test".into(), 60);
+            }),
+        ),
+        (
+            "resolver",
+            Box::new(|c| c.dns.resolver = Some(Resolvers::default())),
+        ),
+        (
+            "node_host",
+            Box::new(|c| c.dns.node_host = Some(RuleTable::default())),
+        ),
+        (
+            "routing.flat",
+            Box::new(|c| c.dns.routing.flat = Some(RuleTable::default())),
+        ),
+    ];
+    for (label, mutate) in dns_cases {
+        let mut candidate = base.clone();
+        mutate(&mut candidate);
+        let out = diff(&candidate);
+        assert_eq!(out["dns"]["changed"], true, "{label}: {out}");
+        assert_eq!(out["changed"], true, "{label}: {out}");
+    }
+
+    // Experimental section change
+    let mut experimental = base.clone();
+    experimental.experimental.native_api.record_flows =
+        !experimental.experimental.native_api.record_flows;
+    let out = diff(&experimental);
+    assert_eq!(out["experimental"]["changed"], true);
+    assert_eq!(out["changed"], true);
+}
+
+#[test]
+fn project_diagnostic_emits_static_field_and_omits_non_static() {
+    use honk_config::diagnostic::{DetailedDiagnostic, DiagnosticSources, SafeValue, SettingPath};
+
+    let src = DiagnosticSources::new(None).root();
+    let static_diag = DetailedDiagnostic::warning(
+        "restart-required",
+        src.clone(),
+        SettingPath::new("global").field("tproxy_port"),
+        SafeValue::Empty,
+        "restart required",
+    );
+    let projected =
+        crate::native_api::config::project_diagnostic(&static_diag, &[], &HashMap::new(), None);
+    assert_eq!(projected["field"], "global.tproxy_port");
+
+    let indexed_diag = DetailedDiagnostic::warning(
+        "invalid-config-value",
+        src,
+        SettingPath::new("groups").index(0).field("policy"),
+        SafeValue::Empty,
+        "bad policy",
+    );
+    let projected =
+        crate::native_api::config::project_diagnostic(&indexed_diag, &[], &HashMap::new(), None);
+    assert!(projected.get("field").is_none(), "{projected}");
+}

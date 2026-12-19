@@ -182,7 +182,11 @@ async fn group_wake_uses_the_bounded_worker_width() {
     })));
     let task = tokio::spawn({
         let alive = alive.clone();
-        async move { alive.probe_woken_custom_url_group("group", LIMIT).await }
+        async move {
+            alive
+                .probe_woken_custom_url_group("group", LIMIT, false)
+                .await
+        }
     });
     let mut take = async || {
         tokio::time::timeout(LIMIT, requests.recv())

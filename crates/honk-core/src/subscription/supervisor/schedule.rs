@@ -29,7 +29,6 @@ impl Provider {
         provider
     }
 
-    #[cfg(feature = "native-api")]
     pub(super) fn due_on_resume(&mut self, now: Instant) -> bool {
         match self.schedule {
             ProviderSchedule::Deferred => false,

@@ -16,27 +16,18 @@ pub(crate) async fn recovery_validate(
     request: Request,
 ) -> Result<Response, ApiError> {
     let request = http::decode_validation(request).await?;
-    tokio::task::spawn_blocking(move || {
-        let mut docs=Vec::new();let mut ids=HashMap::new();
-        for (i,s) in request.sources.into_iter().enumerate(){let path=match s.path {Some(p)=>store.resolve(&p)?,None if i==0=>store.entry().to_owned(),None=>store.entry().with_file_name(format!("source-{}.dae",i+1))};if ids.insert(path.clone(),s.id.unwrap_or_else(||format!("source-{}",i+1))).is_some(){return Err(invalid());} docs.push((path,Arc::<str>::from(s.content)));}
-        let mut notices=Vec::new();
-        let mut compatibility = None;
-        let loaded=if request.mode=="syntax" {honk_config::parser::parse_dae_sources(&docs,SourceLimits::DEFAULT,&mut notices)} else {
-            let profile = super::AdmissionProfile::EmbeddedBareTun;
-            honk_config::parser::load_indexed_dae_sources(store.entry(), &docs.iter().cloned().collect(), honk_config::parser::SourceAccess::Memory, SourceLimits::DEFAULT, &mut notices).and_then(|(loaded, index)| {
-                check_unused_sources(&docs, &loaded.sources)?;
-                let v = super::offline::validate_for_coordinator(profile,loaded,store.entry().parent(),&Config::default(),&data_dir,SourceLimits::DEFAULT,&mut notices,&[],None,&docs)?;
-                compatibility = Some(CompatReport::new(&index.compatibility, profile.into()));
-                Ok(honk_config::parser::LoadedConfig {config:v.config,sources:v.sources})
-            })
-        };
-        if let Err(e)=&loaded && !notices.contains(&e.diagnostic) {notices.push(*e.diagnostic.clone());}
-        let sources=loaded.as_ref().map(|v|v.sources.as_slice()).unwrap_or_default();let valid=loaded.is_ok() && !notices.iter().any(|d|d.severity==Severity::Error);
-        let mut response=json!({"valid":valid,"diagnostics":notices.iter().map(|d|project_diagnostic(d,sources,&ids,Some("source-1"))).collect::<Vec<_>>(),"generation_id":null,"validated_at":timestamp(SystemTime::now())});
-        compat::validation(&mut response, &request.mode, valid, compatibility.as_ref(), sources, &ids, None);
-        if request.include_diff { response["diff"] = Value::Null; }
-        Ok(Json(response).into_response())
-    }).await.map_err(|_|unavailable())?
+    let response = tokio::task::spawn_blocking(move || {
+        coordinator::validate_sources_blocking(
+            request,
+            super::store::SourceStore::Db(store),
+            super::AdmissionProfile::EmbeddedBareTun,
+            data_dir,
+            None,
+        )
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    Ok(Json(response).into_response())
 }
 
 pub(super) use http::{administrative_projection, create, get, reload, replace, source, validate};
@@ -580,7 +571,7 @@ impl ConfigService {
             "id":accepted.ids[&source.path], "path":path,
             "kind":if index==0 {"main"} else {"include"},
             "content_sha256":accepted.hashes[index], "bytes":source.content.len(),
-            "writable":read_only_reason.is_none(), "loaded_at":timestamp(accepted.accepted_at),
+            "writable":read_only_reason.is_none(), "loaded_at":timestamp(accepted.meta.accepted_at),
             "line_count":source.content.lines().count(), "content":content,
         });
         if let Some(reason) = read_only_reason {
@@ -984,6 +975,23 @@ fn diagnostic_span(
     })
 }
 
+const DIAGNOSTIC_FIELD_ROOTS: &[&str] = &[
+    "global",
+    "datapath",
+    "node",
+    "nodes",
+    "group",
+    "groups",
+    "routing",
+    "dns",
+    "subscription",
+    "subscriptions",
+    "assets",
+    "experimental",
+    "config",
+    "include",
+];
+
 fn project_diagnostic(
     diagnostic: &DetailedDiagnostic,
     sources: &[SourceSnapshot],
@@ -1019,9 +1027,25 @@ fn project_diagnostic(
         .as_ref()
         .map(|position| position.start_column)
         .or(diagnostic.byte_column.filter(|_| exact));
-    json!({"level":match diagnostic.severity{Severity::Error=>"error",Severity::Warning=>"warning",Severity::Info=>"info"},
-        "source_id":source_id,"line":line,"column":column,
-        "span":span,"code":diagnostic.code,"message":diagnostic.message})
+    let mut row = json!({
+        "level": match diagnostic.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+            Severity::Info => "info",
+        },
+        "source_id": source_id,
+        "line": line,
+        "column": column,
+        "span": span,
+        "code": diagnostic.code,
+        "message": diagnostic.message,
+    });
+    if let Some(field) =
+        super::nodes_preview::static_setting_field(&diagnostic.setting, DIAGNOSTIC_FIELD_ROOTS)
+    {
+        row["field"] = json!(field);
+    }
+    row
 }
 
 /// A new source path as clients spell it: relative normal segments naming a `.dae` file.

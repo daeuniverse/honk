@@ -11,6 +11,16 @@ fn id(n: u128) -> Uuid {
 #[tokio::test(start_paused = true)]
 async fn parked_health_has_no_ticks_but_serves_external_probes() {
     let set = Arc::new(AliveDialerSet::new());
+    let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probes_hook = Arc::clone(&probes);
+    set.register_node(id(1), "n1".into(), Some("probe.invalid:443".into()));
+    set.set_resolver(Arc::new(move |_host, _port| {
+        let probes = Arc::clone(&probes_hook);
+        Box::pin(async move {
+            probes.fetch_add(1, Ordering::Relaxed);
+            Ok(Vec::new())
+        })
+    }));
     set.set_auto_probe_enabled(false).await;
     let task = set.spawn_health_check_loop(Duration::from_secs(2), Duration::from_secs(1));
     for _ in 0..3 {
@@ -19,7 +29,7 @@ async fn parked_health_has_no_ticks_but_serves_external_probes() {
     }
     tokio::task::yield_now().await;
     assert_eq!(
-        set.automatic_ticks.load(Ordering::Relaxed),
+        probes.load(Ordering::Relaxed),
         0,
         "parked health timer fired"
     );
@@ -32,12 +42,57 @@ async fn parked_health_has_no_ticks_but_serves_external_probes() {
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(3)).await;
     tokio::task::yield_now().await;
-    assert!(set.automatic_ticks.load(Ordering::Relaxed) > 0);
+    assert!(probes.load(Ordering::Relaxed) > 0);
     set.set_auto_probe_enabled(false).await;
-    let parked = set.automatic_ticks.load(Ordering::Relaxed);
+    let parked = probes.load(Ordering::Relaxed);
     tokio::time::advance(Duration::from_secs(90)).await;
     tokio::task::yield_now().await;
-    assert_eq!(set.automatic_ticks.load(Ordering::Relaxed), parked);
+    assert_eq!(probes.load(Ordering::Relaxed), parked);
+    set.shutdown_health_checks().await.unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn automatic_and_manual_probe_origin_propagated_without_task_local() {
+    let set = Arc::new(AliveDialerSet::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let started_hook = Arc::clone(&started);
+    let release_hook = Arc::clone(&release);
+    set.register_node(id(1), "n1".into(), Some("origin.invalid:443".into()));
+    set.set_resolver(Arc::new(move |_host, _port| {
+        let started = Arc::clone(&started_hook);
+        let release = Arc::clone(&release_hook);
+        Box::pin(async move {
+            started.notify_one();
+            release.notified().await;
+            Ok(Vec::new())
+        })
+    }));
+    let task = set.spawn_health_check_loop(Duration::from_millis(50), Duration::from_secs(5));
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("automatic background probe started");
+    // Parking automatic probes must cancel the background probe (automatic=true)
+    // while leaving manual/external probes (automatic=false) active and uncancelled.
+    let manual = set.acquire_health_probe().unwrap();
+    assert!(!manual.cancellation().is_cancelled());
+    let park = tokio::spawn({
+        let set = Arc::clone(&set);
+        async move { set.set_auto_probe_enabled(false).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), park)
+        .await
+        .expect("automatic probe cancelled on park without waiting for release")
+        .unwrap();
+    assert!(!manual.cancellation().is_cancelled());
+    assert!(
+        set.run_external_probe(|cancel| async move { !cancel.is_cancelled() })
+            .await
+            .unwrap()
+    );
+    drop(manual);
+    release.notify_waiters();
     set.shutdown_health_checks().await.unwrap();
     task.await.unwrap();
 }

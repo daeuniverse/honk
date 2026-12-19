@@ -409,7 +409,6 @@ impl DirectUdpFlow {
         bytes
     }
 
-    #[cfg(feature = "native-api")]
     fn report_physical_send(&self, error: &io::Error) {
         if let Some(fact) = honk_outbound::socket_error::PhysicalSocketError::from_syscall(
             self.socket.target().ip(),

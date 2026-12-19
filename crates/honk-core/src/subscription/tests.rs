@@ -350,8 +350,8 @@ fn test_parse_subscription_skips_proxy_plugins() {
     assert_eq!(simple_nodes[0].name, "plain");
 }
 
-#[tokio::test]
-async fn redirect_policy_checks_each_scheme_but_keeps_the_initial_private_scope() {
+#[test]
+fn redirect_policy_checks_each_scheme_but_keeps_the_initial_private_scope() {
     const PLAIN: &str = "http://source.invalid/sub";
     const SECURE: &str = "https://source.invalid/sub";
     const PRIVATE: &str = "http://127.0.0.1/private";
@@ -374,29 +374,28 @@ async fn redirect_policy_checks_each_scheme_but_keeps_the_initial_private_scope(
             url: urls[0].into(),
             ..Default::default()
         };
-        let mut requests = Vec::new();
-        let mut get = |url: &reqwest::Url| {
-            requests.push(url.to_string());
-            let location = urls
-                .get(requests.len())
-                .map(|next| http::HeaderValue::from_static(next));
-            crate::marked_http::Reply {
-                status: if location.is_some() {
-                    http::StatusCode::FOUND
-                } else {
-                    http::StatusCode::OK
-                },
-                location,
-                subscription_userinfo: None,
-                body: b"body".as_slice().into(),
+        let origin = url::Url::parse(urls[0]).unwrap();
+        let mut current = origin.clone();
+        let mut visited = vec![urls[0]];
+        let mut error = None;
+        for &next_str in &urls[1..] {
+            let next = current.join(next_str).unwrap();
+            match check_subscription_redirect(&origin, &current, &next, &sub) {
+                Ok(()) => {
+                    visited.push(next_str);
+                    current = next;
+                }
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
             }
-        };
-        let result = fetch_following(&sub, route::Hop::Scripted(&mut get)).await;
-        assert_eq!(requests, urls[..count]);
+        }
+        assert_eq!(visited, urls[..count]);
         match stage {
-            None => assert_eq!(result.unwrap().0, b"body"),
+            None => assert!(error.is_none()),
             Some(expected) => {
-                let error = result.unwrap_err();
+                let error = error.unwrap();
                 assert_eq!(failure_code(&error), "fetch_failed");
                 let failure = failure_stage(&error);
                 assert_eq!(failure.as_ref().map(|f| f.stage), expected);

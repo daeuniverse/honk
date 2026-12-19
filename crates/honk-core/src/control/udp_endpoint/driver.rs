@@ -1116,7 +1116,6 @@ pub(super) fn settle_send(
             Ok(())
         }
         Err(failure) => {
-            #[cfg(feature = "native-api")]
             if let PacketSendFailure::Transport(error) = &failure {
                 stats.report_socket_error(error);
             }

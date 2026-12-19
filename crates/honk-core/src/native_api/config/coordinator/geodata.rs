@@ -482,7 +482,7 @@ fn prepare_and_replace(
         if guards
             .iter()
             .chain(source_pins.iter().filter_map(|pin| match pin {
-                Pin::File(file) => Some(file),
+                Pin::File(file) => Some(file.as_ref()),
                 Pin::Revision(..) => None,
             }))
             .chain(kept.iter().map(|asset| &asset.file))

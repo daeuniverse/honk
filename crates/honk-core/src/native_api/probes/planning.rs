@@ -52,11 +52,15 @@ pub(super) struct PreparedPlan {
     pub(super) skipped: Vec<AddressUnavailable>,
 }
 
+fn too_large_limits() -> ApiError {
+    too_large().with_details(json!({"max_members": MAX_MEMBERS, "max_results": MAX_RESULTS}))
+}
+
 pub(super) fn validate(request: &ProbeRequest) -> Result<(), ApiError> {
     match &request.target {
         ProbeTarget::Nodes { node_ids } => {
             if node_ids.len() > MAX_RESULTS {
-                return Err(too_large());
+                return Err(too_large_limits());
             }
             if node_ids.is_empty()
                 || node_ids.iter().collect::<HashSet<_>>().len() != node_ids.len()
@@ -102,7 +106,7 @@ pub(super) fn validate(request: &ProbeRequest) -> Result<(), ApiError> {
             return Err(invalid());
         }
         if ids.len() > MAX_MEMBERS {
-            return Err(too_large());
+            return Err(too_large_limits());
         }
     }
     Ok(())
@@ -238,7 +242,7 @@ fn plan(
             .saturating_mul(request.transport.len())
             > MAX_RESULTS
     {
-        return Err(too_large());
+        return Err(too_large_limits());
     }
     for member in &members {
         if let GroupMember::Group(child) = member

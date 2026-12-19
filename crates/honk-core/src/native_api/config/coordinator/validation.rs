@@ -1,11 +1,209 @@
 use super::*;
-use honk_config::parser::parse_dae_sources;
+use honk_config::parser::{SourceAccess, load_indexed_dae_sources, parse_dae_sources};
+
+pub(in crate::native_api::config) struct LiveValidation {
+    active: Arc<Config>,
+    accepted: Option<Accepted>,
+    secrets: Option<ListenerSecrets>,
+    log_files: LogFiles,
+    startup_downgrades: StartupDowngrades,
+    generation_id: String,
+    deferred: Vec<honk_config::subscription::Subscription>,
+}
+
+pub(in crate::native_api::config) fn validate_sources_blocking(
+    request: ValidationRequest,
+    store: SourceStore,
+    profile: crate::native_api::AdmissionProfile,
+    data_dir: PathBuf,
+    live: Option<LiveValidation>,
+) -> Result<Value, ApiError> {
+    let entry = store.entry();
+    let mut documents = Vec::with_capacity(request.sources.len());
+    let mut ids = HashMap::new();
+    for (index, source) in request.sources.iter().enumerate() {
+        let path = source.path.as_deref();
+        let fallback_name = || format!("source-{}.dae", index + 1);
+        let resolved = match &live {
+            Some(live) => {
+                if request.mode == "syntax" {
+                    PathBuf::from(path.map(str::to_owned).unwrap_or_else(fallback_name))
+                } else if index == 0 {
+                    if let Some(path) = path
+                        && store.resolve(path)? != entry
+                    {
+                        return Err(invalid());
+                    }
+                    entry.to_path_buf()
+                } else if let Some(path) = path {
+                    store.resolve(path)?
+                } else if let Some(path) = source.id.as_ref().and_then(|id| {
+                    live.accepted
+                        .as_ref()?
+                        .ids
+                        .iter()
+                        .find(|(_, v)| *v == id)
+                        .map(|(p, _)| p.clone())
+                }) {
+                    path
+                } else {
+                    entry.parent().ok_or_else(invalid)?.join(fallback_name())
+                }
+            }
+            None => match path {
+                Some(path) => store.resolve(path)?,
+                None if index == 0 => entry.to_path_buf(),
+                None => entry.with_file_name(fallback_name()),
+            },
+        };
+        let id = source
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("source-{}", index + 1));
+        if ids.insert(resolved.clone(), id).is_some() {
+            return Err(invalid());
+        }
+        documents.push((resolved, Arc::<str>::from(source.content.as_str())));
+    }
+
+    let mut diagnostics = Vec::new();
+    let mut initial_sources = Vec::new();
+    let mut compatibility = None;
+    let default_active = Config::default();
+    let result = if request.mode == "syntax" {
+        parse_dae_sources(&documents, SourceLimits::DEFAULT, &mut diagnostics)
+    } else {
+        (|| {
+            let overlay = documents.iter().cloned().collect();
+            let (loaded, index) = if live.is_some() {
+                store.load_indexed(&overlay, &mut diagnostics)?
+            } else {
+                load_indexed_dae_sources(
+                    entry,
+                    &overlay,
+                    SourceAccess::Memory,
+                    SourceLimits::DEFAULT,
+                    &mut diagnostics,
+                )?
+            };
+            initial_sources = loaded.sources.clone();
+            check_unused_sources(&documents, &loaded.sources)?;
+            let active = live.as_ref().map_or(&default_active, |l| l.active.as_ref());
+            let deferred = live.as_ref().map_or(&[][..], |l| l.deferred.as_slice());
+            let root = if live.is_some() {
+                store.dependency_root()
+            } else {
+                entry.parent()
+            };
+            let validated = offline::validate_for_coordinator(
+                profile,
+                loaded,
+                root,
+                active,
+                &data_dir,
+                SourceLimits::DEFAULT,
+                &mut diagnostics,
+                deferred,
+                None,
+                &documents,
+            )?;
+            if let Some(live) = &live {
+                // A save of this candidate would be refused; a dry run only warns.
+                diagnostics.extend(restart_diagnostics(
+                    active,
+                    &validated.config,
+                    &live.log_files,
+                    &live.startup_downgrades,
+                    &validated.sources[0].source,
+                    Severity::Warning,
+                ));
+            }
+            compatibility = Some(CompatReport::new(&index.compatibility, profile.into()));
+            Ok(LoadedConfig {
+                config: validated.config,
+                sources: validated.sources,
+            })
+        })()
+    };
+
+    if let Err(error) = &result {
+        if live.is_some() && is_limit(error) {
+            return Err(too_large());
+        }
+        if !diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic == error.diagnostic.as_ref())
+        {
+            diagnostics.push(error.diagnostic.as_ref().clone());
+        }
+    }
+
+    let sources = result
+        .as_ref()
+        .map(|loaded| loaded.sources.as_slice())
+        .unwrap_or(&initial_sources);
+    let main_id = if live.is_some() {
+        ids.get(&documents[0].0).map(String::as_str)
+    } else {
+        Some("source-1")
+    };
+    let projected: Vec<_> = diagnostics
+        .iter()
+        .map(|diagnostic| project_diagnostic(diagnostic, sources, &ids, main_id))
+        .collect();
+    let valid = result.is_ok()
+        && !diagnostics
+            .iter()
+            .any(|row| row.severity == Severity::Error);
+    let mut response = json!({
+        "valid": valid,
+        "diagnostics": projected,
+        "generation_id": live.as_ref().map(|l| l.generation_id.as_str()),
+        "validated_at": timestamp(SystemTime::now()),
+    });
+    compat::validation(
+        &mut response,
+        &request.mode,
+        valid,
+        compatibility.as_ref(),
+        sources,
+        &ids,
+        live.as_ref().and_then(|l| l.accepted.as_ref()),
+    );
+    if request.include_diff {
+        response["diff"] = match (live, result) {
+            (
+                Some(LiveValidation {
+                    active,
+                    accepted,
+                    secrets: Some(secrets),
+                    startup_downgrades,
+                    generation_id,
+                    ..
+                }),
+                Ok(mut loaded),
+            ) if valid => {
+                startup_downgrades.apply(&mut loaded.config);
+                super::super::diff::compare(
+                    &active,
+                    &loaded.config,
+                    &secrets,
+                    &loaded.sources,
+                    &generation_id,
+                    accepted.as_ref().map(|a| a.revision.as_str()),
+                )
+            }
+            _ => Value::Null,
+        };
+    }
+    Ok(response)
+}
 
 impl Worker {
     pub(super) async fn validate(&self, request: ValidationRequest) -> Result<Value, ApiError> {
         let current = self.active.load();
         let active = Arc::clone(&current.config);
-        let generation = current.generation;
+        let generation_id = format!("{}:{}", self.service.instance_id, current.generation);
         let accepted = self.service.sources.accepted.read().clone();
         let secrets = request.include_diff.then(|| {
             self.service
@@ -14,12 +212,6 @@ impl Worker {
                 .clone()
                 .with_config(&active)
         });
-        let log_files = self.log_files.clone();
-        let startup_downgrades = self.startup_downgrades.clone();
-        let instance = self.service.instance_id.clone();
-        let store = self.store.clone();
-        let profile = self.service.profile;
-        let data_dir = self.data_dir.clone();
         let deferred = if request.mode == "syntax" {
             Vec::new()
         } else {
@@ -28,58 +220,23 @@ impl Worker {
                 .await
                 .map_err(|_| unavailable())?
         };
-        tokio::task::spawn_blocking(move||{
-            let entry=store.entry().to_path_buf();
-            let mut documents=Vec::new();let mut ids=HashMap::new();
-            for (index,source) in request.sources.iter().enumerate(){
-                let path=source.path.as_deref();
-                let resolved=if request.mode=="syntax" {PathBuf::from(path.map(str::to_owned).unwrap_or_else(||format!("source-{}.dae",index+1)))}
-                    else if index==0 {
-                        if let Some(path)=path {let supplied=store.resolve(path)?;if supplied!=entry{return Err(invalid());}}
-                        entry.clone()
-                    }else if let Some(path)=path { store.resolve(path)? }
-                    else if let Some(path)=source.id.as_ref().and_then(|id|accepted.as_ref()?.ids.iter().find(|(_,value)|*value==id).map(|(path,_)|path.clone())) { path }
-                    else { entry.parent().ok_or_else(invalid)?.join(format!("source-{}.dae",index+1)) };
-                if ids.insert(resolved.clone(),source.id.clone().unwrap_or_else(||format!("source-{}",index+1))).is_some(){return Err(invalid());}
-                documents.push((resolved,Arc::<str>::from(source.content.as_str())));
-            }
-            let mut diagnostics=Vec::new();
-            let mut initial_sources=Vec::new();
-            let mut compatibility=None;
-            let result=if request.mode=="syntax" {parse_dae_sources(&documents,SourceLimits::DEFAULT,&mut diagnostics)}
-                else {(||{
-                    let overlay=documents.iter().cloned().collect();
-                    let (loaded, index)=store.load_indexed(&overlay,&mut diagnostics)?;
-                    initial_sources=loaded.sources.clone();
-                    check_unused_sources(&documents, &loaded.sources)?;
-                    let validated=offline::validate_for_coordinator(profile,loaded,store.dependency_root(),&active,&data_dir,SourceLimits::DEFAULT,&mut diagnostics,&deferred,None,&documents)?;
-                    // A save of this candidate would be refused; a dry run only warns.
-                    diagnostics.extend(restart_diagnostics(&active,&validated.config,&log_files,&startup_downgrades,&validated.sources[0].source,Severity::Warning));
-                    compatibility=Some(CompatReport::new(&index.compatibility,profile.into()));
-                    Ok(LoadedConfig {config:validated.config,sources:validated.sources})
-                })()};
-            if let Err(error)=&result {
-                if is_limit(error){return Err(too_large());}
-                if !diagnostics.iter().any(|diagnostic|diagnostic==error.diagnostic.as_ref()){diagnostics.push(error.diagnostic.as_ref().clone());}
-            }
-            let sources=result.as_ref().map(|loaded|loaded.sources.as_slice()).unwrap_or(&initial_sources);
-            let main_id=ids.get(&documents[0].0).map(String::as_str);
-            let projected=diagnostics.iter().map(|diagnostic|project_diagnostic(diagnostic,sources,&ids,main_id)).collect::<Vec<_>>();
-            let valid=result.is_ok() && !diagnostics.iter().any(|row|row.severity==Severity::Error);
-            let generation_id=format!("{instance}:{generation}");
-            let mut response=json!({"valid":valid,"diagnostics":projected,"generation_id":generation_id,"validated_at":timestamp(SystemTime::now())});
-            compat::validation(&mut response, &request.mode, valid, compatibility.as_ref(), sources, &ids, accepted.as_ref());
-            if let Some(secrets)=secrets {
-                response["diff"] = match result {
-                    Ok(mut loaded) if valid => {
-                        startup_downgrades.apply(&mut loaded.config);
-                        super::super::diff::compare(&active, &loaded.config, &secrets, &loaded.sources, &generation_id, accepted.as_ref().map(|a|a.revision.as_str()))
-                    }
-                    _ => Value::Null,
-                };
-            }
-            Ok(response)
-        }).await.map_err(|_|unavailable())?
+        let store = self.store.clone();
+        let profile = self.service.profile;
+        let data_dir = self.data_dir.clone();
+        let live = LiveValidation {
+            active,
+            accepted,
+            secrets,
+            log_files: self.log_files.clone(),
+            startup_downgrades: self.startup_downgrades.clone(),
+            generation_id,
+            deferred,
+        };
+        tokio::task::spawn_blocking(move || {
+            validate_sources_blocking(request, store, profile, data_dir, Some(live))
+        })
+        .await
+        .map_err(|_| unavailable())?
     }
 
     pub(super) async fn candidate_check(&self) -> Result<CandidateCheck, ApiError> {

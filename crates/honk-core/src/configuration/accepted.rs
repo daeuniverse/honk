@@ -2,23 +2,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[cfg(feature = "native-api")]
-use crate::native_api::config::CompatReport;
-use honk_config::parser::SourceSnapshot;
-#[cfg(any(test, feature = "native-api"))]
-use honk_config::parser::SourceLimits;
-use honk_config::parser::source_edit::SourceIndex;
-#[cfg(feature = "native-api")]
-use honk_config::parser::source_edit::compat::CompatProfile;
+use honk_config::parser::{SourceSnapshot, source_edit::SourceIndex};
 use parking_lot::{Mutex, RwLock};
-
-#[cfg(any(test, feature = "native-api"))]
-use super::digest;
-
-#[cfg(any(test, feature = "native-api"))]
-pub(crate) const MAX_SOURCE_BYTES: usize = SourceLimits::DEFAULT.max_bytes;
-#[cfg(any(test, feature = "native-api"))]
-pub(crate) const MAX_SOURCES: usize = SourceLimits::DEFAULT.max_sources;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DependencySnapshot {
@@ -49,39 +34,104 @@ pub(crate) struct SourceUpdate {
 }
 
 #[cfg(any(test, feature = "native-api"))]
-impl SourceUpdate {
-    pub(crate) fn new(
-        sources: Vec<SourceSnapshot>,
-        dependencies: Vec<DependencySnapshot>,
-        geo_sources: Option<crate::routing::GeoSourceSet>,
-    ) -> Self {
-        let budgeted = dependencies.iter().filter(|dependency| !dependency.asset);
-        let fits = !sources.is_empty()
-            && sources.len().saturating_add(budgeted.clone().count()) <= MAX_SOURCES
-            && sources
-                .iter()
-                .map(|s| s.content.len())
-                .chain(budgeted.map(|d| d.bytes))
-                .try_fold(0usize, usize::checked_add)
-                .is_some_and(|n| n <= MAX_SOURCE_BYTES);
-        let index = fits
-            .then(|| SourceIndex::build(&sources).ok())
-            .flatten()
-            .map(Arc::new);
-        let hashes = if index.is_some() {
-            sources
-                .iter()
-                .map(|source| digest(source.content.as_bytes()))
-                .collect()
-        } else {
-            Arc::default()
-        };
-        Self {
-            sources: sources.into(),
-            dependencies: dependencies.into(),
-            geo_sources,
-            index,
-            hashes,
+mod limits {
+    use super::*;
+    use honk_config::parser::SourceLimits;
+
+    pub(crate) const MAX_SOURCE_BYTES: usize = SourceLimits::DEFAULT.max_bytes;
+    pub(crate) const MAX_SOURCES: usize = SourceLimits::DEFAULT.max_sources;
+
+    impl SourceUpdate {
+        pub(crate) fn new(
+            sources: Vec<SourceSnapshot>,
+            dependencies: Vec<DependencySnapshot>,
+            geo_sources: Option<crate::routing::GeoSourceSet>,
+        ) -> Self {
+            let budgeted = dependencies.iter().filter(|d| !d.asset);
+            let fits = !sources.is_empty()
+                && sources.len().saturating_add(budgeted.clone().count()) <= MAX_SOURCES
+                && sources
+                    .iter()
+                    .map(|s| s.content.len())
+                    .chain(budgeted.map(|d| d.bytes))
+                    .try_fold(0usize, usize::checked_add)
+                    .is_some_and(|n| n <= MAX_SOURCE_BYTES);
+            let index = fits
+                .then(|| SourceIndex::build(&sources).ok())
+                .flatten()
+                .map(Arc::new);
+            let hashes = if index.is_some() {
+                sources
+                    .iter()
+                    .map(|s| super::super::digest(s.content.as_bytes()))
+                    .collect()
+            } else {
+                Arc::default()
+            };
+            Self {
+                sources: sources.into(),
+                dependencies: dependencies.into(),
+                geo_sources,
+                index,
+                hashes,
+            }
+        }
+    }
+}
+#[cfg(any(test, feature = "native-api"))]
+pub(crate) use limits::{MAX_SOURCE_BYTES, MAX_SOURCES};
+
+#[cfg(feature = "native-api")]
+mod native_meta {
+    use super::*;
+    use crate::native_api::config::CompatReport;
+    use honk_config::parser::source_edit::compat::CompatProfile;
+
+    #[derive(Default)]
+    pub(super) struct Profile(CompatProfile);
+
+    #[derive(Clone)]
+    pub(crate) struct Meta {
+        pub(crate) compatibility: Arc<CompatReport>,
+        pub(crate) accepted_at: std::time::SystemTime,
+    }
+
+    impl Profile {
+        pub(super) fn prepare(&self, unchanged: Option<&Meta>, index: &SourceIndex) -> Meta {
+            let compatibility = match unchanged {
+                Some(current) => Arc::clone(&current.compatibility),
+                None => Arc::new(CompatReport::new(&index.compatibility, self.0)),
+            };
+            Meta {
+                compatibility,
+                accepted_at: std::time::SystemTime::now(),
+            }
+        }
+    }
+
+    impl AcceptedSources {
+        pub(crate) fn new(profile: CompatProfile) -> Self {
+            Self {
+                accepted: RwLock::new(None),
+                entry: Mutex::new(None),
+                profile: Profile(profile),
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "native-api"))]
+mod native_meta {
+    use super::*;
+
+    #[derive(Default)]
+    pub(super) struct Profile;
+    #[derive(Clone)]
+    pub(crate) struct Meta;
+
+    impl Profile {
+        pub(super) fn prepare(&self, _: Option<&Meta>, _: &SourceIndex) -> Meta {
+            Meta
         }
     }
 }
@@ -95,18 +145,14 @@ pub(crate) struct Accepted {
     config_key: String,
     pub(crate) generation: u64,
     pub(crate) index: Arc<SourceIndex>,
-    #[cfg(feature = "native-api")]
-    pub(crate) compatibility: Arc<CompatReport>,
-    #[cfg(feature = "native-api")]
-    pub(crate) accepted_at: std::time::SystemTime,
+    pub(crate) meta: native_meta::Meta,
 }
 
 #[derive(Default)]
 pub(crate) struct AcceptedSources {
     pub(crate) accepted: RwLock<Option<Accepted>>,
     entry: Mutex<Option<PathBuf>>,
-    #[cfg(feature = "native-api")]
-    profile: CompatProfile,
+    profile: native_meta::Profile,
 }
 
 pub(crate) struct PreparedAcceptance {
@@ -115,13 +161,6 @@ pub(crate) struct PreparedAcceptance {
 }
 
 impl AcceptedSources {
-    #[cfg(feature = "native-api")]
-    pub(crate) fn new(profile: CompatProfile) -> Self {
-        Self {
-            profile,
-            ..Self::default()
-        }
-    }
     pub(crate) fn invalidate(&self) {
         *self.accepted.write() = None;
     }
@@ -189,11 +228,7 @@ impl AcceptedSources {
             Some(current) => (current.revision.clone(), Arc::clone(&current.index)),
             None => (uuid::Uuid::new_v4().to_string(), Arc::clone(index)),
         };
-        #[cfg(feature = "native-api")]
-        let compatibility = match unchanged {
-            Some(current) => Arc::clone(&current.compatibility),
-            None => Arc::new(CompatReport::new(&index.compatibility, self.profile)),
-        };
+        let meta = self.profile.prepare(unchanged.map(|c| &c.meta), &index);
         let config_key = current
             .as_ref()
             .map(|current| current.config_key.clone())
@@ -214,10 +249,7 @@ impl AcceptedSources {
                 config_key,
                 generation: 0,
                 index,
-                #[cfg(feature = "native-api")]
-                compatibility,
-                #[cfg(feature = "native-api")]
-                accepted_at: std::time::SystemTime::now(),
+                meta,
             }),
         }
     }
@@ -264,6 +296,8 @@ fn same_identity(current: Option<&Accepted>, expected: &Option<(String, u64)>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::configuration::digest;
+    use honk_config::parser::SourceLimits;
 
     #[test]
     fn non_asset_dependencies_share_the_index_admission_budget() {

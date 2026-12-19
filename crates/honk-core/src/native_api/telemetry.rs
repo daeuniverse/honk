@@ -534,10 +534,6 @@ fn ebpf_bytes(proc_self: &Path) -> Option<u64> {
     objects.into_values().reduce(u64::saturating_add)
 }
 
-#[cfg(test)]
-pub(crate) static MEMORY_READS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
 async fn read_memory(proc_self: &Path) -> MemoryReading {
     let proc_self = proc_self.to_path_buf();
     match tokio::task::spawn_blocking(move || read_memory_sync(&proc_self)).await {
@@ -548,8 +544,6 @@ async fn read_memory(proc_self: &Path) -> MemoryReading {
 }
 
 fn read_memory_sync(proc_self: &Path) -> MemoryReading {
-    #[cfg(test)]
-    MEMORY_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let rss = bounded_read(proc_self.join("status"), 64 * 1024)
         .as_deref()
         .and_then(rss);

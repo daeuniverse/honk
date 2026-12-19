@@ -149,15 +149,12 @@ settings! {
         Mptcp: "mptcp", FallbackResolver: "fallback_resolver", BandwidthTx: "bandwidth_max_tx", BandwidthRx: "bandwidth_max_rx",
         Tproxy: "tproxy_port", Mark: "so_mark_from_dae", LogFile: "log_file", ShutdownWait: "shutdown_wait_connections",
         HttpTargets: "tcp_check_url", DnsTargets: "udp_check_dns", Fingerprint: "utls_imitate",
-        Tls: "tls_implementation", Nfqueue: "nfqueue_enable", Lan: "lan_interface", Wan: "wan_interface",
     },
-    "datapath.tun" { Name: "name", Mtu: "mtu", Address4: "address4", Address6: "address6", Table: "table", Priority: "rule_priority", Capture: "capture", Queues: "queues", HostFacts: "host_facts" },
+    "datapath.tun" { Name: "name", Mtu: "mtu", Address4: "address4", Address6: "address6", Table: "table", Priority: "rule_priority", Capture: "capture" },
     "dns" { Bind: "bind", Upstream: "upstream" },
     "group" { Policy: "policy", CheckUrl: "check_url" },
     "experimental.native_api" {
         Enabled: "enabled", Listen: "listen", Secret: "secret", Password: "password_auth", Anonymous: "allow_anonymous_loopback", Origins: "allow_origins", Hosts: "allowed_hosts", Ui: "ui", Write: "config_write",
-        Flows: "record_flows", Traffic: "record_traffic", Logs: "record_logs", DnsLog: "record_dns_log", Memory: "record_memory",
-        Geosite: "geosite_download_url", Geoip: "geoip_download_url", GeoRoute: "geodata_download_detour",
     },
     "experimental.clash_api" { Controller: "external_controller", ClashUi: "external_ui", Download: "external_ui_download_url", Detour: "external_ui_download_detour", ClashSecret: "secret", Mode: "default_mode" },
 }
@@ -282,8 +279,6 @@ impl<'d> Declarations<'d> {
                         false,
                     )
                 }
-                Queues | HostFacts | Nfqueue | Lan | Wan | Tls | Flows | Traffic | Logs
-                | DnsLog | Memory | Geosite | Geoip | GeoRoute => continue,
                 Bind | Capture | Upstream | Policy | CheckUrl => {
                     unreachable!("handled by declaration owner")
                 }

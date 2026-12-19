@@ -235,8 +235,6 @@ pub struct AliveDialerSet {
     health_control: Mutex<runner::HealthControl>,
     health_mode: tokio::sync::watch::Sender<runner::HealthMode>,
     auto_probe_enabled: tokio::sync::watch::Sender<bool>,
-    #[cfg(test)]
-    automatic_ticks: std::sync::atomic::AtomicUsize,
     auto_resolver_tasks: Mutex<Option<Arc<crate::runtime::TaskOwner>>>,
     health_changed: tokio::sync::Notify,
     external_probes: Mutex<tokio::task::JoinSet<()>>,
@@ -313,8 +311,6 @@ impl AliveDialerSet {
             health_control: Mutex::new(runner::HealthControl::default()),
             health_mode,
             auto_probe_enabled: tokio::sync::watch::channel(true).0,
-            #[cfg(test)]
-            automatic_ticks: Default::default(),
             auto_resolver_tasks: Mutex::default(),
             health_changed: tokio::sync::Notify::new(),
             external_probes: Mutex::new(tokio::task::JoinSet::new()),
@@ -438,6 +434,18 @@ impl AliveDialerSet {
     pub async fn resolve_host(&self, host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
         let permit = self.acquire_health_probe()?;
         let cancel = permit.cancellation();
+        self.resolve_host_in(host, port, &cancel).await
+    }
+
+    pub(super) async fn resolve_host_in(
+        &self,
+        host: &str,
+        port: u16,
+        cancel: &ProbeCancellation,
+    ) -> anyhow::Result<Vec<SocketAddr>> {
+        if cancel.is_cancelled() {
+            return Err(HealthCheckError::Stopped.into());
+        }
         // Boxed: unboxed, this future is large enough in debug builds to overflow
         // the worker stack when the check URL resolves through a proxied upstream.
         let operation = Box::pin(self.resolve_host_inner(host, port));
@@ -453,10 +461,17 @@ impl AliveDialerSet {
     }
 
     pub async fn refresh_check_ips(&self) {
+        let Ok(permit) = self.acquire_health_probe() else {
+            return;
+        };
+        self.refresh_check_ips_in(&permit.cancellation()).await;
+    }
+
+    pub(super) async fn refresh_check_ips_in(&self, cancel: &ProbeCancellation) {
         let check_url = self.check_url.read().clone();
         if let Ok(target) = honk_config::check::decode_health_http_target(&check_url) {
             let port = target.port();
-            let ips = match self.resolve_host(target.host(), port).await {
+            let ips = match self.resolve_host_in(target.host(), port, cancel).await {
                 Ok(addrs) => Self::merge_check_addrs(addrs, &check_url, port),
                 Err(_) => {
                     *self.check_url_ips.write() =

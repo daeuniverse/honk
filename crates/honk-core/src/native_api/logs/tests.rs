@@ -1,7 +1,8 @@
 use super::*;
+use crate::logging::{DIAL_TARGET, audit_dial_failure, dial_audit_at};
 use axum::{body::Body, response::IntoResponse};
 use futures::{FutureExt, Stream, StreamExt};
-use std::{io, process::Command, time::Duration};
+use std::{io, process::Command, sync::atomic::AtomicU64, time::Duration};
 use tracing_subscriber::prelude::*;
 
 // Cache rebuilds are process-global; a parallel test without a default Dispatch can
@@ -842,4 +843,27 @@ fn listener_ready_is_admitted_only_at_its_pinned_target() {
         project("honk_core::native_api::startup").finish().0,
         WITHHELD
     );
+}
+
+#[test]
+fn tun_handoff_and_retained_guards_logs_are_admitted() {
+    let project = |target, message| {
+        Projection {
+            target,
+            message: audited_message(message),
+            ..Projection::default()
+        }
+        .finish()
+        .0
+    };
+    let handoff = "TUN handoff reached capacity";
+    assert_eq!(
+        project("honk_core::tun::multiqueue::queue", handoff),
+        handoff
+    );
+    assert_eq!(project("honk_core::other", handoff), WITHHELD);
+
+    let retained = "TUN capture guards, policy rules and setup receipt retained; inspect and remove them before restarting";
+    assert_eq!(project("honk_core::tun::setup", retained), retained);
+    assert_eq!(project("honk_core::other", retained), WITHHELD);
 }

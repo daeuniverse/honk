@@ -329,7 +329,10 @@ impl AliveDialerSet {
         let cached = self.check_url_ips.read().clone();
         let addrs: Vec<SocketAddr> = if cached.is_empty() {
             // Cache miss — one-time resolution via the installed resolver.
-            let resolved = self.resolve_host(hostname, port).await.unwrap_or_default();
+            let resolved = self
+                .resolve_host_in(hostname, port, cancel)
+                .await
+                .unwrap_or_default();
             let ips = Self::merge_check_addrs(resolved, &check_url, port);
             *self.check_url_ips.write() = ips.clone();
             ips
@@ -488,7 +491,7 @@ impl AliveDialerSet {
         let Some(ref prober) = prober_opt else {
             return false;
         };
-        let addrs = match self.check_ips_for_url(url).await {
+        let addrs = match self.check_ips_for_url(url, cancel).await {
             Ok(addrs) => addrs,
             Err(_) => {
                 tracing::debug!("Health check target resolution was locally refused for '{url}'");
@@ -601,7 +604,7 @@ impl AliveDialerSet {
         if !current() {
             return false;
         }
-        let addrs = match self.resolve_host(host, port).await {
+        let addrs = match self.resolve_host_in(host, port, cancel).await {
             Ok(addrs) if !addrs.is_empty() => addrs,
             Ok(_) if !current() => return false,
             Ok(_) => {

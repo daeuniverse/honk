@@ -541,3 +541,116 @@ fn export_reads_each_previous_schema_without_migrating_it() {
         );
     }
 }
+
+#[test]
+fn named_revisions_and_restored_older_active_survive_pruning() {
+    let fixture = fixture();
+    let store = initialized(&fixture);
+    // Name revision #1, then commit 55 unnamed revisions exceeding MAX_REVISIONS.
+    store.rename_revision(1, Some("baseline")).unwrap();
+    for i in 2..=56 {
+        let body = format!("global {{ tproxy_port: {} }}\n", 21000 + i);
+        assert_eq!(store.promote(write(&store, &body)), Ok(i));
+    }
+    let (_, revisions) = store.revisions().unwrap();
+    let numbers: Vec<i64> = revisions.iter().map(|r| r.number).collect();
+    assert!(
+        numbers.contains(&1),
+        "named rev #1 must survive 55 unnamed commits: {numbers:?}"
+    );
+    // Pick an older surviving unnamed revision, add 4 large named revisions (~12+ MiB)
+    // to approach MAX_RETAINED_BYTES, restore `older` as active, and prune.
+    let older = numbers
+        .iter()
+        .copied()
+        .find(|&n| n != 1 && n != 56)
+        .expect("older unnamed revision");
+    let chunk = format!("global {{}}\n# {}\n", "a".repeat(3 * 1024 * 1024));
+    for k in 0..4 {
+        let text = format!("{chunk}# named-{k}\n");
+        let n = store.promote(write(&store, &text)).unwrap();
+        store
+            .rename_revision(n, Some(&format!("snap-{k}")))
+            .unwrap();
+    }
+    // Restore `older` as active head and prune; BOTH `older` (pre-accounted before Pass 1)
+    // AND small named rev #1 must survive.
+    {
+        let conn = store.state.strict();
+        conn.execute("UPDATE head SET active = ?1 WHERE id = 1", [older])
+            .unwrap();
+        prune(&conn, older).unwrap();
+    }
+    let (active, after) = store.revisions().unwrap();
+    assert_eq!(active, Some(older));
+    let after_nums: Vec<i64> = after.iter().map(|r| r.number).collect();
+    assert!(
+        after_nums.contains(&older),
+        "restored older active must be pre-accounted before Pass 1: {after_nums:?}"
+    );
+    assert!(
+        after_nums.contains(&1),
+        "small named rev #1 must survive alongside active: {after_nums:?}"
+    );
+}
+
+#[test]
+fn list_fifty_large_revisions_stays_under_256kib_and_detects_tamper() {
+    const CHILD: &str = "HONK_DB_LIST_ALLOC_ISOLATED";
+    const NAME: &str = "native_api::store::db::tests::list_fifty_large_revisions_stays_under_256kib_and_detects_tamper";
+    if crate::test_support::run_exact_in_child(CHILD, NAME) {
+        return;
+    }
+
+    let fixture = fixture();
+    let store = initialized(&fixture);
+    // 50 revisions x ~200 KiB each (~10 MiB JSON with `\n` escapes).
+    let line = format!("# {}\n", "z".repeat(120));
+    let pad = line.repeat(1650);
+    for i in 2..=50 {
+        let text = format!("global {{ tproxy_port: {} }}\n{pad}", 22000 + i);
+        assert_eq!(store.promote(write(&store, &text)), Ok(i));
+    }
+    // Warm prepared statement cache once before measuring steady-state list heap.
+    let (active, warm) = store.revision_rows(false).unwrap();
+    assert_eq!(active, Some(50));
+    assert_eq!(warm.len(), 50);
+
+    let region = stats_alloc::Region::new(&stats_alloc::INSTRUMENTED_SYSTEM);
+    let (active, listed) = store.revision_rows(false).unwrap();
+    let stats = region.change();
+    assert_eq!(active, Some(50));
+    assert_eq!(listed.len(), 50);
+    assert!(
+        stats.bytes_allocated < 256 * 1024,
+        "listing 50 x 200 KiB revisions allocated {} bytes (limit 256 KiB); content must not be copied to Rust heap",
+        stats.bytes_allocated
+    );
+    drop(listed);
+
+    // Mutate 1 byte of stored `sources` JSON in SQLite; strict list must report Corrupt.
+    {
+        let conn = store.state.strict();
+        let raw: String = conn
+            .query_row("SELECT sources FROM revision WHERE number = 50", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut tampered = raw.into_bytes();
+        let pos = tampered.iter().position(|&b| b == b'z').unwrap();
+        tampered[pos] = b'y';
+        conn.execute(
+            "UPDATE revision SET sources = ?1 WHERE number = 50",
+            [String::from_utf8(tampered).unwrap()],
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        store.revision_rows(false),
+        Err(StoreError::Corrupt)
+    ));
+    // Recovery tolerant mode still returns metadata without failing.
+    let (_, recovered) = store.revision_rows(true).unwrap();
+    assert_eq!(recovered.len(), 50);
+    assert!(recovered[0].sources.is_empty());
+}

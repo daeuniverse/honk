@@ -1680,7 +1680,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Runtime'
+                oneOf:
+                  - $ref: '#/components/schemas/Runtime'
+                  - $ref: '#/components/schemas/RecoveryRuntime'
               examples:
                 snapshot:
                   value:
@@ -7335,6 +7337,10 @@ paths:
           in: query
           description: A day contains each whole UTC hour whose start falls on that local date.
           schema: {type: integer, minimum: -840, maximum: 840, default: 0}
+        - name: days
+          in: query
+          description: Optional lookback window in whole days (1..=90, strict ASCII digits). Bounds scanned hourly buckets to at most days*24 while keeping retention_days equal to 90.
+          schema: {type: integer, minimum: 1, maximum: 90}
       responses:
         '200':
           description: Ascending nonempty buckets including pending samples
@@ -9643,6 +9649,10 @@ components:
           type: string
           minLength: 1
           description: Engine-defined diagnostic code, independent of the HTTP ErrorCode catalogue. unsupported-embedded-tun-setting identifies a setting the embedded bare TUN cannot apply.
+        field:
+          type: string
+          minLength: 1
+          description: Optional static schema field path (never submitted keys, values, or ordinals).
         message:
           type: string
           minLength: 1
@@ -9850,7 +9860,7 @@ components:
     ConfigSemanticDiff:
       type: object
       additionalProperties: false
-      required: [base_generation_id, base_revision, changed, truncated, nodes, groups, providers, dns_upstreams, routing, dns_request, dns_response, global, datapath, assets]
+      required: [base_generation_id, base_revision, changed, truncated, nodes, groups, providers, dns_upstreams, routing, dns_request, dns_response, global, datapath, assets, dns, experimental]
       properties:
         base_generation_id: {type: string, minLength: 1}
         base_revision: {type: [string, 'null']}
@@ -9866,6 +9876,8 @@ components:
         global: {$ref: '#/components/schemas/ConfigSectionChange'}
         datapath: {$ref: '#/components/schemas/ConfigSectionChange'}
         assets: {$ref: '#/components/schemas/ConfigSectionChange'}
+        dns: {$ref: '#/components/schemas/ConfigSectionChange'}
+        experimental: {$ref: '#/components/schemas/ConfigSectionChange'}
     ConfigSectionChange:
       type: object
       additionalProperties: false
@@ -10014,6 +10026,7 @@ components:
               type: string
               enum:
                 - starting
+                - standby
                 - running
                 - reloading
                 - suspended
@@ -10090,6 +10103,14 @@ components:
                   since:
                     $ref: '#/components/schemas/Timestamp'
                     description: When the feature started running reduced. A failure that repeats while the entry is listed keeps the original time.
+    RecoveryRuntime:
+      type: object
+      additionalProperties: false
+      required:
+        - lifecycle
+      properties:
+        lifecycle:
+          const: recovery
     LastReload:
       type: object
       required:
@@ -10540,6 +10561,14 @@ components:
                   $ref: '#/components/schemas/UInt64'
                 post_accept_budget_aborts:
                   $ref: '#/components/schemas/UInt64'
+            tun_write_pressure_drops:
+              $ref: '#/components/schemas/UInt64'
+              description: Cumulative TUN output writes dropped under write pressure when TUN or bare TUN is active.
+            xdp:
+              oneOf:
+                - type: 'null'
+                - type: object
+              description: XDP capture and queue diagnostics when the XDP datapath is active.
             routing:
               description: Routing policy observed by the userspace packet backend.
               $ref: '#/components/schemas/EbpfRoutingSummary'

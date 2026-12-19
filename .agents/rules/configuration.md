@@ -175,8 +175,8 @@ build-capability agnostic. Existing release capability sets do not imply audit.
 User-facing defaults, limits, wire format and event schema live in
 [global reference](../../doc/en/reference/global.md) and
 [DNS audit design](../../doc/en/design/dns-syslog.md); change them there, not here.
-Shared DNS presentation lives in `dns/response/presentation.rs`, compiled for
-either `native-api` or `dns-syslog`.
+Shared DNS presentation lives in `honk-dns/src/response/presentation.rs`, compiled for
+either `native-api` or `dns-syslog`. Offline pure geo asset validation without global `set_data_dir` mutation lives in `honk_core::routing::validate_geo_file(&Path, bool)`.
 
 Implementation invariants:
 

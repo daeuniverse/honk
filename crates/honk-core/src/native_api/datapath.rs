@@ -69,6 +69,8 @@ struct Extension {
     xdp: Option<crate::stats::read::XdpWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tcp_admission: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tun_write_pressure_drops: Option<String>,
 }
 
 /// The kernel detail is optional in the contract: `detail=summary` (the
@@ -303,6 +305,7 @@ fn detail(observation: DatapathObservation, instance: &str, healthy: bool, full:
             routing,
             xdp: None,
             tcp_admission: None,
+            tun_write_pressure_drops: None,
         },
     }
 }
@@ -338,6 +341,14 @@ pub(super) async fn get(
             "post_accept_budget_aborts": s.post_accept_budget_aborts.to_string(),
         })
     });
+    let tun_active = matches!(
+        state.published.load().config.datapath,
+        Some(honk_config::datapath::DatapathConfig::Tun(_))
+    ) || state.observation.configuration.profile.in_process();
+    if tun_active && datapath.kind == "userspace" {
+        datapath.extension.tun_write_pressure_drops =
+            Some(crate::stats::tun_write_pressure_drops().to_string());
+    }
     Ok(Json(datapath).into_response())
 }
 
@@ -550,5 +561,18 @@ mod tests {
         assert_eq!(summary.state, "detached");
         assert_eq!(ebpf.hooks, "detached");
         assert_eq!(ebpf.health, "unknown");
+    }
+
+    #[test]
+    fn tun_write_pressure_drops_serializes_as_uint64_decimal_string() {
+        let mut d = detail(
+            DatapathObservation::unknown(crate::ebpf::DatapathKind::PacketUserspace),
+            "instance",
+            true,
+            false,
+        );
+        d.extension.tun_write_pressure_drops = Some(42u64.to_string());
+        let encoded = serde_json::to_value(&d).unwrap();
+        assert_eq!(encoded["x-honk"]["tun_write_pressure_drops"], "42");
     }
 }

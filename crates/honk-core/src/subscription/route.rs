@@ -161,8 +161,6 @@ pub(crate) fn failure_code(error: &anyhow::Error) -> &'static str {
 pub(super) enum Hop<'a> {
     /// Straight to the host on the marked client, outside routing.
     Direct(&'a marked_http::Client),
-    #[cfg(test)]
-    Scripted(&'a mut (dyn FnMut(&reqwest::Url) -> Reply + Send)),
     /// Through the subscription's route, decided again for every redirect
     /// because its host usually differs. `original` is the chain's first
     /// admitted Score business, which later hops continue.
@@ -184,8 +182,6 @@ impl Hop<'_> {
     ) -> anyhow::Result<(Reply, Option<Via>)> {
         let max_bytes = super::MAX_SUBSCRIPTION_BYTES;
         let reply = match self {
-            #[cfg(test)]
-            Self::Scripted(get) => Ok((get(url), None)),
             Self::Direct(client) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 match tokio::time::timeout_at(deadline, client.get(url, headers, remaining)).await {

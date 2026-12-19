@@ -16,7 +16,7 @@ listener 預設關閉，需要在設定裡明確啟用 [`experimental.native_api
 
 原生契約來自 [api-standardize e6b0dbab5599689d965bc18a71be67c809d99d0f](https://github.com/daeuniverse/api-standardize/tree/e6b0dbab5599689d965bc18a71be67c809d99d0f)，涵蓋認證、節點與 provider 管理、geodata 與自動策略覆寫，另有 `read_only_reason`、geodata cron 排程等本地擴充功能。本地測試使用的契約定義在 `crates/honk-core/tests/fixtures/native_api_openapi.yaml`。`GET` 與 `PUT /api/v1/x-honk/runtime/mode` 可讀寫執行模式。honk 宣告 `base` profile，目前不提供 `full_transparency`。
 
-在 Linux 與 Android 上啟用 `embedded` feature 時，`EmbeddedEngine::api_router()` 在行程內提供同一組路由，不繫結 HTTP listener，也不套用 listener 憑證。尚未掛載裸 TUN 時，`GET /api/v1/runtime` 回報 `lifecycle.state: "standby"`。待命命令遭拒後，狀態保持不變；待命迴圈只在命令分派回傳 `false` 時發布 `failed`，例如已接受的重載遺失 supervisor 交接。如果儲存的設定未通過准入，路由器進入 recovery，只提供 `GET /api/v1/runtime`（回傳 `{"lifecycle":"recovery"}`）、`GET /api/v1/x-honk/config/revisions`、`POST /api/v1/config/validate` 與 `POST /api/v1/x-honk/config/revisions/{number}/activate`；啟用某個修訂後恢復執行。
+在 Linux 與 Android 上啟用 `embedded` feature 時，`EmbeddedEngine::api_router()` 在行程內提供同一組路由，不繫結 HTTP listener，也不套用 listener 憑證。尚未掛載裸 TUN 時，`GET /api/v1/runtime` 回報 `lifecycle.state: "standby"`。待命命令遭拒後，狀態保持不變；待命迴圈只在命令分派回傳 `false` 時發布 `failed`，例如已接受的重載遺失 supervisor 交接。如果儲存的設定未通過准入，路由器進入 recovery，只提供 `GET /api/v1/runtime`（回傳 `{"lifecycle":"recovery"}`）、`GET /api/v1/x-honk/config/revisions`、`POST /api/v1/config/validate`、`POST /api/v1/x-honk/nodes/preview` 與 `POST /api/v1/x-honk/config/revisions/{number}/activate`；啟用某個修訂後恢復執行。
 
 透過 HTTP listener 存取時，來源管理要求 honk 從真實的 `.dae` 檔案啟動。寫入還需要啟用 `config_write`，並設定非空 `secret` 或 `password_auth`。嵌入模式在行程內執行，屬於受信呼叫方，直接使用已儲存的修訂，不需要這些 listener 憑證。某項功能是否可用，要看 capability 宣告與每個來源的權限，不要依路由名稱推斷。
 
@@ -271,7 +271,7 @@ HTTP 傳輸邊界：Hyper 可能在應用處理之前就以 400/414/431 或斷�
  "auth":{"mode":"token","setup_required":false,"anonymous_loopback":false}}
 ```
 
-`links` 還包含 `config`、`config_validate`、`runtime_outbounds`、`traffic_history`、`memory_history`、`logs`、`providers`、`rules`、`geodata`、`auth_setup` 和 `auth_logout`。`links.x-honk` 包含 `config_export`、`config_import`、`config_revisions`、`config_revision`、`node_share_link`、`provider_edit`、`runtime_usage`、`runtime_mode`。token 模式下 `auth_*` 連結為 `null`。
+`links` 還包含 `config`、`config_validate`、`runtime_outbounds`、`traffic_history`、`memory_history`、`logs`、`providers`、`rules`、`geodata`、`auth_setup` 和 `auth_logout`。`links.x-honk` 包含 `config_export`、`config_import`、`config_revisions`、`config_revision`、`node_share_link`、`node_link_preview`、`provider_edit`、`runtime_usage`、`runtime_mode`、`dns_stats`、`dns_upstreams`、`exit_ip`。token 模式下 `auth_*` 連結為 `null`。
 
 `GET /version` 回傳：
 
@@ -427,7 +427,7 @@ flow 清單接受 `network/state/connection_id/detail/limit/cursor`。最多保�
 
 `Node.stream_transport` 是可選、可為 null 的字串，反映已接受的 Trojan/VMess/VLESS 設定：`tcp`、`ws`、`grpc` 或 `xhttp`，包括 `splithttp` 別名。無法識別或不適用時，honk 回傳 null。這個欄位表示設定中的傳輸方式，不表示協商結果或健康狀態。
 
-`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `16ba1c928b18c17ddde52e8be1eb92237230e860968b04daaf75da4cf9885168`。
+`protocol` 與 TCP/UDP 健康傳輸欄位的意義不變。`stream_transport` 不暴露憑證、host、路徑、extra 選項或連結。測試 fixture 來自 doona 契約包，並包含 `tcp_udp_affinity`、`read_only_reason`、geodata cron 排程等本地擴充；本地檔案的 SHA-256 是 `d0621164d428738f793d7bccad66ef33012a647c83b7e104667522f0ecda56e4`。
 
 這個固定版本無法確定對應的已發行前端版本。
 
@@ -721,7 +721,7 @@ warning 中有來源 ID 與依清單方式遮蔽的路徑。換成任何來源�
 
 當 `resources.config_validate.x-honk.diff` 為真時，傳送 `"mode":"full","include_diff":true` 可比較設定語意。省略或關閉此選項時，回應不含 `diff`；在 `syntax` 模式要求比較會回傳 `422 unsupported_value`。候選設定無效，或處於沒有執行中世代的復原模式時，回傳 `diff:null`。
 
-`diff.base_generation_id` 與 `base_revision` 指出比較基準；沒有已接受的來源時，修訂號為 `null`。`changed` 僅涵蓋列出的部分。節點排除訂閱擷取的節點；群組比較設定選項與靜態成員，訂閱與生效的具名 DNS 上游只顯示遮蔽後的名稱。流量、DNS 請求與回應規則依出現次數及順序比較，另外回報後備規則的變更；項目只列從 0 起算的位置。全域設定、資料路徑與資源只回報是否變更。各部分的計數均為總數，最多列出 64 項，超出時 `truncated` 為真。名稱最多 128 個 UTF-8 位元組，不安全的名稱不顯示。比較不會套用候選設定。
+`diff.base_generation_id` 與 `base_revision` 指出比較基準；沒有已接受的來源時，修訂號為 `null`。`changed` 僅涵蓋列出的部分。節點排除訂閱擷取的節點；群組比較設定選項（含 `tcp_udp_affinity`）與靜態成員，訂閱與生效的具名 DNS 上游只顯示遮蔽後的名稱。流量、DNS 請求與回應規則依出現次數及順序比較，另外回報後備規則的變更；項目只列從 0 起算的位置。全域設定、資料路徑、資源、`dns`（bind、hosts、client_subnet、扁平路由、strategy、cache、fixed_domain_ttl、resolver、node_host）與 `experimental` 只回報是否變更。各部分的計數均為總數，最多列出 64 項，超出時 `truncated` 為真。名稱最多 128 個 UTF-8 位元組，不安全的名稱不顯示。比較不會套用候選設定。
 
 `GET /api/v1/config` 與通過 `full` 驗證的回應，在 `x-honk.compatibility` 中列出已接受或候選來源樹的相容情形。範圍僅限常駐程式或嵌入式裸 TUN 中已登錄的設定鍵與已查證的情境，不檢查任意鍵名。生效的明確宣告可標為 `skipped` 或 `partially_applied`；省略的預設值及未引用的檔案不計入。每個項目提供來源 ID 與 UTF-8 位元組範圍，不回傳原始值、路徑或憑證。總數與 `by_source` 包含所有符合的項目，`items` 依原始碼順序最多顯示 128 項。`requires_restart_to_change` 表示變更有效設定是否需要重新啟動；`null` 表示取決於實際變更。僅檢查語法或驗證失敗時不回傳報告。復原模式沒有使用中的世代或差異。兩種資源都在能力宣告中提供 `x-honk.compatibility` 與 `max_compatibility_items`。
 
@@ -729,7 +729,7 @@ warning 中有來源 ID 與依清單方式遮蔽的路徑。換成任何來源�
 
 省略的 `sources[].id` 依序預設為 `source-1`、`source-2`，以此類推。ID 是 1–128 位元組的 ASCII 字母、數字、`-`、`_` 或 `.`，在請求內唯一，用於標註診斷及相容性項目。提供的路徑必須非空且唯一。ID 或路徑無效、`sources` 是空陣列時回傳 400；來源超過 32 個回傳 413；`mode` 未知回傳 422。
 
-診斷物件是 `{level,source_id,line,column,span,code,message}`。`level` 為 `error`、`warning` 或 `info`。解析器能定位原始碼範圍時，`span` 為 `{start_line,start_column,end_line,end_column}`。行號與 UTF-8 位元組欄位皆從 1 開始，範圍不含終點。無法定位的位置為 `null`。
+診斷物件是 `{level,source_id,line,column,span,code,message}`，靜態設定欄位路徑可用時附加選填的 `field`（整檔錯誤或含索引路徑省略）。`level` 為 `error`、`warning` 或 `info`。解析器能定位原始碼範圍時，`span` 為 `{start_line,start_column,end_line,end_column}`。行號與 UTF-8 位元組欄位皆從 1 開始，範圍不含終點。無法定位的位置為 `null`。
 
 `full` 模式下，第一份文件對應入口主檔案，額外的路徑必須落在入口根目錄之內。完整離線 admission 會用到 overlay、已放行的本地 include、唯讀訂閱快取，以及實際的本地 geodata/hosts/ECH 依賴。從未抓取過的訂閱依 warning 等級 admission，不會產生快取節點。
 
@@ -888,14 +888,14 @@ JSON 轉義會讓修訂比原始檔本身更大。單一修訂的 JSON 超過 16
 
 - `GET /config/export?kind=portable`（預設）合併已接受的來源，移除監聽密鑰宣告並遮蔽受保護的副本。省略密鑰宣告時，檔案以 `# listener secrets omitted` 開頭。`kind=archive` 在檔案模式保留來源宣告，在 DB 模式還原已儲存且生效的監聽密鑰。封存檔含有生效或曾被覆寫的監聽密鑰時，需要有效的 Bearer 憑證或密碼工作階段，匿名 loopback 會收到 `403 permission_denied`。兩種格式都回傳 `text/plain; charset=utf-8`、依實際回應位元組計算的強 ETag 及 `Cache-Control: no-store`。`Content-Disposition` 附件名稱在 DB 修訂已記錄時是 `honk-r<n>.dae`，其餘情況為 `honk.dae`。
 - `POST /config/import` 用於資料庫模式，要求可寫。它接受嚴格 JSON `{"replace":bool}`，必須帶 `Idempotency-Key`。它會重新讀取 `-c` 來源樹，透過 reload 操作記錄成 origin 為 `import` 的新修訂。因為啟動過程總會記錄修訂 1，這裡必須提交 `replace:true`，其他請求回傳 `409 state_conflict`。憑證副本在刪除後還有殘留時回傳 `422 unsupported_value`。來源樹必須保持入口路徑、listener secret、`native_api` 設定與 `data_dir` 不變，否則回傳 403。
-- `GET /config/revisions` 用於資料庫模式，回傳 `{active, max_revisions, revisions:[{revision, parent, restored_from, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`，由新到舊排列，不含內容。`active` 與各列來自同一個資料庫快照。`parent` 是上一個生效的修訂，`restored_from` 是還原時選用的歷史修訂。各自的目標被清除後，對應欄位會變為 `null`；舊紀錄與一般寫入沒有還原來源。
+- `GET /config/revisions` 用於資料庫模式，回傳 `{active, max_revisions, revisions:[{revision, parent, restored_from, name, created_at, principal, origin, content_sha256, bytes, sources:[{path, sha256}]}]}`，由新到舊排列，不含內容。`active` 與各列來自同一個資料庫快照。`parent` 是上一個生效的修訂，`restored_from` 是還原時選用的歷史修訂。清理時先預扣 `active`，再於每層 `max_revisions` 與 16 MiB 儲存 JSON 預算內優先保留已命名修訂，最後保留未命名修訂。各自的目標被清除後，對應欄位會變為 `null`；舊紀錄與一般寫入沒有還原來源。
 - `GET /config/revisions/{number}` 在該修訂的中繼資料中增加 `files:[{path,parent,sha256,content}]`。檔案的 `parent` 是父檔案從 0 開始的索引，主檔案為 `null`。回應會遮蔽監聽密鑰。`PATCH` 接受 `{"name":"備份"}` 或 `{"name":null}`。名稱長 1–128 個字元，不含控制字元。成功後回傳更新的中繼資料，修訂編號與 head 維持原值。
 - `POST /config/revisions/{n}/activate` 僅在資料庫模式且可寫時可用。它接受空內容或 `{}`，`Idempotency-Key` 可選。它會驗證並啟用修訂 `n`，再記錄成 origin 為 `activate` 的新修訂。在嵌入式 recovery 中，啟用只會把 `head` 指向修訂 `n`，不會記錄新修訂。`store.recorded` 為 true 時，啟用目前修訂不會產生變更。未知的 `n` 回傳 `404 resource_not_found`。
   嵌入式 Recovery 會拒絕空值、重複或非文字的 `Idempotency-Key`（400）。組態驗證未通過會回傳 `422 unsupported_value`；`error.details.diagnostics[].code` 可能是 `unsupported-embedded-tun-setting`，寫入設定來源時亦同。儲存或執行階段故障回傳 503，仍處於 Recovery，作用中的修訂不變。
   選用的 `If-Match` 使用加雙引號的作用中資料庫修訂編號（如 `"12"`），不是設定 UUID 或來源雜湊值。清單與多個欄位行合併判斷，弱標籤不符；`*` 僅符合已存在的作用中修訂。格式錯誤回傳 400，條件不符回傳 `412 stale_revision`。已受理的請求以相同 key 和內容重試時，即使作用中的修訂已變更，仍回傳原本的 202。
 - `PATCH /providers/{provider_id}` 編輯主檔案的 HTTP(S) 訂閱。請至少提交 `name`、`user_agent`、`route`、`update_interval`（秒）或 `cache` 中的一項。`user_agent:null` 還原設定的預設值；`route:null` 移除下載路由覆寫，恢復繼承 `assets.route`。抓取身分變更時可能更換 provider ID，並清空節點或從快取還原。請以 `200 {provider,nodes_cleared}` 回應中的 `provider.id` 與 `nodes_cleared` 為準。重新命名會保留其他來源中 `subtag(...)` 參照的原文。
 - `GET /dns/stats` 回傳 `{counter_since,observed_at,counters}`。這 27 個十進位字串統計目前原生 API 執行個體建立以來整個行程的 DNS 事件，不依賴 DNS 日誌，重新載入設定不會歸零。
-- `GET /runtime/usage` 讀取狀態資料庫保留 90 天的 UTC 每小時流量。`granularity` 為 `hour` 或 `day`（預設）。按日查詢時，依每小時區間起點在 `tz_offset_minutes`（−840 至 840，預設 0）下的日期，加總整個區間。每筆含 `bucket_start`、`date`（依小時查詢時為 `null`），以及十進位字串 `upload_bytes`、`download_bytes`。回應含 `observed_at`、`granularity`、`tz_offset_minutes`、`retention_days` 與 `buckets`；桶按時間升冪排列，並包含待寫入的樣本；沒有已儲存或待寫入的用量時，`buckets` 為 `[]`。用量儲存服務無法使用時回傳 `404 capability_not_supported`。未啟動 `NativeServer` 的嵌入端需定時呼叫 `sample_usage_now()`，關閉時等候 `flush_usage()` 完成。
+- `GET /runtime/usage` 讀取狀態資料庫保留 90 天的 UTC 每小時流量。`granularity` 為 `hour` 或 `day`（預設）。選填 `days`（`1`–`90`，僅接受純 ASCII 數字，無效或超界回傳 `400 invalid_request`）限定查詢視窗，回應中的 `retention_days` 維持 `90`。按日查詢時，依每小時區間起點在 `tz_offset_minutes`（−840 至 840，預設 0）下的日期，加總整個區間。每筆含 `bucket_start`、`date`（依小時查詢時為 `null`），以及十進位字串 `upload_bytes`、`download_bytes`。回應含 `observed_at`、`granularity`、`tz_offset_minutes`、`retention_days` 與 `buckets`；桶按時間升冪排列，並包含待寫入的樣本；沒有已儲存或待寫入的用量時，`buckets` 為 `[]`。用量儲存服務無法使用時回傳 `404 capability_not_supported`。未啟動 `NativeServer` 的嵌入端需定時呼叫 `sample_usage_now()`，關閉時等候 `flush_usage()` 完成。
   `connections` 以十進位字串表示使用者態出站連線的登錄次數，包含零位元組連線。計數依取樣時刻歸入 UTC 小時區間，而非依連線的確切起始時間。升級到 v5 前的舊區間以 `0` 相容，不代表當時確實沒有連線。
 - `GET /nodes/{node_id}/share-link` 為可無損表示的單跳代理節點回傳 `{link}`。內建節點、鏈式節點或明文 Trojan 等無法無損還原的設定回傳 `422 unsupported_value`。顯示名稱會遮蔽監聽密鑰。若連結仍含受保護的監聽密鑰，回傳 `403 permission_denied`。
 - `POST /api/v1/x-honk/nodes/preview` 接受 `{text}`（整個 JSON 最多 64 KiB，最多 1,024 個實體行）。空行不產生結果。`importable` 包含原行號、安全名稱、協定及警告代碼；`skipped` 包含行號、錯誤代碼與選填的 `field`。相容性警告仍計入可匯入行數。每行最多保留 8 個警告，每次最多 128 個；有省略時 `warnings_truncated` 為真。不安全的名稱改用「協定-行號」。預覽不連網、不寫入設定，唯讀、Standby 及 Recovery 模式也可使用。
@@ -980,7 +980,7 @@ HTTP `cold` 從撥號開始計時，包含適用的目標 TLS 交握，以及一
 | 準備、排隊與測量 | 共用 30 秒期限 |
 | 每個驗證主體與全域的每分鐘探測請求數 | 常駐程式 30 次，行程內嵌入式主程式 180 次 |
 
-批次探測依請求順序回傳結果，任務結束前會占用每個節點的探測名額。其他批次或單一節點任務只要有重疊就回傳 429。結果上限為 256 列，依節點數 × 傳輸種類數 × 位址族數計算（`any` 算兩種）。例如同時使用兩種傳輸和兩個位址族的 DNS 探測最多接受 64 個節點。空清單、重複或格式錯誤的 ID 回傳 400，未知的 ID 回傳 404。展開超出上限時回傳 413；若是子群組展開超限，`error.details` 會提供 `group_id`、遮罩後的 `group_name` 和 `max_results`（256）。
+批次探測依請求順序回傳結果，任務結束前會占用每個節點的探測名額。其他批次或單一節點任務只要有重疊就回傳 429。結果上限為 256 列，依節點數 × 傳輸種類數 × 位址族數計算（`any` 算兩種）。例如同時使用兩種傳輸和兩個位址族的 DNS 探測最多接受 64 個節點。空清單、重複或格式錯誤的 ID 回傳 400，未知的 ID 回傳 404。直接展開超出上限時回傳 413 並附帶 `error.details: {"max_members": 64, "max_results": 256}`；若是子群組展開超限，`error.details` 會提供 `group_id`、遮罩後的 `group_name` 和 `max_results`（256）。
 
 每個葉節點、傳輸和位址族的組合從開始嘗試時個別計算 `attempt_timeout_ms`，包括等候撥號許可與 HTTP 或 DNS 往返。所有嘗試仍共用 30 秒任務期限。逾時列的 `state` 為 `unknown`，`error` 為 `deadline`，不降低節點健康度。大型批次可能在所有列開始前就到期。
 
@@ -1546,7 +1546,7 @@ DELETE 請求內容必須為空。重複 `Idempotency-Key` 仍檢查目前連線
 
 `kind:"userspace"`（PacketUserspace）在資料面不健康或觀測出錯時回報 `degraded`；否則准入關閉為 `disabled`，准入開放且路由世代已驗證為 `active`，證據不足為 `unknown`。`GET /datapath` 另有 `x-honk.routing.{state,generation_id}`。
 
-只有嵌入式裸 TUN 的 `GET /api/v1/datapath` 會傳回 `x-honk.tcp_admission`（預設、`summary` 和 `full` 一致）。`pre_accept_capacity_drops` 統計因容量不足在 SYN-ACK 前無回應地捨棄的新 SYN；`post_accept_budget_aborts` 統計准入後因本機必要資源預留失敗而中止的連線。兩項皆為累計的 `UInt64` 十進位字串，不含位址或 UID，改用備援路徑成功時不計數。`EmbeddedEngine::tcp_admission()` 讀取同一組計數，同一控制面重新啟動通道時不會歸零。
+只有嵌入式裸 TUN 的 `GET /api/v1/datapath` 會傳回 `x-honk.tcp_admission`（預設、`summary` 和 `full` 一致）。`pre_accept_capacity_drops` 統計因容量不足在 SYN-ACK 前無回應地捨棄的新 SYN；`post_accept_budget_aborts` 統計准入後因本機必要資源預留失敗而中止的連線。兩項皆為累計的 `UInt64` 十進位字串，不含位址或 UID，改用備援路徑成功時不計數。`EmbeddedEngine::tcp_admission()` 讀取同一組計數，同一控制面重新啟動通道時不會歸零。當 TUN 或嵌入式裸 TUN 處於作用中且 `kind:"userspace"` 時，`x-honk.tun_write_pressure_drops` 亦以 `UInt64` 十進位字串回報累計的 `ENOBUFS`/`ENOMEM` TUN 寫入丟包。
 
 | 欄位 | 取值 |
 | --- | --- |

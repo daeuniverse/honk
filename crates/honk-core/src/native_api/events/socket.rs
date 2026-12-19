@@ -53,3 +53,15 @@ impl SocketErrorEmitter {
         }
     }
 }
+
+impl std::fmt::Debug for SocketErrorEmitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocketErrorEmitter").finish_non_exhaustive()
+    }
+}
+
+impl crate::stats::SocketErrorSink for SocketErrorEmitter {
+    fn report(&self, fact: PhysicalSocketError) {
+        Self::report(self, fact);
+    }
+}

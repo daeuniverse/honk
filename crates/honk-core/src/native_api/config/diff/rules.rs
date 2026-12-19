@@ -1,10 +1,7 @@
 use super::MAX_ITEMS;
 use honk_config::{
-    dns::{
-        DnsCond, DnsRequestAction, DnsRequestRouting, DnsRequestRule, DnsResponseAction,
-        DnsResponseRouting, DnsResponseRule,
-    },
-    routing::{RoutingConfig, RoutingRule},
+    dns::{DnsRequestRouting, DnsResponseRouting},
+    routing::{RoutingCondition, RoutingConfig, RoutingOutbound, RoutingRule},
 };
 use serde::Serialize;
 use std::{
@@ -97,13 +94,14 @@ fn ordered<K: Eq + Hash>(
 }
 
 pub(super) fn traffic(a: &RoutingConfig, b: &RoutingConfig) -> Rules {
-    fn keys(c: &RoutingConfig) -> impl Iterator<Item = Vec<u8>> + '_ {
+    fn keys(
+        c: &RoutingConfig,
+    ) -> impl Iterator<Item = (&RoutingCondition, &RoutingOutbound, bool, Option<u32>)> + '_ {
         let mut rules: Vec<&RoutingRule> = c.rules.iter().collect();
         rules.sort_by_key(|r| r.priority);
-        rules.into_iter().map(|r| {
-            serde_json::to_vec(&(&r.condition, &r.outbound, r.must, r.mark))
-                .expect("routing condition and action serialize")
-        })
+        rules
+            .into_iter()
+            .map(|r| (&r.condition, &r.outbound, r.must, r.mark))
     }
     let fallback = (&a.default_outbound, a.default_must, a.default_mark)
         != (&b.default_outbound, b.default_must, b.default_mark);
@@ -117,42 +115,19 @@ pub(super) fn traffic(a: &RoutingConfig, b: &RoutingConfig) -> Rules {
     ordered(keys(a), keys(b), fallback)
 }
 
-// The DNS model deliberately does not serialize rules. Intern their typed
-// conditions and actions privately; equality, not the hash, decides identity.
-#[derive(PartialEq, Eq)]
-struct DnsKey<'a, A>(&'a [DnsCond], &'a A);
-impl<A: std::fmt::Debug> Hash for DnsKey<'_, A> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        use std::fmt::Write;
-        struct Sink<'a, H>(&'a mut H);
-        impl<H: std::hash::Hasher> Write for Sink<'_, H> {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                self.0.write(s.as_bytes());
-                Ok(())
-            }
-        }
-        write!(Sink(state), "{:?}{:?}", self.0, self.1).expect("hash sink is infallible");
+pub(super) fn request(a: &DnsRequestRouting, b: &DnsRequestRouting) -> Rules {
+    let fallback = a.fallback != b.fallback;
+    if a.rules == b.rules {
+        return Rules {
+            changed: fallback,
+            fallback_changed: fallback,
+            ..Default::default()
+        };
     }
+    ordered(a.rules.iter(), b.rules.iter(), fallback)
 }
 
-pub(super) fn request(a: &DnsRequestRouting, b: &DnsRequestRouting) -> Rules {
-    fn key(r: &DnsRequestRule) -> DnsKey<'_, DnsRequestAction> {
-        DnsKey(&r.conditions, &r.action)
-    }
-    let fallback = a.fallback != b.fallback;
-    if a.rules == b.rules {
-        return Rules {
-            changed: fallback,
-            fallback_changed: fallback,
-            ..Default::default()
-        };
-    }
-    ordered(a.rules.iter().map(key), b.rules.iter().map(key), fallback)
-}
 pub(super) fn response(a: &DnsResponseRouting, b: &DnsResponseRouting) -> Rules {
-    fn key(r: &DnsResponseRule) -> DnsKey<'_, DnsResponseAction> {
-        DnsKey(&r.conditions, &r.action)
-    }
     let fallback = a.fallback != b.fallback;
     if a.rules == b.rules {
         return Rules {
@@ -161,5 +136,5 @@ pub(super) fn response(a: &DnsResponseRouting, b: &DnsResponseRouting) -> Rules 
             ..Default::default()
         };
     }
-    ordered(a.rules.iter().map(key), b.rules.iter().map(key), fallback)
+    ordered(a.rules.iter(), b.rules.iter(), fallback)
 }

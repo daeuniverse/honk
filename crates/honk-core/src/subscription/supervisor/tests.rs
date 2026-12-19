@@ -411,7 +411,6 @@ async fn shutdown_joins_fetches_and_keeps_the_accepted_load() {
         error: Some("cache_load_failed"),
         rejection: None,
         fetch: None,
-        #[cfg(feature = "native-api")]
         refresh: Some(RefreshState::Automatic),
     };
     state.start_pending(MAX_ACTIVE_FETCHES);
@@ -944,7 +943,6 @@ async fn startup_fetch_replaces_the_providers_own_nodes() {
         error: Some("publication_rejected"),
         rejection: Some("duplicate-node-id"),
         fetch: None,
-        #[cfg(feature = "native-api")]
         refresh: None,
     };
 

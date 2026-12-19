@@ -41,7 +41,6 @@ impl DirectUdpFlow {
         }
         debug_assert!(count > 0);
         let result = self.socket.send_batch(&slices[..count], &mut self.gso);
-        #[cfg(feature = "native-api")]
         if let Err(e) = &result {
             self.report_physical_send(e);
         }

@@ -1001,3 +1001,22 @@ async fn ipv6_raw_probe_dials_the_requested_family_without_ipv4_fallback() {
             .all(|sample| sample.ip_version == IpVersion::V6)
     );
 }
+
+#[tokio::test]
+async fn direct_fanout_413_includes_member_and_result_limit_details() {
+    let ids: Vec<String> = (0..=MAX_RESULTS)
+        .map(|_| Uuid::new_v4().to_string())
+        .collect();
+    let input = request(
+        json!({"type": "nodes", "node_ids": ids}),
+        "tcp_connect",
+        json!(["tcp"]),
+        "ipv4",
+    );
+    let err = planning::validate(&serde_json::from_value(input).unwrap()).unwrap_err();
+    let response = err.into_response();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let payload = body(response).await;
+    assert_eq!(payload["error"]["details"]["max_members"], MAX_MEMBERS);
+    assert_eq!(payload["error"]["details"]["max_results"], MAX_RESULTS);
+}

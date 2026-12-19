@@ -19,6 +19,8 @@ use crate::subscription::SubscriptionSupervisorHandle;
 use honk_config::parser::LoadedConfig;
 use tokio::sync::watch;
 use validation::not_included;
+#[cfg(all(feature = "embedded", packet_datapath))]
+pub(super) use validation::validate_sources_blocking;
 
 pub(crate) struct ConfigCoordinator {
     service: Arc<ConfigService>,

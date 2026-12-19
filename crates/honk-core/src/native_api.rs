@@ -7,6 +7,7 @@ pub(crate) mod config;
 mod config_write;
 mod connections;
 mod datapath;
+mod diagnostic_dial;
 pub(crate) mod dns;
 pub(crate) mod events;
 pub(crate) mod exit_ip;
@@ -350,7 +351,10 @@ impl NativeState {
     fn capture_traffic(&self) -> TrafficBaseline {
         let mut previous = self.traffic_baseline.lock();
         self.observation.settings.maintain(&self.observation);
-        self.observation.core.flows.maintain(std::time::Instant::now());
+        self.observation
+            .core
+            .flows
+            .maintain(std::time::Instant::now());
         let now = tokio::time::Instant::now().into_std();
         let at = SystemTime::now();
         let totals = self.stats.traffic_totals();

@@ -1,11 +1,13 @@
 //! An offline comparison of two assembled configurations, never a serialization of either one.
 
-use super::{Config, ListenerSecrets, SourceSnapshot};
+use super::{
+    super::secrets::{CredentialMatcher, MAX_DISPLAY_NAME_BYTES},
+    Config, ListenerSecrets, SourceSnapshot,
+};
 use honk_config::{group::Group, node::Node, subscription::Subscription};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    borrow::Cow,
     cell::OnceCell,
     cmp::Ordering,
     collections::{BTreeMap, HashSet},
@@ -14,18 +16,17 @@ use uuid::Uuid;
 mod rules;
 
 const MAX_ITEMS: usize = 64;
-const MAX_NAME_BYTES: usize = 128;
 
 struct Labels<'a> {
     active: &'a ListenerSecrets,
     candidate: ListenerSecrets,
     configs: [&'a Config; 2],
-    credentials: OnceCell<Option<aho_corasick::AhoCorasick>>,
+    credentials: OnceCell<CredentialMatcher>,
 }
 
 impl Labels<'_> {
     fn name(&self, text: &str) -> String {
-        if text.len() > MAX_NAME_BYTES
+        if text.len() > MAX_DISPLAY_NAME_BYTES
             || text.chars().any(char::is_control)
             || text.contains("://")
             || text
@@ -33,9 +34,8 @@ impl Labels<'_> {
                 .any(|token| token.len() >= 32)
             || self
                 .credentials
-                .get_or_init(|| credential_patterns(self.configs))
-                .as_ref()
-                .is_none_or(|m| m.is_match(text))
+                .get_or_init(|| CredentialMatcher::from_configs(&self.configs))
+                .is_match(text)
         {
             return "<redacted>".into();
         }
@@ -50,36 +50,12 @@ impl Labels<'_> {
         } else {
             masked.into_owned()
         };
-        if name.len() <= MAX_NAME_BYTES {
+        if name.len() <= MAX_DISPLAY_NAME_BYTES {
             name
         } else {
             "<redacted>".into()
         }
     }
-}
-
-fn credential_patterns(configs: [&Config; 2]) -> Option<aho_corasick::AhoCorasick> {
-    let mut values = HashSet::new();
-    for c in configs {
-        values.extend(
-            c.subscriptions
-                .iter()
-                .map(|s| Cow::Borrowed(s.url.as_str())),
-        );
-        values.extend(
-            c.dns
-                .upstream
-                .iter()
-                .map(|u| Cow::Borrowed(u.address.as_str())),
-        );
-        for n in &c.nodes {
-            super::super::secrets::visit_node_credentials(n, |value| {
-                values.insert(value);
-            });
-        }
-    }
-    values.retain(|s| !s.is_empty() && s.len() <= MAX_NAME_BYTES);
-    aho_corasick::AhoCorasick::new(values.iter().map(|v| v.as_bytes())).ok()
 }
 
 #[derive(Default, Serialize)]
@@ -255,23 +231,80 @@ fn occurrences<K>(
 }
 
 fn groups_equal(a: &Group, b: &Group, a_ids: &HashSet<Uuid>, b_ids: &HashSet<Uuid>) -> bool {
-    a.policy == b.policy
-        && a.icon == b.icon
-        && a.groups == b.groups
-        && a.default == b.default
-        && a.final_outbound == b.final_outbound
-        && a.exit == b.exit
-        && a.check_url == b.check_url
-        && a.check_interval == b.check_interval
-        && a.tolerance == b.tolerance
-        && a.idle_timeout == b.idle_timeout
-        && a.interrupt_connections == b.interrupt_connections
-        && a.own == b.own
-        && honk_config::parser::groups::group_filters_equivalent(&a.filters, &b.filters)
-        && a.nodes
+    let Group {
+        id: _,
+        name: _,
+        icon,
+        policy,
+        nodes,
+        filters,
+        groups,
+        default,
+        final_outbound,
+        exit,
+        check_url,
+        check_interval,
+        tolerance,
+        idle_timeout,
+        interrupt_connections,
+        tcp_udp_affinity,
+        own,
+        created_at: _,
+    } = a;
+    *policy == b.policy
+        && *icon == b.icon
+        && *groups == b.groups
+        && *default == b.default
+        && *final_outbound == b.final_outbound
+        && *exit == b.exit
+        && *check_url == b.check_url
+        && *check_interval == b.check_interval
+        && *tolerance == b.tolerance
+        && *idle_timeout == b.idle_timeout
+        && *interrupt_connections == b.interrupt_connections
+        && *tcp_udp_affinity == b.tcp_udp_affinity
+        && *own == b.own
+        && honk_config::parser::groups::group_filters_equivalent(filters, &b.filters)
+        && nodes
             .iter()
             .filter(|id| a_ids.contains(*id))
             .eq(b.nodes.iter().filter(|id| b_ids.contains(*id)))
+}
+
+fn dns_settings_changed(
+    before: &honk_config::dns::DnsConfig,
+    after: &honk_config::dns::DnsConfig,
+) -> bool {
+    let honk_config::dns::DnsConfig {
+        bind,
+        hosts,
+        client_subnet,
+        resolved_client_subnet: _,
+        upstream: _,
+        routing:
+            honk_config::dns::DnsRouting {
+                request: _,
+                response: _,
+                rules: _,
+                fallback: _,
+                flat,
+            },
+        strategy,
+        cache,
+        fixed_domain_ttl,
+        resolver,
+        node_host,
+        pipeline_sources: _,
+    } = before;
+    *bind != after.bind
+        || *hosts != after.hosts
+        || *client_subnet != after.client_subnet
+        || *flat != after.routing.flat
+        || *strategy != after.strategy
+        || *cache != after.cache
+        || *fixed_domain_ttl != after.fixed_domain_ttl
+        || *resolver != after.resolver
+        || *node_host != after.node_host
 }
 
 pub(super) fn compare(
@@ -343,6 +376,8 @@ pub(super) fn compare(
     let global = before.global != after.global;
     let datapath = before.datapath != after.datapath;
     let assets = before.assets != after.assets;
+    let dns = dns_settings_changed(&before.dns, &after.dns);
+    let experimental = before.experimental != after.experimental;
     let changed = nodes.changed()
         || groups.changed()
         || providers.changed()
@@ -352,7 +387,9 @@ pub(super) fn compare(
         || dns_response.changed
         || global
         || datapath
-        || assets;
+        || assets
+        || dns
+        || experimental;
     let truncated = nodes.truncated
         || groups.truncated
         || providers.truncated
@@ -360,5 +397,5 @@ pub(super) fn compare(
         || routing.truncated
         || dns_request.truncated
         || dns_response.truncated;
-    json!({"base_generation_id":generation,"base_revision":revision,"changed":changed,"truncated":truncated,"nodes":nodes,"groups":groups,"providers":providers,"dns_upstreams":dns_upstreams,"routing":routing,"dns_request":dns_request,"dns_response":dns_response,"global":{"changed":global},"datapath":{"changed":datapath},"assets":{"changed":assets}})
+    json!({"base_generation_id":generation,"base_revision":revision,"changed":changed,"truncated":truncated,"nodes":nodes,"groups":groups,"providers":providers,"dns_upstreams":dns_upstreams,"routing":routing,"dns_request":dns_request,"dns_response":dns_response,"global":{"changed":global},"datapath":{"changed":datapath},"assets":{"changed":assets},"dns":{"changed":dns},"experimental":{"changed":experimental}})
 }

@@ -63,7 +63,6 @@ impl DirectUdpFlow {
     ) {
         if let Some((offered, result)) = n.collect(&self.socket, &mut self.tx) {
             let Ok(sent) = result else {
-                #[cfg(feature = "native-api")]
                 self.report_physical_send(&result.unwrap_err());
                 return;
             };
@@ -96,7 +95,6 @@ impl DirectUdpFlow {
             n.entry(&self.socket).timed_out = false;
         }
         if let Some((offered, result)) = n.collect(&self.socket, &mut self.tx) {
-            #[cfg(feature = "native-api")]
             if let Err(e) = &result {
                 self.report_physical_send(e);
             }

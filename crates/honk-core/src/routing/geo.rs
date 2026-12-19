@@ -2,7 +2,9 @@
 pub(crate) mod management;
 
 use super::*;
-use honk_matcher::geo::{GeoDiagnostic, parse_geoip_full, parse_geosite_full};
+use honk_matcher::geo::{
+    GeoDiagnostic, parse_geoip_full, parse_geosite_full, validate_geoip, validate_geosite,
+};
 pub use honk_matcher::geo::{GeoipCategory, GeositeCategory, GeositeEntry, GeositeKind};
 use regex::Regex;
 use sha2::{Digest, Sha256};
@@ -79,11 +81,7 @@ impl GeoSourceSet {
     ) -> GeoSnapshot {
         GeoSnapshot {
             fingerprint,
-            assets: if cfg!(any(test, feature = "native-api")) {
-                self.snapshots(&requirements).into()
-            } else {
-                Arc::default()
-            },
+            assets: self.snapshots(&requirements).into(),
             requirements,
         }
     }
@@ -494,6 +492,39 @@ fn find_dat_from(name: &str, data_dir: &std::path::Path) -> Option<std::path::Pa
 /// [`find_geosite_dat`].
 pub fn find_geoip_dat() -> Option<std::path::PathBuf> {
     find_dat("geoip.dat")
+}
+
+/// Validate a `geosite.dat` or `geoip.dat` file directly by path without
+/// touching global data-dir state or constructing a `Router`.
+pub fn validate_geo_file(path: &std::path::Path, is_geosite: bool) -> Result<(), String> {
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if bytes.is_empty() {
+        return Err("geo asset is empty".into());
+    }
+    if is_geosite {
+        validate_geosite(&bytes).map_err(|e| e.to_string())?;
+        let categories = parse_geosite_full(&bytes).map_err(|e| e.to_string())?;
+        if categories.is_empty() {
+            return Err("geosite asset contains no categories".into());
+        }
+        for category in &categories {
+            for entry in &category.entries {
+                if entry.kind == GeositeKind::Regex {
+                    Regex::new(&entry.value).map_err(|e| {
+                        format!("invalid regex in geosite category {}: {e}", category.code)
+                    })?;
+                }
+            }
+        }
+    } else {
+        validate_geoip(&bytes).map_err(|e| e.to_string())?;
+        let categories = parse_geoip_full(&bytes).map_err(|e| e.to_string())?;
+        if categories.is_empty() {
+            return Err("geoip asset contains no categories".into());
+        }
+    }
+    Ok(())
 }
 
 /// Full-content scan of a geosite.dat file.
@@ -1145,5 +1176,51 @@ mod scan_tests {
             .0,
             honk_dns::outcome::OutcomeStatus::Rejected
         );
+    }
+
+    #[test]
+    fn validate_geo_file_checks_bytes_without_mutating_global_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let site_path = dir.path().join("geosite.dat");
+        let ip_path = dir.path().join("geoip.dat");
+        std::fs::write(
+            &site_path,
+            geosite_dat(&[(
+                "VALID",
+                vec![
+                    domain_msg(2, "example.com", &[]),
+                    domain_msg(1, r"^api\.\d+\.test$", &[]),
+                ],
+            )]),
+        )
+        .unwrap();
+        std::fs::write(&ip_path, geoip_dat(&[("CN", vec![(&[1, 2, 3, 0], 24)])])).unwrap();
+        assert!(validate_geo_file(&site_path, true).is_ok());
+        assert!(validate_geo_file(&ip_path, false).is_ok());
+
+        // Missing file
+        assert!(validate_geo_file(&dir.path().join("missing.dat"), true).is_err());
+
+        // Empty file
+        let empty = dir.path().join("empty.dat");
+        std::fs::write(&empty, []).unwrap();
+        assert!(validate_geo_file(&empty, true).is_err());
+        assert!(validate_geo_file(&empty, false).is_err());
+
+        // Invalid protobuf
+        let garbage = dir.path().join("garbage.dat");
+        std::fs::write(&garbage, [0xff, 0xff, 0xff, 0xff]).unwrap();
+        assert!(validate_geo_file(&garbage, true).is_err());
+        assert!(validate_geo_file(&garbage, false).is_err());
+
+        // Invalid regex in geosite
+        let bad_regex = dir.path().join("bad_regex.dat");
+        std::fs::write(
+            &bad_regex,
+            geosite_dat(&[("BAD", vec![domain_msg(1, "[unclosed(", &[])])]),
+        )
+        .unwrap();
+        let err = validate_geo_file(&bad_regex, true).unwrap_err();
+        assert!(err.contains("regex"), "unexpected error: {err}");
     }
 }

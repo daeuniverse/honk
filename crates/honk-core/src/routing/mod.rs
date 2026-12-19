@@ -13,8 +13,7 @@ mod lan_protection;
 
 pub(crate) mod native;
 pub(crate) use domain::DomainFacts;
-#[cfg(feature = "native-api")]
-pub(crate) use domain::DomainLimit;
+pub use domain::DomainLimit;
 use domain::DomainRegistry;
 pub(crate) use geo::{GeoRequirements, GeoSourceSet};
 pub use honk_matcher::ip::IpMatcher;
@@ -32,7 +31,7 @@ pub use ir::{CompiledCondition, CompiledPredicate, PortRange};
 // subcommands); separate from the routing hot path.
 pub use geo::{
     GeoipCategory, GeoipScan, GeositeCategory, GeositeEntry, GeositeKind, GeositeScan,
-    find_geoip_dat, find_geosite_dat,
+    find_geoip_dat, find_geosite_dat, validate_geo_file,
 };
 const KERNEL_COMM_VISIBLE_LEN: usize = honk_ebpf_common::TASK_COMM_LEN - 1;
 

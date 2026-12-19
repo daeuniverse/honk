@@ -6,9 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 pub(crate) mod dns;
-#[cfg(test)]
-pub(crate) use dns::dns_snapshot;
 pub(crate) use dns::{DnsStatEvent, record_dns_event};
+pub use dns::{DnsStatsSnapshot, dns_snapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundKind {
@@ -713,7 +712,6 @@ pub(crate) mod xdp {
             self.notrack_observed.store(true, Ordering::Relaxed);
         }
 
-        #[cfg(any(test, feature = "native-api", feature = "clash-api"))]
         pub(crate) fn notrack_observed(&self) -> bool {
             self.notrack_observed.load(Ordering::Relaxed)
         }
@@ -1312,15 +1310,14 @@ pub(crate) mod xdp {
     }
 }
 
-#[cfg(any(test, feature = "native-api", feature = "clash-api"))]
-pub(crate) mod read {
+pub mod read {
     #[cfg(target_os = "linux")]
     mod xdp;
     #[cfg(target_os = "linux")]
-    pub(crate) use xdp::XdpWire;
+    pub use xdp::XdpWire;
     #[cfg(target_os = "linux")]
     impl super::StatsManager {
-        pub(crate) fn xdp_json(&self, full: bool) -> Option<XdpWire> {
+        pub fn xdp_json(&self, full: bool) -> Option<XdpWire> {
             self.xdp
                 .read()
                 .as_ref()
@@ -1328,10 +1325,10 @@ pub(crate) mod read {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    pub(crate) type XdpWire = ();
+    pub type XdpWire = ();
     #[cfg(not(target_os = "linux"))]
     impl super::StatsManager {
-        pub(crate) fn xdp_json(&self, _: bool) -> Option<XdpWire> {
+        pub fn xdp_json(&self, _: bool) -> Option<XdpWire> {
             None
         }
     }
@@ -1349,6 +1346,10 @@ impl AsRef<std::time::SystemTime> for OutboundCounters {
     }
 }
 
+pub(crate) trait SocketErrorSink: std::fmt::Debug + Send + Sync {
+    fn report(&self, fact: honk_outbound::socket_error::PhysicalSocketError);
+}
+
 /// Statistics manager that tracks per-outbound metrics.
 #[derive(Debug)]
 pub struct StatsManager {
@@ -1357,9 +1358,7 @@ pub struct StatsManager {
     tcp: TcpStats,
     #[cfg(target_os = "linux")]
     xdp: parking_lot::RwLock<Option<Arc<xdp::Diagnostics>>>,
-    #[cfg(feature = "native-api")]
-    pub(crate) socket_errors:
-        std::sync::OnceLock<std::sync::Weak<crate::native_api::events::SocketErrorEmitter>>,
+    pub(crate) socket_errors: std::sync::OnceLock<std::sync::Weak<dyn SocketErrorSink>>,
     /// Warm-reason attribution bits per node id, pruned at snapshot time to
     /// nodes that still hold warm resources.
     warm_marks: DashMap<uuid::Uuid, AtomicU8>,
@@ -1438,20 +1437,17 @@ impl StatsManager {
             tcp: TcpStats::default(),
             #[cfg(target_os = "linux")]
             xdp: parking_lot::RwLock::new(None),
-            #[cfg(feature = "native-api")]
             socket_errors: Default::default(),
             warm_marks: DashMap::new(),
         }
     }
 
-    #[cfg(feature = "native-api")]
     pub(crate) fn report_socket_error(&self, error: &(dyn std::error::Error + 'static)) {
         if let Some(fact) = honk_outbound::socket_error::PhysicalSocketError::extract(error) {
             self.report_physical_failure(fact);
         }
     }
 
-    #[cfg(feature = "native-api")]
     pub(crate) fn report_physical_failure(
         &self,
         fact: honk_outbound::socket_error::PhysicalSocketError,
@@ -1936,8 +1932,7 @@ impl StatsManager {
             .add_bytes(tx, rx);
     }
 
-    #[cfg(feature = "native-api")]
-    pub(crate) fn connection_totals(&self) -> Option<u64> {
+    pub fn connection_totals(&self) -> Option<u64> {
         self.counters
             .by_kind
             .iter()
@@ -1947,8 +1942,7 @@ impl StatsManager {
             })
     }
 
-    #[cfg(feature = "native-api")]
-    pub(crate) fn counter_since(&self) -> std::time::SystemTime {
+    pub fn counter_since(&self) -> std::time::SystemTime {
         self.counters.since
     }
 

@@ -171,10 +171,10 @@ impl Provider {
             ),
             update_interval: Some(subscription.update_interval),
             refreshing: load.refresh.is_some(),
-            refresh_operation_id: load
-                .refresh
-                .and_then(RefreshState::operation_id)
-                .map(|id| id.to_string()),
+            refresh_operation_id: match load.refresh {
+                Some(RefreshState::Manual(id)) => Some(id.to_string()),
+                _ => None,
+            },
             node_count,
             updated_at: load.updated_at.map(timestamp),
             expires_at: load
@@ -365,7 +365,7 @@ impl ProviderApi {
             *flag = Some(Arc::new(AtomicBool::new(enabled)));
         }
         if let Some(supervisor) = self.supervisor.read().as_ref() {
-            supervisor.commands.schedule_changed.notify_one();
+            supervisor.commands.as_ref().schedule_changed.notify_one();
         }
     }
 
@@ -377,7 +377,7 @@ impl ProviderApi {
                 .auto_update
                 .store(previous.load(Ordering::Acquire), Ordering::Release);
         }
-        supervisor.schedule_changed.notify_one();
+        supervisor.as_ref().schedule_changed.notify_one();
         *self.supervisor.write() = Some(AttachedProvider {
             commands: supervisor,
             caches,

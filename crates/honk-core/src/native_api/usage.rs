@@ -36,6 +36,21 @@ fn cutoff(hour: i64) -> i64 {
     hour.saturating_sub(RETENTION_DAYS * DAY)
 }
 
+fn cutoff_days(hour: i64, days: Option<i64>) -> i64 {
+    match days {
+        Some(days) => hour.saturating_sub(days * DAY - HOUR),
+        None => cutoff(hour),
+    }
+}
+
+fn parse_days(value: &str) -> Option<i64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let days = value.parse::<i64>().ok()?;
+    (1..=RETENTION_DAYS).contains(&days).then_some(days)
+}
+
 fn add(total: &mut UsageTotals, delta: UsageTotals, limit: u64) {
     total.upload_bytes = total
         .upload_bytes
@@ -275,13 +290,13 @@ impl Usage {
         state.settle(UsageFlushMode::Blocking).await
     }
 
-    async fn hours(&self, hour: i64) -> anyhow::Result<UsageHours> {
+    async fn hours(&self, hour: i64, days: Option<i64>) -> anyhow::Result<UsageHours> {
+        let since = cutoff_days(hour, days);
         let mut state = self.counters.lock().await;
         let _ = state.settle(UsageFlushMode::Blocking).await;
         let db = Arc::clone(&self.db);
-        let mut hours =
-            tokio::task::spawn_blocking(move || db.usage_hours(cutoff(hour), hour)).await??;
-        for (&hour, &delta) in state.pending.range(cutoff(hour)..=hour) {
+        let mut hours = tokio::task::spawn_blocking(move || db.usage_hours(since, hour)).await??;
+        for (&hour, &delta) in state.pending.range(since..=hour) {
             let total = hours.entry(hour).or_default();
             add(total, delta, i64::MAX as u64);
         }
@@ -326,7 +341,7 @@ async fn query(
     id: &RequestId,
     observed_at: DateTime<Utc>,
 ) -> Result<Response, ApiError> {
-    let query = parse_query(uri, &["granularity", "tz_offset_minutes"], id)?;
+    let query = parse_query(uri, &["granularity", "tz_offset_minutes", "days"], id)?;
     let granularity = query
         .get("granularity")
         .map_or(Some(Granularity::Day), |value| Granularity::parse(value))
@@ -338,6 +353,10 @@ async fn query(
     if !(-840..=840).contains(&minutes) {
         return Err(invalid_query(id));
     }
+    let days = query
+        .get("days")
+        .map(|s| parse_days(s).ok_or_else(|| invalid_query(id)))
+        .transpose()?;
     let usage = usage.ok_or_else(|| {
         error(
             StatusCode::NOT_FOUND,
@@ -355,7 +374,7 @@ async fn query(
         )
     };
     let hours = usage
-        .hours(hour_of(observed_at.timestamp()))
+        .hours(hour_of(observed_at.timestamp()), days)
         .await
         .map_err(|_| unavailable())?;
     let offset = i64::from(minutes) * 60;
@@ -461,7 +480,7 @@ mod tests {
         };
         sample(1).await;
         assert_eq!(
-            usage.hours(0).await.unwrap().get(&0),
+            usage.hours(0, None).await.unwrap().get(&0),
             Some(&totals(0, 0, 1))
         );
         a.tx_bytes.store(u64::MAX, Ordering::Relaxed);
@@ -469,14 +488,14 @@ mod tests {
         b.increment_connections();
         assert_eq!(stats.traffic_totals(), None);
         sample(2).await;
-        assert_eq!(usage.hours(0).await.unwrap()[&0], totals(0, 0, 2));
+        assert_eq!(usage.hours(0, None).await.unwrap()[&0], totals(0, 0, 2));
         a.tx_bytes.store(0, Ordering::Relaxed);
         a.total_connections.store(u64::MAX, Ordering::Relaxed);
         assert_eq!(stats.connection_totals(), None);
         sample(3).await;
         b.add_bytes(7, 11);
         sample(4).await;
-        assert_eq!(usage.hours(0).await.unwrap()[&0], totals(7, 11, 2));
+        assert_eq!(usage.hours(0, None).await.unwrap()[&0], totals(7, 11, 2));
         usage
             .flush(
                 stats.traffic_totals(),
@@ -541,7 +560,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            usage.hours(base).await.unwrap().get(&base),
+            usage.hours(base, None).await.unwrap().get(&base),
             Some(&totals(50, 90, 3)),
             "failed transaction must return the pending delta"
         );
@@ -557,7 +576,10 @@ mod tests {
                 .await,
             Err(CacheDbError::Full)
         ));
-        assert_eq!(usage.hours(base).await.unwrap()[&base], totals(60, 100, 4));
+        assert_eq!(
+            usage.hours(base, None).await.unwrap()[&base],
+            totals(60, 100, 4)
+        );
         {
             let mut flush =
                 std::pin::pin!(usage.flush(Some((1060, 2100)), Some(14), base + 62, at(62)));
@@ -587,7 +609,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            usage.hours(next).await.unwrap(),
+            usage.hours(next, None).await.unwrap(),
             UsageHours::from([(base, totals(65, 106, 5)), (next, totals(7, 6, 2))])
         );
         assert_eq!(
@@ -753,7 +775,65 @@ mod tests {
             usage.flush(Some((3, 5)), Some(0), base, at(1)).await,
             Err(CacheDbError::Budget)
         ));
-        assert_eq!(usage.hours(base).await.unwrap()[&base], totals(3, 5, 0));
+        assert_eq!(
+            usage.hours(base, None).await.unwrap()[&base],
+            totals(3, 5, 0)
+        );
         assert!(db.usage_hours(base, base).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn usage_hours_days_1_bounded_and_strict_parser_rejects_invalid() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = Arc::new(StateDb::open(directory.path()).unwrap());
+        let db = Arc::new(CacheDb::open(Arc::clone(&state)).unwrap());
+        let now_hour = DateTime::parse_from_rfc3339("2026-04-01T12:00:00Z")
+            .unwrap()
+            .timestamp();
+        {
+            let mut conn = state.strict();
+            let tx = conn.transaction().unwrap();
+            for h in 0..(RETENTION_DAYS * 24) {
+                tx.execute(
+                    "INSERT INTO traffic_usage_hourly (bucket_start,upload_bytes,download_bytes,connection_count) VALUES (?1,10,20,1)",
+                    [now_hour - h * HOUR],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let usage = Usage::new(db, Some((0, 0)), Some(0), now_hour, Instant::now());
+        let one_day = body(&usage, "granularity=hour&days=1", now_hour).await;
+        assert_eq!(one_day["retention_days"], RETENTION_DAYS);
+        assert_eq!(one_day["buckets"].as_array().unwrap().len(), 24);
+        let two_days = body(&usage, "granularity=hour&days=2", now_hour).await;
+        assert_eq!(two_days["retention_days"], RETENTION_DAYS);
+        assert_eq!(two_days["buckets"].as_array().unwrap().len(), 48);
+        let all_days = body(&usage, "granularity=hour&days=90", now_hour).await;
+        assert_eq!(all_days["retention_days"], RETENTION_DAYS);
+        assert_eq!(all_days["buckets"].as_array().unwrap().len(), 90 * 24);
+
+        let now = DateTime::from_timestamp(now_hour, 0).unwrap();
+        let id = RequestId("usage".into());
+        for invalid in [
+            "days=",
+            "days=0",
+            "days=91",
+            "days=+1",
+            "days=-1",
+            "days=%201",
+            "days=abc",
+        ] {
+            let uri: Uri = format!("{PATH}?{invalid}").parse().unwrap();
+            assert_eq!(
+                query(Some(&usage), &uri, &id, now)
+                    .await
+                    .unwrap_err()
+                    .into_response()
+                    .status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {invalid}"
+            );
+        }
     }
 }

@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 #[derive(Debug, thiserror::Error)]
 #[error("routing.rules[{rule}]: more than {limit} domain predicates after deduplication")]
-pub(crate) struct DomainLimit {
+pub struct DomainLimit {
     pub(crate) rule: usize,
     pub(crate) limit: usize,
 }

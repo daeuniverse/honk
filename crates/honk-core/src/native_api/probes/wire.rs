@@ -1,4 +1,7 @@
 use super::*;
+pub(super) use crate::native_api::diagnostic_dial::bounded;
+pub(in crate::native_api) use crate::native_api::diagnostic_dial::pinned_operation;
+use crate::native_api::diagnostic_dial::{DialClassification, classify_dial_error};
 use futures::StreamExt;
 use honk_outbound::proxy::{PacketOutbound as _, TcpOutbound as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -176,21 +179,6 @@ pub(super) async fn execute(
     cleanup
 }
 
-pub(super) async fn bounded<T>(
-    deadline: Instant,
-    mut cancel: watch::Receiver<bool>,
-    future: impl Future<Output = T>,
-) -> std::io::Result<T> {
-    if *cancel.borrow() {
-        return Err(std::io::ErrorKind::Interrupted.into());
-    }
-    tokio::select! {
-        biased;
-        _ = cancel.changed() => Err(std::io::ErrorKind::Interrupted.into()),
-        result = tokio::time::timeout_at(deadline, future) => result.map_err(|_| std::io::ErrorKind::TimedOut.into()),
-    }
-}
-
 pub(super) struct AttemptOutcome {
     pub(super) sample: Option<ProbeMeasurement>,
     pub(super) completed: bool,
@@ -215,23 +203,13 @@ impl AttemptOutcome {
                 cleanup: Ok(()),
             },
             Err(error) => {
-                let io = error
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-                    .map(std::io::Error::kind);
-                let reason = if honk_outbound::util::has_socket_protection_error(&error) {
-                    "local_refusal"
-                } else if io == Some(std::io::ErrorKind::Interrupted) && *cancel.borrow() {
-                    "cancelled"
-                } else if io == Some(std::io::ErrorKind::TimedOut) && Instant::now() >= deadline {
-                    "deadline"
-                } else if honk_outbound::proxy::dial_failure_scope(error.as_ref())
-                    == honk_outbound::proxy::DialFailureScope::LocalRejection
-                    || io == Some(std::io::ErrorKind::Interrupted)
-                {
-                    "local_refusal"
-                } else {
-                    "probe_failed"
+                let reason = match classify_dial_error(&error, deadline, cancel) {
+                    DialClassification::Cancelled => "cancelled",
+                    DialClassification::Deadline => "deadline",
+                    DialClassification::ProtocolUnsupported | DialClassification::LocalRefusal => {
+                        "local_refusal"
+                    }
+                    DialClassification::Timeout | DialClassification::Failed => "probe_failed",
                 };
                 Self {
                     sample: None,
@@ -256,17 +234,6 @@ impl AttemptOutcome {
             cleanup: Ok(()),
         }
     }
-}
-pub(in crate::native_api) async fn pinned_operation<T>(
-    runtime: &honk_outbound::runtime::NodeRuntime,
-    generation: &OutboundRuntimeRegistry,
-    pins: honk_outbound::runtime::PinnedServers,
-    operation: impl Future<Output = anyhow::Result<T>>,
-) -> anyhow::Result<T> {
-    let operation = std::pin::pin!(operation);
-    runtime
-        .scope_tasks(generation.scope_server_pins(pins, operation))
-        .await
 }
 
 async fn attempt_wire(

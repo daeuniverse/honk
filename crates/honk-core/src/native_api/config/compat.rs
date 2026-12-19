@@ -16,7 +16,7 @@ impl From<crate::native_api::AdmissionProfile> for CompatProfile {
 
 fn restart(setting: &str, profile: CompatProfile) -> Option<bool> {
     match setting {
-        "global.log_file" | "global.udp_check_dns" => None,
+        "global.log_file" | "global.udp_check_dns" | "global.tcp_check_url" => None,
         "experimental.native_api.enabled"
         | "experimental.native_api.config_write"
         | "experimental.native_api.password_auth"
@@ -33,8 +33,7 @@ fn restart(setting: &str, profile: CompatProfile) -> Option<bool> {
         {
             Some(true)
         }
-        "global.tcp_check_url"
-        | "global.shutdown_wait_connections"
+        "global.shutdown_wait_connections"
         | "global.utls_imitate"
         | "global.disable_waiting_network"
         | "global.allow_insecure"

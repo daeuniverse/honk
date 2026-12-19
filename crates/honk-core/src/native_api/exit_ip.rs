@@ -1,6 +1,10 @@
 //! Explicit egress diagnostics. Only the I/O is cancellable; the worker owns cleanup and capacity.
 use super::{
-    ApiError, ErrorCode, NativeState, body, config, probes, security::RequestRate, types::RequestId,
+    ApiError, ErrorCode, NativeState, body, config,
+    diagnostic_dial::{self, DialClassification},
+    probes,
+    security::RequestRate,
+    types::RequestId,
 };
 use crate::marked_http;
 use axum::{
@@ -319,10 +323,15 @@ async fn capture(state: &NativeState, query: &Query) -> Result<Plan, ApiError> {
 }
 async fn interrupt<T>(
     deadline: Instant,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
     future: impl Future<Output = T>,
 ) -> Result<T, Failure> {
-    tokio::select! { biased; _ = cancel.wait_for(|v| *v) => Err(Failure::Cancelled), _ = tokio::time::sleep_until(deadline) => Err(Failure::Timeout), out = future => Ok(out) }
+    diagnostic_dial::bounded(deadline, cancel, future)
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::Interrupted => Failure::Cancelled,
+            _ => Failure::Timeout,
+        })
 }
 async fn run(
     state: &NativeState,
@@ -507,7 +516,15 @@ async fn exchange(
         Err(reason) => Err(reason),
         Ok(Err(error)) => {
             *fact = PhysicalSocketError::extract(error.as_ref());
-            Err(dial_error(&error))
+            Err(
+                match diagnostic_dial::classify_dial_error(&error, by, &cancel) {
+                    DialClassification::ProtocolUnsupported => Failure::ProtocolUnsupported,
+                    DialClassification::LocalRefusal => Failure::LocalRefusal,
+                    DialClassification::Cancelled => Failure::Cancelled,
+                    DialClassification::Deadline | DialClassification::Timeout => Failure::Timeout,
+                    DialClassification::Failed => Failure::DialFailed,
+                },
+            )
         }
         Ok(Ok(stream)) => {
             let client = service
@@ -534,31 +551,6 @@ async fn exchange(
     };
     guard.close().await?;
     Ok(result)
-}
-fn dial_error(e: &anyhow::Error) -> Failure {
-    use honk_outbound::proxy::{
-        DialFailureScope, MissingProtocolHandler, TunnelUnsupported, dial_failure_scope,
-    };
-    if e.chain()
-        .any(|e| e.is::<MissingProtocolHandler>() || e.is::<TunnelUnsupported>())
-    {
-        Failure::ProtocolUnsupported
-    } else if dial_failure_scope(e.as_ref()) == DialFailureScope::LocalRejection
-        || e.chain().any(|cause| {
-            cause
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(honk_outbound::util::socket_protection_refused)
-        })
-    {
-        Failure::LocalRefusal
-    } else if e.chain().any(|e| {
-        e.downcast_ref::<std::io::Error>()
-            .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut)
-    }) {
-        Failure::Timeout
-    } else {
-        Failure::DialFailed
-    }
 }
 fn trace(reply: marked_http::Reply, index: usize) -> Result<IpAddr, Failure> {
     if marked_http::followed_redirect(reply.status) {

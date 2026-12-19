@@ -1,16 +1,5 @@
 use super::*;
 
-tokio::task_local! { static AUTOMATIC: bool; }
-
-// JoinSet children do not inherit their parent's task-local admission scope.
-fn spawn_probe<F: Future<Output = ()> + Send + 'static>(
-    set: &mut tokio::task::JoinSet<()>,
-    work: F,
-) {
-    let automatic = AUTOMATIC.try_with(|value| *value).unwrap_or(false);
-    set.spawn(AUTOMATIC.scope(automatic, work));
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HealthMode {
     Running,
@@ -174,7 +163,13 @@ impl Drop for HealthLoopGuard {
 
 impl AliveDialerSet {
     pub fn acquire_health_probe(&self) -> Result<HealthProbePermit<'_>, HealthCheckError> {
-        let automatic = AUTOMATIC.try_with(|value| *value).unwrap_or(false);
+        self.acquire_health_probe_for(false)
+    }
+
+    pub(super) fn acquire_health_probe_for(
+        &self,
+        automatic: bool,
+    ) -> Result<HealthProbePermit<'_>, HealthCheckError> {
         let cancel = self.admit_health_probe(automatic)?;
         Ok(HealthProbePermit {
             alive: self,
@@ -413,7 +408,7 @@ impl AliveDialerSet {
                         let this = Arc::clone(self);
                         let prober = Arc::clone(prober);
                         let cancel = cancel.clone();
-                        spawn_probe(&mut workers, async move {
+                        workers.spawn(async move {
                             this.probe_failed_route(prober.as_ref(), ticket, deadline, cancel)
                                 .await;
                         });
@@ -426,7 +421,7 @@ impl AliveDialerSet {
                 let Some(node) = nodes.next() else {
                     break;
                 };
-                spawn_probe(&mut workers, node);
+                workers.spawn(node);
                 prefer_route = true;
             }
             match workers.join_next().await {
@@ -439,12 +434,22 @@ impl AliveDialerSet {
 
     /// Revisit failed routes and dead protocol families between full cycles.
     /// The delay between configured health sweeps need not delay recovery.
+    #[cfg(test)]
     pub(crate) async fn run_recovery_check_cycle_concurrent(
         self: &Arc<Self>,
         timeout: Duration,
         concurrency: usize,
     ) {
-        let Ok(permit) = self.acquire_health_probe() else {
+        self.run_recovery_cycle(timeout, concurrency, false).await;
+    }
+
+    async fn run_recovery_cycle(
+        self: &Arc<Self>,
+        timeout: Duration,
+        concurrency: usize,
+        automatic: bool,
+    ) {
+        let Ok(permit) = self.acquire_health_probe_for(automatic) else {
             return;
         };
         let nodes: Vec<_> = self
@@ -672,7 +677,7 @@ impl AliveDialerSet {
                     let this = Arc::clone(self);
                     let url = url.clone();
                     let cancel = cancel.clone();
-                    spawn_probe(&mut join_set, async move {
+                    join_set.spawn(async move {
                         this.probe_url_in(
                             &member.tag,
                             member.leaf,
@@ -703,8 +708,13 @@ impl AliveDialerSet {
         }
     }
 
-    async fn probe_woken_custom_url_group(self: &Arc<Self>, group: &str, timeout: Duration) {
-        let Ok(permit) = self.acquire_health_probe() else {
+    async fn probe_woken_custom_url_group(
+        self: &Arc<Self>,
+        group: &str,
+        timeout: Duration,
+        automatic: bool,
+    ) {
+        let Ok(permit) = self.acquire_health_probe_for(automatic) else {
             return;
         };
         let cancel = permit.cancellation();
@@ -727,23 +737,35 @@ impl AliveDialerSet {
         timeout: Duration,
         concurrency: usize,
     ) {
-        self.run_cycle(timeout, concurrency, false).await;
+        self.run_cycle_for(timeout, concurrency, false, false).await;
     }
 
+    #[cfg(test)]
     pub(super) async fn run_cycle(
         self: &Arc<Self>,
         timeout: Duration,
         concurrency: usize,
         score_only: bool,
     ) {
-        let Ok(permit) = self.acquire_health_probe() else {
+        self.run_cycle_for(timeout, concurrency, score_only, false)
+            .await;
+    }
+
+    async fn run_cycle_for(
+        self: &Arc<Self>,
+        timeout: Duration,
+        concurrency: usize,
+        score_only: bool,
+        automatic: bool,
+    ) {
+        let Ok(permit) = self.acquire_health_probe_for(automatic) else {
             return;
         };
         let mut cancel = permit.cancellation();
         let wave = self.open_score_wave(true);
         cancel.score_wave = Some(wave.clone());
         if !score_only || self.check_url_ips.read().is_empty() {
-            self.refresh_check_ips().await;
+            self.refresh_check_ips_in(&cancel).await;
         }
 
         let nodes: Vec<_> = self
@@ -842,7 +864,7 @@ impl AliveDialerSet {
         };
         drop(control);
         let this = Arc::clone(self);
-        tokio::spawn(AUTOMATIC.scope(true, async move {
+        tokio::spawn(async move {
             let mut emergency_workers = tokio::task::JoinSet::new();
             let stagger_max = std::cmp::min(interval / 4, Duration::from_secs(5));
             let jitter = Duration::from_millis(
@@ -870,7 +892,9 @@ impl AliveDialerSet {
                 }
                 if !*automatic.borrow_and_update() {
                     while let Some(result) = emergency_workers.join_next().await {
-                        if result.is_err() { this.health_worker_failed(); }
+                        if result.is_err() {
+                            this.health_worker_failed();
+                        }
                     }
                     this.health_control.lock().auto_parked = true;
                     this.health_changed.notify_waiters();
@@ -888,8 +912,9 @@ impl AliveDialerSet {
                         break;
                     };
                     let this = Arc::clone(&this);
-                    spawn_probe(&mut emergency_workers, async move {
-                        this.probe_woken_custom_url_group(&group, timeout).await;
+                    emergency_workers.spawn(async move {
+                        this.probe_woken_custom_url_group(&group, timeout, true)
+                            .await;
                     });
                 }
                 tokio::select! {
@@ -916,8 +941,8 @@ impl AliveDialerSet {
                                 }
                             }
                             let this = Arc::clone(&this);
-                            spawn_probe(&mut emergency_workers, async move {
-                                if let Ok(permit) = this.acquire_health_probe() {
+                            emergency_workers.spawn(async move {
+                                if let Ok(permit) = this.acquire_health_probe_for(true) {
                                     let cancel = permit.cancellation();
                                     this.probe_node_in(id, timeout, &cancel).await;
                                     if this.take_trigger_custom_urls(id) {
@@ -933,20 +958,18 @@ impl AliveDialerSet {
                             });
                         }
                     }
-                    _ = this.score_wake.notified() => { this.run_cycle(timeout, concurrency, true).await; }
+                    _ = this.score_wake.notified() => {
+                        this.run_cycle_for(timeout, concurrency, true, true).await;
+                    }
                     _ = ticker.tick() => {
-                        #[cfg(test)]
-                        this.automatic_ticks.fetch_add(1, Ordering::Relaxed);
-                        this.run_health_check_cycle_concurrent(timeout, concurrency).await;
+                        this.run_cycle_for(timeout, concurrency, false, true).await;
                     }
                     _ = recovery_ticker.tick() => {
-                        #[cfg(test)]
-                        this.automatic_ticks.fetch_add(1, Ordering::Relaxed);
-                        this.run_recovery_check_cycle_concurrent(timeout, concurrency).await;
+                        this.run_recovery_cycle(timeout, concurrency, true).await;
                     }
                 }
             }
-        }))
+        })
     }
 }
 

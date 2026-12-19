@@ -92,8 +92,12 @@ fn restart_flags_follow_the_real_effective_value_classifier() {
                 effective: crate::resolved_log_file_path(&old, override_path),
                 cli_override: override_path.map(Path::to_path_buf),
             };
-            let changes =
-                crate::control::reload::restart_required_fields(&old, &new, &files, &Default::default());
+            let changes = crate::control::reload::restart_required_fields(
+                &old,
+                &new,
+                &files,
+                &Default::default(),
+            );
             assert!(
                 changes.iter().map(|field| field.path).eq(changed),
                 "{profile:?}: {setting}: {changes:?}"
@@ -165,13 +169,6 @@ fn restart_flags_follow_the_real_effective_value_classifier() {
                 Some("global.so_mark_from_dae"),
             ),
             ("shutdown_wait_connections", "true", "false", true, None),
-            (
-                "tcp_check_url",
-                "a.test, b.test",
-                "a.test, c.test",
-                false,
-                None,
-            ),
             ("mptcp", "true", "false", false, None),
         ] {
             let config = |v| format!("global {{ {key}: {v} }}");
@@ -192,6 +189,16 @@ fn restart_flags_follow_the_real_effective_value_classifier() {
                 override_path,
                 override_path.is_none().then_some("global.log_file"),
                 embedded.then_some(None),
+            );
+        }
+        for (target, changed) in [("a.test, c.test", false), ("c.test, b.test", true)] {
+            check(
+                "global { tcp_check_url: a.test, b.test }",
+                &format!("global {{ tcp_check_url: {target} }}"),
+                "global.tcp_check_url",
+                None,
+                changed.then_some("global.tcp_check_url"),
+                Some(None),
             );
         }
         for (target, changed) in [("a.test, 192.0.2.2", true), ("z.test, 192.0.2.1", false)] {

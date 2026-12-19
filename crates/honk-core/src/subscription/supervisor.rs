@@ -30,19 +30,17 @@ pub(crate) struct SubscriptionMergeReply {
     pub(crate) rejection: Option<&'static str>,
 }
 
-#[cfg(feature = "native-api")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RefreshState {
     Automatic,
     Manual(uuid::Uuid),
 }
 
-#[cfg(feature = "native-api")]
-impl RefreshState {
-    pub(crate) fn operation_id(self) -> Option<uuid::Uuid> {
+impl std::fmt::Display for RefreshState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Automatic => None,
-            Self::Manual(id) => Some(id),
+            Self::Automatic => f.write_str("automatic"),
+            Self::Manual(id) => write!(f, "manual:{id}"),
         }
     }
 }
@@ -53,12 +51,9 @@ fn log_fetch_failure(
     code: &'static str,
     failure: Option<&FetchFailure>,
 ) {
-    #[cfg(feature = "native-api")]
     let os_error = failure
         .and_then(|f| f.socket_error)
-        .map(|s| crate::native_api::logs::os_error_code(s.os_error));
-    #[cfg(not(feature = "native-api"))]
-    let os_error: Option<&str> = None;
+        .map(|s| crate::logging::os_error_code(s.os_error));
     warn!(
         subscription = %subscription,
         cause = %error,
@@ -80,7 +75,6 @@ pub(crate) struct ProviderLoad {
     pub(crate) rejection: Option<&'static str>,
     /// Classified fetch diagnostics associated with the current load error, when available.
     pub(crate) fetch: Option<FetchFailure>,
-    #[cfg(feature = "native-api")]
     pub(crate) refresh: Option<RefreshState>,
 }
 
@@ -90,15 +84,20 @@ pub(crate) enum RefreshRefusal {
     /// No supervised worker owns the provider.
     NotRefreshable,
     /// A refresh is in flight or the provider's worker spec is changing.
-    Busy(
-        #[cfg_attr(
-            not(feature = "native-api"),
-            allow(dead_code, reason = "only native-api reports the competing operation id")
-        )]
-        Option<uuid::Uuid>,
-    ),
+    Busy(Option<uuid::Uuid>),
     /// The refresh queue is full or the supervisor has stopped.
     Unavailable,
+}
+
+impl std::fmt::Display for RefreshRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotRefreshable => f.write_str("provider is not refreshable"),
+            Self::Busy(Some(id)) => write!(f, "provider refresh already running ({id})"),
+            Self::Busy(None) => f.write_str("provider refresh already running"),
+            Self::Unavailable => f.write_str("subscription supervisor unavailable"),
+        }
+    }
 }
 
 /// Receives the lifecycle of one explicit provider refresh, so the supervisor
@@ -137,6 +136,7 @@ type Observations = Arc<ProviderStatus>;
 
 pub(crate) struct ProviderStatus {
     pub(crate) auto_update: Arc<AtomicBool>,
+    pub(crate) schedule_changed: tokio::sync::Notify,
     loads: parking_lot::RwLock<HashMap<uuid::Uuid, ObservedProvider>>,
 }
 
@@ -361,7 +361,6 @@ impl Flight {
 
 struct SupervisorState {
     manager: Arc<SubscriptionManager>,
-    schedule_changed: Arc<tokio::sync::Notify>,
     auto_schedule_active: bool,
     auto_stop: watch::Sender<bool>,
     store: Option<SubscriptionStore>,
@@ -390,11 +389,11 @@ impl SupervisorState {
     ) -> Self {
         Self {
             manager,
-            schedule_changed: Arc::default(),
             auto_schedule_active: true,
             auto_stop: watch::channel(false).0,
             observations: Arc::new(ProviderStatus {
                 auto_update,
+                schedule_changed: tokio::sync::Notify::new(),
                 loads: Default::default(),
             }),
             store,
@@ -439,29 +438,28 @@ impl SupervisorState {
         let id = flight.authorized.subscription.id;
         self.pending.push_back(id);
         let entry = self.flights.entry(id).insert_entry(flight);
-        #[cfg(feature = "native-api")]
-        {
-            let flight = entry.get();
-            let state = flight
-                .operation
-                .as_ref()
-                .map_or(RefreshState::Automatic, |op| {
-                    RefreshState::Manual(op.operation_id())
-                });
-            Self::mark_refresh(&self.observations, &flight.authorized, Some(state));
-        }
+        let flight = entry.get();
+        let state = flight
+            .operation
+            .as_ref()
+            .map_or(RefreshState::Automatic, |op| {
+                RefreshState::Manual(op.operation_id())
+            });
+        Self::mark_refresh(&self.observations, &flight.authorized, Some(state));
         if let Some(op) = &entry.get().operation {
             op.accept(id);
         }
     }
 
-    #[cfg(feature = "native-api")]
     fn mark_refresh(
         observations: &Observations,
         authorized: &AuthorizedSubscription,
         refresh: Option<RefreshState>,
     ) {
-        if let Some(row) = observations.loads.write().get_mut(&authorized.subscription.id)
+        if let Some(row) = observations
+            .loads
+            .write()
+            .get_mut(&authorized.subscription.id)
             && row.authorized.revision == authorized.revision
         {
             row.load.refresh = refresh;
@@ -470,7 +468,6 @@ impl SupervisorState {
 
     fn take_flight(&mut self, id: uuid::Uuid) -> Option<Flight> {
         let flight = self.flights.remove(&id)?;
-        #[cfg(feature = "native-api")]
         Self::mark_refresh(&self.observations, &flight.authorized, None);
         Some(flight)
     }
@@ -636,7 +633,6 @@ impl SupervisorState {
                         .then_some("publication_degraded"),
                     rejection: None,
                     fetch: None,
-                    #[cfg(feature = "native-api")]
                     refresh: None,
                 };
                 &fallback
@@ -760,7 +756,6 @@ impl SupervisorState {
         });
     }
 
-    #[cfg(feature = "native-api")]
     async fn set_active(&mut self, active: bool, merges: &mpsc::Sender<ControlCommand>) {
         if self.auto_schedule_active == active {
             return;
@@ -881,7 +876,6 @@ impl SupervisorState {
         self.providers.clear();
         self.pending.clear();
         for (_, flight) in self.flights.drain() {
-            #[cfg(feature = "native-api")]
             Self::mark_refresh(&self.observations, &flight.authorized, None);
             if let Some(operation) = flight.operation {
                 operation.finish(
@@ -904,24 +898,23 @@ impl SupervisorState {
         mut commands: mpsc::Receiver<SupervisorCommand>,
         merge_tx: mpsc::Sender<ControlCommand>,
     ) {
-        let changed = Arc::clone(&self.schedule_changed);
+        let observations = Arc::clone(&self.observations);
         loop {
             self.start_pending(MAX_ACTIVE_FETCHES);
             let next = (self.auto_schedule_active
                 && self.observations.auto_update.load(Ordering::Acquire))
-                .then(|| {
-                    self.providers
-                        .values()
-                        .filter_map(|provider| match provider.schedule {
-                            ProviderSchedule::RefreshEligible(next) => next,
-                            ProviderSchedule::Deferred => None,
-                        })
-                        .min()
-                })
-                .flatten();
+            .then(|| {
+                self.providers
+                    .values()
+                    .filter_map(|provider| match provider.schedule {
+                        ProviderSchedule::RefreshEligible(next) => next,
+                        ProviderSchedule::Deferred => None,
+                    })
+                    .min()
+            })
+            .flatten();
             tokio::select! {
                 command = commands.recv() => match command {
-                    #[cfg(feature = "native-api")]
                     Some(SupervisorCommand::SetActive(active, done)) => {
                         self.set_active(active, &merge_tx).await;
                         let _ = done.send(());
@@ -988,7 +981,7 @@ impl SupervisorState {
                     },
                     None => {}
                 },
-                _ = changed.notified() => {},
+                _ = observations.schedule_changed.notified() => {},
                 _ = async { tokio::time::sleep_until(next.unwrap()).await }, if next.is_some() => {
                     #[cfg(test)]
                     crate::test_support::autonomous_turn();
@@ -1013,7 +1006,6 @@ impl SupervisorState {
 // ponytail: only 16 commands can queue; box refresh payloads if this bound grows.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SupervisorCommand {
-    #[cfg(feature = "native-api")]
     SetActive(bool, oneshot::Sender<()>),
     Reconcile {
         authorized: Vec<AuthorizedSubscription>,
@@ -1054,8 +1046,6 @@ impl From<(Subscription, Box<dyn RefreshReport>)> for SupervisorCommand {
 #[derive(Clone)]
 pub(crate) struct SubscriptionSupervisorHandle {
     pub(crate) command_tx: mpsc::Sender<SupervisorCommand>,
-    #[cfg(feature = "native-api")]
-    pub(crate) schedule_changed: Arc<tokio::sync::Notify>,
     observations: Observations,
 }
 
@@ -1066,7 +1056,6 @@ impl AsRef<ProviderStatus> for SubscriptionSupervisorHandle {
 }
 
 impl SubscriptionSupervisorHandle {
-    #[cfg(feature = "native-api")]
     pub(crate) async fn set_active(&self, active: bool) -> anyhow::Result<()> {
         let (done, wait) = oneshot::channel();
         self.command_tx
@@ -1112,8 +1101,6 @@ pub(crate) struct SubscriptionSupervisor {
     prepared: Option<SupervisorState>,
     startup_diagnostics: Option<DiagnosticBuckets>,
     observations: Observations,
-    #[cfg(feature = "native-api")]
-    schedule_changed: Arc<tokio::sync::Notify>,
     command_tx: Option<mpsc::Sender<SupervisorCommand>>,
     task: Option<JoinHandle<()>>,
 }
@@ -1167,8 +1154,6 @@ impl SubscriptionSupervisor {
 
         Ok(Self {
             observations: Arc::clone(&state.observations),
-            #[cfg(feature = "native-api")]
-            schedule_changed: Arc::clone(&state.schedule_changed),
             prepared: Some(state),
             startup_diagnostics: Some(startup_diagnostics),
             command_tx: None,
@@ -1214,8 +1199,6 @@ impl SubscriptionSupervisor {
     pub(crate) fn handle(&self) -> SubscriptionSupervisorHandle {
         SubscriptionSupervisorHandle {
             observations: Arc::clone(&self.observations),
-            #[cfg(feature = "native-api")]
-            schedule_changed: Arc::clone(&self.schedule_changed),
             command_tx: self
                 .command_tx
                 .as_ref()

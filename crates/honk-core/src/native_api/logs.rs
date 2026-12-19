@@ -4,7 +4,7 @@ use std::{
     fmt,
     sync::{
         Arc, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::SystemTime,
 };
@@ -36,60 +36,7 @@ pub(super) const MAX_RECORDS: usize = 512;
 const WITHHELD: &str = "[message withheld: not audited for native disclosure]";
 const LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
 
-const DIAL_TARGET: &str = "honk_core::control::connection";
-const DIAL_COOLDOWN_NS: u64 = 500_000_000;
-static NEXT_DIAL_AUDIT: AtomicU64 = AtomicU64::new(0);
-
-fn dial_audit_at(now: u64, next: &AtomicU64, protocol: &'static str, error: &anyhow::Error) {
-    let deadline = next.load(Ordering::Relaxed);
-    if now < deadline
-        || next
-            .compare_exchange(
-                deadline,
-                now.saturating_add(DIAL_COOLDOWN_NS),
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            )
-            .is_err()
-    {
-        return;
-    }
-    let socket = honk_outbound::socket_error::PhysicalSocketError::extract(error.as_ref());
-    let reason = if socket.is_some() {
-        "os_error"
-    } else {
-        match error
-            .downcast_ref::<std::io::Error>()
-            .map(std::io::Error::kind)
-        {
-            Some(std::io::ErrorKind::TimedOut) => "timeout",
-            Some(std::io::ErrorKind::ConnectionRefused) => "refused",
-            _ => "dial_failed",
-        }
-    };
-    tracing::debug!(target: DIAL_TARGET, protocol, reason, os_error = socket.map(|s| os_error_code(s.os_error)), message = "Outbound dial failed");
-}
-
-pub(crate) fn audit_dial_failure(protocol: &'static str, error: &anyhow::Error) {
-    use nix::sys::time::TimeValLike;
-    if let Ok(now) = nix::time::clock_gettime(nix::time::ClockId::CLOCK_MONOTONIC) {
-        dial_audit_at(
-            now.num_nanoseconds() as u64,
-            &NEXT_DIAL_AUDIT,
-            protocol,
-            error,
-        );
-    }
-}
-
-pub(crate) fn os_error_code(error: honk_outbound::socket_error::SocketOsError) -> &'static str {
-    use honk_outbound::socket_error::SocketOsError::*;
-    match error {
-        PermissionDenied => "permission_denied",
-        NetworkUnreachable => "network_unreachable",
-        HostUnreachable => "host_unreachable",
-    }
-}
+use crate::logging::DIAL_TARGET;
 
 #[derive(serde::Serialize)]
 struct LogRecord {
@@ -486,6 +433,8 @@ const RELOAD_TARGET: &str = "honk_core::control::reload::transaction";
 const PACKET_TARGET: &str = "honk_core::control::packet_endpoint";
 const EMBED_TARGET: &str = "honk_core::embed";
 const TUN_TARGET: &str = "honk_core::tun::linux";
+const TUN_QUEUE_TARGET: &str = "honk_core::tun::multiqueue::queue";
+const TUN_SETUP_TARGET: &str = "honk_core::tun::setup";
 const TUNNEL_TARGET: &str = "honk_core::embed::tunnel";
 
 fn audit_labels(target: &str, field: &str) -> &'static [&'static str] {
@@ -594,6 +543,12 @@ fn audited_message(message: &str) -> Option<&'static str> {
         "Packet endpoint worker failed" => Some("Packet endpoint worker failed"),
         "Embedded engine operation failed" => Some("Embedded engine operation failed"),
         "TUN owner failed closed" => Some("TUN owner failed closed"),
+        "TUN handoff reached capacity" => Some("TUN handoff reached capacity"),
+        "TUN capture guards, policy rules and setup receipt retained; inspect and remove them before restarting" => {
+            Some(
+                "TUN capture guards, policy rules and setup receipt retained; inspect and remove them before restarting",
+            )
+        }
         "Embedded tunnel state changed" => Some("Embedded tunnel state changed"),
         _ => None,
     }
@@ -638,6 +593,11 @@ impl Projection {
                 message == "Embedded engine operation failed" && self.labels.contains_key("stage")
             }
             TUN_TARGET => message == "TUN owner failed closed",
+            TUN_QUEUE_TARGET => message == "TUN handoff reached capacity",
+            TUN_SETUP_TARGET => {
+                message
+                    == "TUN capture guards, policy rules and setup receipt retained; inspect and remove them before restarting"
+            }
             TUNNEL_TARGET => message == "Embedded tunnel state changed",
             _ => false,
         };

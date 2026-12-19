@@ -237,7 +237,6 @@ impl SupervisorState {
             error: None,
             rejection: None,
             fetch: None,
-            #[cfg(feature = "native-api")]
             refresh: load.refresh,
         };
         Some(count)

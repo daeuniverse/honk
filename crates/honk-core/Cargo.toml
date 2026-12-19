@@ -18,13 +18,12 @@ bench = false
 honk-config.workspace = true
 honk-dns.workspace = true
 honk-matcher.workspace = true
-honk-ebpf-common.workspace = true
+honk-ebpf-common = { workspace = true, default-features = false }
 honk-datapath.workspace = true
 honk-netstack.workspace = true
 honk-outbound.workspace = true
 honk-nfqueue = { workspace = true, optional = true }
 
-aya-obj.workspace = true
 # eBPF (optional; enable with the `ebpf` feature)
 aya = { workspace = true, optional = true }
 aya-log = { workspace = true, optional = true }
@@ -123,10 +122,13 @@ nix = { workspace = true, features = ["event"] }
 crossbeam-utils = "0.8.23"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+aya-obj.workspace = true
+honk-ebpf-common = { workspace = true, features = ["ebpf-types"] }
 honk-xsk.workspace = true
 libsystemd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+aya-ebpf-bindings.workspace = true
 honk-io = { workspace = true, features = ["uring-test-support"] }
 
 [features]
@@ -163,7 +165,6 @@ flate2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 honk-outbound = { workspace = true, features = ["quic-test-support"] }
-aya-ebpf-bindings.workspace = true
 # Independent Shadowsocks AEAD key schedule in the full-cone fixtures.
 md-5.workspace = true
 sha1.workspace = true

@@ -24,9 +24,8 @@ pub(crate) use db::DbStore;
 pub(crate) use startup::DatabaseStartup;
 
 /// Revision fence taken before a candidate is validated and checked again on commit.
-#[allow(clippy::large_enum_variant)] // one per source for a single write
 pub(crate) enum Pin {
-    File(SourceFile),
+    File(Box<SourceFile>),
     Revision(Arc<DbStore>, db::RevisionPin),
 }
 
@@ -75,9 +74,8 @@ impl Pin {
 }
 
 /// A creation holds the original entry fence and, for files, the child's directory FD.
-#[allow(clippy::large_enum_variant)] // one per creation in blocking work
 pub(super) enum IncludeParent {
-    File(SourceFile, super::config_write::Target),
+    File(Box<SourceFile>, super::config_write::Target),
     Db(Arc<DbStore>, db::RevisionPin),
 }
 
@@ -186,7 +184,9 @@ impl SourceStore {
 
     pub(crate) fn pin(&self, path: &Path) -> Result<Pin, WriteError> {
         match self {
-            Self::File(_) => SourceFile::open(path, MAX_SOURCE_BYTES).map(Pin::File),
+            Self::File(_) => SourceFile::open(path, MAX_SOURCE_BYTES)
+                .map(Box::new)
+                .map(Pin::File),
             Self::Db(db) => db.pin(path).map(|pin| Pin::Revision(Arc::clone(db), pin)),
         }
     }

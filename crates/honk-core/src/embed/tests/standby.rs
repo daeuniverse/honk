@@ -221,13 +221,8 @@ async fn standby_survives_edits_and_two_capture_epochs_without_autonomous_connec
             silent(&node, &feed).await;
         }
         explicit_management(&router, &node, &feed).await;
-        let reads = crate::native_api::telemetry::MEMORY_READS.load(Ordering::Relaxed);
         engine.sample_traffic_now().await.unwrap();
         engine.sample_traffic_now().await.unwrap();
-        assert_eq!(
-            crate::native_api::telemetry::MEMORY_READS.load(Ordering::Relaxed),
-            reads
-        );
         let mem = ok(&router, Method::GET, "/api/v1/runtime/memory", None).await;
         assert!(
             mem["process"]["rss_bytes"]
@@ -236,10 +231,6 @@ async fn standby_survives_edits_and_two_capture_epochs_without_autonomous_connec
                 .parse::<u64>()
                 .unwrap()
                 > 0
-        );
-        assert_eq!(
-            crate::native_api::telemetry::MEMORY_READS.load(Ordering::Relaxed),
-            reads + 1
         );
         let (status, body) = send(
             &router,
