@@ -396,11 +396,13 @@ struct MultiFixture {
     stats: Arc<StatsManager>,
     fatal: mpsc::Receiver<PendingUdpFatal>,
     tc_mut_calls: Arc<AtomicUsize>,
+    retire_batch_sizes: Arc<Mutex<Vec<usize>>>,
 }
 
 impl MultiFixture {
     fn new(mock: MockEbpfBackend) -> Self {
         let tc_mut_calls = Arc::clone(&mock.tc_mut_calls);
+        let retire_batch_sizes = Arc::clone(&mock.retire_batch_sizes);
         let backend: Arc<RwLock<Box<dyn crate::ebpf::PolicyBackend>>> =
             Arc::new(RwLock::new(Box::new(mock)));
         let stats = Arc::new(StatsManager::new());
@@ -417,6 +419,7 @@ impl MultiFixture {
             stats,
             fatal,
             tc_mut_calls,
+            retire_batch_sizes,
         }
     }
 
@@ -470,6 +473,17 @@ impl MultiFixture {
             HeldVerdict::test(id, started_at, Arc::clone(&self.sink)),
             started_at,
         )
+    }
+
+    async fn conn_state(&self, key: FlowKey) -> Option<u8> {
+        self.backend
+            .read()
+            .await
+            .tc()
+            .unwrap()
+            .conn_state_lookup(&key.tuples())
+            .unwrap()
+            .map(|s| s.state)
     }
 }
 
@@ -935,6 +949,263 @@ async fn commit_pump_panic_aborts_armed_cells_releases_lock_wakes_waiters_and_dr
         }
         fixture.pending.shutdown_commit_pump().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn cancel_all_racing_with_commit_pump_never_triggers_false_state_mismatch() {
+    let keys: Vec<_> = (0..10u16).map(|i| flow_key(41000 + i)).collect();
+    let mut mock = MockEbpfBackend::new();
+    for (i, &key) in keys.iter().enumerate() {
+        seed_pending(&mut mock, key, 80 + i as u32);
+    }
+    let mut fixture = MultiFixture::new(mock);
+    let mut flows = keys
+        .iter()
+        .enumerate()
+        .map(|(i, &key)| fixture.add(key, 80 + i as u32, i as u64 + 1, Instant::now()));
+    let [
+        (l0, id0),
+        (l1, id1),
+        (l2, id2),
+        (l3, id3),
+        (l4, id4),
+        (l5, id5),
+    ] = std::array::from_fn(|_| flows.next().unwrap());
+    let _unarmed: Vec<_> = flows.collect();
+
+    let reader = fixture.backend.read().await;
+    let ops = async {
+        tokio::join!(biased;
+            fixture.pending.activate_direct(id0, l0, 0x1200),
+            fixture.pending.activate_direct(id1, l1, 0x1200),
+            fixture.pending.activate_proxy(id2, &l2, 4, 0),
+            fixture.pending.activate_proxy(id3, &l3, 4, 0),
+            fixture.pending.block(id4, l4),
+            fixture.pending.block(id5, l5),
+        )
+    };
+    tokio::pin!(ops);
+    assert!(futures::poll!(&mut ops).is_pending());
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let cancel_all = tokio::spawn({
+        let p = Arc::clone(&fixture.pending);
+        async move {
+            p.cancel_all().await;
+            p.wait_empty().await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    drop(reader);
+
+    let (r0, r1, r2, r3, r4, r5) = ops.await;
+    for res in [r0, r1, r2, r3, r4, r5] {
+        res.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(2), cancel_all)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        fixture.fatal.try_recv().is_err(),
+        "lock-rechecked cancel_all must never produce false fatal StateMismatch"
+    );
+    assert_eq!(*fixture.retire_batch_sizes.lock(), vec![4]);
+    let expected = [
+        Some(UdpDecisionState::None as u8),
+        Some(UdpDecisionState::None as u8),
+        Some(UdpDecisionState::Proxy as u8),
+        Some(UdpDecisionState::Proxy as u8),
+        Some(UdpDecisionState::Block as u8),
+        Some(UdpDecisionState::Block as u8),
+        None,
+        None,
+        None,
+        None,
+    ];
+    for (&key, expected) in keys.iter().zip(expected) {
+        assert_eq!(fixture.conn_state(key).await, expected);
+    }
+    fixture.pending.shutdown_commit_pump().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_all_and_watchdog_batch_retirements_and_drain_under_contention() {
+    // Subtest A: watchdog_tick drains 64 pre-scheduled tokens then 64 overdue cells in 2 batches.
+    // Subtest B: cancel_all blocks on contended ebpf W so wait_empty finishes without watchdog.
+    for (contended, port_base, token_base) in [(false, 42000u16, 100u32), (true, 43000, 300)] {
+        let mut mock = MockEbpfBackend::new();
+        for i in 0..128u16 {
+            seed_pending(&mut mock, flow_key(port_base + i), token_base + i as u32);
+        }
+        let mut fixture = MultiFixture::new(mock);
+        let started_at = if contended {
+            Instant::now()
+        } else {
+            Instant::now() - HARD_HOLD_TIMEOUT - Duration::from_millis(10)
+        };
+        let _leases: Vec<_> = (0..64u16)
+            .map(|i| {
+                fixture.add(
+                    flow_key(port_base + i),
+                    token_base + i as u32,
+                    i as u64 + 1,
+                    started_at,
+                )
+            })
+            .collect();
+        for i in 64..128u16 {
+            fixture.pending.schedule_cleanup(CleanupRequest::Token {
+                key: flow_key(port_base + i),
+                decision_token: token_base + i as u32,
+            });
+        }
+        if contended {
+            let writer = fixture.backend.write().await;
+            let drain = tokio::spawn({
+                let p = Arc::clone(&fixture.pending);
+                async move {
+                    p.cancel_all().await;
+                    p.wait_empty().await;
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!drain.is_finished());
+            drop(writer);
+            tokio::time::timeout(Duration::from_secs(2), drain)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(fixture.pending.is_empty());
+        } else {
+            fixture.pending.watchdog_tick().await;
+            assert!(fixture.pending.scheduled_cleanups.lock().is_empty());
+        }
+        assert_eq!(*fixture.retire_batch_sizes.lock(), vec![64, 64]);
+        assert_eq!(fixture.sink.lock().len(), 64);
+        assert!(fixture.fatal.try_recv().is_err());
+    }
+
+    // Subtest C: Flow StateMismatch remains fatal while Token StateMismatch stays non-fatal.
+    let (flow_k, token_k) = (flow_key(44001), flow_key(44002));
+    let mut mock = MockEbpfBackend::new();
+    for (key, token) in [(flow_k, 501), (token_k, 502)] {
+        mock.udp_conn_state_store(
+            &key.tuples(),
+            &retained(token, UdpDecisionState::Proxy, ROUTING_META_FLAG_PUBLISHED),
+        )
+        .unwrap();
+    }
+    let mut fixture = MultiFixture::new(mock);
+    fixture.pending.schedule_cleanup(CleanupRequest::Token {
+        key: token_k,
+        decision_token: 502,
+    });
+    fixture.pending.drain_scheduled_cleanups().await;
+    assert!(fixture.fatal.try_recv().is_err());
+    assert_eq!(
+        fixture.conn_state(token_k).await,
+        Some(UdpDecisionState::Proxy as u8)
+    );
+
+    let (_lease, flow_id) = fixture.add(flow_k, 501, 1, Instant::now());
+    fixture
+        .pending
+        .schedule_cleanup(CleanupRequest::Flow(flow_id));
+    fixture.pending.drain_scheduled_cleanups().await;
+    assert_eq!(
+        fixture.fatal.try_recv().unwrap().operation,
+        "abort pending flow"
+    );
+}
+
+#[tokio::test]
+async fn watchdog_tick_drains_full_scheduled_cleanups_before_expiring_overdue_cells() {
+    let overdue_key = flow_key(45000);
+    let mut mock = MockEbpfBackend::new();
+    seed_pending(&mut mock, overdue_key, 9001);
+    let mut fixture = MultiFixture::new(mock);
+    let overdue = Instant::now() - HARD_HOLD_TIMEOUT - Duration::from_millis(10);
+    let _lease = fixture.add(overdue_key, 9001, 1, overdue);
+
+    for i in 0..MAX_SCHEDULED_CLEANUPS {
+        fixture.pending.schedule_cleanup(CleanupRequest::Token {
+            key: FlowKey::new(
+                SocketAddr::from((
+                    [192, 0, 2, 1 + (i / 4096) as u8],
+                    10_000 + (i % 4096) as u16,
+                )),
+                "198.51.100.20:443".parse().unwrap(),
+            ),
+            decision_token: 10_000 + i as u32,
+        });
+    }
+    assert_eq!(
+        fixture.pending.scheduled_cleanups.lock().len(),
+        MAX_SCHEDULED_CLEANUPS
+    );
+
+    fixture.pending.watchdog_tick().await;
+    assert!(
+        fixture.fatal.try_recv().is_err(),
+        "draining full scheduled_cleanups before expiring overdue cells must avoid fatal maxlen overflow"
+    );
+    assert!(fixture.pending.scheduled_cleanups.lock().is_empty());
+    assert_eq!(*fixture.sink.lock(), vec![TestVerdict::Drop { id: 1 }]);
+    assert_eq!(fixture.conn_state(overdue_key).await, None);
+    assert_eq!(
+        *fixture.retire_batch_sizes.lock(),
+        vec![1024, 1024, 1024, 1024, 1]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_all_and_wait_empty_wait_for_inflight_cancel_unarmed_retirement_and_verdict_drop() {
+    let key = identity(91, 0).key;
+    let mut mock = MockEbpfBackend::new();
+    seed_pending(&mut mock, key, 91);
+    let (hook, entered_rx, release_tx) = pause_gate();
+    mock.nfqueue_hooks.lock().on_retire_batch = Some(hook);
+    let mut fixture = MultiFixture::new(mock);
+    let (_lease, id) = fixture.add(key, 91, 1, Instant::now());
+
+    let cancel_task = tokio::spawn({
+        let p = Arc::clone(&fixture.pending);
+        async move { p.cancel(id).await }
+    });
+    tokio::time::timeout(Duration::from_secs(1), entered_rx)
+        .await
+        .expect("cancel_unarmed must enter backend retirement")
+        .unwrap();
+    assert!(matches!(
+        &*fixture.pending.matching_cell(id).unwrap().state.lock(),
+        CellState::Dead { .. }
+    ));
+
+    let drain_task = tokio::spawn({
+        let p = Arc::clone(&fixture.pending);
+        async move {
+            p.cancel_all().await;
+            p.wait_empty().await;
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !drain_task.is_finished(),
+        "cancel_all + wait_empty must not return before in-flight cancel_unarmed finishes retirement and drops guards"
+    );
+    assert!(fixture.sink.lock().is_empty());
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), drain_task)
+        .await
+        .expect("drain must wake once cancel_unarmed finishes")
+        .unwrap();
+    assert_eq!(*fixture.sink.lock(), vec![TestVerdict::Drop { id: 1 }]);
+    assert_eq!(fixture.conn_state(key).await, None);
+    cancel_task.await.unwrap().unwrap();
+    assert!(fixture.pending.is_empty());
+    assert!(fixture.fatal.try_recv().is_err());
 }
 
 #[tokio::test]

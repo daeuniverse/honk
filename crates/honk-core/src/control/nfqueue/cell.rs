@@ -237,6 +237,19 @@ pub(super) enum CleanupRequest {
     Token { key: FlowKey, decision_token: u32 },
 }
 
+impl CleanupRequest {
+    pub(super) fn retire_request(self) -> crate::ebpf::RetireRequest<'static> {
+        let (key, token, incarnation) = match self {
+            Self::Flow(id) => (id.tuples(), id.owner.token, id.owner.incarnation()),
+            Self::Token {
+                key,
+                decision_token,
+            } => (key.tuples(), decision_token, None),
+        };
+        crate::ebpf::RetireRequest::pending_udp(key, token, incarnation)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RetainedState {
     Pending,

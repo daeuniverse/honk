@@ -1,6 +1,21 @@
 use super::*;
 
+pub(super) struct CleanupGuard<'a>(&'a PendingUdpVerdicts);
+
+impl Drop for CleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.active_cleanups.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.empty.notify_waiters();
+        }
+    }
+}
+
 impl PendingUdpVerdicts {
+    pub(super) fn enter_cleanup(&self) -> CleanupGuard<'_> {
+        self.active_cleanups.fetch_add(1, Ordering::Relaxed);
+        CleanupGuard(self)
+    }
+
     pub(super) fn retire_staged_flow(
         &self,
         identity: PendingUdpIdentity,
@@ -16,38 +31,114 @@ impl PendingUdpVerdicts {
         );
     }
 
-    /// `None` means the pending owner is settled; `Some` is the backend's refusal.
-    pub(super) fn retire_pending(
+    pub(super) fn retire_pending_batch(
         &self,
         backend: &mut dyn crate::ebpf::PolicyBackend,
-        request: CleanupRequest,
-    ) -> Result<Option<UdpDecisionCommitResult>, PendingUdpDecisionError> {
+        requests: &[crate::ebpf::RetireRequest<'_>],
+    ) -> Result<Vec<crate::ebpf::RetireOutcome>, PendingUdpDecisionError> {
         let backend = backend
             .tc_mut()
             .map_err(|error| self.fatal_error("retire pending flow", format!("{error:#}")))?;
-        let (key, token, incarnation) = match request {
-            CleanupRequest::Flow(identity) => (
-                identity.tuples(),
-                identity.owner.token,
-                identity.owner.incarnation(),
-            ),
-            CleanupRequest::Token {
-                key,
-                decision_token,
-            } => (key.tuples(), decision_token, None),
-        };
-        match blocking_section(|| crate::ebpf::retire_pending(backend, key, token, incarnation)) {
-            Ok(crate::ebpf::RetireOutcome::ConnRetired) => Ok(None),
-            Ok(outcome) if outcome.settled() => Ok(None),
-            Ok(crate::ebpf::RetireOutcome::Done(refusal)) => Ok(Some(refusal)),
-            Ok(crate::ebpf::RetireOutcome::NotRun) => Err(self.fatal_error(
+        let mut outcomes = vec![crate::ebpf::RetireOutcome::NotRun; requests.len()];
+        blocking_section(|| backend.retire_batch(requests, &mut outcomes)).map_err(|error| {
+            self.fatal_error("retire pending flow", format!("{:#}", error.source))
+        })?;
+        Ok(outcomes)
+    }
+
+    pub(super) fn classify_retire_outcome(
+        &self,
+        outcome: crate::ebpf::RetireOutcome,
+        is_flow: bool,
+    ) -> Result<(), PendingUdpDecisionError> {
+        use crate::ebpf::RetireOutcome::{ConnRetired, Done, NotRun};
+        use UdpDecisionCommitResult::*;
+        match outcome {
+            ConnRetired | Done(Applied | Missing | Superseded) => Ok(()),
+            Done(TokenMismatch) => {
+                self.record_commit_mismatch(TokenMismatch);
+                Err(PendingUdpDecisionError::StaleIdentity)
+            }
+            Done(StateMismatch) if is_flow => Err(self.fatal_error(
+                "abort pending flow",
+                "backend left Pending while retaining a non-pending token state".into(),
+            )),
+            Done(StateMismatch) => Ok(()),
+            NotRun => Err(self.fatal_error(
                 "retire pending flow",
                 "backend omitted retirement outcome".into(),
             )),
-            Err(error) => {
-                Err(self.fatal_error("retire pending flow", format!("{:#}", error.source)))
+        }
+    }
+
+    async fn retire_cleanup_batch(
+        &self,
+        batch: &[CleanupRequest],
+        blocking: bool,
+    ) -> Option<(Vec<CleanupRequest>, Vec<(CleanupRequest, Arc<FlowCell>)>)> {
+        let mut backend = if blocking {
+            self.ebpf.write().await
+        } else {
+            self.ebpf.try_write().ok()?
+        };
+        let _cleanup = self.enter_cleanup();
+        let (mut settled, mut armed) = (Vec::with_capacity(batch.len()), Vec::new());
+        let (mut items, mut requests) = (
+            Vec::with_capacity(batch.len()),
+            Vec::with_capacity(batch.len()),
+        );
+        for &req in batch {
+            match req {
+                CleanupRequest::Flow(id) => {
+                    if let Some(cell) = self
+                        .cells
+                        .get(&id.key)
+                        .filter(|entry| entry.value().identity == id)
+                        .map(|entry| Arc::clone(entry.value()))
+                    {
+                        let mut state = cell.state.lock();
+                        match &mut *state {
+                            CellState::Pending { armed: true, .. } => {
+                                drop(state);
+                                armed.push((req, cell));
+                                continue;
+                            }
+                            CellState::Pending { verdicts, .. } => {
+                                let verdicts = std::mem::take(verdicts);
+                                *state = CellState::dead();
+                                drop(state);
+                                cell.changed.notify_waiters();
+                                requests.push(req.retire_request());
+                                items.push(Some((id, verdicts)));
+                            }
+                            _ => drop(state),
+                        }
+                    }
+                    settled.push(req);
+                }
+                CleanupRequest::Token { .. } => {
+                    requests.push(req.retire_request());
+                    items.push(None);
+                    settled.push(req);
+                }
             }
         }
+        let outcomes = (!requests.is_empty())
+            .then(|| self.retire_pending_batch(backend.as_mut(), &requests).ok())
+            .flatten();
+        drop(backend);
+        let mut outcomes = outcomes.map(Vec::into_iter);
+        for item in items {
+            let outcome = outcomes.as_mut().and_then(Iterator::next);
+            let is_flow = item.is_some();
+            if let Some((id, verdicts)) = item {
+                self.retire_staged_flow(id, verdicts);
+            }
+            if let Some(outcome) = outcome {
+                let _ = self.classify_retire_outcome(outcome, is_flow);
+            }
+        }
+        Some((settled, armed))
     }
 
     pub(in crate::control) async fn run_watchdog(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
@@ -68,76 +159,76 @@ impl PendingUdpVerdicts {
     pub(super) async fn watchdog_tick(&self) {
         self.drain_scheduled_cleanups().await;
         let now = Instant::now();
-        let mut overdue = Vec::new();
-        let mut expired = Vec::new();
+        let (mut overdue, mut expired) = (Vec::new(), Vec::new());
         for entry in &self.cells {
-            let cell = Arc::clone(entry.value());
-            let state = cell.state.lock();
-            match &*state {
-                CellState::Pending {
-                    started_at,
-                    armed: false,
-                    ..
-                } if now.saturating_duration_since(*started_at) >= HARD_HOLD_TIMEOUT => {
-                    overdue.push(cell.identity);
-                }
-                CellState::Pending { .. } => {}
-                terminal
-                    if terminal
-                        .terminal_expiry()
-                        .is_some_and(|expiry| expiry <= now) =>
-                {
-                    expired.push((*entry.key(), Arc::clone(&cell)));
-                }
-                _ => {}
+            let state = entry.value().state.lock();
+            if let CellState::Pending {
+                started_at,
+                armed: false,
+                ..
+            } = &*state
+                && now.saturating_duration_since(*started_at) >= HARD_HOLD_TIMEOUT
+            {
+                overdue.push(Arc::clone(entry.value()));
+            } else if state.terminal_expiry().is_some_and(|expiry| expiry <= now) {
+                expired.push((*entry.key(), Arc::clone(entry.value())));
             }
         }
-        for identity in overdue {
-            let _ = self.cancel_unarmed(identity).await;
+        for cell in overdue {
+            let _ = self.expire_unarmed_pending(&cell);
         }
         for (key, cell) in expired {
             self.remove_if_expired(key, &cell, now);
         }
+        self.drain_scheduled_cleanups().await;
         self.notify_empty_if_needed();
     }
 
     pub(super) async fn drain_scheduled_cleanups(&self) {
+        self.drain_scheduled_cleanups_inner(false).await;
+    }
+
+    async fn drain_scheduled_cleanups_inner(&self, blocking: bool) {
         let _drainer = self.cleanup_drainer.lock().await;
+        let mut deferred = HashSet::new();
         loop {
-            let request = self.scheduled_cleanups.lock().iter().next().copied();
-            let Some(request) = request else {
+            let batch: Vec<_> = self
+                .scheduled_cleanups
+                .lock()
+                .iter()
+                .copied()
+                .filter(|request| !deferred.contains(request))
+                .take(crate::ebpf::RETIRE_BATCH_CAPACITY)
+                .collect();
+            if batch.is_empty() {
                 self.notify_empty_if_needed();
                 return;
-            };
-            let retry = match request {
-                CleanupRequest::Flow(identity) => match self.cancel_unarmed(identity).await {
-                    Ok(()) | Err(PendingUdpDecisionError::StaleIdentity) => false,
-                    Err(PendingUdpDecisionError::ArmedInProgress) => true,
-                    Err(PendingUdpDecisionError::ReservedDirectMark) => unreachable!(),
-                    Err(PendingUdpDecisionError::Fatal(_)) => false,
-                },
-                CleanupRequest::Token { .. } => {
-                    let result = {
-                        let Ok(mut backend) = self.ebpf.try_write() else {
-                            return;
-                        };
-                        self.retire_pending(backend.as_mut(), request)
-                    };
-                    if let Ok(Some(refusal)) = result {
-                        self.record_commit_mismatch(refusal);
-                    }
-                    false
-                }
-            };
-            if retry {
-                return;
             }
-            self.scheduled_cleanups.lock().remove(&request);
+            let Some((settled, armed)) = self.retire_cleanup_batch(&batch, blocking).await else {
+                return;
+            };
+            if !settled.is_empty() {
+                let mut scheduled = self.scheduled_cleanups.lock();
+                for request in settled {
+                    scheduled.remove(&request);
+                }
+            }
             self.notify_empty_if_needed();
+            if armed.is_empty() {
+                continue;
+            }
+            if blocking {
+                for (_, cell) in armed {
+                    self.wait_armed(&cell).await;
+                }
+            } else {
+                deferred.extend(armed.into_iter().map(|(request, _)| request));
+            }
         }
     }
 
     pub(super) fn expire_unarmed_pending(&self, cell: &FlowCell) -> PendingUdpDecisionError {
+        let _cleanup = self.enter_cleanup();
         let identity = cell.identity;
         let verdicts = {
             let mut state = cell.state.lock();
@@ -152,14 +243,14 @@ impl PendingUdpVerdicts {
             }
             let verdicts = std::mem::take(verdicts);
             *state = CellState::dead();
+            self.schedule_cleanup(CleanupRequest::Token {
+                key: identity.key,
+                decision_token: identity.owner.token,
+            });
             verdicts
         };
         cell.changed.notify_waiters();
         self.retire_staged_flow(identity, verdicts);
-        self.schedule_cleanup(CleanupRequest::Token {
-            key: identity.key,
-            decision_token: identity.owner.token,
-        });
         PendingUdpDecisionError::StaleIdentity
     }
 
@@ -391,7 +482,10 @@ impl PendingUdpVerdicts {
     }
 
     pub(in crate::control) fn is_empty(&self) -> bool {
-        self.cells.is_empty() && self.scheduled_cleanups.lock().is_empty() && self.commits.is_idle()
+        self.cells.is_empty()
+            && self.scheduled_cleanups.lock().is_empty()
+            && self.commits.is_idle()
+            && self.active_cleanups.load(Ordering::Acquire) == 0
     }
 
     pub(in crate::control) async fn wait_empty(&self) {
@@ -401,32 +495,34 @@ impl PendingUdpVerdicts {
     pub(in crate::control) async fn cancel_all(&self) {
         self.admission.close_and_wait().await;
         loop {
-            self.drain_scheduled_cleanups().await;
-            let mut pending = Vec::new();
-            let mut armed = Vec::new();
-            let mut terminal = Vec::new();
+            let (mut pending, mut armed) = (Vec::new(), Vec::new());
             for entry in &self.cells {
-                let cell = Arc::clone(entry.value());
+                let cell = entry.value();
                 match &*cell.state.lock() {
-                    CellState::Pending { armed: true, .. } => armed.push(Arc::clone(&cell)),
-                    CellState::Pending { armed: false, .. } => pending.push(cell.identity),
-                    _ => terminal.push((cell.identity.key, Arc::clone(&cell))),
+                    CellState::Pending { armed: true, .. } => armed.push(Arc::clone(cell)),
+                    CellState::Pending { armed: false, .. } => {
+                        pending.push(CleanupRequest::Flow(cell.identity));
+                    }
+                    _ => {}
                 }
             }
-            for identity in pending {
-                let _ = self.cancel(identity).await;
-            }
-            for (key, cell) in terminal {
-                self.remove_cell_now(key, &cell);
-            }
-            if armed.is_empty() {
-                break;
-            }
+            let mut recheck = !armed.is_empty();
             for cell in armed {
                 self.wait_armed(&cell).await;
             }
+            for chunk in pending.chunks(crate::ebpf::RETIRE_BATCH_CAPACITY) {
+                if let Some((_, late_armed)) = self.retire_cleanup_batch(chunk, true).await {
+                    recheck |= !late_armed.is_empty();
+                    for (_, cell) in late_armed {
+                        self.wait_armed(&cell).await;
+                    }
+                }
+            }
+            if !recheck {
+                break;
+            }
         }
-        self.drain_scheduled_cleanups().await;
+        self.drain_scheduled_cleanups_inner(true).await;
         let leftovers: Vec<_> = self
             .cells
             .iter()

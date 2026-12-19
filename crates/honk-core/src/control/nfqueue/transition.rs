@@ -163,7 +163,8 @@ impl PendingUdpVerdicts {
             CellState::Pending { started_at, .. } => *started_at + HARD_HOLD_TIMEOUT,
             _ => return Ok(()),
         };
-        let (verdicts, mismatch) = {
+        let _cleanup;
+        let (verdicts, outcome) = {
             let mut backend = match tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 self.ebpf.write(),
@@ -173,49 +174,37 @@ impl PendingUdpVerdicts {
                 Ok(backend) => backend,
                 Err(_) => return Err(self.expire_unarmed_pending(&cell)),
             };
-            let mut state = cell.state.lock();
-            let CellState::Pending {
-                started_at,
-                armed,
-                verdicts,
-                ..
-            } = &mut *state
-            else {
-                return Ok(());
+            _cleanup = self.enter_cleanup();
+            let verdicts = {
+                let mut state = cell.state.lock();
+                match &mut *state {
+                    CellState::Pending { armed: true, .. } => {
+                        return Err(PendingUdpDecisionError::ArmedInProgress);
+                    }
+                    CellState::Pending { started_at, .. }
+                        if started_at.elapsed() >= HARD_HOLD_TIMEOUT =>
+                    {
+                        drop(state);
+                        drop(backend);
+                        return Err(self.expire_unarmed_pending(&cell));
+                    }
+                    CellState::Pending { verdicts, .. } => {
+                        let verdicts = std::mem::take(verdicts);
+                        *state = CellState::dead();
+                        verdicts
+                    }
+                    _ => return Ok(()),
+                }
             };
-            if *armed {
-                return Err(PendingUdpDecisionError::ArmedInProgress);
-            }
-            if started_at.elapsed() >= HARD_HOLD_TIMEOUT {
-                drop(state);
-                drop(backend);
-                return Err(self.expire_unarmed_pending(&cell));
-            }
-            let mismatch = self.retire_pending(backend.as_mut(), CleanupRequest::Flow(identity))?;
-            if let Some(refusal) = mismatch {
-                self.record_commit_mismatch(refusal);
-            }
-            let verdicts = std::mem::take(verdicts);
-            *state = CellState::dead();
-            (verdicts, mismatch)
+            cell.changed.notify_waiters();
+            let req = CleanupRequest::Flow(identity).retire_request();
+            (
+                verdicts,
+                self.retire_pending_batch(backend.as_mut(), &[req]),
+            )
         };
-        cell.changed.notify_waiters();
         self.retire_staged_flow(identity, verdicts);
-        match mismatch {
-            Some(UdpDecisionCommitResult::TokenMismatch) => {
-                Err(PendingUdpDecisionError::StaleIdentity)
-            }
-            Some(UdpDecisionCommitResult::StateMismatch) => Err(self.fatal_error(
-                "abort pending flow",
-                "backend left Pending while retaining a non-pending token state".into(),
-            )),
-            None => Ok(()),
-            Some(
-                UdpDecisionCommitResult::Applied
-                | UdpDecisionCommitResult::Missing
-                | UdpDecisionCommitResult::Superseded,
-            ) => unreachable!("successful abort results are not mismatches"),
-        }
+        self.classify_retire_outcome(outcome?[0], true)
     }
 
     pub(super) async fn wait_armed(&self, cell: &FlowCell) {
