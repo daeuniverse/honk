@@ -376,9 +376,15 @@ impl ScoreFlow {
         self.scopes.first().is_some_and(|a| a.calibration.is_some())
     }
     pub fn rate(&self, sample: [Option<u64>; 2], distinct: bool, now: Instant) {
+        let host = self
+            .route
+            .context
+            .target
+            .as_ref()
+            .map(ScoreTarget::host_key);
         self.live(|s, id, a| match a.calibration {
             Some(c) if distinct => s.compare_rate(id, c, sample, now),
-            None => s.transfer(id, sample, distinct, now),
+            None => s.transfer_with_host(id, sample, distinct, host, now),
             _ => (),
         });
     }

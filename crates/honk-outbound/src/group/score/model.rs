@@ -50,6 +50,8 @@ pub(in crate::group) struct Member {
     dial_rtt: Option<Duration>,
     rates: [Option<(f64, Instant)>; 2],
     slow_flows: [u8; 2],
+    slow_host: [Option<u64>; 2],
+    last_fast: [Option<Instant>; 2],
     rel: ReliabilityWindow,
     v6_until: Option<Instant>,
     v4_last_ok: Option<Instant>,
@@ -66,6 +68,14 @@ pub(in crate::group) struct Member {
 }
 
 impl Member {
+    fn clear_slow_pair(&mut self) {
+        self.slow_flows = [0; 2];
+        self.slow_host = [None; 2];
+    }
+    fn reset_slow_evidence(&mut self) {
+        self.clear_slow_pair();
+        self.last_fast = [None; 2];
+    }
     pub(in crate::group) fn closed(&self) -> bool {
         self.failures < TRIP
     }
@@ -613,7 +623,7 @@ impl Score {
                     }
                 });
                 m.cluster = cluster;
-                m.slow_flows = [0; 2];
+                m.reset_slow_evidence();
                 (id, m)
             })
             .collect();
@@ -688,7 +698,7 @@ impl Score {
         self.last_wave = None;
         self.pressure_at = None;
         for m in self.members.values_mut() {
-            m.slow_flows = [0; 2];
+            m.reset_slow_evidence();
             m.recovery_ok = 0;
             m.rel = Default::default();
             m.lease = None;
@@ -816,9 +826,12 @@ impl Score {
             self.renew();
             self.fence_pressure(now);
             if let Some(m) = self.winner.and_then(|id| self.members.get_mut(&id)) {
-                m.slow_flows = [0; 2];
+                m.reset_slow_evidence();
                 m.rel = Default::default();
                 m.recovery_ok = 0;
+            }
+            if let Some(m) = to.and_then(|id| self.members.get_mut(&id)) {
+                m.reset_slow_evidence();
             }
             self.counts.ordinary_switch += u64::from(self.winner.is_some());
             self.last_switch = Some(now);
@@ -1280,11 +1293,22 @@ impl Score {
             self.promote(best, ScoreSwitchReason::DialPromotion, now);
         }
     }
+    #[cfg(test)]
     pub(in crate::group) fn transfer(
         &mut self,
         id: Uuid,
         rate: [Option<u64>; 2],
         distinct: bool,
+        now: Instant,
+    ) {
+        self.transfer_with_host(id, rate, distinct, None, now);
+    }
+    pub(super) fn transfer_with_host(
+        &mut self,
+        id: Uuid,
+        rate: [Option<u64>; 2],
+        distinct: bool,
+        host_key: Option<u64>,
         now: Instant,
     ) {
         self.settle_expired_canary(now);
@@ -1293,7 +1317,6 @@ impl Score {
             return;
         };
         let mut quick = false;
-        let mut slow = 0;
         for (i, v) in rate.into_iter().enumerate() {
             let Some(v) = v.map(|v| v as f64) else {
                 continue;
@@ -1305,9 +1328,9 @@ impl Score {
             m.rates[i] = Some((avg, now));
             if fast(v, peak[i]) {
                 quick = true;
+                m.last_fast[i] = Some(now);
                 m.slow_flows[i] = 0;
-            } else {
-                slow |= 1 << i;
+                m.slow_host[i] = None;
             }
         }
         if self.winner != Some(id) {
@@ -1319,24 +1342,38 @@ impl Score {
             }
             return;
         }
-        if !distinct || slow == 0 {
+        if !distinct || rate == [None, None] {
             return;
         }
         if self.slow_trial == Some(id) || self.origin_hold_until.is_some_and(|t| now < t) {
-            m.slow_flows = [0; 2];
+            m.clear_slow_pair();
             if self.slow_trial.take().is_some() {
                 self.hold(now);
             }
             return;
         }
-        let [up, down] = &mut m.slow_flows;
-        *up += slow & 1;
-        *down += slow >> 1;
-        let dirs = u8::from(*up >= 2) | (u8::from(*down >= 2) << 1);
+        let mut dirs = 0;
+        for (i, value) in rate.into_iter().enumerate() {
+            let Some(v) = value else { continue };
+            // A raised threshold can mistake a single origin's rate limit for a slow exit.
+            if v >= 512 * 1024
+                && (m.last_fast[i].is_some_and(|at| now < at + CANARY)
+                    || m.slow_flows[i] != 0 && host_key.is_some() && m.slow_host[i] == host_key)
+            {
+                continue;
+            }
+            if m.slow_flows[i] == 0 {
+                m.slow_host[i] = host_key;
+            }
+            m.slow_flows[i] += 1;
+            if m.slow_flows[i] >= 2 {
+                dirs |= 1 << i;
+            }
+        }
         if dirs == 0 {
             return;
         }
-        m.slow_flows = [0; 2];
+        m.clear_slow_pair();
         if let Some(c) = &self.canary {
             if matches!(c.kind, CanaryKind::Probe) && m.demoted.is_some() {
                 let c = self.canary.take().unwrap();
@@ -1693,6 +1730,29 @@ mod telemetry_tests {
         assert_eq!(s.winner, Some(a));
         s.transfer(a, SLOW, true, t + BACKOFF);
         assert_eq!(s.slow_trial, Some(b));
+    }
+
+    #[test]
+    fn elevated_slow_evidence_never_crosses_tenures_or_resets() {
+        for change in 0..4 {
+            let (mut s, a, b, t) = measured_pair();
+            for id in [a, b] {
+                s.transfer(id, [None, Some(30 << 20)], true, t);
+            }
+            s.transfer_with_host(a, SLOW, true, Some(7), t);
+            assert_eq!(s.members[&a].slow_host, [Some(7), None]);
+            assert_eq!(s.members[&a].last_fast, [None, Some(t)]);
+            match change {
+                0 => s.align_winner(b, t),
+                1 => s.reset_epoch(),
+                2 => s.reload([(a, true, None), (b, true, None)].into_iter(), t),
+                _ => s.network_changed(t),
+            }
+            for id in [a, b] {
+                assert_eq!(s.members[&id].slow_host, [None; 2]);
+                assert_eq!(s.members[&id].last_fast, [None; 2]);
+            }
+        }
     }
 
     #[test]

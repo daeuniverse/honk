@@ -2695,19 +2695,55 @@ fn live_family_avoidance_needs_unanswered_hosts_not_ports_or_refusals() {
 
 #[test]
 fn live_gigabit_cap_and_long_lived_peak() {
-    for (peak, rate, escape) in [(80, 10, false), (50, 3, true)] {
+    for (peak, rate, same_host, escape) in [
+        (80, 10, false, false),
+        (50, 3, false, true),
+        (50, 3, true, false),
+    ] {
         let mut s = Sim::new(2, Tcp);
         let a = s.nodes[0].id;
         s.wave(a, 10, 40);
         s.flow(a).rate([None, Some(peak << 20)], true, s.now);
         s.now += Duration::from_secs(300);
-        for _ in 0..2 {
+        for host in ["site", if same_host { "site" } else { "other" }] {
+            s.ctx.target = Some(ScoreTarget::domain(host, 443));
             s.flow(a).rate([None, Some(rate << 19)], true, s.now);
         }
         assert_eq!(
             s.pick() != Some(a),
             escape,
-            "80 MiB/s must not poison 5 MiB/s; 1.5 MiB/s must still escape"
+            "peak={peak}, same_host={same_host}"
+        );
+    }
+}
+
+#[test]
+fn live_elevated_slow_escape_respects_recent_fast_progress_only_in_its_direction() {
+    for (rate, delay, fast_dir, escape) in [
+        (512 << 10, 29, 1, false),
+        (512 << 10, 30, 1, true),
+        (512 << 10, 1, 0, true),
+        ((512 << 10) - 1, 1, 1, true),
+    ] {
+        let mut s = Sim::new(2, Tcp);
+        let a = s.nodes[0].id;
+        s.wave(a, 10, 40);
+        s.flow(a).rate([None, Some(32 << 20)], true, s.now);
+        s.now += Duration::from_secs(60);
+        let mut fast = [None; 2];
+        fast[fast_dir] = Some(16 << 20);
+        s.flow(a).rate(fast, false, s.now);
+        s.now += Duration::from_secs(delay);
+        for i in 0..2 {
+            if rate >= 512 << 10 && i == 1 {
+                s.ctx.target = Some(ScoreTarget::domain("other", 443));
+            }
+            s.flow(a).rate([None, Some(rate)], true, s.now);
+        }
+        assert_eq!(
+            s.pick() != Some(a),
+            escape,
+            "recent fast guard: rate={rate}, delay={delay}, dir={fast_dir}"
         );
     }
 }
