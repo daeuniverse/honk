@@ -1,129 +1,166 @@
-# honk 示例配置（dae 语法）
+# honk 中文注释示例配置（dae 语法）
 #
-# 说明文档：doc/zh/configuration.md（配置指南）、doc/README.md（设计与字段参考索引）
-# 最小示例见 config.min.dae；生产向完整示例见 config.dae。
+# 三个示例文件的定位：
+# - config.min.dae：最小 TC / --mock-ebpf 快速验证配置（兼容上游 dae 语法）
+# - config.dae：生产向英文模板（Linux 发行版包安装为 /etc/honk/example.dae）
+# - example.dae：本文件，面向中文用户的完整功能指南
+# 文档：doc/zh/how-to-start.md（启动）| doc/zh/configuration.md（配置）| doc/migration/zh/quick-migration.md（迁移）
 
-global {
-    # WAN 接口可填 auto 自动侦测；LAN 接口通常是网桥或其从接口。
-    wan_interface: auto
-    lan_interface: eth0
-
-    log_level: info
-    tproxy_port: 12345
-    # 拨号模式：ip / domain / domain+ / domain++
-    dial_mode: domain
-    allow_insecure: false
-    auto_config_kernel_parameter: true
-    # 运行时状态与相对资源的根目录，须为绝对路径；默认 /var/lib/honk，此处改用旧位置 /var/share/honk
-    data_dir: '/var/share/honk'
-    # 相对日志路径在 data_dir 下解析；留空则只输出到控制台。
-    log_file: 'honk.log'
-    # 订阅正文存入 <data_dir>/state/honk.db，供离线启动恢复（默认开启）；订阅的 cache 为 false 时不保存
-    store_subscribe: true
-    # 持有有歧义 LAN 转发 UDP 首包；默认开启，修改后需重启。
-    nfqueue_enable: true
-
-    # 健康检查：TCP 用 HTTPS 探测，UDP 用 DNS 探测（经节点自身隧道）
-    tcp_check_url: 'https://www.gstatic.com/generate_204'
-    tcp_check_http_method: HEAD
-    udp_check_dns: 'dns.google.com:53,8.8.8.8,2001:4860:4860::8888'
-    check_interval: 30s
-    # 新节点延迟 + tolerance < 当前节点延迟才切换（tolerance 至少 1ms）；
-    # 当前节点无测量结果或因失败降级时不受此限制
-    check_tolerance: 50ms
-    # 预热与拨号预算（详细语义见 doc/zh/configuration.md）：
-    # - 健康探测只测不暖:探测不会给冷节点留下常驻会话,无需担心节点多。
-    # - UDP 预热：每组每 IP 族 top-N 个 UDP 叶子预建会话（单组封顶 3，
-    #   进程总量封顶 4×N；大订阅建议 N=1-3）。
-    # udp_warm_node_count: 3
-    # - 启动裸 TCP 预连接:'auto'(默认,最多 8 个,各组当前选中优先)
-    #   / 0(关闭) / N;AnyTLS/QUIC 与内置 direct/block 自动排除。
-    # preconnect_node_count: 'auto'
-    # 物理代理连接/握手并发上限（默认 64；Ready/已热复用及 direct/block 不占额度）
-    # max_concurrent_dials: 64
-}
-
-# 订阅（可选）：节点只合并进内存、不回写本文件；正文缓存到 <data_dir>/state/honk.db
-# subscription {
-#     mysub: 'https://example.com/subscription'
+# --- 1. datapath 后端选型（省略 datapath 默认使用 TC） ---
+# - TC（默认，下方生效）：通过 global.wan_interface / lan_interface 挂载，需 Linux 6.12+，默认开启 NFQUEUE。
+# - XDP：适合高性能物理 LAN 网关或 Host 出口；须设 nfqueue_enable: false 且留空 lan_interface / wan_interface。
+# - TUN：适合独立三层接管；同样须设 nfqueue_enable: false 且留空 TC 网卡，IPv4 前置 rp_filter = 0 或 2。
+# 切换时取消下面其中一块的注释即可（详解见 doc/zh/reference/global.md）：
+# datapath {
+#     xdp {
+#         lan: eth1, wg0?        # 物理 LAN 网卡 + 可选原始 IP（WireGuard）辅助 LAN
+#         host: eth0             # 路由器本机出口（切勿将默认路由 WAN 填入 wan）
+#         xsk: auto              # zerocopy（默认，不支持零拷贝的网卡请选 auto 或 copy）
+#     }
+# }
+# datapath {
+#     tun {                      # IPv4 前置条件：sysctl net.ipv4.conf.all.rp_filter = 0 或 2
+#         name: honk0
+#         address4: 198.18.0.1/32
+#         address6: fd00:686f:6e6b:100::1/128
+#         table: 202
+#         rule_priority: 10000   # 占用 10000..=10004 五个连续优先级
+#         capture {
+#             0.0.0.0/0
+#             ::/0
+#         }
+#     }
 # }
 
-# 节点：tag: '分享链接'，或不带 tag 的 '分享链接'；不带 tag 时使用链接内的名称（如 # 后的部分），没有则按协议和主机生成
+# --- 2. 全局设置（global） ---
+global {
+    # TC 网卡：auto 自动跟随最低跃点 IPv4 默认路由；仅路由器接管局域网时取消 lan_interface 注释（勿填 lo/auto）。
+    wan_interface: auto
+    # lan_interface: br-lan
+    log_level: info
+    # 运行时状态目录（须为绝对路径，默认 /var/lib/honk；OpenWrt 建议改为 /etc/honk/data）。
+    data_dir: '/var/lib/honk'
+    # 相对日志路径解析在 data_dir 下；留空则仅输出到控制台。
+    log_file: 'honk.log'
+    # 拨号模式：ip / domain / domain+ / domain++
+    dial_mode: domain
+    # 独立引导解析器（纯 IP:端口，绕过透明拦截，用于解析代理或 DoH 服务器域名）。
+    bootstrap_resolver: '223.5.5.5:53'
+    # 订阅正文缓存至 <data_dir>/state/honk.db 供离线启动恢复（默认 true）。
+    store_subscribe: true
+    # TC 下持有有歧义 LAN 转发 UDP 首包（默认 true，修改需重启；使用 XDP/TUN 时须设为 false）。
+    nfqueue_enable: true
+    # 健康检查：TCP 用 HTTPS 探测，UDP 用 DNS 探测（自定义 udp_check_dns 时须逐项加引号）。
+    tcp_check_url: 'https://www.gstatic.com/generate_204'
+    tcp_check_http_method: HEAD
+    # udp_check_dns: 'dns.google:53', '8.8.8.8', '2001:4860:4860::8888'
+    check_interval: 30s
+    # 预热与拨号并发预算（preconnect_node_count / udp_warm_node_count / max_concurrent_dials）
+    # 默认值已适配大多数场景；大订阅调优见 doc/zh/reference/global.md。
+}
+
+# --- 3. 节点（node）与订阅（subscription） ---
+# 节点格式：tag: '分享链接' 或直接写 '分享链接'（缺省 tag 时按 #备注 或 协议-主机 命名）。
 node {
     home-socks5: 'socks5://user:pass@gw.example.com:1080'
     ss-node: 'ss://YWVzLTEyOC1nY206cGFzc3dvcmQ=@ss.example.com:8388'
     trojan-ws: 'trojan://secret@trojan.example.com:443?sni=trojan.example.com&type=ws&path=%2Fws&host=trojan.example.com'
     hy2-node: 'hysteria2://secret@hy2.example.com:443?sni=hy2.example.com'
+    # 代理链（2–4 跳，按入口到出口排列）：
+    # via: home-socks5 -> trojan-ws
 }
 
-# 分组
+# 现代订阅块语法：节点仅合并进内存，正文缓存至 <data_dir>/state/honk.db；route 支持 direct / routing / 组名。
+subscription {
+    mysub: 'https://example.com/subscription' {
+        interval: 6h
+        route: direct
+    }
+}
+
+# 可选资源下载统一配置（geodata、Clash UI、订阅默认参数，参考 doc/zh/reference/assets.md）：
+# assets {
+#     route: auto
+#     geodata {
+#         auto_update: true
+#         cron: '0 3 * * *'
+#     }
+# }
+
+# --- 4. 代理组（group） ---
 group {
-    # 也可按 subscription 中冒号左侧的 tag 过滤:
-    # filter: subtag(mysub) && !name(keyword: 'ExpireAt-')
-    # 固定使用组内第一个节点
+    # 手动选择组（selector，取代旧版 fixed(0)）
     manual {
         filter: name('home-socks5')
-        policy: fixed(0)
+        policy: selector
+        default: 'home-socks5'
     }
 
-    # 按延迟自动选择；无存活节点时回退到 manual 组
+    # Score v2 自动选路（policy: score）：基于真实 TCP/UDP 流量健康度自适应择优，无需手调容差；
+    # 默认开启 tcp_udp_affinity（UDP 优先跟随 TCP 胜出节点）；不可用时回退至 manual。
     auto {
-        filter: name(keyword: 'node')
-        policy: min_moving_avg
+        # 也可按订阅 tag 过滤：filter: subtag(mysub) && !name(keyword: 'ExpireAt-')
+        filter: !name('home-socks5')
+        policy: score
         final: manual
     }
 }
 
+# --- 5. 新版 DNS v2 流水线（Tier 2） ---
+# 迁移注意：旧版 routing.request/response 仍兼容，但不可与平铺 routing 或 cache 块混写；
+# 应答 IP 条件请用 resp_ip() 而非 ip()，且显式 cache 块默认 ttl 为 0（遵循上游 TTL）。
 dns {
-    # 省略 bind，只保留透明 :53，避免额外暴露无认证的递归监听器。
-    ipversion_prefer: 4
     use_host: true
-    # 自动推断直连公网路径的 /24；代理上游不会携带生成的 ECS。
-    client_subnet: auto
+    ipversion_prefer: 4
+    # 仅在需要优化 CDN 调度时启用 ECS（向直连上游暴露客户端网段）：client_subnet: auto
+    cache {
+        size: 10000
+    }
     upstream {
-        # 固定 IP 避免 bootstrap 依赖；显式 direct 让国内 CDN 使用直连 ECS。
-        alidns: 'https://223.5.5.5/dns-query?tls_server_name=dns.alidns.com' -> direct
-        # 境外解析使用可代理的 DoH；DoQ/DoH3 也可经代理，但所选节点须支持 UDP。
+        # 上游末尾用 -> 目标 指定出站；注释须单独成行，不可写在条目行尾
+        alidns: 'udp://223.5.5.5:53' -> direct
+        dnspod: 'udp://119.29.29.29:53' -> direct
         googledns: 'https://8.8.8.8/dns-query?tls_server_name=dns.google' -> auto
     }
+    resolver {
+        # 国内直连双上游竞速，并将缓存 TTL 约束在 60–600 秒
+        cn_direct {
+            upstream: fallback(alidns, dnspod, wait: 150ms)
+            ttl: 60..600
+        }
+        # 防污染分流：仅当国内解析返回中国 IP 时采纳，否则回退至代理 DoH
+        smart_cn: fallback(cn_direct, googledns, accept: resp_ip(geoip: cn))
+    }
+    # 可选：添加 node_host 块为订阅节点域名指定直连上游（如 subtag(mysub) -> alidns；目标须指向带 -> direct 的上游，且不可含 ttl 等非直连安全阶段）。
     routing {
-        request {
-            # 已知污染域名直接走代理，其余先取更接近直连出口的应答。
-            qname(geosite: gfw) -> googledns
-            fallback: alidns
-        }
-        response {
-            upstream(googledns) -> accept
-            qname(geosite: private) -> accept
-            ip(geoip: cn) -> accept
-            fallback: googledns
-        }
+        qtype(https, svcb) -> reject(nodata)
+        qname(geosite: category-ads-all) -> reject(nxdomain)
+        qname(geosite: cn) -> cn_direct
+        qname(geosite: geolocation-!cn) -> googledns
+        fallback: smart_cn
     }
 }
 
+# --- 6. 流量路由（routing，按书写顺序首次命中生效，参考 doc/zh/reference/routing.md） ---
 routing {
-    # 本机 DNS/系统服务直连，防止回环
-    pname(dnsmasq, systemd-resolved) && l4proto(udp) && dport(53) -> direct(must)
-    pname(sing-box, mihomo) -> direct(must)
-
-    # 私有与国内 IP 直连
-    # 宽泛私网 must 也会绕过 LAN 私网 DNS；需保留接管时显式加上 && !dport(53)。
-    dip(geoip: private) -> direct(must)
+    # 本机系统与 DNS 服务直连，防止回环
+    pname(NetworkManager, systemd-networkd, systemd-resolved, dnsmasq) -> direct(must)
+    # 私网与组播直连（honk 不会自动注入网关自保规则；&& !dport(53) 保留透明 DNS 接管）
+    dip(geoip: private) && !dport(53) -> direct(must)
+    dip(224.0.0.0/3, 'ff00::/8') -> direct(must)
+    # 国内域名与 IP 直连
+    domain(geosite: private) -> direct
+    domain(geosite: cn) -> direct
     dip(geoip: cn) -> direct
-
-    # 域名规则（按书写顺序匹配，上面的 GeoIP 规则先于这些规则）
-    domain(geosite: geolocation-cn) -> direct
-    domain(suffix: internal.example.com) -> direct
-    domain(geosite: google) -> auto
-
-    # 其余流量
-    fallback: manual
+    # 其余流量走 Score v2 自动组
+    fallback: auto
 }
 
+# --- 7. 控制台 API 与状态持久化（<data_dir>/state/honk.db，参考 doc/zh/reference/experimental.md） ---
 experimental {
     clash_api {
         external_controller: '127.0.0.1:9090'
-        external_ui: 'ui'
+        external_ui: 'zashboard'
         secret: ''
         default_mode: 'Rule'
     }
@@ -132,3 +169,14 @@ experimental {
         store_dns: false
     }
 }
+
+# 可选原生 API 与内置 doona 控制台（需 full / native-ui 构建；修改需重启）：
+# experimental {
+#     native_api {
+#         enabled: true
+#         listen: '127.0.0.1:9527'
+#         password_auth: true
+#         config_write: true
+#         ui: 'embedded'
+#     }
+# }

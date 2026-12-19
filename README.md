@@ -18,11 +18,11 @@ honk follows the design of dae's eBPF datapath and configuration syntax, and of 
 
 ## Capabilities
 
-- Transparent TCP/UDP for LAN-forwarded and host-originated traffic through TC eBPF, `dae0`/`daens`, and compiled routing by default. Explicit [XDP](doc/en/design/datapath.md#full-xdp-startup) or [TUN](doc/en/design/datapath.md#linux-tun-endpoint) backends run Endpoint execution with no automatic fallback.
+- Transparent TCP/UDP for LAN-forwarded and host-originated traffic with three [capture backends](doc/en/reference/global.md#capture-backend-selection) and no automatic fallback: TC eBPF (`dae0`/`daens` and compiled routing, default, Linux 6.12+), explicit XDP (LAN/Host gateway), or TUN (isolated L3 capture).
 - Outbounds include SOCKS5, Shadowsocks/2022, Trojan, AnyTLS, Hysteria2, TUIC, Juicity, VMess, VLESS, single-peer WireGuard, `direct`, and `block`. Trojan, VMess, and VLESS support H2 XHTTP (`packet-up`, `stream-up`, `stream-one`). VMess supports opt-in UDP over TCP (UoT v2). [Proxy chains](doc/en/reference/nodes.md#proxy-chains) (`front -> land`) carry TCP through two to four supported proxies. UDP chains require a compatible prefix and an eligible Trojan, VMess UoT v2, native VLESS or QUIC exit. See [protocol limits](doc/en/reference/nodes.md).
 - Groups: Selector (the default), URLTest, LoadBalance, Fallback, and Score. Score uses business observations and bounded validation; see [group policies](doc/en/reference/groups.md#score-policy). A group [`exit`](doc/en/reference/groups.md#exit) appends a fixed exit to the selected path. Multi-hop UDP follows the same hop requirements as a chain.
-- DNS: UDP, TCP, DoT, DoH, DoQ, and DoH3 upstreams, optionally through a node or group, with routing and caching.
-- Configuration and control: dae syntax, subscriptions, reload, a Clash-compatible REST/WebSocket API, and the `honk-tool` CLI toolbox.
+- DNS: UDP, TCP, DoT, DoH, DoQ, and DoH3 upstreams (optionally routed through a node or group), with [DNS v2 resolver pipelines](doc/en/reference/dns.md) (`resolver`, flat `routing`, `node_host`, `cache {}`) and legacy `request`/`response` compatibility.
+- Configuration and control: dae syntax, subscriptions, reload, a [Native API](doc/en/reference/api.md) with optional embedded doona web UI, a Clash-compatible REST/WebSocket API, and the `honk-tool` CLI toolbox.
 
 There is no FakeIP engine, full mihomo parity, or Windows/macOS datapath.
 
@@ -65,11 +65,16 @@ On Android, [doona for Android](https://github.com/Zakkaus/doona-android) is a V
 
 The [documentation index](doc/README.md) links configuration guides, native and Clash API references, subsystem designs, and operations guides in English, Simplified Chinese, and Traditional Chinese (Taiwan).
 
+- **Quick start & minimal config:** [Startup guide](doc/en/how-to-start.md) and minimal template [config.min.dae](config.min.dae).
+- **Configuration guide & templates:** [Configuration guide](doc/en/configuration.md), production-leaning [config.dae](config.dae), and annotated Chinese template [example.dae](example.dae).
+- **Datapath & DNS v2 references:** [capture backend selection (`tc` / `xdp` / `tun`)](doc/en/reference/global.md#capture-backend-selection) and [DNS v2 resolver pipelines](doc/en/reference/dns.md#resolver-pipelines).
+- **Migration hub:** [Quick Migration Guide](doc/migration/en/quick-migration.md) (from upstream `dae` or older `honk`), [Datapath, DNS v2 & Score v2 upgrade](doc/migration/en/refactor-layer.md), and [datapath backend blocks](doc/migration/en/datapath-v2.md).
+
 ## Versions and compatibility
 
 - Releases follow [SemVer](https://semver.org/) from `v0.1.0`; `-alpha.N`, `-beta.N`, and `-rc.N` tags are prereleases. Before `1.0`, minor releases may change configuration or behaviour; read the release notes before upgrading.
 - Transparent proxying requires root and the required kernel options. The TC backend needs Linux 6.12+, and TC and TUN `host_facts` need bpffs. See the startup guide linked above.
-- Configuration uses [dae syntax](doc/en/configuration.md). See [NFQUEUE operation](doc/en/design/nfqueue.md) and [VLESS migration](doc/en/reference/nodes.md#migration-from-vless_mode) before changing an existing deployment.
+- Configuration uses [dae syntax](doc/en/configuration.md). Before upgrading or changing an existing deployment, start with the [Quick Migration Guide](doc/migration/en/quick-migration.md), and see [Datapath, DNS v2 & Score v2 upgrade](doc/migration/en/refactor-layer.md), [datapath backend blocks](doc/migration/en/datapath-v2.md), [VLESS migration](doc/en/reference/nodes.md#migration-from-vless_mode), and [NFQUEUE operation](doc/en/design/nfqueue.md).
 - The native API uses `/api/v1`; before `1.0` its contract may change in a minor release. `GET /api/v1/version` reports the contract identity.
 
 ## Development

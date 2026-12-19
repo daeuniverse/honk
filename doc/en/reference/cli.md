@@ -646,4 +646,4 @@ The CLI and Clash API share a build-time version. Release builds use the GitHub 
 
 - [Global configuration reference](./global.md)
 - [Experimental configuration reference](./experimental.md)
-- [Clash API reference](./api.md)
+- [API reference (Native & Clash)](./api.md)

@@ -1004,7 +1004,7 @@ DNS 查询、缓存和日志的完整 JSON 响应上限都是 262144 字节。�
 
 名称、类型和过期筛选在快照的字节 admission 与复制之前就完成；没选中的缓存记录不占本次快照预算。负应答优先级和过期筛选使用同一个观测时刻。
 
-每页还带 `usage {entries, entry_capacity}`，描述快照那一刻的整个运行时缓存，不受过滤器影响。`entry_capacity` 是 `max_cache_size` 钳制到 1–100,000 之后的值。两个值都是十进制字符串，在所有分片同时加锁时读取。
+每页还带 `usage {entries, entry_capacity}`，描述快照那一刻的整个运行时缓存，不受过滤器影响。`entry_capacity` 是配置的缓存容量（`dns.cache.size`，或旧版 `dns.max_cache_size`）钳制到 1–100,000 之后的值。两个值都是十进制字符串，在所有分片同时加锁时读取。
 
 同一快照的后续页会重复同样的值。淘汰按分片处理，也受缓存应答字节数限制，所以某个分片可能已经在淘汰，而合计值看起来还有余量。`usage.entries` 还会计入 `total` 不包含的过期记录和非精确 key 记录。
 
@@ -1978,7 +1978,7 @@ honk 不会因为应用需求低就缩小已经学到的窗口，也不会在活
 
 一个节点可以同时计入多个显式原因。瞬时值跟随当前运行时 generation；已排干资源会从下一次快照中消失。
 
-## Related docs
+## 相关文档
 
 - [Experimental 配置](./experimental.md)
 - [NFQUEUE 设计](../design/nfqueue.md)

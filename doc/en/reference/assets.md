@@ -2,24 +2,34 @@
 
 `assets {}` sets download defaults for geodata, the external Clash dashboard, and subscriptions. It also sets the geodata update schedule and checksum verification.
 
+When a state db is active, the built-in `geosite.dat`/`geoip.dat` URLs, daily `0 3 * * *` auto-update (with the native API enabled), and `.sha256sum` checksum verification work out of the box with **no `assets {}` block required**. Add `assets {}` only to override routes (for example, `route: proxy`), URLs, or schedules.
+
 ```dae
 assets {
-    route: routing
+    # Common override: route managed downloads through a group (default: routing).
+    route: proxy
+
     geodata {
-        geosite: 'https://example.org/geosite.dat'
-        geoip: 'https://example.org/geoip.dat'
-        route: direct
-        auto_update: true
-        cron: '0 3 * * *'
-        checksum: true
+        # Optional overrides; omit to inherit assets.route and built-in defaults.
+        # geosite: 'https://example.org/geosite.dat'
+        # geoip: 'https://example.org/geoip.dat'
+        # route: direct
+        # auto_update: true
+        # cron: '0 3 * * *'
+        # checksum: true
     }
+
     ui {
-        url: 'https://example.org/dashboard.zip'
+        # Optional overrides; omit to use the built-in dashboard URL and assets.route.
+        # url: 'https://example.org/dashboard.zip'
+        # route: direct
     }
+
     subscription {
-        ua: 'clash.meta'
-        interval: 6h
-        cache: true
+        # Optional shared defaults for subscription entries.
+        # ua: 'clash.meta'
+        # interval: 6h
+        # cache: true
     }
 }
 ```

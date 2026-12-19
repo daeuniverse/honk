@@ -111,7 +111,7 @@ URL 带引号时，紧贴结束引号或完整 `(UA)` 后缀的 `#` 会被当作
 | 字段 | 类型 | 默认值 | 可在 dae 中设置 | 含义 |
 | --- | --- | --- | --- | --- |
 | `id` | UUID | 随机 UUID | 否 | 运行时订阅身份。SIGHUP 时，如果拉取身份与已有订阅匹配，就保留这个值；拉取身份由 URL、配置的 `ua` 和 header 组成。结构化配置设置 `id` 时，值不能为 nil，并且要在所有条目中唯一。 |
-| `name` | string | `""` | 是，作为标签；省略时取 URL 主机名 | 显示标签，也是代理组 `subtag(...)` 过滤条件和 DNS `subtag(...)` 规则用的值。 |
+| `name` | string | `""` | 是，作为标签；省略时取 URL 主机名 | 显示标签，也是代理组 `subtag(...)` 过滤条件和 DNS `subtag(...)` 规则（Tier 2 的 `dns { node_host { subtag(...) -> ... } }`，或旧版 `dns.routing.request`）用的值。 |
 | `url` | string | `""` | 是 | HTTP(S) 拉取 URL。 |
 | `sub_type` | enum | `simple` | 否 | 正文解析器：`simple`、`clash`、`sip008` 或 `custom`。 |
 | `update_interval` | u64 | `86400` | 是，对应 `interval` | 定期刷新间隔，单位为秒；`0` 禁用定期刷新。 |

@@ -2,6 +2,34 @@
 
 `group { ... }` configures group members and selection policies. A configuration may define at most 250 top-level user groups; higher routing ordinals are reserved by the ABI.
 
+## Quick start
+
+```dae
+group {
+    hk {
+        filter: subtag('airport') && name(keyword: 'HK')
+        policy: score
+    }
+
+    jp {
+        filter: subtag('airport') && name(keyword: 'JP')
+        policy: score
+    }
+
+    proxy {
+        filter: group('hk', 'jp')
+        policy: selector
+        default: 'hk'
+    }
+}
+```
+
+Use `policy: score` ([Score v2](#score-policy)) for automatic groups — it needs no tuning knobs and adapts to live TCP/UDP flow health, stalls, and target faults — and `policy: selector` with `default:` for manual switching over subgroups. Migrating from `dae` or older `honk`: `policy: honk` is rejected (use `score`); `min` and `random` are unsupported and warn back to `selector`, while `min_moving_avg` aliases `urltest` (prefer `score`); `fixed(0)` maps to `selector` without using the index (use `selector` + `default:`).
+
+## Full options example
+
+The example below illustrates optional per-group keys alongside legacy `dae` policy aliases (`min_moving_avg`, `select`):
+
 ```dae
 group {
     hk {
@@ -42,7 +70,7 @@ group {
 | `tolerance` | `50` | URLTest switch threshold in milliseconds; see [`tolerance`](#tolerance). |
 | `idle_timeout` | `null` | Seconds without a selection after which a group pauses member probes; see [`idle_timeout`](#idle_timeout). |
 | `interrupt_connections` | `false` | Closes affected live transports when the selection changes; see [`interrupt_connections`](#interrupt_connections). |
-| `tcp_udp_affinity` | `true` | When eligible, UDP prefers the group’s TCP choice. [`tcp_udp_affinity`](#tcp_udp_affinity) |
+| `tcp_udp_affinity` | `true` | When eligible, UDP prefers the group’s TCP choice. See [`tcp_udp_affinity`](#tcp_udp_affinity). |
 | `icon` | `null` | Group icon served by native group reads; see [`icon`](#icon). |
 | — (`check_interval`, not in dae) | `null` | Per-group interval field in seconds. The current runtime does not consult it and uses the global interval. |
 | — (`id`, not in dae) | random UUID | Internal group identity generated when the field is absent. |

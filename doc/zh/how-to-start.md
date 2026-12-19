@@ -1,4 +1,4 @@
-# honk 直通手册
+# honk 快速上手
 
 安装、配置并启动 honk。honk 是 Linux 上的实验性透明代理引擎。
 
@@ -6,95 +6,31 @@
 >
 > honk 仍处于 alpha 阶段。默认的真实 TC 后端会加载 eBPF、挂接 TC/cgroup hook、创建 `dae0`/`daens`、调整 sysctl，默认还占用 NFQUEUE 320。首次部署时请保留一条带外管理通道。
 
-## Linux 内核要求
+## 30 秒选定数据路径
 
-### 内核版本
+先按你的网络拓扑选定一个数据路径后端，再直接跳到[安装](#安装)和[最小配置](#最小配置)。
 
-```shell
-uname -r
-```
+| 拓扑场景 | 后端 | 最小配置要点 | 关键前提与注意事项 |
+| --- | --- | --- | --- |
+| **Linux 本机（仅代理本机流量）** | TC（默认） | 省略 `datapath`；设置 `global.wan_interface: auto`（省略 `lan_interface`，绝不写 `lo`） | Linux `6.12+`、`ebpf` 构建、cgroup v2、已挂载 `bpffs`。 |
+| **Linux 路由器 / 旁路由（LAN + 本机）** | TC（默认） | 省略 `datapath`；设置 `global.wan_interface: auto` 和 `global.lan_interface: br-lan` | 同上 + NFQUEUE（`nf_tables` + `nfnetlink_queue`）。为路由器管理流量显式配置 `direct(must)`；不支持单臂网关。 |
+| **XDP 网关（LAN + 可选 Host）** | `datapath.xdp` | `global.nfqueue_enable: false` + `datapath.xdp`（`lan: eth1`，可选 `host: eth0`、`xsk: auto`、可选辅助 L3 LAN `wg0?`） | 需要 `CONFIG_XDP_SOCKETS`（`host` 需要 `ebpf`/`packet-ebpf`）。保持 `global.lan_interface`/`wan_interface` 为空；`xdp.lan`/`xdp.wan` 不能有默认路由；`xsk` 默认强制 `zerocopy`（网卡不支持零拷贝时改用 `auto`/`copy`）。 |
+| **仅 XDP Host（本机出口代理）** | `datapath.xdp` | `global.nfqueue_enable: false` + `datapath.xdp`（仅 `host: eth0`） | 需要 `ebpf`/`packet-ebpf` 构建、根 cgroup v2 捕获、默认 `workers: 1`。保持 `global.lan_interface`/`wan_interface` 为空；不需要物理 XDP 队列。 |
+| **TUN 端点（策略路由三层捕获）** | `datapath.tun` | `global.nfqueue_enable: false` + `datapath.tun`（`name`、`address4`/`address6`、`table`、`rule_priority`、`capture`） | 需要 `/dev/net/tun`。IPv4 要求 `net.ipv4.conf.all.rp_filter` 为 `0` 或 `2`（严格模式 `1` 会拒绝启动）。保持 `global.lan_interface`/`wan_interface` 为空；`pname()` 需要 `host_facts: true`、`queues: 1` 和 `packet-ebpf`；不支持 `mac()` 和非零 mark。 |
 
-- 仅支持 Linux；真实透明代理必须以 `root` 运行。
-- TC 后端要求 Linux `6.12+`：编译式路由及其 map-in-map 同步发布需要该版本，honk 会在加载 TC eBPF 对象前拒绝旧内核。
-- `netkit` 不是必需项；内核不支持时 honk 自动回退到 veth。物理 XDP 捕获需要 `CONFIG_XDP_SOCKETS`；TUN 需要 `/dev/net/tun`（`CONFIG_TUN`）。
+完整后端契约见[捕获后端选择](./reference/global.md#捕获后端选择)，也可直接跳到下方的 [XDP](#xdp-网关与-host-出口) 和 [TUN](#tun-端点) 起步示例。
 
-`lan_interface` 用于代理从局域网进入网关的流量，`wan_interface` 用于代理网关本机发起的流量：
+> **从 `dae` 或旧版 `honk` 迁移？**
+>
+> 请先阅读[快速迁移指南](../migration/zh/quick-migration.md)。该指南汇总了 `dae` 语法与路由差异、旧版平铺 `datapath` 到嵌套 `tc`/`xdp`/`tun` 子块、旧版 DNS 到 DNS v2、`policy: honk`/`min` 到 `score`、`vless_mode` 移除以及 `--store db` 恢复步骤。
 
-- 只配置 LAN：只代理转发流量。
-- 只配置 WAN：只代理本机流量。
-- 两者都配置：同时代理转发和本机流量。
-- `wan_interface: auto` 跟随最低 metric 的 IPv4 默认路由。
+## 运行前提
 
-### 内核配置
+- **Linux 内核**：仅支持 Linux。默认 TC 后端要求 Linux `6.12+`（含 eBPF、TCX、cgroup v2 及已挂载在 `/sys/fs/bpf` 的 `bpffs`）；物理 XDP 需要 `CONFIG_XDP_SOCKETS`；TUN 需要 `/dev/net/tun`（`CONFIG_TUN`）。
+- **权限**：真实透明代理数据路径必须以 `root` 运行（需要 `CAP_BPF`、`CAP_NET_ADMIN` 及网络命名空间、挂载、sysctl 权限）。无需拦截真实流量的无 root 测试见[无 root 开发](#无-root-开发)。
+- **Geo 数据（可选）**：只有规则引用 `geosite:` 或 `geoip:` 时才需要 `geosite.dat` 和 `geoip.dat`；见 [GeoIP 和 Geosite](#geoip-和-geosite)。
 
-桌面和服务器发行版通常已经启用所需 feature；OpenWrt、Armbian、VyOS 等精简系统需要额外确认。查看当前内核配置：
-
-```shell
-zcat /proc/config.gz 2>/dev/null || cat /boot/config-$(uname -r)
-```
-
-TC 后端至少需要以下内核选项提供的 capability：
-
-```text
-CONFIG_BPF=y
-CONFIG_BPF_SYSCALL=y
-CONFIG_BPF_JIT=y
-CONFIG_CGROUP_BPF=y
-CONFIG_NET_SCHED=y
-CONFIG_NET_CLS_ACT=y
-CONFIG_NET_XGRESS=y
-CONFIG_NET_NS=y
-```
-
-TCX 后端需要 `CONFIG_NET_XGRESS`。这个选项是隐藏的，由 `CONFIG_NET_CLS_ACT` 选中；旧的 `CONFIG_NET_CLS_BPF` 和 `CONFIG_NET_SCH_INGRESS` 都不需要。XDP 辅助 LAN 和 Host 出口也使用 TCX。参见 [hook 与 qdisc 所有权](./design/datapath.md#接口-hook-集合)。
-
-XDP/TUN 省略 `global.nfqueue_enable` 时自动关闭 NFQUEUE，并产生一条 `datapath-nfqueue-auto-disabled` Info；显式 `false` 不产生这条提示。全局键或已弃用的实验键任一显式为 `true`，即使另一处为 `false`，也会被拒绝。TC 默认启用 UDP 首包暂存，还需要：
-
-```text
-CONFIG_NF_TABLES=y|m
-CONFIG_NF_TABLES_INET=y|m
-CONFIG_NFT_CT=y|m
-CONFIG_NFT_QUEUE=y|m
-CONFIG_NETFILTER_NETLINK_QUEUE=y|m
-```
-
-`nfnetlink_queue` 和 `nft_queue` 由内核的模块自动加载机制加载。如果系统关闭了自动加载，用 `modprobe` 手动加载这两个模块，并写进 `/etc/modules-load.d/`。
-
-TC 后端必须启用 cgroup v2 和 `CONFIG_CGROUP_BPF`。它会在根 cgroup 上挂接 socket 身份 hook 和 TCP `sock_ops` 程序 `honk_tcp_passive`。两项缺任何一项，启动都会失败。根 cgroup 的 `sock_ops` 槽位如果已经被 flags=0 的旧式程序占着，启动同样会失败，用 `bpftool cgroup attach` 挂上的程序也算。XDP Host 的进程名规则要求 cgroup2 根挂接捕获；TUN `host_facts` 使用同一套根 cgroup2 socket 身份。
-
-`honk_tcp_passive` 会收到主机上每次 TCP `sock_ops` 回调，每条连接若干次；遇到不属于 honk 命名空间的 socket 就直接返回。TCP 归属证明不需要内核自带 BTF、ftrace 或内置 IPv6，有外部原始 BTF 文件就够了。
-
-TC 后端启动时会加载原始 BTF，用作目标 BTF，并从中取进程名和接收追踪所需的偏移；选择文件的顺序如下。XDP 捕获、XDP Host 和 TUN `host_facts` 则直接读取运行中内核的 `/sys/kernel/btf/vmlinux` 及所需模块 BTF（`nf_conntrack`、`tun`）；`HONK_VMLINUX_BTF` 只适用于 TC 加载器。
-
-1. `HONK_VMLINUX_BTF` 指定的文件。
-2. 未设置覆盖路径时，读取 `/sys/kernel/btf/vmlinux`。
-3. 前一默认路径不可读时，读取 `/usr/lib/debug/boot/vmlinux`。OpenWrt 的 `vmlinux-btf` 包将文件安装在此处。
-
-在 TC 上，只有原生 API 已挂接且启用 `native_api.record_flows` 时，可选的 UDP 接收追踪回退才会挂接 fentry/fexit 程序，用于 UDP 接收优先级辅助元数据不可用的情况。它需要内核自带 BTF 和 ftrace（`HONK_VMLINUX_BTF` 不能替代）；缺了就降级运行：
-
-```text
-CONFIG_DEBUG_INFO_BTF=y
-CONFIG_FUNCTION_TRACER=y
-CONFIG_DYNAMIC_FTRACE=y
-```
-
-`udp_recvmsg` 或 `udpv6_recvmsg` hook 缺失或不兼容时，只会禁用对应 socket 地址族的回退机制；两个地址族都依赖共享的 `__skb_recv_udp` hook。回退机制部分成功或失败后，listener reload 不会重试，改完内核或 BTF 支持要重启。见[接收追踪所有权](./design/control-plane.md#启动与关闭)。
-
-### bpffs
-
-TC 和 TUN `host_facts` 的 eBPF map 必须固定在 bpffs，不能使用普通目录：
-
-```shell
-sudo install -d -m 0755 /sys/fs/bpf
-mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpf /sys/fs/bpf
-mountpoint /sys/fs/bpf
-```
-
-若系统不会自动挂载，可加入 `/etc/fstab`：
-
-```fstab
-bpf /sys/fs/bpf bpf defaults 0 0
-```
+完整的内核编译选项、NFQUEUE 模块、`sock_ops` 与 BTF 查找顺序、UDP 接收追踪回退和 `bpffs` 挂载说明（OpenWrt、Armbian、VyOS 等精简系统尤其需要核对）见[内核前提与运行细节](#内核前提与运行细节)。
 
 ## 安装
 
@@ -233,7 +169,13 @@ sh ci/ebpf-objects.sh build packet-ebpf
 
 ## 最小配置
 
-先用仅直连的配置确认数据路径能正常启动，再加入订阅或代理节点。把 `br-lan` 替换为客户端流量实际进入的 LAN 接口；只代理本机时删除 `lan_interface`。要改用 XDP 或 TUN 而不是 TC，请配置 [`datapath`](./reference/global.md#捕获后端选择)。
+先用仅直连的 TC 配置确认数据路径能正常启动，再加入订阅或代理节点。在 TC 上，`lan_interface` 拦截从局域网进入网关的转发流量，`wan_interface` 拦截本机发起的流量（`wan_interface: auto` 跟随最低 metric 的 IPv4 默认路由）：
+
+- 只配置 LAN：只代理转发流量。
+- 只配置 WAN：只代理本机流量（删除 `lan_interface`）。
+- 两者都配置：同时代理转发和本机流量。
+
+把 `br-lan` 替换为客户端流量实际进入的 LAN 接口。要改用 XDP 或 TUN 而不是 TC，请看下方的 [XDP 网关与 Host 出口](#xdp-网关与-host-出口)、[TUN 端点](#tun-端点)与 [`datapath`](./reference/global.md#捕获后端选择)。
 
 ```dae
 global {
@@ -291,17 +233,113 @@ routing {
 }
 ```
 
+> **生产环境推荐的代理组策略**
+>
+> 上面的最小示例为了兼容上游 `dae` 语法使用了 `policy: fixed(0)`（等价于 `selector`）。实际多节点部署时，自动选路组推荐使用 `policy: score`（Score v2，基于真实 TCP/UDP 流量健康与探测自动选路，无需调参），手动切换组使用 `policy: selector`（可配 `default:`）。详见[分组策略](./reference/groups.md#策略)与 [Score 策略](./reference/groups.md#score-策略)。
+
 代理服务器使用域名时，应在 `global` 中配置独立 bootstrap resolver，避免 DNS 自拦截：
 
 ```dae
 bootstrap_resolver: '1.1.1.1:53'
 ```
 
-完整配置方法见[中文配置指南](configuration.md)。仓库中的 `config.dae`、`config.min.dae` 和 `example.dae` 包含示例接口或节点，部署前必须按实际网络修改。
+完整配置方法见[中文配置指南](configuration.md)。仓库根目录还提供三份可直接改用的模板（部署前请替换其中的示例网卡、节点与凭据）：
+
+- `config.min.dae`：最小 TC / `--mock-ebpf` 起步配置（兼容上游 `dae` 语法）。
+- `config.dae`：现代英文生产模板，包含 Score v2（`policy: score`）、DNS v2（`cache {}`、`resolver {}`、扁平 `routing {}`）及 Clash/原生 API 示例（发行版软件包也会把它安装到 `/etc/honk/example.dae`）。
+- `example.dae`：带详细中文注释的配置模板，涵盖数据路径选择、协议、Score v2 与 DNS v2。
+
+### XDP 网关与 Host 出口
+
+改用 Linux XDP 后端而非 TC 时，关闭 NFQUEUE（XDP 拒绝 `true`），保持 `global.lan_interface` 和 `global.wan_interface` 为空，并声明 `datapath { xdp { ... } }`：
+
+```dae
+global {
+    nfqueue_enable: false
+    log_level: info
+    dial_mode: domain
+    bootstrap_resolver: '223.5.5.5:53'
+}
+
+datapath {
+    xdp {
+        lan: eth1
+        host: eth0
+        xsk: auto
+    }
+}
+
+routing {
+    fallback: direct
+}
+```
+
+- 将 `eth1` 替换为物理 LAN 接口，`eth0` 替换为路由器自身的出口网卡（`host` 需要含 `ebpf` 或 `packet-ebpf` 的构建）。切勿把存在默认路由的网卡放进 `xdp.lan` 或 `xdp.wan`。
+- 单台 Linux 主机只需**仅 XDP Host**（不捕获物理 LAN）时，去掉 `lan: eth1`，只保留 `host: eth0`。
+- 若要在物理 LAN 之外同时捕获可选的 WireGuard 或裸 IP 辅助 LAN，用 `?` 标记，例如 `lan: eth1, wg0?`。
+- 省略 `xsk` 默认强制 `zerocopy`；虚拟网卡或不支持 AF_XDP 零拷贝的驱动请保留 `xsk: auto`（或 `xsk: copy`）。
+- 把 `fallback` 切换到代理组之前，请先加上显式本地直连规则（如 `dip(geoip: private) && !dport(53) -> direct(must)`）。详见[捕获后端选择](./reference/global.md#捕获后端选择)。
+
+### TUN 端点
+
+要使用基于策略路由的 Linux TUN 而非 TC 或 XDP，请先确认 `net.ipv4.conf.all.rp_filter` 为 `0` 或 `2`（严格模式 `1` 会拒绝 IPv4 TUN 启动），设置 `nfqueue_enable: false`，保持 `global.lan_interface` 和 `global.wan_interface` 为空，并声明 `datapath { tun { ... } }`：
+
+```dae
+global {
+    nfqueue_enable: false
+    log_level: info
+    dial_mode: domain
+    bootstrap_resolver: '223.5.5.5:53'
+}
+
+datapath {
+    tun {
+        name: honk0
+        address4: 198.18.0.1/32
+        address6: fd00:686f:6e6b:100::1/128
+        table: 202
+        rule_priority: 10000
+        capture {
+            0.0.0.0/0
+            ::/0
+        }
+    }
+}
+
+routing {
+    fallback: direct
+}
+```
+
+- 纯 IPv4 主机删除 `address6` 和 `::/0` 即可。
+- `rule_priority: 10000` 会保留五个连续的 RPDB 优先级（`10000`–`10004`），它们必须均未被占用。
+- 在 TUN 上使用 `pname(...)` 进程名规则需要添加 `host_facts: true`（要求 `queues: 1` 和 `packet-ebpf`/`ebpf` 构建）。TUN 不支持 `mac()` 规则和非零路由 mark。详见 [Linux TUN Endpoint](./reference/global.md#linux-tun-endpoint)。
+
+### DNS v2
+
+新配置推荐使用 honk 的 DNS v2 管线（`cache {}` + 扁平 `routing {}`，以及可选的 `resolver {}` 和 `node_host {}`）。下面的起步配置需配合 `global { bootstrap_resolver: '223.5.5.5:53' }`、已声明的 `proxy` 组以及 `geosite.dat`：
+
+```dae
+dns {
+    cache {}
+
+    upstream {
+        alidns: 'udp://223.5.5.5:53' -> direct
+        googledns: 'https://dns.google/dns-query' -> proxy
+    }
+
+    routing {
+        qname(geosite: cn) -> alidns
+        fallback: googledns
+    }
+}
+```
+
+切勿把扁平 `routing {}` 与旧版 `request {}`/`response {}` 混用，也不要把 `cache {}` 与旧版 `optimistic_cache*`/`max_cache_size` 标量混用（跨 `include` 文件同样不允许）。带竞速/回退与防污染分流（`accept: resp_ip(geoip: cn)`）的完整示例见[中文配置指南](configuration.md)、`config.dae`、`example.dae` 和 [DNS 解析器管线](./reference/dns.md#解析器管线)。
 
 ### 独立 LAN 接口的旁路由
 
-这类旁路由的 `lan_interface` 面向客户端，WAN 出口由另一台主路由承担。把 `lan_interface` 设为面向客户端的接口，并在每个客户端上、或在主路由的 DHCP 设置里，把客户端网关和 DNS 服务器指向旁路由的 LAN 地址。
+这种旁路由拓扑受 honk 支持：`lan_interface` 面向客户端，WAN 出口由另一台主路由承担。把 `lan_interface` 设为面向客户端的接口，并在每个客户端上、或在主路由的 DHCP 设置里，把客户端网关和 DNS 服务器指向旁路由的 LAN 地址。
 
 ```dae
 global {
@@ -312,13 +350,15 @@ global {
 
 `lan_interface: auto` 不会选中 LAN：它选择的是 IPv4 默认路由 metric 最低的接口，通常就是 WAN。要明确写出 LAN 接口。
 
-这种部署有独立的 LAN 接口。下一节的[单臂部署](#旁路由)把 LAN 和 WAN 放在同一个接口或网桥上，honk 不支持那种部署。
+这种部署有独立的 LAN 接口，受 honk 支持。下一节的[单臂网关](#单臂网关)把 LAN 和 WAN 放在同一个接口或网桥上（俗称“单网口旁路由”），honk 不支持那种部署。
 
-### 旁路由
+### 单臂网关
+
+<a id="旁路由"></a>
 
 honk 不支持这种部署，相关的提问和问题报告不予答复。
 
-单臂网关也常叫旁路由：`lan_interface` 和 WAN 是同一个接口或网桥，客户端把 honk 主机设为网关，主机再从同一接口把流量转给上游路由器。这类主机要设置下面三个内核参数。honk 不会自己设置，`auto_config_kernel_parameter` 也不改这三项，见[全局配置参考](reference/global.md)。
+单臂网关（常俗称“单网口旁路由”）把 `lan_interface` 和 WAN 放在同一个接口或网桥上：客户端把 honk 主机设为网关，主机再从同一接口把流量转给上游路由器。这类主机要设置下面三个内核参数。honk 不会自己设置，`auto_config_kernel_parameter` 也不改这三项，见[全局配置参考](reference/global.md)。
 
 - 开启 `send_redirects` 时，内核会向客户端发 ICMP 重定向，让客户端把流量直接发给上游路由器，流量就绕过了 honk。`all` 和接口的值只要有一个是 `1`，内核就会发重定向，所以两者都要设为 `0`。
 - honk 只把第一个已绑定 LAN 接口的 `rp_filter` 设为 `0`，但内核取 `all` 和接口两者中较大的值，所以 `all` 上的 `1` 或 `2` 会覆盖这个设置。要把 `all` 设为 `0`。
@@ -540,7 +580,7 @@ sysupgrade -l
 
 [GitHub Container Registry](https://github.com/daeuniverse/honk/pkgs/container/honk) 上的镜像 `ghcr.io/daeuniverse/honk` 包含 musl `full` 发布版二进制，以及仓库固定版本的 GeoIP 和 Geosite 文件，构建时对每个下载文件做 SHA-256 校验。镜像标签是去掉 `v` 的版本号，例如 `ghcr.io/daeuniverse/honk:0.1.0-beta.4`；`latest` 只指向正式版，不含预发布版。镜像有 linux/amd64 和 linux/arm64 两种架构，拉取不需要登录。
 
-honk 要加载并挂接 eBPF 程序、创建 `dae0` 和 `daens` 命名空间、修改 sysctl，还要在宿主机的 bpffs 上固定 map，所以容器以特权模式运行，并共享宿主机的网络和 PID 命名空间。它对宿主机的改动和直接安装一样，没有任何隔离。宿主机必须满足[内核要求](#linux-内核要求)，包括 Linux 6.12+ 和已挂载的 bpffs。
+honk 要加载并挂接 eBPF 程序、创建 `dae0` 和 `daens` 命名空间、修改 sysctl，还要在宿主机的 bpffs 上固定 map，所以容器以特权模式运行，并共享宿主机的网络和 PID 命名空间。它对宿主机的改动和直接安装一样，没有任何隔离。宿主机必须满足[内核前提与运行细节](#内核前提与运行细节)，包括 Linux 6.12+ 和已挂载的 bpffs。
 
 按[最小配置](#最小配置)准备 `/etc/honk/config.dae` 和 `/var/lib/honk`，然后在 `.env` 中写入发布版本号，再启动仓库中的 `docker-compose.yml`：
 
@@ -678,6 +718,89 @@ sudo systemctl stop honk-core
 
 不要用 `kill -9` 做日常停止。honk 会先关闭数据路径 admission，再 fence NFQUEUE，然后拆掉 hook 和 link。同一主机只能运行一个真实数据路径实例，`/run/honk-core.lock` 用来避免固定资源冲突。
 
+## 内核前提与运行细节
+
+### 内核版本
+
+```shell
+uname -r
+```
+
+- 仅支持 Linux；真实透明代理必须以 `root` 运行。
+- TC 后端要求 Linux `6.12+`：编译式路由及其 map-in-map 同步发布需要该版本，honk 会在加载 TC eBPF 对象前拒绝旧内核。
+- `netkit` 不是必需项；内核不支持时 honk 自动回退到 veth。物理 XDP 捕获需要 `CONFIG_XDP_SOCKETS`；TUN 需要 `/dev/net/tun`（`CONFIG_TUN`）。
+
+### 内核配置
+
+桌面和服务器发行版通常已经启用所需 feature；OpenWrt、Armbian、VyOS 等精简系统需要额外确认。查看当前内核配置：
+
+```shell
+zcat /proc/config.gz 2>/dev/null || cat /boot/config-$(uname -r)
+```
+
+TC 后端至少需要以下内核选项提供的 capability：
+
+```text
+CONFIG_BPF=y
+CONFIG_BPF_SYSCALL=y
+CONFIG_BPF_JIT=y
+CONFIG_CGROUP_BPF=y
+CONFIG_NET_SCHED=y
+CONFIG_NET_CLS_ACT=y
+CONFIG_NET_XGRESS=y
+CONFIG_NET_NS=y
+```
+
+TCX 后端需要 `CONFIG_NET_XGRESS`。这个选项是隐藏的，由 `CONFIG_NET_CLS_ACT` 选中；旧的 `CONFIG_NET_CLS_BPF` 和 `CONFIG_NET_SCH_INGRESS` 都不需要。XDP 辅助 LAN 和 Host 出口也使用 TCX。参见 [hook 与 qdisc 所有权](./design/datapath.md#接口-hook-集合)。
+
+XDP/TUN 省略 `global.nfqueue_enable` 时自动关闭 NFQUEUE，并产生一条 `datapath-nfqueue-auto-disabled` Info；显式 `false` 不产生这条提示。全局键或已弃用的实验键任一显式为 `true`，即使另一处为 `false`，也会被拒绝。TC 默认启用 UDP 首包暂存，还需要：
+
+```text
+CONFIG_NF_TABLES=y|m
+CONFIG_NF_TABLES_INET=y|m
+CONFIG_NFT_CT=y|m
+CONFIG_NFT_QUEUE=y|m
+CONFIG_NETFILTER_NETLINK_QUEUE=y|m
+```
+
+`nfnetlink_queue` 和 `nft_queue` 由内核的模块自动加载机制加载。如果系统关闭了自动加载，用 `modprobe` 手动加载这两个模块，并写进 `/etc/modules-load.d/`。
+
+TC 后端必须启用 cgroup v2 和 `CONFIG_CGROUP_BPF`。它会在根 cgroup 上挂接 socket 身份 hook 和 TCP `sock_ops` 程序 `honk_tcp_passive`。两项缺任何一项，启动都会失败。根 cgroup 的 `sock_ops` 槽位如果已经被 flags=0 的旧式程序占着，启动同样会失败，用 `bpftool cgroup attach` 挂上的程序也算。XDP Host 的进程名规则要求 cgroup2 根挂接捕获；TUN `host_facts` 使用同一套根 cgroup2 socket 身份。
+
+`honk_tcp_passive` 会收到主机上每次 TCP `sock_ops` 回调，每条连接若干次；遇到不属于 honk 命名空间的 socket 就直接返回。TCP 归属证明不需要内核自带 BTF、ftrace 或内置 IPv6，有外部原始 BTF 文件就够了。
+
+TC 后端启动时会加载原始 BTF，用作目标 BTF，并从中取进程名和接收追踪所需的偏移；选择文件的顺序如下。XDP 捕获、XDP Host 和 TUN `host_facts` 则直接读取运行中内核的 `/sys/kernel/btf/vmlinux` 及所需模块 BTF（`nf_conntrack`、`tun`）；`HONK_VMLINUX_BTF` 只适用于 TC 加载器。
+
+1. `HONK_VMLINUX_BTF` 指定的文件。
+2. 未设置覆盖路径时，读取 `/sys/kernel/btf/vmlinux`。
+3. 前一默认路径不可读时，读取 `/usr/lib/debug/boot/vmlinux`。OpenWrt 的 `vmlinux-btf` 包将文件安装在此处。
+
+在 TC 上，只有原生 API 已挂接且启用 `native_api.record_flows` 时，可选的 UDP 接收追踪回退才会挂接 fentry/fexit 程序，用于 UDP 接收优先级辅助元数据不可用的情况。它需要内核自带 BTF 和 ftrace（`HONK_VMLINUX_BTF` 不能替代）；缺了就降级运行：
+
+```text
+CONFIG_DEBUG_INFO_BTF=y
+CONFIG_FUNCTION_TRACER=y
+CONFIG_DYNAMIC_FTRACE=y
+```
+
+`udp_recvmsg` 或 `udpv6_recvmsg` hook 缺失或不兼容时，只会禁用对应 socket 地址族的回退机制；两个地址族都依赖共享的 `__skb_recv_udp` hook。回退机制部分成功或失败后，listener reload 不会重试，改完内核或 BTF 支持要重启。见[接收追踪所有权](./design/control-plane.md#启动与关闭)。
+
+### bpffs
+
+TC 和 TUN `host_facts` 的 eBPF map 必须固定在 bpffs，不能使用普通目录：
+
+```shell
+sudo install -d -m 0755 /sys/fs/bpf
+mountpoint -q /sys/fs/bpf || sudo mount -t bpf bpf /sys/fs/bpf
+mountpoint /sys/fs/bpf
+```
+
+若系统不会自动挂载，可加入 `/etc/fstab`：
+
+```fstab
+bpf /sys/fs/bpf bpf defaults 0 0
+```
+
 ## 无 root 开发
 
 `--mock-ebpf` 可以验证配置、API、DNS 和用户态出站，但不会拦截任何真实流量。
@@ -717,23 +840,26 @@ cargo run --release -p honk-core -- \
 
 | 现象 | 处理 |
 | --- | --- |
-| `bpf-linker` 不存在 | 按源码构建章节安装，并把 Cargo 的 bin 目录加入 PATH。 |
+| `bpf-linker` 不存在 | 按[从源码构建](#从源码构建)安装，并把 Cargo 的 bin 目录加入 PATH。 |
 | `no BTF parsed for object` | 清除 `RUSTFLAGS` 和 `CARGO_ENCODED_RUSTFLAGS`，重新构建 eBPF 目标文件，并用 `readelf` 确认 `.BTF`。 |
 | 内核或 verifier 拒绝编译式路由 | 使用支持 BPF/BTF 和 freplace 的 Linux `6.12+`；保留完整的 verifier 日志和生成规则的定位信息，不要绕过启动失败。 |
-| pin map 报 `Invalid argument` | `/sys/fs/bpf` 不是 bpffs；按上文重新挂载。 |
+| pin map 报 `Invalid argument` | `/sys/fs/bpf` 不是 bpffs；按 [bpffs](#bpffs) 重新挂载。 |
 | mock 启动成功但流量不经过 honk | 这是预期行为；改用含 `ebpf` feature 的构建，并以 root 启动。 |
 | NFQUEUE disabled 或 queue busy | 检查 nftables/NFQUEUE 内核支持、队列 320 的占用者和残留的 honk 实例；确实不需要时设置 `nfqueue_enable: false`。 |
 | 停止 OpenWrt 防火墙后流量不通 | 停止防火墙可能删掉 honk 的 `inet honk_nfqueue` table 和 `udp_decision` chain。重新启动防火墙，然后重启 honk 服务。honk 运行期间，防火墙管理器必须保留这两个对象。 |
 | NFQUEUE 启动警告为 `nfnetlink_queue is unavailable; the module may need loading` | 内核没能加载该模块。执行 `modprobe nfnetlink_queue nft_queue`，并把这两个模块写进 `/etc/modules-load.d/`；模块不存在时启用 `CONFIG_NETFILTER_NETLINK_QUEUE`。 |
 | LAN 流量未被代理 | `lan_interface` 为空或接口名错误；honk 不会自动改用 `lo`。接口名无误时看下一项。 |
 | `GET /runtime` 出现 `interface_binding` 降级 | 某个已配置的接口还没绑定，日志里有接口名。`pending`：接口不存在，或 `auto` 条目没有 IPv4 默认路由。`unsupported_type`：链路类型被拒绝，例如 `lo`、VRF 设备或 `dae0`，请改成受支持的接口或其成员。`attach_failed`：TCX link 无法创建、更新或校验，原因见日志中的 warning。接口状态字段见[原生 API 参考](./reference/api.md#原生-api)。 |
-| 旁路由的客户端绕过 honk，或转发的流量被丢弃 | 把 `all` 和 LAN 接口的 `send_redirects` 设为 `0`，并把 `net.ipv4.conf.all.rp_filter` 设为 `0`，见[旁路由](#旁路由)；直连流量仍不通时，见[直连流量不通](#直连流量不通)。 |
+| 单臂网关（单网口旁路由）的客户端绕过 honk，或转发的流量被丢弃 | 把 `all` 和 LAN 接口的 `send_redirects` 设为 `0`，并把 `net.ipv4.conf.all.rp_filter` 设为 `0`，见[单臂网关](#单臂网关)；直连流量仍不通时，见[直连流量不通](#直连流量不通)。 |
 | VLESS/VMess 报 `No handler for protocol` | 构建缺少 `rprx`；使用默认 feature，或显式加上 `rprx`。 |
 | Geo 规则加载失败 | 把 `geoip.dat`/`geosite.dat` 放进配置的 `data_dir`，或检查文档列出的旧目录和共享目录；不需要 Geo 规则就删掉。 |
+| XDP 拒绝启动（`xsk` 绑定、默认路由或 TC 接口冲突） | 网卡不支持 AF_XDP 零拷贝时设 `xsk: auto`（或 `xsk: copy`），保持 `global.lan_interface`/`wan_interface` 为空，设 `nfqueue_enable: false`，并把带默认路由的本机出口写到 `xdp.host` 而非 `xdp.wan`。 |
+| IPv4 TUN 因 `rp_filter` 拒绝启动 | 将 `net.ipv4.conf.all.rp_filter` 设为 `0` 或 `2`（严格模式 `1` 会拒绝 IPv4 TUN 启动），设 `nfqueue_enable: false`，并保持 `global.lan_interface`/`wan_interface` 为空。 |
 | GNU 二进制在 VyOS/精简系统无法执行 | 改用同架构的 musl 发布版本。 |
 
 ## 继续阅读
 
+- [快速迁移指南](../migration/zh/quick-migration.md)
 - [配置指南](configuration.md)
 - [全局配置](reference/global.md)
 - [节点和协议](reference/nodes.md)
@@ -744,7 +870,9 @@ cargo run --release -p honk-core -- \
 - [CLI](reference/cli.md)
 - [架构概览](design/overview.md)
 
-## 检查解析器改动
+## 贡献者附录：检查解析器改动
+
+本节面向修改 honk 配置解析器或 CI 检查的贡献者；普通部署用户可跳过。
 
 在仓库根目录执行 `just parser-ci`，需要固定版本的 stable Rust、Go 1.26 或更高版本、Python 3.11 或更高版本，以及网络。案例写法见 `crates/honk-config/conformance/README.md`；oracle 及其许可证见 `tools/dae-parse/README.md`。
 

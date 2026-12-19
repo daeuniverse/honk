@@ -1,31 +1,26 @@
+# Minimal TC config for quick starts and --mock-ebpf development.
+# Default TC proxies this host via wan_interface: auto (add lan_interface only on a router).
+# Full templates: config.dae (EN) and example.dae (ZH); guide: doc/en/how-to-start.md.
+
 global {
-    wan_interface: bond0
-    lan_interface: veth0
-    log_level: debug
+    wan_interface: auto
+    log_level: info
     dial_mode: domain
-    allow_insecure: false
-    auto_config_kernel_parameter: true
-    # Mock development cannot enable the real NFQUEUE backend.
-    nfqueue_enable: false
-    tcp_check_url: 'https://www.gstatic.com/generate_204'
-    tcp_check_http_method: HEAD
-    udp_check_dns: 'dns.google.com:53,8.8.8.8,2001:4860:4860::8888'
-    check_interval: 300s
-    check_tolerance: 30ms
+    nfqueue_enable: false # Avoids NFQUEUE warning under --mock-ebpf; omit or set true on real TC
 }
 
 node {
-    iris-1: 'socks5://10.10.10.1:2077'
+    my_proxy: 'socks5://127.0.0.1:1080'
 }
 
 group {
-    iris {
-        filter: name('iris-1')
-        policy: fixed(0)
+    proxy {
+        filter: name('my_proxy')
+        policy: selector
     }
 }
 
 routing {
-    dport(22, 443, 80, 8080, 6443, 9090) -> iris
-    fallback: direct
+    dip(geoip: private) && !dport(53) -> direct(must)
+    fallback: proxy
 }
