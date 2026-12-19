@@ -98,6 +98,85 @@ pub(super) fn idle(family: &str) -> anyhow::Result<()> {
     })
 }
 
+// A duplicate accepted FD would keep the transport alive across retirement.
+// Observe the orphan in its own network namespace instead.
+fn awaiting_final_ack(source: SocketAddr, target: SocketAddr) -> anyhow::Result<bool> {
+    daens::with_daens_netns("inspect retiring TCP child", || {
+        let table = if source.is_ipv4() { "tcp" } else { "tcp6" };
+        let rows = std::fs::read_to_string(format!("/proc/thread-self/net/{table}"))?;
+        let local = format!(":{:04X}", target.port());
+        let peer = format!(":{:04X}", source.port());
+        Ok(rows.lines().skip(1).any(|row| {
+            let mut fields = row.split_whitespace().skip(1);
+            fields.next().is_some_and(|addr| addr.ends_with(&local))
+                && fields.next().is_some_and(|addr| addr.ends_with(&peer))
+                && fields.next() == Some("09") // Linux TCP_LAST_ACK
+        }))
+    })
+}
+
+pub(super) fn final_ack(family: &str) -> anyhow::Result<()> {
+    run_child(family, Kind::Proxy, async |lab: &Lab| {
+        let (mut s, accepted) = settle(lab, false, false).await?;
+        let mut flow = s.adopt(lab, accepted).await?;
+        half_close(&mut s.client, flow.stream_mut()).await?;
+        let source = s.source;
+        let target = lab.target;
+        let v6 = source.is_ipv6();
+        let lan = Wire::on("honk-lan0")?;
+        let proxy = daens::with_daens_netns("observe final ACK", || Wire::on("dae0peer"))?;
+        let wan = in_test_netns(&lab.server_ns, || Wire::on("honk-s0"))?;
+        // The existing socket gate discards all incoming segments. Hold the FIN
+        // at the client so its kernel cannot ACK it before the worker completes.
+        hold_synack(s.client.as_raw_fd(), true)?;
+        tokio::time::timeout(NETNS_TEST_TIMEOUT, async {
+            ensure!(flow.retire(Default::default()).await, "retirement failed");
+            let fin = lan
+                .capture(v6, |tcp| {
+                    tcp[..2] == target.port().to_be_bytes()
+                        && tcp[2..4] == source.port().to_be_bytes()
+                        && tcp[13] & 0x17 == 0x11
+                })
+                .await?;
+            let (_, _, tcp) = tcp_segment(&fin, v6).context("missing FIN header")?;
+            let ack = u32::from_be_bytes(tcp[4..8].try_into()?).wrapping_add(1);
+            let client_seq = &tcp[8..12];
+            let final_ack = |tcp: &[u8]| {
+                tcp[..2] == source.port().to_be_bytes()
+                    && tcp[2..4] == target.port().to_be_bytes()
+                    && tcp[13] & 0x17 == 0x10
+                    && &tcp[4..8] == client_seq
+                    && tcp[8..12] == ack.to_be_bytes()
+            };
+            ensure!(
+                awaiting_final_ack(source, target)?,
+                "child left LAST_ACK before release"
+            );
+            hold_synack(s.client.as_raw_fd(), false)?;
+            lan.replay(&fin)?;
+            let mut byte = [0];
+            ensure!(s.client.read(&mut byte).await? == 0, "expected EOF");
+            tokio::select! {
+                biased;
+                escaped = wan.capture(v6, final_ack) => {
+                    escaped?;
+                    anyhow::bail!("final ACK escaped to WAN after retirement");
+                }
+                delivered = async {
+                    proxy.capture(v6, final_ack).await?;
+                    while awaiting_final_ack(source, target)? {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                } => delivered?,
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("final ACK did not complete TCP shutdown after retirement")?
+    })
+}
+
 pub(super) fn client_fin(family: &str) -> anyhow::Result<()> {
     run_child(family, Kind::Proxy, async |lab: &Lab| {
         let (mut s, accepted) = settle(lab, true, false).await?;
