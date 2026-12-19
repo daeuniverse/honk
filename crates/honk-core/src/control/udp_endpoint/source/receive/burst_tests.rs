@@ -18,10 +18,10 @@ struct Tun {
 }
 
 impl Tun {
-    async fn new(optimistic: bool) -> (Self, Arc<UdpEndpoint>) {
+    async fn new(optimistic: bool, bulk: usize, uso: bool) -> (Self, Arc<UdpEndpoint>) {
         let count = 5 + if optimistic { 32 } else { MAX_USO_TX };
         let reads = Reads::numbered(PEER, count, optimistic);
-        let (scope, device, memory) = burst::scope(1500, 8, true);
+        let (scope, device, memory) = burst::scope(1500, bulk, uso);
         let pool = Arc::new(
             UdpEndpointPool::with_packet_reply_factory(
                 4,
@@ -116,7 +116,7 @@ impl Tun {
 }
 
 async fn shared_burst(optimistic: bool, count: u8) {
-    let (tun, view) = Tun::new(optimistic).await;
+    let (tun, view) = Tun::new(optimistic, 8, true).await;
     tun.owner.begin_receive();
     tun.frame(&[0]).await;
     tun.frame(&[1, 2, 3, 4]).await;
@@ -142,7 +142,7 @@ async fn shared_optimistic_hint_flushes_on_pending() {
 }
 
 async fn retired_burst(replace: bool) {
-    let (tun, old) = Tun::new(false).await;
+    let (tun, old) = Tun::new(false, 8, true).await;
     let owner = &tun.owner;
     let sibling = tun.view("127.0.0.1:2345".parse().unwrap(), owner.attach().unwrap());
     let mut pipe = SourceReplyPipeline::new(owner);
@@ -193,4 +193,17 @@ async fn shared_burst_discards_retired_view_on_flush() {
 #[tokio::test]
 async fn shared_burst_reclassifies_new_read_after_tuple_reuse() {
     retired_burst(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_burst_without_uso_keeps_a_timeout_per_read() {
+    let (tun, view) = Tun::new(false, 1, false).await;
+    tun.owner.begin_receive();
+    // After the 1 + 4 warmup, each 16-packet read fits in 5 s but four do not.
+    for i in 0..69 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tun.frame(&[i]).await;
+    }
+    assert_eq!(view.reply_epoch.load(Ordering::Acquire), 69);
+    assert!(tun.pool.shutdown().await.joined);
 }

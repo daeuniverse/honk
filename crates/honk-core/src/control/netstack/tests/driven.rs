@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(packet_datapath)]
+use std::pin::Pin;
 
 fn exported(
     driver: &mut PacketDriver,
@@ -1908,7 +1910,7 @@ async fn tun_rescan_continues_inline_and_rearms_later_producers() {
         .await
         .unwrap();
     assert!(
-        driver.finish_tun_turn(&mut cx, now),
+        driver.finish_tun_turn(&mut cx, now, false),
         "late output must continue inline"
     );
     assert_eq!(
@@ -1989,4 +1991,614 @@ async fn queued_tun_emit_unlocks_and_restores_the_original_lease() {
     assert_eq!(inner.exported_cpu, [0; 2]);
     assert!(inner.frames.iter().all(Option::is_some));
     assert_eq!(inner.ledger.outstanding_tx().count(), 0);
+}
+
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn local_xdp_stream_rejects_shared_chunk_io() {
+    let now = Instant::now();
+    let (_realm, owners) = capture_realm(1280, 64, 1, 1, 1, &MemoryBudget::new(32 << 20)).unwrap();
+    let mut driver = owners[0].hand_off();
+    driver.make_local(1).unwrap();
+    let syn = segment("192.0.2.1:40000".parse().unwrap(), 100, 0, tcp::SYN, &[]);
+    driver
+        .receive_realm_timed(
+            &PhysicalPacket::parse(&syn),
+            now,
+            now,
+            &mut None,
+            false,
+            |_, _| Some(crate::xdp::routing_input::test_peer(1, 0, [2; 6], 7)),
+        )
+        .unwrap();
+    let (_, mut flow) = driver.poll_accept_local().unwrap().unwrap();
+    assert!(flow.is_local());
+    assert!(catch_unwind(AssertUnwindSafe(|| flow.tx_chunk_size())).is_err());
+    assert!(
+        catch_unwind(AssertUnwindSafe(
+            || flow.poll_write_chunks(&mut context(), std::iter::empty())
+        ))
+        .is_err()
+    );
+}
+
+#[cfg(packet_datapath)]
+fn write_now(flow: &mut FlowIo, data: &[u8], expected: usize) {
+    let Poll::Ready(result) = Pin::new(flow).poll_write(&mut context(), data) else {
+        panic!("writer blocked")
+    };
+    assert_eq!(result.unwrap(), expected);
+}
+
+#[cfg(packet_datapath)]
+fn write_chunk(
+    flow: &mut FlowIo,
+    bytes: &mut Box<[u8]>,
+    len: usize,
+) -> Poll<io::Result<(usize, usize)>> {
+    let chunk = honk_netstack::TcpChunk::Exchange(bytes, len);
+    flow.poll_write_chunks(&mut context(), std::iter::once(chunk))
+}
+
+#[cfg(packet_datapath)]
+fn sibling(scope: &PacketScope, now: Instant) -> FlowIo {
+    handshake_with_class(
+        scope,
+        now,
+        "10.0.0.2:40001".parse().unwrap(),
+        300,
+        TxClass::Bulk,
+    )
+    .0
+}
+
+#[cfg(packet_datapath)]
+fn outstanding(scope: &PacketScope) -> usize {
+    scope.0.protocol().unwrap().ledger.outstanding_tx().count()
+}
+
+#[cfg(packet_datapath)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_output_unlocks_stream_io_and_retries_the_same_packet() {
+    let now = Instant::now();
+    let client = "10.0.0.2:40000".parse().unwrap();
+    let (scope, owner, budget) = tso_runtime(now);
+    let (mut flow, ack) = handshake(&scope, now, client, 100);
+    let id = flow.flow_id();
+    let mut driver = owner.hand_off();
+    assert_eq!(
+        scope.receive(&segment(client, 101, ack, tcp::ACK, b"up"), now),
+        Rx::Consumed
+    );
+    write_now(&mut flow, b"first", 5);
+    let wakes = Arc::new(DeviceWakes(0.into()));
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    driver.finish_turn(&mut cx, now);
+    driver.begin_turn(now);
+    let mut original = None;
+    let before = scope.stats().unwrap().tx_packets;
+    let result = bulk(&mut driver, now, |hdr, parts, tx| {
+        assert_eq!(tx.flow, Some(id));
+        let bytes = [hdr, &parts.concat()].concat();
+        assert_eq!(decode_packet(&bytes).1, b"first");
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let state = scope
+                    .0
+                    .inner
+                    .try_lock()
+                    .expect("scope locked across stream emission");
+                assert_eq!(state.active().unwrap().exported_cpu, [0, 1]);
+                drop(state);
+                let mut buf = [0; 4];
+                let mut read = tokio::io::ReadBuf::new(&mut buf);
+                assert!(matches!(
+                    Pin::new(&mut flow).poll_read(&mut context(), &mut read),
+                    Poll::Ready(Ok(()))
+                ));
+                assert_eq!(read.filled(), b"up");
+                write_now(&mut flow, b"second", 6);
+                assert!(matches!(
+                    Pin::new(&mut flow).poll_shutdown(&mut context()),
+                    Poll::Ready(Ok(()))
+                ));
+            });
+        });
+        original = Some((bytes, tx, parts[0].as_ptr()));
+        Err(io::ErrorKind::WouldBlock.into())
+    });
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    let (bytes, metadata, ptr) = original.unwrap();
+    assert_eq!(
+        scope.stats().unwrap().tx_packets,
+        before,
+        "EAGAIN published staged frame"
+    );
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    assert!(driver.finish_tun_turn(&mut cx, now, false));
+    driver.begin_turn(now);
+    let sent = driver
+        .write_tun(now, TxClass::Bulk, |hdr, parts, tx| {
+            assert_eq!(tx, metadata);
+            assert_eq!(parts[0].as_ptr(), ptr);
+            assert_eq!([hdr, parts.concat().as_slice()].concat(), bytes);
+            // An abort may release the Stack, not this in-flight frame.
+            scope.shutdown(true);
+            assert_eq!(outstanding(&scope), 1);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(sent, TunOutput::Packet(bytes.len()));
+    assert_eq!(outstanding(&scope), 0);
+    drop(flow);
+    driver.finish_turn(&mut cx, now);
+    drop((driver, owner, scope));
+    assert_eq!(budget.used(), 0);
+}
+
+#[cfg(packet_datapath)]
+#[test]
+fn inline_turn_preserves_credit_fin_and_abort_wakes() {
+    let now = Instant::now();
+    let client = "10.0.0.2:40000".parse().unwrap();
+    let (scope, owner, _) = runtime(now);
+    let (mut flow, _) = handshake(&scope, now, client, 100);
+    let mut driver = owner.hand_off();
+    let wakes = Arc::new(DeviceWakes(0.into()));
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    let app = Arc::new(DeviceWakes(0.into()));
+    let app_waker = Waker::from(app.clone());
+    let mut writer = Context::from_waker(&app_waker);
+    driver.finish_turn(&mut cx, now);
+    assert!(
+        crate::tun::pump::service_turn(std::slice::from_mut(&mut driver), &mut cx, now, |_, _| {
+            assert!(matches!(
+                Pin::new(&mut flow).poll_write(&mut writer, &[7; 8192]),
+                Poll::Ready(Ok(8192))
+            ));
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+            Ok(true)
+        })
+        .unwrap()
+    );
+    assert!(
+        Pin::new(&mut flow)
+            .poll_write(&mut writer, b"blocked")
+            .is_pending()
+    );
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        0,
+        "already continuing inline"
+    );
+    let credit = scope
+        .0
+        .protocol()
+        .unwrap()
+        .ledger
+        .reserve_tx(TxClass::Bulk)
+        .unwrap();
+    driver.begin_turn(now);
+    assert_eq!(
+        driver
+            .write_tun(now, TxClass::Bulk, |_, _, _| unreachable!())
+            .unwrap(),
+        TunOutput::Idle
+    );
+    assert!(matches!(
+        Pin::new(&mut flow).poll_shutdown(&mut writer),
+        Poll::Ready(Ok(()))
+    ));
+    assert!(
+        driver.finish_tun_turn(&mut cx, now, false),
+        "late FIN needs a continuation"
+    );
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    assert!(driver.deadline().is_some());
+    scope
+        .0
+        .protocol()
+        .unwrap()
+        .ledger
+        .cancel_tx(credit)
+        .unwrap();
+    scope.shutdown(false);
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    driver.begin_turn(now);
+    let mut buf = [0; 1];
+    assert!(
+        Pin::new(&mut flow)
+            .poll_read(&mut writer, &mut tokio::io::ReadBuf::new(&mut buf))
+            .is_pending()
+    );
+    let prior = app.0.load(Ordering::SeqCst);
+    scope.shutdown(true);
+    assert!(app.0.load(Ordering::SeqCst) > prior);
+    assert!(matches!(
+        Pin::new(&mut flow).poll_write(&mut writer, b"done"),
+        Poll::Ready(Err(_))
+    ));
+    drop(flow);
+    driver.finish_turn(&mut cx, now);
+    assert!(scope.0.inner.lock().finished);
+}
+
+#[cfg(packet_datapath)]
+#[test]
+fn chunk_exchange_preserves_unsent_suffix_under_pressure() {
+    let now = Instant::now();
+    let client = "10.0.0.2:40000".parse().unwrap();
+    let (scope, owner, budget) = runtime(now);
+    let (mut flow, _) = handshake(&scope, now, client, 100);
+    let chunk = flow.tx_chunk_size().unwrap();
+    assert_eq!(chunk, 4096);
+    let mut buf = vec![19; chunk].into_boxed_slice();
+    let original = buf.as_ptr();
+    assert!(matches!(
+        write_chunk(&mut flow, &mut buf, chunk),
+        Poll::Ready(Ok((4096, 4096)))
+    ));
+    assert_ne!(buf.as_ptr(), original, "aligned TX copied the payload");
+    let mut driver = owner.hand_off();
+    driver.serial_tun = true;
+    driver.begin_turn(now);
+    let first = bulk(&mut driver, now, |_, parts, _| {
+        assert_eq!(parts[0].as_ptr(), original);
+        assert!(parts.concat().iter().all(|b| *b == 19));
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(first, TunOutput::Packet(_)));
+    let pressure = budget.reserve((32 << 20) - budget.used()).unwrap();
+    buf.fill(42);
+    let replacement = buf.as_ptr();
+    assert!(write_chunk(&mut flow, &mut buf, chunk).is_pending());
+    assert_eq!(buf.as_ptr(), replacement);
+    drop(pressure);
+    assert!(matches!(
+        write_chunk(&mut flow, &mut buf, 3),
+        Poll::Ready(Ok((3, 4093)))
+    ));
+    buf.fill(91);
+    let p = buf.as_ptr();
+    assert!(matches!(
+        write_chunk(&mut flow, &mut buf, chunk),
+        Poll::Ready(Ok((4093, 4096)))
+    ));
+    assert_eq!(buf.as_ptr(), p);
+    assert_eq!(&buf[4093..], &[91; 3]);
+    assert!(write_chunk(&mut flow, &mut buf, chunk).is_pending());
+    scope.shutdown(true);
+    drop((flow, driver, owner, scope));
+    assert_eq!(budget.used(), 0);
+}
+
+#[cfg(packet_datapath)]
+#[test]
+fn pinned_writes_share_storage_and_amortize_the_scope_lock() {
+    use stats_alloc::{INSTRUMENTED_SYSTEM, Region};
+    if crate::test_support::run_exact_in_child(
+        "HONK_TUN_PINS_HEAP",
+        "control::netstack::tests::driven::pinned_writes_share_storage_and_amortize_the_scope_lock",
+    ) {
+        return;
+    }
+    let now = Instant::now();
+    let (scope, owner, budget) = runtime(now);
+    let client = "10.0.0.2:40000".parse().unwrap();
+    let (mut flow, _) = handshake(&scope, now, client, 100);
+    let mut driver = owner.hand_off();
+    let initial = budget.used();
+    let deny = budget.reserve(budget.limit() - initial).unwrap();
+    assert_eq!(
+        driver.prepare_tun_output().unwrap_err().kind(),
+        io::ErrorKind::OutOfMemory
+    );
+    assert_eq!(budget.used(), budget.limit());
+    drop(deny);
+    driver.prepare_tun_output().unwrap();
+    let chunk = flow.tx_chunk_size().unwrap();
+    let mut bytes = vec![42; chunk].into_boxed_slice();
+    let expected = bytes.as_ptr();
+    assert!(
+        matches!(write_chunk(&mut flow, &mut bytes, chunk), Poll::Ready(Ok((n, _))) if n == chunk)
+    );
+    driver.begin_turn(now);
+    let before = scope.stats().unwrap().tx_packets;
+    let mut sent = 0;
+    let mut pulls = 0;
+    let mut packets = 0;
+    let mut writer = driver.tun_writer();
+    device::WRITER_LOCKS.set(0);
+    for _ in 0..BATCH {
+        pulls += 1;
+        let heap = Region::new(&INSTRUMENTED_SYSTEM);
+        let out = writer
+            .write_tun(now, TxClass::Bulk, |_, parts, _| {
+                assert!(scope.0.inner.try_lock().is_some());
+                assert_eq!(
+                    parts[0].as_ptr(),
+                    expected.wrapping_add(sent),
+                    "TCP payload staged"
+                );
+                sent += parts[0].len();
+                Ok(())
+            })
+            .unwrap();
+        if matches!(out, TunOutput::Packet(_)) {
+            let delta = heap.change();
+            assert_eq!((delta.allocations, delta.reallocations), (0, 0));
+            packets += 1;
+            assert_eq!(scope.stats().unwrap().tx_packets, before + packets);
+        }
+        if out == TunOutput::Idle {
+            break;
+        }
+    }
+    drop(writer);
+    assert!(packets >= 3);
+    assert_eq!(sent, chunk);
+    assert!(
+        device::WRITER_LOCKS.get() <= pulls + 1,
+        "per-packet second lock"
+    );
+    assert_eq!(outstanding(&scope), 0);
+    scope.shutdown(true);
+    drop((flow, driver, owner, scope));
+    assert_eq!(budget.used(), 0);
+}
+
+#[cfg(packet_datapath)]
+#[test]
+fn retransmit_survives_ack_then_device_unwind_and_abort() {
+    let now = Instant::now();
+    let (scope, owner, budget) = runtime(now);
+    let client = "10.0.0.2:40000".parse().unwrap();
+    let (mut flow, ack) = handshake(&scope, now, client, 100);
+    let mut driver = owner.hand_off();
+    driver.prepare_tun_output().unwrap();
+    let mut data = vec![15; 4096].into_boxed_slice();
+    let original = data.as_ptr();
+    assert!(matches!(
+        write_chunk(&mut flow, &mut data, 400),
+        Poll::Ready(Ok((400, _)))
+    ));
+    driver.begin_turn(now);
+    let first = bulk(&mut driver, now, |_, parts, _| {
+        assert_eq!(parts[0].as_ptr(), original, "pin address changed");
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(first, TunOutput::Packet(_)));
+    let later = now + Duration::from_secs(3);
+    let mut attempted = false;
+    let failed = catch_unwind(AssertUnwindSafe(|| {
+        driver.begin_turn(later);
+        bulk(&mut driver, later, |_, parts, _| {
+            assert_eq!(parts[0].as_ptr(), original);
+            assert_eq!(parts[0], &[15; 400]);
+            write_now(&mut flow, &[22; 32], 32);
+            assert_eq!(
+                scope.receive(
+                    &segment(client, 101, ack.wrapping_add(400), tcp::ACK, &[]),
+                    later
+                ),
+                Rx::Consumed
+            );
+            assert_eq!(parts[0], &[15; 400]);
+            attempted = true;
+            panic!("device unwind")
+        })
+    }));
+    assert!(failed.is_err() && attempted);
+    assert_eq!(scope.0.protocol().unwrap().unpublished_tun, 1);
+    driver.begin_turn(later);
+    let err = bulk(&mut driver, later, |_, parts, _| {
+        assert_eq!(parts[0].as_ptr(), original);
+        scope.shutdown(true);
+        assert_eq!(parts[0], &[15; 400]);
+        Err(io::ErrorKind::WriteZero.into())
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    assert_eq!(outstanding(&scope), 0);
+    drop((flow, driver, owner, scope));
+    assert_eq!(budget.used(), 0);
+}
+
+#[cfg(packet_datapath)]
+#[test]
+fn closed_handle_retransmits_until_output_retirement() {
+    use Finish::*;
+    enum Finish {
+        Retry,
+        Export,
+        Abort,
+        Dispose,
+    }
+    for case in [Retry, Export, Abort, Dispose] {
+        let now = Instant::now();
+        let (scope, owner, budget) = runtime(now);
+        let client = "10.0.0.2:40000".parse().unwrap();
+        let (mut flow, ack) = handshake(&scope, now, client, 100);
+        let sibling = sibling(&scope, now);
+        let id = flow.flow_id();
+        let mut driver = owner.hand_off();
+        driver.prepare_tun_output().unwrap();
+        let peer_first = matches!(case, Export);
+        let peer_fin = segment(client, 101, ack, tcp::ACK | tcp::FIN, &[]);
+        if peer_first {
+            assert_eq!(scope.receive(&peer_fin, now), Rx::Consumed);
+        }
+        let mut data = vec![27; flow.tx_chunk_size().unwrap()].into_boxed_slice();
+        let original = data.as_ptr();
+        assert!(matches!(
+            write_chunk(&mut flow, &mut data, 503),
+            Poll::Ready(Ok((503, _)))
+        ));
+        drop(flow);
+        driver.begin_turn(now);
+        {
+            let inner = scope.0.protocol().unwrap();
+            assert_eq!(inner.shared_apps, 1);
+            assert!(inner.stack.as_ref().unwrap().tcp_state(id).is_none());
+        }
+        let send =
+            |driver: &mut PacketDriver, at, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>| {
+                bulk(driver, at, |header, parts, tx| {
+                    assert_eq!(tx.flow, Some(id));
+                    assert!(scope.0.inner.try_lock().is_some());
+                    assert_eq!(parts[0].as_ptr(), original, "closing payload copied");
+                    let packet = [header, &parts.concat()].concat();
+                    let (h, bytes) = decode_packet(&packet);
+                    assert_eq!(h.seq, ack);
+                    assert_ne!(h.flags & tcp::FIN, 0);
+                    assert_eq!(bytes, [27; 503]);
+                    let result = sink(&packet);
+                    assert_eq!(parts[0], bytes);
+                    result
+                })
+            };
+        assert!(matches!(
+            send(&mut driver, now, &mut |_| Ok(())),
+            Ok(TunOutput::Packet(_))
+        ));
+        if matches!(case, Abort) {
+            assert_eq!(scope.receive(&peer_fin, now), Rx::Consumed);
+        }
+        let later = now + Duration::from_secs(3);
+        driver.begin_turn(later);
+        let mut retry = vec![];
+        let err = send(&mut driver, later, &mut |packet| {
+            retry.extend_from_slice(packet);
+            let cumulative = segment(
+                client,
+                if matches!(case, Export | Abort) {
+                    102
+                } else {
+                    101
+                },
+                ack.wrapping_add(504),
+                tcp::ACK,
+                &[],
+            );
+            std::thread::scope(|s| {
+                s.spawn(|| assert_eq!(scope.receive(&cumulative, later), Rx::Consumed));
+            });
+            Err(io::ErrorKind::WouldBlock.into())
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        match case {
+            Retry => assert!(matches!(
+                send(&mut driver, later, &mut |packet| {
+                    assert_eq!(packet, retry);
+                    Ok(())
+                }),
+                Ok(TunOutput::Packet(_))
+            )),
+            Export => {
+                let output = exported(&mut driver, &mut context(), TxClass::Bulk).unwrap();
+                assert_eq!(output.packet(), retry);
+                output.release();
+            }
+            Abort => {
+                let err = send(&mut driver, later, &mut |packet| {
+                    assert_eq!(packet, retry);
+                    scope.shutdown(true);
+                    Err(io::ErrorKind::Interrupted.into())
+                })
+                .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+            }
+            Dispose => {
+                scope.shutdown(false);
+                assert!(!driver.service_closing(&mut context(), later));
+            }
+        }
+        {
+            let inner = scope.0.protocol().unwrap();
+            assert_eq!(inner.ledger.outstanding_tx().count(), 0);
+            assert!(
+                inner
+                    .tun_payload
+                    .as_ref()
+                    .is_none_or(|pin| pin.payload_len() == 0)
+            );
+        }
+        scope.shutdown(true);
+        drop((driver, sibling, owner, scope));
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[cfg(packet_datapath)]
+#[test]
+fn partial_ack_then_append_and_close_preserve_retry_and_tail() {
+    let now = Instant::now();
+    let (scope, owner, budget) = runtime(now);
+    let client = "10.0.0.2:40000".parse().unwrap();
+    let (flow, ack) = handshake(&scope, now, client, 100);
+    let sibling = sibling(&scope, now);
+    let mut flow = Some(flow);
+    let mut driver = owner.hand_off();
+    driver.prepare_tun_output().unwrap();
+    let prefix = [15; 503];
+    let tail = [21; 29];
+    let data = [prefix.as_slice(), &tail].concat();
+    write_now(flow.as_mut().unwrap(), &prefix, 503);
+    let mut first = Vec::new();
+    let mut delivered = vec![false; data.len()];
+    let mut retried = false;
+    for seconds in [0, 3, 9] {
+        let at = now + Duration::from_secs(seconds);
+        driver.begin_turn(at);
+        for _ in 0..BATCH {
+            let result = driver.write_tun(at, TxClass::Bulk, |header, parts, _| {
+                let packet = [header, &parts.concat()].concat();
+                let (h, body) = decode_packet(&packet);
+                let start = h.seq.wrapping_sub(ack) as usize;
+                if let Some(mut writer) = flow.take() {
+                    assert_eq!(start, 0);
+                    assert_eq!(body, prefix);
+                    std::thread::scope(|threads| {
+                        threads.spawn(|| {
+                            assert_eq!(
+                                scope.receive(
+                                    &segment(client, 101, ack.wrapping_add(173), tcp::ACK, &[]),
+                                    at
+                                ),
+                                Rx::Consumed
+                            );
+                            write_now(&mut writer, &tail, 29);
+                            drop(writer);
+                        });
+                    });
+                    assert_eq!(parts.concat(), prefix);
+                    first = packet;
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                if !retried {
+                    assert_eq!(packet, first);
+                    retried = true;
+                } else {
+                    assert_eq!(body, &data[start..start + body.len()]);
+                    delivered[start..start + body.len()].fill(true);
+                }
+                Ok(())
+            });
+            match result {
+                Ok(TunOutput::Idle) => break,
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+                _ => {}
+            }
+        }
+    }
+    assert!(retried && delivered[173..].iter().all(|&sent| sent));
+    assert!(!delivered[..173].iter().any(|&sent| sent));
+    scope.shutdown(true);
+    drop((driver, sibling, owner, scope, flow));
+    assert_eq!(budget.used(), 0);
 }

@@ -349,8 +349,14 @@ impl DirectReactor {
         } else {
             slot.watch_generation + 1
         };
+        // An urgent mark can split a normal TCP read even with data still
+        // queued. The outer edge alone would not guarantee another poll.
+        let interest = match self.epoll {
+            ReactorEpoll::Owned { .. } => READ_INTEREST | libc::EPOLLPRI as u32,
+            ReactorEpoll::Shared { .. } => READ_INTEREST,
+        };
         let mut event = libc::epoll_event {
-            events: READ_INTEREST,
+            events: interest,
             u64: self.epoll.token(watch_generation, index),
         };
         if let Err(error) =
@@ -379,17 +385,31 @@ impl DirectReactor {
         }
         slot.waiting_epoll = waiting;
         if waiting {
+            // An upload stall or forwarded FIN can expose a queued write/error
+            // edge before the outer poll. Read EAGAIN itself needs no probe.
             if self.epoll_waiters == 0
-                && let ReactorEpoll::Owned { kernel_ready, .. } = &mut self.epoll
+                && let ReactorEpoll::Owned {
+                    kernel_ready,
+                    notification,
+                    ..
+                } = &mut self.epoll
+                && (notification.is_none()
+                    || slot
+                        .pump
+                        .as_ref()
+                        .is_some_and(Pump::waiting_for_write_or_error))
             {
-                // The inner fd may still hold edges queued while polling was bypassed.
                 *kernel_ready = true;
             }
             self.epoll_waiters += 1;
         } else {
             self.epoll_waiters -= 1;
             if self.epoll_waiters() == 0
-                && let ReactorEpoll::Owned { kernel_ready, .. } = &mut self.epoll
+                && let ReactorEpoll::Owned {
+                    kernel_ready,
+                    notification: None,
+                    ..
+                } = &mut self.epoll
             {
                 *kernel_ready = false;
             }
@@ -438,6 +458,12 @@ impl DirectReactor {
 
     // Bind to the runtime polling this owner, not to the startup/coordinator runtime.
     pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
+        self.arm_notification(cx)?;
+        Ok(self.has_pending_work())
+    }
+
+    // Only Pending guarantees a registered waiter for this task.
+    pub(crate) fn arm_notification(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         let waiters = self.epoll_waiters();
         let ReactorEpoll::Owned {
             epoll,
@@ -446,47 +472,66 @@ impl DirectReactor {
             ..
         } = &mut self.epoll
         else {
-            return Ok(self.has_pending_work());
+            return Ok(false);
         };
         if notification.is_none() {
             *notification = Some(super::epoll::register_readable(epoll.notification_fd()?)?);
         }
-        if waiters != 0
-            && let Poll::Ready(guard) = notification
-                .as_ref()
-                .expect("registered epoll")
-                .poll_read_ready(cx)
-        {
-            // service() drains the inner fd after clearing this edge. A full batch
-            // self-schedules; later arrivals supply fresh edges to the outer driver.
-            guard?.clear_ready();
-            *kernel_ready = true;
+        if waiters == 0 || *kernel_ready {
+            return Ok(false);
         }
-        Ok(self.has_pending_work())
+        let Poll::Ready(guard) = notification.as_ref().unwrap().poll_read_ready(cx) else {
+            return Ok(true);
+        };
+        // After clearing the edge the owner owes a bounded drain.
+        guard?.clear_ready();
+        *kernel_ready = true;
+        Ok(false)
     }
 
-    // Resuming the first epoll waiter sets kernel_ready speculatively. Resolve
-    // that hint here instead of forcing a whole TUN turn after a short read.
     pub(crate) fn poll_remaining(
         &mut self,
         cx: &mut Context<'_>,
         now: Instant,
+        armed: bool,
+        published: bool,
     ) -> io::Result<bool> {
-        let events = self.ready.is_empty() && self.collect_events()? != 0;
-        Ok(self.poll_ready(cx)? || events || self.deadline().is_some_and(|at| at <= now))
+        if self.has_pending_work() || self.deadline().is_some_and(|at| at <= now) {
+            return Ok(true);
+        }
+        // An external progress callback can synchronously supply another reply.
+        if published
+            && self.epoll_waiters() != 0
+            && let ReactorEpoll::Owned { kernel_ready, .. } = &mut self.epoll
+        {
+            *kernel_ready = true;
+            if self.collect_events()? != 0 {
+                return Ok(true);
+            }
+        }
+        if armed || !self.poll_ready(cx)? {
+            return Ok(false);
+        }
+        // A software-ready pump may have drained the socket since Tokio
+        // observed the edge. Dispatch one batch now; rearm after an empty drain.
+        Ok(self.collect_events()? != 0 || self.poll_ready(cx)?)
     }
 
     pub(crate) fn has_pending_work(&self) -> bool {
-        matches!(
+        (matches!(
             self.epoll,
             ReactorEpoll::Owned {
                 kernel_ready: true,
                 ..
             }
-        ) || !self.ready.is_empty()
+        ) && self.epoll_waiters() != 0)
+            || !self.ready.is_empty()
     }
 
     fn collect_events(&mut self) -> io::Result<usize> {
+        if self.epoll_waiters() == 0 {
+            return Ok(0);
+        }
         let ReactorEpoll::Owned {
             epoll,
             kernel_ready,
@@ -495,7 +540,6 @@ impl DirectReactor {
         else {
             return Ok(0);
         };
-        // The last waiter clears kernel_ready even if the epoll fd remains readable.
         if !*kernel_ready {
             return Ok(0);
         }
@@ -513,7 +557,7 @@ impl DirectReactor {
                 return Err(error);
             }
         };
-        // Processing the batch may satisfy the last waiter and clear this flag.
+        // Another batch may already be queued; do not require a fresh edge.
         *kernel_ready = n == BATCH;
         for event in &events[..n] {
             self.socket_ready(event.u64, event.events);

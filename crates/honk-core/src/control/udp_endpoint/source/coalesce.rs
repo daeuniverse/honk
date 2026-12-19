@@ -37,7 +37,7 @@ impl<T> ReplyBurst<T> {
         if !(1..=2048).contains(&size)
             || run.iter().any(|p| p.len() != size)
             || socket.packet_source.is_some()
-            || !matches!(&socket.socket, ReplySocketFd::Packet(sender) if matches!(sender.physical_scope(client),Ok(None)))
+            || !matches!(&socket.socket, ReplySocketFd::Packet(sender) if sender.supports_uso(client))
         {
             return false;
         }
