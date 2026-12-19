@@ -20,7 +20,7 @@ fn a_tight_queue_funds_fewer_complete_receive_buffers() {
     ] {
         let budget = MemoryBudget::new(kib << 10);
         let root = MemoryBudget::new(2 << 20);
-        let grant = Buffers::reserve(&root, Some(&budget), 32).map(BatchGrant::allocate);
+        let grant = Buffers::reserve(&root, Some(&budget), 32, false).map(BatchGrant::allocate);
         assert_eq!(grant.as_ref().map(|(buffers, _)| buffers.len()), expected);
         if let Some((buffers, _)) = &grant {
             assert!(budget.used() > buffers.len() * budget::RECEIVE_BYTES);
@@ -36,11 +36,26 @@ fn a_tight_queue_funds_fewer_complete_receive_buffers() {
 fn four_queues_fit_full_receive_vectors_under_six_mib() {
     let root = MemoryBudget::new(24 << 20);
     let cap = MemoryBudget::new(root.limit() / 4);
-    let queues: [_; 4] =
-        std::array::from_fn(|_| Buffers::reserve(&root, Some(&cap), 256).unwrap().allocate());
+    let queues: [_; 4] = std::array::from_fn(|_| {
+        Buffers::reserve(&root, Some(&cap), 256, false)
+            .unwrap()
+            .allocate()
+    });
     assert!(queues.iter().all(|(cells, _)| cells.len() == 16));
     assert_eq!(root.used(), cap.used());
     drop(queues);
+    assert_eq!((root.used(), cap.used()), (0, 0));
+
+    let (bare_cells, bare_credit) = Buffers::reserve(&root, Some(&cap), 256, true)
+        .unwrap()
+        .allocate();
+    assert_eq!(
+        bare_cells.len(),
+        4,
+        "bare TUN DirectUdp must cap at 4 slabs"
+    );
+    assert!(cap.used() <= 300 << 10);
+    drop((bare_cells, bare_credit));
     assert_eq!((root.used(), cap.used()), (0, 0));
 }
 

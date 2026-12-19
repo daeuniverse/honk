@@ -27,7 +27,7 @@
 
 mod aead2022;
 mod datagram;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod gro;
 mod stream;
 
@@ -561,9 +561,9 @@ impl ShadowsocksHandler {
             server_addr, target
         );
         Ok(SsUdpTransport {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             gro: Default::default(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             gso_refused: Default::default(),
             socket: outbound,
             crypto,
@@ -584,9 +584,9 @@ impl ShadowsocksHandler {
 /// shared, and the outer socket stays pinned to the server while the
 /// authenticated inner address names the real remote peer.
 struct SsUdpTransport {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     gro: gro::Receiver,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     gso_refused: std::sync::atomic::AtomicBool,
     socket: tokio::net::UdpSocket,
     crypto: SsUdpCrypto,
@@ -698,20 +698,20 @@ impl PacketTransport for SsUdpTransport {
         65_507usize.saturating_sub(header + self.socks.len() + aead2022::TAG_LEN) as u16
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn continue_receive_burst(&self) -> bool {
         self.gro.take_full() || self.receive_backlog()
     }
 
     fn receive_backlog(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.gro.pending() {
             return true;
         }
         wire::backlog(&self.socket)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn receive_batch_width(
         &self,
         funded: usize,
@@ -726,6 +726,11 @@ impl PacketTransport for SsUdpTransport {
         } else {
             funded
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn release_receive_batch(&self) -> bool {
+        self.gro.release()
     }
     fn relay_addr(&self) -> SocketAddr {
         self.target
@@ -746,9 +751,9 @@ impl PacketTransport for SsUdpTransport {
     }
 
     fn receive<'a>(&'a self, slots: PacketSlots<'a>) -> RecvUdpFuture<'a> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         self.gro.record_batch(false);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if self.gro.active()
             || (matches!(&slots, PacketSlots::Batch(b) if b.len() > 1)
                 && self.gro.enable(&self.socket))
@@ -763,7 +768,7 @@ impl PacketTransport for SsUdpTransport {
                 wire::poll_readable(&self.socket, cx, &|_| Ok(()), || {
                     let mut decode = self.decoder();
                     wire::receive(&self.socket, slots, |packet| Ok(decode(packet))).map(|n| {
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
                         self.gro.record_batch(n == slots.len());
                         (n, None)
                     })

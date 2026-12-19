@@ -674,6 +674,7 @@ pub(super) async fn run_endpoint_driver(
             send_timeout.as_mut(),
             packet,
             i == 0,
+            bare_idle.is_none(),
         )
         .await
         else {
@@ -841,6 +842,7 @@ async fn send_followers(
             send_timeout.as_mut(),
             packet,
             false,
+            bare_idle.is_none(),
         )
         .await
         {
@@ -992,6 +994,7 @@ async fn send_one(
     send_timeout: std::pin::Pin<&mut tokio::time::Sleep>,
     packet: QueuedDatagram,
     first: bool,
+    refresh_on_send: bool,
 ) -> Result<(), PacketSendFailure> {
     let started = first.then(Instant::now);
     prepare_send(endpoint, stats, &packet, first, queue_now())?;
@@ -1030,6 +1033,7 @@ async fn send_one(
         started,
         result,
         monotonic_nanos(),
+        refresh_on_send,
     )
 }
 
@@ -1093,13 +1097,16 @@ pub(super) fn settle_send(
     started: Option<Instant>,
     result: Result<Option<Instant>, PacketSendFailure>,
     now: i64,
+    refresh_on_send: bool,
 ) -> Result<(), PacketSendFailure> {
     if let Some(started) = started {
         stats.record_udp_first_send_latency(started.elapsed());
     }
     match result {
         Ok(started_at) => {
-            endpoint.refresh_at(now);
+            if refresh_on_send {
+                endpoint.refresh_at(now);
+            }
             endpoint.tracker_upload(length as u64);
             if !endpoint.has_sent_datagram.load(Ordering::Relaxed) {
                 endpoint.has_sent_datagram.store(true, Ordering::Release);

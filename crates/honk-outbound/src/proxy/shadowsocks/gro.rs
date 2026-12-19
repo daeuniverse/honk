@@ -65,6 +65,20 @@ impl Receiver {
         queue.lock().credits[usize::from(funded == MAX_RECEIVE)] = Some(Arc::clone(credit));
     }
 
+    pub(super) fn release(&self) -> bool {
+        let Some(Some(queue)) = self.queue.get() else {
+            return true;
+        };
+        let mut q = queue.lock();
+        if !q.ready.is_empty() {
+            return false;
+        }
+        q.slabs.clear();
+        q.slabs.shrink_to_fit();
+        q.credits = [None, None];
+        true
+    }
+
     pub(super) fn active(&self) -> bool {
         matches!(self.queue.get(), Some(Some(_)))
     }

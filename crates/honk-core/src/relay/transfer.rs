@@ -148,6 +148,8 @@ struct Buffer {
     start: usize,
     end: usize,
     idle: Option<IdleShrink>,
+    // Declared after `bytes`: dropping `Buffer` frees the slice before refunding credit.
+    upgrade: Option<honk_netstack::MemoryReservation>,
 }
 
 impl Buffer {
@@ -165,6 +167,7 @@ impl Buffer {
         cx: &mut Context<'_>,
         rd: &mut R,
         wr: &mut W,
+        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
     ) -> Poll<Result<(), RelayError>> {
         if self.start != self.end {
             return Poll::Ready(Ok(()));
@@ -177,7 +180,17 @@ impl Buffer {
         if self.bytes.is_empty() {
             self.resize(RELAY_BUF_MIN, upload);
         } else if self.end == self.bytes.len() && self.end < RELAY_BUF_SIZE {
-            self.resize(RELAY_BUF_SIZE, upload);
+            let can_upgrade = if let Some(b) = budget {
+                if self.upgrade.is_none() {
+                    self.upgrade = b.reserve(COPY_BUFFER_UPGRADE);
+                }
+                self.upgrade.is_some()
+            } else {
+                true
+            };
+            if can_upgrade {
+                self.resize(RELAY_BUF_SIZE, upload);
+            }
         }
         self.start = 0;
         self.end = 0;
@@ -185,7 +198,12 @@ impl Buffer {
         match Pin::new(rd).poll_read(cx, &mut buf) {
             Poll::Pending => {
                 ready!(way.pending_read(cx, wr))?;
-                poll_idle_shrink(&mut self.idle, &mut self.bytes, way.written, cx);
+                if self.bytes.len() > RELAY_BUF_MIN && idle_elapsed(&mut self.idle, way.written, cx)
+                {
+                    // Shrink storage strictly before refunding the upgrade credit.
+                    self.bytes = vec![0; RELAY_BUF_MIN].into_boxed_slice();
+                    self.upgrade = None;
+                }
                 Poll::Pending
             }
             Poll::Ready(r) => {
@@ -196,8 +214,10 @@ impl Buffer {
                 self.end = buf.filled().len();
                 way.offer(self.end);
                 if self.end == 0 {
+                    // Drop storage strictly before refunding the upgrade credit.
                     self.bytes = Box::default();
                     self.idle = None;
+                    self.upgrade = None;
                 }
                 Poll::Ready(Ok(()))
             }
@@ -210,8 +230,9 @@ impl Buffer {
         cx: &mut Context<'_>,
         rd: &mut R,
         wr: &mut W,
+        budget: Option<&Arc<honk_netstack::MemoryBudget>>,
     ) -> Step {
-        ready!(self.fill(way, cx, rd, wr))?;
+        ready!(self.fill(way, cx, rd, wr, budget))?;
         if self.start == self.end {
             return Poll::Ready(Ok(0));
         }
@@ -221,12 +242,13 @@ impl Buffer {
     }
 }
 
-// The packet relay already owns COPY_BUFFER_MEMORY. At most one 64 KiB
-// plaintext flight plus its small-buffer replacement and cursor metadata.
-#[cfg(target_os = "linux")]
-pub(super) struct TlsBatch {
+// The packet relay already owns COPY_BUFFER_MEMORY (or COPY_BUFFER_BASE on bare TUN,
+// where slots >= base_slots incrementally reserve `chunk` bytes each from `budget`).
+#[cfg(packet_datapath)]
+pub(super) struct TlsBatch<'a> {
     slots: Vec<(Box<[u8]>, usize)>,
     limit: usize,
+    base_slots: usize,
     head: usize,
     start: usize,
     count: usize,
@@ -234,12 +256,16 @@ pub(super) struct TlsBatch {
     next: usize,
     terminal: Option<io::Result<()>>,
     idle: Option<IdleShrink>,
+    budget: Option<&'a Arc<honk_netstack::MemoryBudget>>,
+    // Declared after `slots`: dropping `TlsBatch` frees slot buffers before refunding credits.
+    upgrades: Vec<honk_netstack::MemoryReservation>,
 }
 
-#[cfg(target_os = "linux")]
-impl TlsBatch {
-    pub(super) fn new(chunk: usize) -> Self {
+#[cfg(packet_datapath)]
+impl<'a> TlsBatch<'a> {
+    pub(super) fn new(chunk: usize, budget: Option<&'a Arc<honk_netstack::MemoryBudget>>) -> Self {
         let capacity = ((RELAY_BUF_SIZE + 1) / chunk).max(1);
+        let base_slots = (RELAY_BUF_MIN / chunk).max(1);
         debug_assert!(
             capacity * (chunk + size_of::<(Box<[u8]>, usize)>())
                 + RELAY_BUF_SIZE
@@ -250,6 +276,7 @@ impl TlsBatch {
         Self {
             slots: Vec::with_capacity(capacity),
             limit: capacity,
+            base_slots,
             head: 0,
             start: 0,
             count: 0,
@@ -257,11 +284,15 @@ impl TlsBatch {
             next: chunk,
             terminal: None,
             idle: None,
+            budget,
+            upgrades: Vec::new(),
         }
     }
 
     fn finish(&mut self, result: io::Result<()>) -> Step {
+        // Drop slot buffers strictly before refunding incremental credits.
         self.slots.clear();
+        self.upgrades.clear();
         self.idle = None;
         Poll::Ready(result.map(|()| 0).map_err(|e| RelayError::new(e, false)))
     }
@@ -283,6 +314,14 @@ impl TlsBatch {
             let mut room = self.next;
             while self.count < self.limit {
                 if self.slots.len() == self.count {
+                    if let Some(budget) = self.budget
+                        && self.count >= self.base_slots
+                    {
+                        let Some(credit) = budget.reserve(self.chunk) else {
+                            break;
+                        };
+                        self.upgrades.push(credit);
+                    }
                     self.slots.push((vec![0; self.chunk].into_boxed_slice(), 0));
                     #[cfg(test)]
                     if self.count == 0 {
@@ -298,10 +337,12 @@ impl TlsBatch {
                         if (self.slots.len() > 1 || self.slots[0].0.len() > RELAY_BUF_MIN)
                             && idle_elapsed(&mut self.idle, way.written, cx)
                         {
+                            // Truncate slots strictly before refunding incremental credits.
                             self.slots.truncate(1);
                             if self.chunk > RELAY_BUF_MIN {
                                 self.slots[0].0 = vec![0; RELAY_BUF_MIN].into_boxed_slice();
                             }
+                            self.upgrades.clear();
                         }
                         return Poll::Pending;
                     }
@@ -382,7 +423,7 @@ pub(super) fn anytls<W: AsyncWrite + Unpin>(
     Poll::Ready(Ok(n))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 pub(super) fn anytls_tun(
     way: &mut Way<'_>,
     cx: &mut Context<'_>,
@@ -401,7 +442,7 @@ pub(super) fn anytls_tun(
     Poll::Ready(Ok(n))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 fn chunk_views(
     slots: &mut [(Box<[u8]>, usize)],
     start: usize,
@@ -420,6 +461,7 @@ pub(super) async fn duplex<C, P>(
     proxy: &mut P,
     park: Option<&Park<'_>>,
     live: Option<&RelayProgress>,
+    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
     mut download: impl FnMut(&mut Way<'_>, &mut Context<'_>, &mut P, &mut C) -> Step,
 ) -> Result<(u64, u64), RelayError>
 where
@@ -440,7 +482,9 @@ where
         let mut complete = true;
         for up in [first, !first] {
             let result = if up {
-                u.poll(cx, proxy, |way, cx, wr| upload.copy(way, cx, client, wr))
+                u.poll(cx, proxy, |way, cx, wr| {
+                    upload.copy(way, cx, client, wr, budget)
+                })
             } else {
                 d.poll(cx, client, |way, cx, wr| download(way, cx, proxy, wr))
             };
@@ -471,10 +515,11 @@ pub(super) async fn copy_phase<
     proxy: &mut P,
     park: Option<&Park<'_>>,
     live: Option<&RelayProgress>,
+    budget: Option<&Arc<honk_netstack::MemoryBudget>>,
 ) -> Result<(u64, u64), RelayError> {
     let mut buf = Buffer::default();
-    duplex(client, proxy, park, live, |way, cx, rd, wr| {
-        buf.copy(way, cx, rd, wr)
+    duplex(client, proxy, park, live, budget, |way, cx, rd, wr| {
+        buf.copy(way, cx, rd, wr, budget)
     })
     .await
 }
@@ -490,10 +535,10 @@ pub(super) async fn copy_way<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 ) -> Result<(), RelayError> {
     let mut buf = Buffer::default();
     let mut way = Way::new(progress, eof, upload, park);
-    poll_fn(|cx| way.poll(cx, wr, |way, cx, wr| buf.copy(way, cx, rd, wr))).await
+    poll_fn(|cx| way.poll(cx, wr, |way, cx, wr| buf.copy(way, cx, rd, wr, None))).await
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, packet_datapath))]
 mod tests {
     use super::*;
     use crate::control::netstack::{
@@ -513,7 +558,7 @@ mod tests {
             let budget = honk_netstack::MemoryBudget::new(32 << 20);
             let (scope, owner) = PacketScope::new(cfg, budget.clone(), limits(), now).unwrap();
             let (mut flow, _) = handshake(&scope, now, "10.0.0.2:40000".parse().unwrap(), 100);
-            let mut batch = TlsBatch::new(flow.tx_chunk_size().unwrap());
+            let mut batch = TlsBatch::new(flow.tx_chunk_size().unwrap(), None);
             let progress = CopyProgress::default();
             let eof = Eof::default();
             let mut way = Way::new(&progress, &eof, false, None);
@@ -563,6 +608,114 @@ mod tests {
             drop((flow, scope, owner));
             assert_eq!(budget.used(), 0);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bare_buffer_and_tls_batch_upgrade_cap_on_oom_and_shrink_before_refund() {
+        // Part 1: Buffer::fill upgrades 8 KiB -> 64 KiB (+COPY_BUFFER_UPGRADE), stays at 8 KiB on OOM,
+        // and refunds +COPY_BUFFER_UPGRADE on idle shrink.
+        let budget = Arc::new(honk_netstack::MemoryBudget::new(256 << 10));
+        let mut buf = Buffer::default();
+        let progress = CopyProgress::default();
+        let eof = Eof::default();
+        let mut way = Way::new(&progress, &eof, false, None);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let (mut tx, mut rx) = tokio::io::duplex(128 << 10);
+        let (mut wr, _rd_sink) = tokio::io::duplex(128 << 10);
+
+        // Saturate budget so Buffer cannot upgrade past 8 KiB.
+        let oom = budget.reserve(budget.limit()).unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut tx, &vec![1u8; RELAY_BUF_MIN * 2])
+            .await
+            .unwrap();
+        assert!(matches!(
+            buf.copy(&mut way, &mut cx, &mut rx, &mut wr, Some(&budget)),
+            Poll::Ready(Ok(n)) if n == RELAY_BUF_MIN
+        ));
+        assert_eq!(buf.bytes.len(), RELAY_BUF_MIN);
+        // Second full read with 0 free budget stays gracefully at 8 KiB with no error.
+        assert!(matches!(
+            buf.copy(&mut way, &mut cx, &mut rx, &mut wr, Some(&budget)),
+            Poll::Ready(Ok(n)) if n == RELAY_BUF_MIN
+        ));
+        assert_eq!(buf.bytes.len(), RELAY_BUF_MIN);
+        drop(oom);
+        assert_eq!(budget.used(), 0);
+
+        // Now with free budget, saturated read upgrades to RELAY_BUF_SIZE (+COPY_BUFFER_UPGRADE).
+        tokio::io::AsyncWriteExt::write_all(&mut tx, &vec![2u8; RELAY_BUF_SIZE])
+            .await
+            .unwrap();
+        assert!(matches!(
+            buf.copy(&mut way, &mut cx, &mut rx, &mut wr, Some(&budget)),
+            Poll::Ready(Ok(n)) if n == RELAY_BUF_SIZE
+        ));
+        assert_eq!(buf.bytes.len(), RELAY_BUF_SIZE);
+        assert_eq!(budget.used(), COPY_BUFFER_UPGRADE);
+
+        // Idle shrink drops 64 KiB slice back to 8 KiB and refunds COPY_BUFFER_UPGRADE.
+        assert!(
+            buf.copy(&mut way, &mut cx, &mut rx, &mut wr, Some(&budget))
+                .is_pending()
+        );
+        tokio::time::advance(RELAY_BUF_IDLE_SHRINK + std::time::Duration::from_millis(1)).await;
+        assert!(
+            buf.copy(&mut way, &mut cx, &mut rx, &mut wr, Some(&budget))
+                .is_pending()
+        );
+        assert_eq!(buf.bytes.len(), RELAY_BUF_MIN);
+        assert_eq!(budget.used(), 0);
+
+        // Part 2: TlsBatch (chunk = 4 KiB) fits slots 0..2 with 0 extra charge, charges +4 KiB
+        // per slot >= 2, caps cleanly on OOM, and refunds all slot credits on idle shrink.
+        let mut cfg = config();
+        cfg.tcp_chunk = Some(4096);
+        cfg.tcp_snd_buf_max = 65536;
+        let now = std::time::Instant::now();
+        let stack_budget = honk_netstack::MemoryBudget::new(32 << 20);
+        let (scope, owner) = PacketScope::new(cfg, stack_budget.clone(), limits(), now).unwrap();
+        let (mut flow, _) = handshake(&scope, now, "10.0.0.2:40001".parse().unwrap(), 200);
+        let tls_budget = Arc::new(honk_netstack::MemoryBudget::new(4096)); // Room for only 1 extra slot (slot 2)!
+        let mut batch = TlsBatch::new(flow.tx_chunk_size().unwrap(), Some(&tls_budget));
+        let mut rd = ReadyRecords {
+            left: 4,
+            error: false,
+            ptrs: Vec::new(),
+        };
+        let mut way2 = Way::new(&progress, &eof, false, None);
+        // Slots 0, 1 are free (base_slots = 2), slot 2 reserves 4096 B, slot 3 hits OOM -> caps cleanly at 3 × 4096 = 12288 B!
+        let res = batch.exchange(&mut way2, &mut cx, &mut rd, &mut flow);
+        assert!(
+            matches!(res, Poll::Ready(Ok(n)) if n == 3 * 4096),
+            "TlsBatch must cap cleanly at funded slots on OOM: {res:?}"
+        );
+        assert_eq!(tls_budget.used(), 4096);
+        // Drain remaining 1 record within the initial 16 KiB send window (reusing funded slots, 0 extra charge).
+        let res2 = batch.exchange(&mut way2, &mut cx, &mut rd, &mut flow);
+        assert!(
+            matches!(res2, Poll::Ready(Ok(n)) if n == 4096),
+            "TlsBatch must reuse funded slots: {res2:?}"
+        );
+        assert!(
+            batch
+                .exchange(&mut way2, &mut cx, &mut rd, &mut flow)
+                .is_pending()
+        );
+        tokio::time::advance(RELAY_BUF_IDLE_SHRINK + std::time::Duration::from_millis(1)).await;
+        assert!(
+            batch
+                .exchange(&mut way2, &mut cx, &mut rd, &mut flow)
+                .is_pending()
+        );
+        assert_eq!(batch.slots.len(), 1);
+        assert_eq!(
+            tls_budget.used(),
+            0,
+            "TlsBatch must refund slot credits on idle shrink"
+        );
+        scope.shutdown(true);
+        drop((batch, flow, scope, owner));
+        assert_eq!(stack_budget.used(), 0);
     }
 
     struct ReadyRecords {

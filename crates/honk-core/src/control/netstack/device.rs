@@ -84,11 +84,12 @@ impl PacketScope {
         cfg.mtu = mtu;
         cfg.max_flows = live as u32;
         cfg.memory_limit = budget.limit() / 2;
+        cfg.fin_wait2_timeout = std::time::Duration::from_secs(15);
         // At 24 MiB, keep 256 live floors and 640 more slab slots for compact TIME_WAIT.
         let limits = RuntimeLimits {
             max_slots: live * 7 / 2,
             control_frames: CAPTURE_CONTROL_FRAMES,
-            bulk_frames: 64,
+            bulk_frames: if usize::from(mtu) > 4096 { 16 } else { 64 },
             max_waiters,
         };
         Self::new(cfg, Arc::clone(budget), limits, Instant::now())
@@ -374,9 +375,13 @@ impl TunWriter<'_> {
             let index = state.index(lease);
             let frames = &mut state.protocol.frames;
             let mut split = 0;
-            let max_len = state.protocol.frame_size;
-            let caps = state.protocol.cpu_tx_caps;
             let control = class == TxClass::Control;
+            let max_len = if control {
+                state.protocol.control_frame_size
+            } else {
+                state.protocol.frame_size
+            };
+            let caps = state.protocol.cpu_tx_caps;
             let mut submit = |header: &[u8], parts: &[&[u8]], tx: Transmit| {
                 if tx.len == 0 || tx.len > max_len {
                     return Err(invalid("invalid scatter output extent"));

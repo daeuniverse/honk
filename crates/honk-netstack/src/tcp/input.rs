@@ -43,6 +43,7 @@ impl Tcb {
         data: &[u8],
         gso: u16,
         pool: &mut Pool,
+        fin_wait2_timeout: Duration,
     ) -> InputOutcome {
         if self.state == TcpState::Closed {
             return InputOutcome::REJECTED;
@@ -184,6 +185,7 @@ impl Tcb {
             h,
             data.is_empty() && h.flags & FIN == 0 && old_wnd == self.snd_wnd,
             pool,
+            fin_wait2_timeout,
         );
         if self.state == TcpState::Closed {
             return InputOutcome::ACCEPTED;
@@ -373,6 +375,7 @@ impl Tcb {
         h: &Header,
         duplicate_candidate: bool,
         pool: &mut Pool,
+        fin_wait2_timeout: Duration,
     ) {
         if seq::lt(h.ack, self.snd_una) {
             return;
@@ -475,7 +478,7 @@ impl Tcb {
                 TcpState::FinWait1 => {
                     self.state = TcpState::FinWait2;
                     if !self.app_open {
-                        self.close_deadline = Some(now + super::TIME_WAIT);
+                        self.close_deadline = Some(now + fin_wait2_timeout);
                     }
                 }
                 TcpState::Closing => self.enter_timewait(now),

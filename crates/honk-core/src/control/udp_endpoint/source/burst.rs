@@ -16,6 +16,7 @@ pub(in crate::control::udp_endpoint) struct SourceBurst<'a> {
     view: &'a SourceEndpoint,
     io: &'a dyn AtomicDatagrams,
     quic: bool,
+    refresh_on_send: bool,
     packets: VecDeque<QueuedDatagram>,
     _credit: Option<MemoryCharge>,
 }
@@ -40,6 +41,7 @@ impl<'a> SourceBurst<'a> {
             view,
             io,
             quic: view.packet_transport().quic_path().is_some(),
+            refresh_on_send: pool.bare_idle.is_none(),
             packets: VecDeque::with_capacity(CAP),
             _credit: credit,
         })
@@ -194,8 +196,18 @@ impl<'a> SourceBurst<'a> {
                         let packet = self.packets.pop_front().unwrap();
                         let len = packet.data.len();
                         let start = started.take();
-                        settle_send(endpoint, stats, tracker, len, false, None, Ok(start), now)
-                            .expect("successful native submission");
+                        settle_send(
+                            endpoint,
+                            stats,
+                            tracker,
+                            len,
+                            false,
+                            None,
+                            Ok(start),
+                            now,
+                            self.refresh_on_send,
+                        )
+                        .expect("successful native submission");
                     }
                     continue;
                 }
@@ -217,6 +229,7 @@ impl<'a> SourceBurst<'a> {
                 None,
                 Err(failure),
                 now,
+                self.refresh_on_send,
             ) {
                 failure.follower(!self.quic)?;
             }

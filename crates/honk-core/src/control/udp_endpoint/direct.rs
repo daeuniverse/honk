@@ -46,9 +46,11 @@ impl Buffers {
         budget: &Arc<MemoryBudget>,
         cap: Option<&Arc<MemoryBudget>>,
         slots: usize,
+        bare: bool,
     ) -> Option<BatchGrant> {
         let waiters = slots.checked_mul(size_of::<Waker>())?;
-        [BUFFERS, 8, 4, 1].into_iter().find_map(|count| {
+        let tiers: &[usize] = if bare { &[4, 1] } else { &[BUFFERS, 8, 4, 1] };
+        tiers.iter().copied().find_map(|count| {
             BatchGrant::reserve(
                 |n| reserve_with_cap(budget, cap, n),
                 count,
@@ -271,9 +273,12 @@ impl Queue {
             return Err(candidate);
         };
         let buffer_credit = if self.backend == BackendKind::Epoll && table.buffer_credit.is_none() {
-            let Some(grant) =
-                Buffers::reserve(&self.budget, pool.live_cap.as_ref(), table.slots.len())
-            else {
+            let Some(grant) = Buffers::reserve(
+                &self.budget,
+                pool.live_cap.as_ref(),
+                table.slots.len(),
+                pool.bare_idle.is_some(),
+            ) else {
                 return Err(candidate);
             };
             Some(grant)

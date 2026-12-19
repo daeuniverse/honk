@@ -234,11 +234,11 @@ async fn standalone_tun_admits_dns_without_gateway_hold_credit() {
     let dns = "198.51.100.53:53".parse().unwrap();
     let other = "198.51.100.54:53".parse().unwrap();
     let query = dns_query_payload();
-    let body = FundedDatagram::copy_from(&query, &budget).unwrap();
+    let mut body = Some(FundedDatagram::copy_from(&query, &budget).unwrap());
     // Only the DNS index would need new credit: the datagram already owns its bytes.
     let pressure = budget.reserve(budget.limit() - budget.used()).unwrap();
-    let admitted = endpoints.queue_datagram(&tun, client, dns, 0, None, None, None, |_| {
-        Some(DatagramPayload::Funded(body))
+    let admitted = endpoints.queue_datagram(&tun, client, dns, 0, None, None, None, |_, _| {
+        body.take().map(DatagramPayload::Funded)
     });
     assert!(
         matches!(admitted, Ok((false, true))),
@@ -247,7 +247,7 @@ async fn standalone_tun_admits_dns_without_gateway_hold_credit() {
     assert!(!endpoints.retains_gateway_flow(tun.scope(), client, dns, wire::PROTO_UDP));
     drop(pressure);
     endpoints
-        .queue_datagram(&physical, client, dns, 0, None, None, None, |_| {
+        .queue_datagram(&physical, client, dns, 0, None, None, None, |_, _| {
             Some(DatagramPayload::Borrowed(&query))
         })
         .unwrap();
@@ -708,7 +708,7 @@ async fn physical_ready_udp_releases_the_only_receipt_without_cloning() {
             pool.close_packet_admission();
         }
         let refused = ep
-            .queue_datagram(&scope, src, dst, 0, None, None, None, |_| {
+            .queue_datagram(&scope, src, dst, 0, None, None, None, |_, _| {
                 Some(DatagramPayload::Borrowed(b"late"))
             })
             .unwrap();
@@ -1078,7 +1078,7 @@ async fn raw_udp53_dscp_change_cannot_reuse_the_previous_outbound() {
         let counts = stats.udp_snapshot();
         assert_eq!((counts.endpoint_hits, counts.endpoint_misses), (2, 2));
         let refused = endpoints
-            .queue_datagram(&scope, source, ordinary, 0, None, None, None, |_| None)
+            .queue_datagram(&scope, source, ordinary, 0, None, None, None, |_, _| None)
             .unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
         let counts = stats.udp_snapshot();
@@ -1091,7 +1091,7 @@ async fn raw_udp53_dscp_change_cannot_reuse_the_previous_outbound() {
         let cold = SocketAddr::new(ordinary.ip(), ordinary.port() + 1);
         let queue = |dst| {
             endpoints
-                .queue_datagram(&scope, source, dst, 0, None, None, None, |_| {
+                .queue_datagram(&scope, source, dst, 0, None, None, None, |_, _| {
                     Some(DatagramPayload::Borrowed(b"q"))
                 })
                 .unwrap()
@@ -1448,7 +1448,7 @@ async fn packet_udp_dns_policy_and_controller_preserve_wire_reply_ownership() {
                 let work = scope.hold_udp_source(source).unwrap().with_process_input(process);
                 let received = endpoints.queue_datagram(&scope, source, destination, 0, None,
                     PacketSource::completed(&mut Some(work)), None,
-                    |_| Some(DatagramPayload::Borrowed(&query)),
+                    |_, _| Some(DatagramPayload::Borrowed(&query)),
                 ).unwrap();
                 assert_eq!(received, (false, true));
             } else {

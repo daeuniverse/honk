@@ -1573,7 +1573,7 @@ pub(in crate::control) mod bare {
             }
             // Do not service the driver: the deciding owner itself must notice expiry.
             tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(if case == "before" { 23 } else { 26 })).await;
+            tokio::time::advance(Duration::from_secs(if case == "before" { 7 } else { 9 })).await;
             if case == "timeout" {
                 tokio::time::timeout(LIMIT, d.raced.notified())
                     .await
@@ -2173,8 +2173,8 @@ pub(in crate::control) mod bare {
             drop(permit);
             for (n, headroom) in [
                 0,
-                65536,
-                crate::relay::COPY_BUFFER_MEMORY + crate::sniffing::SNIFF_MEMORY + 32768,
+                16384,
+                crate::relay::COPY_BUFFER_BASE + crate::sniffing::SNIFF_MEMORY,
             ]
             .into_iter()
             .enumerate()
@@ -2198,5 +2198,111 @@ pub(in crate::control) mod bare {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bare_tun_copy_base_fits_mtu65535_releases_on_finwait2_and_upgrades_bulk() {
+        // (a) 24 MiB & 32 MiB bare-TUN startup at Android MTU 65535 must stay <= 9.0 MiB
+        // (control_frame_size=1500, bulk_frames=16, map_shards(256)=2, live_cap=budget/4).
+        let idle = ReplyIdle {
+            unreplied: Duration::from_secs(10),
+            replied: Duration::from_secs(30),
+        };
+        for (budget_bytes, max_startup) in [(24 << 20, 9 << 20), (32 << 20, 11 << 20)] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let budget = MemoryBudget::new(budget_bytes);
+                let (scope, owner) = PacketScope::bare_tun(65535, &budget).unwrap();
+                let (plane, _health) = local_plane_with(|cfg| {
+                    cfg.groups.clear();
+                    cfg.routing.default_outbound = "direct".into();
+                })
+                .await;
+                let (ep, mut owner, mut drivers) = PacketEndpoints::start_bare(
+                    &mut Some(plane),
+                    (scope.clone(), owner),
+                    (256, idle),
+                )
+                .await
+                .unwrap();
+                PacketDriver::prepare_tun_direct(&mut drivers, &budget)
+                    .unwrap()
+                    .unwrap();
+                owner.bare_ready().await.unwrap();
+                ep.capture_ready().unwrap();
+                let startup = budget.used();
+                assert!(
+                    startup <= max_startup,
+                    "bare MTU 65535 startup exceeded {max_startup} B for {budget_bytes}: {startup} B"
+                );
+                let mut driver = drivers.pop().unwrap();
+                ep.close();
+                driver.close_tun_direct();
+                drive(&mut driver, owner.run()).await.unwrap();
+                drop((ep, scope, driver));
+                assert_eq!(budget.used(), 0);
+            })
+            .await
+            .unwrap_or_else(|_| panic!("startup timeout for budget {budget_bytes}"));
+        }
+
+        // (b) Upfront fund_bare reserves COPY_BUFFER_BASE (24 KiB, not 144 KiB), drops sniff
+        // after sniffing, drops copy >= COPY_BUFFER_BASE strictly before retire() on BOTH task
+        // and worker paths, and reports 0 post_accept_budget_aborts.
+        for path in ["task", "worker"] {
+            tokio::time::timeout(Duration::from_secs(6), async {
+                let mut p = Peer::new(path == "worker", true).await;
+                let stats = p.ep.shared.stats.clone();
+                let baseline = p.budget.used();
+                let ack = p.open().await;
+                let prefix = b"GET / HTTP/1.1\r\nHost: test.example\r\n\r\n";
+                p.send(101, ack, ACK, prefix);
+                let (mut upstream, _) = p.listener.accept().await.unwrap();
+                let mut received = vec![0; prefix.len()];
+                upstream.read_exact(&mut received).await.unwrap();
+                assert_eq!(&received, prefix);
+
+                // Relay is live and sniffing is done; memory must reflect COPY_BUFFER_BASE, not 144 KiB.
+                let used_during_relay = p.budget.used();
+                assert!(
+                    used_during_relay - baseline < crate::relay::COPY_BUFFER_MEMORY,
+                    "{path}: bare relay reserved full COPY_BUFFER_MEMORY ({} B above baseline)",
+                    used_during_relay - baseline
+                );
+
+                // Close upstream and send client FIN while holding the final output lease so
+                // retire() parks; copy credit (>= COPY_BUFFER_BASE) must already be refunded.
+                upstream.shutdown().await.unwrap();
+                let fin_ack = loop {
+                    let (out, h) = p.output().await;
+                    assert_eq!(h.flags & (SYN | RST), 0);
+                    out.release();
+                    if h.flags & FIN != 0 {
+                        break h.seq.wrapping_add(1);
+                    }
+                };
+                p.send(101 + prefix.len() as u32, fin_ack, ACK | FIN, b"");
+                let (held, h) = p.output().await;
+                assert_eq!(h.flags & (SYN | RST), 0);
+                for _ in 0..50 {
+                    if let Some(out) = p.turn(Instant::now()) {
+                        out.release();
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let used_in_retire = p.budget.used();
+                assert!(
+                    used_during_relay.saturating_sub(used_in_retire)
+                        >= crate::relay::COPY_BUFFER_BASE,
+                    "{path}: pre-retire drop did not refund >= COPY_BUFFER_BASE ({} -> {})",
+                    used_during_relay,
+                    used_in_retire
+                );
+                held.release();
+                assert_eq!(stats.tcp_admission().post_accept_budget_aborts, 0);
+                p.finish().await;
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{path}: bare_tun_copy_base timeout"));
+        }
     }
 }

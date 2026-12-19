@@ -212,6 +212,7 @@ async fn client_reset_preserves_score_availability_but_upstream_reset_revokes_ta
                 address,
                 address,
                 Some(progress),
+                None,
             ));
             client.write_all(b"q").await.unwrap();
             assert_eq!(upstream.read_u8().await.unwrap(), b'q');

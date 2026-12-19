@@ -264,7 +264,7 @@ fn source_survives_retained_and_exhausted_time_wait_until_a_legal_reopen() {
         };
         let tuple = tw.tuple;
         let sequence = tw.rcv_nxt;
-        let timestamp = tw.ts_recent.unwrap();
+        let timestamp = tw.ts_recent().unwrap();
         let syn = |seq, ts| {
             let mut packet = [0; 128];
             let header = wire::tcp::Header {

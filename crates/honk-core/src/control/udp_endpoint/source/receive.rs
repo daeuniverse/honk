@@ -193,16 +193,106 @@ mod tests {
                 .reserve(limiting.limit() - limiting.used())
                 .unwrap();
             let before = (root.used(), cap.used());
-            slots.grow(None, old, || true, Some(&root), Some(&cap));
+            let now = tokio::time::Instant::now();
+            slots.grow(None, old, || true, Some(&root), Some(&cap), false, now);
             assert_eq!(slots.buffers().len(), old);
             assert_eq!((root.used(), cap.used()), before);
             drop(hold);
-            slots.grow(None, old, || true, Some(&root), Some(&cap));
+            slots.grow(None, old, || true, Some(&root), Some(&cap), false, now);
             assert_eq!(slots.buffers().len(), next);
             assert_eq!(root.used(), cap.used());
         }
         drop(slots);
         assert_eq!((root.used(), cap.used()), (0, 0));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test(start_paused = true)]
+    async fn ss_gro_poll_shrink_releases_buffer_charge_credit() {
+        use honk_config::node::{Node, OutboundConfig, ShadowsocksConfig};
+        let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = remote.local_addr().unwrap();
+        let mut node = Node {
+            host: server_addr.ip().to_string(),
+            address: server_addr.to_string(),
+            port: server_addr.port(),
+            outbound: OutboundConfig::Shadowsocks(ShadowsocksConfig {
+                encryption: Some("aes-128-gcm".into()),
+                password: Some("test-password".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        node.id = node.derive_id();
+        let target: SocketAddr = "198.51.100.9:443".parse().unwrap();
+        let transport = ProxyRegistry::default_resolver()
+            .unwrap()
+            .dial_udp_transport(&node, target, None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let root = MemoryBudget::new(24 << 20);
+        let cap = MemoryBudget::new(root.limit() / 4);
+        let mut slots = ReceiveSlots::new();
+        let t0 = tokio::time::Instant::now();
+        // Bare mode requires BARE_GROW_STREAK=2 consecutive backlogged full reads before growing 1 -> 4.
+        assert_eq!(
+            slots.grow(
+                Some(&*transport),
+                1,
+                || true,
+                Some(&root),
+                Some(&cap),
+                true,
+                t0
+            ),
+            1
+        );
+        assert_eq!(cap.used(), 0);
+        assert_eq!(
+            slots.grow(
+                Some(&*transport),
+                1,
+                || true,
+                Some(&root),
+                Some(&cap),
+                true,
+                t0
+            ),
+            4
+        );
+        let grown = cap.used();
+        assert!(
+            grown >= 3 * budget::SLOT_BYTES,
+            "grown tier-0 must charge >= 192 KiB: {grown}"
+        );
+        // Bare mode must NOT grow past 4 slots even under continuous backlog.
+        let width = slots.buffers().len();
+        assert_eq!(
+            slots.grow(
+                Some(&*transport),
+                width,
+                || true,
+                Some(&root),
+                Some(&cap),
+                true,
+                t0
+            ),
+            4
+        );
+        assert_eq!(cap.used(), grown);
+        // Advance 11s (>= BARE_SHRINK_IDLE 10s), receive a non-full trickle read -> shrinks and
+        // drops BOTH ReceiveSlots.grants AND gro::Queue.credits (0 B retained!).
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let t1 = tokio::time::Instant::now();
+        assert_eq!(slots.poll_shrink(Some(&*transport), 1, || false, t1), 1);
+        assert_eq!(
+            cap.used(),
+            0,
+            "SsUdpTransport GRO must release Arc<BufferCharge> on poll_shrink (leaked {} B)",
+            cap.used()
+        );
+        assert_eq!(root.used(), 0);
+        drop((slots, transport, remote));
     }
 
     async fn turn(
@@ -227,6 +317,8 @@ mod tests {
             || transport.receive_backlog(),
             Some(memory),
             None,
+            false,
+            tokio::time::Instant::now(),
         );
         assert_eq!(
             slots.buffers().len(),

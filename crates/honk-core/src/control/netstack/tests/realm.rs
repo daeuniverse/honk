@@ -1308,7 +1308,11 @@ fn assert_output_window(scope: &PacketScope, control: usize, bulk: usize) {
             let index = inner.index(lease);
             assert_eq!(
                 inner.frames[index].as_ref().unwrap().len(),
-                inner.frame_size
+                if class == TxClass::Control {
+                    inner.control_frame_size
+                } else {
+                    inner.frame_size
+                }
             );
             leases.push(lease);
         }
@@ -1401,7 +1405,8 @@ fn window_price(
         )
         .unwrap();
     }
-    (new - inner.frames.len() * inner.frame_size, new - old)
+    let old_frame_bytes: usize = inner.frames.iter().flatten().map(|f| f.len()).sum();
+    (new - old_frame_bytes, new - old)
 }
 
 #[tokio::test]

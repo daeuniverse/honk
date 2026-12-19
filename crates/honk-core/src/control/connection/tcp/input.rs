@@ -76,7 +76,7 @@ impl FlowIo {
     pub(in crate::control) fn fund_bare(&mut self, shutdown: &Arc<ShutdownIntent>) -> Option<()> {
         let reserve = |n| self.try_reserve_memory(n);
         let buffers = (
-            reserve(relay::COPY_BUFFER_MEMORY)?,
+            reserve(relay::COPY_BUFFER_BASE)?,
             reserve(sniffing::SNIFF_MEMORY)?,
         );
         let callback = reserve(size_of::<(Arc<BareTcp>, TcpLifetime)>())?;
@@ -345,10 +345,8 @@ impl TcpFlow {
         progress: relay::RelayProgress,
         prefix: SniffPrefix,
         close: Option<&Arc<CloseSignal>>,
-        #[cfg(target_os = "linux")] (worker, buffered_tun): (
-            Option<super::physical::WorkerRemote<'_>>,
-            bool,
-        ),
+        #[cfg(target_os = "linux")] worker: Option<super::physical::WorkerRemote<'_>>,
+        #[cfg(packet_datapath)] buffered_tun: bool,
         observer: Option<&FlowObserver>,
     ) -> Option<(Self, RelayCompletion)> {
         #[cfg(target_os = "linux")]
@@ -387,6 +385,11 @@ impl TcpFlow {
                         return early;
                     }
                     drop(prefix);
+                    let budget = flow
+                        .stream
+                        .bare
+                        .is_some()
+                        .then(|| Arc::clone(flow.stream.memory_budget()));
                     // Each copy turn consumes Tokio's socket budget on upstream reads or writes.
                     relay_until_close(
                         close.as_ref(),
@@ -396,6 +399,7 @@ impl TcpFlow {
                             client,
                             destination,
                             Some(progress),
+                            budget.as_ref(),
                         ),
                     )
                     .await
@@ -423,10 +427,21 @@ impl TcpFlow {
                 return early;
             }
             drop(prefix);
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             if buffered_tun && let Self::Packet(flow) = &mut self {
-                let relay =
-                    relay::relay_tun_proxy(&mut flow.stream, proxy, client, destination, progress);
+                let budget = flow
+                    .stream
+                    .bare
+                    .is_some()
+                    .then(|| Arc::clone(flow.stream.memory_budget()));
+                let relay = relay::relay_tun_proxy(
+                    &mut flow.stream,
+                    proxy,
+                    client,
+                    destination,
+                    progress,
+                    budget.as_ref(),
+                );
                 return relay_until_close(close, relay).await;
             }
             relay_until_close(close, self.relay_io(proxy, client, destination, progress)).await
@@ -447,12 +462,18 @@ impl TcpFlow {
                 relay::relay_proxy(flow.stream_mut(), proxy, client, destination, progress).await
             }
             Self::Packet(flow) => {
+                let budget = flow
+                    .stream
+                    .bare
+                    .is_some()
+                    .then(|| Arc::clone(flow.stream.memory_budget()));
                 relay::splice::relay_auto(
                     &mut flow.stream,
                     proxy.into_boxed_io(),
                     client,
                     destination,
                     Some(progress),
+                    budget.as_ref(),
                 )
                 .await
             }

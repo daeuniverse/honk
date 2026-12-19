@@ -20,6 +20,7 @@ type Admission = crate::control::TcpAdmissionGuard;
 pub(super) struct WorkerTcp<'a> {
     pub(super) completion_credit: Option<MemoryReservation>,
     copy_credit: Option<MemoryReservation>,
+    sniff_credit: Option<MemoryReservation>,
     completions: &'a mpsc::UnboundedSender<DirectCompletion>,
     admission: Option<Admission>,
     #[cfg(target_os = "linux")]
@@ -30,15 +31,12 @@ pub(super) struct WorkerTcp<'a> {
 impl<'a> WorkerTcp<'a> {
     pub(super) fn complete_on_worker(
         &mut self,
-        mut job: WorkerDirect,
+        job: WorkerDirect,
         credit: MemoryReservation,
     ) -> anyhow::Result<()> {
         let admission = self.admission.take().expect("one worker admission");
-        if job.tun_lease.is_some() {
-            job.tun_copy = self.copy_credit.take();
-        } else {
-            drop(self.copy_credit.take());
-        }
+        drop(self.sniff_credit.take());
+        drop(self.copy_credit.take());
         self.completions
             .send(Box::pin(job.finish(admission, credit)))
             .map_err(|_| anyhow::anyhow!("packet Direct completion owner closed"))?;
@@ -63,6 +61,10 @@ impl<'a> WorkerTcp<'a> {
         }
     }
 
+    pub(super) fn release_sniff_credit(&mut self) {
+        drop(self.sniff_credit.take());
+    }
+
     pub(super) fn release_copy_credit(&mut self) {
         drop(self.copy_credit.take());
     }
@@ -72,7 +74,11 @@ impl ControlPlaneHandle {
     pub(in crate::control) async fn serve_worker_packet_connection(
         &self,
         stream: FlowIo,
-        (completion_credit, copy_credit): (Option<MemoryReservation>, MemoryReservation),
+        (completion_credit, copy_credit, sniff_credit): (
+            Option<MemoryReservation>,
+            MemoryReservation,
+            Option<MemoryReservation>,
+        ),
         cancel: AbortRegistration,
         completions: mpsc::UnboundedSender<DirectCompletion>,
         admission: Admission,
@@ -83,6 +89,7 @@ impl ControlPlaneHandle {
         let mut worker = WorkerTcp {
             completion_credit,
             copy_credit: Some(copy_credit),
+            sniff_credit,
             completions: &completions,
             admission: Some(admission),
             #[cfg(target_os = "linux")]
@@ -101,6 +108,7 @@ impl ControlPlaneHandle {
         })
         .catch_unwind()
         .await;
+        worker.release_sniff_credit();
         worker.release_copy_credit();
         let retired = if worker.handed_off {
             retirement.transfer();
@@ -215,7 +223,6 @@ pub(super) struct WorkerDirect {
     pub(super) runtime_generation: Arc<honk_outbound::runtime::OutboundRuntimeRegistry>,
     pub(super) refill: Option<(dial::TcpPoolRefill, Arc<Node>)>,
     pub(super) tun_lease: Option<DirectRelayLease>,
-    pub(super) tun_copy: Option<MemoryReservation>,
     pub(super) flow: TcpFlow,
     pub(super) observer: DirectObserver,
     pub(super) close: Option<Arc<CloseSignal>>,
@@ -286,9 +293,6 @@ impl WorkerDirect {
                 }
                 result = poll_fn(|cx| self.observer.poll_update(cx)) => result,
             };
-            if update.attached {
-                drop(self.tun_copy.take());
-            }
             self.observe(&observed, &update);
             observed = update;
             match outcome {
@@ -417,8 +421,13 @@ impl WorkerDirect {
             size_of::<F>()
         }
         let stream = self.flow.packet_stream().expect("packet direct flow");
-        let Some(metadata) =
-            stream.try_reserve_memory(frame_bytes(Self::copy_tun) + size_of::<TcpStream>())
+        let copy_bytes = if stream.bare.is_some() {
+            crate::relay::COPY_BUFFER_BASE
+        } else {
+            crate::relay::COPY_BUFFER_MEMORY
+        };
+        let Some(metadata) = stream
+            .try_reserve_memory(copy_bytes + frame_bytes(Self::copy_tun) + size_of::<TcpStream>())
         else {
             if !self.runtime_generation.is_shutdown() {
                 stream.record_budget_abort();
@@ -433,7 +442,6 @@ impl WorkerDirect {
     }
 
     async fn copy_tun(&mut self, socket: TcpStream) -> RelayCompletion {
-        let _credit = self.tun_copy.take().expect("pre-funded TUN copy fallback");
         #[cfg(target_os = "linux")]
         self.stats.record_direct_attach_fallback(true);
         let progress = self.copy_progress();
@@ -615,7 +623,7 @@ mod tests {
                 let mut job = WorkerDirect {
                     runtime_generation: Arc::new(honk_outbound::runtime::OutboundRuntimeRegistry::build(&[]).unwrap()),
                     refill: None,
-                    tun_lease:None,tun_copy:None,
+                    tun_lease: None,
                     flow: TcpFlow::packet(flow, Arc::new(ConnectionTracker::new())),
                     observer,
                     close: None,

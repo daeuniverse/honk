@@ -3,7 +3,7 @@
 mod network;
 #[cfg(all(test, feature = "socket-protect"))]
 pub(crate) mod protect_tests;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) mod receive_limits;
 #[cfg(target_os = "linux")]
 mod receive_window;

@@ -2410,8 +2410,14 @@ async fn trojan_and_vless_deliver_tls_records_before_fin() {
             // Generic relay fallback would grow an 8 KiB copy buffer to 64 KiB.
             use crate::relay::DOWNLINK_COPY_ALLOCS;
             DOWNLINK_COPY_ALLOCS.set(0);
-            let relay =
-                crate::relay::relay_tun_proxy(&mut flow, proxy, client, target, progress.clone());
+            let relay = crate::relay::relay_tun_proxy(
+                &mut flow,
+                proxy,
+                client,
+                target,
+                progress.clone(),
+                None,
+            );
             let (stats, (), received) = tokio::join!(relay, serve, drive);
             assert_eq!(DOWNLINK_COPY_ALLOCS.get(), 1, "unexpected TLS copy growth");
             let stats = stats.unwrap();

@@ -171,8 +171,9 @@ async fn buffered_ss_downlink_uses_staging_slice() {
         };
         DOWNLINK_COPY_ALLOCS.set(0);
         {
-            let mut relay =
-                std::pin::pin!(relay_plain_proxy(&mut sink, proxy, addr, addr, progress));
+            let mut relay = std::pin::pin!(relay_plain_proxy(
+                &mut sink, proxy, addr, addr, progress, None
+            ));
             for _ in 0..3 {
                 assert!(futures::poll!(relay.as_mut()).is_pending());
                 assert_eq!(
@@ -242,7 +243,7 @@ async fn buffered_ss_reports_write_zero_truncation_and_authentication_separately
             limit: 0,
             gate: None,
         };
-        let error = relay_plain_proxy(sink, proxy, addr, addr, progress)
+        let error = relay_plain_proxy(sink, proxy, addr, addr, progress, None)
             .await
             .unwrap_err();
         let error = error.downcast_ref::<io::Error>().unwrap();
@@ -279,8 +280,9 @@ async fn cancelling_a_ready_client_write_does_not_consume_the_blocked_reply() {
         })),
     };
     {
-        let (future, abort) =
-            futures::future::abortable(relay_plain_proxy(&mut sink, proxy, addr, addr, progress));
+        let (future, abort) = futures::future::abortable(relay_plain_proxy(
+            &mut sink, proxy, addr, addr, progress, None,
+        ));
         let mut future = std::pin::pin!(future);
         std::future::poll_fn(|cx| {
             assert!(future.as_mut().poll(cx).is_pending());
@@ -337,6 +339,7 @@ async fn copy_reports_response_while_client_blocked_and_progress_before_eof() {
             address,
             address,
             Some(progress),
+            None,
         ));
         response_ready.notified().await;
         assert_eq!(responses.load(Ordering::Relaxed), 1);
@@ -569,11 +572,25 @@ async fn copy_errors_preserve_endpoint_origin_original_error_and_accepted_bytes(
                 };
                 let address = "127.0.0.1:1".parse().unwrap();
                 let result = if client_side {
-                    splice::relay_auto(fault_stream, other_stream, address, address, Some(progress))
-                        .await
+                    splice::relay_auto(
+                        fault_stream,
+                        other_stream,
+                        address,
+                        address,
+                        Some(progress),
+                        None,
+                    )
+                    .await
                 } else {
-                    splice::relay_auto(other_stream, fault_stream, address, address, Some(progress))
-                        .await
+                    splice::relay_auto(
+                        other_stream,
+                        fault_stream,
+                        address,
+                        address,
+                        Some(progress),
+                        None,
+                    )
+                    .await
                 };
                 let error = result
                     .unwrap_err()
@@ -870,7 +887,7 @@ async fn buffered_ss_accounts_for_the_authenticated_reply_before_reset() {
         })),
     };
     let (client, mut reader) = tokio::io::duplex(64);
-    let err = relay_plain_proxy(client, proxy, addr, addr, progress)
+    let err = relay_plain_proxy(client, proxy, addr, addr, progress, None)
         .await
         .unwrap_err();
     assert!(!err.is::<ClientIoError>());
@@ -946,7 +963,7 @@ async fn blocked_anytls_downlink_counts_reads_without_copying() {
             release.send(()).unwrap();
         };
         let (stats, ()) = tokio::join!(
-            relay_plain_proxy(&mut sink, proxy, addr, addr, progress.clone()),
+            relay_plain_proxy(&mut sink, proxy, addr, addr, progress.clone(), None),
             unblock
         );
         assert_eq!(stats.unwrap().proxy_to_client, bytes.len() as u64);
@@ -1059,7 +1076,8 @@ async fn anytls_reports_only_the_accepted_batch_prefix() {
                 proxy,
                 client,
                 target,
-                progress.clone()
+                progress.clone(),
+                None,
             ));
             assert!(futures::poll!(relay.as_mut()).is_pending());
             assert_eq!(

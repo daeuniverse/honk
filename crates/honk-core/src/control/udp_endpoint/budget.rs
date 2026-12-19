@@ -4,21 +4,29 @@ use crate::control::task_registry::capacity_error;
 use honk_netstack::{MemoryBudget, MemoryReservation};
 use honk_outbound::proxy::{DatagramSlot, MAX_NATIVE_DATAGRAMS};
 
-pub(super) const MAP_SHARDS: usize = 8;
+pub(super) const fn map_shards(capacity: usize) -> usize {
+    if capacity <= 256 { 2 } else { 8 }
+}
 pub(super) const RECEIVE_BYTES: usize = 65_536;
 
 pub(super) const SLOT_BYTES: usize = RECEIVE_BYTES + size_of::<DatagramSlot>();
+const BARE_GROW_STREAK: u8 = 2;
+const BARE_SHRINK_IDLE: Duration = Duration::from_secs(10);
 
 pub(super) struct ReceiveSlots {
     slots: Vec<DatagramSlot>,
     // Drop wire storage before refunding either tier's grant.
     grants: [Option<Arc<MemoryCharge>>; 2],
+    grow_streak: u8,
+    last_full_backlog: Option<tokio::time::Instant>,
 }
 impl ReceiveSlots {
     pub(super) fn new() -> Self {
         Self {
             slots: vec![DatagramSlot::new(RECEIVE_BYTES)],
             grants: [None, None],
+            grow_streak: 0,
+            last_full_backlog: None,
         }
     }
     pub(super) fn buffers(&mut self) -> &mut [DatagramSlot] {
@@ -27,6 +35,14 @@ impl ReceiveSlots {
     pub(super) fn full_tier(&self) -> bool {
         self.grants[1].is_some()
     }
+    pub(super) fn funded_slots(&self) -> usize {
+        match &self.grants {
+            [None, _] => 1,
+            [Some(_), None] => 4,
+            [Some(_), Some(_)] => MAX_NATIVE_DATAGRAMS,
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn grow(
         &mut self,
         _transport: Option<&dyn honk_outbound::PacketTransport>,
@@ -34,24 +50,33 @@ impl ReceiveSlots {
         backlog: impl FnOnce() -> bool,
         budget: Option<&Arc<MemoryBudget>>,
         live_cap: Option<&Arc<MemoryBudget>>,
-    ) {
+        bare: bool,
+        now: tokio::time::Instant,
+    ) -> usize {
         let (old, next, tier) = match &self.grants {
             [None, _] => (1, 4, 0),
-            [Some(_), None] => (4, MAX_NATIVE_DATAGRAMS, 1),
-            _ => return,
+            [Some(_), None] if !bare => (4, MAX_NATIVE_DATAGRAMS, 1),
+            _ => return self.funded_slots(),
         };
         let Some(budget) = budget else {
-            return;
+            return self.funded_slots();
         };
         // One DNS reply always fills a single slot. Prove backlog before retaining more memory.
         if count != self.slots.len() || !backlog() {
-            return;
+            self.grow_streak = 0;
+            return self.funded_slots();
+        }
+        if bare {
+            self.grow_streak = self.grow_streak.saturating_add(1);
+            if self.grow_streak < BARE_GROW_STREAK {
+                return self.funded_slots();
+            }
         }
         let Some(credit) = reserve_with_cap(budget, live_cap, (next - old) * SLOT_BYTES) else {
-            return;
+            return self.funded_slots();
         };
         let credit = Arc::new(credit);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let next = _transport.map_or(next, |t| {
             t.receive_batch_width(next, &credit)
                 .clamp(self.slots.len(), next)
@@ -60,6 +85,40 @@ impl ReceiveSlots {
         self.slots
             .resize_with(next, || DatagramSlot::new(RECEIVE_BYTES));
         self.grants[tier] = Some(credit);
+        self.grow_streak = 0;
+        if bare {
+            self.last_full_backlog = Some(now);
+        }
+        self.funded_slots()
+    }
+
+    pub(super) fn poll_shrink(
+        &mut self,
+        transport: Option<&dyn honk_outbound::PacketTransport>,
+        received: usize,
+        backlog: impl FnOnce() -> bool,
+        now: tokio::time::Instant,
+    ) -> usize {
+        if self.grants[0].is_none() && self.grants[1].is_none() {
+            return 1;
+        }
+        if received == self.slots.len() && backlog() {
+            self.last_full_backlog = Some(now);
+            return self.funded_slots();
+        }
+        if self
+            .last_full_backlog
+            .is_some_and(|at| now.saturating_duration_since(at) >= BARE_SHRINK_IDLE)
+            && transport.is_none_or(honk_outbound::PacketTransport::release_receive_batch)
+        {
+            // Drop wire storage strictly before refunding grants.
+            self.slots.truncate(1);
+            self.slots.shrink_to(1);
+            self.grants = [None, None];
+            self.last_full_backlog = None;
+            self.grow_streak = 0;
+        }
+        self.funded_slots()
     }
 }
 
@@ -111,11 +170,12 @@ impl PoolMemory {
     }
 
     pub(in crate::control) fn static_bytes_for(capacity: usize) -> Option<usize> {
+        let map_shards = map_shards(capacity);
         // DashMap entry reserves one insertion even for an occupied key or a discarded vacancy.
         let probe = capacity.checked_add(1)?;
         let shards = table_peak::<(EndpointKey, EndpointEntry)>(probe)?
             .checked_add(table_peak::<(SourceScope, Arc<SourceOwner>)>(probe)?)?
-            .checked_mul(MAP_SHARDS)?;
+            .checked_mul(map_shards)?;
         let replies = capacity.checked_mul(MAX_REPLY_SOCKETS_PER_ENDPOINT - 1)?;
         type Node = (
             foreign_reply::ReplyKey,
@@ -133,7 +193,7 @@ impl PoolMemory {
             .checked_add(table_peak::<EndpointRemoval>(capacity)?)?
             .checked_add(Self::registries(capacity)?)?
             .checked_add(
-                2 * MAP_SHARDS * 256
+                2 * map_shards * 256
                     + size_of::<UdpEndpointPool>()
                     + size_of::<ForeignReplySockets>()
                     + size_of::<MemoryBudget>()

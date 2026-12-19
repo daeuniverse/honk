@@ -10,7 +10,7 @@ use std::sync::Weak;
 use tokio::net::UdpSocket;
 
 thread_local! {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(in crate::proxy::shadowsocks) static REFUSE_GSO: Cell<Option<usize>> = const { Cell::new(None) };
     // A test may inspect the exact socket/session returned through the erased registry interface.
     static PREPARED: RefCell<Option<Weak<SsUdpTransport>>> = const { RefCell::new(None) };

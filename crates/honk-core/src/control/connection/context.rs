@@ -34,7 +34,7 @@ pub(in crate::control) struct ControlPlaneHandle {
     pub(in crate::control) published: PublishedGenerationHandle,
     #[cfg(test)]
     pub(in crate::control) routing_pause: Option<Arc<tokio::sync::RwLock<()>>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(in crate::control) buffered_tun_scope: Option<honk_datapath::ScopeId>,
     pub(in crate::control) native: Option<Arc<crate::observe::Observation>>,
     pub(in crate::control) proxy_registry: Arc<ProxyRegistry>,

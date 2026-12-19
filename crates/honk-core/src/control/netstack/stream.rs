@@ -763,9 +763,9 @@ pub(crate) fn stream_error(error: StreamError) -> io::Error {
 
 impl FlowIo {
     // Only shared TUN streams access the stack directly. Local XDP uses RemoteEndpoint.
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn tx_chunk_size(&self) -> io::Result<usize> {
-        debug_assert!(self.physical.is_none());
+        debug_assert!(!self.is_local());
         self.scope
             .0
             .protocol()
@@ -774,13 +774,13 @@ impl FlowIo {
     }
 
     // The iterator runs under the shared scope lock: no codec I/O or callbacks.
-    #[cfg(target_os = "linux")]
+    #[cfg(packet_datapath)]
     pub(crate) fn poll_write_chunks<'a>(
         &mut self,
         cx: &mut Context<'_>,
         chunks: impl Iterator<Item = honk_netstack::TcpChunk<'a>>,
     ) -> Poll<io::Result<(usize, usize)>> {
-        debug_assert!(self.physical.is_none());
+        debug_assert!(!self.is_local());
         self.poll_protocol(
             |stack| {
                 #[cfg(test)]

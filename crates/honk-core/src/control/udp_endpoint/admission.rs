@@ -624,15 +624,13 @@ impl UdpInitLease {
         let flow = flow?;
         #[cfg(target_os = "linux")]
         let packet_budget = self.pool.memory_budget.as_ref().filter(|_| {
-            self.packet_source()
-                .is_some_and(|source| source.owner().is_local())
+            self.pool.bare_idle.is_some()
+                || self
+                    .packet_source()
+                    .is_some_and(|source| source.owner().is_local())
         });
         #[cfg(all(packet_datapath, not(target_os = "linux")))]
-        let packet_budget = self
-            .pool
-            .memory_budget
-            .as_ref()
-            .filter(|_| self.packet_source().is_some());
+        let packet_budget = self.pool.memory_budget.as_ref();
         let terminal = self.initializer.native_terminal.get_or_init(
             &flow,
             &self.pool,
@@ -966,6 +964,14 @@ impl BoundPacket<'_> {
         Some(&memory.as_ref()?.app.get()?.decision)
     }
 
+    #[cfg(all(feature = "embedded", packet_datapath))]
+    pub(in crate::control) fn is_bare_direct(&self) -> bool {
+        matches!(
+            self.entry.as_deref(),
+            Some(EndpointEntry::Ready(ready)) if ready.endpoint.bare_direct.is_some()
+        )
+    }
+
     pub(in crate::control) fn needs_initialization(&self) -> bool {
         matches!(
             self.entry.as_deref(),
@@ -1251,8 +1257,10 @@ impl UdpEndpointPool {
             Ok(pair) => pair,
             Err(error) => {
                 drop(vacant);
-                if error.kind() == io::ErrorKind::WouldBlock
-                    && data.as_slice().len() <= self.global_payload_bytes.available_permits()
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
+                ) && data.as_slice().len() <= self.global_payload_bytes.available_permits()
                 {
                     self.evict_idle(reservation_epoch, name_bytes);
                 }

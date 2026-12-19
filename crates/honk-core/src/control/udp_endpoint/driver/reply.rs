@@ -29,7 +29,7 @@ struct PrivatePrefix<'a> {
 }
 
 impl PrivatePrefix<'_> {
-    fn flush(&mut self) {
+    fn flush(&mut self) -> bool {
         let (count, bytes) = {
             let sent = self.sent.lock();
             (sent.accepted, sent.bytes)
@@ -45,13 +45,16 @@ impl PrivatePrefix<'_> {
                 self.outbound,
                 monotonic_nanos(),
             );
+            true
+        } else {
+            false
         }
     }
 }
 
 impl Drop for PrivatePrefix<'_> {
     fn drop(&mut self) {
-        self.flush();
+        let _ = self.flush();
     }
 }
 
@@ -96,34 +99,35 @@ pub(super) async fn receive_loop(
             };
             let mut send =
                 std::pin::pin!(reply_socket.send_batch(run, client_addr, &sent, &current));
-            let delivery = std::future::poll_fn(|cx| {
+            std::future::poll_fn(|cx| {
                 if !current() {
                     return Poll::Ready(Ok(()));
                 }
                 let result = send.as_mut().poll(cx);
-                if result.is_pending() {
-                    prefix.flush();
+                if prefix.flush()
+                    && let Some(idle) = bare_idle
+                {
+                    *due = tokio::time::Instant::now() + idle.replied;
                 }
-                result
-            });
-            if bare_idle.is_some() {
-                tokio::select! {
-                    biased;
-                    _ = reply_idle_elapsed(timer.as_mut(), *due) => {
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
+                if result.is_ready() {
+                    return result;
+                }
+                if bare_idle.is_some() {
+                    if timer.as_mut().deadline() != *due {
+                        timer.as_mut().reset(*due);
                     }
-                    result = delivery => result,
+                    if timer.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            ReplyIdleTimeout,
+                        )));
+                    }
                 }
-            } else {
-                delivery.await
-            }
+                Poll::Pending
+            })
+            .await
         };
         result.map_err(|error| endpoint.delivery_error(error))?;
-        if let Some(idle) = bare_idle
-            && sent.lock().accepted != 0
-        {
-            *due = tokio::time::Instant::now() + idle.replied;
-        }
         Ok(())
     };
     let flush = async |burst: &mut source::ReplyBurst<()>,
@@ -266,13 +270,27 @@ pub(super) async fn receive_loop(
             )
             .await?;
         }
-        slots.grow(
-            Some(transport),
-            n,
-            || !endpoint.retired() && transport.receive_backlog(),
-            pool.memory_budget.as_ref(),
-            pool.live_cap.as_ref(),
-        );
+        let bare = bare_idle.is_some();
+        let now = tokio::time::Instant::now();
+        let funded = if bare && slots.funded_slots() > 1 {
+            slots.poll_shrink(
+                Some(transport),
+                n,
+                || !endpoint.retired() && transport.receive_backlog(),
+                now,
+            )
+        } else {
+            slots.grow(
+                Some(transport),
+                n,
+                || !endpoint.retired() && transport.receive_backlog(),
+                pool.memory_budget.as_ref(),
+                pool.live_cap.as_ref(),
+                bare,
+                now,
+            )
+        };
+        endpoint.set_receive_slots(funded as u8);
     }
     Ok(())
 }

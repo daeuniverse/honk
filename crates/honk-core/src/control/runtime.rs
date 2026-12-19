@@ -516,7 +516,7 @@ impl ControlPlane {
             published: self.published(),
             #[cfg(test)]
             routing_pause: self.routing_pause.clone(),
-            #[cfg(target_os = "linux")]
+            #[cfg(packet_datapath)]
             buffered_tun_scope: None,
             native: self.native.clone(),
             proxy_registry: self.proxy_registry.clone(),

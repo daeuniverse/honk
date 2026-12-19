@@ -67,7 +67,8 @@ fn cpu_offload_capacity_is_funded_without_changing_mtu_and_follows_exported_leas
         ..TxCaps::NONE
     };
     let capacity = usize::from(u16::MAX);
-    let required = ordinary_bytes + (capacity - 1280) * 2;
+    let control_capacity = capacity.min(MAX_CONTROL_FRAME);
+    let required = ordinary_bytes + (control_capacity - 1280) + (capacity - 1280);
     let short = MemoryBudget::new(required - 1);
     assert!(
         PacketScope::new_with_output(config(), Arc::clone(&short), limits(), now, caps, capacity)
@@ -91,7 +92,15 @@ fn cpu_offload_capacity_is_funded_without_changing_mtu_and_follows_exported_leas
             .unwrap()
             .frames
             .iter()
-            .all(|frame| { frame.as_ref().is_some_and(|bytes| bytes.len() == capacity) })
+            .enumerate()
+            .all(|(i, frame)| {
+                let expected = if i < limits().control_frames {
+                    control_capacity
+                } else {
+                    capacity
+                };
+                frame.as_ref().is_some_and(|bytes| bytes.len() == expected)
+            })
     );
     let client = "10.0.0.2:40000".parse().unwrap();
     let syn = segment_with_options(
@@ -144,7 +153,7 @@ fn cpu_offload_capacity_is_funded_without_changing_mtu_and_follows_exported_leas
     assert_eq!(held.transmit(), transmit);
     assert_eq!(held.packet(), bytes);
     assert!(
-        budget.used() >= capacity * 2,
+        budget.used() >= control_capacity + capacity,
         "exported backing stays funded"
     );
     held.release();

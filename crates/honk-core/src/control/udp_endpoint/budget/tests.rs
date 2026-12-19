@@ -85,11 +85,12 @@ fn shard_peak_covers_replacements_and_unconsumed_vacancies() {
         return;
     }
     for n in [1usize, 3, 7, 112, 896, 897, 1024] {
+        let shards = map_shards(n);
         for probe in [false, true] {
-            let map = DashMap::<usize, usize, BuildHasherDefault<DefaultHasher>>::with_hasher_and_shard_amount(Default::default(), MAP_SHARDS);
+            let map = DashMap::<usize, usize, BuildHasherDefault<DefaultHasher>>::with_hasher_and_shard_amount(Default::default(), shards);
             // Keep every key in one real DashMap shard, including the never-inserted probe.
-            let mut keys = (0..)
-                .filter(|k| (map.hash_usize(k) << 7) >> (usize::BITS - MAP_SHARDS.ilog2()) == 0);
+            let mut keys =
+                (0..).filter(|k| (map.hash_usize(k) << 7) >> (usize::BITS - shards.ilog2()) == 0);
             let missing = keys.next().unwrap();
             let mut active: Vec<_> = keys.by_ref().take(n).collect();
             let mut largest = 0;
@@ -137,7 +138,7 @@ fn shard_peak_covers_replacements_and_unconsumed_vacancies() {
                 let stride = size_of::<(EndpointKey, EndpointEntry)>()
                     + size_of::<(SourceScope, Arc<SourceOwner>)>()
                     + 2;
-                let shard_peak = (buckets + buckets / 2) * stride * MAP_SHARDS;
+                let shard_peak = (buckets + buckets / 2) * stride * shards;
                 assert!(
                     PoolMemory::static_bytes_for(n).unwrap() >= shard_peak,
                     "shard peak at {n} entries"

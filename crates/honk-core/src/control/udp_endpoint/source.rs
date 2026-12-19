@@ -215,6 +215,7 @@ pub(super) struct SourceOwner {
     sent: AtomicBool,
     receive_started: AtomicBool,
     has_reply: AtomicBool,
+    receive_slots: AtomicU8,
     send_gate: tokio::sync::Mutex<()>,
     next_view: AtomicU64,
     receive_notify: Notify,
@@ -235,6 +236,14 @@ pub(super) struct SourceOwner {
 }
 
 impl SourceOwner {
+    pub(super) fn set_receive_slots(&self, slots: u8) {
+        self.receive_slots.store(slots, Ordering::Relaxed);
+    }
+
+    pub(super) fn receive_slots(&self) -> u8 {
+        self.receive_slots.load(Ordering::Relaxed)
+    }
+
     fn observe_reuse(&self) {
         use honk_outbound::runtime::flow_observation::{self, FlowEvent, ResolutionLocation};
         if let Some(observer) = flow_observation::current()
@@ -312,6 +321,7 @@ impl SourceOwner {
             sent: AtomicBool::new(false),
             receive_started: AtomicBool::new(false),
             has_reply: AtomicBool::new(false),
+            receive_slots: AtomicU8::new(1),
             receive_notify: Notify::new(),
             next_alive_report_at: AtomicI64::new(0),
             uplink_stall: UplinkStall::default(),
@@ -619,6 +629,10 @@ struct SourceEndpointBinding {
 impl SourceEndpoint {
     pub(super) fn packet_source(&self) -> Option<&SourceWork> {
         self.owner.packet_source.as_ref()
+    }
+
+    pub(super) fn receive_slots(&self) -> u8 {
+        self.owner.receive_slots()
     }
 
     pub(super) fn new(
@@ -1050,13 +1064,29 @@ async fn receive_source_replies(pool: &UdpEndpointPool, owner: &SourceOwner) {
             Err(e) => Err(e),
         };
         match result {
-            Ok(n) => slots.grow(
-                Some(owner.transport.as_ref()),
-                n,
-                || owner.transport.receive_backlog(),
-                pool.memory_budget.as_ref(),
-                pool.live_cap.as_ref(),
-            ),
+            Ok(n) => {
+                let bare = pool.bare_idle.is_some();
+                let now = tokio::time::Instant::now();
+                let funded = if bare && slots.funded_slots() > 1 {
+                    slots.poll_shrink(
+                        Some(owner.transport.as_ref()),
+                        n,
+                        || owner.transport.receive_backlog(),
+                        now,
+                    )
+                } else {
+                    slots.grow(
+                        Some(owner.transport.as_ref()),
+                        n,
+                        || owner.transport.receive_backlog(),
+                        pool.memory_budget.as_ref(),
+                        pool.live_cap.as_ref(),
+                        bare,
+                        now,
+                    )
+                };
+                owner.set_receive_slots(funded as u8);
+            }
             Err(error) => {
                 receive::flush(pool, &mut pipe, &mut burst).await;
                 pipe.flush_all().await;

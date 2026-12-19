@@ -1200,7 +1200,7 @@ impl PacketEndpoints {
                 admission.take(),
                 source,
                 auxiliary,
-                |_| Some(DatagramPayload::Borrowed(bytes)),
+                |_, _| Some(DatagramPayload::Borrowed(bytes)),
             )
         };
         let result = match rx {
@@ -1228,15 +1228,19 @@ impl PacketEndpoints {
                         admission.take(),
                         source,
                         auxiliary,
-                        |budget| {
-                            FundedDatagram::copy_bare(
-                                &self.shared.shutdown,
-                                scope,
-                                packet,
-                                payload,
-                                budget,
-                            )
-                            .map(DatagramPayload::Funded)
+                        |budget, needs_bare| {
+                            if needs_bare {
+                                FundedDatagram::copy_bare(
+                                    &self.shared.shutdown,
+                                    scope,
+                                    packet,
+                                    payload.clone(),
+                                    budget,
+                                )
+                                .map(DatagramPayload::Funded)
+                            } else {
+                                Some(DatagramPayload::Borrowed(&packet[payload.clone()]))
+                            }
                         },
                     )
                 } else {
@@ -1257,6 +1261,7 @@ impl PacketEndpoints {
                         "Host reassembly completion lost its source owner",
                     ));
                 }
+                let mut owned = Some((packet, payload));
                 self.queue_datagram(
                     scope,
                     src,
@@ -1265,7 +1270,8 @@ impl PacketEndpoints {
                     admission.take(),
                     PacketSource::completed(completion),
                     auxiliary,
-                    |budget| {
+                    move |budget, _| {
+                        let (packet, payload) = owned.take()?;
                         FundedDatagram::from_packet(packet, payload, budget)
                             .map(DatagramPayload::Funded)
                     },
@@ -1315,7 +1321,7 @@ impl PacketEndpoints {
         routing: Option<EndpointAdmission>,
         packet_source: Option<PacketSource<'_>>,
         auxiliary: Option<&AuxiliaryWork>,
-        make: impl FnOnce(&Arc<MemoryBudget>) -> Option<DatagramPayload<'a>>,
+        mut make: impl FnMut(&Arc<MemoryBudget>, bool) -> Option<DatagramPayload<'a>>,
     ) -> io::Result<(bool, bool)> {
         if self.shared.is_closing() {
             return Err(io::Error::new(
@@ -1345,14 +1351,19 @@ impl PacketEndpoints {
         if destination.port() != 53 {
             let pool = &self.shared.udp_pool;
             let bound = pool.bound_packet(scope.scope(), source, destination, packet_lineage);
+            #[cfg(all(feature = "embedded", packet_datapath))]
+            let needs_bare =
+                !self.shared.bare || bound.needs_initialization() || bound.is_bare_direct();
+            #[cfg(not(all(feature = "embedded", packet_datapath)))]
+            let needs_bare = true;
             // Only a miss or an Initializing follower can continue to slow admission.
             let (_cold_work, bytes) = if bound.needs_initialization() {
                 (
                     Some(reserve_work()?),
-                    DatagramPayload::Funded(fund(make(budget))?),
+                    DatagramPayload::Funded(fund(make(budget, true))?),
                 )
             } else {
-                (None, make(budget).ok_or_else(capacity)?)
+                (None, make(budget, needs_bare).ok_or_else(capacity)?)
             };
             let now = super::udp_endpoint::queue_now();
             let payload = match enqueue_bound_datagram(
@@ -1369,7 +1380,16 @@ impl PacketEndpoints {
                     let enqueued = matches!(reservation, EndpointReservation::Enqueued);
                     return Ok((enqueued, enqueued));
                 }
-                Err(payload) => payload,
+                Err(payload) => {
+                    if needs_bare || !matches!(payload, DatagramPayload::Borrowed(_)) {
+                        payload
+                    } else {
+                        // Ready-to-Retiring race: materialize BarePacket from the still-borrowed
+                        // ingress slice before falling through to cold initialization / refusal.
+                        drop(payload);
+                        DatagramPayload::Funded(fund(make(budget, true))?)
+                    }
+                }
             };
             let initializer = self.initializers.try_reserve().map_err(|_| {
                 io::Error::new(
@@ -1429,7 +1449,7 @@ impl PacketEndpoints {
             };
         }
         let permit = reserve_work()?;
-        let bytes = fund(make(budget))?;
+        let bytes = fund(make(budget, true))?;
         let source_work = hold_source()?;
         #[cfg(all(target_os = "linux", feature = "packet-ebpf"))]
         let source_work = {
@@ -1808,7 +1828,7 @@ impl EndpointRuntime {
             }
         }
         let fallback_fatal = (!self.owners.is_empty()).then(|| fatal.clone());
-        #[cfg(target_os = "linux")]
+        #[cfg(packet_datapath)]
         let mut buffered_tun_scope = None;
         let (configured_packet, egress_mark, mut authorizations, endpoint) =
             if failure.is_none() && !self.shared.is_closing() {
@@ -1849,10 +1869,14 @@ impl EndpointRuntime {
                             "TUN requires its plain scope and configured Host scope"
                         ));
                     }
-                    #[cfg(target_os = "linux")]
+                    #[cfg(packet_datapath)]
                     if failure.is_none() && self.driven && !host_facts {
                         buffered_tun_scope = Some(self.standalone_dns_scope);
                     }
+                }
+                #[cfg(packet_datapath)]
+                if failure.is_none() && self.driven && self.shared.bare {
+                    buffered_tun_scope = Some(self.standalone_dns_scope);
                 }
                 let egress_mark = config.required_socket_mark();
                 let initial =
@@ -1955,10 +1979,8 @@ impl EndpointRuntime {
                 .take()
                 .expect("unstarted packet control receiver"),
         );
-        let handle = self.plane.spawn_handle();
-        #[cfg(any(target_os = "linux", all(feature = "embedded", packet_datapath)))]
-        let mut handle = handle;
-        #[cfg(target_os = "linux")]
+        let mut handle = self.plane.spawn_handle();
+        #[cfg(packet_datapath)]
         {
             handle.buffered_tun_scope = buffered_tun_scope;
         }
@@ -2109,7 +2131,7 @@ impl EndpointRuntime {
                                             async move {
                                                 let _admission = admission;
                                                 if let Err(error) = handle
-                                                    .serve_packet_connection(flow, Some((&auxiliary, registration)))
+                                                    .serve_packet_connection(flow, Some((&auxiliary, registration)), None)
                                                     .await
                                                 {
                                                     tracing::debug!(%error, "packet TCP endpoint ended");
@@ -2125,11 +2147,11 @@ impl EndpointRuntime {
                                         || {
                                             let (handle, mut admission, mut flow) = admit();
                                             async move {
-                                                let _buffers = if bare {
+                                                let bare_buffers = if bare {
                                                     let Some(pair) = flow.prepare_bare(&mut admission) else { return };
                                                     Some(pair)
                                                 } else { None };
-                                                if let Err(error) = handle.serve_packet_connection(flow, None).await {
+                                                if let Err(error) = handle.serve_packet_connection(flow, None, bare_buffers).await {
                                                     tracing::debug!(%error, "packet TCP endpoint ended");
                                                 }
                                             }
@@ -2294,7 +2316,7 @@ impl EndpointRuntime {
                     let mut admission = TcpAdmissionGuard::new(permit, &self.plane);
                     let handle = handle.clone();
                     async move {
-                        let (completion, copy, _sniff) = match credits {
+                        let (completion, copy, sniff) = match credits {
                             Some((completion, copy)) => (Some(completion), copy, None),
                             None => {
                                 let Some((copy, sniff)) = flow.prepare_bare(&mut admission) else {
@@ -2306,7 +2328,7 @@ impl EndpointRuntime {
                         if let Err(error) = handle
                             .serve_worker_packet_connection(
                                 flow,
-                                (completion, copy),
+                                (completion, copy, sniff),
                                 registration,
                                 completions,
                                 admission,

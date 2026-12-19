@@ -122,9 +122,9 @@ impl EndpointEntry {
         }
         let stamp = ep.expires_at.load(Ordering::Relaxed) - nanos_from_dur(DEFAULT_NAT_TIMEOUT);
         let protect = if ep.has_reply() {
-            Duration::from_secs(1)
+            idle.replied.min(Duration::from_secs(5))
         } else {
-            idle.unreplied
+            idle.unreplied.min(Duration::from_millis(1_500))
         };
         if claim.is_some_and(|expected| stamp != expected)
             || now.saturating_sub(stamp) < nanos_from_dur(protect)
@@ -399,13 +399,20 @@ impl UdpEndpointPool {
             )
     }
 
-    fn full_without_retirement(&self) -> bool {
-        self.active_retirements.load(Ordering::Acquire) == 0
-            && (self.endpoint_slots.available_permits() == 0
-                || self
-                    .metadata_slots
-                    .as_ref()
-                    .is_some_and(|slots| slots.available_permits() == 0))
+    fn needs_eviction(&self, bytes: usize) -> (bool, bool) {
+        if self.active_retirements.load(Ordering::Acquire) != 0 {
+            return (false, false);
+        }
+        let slots_full = self.endpoint_slots.available_permits() == 0
+            || self
+                .metadata_slots
+                .as_ref()
+                .is_some_and(|slots| slots.available_permits() == 0);
+        let mem_short = [&self.memory_budget, &self.live_cap]
+            .into_iter()
+            .flatten()
+            .any(|b| b.limit().saturating_sub(b.used()) < bytes);
+        (slots_full || mem_short, mem_short)
     }
 
     pub(super) fn evict_idle(&self, epoch: u64, name_bytes: usize) {
@@ -416,13 +423,8 @@ impl UdpEndpointPool {
         let Some(bytes) = self.entry_bytes(name_bytes) else {
             return;
         };
-        if !self.full_without_retirement()
-            || !self.initialization_epoch_is(epoch)
-            || [&self.memory_budget, &self.live_cap]
-                .into_iter()
-                .flatten()
-                .any(|b| b.limit() - b.used() < bytes)
-        {
+        let (needed, mem_short) = self.needs_eviction(bytes);
+        if !needed || !self.initialization_epoch_is(epoch) {
             return;
         }
         let now = monotonic_nanos();
@@ -431,11 +433,43 @@ impl UdpEndpointPool {
             .iter()
             .filter_map(|entry| {
                 let stamp = entry.idle_stamp(idle, now, None)?;
-                Some((stamp, entry.generation(), *entry.key(), entry.owner().token))
+                let EndpointEntry::Ready(ready) = entry.value() else {
+                    return None;
+                };
+                let ep = &ready.endpoint;
+                Some((
+                    ep.has_reply(),
+                    ep.receive_slots(),
+                    ep.flow_transport().is_some(),
+                    stamp,
+                    entry.generation(),
+                    *entry.key(),
+                    entry.owner().token,
+                ))
             })
-            .min_by_key(|&(stamp, generation, ..)| (stamp, generation));
-        if let Some((stamp, generation, key, token)) = candidate {
-            self.close_if_same(key, token, generation, Some((stamp, epoch)));
+            .min_by_key(
+                |&(has_reply, receive_slots, private_flow, stamp, generation, ..)| {
+                    if mem_short {
+                        (
+                            has_reply,
+                            std::cmp::Reverse(receive_slots),
+                            std::cmp::Reverse(private_flow),
+                            stamp,
+                            generation,
+                        )
+                    } else {
+                        (
+                            has_reply,
+                            std::cmp::Reverse(0),
+                            std::cmp::Reverse(false),
+                            stamp,
+                            generation,
+                        )
+                    }
+                },
+            );
+        if let Some((_, _, _, stamp, generation, key, token)) = candidate {
+            self.close_if_same(key, token, generation, Some((stamp, epoch, bytes)));
         }
     }
 
@@ -451,7 +485,7 @@ impl UdpEndpointPool {
         key: EndpointKey,
         token: u32,
         generation: u64,
-        eviction: Option<(i64, u64)>,
+        eviction: Option<(i64, u64, usize)>,
     ) -> bool {
         self.retire_exact(key, token, generation, true, eviction)
     }
@@ -462,14 +496,14 @@ impl UdpEndpointPool {
         token: u32,
         generation: u64,
         fence_peer: bool,
-        eviction: Option<(i64, u64)>,
+        eviction: Option<(i64, u64, usize)>,
     ) -> bool {
         let entry = match self.endpoints.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied)
                 if occupied.get().matches_identity(generation, token) =>
             {
-                if let Some((stamp, epoch)) = eviction
-                    && (!self.full_without_retirement()
+                if let Some((stamp, epoch, bytes)) = eviction
+                    && (!self.needs_eviction(bytes).0
                         || !self.initialization_epoch_is(epoch)
                         || occupied
                             .get()
@@ -873,7 +907,12 @@ async fn bare_udp_eviction_rechecks_original_stamp_and_identity_under_write_lock
                 .idle_stamp(idle, monotonic_nanos(), None)
                 .unwrap();
             let attempt = |generation, stamp| {
-                pool.close_if_same(key, token, generation, Some((stamp, epoch)))
+                pool.close_if_same(
+                    key,
+                    token,
+                    generation,
+                    Some((stamp, epoch, pool.entry_bytes(0).unwrap())),
+                )
             };
             assert!(!attempt(generation + 1, stamp));
             // A newer success still old enough to qualify must defeat the stale scan.

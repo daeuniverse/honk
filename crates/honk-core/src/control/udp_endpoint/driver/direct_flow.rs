@@ -401,6 +401,7 @@ impl DirectUdpFlow {
                 self.send_started.filter(|_| self.first),
                 Ok(None),
                 turn.ns,
+                c.bare_idle.is_none(),
             )
             .expect("successful socket submission");
             self.transmitted(turn.now);
@@ -436,6 +437,7 @@ impl DirectUdpFlow {
             self.send_started.filter(|_| self.first),
             Err(classify_send_error(&c.endpoint, error)),
             turn.ns,
+            c.bare_idle.is_none(),
         )
         .unwrap_err();
         if self.first || !matches!(failure, PacketSendFailure::Congestion(_)) {

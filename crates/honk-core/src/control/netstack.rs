@@ -502,6 +502,7 @@ struct ProtocolCore {
     queued: usize,
     exported_cpu: [usize; 2],
     frame_size: usize,
+    control_frame_size: usize,
     cpu_tx_caps: TxCaps,
     next_tx: TxClass,
     slots: Box<[Option<FlowSlot>]>,
@@ -530,8 +531,11 @@ struct ProtocolCore {
     _storage: MemoryReservation,
 }
 
+const MAX_CONTROL_FRAME: usize = 1500;
+
 struct ScopeFrameLayout {
     config: FrameConfig,
+    control_frame_size: usize,
     max_slots: usize,
     aliases: usize,
     #[cfg(target_os = "linux")]
@@ -573,8 +577,11 @@ impl ScopeFrameLayout {
         };
         // Validate the ledger before reserving or allocating its backing.
         FrameLedger::<Option<FlowId>>::metadata_bytes(config).map_err(io::Error::other)?;
-        let storage_bytes = frame_size
-            .checked_mul(frames)
+        let control_frame_size = frame_size.min(MAX_CONTROL_FRAME);
+        let storage_bytes = limits
+            .control_frames
+            .checked_mul(control_frame_size)
+            .and_then(|c| c.checked_add(limits.bulk_frames.checked_mul(frame_size)?))
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| invalid("frame storage overflow"))?;
         let metadata_bytes = aliases
@@ -592,6 +599,7 @@ impl ScopeFrameLayout {
             .ok_or_else(|| invalid("runtime metadata overflow"))?;
         Ok(Self {
             config,
+            control_frame_size,
             max_slots: limits.max_slots,
             aliases,
             #[cfg(target_os = "linux")]
@@ -603,14 +611,20 @@ impl ScopeFrameLayout {
 
     fn allocate(&self, retained_frames: usize) -> ScopeFrames {
         let frame_count = self.config.tx_capacity;
+        let control_frames = self.config.control_frames;
+        let control_frame_size = self.control_frame_size;
         let frame_size = self.config.frame_size;
         ScopeFrames {
             frames: (0..retained_frames)
                 .map(|_| None)
-                .chain(
-                    (retained_frames..frame_count)
-                        .map(|_| Some(vec![0; frame_size].into_boxed_slice())),
-                )
+                .chain((retained_frames..frame_count).map(|i| {
+                    let len = if i < control_frames {
+                        control_frame_size
+                    } else {
+                        frame_size
+                    };
+                    Some(vec![0; len].into_boxed_slice())
+                }))
                 .collect(),
             output_peers: (0..frame_count).map(|_| None).collect(),
             #[cfg(target_os = "linux")]
@@ -882,6 +896,7 @@ impl PacketScope {
                     queued: 0,
                     exported_cpu: [0; 2],
                     frame_size,
+                    control_frame_size: layout.control_frame_size,
                     cpu_tx_caps: caps,
                     next_tx: TxClass::Control,
                     slots: frames.slots,

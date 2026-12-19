@@ -80,9 +80,9 @@ fn test_is_2022_method() {
 
 fn legacy_transport(socket: tokio::net::UdpSocket, target: SocketAddr) -> SsUdpTransport {
     SsUdpTransport {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         gro: Default::default(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         gso_refused: Default::default(),
         server_addr: socket.peer_addr().unwrap(),
         socket,

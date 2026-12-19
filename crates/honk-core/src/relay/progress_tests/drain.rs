@@ -108,10 +108,11 @@ where
             addr,
             addr,
             &progress,
+            None,
         )
         .await
     } else {
-        splice::relay_auto(client, proxy, addr, addr, Some(progress)).await
+        splice::relay_auto(client, proxy, addr, addr, Some(progress), None).await
     }
 }
 
@@ -611,6 +612,7 @@ async fn live_upstream_first_survives_shutdown_stall_and_cutoff() {
             addr,
             addr,
             Some(progress),
+            None,
         ));
         app.write_all(b"q").await.unwrap();
         assert_eq!(peer.read_u8().await.unwrap(), b'q');

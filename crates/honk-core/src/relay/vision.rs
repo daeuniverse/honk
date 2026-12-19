@@ -82,7 +82,7 @@ async fn copy(
     progress: &RelayProgress,
     park: Option<&Park<'_>>,
 ) -> Result<(u64, u64), RelayError> {
-    super::copy_phase(client, proxy, park, Some(&phase_progress(progress))).await
+    super::copy_phase(client, proxy, park, Some(&phase_progress(progress)), None).await
 }
 
 /// Splices the lent socket while sampling its carrier pressure whenever the

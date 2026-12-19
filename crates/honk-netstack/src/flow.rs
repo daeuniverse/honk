@@ -38,11 +38,15 @@ struct SourceSlots {
     _memory: MemoryReservation,
 }
 
+pub(crate) const NO_SLOT: u32 = u32::MAX;
+
 pub struct Table {
     pub slots: Vec<Slot>,
     pub tcp: HashMap<FourTuple, u32>,
     pub udp: HashMap<u16, u32>,
     pub timewait: HashMap<FourTuple, u32>,
+    tw_head: u32,
+    tw_tail: u32,
     free: Vec<u32>,
     pub active: u32,
     pub tcp_active: u32,
@@ -58,6 +62,8 @@ impl Table {
             tcp: HashMap::new(),
             udp: HashMap::new(),
             timewait: HashMap::new(),
+            tw_head: NO_SLOT,
+            tw_tail: NO_SLOT,
             free: Vec::new(),
             active: 0,
             tcp_active: 0,
@@ -171,6 +177,7 @@ impl Table {
             });
             idx
         });
+        let is_timewait = matches!(&flow, Flow::TimeWait(_));
         match &flow {
             Flow::Tcp(t) => {
                 self.tcp.insert(t.tuple, idx);
@@ -188,10 +195,14 @@ impl Table {
         let slot = &mut self.slots[idx as usize];
         debug_assert_ne!(slot.generation, 0);
         slot.flow = Some(flow);
-        FlowId {
+        let id = FlowId {
             idx,
             generation: slot.generation,
+        };
+        if is_timewait {
+            self.tw_push_back(idx);
         }
+        id
     }
 
     pub fn get(&self, id: FlowId) -> Option<&Flow> {
@@ -224,6 +235,9 @@ impl Table {
     }
 
     pub fn remove(&mut self, idx: u32) -> Option<Flow> {
+        if matches!(self.slots[idx as usize].flow, Some(Flow::TimeWait(_))) {
+            self.tw_unlink(idx);
+        }
         let slot = &mut self.slots[idx as usize];
         let flow = slot.flow.take()?;
         if let Some(sources) = &mut self.sources {
@@ -275,6 +289,69 @@ impl Table {
         slot.on_tx = false;
         slot.on_control = false;
         slot.scheduled = None;
+        self.tw_push_back(idx);
+    }
+
+    fn tw_push_back(&mut self, idx: u32) {
+        let tail = self.tw_tail;
+        if let Some(Flow::TimeWait(tw)) = self.slots[idx as usize].flow.as_mut() {
+            tw.prev = tail;
+            tw.next = NO_SLOT;
+        }
+        if tail != NO_SLOT {
+            if let Some(Flow::TimeWait(prev)) = self.slots[tail as usize].flow.as_mut() {
+                prev.next = idx;
+            }
+        } else {
+            self.tw_head = idx;
+        }
+        self.tw_tail = idx;
+    }
+
+    fn tw_unlink(&mut self, idx: u32) {
+        let Some(Flow::TimeWait(tw)) = self.slots[idx as usize].flow.as_mut() else {
+            return;
+        };
+        let prev = tw.prev;
+        let next = tw.next;
+        tw.prev = NO_SLOT;
+        tw.next = NO_SLOT;
+        if prev != NO_SLOT {
+            if let Some(Flow::TimeWait(p)) = self.slots[prev as usize].flow.as_mut() {
+                p.next = next;
+            }
+        } else {
+            self.tw_head = next;
+        }
+        if next != NO_SLOT {
+            if let Some(Flow::TimeWait(n)) = self.slots[next as usize].flow.as_mut() {
+                n.prev = prev;
+            }
+        } else {
+            self.tw_tail = prev;
+        }
+    }
+
+    pub(crate) fn touch_timewait(&mut self, idx: u32) {
+        if self.tw_tail != idx {
+            self.tw_unlink(idx);
+            self.tw_push_back(idx);
+        }
+    }
+
+    pub(crate) fn oldest_evictable_timewait(&self) -> Option<u32> {
+        let mut cur = self.tw_head;
+        while cur != NO_SLOT {
+            let slot = &self.slots[cur as usize];
+            if slot.generation != 0 && slot.generation != u32::MAX {
+                return Some(cur);
+            }
+            cur = match &slot.flow {
+                Some(Flow::TimeWait(tw)) => tw.next,
+                _ => NO_SLOT,
+            };
+        }
+        None
     }
 }
 #[cfg(feature = "fuzz-checks")]
@@ -321,6 +398,29 @@ impl Table {
             self.free.len() + tcp as usize + udp as usize + timewait + exhausted,
             self.slots.len()
         );
+        let mut tw_walk = 0usize;
+        let mut prev = NO_SLOT;
+        let mut prev_expiry: Option<Instant> = None;
+        let mut cur = self.tw_head;
+        while cur != NO_SLOT {
+            assert!(tw_walk < self.slots.len(), "TIME_WAIT list cycle");
+            let Some(Flow::TimeWait(tw)) = &self.slots[cur as usize].flow else {
+                panic!("TIME_WAIT list points to non-TIME_WAIT slot {cur}");
+            };
+            assert_eq!(tw.prev, prev, "TIME_WAIT prev mismatch at slot {cur}");
+            if let Some(pe) = prev_expiry {
+                assert!(
+                    tw.expiry >= pe,
+                    "TIME_WAIT list expiry not monotonic at slot {cur}"
+                );
+            }
+            prev_expiry = Some(tw.expiry);
+            prev = cur;
+            cur = tw.next;
+            tw_walk += 1;
+        }
+        assert_eq!(prev, self.tw_tail, "TIME_WAIT tail mismatch");
+        assert_eq!(tw_walk, timewait, "TIME_WAIT list count mismatch");
     }
 }
 
@@ -330,34 +430,50 @@ pub struct TimeWait {
     pub snd_nxt: u32,
     pub rcv_nxt: u32,
     pub max_snd_wnd: u32,
-    pub ts_recent: Option<u32>,
+    pub ts_recent_val: u32,
     pub ts_offset: u32,
     pub ts_last: u32,
     pub window: u16,
-    pub expiry: Instant,
+    pub has_ts_recent: bool,
     pub ack_due: bool,
+    pub expiry: Instant,
+    pub(crate) prev: u32,
+    pub(crate) next: u32,
 }
 
 impl TimeWait {
+    pub fn ts_recent(&self) -> Option<u32> {
+        self.has_ts_recent.then_some(self.ts_recent_val)
+    }
+
+    pub fn set_ts_recent(&mut self, value: Option<u32>) {
+        self.has_ts_recent = value.is_some();
+        self.ts_recent_val = value.unwrap_or(0);
+    }
+
     pub fn from_tcb(t: &Tcb, now: Instant, handle_generation: u32) -> TimeWait {
+        let ts_recent = t.ts_recent.map(|v| v.0);
         TimeWait {
             tuple: t.tuple,
             handle_generation,
             snd_nxt: t.snd_nxt,
             rcv_nxt: t.rcv_nxt,
             max_snd_wnd: t.snd_wnd_max,
-            ts_recent: t.ts_recent.map(|v| v.0),
+            ts_recent_val: ts_recent.unwrap_or(0),
             ts_offset: t.ts_offset,
             ts_last: t.timestamp(now),
             window: 0,
-            expiry: now + TIME_WAIT,
+            has_ts_recent: ts_recent.is_some(),
             ack_due: false,
+            expiry: now + TIME_WAIT,
+            prev: NO_SLOT,
+            next: NO_SLOT,
         }
     }
 
     /// RFC 6191: reuse is safe only when the peer can distinguish the new incarnation.
     pub fn reusable(&self, new_isn: u32, new_ts: u32) -> bool {
-        self.ts_recent.is_some()
+        self.has_ts_recent
             && crate::tcp::seq::gt(new_ts, self.ts_last)
             && crate::tcp::seq::gt(new_isn, self.snd_nxt)
     }
@@ -367,7 +483,7 @@ impl TimeWait {
     /// newer; a timestamp older than the last one seen is a stray old duplicate either way.
     pub fn syn_reopens(&self, syn_seq: u32, ts: Option<u32>) -> bool {
         use crate::tcp::seq;
-        match (self.ts_recent, ts) {
+        match (self.ts_recent(), ts) {
             (Some(recent), Some(ts)) if seq::lt(ts, recent) => false,
             (Some(recent), Some(ts)) if seq::gt(ts, recent) => true,
             _ => seq::gt(syn_seq, self.rcv_nxt),

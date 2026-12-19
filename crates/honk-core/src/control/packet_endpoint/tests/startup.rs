@@ -544,7 +544,7 @@ async fn xdp_reload_drains_queued_initializers_across_its_epoch_without_losing_o
             let late_source = "192.0.2.10:41002".parse().unwrap();
             let queue_initializer = |source| {
                 endpoints
-                    .queue_datagram(&scope, source, destination, 0, None, None, None, |_| {
+                    .queue_datagram(&scope, source, destination, 0, None, None, None, |_, _| {
                         Some(DatagramPayload::Borrowed(b"cancelled"))
                     })
                     .unwrap();

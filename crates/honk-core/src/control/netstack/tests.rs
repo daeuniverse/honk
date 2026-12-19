@@ -7,7 +7,7 @@ use honk_netstack::wire::{self, tcp};
 use honk_netstack::{ExcludeSet, Mode};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-#[cfg(target_os = "linux")]
+#[cfg(packet_datapath)]
 thread_local! {
     pub(crate) static TX_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -2299,7 +2299,8 @@ async fn bare_tun_scales_protocol_slots_not_live_floors() {
         let (scope, owner) = PacketScope::bare_tun(mtu, &budget).unwrap();
         assert_eq!(scope.0.device.configured_slots, slots);
         assert_eq!(scope.live_tcp_limit(), live);
-        assert_eq!(scope.prepare_endpoint(None).unwrap(), slots + 32 + 64);
+        let bulk = if usize::from(mtu) > 4096 { 16 } else { 64 };
+        assert_eq!(scope.prepare_endpoint(None).unwrap(), slots + 32 + bulk);
         owner.shutdown().await;
         drop(scope);
         assert_eq!(budget.used(), 0);

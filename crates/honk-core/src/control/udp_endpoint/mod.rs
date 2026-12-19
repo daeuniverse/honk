@@ -27,7 +27,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -244,6 +244,8 @@ pub struct UdpEndpoint {
     ref_count: AtomicI64,
     /// Set when node retirement wins before a packet send starts.
     dead: AtomicBool,
+    /// Funded receive slot width for private flow OOM eviction priority.
+    receive_slots: AtomicU8,
     /// Serializes retirement with send and shared-reply admission.
     send_gate: Mutex<DeliveryState>,
     /// Ring buffer of peers we've sent packets to (for reply validation).
@@ -360,6 +362,7 @@ impl UdpEndpoint {
         let now = monotonic_nanos();
         Self {
             dead: AtomicBool::new(false),
+            receive_slots: AtomicU8::new(1),
             transport,
             #[cfg(all(feature = "embedded", packet_datapath))]
             bare_direct: None,
@@ -424,6 +427,17 @@ impl UdpEndpoint {
                 EndpointTransport::Source(source) => source.packet_source(),
                 _ => None,
             })
+    }
+
+    pub(super) fn set_receive_slots(&self, slots: u8) {
+        self.receive_slots.store(slots, Ordering::Relaxed);
+    }
+
+    pub(super) fn receive_slots(&self) -> u8 {
+        match &self.transport {
+            EndpointTransport::Source(source) => source.receive_slots(),
+            _ => self.receive_slots.load(Ordering::Relaxed),
+        }
     }
 
     pub(in crate::control) fn bind_packet_source(
@@ -1173,11 +1187,12 @@ impl UdpEndpointPool {
             ),
         };
         let (cancel_epoch, _) = watch::channel(0u64);
+        let shards = budget::map_shards(capacity_limit);
         Self {
             bare_idle,
             eviction: Mutex::new(()),
             endpoints: if accounted {
-                DashMap::with_shard_amount(budget::MAP_SHARDS)
+                DashMap::with_shard_amount(shards)
             } else {
                 DashMap::new()
             },
@@ -1188,7 +1203,7 @@ impl UdpEndpointPool {
                 reply_socket_factory,
             )),
             sources: if accounted {
-                DashMap::with_shard_amount(budget::MAP_SHARDS)
+                DashMap::with_shard_amount(shards)
             } else {
                 DashMap::new()
             },

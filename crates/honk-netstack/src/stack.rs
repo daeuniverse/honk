@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU64;
 use std::ops::{BitOr, BitOrAssign, Range};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::accept::Refuse;
 use crate::flow::{self, Flow, FourTuple, Ports, Table, TimeWait};
@@ -60,6 +60,8 @@ pub struct Config {
     /// (two chunks plus the descriptor floor, about 9 KiB) stays small; the floor is accounting
     /// only, an idle flow holds no chunk.
     pub tcp_chunk: Option<usize>,
+    /// Orphan `FIN_WAIT_2` lifetime after the local application closes; defaults to 60 s.
+    pub fin_wait2_timeout: Duration,
 }
 
 impl Config {
@@ -77,6 +79,7 @@ impl Config {
             icmp_limits: IcmpLimits::default(),
             fragment_limits: FragmentLimits::default(),
             tcp_chunk: None,
+            fin_wait2_timeout: crate::tcp::TIME_WAIT,
             mode: Mode::Endpoint,
             half_open_max: 1024,
             half_open_per_source: 128,
@@ -651,6 +654,7 @@ impl Stack {
                 continue;
             }
             slot.scheduled = None;
+            let mut refreshed_tw = false;
             match slot.flow.as_mut() {
                 Some(Flow::Tcp(t)) => t.timer(now),
                 Some(Flow::TimeWait(t)) if t.expiry <= now && !t.ack_due => {
@@ -660,8 +664,12 @@ impl Stack {
                 }
                 Some(Flow::TimeWait(t)) if t.expiry <= now => {
                     t.expiry = now + crate::tcp::TIME_WAIT;
+                    refreshed_tw = true;
                 }
                 _ => {}
+            }
+            if refreshed_tw {
+                self.table.touch_timewait(index);
             }
             self.sync(index, now);
         }
